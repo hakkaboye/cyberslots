@@ -940,7 +940,7 @@ function DiffMoreMenu({
 }
 
 function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: Row; hasComments: boolean; onAddComment?: () => void; addCommentTitle: string }): JSX.Element {
-  // 行号/标记 gutter 在横向滚动时固定：先垫不透明 bg-bg-panel 挡住穿过的代码，
+  // 行号/标记 gutter 在横向滚动时固定：先垫不透明 bg-bg 挡住穿过的代码，
   // 再叠一层与行色一致的半透明淡染（bg-ok/10 等）保持视觉连续——直接把淡染当
   // gutter 背景是半透明的，代码会透出来与行号重叠。
   const tint = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : '';
@@ -948,8 +948,8 @@ function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: 
     <div className={`group flex w-max min-w-full whitespace-pre ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
       <span className="sticky left-0 z-10 flex shrink-0 bg-bg pl-2">
         {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
-        <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
-        <span className="relative flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
+        <span className="relative w-9 shrink-0 select-none pr-2 text-right" style={{ color: 'var(--code-gutter)' }}>{r.oldN ?? ''}</span>
+        <span className="relative flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right" style={{ color: 'var(--code-gutter)' }}>
           <span>{r.newN ?? ''}</span>
           {onAddComment && (
             <Tip content={addCommentTitle}>
@@ -1001,7 +1001,7 @@ function DiffPaneRow({
     <div className={`group flex h-5 w-max min-w-full whitespace-pre ${tint}`}>
       <span className="sticky left-0 z-10 flex shrink-0 items-center bg-bg pl-2">
         {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
-        <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{n ?? ''}</span>
+        <span className="relative w-9 shrink-0 select-none pr-2 text-right" style={{ color: 'var(--code-gutter)' }}>{n ?? ''}</span>
         <span className={`relative w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
           {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
         </span>

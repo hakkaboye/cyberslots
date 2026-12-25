@@ -1814,11 +1814,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
                 {sticky.length > 0 && (
                   <div data-sticky-bar="" className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/45 bg-bg">
                     {sticky.map((s) => (
-                      <Tip content={`L${s.ln}`}>
+                      <Tip key={s.ln} content={`L${s.ln}`}>
                         <button
-                          key={s.ln}
                           onClick={() => jumpToLine(s.ln)}
-                          className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                          className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-soft transition-colors hover:bg-bg-hover hover:text-ink"
                         >
                           <span className="inline-block whitespace-pre" style={{ paddingLeft: stickyPad, transform: `translateX(${-stickyX}px)` }}>
                             {s.text}

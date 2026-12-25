@@ -93,10 +93,10 @@ export function ChangeDiffView({
       const tint = r.t === 'add' ? 'var(--ok)' : r.t === 'del' ? 'var(--err)' : undefined;
       return (
         <div key={`${r.oldN ?? 'x'}-${r.newN ?? 'x'}-${i}`} className="pv-diff-row flex" style={{ background: r.t === 'add' ? 'color-mix(in srgb, var(--ok) 10%, transparent)' : r.t === 'del' ? 'color-mix(in srgb, var(--err) 10%, transparent)' : undefined }}>
-          <span className="pv-diff-old shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }}>
+          <span className="pv-diff-old shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--code-gutter)' }}>
             {r.oldN ?? ''}
           </span>
-          <span className="pv-diff-new shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }}>
+          <span className="pv-diff-new shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--code-gutter)' }}>
             {r.newN ?? ''}
           </span>
           <span className="pv-diff-mark shrink-0 select-none pr-2 font-mono text-[11px] leading-5" style={{ color: tint ?? 'transparent' }}>

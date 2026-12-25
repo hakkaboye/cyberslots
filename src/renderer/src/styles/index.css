@@ -11,7 +11,7 @@
    注入失败时使用（真实主题由 preload 在首帧前挂到 <html data-mode>，
    深浅用户都不会再经历「先浅后深 / 先深后浅」的启动闪烁）。
    浅色有两肤：:root 米色（护眼暖调）与 [data-mode='white'] 纯白中性，
-   后者只覆盖暖相阶梯 token，品牌金/代码 token 色沿用 :root。
+   后者覆盖暖相阶梯 token、纯白代码标点/行号以及冷色编辑器高光（契约 648），品牌金仍沿用 :root。
    深浅两模式的 accent/warn 均对齐品牌黑金体系（brand.tsx）。 */
 
 :root {
@@ -52,13 +52,12 @@
      警示类 UI 在浅色模式事实上无色 —— 补齐此 token 即修复。 */
   --warn: #b45309;
   --err: #c5493f;
-  /* 信息蓝：主题里唯一的蓝相，取 --code-title 同色（用户已习惯的蓝）。语义 = 「询问 /
-     进行中 / 中性信息」——权限模式图标（注释即「询问=蓝」）、MCP 测试中、git R 重命名、
-     用量与日志 info 等。此前桌面两模式都缺 --info，这些 UI 一律退化成继承墨色。 */
+  /* 信息蓝：UI 语义蓝（独立于代码语法色，避免编辑器配色调柔时影响权限/状态图标辨识度）。
+     语义 = 「询问 / 进行中 / 中性信息」——权限模式图标、MCP 测试中、git R 重命名、用量与日志 info 等。 */
   --info: #2f6feb;
   /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
-  --selection-bg: rgba(180, 150, 70, 0.14);  /* ============ Motion tokens ============
+  --selection-bg: rgba(180, 150, 70, 0.10);  /* ============ Motion tokens ============
      UI 过渡时长/缓动的单一真源：所有 overlay/menu/modal/tab/tip 动画类
      与 hooks 均读这些变量，保持统一默认节奏（系统减动效时由 @media 统一压为 1ms）。
      品牌拉霸/流光等「运行状态语义」动画不在此列，保持各自叙事时长。 */
@@ -82,13 +81,41 @@
   --brand-mid: #96721f;
   --brand-lo: #5f460f;
   --brand-star: #a9832d;
-  /* 代码 token 色（hljs 浅色 = GitHub Light 风格）— 编辑模式 CodeMirror 与
-     预览模式 .hljs 共用同一色板，避免两处高亮颜色漂移 */
-  --code-keyword: #a626a4;
-  --code-string: #2e9e63;
-  --code-number: #b76b01;
-  --code-title: #2f6feb;
-  --code-attr: #c5493f;
+  /* 代码语法色 — CyberSlots「宣纸墨韵（Alabaster & Ink）」浅色档：
+     参考 VS Code Light+ / 2026 Light 语义分工并收敛高饱和纯蓝/纯红刺眼感，
+     全 9 槽在 #fcfbfa / #f6f4f2 / #eceae8 上均满足 WCAG AA ≥ 5.0:1、成对 ΔE00 ≥ 12.6（ΔE76 ≥ 16.1）；
+     普通变量/导入标识符回归主墨 --ink，编辑态 CodeMirror 与预览态 .hljs 共用同一色板。 */
+  --code-comment: #5b6645;
+  --code-keyword: #3c4d8f;
+  --code-control: #8c3d79;
+  --code-title: #825712;
+  --code-type: #166b6b;
+  --code-string: #a34527;
+  --code-number: #236f38;
+  --code-attr: #0f5f87;
+  --code-punct: #66625a;
+  --code-gutter: #8a867e;
+  /* 编辑器交互叠加层（选区走中性冷石蓝与暖金搜索高亮拉开色相 ΔE00=11.91；不透明底防叠亮，全 9 槽 ≥ 4.59:1） */
+  --code-active-line: var(--bg-hover);
+  --code-selection-bg: #dfe5ea;
+  --code-selection-cursor: color-mix(in srgb, var(--brand-mid) 75%, transparent);
+  --code-selection-match-bg: color-mix(in srgb, var(--ink) 5%, transparent);
+  --code-selection-match-outline: color-mix(in srgb, var(--ink) 22%, transparent);
+  --code-match-bg: #f4edd9;
+  --code-match-outline: color-mix(in srgb, var(--brand-star) 58%, transparent);
+  --code-match-current-bg: #eedfba;
+  --code-match-current-outline: color-mix(in srgb, var(--accent) 82%, transparent);
+  --code-bracket-bg: transparent;
+  --code-bracket-outline: color-mix(in srgb, var(--brand-star) 68%, transparent);
+  --code-ui-accent: #826018;
+  --code-ui-accent-soft: var(--accent-soft);
+  /* 代码 diff 行色（.md-diff-* 与 .hljs-addition/deletion 共源，均达 WCAG AA ≥ 5.4:1） */
+  --code-diff-add-fg: #266b45;
+  --code-diff-add-bg: #e4efe8;
+  --code-diff-del-fg: #9e322a;
+  --code-diff-del-bg: #f7e5e3;
+  --code-diff-hunk-fg: #5c5850;
+  --code-diff-hunk-bg: #eceae6;
   /* Claude 品牌珊瑚橙（Anthropic #D97757）— 浅色奶油底上压深一档提对比。
      引擎图标专用，不随文字色，用于 EngineIcon 的 claude 分支。 */
   --claude-brand: #c2592f;
@@ -122,25 +149,56 @@
   /* 品牌浅金底（accent-soft）；warn 取品牌香槟金 #cea54b（brand.tsx 星芒），
      accent 沿用 :root 深金 —— 与浅色肤同构的「待合流金 / 冲突琥珀」两档可辨色。 */
   --accent-soft: #352e20;
-  /* 选区背景：淡雅香槟金（0.14 不透明度），避免深金高 alpha 的泥土感 */
-  --selection-bg: rgba(246, 226, 164, 0.16);
+  /* 选区背景：淡雅香槟金（0.08 不透明度），叠在 --bg-panel 上仍守住全 9 槽 WCAG AA ≥ 4.50:1 */
+  --selection-bg: rgba(246, 226, 164, 0.08);
   --ok: #66a06b;
   --subagent-done: #638a66;
   --warn: #cea54b;
   --err: #d14d41;
-  /* 信息蓝暗色档：深底上提亮，与 --code-title 暗色同色（对比度 ≈7.9:1）。 */
+  /* 信息蓝暗色档：UI 语义蓝，深底上保持清晰辨识度（对比度 ≈7.9:1）。 */
   --info: #66b3ff;
   /* 暗色 = Onyx 定稿香槟金，保持品牌原貌像素级不变 */
   --brand-hi: #f6e2a4;
   --brand-mid: #c99d3f;
   --brand-lo: #8f681e;
   --brand-star: #cea54b;
-  /* 代码 token 色（hljs 深色 = Flexoki 风格） */
-  --code-keyword: #c586c0;
-  --code-string: #87a987;
-  --code-number: #d0a215;
-  --code-title: #66b3ff;
-  --code-attr: #d1837a;
+  /* 代码语法色 — CyberSlots「黑金羊皮纸（Onyx & Parchment）」暗色档：
+     参考 VS Code Dark (Visual Studio) / Dark+ / 2026 Dark 长时阅读分工并贴合黑金暖底 #1a1918：
+     · 普通变量、导入名、参数归还温润主墨 --ink（约 60% 视觉留白，根治大面积刺眼蓝）；
+     · 函数以香槟金 #dbc38a 呼应品牌基因，关键字收敛为低饱和矿石板蓝 #879ccb（C*=26.8），属性取柔雾天青 #8fbcd4；
+     · 注释取正体低饱和苔绿 #84a176（不斜体以保中文清晰），字符串取暖陶土 #ce9d82，类型取青瓷 #6cbda5；
+     · 全 9 槽在 --bg / --bg-panel / --bg-hover 及全部编辑叠加底上均满足 WCAG AA ≥ 4.50:1、成对 ΔE00 ≥ 13.17、C* ≤ 32。 */
+  --code-comment: #84a176;
+  --code-keyword: #879ccb;
+  --code-control: #c48faf;
+  --code-title: #dbc38a;
+  --code-type: #6cbda5;
+  --code-string: #ce9d82;
+  --code-number: #b9ce9f;
+  --code-attr: #8fbcd4;
+  --code-punct: #9e9990;
+  --code-gutter: #7c7870;
+  /* 编辑器交互叠加层：活跃行轻微提亮、选区走冷板岩（VS Code 式）与古铜搜索高亮拉开色相 ΔE00=16.76；全槽 ≥ 4.64:1 */
+  --code-active-line: #22201e;
+  --code-selection-bg: #242e38;
+  --code-selection-cursor: color-mix(in srgb, var(--brand-mid) 85%, transparent);
+  --code-selection-match-bg: color-mix(in srgb, var(--ink) 8%, transparent);
+  --code-selection-match-outline: color-mix(in srgb, var(--ink) 24%, transparent);
+  --code-match-bg: #312819;
+  --code-match-outline: color-mix(in srgb, var(--brand-star) 58%, transparent);
+  --code-match-current-bg: #392e1a;
+  --code-match-current-outline: color-mix(in srgb, var(--brand-hi) 86%, transparent);
+  --code-bracket-bg: transparent;
+  --code-bracket-outline: color-mix(in srgb, var(--brand-star) 70%, transparent);
+  --code-ui-accent: var(--brand-star);
+  --code-ui-accent-soft: var(--accent-soft);
+  /* 代码 diff 行色（.md-diff-* 与 .hljs-addition/deletion 共源，均达 WCAG AA ≥ 5.4:1） */
+  --code-diff-add-fg: #81bc86;
+  --code-diff-add-bg: #212d22;
+  --code-diff-del-fg: #e5867b;
+  --code-diff-del-bg: #332220;
+  --code-diff-hunk-fg: #a6a198;
+  --code-diff-hunk-bg: #2d2b29;
   /* Claude 珊瑚橙暗色档：深底上提亮增暖，保证放射星芒醒目且不刺眼 */
   --claude-brand: #e0785a;
   --seg-track-bg: #161514;
@@ -167,6 +225,31 @@
   --line: #e8eaed;
   /* 流光高光端点：纯白肤同策略，对齐主墨色 var(--ink)。 */
   --shimmer-hi: var(--ink);
+  /* 纯白肤代码标点与行号微调中性冷灰，与 #ffffff / #59636e 协调（行号对比度 3.63:1） */
+  --code-punct: #5f6770;
+  --code-gutter: #7f8792;
+  /* 纯白肤选区与编辑器高亮全部改用中性冷灰/冷蓝 --info 系，禁止白底渲染黄框（契约 648，全 9 槽 ≥ 4.53:1） */
+  --selection-bg: rgba(47, 111, 235, 0.11);
+  --code-active-line: var(--bg-hover);
+  --code-selection-bg: #e4e7ec;
+  --code-selection-cursor: color-mix(in srgb, var(--info) 75%, transparent);
+  --code-selection-match-bg: color-mix(in srgb, var(--ink) 6%, transparent);
+  --code-selection-match-outline: color-mix(in srgb, var(--ink) 22%, transparent);
+  --code-match-bg: #e5effd;
+  --code-match-outline: color-mix(in srgb, var(--info) 55%, transparent);
+  --code-match-current-bg: #d6e6fd;
+  --code-match-current-outline: color-mix(in srgb, var(--info) 82%, transparent);
+  --code-bracket-bg: transparent;
+  --code-bracket-outline: color-mix(in srgb, var(--info) 65%, transparent);
+  --code-ui-accent: #255cc7;
+  --code-ui-accent-soft: #eaf1fd;
+  /* 代码 diff 行色（.md-diff-* 与 .hljs-addition/deletion 共源，实测对比度 ≥ 5.69:1） */
+  --code-diff-add-fg: #246943;
+  --code-diff-add-bg: #e5f1ea;
+  --code-diff-del-fg: #9e322a;
+  --code-diff-del-bg: #f8e6e5;
+  --code-diff-hunk-fg: #555d66;
+  --code-diff-hunk-bg: #eceff2;
   /* 白色模式分段槽压深至冷浅灰 #eaedf2（与纯白滑块对比度 ≥1.16:1，嵌在 #f8f9fb 面板卡内同样可辨），
      白瓷滑块补 1px 微描边环与双层实感落影，根治白片融没于浅底。 */
   --seg-track-bg: #eaedf2;
@@ -1105,22 +1188,22 @@ input[type='number']::-webkit-inner-spin-button {
 .md-code-block pre code > .md-diff-add {
   display: inline;
   white-space: pre-wrap;
-  color: #30a46c;
-  background: rgba(48, 164, 108, 0.12);
+  color: var(--code-diff-add-fg);
+  background: var(--code-diff-add-bg);
 }
 
 .md-code-block pre code > .md-diff-del {
   display: inline;
   white-space: pre-wrap;
-  color: #e5484d;
-  background: rgba(229, 72, 77, 0.12);
+  color: var(--code-diff-del-fg);
+  background: var(--code-diff-del-bg);
 }
 
 .md-code-block pre code > .md-diff-hunk {
   display: inline;
   white-space: pre-wrap;
-  color: #6c7b95;
-  background: rgba(108, 123, 149, 0.12);
+  color: var(--code-diff-hunk-fg);
+  background: var(--code-diff-hunk-bg);
 }
 
 .md-body blockquote {
@@ -2260,17 +2343,17 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 /* ============ highlight.js — mode-aware token colors ============
-   全部消费主题变量（--code-* 与 --ink* / --ok / --err），自动跟随 :root / white / dark；
-   背景交给容器，hljs 只管 token 颜色（参照 VS Code highlight.css 补齐 v11 token，
-   严禁给 addition/deletion 加 display:inline-block 以免破坏契约 64 的 1lh 行盒）。 */
+   全部消费主题变量（--code-*、--code-diff-* 与 --ink*），自动跟随 :root / white / dark；
+   背景交给容器，hljs 只管 token 颜色（与 filePreviewCodeMirror.ts 的 CM_HIGHLIGHT 同口径，
+   注释保持正体不斜以防 CJK 发虚；严禁给 addition/deletion 加 display:inline-block 以免破坏契约 64 的 1lh 行盒）。
+   注：highlight.js 不区分控制流与声明关键字，--code-control 仅由 CodeMirror 6 消费，其余 8 项语法 --code-* 供 .hljs 使用（另加 --code-diff-* 与 --ink*）。 */
 .hljs {
   color: var(--ink);
 }
 
 .hljs-comment,
 .hljs-quote {
-  color: var(--ink-faint);
-  font-style: italic;
+  color: var(--code-comment);
 }
 
 .hljs-doctag {
@@ -2278,68 +2361,84 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .hljs-keyword,
-.hljs-selector-tag,
 .hljs-meta .hljs-keyword,
-.hljs-section,
-.hljs-operator,
+.hljs-meta-keyword,
 .hljs-variable.language_,
-.hljs-template-tag {
+.hljs-template-tag,
+.hljs-literal {
   color: var(--code-keyword);
 }
 
 .hljs-string,
 .hljs-regexp,
-.hljs-attribute,
 .hljs-meta .hljs-string,
-.hljs-meta-string {
+.hljs-meta-string,
+.hljs-code {
   color: var(--code-string);
 }
 
 .hljs-addition {
-  color: var(--ok);
-  background-color: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--code-diff-add-fg);
+  background-color: var(--code-diff-add-bg);
 }
 
 .hljs-deletion {
-  color: var(--err);
-  background-color: color-mix(in srgb, var(--err) 12%, transparent);
+  color: var(--code-diff-del-fg);
+  background-color: var(--code-diff-del-bg);
 }
 
 .hljs-number,
-.hljs-literal,
-.hljs-type,
 .hljs-symbol,
 .hljs-bullet,
-.hljs-link,
 .hljs-variable.constant_ {
   color: var(--code-number);
 }
 
 .hljs-title,
-.hljs-title.class_,
 .hljs-title.function_,
-.hljs-name,
+.hljs-section,
 .hljs-selector-id,
 .hljs-selector-class,
-.hljs-builtin-name {
+.hljs-selector-tag,
+.hljs-selector-pseudo,
+.hljs-builtin-name,
+.hljs-char.escape_ {
   color: var(--code-title);
 }
 
+.hljs-section {
+  font-weight: 600;
+}
+
+.hljs-title.class_,
+.hljs-type,
+.hljs-built_in,
+.hljs-name,
+.hljs-link {
+  color: var(--code-type);
+}
+
+.hljs-link {
+  text-decoration: underline;
+}
+
 .hljs-attr,
+.hljs-attribute,
 .hljs-property,
 .hljs-variable,
 .hljs-template-variable,
-.hljs-selector-attr,
-.hljs-selector-pseudo,
-.hljs-built_in {
+.hljs-selector-attr {
   color: var(--code-attr);
 }
 
+.hljs-operator {
+  color: var(--ink-soft);
+}
+
 .hljs-meta,
-.hljs-meta-keyword,
 .hljs-tag,
 .hljs-punctuation {
-  color: var(--ink-soft);
+  color: var(--code-punct);
 }
 
 .hljs-subst,
@@ -2597,7 +2696,7 @@ input[type='number']::-webkit-inner-spin-button {
 /* ============ 缩进基准线（VS Code Indentation Guides） ============
    编辑模式：CodeMirror cm-indent-guide 装饰，每级缩进画 1px 竖线。
    预览模式：pv-indent-guide 同款样式。
-   颜色 = ink-faint 极低透明度（暗色 10% / 浅色 8%），不干扰阅读。 */
+   颜色 = ink-faint 低透明度（默认 18%，活跃块 45%），不干扰阅读。 */
 .cm-indent-guide,
 .pv-indent-guide {
   border-left: 1px solid color-mix(in srgb, var(--ink-faint) 18%, transparent);
@@ -2637,6 +2736,29 @@ input[type='number']::-webkit-inner-spin-button {
 .cm-folded-line,
 .pv-fold-line-bg {
   background-color: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+/* 只读预览行号列、折叠胶囊与搜索命中（与编辑态 CM_THEME 消费同一组变量） */
+.pv-gutter-col {
+  color: var(--code-gutter);
+}
+.pv-fold-pill {
+  color: var(--ink-soft);
+}
+.pv-fold-pill:hover {
+  color: var(--ink);
+}
+.pv-find-match {
+  background-color: var(--code-match-bg);
+  outline: 1px solid var(--code-match-outline);
+  color: inherit;
+  border-radius: 2px;
+}
+.pv-find-match-current {
+  background-color: var(--code-match-current-bg);
+  outline: 1px solid var(--code-match-current-outline);
+  color: inherit;
+  border-radius: 2px;
 }
 
 /* ============ 当前行行号高亮（VS Code 风格）============ */
@@ -2704,7 +2826,7 @@ input[type='number']::-webkit-inner-spin-button {
   transition: border-color 0.12s;
 }
 .cm-vsf-inputbox:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  border-color: color-mix(in srgb, var(--code-ui-accent) 55%, transparent);
 }
 /* 无结果：输入组红边（VS Code findInput validation；no-match 挂在 input 上，经 :has 上溯）。 */
 .cm-vsf-inputbox:has(> .cm-vsf-no-match) {
@@ -2723,7 +2845,7 @@ input[type='number']::-webkit-inner-spin-button {
   outline: none;
 }
 
-/* Aa / ab / .* 切换钮：默认弱化，激活走品牌金（VS Code 走 focusBorder 蓝）。 */
+/* Aa / ab / .* 切换钮：默认取 --ink-soft（全三肤 AA ≥ 6.1:1），激活走模式感知 --code-ui-accent（纯白冷蓝、其余黑金）。 */
 .cm-vsf-toggle {
   display: flex;
   align-items: center;
@@ -2736,7 +2858,7 @@ input[type='number']::-webkit-inner-spin-button {
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
-  color: var(--ink-faint);
+  color: var(--ink-soft);
   background: transparent;
   border: 1px solid transparent;
   border-radius: 4px;
@@ -2747,9 +2869,9 @@ input[type='number']::-webkit-inner-spin-button {
   background: var(--bg-hover);
 }
 .cm-vsf-toggle.active {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--code-ui-accent);
+  background: var(--code-ui-accent-soft);
+  border-color: color-mix(in srgb, var(--code-ui-accent) 35%, transparent);
 }
 
 /* 匹配计数（VS Code matchesCount）。 */
@@ -2762,7 +2884,7 @@ input[type='number']::-webkit-inner-spin-button {
   margin-left: 3px;
   padding: 2px 0 0 2px;
   font-size: 11px;
-  color: var(--ink-faint);
+  color: var(--ink-soft);
   white-space: nowrap;
 }
 .cm-vsf-no-results {

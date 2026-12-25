@@ -742,7 +742,7 @@ export function NumberedSource({
         if (e.shiftKey) evalSelection();
       }}
     >
-      <div ref={gutterRef} className="pv-gutter-col sticky left-0 z-10 shrink-0 select-none bg-bg pb-2 pt-2 text-right text-ink-faint">
+      <div ref={gutterRef} className="pv-gutter-col sticky left-0 z-10 shrink-0 select-none bg-bg pb-2 pt-2 text-right">
         {topSpacer > 0 && <div style={{ height: topSpacer }} />}
         {slice.map((r) => {
           if (r.kind === 'fold') {
@@ -751,9 +751,9 @@ export function NumberedSource({
                 <Tip content={t('fpExpandRegion')}>
                   <button
                     onClick={() => toggleFold(r.n)}
-                    className="flex w-full items-center justify-end leading-5 text-ink-faint transition hover:text-ink"
+                    className="flex w-full items-center justify-end leading-5 transition hover:text-ink"
                   >
-                    <span className="text-ink-faint/70 tabular-nums">{r.n}</span>
+                    <span className="tabular-nums">{r.n}</span>
                     <span className="flex w-3.5 shrink-0 items-center justify-center">
                       <ChevronRight size={11} />
                     </span>
@@ -776,7 +776,7 @@ export function NumberedSource({
                     <Tip content={t('fpFoldRegion')}>
                       <button
                         onClick={() => toggleFold(r.n)}
-                        className="pv-fold-btn relative flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition after:absolute after:-inset-y-1 after:-left-7 after:-right-1 after:content-[''] hover:bg-bg-hover hover:text-ink"
+                        className="pv-fold-btn relative flex h-5 w-3.5 items-center justify-center rounded transition after:absolute after:-inset-y-1 after:-left-7 after:-right-1 after:content-[''] hover:bg-bg-hover hover:text-ink"
                       >
                         <ChevronDown size={11} />
                       </button>
@@ -819,7 +819,7 @@ export function NumberedSource({
                 <Tip content={t('fpExpandRegion')}>
                   <button
                     onClick={() => toggleFold(r.n)}
-                    className="relative ml-1 flex shrink-0 select-none items-center gap-0.5 self-center rounded px-1.5 font-mono text-[11px] leading-5 text-ink-faint transition after:absolute after:-inset-y-1 after:-inset-x-0.5 after:content-[''] hover:bg-bg-hover hover:text-ink"
+                    className="pv-fold-pill relative ml-1 flex shrink-0 select-none items-center gap-0.5 self-center rounded px-1.5 font-mono text-[11px] leading-5 transition after:absolute after:-inset-y-1 after:-inset-x-0.5 after:content-[''] hover:bg-bg-hover"
                   >
                     <ChevronRight size={10} className="shrink-0" />
                     <span className="tabular-nums">⋯ {r.hidden}</span>
@@ -855,7 +855,7 @@ export function NumberedSource({
                     const el = scrollRef.current;
                     if (el) el.scrollTo({ top: Math.max(0, (s.ln - 1) * PV_ROW_H + PV_TOP_PAD - el.clientHeight / 2), behavior: 'smooth' });
                   }}
-                  className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                  className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-soft transition-colors hover:bg-bg-hover hover:text-ink"
                 >
                   <span className="inline-block whitespace-pre" style={{ paddingLeft: gutterW + 12, transform: `translateX(${-scrollLeft}px)` }}>
                     {s.text}
@@ -989,7 +989,7 @@ export function EditorStatusBar({
           ? 'text-err'
           : 'text-info';
   return (
-    <div data-editor-status-bar="" className={`flex items-center gap-3 border-t border-line/40 bg-bg px-3 py-[3px] font-mono text-[10.5px] text-ink-faint ${className ?? ''}`}>
+    <div data-editor-status-bar="" className={`flex items-center gap-3 border-t border-line/40 bg-bg px-3 py-[3px] font-mono text-[10.5px] text-ink-soft ${className ?? ''}`}>
       <span className="tabular-nums">{t('fpLnCol', { ln: stat.line, col: stat.col })}</span>
       {stat.selLen > 0 && <span className="tabular-nums">{t('fpSelected', { n: stat.selLen })}</span>}
       <span className="ml-auto">{ext ? ext.toUpperCase() : t('fpPlainText')}</span>
