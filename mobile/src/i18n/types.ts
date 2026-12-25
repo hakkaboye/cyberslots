@@ -568,7 +568,6 @@ export interface MobileOnlyTranslations {
   catGeneral: string;
   catAppearance: string;
   catPermissions: string;
-  catContext: string;
   catEngines: string;
   catNotifications: string;
   catTools: string;
@@ -614,6 +613,7 @@ export interface MobileOnlyTranslations {
   verboseTranscriptHint: string;
   verboseTranscriptAllEngines: string;
   verboseTranscriptMasterCount: string;
+  htmlPreviewSection: string;
   htmlPreviewEnabled: string;
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;

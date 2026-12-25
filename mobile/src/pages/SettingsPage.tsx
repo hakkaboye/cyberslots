@@ -69,7 +69,10 @@ import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
 import { mergeComposerLayout, type ComposerLayout } from '@shared/composerLayout';
 import { setAllVerbose, verboseMasterState } from '@shared/transcriptFold';
-import { hiddenModelsDeltaWrite, resolveHiddenModelsDeltaPatch } from '@shared/remote';
+import { hiddenModelsDeltaWrite, normalizeBuildChannel, resolveHiddenModelsDeltaPatch, type BuildChannel } from '@shared/remote';
+// 手机端自身构建元数据（版本号 / 构建时间 / 构建来源）：设置页「设备」卡片数据源，
+// 构建期由 mobile/vite.config.ts 注入。
+import { MOBILE_BUILD_INFO } from '../buildInfo';
 import type { EngineId, EngineInfo, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
@@ -85,7 +88,27 @@ function encodeBase64Url(json: string): string {
 /** 引擎显示名 —— 直接用 `@shared/types` 的单一真源 `engineDisplayLabel`：
  *  别名安全（宿主仍旧版时 `omp-rpc` 也显示为「Oh My Pi」），未知 id 原样返回。 */
 
-type Category = 'general' | 'appearance' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
+type Category = 'general' | 'appearance' | 'permissions' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
+
+/** 「设备与主机信息」卡片的行标识（刷新按钮按 id 挂载，不靠 label 文本比对）。 */
+type InfoRowId =
+  | 'mobileVersion'
+  | 'mobileBuildTime'
+  | 'hostName'
+  | 'desktopVersion'
+  | 'desktopBuildTime'
+  | 'protocolVersion'
+  | 'relayUrl'
+  | 'deviceName'
+  | 'deviceId';
+
+interface InfoRow {
+  id: InfoRowId;
+  label: string;
+  value: string;
+  /** 构建来源徽标文案（本地构建 / Release）；无来源时为空串，不渲染徽标。 */
+  channel?: string;
+}
 
 /** 引擎目录 RPC 显式超时：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
  *  实测 4–46s，吃默认 20s 会被砍掉（同 RPC 的 CronSheet/RaceFireSheet 都写了 30s）。 */
@@ -118,13 +141,18 @@ const CATEGORIES: CategoryItem[] = [
   { id: 'general', key: 'catGeneral' },
   { id: 'appearance', key: 'catAppearance' },
   { id: 'permissions', key: 'catPermissions' },
-  { id: 'context', key: 'catContext' },
   { id: 'engines', key: 'catEngines' },
   { id: 'race', key: 'settingsRace' },
   { id: 'notifications', key: 'catNotifications' },
   { id: 'tools', key: 'catTools' },
   { id: 'info', key: 'catDevice' },
 ];
+
+/** 收敛浏览状态到合法页签：`Category` 联合若新增了成员却漏写进 `CATEGORIES`（漂移），
+ *  回贴时落到无效值会整页空白无高亮；统一收敛回通用页兜底。 */
+function resolveSavedCategory(id: Category): Category {
+  return CATEGORIES.some((c) => c.id === id) ? id : 'general';
+}
 
 export function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
   // 与服务端共用权威 delta resolver：命令字段先合并并剥离，绝不污染本地 settings。
@@ -633,7 +661,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 初值吃模块级记忆：返回设置页回到离开前停留的分类（soft keep-alive，见模块顶部注释）。
   // 深链（如会话内「去引擎设置修改」）在**初值**就落到引擎页 —— 若等 effect 再改，
   // 首帧会先画出旧分类页与旧滚动位置、下一帧才切走（可见地闪一下）。
-  const [category, setCategory] = useState<Category>(focusEngine ? 'engines' : savedCategory);
+  const [category, setCategory] = useState<Category>(focusEngine ? 'engines' : resolveSavedCategory(savedCategory));
   const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? filterKnownEngineIds(settings?.engineOrder ?? [])[0] ?? 'codex');
   // 引擎页两处列表（排序行 / 默认模型胶囊）同源收敛：旧宿主投影的已退役 id
   // 字形与展示名都已删除，留着就是「原始 id + 空白图标」的幽灵行（契约 447）。
@@ -745,14 +773,33 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     void updateSettings(patch);
   };
 
-  const rows: Array<[string, string]> = [
-    [t('buildTime'), formatBuildTime(__BUILD_AT__)],
-    [t('hostName'), hostInfo?.hostName ?? ''],
-    [t('desktopVersion'), hostInfo?.appVersion ?? ''],
-    [t('protocolVersion'), String(settings ? 1 : '')],
-    [t('relayUrlText'), relayUrl],
-    [t('deviceNameText'), deviceName],
-    [t('deviceIdText'), deviceId || ''],
+  const channelLabel = (channel: BuildChannel | null): string =>
+    channel === 'release' ? t('buildChannelRelease') : channel === 'local' ? t('buildChannelLocal') : '';
+  const versionLabel = (version: string | undefined): string =>
+    version ? (version.startsWith('v') ? version : `v${version}`) : '';
+  const rows: InfoRow[] = [
+    {
+      id: 'mobileVersion',
+      label: t('mobileVersion'),
+      value: versionLabel(MOBILE_BUILD_INFO.version),
+      channel: channelLabel(MOBILE_BUILD_INFO.channel),
+    },
+    { id: 'mobileBuildTime', label: t('mobileBuildTime'), value: formatBuildTime(MOBILE_BUILD_INFO.buildAt) },
+    { id: 'hostName', label: t('hostName'), value: hostInfo?.hostName ?? '' },
+    {
+      id: 'desktopVersion',
+      label: t('desktopVersion'),
+      value: versionLabel(hostInfo?.appVersion),
+      channel: channelLabel(normalizeBuildChannel(hostInfo?.channel)),
+    },
+    // 旧桌面不下发构建时间 → 整行不渲染（留一行空白会让人以为「桌面没构建过」）。
+    ...(hostInfo?.buildAt
+      ? [{ id: 'desktopBuildTime' as const, label: t('desktopBuildTime'), value: formatBuildTime(hostInfo.buildAt) }]
+      : []),
+    { id: 'protocolVersion', label: t('protocolVersion'), value: String(settings ? 1 : '') },
+    { id: 'relayUrl', label: t('relayUrlText'), value: relayUrl },
+    { id: 'deviceName', label: t('deviceNameText'), value: deviceName },
+    { id: 'deviceId', label: t('deviceIdText'), value: deviceId || '' },
   ];
 
   const copyTransferCode = async (): Promise<void> => {
@@ -1066,6 +1113,25 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 )}
               </SettingGroup>
             </Section>
+
+            {/* HTML 实时预览与外部资源：与桌面同归「通用」页（桌面无独立「上下文」页签）。
+                独立「HTML 预览」分组标题，不复用 catGeneral 以免同屏出现两枚「通用」。 */}
+            <Section title={t('htmlPreviewSection')}>
+              <SettingGroup>
+                <SettingRow label={t('htmlPreviewEnabled')} hint={t('htmlPreviewEnabledHint')}>
+                  <Toggle
+                    checked={settings.htmlPreviewEnabled !== false}
+                    onChange={(v) => commit({ htmlPreviewEnabled: v })}
+                  />
+                </SettingRow>
+                <SettingRow label={t('htmlPreviewExternalResources')} hint={t('htmlPreviewExternalResourcesHint')}>
+                  <Toggle
+                    checked={settings.htmlPreviewExternalResources === true}
+                    onChange={(v) => commit({ htmlPreviewExternalResources: v })}
+                  />
+                </SettingRow>
+              </SettingGroup>
+            </Section>
           </>
         )}
 
@@ -1086,6 +1152,15 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       setThemeMode(nextTheme);
                       commit({ mobileTheme: nextTheme });
                     }}
+                  />
+                </SettingRow>
+                {/* 代码折叠行数：与桌面同归「外观」页（桌面无独立「上下文」页签）。 */}
+                <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
+                  <NumberField
+                    value={settings.codeCollapseThreshold ?? 20}
+                    min={0}
+                    max={200}
+                    onCommit={(codeCollapseThreshold) => commit({ codeCollapseThreshold })}
                   />
                 </SettingRow>
               </SettingGroup>
@@ -1132,35 +1207,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   <Toggle
                     checked={!!settings.workspaceAutoTrust}
                     onChange={(v) => commit({ workspaceAutoTrust: v })}
-                  />
-                </SettingRow>
-              </SettingGroup>
-            </Section>
-          </>
-        )}
-
-        {category === 'context' && (
-          <>
-            <Section title={t('catContext')}>
-              <SettingGroup>
-                <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
-                  <NumberField
-                    value={settings.codeCollapseThreshold ?? 20}
-                    min={0}
-                    max={200}
-                    onCommit={(codeCollapseThreshold) => commit({ codeCollapseThreshold })}
-                  />
-                </SettingRow>
-                <SettingRow label={t('htmlPreviewEnabled')} hint={t('htmlPreviewEnabledHint')}>
-                  <Toggle
-                    checked={settings.htmlPreviewEnabled !== false}
-                    onChange={(v) => commit({ htmlPreviewEnabled: v })}
-                  />
-                </SettingRow>
-                <SettingRow label={t('htmlPreviewExternalResources')} hint={t('htmlPreviewExternalResourcesHint')}>
-                  <Toggle
-                    checked={settings.htmlPreviewExternalResources === true}
-                    onChange={(v) => commit({ htmlPreviewExternalResources: v })}
                   />
                 </SettingRow>
               </SettingGroup>
@@ -1671,17 +1717,22 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           <>
             <Section title={t('deviceInfo')}>
               <SettingGroup>
-                {rows.map(([k, v]) => (
+                {rows.map((row) => (
                   <div
-                    key={k}
+                    key={row.id}
                     className="flex items-center justify-between gap-3 px-4 py-3 text-[12.5px]"
                   >
-                    <span className="shrink-0 text-ink-soft">{k}</span>
+                    <span className="shrink-0 text-ink-soft">{row.label}</span>
                     <div className="flex min-w-0 items-center justify-end gap-1.5">
-                      <span className="truncate font-mono text-[11.5px] text-ink" title={v}>
-                        {v}
+                      <span className="truncate font-mono text-[11.5px] text-ink" title={row.value}>
+                        {row.value}
                       </span>
-                      {k === t('buildTime') && (
+                      {row.channel && (
+                        <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-bg-active px-2 text-[10px] font-medium text-ink-soft">
+                          {row.channel}
+                        </span>
+                      )}
+                      {row.id === 'mobileBuildTime' && (
                         <button
                           type="button"
                           onClick={async () => {

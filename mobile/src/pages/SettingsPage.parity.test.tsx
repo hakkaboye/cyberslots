@@ -2,9 +2,9 @@
  * @vitest-environment jsdom
  *
  * 手机端设置跨端补齐回归（本次「手机端设置做全」新增项）：
- * - 通用：错误自动重试（无人值守跑任务）/ 费用显示币种与汇率；
+ * - 通用：错误自动重试（无人值守跑任务）/ 费用显示币种与汇率 / HTML 实时预览与外部资源；
  * - 权限：未信任目录自动信任；
- * - 上下文：代码折叠行数、HTML 实时预览两个开关；
+ * - 外观：代码折叠行数（与桌面同归外观页，桌面无独立「上下文」页签）；
  * - 工具：DSH 总开关与终端滚动历史开关已下架（引擎默认启用 / 终端回放恒开）。
  * 断言落在 settings.update 的实际 patch 上（这些字段必须真的发给桌面）。
  */
@@ -67,6 +67,11 @@ describe('SettingsPage 跨端设置补齐', () => {
   const toggleFor = (label: string): HTMLButtonElement | undefined =>
     Array.from(host.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')).find((b) =>
       ((b.parentElement?.parentElement?.textContent ?? '') as string).includes(label),
+    );
+  // 按行文案定位 input：外观/通用页可能有多个 input，下标 [0] 取错会假阳。
+  const inputFor = (label: string): HTMLInputElement | undefined =>
+    Array.from(host.querySelectorAll<HTMLInputElement>('input')).find((i) =>
+      ((i.parentElement?.parentElement?.textContent ?? '') as string).includes(label),
     );
   const flush = async (): Promise<void> => {
     await act(async () => {
@@ -164,16 +169,37 @@ describe('SettingsPage 跨端设置补齐', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ workspaceAutoTrust: true });
   });
 
-  it('上下文：代码折叠行数发出 patch', async () => {
-    await openCategory('上下文');
-    const collapseInput = host.querySelectorAll('input')[0];
-    await setInput(collapseInput as HTMLInputElement, '40');
-    await blur(collapseInput as HTMLInputElement);
+  it('页签：「上下文」已下架，三项按桌面归属搬家', async () => {
+    // 顶部 tab 条不再渲染「上下文」按钮（防有人把页签加回）。
+    await openCategory('外观');
+    expect(buttonsIn('上下文')).toHaveLength(0);
+    // 代码折叠行数归外观页，且外观页不该再有 HTML 预览开关。
+    expect(inputFor('代码折叠行数')).toBeDefined();
+    expect(toggleFor('HTML 实时预览')).toBeUndefined();
+    // HTML 预览两项归通用页，且通用页不该再有代码折叠输入框。
+    await openCategory('通用');
+    expect(toggleFor('HTML 实时预览')).toBeDefined();
+    expect(toggleFor('预览默认允许外部资源')).toBeDefined();
+    expect(inputFor('代码折叠行数')).toBeUndefined();
+    // 防「HTML 预览」分组标题被改回 catGeneral → 同屏出现两枚「通用」。
+    // Section 标题取自 <section> 的首个 <div>（见 SettingsPage 的 Section 组件）。
+    const sectionTitles = Array.from(host.querySelectorAll('section > div:first-child')).map((d) =>
+      (d.textContent ?? '').trim(),
+    );
+    expect(sectionTitles.filter((t) => t === '通用')).toHaveLength(1);
+    expect(sectionTitles.filter((t) => t === 'HTML 预览')).toHaveLength(1);
+  });
+
+  it('外观：代码折叠行数发出 patch', async () => {
+    await openCategory('外观');
+    const collapseInput = inputFor('代码折叠行数');
+    await setInput(collapseInput, '40');
+    await blur(collapseInput);
     expect(updateSettings).toHaveBeenLastCalledWith({ codeCollapseThreshold: 40 });
   });
 
   it('HTML 预览：总开关与外部资源默认开关都真的发出 patch', async () => {
-    await openCategory('上下文');
+    await openCategory('通用');
     // 默认开启：点一下就关闭
     await click(toggleFor('HTML 实时预览'));
     expect(updateSettings).toHaveBeenLastCalledWith({ htmlPreviewEnabled: false });
