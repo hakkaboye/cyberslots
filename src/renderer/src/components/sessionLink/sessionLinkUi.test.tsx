@@ -35,6 +35,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { useToastStore } from '../../store/toastStore';
 import ChipInput, { type ChipInputHandle } from '../ChipInput';
+import Composer from '../Composer';
 import { SessionLinkSection } from '../SettingsSessionLink';
 import { UserMessageFlagBadge } from '../UserMessageFlagBadge';
 import MessageItem from '../MessageItem';
@@ -50,9 +51,13 @@ import { SessionLinkPopover } from './SessionLinkPopover';
 import { openLinkedSessionTarget } from './sessionLinkJump';
 import { UserSessionLinkRow } from './UserSessionLinkRow';
 import {
+  SESSION_NODE_MIME,
   applySessionLinkZoomHandover,
+  bindWindowDragEndOrDeferredDropCleanup,
   buildSessionDragPayload,
+  clearActiveSessionDrag,
   resolveDroppedSessionLinkDraft,
+  startSessionNodeDrag,
   type ZoomHandoverDraftStore,
 } from '../../utils/sessionDrag';
 import { useMissionCardSessionLink } from './useMissionCardSessionLink';
@@ -1224,11 +1229,26 @@ describe('sessionLink desktop UI & chip primitives', () => {
       } as unknown as ReactDragEvent<HTMLDivElement>);
     });
     expect(hookRes.slDragOver).toBe(true);
-    act(() => {
-      window.dispatchEvent(new Event('drop', { bubbles: true }));
-    });
-    expect(hookRes.slDragOver).toBe(false);
-    expect(leaseOnDropSpy).toHaveBeenCalled();
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+      });
+      // Capture-phase drop must defer cleanup to macrotask (never sync or microtask)
+      // so React 18 root bubble onDrop runs before any overlay unmount or lease release.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(hookRes.slDragOver).toBe(true);
+      expect(leaseOnDropSpy).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(0);
+      });
+      expect(hookRes.slDragOver).toBe(false);
+      expect(leaseOnDropSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Cross-workspace drop shows toast when disabled in settings
     useToastStore.setState({ active: null });
@@ -2572,6 +2592,276 @@ describe('sessionLink desktop UI & chip primitives', () => {
     } finally {
       useChatStore.setState({ settings: prevSettings, sessions: prevSessions } as never);
       useSessionLinkStore.setState({ records: prevRecords });
+    }
+  });
+
+  it('defers window capture drop cleanup to macrotask so ComposerDropZones & card child onDrop survive React 18 SyncLane', async () => {
+    // 1) Guard unit contract: window capture drop must run on macrotask only (never sync or microtask),
+    //    while cancelPendingDrop / dragend / dispose prevent stale fires.
+    vi.useFakeTimers();
+    try {
+      const cleanupSpy = vi.fn();
+      const guard = bindWindowDragEndOrDeferredDropCleanup(cleanupSpy);
+      try {
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        expect(cleanupSpy).not.toHaveBeenCalled();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(cleanupSpy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+
+        // cancelPendingDrop suppresses scheduled macrotask cleanup
+        cleanupSpy.mockClear();
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        guard.cancelPendingDrop();
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).not.toHaveBeenCalled();
+
+        // dragend runs synchronously once and cancels any pending drop timer
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        window.dispatchEvent(new Event('dragend', { bubbles: true }));
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        guard.dispose();
+      }
+      cleanupSpy.mockClear();
+      window.dispatchEvent(new Event('drop', { bubbles: true }));
+      window.dispatchEvent(new Event('dragend', { bubbles: true }));
+      vi.advanceTimersByTime(0);
+      expect(cleanupSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2) Full Composer mount: session drag into read & dispatch drop zones inserts chips cleanly,
+    //    window capture drop does not unmount ComposerDropZones before macrotask, external drop
+    //    cleans up on macrotask, and immediate re-entry cancels pending macrotask cleanup.
+    const origMatchMedia = window.matchMedia;
+    if (!window.matchMedia) {
+      window.matchMedia = ((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+    }
+    const prevScrollIntoView = window.HTMLElement.prototype.scrollIntoView;
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    Object.assign(window.cyberslots, {
+      sessionChangesList: vi.fn(async () => []),
+      sessionShadowRefusal: vi.fn(async () => null),
+      worktreeMergePrecheck: vi.fn(async () => ({ entries: [], dirty: false, mergeable: false, nothingToMerge: true })),
+      cronList: vi.fn(async () => []),
+      sessionSwarmBoard: vi.fn(async () => ({ posts: [], total: 0 })),
+      onAntigravityAccountsUpdated: vi.fn(() => () => undefined),
+      promptsList: vi.fn(async () => []),
+      sessionLinkListCandidates: vi.fn(async () => ({ items: [] })),
+    });
+    const hostMeta = baseSession('s1', 'Host Session', { cwd: '/repo', chatMode: 'work' });
+    const srcMeta = baseSession('s2', 'Target Chat', { cwd: '/repo', chatMode: 'work' });
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        sendKey: 'enter',
+        workspaces: [],
+        browserUse: { enabled: false },
+        computerUse: false,
+        defaultPermissionMode: 'default',
+        composerLayout: {},
+      } as never,
+      sessions: [hostMeta, srcMeta],
+      activeSessionId: 's1',
+      ui: {
+        s1: {
+          hydrated: true,
+          messages: [],
+          models: { current: 'sonnet', available: ['sonnet'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+          usage: { used: 0, size: 1000 },
+        },
+      },
+      drafts: {},
+      draftAttachments: {},
+      draftSegments: {},
+      selections: {},
+      queues: {},
+    } as never);
+    useSessionLinkStore.setState({
+      settings: { ...DEFAULT_SESSION_LINK_SETTINGS, enabled: true },
+      drafts: {},
+    });
+
+    try {
+      const makeSessionDataTransfer = (source: SessionMeta): DataTransfer => {
+        const serialized = JSON.stringify(buildSessionDragPayload(source, source.title, 'sidebar'));
+        return {
+          types: [SESSION_NODE_MIME],
+          dropEffect: 'none',
+          effectAllowed: 'copyLink',
+          setData: () => {},
+          getData: (mime: string) => (mime === SESSION_NODE_MIME ? serialized : ''),
+          files: [],
+        } as unknown as DataTransfer;
+      };
+      const makeDragEvent = (type: string, dt: DataTransfer, clientX = 40): Event => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'dataTransfer', { value: dt });
+        Object.defineProperty(ev, 'clientX', { value: clientX });
+        return ev;
+      };
+      const primeDrag = (source: SessionMeta): DataTransfer => {
+        const dt = makeSessionDataTransfer(source);
+        startSessionNodeDrag({ dataTransfer: dt } as unknown as ReactDragEvent<HTMLElement>, source, source.title, 'sidebar');
+        return dt;
+      };
+
+      const composerEl = mountNode(<Composer sessionId="s1" />);
+      const card = composerEl.querySelector<HTMLElement>('[data-composer-card]')!;
+      expect(card).not.toBeNull();
+
+      // 2a) Drag into Composer -> drop on read zone inserts read chip and hides overlay
+      const dtRead = primeDrag(srcMeta);
+      act(() => {
+        card.dispatchEvent(makeDragEvent('dragenter', dtRead, 20));
+      });
+      const readZone = composerEl.querySelector<HTMLElement>('[data-drop-zone="read"]')!;
+      expect(readZone).not.toBeNull();
+
+      // Verify window capture drop does NOT synchronously unmount readZone before React bubble listener sees it
+      let connectedAtDocCapture = false;
+      const docCaptureProbe = (): void => {
+        connectedAtDocCapture = readZone.isConnected;
+      };
+      document.addEventListener('drop', docCaptureProbe, true);
+      try {
+        act(() => {
+          readZone.dispatchEvent(makeDragEvent('drop', dtRead, 20));
+        });
+      } finally {
+        document.removeEventListener('drop', docCaptureProbe, true);
+      }
+      expect(connectedAtDocCapture).toBe(true);
+      expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+      const afterRead = useSessionLinkStore.getState().getDraftLinks('s1');
+      expect(afterRead).toHaveLength(1);
+      expect(afterRead[0]).toMatchObject({ targetSessionId: 's2', mode: 'read' });
+      expect(composerEl.querySelector(`[data-link-id="${afterRead[0]!.id}"]`)).not.toBeNull();
+
+      // 2b) Drag into Composer -> drop on dispatch zone inserts/updates dispatch chip
+      const dtDispatch = primeDrag(srcMeta);
+      act(() => {
+        card.dispatchEvent(makeDragEvent('dragenter', dtDispatch, 180));
+      });
+      const dispatchZone = composerEl.querySelector<HTMLElement>('[data-drop-zone="dispatch"]')!;
+      expect(dispatchZone).not.toBeNull();
+      act(() => {
+        dispatchZone.dispatchEvent(makeDragEvent('drop', dtDispatch, 180));
+      });
+      expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+      const afterDispatch = useSessionLinkStore.getState().getDraftLinks('s1');
+      expect(afterDispatch.some((l) => l.targetSessionId === 's2' && l.mode === 'dispatch')).toBe(true);
+
+      // 2c) External drop elsewhere without dragend: overlay stays across microtask, clears on macrotask
+      vi.useFakeTimers();
+      try {
+        const dtOutside = primeDrag(srcMeta);
+        act(() => {
+          card.dispatchEvent(makeDragEvent('dragenter', dtOutside, 20));
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          window.dispatchEvent(new Event('drop', { bubbles: true }));
+        });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+
+        // 2d) New dragenter before macrotask cancels pending drop cleanup
+        const dtReenter = primeDrag(srcMeta);
+        act(() => {
+          card.dispatchEvent(makeDragEvent('dragenter', dtReenter, 20));
+        });
+        act(() => {
+          window.dispatchEvent(new Event('drop', { bubbles: true }));
+          card.dispatchEvent(makeDragEvent('dragenter', dtReenter, 20));
+        });
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          window.dispatchEvent(new Event('dragend', { bubbles: true }));
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+
+        // 3) useMissionCardSessionLink conditional child drop zone stays mounted through drop & clears on macrotask
+        const leaseOnDrop = vi.fn();
+        const childDropSpy = vi.fn();
+        let cardHook!: ReturnType<typeof useMissionCardSessionLink>;
+        function ConditionalZoneCard(): JSX.Element {
+          cardHook = useMissionCardSessionLink({
+            meta: hostMeta,
+            leaseHandlers: { onDragLeave: vi.fn(), onDrop: leaseOnDrop },
+          });
+          return (
+            <div data-mc-card-test="" onDragOver={cardHook.onSessionLinkDragOver} onDrop={cardHook.onSessionLinkDrop}>
+              {cardHook.slDragOver && (
+                <div
+                  data-card-conditional-zone=""
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    childDropSpy(leaseOnDrop.mock.calls.length);
+                  }}
+                />
+              )}
+            </div>
+          );
+        }
+        const cardEl = mountNode(<ConditionalZoneCard />);
+        const dtCard = primeDrag(srcMeta);
+        act(() => {
+          cardHook.onSessionLinkDragOver({
+            dataTransfer: dtCard,
+            preventDefault: () => {},
+          } as unknown as ReactDragEvent<HTMLDivElement>);
+        });
+        const condZone = cardEl.querySelector<HTMLElement>('[data-card-conditional-zone]')!;
+        expect(condZone).not.toBeNull();
+        act(() => {
+          condZone.dispatchEvent(makeDragEvent('drop', dtCard, 20));
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(childDropSpy).toHaveBeenCalledWith(0);
+        expect(leaseOnDrop).not.toHaveBeenCalled();
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(cardHook.slDragOver).toBe(false);
+        expect(leaseOnDrop).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      clearActiveSessionDrag();
+      window.matchMedia = origMatchMedia;
+      window.HTMLElement.prototype.scrollIntoView = prevScrollIntoView;
     }
   });
 });

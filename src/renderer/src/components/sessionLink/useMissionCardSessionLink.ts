@@ -16,12 +16,14 @@ import { useRaceStore } from '../../store/raceStore';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { showToast } from '../../store/toastStore';
 import {
+  bindWindowDragEndOrDeferredDropCleanup,
   clearActiveSessionDrag,
   getActiveSessionDrag,
   isActiveSessionDragAllowed,
   isSessionDragTransfer,
   parseSessionDragPayload,
   resolveDroppedSessionLinkDraft,
+  type WindowDragCleanupGuard,
 } from '../../utils/sessionDrag';
 
 export interface MissionCardLeaseDropBridge {
@@ -62,6 +64,7 @@ export function useMissionCardSessionLink({
 
   const leaseRef = useRef(leaseHandlers);
   leaseRef.current = leaseHandlers;
+  const dragCleanupRef = useRef<WindowDragCleanupGuard | null>(null);
 
   useEffect(() => {
     if (suppressInspect && slInspectId !== null) {
@@ -76,17 +79,17 @@ export function useMissionCardSessionLink({
   }, [slInspectId, slDrafts]);
 
   // 内嵌 Composer 会 stopPropagation drop，原生取消也会吞 leave：capture 阶段监听 window 的 drop/dragend 保证高亮与租约双清。
+  // drop 清理延后至下一宏任务，避免 React 18 在原生 capture 与 root 冒泡之间提前卸载子落区或释放租约迁移卡片。
   useEffect(() => {
     if (!slDragOver) return;
-    const clear = (): void => {
+    const guard = bindWindowDragEndOrDeferredDropCleanup(() => {
       setSlDragOver(false);
       leaseRef.current.onDrop();
-    };
-    window.addEventListener('dragend', clear);
-    window.addEventListener('drop', clear, true);
+    });
+    dragCleanupRef.current = guard;
     return () => {
-      window.removeEventListener('dragend', clear);
-      window.removeEventListener('drop', clear, true);
+      guard.dispose();
+      if (dragCleanupRef.current === guard) dragCleanupRef.current = null;
     };
   }, [slDragOver]);
 
@@ -98,17 +101,20 @@ export function useMissionCardSessionLink({
       return;
     }
     e.preventDefault();
+    dragCleanupRef.current?.cancelPendingDrop();
     e.dataTransfer.dropEffect = 'copy';
     if (!slDragOver) setSlDragOver(true);
   };
 
   const onSessionLinkDragLeave = (e: ReactDragEvent<HTMLDivElement>): void => {
     if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    dragCleanupRef.current?.cancelPendingDrop();
     setSlDragOver(false);
     leaseHandlers.onDragLeave();
   };
 
   const onSessionLinkDrop = (e: ReactDragEvent<HTMLDivElement>): void => {
+    dragCleanupRef.current?.cancelPendingDrop();
     setSlDragOver(false);
     leaseHandlers.onDrop();
     if (meta.archived || slHostLocked || !slSettings.enabled || !isSessionDragTransfer(e.dataTransfer)) return;

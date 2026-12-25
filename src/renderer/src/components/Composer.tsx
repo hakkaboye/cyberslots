@@ -86,6 +86,7 @@ import { PromptPickerPopover, PromptTriggerButton } from './composer/PromptPicke
 import { PromptEditorDialog } from './composer/PromptEditorDialog';
 import { SessionLinkLoopRail, useSessionLinkLoopRailVisible } from './sessionLink/SessionLinkLoopRail';
 import {
+  bindWindowDragEndOrDeferredDropCleanup,
   clearActiveSessionDrag,
   getActiveSessionDrag,
   isActiveSessionDragAllowed,
@@ -93,6 +94,7 @@ import {
   parseSessionDragPayload,
   resolveDroppedSessionLinkDraft,
   resolvePastedSessionLinkDraft,
+  type WindowDragCleanupGuard,
 } from '../utils/sessionDrag';
 import { activeFirstRoots } from '../workspaceContext';
 import PlanWidget from './PlanWidget';
@@ -345,10 +347,12 @@ function Composer({
   const [dragZone, setDragZone] = useState<ComposerSessionDropZone | null>(null);
   const [dragArchivedSource, setDragArchivedSource] = useState(false);
   const dragDepthRef = useRef(0);
+  const dragCleanupRef = useRef<WindowDragCleanupGuard | null>(null);
   useEffect(() => {
     setActiveLinkId(null);
     setSessionLinkPickerOpen(false);
     setPromptPickerOpen(false);
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
   }, [sessionId]);
@@ -380,15 +384,14 @@ function Composer({
     }
   }, [draftSessionLinks, sessionId, archived, hostRaceLocked]);
   useEffect(() => {
-    const clearDragOverlay = (): void => {
+    const guard = bindWindowDragEndOrDeferredDropCleanup(() => {
       dragDepthRef.current = 0;
       setDragZone(null);
-    };
-    window.addEventListener('dragend', clearDragOverlay);
-    window.addEventListener('drop', clearDragOverlay, true);
+    });
+    dragCleanupRef.current = guard;
     return () => {
-      window.removeEventListener('dragend', clearDragOverlay);
-      window.removeEventListener('drop', clearDragOverlay, true);
+      guard.dispose();
+      if (dragCleanupRef.current === guard) dragCleanupRef.current = null;
     };
   }, []);
   const cancelSession = useChatStore((s) => s.cancelSession);
@@ -757,6 +760,7 @@ function Composer({
   );
 
   const handleSessionLinkDrop = (zone: ComposerSessionDropZone, e: React.DragEvent<HTMLDivElement>): void => {
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
     clearActiveSessionDrag();
@@ -804,6 +808,7 @@ function Composer({
       return;
     }
     e.preventDefault();
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current += 1;
     setDragArchivedSource(Boolean(activeDrag?.archived));
     setDragZone(resolveComposerDropZone(e, expandSlotRef.current));
@@ -823,6 +828,7 @@ function Composer({
         if (dragZone !== null) setDragZone(null);
         return;
       }
+      dragCleanupRef.current?.cancelPendingDrop();
       const nextZone = resolveComposerDropZone(e, expandSlotRef.current);
       const blocked = Boolean(activeDrag?.archived) && nextZone === 'dispatch';
       e.dataTransfer.dropEffect = blocked ? 'none' : 'copy';
@@ -846,6 +852,7 @@ function Composer({
       handleSessionLinkDrop(zone, e);
       return;
     }
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
     media.onDrop(e);
@@ -861,6 +868,7 @@ function Composer({
             onZoneHover={setDragZone}
             onDropZone={handleSessionLinkDrop}
             onCancelDrop={() => {
+              dragCleanupRef.current?.cancelPendingDrop();
               dragDepthRef.current = 0;
               setDragZone(null);
             }}
