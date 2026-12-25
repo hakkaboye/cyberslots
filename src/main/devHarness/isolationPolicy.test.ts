@@ -1,10 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
+import type { SessionMeta } from '@shared/types';
 
 import { ENGINE_ISOLATION_MATRIX, harnessEngineEnv, sanitizedHarnessEnv } from './engineIsolation';
 import {
@@ -12,9 +13,13 @@ import {
   assertHarnessRpcAllowed,
   beginHarnessIpc,
   configureHarnessIsolation,
+  configureHarnessSafeStorage,
+  configureHarnessWorkspaceAccess,
   endHarnessIpc,
   HarnessIsolationError,
   harnessEnabled,
+  harnessOwnedRaceIds,
+  seedHarnessOwnedRaces,
   seedHarnessOwnedSessions,
   setHarnessRunLease,
   trackHarnessIpcResult,
@@ -23,7 +28,33 @@ import {
 
 let root = '';
 let sandbox = '';
+let userData = '';
+let sessionMetas = new Map<string, SessionMeta>();
+let workspaceFolders = new Map<string, string[]>();
 let defaultAppDescriptor: PropertyDescriptor | undefined;
+
+function makeMeta(id: string, cwd: string, extra: Partial<SessionMeta> = {}): SessionMeta {
+  return {
+    id,
+    engine: 'kimi',
+    title: id,
+    cwd,
+    chatMode: 'work',
+    modelId: 'synthetic',
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+    ...extra,
+  };
+}
+
+function ownSession(meta: SessionMeta): void {
+  sessionMetas.set(meta.id, meta);
+  trackHarnessIpcResult(IPC.sessionCreate, { id: meta.id });
+}
 
 beforeEach(() => {
   defaultAppDescriptor = Object.getOwnPropertyDescriptor(process, 'defaultApp');
@@ -31,7 +62,15 @@ beforeEach(() => {
   vi.stubEnv('CS_TEST_HARNESS', '1');
   root = mkdtempSync(join(tmpdir(), 'cs-harness-policy-'));
   sandbox = join(root, 'sandboxes');
+  userData = join(root, 'userdata');
+  sessionMetas = new Map();
+  workspaceFolders = new Map();
   configureHarnessIsolation({ bootId: 'boot-test', profileDir: root, sandboxDir: sandbox });
+  configureHarnessWorkspaceAccess({
+    userDataDir: userData,
+    metaOf: (sessionId) => sessionMetas.get(sessionId),
+    workspaceFoldersById: (workspaceId) => workspaceFolders.get(workspaceId),
+  });
 });
 
 afterEach(() => {
@@ -123,7 +162,7 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessRpcAllowed('session.list', {})).toThrow('disabled');
     vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: '/real-project' })).toThrow(HarnessIsolationError);
-    expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, workspaceId: 'real-workspace' })).toThrow('workspace creation');
+    expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, workspaceId: 'real-workspace' })).toThrow(HarnessIsolationError);
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, worktree: true })).toThrow('worktree creation');
     expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 's1' })).toThrow('allowlist');
     expect(() => assertHarnessRpcAllowed('settings.update', { browserUse: { mode: 'everyday' } })).toThrow('validated');
@@ -246,6 +285,102 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessRpcAllowed('sidechat.close', { sessionId: 'mobile-branch-1' })).toThrow('not in the Harness allowlist');
   });
 
+  it('Workspace 创建与绑定逐根校验，Worktree 创建仍默认拒绝', () => {
+    const a = join(sandbox, 'a');
+    const b = join(sandbox, 'b');
+    workspaceFolders.set('ws-ok', [a, b]);
+    workspaceFolders.set('ws-bad', [a, '/real-project']);
+    expect(() => assertHarnessIpcAllowed(IPC.workspaceCreate, [{ folders: [a, b] }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.workspaceCreate, [{ folders: [a, '/real-project'] }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionCreate, [{ cwd: a, workspaceId: 'ws-ok' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionCreate, [{ cwd: a, workspaceId: 'ws-bad' }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionCreate, [{ cwd: a, workspaceId: 'ws-missing' }])).toThrow('workspace folders are unavailable');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionCreate, [{ cwd: a, worktree: { mode: 'new' } }])).toThrow('worktree is disabled');
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeInspect, [{ workspaceId: 'ws-ok' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeInspect, [{ workspaceId: 'ws-bad' }])).toThrow('outside the Harness sandbox');
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    expect(() => assertHarnessRpcAllowed('workspace.create', { folders: [a, b] })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('workspace.create', { folders: [a, '/real-project'] })).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessRpcAllowed('session.create', { cwd: a, workspaceId: 'ws-ok' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('worktree.inspect', { workspaceId: 'ws-bad' })).toThrow('outside the Harness sandbox');
+  });
+
+  it('Worktree 操作要求自有会话的全部有效根都在沙盒内，持久化旧会话不豁免', () => {
+    const a = join(sandbox, 'a');
+    const b = join(sandbox, 'b');
+    ownSession(makeMeta('parent', a, { workspaceRoots: [a, b] }));
+    for (const channel of [IPC.worktreeIsolatePrecheck, IPC.worktreeBranchToWorktree, IPC.worktreeImplementPlanInWorktree]) {
+      expect(() => assertHarnessIpcAllowed(channel, [{ sessionId: 'parent' }])).not.toThrow();
+      expect(() => assertHarnessIpcAllowed(channel, [{ sessionId: 'foreign' }])).toThrow('not owned');
+    }
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeCurrentBranch, ['parent'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeDeletePrecheck, ['parent'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeMergePrecheck, ['parent'])).not.toThrow();
+    ownSession(makeMeta('bad-parent', a, { workspaceRoots: [a, '/real-project'] }));
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeBranchToWorktree, [{ sessionId: 'bad-parent' }])).toThrow('outside the Harness sandbox');
+    sessionMetas.set('persisted-outside', makeMeta('persisted-outside', '/real-project'));
+    seedHarnessOwnedSessions(['persisted-outside']);
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeIsolatePrecheck, [{ sessionId: 'persisted-outside' }])).toThrow('outside the Harness sandbox');
+    ownSession(makeMeta('entity-parent', a, { workspaceId: 'ws-entity' }));
+    workspaceFolders.set('ws-entity', [a, b]);
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeIsolatePrecheck, [{ sessionId: 'entity-parent' }])).not.toThrow();
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    for (const method of ['worktree.isolatePrecheck', 'worktree.branchToWorktree', 'worktree.implementPlanInWorktree']) {
+      expect(() => assertHarnessRpcAllowed(method, { sessionId: 'parent' })).not.toThrow();
+      expect(() => assertHarnessRpcAllowed(method, { sessionId: 'bad-parent' })).toThrow('outside the Harness sandbox');
+    }
+    expect(() => assertHarnessRpcAllowed('worktree.mergePrecheck', { sessionId: 'parent' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('worktree.mergePrecheck', { sessionId: 'bad-parent' })).toThrow('outside the Harness sandbox');
+  });
+
+  it('派生 meta/session 均登记 ownership，文件访问只扩展到受管 worktrees 子树', () => {
+    const wtA = join(userData, 'worktrees', 'repo-a', 'branch-a');
+    const wtB = join(userData, 'worktrees', 'repo-b', 'branch-b');
+    const child = makeMeta('child', wtA, { workspaceRoots: [wtA, wtB] });
+    sessionMetas.set(child.id, child);
+    trackHarnessIpcResult(IPC.worktreeBranchToWorktree, { meta: child });
+    expect(() => assertHarnessIpcAllowed(IPC.sessionPrompt, [{ sessionId: 'child', text: 'hi' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.fsRead, [join(wtA, 'a.ts')])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.fsWrite, [join(wtA, 'a.ts'), 'body', wtA])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeCurrentBranch, ['child'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeDeletePrecheck, ['child'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeMergePrecheck, ['child'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeBranchToWorktree, [{ sessionId: 'child' }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.fsRead, [join(userData, 'settings.json')])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.fsRead, ['/real-project/a.ts'])).toThrow('outside the Harness sandbox');
+    const outside = join(root, 'outside-sandbox');
+    mkdirSync(outside, { recursive: true });
+    mkdirSync(wtA, { recursive: true });
+    symlinkSync(outside, join(wtA, 'escape'), 'dir');
+    expect(() => assertHarnessIpcAllowed(IPC.fsRead, [join(wtA, 'escape', 'a.ts')])).toThrow('outside the Harness sandbox');
+    const rpcChild = makeMeta('rpc-child', wtB, { workspaceRoots: [wtB] });
+    sessionMetas.set(rpcChild.id, rpcChild);
+    trackHarnessRpcResult('worktree.implementPlanInWorktree', { session: rpcChild });
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    expect(() => assertHarnessRpcAllowed('session.send', { sessionId: 'rpc-child', text: 'hi' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('session.workspaceUpdate', { sessionId: 'rpc-child', members: [wtB] })).not.toThrow();
+    const updated = makeMeta('updated-child', wtA);
+    sessionMetas.set(updated.id, updated);
+    trackHarnessIpcResult(IPC.sessionWorkspaceUpdate, { meta: updated });
+    expect(() => assertHarnessIpcAllowed(IPC.worktreeDeletePrecheck, ['updated-child'])).not.toThrow();
+  });
+
+  it('sessionWorkspaceUpdate 同时约束 members、activeCwd 与工作区实体', () => {
+    const a = join(sandbox, 'a');
+    const b = join(sandbox, 'b');
+    const wt = join(userData, 'worktrees', 'repo', 'branch');
+    ownSession(makeMeta('workspace-parent', a, { workspaceRoots: [a, b] }));
+    workspaceFolders.set('ws-ok', [a, b]);
+    workspaceFolders.set('ws-bad', [a, '/real-project']);
+    expect(() => assertHarnessIpcAllowed(IPC.sessionWorkspaceUpdate, [{ sessionId: 'workspace-parent', members: [a, wt], activeCwd: wt, workspaceId: 'ws-ok' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionWorkspaceUpdate, [{ sessionId: 'workspace-parent', members: ['/real-project'] }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionWorkspaceUpdate, [{ sessionId: 'workspace-parent', activeCwd: '/real-project' }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionWorkspaceUpdate, [{ sessionId: 'workspace-parent', workspaceId: 'ws-bad' }])).toThrow('outside the Harness sandbox');
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    expect(() => assertHarnessRpcAllowed('session.workspaceUpdate', { sessionId: 'workspace-parent', members: [a, wt], activeCwd: wt })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('session.workspaceUpdate', { sessionId: 'workspace-parent', members: ['/real-project'] })).toThrow('outside the Harness sandbox');
+  });
+
   it('sessionPrompt 只允许本 run 会话与沙盒内附件/选区路径', () => {
     trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
     const prompt = { sessionId: 'owned-session', text: 'hi', attachments: [join(sandbox, 'demo', 'a.pdf')] };
@@ -268,8 +403,8 @@ describe('HarnessIsolationPolicy', () => {
     ).not.toThrow();
   });
 
-  it('sessionCreate 拒绝 workspace/worktree/race 派生字段', () => {
-    for (const field of ['workspaceId', 'worktree', 'raceId', 'derivedKind', 'parentSessionId', 'scheduleAntigravitySlot']) {
+  it('sessionCreate 拒绝 worktree/race 派生字段', () => {
+    for (const field of ['worktree', 'raceId', 'derivedKind', 'parentSessionId', 'scheduleAntigravitySlot']) {
       expect(() => assertHarnessIpcAllowed(IPC.sessionCreate, [{ engine: 'kimi', cwd: sandbox, [field]: 'x' }])).toThrow(
         'disabled in Harness mode',
       );
@@ -302,6 +437,114 @@ describe('HarnessIsolationPolicy', () => {
       'outside the Harness sandbox',
     );
     expect(() => assertHarnessRpcAllowed('permission.respond', { sessionId: 'rpc-owned' })).toThrow('allowlist');
+  });
+
+  it('configureHarnessSafeStorage 仅在 Linux Harness 隔离 keyring，仅 --with-remote 开启 basic_text', () => {
+    const appendSwitch = vi.fn();
+    const setUsePlainTextEncryption = vi.fn();
+    const mockApp = { commandLine: { appendSwitch } };
+    const mockSafeStorage = { setUsePlainTextEncryption };
+
+    configureHarnessSafeStorage(mockApp, mockSafeStorage, {}, 'linux');
+    expect(appendSwitch).not.toHaveBeenCalled();
+    expect(setUsePlainTextEncryption).not.toHaveBeenCalled();
+
+    configureHarnessSafeStorage(mockApp, mockSafeStorage, { CS_TEST_HARNESS: '1', CS_HARNESS_WITH_REMOTE: '1' }, 'darwin');
+    expect(appendSwitch).not.toHaveBeenCalled();
+    expect(setUsePlainTextEncryption).not.toHaveBeenCalled();
+
+    configureHarnessSafeStorage(mockApp, mockSafeStorage, { CS_TEST_HARNESS: '1' }, 'linux');
+    expect(appendSwitch).toHaveBeenCalledWith('password-store', 'basic');
+    expect(setUsePlainTextEncryption).not.toHaveBeenCalled();
+
+    appendSwitch.mockClear();
+    configureHarnessSafeStorage(mockApp, mockSafeStorage, { CS_TEST_HARNESS: '1', CS_HARNESS_WITH_REMOTE: '1' }, 'linux');
+    expect(appendSwitch).toHaveBeenCalledWith('password-store', 'basic');
+    expect(setUsePlainTextEncryption).toHaveBeenCalledWith(true);
+  });
+
+  it('settings:set 放行 race 字段，仍拒绝 remote 等非白名单字段', () => {
+    expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ race: { defaultAuditorPresetIds: ['builtin:general'] } }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ remote: { enabled: true } }])).toThrow('not allowed');
+  });
+
+  it('race IPC 校验 cwd/parentSessionId/attachments 并按 ownedRaces 与 role meta.raceId 授权', () => {
+    const host = makeMeta('host-1', join(sandbox, 'demo'));
+    ownSession(host);
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', parentSessionId: 'host-1' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', parentSessionId: '' }])).toThrow('cwd or parentSessionId is required');
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{}])).toThrow('cwd or parentSessionId is required');
+    sessionMetas.set('legacy-host', makeMeta('legacy-host', '/real-project'));
+    seedHarnessOwnedSessions(['legacy-host']);
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', parentSessionId: 'legacy-host' }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: join(sandbox, 'demo'), parentSessionId: 'host-1', attachments: [join(sandbox, 'demo', 'a.png')] }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '/etc' }])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', parentSessionId: 'foreign' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', attachments: ['/etc/passwd'] }])).toThrow('outside the Harness sandbox');
+
+    expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-1'])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed('race:set-auditor-roster', ['race-1', []])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed('race:retry-auditor', ['race-1', 'auditor2'])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed('race:eliminate-auditor', ['race-1', 'auditor2'])).toThrow('race is not owned');
+
+    trackHarnessIpcResult(IPC.raceCreate, { id: 'race-1' });
+    expect(harnessOwnedRaceIds()).toEqual(['race-1']);
+    sessionMetas.set('auditor-1', makeMeta('auditor-1', join(sandbox, 'demo'), { raceId: 'race-1' }));
+    sessionMetas.set('foreign-role', makeMeta('foreign-role', join(sandbox, 'demo'), { raceId: 'race-foreign' }));
+
+    expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-1'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceUpdateRole, ['race-1', 'auditor', { engine: 'codex' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed('race:set-auditor-roster', ['race-1', []])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed('race:retry-auditor', ['race-1', 'auditor2'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed('race:eliminate-auditor', ['race-1', 'auditor2'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['auditor-1', 'synthetic'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['foreign-role', 'synthetic'])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceSendSteering, ['race-1', 'auditor-1', 'go', [join(sandbox, 'demo', 'note.md')]])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceSendSteering, ['race-1', 'foreign-role', 'go'])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceSendSteering, ['race-1', 'auditor-1', 'go', ['/etc/passwd']])).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionRaceResultPatch, [{ sessionId: 'host-1', raceId: 'race-1', delivery: {} }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionRaceResultPatch, [{ sessionId: 'foreign', raceId: 'race-1', delivery: {} }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionRaceResultPatch, [{ sessionId: 'host-1', raceId: 'race-foreign', delivery: {} }])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionRaceResultPatch, [null])).toThrow('missing race result patch request');
+
+    seedHarnessOwnedRaces(['race-persisted']);
+    setHarnessRunLease('run-next');
+    expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-1'])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-persisted'])).not.toThrow();
+  });
+
+  it('race RPC 放行控制与多审计路由，保留所有权和沙盒校验', () => {
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    const host = makeMeta('rpc-host', join(sandbox, 'demo'));
+    sessionMetas.set(host.id, host);
+    trackHarnessRpcResult('session.create', { sessionId: host.id });
+
+    expect(() => assertHarnessRpcAllowed('race.defaults', {})).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.create', {
+      parentSessionId: host.id,
+      attachments: [{ name: 'img.png', mime: 'image/png', dataBase64: 'QQ==' }],
+    })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.create', { parentSessionId: 'foreign' })).toThrow('not owned');
+    sessionMetas.set('legacy-rpc-host', makeMeta('legacy-rpc-host', '/real-project'));
+    seedHarnessOwnedSessions(['legacy-rpc-host']);
+    expect(() => assertHarnessRpcAllowed('race.create', { parentSessionId: 'legacy-rpc-host' })).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessRpcAllowed('race.create', { parentSessionId: host.id, cwd: '/etc' })).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessRpcAllowed('race.create', { parentSessionId: host.id, attachments: ['/etc/passwd'] })).toThrow('outside the Harness sandbox');
+    expect(() => assertHarnessRpcAllowed('race.unsubscribeLane', {})).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.unsubscribeLane', { raceId: 'rpc-race-1' })).toThrow('race is not owned');
+    expect(() => assertHarnessRpcAllowed('race.get', { raceId: 'rpc-race-1' })).toThrow('race is not owned');
+
+    trackHarnessRpcResult('race.create', { raceId: 'rpc-race-1', race: { id: 'rpc-race-1' } });
+    expect(() => assertHarnessRpcAllowed('race.get', { raceId: 'rpc-race-1' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.setAuditorRoster', { raceId: 'rpc-race-1', auditors: [] })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.retryAuditor', { raceId: 'rpc-race-1', role: 'auditor2' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.eliminateAuditor', { raceId: 'rpc-race-1', role: 'auditor2' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.unsubscribeLane', { raceId: 'rpc-race-1' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.steer', {
+      raceId: 'rpc-race-1',
+      attachments: [{ name: 'doc.md', mime: 'text/markdown', dataBase64: 'QQ==' }],
+    })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('race.steer', { raceId: 'rpc-race-1', attachments: ['/etc/passwd'] })).toThrow('outside the Harness sandbox');
   });
 });
 

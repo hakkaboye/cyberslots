@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray, webContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray, webContents } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -189,6 +189,7 @@ import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
 import {
   configureHarnessIsolation,
+  configureHarnessSafeStorage,
   createScriptedHarnessAdapter,
   harnessEnabled,
   harnessOffline,
@@ -213,7 +214,10 @@ if (isDev) {
   app.commandLine.appendSwitch('disable-gpu-disk-cache');
   app.commandLine.appendSwitch('disable-http-cache');
 }
-if (isHarness) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+if (isHarness) {
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  configureHarnessSafeStorage(app, safeStorage);
+}
 
 // HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
 // ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
@@ -1669,6 +1673,7 @@ function startApp(): void {
         cdpPort: Number.isSafeInteger(harnessCdpPort) && harnessCdpPort >= 1024 && harnessCdpPort <= 65535 ? harnessCdpPort : null,
         sessions,
         domainBus,
+        workspaceFoldersById: (workspaceId) => settings.get().workspaces.find((workspace) => workspace.id === workspaceId)?.folders,
         mainWindow: () => mainWindow,
         mainPerfMonitor,
         collectMainPerfSample: () => collectMainPerfSample(),

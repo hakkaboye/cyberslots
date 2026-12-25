@@ -1,7 +1,8 @@
 import { homedir } from 'node:os';
-import { isAbsolute, parse, resolve } from 'node:path';
+import { isAbsolute, join, parse, resolve } from 'node:path';
 
 import { IPC } from '@shared/ipc';
+import type { SessionMeta } from '@shared/types';
 
 import { isPathWithinPhysical, samePhysicalPath } from '../util/pathIdentity';
 
@@ -12,6 +13,12 @@ interface OwnedSession {
   persistent?: boolean;
 }
 
+interface HarnessWorkspaceAccess {
+  userDataDir: string;
+  metaOf(sessionId: string): SessionMeta | undefined;
+  workspaceFoldersById(workspaceId: string): readonly string[] | undefined;
+}
+
 interface HarnessIsolationState {
   bootId: string;
   profileDir: string;
@@ -20,6 +27,8 @@ interface HarnessIsolationState {
   generation: number;
   inFlight: number;
   ownedSessions: Map<string, OwnedSession>;
+  ownedRaces: Map<string, OwnedSession>;
+  workspaceAccess?: HarnessWorkspaceAccess;
 }
 
 let ownershipListener: (() => void) | undefined;
@@ -32,6 +41,7 @@ let state: HarnessIsolationState = {
   generation: 0,
   inFlight: 0,
   ownedSessions: new Map(),
+  ownedRaces: new Map(),
 };
 
 export class HarnessIsolationError extends Error {
@@ -61,6 +71,22 @@ export function harnessWithRemoteFlag(env: NodeJS.ProcessEnv = process.env): boo
 
 export function harnessRemoteAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
   return !harnessEnabled(env) || env.CS_HARNESS_WITH_REMOTE === '1';
+}
+
+export function configureHarnessSafeStorage(
+  electronApp: { commandLine: { appendSwitch: (name: string, value?: string) => void } },
+  electronSafeStorage: { setUsePlainTextEncryption: (usePlainText: boolean) => void },
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (!harnessEnabled(env) || platform !== 'linux') return;
+  // Never probe host GNOME Keyring / KWallet from an isolated Harness profile.
+  electronApp.commandLine.appendSwitch('password-store', 'basic');
+  if (harnessWithRemoteFlag(env)) {
+    // Enable Chromium's basic_text backend strictly inside Harness --with-remote
+    // so isolated Linux profiles can run remote pairing without modifying secretStore.
+    electronSafeStorage.setUsePlainTextEncryption(true);
+  }
 }
 
 export function harnessOffline(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -103,7 +129,16 @@ export function configureHarnessIsolation(input: { bootId: string; profileDir: s
     generation: 0,
     inFlight: 0,
     ownedSessions: new Map(),
+    ownedRaces: new Map(),
   };
+}
+
+export function configureHarnessWorkspaceAccess(input: HarnessWorkspaceAccess): void {
+  if (!state.profileDir) throw new HarnessIsolationError('configure', 'isolation policy is not configured');
+  if (!isAbsolute(input.userDataDir) || !isPathWithinPhysical(input.userDataDir, state.profileDir)) {
+    throw new HarnessIsolationError('configure', 'userDataDir must be inside the Harness profile');
+  }
+  state.workspaceAccess = input;
 }
 
 export function validateHarnessRuntimeLayout(): void {
@@ -135,8 +170,43 @@ function inside(child: string, root: string): boolean {
   return isAbsolute(child) && isPathWithinPhysical(child, root);
 }
 
-function requireSandboxPath(channel: string, value: unknown): void {
-  if (typeof value !== 'string' || !inside(value, state.sandboxDir)) deny(channel, 'path is outside the Harness sandbox');
+function requireSandboxPath(channel: string, value: unknown, opts: { sourceOnly?: boolean } = {}): void {
+  if (typeof value === 'string' && inside(value, state.sandboxDir)) return;
+  const managedRoot = state.workspaceAccess ? join(state.workspaceAccess.userDataDir, 'worktrees') : undefined;
+  if (!opts.sourceOnly && typeof value === 'string' && managedRoot && inside(value, managedRoot)) return;
+  deny(channel, 'path is outside the Harness sandbox');
+}
+
+function requireSourceSandboxPath(channel: string, value: unknown): void {
+  requireSandboxPath(channel, value, { sourceOnly: true });
+}
+
+function requireWorkspaceFolders(channel: string, workspaceId: unknown, opts: { sourceOnly?: boolean } = {}): void {
+  if (typeof workspaceId !== 'string' || !workspaceId) deny(channel, 'invalid workspace id');
+  const access = state.workspaceAccess;
+  if (!access) deny(channel, 'workspace metadata is not configured');
+  const roots = access.workspaceFoldersById(workspaceId);
+  if (!roots?.length) deny(channel, 'workspace folders are unavailable');
+  for (const root of roots) requireSandboxPath(channel, root, opts);
+}
+
+function sessionRoots(meta: SessionMeta): string[] {
+  if (meta.workspaceRoots?.length) return [...meta.workspaceRoots];
+  const workspaceRoots = meta.workspaceId ? state.workspaceAccess?.workspaceFoldersById(meta.workspaceId) : undefined;
+  if (workspaceRoots?.length) return [...workspaceRoots];
+  return meta.cwd ? [meta.cwd] : [];
+}
+
+function requireOwnedSessionRoots(channel: string, value: unknown, opts: { sourceOnly?: boolean } = {}): void {
+  const sessionId = ownedSessionValue(value);
+  requireOwnedSessionId(channel, sessionId);
+  const access = state.workspaceAccess;
+  if (!access) deny(channel, 'workspace metadata is not configured');
+  const meta = access.metaOf(sessionId!);
+  if (!meta) deny(channel, 'session metadata is unavailable');
+  const roots = sessionRoots(meta);
+  if (roots.length === 0) deny(channel, 'session workspace roots are unavailable');
+  for (const root of roots) requireSandboxPath(channel, root, opts);
 }
 
 function ownedSessionValue(value: unknown): string | undefined {
@@ -148,14 +218,25 @@ function ownedSessionValue(value: unknown): string | undefined {
   return undefined;
 }
 
+function isOwnedEntryActive(owned: OwnedSession | undefined): boolean {
+  if (!owned) return false;
+  if (owned.persistent === true) return true;
+  return owned.bootId === state.bootId && owned.runId === state.runId;
+}
+
+function requireOwnedRaceId(channel: string, raceId: unknown): void {
+  if (typeof raceId !== 'string' || !raceId) deny(channel, 'missing race id');
+  if (!isOwnedEntryActive(state.ownedRaces.get(raceId))) {
+    deny(channel, 'race is not owned by the active run');
+  }
+}
+
 function requireOwnedSessionId(channel: string, sessionId: string | undefined): void {
   if (!sessionId) deny(channel, 'missing session id');
-  const owned = state.ownedSessions.get(sessionId);
-  if (!owned) deny(channel, 'session is not owned by the active run');
-  if (owned.persistent === true) return;
-  if (owned.bootId !== state.bootId || owned.runId !== state.runId) {
-    deny(channel, 'session is not owned by the active run');
-  }
+  if (isOwnedEntryActive(state.ownedSessions.get(sessionId))) return;
+  const raceId = state.workspaceAccess?.metaOf(sessionId)?.raceId;
+  if (raceId && isOwnedEntryActive(state.ownedRaces.get(raceId))) return;
+  deny(channel, 'session is not owned by the active run');
 }
 
 function requireOwnedSession(channel: string, args: unknown[]): void {
@@ -204,6 +285,18 @@ function checkSessionChangePath(channel: string, value: unknown): void {
   if (/^[A-Za-z]:/.test(value)) requireSandboxPath(channel, value);
 }
 
+function checkRpcAttachmentPaths(channel: string, value: unknown, label = 'attachments'): void {
+  if (value === undefined || value === null) return;
+  if (!Array.isArray(value)) deny(channel, `${label} must be an array`);
+  for (const item of value) {
+    if (typeof item === 'string') {
+      requireSandboxPath(channel, item);
+    } else if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      deny(channel, `${label} entries must be sandbox paths or upload objects`);
+    }
+  }
+}
+
 function checkSettingsPatch(channel: string, patch: unknown): void {
   if (!patch || typeof patch !== 'object' || Array.isArray(patch)) deny(channel, 'settings patch must be an object');
   const allowed = new Set([
@@ -215,6 +308,7 @@ function checkSettingsPatch(channel: string, patch: unknown): void {
     'displayCurrency',
     'cnyRate',
     'closeBehavior',
+    'race',
   ]);
   for (const key of Object.keys(patch as Record<string, unknown>)) {
     if (key !== 'browserUse' && !allowed.has(key)) deny(channel, `settings field ${key} is not allowed`);
@@ -343,10 +437,42 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
   }
   if (channel === IPC.sessionCreate) {
     const req = args[0] as Record<string, unknown> | undefined;
-    requireSandboxPath(channel, req?.cwd);
-    for (const field of ['workspaceId', 'worktree', 'raceId', 'derivedKind', 'parentSessionId', 'scheduleAntigravitySlot']) {
+    requireSourceSandboxPath(channel, req?.cwd);
+    for (const field of ['worktree', 'raceId', 'derivedKind', 'parentSessionId', 'scheduleAntigravitySlot']) {
       if (req?.[field] !== undefined) deny(channel, `${field} is disabled in Harness mode`);
     }
+    if (req?.workspaceId !== undefined) requireWorkspaceFolders(channel, req.workspaceId, { sourceOnly: true });
+    return;
+  }
+  if (channel === IPC.workspaceCreate) {
+    const req = args[0] as { folders?: unknown } | undefined;
+    if (!Array.isArray(req?.folders)) deny(channel, 'workspace folders must be an array');
+    for (const folder of req.folders) requireSourceSandboxPath(channel, folder);
+    return;
+  }
+  if (channel === IPC.worktreeInspect) {
+    const req = args[0] as { cwd?: unknown; workspaceId?: unknown } | undefined;
+    if (req?.cwd !== undefined) requireSourceSandboxPath(channel, req.cwd);
+    if (req?.workspaceId !== undefined) requireWorkspaceFolders(channel, req.workspaceId, { sourceOnly: true });
+    return;
+  }
+  if (channel === IPC.worktreeIsolatePrecheck || channel === IPC.worktreeBranchToWorktree || channel === IPC.worktreeImplementPlanInWorktree) {
+    requireOwnedSessionRoots(channel, args[0], { sourceOnly: true });
+    return;
+  }
+  if (channel === IPC.worktreeCurrentBranch || channel === IPC.worktreeDeletePrecheck || channel === IPC.worktreeMergePrecheck) {
+    requireOwnedSessionRoots(channel, args[0]);
+    return;
+  }
+  if (channel === IPC.sessionWorkspaceUpdate) {
+    requireOwnedSessionRoots(channel, args[0]);
+    const req = args[0] as { members?: unknown; activeCwd?: unknown; workspaceId?: unknown } | undefined;
+    if (req?.members !== undefined) {
+      if (!Array.isArray(req.members)) deny(channel, 'workspace members must be an array');
+      for (const member of req.members) requireSandboxPath(channel, member);
+    }
+    if (req?.activeCwd !== undefined) requireSandboxPath(channel, req.activeCwd);
+    if (req?.workspaceId !== undefined) requireWorkspaceFolders(channel, req.workspaceId);
     return;
   }
   if (channel === IPC.trustCheck || channel === IPC.trustConfirm) {
@@ -411,6 +537,63 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     }
     return;
   }
+  if (channel === IPC.sessionRaceResultPatch) {
+    const req = args[0] as { sessionId?: unknown; raceId?: unknown } | undefined;
+    if (!req || typeof req !== 'object' || Array.isArray(req)) deny(channel, 'missing race result patch request');
+    requireOwnedSessionId(channel, typeof req.sessionId === 'string' ? req.sessionId : undefined);
+    requireOwnedRaceId(channel, req.raceId);
+    return;
+  }
+  if (channel === IPC.raceCreate) {
+    const req = args[0] as Record<string, unknown> | undefined;
+    if (!req || typeof req !== 'object' || Array.isArray(req)) deny(channel, 'missing race create request');
+    const hasCwd = typeof req.cwd === 'string' && req.cwd.length > 0;
+    const hasParent = typeof req.parentSessionId === 'string' && req.parentSessionId.length > 0;
+    if (req.cwd !== undefined && req.cwd !== '') requireSandboxPath(channel, req.cwd);
+    if (req.parentSessionId !== undefined && req.parentSessionId !== '') {
+      requireOwnedSessionRoots(channel, req.parentSessionId);
+    }
+    checkPathArray(channel, req.attachments);
+    if (!hasCwd && !hasParent) deny(channel, 'race cwd or parentSessionId is required');
+    return;
+  }
+  const ownedRaceChannels = new Set<string>([
+    IPC.raceGet,
+    IPC.raceAdopt,
+    IPC.raceRevokeAdopt,
+    IPC.raceRerunJudge,
+    IPC.raceRevise,
+    IPC.raceFinalize,
+    IPC.raceResume,
+    IPC.raceOverrideAudit,
+    IPC.raceReopen,
+    IPC.raceSetPreJudgeMode,
+    IPC.raceUpdateRole,
+    IPC.raceStopRole,
+    IPC.raceRetryRacer,
+    IPC.raceEliminate,
+    IPC.raceRestartPlanning,
+    IPC.raceCancel,
+    IPC.raceAcceptPreJudge,
+    IPC.raceDismissPreJudge,
+    IPC.raceSendSteering,
+    IPC.raceCancelSteering,
+    IPC.raceDismissSteering,
+    // Multi-role audit channels (registered on cs-1224-zfxh branch; kept as literals here to avoid editing shared ipc.ts).
+    'race:set-auditor-roster',
+    'race:retry-auditor',
+    'race:eliminate-auditor',
+  ]);
+  if (ownedRaceChannels.has(channel)) {
+    requireOwnedRaceId(channel, args[0]);
+    if (channel === IPC.raceSendSteering) {
+      if (args[1] !== undefined) {
+        requireOwnedSessionId(channel, typeof args[1] === 'string' ? args[1] : undefined);
+      }
+      checkPathArray(channel, args[3]);
+    }
+    return;
+  }
   if (channel === IPC.remoteConfigure) {
     if (!harnessWithRemoteFlag()) deny(channel, 'remote configuration is disabled in this Harness run');
     const req = args[0] as Record<string, unknown> | undefined;
@@ -450,7 +633,6 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.dialogPickFolder,
     IPC.sessionExport,
     IPC.sessionExportLogs,
-    IPC.sessionWorkspaceUpdate,
     IPC.promptsImportFile,
     IPC.promptsExportFile,
     IPC.promptsRevealFile,
@@ -557,6 +739,7 @@ const HARNESS_ALLOWED_RPC = new Set([
   'usage.stats',
   'usage.providerQuota',
   'race.list',
+  'race.defaults',
   'prompts.list',
   'prompts.recordUse',
   'cron.list',
@@ -588,13 +771,41 @@ export function assertHarnessRpcAllowed(
   if (!harnessEnabled()) return;
   if (!state.profileDir || !state.sandboxDir) deny(method, 'isolation policy is not configured');
   if (process.env.CS_HARNESS_WITH_REMOTE !== '1') deny(method, 'remote RPC is disabled in this Harness run');
+  if (method === 'workspace.create') {
+    if (!Array.isArray(params.folders)) deny(method, 'workspace folders must be an array');
+    for (const folder of params.folders) requireSourceSandboxPath(method, folder);
+    return;
+  }
+  if (method === 'worktree.inspect') {
+    if (params.cwd !== undefined) requireSourceSandboxPath(method, params.cwd);
+    if (params.workspaceId !== undefined) requireWorkspaceFolders(method, params.workspaceId, { sourceOnly: true });
+    return;
+  }
+  if (method === 'worktree.isolatePrecheck' || method === 'worktree.branchToWorktree' || method === 'worktree.implementPlanInWorktree') {
+    requireOwnedSessionRoots(method, params, { sourceOnly: true });
+    return;
+  }
+  if (method === 'worktree.mergePrecheck') {
+    requireOwnedSessionRoots(method, params);
+    return;
+  }
+  if (method === 'session.workspaceUpdate') {
+    requireOwnedSessionRoots(method, params);
+    if (params.members !== undefined) {
+      if (!Array.isArray(params.members)) deny(method, 'workspace members must be an array');
+      for (const member of params.members) requireSandboxPath(method, member);
+    }
+    if (params.activeCwd !== undefined) requireSandboxPath(method, params.activeCwd);
+    if (params.workspaceId !== undefined) requireWorkspaceFolders(method, params.workspaceId);
+    return;
+  }
   if (method === 'session.create') {
-    if (params.workspaceId !== undefined) deny(method, 'workspace creation is disabled in Harness mode');
     if (params.worktree !== undefined) deny(method, 'worktree creation is disabled in Harness mode');
     for (const field of ['raceId', 'derivedKind', 'parentSessionId', 'scheduleAntigravitySlot']) {
       if (params[field] !== undefined) deny(method, `${field} is disabled in Harness mode`);
     }
-    requireSandboxPath(method, params.cwd);
+    requireSourceSandboxPath(method, params.cwd);
+    if (params.workspaceId !== undefined) requireWorkspaceFolders(method, params.workspaceId, { sourceOnly: true });
     return;
   }
   if (method === 'trust.confirm') {
@@ -616,6 +827,60 @@ export function assertHarnessRpcAllowed(
   if (method === 'session.changesDiff') {
     requireOwnedSessionId(method, ownedSessionValue(params));
     checkSessionChangePath(method, params.path);
+    return;
+  }
+  if (method === 'race.create') {
+    requireOwnedSessionRoots(method, params.parentSessionId);
+    if (params.cwd !== undefined && params.cwd !== '') requireSandboxPath(method, params.cwd);
+    checkRpcAttachmentPaths(method, params.images, 'images');
+    checkRpcAttachmentPaths(method, params.attachments, 'attachments');
+    return;
+  }
+  if (method === 'race.unsubscribeLane') {
+    if (params.raceId !== undefined) requireOwnedRaceId(method, params.raceId);
+    if (params.sessionId !== undefined) {
+      requireOwnedSessionId(method, typeof params.sessionId === 'string' ? params.sessionId : undefined);
+    }
+    return;
+  }
+  const ownedRaceRpcMethods = new Set([
+    'race.get',
+    'race.messages',
+    'race.subscribeLane',
+    'race.steer',
+    'race.cancelSteer',
+    'race.dismissSteer',
+    'race.stop',
+    'race.resume',
+    'race.adopt',
+    'race.revise',
+    'race.finalize',
+    'race.reopen',
+    'race.setPreJudgeMode',
+    'race.artifact',
+    'race.messageBody',
+    'race.workflowTranscript',
+    'race.overrideAudit',
+    'race.eliminateRacer',
+    'race.retryRacer',
+    'race.acceptPreJudge',
+    'race.dismissPreJudge',
+    'race.updateRole',
+    'race.stopRole',
+    'race.restartPlanning',
+    'race.rerunJudge',
+    'race.revokeAdopt',
+    // Multi-role audit RPCs (registered on cs-1224-zfxh branch; kept as literals here to avoid editing rpcRaceRoutes.ts).
+    'race.setAuditorRoster',
+    'race.retryAuditor',
+    'race.eliminateAuditor',
+  ]);
+  if (ownedRaceRpcMethods.has(method)) {
+    requireOwnedRaceId(method, params.raceId);
+    if (method === 'race.steer') {
+      checkRpcAttachmentPaths(method, params.images, 'images');
+      checkRpcAttachmentPaths(method, params.attachments, 'attachments');
+    }
     return;
   }
   if (method === 'sidechat.open') {
@@ -658,15 +923,42 @@ export function assertHarnessRpcAllowed(
 
 function resultSessionId(result: unknown): string | undefined {
   if (!result || typeof result !== 'object') return undefined;
-  const value = result as { id?: unknown; sessionId?: unknown; session?: { id?: unknown } };
-  for (const candidate of [value.id, value.sessionId, value.session?.id]) {
+  const value = result as { id?: unknown; sessionId?: unknown; session?: { id?: unknown }; meta?: { id?: unknown } };
+  for (const candidate of [value.id, value.sessionId, value.session?.id, value.meta?.id]) {
+    if (typeof candidate === 'string' && candidate) return candidate;
+  }
+  return undefined;
+}
+
+function resultRaceId(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const value = result as { id?: unknown; raceId?: unknown; race?: { id?: unknown } };
+  for (const candidate of [value.raceId, value.race?.id, value.id]) {
     if (typeof candidate === 'string' && candidate) return candidate;
   }
   return undefined;
 }
 
 export function trackHarnessRpcResult(method: string, result: unknown): void {
-  if (!harnessEnabled() || !['session.create', 'session.fork', 'sidechat.open', 'sidechat.promote', 'session.forkToEngine'].includes(method)) return;
+  if (!harnessEnabled()) return;
+  if (method === 'race.create') {
+    const raceId = resultRaceId(result);
+    if (raceId) {
+      state.ownedRaces.set(raceId, { bootId: state.bootId, runId: state.runId });
+      ownershipListener?.();
+    }
+    return;
+  }
+  if (![
+    'session.create',
+    'session.fork',
+    'sidechat.open',
+    'sidechat.promote',
+    'session.forkToEngine',
+    'session.workspaceUpdate',
+    'worktree.branchToWorktree',
+    'worktree.implementPlanInWorktree',
+  ].includes(method)) return;
   const id = resultSessionId(result);
   if (id) {
     state.ownedSessions.set(id, { bootId: state.bootId, runId: state.runId });
@@ -675,7 +967,24 @@ export function trackHarnessRpcResult(method: string, result: unknown): void {
 }
 
 export function trackHarnessIpcResult(channel: string, result: unknown): void {
-  if (!harnessEnabled() || (channel !== IPC.sessionCreate && channel !== IPC.sessionFork && channel !== IPC.sessionPromoteSidechat && channel !== IPC.sessionForkEngine)) return;
+  if (!harnessEnabled()) return;
+  if (channel === IPC.raceCreate) {
+    const raceId = resultRaceId(result);
+    if (raceId) {
+      state.ownedRaces.set(raceId, { bootId: state.bootId, runId: state.runId });
+      ownershipListener?.();
+    }
+    return;
+  }
+  const tracked =
+    channel === IPC.sessionCreate ||
+    channel === IPC.sessionFork ||
+    channel === IPC.sessionPromoteSidechat ||
+    channel === IPC.sessionForkEngine ||
+    channel === IPC.sessionWorkspaceUpdate ||
+    channel === IPC.worktreeBranchToWorktree ||
+    channel === IPC.worktreeImplementPlanInWorktree;
+  if (!tracked) return;
   const id = resultSessionId(result);
   if (id) {
     state.ownedSessions.set(id, { bootId: state.bootId, runId: state.runId });
@@ -692,12 +1001,25 @@ export function seedHarnessOwnedSessions(ids: readonly unknown[]): void {
   }
 }
 
+export function seedHarnessOwnedRaces(ids: readonly unknown[]): void {
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id) continue;
+    const existing = state.ownedRaces.get(id);
+    if (existing && existing.persistent !== true && existing.bootId === state.bootId) continue;
+    state.ownedRaces.set(id, { bootId: state.bootId, runId: state.runId, persistent: true });
+  }
+}
+
 export function setHarnessOwnershipListener(listener: (() => void) | undefined): void {
   ownershipListener = listener;
 }
 
 export function harnessOwnedSessionIds(): string[] {
   return [...state.ownedSessions.keys()].sort();
+}
+
+export function harnessOwnedRaceIds(): string[] {
+  return [...state.ownedRaces.keys()].sort();
 }
 
 export function beginHarnessIpc(): void {

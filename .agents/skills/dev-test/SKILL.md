@@ -108,7 +108,7 @@ npm run dev:test -- down
 5. 失败必须留下 `manifest/actions/errors/perf/report`、签名、截图和可解析 JSONL；`mobile: unavailable` 等盲区必须显式保留。
 6. 只跑定向时报告「未跑全量」。
 
-脚本命令：`REPLAY:<test/snapshots/**/expected.json>` 回放归一化事件；`WRITE:<相对路径>:<内容>` 写沙盒；`DELAY:<ms>:<正文>` 延迟；`HANG ...` 保持回合；`ERROR ...` 产生错误收尾。真实 wire 的归一化仍由 `test/snapshot/**` 与 `productionComposition.smoke.test.ts` 验证，活体回放不能替代它们。
+脚本命令：`REPLAY:<test/snapshots/**/expected.json>` 回放归一化事件（含 `plan.document`）；`WRITE:<相对路径>:<内容>` 写沙盒；`DELAY:<ms>:<正文>` 延迟；`PLAN:<正文>` 产出 `plan.document`（渲染 `PlanDocCard` / `PlanDocPanel`）；`HANG ...` 保持回合；`ERROR ...` 产生错误收尾；赛马角色剧本可走 `POST/GET/DELETE /race/script`（支持 `text` / `plan` / `delay` / `write` / `error` / `hang`）。真实 wire 的归一化仍由 `test/snapshot/**` 与 `productionComposition.smoke.test.ts` 验证，活体回放不能替代它们。
 
 ## 收尾
 

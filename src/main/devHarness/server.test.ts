@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -7,6 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 
 import { createDomainEventBus } from '../app/domainEventBus';
+import { assertHarnessIpcAllowed, trackHarnessIpcResult } from './isolationPolicy';
+import { IPC } from '@shared/ipc';
 import { startDevHarnessServer, type DevHarnessServer } from './server';
 import type { DevHarnessPorts, HarnessInstanceInfo } from './types';
 
@@ -81,6 +83,7 @@ beforeEach(() => {
       list: vi.fn(() => []),
     },
     domainBus: createDomainEventBus(),
+    workspaceFoldersById: () => undefined,
     mainWindow: () => undefined,
     collectMainPerfSample: () => ({
       heapUsedMb: 1,
@@ -246,6 +249,62 @@ describe('DevHarnessServer HTTP 契约', () => {
     expect(await response.json()).toMatchObject({
       renderer: { degraded: 'window-unavailable' },
       mobile: { unavailable: true },
+    });
+  });
+
+  it('持久化并恢复 ownedRaces，且兼容旧台账仅含 sessions 字段', async () => {
+    writeFileSync(join(root, 'harness-owned-sessions.json'), JSON.stringify({ sessions: ['legacy-s1'] }));
+    const info = await start();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['legacy-s1', 'm'])).not.toThrow();
+    trackHarnessIpcResult(IPC.raceCreate, { id: 'persisted-race-1' });
+    await server!.close();
+    server = undefined;
+    const saved = JSON.parse(readFileSync(join(root, 'harness-owned-sessions.json'), 'utf8')) as {
+      sessions: string[];
+      races: string[];
+    };
+    expect(saved.sessions).toContain('legacy-s1');
+    expect(saved.races).toContain('persisted-race-1');
+    expect(info.bootId).toBe('boot-test');
+
+    await start();
+    expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['persisted-race-1'])).not.toThrow();
+  });
+
+  it('POST/GET/DELETE /race/script 严格校验并在关闭时清空队列', async () => {
+    const info = await start();
+    const bad = await fetch(url(info, '/race/script'), {
+      method: 'POST',
+      headers: { ...headers(info), 'content-type': 'application/json' },
+      body: JSON.stringify({ role: 'auditor', steps: [{ kind: 'invalid' }] }),
+    });
+    expect(bad.status).toBe(400);
+
+    const added = await fetch(url(info, '/race/script'), {
+      method: 'POST',
+      headers: { ...headers(info), 'content-type': 'application/json' },
+      body: JSON.stringify({
+        rules: [
+          { raceId: 'r-1', role: 'auditor2', steps: [{ kind: 'error', message: 'boom' }, { kind: 'text', text: 'VERDICT: PASS' }] },
+          { role: 'builder', steps: [{ kind: 'write', path: 'out.txt', content: 'ok' }] },
+        ],
+      }),
+    });
+    expect(added.status).toBe(200);
+    expect(await added.json()).toMatchObject({ totalRules: 2, totalSteps: 3 });
+
+    const listed = await (await fetch(url(info, '/race/script'), { headers: headers(info) })).json();
+    expect(listed).toMatchObject({ totalRules: 2, totalSteps: 3 });
+
+    const clearedOne = await (await fetch(url(info, '/race/script?raceId=r-1'), { method: 'DELETE', headers: headers(info) })).json();
+    expect(clearedOne).toMatchObject({ ok: true, removed: 1, totalRules: 1 });
+
+    await server!.close();
+    server = undefined;
+    const info2 = await start();
+    expect(await (await fetch(url(info2, '/race/script'), { headers: headers(info2) })).json()).toMatchObject({
+      totalRules: 0,
+      totalSteps: 0,
     });
   });
 });

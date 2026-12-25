@@ -66,6 +66,8 @@ export function harnessWithRemoteFlag(): boolean {
   return false;
 }
 
+export function configureHarnessSafeStorage(): void {}
+
 export function harnessRemoteAllowed(): boolean {
   return true;
 }
@@ -87,7 +89,11 @@ export function harnessControlEnv(): NodeJS.ProcessEnv {
 }
 
 export function seedHarnessOwnedSessions(): void {}
+export function seedHarnessOwnedRaces(): void {}
 export function setHarnessOwnershipListener(): void {}
 export function harnessOwnedSessionIds(): string[] {
+  return [];
+}
+export function harnessOwnedRaceIds(): string[] {
   return [];
 }

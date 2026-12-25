@@ -26,6 +26,7 @@ export interface DevHarnessPorts {
     | 'list'
   >;
   domainBus: DomainEventBus;
+  workspaceFoldersById: (workspaceId: string) => readonly string[] | undefined;
   mainWindow: () => BrowserWindow | undefined;
   mainPerfMonitor?: Pick<MainPerfMonitor, 'latest'>;
   collectMainPerfSample: () => MainPerfSample;

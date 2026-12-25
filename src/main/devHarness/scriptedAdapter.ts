@@ -9,6 +9,7 @@ import type { FacetedEngineAdapter } from '../engine/EngineAdapter';
 import type { AdapterFactoryContext } from '../engine/session/sessionTypes';
 import { syntheticCardId } from '../engine/toolCard';
 import { isPathWithinPhysical } from '../util/pathIdentity';
+import { consumeRaceScriptStep } from './raceScript';
 
 interface ReplayPending {
   events: SafeReplayEvent[];
@@ -31,6 +32,7 @@ const REPLAY_ALLOWED_TYPES = new Set([
   'usage.update',
   'thinking.delta',
   'text.delta',
+  'plan.document',
   'tool.upsert',
   'permission.request',
   'permission.resolved',
@@ -45,7 +47,7 @@ const REPLAY_ALLOWED_TYPES = new Set([
   'system.notice',
   'steer.confirmed',
 ]);
-const REPLAY_TURN_EVENT_TYPES = new Set(['text.delta', 'thinking.delta', 'tool.upsert']);
+const REPLAY_TURN_EVENT_TYPES = new Set(['text.delta', 'thinking.delta', 'plan.document', 'tool.upsert']);
 const REPLAY_FORBIDDEN_KEYS = new Set([
   'cwd',
   'workspaceRoots',
@@ -211,6 +213,19 @@ function parseReplayEvents(rawEvents: unknown[]): SafeReplayEvent[] {
         parsed.push({ type, data: cloneReplayObject(rest) });
         continue;
       }
+      case 'plan.document': {
+        if (typeof rest.text !== 'string') {
+          throw new Error(`Harness replay fixture event at index ${index} has no text payload`);
+        }
+        const data: Record<string, unknown> = {
+          text: rest.text.length > 200_000 ? rest.text.slice(0, 200_000) : rest.text,
+        };
+        if (typeof rest.questionRequestId === 'string' && rest.questionRequestId) {
+          data.questionRequestId = rest.questionRequestId.slice(0, 256);
+        }
+        parsed.push({ type, data });
+        continue;
+      }
       case 'commands.update': {
         if (!Array.isArray(rest.commands)) continue;
         parsed.push({ type, data: cloneReplayObject(rest) });
@@ -285,6 +300,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
   };
 
   const emitReplayPermission = (data: Record<string, unknown>, turnId: number, requestId: string): void => {
+    if (data.background !== true) emit({ type: 'session.status', status: 'awaiting' });
     emit({
       type: 'permission.request',
       turnId,
@@ -356,6 +372,45 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
     }
   };
 
+  const runWrite = async (turnId: number, relativePath: string, content: string, replyText?: string): Promise<void> => {
+    if (ctx.meta.sidechat) throw new Error('Harness WRITE is disabled for read-only sidechat');
+    const target = resolve(ctx.meta.cwd, relativePath);
+    if (!isPathWithinPhysical(target, ctx.meta.cwd)) throw new Error('Harness write escaped the session sandbox');
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, content, 'utf8');
+    emit({
+      type: 'tool.upsert',
+      turnId,
+      toolCallId: syntheticCardId('harness-write'),
+      toolName: 'write',
+      toolKind: 'write',
+      status: 'completed',
+      title: `Write ${relativePath}`,
+      locations: [relativePath],
+      content: { diff: { path: relativePath, newText: content } },
+    });
+    emit({ type: 'text.delta', turnId, text: replyText ?? `Wrote ${relativePath}` });
+    finish(turnId, 'end_turn');
+  };
+
+  const runDelay = async (turnId: number, ms: number, replyText: string): Promise<void> => {
+    const clamped = Math.min(60_000, Math.max(0, Number(ms) || 0));
+    await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, clamped));
+    if (disposed || activeTurn !== turnId) return;
+    emit({ type: 'text.delta', turnId, text: replyText });
+    finish(turnId, 'end_turn');
+  };
+
+  const runPlan = (turnId: number, planText: string): void => {
+    emit({ type: 'plan.document', turnId, text: planText });
+    finish(turnId, 'end_turn');
+  };
+
+  const runError = (turnId: number, message = 'Harness scripted error'): void => {
+    emit({ type: 'error', turnId, message, source: 'provider' });
+    finish(turnId, 'error');
+  };
+
   return {
     start: async () => {
       started = true;
@@ -368,7 +423,35 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       emit({ type: 'turn.started', turnId });
       emit({ type: 'session.status', status: 'running' });
       try {
-        const replayMatch = /^\s*REPLAY:([\s\S]+)$/i.exec(text);
+        const scriptedStep = consumeRaceScriptStep({
+          sessionId: ctx.meta.id,
+          raceId: ctx.meta.raceId,
+          title: ctx.meta.title,
+        });
+        if (scriptedStep) {
+          switch (scriptedStep.kind) {
+            case 'hang':
+              return;
+            case 'error':
+              runError(turnId, scriptedStep.message);
+              return;
+            case 'delay':
+              await runDelay(turnId, scriptedStep.ms, scriptedStep.text);
+              return;
+            case 'write':
+              await runWrite(turnId, scriptedStep.path, scriptedStep.content, scriptedStep.text);
+              return;
+            case 'plan':
+              runPlan(turnId, scriptedStep.text);
+              return;
+            case 'text':
+              emit({ type: 'text.delta', turnId, text: scriptedStep.text });
+              finish(turnId, 'end_turn');
+              return;
+          }
+        }
+
+        const replayMatch = /(?:^|\n)REPLAY:([^\n]+)$/i.exec(text);
         if (replayMatch) {
           const file = replayMatch[1]!.trim();
           const fixtureRoots = [join(process.cwd(), 'test', 'snapshots'), join(process.cwd(), 'test', 'e2e', 'fixtures')];
@@ -407,54 +490,40 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           return;
         }
 
-      if (/^\s*HANG(?:\s|$)/i.test(text)) return;
-
-      const writeMatch = /^\s*WRITE:([^:\n]+):([\s\S]*)$/i.exec(text);
+      const writeMatch = /(?:^|\n)WRITE:([^:\n]+):([\s\S]*)$/i.exec(text);
       if (writeMatch) {
-        if (ctx.meta.sidechat) throw new Error('Harness WRITE is disabled for read-only sidechat');
-        const relativePath = writeMatch[1]?.trim() ?? '';
-        const target = resolve(ctx.meta.cwd, relativePath);
-        if (!isPathWithinPhysical(target, ctx.meta.cwd)) throw new Error('Harness write escaped the session sandbox');
-        const content = writeMatch[2] ?? '';
-        await mkdir(dirname(target), { recursive: true });
-        await writeFile(target, content, 'utf8');
-        emit({
-          type: 'tool.upsert',
-          turnId,
-          toolCallId: syntheticCardId('harness-write'),
-          toolName: 'write',
-          toolKind: 'write',
-          status: 'completed',
-          title: `Write ${relativePath}`,
-          locations: [relativePath],
-          content: { diff: { path: relativePath, newText: content } },
-        });
-        emit({ type: 'text.delta', turnId, text: `Wrote ${relativePath}` });
-        finish(turnId, 'end_turn');
+        await runWrite(turnId, writeMatch[1]?.trim() ?? '', writeMatch[2] ?? '');
         return;
       }
 
-      const delayMatch = /^\s*DELAY:(\d+):([\s\S]*)$/i.exec(text);
+      const delayMatch = /(?:^|\n)DELAY:(\d+):([\s\S]*)$/i.exec(text);
       if (delayMatch) {
-        const ms = Math.min(60_000, Math.max(0, Number(delayMatch[1]) || 0));
-        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, ms));
-        if (disposed || activeTurn !== turnId) return;
-        emit({ type: 'text.delta', turnId, text: delayMatch[2] ?? '' });
-        finish(turnId, 'end_turn');
+        await runDelay(turnId, Number(delayMatch[1]) || 0, delayMatch[2] ?? '');
         return;
       }
 
-      if (/^\s*ERROR(?:\s|$)/i.test(text)) {
-        emit({ type: 'error', turnId, message: 'Harness scripted error', source: 'provider' });
-        finish(turnId, 'error');
+      const planMatch = /(?:^|\n)PLAN:([\s\S]*)$/.exec(text);
+      if (planMatch) {
+        const planText = planMatch[1]?.trim() ?? '';
+        if (!planText) {
+          runError(turnId, 'Harness PLAN requires non-empty plan text');
+          return;
+        }
+        runPlan(turnId, planText);
+        return;
+      }
+
+      if (/(?:^|\n)HANG(?:\s|$)/i.test(text)) return;
+
+      if (/(?:^|\n)ERROR(?:\s|$)/i.test(text)) {
+        runError(turnId);
         return;
       }
 
         emit({ type: 'text.delta', turnId, text: `Harness reply: ${text}` });
         finish(turnId, 'end_turn');
       } catch (error) {
-        emit({ type: 'error', turnId, message: error instanceof Error ? error.message : String(error), source: 'provider' });
-        finish(turnId, 'error');
+        runError(turnId, error instanceof Error ? error.message : String(error));
       }
     },
     cancel: async () => {

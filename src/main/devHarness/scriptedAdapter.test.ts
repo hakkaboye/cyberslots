@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 
 import type { AdapterFactoryContext } from '../engine/session/sessionTypes';
+import { clearRaceScripts, inferHarnessRaceRole, registerRaceScriptPayload } from './raceScript';
 import { createScriptedHarnessAdapter } from './scriptedAdapter';
 
 let cwd = '';
@@ -37,6 +38,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  clearRaceScripts();
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -57,6 +59,29 @@ describe('ScriptedHarnessAdapter', () => {
     await adapter.prompt('WRITE:../escape.txt:no');
     expect(events.some((event) => event.type === 'error' && event.message.includes('escaped'))).toBe(true);
     expect(events.findLast((event) => event.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('工作区事实前缀不会吞掉 WRITE 与 REPLAY 脚本指令', async () => {
+    const adapter = createScriptedHarnessAdapter(ctx);
+    const prefix = '【会话工作区事实】本会话绑定 2 个工作区根目录\n- /sandbox/a\n- /sandbox/b';
+    await adapter.prompt(`${prefix}\n\nWRITE:prefixed.txt:payload`);
+    expect(readFileSync(join(cwd, 'prefixed.txt'), 'utf8')).toBe('payload');
+    expect(events.some((event) => event.type === 'tool.upsert' && event.toolName === 'write')).toBe(true);
+    const fixture = join(cwd, 'prefixed-replay.json');
+    writeFileSync(fixture, JSON.stringify({
+      events: [
+        { type: 'turn.started' },
+        { type: 'permission.request', title: 'ExitPlanMode', planReview: true, options: [] },
+        { type: 'turn.ended', stopReason: 'end_turn' },
+      ],
+    }));
+    events = [];
+    await adapter.prompt(`${prefix}\n\nREPLAY:${fixture}`);
+    expect(events.some((event) => event.type === 'session.status' && event.status === 'awaiting')).toBe(true);
+    expect(events.findIndex((event) => event.type === 'session.status' && event.status === 'awaiting')).toBeLessThan(
+      events.findIndex((event) => event.type === 'permission.request'),
+    );
+    expect(events.some((event) => event.type === 'permission.request' && event.planReview === true)).toBe(true);
   });
 
   it('SideChat 具备只读证明且 WRITE 不产生磁盘写入', async () => {
@@ -281,5 +306,158 @@ describe('ScriptedHarnessAdapter', () => {
     const adapter = createScriptedHarnessAdapter(ctx);
     await adapter.prompt('next');
     expect(events[0]).toMatchObject({ type: 'turn.started', turnId: 1 });
+  });
+
+  it('inferHarnessRaceRole 准确识别中英文与多路审计角色标题', () => {
+    expect(inferHarnessRaceRole('🏇A · task')).toBe('racerA');
+    expect(inferHarnessRaceRole('⚖裁判 · task')).toBe('judge');
+    expect(inferHarnessRaceRole('🔨Build · task')).toBe('builder');
+    expect(inferHarnessRaceRole('🛡审计 · task')).toBe('auditor');
+    expect(inferHarnessRaceRole('🛡审计2 · task')).toBe('auditor2');
+    expect(inferHarnessRaceRole('🛡Audit 3 · task')).toBe('auditor3');
+    expect(inferHarnessRaceRole('🔍初审 · task')).toBe('preJudge');
+    expect(inferHarnessRaceRole('普通会话')).toBeUndefined();
+  });
+
+  it('raceScript 按 sessionId > raceId:role > role FIFO 消费，且不影响普通会话', async () => {
+    registerRaceScriptPayload({
+      rules: [
+        { role: 'auditor2', steps: [{ kind: 'text', text: 'role-fallback' }] },
+        { raceId: 'r-1', role: 'auditor2', steps: [{ kind: 'error', message: 'slot2-boom' }, { kind: 'text', text: 'VERDICT: PASS' }] },
+        { sessionId: 'session-1', steps: [{ kind: 'write', path: 'impl.txt', content: 'done', text: 'wrote impl' }] },
+      ],
+    });
+
+    // 非赛马会话忽略剧本队列。
+    const normalAdapter = createScriptedHarnessAdapter(ctx);
+    await normalAdapter.prompt('hello');
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({ text: 'Harness reply: hello' });
+    expect(existsSync(join(cwd, 'impl.txt'))).toBe(false);
+
+    // sessionId 优先于 raceId:role 与 role。
+    events = [];
+    ctx.meta.raceId = 'r-1';
+    ctx.meta.title = '🛡审计2 · demo';
+    const raceAdapter = createScriptedHarnessAdapter(ctx);
+    await raceAdapter.prompt('turn 1');
+    expect(readFileSync(join(cwd, 'impl.txt'), 'utf8')).toBe('done');
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({ text: 'wrote impl' });
+
+    events = [];
+    await raceAdapter.prompt('turn 2');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({ message: 'slot2-boom' });
+
+    events = [];
+    await raceAdapter.prompt('turn 3');
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({ text: 'VERDICT: PASS' });
+
+    events = [];
+    await raceAdapter.prompt('turn 4');
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({ text: 'role-fallback' });
+  });
+
+  it('raceScript write 拒绝越界路径与只读 sidechat', async () => {
+    registerRaceScriptPayload({
+      raceId: 'r-2',
+      role: 'builder',
+      steps: [{ kind: 'write', path: '../escape.txt', content: 'bad' }],
+    });
+    ctx.meta.raceId = 'r-2';
+    ctx.meta.title = '🔨执行 · demo';
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt('build');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      message: expect.stringContaining('escaped the session sandbox'),
+    });
+    expect(existsSync(join(cwd, '..', 'escape.txt'))).toBe(false);
+
+    events = [];
+    registerRaceScriptPayload({
+      raceId: 'r-2',
+      role: 'builder',
+      steps: [{ kind: 'write', path: 'ok.txt', content: 'x' }],
+    });
+    ctx.meta.sidechat = true;
+    await adapter.prompt('build');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      message: expect.stringContaining('disabled for read-only sidechat'),
+    });
+  });
+
+  it('PLAN 指令与 raceScript plan 步骤产出 plan.document，且不被正文中的 ERROR 行劫持', async () => {
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt('PLAN:# Demo Plan\n\n## Errors\nERROR fallback');
+    expect(events.map((event) => event.type)).toEqual(['turn.started', 'session.status', 'plan.document', 'turn.ended', 'session.status']);
+    expect(events.find((event) => event.type === 'plan.document')).toMatchObject({
+      turnId: 1,
+      text: '# Demo Plan\n\n## Errors\nERROR fallback',
+    });
+    expect(events.findLast((event) => event.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+
+    events = [];
+    await adapter.prompt('PLAN:   ');
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      message: expect.stringContaining('non-empty plan text'),
+    });
+
+    events = [];
+    await adapter.prompt('Plan: ordinary prose stays normal text');
+    expect(events.some((event) => event.type === 'plan.document')).toBe(false);
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({
+      text: 'Harness reply: Plan: ordinary prose stays normal text',
+    });
+
+    events = [];
+    registerRaceScriptPayload({
+      raceId: 'r-plan',
+      role: 'racerA',
+      steps: [{ kind: 'plan', text: '# Racer A Plan\n\n- Step 1' }],
+    });
+    ctx.meta.raceId = 'r-plan';
+    ctx.meta.title = '🏇A · demo';
+    const raceAdapter = createScriptedHarnessAdapter(ctx);
+    await raceAdapter.prompt('draft a plan');
+    expect(events.find((event) => event.type === 'plan.document')).toMatchObject({
+      text: '# Racer A Plan\n\n- Step 1',
+    });
+    expect(events.findLast((event) => event.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+  });
+
+  it('REPLAY 支持 plan.document 事件（含可选 questionRequestId）并拒绝缺 text 的坏帧', async () => {
+    const fixture = join(cwd, 'plan-replay.json');
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'plan.document', turnId: 1, text: '# Replay Plan', questionRequestId: 'q-plan-1' },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt(`REPLAY:${fixture}`);
+    expect(events.find((event) => event.type === 'plan.document')).toMatchObject({
+      turnId: 1,
+      text: '# Replay Plan',
+      questionRequestId: 'q-plan-1',
+    });
+
+    const badFixture = join(cwd, 'bad-plan-replay.json');
+    writeFileSync(
+      badFixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'plan.document', turnId: 1 },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    events = [];
+    await adapter.prompt(`REPLAY:${badFixture}`);
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      message: expect.stringContaining('no text payload'),
+    });
   });
 });
