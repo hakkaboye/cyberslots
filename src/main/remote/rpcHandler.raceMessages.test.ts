@@ -19,7 +19,11 @@ function handler() {
     race: { get: () => group },
   } as unknown as ConstructorParameters<typeof RpcHandler>[0];
   return new RpcHandler(deps) as unknown as {
-    raceMessages(p: Record<string, unknown>): { total: number; items: Array<{ id: string }> };
+    raceMessages(p: Record<string, unknown>): {
+      total: number;
+      items: Array<{ id: string }>;
+      refreshed?: Array<{ id: string }>;
+    };
     raceMessageBody(p: Record<string, unknown>): unknown;
     raceWorkflowTranscript(p: Record<string, unknown>): Promise<unknown>;
   };
@@ -44,5 +48,18 @@ describe('race.messages · 继承边界', () => {
     const h = handler();
     await expect(h.raceWorkflowTranscript({ raceId: 'r1', role: 'racerA', messageId: 'host-tool', agentId: 'agent' })).rejects.toThrow('message_not_found');
     await expect(h.raceWorkflowTranscript({ raceId: 'r1', role: 'racerA', messageId: 'tool', agentId: 'agent' })).resolves.toEqual({ ok: true });
+  });
+
+  it('tail + refreshIds 仅定向回传窗外角色消息，绝不泄漏继承宿主消息（host-tool）', () => {
+    const out = handler().raceMessages({
+      raceId: 'r1',
+      role: 'racerA',
+      tail: true,
+      limit: 1,
+      refreshIds: ['task', 'host-tool', 'tool'],
+      refreshSettledOnly: true,
+    });
+    expect(out.items.map((m) => m.id)).toEqual(['tool']);
+    expect(out.refreshed?.map((m) => m.id)).toEqual(['task']);
   });
 });

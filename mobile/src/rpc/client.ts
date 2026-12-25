@@ -424,6 +424,19 @@ interface Listeners {
 
 const rpcResponseSyncMap = new WeakMap<Promise<unknown>, RemoteSyncEnvelopeMeta>();
 const clientResumeEpochMap = new WeakMap<RpcClient, string>();
+const clientStaleResumeAtMap = new WeakMap<RpcClient, number>();
+const clientSessionDirtyCutoffMap = new WeakMap<RpcClient, Map<string, number>>();
+
+function markClientSessionDirtyCutoff(client: RpcClient, sessionId: string, cutoffMs: number): void {
+  if (!sessionId || !(cutoffMs > 0)) return;
+  let map = clientSessionDirtyCutoffMap.get(client);
+  if (!map) {
+    map = new Map<string, number>();
+    clientSessionDirtyCutoffMap.set(client, map);
+  }
+  const prev = map.get(sessionId) ?? 0;
+  if (cutoffMs > prev) map.set(sessionId, cutoffMs);
+}
 
 export function attachRpcSync<T>(promise: Promise<T>, sync: RemoteSyncEnvelopeMeta | undefined): Promise<T> {
   if (sync) rpcResponseSyncMap.set(promise, sync);
@@ -436,6 +449,32 @@ export function readRpcSync(promise: Promise<unknown>): RemoteSyncEnvelopeMeta |
 
 export function readClientResumeEpoch(client: RpcClient): string | undefined {
   return clientResumeEpochMap.get(client);
+}
+
+/** 最近一次重连触发 `stale`（或非增量全量刷新）时的客户端时间戳，供会话对账清理重连前陈旧 overlay。 */
+export function readClientStaleResumeAt(client: RpcClient): number | undefined {
+  return clientStaleResumeAtMap.get(client);
+}
+
+/** 读取指定会话因隐藏态抑制（`dirtySessionIds`）或 1-RTT 折叠回放（`replayed`）记录的陈旧 overlay 水位。 */
+export function readClientSessionDirtyCutoff(client: RpcClient, sessionId: string | undefined): number | undefined {
+  if (!sessionId) return undefined;
+  return clientSessionDirtyCutoffMap.get(client)?.get(sessionId);
+}
+
+/** 权威全量对账完整落地后按 compare-and-delete 消费该会话脏水位，绝不误删对账在途新写入的更高水位。 */
+export function consumeClientSessionDirtyCutoff(
+  client: RpcClient,
+  sessionId: string | undefined,
+  cutoff: number | undefined,
+): void {
+  if (!sessionId || cutoff === undefined) return;
+  const map = clientSessionDirtyCutoffMap.get(client);
+  if (!map) return;
+  if (map.get(sessionId) === cutoff) {
+    map.delete(sessionId);
+    if (map.size === 0) clientSessionDirtyCutoffMap.delete(client);
+  }
 }
 
 function deviceNameFromUA(): string {
@@ -488,6 +527,8 @@ export class RpcClient {
   private probeInFlight: { ws: WebSocket; promise: Promise<boolean> } | null = null;
   private resumeCursor: RemoteResumeCursor | null = null;
   private lastPingHasResume = false;
+  private sentHiddenToHost = false;
+  private visibilitySeq = 0;
   private canResumePred: (() => boolean) | null = null;
 
   state: ClientState = 'disconnected';
@@ -545,17 +586,35 @@ export class RpcClient {
   resetResumeCursor(): void {
     this.resumeCursor = null;
     this.lastPingHasResume = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     clientResumeEpochMap.delete(this);
+    clientStaleResumeAtMap.delete(this);
+    clientSessionDirtyCutoffMap.delete(this);
   }
   /** 通知客户端页面可见性变更：隐藏时停 ping 定时器并通知桌面暂停高频流推送；
-   *  回到可见时恢复定时心跳（即时探活由 ensureForegroundConnection 承担）。 */
+   *  回到可见时恢复定时心跳（即时探活与 hidden:false 解锁由 ensureForegroundConnection 承担）。 */
   setPageVisible(visible: boolean): void {
     if (!visible) {
       this.stopPing();
       if (this.isConnected() && this.state === 'ready') {
+        const hiddenWs = this.ws;
+        const seq = ++this.visibilitySeq;
+        this.sentHiddenToHost = true;
         void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: true }, 4_000)
           .then((res) => this.captureResumeCursor(res))
-          .catch(() => undefined);
+          .catch((err) => {
+            // 仅确认旧桌面不支持该方法（-32601）时清标志；超时时请求可能已达服务端并将本连接
+            // 记入 hiddenConns，保留 sentHiddenToHost=true 确保唤醒时补发幂等 hidden:false。
+            if (
+              this.ws === hiddenWs &&
+              seq === this.visibilitySeq &&
+              err instanceof RpcError &&
+              err.code === -32601
+            ) {
+              this.sentHiddenToHost = false;
+            }
+          });
       }
       return;
     }
@@ -678,6 +737,8 @@ export class RpcClient {
       this.lastInboundAt = 0;
       this.wsCreatedAt = 0;
       this.wsCreatedWhileHidden = false;
+      this.sentHiddenToHost = false;
+      this.visibilitySeq += 1;
       this.probeInFlight = null;
       this.stopPing();
       this.rejectAllPending('connection closed');
@@ -708,6 +769,8 @@ export class RpcClient {
     this.lastInboundAt = 0;
     this.wsCreatedAt = 0;
     this.wsCreatedWhileHidden = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.probeInFlight = null;
     if (ws) {
       ws.onclose = null;
@@ -753,14 +816,22 @@ export class RpcClient {
           this.forceReconnect('probe-dead');
           return;
         }
-        if ((typeof document === 'undefined' || document.visibilityState === 'visible') && !this.pingTimer) {
+        // 探活在途期间用户再次锁屏/切后台：绝不发 hidden:false 解锁服务端或触发后台全量刷新。
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        if (!this.pingTimer) {
           this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
         }
         if (this.lastPingHasResume && this.canResumePred?.() === true) {
+          const seq = ++this.visibilitySeq;
+          const wakeCutoff = Date.now();
           void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: false }, 5_000)
             .then((res) => {
+              if (this.ws === probedWs && seq === this.visibilitySeq) this.sentHiddenToHost = false;
               this.captureResumeCursor(res);
               for (const sid of res?.dirtySessionIds ?? []) {
+                markClientSessionDirtyCutoff(this, sid, wakeCutoff);
                 for (const cb of this.listeners.event) cb('session.invalidate', { sessionId: sid });
               }
             })
@@ -768,6 +839,17 @@ export class RpcClient {
               this.emitRefresh();
             });
         } else {
+          // 对称解锁：即便此前因 sessionsLoaded=false 或缺 resume 走全量刷新，只要本连接
+          // 发过 hidden:true，必须显式补发 hidden:false 解除服务端 hiddenConns 抑制。
+          if (this.sentHiddenToHost) {
+            const seq = ++this.visibilitySeq;
+            void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: false }, 5_000)
+              .then((res) => {
+                if (this.ws === probedWs && seq === this.visibilitySeq) this.sentHiddenToHost = false;
+                this.captureResumeCursor(res);
+              })
+              .catch(() => undefined);
+          }
           this.emitRefresh();
         }
       });
@@ -825,6 +907,8 @@ export class RpcClient {
     this.lastInboundAt = 0;
     this.wsCreatedAt = 0;
     this.wsCreatedWhileHidden = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.probeInFlight = null;
     if (ws) {
       if (cause) this.noteDisconnect(undefined, this.connectedAt ? Date.now() - this.connectedAt : 0, cause);
@@ -875,6 +959,8 @@ export class RpcClient {
 
   private async authenticate(): Promise<void> {
     const gen = ++this.authGeneration;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.setState('authenticating');
     const canResume = !!this.resumeCursor && this.canResumePred?.() === true;
     try {
@@ -899,10 +985,28 @@ export class RpcClient {
       this.startPing();
       mark(BOOT_MARKS.ready);
       if (canResume && (res.resume?.status === 'up-to-date' || res.resume?.status === 'replayed')) {
-        for (const ev of res.resume.events ?? []) {
+        const events = res.resume.events ?? [];
+        if (res.resume.status === 'replayed' && events.length > 0) {
+          // 在派发回放事件前记录水位：回放环内随后派发的轻量终态 taskProgress 将以 >= replayCutoff
+          // 落盘（不被误杀），而断连期间被折叠为 session.invalidate 的旧活跃 overlay 可被安全收口。
+          const replayCutoff = Date.now();
+          for (const ev of events) {
+            if (ev.method !== 'session.invalidate' || !ev.params || typeof ev.params !== 'object') continue;
+            const p = ev.params as { sessionId?: unknown; reason?: unknown };
+            if (p.reason === 'undo') continue;
+            if (typeof p.sessionId === 'string' && p.sessionId) {
+              markClientSessionDirtyCutoff(this, p.sessionId, replayCutoff);
+            }
+          }
+        }
+        for (const ev of events) {
           for (const cb of this.listeners.event) cb(ev.method, ev.params, ev.sync);
         }
         return;
+      }
+      if (this.canResumePred?.() === true) {
+        clientStaleResumeAtMap.set(this, Date.now());
+        clientSessionDirtyCutoffMap.delete(this);
       }
       this.emitRefresh();
     } catch (err) {

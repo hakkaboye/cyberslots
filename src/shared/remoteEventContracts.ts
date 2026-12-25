@@ -28,6 +28,7 @@ import type {
   SessionSummary,
 } from './remote';
 import type { RemoteSyncLane } from './remoteSync';
+import { estimateRemotePayloadBytes } from './remoteMessageRefresh';
 import type { XAgentTaskPublicView } from './xagent';
 import type { SessionLinkLoopAlert, SessionLinkRecordView } from './sessionLink';
 
@@ -582,6 +583,76 @@ export function resolveSyncTargetForRemoteEvent(
   const key = readCompositeKey(rec, keyFields);
   if (!key) return null;
   return { lane, key, authoritative: authoritative ?? false };
+}
+
+/** 隐藏连接允许直通的轻量终态 `session.taskProgress` 转录字符上限（16 KiB，防慢消费者积压）。 */
+export const HIDDEN_TASK_PROGRESS_MAX_CHARS = 16 * 1024;
+
+/** 显式终态白名单：严禁使用排除法（避免把 `running` 或缺省 `status` 误判为终态）。 */
+export function isTerminalTaskProgressStatus(status: unknown): boolean {
+  return status === 'completed' || status === 'failed' || status === 'canceled';
+}
+
+/** 判定是否为终态 `session.taskProgress` 推送（供 `RemoteSessionResume` 回放与隐藏放行共用）。 */
+export function isTerminalTaskProgressEvent(method: string, params: unknown): boolean {
+  if (method !== 'session.taskProgress') return false;
+  const rec = asObjectRecord(params);
+  return Boolean(rec && isTerminalTaskProgressStatus(rec.status));
+}
+
+/** 任意 `session.taskProgress` 事件的同卡身份键（供回放环驱逐同卡过期终态与去重共用）。 */
+export function taskProgressEntityKey(method: string, params: unknown): string | null {
+  if (method !== 'session.taskProgress') return null;
+  const rec = asObjectRecord(params);
+  if (!rec) return null;
+  const key = readCompositeKey(rec, ['sessionId', 'messageId']);
+  return key ? `taskProgress:${key}` : null;
+}
+
+/** 终态 `session.taskProgress` 在回放环内的同卡去重键（保留 `dedupeKeyForRemoteEvent` 既有口径不变）。 */
+export function taskProgressReplayDedupeKey(method: string, params: unknown): string | null {
+  if (!isTerminalTaskProgressEvent(method, params)) return null;
+  return taskProgressEntityKey(method, params);
+}
+
+/**
+ * 终态 `session.taskProgress` 进回放环前的整字段瘦身（契约 642：只整字段剥离 `transcript`，
+ * 严禁任何字符串截断；完整转录由随后同步下发的 `session.invalidate` + 按需拉取兜底）。
+ */
+export function stripTaskProgressTranscriptForResume(params: unknown): Record<string, unknown> | null {
+  const rec = asObjectRecord(params);
+  if (!rec) return null;
+  const { transcript: _omitted, ...compact } = rec;
+  return compact;
+}
+
+function stringLen(value: unknown): number {
+  return typeof value === 'string' ? value.length : 0;
+}
+
+/** 判定终态 `session.taskProgress` 载荷是否足够轻量、可穿透隐藏连接实时送达（同时守住 `transcript` 与大型 `workflow`）。 */
+export function isCompactHiddenTaskProgress(params: unknown): boolean {
+  const rec = asObjectRecord(params);
+  if (!rec) return false;
+  if (rec.workflow !== undefined && estimateRemotePayloadBytes(rec.workflow) > HIDDEN_TASK_PROGRESS_MAX_CHARS * 2) {
+    return false;
+  }
+  const tx = rec.transcript;
+  if (!Array.isArray(tx) || tx.length === 0) return true;
+  let chars = 0;
+  for (let i = 0; i < tx.length; i += 1) {
+    const entry = asObjectRecord(tx[i]);
+    if (!entry) continue;
+    const diff = asObjectRecord(entry.diff);
+    chars +=
+      stringLen(entry.text) +
+      stringLen(entry.input) +
+      stringLen(entry.output) +
+      stringLen(entry.patch) +
+      (diff ? stringLen(diff.oldText) + stringLen(diff.newText) : 0);
+    if (chars > HIDDEN_TASK_PROGRESS_MAX_CHARS) return false;
+  }
+  return true;
 }
 
 /** Deterministic entity key builder matching sync target conventions. */

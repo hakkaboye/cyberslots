@@ -218,7 +218,14 @@ function parseRaceLaneRole(role: unknown): RaceRole {
 export function raceMessages(
   host: RpcRaceHost,
   params: Record<string, unknown>,
-): { total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+): {
+  total: number;
+  items: RemoteMessage[];
+  refreshed?: RemoteMessage[];
+  remainingRefreshIds?: string[];
+  stream?: RemoteStreamSnapshot;
+  thinking?: RemoteStreamSnapshot;
+} {
   const { group } = requireRace(host, params.raceId);
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];

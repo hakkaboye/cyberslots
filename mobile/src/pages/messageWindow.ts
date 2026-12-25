@@ -8,6 +8,7 @@
  */
 
 import type { RemoteMessage } from '../rpc/protocol';
+import { MAX_TAIL_REFRESH_IDS, isMutableMessage } from '@shared/remoteMessageRefresh';
 import { renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 
@@ -144,6 +145,88 @@ export function mergeTailWindow(window: MessageWindow, total: number, tail: Remo
     items: [...prefix, ...mergedTail],
     ...(gap ? { gap } : {}),
   };
+}
+
+/**
+ * 收集窗口内仍处于可变/未定态的消息 ID（最多 `maxIds` 条），供尾窗刷新通过 `refreshIds`
+ * 随同 1-RTT 响应对账，避免已被挤入 `prefix` 的子代理/后台命令/未答审批/计划卡永久停在旧态：
+ *  - `minStart > 0`（Sidechat `forkSeedCount`）时先切片跳过不可见父会话种子，绝不拿冻结种子占配额；
+ *  - 存在 `gap` 或传入 `tailHint` 时优先采集 `prefix` 段（防尾窗突发可变项挤光 32 条配额饿死前缀卡），
+ *    再补采尾窗边界项（覆盖因服务端新追加消息刚被推入前缀的旧尾卡）。
+ */
+export function collectMutableWindowIds(
+  w: MessageWindow,
+  overlayActiveIds?: ReadonlySet<string>,
+  maxIds = MAX_TAIL_REFRESH_IDS,
+  opts?: { minStart?: number; tailHint?: number },
+): string[] {
+  if (w.items.length === 0 || maxIds <= 0) return [];
+  const minStart = opts?.minStart ?? 0;
+  const scanItems = minStart > 0 ? sliceMessagesAfterSeed(w, minStart) : w.items;
+  if (scanItems.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const collectRange = (fromInclusive: number, toInclusive: number): void => {
+    for (let i = fromInclusive; i >= toInclusive && out.length < maxIds; i -= 1) {
+      const m = scanItems[i]!;
+      if (!m.id || seen.has(m.id)) continue;
+      if (isMutableMessage(m) || overlayActiveIds?.has(m.id)) {
+        seen.add(m.id);
+        out.push(m.id);
+      }
+    }
+  };
+  let prefixEnd = scanItems.length;
+  if (w.gap && minStart <= w.gap.start) {
+    const rawPrefixLen = Math.max(0, Math.min(w.items.length, w.gap.start - w.start));
+    const skipped = minStart > 0 ? Math.max(0, minStart - w.start) : 0;
+    prefixEnd = Math.max(0, Math.min(scanItems.length, rawPrefixLen - skipped));
+  } else if (opts?.tailHint && opts.tailHint > 0 && scanItems.length > opts.tailHint) {
+    prefixEnd = scanItems.length - opts.tailHint;
+  }
+  if (prefixEnd < scanItems.length) {
+    collectRange(prefixEnd - 1, 0);
+    collectRange(scanItems.length - 1, prefixEnd);
+  } else {
+    collectRange(scanItems.length - 1, 0);
+  }
+  return out;
+}
+
+/**
+ * 按 `id` 原地替换窗口中已存在的消息（绝不改动 `start` / `total` / `gap` / 长度 / 顺序）。
+ * 无任何命中时原引用返回，避免触发多余重渲染。
+ */
+export function patchWindowMessages(
+  window: MessageWindow,
+  updates: readonly RemoteMessage[],
+): MessageWindow {
+  if (updates.length === 0 || window.items.length === 0) return window;
+  const byId = new Map<string, RemoteMessage>();
+  for (let i = 0; i < updates.length; i += 1) {
+    const u = updates[i]!;
+    if (u?.id) byId.set(u.id, u);
+  }
+  if (byId.size === 0) return window;
+  let changed = false;
+  const nextItems = window.items.map((m) => {
+    const replacement = byId.get(m.id);
+    if (!replacement || replacement === m) return m;
+    changed = true;
+    return replacement;
+  });
+  return changed ? { ...window, items: nextItems } : window;
+}
+
+/** 合并尾窗并原地回写窗外定向刷新项（`SessionPage` / `SideChatOverlay` / `RaceLaneSheet` 同源入口）。 */
+export function mergeTailWithRefreshed(
+  window: MessageWindow,
+  total: number,
+  tail: RemoteMessage[],
+  refreshed?: readonly RemoteMessage[],
+): MessageWindow {
+  const merged = mergeTailWindow(window, total, tail);
+  return refreshed?.length ? patchWindowMessages(merged, refreshed) : merged;
 }
 
 /** 分支对话（SideChat）渲染切片：跳过 `forkSeedCount` 个父会话种子条，兼容跨越种子边界的 gap。 */

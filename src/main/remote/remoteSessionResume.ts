@@ -16,8 +16,13 @@ import { asRecord } from '@shared/jsonNarrow';
 import {
   dedupeKeyForRemoteEvent,
   extractResumeStreamSessionId,
+  isCompactHiddenTaskProgress,
   isResumeIgnoredMethod,
   isResumeStreamFoldedMethod,
+  isTerminalTaskProgressEvent,
+  stripTaskProgressTranscriptForResume,
+  taskProgressEntityKey,
+  taskProgressReplayDedupeKey,
 } from '@shared/remoteEventContracts';
 import type { RemoteAuthResume, RemoteReplayEvent, RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
 import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
@@ -60,6 +65,7 @@ export class RemoteSessionResume {
   private floorSeq = 0;
   private ring: RingEntry[] = [];
   private totalBytes = 0;
+  private terminalTaskProgressInRing = 0;
   private hiddenConns = new Set<string>();
   private dirtyByConn = new Map<string, Set<string>>();
 
@@ -71,6 +77,7 @@ export class RemoteSessionResume {
     this.floorSeq = 0;
     this.ring = [];
     this.totalBytes = 0;
+    this.terminalTaskProgressInRing = 0;
     this.clearAllConns();
   }
 
@@ -82,6 +89,16 @@ export class RemoteSessionResume {
     if (isResumeIgnoredMethod(method)) return;
     if (isResumeStreamFoldedMethod(method)) {
       this.foldStreamEvent(method, params);
+      const cardKey = taskProgressEntityKey(method, params);
+      if (cardKey) {
+        if (isTerminalTaskProgressEvent(method, params)) {
+          const compact = stripTaskProgressTranscriptForResume(params);
+          if (compact) this.pushRingEntry(method, compact, sync);
+        } else if (this.terminalTaskProgressInRing > 0) {
+          // 同卡重开（Wave 2 / runEpoch 重试）：驱逐环内更早的旧终态条目，防 1-RTT 误回放旧 completed。
+          this.evictTerminalTaskProgress(cardKey);
+        }
+      }
       return;
     }
     this.pushRingEntry(method, params, sync);
@@ -112,7 +129,8 @@ export class RemoteSessionResume {
     const keptRev: RemoteReplayEvent[] = [];
     for (let i = slice.length - 1; i >= 0; i -= 1) {
       const item = slice[i]!;
-      const key = dedupeKeyForRemoteEvent(item.method, item.params);
+      const key =
+        dedupeKeyForRemoteEvent(item.method, item.params) ?? taskProgressReplayDedupeKey(item.method, item.params);
       if (key) {
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
@@ -166,6 +184,9 @@ export class RemoteSessionResume {
       }
       set.add(sid);
     }
+    if (isTerminalTaskProgressEvent(method, params) && isCompactHiddenTaskProgress(params)) {
+      return false;
+    }
     return true;
   }
 
@@ -206,6 +227,16 @@ export class RemoteSessionResume {
     this.pushRingEntry('session.invalidate', { sessionId: sid });
   }
 
+  private evictTerminalTaskProgress(cardKey: string): void {
+    for (let i = this.ring.length - 1; i >= 0; i -= 1) {
+      const entry = this.ring[i]!;
+      if (taskProgressReplayDedupeKey(entry.method, entry.params) !== cardKey) continue;
+      this.ring.splice(i, 1);
+      this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+      this.terminalTaskProgressInRing = Math.max(0, this.terminalTaskProgressInRing - 1);
+    }
+  }
+
   private pushRingEntry(method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta): void {
     const ts = this.now();
     const bytes = estimateBytes(method, params, sync);
@@ -213,6 +244,7 @@ export class RemoteSessionResume {
     if (bytes > MAX_SINGLE_EVENT_BYTES) {
       this.ring = [];
       this.totalBytes = 0;
+      this.terminalTaskProgressInRing = 0;
       this.floorSeq = this.seq;
       return;
     }
@@ -225,6 +257,9 @@ export class RemoteSessionResume {
       ...(sync ? { sync } : {}),
     };
     this.totalBytes += bytes;
+    if (isTerminalTaskProgressEvent(method, params)) {
+      this.terminalTaskProgressInRing += 1;
+    }
     this.evictOverflow(ts);
   }
 
@@ -241,6 +276,9 @@ export class RemoteSessionResume {
       if (!tooMany && !tooBig && !tooOld) break;
       this.ring.shift();
       this.totalBytes = Math.max(0, this.totalBytes - head.bytes);
+      if (isTerminalTaskProgressEvent(head.method, head.params)) {
+        this.terminalTaskProgressInRing = Math.max(0, this.terminalTaskProgressInRing - 1);
+      }
       if (head.seq > this.floorSeq) this.floorSeq = head.seq;
     }
   }

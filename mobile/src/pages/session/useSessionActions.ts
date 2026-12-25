@@ -43,17 +43,16 @@ import { copyText } from '../../services/clipboard';
 import {
   client,
   loadRuntime,
-  loadTailWindow,
   useRemoteStore,
   type DraftDocument,
   type DraftFileRef,
   type LocalImage as DraftImage,
 } from '../../store/remoteStore';
 import { getRuntimePushGen } from '../../store/remoteRuntimePush';
-import { mergeTailWindow, type MessageWindow } from '../messageWindow';
+import type { MessageWindow } from '../messageWindow';
 import { submitRenameFlow } from '../sessionRename';
 import { replaceSessionRoute } from '../sessionSearchReturn';
-import { REFRESH_TAIL, STOP_CONFIRM_TIMEOUT_MS, isBridgeBubbleId } from './sessionScrollHelpers';
+import { STOP_CONFIRM_TIMEOUT_MS, isBridgeBubbleId } from './sessionScrollHelpers';
 import type { SessionSharedRefs } from './sessionSharedRefs';
 
 export interface UseSessionActionsParams {
@@ -948,14 +947,9 @@ export function useSessionActions({
       setUndoTarget(null);
       setUndoPreview(undefined);
 
-      void loadTailWindow(reqSessionId, REFRESH_TAIL, { adaptive: true })
-        .then((r) => {
-          if (r && activeSessionIdRef.current === reqSessionId) {
-            const merged = mergeTailWindow(windowRef.current, r.total, r.items);
-            commitWindow(merged);
-          }
-        })
-        .catch(() => undefined);
+      // 复用会话共享尾窗编排器（enqueueWindowUpdate / sessionGenRef / reqSeq / adaptivePageLimit），
+      // 同步拉取截断后的最新尾窗并原地收敛幸存前缀中的可变卡片与 overlay。
+      void refs.refetchRef.current();
     } catch (err) {
       const switched = activeSessionIdRef.current !== reqSessionId;
       if (

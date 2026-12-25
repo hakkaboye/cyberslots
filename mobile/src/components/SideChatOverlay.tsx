@@ -31,6 +31,16 @@ import {
   useMobileSidechatPromoting,
 } from './sideChatPromote';
 import { RpcError } from '../rpc/client';
+import {
+  applyStoreTaskProgressReconcile,
+  canRunInvalidatedRefetch,
+  createTailSyncControlState,
+  resetTailSyncControlState,
+  runSessionTailRefreshSync,
+  shouldApplyInitialTail,
+  staleCutoffForAuthoritativeFetch,
+} from '../store/tailWindowSync';
+import { consumeClientSessionDirtyCutoff, readClientSessionDirtyCutoff } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import { getRuntimePushGen } from '../store/remoteRuntimePush';
@@ -167,6 +177,7 @@ export default function SideChatOverlay({
   const closingRef = useRef(false);
   if (!open) closingRef.current = true;
   const ladderEpochRef = useRef(0);
+  const tailSyncCtrlRef = useRef(createTailSyncControlState());
   const ladderAbortsRef = useRef<Set<() => void>>(new Set());
   const cancelRefetchLadder = useCallback((): void => {
     ladderEpochRef.current += 1;
@@ -183,6 +194,7 @@ export default function SideChatOverlay({
     closingRef.current = true;
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
+    resetTailSyncControlState(tailSyncCtrlRef.current);
     cancelRefetchLadder();
     refs.cancelJumpRef.current('hidden');
     setOpen(false);
@@ -533,16 +545,36 @@ export default function SideChatOverlay({
     endedTurnIdsRef.current.clear();
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
+    resetTailSyncControlState(tailSyncCtrlRef.current);
+    const initialDirtyCutoff = readClientSessionDirtyCutoff(client, sessionId);
+    const initialStaleBeforeMs = staleCutoffForAuthoritativeFetch(client, true, sessionId);
     void loadTailWindow(sessionId, REFRESH_TAIL)
       .then(async (r) => {
         if (!alive || !isOpAlive(sessionId, opGen)) return;
-        const curSt = useRemoteStore.getState();
-        if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
-        curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
-        await enqueueWindowUpdate((cur) =>
-          alive && isOpAlive(sessionId, opGen) && cur.sessionId === sessionId ? mergeTailWindow(cur, r.total, r.items) : null,
+        const committed = await enqueueWindowUpdate((cur) =>
+          alive &&
+          isOpAlive(sessionId, opGen) &&
+          cur.sessionId === sessionId &&
+          shouldApplyInitialTail(refs.tailLoadedRef.current, cur, r.total)
+            ? mergeTailWindow(cur, r.total, r.items)
+            : null,
         );
         if (!alive || !isOpAlive(sessionId, opGen)) return;
+        if (committed) {
+          const curSt = useRemoteStore.getState();
+          if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
+          curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
+          applyStoreTaskProgressReconcile(
+            useRemoteStore.setState,
+            sessionId,
+            r.items,
+            undefined,
+            initialStaleBeforeMs,
+          );
+          if (initialDirtyCutoff !== undefined) {
+            consumeClientSessionDirtyCutoff(client, sessionId, initialDirtyCutoff);
+          }
+        }
         refs.tailLoadedRef.current = true;
         setTailLoaded(true);
       })
@@ -556,6 +588,7 @@ export default function SideChatOverlay({
     pollMetaStatus(sessionId, { isStale: () => !alive || !isOpAlive(sessionId, opGen), onNotFound: notifyBranchDeleted });
     return () => {
       alive = false;
+      resetTailSyncControlState(tailSyncCtrlRef.current);
       cancelRefetchLadder();
       metaReqSeqRef.current += 1;
       metaStateEpochRef.current += 1;
@@ -572,45 +605,50 @@ export default function SideChatOverlay({
     setStartingState(branch.status === 'starting');
   }, [branch, setStartingState]);
 
-  /** 尾部刷新（invalidate/发送对账/回前台共用）：合并保留已前插历史，顺带对账乐观气泡。 */
+  /** 尾部刷新（invalidate/发送对账/回前台共用）：复用共享编排器，跳过父种子并按需拆批续拉与收敛 overlay。 */
   const refetch = useCallback(
     async (expectId?: string, opts?: { snapFloor?: boolean }): Promise<boolean> => {
       const targetSessionId = sessionId;
       const opGen = refs.sessionGenRef.current;
-      if (!isOpAlive(targetSessionId, opGen)) return false;
-      try {
-        const r = await loadTailWindow(targetSessionId, REFRESH_TAIL);
-        if (!isOpAlive(targetSessionId, opGen)) return false;
-        const curSt = useRemoteStore.getState();
-        const seedOpts = opts?.snapFloor ? { snapFloor: true } : undefined;
-        if (r.stream) curSt.seedStreamSnapshot?.(targetSessionId, r.stream, seedOpts);
-        curSt.reconcileThinkingSnapshot?.(targetSessionId, r.thinking, r.items, seedOpts);
-        await enqueueWindowUpdate((cur) =>
-          isOpAlive(targetSessionId, opGen) && cur.sessionId === targetSessionId
-            ? mergeTailWindow(cur, r.total, r.items)
-            : null,
-        );
-        if (!isOpAlive(targetSessionId, opGen)) return false;
-        refs.tailLoadedRef.current = true;
-        setTailLoaded(true);
-        if (expectId && r.items.some((m) => m.id === expectId)) {
-          setPending((p) => p.filter((x) => x.id !== expectId));
-          return true;
-        }
-        // 兜底：按文本+时间窗对账，防止双气泡；同步迁移 previews 与 React key 别名。
-        reconcilePendingUserItems(pendingRef.current, r.items, setPending, setPreviews, noteIdAlias);
-        return expectId == null;
-      } catch {
-        return false;
-      }
+      const fullRefresh = opts?.snapFloor === true;
+      return runSessionTailRefreshSync({
+        client,
+        sessionId: targetSessionId,
+        limit: REFRESH_TAIL,
+        fullRefresh,
+        coalesceWithFullHead: expectId == null,
+        allowDrain: expectId == null,
+        minStart: seed,
+        tailHint: REFRESH_TAIL,
+        control: tailSyncCtrlRef.current,
+        getWindow: () => refs.windowRef.current,
+        getState: () => useRemoteStore.getState(),
+        setState: useRemoteStore.setState,
+        isAlive: () => isOpAlive(targetSessionId, opGen),
+        enqueueWindowUpdate,
+        onPrimaryResult: (r, safeItems, effectiveFull) => {
+          const curSt = useRemoteStore.getState();
+          const seedOpts = effectiveFull ? { snapFloor: true } : undefined;
+          if (r.stream) curSt.seedStreamSnapshot?.(targetSessionId, r.stream, seedOpts);
+          curSt.reconcileThinkingSnapshot?.(targetSessionId, r.thinking, safeItems, seedOpts);
+          refs.tailLoadedRef.current = true;
+          setTailLoaded(true);
+          if (expectId && safeItems.some((m) => m.id === expectId)) {
+            setPending((p) => p.filter((x) => x.id !== expectId));
+            return true;
+          }
+          reconcilePendingUserItems(pendingRef.current, safeItems, setPending, setPreviews, noteIdAlias);
+          return expectId == null;
+        },
+      });
     },
-    [sessionId, enqueueWindowUpdate, refs, isOpAlive, noteIdAlias],
+    [sessionId, seed, enqueueWindowUpdate, refs, isOpAlive, noteIdAlias],
   );
   refs.refetchRef.current = refetch;
 
-  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次（同 SessionPage）。
+  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次（同 SessionPage；隐藏态跳过后台空跑）。
   useEffect(() => {
-    if (invalidated === 0 || closingRef.current) return;
+    if (!canRunInvalidatedRefetch(invalidated, closingRef.current)) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const run = async (): Promise<void> => {
@@ -621,7 +659,7 @@ export default function SideChatOverlay({
             r();
           }, delay);
         });
-        if (!alive || !mountedRef.current || closingRef.current) return;
+        if (!alive || !mountedRef.current || !canRunInvalidatedRefetch(1, closingRef.current)) return;
         if (await refetch()) return;
       }
     };
@@ -638,7 +676,7 @@ export default function SideChatOverlay({
   // 回前台与断线重连对账：锁屏/隐藏期间流式增量被跳过且 turnEnded 可能丢失，
   // 恢复后立即补拉尾窗（snapFloor 越过历史前缀）、runtime 与最新运行态。
   const syncSidechatState = useCallback((): void => {
-    if (!isOpAlive(sessionId, refs.sessionGenRef.current)) return;
+    if (!isOpAlive(sessionId, refs.sessionGenRef.current) || tailSyncCtrlRef.current.fullHeadPromise) return;
     const targetSessionId = sessionId;
     const opGen = refs.sessionGenRef.current;
     const isStaleSync = (): boolean => !isOpAlive(targetSessionId, opGen);
@@ -658,6 +696,13 @@ export default function SideChatOverlay({
   useForeground(() => {
     if (useRemoteStore.getState().connState === 'ready') syncSidechatState();
   });
+
+  // 前台 stale 断线重连触发 onRefresh 时，对当前已加载分支同步做一次权威对账。
+  useEffect(() => {
+    return client.onRefresh(() => {
+      if (canRunInvalidatedRefetch(refs.tailLoadedRef.current ? 1 : 0, closingRef.current)) syncSidechatState();
+    });
+  }, [refs, syncSidechatState]);
 
   const prevConnStateRef = useRef(connState);
   useEffect(() => {

@@ -388,7 +388,14 @@ export async function sessionGetMessages(
 export async function sessionGetMessagesTail(
   host: RpcSessionReadHost,
   params: Record<string, unknown>,
-): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
+): Promise<{
+  total: number;
+  items: RemoteMessage[];
+  refreshed?: RemoteMessage[];
+  remainingRefreshIds?: string[];
+  stream?: RemoteStreamSnapshot;
+  thinking?: RemoteStreamSnapshot;
+}> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   let lastDegraded = false;
   for (let attempt = 0; attempt < 3; attempt += 1) {
