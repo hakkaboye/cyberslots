@@ -554,7 +554,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
         <div className="min-w-0 max-w-[80%]">
         {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
             LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
-        <div className={`whitespace-pre-wrap rounded-sheet bg-bg-hover ${bubblePaddingClass} text-body [overflow-wrap:anywhere]`}>
+        <div data-user-bubble="" className={`whitespace-pre-wrap rounded-sheet bg-bg-hover ${bubblePaddingClass} text-body [overflow-wrap:anywhere]`}>
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && (
             <UserAttachments attachments={msg.attachments} bottomMarginClass={layout.imageMarginBottomClass} />
