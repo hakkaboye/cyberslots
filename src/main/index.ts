@@ -317,7 +317,7 @@ let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
 function buildQuitDialogCopy() {
   return {
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
     active: L(
       '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
@@ -363,7 +363,7 @@ function createWindow(appSettings: AppSettings): void {
     ...boundsForBrowserWindow(savedBounds),
     minWidth: 960,
     minHeight: 600,
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     icon: iconPath,
     backgroundColor: chrome.bg,
     show: false,

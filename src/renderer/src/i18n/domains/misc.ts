@@ -6,7 +6,7 @@
 import { railsMiscEn, railsMiscZh } from '@shared/i18n/railsMisc';
 export const zh = {
   ...railsMiscZh,
-  appName: "赛博老虎机",
+  appName: "CyberSlots",
   sessionFallback: "会话",
   chatStartingBanner: "引擎后台启动中，可直接发送消息",
   chatFirstMessage: "发送第一条消息开始对话",
