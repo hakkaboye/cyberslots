@@ -497,6 +497,99 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
     await worktreeService.cleanup(fk.worktree);
     await worktreeService.cleanup(parent);
   });
+
+  it('源仓仅发版 bump 根 version + 父检出挂有共享软链：forkFrom 零误报且根/嵌套 node_modules 均正常共享', async () => {
+    const repo = await makeRepo();
+    const lockOf = (version: string) =>
+      JSON.stringify(
+        {
+          name: 'app',
+          version,
+          lockfileVersion: 3,
+          requires: true,
+          packages: {
+            '': { name: 'app', version, license: 'MIT', dependencies: { zod: '4.4.3' } },
+            'node_modules/zod': { version: '4.4.3' },
+          },
+        },
+        null,
+        2,
+      );
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.3.2', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockOf('1.3.2'));
+    mkdirSync(join(repo, 'mobile'));
+    writeFileSync(join(repo, 'mobile', 'package.json'), JSON.stringify({ name: 'mobile', version: '1.0.0' }));
+    writeFileSync(join(repo, 'mobile', 'package-lock.json'), JSON.stringify({ name: 'mobile', version: '1.0.0', lockfileVersion: 3 }));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'v1.3.2']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'root-marker.txt'), 'ok');
+    mkdirSync(join(repo, 'mobile', 'node_modules'));
+    writeFileSync(join(repo, 'mobile', 'node_modules', 'mobile-marker.txt'), 'ok');
+
+    // 父 worktree 建于 v1.3.2，自动挂好根与 mobile 两条共享软链，并带有真实未跟踪文件。
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    expect(lstatSync(join(pe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(pe.path, 'mobile', 'node_modules')).isSymbolicLink()).toBe(true);
+    writeFileSync(join(pe.path, 'new-feature.ts'), 'export const ok = true;\n');
+
+    // 模拟主仓随后发版 v1.3.3（仅根包自身 version 变化，第三方依赖不变）。
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.3.3', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockOf('1.3.3'));
+    git(repo, ['add', 'package.json', 'package-lock.json']);
+    git(repo, ['commit', '-m', 'chore(release): v1.3.3']);
+
+    // 切引擎 forkFrom：不误报「未共享 node_modules」，也不把父检出软链误报成「未随迁移携带」。
+    const fk = await worktreeService.forkFrom(parent, 'omp');
+    const fe = fk.worktree.entries[0]!;
+    expect(fk.warnings).toEqual([]);
+    expect(lstatSync(join(fe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'node_modules', 'root-marker.txt'))).toBe(true);
+    expect(lstatSync(join(fe.path, 'mobile', 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'mobile', 'node_modules', 'mobile-marker.txt'))).toBe(true);
+    expect(readFileSync(join(fe.path, 'new-feature.ts'), 'utf8')).toBe('export const ok = true;\n');
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('父检出未提交改过依赖清单：forkFrom 先携带再建链，准确识别漂移而不误链旧 node_modules', async () => {
+    const repo = await makeRepo();
+    const lockWith = (depVer: string) =>
+      JSON.stringify({
+        name: 'app',
+        version: '1.0.0',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'app', version: '1.0.0', dependencies: { zod: depVer } },
+          'node_modules/zod': { version: depVer },
+        },
+      });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockWith('4.4.3'));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'old');
+
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    // 父检出未提交改了依赖版本（工作树脏，但 tip 未提交）。
+    writeFileSync(join(pe.path, 'package-lock.json'), lockWith('4.5.0'));
+
+    const fk = await worktreeService.forkFrom(parent, 'omp');
+    const fe = fk.worktree.entries[0]!;
+    expect(readFileSync(join(fe.path, 'package-lock.json'), 'utf8')).toContain('4.5.0');
+    expect(existsSync(join(fe.path, 'node_modules'))).toBe(false);
+    expect(fk.warnings).toHaveLength(1);
+    expect(fk.warnings[0]).toContain('未共享 node_modules');
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
 });
 
 describe('fork 降级：父任务分支已被删除（契约 369）', () => {

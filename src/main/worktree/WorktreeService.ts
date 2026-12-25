@@ -73,7 +73,7 @@ import {
   gitEnv,
   gitExact,
   gitOk,
-  gitRead,
+  gitReadExact,
   gitReadRaw,
   WorktreeError,
 } from './gitRunner';
@@ -92,7 +92,7 @@ import {
   type InspectWorktreeForIsolateResult,
 } from './worktreeIsolateProbe';
 import { readOwnership, writeOwnership, type WorktreeOwnerRecord } from './ownership';
-import { linkSharedDeps, sourceTopOf } from './sharedDeps';
+import { isUnderSharedDepLinks, linkSharedDeps, listSharedDepLinks, sourceTopOf } from './sharedDeps';
 import {
   manageDeleteBranch as runManageDeleteBranch,
   manageRemoveCheckout as runManageRemoveCheckout,
@@ -1043,8 +1043,13 @@ class WorktreeService {
         await rm(tmp, { force: true }).catch(() => undefined);
       }
     }
-    const others = await gitRead(co, ['ls-files', '--others', '--exclude-standard', '-z'], 60000);
-    const files = others.split('\0').filter(Boolean);
+    // 排除自建共享依赖软链（契约 393：仓库 `node_modules/` 尾斜杠 ignore 盖不住 symlink，
+    // 裸 ls-files --others 会把软链列成未跟踪条目，stat 穿透到目录再因 !isFile() 误计入 skipped）。
+    const [others, sharedLinks] = await Promise.all([
+      gitReadExact(co, ['ls-files', '--others', '--exclude-standard', '-z'], 60000),
+      listSharedDepLinks(co),
+    ]);
+    const files = others.split('\0').filter((rel) => rel && !isUnderSharedDepLinks(rel, sharedLinks));
     let copied = 0;
     let totalBytes = 0;
     let skipped = 0;
@@ -1140,6 +1145,16 @@ class WorktreeService {
             await git(pe.repoRoot, ['config', `branch.${branch}.base`, pe.baseBranch]).catch(() => undefined);
           }
           built.push({ path, branch, repoRoot: pe.repoRoot });
+          // 未提交改动携带（复制语义，父检出原样保留）先于共享依赖建链执行：
+          // ① 避免携带阶段误穿透新挂的 node_modules 软链；
+          // ② linkSharedDeps 基于携带后的真实依赖清单判定是否可共享，
+          //    防止父检出未提交改过依赖却仍误链源仓旧 node_modules。
+          // 父检出丢失 → 仅从分支重建；父检出正处于合并中（MERGE_HEAD）→ 不携带（diff 会带冲突标记）。
+          // 降级路径不携带（契约 369）：父分支已删，父检出不可能还挂在该分支上
+          //（git 不允许删仍被检出的分支），carryOne 无源可携带。
+          if (!degraded && existsSync(pe.path) && !(await gitOk(pe.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']))) {
+            await this.carryOne(pe.path, path, pe.branch, warnings);
+          }
           for (const rel of (await linkSharedDeps(path, sourceTopOf(pe))).drifted) {
             drifted.push(rel ? `${sourceTopOf(pe)}/${rel}` : sourceTopOf(pe));
           }
@@ -1159,13 +1174,6 @@ class WorktreeService {
               from: se.relCwd ? join(se.path, ...se.relCwd.split('/')) : se.path,
               to: se.relCwd ? join(path, ...se.relCwd.split('/')) : path,
             });
-          }
-          // 未提交改动携带（复制语义，父检出原样保留）；父检出丢失 → 仅从分支
-          // 重建；父检出正处于合并中（MERGE_HEAD）→ 不携带（diff 会带冲突标记）。
-          // 降级路径不携带（契约 369）：父分支已删，父检出不可能还挂在该分支上
-          //（git 不允许删仍被检出的分支），carryOne 无源可携带。
-          if (!degraded && existsSync(pe.path) && !(await gitOk(pe.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']))) {
-            await this.carryOne(pe.path, path, pe.branch, warnings);
           }
         });
       }
