@@ -24,9 +24,11 @@ import { endianness } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
+import { mbFromBytes } from '@shared/perfBudgets';
 import { cutText } from '@shared/text';
 import { log, logDir } from '../log/logger';
 import { getKnownManagedChildPids } from '../platform/processOwnership';
+import { recordLatestDiagnosisSummary } from './mainActivity';
 import {
   attributeByTree,
   buildDiagnosisReport,
@@ -300,6 +302,13 @@ export async function captureDiagnosis(input: {
     at: Date.now(),
     roleSummary,
   });
+  if (input.rootPid === process.pid && report.roleSummary) {
+    recordLatestDiagnosisSummary({
+      childCount: report.roleSummary.childProcesses.count,
+      childMemMb: mbFromBytes(report.roleSummary.childProcesses.memoryBytes),
+      at: report.at,
+    });
+  }
 
   // 全量明细落文件（日志 data 只放摘要 —— 明细可上千行，日志契约要求 data 只放
   // id/计数/耗时）。同时落一份**人可读摘要**：用户从设置页点开诊断目录时先看到的

@@ -117,7 +117,7 @@ export async function validateModelBeforeSpawn(
       }
     }
 
-    let catalog = opts?.prefetchedCatalog ?? (await fetchOmpCatalogCached(false));
+    let catalog = opts?.prefetchedCatalog ?? (await fetchOmpCatalogCached(false, { swr: false }));
     let forced = opts?.prefetchedForced === true;
     const isUsable = (c: OmpCatalog | undefined): boolean =>
       Boolean(c && !c.error && c.models.length > 0);
@@ -257,7 +257,7 @@ export class OmpRuntimeSync {
         return { prefetchedCatalog: peek.data, prefetchedForced: false };
       }
 
-      let catalog = await fetchOmpCatalogCached(false);
+      let catalog = await fetchOmpCatalogCached(false, { swr: false });
       let forced = false;
       let models = catalog?.models ?? [];
       const unusable = Boolean(catalog?.error || models.length === 0);

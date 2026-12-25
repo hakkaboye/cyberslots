@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppMetrics: vi.fn(() => []) } }));
 
+import { trackAppChildPid, untrackAppChildPid } from '../platform/processOwnership';
+import { recordLatestDiagnosisSummary, resetLatestDiagnosisSummaryForTest } from './mainActivity';
 import { MainPerfMonitor, noteMainActivity, resetMainActivity, type EventLoopReading, type MainPerfSample } from './perfMonitor';
 
 const sample = (overrides: Partial<MainPerfSample> = {}): MainPerfSample => ({
@@ -15,7 +17,11 @@ const sample = (overrides: Partial<MainPerfSample> = {}): MainPerfSample => ({
   ...overrides,
 });
 
-const setup = (samples: MainPerfSample[], eventLoop: EventLoopReading = { p95Ms: 1, maxMs: 2, elu: 0.1 }) => {
+const setup = (
+  samples: MainPerfSample[],
+  eventLoop: EventLoopReading = { p95Ms: 1, maxMs: 2, elu: 0.1 },
+  opts?: { wallNow?: () => number },
+) => {
   const logger = { info: vi.fn(), warn: vi.fn() };
   const onPressure = vi.fn();
   let index = 0;
@@ -24,6 +30,7 @@ const setup = (samples: MainPerfSample[], eventLoop: EventLoopReading = { p95Ms:
     eventLoop: () => eventLoop,
     logger,
     onPressure,
+    wallNow: opts?.wallNow,
   });
   return { monitor, logger, onPressure };
 };
@@ -31,6 +38,13 @@ const setup = (samples: MainPerfSample[], eventLoop: EventLoopReading = { p95Ms:
 describe('MainPerfMonitor', () => {
   beforeEach(() => {
     resetMainActivity();
+    resetLatestDiagnosisSummaryForTest();
+  });
+
+  afterEach(() => {
+    untrackAppChildPid(77001);
+    untrackAppChildPid(77002);
+    resetLatestDiagnosisSummaryForTest();
   });
   it('writes one aggregate info window per five minutes, not one per sample', () => {
     const { monitor, logger } = setup([sample()]);
@@ -196,20 +210,56 @@ describe('MainPerfMonitor', () => {
     });
   });
 
-  it('emits process bloat when processMemoryMb crosses threshold even with low processCount', () => {
-    const below = setup([sample({ processCount: 4, processMemoryMb: 2047 })]);
-    below.monitor.sampleOnce(0);
-    expect(below.onPressure).not.toHaveBeenCalled();
-    expect(below.logger.warn).not.toHaveBeenCalled();
+  it('does not spam process bloat for high processMemoryMb when processCount is below warnCount', () => {
+    const highMem = setup([sample({ processCount: 13, processMemoryMb: 2048 })]);
+    highMem.monitor.sampleOnce(0);
+    expect(highMem.onPressure).not.toHaveBeenCalled();
+    expect(highMem.logger.warn).not.toHaveBeenCalled();
 
-    const warn = setup([sample({ processCount: 4, processMemoryMb: 2048 })]);
-    warn.monitor.sampleOnce(0);
-    expect(warn.onPressure).toHaveBeenCalledWith(expect.objectContaining({ kind: 'process bloat' }));
-    expect(warn.logger.warn).toHaveBeenCalledWith('perf.main', 'process bloat', expect.objectContaining({ processCount: 4, processMemoryMb: 2048 }));
+    const veryHighMem = setup([sample({ processCount: 13, processMemoryMb: 4800 })]);
+    veryHighMem.monitor.sampleOnce(0);
+    expect(veryHighMem.onPressure).not.toHaveBeenCalled();
+    expect(veryHighMem.logger.warn).not.toHaveBeenCalled();
+  });
 
-    const critical = setup([sample({ processCount: 4, processMemoryMb: 4096 })]);
-    critical.monitor.sampleOnce(0);
-    expect(critical.onPressure).toHaveBeenCalledWith(expect.objectContaining({ kind: 'process bloat' }));
-    expect(critical.logger.warn).toHaveBeenCalledWith('perf.main', 'process bloat', expect.objectContaining({ processCount: 4, processMemoryMb: 4096 }));
+  it('includes read-only managedChildCount and optional lastDiagChild in perf.main window without triggering pressure', () => {
+    const epochBase = 1_700_000_000_000;
+    let wallClock = epochBase;
+    const { monitor, logger, onPressure } = setup([sample()], undefined, { wallNow: () => wallClock });
+    trackAppChildPid(77001);
+    trackAppChildPid(77002);
+
+    // Monotonic sampleOnce(0..300_000) vs Unix epoch wallClock (1.7e12): clocks are distinct as in production
+    for (let at = 0; at <= 300_000; at += 30_000) {
+      wallClock = epochBase + at;
+      monitor.sampleOnce(at);
+    }
+    expect(logger.info).toHaveBeenCalledTimes(1);
+    const firstWindow = logger.info.mock.calls[0]?.[2] as Record<string, unknown>;
+    expect(firstWindow.managedChildCount).toBe(2);
+    expect(firstWindow.lastDiagChild).toBeUndefined();
+    expect(onPressure).not.toHaveBeenCalled();
+
+    const diagAt = epochBase + 250_000;
+    recordLatestDiagnosisSummary({ childCount: 5, childMemMb: 1842.6, at: diagAt });
+    untrackAppChildPid(77002);
+    for (let at = 330_000; at <= 600_000; at += 30_000) {
+      wallClock = epochBase + at;
+      monitor.sampleOnce(at);
+    }
+    expect(logger.info).toHaveBeenCalledTimes(2);
+    const secondWindow = logger.info.mock.calls[1]?.[2] as Record<string, unknown>;
+    expect(secondWindow.managedChildCount).toBe(1);
+    expect(secondWindow.lastDiagChild).toEqual({ count: 5, memMb: 1842.6, at: diagAt });
+    expect(onPressure).not.toHaveBeenCalled();
+
+    // TTL 过期后（>10min），perf.main window 不再重复输出过时 lastDiagChild
+    for (let at = 630_000; at <= 900_000; at += 30_000) {
+      wallClock = epochBase + at;
+      monitor.sampleOnce(at);
+    }
+    expect(logger.info).toHaveBeenCalledTimes(3);
+    const thirdWindow = logger.info.mock.calls[2]?.[2] as Record<string, unknown>;
+    expect(thirdWindow.lastDiagChild).toBeUndefined();
   });
 });

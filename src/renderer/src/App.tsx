@@ -407,12 +407,25 @@ export default function App(): JSX.Element {
   }, [themeMode, themeReady, mode]);
 
   // 内置浏览器会话对账：删除/归档/root 变更的会话 → 主进程销毁对应 view（§5.4）。
+  // 仅按 { id, root, archived } 拓扑签名去重（顺序无关），避免任意会话 status/updatedAt/title
+  // 变动都向主进程序列化推送全量会话列表；IPC 瞬态失败时仅当签名未前进才回滚以便下次重试。
   const sessions = useChatStore((s) => s.sessions);
+  const lastWebSyncSigRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!sessions?.length) return;
+    if (!sessions) return;
+    if (lastWebSyncSigRef.current === null && sessions.length === 0) return;
+    const sig = sessions
+      .map((s) => JSON.stringify([s.id, s.cwd ?? '', s.archived ? 1 : 0]))
+      .sort()
+      .join('\n');
+    if (sig === lastWebSyncSigRef.current) return;
+    const prevSig = lastWebSyncSigRef.current;
+    lastWebSyncSigRef.current = sig;
     void window.cyberslots
       .webSyncSessions(sessions.map((s) => ({ id: s.id, root: s.cwd ?? '', archived: !!s.archived })))
-      .catch(() => undefined);
+      .catch(() => {
+        if (lastWebSyncSigRef.current === sig) lastWebSyncSigRef.current = prevSig;
+      });
   }, [sessions]);
 
   // 侧栏右缘拖拽调宽：逐帧只写内存（persist:false），松手才落盘 localStorage；

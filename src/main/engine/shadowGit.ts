@@ -25,6 +25,7 @@ import { app } from 'electron';
 import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
+import { noteMainActivity } from '../system/mainActivity';
 import { dirSize } from '../fs/dirSize';
 import { throwIfAborted } from '../util/async';
 import { createKeyedMutex } from '../util/concurrency';
@@ -500,6 +501,7 @@ export class ShadowGit {
     args: string[],
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
+    noteMainActivity('git');
     const workTree = opts?.workTree !== false;
     try {
       const { stdout, stderr } = await execFileAsync('git', this.gitArgv(gitdir, root, args, workTree), {
@@ -531,6 +533,7 @@ export class ShadowGit {
     input: string,
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
+    noteMainActivity('git');
     const workTree = opts?.workTree !== false;
     return new Promise((resolve) => {
       const child = execFile(
@@ -569,6 +572,7 @@ export class ShadowGit {
     args: string[],
     opts?: { timeoutMs?: number },
   ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+    noteMainActivity('git');
     return new Promise((resolve) => {
       execFile(
         'git',
@@ -1723,6 +1727,7 @@ export class ShadowGit {
       writeFileSync(bse, base, 'utf8');
       writeFileSync(oth, other, 'utf8');
       try {
+        noteMainActivity('git');
         const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
           env: this.gitEnv(),
           windowsHide: true,
@@ -1903,6 +1908,7 @@ export class ShadowGit {
       code: number | string | undefined;
       timedOut: boolean;
     }>((resolvePromise) => {
+      noteMainActivity('git');
       const child = execFile(
         'git',
         argv,

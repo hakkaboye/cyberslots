@@ -5,7 +5,7 @@ import type { EngineEvent, EngineEventEnvelope, UnifiedMessage } from '@shared/t
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 
 import { rlog } from '../log/logger';
-import { residentThrashTracker } from '../log/perfMonitor';
+import { residentThrashTracker, unwrapProjectorSet } from '../log/perfMonitor';
 import {
   applyDesktopEnvelope,
   applyDesktopEnvelopeBatch,
@@ -450,17 +450,19 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
  *  仅当当前焦点会话处于 running 流式输出时避让延后并记录唤醒标记，awaiting 等非流式态照常淘汰）。 */
 export function scheduleEvictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   if (evictDebounceTimer !== undefined) return;
+  // 绑定未包装的原始 baseSet，避免 2s 异步淘汰写回污染投影器同步批 set 计数或长期钉住 wrapper 闭包。
+  const baseSet = unwrapProjectorSet(set);
   evictDebounceTimer = setTimeout(() => {
     evictDebounceTimer = undefined;
     const s = get();
     const activeId = s.activeSessionId;
     const activeMeta = activeId ? s.sessions.find((m) => m.id === activeId) : undefined;
     if (activeId && activeMeta?.status === 'running') {
-      deferredEvict = { set, get, blockedBySessionId: activeId };
+      deferredEvict = { set: baseSet, get, blockedBySessionId: activeId };
       return;
     }
     deferredEvict = undefined;
-    evictSessionHistories(set, get);
+    evictSessionHistories(baseSet, get);
   }, EVICT_DEBOUNCE_MS);
 }
 
@@ -468,7 +470,7 @@ export function scheduleEvictSessionHistories(set: ChatSetFn, get: ChatGetFn): v
 export function flushDeferredEvictSessionHistories(set?: ChatSetFn, get?: ChatGetFn): void {
   const pending = deferredEvict;
   if (!pending) return;
-  const nextSet = set ?? pending.set;
+  const nextSet = unwrapProjectorSet(set ?? pending.set);
   const nextGet = get ?? pending.get;
   const s = nextGet();
   const activeId = s.activeSessionId;
@@ -571,6 +573,8 @@ function extractTextActivityLabel(msgs: readonly UnifiedMessage[] | undefined): 
 }
 
 function scheduleActivityFlush(set: ChatSetFn, get: ChatGetFn, sessionId: string): void {
+  // 绑定未包装的原始 baseSet，避免 200ms 异步侧栏节流写回混入投影器同步批 set 计数。
+  const baseSet = unwrapProjectorSet(set);
   activityThrottleTimers.set(
     sessionId,
     setTimeout(() => {
@@ -583,7 +587,7 @@ function scheduleActivityFlush(set: ChatSetFn, get: ChatGetFn, sessionId: string
           ? (extractTextActivityLabel(get().ui[sessionId]?.messages) ?? pending.fallback)
           : pending.label;
       if (latest === undefined || get().lastActivity[sessionId] === latest) return;
-      set((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
+      baseSet((s) => ({ lastActivity: { ...s.lastActivity, [sessionId]: latest } }));
     }, ACTIVITY_THROTTLE_MS),
   );
 }

@@ -25,6 +25,7 @@ import {
 } from '../../usage/effectiveUsageCore';
 import { pricingTable } from '../../usage/pricing';
 import {
+  getLedgerEntriesForSession,
   UsageLedger,
   usageRowFpVariants,
   type LedgerEngineId,
@@ -74,9 +75,12 @@ export interface UsageLedgerHost {
   };
   readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping'> };
   readonly userDataDir: string;
-  readonly usageLedger: Pick<UsageLedger, 'entries'>;
-  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'>;
-  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries'>;
+  readonly usageLedger: Pick<UsageLedger, 'entries'> &
+    Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'> &
+    Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries'> &
+    Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
   readonly directUsage: Pick<DirectUsageRecorder, 'entries'>;
   messagesFile: (sessionId: string) => string;
   diskMtimeMs: (sessionId: string) => number;
@@ -608,8 +612,7 @@ export class SessionUsageLedgerCoordinator {
       /* ignore */
     }
     for (const ledger of [this.host.usageRollbackLedger, this.host.usageLedger]) {
-      for (const e of ledger.entries()) {
-        if (e.sessionId !== sessionId) continue;
+      for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
         for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) push(r);
       }
     }

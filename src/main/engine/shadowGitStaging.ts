@@ -18,8 +18,8 @@ import {
   chunkPathspecs,
   DEFAULT_PATHSPEC_MAX_CHARS,
   fitsSinglePathspec,
-  parsePorcelainV1Z,
   PathspecTooLongError,
+  type PorcelainV1ZRecord,
 } from '../util/gitPathspec';
 import { pathKeyOf } from '../util/pathFlavor';
 import type { InFlightTurnStart, PendingTurn } from './changeTrackerTypes';
@@ -446,6 +446,147 @@ async function removeIndexEntries(
 }
 
 const PATHSPEC_ARGV_LIMIT_ERR = 'pathspec exceeds argv limit';
+const SCOPED_STATUS_PREFIX = [
+  'status',
+  '--ignored',
+  '--porcelain=v1',
+  '-z',
+  '--untracked-files=all',
+  '--no-renames',
+  '--',
+] as const;
+const SCOPED_STATUS_PREFIX_COST = SCOPED_STATUS_PREFIX.reduce((sum, arg) => sum + arg.length + 3, 0);
+const PORCELAIN_NORMAL_XY_RE = /^[ MTADRC]{2}$/;
+const PORCELAIN_UNMERGED_XY = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+function isValidPorcelainXY(xy: string): boolean {
+  if (xy === '??' || xy === '!!') return true;
+  if (PORCELAIN_UNMERGED_XY.has(xy)) return true;
+  return xy !== '  ' && PORCELAIN_NORMAL_XY_RE.test(xy);
+}
+
+/** 严格解析整批 `git status --porcelain=v1 -z` 输出：任一非空段畸形、非法 XY 或 R/C 缺配对 origPath 即返回 null 触发该分片逐路径降级（契约 737）。 */
+function parseStrictPorcelainV1Z(out: string): PorcelainV1ZRecord[] | null {
+  if (out.length === 0) return [];
+  if (!out.endsWith('\0')) return null;
+  const parts = out.split('\0');
+  const limit = parts.length - 1;
+  const records: PorcelainV1ZRecord[] = [];
+  for (let i = 0; i < limit; i += 1) {
+    const token = parts[i]!;
+    if (token.length < 4 || token[2] !== ' ') return null;
+    const xy = token.slice(0, 2);
+    if (!isValidPorcelainXY(xy)) return null;
+    const path = token.slice(3);
+    const isRenameOrCopy = xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C';
+    if (isRenameOrCopy) {
+      if (i + 1 >= limit) return null;
+      const origPath = parts[i + 1]!;
+      if (origPath.length === 0) return null;
+      i += 1;
+      records.push({ xy, path, origPath });
+      continue;
+    }
+    records.push({ xy, path });
+  }
+  return records;
+}
+
+function shouldRetrySingleStatus(status: ShadowStageGitResult): boolean {
+  if (status.code !== 0) return true;
+  const records = parseStrictPorcelainV1Z(status.stdout);
+  return !(records !== null && records.every((rec) => rec.xy === '!!'));
+}
+
+function matchChunkPathsForBatchRecords(
+  chunk: readonly string[],
+  records: readonly PorcelainV1ZRecord[],
+  winFlavor: boolean,
+): string[] | null {
+  const normKey = (p: string): string => (winFlavor ? p.toLowerCase() : p);
+  const chunkByKey = new Map<string, string[]>();
+  for (const p of chunk) {
+    const k = normKey(p);
+    const list = chunkByKey.get(k);
+    if (list) list.push(p);
+    else chunkByKey.set(k, [p]);
+  }
+  const matched = new Set<string>();
+  const matchCandidate = (candidate: string): boolean => {
+    const exact = chunkByKey.get(normKey(candidate));
+    if (exact) {
+      for (const p of exact) matched.add(p);
+      return true;
+    }
+    let slash = candidate.lastIndexOf('/');
+    while (slash > 0) {
+      const parentHits = chunkByKey.get(normKey(candidate.slice(0, slash)));
+      if (parentHits) {
+        for (const p of parentHits) matched.add(p);
+        return true;
+      }
+      slash = candidate.lastIndexOf('/', slash - 1);
+    }
+    return false;
+  };
+  for (const rec of records) {
+    if (rec.xy === '!!') continue;
+    const hitPath = matchCandidate(rec.path);
+    const hitOrig = rec.origPath !== undefined ? matchCandidate(rec.origPath) : false;
+    if (!hitPath && !hitOrig) return null;
+  }
+  return chunk.filter((p) => matched.has(p));
+}
+
+async function filterScopedRetryPaths(
+  host: ShadowStageHost,
+  gitdir: string,
+  root: string,
+  okPaths: readonly string[],
+  winFlavor: boolean,
+): Promise<string[]> {
+  const oversized = new Set<string>();
+  const probeableSet = new Set<string>();
+  for (const path of okPaths) {
+    if (fitsSinglePathspec(path) && SCOPED_STATUS_PREFIX_COST + path.length + 3 <= DEFAULT_PATHSPEC_MAX_CHARS) {
+      probeableSet.add(path);
+    } else {
+      oversized.add(path);
+    }
+  }
+  const retryProbeSet = new Set<string>();
+  const chunks =
+    probeableSet.size > 0
+      ? chunkPathspecs([...probeableSet], { prefixArgs: SCOPED_STATUS_PREFIX })
+      : [];
+  for (const chunk of chunks) {
+    const status = await host.git(gitdir, root, [...SCOPED_STATUS_PREFIX, ...chunk]);
+    if (status.timedOut) {
+      for (const p of chunk) retryProbeSet.add(p);
+      continue;
+    }
+    const records = status.code === 0 ? parseStrictPorcelainV1Z(status.stdout) : null;
+    const matched = records ? matchChunkPathsForBatchRecords(chunk, records, winFlavor) : null;
+    if (matched) {
+      for (const p of matched) retryProbeSet.add(p);
+      continue;
+    }
+    if (chunk.length === 1) {
+      if (shouldRetrySingleStatus(status)) retryProbeSet.add(chunk[0]!);
+      continue;
+    }
+    for (let i = 0; i < chunk.length; i += 1) {
+      const path = chunk[i]!;
+      const single = await host.git(gitdir, root, [...SCOPED_STATUS_PREFIX, path]);
+      if (single.timedOut) {
+        for (let j = i; j < chunk.length; j += 1) retryProbeSet.add(chunk[j]!);
+        break;
+      }
+      if (shouldRetrySingleStatus(single)) retryProbeSet.add(path);
+    }
+  }
+  return okPaths.filter((p) => oversized.has(p) || retryProbeSet.has(p));
+}
 
 async function stageFilteredPaths(
   host: ShadowStageHost,
@@ -577,31 +718,23 @@ export async function stageShadowChanges(
     }
     await host.skippedPaths.record(gitdir, root, skippedRels, host.normalizeRel, host.isValidRel, winFlavor);
     if (okPaths.length === 0) return { code: 0, stdout: '', stderr: '', timedOut: false };
-    const add = await stageFilteredPaths(host, gitdir, root, okPaths, true);
-    if (add.code === 0 || add.timedOut || add.lockBlocked || add.stderr.startsWith(PATHSPEC_ARGV_LIMIT_ERR)) return add;
-    const retryPaths: string[] = [];
-    for (const path of okPaths) {
-      if (!fitsSinglePathspec(path)) {
-        retryPaths.push(path);
-        continue;
+    const recordScopedFailure = (res: ShadowAddLockResult): ShadowAddLockResult => {
+      if (!res.failureRecorded) {
+        host.recordAddFailure(root, { scoped: true, lockBlocked: res.lockBlocked, stderr: res.stderr });
       }
-      const status = await host.git(gitdir, root, [
-        'status',
-        '--ignored',
-        '--porcelain=v1',
-        '-z',
-        '--untracked-files=all',
-        '--no-renames',
-        '--',
-        path,
-      ]);
-      const hasRaw = status.stdout.split('\0').some(Boolean);
-      const records = parsePorcelainV1Z(status.stdout);
-      if (status.code === 0 && (!hasRaw || (records.length > 0 && records.every((rec) => rec.xy === '!!')))) continue;
-      retryPaths.push(path);
+      return res;
+    };
+    const add = await stageFilteredPaths(host, gitdir, root, okPaths, true, true);
+    if (add.code === 0) return add;
+    if (add.timedOut || add.lockBlocked || add.stderr.startsWith(PATHSPEC_ARGV_LIMIT_ERR)) {
+      return recordScopedFailure(add);
     }
-    if (retryPaths.length === okPaths.length) return add;
-    if (retryPaths.length === 0) return { ...add, code: 0, stderr: '' };
+    const retryPaths = await filterScopedRetryPaths(host, gitdir, root, okPaths, winFlavor);
+    if (retryPaths.length === okPaths.length) return recordScopedFailure(add);
+    if (retryPaths.length === 0) {
+      host.clearSnapshotFailure(root);
+      return { ...add, code: 0, stderr: '' };
+    }
     return stageFilteredPaths(host, gitdir, root, retryPaths, true);
   }
 

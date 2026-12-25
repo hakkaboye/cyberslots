@@ -1443,4 +1443,140 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     await coord.changesList(sid);
     expect(listMerged).toHaveBeenCalledTimes(4);
   }, 60_000);
+
+  it('写操作（changesAccept / changesRevert）后调用 changesList 绝不复用写前在飞 Promise，且外部 diffCacheEpoch 变化也立即隔离', async () => {
+    const repo = makeTempDir('cs-coord-changes-write-flight-');
+    const filePath = join(repo, 'a.ts');
+    writeFileSync(filePath, 'v1\n');
+    const sid = 'sess-changes-write-flight';
+    const meta = {
+      id: sid,
+      title: 'write-flight',
+      cwd: repo,
+      chatMode: 'work',
+      engine: 'codex',
+      status: 'running',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as SessionMeta;
+
+    // 1. 即使 ChangeTracker 替身未提供 getDiffCacheEpoch，changesAccept / changesRevert 的 finally 失效也必须阻断写前在飞复用
+    type MockChangeEntry = Awaited<ReturnType<LifecycleOpsHost['changes']['listMerged']>>[number];
+    const staleEntry: MockChangeEntry = { path: filePath, name: 'a.ts', adds: 1, dels: 0, status: 'modified', sessions: 1 };
+    const acceptedEntry: MockChangeEntry = { ...staleEntry, status: 'accepted' };
+    let releasePreAccept!: (entries: MockChangeEntry[]) => void;
+    let releasePreRevert!: (entries: MockChangeEntry[]) => void;
+    let listCall = 0;
+    const listMerged = vi.fn(async (_sid: string, _cwd: string, opts?: { fresh?: boolean }) => {
+      if (opts?.fresh) return [staleEntry];
+      listCall += 1;
+      if (listCall === 1) return new Promise<MockChangeEntry[]>((resolve) => { releasePreAccept = resolve; });
+      if (listCall === 2) return [acceptedEntry];
+      if (listCall === 3) return new Promise<MockChangeEntry[]>((resolve) => { releasePreRevert = resolve; });
+      return [];
+    });
+    const fakeChanges: LifecycleOpsHost['changes'] = {
+      listMerged,
+      diffMerged: async () => ({ path: filePath, before: null, after: null }),
+      revertMerged: async () => ({ reverted: [filePath], conflicts: [] }),
+      acceptMerged: async () => undefined,
+      revertSafety: () => null,
+      undoLastRevert: async () => [],
+      link: () => undefined,
+      absorb: () => undefined,
+      undoPreview: async () => null,
+      undoRevert: async () => ({ reverted: [], conflicts: [] }),
+      dropMark: async () => undefined,
+      destroyRoot: async () => undefined,
+      auditList: async () => ({ entries: [], widened: 0 }),
+      baselineChangedPaths: async () => [],
+      noteEdit: () => undefined,
+      noteShellEvidence: () => [],
+    };
+    const coord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({
+        meta,
+        changes: fakeChanges,
+        worktree: {
+          classifySessionChanges: async () => new Map(),
+          classifySessionChangesDetailed: async () => ({ states: new Map(), checkFailed: false }),
+        },
+        roots: [repo],
+      }),
+    );
+
+    // 写前 changesList 挂起中 -> 执行 changesAccept -> 写后 changesList 必须开启全新计算而非复用写前飞行
+    const preAcceptFlight = coord.changesList(sid);
+    await coord.changesAccept(sid);
+    const postAcceptList = await coord.changesList(sid);
+    expect(postAcceptList).toEqual([acceptedEntry]);
+    expect(listCall).toBe(2);
+    releasePreAccept([staleEntry]);
+    expect(await preAcceptFlight).toEqual([staleEntry]);
+
+    // 同样验证 changesRevert：写前 changesList 挂起中 -> 执行 changesRevert -> 写后 changesList 必须重新读取
+    const preRevertFlight = coord.changesList(sid);
+    await coord.changesRevert(sid);
+    const postRevertList = await coord.changesList(sid);
+    expect(postRevertList).toEqual([]);
+    expect(listCall).toBe(4);
+    releasePreRevert([acceptedEntry]);
+    expect(await preRevertFlight).toEqual([acceptedEntry]);
+
+    // 2. 真实 ChangeTracker 外部 clearDiffCaches（diffCacheEpoch 递增）自动阻断合并复用
+    let epoch = 10;
+    let releaseEpochFlight!: (entries: MockChangeEntry[]) => void;
+    let epochCalls = 0;
+    const epochChanges: LifecycleOpsHost['changes'] = {
+      ...fakeChanges,
+      getDiffCacheEpoch: () => epoch,
+      listMerged: async () => {
+        epochCalls += 1;
+        if (epochCalls === 1) return new Promise<MockChangeEntry[]>((resolve) => { releaseEpochFlight = resolve; });
+        return [acceptedEntry];
+      },
+    };
+    const epochCoord = new SessionLifecycleOpsCoordinator(
+      makeLifecycleHost({
+        meta,
+        changes: epochChanges,
+        worktree: {
+          classifySessionChanges: async () => new Map(),
+          classifySessionChangesDetailed: async () => ({ states: new Map(), checkFailed: false }),
+        },
+        roots: [repo],
+      }),
+    );
+    const flightBeforeEpochBump = epochCoord.changesList(sid);
+    epoch = 11;
+    const afterEpochBump = await epochCoord.changesList(sid);
+    expect(afterEpochBump).toEqual([acceptedEntry]);
+    expect(epochCalls).toBe(2);
+    releaseEpochFlight([staleEntry]);
+    expect(await flightBeforeEpochBump).toEqual([staleEntry]);
+
+    // 3. 真实 ChangeTracker：noteEdit 与 noteToolTerminal('failed') 必须清 diffStatCache 并推进 diffCacheEpoch
+    const realTracker = new ChangeTracker();
+    const realSid = 'sess-real-epoch-mutators';
+    const realFile = join(repo, 'mut.ts');
+    writeFileSync(realFile, 'v1\n');
+    await realTracker.onTurnStart(realSid, repo);
+    const epochAfterStart = realTracker.getDiffCacheEpoch();
+    expect(epochAfterStart).toBeGreaterThan(0);
+
+    realTracker.noteEdit(realSid, realFile, repo, { toolCallId: 'tc-fail', status: 'in_progress' });
+    const epochAfterEdit = realTracker.getDiffCacheEpoch();
+    expect(epochAfterEdit).toBeGreaterThan(epochAfterStart);
+
+    // 预热 diffStatCache 后再触发 noteEdit -> 旧缓存立刻失效
+    await realTracker.listMerged(realSid, repo);
+    writeFileSync(realFile, 'v2\n');
+    realTracker.noteEdit(realSid, realFile, repo, { toolCallId: 'tc-fail', status: 'in_progress' });
+    expect(realTracker.getDiffCacheEpoch()).toBeGreaterThan(epochAfterEdit);
+
+    // 失败终态撤销归属必须再次推进 epoch 并清除缓存
+    const epochBeforeTerminal = realTracker.getDiffCacheEpoch();
+    realTracker.noteToolTerminal(realSid, 'tc-fail', 'failed');
+    expect(realTracker.getDiffCacheEpoch()).toBeGreaterThan(epochBeforeTerminal);
+  }, 60_000);
 });

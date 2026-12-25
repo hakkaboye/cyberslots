@@ -32,8 +32,6 @@ export interface MemoryPressureReliefResult {
 export const MEMORY_PRESSURE_RELIEF_MSG = 'memory pressure relief';
 
 const CRITICAL_HEAP_LIMIT_RATIO = 0.7;
-export const PROCESS_MEMORY_WARN_MB = 2048;
-export const PROCESS_MEMORY_CRITICAL_MB = PROCESS_MEMORY_WARN_MB * 2;
 
 /** 按 V8 large_object_space / heapUsed 与堆上限比例划分主进程内存压力档位（仅增长预警不触发清理）。 */
 export function classifyMemoryPressureLevel(
@@ -55,15 +53,15 @@ export function classifyMemoryPressureLevel(
   return null;
 }
 
-/** 按 Electron 进程总数与总工作集内存划分进程膨胀档位（与 V8 堆阈值独立）。 */
+/** 按 Electron 进程总数划分进程膨胀档位（与 V8 堆阈值独立，与 MainPerfMonitor 进程数判据同源）。 */
 export function classifyProcessPressureLevel(
-  sample: Pick<MainPerfSample, 'processCount' | 'processMemoryMb'>,
+  sample: Pick<MainPerfSample, 'processCount'>,
 ): MemoryPressureLevel | null {
   const warnCount = PERF_BUDGETS['main.processCount'].warnCount;
-  if (sample.processCount >= warnCount * 2 || sample.processMemoryMb >= PROCESS_MEMORY_CRITICAL_MB) {
+  if (sample.processCount >= warnCount * 2) {
     return 'critical';
   }
-  if (sample.processCount >= warnCount || sample.processMemoryMb >= PROCESS_MEMORY_WARN_MB) {
+  if (sample.processCount >= warnCount) {
     return 'warn';
   }
   return null;
@@ -116,29 +114,23 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
   const now = deps.now ?? (() => Date.now());
   const logger = deps.logger ?? log;
 
-  interface KindState {
-    lastRunAt: number;
-    lastLevel: MemoryPressureLevel | null;
-    lastLogAt: number;
-    lastLoggedLevel: MemoryPressureLevel | null;
-  }
-  const createKindState = (): KindState => ({
+  const state = {
     lastRunAt: Number.NEGATIVE_INFINITY,
-    lastLevel: null,
+    lastLevel: null as MemoryPressureLevel | null,
     lastLogAt: Number.NEGATIVE_INFINITY,
-    lastLoggedLevel: null,
-  });
-  const stateByKind: Record<PerfPressure['kind'], KindState> = {
-    'memory pressure': createKindState(),
-    'process bloat': createKindState(),
+    lastLoggedLevel: null as MemoryPressureLevel | null,
   };
 
   const handlePressure = (pressure: PerfPressure): MemoryPressureReliefResult | null => {
+    // 现有 reclaimers 全为主进程 JS 堆缓存清理器，不会关闭/冻结 Tab 或子进程。
+    // Windows 1.3.3 实证：process bloat 触发 142 次 relief 中 103 次 0 回收，且误升 critical
+    // 会触发 sessions 整库快照风暴；在具备真正进程/WCV 回收器前直接跳过（JS 堆治理见契约 846）。
+    if (pressure.kind !== 'memory pressure') return null;
+
     const limit = heapLimitMb();
     const level = classifyPressureLevel(pressure.kind, pressure.sample, limit);
     if (!level) return null;
 
-    const state = stateByKind[pressure.kind];
     const t = now();
     const inCooldown = t >= state.lastRunAt && t - state.lastRunAt < cooldownMs;
     const escalated = level === 'critical' && state.lastLevel !== 'critical';
@@ -186,9 +178,6 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
         heapUsedMb: pressure.sample.heapUsedMb,
         largeObjectMb: pressure.sample.largeObjectMb,
         heapLimitMb: limit,
-        ...(pressure.kind === 'process bloat'
-          ? { processCount: pressure.sample.processCount, processMemoryMb: pressure.sample.processMemoryMb }
-          : {}),
         reclaimed,
       });
     }
@@ -199,9 +188,6 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
       heapUsedMb: pressure.sample.heapUsedMb,
       largeObjectMb: pressure.sample.largeObjectMb,
       heapLimitMb: limit,
-      ...(pressure.kind === 'process bloat'
-        ? { processCount: pressure.sample.processCount, processMemoryMb: pressure.sample.processMemoryMb }
-        : {}),
       reclaimed,
     };
   };
@@ -213,7 +199,6 @@ export function createMemoryPressureRelief(deps: MemoryPressureReliefDeps): {
       return registerManagedInterval('memory-pressure-guard', PERF_MAIN_SAMPLE_MS, () => {
         const sample = sampleFn();
         handlePressure({ kind: 'memory pressure', sample });
-        handlePressure({ kind: 'process bloat', sample });
       });
     },
   };

@@ -4,7 +4,7 @@
  *
  * 守护四条结构性不变量（非测试代码，即 `src/` + `mobile/src/`）：
  *   1. 按引擎目录统计 `untimed: 'engine-no-signal'` 数量并按基线棘轮锁死（只减不增）；
- *   2. 禁止在白名单外调用 `usageCheckpointLedger.append`（唯二具名构造入口收口）；
+ *   2. 禁止在白名单外调用 `usageCheckpointLedger.append` / `appendBatch`（唯二具名构造入口收口）；
  *   3. 禁止在 `src/main/engine/EngineAdapter.ts` 外重复定义 `InFlightUsageSnapshot` 类型；
  *   4. 禁止在 K3（`ir/` / `turnUsage.ts` / `outputDuration.ts`）外新增私有 `turnDuration*`
  *      或 `backgroundDuration*` 状态字段/变量。
@@ -28,6 +28,7 @@ const SCAN_DIRS = ['src', 'mobile/src'];
 const CHECKPOINT_APPEND_WHITELIST = new Set([
   'src/main/engine/session/sessionUsageRuntimeCoordinator.ts',
 ]);
+const LEDGER_APPEND_METHODS = new Set(['append', 'appendBatch']);
 const INFLIGHT_TYPE_OWNER = 'src/main/engine/EngineAdapter.ts';
 const DURATION_SHADOW_EXEMPT_PREFIXES = [
   'src/main/engine/ir/',
@@ -114,10 +115,21 @@ function propNameText(nameNode) {
   return '';
 }
 
-function resolveMemberBase(expr, targetName) {
+function memberPropNameText(nameNode) {
+  if (!nameNode) return '';
+  if (ts.isIdentifier(nameNode) || ts.isStringLiteralLike(nameNode) || ts.isPrivateIdentifier(nameNode)) {
+    return nameNode.text;
+  }
+  if (ts.isComputedPropertyName(nameNode)) {
+    const inner = unwrapExpr(nameNode.expression);
+    if (inner && ts.isStringLiteralLike(inner)) return inner.text;
+  }
+  return '';
+}
+
+function resolveMemberAccess(expr, targetName) {
   const cur = unwrapExpr(expr);
   if (!cur) return false;
-  if (ts.isIdentifier(cur)) return cur.text === targetName;
   if (ts.isPropertyAccessExpression(cur)) return cur.name.text === targetName;
   if (ts.isElementAccessExpression(cur)) {
     const arg = unwrapExpr(cur.argumentExpression);
@@ -126,42 +138,154 @@ function resolveMemberBase(expr, targetName) {
   return false;
 }
 
-function isLedgerAppendRef(expr, ledgerAliases, appendAliases) {
+function resolveMemberBase(expr, targetName) {
   const cur = unwrapExpr(expr);
   if (!cur) return false;
-  if (ts.isIdentifier(cur)) return appendAliases.has(cur.text);
-  if (ts.isPropertyAccessExpression(cur)) {
-    const base = unwrapExpr(cur.expression);
-    if (cur.name.text === 'call' || cur.name.text === 'apply' || cur.name.text === 'bind') {
-      return isLedgerAppendRef(base, ledgerAliases, appendAliases);
-    }
-    if (cur.name.text === 'append') {
-      return (
-        resolveMemberBase(base, 'usageCheckpointLedger') ||
-        (ts.isIdentifier(base) && ledgerAliases.has(base.text))
-      );
-    }
-    return false;
+  if (ts.isIdentifier(cur)) return cur.text === targetName;
+  return resolveMemberAccess(cur, targetName);
+}
+
+function isLedgerBaseExpr(expr, scope, rootScope, currentClass, classProps, ledgerPropAliases) {
+  const cur = unwrapExpr(expr);
+  if (!cur) return false;
+  if (resolveMemberBase(cur, 'usageCheckpointLedger')) return true;
+  if (ts.isIdentifier(cur)) {
+    return lookupScopeForName(scope, cur.text, rootScope).ledgerAliases.has(cur.text);
   }
-  if (ts.isElementAccessExpression(cur)) {
-    const arg = unwrapExpr(cur.argumentExpression);
-    const key = arg && ts.isStringLiteralLike(arg) ? arg.text : '';
-    const base = unwrapExpr(cur.expression);
-    if (key === 'call' || key === 'apply' || key === 'bind') {
-      return isLedgerAppendRef(base, ledgerAliases, appendAliases);
-    }
-    if (key === 'append') {
-      return (
-        resolveMemberBase(base, 'usageCheckpointLedger') ||
-        (ts.isIdentifier(base) && ledgerAliases.has(base.text))
-      );
-    }
+  const member = extractMemberAccess(cur);
+  if (member) {
+    return isTaintedPropAccess(member.base, member.prop, currentClass, classProps, ledgerPropAliases, 'ledger');
   }
   return false;
 }
 
-function isLedgerAppendCallee(callee, ledgerAliases, appendAliases) {
-  return isLedgerAppendRef(callee, ledgerAliases, appendAliases);
+function isLedgerAppendRef(expr, scope, rootScope, currentClass, classProps, ledgerPropAliases, appendPropAliases) {
+  const cur = unwrapExpr(expr);
+  if (!cur) return false;
+  if (ts.isIdentifier(cur)) {
+    return lookupScopeForName(scope, cur.text, rootScope).appendAliases.has(cur.text);
+  }
+  const member = extractMemberAccess(cur);
+  if (!member) return false;
+  if (member.prop === 'call' || member.prop === 'apply' || member.prop === 'bind') {
+    return isLedgerAppendRef(
+      member.base,
+      scope,
+      rootScope,
+      currentClass,
+      classProps,
+      ledgerPropAliases,
+      appendPropAliases,
+    );
+  }
+  if (isTaintedPropAccess(member.base, member.prop, currentClass, classProps, appendPropAliases, 'append')) {
+    return true;
+  }
+  if (LEDGER_APPEND_METHODS.has(member.prop)) {
+    return isLedgerBaseExpr(member.base, scope, rootScope, currentClass, classProps, ledgerPropAliases);
+  }
+  return false;
+}
+
+function isLedgerAppendCallee(callee, scope, rootScope, currentClass, classProps, ledgerPropAliases, appendPropAliases) {
+  return isLedgerAppendRef(callee, scope, rootScope, currentClass, classProps, ledgerPropAliases, appendPropAliases);
+}
+
+function extractMemberAccess(expr) {
+  if (ts.isPropertyAccessExpression(expr)) {
+    return { base: unwrapExpr(expr.expression), prop: expr.name.text };
+  }
+  if (ts.isElementAccessExpression(expr)) {
+    const arg = unwrapExpr(expr.argumentExpression);
+    if (arg && ts.isStringLiteralLike(arg)) {
+      return { base: unwrapExpr(expr.expression), prop: arg.text };
+    }
+  }
+  return null;
+}
+
+function isTaintedPropAccess(base, prop, currentClass, classProps, globalPropAliases, kind) {
+  const isPrivate = prop.startsWith('#');
+  if (isPrivate) {
+    let cls = currentClass;
+    while (cls) {
+      const clsEntry = classProps.get(cls);
+      if (clsEntry?.declared.has(prop)) return clsEntry[kind].has(prop);
+      if (clsEntry?.[kind].has(prop)) return true;
+      cls = clsEntry?.parent ?? null;
+    }
+    return false;
+  }
+  if (base && base.kind === ts.SyntaxKind.ThisKeyword && currentClass) {
+    const clsEntry = classProps.get(currentClass);
+    if (clsEntry) {
+      if (clsEntry[kind].has(prop)) return true;
+      if (clsEntry.declared.has(prop)) return false;
+    }
+  }
+  return globalPropAliases.has(prop);
+}
+
+function isFunctionLikeScopeNode(node) {
+  return (
+    ts.isFunctionDeclaration(node) ||
+    ts.isFunctionExpression(node) ||
+    ts.isArrowFunction(node) ||
+    ts.isMethodDeclaration(node) ||
+    ts.isConstructorDeclaration(node) ||
+    ts.isGetAccessorDeclaration(node) ||
+    ts.isSetAccessorDeclaration(node)
+  );
+}
+
+function isBlockScopeNode(node) {
+  return (
+    ts.isBlock(node) ||
+    ts.isForStatement(node) ||
+    ts.isForInStatement(node) ||
+    ts.isForOfStatement(node) ||
+    ts.isCatchClause(node) ||
+    ts.isCaseBlock(node) ||
+    ts.isModuleBlock(node)
+  );
+}
+
+function createScope(parent, isFunctionScope, allScopes) {
+  const scope = {
+    parent,
+    isFunctionScope,
+    declared: new Set(),
+    ledgerAliases: new Set(),
+    appendAliases: new Set(),
+  };
+  allScopes.push(scope);
+  return scope;
+}
+
+function nearestFunctionScope(scope) {
+  let cur = scope;
+  while (cur && !cur.isFunctionScope) cur = cur.parent;
+  return cur;
+}
+
+function lookupScopeForName(scope, name, rootScope) {
+  let cur = scope;
+  while (cur) {
+    if (cur.declared.has(name)) return cur;
+    cur = cur.parent;
+  }
+  return rootScope;
+}
+
+function collectDeclaredBindingNames(nameNode, targetScope) {
+  if (!nameNode) return;
+  if (ts.isIdentifier(nameNode)) {
+    targetScope.declared.add(nameNode.text);
+  } else if (ts.isObjectBindingPattern(nameNode) || ts.isArrayBindingPattern(nameNode)) {
+    for (const el of nameNode.elements) {
+      if (!ts.isOmittedExpression(el)) collectDeclaredBindingNames(el.name, targetScope);
+    }
+  }
 }
 
 function engineDirOf(relPath, engineSet) {
@@ -207,39 +331,309 @@ export function scanSource(text, relPath, engineSet) {
   const shadowViolations = [];
 
   const stringVarBindings = new Map();
-  const ledgerAliases = new Set();
-  const appendAliases = new Set();
+  const allScopes = [];
+  const rootScope = createScope(null, true, allScopes);
+  const scopeByNode = new Map([[sf, rootScope]]);
+  const classProps = new Map();
+  const ledgerPropAliases = new Set();
+  const appendPropAliases = new Set();
 
-  const collectBinding = (node) => {
+  const hasParameterPropertyModifier = (param) =>
+    Boolean(
+      param.modifiers?.some(
+        (m) =>
+          m.kind === ts.SyntaxKind.PublicKeyword ||
+          m.kind === ts.SyntaxKind.PrivateKeyword ||
+          m.kind === ts.SyntaxKind.ProtectedKeyword ||
+          m.kind === ts.SyntaxKind.ReadonlyKeyword,
+      ),
+    );
+
+  const ensureClassEntry = (cls, parentClass) => {
+    let entry = classProps.get(cls);
+    if (!entry) {
+      entry = { parent: parentClass, declared: new Set(), ledger: new Set(), append: new Set() };
+      classProps.set(cls, entry);
+    }
+    return entry;
+  };
+
+  const buildScopes = (node, curScope, curClass) => {
+    let nextScope = curScope;
+    let nextClass = curClass;
+    if (ts.isClassLike(node)) {
+      if (ts.isClassDeclaration(node) && node.name) {
+        curScope.declared.add(node.name.text);
+      }
+      ensureClassEntry(node, curClass);
+      nextClass = node;
+    } else if (isFunctionLikeScopeNode(node)) {
+      if (ts.isFunctionDeclaration(node) && node.name) {
+        nearestFunctionScope(curScope).declared.add(node.name.text);
+      }
+      nextScope = createScope(curScope, true, allScopes);
+      scopeByNode.set(node, nextScope);
+      if (ts.isFunctionExpression(node) && node.name) {
+        nextScope.declared.add(node.name.text);
+      }
+    } else if (isBlockScopeNode(node)) {
+      nextScope = createScope(curScope, false, allScopes);
+      scopeByNode.set(node, nextScope);
+    }
+
+    if (ts.isVariableDeclaration(node)) {
+      const isBlockScoped =
+        ts.isCatchClause(node.parent) ||
+        (ts.isVariableDeclarationList(node.parent) &&
+          (node.parent.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const)) !== 0);
+      const target = isBlockScoped ? nextScope : nearestFunctionScope(nextScope);
+      collectDeclaredBindingNames(node.name, target);
+    } else if (ts.isParameter(node)) {
+      if (node.parent && isFunctionLikeScopeNode(node.parent)) {
+        collectDeclaredBindingNames(node.name, nextScope);
+        if (
+          nextClass &&
+          ts.isConstructorDeclaration(node.parent) &&
+          hasParameterPropertyModifier(node) &&
+          ts.isIdentifier(node.name)
+        ) {
+          ensureClassEntry(nextClass, curClass).declared.add(node.name.text);
+        }
+      }
+    } else if (ts.isPropertyDeclaration(node) && nextClass) {
+      const prop = memberPropNameText(node.name);
+      if (prop) ensureClassEntry(nextClass, curClass).declared.add(prop);
+    }
+
+    ts.forEachChild(node, (child) => buildScopes(child, nextScope, nextClass));
+  };
+  buildScopes(sf, rootScope, null);
+
+  const addVarAlias = (scope, name, kind) => {
+    const target = lookupScopeForName(scope, name, rootScope);
+    if (kind === 'ledger') target.ledgerAliases.add(name);
+    else target.appendAliases.add(name);
+  };
+
+  const addPropAlias = (curClass, prop, kind) => {
+    if (!prop) return;
+    if (curClass) {
+      const entry = classProps.get(curClass);
+      if (entry) entry[kind].add(prop);
+    }
+    if (!prop.startsWith('#')) {
+      if (kind === 'ledger') ledgerPropAliases.add(prop);
+      else appendPropAliases.add(prop);
+    }
+  };
+
+  const collectBindingPattern = (pattern, isLedgerInit, scope, curClass) => {
+    if (ts.isArrayBindingPattern(pattern)) {
+      for (const el of pattern.elements) {
+        if (ts.isOmittedExpression(el)) continue;
+        const defInit = el.initializer ? unwrapExpr(el.initializer) : undefined;
+        const defIsLedger = Boolean(
+          defInit && isLedgerBaseExpr(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases),
+        );
+        const defIsAppend = Boolean(
+          defInit &&
+            isLedgerAppendRef(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases, appendPropAliases),
+        );
+        if (ts.isIdentifier(el.name)) {
+          if (defIsLedger) addVarAlias(scope, el.name.text, 'ledger');
+          if (defIsAppend) addVarAlias(scope, el.name.text, 'append');
+        } else if (ts.isObjectBindingPattern(el.name) || ts.isArrayBindingPattern(el.name)) {
+          collectBindingPattern(el.name, defIsLedger, scope, curClass);
+        }
+      }
+      return;
+    }
+    for (const el of pattern.elements) {
+      const prop = el.propertyName ? memberPropNameText(el.propertyName) : ts.isIdentifier(el.name) ? el.name.text : '';
+      const defInit = el.initializer ? unwrapExpr(el.initializer) : undefined;
+      const defIsLedger = Boolean(
+        defInit && isLedgerBaseExpr(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases),
+      );
+      const defIsAppend = Boolean(
+        defInit &&
+          isLedgerAppendRef(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases, appendPropAliases),
+      );
+      if (isLedgerInit && LEDGER_APPEND_METHODS.has(prop)) {
+        if (ts.isIdentifier(el.name)) {
+          addVarAlias(scope, el.name.text, 'append');
+        }
+      } else if (prop === 'usageCheckpointLedger' || ledgerPropAliases.has(prop)) {
+        if (ts.isIdentifier(el.name)) {
+          addVarAlias(scope, el.name.text, 'ledger');
+        } else if (ts.isObjectBindingPattern(el.name) || ts.isArrayBindingPattern(el.name)) {
+          collectBindingPattern(el.name, true, scope, curClass);
+        }
+      } else if (appendPropAliases.has(prop)) {
+        if (ts.isIdentifier(el.name)) addVarAlias(scope, el.name.text, 'append');
+      } else if (ts.isObjectBindingPattern(el.name) || ts.isArrayBindingPattern(el.name)) {
+        collectBindingPattern(el.name, defIsLedger, scope, curClass);
+      }
+      if (ts.isIdentifier(el.name)) {
+        if (defIsLedger) addVarAlias(scope, el.name.text, 'ledger');
+        if (defIsAppend) addVarAlias(scope, el.name.text, 'append');
+      }
+    }
+  };
+
+  const collectObjectAssignmentTarget = (obj, isLedgerInit, scope, curClass) => {
+    for (const propNode of obj.properties) {
+      if (ts.isShorthandPropertyAssignment(propNode)) {
+        const name = propNode.name.text;
+        const defInit = propNode.objectAssignmentInitializer ? unwrapExpr(propNode.objectAssignmentInitializer) : undefined;
+        if (isLedgerInit && LEDGER_APPEND_METHODS.has(name)) addVarAlias(scope, name, 'append');
+        else if (name === 'usageCheckpointLedger' || ledgerPropAliases.has(name)) addVarAlias(scope, name, 'ledger');
+        else if (appendPropAliases.has(name)) addVarAlias(scope, name, 'append');
+        if (defInit && isLedgerBaseExpr(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases)) {
+          addVarAlias(scope, name, 'ledger');
+        }
+        if (
+          defInit &&
+          isLedgerAppendRef(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases, appendPropAliases)
+        ) {
+          addVarAlias(scope, name, 'append');
+        }
+      } else if (ts.isPropertyAssignment(propNode)) {
+        const key = memberPropNameText(propNode.name);
+        const target = unwrapExpr(propNode.initializer);
+        const isDefaultAssign =
+          Boolean(target && ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken);
+        const targetLhs = isDefaultAssign ? unwrapExpr(target.left) : target;
+        const defInit = isDefaultAssign ? unwrapExpr(target.right) : undefined;
+        if (!targetLhs) continue;
+        const defIsLedger = Boolean(
+          defInit && isLedgerBaseExpr(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases),
+        );
+        const defIsAppend = Boolean(
+          defInit &&
+            isLedgerAppendRef(defInit, scope, rootScope, curClass, classProps, ledgerPropAliases, appendPropAliases),
+        );
+        if (isLedgerInit && LEDGER_APPEND_METHODS.has(key)) {
+          if (ts.isIdentifier(targetLhs)) addVarAlias(scope, targetLhs.text, 'append');
+        } else if (key === 'usageCheckpointLedger' || ledgerPropAliases.has(key)) {
+          if (ts.isIdentifier(targetLhs)) addVarAlias(scope, targetLhs.text, 'ledger');
+          else if (ts.isObjectLiteralExpression(targetLhs)) collectObjectAssignmentTarget(targetLhs, true, scope, curClass);
+        } else if (appendPropAliases.has(key)) {
+          if (ts.isIdentifier(targetLhs)) addVarAlias(scope, targetLhs.text, 'append');
+        } else if (ts.isObjectLiteralExpression(targetLhs)) {
+          collectObjectAssignmentTarget(targetLhs, defIsLedger, scope, curClass);
+        }
+        if (ts.isIdentifier(targetLhs)) {
+          if (defIsLedger) addVarAlias(scope, targetLhs.text, 'ledger');
+          if (defIsAppend) addVarAlias(scope, targetLhs.text, 'append');
+        }
+      }
+    }
+  };
+
+  const collectBinding = (node, curScope, curClass) => {
+    const scope = scopeByNode.get(node) ?? curScope;
+    const cls = ts.isClassLike(node) ? node : curClass;
     if (ts.isVariableDeclaration(node) && node.initializer) {
       const init = unwrapExpr(node.initializer);
       if (ts.isIdentifier(node.name)) {
         if (init && ts.isStringLiteralLike(init)) {
           stringVarBindings.set(node.name.text, init.text);
         }
-        if (init && resolveMemberBase(init, 'usageCheckpointLedger')) {
-          ledgerAliases.add(node.name.text);
+        if (init && isLedgerBaseExpr(init, scope, rootScope, cls, classProps, ledgerPropAliases)) {
+          addVarAlias(scope, node.name.text, 'ledger');
         }
-        if (init && isLedgerAppendRef(init, ledgerAliases, appendAliases)) {
-          appendAliases.add(node.name.text);
+        if (
+          init &&
+          isLedgerAppendRef(init, scope, rootScope, cls, classProps, ledgerPropAliases, appendPropAliases)
+        ) {
+          addVarAlias(scope, node.name.text, 'append');
         }
-      } else if (ts.isObjectBindingPattern(node.name) && init) {
-        const isLedgerInit =
-          resolveMemberBase(init, 'usageCheckpointLedger') ||
-          (ts.isIdentifier(init) && ledgerAliases.has(init.text));
-        for (const el of node.name.elements) {
-          const prop = el.propertyName ? propNameText(el.propertyName) : ts.isIdentifier(el.name) ? el.name.text : '';
-          if (isLedgerInit && prop === 'append' && ts.isIdentifier(el.name)) {
-            appendAliases.add(el.name.text);
-          } else if (prop === 'usageCheckpointLedger' && ts.isIdentifier(el.name)) {
-            ledgerAliases.add(el.name.text);
+      } else if ((ts.isObjectBindingPattern(node.name) || ts.isArrayBindingPattern(node.name)) && init) {
+        collectBindingPattern(
+          node.name,
+          isLedgerBaseExpr(init, scope, rootScope, cls, classProps, ledgerPropAliases),
+          scope,
+          cls,
+        );
+      }
+    } else if (ts.isParameter(node)) {
+      if (node.parent && isFunctionLikeScopeNode(node.parent)) {
+        const init = node.initializer ? unwrapExpr(node.initializer) : undefined;
+        if (ts.isObjectBindingPattern(node.name) || ts.isArrayBindingPattern(node.name)) {
+          collectBindingPattern(
+            node.name,
+            Boolean(init && isLedgerBaseExpr(init, scope, rootScope, cls, classProps, ledgerPropAliases)),
+            scope,
+            cls,
+          );
+        } else if (ts.isIdentifier(node.name) && init) {
+          const isParamProp = ts.isConstructorDeclaration(node.parent) && hasParameterPropertyModifier(node);
+          if (isLedgerBaseExpr(init, scope, rootScope, cls, classProps, ledgerPropAliases)) {
+            addVarAlias(scope, node.name.text, 'ledger');
+            if (isParamProp) addPropAlias(cls, node.name.text, 'ledger');
+          }
+          if (isLedgerAppendRef(init, scope, rootScope, cls, classProps, ledgerPropAliases, appendPropAliases)) {
+            addVarAlias(scope, node.name.text, 'append');
+            if (isParamProp) addPropAlias(cls, node.name.text, 'append');
+          }
+        }
+      }
+    } else if (ts.isPropertyDeclaration(node) && node.initializer) {
+      const prop = memberPropNameText(node.name);
+      const init = unwrapExpr(node.initializer);
+      if (prop && init) {
+        if (isLedgerBaseExpr(init, scope, rootScope, cls, classProps, ledgerPropAliases)) {
+          addPropAlias(cls, prop, 'ledger');
+        }
+        if (isLedgerAppendRef(init, scope, rootScope, cls, classProps, ledgerPropAliases, appendPropAliases)) {
+          addPropAlias(cls, prop, 'append');
+        }
+      }
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const left = unwrapExpr(node.left);
+      const right = unwrapExpr(node.right);
+      if (left && right) {
+        if (ts.isIdentifier(left)) {
+          if (isLedgerBaseExpr(right, scope, rootScope, cls, classProps, ledgerPropAliases)) {
+            addVarAlias(scope, left.text, 'ledger');
+          }
+          if (isLedgerAppendRef(right, scope, rootScope, cls, classProps, ledgerPropAliases, appendPropAliases)) {
+            addVarAlias(scope, left.text, 'append');
+          }
+        } else {
+          const lhsMember = extractMemberAccess(left);
+          if (lhsMember && lhsMember.base && lhsMember.base.kind === ts.SyntaxKind.ThisKeyword) {
+            if (isLedgerBaseExpr(right, scope, rootScope, cls, classProps, ledgerPropAliases)) {
+              addPropAlias(cls, lhsMember.prop, 'ledger');
+            }
+            if (isLedgerAppendRef(right, scope, rootScope, cls, classProps, ledgerPropAliases, appendPropAliases)) {
+              addPropAlias(cls, lhsMember.prop, 'append');
+            }
+          } else if (ts.isObjectLiteralExpression(left)) {
+            collectObjectAssignmentTarget(
+              left,
+              isLedgerBaseExpr(right, scope, rootScope, cls, classProps, ledgerPropAliases),
+              scope,
+              cls,
+            );
           }
         }
       }
     }
-    ts.forEachChild(node, collectBinding);
+    ts.forEachChild(node, (child) => collectBinding(child, scope, cls));
   };
-  collectBinding(sf);
+  const aliasCount = () => {
+    let n = ledgerPropAliases.size + appendPropAliases.size;
+    for (const s of allScopes) n += s.ledgerAliases.size + s.appendAliases.size;
+    for (const c of classProps.values()) n += c.ledger.size + c.append.size;
+    return n;
+  };
+  for (let pass = 0; pass < 8; pass += 1) {
+    const before = aliasCount();
+    collectBinding(sf, rootScope, null);
+    const after = aliasCount();
+    if (after === before) break;
+  }
 
   const untimedReasonOf = (expr) => {
     const val = unwrapExpr(expr);
@@ -249,7 +643,9 @@ export function scanSource(text, relPath, engineSet) {
     return '';
   };
 
-  const visit = (node) => {
+  const visit = (node, curScope, curClass) => {
+    const scope = scopeByNode.get(node) ?? curScope;
+    const cls = ts.isClassLike(node) ? node : curClass;
     // 1) { untimed: 'engine-no-signal' | 'lost' } 与简写 `{ untimed }`
     let untimedReason = '';
     if (ts.isPropertyAssignment(node) && propNameText(node.name) === 'untimed') {
@@ -267,13 +663,21 @@ export function scanSource(text, relPath, engineSet) {
       }
     }
 
-    // 2) usageCheckpointLedger.append(...)（含 !. / ['append'] / .call / 别名解构）
+    // 2) usageCheckpointLedger.append/appendBatch(...)（含 !. / ['append'] / .call / 别名解构）
     if (
       !CHECKPOINT_APPEND_WHITELIST.has(relPath) &&
       ts.isCallExpression(node) &&
-      isLedgerAppendCallee(node.expression, ledgerAliases, appendAliases)
+      isLedgerAppendCallee(
+        node.expression,
+        scope,
+        rootScope,
+        cls,
+        classProps,
+        ledgerPropAliases,
+        appendPropAliases,
+      )
     ) {
-      appendViolations.push(`${relPath}:${lineOf(sf, node)}: usageCheckpointLedger.append 只允许在 sessionUsageRuntimeCoordinator.ts 调用`);
+      appendViolations.push(`${relPath}:${lineOf(sf, node)}: usageCheckpointLedger.append/appendBatch 只允许在 sessionUsageRuntimeCoordinator.ts 调用`);
     }
 
     // 3) type / interface InFlightUsageSnapshot（EngineAdapter.ts 内必须仅声明 type alias，不可重开 interface）
@@ -319,10 +723,10 @@ export function scanSource(text, relPath, engineSet) {
       }
     }
 
-    ts.forEachChild(node, visit);
+    ts.forEachChild(node, (child) => visit(child, scope, cls));
   };
 
-  visit(sf);
+  visit(sf, rootScope, null);
   return {
     engineId,
     untimedCount,
@@ -510,6 +914,42 @@ function cmdSelftest() {
       check: (r) => r.appendViolations.length === 4,
     },
     {
+      name: '★ 白名单外调用 usageCheckpointLedger.appendBatch 必报（直接/!./解构/.call/.apply）',
+      rel: 'src/main/engine/SessionManager.ts',
+      src: `this.host.usageCheckpointLedger.appendBatch([]); this.host.usageCheckpointLedger!.appendBatch([]); const { appendBatch } = this.host.usageCheckpointLedger; appendBatch([]); const { usageCheckpointLedger: l } = this.host; l.appendBatch([]); this.host.usageCheckpointLedger['appendBatch'].call(null, []); this.host.usageCheckpointLedger.appendBatch.apply(null, [[]]);`,
+      check: (r) => r.appendViolations.length === 6,
+    },
+    {
+      name: '白名单内 sessionUsageRuntimeCoordinator 调用 appendBatch 放行',
+      rel: 'src/main/engine/session/sessionUsageRuntimeCoordinator.ts',
+      src: `this.host.usageCheckpointLedger.appendBatch([]);`,
+      check: (r) => r.appendViolations.length === 0,
+    },
+    {
+      name: '★ 绕过检查：传递别名（l1 -> l2）与嵌套解构（usageCheckpointLedger: { append, appendBatch }）必报',
+      rel: 'src/main/engine/SessionManager.ts',
+      src: `const l1 = this.host.usageCheckpointLedger; const l2 = l1; l2.append('s', 'omp', []); l2.appendBatch([]); const { appendBatch: ab1 } = l2; ab1([]); const { usageCheckpointLedger: { append: a2, appendBatch: ab2 } } = this.host; a2('s', 'omp', []); ab2([]); const { host: { usageCheckpointLedger: { append: a3 } } } = this; a3('s', 'omp', []);`,
+      check: (r) => r.appendViolations.length === 6,
+    },
+    {
+      name: '★ 绕过检查：let 重赋值 / 参数解构 / 类字段别名 / 逆序传递别名必报',
+      rel: 'src/main/engine/SessionManager.ts',
+      src: `let l; l = this.host.usageCheckpointLedger; l.appendBatch([]); let fn; fn = this.host.usageCheckpointLedger.appendBatch; fn([]); function f1({ usageCheckpointLedger: p1 }) { p1.appendBatch([]); } function f2({ usageCheckpointLedger: { appendBatch: p2 } }) { p2([]); } class A { l = this.host.usageCheckpointLedger; run() { this.l.appendBatch([]); } } function f3() { const l2 = l1; l2.appendBatch([]); } const l1 = host.usageCheckpointLedger;`,
+      check: (r) => r.appendViolations.length === 6,
+    },
+    {
+      name: '★ 绕过检查：#private 类字段 / 参数默认值 / 构造参数属性 / 解构默认值必报，且不误伤同名局部变量与无关类字段',
+      rel: 'src/main/engine/SessionManager.ts',
+      src: `class P { #l = this.host.usageCheckpointLedger; #fn = this.host.usageCheckpointLedger.appendBatch; run() { this.#l.appendBatch([]); this.#fn([]); } } function g(x = this.host.usageCheckpointLedger) { x.appendBatch([]); } class B { constructor(private readonly ledger = host.usageCheckpointLedger) {} run() { this.ledger.appendBatch([]); } } const { a = this.host.usageCheckpointLedger } = opts; a.appendBatch([]); function ok() { const ledger = new URLSearchParams(); ledger.append('k', 'v'); const a = new URLSearchParams(); a.append('k', 'v'); } class Safe { #l = new URLSearchParams(); private ledger = new URLSearchParams(); run() { this.#l.append('k', 'v'); this.ledger.append('k', 'v'); } }`,
+      check: (r) => r.appendViolations.length === 5,
+    },
+    {
+      name: '★ 绕过检查：类型注解参数不污染运行态作用域 + 参数默认值遮蔽与体作用域隔离',
+      rel: 'src/main/engine/SessionManager.ts',
+      src: `const ledger = host.usageCheckpointLedger; function f1(cb: (ledger: string) => void) { const t: { [ledger: string]: number } = {}; ledger.appendBatch([]); } function f2(a = ledger) { const ledger = new URLSearchParams(); ledger.append('k', 'v'); a.appendBatch([]); } function f3() { const safe = new URLSearchParams(); function inner(a = safe) { const safe = host.usageCheckpointLedger; a.append('k', 'v'); } }`,
+      check: (r) => r.appendViolations.length === 2,
+    },
+    {
       name: '★ 绕过检查：#private 字段与 function turnDurationFoo() 必报',
       rel: 'src/main/engine/omp/ompTurnLifecycle.ts',
       src: `class X { #turnDurationMs = 0; ['backgroundDurationCap'] = 1; } function turnDurationHelper() { return 0; }`,
@@ -582,6 +1022,15 @@ function cmdSelftest() {
       !appendAndShadow.violations.some((v) => v.includes('backgroundDurationObserved'))
     ) {
       problems.push(`白名单外 append / 私有 duration shadow 未被检出：${appendAndShadow.violations.join('；')}`);
+    }
+    // 反例 C2：白名单外调用 usageCheckpointLedger.appendBatch 必报
+    put(
+      'src/main/engine/omp/ompTurn.ts',
+      `ledger.usageCheckpointLedger.appendBatch([{ sessionId: 's', engine: 'omp', rows: [] }], { merge: true });\n`,
+    );
+    const appendBatchViolation = evaluateUsageTiming(tmp);
+    if (!appendBatchViolation.violations.some((v) => v.includes('usageCheckpointLedger.append'))) {
+      problems.push(`白名单外 appendBatch 未被检出：${appendBatchViolation.violations.join('；')}`);
     }
     // 反例 D：EngineAdapter.ts 重开 interface 或内联字面量类型而非透传 UsageInFlightSnapshot 必报
     put('src/main/engine/omp/ompTurn.ts', `export const x = 1;\n`);

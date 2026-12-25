@@ -212,7 +212,7 @@ describe('OmpRuntimeSync', () => {
         models: [{ slug: 'openai/next', provider: 'openai', modelID: 'next' }],
       });
       expect(await validateModelBeforeSpawn('openai/removed', 's1')).toBe('openai/next');
-      expect(fetchSpy.mock.calls).toEqual([[false], [true]]);
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
 
       // 3) 缓存未命中且命中错误冷却：强刷一次自愈
       peekSpy.mockReturnValue(undefined);
@@ -227,7 +227,7 @@ describe('OmpRuntimeSync', () => {
         });
       const recovered = await validateModelBeforeSpawn('p/removed', 's1', { preferredModelId: 'p/default-pref' });
       expect(recovered).toBe('p/default-pref');
-      expect(fetchSpy.mock.calls).toEqual([[false], [true]]);
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
 
       // 4) 缓存未命中目标模型：先读非 force，仍缺席则强刷一次，并按 preferredModelId 优先回退（契约 173）
       peekSpy.mockReturnValue(undefined);
@@ -240,7 +240,7 @@ describe('OmpRuntimeSync', () => {
       });
       const replaced = await validateModelBeforeSpawn('p/removed', 's1', { preferredModelId: 'p/default-pref' });
       expect(replaced).toBe('p/default-pref');
-      expect(fetchSpy.mock.calls).toEqual([[false], [true]]);
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
     } finally {
       peekSpy.mockRestore();
       fetchSpy.mockRestore();

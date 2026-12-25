@@ -1153,8 +1153,8 @@ function startApp(): void {
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost(isHarness ? { adoptExternal: false } : undefined);
-    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches());
-    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches());
+    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: true }));
+    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: false }));
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
     // host / catalog / plugin 必须共用 dshResolveInput（含 presetPatchDir），否则 keyOf 抖动会重启宿主。
     const currentDshInput = () => dshResolveInput(settings.get(), app.getPath('userData'));
@@ -1429,7 +1429,7 @@ function startApp(): void {
     });
     const unsubSlotInvalidated = agyPool.onSlotInvalidated((slot) => {
       pendingForgottenAgySlots.add(slot);
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(slot);
       remote?.clearAntigravityCatalogCache(slot);
     });
@@ -1448,7 +1448,7 @@ function startApp(): void {
       }
       if (event.slot !== undefined) pendingForgottenAgySlots.delete(event.slot);
       else pendingForgottenAgySlots.clear();
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(event.slot);
       remote?.clearAntigravityCatalogCache(event.slot);
       pushAgyPoolSnap(snap, event.slot !== undefined ? [event.slot] : 'all');
@@ -1695,14 +1695,28 @@ function startApp(): void {
     // 组合根集中注册元数据缓存失效器（metadataInvalidation 保持零业务静态依赖，防 D3/D7；按原因精确作用域）。
     for (const dispose of disposeMetadataInvalidators) dispose();
     disposeMetadataInvalidators = [
-      registerMetadataInvalidator('engine-configs-snapshot', (reason) => {
+      registerMetadataInvalidator('engine-configs-snapshot', (reason, opts) => {
         if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
-          invalidateEngineConfigsSnapshot();
+          invalidateEngineConfigsSnapshot(opts?.engines);
         }
       }),
-      registerMetadataInvalidator('engine-settings-catalog', () => invalidateEngineSettingsCatalog()),
-      registerMetadataInvalidator('claude-probe-cache', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+      registerMetadataInvalidator('engine-settings-catalog', (reason, opts) => {
+        if (reason === 'antigravity-account') {
+          invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
+        } else if (reason === 'opencode-watcher') {
+          invalidateEngineSettingsCatalog({ engines: ['opencode'], invalidateConfigSnap: false });
+        } else if (opts?.engines?.length) {
+          invalidateEngineSettingsCatalog({ engines: opts.engines, invalidateConfigSnap: true });
+        } else {
+          invalidateEngineSettingsCatalog();
+        }
+      }),
+      registerMetadataInvalidator('claude-probe-cache', (reason, opts) => {
+        if (
+          reason !== 'opencode-watcher' &&
+          reason !== 'antigravity-account' &&
+          (!opts?.engines?.length || opts.engines.includes('claude'))
+        ) {
           resetClaudeProbeCache();
         }
       }),
@@ -1711,11 +1725,15 @@ function startApp(): void {
           invalidateAllCliVersionProbes();
         }
       }),
-      registerMetadataInvalidator('bootstrap-display', (reason) => {
+      registerMetadataInvalidator('bootstrap-display', (reason, opts) => {
         if (reason === 'opencode-watcher') {
           void bootstrapDisplayStore.clearEngine('opencode').catch(() => undefined);
         } else if (reason === 'antigravity-account') {
           void bootstrapDisplayStore.clearEngine('antigravity').catch(() => undefined);
+        } else if (opts?.engines?.length) {
+          for (const engine of opts.engines) {
+            void bootstrapDisplayStore.clearEngine(engine).catch(() => undefined);
+          }
         } else {
           void bootstrapDisplayStore.clearAll().catch(() => undefined);
         }
@@ -2004,7 +2022,7 @@ function startApp(): void {
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {
-        invalidateEngineSettingsCatalog();
+        invalidateEngineSettingsCatalog({ engines: [outcome.engine], invalidateConfigSnap: true });
         if (antigravityAccountPoolSupported(outcome.engine)) {
           invalidateAntigravityCliPresence();
           invalidateAntigravityCatalogProbe();

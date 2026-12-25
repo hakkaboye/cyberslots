@@ -677,11 +677,10 @@ export class ByteWatermarkGate {
   ) {}
 
   shouldRun(currentBytes: number): boolean {
-    if (currentBytes <= this.highWatermark) {
-      if (currentBytes < this.lastCheckedBytes) this.lastCheckedBytes = Math.max(0, currentBytes);
-      return false;
-    }
-    return currentBytes - this.lastCheckedBytes >= this.minGrowthBytes;
+    const clamped = Math.max(0, currentBytes);
+    if (clamped < this.lastCheckedBytes) this.lastCheckedBytes = clamped;
+    if (clamped <= this.highWatermark) return false;
+    return clamped - this.lastCheckedBytes >= this.minGrowthBytes;
   }
 
   record(postTrimBytes: number): void {

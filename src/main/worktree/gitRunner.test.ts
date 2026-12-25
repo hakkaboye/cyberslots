@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({
@@ -28,9 +31,13 @@ vi.mock('./sharedDeps', () => ({
   listSharedDepLinks: async () => state.depLinks,
 }));
 
+import { resetMainActivity, takeActivitySummary } from '../system/mainActivity';
 import {
   dirtyFilesFor,
   filterDepLinks,
+  git,
+  gitExact,
+  gitOk,
   gitRaw,
   gitRead,
   gitReadExact,
@@ -42,9 +49,11 @@ describe('gitRunner', () => {
   beforeEach(() => {
     state.execImpl = null;
     state.depLinks = [];
+    resetMainActivity();
   });
 
   afterEach(() => {
+    resetMainActivity();
     vi.restoreAllMocks();
   });
 
@@ -163,5 +172,28 @@ describe('gitRunner', () => {
     const results = await Promise.all(readPromises);
     expect(results).toHaveLength(12);
     expect(maxActiveReads).toBe(6);
+  });
+
+  it('每次叶子 git 执行仅归因一次 "git"（gitReadRaw->gitRaw 与 gitOk->git 不重复计数，且零 electron/logger 依赖）', async () => {
+    const src = readFileSync(join(__dirname, 'gitRunner.ts'), 'utf8');
+    expect(src).not.toMatch(/from\s+['"]electron['"]/);
+    expect(src).not.toMatch(/from\s+['"][^'"]*logger['"]/);
+
+    state.execImpl = async () => ({ stdout: 'ok\n', stderr: '' });
+    await git('/repo', ['status']);
+    await gitExact('/repo', ['diff']);
+    await gitRead('/repo', ['rev-parse', 'HEAD']);
+    await gitReadExact('/repo', ['status', '--porcelain', '-z']);
+    await gitRaw('/repo', ['merge-tree']);
+    await gitReadRaw('/repo', ['rev-parse', '--verify', 'HEAD']);
+    await gitOk('/repo', ['rev-parse', '--is-inside-work-tree']);
+
+    const summary = takeActivitySummary();
+    expect(summary).toMatchObject({
+      total: 7,
+      last: 'git',
+      top: [{ kind: 'git', count: 7 }],
+    });
+    expect(summary?.other).toBeUndefined();
   });
 });

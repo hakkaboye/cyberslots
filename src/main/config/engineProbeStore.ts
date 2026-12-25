@@ -109,6 +109,7 @@ export interface EngineProbeStore {
   ): boolean;
   inFlightCount(): number;
   generation(): number;
+  engineGeneration(engine: EngineId): number;
   revision(): number;
   commitSnapshot(tier: EngineProbeTier, opts: EngineProbeCommitOptions): EngineProbeCommitResult;
   load(
@@ -163,6 +164,9 @@ export function createEngineProbeStore(): EngineProbeStore {
   const gate = createLatestWinsGate<string>();
   let storeGeneration = 0;
   let storeRevision = 0;
+  const engineGenerations: Record<EngineId, number> = Object.fromEntries(
+    ENGINE_IDS.map((id) => [id, 0]),
+  ) as Record<EngineId, number>;
 
   const findInFlight = (
     tier: EngineProbeTier,
@@ -279,6 +283,10 @@ export function createEngineProbeStore(): EngineProbeStore {
 
     generation(): number {
       return storeGeneration;
+    },
+
+    engineGeneration(engine: EngineId): number {
+      return engineGenerations[engine] ?? 0;
     },
 
     revision(): number {
@@ -400,6 +408,7 @@ export function createEngineProbeStore(): EngineProbeStore {
     invalidate(): void {
       storeGeneration += 1;
       storeRevision += 1;
+      for (const id of ENGINE_IDS) engineGenerations[id] += 1;
       cells.fast = {};
       cells.full = {};
       inFlights.clear();
@@ -408,6 +417,9 @@ export function createEngineProbeStore(): EngineProbeStore {
 
     invalidateTier(tier: EngineProbeTier): void {
       storeRevision += 1;
+      if (tier === 'full') {
+        for (const id of ENGINE_IDS) engineGenerations[id] += 1;
+      }
       cells[tier] = {};
       removeInFlightsMatching((entry) => entry.tier === tier);
       for (const id of ENGINE_IDS) gate.invalidate(cellKey(tier, id));
@@ -415,6 +427,7 @@ export function createEngineProbeStore(): EngineProbeStore {
 
     invalidateEngine(engine: EngineId): void {
       storeRevision += 1;
+      engineGenerations[engine] += 1;
       delete cells.fast[engine];
       delete cells.full[engine];
       removeInFlightsMatching((entry) => entry.engines.has(engine));
@@ -425,6 +438,7 @@ export function createEngineProbeStore(): EngineProbeStore {
     resetForTest(): void {
       storeGeneration = 0;
       storeRevision = 0;
+      for (const id of ENGINE_IDS) engineGenerations[id] = 0;
       cells.fast = {};
       cells.full = {};
       inFlights.clear();

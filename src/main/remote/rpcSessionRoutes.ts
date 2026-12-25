@@ -17,7 +17,7 @@ import { sanitizePublicEndpointUrl } from '@shared/modelCatalog';
 import type { EngineInfo, SessionSummary } from '@shared/remote';
 import { serializeSelections } from '@shared/selectionChips';
 import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
-import { type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
+import { type EngineId, type SessionMeta, type SubagentApplyStatus, coerceEngineId } from '@shared/types';
 import { AppCodedError } from '../app/appResult';
 import type { ApplicationServices } from '../composition/application';
 import * as engineCatalogFacade from '../engine/engineCatalogFacade';
@@ -272,6 +272,13 @@ function safeEngineConfigsGeneration(): number {
     : 0;
 }
 
+function safeEngineConfigGeneration(engine: EngineId): number {
+  return Object.keys(engineCatalogFacade).includes('engineConfigGeneration') &&
+    typeof engineCatalogFacade.engineConfigGeneration === 'function'
+    ? engineCatalogFacade.engineConfigGeneration(engine)
+    : safeEngineConfigsGeneration();
+}
+
 function safeKimiCatalogRevision(deps: RpcDeps): number | undefined {
   return typeof deps.sessions.kimiCatalogRevision === 'function'
     ? deps.sessions.kimiCatalogRevision()
@@ -313,7 +320,7 @@ export async function remoteHydrateEngineCatalog(
     const targetScope = agySlotScope ?? providerBucketScope;
     const hydrateKey = `${meta.engine}:${targetScope ?? 'default'}`;
     const hydrateGen = nextHydrateGeneration(deps.service, hydrateKey);
-    const configGenAtStart = safeEngineConfigsGeneration();
+    const configGenAtStart = safeEngineConfigGeneration(meta.engine);
 
     let snap: import('@shared/types').EngineConfigsSnapshot | undefined;
     let configRevAfterSnap = safeEngineConfigsRevision();
@@ -332,7 +339,7 @@ export async function remoteHydrateEngineCatalog(
     }
     if (
       currentHydrateGeneration(deps.service, hydrateKey) !== hydrateGen ||
-      safeEngineConfigsGeneration() !== configGenAtStart
+      safeEngineConfigGeneration(meta.engine) !== configGenAtStart
     ) {
       return { snapMs, hydratorMs };
     }
@@ -550,7 +557,7 @@ export async function remoteHydrateEngineCatalog(
     if (currentHydrateGeneration(deps.service, hydrateKey) !== hydrateGen) {
       return { snapMs, hydratorMs };
     }
-    if (safeEngineConfigsGeneration() !== configGenAtStart) {
+    if (safeEngineConfigGeneration(meta.engine) !== configGenAtStart) {
       return { snapMs, hydratorMs };
     }
     if (kimiRevisionStale || (kimiRevision !== undefined && safeKimiCatalogRevision(deps) !== kimiRevision)) {

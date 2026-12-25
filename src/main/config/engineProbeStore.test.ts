@@ -272,4 +272,38 @@ describe('engineProbeStore', () => {
     expect(store.getFullSnapshot('full')).toBeUndefined();
     expect(store.getFullSnapshot('full', { configKey: keyA })).toBeUndefined();
   });
+
+  it('engineGeneration increments per-engine on scoped invalidation and globally on full/all invalidation', () => {
+    const store = createEngineProbeStore();
+    expect(store.engineGeneration('codex')).toBe(0);
+    expect(store.engineGeneration('dsh')).toBe(0);
+
+    // Normal commits do not bump engineGeneration
+    const key = engineConfigProbeKey('full', {});
+    store.commitSnapshot('full', { configKey: key, snap: makeHealthySnap('v1'), now: () => 10 });
+    expect(store.engineGeneration('codex')).toBe(0);
+    expect(store.engineGeneration('dsh')).toBe(0);
+
+    // Scoped invalidation bumps only the target engine
+    store.invalidateEngine('codex');
+    expect(store.engineGeneration('codex')).toBe(1);
+    expect(store.engineGeneration('dsh')).toBe(0);
+
+    // fast-tier invalidation does not bump full-tier engineGeneration; full-tier & global do
+    store.invalidateTier('fast');
+    expect(store.engineGeneration('codex')).toBe(1);
+    expect(store.engineGeneration('dsh')).toBe(0);
+
+    store.invalidateTier('full');
+    expect(store.engineGeneration('codex')).toBe(2);
+    expect(store.engineGeneration('dsh')).toBe(1);
+
+    store.invalidate();
+    expect(store.engineGeneration('codex')).toBe(3);
+    expect(store.engineGeneration('dsh')).toBe(2);
+
+    store.resetForTest();
+    expect(store.engineGeneration('codex')).toBe(0);
+    expect(store.engineGeneration('dsh')).toBe(0);
+  });
 });

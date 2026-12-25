@@ -11,74 +11,18 @@ import {
   perfLoggingEnabled,
 } from '@shared/perfBudgets';
 import { PerfWindow, perfNow } from '@shared/perfWindow';
-import { cutText } from '@shared/text';
 import { log } from '../log/logger';
+import { getKnownManagedChildPids } from '../platform/processOwnership';
+import {
+  getLatestDiagnosisSummary,
+  hasMainActivity,
+  resetMainActivity,
+  STALL_ATTRIBUTION_LAG_MS,
+  takeActivitySummary,
+} from './mainActivity';
 import { managedRuntimeStats, registerManagedInterval, type ManagedIntervalHandle } from './managedRuntime';
-import { PROCESS_MEMORY_WARN_MB } from './memoryPressureRelief';
 
-export const STALL_ATTRIBUTION_LAG_MS = 500;
-const MAX_ACTIVITY_KEYS = 32;
-const MAX_ACTIVITY_TOP = 5;
-const MAX_ACTIVITY_LABEL_LEN = 64;
-
-export interface MainActivitySummary {
-  total: number;
-  other?: number;
-  last: string;
-  lastAt: number;
-  top: Array<{ kind: string; count: number }>;
-}
-
-const activityCounts = new Map<string, number>();
-let activityOtherCount = 0;
-let activityTotalCount = 0;
-let lastActivityKind = '';
-let lastActivityAt = 0;
-
-/**
- * 极轻量、有界的卡顿归因计数器（热路径命中既有键时零分配；键数封顶 32，溢出并入 other）。
- * 典型标签：`ipc:<channel>`、`cdp:Network`、`cdp:Console`、`git`。
- */
-export function noteMainActivity(kind: string, ts = Date.now()): void {
-  if (!perfLoggingEnabled() || !kind) return;
-  const key = kind.length > MAX_ACTIVITY_LABEL_LEN ? cutText(kind, MAX_ACTIVITY_LABEL_LEN) : kind;
-  lastActivityKind = key;
-  lastActivityAt = ts;
-  activityTotalCount += 1;
-  const existing = activityCounts.get(key);
-  if (existing !== undefined) {
-    activityCounts.set(key, existing + 1);
-  } else if (activityCounts.size < MAX_ACTIVITY_KEYS) {
-    activityCounts.set(key, 1);
-  } else {
-    activityOtherCount += 1;
-  }
-}
-
-export function resetMainActivity(): void {
-  activityCounts.clear();
-  activityOtherCount = 0;
-  activityTotalCount = 0;
-  lastActivityKind = '';
-  lastActivityAt = 0;
-}
-
-function takeActivitySummary(): MainActivitySummary | undefined {
-  if (activityTotalCount === 0) return undefined;
-  const top = [...activityCounts.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, MAX_ACTIVITY_TOP)
-    .map(([kind, count]) => ({ kind, count }));
-  const summary: MainActivitySummary = {
-    total: activityTotalCount,
-    ...(activityOtherCount > 0 ? { other: activityOtherCount } : {}),
-    last: lastActivityKind,
-    lastAt: lastActivityAt,
-    top,
-  };
-  resetMainActivity();
-  return summary;
-}
+export { STALL_ATTRIBUTION_LAG_MS, noteMainActivity, resetMainActivity, type MainActivitySummary } from './mainActivity';
 
 export interface AppProcessMetric {
   pid: number;
@@ -112,6 +56,7 @@ export type PerfPressure = {
 
 interface MainPerfMonitorDeps {
   now?: () => number;
+  wallNow?: () => number;
   sample?: () => MainPerfSample;
   eventLoop?: () => EventLoopReading;
   logger?: Pick<typeof log, 'info' | 'warn'>;
@@ -143,6 +88,7 @@ export function collectMainPerfSample(metrics: AppProcessMetric[] = app.getAppMe
 
 export class MainPerfMonitor {
   private readonly now: () => number;
+  private readonly wallNow: () => number;
   private readonly sample: () => MainPerfSample;
   private readonly readEventLoop: () => EventLoopReading;
   private readonly logger: Pick<typeof log, 'info' | 'warn'>;
@@ -163,6 +109,7 @@ export class MainPerfMonitor {
 
   constructor(deps: MainPerfMonitorDeps = {}) {
     this.now = deps.now ?? perfNow;
+    this.wallNow = deps.wallNow ?? Date.now;
     this.sample = deps.sample ?? (() => collectMainPerfSample());
     this.logger = deps.logger ?? log;
     this.onPressure = deps.onPressure;
@@ -241,7 +188,7 @@ export class MainPerfMonitor {
         });
       }
     }
-    if (activityTotalCount > 0) resetMainActivity();
+    if (hasMainActivity()) resetMainActivity();
 
     const heapBudget = PERF_BUDGETS['main.heapUsed'];
     const firstHeap = this.heapHistory[0];
@@ -258,10 +205,9 @@ export class MainPerfMonitor {
         this.logger.warn('perf.main', 'memory pressure', { ...sample, growthMb: round(growthMb), growthWindowMs: PERF_MAIN_SAMPLE_MS * (heapBudget.growthSamples - 1) });
       }
     }
-    if (
-      sample.processCount >= PERF_BUDGETS['main.processCount'].warnCount ||
-      sample.processMemoryMb >= PROCESS_MEMORY_WARN_MB
-    ) {
+    // 仅按 Electron 进程数越线触发 process bloat：正常内置浏览器 11–13 个 Tab 工作集即可占 2.3–4.8GB，
+    // 按 processMemoryMb >= 2048MB 触发在 Windows 1.3.3 实测产生 495 次误报。
+    if (sample.processCount >= PERF_BUDGETS['main.processCount'].warnCount) {
       this.onPressure?.({ kind: 'process bloat', sample });
       if (now - this.lastProcessWarnAt >= PERF_THROTTLE_MS.mainPressure) {
         this.lastProcessWarnAt = now;
@@ -272,6 +218,7 @@ export class MainPerfMonitor {
     if (now - this.lastWindowAt >= PERF_WINDOW_MS) {
       const lag = this.lagP95.flush(now);
       const max = this.lagMax.flush(now);
+      const lastDiag = getLatestDiagnosisSummary(this.wallNow());
       this.logger.info('perf.main', 'window', {
         elapsedMs: now - this.lastWindowAt,
         eventLoop: {
@@ -282,6 +229,10 @@ export class MainPerfMonitor {
           ...(eventLoop.eluUnavailable ? { eluUnavailable: true } : {}),
         },
         ...sample,
+        managedChildCount: getKnownManagedChildPids().length,
+        ...(lastDiag
+          ? { lastDiagChild: { count: lastDiag.childCount, memMb: lastDiag.childMemMb, at: lastDiag.at } }
+          : {}),
         managed: managedRuntimeStats(),
       });
       this.lastWindowAt = now;

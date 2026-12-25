@@ -217,13 +217,13 @@ export class ChangeTracker {
   /** isGitInvisible 的按目录缓存（目录 → 该级是否存在 .git 条目；实例级，不持久化）。 */
   private readonly gitInvisibleCache = new Map<string, boolean>();
   /** diffStat 结果缓存（5s TTL）与在飞去重，见 diffStatShared()。 */
-  private readonly diffStatCache = new Map<string, { at: number; value: Map<string, DiffEntry> }>();
-  private readonly diffStatInflight = new Map<string, Promise<Map<string, DiffEntry>>>();
+  private readonly diffStatCache = new Map<string, { at: number; epoch: number; value: Map<string, DiffEntry> }>();
+  private readonly diffStatInflight = new Map<string, { epoch: number; promise: Promise<Map<string, DiffEntry>> }>();
   /** diffStatDetailed 的同款缓存：list() 在有回合 stats 时走 detailed 分支，
    *  而该分支是 scoped `add -A` + raw + numstat 三次 git spawn —— 桌面端与手机端
    *  轮询各自撞进来会重复付整份代价。键/失效口径与 diffStatShared 完全一致。 */
-  private readonly diffStatDetailedCache = new Map<string, { at: number; value: Map<string, DetailedDiffEntry> }>();
-  private readonly diffStatDetailedInflight = new Map<string, Promise<Map<string, DetailedDiffEntry>>>();
+  private readonly diffStatDetailedCache = new Map<string, { at: number; epoch: number; value: Map<string, DetailedDiffEntry> }>();
+  private readonly diffStatDetailedInflight = new Map<string, { epoch: number; promise: Promise<Map<string, DetailedDiffEntry>> }>();
   /** diff 缓存代次：clearDiffCaches 递增以隔离写盘前在飞 promise，防止旧结果回写污染 5s 缓存。 */
   private diffCacheEpoch = 0;
   /** sessionId → 已完成台账路径规范化的根（ensureCanonicalPaths 的幂等标记）。 */
@@ -461,6 +461,7 @@ export class ChangeTracker {
                 else delete s.baselineGitHead;
                 dirty = true;
               }
+              this.clearDiffCaches();
             }
           }
         }
@@ -572,13 +573,37 @@ export class ChangeTracker {
       candidates,
       stats,
     );
-    if (matched.length > 0) this.notifyChangesVisible(sessionId);
+    if (matched.length > 0) {
+      this.diffCacheEpoch += 1;
+      this.notifyChangesVisible(sessionId);
+    }
     return matched;
   }
 
   /** 工具终态（与 toolKind/toolName/title/command **无关**）：只收证据、不建证据。 */
   noteToolTerminal(sessionId: string, toolCallId: string | undefined, status: ToolCallStatus): void {
-    recordToolTerminal(this.attributionHost(), sessionId, toolCallId, status);
+    let mutated = false;
+    const host = this.attributionHost();
+    recordToolTerminal(
+      {
+        ...host,
+        markLedgerDirty: () => {
+          mutated = true;
+          host.markLedgerDirty();
+        },
+        persist: (id) => {
+          mutated = true;
+          host.persist(id);
+        },
+      },
+      sessionId,
+      toolCallId,
+      status,
+    );
+    if (mutated) {
+      this.clearDiffCaches();
+      this.notifyChangesVisible(sessionId);
+    }
   }
 
   private canonicalAbs(root: string, rawPath: string): string {
@@ -596,6 +621,7 @@ export class ChangeTracker {
     opts?: { toolCallId?: string; status?: ToolCallStatus; receipt?: EditReceipt; created?: boolean },
   ): void {
     recordEdit(this.attributionHost(), sessionId, rawPath, root, opts);
+    this.clearDiffCaches();
     this.notifyChangesVisible(sessionId);
   }
 
@@ -637,6 +663,7 @@ export class ChangeTracker {
     const root = this.sessionRoots.get(sessionId);
     if (route.settled && root && applySettledOpaqueWrite(this.state(sessionId), root, route.settled, toolCallId)) {
       this.markLedgerDirty();
+      this.diffCacheEpoch += 1;
       this.persist(sessionId);
     }
   }
@@ -690,7 +717,11 @@ export class ChangeTracker {
    *  丢了进行中回合）才退回基线扫描兜底，且其他会话已认领的不抢 —— 共享 cwd
    *  下绝不能把别会话的文件挂进本对话（旧版无差别全盘挂账的 bug）。 */
   async scanTurnEnd(sessionId: string, root: string): Promise<void> {
-    await runTurnEndScan(this.scanHost(), sessionId, root);
+    try {
+      await runTurnEndScan(this.scanHost(), sessionId, root);
+    } finally {
+      this.clearDiffCaches();
+    }
     this.notifyChangesVisible(sessionId);
   }
 
@@ -704,8 +735,13 @@ export class ChangeTracker {
     return sharedDiffStat(this.listHost(), root, hash, paths, ctx);
   }
 
+  /** 只读暴露当前 diff 缓存代次，供协调层在飞单飞闸判定跨写失效（契约 116）。 */
+  getDiffCacheEpoch(): number {
+    return this.diffCacheEpoch;
+  }
+
   /** 变更已落盘：两种 diff 缓存与在飞表代次立刻失效（不吃 TTL 陈旧值，也防写前在飞回写污染）。 */
-  private clearDiffCaches(): void {
+  clearDiffCaches(): void {
     this.diffCacheEpoch += 1;
     this.diffStatCache.clear();
     this.diffStatInflight.clear();
@@ -778,7 +814,16 @@ export class ChangeTracker {
 
   /** 挂接派生会话台账引用；同区子会话销毁前用 {@link absorb} 吸纳。 */
   link(hostId: string, srcId: string, srcRoot: string): void {
-    linkInTracker(hostId, srcId, srcRoot, this.ledgerHostOps());
+    let changed = false;
+    const ops = this.ledgerHostOps();
+    linkInTracker(hostId, srcId, srcRoot, {
+      ...ops,
+      save: (id) => {
+        changed = true;
+        ops.save(id);
+      },
+    });
+    if (changed) this.diffCacheEpoch += 1;
     this.notifyChangesVisible(hostId);
     this.notifyChangesVisible(srcId);
   }
@@ -792,7 +837,15 @@ export class ChangeTracker {
         (this.ensureLoaded(srcId),
         this.corruptLedgers.has(srcId) || this.sessions.get(srcId)?.priorRootChangeRecorded),
     );
-    absorbInTracker(hostId, srcId, root, this.ledgerHostOps());
+    let mutated = false;
+    const ops = this.ledgerHostOps();
+    absorbInTracker(hostId, srcId, root, {
+      ...ops,
+      save: (id) => {
+        mutated = true;
+        ops.save(id);
+      },
+    });
     if (srcDirtyOpen || srcPriorRoot) {
       this.ensureLoaded(hostId);
       const hostState = this.state(hostId);
@@ -805,7 +858,14 @@ export class ChangeTracker {
         hostState.priorRootChangeRecorded = true;
         dirty = true;
       }
-      if (dirty) this.persist(hostId);
+      if (dirty) {
+        mutated = true;
+        this.persist(hostId);
+      }
+    }
+    if (mutated) {
+      this.markLedgerDirty();
+      this.diffCacheEpoch += 1;
     }
     this.notifyChangesVisible(hostId);
   }
@@ -1196,6 +1256,7 @@ export class ChangeTracker {
     this.sessionRoots.delete(sessionId);
     this.canonicalRoots.delete(sessionId);
     this.markLedgerDirty();
+    this.clearDiffCaches();
     try {
       rmSync(this.file(sessionId), { force: true });
     } catch {
@@ -1383,6 +1444,7 @@ export class ChangeTracker {
           }
           this.removeClosedInFlight(sessionId, rebindInFlight);
         }
+        this.clearDiffCaches();
       }
     };
 
@@ -1797,6 +1859,7 @@ export class ChangeTracker {
   /** 使跨会话路径索引缓存失效（供会话归档/取消归档状态切换后立即刷新仲裁视口）。 */
   invalidatePathIndex(): void {
     this.markLedgerDirty();
+    this.diffCacheEpoch += 1;
   }
 
   /** 台账结构已变（touched/accepted/turns 增删改）→ 索引下次取用时整表重建。

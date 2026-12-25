@@ -54,6 +54,7 @@ import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLed
 import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import { assertSessionFileRollbackAllowed } from './sessionAccessGuard';
+import { createChangesListFlightGate } from './changesListFlightGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
@@ -106,6 +107,7 @@ export interface LifecycleOpsHost {
         | 'touchedPathsFor'
         | 'lifecycleGeneration'
         | 'invalidatePathIndex'
+        | 'getDiffCacheEpoch'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -238,7 +240,7 @@ export interface LifecycleOpsHost {
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
 export class SessionLifecycleOpsCoordinator {
-  private readonly changesListFlights = new Map<string, Promise<SessionChangeEntry[]>>();
+  private readonly changesListGate = createChangesListFlightGate(() => this.host.changes.getDiffCacheEpoch?.());
   /** 空闲会话首次历史补账单飞表：防并发 changesList 重入同一会话恢复。 */
   private readonly recoveringChangeSessions = new Map<string, Promise<boolean>>();
   /** 在途期间新到来的补账请求（旧任务退场后串行补跑一轮，杜绝旧代挂起时丢弃新代恢复）。 */
@@ -661,6 +663,7 @@ export class SessionLifecycleOpsCoordinator {
         this.changeRecoveryAbortState.delete(sessionId);
         this.host.recoveredChangeSessions.add(sessionId);
         if (summary.added > 0) {
+          this.changesListGate.invalidateSession(sessionId);
           this.host.changeRollup?.onChangesVisible?.(sessionId);
           return true;
         }
@@ -719,6 +722,7 @@ export class SessionLifecycleOpsCoordinator {
     }
     // 非 parentId 挂接或未开上卷的子会话补账新增时，兜底通知宿主刷新视图。
     if (anyChildAdded) {
+      this.changesListGate.invalidateSession(hostSessionId);
       this.host.changeRollup?.onChangesVisible?.(hostSessionId);
     }
   }
@@ -727,15 +731,7 @@ export class SessionLifecycleOpsCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
-    const existing = this.changesListFlights.get(flightKey);
-    if (existing) return existing;
-    const flight = this.computeChangesList(s);
-    this.changesListFlights.set(flightKey, flight);
-    try {
-      return await flight;
-    } finally {
-      if (this.changesListFlights.get(flightKey) === flight) this.changesListFlights.delete(flightKey);
-    }
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s));
   }
 
   private async computeChangesList(s: LiveSession): Promise<SessionChangeEntry[]> {
@@ -887,11 +883,12 @@ export class SessionLifecycleOpsCoordinator {
 
   async changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.host.sessions.get(sessionId);
-    if (s) assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
-    if (s?.meta.archived) {
+    if (!s) return { reverted: [], conflicts: [] };
+    assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    if (s.meta.archived) {
       throw new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes'));
     }
-    if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
+    if (path && !this.changePathInsideSession(s.meta, path)) {
       return { reverted: [], conflicts: [] };
     }
     this.bumpChangeRecoveryEpoch(sessionId);
@@ -912,7 +909,11 @@ export class SessionLifecycleOpsCoordinator {
     } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
       excludePaths = new Set([...gate.committed, ...gate.ignored]);
     }
-    return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
+    try {
+      return await this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
+    } finally {
+      this.changesListGate.invalidateSession(sessionId);
+    }
   }
 
   async changesAccept(sessionId: string, path?: string): Promise<void> {
@@ -941,7 +942,11 @@ export class SessionLifecycleOpsCoordinator {
     } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
       excludePaths = new Set([...gate.committed, ...gate.ignored]);
     }
-    await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
+    try {
+      await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
+    } finally {
+      this.changesListGate.invalidateSession(sessionId);
+    }
   }
 
   changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
@@ -950,12 +955,17 @@ export class SessionLifecycleOpsCoordinator {
 
   async changesUndoRevert(sessionId: string): Promise<string[]> {
     const s = this.host.sessions.get(sessionId);
-    if (s) assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
-    if (s?.meta.archived) {
+    if (!s) return [];
+    assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    if (s.meta.archived) {
       throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
     }
-    if (s) this.bumpChangeRecoveryEpoch(sessionId);
-    return s ? this.host.changes.undoLastRevert(sessionId, s.meta.cwd) : Promise.resolve([]);
+    this.bumpChangeRecoveryEpoch(sessionId);
+    try {
+      return await this.host.changes.undoLastRevert(sessionId, s.meta.cwd);
+    } finally {
+      this.changesListGate.invalidateSession(sessionId);
+    }
   }
 
   linkChanges(hostSessionId: string, builderSessionId: string): void {
@@ -975,7 +985,12 @@ export class SessionLifecycleOpsCoordinator {
       });
       return;
     }
-    this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+    try {
+      this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      this.changesListGate.invalidateSession(builderSessionId);
+    }
   }
 
   sessionTouchedSummary(
@@ -986,15 +1001,20 @@ export class SessionLifecycleOpsCoordinator {
     return this.host.changes.touchedSummary?.(sessionIds, cwd, refusedReason);
   }
 
-  revertBuilderSessions(
+  async revertBuilderSessions(
     hostSessionId: string | undefined,
     sessionIds: readonly string[],
     root: string,
   ): Promise<RaceBuilderRevertResult> {
     if (!this.host.changes.revertSessionsToBaseline) {
-      return Promise.resolve({ reverted: false, reason: 'unavailable' });
+      return { reverted: false, reason: 'unavailable' };
     }
-    return this.host.changes.revertSessionsToBaseline(sessionIds, root, hostSessionId);
+    try {
+      return await this.host.changes.revertSessionsToBaseline(sessionIds, root, hostSessionId);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      sessionIds.forEach((id) => this.changesListGate.invalidateSession(id));
+    }
   }
 
   async absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> {
@@ -1020,7 +1040,12 @@ export class SessionLifecycleOpsCoordinator {
       });
       return;
     }
-    this.host.changes.absorb(hostSessionId, sourceSessionId, source.meta.cwd);
+    try {
+      this.host.changes.absorb(hostSessionId, sourceSessionId, source.meta.cwd);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      this.changesListGate.invalidateSession(sourceSessionId);
+    }
   }
 
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
@@ -1188,6 +1213,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(target.sessionLinks?.length ? { sessionLinks: target.sessionLinks } : {}),
       };
     } finally {
+      this.changesListGate.invalidateSession(sessionId);
       this.host.undoingSessions.delete(sessionId);
       if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
       const latest = this.host.sessions.get(sessionId);
@@ -1480,6 +1506,7 @@ export class SessionLifecycleOpsCoordinator {
     if (!handovering) this.host.abortPendingDispatches(sessionId);
     this.host.clearSubagentTranscriptCache(sessionId);
     this.bumpChangeRecoveryEpoch(sessionId);
+    this.changesListGate.invalidateSession(sessionId);
     this.host.recoveredChangeSessions.delete(sessionId);
     const hadAdapter = !!s.adapter;
     const adapter = s.adapter;
