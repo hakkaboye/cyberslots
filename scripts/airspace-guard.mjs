@@ -13,9 +13,11 @@
  *     即违规（元素显式声明 `data-airspace-safe="<理由>"` 可豁免）。
  *   Rule B `portal-document-body`：`createPortal(..., document.body)` 即违规
  *     （第一个参数子树内含 `data-airspace-safe="<理由>"` 可豁免）。
+ *   Rule C `docked-webview-ipc`（契约 877）：全渲染层仅允许 `dockedWebViewController.ts`
+ *     单一写者引用 `webSetBounds` / `webFreezeFrame`（覆盖点访问、`?.`、下标访问、解构与直调）。
  *
- * 扫描面：`src/renderer/src/**\/*.tsx`，排除 `*.test.tsx` / `*.spec.tsx` 与
- * `popup/**`（独立 BrowserWindow 文档，没有聊天 dock，未来浮层也不该被塞进
+ * 扫描面：`src/renderer/src/**\/*.{ts,tsx}`，排除 `*.test.{ts,tsx}` / `*.spec.{ts,tsx}`、
+ * `*.d.ts` 与 `popup/**`（独立 BrowserWindow 文档，没有聊天 dock，未来浮层也不该被塞进
  * 会话列原语）。`App.tsx` 在扫描面内（启动蒙层用 safe 标注，不是 allowlist）。
  *
  * 豁免只有两处：
@@ -57,6 +59,8 @@ const DEFAULT_BASELINE = join(PKG_ROOT, 'scripts', 'airspace-baseline.json');
 const SAFE_ATTR = 'data-airspace-safe';
 const RULE_A = 'A';
 const RULE_B = 'B';
+const RULE_C = 'C';
+const SINGLE_WRITER_IPC = new Set(['webSetBounds', 'webFreezeFrame']);
 
 // ------------------------------------------------------------------ utilities
 
@@ -102,23 +106,48 @@ function walk(dir, acc) {
       continue;
     }
     if (st.isDirectory()) walk(full, acc);
-    else if (name.endsWith('.tsx')) acc.push(full);
+    else if ((name.endsWith('.tsx') || name.endsWith('.ts')) && !name.endsWith('.d.ts')) acc.push(full);
   }
   return acc;
 }
 
 // ------------------------------------------------------------ AST extraction
 
+function unwrapExpression(node) {
+  let cur = node;
+  while (cur) {
+    if (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isTypeAssertionExpression(cur)
+    ) {
+      cur = cur.expression;
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
 function staticString(node) {
   if (!node) return null;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text;
   if (ts.isJsxExpression(node)) return staticString(node.expression);
-  if (ts.isParenthesizedExpression(node)) return staticString(node.expression);
-  if (ts.isTemplateExpression(node)) {
-    let out = node.head.text;
-    for (const span of node.templateSpans) {
-      if (!ts.isNoSubstitutionTemplateLiteral(span.literal)) return null;
-      out += span.literal.text;
+  const inner = unwrapExpression(node);
+  if (!inner) return null;
+  if (ts.isStringLiteral(inner) || ts.isNoSubstitutionTemplateLiteral(inner)) return inner.text;
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticString(inner.left);
+    const right = staticString(inner.right);
+    return left !== null && right !== null ? left + right : null;
+  }
+  if (ts.isTemplateExpression(inner)) {
+    let out = inner.head.text;
+    for (const span of inner.templateSpans) {
+      const part = staticString(span.expression);
+      if (part === null) return null;
+      out += part + span.literal.text;
     }
     return out;
   }
@@ -230,8 +259,8 @@ function snippetOf(node, sf, max = 180) {
 function violation(file, rule, text, node, sf) {
   const normalized = normalizeText(text);
   const signature =
-    rule === RULE_A
-      ? `${file}|${RULE_A}|${normalized}`
+    rule === RULE_A || rule === RULE_C
+      ? `${file}|${rule}|${normalized}`
       : // portal 的第一个参数可能是整棵对话框子树；用「前缀 + 全文哈希」保证
         // 行号漂移下稳定，同时避免两条不同 portal 撞同一签名。
         `${file}|${RULE_B}|${normalized.slice(0, 120)}#${sha256(normalized).slice(0, 10)}`;
@@ -263,13 +292,148 @@ function groupViolations(violations) {
   return map;
 }
 
+/** 收集 Rule C 可静态判定的属性键候选（支持字面量/拼接/模板、三元、逻辑/空值合并与逗号表达式）。 */
+function collectStaticKeys(node, out) {
+  const inner = unwrapExpression(node);
+  if (!inner) return;
+  const direct = staticString(inner);
+  if (direct !== null) {
+    out.push(direct);
+    return;
+  }
+  if (ts.isConditionalExpression(inner)) {
+    collectStaticKeys(inner.whenTrue, out);
+    collectStaticKeys(inner.whenFalse, out);
+    return;
+  }
+  if (ts.isBinaryExpression(inner)) {
+    const op = inner.operatorToken.kind;
+    if (
+      op === ts.SyntaxKind.BarBarToken ||
+      op === ts.SyntaxKind.QuestionQuestionToken ||
+      op === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      collectStaticKeys(inner.left, out);
+      collectStaticKeys(inner.right, out);
+    } else if (op === ts.SyntaxKind.CommaToken) {
+      collectStaticKeys(inner.right, out);
+    }
+  }
+}
+
+function collectSingleWriterKeys(node) {
+  const keys = [];
+  collectStaticKeys(node, keys);
+  return [...new Set(keys.filter((k) => SINGLE_WRITER_IPC.has(k)))];
+}
+
+/** 判定 BindingElement 是否位于纯类型签名或无函数体的环境/重载声明形参中（运行时不会解构取值）。 */
+function isTypeOnlyBindingContext(node) {
+  let cur = node.parent;
+  while (cur) {
+    if (ts.isParameter(cur)) {
+      const owner = cur.parent;
+      if (!owner) return false;
+      if (
+        ts.isFunctionTypeNode(owner) ||
+        ts.isConstructorTypeNode(owner) ||
+        ts.isMethodSignature(owner) ||
+        ts.isCallSignatureDeclaration(owner) ||
+        ts.isConstructSignatureDeclaration(owner)
+      ) {
+        return true;
+      }
+      if (
+        (ts.isFunctionDeclaration(owner) ||
+          ts.isMethodDeclaration(owner) ||
+          ts.isConstructorDeclaration(owner) ||
+          ts.isGetAccessorDeclaration(owner) ||
+          ts.isSetAccessorDeclaration(owner)) &&
+        !owner.body
+      ) {
+        return true;
+      }
+      return false;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/** 提取对象解构 BindingElement 绑定的单写者 IPC 属性名（排除数组解构、rest 绑定及纯类型签名形参）。 */
+function bindingSingleWriterKeys(node) {
+  if (!ts.isObjectBindingPattern(node.parent) || node.dotDotDotToken) return [];
+  if (isTypeOnlyBindingContext(node)) return [];
+  if (node.propertyName) {
+    if (ts.isIdentifier(node.propertyName)) {
+      return SINGLE_WRITER_IPC.has(node.propertyName.text) ? [node.propertyName.text] : [];
+    }
+    if (ts.isComputedPropertyName(node.propertyName)) {
+      return collectSingleWriterKeys(node.propertyName.expression);
+    }
+    return collectSingleWriterKeys(node.propertyName);
+  }
+  return ts.isIdentifier(node.name) && SINGLE_WRITER_IPC.has(node.name.text) ? [node.name.text] : [];
+}
+
+/** 递归检查解构赋值左值（如 `({ webSetBounds: f } = ...)` / `for ({ webSetBounds } of ...)`）中的属性键，按节点去重防嵌套默认值重复上报。 */
+function collectDestructureTargetViolations(target, fileName, sf, violations, seen) {
+  const inner = unwrapExpression(target);
+  if (!inner) return;
+  if (ts.isObjectLiteralExpression(inner)) {
+    for (const prop of inner.properties) {
+      if (ts.isShorthandPropertyAssignment(prop)) {
+        if (SINGLE_WRITER_IPC.has(prop.name.text) && !seen.has(prop)) {
+          seen.add(prop);
+          violations.push(violation(fileName, RULE_C, prop.name.text, prop, sf));
+        }
+      } else if (ts.isPropertyAssignment(prop)) {
+        let keys = [];
+        if (ts.isIdentifier(prop.name)) {
+          keys = SINGLE_WRITER_IPC.has(prop.name.text) ? [prop.name.text] : [];
+        } else if (ts.isComputedPropertyName(prop.name)) {
+          keys = collectSingleWriterKeys(prop.name.expression);
+        } else {
+          keys = collectSingleWriterKeys(prop.name);
+        }
+        if (keys.length > 0 && !seen.has(prop)) {
+          seen.add(prop);
+          for (const key of keys) {
+            violations.push(violation(fileName, RULE_C, key, prop, sf));
+          }
+        }
+        collectDestructureTargetViolations(prop.initializer, fileName, sf, violations, seen);
+      } else if (ts.isSpreadAssignment(prop)) {
+        collectDestructureTargetViolations(prop.expression, fileName, sf, violations, seen);
+      }
+    }
+  } else if (ts.isArrayLiteralExpression(inner)) {
+    for (const el of inner.elements) {
+      if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+        collectDestructureTargetViolations(el.left, fileName, sf, violations, seen);
+      } else if (ts.isSpreadElement(el)) {
+        collectDestructureTargetViolations(el.expression, fileName, sf, violations, seen);
+      } else {
+        collectDestructureTargetViolations(el, fileName, sf, violations, seen);
+      }
+    }
+  } else if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    collectDestructureTargetViolations(inner.left, fileName, sf, violations, seen);
+  }
+}
+
 /**
  * 扫一段源码，返回全部违规（不做 allowlist / baseline 过滤）。
  * 导出给 `--selftest` 与 vitest 单测共用。
  */
-export function scanSource(text, fileName = 'fixture.tsx', scriptKind = ts.ScriptKind.TSX) {
+export function scanSource(
+  text,
+  fileName = 'fixture.tsx',
+  scriptKind = fileName.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
+) {
   const sf = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true, scriptKind);
   const violations = [];
+  const seenDestructureNodes = new Set();
   const visit = (node) => {
     // Rule A：固定全屏 JSX。
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
@@ -282,16 +446,67 @@ export function scanSource(text, fileName = 'fixture.tsx', scriptKind = ts.Scrip
     }
     // Rule B：portal 到 document.body。
     if (ts.isCallExpression(node)) {
-      const callee = node.expression;
+      const callee = unwrapExpression(node.expression);
       const isCreatePortal =
-        (ts.isIdentifier(callee) && callee.text === 'createPortal') ||
-        (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name) && callee.name.text === 'createPortal');
+        (callee && ts.isIdentifier(callee) && callee.text === 'createPortal') ||
+        (callee && ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.name) && callee.name.text === 'createPortal');
       if (isCreatePortal && node.arguments.length >= 2) {
         const targetText = normalizeText(node.arguments[1].getText(sf));
         if (targetText.includes('document.body') && !subtreeHasSafeAttr(node.arguments[0])) {
           violations.push(violation(fileName, RULE_B, node.arguments[0].getText(sf), node, sf));
         }
       }
+      // Rule C：直接调用同名标识符（含括号/类型断言脱壳）或 Reflect.get(_, key)。
+      if (callee && ts.isIdentifier(callee) && SINGLE_WRITER_IPC.has(callee.text)) {
+        violations.push(violation(fileName, RULE_C, callee.text, node, sf));
+      } else if (
+        callee &&
+        ts.isPropertyAccessExpression(callee) &&
+        ts.isIdentifier(callee.name) &&
+        callee.name.text === 'get' &&
+        node.arguments.length >= 2
+      ) {
+        const recv = unwrapExpression(callee.expression);
+        if (recv && ts.isIdentifier(recv) && recv.text === 'Reflect') {
+          for (const key of collectSingleWriterKeys(node.arguments[1])) {
+            violations.push(violation(fileName, RULE_C, key, node, sf));
+          }
+        }
+      }
+    }
+    // Rule C：停靠 WebContentsView 单一 IPC 写者（契约 877）——禁止点访问 / ?. / 下标访问 / 解构 / 值导入。
+    if (ts.isPropertyAccessExpression(node) && SINGLE_WRITER_IPC.has(node.name.text)) {
+      violations.push(violation(fileName, RULE_C, node.name.text, node, sf));
+    } else if (ts.isElementAccessExpression(node)) {
+      for (const key of collectSingleWriterKeys(node.argumentExpression)) {
+        violations.push(violation(fileName, RULE_C, key, node, sf));
+      }
+    } else if (ts.isBindingElement(node)) {
+      for (const prop of bindingSingleWriterKeys(node)) {
+        violations.push(violation(fileName, RULE_C, prop, node, sf));
+      }
+    } else if (ts.isImportSpecifier(node)) {
+      const decl = node.parent?.parent?.parent;
+      const isTypeOnly = node.isTypeOnly || Boolean(decl && ts.isImportDeclaration(decl) && decl.importClause?.isTypeOnly);
+      if (!isTypeOnly) {
+        const imported = node.propertyName ? node.propertyName.text : node.name.text;
+        if (SINGLE_WRITER_IPC.has(imported)) {
+          violations.push(violation(fileName, RULE_C, imported, node, sf));
+        }
+      }
+    } else if (ts.isExportSpecifier(node)) {
+      const decl = node.parent?.parent;
+      const isTypeOnly = node.isTypeOnly || Boolean(decl && ts.isExportDeclaration(decl) && decl.isTypeOnly);
+      if (!isTypeOnly) {
+        const exported = node.propertyName ? node.propertyName.text : node.name.text;
+        if (SINGLE_WRITER_IPC.has(exported)) {
+          violations.push(violation(fileName, RULE_C, exported, node, sf));
+        }
+      }
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      collectDestructureTargetViolations(node.left, fileName, sf, violations, seenDestructureNodes);
+    } else if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) {
+      collectDestructureTargetViolations(node.initializer, fileName, sf, violations, seenDestructureNodes);
     }
     ts.forEachChild(node, visit);
   };
@@ -316,7 +531,7 @@ export function loadAllowlist(path = DEFAULT_ALLOWLIST) {
     const rules = Array.isArray(entry.rules) ? entry.rules : Array.isArray(entry.expectRules) ? entry.expectRules : [RULE_A, RULE_B];
     return {
       file,
-      rules: [...new Set(rules.filter((r) => r === RULE_A || r === RULE_B))],
+      rules: [...new Set(rules.filter((r) => r === RULE_A || r === RULE_B || r === RULE_C))],
       reason: normalizeText(entry.reason),
     };
   });
@@ -348,16 +563,18 @@ export function loadBaseline(path = DEFAULT_BASELINE) {
 export function scanRoot({ root = DEFAULT_ROOT, base = PKG_ROOT, allowlist = [] } = {}) {
   const allFiles = walk(root, []);
   const scanned = [];
+  const popupFiles = [];
   let skippedTests = 0;
   let skippedPopup = 0;
   for (const file of allFiles) {
     const rel = relFromBase(root, file);
-    if (/\.(test|spec)\.tsx$/.test(rel)) {
+    if (/\.(test|spec)\.(ts|tsx)$/.test(rel)) {
       skippedTests += 1;
       continue;
     }
     if (rel.startsWith('popup/')) {
       skippedPopup += 1;
+      popupFiles.push(file);
       continue;
     }
     scanned.push(file);
@@ -370,7 +587,7 @@ export function scanRoot({ root = DEFAULT_ROOT, base = PKG_ROOT, allowlist = [] 
 
   const violations = [];
   const suppressed = [];
-  for (const file of scanned) {
+  const inspectFile = (file, ruleFilter) => {
     const rel = relFromBase(base, file);
     const rules = allowRules.get(rel);
     let found;
@@ -380,6 +597,7 @@ export function scanRoot({ root = DEFAULT_ROOT, base = PKG_ROOT, allowlist = [] 
       throw new Error(`解析失败 ${rel}: ${err.message}`);
     }
     for (const v of found) {
+      if (ruleFilter && v.rule !== ruleFilter) continue;
       if (rules?.has(v.rule)) {
         allowlistMatches.get(rel)?.add(v.rule);
         suppressed.push(v);
@@ -387,7 +605,10 @@ export function scanRoot({ root = DEFAULT_ROOT, base = PKG_ROOT, allowlist = [] 
         violations.push(v);
       }
     }
-  }
+  };
+  for (const file of scanned) inspectFile(file, null);
+  // popup/** 是独立 BrowserWindow 文档（跳过 Rule A/B），但仍受 Rule C（主窗停靠单写者）静态守卫约束。
+  for (const file of popupFiles) inspectFile(file, RULE_C);
 
   return {
     scanned: scanned.length,
@@ -434,7 +655,7 @@ function parseArgs(argv) {
 function printCoverage(result, baselineCount, newOccurrences, newSignatures, staleCount) {
   const currentSignatures = new Set(result.violations.map((v) => v.signature)).size;
   console.log(
-    `airspace-guard: 扫描 ${result.scanned} 个 tsx（跳过 ${result.skippedTests} 个测试、` +
+    `airspace-guard: 扫描 ${result.scanned} 个 ts/tsx（跳过 ${result.skippedTests} 个测试、` +
       `${result.skippedPopup} 个 popup；allowlist ${result.allowlistedFiles} 个文件）；` +
       `baseline ${baselineCount}；当前 ${result.violations.length} 处 / ${currentSignatures} 个签名；` +
       `新增 ${newOccurrences} 处 / ${newSignatures} 个签名；失效 ${staleCount}。`,
@@ -458,7 +679,7 @@ function cmdCheck(opts) {
   const result = scanRoot({ root: opts.root, base: opts.base, allowlist });
 
   if (result.scanned === 0) {
-    console.error('airspace-guard: 扫描到 0 个 tsx —— 扫描根或排除规则失效（拒绝假绿，契约 205③）');
+    console.error('airspace-guard: 扫描到 0 个 ts/tsx —— 扫描根或排除规则失效（拒绝假绿，契约 205③）');
     process.exit(1);
   }
 
@@ -476,9 +697,15 @@ function cmdCheck(opts) {
   printCoverage(result, baseline.entries.length, fresh.length, freshSignatures.length, stale.length);
 
   if (fresh.length) {
-    console.error(
-      `\nairspace-guard: ${freshSignatures.length} 个新签名 / ${fresh.length} 处（必须改用 OverlaySurface / PopoverSurface / ColumnOverlay，或显式 data-airspace-safe="<理由>"）：`,
-    );
+    const hasAB = fresh.some((v) => v.rule === RULE_A || v.rule === RULE_B);
+    const hasC = fresh.some((v) => v.rule === RULE_C);
+    const guidance = [
+      hasAB ? 'Rule A/B：必须改用 OverlaySurface / PopoverSurface / ColumnOverlay，或显式 data-airspace-safe="<理由>"' : '',
+      hasC ? 'Rule C（契约 877）：停靠 WebContentsView 的 webSetBounds / webFreezeFrame 仅允许 src/renderer/src/web/dockedWebViewController.ts 单一写者调用' : '',
+    ]
+      .filter(Boolean)
+      .join('；');
+    console.error(`\nairspace-guard: ${freshSignatures.length} 个新签名 / ${fresh.length} 处（${guidance}）：`);
     for (const v of fresh) {
       console.error(`  ${v.file}:${v.line}: [${v.rule}] ${v.snippet}`);
     }
@@ -503,7 +730,7 @@ function cmdCheckAllowlist(opts) {
   const allowlist = loadAllowlist(opts.allowlist);
   const result = scanRoot({ root: opts.root, base: opts.base, allowlist });
   if (result.scanned === 0) {
-    console.error('airspace-guard: 扫描到 0 个 tsx —— 拒绝假绿（契约 205③）');
+    console.error('airspace-guard: 扫描到 0 个 ts/tsx —— 拒绝假绿（契约 205③）');
     process.exit(1);
   }
   const cleanRules = cleanAllowlistRules(result, allowlist);
@@ -524,7 +751,7 @@ function cmdUpdateBaseline(opts) {
   const old = loadBaseline(opts.baseline);
   const result = scanRoot({ root: opts.root, base: opts.base, allowlist });
   if (result.scanned === 0) {
-    console.error('airspace-guard: 扫描到 0 个 tsx —— 拒绝写基线（契约 205③）');
+    console.error('airspace-guard: 扫描到 0 个 ts/tsx —— 拒绝写基线（契约 205③）');
     process.exit(1);
   }
 
@@ -619,6 +846,9 @@ const SELFTEST_FIXTURES = {
   'src/renderer/src/popup/Chrome.tsx': `export function C(): JSX.Element { return <div className="fixed inset-0 z-10" />; }\n`,
   'src/renderer/src/components/Bar.test.tsx': `export function B(): JSX.Element { return <div className="fixed inset-0 z-10" />; }\n`,
   'src/renderer/src/components/Plain.tsx': `export function P(): JSX.Element { return <div className="absolute inset-0" />; }\n`,
+  'src/renderer/src/web/AllowedWriter.ts': `export function hide(id: string): void { void (window as any).cyberslots?.webSetBounds(id, null); }\n`,
+  'src/renderer/src/web/CommentOnly.ts': `// webSetBounds & webFreezeFrame mentioned in comment only\nexport const ok = 1;\n`,
+  'src/renderer/src/web/TestOnly.test.ts': `export function testOnly(): void { (window as any).cyberslots.webSetBounds('s1', null); }\n`,
 };
 
 function writeFixture(base, rel, text) {
@@ -648,6 +878,7 @@ function cmdSelftest() {
       allowlistPath,
       JSON.stringify([
         { file: 'src/renderer/src/components/Allowlisted.tsx', rules: ['A'], reason: 'selftest primitive owner' },
+        { file: 'src/renderer/src/web/AllowedWriter.ts', rules: ['C'], reason: 'selftest single IPC writer' },
       ]),
     );
     const allowlist = loadAllowlist(allowlistPath);
@@ -671,8 +902,11 @@ function cmdSelftest() {
     // 7) 测试文件排除。
     assert(!has('src/renderer/src/components/Bar.test.tsx', RULE_A), '*.test.tsx 未被排除');
     assert(scan.skippedTests >= 1, '测试排除计数为 0（排除规则失效）');
-    // 8) 非 fixed 浮层不报。
+    // 8) 非 fixed 浮层与纯注释不报，Rule C allowlist 与 *.test.ts 排除生效。
     assert(!has('src/renderer/src/components/Plain.tsx', RULE_A), 'absolute inset-0 被误报');
+    assert(!has('src/renderer/src/web/AllowedWriter.ts', RULE_C), 'Rule C allowlist 写者被误报');
+    assert(!has('src/renderer/src/web/CommentOnly.ts', RULE_C), '纯注释 webSetBounds 被误报');
+    assert(!has('src/renderer/src/web/TestOnly.test.ts', RULE_C), '*.test.ts 未被排除');
 
     const baselinePath = join(temp, 'baseline.json');
     const common = ['--root', root, '--base', temp, '--allowlist', allowlistPath, '--baseline', baselinePath];
@@ -749,6 +983,22 @@ function cmdSelftest() {
     assert(fooEntry?.count === 2, `重复出现接受后基线计数未变为 2：${JSON.stringify(fooEntry)}`);
     const duplicateGreen = runGuardChild([...common]);
     assert(duplicateGreen.status === 0, `计数入基线后仍报红：${duplicateGreen.stderr || duplicateGreen.stdout}`);
+
+    // 16) Rule C（契约 877 单一 IPC 写者）：任何非白名单 ts/tsx 引用 webSetBounds / webFreezeFrame（含 ?. / 下标 / 解构）必须报红。
+    writeFixture(
+      temp,
+      'src/renderer/src/web/LeakyWriter.ts',
+      `export function leak(id: string): void { const { webFreezeFrame } = (window as any).cyberslots; void (window as any).cyberslots?.webSetBounds(id, null); void (window as any).cyberslots['webSetBounds'](id, null); void webFreezeFrame(id); }\n`,
+    );
+    const ruleCRed = runGuardChild([...common]);
+    assert(ruleCRed.status === 1, `Rule C 非白名单 webSetBounds/webFreezeFrame 未报红：退出 ${ruleCRed.status}`);
+    assert(
+      ruleCRed.stderr.includes('Rule C（契约 877）') && !ruleCRed.stderr.includes('OverlaySurface'),
+      `Rule C 报错提示未按规则分流：${ruleCRed.stderr}`,
+    );
+    const ruleCScan = scanRoot({ root, base: temp, allowlist });
+    const leakyHits = ruleCScan.violations.filter((v) => v.file === 'src/renderer/src/web/LeakyWriter.ts' && v.rule === RULE_C);
+    assert(leakyHits.length >= 4, `Rule C 检出数不足（预期覆盖解构/?. /下标/直调）：实际 ${leakyHits.length}`);
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
@@ -758,7 +1008,7 @@ function cmdSelftest() {
     for (const p of problems) console.error(`  ✗ ${p}`);
     process.exit(1);
   }
-  console.log('airspace-guard --selftest 通过：15 项正/反例判据符合预期（规则 A/B、豁免、排除、默认门禁、棘轮、allowlist、空扫描面、同签名重复计数）。');
+  console.log('airspace-guard --selftest 通过：16 项正/反例判据符合预期（规则 A/B/C、豁免、排除、默认门禁、棘轮、allowlist、空扫描面、同签名重复计数）。');
 }
 
 // ----------------------------------------------------------------------- main

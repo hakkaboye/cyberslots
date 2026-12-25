@@ -29,25 +29,25 @@ export function useDockedWebView({
   enabled,
   blocking,
 }: UseDockedWebViewOptions): FreezeSnapshot {
+  const controller = dockedWebViewController;
+
   useLayoutEffect(() => {
     if (!enabled) return;
     const el = blocking ? null : boxRef.current;
-    dockedWebViewController.attachHost(sessionId, el, resetKey);
-    return () => {
-      dockedWebViewController.detachHost(sessionId, el);
-    };
-    // resetKey 由下方独立 effect 原地更新，避免切 tab 时触发 detachHost/re-attach。
+    return controller.attachHost(sessionId, el, resetKey);
+    // resetKey 由下方独立 effect 原地更新，避免切 tab 时触发 detachHost/re-attach；
+    // 纳入 controller 引用确保 dev HMR 替换控制器模块时 Fast Refresh 自动重挂新单例。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, enabled, blocking, boxRef]);
+  }, [controller, sessionId, enabled, blocking, boxRef]);
 
   useLayoutEffect(() => {
     if (!enabled) return;
-    dockedWebViewController.updateResetKey(sessionId, resetKey);
-  }, [sessionId, resetKey, enabled]);
+    controller.updateResetKey(sessionId, resetKey);
+  }, [controller, sessionId, resetKey, enabled]);
 
   return useSyncExternalStore(
-    dockedWebViewController.subscribe,
-    () => (enabled ? dockedWebViewController.getFreezeSnapshot(sessionId) : EMPTY_FREEZE_SNAPSHOT),
+    controller.subscribe,
+    () => (enabled ? controller.getFreezeSnapshot(sessionId) : EMPTY_FREEZE_SNAPSHOT),
     () => EMPTY_FREEZE_SNAPSHOT,
   );
 }

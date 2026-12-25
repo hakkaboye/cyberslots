@@ -236,6 +236,7 @@ export const anyNonZoomOverlayOpen = (): boolean => {
 };
 
 const resolveShortcutSessionId = (): string | null => {
+  if (useRaceStore.getState().activeRaceId) return null;
   const s = useChatStore.getState();
   if (s.activeSessionId) return s.activeSessionId;
   if (selectIsDashboardActive(s) && s.missionZoomSessionId && !anyNonZoomOverlayOpen()) {

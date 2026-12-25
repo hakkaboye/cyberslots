@@ -583,14 +583,13 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       await get().forkToEngine(id, engine, { ...opts, handover: { mode: 'full' } });
     },
 
-    /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：互斥清场并推进 navigationEpoch。 */
+    /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：单次原子互斥清场并推进 navigationEpoch。 */
     openShellView(view) {
       if (view === 'settings') {
         get().openSettings();
         return;
       }
-      get().closeNavigationOverlays();
-      set({ shellView: makeShellView(view) });
+      get().closeNavigationOverlays(makeShellView(view));
     },
 
     /** 关闭「历史超出目标窗口」决策框（取消）：不 fork、不建会话，原会话不变。 */

@@ -415,9 +415,10 @@ export interface ChatState {
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
   /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭 shellView（设置/用量/
-   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
+   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态；
+   *  可选传入 `nextShellView` 在单次原子更新内直接落入新壳层视图，避免瞬态 `shellView: null`。
    *  homeView 属主视图而非覆盖层，由调用方自管。 */
-  closeNavigationOverlays: () => void;
+  closeNavigationOverlays: (nextShellView?: ShellView | null) => void;
   /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
    *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
    *  可选携带预选项目目标（project 传 null 表示显式清除）。 */

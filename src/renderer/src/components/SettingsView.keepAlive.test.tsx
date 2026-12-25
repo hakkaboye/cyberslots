@@ -23,6 +23,9 @@ import SettingsView from './SettingsView';
 
 let container: HTMLDivElement;
 let root: Root;
+let prevCyberslots: typeof window.cyberslots | undefined;
+let origRefreshEngineConfigs: ReturnType<typeof useChatStore.getState>['refreshEngineConfigs'];
+let origSidebarWidth: number;
 
 /** 最小可用 settings（渲染整页所需的字段，其余按 never 放宽）。 */
 function baseSettings(): never {
@@ -51,6 +54,15 @@ function setOpen(open: boolean): void {
   act(() => {
     useChatStore.setState({ shellView: open ? { kind: 'settings' } : null });
   });
+}
+
+/** 关闭设置并等待 280ms 离场动画卸载整棵 DOM（避免未真卸载导致的假绿）。 */
+function closeAndUnmount(): void {
+  setOpen(false);
+  act(() => {
+    vi.advanceTimersByTime(320);
+  });
+  expect(container.querySelector('.overflow-auto')).toBeNull();
 }
 
 /** 设置页内容区滚动容器：FadeScroll 内部那个 overflow-auto 的 div。 */
@@ -89,6 +101,10 @@ function typeInto(input: HTMLInputElement, text: string): void {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
+  prevCyberslots = window.cyberslots;
+  origRefreshEngineConfigs = useChatStore.getState().refreshEngineConfigs;
+  origSidebarWidth = useSidebarLayoutStore.getState().sidebarWidth;
   // 通用页挂载时会自行拉取一批本机状态（appLoginItemGet / 存储用量 / 数据目录…），
   // 逐个列举既脆又长 —— 用宽松代理：未知 IPC 一律返回 resolved promise，
   // 让「渲染整页」这条路不被无关的桥调用打断（本用例只关心滚动/分类）。
@@ -121,7 +137,18 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  vi.useRealTimers();
   container.remove();
+  useChatStore.setState({
+    settings: null,
+    shellView: null,
+    engineAvailability: null,
+    compatAudit: null,
+    refreshEngineConfigs: origRefreshEngineConfigs,
+  });
+  useSidebarLayoutStore.setState({ sidebarWidth: origSidebarWidth });
+  if (prevCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+  else window.cyberslots = prevCyberslots;
   vi.restoreAllMocks();
 });
 
@@ -134,8 +161,8 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     act(() => navButton('快捷键').click());
     expect(container.textContent).toContain('快捷键');
 
-    // 关闭 → 重开。
-    setOpen(false);
+    // 关闭（真等待离场卸载 DOM）→ 重开。
+    closeAndUnmount();
     setOpen(true);
 
     // 仍在「快捷键」，而不是被拽回「通用」。
@@ -152,7 +179,7 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     act(() => navButton('关于').click());
     userScroll(80);
 
-    setOpen(false);
+    closeAndUnmount();
     setOpen(true);
     // 重开后停在「关于」页 → 回贴 80，不是「快捷键」的 240。
     expect(container.querySelector('h1')?.textContent).toBe('关于');
@@ -171,14 +198,13 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     userScroll(120);
     userScroll(300);
 
-    setOpen(false);
+    closeAndUnmount();
     setOpen(true);
     expect(scroller().scrollTop).toBe(300);
   });
 
   it('搜索词保留，且重开那一拍不被搜索 effect 抢滚动', async () => {
-    const scrollIntoView = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoView;
+    const scrollIntoView = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
 
     await act(async () => {
       root.render(<SettingsView />);
@@ -193,19 +219,19 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     typeInto(search, term);
 
     // 前提校验：确实命中了内容区（否则下面断言无意义）。
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
+    act(() => {
+      vi.advanceTimersByTime(60);
     });
     expect(container.querySelectorAll('.settings-search-hit').length).toBeGreaterThan(0);
 
-    setOpen(false);
+    // 必须等 280ms 离场真卸载 DOM，使重开后命中节点为全新 DOM 身份，反证 suppressSearchScrollRef。
+    closeAndUnmount();
     scrollIntoView.mockClear();
     setOpen(true);
 
-    // 搜索 effect 的滚动包在 requestAnimationFrame 里（jsdom 下是 ~16ms 宏任务），
-    // 必须真等它跑完再断言 —— 否则 rAF 回调根本没执行，否定断言恒真。
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 60));
+    // 搜索 effect 的滚动包在 requestAnimationFrame 里，推进时钟让 rAF 真正跑完再断言。
+    act(() => {
+      vi.advanceTimersByTime(60);
     });
 
     // 搜索词仍在（输入框回显），且重开仍命中同一批元素（高亮已恢复）。
@@ -216,11 +242,13 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     expect(scrollIntoView).not.toHaveBeenCalled();
   });
 
-  it('深链「去引擎设置修改」仍直达引擎页并清搜索（不被 keep-alive 破坏）', () => {
+  it('深链「去引擎设置修改」仍直达引擎页并清搜索（不被 keep-alive 破坏，且关闭重开不再被拽走）', () => {
     act(() => root.render(<SettingsView />));
     setOpen(true);
     act(() => navButton('快捷键').click());
-    setOpen(false);
+    typeInto(container.querySelector('input') as HTMLInputElement, '搜索残留');
+    expect((container.querySelector('input') as HTMLInputElement).value).toBe('搜索残留');
+    closeAndUnmount();
 
     // 模拟 Composer 的深链入口。
     act(() => {
@@ -228,24 +256,61 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     });
 
     expect(container.querySelector('h1')?.textContent).toBe('Codex');
-    // 一次性语义：消费后即清，重开不再被拽走。
-    const sv = useChatStore.getState().shellView;
-    expect(sv?.kind === 'settings' ? sv.focusEngine : null).toBeNull();
+    expect((container.querySelector('input') as HTMLInputElement).value).toBe('');
+    // 一次性语义：消费后即清，且不得误关 settings。
+    expect(useChatStore.getState().shellView).toEqual({
+      kind: 'settings',
+      focusEngine: null,
+      focusCategory: null,
+    });
+
+    // 用户改切「关于」后关闭再重开 -> 保持在「关于」，不再被拽回 Codex。
+    act(() => navButton('关于').click());
+    closeAndUnmount();
+    setOpen(true);
+    expect(container.querySelector('h1')?.textContent).toBe('关于');
   });
 
-  it('深链 category 直达目标分组页（新手引导跳转引擎/工具子页用）并在消费后清空', () => {
+  it('深链 category 直达目标分组页并在消费后清空；已开态原地深链与同分类深链滚回顶部', () => {
     act(() => root.render(<SettingsView />));
     setOpen(true);
     act(() => navButton('快捷键').click());
-    setOpen(false);
+    typeInto(container.querySelector('input') as HTMLInputElement, '过滤词');
+    closeAndUnmount();
 
     act(() => {
       useChatStore.getState().openSettings({ category: 'tools' });
     });
 
     expect(container.querySelector('h1')?.textContent).toBe('工具');
-    const sv = useChatStore.getState().shellView;
-    expect(sv?.kind === 'settings' ? sv.focusCategory : null).toBeNull();
+    expect((container.querySelector('input') as HTMLInputElement).value).toBe('');
+    expect(useChatStore.getState().shellView).toEqual({
+      kind: 'settings',
+      focusEngine: null,
+      focusCategory: null,
+    });
+
+    // 已开态（open 持续为 true）原地同分类深链：滚动条必须归零且清空搜索词
+    userScroll(220);
+    expect(scroller().scrollTop).toBe(220);
+    typeInto(container.querySelector('input') as HTMLInputElement, '工具搜索');
+    act(() => {
+      useChatStore.getState().openSettings({ category: 'tools' });
+    });
+    expect(container.querySelector('h1')?.textContent).toBe('工具');
+    expect((container.querySelector('input') as HTMLInputElement).value).toBe('');
+    expect(scroller().scrollTop).toBe(0);
+
+    // 已开态原地深链切换到引擎页
+    act(() => {
+      useChatStore.getState().openSettings({ engine: 'codex' });
+    });
+    expect(container.querySelector('h1')?.textContent).toBe('Codex');
+    expect(useChatStore.getState().shellView).toEqual({
+      kind: 'settings',
+      focusEngine: null,
+      focusCategory: null,
+    });
   });
 
   it('左侧分类导航宽度与侧栏宽度（sidebarWidth）同源对齐', () => {
@@ -261,5 +326,20 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
       useSidebarLayoutStore.setState({ sidebarWidth: 320 });
     });
     expect(aside!.style.width).toBe('320px');
+  });
+
+  it('settings 尚未就绪（null）时收到引擎深链不得触发 isEngine TDZ 崩溃', () => {
+    useChatStore.setState({ settings: null, shellView: null });
+    act(() => root.render(<SettingsView />));
+    expect(() => {
+      act(() => {
+        useChatStore.getState().openSettings({ engine: 'codex' });
+      });
+    }).not.toThrow();
+    expect(useChatStore.getState().shellView).toEqual({
+      kind: 'settings',
+      focusEngine: null,
+      focusCategory: null,
+    });
   });
 });

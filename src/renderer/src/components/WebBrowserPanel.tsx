@@ -22,6 +22,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
 import { useSlotMaxHeightStyle } from '../hooks/useDrawerMaxHeight';
 import { revealHorizontalChild, useHorizontalWheelScroll } from '../hooks/useHorizontalWheelScroll';
+import { formatDockedWebResetKey } from '../web/dockedWebViewController';
 import { useDockedWebView } from '../web/useDockedWebView';
 import { useWebReloadControl } from '../web/useWebReloadControl';
 import { WebFreezeOverlay } from '../web/WebFreezeOverlay';
@@ -206,8 +207,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const errorReportRequest = useChatStore((s) => s.webErrorReportRequests[sessionId]);
   const consumeWebErrorReportRequest = useChatStore((s) => s.consumeWebErrorReportRequest);
   // airspace：任何 HTML overlay / 视图 / 相交菜单登记 reason 时 view 必须隐藏
-  // （附录 E/P1：WCV 恒在 HTML 之上）。判据由 airspaceStore 引用计数统一维护，
-  // 本面板只消费 useAirspaceHidden()——新增浮层严禁再改这里的逐信号接线。
+  // （契约 445 / 877：WCV 恒在 HTML 之上）。停靠显隐、路由白名单即隐与冻帧抓图
+  // 已统一由 DockedWebViewController 独占驱动——新增浮层严禁再改这里的逐信号接线。
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
 
   const hasView = !!view && view.status !== 'off';
@@ -512,7 +513,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
   const { freezeSrc, capturing: freezeCapturing } = useDockedWebView({
     sessionId,
     boxRef,
-    resetKey: `${sessionId}\0${tabEpoch}\0${activeTabId}`,
+    resetKey: formatDockedWebResetKey(sessionId, view),
     enabled: hasView && !popped,
     blocking,
   });

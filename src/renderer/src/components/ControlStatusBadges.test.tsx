@@ -16,9 +16,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, BrowserPanelState, ComputerPanelState, SessionMeta } from '@shared/types';
 import { WEB_VIEW_OFF } from '@shared/webBrowser';
-import { useChatStore } from '../store/chatStore';
+import { useAirspaceStore } from '../store/airspaceStore';
+import { resetQueueDispatchForTest, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { resetAllRightPanelMemoryForTest } from '../store/rightPanelMemoryStore';
+import { selectIsDashboardActive } from '../store/shellRoute';
 import { useToastStore } from '../store/toastStore';
+import { dockedWebViewController } from '../web/dockedWebViewController';
 import ChatView from './ChatView';
 import { AddMenu } from './Composer';
 import { triggerControlMenuAction } from './composer/ComposerBars';
@@ -34,8 +38,8 @@ class FakeResizeObserver {
 }
 
 const roots: Root[] = [];
-let origCyberslots: typeof window.cyberslots;
-let origScrollIntoView: typeof HTMLElement.prototype.scrollIntoView | undefined;
+let origCyberslots: typeof window.cyberslots | undefined;
+let origArchiveSession: ReturnType<typeof useChatStore.getState>['archiveSession'];
 
 function mountEl(node: JSX.Element): { host: HTMLDivElement; root: Root } {
   const host = document.createElement('div');
@@ -104,8 +108,10 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
   beforeEach(() => {
     origCyberslots = window.cyberslots;
-    origScrollIntoView = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = vi.fn();
+    origArchiveSession = useChatStore.getState().archiveSession;
+    dockedWebViewController.resetForTest();
+    useAirspaceStore.getState().clear();
+    vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
     vi.stubGlobal('ResizeObserver', FakeResizeObserver);
 
     browserEnsureSpy = vi.fn(async () => ({ status: 'running', actions: [] }));
@@ -175,6 +181,8 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     });
     useRaceStore.setState({ activeRaceId: null, raceViews: {}, races: {} });
     useToastStore.setState({ active: null });
+    resetQueueDispatchForTest();
+    resetAllRightPanelMemoryForTest();
   });
 
   afterEach(async () => {
@@ -185,6 +193,10 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       });
     }
     document.body.innerHTML = '';
+    dockedWebViewController.resetForTest();
+    resetQueueDispatchForTest();
+    resetAllRightPanelMemoryForTest();
+    useAirspaceStore.getState().clear();
     useChatStore.setState({
       activeSessionId: null,
       homeView: 'new-session',
@@ -198,11 +210,12 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       webViews: {},
       webAnnotations: {},
       webRecordings: {},
+      archiveSession: origArchiveSession,
     });
     useRaceStore.setState({ activeRaceId: null, raceViews: {}, races: {} });
     useToastStore.setState({ active: null });
-    window.cyberslots = origCyberslots;
-    if (origScrollIntoView) HTMLElement.prototype.scrollIntoView = origScrollIntoView;
+    if (origCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+    else window.cyberslots = origCyberslots;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -287,7 +300,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
   it('浏览器活动中心：入口保持纯图标简洁；多会话/多页签/折叠展开；reveal 区分 dock/popup/stale；二段确认停止与 toast', async () => {
     useChatStore.setState({
-      activeSessionId: 's1',
+      activeSessionId: null,
       homeView: 'dashboard',
       sessions: [
         makeSession('s1', '当前对话'),
@@ -367,6 +380,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     await flushMicrotasks();
     expect(browserRevealSpy).toHaveBeenCalledWith('s2', 'p-s2-b');
     expect(useChatStore.getState().activeSessionId).toBe('s2');
+    expect(selectIsDashboardActive(useChatStore.getState())).toBe(false);
     expect(useRaceStore.getState().activeRaceId).toBeNull();
     expect(useChatStore.getState().rightPanels.s2).toEqual({ activeTab: 'web', open: true });
 
@@ -893,6 +907,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     });
     const chatMount = mountEl(<ChatView sessionId="s1" />);
     await flushMicrotasks();
+    expect(useChatStore.getState().rightPanels.s1?.activeTab).toBe('files');
     expect(chatMount.host.textContent).not.toContain('浏览器控制');
     expect(chatMount.host.textContent).not.toContain('电脑控制');
 
@@ -902,6 +917,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       });
     });
     await flushMicrotasks();
+    expect(useChatStore.getState().rightPanels.s1?.activeTab).toBe('files');
     expect(chatMount.host.textContent).not.toContain('浏览器控制');
     expect(chatMount.host.textContent).not.toContain('电脑控制');
 
@@ -1148,5 +1164,100 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     act(() => jumpBtn!.click());
     await flushMicrotasks();
     expect(useChatStore.getState().activeSessionId).toBe('s2');
+  });
+
+  it('shellView 或赛马覆盖当前会话 s1 时：电脑控制卡与浏览器活动中心均支持点击跳回 s1 并清掉覆盖层/赛马', async () => {
+    const baseBrowser: BrowserPanelState = {
+      status: 'running',
+      mode: 'builtin',
+      focusSessionId: 's1',
+      actions: [],
+      acting: false,
+      sessions: [
+        {
+          sessionId: 's1',
+          order: 1,
+          state: 'idle',
+          pageId: 'p-s1',
+          pageTitle: '示例页',
+          pageUrl: 'https://example.test/',
+          tabCount: 1,
+          tabs: [{ pageId: 'p-s1', title: '示例页', url: 'https://example.test/', active: true, tabOwner: 'agent', canReveal: true }],
+          recentActions: [],
+          canReveal: true,
+        },
+      ],
+    };
+    const baseComputer: ComputerPanelState = {
+      status: 'running',
+      locked: false,
+      acting: false,
+      ownerSessionId: 's1',
+      ownerExpiresAt: Date.now() + 180_000,
+      actions: [],
+    };
+    useChatStore.setState({
+      activeSessionId: 's1',
+      shellView: { kind: 'settings', focusEngine: null, focusCategory: null },
+      sessions: [makeSession('s1', '主工作对话')],
+      browser: baseBrowser,
+      computer: baseComputer,
+    });
+    useRaceStore.setState({ activeRaceId: null });
+
+    const { host } = mountEl(<ControlStatusBadges />);
+    const cBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-computer"]')!;
+    const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
+
+    // 1. SettingsView 覆盖 s1：电脑控制卡点击「切换到该会话」清 shellView 并回到 s1
+    act(() => cBtn.click());
+    const cPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
+    const jumpBtn = Array.from(cPanel.querySelectorAll('button')).find((b) => b.textContent?.includes('切换到该会话'));
+    expect(jumpBtn).toBeDefined();
+    act(() => jumpBtn!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().shellView).toBeNull();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+    expect(cBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // 2. SettingsView 覆盖 s1：浏览器活动中心不误标「当前」，点击「打开会话」清 shellView 回到 s1
+    act(() => {
+      useChatStore.setState({ shellView: { kind: 'settings', focusEngine: null, focusCategory: null } });
+    });
+    act(() => bBtn.click());
+    const bPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(bPanel.textContent).not.toContain('当前');
+    const openBtn = bPanel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-s1"]');
+    expect(openBtn).not.toBeNull();
+    act(() => openBtn!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().shellView).toBeNull();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+
+    // 3. 赛马全屏（activeRaceId='r1', shellView=null）覆盖 s1：两卡均露出跳转按钮且点击后关闭赛马回到 s1
+    act(() => {
+      useRaceStore.setState({ activeRaceId: 'r1', races: { r1: { id: 'r1', parentSessionId: 's1' } as never } });
+    });
+    act(() => cBtn.click());
+    const cRacePanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
+    const raceJumpBtn = Array.from(cRacePanel.querySelectorAll('button')).find((b) => b.textContent?.includes('切换到该会话'));
+    expect(raceJumpBtn).toBeDefined();
+    act(() => raceJumpBtn!.click());
+    await flushMicrotasks();
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+
+    act(() => {
+      useRaceStore.setState({ activeRaceId: 'r1' });
+    });
+    act(() => bBtn.click());
+    const bRacePanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(bRacePanel.textContent).not.toContain('当前');
+    const bRaceOpen = bRacePanel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-s1"]');
+    expect(bRaceOpen).not.toBeNull();
+    act(() => bRaceOpen!.click());
+    await flushMicrotasks();
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
   });
 });

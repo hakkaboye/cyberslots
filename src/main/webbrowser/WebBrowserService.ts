@@ -62,7 +62,6 @@ import {
 import { resolveTargetRecordTab } from './recordArtifacts';
 import { routeDebugChannel, routePasswordAsk, routeRecordingChannel, type HostAuthContext } from './webHostAuth';
 import { WebActionRelay } from './webActionRelay';
-import { cssPxToDip } from '../windowPlacement';
 // 导航日志脱敏（契约 415「地址绝不进日志」的端到端兑现）：复用 browser use 的
 // 数据出口唯一真源 —— 敏感 query 参数打码（token/auth/secret…）、hash 剥除。
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
@@ -128,9 +127,17 @@ import {
 import { buildRestoredGroup, WebTabRestoreStore } from './webTabRestoreStore';
 import { planWebOpen } from './webTabOpenPolicy';
 import { bumpFreezeSeq, captureFreezeFrameAndHide } from './webFreezeFrame';
+import {
+  applyDockedGroupBounds,
+  bindMainWindowLifecycle,
+  clearDockedGroupBounds,
+  migrateDockedGroupsToWindow,
+  resolveLiveDockDipRect,
+} from './webBoundsUtil';
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
+  private mainWinUnsub?: () => void;
   private groups = new Map<string, WebGroup>();
   /** 未建组（尚无 URL）前预先选定的视口档位：建组时消费，off 状态推送同步回显。 */
   private pendingViewports = new Map<string, WebViewportPreset>();
@@ -297,23 +304,34 @@ export class WebBrowserService {
   }
 
   attach(win: BrowserWindow): void {
+    const prevWin = this.win;
+    this.mainWinUnsub?.();
     this.win = win;
-    win.webContents?.on?.('dom-ready', () => {
-      this.rendererNeedsSync = true;
-      this.hideAll();
+    this.mainWinUnsub = bindMainWindowLifecycle(win, {
+      onReset: () => {
+        this.rendererNeedsSync = true;
+        this.hideAll();
+      },
+      onVisibilityChange: () => {
+        for (const g of this.groups.values()) {
+          if (g.popped) continue;
+          this.applyViewport(g);
+          this.maybeEmitAgentViewReady(g);
+        }
+        this.agentTargetsNotify?.();
+      },
     });
-    const syncMainWinVisibility = (): void => {
-      for (const g of this.groups.values()) {
-        if (g.popped) continue;
-        this.applyViewport(g);
-        this.maybeEmitAgentViewReady(g);
-      }
-      this.agentTargetsNotify?.();
-    };
-    win.on?.('minimize', syncMainWinVisibility);
-    win.on?.('restore', syncMainWinVisibility);
-    win.on?.('hide', syncMainWinVisibility);
-    win.on?.('show', syncMainWinVisibility);
+    migrateDockedGroupsToWindow(
+      prevWin,
+      win,
+      this.groups.values(),
+      (g) => this.activeTab(g).view,
+      OFF,
+      () => {
+        this.rendererNeedsSync = true;
+        this.hideAll();
+      },
+    );
   }
 
   private send(channel: string, payload: unknown): void {
@@ -893,6 +911,7 @@ export class WebBrowserService {
 
   /** 崩溃/unresponsive 后原地重建：销毁 view 重开，保留 URL（活动 tab 重挂载）。 */
   private recreateTab(g: WebGroup, tab: WebTab): void {
+    bumpFreezeSeq(g);
     const url = tab.url || tab.pendingUrl || '';
     const wasActive = tab.id === g.activeTabId;
     this.destroyView(g, tab);
@@ -1317,10 +1336,12 @@ export class WebBrowserService {
     }
     if (g.popped) return; // 弹出中：view 挂在 popup 窗口，dock 布局同步不适用
     const tab = this.activeTab(g);
-    if (!rect || rect.width <= 0 || rect.height <= 0) {
+    const r = resolveLiveDockDipRect(this.win, rect, this.mainZoom());
+    if (!rect || !r) {
       this.clearAndHideDocked(g, true);
       return;
     }
+    this.touch(sessionId);
     bumpFreezeSeq(g);
     // 单可见不变量：仅在真正展示某会话时才归零其余会话，避免旧会话迟到的 null 误关新会话；
     // 同时清 dockRect/dockCssRect（保留 lastKnownDockCssRect），防止后台切 tab / 重建 view 时按旧矩形重弹。
@@ -1333,36 +1354,31 @@ export class WebBrowserService {
     // 只能靠这份原值按新 zoom 重算 —— 存 DIP 再除新 zoom 是错的（旧 zoom 已丢失）。
     g.dockCssRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     g.lastKnownDockCssRect = g.dockCssRect;
-    const r = cssPxToDip(rect, this.mainZoom());
     g.dockRect = r;
     g.visible = true;
-    const narrow = r.width < WEB_NARROW_VIEWPORT_PX;
     if (tab.frozen) {
-      g.narrowViewport = narrow;
+      g.narrowViewport = r.width < WEB_NARROW_VIEWPORT_PX;
       this.activateTab(sessionId, tab.id);
       this.evictLru(sessionId);
       return;
     }
-    tab.view?.setBounds(r);
+    applyDockedGroupBounds(this.win, g, tab.view, r, WEB_NARROW_VIEWPORT_PX, () => this.pushState(g));
     this.maybeEmitAgentViewReady(g);
     log.debug('web.bounds', 'setBounds', { sessionId, ...r });
-    if (narrow !== g.narrowViewport) { g.narrowViewport = narrow; this.pushState(g); }
     this.applyViewport(g);
   }
 
   private clearAndHideDocked(g: WebGroup, logHidden = false): void {
     if (g.popped) return;
     bumpFreezeSeq(g);
-    const hadDock = g.dockRect !== null || g.dockCssRect !== null;
-    g.dockRect = null;
-    g.dockCssRect = null;
-    if (logHidden && g.visible) log.debug('web.bounds', 'view hidden', { sessionId: g.sessionId });
-    if (g.visible || hadDock) {
-      const tab = this.activeTab(g);
-      tab.view?.setBounds(OFF);
-      g.visible = false;
-      this.bridge.reapplyTabAgentViewport(g, tab);
-    }
+    const tab = this.activeTab(g);
+    const hidden = clearDockedGroupBounds(
+      g,
+      tab.view,
+      OFF,
+      logHidden ? () => log.debug('web.bounds', 'view hidden', { sessionId: g.sessionId }) : undefined,
+    );
+    if (hidden) this.bridge.reapplyTabAgentViewport(g, tab);
   }
 
   hideAll(): void {
@@ -1559,12 +1575,16 @@ export class WebBrowserService {
         if (g.popup && !g.popup.isDestroyed()) this.fitPopup(g);
         continue;
       }
-      // dock 内嵌：用**原始 CSS 矩形**按新 zoom 重算（渲染层不会重报，见 setBounds 注释）
+      // dock 内嵌：用**原始 CSS 矩形**经 resolveValidDockDipRect 单源按新 zoom 重算（渲染层不会重报）
       const view = this.activeTab(g).view;
       if (!view || !g.visible || !g.dockCssRect) continue;
-      const next = cssPxToDip(g.dockCssRect, this.mainZoom());
-      view.setBounds(next);
-      g.dockRect = next;
+      const next = resolveLiveDockDipRect(this.win, g.dockCssRect, this.mainZoom());
+      if (!next) {
+        this.clearAndHideDocked(g, true);
+        continue;
+      }
+      applyDockedGroupBounds(this.win, g, view, next, WEB_NARROW_VIEWPORT_PX, () => this.pushState(g));
+      this.applyViewport(g);
     }
   }
 
@@ -1687,6 +1707,8 @@ export class WebBrowserService {
     g.popped = true;
     g.popup = popup;
     markPopupPending(popup);
+    g.dockRect = null;
+    g.dockCssRect = null;
     g.visible = false;
     const query: Record<string, string> = {
       sessionId: g.sessionId,
@@ -1769,6 +1791,8 @@ export class WebBrowserService {
     g.popupOverlayReasons?.clear();
     g.popupOverlayOpen = false;
     g.popupLayoutInsets = undefined;
+    g.dockRect = null;
+    g.dockCssRect = null;
     popInViews(popup, this.win, g.tabs, view, OFF);
     g.visible = false;
     this.bridge.reapplyTabAgentViewport(g, tab);
@@ -2400,6 +2424,8 @@ export class WebBrowserService {
   }
 
   dispose(): void {
+    this.mainWinUnsub?.();
+    this.mainWinUnsub = undefined;
     clearTimeout(this.popupSaveTimer ?? undefined);
     this.popupSaveTimer = null;
     this.tabRestore.flush(this.groups.values(), this.cfg().restoreTabs !== false);
@@ -2413,6 +2439,7 @@ export class WebBrowserService {
     this.downloadHost.clearAll();
     for (const g of [...this.groups.values()]) this.destroyGroup(g);
     this.groups.clear();
+    this.win = null;
   }
 }
 

@@ -1217,24 +1217,48 @@ export const Heartbeat = memo(function Heartbeat({
  * 让 dock 从右缘滑入/滑出的同时，中间消息区同步平滑让位（而非瞬移回流）。
  * 收起时等过渡结束再卸载子树。
  */
-function DockReveal({ open, children }: { open: boolean; children: React.ReactNode }): JSX.Element | null {
+export function DockReveal({ open, children }: { open: boolean; children: React.ReactNode }): JSX.Element | null {
   const [mounted, setMounted] = useState(open);
   const [expanded, setExpanded] = useState(open);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) {
+      // 仅在尚未展开且容器宽度已为 0 时直接卸载；收起中途极快折返（容器仍有宽）继续走过渡 + 兜底定时器。
+      const curW = containerRef.current?.getBoundingClientRect().width ?? 0;
+      if (!expandedRef.current && curW <= 0) {
+        setExpanded(false);
+        setMounted(false);
+        return;
+      }
       setExpanded(false);
-      return;
+      // 兜底防 transitionend 丢失（如系统减少动效或标签页节流）。
+      const fallback = window.setTimeout(() => setMounted(false), 350);
+      return () => window.clearTimeout(fallback);
     }
     setMounted(true);
-    // 先以 0fr 挂载，隔帧再展开，保证过渡动画触发。
-    const raf = requestAnimationFrame(() => requestAnimationFrame(() => setExpanded(true)));
-    return () => cancelAnimationFrame(raf);
+    // 先以 0fr 挂载，隔帧再展开，保证过渡动画触发；同步追踪内外层 rAF 清理防快速折返卡在 1fr。
+    let cancelled = false;
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      innerRaf = requestAnimationFrame(() => {
+        if (!cancelled) setExpanded(true);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(outerRaf);
+      if (innerRaf) cancelAnimationFrame(innerRaf);
+    };
   }, [open]);
 
   if (!mounted) return null;
   return (
     <div
+      ref={containerRef}
       // min-w-0（非 shrink-0）：窗口不够宽时由 dock 被裁剪收缩，中间列保住保底宽度
       // justify-end：轨道右对齐，保证收合过渡中面板内容右缘焊死在右侧 rail 上，不发生脱轨向左收拢
       className="grid h-full min-h-0 min-w-0 justify-end"
@@ -1249,7 +1273,7 @@ function DockReveal({ open, children }: { open: boolean; children: React.ReactNo
         transition: 'grid-template-columns 280ms cubic-bezier(0.32, 0.72, 0, 1)',
       }}
       onTransitionEnd={(e) => {
-        if (e.propertyName === 'grid-template-columns' && !open) setMounted(false);
+        if (e.target === e.currentTarget && e.propertyName === 'grid-template-columns' && !open) setMounted(false);
       }}
     >
       {/* 右对齐 + 裁剪：收窄时 dock 保持贴右缘，呈现从右滑入/滑出。

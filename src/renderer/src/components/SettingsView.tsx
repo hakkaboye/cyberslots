@@ -242,8 +242,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
 
 export default function SettingsView(): JSX.Element | null {
   const t = useT();
-  const shellView = useChatStore((s) => s.shellView);
-  const open = shellView?.kind === 'settings';
+  const open = useChatStore((s) => s.shellView?.kind === 'settings');
   const settings = useChatStore((s) => s.settings);
   // `settings` 首帧可能为 null（IPC 未回）→ 内容区整棵不渲染（见下方 early return），
   // 回贴 effect 那一次会落空。故用一个**稳定布尔**做依赖，等它就绪后补跑一次回贴；
@@ -255,6 +254,7 @@ export default function SettingsView(): JSX.Element | null {
   const availability = useChatStore((s) => s.engineAvailability);
   const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
   const engineOrder = useEngineOrder();
+  const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   const [category, setCategory] = useState<Category>('general');
   // 导航选中项滑动高亮 — 与新建会话选引擎同款：测量选中按钮位置，
@@ -280,8 +280,12 @@ export default function SettingsView(): JSX.Element | null {
   // airspace：整页设置视图会盖住 dock「网页」原生 view；view 类 reason 不渲染提示。
   useAirspaceLayer(mounted && !!settings, 'view', 'view.settings');
 
-  const storeFocusEngine = shellView?.kind === 'settings' ? shellView.focusEngine ?? null : null;
-  const storeFocusCategory = shellView?.kind === 'settings' ? shellView.focusCategory ?? null : null;
+  const storeFocusEngine = useChatStore((s) =>
+    s.shellView?.kind === 'settings' ? (s.shellView.focusEngine ?? null) : null,
+  );
+  const storeFocusCategory = useChatStore((s) =>
+    s.shellView?.kind === 'settings' ? (s.shellView.focusCategory ?? null) : null,
+  );
   const scrollRestore = useScrollPositionRestore({
     enabled: Boolean(open && settingsReady && mounted),
     restoreKey: `settings:${category}`,
@@ -358,7 +362,7 @@ export default function SettingsView(): JSX.Element | null {
         ? prev
         : next;
     });
-  }, [open, category, engineOrder, settingsQuery, sidebarWidth, storeFocusEngine, storeFocusCategory]);
+  }, [open, settingsReady, category, engineOrder, settingsQuery, sidebarWidth, storeFocusEngine, storeFocusCategory]);
 
   useLayerEscape(open, () => useChatStore.getState().closeShellView('settings'), {
     scope: 'window',
@@ -428,7 +432,6 @@ export default function SettingsView(): JSX.Element | null {
     scrollRestore.onScroll(e.currentTarget);
   };
 
-  const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
   const categoryLabel = (c: Category): string =>
     c === 'engines'
