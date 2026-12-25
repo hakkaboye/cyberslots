@@ -86,6 +86,7 @@ import {
   GENERATION_FAILED_RE,
   type TurnFailure,
   asyncJobOf,
+  isOmpMcpTool,
   mapOmpTodos,
   num,
   parseTaskResultEnvelopes,
@@ -438,7 +439,10 @@ export class OmpTurnLifecycle {
       }
     }
     const readPath = toolName === 'read' ? str(args?.path) : undefined;
-    const title = readPath ?? this.takeToolTitle(toolCallId, intent);
+    const title =
+      readPath ??
+      this.takeToolTitle(toolCallId, intent) ??
+      (isOmpMcpTool(toolName) ? this.takeToolTitle(toolCallId, toolName) : undefined);
     if (readPath) this.toolTitles.set(toolCallId, readPath);
     this.emitToolCard(turn, toolCallId, toolName, args, {
       ...(title !== undefined ? { title } : {}),
@@ -454,8 +458,9 @@ export class OmpTurnLifecycle {
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.partialResult);
     if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'update');
-    const title = this.takeToolTitle(toolCallId, text);
-    const railTitle = this.toolTitles.get(toolCallId) ?? title;
+    const mcp = isOmpMcpTool(toolName);
+    const title = this.takeToolTitle(toolCallId, mcp ? toolName : text, mcp);
+    const railTitle = this.toolTitles.get(toolCallId) ?? this.host.kernel.getToolCard(toolCallId)?.title ?? title;
     this.host.background.observeAsyncJob(frame.partialResult, {
       toolCallId,
       toolName,
@@ -482,8 +487,9 @@ export class OmpTurnLifecycle {
     const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
     if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'end');
     this.host.batch.applyJobSnapshots(frame.result);
-    const title = this.takeToolTitle(toolCallId, text);
-    const railTitle = this.toolTitles.get(toolCallId) ?? title;
+    const mcp = isOmpMcpTool(toolName);
+    const title = this.takeToolTitle(toolCallId, mcp ? toolName : text, mcp);
+    const railTitle = this.toolTitles.get(toolCallId) ?? this.host.kernel.getToolCard(toolCallId)?.title ?? title;
     this.host.background.observeAsyncJob(frame.result, {
       toolCallId,
       toolName,
@@ -999,8 +1005,9 @@ export class OmpTurnLifecycle {
     }
   }
 
-  private takeToolTitle(toolCallId: string, candidate: string | undefined): string | undefined {
+  private takeToolTitle(toolCallId: string, candidate: string | undefined, preserveCardTitle = false): string | undefined {
     if (this.toolTitles.has(toolCallId)) return undefined;
+    if (preserveCardTitle && this.host.kernel.getToolCard(toolCallId)?.title) return undefined;
     const title = candidate?.split('\n', 1)[0]?.trim();
     if (!title) return undefined;
     this.toolTitles.set(toolCallId, title);

@@ -428,6 +428,14 @@ export function parseTaskResultEnvelopes(text: string): TaskResultEnvelope[] {
   return out;
 }
 
+/**
+ * OMP 宿主工具（`cs__<server>__<tool>`，19.8.7+）与原生 MCP 工具（`mcp__…` / `mcp:…`）。
+ * 这类工具通常无 `intent`，不得用结果正文首行反填卡片标题（避免把模型坐标/状态回执当工具名刷屏）。
+ */
+export function isOmpMcpTool(toolName: string): boolean {
+  return /^(?:(?:cs|mcp)__|mcp:)/i.test(toolName);
+}
+
 /** 从 `tool_execution_start.args` 取命令原文 / 写文件内容。 */
 export function toolCardContentFor(
   toolName: string,

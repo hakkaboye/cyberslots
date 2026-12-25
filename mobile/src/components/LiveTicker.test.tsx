@@ -105,17 +105,20 @@ describe('LiveTicker', () => {
     expect(host.firstChild).toBeNull();
   });
 
-  it('MCP 工具行降噪：mcp__ 标识与 xd:// URI 不外显', () => {
+  it('MCP 工具行降噪：mcp__/cs__ 标识与 xd:// URI 不外显', () => {
     renderTicker([
       msg({ id: 'u1', kind: 'user', text: 'go' }),
       msg({ id: 't1', kind: 'tool_call', toolKind: 'other', toolName: 'mcp__cyberslots_computer__wait', title: 'xd://mcp__cyberslots_computer_wait', status: 'in_progress' }),
       msg({ id: 't2', kind: 'tool_call', toolKind: 'other', toolName: 'mcp__cyberslots_browser__click', title: 'xd://mcp__cyberslots_browser_click', locations: ['xd://mcp__cyberslots_browser_click'], status: 'completed' }),
+      msg({ id: 't3', kind: 'tool_call', toolKind: 'other', toolName: 'cs__cyberslots-computer__screenshot', title: 'cs__cyberslots-computer__screenshot', status: 'completed' }),
     ]);
     const txt = host.textContent ?? '';
     expect(txt).not.toContain('mcp__');
+    expect(txt).not.toContain('cs__');
     expect(txt).not.toContain('xd://');
     expect(txt).toContain('Wait');
     expect(txt).toContain('Browsed');
+    expect(txt).toContain('Screenshot');
   });
 
   it('思考收尾同口径：实时正文已写出（未落盘的正文尾巴 = 收尾证据）时不再报「思考中…」', () => {

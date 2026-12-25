@@ -43,14 +43,15 @@ function plain(line: string): string {
   return line.replace(/^[\s#>\-+]+/, '').replace(/\*\*/g, '');
 }
 
-/** 工具行文本：toolLabel 动词+对象为底，MCP 噪声（mcp__ 标识 / xd:// URI）不外显——
- *  verb/object 染 URI 时按 mcp__server__tool 命名约定还原工具名。 */
+/** 工具行文本：toolLabel 动词+对象为底，MCP 噪声（mcp__/cs__ 标识 / xd:// URI）不外显——
+ *  verb/object 染 URI 时按 mcp__/cs__server__tool 命名约定还原工具名。 */
 function toolLineText(m: Extract<RemoteMessage, { kind: 'tool_call' }>): string {
   const name = (m.toolName ?? '').toLowerCase();
   const { verb, object: rawObject } = toolLabel(m);
-  const clean = (v: string | undefined): string | undefined => (v && !v.includes('mcp__') && !v.includes('://') ? v : undefined);
+  const clean = (v: string | undefined): string | undefined =>
+    v && !v.includes('mcp__') && !v.includes('cs__') && !v.includes('://') ? v : undefined;
   const object = clean(rawObject);
-  const mcpTool = /^mcp__.+?__(.+)$/.exec(name)?.[1]?.replace(/_/g, ' ');
+  const mcpTool = /^(?:mcp|cs)__.+?__(.+)$/.exec(name)?.[1]?.replace(/_/g, ' ');
   if (mcpTool && !clean(verb)) return `${mcpTool.charAt(0).toUpperCase()}${mcpTool.slice(1)}${object ? ` ${object}` : ''}`;
   return object ? `${verb} ${object}` : verb;
 }

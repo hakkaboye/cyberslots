@@ -37,6 +37,7 @@ import {
   batchTaskOf,
   commandInfoFrom,
   goalInfoFrom,
+  isOmpMcpTool,
   isRecord,
   mapOmpTodoPhases,
   mapOmpTodos,
@@ -296,7 +297,10 @@ export function decodeOmpWireRecord(
       const args = isRecord(frame.args) ? frame.args : undefined;
       const intent = str(frame.intent);
       const readPath = toolName === 'read' ? str(args?.path) : undefined;
-      const rawTitle = readPath ?? intent?.split('\n', 1)[0]?.trim();
+      const rawTitle =
+        readPath ??
+        (intent?.split('\n', 1)[0]?.trim() || undefined) ??
+        (isOmpMcpTool(toolName) ? toolName : undefined);
       const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
       return [
         decodeOmpToolCardPayload({
@@ -316,7 +320,7 @@ export function decodeOmpWireRecord(
       if (!toolCallId) return [];
       const toolName = str(frame.toolName) ?? '';
       const text = resultText(frame.partialResult);
-      const rawTitle = text?.split('\n', 1)[0]?.trim();
+      const rawTitle = isOmpMcpTool(toolName) ? undefined : text?.split('\n', 1)[0]?.trim();
       const content = text !== undefined ? buildToolContent({ text }) : undefined;
       return [
         decodeOmpToolCardPayload({
@@ -335,7 +339,7 @@ export function decodeOmpWireRecord(
       if (!toolCallId) return [];
       const toolName = str(frame.toolName) ?? '';
       const text = resultText(frame.result);
-      const rawTitle = text?.split('\n', 1)[0]?.trim();
+      const rawTitle = isOmpMcpTool(toolName) ? undefined : text?.split('\n', 1)[0]?.trim();
       const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
       const detached = str(asyncJobOf(frame.result)?.state) === 'running';
       const isLoading = detached && toolName === 'task';

@@ -329,7 +329,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           id: uuid(),
           turnId: event.turnId,
           toolCallId: event.toolCallId,
-          title: event.title ?? (event.toolKind === 'task' || event.content?.subagent ? '' : event.toolCallId),
+          title: event.title ?? (event.toolKind === 'task' || event.content?.subagent ? '' : (event.toolName || event.toolCallId)),
           toolKind: event.toolKind ?? 'other',
           toolName: event.toolName,
           status: event.status ?? 'pending',

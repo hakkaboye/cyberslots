@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
+import { toolLabel } from '@shared/turnFold';
+import type { EngineEvent, UnifiedMessage } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
 import { QuestionKernelController, TurnLifecycleKernel } from '../ir';
@@ -566,6 +568,209 @@ describe('OmpTurnLifecycle', () => {
     } finally {
       removeListener();
       record.mockRestore();
+    }
+  });
+
+  it('locks host/MCP tool titles to toolName (or explicit intent) instead of pulling result text into title', () => {
+    const { tl, events } = setup();
+    tl.openTurn(false);
+
+    const receipt =
+      '[screenshot] 主屏图 1568x882（图坐标 0–1567, 0–881，传 space:"shot" 自动换算；桌面坐标 1920x1080，默认直传）\n第二行详情';
+
+    // 1. cs__* host tool without intent: start locks title=toolName, update/end never overwrite with result text
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-shot-1',
+      toolName: 'cs__cyberslots-computer__screenshot',
+      args: {},
+    });
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-shot-1',
+      toolName: 'cs__cyberslots-computer__screenshot',
+      partialResult: { content: [{ type: 'text', text: 'capturing...' }] },
+    });
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-shot-1',
+      toolName: 'cs__cyberslots-computer__screenshot',
+      result: { content: [{ type: 'text', text: receipt }] },
+      isError: false,
+    });
+
+    const shotUpserts = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === 'tc-shot-1',
+    );
+    expect(shotUpserts).toHaveLength(3);
+    expect(shotUpserts[0]).toMatchObject({ title: 'cs__cyberslots-computer__screenshot', status: 'in_progress' });
+    expect(shotUpserts[1]?.title).toBeUndefined();
+    expect(shotUpserts[2]).toMatchObject({
+      title: 'cs__cyberslots-computer__screenshot',
+      status: 'completed',
+      content: { text: receipt },
+    });
+
+    // 2. mcp__* tool with explicit intent keeps intent across end; whitespace-only intent falls back to toolName
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-mcp-intent',
+      toolName: 'mcp__cyberslots-browser__take_screenshot',
+      intent: '检查登录页布局\n附加行',
+      args: {},
+    });
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-mcp-intent',
+      toolName: 'mcp__cyberslots-browser__take_screenshot',
+      result: { content: [{ type: 'text', text: '[take_screenshot] 截图像素 1568x882' }] },
+      isError: false,
+    });
+    const intentEnd = events.filter((e) => e.type === 'tool.upsert' && e.toolCallId === 'tc-mcp-intent').at(-1);
+    expect(intentEnd).toMatchObject({
+      title: '检查登录页布局',
+      content: { text: '[take_screenshot] 截图像素 1568x882' },
+    });
+
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-mcp-blank-intent',
+      toolName: 'cs__cyberslots-computer__tree',
+      intent: '   \n  ',
+      args: {},
+    });
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-mcp-blank-intent',
+      toolName: 'cs__cyberslots-computer__tree',
+      result: { content: [{ type: 'text', text: '1|Chrome|Button|OK|10,20,30,40' }] },
+      isError: false,
+    });
+    const blankEnd = events.filter((e) => e.type === 'tool.upsert' && e.toolCallId === 'tc-mcp-blank-intent').at(-1);
+    expect(blankEnd).toMatchObject({
+      title: 'cs__cyberslots-computer__tree',
+      content: { text: '1|Chrome|Button|OK|10,20,30,40' },
+    });
+
+    // 3. Orphan tool_execution_end without start still falls back to toolName, never result text
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-shot-orphan',
+      toolName: 'cs__cyberslots-computer__screenshot',
+      result: { content: [{ type: 'text', text: receipt }] },
+      isError: false,
+    });
+    const orphanEnd = events.filter((e) => e.type === 'tool.upsert' && e.toolCallId === 'tc-shot-orphan').at(-1);
+    expect(orphanEnd).toMatchObject({
+      title: 'cs__cyberslots-computer__screenshot',
+      content: { text: receipt },
+    });
+
+    // 4. Orphan tool_execution_update without start (including mcp: colon form + async job railTitle)
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-orphan-upd',
+      toolName: 'mcp:demo:long_op',
+      partialResult: {
+        content: [{ type: 'text', text: 'raw progress output line 1' }],
+        details: { async: { jobId: 'job-mcp-1', state: 'running', type: 'mcp' } },
+      },
+    });
+    const orphanUpd = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === 'tc-orphan-upd',
+    );
+    expect(orphanUpd.at(-1)).toMatchObject({
+      title: 'mcp:demo:long_op',
+      content: { text: 'raw progress output line 1' },
+    });
+    const bgTaskEv = events.find(
+      (e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> =>
+        e.type === 'background.task.upsert' && e.task.link?.toolCallId === 'tc-orphan-upd',
+    );
+    expect(bgTaskEv?.task.title).toBe('mcp:demo:long_op');
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-orphan-upd',
+      toolName: 'mcp:demo:long_op',
+      result: { content: [{ type: 'text', text: 'done' }] },
+      isError: false,
+    });
+
+    // 5. Late tool_execution_update AFTER tool_execution_end must NOT overwrite locked intent or leak toolTitles
+    expect(tl.toolTitles.has('tc-mcp-intent')).toBe(false);
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-mcp-intent',
+      toolName: 'mcp__cyberslots-browser__take_screenshot',
+      partialResult: { content: [{ type: 'text', text: 'late update chunk' }] },
+    });
+    const lateUpd = events
+      .filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolCallId === 'tc-mcp-intent',
+      )
+      .at(-1);
+    expect(lateUpd?.title).toBeUndefined();
+    expect(tl.toolTitles.has('tc-mcp-intent')).toBe(false);
+
+    // 6. Native tool (read) remains unaffected
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-read-native',
+      toolName: 'read',
+      args: { path: 'src/index.ts' },
+    });
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-read-native',
+      toolName: 'read',
+      result: { content: [{ type: 'text', text: 'file contents' }] },
+      isError: false,
+    });
+    const nativeRead = events
+      .filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolCallId === 'tc-read-native',
+      )
+      .at(-1);
+    expect(nativeRead).toMatchObject({ title: 'src/index.ts', content: { text: 'file contents' } });
+
+    // 7. End-to-end OmpTurnLifecycle -> foldEvent -> toolLabel across host MCP tools
+    const e2eTools: Array<{ id: string; name: string; result: string; expected: { verb: string; object?: string } }> = [
+      { id: 'e2e-shot', name: 'cs__cyberslots-computer__screenshot', result: receipt, expected: { verb: 'Screenshot' } },
+      { id: 'e2e-list', name: 'cs__cyberslots-computer__list_windows', result: 'handle=1 title=Chrome', expected: { verb: 'List windows' } },
+      { id: 'e2e-term', name: 'cs__cyberslots-terminal__terminal_read', result: '$ npm test', expected: { verb: 'Terminal read' } },
+      { id: 'e2e-disp', name: 'cs__cyberslots-sessions__session_dispatch', result: '{"ok":true}', expected: { verb: 'Session dispatch' } },
+      {
+        id: 'e2e-xagent',
+        name: 'cs__cyberslots-agents__agent_spawn',
+        result: JSON.stringify({ ok: true, taskId: 'xt-42', engine: 'codex', role: 'auditor' }),
+        expected: { verb: 'Delegated', object: 'auditor · codex' },
+      },
+    ];
+    for (const item of e2eTools) {
+      tl.onToolStart({ type: 'tool_execution_start', toolCallId: item.id, toolName: item.name, args: {} });
+      tl.onToolEnd({
+        type: 'tool_execution_end',
+        toolCallId: item.id,
+        toolName: item.name,
+        result: { content: [{ type: 'text', text: item.result }] },
+        isError: false,
+      });
+    }
+    let folded: UnifiedMessage[] = [];
+    for (const ev of events) {
+      folded = foldMessages(folded, ev, { now: () => 1 });
+    }
+    for (const item of e2eTools) {
+      const msg = folded.find(
+        (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === item.id,
+      );
+      expect(msg, item.id).toBeDefined();
+      expect(toolLabel(msg!)).toEqual(item.expected);
+      expect(msg!.content?.text).toBe(item.result);
     }
   });
 });

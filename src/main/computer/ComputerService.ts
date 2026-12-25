@@ -75,6 +75,7 @@ import {
   decideGate,
   decideOwner,
   decideRemoteInputOwner,
+  formatPrimaryScreenshotNote,
   grantKey,
   isAutoApproveMode,
   summarizeArgs,
@@ -1159,13 +1160,7 @@ export class ComputerService {
             ),
           );
         }
-        const sc = this.lastShotScaleBySession.get(sessionId);
-        const note = sc
-          ? L(
-              `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}（shot 坐标有效 0–${sc.shotW - 1}，0–${sc.shotH - 1}，越界报错）。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`,
-              `[screenshot] Primary display ${sc.screenW}x${sc.screenH} -> scaled to ${sc.shotW}x${sc.shotH} (shot coords valid 0–${sc.shotW - 1}, 0–${sc.shotH - 1}; out-of-range throws an error). Pass space:"shot" in subsequent click/type/scroll calls to use this image's coordinates (auto-scaled to physical screen); tree element coordinates are already physical pixels.`,
-            )
-          : L('[screenshot] 已捕获主屏截图', '[screenshot] Primary screen screenshot captured');
+        const note = formatPrimaryScreenshotNote(this.lastShotScaleBySession.get(sessionId));
         return {
           content: [
             { type: 'image', data, mimeType: 'image/jpeg' },
