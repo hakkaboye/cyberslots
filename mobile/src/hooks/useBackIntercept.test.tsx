@@ -667,4 +667,59 @@ describe('useBackIntercept', () => {
       });
     }
   });
+
+  it('1→N 同帧切换（关闭 A 并同时打开 B+C）会先 replaceState 旧栈顶为 B 再 pushState C', async () => {
+    function SwitchHarness({ mode }: { mode: 'a' | 'bc' | 'b' }): JSX.Element | null {
+      useBackIntercept(mode === 'a', () => {}, { modal: 'lightbox' });
+      useBackIntercept(mode === 'bc' || mode === 'b', () => {}, { modal: 'workspace-files' });
+      useBackIntercept(mode === 'bc', () => {}, { modal: 'workspace-file-detail' });
+      return null;
+    }
+
+    const pushSpy = vi.spyOn(history, 'pushState');
+    const replaceSpy = vi.spyOn(history, 'replaceState');
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SwitchHarness mode="a" />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(history.state).toEqual({ modal: 'lightbox' });
+
+      pushSpy.mockClear();
+      replaceSpy.mockClear();
+      await act(async () => {
+        root.render(<SwitchHarness mode="bc" />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(replaceSpy).toHaveBeenCalledWith({ modal: 'workspace-files' }, '');
+      expect(pushSpy).toHaveBeenCalledTimes(1);
+      expect(pushSpy.mock.calls[0]?.[0]).toEqual({ modal: 'workspace-file-detail' });
+      expect(history.state).toEqual({ modal: 'workspace-file-detail' });
+
+      // 回退到 B 后主动关闭 B，history.state 匹配的正是 workspace-files
+      history.replaceState({ modal: 'workspace-files' }, '');
+      await act(async () => {
+        root.render(<SwitchHarness mode="b" />);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      backSpy.mockClear();
+      await act(async () => {
+        root.unmount();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(backSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      host.remove();
+    }
+  });
 });

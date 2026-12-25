@@ -129,19 +129,48 @@ export function WorkspaceFilesSheet({
   const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
   // 文件预览编辑态的未保存拦截（FilePreviewView 注册；无 guard 或无脏草稿时直接放行）。
   const leaveGuardRef = useRef<((proceed: () => void) => void) | null>(null);
-  const requestLeave = (proceed: () => void): void => {
+  const requestLeave = useCallback((proceed: () => void): void => {
     const g = leaveGuardRef.current;
     if (g) g(proceed);
     else proceed();
-  };
+  }, []);
   const registerLeaveGuard = useCallback((g: ((proceed: () => void) => void) | null): void => {
     leaveGuardRef.current = g;
   }, []);
+  const detailReqSeqRef = useRef(0);
+  const sheetAliveRef = useRef(true);
+  const sheetOpenRef = useRef(open);
+  const sheetSessionRef = useRef(sessionId);
+  sheetOpenRef.current = open;
+  sheetSessionRef.current = sessionId;
+  useEffect(() => {
+    detailReqSeqRef.current += 1;
+  }, [open, sessionId]);
+  useEffect(() => {
+    sheetAliveRef.current = true;
+    return () => {
+      sheetAliveRef.current = false;
+      detailReqSeqRef.current += 1;
+    };
+  }, []);
   // 文件/变更详情打开时，系统返回先回到文件树/变更列表，再关整个抽屉。
-  useBackIntercept(!!detail && open, () => requestLeave(() => setDetail(null)), { modal: 'workspace-file-detail' });
+  // 先递增请求代次：脏草稿确认框挂起期间，在飞 fs.resolve 不得覆盖待执行的返回/关闭回调。
+  useBackIntercept(
+    !!detail && open,
+    () => {
+      detailReqSeqRef.current += 1;
+      requestLeave(() => {
+        detailReqSeqRef.current += 1;
+        setDetail(null);
+      });
+    },
+    { modal: 'workspace-file-detail' },
+  );
   // 关闭整个抽屉时同步收起内部详情，避免“父弹层关了、子详情还挂在历史栈”的错位。
   const close = (): void => {
+    detailReqSeqRef.current += 1;
     requestLeave(() => {
+      detailReqSeqRef.current += 1;
       setDetail(null);
       onClose();
     });
@@ -161,20 +190,49 @@ export function WorkspaceFilesSheet({
    */
   const openDetailFile = useCallback(
     (raw: string): void => {
-      const go = (p: string): void => requestLeave(() => setDetail({ kind: 'file', path: p }));
+      const seq = ++detailReqSeqRef.current;
+      const reqSessionId = sessionId;
+      const go = (p: string): void =>
+        requestLeave(() => {
+          if (
+            seq !== detailReqSeqRef.current ||
+            !sheetAliveRef.current ||
+            !sheetOpenRef.current ||
+            sheetSessionRef.current !== reqSessionId
+          ) {
+            return;
+          }
+          setDetail({ kind: 'file', path: p });
+        });
       if (ABS_PATH_RE.test(raw)) {
         go(raw);
         return;
       }
       void (async () => {
         try {
-          const res = await client.call<RemoteFsResolveResult>('fs.resolve', { sessionId, path: raw }, 30_000);
+          const res = await client.call<RemoteFsResolveResult>('fs.resolve', { sessionId: reqSessionId, path: raw }, 30_000);
+          if (
+            seq !== detailReqSeqRef.current ||
+            !sheetAliveRef.current ||
+            !sheetOpenRef.current ||
+            sheetSessionRef.current !== reqSessionId
+          ) {
+            return;
+          }
           if (!res?.path) {
             showToast(translate('fileOpenNotFound', { path: raw }));
             return;
           }
           go(res.path);
         } catch (err) {
+          if (
+            seq !== detailReqSeqRef.current ||
+            !sheetAliveRef.current ||
+            !sheetOpenRef.current ||
+            sheetSessionRef.current !== reqSessionId
+          ) {
+            return;
+          }
           // 失败提示必须带上**原始引用**：只给一句「找不到该文件」时，用户无从区分
           // 「引用写错了 / 文件被删了」与「解析功能又坏了」——这正是本次实测的困惑点。
           // 主进程在 error.data.path 回带原始串；旧桌面没有该字段时回落调用点已知的 raw。
@@ -330,6 +388,7 @@ export function WorkspaceFilesSheet({
       setIgnored([]);
       setDirErrors({});
       setTreeTruncatedDirs(new Set());
+      detailReqSeqRef.current += 1;
       setDetail(null);
     }
     const t = setTimeout(() => void latestRefreshTreeRef.current(), 250);
@@ -347,9 +406,10 @@ export function WorkspaceFilesSheet({
     { enabled: open && roots.length > 0 },
   );
 
-  // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂。
+  // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂，同时作废此前在飞的 fs.resolve。
   useEffect(() => {
     if (open) {
+      detailReqSeqRef.current += 1;
       setDetail(null);
       if (initialTab) setTab(initialTab);
     }
@@ -452,7 +512,10 @@ export function WorkspaceFilesSheet({
             onClick={() => {
               haptics.impact('light');
               if (n.dir) toggleDir(n.path);
-              else setDetail({ kind: 'file', path: n.path });
+              else {
+                detailReqSeqRef.current += 1;
+                setDetail({ kind: 'file', path: n.path });
+              }
             }}
             className="flex w-full items-center gap-1.5 rounded-lg py-[3px] pr-2 text-left"
             style={{ paddingLeft: 6 + depth * 14, background: isActive ? 'var(--bg-active)' : undefined }}
@@ -701,7 +764,7 @@ export function WorkspaceFilesSheet({
 
   if (!meta || roots.length === 0) {
     return (
-      <Sheet open={open} onClose={close} dock dismissable={false} cardClassName="h-[82vh]">
+      <Sheet open={open} onClose={close} dock portal dismissable={false} cardClassName="h-[82vh]">
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">{translate('workspaceFilesTitle')}</span>
           <button
@@ -720,12 +783,18 @@ export function WorkspaceFilesSheet({
   }
 
   return (
-    <Sheet open={open} onClose={close} dock dismissable={false} cardClassName="h-[82vh]">
+    <Sheet open={open} onClose={close} dock portal dismissable={false} cardClassName="h-[82vh]">
       {detail ? (
         <>
           <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">
             <button
-              onClick={() => requestLeave(() => setDetail(null))}
+              onClick={() => {
+                detailReqSeqRef.current += 1;
+                requestLeave(() => {
+                  detailReqSeqRef.current += 1;
+                  setDetail(null);
+                });
+              }}
               className="flex items-center gap-1 rounded-xl bg-bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
             >
               {translate('backArrow')}
@@ -750,10 +819,13 @@ export function WorkspaceFilesSheet({
                 onAddToDraft={onAddToDraft}
                 onAddFileRef={onAddFileRef}
                 registerLeaveGuard={registerLeaveGuard}
-                // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（沿用离开拦截）。
-                onOpenFile={(p) => openDetailFile(p)}
+                // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（复用稳定回调保住 mdComponents memo）。
+                onOpenFile={openDetailFile}
                 // 磁盘文件已确认被删除（无未保存改动）→ 退回文件列表（桌面 onClose 同款）。
-                onRequestClose={() => setDetail(null)}
+                onRequestClose={() => {
+                  detailReqSeqRef.current += 1;
+                  setDetail(null);
+                }}
               />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={diffRefreshKey} gitState={detailGitState} />
@@ -767,6 +839,7 @@ export function WorkspaceFilesSheet({
               <button
                 onClick={() => {
                   haptics.selection();
+                  detailReqSeqRef.current += 1;
                   setTab('files');
                 }}
                 className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
@@ -780,6 +853,7 @@ export function WorkspaceFilesSheet({
               <button
                 onClick={() => {
                   haptics.selection();
+                  detailReqSeqRef.current += 1;
                   setTab('changes');
                 }}
                 className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
@@ -908,7 +982,10 @@ export function WorkspaceFilesSheet({
                         // 无影子基线文件（方案 1A .gitignore E2 文件 / git add -f 强跟文件 / 嵌套仓等）：
                         // 与桌面同构直接打开现盘文件预览，绝不打开伪全文 diff。
                         if (untracked) openDetailFile(c.path);
-                        else setDetail({ kind: 'diff', path: c.path });
+                        else {
+                          detailReqSeqRef.current += 1;
+                          setDetail({ kind: 'diff', path: c.path });
+                        }
                       }}
                       className={`flex w-full items-center gap-2.5 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover ${
                         mutedCard ? 'opacity-75' : ''

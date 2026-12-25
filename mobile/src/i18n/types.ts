@@ -764,7 +764,8 @@ export interface MobileOnlyTranslations {
   pushDeviceRemoveFailToast: string;
   syncingSettings: string;
   deviceInfo: string;
-  buildTime: string;
+  mobileVersion: string;
+  mobileBuildTime: string;
   checkUpdate: string;
   alreadyLatest: string;
   versionUpdateAvailable: string;
@@ -772,6 +773,9 @@ export interface MobileOnlyTranslations {
   updateLater: string;
   hostName: string;
   desktopVersion: string;
+  desktopBuildTime: string;
+  buildChannelLocal: string;
+  buildChannelRelease: string;
   protocolVersion: string;
   relayUrlText: string;
   deviceNameText: string;
@@ -1545,6 +1549,8 @@ export interface MobileOnlyTranslations {
   imagePrev: string;
   imageNext: string;
   imageCounter: string;
+  imageFullscreen: string;
+  openInWorkspaceFiles: string;
   loading: string;
   retry: string;
   success: string;
@@ -1999,6 +2005,7 @@ export interface MobileOnlyTranslations {
   discardAndReload: string;
   keepMyChanges: string;
   binaryNoPreview: string;
+  imageTooLargePreview: string;
   unsavedTitle: string;
   unsavedBody: string;
   saveAndExit: string;

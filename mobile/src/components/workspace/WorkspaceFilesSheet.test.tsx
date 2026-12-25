@@ -1,13 +1,24 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import { useI18nStore } from '../../i18n';
+import { resetBackInterceptForTest } from '../../hooks/useBackIntercept';
 import { WorkspaceFilesSheet } from './WorkspaceFilesSheet';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import type { SafeSessionMeta } from '../../rpc/protocol';
+
+const mounted: Array<{ root: Root; host: HTMLDivElement }> = [];
+
+function createHost() {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  mounted.push({ root, host });
+  return { root, host };
+}
 
 // 组件/服务文案已接入 i18n：jsdom 的 navigator.language 是 en-US，先把词典钉在中文再断言中文文案。
 beforeAll(() => {
@@ -17,9 +28,21 @@ beforeAll(() => {
 describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetBackInterceptForTest();
     useRemoteStore.setState({
       sessions: [],
     });
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      for (const item of mounted.splice(0)) {
+        item.root.unmount();
+        item.host.remove();
+      }
+    });
+    resetBackInterceptForTest();
+    vi.restoreAllMocks();
   });
 
   it('文件与变更弹窗不可通过向下滑动或点击遮罩关闭，仅可通过点击 X 按钮关闭', async () => {
@@ -47,15 +70,13 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       if (method === 'fs.gitStatus') {
         return { status: {}, ignored: [], truncated: false };
       }
-      if (method === 'session.changes') {
+      if (method === 'session.changesList') {
         return [];
       }
       return {};
     });
 
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
+    const { root } = createHost();
 
     await act(async () => {
       root.render(
@@ -82,7 +103,8 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     expect(onClose).not.toHaveBeenCalled();
 
     // 2. 测试向下滑动手势（onTouchStart / onTouchMove / onTouchEnd）不会触发 onClose
-    const card = overlay.querySelector('div') as HTMLDivElement;
+    // 事件处理器挂在内层 cardRef（div > div），不能派发在外层 trackRef 上以免假绿
+    const card = overlay.querySelector('div > div') as HTMLDivElement;
     expect(card).toBeTruthy();
     await act(async () => {
       const touchStart = new CustomEvent('touchstart', { bubbles: true });
@@ -105,9 +127,6 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       closeBtn.click();
     });
     expect(onClose).toHaveBeenCalledTimes(1);
-
-    await act(async () => root.unmount());
-    host.remove();
   });
 
   it('无工作目录空状态下同样支持点击 X 按钮关闭', async () => {
@@ -128,9 +147,7 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       updatedAt: Date.now(),
     };
 
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
+    const { root } = createHost();
 
     await act(async () => {
       root.render(
@@ -153,9 +170,6 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       closeBtn.click();
     });
     expect(onClose).toHaveBeenCalledTimes(1);
-
-    await act(async () => root.unmount());
-    host.remove();
   });
 
   it('传入 initialTab="changes" 时首屏直接展示变更列表 Tab', async () => {
@@ -185,9 +199,7 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       return {};
     });
 
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
+    const { root } = createHost();
 
     await act(async () => {
       root.render(
@@ -208,14 +220,11 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     expect(document.body.textContent).toContain('−1');
 
     // 验证变更状态标记（M/A/D）持有 leading-none，与 DiffStat 行高同构（11px），消除垂直居中错位
-    const statusBadge = Array.from(host.querySelectorAll('span')).find((s) => s.textContent?.trim() === 'M');
+    const statusBadge = Array.from(document.body.querySelectorAll('span')).find((s) => s.textContent?.trim() === 'M');
     expect(statusBadge).not.toBeUndefined();
     expect(statusBadge?.className).toContain('leading-none');
     expect(statusBadge?.className).toContain('font-mono');
     expect(statusBadge?.className).toContain('text-[11px]');
-
-    await act(async () => root.unmount());
-    host.remove();
   });
 
   it('文件与变更 Tab 按钮持有正确的 rounded-lg 与 padding 样式类名', async () => {
@@ -238,9 +247,7 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
 
     vi.spyOn(client, 'call').mockImplementation(async () => ({}));
 
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
+    const { root } = createHost();
 
     await act(async () => {
       root.render(
@@ -254,7 +261,7 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
       );
     });
 
-    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('button'));
+    const buttons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'));
     const fileTab = buttons.find((b) => b.textContent?.trim() === '文件');
     const changesTab = buttons.find((b) => b.textContent?.includes('变更'));
 
@@ -269,8 +276,5 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     expect(changesTab?.className).toContain('px-3');
     expect(changesTab?.className).toContain('py-1');
     expect(changesTab?.className).toContain('text-[12px]');
-
-    await act(async () => root.unmount());
-    host.remove();
   });
 });
