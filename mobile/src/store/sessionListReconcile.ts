@@ -4,8 +4,13 @@ import {
   type PendingSessionTitle,
   type SessionTitleVersion,
 } from '@shared/sessionTitle';
+import {
+  forgetStreamExpansionForSession,
+  getStreamExpansionResetGen,
+} from '@shared-ui/hooks/streamExpansionStore';
 
 import type { SessionSummary } from '../rpc/protocol';
+import { isSessionBuried } from './remoteStoreHelpers';
 
 /** 旧桌面（`session.rename` 只回 `{}`）的本地改名账（纯内存，不持久化）：
  *  服务端不提供标题版本号，随后到达的无版本 session.list / session.updated 会把
@@ -16,6 +21,49 @@ export const pendingSessionTitles = new Map<string, PendingSessionTitle>();
 /** 仅供单测：清空 pending 改名账（模块级状态会跨用例保留）。 */
 export function __resetPendingSessionTitlesForTest(): void {
   pendingSessionTitles.clear();
+  resetSessionListReconcileState();
+}
+
+/** 已通过成对权威全量对账（`resolveRefreshAllPatch` 中 `session.list` + `session.listArchived` 同轮均成功）
+ *  观测到的受管会话集合：
+ *  - 天然不包含赛马角色会话与 Sidechat，绝不误清；
+ *  - 单列表刷新（归档页单独拉 `listArchived` / 独立 `refreshSessions`）、`!aR.ok` 失败回退、
+ *    过期 `superseded` 回包与 5s 归档墓碑窗口期均不触发清理，彻底杜绝归档/还原/抖动误清。 */
+let observedManagedSessionIds = new Set<string>();
+let observedResetGen = -1;
+let pairedArchivedSeq = 0;
+let pendingPairedArchived: { seq: number; epoch: number; ids: Set<string> } | null = null;
+
+function syncObservedResetGen(): void {
+  const gen = getStreamExpansionResetGen();
+  if (observedResetGen !== gen) {
+    observedResetGen = gen;
+    observedManagedSessionIds.clear();
+    pendingPairedArchived = null;
+  }
+}
+
+/** 切宿主/解绑/吊销时清空列表对账快照。 */
+export function resetSessionListReconcileState(): void {
+  observedManagedSessionIds.clear();
+  pendingPairedArchived = null;
+  observedResetGen = getStreamExpansionResetGen();
+}
+
+function reconcileObservedSessionsWithUnion(visibleIds: Iterable<string>, archivedIds: Iterable<string>): void {
+  const liveUnion = new Set<string>(archivedIds);
+  for (const id of visibleIds) liveUnion.add(id);
+  const nextObserved = new Set<string>(liveUnion);
+  for (const id of observedManagedSessionIds) {
+    if (liveUnion.has(id)) continue;
+    // 单次采样 5s 墓碑态，消除两次轮询跨过到期边界的窗口撕裂。
+    if (isSessionBuried(id)) {
+      nextObserved.add(id);
+    } else {
+      forgetStreamExpansionForSession(id);
+    }
+  }
+  observedManagedSessionIds = nextObserved;
 }
 
 /** 仅供单测：读取 pending 改名账当前标题。 */
@@ -39,7 +87,17 @@ export function mergeVisibleSessions<T extends SessionTitleVersion & { id: strin
   current: readonly T[],
   incoming: readonly T[],
 ): T[] {
-  return mergeSessionListTitles(current, incoming, pendingSessionTitles);
+  const merged = mergeSessionListTitles(current, incoming, pendingSessionTitles);
+  syncObservedResetGen();
+  const paired = pendingPairedArchived;
+  pendingPairedArchived = null;
+  if (paired && isCurrentArchivedListEpoch(paired.epoch)) {
+    reconcileObservedSessionsWithUnion(
+      merged.map((s) => s.id),
+      paired.ids,
+    );
+  }
+  return merged;
 }
 
 export function mergeArchivedSessions<T extends SessionTitleVersion & { id: string }>(
@@ -110,8 +168,21 @@ export function archivedPatchFor(
   current: SessionSummary[],
   incoming: SessionSummary[],
 ): { archivedSessions?: SessionSummary[]; archivedLoaded?: true } {
+  syncObservedResetGen();
+  pendingPairedArchived = null;
   if (!isCurrentArchivedListEpoch(epoch)) return {};
-  return { archivedSessions: mergeArchivedSessions(current, incoming), archivedLoaded: true };
+  const merged = mergeArchivedSessions(current, incoming);
+  // 仅当入参为新拉取的权威归档快照（`incoming !== current`；`!aR.ok` 失败回退时二者同引用）时，
+  // 暂存本轮归档集合供同轮 `resolveRefreshAllPatch` 内的 `mergeVisibleSessions` 成对对账；
+  // 若本轮被 superseded / `!sR.ok` / `!sessionsApplied` 短路，微任务自动清空暂存。
+  if (incoming !== current) {
+    const seq = ++pairedArchivedSeq;
+    pendingPairedArchived = { seq, epoch, ids: new Set(merged.map((s) => s.id)) };
+    queueMicrotask(() => {
+      if (pendingPairedArchived?.seq === seq) pendingPairedArchived = null;
+    });
+  }
+  return { archivedSessions: merged, archivedLoaded: true };
 }
 
 export interface RefreshArchivedDeps {

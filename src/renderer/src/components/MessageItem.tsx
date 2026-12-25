@@ -169,7 +169,16 @@ function MessageItem({
     }
 
     case 'thinking':
-      return <ThinkingBlock text={msg.text} streaming={msg.streaming} createdAt={msg.createdAt} durationMs={msg.durationMs} />;
+      return (
+        <ThinkingBlock
+          scopeKey={sessionId}
+          msgId={msg.id}
+          text={msg.text}
+          streaming={msg.streaming}
+          createdAt={msg.createdAt}
+          durationMs={msg.durationMs}
+        />
+      );
 
     case 'tool_call':
       return <ToolCallItem msg={msg} sessionId={sessionId} />;

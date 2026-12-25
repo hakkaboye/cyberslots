@@ -1009,7 +1009,10 @@ export default function RaceLaneSheet({
         <StreamPane
           items={items}
           ctx={ctx}
-          scrollKey={anchorMessageId ? `${laneKey}:${anchorMessageId}` : laneKey}
+          scrollKey={(() => {
+            const sessionLaneKey = sessionId ? `${laneKey}:${sessionId}` : laneKey;
+            return anchorMessageId ? `${sessionLaneKey}:${anchorMessageId}` : sessionLaneKey;
+          })()}
           hasOlder={hasOlder}
           loadingOlder={loadingOlder}
           onLoadOlder={handleLoadOlder}

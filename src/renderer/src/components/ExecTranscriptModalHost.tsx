@@ -26,6 +26,7 @@ import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
+import { subagentExpansionScopeKey } from '@shared-ui/hooks/useStreamExpansion';
 import { useChatStore } from '../store/chatStore';
 import { useLiveTailStore } from '../store/chatStoreLiveTail';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
@@ -331,6 +332,11 @@ export default function ExecTranscriptModalHost({
   // 关窗动画（modal-scale-out）需要组件在 open=false 后仍挂一拍：目标一清就 return null
   // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容；
   // 动画结束后定时清空 lastShown.current，避免大转录 entries 在关窗后常驻堆内存。
+  const isBatchTaskMember = Boolean(mine?.batchMember) || legacyBatch;
+  const activeExpansionScopeKey = subagentExpansionScopeKey(
+    sessionId,
+    kind === 'task' && !isBatchTaskMember ? msgId : agentId ? `${msgId}:${agentId}` : msgId,
+  );
   const shown = useMemo(() => {
     if (!mine) return null;
     if (kind === 'swarm') {
@@ -551,6 +557,7 @@ export default function ExecTranscriptModalHost({
             taskPrompt={taskPrompt}
             taskPromptTruncated={msg.content?.taskPromptTruncated}
             sessionId={sessionId}
+            expansionScopeKey={activeExpansionScopeKey}
             after={
               showSummary ? (
                 <div className="border-t border-line pt-2">
@@ -623,10 +630,18 @@ export default function ExecTranscriptModalHost({
     taskDeferredIdentity,
     shouldFetchDeferred,
     sessionId,
+    activeExpansionScopeKey,
     t,
   ]);
-  const lastShown = useRef<{ key: string; view: NonNullable<typeof shown> } | null>(null);
-  if (shown && targetKey) lastShown.current = { key: targetKey, view: shown };
+  const lastShown = useRef<{
+    key: string;
+    sessionId: string;
+    expansionScopeKey: string;
+    view: NonNullable<typeof shown>;
+  } | null>(null);
+  if (shown && targetKey) {
+    lastShown.current = { key: targetKey, sessionId, expansionScopeKey: activeExpansionScopeKey, view: shown };
+  }
   const [, setReleasedTick] = useState(0);
   useEffect(() => {
     // 仅在 store 目标真正关闭（mine === null）后才按离场动画时长回收快照；
@@ -667,10 +682,15 @@ export default function ExecTranscriptModalHost({
     : null;
   // 新目标尚无消息数据时也按该目标键写入占位快照，防止立即关闭 B 时离场动画闪回上一个目标 A。
   if (!shown && !matchedSnapshot && placeholderView && targetKey) {
-    lastShown.current = { key: targetKey, view: placeholderView };
+    lastShown.current = { key: targetKey, sessionId, expansionScopeKey: activeExpansionScopeKey, view: placeholderView };
   }
   const view = shown ?? matchedSnapshot ?? placeholderView;
   if (!view) return null;
+  const snapshot = matchedSnapshot ? lastShown.current : null;
+  const effectiveSessionId = shown ? sessionId : (snapshot?.sessionId ?? sessionId);
+  const effectiveExpansionScopeKey = shown
+    ? activeExpansionScopeKey
+    : (snapshot?.expansionScopeKey ?? activeExpansionScopeKey);
   // task 卡：结果摘要与转录正文同源时不重复渲染（与卡内 `!receipt` 同款判据）。
   /** 停止 = 一次取消这张卡聚合的全部运行中子代理（引擎按 id 硬杀；已结束的 no-op）。 */
   const handleCancel = async (): Promise<void> => {
@@ -711,7 +731,8 @@ export default function ExecTranscriptModalHost({
       allowStructuredOutputFallback={view.allowStructuredOutputFallback}
       receipt={view.receipt}
       statsPresent={view.statsPresent}
-      sessionId={sessionId}
+      sessionId={effectiveSessionId}
+      expansionScopeKey={effectiveExpansionScopeKey}
       notice={view.notice}
       canCancel={canCancel}
       cancelBusy={cancelBusy || cancelRequested}

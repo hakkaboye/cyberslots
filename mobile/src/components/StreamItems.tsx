@@ -120,6 +120,8 @@ export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: Re
     return (
       <StreamFoldContext.Provider value={ctx.fold ?? STANDARD_FOLD_DEFAULTS_MOBILE}>
         <WorkedForRow
+          workedKey={it.key}
+          anchorId={it.anchorId}
           durationMs={it.durationMs}
           stageCount={it.stageCount}
           items={it.items}

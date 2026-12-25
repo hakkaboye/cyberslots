@@ -81,9 +81,11 @@ const TRANSCRIPT_LEAVES: TranscriptLeaves = { Collapsible, EditCard, ShellCard, 
 export function SubagentTranscriptBody(props: TranscriptPaneProps): JSX.Element | null {
   // 子代理转录固定标准折叠档：卡内与大窗都挂在 MessageList 之下，必须显式重置，
   // 否则会继承主对话的「详细过程」默认值（契约 670：转录侧不跟随主对话策略）。
+  // 按 expansionScopeKey 切实例：同一宿主切换到另一个子代理作用域时立即重置内部
+  // Collapsible / TailWindowed / 贴底状态，不播前一个子代理的 240ms 收拢残影。
   return (
     <StreamFoldContext.Provider value={STANDARD_FOLD_DEFAULTS_DESKTOP}>
-      <TranscriptPane {...props} leaves={TRANSCRIPT_LEAVES} />
+      <TranscriptPane key={props.expansionScopeKey || 'local'} {...props} leaves={TRANSCRIPT_LEAVES} />
     </StreamFoldContext.Provider>
   );
 }
@@ -147,6 +149,7 @@ export function SubagentTranscript({
   stats,
   allowStructuredOutputFallback = false,
   sessionId,
+  expansionScopeKey,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
@@ -163,6 +166,8 @@ export function SubagentTranscript({
   allowStructuredOutputFallback?: boolean;
   /** 行内代码/链接的文件预览通道（与卡内摘要段同口径；必填以免漏传静默退化）。 */
   sessionId: string;
+  /** 展开现场的跨卸载作用域键（卡内与大窗共用同一子代理键）。 */
+  expansionScopeKey?: string;
 }): JSX.Element | null {
   const t = useT();
   const hasContent = Boolean(entries.length || taskPrompt || stats);
@@ -195,6 +200,7 @@ export function SubagentTranscript({
         taskPrompt={taskPrompt}
         taskPromptTruncated={taskPromptTruncated}
         sessionId={sessionId}
+        expansionScopeKey={expansionScopeKey}
         after={
           /* 卡内没有回执信息（回执判断在 `TaskCard` 外层）→ 传 `receipt: undefined`，
              逐字保持既有行为；三处同源判据见 `@shared/subagentTranscript`。 */
@@ -232,6 +238,7 @@ export function SubagentTranscriptModal({
   receipt,
   statsPresent,
   sessionId,
+  expansionScopeKey,
   notice,
   canCancel,
   cancelBusy,
@@ -263,6 +270,8 @@ export function SubagentTranscriptModal({
   /** 卡上是否已带结构化用量统计（控制 `<usage>` 尾注去重剥离）。 */
   statsPresent?: boolean;
   sessionId: string;
+  /** 展开现场的跨卸载作用域键（与卡内视图共用同一子代理键）。 */
+  expansionScopeKey?: string;
   /** 降级/不可得说明（契约 225）：模态内如实呈现，勿被模态遮罩吞掉。 */
   notice?: string;
   /** 单独停止（仅后台运行态）：能力由数据在场判定（卡上有引擎侧 ids），
@@ -351,6 +360,7 @@ export function SubagentTranscriptModal({
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {bodyOverride ?? (
             <SubagentTranscriptBody
+              key={expansionScopeKey || 'default'}
               entries={entries}
               closed={closed}
               className="min-h-0 flex-1"
@@ -359,6 +369,7 @@ export function SubagentTranscriptModal({
               taskPrompt={taskPrompt}
               taskPromptTruncated={taskPromptTruncated}
               sessionId={sessionId}
+              expansionScopeKey={expansionScopeKey}
               notice={notice}
               after={
                 shouldRenderSubagentResult({ summary: effectiveSummary, taskPrompt, entries, receipt, statsPresent }) ? (

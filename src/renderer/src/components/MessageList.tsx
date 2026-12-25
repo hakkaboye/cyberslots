@@ -14,12 +14,17 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { toolGroupSummary } from '@shared/turnFold';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
+import {
+  resolveWorkedExpansionId,
+  useStreamExpansion,
+  useThinkingOverrides,
+} from '@shared-ui/hooks/useStreamExpansion';
 import { useChatStore } from '../store/chatStore';
 import { antigravityModelsForSession } from '../store/antigravityCatalogLoader';
 import { useLatchedNearViewport } from '../hooks/useLatchedNearViewport';
@@ -356,6 +361,8 @@ function MessageList({
                     data-message-ids={it.entries.map((e) => e.id).join(' ')}
                   >
                     <ToolGroupMemo
+                      sessionId={sessionId}
+                      groupId={it.id}
                       entries={it.entries}
                       holdOpen={it.holdOpen}
                       awaiting={status === 'awaiting'}
@@ -372,6 +379,8 @@ function MessageList({
                     data-worked-group=""
                   >
                     <WorkedForMemo
+                      workedKey={it.key}
+                      anchorId={it.anchorId}
                       durationMs={it.durationMs}
                       stageCount={it.stageCount}
                       items={it.items}
@@ -410,6 +419,8 @@ const WORKED_PLACEHOLDER_MAX_PX = 3000;
 /** 已结束回合的过程总折叠行：一行 “Worked for Xm Xs”，点开还原现有
  *  分组明细（Thought / Read / Ran 等分组摘要两级折叠都保留）。样式对齐 ToolSummary。 */
 function WorkedFor({
+  workedKey,
+  anchorId,
   durationMs,
   stageCount,
   items,
@@ -420,6 +431,8 @@ function WorkedFor({
   highlightId,
   highlightNonce,
 }: {
+  workedKey: string;
+  anchorId?: string;
   durationMs?: number;
   stageCount?: number;
   items: RenderItem[];
@@ -431,18 +444,68 @@ function WorkedFor({
   highlightNonce?: number;
 }): JSX.Element {
   // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开，用户点过的永远听用户的
-  // （搜索定位/高亮命中仍会把节点设为展开，逻辑不变，契约 725）。
+  // （搜索定位/高亮命中以局部瞬态展开，不写穿跨会话缓存，守住契约 725 与 746）；跨会话保留现场。
   const { workedOpen } = useFoldDefaults();
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? workedOpen;
+  const lastItemId = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const ids = renderItemIds(items[i]!);
+      if (ids.length > 0) return ids[ids.length - 1];
+    }
+    return undefined;
+  }, [items]);
+  const expansionItemId = resolveWorkedExpansionId(workedKey, stageCount, lastItemId, anchorId);
+  const [userOpen, setUserOpen] = useStreamExpansion(sessionId, 'worked', expansionItemId);
   const containsHighlight = highlightId != null && items.some((it) => renderItemIds(it).includes(highlightId));
-  useEffect(() => {
-    if (containsHighlight) setUserOpen(true);
-  }, [containsHighlight, highlightNonce]);
-  // 长会话性能：仅「详细过程档的默认展开」（用户没点过、不含搜索命中）走懒挂载 ——
+  const baseOpen = userOpen ?? workedOpen;
+  const identity = `${sessionId}\u0000${expansionItemId ?? ''}`;
+  const [locateOpen, setLocateOpen] = useState(() => containsHighlight && !baseOpen);
+  // 详细过程档下定位离屏 WorkedFor 时，200ms 后 ChatView 消费 searchHighlight 置 null；
+  // 仅锁存「已因定位挂载过真实正文」（不改 open、不写缓存），防止平滑滚动未达前被卸载回占位块（契约 725）。
+  const [highlightMounted, setHighlightMounted] = useState(containsHighlight);
+  const locateSig = containsHighlight ? `${highlightId}:${highlightNonce ?? ''}` : null;
+  const locateGuardRef = useRef<{ identity: string; sig: string | null }>({
+    identity,
+    sig: containsHighlight ? locateSig : null,
+  });
+  useLayoutEffect(() => {
+    const prev = locateGuardRef.current;
+    if (prev.identity !== identity) {
+      locateGuardRef.current = {
+        identity,
+        sig: containsHighlight ? locateSig : null,
+      };
+      setLocateOpen(containsHighlight && !baseOpen);
+      setHighlightMounted(containsHighlight);
+      return;
+    }
+    if (containsHighlight) setHighlightMounted(true);
+    if (baseOpen) setLocateOpen(false);
+    if (!containsHighlight) {
+      locateGuardRef.current.sig = null;
+      return;
+    }
+    if (locateSig === prev.sig) return;
+    locateGuardRef.current.sig = locateSig;
+    if (!baseOpen) setLocateOpen(true);
+  }, [identity, containsHighlight, locateSig, baseOpen]);
+  const open = locateOpen || baseOpen;
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      // 合上标准档下由搜索定位临时展开且用户从未写过缓存的折叠项：只清局部瞬态，
+      // 不往全局缓存写 false（防止后续切详细过程档被误锁折叠，守住契约 746）。
+      if (!next && locateOpen && userOpen === null && !workedOpen) {
+        setLocateOpen(false);
+        return;
+      }
+      setLocateOpen(false);
+      setUserOpen(next);
+    },
+    [locateOpen, userOpen, workedOpen, setUserOpen],
+  );
+  // 长会话性能：仅「详细过程档的默认展开」（用户没点过、从未命中定位）走懒挂载 ——
   // 先放定高占位，接近可视区才挂真实明细，挂上即锁存不再卸载。用户手动展开、
   // 搜索定位、标准档均立即挂载，行为不变。
-  const deferBody = userOpen === null && workedOpen && !containsHighlight;
+  const deferBody = userOpen === null && !locateOpen && !highlightMounted && workedOpen && !containsHighlight;
   const [nearRef, near] = useLatchedNearViewport(deferBody);
   const showBody = !deferBody || near;
   return (
@@ -450,7 +513,7 @@ function WorkedFor({
       durationMs={durationMs}
       stageCount={stageCount}
       open={open}
-      onOpenChange={setUserOpen}
+      onOpenChange={handleOpenChange}
       contentClassName="mt-2 flex flex-col gap-3"
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
     >
@@ -467,6 +530,8 @@ function WorkedFor({
           // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
           <div key={it.key} data-worked-group="" data-message-ids={renderItemIds(it).join(' ')}>
             <WorkedForMemo
+              workedKey={it.key}
+              anchorId={it.anchorId}
               durationMs={it.durationMs}
               stageCount={it.stageCount}
               items={it.items}
@@ -495,7 +560,7 @@ function WorkedFor({
             data-msg-id={it.entries[0]!.id}
             data-message-ids={it.entries.map((e) => e.id).join(' ')}
           >
-            <ToolGroupMemo entries={it.entries} highlightId={highlightId} highlightNonce={highlightNonce} />
+            <ToolGroupMemo sessionId={sessionId} groupId={it.id} entries={it.entries} highlightId={highlightId} highlightNonce={highlightNonce} />
           </div>
         ),
       )}
@@ -505,6 +570,8 @@ function WorkedFor({
 
 const WorkedForMemo = memo(WorkedFor, (prev, next) => {
   if (
+    prev.workedKey !== next.workedKey ||
+    prev.anchorId !== next.anchorId ||
     prev.durationMs !== next.durationMs ||
     prev.stageCount !== next.stageCount ||
     prev.sessionId !== next.sessionId ||
@@ -538,6 +605,8 @@ const WorkedForMemo = memo(WorkedFor, (prev, next) => {
  *  分类 / 入组 / 摘要 / 快照签名全部读 @shared/toolPresentation 与
  *  @shared/turnFold，端内只做呈现映射（契约 202/431）。 */
 function ToolGroup({
+  sessionId,
+  groupId,
   entries,
   holdOpen = false,
   awaiting = false,
@@ -545,6 +614,8 @@ function ToolGroup({
   highlightId,
   highlightNonce,
 }: {
+  sessionId: string;
+  groupId: string;
   entries: GroupEntry[];
   holdOpen?: boolean;
   awaiting?: boolean;
@@ -561,56 +632,121 @@ function ToolGroup({
   // 共享投影撤销 holdOpen，这里只观察到 true→false 的单次收拢。
   const windowOpen = active || holdOpen;
 
-  // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树：用户手动展开的
-  // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。因此把两个
-  // 视图的展开状态都提升到 ToolGroup 级，边界切换不再吞掉用户展开。
-  // 用 Record 保存每条 thinking 的用户显式开合（默认态之外），天然支持
-  // 多条思考同时展开 —— 点开历史思考不会挤掉正在流式自动展开的思考。
-  // 折叠默认值（详细过程档：摘要默认展开、完成时不播收拢动画）。
+  // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树，切会话或折入 Worked for
+  // 也会重挂载组件。展开偏好（含活动窗「展开全部」与思考展开）由跨卸载共享缓存按
+  // `(sessionId, groupId/thinkingId)` 持有：边界切换与会话切换都不吞用户选择。
   const { toolSummaryOpen, settleCollapse } = useFoldDefaults();
   // 「默认值 + 用户覆盖」：null = 没点过（跟随档位），true/false = 用户显式选择。
-  const [summaryUserOpen, setSummaryUserOpen] = useState<boolean | null>(null);
-  const summaryOpen = summaryUserOpen ?? toolSummaryOpen;
+  const [summaryUserOpen, setSummaryUserOpen] = useStreamExpansion(sessionId, 'group', groupId);
+  const thinkingIds = useMemo(
+    () => entries.filter((e): e is ThinkMsg => e.kind === 'thinking').map((e) => e.id),
+    [entries],
+  );
+  const [thinkOverrides, setThinkOverride] = useThinkingOverrides(sessionId, thinkingIds);
+  const hasExpandedThinking = thinkingIds.some((id) => thinkOverrides[id] === true);
+  // 仅展开过组内思考（未点 showAll）时，封口首帧即以展开态挂载 Collapsible（零 0fr 闪烁），
+  // 且后台封口/直接折入 Worked for 后重挂也能承接；手动收起（summaryUserOpen === false）优先。
+  const baseSummaryOpen = summaryUserOpen ?? (hasExpandedThinking ? true : toolSummaryOpen);
   const containsHighlight = highlightId != null && entries.some((e) => e.id === highlightId);
-  useEffect(() => {
-    if (containsHighlight && !windowOpen) {
-      setSummaryUserOpen(true);
-      setCollapsing(false);
-    }
-  }, [containsHighlight, windowOpen, highlightNonce]);
-  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
-  const setThinkOverride = (id: string, open: boolean): void => {
-    setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
-  };
+  const groupIdentity = `${sessionId}\u0000${groupId}`;
+  const [locateOpen, setLocateOpen] = useState(() => containsHighlight && !windowOpen && !baseSummaryOpen);
+  const locateSig = containsHighlight && !windowOpen ? `${highlightId}:${highlightNonce ?? ''}` : null;
+  const locateGuardRef = useRef<{ identity: string; sig: string | null }>({
+    identity: groupIdentity,
+    sig: containsHighlight && !windowOpen ? locateSig : null,
+  });
   // 运行期 true→false 的单次阻尼收拢：顶栏立即换成可交互摘要，旧预览窗
   // 220ms 收起后卸载。冷启动/历史首屏（prev=false）不播动画。
   const [collapsing, setCollapsing] = useState(false);
 
-  // 组从展开收拢为摘要的那一刻，若用户正展开着任意一条思考，直接落定到
-  // 打开摘要，让正在阅读的正文连续可见（不播放自动收拢、不先闪一帧折叠）。
-  // useLayoutEffect 与本次渲染同帧修正。
-  const prevWindowOpen = useRef(windowOpen);
   useLayoutEffect(() => {
-    const wasOpen = prevWindowOpen.current;
-    prevWindowOpen.current = windowOpen;
-    if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（任一思考被手动展开 / 命中定位高亮）：直接落定，不播自动收拢。
-    if (containsHighlight || Object.values(thinkOverrides).some(Boolean)) {
-      setSummaryUserOpen(true);
+    const prev = locateGuardRef.current;
+    if (prev.identity !== groupIdentity) {
+      locateGuardRef.current = {
+        identity: groupIdentity,
+        sig: containsHighlight && !windowOpen ? locateSig : null,
+      };
+      setLocateOpen(containsHighlight && !windowOpen && !baseSummaryOpen);
       return;
     }
-    // 用户此前已展开摘要：保持（不写覆盖、不播动画）。
-    if (summaryUserOpen === true) return;
+    if (baseSummaryOpen) setLocateOpen(false);
+    if (!containsHighlight || windowOpen) {
+      locateGuardRef.current.sig = null;
+      return;
+    }
+    if (locateSig === prev.sig) return;
+    locateGuardRef.current.sig = locateSig;
+    setCollapsing(false);
+    if (!baseSummaryOpen) setLocateOpen(true);
+  }, [groupIdentity, containsHighlight, windowOpen, locateSig, baseSummaryOpen]);
+
+  // 组从展开收拢为摘要的那一刻，若用户已点击展开活动窗全部步骤、或正展开着任意一条思考，
+  // 直接落定到打开摘要，让正在阅读的内容连续可见（不播放自动收拢、不先闪一帧折叠）。
+  // 同时绑定 `(sessionId, groupId)` 身份，防止复用组件实例切换会话时串态误播收拢动画。
+  const prevWindowOpen = useRef<{ identity: string; open: boolean }>({
+    identity: groupIdentity,
+    open: windowOpen,
+  });
+  useLayoutEffect(() => {
+    const prev = prevWindowOpen.current;
+    const sameIdentity = prev.identity === groupIdentity;
+    const wasOpen = sameIdentity && prev.open;
+    prevWindowOpen.current = { identity: groupIdentity, open: windowOpen };
+    if (!sameIdentity) {
+      setCollapsing(false);
+    }
+    // 标准档下非活动窗且组内仍有用户展开的思考：锁存 group=true（随后合上思考不致整组坍塌）。
+    if (!windowOpen && !toolSummaryOpen && summaryUserOpen === null && hasExpandedThinking) {
+      setSummaryUserOpen(true);
+    }
+    if (!wasOpen || windowOpen) return;
+    // 实际封口态保持展开（含用户展开活动窗、组内有展开思考且未被显式收起、详细档默认展开）或命中定位高亮：直接落定，不播自动收拢。
+    if (baseSummaryOpen || containsHighlight) {
+      if (containsHighlight && !baseSummaryOpen) setLocateOpen(true);
+      return;
+    }
     // 详细过程档：不播 220ms 阻尼收拢，摘要按默认值落定展开（不出现 DampedCollapse）；
     // 已显式收起过的摘要仍听用户的（`summaryUserOpen === false` 落到这里也只是不播动画）。
     if (!settleCollapse) return;
     setCollapsing(true);
-  }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
+  }, [groupIdentity, windowOpen, toolSummaryOpen, summaryUserOpen, hasExpandedThinking, baseSummaryOpen, containsHighlight, settleCollapse, setSummaryUserOpen]);
   useEffect(() => {
     if (!collapsing) return;
     const id = setTimeout(() => setCollapsing(false), 220);
     return () => clearTimeout(id);
   }, [collapsing]);
+
+  const summaryOpen = locateOpen || baseSummaryOpen;
+  // 活动窗收起回 3 行滚动态等价于「撤销全展回到默认（null）」，不误锁后续切详细过程档（契约 746）。
+  const handleShowAllChange = useCallback(
+    (open: boolean) => {
+      setSummaryUserOpen(open ? true : null);
+    },
+    [setSummaryUserOpen],
+  );
+  const handleSummaryOpenChange = useCallback(
+    (next: boolean) => {
+      if (!next && locateOpen && summaryUserOpen === null && !toolSummaryOpen && !hasExpandedThinking) {
+        setLocateOpen(false);
+        return;
+      }
+      setLocateOpen(false);
+      if (next) setCollapsing(false);
+      setSummaryUserOpen(next);
+    },
+    [locateOpen, summaryUserOpen, toolSummaryOpen, hasExpandedThinking, setSummaryUserOpen],
+  );
+  // 若该组此前在完成态被手动合上（summaryUserOpen === false），后续迟到流式重开活动窗时，
+  // 用户在窗内主动展开思考必须覆盖旧的 false，否则封口瞬间正在阅读的思考正文会突然被折没。
+  const handleWindowThinkOverride = useCallback(
+    (id: string, open: boolean) => {
+      if (open && summaryUserOpen === false) {
+        setSummaryUserOpen(null);
+      }
+      setThinkOverride(id, open);
+    },
+    [summaryUserOpen, setSummaryUserOpen, setThinkOverride],
+  );
 
   // 引擎对这批工具调用的一行摘要（claude tool_use_summary）：折叠/进行中都显示，
   // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
@@ -635,8 +771,10 @@ function ToolGroup({
         groupSummary={groupSummary}
         awaiting={awaiting}
         bgActive={bgActive}
+        showAll={summaryUserOpen === true}
+        onShowAllChange={handleShowAllChange}
         thinkOverrides={thinkOverrides}
-        onThinkOverride={setThinkOverride}
+        onThinkOverride={handleWindowThinkOverride}
         renderImages={(e) => <ToolImages images={e.content?.images} />}
       />
     );
@@ -689,7 +827,7 @@ function ToolGroup({
         failed={counts.failed}
         rows={rows}
         open={summaryOpen}
-        onOpenChange={setSummaryUserOpen}
+        onOpenChange={handleSummaryOpenChange}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
         highlightId={highlightId}
@@ -713,6 +851,8 @@ function ToolGroup({
 
 const ToolGroupMemo = memo(ToolGroup, (prev, next) => {
   if (
+    prev.sessionId !== next.sessionId ||
+    prev.groupId !== next.groupId ||
     Boolean(prev.holdOpen) !== Boolean(next.holdOpen) ||
     Boolean(prev.awaiting) !== Boolean(next.awaiting) ||
     Boolean(prev.bgActive) !== Boolean(next.bgActive) ||

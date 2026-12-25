@@ -14,6 +14,10 @@ import type { FsNode } from '@shared/ipc';
 import { annotationCache, forgetPlanAnnotationsForSession } from '@shared/planAnnotation';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { SessionMeta } from '@shared/types';
+import {
+  forgetStreamExpansionForSession,
+  listStreamExpansionSessionIds,
+} from '@shared-ui/hooks/streamExpansionStore';
 
 import { chatViewScrollCache } from '../hooks/useStickToBottom';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
@@ -250,6 +254,7 @@ export function disposeRemovedSessionsEffects(
     }
     disposeRightPanelSession(id, { tombstone: true });
     forgetPlanAnnotationsForSession(id);
+    forgetStreamExpansionForSession(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
   }
@@ -281,6 +286,9 @@ function collectTrackedMemorySessionIds(): Set<string> {
   for (const sid of chatViewScrollCache.keys()) {
     if (sid) tracked.add(sid);
   }
+  for (const sid of listStreamExpansionSessionIds()) {
+    if (sid) tracked.add(sid);
+  }
   return tracked;
 }
 
@@ -293,6 +301,7 @@ export function reconcileLiveSessionMemories(liveMetas: readonly SessionMeta[], 
     if (getSessionMemoryLiveAt(id) >= requestTime) continue;
     disposeRightPanelSession(id, { tombstone: true });
     forgetPlanAnnotationsForSession(id);
+    forgetStreamExpansionForSession(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
   }

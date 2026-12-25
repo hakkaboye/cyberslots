@@ -6,6 +6,7 @@
  * 绝不按 session.list 对账。storage 事件按 entry 时间合并，防 stale 标签页整表覆盖。
  */
 
+import { forgetStreamExpansionForSession } from '@shared-ui/hooks/streamExpansionStore';
 import { create } from 'zustand';
 
 import {
@@ -148,6 +149,7 @@ export const useMobileInteractionStateStore = create<MobileInteractionState>((se
 
 export function forgetMobileInteractionSession(hostId: string, sessionId: string): void {
   useMobileInteractionStateStore.getState().forgetSession(hostId, sessionId);
+  forgetStreamExpansionForSession(sessionId);
 }
 
 /** App 启动时幂等接线；另一个标签页的 stale 快照不得整表覆盖本标签更新。 */

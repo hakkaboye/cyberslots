@@ -192,7 +192,15 @@ export type StreamItemOf<T> = StreamMsgItemOf<T> | ToolGroupItemOf<T>;
  *  折叠前完全同构，不引入第二套阶段 UI。 */
 export type RenderItemOf<T> =
   | StreamItemOf<T>
-  | { type: 'worked'; key: string; durationMs?: number; stageCount?: number; items: Array<RenderItemOf<T>> };
+  | {
+      type: 'worked';
+      key: string;
+      /** 跨窗口切片且不受异步跨回合子代理卡并入漂移的稳定锚点（来自对应 turn_end.id + 分段后缀）。 */
+      anchorId?: string;
+      durationMs?: number;
+      stageCount?: number;
+      items: Array<RenderItemOf<T>>;
+    };
 
 type AnyMsg = StreamMsg | ToolCallView;
 
@@ -564,7 +572,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
     it.type === 'msg' && it.msg.kind === 'tool_call' && toolPresentationOf(it.msg) === 'compact';
 
   const rendered: Array<RenderItem> = [];
-  const workedByTurn = new Map<string, { type: 'worked'; key: string; durationMs?: number; items: Array<RenderItem> }>();
+  const workedByTurn = new Map<
+    string,
+    { type: 'worked'; key: string; anchorId?: string; durationMs?: number; items: Array<RenderItem> }
+  >();
   view.forEach((it, i) => {
     if (!collapsed(it, i)) {
       rendered.push(it as unknown as RenderItem);
@@ -573,11 +584,23 @@ export function foldFinishedTurns<T extends StreamMsg>(
     const key = itemGenKey(it);
     let w = workedByTurn.get(key);
     if (!w) {
-      const end = turnEnds.get(baseGenKey(it))!;
+      const baseKey = baseGenKey(it);
+      const end = turnEnds.get(baseKey)!;
       // 历史数据缺 durationMs → 退回「首个过程块 → turn_end」时间跨度。
       const start = itemHead(it).createdAt ?? 0;
       const fallback = end.createdAt > start ? end.createdAt - start : undefined;
-      w = { type: 'worked', key, durationMs: end.durationMs ?? fallback, items: [] };
+      const segSuffix = key.startsWith(`${baseKey}#u`) ? key.slice(baseKey.length) : '';
+      // 子代理转录的合成 turn_end（`st-end` / `st-end-<seq>`）会在新波次到达时改名并把 `'st-end'`
+      // 挪给新波次，改用该波次首个折叠过程项的稳定消息 ID 作锚点，避免旧波次漂移与新波次碰撞。
+      const isSyntheticSubagentEnd = end.id === 'st-end' || /^st-end-\d+$/.test(end.id);
+      const anchorBase = isSyntheticSubagentEnd ? `st-wave:${itemHead(it).id}` : end.id;
+      w = {
+        type: 'worked',
+        key,
+        anchorId: `${anchorBase}${segSuffix}`,
+        durationMs: end.durationMs ?? fallback,
+        items: [],
+      };
       workedByTurn.set(key, w);
       rendered.push(w as RenderItem);
     }

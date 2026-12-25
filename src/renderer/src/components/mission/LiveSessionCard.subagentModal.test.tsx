@@ -440,6 +440,7 @@ describe('mission-card subagent / workflow 弹窗分流与跨卸载态', () => {
     await flush();
 
     expect(useExecTranscriptStore.getState().target?.agentId).toBe('mem-2');
+    expect(useExecTranscriptStore.getState().target?.batchMember).toBe(true);
     expect(workflowTranscriptSpy).toHaveBeenCalledWith('s1', 'm-batch', 'mem-2');
     expect(document.body.textContent).toContain('MEMBER_BODY_mem-2');
   });
@@ -976,5 +977,147 @@ describe('mission-card subagent / workflow 弹窗分流与跨卸载态', () => {
     await flush();
     expect(fetchSidecar).toHaveBeenCalledTimes(2);
     expect(document.body.textContent).toContain('PROMPT_RETRY_RECOVERED');
+  });
+
+  it('TaskCard ↔ ExecTranscriptModalHost 共享子代理展开现场，且 legacyBatch 成员隔离并在瞬时 msg 缺失/离场期保键不重挂', async () => {
+    const entriesA: SubagentTranscriptEntry[] = [
+      { seq: 1, kind: 'tool_call', toolCallId: 'a1', toolKind: 'read', toolName: 'read', text: 'shared-card-a1.ts', ts: 1 },
+      { seq: 2, kind: 'tool_result', toolCallId: 'a1', ok: true, output: 'ok', ts: 2 },
+      { seq: 3, kind: 'tool_call', toolCallId: 'a2', toolKind: 'read', toolName: 'read', text: 'shared-card-a2.ts', ts: 3 },
+      { seq: 4, kind: 'tool_result', toolCallId: 'a2', ok: true, output: 'ok', ts: 4 },
+      { seq: 5, kind: 'text', text: '单卡完成', ts: 5 },
+    ];
+    const singleMsg = taskMsg('m-shared-exp', {
+      subagent: { transcriptIds: ['t-single'] },
+      progress: { line: 'done', transcript: entriesA },
+    });
+    mockChat.ui = { s1: { hydrated: true, messages: [singleMsg] } };
+
+    // 1) 在 TaskCard 卡内展开 Worked for 与 Read 2 files
+    const cardHost = mount(
+      <>
+        <LayerRoot scope="window" />
+        <ConversationColumnShell surface="main">
+          <TaskCard msg={singleMsg} sessionId="s1" />
+        </ConversationColumnShell>
+        <ExecTranscriptModalHost sessionId="s1" fallbackScope="window" />
+      </>,
+    );
+    const clickIn = (el: HTMLElement, text: string): void => {
+      const btn = Array.from(el.querySelectorAll('button')).find((b) => b.textContent?.includes(text));
+      if (!btn) throw new Error(`button not found: ${text}`);
+      act(() => {
+        btn.click();
+      });
+    };
+    // 展开卡头
+    clickIn(cardHost, 'Task m-shared-exp');
+    clickIn(cardHost, 'Worked');
+    clickIn(cardHost, 'Read 2 files');
+    expect(cardHost.textContent).toContain('shared-card-a1.ts');
+
+    // 打开同张单成员卡的大窗（真实 TaskCard 带单条 transcriptId 会传 agentId）：
+    // 仍必须与卡内共享同一作用域 msgId，直接处于展开态
+    await act(async () => {
+      useExecTranscriptStore.getState().open({
+        sessionId: 's1',
+        msgId: 'm-shared-exp',
+        kind: 'task',
+        agentId: 't-single',
+        label: 'Shared Modal',
+      });
+    });
+    await flush();
+    const modalDialog = document.body.querySelector<HTMLElement>('.max-w-4xl');
+    expect(modalDialog).toBeTruthy();
+    expect(cardHost.contains(modalDialog)).toBe(false);
+    expect(modalDialog!.textContent).toContain('Shared Modal');
+    expect(modalDialog!.textContent).toContain('shared-card-a1.ts');
+    await act(async () => {
+      useExecTranscriptStore.getState().close();
+    });
+
+    // 2) legacyBatch 多成员大窗：成员间严格隔离，且总控台非权威态瞬时 msg 缺失（回退 matchedSnapshot）不丢 :agentId
+    const batchMsg = taskMsg('m-batch-exp', {
+      subagent: { transcriptIds: ['mem-1', 'mem-2'] },
+    });
+    const fetchTx = vi.fn(async (_sid: string, _mid: string, agentId: string): Promise<WorkflowAgentTranscript> => ({
+      entries: [
+        { seq: 1, kind: 'tool_call', toolCallId: `${agentId}-1`, toolKind: 'read', toolName: 'read', text: `${agentId}-file-1.ts`, ts: 1 },
+        { seq: 2, kind: 'tool_result', toolCallId: `${agentId}-1`, ok: true, output: 'ok', ts: 2 },
+        { seq: 3, kind: 'tool_call', toolCallId: `${agentId}-2`, toolKind: 'read', toolName: 'read', text: `${agentId}-file-2.ts`, ts: 3 },
+        { seq: 4, kind: 'tool_result', toolCallId: `${agentId}-2`, ok: true, output: 'ok', ts: 4 },
+        { seq: 5, kind: 'text', text: `${agentId} summary`, ts: 5 },
+      ],
+    }));
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionWorkflowTranscript: fetchTx,
+    };
+    // 首帧 msg 尚未水合时以 batchMember=true 打开 mem-1 大窗，随后 msg 水合到达：
+    // 作用域键首帧即为 `${msgId}:mem-1` 不丢 `:agentId`，水合后 SubagentTranscriptBody 复用同一 DOM 节点不重挂
+    mockChat.ui = { s1: { hydrated: false, messages: [] } };
+    notifyChat();
+
+    await act(async () => {
+      useExecTranscriptStore.getState().open({
+        sessionId: 's1',
+        msgId: 'm-batch-exp',
+        kind: 'task',
+        agentId: 'mem-1',
+        batchMember: true,
+        label: 'Batch mem-1',
+      });
+    });
+    await flush();
+    const paneBefore = document.body.querySelector<HTMLElement>('.max-w-4xl .min-h-0.flex-1 > div');
+    expect(paneBefore).toBeTruthy();
+    mockChat.ui = { s1: { hydrated: false, messages: [batchMsg] } };
+    await act(async () => {
+      notifyChat();
+    });
+    await flush();
+    const paneAfter = document.body.querySelector<HTMLElement>('.max-w-4xl .min-h-0.flex-1 > div');
+    expect(paneAfter).toBe(paneBefore);
+    expect(document.body.textContent).toContain('mem-1 summary');
+    // 在大窗内展开 mem-1 的 Worked for 与工具组
+    const modalRoot = document.body.querySelector<HTMLElement>('.max-w-4xl')!;
+    clickIn(modalRoot, 'Worked');
+    clickIn(modalRoot, 'Read 2 files');
+    expect(modalRoot.textContent).toContain('mem-1-file-1.ts');
+
+    // 模拟非权威态尾段 invalidate 导致的瞬时 msg 缺失：matchedSnapshot 必须保住 :mem-1 作用域，不闪折
+    mockChat.ui = { s1: { hydrated: false, messages: [] } };
+    await act(async () => {
+      notifyChat();
+    });
+    await flush();
+    expect(document.body.querySelector<HTMLElement>('.max-w-4xl')?.textContent).toContain('mem-1-file-1.ts');
+
+    // 恢复 msg 并切换到 mem-2：mem-2 必须保持默认折叠，不被 mem-1 串态
+    mockChat.ui = { s1: { hydrated: false, messages: [batchMsg] } };
+    await act(async () => {
+      notifyChat();
+      useExecTranscriptStore.getState().open({
+        sessionId: 's1',
+        msgId: 'm-batch-exp',
+        kind: 'task',
+        agentId: 'mem-2',
+        batchMember: true,
+        label: 'Batch mem-2',
+      });
+    });
+    await flush();
+    const modalMem2 = document.body.querySelector<HTMLElement>('.max-w-4xl')!;
+    expect(modalMem2.textContent).toContain('mem-2 summary');
+    expect(modalMem2.textContent).not.toContain('mem-2-file-1.ts');
+
+    // 先在 mem-2 内展开 Worked for 与工具组，再关闭大窗：离场帧必须保住展开态明细不闪折
+    clickIn(modalMem2, 'Worked');
+    clickIn(modalMem2, 'Read 2 files');
+    expect(modalMem2.textContent).toContain('mem-2-file-1.ts');
+    await act(async () => {
+      useExecTranscriptStore.getState().close();
+    });
+    expect(document.body.querySelector<HTMLElement>('.max-w-4xl')?.textContent).toContain('mem-2-file-1.ts');
   });
 });

@@ -6,6 +6,11 @@ import { findWorkedTargetIndex, renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import type { TurnMetrics } from '@shared/usageSummary';
+import {
+  resolveWorkedExpansionId,
+  useStreamExpansion,
+  useStreamExpansionScope,
+} from '@shared-ui/hooks/useStreamExpansion';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
@@ -168,36 +173,86 @@ function workedChildKey(it: RenderItem): string {
 }
 
 /** 已结束回合的过程折叠行；items 可递归嵌套任务链阶段。 */
-export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
+export function WorkedForRow({
+  workedKey,
+  anchorId,
+  durationMs,
+  stageCount,
+  items,
+  renderItem,
+}: {
+  workedKey?: string;
+  anchorId?: string;
+  durationMs?: number;
+  stageCount?: number;
+  items: RenderItem[];
+  renderItem: (it: RenderItem) => JSX.Element;
+}): JSX.Element {
   const sessionId = useSessionId();
+  const scopeKey = useStreamExpansionScope(sessionId);
   const getSessionJumpTarget = useCallback(() => getJumpTargetForSession(sessionId), [sessionId]);
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getSessionJumpTarget, () => null);
   const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
-  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中仍强制展开（契约 725）。
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中以局部瞬态展开
+  // （不写穿跨会话缓存，守住契约 725 与 746）；跨会话保留现场。
   const { workedOpen } = useFoldDefaults();
-  const [userOpen, setUserOpen] = useState<boolean | null>(() => (targetIndex >= 0 ? true : null));
-  const open = userOpen ?? workedOpen;
+  const lastItemId = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const ids = renderItemIds(items[i]!);
+      if (ids.length > 0) return ids[ids.length - 1];
+    }
+    return undefined;
+  }, [items]);
+  const expansionItemId = resolveWorkedExpansionId(workedKey, stageCount, lastItemId, anchorId);
+  const [userOpen, setUserOpen] = useStreamExpansion(scopeKey, 'worked', expansionItemId);
+  const baseOpen = userOpen ?? workedOpen;
+  const identity = `${scopeKey}\u0000${expansionItemId ?? ''}`;
+  const [locateOpen, setLocateOpen] = useState(() => targetIndex >= 0 && !baseOpen);
+  const open = locateOpen || baseOpen;
   // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
   const { start, showEarlier, revealIndex } = useTailWindow(
     items.length,
     undefined,
     targetIndex >= 0 ? targetIndex : null,
   );
-  const lastJumpNonceRef = useRef<number | null>(jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null);
+  const lastJumpGuardRef = useRef<{ identity: string; nonce: number | null }>({
+    identity,
+    nonce: jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null,
+  });
   useLayoutEffect(() => {
-    if (!jumpTarget || targetIndex < 0) return;
-    if (lastJumpNonceRef.current !== jumpTarget.nonce) {
-      lastJumpNonceRef.current = jumpTarget.nonce;
-      setUserOpen(true);
+    const prev = lastJumpGuardRef.current;
+    if (prev.identity !== identity) {
+      lastJumpGuardRef.current = {
+        identity,
+        nonce: jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null,
+      };
+      setLocateOpen(targetIndex >= 0 && !baseOpen);
+      if (targetIndex >= 0 && targetIndex < start) revealIndex(targetIndex);
+      return;
+    }
+    if (baseOpen) setLocateOpen(false);
+    if (!jumpTarget || targetIndex < 0) {
+      lastJumpGuardRef.current.nonce = null;
+      return;
+    }
+    if (prev.nonce !== jumpTarget.nonce) {
+      lastJumpGuardRef.current.nonce = jumpTarget.nonce;
+      if (!baseOpen) setLocateOpen(true);
     }
     if (targetIndex < start) revealIndex(targetIndex);
-  }, [jumpTarget, targetIndex, start, revealIndex]);
+  }, [identity, jumpTarget, targetIndex, start, revealIndex, baseOpen]);
   return (
     <div>
       <button
         onClick={() => {
           haptics.impact('light');
-          setUserOpen(!open);
+          const next = !open;
+          if (!next && locateOpen && userOpen === null && !workedOpen) {
+            setLocateOpen(false);
+            return;
+          }
+          setLocateOpen(false);
+          setUserOpen(next);
         }}
         className="flex items-center gap-2 py-0.5 text-left text-[13px]"
         style={{ color: 'var(--ink-faint)' }}

@@ -310,8 +310,8 @@ function ActivityStatusHeader({
   }, [header.tickElapsed]);
   const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start));
   return (
-    <div className="flex items-baseline gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
-      <RowIconSlot className="self-center">
+    <div className="flex items-center gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
+      <RowIconSlot>
         {header.spinning ? (
           <BrandSpinner size={14} className="shrink-0 text-accent" />
         ) : (
@@ -333,13 +333,15 @@ function ActivityStatusHeader({
           data-activity-show-all
           aria-expanded={showAll}
           onClick={onToggleShowAll}
-          className="ml-auto flex shrink-0 items-center gap-1 self-center font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint transition-colors hover:text-ink-soft"
+          className="ml-auto flex h-full shrink-0 items-center gap-1 font-mono text-[11px] leading-none tabular-nums text-ink-faint transition-colors hover:text-ink-soft"
         >
-          <span>{meta}</span>
-          {showAll ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          {/* text-box 按当前字体的 Cap/Baseline 裁剪行盒，避免等宽数字与箭头按各自度量盒居中出现 ~1px 错位，
+              同时保持与无箭头态纯 span 纵轴完全一致（不随按钮显隐跳动）。 */}
+          <span className="[text-box:trim-both_cap_alphabetic]">{meta}</span>
+          {showAll ? <ChevronDown size={11} className="shrink-0" /> : <ChevronRight size={11} className="shrink-0" />}
         </button>
       ) : meta ? (
-        <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
+        <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums text-ink-faint [text-box:trim-both_cap_alphabetic]">
           {meta}
         </span>
       ) : null}
@@ -357,6 +359,8 @@ export function ActivityWindow<T extends StreamMsg>({
   groupSummary,
   awaiting = false,
   bgActive = false,
+  showAll,
+  onShowAllChange,
   thinkOverrides,
   onThinkOverride,
   renderImages,
@@ -368,12 +372,21 @@ export function ActivityWindow<T extends StreamMsg>({
   groupSummary?: string;
   awaiting?: boolean;
   bgActive?: boolean;
+  /** 受控展开态（与完成态摘要共享同一组级展开意图；缺省时回落为内部非受控态）。 */
+  showAll?: boolean;
+  onShowAllChange?: (showAll: boolean) => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
   /** 带图工具缩略图渲染（宿主叶子插槽；不传则不渲染图片区）。 */
   renderImages?: (entry: WindowTool) => ReactNode;
 }): JSX.Element {
-  const [showAll, setShowAll] = useState(false);
+  const [localShowAll, setLocalShowAll] = useState(false);
+  const effectiveShowAll = showAll ?? localShowAll;
+  const toggleShowAll = (): void => {
+    const next = !effectiveShowAll;
+    if (onShowAllChange) onShowAllChange(next);
+    else setLocalShowAll(next);
+  };
   const fold = useFoldDefaults();
   const header = resolveActivityWindowHeader(entries as unknown as readonly ActivityEntryView[], {
     awaiting,
@@ -389,9 +402,9 @@ export function ActivityWindow<T extends StreamMsg>({
         header={header}
         createdAt={entries[0]?.createdAt}
         steps={steps}
-        showAll={showAll}
+        showAll={effectiveShowAll}
         showAllAvailable={showAllAvailable}
-        onToggleShowAll={() => setShowAll((current) => !current)}
+        onToggleShowAll={toggleShowAll}
       />
       {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击（细节看展开）。 */}
       {groupSummary && (
@@ -403,7 +416,7 @@ export function ActivityWindow<T extends StreamMsg>({
         rows={rows}
         entries={entries}
         scanning={header.scanning}
-        showAll={showAll}
+        showAll={effectiveShowAll}
         thinkOverrides={thinkOverrides}
         onThinkOverride={onThinkOverride}
         renderImages={renderImages}

@@ -17,10 +17,12 @@ import { fmtDurationShort } from '@shared/format';
 import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { thinkingPreview } from '@shared/thinkingPreview';
+import { useStreamExpansion, useStreamExpansionScope } from '@shared-ui/hooks/useStreamExpansion';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { useSessionId } from './sessionScope';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { BrandSpinner } from './BrandSpinner';
 import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from './RowIconSlot';
@@ -223,9 +225,15 @@ export function ThinkingBlock({
   const { text, streaming, createdAt, durationMs } = msg;
   const fold = useFoldDefaults();
   const controlled = expanded !== undefined;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const sessionId = useSessionId();
+  const scopeKey = useStreamExpansionScope(sessionId);
+  const [userOpen, setUserOpen] = useStreamExpansion(
+    controlled ? undefined : scopeKey,
+    'thinking',
+    controlled ? undefined : msg.id,
+  );
   // 标准档默认折叠（含流式中）；详细过程档默认展开。用户点击即听用户的，
-  // 展开后不随流式结束复位。
+  // 展开后不随流式结束复位；跨会话保留现场。
   const open = controlled ? expanded : userOpen ?? fold.thinkingOpen;
   // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
   const preview = useMemo(() => (open ? '' : thinkingPreview(text ?? '', streaming === true)), [open, text, streaming]);

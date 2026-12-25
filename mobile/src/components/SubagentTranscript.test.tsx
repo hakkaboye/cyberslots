@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, beforeAll } from 'vitest';
 import { useI18nStore } from '../i18n';
+import { SessionIdContext } from './sessionScope';
 import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 import { MessageBubble } from './MessageBubble';
 import { TAIL_WINDOW_STEP } from './TailWindow';
@@ -846,5 +847,108 @@ describe('手机端结果摘要对齐与全引擎信封去重', () => {
     });
     expect(document.body.textContent ?? '').toContain('MOBILE_EXPLICIT_WINS');
     expect(document.body.textContent ?? '').not.toContain('MOBILE_STRUCTURED_OK');
+  });
+
+  it('运行中子代理点开全部步骤 → 出正文封口保持展开 → 终态随 Worked for 收起；卡内与大抽屉共享现场且不同 taskId 隔离', async () => {
+    const toolEntries: RemoteTranscriptEntry[] = Array.from({ length: 6 }, (_, i) => ({
+      seq: i + 1,
+      kind: 'tool_call',
+      toolCallId: `ms-c${i}`,
+      toolKind: 'read',
+      toolName: 'read',
+      text: `msub-${i}.ts`,
+      output: 'ok',
+      ts: i + 1,
+    }));
+
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-parent">
+          <SubagentTranscript entries={toolEntries} closed={false} taskId="task-A" />
+        </SessionIdContext.Provider>,
+      );
+    });
+    const showAll = host.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    expect(showAll.getAttribute('aria-expanded')).toBe('false');
+    await clickEl(showAll);
+    expect(showAll.getAttribute('aria-expanded')).toBe('true');
+    expect(host.textContent).toContain('msub-0.ts');
+
+    // 子代理输出正文 → 尾组封口，保持展开态不播收拢动画
+    const withReply: RemoteTranscriptEntry[] = [
+      ...toolEntries,
+      { seq: 20, kind: 'text', text: '子代理结论正文', ts: 20 },
+    ];
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-parent">
+          <SubagentTranscript entries={withReply} closed={false} taskId="task-A" />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(host.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(host.querySelector('.collapsible.open')).toBeTruthy();
+    expect(host.textContent).toContain('msub-0.ts');
+    expect(host.textContent).toContain('子代理结论正文');
+
+    // 子代理终态 → 随 Worked for 一起收起
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-parent">
+          <SubagentTranscript entries={withReply} closed={true} taskId="task-A" />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(host.querySelector('.collapsible.open')).toBeNull();
+
+    // 卡内点开 Worked for → 打开同 taskId 大抽屉保留现场；同父会话不同 taskId 保持隔离
+    await clickEl(workedRowButton(host));
+    expect(host.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-parent">
+          <SubagentTranscriptSheet open title="Task A" entries={withReply} closed={true} taskId="task-A" onClose={() => undefined} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(document.body.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-parent">
+          <SubagentTranscript entries={withReply} closed={true} taskId="task-B" />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(host.querySelector('.collapsible.open')).toBeNull();
+  });
+
+  it('SubagentTranscriptSheet 离场动画期间 taskId 置空不导致已展开 Worked for 闪折', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      { seq: 1, kind: 'tool_call', toolCallId: 'lv-1', toolKind: 'read', toolName: 'read', text: 'leave-1.ts', output: 'ok', ts: 1 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'lv-2', toolKind: 'read', toolName: 'read', text: 'leave-2.ts', output: 'ok', ts: 2 },
+      { seq: 3, kind: 'text', text: '完成', ts: 3 },
+    ];
+
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-leave-parent">
+          <SubagentTranscriptSheet open title="Leave Sheet" entries={entries} closed={true} taskId="task-leave" onClose={() => undefined} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    await clickEl(workedRowButton(document.body));
+    expect(document.body.querySelector('.collapsible.open')).toBeTruthy();
+
+    // 模拟关闭抽屉（如 WorkflowCard / SwarmPill 立即把目标置空导致 taskId=undefined），离场期展开态仍保持
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-leave-parent">
+          <SubagentTranscriptSheet open={false} title="Leave Sheet" entries={entries} closed={true} taskId={undefined} onClose={() => undefined} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(document.body.querySelector('.collapsible.open')).toBeTruthy();
   });
 });

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { foldDefaults } from '@shared/transcriptFold';
+import { getStreamExpansion } from '@shared-ui/hooks/streamExpansionStore';
 
 import MessageList from './MessageList';
 import { StreamFoldContext } from './stream/StreamFoldContext';
@@ -25,6 +26,7 @@ const mockChat = vi.hoisted(() => ({
   sending: {},
   dispatching: {},
   settings: {},
+  searchHighlight: null as { sessionId: string; messageId: string; nonce: number } | null,
   // TurnStats（过程块展开后会真渲染）读取的目录快照：缺省给空表而不是 Proxy 的 {}。
   codexCatalog: [] as unknown[],
   ompCatalog: null,
@@ -69,6 +71,14 @@ async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElemen
     root.render(ui);
   });
   return { container, root };
+}
+
+async function unmountOne(root: Root): Promise<void> {
+  const idx = roots.indexOf(root);
+  if (idx >= 0) roots.splice(idx, 1);
+  await act(async () => {
+    root.unmount();
+  });
 }
 
 afterEach(async () => {
@@ -577,7 +587,11 @@ describe('activity tail hold', () => {
     );
     const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
     const viewport = (): HTMLElement | null => container.querySelector<HTMLElement>('div[class*="transition-[height]"]');
-    expect(showAll.closest('[data-activity-mode]')).toBeTruthy();
+    const headerRow = showAll.closest('[data-activity-mode]')!;
+    expect(headerRow).toBeTruthy();
+    expect(headerRow.className).toContain('items-center');
+    expect(showAll.className).toContain('h-full');
+    expect(showAll.querySelector('span')?.className).toContain('[text-box:trim-both_cap_alphabetic]');
     expect(showAll.textContent).toContain('7 steps');
     expect(showAll.getAttribute('aria-expanded')).toBe('false');
     expect(container.querySelector('[data-activity-scroll]')).toBeTruthy();
@@ -1537,5 +1551,645 @@ describe('verbose transcript（CLI 风格）· 桌面默认展开', () => {
     expect(container.textContent).toContain('sub answer');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     expect(container.textContent).not.toContain('SUB THINK BODY DETAIL');
+  });
+});
+
+describe('活动窗点击展开承接正文、随 Worked for 收起与跨会话保留现场', () => {
+  it('运行中点开活动窗全部步骤 → 出正文时不播收拢动画直接保持展开 → turn_end 随 Worked for 一起收起', async () => {
+    mockChat.sessions = [{ id: 's-keep', status: 'running' }];
+    try {
+      const steps = Array.from({ length: 6 }, (_, i) => readTool(`keep-${i}`, 1, 'completed', 1000 + i));
+      const running: UnifiedMessage[] = [user('u1', 1), ...steps, readTool('keep-6', 1, 'in_progress', 2000)];
+      const { container, root } = await mount(<MessageList sessionId="s-keep" messages={running} />);
+
+      const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+      expect(showAll.getAttribute('aria-expanded')).toBe('false');
+      await act(async () => {
+        showAll.click();
+      });
+      expect(showAll.getAttribute('aria-expanded')).toBe('true');
+      expect(container.textContent).toContain('keep-0');
+
+      // 关口一：工具全部完成、下方开始流式输出正文（回合未结束）→ 不播 DampedCollapse，直接保持展开态明细。
+      const streamingReply: UnifiedMessage[] = [
+        user('u1', 1),
+        ...steps,
+        readTool('keep-6', 1, 'completed', 2000),
+        { kind: 'text', id: 'txt-1', turnId: 1, text: '开始输出最终结论', streaming: true, createdAt: 2100 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-keep" messages={streamingReply} />);
+      });
+      expect(container.querySelector('[data-activity-mode]')).toBeNull();
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      expect(container.textContent).toContain('Read 7 files');
+      expect(container.textContent).toContain('keep-0');
+      expect(container.textContent).toContain('keep-6');
+      expect(container.textContent).toContain('开始输出最终结论');
+
+      // 关口二：正文完成、turn_end 到达 → 跟着 Worked for 一起正常收起。
+      mockChat.sessions = [{ id: 's-keep', status: 'idle' }];
+      const finishedTurn: UnifiedMessage[] = [
+        user('u1', 1),
+        ...steps,
+        readTool('keep-6', 1, 'completed', 2000),
+        { kind: 'text', id: 'txt-1', turnId: 1, text: '最终结论已完成', streaming: false, createdAt: 2100 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-1', turnId: 1, stopReason: 'end_turn', durationMs: 4000, createdAt: 5000 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-keep" messages={finishedTurn} />);
+      });
+      expect(container.textContent).toContain('Worked for');
+      expect(container.textContent).toContain('最终结论已完成');
+      expect(container.textContent).not.toContain('keep-0');
+
+      // 手动点开 Worked for 后，内部之前展开的工具组仍保持展开态。
+      clickButtonWithText(container, 'Worked for');
+      expect(container.textContent).toContain('keep-0');
+      expect(container.textContent).toContain('keep-6');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('活动窗展开后在出正文前自己又点收起 → 出正文时正常播放阻尼收拢成折叠摘要', async () => {
+    mockChat.sessions = [{ id: 's-reclose', status: 'running' }];
+    try {
+      const steps = Array.from({ length: 6 }, (_, i) => readTool(`reclose-${i}`, 1, 'completed', 1000 + i));
+      const { container, root } = await mount(
+        <MessageList sessionId="s-reclose" messages={[user('u1', 1), ...steps, readTool('reclose-6', 1, 'in_progress', 2000)]} />,
+      );
+      const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+      await act(async () => {
+        showAll.click();
+      });
+      expect(showAll.getAttribute('aria-expanded')).toBe('true');
+      await act(async () => {
+        showAll.click();
+      });
+      expect(showAll.getAttribute('aria-expanded')).toBe('false');
+
+      await act(async () => {
+        root.render(
+          <MessageList
+            sessionId="s-reclose"
+            messages={[
+              user('u1', 1),
+              ...steps,
+              readTool('reclose-6', 1, 'completed', 2000),
+              { kind: 'text', id: 'txt-reclose', turnId: 1, text: '正文到达', streaming: true, createdAt: 2100 } as UnifiedMessage,
+            ]}
+          />,
+        );
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeTruthy();
+      expect(container.textContent).toContain('Read 7 files');
+      await act(async () => {
+        vi.advanceTimersByTime(250);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      expect(container.textContent).not.toContain('reclose-0');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('切会话再切回保留展开现场（活动窗 / Worked for / 独立思考回拉入组），且不同会话互不串态', async () => {
+    mockChat.sessions = [
+      { id: 's-a', status: 'running' },
+      { id: 's-b', status: 'running' },
+    ];
+    try {
+      const stepsA = Array.from({ length: 5 }, (_, i) => readTool(`sa-${i}`, 1, 'completed', 1000 + i));
+      const standaloneThink = thinking('th-pull', 2, true, 'PRE TOOL PREVIEW\nPRE TOOL THOUGHT BODY', 3000);
+      const msgsA: UnifiedMessage[] = [
+        user('u1', 1),
+        ...stepsA,
+        { kind: 'text', id: 'done-a', turnId: 1, text: '回合一正文', streaming: false, createdAt: 1500 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-a1', turnId: 1, stopReason: 'end_turn', durationMs: 3000, createdAt: 1600 } as UnifiedMessage,
+        user('u2', 2),
+        standaloneThink,
+      ];
+
+      // 1) 在会话 A 中展开回合一的 Worked for + 工具组，以及回合二的独立思考
+      const viewA1 = await mount(<MessageList sessionId="s-a" messages={msgsA} />);
+      clickButtonWithText(viewA1.container, 'Worked for');
+      clickButtonWithText(viewA1.container, 'Read 5 files');
+      clickButtonWithText(viewA1.container, 'Thinking');
+      expect(viewA1.container.textContent).toContain('sa-0');
+      expect(viewA1.container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+      expect(viewA1.container.textContent).toContain('PRE TOOL THOUGHT BODY');
+
+      // 2) 切到会话 B（使用同款消息 ID 验证跨会话完全隔离）
+      await unmountOne(viewA1.root);
+      const viewB = await mount(<MessageList sessionId="s-b" messages={msgsA} />);
+      expect(viewB.container.textContent).not.toContain('sa-0');
+      expect(viewB.container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+      await unmountOne(viewB.root);
+
+      // 3) 切回会话 A，且回合二此时来了首批工具把独立思考回拉进活动窗：所有展开现场均完整保留
+      const msgsAAfterReturn: UnifiedMessage[] = [
+        ...msgsA.slice(0, -1),
+        thinking('th-pull', 2, false, 'PRE TOOL PREVIEW\nPRE TOOL THOUGHT BODY', 3000),
+        readTool('sa-new-0', 2, 'in_progress', 3100),
+      ];
+      const viewA2 = await mount(<MessageList sessionId="s-a" messages={msgsAAfterReturn} />);
+      expect(viewA2.container.textContent).toContain('sa-0');
+      expect(viewA2.container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+      expect(viewA2.container.textContent).toContain('PRE TOOL THOUGHT BODY');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('仅展开思考（未点 showAll）直接 turn_end 折入 Worked for：点开 Worked for 后工具组与思考仍保持展开，且单独合上思考不坍塌整组', async () => {
+    mockChat.sessions = [{ id: 's-think-direct', status: 'running' }];
+    try {
+      const th = thinking('th-only', 1, false, '思考标题\nTHINK ONLY BODY', 1000);
+      const t1 = readTool('to-1', 1, 'completed', 1100);
+      const t2 = readTool('to-2', 1, 'in_progress', 1200);
+      const { container, root } = await mount(
+        <MessageList sessionId="s-think-direct" messages={[user('u1', 1), th, t1, t2]} />,
+      );
+
+      // ≤3 行没有 showAll 按钮，仅点开思考正文
+      expect(container.querySelector('[data-activity-show-all]')).toBeNull();
+      clickButtonWithText(container, 'Thought for 1s');
+      expect(container.textContent).toContain('THINK ONLY BODY');
+
+      // 下一拍正文与 turn_end 同批到达，直接跳过顶层 windowOpen=false 帧折入 Worked for
+      mockChat.sessions = [{ id: 's-think-direct', status: 'idle' }];
+      const finished: UnifiedMessage[] = [
+        user('u1', 1),
+        th,
+        t1,
+        readTool('to-2', 1, 'completed', 1200),
+        { kind: 'text', id: 'txt-to', turnId: 1, text: '直接封口结论', streaming: false, createdAt: 1300 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-to', turnId: 1, stopReason: 'end_turn', durationMs: 2000, createdAt: 2000 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-think-direct" messages={finished} />);
+      });
+      expect(container.textContent).toContain('Worked for');
+      expect(container.textContent).not.toContain('THINK ONLY BODY');
+
+      // 点开 Worked for：工具组首帧即展开（零闪折），思考正文完整可见
+      clickButtonWithText(container, 'Worked for');
+      expect(container.textContent).toContain('Read 2 files');
+      expect(container.textContent).toContain('to-1');
+      expect(container.textContent).toContain('THINK ONLY BODY');
+
+      // 单独合上思考：工具组保持展开不坍塌；再点工具组标题一次即直达收起态
+      clickButtonWithText(container, 'Thought for 1s');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toContain('to-1');
+      clickButtonWithText(container, 'Read 2 files');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('to-1');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('活动窗展开后手动收起回 3 行 → 切详细过程档不被误锁折叠（契约 746）', async () => {
+    const chat = mockChat as typeof mockChat & { foldProfileOverride?: Record<string, string> };
+    mockChat.sessions = [{ id: 's-mode-switch', status: 'running' }];
+    try {
+      const steps = Array.from({ length: 5 }, (_, i) => readTool(`ms-${i}`, 1, 'completed', 1000 + i));
+      const running: UnifiedMessage[] = [user('u1', 1), ...steps, readTool('ms-5', 1, 'in_progress', 2000)];
+      const { container, root } = await mount(<MessageList sessionId="s-mode-switch" messages={running} />);
+      const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+      await act(async () => {
+        showAll.click();
+      });
+      await act(async () => {
+        showAll.click();
+      });
+      expect(showAll.getAttribute('aria-expanded')).toBe('false');
+
+      // 切换详细过程档并结束活动窗 → 应跟随详细档默认展开（无 DampedCollapse），不被之前回 3 行锁死为折叠
+      chat.foldProfileOverride = { 's-mode-switch': 'verbose' };
+      const settled: UnifiedMessage[] = [
+        user('u1', 1),
+        ...steps,
+        readTool('ms-5', 1, 'completed', 2000),
+        { kind: 'text', id: 'txt-ms', turnId: 1, text: '详细档正文', streaming: true, createdAt: 2100 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-mode-switch" messages={settled} />);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toContain('Read 6 files');
+      expect(container.textContent).toContain('ms-0');
+    } finally {
+      chat.foldProfileOverride = {};
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('搜索高亮定位不污染全局缓存：详细档定位后切回标准档正常收起，且能临时展开已手动折叠项', async () => {
+    const chat = mockChat as typeof mockChat & { foldProfileOverride?: Record<string, string> };
+    mockChat.sessions = [{ id: 's-locate', status: 'idle' }];
+    chat.foldProfileOverride = { 's-locate': 'verbose' };
+    try {
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('loc-1', 1, 'completed', 1000),
+        readTool('loc-2', 1, 'completed', 1100),
+        { kind: 'text', id: 'txt-loc', turnId: 1, text: '完成', streaming: false, createdAt: 1200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-loc', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1300 } as UnifiedMessage,
+      ];
+      mockChat.searchHighlight = { sessionId: 's-locate', messageId: 'loc-1', nonce: 1 };
+      const { container, root } = await mount(<MessageList sessionId="s-locate" messages={msgs} />);
+      expect(container.textContent).toContain('loc-1');
+
+      // 即使高亮尚未消失切回标准档，也不应把详细档的定位错写进全局缓存或强开 locateOpen
+      chat.foldProfileOverride = { 's-locate': 'standard' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-locate" messages={[...msgs]} />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('loc-1');
+
+      // 清掉高亮后仍保持折叠；标准档下手动展开→合上写过 false 后，新一次搜索定位仍可强制临时展开
+      mockChat.searchHighlight = null;
+      await act(async () => {
+        root.render(<MessageList sessionId="s-locate" messages={[...msgs]} />);
+      });
+      clickButtonWithText(container, 'Worked for');
+      clickButtonWithText(container, 'Worked for');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('loc-1');
+
+      mockChat.searchHighlight = { sessionId: 's-locate', messageId: 'loc-1', nonce: 2 };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-locate" messages={[...msgs]} />);
+      });
+      expect(container.textContent).toContain('loc-1');
+    } finally {
+      mockChat.searchHighlight = null;
+      chat.foldProfileOverride = {};
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('切片视图（turn 2 键为 1#0）与全量视图（turn 2 键为 1#1）共享稳定 Worked for 展开键，不串到旧回合', async () => {
+    mockChat.sessions = [{ id: 's-slice', status: 'idle' }];
+    try {
+      const turn1: UnifiedMessage[] = [
+        user('u-s1', 1),
+        readTool('old-t1', 1, 'completed', 1000),
+        readTool('old-t2', 1, 'completed', 1100),
+        { kind: 'text', id: 'old-txt', turnId: 1, text: '旧回合结论', streaming: false, createdAt: 1200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'old-te', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1300 } as UnifiedMessage,
+      ];
+      // 模拟撞号 turnId=1 的第二回合（切引擎/存量数据场景）
+      const turn2: UnifiedMessage[] = [
+        user('u-s2', 1),
+        readTool('new-t1', 1, 'completed', 2000),
+        readTool('new-t2', 1, 'completed', 2100),
+        { kind: 'text', id: 'new-txt', turnId: 1, text: '新回合结论', streaming: false, createdAt: 2200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'new-te', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 2300 } as UnifiedMessage,
+      ];
+
+      // 1) 在仅含 turn2 的切片视图里展开 Worked for
+      const sliced = await mount(<MessageList sessionId="s-slice" messages={turn2} />);
+      clickButtonWithText(sliced.container, 'Worked for');
+      expect(sliced.container.textContent).toContain('Read 2 files');
+      await unmountOne(sliced.root);
+
+      // 2) 进入含 turn1 + turn2 的全量视图：只有 turn2 保持展开，turn1 保持折叠
+      const full = await mount(<MessageList sessionId="s-slice" messages={[...turn1, ...turn2]} />);
+      const workedGroups = [...full.container.querySelectorAll('[data-worked-group]')];
+      expect(workedGroups).toHaveLength(2);
+      expect(workedGroups[0]!.textContent).not.toContain('Read 2 files');
+      expect(workedGroups[1]!.textContent).toContain('Read 2 files');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('复用同一 MessageList 实例直接切换 sessionId 时，不把前会话活动窗状态串成新会话的 DampedCollapse', async () => {
+    mockChat.sessions = [
+      { id: 's-reuse-a', status: 'running' },
+      { id: 's-reuse-b', status: 'idle' },
+    ];
+    try {
+      const sameIdToolsA: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('shared-t0', 1, 'completed', 1000),
+        readTool('shared-t1', 1, 'in_progress', 1100),
+      ];
+      const sameIdToolsB: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('shared-t0', 1, 'completed', 1000),
+        readTool('shared-t1', 1, 'completed', 1100),
+        { kind: 'text', id: 'txt-b', turnId: 1, text: 'B 会话已完成', streaming: false, createdAt: 1200 } as UnifiedMessage,
+      ];
+
+      const { container, root } = await mount(<MessageList sessionId="s-reuse-a" messages={sameIdToolsA} />);
+      expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+
+      await act(async () => {
+        root.render(<MessageList sessionId="s-reuse-b" messages={sameIdToolsB} />);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      expect(container.textContent).toContain('Read 2 files');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('详细过程档定位离屏 WorkedFor：200ms 后消费 searchHighlight 置 null 不得卸载回占位块（契约 725）', async () => {
+    const chat = mockChat as typeof mockChat & { foldProfileOverride?: Record<string, string> };
+    const origIO = globalThis.IntersectionObserver;
+    class OffscreenIO {
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = OffscreenIO;
+    mockChat.sessions = [{ id: 's-offscreen', status: 'idle' }];
+    chat.foldProfileOverride = { 's-offscreen': 'verbose' };
+    try {
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('off-1', 1, 'completed', 1000),
+        readTool('off-2', 1, 'completed', 1100),
+        { kind: 'text', id: 'txt-off', turnId: 1, text: '完成', streaming: false, createdAt: 1200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-off', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1300 } as UnifiedMessage,
+      ];
+      // 离屏初始态：详细档走懒挂载占位
+      const { container, root } = await mount(<MessageList sessionId="s-offscreen" messages={msgs} />);
+      expect(container.querySelector('[data-worked-placeholder]')).toBeTruthy();
+
+      // 搜索定位命中离屏项：立即挂载真实正文
+      mockChat.searchHighlight = { sessionId: 's-offscreen', messageId: 'off-1', nonce: 1 };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-offscreen" messages={[...msgs]} />);
+      });
+      expect(container.querySelector('[data-worked-placeholder]')).toBeNull();
+      expect(container.textContent).toContain('off-1');
+
+      // 200ms 后 ChatView 消费 searchHighlight 置 null：目标明细必须继续留挂，不得闪退回占位块
+      mockChat.searchHighlight = null;
+      await act(async () => {
+        root.render(<MessageList sessionId="s-offscreen" messages={[...msgs]} />);
+      });
+      expect(container.querySelector('[data-worked-placeholder]')).toBeNull();
+      expect(container.textContent).toContain('off-1');
+
+      // 切回标准档仍正常收起（highlightMounted 不改 open 也不写缓存）
+      chat.foldProfileOverride = { 's-offscreen': 'standard' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-offscreen" messages={[...msgs]} />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('off-1');
+    } finally {
+      (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = origIO;
+      mockChat.searchHighlight = null;
+      chat.foldProfileOverride = {};
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('跨入口同消息同 nonce=1 重复定位正常展开；合上定位展开项不写 false 锁死详细档，切档往返不残留 locateOpen', async () => {
+    const chat = mockChat as typeof mockChat & { foldProfileOverride?: Record<string, string> };
+    mockChat.sessions = [{ id: 's-relocate', status: 'idle' }];
+    try {
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('rel-1', 1, 'completed', 1000),
+        readTool('rel-2', 1, 'completed', 1100),
+        { kind: 'text', id: 'txt-rel', turnId: 1, text: '完成', streaming: false, createdAt: 1200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-rel', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1300 } as UnifiedMessage,
+      ];
+      const { container, root } = await mount(<MessageList sessionId="s-relocate" messages={msgs} />);
+      expect(container.textContent).not.toContain('rel-1');
+
+      // 1) 入口 A 发出 nonce=1 → 展开，随后 searchHighlight 清空
+      mockChat.searchHighlight = { sessionId: 's-relocate', messageId: 'rel-1', nonce: 1 };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      expect(container.textContent).toContain('rel-1');
+
+      mockChat.searchHighlight = null;
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+
+      // 2) 用户合上临时定位展开的 Worked for 与工具组 → 不得写穿 false 锁死后续切详细档
+      clickButtonWithText(container, 'Read 2 files');
+      clickButtonWithText(container, 'Worked for');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('rel-1');
+      // 立即验证缓存未写穿 false，且直接切详细档时 WorkedFor 与 ToolGroup 均能正常展开
+      expect(getStreamExpansion('s-relocate', 'worked', 'turn-end:te-rel')).toBeNull();
+      expect(getStreamExpansion('s-relocate', 'group', 'tools-rel-1')).toBeNull();
+      chat.foldProfileOverride = { 's-relocate': 'verbose' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      expect(container.textContent).toContain('rel-1');
+      chat.foldProfileOverride = { 's-relocate': 'standard' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('rel-1');
+
+      // 3) 入口 B 再次以独立计数器发出同消息同 nonce=1 → 不被旧 sig 吞掉，照常展开
+      mockChat.searchHighlight = { sessionId: 's-relocate', messageId: 'rel-1', nonce: 1 };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      expect(container.textContent).toContain('rel-1');
+      mockChat.searchHighlight = null;
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+
+      // 4) 未手动合上时做「标准 → 详细 → 标准」往返：详细档接管展开并清 locateOpen，回标准档正常收起
+      chat.foldProfileOverride = { 's-relocate': 'verbose' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      expect(container.textContent).toContain('rel-1');
+
+      chat.foldProfileOverride = { 's-relocate': 'standard' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s-relocate" messages={[...msgs]} />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('rel-1');
+    } finally {
+      mockChat.searchHighlight = null;
+      chat.foldProfileOverride = {};
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('先手动合上完成摘要(false) → 迟到流式重开活动窗并展开思考 → 封口后思考正文保持连续可见', async () => {
+    mockChat.sessions = [{ id: 's-reopen-think', status: 'idle' }];
+    try {
+      const t1 = readTool('rt-1', 1, 'completed', 1000);
+      const t2 = readTool('rt-2', 1, 'completed', 1100);
+      const th1 = thinking('rth-1', 1, false, 'REOPEN THINK DETAIL', 1150);
+      const settled: UnifiedMessage[] = [user('u1', 1), t1, t2, th1];
+
+      const { container, root } = await mount(<MessageList sessionId="s-reopen-think" messages={settled} />);
+      // 先点开再手动合上摘要，写入 summaryUserOpen = false
+      clickButtonWithText(container, 'Read 2 files');
+      clickButtonWithText(container, 'Read 2 files');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('rt-1');
+
+      // 迟到流式 thinking 重开同一活动窗，用户在窗内点开已有思考阅读
+      mockChat.sessions = [{ id: 's-reopen-think', status: 'running' }];
+      const reopened: UnifiedMessage[] = [
+        ...settled,
+        thinking('rth-2', 1, true, 'LATE STREAMING', 1300),
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-reopen-think" messages={reopened} />);
+      });
+      clickButtonWithText(container, 'Thought for 1s');
+      expect(container.textContent).toContain('REOPEN THINK DETAIL');
+
+      // 活动窗封口出正文：旧的 false 已被窗内展开思考覆盖，正文不得被突然折没
+      const sealed: UnifiedMessage[] = [
+        ...settled,
+        thinking('rth-2', 1, false, 'LATE STREAMING', 1300),
+        { kind: 'text', id: 'txt-rt', turnId: 1, text: '正文到达', streaming: true, createdAt: 1400 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s-reopen-think" messages={sealed} />);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      expect(container.textContent).toContain('REOPEN THINK DETAIL');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('同回合异步子代理卡完成后并入已展开的 WorkedFor，锚点基于 turn_end 不漂移不自动合上', async () => {
+    mockChat.sessions = [{ id: 's-async-join', status: 'idle' }];
+    try {
+      const asyncRunning = {
+        kind: 'tool_call',
+        id: 'bg-task-1',
+        turnId: 1,
+        toolCallId: 'tc-bg-1',
+        title: 'Async agent',
+        toolKind: 'task',
+        toolName: 'Agent',
+        status: 'in_progress',
+        content: { background: true },
+        createdAt: 1150,
+      } as UnifiedMessage;
+      const beforeJoin: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('aj-1', 1, 'completed', 1000),
+        readTool('aj-2', 1, 'completed', 1100),
+        asyncRunning,
+        { kind: 'text', id: 'txt-aj', turnId: 1, text: '先交付', streaming: false, createdAt: 1200 } as UnifiedMessage,
+        { kind: 'turn_end', id: 'te-aj', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1300 } as UnifiedMessage,
+      ];
+      const { container, root } = await mount(<MessageList sessionId="s-async-join" messages={beforeJoin} />);
+      clickButtonWithText(container, 'Worked for');
+      expect(container.textContent).toContain('Read 2 files');
+
+      // 异步子代理完成并入同一 WorkedFor（items 末条 ID 变化，但 turn_end.id=te-aj 不变）
+      const afterJoin: UnifiedMessage[] = beforeJoin.map((m) =>
+        m.id === 'bg-task-1' ? ({ ...m, status: 'completed' } as UnifiedMessage) : m,
+      );
+      await act(async () => {
+        root.render(<MessageList sessionId="s-async-join" messages={afterJoin} />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toContain('Read 2 files');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
+  });
+
+  it('summaryUserOpen=false 且组内保留已展开思考时，迟到活动窗封口仍播阻尼收拢而不硬切消失', async () => {
+    mockChat.sessions = [{ id: 's-damped-false', status: 'idle' }];
+    try {
+      const t1 = readTool('df-1', 1, 'completed', 1000);
+      const t2 = readTool('df-2', 1, 'completed', 1100);
+      const th1 = thinking('df-th-1', 1, false, 'KEPT EXPANDED THINK', 1150);
+      const settled: UnifiedMessage[] = [user('u1', 1), t1, t2, th1];
+
+      const { container, root } = await mount(<MessageList sessionId="s-damped-false" messages={settled} />);
+      // 展开工具组并展开思考，再直接合上整组摘要（保留 thinking=true，但 summaryUserOpen=false）
+      clickButtonWithText(container, 'Read 2 files');
+      clickButtonWithText(container, 'Thought for 1s');
+      expect(container.textContent).toContain('KEPT EXPANDED THINK');
+      clickButtonWithText(container, 'Read 2 files');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).not.toContain('df-1');
+
+      // 迟到流式事件重开活动窗，用户未操作，随后正文到达封口
+      mockChat.sessions = [{ id: 's-damped-false', status: 'running' }];
+      await act(async () => {
+        root.render(
+          <MessageList
+            sessionId="s-damped-false"
+            messages={[...settled, thinking('df-th-2', 1, true, 'LATE', 1200)]}
+          />,
+        );
+      });
+      expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+
+      await act(async () => {
+        root.render(
+          <MessageList
+            sessionId="s-damped-false"
+            messages={[
+              ...settled,
+              thinking('df-th-2', 1, false, 'LATE', 1200),
+              { kind: 'text', id: 'df-txt', turnId: 1, text: '正文到达', streaming: true, createdAt: 1300 } as UnifiedMessage,
+            ]}
+          />,
+        );
+      });
+      // baseSummaryOpen 为 false → 必须播 220ms DampedCollapse 过渡，而不是直接硬切消失
+      expect(container.querySelector('[data-damped-collapse]')).toBeTruthy();
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+      expect(container.textContent).not.toContain('df-1');
+    } finally {
+      mockChat.sessions = [{ id: 's1', status: 'idle' }];
+    }
   });
 });

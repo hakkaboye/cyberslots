@@ -2,6 +2,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { annotationCache } from '@shared/planAnnotation';
+import {
+  getStreamExpansion,
+  setStreamExpansion,
+  subagentExpansionScopeKey,
+} from '@shared-ui/hooks/streamExpansionStore';
 import type { SessionMeta } from '@shared/types';
 import {
   buildStorePatchForRemovedSessions,
@@ -9,6 +14,7 @@ import {
   inheritDerivedSessionMemory,
   migrateRightPanelMemoryOnFsEvent,
   normalizeInheritedActiveTab,
+  reconcileLiveSessionMemories,
 } from './sessionMemoryLifecycle';
 import {
   ensureSessionMemory,
@@ -59,6 +65,12 @@ describe('sessionMemoryLifecycle · 清理对称、派生继承、路径迁移�
     getOrCreateWebTabMemory('s-dead', 1, 't1');
     annotationCache.set('s-dead\0msg1', [{ id: '1', selectedText: 'a', comment: 'c' }]);
     annotationCache.set('s-child\0msg1', [{ id: '2', selectedText: 'b', comment: 'keep' }]);
+    const deadSub = subagentExpansionScopeKey('s-dead', 'task-dead');
+    const childSub = subagentExpansionScopeKey('s-child', 'task-child');
+    setStreamExpansion('s-dead', 'group', 'g1', true);
+    setStreamExpansion(deadSub, 'worked', 'turn-end:st-end', true);
+    setStreamExpansion('s-child', 'group', 'g1', true);
+    setStreamExpansion(childSub, 'worked', 'turn-end:st-end', true);
 
     const disposeFn = vi.fn();
     window.cyberslots = { ...window.cyberslots, terminalDispose: disposeFn };
@@ -160,6 +172,20 @@ describe('sessionMemoryLifecycle · 清理对称、派生继承、路径迁移�
     expect(peekSessionMemory('s-child')?.sidechatScroll).toEqual({ ratio: 0.7, atBottom: false });
     expect(annotationCache.get('s-child\0msg1')?.[0]?.comment).toBe('keep');
     expect(chatViewScrollCache.restoreRatio('s-dead')).toBeNull();
+    expect(getStreamExpansion('s-dead', 'group', 'g1')).toBeNull();
+    expect(getStreamExpansion(deadSub, 'worked', 'turn-end:st-end')).toBeNull();
+    expect(getStreamExpansion('s-child', 'group', 'g1')).toBe(true);
+    expect(getStreamExpansion(childSub, 'worked', 'turn-end:st-end')).toBe(true);
+
+    // 列表全量对账同样回收仅存于展开缓存中的孤儿会话，且不误清存活会话/sidechat
+    const orphanSub = subagentExpansionScopeKey('s-orphan', 'task-orphan');
+    setStreamExpansion('s-orphan', 'thinking', 'th-orphan', true);
+    setStreamExpansion(orphanSub, 'group', 'g-orphan', true);
+    reconcileLiveSessionMemories(nextLive, Date.now() + 1000);
+    expect(getStreamExpansion('s-orphan', 'thinking', 'th-orphan')).toBeNull();
+    expect(getStreamExpansion(orphanSub, 'group', 'g-orphan')).toBeNull();
+    expect(getStreamExpansion('s-child', 'group', 'g1')).toBe(true);
+    expect(getStreamExpansion(childSub, 'worked', 'turn-end:st-end')).toBe(true);
   });
 
   it('派生继承 4 类分支：只读态按矩阵复制，核心未保存草稿留在原会话，并归一化 activeTab', () => {
