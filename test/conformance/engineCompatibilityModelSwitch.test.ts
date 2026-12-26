@@ -12,7 +12,8 @@
  *   · kimi     — `next-turn`：profile 仍写 model / permission_mode / plan_mode，但 2.11.0
  *                TurnProcess 快照 requester，同回合后续 step 不生效，故默认 `next-turn`；
  *   · pi       — `hot`：会话级 `set_model`；无权限/plan 面时显式失败（不伪造）；
- *   · antigravity — `hot`：`session/set_model` / `setSessionConfigOption`；失败回滚并广播旧档；
+ *   · antigravity — `next-turn`：`session/set_model` / `setSessionConfigOption` 在回合中调用不中断，
+ *                但 agy acp 1.6.4 实测同回合后续 step 仍用旧模型，下一条 `session/prompt` 才生效；失败回滚并广播旧档；
  *   · claude   — `hot`：运行中 `control_request{set_model|set_permission_mode}`；模式被拒回滚；
  *   · codex    — 默认 `next-turn`：session settings + 下一条 `turn/start` 携带新模型；
  *                活跃回合另发 `turn/settings/update`，applied 时当次提升为 hot；
@@ -752,10 +753,10 @@ describe('pi 模型/模式热切（公开管线，诚实失败）', () => {
 });
 
 
-// --------------------------------------------------------- antigravity（hot）
+// --------------------------------------------------------- antigravity（next-turn）
 
-describe('antigravity 模型/模式热切（真实 ACP 子进程）', () => {
-  it('hot：session/set_model + mode configOption 即时下发，两轴正交', async () => {
+describe('antigravity 模型/模式切换（真实 ACP 子进程）', () => {
+  it('next-turn：session/set_model + mode configOption 即时下发，两轴正交', async () => {
     const source = createEngineEventSource();
     const harness = createAntigravityHarness({
       eventSink: source.emit,
@@ -771,7 +772,7 @@ describe('antigravity 模型/模式热切（真实 ACP 子进程）', () => {
     });
     try {
       await driver.start();
-      expect(MODEL_SWITCH_EFFECT.antigravity).toBe('hot');
+      expect(MODEL_SWITCH_EFFECT.antigravity).toBe('next-turn');
 
       await driver.setModel('gemini-3.8-flash-low');
       const setModel = harness.requests().find((message) => message.method === 'session/set_model');
@@ -1166,7 +1167,7 @@ describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
       omp: 'hot',
       kimi: 'next-turn',
       pi: 'hot',
-      antigravity: 'hot',
+      antigravity: 'next-turn',
       codex: 'next-turn',
       opencode: 'hot',
       dsh: 'hot',
