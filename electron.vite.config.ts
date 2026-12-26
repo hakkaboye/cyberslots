@@ -5,6 +5,7 @@ import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
 
 import { resolveDevOutputRoot } from './scripts/lib/devOutput.mjs';
+import { resolveBuildChannel } from './scripts/lib/buildChannel.mjs';
 
 export { resolveDevOutputRoot } from './scripts/lib/devOutput.mjs';
 
@@ -21,6 +22,9 @@ const APP_REPO_URL = (pkg.repository?.url ?? 'https://github.com/seeyaSisyphus/c
   .replace(/^git\+/, '')
   .replace(/\.git$/, '');
 const BUILD_AT = new Date().toISOString();
+// 构建来源（local / release）：主进程经 auth 响应下发给手机端设置页，让用户一眼分清
+// 连着的桌面是本机构建还是 Release 产物。取值口径唯一真源 = scripts/lib/buildChannel.mjs。
+const BUILD_CHANNEL = resolveBuildChannel();
 
 // HMR_OFF=1 时冻结渲染进程热更新（配合 dev:frozen 使用）
 const hmrOff = process.env.HMR_OFF === '1';
@@ -113,6 +117,13 @@ export default defineConfig(({ command }) => {
   return ({
   main: {
     plugins: [externalizeDepsPlugin(), desktopOnlyRemoteStubPlugin, devHarnessStubPlugin],
+    // 主进程注入构建时间、来源与构建期版本号：dev 以单文件 .js 入口启动时 Electron 的
+    // app.getVersion() 会退回 Electron 自身版本（如 44.5.1），由 __APP_VERSION__ 兜底校准。
+    define: {
+      __APP_VERSION__: JSON.stringify(APP_VERSION),
+      __BUILD_AT__: JSON.stringify(BUILD_AT),
+      __BUILD_CHANNEL__: JSON.stringify(BUILD_CHANNEL),
+    },
     resolve: {
       alias: [
         { find: '@shared', replacement: resolve('src/shared') },

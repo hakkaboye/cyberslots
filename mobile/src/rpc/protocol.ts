@@ -206,6 +206,8 @@ export type {
   HiddenModelsDelta,
   RemoteTurnUsageCost,
   AuthResult,
+  BuildChannel,
+  RemoteHostInfo,
   PairingOffer,
   RemoteTurnOutlineItem,
   RemoteTurnOutlineResult,

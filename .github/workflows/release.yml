@@ -116,6 +116,13 @@ env:
   # 这一组只作用于 runner 安装过程，不改 lockfile。
   NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
 
+  # 构建来源标记：本流水线打出的桌面安装包与随包内置的移动端 PWA（LAN 中继 PWA）一律打 release 标，
+  # 手机端设置页「设备」卡据此区分手机端/桌面端的构建来源（本地构建 vs Release）。
+  # 公共 VPS 中继上的 PWA 由 `npm run deploy:all` 部署（不在本 workflow 内）；从 Release 版本部署公共 PWA 时
+  # 请运行 `npm run deploy:all -- --channel=release`（缺省 deploy:all = local 本机源码构建）。
+  # 取值口径唯一真源 = scripts/lib/buildChannel.mjs（非法值会让构建直接失败）。
+  CS_BUILD_CHANNEL: 'release'
+
 jobs:
   # ---------------------------------------------------------------- 元数据
   # 先把「这次发布用哪个 tag / 版本 / 要不要发布」算成 job outputs，

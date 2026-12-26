@@ -19,7 +19,7 @@
 
 import { hostname } from 'node:os';
 
-import { app, BrowserWindow, powerMonitor } from 'electron';
+import { BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import { channelPerfPolicyFor, PerfBudgetViolationError } from '@shared/channelPerfPolicy';
@@ -91,6 +91,8 @@ import type { RaceManager } from '../race/RaceManager';
 import type { SkillService } from '../extension/skillService';
 import { xagentRuntimeFields, type XAgentRemotePort } from './xagentRpc';
 import { getDeviceMonitor } from '../system/deviceMonitor';
+import { MAIN_BUILD_INFO } from '../buildInfo';
+import { getDesktopAppVersion } from '../appVersion';
 
 export { projectRemoteBackgroundTasks };
 import { harnessRemoteAllowed } from '../devHarness/isolationPolicy';
@@ -1032,7 +1034,11 @@ export class RemoteService {
       deviceId,
       deviceName: effectiveName,
       hostName: hostname(),
-      appVersion: app.getVersion(),
+      appVersion: getDesktopAppVersion(),
+      // 桌面构建时间与来源：手机端设置页「设备与主机信息」据此区分本机构建 / Release。
+      // 注入缺失（单测 / 未打包）时不下发这两个键，手机端按旧桌面处理。
+      ...(MAIN_BUILD_INFO.buildAt ? { buildAt: MAIN_BUILD_INFO.buildAt } : {}),
+      ...(MAIN_BUILD_INFO.channel ? { channel: MAIN_BUILD_INFO.channel } : {}),
       ...(deviceToken ? { deviceToken } : {}),
       // 多归候选列表：手机端每次认证成功即刷新地址切换列表（含主地址与 LAN 地址）。
       relays: this.advertisedRelayUrls(),

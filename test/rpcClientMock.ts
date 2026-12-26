@@ -122,6 +122,9 @@ export function RpcClientMockClass(opts: RpcClientMockOptions = {}) {
     onRelays(): () => void {
       return () => undefined;
     }
+    onHostInfo(): () => void {
+      return () => undefined;
+    }
     onProbeDead(): () => void {
       return () => undefined;
     }
