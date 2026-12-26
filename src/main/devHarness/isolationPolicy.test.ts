@@ -19,6 +19,7 @@ import {
   HarnessIsolationError,
   harnessEnabled,
   harnessOwnedRaceIds,
+  isHarnessWebUrlAllowed,
   seedHarnessOwnedRaces,
   seedHarnessOwnedSessions,
   setHarnessRunLease,
@@ -572,6 +573,74 @@ describe('HarnessIsolationPolicy', () => {
       attachments: [{ name: 'doc.md', mime: 'text/markdown', dataBase64: 'QQ==' }],
     })).not.toThrow();
     expect(() => assertHarnessRpcAllowed('race.steer', { raceId: 'rpc-race-1', attachments: ['/etc/passwd'] })).toThrow('outside the Harness sandbox');
+  });
+
+  it('停靠 web:* 仅放行自有会话与受控回环/沙盒 URL，外网/越界路径及敏感 web:* 通道一律硬拒', () => {
+    const htmlFile = join(sandbox, 'demo.html');
+    const outsideDir = join(root, 'outside-web');
+    mkdirSync(sandbox, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, join(sandbox, 'web-escape'), 'dir');
+    const fileUrl = (p: string) => `file://${p.replace(/\\/g, '/')}`;
+
+    // URL 白名单纯判定
+    expect(isHarnessWebUrlAllowed('about:blank')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://127.0.0.1:41234/page.html')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://localhost:3000/')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://[::1]:5173/')).toBe(true);
+    expect(isHarnessWebUrlAllowed(fileUrl(htmlFile))).toBe(true);
+    expect(isHarnessWebUrlAllowed(fileUrl(join(sandbox, 'web-escape', 'secret.html')))).toBe(false);
+    expect(isHarnessWebUrlAllowed('file:///etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed('file://evil-host/etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed('https://example.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('http://localhost.evil.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('http://127.0.0.1.evil.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('javascript:alert(1)')).toBe(false);
+    expect(isHarnessWebUrlAllowed('data:text/html,<h1>hi</h1>')).toBe(false);
+
+    // 未拥有会话一律硬拒
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'foreign', url: 'http://127.0.0.1:3000/' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.webSetBounds, [{ sessionId: 'foreign', rect: null }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.webFreezeFrame, [{ sessionId: 'foreign' }])).toThrow('not owned');
+
+    // 自有会话放行受控生命周期与回环/沙盒 URL
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'web-owned' });
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: '' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: 'http://127.0.0.1:3000/' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: 'https://example.com/' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: htmlFile }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: '/etc/passwd' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: join(sandbox, 'web-escape', 'a.html') }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: 'localhost:4321' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webTabNew, [{ sessionId: 'web-owned', url: 'http://localhost:4321/b' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webTabNew, [{ sessionId: 'web-owned', url: 'https://example.com/' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webSetBounds, [{ sessionId: 'web-owned', rect: null }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webFreezeFrame, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webGetState, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webClose, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webUrlPool, [{ root: sandbox }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webUrlPool, [{ root: '/real-project' }])).toThrow('outside the Harness sandbox');
+
+    // 高危/外部 web:* 通道保持硬拒
+    for (const ch of [
+      IPC.webChromeProfiles,
+      IPC.webChromeImport,
+      IPC.webTrustCert,
+      IPC.webOpenDevtools,
+      IPC.webUrlProbe,
+      IPC.webClearAllData,
+      IPC.webPasswordList,
+      IPC.webBookmarkExportHtml,
+    ]) {
+      expect(() => assertHarnessIpcAllowed(ch, [{ sessionId: 'web-owned' }])).toThrow(HarnessIsolationError);
+    }
+
+    // live 模式允许外链 HTTP(S)，但仍禁止沙盒外 file://
+    vi.stubEnv('CS_TEST_LIVE', '1');
+    expect(isHarnessWebUrlAllowed('https://example.com/')).toBe(true);
+    expect(isHarnessWebUrlAllowed('file:///etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed(fileUrl(htmlFile))).toBe(true);
   });
 });
 

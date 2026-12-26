@@ -1,10 +1,12 @@
 import { homedir } from 'node:os';
 import { isAbsolute, join, parse, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { IPC } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 
 import { isPathWithinPhysical, samePhysicalPath } from '../util/pathIdentity';
+import { normalizeAddressBarInput, normalizeNavUrl } from '../webbrowser/urlClassify';
 
 interface OwnedSession {
   bootId: string;
@@ -258,6 +260,69 @@ function requireOwnedTerminalId(channel: string, id: unknown): void {
   if (!state.ownedTerminals.has(id)) deny(channel, 'terminal is not owned by the active Harness boot');
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+}
+
+/**
+ * Harness 内置浏览器（停靠 WCV）URL 白名单单一真源：
+ *  - 离线模式（默认）：只允许 `about:blank`、回环 HTTP(S)（`localhost` / `127.0.0.1` / `[::1]`）及沙盒内 `file://`；
+ *  - 所有 Harness 模式（含 `--live`）：`file://` 均须物理位于沙盒内，且拒绝 `file://evil-host/...` / 危险协议。
+ */
+export function isHarnessWebUrlAllowed(rawUrl: string): boolean {
+  if (!harnessEnabled()) return true;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (/^about:blank$/i.test(trimmed)) return true;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === 'file:') {
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') return false;
+    if (!state.sandboxDir) return false;
+    try {
+      return inside(fileURLToPath(parsed), state.sandboxDir);
+    } catch {
+      return false;
+    }
+  }
+  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+    return !harnessOffline() || isLoopbackHost(parsed.hostname);
+  }
+  return false;
+}
+
+function requireHarnessWebUrl(
+  channel: string,
+  rawUrl: unknown,
+  opts: { allowEmpty: boolean; manualInput: boolean },
+): void {
+  if (rawUrl === undefined) {
+    if (opts.allowEmpty) return;
+    deny(channel, 'missing web URL');
+  }
+  if (typeof rawUrl !== 'string') deny(channel, 'web URL must be a string');
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    if (opts.allowEmpty) return;
+    deny(channel, 'empty web URL');
+  }
+  if (/^about:blank$/i.test(trimmed)) return;
+  const normalized = opts.manualInput ? normalizeAddressBarInput(trimmed) : normalizeNavUrl(trimmed);
+  if (!normalized || !isHarnessWebUrlAllowed(normalized)) {
+    deny(channel, 'web URL is not allowed in Harness mode');
+  }
+}
+
+function requireWebPayload(channel: string, value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) deny(channel, 'invalid web request');
+  return value as Record<string, unknown>;
+}
+
 function checkPathArray(channel: string, value: unknown, label = 'attachments'): void {
   if (value === undefined) return;
   if (!Array.isArray(value)) deny(channel, `${label} must be an array`);
@@ -483,6 +548,43 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
   if (channel === IPC.terminalDispose) {
     const [id] = args;
     requireOwnedTerminalId(channel, id);
+    return;
+  }
+  // 停靠内置浏览器受控放行：仅放行自有会话的停靠视图生命周期与冻帧 IPC；
+  // URL 由 isHarnessWebUrlAllowed 限定在 about:blank / 回环地址 / 沙盒内 file://，其余 web:* 一律继续硬拒。
+  if (channel === IPC.webOpen || channel === IPC.webTabNew) {
+    const req = requireWebPayload(channel, args[0]);
+    requireOwnedSessionId(channel, typeof req.sessionId === 'string' ? req.sessionId : undefined);
+    requireHarnessWebUrl(channel, req.url, { allowEmpty: true, manualInput: false });
+    return;
+  }
+  if (channel === IPC.webNavigate) {
+    const req = requireWebPayload(channel, args[0]);
+    requireOwnedSessionId(channel, typeof req.sessionId === 'string' ? req.sessionId : undefined);
+    requireHarnessWebUrl(channel, req.url, { allowEmpty: false, manualInput: true });
+    return;
+  }
+  if (channel === IPC.webUrlPool) {
+    const req = requireWebPayload(channel, args[0]);
+    requireSandboxPath(channel, req.root);
+    return;
+  }
+  const ownedWebChannels = new Set<string>([
+    IPC.webClose,
+    IPC.webTabClose,
+    IPC.webTabActivate,
+    IPC.webTabFreeze,
+    IPC.webGoBack,
+    IPC.webGoForward,
+    IPC.webReload,
+    IPC.webSetBounds,
+    IPC.webFreezeFrame,
+    IPC.webGetState,
+    IPC.webSetViewport,
+  ]);
+  if (ownedWebChannels.has(channel)) {
+    const req = requireWebPayload(channel, args[0]);
+    requireOwnedSessionId(channel, typeof req.sessionId === 'string' ? req.sessionId : undefined);
     return;
   }
   if (channel === IPC.sessionCreate) {
