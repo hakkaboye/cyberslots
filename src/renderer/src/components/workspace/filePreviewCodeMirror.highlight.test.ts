@@ -446,7 +446,7 @@ describe('CM_THEME 选择器特异性与 baseTheme 防泄露守卫', () => {
   it('括号匹配压过 @codemirror/language baseTheme 且无双outline/light主题泄露', () => {
     expect(getThemeDecls('.cm-focused .cm-matchingBracket').get('background-color')).toBe('var(--code-bracket-bg)');
     expect(getThemeDecls('.cm-focused .cm-nonmatchingBracket').get('background-color')).toBe('transparent');
-    expect(getThemeDecls('.cm-focused .cm-nonmatchingBracket').get('outline')).toContain('var(--err)');
+    expect(getThemeDecls('.cm-focused .cm-nonmatchingBracket').get('outline')).toBe('1px solid var(--err)');
     expect(getThemeDecls('.cm-lineNumbers .cm-activeLineGutter').get('color')).toBe('var(--ink)');
 
     // 搜索匹配与选中词高亮基础规则 & 防双层 1px outline 叠加
@@ -460,7 +460,7 @@ describe('CM_THEME 选择器特异性与 baseTheme 防泄露守卫', () => {
     // 防 .cm-searchMatch-selected 与 .cm-selected-mark 双重叠亮
     expect(getThemeDecls('.cm-searchMatch-selected .cm-selected-mark').get('background-color')).toBe('transparent');
 
-    // 防 &light baseTheme 泄露 black text / light-gray linear-gradient / tooltip border / specialChar red
+    // 防 &light baseTheme 泄露 black text / light-gray linear-gradient / tooltip border / specialChar red / snippet / arrow
     const panels = getThemeDecls('.cm-panels');
     expect(panels.get('color')).toBe('var(--ink)');
     expect(panels.get('border')).toBe('none');
@@ -469,9 +469,17 @@ describe('CM_THEME 选择器特异性与 baseTheme 防泄露守卫', () => {
     expect(getThemeDecls('.cm-button:active').get('background-image')).toBe('none');
     expect(getThemeDecls('.cm-tooltip-section:not(:first-child)').get('border-top')).toBe('1px solid var(--line)');
     expect(getThemeDecls('.cm-specialChar').get('color')).toBe('var(--err)');
+    expect(getThemeDecls('.cm-snippetField').get('background-color')).toContain('var(--code-ui-accent)');
+    expect(getThemeDecls('.cm-tooltip-above .cm-tooltip-arrow:before').get('border-top-color')).toBe('var(--line)');
+    expect(getThemeDecls('.cm-tooltip-above .cm-tooltip-arrow:after').get('border-top-color')).toBe('var(--bg-input)');
+    expect(getThemeDecls('.cm-tooltip-below .cm-tooltip-arrow:before').get('border-bottom-color')).toBe('var(--line)');
+    expect(getThemeDecls('.cm-tooltip-below .cm-tooltip-arrow:after').get('border-bottom-color')).toBe('var(--bg-input)');
 
-    // 防纯白肤自动补全选中项误用暖米色 --accent-soft（契约 648）
+    // 防纯白肤自动补全选中项误用暖米色 --accent-soft（契约 648）及禁用态被覆盖
     expect(getThemeDecls('.cm-tooltip-autocomplete ul li[aria-selected]').get('background-color')).toBe('var(--code-ui-accent-soft)');
+    const disabledAc = getThemeDecls('.cm-tooltip-autocomplete-disabled ul li[aria-selected]');
+    expect(disabledAc.get('background-color')).toBe('var(--bg-hover)');
+    expect(disabledAc.get('color')).toBe('var(--ink-soft)');
 
     // 与预览 NumberedSource w-3.5 (14px) 图标槽同宽；.cm-foldMarker 不显式覆写 color 以免阻断活跃行继承 --ink
     expect(getThemeDecls('.cm-foldSlot').get('width')).toBe('14px');

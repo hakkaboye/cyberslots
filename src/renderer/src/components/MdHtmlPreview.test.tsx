@@ -455,4 +455,32 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     const maximize = container.querySelector('button[aria-label="' + translate('htmlPreviewZoomOpen') + '"]') as HTMLButtonElement;
     expect(maximize.disabled).toBe(true);
   });
+
+  it('切换 <html data-mode> 时自动按新主题重发预览，同值重复变更不抖动', async () => {
+    const prevMode = document.documentElement.dataset.mode;
+    document.documentElement.dataset.mode = 'light';
+    try {
+      await mount(<MdHtmlPreview {...props(DOC, false)} />);
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      expect(lastRequest().theme?.mode).toBe('light');
+
+      // 切换为 dark → 自动重发一次
+      await act(async () => {
+        document.documentElement.dataset.mode = 'dark';
+      });
+      await flush();
+      expect(publishMock).toHaveBeenCalledTimes(2);
+      expect(lastRequest().theme?.mode).toBe('dark');
+
+      // 重复写相同值 → 不重复发布
+      await act(async () => {
+        document.documentElement.dataset.mode = 'dark';
+      });
+      await flush();
+      expect(publishMock).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevMode === undefined) delete document.documentElement.dataset.mode;
+      else document.documentElement.dataset.mode = prevMode;
+    }
+  });
 });

@@ -121,6 +121,8 @@ export default function MdHtmlPreview({
   const badge = info.kind === 'fragment' ? t('htmlPreviewFragment') : t('htmlPreviewDoc');
   const blockedExternal = info.needs.externalRefs > 0 && !allowExternal;
 
+  const lastThemeKeyRef = useRef<string | null>(null);
+
   /** 发布当前文本（override 供「允许外部资源」开关同帧生效，避免等下一轮渲染）。 */
   const publishNow = (override?: { external?: boolean }): void => {
     const publish = previewBridge().htmlPreviewPublish;
@@ -129,6 +131,8 @@ export default function MdHtmlPreview({
       return;
     }
     const external = override?.external ?? allowExternal;
+    const theme = readPreviewTheme();
+    lastThemeKeyRef.current = `${theme.mode}|${theme.background ?? ''}|${theme.foreground ?? ''}`;
     const revision = (revisionRef.current += 1);
     const req: HtmlPreviewPublishRequest = {
       id: previewId,
@@ -137,7 +141,7 @@ export default function MdHtmlPreview({
       streaming,
       revision,
       policy: { scripts: streaming ? 'block' : 'run', external: external ? 'allow' : 'block' },
-      theme: readPreviewTheme(),
+      theme,
     };
     void publish(req)
       .then((res) => {
@@ -199,6 +203,21 @@ export default function MdHtmlPreview({
     const timer = setTimeout(() => publishRef.current(), PUBLISH_THROTTLE_MS);
     return () => clearTimeout(timer);
   }, [rawText, streaming, visible, blocked]);
+
+  // 跟随 <html data-mode> 动态切换：已发布文档在 mode / --bg / --ink 变化时自动重发（对齐手机端与 MdMermaid）。
+  useEffect(() => {
+    if (typeof MutationObserver !== 'function') return;
+    const observer = new MutationObserver(() => {
+      if (!visible || blocked || urlRef.current === null) return;
+      const theme = readPreviewTheme();
+      const key = `${theme.mode}|${theme.background ?? ''}|${theme.foreground ?? ''}`;
+      if (lastThemeKeyRef.current === key) return;
+      lastThemeKeyRef.current = key;
+      publishRef.current();
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
+    return () => observer.disconnect();
+  }, [visible, blocked]);
 
   // 帧内量高/报错/就绪：只接受自己 iframe 的带 source 标记消息。
   useEffect(() => {
