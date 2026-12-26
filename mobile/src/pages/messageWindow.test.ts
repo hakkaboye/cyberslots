@@ -16,6 +16,7 @@ import {
   olderPageAnchorId,
   patchWindowMessages,
   runJumpOlderPaging,
+  runSessionOlderPageLoad,
   runSessionOlderRangeLoad,
   sliceMessagesAfterSeed,
   windowFromTail,
@@ -423,6 +424,290 @@ describe('messageWindow', () => {
     expect(win.total).toBe(22);
     expect(win.items.length).toBe(22);
     expect(win.items[0]!.id).toBe('1001');
+  });
+
+  it('runSessionOlderPageLoad 在已加载目标飞行中闸停在途 scroll 预取，不拦截 manual / 自救页 / 未加载补页', async () => {
+    const makeWin = () => windowFromTail('s-scroll-gate', 300, range(60, 300));
+    let win = makeWin();
+    let loading = false;
+    let scrollPrefetchLocked = false;
+    let scrollPendingCalls = 0;
+    let autoPendingCalls = 0;
+    let beforeApplyCalls = 0;
+    const failRefs = { failStreakRef: { current: 0 }, cooldownUntilRef: { current: 0 } };
+    let releaseFetch!: () => void;
+
+    // 1) 在途 trigger='scroll' 期间，用户点击已加载提问胶囊 → isJumpScrollPrefetchLocked 翻为 true，
+    //    回包后必须干净闸停（窗口不变、不记失败、记录 pending、不触发 beforeApply）
+    const inFlight = runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => scrollPrefetchLocked,
+      onJumpLockedPending: () => {
+        autoPendingCalls += 1;
+      },
+      isJumpScrollPrefetchLocked: () => scrollPrefetchLocked,
+      onJumpScrollPrefetchPending: () => {
+        scrollPendingCalls += 1;
+      },
+      getPageLimit: () => 20,
+      fetchPage: async (fetchStart, limit) => {
+        await new Promise<void>((resolve) => {
+          releaseFetch = resolve;
+        });
+        return { items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart };
+      },
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    await Promise.resolve();
+    scrollPrefetchLocked = true;
+    releaseFetch();
+    await inFlight;
+
+    expect(win.start).toBe(60);
+    expect(beforeApplyCalls).toBe(0);
+    expect(scrollPendingCalls).toBe(1);
+    expect(autoPendingCalls).toBe(0);
+    expect(failRefs.failStreakRef.current).toBe(0);
+
+    // 2) 同等锁态下：manual=true 与无 trigger 自救页必须照常落地
+    await runSessionOlderPageLoad({
+      opts: { manual: true },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => {
+        autoPendingCalls += 1;
+      },
+      isJumpScrollPrefetchLocked: () => true,
+      onJumpScrollPrefetchPending: () => {
+        scrollPendingCalls += 1;
+      },
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(50);
+
+    await runSessionOlderPageLoad({
+      opts: {},
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => true,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(40);
+
+    // 3) 未加载目标补页期间（请求已在途后 isJumpLocked 才翻 true，但 isJumpScrollPrefetchLocked=false）：
+    //    在途 trigger='scroll' 允许落地供跳转复用（对齐 Test M）；已在锁内则不新发起 scroll 预取
+    let pagingJumpLocked = false;
+    let releasePagingFetch!: () => void;
+    const inFlightForPaging = runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => pagingJumpLocked,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => false,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => {
+        await new Promise<void>((resolve) => {
+          releasePagingFetch = resolve;
+        });
+        return { items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart };
+      },
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    await Promise.resolve();
+    pagingJumpLocked = true;
+    releasePagingFetch();
+    await inFlightForPaging;
+    expect(win.start).toBe(30);
+
+    // 已处于定位锁内时，不新发起被动 scroll 预取
+    await runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => false,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(30);
+  });
+
+  it('runSessionOlderRangeLoad 等待空闲因定位锁中止时记录 pending 且不计失败', async () => {
+    let win = windowFromTail('s-range-jump', 120, range(80, 120));
+    let loading = false;
+    let pendingCount = 0;
+    const failRefs = { failStreakRef: { current: 0 }, cooldownUntilRef: { current: 0 } };
+    await runSessionOlderRangeLoad({
+      auto: true,
+      sessionId: 's-range-jump',
+      fullLoadMaxTotal: 300,
+      fullLoadPage: 500,
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => {
+        pendingCount += 1;
+      },
+      fetchRange: async () => ({ items: range(0, 80), total: 120, start: 0 }),
+      waitForIdle: async () => false,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => undefined,
+      onAppliedRange: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+    });
+    expect(win.start).toBe(80);
+    expect(pendingCount).toBe(1);
+    expect(failRefs.failStreakRef.current).toBe(0);
   });
 
   it('patchWindowMessages 在带 gap 的窗口中原地替换 prefix 内的卡且不扰动 start / total / gap / 锚点与未改项引用', () => {

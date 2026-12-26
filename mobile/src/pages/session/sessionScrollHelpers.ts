@@ -88,10 +88,13 @@ export const LIST_RETRY_MAX_TRIES = 8;
 /** 定位事务状态：begin 后由看门狗推进 flight → settle → hold → release。 */
 export type JumpAlign = 'start' | 'center';
 export type JumpPhase = 'idle' | 'flight' | 'settle' | 'hold';
+export type JumpDirection = 'up' | 'down' | 'unknown';
 export interface JumpLock {
   active: boolean;
   messageId: string;
   align: JumpAlign;
+  /** 本次跳转方向：'up' 严禁飞过目标上方后再往下回拉。 */
+  direction: JumpDirection;
   /** 当前动画瞄准的目标内容坐标（itemTopInContent 口径，**禁用 offsetTop**）。 */
   aimTop: number | null;
   /** 目标节点高度（center 对齐用）。 */
@@ -107,6 +110,8 @@ export interface JumpLock {
   askedOlder: boolean;
   /** handleJumpToTurn 正在串行补齐更早分页期间，挂起 2400ms 缺失超时与额外 askedOlder。 */
   pagingOlder: boolean;
+  /** 跨页拉取已提交目标消息到窗口，等待同帧布局补偿后再解除 pagingOlder 与起表。 */
+  pagingDone: boolean;
   /** 当前挂着高亮的节点（同一节点不重挂；换目标/释放前先摘干净，见 flashJumpNode）。 */
   flashNode: HTMLElement | null;
 }
@@ -116,6 +121,7 @@ export function createInitialJumpLock(): JumpLock {
     active: false,
     messageId: '',
     align: 'start',
+    direction: 'unknown',
     aimTop: null,
     aimHeight: 0,
     startedAt: 0,
@@ -127,8 +133,14 @@ export function createInitialJumpLock(): JumpLock {
     missingSince: 0,
     askedOlder: false,
     pagingOlder: false,
+    pagingDone: false,
     flashNode: null,
   };
+}
+
+/** 当前是否处于「目标已在 DOM 内且正在平滑飞行」：此时闸停在途被动滚动预取，放行未加载补页与自救页。 */
+export function isJumpScrollPrefetchLocked(lock: JumpLock): boolean {
+  return lock.active && !lock.pagingOlder && lock.aimTop != null;
 }
 
 export function trackOlderTask(ref: { current: Promise<void> | null }, task: Promise<void>): Promise<void> {
