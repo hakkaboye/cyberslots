@@ -112,7 +112,7 @@ export function createXAgentSessionPort(
       const effectiveEffort = config.effort
         ? (sessions.clampAntigravityEffortForSession?.(sessionId, config.effort, config.modelId) ?? config.effort)
         : null;
-      sessions.setEffort(sessionId, effectiveEffort);
+      await sessions.setEffort(sessionId, effectiveEffort);
     },
     subscribe(sessionId: string, listener: (event: EngineEvent) => void): () => void {
       return sessions.subscribe(sessionId, listener);

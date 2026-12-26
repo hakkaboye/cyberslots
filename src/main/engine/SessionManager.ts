@@ -49,6 +49,7 @@ import type {
 } from '@shared/types';
 import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SwitchProviderRequest, SwitchProviderResult } from '@shared/codexProvider';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
@@ -1750,7 +1751,13 @@ export class SessionManager implements SessionPort {
       settings: this.settings,
       sessions: this.sessions,
       setPlanMode: (id, active) => this.setPlanMode(id, active),
-      setEffort: (id, effort) => this.setEffort(id, effort),
+      setEffort: (id, effort) =>
+        this.setEffort(id, effort).then(
+          () => undefined,
+          (err) => {
+            log.warn('session', 'sidechat default effort set failed', { sessionId: id, effort }, err);
+          },
+        ),
     });
   }
 
@@ -2268,7 +2275,12 @@ export class SessionManager implements SessionPort {
               ) {
                 return;
               }
-              this.setEffort(id, effort);
+              return this.setEffort(id, effort).then(
+                () => undefined,
+                (err) => {
+                  log.warn('session', 'direct effort set failed', { sessionId: id, effort }, err);
+                },
+              );
             },
           },
           req,
@@ -2435,12 +2447,12 @@ export class SessionManager implements SessionPort {
     return resolveSubagentDefsForMeta(meta, this.settings.get());
   }
 
-  /** 持久化会话级思考深度（渲染层 picker/新建默认写入；null = 清除， 回落到引擎默认解析链）。 */
-  setEffort(sessionId: string, effort: string | null): void {
+  /** 持久化并按引擎能力热推会话级思考深度（null = 清除，回落到引擎默认解析链）；返回实际生效时机。 */
+  async setEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect> {
     const effective = effort
       ? (this.clampAntigravityEffortForSession(sessionId, effort) ?? effort)
       : effort;
-    this.subagentCoordinator.setEffort(sessionId, effective);
+    return this.subagentCoordinator.setEffort(sessionId, effective);
   }
 
   /** 权限档写入口。 */

@@ -18,6 +18,7 @@ export const CLAUDE_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'claude-aliases',
   effortStrategy: 'claude-static',
   effortControl: 'pill-follow-default',

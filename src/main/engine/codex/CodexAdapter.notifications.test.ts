@@ -355,6 +355,33 @@ describe('P1-1 设置权威帧与模型即时生效', () => {
     await done;
     await session.dispose();
   });
+
+  it('setEffort：仅在活跃回合发 turn/settings/update（不写不可逆 thread/settings/update）；applied → hot，其余/清空/空闲 → next-turn', async () => {
+    const applied = await makeAdapter({
+      onRpcRequest: (m) => (m === 'turn/settings/update' ? { status: 'applied' } : undefined),
+    });
+    const t1 = await applied.session.startTurn();
+    applied.calls.length = 0;
+    await expect(applied.session.adapter.setEffort('high')).resolves.toBe('hot');
+    expect(applied.calls.map(([m]) => m)).toEqual(['turn/settings/update']);
+    expect(applied.calls[0]![1]).toMatchObject({ threadId: 'thread-parent', turnId: 'turn-1', effort: 'high' });
+    await expect(applied.session.adapter.setEffort(undefined)).resolves.toBe('next-turn');
+    expect(applied.calls).toHaveLength(1);
+    await applied.session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await t1.done;
+    await expect(applied.session.adapter.setEffort('low')).resolves.toBe('next-turn');
+    expect(applied.calls).toHaveLength(1);
+    await applied.session.dispose();
+
+    const rejected = await makeAdapter({
+      onRpcRequest: (m) => (m === 'turn/settings/update' ? { status: 'targetUnavailable' } : undefined),
+    });
+    const t2 = await rejected.session.startTurn();
+    await expect(rejected.session.adapter.setEffort('xhigh')).resolves.toBe('next-turn');
+    await rejected.session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
+    await t2.done;
+    await rejected.session.dispose();
+  });
 });
 
 describe('P1-2 resume 走 excludeTurns', () => {

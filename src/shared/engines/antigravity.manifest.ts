@@ -18,6 +18,7 @@ export const ANTIGRAVITY_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'antigravity-probe',
   effortStrategy: 'acp-runtime-or-catalog',
   effortControl: 'pill-follow-default',

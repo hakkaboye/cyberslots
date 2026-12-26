@@ -26,6 +26,7 @@ import type {
 } from '@shared/types';
 import { normalizeErrorRaw } from '@shared/errorDetail';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   Compactable,
   ContextWindowAware,
@@ -548,6 +549,7 @@ export class ClaudeAdapter
 
   private handleProcessExit(code: number | null, signal: string | null): void {
     if (this.disposed) return;
+    this.goalRuntime.settlePendingEffortPushes('next-turn');
     this.controlPlane.abandonOpenQuestions('cancel');
     this.controlPlane.abandonOpenPermissions();
     this.subagents.stopAllOutputPollers();
@@ -856,9 +858,10 @@ export class ClaudeAdapter
     });
   }
 
-  /** 同步会话级思考档位覆盖（由 SessionManager.setEffort 调用，避免与自动重试/队列/压缩的无参 prompt 混淆）。 */
-  setEffort(effort: string | undefined): void {
-    this.goalRuntime.setEffortOverride(effort);
+  /** 同步会话级思考档位覆盖并向活进程尝试热切 `apply_flag_settings({ effortLevel })`；
+   *  清空档位、无子进程、旧 CLI 拒绝或超时回落 `next-turn`（保留 `effort` 供下回合或重拉使用）。 */
+  setEffort(effort: string | undefined): Promise<EffortSwitchEffect> {
+    return this.goalRuntime.pushEffortLive(effort);
   }
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
@@ -1350,6 +1353,10 @@ export class ClaudeAdapter
       this.goalRuntime.handleModeResponse(requestId, ev.subtype, ev.error);
       return;
     }
+    if (requestId.startsWith('effort-')) {
+      this.goalRuntime.handleEffortSettingsResponse(requestId, ev.subtype, ev.error);
+      return;
+    }
     if (requestId.startsWith('int-')) {
       this.pendingInterruptIds.delete(requestId);
       log.info('engine.claude', 'interrupt response', {
@@ -1595,6 +1602,7 @@ export class ClaudeAdapter
       killEngineTree(stale);
     }
     this.goalRuntime.clearResumeUsageRequest();
+    this.goalRuntime.settlePendingEffortPushes('next-turn');
     this.agentInit.resetGenerationState({ resetMcpFailureReported: false, resetAppliedKey: false });
     this.goalRuntime.rollbackPendingGoalOnMismatch();
     this.goalRuntime.abortPendingInternalCommand();

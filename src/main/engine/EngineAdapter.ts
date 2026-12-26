@@ -15,6 +15,7 @@ import type { ReadOnlyEnforcement } from '@shared/engines/manifest';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
 import type { UsageInFlightSnapshot } from './ir/usageKernel';
 import type { SteerTurnTopology } from '@shared/steerPolicy';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
@@ -371,10 +372,18 @@ export interface DialectCensusAware {
   getDialectCensus(): DialectCensusSnapshot;
 }
 
+/** 会话级思考档位同步结果：当引擎对目标档位做了 clamp 或回读修正时回填 `effective`，
+ *  保证 `meta.effort` 与引擎实际落定值一致（避免静默分叉）。 */
+export interface EffortSyncResult {
+  readonly effect: EffortSwitchEffect;
+  readonly effective?: string;
+}
+
 /** 会话级思考档位覆盖同步 facet（契约 486）：用户在会话层面变更或清回「跟随默认」时
- *  即时通知常驻适配器同步其本地档位缓存，使「清除覆盖」与内部无参 prompt（重试/压缩/队列）解耦。 */
+ *  即时通知常驻适配器同步其本地档位缓存或热推至引擎会话，并返回实际生效时机（及可选实际落定值）；
+ *  返回 `void` 时由编排层回落 `effortSwitchEffect(engine)`。 */
 export interface EffortSyncable {
-  setEffort(effort: string | undefined): void;
+  setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect | void> | EffortSyncResult | EffortSwitchEffect | void;
 }
 
 /** 429 自动重试策略同步 facet：引擎侧 retry 入口可实时读取 `rateLimitPolicy`（`'delay' | 'never'`）。 */

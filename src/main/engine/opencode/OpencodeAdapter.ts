@@ -71,11 +71,14 @@ import {
 // createAdapter 里的**动态** import，故此处静态引用不构成模块初始化环。
 import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from '../plugins/opencode.plugin';
 import { QuestionFlowController, questionResolvedEventFromState } from '../lifecycle/questionFlowController';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
+import { effortEffectFromSent, normalizeEffortInput, settingSwitchError, type SettingSwitchAxis } from '../settingSwitchHelpers';
 import type {
   CommandCatalogAware,
   Compactable,
   DialectCensusAware,
   DocumentCapable,
+  EffortSyncable,
   EngineAdapter,
   Forkable,
   InFlightUsageSnapshot,
@@ -249,7 +252,8 @@ export class OpencodeAdapter
     DocumentCapable,
     TelemetryReadable,
     NativeInjectable,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable
 {
   readonly steerConfirmable = true;
   readonly steerTurnTopology = 'turn-splitting' as const;
@@ -861,21 +865,27 @@ export class OpencodeAdapter
     if (!agentRes.ok) compatAudit.record('opencode', 'rejected-method', 'POST /api/session/:id/agent', `HTTP ${agentRes.status}`);
   }
 
-  private async syncSessionModel(modelId: string, effort: string | undefined, throwOnFailure: boolean): Promise<void> {
+  private async syncSessionModel(
+    modelId: string,
+    effort: string | undefined,
+    throwOnFailure: boolean,
+    errorAxis: SettingSwitchAxis = 'model',
+  ): Promise<boolean> {
     const { providerID, modelID } = this.parseModel(modelId);
-    if (!providerID || !modelID) return;
+    if (!providerID || !modelID) return false;
     const ref: Json = { id: modelID, providerID };
     if (effort) ref.variant = effort;
     const res = await this.api(ocV2SessionRoute(this.sessionID, 'model'), {
       method: 'POST',
       body: JSON.stringify({ model: ref }),
     });
-    if (res.ok) return;
+    if (res.ok) return true;
     const detail = `HTTP ${res.status}`;
     compatAudit.record('opencode', 'rejected-method', 'POST /api/session/:id/model', detail);
     if (throwOnFailure) {
-      throw new Error(L(`切换模型失败：${detail}`, `Model switch failed: ${detail}`));
+      throw settingSwitchError(errorAxis, detail);
     }
+    return false;
   }
 
   /**
@@ -1123,6 +1133,16 @@ export class OpencodeAdapter
     if (this.sessionID) await this.syncSessionModel(modelId, this.selectedEffort, true);
     this.modelId = modelId;
     this.emitModels();
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSwitchEffect> {
+    const clean = normalizeEffortInput(effort);
+    const sent =
+      this.sessionID && !this.disposed
+        ? await this.syncSessionModel(this.modelId, clean, true, 'effort')
+        : false;
+    this.selectedEffort = clean;
+    return effortEffectFromSent(sent);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {

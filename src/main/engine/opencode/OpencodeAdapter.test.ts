@@ -2509,6 +2509,37 @@ describe('OpencodeAdapter v2 端点接线', () => {
     await a.adapter.dispose();
   });
 
+  it('★ setEffort 立即热切 variant（含清空），失败上抛且不覆盖 selectedEffort', async () => {
+    let failModel = false;
+    const a = await makeAdapter({
+      modelId: 'prov/m1',
+      respond: (path) => (failModel && path.endsWith('/model') ? { ok: false, status: 500, body: '{}' } : undefined),
+    });
+
+    await expect(a.adapter.setEffort('high')).resolves.toBe('hot');
+    expect(a.calls.findLast((c) => c.path.endsWith('/model'))?.body).toEqual({
+      model: { id: 'm1', providerID: 'prov', variant: 'high' },
+    });
+
+    failModel = true;
+    await expect(a.adapter.setEffort('low')).rejects.toThrow(/切换思考深度失败.*500/);
+    failModel = false;
+    a.session.calls.length = 0;
+
+    // 失败后 selectedEffort 仍停在 'high'，切模型时保留 'high' 而非脏 'low'
+    await a.adapter.setModel('prov/m2');
+    expect(a.calls.findLast((c) => c.path.endsWith('/model'))?.body).toEqual({
+      model: { id: 'm2', providerID: 'prov', variant: 'high' },
+    });
+
+    // 清空 variant 仍可热切
+    await expect(a.adapter.setEffort(undefined)).resolves.toBe('hot');
+    expect(a.calls.findLast((c) => c.path.endsWith('/model'))?.body).toEqual({
+      model: { id: 'm2', providerID: 'prov' },
+    });
+    await a.adapter.dispose();
+  });
+
   it('plan 模式 → 会话 agent = plan', async () => {
     const a = await makeAdapter({ planMode: true });
     const { done } = await startTurn(a, 'x');

@@ -74,12 +74,15 @@ import { DEFAULT_DSH_FALLBACK_PROFILE } from '../plugins/dsh.plugin';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { isWorkflowToolName } from '../workflowView';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
+import { effortEffectFromSent, normalizeEffortInput, settingSwitchError, type SettingSwitchAxis } from '../settingSwitchHelpers';
 import type {
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   Continuable,
   DialectCensusAware,
+  EffortSyncable,
   EngineAdapter,
   Forkable,
   Goalable,
@@ -269,6 +272,7 @@ export class DshAdapter
     ContextWindowAware,
     Continuable,
     DialectCensusAware,
+    EffortSyncable,
     RateLimitPolicyAware
 {
   readonly steerConfirmable = true;
@@ -1171,6 +1175,25 @@ export class DshAdapter
     this.explicitModel = modelId.includes('/');
     this.emitModels();
     this.emitThinking();
+  }
+
+  private activeModelSlug(): string {
+    return this.explicitModel ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSwitchEffect> {
+    const clean = normalizeEffortInput(effort);
+    const slug = this.activeModelSlug();
+    if (!this.sessionID || this.disposed || !slug.includes('/')) {
+      this.effort = clean;
+      return 'next-turn';
+    }
+    const sent = await this.applySelectModel(slug, clean, { errorAxis: 'effort' });
+    if (!sent) {
+      this.effort = clean;
+      this.emitThinking(slug);
+    }
+    return effortEffectFromSent(sent);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -2491,16 +2514,16 @@ export class DshAdapter
     return this.commandsPlugins.runSlashCommand(line, label, opts);
   }
 
-  /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
+  /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。返回 true 表示 RPC 实际下发并获接受。 */
   private async applySelectModel(
     slug: string,
     effort?: string,
-    opts?: { timeoutMs?: number; retryOnTimeout?: boolean },
-  ): Promise<void> {
+    opts?: { timeoutMs?: number; retryOnTimeout?: boolean; errorAxis?: SettingSwitchAxis },
+  ): Promise<boolean> {
     const conn = this.host.conn();
-    if (!conn) return;
+    if (!conn) return false;
     const idx = slug.indexOf('/');
-    if (idx <= 0) return;
+    if (idx <= 0) return false;
     const provider = slug.slice(0, idx);
     const model = slug.slice(idx + 1);
     const timeoutMs = opts?.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS;
@@ -2522,22 +2545,23 @@ export class DshAdapter
           },
         })
       : await dshRpc(conn, 'session/selectModel', args, timeoutMs);
-    if (!call) return;
+    if (!call) return false;
     if (!call.ok) {
       const message = dshRpcFailureDetail(call);
       log.warn('dsh', 'session/selectModel failed', { sessionId: this.sessionID, slug, message });
       compatAudit.record('dsh', 'rejected-method', 'session/selectModel', message);
-      // 上抛：用户显式切模型必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。
-      throw new Error(L(`切换模型失败：${message}`, `Model switch failed: ${message}`));
+      // 上抛：用户显式切模型/思考深度必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。
+      throw settingSwitchError(opts?.errorAxis ?? 'model', message);
     }
     this.routed = { provider, model };
     this.effort = effort;
     this.emitThinking(slug);
+    return true;
   }
 
   /** effort 轴热切换：沿当前路由重发 selectModel（只换 reasoningEffort）。 */
   private async applyEffort(effort: string): Promise<void> {
-    const slug = this.explicitModel ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+    const slug = this.activeModelSlug();
     if (!slug) return;
     await this.applySelectModel(slug, effort);
   }

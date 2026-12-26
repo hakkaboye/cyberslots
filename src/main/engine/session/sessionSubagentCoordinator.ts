@@ -10,6 +10,7 @@ import type {
 } from '@shared/types';
 import { ENGINE_LABELS, planModeSupported } from '@shared/types';
 import { isPermissionModeSupported, permissionModesFor } from '@shared/permissionModes';
+import { effortSwitchEffect, type EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import { modelSwitchEffect, type ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import {
@@ -25,6 +26,7 @@ import {
   asEffortSyncable,
   asSessionLifecycleFacet,
   asSubagentConfigurable,
+  type EffortSyncResult,
   type FacetedEngineAdapter,
   type PermissionAnswerOutcome,
 } from '../EngineAdapter';
@@ -96,12 +98,15 @@ export class SessionSubagentCoordinator {
   private desiredModelSeq = 0;
   private readonly desiredModelTokens = new Map<string, number>();
   private readonly providerSwitchEpochs = new Map<string, number>();
-  private readonly modelWriteChains = new Map<string, Promise<unknown>>();
+  /** model / effort 共用同一条按会话串行写链（防 OpenCode/DSH/Pi 跨轴覆盖），各自保留独立令牌。 */
+  private readonly configWriteChains = new Map<string, Promise<unknown>>();
   /** adapter 已切换为 modelId、但后续请求已在途排队时暂缓广播 `session.meta`，待并发收尾后再按落点对齐（防 UI 闪烁）。 */
   private readonly deferredModelBroadcast = new Map<string, string>();
   private desiredModeSeq = 0;
   private readonly desiredModeTokens = new Map<string, number>();
   private readonly modeWriteChains = new Map<string, Promise<unknown>>();
+  private desiredEffortSeq = 0;
+  private readonly desiredEffortTokens = new Map<string, number>();
   private readonly fallbackAdapterPending = new Map<EngineId, Set<string>>();
   private readonly fallbackAdapterPendingKeys = new Map<string, string>();
   /** 最近一次 pending→0 因回合前恢复原配置而触发回退的引擎（阻止误播「已应用/已重启」，待下次变更清除）。 */
@@ -396,14 +401,20 @@ export class SessionSubagentCoordinator {
     return next;
   }
 
-  /** 与 `setModel` 共用同一条按会话串行的模型写链，供 Provider 切换与模型切换互斥排期。 */
+  private releaseWriteToken(tokens: Map<string, number>, sessionId: string, token: number): void {
+    if (tokens.get(sessionId) === token) {
+      tokens.delete(sessionId);
+    }
+  }
+
+  /** 与 `setModel` / `setEffort` 共用同一条按会话串行的配置写链，供 Provider 切换与模型/思考档切换互斥排期。 */
   runSerializedModelWrite<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
     const token = ++this.desiredModelSeq;
     this.desiredModelTokens.set(sessionId, token);
     const live = this.host.sessions.get(sessionId);
     if (live) live.desiredModel = undefined;
     this.deferredModelBroadcast.delete(sessionId);
-    return this.enqueueSessionWrite(this.modelWriteChains, sessionId, async () => {
+    return this.enqueueSessionWrite(this.configWriteChains, sessionId, async () => {
       try {
         return await task();
       } finally {
@@ -440,7 +451,7 @@ export class SessionSubagentCoordinator {
     const providerDrifted = (): boolean => this.providerSwitchEpochOf(sessionId) !== entryProviderEpoch;
     const superseded = (): boolean => !isTokenLatest() || providerDrifted();
 
-    return this.enqueueSessionWrite(this.modelWriteChains, sessionId, async () => {
+    return this.enqueueSessionWrite(this.configWriteChains, sessionId, async () => {
       if (!isCurrentSession()) {
         this.deferredModelBroadcast.delete(sessionId);
         return;
@@ -537,7 +548,12 @@ export class SessionSubagentCoordinator {
     const clamped = this.host.clampAntigravityEffortForSession(sessionId, s.meta.effort, modelId);
     if (!clamped || clamped === s.meta.effort) return undefined;
     s.meta.effort = clamped;
-    asEffortSyncable(s.adapter)?.setEffort(clamped);
+    const syncRes = asEffortSyncable(s.adapter)?.setEffort(clamped);
+    if (syncRes !== undefined) {
+      void Promise.resolve(syncRes).catch((err) => {
+        log.warn('session', 'clamped effort sync failed', { sessionId, effort: clamped }, err);
+      });
+    }
     return clamped;
   }
 
@@ -713,15 +729,68 @@ export class SessionSubagentCoordinator {
     log.info('session', 'engine stopped for CLI update', { engine, sessions: pending.length });
   }
 
-  setEffort(sessionId: string, effort: string | null): void {
+  async setEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect> {
     const s = this.host.require(sessionId);
-    const next = effort?.trim() ? effort : undefined;
-    if (s.meta.effort === next) return;
-    s.meta.effort = next;
-    asEffortSyncable(s.adapter)?.setEffort(next);
-    this.host.forward(sessionId, { type: 'session.meta', patch: { effort: next } });
-    this.host.persistMetas();
-    log.info('session', 'session effort set', { sessionId, effort: next });
+    const next = effort?.trim() ? effort.trim() : undefined;
+    // 若已有在途切换（如 A→B→A），不得按旧 meta.effort 短路，否则会把 B 留在引擎上。
+    if (!this.desiredEffortTokens.has(sessionId) && s.meta.effort === next) {
+      return next && s.adapter && asEffortSyncable(s.adapter) ? effortSwitchEffect(s.meta.engine) : 'next-turn';
+    }
+    const token = ++this.desiredEffortSeq;
+    this.desiredEffortTokens.set(sessionId, token);
+    const isCurrentSession = (): boolean => this.host.sessions.get(sessionId) === s;
+    const superseded = (): boolean => this.desiredEffortTokens.get(sessionId) !== token;
+
+    return this.enqueueSessionWrite(this.configWriteChains, sessionId, async () => {
+      try {
+        if (!isCurrentSession() || superseded()) return 'next-turn';
+        const prev = s.meta.effort;
+        let syncOutcome: EffortSyncResult | EffortSwitchEffect | void = undefined;
+        let adapterAtStart: FacetedEngineAdapter | undefined;
+        try {
+          if (s.starting) {
+            await s.starting.catch(() => undefined);
+            if (!isCurrentSession() || superseded()) return 'next-turn';
+          }
+          adapterAtStart = s.adapter;
+          const syncable = adapterAtStart ? asEffortSyncable(adapterAtStart) : undefined;
+          if (syncable) {
+            syncOutcome = await syncable.setEffort(next);
+          }
+          if (!isCurrentSession()) return 'next-turn';
+          const adapterStable = adapterAtStart !== undefined && s.adapter === adapterAtStart;
+          const outcomeObj = typeof syncOutcome === 'object' && syncOutcome !== null ? syncOutcome : undefined;
+          const committedEffort =
+            adapterStable && outcomeObj && 'effective' in outcomeObj ? outcomeObj.effective : next;
+          const rawEffect: EffortSwitchEffect | undefined = outcomeObj
+            ? outcomeObj.effect
+            : typeof syncOutcome === 'string'
+              ? syncOutcome
+              : undefined;
+          const effective: EffortSwitchEffect =
+            adapterStable && syncable
+              ? (rawEffect ?? effortSwitchEffect(s.meta.engine))
+              : 'next-turn';
+          // 与 setModel / setMode 一致：适配器已接受后即便被后续请求超越，也提交真实引擎态作为回滚基线；
+          // 已被超越时跳过中间态广播，避免 UI 闪烁。
+          s.meta.effort = committedEffort;
+          if (!superseded()) {
+            this.host.forward(sessionId, { type: 'session.meta', patch: { effort: committedEffort } });
+          }
+          this.host.persistMetas();
+          log.info('session', 'session effort set', { sessionId, effort: committedEffort, effect: effective });
+          return effective;
+        } catch (err) {
+          if (!isCurrentSession() || superseded()) return 'next-turn';
+          s.meta.effort = prev;
+          this.host.forward(sessionId, { type: 'session.meta', patch: { effort: prev } });
+          this.host.persistMetas();
+          throw err;
+        }
+      } finally {
+        this.releaseWriteToken(this.desiredEffortTokens, sessionId, token);
+      }
+    });
   }
 
   async setMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode> {
@@ -742,27 +811,27 @@ export class SessionSubagentCoordinator {
     const superseded = (): boolean => this.desiredModeTokens.get(sessionId) !== token;
 
     return this.enqueueSessionWrite(this.modeWriteChains, sessionId, async () => {
-      if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
-      const prev = s.meta.permissionMode;
       try {
-        if (s.starting) await s.starting;
         if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
-        await s.adapter?.setMode(mode);
-        if (!isCurrentSession()) return s.meta.permissionMode ?? mode;
-        // 与 setModel 一致：adapter.setMode 已成功后即使在途被后续请求取代，也必须提交真实引擎态，
-        // 避免后续切换失败时按过时元数据回落并撕裂双端权限展示。
-        s.meta.permissionMode = mode;
-        this.host.persistMetas();
-        return mode;
-      } catch (err) {
-        if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
-        s.meta.permissionMode = prev;
-        this.host.persistMetas();
-        throw err;
-      } finally {
-        if (this.desiredModeTokens.get(sessionId) === token) {
-          this.desiredModeTokens.delete(sessionId);
+        const prev = s.meta.permissionMode;
+        try {
+          if (s.starting) await s.starting;
+          if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
+          await s.adapter?.setMode(mode);
+          if (!isCurrentSession()) return s.meta.permissionMode ?? mode;
+          // 与 setModel 一致：adapter.setMode 已成功后即使在途被后续请求取代，也必须提交真实引擎态，
+          // 避免后续切换失败时按过时元数据回落并撕裂双端权限展示。
+          s.meta.permissionMode = mode;
+          this.host.persistMetas();
+          return mode;
+        } catch (err) {
+          if (!isCurrentSession() || superseded()) return s.meta.permissionMode ?? mode;
+          s.meta.permissionMode = prev;
+          this.host.persistMetas();
+          throw err;
         }
+      } finally {
+        this.releaseWriteToken(this.desiredModeTokens, sessionId, token);
       }
     });
   }

@@ -9,7 +9,6 @@ import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 import {
-  EFFORT_SWITCH_EFFECT,
   resolveStaticSettingEffect,
   type EffortSwitchEffect,
   type ModelSwitchEffect,
@@ -37,6 +36,7 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
 };
 
 const EFFORT_BODY_KEYS: Record<EffortSwitchEffect, MsgKey> = {
+  hot: 'settingEffectEffortHot',
   'next-turn': 'settingEffectEffortNextTurn',
 };
 
@@ -63,7 +63,13 @@ void _assertManifestPermKeys;
 function effectBodyKey(shown: Pick<SettingEffectNotice, 'engine' | 'item' | 'effect'>): MsgKey {
   if (shown.item === 'subagents') return 'settingEffectSubagents';
   if (shown.item === 'effort') {
-    const timing = shown.effect?.axis === 'effort' ? shown.effect.timing : EFFORT_SWITCH_EFFECT;
+    const fallback = resolveStaticSettingEffect({ axis: 'effort', engine: shown.engine });
+    const timing: EffortSwitchEffect =
+      shown.effect?.axis === 'effort'
+        ? shown.effect.timing
+        : fallback.axis === 'effort'
+          ? fallback.timing
+          : 'next-turn';
     return EFFORT_BODY_KEYS[timing];
   }
   if (shown.item === 'model') {

@@ -9,7 +9,8 @@
  *                失败上抛且不广播；model 走会话端点而非 prompt 载荷；
  *   · omp      — `hot`：`set_model` 会话级 RPC，有回执即刷目录/上下文水位；
  *   · opencode — `hot`：已建会话立即 `POST …/model`，成功后才翻本地，失败上抛；
- *   · kimi     — `hot`：profile 写 model / permission_mode / plan_mode；
+ *   · kimi     — `next-turn`：profile 仍写 model / permission_mode / plan_mode，但 2.11.0
+ *                TurnProcess 快照 requester，同回合后续 step 不生效，故默认 `next-turn`；
  *   · pi       — `hot`：会话级 `set_model`；无权限/plan 面时显式失败（不伪造）；
  *   · antigravity — `hot`：`session/set_model` / `setSessionConfigOption`；失败回滚并广播旧档；
  *   · claude   — `hot`：运行中 `control_request{set_model|set_permission_mode}`；模式被拒回滚；
@@ -569,10 +570,10 @@ describe('omp 模型/模式热切（公开管线）', () => {
   });
 });
 
-// ---------------------------------------------------------------- kimi（hot）
+// ---------------------------------------------------------------- kimi（next-turn）
 
-describe('kimi 模型/模式热切（公开管线，会话级 profile）', () => {
-  it('hot：setModel / setMode / setPlanMode 都写 profile 并回 models/modes.update', async () => {
+describe('kimi 模型/模式切换（公开管线，会话级 profile；回合内快照 requester 故默认 next-turn）', () => {
+  it('next-turn：setModel / setMode / setPlanMode 仍写 profile 并回 models/modes.update，默认生效时机为 next-turn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'cs-switch-kimi-'));
     roots.push(root);
     const kimiCwd = join(root, 'work');
@@ -586,7 +587,7 @@ describe('kimi 模型/模式热切（公开管线，会话级 profile）', () =>
       await rig.start();
       await rig.server.waitForSubscription();
 
-      expect(MODEL_SWITCH_EFFECT.kimi).toBe('hot');
+      expect(MODEL_SWITCH_EFFECT.kimi).toBe('next-turn');
       await rig.driver.setModel('kimi-fake-2');
       const modelPost = await rig.server.waitForRequest(
         (request) =>
@@ -1163,7 +1164,7 @@ describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
     const expected: Record<EngineId, 'hot' | 'next-turn'> = {
       claude: 'hot',
       omp: 'hot',
-      kimi: 'hot',
+      kimi: 'next-turn',
       pi: 'hot',
       antigravity: 'hot',
       codex: 'next-turn',

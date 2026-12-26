@@ -496,3 +496,79 @@ describe('OmpRuntimeSync', () => {
     expect(requestMock).not.toHaveBeenCalled();
   });
 });
+
+describe('OmpRuntimeSync.setThinkingLevelLive', () => {
+  function makeLiveSync(handler: (cmd: Record<string, unknown>) => Promise<{ success: boolean; data?: Record<string, unknown>; error?: string }>) {
+    const events: Array<{ current: string; available: string[]; model?: string }> = [];
+    const transport = { request: vi.fn(handler) };
+    const compactCards = new OmpCompactCards({
+      emitFrame: () => undefined,
+      turnId: () => 1,
+      windows: () => ({ engine: 0, fallback: 0 }),
+      refreshUsage: () => undefined,
+    });
+    const sync = new OmpRuntimeSync({
+      emitFrame: () => undefined,
+      compactCards,
+      getInitialModelId: () => 'p/m',
+      getResumeSessionIdOpt: () => undefined,
+      isDisposed: () => false,
+      getTransport: () => transport,
+      requireTransport: () => transport,
+      getActiveTurn: () => undefined,
+      openTurn: () => 1,
+      settleTurn: () => undefined,
+      setEngineSessionId: () => undefined,
+      requestQuiet: async () => undefined,
+      emitError: () => undefined,
+      emitPlanUpdate: () => undefined,
+      emitUsageUpdate: () => undefined,
+      emitGoalUpdate: () => undefined,
+      emitThinkingUpdate: (current, available, model) => events.push({ current, available, model }),
+    });
+    sync.currentModelId = 'p/m';
+    sync.modelEfforts = ['low', 'high'];
+    return { sync, events, transport };
+  }
+
+  it('成功且回读一致 → 更新本地档、发 thinking.update 并返 hot', async () => {
+    const { sync, events } = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'high' } }
+        : { success: true },
+    );
+    await expect(sync.setThinkingLevelLive('high')).resolves.toBe('hot');
+    expect(sync.currentThinkingLevel).toBe('high');
+    expect(events.at(-1)).toMatchObject({ current: 'high', available: ['low', 'high'], model: 'p/m' });
+  });
+
+  it('引擎拒绝 → 抛错且不修改 currentThinkingLevel', async () => {
+    const { sync, events } = makeLiveSync(async () => ({ success: false, error: 'invalid level' }));
+    sync.currentThinkingLevel = 'low';
+    await expect(sync.setThinkingLevelLive('high')).rejects.toThrow('invalid level');
+    expect(sync.currentThinkingLevel).toBe('low');
+    expect(events).toEqual([]);
+  });
+
+  it('回读与目标不符且等于旧档 → 抛错（引擎忽略切换）；已 clamp 到新档 → 返回 { effect: hot, effective }', async () => {
+    const ignored = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'low' } }
+        : { success: true },
+    );
+    ignored.sync.currentThinkingLevel = 'low';
+    await expect(ignored.sync.setThinkingLevelLive('high')).rejects.toThrow('low');
+    expect(ignored.sync.currentThinkingLevel).toBe('low');
+    expect(ignored.events.at(-1)).toMatchObject({ current: 'low', available: ['low', 'high'], model: 'p/m' });
+
+    const clamped = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'medium' } }
+        : { success: true },
+    );
+    clamped.sync.currentThinkingLevel = 'low';
+    await expect(clamped.sync.setThinkingLevelLive('high')).resolves.toEqual({ effect: 'hot', effective: 'medium' });
+    expect(clamped.sync.currentThinkingLevel).toBe('medium');
+    expect(clamped.events.at(-1)).toMatchObject({ current: 'medium', available: ['low', 'high'], model: 'p/m' });
+  });
+});

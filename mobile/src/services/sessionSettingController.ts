@@ -10,6 +10,7 @@
 import {
   isSettingEffectBusy,
   resolveSettingEffectDecision,
+  withActualEffortSwitchEffect,
   withActualModelSwitchEffect,
   type EffortSwitchEffect,
   type ModelSwitchEffect,
@@ -31,6 +32,7 @@ export type MobileSettingChangeResult =
 const SETTING_EFFECT_TOAST_MS = 4500;
 
 const EFFORT_EFFECT_KEYS: Record<EffortSwitchEffect, MobileMsgKey> = {
+  hot: 'settingEffectEffortHot',
   'next-turn': 'settingEffectEffortNextTurn',
 };
 
@@ -208,7 +210,6 @@ export async function changeMobileEffort(args: {
   });
   const { key, seq } = nextSeq(sessionId, 'effort');
 
-  const expectedPushGen = getRuntimePushGen(sessionId);
   const storeBefore = useRemoteStore.getState();
   const prev = storeBefore.runtimeBySession[sessionId];
   if (prev?.thinking) {
@@ -218,17 +219,30 @@ export async function changeMobileEffort(args: {
     });
   }
 
-  const startWrite = async (): Promise<void> => {
-    if (seqByKey.get(key) !== seq) return;
-    const v = await client.call<SessionRuntimeView | Record<string, unknown>>(
+  const startWrite = async (): Promise<EffortSwitchEffect | undefined> => {
+    if (seqByKey.get(key) !== seq) return undefined;
+    // 必须在轮到本次 RPC 真正发出前捕获代次，否则 A→B 突发时 A 的推送会把 B 自己的回包挡掉。
+    const expectedPushGen = getRuntimePushGen(sessionId);
+    const raw = await client.call<(SessionRuntimeView & { effect?: EffortSwitchEffect }) | Record<string, unknown>>(
       'session.setEffort',
       { sessionId, effort },
       60_000,
     );
-    if (seqByKey.get(key) !== seq) return;
+    if (seqByKey.get(key) !== seq) return undefined;
+    const actualEffect: EffortSwitchEffect | undefined =
+      raw && typeof raw === 'object' && 'effect' in raw && (raw.effect === 'hot' || raw.effect === 'next-turn')
+        ? raw.effect
+        : undefined;
+    const cleanView =
+      raw && typeof raw === 'object' && 'effect' in raw
+        ? (() => {
+            const { effect: _effect, ...rest } = raw as Record<string, unknown>;
+            return rest;
+          })()
+        : raw;
     const latestStore = useRemoteStore.getState();
-    if (isValidRuntimeView(v)) {
-      latestStore.setRuntime(sessionId, v, { expectedPushGen });
+    if (isValidRuntimeView(cleanView)) {
+      latestStore.setRuntime(sessionId, cleanView, { expectedPushGen });
     } else {
       const old = latestStore.runtimeBySession[sessionId];
       if (old) {
@@ -242,14 +256,16 @@ export async function changeMobileEffort(args: {
         );
       }
     }
+    return actualEffect;
   };
   const runWrite = enqueueSessionWrite(effortWriteChains, sessionId, startWrite);
 
   try {
-    await runWrite;
+    const actualEffect = await runWrite;
     if (seqByKey.get(key) === seq) {
       if (decision.shouldNotifyEffect && decision.effect.axis === 'effort') {
-        emitToast(onToast, translate(EFFORT_EFFECT_KEYS[decision.effect.timing]), {
+        const effect = withActualEffortSwitchEffect(decision.effect, actualEffect);
+        emitToast(onToast, translate(EFFORT_EFFECT_KEYS[effect.timing]), {
           duration: SETTING_EFFECT_TOAST_MS,
         });
       } else {

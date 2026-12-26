@@ -19,6 +19,7 @@ export const OPENCODE_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'opencode-catalog',
   effortStrategy: 'opencode-catalog',
   effortControl: 'pill-follow-default',

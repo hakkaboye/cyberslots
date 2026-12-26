@@ -117,7 +117,7 @@ async function pickSecondModel(): Promise<void> {
 
 describe('执行中切模型的生效提示（桌面同款）', () => {
   it('★ 执行中 + 热切换引擎 → 已热切文案', async () => {
-    for (const engine of ['claude', 'omp', 'kimi', 'pi', 'antigravity', 'opencode', 'dsh']) {
+    for (const engine of ['claude', 'omp', 'pi', 'antigravity', 'opencode', 'dsh']) {
       toasts.length = 0;
       seedSession(engine, 'running');
       render(engine, true);
@@ -126,8 +126,8 @@ describe('执行中切模型的生效提示（桌面同款）', () => {
     }
   });
 
-  it('★ 执行中 + codex 默认配置 → 下次提问生效', async () => {
-    for (const engine of ['codex']) {
+  it('★ 执行中 + codex / kimi 默认配置 → 下次提问生效', async () => {
+    for (const engine of ['codex', 'kimi']) {
       toasts.length = 0;
       seedSession(engine, 'awaiting');
       render(engine, true);
@@ -158,9 +158,10 @@ describe('执行中切模型的生效提示（桌面同款）', () => {
     expect(toasts.at(-1)).toBe(zh.settingEffectModelNextTurn);
   });
 
-  it('★ 执行中切思考深度（全 8 引擎含 codex）→ settingEffectEffortNextTurn（4500ms），EffortPicker / ModeSwitch 同口径', async () => {
-    const engines = ['codex', 'claude', 'kimi', 'omp', 'opencode', 'dsh', 'pi', 'antigravity'];
-    for (const engine of engines) {
+  it('★ 执行中切思考深度（热切引擎弹 hot，默认 next-turn 引擎弹 next-turn，4500ms），EffortPicker / ModeSwitch 同口径', async () => {
+    const hotEngines = ['omp', 'pi', 'opencode', 'dsh', 'claude'];
+    const nextTurnEngines = ['codex', 'kimi', 'antigravity'];
+    for (const engine of [...hotEngines, ...nextTurnEngines]) {
       const spy = vi.fn();
       seedSession(engine, 'running');
       render(engine, undefined, spy);
@@ -174,7 +175,8 @@ describe('执行中切模型的生效提示（桌面同款）', () => {
         await Promise.resolve();
         await Promise.resolve();
       });
-      expect(spy, engine).toHaveBeenCalledWith(zh.settingEffectEffortNextTurn, { duration: 4500 });
+      const expected = hotEngines.includes(engine) ? zh.settingEffectEffortHot : zh.settingEffectEffortNextTurn;
+      expect(spy, engine).toHaveBeenCalledWith(expected, { duration: 4500 });
     }
 
     // EffortPicker 独立选择器在 running 时弹 settingEffectEffortNextTurn，starting/idle 时弹 success

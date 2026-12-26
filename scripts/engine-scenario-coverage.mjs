@@ -1202,12 +1202,12 @@ export function checkSettingSwitchAuditConsistency(options = {}) {
   }
 
   let settingSource = options.settingSwitchEffectSource;
-  if (settingSource === undefined) {
+  if (settingSource === undefined && platformDefaults.effort !== undefined) {
     const settingPath = options.settingSwitchEffectFile ?? PATHS.settingSwitchEffectFile;
     if (existsSync(settingPath)) settingSource = readFileSync(settingPath, 'utf8');
   }
   const platformEffort = settingSource !== undefined ? parsePlatformEffortSwitchEffect(settingSource) : undefined;
-  if (settingSource !== undefined && platformEffort === undefined) {
+  if (platformDefaults.effort !== undefined && settingSource !== undefined && platformEffort === undefined) {
     errors.push('未能从 settingSwitchEffect.ts 解析 EFFORT_SWITCH_EFFECT（fail-closed）');
   }
   if (platformDefaults.effort !== undefined && isSettingSwitchHot('effort', platformEffort)) {

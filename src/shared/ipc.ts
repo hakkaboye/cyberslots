@@ -5,6 +5,7 @@
  */
 
 import type { DerivedSessionKind } from './sessionPolicy';
+import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
 import type { AppUpdateState } from './appUpdate';
@@ -2068,7 +2069,7 @@ export interface CyberSlotsApi {
   /** 渲染层向会话追加系统公告（主进程落盘 + 双端同步）；text 上限 600 字符。 */
   sessionAppendNote(sessionId: string, text: string): Promise<void>;
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */
-  sessionSetEffort(sessionId: string, effort: string | null): Promise<void>;
+  sessionSetEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect>;
   sessionSetMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode>;
   /** 计划模式独立开关；返回生效值（与权限档解耦，退 plan 不动权限）。 */
   sessionSetPlanMode(sessionId: string, active: boolean): Promise<boolean>;

@@ -29,12 +29,15 @@ import type {
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   CancelableEngineRetry,
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   DialectCensusAware,
+  EffortSyncResult,
+  EffortSyncable,
   EngineAdapter,
   Goalable,
   BlockedRetryAbortable,
@@ -128,7 +131,8 @@ export class OmpAdapter
     TelemetryReadable,
     ContextWindowAware,
     SubagentInspectable,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable
 {
   private readonly readOnly: boolean;
   private readOnlySettlementFailed = false;
@@ -698,6 +702,12 @@ export class OmpAdapter
 
   setModel(modelId: string): Promise<void> {
     return this.runtimeSync.setModel(modelId);
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const clean = effort?.trim();
+    if (!clean || !this.transport || this.disposed) return 'next-turn';
+    return this.runtimeSync.setThinkingLevelLive(clean);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {

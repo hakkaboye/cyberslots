@@ -2,27 +2,21 @@
  * settingSwitchEffect — 双端共用「运行期设置切换生效时机」统一门面（单一真源）。
  *
  * 设计边界：
- *   - `model` / `permission` 属于引擎差异面，底层继续消费 `EngineManifest` 穷举的
- *     `modelSwitchEffect` 与 `permissionSwitchEffect`（绝不建第二份真源）；
- *   - `effort`（思考深度）当前全 8 引擎均在编排层同步写 `meta.effort`、下次普通
- *     `prompt` / 自动重试起下发（零在途热切帧），属编排层平台不变量，故直接以窄常量
- *     `EFFORT_SWITCH_EFFECT = 'next-turn'` 表达，不写 8 份重复 manifest 与 `hot` 死枚举；
- *     未来若某引擎真实接入在途热切能力，先落 facet + conformance 行为锚点，再升级为按引擎映射。
+ *   - `model` / `effort` / `permission` 三轴静态默认均消费 `EngineManifest` 编译期穷举字段
+ *     （`modelSwitchEffect` / `effortSwitchEffect` / `permissionSwitchEffect`），绝不建第二份真源；
+ *   - 运行期回执由适配器 `setModel` / `EffortSyncable.setEffort` 返回，双端经
+ *     `withActualModelSwitchEffect` / `withActualEffortSwitchEffect` 覆盖点击时刻冻结的默认值；
  *   - `busy` 统一收敛到 `@shared/sessionActivity.isSessionTurnActive`（仅 `running || awaiting`），
  *     Sidechat 由调用方显式传层内 `turnActive`（排除 `starting`）。
  */
 
+import { effortSwitchEffect, type EffortSwitchEffect } from './effortSwitchEffect';
 import { modelSwitchEffect, type ModelSwitchEffect } from './modelSwitchEffect';
 import { permissionSwitchEffect, type PermissionSwitchEffect } from './permissionSwitchEffect';
 import { isSessionTurnActive } from './sessionActivity';
 import type { PermissionMode, SessionStatus } from './types';
 
-export type { ModelSwitchEffect, PermissionSwitchEffect };
-
-/** 思考深度切换生效方式（当前属编排层平台不变量，只读窄联合）。 */
-export type EffortSwitchEffect = 'next-turn';
-
-export const EFFORT_SWITCH_EFFECT: EffortSwitchEffect = 'next-turn';
+export type { EffortSwitchEffect, ModelSwitchEffect, PermissionSwitchEffect };
 
 export type StaticSettingAxis = 'model' | 'effort' | 'permission';
 
@@ -57,9 +51,17 @@ export function resolveStaticSettingEffect(request: StaticSettingRequest): Stati
     return { axis: 'model', timing: modelSwitchEffect(request.engine) };
   }
   if (request.axis === 'effort') {
-    return { axis: 'effort', timing: EFFORT_SWITCH_EFFECT };
+    return { axis: 'effort', timing: effortSwitchEffect(request.engine) };
   }
   return { axis: 'permission', timing: permissionSwitchEffect(request.engine, request.to) };
+}
+
+function overrideSwitchTiming<A extends 'model' | 'effort', T extends 'hot' | 'next-turn'>(
+  effect: StaticSettingEffect,
+  axis: A,
+  actual: T | undefined,
+): StaticSettingEffect {
+  return effect.axis === axis && actual ? ({ axis, timing: actual } as StaticSettingEffect) : effect;
 }
 
 /** 写操作已返回实际生效时机时覆盖模型静态默认值；其余轴与缺失回执保持原判定。 */
@@ -75,7 +77,23 @@ export function withActualModelSwitchEffect(
   effect: StaticSettingEffect,
   actual: ModelSwitchEffect | undefined,
 ): StaticSettingEffect {
-  return effect.axis === 'model' && actual ? { axis: 'model', timing: actual } : effect;
+  return overrideSwitchTiming(effect, 'model', actual);
+}
+
+/** 写操作已返回实际生效时机时覆盖思考深度静态默认值；其余轴与缺失回执保持原判定。 */
+export function withActualEffortSwitchEffect(
+  effect: Extract<StaticSettingEffect, { axis: 'effort' }>,
+  actual: EffortSwitchEffect | undefined,
+): Extract<StaticSettingEffect, { axis: 'effort' }>;
+export function withActualEffortSwitchEffect(
+  effect: StaticSettingEffect,
+  actual: EffortSwitchEffect | undefined,
+): StaticSettingEffect;
+export function withActualEffortSwitchEffect(
+  effect: StaticSettingEffect,
+  actual: EffortSwitchEffect | undefined,
+): StaticSettingEffect {
+  return overrideSwitchTiming(effect, 'effort', actual);
 }
 
 /** 计算单次静态设置变更的完整生效决策（是否发通知 + 冻结点击时刻的 `effect`）。 */

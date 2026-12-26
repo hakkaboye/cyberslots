@@ -9,6 +9,7 @@ import type { EngineCliPlanReading } from '../engineCliReadings';
 import type { EngineTier } from '../engineTiers';
 import type { ToolTerminalSemantics, SubagentTranscriptFileLayout } from '../engineCapabilities';
 import type { ModelVisibilitySpec } from '../modelVisibilityTypes';
+import type { EffortSwitchEffect } from '../effortSwitchEffect';
 import type { ModelSwitchEffect } from '../modelSwitchEffect';
 import type { PermissionSwitchEffect } from '../permissionSwitchEffect';
 import type { RaceRoleMode } from '../race';
@@ -151,6 +152,7 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly permissionModes: readonly PermissionMode[];
   readonly permissionSwitchEffect: PermissionSwitchEffect;
   readonly modelSwitchEffect: ModelSwitchEffect;
+  readonly effortSwitchEffect: EffortSwitchEffect;
 
   // 模型目录与思考深度策略
   readonly modelCatalogSource: EngineModelCatalogSource;
