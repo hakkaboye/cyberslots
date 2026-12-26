@@ -119,6 +119,7 @@ import {
 } from './antigravityTurnEnd';
 import {
   buildWindowStepRouteCallbacks,
+  canPeekActiveTurnSubagentNotifications,
   countNonWhitespace,
 } from './antigravityTurnWindowBoundary';
 import {
@@ -563,6 +564,20 @@ export class AntigravityAdapter
       canWatch: () => this.canWatchIdleTranscript(),
       isDisposed: () => this.disposed,
       isTurnActive: () => this.turnActive,
+      canPeekNotifications: () =>
+        canPeekActiveTurnSubagentNotifications({
+          disposed: this.disposed,
+          started: this.started,
+          respawning: this.respawning,
+          adoptionBlocked: this.suppression.adoptionBlocked(),
+          projectingTurn: this.transcriptWatcher.isProjectingTurn,
+          selfResumed: this.selfResumed,
+          hasTurnResponse: Boolean(this.turnResponse),
+        }),
+      onActiveTurnSubagentMessage: (msg) =>
+        this.settleSubagentCompletion(msg, false, { expectContinuation: false }),
+      onActiveTurnSubagentFailure: (failure, precomputed) =>
+        this.settleSubagentFailure(failure, precomputed),
       sessionId: () => this.sessionId,
       cwd: () => this.opts.cwd,
       acpArgs: () => this.acpArgsForSubagent(),

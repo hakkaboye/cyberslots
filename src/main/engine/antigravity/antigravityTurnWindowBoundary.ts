@@ -328,3 +328,161 @@ export function flushUnreadBackgroundSteps(
   return { flushed, sawNonSystem };
 }
 
+export function canPeekActiveTurnSubagentNotifications(state: {
+  readonly disposed: boolean;
+  readonly started: boolean;
+  readonly respawning: boolean;
+  readonly adoptionBlocked: boolean;
+  readonly projectingTurn: boolean;
+  readonly selfResumed: boolean;
+  readonly hasTurnResponse: boolean;
+}): boolean {
+  return (
+    !state.disposed &&
+    state.started &&
+    !state.respawning &&
+    !state.adoptionBlocked &&
+    !state.projectingTurn &&
+    !state.selfResumed &&
+    state.hasTurnResponse
+  );
+}
+
+export interface NotificationPeekState {
+  file: string | undefined;
+  offset: number;
+  minStepIndex: number;
+  readonly sendMessageCalls: Map<number, Extract<AntigravityTranscriptStep, { kind: 'planner' }>>;
+  readonly nonSendMessageSteps: Set<number>;
+}
+
+export function createNotificationPeekState(): NotificationPeekState {
+  return {
+    file: undefined,
+    offset: 0,
+    minStepIndex: -1,
+    sendMessageCalls: new Map(),
+    nonSendMessageSteps: new Set(),
+  };
+}
+
+export function resetNotificationPeekState(
+  state: NotificationPeekState,
+  file: string | undefined,
+  offset: number,
+  minStepIndex = state.minStepIndex,
+): void {
+  state.file = file;
+  state.offset = offset;
+  state.minStepIndex = minStepIndex;
+  state.sendMessageCalls.clear();
+  state.nonSendMessageSteps.clear();
+}
+
+export function collectNotificationPeekStep(
+  state: NotificationPeekState,
+  step: AntigravityTranscriptStep,
+  steps: AntigravityTranscriptStep[],
+  includedPlanners: Set<number>,
+): void {
+  if (step.stepIndex <= state.minStepIndex) return;
+  if (step.kind === 'planner') {
+    for (const call of step.toolCalls) {
+      if (call.resultStepIndex <= state.minStepIndex) continue;
+      if (call.name.toLowerCase() === 'send_message') {
+        state.sendMessageCalls.set(call.resultStepIndex, step);
+      } else {
+        state.nonSendMessageSteps.add(call.resultStepIndex);
+      }
+    }
+    return;
+  }
+  if (step.kind === 'system') {
+    if (step.subagentMessage || step.subagentFailure) steps.push(step);
+    return;
+  }
+  if (step.kind === 'generic') {
+    const planner = state.sendMessageCalls.get(step.stepIndex);
+    if (planner) {
+      state.sendMessageCalls.delete(step.stepIndex);
+      if (!includedPlanners.has(planner.stepIndex)) {
+        includedPlanners.add(planner.stepIndex);
+        steps.push(planner);
+      }
+      steps.push(step);
+    } else if (
+      !state.nonSendMessageSteps.has(step.stepIndex) &&
+      step.status.toUpperCase() === 'DONE' &&
+      step.content?.includes('Message sent to "')
+    ) {
+      steps.push(step);
+    }
+  }
+}
+
+export interface ActiveTurnSubagentRouteHost {
+  readonly hasAnyUnbound: boolean;
+  bindActiveTurn(): void;
+  hasChild(childId: string): boolean;
+  handleMessage(msg: AntigravitySubagentMessage): void;
+  markMessageHandled(msg: AntigravitySubagentMessage): void;
+  markFailureHandled(failure: AntigravitySubagentFailure): void;
+  completeSettledWakeup(
+    msg: AntigravitySubagentMessage,
+    lastWakeupStepIndex?: number,
+    wakeupCount?: number,
+  ): void;
+  failSettledWakeup(
+    failure: AntigravitySubagentFailure,
+    lastWakeupStepIndex?: number,
+    wakeupCount?: number,
+  ): unknown;
+  handleFailure(failure: AntigravitySubagentFailure, settled?: unknown): void;
+  reactivateTrailingWakeup(childId: string): void;
+}
+
+export function buildActiveTurnSubagentRouteCallbacks(host: ActiveTurnSubagentRouteHost) {
+  return {
+    onBeforeSubagentSteps: () => {
+      if (host.hasAnyUnbound) host.bindActiveTurn();
+    },
+    onSwarmSubagentMessage: (msg: AntigravitySubagentMessage) => host.handleMessage(msg),
+    onMarkSubagentMessageHandled: (msg: AntigravitySubagentMessage) => host.markMessageHandled(msg),
+    onMarkSubagentFailureHandled: (failure: AntigravitySubagentFailure) => host.markFailureHandled(failure),
+    onFinalSubagentMessage: (
+      childId: string,
+      msg: AntigravitySubagentMessage,
+      _hasLaterPlanner: boolean,
+      hadWakeupBefore: boolean,
+      lastWakeupStepIndex?: number,
+      wakeupCount?: number,
+    ) => {
+      if (!host.hasChild(childId) && hadWakeupBefore) {
+        host.completeSettledWakeup(msg, lastWakeupStepIndex, wakeupCount);
+        return;
+      }
+      host.handleMessage(msg);
+    },
+    onFinalSubagentFailure: (
+      childId: string,
+      failure: AntigravitySubagentFailure,
+      hadWakeupBefore: boolean,
+      lastWakeupStepIndex?: number,
+      wakeupCount?: number,
+    ) => {
+      const settled =
+        !host.hasChild(childId) && hadWakeupBefore
+          ? host.failSettledWakeup(failure, lastWakeupStepIndex, wakeupCount)
+          : undefined;
+      host.handleFailure(failure, settled);
+    },
+    onTrailingSubagentWakeup: (childId: string) => {
+      if (!host.hasChild(childId)) host.reactivateTrailingWakeup(childId);
+    },
+    onWorkflowPlannerCall: () => undefined,
+    onGenericStep: () => false,
+    onBackgroundTaskStarted: () => undefined,
+    onTaskCompletion: () => undefined,
+  };
+}
+
