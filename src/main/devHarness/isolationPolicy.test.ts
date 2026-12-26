@@ -87,8 +87,9 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ codexHiddenModels: ['gpt-test'] }])).toThrow(HarnessIsolationError);
   });
 
-  it('只读 appInfoGet 与纯界面 themeSync 允许访问；terminal:* 仅放行沙盒 + 自有会话/已登记终端', () => {
+  it('只读 appInfoGet / systemThemeGet 与纯界面 themeSync 允许访问；terminal:* 仅放行沙盒 + 自有会话/已登记终端', () => {
     expect(() => assertHarnessIpcAllowed(IPC.appInfoGet, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.systemThemeGet, [])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.themeSync, [{ mode: 'light' }])).not.toThrow();
 
     // 未拥有会话 / 越界 cwd / 未登记终端 id 一律硬拒

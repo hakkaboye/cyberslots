@@ -385,6 +385,7 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.appUpdateGet,
   IPC.appUpdateState,
   IPC.themeSync,
+  IPC.systemThemeGet,
   IPC.usageStats,
   IPC.sessionUsageCost,
   IPC.providerQuota,
