@@ -47,7 +47,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   // capability-probe / compact / question / question-free-text / skill-prompt 是辅助探针与
   // 能力面证据，留在 live 但不进正式集。1.5.2 已归档 superseded；
   // 回放走 `test/piSnapshot.replay.test.ts`。
-  pi: ['1.11.0'],
+  pi: ['1.12.0'],
   // opencode：2.6.7 经真实引擎录制 19 个场景（probe 证据，含 todowrite / compact / resume）并完成观察期转正。
   // 旧版本已归档（`test/snapshots/_archive/opencode/**`）。
   opencode: ['2.6.7'],

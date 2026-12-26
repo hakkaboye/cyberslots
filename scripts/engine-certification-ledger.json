@@ -3712,7 +3712,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4277,6 +4277,60 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "pi",
+      "version": "1.12.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "5b6a3cf91626977046992a97f4059b60522919fb21183db9166e65be23cd1f40",
+      "recordedAt": "2026-12-26T10:53:27.369Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: pi 1.12.0 候选 11 场景零结构变化、帧普查无新增/消失/未分类帧、全部 drive=ok：basic-turn 仅少一条 thinking.delta 合并事件导致 expected 下标平移，其 system.notice 是脱敏 <text:length> 占位符触发既有 stream repair（基线 expected 同有该 notice）；cancel 与 capability-probe 仅 apiDurationMs、used 与 token 计数抖动；compact 判定 CLEAN（expected 不含流式 delta，wire 层 thinking 帧数差不进比对）；edit 新增 thinking 流使 usage.update 后移，tool_execution_end 的 result.structuredContent 是基线已有可选字段（shell 为 object、skill-prompt 为 string）；question 与 question-free-text 仅 requestId、used、apiDurationMs 变化；resume、shell、skill-prompt、steer 仅 toolCallId、<tmp> 路径、used、apiDurationMs 与 chunk 计数抖动"
+      ],
+      "revision": {
+        "gitHead": "ba3f386e04560a0cb281deab60c5e65b4bd7a58c",
+        "dirty": true,
+        "filesSha256": "d6cf5ae71780ce77be5c3e3e05980bf25a5dcdb3b864d346496db536526d4aa5"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.12.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "5b6a3cf91626977046992a97f4059b60522919fb21183db9166e65be23cd1f40",
+      "recordedAt": "2026-12-26T10:53:27.369Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ba3f386e04560a0cb281deab60c5e65b4bd7a58c",
+        "dirty": true,
+        "filesSha256": "53fcfc2b6762dae5f04718e556ff8d785b58d4af3c6bf148413ea56148ea5e68"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
       "evidenceStatus": "live",
       "certificationState": "certified"
     }
