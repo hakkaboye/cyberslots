@@ -28,6 +28,8 @@ interface HarnessIsolationState {
   inFlight: number;
   ownedSessions: Map<string, OwnedSession>;
   ownedRaces: Map<string, OwnedSession>;
+  /** 本 boot 内经 Harness 放行创建的桌面终端 id（后续 input/resize/dispose 仅认已登记 id）。 */
+  ownedTerminals: Set<string>;
   workspaceAccess?: HarnessWorkspaceAccess;
 }
 
@@ -42,6 +44,7 @@ let state: HarnessIsolationState = {
   inFlight: 0,
   ownedSessions: new Map(),
   ownedRaces: new Map(),
+  ownedTerminals: new Set(),
 };
 
 export class HarnessIsolationError extends Error {
@@ -130,6 +133,7 @@ export function configureHarnessIsolation(input: { bootId: string; profileDir: s
     inFlight: 0,
     ownedSessions: new Map(),
     ownedRaces: new Map(),
+    ownedTerminals: new Set(),
   };
 }
 
@@ -247,6 +251,11 @@ function requireOwnedSession(channel: string, args: unknown[]): void {
     return;
   }
   requireOwnedSessionId(channel, ownedSessionValue(value));
+}
+
+function requireOwnedTerminalId(channel: string, id: unknown): void {
+  if (typeof id !== 'string' || !id) deny(channel, 'missing terminal id');
+  if (!state.ownedTerminals.has(id)) deny(channel, 'terminal is not owned by the active Harness boot');
 }
 
 function checkPathArray(channel: string, value: unknown, label = 'attachments'): void {
@@ -371,9 +380,11 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.sessionSetLocked,
   IPC.sessionReload,
   IPC.settingsGet,
+  IPC.appInfoGet,
   IPC.appZoomGet,
   IPC.appUpdateGet,
   IPC.appUpdateState,
+  IPC.themeSync,
   IPC.usageStats,
   IPC.sessionUsageCost,
   IPC.providerQuota,
@@ -433,6 +444,44 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
 
   if (channel === IPC.settingsSet) {
     checkSettingsPatch(channel, args[0]);
+    return;
+  }
+  // 交互终端受控放行：cwd 必须落在沙盒内；带 owner 时须为自有会话；后续 input/resize/dispose
+  // 只认本 boot 已建档的终端 id（未知 id 一律硬拒，不放开任意 shell 写入面）。
+  if (channel === IPC.terminalCreate) {
+    const [id, cwd, owner] = args;
+    if (typeof id !== 'string' || !id || id.length > 128) deny(channel, 'invalid terminal id');
+    requireSandboxPath(channel, cwd);
+    if (owner !== undefined) requireOwnedSessionId(channel, typeof owner === 'string' ? owner : undefined);
+    state.ownedTerminals.add(id);
+    return;
+  }
+  if (channel === IPC.terminalInput) {
+    const [id, data] = args;
+    requireOwnedTerminalId(channel, id);
+    if (typeof data !== 'string' || data.length > 64 * 1024) deny(channel, 'invalid terminal input');
+    return;
+  }
+  if (channel === IPC.terminalResize) {
+    const [id, cols, rows] = args;
+    requireOwnedTerminalId(channel, id);
+    if (
+      typeof cols !== 'number' ||
+      typeof rows !== 'number' ||
+      !Number.isInteger(cols) ||
+      !Number.isInteger(rows) ||
+      cols < 1 ||
+      rows < 1 ||
+      cols > 1000 ||
+      rows > 1000
+    ) {
+      deny(channel, 'invalid terminal size');
+    }
+    return;
+  }
+  if (channel === IPC.terminalDispose) {
+    const [id] = args;
+    requireOwnedTerminalId(channel, id);
     return;
   }
   if (channel === IPC.sessionCreate) {
@@ -639,8 +688,6 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.htmlPreviewSave,
     IPC.htmlPreviewOpenExternal,
     IPC.logsOpenDir,
-    IPC.terminalCreate,
-    IPC.terminalInput,
     IPC.mcpTest,
     IPC.openIn,
     IPC.fsGitStatus,
@@ -885,6 +932,22 @@ export function assertHarnessRpcAllowed(
   }
   if (method === 'sidechat.open') {
     requireOwnedSessionId(method, typeof params.parentId === 'string' ? params.parentId : undefined);
+    return;
+  }
+  const terminalRpcMethods = new Set([
+    'terminal.open',
+    'terminal.input',
+    'terminal.resize',
+    'terminal.dispose',
+    'terminal.list',
+    'terminal.attach',
+    'terminal.detach',
+  ]);
+  if (terminalRpcMethods.has(method)) {
+    requireOwnedSessionId(method, ownedSessionValue(params));
+    if (method === 'terminal.attach' || method === 'terminal.detach') {
+      if (typeof params.terminalId !== 'string' || !params.terminalId) deny(method, 'missing terminal id');
+    }
     return;
   }
   const ownedRpcMethods = new Set([

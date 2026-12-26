@@ -324,6 +324,7 @@ describe('平台中立叶子不 import electron', () => {
     'src/main/platform/npmExecutable.ts',
     'src/main/platform/cliExecutable.ts',
     'src/main/platform/xdgDesktopEntry.ts',
+    'src/main/terminal/terminalEnv.ts',
   ];
 
   it('叶子只依赖 node / shared，不碰 electron（Linux runner 才能直接跑）', () => {

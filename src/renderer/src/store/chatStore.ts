@@ -684,7 +684,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   removeTerminal(sessionId, termId) {
-    void window.cyberslots.terminalDispose(termId); // 同步杀掉后端 PTY
+    // 兼容隔离模式（Harness）硬拒 terminal:* 与测试桩返回 undefined，防止产生未捕获 Promise 拒绝。
+    void Promise.resolve(window.cyberslots?.terminalDispose?.(termId)).catch((err) => {
+      rlog.warn('terminal', 'terminal dispose failed', {
+        termId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     deleteTerminalMemory(sessionId, termId);
     set((s) => ({
       terminals: { ...s.terminals, [sessionId]: (s.terminals[sessionId] ?? []).filter((t) => t.id !== termId) },

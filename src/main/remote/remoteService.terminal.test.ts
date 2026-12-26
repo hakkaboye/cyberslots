@@ -64,7 +64,7 @@ function settingsStore(remote: RemoteSettings): SettingsStore & { setRemote: (pa
 
 /** TerminalService 假身：记录全部调用；disposeWhere 按真实语义遍历存活 key。 */
 class FakeTerminal {
-  created: { id: string; cwd: string }[] = [];
+  created: { id: string; cwd: string; options?: { colorScheme?: string } }[] = [];
   inputs: { id: string; data: string }[] = [];
   resized: { id: string; cols: number; rows: number }[] = [];
   disposed: string[] = [];
@@ -73,8 +73,8 @@ class FakeTerminal {
   private owners = new Map<string, string>();
   replay = '';
 
-  create(id: string, cwd: string, owner?: string): string {
-    this.created.push({ id, cwd });
+  create(id: string, cwd: string, owner?: string, options?: { colorScheme?: string }): string {
+    this.created.push(options ? { id, cwd, options } : { id, cwd });
     this.live.add(id);
     if (owner) this.owners.set(id, owner);
     return this.replay;
@@ -179,6 +179,21 @@ describe('远程终端 RPC', () => {
     expect(r.replay).toBe('REPLAY');
     expect(term.created).toEqual([{ id: 'remote:s1', cwd: 'C:\\work' }]);
     expect(term.resized).toEqual([{ id: 'remote:s1', cols: 120, rows: 30 }]);
+    void svc.dispose();
+  });
+
+  it('terminal.open：colorScheme 仅透传合法 light/dark，非法或缺省回退桌面主题', async () => {
+    const { svc, term } = makeService([meta({})]);
+    await svc.rpc.handle('terminal.open', { sessionId: 's1', colorScheme: 'light' }, ctx);
+    await svc.rpc.handle('terminal.open', { sessionId: 's1', colorScheme: 'dark' }, ctx);
+    await svc.rpc.handle('terminal.open', { sessionId: 's1', colorScheme: 'system' }, ctx);
+    await svc.rpc.handle('terminal.open', { sessionId: 's1' }, ctx);
+    expect(term.created).toEqual([
+      { id: 'remote:s1', cwd: 'C:\\work', options: { colorScheme: 'light' } },
+      { id: 'remote:s1', cwd: 'C:\\work', options: { colorScheme: 'dark' } },
+      { id: 'remote:s1', cwd: 'C:\\work' },
+      { id: 'remote:s1', cwd: 'C:\\work' },
+    ]);
     void svc.dispose();
   });
 

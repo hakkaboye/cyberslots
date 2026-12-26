@@ -20,6 +20,7 @@ import {
 } from '@shared-ui/hooks/streamExpansionStore';
 
 import { chatViewScrollCache } from '../hooks/useStickToBottom';
+import { rlog } from '../log/logger';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
@@ -241,7 +242,12 @@ export function disposeRemovedSessionsEffects(
 
   for (const id of actualRemoved) {
     for (const tm of snapshotState.terminals[id] ?? []) {
-      void window.cyberslots?.terminalDispose?.(tm.id);
+      void Promise.resolve(window.cyberslots?.terminalDispose?.(tm.id)).catch((err) => {
+        rlog.warn('terminal', 'terminal dispose failed', {
+          termId: tm.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
     }
     for (const att of snapshotState.draftAttachments?.[id] ?? []) {
       if (att.preview && !att.preview.startsWith('data:')) {

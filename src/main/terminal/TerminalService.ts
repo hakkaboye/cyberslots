@@ -15,9 +15,11 @@ import * as pty from '@lydell/node-pty';
 import type { IPty } from '@lydell/node-pty';
 
 import { IPC } from '@shared/ipc';
+import type { TerminalColorScheme } from '@shared/terminalTheme';
 import { log } from '../log/logger';
 import { isolateLinuxChildProcess } from '../platform/linuxChildIsolation';
 import { resolveShellProfile } from '../platform/shellProfile';
+import { buildTerminalEnv } from './terminalEnv';
 import {
   REMOTE_TERMINAL_PREFIX,
   type TerminalAgentEntry,
@@ -71,6 +73,13 @@ interface ExitedTerminalRecord {
   lastOutputAt?: number;
 }
 
+export interface TerminalServiceOptions {
+  /** 新建 PTY 未显式传 colorScheme 时读取默认明暗语义（必为已解析 'light' | 'dark'）。 */
+  resolveColorScheme?: () => TerminalColorScheme;
+  /** 注入到 TERM_PROGRAM_VERSION 的宿主版本号。 */
+  appVersion?: string;
+}
+
 /** 每个会话一个常驻 PTY 的后端服务（shell 策略见 `platform/shellProfile`）。 */
 export class TerminalService implements TerminalAgentHost {
   private readonly sessions = new Map<string, TermSession>();
@@ -83,6 +92,13 @@ export class TerminalService implements TerminalAgentHost {
   /** Agent 只读观察订阅，与 remoteTap 完全独立、互不覆盖。 */
   private readonly agentListeners = new Set<TerminalAgentEventListener>();
   private nextIncarnation = 1;
+  private readonly resolveColorScheme?: () => TerminalColorScheme;
+  private readonly appVersion?: string;
+
+  constructor(options?: TerminalServiceOptions) {
+    this.resolveColorScheme = options?.resolveColorScheme;
+    this.appVersion = options?.appVersion;
+  }
 
   attach(target: WebContents): void {
     this.target = target;
@@ -102,7 +118,12 @@ export class TerminalService implements TerminalAgentHost {
   /** 确保会话终端存在（幂等）；cwd 变化、owner 冲突或进程已死则重建。
    *  返回回放缓存（原始输出截尾），供新挂载的 xterm 重建滚动历史。
    *  owner = 所属会话 id（仅桌面 tab 建档时传入；无冲突时补登不覆盖）。 */
-  create(id: string, cwd: string, owner?: string): string {
+  create(
+    id: string,
+    cwd: string,
+    owner?: string,
+    options?: { colorScheme?: TerminalColorScheme },
+  ): string {
     const existing = this.sessions.get(id);
     if (existing && existing.cwd === cwd) {
       const ownerConflict = !!owner && !!existing.owner && existing.owner !== owner;
@@ -121,17 +142,22 @@ export class TerminalService implements TerminalAgentHost {
     const effectiveOwner = owner || (continuedHistory ? prevExited?.owner : undefined);
 
     const shell = resolveShellProfile();
+    const colorScheme = options?.colorScheme ?? this.resolveColorScheme?.();
+    const env = buildTerminalEnv(process.env, {
+      ...(colorScheme ? { colorScheme } : {}),
+      ...(this.appVersion !== undefined ? { appVersion: this.appVersion } : {}),
+    });
     let proc: IPty;
     try {
       proc = pty.spawn(shell.command, shell.args, {
-      name: 'xterm-256color',
-      cols: 80,
-      rows: 24,
-      cwd:
-        cwd && existsSync(cwd)
-          ? cwd
-          : process.env.USERPROFILE || (existsSync(homedir()) ? homedir() : process.cwd()),
-        env: process.env as Record<string, string>,
+        name: 'xterm-256color',
+        cols: 80,
+        rows: 24,
+        cwd:
+          cwd && existsSync(cwd)
+            ? cwd
+            : process.env.USERPROFILE || (existsSync(homedir()) ? homedir() : process.cwd()),
+        env,
       });
     } catch (err) {
       log.error('terminal', 'pty spawn failed', { id, cwd, command: shell.command }, err);

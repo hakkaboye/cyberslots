@@ -87,6 +87,27 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ codexHiddenModels: ['gpt-test'] }])).toThrow(HarnessIsolationError);
   });
 
+  it('只读 appInfoGet 与纯界面 themeSync 允许访问；terminal:* 仅放行沙盒 + 自有会话/已登记终端', () => {
+    expect(() => assertHarnessIpcAllowed(IPC.appInfoGet, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.themeSync, [{ mode: 'light' }])).not.toThrow();
+
+    // 未拥有会话 / 越界 cwd / 未登记终端 id 一律硬拒
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 's1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', '/real-project', 'owned-session'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).toThrow(HarnessIsolationError);
+
+    // 自有会话 + 沙盒 cwd 建档后，仅该终端 id 的 input/resize/dispose 放行
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 'owned-session'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 0, 24])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t2', 'ls\n'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t2'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t1'])).not.toThrow();
+  });
+
   it('文件写必须同时约束目标与自报 root，生产路径在调用前硬拒', () => {
     const target = join(sandbox, 'demo', 'a.ts');
     expect(() => assertHarnessIpcAllowed(IPC.fsWrite, [target, 'body', sandbox])).not.toThrow();
@@ -164,7 +185,12 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: '/real-project' })).toThrow(HarnessIsolationError);
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, workspaceId: 'real-workspace' })).toThrow(HarnessIsolationError);
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, worktree: true })).toThrow('worktree creation');
-    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 's1' })).toThrow('allowlist');
+    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 's1' })).toThrow('not owned');
+    trackHarnessRpcResult('session.create', { id: 'owned-rpc' });
+    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 'owned-rpc' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.input', { sessionId: 'owned-rpc', data: 'ls\n' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.attach', { sessionId: 'owned-rpc', terminalId: 't1' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.attach', { sessionId: 'owned-rpc' })).toThrow('missing terminal id');
     expect(() => assertHarnessRpcAllowed('settings.update', { browserUse: { mode: 'everyday' } })).toThrow('validated');
     expect(() =>
       assertHarnessRpcAllowed('settings.update', { browserUse: { mode: 'everyday' } }, { sanitizedSettingsPatch: { browserUse: { mode: 'everyday' } } }),

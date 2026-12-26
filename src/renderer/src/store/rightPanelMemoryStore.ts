@@ -23,6 +23,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { FsNode, FsReplaceResult, FsSearchFileHits, SessionChangeEntry } from '@shared/ipc';
 import { samplePayloadBytes } from '@shared/channelPerfPolicy';
 import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
+import type { TerminalColorScheme } from '@shared/terminalTheme';
 import type { WebDebugCard } from '@shared/types';
 
 // ── 平台与根目录感知的路径规范化（v11 §1.2）────────────────────────────────────
@@ -454,6 +455,12 @@ export interface TerminalScrollMemory {
   offsetFromBottomRows: number;
 }
 
+export interface TerminalColorSchemeMemory {
+  cwd: string;
+  mode2031: boolean;
+  lastReportedScheme: TerminalColorScheme | null;
+}
+
 export interface SideChatScrollMemory {
   ratio: number;
   atBottom: boolean;
@@ -533,6 +540,7 @@ export interface SessionRightPanelMemory {
   diffViewByPath: Map<string, DiffViewMemory>;
   search: SearchPanelMemory;
   terminalById: Map<string, TerminalScrollMemory>;
+  terminalColorSchemeById: Map<string, TerminalColorSchemeMemory>;
   sidechatScroll: SideChatScrollMemory | null;
   planDocByMsgId: Map<string, PlanDocPanelMemory>;
   web: {
@@ -698,6 +706,7 @@ function createDefaultSessionMemory(): SessionRightPanelMemory {
     diffViewByPath: new Map(),
     search: createDefaultSearchPanelMemory(),
     terminalById: new Map(),
+    terminalColorSchemeById: new Map(),
     sidechatScroll: null,
     planDocByMsgId: new Map(),
     web: {
@@ -1247,6 +1256,25 @@ export function setTerminalScrollMemory(
 export function deleteTerminalMemory(sessionId: string, termId: string): void {
   const mem = peekSessionMemory(sessionId);
   mem?.terminalById.delete(termId);
+  mem?.terminalColorSchemeById.delete(termId);
+}
+
+export function getTerminalColorSchemeMemory(
+  sessionId: string,
+  termId: string,
+): TerminalColorSchemeMemory | null {
+  const mem = peekSessionMemory(sessionId);
+  return mem?.terminalColorSchemeById.get(termId) ?? null;
+}
+
+export function setTerminalColorSchemeMemory(
+  sessionId: string,
+  termId: string,
+  state: TerminalColorSchemeMemory,
+): void {
+  const mem = ensureSessionMemory(sessionId);
+  if (!mem) return;
+  mem.terminalColorSchemeById.set(termId, state);
 }
 
 export function getOrCreatePlanDocMemory(
