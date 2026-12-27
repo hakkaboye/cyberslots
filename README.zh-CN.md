@@ -18,9 +18,9 @@
   <p>
     <a href="https://github.com/seeyaSisyphus/cyberslots/releases/latest"><img src="https://img.shields.io/github/v/release/seeyaSisyphus/cyberslots?style=flat-square&amp;label=release&amp;color=d97706" alt="最新版本" /></a>
     <a href="https://github.com/seeyaSisyphus/cyberslots/releases"><img src="https://img.shields.io/github/downloads/seeyaSisyphus/cyberslots/total?style=flat-square&amp;label=downloads&amp;color=2563eb" alt="总下载量" /></a>
-    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4a5568?style=flat-square" alt="Platform" />
-    <img src="https://img.shields.io/badge/Mobile-PWA%20Full%20Client-d97706?style=flat-square" alt="Mobile PWA" />
-    <img src="https://img.shields.io/badge/Engines-8%20Local%20CLIs-2563eb?style=flat-square" alt="8 Local CLIs" />
+    <img src="https://img.shields.io/badge/Platform-Win%20%7C%20macOS%20%7C%20Linux-4a5568?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Mobile-PWA-d97706?style=flat-square" alt="Mobile PWA" />
+    <img src="https://img.shields.io/badge/Engines-8%20CLIs-2563eb?style=flat-square" alt="8 Local CLIs" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" /></a>
     <a href="https://linux.do"><img src="https://img.shields.io/badge/Community-LINUX%20DO-FFB003?style=flat-square" alt="LINUX DO" /></a>
   </p>
@@ -30,29 +30,6 @@
   <div align="center">
     <img src="docs/images/desktop-new-session.png" alt="CyberSlots 八引擎新建会话与 Worktree 隔离" width="100%" />
 </div>
-
-<a id="download"></a>
-
-## 下载与安装
-
-直接前往 [**GitHub Releases（最新版）**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) 下载预编译安装包，**无需安装 Node.js**。只需本机装有至少一款受支持的 CLI（`claude`、`codex`、`kimi`、`opencode`、`omp`、`pi`、`dsh` 或 `agy`）。
-
-| 平台 | 架构与安装包 | 下载 | 说明 |
-| :--- | :--- | :--- | :--- |
-| **Windows** | x64 · `*-win-x64-setup.exe`（NSIS 安装包）/ `*-win-x64-portable.zip`（免安装便携版） | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | 当前为未签名包；若弹出 SmartScreen 提示，点「**更多信息 → 仍要运行**」。 |
-| **macOS** | Apple 芯片（`arm64`）&amp; Intel（`x64`）· macOS 13.0+ · `.dmg` / `.zip` | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | 若当次发布为 ad-hoc 自签名（未经 Apple 公证），请见下方放行说明。 |
-| **Linux** | x64 · `.AppImage` / `.deb` / `.tar.gz` | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | `.AppImage` 需先 `chmod +x CyberSlots-*.AppImage`（缺少依赖可装 `libfuse2` / `libfuse2t64`，或改用 `.deb` / `.tar.gz`）。 |
-| **手机端 PWA** | iOS &amp; Android · 任意现代浏览器 | 桌面端内置 | 打开桌面端「设置 → 远程连接」扫码即连，无需额外安装 App。 |
-
-> **macOS 首次打开提示**：当发布构建未配置 Apple Developer ID 公证证书时，包体采用 ad-hoc 自签名，Gatekeeper 可能提示无法验证开发者或应用已损坏。将 `CyberSlots.app` 拖入 `/Applications` 后，可在「**系统设置 → 隐私与安全性 → 仍要打开**」中放行，或在终端执行：
->
-> ```bash
-> xattr -cr /Applications/CyberSlots.app
-> ```
->
-> 历史版本与完整更新说明见 [**Releases 页面**](https://github.com/seeyaSisyphus/cyberslots/releases)，客户端也内置了基于 GitHub Releases 的更新检查。如果想从源码运行或打包，请看下方 [快速开始（源码构建）](#quick-start)。
-
----
 
 ## 为什么做 CyberSlots
 
@@ -72,6 +49,34 @@
 <p align="center">
   <img src="docs/images/explainer-04-loop-zh.png" alt="One-Man-Army 研发闭环：总控台、内置研发浏览器与影子 Git、全功能手机端 PWA" width="100%" />
 </p>
+
+---
+
+<a id="download"></a>
+
+## 下载与安装
+
+直接前往 [**GitHub Releases（最新版）**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) 下载预编译安装包，**无需安装 Node.js**。只需本机装有至少一款受支持的 CLI（`claude`、`codex`、`kimi`、`opencode`、`omp`、`pi`、`dsh` 或 `agy`）。
+
+| 平台 | 架构与安装包 | 下载 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Windows** | x64 · `*-win-x64-setup.exe`（NSIS 安装包）/ `*-win-x64-portable.zip`（免安装便携版） | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | 当前为未签名包；若弹出 SmartScreen 提示，点「**更多信息 → 仍要运行**」。 |
+| **macOS** | Apple 芯片（`arm64`）&amp; Intel（`x64`）· macOS 13.0+ · `.dmg` / `.zip` | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | 若当次发布为 ad-hoc 自签名（未经 Apple 公证），展开下方说明。 |
+| **Linux** | x64 · `.AppImage` / `.deb` / `.tar.gz` | [**最新版**](https://github.com/seeyaSisyphus/cyberslots/releases/latest) | `.AppImage` 需先 `chmod +x CyberSlots-*.AppImage`（缺少依赖可装 `libfuse2` / `libfuse2t64`，或改用 `.deb` / `.tar.gz`）。 |
+| **手机端 PWA** | iOS &amp; Android · 任意现代浏览器 | 桌面端内置 | 打开桌面端「设置 → 远程连接」扫码即连，无需额外安装 App。 |
+
+<details>
+  <summary><strong>macOS 首次打开提示</strong>（未公证的 ad-hoc 自签名构建）</summary>
+
+当发布构建未配置 Apple Developer ID 公证证书时，包体采用 ad-hoc 自签名，Gatekeeper 可能提示无法验证开发者或应用已损坏。将 `CyberSlots.app` 拖入 `/Applications` 后，可在「**系统设置 → 隐私与安全性 → 仍要打开**」中放行，或在终端执行：
+
+```bash
+xattr -cr /Applications/CyberSlots.app
+```
+
+</details>
+
+历史版本与完整更新说明见 [**Releases 页面**](https://github.com/seeyaSisyphus/cyberslots/releases)，客户端也内置了基于 GitHub Releases 的更新检查。如果想从源码运行或打包，请看下方 [快速开始（源码构建）](#quick-start)。
 
 ---
 
