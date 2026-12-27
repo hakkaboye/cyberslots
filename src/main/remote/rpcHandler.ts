@@ -426,8 +426,8 @@ export class RpcHandler {
   private raceCreate(params: Record<string, unknown>) {
     return raceHandlers.raceCreate(this.raceHost(), params);
   }
-  private raceMessages(params: Record<string, unknown>) {
-    return raceHandlers.raceMessages(this.raceHost(), params);
+  private raceMessages(params: Record<string, unknown>, ctx?: RpcCtx) {
+    return raceHandlers.raceMessages(this.raceHost(), params, ctx);
   }
   private raceMessageBody(params: Record<string, unknown>) {
     return raceHandlers.raceMessageBody(this.raceHost(), params);

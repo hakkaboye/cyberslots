@@ -386,7 +386,10 @@ export async function fsGitBase(host: RpcWorktreeFsHost, params: Record<string, 
 export async function sessionChangesList(host: RpcWorktreeFsHost, params: Record<string, unknown>, ctx: RpcCtx): Promise<RemoteSessionChangeEntry[]> {
     const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
     const t0 = Date.now();
-    const entries = await host.deps.sessions.changesList(meta.id);
+    const entries = await host.deps.sessions.changesList(
+      meta.id,
+      params.fresh === true ? { fresh: true } : undefined,
+    );
     const listMs = Date.now() - t0;
     // 成因：本次查到几条变更、其中多少条来自其它会话的合并账（多会话共享检出时
     // 条目数会叠加）、列表阶段耗时。影子 git 走路径限定后这个数应当远小于全树规模。

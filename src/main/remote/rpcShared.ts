@@ -108,6 +108,8 @@ export interface RpcCtx {
   sync?: RemoteSyncEnvelopeMeta;
   /** 由 RemoteService 注入：在读取宿主权威状态前为响应签发 `(producerEpoch, revision)`。 */
   stampSync?: (lane: RemoteSyncLane, key?: string, authoritative?: boolean) => RemoteSyncEnvelopeMeta;
+  /** 连接断连取消信号（ConnState 专属 AbortController）。 */
+  signal?: AbortSignal;
 }
 
 /** 目录条目 → 模型展示名表（`slug → displayName`）。与 slug 逐字相同的展示名

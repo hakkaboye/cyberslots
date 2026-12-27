@@ -19,27 +19,27 @@ function handler() {
     race: { get: () => group },
   } as unknown as ConstructorParameters<typeof RpcHandler>[0];
   return new RpcHandler(deps) as unknown as {
-    raceMessages(p: Record<string, unknown>): {
+    raceMessages(p: Record<string, unknown>): Promise<{
       total: number;
       items: Array<{ id: string }>;
       refreshed?: Array<{ id: string }>;
-    };
+    }>;
     raceMessageBody(p: Record<string, unknown>): unknown;
     raceWorkflowTranscript(p: Record<string, unknown>): Promise<unknown>;
   };
 }
 
 describe('race.messages · 继承边界', () => {
-  it('tail 只返回真实任务消息（客户端无需二次切片）', () => {
-    const out = handler().raceMessages({ raceId: 'r1', role: 'racerA', tail: true, limit: 120 });
+  it('tail 只返回真实任务消息（客户端无需二次切片）', async () => {
+    const out = await handler().raceMessages({ raceId: 'r1', role: 'racerA', tail: true, limit: 120 });
     expect(out.total).toBe(3);
     expect(out.items.map((m) => m.id)).toEqual(['task', 'answer', 'tool']);
   });
 
-  it('offset 在继承切片之后分页，隐藏正文不可按 id 绕过取回', () => {
+  it('offset 在继承切片之后分页，隐藏正文不可按 id 绕过取回', async () => {
     const h = handler();
-    expect(h.raceMessages({ raceId: 'r1', role: 'racerA', offset: 0, limit: 1 }).items.map((m) => m.id)).toEqual(['task']);
-    expect(h.raceMessages({ raceId: 'r1', role: 'racerA', offset: 1, limit: 1 }).items.map((m) => m.id)).toEqual(['answer']);
+    expect((await h.raceMessages({ raceId: 'r1', role: 'racerA', offset: 0, limit: 1 })).items.map((m) => m.id)).toEqual(['task']);
+    expect((await h.raceMessages({ raceId: 'r1', role: 'racerA', offset: 1, limit: 1 })).items.map((m) => m.id)).toEqual(['answer']);
     expect(() => h.raceMessageBody({ raceId: 'r1', role: 'racerA', messageId: 'host-tool' })).toThrow('message_not_found');
     expect(h.raceMessageBody({ raceId: 'r1', role: 'racerA', messageId: 'tool' })).toBeDefined();
   });
@@ -50,8 +50,8 @@ describe('race.messages · 继承边界', () => {
     await expect(h.raceWorkflowTranscript({ raceId: 'r1', role: 'racerA', messageId: 'tool', agentId: 'agent' })).resolves.toEqual({ ok: true });
   });
 
-  it('tail + refreshIds 仅定向回传窗外角色消息，绝不泄漏继承宿主消息（host-tool）', () => {
-    const out = handler().raceMessages({
+  it('tail + refreshIds 仅定向回传窗外角色消息，绝不泄漏继承宿主消息（host-tool）', async () => {
+    const out = await handler().raceMessages({
       raceId: 'r1',
       role: 'racerA',
       tail: true,

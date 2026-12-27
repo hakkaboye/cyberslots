@@ -54,6 +54,7 @@ import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteEventMap, RemoteEventMethod } from '@shared/remoteEventContracts';
 import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
 import { resolveRuntimeUsageFallback, resolveStreamSnapshotMsgs } from './sessionMessageReads';
+import { HeavyReadGateError, isConnClosedAbort, RemoteHeavyReadGate } from './remoteHeavyReadGate';
 import { RemoteSyncVersionTracker } from './remoteSyncVersions';
 import { guardRemotePushFrequency, guardRpcResponsePayload } from './remotePerfGuard';
 export { resetRemotePerfGuardsForTest } from './remotePerfGuard';
@@ -321,6 +322,8 @@ export class RemoteService {
   private seenToolIds = new Map<string, { turnId: number; ids: Set<string> }>();
   /** 赛马泳道按需流订阅表（connId ↔ sessionId）：仅单播给正在查看该泳道的连接。 */
   private readonly laneStreams = new LaneStreamTracker();
+  /** 连接级断连取消 + 重型读排队 + 背压准入闸（从 remoteService.ts 外拆守 400 分支）。 */
+  private readonly heavyReadGate = new RemoteHeavyReadGate();
 
   /** 远程终端输出攒批（PTY key → 待冲刷 chunk 串 + 路由信息）。断线期入栈即丢
    *  （ingest 入口查 connected），重连后手机端重新 open/attach 拿 replay 兜底。 */
@@ -715,6 +718,7 @@ export class RemoteService {
     for (const conn of this.conns.values()) {
       if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     }
+    this.heavyReadGate.abortAll('conn_closed');
     this.conns.clear();
     this.resume.clearAllConns();
     this.pruneOrphanedLaneBuffers(this.laneStreams.clearAllConns());
@@ -726,6 +730,7 @@ export class RemoteService {
     for (const [key, conn] of [...this.conns]) {
       if (conn.leg === leg) {
         if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
+        this.heavyReadGate.abortConn(key, 'conn_closed');
         this.conns.delete(key);
         this.resume.clearConn(key);
         this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(key));
@@ -776,6 +781,7 @@ export class RemoteService {
   private closeClient(connId: string): void {
     const conn = this.conns.get(connId);
     if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
+    this.heavyReadGate.abortConn(connId, 'conn_closed');
     this.conns.delete(connId);
     this.resume.clearConn(connId);
     this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(connId));
@@ -821,6 +827,7 @@ export class RemoteService {
         removeConn: (key) => {
           const conn = this.conns.get(key);
           if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
+          this.heavyReadGate.abortConn(key, 'conn_closed');
           this.conns.delete(key);
           this.resume.clearConn(key);
           this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(key));
@@ -909,6 +916,7 @@ export class RemoteService {
       connId,
       deviceId: conn.deviceId!,
       deviceName: conn.deviceName,
+      signal: this.heavyReadGate.signalOf(connId),
       stampSync: (lane, key = '*', authoritative = true) => {
         const meta = this.syncVersions.stampAuthoritative(lane, key, authoritative);
         ctx.sync = meta;
@@ -916,7 +924,12 @@ export class RemoteService {
       },
     };
     try {
-      const result = await this.rpc.handle(method, params, ctx);
+      const result = await this.heavyReadGate.runWithGate(
+        connId,
+        method,
+        conn.leg?.bufferedAmount ?? 0,
+        () => this.rpc.handle(method, params, ctx),
+      );
       // null 是合法结果（如 session.undoPreview 无快照时返回 null），必须原样下发；
       // 仅 undefined（void 方法）补空对象，保证响应帧始终带 result 字段。
       // 历史 bug：result ?? {} 把 null 改成 {}，手机端 UndoSheet 读 preview.files.length 直接崩到错误边界。
@@ -938,6 +951,19 @@ export class RemoteService {
         });
         this.respondError(connId, id, -32603, 'perf_budget_exceeded', { detail: err.detail });
         throw err;
+      }
+      if (err instanceof HeavyReadGateError) {
+        if (err.code === 499) {
+          log.debug(SCOPE, 'rpc aborted due to conn close', { method, conn: connId });
+          return;
+        }
+        this.respondError(connId, id, err.code, err.message);
+        log.info(SCOPE, 'rpc gate rejected', { method, code: err.code, ms: Date.now() - started, conn: connId });
+        return;
+      }
+      if (isConnClosedAbort(err, ctx.signal)) {
+        log.debug(SCOPE, 'rpc aborted due to conn close', { method, conn: connId });
+        return;
       }
       if (err instanceof RemoteError) {
         this.respondError(connId, id, err.code, err.message, err.data);

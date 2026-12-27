@@ -215,29 +215,26 @@ function parseRaceLaneRole(role: unknown): RaceRole {
   return role as RaceRole;
 }
 
-export function raceMessages(
+export async function raceMessages(
   host: RpcRaceHost,
   params: Record<string, unknown>,
-): {
+  ctx?: RpcCtx,
+): Promise<{
   total: number;
   items: RemoteMessage[];
   refreshed?: RemoteMessage[];
   remainingRefreshIds?: string[];
   stream?: RemoteStreamSnapshot;
   thinking?: RemoteStreamSnapshot;
-} {
+}> {
   const { group } = requireRace(host, params.raceId);
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];
   if (!sessionId) return { total: 0, items: [] };
-  const result = readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages);
-  if (params.tail !== true) return result;
-  const live = host.deps.service?.getActiveStreamSnapshots?.(sessionId);
-  return {
-    ...result,
-    ...(live?.stream ? { stream: live.stream } : {}),
-    ...(live?.thinking ? { thinking: live.thinking } : {}),
-  };
+  return readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages, {
+    signal: ctx?.signal,
+    captureLive: (rawMsgs) => host.deps.service?.getActiveStreamSnapshots?.(sessionId, rawMsgs),
+  });
 }
 
 /** race.subscribeLane — 手机打开赛马泳道抽屉时按需订阅该角色会话的实时流式增量，
