@@ -448,6 +448,46 @@ describe('usePlanWorktreeIsolate', () => {
     await mounted.unmount();
   });
 
+  it('无判拒的 shadow-unavailable 按退避自动重查；带判拒的稳定终态不空转', async () => {
+    vi.useFakeTimers();
+    const sid = 's-shadow-transient';
+    useChatStore.setState({ sessions: [makeMeta(sid, { status: 'awaiting' })], activeSessionId: sid });
+    mockPrecheck
+      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason: 'shadow-unavailable' }))
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }));
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-shadow' }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(latest.eligible).toBe(false);
+
+    await flush(() => vi.advanceTimersByTime(800));
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(latest.eligible).toBe(true);
+    await mounted.unmount();
+
+    // 带 shadowRefusal 的 shadow-unavailable 属稳定判拒：一次预检后不再自动重查。
+    resetPlanWorktreeIsolateCacheForTest();
+    mockPrecheck.mockReset();
+    mockPrecheck.mockResolvedValue(
+      makePrecheck({
+        eligible: false,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    );
+    const mounted2 = await mountHook({ sessionId: sid, enabled: true }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    await flush(() => vi.advanceTimersByTime(20_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(latest.eligible).toBe(false);
+    await mounted2.unmount();
+  });
+
   it('退避等待中会话转入 running：timer 到点即弃，不发 IPC', async () => {
     vi.useFakeTimers();
     const sid = 's-retry-turn-active';

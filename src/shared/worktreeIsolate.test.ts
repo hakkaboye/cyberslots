@@ -142,6 +142,15 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
     ).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'busy' })).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'not-git' })).toBe(false);
+    // 无判拒的 shadow-unavailable 是瞬态（diff 失败 / 基线未落账），可恢复；带判拒则属稳定终态。
+    expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'shadow-unavailable' })).toBe(true);
+    expect(
+      isWorktreeIsolateCleanlinessBlocked({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, eligible: true })).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked(null)).toBe(false);
 
@@ -150,6 +159,14 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'multi-root-unverifiable', multiRootBlockKind: 'source-dirty' })).toBe(false);
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'git-probe-failed' })).toBe(false);
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'busy' })).toBe(false);
+    expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(false);
+    expect(
+      shouldCacheWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(true);
 
     // B1：eligible 遭遇瞬态失败后 fail-closed 置 null，但 retryOnRecheck 保持监听挂载。
     const eligibleState = resolvePrecheckAfterLoad(null, 's1\0', '/a|/b', { ...base, eligible: true, changedCount: 0 });
@@ -200,7 +217,14 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
         multiRootBlockKind: 'source-dirty',
       }),
     ).toBe(false);
-    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(true);
+    expect(
+      shouldRetryWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(false);
   });
 
   it('worktreeIsolateIneligibleMessageSpec 精确区分多根细类并带源脏数量', () => {

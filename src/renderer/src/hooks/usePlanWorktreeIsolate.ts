@@ -6,8 +6,8 @@
  *   并发挂载的 3 处入口共享同一份结果，零冷却抢占与 UI 撕裂；
  * - 保留 `sig = status + changesTick + updatedAt + msgCount + rootsSig` 作为重查触发键；
  * - 双向覆盖 `eligible -> dirty -> eligible` 与瞬态失败后的 `retryOnRecheck` 自愈；
- * - 瞬态结果（IPC 失败 / busy / git 探针失败）按退避自动重查有限次，覆盖冷机多根扫描
- *   远超单次 800ms 时实施按钮迟迟不出现的情况。
+ * - 瞬态结果（IPC 失败 / busy / git 探针失败 / 无判拒 shadow 不可用）按退避自动重查
+ *   有限次，覆盖冷机多根扫描远超单次 800ms 时实施按钮迟迟不出现的情况。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
