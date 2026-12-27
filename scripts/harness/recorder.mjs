@@ -1,9 +1,27 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
 import { basename, isAbsolute, join, relative } from 'node:path';
 
-import { appendNdjson, errorSignature, nowId, readJson, sha1, writeJsonAtomic } from './common.mjs';
+import { appendNdjson, errorSignature, nowId, readJson, ROOT, sha1, writeJsonAtomic } from './common.mjs';
 import { harnessRequest } from './profile.mjs';
+
+let cachedGitSha;
+function resolveGitSha() {
+  if (process.env.CS_HARNESS_GIT_SHA?.trim()) return process.env.CS_HARNESS_GIT_SHA.trim();
+  if (cachedGitSha !== undefined) return cachedGitSha;
+  try {
+    cachedGitSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim() || null;
+  } catch {
+    cachedGitSha = null;
+  }
+  return cachedGitSha;
+}
 
 function toPosixRelative(baseDir, filePath) {
   const rel = relative(baseDir, filePath).replace(/\\/g, '/');
@@ -42,9 +60,14 @@ function logFlushFailureReasons(perf) {
   }
   const stats = renderer?.stats;
   if (stats && typeof stats === 'object') {
-    for (const key of ['droppedEntries', 'failedBatches', 'buffered']) {
+    for (const key of ['droppedEntries', 'failedBatches']) {
       const value = Number(stats[key] ?? 0);
       if (Number.isFinite(value) && value > 0) reasons.push(`renderer.stats.${key}:${value}`);
+    }
+    // 仅在本次 flushAndAck 快照本身未清空缓冲时判硬失败；ACK 之后新入队的日志不构成失败。
+    const flushBuffered = Number(stats.lastFlush?.bufferedAfterFlush ?? 0);
+    if (stats.lastFlush && Number.isFinite(flushBuffered) && flushBuffered > 0) {
+      reasons.push(`renderer.stats.buffered:${flushBuffered}`);
     }
   }
   return reasons;
@@ -58,7 +81,9 @@ function logicalFailureReason(value) {
   return undefined;
 }
 
-export async function beginRun(paths, instance, action, { newRun = false } = {}) {
+/** @param {{ newRun?: boolean, scenario?: string }} [options] */
+export async function beginRun(paths, instance, action, options = {}) {
+  const { newRun = false, scenario } = options;
   const previous = await readJson(paths.currentRunFile, undefined);
   const reusable = !newRun && previous?.profile === paths.profile && previous?.bootId === instance.bootId;
   const runId = reusable ? previous.runId : nowId('run');
@@ -66,10 +91,14 @@ export async function beginRun(paths, instance, action, { newRun = false } = {})
   await writeJsonAtomic(paths.currentRunFile, { profile: paths.profile, bootId: instance.bootId, runId, dir });
   const manifestFile = join(dir, 'manifest.json');
   const existing = await readJson(manifestFile, undefined);
+  const resolvedScenario = (scenario ?? process.env.CS_HARNESS_SCENARIO?.trim()) || undefined;
+  const gitSha = resolveGitSha();
   const manifest = existing ?? {
     runId,
     profile: paths.profile,
     bootId: instance.bootId,
+    ...(gitSha ? { gitSha } : {}),
+    ...(resolvedScenario ? { scenario: resolvedScenario } : {}),
     startedAt: new Date().toISOString(),
     os: process.platform,
     electron: instance.health?.electron ?? 'external',
@@ -269,6 +298,17 @@ export async function recordAction(run, action, fn, { expectError } = {}) {
   manifest.failedActions ??= [];
   manifest.expectedFailures ??= [];
   if (failureReasons.length > 0) {
+    // 若 action 执行期间已先行写入同 action 的 failure artifact 占位条目，此处去重避免 failedActions/failureReasons 双计。
+    const dupSlugs = new Set(
+      (manifest.artifactRecords ?? [])
+        .filter((entry) => entry.action === action && !entry.expectedFailure && entry.name && entry.name !== action)
+        .map((entry) => entry.name),
+    );
+    if (dupSlugs.size > 0) {
+      manifest.failedActions = manifest.failedActions.filter((entry) => !dupSlugs.has(entry));
+      manifest.failureReasons = manifest.failureReasons.filter((entry) => !dupSlugs.has(String(entry).replace(/^artifact:/, '')));
+      if (dupSlugs.has(manifest.firstFailureAction)) manifest.firstFailureAction = action;
+    }
     manifest.failureReasons.push(...failureReasons.map((reason) => `${action}:${reason}`));
     if (!manifest.failedActions.includes(action)) manifest.failedActions.push(action);
     manifest.firstFailureAction ??= action;
@@ -337,11 +377,18 @@ export async function recordArtifact(run, page, name = 'artifact', options = {})
     manifest.ok = false;
     manifest.failureReasons ??= [];
     manifest.failedActions ??= [];
-    const reason = `artifact:${slug}`;
-    if (!manifest.failureReasons.some((entry) => entry.endsWith(reason))) manifest.failureReasons.push(reason);
-    if (!manifest.failedActions.includes(slug)) manifest.failedActions.push(slug);
-    manifest.firstFailureAction ??= slug;
-    manifest.lastFailureAction = slug;
+    const alreadyFailedForAction = Boolean(
+      action &&
+      (manifest.failedActions.includes(action) ||
+        manifest.failureReasons.some((entry) => String(entry).startsWith(`${action}:`))),
+    );
+    if (!alreadyFailedForAction) {
+      const reason = `artifact:${slug}`;
+      if (!manifest.failureReasons.some((entry) => entry.endsWith(reason))) manifest.failureReasons.push(reason);
+      if (!manifest.failedActions.includes(slug)) manifest.failedActions.push(slug);
+      manifest.firstFailureAction ??= slug;
+      manifest.lastFailureAction = slug;
+    }
   }
   manifest.updatedAt = new Date().toISOString();
   await writeJsonAtomic(run.manifestFile, manifest);
@@ -414,6 +461,8 @@ export async function finishRun(run, ok = true) {
     historySeq: manifest.historySeq,
     bootId: run.instance.bootId,
     profile: manifest.profile,
+    ...(manifest.gitSha ? { gitSha: manifest.gitSha } : {}),
+    ...(manifest.scenario ? { scenario: manifest.scenario } : {}),
     ok: manifest.ok,
     finishedAt: manifest.finishedAt,
     actions: manifest.actions ?? [],

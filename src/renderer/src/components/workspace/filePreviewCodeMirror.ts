@@ -158,6 +158,12 @@ export const CM_THEME = EditorView.theme({
   },
   '.cm-tooltip-section:not(:first-child)': { borderTop: '1px solid var(--line)' },
   '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--code-ui-accent-soft)', color: 'var(--ink)' },
+  '.cm-tooltip-autocomplete-disabled ul li[aria-selected]': { backgroundColor: 'var(--bg-hover)', color: 'var(--ink-soft)' },
+  '.cm-snippetField': { backgroundColor: 'color-mix(in srgb, var(--code-ui-accent) 16%, transparent)' },
+  '& .cm-tooltip-above .cm-tooltip-arrow:before': { borderTopColor: 'var(--line)' },
+  '& .cm-tooltip-above .cm-tooltip-arrow:after': { borderTopColor: 'var(--bg-input)' },
+  '& .cm-tooltip-below .cm-tooltip-arrow:before': { borderBottomColor: 'var(--line)' },
+  '& .cm-tooltip-below .cm-tooltip-arrow:after': { borderBottomColor: 'var(--bg-input)' },
   '.cm-completionDetail': { color: 'var(--ink-soft)', marginLeft: '6px', fontSize: '10.5px' },
   '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace', fontSize: '12px', maxHeight: '220px' },
   // ── 代码折叠（foldGutter 扩展已移除，折叠图标合并到行号列，详见 LineGutterMarker） ──
@@ -224,7 +230,7 @@ export const CM_THEME = EditorView.theme({
   },
   '&.cm-focused .cm-nonmatchingBracket, .cm-nonmatchingBracket': {
     backgroundColor: 'transparent',
-    outline: '1px solid color-mix(in srgb, var(--err) 72%, transparent)',
+    outline: '1px solid var(--err)',
     borderRadius: '2px',
   },
   '.cm-trailingSpace': { backgroundColor: 'color-mix(in srgb, var(--err) 22%, transparent)' },

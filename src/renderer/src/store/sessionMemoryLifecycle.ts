@@ -223,6 +223,16 @@ export function buildStorePatchForRemovedSessions(
   return patch;
 }
 
+/** 释放单个终端 PTY：容忍隔离模式（Harness）硬拒与测试桩返回 undefined，避免产生未捕获 Promise 拒绝。 */
+export function disposeTerminalQuietly(termId: string): void {
+  void Promise.resolve(window.cyberslots?.terminalDispose?.(termId)).catch((err) => {
+    rlog.warn('terminal', 'terminal dispose failed', {
+      termId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}
+
 /** 释放被删会话的端内/主进程副作用资源、运行时、RightDock 内存桶与批注缓存。 */
 export function disposeRemovedSessionsEffects(
   removedIds: readonly string[],
@@ -242,12 +252,7 @@ export function disposeRemovedSessionsEffects(
 
   for (const id of actualRemoved) {
     for (const tm of snapshotState.terminals[id] ?? []) {
-      void Promise.resolve(window.cyberslots?.terminalDispose?.(tm.id)).catch((err) => {
-        rlog.warn('terminal', 'terminal dispose failed', {
-          termId: tm.id,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
+      disposeTerminalQuietly(tm.id);
     }
     for (const att of snapshotState.draftAttachments?.[id] ?? []) {
       if (att.preview && !att.preview.startsWith('data:')) {

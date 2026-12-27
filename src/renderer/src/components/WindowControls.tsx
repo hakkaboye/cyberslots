@@ -88,13 +88,16 @@ export function WindowControls(): JSX.Element | null {
 
   const discCls = (color: string): string =>
     `flex h-3 w-3 items-center justify-center rounded-full ${chrome.focused ? color : IDLE_DISC}`;
+  const invoke = (p: Promise<void>): void => {
+    void p.catch(() => undefined);
+  };
 
   return (
     <div className="no-drag group flex shrink-0 items-center gap-1" data-window-controls="linux">
       <button
         type="button"
         aria-label={t('windowClose')}
-        onClick={() => void window.cyberslots.windowClose()}
+        onClick={() => invoke(window.cyberslots.windowClose())}
         className="flex h-4 w-4 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
       >
         <span className={discCls(CLOSE_DISC)}>
@@ -104,7 +107,7 @@ export function WindowControls(): JSX.Element | null {
       <button
         type="button"
         aria-label={t('windowMinimize')}
-        onClick={() => void window.cyberslots.windowMinimize()}
+        onClick={() => invoke(window.cyberslots.windowMinimize())}
         className="flex h-4 w-4 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
       >
         <span className={discCls(MIN_DISC)}>
@@ -114,7 +117,7 @@ export function WindowControls(): JSX.Element | null {
       <button
         type="button"
         aria-label={chrome.maximized ? t('windowRestore') : t('windowMaximize')}
-        onClick={() => void window.cyberslots.windowToggleMaximize()}
+        onClick={() => invoke(window.cyberslots.windowToggleMaximize())}
         className="flex h-4 w-4 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent/70"
       >
         <span className={discCls(MAX_DISC)}>

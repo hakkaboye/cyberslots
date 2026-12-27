@@ -35,9 +35,6 @@ import { L } from '../i18n';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from '../windowTheme';
 import { applyZoom, attachZoomShortcuts, clampZoom } from '../windowState';
 import { normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
-import {
-  FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
-} from './fileNavGuard';
 import { type WindowOpenDecision } from './windowOpenPolicy';
 import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
 import { popupViewBounds } from './popupOverlay';
@@ -105,7 +102,7 @@ import { invalidateAgentTab } from './agentCompositor';
 import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentSessionGroupResolver, type AgentViewportOptions } from './webAgentBridgeHost';
 import { WebAnnotationRecorder } from './webAnnotationRecorder';
 import {
-  applyLocalFileScrollbar, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
+  applyLocalFileScrollbar, attachHarnessFrameGuard, blockWebNavigation, clearAllPartitionsData, clearPartitionData, confirmFallbackPermission,
   dispatchWindowOpen, displaySnapshot, ensurePartitionSession, executeWindowOpen, existingPopupRects,
   handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidFailNavigation, handleDidNavigate, handleDidStartNavigation,
   isClipboardPermission, partitionFor, projectPartition, reloadActiveWebContents, syncTabNavigation, trackGuestPopup,
@@ -735,26 +732,9 @@ export class WebBrowserService {
     return view;
   }
 
-  /**
-   * 本地文件导航闸门（loadTabUrl / will-navigate / window.open 三处唯一副作用出口）。
-   * 命中 = 该 file: URL 内置浏览器渲染不了（纯文本/代码/json/pdf/目录/未知扩展名）。
-   * 记日志只记扩展名，绝不落完整路径；有 tab 上下文时把 tab 置错误态并 pushState，
-   * 面板随即进 blocking 占位（标题「页面加载失败」+ errorText 原因）。返回 true 供
-   * 调用方拒绝动作（不导航 / preventDefault / deny window.open）。
-   */
-  private blockFileNavigation(g: WebGroup, url: string, tab?: WebTab): boolean {
-    if (!isBlockedFileNavigation(url)) return false;
-    log.info('web.nav', 'file navigation blocked', {
-      sessionId: g.sessionId, tabId: tab?.id, ext: fileNavExt(url),
-    });
-    if (tab) {
-      tab.status = 'error';
-      tab.errorCode = FILE_NAV_BLOCKED_ERROR_CODE;
-      tab.errorText = fileNavBlockedReason();
-      tab.certError = undefined;
-      this.pushState(g);
-    }
-    return true;
+  /** 导航总闸门（实现见 webSessionPartition.blockWebNavigation）。 */
+  private blockNavigation(g: WebGroup, url: string, tab?: WebTab): boolean {
+    return blockWebNavigation(g, url, (grp) => this.pushState(grp), tab);
   }
 
   private tabLifecycleHost(): WebTabLifecycleHost {
@@ -806,8 +786,8 @@ export class WebBrowserService {
     // manualInput 只由地址栏导航传入：允许裸本地路径；其余入口保持严格协议判定。
     const target = manualInput ? normalizeAddressBarInput(rawUrl) : normalizeNavUrl(rawUrl);
     if (!target || !tab.view || tab.dead) return;
-    // 地址栏主动输入 / tab 首载 / 冻结重建同一条闸门：不可渲染的本地文件不导航。
-    if (this.blockFileNavigation(g, target, tab)) return;
+    // 地址栏主动输入 / tab 首载 / 冻结重建同一条闸门：不可渲染的本地文件与 Harness 越界 URL 不导航。
+    if (this.blockNavigation(g, target, tab)) return;
     tab.status = 'loading';
     tab.pendingUrl = target;
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
@@ -944,8 +924,12 @@ export class WebBrowserService {
     };
 
     wc.on('will-navigate', (details) => {
-      if (this.blockFileNavigation(g, details.url, tab)) details.preventDefault();
+      if (this.blockNavigation(g, details.url, tab)) details.preventDefault();
     });
+    wc.on('will-redirect', (details) => {
+      if (this.blockNavigation(g, details.url, details.isMainFrame === false ? undefined : tab)) details.preventDefault();
+    });
+    attachHarnessFrameGuard(wc, id, tab.id);
     wc.on('did-start-loading', () => {
       tab.status = 'loading';
       this.agentCertTrust.clearError(tab);
@@ -1036,7 +1020,7 @@ export class WebBrowserService {
         g, details, openerUrl: wc.getURL(), tab,
         rules: this.cfg().ownershipRules,
         tabLimit: this.tabLimit(),
-        blockFileNavigation: (grp, url, t) => this.blockFileNavigation(grp, url, t),
+        blockFileNavigation: (grp, url, t) => this.blockNavigation(grp, url, t),
         executeWindowOpen: (grp, d, t, gw) => this.executeWindowOpen(grp, d, t, gw),
       }));
     wc.on('did-create-window', (win) => this.trackGuestPopup(g, win));
@@ -1122,7 +1106,7 @@ export class WebBrowserService {
       activeTab: (grp) => this.activeTab(grp),
       cfg: () => this.cfg(),
       tabLimit: () => this.tabLimit(),
-      blockFileNavigation: (grp, url) => this.blockFileNavigation(grp, url),
+      blockFileNavigation: (grp, url) => this.blockNavigation(grp, url),
       executeWindowOpen: (grp, d, gw) => this.executeWindowOpen(grp, d, undefined, gw),
     });
   }

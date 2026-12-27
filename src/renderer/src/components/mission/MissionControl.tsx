@@ -35,6 +35,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { useXAgentStore } from '../../store/xagentStore';
 import { raceStageKey, useT } from '../../i18n';
 import { anyOverlayOpen } from '../../shortcuts';
+import { LayerScopeProvider } from '../../layers/LayerScope';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { LiveSessionCard } from './LiveSessionCard';
 import { MissionControlQuickZoom } from './MissionControlQuickZoom';
@@ -951,6 +952,7 @@ export default function MissionControl(): JSX.Element {
   };
 
   return (
+    <LayerScopeProvider scope="window">
     <div data-testid="mission-control-view" className="view-enter flex h-full flex-col overflow-hidden">
       {/* 头部：标题 + 双区比率切换 + 概览/实况切换 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
@@ -1071,41 +1073,47 @@ export default function MissionControl(): JSX.Element {
 
         {/* 右区：成果流水线（Completed Zone） */}
         <div className={`mc-pane-container flex min-h-0 min-w-0 ${ratioClasses.right} flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden`}>
-          <div className={`flex shrink-0 items-center gap-2 ${ACTIVITY_TEXT_AXIS_PL} pr-3.5 py-1`}>
-            <CircleCheck size={13} className="shrink-0 text-ok" />
-            <span className="shrink-0 whitespace-nowrap text-[12px] font-semibold text-ink-soft">{t('mcColDone')}</span>
-            <span className="shrink-0 rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
-              {visibleDoneAll.length}
-            </span>
-            {unreadCount > 0 && (
-              <span className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-accent">
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                {t('mcUnreadCount', { n: unreadCount })}
+          <div
+            data-mc-done-header
+            className={`flex shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 ${ACTIVITY_TEXT_AXIS_PL} pr-3.5 py-1`}
+          >
+            <div data-mc-done-header-meta className="flex shrink-0 items-center gap-2">
+              <CircleCheck size={13} className="shrink-0 text-ok" />
+              <span className="shrink-0 whitespace-nowrap text-[12px] font-semibold text-ink-soft">{t('mcColDone')}</span>
+              <span className="shrink-0 rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
+                {visibleDoneAll.length}
               </span>
-            )}
-            <span className="flex-1" />
-            <button
-              type="button"
-              aria-pressed={unreadOnly}
-              onClick={() => setUnreadOnly((v) => !v)}
-              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${
-                unreadOnly
-                  ? 'bg-accent/15 font-medium text-accent'
-                  : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-              }`}
-            >
-              {t('mcUnreadOnly')}
-            </button>
-            {unreadCount > 0 && (
+              {unreadCount > 0 && (
+                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-accent/15 px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-accent">
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                  {t('mcUnreadCount', { n: unreadCount })}
+                </span>
+              )}
+            </div>
+            <div data-mc-done-header-actions className="flex shrink-0 items-center gap-2">
               <button
                 type="button"
-                onClick={() => void useChatStore.getState().markSessionsRead(unreadDoneIds)}
-                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                aria-pressed={unreadOnly}
+                onClick={() => setUnreadOnly((v) => !v)}
+                className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${
+                  unreadOnly
+                    ? 'bg-accent/15 font-medium text-accent'
+                    : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+                }`}
               >
-                <ListChecks size={11} className="shrink-0" />
-                {t('mcMarkAllRead')}
+                {t('mcUnreadOnly')}
               </button>
-            )}
+              {unreadCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => void useChatStore.getState().markSessionsRead(unreadDoneIds)}
+                  className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <ListChecks size={11} className="shrink-0" />
+                  {t('mcMarkAllRead')}
+                </button>
+              )}
+            </div>
           </div>
           <div ref={rightScrollRef} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {displayedDone.length === 0 ? (
@@ -1178,6 +1186,7 @@ export default function MissionControl(): JSX.Element {
         fallbackScope="window"
       />
     </div>
+    </LayerScopeProvider>
   );
 }
 

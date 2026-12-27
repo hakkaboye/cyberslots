@@ -116,8 +116,8 @@ describe('mobile/sessionSettingController', () => {
   });
 
   it('model：8 引擎运行中均命中对应生效文案，idle 与 starting 均落「操作成功」', async () => {
-    const hot = ['claude', 'omp', 'pi', 'antigravity', 'opencode', 'dsh'];
-    const nextTurn = ['codex', 'kimi'];
+    const hot = ['claude', 'omp', 'pi', 'opencode', 'dsh'];
+    const nextTurn = ['codex', 'kimi', 'antigravity'];
 
     for (const engine of hot) {
       const onToast = vi.fn();

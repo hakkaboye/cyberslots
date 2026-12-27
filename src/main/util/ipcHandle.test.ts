@@ -25,6 +25,7 @@ import { ipcMain } from 'electron';
 
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { IPC } from '@shared/ipc';
+import { HarnessIsolationError } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { handleIpc, IpcPerformanceTracker, summarizeIpcArgs } from './ipcHandle';
 
@@ -264,5 +265,21 @@ describe('IpcPerformanceTracker', () => {
     expect(fn).toHaveBeenCalledTimes(1);
     expect(logger.warn).not.toHaveBeenCalled();
     delete process.env.CS_PERF_LOG;
+  });
+
+  it('logs sanitized detail reason when HarnessIsolationError is thrown', async () => {
+    const mockHandle = vi.mocked(ipcMain.handle);
+    mockHandle.mockClear();
+    vi.mocked(log.warn).mockClear();
+    handleIpc(IPC.settingsSet, async () => {
+      throw new HarnessIsolationError(IPC.settingsSet, 'settings field codexHiddenModels is not allowed');
+    });
+    const handler = mockHandle.mock.calls[0]?.[1];
+    expect(handler).toBeTypeOf('function');
+    await expect(handler!({} as never)).rejects.toBeInstanceOf(HarnessIsolationError);
+    expect(log.warn).toHaveBeenCalledWith('harness', 'ipc denied by isolation policy', {
+      channel: IPC.settingsSet,
+      reason: 'settings field codexHiddenModels is not allowed',
+    });
   });
 });

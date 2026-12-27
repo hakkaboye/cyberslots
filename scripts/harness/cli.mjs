@@ -1,19 +1,66 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { existsSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { parseFiniteIntegerOption, parseJsonArgument, positionalArgs, ROOT } from './common.mjs';
 import { act, callApi, createUidRegistry, findInSnapshot, layoutLint, snapshot, withCdp } from './cdp.mjs';
 import { mobileDown, mobileUp } from './mobile.mjs';
-import { downProfile, ensureSyntheticProfile, harnessRequest, profileDoctor, profilePaths, readLiveInstance, restartProfile, settleSession, upProfile } from './profile.mjs';
+import { downProfile, ensureSyntheticProfile, gcE2eProfiles, harnessRequest, profileDoctor, profilePaths, readLiveInstance, restartProfile, settleSession, upProfile } from './profile.mjs';
 import { beginRun, finishRun, recordAction, recordArtifact, recordFailureArtifact } from './recorder.mjs';
 
-function option(name, fallback) {
-  const exact = process.argv.indexOf(name);
-  if (exact >= 0) return process.argv[exact + 1] ?? fallback;
-  const prefix = process.argv.find((arg) => arg.startsWith(`${name}=`));
+function optionFrom(argv, name, fallback) {
+  const exact = argv.indexOf(name);
+  if (exact >= 0) return argv[exact + 1] ?? fallback;
+  const prefix = argv.find((arg) => arg.startsWith(`${name}=`));
   return prefix ? prefix.slice(name.length + 1) : fallback;
+}
+
+function hasOptionFrom(argv, name) {
+  return argv.includes(name) || argv.some((arg) => arg.startsWith(`${name}=`));
+}
+
+function option(name, fallback) {
+  return optionFrom(process.argv, name, fallback);
+}
+
+export function resolveScenarioRun(scenario, { root = ROOT, argv = process.argv, env = process.env } = {}) {
+  if (!scenario) throw new Error('run requires a scenario module path');
+  const scenarioPath = resolve(root, scenario);
+  if (!existsSync(scenarioPath)) throw new Error(`Scenario file not found: ${scenario}`);
+  if (/\.scenario\.ts$/i.test(scenarioPath)) {
+    const hasProfile = hasOptionFrom(argv, '--profile');
+    const explicitProfile = hasProfile ? optionFrom(argv, '--profile') : undefined;
+    if (hasProfile && (!explicitProfile || explicitProfile.startsWith('-'))) {
+      throw new Error('--profile requires a profile name');
+    }
+    const nextEnv = { ...env };
+    if (explicitProfile !== undefined) {
+      const normalized = profilePaths(explicitProfile).profile;
+      nextEnv.CS_HARNESS_E2E_PROFILE = normalized;
+      nextEnv.CS_HARNESS_E2E_ATTACH = '1';
+      nextEnv.CS_HARNESS_SCENARIO = relative(root, scenarioPath).replace(/\\/g, '/');
+      return {
+        mode: 'vitest',
+        scenarioPath,
+        scenarioArg: relative(root, scenarioPath).replace(/\\/g, '/'),
+        attachProfile: normalized,
+        env: nextEnv,
+      };
+    }
+    delete nextEnv.CS_HARNESS_E2E_ATTACH;
+    delete nextEnv.CS_HARNESS_E2E_PROFILE;
+    nextEnv.CS_HARNESS_SCENARIO = relative(root, scenarioPath).replace(/\\/g, '/');
+    return {
+      mode: 'vitest',
+      scenarioPath,
+      scenarioArg: relative(root, scenarioPath).replace(/\\/g, '/'),
+      attachProfile: undefined,
+      env: nextEnv,
+    };
+  }
+  return { mode: 'module', scenarioPath };
 }
 
 function has(flag) {
@@ -77,7 +124,7 @@ async function main() {
   const [, , command, ...args] = process.argv;
   const paths = profilePaths(option('--profile', 'default'));
   if (!command || command === 'help' || command === '--help') {
-    console.log(`CyberSlots Dev Harness\n\nprofile init|up|down|restart|doctor\napi <method> [jsonArgs]\nsnap|find|act|layout|screenshot|settle|benchmark|state|events|logs|run\nOptions: --profile <name> --fresh --live --with-remote --with-mobile --pair --out <file> --json`);
+    console.log(`CyberSlots Dev Harness\n\nprofile init|up|down|restart|doctor|gc\napi <method> [jsonArgs]\nsnap|find|act|layout|screenshot|settle|benchmark|state|events|logs|run\nOptions: --profile <name> --fresh --live --with-remote --with-mobile --pair --dry-run --out <file> --json`);
     return;
   }
   if (command === 'profile') {
@@ -139,6 +186,10 @@ async function main() {
   }
   if (command === 'doctor') {
     print(await profileDoctor(paths), true);
+    return;
+  }
+  if (command === 'gc') {
+    print(await gcE2eProfiles(paths.base, { dryRun: has('--dry-run') }), true);
     return;
   }
   if (command === 'mcp') {
@@ -247,8 +298,22 @@ async function main() {
   }
   if (command === 'run') {
     const scenario = positionalArgs(args)[0];
-    if (!scenario) throw new Error('run requires a scenario module path');
-    const module = await import(pathToFileURL(resolve(ROOT, scenario)).href);
+    const plan = resolveScenarioRun(scenario, { root: ROOT, argv: process.argv, env: process.env });
+    if (plan.mode === 'vitest') {
+      if (plan.attachProfile !== undefined) {
+        await liveInstance(profilePaths(plan.attachProfile));
+      }
+      const vitestBin = resolve(ROOT, 'node_modules/vitest/vitest.mjs');
+      const result = spawnSync(
+        process.execPath,
+        [vitestBin, 'run', '--config', 'vitest.e2e.config.ts', plan.scenarioArg],
+        { cwd: ROOT, env: plan.env, stdio: 'inherit' },
+      );
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error(`Scenario ${plan.scenarioArg} failed with exit ${result.status ?? 1}`);
+      return;
+    }
+    const module = await import(pathToFileURL(plan.scenarioPath).href);
     const scenarioFn = module.default;
     if (typeof scenarioFn !== 'function') throw new Error('Scenario must export a default async function');
     const result = await execute(paths, `scenario:${scenario}`, async (errors) => scenarioFn({
@@ -270,7 +335,10 @@ async function main() {
   throw new Error(`Unknown command: ${command}`);
 }
 
-main().catch((error) => {
-  console.error(`[harness] ${error?.message ?? error}`);
-  process.exitCode = 1;
-});
+const isMainModule = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMainModule) {
+  main().catch((error) => {
+    console.error(`[harness] ${error?.message ?? error}`);
+    process.exitCode = 1;
+  });
+}

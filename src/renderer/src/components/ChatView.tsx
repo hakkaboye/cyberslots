@@ -845,11 +845,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       {
                         icon: <GitBranch size={13} />,
                         label: t('worktreeIsolateMenu'),
-                        disabled:
-                          archived ||
-                          workspaceBusy ||
-                          isolateChecking ||
-                          (isolatePrecheck !== null && !isolatePrecheck.eligible),
+                        disabled: archived || workspaceBusy || isolateChecking,
                         title: archived
                           ? t('archivedActionDisabled')
                           : workspaceBusy

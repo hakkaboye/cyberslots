@@ -59,16 +59,41 @@ export const WORKTREE_RESIDUES_MARKER = '[WORKTREE_RESIDUES]';
 const WORKTREE_RESIDUES_MAX_LINES = 6;
 const WORKTREE_RESIDUES_LINE_MAX_CHARS = 180;
 
+/** 无判拒的 `shadow-unavailable` 属瞬态：影子 diff 阶段失败 / 基线尚未落账等，
+ *  下一次重扫或基线落账后即可恢复；带 `shadowRefusal` 的（too-large / drive-root 等）
+ *  是稳定判拒，自动重试只会空转。 */
+function isTransientShadowUnavailable(pre: WorktreeIsolatePrecheck): boolean {
+  return pre.reason === 'shadow-unavailable' && !pre.shadowRefusal;
+}
+
 /** 是否因可恢复的文件改动/清洁度/探测瞬态被阻断（session-changed 无法靠提交解除，不空转监听）。 */
 export function isWorktreeIsolateCleanlinessBlocked(pre: WorktreeIsolatePrecheck | null): boolean {
   if (!pre || pre.eligible) return false;
   if (pre.reason === 'has-changes' || pre.reason === 'git-probe-failed') return true;
+  if (isTransientShadowUnavailable(pre)) return true;
   return pre.reason === 'multi-root-unverifiable' && pre.multiRootBlockKind !== 'session-changed';
 }
 
 /** 仅稳定终态（含合格态）可进模块级短缓存；busy 与可恢复清洁度阻断不入长缓存。 */
 export function shouldCacheWorktreeIsolatePrecheck(pre: WorktreeIsolatePrecheck | null): boolean {
   return pre !== null && pre.reason !== 'busy' && !isWorktreeIsolateCleanlinessBlocked(pre);
+}
+
+/** 预检结果是否属于「等一会儿再查就会变」的瞬态（IPC 失败 / busy / git 探针失败 /
+ *  无判拒的 shadow-unavailable）。
+ *
+ *  `busy` 覆盖回合收尾扫尾、既有改动扫描未完成等主进程内部瞬态；`git-probe-failed`
+ *  常见于冷机/Windows 文件占用导致的探针命令失败。二者都不该作为长期阻断；
+ *  `shadow-unavailable` 需区分：无 `shadowRefusal`（影子 diff 阶段失败 / 基线尚未落账）
+ *  会随重扫恢复；带判拒（too-large / drive-root 等）属稳定终态；
+ *  `has-changes` / `multi-root-unverifiable` / `not-git` / `archived` 需要用户动作或
+ *  环境变化，自动重试只会空转。 */
+export function shouldRetryWorktreeIsolatePrecheck(pre: WorktreeIsolatePrecheck | null): boolean {
+  if (pre === null) return true;
+  if (pre.eligible) return false;
+  return (
+    pre.reason === 'busy' || pre.reason === 'git-probe-failed' || isTransientShadowUnavailable(pre)
+  );
 }
 
 /** 是否挂前台/终端/重开审批监听：双向覆盖合格态、可恢复阻断态与瞬态失败待重试态。 */

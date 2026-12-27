@@ -24,7 +24,7 @@
  * \`data.source === 'cs-preview'\` 双闸校验，其余一律丢弃。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -54,11 +54,15 @@ import {
 } from '@shared/zoomPan';
 
 import { useT } from '../i18n';
+import { useLayerTransition } from '../layers/useLayerTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { IconButton } from './IconButton';
 import OverlaySurface from './OverlaySurface';
 import { DialogFooter, DialogHeader } from './DialogFrame';
 
 export interface HtmlPreviewZoomProps {
+  /** 逻辑开关态（缺省 true 兼容条件挂载旧调用点）。 */
+  open?: boolean;
   /** 打开瞬间的快照 URL（后续 revision 不再跟随）。 */
   url: string;
   title: string;
@@ -97,17 +101,26 @@ function clampContentH(value: number): number {
  * 「长文档显示开头」= 内容整体下移 = y = +溢出/2；y = 0 是垂直居中（旧 bug）。
  */
 export default function HtmlPreviewZoom({
+  open = true,
   url,
   title,
   interactiveDoc,
   onClose,
   onOpenExternal,
   onSave,
-}: HtmlPreviewZoomProps): JSX.Element {
+}: HtmlPreviewZoomProps): JSX.Element | null {
   const t = useT();
+  const { mounted, stage: transitionStage } = useLayerTransition(open, MOTION_MODAL);
 
-  // 快照捕获：mount 之后父层换 revision 也不改这里（只认打开瞬间那一刻）。
-  const [snapshot] = useState(() => url);
+  // 快照捕获：打开期间父层换 revision 也不改这里；仅在 false→true 重开时刷新快照。
+  const prevOpenRef = useRef(open);
+  const [snapshot, setSnapshot] = useState(() => url);
+  useLayoutEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setSnapshot(url);
+    }
+    prevOpenRef.current = open;
+  }, [open, url]);
   const [mode, setMode] = useState<'gesture' | 'interact'>(interactiveDoc ? 'interact' : 'gesture');
   const [stage, setStage] = useState<ZoomSize>({ width: 0, height: 0 });
   const [contentH, setContentH] = useState(DEFAULT_CONTENT_H);
@@ -392,10 +405,13 @@ export default function HtmlPreviewZoom({
   /** 交互模式不缩放（帧内原生滚动），百分比恒 100%。 */
   const percent = gestureEnabled ? Math.round(transform.scale * 100) : 100;
 
+  if (!mounted) return null;
+  const leaving = transitionStage === 'leaving';
+
   const overlay = (
       <div
         data-surface-role="dialog"
-        className="md-html-preview-zoom-dialog modal-scale-in flex h-[86%] w-[calc(100%-24px)] flex-col overflow-hidden rounded-[18px] border border-line bg-bg shadow-2xl"
+        className={`md-html-preview-zoom-dialog ${leaving ? 'modal-scale-out' : 'modal-scale-in'} flex h-[86%] w-[calc(100%-24px)] flex-col overflow-hidden rounded-[18px] border border-line bg-bg shadow-2xl`}
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -535,10 +551,14 @@ export default function HtmlPreviewZoom({
     <OverlaySurface
       mode="column"
       z="z-50"
+      source="html.previewZoom"
+      active={open}
+      mounted={mounted}
+      leaving={leaving}
       fallbackScope="window"
       onEscape={onClose}
       onClick={onClose}
-      className="md-html-preview-zoom flex items-center justify-center bg-transparent overlay-fade-in"
+      className={`md-html-preview-zoom flex items-center justify-center ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
     >
       {overlay}
     </OverlaySurface>

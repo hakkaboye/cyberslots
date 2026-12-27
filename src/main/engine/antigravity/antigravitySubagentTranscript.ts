@@ -335,6 +335,7 @@ export interface AntigravitySubagentTranscriptTailerHost {
   pollMs(): number;
   isDisposed(): boolean;
   onProgress(callId: string, progress: AntigravitySubagentTailSnapshot): void;
+  onPollTick?: () => void;
 }
 
 /**
@@ -633,6 +634,7 @@ export class AntigravitySubagentTranscriptTailer {
         if (!child.settled) this.pollChild(call, child);
       }
     }
+    if (!this.getHost().isDisposed()) this.getHost().onPollTick?.();
   }
 
   private hasActiveChildren(): boolean {

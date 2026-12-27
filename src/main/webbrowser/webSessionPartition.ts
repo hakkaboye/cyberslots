@@ -16,11 +16,13 @@ import { cutDetachedText, detachDisplayText } from '@shared/text';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { redactAndCutDetached, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
+import { harnessEnabled, harnessOffline, isHarnessWebUrlAllowed } from '../devHarness/isolationPolicy';
 import { dropPreviousDocumentNetBodies } from './netCapture';
 import { classifyWebUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import type { PopupDisplay } from './popupPlacement';
 import { currentDocumentErrorTexts, eventNavigationId } from '../util/documentEvidence';
+import { FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation } from './fileNavGuard';
 import { noteRecordSignal } from './recordEvidence';
 import { schemeOfExternalUrl } from './protocolName';
 import { noteUrl as poolNoteUrl } from './urlPool';
@@ -339,6 +341,13 @@ export function executeWindowOpen(params: {
       navCurrent(d.target);
       return { action: 'deny' };
     case 'open-external': {
+      if (harnessEnabled() && harnessOffline()) {
+        log.warn('harness', 'window.open external denied by isolation policy', {
+          sessionId: g.sessionId,
+          url: redactUrlForTool(d.url),
+        });
+        return { action: 'deny' };
+      }
       const scheme = schemeOfExternalUrl(d.url);
       if (scheme && g.permDecisions.get(`ext:${scheme}`) === 'deny') {
         log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
@@ -380,6 +389,59 @@ export function dispatchWindowOpen(params: {
   return params.executeWindowOpen(params.g, decision, params.tab, params.guestWin);
 }
 
+/**
+ * 导航总闸门（loadTabUrl / will-navigate / will-redirect / window.open 唯一副作用出口）。
+ * 先过本地文件类型闸门，再过 Dev Harness URL 隔离白名单；返回 true 表示须拒绝导航。
+ */
+export function blockWebNavigation(
+  g: WebGroup,
+  url: string,
+  pushState: (g: WebGroup) => void,
+  tab?: WebTab,
+): boolean {
+  const blockedFile = isBlockedFileNavigation(url);
+  if (!blockedFile && isHarnessWebUrlAllowed(url)) return false;
+  if (blockedFile) {
+    log.info('web.nav', 'file navigation blocked', {
+      sessionId: g.sessionId,
+      tabId: tab?.id,
+      ext: fileNavExt(url),
+    });
+  } else {
+    log.warn('harness', 'web navigation blocked by isolation policy', {
+      sessionId: g.sessionId,
+      tabId: tab?.id,
+      target: redactUrlForTool(url),
+    });
+  }
+  if (tab) {
+    tab.status = 'error';
+    tab.errorCode = FILE_NAV_BLOCKED_ERROR_CODE;
+    tab.errorText = blockedFile ? fileNavBlockedReason() : 'Blocked by Harness isolation policy';
+    tab.certError = undefined;
+    pushState(g);
+  }
+  return true;
+}
+
+/** 仅在 Dev Harness 模式下挂接子框架导航隔离守卫（避免越界 iframe / redirect 逃逸）。 */
+export function attachHarnessFrameGuard(
+  wc: Electron.WebContents,
+  sessionId: string,
+  tabId?: string,
+): void {
+  if (!harnessEnabled()) return;
+  wc.on('will-frame-navigate', (details) => {
+    if (isHarnessWebUrlAllowed(details.url)) return;
+    log.warn('harness', 'web frame navigation blocked by isolation policy', {
+      sessionId,
+      tabId,
+      target: redactUrlForTool(details.url),
+    });
+    details.preventDefault();
+  });
+}
+
 export function trackGuestPopup(params: {
   g: WebGroup;
   win: BrowserWindow;
@@ -418,6 +480,10 @@ export function trackGuestPopup(params: {
   gwc.on('will-navigate', (details) => {
     if (params.blockFileNavigation(g, details.url)) details.preventDefault();
   });
+  gwc.on('will-redirect', (details) => {
+    if (params.blockFileNavigation(g, details.url)) details.preventDefault();
+  });
+  attachHarnessFrameGuard(gwc, g.sessionId);
   gwc.on('did-create-window', (child) => trackGuestPopup({ ...params, win: child }));
   win.on('closed', () => {
     g.popupGuests.delete(win);

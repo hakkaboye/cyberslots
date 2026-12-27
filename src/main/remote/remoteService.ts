@@ -95,7 +95,8 @@ import { MAIN_BUILD_INFO } from '../buildInfo';
 import { getDesktopAppVersion } from '../appVersion';
 
 export { projectRemoteBackgroundTasks };
-import { harnessRemoteAllowed } from '../devHarness/isolationPolicy';
+import { HarnessIsolationError, harnessRemoteAllowed } from '../devHarness/isolationPolicy';
+import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
@@ -938,6 +939,12 @@ export class RemoteService {
         });
         this.respondError(connId, id, -32603, 'perf_budget_exceeded', { detail: err.detail });
         throw err;
+      }
+      if (err instanceof HarnessIsolationError) {
+        const reason = cutText(err.detail || err.message, 200);
+        log.warn(SCOPE, 'rpc denied by harness isolation policy', { method, reason, ms: Date.now() - started, conn: connId });
+        this.respondError(connId, id, -32001, 'harness_denied', { reason });
+        return;
       }
       if (err instanceof RemoteError) {
         this.respondError(connId, id, err.code, err.message, err.data);

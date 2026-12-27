@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { GitBranch } from 'lucide-react';
 
 import type { SessionLinkCandidate, SessionLinkMode } from '@shared/sessionLink';
 import {
+  partitionAndPromoteSessionLinkGroups,
   prepareSessionLinkTreeMetas,
-  promoteCurrentWorkspaceGroups,
   resolveCandidateFallbackFields,
 } from '@shared/sessionLinkTree';
 import { groupSessionsByPosition } from '@shared/sessionTree';
@@ -16,6 +17,7 @@ import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import {
   buildCronTreeGroups,
+  buildCronTreeRows,
   CronSessionEngineBadge,
   CronSessionGroupHeader,
   CronSessionRowFrame,
@@ -41,6 +43,7 @@ export interface PreparedSessionLinkTreeGroup {
   sessions: SessionMeta[];
   visibleRows: PreparedSessionLinkTreeRow[];
   isCurrentWorkspace: boolean;
+  isSameFamily: boolean;
 }
 
 export interface SessionLinkCandidateTreeState {
@@ -120,7 +123,12 @@ export function useSessionLinkCandidateTree(
       setCollapsedBranches(new Set());
       setCollapsedGroups(new Set());
     }
-  }, [open, hostSessionId]);
+  }, [open]);
+
+  useEffect(() => {
+    setCollapsedBranches(new Set());
+    setCollapsedGroups(new Set());
+  }, [hostSessionId]);
 
   const toggleBranch = useCallback((id: string, e: React.MouseEvent): void => {
     e.stopPropagation();
@@ -146,33 +154,28 @@ export function useSessionLinkCandidateTree(
       return { groups: [] as PreparedSessionLinkTreeGroup[], flatCandidates: [] as SessionLinkCandidate[] };
     }
     const validWorkspaceIds = new Set(workspaces.map((w) => w.id));
-    const { sortedSessions, universe, candidateById } = prepareSessionLinkTreeMetas<SessionMeta>({
-      candidates: items,
-      storeSessions: sessions,
-      toFallbackMeta: (candidate) => ({
-        id: candidate.sessionId,
-        engine: candidate.engine,
-        title: candidate.title,
-        ...resolveCandidateFallbackFields(candidate, validWorkspaceIds),
-        modelId: '',
-        permissionMode: 'default',
-        planMode: false,
-        status: candidate.running ? 'running' : 'idle',
-        createdAt: candidate.updatedAt || 0,
-        updatedAt: candidate.updatedAt || 0,
-        pinned: false,
-        ...(candidate.archived ? { archived: true } : {}),
-      }),
-    });
+    const { sortedSessions, universe, candidateById, sameFamilyIds } =
+      prepareSessionLinkTreeMetas<SessionMeta>({
+        hostSessionId,
+        candidates: items,
+        storeSessions: sessions,
+        toFallbackMeta: (candidate) => ({
+          id: candidate.sessionId,
+          engine: candidate.engine,
+          title: candidate.title,
+          ...resolveCandidateFallbackFields(candidate, validWorkspaceIds),
+          modelId: '',
+          permissionMode: 'default',
+          planMode: false,
+          status: candidate.running ? 'running' : 'idle',
+          createdAt: candidate.updatedAt || 0,
+          updatedAt: candidate.updatedAt || 0,
+          pinned: false,
+          ...(candidate.archived ? { archived: true } : {}),
+        }),
+      });
 
     const chatLabel = t('cronPickerChats');
-    const rawGroups = buildCronTreeGroups(
-      sortedSessions,
-      universe,
-      workspaces,
-      chatLabel,
-      collapsedBranches,
-    );
     const hostMeta = hostSessionId ? sessions.find((s) => s.id === hostSessionId) : undefined;
     const hostGroupKey = hostMeta
       ? groupSessionsByPosition([hostMeta], workspaces, {
@@ -182,10 +185,25 @@ export function useSessionLinkCandidateTree(
         })[0]?.key
       : undefined;
 
-    const promoted = promoteCurrentWorkspaceGroups(rawGroups, candidateById, {
-      hostGroupKey,
-      sameWorkspaceLabel: t('sessionLinkSameWorkspace'),
-      otherWorkspaceLabel: t('sessionLinkOtherWorkspace'),
+    const promoted = partitionAndPromoteSessionLinkGroups({
+      sortedSessions,
+      sameFamilyIds,
+      candidateById,
+      buildPositionGroups: (rest) =>
+        buildCronTreeGroups(rest, universe, workspaces, chatLabel, collapsedBranches),
+      buildSameFamilyGroup: (familySessions, label, key) => ({
+        key,
+        kind: 'project' as const,
+        label,
+        sessions: familySessions,
+        visibleRows: buildCronTreeRows(familySessions, universe, collapsedBranches),
+      }),
+      options: {
+        hostGroupKey,
+        sameFamilyLabel: t('sessionLinkSameFamily'),
+        sameWorkspaceLabel: t('sessionLinkSameWorkspace'),
+        otherWorkspaceLabel: t('sessionLinkOtherWorkspace'),
+      },
     });
 
     const flat: SessionLinkCandidate[] = [];
@@ -215,6 +233,7 @@ export function useSessionLinkCandidateTree(
         sessions: g.sessions,
         visibleRows: rows,
         isCurrentWorkspace: g.isCurrentWorkspace,
+        isSameFamily: g.isSameFamily,
       };
     });
 
@@ -290,13 +309,14 @@ export function SessionLinkCandidateList({
             const gKey = g.key || '__chat__';
             const groupCollapsed = collapsedGroups.has(gKey);
             return (
-              <div key={gKey} data-sl-group-kind={g.kind} className="space-y-0.5">
+              <div key={gKey} data-sl-group-kind={g.isSameFamily ? 'family' : g.kind} className="space-y-0.5">
                 <CronSessionGroupHeader
                   kind={g.kind}
                   label={g.label}
                   count={g.sessions.length}
                   collapsed={groupCollapsed}
                   onToggle={() => toggleGroup(gKey)}
+                  icon={g.isSameFamily ? <GitBranch size={11} className="text-accent" /> : undefined}
                   badge={
                     g.isCurrentWorkspace ? (
                       <span className="shrink-0 rounded-full bg-accent-soft px-1.5 py-0.5 text-[9.5px] font-medium text-accent">
@@ -357,8 +377,8 @@ export function SessionLinkCandidateList({
                                   {t('sessionLinkArchivedBadge')}
                                 </span>
                               ) : null}
-                              {!candidate.sameWorkspace && !compact ? (
-                                <span className="shrink-0 rounded bg-info/10 px-1 py-0.5 text-[9px] text-info">
+                              {candidate.sameWorkspace === false && (!compact || g.isSameFamily) ? (
+                                <span className="shrink-0 whitespace-nowrap rounded bg-info/10 px-1 py-0.5 text-[9px] text-info">
                                   {t('sessionLinkCrossWorkspaceBadge')}
                                 </span>
                               ) : null}

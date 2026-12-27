@@ -4,7 +4,7 @@ import { closeSync, openSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { appendFile, lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
 import { assert, errorSignature, readJson, ROOT, sha1, sleep, writeJsonAtomic } from './common.mjs';
@@ -585,14 +585,71 @@ export async function restartProfile(paths, options = {}) {
   return upProfile(paths, options);
 }
 
+const E2E_PROFILE_RE = /^e2e-\d+$/;
+
+export async function cleanupE2eProfile(paths, { dryRun = false } = {}) {
+  if (!E2E_PROFILE_RE.test(paths.profile)) {
+    throw new Error(`Refusing to auto-clean non-ephemeral profile: ${paths.profile}`);
+  }
+  const rel = relative(resolve(paths.base), resolve(paths.profileDir));
+  if (!rel || rel.startsWith('..') || isAbsolute(rel) || pathsOverlap(paths.profileDir, ROOT)) {
+    throw new Error(`Refusing to clean unsafe profile directory: ${paths.profileDir}`);
+  }
+  const live = await readLiveInstance(paths).catch(() => undefined);
+  if (live?.pid) return { profile: paths.profile, status: 'skipped-live', removed: false };
+  const lockData = await readJson(paths.lockFile, undefined);
+  if (lockData?.launcherPid && processAlive(lockData.launcherPid)) {
+    return { profile: paths.profile, status: 'skipped-locked', removed: false };
+  }
+  if (lockData?.electronPid && processAlive(lockData.electronPid)) {
+    return { profile: paths.profile, status: 'skipped-locked', removed: false };
+  }
+  if (dryRun) return { profile: paths.profile, status: 'would-remove', removed: false, profileDir: paths.profileDir };
+  await rm(paths.profileDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+  await rm(paths.lockFile, { force: true }).catch(() => undefined);
+  await rm(paths.currentRunFile, { force: true }).catch(() => undefined);
+  return { profile: paths.profile, status: 'removed', removed: true, profileDir: paths.profileDir };
+}
+
+export async function gcE2eProfiles(baseDir, { dryRun = false } = {}) {
+  const entries = await readdir(baseDir, { withFileTypes: true }).catch((error) => {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  });
+  const results = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !E2E_PROFILE_RE.test(entry.name)) continue;
+    const targetPaths = {
+      ...profilePaths(entry.name),
+      base: resolve(baseDir),
+      profileDir: join(resolve(baseDir), entry.name),
+      instanceFile: join(resolve(baseDir), entry.name, 'instance.json'),
+      supervisorFile: join(resolve(baseDir), entry.name, 'supervisor.json'),
+      lockFile: join(resolve(baseDir), 'locks', `${entry.name}.lock.json`),
+    };
+    results.push(await cleanupE2eProfile(targetPaths, { dryRun }));
+  }
+  return {
+    baseDir: resolve(baseDir),
+    dryRun,
+    checked: results.length,
+    removed: results.filter((item) => item.removed).length,
+    wouldRemove: results.filter((item) => item.status === 'would-remove').length,
+    skipped: results.filter((item) => item.status.startsWith('skipped-')).length,
+    results,
+  };
+}
+
 export async function profileDoctor(paths) {
   const instance = await readLiveInstance(paths).catch((error) => ({ error: error.message }));
   const safeInstance = instance
     ? Object.fromEntries(Object.entries(instance).filter(([key]) => key !== 'token'))
     : null;
+  const devHomeSource = process.env.CS_DEV_HOME?.trim() ? 'CS_DEV_HOME' : 'homedir';
   return {
     profile: paths.profile,
     profileDir: paths.profileDir,
+    devHomeSource,
     userdata: paths.userdata,
     sandboxDir: paths.sandboxDir,
     running: Boolean(instance?.pid),

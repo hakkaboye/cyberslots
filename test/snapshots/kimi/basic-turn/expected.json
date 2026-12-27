@@ -32,7 +32,7 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=284>",
+      "text": "<text:length=68>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -50,11 +50,11 @@
         "apiCalls": 1,
         "cachedInputTokens": 1536,
         "contextMax": 1048576,
-        "contextUsed": 23050,
-        "inputTokens": 22981,
-        "outputTokens": 69,
-        "totalTokens": 23050,
-        "untimedOutputTokens": 69
+        "contextUsed": 23825,
+        "inputTokens": 23804,
+        "outputTokens": 21,
+        "totalTokens": 23825,
+        "untimedOutputTokens": 21
       }
     },
     {
@@ -80,7 +80,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=284>",
+      "text": "<text:length=68>",
       "turnId": 1
     },
     {
@@ -111,14 +111,13 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 3,
         "goal": 1,
-        "item.delta": 66,
+        "item.delta": 18,
         "item.ended": 3,
         "item.started": 2,
         "item.updated": 1,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,
@@ -136,13 +135,12 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 3,
         "item.started": 2,
         "item.updated": 1,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,

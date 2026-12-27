@@ -56,8 +56,8 @@
 
 ### 成功率 / grounding（工具面 13 个）
 - 新增 read 级：`wait` / `wait_for_window`（见上）。
-- **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScale`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按「最近截图坐标」自动换算回真实桌面像素，`space:"screen"` 表示模型给的就是桌面物理坐标（原 `vision.measure` 的屏幕坐标联动已随视觉子系统移除）。
-- `screenshot` 工具返回图片 + 尺寸说明文本：「主屏 WxH → 已缩放为 w×h；后续坐标默认按本图坐标自动换算，桌面物理坐标请传 space:"screen"」。
+- **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScaleBySession`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按 `screen` 桌面坐标透传（`tree` 元素坐标直接可用），显式 `space:"shot"` 才把最近截图图像素坐标自动换算回桌面坐标并做越界校验（原 `vision.measure` 的屏幕坐标联动已随视觉子系统移除）。
+- `screenshot` 主屏回执由 `policy.formatPrimaryScreenshotNote` 统一生成：按 1:1 / 缩放（含 HiDPI）分档中性陈述图尺寸、图坐标有效范围与桌面坐标，保留 `space:"shot"` 自动换算提示（2026-12-25 收口，见文末小节）。
 - `vision.measure` 的 `origin:"screen"` 屏幕坐标输出同步提示「computer click 请传 space:"screen"」，与 computer 侧 space 契约对齐。
 - **写动作工具描述补「首帧只记基线」说明（2026-12-04 追加，文档表述纠正，非行为变更）**：macOS 实测里模型调 `click({id:4})` 后返回 `confirm id=4`，随后追问「工具说明提到 `[verify]` 像素差异，这次怎么没有」。代码行为一直是“首次写动作只存基准帧、第二次起才追加 `[verify] 屏幕像素变化 N%`”（`ComputerService` 的 `lastVerifySample` 语义），歧义出在 `tool schema` 描述只写了「Appends [verify] pixel-diff」却没交代首帧例外。改法（`src/main/computer/policy.ts`，仅描述文本）：`click` / `double_click` / `right_click` / `type` 四条统一改为 “Appends [verify] pixel-diff from 2nd write (1st records baseline).”，`screenshot` 里的相关引用同源；不改任何采样/比对逻辑。验证：`npx vitest run src/main/computer/policy.test.ts src/main/computer/ComputerService.test.ts` 全绿（含 schema 文本断言）；`npm run typecheck` 四段 exit 0。**待用户实测**：让模型连续做两次写动作，第一次回执只有 `confirm …`（无 `[verify]`）、第二次起才带像素百分比 —— 不应再追问说明不一致。
 
@@ -391,3 +391,10 @@
 - 定向 `npx vitest run src/main/computer/ src/main/engine/builtinMcpBudget.test.ts test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **9 文件 / 183 例通过 + 1 跳过**（跳过项为 darwin-only `osascript` 冒烟）；新增锚点：`DesktopSidecar.test.ts` 的 Windows 后台关键路径结构守卫、Linux AT-SPI `toggle` 行为、macOS `vm` 沙箱行为（12 组后台动作全走 `CGEventPostToPid` / AX / `open -g`，零全局 `CGEventPost`、零剪贴板、零 `AXValue` 覆写），`ComputerService.test.ts` 的三平台后台路由 / Linux 审批前硬拒 / `launch bg` / 跨窗口 verify / 审批预览窗口复用。
 - `npm run typecheck:node` / `typecheck:tests` / `typecheck:web`（含全链静态门禁）exit 0；`arch-budget-guard` OK；涉改 6 个 TS 文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
 - **待用户实测**：Windows 被遮挡且不在屏幕左上角的窗口 `tree` + `click(id)` 不再假成功、后台滚轮落在元素上、`launch` 不抢焦点；macOS 授予辅助功能 + 屏幕录制后后台点击 / 输入 / 滚轮 / 快捷键全程不移动系统鼠标；Linux X11 后台不支持的动作在审批前即报错。
+
+## 2026-12-25 主屏截图回执中性化与坐标口径收口（代码提交 `3451dd2e5`）
+
+**背景与判据**：用户反馈 computer use 主屏 `screenshot` 反复输出「主屏 1920x1080 → 已缩放为 1568x882 …」长文案并疑似告警。核查确认 1568px 上下文预算与 `space:"shot"` 坐标换算正常，问题在：① 回执无条件拼「→ 已缩放为」，未缩放（长边 ≤1568）与 Win/macOS HiDPI（逻辑桌面尺寸 vs 物理缩略图）下表述失真甚至看似放大；② 原句称「tree 元素坐标是桌面物理像素」与三端口径不符（仅 Linux X11 为物理像素）；③ OMP 适配层把 MCP 结果正文首行误当工具卡标题，导致活动流反复刷长文并截出省略号。判据：**文案/标题口径收口 + OMP 19.8.7+ 宿主工具命名适配补齐**。
+
+- **主屏回执单一实现**：`src/main/computer/policy.ts` 新增 `formatPrimaryScreenshotNote(scale)`，`ComputerService.ts` 主屏 `screenshot` 分支改调它；按 `shotW === screenW && shotH === screenH` 分 1:1 / 非 1:1 两档，图坐标范围（`0–shotW-1, 0–shotH-1`）紧邻图尺寸，非 1:1 档同时给图尺寸、图坐标、`space:"shot"` 自动换算与桌面坐标，1:1 档明示直传或 `space:"shot"` 均可；零/负尺寸回落「已捕获主屏截图」；移除「→ 已缩放为」与「桌面物理像素」，中英文均严控 `BUDGET.confirmMaxChars`（200）内。`tree` 工具描述中的 `(desktop px)` 统一改为 `(desktop coords)`。
+- **验证与待实测（按契约 417 未跑全量）**：`src/main/computer/ComputerService.test.ts` 新增 4 组主屏回执单测（100% 缩小中英文、1:1 未缩放、HiDPI 1.25x、600KB 降档 1024px），`policy.test.ts` 断言 `tree` 口径；定向 `ComputerService.test.ts` / `policy.test.ts` 等 15 文件 **651 例**、完整 `npm run typecheck` 与 `oxlint` 通过。**待用户实测**：OMP 会话活动流收起态不再刷 `[screenshot] …` 长文，工具卡展开见新回执且按 `space:"shot"` 点击命中准确；1:1 屏与 HiDPI 屏回执不再出现「已缩放为」或「物理像素」措辞。

@@ -678,7 +678,8 @@
         "test/e2e/scenarios/driver.scenario.ts",
         "test/e2e/scenarios/prompts.scenario.ts",
         "test/e2e/scenarios/promptForms.scenario.ts",
-        "test/e2e/scenarios/mobilePrompts.scenario.ts"
+        "test/e2e/scenarios/mobilePrompts.scenario.ts",
+        "test/e2e/scenarios/multirootWorktree.scenario.ts"
       ]
     },
     {

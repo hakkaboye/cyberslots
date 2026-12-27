@@ -1,11 +1,12 @@
 /**
  * 共享依赖软链（隔离检出开箱可验证）：
  * worktree 检出创建/重建后，把检出内各 package 根的 node_modules 软链到源检出
- * 对应目录 —— 闸口 = 两侧 package-lock.json 依赖语义一致（快路径逐字节相等，
- * 差异时忽略根包自身 version / license / funding 元字段；任一侧缺 lockfile
- * 则退比 package.json 依赖相关字段；解析失败 fail-closed 判漂移）；不一致
- * （检出基于旧提交或分支改过依赖）、目标已存在、源仓无依赖一律跳过不阻断。
- * 会话借此免 npm install 直接跑 typecheck / vitest。
+ * 对应目录 —— 闸口 = 源仓 package-lock.json 依赖语义满足检出所需（快路径逐字节
+ * 相等；差异时忽略根包自身 version / license / funding 元字段，且允许源仓仅做
+ * 增量加包 `source ⊇ checkout`——检出所需全部条目版本/完整性严格一致、无源仓
+ * 嵌套 node_modules 遮蔽；任一侧缺 lockfile 则退比 package.json 依赖字段；解析
+ * 失败 fail-closed 判漂移）；不一致（检出新增/改版依赖或源仓删改既有依赖）、
+ * 目标已存在、源仓无依赖一律跳过不阻断。会话借此免 npm install 直接跑 typecheck / vitest。
  * 红线：只读消费源仓依赖 —— 严禁经此软链执行 npm install / ci / prune（junction
  * 透明可写，会穿透写源仓依赖造成静默漂移）；任务需改依赖时必须先摘链真实安装。
  * 删除安全由 stripLinks 防线保证（只摘链不碰目标）。
@@ -106,13 +107,20 @@ export function isUnderSharedDepLinks(rel: string, links: readonly string[]): bo
 /** package-lock.json 根包自身（`packages[""]`）纯描述性元字段：变动不影响 node_modules 依赖树。 */
 const LOCK_ROOT_IGNORED_KEYS = new Set(['version', 'license', 'funding']);
 
-/** 缺 lockfile 退比 package.json 时的依赖影响字段集合（其余如 version / scripts / description 不影响 node_modules）。 */
-const PKG_DEP_KEYS = [
+/** 允许「源仓 ⊇ 检出」单向增包的依赖声明表（源仓纯新增依赖不破坏检出所需集合）。 */
+const ADDITIVE_DEP_MAP_KEYS = new Set([
   'dependencies',
   'devDependencies',
   'optionalDependencies',
   'peerDependencies',
   'peerDependenciesMeta',
+]);
+
+/** 依赖条目中允许从 dev 提升为非 dev 的记账标志（源仓删去 dev/devOptional 只表示已提升为生产依赖，磁盘内容不变）。 */
+const PROMOTABLE_DEV_FLAGS = new Set(['dev', 'devOptional']);
+
+/** 缺 lockfile 退比 package.json 时须严格一致的解析/环境字段（变动会影响传递依赖解析或平台匹配）。 */
+const PKG_EXACT_KEYS = [
   'bundleDependencies',
   'bundledDependencies',
   'overrides',
@@ -161,51 +169,161 @@ function deepEqualJson(a: unknown, b: unknown): boolean {
   return true;
 }
 
-/** 剥离 package-lock.json 根包自身元字段（顶层 version 与 packages[""] 的 version/license/funding），保留全部依赖树与 workspace 条目。 */
-function normalizeLockfile(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(raw)) {
-    if (k === 'version') continue;
-    if (k === 'packages' && isPlainObject(v) && isPlainObject(v[''])) {
-      const rootEntry: Record<string, unknown> = {};
-      for (const [rk, rv] of Object.entries(v[''])) {
-        if (!LOCK_ROOT_IGNORED_KEYS.has(rk)) rootEntry[rk] = rv;
+/** 校验源仓依赖声明表是否为检出的超集（检出声明的每一项在源仓均存在且完全一致）。 */
+function depMapSatisfied(cVal: unknown, sVal: unknown): boolean {
+  if (cVal === undefined) return sVal === undefined || isPlainObject(sVal);
+  if (!isPlainObject(cVal) || !isPlainObject(sVal)) return false;
+  for (const [dep, spec] of Object.entries(cVal)) {
+    if (!Object.hasOwn(sVal, dep) || !deepEqualJson(spec, sVal[dep])) return false;
+  }
+  return true;
+}
+
+/** 校验 `packages[""]` 根包条目：忽略纯描述性元字段、允许依赖声明表源仓增量超集、其余字段严格一致。 */
+function rootEntrySatisfied(cRoot: Record<string, unknown>, sRoot: Record<string, unknown>): boolean {
+  for (const k of Object.keys(cRoot)) {
+    if (LOCK_ROOT_IGNORED_KEYS.has(k)) continue;
+    if (ADDITIVE_DEP_MAP_KEYS.has(k)) {
+      if (!depMapSatisfied(cRoot[k], sRoot[k])) return false;
+      continue;
+    }
+    if (!Object.hasOwn(sRoot, k) || !deepEqualJson(cRoot[k], sRoot[k])) return false;
+  }
+  for (const k of Object.keys(sRoot)) {
+    if (LOCK_ROOT_IGNORED_KEYS.has(k)) continue;
+    if (ADDITIVE_DEP_MAP_KEYS.has(k)) {
+      if (!Object.hasOwn(cRoot, k) && !depMapSatisfied(undefined, sRoot[k])) return false;
+      continue;
+    }
+    if (!Object.hasOwn(cRoot, k)) return false;
+  }
+  return true;
+}
+
+/** 校验单个非根 package 条目：版本/完整性/依赖全部严格一致，仅允许 dev/devOptional 向生产依赖单向提升。 */
+function pkgEntrySatisfied(cEntry: unknown, sEntry: unknown): boolean {
+  if (!isPlainObject(cEntry) || !isPlainObject(sEntry)) return deepEqualJson(cEntry, sEntry);
+  for (const k of Object.keys(cEntry)) {
+    if (PROMOTABLE_DEV_FLAGS.has(k) && cEntry[k] === true && (!Object.hasOwn(sEntry, k) || sEntry[k] === false)) {
+      continue;
+    }
+    if (!Object.hasOwn(sEntry, k) || !deepEqualJson(cEntry[k], sEntry[k])) return false;
+  }
+  for (const k of Object.keys(sEntry)) {
+    if (!Object.hasOwn(cEntry, k)) return false;
+  }
+  return true;
+}
+
+/** 防遮蔽守卫：源仓新增的额外条目必须位于 `node_modules/` 下，且不得在检出已使用的任意包下注入新的嵌套 `node_modules`。 */
+function shadowsCheckoutPackage(extraKey: string, cPkgs: Record<string, unknown>): boolean {
+  if (!extraKey.startsWith('node_modules/')) return true;
+  const marker = '/node_modules/';
+  let idx = extraKey.indexOf(marker);
+  while (idx !== -1) {
+    const ancestor = extraKey.slice(0, idx);
+    if (Object.hasOwn(cPkgs, ancestor)) return true;
+    idx = extraKey.indexOf(marker, idx + marker.length);
+  }
+  return false;
+}
+
+function packagesSatisfied(cPkgs: Record<string, unknown>, sPkgs: Record<string, unknown>): boolean {
+  if (Object.hasOwn(cPkgs, '') !== Object.hasOwn(sPkgs, '')) return false;
+  if (Object.hasOwn(cPkgs, '')) {
+    const cRoot = cPkgs[''];
+    const sRoot = sPkgs[''];
+    if (!isPlainObject(cRoot) || !isPlainObject(sRoot) || !rootEntrySatisfied(cRoot, sRoot)) return false;
+  }
+  for (const [k, cEntry] of Object.entries(cPkgs)) {
+    if (k === '') continue;
+    if (!Object.hasOwn(sPkgs, k) || !pkgEntrySatisfied(cEntry, sPkgs[k])) return false;
+  }
+  for (const k of Object.keys(sPkgs)) {
+    if (k === '' || Object.hasOwn(cPkgs, k)) continue;
+    if (shadowsCheckoutPackage(k, cPkgs)) return false;
+  }
+  return true;
+}
+
+/** 校验 lockfile v1/v2 顶层 `dependencies` 树（允许源仓新增顶层包，禁止修改/删除检出已有包或向其注入嵌套 dependencies）。 */
+function legacyDepsSatisfied(cDeps: Record<string, unknown>, sDeps: Record<string, unknown>): boolean {
+  for (const [name, cNode] of Object.entries(cDeps)) {
+    if (!Object.hasOwn(sDeps, name)) return false;
+    const sNode = sDeps[name];
+    if (!isPlainObject(cNode) || !isPlainObject(sNode)) {
+      if (!deepEqualJson(cNode, sNode)) return false;
+      continue;
+    }
+    for (const k of Object.keys(cNode)) {
+      if (PROMOTABLE_DEV_FLAGS.has(k) && cNode[k] === true && (!Object.hasOwn(sNode, k) || sNode[k] === false)) {
+        continue;
       }
-      out.packages = { ...v, '': rootEntry };
-    } else {
-      out[k] = v;
+      if (k === 'dependencies') {
+        if (!isPlainObject(cNode.dependencies) || !isPlainObject(sNode.dependencies)) return false;
+        if (!legacyDepsSatisfied(cNode.dependencies, sNode.dependencies)) return false;
+        continue;
+      }
+      if (!Object.hasOwn(sNode, k) || !deepEqualJson(cNode[k], sNode[k])) return false;
+    }
+    for (const k of Object.keys(sNode)) {
+      if (!Object.hasOwn(cNode, k)) return false;
     }
   }
-  return out;
+  return true;
 }
 
-function pickPackageDeps(raw: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const k of PKG_DEP_KEYS) {
-    if (Object.hasOwn(raw, k) && raw[k] !== undefined) out[k] = raw[k];
-  }
-  return out;
-}
-
-/** 比较两份 package-lock.json 的依赖语义是否一致：快路径逐字节比较，不一致时忽略根包自身元字段做结构化比对；损坏 JSON 一律 fail-closed 返回 false。 */
+/** 校验源仓 `package-lock.json`（`sLock`）是否满足隔离检出（`cLock`）所需依赖：
+ *  快路径逐字节一致；差异时忽略根包自身元字段，允许源仓仅增量新增独立依赖包
+ *  （检出所需全部包严格一致且不被源仓嵌套 `node_modules` 遮蔽）；损坏 JSON 一律 fail-closed 返回 false。 */
 export function lockfilesMatch(cLock: Buffer, sLock: Buffer): boolean {
   if (cLock.equals(sLock)) return true;
   const cObj = parseJsonObject(cLock);
   const sObj = parseJsonObject(sLock);
   if (!cObj || !sObj) return false;
-  return deepEqualJson(normalizeLockfile(cObj), normalizeLockfile(sObj));
+  for (const k of Object.keys(cObj)) {
+    if (k === 'version') continue;
+    if (k === 'packages') {
+      if (!isPlainObject(cObj.packages) || !isPlainObject(sObj.packages)) return false;
+      if (!packagesSatisfied(cObj.packages, sObj.packages)) return false;
+      continue;
+    }
+    if (k === 'dependencies') {
+      if (!isPlainObject(cObj.dependencies) || !isPlainObject(sObj.dependencies)) return false;
+      if (!legacyDepsSatisfied(cObj.dependencies, sObj.dependencies)) return false;
+      continue;
+    }
+    if (!Object.hasOwn(sObj, k) || !deepEqualJson(cObj[k], sObj[k])) return false;
+  }
+  for (const k of Object.keys(sObj)) {
+    if (k === 'version') continue;
+    if (k === 'dependencies' && !Object.hasOwn(cObj, 'dependencies')) {
+      if (!isPlainObject(sObj.dependencies)) return false;
+      continue;
+    }
+    if (!Object.hasOwn(cObj, k)) return false;
+  }
+  return true;
 }
 
-/** 缺 lockfile 时比较两份 package.json 的依赖相关字段是否一致；损坏 JSON 一律 fail-closed 返回 false。 */
+/** 缺 lockfile 时校验源仓 `package.json`（`sPkg`）是否满足隔离检出（`cPkg`）依赖声明：
+ *  依赖表允许源仓增量超集，解析/环境字段（overrides/workspaces/engines 等）严格一致；损坏 JSON 一律 fail-closed 返回 false。 */
 export function packageManifestsMatch(cPkg: Buffer, sPkg: Buffer): boolean {
   if (cPkg.equals(sPkg)) return true;
   const cObj = parseJsonObject(cPkg);
   const sObj = parseJsonObject(sPkg);
   if (!cObj || !sObj) return false;
-  return deepEqualJson(pickPackageDeps(cObj), pickPackageDeps(sObj));
+  for (const k of ADDITIVE_DEP_MAP_KEYS) {
+    if (!depMapSatisfied(cObj[k], sObj[k])) return false;
+  }
+  for (const k of PKG_EXACT_KEYS) {
+    if (Object.hasOwn(cObj, k) !== Object.hasOwn(sObj, k)) return false;
+    if (Object.hasOwn(cObj, k) && !deepEqualJson(cObj[k], sObj[k])) return false;
+  }
+  return true;
 }
 
-/** 依赖闸口：两侧 package-lock.json 依赖语义一致才共享；任一侧缺 lockfile 退比 package.json 依赖字段。 */
+/** 依赖闸口：源仓 package-lock.json 依赖语义满足检出才共享；任一侧缺 lockfile 退比 package.json 依赖字段。 */
 async function depsMatch(checkoutDir: string, srcDir: string): Promise<boolean> {
   const [cLock, sLock] = await Promise.all([
     readFile(join(checkoutDir, 'package-lock.json')).catch(() => null),

@@ -39,7 +39,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=313>",
+      "text": "<text:length=324>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -62,14 +62,14 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=115>",
+      "text": "<text:length=95>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -80,13 +80,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 24704,
+        "cachedInputTokens": 25344,
         "contextMax": 1048576,
-        "contextUsed": 23278,
-        "inputTokens": 46257,
-        "outputTokens": 198,
-        "totalTokens": 46455,
-        "untimedOutputTokens": 198
+        "contextUsed": 24043,
+        "inputTokens": 47851,
+        "outputTokens": 166,
+        "totalTokens": 48017,
+        "untimedOutputTokens": 166
       }
     },
     {
@@ -101,7 +101,7 @@
         "<cwd>/WIRE_EDIT.txt"
       ],
       "status": "completed",
-      "text": "<text:length=108>",
+      "text": "<text:length=31>",
       "toolKind": "edit",
       "toolName": "Write",
       "turnId": 1
@@ -109,7 +109,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=115>",
+      "text": "<text:length=95>",
       "turnId": 1
     },
     {
@@ -121,7 +121,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=108>",
+      "detail": "<text:length=31>",
       "kind": "tool_call",
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
@@ -134,13 +134,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=313>",
+      "text": "<text:length=324>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=115>",
+      "text": "<text:length=95>",
       "turnId": 1
     },
     {
@@ -166,14 +166,13 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
-        "item.delta": 155,
+        "item.delta": 123,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 4,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,
@@ -192,13 +191,12 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 4,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,

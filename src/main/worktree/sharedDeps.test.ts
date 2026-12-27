@@ -149,6 +149,156 @@ describe('lockfilesMatch（package-lock.json 依赖语义比对）', () => {
     expect(lockfilesMatch(wsA, wsB)).toBe(false);
   });
 
+  it('单向超集（source ⊇ checkout）：源仓纯新增独立依赖（含其自有嵌套子依赖）允许共享；反向（检出新增而源仓缺失）判漂移', () => {
+    const checkoutBuf = Buffer.from(JSON.stringify(baseV3));
+    const sourceAddedBuf = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          '': {
+            ...baseV3.packages[''],
+            devDependencies: {
+              ...baseV3.packages[''].devDependencies,
+              '@xterm/addon-webgl': '0.18.0',
+            },
+          },
+          'node_modules/@xterm/addon-webgl': {
+            version: '0.18.0',
+            dev: true,
+            integrity: 'sha512-webgl',
+          },
+          'node_modules/@xterm/addon-webgl/node_modules/helper': {
+            version: '1.0.0',
+            dev: true,
+          },
+        },
+      }),
+    );
+    // 源仓多了 @xterm/addon-webgl，但检出所需包全在且未改版 → 允许共享
+    expect(lockfilesMatch(checkoutBuf, sourceAddedBuf)).toBe(true);
+    // 反向：检出需要 @xterm/addon-webgl 而源仓没装 → 必须判漂移
+    expect(lockfilesMatch(sourceAddedBuf, checkoutBuf)).toBe(false);
+  });
+
+  it('源仓新增依赖但遮蔽检出已有包的嵌套 node_modules / 改版共享传递依赖 / 新增 overrides / 新增 workspace 条目均判漂移', () => {
+    const checkoutBuf = Buffer.from(JSON.stringify(baseV3));
+
+    // 在检出已用的 node_modules/zod 下注入嵌套 node_modules → 遮蔽风险，拒链
+    const shadowed = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          'node_modules/zod/node_modules/sub': { version: '1.0.0' },
+        },
+      }),
+    );
+    expect(lockfilesMatch(checkoutBuf, shadowed)).toBe(false);
+
+    // 源仓新增 overrides → 可能改写传递解析，拒链
+    const addedOverrides = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          '': { ...baseV3.packages[''], overrides: { zod: '4.4.3' } },
+        },
+      }),
+    );
+    expect(lockfilesMatch(checkoutBuf, addedOverrides)).toBe(false);
+
+    // 源仓新增非 node_modules/ 下的 workspace 条目 → 拒链
+    const addedWs = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          'packages/extra': { version: '1.0.0' },
+        },
+      }),
+    );
+    expect(lockfilesMatch(checkoutBuf, addedWs)).toBe(false);
+
+    // 源仓把检出必需包降级为 optional: true → 拒链（磁盘可能未安装）
+    const demotedOptional = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          'node_modules/zod': { ...baseV3.packages['node_modules/zod'], optional: true },
+        },
+      }),
+    );
+    expect(lockfilesMatch(checkoutBuf, demotedOptional)).toBe(false);
+  });
+
+  it('既有 dev 依赖被源仓新生产依赖共享而摘去 dev 标记时仍允许共享', () => {
+    const checkoutBuf = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          'node_modules/vitest': { version: '4.1.11', dev: true, integrity: 'sha512-v' },
+        },
+      }),
+    );
+    const sourcePromotedBuf = Buffer.from(
+      JSON.stringify({
+        ...baseV3,
+        packages: {
+          ...baseV3.packages,
+          '': {
+            ...baseV3.packages[''],
+            dependencies: { ...baseV3.packages[''].dependencies, extra: '1.0.0' },
+          },
+          'node_modules/vitest': { version: '4.1.11', integrity: 'sha512-v' },
+          'node_modules/extra': { version: '1.0.0', integrity: 'sha512-e' },
+        },
+      }),
+    );
+    expect(lockfilesMatch(checkoutBuf, sourcePromotedBuf)).toBe(true);
+  });
+
+  it('lockfile v1 源仓新增顶层依赖允许共享，反向缺失或向已有包注入嵌套依赖判漂移', () => {
+    const v1Checkout = Buffer.from(
+      JSON.stringify({
+        name: 'demo',
+        version: '1.0.0',
+        lockfileVersion: 1,
+        dependencies: { foo: { version: '2.0.0', integrity: 'sha512-x' } },
+      }),
+    );
+    const v1SourceSuperset = Buffer.from(
+      JSON.stringify({
+        name: 'demo',
+        version: '1.0.0',
+        lockfileVersion: 1,
+        dependencies: {
+          foo: { version: '2.0.0', integrity: 'sha512-x' },
+          bar: { version: '1.0.0', integrity: 'sha512-y' },
+        },
+      }),
+    );
+    const v1SourceShadowed = Buffer.from(
+      JSON.stringify({
+        name: 'demo',
+        version: '1.0.0',
+        lockfileVersion: 1,
+        dependencies: {
+          foo: {
+            version: '2.0.0',
+            integrity: 'sha512-x',
+            dependencies: { nested: { version: '1.0.0' } },
+          },
+        },
+      }),
+    );
+    expect(lockfilesMatch(v1Checkout, v1SourceSuperset)).toBe(true);
+    expect(lockfilesMatch(v1SourceSuperset, v1Checkout)).toBe(false);
+    expect(lockfilesMatch(v1Checkout, v1SourceShadowed)).toBe(false);
+  });
+
   it('损坏 JSON 或非对象内容 fail-closed 返回 false', () => {
     const valid = Buffer.from(JSON.stringify(baseV3));
     const conflict = Buffer.from('<<<<<<< HEAD\n{"name":"cyberslots"}\n=======\n');
@@ -201,6 +351,18 @@ describe('packageManifestsMatch（无 lockfile 时退比 package.json）', () =>
     expect(packageManifestsMatch(a, depChanged)).toBe(false);
     expect(packageManifestsMatch(a, overrideChanged)).toBe(false);
     expect(packageManifestsMatch(a, Buffer.from('{bad json'))).toBe(false);
+
+    // 源仓纯新增依赖允许共享；反向（检出有而源仓缺）判漂移
+    const sourceAddedDep = Buffer.from(
+      JSON.stringify({
+        name: 'demo',
+        version: '1.3.3',
+        dependencies: { zod: '4.4.3' },
+        devDependencies: { typescript: '5.8.0', '@xterm/addon-webgl': '0.18.0' },
+      }),
+    );
+    expect(packageManifestsMatch(a, sourceAddedDep)).toBe(true);
+    expect(packageManifestsMatch(sourceAddedDep, a)).toBe(false);
   });
 });
 

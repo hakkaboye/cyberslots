@@ -90,16 +90,17 @@ export function ChangeDiffView({
 
   const renderRows = (list: Row[]): JSX.Element[] =>
     list.map((r, i) => {
-      const tint = r.t === 'add' ? 'var(--ok)' : r.t === 'del' ? 'var(--err)' : undefined;
+      const markFg = r.t === 'add' ? 'var(--code-diff-add-fg)' : r.t === 'del' ? 'var(--code-diff-del-fg)' : undefined;
+      const rowBg = r.t === 'add' ? 'var(--code-diff-add-bg)' : r.t === 'del' ? 'var(--code-diff-del-bg)' : undefined;
       return (
-        <div key={`${r.oldN ?? 'x'}-${r.newN ?? 'x'}-${i}`} className="pv-diff-row flex" style={{ background: r.t === 'add' ? 'color-mix(in srgb, var(--ok) 10%, transparent)' : r.t === 'del' ? 'color-mix(in srgb, var(--err) 10%, transparent)' : undefined }}>
+        <div key={`${r.oldN ?? 'x'}-${r.newN ?? 'x'}-${i}`} className="pv-diff-row flex" style={rowBg ? { background: rowBg } : undefined}>
           <span className="pv-diff-old shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--code-gutter)' }}>
             {r.oldN ?? ''}
           </span>
           <span className="pv-diff-new shrink-0 select-none pr-2 text-right font-mono text-[11px] leading-5" style={{ color: 'var(--code-gutter)' }}>
             {r.newN ?? ''}
           </span>
-          <span className="pv-diff-mark shrink-0 select-none pr-2 font-mono text-[11px] leading-5" style={{ color: tint ?? 'transparent' }}>
+          <span className="pv-diff-mark shrink-0 select-none pr-2 font-mono text-[11px] leading-5" style={{ color: markFg ?? 'transparent' }}>
             {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
           </span>
           <span className="whitespace-pre pr-3 font-mono text-[11.5px] leading-5" style={{ color: 'var(--ink)' }}>

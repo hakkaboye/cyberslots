@@ -22,6 +22,7 @@ const read = (rel: string): string => readFileSync(join(ROOT, rel), 'utf8');
 
 describe('Phase 5 · 桌面压缩入口按能力快照前置收敛', () => {
   const composer = read('src/renderer/src/components/Composer.tsx');
+  const composerBars = read('src/renderer/src/components/composer/ComposerBars.tsx');
 
   it('★ ContextRing 读 capabilities.compact 且用 `!== false` 口径（与移动端同解）', () => {
     expect(composer).toMatch(/capabilities\?\.compact\s*!==\s*false/);
@@ -36,8 +37,8 @@ describe('Phase 5 · 桌面压缩入口按能力快照前置收敛', () => {
   });
 
   it('★ CtxFullDialog：compactCapable=false 时不渲染「压缩并继续」', () => {
-    expect(composer).toMatch(/compactCapable\?:\s*boolean/);
-    expect(composer).toMatch(/!busy\s*&&\s*compactCapable\s*&&/);
+    expect(composerBars).toMatch(/compactCapable\?:\s*boolean/);
+    expect(composerBars).toMatch(/!busy\s*&&\s*compactCapable\s*&&/);
   });
 
   it('★ 正例零回归：支持引擎（undefined / true）仍渲染两个入口', () => {

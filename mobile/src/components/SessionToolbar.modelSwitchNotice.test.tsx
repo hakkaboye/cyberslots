@@ -117,7 +117,7 @@ async function pickSecondModel(): Promise<void> {
 
 describe('执行中切模型的生效提示（桌面同款）', () => {
   it('★ 执行中 + 热切换引擎 → 已热切文案', async () => {
-    for (const engine of ['claude', 'omp', 'pi', 'antigravity', 'opencode', 'dsh']) {
+    for (const engine of ['claude', 'omp', 'pi', 'opencode', 'dsh']) {
       toasts.length = 0;
       seedSession(engine, 'running');
       render(engine, true);
@@ -126,8 +126,8 @@ describe('执行中切模型的生效提示（桌面同款）', () => {
     }
   });
 
-  it('★ 执行中 + codex / kimi 默认配置 → 下次提问生效', async () => {
-    for (const engine of ['codex', 'kimi']) {
+  it('★ 执行中 + codex / kimi / antigravity 默认配置 → 下次提问生效', async () => {
+    for (const engine of ['codex', 'kimi', 'antigravity']) {
       toasts.length = 0;
       seedSession(engine, 'awaiting');
       render(engine, true);

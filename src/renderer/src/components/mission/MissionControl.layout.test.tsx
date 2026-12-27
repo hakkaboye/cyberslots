@@ -679,6 +679,58 @@ const tabLabel = (btn: Element): string =>
     expect(rightZone.textContent).not.toContain('暂无最近完成的会话');
   });
 
+  it('英文右区标题精简为 Completed / Read all 并按标题组与操作组受控双组换行（防窄栏硬裁切）', async () => {
+    useChatStore.setState({
+      settings: { language: 'en', workspaces: [] } as never,
+      sessions: [
+        mockMeta('d-en-1', {
+          status: 'idle',
+          completedAt: 2000,
+          updatedAt: 2000,
+          unread: true,
+          title: 'Done EN 1',
+        }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const rightHeader = container.querySelector<HTMLElement>('[data-mc-done-header]');
+    expect(rightHeader).not.toBeNull();
+    expect(rightHeader!.className).toContain('flex-wrap');
+    expect(rightHeader!.className).toContain('justify-between');
+    expect(rightHeader!.className).toContain('gap-x-2');
+    expect(rightHeader!.className).toContain('gap-y-1');
+
+    // 直接子项仅保留标题组与操作组，禁止夹带 flex-1 占位导致折行悬空
+    expect(rightHeader!.children.length).toBe(2);
+    const metaGroup = rightHeader!.querySelector<HTMLElement>('[data-mc-done-header-meta]');
+    const actionsGroup = rightHeader!.querySelector<HTMLElement>('[data-mc-done-header-actions]');
+    expect(metaGroup?.className).toContain('shrink-0');
+    expect(actionsGroup?.className).toContain('shrink-0');
+    expect(rightHeader!.querySelector('.flex-1')).toBeNull();
+
+    // 精简后的英文文案，且标题、未读徽标与操作按钮均保持 shrink-0 / whitespace-nowrap
+    expect(metaGroup!.textContent).toContain('Completed');
+    expect(metaGroup!.textContent).not.toContain('Recently Completed');
+    expect(metaGroup!.textContent).toContain('1 unread');
+    expect(actionsGroup!.textContent).toContain('Unread only');
+    expect(actionsGroup!.textContent).toContain('Read all');
+    expect(actionsGroup!.textContent).not.toContain('Mark all read');
+
+    const titleEl = Array.from(metaGroup!.querySelectorAll('span')).find((el) => el.textContent === 'Completed');
+    expect(titleEl?.className).toContain('shrink-0');
+    expect(titleEl?.className).toContain('whitespace-nowrap');
+
+    const unreadBadge = Array.from(metaGroup!.querySelectorAll('span')).find((el) => el.textContent === '1 unread');
+    expect(unreadBadge?.className).toContain('shrink-0');
+    expect(unreadBadge?.className).toContain('whitespace-nowrap');
+
+    for (const btn of Array.from(actionsGroup!.querySelectorAll('button'))) {
+      expect(btn.className).toContain('shrink-0');
+      expect(btn.className).toContain('whitespace-nowrap');
+    }
+  });
+
   it('开启仅看未读且无未读已完成会话时显示未读专属空态文案，不显示暂无最近完成的会话', async () => {
     useChatStore.setState({
       sessions: [

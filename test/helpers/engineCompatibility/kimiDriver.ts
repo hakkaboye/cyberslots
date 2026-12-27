@@ -144,6 +144,12 @@ export interface FakeKapServerOptions {
   /** 录制里配对好的 HTTP 响应（method+path → status/body）。优先于内置路由。 */
   recordedHttp?: readonly FakeKapRecordedHttp[];
   catalog?: readonly KimiCatalogModel[];
+  /**
+   * 全合成场景（没有录制交换）是否把 `PUT /sessions/:id/prompts/:prompt_id` 当作 2.11
+   * 在途 steer 受理。录制回放必须保持关闭：旧代录制没有这条交换，适配器应当先撞
+   * 不支持再降级旧两段式，才能与录制结构一致。
+   */
+  syntheticSteerPut?: boolean;
 }
 
 /**
@@ -167,6 +173,7 @@ export class FakeKapServer {
 
   private readonly recordedHttp: FakeKapRecordedHttp[];
   private readonly recordedHttpCursor = new Map<string, number>();
+  private readonly syntheticSteerPut: boolean;
   /** 按 agent 记录当前仍 pending 的 interaction id（transcript GET 的真实数据源）。 */
   private readonly pendingInteractions = new Map<string, Set<string>>();
   /** KAP 每个 prompt 都分配**唯一** id（同名 id 会被适配器的终态去重表当成重放）。 */
@@ -184,6 +191,7 @@ export class FakeKapServer {
     this.sessionId = options.sessionId ?? FAKE_KAP_SESSION_ID;
     this.basePromptId = options.promptId ?? FAKE_KAP_PROMPT_ID;
     this.recordedHttp = [...(options.recordedHttp ?? [])];
+    this.syntheticSteerPut = options.syntheticSteerPut === true;
     this.catalog = options.catalog
       ? [...options.catalog]
       : [{ model: 'kimi-fake-1', provider: 'fake', displayName: 'Kimi Fake 1', maxContextSize: 200_000 }];
@@ -666,6 +674,25 @@ export class FakeKapServer {
       this.sendEnvelope(res, 200, 0, 'ok', { steered: true, prompt_ids: ids });
       return;
     }
+    // 2.11 起的在途输入（steer）走 PUT /sessions/:id/prompts/:promptId：受理即回 accepted_as。
+    // 只在全合成场景开启；录制回放由 takeRecorded 的 PUT 模板匹配负责。
+    if (
+      this.syntheticSteerPut &&
+      method === 'PUT' &&
+      path.startsWith(`/api/v1/sessions/${this.sessionId}/prompts/`)
+    ) {
+      const promptId = path.slice(path.lastIndexOf('/') + 1);
+      const body = isRecord(request.body) ? request.body : {};
+      this.sendEnvelope(res, 200, 0, 'ok', {
+        prompt_id: promptId,
+        user_message_id: promptId,
+        content: body.content,
+        created_at: new Date().toISOString(),
+        accepted_as: 'steer',
+        submitted: true,
+      });
+      return;
+    }
     if (method === 'POST' && path === `/api/v1/sessions/${this.sessionId}:compact`) {
       this.sendEnvelope(res, 200, 0, 'ok', {});
       return;
@@ -696,12 +723,28 @@ export class FakeKapServer {
 
   private takeRecorded(method: string, path: string): FakeKapRecordedHttp | undefined {
     const key = `${method} ${path}`;
-    const matches = this.recordedHttp.filter((entry) => `${entry.method} ${entry.path}` === key);
-    if (matches.length === 0) return undefined;
+    const exact = this.recordedHttp.filter((entry) => `${entry.method} ${entry.path}` === key);
+    if (exact.length > 0) return this.consumeRecorded(key, exact);
+    // 2.11 起 steer 走 PUT /sessions/:id/prompts/{prompt_id}：prompt_id 由客户端（随机
+    // attemptId）生成，回放侧不可能与录制值逐字相等。按动态末段匹配同一路由的录制交换，
+    // 响应里的 prompt_id 才是权威别名 —— 下游续跑 opener 用的就是它。
+    const template = /^(.+\/prompts)\/[^/]+$/.exec(path);
+    if (method !== 'PUT' || !template) return undefined;
+    const prefix = `${template[1]}/`;
+    const matches = this.recordedHttp.filter(
+      (entry) =>
+        entry.method === 'PUT' &&
+        entry.path.startsWith(prefix) &&
+        !entry.path.slice(prefix.length).includes('/'),
+    );
+    return matches.length > 0 ? this.consumeRecorded(`PUT ${prefix}*`, matches) : undefined;
+  }
+
+  private consumeRecorded(key: string, matches: readonly FakeKapRecordedHttp[]): FakeKapRecordedHttp {
     const cursor = this.recordedHttpCursor.get(key) ?? 0;
     this.recordedHttpCursor.set(key, cursor + 1);
     // 同一路由重复请求时复用最后一条录制响应（如 status 录制了两条 404）。
-    return matches[Math.min(cursor, matches.length - 1)];
+    return matches[Math.min(cursor, matches.length - 1)]!;
   }
 
   private sendBody(res: ServerResponse, status: number, body: unknown): void {

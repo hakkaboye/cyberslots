@@ -3,6 +3,30 @@
 All notable changes to CyberSlots are documented in this file.
 Full commit logs and downloadable installers are published on [GitHub Releases](https://github.com/seeyaSisyphus/cyberslots/releases).
 
+## [1.3.4] - 2026-12-27
+
+### New in this release
+
+- **Comfortable-reading code editor palettes (Onyx & Parchment / Alabaster & Ink)** — redesign syntax highlighting and interaction overlays across desktop and mobile editors, read-only previews, and diffs with a shared 10-token palette that keeps ordinary variables, imports, and parameters in balanced primary ink (~60% visual calm), renders comments in upright low-saturation moss green (no italics for crisper CJK legibility), and softly separates keywords, functions, types, strings, and punctuation. **Onyx & Parchment** fits dark mode and **Alabaster & Ink** keeps light and pure-white themes crisp (cool blue highlights on pure white instead of yellow tint); base and overlay surfaces target WCAG AA (>= 4.5:1) contrast, diff rows use opaque backgrounds so horizontal scrolling never bleeds text, edit/preview gutter widths align, leftover light-theme widget leaks are sealed, and sandboxed HTML previews refresh live on theme switch.
+- **Comfortable-reading terminal colors, live theme switching & WebGL** — unify desktop and mobile built-in terminals on a shared light/dark ANSI 16-color palette with enforced `minimumContrastRatio: 4.5` (resolving unreadable light-mode CLI inputs/status bars and the `brightWhite`/`black` 1:1 clash), pass sanitized `COLORFGBG` env hints and DEC Mode 2031 / DSR 996 theme-change notifications with remount memory so running CLIs update immediately on theme switch, and add lazy-loaded WebGL rendering with safe disposal on desktop.
+- **Live thinking-depth switching across all 8 engines** — standardize runtime effort switching so **Oh My Pi, Pi, OpenCode, DSH, and Claude Code** apply hot mid-turn where supported while **Codex, Kimi Code, and Antigravity** apply on the next turn (Antigravity's model switch timing is also updated to next-turn for `1.6.4`), serialize model/effort writes to eliminate cross-axis races, and surface actual engine-returned effect timing on desktop and mobile.
+- **Engine certifications: Kimi Code 2.11.0 & Pi 1.12.0** — promote **Kimi Code `2.11.0`** (with `2.11` subagent model candidate-pool config semantics and `PUT /prompts/{id}` steer compatibility) and **Pi `1.12.0`** to officially certified status.
+- **Same-family threads pinned in linked conversations** — trace parent/fork ancestry (including through archived or deleted intermediate nodes) and pin same-family conversations in a collapsible group at the top on desktop and mobile.
+- **Persistent activity expansion & Worked for handoff** — keep expanded running activity steps/thinking open as answer streaming begins (manual collapse unchanged) and preserve expansion state across **Worked for** summaries, session switches, and modal/drawer transitions via a shared in-memory cache.
+- **Mobile image zoom & lightbox** — restore pinch-to-zoom and pan lightbox viewing for inline chat images and workspace image files on mobile with back-button dismissal.
+- **Unified Chinese brand name & mobile desktop-build info** — standardize the Chinese desktop UI brand to **CyberSlots** (keeping the Chinese alias on the About page) and show connected desktop version, build channel badge, and local build timestamp in mobile Settings.
+- **Performance & concurrency refinements** — batch usage-ledger writes with session indexing, eliminate serial per-path git fallbacks in change lists, tighten catalog/probe cache invalidation, switch browser streams to bounded ring buffers, and deduplicate session topology syncs.
+
+### Bug fixes
+
+- **Editor Find (`Ctrl+F`) jumps immediately & git IPC resilience** — select and highlight the first match immediately when typing or reopening `Ctrl+F`, return focus to the search box on mouse clicks of `Aa`/`ab`/`.` toggles, and degrade cleanly if git status requests fail in file tree/preview panels.
+- **Mission Control live card layering & narrow English header** — elevate confirmation and plan-preview dialogs above live cards, prevent plan-review annotations and slash/`@` autocomplete menus from clipping inside narrow scrolling cards, and shorten/wrap English right-column headers (`Completed` / `Read all`) to prevent truncation on 2:1 layouts.
+- **Oh My Pi `title-first` resume & delayed persistence** — recognize OMP 19.x `title-first` session files (256-byte title slot before the session header) after idle reclaim and preserve the slot on forks; report only real persisted `.jsonl` files and collapse repeated downgrade notices without crossing engine-switch dividers.
+- **Antigravity subagent settlement & OMP MCP titles** — settle Antigravity subagent completion and failure notices inside active ACP turns, switch computer-use screenshot receipts to concise neutral scaling hints, and lock OMP host/MCP tool names against output overwrites (filtering `cs__` noise on desktop and mobile).
+- **Mobile stale cards, smooth jumps & Settings parity** — refresh active and newly settled subagent, workflow, approval, plan, and racing cards outside the tail window in place; smooth jump-to-question scrolling when media/Mermaid blocks resize or older pages load; and remove the redundant **Context** tab on mobile (moving code-collapse lines to **Appearance** and HTML preview toggles to **General**).
+- **Desktop question capsule & composer drop zone** — measure actual message bubbles for accurate floating question pills (fixing high-DPI drift and session-switch ghosting) and fix drag-and-drop into the composer silently failing before `drop` fired.
+- **Worktree fork checks, docked browser & mobile bundle freshness** — ignore root version/license/funding bumps during fork dependency checks and relax shared symlink checks for incremental installs; harden docked browser bounds lifecycle and pop-out/pop-in cleanup; exclude `mobile/` from `relay-server` packaging and enforce `version + channel` freshness checks on LAN deploys.
+
 ## [1.3.3] - 2026-12-24
 
 ### New in this release
@@ -153,6 +177,7 @@ Full commit logs and downloadable installers are published on [GitHub Releases](
 - **Stale context after compaction** — context usage from before a compaction is now cleared on both desktop and mobile.
 - **Oh My Pi progress frames** — oversized tool-progress frames no longer stall the stream; envelope diagnostics and wire capture are bounded.
 
+[1.3.4]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.3...v1.3.4
 [1.3.3]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/seeyaSisyphus/cyberslots/compare/v1.3.0...v1.3.1

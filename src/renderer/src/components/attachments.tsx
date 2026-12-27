@@ -238,6 +238,7 @@ export function Lightbox({
   return (
     <ColumnOverlay
       z="z-50"
+      source="media.lightbox"
       active={open}
       mounted={mounted}
       leaving={leaving}

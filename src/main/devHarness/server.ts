@@ -359,8 +359,10 @@ export class DevHarnessServer {
 
   private async flushLogs(): Promise<Record<string, unknown>> {
     const win = this.ports.mainWindow();
+    const mainPerf = this.ports.mainPerfMonitor?.latest();
     const result: Record<string, unknown> = {
       ipc: snapshotIpcPerformance(),
+      ...(mainPerf ? { main: mainPerf } : {}),
       mobile: { unavailable: true, reason: 'mobile logId ACK is not connected in this run' },
     };
     if (!win || win.isDestroyed()) return { ...result, renderer: { degraded: 'window-unavailable' } };
@@ -373,8 +375,14 @@ export class DevHarnessServer {
       ) as boolean | null;
       if (sent !== true) return { ...result, renderer: { degraded: 'renderer-hook-unavailable' } };
       const received = await pending.promise;
-      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as unknown;
-      return { ...result, renderer: { ack: received.counts, stats } };
+      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as Record<string, unknown> | null;
+      const normalizedStats = stats && typeof stats === 'object'
+        ? {
+            ...stats,
+            lastFlush: (stats.lastFlush as { token?: string } | undefined)?.token === token ? stats.lastFlush : undefined,
+          }
+        : stats;
+      return { ...result, renderer: { ack: received.counts, stats: normalizedStats } };
     } catch (error) {
       return { ...result, renderer: { degraded: error instanceof Error ? error.message : String(error) } };
     } finally {

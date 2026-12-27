@@ -4139,4 +4139,92 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     expect(maxSessionTurnId.get('s-hyd-turn')).toBe(4);
     expect(ledger.violations('s-hyd-turn')).toEqual([]);
   });
+
+  it('活跃 ACP 回合内子代理 SYSTEM_MESSAGE 落盘即收口卡片与背景徽标（expectContinuation=false），回合结束不重复结算', async () => {
+    const childId = '56000000-0000-4000-8000-000000000001';
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-subagent-active-settle-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const childLogsDir = join(geminiDir, 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    mkdirSync(childLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    const childTxFile = join(childLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+    writeFileSync(
+      childTxFile,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-helium-xhigh',
+          content: 'done auditing',
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 120,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-r4-a', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'audit-r4', Role: 'Round 4 Code Auditor A', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-r4-a', status: 'completed', rawOutput: [{ conversationId: '${childId}' }] });
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'audit-r4', Role: 'Round 4 Code Auditor A', TypeName: 'research' } }] }),
+            JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+            JSON.stringify({ step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-12-26T06:14:04Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=round-4-report\\n</SYSTEM_MESSAGE>' }),
+          ].join('\\n') + '\\n');
+        }, 25);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ROUND4_CONTINUED' } });
+          result(message.id, { stopReason: 'end_turn' });
+        }, 260);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    const promptDone = h.adapter.prompt('执行 Round 4 复审');
+
+    // 回合尚未 end_turn 时，子代理卡必须已转为 completed、清掉 background 徽标，且账本无悬空 pending
+    await waitFor(
+      () =>
+        of(h.events, 'tool.upsert').some(
+          (e) =>
+            e.toolCallId === 'task-r4-a' &&
+            e.status === 'completed' &&
+            e.content?.background === false &&
+            e.content?.text === 'round-4-report',
+        ),
+      2_000,
+    );
+    expect(of(h.events, 'turn.ended')).toHaveLength(0);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    const completedCountBeforeEnd = of(h.events, 'tool.upsert').filter(
+      (e) => e.toolCallId === 'task-r4-a' && e.status === 'completed',
+    ).length;
+    expect(completedCountBeforeEnd).toBe(1);
+
+    await promptDone;
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended').at(-1)?.backgroundPending ?? false).toBe(false);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    expect(
+      of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'task-r4-a' && e.status === 'completed'),
+    ).toHaveLength(1);
+  });
 });

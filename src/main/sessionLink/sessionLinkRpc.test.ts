@@ -1065,4 +1065,128 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('SessionLinkReader.listCandidates promotes same-family sessions ahead of the 60-item cap including archived middle and cross-workspace forks', () => {
+    const base: Omit<SessionMeta, 'id' | 'title' | 'updatedAt'> = {
+      engine: 'claude',
+      cwd: '/repo/a',
+      chatMode: 'work',
+      workspaceId: 'ws-a',
+      modelId: 'sonnet',
+      permissionMode: 'default',
+      planMode: false,
+      status: 'idle',
+      createdAt: 1,
+      pinned: false,
+    };
+    const metas: SessionMeta[] = [
+      { ...base, id: 'fam-root', title: 'Root Edit', updatedAt: 10 },
+      { ...base, id: 'fam-mid-arch', title: 'Archived Mid', parentId: 'fam-root', archived: true, updatedAt: 11 },
+      { ...base, id: 'fam-host', title: 'Host Test Fork', parentId: 'fam-mid-arch', updatedAt: 12 },
+      {
+        ...base,
+        id: 'fam-cross-sib',
+        title: 'Cross WS Sibling Fork',
+        parentId: 'fam-mid-arch',
+        cwd: '/repo/b',
+        workspaceId: 'ws-b',
+        updatedAt: 5,
+      },
+      ...Array.from({ length: 65 }, (_, i) => ({
+        ...base,
+        id: `hot-${i}`,
+        title: `Hot Session ${i}`,
+        updatedAt: 10_000 + i,
+      })),
+    ];
+    const reader = new SessionLinkReader(
+      {
+        list: () => metas,
+        metaOf: (id) => metas.find((m) => m.id === id),
+        hasSession: (id) => metas.some((m) => m.id === id),
+        getMessages: () => [],
+        isSessionBusy: () => false,
+        appendSystemNote: async () => {},
+        prompt: async () => ({ delivered: true }),
+        onCommandSettled: () => () => {},
+      },
+      {
+        get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+        getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } } as unknown as AppSettings),
+        getLanguage: () => 'zh',
+      },
+    );
+
+    const list = reader.listCandidates({ hostSessionId: 'fam-host' });
+    expect(list).toHaveLength(60);
+    expect(list.slice(0, 2).map((c) => c.sessionId)).toEqual(['fam-root', 'fam-cross-sib']);
+    expect(list[0]?.sameFamily).toBe(true);
+    expect(list[1]?.sameFamily).toBe(true);
+    expect(list[1]?.sameWorkspace).toBe(false);
+    expect(list[2]?.sameFamily).toBeUndefined();
+    expect(list[2]?.sessionId).toBe('hot-64');
+
+    // 非空 query 仍将匹配同族置顶，且不匹配被脱敏隐藏的跨工作区 cwd
+    const qMatched = reader.listCandidates({ hostSessionId: 'fam-host', query: 'fork' });
+    expect(qMatched.map((c) => c.sessionId)).toEqual(['fam-cross-sib']);
+    expect(reader.listCandidates({ hostSessionId: 'fam-host', query: '/repo/b' })).toEqual([]);
+
+    // includeArchived=true 时已归档中间节点同样带 sameFamily: true
+    const withArch = reader.listCandidates({ hostSessionId: 'fam-host', includeArchived: true });
+    expect(withArch.slice(0, 3).map((c) => c.sessionId)).toEqual(['fam-mid-arch', 'fam-root', 'fam-cross-sib']);
+    expect(withArch[0]?.sameFamily).toBe(true);
+    expect(withArch[0]?.archived).toBe(true);
+
+    // allowCrossWorkspace=false 时跨工作区同族必须被拦截（fail-closed）
+    const closedReader = new SessionLinkReader(
+      {
+        list: () => metas,
+        metaOf: (id) => metas.find((m) => m.id === id),
+        hasSession: (id) => metas.some((m) => m.id === id),
+        getMessages: () => [],
+        isSessionBusy: () => false,
+        appendSystemNote: async () => {},
+        prompt: async () => ({ delivered: true }),
+        onCommandSettled: () => () => {},
+      },
+      {
+        get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS, allowCrossWorkspace: false }),
+        getSettings: () =>
+          ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS, allowCrossWorkspace: false } }) as unknown as AppSettings,
+        getLanguage: () => 'zh',
+      },
+    );
+    const closedList = closedReader.listCandidates({ hostSessionId: 'fam-host' });
+    expect(closedList.some((c) => c.sessionId === 'fam-cross-sib')).toBe(false);
+    expect(closedList[0]?.sessionId).toBe('fam-root');
+    expect(closedList[0]?.sameFamily).toBe(true);
+
+    // 共同父节点已删除时，同源兄弟端到端仍互相标记 sameFamily: true
+    const orphanMetas: SessionMeta[] = [
+      { ...base, id: 'orp-host', title: 'Orphan Host', parentId: 'gone-root', updatedAt: 10 },
+      { ...base, id: 'orp-sib', title: 'Orphan Sib', parentId: 'gone-root', updatedAt: 5 },
+      { ...base, id: 'orp-hot', title: 'Unrelated Hot', updatedAt: 999 },
+    ];
+    const orphanReader = new SessionLinkReader(
+      {
+        list: () => orphanMetas,
+        metaOf: (id) => orphanMetas.find((m) => m.id === id),
+        hasSession: (id) => orphanMetas.some((m) => m.id === id),
+        getMessages: () => [],
+        isSessionBusy: () => false,
+        appendSystemNote: async () => {},
+        prompt: async () => ({ delivered: true }),
+        onCommandSettled: () => () => {},
+      },
+      {
+        get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+        getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } } as unknown as AppSettings),
+        getLanguage: () => 'zh',
+      },
+    );
+    const orphanList = orphanReader.listCandidates({ hostSessionId: 'orp-host' });
+    expect(orphanList.map((c) => c.sessionId)).toEqual(['orp-sib', 'orp-hot']);
+    expect(orphanList[0]?.sameFamily).toBe(true);
+    expect(orphanList[1]?.sameFamily).toBeUndefined();
+  });
 });

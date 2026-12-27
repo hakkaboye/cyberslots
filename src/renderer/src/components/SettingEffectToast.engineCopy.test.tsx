@@ -142,14 +142,14 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
   }
 
   it('★ 热切引擎显示「已热切」文案', () => {
-    for (const engine of ['claude', 'omp', 'pi', 'antigravity', 'opencode', 'dsh'] as const) {
+    for (const engine of ['claude', 'omp', 'pi', 'opencode', 'dsh'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
   });
 
-  it('★ codex / kimi 默认配置显示「下次提问生效」', () => {
-    for (const engine of ['codex', 'kimi'] as const) {
+  it('★ codex / kimi / antigravity 默认配置显示「下次提问生效」', () => {
+    for (const engine of ['codex', 'kimi', 'antigravity'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelNextTurn);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelHot);
     }

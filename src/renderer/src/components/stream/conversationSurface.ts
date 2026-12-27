@@ -213,6 +213,7 @@ export const REGISTERED_PORTAL_RESET_OWNERS = [
   'src/renderer/src/components/Select.tsx',
   'src/renderer/src/components/UndoConfirmDialog.tsx',
   'src/renderer/src/components/Composer.tsx',
+  'src/renderer/src/components/composer/AutocompletePortal.tsx',
 ] as const;
 
 export function resolveSurfaceProfile(surface: UnifiedConversationSurface): ConversationSurfaceProfile {

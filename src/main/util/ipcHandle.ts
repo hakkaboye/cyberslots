@@ -22,6 +22,7 @@ import { checkChannelPayload, ipcBudgetFor, PerfBudgetViolationError, perfStrict
 import { IPC } from '@shared/ipc';
 import { PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
 import { PerfWindowRegistry, perfNow } from '@shared/perfWindow';
+import { cutText } from '@shared/text';
 import * as loggerModule from '../log/logger';
 
 const { log } = loggerModule;
@@ -298,8 +299,9 @@ export function handleIpc(
       return result;
     } catch (err) {
       if (err instanceof HarnessIsolationError) {
+        const reason = cutText(err.detail || err.message, 200);
         recordHarnessBoundary({ kind: 'denied', channel });
-        log.warn('harness', 'ipc denied by isolation policy', { channel });
+        log.warn('harness', 'ipc denied by isolation policy', { channel, reason });
         throw err;
       }
       if (err instanceof PerfBudgetViolationError) {

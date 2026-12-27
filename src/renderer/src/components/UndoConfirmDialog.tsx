@@ -73,14 +73,14 @@ export default function UndoConfirmDialog({
     closedRef.current = true;
     onClose();
   };
-  useEscClose(true, close);
   // 顶部通知位单槽仲裁（替代旧 airspace 右移避让）。进度卡支用；确认对话框支
-  // 走 ColumnOverlay 全屏遮罩，不占顶部槽位。
+  // 走 ColumnOverlay 全屏遮罩（由 LayerSurface onEscape 注册到 layer 栈），不占顶部槽位。
   // 失败态（error）**不参与仲裁**：错误展示是持久面，不能被「Toast 正占槽」压住
   // （否则同一失败会先 toast、3s 后再补一张卡，重复且抖动）。故只在 busy（纯进行中）
   // 时请求槽位。
   const granted = useTopOverlaySlot('undo', busy && !error);
   const showProgressCard = Boolean((busy || error) && (granted || error));
+  useEscClose(showProgressCard, close);
   // 进度卡与右侧 dock 原生 WebContentsView 真实相交时才登记 airspace reason。
   useAirspaceIntersection(progressRef, showProgressCard, 'popover', 'undo.progress');
 
@@ -148,7 +148,13 @@ export default function UndoConfirmDialog({
 
   const skippedEntries = preview?.skipped ? Object.entries(preview.skipped) : [];
   return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={close}>
+    <ColumnOverlay
+      z="z-40"
+      source="undo.confirm"
+      onEscape={close}
+      className="flex items-center justify-center"
+      onClick={close}
+    >
       <div data-surface-role="dialog" onClick={(e) => e.stopPropagation()} className={`flex max-h-[70vh] ${COLUMN_DIALOG_WIDTH} flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in`}>
         <DialogHeader className="justify-between pb-3">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>

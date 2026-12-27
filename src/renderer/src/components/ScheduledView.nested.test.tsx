@@ -223,7 +223,7 @@ describe('ScheduledView.nested', () => {
     const thumb = document.body.querySelector('button[title="img.png"]') as HTMLButtonElement | null;
     expect(thumb).toBeTruthy();
     await act(async () => thumb!.click());
-    const lightbox = surface('column.overlay');
+    const lightbox = surface('media.lightbox');
     expect(lightbox.parentElement).toBe(windowRoot());
     expect(lightbox.dataset.layerScope).toBe('window');
     expect(lightbox.dataset.layerPriority).toBe('50');
@@ -232,7 +232,7 @@ describe('ScheduledView.nested', () => {
     expect(useAirspaceStore.getState().reasons.size).toBe(2);
     await pressEscape();
     await settleLeave();
-    expect(document.body.querySelector('[data-layer-source="column.overlay"]')).toBeNull();
+    expect(document.body.querySelector('[data-layer-source="media.lightbox"]')).toBeNull();
     expect(useChatStore.getState().shellView?.kind).toBe('cron');
     expect(useAirspaceStore.getState().reasons.size).toBe(1);
 

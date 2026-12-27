@@ -586,6 +586,8 @@ export type CommitOlderSliceParams = {
   minStart?: number;
   sessionId: string;
   auto?: boolean;
+  /** 是否在定位事务锁期内闸停本次提交（默认与 auto 同值；被动滚动预取可在已加载目标飞行中显式开启）。 */
+  gateDuringJump?: boolean;
   isJumpLocked?: () => boolean;
   onJumpLockedPending?: () => void;
   beforeApply: () => void;
@@ -596,13 +598,14 @@ export async function commitOlderSlice(
   params: CommitOlderSliceParams,
 ): Promise<{ outcome: OlderSliceCommitOutcome; added: RemoteMessage[] }> {
   const auto = params.auto === true;
+  const gateDuringJump = params.gateDuringJump ?? auto;
   const box: { outcome: OlderSliceCommitOutcome; added: RemoteMessage[] } = {
     outcome: 'race',
     added: [],
   };
   await params.enqueueWindowUpdate((cur) => {
     if (cur.sessionId !== params.sessionId) return null;
-    if (auto && params.isJumpLocked?.()) {
+    if (gateDuringJump && params.isJumpLocked?.()) {
       params.onJumpLockedPending?.();
       box.outcome = 'gated';
       return null;
@@ -678,6 +681,8 @@ export function finishOlderLoadCycle(p: FinishOlderLoadParams): void {
 export type SessionOlderPageLoadParams = {
   opts: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' };
   sessionId: string;
+  /** 向上翻页下界（分支会话传 forkSeedCount，默认 0）。 */
+  minStart?: number;
   isOpActive: () => boolean;
   getWindow: () => MessageWindow;
   isLoading: () => boolean;
@@ -687,6 +692,10 @@ export type SessionOlderPageLoadParams = {
   failRefs: OlderFailRefs;
   isJumpLocked: () => boolean;
   onJumpLockedPending: () => void;
+  /** 目标已在当前 DOM 飞行中时为 true，用于闸停在途被动滚动预取（trigger==='scroll' && !manual），不拦未加载补页与自救页。 */
+  isJumpScrollPrefetchLocked?: () => boolean;
+  /** 被动滚动预取被定位事务闸停时的记录回调（缺省回退 onJumpLockedPending）。 */
+  onJumpScrollPrefetchPending?: () => void;
   getPageLimit: () => number;
   fetchPage: (
     fetchStart: number,
@@ -715,10 +724,23 @@ export type SessionOlderPageLoadParams = {
 export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Promise<void> {
   const auto = p.opts.auto === true;
   const manual = p.opts.manual === true;
+  const minStart = p.minStart ?? 0;
+  const isScrollPrefetch = p.opts.trigger === 'scroll' && !manual;
+  const isGatedByJump = (): boolean =>
+    (auto && p.isJumpLocked()) || (isScrollPrefetch && (p.isJumpScrollPrefetchLocked?.() ?? false));
+  const markJumpPending = (): void => {
+    if (isScrollPrefetch && p.onJumpScrollPrefetchPending) p.onJumpScrollPrefetchPending();
+    else p.onJumpLockedPending();
+  };
   if (manual) resetOlderFailure(p.failRefs);
   const initialSnap = p.getWindow();
-  if (p.isLoading() || initialSnap.sessionId !== p.sessionId || !hasOlderMessages(initialSnap)) return;
+  if (p.isLoading() || initialSnap.sessionId !== p.sessionId || !hasOlderMessages(initialSnap, minStart)) return;
   if (auto && !shouldAutoWarmOlder(initialSnap)) return;
+  if (isGatedByJump()) {
+    markJumpPending();
+    return;
+  }
+  if (isScrollPrefetch && p.isJumpLocked()) return;
   if (
     p.opts.trigger === 'scroll' &&
     !manual &&
@@ -741,7 +763,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
       let stepAdvanced = false;
       for (let raceAttempt = 0; raceAttempt <= OLDER_RACE_MAX_RETRIES; raceAttempt++) {
         const snap = p.getWindow();
-        if (!p.isOpActive() || snap.sessionId !== p.sessionId || !hasOlderMessages(snap)) {
+        if (!p.isOpActive() || snap.sessionId !== p.sessionId || !hasOlderMessages(snap, minStart)) {
           stepDone = true;
           break;
         }
@@ -749,27 +771,32 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (auto && p.isJumpLocked()) {
-          p.onJumpLockedPending();
+        if (isGatedByJump()) {
+          markJumpPending();
           stepDone = true;
           break;
         }
         const chunk = p.getPageLimit();
-        const gap = snap.gap;
-        const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(0, snap.start - chunk);
+        const gap = snap.gap != null && snap.gap.end > minStart ? snap.gap : undefined;
+        const fetchStart = gap ? Math.max(minStart, gap.start, gap.end - chunk) : Math.max(minStart, snap.start - chunk);
         const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
         if (limit <= 0) {
           stepDone = true;
           break;
         }
-        const page = await p.fetchPage(fetchStart, limit, olderPageAnchorId(snap), snap.total);
+        const rawPage = await p.fetchPage(fetchStart, limit, olderPageAnchorId(snap), snap.total);
         if (!p.isOpActive()) return;
-        if (page?.anchorMissing) {
+        if (isGatedByJump()) {
+          markJumpPending();
+          stepDone = true;
+          break;
+        }
+        if (rawPage?.anchorMissing) {
           const resynced = await p.onAnchorMissing?.();
           if (!p.isOpActive()) return;
           if (resynced) {
             loadedAny = true;
-            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
             stepDone = true;
             break;
           }
@@ -777,20 +804,21 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (!page) {
+        if (!rawPage) {
           failed = true;
           stepDone = true;
           break;
         }
+        const page = minStart > 0 ? clampOlderPageToMinStart(rawPage, minStart) : rawPage;
         if (page.items.length > 0) p.onFetched(page.items);
         if (!(await p.waitForIdle(snap, fetchStart, page.items, page.start))) {
           if (!p.isOpActive() || p.getWindow().sessionId !== p.sessionId) return;
-          if (auto && p.isJumpLocked()) {
-            p.onJumpLockedPending();
+          if (isGatedByJump()) {
+            markJumpPending();
             stepDone = true;
             break;
           }
-          if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+          if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
           failed = true;
           stepDone = true;
           break;
@@ -802,10 +830,12 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           items: page.items,
           pageTotal: page.total,
           resolvedStart: page.start,
+          minStart,
           sessionId: p.sessionId,
           auto,
-          isJumpLocked: p.isJumpLocked,
-          onJumpLockedPending: p.onJumpLockedPending,
+          gateDuringJump: auto || isScrollPrefetch,
+          isJumpLocked: isGatedByJump,
+          onJumpLockedPending: markJumpPending,
           beforeApply: () => p.beforeApply(!!gap),
         });
         if (commit.outcome === 'applied') {
@@ -825,7 +855,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+        if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
         failed = true;
         stepDone = true;
         break;
@@ -835,7 +865,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
       visibleSteps += 1;
       if (!ensureVisible || baselineVisible < 0 || !p.getVisibleItemCount) break;
       const curWin = p.getWindow();
-      if (!hasOlderMessages(curWin) || p.getVisibleItemCount(curWin) > baselineVisible) break;
+      if (!hasOlderMessages(curWin, minStart) || p.getVisibleItemCount(curWin) > baselineVisible) break;
     }
     if (allAdded.length > 0) p.onAppliedItems(allAdded);
   } catch {
@@ -915,6 +945,7 @@ export async function runSessionOlderRangeLoad(p: SessionOlderRangeLoadParams): 
       return;
     }
     if (!(await p.waitForIdle(snap, 0, range.items, range.start))) {
+      if (p.auto && p.isJumpLocked()) p.onJumpLockedPending();
       failed = p.isOpActive() && p.getWindow().sessionId === p.sessionId && !(p.auto && p.isJumpLocked());
       return;
     }
