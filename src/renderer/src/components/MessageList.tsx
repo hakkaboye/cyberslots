@@ -35,7 +35,7 @@ import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { ActivityPreview, ActivityWindow } from './stream/ActivityWindow';
 import { ToolImages } from './stream/leaves/ToolImages';
 import { ToolRow } from './stream/ToolRow';
-import { StreamFoldContext, useFoldDefaults } from './stream/StreamFoldContext';
+import { SessionCwdContext, StreamFoldContext, useFoldDefaults } from './stream/StreamFoldContext';
 import {
   EngineLabelsContext,
   SessionEffortContext,
@@ -120,6 +120,7 @@ function MessageList({
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
+  const sessionCwd = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.cwd);
   const sessionEngine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
   const sessionModelId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.modelId);
   const sessionCodexProviderId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.codexProviderId);
@@ -340,6 +341,7 @@ function MessageList({
       <EngineLabelsContext.Provider value={labelsCtxValue}>
         <SessionEffortContext.Provider value={effortCtxValue}>
           <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
+            <SessionCwdContext.Provider value={sessionCwd}>
             <StreamFoldContext.Provider value={fold}>
               {items.map((it) =>
                 it.type === 'msg' ? (
@@ -397,6 +399,7 @@ function MessageList({
               {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages, { turnActive }) && <ActivityIndicator />}
               {!disableTranscriptHost && <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />}
             </StreamFoldContext.Provider>
+            </SessionCwdContext.Provider>
           </UserBubbleStatusContext.Provider>
         </SessionEffortContext.Provider>
       </EngineLabelsContext.Provider>

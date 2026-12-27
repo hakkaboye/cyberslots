@@ -17,6 +17,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from '../../RowIconSlot';
 import { Collapsible } from './Collapsible';
 import { ToolLine } from './ToolLine';
+import { useSessionCwd } from '../StreamFoldContext';
 
 export function SnapshotRun({
   entries,
@@ -34,8 +35,9 @@ export function SnapshotRun({
   useEffect(() => {
     if (containsHighlight) setOpen(true);
   }, [containsHighlight, highlightNonce]);
+  const cwd = useSessionCwd();
   const lead = entries[0]!;
-  const { verb, object } = toolLabel(lead);
+  const { verb, object } = toolLabel(lead, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   const failed = entries.some((e) => e.status === 'failed');
   return (

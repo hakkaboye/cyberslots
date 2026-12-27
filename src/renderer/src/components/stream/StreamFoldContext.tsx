@@ -21,6 +21,14 @@ export function useFoldDefaults(): FoldDefaults {
   return useContext(StreamFoldContext);
 }
 
+/** 当前会话工作目录通道（用于展示层剥离与会话 cwd 等价的 `cd <cwd>` 前缀，不影响原始命令）。 */
+export const SessionCwdContext = createContext<string | undefined>(undefined);
+
+/** 读当前消息流所属会话的 cwd（未注入 Provider 时返回 undefined）。 */
+export function useSessionCwd(): string | undefined {
+  return useContext(SessionCwdContext);
+}
+
 /** 跨视图会话跳转通道（总控台内点击流内文件/变更/链接时先切入完整会话，避免 RightDock 不可见）。 */
 export const StreamNavigateContext = createContext<((sessionId: string) => void) | undefined>(undefined);
 

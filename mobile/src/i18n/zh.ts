@@ -326,6 +326,8 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   shellBgReceiptEmpty: '已派发至后台执行（暂无输出）',
   shellLogLabel: '日志',
   shellCopyLog: '复制日志路径',
+  shellShowRaw: '查看原文',
+  shellHideRaw: '隐藏 cd',
   subagentDetached: '已派发 · 不再跟踪',
   subagentDetachedTip: '引擎不提供该子代理的逐任务终态事件：本应用只能确认派发成功，结果由主代理转述，不会自动接续。',
   subagentDetachedNote: '引擎不提供该子代理的终态与内部过程：本应用只能确认派发成功，结果以主代理转述为准。',

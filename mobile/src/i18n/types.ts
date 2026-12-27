@@ -345,6 +345,8 @@ export interface MobileOnlyTranslations {
   shellBgReceiptEmpty: string;
   shellLogLabel: string;
   shellCopyLog: string;
+  shellShowRaw: string;
+  shellHideRaw: string;
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;

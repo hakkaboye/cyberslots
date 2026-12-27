@@ -326,6 +326,8 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   shellBgReceiptEmpty: 'Dispatched to background (no output yet)',
   shellLogLabel: 'Log',
   shellCopyLog: 'Copy log path',
+  shellShowRaw: 'View raw',
+  shellHideRaw: 'Hide cd',
   subagentDetached: 'Dispatched · not tracked',
   subagentDetachedTip: 'The engine exposes no per-subagent terminal event: this app only confirms dispatch; the result is relayed by the main agent and will not auto-continue.',
   subagentDetachedNote: 'No terminal event or inner stream is available for this subagent: this app only confirms dispatch; the result comes from the main agent.',
