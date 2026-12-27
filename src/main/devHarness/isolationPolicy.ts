@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isSafeCronTaskId } from '@shared/cronTaskId';
 import { IPC } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 
@@ -21,6 +22,8 @@ interface HarnessWorkspaceAccess {
   userDataDir: string;
   metaOf(sessionId: string): SessionMeta | undefined;
   workspaceFoldersById(workspaceId: string): readonly string[] | undefined;
+  terminalExists?(id: string): boolean;
+  cronTaskExists?(id: string): boolean;
 }
 
 interface HarnessIsolationState {
@@ -32,8 +35,10 @@ interface HarnessIsolationState {
   inFlight: number;
   ownedSessions: Map<string, OwnedSession>;
   ownedRaces: Map<string, OwnedSession>;
-  /** 本 boot 内经 Harness 放行创建的桌面终端 id（后续 input/resize/dispose 仅认已登记 id）。 */
+  /** 经 Harness 放行创建的桌面终端 id（handler 成功后登记，dispose 成功后移除）。 */
   ownedTerminals: Set<string>;
+  /** 经 Harness 放行创建的定时任务 id（handler 成功后登记并持久化，cronDelete 成功后移除）。 */
+  ownedCronIds: Set<string>;
   workspaceAccess?: HarnessWorkspaceAccess;
 }
 
@@ -49,6 +54,7 @@ let state: HarnessIsolationState = {
   ownedSessions: new Map(),
   ownedRaces: new Map(),
   ownedTerminals: new Set(),
+  ownedCronIds: new Set(),
 };
 
 export class HarnessIsolationError extends Error {
@@ -140,6 +146,7 @@ export function configureHarnessIsolation(input: { bootId: string; profileDir: s
     ownedSessions: new Map(),
     ownedRaces: new Map(),
     ownedTerminals: new Set(),
+    ownedCronIds: new Set(),
   };
 }
 
@@ -522,14 +529,18 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     checkSettingsPatch(channel, args[0]);
     return;
   }
-  // 交互终端受控放行：cwd 必须落在沙盒内；带 owner 时须为自有会话；后续 input/resize/dispose
-  // 只认本 boot 已建档的终端 id（未知 id 一律硬拒，不放开任意 shell 写入面）。
+  // 交互终端受控放行：cwd 必须落在沙盒内；无论是否传 owner，只要 id 是未归属的既有终端一律拒绝
+  // （防止带合法自有 owner 碰撞杀掉或劫持存量终端）。登记与注销统一推迟到 trackHarnessIpcResult。
   if (channel === IPC.terminalCreate) {
     const [id, cwd, owner] = args;
-    if (typeof id !== 'string' || !id || id.length > 128) deny(channel, 'invalid terminal id');
+    if (typeof id !== 'string' || !id || id.length > 128 || id.startsWith('remote:')) deny(channel, 'invalid terminal id');
     requireSandboxPath(channel, cwd);
-    if (owner !== undefined) requireOwnedSessionId(channel, typeof owner === 'string' ? owner : undefined);
-    state.ownedTerminals.add(id);
+    if (owner !== undefined) {
+      requireOwnedSessionId(channel, typeof owner === 'string' ? owner : undefined);
+    }
+    if (!state.ownedTerminals.has(id) && state.workspaceAccess?.terminalExists?.(id)) {
+      deny(channel, 'cannot collide with an unowned existing terminal');
+    }
     return;
   }
   if (channel === IPC.terminalInput) {
@@ -558,6 +569,39 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
   if (channel === IPC.terminalDispose) {
     const [id] = args;
     requireOwnedTerminalId(channel, id);
+    return;
+  }
+  // cron.start() 在 Harness 下已由 main/index.ts 显式禁用且 cronRunNow 不在白名单内，
+  // 这里严守任务 id 合法性（拒空串/'new' 与保留名 '_unsafe'）、禁覆写未归属存量任务、
+  // 并逐项校验 sessionId / sessionIds 全量归属；所有权登记/注销推迟到 trackHarnessIpcResult。
+  if (channel === IPC.cronSave) {
+    const task = args[0] as Record<string, unknown> | undefined;
+    if (!task || typeof task !== 'object' || Array.isArray(task)) deny(channel, 'cron task must be an object');
+    const taskId = task.id;
+    if (typeof taskId !== 'string' || !taskId || taskId === 'new' || taskId.length > 128 || !isSafeCronTaskId(taskId)) {
+      deny(channel, 'cron task requires an explicit safe non-reserved id in Harness mode');
+    }
+    if (!state.ownedCronIds.has(taskId) && state.workspaceAccess?.cronTaskExists?.(taskId)) {
+      deny(channel, 'cannot overwrite an unowned existing cron task');
+    }
+    if (task.cwd !== undefined && task.cwd !== '') requireSandboxPath(channel, task.cwd);
+    if (task.workspaceId !== undefined) requireWorkspaceFolders(channel, task.workspaceId);
+    checkPathArray(channel, task.attachments);
+    if (task.sessionId !== undefined && task.sessionId !== '') {
+      requireOwnedSessionId(channel, typeof task.sessionId === 'string' ? task.sessionId : undefined);
+    }
+    if (task.sessionIds !== undefined) {
+      if (!Array.isArray(task.sessionIds)) deny(channel, 'sessionIds must be an array');
+      for (const item of task.sessionIds) {
+        if (typeof item !== 'string' || !item) deny(channel, 'sessionIds entries must be non-empty session id strings');
+        requireOwnedSessionId(channel, item);
+      }
+    }
+    return;
+  }
+  if (channel === IPC.cronDelete) {
+    const id = args[0];
+    if (typeof id !== 'string' || !state.ownedCronIds.has(id)) deny(channel, 'cron task is not owned by the active Harness profile');
     return;
   }
   // 停靠内置浏览器受控放行：仅放行自有会话的停靠视图生命周期与冻帧 IPC；
@@ -822,7 +866,6 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     channel.startsWith('worktree:') ||
     channel.startsWith('workspace:') ||
     channel.startsWith('extension:skill-') ||
-    channel.startsWith('terminal:') ||
     channel.startsWith('xagent:') ||
     channel.startsWith('session-link:') ||
     (channel.startsWith('html-preview:') &&
@@ -1142,8 +1185,38 @@ export function trackHarnessRpcResult(method: string, result: unknown): void {
   }
 }
 
-export function trackHarnessIpcResult(channel: string, result: unknown): void {
+export function trackHarnessIpcResult(channel: string, result: unknown, args?: unknown[]): void {
   if (!harnessEnabled()) return;
+  if (channel === IPC.terminalCreate) {
+    const id = args?.[0];
+    if (typeof id === 'string' && id) state.ownedTerminals.add(id);
+    return;
+  }
+  if (channel === IPC.terminalDispose) {
+    const id = args?.[0];
+    if (typeof id === 'string' && id) state.ownedTerminals.delete(id);
+    return;
+  }
+  if (channel === IPC.cronSave) {
+    const task = args?.[0] as { id?: unknown } | undefined;
+    const taskId = typeof task?.id === 'string' && task.id && task.id !== 'new' && task.id.length <= 128 && isSafeCronTaskId(task.id)
+      ? task.id
+      : undefined;
+    const confirmedInResult =
+      Array.isArray(result) && result.some((item) => item && typeof item === 'object' && (item as { id?: unknown }).id === taskId);
+    if (taskId && confirmedInResult) {
+      state.ownedCronIds.add(taskId);
+      ownershipListener?.();
+    }
+    return;
+  }
+  if (channel === IPC.cronDelete) {
+    const id = args?.[0];
+    if (typeof id === 'string' && id && state.ownedCronIds.delete(id)) {
+      ownershipListener?.();
+    }
+    return;
+  }
   if (channel === IPC.raceCreate) {
     const raceId = resultRaceId(result);
     if (raceId) {
@@ -1186,6 +1259,13 @@ export function seedHarnessOwnedRaces(ids: readonly unknown[]): void {
   }
 }
 
+export function seedHarnessOwnedCrons(ids: readonly unknown[]): void {
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id || id === 'new' || id.length > 128 || !isSafeCronTaskId(id)) continue;
+    state.ownedCronIds.add(id);
+  }
+}
+
 export function setHarnessOwnershipListener(listener: (() => void) | undefined): void {
   ownershipListener = listener;
 }
@@ -1196,6 +1276,10 @@ export function harnessOwnedSessionIds(): string[] {
 
 export function harnessOwnedRaceIds(): string[] {
   return [...state.ownedRaces.keys()].sort();
+}
+
+export function harnessOwnedCronIds(): string[] {
+  return [...state.ownedCronIds].sort();
 }
 
 export function beginHarnessIpc(): void {

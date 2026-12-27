@@ -1969,7 +1969,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const usedReactKeys = new Set<string>();
 
   return (
-    <div className="flex h-full flex-col">
+    <div data-testid="mobile-session-page" className="flex h-full flex-col">
       <SessionHeader
         session={session}
         dshModeLabel={dshModeLabel}

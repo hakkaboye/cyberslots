@@ -1391,6 +1391,7 @@ function TermRailButton({
       <Tip content={title} side="left">
       <button
         ref={btnRef}
+        data-testid="rail-terminal-btn"
         onClick={() => {
           if (open) setOpen(false);
           else if (onClick() === 'menu') setOpen(true);

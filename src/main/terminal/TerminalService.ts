@@ -261,6 +261,11 @@ export class TerminalService implements TerminalAgentHost {
     return this.sessions.has(id);
   }
 
+  /** live 或 exitedReplays 中是否存在该 id（供 Harness terminalCreate 防碰撞既有终端与历史/owner）。 */
+  hasLiveOrExited(id: string): boolean {
+    return this.sessions.has(id) || this.exitedReplays.has(id);
+  }
+
   /** 读回放缓存（attach 只读查看时重建手机端滚动历史）；不存在返回 undefined。 */
   replayOf(id: string): string | undefined {
     return this.sessions.get(id)?.replay;

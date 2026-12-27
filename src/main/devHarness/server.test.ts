@@ -252,23 +252,27 @@ describe('DevHarnessServer HTTP 契约', () => {
     });
   });
 
-  it('持久化并恢复 ownedRaces，且兼容旧台账仅含 sessions 字段', async () => {
+  it('持久化并恢复 ownedRaces 与 ownedCronIds，且兼容旧台账仅含 sessions 字段', async () => {
     writeFileSync(join(root, 'harness-owned-sessions.json'), JSON.stringify({ sessions: ['legacy-s1'] }));
     const info = await start();
     expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['legacy-s1', 'm'])).not.toThrow();
     trackHarnessIpcResult(IPC.raceCreate, { id: 'persisted-race-1' });
+    trackHarnessIpcResult(IPC.cronSave, [{ id: 'persisted-cron-1' }], [{ id: 'persisted-cron-1' }]);
     await server!.close();
     server = undefined;
     const saved = JSON.parse(readFileSync(join(root, 'harness-owned-sessions.json'), 'utf8')) as {
       sessions: string[];
       races: string[];
+      crons: string[];
     };
     expect(saved.sessions).toContain('legacy-s1');
     expect(saved.races).toContain('persisted-race-1');
+    expect(saved.crons).toContain('persisted-cron-1');
     expect(info.bootId).toBe('boot-test');
 
     await start();
     expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['persisted-race-1'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['persisted-cron-1'])).not.toThrow();
   });
 
   it('POST/GET/DELETE /race/script 严格校验并在关闭时清空队列', async () => {

@@ -6730,6 +6730,24 @@
         "src/main/engine/session/sessionSwitchCoordinator.ts",
         "src/main/engine/session/sessionPersistenceHelpers.ts"
       ]
+    },
+    "896": {
+      "kind": "process",
+      "verify": [
+        "test/ciGuard.test.ts",
+        "test/platformArchitecture.contract.test.ts",
+        "scripts/run-gates.mjs",
+        "scripts/ci-rolling-push.mjs"
+      ],
+      "owner": [
+        ".github/workflows/release.yml",
+        ".github/workflows/ci.yml",
+        "package.json",
+        "scripts/run-gates.mjs",
+        "scripts/ci-rolling-push.mjs",
+        "scripts/lib/buildChannel.mjs",
+        ".agents/skills/release/SKILL.md"
+      ]
     }
   }
 }

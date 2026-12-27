@@ -101,18 +101,28 @@ describe('Harness recorder 结论与证据', () => {
     expect(report).toContain('real action failure');
   });
 
-  it('成功截图和预期失败截图进入 manifest，均不制造假失败', async () => {
+  it('成功截图和预期失败截图进入 manifest（相对路径 + size + sha256 + 脱敏 pageUrl），均不制造假失败', async () => {
     const run = await beginRun(paths, instance, 'screenshot');
-    const page = { url: () => 'http://127.0.0.1:7777/' };
+    const page = { url: () => 'http://127.0.0.1:7777/index.html?token=secret-query#frag' };
     const successful = await recordArtifact(run, page, 'visual', { action: 'screenshot' });
     const expected = await recordFailureArtifact(run, page, 'intentional-negative', { expected: true, action: 'negative' });
     await finishRun(run, true);
     const manifest = JSON.parse(await readFile(run.manifestFile, 'utf8'));
     expect(manifest.ok).toBe(true);
-    expect(manifest.artifacts).toEqual([successful, expected]);
+    expect(manifest.artifacts).toHaveLength(2);
+    expect(manifest.artifacts.every((entry: string) => entry.startsWith('artifacts/') && !entry.includes(root))).toBe(true);
+    expect(successful).toContain(join(run.dir, 'artifacts'));
+    expect(expected).toContain(join(run.dir, 'artifacts'));
     expect(manifest.artifactRecords).toHaveLength(2);
-    expect(manifest.artifactRecords[0]).toMatchObject({ action: 'screenshot', pageUrl: 'http://127.0.0.1:7777/', expectedFailure: false });
-    expect(manifest.artifactRecords[1]).toMatchObject({ action: 'negative', expectedFailure: true });
+    expect(manifest.artifactRecords[0]).toMatchObject({
+      action: 'screenshot',
+      pageUrl: 'http://127.0.0.1:7777/index.html',
+      expectedFailure: false,
+      size: 8,
+    });
+    expect(manifest.artifactRecords[0].sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(manifest.artifactRecords[0].pageUrl).not.toContain('secret-query');
+    expect(manifest.artifactRecords[1]).toMatchObject({ action: 'negative', expectedFailure: true, size: 8 });
     expect(manifest.failureReasons).toEqual([]);
   });
 

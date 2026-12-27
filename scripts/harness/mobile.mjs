@@ -246,9 +246,14 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
     detached: process.platform !== 'win32',
     stdio: 'ignore',
   });
+  let viteSpawnError;
+  vite?.on('error', (err) => {
+    viteSpawnError = err;
+  });
   let viteIdentity = reuseVite?.viteIdentity;
   let retainedDeviceId = existing?.deviceId;
   let pairedDeviceId;
+  let pairingComplete = false;
   let browser;
   let page;
   let mobileRun;
@@ -262,9 +267,16 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
       retainedDeviceId = undefined;
     }
     if (vite) {
+      if (viteSpawnError) throw viteSpawnError;
       viteIdentity = await processIdentity(vite.pid);
+      if (viteSpawnError) throw viteSpawnError;
       if (!viteIdentity) throw new Error(`Cannot establish mobile Vite identity for pid ${vite.pid}`);
-      await waitHttp(url);
+      await Promise.race([
+        waitHttp(url),
+        new Promise((_, reject) => {
+          vite.once('error', reject);
+        }),
+      ]);
     }
     const args = [];
     if (pair) {
@@ -320,6 +332,7 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
         retainedDeviceId = deviceId;
         await writeJsonAtomic(stateFilePath, { ...state, deviceId });
       });
+      pairingComplete = true;
       retainedDeviceId = pairedDeviceId;
       state.paired = true;
       state.deviceId = pairedDeviceId;
@@ -327,7 +340,7 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
     }
     if (onPage) await onPage(page, { desktopInstance, paths });
     if (screenshot) {
-      const dir = mobileRun ? join(mobileRun.dir, 'artifacts') : join(ROOT, '.dev', 'test-runs', state.runId, 'artifacts');
+      const dir = mobileRun ? join(mobileRun.dir, 'artifacts') : join(paths.runsDir, state.runId, 'artifacts');
       await mkdir(dir, { recursive: true });
       const file = join(dir, 'mobile-sim.png');
       await page.screenshot({ path: file, fullPage: true });
@@ -372,7 +385,28 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
           .catch(() => undefined);
       }
       if (page) {
-        await recordFailureArtifact(mobileRun, page, 'mobile-failure', { action: pair ? 'mobile:pair' : 'mobile:up' }).catch((cleanupError) => cleanupErrors.push(cleanupError));
+        if (pair && !pairingComplete) {
+          // 配对尚未完成或仍停留在配对过渡态时，页面 textarea 可能仍含实时配对码；显式遮罩且仅在截图落盘并登记成功后保留。
+          const maskedFile = join(mobileRun.dir, 'artifacts', `mobile-failure-${Date.now()}.png`);
+          await mkdir(join(mobileRun.dir, 'artifacts'), { recursive: true }).catch(() => undefined);
+          const shotOk = await page
+            .screenshot({ path: maskedFile, fullPage: false, mask: [page.locator('textarea')] })
+            .then(() => true, () => false);
+          if (shotOk) {
+            const recordedOk = await recordFailureArtifact(mobileRun, page, 'mobile-failure', { file: maskedFile, action: pair ? 'mobile:pair' : 'mobile:up' }).then(
+              () => true,
+              (cleanupError) => {
+                cleanupErrors.push(cleanupError);
+                return false;
+              },
+            );
+            if (!recordedOk) await rm(maskedFile, { force: true }).catch(() => undefined);
+          } else {
+            await rm(maskedFile, { force: true }).catch(() => undefined);
+          }
+        } else {
+          await recordFailureArtifact(mobileRun, page, 'mobile-failure', { action: pair ? 'mobile:pair' : 'mobile:up' }).catch((cleanupError) => cleanupErrors.push(cleanupError));
+        }
       }
     }
     await browser?.close().catch((cleanupError) => cleanupErrors.push(cleanupError));
@@ -382,22 +416,30 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
         (cleanupError) => cleanupErrors.push(cleanupError),
       );
     }
+    let viteTerminated = false;
     if (vite) {
-      if (viteIdentity) await terminateProcessTree(vite.pid, viteIdentity).catch((cleanupError) => cleanupErrors.push(cleanupError));
-      else if (vite.pid) await terminateUnverifiedProcess(vite.pid).catch((cleanupError) => cleanupErrors.push(cleanupError));
+      if (viteIdentity) {
+        viteTerminated = await terminateProcessTree(vite.pid, viteIdentity).then(() => true, (cleanupError) => { cleanupErrors.push(cleanupError); return false; });
+      } else if (vite.pid) {
+        viteTerminated = await terminateUnverifiedProcess(vite.pid).then(() => true, (cleanupError) => { cleanupErrors.push(cleanupError); return false; });
+      }
     }
     {
       const recovery = {
         ...(existing ?? {}),
         runId: existing?.runId ?? nowId('mobile-sim'),
         url,
-        vitePid: reuseVite?.vitePid ?? vite?.pid,
-        viteIdentity,
+        vitePid: viteTerminated ? undefined : (reuseVite?.vitePid ?? vite?.pid),
+        viteIdentity: viteTerminated ? undefined : viteIdentity,
         mode: 'chromium-mobile-simulation (not a physical device)',
         screenshot: existing?.screenshot ?? null,
         readySelector: '#root > *',
         paired: false,
       };
+      if (viteTerminated) {
+        delete recovery.vitePid;
+        delete recovery.viteIdentity;
+      }
       if (retainedDeviceId) recovery.deviceId = retainedDeviceId;
       else delete recovery.deviceId;
       await writeJsonAtomic(stateFilePath, recovery).catch((cleanupError) => cleanupErrors.push(cleanupError));

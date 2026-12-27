@@ -897,4 +897,27 @@ describe('TerminalService Agent 生命周期与 metadata', () => {
     });
     expect(service.listAgentTerminals('owner')).toHaveLength(64);
   });
+
+  it('hasLiveOrExited 覆盖 live 与 exitedReplays，dispose 与 FIFO 淘汰后返回 false（不改变 has 的 live 语义）', () => {
+    const service = new TerminalService();
+    const first = queuePty();
+    service.create('t-check', tmp, 'owner-a');
+    expect(service.has('t-check')).toBe(true);
+    expect(service.hasLiveOrExited('t-check')).toBe(true);
+
+    first.emitExit(0);
+    expect(service.has('t-check')).toBe(false);
+    expect(service.hasLiveOrExited('t-check')).toBe(true);
+
+    service.dispose('t-check');
+    expect(service.hasLiveOrExited('t-check')).toBe(false);
+
+    for (let i = 0; i < 65; i++) {
+      const fake = queuePty();
+      service.create(`ev-${String(i).padStart(3, '0')}`, tmp);
+      fake.emitExit(0);
+    }
+    expect(service.hasLiveOrExited('ev-000')).toBe(false);
+    expect(service.hasLiveOrExited('ev-064')).toBe(true);
+  });
 });

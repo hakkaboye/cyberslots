@@ -32,6 +32,8 @@ let sandbox = '';
 let userData = '';
 let sessionMetas = new Map<string, SessionMeta>();
 let workspaceFolders = new Map<string, string[]>();
+let existingTerminals = new Set<string>();
+let existingCronIds = new Set<string>();
 let defaultAppDescriptor: PropertyDescriptor | undefined;
 
 function makeMeta(id: string, cwd: string, extra: Partial<SessionMeta> = {}): SessionMeta {
@@ -66,11 +68,15 @@ beforeEach(() => {
   userData = join(root, 'userdata');
   sessionMetas = new Map();
   workspaceFolders = new Map();
+  existingTerminals = new Set();
+  existingCronIds = new Set();
   configureHarnessIsolation({ bootId: 'boot-test', profileDir: root, sandboxDir: sandbox });
   configureHarnessWorkspaceAccess({
     userDataDir: userData,
     metaOf: (sessionId) => sessionMetas.get(sessionId),
     workspaceFoldersById: (workspaceId) => workspaceFolders.get(workspaceId),
+    terminalExists: (id) => existingTerminals.has(id),
+    cronTaskExists: (id) => existingCronIds.has(id),
   });
 });
 
@@ -93,21 +99,72 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.systemThemeGet, [])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.themeSync, [{ mode: 'light' }])).not.toThrow();
 
-    // 未拥有会话 / 越界 cwd / 未登记终端 id 一律硬拒
+    // 未拥有会话 / 越界 cwd / 未登记终端 id / 缺 owner 或带 owner 碰撞既有终端 一律硬拒
+    existingTerminals.add('preexisting-term');
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['preexisting-term', sandbox])).toThrow(HarnessIsolationError);
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['preexisting-term', sandbox, 'owned-session'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 's1'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', '/real-project', 'owned-session'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).toThrow(HarnessIsolationError);
 
-    // 自有会话 + 沙盒 cwd 建档后，仅该终端 id 的 input/resize/dispose 放行
-    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
+    // handler 失败（未调用 trackHarnessIpcResult）不得预登记终端 id
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t-fail', sandbox, 'owned-session'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t-fail', 'ls\n'])).toThrow(HarnessIsolationError);
+
+    // 自有会话 + 沙盒 cwd 成功建档后，仅该终端 id 的 input/resize/dispose 放行；dispose 成功后立即失效
     expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 'owned-session'])).not.toThrow();
+    trackHarnessIpcResult(IPC.terminalCreate, '', ['t1', sandbox, 'owned-session']);
     expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 0, 24])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t2', 'ls\n'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t2'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t1'])).not.toThrow();
+    trackHarnessIpcResult(IPC.terminalDispose, undefined, ['t1']);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).toThrow(HarnessIsolationError);
+  });
+
+  it('cronSave/cronDelete 仅放行沙盒路径 + 全量自有会话 + 显式安全非保留 id，cronRunNow 保持拦截', () => {
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-cron-session' });
+    existingCronIds.add('preexisting-cron');
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: '', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'new', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: '_unsafe', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'preexisting-cron', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: '/real-project' }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionId: 'foreign' }])).toThrow(HarnessIsolationError);
+    // 多目标 sessionIds 逐项校验（严禁只校验第 0 项漏放第 1..N 项）
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: ['owned-cron-session', 'foreign'] }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: [{ sessionId: 'owned-cron-session' }] }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: [] }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['unowned-cron'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronRunNow, ['c1'])).toThrow(HarnessIsolationError);
+
+    // handler 失败（未调用 trackHarnessIpcResult）不得授予删除权
+    const failedTask = { id: 'cron-fail-1', cwd: sandbox, sessionId: 'owned-cron-session' };
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [failedTask])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-fail-1'])).toThrow(HarnessIsolationError);
+
+    const validTask = {
+      id: 'cron-e2e-1',
+      name: 'E2E',
+      cron: '0 9 * * *',
+      prompt: 'hi',
+      engine: 'kimi',
+      cwd: sandbox,
+      sessionId: 'owned-cron-session',
+      sessionIds: ['owned-cron-session'],
+      enabled: false,
+      createdAt: 1,
+    };
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [validTask])).not.toThrow();
+    trackHarnessIpcResult(IPC.cronSave, [validTask], [validTask]);
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-e2e-1'])).not.toThrow();
+    trackHarnessIpcResult(IPC.cronDelete, [], ['cron-e2e-1']);
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-e2e-1'])).toThrow(HarnessIsolationError);
   });
 
   it('文件写必须同时约束目标与自报 root，生产路径在调用前硬拒', () => {

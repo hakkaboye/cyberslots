@@ -464,6 +464,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     expect(cardRails.className).toContain('rounded-t-[9px]');
     expect(cardRails.className).not.toContain('border ');
     expect(cardRails.className).not.toContain('mx-3');
+    expect(cardRails.className).not.toContain('[&>*:last-child]:border-b-0');
     expect(cardContainer.querySelector<HTMLElement>('[data-composer-input]')!.className).toContain('px-[11px]');
     const cardBar = cardComposer.lastElementChild as HTMLElement;
     expect(cardBar.className).toContain('pl-1');
@@ -516,6 +517,7 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     const zoomRails = zoomComposer.previousElementSibling as HTMLElement;
     expect(zoomRails.getAttribute('data-top-rails')).toBe('stacked');
     expect(zoomRails.className).toContain('rounded-t-xl');
+    expect(zoomRails.className).toContain('[&>*:last-child]:border-b-0');
     const zoomBar = zoomComposer.lastElementChild as HTMLElement;
     expect(zoomBar.className).toContain('pr-2');
     expect(zoomBar.className).toContain('pb-2');

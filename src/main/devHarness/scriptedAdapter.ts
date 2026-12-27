@@ -16,6 +16,7 @@ interface ReplayPending {
   index: number;
   requestId: string;
   turnId: number;
+  lastToolCallId?: string;
 }
 
 interface SafeReplayEvent {
@@ -354,6 +355,8 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       if (item.type === 'turn.started') {
         if (activeTurn === undefined) {
           activeTurn = ++turn;
+          replayOpenToolIds = new Map();
+          pending.lastToolCallId = undefined;
           emit({ type: 'turn.started', turnId: activeTurn });
           emit({ type: 'session.status', status: 'running' });
         }
@@ -373,6 +376,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           type: 'turn.ended',
           turnId: activeTurn,
         } as unknown as EngineEvent);
+        pending.lastToolCallId = undefined;
         activeTurn = undefined;
         replayOpenToolIds = new Map();
         continue;
@@ -388,7 +392,21 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       if (activeTurn === undefined) continue;
       const data = { ...item.data };
       if (item.type === 'tool.upsert') {
-        data.toolCallId = resolveReplayToolCallId(data);
+        if (typeof data.toolCallId === 'string' && data.toolCallId) {
+          pending.lastToolCallId = data.toolCallId;
+        } else if (typeof data.toolName === 'string' && data.toolName) {
+          const resolved = resolveReplayToolCallId(data);
+          data.toolCallId = resolved;
+          pending.lastToolCallId = resolved;
+        } else if (pending.lastToolCallId) {
+          data.toolCallId = pending.lastToolCallId;
+        } else if (Object.keys(data).length > 0) {
+          const resolved = resolveReplayToolCallId(data);
+          data.toolCallId = resolved;
+          pending.lastToolCallId = resolved;
+        } else {
+          continue;
+        }
       }
       emit({
         ...data,

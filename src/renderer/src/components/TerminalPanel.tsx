@@ -669,6 +669,7 @@ export default function TerminalPanel({
     // （display:none→flex 会重新触发 animation）。
     <div
       ref={rootRef}
+      data-testid="terminal-panel"
       className={`${hidden ? 'hidden' : `panel-in flex${widthTransition ? ` ${widthTransition}` : ''}`} relative min-h-0 shrink-0 flex-col bg-bg-input`}
       style={{ width }}
     >

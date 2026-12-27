@@ -294,8 +294,8 @@ export function handleIpc(
         async () => fn(e, ...args),
         summarize === summarizeIpcArgs ? undefined : summarize,
       );
+      trackHarnessIpcResult(channel, result, args);
       guardResponsePayload(channel, result);
-      trackHarnessIpcResult(channel, result);
       return result;
     } catch (err) {
       if (err instanceof HarnessIsolationError) {
