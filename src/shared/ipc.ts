@@ -105,6 +105,24 @@ import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
+import type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+} from './gitShip';
+export type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+};
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type {
   RaceAdoptStrategy,
@@ -230,6 +248,10 @@ export const IPC = {
   worktreePendingSummary: 'worktree:pending-summary',
   /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
   worktreeQuickCommit: 'worktree:quick-commit',
+  gitSessionStatus: 'git:session-status',
+  gitCommitPlan: 'git:commit-plan',
+  gitCommit: 'git:commit',
+  gitPush: 'git:push',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
   /** 普通空闲会话派生隔离 worktree（预检 / 派生 / Plan 一键实施）。 */
@@ -893,6 +915,16 @@ export interface WorktreeMergePrecheckEntry {
    *  已跟踪修改）：不阻断 —— finalize 走「临时 stash → ff → apply 恢复」自动
    *  通道（行级冲突全回滚），面板如实披露将临时收起。 */
   baseAutoStashFiles?: string[];
+  /** 可选扩展字段（供统一 GitBranchChip 与推送感知复用，全部可选兼容旧宿主与移动端夹具）。 */
+  currentBranch?: string;
+  dirtyCount?: number;
+  pushAhead?: number;
+  pushBehind?: number;
+  hasUpstream?: boolean;
+  upstreamRemote?: string;
+  upstreamBranch?: string;
+  hasLocalCommit?: boolean;
+  pushMismatch?: boolean;
 }
 
 /** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
@@ -983,7 +1015,12 @@ export interface WorktreeQuickCommitEntry {
    *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
   status: 'done' | 'noop' | 'error';
   hash?: string;
+  postCommitTimeout?: boolean;
   error?: string;
+  code?: GitShipErrorCode;
+  stderrTail?: string;
+  detail?: string;
+  truncated?: boolean;
 }
 
 export interface WorktreeQuickCommitResult {
@@ -2128,6 +2165,11 @@ export interface CyberSlotsApi {
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
+  /** 轻量 Git 收口：只读状态 / 提交计划 / 提交 / 推送。 */
+  gitSessionStatus(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionGitStatus>;
+  gitCommitPlan(sessionId: string): Promise<SessionGitCommitPlan>;
+  gitCommit(req: GitCommitRequest): Promise<GitCommitResult>;
+  gitPush(req: GitPushRequest): Promise<GitPushResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   /** 普通空闲会话派生隔离 worktree 预检 / 派生 / Plan 一键实施。 */

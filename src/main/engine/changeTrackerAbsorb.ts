@@ -12,6 +12,17 @@
  * 时间戳比较口径，防止误撤销或漏撤销。
  */
 
+import { pathKeyOf } from '../util/pathFlavor';
+import { canonicalWorkspaceRoot } from '../workspace/workspacePaths';
+
+function canonRootKey(p: string): string {
+  try {
+    return pathKeyOf(canonicalWorkspaceRoot(p));
+  } catch {
+    return pathKeyOf(p);
+  }
+}
+
 export interface AbsorbableTurnRecord {
   before: string;
   after: string;
@@ -53,6 +64,7 @@ export interface AbsorbableChangeState<
 > {
   baselineHash: string | null;
   baselineGitHead?: string;
+  baselineGitHeads?: Map<string, string>;
   touched: Map<string, number>;
   accepted: Map<string, TAcc>;
   marks: unknown[];
@@ -99,9 +111,11 @@ export function absorbSessionChangeState<
   sourceSessionId: string,
   normalizePath?: (abs: string) => string,
   sourceRoot?: string,
+  hostRoot?: string,
 ): boolean {
   const hasSrcChanges =
     Boolean(src.baselineHash) ||
+    (src.baselineGitHeads?.size ?? 0) > 0 ||
     src.touched.size > 0 ||
     src.accepted.size > 0 ||
     src.turns.length > 0 ||
@@ -116,10 +130,36 @@ export function absorbSessionChangeState<
   const hadLink = host.linked.delete(sourceSessionId);
   if (!hasSrcChanges) return hadLink;
 
+  const sameRoot =
+    !sourceRoot || !hostRoot || canonRootKey(sourceRoot) === canonRootKey(hostRoot);
   if (!host.baselineHash && src.baselineHash) {
     host.baselineHash = src.baselineHash;
-    if (host.baselineGitHead === undefined && src.baselineGitHead !== undefined) {
+    if (sameRoot && host.baselineGitHead === undefined && src.baselineGitHead !== undefined) {
       host.baselineGitHead = src.baselineGitHead;
+    }
+  }
+  const hasSrcHeads =
+    (src.baselineGitHeads && src.baselineGitHeads.size > 0) ||
+    (!sameRoot && src.baselineGitHead !== undefined && Boolean(sourceRoot));
+  if (hasSrcHeads) {
+    host.baselineGitHeads ??= new Map();
+    const seen = new Set([...host.baselineGitHeads.keys()].map(canonRootKey));
+    // 若宿主已有 baselineHash 或 baselineGitHead（含旧台账），严禁让子会话新 HEAD 覆盖宿主主根基线。
+    const protectedHostRootKey =
+      (host.baselineHash !== null || host.baselineGitHead !== undefined) && hostRoot
+        ? canonRootKey(hostRoot)
+        : '';
+    const addHead = (r: string, sha: string): void => {
+      const k = canonRootKey(r);
+      if (seen.has(k) || (protectedHostRootKey && k === protectedHostRootKey)) return;
+      seen.add(k);
+      host.baselineGitHeads!.set(r, sha);
+    };
+    if (!sameRoot && src.baselineGitHead !== undefined && sourceRoot) {
+      addHead(sourceRoot, src.baselineGitHead);
+    }
+    if (src.baselineGitHeads) {
+      for (const [r, sha] of src.baselineGitHeads) addHead(r, sha);
     }
   }
 
@@ -237,6 +277,7 @@ export function absorbSessionChangeState<
 
   src.baselineHash = null;
   delete src.baselineGitHead;
+  delete src.baselineGitHeads;
   src.touched.clear();
   src.accepted.clear();
   src.marks = [];
@@ -296,6 +337,7 @@ export function absorbInTracker<
     srcId,
     effectiveRoot ? (abs) => hostOps.canonAbs(effectiveRoot, abs) : undefined,
     root ?? hostOps.rootOf(srcId),
+    hostOps.rootOf(hostId),
   );
   if (!changed) return;
   hostOps.save(hostId);

@@ -45,6 +45,7 @@ import { showToast } from '../../store/toastStore';
 import { planFsEvent } from './fsEventPlan';
 import { isTurnDiffView } from './workspaceDiffMode';
 import { useT } from '../../i18n';
+import { ChangesShipFooter } from '../git/ChangesShipFooter';
 import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
 import DiffView from './DiffView';
@@ -807,6 +808,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
                 showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
                 onBackToPreview={() => setNarrowShowList(false)}
               />
+              <ChangesShipFooter sessionId={sessionId} changes={changes} archived={archived} />
             </div>
           )}
         </div>
@@ -1223,13 +1225,13 @@ function ChangesList({
   if (changes.length === 0) {
     if (loading) {
       return (
-        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-8 text-ink-faint">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 py-8 text-ink-faint">
           <BrandHero size={48} />
           <span className="text-ui">{t('wsLoadingChanges')}</span>
         </div>
       );
     }
-    return <div className="px-3 py-8 text-center text-ui text-ink-faint">{t('wsNoChanges')}</div>;
+    return <div className="min-h-0 flex-1 px-3 py-8 text-center text-ui text-ink-faint">{t('wsNoChanges')}</div>;
   }
   const summary = summarizeChanges(changes);
   const {
@@ -1446,7 +1448,7 @@ function ChangesList({
   );
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <div
         data-changes-header=""
         className="flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line/45 px-3 py-2 text-ui"

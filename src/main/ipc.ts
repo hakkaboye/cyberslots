@@ -19,6 +19,7 @@ import { registerAppUpdateIpc } from './ipc/appUpdate.ipc';
 import { registerCronIpc } from './ipc/cron.ipc';
 import { registerEngineIpc } from './ipc/engine.ipc';
 import { registerExtensionIpc } from './ipc/extension.ipc';
+import { registerGitShipIpc } from './ipc/gitShip.ipc';
 import { registerPromptsIpc } from './ipc/prompts.ipc';
 import { registerRaceIpc } from './ipc/race.ipc';
 import { registerSessionIpc } from './ipc/session.ipc';
@@ -49,6 +50,7 @@ const DOMAIN_IPC_REGISTRARS: readonly IpcRegistrar[] = [
   registerRaceIpc,
   registerCronIpc,
   registerWorktreeIpc,
+  registerGitShipIpc,
   registerExtensionIpc,
   registerSttIpc,
   registerSystemIpc,
@@ -128,6 +130,9 @@ export function registerIpc(
     },
     get worktree() {
       return fallback().worktree;
+    },
+    get gitShip() {
+      return fallback().gitShip;
     },
     get workspaceCatalog() {
       return fallback().workspaceCatalog;

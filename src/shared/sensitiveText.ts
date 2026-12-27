@@ -31,6 +31,10 @@ export function maskSensitiveInlineText(text: string): string {
   };
   return (
     text
+      // ⓪ URL 内嵌凭据（`https://user:pass@host` / `https://tok@host`）：必须最先于①③执行，
+      //    防止规则③ `key=value` 先吃掉 `https://user:password=foo@host`；限 scheme ≤32 防回溯，
+      //    排除 `/?#` 防误遮 `?email=a@b.com`；直接替 `***@` 不走 maskValue（禁泄露前 4 位）。
+      .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^/\s?#]+@/gi, '$1***@')
       // ① `Bearer <token>` —— **必须最先**：`Authorization: Bearer <jwt>` 里，
       //    若先跑通用的键值规则，它会把 `Bearer` 当成「值」掩码掉（值在空白处截断），
       //    真正的 token 反而留在原地明文（本文件单测实测踩到）。
@@ -84,7 +88,7 @@ export function maskSensitiveInlineText(text: string): string {
       //    按全长匹配会漏；按前缀枚举是权衡 —— 宁可多打码几个误报（诊断信息仍在），
       //    不可漏真凭据。
       .replace(
-        /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9]{8,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|\bAKIA[0-9A-Z]{12,}|\bAIza[0-9A-Za-z_-]{20,}/g,
+        /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}|\bgh[pousr]_[A-Za-z0-9]{8,}|\bgithub_pat_[A-Za-z0-9_]{8,}|\bglpat-[A-Za-z0-9_.-]{8,}|\bnpm_[A-Za-z0-9]{8,}|\bhf_[A-Za-z0-9]{8,}|\bxox[baprs]-[A-Za-z0-9-]{8,}|\bAKIA[0-9A-Z]{12,}|\bAIza[0-9A-Za-z_-]{20,}/g,
         (token) => maskValue(token),
       )
   );

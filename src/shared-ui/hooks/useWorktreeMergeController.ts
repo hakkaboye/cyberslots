@@ -20,7 +20,9 @@ import { deriveWorktreeMergeRail } from '@shared/worktreeMergeRail';
 
 export type WorktreeMergeBusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit' | 'done';
 export type WorktreeMergeView = 'loading' | 'success' | 'conflict' | 'dirty' | 'nothing' | 'blocked' | 'merge';
-export type WorktreeCommitOutcome = { kind: 'done'; title: string; hashes: string } | { kind: 'noop' };
+export type WorktreeCommitOutcome =
+  | { kind: 'done'; title: string; hashes: string; postCommitTimeout?: boolean }
+  | { kind: 'noop' };
 
 export function worktreeEntryKey(e: { sourceRepo: string; branch: string }): string {
   return `${e.sourceRepo}|${e.branch}`;
@@ -462,13 +464,18 @@ export function useWorktreeMergeController({
       const r = await cbRef.current.quickCommit(sessionId, title);
       cbRef.current.onAfterMutate?.(sessionId);
       if (!r.ok) {
-        const { errors } = collectEntryErrors(r.entries);
+        const { errors, firstError } = collectEntryErrors(r.entries);
         setEntryErrors(errors);
+        const errEntry = r.entries.find((e) => e.status === 'error');
+        const body = errEntry?.detail || errEntry?.stderrTail || firstError || actionFailedText;
+        const msg = errEntry?.code && !body.startsWith(errEntry.code) ? `${errEntry.code}: ${body}` : body;
+        cbRef.current.setActionError(sessionId, msg);
         cbRef.current.onQuickCommitDone?.(sessionId, r, title, null);
       } else {
         const done = r.entries.filter((e) => e.status === 'done');
         const hashes = done.length > 0 ? done.map((e) => `${e.branch}@${e.hash}`).join(', ') : null;
-        if (hashes) setCommitOutcome({ kind: 'done', title, hashes });
+        const postCommitTimeout = done.some((e) => e.postCommitTimeout);
+        if (hashes) setCommitOutcome({ kind: 'done', title, hashes, ...(postCommitTimeout ? { postCommitTimeout: true } : {}) });
         else setCommitOutcome({ kind: 'noop' });
         setCommitTitle('');
         cbRef.current.onQuickCommitDone?.(sessionId, r, title, hashes);

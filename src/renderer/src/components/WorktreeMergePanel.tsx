@@ -14,7 +14,7 @@
  * 嵌套的中止确认框是纯按钮选择，保留 click-outside 关闭。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { Check, GitBranch, GitMerge, Info, TriangleAlert, X } from 'lucide-react';
 
 import type { WorktreeMergePrecheckEntry } from '@shared/ipc';
@@ -148,9 +148,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const clearActionError = (): void => {
     if (sessionId) useChatStore.getState().clearWorktreeMergeActionError(sessionId);
   };
-  const [titleFocused, setTitleFocused] = useState(false);
-  const [titleHovered, setTitleHovered] = useState(false);
-  const titleInputRef = useRef<HTMLInputElement>(null);
   const confirmAbortRef = useRef(false);
   /** 合流成功的自动离场定时器（600ms 定格，与移动端 WorktreeMergeSheet 同口径）。 */
   const autoCloseTimer = useRef<number | null>(null);
@@ -204,8 +201,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setCleanup,
     confirmAbort,
     setConfirmAbort,
-    commitTitle,
-    setCommitTitle,
     commitOutcome,
     actionDisabled: controllerActionDisabled,
     sessionBusy,
@@ -221,7 +216,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     doFinalize,
     doApply,
     doAbort,
-    doQuickCommit,
     doDispatch,
   } = useWorktreeMergeController({
     open: !!sessionId,
@@ -313,8 +307,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
 
   const doAiCommit = (): void => {
     if (!sessionId || actionDisabled || !controllerData || dirtyEntries.length === 0) return;
-    const title = dirtyEntries.length === 1 ? commitTitle : undefined;
-    void doDispatch('commit', title).then((dispatchErr) => {
+    void doDispatch('commit', undefined).then((dispatchErr) => {
       if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setActionError(dispatchErr);
     });
   };
@@ -398,12 +391,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           </>
         );
       case 'dirty': {
-        const quickBtn = (
-          <button data-autofocus onClick={() => void doQuickCommit()} disabled={actionDisabled || !commitTitle.trim()} className={primaryBtn}>
-            {busy === 'commit' && <BrandSpinner size={13} color="#fff" />}
-            {t('worktreeMergeQuickCommit')}
-          </button>
-        );
         return (
           <>
             <button onClick={retry} disabled={retryDisabled} className={ghostBtn}>
@@ -413,7 +400,14 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             <button onClick={doAiCommit} disabled={actionDisabled} className={ghostBtn}>
               {t('worktreeMergeAiCommit')}
             </button>
-            {commitTitle.trim() ? quickBtn : <Tip content={t('worktreeMergeNeedTitle')}>{quickBtn}</Tip>}
+            <button
+              data-autofocus
+              onClick={() => sessionId && useChatStore.getState().openCommitFromMerge(sessionId)}
+              disabled={actionDisabled}
+              className={primaryBtn}
+            >
+              {t('worktreeMergeOpenCommitDialog')}
+            </button>
           </>
         );
       }
@@ -456,6 +450,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     <>
       <DialogFrame
         open={!!sessionId}
+        mode="window"
         onClose={close}
         ariaLabel={t('worktreeMergeTitle')}
         className={`${COLUMN_DIALOG_WIDTH} rounded-modal border border-line bg-bg p-5 shadow-2xl`}
@@ -585,53 +580,6 @@ export default function WorktreeMergePanel(): JSX.Element | null {
               </div>
             )}
             {view === 'dirty' && <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeDirty')}</p>}
-            {/* 提交标题：默认空（AI 自拟）；「带入对话标题」一键填入会话标题。
-                「立即提交」走程序直接提交（必填标题），「让 AI 提交」填了就用用户的。 */}
-            {view === 'dirty' && (
-              <div className="mb-3 flex items-center gap-1.5">
-                <div
-                  className="group relative min-w-0 flex-1"
-                  onMouseEnter={() => setTitleHovered(true)}
-                  onMouseLeave={() => setTitleHovered(false)}
-                >
-                  <input
-                    ref={titleInputRef}
-                    value={commitTitle}
-                    onFocus={() => setTitleFocused(true)}
-                    onBlur={() => setTitleFocused(false)}
-                    onChange={(e) => setCommitTitle(e.target.value)}
-                    placeholder={t('worktreeMergeCommitTitlePh')}
-                    className="w-full rounded-lg border border-line bg-bg-panel pl-3 pr-7 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
-                  />
-                  {commitTitle.length > 0 && (titleHovered || titleFocused) && (
-                    <Tip content={t('worktreeMergeClearTitle')}>
-                      <button
-                        type="button"
-                        aria-label={t('worktreeMergeClearTitle')}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          setCommitTitle('');
-                          titleInputRef.current?.focus();
-                        }}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 flex h-5 w-5 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                      >
-                        <X size={12} />
-                      </button>
-                    </Tip>
-                  )}
-                </div>
-                {!!meta?.title && meta.title !== '新会话' && meta.title !== 'New chat' && (
-                  <Tip content={t('worktreeMergeTitleFromChatTip')}>
-                    <button
-                      onClick={() => setCommitTitle(meta.title)}
-                      className="shrink-0 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    >
-                      {t('worktreeMergeTitleFromChat')}
-                    </button>
-                  </Tip>
-                )}
-              </div>
-            )}
             {view === 'nothing' && (
               <>
                 <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeNothing')}</p>

@@ -55,7 +55,7 @@ import {
   createChatCatalogInitActions,
   syncAntigravityCliPathChanged,
 } from './chatStoreCatalogInit';
-import { createChatManageActions, syncVisibleSidechatRead } from './chatStoreManageActions';
+import { createChatManageActions, gitCommitDialogOnSelect, resetNavigationOverlayPatch, syncVisibleSidechatRead } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
 import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
@@ -226,6 +226,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   onboardingOpen: false,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
+  gitCommitDialog: null,
+  gitCommitBusy: false,
+  gitPushError: {},
   worktreeMergeActionError: {},
   navigationEpoch: 0,
   missionZoomSessionId: null,
@@ -480,6 +483,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({
       activeSessionId: id,
       missionZoomSessionId: null,
+      gitCommitDialog: gitCommitDialogOnSelect(s, id),
       engineSwitchOver: s.engineSwitchOver && s.engineSwitchOver.sessionId !== id ? null : s.engineSwitchOver,
       navigationEpoch: prevSessionId !== id || Boolean(currentRaceId) ? s.navigationEpoch + 1 : s.navigationEpoch,
       ...resolveDockFocusSidebarPatch(s, {
@@ -823,14 +827,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (get().sidebarSearchOpen) {
       rlog.info('ui.search', 'search panel toggled', { open: false, cause: 'navigate' });
     }
-    set((s) => ({
-      sidebarSearchOpen: false,
-      shellView: nextShellView,
-      worktreeMergeSessionId: null,
-      engineSwitchOver: null,
-      missionZoomSessionId: null,
-      navigationEpoch: s.navigationEpoch + 1,
-    }));
+    set((s) => resetNavigationOverlayPatch(s, nextShellView));
     const raceStore = useRaceStore.getState();
     raceStore.closeSetup();
     raceStore.closeTune();

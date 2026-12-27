@@ -11,6 +11,8 @@
 import { ArchiveDeleteFlowService } from '../app/archiveDeleteFlow';
 import { CronAppService, type CronAppDeps } from '../app/cronApp';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
+import { GitShipAppService } from '../app/gitShipApp';
+import type { GitShipSessionsPort } from '../app/gitShipPort';
 import { PromptAppService, type PromptAppDeps } from '../app/promptApp';
 import { RaceControlAppService, type RaceControlAppDeps } from '../app/raceControl';
 import { SessionDispatchAppService, type SessionDispatchDeps } from '../app/sessionDispatch';
@@ -30,6 +32,7 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
     SessionDispatchDeps['sessions'] &
     SkillProposalDeps['sessions'] &
     WorktreeAppDeps['sessions'] &
+    GitShipSessionsPort &
     WorkspaceCatalogDeps['sessions'] &
     SubagentRoleAppDeps['sessions'];
   cron?: CronAppDeps['cron'] & SessionLifecycleDeps['cron'];
@@ -57,6 +60,7 @@ export interface ApplicationServices {
   readonly prompts: PromptAppService;
   readonly skillProposal: SkillProposalAppService;
   readonly worktree: WorktreeAppService;
+  readonly gitShip: GitShipAppService;
   readonly workspaceCatalog: WorkspaceCatalogAppService;
   readonly cron: CronAppService;
   readonly subagentRole: SubagentRoleAppService;
@@ -108,6 +112,9 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     worktree: deps.worktree,
     dispatchPrompt: (input) => sessionDispatch.dispatchAsync(input),
   });
+  const gitShip = new GitShipAppService({
+    sessions: deps.sessions,
+  });
   const workspaceCatalog = new WorkspaceCatalogAppService({
     sessions: deps.sessions,
     settings: deps.settings,
@@ -136,6 +143,7 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     prompts,
     skillProposal,
     worktree,
+    gitShip,
     workspaceCatalog,
     cron,
     subagentRole,

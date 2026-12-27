@@ -59,7 +59,7 @@ import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
-import { assertSessionFileRollbackAllowed } from './sessionAccessGuard';
+import { assertNotWorktreeBusy, assertNotWorktreeOrUndoBusy, assertSessionFileRollbackAllowed, assertSharedWorktreeIdle, runWithWorktreeBusySet } from './sessionAccessGuard';
 import { createChangesListFlightGate } from './changesListFlightGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
@@ -889,72 +889,84 @@ export class SessionLifecycleOpsCoordinator {
     return this.host.changes.diffMerged(sessionId, s.meta.cwd, path);
   }
 
+  invalidateChangesSession(sessionId: string): void {
+    this.changesListGate.invalidateSession(sessionId);
+  }
+
   async changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return { reverted: [], conflicts: [] };
     assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再回退变更', 'Workspace or Git operation is in progress — wait before reverting changes');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再回退变更', 'Another session sharing this isolated checkout is busy — wait before reverting changes');
     if (s.meta.archived) {
       throw new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes'));
     }
     if (path && !this.changePathInsideSession(s.meta, path)) {
       return { reverted: [], conflicts: [] };
     }
-    this.bumpChangeRecoveryEpoch(sessionId);
-    let excludePaths: Set<string> | undefined;
-    const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
-    if (gate.checkFailed) {
-      throw new Error(
-        L(
-          '无法确认文件 Git 提交状态，已中止回退以保护已提交内容',
-          'Unable to verify Git commit status; revert aborted to protect committed files',
-        ),
-      );
-    }
-    if (path) {
-      if (gate.committed.has(pathKeyOf(path))) {
-        return { reverted: [], conflicts: [] };
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      this.bumpChangeRecoveryEpoch(sessionId);
+      let excludePaths: Set<string> | undefined;
+      const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
+      if (gate.checkFailed) {
+        throw new Error(
+          L(
+            '无法确认文件 Git 提交状态，已中止回退以保护已提交内容',
+            'Unable to verify Git commit status; revert aborted to protect committed files',
+          ),
+        );
       }
-    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
-      excludePaths = new Set([...gate.committed, ...gate.ignored]);
-    }
-    try {
-      return await this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
-    } finally {
-      this.changesListGate.invalidateSession(sessionId);
-    }
+      if (path) {
+        if (gate.committed.has(pathKeyOf(path))) {
+          return { reverted: [], conflicts: [] };
+        }
+      } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+        excludePaths = new Set([...gate.committed, ...gate.ignored]);
+      }
+      try {
+        return await this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
     assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再接受变更', 'Workspace or Git operation is in progress — wait before accepting changes');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再接受变更', 'Another session sharing this isolated checkout is busy — wait before accepting changes');
     if (path && !this.changePathInsideSession(s.meta, path)) {
       const inLedger = (this.host.changes.touchedPathsFor?.(sessionId, s.meta.cwd) ?? []).some(
         (p) => pathKeyOf(p) === pathKeyOf(path),
       );
       if (!inLedger) return;
     }
-    let excludePaths: Set<string> | undefined;
-    const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
-    if (gate.checkFailed) {
-      throw new Error(
-        L(
-          '无法确认文件 Git 提交状态，已中止接受以保护已提交内容',
-          'Unable to verify Git commit status; accept aborted to protect committed files',
-        ),
-      );
-    }
-    if (path) {
-      const k = pathKeyOf(path);
-      if (gate.committed.has(k) || gate.ignored.has(k)) return;
-    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
-      excludePaths = new Set([...gate.committed, ...gate.ignored]);
-    }
-    try {
-      await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
-    } finally {
-      this.changesListGate.invalidateSession(sessionId);
-    }
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      let excludePaths: Set<string> | undefined;
+      const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
+      if (gate.checkFailed) {
+        throw new Error(
+          L(
+            '无法确认文件 Git 提交状态，已中止接受以保护已提交内容',
+            'Unable to verify Git commit status; accept aborted to protect committed files',
+          ),
+        );
+      }
+      if (path) {
+        const k = pathKeyOf(path);
+        if (gate.committed.has(k) || gate.ignored.has(k)) return;
+      } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+        excludePaths = new Set([...gate.committed, ...gate.ignored]);
+      }
+      try {
+        await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
@@ -965,15 +977,19 @@ export class SessionLifecycleOpsCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再撤销回退', 'Workspace or Git operation is in progress — wait before undoing revert');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再撤销回退', 'Another session sharing this isolated checkout is busy — wait before undoing revert');
     if (s.meta.archived) {
       throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
     }
-    this.bumpChangeRecoveryEpoch(sessionId);
-    try {
-      return await this.host.changes.undoLastRevert(sessionId, s.meta.cwd);
-    } finally {
-      this.changesListGate.invalidateSession(sessionId);
-    }
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      this.bumpChangeRecoveryEpoch(sessionId);
+      try {
+        return await this.host.changes.undoLastRevert(sessionId, s.meta.cwd);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   linkChanges(hostSessionId: string, builderSessionId: string): void {
@@ -1572,6 +1588,9 @@ export class SessionLifecycleOpsCoordinator {
     if (!this.host.sessions.has(sessionId)) return;
     const deletedMeta = this.host.sessions.get(sessionId)!.meta;
     const wt = deletedMeta.worktree;
+    assertNotWorktreeBusy(this.host.worktreeOpsBusy, sessionId, '会话正在执行工作区/提交操作，结束后才能删除', 'Finish the active workspace or Git operation before deleting this session');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, wt, this.host.sessions, this.host.sharesWorktree);
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
     // 只读 sidechat 共享父会话 worktree 且从不登记 ownership，删除分支绝不清理检出。
     const wtLastRef =
       !!wt &&
@@ -1658,6 +1677,7 @@ export class SessionLifecycleOpsCoordinator {
         });
     }
     log.info('session', 'session deleted', { sessionId, engine });
+    });
   }
 
   private formatChangesDigest(entries: readonly SessionChangeEntry[], widened: number): string {

@@ -22,29 +22,37 @@ import { hasDirtyWorktreeEntries } from '@shared/worktreeMergeRail';
 
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import {
   diffOpsParse,
   DIRTY_LIST_CAP,
   dirtyFilesFor,
   existsOnDisk,
-  filterDepLinks,
   git,
   gitEnv,
   gitErrTail,
   gitOk,
   gitRaw,
+  gitRawPathspec,
   gitRead,
   gitReadExact,
   hasStaged,
   listCheckouts,
-  LIT,
   porcelainStatus,
   WorktreeError,
 } from './gitRunner';
-import { listSharedDepLinks } from './sharedDeps';
+import { commitCheckoutUnlocked, ensureGitShipEnv } from './gitShipOps';
+import { probeCheckoutGitStatus } from './gitShipProbe';
+import {
+  getWorktreeWriteState,
+  isPushActive,
+  resolveRepoLockKey,
+  withRepoWrite,
+  withWorktreeWrite,
+} from './repoWriteGate';
 import type { WorktreeManageHost } from './worktreeManage';
+
+export { getWorktreeWriteState, gitRawPathspec, withWorktreeWrite };
 
 /** 自动 stash 通道的重叠文件数上限：病态规模走人工阻断更安全（路径级
  *  stash push 单命令承载有限，且超大重叠本身就是该人工看一眼的信号）。 */
@@ -59,10 +67,6 @@ const execFileAsync = promisify(execFile);
 /** 本机 git 版本（major, minor）一次性探测缓存（机器级；仅缓存成功结果，瞬时失败允许重试）。 */
 let gitVersionCache: readonly [number, number] | null = null;
 
-/** 进程内 worktree 写操作世代与在途写者计数（覆盖多仓循环与回滚全程，供预检单飞判定写前/写后边界）。 */
-let worktreeWriteEpoch = 0;
-let activeWorktreeWriters = 0;
-
 interface PrecheckFlight {
   epoch: number;
   promise: Promise<WorktreeMergePrecheck>;
@@ -70,23 +74,6 @@ interface PrecheckFlight {
 
 /** 仅保存**在途**预检 Promise（绝不缓存已落定结果：外部/AI git 写入对本进程 epoch 不可见）。 */
 const precheckInFlight = new Map<string, PrecheckFlight>();
-
-/** 读取当前 worktree 写操作世代与活跃写者数。 */
-export function getWorktreeWriteState(): { epoch: number; activeWriters: number } {
-  return { epoch: worktreeWriteEpoch, activeWriters: activeWorktreeWriters };
-}
-
-/** 包裹任何会修改 worktree / 分支 / stash / ref 的写块：入场与 finally 均推进世代，多仓写全程维持 activeWriters > 0。 */
-export async function withWorktreeWrite<T>(fn: () => Promise<T>): Promise<T> {
-  worktreeWriteEpoch += 1;
-  activeWorktreeWriters += 1;
-  try {
-    return await fn();
-  } finally {
-    activeWorktreeWriters -= 1;
-    worktreeWriteEpoch += 1;
-  }
-}
 
 function normPrecheckPath(p: string): string {
   try {
@@ -110,89 +97,6 @@ function precheckSignature(wt: SessionWorktree): string {
     )
     .sort()
     .join('\n');
-}
-
-function gitRawWithInput(
-  cwd: string,
-  args: string[],
-  input: string,
-  timeoutMs = 60000,
-  extraEnv: Record<string, string> = {},
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    const child = execFile(
-      'git',
-      ['-C', cwd, ...args],
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 256 * 1024 * 1024,
-        env: gitEnv(extraEnv),
-      },
-      (err, stdout, stderr) => {
-        const e = err as { code?: unknown; message?: unknown } | null;
-        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
-        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
-        const fallbackErr =
-          e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
-        resolve({
-          code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
-          stdout: outStr,
-          stderr: errStr || fallbackErr,
-        });
-      },
-    );
-    child.stdin?.on('error', () => undefined);
-    child.stdin?.end(input);
-  });
-}
-
-const PATHSPEC_OPT_ERR_RE = /unknown option|unrecogni[sz]ed option|usage:/i;
-const PATHSPEC_ENV: Record<string, string> = { ...LIT, LC_ALL: 'C', LANGUAGE: 'C' };
-
-export async function gitRawPathspec(
-  cwd: string,
-  prefixArgs: string[],
-  paths: readonly string[],
-  timeoutMs = 60000,
-  allowChunkFallback = true,
-  exec?: {
-    rawWithInput?: typeof gitRawWithInput;
-    raw?: typeof gitRaw;
-  },
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  if (paths.length === 0) return { code: 0, stdout: '', stderr: '' };
-  const runWithInput = exec?.rawWithInput ?? gitRawWithInput;
-  const runRaw = exec?.raw ?? gitRaw;
-  const res = await runWithInput(
-    cwd,
-    [...prefixArgs, '--pathspec-from-file=-', '--pathspec-file-nul'],
-    `${paths.join('\0')}\0`,
-    timeoutMs,
-    PATHSPEC_ENV,
-  );
-  if (res.code === 0 || !PATHSPEC_OPT_ERR_RE.test(res.stderr)) return res;
-  let chunks: string[][];
-  try {
-    chunks = chunkPathspecs(paths, { prefixArgs: [...prefixArgs, '--'] });
-  } catch (err) {
-    if (err instanceof PathspecTooLongError) {
-      return { code: -1, stdout: '', stderr: err.message };
-    }
-    throw err;
-  }
-  if (!allowChunkFallback) {
-    if (chunks.length > 1) {
-      return { code: -1, stdout: '', stderr: 'pathspec budget exceeded for legacy git command' };
-    }
-    return runRaw(cwd, [...prefixArgs, '--', ...(chunks[0] ?? [])], timeoutMs, PATHSPEC_ENV);
-  }
-  let last = res;
-  for (const chunk of chunks) {
-    last = await runRaw(cwd, [...prefixArgs, '--', ...chunk], timeoutMs, PATHSPEC_ENV);
-    if (last.code !== 0) return last;
-  }
-  return last;
 }
 
 /** 按检出路径去重（同仓多目录共享同一 worktree，清理/预检/合流只跑一遍）。 */
@@ -367,6 +271,25 @@ async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrech
     } catch {
       /* 只读探测失败按干净/零计（同删除预检口径），不卡死主流程 */
     }
+    if (repoAlive) {
+      try {
+        const probed = await probeCheckoutGitStatus(e.path, e.repoRoot, {
+          worktreeEntry: { branch: e.branch, baseCommit: e.baseCommit },
+        });
+        const s = probed.status;
+        row.currentBranch = s.branch;
+        row.dirtyCount = s.dirtyCount;
+        row.hasUpstream = s.hasUpstream;
+        row.hasLocalCommit = s.hasLocalCommit;
+        if (s.upstreamRemote) row.upstreamRemote = s.upstreamRemote;
+        if (s.upstreamBranch) row.upstreamBranch = s.upstreamBranch;
+        if (s.pushAhead !== undefined) row.pushAhead = s.pushAhead;
+        if (s.pushBehind !== undefined) row.pushBehind = s.pushBehind;
+        if (s.pushMismatch) row.pushMismatch = true;
+      } catch {
+        /* 附加 Git 船舶状态探测失败不阻断合流预检 */
+      }
+    }
   } else if (repoAlive) {
     row.commitsAhead = await countBranchCommits(e.repoRoot, e).catch(() => 0);
   }
@@ -454,7 +377,7 @@ export async function runMergePrecheck(wt: SessionWorktree): Promise<WorktreeMer
 }
 
 /** 合流第一步：worktree 内 merge 基分支（冲突态在此产生；源仓工作树零接触）。 */
-export function runMergeApply(host: WorktreeManageHost, wt: SessionWorktree): Promise<WorktreeMergeApplyResult> {
+export function runMergeApply(_host: WorktreeManageHost, wt: SessionWorktree): Promise<WorktreeMergeApplyResult> {
   return withWorktreeWrite(async () => {
   const out: WorktreeMergeApplyEntry[] = [];
   for (const e of uniqueEntriesByPath(wt.entries)) {
@@ -516,7 +439,8 @@ export function runMergeApply(host: WorktreeManageHost, wt: SessionWorktree): Pr
       const mergeArgs = (await canMergeNoVerify())
         ? ['merge', '--no-edit', '--no-verify', baseBranch]
         : ['merge', '--no-edit', baseBranch];
-      await host.repoMutex(e.repoRoot, async () => {
+      const lockKey = await resolveRepoLockKey(e.repoRoot, { strict: true });
+      await withRepoWrite(lockKey, async () => {
         const r = await gitRaw(e.path, mergeArgs, 120000);
         if (r.code === 0) {
           row.status = 'merged';
@@ -592,67 +516,82 @@ export async function runPendingSummary(wt: SessionWorktree): Promise<{ ahead: n
   return { ahead, merging, dirty: hasDirtyWorktreeEntries(dirtyEntries) };
 }
 
-/** 程序化快速提交（面板/抽屉「立即提交」）。 */
-export function runQuickCommit(
-  host: WorktreeManageHost,
+/** 程序化快速提交（面板/抽屉「立即提交」，委派 commitCheckoutUnlocked，已移除 --no-verify）。 */
+export async function runQuickCommit(
+  _host: WorktreeManageHost,
   wt: SessionWorktree,
   title: string,
 ): Promise<WorktreeQuickCommitEntry[]> {
+  await ensureGitShipEnv();
   return withWorktreeWrite(async () => {
-  const out: WorktreeQuickCommitEntry[] = [];
-  for (const e of uniqueEntriesByPath(wt.entries)) {
-    await host.repoMutex(e.repoRoot, async () => {
-      const row: WorktreeQuickCommitEntry = { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' };
-      out.push(row);
-      if (!existsSync(e.path)) {
-        Object.assign(row, { status: 'error', error: 'checkout missing' });
-        return;
-      }
+    const out: WorktreeQuickCommitEntry[] = [];
+    for (const e of uniqueEntriesByPath(wt.entries)) {
+      let repoLockKey: string;
       try {
-        const links = await listSharedDepLinks(e.path);
-        const dirty = filterDepLinks(
-          await gitReadExact(e.path, ['status', '--porcelain', '-z', '--no-renames'], 30000),
-          links,
-        );
-        if (dirty.length === 0) return;
-        // 已被 .gitignore 忽略的软链/junction（如 Windows 下 junction 命中 `node_modules/`）
-        // 若再带 `:(exclude,literal)` 传给 `git add -A -- .`，git 会报「ignored by .gitignore」非零退出；
-        // 仅对未被忽略（会出现在 porcelain 中的 symlink）加排除 pathspec。
-        const excludeLinks: string[] = [];
-        for (const l of links) {
-          if (!(await gitOk(e.path, ['check-ignore', '-q', '--', l]))) excludeLinks.push(l);
-        }
-        const addArgs = excludeLinks.length
-          ? ['add', '-A', '--', '.', ...excludeLinks.map((l) => `:(exclude,literal)${l}`)]
-          : ['add', '-A'];
-        const add = await gitRaw(e.path, addArgs, 30000);
-        if (add.code !== 0) {
-          Object.assign(row, { status: 'error', error: (add.stderr || 'git add failed').slice(0, 300) });
-          return;
-        }
-        const commit = await gitRaw(e.path, ['commit', '--no-verify', '-m', title], 60000);
-        if (commit.code !== 0) {
-          Object.assign(row, { status: 'error', error: (commit.stderr || commit.stdout || 'git commit failed').slice(0, 300) });
-          return;
-        }
-        const hash = await gitRead(e.path, ['rev-parse', '--short', 'HEAD']).catch(() => '');
-        Object.assign(row, { status: 'done', hash });
-        log.info('worktree', 'quick commit', { branch: e.branch, path: e.path, hash });
+        repoLockKey = await resolveRepoLockKey(existsSync(e.path) ? e.path : e.repoRoot, { strict: true });
       } catch (err) {
-        Object.assign(row, { status: 'error', error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+        out.push({
+          sourceRepo: e.sourceRepo,
+          branch: e.branch,
+          status: 'error',
+          code: 'PROBE_FAILED',
+          error: err instanceof Error ? err.message : String(err),
+        });
+        continue;
       }
-    });
-  }
-  return out;
+      const checkoutKey = workspacePathKey(canonicalWorkspaceRoot(e.path));
+      await withRepoWrite(repoLockKey, async () => {
+        try {
+          const res = await commitCheckoutUnlocked({
+            mode: 'worktree-all',
+            checkoutKey,
+            repoLockKey,
+            checkoutTop: e.path,
+            message: title,
+          });
+          if (res.status === 'done') {
+            out.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'done',
+              hash: res.hash,
+              ...(res.postCommitTimeout ? { postCommitTimeout: true } : {}),
+            });
+          } else if (res.status === 'noop') {
+            out.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' });
+          } else {
+            out.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'error',
+              error: res.stderrTail || res.detail || res.code || 'git commit failed',
+              ...(res.code ? { code: res.code } : {}),
+              ...(res.stderrTail ? { stderrTail: res.stderrTail } : {}),
+              ...(res.detail ? { detail: res.detail } : {}),
+              ...(res.truncated ? { truncated: res.truncated } : {}),
+            });
+          }
+        } catch (err) {
+          out.push({
+            sourceRepo: e.sourceRepo,
+            branch: e.branch,
+            status: 'error',
+            error: err instanceof Error ? err.message.slice(0, 300) : String(err),
+          });
+        }
+      });
+    }
+    return out;
   });
 }
 
 /** 合流收尾单条目（原子 ff 基分支）。 */
-export function runMergeFinalizeEntry(
-  host: WorktreeManageHost,
+export async function runMergeFinalizeEntry(
+  _host: WorktreeManageHost,
   e: WorktreeEntry,
 ): Promise<{ tip: string; autoStashed?: string[] }> {
-  return withWorktreeWrite(() => host.repoMutex(e.repoRoot, async () => {
+  const lockKey = await resolveRepoLockKey(e.repoRoot, { strict: true });
+  return withRepoWrite(lockKey, async () => {
     if (!existsSync(e.path)) throw new WorktreeError('MERGE_NOT_READY', 'checkout missing');
     const cur = await gitRead(e.path, ['branch', '--show-current']);
     if (cur !== e.branch) throw new WorktreeError('MERGE_NOT_READY', 'branch switched');
@@ -720,7 +659,7 @@ export function runMergeFinalizeEntry(
     }
     log.info('worktree', 'base fast-forwarded', { branch: e.branch, base: baseBranch, tip: head.slice(0, 8), autoStashed: autoStashed?.length ?? 0 });
     return { tip: head, ...(autoStashed?.length ? { autoStashed } : {}) };
-  }));
+  });
 }
 
 async function ffWithAutoStash(
@@ -885,13 +824,18 @@ export async function runStashResidues(
   return out;
 }
 
-/** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）。 */
-export function runMergeCleanupEntry(
+/** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删；持 repoWriteGate 锁且拒止并发推送）。 */
+export async function runMergeCleanupEntry(
   host: WorktreeManageHost,
   e: WorktreeEntry,
   expectedTip: string,
 ): Promise<'removed' | 'kept'> {
-  return withWorktreeWrite(async () => {
+  const lockKey = await resolveRepoLockKey(e.repoRoot, { strict: true });
+  return withRepoWrite(lockKey, async () => {
+    if (isPushActive(lockKey, e.branch)) {
+      log.warn('worktree', 'merge cleanup skipped: push in progress', { branch: e.branch, path: e.path });
+      return 'kept';
+    }
     if (existsSync(e.path)) {
       const dirty = await dirtyFilesFor(e.path).catch(() => [] as string[]);
       if (dirty.length > 0) {

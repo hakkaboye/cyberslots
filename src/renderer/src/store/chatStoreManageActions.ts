@@ -57,6 +57,33 @@ import { peekSessionMemory } from './rightPanelMemoryStore';
 let previewNonceSeq = 0;
 const nextPreviewNonce = (): number => ++previewNonceSeq;
 
+/** 导航切换时原子清场并保留在途 Git 提交弹窗（防丢锁）。 */
+export function resetNavigationOverlayPatch(
+  s: ChatState,
+  nextShellView: ChatState['shellView'],
+): Partial<ChatState> {
+  return {
+    sidebarSearchOpen: false,
+    shellView: nextShellView,
+    worktreeMergeSessionId: null,
+    ...(s.gitCommitBusy ? {} : { gitCommitDialog: null }),
+    engineSwitchOver: null,
+    missionZoomSessionId: null,
+    navigationEpoch: s.navigationEpoch + 1,
+  };
+}
+
+/** 切换会话时关闭非忙态的 Git 提交弹窗（避免跨会话悬浮串窗）。 */
+export function gitCommitDialogOnSelect(
+  s: ChatState,
+  nextSessionId: string,
+): ChatState['gitCommitDialog'] {
+  if (!s.gitCommitBusy && s.gitCommitDialog && s.gitCommitDialog.sessionId !== nextSessionId) {
+    return null;
+  }
+  return s.gitCommitDialog;
+}
+
 export type ChatManageActions = Pick<
   ChatState,
   | 'openSidechatBranch'
@@ -89,6 +116,13 @@ export type ChatManageActions = Pick<
   | 'closeWorktreeMerge'
   | 'setWorktreeMergeActionError'
   | 'clearWorktreeMergeActionError'
+  | 'openGitCommitDialog'
+  | 'closeGitCommitDialog'
+  | 'openCommitFromMerge'
+  | 'returnFromCommitToMerge'
+  | 'setGitCommitBusy'
+  | 'setGitPushError'
+  | 'clearGitPushError'
   | 'refreshWorktreePending'
   | 'bumpWorktreeDirty'
   | 'loadCron'
@@ -449,6 +483,16 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
           sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, archivedAt: archived ? Date.now() : undefined, unread: archived ? false : m.unread } : m)),
           activeSessionId: nextActiveSessionId,
           ...(archivingActive ? { homeView: 'new-session' as const } : {}),
+          ...(archived && s.gitCommitDialog?.sessionId === id && !s.gitCommitBusy ? { gitCommitDialog: null } : {}),
+          ...(archived && s.gitPushError[id]
+            ? {
+                gitPushError: (() => {
+                  const next = { ...s.gitPushError };
+                  delete next[id];
+                  return next;
+                })(),
+              }
+            : {}),
           cronTasks,
           ...resolveDockFocusSidebarPatch(s, {
             activeSessionId: nextActiveSessionId,
@@ -554,6 +598,57 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         const next = { ...s.worktreeMergeActionError };
         delete next[sessionId];
         return { worktreeMergeActionError: next };
+      });
+    },
+
+    openGitCommitDialog({ sessionId, mode = 'commit', returnToMerge }) {
+      if (get().gitCommitBusy) return;
+      set({ gitCommitDialog: { sessionId, mode, ...(returnToMerge ? { returnToMerge: true } : {}) } });
+    },
+
+    closeGitCommitDialog() {
+      if (get().gitCommitBusy) return;
+      set({ gitCommitDialog: null });
+    },
+
+    openCommitFromMerge(sessionId) {
+      if (get().gitCommitBusy) return;
+      // 单次原子 set：先关合流面板，再开统一提交弹窗（带 returnToMerge）。
+      set({
+        worktreeMergeSessionId: null,
+        gitCommitDialog: { sessionId, mode: 'commit', returnToMerge: true },
+      });
+    },
+
+    returnFromCommitToMerge(sessionId) {
+      set((s) => {
+        if (s.gitCommitDialog && s.gitCommitDialog.sessionId !== sessionId) return s;
+        if (s.gitCommitBusy) return s;
+        const canReopen = s.activeSessionId === sessionId && !s.shellView;
+        return {
+          gitCommitDialog: null,
+          gitCommitBusy: false,
+          ...(canReopen ? { worktreeMergeSessionId: sessionId } : {}),
+        };
+      });
+    },
+
+    setGitCommitBusy(busy) {
+      set({ gitCommitBusy: busy });
+    },
+
+    setGitPushError(sessionId, results) {
+      set((s) => ({
+        gitPushError: { ...s.gitPushError, [sessionId]: { ts: Date.now(), results } },
+      }));
+    },
+
+    clearGitPushError(sessionId) {
+      set((s) => {
+        if (!(sessionId in s.gitPushError)) return s;
+        const next = { ...s.gitPushError };
+        delete next[sessionId];
+        return { gitPushError: next };
       });
     },
 
