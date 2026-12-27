@@ -26,18 +26,20 @@
  *
  * 聚合名与 CI lane 一一对应（见 .github/workflows/ci.yml）：
  *   ci-static    → 类型/AST/文档/卫生/lint（不需要跑起来就能判的问题）
- *   ci-behavior  → 全量单测
+ *   ci-behavior  → 全量单测（4 分片）+ 性能预算回归
+ *   ci-e2e       → Dev Harness 活体 Electron E2E（独立并行 lane）
  *   ci-coverage  → 覆盖率棘轮
  *   ci-all       → 以上全部
  *
  * 纪律：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，
  * 这样门禁本身仍可单独运行与单独自检。
  */
-import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, existsSync, rmSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { freezeHarnessEvidenceFromDevHome } from './harness/evidence-freeze.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs';
@@ -350,9 +352,24 @@ const GATES = {
     label: 'Dev Harness 活体 Electron E2E（单 worker）',
     cmd: 'npm',
     args: ['run', 'test:e2e'],
-    shardOnlyIndex: 1,
     isolatedDevHome: true,
+    isolatedRunsDir: true,
+    // 在 CI 走独立 job（ci-e2e）与分片单测并行；本地跑 ci-all 时仍排在 test / perf:budget 之后避免争抢 CPU。
     runAfterIfPresent: ['test', 'perf:budget'],
+  },
+  'harness:e2e:desktop': {
+    label: 'Dev Harness 桌面 E2E 观察档（shared + isolated）',
+    cmd: process.execPath,
+    args: ['scripts/harness/run-e2e-suite.mjs', '--suite', 'desktop'],
+    isolatedDevHome: true,
+    isolatedRunsDir: true,
+  },
+  'harness:e2e:mobile': {
+    label: 'Dev Harness 移动模拟 E2E 观察档（remote-mobile）',
+    cmd: process.execPath,
+    args: ['scripts/harness/run-e2e-suite.mjs', '--suite', 'mobile'],
+    isolatedDevHome: true,
+    isolatedRunsDir: true,
   },
   'harness:selftest': {
     label: 'Dev Harness 隔离/分析/产物门禁自检',
@@ -869,6 +886,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/release-notes.mjs', '--selftest'],
   },
+  'ci-rolling-push:selftest': {
+    label: '滚动 CI 预检推送脚本（ci/rolling）与定时单元自检',
+    cmd: process.execPath,
+    args: ['scripts/ci-rolling-push.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -971,8 +993,14 @@ const AGGREGATES = {
     'perf-diagnostics:selftest',
     'release-notes:check',
     'release-notes:selftest',
+    'ci-rolling-push:selftest',
   ],
-  'ci-behavior': ['test', 'perf:budget', 'harness:e2e'],
+  'ci-behavior': ['test', 'perf:budget'],
+  'ci-e2e': ['harness:e2e'],
+  // 观察期独立 E2E 聚合（供 .github/workflows/e2e.yml 调用；暂不并入 ci-all 以避免与 ci-e2e 双跑，
+  // 满足 14 天观察门槛后再合入 ci.yml 并替换旧 harness:e2e）。
+  'ci-e2e-desktop': ['harness:e2e:desktop'],
+  'ci-e2e-mobile': ['harness:e2e:mobile'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
   // 跨平台定向：CI 的 platform job 在 windows-latest / ubuntu-latest 两个 runner 上
   // 调用本聚合（同一份清单、同一 SHA）。单独命名而不并进 ci-static，是因为它必须
@@ -1033,6 +1061,7 @@ const AGGREGATES = {
 AGGREGATES['ci-all'] = [
   ...AGGREGATES['ci-static'],
   ...AGGREGATES['ci-behavior'],
+  ...AGGREGATES['ci-e2e'],
   ...AGGREGATES['ci-coverage'],
   ...AGGREGATES['platform'],
 ];
@@ -1193,6 +1222,15 @@ function resolveGateInvocation(gate, { baseEnv = process.env, engine, shard = nu
       `cs-harness-gate-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     );
   }
+  if (gate.isolatedRunsDir && !env.CS_HARNESS_RUNS_DIR?.trim()) {
+    const labelSlug = String(gate.args?.at(-1) ?? 'e2e').replace(/[^A-Za-z0-9_-]/g, '-');
+    env.CS_HARNESS_RUNS_DIR = join(
+      ROOT,
+      '.dev',
+      'test-runs',
+      `gate-${labelSlug}-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+  }
   const args = [...(gate.args ?? [])];
   if (shard && gate.allowShard) {
     if (gate.cmd === 'npm') args.push('--', `--shard=${shard.spec}`);
@@ -1201,8 +1239,75 @@ function resolveGateInvocation(gate, { baseEnv = process.env, engine, shard = nu
   return { cmd: gate.cmd, args, env };
 }
 
+const activeSignalCleanups = new Set();
+const activeSignalChildren = new Set();
+let activeReceivedSignal;
+let signalHandlersInstalled = false;
+let signalExiting = false;
+
+function signalChildTree(child, signal) {
+  if (!child?.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      if (signal === 'SIGKILL') {
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+      } else {
+        child.kill(signal);
+      }
+      return;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  } catch {
+    /* child may have already exited */
+  }
+}
+
+function ensureProcessSignalHandlers() {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  const onSignal = (signal) => {
+    activeReceivedSignal = activeReceivedSignal ?? signal;
+    for (const child of activeSignalChildren) signalChildTree(child, signal);
+    if (signalExiting) return;
+    signalExiting = true;
+    const forceKillTimer = setTimeout(() => {
+      for (const child of activeSignalChildren) signalChildTree(child, 'SIGKILL');
+    }, 5_000);
+    forceKillTimer.unref?.();
+    const waitForChildren = new Promise((resolveWait) => {
+      if (activeSignalChildren.size === 0) {
+        resolveWait();
+        return;
+      }
+      const timer = setTimeout(resolveWait, 6_000);
+      timer.unref?.();
+      const poll = setInterval(() => {
+        if (activeSignalChildren.size === 0) {
+          clearInterval(poll);
+          clearTimeout(timer);
+          resolveWait();
+        }
+      }, 50);
+      poll.unref?.();
+    });
+    void waitForChildren
+      .then(() => Promise.allSettled([...activeSignalCleanups].map((fn) => fn())))
+      .finally(() => {
+        clearTimeout(forceKillTimer);
+        process.exit(activeReceivedSignal === 'SIGINT' ? 130 : 143);
+      });
+  };
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
+}
+
 /** 跑一条门禁；返回 {ok, code, ms}。 */
 function runGate(name, gate, { engine, shard = null, baseEnv = process.env } = {}) {
+  ensureProcessSignalHandlers();
   return new Promise((resolve) => {
     const started = Date.now();
     const { cmd, args, env } = resolveGateInvocation(gate, { baseEnv, engine, shard });
@@ -1211,26 +1316,66 @@ function runGate(name, gate, { engine, shard = null, baseEnv = process.env } = {
       env,
       stdio: 'inherit',
       shell: false,
+      detached: process.platform !== 'win32',
       // Windows 上 npm 是 .cmd，spawn 不带 shell 找不到 —— 显式走 npm.cmd。
       ...(process.platform === 'win32' && cmd === 'npm' ? { shell: true } : {}),
     });
+    const isStrictlyInsideDir = (target, rootDir) => {
+      const resolveReal = (p) => {
+        const abs = path.resolve(p);
+        try {
+          return realpathSync(abs);
+        } catch {
+          return abs;
+        }
+      };
+      const norm = (p) => (process.platform === 'win32' ? resolveReal(p).toLowerCase() : resolveReal(p));
+      const rel = path.relative(norm(rootDir), norm(target));
+      return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    let cleanupPromise;
     const cleanupIsolatedDevHome = () => {
-      if (!gate.isolatedDevHome || !env.CS_DEV_HOME) return;
-      if (!path.resolve(env.CS_DEV_HOME).startsWith(path.resolve(os.tmpdir()))) return;
-      try {
-        rmSync(env.CS_DEV_HOME, { recursive: true, force: true });
-      } catch {
-        /* cleanup is best-effort; next run uses a fresh path */
-      }
+      cleanupPromise ??= (async () => {
+        if (!gate.isolatedDevHome || !env.CS_DEV_HOME) return;
+        if (env.CS_HARNESS_RUNS_DIR?.trim()) {
+          await freezeHarnessEvidenceFromDevHome({
+            devHome: env.CS_DEV_HOME,
+            runsDir: env.CS_HARNESS_RUNS_DIR.trim(),
+          }).catch((err) => {
+            console.warn(`[gates] ${name} 证据冻结失败：${err?.message ?? err}`);
+          });
+        }
+        if (!isStrictlyInsideDir(env.CS_DEV_HOME, os.tmpdir())) return;
+        try {
+          rmSync(env.CS_DEV_HOME, { recursive: true, force: true });
+        } catch {
+          /* cleanup is best-effort; next run uses a fresh path */
+        }
+      })();
+      return cleanupPromise;
+    };
+    activeSignalChildren.add(child);
+    activeSignalCleanups.add(cleanupIsolatedDevHome);
+    let settled = false;
+    const finalize = (result) => {
+      if (settled) return;
+      settled = true;
+      activeSignalChildren.delete(child);
+      void cleanupIsolatedDevHome().finally(() => {
+        activeSignalCleanups.delete(cleanupIsolatedDevHome);
+        if (activeReceivedSignal) {
+          // 由进程级信号协调器统一等待全部并发兄弟门禁完成清理并 exit。
+          return;
+        }
+        resolve(result);
+      });
     };
     child.on('error', (err) => {
       console.error(`[gates] ${name} 无法启动：${err.message}`);
-      cleanupIsolatedDevHome();
-      resolve({ ok: false, code: -1, ms: Date.now() - started });
+      finalize({ ok: false, code: -1, ms: Date.now() - started });
     });
     child.on('close', (code) => {
-      cleanupIsolatedDevHome();
-      resolve({ ok: code === 0, code, ms: Date.now() - started });
+      finalize({ ok: code === 0, code, ms: Date.now() - started });
     });
   });
 }
@@ -1614,6 +1759,9 @@ async function cmdSelftest() {
     if (gate.isolatedDevHome !== undefined && typeof gate.isolatedDevHome !== 'boolean') {
       problems.push(`[selftest] 门禁 ${name} 的 isolatedDevHome 不是布尔值`);
     }
+    if (gate.isolatedRunsDir !== undefined && typeof gate.isolatedRunsDir !== 'boolean') {
+      problems.push(`[selftest] 门禁 ${name} 的 isolatedRunsDir 不是布尔值`);
+    }
     if (
       gate.shardOnlyIndex !== undefined &&
       (typeof gate.shardOnlyIndex !== 'number' || !Number.isSafeInteger(gate.shardOnlyIndex) || gate.shardOnlyIndex < 1)
@@ -1658,6 +1806,27 @@ async function cmdSelftest() {
       problems.push('[selftest] harness:e2e 必须排在 perf:budget 之后');
     }
   }
+  const e2ePair = planGates(['ci-e2e-desktop', 'ci-e2e-mobile']);
+  if (!e2ePair.includes('harness:e2e:desktop') || !e2ePair.includes('harness:e2e:mobile') || e2ePair.length !== 2) {
+    problems.push(`[selftest] ci-e2e-desktop 与 ci-e2e-mobile 必须使用不同 gate ID 且各执行一次：${JSON.stringify(e2ePair)}`);
+  }
+  for (const id of ['harness:e2e:desktop', 'harness:e2e:mobile']) {
+    const g = GATES[id];
+    if (!g?.isolatedDevHome || !g?.isolatedRunsDir) {
+      problems.push(`[selftest] ${id} 必须同时开启 isolatedDevHome 与 isolatedRunsDir`);
+    } else {
+      const invA = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH } });
+      const invB = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH } });
+      if (!invA.env.CS_HARNESS_RUNS_DIR || invA.env.CS_HARNESS_RUNS_DIR === invB.env.CS_HARNESS_RUNS_DIR) {
+        problems.push(`[selftest] ${id} 未生成唯一的 CS_HARNESS_RUNS_DIR`);
+      }
+      const explicitRuns = join(os.tmpdir(), 'explicit-e2e-runs');
+      const invExplicit = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH, CS_HARNESS_RUNS_DIR: explicitRuns } });
+      if (invExplicit.env.CS_HARNESS_RUNS_DIR !== explicitRuns) {
+        problems.push(`[selftest] ${id} 必须保留显式传入的 CS_HARNESS_RUNS_DIR`);
+      }
+    }
+  }
 
   // 8) ★ 口径一致性：CI 各 lane 调用的聚合，其并集必须恰好等于 ci-all。
   //    这是「本地 npm run check:ci 与 CI 完全一致」的机器化判据 —— 只靠人工核对
@@ -1700,14 +1869,14 @@ async function cmdSelftest() {
       }
       return out.join('\n');
     };
-    // 命令起始边界：行首 / `;` / `&` / `|` / `(` / `$(` 之后才算真的调用
+    // 命令起始边界：行首 / `;` / `&` / `|` / `(` / `$(` 之后才算真的调用（允许含数字如 ci-e2e）
     const LANE_CALL_RE =
-      /(?:^|[;&|(]\s*|\$\(\s*)(?:npm run check:ci:([a-z-]+)|node scripts\/run-gates\.mjs ([a-z-]+))/gmu;
+      /(?:^|[;&|(]\s*|\$\(\s*)(?:npm run check:ci:([a-z0-9-]+)|node scripts\/run-gates\.mjs ([a-z0-9-]+))/gmu;
     const laneCallsOf = (yml) =>
       [...extractRunBodies(yml).matchAll(LANE_CALL_RE)].map((m) => (m[1] ? `ci-${m[1]}` : m[2]));
     const invoked = laneCallsOf(ciYml);
     const uniq = [...new Set(invoked)].sort();
-    const expected = ['ci-behavior', 'ci-coverage', 'ci-static', 'platform'];
+    const expected = ['ci-behavior', 'ci-coverage', 'ci-e2e', 'ci-static', 'platform'];
     if (JSON.stringify(uniq) !== JSON.stringify(expected)) {
       problems.push(
         `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
@@ -2134,6 +2303,76 @@ async function cmdSelftest() {
     for (const [label, sample] of shardNegFixtures) {
       if (validateTestShardJob(jobBlockOf(sample, 'test')).length === 0) {
         problems.push(`[selftest] 反例未被检出：${label} 时 validateTestShardJob 仍放行`);
+      }
+    }
+
+    // 独立 E2E lane 守卫：ci.yml 必须声明独立 e2e job 调用 ci-e2e（与 test 分片并行，不再挤在 shard 1 尾部）。
+    const validateE2eJob = (block) => {
+      const errs = [];
+      if (!block) return ['CI 缺少独立的 e2e job 块'];
+      const { steps } = extractStepBlocks(block);
+      const e2eSteps = steps.filter((step) => laneCallsOf(step).includes('ci-e2e'));
+      if (e2eSteps.length === 0) {
+        errs.push('CI e2e job 未找到调用 ci-e2e 的步骤');
+      }
+      return errs;
+    };
+    for (const err of validateE2eJob(jobBlockOf(ciYml, 'e2e'))) {
+      problems.push(`[selftest] ${err}`);
+    }
+    for (const [label, sample] of [
+      ['缺少 e2e job', 'jobs:\n  test:\n    steps:\n      - run: npm run check:ci:behavior\n'],
+      ['e2e job 漏调 ci-e2e', 'jobs:\n  e2e:\n    steps:\n      - name: E2E\n        run: echo skip\n'],
+    ]) {
+      if (validateE2eJob(jobBlockOf(sample, 'e2e')).length === 0) {
+        problems.push(`[selftest] 反例未被检出：${label} 时 validateE2eJob 仍放行`);
+      }
+    }
+
+    // Release 通道变量隔离守卫：CS_BUILD_CHANNEL=release 只能挂在三个 build-* job，严禁挂在 workflow 顶层或 verify 污染单测。
+    const validateReleaseChannelIsolation = (yml) => {
+      const errs = [];
+      const topEnv = /^env:\n([\s\S]*?)(?=^\S)/mu.exec(yml)?.[1] ?? '';
+      if (/\bCS_BUILD_CHANNEL\s*:/u.test(topEnv)) {
+        errs.push('release.yml workflow 顶层 env 不得设置 CS_BUILD_CHANNEL（会污染 verify 单测环境）');
+      }
+      const verifyBlock = jobBlockOf(yml, 'verify');
+      if (/\bCS_BUILD_CHANNEL\s*:/u.test(verifyBlock)) {
+        errs.push('release.yml verify job 不得设置 CS_BUILD_CHANNEL');
+      }
+      for (const buildJob of ['build-win', 'build-linux', 'build-mac']) {
+        const b = jobBlockOf(yml, buildJob);
+        if (!b) {
+          errs.push(`release.yml 缺少 ${buildJob} job 块`);
+        } else if (!/^\s+CS_BUILD_CHANNEL:\s*['"]?release['"]?\s*$/mu.test(b)) {
+          errs.push(`release.yml ${buildJob} job 缺少 CS_BUILD_CHANNEL: 'release'`);
+        }
+      }
+      return errs;
+    };
+    const releaseYml = readFileSync(join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    for (const err of validateReleaseChannelIsolation(releaseYml)) {
+      problems.push(`[selftest] ${err}`);
+    }
+    for (const [label, sample] of [
+      [
+        'workflow 顶层泄露 CS_BUILD_CHANNEL',
+        "env:\n  CS_BUILD_CHANNEL: 'release'\njobs:\n  verify:\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n",
+      ],
+      [
+        'verify job 泄露 CS_BUILD_CHANNEL',
+        "env:\n  NODE_VERSION: '24'\njobs:\n  verify:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n",
+      ],
+      [
+        'build-mac 漏设 CS_BUILD_CHANNEL',
+        "env:\n  NODE_VERSION: '24'\njobs:\n  verify:\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    runs-on: macos-latest\n",
+      ],
+    ]) {
+      if (validateReleaseChannelIsolation(sample).length === 0) {
+        problems.push(`[selftest] 反例未被检出：${label} 时 validateReleaseChannelIsolation 仍放行`);
       }
     }
 

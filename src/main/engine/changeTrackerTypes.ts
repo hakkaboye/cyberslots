@@ -47,6 +47,8 @@ export interface SessionState {
   baselineHash: string | null;
   /** 基线快照时刻真实 Git 仓库的 HEAD sha（'' = 当时为空仓无 commit，undefined = 非 Git 仓或旧台账）。 */
   baselineGitHead?: string;
+  /** 多根工作区基线时刻各根目录对应的真实 Git HEAD sha（rootPath → sha / ''）。 */
+  baselineGitHeads?: Map<string, string>;
   /** 本会话编辑过的绝对路径 → 最后编辑 ts（供变更清单过滤到「本对话」范围）。
    *  undo 过滤只认 ts ≥ mark.ts 的文件；ts=0 = 旧格式台账载入，视为恒有效。 */
   touched: Map<string, number>;
@@ -218,6 +220,7 @@ export interface InFlightTurnStart extends TurnAttributionBuffer {
   readonly intentId?: number;
   readonly root: string;
   readonly createdAt: number;
+  seq?: number;
   opaqueWrites: boolean;
   anySuccessfulMutation: boolean;
   hasMutation: boolean;

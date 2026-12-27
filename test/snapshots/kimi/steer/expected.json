@@ -39,10 +39,6 @@
       "type": "turn.ended"
     },
     {
-      "status": "idle",
-      "type": "session.status"
-    },
-    {
       "turnId": 2,
       "type": "turn.started"
     },
@@ -56,12 +52,12 @@
       "type": "steer.confirmed"
     },
     {
-      "text": "<text:length=9256>",
+      "text": "<text:length=5574>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=4092>",
+      "text": "<text:length=3300>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -72,13 +68,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 22784,
+        "cachedInputTokens": 23680,
         "contextMax": 1048576,
-        "contextUsed": 25474,
-        "inputTokens": 23004,
-        "outputTokens": 2470,
-        "totalTokens": 25474,
-        "untimedOutputTokens": 2470
+        "contextUsed": 25500,
+        "inputTokens": 23826,
+        "outputTokens": 1674,
+        "totalTokens": 25500,
+        "untimedOutputTokens": 1674
       }
     },
     {
@@ -96,7 +92,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=4092>",
+      "text": "<text:length=3300>",
       "turnId": 2
     },
     {
@@ -115,13 +111,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=9256>",
+      "text": "<text:length=5574>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=4092>",
+      "text": "<text:length=3300>",
       "turnId": 2
     },
     {
@@ -136,8 +132,7 @@
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
-      "POST /api/v1/sessions/<sessionId>/prompts": 2,
-      "POST /api/v1/sessions/<sessionId>/prompts:steer": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1,
       "PUT /api/v1/sessions/<sessionId>/prompts/<promptId>": 1
     },
     "recorded": {
@@ -148,15 +143,14 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
-        "item.delta": 2493,
+        "item.delta": 1671,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,
         "item.updated": 1,
-        "queue": 5,
+        "queue": 1,
         "session": 7,
         "task.list": 1,
         "todo": 1,
@@ -174,14 +168,13 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,
         "item.updated": 1,
-        "queue": 5,
+        "queue": 1,
         "session": 7,
         "task.list": 1,
         "todo": 1,

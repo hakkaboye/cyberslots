@@ -61,7 +61,7 @@ import { resolveComposerHostForSurface } from './stream/conversationSurface';
 import { StreamViewport } from './stream/StreamViewport';
 import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
 import WorktreeMigrateDialog from './WorktreeMigrateDialog';
-import WorktreeBranchChip from './WorktreeBranchChip';
+import GitBranchChip from './git/GitBranchChip';
 import DshModeChip from './DshModeChip';
 import { SessionUsageChip } from './SessionUsageChip';
 import { summarizeDesktopSessionDeleteWarning } from './hostRaceDeleteWarn';
@@ -206,7 +206,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       const width = el.clientWidth;
       setHeaderLayout((prev) => {
         const next = resolveChatHeaderLayout(width, prev);
-        return next.compact === prev.compact && next.hideSecondaryCwd === prev.hideSecondaryCwd
+        return next.compact === prev.compact &&
+          next.hideSecondaryCwd === prev.hideSecondaryCwd &&
+          next.hideBranchText === prev.hideBranchText &&
+          next.narrowBranch === prev.narrowBranch &&
+          next.cwdMaxTier === prev.cwdMaxTier
           ? prev
           : next;
       });
@@ -848,11 +852,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       {
                         icon: <GitBranch size={13} />,
                         label: t('worktreeIsolateMenu'),
-                        disabled:
-                          archived ||
-                          workspaceBusy ||
-                          isolateChecking ||
-                          (isolatePrecheck !== null && !isolatePrecheck.eligible),
+                        disabled: archived || workspaceBusy || isolateChecking,
                         title: archived
                           ? t('archivedActionDisabled')
                           : workspaceBusy
@@ -994,12 +994,27 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 </div>
               }
             >
-              <span className="min-w-0 max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
+              <span
+                className={`min-w-0 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft ${
+                  headerLayout.cwdMaxTier === 'sm'
+                    ? 'max-w-[120px]'
+                    : headerLayout.cwdMaxTier === 'md'
+                      ? 'max-w-[160px]'
+                      : 'max-w-64'
+                }`}
+              >
                 {displayRoots.length > 1 ? workspaceLabel : displayCwd}
               </span>
             </Tip>
           )}
-          {meta?.worktree && <WorktreeBranchChip sessionId={sessionId} worktree={meta.worktree} />}
+          {isWork && meta && (
+            <GitBranchChip
+              sessionId={sessionId}
+              worktree={meta.worktree}
+              hideText={headerLayout.hideBranchText}
+              narrow={headerLayout.narrowBranch}
+            />
+          )}
           {/* dsh 模式 chip（只读）：模式是会话身份、事后不可改，且没有别的显示面 */}
           <DshModeChip meta={meta} compact={headerLayout.compact} />
           </div>
@@ -1028,6 +1043,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               hasRestoreRatio={hasRestoreRatio}
               stick={stick}
               showList={hydrated || messages.length > 0}
+              allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}
               emptyContent={
                 <ChatStreamEmptyState
                   sessionId={sessionId}
@@ -1399,6 +1415,7 @@ function TermRailButton({
       <Tip content={title} side="left">
       <button
         ref={btnRef}
+        data-testid="rail-terminal-btn"
         onClick={() => {
           if (open) setOpen(false);
           else if (onClick() === 'menu') setOpen(true);

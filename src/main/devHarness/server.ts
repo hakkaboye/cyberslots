@@ -20,10 +20,12 @@ import {
   configureHarnessIsolation,
   configureHarnessWorkspaceAccess,
   harnessEnabled,
+  harnessOwnedCronIds,
   harnessOwnedRaceIds,
   harnessOwnedSessionIds,
   harnessRunLease,
   harnessWithRemoteFlag,
+  seedHarnessOwnedCrons,
   seedHarnessOwnedRaces,
   seedHarnessOwnedSessions,
   setHarnessOwnershipListener,
@@ -132,25 +134,31 @@ export class DevHarnessServer {
       userDataDir: ports.userDataDir,
       metaOf: (sessionId) => ports.sessions.metaOf(sessionId),
       workspaceFoldersById: ports.workspaceFoldersById,
+      terminalExists: ports.terminalExists,
+      cronTaskExists: ports.cronTaskExists,
     });
     validateHarnessRuntimeLayout();
     const ownershipFile = join(ports.profileDir, 'harness-owned-sessions.json');
     const loadedOwnership = await readFile(ownershipFile, 'utf8').then(
       (raw) => {
-        const parsed = JSON.parse(raw) as { sessions?: unknown; races?: unknown };
+        const parsed = JSON.parse(raw) as { sessions?: unknown; races?: unknown; crons?: unknown };
         if (!parsed || !Array.isArray(parsed.sessions)) throw new Error('ownership ledger must contain a sessions array');
         if (parsed.races !== undefined && !Array.isArray(parsed.races)) {
           throw new Error('ownership ledger races field must be an array');
         }
-        return { sessions: parsed.sessions, races: parsed.races ?? [] };
+        if (parsed.crons !== undefined && !Array.isArray(parsed.crons)) {
+          throw new Error('ownership ledger crons field must be an array');
+        }
+        return { sessions: parsed.sessions, races: parsed.races ?? [], crons: parsed.crons ?? [] };
       },
       (error) => {
-        if (error?.code === 'ENOENT') return { sessions: [], races: [] };
+        if (error?.code === 'ENOENT') return { sessions: [], races: [], crons: [] };
         throw new Error(`Harness ownership ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`);
       },
     );
     seedHarnessOwnedSessions(loadedOwnership.sessions);
     seedHarnessOwnedRaces(loadedOwnership.races);
+    seedHarnessOwnedCrons(loadedOwnership.crons);
     const server = createServer();
     const instance = new DevHarnessServer(ports, server);
     try {
@@ -192,7 +200,11 @@ export class DevHarnessServer {
 
   private async persistOwnership(): Promise<void> {
     const file = join(this.ports.profileDir, 'harness-owned-sessions.json');
-    await writeJsonAtomic(file, { sessions: harnessOwnedSessionIds(), races: harnessOwnedRaceIds() });
+    await writeJsonAtomic(file, {
+      sessions: harnessOwnedSessionIds(),
+      races: harnessOwnedRaceIds(),
+      crons: harnessOwnedCronIds(),
+    });
     await chmod(file, 0o600).catch(() => undefined);
   }
 
@@ -347,8 +359,10 @@ export class DevHarnessServer {
 
   private async flushLogs(): Promise<Record<string, unknown>> {
     const win = this.ports.mainWindow();
+    const mainPerf = this.ports.mainPerfMonitor?.latest();
     const result: Record<string, unknown> = {
       ipc: snapshotIpcPerformance(),
+      ...(mainPerf ? { main: mainPerf } : {}),
       mobile: { unavailable: true, reason: 'mobile logId ACK is not connected in this run' },
     };
     if (!win || win.isDestroyed()) return { ...result, renderer: { degraded: 'window-unavailable' } };
@@ -361,8 +375,14 @@ export class DevHarnessServer {
       ) as boolean | null;
       if (sent !== true) return { ...result, renderer: { degraded: 'renderer-hook-unavailable' } };
       const received = await pending.promise;
-      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as unknown;
-      return { ...result, renderer: { ack: received.counts, stats } };
+      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as Record<string, unknown> | null;
+      const normalizedStats = stats && typeof stats === 'object'
+        ? {
+            ...stats,
+            lastFlush: (stats.lastFlush as { token?: string } | undefined)?.token === token ? stats.lastFlush : undefined,
+          }
+        : stats;
+      return { ...result, renderer: { ack: received.counts, stats: normalizedStats } };
     } catch (error) {
       return { ...result, renderer: { degraded: error instanceof Error ? error.message : String(error) } };
     } finally {

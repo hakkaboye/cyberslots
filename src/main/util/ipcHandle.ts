@@ -22,6 +22,7 @@ import { checkChannelPayload, ipcBudgetFor, PerfBudgetViolationError, perfStrict
 import { IPC } from '@shared/ipc';
 import { PERF_THROTTLE_MS, perfLoggingEnabled } from '@shared/perfBudgets';
 import { PerfWindowRegistry, perfNow } from '@shared/perfWindow';
+import { cutText } from '@shared/text';
 import * as loggerModule from '../log/logger';
 
 const { log } = loggerModule;
@@ -135,7 +136,7 @@ function summarizeArg(arg: unknown, depth = 0, allowLocator = false): unknown {
 function allowPositionalLocator(channel: string, index: number): boolean {
   if (channel === 'fs:write') return index === 0 || index === 2;
   if (channel.startsWith('session:')) return index === 0 && channel !== 'session:create';
-  if (channel.startsWith('fs:') || channel.startsWith('data-dir:') || channel.startsWith('worktree:')) return index === 0;
+  if (channel.startsWith('fs:') || channel.startsWith('data-dir:') || channel.startsWith('worktree:') || channel.startsWith('git:')) return index === 0;
   return false;
 }
 
@@ -293,13 +294,14 @@ export function handleIpc(
         async () => fn(e, ...args),
         summarize === summarizeIpcArgs ? undefined : summarize,
       );
+      trackHarnessIpcResult(channel, result, args);
       guardResponsePayload(channel, result);
-      trackHarnessIpcResult(channel, result);
       return result;
     } catch (err) {
       if (err instanceof HarnessIsolationError) {
+        const reason = cutText(err.detail || err.message, 200);
         recordHarnessBoundary({ kind: 'denied', channel });
-        log.warn('harness', 'ipc denied by isolation policy', { channel });
+        log.warn('harness', 'ipc denied by isolation policy', { channel, reason });
         throw err;
       }
       if (err instanceof PerfBudgetViolationError) {

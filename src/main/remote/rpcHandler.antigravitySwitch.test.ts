@@ -38,6 +38,11 @@ const { hydrateAntigravityAccountCatalog, mockPool, realAgyAccounts } = vi.hoist
     })),
     queryAll: vi.fn(async () => ({ activeSlot: 1, accounts: [], queriedAt: 1, refreshing: true, refreshingSlots: [2, 1] })),
     refreshSlot: vi.fn(async (slot: number) => ({ activeSlot: 1, accounts: [], queriedAt: 1, refreshing: true, refreshingSlots: [slot] })),
+    setAutoSwitchExcluded: vi.fn((slot: number, skip: boolean) => ({
+      activeSlot: 1,
+      accounts: [{ slot, isolated: slot !== 1, configured: true, status: 'ready', ...(skip ? { skipAutoSwitch: true } : {}) }],
+      queriedAt: 1,
+    })),
   },
 }));
 vi.mock('../providers/antigravity/accountPool', async (importOriginal) => {
@@ -334,6 +339,30 @@ describe('RpcHandler · session.switchAntigravityAccount', () => {
     await expect(h.handler.handle('antigravity.accountRefresh', { slot: 'bad' }, ctx)).rejects.toMatchObject({
       code: -32602,
     });
+
+    const skipRes = await h.handler.handle('antigravity.accountSkipAutoSwitch', { slot: 3, skip: true }, ctx);
+    expect(mockPool.setAutoSwitchExcluded).toHaveBeenCalledWith(3, true);
+    expect(skipRes).toMatchObject({ accounts: [{ slot: 3, skipAutoSwitch: true }] });
+
+    const resumeRes = await h.handler.handle('antigravity.accountSkipAutoSwitch', { slot: 3, skip: false }, ctx);
+    expect(mockPool.setAutoSwitchExcluded).toHaveBeenCalledWith(3, false);
+    expect(resumeRes).toMatchObject({ accounts: [{ slot: 3 }] });
+    expect((resumeRes as { accounts: Array<{ skipAutoSwitch?: boolean }> }).accounts[0]?.skipAutoSwitch).toBeUndefined();
+
+    for (const badParams of [
+      { slot: 3, skip: 'yes' },
+      { slot: 3 },
+      { slot: 3, skip: null },
+      { slot: 3, skip: 1 },
+      { slot: 'bad', skip: true },
+      { slot: 0, skip: true },
+      { slot: -1, skip: true },
+      { slot: 1.5, skip: true },
+    ]) {
+      await expect(h.handler.handle('antigravity.accountSkipAutoSwitch', badParams, ctx)).rejects.toMatchObject({
+        code: -32602,
+      });
+    }
   });
 
   it('真实 hydrateAntigravityAccountCatalog 与 antigravityAccountFor 显式绑槽不可用时绝不重定向他槽；RemoteCatalogFallbacks 仅兜底展示名不混入可选模型', async () => {

@@ -144,6 +144,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
   'session.changesDiff': 30_000,
+  'session.turnFileDiff': 30_000,
   // worktree 合流全链路：precheck/classify 要在源仓跑 diff+status（慢机 + WAN 链路
   // 下 30s 是 git 子进程自身的超时上限，客户端必须更宽）；finalize/apply/quickCommit
   // 是 stash+merge+apply 多步串行 git 写操作，还会与影子 git 快照争 .git/index.lock
@@ -155,7 +156,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'worktree.mergeFinalize': 180_000,
   'worktree.mergeDispatch': 60_000,
   'worktree.pendingSummary': 120_000,
-  'worktree.quickCommit': 120_000,
+  'worktree.quickCommit': 630_000,
   'worktree.isolatePrecheck': 60_000,
   'worktree.branchToWorktree': 120_000,
   'worktree.implementPlanInWorktree': 120_000,

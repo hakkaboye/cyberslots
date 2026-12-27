@@ -125,7 +125,7 @@ function patchFromFrame(frame: ToolCardFrame): ToolCardPatch {
   return {
     ...(frame.toolName === undefined ? {} : { toolName: frame.toolName }),
     ...(frame.toolKind === undefined ? {} : { toolKind: frame.toolKind }),
-    ...(frame.title === undefined ? {} : { title: frame.title }),
+    ...(frame.title === undefined || frame.title === '' ? {} : { title: frame.title }),
     ...(frame.status === undefined ? {} : { status: frame.status }),
     ...(frame.content === undefined ? {} : { content: frame.content }),
     ...(frame.locations === undefined ? {} : { locations: frame.locations }),
@@ -144,6 +144,7 @@ export class ToolCardController {
   private readonly getCwd: (() => string | undefined) | undefined;
   private readonly cleanTitle: TitleCleanPolicy | undefined;
   private readonly onLostContent: ((info: ToolCardLostContentInfo) => void) | undefined;
+  private readonly uncleanedExecuteTitles = new Set<string>();
 
   constructor(options: ToolCardControllerOptions = {}) {
     this.emitFn = options.emit;
@@ -160,6 +161,7 @@ export class ToolCardController {
       return this.maybeEmit(buildToolCard(plain, mergedOpts), opts?.emit);
     }
     const existing = this.registry.get(frame.toolCallId);
+    const prevTitle = existing?.title;
     const waveAdvanced =
       (plain.content?.subagent?.wave ?? 1) > (existing?.content?.subagent?.wave ?? 1);
     if (waveAdvanced) {
@@ -171,9 +173,14 @@ export class ToolCardController {
       patchFromFrame(plain),
     );
     const effectiveMode: ToolCardFrameMode = frame.mode ?? opts?.mode ?? 'patch';
-    const targetFrame =
-      effectiveMode === 'snapshot' ? toolCardFrameFromState(state, frame.turnId) : plain;
-    return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
+    const useStateSnapshot = effectiveMode === 'snapshot';
+    const targetFrame = useStateSnapshot ? toolCardFrameFromState(state, frame.turnId) : plain;
+    const skipTitleClean =
+      useStateSnapshot && this.canSkipTitleClean(plain, prevTitle, state, mergedOpts, opts);
+    return this.maybeEmit(
+      this.buildAndRecordTitle(state, targetFrame, mergedOpts, opts, skipTitleClean),
+      opts?.emit,
+    );
   }
 
   patch(
@@ -215,10 +222,14 @@ export class ToolCardController {
         effectiveMode === 'patch'
           ? { ...plain, status: state.status }
           : toolCardFrameFromState(state, frame.turnId);
-      return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
+      return this.maybeEmit(
+        this.buildAndRecordTitle(state, targetFrame, mergedOpts, opts, false),
+        opts?.emit,
+      );
     }
 
     const before = existing.content;
+    const prevTitle = existing.title;
     const waveAdvanced =
       (plain.content?.subagent?.wave ?? 1) > (before?.subagent?.wave ?? 1);
     if (waveAdvanced) {
@@ -238,8 +249,15 @@ export class ToolCardController {
       if (lostKeys.length > 0) {
         this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
       }
+      const skipTitleClean = this.canSkipTitleClean(plain, prevTitle, state, mergedOpts, opts);
       return this.maybeEmit(
-        buildToolCard(toolCardFrameFromState(state, frame.turnId), mergedOpts),
+        this.buildAndRecordTitle(
+          state,
+          toolCardFrameFromState(state, frame.turnId),
+          mergedOpts,
+          opts,
+          skipTitleClean,
+        ),
         opts?.emit,
       );
     }
@@ -265,13 +283,16 @@ export class ToolCardController {
       content = { ...repaired, ...frame.content } as ToolCallContent;
     }
     return this.maybeEmit(
-      buildToolCard(
+      this.buildAndRecordTitle(
+        state,
         {
           ...plain,
           status: state.status,
           ...(content === undefined ? {} : { content }),
         },
         mergedOpts,
+        opts,
+        false,
       ),
       opts?.emit,
     );
@@ -330,6 +351,7 @@ export class ToolCardController {
 
   clear(opts?: { keepSettled?: boolean }): void {
     this.registry.clear();
+    this.uncleanedExecuteTitles.clear();
     if (!opts?.keepSettled) this.settled?.clear();
   }
 
@@ -348,6 +370,49 @@ export class ToolCardController {
   private withDefaultEmit(opts?: ToolCardControllerCallOpts): ToolCardControllerCallOpts {
     if (!opts) return { emit: true };
     return opts.emit === undefined ? { ...opts, emit: true } : opts;
+  }
+
+  private canSkipTitleClean(
+    plain: ToolCardFrame,
+    prevTitle: string | undefined,
+    state: ToolCardState,
+    mergedOpts: ToolCardOpts,
+    opts?: ToolCardControllerCallOpts,
+  ): boolean {
+    if ((plain.title !== undefined && plain.title !== '') || prevTitle === undefined || prevTitle === '') {
+      return false;
+    }
+    if (opts?.cleanTitle !== undefined) return false;
+    if (
+      (mergedOpts.isExecute ?? state.toolKind === 'execute') &&
+      this.uncleanedExecuteTitles.has(state.toolCallId)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private buildAndRecordTitle(
+    state: ToolCardState,
+    targetFrame: ToolCardFrame,
+    mergedOpts: ToolCardOpts,
+    opts: ToolCardControllerCallOpts | undefined,
+    skipTitleClean: boolean,
+  ): ToolUpsertEvent | undefined {
+    const buildOpts = skipTitleClean ? { ...mergedOpts, cleanTitle: 'never' as const } : mergedOpts;
+    const card = buildToolCard(targetFrame, buildOpts);
+    if (card?.title !== undefined) {
+      state.title = card.title;
+      if (!skipTitleClean) {
+        const isExec = mergedOpts.isExecute ?? targetFrame.toolKind === 'execute';
+        if (opts?.cleanTitle !== 'never' && mergedOpts.cleanTitle === 'execute-only' && !isExec) {
+          this.uncleanedExecuteTitles.add(state.toolCallId);
+        } else {
+          this.uncleanedExecuteTitles.delete(state.toolCallId);
+        }
+      }
+    }
+    return card;
   }
 
   private maybeEmit(

@@ -70,15 +70,26 @@ import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { app } from 'electron';
 
+import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
+import type { TurnChangesResult, TurnFileDiffResult } from '@shared/turnChanges';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import * as fallback from './changeTrackerFallback';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
-import { canonicalPathKey } from '../util/pathIdentity';
+import { isAbsolutePath, pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { canonicalPathKey, createScopedDirRealpathCache } from '../util/pathIdentity';
 import { ScopedEpochTable } from '../util/scopedEpochTable';
+import { canonicalWorkspaceRoot } from '../workspace/workspacePaths';
+
+function canonRootKey(p: string): string {
+  try {
+    return pathKeyOf(canonicalWorkspaceRoot(p));
+  } catch {
+    return pathKeyOf(p);
+  }
+}
 import { readBaselineGitHead } from '../worktree/sessionGitState';
 import { mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
 import {
@@ -87,18 +98,19 @@ import {
   dropTurnFilesForRoot,
   executeNoteShellEvidence,
   hasByPathKey,
+  listOtherClaimantsInBuffers,
   loadSiblingLedgersForRoot,
   pruneForeignHistoricalE3Entries,
   relKeyOf,
   type HistoricalRecoveryStats,
   type KeepHashMode,
 } from './changeTrackerHistorical';
-import { isDriveRoot, ShadowGit, type ShadowOpContext } from './shadowGit';
+import { isDriveRoot, isHeavyShadowExcludedRel, isShadowBinarySkippedRel, ShadowGit, type ShadowOpContext } from './shadowGit';
 import { sweepShadowRepos } from './shadowGitGc';
 import { collectGcKeepHashesInLock, EphemeralHashPinStore } from './shadowGitStaging';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
-import { collectLinkedDescendants } from './changeTrackerClaimArbiter';
+import { collectLinkedDescendants, isOtherChangeSession } from './changeTrackerClaimArbiter';
 import { ownerKeyOfToolId } from './changeTrackerSemantic';
 import {
   buildPendingFromInFlight,
@@ -146,6 +158,12 @@ import {
   type IsolateCheckHost,
 } from './changeTrackerIsolate';
 import { applySettledOpaqueWrite, runTurnEndScan, type TurnScanHost } from './changeTrackerTurnScan';
+import {
+  runTurnChangesQuery,
+  runTurnFileDiff,
+  type MessageCreatedAtResolver,
+  type TurnChangesHost,
+} from './changeTrackerTurnChanges';
 import {
   MAX_MARKS,
   MAX_TURNS,
@@ -373,9 +391,35 @@ export class ChangeTracker {
         }
         const seq = s.nextTurnSeq;
         s.nextTurnSeq = seq + 1;
+        inFlight.seq = seq;
         dirty = true;
         const gen = this.pendingTurnGen.get(sessionId) ?? 0;
-        const baselineHeadPromise = !s.baselineHash ? readBaselineGitHead(root).catch(() => undefined) : undefined;
+        const multiRoots = this.sessionWorkspaceRootsFor?.(sessionId);
+        const baselineRoots = multiRoots && multiRoots.length > 0 ? multiRoots : [root];
+        const captureBaselineHeads = async (): Promise<{ primary?: string; map: Map<string, string> }> => {
+          const map = new Map<string, string>();
+          const seen = new Set<string>();
+          const unique = baselineRoots.filter((r) => {
+            if (!r) return false;
+            const k = canonRootKey(r);
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          const primaryKey = canonRootKey(root);
+          let primary: string | undefined;
+          await Promise.all(
+            unique.map(async (r) => {
+              const sha = await readBaselineGitHead(r).catch(() => undefined);
+              if (sha !== undefined) {
+                map.set(r, sha);
+                if (canonRootKey(r) === primaryKey) primary = sha;
+              }
+            }),
+          );
+          return { primary, map };
+        };
+        const baselineHeadsPromise = !s.baselineHash ? captureBaselineHeads() : undefined;
         const hash = await this.shadow.snapshot(root, { sessionId, caller: 'onTurnStart' });
         const releaseHashPin = this.pinEphemeralHash(root, hash);
         try {
@@ -450,18 +494,20 @@ export class ChangeTracker {
                 newBaseline,
               });
               log.info('changes', 'baseline reset complete', { sessionId, newBaseline });
-              const gitHead = staleBaseline
-                ? await readBaselineGitHead(root).catch(() => undefined)
-                : baselineHeadPromise
-                  ? await baselineHeadPromise
-                  : await readBaselineGitHead(root).catch(() => undefined);
+              const captured = staleBaseline
+                ? await captureBaselineHeads()
+                : baselineHeadsPromise
+                  ? await baselineHeadsPromise
+                  : await captureBaselineHeads();
               if (
                 this.sessions.get(sessionId) === s &&
                 this.sessionRoots.get(sessionId) === root &&
                 s.baselineHash === hash
               ) {
-                if (gitHead !== undefined) s.baselineGitHead = gitHead;
+                if (captured.primary !== undefined) s.baselineGitHead = captured.primary;
                 else delete s.baselineGitHead;
+                if (captured.map.size > 0) s.baselineGitHeads = captured.map;
+                else delete s.baselineGitHeads;
                 dirty = true;
               }
               this.clearDiffCaches();
@@ -611,7 +657,9 @@ export class ChangeTracker {
 
   private canonicalAbs(root: string, rawPath: string): string {
     const abs = pathOpsForPaths(root, rawPath).resolve(root, rawPath);
-    return pathOpsForPaths(root, abs).join(root, normRel(root, abs));
+    const rel = normRel(root, abs);
+    if (isOutsideRootRel(rel) && isAbsolutePath(rel)) return abs;
+    return pathOpsForPaths(root, abs).join(root, rel);
   }
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。
@@ -808,7 +856,7 @@ export class ChangeTracker {
   private ledgerHostOps() {
     return {
       load: (id: string) => this.ensureLoaded(id),
-      rootOf: (id: string) => this.sessionRoots.get(id),
+      rootOf: (id: string) => this.sessionRoots.get(id) ?? this.sessionCwdFor?.(id),
       canonPaths: (id: string, r: string) => this.ensureCanonicalPaths(id, r),
       canonAbs: (r: string, p: string) => this.canonicalAbs(r, p),
       stateOf: (id: string) => this.state(id),
@@ -993,34 +1041,161 @@ export class ChangeTracker {
     this.ensureLoaded(sessionId);
     const out = new Map<string, string>();
     const seenRootKeys = new Set<string>();
+    const add = (r: string | undefined, sha: string | undefined): void => {
+      if (!r || sha === undefined) return;
+      const rk = canonRootKey(r);
+      if (seenRootKeys.has(rk)) return;
+      seenRootKeys.add(rk);
+      out.set(r, sha);
+    };
     const s = this.sessions.get(sessionId);
     if (!s) return out;
-    const hostRoot = root ?? this.sessionRoots.get(sessionId);
-    if (hostRoot && s.baselineGitHead !== undefined) {
-      out.set(hostRoot, s.baselineGitHead);
-      seenRootKeys.add(pathKeyOf(hostRoot));
+    if (s.baselineGitHeads) {
+      for (const [r, sha] of s.baselineGitHeads) add(r, sha);
     }
+    const hostRoot = root ?? this.sessionRoots.get(sessionId);
+    add(hostRoot, s.baselineGitHead);
     for (const [linkedId, linkedRoot] of this.linkedEntries(sessionId)) {
-      if (!linkedRoot) continue;
-      const rk = pathKeyOf(linkedRoot);
-      if (seenRootKeys.has(rk)) continue;
       this.ensureLoaded(linkedId);
-      const linkedHead = this.sessions.get(linkedId)?.baselineGitHead;
-      if (linkedHead !== undefined) {
-        out.set(linkedRoot, linkedHead);
-        seenRootKeys.add(rk);
+      const child = this.sessions.get(linkedId);
+      if (child?.baselineGitHeads) {
+        for (const [r, sha] of child.baselineGitHeads) add(r, sha);
       }
+      add(linkedRoot, child?.baselineGitHead);
     }
     return out;
   }
 
-  /** 按文件路径解析归属会话（含同仓挂接子会话如赛马 Builder）并读取该归属会话的基线 Git HEAD。 */
+  /** 查询其他活跃会话对目标绝对路径的认领情况（完整缓冲口径：touched ∪ accepted ∪ pending/scanning/inFlight），
+   *  排除已归档与同家族会话；兼容 Monorepo 父子目录与多根非 cwd 根。 */
+  pathClaimants(
+    sessionId: string,
+    checkoutTop: string,
+    absPaths: readonly string[],
+    opts?: {
+      candidateSessionIds?: readonly string[];
+      titleOf?: (id: string) => string | undefined;
+    },
+  ): Map<string, GitShipClaimant[]> {
+    const out = new Map<string, GitShipClaimant[]>();
+    if (absPaths.length === 0) return out;
+    const candidates = new Set<string>(opts?.candidateSessionIds ?? []);
+    for (const id of this.sessions.keys()) candidates.add(id);
+    for (const id of this.pendingTurns.keys()) candidates.add(id);
+    for (const id of this.closedPendings.keys()) candidates.add(id);
+    for (const id of this.scanningPendings.keys()) candidates.add(id);
+    for (const id of this.inFlightTurnStarts.keys()) candidates.add(id);
+    for (const id of this.closedInFlightStarts.keys()) candidates.add(id);
+    const otherIds = [...candidates].filter((id) =>
+      isOtherChangeSession(sessionId, id, (sid) => this.changeFamilyRootFor?.(sid), this.isSessionArchived),
+    );
+    for (const id of otherIds) this.ensureLoaded(id);
+
+    const bufferHost = {
+      closedPendings: this.closedPendings,
+      scanningPendings: this.scanningPendings,
+      inFlightTurnStarts: this.inFlightTurnStarts,
+      closedInFlightStarts: this.closedInFlightStarts,
+      sessionRoots: this.sessionRoots,
+      sessionCwdFor: this.sessionCwdFor,
+      sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
+      isSessionArchived: this.isSessionArchived,
+      changeFamilyRootFor: (sid: string) => this.changeFamilyRootFor?.(sid),
+    };
+
+    const dirCache = createScopedDirRealpathCache();
+    const canonKey = (p: string): string => {
+      try {
+        return pathKeyOf(dirCache.canonicalizeAncestorDir(p));
+      } catch {
+        return pathKeyOf(p);
+      }
+    };
+    const touchedBySession = new Map<string, Set<string>>();
+    const acceptedBySession = new Map<string, Set<string>>();
+    for (const id of otherIds) {
+      const st = this.sessions.get(id);
+      if (!st) continue;
+      const otherRoot = this.sessionRoots.get(id) ?? this.sessionCwdFor?.(id);
+      if (otherRoot && (st.touched.size > 0 || st.accepted.size > 0)) {
+        this.ensureCanonicalPaths(id, otherRoot);
+      }
+      if (st.touched.size > 0) {
+        const keys = new Set<string>();
+        for (const p of st.touched.keys()) keys.add(canonKey(p));
+        touchedBySession.set(id, keys);
+      }
+      if (st.accepted.size > 0) {
+        const keys = new Set<string>();
+        for (const p of st.accepted.keys()) keys.add(canonKey(p));
+        acceptedBySession.set(id, keys);
+      }
+    }
+
+    for (const abs of absPaths) {
+      const absKey = canonKey(abs);
+      const rel = this.relOf(checkoutTop, abs);
+      const found = new Map<string, GitShipClaimant>();
+      const push = (sid: string, reason: GitShipClaimant['reason']): void => {
+        if (found.has(sid)) return;
+        const title = opts?.titleOf?.(sid);
+        found.set(sid, { sessionId: sid, ...(title ? { title } : {}), reason });
+      };
+
+      const bufClaims = listOtherClaimantsInBuffers(sessionId, checkoutTop, rel, this.pendingTurns, bufferHost, abs);
+      for (const [sid, reason] of bufClaims) push(sid, reason);
+
+      for (const [sid, keys] of touchedBySession) {
+        if (keys.has(absKey)) push(sid, 'ledger');
+      }
+      for (const [sid, keys] of acceptedBySession) {
+        if (keys.has(absKey)) push(sid, 'accepted');
+      }
+
+      if (found.size > 0) out.set(abs, [...found.values()]);
+    }
+    return out;
+  }
+
+  /** 按文件路径解析归属会话（含同仓挂接子会话如赛马 Builder）并读取对应根目录的基线 Git HEAD。 */
   baselineGitHeadForPath(sessionId: string, abs: string, root: string): string | undefined {
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     const owner = this.resolveOwner(sessionId, abs);
     this.ensureLoaded(owner);
-    return this.sessions.get(owner)?.baselineGitHead;
+    const st = this.sessions.get(owner);
+    if (!st) return undefined;
+    const dirCache = createScopedDirRealpathCache();
+    const canonAbsKey = (() => {
+      try {
+        return pathKeyOf(dirCache.canonicalizeAncestorDir(abs));
+      } catch {
+        return pathKeyOf(abs);
+      }
+    })();
+    if (st.baselineGitHeads && st.baselineGitHeads.size > 0) {
+      let bestRootLen = -1;
+      let bestSha: string | undefined;
+      for (const [r, sha] of st.baselineGitHeads) {
+        const rk = canonRootKey(r);
+        const prefix = rk.endsWith('/') ? rk : `${rk}/`;
+        if ((canonAbsKey === rk || canonAbsKey.startsWith(prefix)) && rk.length > bestRootLen) {
+          bestRootLen = rk.length;
+          bestSha = sha;
+        }
+      }
+      if (bestSha !== undefined) return bestSha;
+    }
+    const ownerPrimaryRoot =
+      this.sessionRoots.get(owner) ??
+      this.sessionCwdFor?.(owner) ??
+      (owner !== sessionId ? this.rootFor(sessionId, owner, '') : root);
+    if (!ownerPrimaryRoot) return undefined;
+    const pk = canonRootKey(ownerPrimaryRoot);
+    if (canonAbsKey === pk || canonAbsKey.startsWith(pk.endsWith('/') ? pk : `${pk}/`)) {
+      return st.baselineGitHead;
+    }
+    return undefined;
   }
 
   /** 返回本会话及挂接子会话台账中全部 `touched` 规范路径（回退/接受安全闸全集核验，不受 diffStat 缓存影响）。 */
@@ -1117,6 +1292,10 @@ export class ChangeTracker {
     let releaseMarkPin: (() => void) | undefined;
     try {
     await this.awaitRebind(sessionId);
+    if (this.deleted.has(sessionId)) return;
+    if (opts?.signal?.aborted) return;
+    if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
+    const startRoot = root;
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     // turnSeq 必须在 await snapshot **之前**捕获：快照是异步的，期间可能
@@ -1140,9 +1319,13 @@ export class ChangeTracker {
     if (!hash) return;
     if (opts?.signal?.aborted) return;
     if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
-    // 快照成功后重新取 state：快照期间若发生 rebind，旧对象可能已被清账
-    // 丢弃，写入旧对象会静默丢 mark。
-    const s = this.state(sessionId);
+    // 快照成功后禁止无条件调用 this.state(sessionId)（已删除会话会复活僵尸台账）；
+    // 同时拦截快照等待窗内发生的 clear() / rebindRoot() / 切主目录。
+    if (this.deleted.has(sessionId)) return;
+    const s = this.sessions.get(sessionId);
+    if (!s || s !== before) return;
+    const curRoot = this.sessionRoots.get(sessionId);
+    if (curRoot !== undefined && pathKeyOf(curRoot) !== pathKeyOf(startRoot)) return;
     // 借用运行回合的 seq 必须在 **await 之后**复核：snapshot 是整树 add +
     // write-tree（大根可达数秒），期间 turn.ended 完全可能到达并把同一个
     // pending.closed 置位（scanTurnEnd 还在排队）。若仍写旧回合的 seq，undo
@@ -1176,8 +1359,10 @@ export class ChangeTracker {
   /** 丢弃某个提问的快照标记（steer 注入失败时清理孤儿标记，避免台账堆积）。 */
   async dropMark(sessionId: string, messageId: string): Promise<void> {
     await this.awaitRebind(sessionId);
+    if (this.deleted.has(sessionId)) return;
     this.ensureLoaded(sessionId);
-    const s = this.state(sessionId);
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
     const before = s.marks.length;
     s.marks = s.marks.filter((m) => m.messageId !== messageId);
     if (s.marks.length !== before) this.persist(sessionId);
@@ -1187,6 +1372,27 @@ export class ChangeTracker {
    *  计数；null = 无快照（旧消息/cron）。 */
   async undoPreview(sessionId: string, root: string, messageId: string): Promise<UndoPreview | null> {
     return runUndoPreview(this.undoHost(), sessionId, root, messageId);
+  }
+
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess、零锁竞争）。 */
+  async turnChanges(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    resolveCreatedAt?: MessageCreatedAtResolver,
+  ): Promise<TurnChangesResult> {
+    return runTurnChangesQuery(this.turnChangesHost(), sessionId, root, messageId, resolveCreatedAt);
+  }
+
+  /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
+  async turnFileDiff(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    absPath: string,
+    opts?: { maxBytes?: number; resolveCreatedAt?: MessageCreatedAtResolver },
+  ): Promise<TurnFileDiffResult> {
+    return runTurnFileDiff(this.turnChangesHost(), sessionId, root, messageId, absPath, opts);
   }
 
   /** 执行回退：还原回退集内的文件，并丢弃该时点及之后的 marks/turns。
@@ -1434,13 +1640,37 @@ export class ChangeTracker {
     ): Promise<void> => {
       let releaseRebindPin: (() => void) | undefined;
       try {
-        const [hash, gitHead] = await Promise.all([
+        const multiRoots = this.sessionWorkspaceRootsFor?.(sessionId);
+        const rebindRoots = multiRoots && multiRoots.length > 0 ? multiRoots : [root];
+        const [hash, gitHeadResult] = await Promise.all([
           this.shadow.snapshot(root, { sessionId, caller: 'rebindRoot' }).then((h) => {
             // 快照返回瞬间立即 pin，严禁等到 readBaselineGitHead 完成后再固定（防并发 GC 误清松散 tree，契约 615）。
             releaseRebindPin = this.pinEphemeralHash(root, h);
             return h;
           }),
-          readBaselineGitHead(root).catch(() => undefined),
+          (async (): Promise<{ primary?: string; map: Map<string, string> }> => {
+            const map = new Map<string, string>();
+            const seen = new Set<string>();
+            const unique = rebindRoots.filter((r) => {
+              if (!r) return false;
+              const k = canonRootKey(r);
+              if (seen.has(k)) return false;
+              seen.add(k);
+              return true;
+            });
+            const primaryKey = canonRootKey(root);
+            let primary: string | undefined;
+            await Promise.all(
+              unique.map(async (r) => {
+                const sha = await readBaselineGitHead(r).catch(() => undefined);
+                if (sha !== undefined) {
+                  map.set(r, sha);
+                  if (canonRootKey(r) === primaryKey) primary = sha;
+                }
+              }),
+            );
+            return { primary, map };
+          })(),
         ]);
         if (!hash || this.deleted.has(sessionId)) {
           if (rebindInFlight) {
@@ -1458,8 +1688,10 @@ export class ChangeTracker {
         }
         const s = this.state(sessionId);
         s.baselineHash = hash;
-        if (gitHead !== undefined) s.baselineGitHead = gitHead;
+        if (gitHeadResult.primary !== undefined) s.baselineGitHead = gitHeadResult.primary;
         else delete s.baselineGitHead;
+        if (gitHeadResult.map.size > 0) s.baselineGitHeads = gitHeadResult.map;
+        else delete s.baselineGitHeads;
         if (rebindInFlight) {
           const valid =
             this.isInFlightOwned(sessionId, rebindInFlight) &&
@@ -1984,6 +2216,29 @@ export class ChangeTracker {
     return {
       refusal,
       unavailable: refusal !== null || diffFailed,
+    };
+  }
+
+  private turnChangesHost(): TurnChangesHost {
+    return {
+      sessions: this.sessions,
+      deleted: this.deleted,
+      pendingTurns: this.pendingTurns,
+      closedPendings: this.closedPendings,
+      scanningPendings: this.scanningPendings,
+      inFlightTurnStarts: this.inFlightTurnStarts,
+      closedInFlightStarts: this.closedInFlightStarts,
+      awaitRebind: (sessionId) => this.awaitRebind(sessionId),
+      ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
+      ensureCanonicalPaths: (sessionId, root) => this.ensureCanonicalPaths(sessionId, root),
+      state: (sessionId) => this.state(sessionId),
+      shadowCheckForRoot: (root) => this.shadowCheckForRoot(root),
+      readSnapshotPairReadOnly: (root, beforeHash, afterHash, abs, opts) =>
+        this.shadow.readSnapshotPairReadOnly(root, beforeHash, afterHash, abs, opts),
+      isHeavyShadowExcludedRel,
+      isShadowBinarySkippedRel,
+      canonicalAbs: (root, rawPath) => this.canonicalAbs(root, rawPath),
+      relOf: (root, abs) => this.relOf(root, abs),
     };
   }
 

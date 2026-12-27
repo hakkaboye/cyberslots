@@ -43,6 +43,9 @@ export function antigravityAccountRpc(method: string, params: Record<string, unk
       case 'antigravity.accountAdd': return pool.addSlot();
       case 'antigravity.accountRemove': return pool.removeSlot(slot!);
       case 'antigravity.accountSelect': return pool.setActiveSlot(slot!);
+      case 'antigravity.accountSkipAutoSwitch':
+        if (typeof params.skip !== 'boolean') throw new RemoteError(-32602, 'invalid_params');
+        return pool.setAutoSwitchExcluded(slot!, params.skip);
       case 'antigravity.accountLogin': return pool.login(slot!);
       case 'antigravity.accountAuthSubmit':
         if (typeof params.input !== 'string') throw new RemoteError(-32602, 'invalid_params');

@@ -4,6 +4,7 @@
 import { type SessionUsageCost, type UsageStatsQuery, type UsageStatsResult, type TurnUsageCostRequest, coerceEngineId } from '@shared/types';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult, RemoteToolActivitySnapshot } from '@shared/remote';
+import type { TerminalColorScheme } from '@shared/terminalTheme';
 import { log, logMainWithCounts, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
 import { L } from '../i18n';
 import { RemoteError } from './deviceRegistry';
@@ -428,14 +429,20 @@ export function requireTerminal(host: RpcDeviceHost): TerminalService {
   return term;
 }
 
+function terminalColorScheme(raw: unknown): TerminalColorScheme | undefined {
+  return raw === 'light' || raw === 'dark' ? raw : undefined;
+}
+
 /** terminal.open — 幂等确保会话的远程 PTY 存在（cwd = 会话工作目录），
  *  返回输出回放供手机端 xterm 重建滚动历史。cols/rows 可选：带上即建后即
- *  resize 到手机实际尺寸（缺省保持桌面同款的 80×24 起步）。 */
+ *  resize 到手机实际尺寸（缺省保持桌面同款的 80×24 起步）；colorScheme 可选：
+ *  仅接受 'light' | 'dark'（非法或缺省回退主进程桌面主题）。 */
 export function terminalOpen(host: RpcDeviceHost, params: Record<string, unknown>): RemoteTerminalOpenResult {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
   const term = requireTerminal(host);
   const key = remoteTerminalKey(meta.id);
-  const replay = term.create(key, meta.cwd);
+  const colorScheme = terminalColorScheme(params.colorScheme);
+  const replay = term.create(key, meta.cwd, undefined, colorScheme ? { colorScheme } : undefined);
   const cols = termDim(params.cols);
   const rows = termDim(params.rows);
   if (cols && rows) term.resize(key, cols, rows);

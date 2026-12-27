@@ -99,6 +99,8 @@ export default function PopoverSurface({
   animated = true,
   fitViewport = false,
   flipMinBelow = 0,
+  dismissOnScroll,
+  onScrollDismiss,
   onDismiss,
   onMouseEnter,
   onMouseLeave,
@@ -138,6 +140,10 @@ export default function PopoverSurface({
    * 而不是等菜单真的放不下才翻）。
    */
   flipMinBelow?: number;
+  /** 可选覆盖祖先滚动关闭开关（无遮罩的 pinned 悬浮明细卡也可按需跟随滚动关闭）。 */
+  dismissOnScroll?: boolean;
+  /** 可选仅在祖先滚动时触发的关闭回调（不渲染全屏透明遮罩）。 */
+  onScrollDismiss?: () => void;
   /** 提供时渲染透明遮罩并点击关闭。 */
   onDismiss?: () => void;
   /** 可选 hover 事件透传（供 SessionUsageChip 等悬浮明细卡维持移入保活）。 */
@@ -166,15 +172,27 @@ export default function PopoverSurface({
     if (fitViewport && panel) {
       const vh = window.innerHeight;
       const vw = window.innerWidth;
-      const h = panel.offsetHeight;
+      const h = Math.max(panel.offsetHeight, panel.scrollHeight);
       const w = panel.offsetWidth;
-      if (next.top !== undefined) {
-        const below = vh - EDGE_GAP - (anchor.bottom + gap);
-        const needsFlip = h > below || (flipMinBelow > 0 && below < flipMinBelow);
-        if (needsFlip) {
+      if (align === 'bottom-start' || align === 'bottom-end') {
+        if (next.top !== undefined) {
+          const below = vh - EDGE_GAP - (anchor.bottom + gap);
+          const needsFlip = h > below || (flipMinBelow > 0 && below < flipMinBelow);
+          if (needsFlip) {
+            const above = anchor.top - gap - EDGE_GAP;
+            if (above > below) {
+              next = { ...next, top: undefined, bottom: vh - anchor.top + gap };
+            }
+          }
+        }
+      } else if (align === 'top-start' || align === 'top-end') {
+        if (next.bottom !== undefined) {
           const above = anchor.top - gap - EDGE_GAP;
-          if (above > below) {
-            next = { ...next, top: undefined, bottom: vh - anchor.top + gap };
+          if (h > above) {
+            const below = vh - EDGE_GAP - (anchor.bottom + gap);
+            if (below > above) {
+              next = { ...next, bottom: undefined, top: anchor.bottom + gap };
+            }
           }
         }
       }
@@ -222,9 +240,9 @@ export default function PopoverSurface({
 
   // 只在自身矩形真的伸进 dock 原生 view 区域时隐藏网页。
   useAirspaceIntersection(popRef, open, 'popover', source);
-  // 有遮罩且挂载于 DOM 锚点时才监听祖先滚动；坐标锚定右键菜单（anchorRect）无 DOM 触发器，
-  // 不可走祖先滚动关闭，否则主对话流自动滚动等无关容器滚动会误杀菜单。
-  useDismissOnAncestorScroll(open && !!onDismiss && !anchorRect, anchorRef, popRef, onDismiss ?? noop);
+  // 默认仅在有遮罩且挂载于 DOM 锚点时监听祖先滚动；无遮罩浮层可显式传 dismissOnScroll / onScrollDismiss。
+  const scrollDismissEnabled = open && (dismissOnScroll ?? Boolean(onDismiss || onScrollDismiss)) && !anchorRect;
+  useDismissOnAncestorScroll(scrollDismissEnabled, anchorRef, popRef, onScrollDismiss ?? onDismiss ?? noop);
 
   const sidebarOverlay = useSidebarOverlay();
   useSidebarPeekLock(open && !!sidebarOverlay);

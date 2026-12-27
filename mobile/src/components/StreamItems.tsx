@@ -79,6 +79,8 @@ function renderStreamItem(it: StreamItem, ctx: StreamRenderContext): JSX.Element
         sessionModelId={ctx.sessionModelId}
         metrics={ctx.turnMetrics?.get(m.id)}
         turnCost={ctx.turnCosts?.[m.id]}
+        promptMessageId={ctx.turnPromptIds?.get(m.id)}
+        onOpenTurnChangeDiff={ctx.onOpenTurnChangeDiff}
         onToast={ctx.onToast ?? noopToast}
       />
     );

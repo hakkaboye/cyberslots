@@ -25,7 +25,13 @@ import { compatAudit } from './compatAudit';
 import { estimateNativeTranscriptTokens, resolveCompactedHistory, serializeHandoverForEngine } from './compactionHistory';
 import { isDocumentNativeForced } from './documentPolicy';
 import { prepareHandoverDocuments } from './handoverDocuments';
-import { HISTORY_SEED_CLOSER_EN, HISTORY_SEED_CLOSER_ZH, SEED_RESERVE_RATIO, type SeedStats } from './historySeed';
+import {
+  HISTORY_SEED_CLOSER_EN,
+  HISTORY_SEED_CLOSER_ZH,
+  SEED_RESERVE_RATIO,
+  isSeedDowngradeSystemNotice,
+  type SeedStats,
+} from './historySeed';
 import type { MessageStore } from './messageStore';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { joinSeed } from './workspaceFacts';
@@ -328,6 +334,52 @@ export function patchStoredSystemNote(
   messageStore.flush(sessionId);
   forwardPatched(next, idx > 0 ? messages[idx - 1]!.id : null);
   return next;
+}
+
+/**
+ * 写入或原位更新「意外降级重播」披露公告：
+ * 倒序扫描尾部连续 `system` 消息（遇非 `system` 消息或跨引擎切换分割线 `⇄` 立即停止），
+ * 若已存在降级公告则相同跳过、不同则原位 patch，杜绝空闲边界堆叠多条相同告警。
+ */
+export async function upsertUnexpectedSeedDowngradeNote(params: {
+  sessionId: string;
+  engine: SessionMeta['engine'];
+  stats: SeedStats | undefined;
+  budget: number | undefined;
+  messages: readonly UnifiedMessage[];
+  messageStore?: MessageStore;
+  forwardPatched: (message: UnifiedMessage, afterId: string | null) => void;
+  appendSystemNote: (note: UnifiedMessage) => Promise<void>;
+}): Promise<void> {
+  const built = buildUnexpectedSeedDowngradeNote(params.engine, params.stats, params.budget);
+  if (!built) return;
+  for (let i = params.messages.length - 1; i >= 0; i--) {
+    const m = params.messages[i]!;
+    if (m.kind !== 'system' || m.text.trimStart().startsWith('⇄')) break;
+    if (!isSeedDowngradeSystemNotice(m.text)) continue;
+    if (m.text === built.text && m.detail === built.detail) return;
+    if (
+      params.messageStore &&
+      patchStoredSystemNote(
+        params.messageStore,
+        params.sessionId,
+        { kind: 'id', id: m.id },
+        { text: built.text, detail: built.detail },
+        params.forwardPatched,
+      )
+    ) {
+      return;
+    }
+    break;
+  }
+  await params.appendSystemNote({
+    kind: 'system',
+    id: randomUUID(),
+    turnId: -1,
+    text: built.text,
+    detail: built.detail,
+    createdAt: Date.now(),
+  });
 }
 
 /** 文件级 NativeCodec 编码 + 物化（切引擎 fork 与同引擎跨目录 rehome 共用）。 */

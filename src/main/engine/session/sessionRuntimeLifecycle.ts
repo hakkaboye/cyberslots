@@ -98,6 +98,7 @@ export interface RuntimeLifecycleHost {
         | 'hasSlot'
         | 'isLoggedOut'
         | 'isSlotUsable'
+        | 'isAutoSwitchExcluded'
         | 'hasRestrictedSlot'
         | 'pickBalancedSlot'
         | 'pickUsableSlot'
@@ -684,7 +685,8 @@ export class SessionRuntimeLifecycle {
           sessionId: s.meta.id,
           engine: s.meta.engine,
           engineSessionId,
-          resumed: wasResume,
+          // continuedSession 已内含 !!priorEngineSessionId（即 wasResume），避免多计 branches。
+          resumed: continuedSession,
           startTs,
           readyNow,
           outerTiming,

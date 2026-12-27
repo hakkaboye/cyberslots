@@ -838,7 +838,7 @@ export function Tip({
       : Z_INDEX.tooltip;
 
   if (suppressed) {
-    return children;
+    return <>{children}</>;
   }
 
   // 给 children 注入事件 + 合并 ref

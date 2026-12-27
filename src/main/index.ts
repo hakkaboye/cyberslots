@@ -40,6 +40,8 @@ import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
 import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { dshResolveInput, isDshLaunchAvailable } from './engine/dsh/resolveDsh';
 import { TerminalService } from './terminal/TerminalService';
+import { getDesktopAppVersion } from './appVersion';
+import { colorSchemeFromMode } from '@shared/terminalTheme';
 import { TerminalReadService } from './terminal/TerminalReadService';
 import { TerminalMcpProvider } from './terminal/TerminalMcpProvider';
 import { attachTerminalSessionLifecycle } from './terminal/terminalSessionLifecycle';
@@ -1183,7 +1185,10 @@ function startApp(): void {
           .catch(() => undefined);
       }
     });
-    terminal = new TerminalService();
+    terminal = new TerminalService({
+      resolveColorScheme: () => colorSchemeFromMode(resolveMode(settings.get().themeMode)),
+      appVersion: getDesktopAppVersion(),
+    });
     terminalRead = new TerminalReadService(terminal);
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
@@ -1693,6 +1698,8 @@ function startApp(): void {
         sessions,
         domainBus,
         workspaceFoldersById: (workspaceId) => settings.get().workspaces.find((workspace) => workspace.id === workspaceId)?.folders,
+        terminalExists: (id) => terminal?.hasLiveOrExited(id) ?? false,
+        cronTaskExists: (id) => cron?.list().some((task) => task.id === id) ?? false,
         mainWindow: () => mainWindow,
         mainPerfMonitor,
         collectMainPerfSample: () => collectMainPerfSample(),

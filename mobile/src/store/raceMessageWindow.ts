@@ -90,6 +90,46 @@ const laneLastAuthSyncAt = new Map<string, number>();
 const laneTailInFlight = new Map<string, number>();
 /** 活跃赛马泳道流式订阅引用计数（按 sessionId）：防快关快开 / StrictMode 双挂载误发退订。 */
 const activeLaneSubs = new Map<string, number>();
+/** 赛马泳道角色会话工作目录（独立于已达预算上限的 remoteStore.ts；供泳道命令卡严格隐藏冗余 cd 前缀）。 */
+const laneCwdByKey = new Map<string, string>();
+const laneCwdListeners = new Set<() => void>();
+
+function notifyLaneCwdListeners(): void {
+  for (const listener of laneCwdListeners) listener();
+}
+
+export function raceLaneCwdKey(
+  raceId: string,
+  role: RemoteRaceRole | '',
+  sessionId: string | undefined,
+): string {
+  if (!raceId || !role) return '';
+  return sessionId ? `${raceId}:${role}:${sessionId}` : `${raceId}:${role}`;
+}
+
+export function recordRaceLaneCwd(
+  raceId: string,
+  role: RemoteRaceRole,
+  sessionId: string | undefined,
+  cwd: string | undefined,
+): void {
+  if (!cwd) return;
+  const key = raceLaneCwdKey(raceId, role, sessionId);
+  if (!key || laneCwdByKey.get(key) === cwd) return;
+  laneCwdByKey.set(key, cwd);
+  notifyLaneCwdListeners();
+}
+
+export function getRaceLaneCwd(laneKey: string): string | undefined {
+  return laneKey ? laneCwdByKey.get(laneKey) : undefined;
+}
+
+export function subscribeRaceLaneCwd(listener: () => void): () => void {
+  laneCwdListeners.add(listener);
+  return () => {
+    laneCwdListeners.delete(listener);
+  };
+}
 
 function nextLaneSeq(key: string): number {
   const next = (laneTailSeq.get(key) ?? 0) + 1;
@@ -140,6 +180,10 @@ export function bumpRaceWindowEpoch(): void {
   laneLastAuthSyncAt.clear();
   laneTailInFlight.clear();
   activeLaneSubs.clear();
+  if (laneCwdByKey.size > 0) {
+    laneCwdByKey.clear();
+    notifyLaneCwdListeners();
+  }
 }
 
 export function isRaceTailInFlight(raceId: string, role: RemoteRaceRole): boolean {
@@ -308,6 +352,11 @@ export async function loadRaceMessagesAction(
     if (supersededByNewerReq && (!fullRefresh || reqSeq < (laneCommittedFullSeq.get(key) ?? 0))) {
       releaseHead(fullRefresh);
       return true;
+    }
+    const latestRoleSid = resolveRaceRoleSessionId(get().races, raceId, role, get().raceViewModels);
+    const cwdTargetSid = result.sessionId ?? beforeRoleSid;
+    if (!supersededByNewerReq && result.cwd && cwdTargetSid && cwdTargetSid === latestRoleSid) {
+      recordRaceLaneCwd(raceId, role, cwdTargetSid, result.cwd);
     }
     const willDrain = fullRefresh && Boolean(result.remainingRefreshIds?.length);
     if (willDrain) {

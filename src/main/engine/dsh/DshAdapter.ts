@@ -139,6 +139,7 @@ import {
 } from './dshAdapterEvents';
 import { answerDshPermission, type DshQuestionFlow, type DshQuestionHost } from './dshAdapterQuestions';
 import { requestDshContinuation } from './dshContinuation';
+import { DshJobRuntime } from './DshJobRuntime';
 import { DshWorkflowCoordinator } from './dshWorkflowRun';
 import { DshSubagentRuntime } from './dshSubagentRuntime';
 import { DshCommandsPlugins } from './dshCommandsPlugins';
@@ -411,6 +412,8 @@ export class DshAdapter
   /** 台账明细镜像（rail 可展开列表）：与 `bg` 同批登记/结算，只多给双端「在跑什么」。 */
   private readonly railTasks: DshRailTasks;
   private readonly subagentBackground: DshSubagentBackground;
+  /** 通用后台作业（bash run_in_background 等 `job/*` 事件）入账/结算，与 workflow/子代理共用账本。 */
+  private readonly jobRuntime: DshJobRuntime;
   private readonly subagentRuntime: DshSubagentRuntime;
   private readonly workflow: DshWorkflowCoordinator;
   private readonly compaction: DshCompaction;
@@ -470,6 +473,7 @@ export class DshAdapter
     this.turnSettlement = this.pipeline.settlement;
     this.railTasks = new DshRailTasks((frame) => this.kernel.applyIntent(frame));
     this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
+    this.jobRuntime = new DshJobRuntime(this.bg, this.railTasks);
     this.modelId = opts.modelId ?? '';
     this.explicitModel = this.modelId.includes('/');
     this.effort = opts.effort;
@@ -1483,6 +1487,7 @@ export class DshAdapter
       openSubagentCard: (callId, name, args) => this.openSubagentCard(callId, name, args),
       attachSubagentCatalog: (childId, label, mode, name) => this.attachSubagentCatalog(childId, label, mode, name),
       subagentRuntime: this.subagentRuntime,
+      jobRuntime: this.jobRuntime,
       workflow: this.workflow,
       isWorkflowTool: (name) => isWorkflowToolName(name),
       compaction: this.compaction,

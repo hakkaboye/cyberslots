@@ -2864,4 +2864,193 @@ describe('sessionLink desktop UI & chip primitives', () => {
       window.HTMLElement.prototype.scrollIntoView = prevScrollIntoView;
     }
   });
+
+  it('pins same-family group ahead of current workspace and aligns keyboard indices and collapse', async () => {
+    const prevSettings = useChatStore.getState().settings;
+    useChatStore.setState({
+      settings: {
+        ...(prevSettings ?? {}),
+        workspaces: [
+          { id: 'ws-curr', name: 'Current WS', folders: ['/repo/curr'] },
+          { id: 'ws-other', name: 'Other WS', folders: ['/repo/other'] },
+        ],
+      } as never,
+      sessions: [
+        baseSession('fam-root', 'Main Edit', { workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 100 }),
+        baseSession('fam-host', 'Test Fork Host', { parentId: 'fam-root', workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 500 }),
+        baseSession('fam-sib', 'Test Fork Sib', { parentId: 'fam-root', workspaceId: 'ws-other', cwd: '/repo/other', engine: 'codex', updatedAt: 200 }),
+        baseSession('hot-curr', 'Hot Unrelated', { workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 9999 }),
+      ],
+      activeSessionId: 'fam-host',
+    } as never);
+
+    try {
+      const candidates: SessionLinkCandidate[] = [
+        {
+          sessionId: 'hot-curr',
+          title: 'Hot Unrelated',
+          engine: 'claude',
+          kind: 'workspace',
+          cwd: '/repo/curr',
+          workspaceKey: 'ws:ws-curr',
+          turnCount: 8,
+          updatedAt: 9999,
+          sameWorkspace: true,
+        },
+        {
+          sessionId: 'fam-sib',
+          title: 'Test Fork Sib',
+          engine: 'codex',
+          kind: 'workspace',
+          cwd: '/repo/other',
+          workspaceKey: 'ws:ws-other',
+          turnCount: 2,
+          updatedAt: 200,
+          sameWorkspace: false,
+          sameFamily: true,
+        },
+        {
+          sessionId: 'fam-root',
+          title: 'Main Edit',
+          engine: 'claude',
+          kind: 'workspace',
+          cwd: '/repo/curr',
+          workspaceKey: 'ws:ws-curr',
+          turnCount: 5,
+          updatedAt: 100,
+          sameWorkspace: true,
+          sameFamily: true,
+        },
+      ];
+
+      const el = mountNode(
+        <AtSessionMenu
+          hostSessionId="fam-host"
+          query=""
+          items={candidates}
+          active={0}
+          loading={false}
+          onActiveChange={vi.fn()}
+          onPick={vi.fn()}
+        />,
+      );
+
+      const groupEls = Array.from(el.querySelectorAll<HTMLElement>('[data-sl-group-kind]'));
+      expect(groupEls.map((g) => g.getAttribute('data-sl-group-kind'))).toEqual(['family', 'workspace']);
+      expect(groupEls[0]?.textContent).toContain('同族对话');
+      expect(groupEls[0]?.textContent).not.toContain('当前工作区');
+      expect(groupEls[1]?.textContent).toContain('Current WS');
+      expect(groupEls[1]?.textContent).toContain('当前工作区');
+
+      const indexedRows = Array.from(el.querySelectorAll<HTMLElement>('[data-idx]'));
+      expect(indexedRows.map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual([
+        'fam-root',
+        'fam-sib',
+        'hot-curr',
+      ]);
+
+      // 同族组内维持 parent -> child 导轨缩进与跨引擎 ⇄ 标记
+      const sibRow = el.querySelector<HTMLElement>('[data-session-id="fam-sib"]')!;
+      expect(sibRow.textContent).toContain('⇄');
+      expect((sibRow.children[1] as HTMLElement).style.marginLeft).toBe('22px');
+
+      // 折叠同族组后，仅剩 hot-curr 且索引重排为 0
+      const familyToggle = groupEls[0]!.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      act(() => {
+        familyToggle.click();
+      });
+      const collapsedRows = Array.from(el.querySelectorAll<HTMLElement>('[data-idx]'));
+      expect(collapsedRows.map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual([
+        'hot-curr',
+      ]);
+      expect(collapsedRows[0]?.getAttribute('data-idx')).toBe('0');
+
+      // 回归 P2-1：open 保持 true 时切换 hostSessionId 必须重置同族组折叠态，不能串味到新会话
+      const switchEl = document.createElement('div');
+      document.body.appendChild(switchEl);
+      const switchRoot = createRoot(switchEl);
+      mounted.push({ root: switchRoot, el: switchEl });
+      act(() => {
+        switchRoot.render(
+          <AtSessionMenu
+            hostSessionId="fam-host"
+            query=""
+            items={candidates}
+            active={0}
+            loading={false}
+            compact
+            onActiveChange={vi.fn()}
+            onPick={vi.fn()}
+          />,
+        );
+      });
+      // 回归 P2-2：compact 模式下同族组内的跨工作区 fork 仍必须显示「跨工作区」徽标
+      expect(switchEl.querySelector('[data-session-id="fam-sib"]')?.textContent).toContain('跨工作区');
+      act(() => {
+        switchEl.querySelector<HTMLButtonElement>('[data-sl-group-kind="family"] button[aria-expanded]')!.click();
+      });
+      expect(switchEl.querySelector('[data-sl-group-kind="family"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+      expect(Array.from(switchEl.querySelectorAll<HTMLElement>('[data-idx]')).map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual(['hot-curr']);
+      act(() => {
+        switchRoot.render(
+          <AtSessionMenu
+            hostSessionId="fam-sib"
+            query=""
+            items={[candidates[0]!, candidates[2]!]}
+            active={0}
+            loading={false}
+            compact
+            onActiveChange={vi.fn()}
+            onPick={vi.fn()}
+          />,
+        );
+      });
+      expect(switchEl.querySelector('[data-sl-group-kind="family"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+      expect(switchEl.querySelector('[data-session-id="fam-root"]')).not.toBeNull();
+
+      // SessionLinkPickerPopover 在含同族组且折叠后，ArrowDown / Enter 仍与视觉顺序 1:1 对齐
+      const prevListFn = window.cyberslots.sessionLinkListCandidates;
+      const pickerPick = vi.fn();
+      const pickerAnchor = document.createElement('button');
+      document.body.appendChild(pickerAnchor);
+      try {
+        (window.cyberslots as unknown as Record<string, unknown>).sessionLinkListCandidates = vi.fn(async () => candidates);
+        mountNode(
+          <SessionLinkPickerPopover
+            hostSessionId="fam-host"
+            open={true}
+            onOpenChange={() => {}}
+            anchorRef={{ current: pickerAnchor }}
+            draftLinks={[]}
+            onPick={pickerPick}
+            onRemoveLink={() => {}}
+            onClearLinks={() => {}}
+          />,
+        );
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        });
+        const pickerRoot = document.body.querySelector<HTMLElement>('[data-testid="session-link-picker-popover"]')!;
+        const pickerInput = pickerRoot.querySelector<HTMLInputElement>('input')!;
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+        });
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        });
+        act(() => {
+          pickerRoot.querySelector<HTMLButtonElement>('[data-sl-group-kind="family"] button[aria-expanded]')!.click();
+        });
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        });
+        expect(pickerPick.mock.calls.map((c) => c[0]?.sessionId)).toEqual(['fam-sib', 'hot-curr']);
+      } finally {
+        (window.cyberslots as unknown as Record<string, unknown>).sessionLinkListCandidates = prevListFn;
+        pickerAnchor.remove();
+      }
+    } finally {
+      useChatStore.setState({ settings: prevSettings } as never);
+    }
+  });
 });

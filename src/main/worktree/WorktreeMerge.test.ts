@@ -35,6 +35,7 @@ vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
 import * as gitRunner from './gitRunner';
 import { mapWorktreeToRoot, WorktreeError, worktreeService } from './WorktreeService';
+import { isRepoLockHeld, resolveRepoLockKey } from './repoWriteGate';
 import { getWorktreeWriteState, gitRawPathspec, runMergePrecheck, withWorktreeWrite } from './worktreeMerge';
 
 function git(cwd: string, args: string[]): string {
@@ -586,6 +587,71 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
     expect(existsSync(join(fe.path, 'node_modules'))).toBe(false);
     expect(fk.warnings).toHaveLength(1);
     expect(fk.warnings[0]).toContain('未共享 node_modules');
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('源仓增量新增未提交依赖包（不改既有包）：旧 worktree 切引擎 forkFrom 仍零警告共享 node_modules', async () => {
+    const repo = await makeRepo();
+    const baseLock = {
+      name: 'app',
+      version: '1.3.3',
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': {
+          name: 'app',
+          version: '1.3.3',
+          dependencies: { zod: '4.4.3' },
+          devDependencies: { '@xterm/xterm': '5.5.0' },
+        },
+        'node_modules/zod': { version: '4.4.3' },
+        'node_modules/@xterm/xterm': { version: '5.5.0', dev: true },
+      },
+    };
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({ name: 'app', version: '1.3.3', dependencies: { zod: '4.4.3' }, devDependencies: { '@xterm/xterm': '5.5.0' } }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(baseLock, null, 2));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'base deps']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'ok');
+
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    expect(lstatSync(join(parent.entries[0]!.path, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    // 模拟主仓随后增量安装新包 @xterm/addon-webgl（既有依赖版本未变动）。
+    const addedLock = {
+      ...baseLock,
+      packages: {
+        ...baseLock.packages,
+        '': {
+          ...baseLock.packages[''],
+          devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+        },
+        'node_modules/@xterm/addon-webgl': { version: '0.18.0', dev: true },
+      },
+    };
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({
+        name: 'app',
+        version: '1.3.3',
+        dependencies: { zod: '4.4.3' },
+        devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+      }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(addedLock, null, 2));
+
+    const fk = await worktreeService.forkFrom(parent, 'pi');
+    const fe = fk.worktree.entries[0]!;
+    expect(fk.warnings).toEqual([]);
+    expect(lstatSync(join(fe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'node_modules', 'marker.txt'))).toBe(true);
 
     await worktreeService.cleanup(fk.worktree);
     await worktreeService.cleanup(parent);
@@ -1169,25 +1235,25 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
   });
 
-  it('worktree 旧快照缺钩子脚本（pre-commit 必挂）时 --no-verify 照常提交', async () => {
+  it('quickCommit 走常规 pre-commit 钩子（不再 --no-verify）：钩子失败返回 HOOK_FAILED 且不生成提交', async () => {
     const repo = await makeRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
 
-    // 模拟真实事故：pre-commit 钩子引用 worktree 快照里不存在的脚本
-    //（scripts/lint-guard.mjs 后来在主仓新增，旧 worktree 没有 → MODULE_NOT_FOUND）
     const hooksDir = git(e.path, ['rev-parse', '--git-common-dir']).trim() + '/hooks';
     writeFileSync(
       join(hooksDir, 'pre-commit'),
-      '#!/bin/sh\nnode scripts/definitely-missing-in-old-snapshot.mjs\n',
+      '#!/bin/sh\necho "pre-commit blocked" >&2\nexit 1\n',
       { mode: 0o755 },
     );
     try {
+      const before = git(e.path, ['rev-parse', 'HEAD']);
       writeFileSync(join(e.path, 'a.txt'), 'modified');
-      const rows = await worktreeService.quickCommit(wt, 'fix: 钩子挡不住的提交');
-      expect(rows[0]!.status).toBe('done'); // 去掉 --no-verify → 钩子非零退出 → error 变红
-      expect(git(e.path, ['log', '-1', '--pretty=%s'])).toBe('fix: 钩子挡不住的提交');
-      expect(git(e.path, ['status', '--porcelain'])).toBe('');
+      const rows = await worktreeService.quickCommit(wt, 'fix: 钩子拦截');
+      expect(rows[0]!.status).toBe('error');
+      expect(rows[0]!.code).toBe('HOOK_FAILED');
+      expect(rows[0]!.stderrTail).toContain('pre-commit blocked');
+      expect(git(e.path, ['rev-parse', 'HEAD'])).toBe(before);
     } finally {
       await rm(join(hooksDir, 'pre-commit'), { force: true });
     }
@@ -1417,30 +1483,28 @@ describe('mergePrecheck 单飞 / 写世代 / 并发与 repoMutex 回收', () => 
     await worktreeService.cleanup(wt);
   });
 
-  it('WorktreeService.repoMutex 使用 KeyedMutex：执行中持锁、resolve/reject 排空后立即回收且规范化键', async () => {
+  it('WorktreeService.repoMutex 统一委托 repoWriteGate：执行中持锁、resolve/reject 排空后立即回收且规范化 common-dir 键', async () => {
     const repo = await makeRepo();
     const svc = worktreeService as unknown as {
-      mutexKey(k: string): string;
       repoMutex<T>(k: string, fn: () => Promise<T>): Promise<T>;
-      repoLocks: { isLocked(k: string): boolean };
     };
-    const key = svc.mutexKey(repo);
-    expect(svc.repoLocks.isLocked(key)).toBe(false);
+    const key = await resolveRepoLockKey(repo);
+    expect(isRepoLockHeld(key)).toBe(false);
 
     let lockedDuring = false;
     await svc.repoMutex(`${repo}/`, async () => {
-      lockedDuring = svc.repoLocks.isLocked(key);
+      lockedDuring = isRepoLockHeld(key);
     });
     expect(lockedDuring).toBe(true);
-    expect(svc.repoLocks.isLocked(key)).toBe(false);
+    expect(isRepoLockHeld(key)).toBe(false);
 
     await expect(
       svc.repoMutex(repo, async () => {
-        expect(svc.repoLocks.isLocked(key)).toBe(true);
+        expect(isRepoLockHeld(key)).toBe(true);
         throw new Error('boom');
       }),
     ).rejects.toThrow('boom');
-    expect(svc.repoLocks.isLocked(key)).toBe(false);
+    expect(isRepoLockHeld(key)).toBe(false);
   });
 
   it('runQuickCommit 对非 ASCII 且含空格的共享依赖软链返回 noop（不误报脏也不提交失败）', async () => {
@@ -1502,7 +1566,8 @@ describe('mergePrecheck 单飞 / 写世代 / 并发与 repoMutex 回收', () => 
       expect(totalChars).toBeLessThanOrEqual(12_000);
     }
     for (const env of seenEnvs) {
-      expect(env.LC_ALL).toBe('C');
+      expect(env.LC_ALL).toBeUndefined();
+      expect(env.LC_MESSAGES).toBe('C');
       expect(env.LANGUAGE).toBe('C');
       expect(env.GIT_LITERAL_PATHSPECS).toBe('1');
     }

@@ -57,7 +57,10 @@ import {
 import type { AntigravityFailureDetail } from './antigravityFailure';
 import { num, str } from './antigravityProtocol';
 import {
+  collectNotificationPeekStep,
   collectUnreadTailSteps,
+  createNotificationPeekState,
+  resetNotificationPeekState,
   resolveAcpConfirmedEndIndex,
   shouldBreakTurnWindowScan,
   type AntigravityAcpTurnEvidence,
@@ -912,6 +915,7 @@ export class AntigravityTranscriptWatcher {
   private readonly subagentPeekCalls = new Map<number, Record<string, unknown>>();
   private readonly subagentPeekGenerics = new Map<number, readonly string[]>();
   private readonly subagentPeekDispatches = new Map<number, AntigravitySubagentDispatchEvidence>();
+  private readonly notificationPeek = createNotificationPeekState();
   private stepOpenAnchor: { file: string; offset: number; prevMaxStep: number } | undefined;
 
   constructor(
@@ -958,6 +962,7 @@ export class AntigravityTranscriptWatcher {
       this.maxSeenStepIndex = -1;
       this.resetWorkflowPeek(undefined, 0, -1);
       this.resetSubagentPeek(undefined, 0, -1);
+      this.resetNotificationPeek(undefined, 0, -1);
       return;
     }
     const { size, maxStepIndex } = tailMaxStepIndex(resolved);
@@ -967,6 +972,7 @@ export class AntigravityTranscriptWatcher {
     this.maxSeenStepIndex = maxStepIndex;
     this.resetWorkflowPeek(resolved, size, maxStepIndex);
     this.resetSubagentPeek(resolved, size, maxStepIndex);
+    this.resetNotificationPeek(resolved, size, maxStepIndex);
   }
 
   /**
@@ -984,6 +990,7 @@ export class AntigravityTranscriptWatcher {
       this.turnMinStepIndex = this.maxSeenStepIndex;
       this.resetWorkflowPeek(undefined, 0, this.maxSeenStepIndex);
       this.resetSubagentPeek(undefined, 0, this.maxSeenStepIndex);
+      this.resetNotificationPeek(undefined, 0, this.maxSeenStepIndex);
       return;
     }
     const fileChanged = this.file !== undefined && this.file !== resolved;
@@ -1003,6 +1010,7 @@ export class AntigravityTranscriptWatcher {
     this.turnMinStepIndex = this.maxSeenStepIndex;
     this.resetWorkflowPeek(resolved, this.watchOffset, this.maxSeenStepIndex);
     this.resetSubagentPeek(resolved, this.watchOffset, this.maxSeenStepIndex);
+    this.resetNotificationPeek(resolved, this.watchOffset, this.maxSeenStepIndex);
   }
 
   private advancePeekCursor(
@@ -1146,6 +1154,24 @@ export class AntigravityTranscriptWatcher {
     );
   }
 
+  /**
+   * 活跃 ACP 回合内只读增量探测子代理 `SYSTEM_MESSAGE` 完成/失败通知与 `send_message` 复醒回执：
+   * 独立维护 `notificationPeekOffset`，绝不推进 `watchOffset` / `turnStartOffset` / `maxSeenStepIndex`。
+   */
+  peekSubagentNotifications(): readonly AntigravityTranscriptStep[] {
+    const steps: AntigravityTranscriptStep[] = [];
+    const includedPlanners = new Set<number>();
+    const nextOffset = this.advancePeekCursor(
+      this.notificationPeek.file,
+      this.notificationPeek.offset,
+      (file, offset) => this.resetNotificationPeek(file, offset),
+      (step) => collectNotificationPeekStep(this.notificationPeek, step, steps, includedPlanners),
+    );
+    if (nextOffset === undefined) return [];
+    this.notificationPeek.offset = nextOffset;
+    return steps;
+  }
+
   private resetWorkflowPeek(
     file: string | undefined,
     offset: number,
@@ -1170,6 +1196,14 @@ export class AntigravityTranscriptWatcher {
     this.subagentPeekCalls.clear();
     this.subagentPeekGenerics.clear();
     this.subagentPeekDispatches.clear();
+  }
+
+  private resetNotificationPeek(
+    file: string | undefined,
+    offset: number,
+    minStepIndex?: number,
+  ): void {
+    resetNotificationPeekState(this.notificationPeek, file, offset, minStepIndex);
   }
 
   private sortedWorkflowPeekBindings(): AntigravityWorkflowTaskBinding[] {
@@ -1407,6 +1441,7 @@ export class AntigravityTranscriptWatcher {
           this.turnMinStepIndex = maxStepIndex;
           this.workflowPeekMinStepIndex = maxStepIndex;
           this.subagentPeekMinStepIndex = maxStepIndex;
+          this.resetNotificationPeek(resolved, size, maxStepIndex);
         }
       }
     }
@@ -1458,6 +1493,7 @@ export class AntigravityTranscriptWatcher {
           this.turnMinStepIndex = Math.max(this.turnMinStepIndex, this.maxSeenStepIndex);
           this.workflowPeekMinStepIndex = Math.max(this.workflowPeekMinStepIndex, this.maxSeenStepIndex);
           this.subagentPeekMinStepIndex = Math.max(this.subagentPeekMinStepIndex, this.maxSeenStepIndex);
+          this.notificationPeek.minStepIndex = Math.max(this.notificationPeek.minStepIndex, this.maxSeenStepIndex);
         }
       }
 
@@ -1584,6 +1620,7 @@ export class AntigravityTranscriptWatcher {
       this.turnMinStepIndex = anchor.prevMaxStep;
       this.resetWorkflowPeek(targetFile, anchorOffset, anchor.prevMaxStep);
       this.resetSubagentPeek(targetFile, anchorOffset, anchor.prevMaxStep);
+      this.resetNotificationPeek(targetFile, anchorOffset, anchor.prevMaxStep);
     }
     return true;
   }

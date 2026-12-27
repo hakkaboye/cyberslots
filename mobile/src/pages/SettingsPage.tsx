@@ -921,7 +921,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const managementRows = restoreHiddenVisibilityRows(visibilityRows, canonicalVisibilityHidden);
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
+    <div data-testid="mobile-settings-page" className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
       {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 零分割线，完全吸顶） */}
       <div
         className="shrink-0 select-none z-20"

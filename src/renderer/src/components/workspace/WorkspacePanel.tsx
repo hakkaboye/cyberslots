@@ -43,7 +43,9 @@ import { copyText } from '../../lib/clipboard';
 import { formatShortcutText } from '../../shortcuts';
 import { showToast } from '../../store/toastStore';
 import { planFsEvent } from './fsEventPlan';
+import { isTurnDiffView } from './workspaceDiffMode';
 import { useT } from '../../i18n';
+import { ChangesShipFooter } from '../git/ChangesShipFooter';
 import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
 import DiffView from './DiffView';
@@ -196,11 +198,13 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
 
   // files / changes 各自只显示自己的详情视图；状态分别保留，切回时恢复。
   // 无影子基线条目（tracked === false）或未命中的外部/首载 diff 在任何入口与在途刷新下都绝不挂载 DiffView。
-  const openDiffEntry = openDiff
-    ? changes.find((c) => panelPathEq(c.path, openDiff.path, { root: findOwnerRoot(openDiff.path, roots, sessionId), sessionId }))
-    : undefined;
-  const openDiffUntracked = openDiffEntry?.tracked === false;
-  const openDiffDeferred = Boolean(openDiff && !openDiffEntry && (openDiff.external || changesLoading));
+  const openDiffIsTurn = isTurnDiffView(openDiff);
+  const openDiffEntry =
+    openDiff && !openDiffIsTurn
+      ? changes.find((c) => panelPathEq(c.path, openDiff.path, { root: findOwnerRoot(openDiff.path, roots, sessionId), sessionId }))
+      : undefined;
+  const openDiffUntracked = !openDiffIsTurn && openDiffEntry?.tracked === false;
+  const openDiffDeferred = !openDiffIsTurn && Boolean(openDiff && !openDiffEntry && (openDiff.external || changesLoading));
   const filePreview = tab === 'files' ? openFile : null;
   const activeDiff = tab === 'changes' && !openDiffUntracked && !openDiffDeferred ? openDiff : null;
   const hasPreview = !!(filePreview || activeDiff);
@@ -275,7 +279,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   }, [hasPreview, mode, tab, treeWidth, panePreviewWidth]);
 
   // 非单栏或无详情时清理窄态回切位；加载挂起期间（openDiffDeferred）保留 narrowShowList，不提前抹掉。
-  const tabMayHavePreview = tab === 'files' ? Boolean(openFile) : Boolean(openDiff && !openDiffUntracked);
+  const tabMayHavePreview = tab === 'files' ? Boolean(openFile) : Boolean(openDiff && (openDiffIsTurn || !openDiffUntracked));
   useEffect(() => {
     if ((!tabMayHavePreview || mode !== 'single') && narrowShowList) {
       setNarrowShowList(false);
@@ -344,8 +348,12 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const prevOpenDiffExternalRef = useRef(false);
   useEffect(() => {
     const wasExternal = prevOpenDiffExternalRef.current;
-    prevOpenDiffExternalRef.current = Boolean(openDiff?.external);
+    prevOpenDiffExternalRef.current = Boolean(openDiff?.external && !openDiffIsTurn);
     const mem = peekSessionMemory(sessionId);
+    if (openDiffIsTurn) {
+      if (mem) mem.workspace.externalDiffGate = null;
+      return;
+    }
     if (!openDiff?.external) {
       // 仅在「外部 diff 从开变关」或切到普通 diff 时清理 gate；避免同帧 pendingChange 刚写入 gate、
       // 当前 effect 闭包仍为 openDiff=null 时把刚登记的 gate 提前抹掉。
@@ -372,7 +380,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     if (mem) mem.workspace.externalDiffGate = null;
     setWorkspaceView(sessionId, { diff: null });
     void requestFilePreviewWithFeedback(sessionId, openDiff.path, openDiff.line);
-  }, [openDiff, openDiffEntry, changesSettledSeq, changesLoading, changes, sessionId, roots, setWorkspaceView]);
+  }, [openDiff, openDiffIsTurn, openDiffEntry, changesSettledSeq, changesLoading, changes, sessionId, roots, setWorkspaceView]);
 
   // FileTree 应用内删改信号：命中已打开的预览/diff 时——
   //  改名/移动 → 迁移路径 + 迁移快照键（保住未保存草稿，不误判成「已删除」）；
@@ -423,7 +431,9 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           activeFilePath: nextActivePath,
         });
       }
-      if (plan.diffPath && view?.diff) setWorkspaceView(sessionId, { diff: { ...view.diff, path: plan.diffPath } });
+      if (plan.diffPath && view?.diff && !isTurnDiffView(view.diff)) {
+        setWorkspaceView(sessionId, { diff: { ...view.diff, path: plan.diffPath } });
+      }
       if (plan.closeCleanFiles.length > 0) {
         for (const p of plan.closeCleanFiles) {
           const found = findFilePreviewSnap(st.filePreviewViews[sessionId], p, evOpts);
@@ -440,25 +450,25 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           notifyWorkspaceSignalChanged(sessionId);
         }
       }
-      if (plan.closeDiff) setWorkspaceView(sessionId, { diff: null });
+      if (plan.closeDiff && !isTurnDiffView(view?.diff)) setWorkspaceView(sessionId, { diff: null });
     }
   }, [fsEvents, sessionId, roots, setWorkspaceView]);
 
   // 无影子基线条目（外部编辑卡直达或 Diff 打开后在途翻转为 tracked:false）：立即关闭 diff 并切到现盘文件预览。
   useEffect(() => {
-    if (!openDiff || !openDiffUntracked) return;
+    if (!openDiff || openDiffIsTurn || !openDiffUntracked) return;
     setWorkspaceView(sessionId, { diff: null });
     void requestFilePreviewWithFeedback(sessionId, openDiff.path, openDiff.line);
-  }, [openDiff, openDiffUntracked, sessionId, setWorkspaceView]);
+  }, [openDiff, openDiffIsTurn, openDiffUntracked, sessionId, setWorkspaceView]);
 
   // 文件被回退/接受后从清单消失 → 关掉其 diff 视图（仅清单内打开的）。
   useEffect(() => {
     // 刚重挂载时清单可能还在拉取中，等首包落地再判断，避免误关恢复出来的 diff。
-    if (changesLoading) return;
+    if (changesLoading || openDiffIsTurn) return;
     if (openDiff && !openDiff.external && !openDiffEntry) {
       setWorkspaceView(sessionId, { diff: null });
     }
-  }, [openDiffEntry, changesLoading, openDiff, sessionId, setWorkspaceView]);
+  }, [openDiffEntry, openDiffIsTurn, changesLoading, openDiff, sessionId, setWorkspaceView]);
 
   // 预览刷新信号：工具调用数（AI 流式编辑）+ 会话状态（回合边界，捕获
   // shell 改动）+ 回退 nonce（磁盘被写回）任一变化 → FilePreview 重读盘。
@@ -470,7 +480,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     return `${n}|${st}`;
   });
   // 树中只高亮 files tab 自己打开的文件；changes tab 的 diff 不污染文件树高亮。
-  const activePath = tab === 'files' ? (openFile?.path ?? null) : (openDiff?.path ?? null);
+  const activePath = tab === 'files' ? (openFile?.path ?? null) : (openDiff && !openDiffIsTurn ? openDiff.path : null);
 
   // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
   // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
@@ -780,7 +790,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
                 loading={changesLoading}
                 sessionId={sessionId}
                 roots={roots}
-                activePath={openDiff?.path ?? null}
+                activePath={openDiff && !openDiffIsTurn ? openDiff.path : null}
                 conflicts={revertConflicts}
                 hidden={hidden || tab !== 'changes' || listPaneHidden}
                 onRevert={(path) => doRevert(path)}
@@ -798,6 +808,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
                 showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
                 onBackToPreview={() => setNarrowShowList(false)}
               />
+              <ChangesShipFooter sessionId={sessionId} changes={changes} archived={archived} />
             </div>
           )}
         </div>
@@ -943,10 +954,11 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               <DiffView
                 sessionId={sessionId}
                 path={openDiff.path}
+                turnMessageId={openDiff.turn?.messageId}
                 nonce={changesNonce}
                 hidden={hidden || tab !== 'changes' || previewPaneHidden}
-                canRevert={!archived && !openDiffAccepted && !openDiffCommitted && openDiffEntry?.tracked !== false}
-                gitState={openDiffEntry?.gitState}
+                canRevert={!openDiffIsTurn && !archived && !openDiffAccepted && !openDiffCommitted && openDiffEntry?.tracked !== false}
+                gitState={openDiffIsTurn ? undefined : openDiffEntry?.gitState}
                 root={findOwnerRoot(openDiff.path, roots, sessionId)}
                 showRootName={roots.length > 1}
                 showListToggle={mode === 'collapsed-list' || mode === 'single'}
@@ -1213,13 +1225,13 @@ function ChangesList({
   if (changes.length === 0) {
     if (loading) {
       return (
-        <div className="flex flex-1 flex-col items-center justify-center gap-2.5 py-8 text-ink-faint">
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 py-8 text-ink-faint">
           <BrandHero size={48} />
           <span className="text-ui">{t('wsLoadingChanges')}</span>
         </div>
       );
     }
-    return <div className="px-3 py-8 text-center text-ui text-ink-faint">{t('wsNoChanges')}</div>;
+    return <div className="min-h-0 flex-1 px-3 py-8 text-center text-ui text-ink-faint">{t('wsNoChanges')}</div>;
   }
   const summary = summarizeChanges(changes);
   const {
@@ -1436,7 +1448,7 @@ function ChangesList({
   );
 
   return (
-    <div className="flex h-full flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       <div
         data-changes-header=""
         className="flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line/45 px-3 py-2 text-ui"

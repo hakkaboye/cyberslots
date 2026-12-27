@@ -6,6 +6,7 @@ import { BrowserWindow, ipcMain } from 'electron';
 import type { AnswerPermissionRequest, MarkReadOptions, OutboxEnqueueRequest, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { CONFIRM_REBUILD_ERROR_TAG, CONFIRM_REBUILD_REQUIRED_CODE, type SwitchProviderRequest } from '@shared/codexProvider';
 import { IPC } from '@shared/ipc';
+import { isValidTurnChangesMessageId } from '@shared/turnChanges';
 import type { EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage } from '@shared/types';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { exportSessionLogBundle } from '../engine/sessionLogExport';
@@ -190,6 +191,15 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionUndoPreview, (_e, sessionId: string, messageId: string) =>
     sessions.undoPreview(sessionId, messageId),
   );
+  handle(IPC.sessionTurnChanges, (_e, sessionId: string, messageId: string) => {
+    if (!isValidTurnChangesMessageId(messageId)) throw new Error('invalid_params: messageId');
+    return sessions.turnChanges(sessionId, messageId);
+  });
+  handle(IPC.sessionTurnFileDiff, (_e, sessionId: string, messageId: string, path: string) => {
+    if (!isValidTurnChangesMessageId(messageId)) throw new Error('invalid_params: messageId');
+    if (typeof path !== 'string' || !path || path.includes('\0')) throw new Error('invalid_params: path');
+    return sessions.turnFileDiff(sessionId, messageId, path);
+  });
   handle(IPC.sessionMessageExists, (_e, sessionId: string, messageId: string) =>
     sessions.messageExists(sessionId, messageId),
   );

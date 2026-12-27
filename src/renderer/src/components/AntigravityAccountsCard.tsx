@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, SkipForward, Trash2, X } from 'lucide-react';
 
 import {
   antigravityAccountQuotaSummary,
@@ -781,7 +781,11 @@ export function AntigravityAccountsCard({
       {visibleAccounts.length > 0 && (
         <SettingGroup className={visibleAccounts.length > 6 ? 'max-h-[420px] overflow-y-auto overscroll-contain scroll-quiet' : ''}>
           {visibleAccounts.map((account) => {
-            const { active, configured, needsLogin, showSelect, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const { active, configured, needsLogin, showSelect, showSkipAutoSwitch, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const canToggleSkip = showSkipAutoSwitch && typeof api.antigravityAccountSkipAutoSwitch === 'function';
+            const skipAutoSwitch = account.skipAutoSwitch === true;
+            const skipAriaLabel = t('antigravitySkipAutoSwitch');
+            const skipTip = t(skipAutoSwitch ? 'antigravityResumeAutoSwitch' : 'antigravitySkipAutoSwitch');
             const loggingIn = antigravityLoginInProgress(account);
             const startingHere = loginStartingSlot === account.slot;
             const quotaSummary = antigravityAccountQuotaSummary(account);
@@ -829,9 +833,35 @@ export function AntigravityAccountsCard({
                         {titleText}
                       </span>
                     </Tip>
+                    {skipAutoSwitch && multiAccount && (
+                      <span
+                        data-antigravity-manual-only={account.slot}
+                        className="shrink-0 whitespace-nowrap rounded-md bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium leading-[14px] text-warn"
+                      >
+                        {t('antigravityManualOnlyBadge')}
+                      </span>
+                    )}
                   </div>
-                  {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
+                  {(canToggleSkip || canRefreshSlot || showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1">
+                      {canToggleSkip && (
+                        <Tip content={skipTip} side="bottom">
+                          <button
+                            type="button"
+                            aria-label={skipAriaLabel}
+                            aria-pressed={skipAutoSwitch}
+                            disabled={busy !== undefined}
+                            onClick={() => void perform(`skip-${account.slot}`, () => api.antigravityAccountSkipAutoSwitch(account.slot, !skipAutoSwitch))}
+                            className={`flex h-7 w-7 items-center justify-center rounded-md transition active:scale-[0.98] disabled:opacity-40 ${
+                              skipAutoSwitch
+                                ? 'bg-warn/15 text-warn enabled:hover:bg-warn/25'
+                                : 'text-ink-faint enabled:hover:bg-bg-hover enabled:hover:text-ink'
+                            }`}
+                          >
+                            <SkipForward size={12} />
+                          </button>
+                        </Tip>
+                      )}
                       {canRefreshSlot && (
                         <Tip content={slotRefreshing ? t('antigravityAccountRefreshing') : t('antigravityRefreshAccount')} side="bottom">
                           <button

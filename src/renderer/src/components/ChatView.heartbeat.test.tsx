@@ -114,39 +114,91 @@ describe('resolveChatHeaderLayout — 宽度档位与 12px 迟滞', () => {
   });
 
   it('< 400：同时进入紧凑档并隐藏次级 cwd', () => {
-    expect(resolveChatHeaderLayout(340)).toEqual({ compact: true, hideSecondaryCwd: true });
-    expect(resolveChatHeaderLayout(399)).toEqual({ compact: true, hideSecondaryCwd: true });
+    const narrow = {
+      compact: true,
+      hideSecondaryCwd: true,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm' as const,
+    };
+    expect(resolveChatHeaderLayout(340)).toEqual(narrow);
+    expect(resolveChatHeaderLayout(399)).toEqual(narrow);
   });
 
   it('400–411：cwd 迟滞带保持进入前档位', () => {
-    const hidden = resolveChatHeaderLayout(405, { compact: true, hideSecondaryCwd: true });
+    const prevHidden: ChatHeaderLayout = {
+      compact: true,
+      hideSecondaryCwd: true,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm',
+    };
+    const prevVisible: ChatHeaderLayout = {
+      ...prevHidden,
+      hideSecondaryCwd: false,
+    };
+    const hidden = resolveChatHeaderLayout(405, prevHidden);
     expect(hidden.hideSecondaryCwd).toBe(true);
-    const visible = resolveChatHeaderLayout(405, { compact: true, hideSecondaryCwd: false });
+    const visible = resolveChatHeaderLayout(405, prevVisible);
     expect(visible.hideSecondaryCwd).toBe(false);
     // 到达退出阈值才恢复
-    expect(resolveChatHeaderLayout(HIDE_CWD_EXIT_PX, { compact: true, hideSecondaryCwd: true }).hideSecondaryCwd).toBe(false);
+    expect(resolveChatHeaderLayout(HIDE_CWD_EXIT_PX, prevHidden).hideSecondaryCwd).toBe(false);
   });
 
   it('412–479：宽 cwd / 紧凑 Heartbeat 可同时成立', () => {
-    expect(resolveChatHeaderLayout(420)).toEqual({ compact: true, hideSecondaryCwd: false });
-    expect(resolveChatHeaderLayout(479)).toEqual({ compact: true, hideSecondaryCwd: false });
+    const expected = {
+      compact: true,
+      hideSecondaryCwd: false,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm' as const,
+    };
+    expect(resolveChatHeaderLayout(420)).toEqual(expected);
+    expect(resolveChatHeaderLayout(479)).toEqual(expected);
   });
 
   it('480–491：紧凑档迟滞带保持进入前档位', () => {
-    const fromCompact = resolveChatHeaderLayout(490, { compact: true, hideSecondaryCwd: false });
+    const prevCompact: ChatHeaderLayout = {
+      compact: true,
+      hideSecondaryCwd: false,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm',
+    };
+    const prevWide: ChatHeaderLayout = {
+      ...prevCompact,
+      compact: false,
+    };
+    const fromCompact = resolveChatHeaderLayout(490, prevCompact);
     expect(fromCompact.compact).toBe(true);
-    const fromWide = resolveChatHeaderLayout(490, { compact: false, hideSecondaryCwd: false });
+    const fromWide = resolveChatHeaderLayout(490, prevWide);
     expect(fromWide.compact).toBe(false);
     expect(COMPACT_ENTER_PX).toBe(480);
     expect(COMPACT_EXIT_PX).toBe(492);
   });
 
   it('>= 492：退出紧凑档并恢复 cwd', () => {
-    expect(resolveChatHeaderLayout(492, { compact: true, hideSecondaryCwd: true })).toEqual({
+    const prev: ChatHeaderLayout = {
+      compact: true,
+      hideSecondaryCwd: true,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm',
+    };
+    expect(resolveChatHeaderLayout(492, prev)).toEqual({
       compact: false,
       hideSecondaryCwd: false,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm',
     });
-    expect(resolveChatHeaderLayout(900)).toEqual({ compact: false, hideSecondaryCwd: false });
+    expect(resolveChatHeaderLayout(900)).toEqual({
+      compact: false,
+      hideSecondaryCwd: false,
+      hideBranchText: false,
+      narrowBranch: false,
+      cwdMaxTier: 'lg',
+    });
   });
 
   it('±10px 边界来回抖动不振荡（480 与 400 两档）', () => {
@@ -170,8 +222,15 @@ describe('resolveChatHeaderLayout — 宽度档位与 12px 迟滞', () => {
     }
 
     // 从宽档进入迟滞带不应反向跳变
-    expect(resolveChatHeaderLayout(COMPACT_ENTER_PX + 10, { compact: false, hideSecondaryCwd: false }).compact).toBe(false);
-    expect(resolveChatHeaderLayout(HIDE_CWD_ENTER_PX + 10, { compact: true, hideSecondaryCwd: false }).hideSecondaryCwd).toBe(false);
+    const wide: ChatHeaderLayout = {
+      compact: false,
+      hideSecondaryCwd: false,
+      hideBranchText: true,
+      narrowBranch: true,
+      cwdMaxTier: 'sm',
+    };
+    expect(resolveChatHeaderLayout(COMPACT_ENTER_PX + 10, wide).compact).toBe(false);
+    expect(resolveChatHeaderLayout(HIDE_CWD_ENTER_PX + 10, { ...wide, compact: true }).hideSecondaryCwd).toBe(false);
   });
 });
 

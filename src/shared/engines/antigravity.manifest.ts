@@ -17,7 +17,7 @@ export const ANTIGRAVITY_MANIFEST = {
   systemPromptInjection: 'append',
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
-  modelSwitchEffect: 'hot',
+  modelSwitchEffect: 'next-turn',
   effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'antigravity-probe',
   effortStrategy: 'acp-runtime-or-catalog',

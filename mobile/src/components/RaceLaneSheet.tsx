@@ -17,7 +17,7 @@
  *    steer 通道即时注入当前回合，**仅引擎确认后回执成功**，不可注入如实报错
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { CircleAlert, GitFork, MessageCircle, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceLaneSubscribeResult, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
@@ -27,9 +27,13 @@ import { useRemoteStore } from '../store/remoteStore';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import {
   acquireLaneSub,
+  getRaceLaneCwd,
   isLaneSubActive,
   isRaceTailInFlight,
+  raceLaneCwdKey,
+  recordRaceLaneCwd,
   releaseLaneSub,
+  subscribeRaceLaneCwd,
 } from '../store/raceMessageWindow';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useForeground } from '../hooks/useForeground';
@@ -66,7 +70,7 @@ import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { renderToolStandalone } from './TurnParts';
 import { StreamPane, type StreamPanePrependHandle } from './StreamPane';
 import { hasOlderMessages } from '../pages/messageWindow';
-import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
+import { SessionCwdContext, SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { client, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, sendTimeoutMs } from '../services/images';
@@ -145,6 +149,12 @@ export default function RaceLaneSheet({
   const view = shownRole ? race?.roleViews[shownRole] : undefined;
   const cfg = shownRole ? race?.roles[shownRole] : undefined;
   const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
+  const laneCwdKey = shownRole ? raceLaneCwdKey(raceId, shownRole, sessionId) : '';
+  const laneCwd = useSyncExternalStore(
+    subscribeRaceLaneCwd,
+    () => getRaceLaneCwd(laneCwdKey),
+    () => undefined,
+  );
   const messagesInvalidated = useRemoteStore((s) => (sessionId ? s.messagesInvalidated[sessionId] ?? 0 : 0));
   // 详细过程（CLI 风格）· 手机端独立开关：泳道按**角色自己的引擎**解析。
   const mobileVerboseTranscript = useRemoteStore((s) => s.settings?.mobileVerboseTranscript);
@@ -261,6 +271,7 @@ export default function RaceLaneSheet({
         if (res?.ok) {
           subscribed = true;
           setLaneSubscribed(true);
+          if (res.cwd) recordRaceLaneCwd(raceId, role, res.sessionId ?? sessionId, res.cwd);
           const targetSid = res.sessionId ?? sessionId;
           if (targetSid) {
             if (res.stream) seedStreamSnapshot?.(targetSid, res.stream, { snapFloor: true });
@@ -985,6 +996,7 @@ export default function RaceLaneSheet({
             **race 面的取回通道** —— 角色会话带 raceId，`session.messageBody` 的守卫会
             按 4004 拒，必须走 `race.messageBody {raceId, role}`（信任边界与 race.messages 一致）。 */}
         <SessionIdContext.Provider value={sessionId ?? ''}>
+        <SessionCwdContext.Provider value={laneCwd}>
         <MessageBodyFetcherContext.Provider
           value={
             shownRole && sessionId
@@ -1083,6 +1095,7 @@ export default function RaceLaneSheet({
         />
         </WorkflowTranscriptFetcherContext.Provider>
         </MessageBodyFetcherContext.Provider>
+        </SessionCwdContext.Provider>
         </SessionIdContext.Provider>
         {!readOnly && (
           <RaceSteerRail

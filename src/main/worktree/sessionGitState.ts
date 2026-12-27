@@ -14,7 +14,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, 
 
 import type { ChangeGitState } from '@shared/changesVisibility';
 
-import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
+import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
 import { isAbsolutePath, pathOpsForPaths, relativePath } from '../util/pathFlavor';
 import { createScopedDirRealpathCache, type ScopedDirRealpathCache } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
@@ -26,7 +26,6 @@ import {
   gitReadRaw,
   LIT,
   NOT_GIT_REPO_RE,
-  porcelainStatus,
   probeRepoHead,
 } from './gitRunner';
 
@@ -313,8 +312,9 @@ function indexPorcelainDirty(rawOut: string, caseInsensitive: boolean): Porcelai
   const dirs: Array<{ prefix: string; xy: string }> = [];
   const exactEntries: Array<{ key: string; xy: string }> = [];
   if (!rawOut) return { exact, dirs, exactEntries };
-  const statusMap = porcelainStatus(rawOut);
-  for (const [gitPath, xy] of statusMap) {
+  for (const rec of parsePorcelainV1Z(rawOut)) {
+    const gitPath = rec.path;
+    const xy = rec.xy;
     if (gitPath.endsWith('/')) {
       dirs.push({ prefix: `${normalizeRepoRelKey(gitPath, caseInsensitive)}/`, xy });
     } else {
@@ -725,8 +725,21 @@ async function readCommittedPathsSinceBaseline(
   return { kind: 'paths', paths: out };
 }
 
-/** 同请求单飞表：RightDock / ChangesBar / 手机端并发拉取同一清单时共享一次 git 探测。 */
-const classifyInflight = new Map<string, Promise<ClassifySessionChangesDetailedResult>>();
+/** 同请求单飞表 + 失效代次：提交/推送/合流后推进代次，阻断在途陈旧分类结果复用。 */
+let classifyEpoch = 0;
+const classifyInflight = new Map<string, { epoch: number; promise: Promise<ClassifySessionChangesDetailedResult> }>();
+
+export function invalidateGitClassifyInflight(checkoutKey?: string): void {
+  classifyEpoch += 1;
+  if (!checkoutKey) {
+    classifyInflight.clear();
+    return;
+  }
+  const needle = checkoutKey.toLowerCase();
+  for (const k of [...classifyInflight.keys()]) {
+    if (k.toLowerCase().includes(needle)) classifyInflight.delete(k);
+  }
+}
 
 /**
  * 批量只读分类会话变更条目的真实 Git 提交态（带探测失败标记）：
@@ -745,7 +758,31 @@ export async function classifySessionChangeGitStatesDetailed(
   roots: readonly string[],
   opts?: ClassifySessionChangesOptions,
 ): Promise<ClassifySessionChangesDetailedResult> {
-  const trackable = entries.filter((e) => e.tracked !== false || e.gitState === 'ignored');
+  const primaryRootKey = opts?.baselineGitRoot
+    ? workspacePathKey(canonicalWorkspaceRoot(opts.baselineGitRoot))
+    : roots[0]
+      ? workspacePathKey(canonicalWorkspaceRoot(roots[0]))
+      : '';
+  const hasSecondaryRoot = roots.some(
+    (r) => workspacePathKey(canonicalWorkspaceRoot(r)) !== primaryRootKey,
+  );
+  const trackable = (() => {
+    if (!hasSecondaryRoot) {
+      return entries.filter((e) => e.tracked !== false || e.gitState === 'ignored');
+    }
+    const dirCache = createScopedDirRealpathCache();
+    const candidates: OwnerRootCandidate[] = roots.map((r) => ({
+      raw: r,
+      rawKey: workspacePathKey(r),
+      canonKey: workspacePathKey(canonicalWorkspaceRoot(r)),
+    }));
+    return entries.filter((e) => {
+      if (e.tracked !== false || e.gitState === 'ignored') return true;
+      const owner = ownerRootForPath(e.path, candidates, dirCache);
+      if (!owner) return false;
+      return workspacePathKey(canonicalWorkspaceRoot(owner)) !== primaryRootKey;
+    });
+  })();
   if (trackable.length === 0 || roots.length === 0) {
     return { states: new Map(), checkFailed: false };
   }
@@ -772,18 +809,30 @@ export async function classifySessionChangeGitStatesDetailed(
       .join('\u0000'),
   ].join('\u0002');
 
-  const existing = classifyInflight.get(key);
-  if (existing) {
-    const shared = await existing;
-    return { states: new Map(shared.states), checkFailed: shared.checkFailed };
-  }
+  let retries = 0;
+  for (;;) {
+    const startEpoch = classifyEpoch;
+    const existing = classifyInflight.get(key);
+    if (existing && existing.epoch === startEpoch) {
+      const shared = await existing.promise;
+      if (classifyEpoch !== startEpoch && retries < 1) {
+        retries += 1;
+        continue;
+      }
+      return { states: new Map(shared.states), checkFailed: shared.checkFailed };
+    }
 
-  const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
-    if (classifyInflight.get(key) === run) classifyInflight.delete(key);
-  });
-  classifyInflight.set(key, run);
-  const resolved = await run;
-  return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
+    const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
+      if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
+    });
+    classifyInflight.set(key, { epoch: startEpoch, promise: run });
+    const resolved = await run;
+    if (classifyEpoch !== startEpoch && retries < 1) {
+      retries += 1;
+      continue;
+    }
+    return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
+  }
 }
 
 export async function classifySessionChangeGitStates(

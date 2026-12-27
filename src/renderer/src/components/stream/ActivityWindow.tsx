@@ -35,7 +35,7 @@ import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { ThinkingRevealWindow } from '../ThinkingRevealWindow';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
-import { useFoldDefaults } from './StreamFoldContext';
+import { useFoldDefaults, useSessionCwd } from './StreamFoldContext';
 
 /** 活动窗工具行用到的主对话扩展字段（UnifiedMessage 工具卡上可选存在）。 */
 type WindowTool = ToolCallView & {
@@ -62,6 +62,7 @@ function CompactRow({
   onToggle?: () => void;
 }): JSX.Element {
   const t = useT();
+  const cwd = useSessionCwd();
   const e = entry;
   // 思考行同行预览（单源 @shared/thinkingPreview）；非思考行恒为空串、不渲染预览槽位。
   const thinkPreview = useMemo(
@@ -114,7 +115,7 @@ function CompactRow({
   const failed = tool.status === 'failed';
   // 呈现分类走共享真源（不再本地手写 toolKind === 'execute'）。
   const isShell = toolPresentationOf(tool) === 'shell';
-  const label = toolLabel(tool);
+  const label = toolLabel(tool, cwd ? { cwd } : undefined);
   const verb = isShell ? (running ? 'Running' : 'Ran') : label.verb;
   const object = label.object;
   const hasObject = !!object && object !== verb;

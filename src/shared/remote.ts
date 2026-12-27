@@ -20,6 +20,14 @@ import type {
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
 import type { ChangeGitState } from './changesVisibility';
+export type {
+  TurnChangeFile,
+  TurnChangesDegradedReason,
+  TurnChangesResult,
+  TurnChangesStatus,
+  TurnFileDiffMissing,
+  TurnFileDiffResult,
+} from './turnChanges';
 import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import {
@@ -2898,6 +2906,8 @@ export interface RemoteStreamSnapshot {
 export interface RemoteRaceLaneSubscribeResult {
   ok: true;
   sessionId: string | null;
+  /** 角色会话工作目录（供手机端泳道命令卡严格隐藏冗余 `cd <cwd>` 前缀）。 */
+  cwd?: string;
   stream?: RemoteStreamSnapshot;
   thinking?: RemoteStreamSnapshot;
 }

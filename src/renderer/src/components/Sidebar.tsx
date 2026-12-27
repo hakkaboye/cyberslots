@@ -191,6 +191,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         <div className="flex items-center gap-[5px] pl-2 pr-[7px] pb-1 pt-[5px]">
           <Tip content={formatShortcutText(`${t('newSession')} (Ctrl+N)`)}>
             <button
+              data-testid="sidebar-new-session"
               onClick={() => {
                 // 新建对话落地页也是导航 —— 统一出口：退出赛马全屏视图（赛马后台继续）
                 // 并关闭设置页等覆盖层。
@@ -205,6 +206,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
               -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。 */}
           <Tip content={formatShortcutText(`${t('mcTitle')} (Ctrl+D)`)}>
             <button
+              data-testid="sidebar-mission-btn"
               onClick={() => useChatStore.getState().openDashboard()}
               className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
@@ -238,6 +240,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           <div className="flex items-center gap-1">
             <Tip content={formatShortcutText(`${t('search')} (Ctrl+F)`)}>
               <button
+                data-testid="sidebar-search-btn"
                 onClick={() => setSearchOpen(!searchOpen)}
                 className={`rounded-md p-1 transition hover:bg-bg-hover ${searchOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
               >
@@ -325,6 +328,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             与上方会话树对齐 23.5px 图标轴 / 39px 文字轴（契约 291）。 */}
         <div className="px-2 pb-2 pt-2">
           <button
+            data-testid="sidebar-cron-btn"
             onClick={() => useChatStore.getState().openShellView('cron')}
             className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
@@ -334,6 +338,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             {t('scheduled')}
           </button>
           <button
+            data-testid="sidebar-archived-btn"
             onClick={() => useChatStore.getState().openShellView('archived')}
             className="flex w-full items-center gap-2 rounded-lg py-2 pl-2 pr-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >

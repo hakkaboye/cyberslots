@@ -345,6 +345,8 @@ export interface MobileOnlyTranslations {
   shellBgReceiptEmpty: string;
   shellLogLabel: string;
   shellCopyLog: string;
+  shellShowRaw: string;
+  shellHideRaw: string;
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;
@@ -1748,6 +1750,9 @@ export interface MobileOnlyTranslations {
   antigravityQuotaStaleHint: string;
   antigravityRefreshAccount: string;
   antigravityAccountRefreshing: string;
+  antigravitySkipAutoSwitch: string;
+  antigravityResumeAutoSwitch: string;
+  antigravityManualOnlyBadge: string;
   antigravityAccountSearchPlaceholder: string;
   settingsToolXAgent: string;
   settingsToolXAgentHint: string;

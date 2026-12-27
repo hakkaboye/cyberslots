@@ -215,6 +215,14 @@ function parseRaceLaneRole(role: unknown): RaceRole {
   return role as RaceRole;
 }
 
+function raceRoleCwd(host: RpcRaceHost, group: RaceGroup, sessionId: string): string | undefined {
+  const meta =
+    host.deps.sessions.metaOf?.(sessionId) ??
+    host.deps.sessions.list().find((s) => s.id === sessionId);
+  const cwd = meta?.cwd || group.cwd;
+  return typeof cwd === 'string' && cwd ? cwd : undefined;
+}
+
 export async function raceMessages(
   host: RpcRaceHost,
   params: Record<string, unknown>,
@@ -222,6 +230,8 @@ export async function raceMessages(
 ): Promise<{
   total: number;
   items: RemoteMessage[];
+  sessionId?: string;
+  cwd?: string;
   refreshed?: RemoteMessage[];
   remainingRefreshIds?: string[];
   stream?: RemoteStreamSnapshot;
@@ -231,10 +241,23 @@ export async function raceMessages(
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];
   if (!sessionId) return { total: 0, items: [] };
-  return readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages, {
-    signal: ctx?.signal,
-    captureLive: (rawMsgs) => host.deps.service?.getActiveStreamSnapshots?.(sessionId, rawMsgs),
-  });
+  const result = await readRaceMessages(
+    host.deps.sessions,
+    sessionId,
+    params,
+    msgLang(host.deps),
+    toRemoteMessages,
+    {
+      signal: ctx?.signal,
+      captureLive: (rawMsgs) => host.deps.service?.getActiveStreamSnapshots?.(sessionId, rawMsgs),
+    },
+  );
+  const cwd = raceRoleCwd(host, group, sessionId);
+  return {
+    ...result,
+    sessionId,
+    ...(cwd ? { cwd } : {}),
+  };
 }
 
 /** race.subscribeLane — 手机打开赛马泳道抽屉时按需订阅该角色会话的实时流式增量，
@@ -248,12 +271,14 @@ export function raceSubscribeLane(
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];
   if (!sessionId) return { ok: true, sessionId: null };
+  const cwd = raceRoleCwd(host, group, sessionId);
   const snapshots = ctx?.connId
     ? host.deps.service?.subscribeLane?.(ctx.connId, sessionId)
     : host.deps.service?.getActiveStreamSnapshots?.(sessionId);
   return {
     ok: true,
     sessionId,
+    ...(cwd ? { cwd } : {}),
     ...(snapshots?.stream ? { stream: snapshots.stream } : {}),
     ...(snapshots?.thinking ? { thinking: snapshots.thinking } : {}),
   };

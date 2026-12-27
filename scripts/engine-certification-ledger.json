@@ -3347,7 +3347,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-20T05:14:24.340Z",
@@ -3712,7 +3712,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4080,7 +4080,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4237,7 +4237,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4274,6 +4274,268 @@
         "gitHead": "cd923e35afa8fb91afb200d35867a2197785e4d7",
         "dirty": true,
         "filesSha256": "0123d8d24ff996eabf23d568183e7b34dbd63727cc31d0729a3aff2b5c77ef2f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "pi",
+      "version": "1.12.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "5b6a3cf91626977046992a97f4059b60522919fb21183db9166e65be23cd1f40",
+      "recordedAt": "2026-12-26T10:53:27.369Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: pi 1.12.0 候选 11 场景零结构变化、帧普查无新增/消失/未分类帧、全部 drive=ok：basic-turn 仅少一条 thinking.delta 合并事件导致 expected 下标平移，其 system.notice 是脱敏 <text:length> 占位符触发既有 stream repair（基线 expected 同有该 notice）；cancel 与 capability-probe 仅 apiDurationMs、used 与 token 计数抖动；compact 判定 CLEAN（expected 不含流式 delta，wire 层 thinking 帧数差不进比对）；edit 新增 thinking 流使 usage.update 后移，tool_execution_end 的 result.structuredContent 是基线已有可选字段（shell 为 object、skill-prompt 为 string）；question 与 question-free-text 仅 requestId、used、apiDurationMs 变化；resume、shell、skill-prompt、steer 仅 toolCallId、<tmp> 路径、used、apiDurationMs 与 chunk 计数抖动"
+      ],
+      "revision": {
+        "gitHead": "ba3f386e04560a0cb281deab60c5e65b4bd7a58c",
+        "dirty": true,
+        "filesSha256": "d6cf5ae71780ce77be5c3e3e05980bf25a5dcdb3b864d346496db536526d4aa5"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.12.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "5b6a3cf91626977046992a97f4059b60522919fb21183db9166e65be23cd1f40",
+      "recordedAt": "2026-12-26T10:53:27.369Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "ba3f386e04560a0cb281deab60c5e65b4bd7a58c",
+        "dirty": true,
+        "filesSha256": "53fcfc2b6762dae5f04718e556ff8d785b58d4af3c6bf148413ea56148ea5e68"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.11.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "7b9f5a294ef65780a023baad3f7b7fba1ecdd22ccabf67dbfb119edb00f61997",
+      "recordedAt": "2026-12-26T12:25:40.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐帧审阅 kimi 2.10.1→2.11.0 全 14 场景（approval/background/basic-turn/cancel/compact/edit/plan/question/question-multi/resume/shell/shell-error/steer/subagent）：in:ws:config 帧不再推送（改由 HTTP GET /api/v1/config 提供，适配器启动期 refreshCatalog 已覆盖），in:ws:queue 仅在队列清空时下发（dialect 已声明 safe-ignore），notification 的 output 由 $.file 改为 $.preview/$.truncated（类型层已双形态），无能力回归 (basic-turn:239, edit:239, question:239, question-multi:239, cancel:239, approval:239, shell:239, shell-error:239, subagent:241, plan:239, resume:239, compact:239, background:242, steer:243)",
+        "accepted-review: 已逐场景核对 staging expectedDiff：8 个场景的事件条数与顺序差异可归因于本轮实时录制 thinking 段长度与条数抖动（basic-turn 284→0、compact 53→0、steer 9256→1039 等），其余场景仅 config 帧相关差异（in:ws:config 移除、in:ws:queue 合并），无能力回归、regressions=0"
+      ],
+      "revision": {
+        "gitHead": "f578834701f7ac7b48a55d93c07ca3d143dc91aa",
+        "dirty": true,
+        "filesSha256": "11bfa418ad4b10311d04985461fc328599573773cd7e0bed09939010da02ae00"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.11.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "7b9f5a294ef65780a023baad3f7b7fba1ecdd22ccabf67dbfb119edb00f61997",
+      "recordedAt": "2026-12-26T12:25:40.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "87cc6261bbe3f2bf8a0cd2b86aa1f16928827831",
+        "dirty": true,
+        "filesSha256": "dc132c7914bcb2b3ec2e8ae4b91c8cacaeb3463e606f359a381a62a415d934d9"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "dsh",
+      "version": "0.4.0-rc.1",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "f7a3d129aaae5c729329d0a1fb40973e8e9ed3d26c16cd69b64600879e97748b",
+      "recordedAt": "2026-12-27T04:47:09.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background/shell/shell-error：上游 0.4.0 移除 workflow 工具（deepseek-harness #10511），request/header.tools 不再含 script/meta/args 入参、tool-workflow/run-start|agent-start|agent-end|run-end 帧消失，后台任务改由 job/registered 与 job/settled 驱动；request/context.systemPromptUpdate 为条件字段本批未触发；usage.cacheWriteTokens、assistant-stream chunk 的 requestId/traceId 与 replayState.blocks[].signature 为新增附加字段，projections.modelSelection.next 由显式 session/selectModel 填入。适配器已接 job/* 入账与终态映射，其余新增附加字段按宽容读取忽略。 (approval:76, assistant-stream-text:71, background:94, basic-turn:76, cancel:61, compact:66, edit:76, plan:69, question:71, question-multi:70, resume:110, shell:69, shell-error:69, snapshot-projections:71, steer:71, subagent:66, tool-result-v4:69)",
+        "accepted-review: 逐场景审阅 17 个 expected.json：无 IR 事件类型丢失，eventTypes 均净增（background 15→16、shell/shell-error 14→16、basic-turn 12→13）。background 的 workflow run 卡被 bash 后台 job 的 background.task.upsert/settled 取代（上游删工具），shell 与 shell-error 新增的 bash 后台 job 明细属既有漏报补齐；events[3].available 9→13 与 events[4].model wb/g:deepseek-flash→deepseek-flash 是账号目录与本次 --model-id 选型差异，models.update 增加来自显式 selectModel；其余为模型行为方差（步骤数、thinking.delta/text.delta 分段、approval events 35→33）。assistant-stream-text/snapshot-projections/tool-result-v4 同为上述选型与方差。卡片/审批/提问/子代理外观无退化，无未知帧 ProtocolIssue。"
+      ],
+      "revision": {
+        "gitHead": "b83c9a79adf23c873aa0d05d8b5a3a89c017303f",
+        "dirty": true,
+        "filesSha256": "1bc22998c18cad61d7231515186b801d014ec4cc2a551d9e2859a71f44616444"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-27T04:53:28.595Z",
+        "reason": "S1b-Delta 按 dsh-v0.3.0-rc.5..dsh-v0.4.0-rc.1 源码 diff 复核全部 13 项 ENGINE_CAPABILITIES unsupported（goalLiveEdit/swarm/tower/subagentRoles/builtinAgentSwitches/builtinAgentTakeovers/nativeSkillPrompt/nativeInject/nativeDocumentAttach/modelDocDetection/swarmState/towerState/contextLostSignal）：subagent 工具入参与 descriptor 字段集未变（仅 Zod 校验重构），仍无角色/agentType；nativeSkillPrompt 仍无 prompt 输入项；nativeInject/nativeDocumentAttach/modelDocDetection/contextLostSignal 无新通道。SUBAGENT_STATS：totalTokens、totalToolUseCount 仍 unproven、totalDurationMs 仍 client-not-connected deferred（subagentTiming.settledMs 未变），无 contradiction/NATIVE_MAPPING_REGRESSION/SOURCE_DROPPED_REGRESSION。7 项 ENGINE_PARITY waived 与 nonHotSettingSwitches=0 维持。新增 environment/change 已归类 safe-ignore；新增 session/resumeQueue 与 models/catalog auxiliarySlots 本期不接入。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 13,
+          "emulatedFaces": 0,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 1,
+          "deferredSubagentStats": 1,
+          "nonHotSettingSwitches": 0,
+          "actionableSettingSwitches": 0,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 7,
+          "unrecordableScenarios": 0,
+          "total": 22
+        }
+      }
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.11",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "dd8bd72a4a62183dc8c37691e7edc2eea7169ef7ee9c8286b1f9d4a97011540d",
+      "recordedAt": "2026-12-27T06:09:37.154Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: approval/plan/shell/shell-error expected.json refreshed after bash title fallback to args.command (raw content.command preserved, shell stdout blocked from title)."
+      ],
+      "revision": {
+        "gitHead": "808bb6f00dcabd0f332fd52ef194495e15060bed",
+        "dirty": true,
+        "filesSha256": "7d0da14fc311b431b6cd7a1545b1000673eaa95ea329acd800b996f79d167cc3"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.6.7",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "1d3ac197a2b7f0e6bdd542ef5937c2a357f92010ee5bb33d3d2c638ef4686c4b",
+      "recordedAt": "2026-12-27T06:09:37.154Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background：in:ws:session.tool.progress 与 in:ws:session.tool.success 的 $.data.metadata.toolCalls[].input.limit 为数值型可选工具入参；run1/run5 方差仅 $.data.metadata.toolCalls[].input.namespace 1 处，小于基线 2 处。question-free-text：in:ws:form.created 的 $.data.form.fields[].options[] 与 in:ws:session.tool.called 的 $.data.input.questions[].options[] 为 custom:true 的加性候选，opencodeFormFlow 已映射 label/description/value；无删除、类型变化或未分类帧。",
+        "accepted-review: approval/background/basic-turn/cancel/capability-probe/compact/edit/plan/question/question-free-text/question-multi/resume/shell/shell-error/steer/steer-ack/steer-cancel/subagent/todowrite 共19场景 drive=ok 且 runtimeInvariantViolations=0；逐场景审阅 expected：toolCallId/requestId 为上游 Identifier 动态值，used/usage 为真实 token 波动，thinking.delta/text.delta 数量与位置为模型输出变化，question-free-text 的 options[0] 是 custom:true 的可选建议且自由文本回喂成功，工具/审批/提问/子代理卡与 turn.ended 均正常；cancel 仅 _mergedLength 值变化。",
+        "accepted-review: approval/shell/shell-error expected.json refreshed after input.command moved from content.text to content.command and retained across terminal output updates; execute sandbox tool unchanged."
+      ],
+      "revision": {
+        "gitHead": "808bb6f00dcabd0f332fd52ef194495e15060bed",
+        "dirty": true,
+        "filesSha256": "9d225f9b6c87c75886cf65c04ccc76a82487f9377f07ecb9018c9cc9e5b09dc6"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

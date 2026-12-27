@@ -6,7 +6,8 @@
  * 手机端设置页据此显示「本地构建 / Release」。
  *
  * 口径（唯一）：`CS_BUILD_CHANNEL=release` 由 Release 流水线
- * （`.github/workflows/release.yml` 的 workflow 级 env）显式注入；缺省 = `local`
+ * （`.github/workflows/release.yml` 的 `build-win` / `build-linux` / `build-mac` 打包 job 级 env，
+ * 不挂在 workflow 顶层以免污染 `verify` 单测）显式注入；缺省 = `local`
  * （本机 `npm run build` / `pack:dir` / `deploy:lan` / `deploy:all` 等一切非流水线构建）。
  * `deploy:all` 也支持 `--channel=release` / `--channel release` 显式把公共 VPS 的 PWA 标成 Release
  * （见 resolveDeployChannel）。取值非法直接抛错：静默回落会把 Release 产物错标成本地构建（或反之），

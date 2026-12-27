@@ -13,6 +13,8 @@ import type { UnifiedMessage } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { isAbsolutePath, pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { createScopedDirRealpathCache } from '../util/pathIdentity';
+import { canonicalWorkspaceRoot } from '../workspace/workspacePaths';
 import { dshExecuteCommand } from './dsh/dshFileEdit';
 import {
   applyEvidence,
@@ -71,6 +73,7 @@ export interface BufferClaimHost {
   readonly closedInFlightStarts?: Map<string, InFlightTurnStart[]>;
   readonly sessionRoots?: ReadonlyMap<string, string>;
   sessionCwdFor?: (sessionId: string) => string | undefined;
+  sessionWorkspaceRootsFor?: (sessionId: string) => readonly string[] | undefined;
   isSessionArchived?: (sessionId: string) => boolean;
   changeFamilyRootFor?: ChangeFamilyRootResolver;
 }
@@ -661,6 +664,103 @@ export function hasOtherClaimInBuffers(
   return false;
 }
 
+export type BufferClaimReason = 'pending' | 'scanning' | 'inFlight';
+
+function canonKeyOf(p: string): string {
+  try {
+    return pathKeyOf(canonicalWorkspaceRoot(p));
+  } catch {
+    return pathKeyOf(p);
+  }
+}
+
+/** 精确判定单条 buffer 是否认领目标绝对路径（防跨仓同名相对路径误报、兼容 Monorepo 父子目录、多根非 cwd 根与软链 realpath）。 */
+function bufferClaimsTarget(
+  id: string,
+  buf: { root?: string; files: ReadonlySet<string>; shellNamed?: ReadonlySet<string> },
+  _checkoutTop: string,
+  absPath: string,
+  _rel: string,
+  host: BufferClaimHost,
+): boolean {
+  const rootsToCheck: string[] = [];
+  if (buf.root) {
+    rootsToCheck.push(buf.root);
+  } else {
+    const primary = host.sessionRoots?.get(id) ?? host.sessionCwdFor?.(id);
+    if (primary) rootsToCheck.push(primary);
+    for (const r of host.sessionWorkspaceRootsFor?.(id) ?? []) {
+      if (r && !rootsToCheck.some((x) => canonKeyOf(x) === canonKeyOf(r))) rootsToCheck.push(r);
+    }
+  }
+  if (rootsToCheck.length === 0) return false;
+  const dirCache = createScopedDirRealpathCache();
+  let canonAbs = absPath;
+  try {
+    canonAbs = dirCache.canonicalizeAncestorDir(absPath);
+  } catch {
+    canonAbs = absPath;
+  }
+  for (const r of rootsToCheck) {
+    let canonR = r;
+    try {
+      canonR = canonicalWorkspaceRoot(r);
+    } catch {
+      canonR = r;
+    }
+    const targetRel = normRel(canonR, canonAbs);
+    if (!targetRel || isOutsideRootRel(targetRel)) continue;
+    if (bufferClaimsRel(buf, canonR, targetRel)) return true;
+  }
+  return false;
+}
+
+/** 收集其他活跃会话在在途/待扫/扫描中缓冲内认领目标路径的集合（按绝对路径重算各会话相对路径）。 */
+export function listOtherClaimantsInBuffers(
+  sessionId: string,
+  root: string,
+  rel: string,
+  pendingTurns: Map<string, PendingTurn>,
+  host: BufferClaimHost,
+  absPath?: string,
+): Map<string, BufferClaimReason> {
+  const out = new Map<string, BufferClaimReason>();
+  const targetAbs = absPath ?? pathOpsForPaths(root).join(root, ...rel.split('/'));
+  const isOtherActive = (id: string): boolean =>
+    isOtherChangeSession(sessionId, id, host.changeFamilyRootFor, host.isSessionArchived);
+  const note = (id: string, reason: BufferClaimReason): void => {
+    if (!out.has(id)) out.set(id, reason);
+  };
+  for (const [id, p] of pendingTurns) {
+    if (isOtherActive(id) && bufferClaimsTarget(id, p, root, targetAbs, rel, host)) {
+      note(id, 'pending');
+    }
+  }
+  if (host.closedPendings) {
+    for (const [id, list] of host.closedPendings) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((p) => bufferClaimsTarget(id, p, root, targetAbs, rel, host))) note(id, 'pending');
+    }
+  }
+  if (host.scanningPendings) {
+    for (const [id, list] of host.scanningPendings) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((p) => bufferClaimsTarget(id, p, root, targetAbs, rel, host))) note(id, 'scanning');
+    }
+  }
+  if (host.inFlightTurnStarts) {
+    for (const [id, inf] of host.inFlightTurnStarts) {
+      if (isOtherActive(id) && bufferClaimsTarget(id, inf, root, targetAbs, rel, host)) note(id, 'inFlight');
+    }
+  }
+  if (host.closedInFlightStarts) {
+    for (const [id, list] of host.closedInFlightStarts) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((inf) => bufferClaimsTarget(id, inf, root, targetAbs, rel, host))) note(id, 'inFlight');
+    }
+  }
+  return out;
+}
 /** 判定某路径在当前会话中是否属于「无回合记录且无结算归属摘要的历史 E3，但已被其他活跃会话以回合/在途/E1/E2/lastWriteHash/settledPaths/accepted 持有」的存量错挂条目。 */
 export function isForeignHistoricalE3Path(
   host: ForeignHistoricalHost,

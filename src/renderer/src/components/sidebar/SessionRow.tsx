@@ -274,6 +274,7 @@ export function SessionTreeRowShell({
       {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
       <div
         ref={cardRef}
+        data-testid="sidebar-session-card"
         draggable={draggable}
         onMouseDownCapture={onMouseDownCapture}
         onDragStart={onDragStart}

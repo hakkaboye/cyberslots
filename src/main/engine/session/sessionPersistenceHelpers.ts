@@ -59,6 +59,7 @@ import { workspacePathKey } from '../../workspace/workspacePaths';
 import { asSubagentInspectable } from '../EngineAdapter';
 import { removeUnsharedSidechatTranscript } from '../compactionHistory';
 import { repairUsageInputNormalization } from '../usageInputNormalization';
+import { collapseDuplicateSeedDowngradeNotices } from '../historySeed';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import type { MessageStore } from '../messageStore';
 import {
@@ -1086,10 +1087,11 @@ export function reconcilePersistedMessages(
     }
     out.push(m);
   }
-  const recovered = recoverInterruptedMessages(out);
+  const deduped = collapseDuplicateSeedDowngradeNotices(out);
+  const recovered = recoverInterruptedMessages(deduped);
   if (recovered !== out) changed = true;
   const healed = recovered.map((m, i) => {
-    if (m !== out[i]) return m;
+    if (m !== deduped[i]) return m;
     if (
       m.kind === 'turn_end' &&
       m.engine &&

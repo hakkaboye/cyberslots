@@ -28,6 +28,7 @@ import {
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import type { EngineId, SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import { reconcilePersistedMessages } from './session/sessionPersistenceHelpers';
 
 function writeMessages(id: string, messages: unknown[]): void {
   mkdirSync(join(state.dir, 'messages'), { recursive: true });
@@ -249,6 +250,41 @@ describe('文件链接历史遗留系统消息加载期剥离（reconcilePersist
 
     const out = sm.getMessages('s1');
     expect(out.map((m) => m.id)).toEqual(['a1']);
+  });
+
+  it('★ 连续堆叠的「未能恢复自己的会话记录」降级公告在加载期收敛为最新 1 条，跨 ⇄/真实回合与非系统消息不受影响且落盘幂等', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+
+    const zh = '⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续（1/1 轮历史已重播）';
+    const en = '⚠ Oh My Pi could not restore its own session; continuing in a fresh one (1/1 turns replayed)';
+    writeMessages('s1', [
+      { kind: 'user', id: 'u1', turnId: 1, text: '制作中文版', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '初版完成，若看到 ⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续 请忽略', createdAt: 2 },
+      { kind: 'system', id: 'd1', turnId: -1, text: zh, createdAt: 3 },
+      { kind: 'system', id: 'other_sys', turnId: -1, text: 'MCP 注入面降级', createdAt: 4 },
+      { kind: 'system', id: 'd2', turnId: -1, text: zh, createdAt: 5 },
+      { kind: 'system', id: 'legacy_xd', turnId: -1, text: 'xd://: mounted mcp__foo', createdAt: 6 },
+      { kind: 'system', id: 'd3', turnId: -1, text: zh, createdAt: 7 },
+      { kind: 'system', id: 'div_switch', turnId: -1, text: '⇄ Oh My Pi → Claude Code', createdAt: 8 },
+      { kind: 'system', id: 'd_post_switch', turnId: -1, text: zh, createdAt: 9 },
+      { kind: 'user', id: 'u2', turnId: 2, text: '继续', createdAt: 10 },
+      { kind: 'text', id: 'a2', turnId: 2, text: '好的', createdAt: 11 },
+      { kind: 'system', id: 'd4', turnId: -1, text: en, createdAt: 12 },
+      { kind: 'system', id: 'd5', turnId: -1, text: en, createdAt: 13 },
+    ]);
+
+    const expectedIds = ['u1', 'a1', 'other_sys', 'd3', 'div_switch', 'd_post_switch', 'u2', 'a2', 'd5'];
+    const out = sm.getMessages('s1');
+    expect(out.map((m) => m.id)).toEqual(expectedIds);
+    // 直接验证 reconcilePersistedMessages 二次执行返回同一引用（changed === false，真正幂等而非缓存命中）
+    expect(reconcilePersistedMessages(out)).toBe(out);
+
+    // 驱逐落盘后用新 SessionManager 冷读，确认已持久化自愈
+    await sessionManagerSeam(sm).messageStore.evict('s1');
+    const sm2 = makeSM();
+    injectSession(sm2, 's1');
+    expect(sm2.getMessages('s1').map((m) => m.id)).toEqual(expectedIds);
   });
 });
 

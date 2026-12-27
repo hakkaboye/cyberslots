@@ -36,6 +36,11 @@ import { emptyExcludesPathFor, ensureEmptyExcludesFileAsync, readFreeDiskBytesAs
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 import { cleanStaleTmpPacksInDir, destroyShadowRepoByName, quickPackBytes, runShadowGc } from './shadowGitGc';
 import {
+  readSnapshotPairReadOnly,
+  type ReadOnlySnapshotPairOpts,
+  type ReadOnlySnapshotPairResult,
+} from './shadowGitReadOnly';
+import {
   assessShadowRootByBfs,
   buildShadowGitEnv,
   DEFAULT_MAX_FILE_BYTES,
@@ -327,8 +332,8 @@ export class ShadowGit {
     return join(this.base, ShadowGit.repoNameFor(root));
   }
 
-  private lockRepo<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
-    return this.locks.run(repoKey.toLowerCase(), fn);
+  private lockRepo<T>(repoKey: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.locks.run(repoKey.toLowerCase(), fn, signal);
   }
 
   /** 判定指定仓库键（sha1(root) 目录名，大小写无关）此刻是否正持有串行锁。 */
@@ -1184,6 +1189,33 @@ export class ShadowGit {
   async show(root: string, hash: string, abs: string, ctx?: ShadowOpContext): Promise<string | null> {
     const res = await this.showChecked(root, hash, abs, ctx);
     return res.status === 'ok' ? res.content : null;
+  }
+
+  /** 零副作用只读读取 `(beforeHash, afterHash)` 双侧快照正文（绝不 init/assess/refuse/destroy 影子仓）。 */
+  readSnapshotPairReadOnly(
+    root: string,
+    beforeHash: string,
+    afterHash: string,
+    abs: string,
+    opts: ReadOnlySnapshotPairOpts,
+  ): Promise<ReadOnlySnapshotPairResult> {
+    return readSnapshotPairReadOnly(
+      {
+        gitdirFor: (r) => this.gitdirFor(r),
+        lockRepo: (repoKey, fn, signal) => this.lockRepo(repoKey, fn, signal),
+        normalizeRel: normalizeShadowRel,
+        isValidRel: isValidShadowRel,
+        isWinFlavor: isWinPathFlavor,
+        isBinarySkippedRel: isShadowBinarySkippedRel,
+        isTimeoutKill,
+        validTreeHashRe: VALID_TREE_HASH_RE,
+      },
+      root,
+      beforeHash,
+      afterHash,
+      abs,
+      opts,
+    );
   }
 
   /** 快照里某文件的**原始字节**（null = 快照中不存在/不可读）。

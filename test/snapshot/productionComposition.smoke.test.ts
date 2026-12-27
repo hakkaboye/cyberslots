@@ -149,7 +149,8 @@ function loadSteerEnvelopes(cwd: string): RecordedEnvelope[] {
     const envelope = asJsonObj(entry);
     const payload = asJsonObj(envelope?.payload);
     if (envelope?.channel !== 'http' || envelope.direction !== 'in') return [];
-    if (!String(payload?.url ?? '').endsWith('/prompts')) return [];
+    // 第二次 prompt 在 2.11 起走 PUT /prompts/:promptId，响应同样带 prompt_id。
+    if (!/\/prompts(?:\/|$)/.test(String(payload?.url ?? ''))) return [];
     const promptId = asJsonObj(asJsonObj(payload?.body)?.data)?.prompt_id;
     return typeof promptId === 'string' && promptId.length > 0 ? [promptId] : [];
   });
@@ -1656,6 +1657,9 @@ async function wireHttpEngineBoundary(
     const kapServer = await FakeKapServer.start({
       ...(typeof recordedSessionId === 'string' && recordedSessionId ? { sessionId: recordedSessionId } : {}),
       ...(typeof recordedPromptId === 'string' && recordedPromptId ? { promptId: recordedPromptId } : {}),
+      // 只有全合成的 steer-in-turn 没有录制交换，按 2.11 的 PUT 路由直接受理；
+      // steer-split 回放旧代录制：PUT 必须撞不支持，才能降级到录制里的第二次 POST。
+      syntheticSteerPut: mode === 'steer-in-turn',
       recordedHttp: [
         ...recordedHttpFrom(fixtureEnvelopes),
         ...(mode === 'steer-in-turn'
@@ -1752,8 +1756,12 @@ async function wireHttpEngineBoundary(
               break;
             }
           }
+          // 2.11 起在途输入走 PUT /prompts/{prompt_id}（旧代是第二次 POST /prompts +
+          // prompts:steer）。边界必须认录制里真实出现的那条交换，否则永远等不到。
           await kapServer.waitForRequest(
-            (request) => request.method === 'POST' && request.path.endsWith('/prompts:steer'),
+            (request) =>
+              (request.method === 'POST' && request.path.endsWith('/prompts:steer')) ||
+              (request.method === 'PUT' && /\/prompts\/[^/]+$/.test(request.path)),
             'kimi recorded production steer boundary',
           );
           for (; cursor < fixtureEnvelopes.length; cursor += 1) sendRecorded(fixtureEnvelopes[cursor]);
@@ -1800,11 +1808,18 @@ async function wireHttpEngineBoundary(
               input: { command: 'echo steer-boundary' },
               output: 'steer-boundary',
             });
-          await kapServer.waitForRequest(
-            (request) => request.method === 'POST' && request.path.endsWith('/prompts:steer'),
+          const steerReq = await kapServer.waitForRequest(
+            (request) =>
+              (request.method === 'POST' && request.path.endsWith('/prompts:steer')) ||
+              (request.method === 'PUT' && /\/prompts\/[^/]+$/.test(request.path)),
             'kimi production steer boundary',
           );
-          const steerPromptId = 'fake-kap-prompt-2';
+          // 2.11 起在途输入走 PUT /prompts/:promptId（prompt_id 由客户端生成，取自路径）；
+          // 旧代退化路径沿用 POST /prompts 第二次响应分配的 fake-kap-prompt-2。
+          const steerPromptId =
+            steerReq.method === 'PUT'
+              ? steerReq.path.slice(steerReq.path.lastIndexOf('/') + 1)
+              : 'fake-kap-prompt-2';
           const consumedTurnId = turnId;
           kapServer.sendItemEnded(consumedTurnId, {
             type: 'user_message',

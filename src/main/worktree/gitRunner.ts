@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -7,9 +7,10 @@ import {
   formatWorktreeResiduesBlock,
   type WorktreeCleanupResidue,
 } from '@shared/worktreeIsolate';
+import { KILL_TREE_GRACE_MS, killProcessTree } from '../platform/processTree';
 import { noteMainActivity } from '../system/mainActivity';
 import { createAsyncSemaphore } from '../util/concurrency';
-import { chunkPathspecs, parsePorcelainV1Z } from '../util/gitPathspec';
+import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
 import { listSharedDepLinks } from './sharedDeps';
 
 export { chunkPathspecs };
@@ -72,15 +73,33 @@ const GIT_ENV_BLOCK = [
   'GIT_QUARANTINE_PATH',
   'GIT_CEILING_DIRECTORIES',
   'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_LITERAL_PATHSPECS',
+  'GIT_GLOB_PATHSPECS',
+  'GIT_NOGLOB_PATHSPECS',
+  'GIT_ICASE_PATHSPECS',
+  'GIT_CONFIG_PARAMETERS',
 ];
 
-/** 净化后的 git 子进程环境：复制 process.env → 删块名单与 GIT_CONFIG_KEY_* /
- *  GIT_CONFIG_VALUE_* 计数对 → 注入 GIT_TERMINAL_PROMPT=0 → 叠 extra。 */
-export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+const GIT_ENV_BLOCK_UPPER = new Set(GIT_ENV_BLOCK.map((k) => k.toUpperCase()));
+
+/** 净化后的 git 子进程环境：复制 process.env → 大小写不敏感删块名单与 GIT_CONFIG_KEY_* /
+ *  GIT_CONFIG_VALUE_* 计数对 → 按需删 unsetEnv（如 LC_ALL）→ 注入 GIT_TERMINAL_PROMPT=0 → 叠 extra。 */
+export function gitEnv(
+  extra: Record<string, string> = {},
+  unsetEnv: readonly string[] = [],
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of GIT_ENV_BLOCK) delete env[k];
+  const unsetUpper = new Set(unsetEnv.map((k) => k.toUpperCase()));
   for (const k of Object.keys(env)) {
-    if (k.startsWith('GIT_CONFIG_KEY_') || k.startsWith('GIT_CONFIG_VALUE_')) delete env[k];
+    const u = k.toUpperCase();
+    if (
+      GIT_ENV_BLOCK_UPPER.has(u) ||
+      u.startsWith('GIT_CONFIG_KEY_') ||
+      u.startsWith('GIT_CONFIG_VALUE_') ||
+      unsetUpper.has(u)
+    ) {
+      delete env[k];
+    }
   }
   env.GIT_TERMINAL_PROMPT = '0';
   return { ...env, ...extra };
@@ -89,14 +108,14 @@ export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 function execGit(
   cwd: string,
   args: string[],
-  options: { timeout: number; maxBuffer?: number; extraEnv?: Record<string, string> },
+  options: { timeout: number; maxBuffer?: number; extraEnv?: Record<string, string>; unsetEnv?: readonly string[] },
 ): Promise<{ stdout: string; stderr: string }> {
   noteMainActivity('git');
   return execFileAsync('git', ['-C', cwd, ...args], {
     timeout: options.timeout,
     windowsHide: true,
     ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
-    env: gitEnv(options.extraEnv),
+    env: gitEnv(options.extraEnv, options.unsetEnv),
   });
 }
 
@@ -145,18 +164,245 @@ export const LIT: Record<string, string> = { GIT_LITERAL_PATHSPECS: '1' };
 /** 非零退码也返回（merge --write-tree 预演 / merge 冲突 = 正常分支而非异常）。
  *  extraEnv 用于按字面量传 pathspec（见 LIT）。env 恒传净化副本 —— 「无 extraEnv
  *  就不传 env」的分叉会让默认继承的父进程 GIT_* 残留旁路净化（契约 366）。 */
-export async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
+export async function gitRaw(
+  cwd: string,
+  args: string[],
+  timeoutMs = 15000,
+  extraEnv: Record<string, string> = {},
+  unsetEnv?: readonly string[],
+): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execGit(cwd, args, {
       timeout: timeoutMs,
       maxBuffer: 256 * 1024 * 1024,
       extraEnv,
+      unsetEnv,
     });
     return { code: 0, stdout, stderr };
   } catch (err) {
     const e = err as { code?: number; stdout?: string; stderr?: string };
     return { code: typeof e.code === 'number' ? e.code : -1, stdout: e.stdout ?? '', stderr: e.stderr ?? (err instanceof Error ? err.message : String(err)) };
   }
+}
+
+export interface GitRawWithInputResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export function gitRawWithInput(
+  cwd: string,
+  args: string[],
+  input: string,
+  timeoutMs = 60000,
+  extraEnv: Record<string, string> = {},
+  unsetEnv?: readonly string[],
+): Promise<GitRawWithInputResult> {
+  noteMainActivity('git');
+  return new Promise((resolve) => {
+    const child = execFile(
+      'git',
+      ['-C', cwd, ...args],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 256 * 1024 * 1024,
+        env: gitEnv(extraEnv, unsetEnv),
+      },
+      (err, stdout, stderr) => {
+        const e = err as { code?: unknown; message?: unknown } | null;
+        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+        const fallbackErr =
+          e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
+        resolve({
+          code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
+          stdout: outStr,
+          stderr: errStr || fallbackErr,
+        });
+      },
+    );
+    child.stdin?.on('error', () => undefined);
+    child.stdin?.end(input);
+  });
+}
+
+const PATHSPEC_OPT_ERR_RE = /unknown option|unrecogni[sz]ed option|(?:^|\n)usage:\s+git\b/i;
+const PATHSPEC_UNSET_ENV: readonly string[] = ['LC_ALL'];
+const PATHSPEC_ENV: Record<string, string> = { ...LIT, LC_MESSAGES: 'C', LANGUAGE: 'C' };
+
+export async function gitRawPathspec(
+  cwd: string,
+  prefixArgs: string[],
+  paths: readonly string[],
+  timeoutMs = 60000,
+  allowChunkFallback = true,
+  exec?: {
+    rawWithInput?: typeof gitRawWithInput;
+    raw?: typeof gitRaw;
+  },
+  extraEnv?: Record<string, string>,
+): Promise<GitRawWithInputResult> {
+  if (paths.length === 0) return { code: 0, stdout: '', stderr: '' };
+  const mergedEnv = extraEnv ? { ...PATHSPEC_ENV, ...extraEnv } : PATHSPEC_ENV;
+  const runWithInput = exec?.rawWithInput ?? gitRawWithInput;
+  const runRaw = exec?.raw ?? gitRaw;
+  const res = await runWithInput(
+    cwd,
+    [...prefixArgs, '--pathspec-from-file=-', '--pathspec-file-nul'],
+    `${paths.join('\0')}\0`,
+    timeoutMs,
+    mergedEnv,
+    PATHSPEC_UNSET_ENV,
+  );
+  if (res.code === 0 || !PATHSPEC_OPT_ERR_RE.test(res.stderr)) return res;
+  let chunks: string[][];
+  try {
+    chunks = chunkPathspecs(paths, { prefixArgs: [...prefixArgs, '--'] });
+  } catch (err) {
+    if (err instanceof PathspecTooLongError) {
+      return { code: -1, stdout: '', stderr: err.message };
+    }
+    throw err;
+  }
+  if (!allowChunkFallback) {
+    if (chunks.length > 1) {
+      return { code: -1, stdout: '', stderr: 'pathspec budget exceeded for legacy git command' };
+    }
+    return runRaw(cwd, [...prefixArgs, '--', ...(chunks[0] ?? [])], timeoutMs, mergedEnv, PATHSPEC_UNSET_ENV);
+  }
+  let last = res;
+  for (const chunk of chunks) {
+    last = await runRaw(cwd, [...prefixArgs, '--', ...chunk], timeoutMs, mergedEnv, PATHSPEC_UNSET_ENV);
+    if (last.code !== 0) return last;
+  }
+  return last;
+}
+
+const DEFAULT_SPAWN_OUTPUT_MAX_BYTES = 4 * 1024 * 1024;
+
+function appendTailBuffer(chunks: Buffer[], totalBytes: { value: number }, chunk: Buffer, maxBytes: number): void {
+  chunks.push(chunk);
+  totalBytes.value += chunk.length;
+  while (totalBytes.value > maxBytes && chunks.length > 0) {
+    const excess = totalBytes.value - maxBytes;
+    const head = chunks[0]!;
+    if (head.length <= excess) {
+      chunks.shift();
+      totalBytes.value -= head.length;
+    } else {
+      chunks[0] = head.subarray(excess);
+      totalBytes.value -= excess;
+    }
+  }
+}
+
+export interface GitSpawnRawOptions {
+  input?: string;
+  timeoutMs?: number;
+  extraEnv?: Record<string, string>;
+  unsetEnv?: readonly string[];
+  maxOutputBytes?: number;
+}
+
+export interface GitSpawnRawResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+/** 可杀进程树的 git spawn 执行器（commit hooks / push 专用）：
+ *  - POSIX 使用 detached:true 建独立进程组，Windows 禁用 detached（防黑框）并由 taskkill /T /F 树杀；
+ *  - 超时严禁先调 child.kill()（processTree.ts:182 遇到 target.killed 会跳过整组强杀）；
+ *  - 宽限期后再兜底销毁 stdio 管道并 settle，杜绝孙进程占句柄挂死 Promise；
+ *  - 输出采用有界尾环缓存，防失控 hook 打爆内存。 */
+export function gitSpawnRaw(
+  cwd: string,
+  args: string[],
+  opts: GitSpawnRawOptions = {},
+): Promise<GitSpawnRawResult> {
+  noteMainActivity('git');
+  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const maxBytes = opts.maxOutputBytes ?? DEFAULT_SPAWN_OUTPUT_MAX_BYTES;
+  const isPosixGroup = process.platform !== 'win32';
+  return new Promise((resolve) => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    const stdoutBytes = { value: 0 };
+    const stderrBytes = { value: 0 };
+    let timedOut = false;
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let destroyTimer: NodeJS.Timeout | undefined;
+
+    const finish = (code: number, fallbackErr?: string): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (destroyTimer) clearTimeout(destroyTimer);
+      const decodeUtf8Tail = (chunks: Buffer[]): string => {
+        if (chunks.length === 0) return '';
+        const buf = Buffer.concat(chunks);
+        let start = 0;
+        while (start < buf.length && (buf[start]! & 0xc0) === 0x80) start += 1;
+        return buf.subarray(start).toString('utf8');
+      };
+      const stdout = decodeUtf8Tail(stdoutChunks);
+      let stderr = decodeUtf8Tail(stderrChunks);
+      if (!stderr && !stdout && fallbackErr) stderr = fallbackErr;
+      resolve({ code, stdout, stderr, timedOut });
+    };
+
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn('git', ['-C', cwd, ...args], {
+        detached: isPosixGroup,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: gitEnv(opts.extraEnv, opts.unsetEnv),
+      });
+    } catch (err) {
+      finish(-1, err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      appendTailBuffer(stdoutChunks, stdoutBytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), maxBytes);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      appendTailBuffer(stderrChunks, stderrBytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), maxBytes);
+    });
+    child.stdin?.on('error', () => undefined);
+
+    if (opts.input !== undefined) {
+      child.stdin?.end(opts.input, 'utf8');
+    } else {
+      child.stdin?.end();
+    }
+
+    child.on('error', (err) => {
+      finish(-1, err.message);
+    });
+    child.on('close', (code) => {
+      finish(typeof code === 'number' ? code : -1);
+    });
+
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        // 严禁预调 child.kill()：killProcessTree 内部检查 target.killed 会跳过整组强杀！
+        killProcessTree(child, { group: isPosixGroup });
+        destroyTimer = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          child.stdin?.destroy();
+          finish(-1, `git timed out after ${timeoutMs}ms`);
+        }, KILL_TREE_GRACE_MS + 1000);
+      }, timeoutMs);
+    }
+  });
 }
 
 /** 只读且固定英文 locale 的原始 git 调用（非零退出不抛）：保证 NOT_GIT_REPO_RE / BAD_OBJECT_RE 在中文 OS 下稳定匹配。

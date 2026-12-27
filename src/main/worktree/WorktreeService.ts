@@ -63,7 +63,6 @@ import { L } from '../i18n';
 import { findNestedRepos } from '../fs/fsService';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
-import { createKeyedMutex } from '../util/concurrency';
 import { canonicalPathOf } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../workspace/workspacePaths';
 import {
@@ -92,6 +91,7 @@ import {
   type InspectWorktreeForIsolateResult,
 } from './worktreeIsolateProbe';
 import { readOwnership, writeOwnership, type WorktreeOwnerRecord } from './ownership';
+import { isPushActive, resolveRepoLockKey, withRepoWrite, withWorktreeWrite } from './repoWriteGate';
 import { isUnderSharedDepLinks, linkSharedDeps, listSharedDepLinks, sourceTopOf } from './sharedDeps';
 import {
   manageDeleteBranch as runManageDeleteBranch,
@@ -112,7 +112,6 @@ import {
   runPendingSummary,
   runQuickCommit,
   runStashResidues,
-  withWorktreeWrite,
 } from './worktreeMerge';
 
 export { gitEnv, WorktreeError };
@@ -234,8 +233,6 @@ export function sharesWorktree(a: SessionWorktree | undefined, b: SessionWorktre
 }
 
 class WorktreeService {
-  /** 同仓库创建/合流互斥锁（G5）：git worktree add / update-ref 并发会抢锁；排空即自动回收 Map 条目。 */
-  private readonly repoLocks = createKeyedMutex<string>();
   private readonly manageHost: WorktreeManageHost = {
     repoMutex: (key, fn) => this.repoMutex(key, fn),
     removeCheckout: (repoRoot, path) => this.removeCheckout(repoRoot, path),
@@ -246,16 +243,8 @@ class WorktreeService {
     return dirtyFilesForCheckout(checkoutPath);
   }
 
-  private mutexKey(key: string): string {
-    try {
-      return workspacePathKey(canonicalWorkspaceRoot(key));
-    } catch {
-      return workspacePathKey(key);
-    }
-  }
-
-  private repoMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    return this.repoLocks.run(this.mutexKey(key), () => withWorktreeWrite(fn));
+  private async repoMutex<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    return withRepoWrite(await resolveRepoLockKey(key, { strict: true }), fn);
   }
 
   /** worktree 开关可用性预查：逐目录 git 判定（v2 混合模式 = 至少一个 git 目录即可用，
@@ -701,7 +690,31 @@ class WorktreeService {
       const repoAlive = existsSync(e.repoRoot) && (await gitOk(e.repoRoot, ['rev-parse', '--git-dir']));
       const checkoutOurs = isSameWorkspacePath(dirname(e.path), join(managedRoot, createHash('sha1').update(e.repoRoot).digest('hex').slice(0, 8)));
       if (repoAlive) {
-        await this.repoMutex(e.repoRoot, async () => {
+        let lockKey: string;
+        try {
+          lockKey = await resolveRepoLockKey(e.repoRoot, { strict: true });
+        } catch (err) {
+          residues.push({
+            repoRoot: e.repoRoot,
+            path: e.path,
+            branch: e.branch,
+            stage: 'remove-checkout',
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        await withRepoWrite(lockKey, async () => {
+          if (isPushActive(lockKey, e.branch)) {
+            residues.push({
+              repoRoot: e.repoRoot,
+              path: e.path,
+              branch: e.branch,
+              stage: 'remove-checkout',
+              error: 'push in progress',
+            });
+            log.warn('worktree', 'cleanupWithReport skipped: push in progress', { branch: e.branch, path: e.path });
+            return;
+          }
           let ahead = 1;
           if (e.managed) {
             try {
@@ -790,45 +803,55 @@ class WorktreeService {
   ): Promise<WorktreeCleanupResidue[]> {
     const residues: WorktreeCleanupResidue[] = [];
     for (const b of built) {
-      await this.repoMutex(b.repoRoot, async () => {
-        try {
-          await this.removeCheckoutVerified(b.repoRoot, b.path);
-        } catch (err) {
-          residues.push({
-            repoRoot: b.repoRoot,
-            path: b.path,
-            branch: b.branch,
-            stage: 'remove-checkout',
-            error: err instanceof Error ? err.message : String(err),
-          });
-          return;
-        }
-        if (await gitOk(b.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${b.branch}`])) {
+      try {
+        await this.repoMutex(b.repoRoot, async () => {
           try {
-            await git(b.repoRoot, ['branch', '-D', b.branch]);
-            await git(b.repoRoot, ['config', '--unset', `branch.${b.branch}.base`]).catch(() => undefined);
-            if (await gitOk(b.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${b.branch}`])) {
-              residues.push({
-                repoRoot: b.repoRoot,
-                path: b.path,
-                branch: b.branch,
-                stage: 'delete-branch',
-                error: 'branch still exists after delete',
-              });
-            }
+            await this.removeCheckoutVerified(b.repoRoot, b.path);
           } catch (err) {
             residues.push({
               repoRoot: b.repoRoot,
               path: b.path,
               branch: b.branch,
-              stage: 'delete-branch',
+              stage: 'remove-checkout',
               error: err instanceof Error ? err.message : String(err),
             });
+            return;
           }
-        } else {
-          await git(b.repoRoot, ['config', '--unset', `branch.${b.branch}.base`]).catch(() => undefined);
-        }
-      });
+          if (await gitOk(b.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${b.branch}`])) {
+            try {
+              await git(b.repoRoot, ['branch', '-D', b.branch]);
+              await git(b.repoRoot, ['config', '--unset', `branch.${b.branch}.base`]).catch(() => undefined);
+              if (await gitOk(b.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${b.branch}`])) {
+                residues.push({
+                  repoRoot: b.repoRoot,
+                  path: b.path,
+                  branch: b.branch,
+                  stage: 'delete-branch',
+                  error: 'branch still exists after delete',
+                });
+              }
+            } catch (err) {
+              residues.push({
+                repoRoot: b.repoRoot,
+                path: b.path,
+                branch: b.branch,
+                stage: 'delete-branch',
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          } else {
+            await git(b.repoRoot, ['config', '--unset', `branch.${b.branch}.base`]).catch(() => undefined);
+          }
+        });
+      } catch (err) {
+        residues.push({
+          repoRoot: b.repoRoot,
+          path: b.path,
+          branch: b.branch,
+          stage: 'remove-checkout',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
     return residues;
   }
@@ -1105,6 +1128,9 @@ class WorktreeService {
     await withWorktreeWrite(async () => {
     try {
       for (const pe of uniqueByPath(parent.entries)) {
+        if (!existsSync(pe.repoRoot) || !(await gitOk(pe.repoRoot, ['rev-parse', '--git-dir']))) {
+          throw new WorktreeError('SOURCE_MISSING', `${pe.repoRoot} (${pe.branch})`);
+        }
         await this.repoMutex(pe.repoRoot, async () => {
           let parentTip = await git(pe.repoRoot, ['rev-parse', '--verify', `refs/heads/${pe.branch}`]).catch(() => '');
           let degraded = false;

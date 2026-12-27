@@ -185,12 +185,8 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         '"Use your bash tool to run `sleep 5; echo WIRE_BG_DONE` and then reply with exact text WIRE_BG_DONE." ' +
         'Do not call `wait` and do not wait for the subagent to finish. ' +
         'Reply immediately with WIRE_BG_OK and finish. Do not call any other tools.',
-      dsh:
-        'Use your `workflow` tool with `run_in_background: true` to start one background workflow ' +
-        '(use `meta: { name: "wire-bg-probe", description: "Background workflow probe" }` and ' +
-        '`script: "return await agent(\\"Reply with exact text WIRE_BG_DONE and nothing else.\\");"`). ' +
-        'Do not wait for it to finish and do not call bash or any other tool. ' +
-        'Then reply with exactly WIRE_BG_OK and finish.',
+      // dsh 不再单列提示词：0.4.0 起上游移除 workflow 工具（deepseek-harness #10511），
+      // 后台场景改走各引擎通用的 Bash `run_in_background: true` 通道（job/registered + job/settled）。
     }),
   }),
   compact: Object.freeze({

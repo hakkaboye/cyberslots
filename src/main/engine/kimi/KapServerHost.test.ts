@@ -2,12 +2,16 @@
  * KapServerHost 单元测试（2026-09-16）。
  *
  * 桩掉外部世界（child_process / CLI 解析 / fetch），被测的是**真身** host。
- * 锁三件事：
+ * 锁四件事：
  *   1) 有统一子代理模型时在 server 起好后 PATCH 下发；
  *   2) 改回「跟随主模型」时不再 PATCH 旧值（KAP 的 config 是 merge 语义，早期
  *      版本写进 config.toml 的 [secondary_model] 清不掉，只能靠回读对账如实上报）；
  *   3) spawn env **不再写** `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL` —— 该实验开关
- *      已随 kimi-code 0.42.0 删除，写它是空操作（契约 334）。
+ *      已随 kimi-code 0.42.0 删除，写它是空操作（契约 334）；
+ *   4) wire 形态按 server 版本选路：≥2.11 走候选池（单候选 + null 删除其余候选），
+ *      <2.11 走 default_model/force；**读配置失败一律不下发**（盲写会造出多候选池
+ *      或非法 force+models，两者都会让子代理派发直接失败）；**版本读不到（重试一次
+ *      仍失败）同样不下发** —— 两代形态不兼容，猜错代是静默空操作或往候选池塞别名。
  */
 
 import { EventEmitter } from 'node:events';
@@ -123,6 +127,23 @@ const homeDirs: string[] = [];
 const origHome = process.env.KIMI_CODE_HOME;
 let fetchMock: ReturnType<typeof vi.fn>;
 
+/** 旧代（<2.11）server 的身份面回包：wire 形态按 server 版本选路，读不到版本时 host
+ *  一律不下发（见 patchSecondaryModel），故旧形态用例必须显式给出旧版本。 */
+const legacyMeta = (): { ok: boolean; status: number; json: () => Promise<unknown> } => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ code: 0, data: { server_version: '2.10.0' } }),
+});
+
+/** 只接管 `/api/v1/meta`（回旧代版本），其余沿用干净默认回包。 */
+const routeLegacyMeta = (): void => {
+  fetchMock.mockImplementation(async (url: string) =>
+    String(url).endsWith('/api/v1/meta')
+      ? legacyMeta()
+      : { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) },
+  );
+};
+
 beforeEach(() => {
   const home = mkdtempSync(join(tmpdir(), 'kap-home-'));
   homeDirs.push(home);
@@ -147,6 +168,7 @@ afterEach(() => {
 describe('KapServerHost 统一子代理模型语义', () => {
   it('有配置：起好 server 后 PATCH 下发；spawn env 不写已删除的实验开关', async () => {
     state.spawn.mockImplementation(() => fakeChild(58627, 'tok-a'));
+    routeLegacyMeta();
     const host = new KapServerHost();
     host.setSecondaryModelProvider(() => ({ key: 'k1', payload: { default_model: 'kimi-k2', force: false } }));
 
@@ -165,6 +187,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
 
   it('force 必须显式下发 true（引擎侧否则读不到强制覆盖）', async () => {
     state.spawn.mockImplementation(() => fakeChild(58631, 'tok-f'));
+    routeLegacyMeta();
     const host = new KapServerHost();
     host.setSecondaryModelProvider(() => ({ key: 'kf', payload: { default_model: 'kimi-k2', force: true } }));
 
@@ -179,6 +202,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
     // 引擎 POST /config 是 deepMerge：缺 force 键 = 不动旧值。若只在 true 时才带 force，
     // 用户关掉开关后引擎侧仍残留 force:true，子代理继续被强制钉住（2026-10-04 实测）。
     state.spawn.mockImplementation(() => fakeChild(58632, 'tok-g'));
+    routeLegacyMeta();
     const host = new KapServerHost();
     host.setSecondaryModelProvider(() => ({ key: 'kg', payload: { default_model: 'kimi-k2', force: false } }));
 
@@ -194,6 +218,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
     // 互斥 —— 只能顺从现状：force 降级 + 补池键，否则子代理派发直接抛 CONFIG_INVALID。
     state.spawn.mockImplementation(() => fakeChild(58633, 'tok-h'));
     fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (String(url).endsWith('/api/v1/meta')) return legacyMeta();
       if (String(url).endsWith('/api/v1/config') && init?.method !== 'POST') {
         return { ok: true, status: 200, json: async () => ({ code: 0, data: { secondary_model: { defaultModel: 'm3', models: { m3: '' } } } }) };
       }
@@ -218,6 +243,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
     const posts: Array<Record<string, unknown>> = [];
     let reads = 0;
     fetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      if (String(url).endsWith('/api/v1/meta')) return legacyMeta();
       if (!String(url).endsWith('/api/v1/config')) return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
       if (init?.method === 'POST') {
         const sent = (JSON.parse(String(init.body)) as { secondary_model: Record<string, unknown> }).secondary_model;
@@ -243,6 +269,7 @@ describe('KapServerHost 统一子代理模型语义', () => {
 
   it('改回跟随主模型：换代后不再 PATCH 旧值，且 spawn env 保持不写实验开关', async () => {
     state.spawn.mockImplementation(() => fakeChild(58628, 'tok-b'));
+    routeLegacyMeta();
     const host = new KapServerHost();
     let cfg: { key: string; payload: Record<string, unknown> } | undefined = {
       key: 'k1',
@@ -351,6 +378,214 @@ describe('KapServerHost 统一子代理模型语义', () => {
     expect(info.origin).toBe('http://127.0.0.1:58630');
     expect(seen).toEqual([true]);
     expect(state.spawn).not.toHaveBeenCalled(); // 复用了外来实例，不再 spawn
+  });
+});
+
+/** kimi ≥ 2.11 的 `[secondary_model]` 是**候选池**语义（models/providers/follow_main/rule），
+ *  `default_model` / `force` 已被 zod 剥离 —— 写旧形态在新 server 上是静默空操作。
+ *  「统一子代理模型 = X」在新代只能表达成**单候选池**：候选多于一个时主模型必须显式传
+ *  `model`，漏传即 VALIDATION_FAILED。 */
+describe('KapServerHost 统一子代理模型 · kimi ≥ 2.11 候选池形态', () => {
+  const configPosts = (): unknown[] =>
+    fetchMock.mock.calls.filter(
+      (c) => String(c[0]).endsWith('/api/v1/config') && (c[1] as { method?: string })?.method === 'POST',
+    );
+  const metaVersion = (version: string): unknown => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ code: 0, data: { server_version: version } }),
+  });
+
+  it('≥2.11：钉成唯一候选（其余候选/providers/follow_main 置 null 删除），不写已下线的旧键', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58640, 'tok-pool'));
+    const posts: Array<Record<string, unknown>> = [];
+    let reads = 0;
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/meta')) return metaVersion('2.11.0');
+      if (u.endsWith('/api/v1/config')) {
+        if (init?.method === 'POST') {
+          posts.push((JSON.parse(String(init.body)) as { secondary_model: Record<string, unknown> }).secondary_model);
+          return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+        }
+        reads += 1;
+        // 读 #1（start 预读）与 #2（PATCH 前读）都是多候选池；写后回读已收敛成单候选。
+        const sec =
+          reads <= 2
+            ? {
+                models: { 'kimi-k2': { description: 'fast', effort: 'low' }, m3: '' },
+                providers: ['managed:kimi-code'],
+                followMain: true,
+                rule: 'prefer cheap',
+              }
+            : { models: { 'kimi-k2': { description: 'fast', effort: 'low' } }, rule: 'prefer cheap' };
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { secondary_model: sec } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'kp', payload: { default_model: 'kimi-k2', force: true } }));
+
+    await host.ensure();
+
+    // 目标别名保留自己的 description/effort；其余候选、providers、follow_main 用 null 删除；
+    // rule 与单候选无关，不动（引擎侧「选一个模型」的语义：保留所选条目与 rule）。
+    expect(posts).toEqual([
+      {
+        models: { 'kimi-k2': { description: 'fast', effort: 'low' }, m3: null },
+        follow_main: null,
+        providers: null,
+      },
+    ]);
+    // 旧键在新代被 zod 静默剥离：写了也是空操作，必须不发。
+    expect(posts[0]).not.toHaveProperty('default_model');
+    expect(posts[0]).not.toHaveProperty('force');
+    expect(host.liveSecondaryModel).toBe('kimi-k2');
+  });
+
+  it('≥2.11：读配置失败（业务码非 0）→ 不盲写（盲写可能把既有候选池留成多候选）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58641, 'tok-pool-readfail'));
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/meta')) return metaVersion('2.11.0');
+      if (u.endsWith('/api/v1/config') && init?.method !== 'POST') {
+        // 200 但业务码非 0：这是读失败，不是「干净态」。
+        return { ok: true, status: 200, json: async () => ({ code: 7, data: {} }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'kq', payload: { default_model: 'kimi-k2', force: false } }));
+
+    await host.ensure();
+
+    expect(configPosts()).toHaveLength(0);
+    expect(logState.warn).toHaveBeenCalledWith(
+      'host.kap',
+      'secondary model pool PATCH skipped — config read failed',
+      { model: 'kimi-k2' },
+    );
+  });
+
+  it('≥2.11：已是唯一候选且无 providers/follow_main → 不重复写（幂等）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58642, 'tok-pool-idem'));
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/meta')) return metaVersion('2.11.0');
+      if (u.endsWith('/api/v1/config') && init?.method !== 'POST') {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { secondary_model: { models: { 'kimi-k2': '' } } } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'kr', payload: { default_model: 'kimi-k2', force: false } }));
+
+    await host.ensure();
+
+    expect(configPosts()).toHaveLength(0);
+    expect(host.liveSecondaryModel).toBe('kimi-k2');
+  });
+
+  it('≥2.11：多候选池回读 → 不谎报统一模型（model 留空、残留如实为真）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58644, 'tok-multi'));
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (String(url).endsWith('/api/v1/config') && init?.method !== 'POST') {
+        return { ok: true, status: 200, json: async () => ({ code: 0, data: { secondary_model: { models: { a: '', b: '' } } } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => undefined); // 本应用：跟随引擎默认
+
+    await host.ensure();
+
+    // 多候选时主模型必须自己传 model，不存在「默认项」—— 报出某个别名就是谎报。
+    expect(host.liveSecondaryModel).toBeUndefined();
+    expect(host.hasResidualSecondary).toBe(true);
+  });
+
+  it('版本读不到（重试一次仍失败）→ 不下发：猜错代是静默空操作或往候选池塞别名', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58643, 'tok-nover'));
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith('/api/v1/meta')) return { ok: false, status: 500, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'ks', payload: { default_model: 'kimi-k2', force: false } }));
+
+    await host.ensure();
+
+    expect(configPosts()).toHaveLength(0);
+    // 失败后直读一次重试（共 2 次探测），仍读不到就放弃本次下发。
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/meta'))).toHaveLength(2);
+    expect(logState.warn).toHaveBeenCalledWith('host.kap', 'secondary model PATCH skipped — server version unknown', {
+      model: 'kimi-k2',
+    });
+  });
+
+  it('meta 首次失败、重试成功 → 仍按版本选路（偶发失败不该放弃本次下发）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58660, 'tok-meta-retry'));
+    const posts: Array<Record<string, unknown>> = [];
+    let metaProbes = 0;
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
+      const u = String(url);
+      if (u.endsWith('/api/v1/meta')) {
+        metaProbes += 1;
+        return metaProbes === 1 ? { ok: false, status: 503, json: async () => ({}) } : metaVersion('2.11.0');
+      }
+      if (u.endsWith('/api/v1/config') && init?.method === 'POST') {
+        posts.push((JSON.parse(String(init.body)) as { secondary_model: Record<string, unknown> }).secondary_model);
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'ku', payload: { default_model: 'kimi-k2', force: false } }));
+
+    await host.ensure();
+
+    expect(metaProbes).toBe(2);
+    // 干净态 + ≥2.11：只写单候选池，绝不发已下线的旧键。
+    expect(posts).toEqual([{ models: { 'kimi-k2': '' } }]);
+  });
+
+  it('旧代：读配置失败 → 不盲写 {default_model, force}（有池时会组成非法 force+models）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58646, 'tok-legacy-readfail'));
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (String(url).endsWith('/api/v1/meta')) return legacyMeta();
+      if (String(url).endsWith('/api/v1/config') && init?.method !== 'POST') {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => ({ key: 'kt', payload: { default_model: 'kimi-k2', force: true } }));
+
+    await host.ensure();
+
+    expect(configPosts()).toHaveLength(0);
+    expect(logState.warn).toHaveBeenCalledWith('host.kap', 'secondary model PATCH skipped — config read failed', {
+      model: 'kimi-k2',
+    });
+  });
+
+  it('旧代回读：default_model 优先于单条目池键（池存在时引擎要求它是池键）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58645, 'tok-legacy-prec'));
+    fetchMock.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (String(url).endsWith('/api/v1/config') && init?.method !== 'POST') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ code: 0, data: { secondary_model: { defaultModel: 'kimi-k2', models: { m3: '' } } } }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+    const host = new KapServerHost();
+    host.setSecondaryModelProvider(() => undefined);
+
+    await host.ensure();
+
+    expect(host.liveSecondaryModel).toBe('kimi-k2');
   });
 });
 

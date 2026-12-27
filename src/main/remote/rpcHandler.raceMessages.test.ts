@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('electron', () => ({ app: { getPath: () => '/tmp/cyberslots-race-messages', on: () => undefined, whenReady: () => Promise.resolve() }, BrowserWindow: class {}, powerMonitor: { on: () => undefined }, safeStorage: { isEncryptionAvailable: () => false } }));
 vi.mock('../log/logger', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 import { RpcHandler } from './rpcHandler';
+import { raceSubscribeLane } from './rpcRaceHandlers';
 
 const messages = [
   { kind: 'user', id: 'host-u', turnId: -1, text: 'host request', createdAt: 1 },
@@ -12,28 +13,49 @@ const messages = [
 ];
 const receipt = { channel: 'native' as const, turns: 1, seedCount: 2, chars: 100 };
 function handler() {
-  const group = { id: 'r1', sessions: { racerA: 'role-a' }, stage: 'planning', roles: {}, artifacts: {}, annotations: [], finalPlanVersion: 1, repairRound: 0, maxRepairRounds: 3, createdAt: 1, updatedAt: 1 };
+  const group = { id: 'r1', cwd: '/group/repo', sessions: { racerA: 'role-a' }, stage: 'planning', roles: {}, artifacts: {}, annotations: [], finalPlanVersion: 1, repairRound: 0, maxRepairRounds: 3, createdAt: 1, updatedAt: 1 };
   const deps = {
-    sessions: { list: () => [{ id: 'role-a', raceId: 'r1', forkSeedCount: 2, raceHandoverReceipt: receipt }], metaOf: () => ({ id: 'role-a', raceId: 'r1', forkSeedCount: 2, raceHandoverReceipt: receipt }), getMessages: () => messages, workflowAgentTranscript: async () => ({ ok: true }) },
+    sessions: { list: () => [{ id: 'role-a', raceId: 'r1', cwd: '/role/worktree', forkSeedCount: 2, raceHandoverReceipt: receipt }], metaOf: () => ({ id: 'role-a', raceId: 'r1', cwd: '/role/worktree', forkSeedCount: 2, raceHandoverReceipt: receipt }), getMessages: () => messages, workflowAgentTranscript: async () => ({ ok: true }) },
     settings: { get: () => ({ language: 'zh' }) },
     race: { get: () => group },
   } as unknown as ConstructorParameters<typeof RpcHandler>[0];
-  return new RpcHandler(deps) as unknown as {
+  const h = new RpcHandler(deps) as unknown as {
     raceMessages(p: Record<string, unknown>): Promise<{
       total: number;
+      sessionId?: string;
+      cwd?: string;
       items: Array<{ id: string }>;
       refreshed?: Array<{ id: string }>;
     }>;
     raceMessageBody(p: Record<string, unknown>): unknown;
     raceWorkflowTranscript(p: Record<string, unknown>): Promise<unknown>;
+    raceHost(): Parameters<typeof raceSubscribeLane>[0];
   };
+  return Object.assign(h, {
+    subscribeLane: (p: Record<string, unknown>) => raceSubscribeLane(h.raceHost(), p),
+  });
 }
 
 describe('race.messages · 继承边界', () => {
   it('tail 只返回真实任务消息（客户端无需二次切片）', async () => {
     const out = await handler().raceMessages({ raceId: 'r1', role: 'racerA', tail: true, limit: 120 });
     expect(out.total).toBe(3);
+    expect(out.sessionId).toBe('role-a');
+    expect(out.cwd).toBe('/role/worktree');
     expect(out.items.map((m) => m.id)).toEqual(['task', 'answer', 'tool']);
+  });
+
+  it('race.subscribeLane 与分页 race.messages 同样透传角色 cwd', async () => {
+    const h = handler();
+    expect(await h.raceMessages({ raceId: 'r1', role: 'racerA', offset: 0, limit: 1 })).toMatchObject({
+      sessionId: 'role-a',
+      cwd: '/role/worktree',
+    });
+    expect(h.subscribeLane({ raceId: 'r1', role: 'racerA' })).toMatchObject({
+      ok: true,
+      sessionId: 'role-a',
+      cwd: '/role/worktree',
+    });
   });
 
   it('offset 在继承切片之后分页，隐藏正文不可按 id 绕过取回', async () => {

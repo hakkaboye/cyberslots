@@ -101,7 +101,7 @@ export function formatAntigravityPreStartMigrationNotice(
       );
 }
 type AntigravityCommitRecovery = Partial<
-  Pick<SessionAccountRecovery, 'hasRestrictedSlot' | 'isSlotUsable' | 'isSlotModelUnavailable'>
+  Pick<SessionAccountRecovery, 'hasRestrictedSlot' | 'isSlotUsable' | 'isSlotModelUnavailable' | 'isAutoSwitchExcluded'>
 >;
 
 export function isAntigravitySlotValidForCommit(
@@ -112,6 +112,7 @@ export function isAntigravitySlotValidForCommit(
   if (!recovery) return true;
   if (recovery.hasRestrictedSlot?.()) return false;
   if (recovery.isSlotUsable && !recovery.isSlotUsable(slot)) return false;
+  if (recovery.isAutoSwitchExcluded?.(slot)) return false;
   if (modelId && recovery.isSlotModelUnavailable?.(slot, modelId)) return false;
   return true;
 }
@@ -123,6 +124,18 @@ export function assertAntigravitySlotValidForHandover(
 ): boolean {
   if (isAntigravitySlotValidForCommit(recovery, slot)) return true;
   if (allowSkip) return false;
+  if (
+    recovery?.isAutoSwitchExcluded?.(slot) &&
+    !recovery.hasRestrictedSlot?.() &&
+    (!recovery.isSlotUsable || recovery.isSlotUsable(slot))
+  ) {
+    throw new Error(
+      L(
+        `Antigravity 账号槽 ${slot} 在交接期间已设为自动切号略过（仅手动）`,
+        `Antigravity account slot ${slot} was marked manual-only during handover`,
+      ),
+    );
+  }
   throw new Error(
     L(
       `Antigravity 账号槽 ${slot} 在交接期间已不可用或触发 403 熔断`,

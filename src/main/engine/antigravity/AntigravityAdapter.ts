@@ -121,6 +121,7 @@ import {
 } from './antigravityTurnEnd';
 import {
   buildWindowStepRouteCallbacks,
+  canPeekActiveTurnSubagentNotifications,
   countNonWhitespace,
 } from './antigravityTurnWindowBoundary';
 import {
@@ -474,6 +475,7 @@ export class AntigravityAdapter
         this.upsertTool(update, isUpdate, extraContent, forcedStatus),
       getCommandArg: (callId) =>
         str(this.core.toolArgs.get(callId)?.CommandLine) ?? str(this.core.toolArgs.get(callId)?.command),
+      getCwd: () => this.opts.cwd,
       listOpenExecuteTools: () => {
         const openTools: OpenExecuteToolSummary<ToolCallStatus>[] = [];
         for (const id of this.turnToolCallIds) {
@@ -575,6 +577,20 @@ export class AntigravityAdapter
       canWatch: () => this.canWatchIdleTranscript(),
       isDisposed: () => this.disposed,
       isTurnActive: () => this.turnActive,
+      canPeekNotifications: () =>
+        canPeekActiveTurnSubagentNotifications({
+          disposed: this.disposed,
+          started: this.started,
+          respawning: this.respawning,
+          adoptionBlocked: this.suppression.adoptionBlocked(),
+          projectingTurn: this.transcriptWatcher.isProjectingTurn,
+          selfResumed: this.selfResumed,
+          hasTurnResponse: Boolean(this.turnResponse),
+        }),
+      onActiveTurnSubagentMessage: (msg) =>
+        this.settleSubagentCompletion(msg, false, { expectContinuation: false }),
+      onActiveTurnSubagentFailure: (failure, precomputed) =>
+        this.settleSubagentFailure(failure, precomputed),
       sessionId: () => this.sessionId,
       cwd: () => this.opts.cwd,
       acpArgs: () => this.acpArgsForSubagent(),
@@ -2174,7 +2190,7 @@ export class AntigravityAdapter
       this.kernel.applyIntent({ kind: 'plan.document', turnId, text: planText });
     }
     const status = decoded.toolFrame.status;
-    const effectiveTitle = decoded.toolFrame.title ?? id;
+    const effectiveTitle = decoded.effectiveTitle ?? id;
     const effectiveKind = decoded.toolFrame.toolKind;
     this.turnWatchdog.feed();
     if (!isTerminal(status)) {

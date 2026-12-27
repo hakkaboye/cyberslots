@@ -16,10 +16,31 @@
   </p>
 
   </div>
-  <video src="https://github.com/user-attachments/assets/284051e9-80cd-47ea-81bb-8c53b9e28dea" controls></video>
+  <video src="https://github.com/user-attachments/assets/7b336168-f53a-43ef-ae71-034a83e7e4e8" controls></video>
   <div align="center">
     <img src="docs/images/desktop-en-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
 </div>
+
+---
+
+## Why CyberSlots
+
+A single AI Agent has blind spots, hits rate limits, and gets trapped defending its first draft — leaving you to catch bugs and babysit rework.
+
+**CyberSlots orchestrates the 8 local AI Agents you already use into one engineering team.** Make rivals challenge each other's plans through blind cross-rebuttal, delegate specialized subtasks in parallel via MCP, switch Agents mid-chat with full context, and enforce one iron rule: **the Agent that writes code never audits its own work** — all controllable from desktop or your phone.
+
+<p align="center">
+  <img src="docs/images/explainer-01-why-en.png" alt="Why Multi-Agent: Single-Agent Rework Loop vs 8-Agent Orchestration" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-02-race-en.png" alt="Adversarial Racing: 3-Way Blind Drafts, Cross-Rebuttal, Judge Synthesis, Worktree Build &amp; Blind Audit" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-03-collab-en.png" alt="Cross-Agent Delegation via MCP and Lossless Mid-Chat Switching" width="100%" />
+</p>
+<p align="center">
+  <img src="docs/images/explainer-04-loop-en.png" alt="One-Man-Army Dev Loop: Console, Dev Browser with Shadow Git, and Full Mobile PWA" width="100%" />
+</p>
 
 ---
 

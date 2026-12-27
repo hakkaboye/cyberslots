@@ -4451,6 +4451,56 @@ describe('toolLabel 裸工具名去重与 JSON 参数目标抢救', () => {
     ).toEqual({ verb: 'Ran', object: 'npm run typecheck' });
   });
 
+  it('传入 cwd 时从 title 与 command 兜底剥除等价的 cd <cwd> 前缀（cd 到其他目录保持原样）', () => {
+    const cwd = '/workspace/cyberslots';
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          command: 'cd /workspace/cyberslots && echo DIST_OK',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'echo DIST_OK' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'cd /workspace/cyberslots && npm test',
+          toolKind: 'execute',
+          toolName: 'bash',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'npm test' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          content: { text: JSON.stringify({ command: 'cd /workspace/cyberslots && ls -la' }) },
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'ls -la' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          command: 'cd /tmp && echo OTHER_OK',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'cd /tmp && echo OTHER_OK' });
+  });
+
   it('回归（Antigravity 首帧缺 toolName）：title 抄进 toolName 时文件名里的 eval 不再误判成 Evaluated', () => {
     expect(
       toolLabel(

@@ -23,6 +23,8 @@
  *     `applied` 回执才把当次切换提升为 `hot`。
  *   · `opencode` —— 已建会话时立即 `POST /api/session/:id/model`，成功后才翻本地态。
  *   · `dsh`    —— 已建会话且 slug 为 `provider/model` 时立即 `session/selectModel`，失败上抛。
+ *   · `antigravity` —— `next-turn`：`session/set_model` 在回合中调用不中断执行，但 `agy acp 1.6.4`
+ *     实测同回合后续步骤仍使用旧模型（`transcript_full.jsonl` 证），下一条 `session/prompt` 才生效。
  *
  * ## 未知引擎
  *

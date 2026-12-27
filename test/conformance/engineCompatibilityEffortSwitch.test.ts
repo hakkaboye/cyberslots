@@ -422,7 +422,11 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
   codex: async () => {
     const dir = makeTempDir('effort-codex-');
     const agent = writeCodexFakeAgent(dir, { autoCompleteTurns: false });
-    cleanups.push(async () => agent.kill());
+    cleanups.push(async () => {
+      agent.kill();
+      // SIGKILL 后必须等子进程真正退出，否则 Windows 仍持有 cwd/日志句柄，afterEach 的 rmSync 会 EPERM。
+      await agent.waitForExit().catch(() => undefined);
+    });
     await verifyEngineEffortLifecycleWithSessionManager({
       engine: 'codex',
       sessionId: 'codex-effort-conf',

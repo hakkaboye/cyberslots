@@ -464,3 +464,37 @@ export async function hydrateDarwinLoginShellEnv(
     return { applied: false, path, extractedKeys: [] };
   }
 }
+
+/** Linux GUI 启动器静态工具链 PATH 兜底（补齐 nvm/fnm/volta/mise/bun；不动 darwin 既有门控与测试）。 */
+export function applyLinuxStaticPathFallback(
+  overrides: Partial<DarwinPathPorts> = {},
+): string {
+  const ports = { ...defaultPorts(), ...overrides };
+  if (ports.platform !== 'linux') return ports.env.PATH ?? '';
+  const home = ports.homeDir;
+  const managedBins = home ? darwinManagedNodeBinDirs(home, ports.env, ports.readDir) : [];
+  const candidates = [
+    ...(ports.env.VOLTA_HOME ? [`${ports.env.VOLTA_HOME}/bin`] : []),
+    ...(ports.env.PNPM_HOME ? [ports.env.PNPM_HOME] : []),
+    ...(ports.env.BUN_INSTALL ? [`${ports.env.BUN_INSTALL}/bin`] : []),
+    ...(ports.env.CARGO_HOME ? [`${ports.env.CARGO_HOME}/bin`] : []),
+    ...(ports.env.FNM_DIR ? [`${ports.env.FNM_DIR}/aliases/default/bin`, ports.env.FNM_DIR] : []),
+    ...managedBins,
+    ...(home
+      ? [
+          `${home}/.volta/bin`,
+          `${home}/.local/share/mise/shims`,
+          `${home}/.local/share/fnm`,
+          `${home}/.npm-global/bin`,
+          `${home}/.bun/bin`,
+          `${home}/.local/bin`,
+          `${home}/.cargo/bin`,
+        ]
+      : []),
+    '/usr/local/bin',
+  ];
+  const existing = candidates.filter((d) => ports.dirExists(d));
+  const merged = mergeDarwinPath(ports.env.PATH, existing);
+  if (merged) ports.env.PATH = merged;
+  return merged;
+}

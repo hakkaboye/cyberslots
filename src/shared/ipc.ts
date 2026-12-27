@@ -8,6 +8,7 @@ import type { DerivedSessionKind } from './sessionPolicy';
 import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
+import type { TurnChangesResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
@@ -97,6 +98,24 @@ import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
+import type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+} from './gitShip';
+export type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+};
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type {
   RaceAdoptStrategy,
@@ -178,6 +197,8 @@ export const IPC = {
   sessionChangesRevertSafety: 'session:changes-revert-safety',
   sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
+  sessionTurnChanges: 'session:turn-changes',
+  sessionTurnFileDiff: 'session:turn-file-diff',
   sessionMessageExists: 'session:message-exists',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
@@ -220,6 +241,10 @@ export const IPC = {
   worktreePendingSummary: 'worktree:pending-summary',
   /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
   worktreeQuickCommit: 'worktree:quick-commit',
+  gitSessionStatus: 'git:session-status',
+  gitCommitPlan: 'git:commit-plan',
+  gitCommit: 'git:commit',
+  gitPush: 'git:push',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
   /** 普通空闲会话派生隔离 worktree（预检 / 派生 / Plan 一键实施）。 */
@@ -340,6 +365,7 @@ export const IPC = {
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
+  antigravityAccountSkipAutoSwitch: 'antigravity:account-skip-auto-switch',
   antigravityAccountLogin: 'antigravity:account-login',
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
   antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
@@ -871,6 +897,16 @@ export interface WorktreeMergePrecheckEntry {
    *  已跟踪修改）：不阻断 —— finalize 走「临时 stash → ff → apply 恢复」自动
    *  通道（行级冲突全回滚），面板如实披露将临时收起。 */
   baseAutoStashFiles?: string[];
+  /** 可选扩展字段（供统一 GitBranchChip 与推送感知复用，全部可选兼容旧宿主与移动端夹具）。 */
+  currentBranch?: string;
+  dirtyCount?: number;
+  pushAhead?: number;
+  pushBehind?: number;
+  hasUpstream?: boolean;
+  upstreamRemote?: string;
+  upstreamBranch?: string;
+  hasLocalCommit?: boolean;
+  pushMismatch?: boolean;
 }
 
 /** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
@@ -961,7 +997,12 @@ export interface WorktreeQuickCommitEntry {
    *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
   status: 'done' | 'noop' | 'error';
   hash?: string;
+  postCommitTimeout?: boolean;
   error?: string;
+  code?: GitShipErrorCode;
+  stderrTail?: string;
+  detail?: string;
+  truncated?: boolean;
 }
 
 export interface WorktreeQuickCommitResult {
@@ -2102,6 +2143,11 @@ export interface CyberSlotsApi {
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
+  /** 轻量 Git 收口：只读状态 / 提交计划 / 提交 / 推送。 */
+  gitSessionStatus(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionGitStatus>;
+  gitCommitPlan(sessionId: string): Promise<SessionGitCommitPlan>;
+  gitCommit(req: GitCommitRequest): Promise<GitCommitResult>;
+  gitPush(req: GitPushRequest): Promise<GitPushResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   /** 普通空闲会话派生隔离 worktree 预检 / 派生 / Plan 一键实施。 */
@@ -2176,6 +2222,10 @@ export interface CyberSlotsApi {
   sessionChangesUndoRevert(sessionId: string): Promise<string[]>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  sessionTurnChanges(sessionId: string, messageId: string): Promise<TurnChangesResult>;
+  /** 只读读取某次提问对应物理回合中单文件的 before → after 快照正文。 */
+  sessionTurnFileDiff(sessionId: string, messageId: string, path: string): Promise<TurnFileDiffResult>;
   /** 查询主进程权威消息库中是否存在指定消息 ID。用于区分「真正未落库」与
    * 「已落库但未回填回合号」——后者属于异常状态，应由根本性修复处理。 */
   sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;
@@ -2401,6 +2451,7 @@ export interface CyberSlotsApi {
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountSkipAutoSwitch(slot: AntigravityAccountSlotId, skip: boolean): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;

@@ -3892,4 +3892,210 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(useChatStore.getState().sessions.find((s) => s.id === 's-live-unread')?.unread).toBe(false);
     expect(container.querySelector('[data-mc-card="s-live-unread"] [data-mc-unread-dot]')).toBeNull();
   });
+
+  it('Live 卡内触发回退确认弹窗时提升至 LayerRoot(window)，脱离 contentRef isolate 不被悬浮按钮压盖且支持 Esc 关闭', async () => {
+    localStorage.setItem('cyberslots:mc-view', 'live');
+    (window.cyberslots as unknown as Record<string, unknown>).sessionUndoPreview = vi.fn().mockResolvedValue({
+      files: [],
+      unattributed: 0,
+    });
+    const doneMeta = mockMeta('s-undo-live', { status: 'idle', completedAt: 3000, updatedAt: 3000 });
+    const msgs: UnifiedMessage[] = [
+      userMsg('u-undo-1', 1, '回退测试提问'),
+      textMsg('a-undo-1', 1, '回退测试回复'),
+    ];
+    useChatStore.setState({
+      sessions: [doneMeta],
+      ui: { 's-undo-live': makeUi(msgs) },
+    });
+
+    const { container } = await mount(
+      <>
+        <LayerRoot scope="window" />
+        <MissionControl />
+      </>,
+    );
+
+    const card = container.querySelector<HTMLElement>('[data-mc-card="s-undo-live"]')!;
+    expect(card).not.toBeNull();
+    const windowRoot = document.body.querySelector<HTMLElement>('[data-layer-root="window"]')!;
+    expect(windowRoot).not.toBeNull();
+
+    // 点击用户气泡操作栏中的「回退到此处」（icon button 位于复制按钮之后）
+    const clickUndo = (): void => {
+      const userBubbleBtns = card.querySelectorAll<HTMLButtonElement>('.group\\/user button');
+      const undoBtn = userBubbleBtns[userBubbleBtns.length - 1];
+      if (!undoBtn) throw new Error('undo button not found in LiveSessionCard');
+      undoBtn.click();
+    };
+    await act(async () => {
+      clickUndo();
+    });
+
+    const surface = document.body.querySelector<HTMLElement>('[data-layer-source="undo.confirm"]');
+    expect(surface).not.toBeNull();
+    expect(surface?.dataset.layerScope).toBe('window');
+    expect(surface?.dataset.layerPriority).toBe('40');
+    expect(Number(surface?.style.zIndex)).toBeGreaterThanOrEqual(4_000_000);
+    expect(surface?.className).toContain('modal-backdrop');
+    expect(surface?.className).not.toContain('bg-transparent');
+    expect(windowRoot.contains(surface)).toBe(true);
+    expect(card.contains(surface)).toBe(false);
+    expect(surface?.closest('.isolate')).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-layer-source="undo.confirm"]')).toBeNull();
+
+    // 独立挂载 LiveSessionCard（无 MissionControl 外壳）时同样接入 window 层栈
+    const standalone = await mount(
+      <LiveSessionCard
+        meta={doneMeta}
+        column="done"
+        selected={false}
+        composerActive={false}
+        onActivateComposer={vi.fn()}
+        onCollapseComposer={vi.fn()}
+        onOpenQuickZoom={vi.fn()}
+        onNavigateToSession={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      const btns = standalone.container.querySelectorAll<HTMLButtonElement>('.group\\/user button');
+      btns[btns.length - 1]!.click();
+    });
+    const standaloneSurface = document.body.querySelector<HTMLElement>('[data-layer-source="undo.confirm"]');
+    expect(standaloneSurface).not.toBeNull();
+    expect(standaloneSurface?.dataset.layerScope).toBe('window');
+    expect(windowRoot.contains(standaloneSurface)).toBe(true);
+    expect(standalone.container.contains(standaloneSurface)).toBe(false);
+  });
+
+  it('Live 卡内 PlanDocCard 预览、PermissionSheet 评审批注框与 Composer 斜线菜单均逃逸卡片容器进入 LayerRoot(window)', async () => {
+    vi.useFakeTimers();
+    try {
+      localStorage.setItem('cyberslots:mc-view', 'live');
+      (window.cyberslots as unknown as Record<string, unknown>).slashList = vi.fn().mockResolvedValue([
+        { name: 'review', description: '代码审查', kind: 'command', source: 'project' },
+      ]);
+      const planMeta = mockMeta('s-live-overlays', {
+        engine: 'dsh',
+        status: 'awaiting',
+        updatedAt: 5000,
+      });
+      const msgs: UnifiedMessage[] = [
+        userMsg('u-ov-1', 1, '请写计划'),
+        {
+          kind: 'text',
+          id: 'a-ov-plan',
+          turnId: 1,
+          text: '# 实施计划\n\n步骤一：修改层级',
+          streaming: false,
+          createdAt: 101,
+          planDoc: true,
+        },
+        {
+          kind: 'ask_user',
+          id: 'q-plan-review',
+          turnId: 1,
+          requestId: 'req-plan-1',
+          question: '是否按此计划执行？',
+          body: '第一段计划评审内容用于划词批注测试',
+          options: [
+            { optionId: 'approve', name: '同意执行', kind: 'allow_once' },
+            { optionId: 'reject', name: '跳过', kind: 'reject_once' },
+          ],
+          planReviewIntent: true,
+          createdAt: 105,
+        },
+      ];
+      useChatStore.setState({
+        sessions: [planMeta],
+        ui: { 's-live-overlays': makeUi(msgs) },
+      });
+
+      const { container } = await mount(
+        <>
+          <LayerRoot scope="window" />
+          <MissionControl />
+        </>,
+      );
+
+      const card = container.querySelector<HTMLElement>('[data-mc-card="s-live-overlays"]')!;
+      const windowRoot = document.body.querySelector<HTMLElement>('[data-layer-root="window"]')!;
+      expect(card).not.toBeNull();
+
+      // 1. PlanDocCard：总控台无右侧计划栏，点击打开 window 作用域预览窗（带 modal-backdrop 与离场动画）
+      const planCard = card.querySelector<HTMLElement>('.cursor-pointer.rounded-\\[22px\\]');
+      expect(planCard).not.toBeNull();
+      await act(async () => {
+        planCard!.click();
+      });
+      const planSurface = document.body.querySelector<HTMLElement>('[data-layer-source="plan.preview"]');
+      expect(planSurface).not.toBeNull();
+      expect(planSurface?.dataset.layerScope).toBe('window');
+      expect(planSurface?.className).toContain('modal-backdrop');
+      expect(windowRoot.contains(planSurface)).toBe(true);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(document.body.querySelector('[data-layer-source="plan.preview"]')?.className).toContain('overlay-fade-out');
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(document.body.querySelector('[data-layer-source="plan.preview"]')).toBeNull();
+
+      // 2. PermissionSheet 计划评审批注框：portal 到 LayerRoot(window)，不再被 max-h-32 overflow-auto 裁切
+      const annBody = card.querySelector<HTMLElement>('[data-permission-sheet="mission-card"] .overflow-auto')!;
+      expect(annBody).not.toBeNull();
+      const textNode = Array.from(annBody.querySelectorAll('pre')).find((el) => el.textContent?.includes('第一段'))!.firstChild!;
+      const fakeRect = { top: 200, bottom: 218, left: 100, right: 200, width: 100, height: 18, x: 100, y: 200, toJSON: () => ({}) } as DOMRect;
+      vi.spyOn(annBody, 'getBoundingClientRect').mockReturnValue({ top: 180, bottom: 300, left: 80, right: 420, width: 340, height: 120, x: 80, y: 180, toJSON: () => ({}) } as DOMRect);
+      const origGetSel = window.getSelection;
+      window.getSelection = (() => ({
+        isCollapsed: false,
+        rangeCount: 1,
+        toString: () => '第一段计划',
+        getRangeAt: () => ({
+          commonAncestorContainer: textNode,
+          getBoundingClientRect: () => fakeRect,
+        }),
+        removeAllRanges: vi.fn(),
+      })) as unknown as typeof window.getSelection;
+      try {
+        await act(async () => {
+          annBody.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+          vi.advanceTimersByTime(20);
+        });
+      } finally {
+        window.getSelection = origGetSel;
+      }
+      const annPopup = document.body.querySelector<HTMLElement>('[data-annotation-popup]');
+      expect(annPopup).not.toBeNull();
+      expect(windowRoot.contains(annPopup)).toBe(true);
+      expect(annBody.contains(annPopup)).toBe(false);
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(document.body.querySelector('[data-annotation-popup]')).toBeNull();
+
+      // 3. Live 卡内嵌 Composer 斜线菜单：经 AutocompletePortal 逃逸 h-[400px] overflow-hidden 卡片
+      const replyBtn = card.querySelector<HTMLButtonElement>('button[aria-label="回复或追问"]')!;
+      await act(async () => {
+        replyBtn.click();
+      });
+      const cardEditor = card.querySelector<HTMLElement>('[contenteditable="true"]')!;
+      await act(async () => {
+        setEditorTextAndCaret(cardEditor, '/re');
+        vi.advanceTimersByTime(50);
+      });
+      const autoPortal = document.body.querySelector<HTMLElement>('[data-autocomplete-portal]');
+      expect(autoPortal).not.toBeNull();
+      expect(windowRoot.contains(autoPortal)).toBe(true);
+      expect(card.contains(autoPortal)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

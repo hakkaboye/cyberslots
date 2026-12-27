@@ -1,8 +1,45 @@
-import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative } from 'node:path';
 
-import { appendNdjson, errorSignature, nowId, readJson, writeJsonAtomic } from './common.mjs';
+import { appendNdjson, errorSignature, nowId, readJson, ROOT, sha1, writeJsonAtomic } from './common.mjs';
 import { harnessRequest } from './profile.mjs';
+
+let cachedGitSha;
+function resolveGitSha() {
+  if (process.env.CS_HARNESS_GIT_SHA?.trim()) return process.env.CS_HARNESS_GIT_SHA.trim();
+  if (cachedGitSha !== undefined) return cachedGitSha;
+  try {
+    cachedGitSha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }).trim() || null;
+  } catch {
+    cachedGitSha = null;
+  }
+  return cachedGitSha;
+}
+
+function toPosixRelative(baseDir, filePath) {
+  const rel = relative(baseDir, filePath).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  return rel;
+}
+
+function sanitizePageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return 'unknown';
+  if (rawUrl === 'about:blank') return 'about:blank';
+  if (rawUrl.startsWith('data:')) return 'data:<redacted>';
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<invalid-url>';
+  }
+}
 
 function logFlushFailureReasons(perf) {
   if (!perf || typeof perf !== 'object') return ['flush-response-missing'];
@@ -23,9 +60,14 @@ function logFlushFailureReasons(perf) {
   }
   const stats = renderer?.stats;
   if (stats && typeof stats === 'object') {
-    for (const key of ['droppedEntries', 'failedBatches', 'buffered']) {
+    for (const key of ['droppedEntries', 'failedBatches']) {
       const value = Number(stats[key] ?? 0);
       if (Number.isFinite(value) && value > 0) reasons.push(`renderer.stats.${key}:${value}`);
+    }
+    // 仅在本次 flushAndAck 快照本身未清空缓冲时判硬失败；ACK 之后新入队的日志不构成失败。
+    const flushBuffered = Number(stats.lastFlush?.bufferedAfterFlush ?? 0);
+    if (stats.lastFlush && Number.isFinite(flushBuffered) && flushBuffered > 0) {
+      reasons.push(`renderer.stats.buffered:${flushBuffered}`);
     }
   }
   return reasons;
@@ -39,7 +81,9 @@ function logicalFailureReason(value) {
   return undefined;
 }
 
-export async function beginRun(paths, instance, action, { newRun = false } = {}) {
+/** @param {{ newRun?: boolean, scenario?: string }} [options] */
+export async function beginRun(paths, instance, action, options = {}) {
+  const { newRun = false, scenario } = options;
   const previous = await readJson(paths.currentRunFile, undefined);
   const reusable = !newRun && previous?.profile === paths.profile && previous?.bootId === instance.bootId;
   const runId = reusable ? previous.runId : nowId('run');
@@ -47,10 +91,14 @@ export async function beginRun(paths, instance, action, { newRun = false } = {})
   await writeJsonAtomic(paths.currentRunFile, { profile: paths.profile, bootId: instance.bootId, runId, dir });
   const manifestFile = join(dir, 'manifest.json');
   const existing = await readJson(manifestFile, undefined);
+  const resolvedScenario = (scenario ?? process.env.CS_HARNESS_SCENARIO?.trim()) || undefined;
+  const gitSha = resolveGitSha();
   const manifest = existing ?? {
     runId,
     profile: paths.profile,
     bootId: instance.bootId,
+    ...(gitSha ? { gitSha } : {}),
+    ...(resolvedScenario ? { scenario: resolvedScenario } : {}),
     startedAt: new Date().toISOString(),
     os: process.platform,
     electron: instance.health?.electron ?? 'external',
@@ -250,6 +298,17 @@ export async function recordAction(run, action, fn, { expectError } = {}) {
   manifest.failedActions ??= [];
   manifest.expectedFailures ??= [];
   if (failureReasons.length > 0) {
+    // 若 action 执行期间已先行写入同 action 的 failure artifact 占位条目，此处去重避免 failedActions/failureReasons 双计。
+    const dupSlugs = new Set(
+      (manifest.artifactRecords ?? [])
+        .filter((entry) => entry.action === action && !entry.expectedFailure && entry.name && entry.name !== action)
+        .map((entry) => entry.name),
+    );
+    if (dupSlugs.size > 0) {
+      manifest.failedActions = manifest.failedActions.filter((entry) => !dupSlugs.has(entry));
+      manifest.failureReasons = manifest.failureReasons.filter((entry) => !dupSlugs.has(String(entry).replace(/^artifact:/, '')));
+      if (dupSlugs.has(manifest.firstFailureAction)) manifest.firstFailureAction = action;
+    }
     manifest.failureReasons.push(...failureReasons.map((reason) => `${action}:${reason}`));
     if (!manifest.failedActions.includes(action)) manifest.failedActions.push(action);
     manifest.firstFailureAction ??= action;
@@ -268,39 +327,68 @@ export async function recordAction(run, action, fn, { expectError } = {}) {
 /** @param {{ failure?: boolean, expectedFailure?: boolean, file?: string, action?: string }} [options] */
 export async function recordArtifact(run, page, name = 'artifact', options = {}) {
   const { failure = false, expectedFailure = false, file: requestedFile, action } = options;
-  if (!page) return undefined;
+  if (!page) {
+    if (failure && !expectedFailure) {
+      const manifest = await readJson(run.manifestFile, run.manifest);
+      manifest.ok = false;
+      manifest.failureReasons ??= [];
+      manifest.failureReasons.push(`artifact:${String(name)}:no-page`);
+      manifest.updatedAt = new Date().toISOString();
+      await writeJsonAtomic(run.manifestFile, manifest);
+      await writeReport(run, manifest);
+    }
+    return undefined;
+  }
   const slug = String(name).replace(/[^A-Za-z0-9_.-]/g, '-').slice(0, 80) || 'artifact';
   const file = requestedFile ?? join(run.dir, 'artifacts', `${slug}-${Date.now()}.png`);
   if (!requestedFile) {
     const { screenshot } = await import('./cdp.mjs');
     await screenshot(page, file);
   }
-  const info = await stat(file);
-  if (!info.isFile() || info.size <= 0) throw new Error(`Harness artifact is empty: ${file}`);
+  const info = await lstat(file);
+  if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) throw new Error(`Harness artifact is invalid or empty: ${file}`);
+  const bytes = await readFile(file);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const relativePath = toPosixRelative(run.dir, file);
+  const recordedFile = relativePath ?? `<external>/${sha1(file).slice(0, 8)}-${basename(file)}`;
   const manifest = await readJson(run.manifestFile, run.manifest);
   const artifacts = new Set(manifest.artifacts ?? []);
-  artifacts.add(file);
+  artifacts.add(recordedFile);
   manifest.artifacts = [...artifacts];
   manifest.artifactRecords ??= [];
-  if (!manifest.artifactRecords.some((entry) => entry.file === file)) {
-    manifest.artifactRecords.push({
-      file,
-      name: slug,
-      at: new Date().toISOString(),
-      action: action ?? manifest.lastAction ?? null,
-      pageUrl: typeof page.url === 'function' ? page.url() : 'unknown',
-      expectedFailure,
-    });
+  const nextRecord = {
+    file: recordedFile,
+    size: info.size,
+    sha256,
+    name: slug,
+    at: new Date().toISOString(),
+    action: action ?? manifest.lastAction ?? null,
+    pageUrl: typeof page.url === 'function' ? sanitizePageUrl(page.url()) : 'unknown',
+    expectedFailure,
+    ...(relativePath ? {} : { external: true }),
+  };
+  const existingIdx = manifest.artifactRecords.findIndex((entry) => entry.file === recordedFile);
+  if (existingIdx >= 0) {
+    manifest.artifactRecords[existingIdx] = nextRecord;
+  } else {
+    manifest.artifactRecords.push(nextRecord);
   }
   if (failure && !expectedFailure) {
     manifest.ok = false;
     manifest.failureReasons ??= [];
     manifest.failedActions ??= [];
-    const reason = `artifact:${slug}`;
-    if (!manifest.failureReasons.some((entry) => entry.endsWith(reason))) manifest.failureReasons.push(reason);
-    if (!manifest.failedActions.includes(slug)) manifest.failedActions.push(slug);
-    manifest.firstFailureAction ??= slug;
-    manifest.lastFailureAction = slug;
+    const alreadyFailedForAction = Boolean(
+      action &&
+      (manifest.failedActions.includes(action) ||
+        manifest.failureReasons.some((entry) => String(entry).startsWith(`${action}:`))),
+    );
+    if (!alreadyFailedForAction) {
+      const reason = `artifact:${slug}`;
+      if (!manifest.failureReasons.some((entry) => entry.endsWith(reason))) manifest.failureReasons.push(reason);
+      if (!manifest.failedActions.includes(slug)) manifest.failedActions.push(slug);
+      manifest.firstFailureAction ??= slug;
+      manifest.lastFailureAction = slug;
+    }
   }
   manifest.updatedAt = new Date().toISOString();
   await writeJsonAtomic(run.manifestFile, manifest);
@@ -308,10 +396,10 @@ export async function recordArtifact(run, page, name = 'artifact', options = {})
   return file;
 }
 
-/** @param {{ expected?: boolean, action?: string }} [options] */
+/** @param {{ expected?: boolean, file?: string, action?: string }} [options] */
 export async function recordFailureArtifact(run, page, name = 'failure', options = {}) {
-  const { expected = false, action } = options;
-  return recordArtifact(run, page, name, { failure: true, expectedFailure: expected, action });
+  const { expected = false, file, action } = options;
+  return recordArtifact(run, page, name, { failure: true, expectedFailure: expected, file, action });
 }
 
 export async function markRunCoverage(run, target, { status = 'observed', via, reason, mobile } = {}) {
@@ -373,6 +461,8 @@ export async function finishRun(run, ok = true) {
     historySeq: manifest.historySeq,
     bootId: run.instance.bootId,
     profile: manifest.profile,
+    ...(manifest.gitSha ? { gitSha: manifest.gitSha } : {}),
+    ...(manifest.scenario ? { scenario: manifest.scenario } : {}),
     ok: manifest.ok,
     finishedAt: manifest.finishedAt,
     actions: manifest.actions ?? [],

@@ -390,6 +390,124 @@ describe('OmpAdapter cancel 与审批档', () => {
     }
   });
 
+  it('★ 延迟落盘（契约 604）：get_state.sessionFile 未落盘前 start 返回空串且不带 --session 重启，title-first 写盘后补发一次 session.meta', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omp-lazy-session-'));
+    const sessionFile = join(dir, '2026-12-26T09-55-53-799Z_01a2b1c7-3b47-75e9-8c4f-02dd9f42fcd3.jsonl');
+    const events: EngineEvent[] = [];
+    const spawns: string[][] = [];
+    let onFrame: ((frame: OmpFrame) => void) | undefined;
+    let stateResponse: Record<string, unknown> = { sessionFile };
+    const adapter = new OmpAdapter(
+      {
+        cwd: dir,
+        permissionMode: 'default',
+        createTransport: (transportOpts) => {
+          onFrame = transportOpts.onFrame;
+          spawns.push(transportOpts.args);
+          return {
+            pid: 0,
+            stderrTail: '',
+            isExited: false,
+            maxOutboundBytes: 1024 * 1024,
+            async start() {},
+            async request(command) {
+              if (command.type === 'get_state') return { success: true, data: stateResponse };
+              return { success: true, data: {} };
+            },
+            send() {},
+            newId: () => 'p1',
+            async dispose() {},
+          };
+        },
+      },
+      (e) => events.push(e),
+    );
+    adapters.push(adapter);
+    try {
+      const started = await adapter.start();
+      expect(started.engineSessionId).toBe('');
+      expect(events.some((e) => e.type === 'session.meta' && 'engineSessionId' in e.patch)).toBe(false);
+
+      // 未落盘前切审批档：允许重启切换参数，但绝不携带不存在的 --session 幽灵路径
+      await adapter.setMode('yolo');
+      expect(spawns).toHaveLength(2);
+      expect(spawns[1]).toContain('--auto-approve');
+      expect(spawns[1]).not.toContain('--session');
+
+      // 模拟 get_state 仅返回未落盘的 UUIDv7 sessionId（无 sessionFile）→ 仍保持空串
+      stateResponse = { sessionId: '01a2b1c7-3b47-75e9-8c4f-02dd9f42fcd3' };
+      await adapter.setMode('default');
+      expect(spawns).toHaveLength(3);
+      expect(spawns[2]).not.toContain('--session');
+      expect(spawns[2]).not.toContain('--auto-approve');
+      expect(events.some((e) => e.type === 'session.meta' && 'engineSessionId' in e.patch)).toBe(false);
+
+      // 切回 sessionFile 形态继续测试半写态与完整落盘
+      stateResponse = { sessionFile };
+      await adapter.setMode('yolo');
+      expect(spawns).toHaveLength(4);
+      expect(spawns[3]).toContain('--auto-approve');
+      expect(spawns[3]).not.toContain('--session');
+
+      // 半写态：仅写入第 1 行定宽 title 槽、尚无第 2 行 session 头 → 仍不得暴露
+      const titleBase = JSON.stringify({
+        type: 'title',
+        v: 1,
+        title: '延迟落盘测试',
+        updatedAt: '2026-12-26T09:55:53.799Z',
+        pad: '',
+      });
+      const titleSlot = JSON.stringify({
+        type: 'title',
+        v: 1,
+        title: '延迟落盘测试',
+        updatedAt: '2026-12-26T09:55:53.799Z',
+        pad: ' '.repeat(Math.max(0, 255 - Buffer.byteLength(titleBase, 'utf8'))),
+      });
+      writeFileSync(sessionFile, `${titleSlot}\n`, 'utf8');
+      onFrame?.({
+        type: 'message_end',
+        messageId: 'a0',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'partial' }] },
+      });
+      expect(events.some((e) => e.type === 'session.meta' && 'engineSessionId' in e.patch)).toBe(false);
+
+      // 模拟 OMP 首条助手消息完整落盘（19.x 定宽 256B title 槽 + session 头）
+      writeFileSync(
+        sessionFile,
+        `${titleSlot}\n${JSON.stringify({ type: 'session', version: 3, id: '01a2b1c7-3b47-75e9-8c4f-02dd9f42fcd3', timestamp: '2026-12-26T09:55:53.799Z', cwd: dir })}\n`,
+        'utf8',
+      );
+      onFrame?.({
+        type: 'message_end',
+        messageId: 'a1',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'ok' }] },
+      });
+      // 在 message_end 后立刻断言，避免被后续 session_settled 掩盖单点回归
+      const afterMsgEnd = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'session.meta' }> => e.type === 'session.meta' && 'engineSessionId' in e.patch,
+      );
+      expect(afterMsgEnd.map((e) => e.patch.engineSessionId)).toEqual([sessionFile]);
+
+      // 后续 session_settled 不得重复补发
+      onFrame?.({ type: 'session_settled' });
+      const afterSettled = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'session.meta' }> => e.type === 'session.meta' && 'engineSessionId' in e.patch,
+      );
+      expect(afterSettled.map((e) => e.patch.engineSessionId)).toEqual([sessionFile]);
+
+      // 落盘后再切回 default：此时必须携带真实 --session <sessionFile> 且不带 --auto-approve
+      await adapter.setMode('default');
+      expect(spawns).toHaveLength(5);
+      expect(spawns[4]).toContain('--session');
+      expect(spawns[4]).toContain(sessionFile);
+      expect(spawns[4]).not.toContain('--auto-approve');
+    } finally {
+      await adapter.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('在途回合切 yolo：不取消、等待期审批放行，回合收尾后才按新档重启', async () => {
     const { adapter, emitFrame, events, transport } = await makeAdapter({
       permissionMode: 'default',

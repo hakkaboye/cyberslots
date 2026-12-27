@@ -438,7 +438,8 @@ export class OpencodeAdapter
       emit,
       profile: opts.protocolProfile ?? DEFAULT_OPENCODE_FALLBACK_PROFILE,
       toolCardOptions: {
-        cleanTitle: 'never',
+        getCwd: () => this.currentDirectory,
+        cleanTitle: 'execute-only',
         settledGuard: true,
       },
     });

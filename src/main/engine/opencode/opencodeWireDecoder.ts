@@ -28,7 +28,7 @@ import { asRecord } from '@shared/jsonNarrow';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { buildToolContent, syntheticCardId, type ToolCardFrame } from '../toolCard';
 import { OPENCODE_SSE_CATALOG } from './dialect';
-import { firstString, mapToolKind, tokensOf, toolInputContent, toolResultMedia } from './opencodeFrames';
+import { firstString, mapToolKind, opencodeToolSubject, tokensOf, toolInputContent, toolResultMedia } from './opencodeFrames';
 
 type Json = Record<string, unknown>;
 
@@ -246,8 +246,7 @@ export function decodeOpencodeWireFrame(
       const input = asRecord(d.input) ?? {};
       const content = toolInputContent(name, input);
       const loc = firstString(input.path, input.filePath, input.file);
-      const subjectRaw = firstString(input.description, input.command, input.pattern, input.path);
-      const subject = subjectRaw && subjectRaw.trim() ? subjectRaw : name;
+      const subject = opencodeToolSubject(name, input) ?? name;
       return [
         decodeOpencodeToolUpsertFrame(
           {

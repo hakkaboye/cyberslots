@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { WebContents } from 'electron';
+import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 
 import type {
@@ -159,6 +160,12 @@ import { trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { codexProviderScopeForSession, resolveMaxEngineContextWindow, resolveModelContextWindow } from './modelContextWindow';
 import { readCodexConfigAsync } from '../config/engineConfigs';
 import { notifyWithSession } from '../notify';
+import { L } from '../i18n';
+import { isRemoteVisible } from '@shared/remote';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { gitReadRaw } from '../worktree/gitRunner';
+import { resolveRepoLockKey } from '../worktree/repoWriteGate';
+import { invalidateGitClassifyInflight } from '../worktree/sessionGitState';
 import {
   mapRootToWorktree,
   mapWorktreeToRoot,
@@ -1980,6 +1987,182 @@ export class SessionManager implements SessionPort {
     return this.lifecycleOpsCoordinator.changesUndoRevert(sessionId);
   }
 
+  // ---------------------------------------------------------- GitShipSessionsPort
+
+  async changesForPlan(sessionId: string): Promise<SessionChangeEntry[]> {
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      const roots = new Set<string>(this.effectiveWorkspaceRoots(s.meta));
+      for (const e of s.meta.worktree?.entries ?? []) roots.add(e.path);
+      for (const r of roots) {
+        if (!r) continue;
+        try {
+          invalidateGitClassifyInflight(workspacePathKey(canonicalWorkspaceRoot(r)));
+        } catch {
+          invalidateGitClassifyInflight(workspacePathKey(r));
+        }
+      }
+    }
+    this.lifecycleOpsCoordinator.invalidateChangesSession(sessionId);
+    this.changes.clearDiffCaches?.();
+    return this.lifecycleOpsCoordinator.changesList(sessionId);
+  }
+
+  async pathClaimants(
+    sessionId: string,
+    checkoutTop: string,
+    absPaths: readonly string[],
+  ): Promise<ReadonlyMap<string, ReadonlyArray<GitShipClaimant>>> {
+    const norm = (p: string): string => {
+      try {
+        return workspacePathKey(canonicalWorkspaceRoot(p));
+      } catch {
+        return workspacePathKey(p);
+      }
+    };
+    const topKey = norm(checkoutTop);
+    const topPrefix = topKey.endsWith('/') ? topKey : `${topKey}/`;
+    const candidateSessionIds: string[] = [];
+    for (const s of this.sessions.values()) {
+      if (s.meta.id === sessionId) continue;
+      const roots = this.effectiveWorkspaceRoots(s.meta);
+      const allRoots = [...roots, ...(s.meta.worktree?.entries.map((e) => e.path) ?? [])];
+      const overlaps = allRoots.some((r) => {
+        if (!r) return false;
+        const rk = norm(r);
+        const rPrefix = rk.endsWith('/') ? rk : `${rk}/`;
+        return rk === topKey || rk.startsWith(topPrefix) || topKey.startsWith(rPrefix);
+      });
+      if (overlaps) candidateSessionIds.push(s.meta.id);
+    }
+    return this.changes.pathClaimants(sessionId, checkoutTop, absPaths, {
+      candidateSessionIds,
+      titleOf: (id) => this.sessions.get(id)?.meta.title,
+    });
+  }
+
+  assertGitWritable(
+    sessionId: string,
+    action: 'gitCommit' | 'gitPush',
+    opts?: { enforceRemoteVisible?: boolean },
+  ): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) throw new Error(L('会话不存在', 'Session not found'));
+    if (opts?.enforceRemoteVisible && !isRemoteVisible(s.meta)) {
+      throw new Error(L('该会话在远程端不可见，禁止操作', 'Session is not visible to remote clients'));
+    }
+    if (s.meta.chatMode !== 'work') {
+      throw new Error(L('纯聊天会话不支持 Git 提交/推送', 'Chat sessions cannot run Git commit or push'));
+    }
+    if (s.meta.archived) {
+      throw new Error(L('已归档会话不支持 Git 提交/推送', 'Archived sessions cannot run Git commit or push'));
+    }
+    if (s.meta.raceId || s.meta.derivedKind === 'raceRole') {
+      throw new Error(L('赛马会话不允许直接执行 Git 提交/推送', 'Race sessions cannot run Git commit or push directly'));
+    }
+    if (s.meta.derivedKind === 'xagent') {
+      throw new Error(L('跨引擎子代理会话不允许直接执行 Git 提交/推送', 'XAgent child sessions cannot run Git commit or push directly'));
+    }
+    assertSessionWriteControlAllowed(s.meta, action);
+    if (action === 'gitCommit') {
+      const hasActiveDerived =
+        this.derivedRegistry.hasActiveDerived(sessionId) || this.raceActiveForHost(sessionId);
+      const isBusySession = (m: SessionMeta): boolean =>
+        m.status === 'starting' ||
+        m.status === 'running' ||
+        m.status === 'awaiting' ||
+        this.derivedRegistry.hasActiveDerived(m.id) ||
+        this.raceActiveForHost(m.id) ||
+        this.isDispatching(m.id) ||
+        this.undoingSessions.has(m.id) ||
+        this.compactingSessions.has(m.id) ||
+        this.worktreeOpsBusy.has(m.id);
+      // 沿 changesRollupToParent 边做 BFS（排除 fork/sidechat/独立 worktree/已关闭/报错子会话），覆盖孙代与非 status 忙态。
+      const queue: string[] = [sessionId];
+      const visited = new Set<string>([sessionId]);
+      let activeChild = false;
+      while (queue.length > 0 && !activeChild) {
+        const cur = queue.shift()!;
+        for (const x of this.sessions.values()) {
+          if (x.meta.parentId !== cur || x.meta.archived || x.meta.worktree || visited.has(x.meta.id)) continue;
+          if (!sessionPolicyFor(x.meta).changesRollupToParent) continue;
+          visited.add(x.meta.id);
+          if (isBusySession(x.meta)) {
+            activeChild = true;
+            break;
+          }
+          queue.push(x.meta.id);
+        }
+      }
+      if (hasActiveDerived || activeChild) {
+        throw new Error(L('有活跃派生子任务正在执行，结束后才能提交', 'Wait for active derived tasks to finish before committing'));
+      }
+    }
+  }
+
+  runGitWrite<T>(sessionId: string, _action: 'commit', fn: () => Promise<T>): Promise<T> {
+    const s = this.require(sessionId);
+    return this.worktreeCoordinator.runWorktreeOp(s, '提交', 'committing', fn);
+  }
+
+  async invalidateChangesForTarget(targetKey: string, scope: 'checkout' | 'repo'): Promise<void> {
+    this.changes.clearDiffCaches?.();
+    invalidateGitClassifyInflight(scope === 'checkout' ? targetKey : undefined);
+    const norm = (p: string): string => {
+      try {
+        return workspacePathKey(canonicalWorkspaceRoot(p));
+      } catch {
+        return workspacePathKey(p);
+      }
+    };
+    const needle = scope === 'checkout' ? norm(targetKey) : targetKey;
+    const needlePrefix = needle.endsWith('/') ? needle : `${needle}/`;
+    const lockCache = new Map<string, string>();
+    const topCache = new Map<string, string>();
+    const getLockKey = async (r: string): Promise<string> => {
+      const k = norm(r);
+      const cached = lockCache.get(k);
+      if (cached !== undefined) return cached;
+      const lk = await resolveRepoLockKey(r);
+      lockCache.set(k, lk);
+      return lk;
+    };
+    const getTopKey = async (r: string): Promise<string> => {
+      const k = norm(r);
+      const cached = topCache.get(k);
+      if (cached !== undefined) return cached;
+      const res = await gitReadRaw(r, ['rev-parse', '--show-toplevel'], 5000);
+      const top = res.code === 0 && res.stdout.trim() ? norm(res.stdout.trim()) : k;
+      topCache.set(k, top);
+      return top;
+    };
+    for (const s of this.sessions.values()) {
+      if (s.meta.chatMode !== 'work') continue;
+      const roots = new Set<string>(this.effectiveWorkspaceRoots(s.meta));
+      for (const e of s.meta.worktree?.entries ?? []) roots.add(e.path);
+      let matched = false;
+      for (const r of roots) {
+        if (!r) continue;
+        if (scope === 'checkout') {
+          const rk = norm(r);
+          if (rk === needle || (rk.startsWith(needlePrefix) && (await getTopKey(r)) === needle)) {
+            matched = true;
+            break;
+          }
+        } else {
+          if ((await getLockKey(r)) === needle) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) {
+        this.lifecycleOpsCoordinator.invalidateChangesSession(s.meta.id);
+        this.eventRouter.domainEvents.emitSessionChangesInvalidated(s.meta.id);
+      }
+    }
+  }
+
   /** 把赛马 Builder 会话挂到主对话的变更台账（同 cwd 才挂接；幂等）。 */
   linkChanges(hostSessionId: string, builderSessionId: string): void {
     this.lifecycleOpsCoordinator.linkChanges(hostSessionId, builderSessionId);
@@ -2024,6 +2207,20 @@ export class SessionManager implements SessionPort {
    *  已归档会话只读：不提供回退预览。 */
   undoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null> {
     return this.lifecycleOpsCoordinator.undoPreview(sessionId, messageId);
+  }
+
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  turnChanges(sessionId: string, messageId: string): ReturnType<SessionLifecycleOpsCoordinator['turnChanges']> {
+    return this.lifecycleOpsCoordinator.turnChanges(sessionId, messageId);
+  }
+
+  /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
+  turnFileDiff(
+    sessionId: string,
+    messageId: string,
+    path: string,
+  ): ReturnType<SessionLifecycleOpsCoordinator['turnFileDiff']> {
+    return this.lifecycleOpsCoordinator.turnFileDiff(sessionId, messageId, path);
   }
 
   /** 查询主进程权威消息库中是否存在指定消息 ID。 */
@@ -2656,7 +2853,7 @@ export class SessionManager implements SessionPort {
   // ---------------------------------------------------------- session workspace
 
   /** 会话当前生效的根目录（优先会话快照；旧数据回退工作区实体定义）。 */
-  private effectiveWorkspaceRoots(meta: SessionMeta): string[] {
+  effectiveWorkspaceRoots(meta: SessionMeta): string[] {
     return this.worktreeCoordinator.effectiveWorkspaceRoots(meta);
   }
 

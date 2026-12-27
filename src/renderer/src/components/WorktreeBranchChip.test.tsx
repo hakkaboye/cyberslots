@@ -17,7 +17,7 @@ import type { WorktreeMergePrecheck, WorktreeMergePrecheckEntry } from '@shared/
 import type { SessionMeta, SessionWorktree } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { resetWorktreeMergePrecheckCacheForTest } from '../hooks/useWorktreeMergePrecheck';
-import WorktreeBranchChip from './WorktreeBranchChip';
+import WorktreeBranchChip from './git/GitBranchChip';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 
 const WT: SessionWorktree = {
@@ -104,6 +104,12 @@ beforeEach(() => {
   useChatStore.setState({ sessions: [wtSession()], worktreeDirtyNonce: 0 });
   window.cyberslots = {
     ...window.cyberslots,
+    gitSessionStatus: vi.fn(async () => ({
+      repos: [],
+      nonGitRoots: [],
+      probeFailures: [],
+      isWorktree: true,
+    })),
     worktreeCurrentBranch: vi.fn(async () => 'cs/task-1'),
     worktreeMergePrecheck: mockPrecheck,
   };
