@@ -27,6 +27,7 @@ import {
 } from '@shared/engineSwitch';
 import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissionModes';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
+import { markPendingRaceHandoffsConsumedForFork, projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
@@ -69,6 +70,7 @@ import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import {
   buildUnexpectedSeedDowngradeNote,
   formatNativeStatsSummary,
+  isModelIdHidden,
   patchStoredSystemNote,
   runNativeHandover,
   runPendingNativeHandover,
@@ -82,16 +84,6 @@ import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
 import { assertSessionWriteControlAllowed } from './sessionAccessGuard';
 import { promoteSidechatEntry, type SidechatPromoteInflightEntry } from './sidechatPromote';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
-
-function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<string>): boolean {
-  if (!modelId || !hiddenSlugs?.size) return false;
-  if (hiddenSlugs.has(modelId)) return true;
-  if (modelId.includes('/') || modelId.includes(':')) return false;
-  for (const h of hiddenSlugs) {
-    if (h.endsWith(`/${modelId}`) || h.endsWith(`:${modelId}`)) return true;
-  }
-  return false;
-}
 
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
@@ -543,16 +535,7 @@ export class SessionSwitchCoordinator {
       };
       await this.host.appendSystemNote(id, note);
     }
-    if (forkedWarnings.length > 0) {
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
-    }
+    await this.appendForkWarnings(id, forkedWarnings);
     log.info('session', 'session forked', {
       sessionId: id,
       parentId: src.meta.id,
@@ -679,7 +662,10 @@ export class SessionSwitchCoordinator {
       : [undefined, undefined];
     const window = resolvedWindow && resolvedWindow > 0 ? resolvedWindow : this.knownContextWindowFor(engine, targetModel, undefined, codexProvider);
     const nativeCapable = this.nativeHandoverCapable(engine, targetModel, history);
-    const measurementHistory = this.hydrateUnfinishedSubagents(sessionId, history);
+    const measurementHistory = projectHistoryForHandover(
+      this.hydrateUnfinishedSubagents(sessionId, history),
+      { includePending: true },
+    );
     const { plan, effectiveHistory } = planSwitchMeasurement({
       srcMeta: src.meta,
       history: measurementHistory,
@@ -958,9 +944,11 @@ export class SessionSwitchCoordinator {
       typeof this.host.messageStore?.getHydratedSync === 'function'
         ? this.host.messageStore.getHydratedSync(sessionId, (m) => isUnfinishedSubagentCard(m))
         : this.host.getMessages(sessionId);
-    const effective = s.meta.raceHandoverReceipt
-      ? sourceMessages
-      : (await resolveCompactedHistory(s.meta, sourceMessages, (sid) => this.host.sessions.get(sid)?.meta)).messages;
+    const effective = projectHistoryForHandover(
+      s.meta.raceHandoverReceipt
+        ? sourceMessages
+        : (await resolveCompactedHistory(s.meta, sourceMessages, (sid) => this.host.sessions.get(sid)?.meta)).messages,
+    );
     const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
     if (scoped.length === 0) return { wrote: false, budget };
     const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
@@ -1156,8 +1144,9 @@ export class SessionSwitchCoordinator {
       ? codecFor(engine)
       : undefined;
     const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
+    const projectedHistory = projectHistoryForHandover(history, { includePending: true });
     const handoverHistory = (
-      await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta, {
+      await resolveCompactedHistory(src.meta, projectedHistory, (sid) => this.host.sessions.get(sid)?.meta, {
         withDocuments: !pendingInject,
       })
     ).messages;
@@ -1398,7 +1387,11 @@ export class SessionSwitchCoordinator {
       }),
       createdAt: Date.now(),
     };
-    await this.host.saveMessages(id, [...history, divider], { copyTranscriptsFrom: sessionId });
+    await this.host.saveMessages(
+      id,
+      [...markPendingRaceHandoffsConsumedForFork(history, handover.mode), divider],
+      { copyTranscriptsFrom: sessionId },
+    );
     if (src.meta.status === 'error' && !sourceBusyAtEntry) {
       src.meta.status = src.adapter ? 'idle' : 'closed';
       this.host.persistMetas();
@@ -1407,16 +1400,7 @@ export class SessionSwitchCoordinator {
     if (sourceBusyAtEntry || this.handoverSourceBusy(sessionId)) {
       await this.appendBusyHandoverNote(id, !!forkedWorktree);
     }
-    if (forkedWarnings.length > 0) {
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
-    }
+    await this.appendForkWarnings(id, forkedWarnings);
     log.info('session', 'session forked to engine', {
       sessionId: id,
       parentId: src.meta.id,
@@ -1447,6 +1431,17 @@ export class SessionSwitchCoordinator {
       tier: plan.tier,
     });
     return meta;
+  }
+
+  private async appendForkWarnings(sessionId: string, warnings: readonly string[]): Promise<void> {
+    if (warnings.length === 0) return;
+    await this.host.appendSystemNote(sessionId, {
+      kind: 'system',
+      id: randomUUID(),
+      turnId: -1,
+      text: warnings.map((w) => `⚠ ${w}`).join('\n'),
+      createdAt: Date.now(),
+    });
   }
 
   patchDividerDetail(sessionId: string, detail: string): UnifiedMessage | undefined {

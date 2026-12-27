@@ -33,6 +33,7 @@ export interface AntigravityRecoveryReplayExtras {
   sessionLink?: SessionLinkPromptMeta;
   dispatchContext?: string;
   displayText?: string;
+  raceHandoffRefs?: Array<{ raceId: string; handoffId: string; revision: number }>;
 }
 
 interface Attempt {

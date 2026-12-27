@@ -8,6 +8,12 @@
  */
 
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
+import {
+  deriveRaceResultHandoffDisplayState,
+  type RaceResultHandoffState,
+  type RaceResultPayload,
+} from '@shared/domain/session';
+import type { RemoteRaceResult } from '@shared/remote';
 import type {
   EngineId,
   AppSettings,
@@ -476,6 +482,31 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
+/** 显式白名单投影赛马结果卡负载（远端绝不暴露内部 `handoff` 对象；老 `user.raceResult` 省略 `handoffDisplayState`）。 */
+function projectRemoteRaceResult(
+  raw: RaceResultPayload,
+  handoff?: RaceResultHandoffState,
+  includeDisplayState = false,
+): RemoteRaceResult {
+  return {
+    raceId: raw.raceId,
+    prompt: raw.prompt,
+    ...(raw.finalPlan !== undefined ? { finalPlan: raw.finalPlan } : {}),
+    version: raw.version,
+    delivered: raw.delivered,
+    ...(raw.overridden !== undefined ? { overridden: raw.overridden } : {}),
+    ...(raw.reopened !== undefined ? { reopened: raw.reopened } : {}),
+    auditPassed: raw.auditPassed,
+    repairRound: raw.repairRound,
+    ...(raw.deliveryKind !== undefined ? { deliveryKind: raw.deliveryKind } : {}),
+    ...(raw.auditStatus !== undefined ? { auditStatus: raw.auditStatus } : {}),
+    ...(raw.auditSummary !== undefined ? { auditSummary: raw.auditSummary } : {}),
+    ...(includeDisplayState
+      ? { handoffDisplayState: deriveRaceResultHandoffDisplayState(handoff) }
+      : {}),
+  };
+}
+
 export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh'): RemoteMessage[] {
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
@@ -519,10 +550,20 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
           selections: selRefs,
           ...pickQueueWebDebugCardFields(raw),
-          raceResult: raw.raceResult,
+          ...(raw.raceResult ? { raceResult: projectRemoteRaceResult(raw.raceResult) } : {}),
         });
         break;
       }
+      case 'race_result':
+        out.push({
+          kind: 'race_result',
+          id: raw.id,
+          turnId: raw.turnId,
+          text: raw.text,
+          createdAt: raw.createdAt,
+          raceResult: projectRemoteRaceResult(raw.raceResult, raw.handoff, true),
+        });
+        break;
       case 'text':
         out.push({
           kind: 'text',
@@ -727,6 +768,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           effort: raw.effort,
         });
         break;
+      default: {
+        const _exhaustive: never = raw;
+        void _exhaustive;
+      }
     }
   }
   return out;
@@ -930,6 +975,11 @@ export function toRemoteRaceDefaults(race: RaceSettings | undefined): RemoteRace
     defaultPreJudgeMode: race?.defaultPreJudgeMode ?? 'off',
     defaultDesignateStrategy: race?.defaultDesignateStrategy,
     defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(race?.defaultMaxRepairRounds),
+    ...(race?.auditRolePresets ? { auditRolePresets: race.auditRolePresets.map((p) => ({ ...p })) } : {}),
+    ...(race?.defaultAuditorPresetIds?.length ? { defaultAuditorPresetIds: [...race.defaultAuditorPresetIds] } : {}),
+    ...(race?.rememberedAuditorPresetIds?.length
+      ? { rememberedAuditorPresetIds: [...race.rememberedAuditorPresetIds] }
+      : {}),
     roles,
   };
 }

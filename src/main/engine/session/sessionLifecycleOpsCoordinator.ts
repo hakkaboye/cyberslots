@@ -53,6 +53,13 @@ import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
 import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
+import {
+  buildHostControlState,
+  formatHostControlUndoRejection,
+  resolveHandoffTakingOverForCall,
+  resolveRaceWriteLockedForCall,
+} from './hostControlState';
+import { resetRaceResultHandoffsAfterUndo } from './sessionRaceResultStore';
 import { assertSessionFileRollbackAllowed } from './sessionAccessGuard';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
@@ -116,6 +123,8 @@ export interface LifecycleOpsHost {
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: Set<string>;
   readonly worktreeOpsBusy?: Set<string>;
+  readonly liveRaceWriteLockKey?: (sessionId: string) => string | undefined;
+  readonly hostHandoffLease?: ReadonlyMap<string, string>;
   readonly retiredPromptMarks: Map<string, Set<string>>;
   readonly recoveredChangeSessions: Set<string>;
   readonly queueCoordinator?: Pick<
@@ -185,6 +194,10 @@ export interface LifecycleOpsHost {
   onSessionClosed: (sessionId: string) => void;
   onSessionArchived?: (sessionId: string) => void;
   onUndoBlockerCleared?: (sessionId: string) => void;
+  onRaceResultCardsReset?: (
+    sessionId: string,
+    cards: readonly Extract<UnifiedMessage, { kind: 'race_result' }>[],
+  ) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
   usageRows: (
@@ -1059,27 +1072,7 @@ export class SessionLifecycleOpsCoordinator {
     const ctrl = this.controlState(sessionId, s);
     const undoDecision = evaluateHostControlCommand(ctrl, 'undo');
     if (!undoDecision.allowed) {
-      switch (undoDecision.reason) {
-        case 'archived':
-          throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
-        case 'status-busy':
-          throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
-        case 'dispatching':
-          throw new Error(
-            L('会话正在投递消息，请稍候再回退', 'Session is dispatching a message — try again shortly'),
-          );
-        case 'undoing':
-          throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
-        case 'compacting':
-          throw new Error(L('压缩进行中，结束后才能回退', 'Compaction is in progress — finish it before undoing'));
-        case 'closing':
-          throw new Error(L('会话正在关闭，请稍候再回退', 'Session is closing — cannot undo'));
-        case 'cancelling':
-          throw new Error(L('会话正在中止，请稍候再回退', 'Session is cancelling — try again shortly'));
-        case 'worktree-busy':
-        default:
-          throw new Error(L('工作区操作进行中，请稍候再回退', 'Workspace operation is busy — try again shortly'));
-      }
+      throw new Error(formatHostControlUndoRejection(undoDecision.reason));
     }
     this.host.undoingSessions.add(sessionId);
     this.bumpChangeRecoveryEpoch(sessionId);
@@ -1131,11 +1124,15 @@ export class SessionLifecycleOpsCoordinator {
           removedUsageRows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
         );
       }
-      const truncated = messages.slice(0, idx);
+      const removedIds = messages.slice(idx).map((m) => m.id);
+      const { messages: truncated, resetCards } = resetRaceResultHandoffsAfterUndo(
+        messages.slice(0, idx),
+        new Set(removedIds),
+      );
       this.host.dropUsageRowCacheEntry(sessionId);
       await this.host.saveMessages(sessionId, truncated);
+      this.host.onRaceResultCardsReset?.(sessionId, resetCards);
       this.host.flushBatchNow();
-      const removedIds = messages.slice(idx).map((m) => m.id);
       const webTarget = this.host.getTarget();
       log.info('session', 'messages truncated broadcast', {
         sessionId,
@@ -1197,17 +1194,19 @@ export class SessionLifecycleOpsCoordinator {
   }
 
   private controlState(sessionId: string, s: LiveSession): HostControlState {
-    return {
+    return buildHostControlState({
       status: s.meta.status,
       closing: this.host.closingSessions.has(sessionId),
       undoing: this.host.undoingSessions.has(sessionId),
-      compacting: this.host.compactingSessions?.has(sessionId) === true,
+      compacting: this.host.compactingSessions?.has(sessionId),
       dispatching: this.host.isDispatching(sessionId),
-      worktreeBusy: this.host.worktreeOpsBusy?.has(sessionId) === true,
-      archived: Boolean(s.meta.archived),
-      locked: Boolean(s.meta.locked),
-      cancelling: this.host.isCancelling?.(sessionId) === true,
-    };
+      worktreeBusy: this.host.worktreeOpsBusy?.has(sessionId),
+      archived: s.meta.archived,
+      locked: s.meta.locked,
+      cancelling: this.host.isCancelling?.(sessionId),
+      raceWriteLocked: resolveRaceWriteLockedForCall(this.host.liveRaceWriteLockKey?.(sessionId)),
+      handoffTakingOver: resolveHandoffTakingOverForCall(this.host.hostHandoffLease?.get(sessionId)),
+    });
   }
 
   async compact(sessionId: string): Promise<void> {
@@ -1257,7 +1256,15 @@ export class SessionLifecycleOpsCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] } = {},
+    extras: {
+      selections?: ChatSelection[];
+      displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
+    } = {},
   ): Promise<boolean> {
     if (!this.host.queueCoordinator) return Promise.reject(new Error('queue coordinator unavailable'));
     return this.host.queueCoordinator.enqueueRemote(sessionId, text, attachments, clientId, goal, extras);

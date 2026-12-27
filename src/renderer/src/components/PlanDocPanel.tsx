@@ -45,6 +45,7 @@ import {
 import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
+import { RaceHorse } from './RaceHorse';
 import { Tip } from './Tip';
 import { dockWidthTransitionClass } from './rightDockWidth';
 import {
@@ -90,6 +91,7 @@ export default function PlanDocPanel({
     return m ? sessionPolicyFor(m).allowWriteControlOps : true;
   });
   const isRaceRole = useRaceStore((s) => s.raceRoleSessionIds.has(sessionId));
+  const isSidechat = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.sidechat === true);
   // 单个原始值 selector（避免 3 次全量消息扫描与对象引用 React #185）。
   const implementStateKey = useChatStore((s) =>
     serializePlanImplementState(
@@ -639,6 +641,7 @@ export default function PlanDocPanel({
           </button>
         )}
         {!archived && allowWriteOps && !implemented && (
+          <>
           <div className={planWt.eligible ? 'flex flex-wrap gap-2' : undefined}>
             {planWt.eligible && (
               <button
@@ -663,6 +666,26 @@ export default function PlanDocPanel({
             </button>
             </Tip>
           </div>
+          {!isRaceRole && !isSidechat && (
+            <Tip content={t('planCritiqueRaceTip')}>
+              <button
+                type="button"
+                data-plan-critique-race=""
+                onClick={() =>
+                  useRaceStore.getState().openSetupWithPrefill({
+                    mode: 'plan_only',
+                    sourcePlan: text,
+                    ...(previewMsgId ? { critiqueSourceMessageId: previewMsgId } : {}),
+                  })
+                }
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1 text-[12px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <RaceHorse size={13} className="shrink-0" />
+                {t('planCritiqueRace')}
+              </button>
+            </Tip>
+          )}
+          </>
         )}
       </div>
     </aside>

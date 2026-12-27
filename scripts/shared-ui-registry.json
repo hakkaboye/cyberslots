@@ -344,6 +344,20 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 160 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RaceAuditVoteSummary",
+      "shared": "src/shared-ui/components/RaceAuditVoteSummaryView.tsx",
+      "desktop": "src/renderer/src/components/race/RaceAuditVoteSummary.tsx",
+      "mobile": "mobile/src/components/race/RaceAuditVoteSummary.tsx",
+      "exports": ["RaceAuditVoteSummaryView"],
+      "publicExports": { "RaceAuditVoteSummary": "RaceAuditVoteSummaryView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入通过/问题数/异常文案",
+        "mobile": "memo 适配器：useT 注入通过/问题数/异常文案"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

@@ -60,7 +60,8 @@ export function sliceRecentTurns(
 
   const isContentTurn = (seg: TurnSegment): boolean => {
     for (let k = seg.start; k < seg.end; k++) {
-      if (messages[k]!.kind !== 'turn_end') return true;
+      const kind = messages[k]!.kind;
+      if (kind !== 'turn_end' && kind !== 'race_result') return true;
     }
     return false;
   };

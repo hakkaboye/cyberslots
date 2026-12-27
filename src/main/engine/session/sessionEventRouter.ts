@@ -488,6 +488,7 @@ export class SessionEventRouter {
         }
       }
       this.host.turnOrdering.retireTurn(sessionId, event.turnId);
+      void this.host.flushPendingRaceDoneMsgs?.(sessionId);
     }
     // turn.ended 在本函数末段才经 trackTurnText 清空 turnOpen；steer.cancelled 与
     // 非运行态 session.status 亦在此统一复检忙闸，防止因早于清理前触发而漏唤醒空闲监听。
@@ -498,6 +499,9 @@ export class SessionEventRouter {
         (event.type === 'session.status' &&
           (event.status === 'idle' || event.status === 'closed' || event.status === 'error')))
     ) {
+      if (event.type === 'session.status') {
+        void this.host.flushPendingRaceDoneMsgs?.(sessionId);
+      }
       this.host.notifyEngineIdleListeners?.(s.meta.engine);
     }
   }

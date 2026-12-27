@@ -255,7 +255,7 @@ describe('Composer 整机 · Plan A 宿主写锁与 RaceToggle 历史/克隆菜�
       unlockBtn!.click();
     });
 
-    expect(useRaceStore.getState().hostLockUnlockedKeys['r-build:building']).toBe(true);
+    expect(useRaceStore.getState().hostLockUnlockedKeys['r-build:full:building:0']).toBe(true);
     expect(lockBanner(container)).toBeNull();
     expect(composerInput(container).getAttribute('contenteditable')).toBe('true');
     expect(composerInput(container).getAttribute('aria-disabled')).toBeNull();

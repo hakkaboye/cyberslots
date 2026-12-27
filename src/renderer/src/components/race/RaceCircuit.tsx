@@ -1,13 +1,17 @@
 /**
- * RaceCircuit — 赛程电路 HUD：六个节点（五阶段 + 📊「统计」终点）+ 连线，
- * 随 RaceStage 点亮；审计节点下方挂一条**修复回环支线**（审计 ⇄ 执行的折返，
- * 原型 loop-path 的纯 CSS 版），可点进逐轮回看。中性配色，进行中节点脉冲。
+ * RaceCircuit — 赛程电路 HUD（4 模式参数化 N 节点）：
+ *  - 节点集与修复回环支线均由 `@shared/raceFlow#RACE_FLOW_SPECS[mode]` 单一真源派生；
+ *  - 双值进度秩 `{ activeIdx, reachedIdx }` 由 `@shared/raceRoleState#resolveRaceCircuitProgress` 统一裁决；
+ *  - 几何：前 N-1 格为 `flex-1`、末位为 `flex-none w-16`（64px），第 i 格圆心位于
+ *    `(100% - 64px) * (i / (N - 1)) + 32px`，回环支线按 `loopEdge` 参数化计算，零硬编码。
  */
 
 import { Check, CircleHelp } from 'lucide-react';
 
 import { Tip } from '../Tip';
-import type { RaceStage } from '@shared/race';
+import { resolveRaceWorkflowMode, type RaceStage, type RaceWorkflowMode } from '@shared/race';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
+import { resolveRaceCircuitProgress } from '@shared/raceRoleState';
 import {
   resolveRaceCircuitNodeAction,
   resolveRaceCircuitNodeStatus,
@@ -16,49 +20,18 @@ import {
 } from '@shared/raceViewModel';
 import { useT, type MsgKey } from '../../i18n';
 
-const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: RaceStage }[] = [
-  { labelKey: 'raceStagePlanning', labelKeyThree: 'raceStagePlanningThree', icon: '⚑', stage: 'planning' },
-  { labelKey: 'raceStageRebuttal', icon: '⚔', stage: 'rebuttal' },
-  { labelKey: 'raceRoleJudge', icon: '⚖', stage: 'judging' },
-  { labelKey: 'raceStageBuilding', icon: '🔨', stage: 'building' },
-  { labelKey: 'raceRoleAuditor', icon: '🛡', stage: 'auditing' },
-  { labelKey: 'raceStageStats', icon: '📊', stage: 'done' },
-];
-
-/** 回环支线的几何。节点行**不是六等分**：前 5 个是 `flex-1`、末位是
- *  `flex-none w-16`（64px，见下方 NODES.map 的 `last:flex-none`）——
- *  故单个格宽 `S = (100% − 64px) / 5`。每格内图标簇（`w-16` = 64px）靠左摆放、
- *  右侧余宽给连线，因此第 `i` 格图标中心在 `i × S + 32px`：
- *    · 执行（i=3）中心 = `(100% − 64px) × 0.6 + 32px`
- *    · 审计（i=4）中心 = `(100% − 64px) × 0.8 + 32px`
- *  支线两侧 `border-x` 各占 1px（`border-box` 向内画），故左边界左移 `0.5px`、
- *  宽度补 `+ 1px`，使两侧上扬虚线描边中线与两图标圆心几何重合。
- *  ⚠️ 别写成 `3.5 × S` 或 `100%/6`：节点不在格内居中，前者会把弧整体右偏 `0.5×S − 32px`。
- *  （手机端 RacePage 用的是 `grid-cols-6` 真等分，那边才用 1/6 口径。） */
-const LOOP_LEFT = 'calc((100% - 64px) * 0.6 + 31.5px)';
-const LOOP_WIDTH = 'calc((100% - 64px) * 0.2 + 1px)';
-
-/** 当前阶段 → 激活节点下标；done → 全部完成（返回节点数）。 */
-function activeIndex(stage: RaceStage): number {
-  switch (stage) {
-    case 'planning':
-      return 0;
-    case 'rebuttal':
-      return 1;
-    case 'judging':
-      return 2;
-    case 'building':
-      return 3;
-    case 'auditing':
-      return 4;
-    case 'repairing':
-      return 3; // 修复 = Builder 节点重新激活 + 回环标记
-    case 'done':
-      return NODES.length;
-    default:
-      return -1;
-  }
-}
+const STAGE_NODE_META: Record<
+  Exclude<RaceStage, 'config'>,
+  { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string }
+> = {
+  planning: { labelKey: 'raceStagePlanning', labelKeyThree: 'raceStagePlanningThree', icon: '⚑' },
+  rebuttal: { labelKey: 'raceStageRebuttal', icon: '⚔' },
+  judging: { labelKey: 'raceRoleJudge', icon: '⚖' },
+  building: { labelKey: 'raceStageBuilding', icon: '🔨' },
+  auditing: { labelKey: 'raceRoleAuditor', icon: '🛡' },
+  repairing: { labelKey: 'raceStageRepairing', icon: '⟲' },
+  done: { labelKey: 'raceStageStats', icon: '📊' },
+};
 
 const AWAITING_TIP_KEY: Record<RaceCircuitAwaitingKind, MsgKey> = {
   decision: 'raceCircuitAwaitingDecisionTip',
@@ -67,6 +40,7 @@ const AWAITING_TIP_KEY: Record<RaceCircuitAwaitingKind, MsgKey> = {
 };
 
 export default function RaceCircuit({
+  mode = 'full',
   stage,
   repairRound,
   repairEnd,
@@ -81,6 +55,7 @@ export default function RaceCircuit({
   onPickRepair,
   onFocusAwaiting,
 }: {
+  mode?: RaceWorkflowMode;
   stage: RaceStage;
   repairRound: number;
   /** 回环已收场时的结局（回看标注用）：通过 / 未通过；live 或未发生过 = 缺省。 */
@@ -101,23 +76,38 @@ export default function RaceCircuit({
   steerBadges?: RaceSteerBadgeSummary;
   /** 提供则节点可点击回看（仅已到达、且不是当前进行中的节点）。 */
   onPick?: (stage: RaceStage) => void;
-  /** 提供则回环弧可点击回看（**仅当有已收笔轮次可看**时才由父层传入 ——
-   *  第 1 轮正在跑时弧线仍展示但不可点）。 */
+  /** 提供则回环弧可点击回看（仅当有已收笔轮次可看时由父层传入）。 */
   onPickRepair?: () => void;
   /** 点击「等待用户确认」节点时回到现场并聚焦定位到对应待交互卡片。 */
   onFocusAwaiting?: (kind: RaceCircuitAwaitingKind) => void;
 }): JSX.Element {
   const t = useT();
-  const active = activeIndex(stage);
+  const resolvedMode = resolveRaceWorkflowMode(mode);
+  const spec = RACE_FLOW_SPECS[resolvedMode];
+  const nodes = spec.circuitStages.map((s) => ({
+    stage: s,
+    ...STAGE_NODE_META[s as Exclude<RaceStage, 'config'>],
+  }));
+  const N = nodes.length;
+  const { activeIdx, reachedIdx } = resolveRaceCircuitProgress(resolvedMode, stage, repairRound);
   const live = stage === 'repairing';
-  // 回环是否已发生过（有轮次）或正在发生：没发生过就整条支线不渲染，
-  // 电路与未引入回环时逐像素一致。
-  const loopShown = repairRound > 0 || live;
+  const loopEdge = spec.loopEdge;
+  const loopMinIdx = loopEdge ? Math.min(loopEdge.from, loopEdge.to) : -1;
+  const loopMaxIdx = loopEdge ? Math.max(loopEdge.from, loopEdge.to) : -1;
+  const hasLoopGeometry = Boolean(loopEdge && loopMinIdx >= 0 && loopMaxIdx > loopMinIdx && N > 1);
+  // 回环是否已发生过（有轮次）或正在发生：仅支持修复回环的模式才渲染。
+  const loopShown = hasLoopGeometry && (repairRound > 0 || live);
   const loopClickable = !!onPickRepair;
+  const loopLeft = hasLoopGeometry
+    ? `calc((100% - 64px) * ${loopMinIdx / (N - 1)} + 31.5px)`
+    : undefined;
+  const loopWidth = hasLoopGeometry
+    ? `calc((100% - 64px) * ${(loopMaxIdx - loopMinIdx) / (N - 1)} + 1px)`
+    : undefined;
   // 回看态：正在看的节点与实际进行节点不同时，给它一道环高亮。
-  const viewIdx = NODES.findIndex((n) => n.stage === viewing);
+  const viewIdx = nodes.findIndex((n) => n.stage === viewing);
   const isReviewing = Boolean(viewingRepair || (viewing !== undefined && viewing !== stage));
-  const viewingNode = !!onPick && !viewingRepair && viewIdx >= 0 && viewIdx !== active;
+  const viewingNode = !!onPick && !viewingRepair && viewIdx >= 0 && viewIdx !== activeIdx;
   const loopLabel = live
     ? t('raceRepairRound', { n: repairRound })
     : `${t('raceRepairRoundHistory', { n: repairRound })}${
@@ -126,12 +116,14 @@ export default function RaceCircuit({
   return (
     <div className="mx-auto w-full max-w-3xl px-6 py-4">
       <div className="flex w-full items-start">
-        {NODES.map((n, i) => {
+        {nodes.map((n, i) => {
           const label = t(n.labelKeyThree && hasRacerC ? n.labelKeyThree : n.labelKey);
           const finished = stage === 'done';
-          const isActive = !finished && active === i;
+          const isActive = !finished && activeIdx === i;
           const nodeStatus = resolveRaceCircuitNodeStatus({
+            mode: resolvedMode,
             stage,
+            repairRound,
             nodeStage: n.stage,
             awaitingKind,
             hasError,
@@ -144,7 +136,9 @@ export default function RaceCircuit({
           const isErrored = nodeStatus === 'error';
           const isInterrupted = nodeStatus === 'interrupted';
           const nodeAction = resolveRaceCircuitNodeAction({
+            mode: resolvedMode,
             stage,
+            repairRound,
             nodeStage: n.stage,
             nodeStatus,
             awaitingKind,
@@ -175,7 +169,7 @@ export default function RaceCircuit({
                 ? t('raceBackToCurrent', { stage: label })
                 : t('raceCircuitViewTitle', { label });
           const steerBadge =
-            n.stage === 'building'
+            n.stage === 'building' || n.stage === 'repairing'
               ? steerBadges?.building
               : n.stage === 'auditing'
                 ? steerBadges?.auditing
@@ -262,16 +256,15 @@ export default function RaceCircuit({
                   </span>
                 </div>
               </Tip>
-              {i < NODES.length - 1 && (
-                <div className={`mt-[17px] h-px flex-1 ${active > i ? 'bg-accent' : 'bg-line'}`} />
+              {i < N - 1 && (
+                <div className={`mt-[17px] h-px flex-1 ${reachedIdx > i ? 'bg-accent' : 'bg-line'}`} />
               )}
             </div>
           );
         })}
       </div>
-      {/* 修复回环支线（审计 → 执行 的折返）。居中落在两节点中心之间，
-          纯百分比定位 —— 不测量、不挂 ResizeObserver。 */}
-      {loopShown && (
+      {/* 修复回环支线：按 `spec.loopEdge` 与节点数 N 参数化落位两节点圆心，纯 CSS 无 ResizeObserver。 */}
+      {loopShown && loopLeft && loopWidth && (
         <div className="relative mt-0.5 h-9 w-full">
           <Tip content={loopClickable ? t('raceRepairLoopTitle') : ''}>
             <div
@@ -289,7 +282,7 @@ export default function RaceCircuit({
                   : undefined
               }
               className={`absolute flex flex-col items-center ${loopClickable ? 'cursor-pointer' : ''}`}
-              style={{ left: LOOP_LEFT, width: LOOP_WIDTH }}
+              style={{ left: loopLeft, width: loopWidth }}
             >
               <div
                 className={`h-3 w-full rounded-b-[10px] border-x border-b border-dashed transition ${

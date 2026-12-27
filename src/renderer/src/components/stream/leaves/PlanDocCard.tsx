@@ -31,6 +31,7 @@ import { BrandSpinner } from '../../brand';
 import ColumnOverlay from '../../ColumnOverlay';
 import MdLink from '../../MdLink';
 import { MdRender } from '../../MdRender';
+import { RaceHorse } from '../../RaceHorse';
 import { Tip } from '../../Tip';
 
 /** Plan 模式产出的计划文档 — codex 桌面版同款交互：卡片内直接渲染 md
@@ -144,6 +145,26 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
     implementing,
   });
   const isolateBusy = isolateActionBusy || planWt.busy || implementing;
+  const critiqueButton =
+    allowWriteOps && !msg.streaming && !isRaceRole && !isSidechat && !archived && !msg.planImplemented && (
+      <Tip content={t('planCritiqueRaceTip')}>
+        <button
+          type="button"
+          data-plan-critique-race=""
+          onClick={() =>
+            useRaceStore.getState().openSetupWithPrefill({
+              mode: 'plan_only',
+              sourcePlan: msg.text,
+              critiqueSourceMessageId: msg.id,
+            })
+          }
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <RaceHorse size={13} className="shrink-0" />
+          {t('planCritiqueRace')}
+        </button>
+      </Tip>
+    );
   const implementButton = allowWriteOps && !msg.streaming && !isRaceRole && !msg.planImplemented && (
     <Tip content={implementTipKey ? t(implementTipKey) : undefined} disabled={!implementTipKey}>
     <button
@@ -255,10 +276,11 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
           />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg-panel to-transparent" />
         </div>
-        {/* 卡片内底部：在 Worktree 中实施（可选） + 按此计划实施（点击不触发卡片展开预览） */}
-        {(isolateButton || implementButton) && (
+        {/* 卡片内底部：多模型审辩（无框幽灵） + 在 Worktree 中实施（可选） + 按此计划实施 */}
+        {(critiqueButton || isolateButton || implementButton) && (
           <div className="border-t border-line px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
             <div className="flex flex-wrap items-center justify-end gap-2">
+              {critiqueButton}
               {isolateButton}
               {implementButton}
             </div>

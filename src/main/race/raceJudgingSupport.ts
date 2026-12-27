@@ -5,6 +5,7 @@
  */
 
 import {
+  raceFlowSpec,
   resolveRoleMode,
   type RaceAdoptDecision,
   type RaceAdoptStrategy,
@@ -283,12 +284,13 @@ export async function runRacePreJudge(ctx: RaceJudgingSupportHost, g: RaceGroup)
       plan: art[ctx.planKeyOf(r)] ?? '',
       rebuttal: art[ctx.rebutKeyOf(r)] ?? '',
     }));
+    const subjectOpts = g.planSubject?.trim() ? { planSubject: g.planSubject } : undefined;
     const turnPromise = ctx.runTurnWithRetry(
       g,
       'preJudge',
       sessionId,
       withGuard(
-        preJudgePrompt(taskWithRaceContext(g), racers, (g.eliminated ?? []).map((r) => ctx.racerLetter(r))),
+        preJudgePrompt(taskWithRaceContext(g), racers, (g.eliminated ?? []).map((r) => ctx.racerLetter(r)), subjectOpts),
         ctx.needsGuard('preJudge', cfg),
       ),
       cfg,
@@ -321,6 +323,7 @@ export async function runRacePreJudge(ctx: RaceJudgingSupportHost, g: RaceGroup)
   const parsed = parsePreJudgeRecommendation(
     out,
     ctx.racersOf(g).map((r) => ctx.racerLetter(r)),
+    { hasSourcePlan: Boolean(g.planSubject?.trim()) },
   );
   if (!parsed) {
     fallBackRacePreJudge(ctx, g, L('AI 初审输出无法解析', 'AI pre-judge output unparseable'), myGen);
@@ -383,6 +386,7 @@ export async function runRaceFuse(ctx: RaceJudgingSupportHost, g: RaceGroup): Pr
     if (g.sessions.judge !== judgeId) throw roleSessionLostError('judge');
     const cfg = g.roles.judge;
     const art = g.artifacts ?? {};
+    const subjectOpts = g.planSubject?.trim() ? { planSubject: g.planSubject } : undefined;
     const turnPromise = ctx.runTurnWithRetry(
       g,
       'judge',
@@ -398,6 +402,7 @@ export async function runRaceFuse(ctx: RaceJudgingSupportHost, g: RaceGroup): Pr
           adopt.strategy,
           adopt.comment,
           (g.eliminated ?? []).map((r) => ctx.racerLetter(r)),
+          subjectOpts,
         ),
         ctx.needsGuard('judge', cfg),
       ),
@@ -465,9 +470,12 @@ export async function runRaceFuse(ctx: RaceJudgingSupportHost, g: RaceGroup): Pr
   if (judgingAborted(ctx, g, myGen, adopt)) return;
   const res = ctx.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
   if (!res.changed) return;
-  // 全自动 / 指定选手模式：跳过批注定稿，直接进 builder（审计兜底）。
+  // 全自动 / 指定选手模式：跳过批注定稿。
+  // `plan_only`（finalizeAs === 'done_plan'）纯只读直接收官，不检查同工作区写冲突；
+  // 其余模式进 builder 前须校验写冲突。
   if (g.preJudgeMode === 'auto' || g.preJudgeMode === 'designate') {
-    if (ctx.hasSameCwdWriteConflict(g)) {
+    const isPlanOnly = raceFlowSpec(g.mode).finalizeAs === 'done_plan';
+    if (!isPlanOnly && ctx.hasSameCwdWriteConflict(g)) {
       log.warn('race', 'auto finalize braked due to same-cwd write conflict', { raceId: g.id, cwd: g.cwd });
       ctx.commitTransition(
         g,

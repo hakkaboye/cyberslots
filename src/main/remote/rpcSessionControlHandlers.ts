@@ -75,6 +75,7 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
   const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
   const goal = params.goal === true;
+  const bypassRaceHostLockKey = optStr(params.bypassRaceHostLockKey, 200);
   const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, host.deps.settings);
   if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
@@ -95,6 +96,8 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
       ...(selections.length ? { selections } : {}),
       ...(xagentDispatch ? { xagentDispatch } : {}),
       ...(sessionLinks ? { sessionLinks } : {}),
+      ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+      raceHandoffEligible: true,
     });
   } catch (err) {
     log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
@@ -145,6 +148,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
   ];
   const engineText = (selections.length ? serializeSelections(selections, mainLang()) : '') + text;
+  const bypassRaceHostLockKey = optStr(params.bypassRaceHostLockKey, 200);
   const steered = await wrapAppRpc(() => host.apps.sessionDispatch.steer({
     sessionId: meta.id,
     text: engineText,
@@ -153,6 +157,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     ...(selections.length ? { displayText: text, selections } : {}),
     ...(xagentDispatch ? { xagentDispatch } : {}),
     ...(sessionLinks ? { sessionLinks } : {}),
+    ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
   }));
   const held = !steered && sessions.isUserStopped?.(meta.id) === true;
   const outcome: RemoteSteerQueuedOutcome = steered ? 'steered' : held ? 'held' : 'rejected';

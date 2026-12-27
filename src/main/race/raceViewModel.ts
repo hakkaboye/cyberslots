@@ -11,17 +11,21 @@
  *    终态跃迁零延迟立即推送。
  */
 
-import type { RaceEvent, RaceGroup, RaceRole } from '@shared/race';
+import type { RaceAuditResult, RaceEvent, RaceGroup, RaceRole } from '@shared/race';
 import {
-  RACE_ROLES,
+  AUDITOR_ROLES,
+  RACE_RUNTIME_ROLES,
   hasAuditBody,
+  isSteerableRole,
   isTerminalStage,
   isWorkStage,
   raceOutcome,
   raceRoleSupportsNativeSteer,
   roleStageAccumulatedMs,
   stageAccumulatedMs,
+  type AuditorRole,
 } from '@shared/race';
+import type { RaceSubAuditSummary } from '@shared/raceAuditRoles';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import {
@@ -44,6 +48,61 @@ import type { SessionQueryPort } from '../app/sessionPort';
 export type ClaudeAliasModelMap = Record<string, { actualId: string; label?: string }>;
 export type ReadClaudeAliasesFn = () => ClaudeAliasModelMap;
 
+function stripAuditBodies(audit: RaceAuditResult): RaceAuditResult {
+  return {
+    passed: audit.passed,
+    issues: audit.issues,
+    ...(audit.issuesTruncated ? { issuesTruncated: true } : {}),
+    ...(audit.subAudits?.length
+      ? {
+          subAudits: audit.subAudits.map((s) => {
+            const { body: _body, ...rest } = s;
+            return rest;
+          }),
+        }
+      : {}),
+  };
+}
+
+function projectAuditSummary(audit: RaceAuditResult): {
+  passed: boolean;
+  issues: string[];
+  issuesTruncated?: boolean;
+  hasBody: boolean;
+  subAudits?: RaceSubAuditSummary[];
+} {
+  return {
+    passed: audit.passed,
+    issues: audit.issues,
+    ...(audit.issuesTruncated ? { issuesTruncated: true } : {}),
+    hasBody: hasAuditBody(audit.body),
+    ...(audit.subAudits?.length
+      ? {
+          subAudits: audit.subAudits.map((s) => ({
+            role: s.role,
+            ...(s.presetId ? { presetId: s.presetId } : {}),
+            ...(s.label ? { label: s.label } : {}),
+            passed: s.passed,
+            issues: s.issues,
+            ...(s.issuesTruncated ? { issuesTruncated: true } : {}),
+            hasBody: hasAuditBody(s.body),
+            ...(s.fault ? { fault: s.fault } : {}),
+          })),
+        }
+      : {}),
+  };
+}
+
+function collectPendingSubAuditBodies(g: RaceGroup): Partial<Record<AuditorRole, string>> | undefined {
+  if (!g.pendingSubAudits) return undefined;
+  const out: Partial<Record<AuditorRole, string>> = {};
+  for (const role of AUDITOR_ROLES) {
+    const body = g.pendingSubAudits[role]?.body;
+    if (typeof body === 'string') out[role] = body;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 const ROLE_SUMMARY_CACHE_MAX = 512;
 const DEFAULT_COALESCE_WINDOW_MS = 250;
 
@@ -54,6 +113,10 @@ const IMMEDIATE_EVENT_TYPES = new Set<string>([
   'race.artifacts',
   'race.finalPlan',
   'race.audit',
+  'race.auditSubRecorded',
+  'race.auditSlotFault',
+  'race.auditorEliminated',
+  'race.auditorRoster',
   'race.repair',
   'race.bgDrain',
   'race.steerPending',
@@ -248,7 +311,7 @@ function projectRoleView(
       ? claudeLabels?.[cfg.modelId] ?? cfg.modelId
       : cfg?.modelId || undefined;
 
-  const rawPendingSteers = role === 'builder' || role === 'auditor' ? g.pendingSteers?.[role] : undefined;
+  const rawPendingSteers = isSteerableRole(role) ? g.pendingSteers?.[role] : undefined;
   const pendingSteers = rawPendingSteers?.length
     ? rawPendingSteers.map((item) => {
         const elapsedMs =
@@ -262,10 +325,9 @@ function projectRoleView(
         return { ...item, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
       })
     : undefined;
-  const steerNative =
-    role === 'builder' || role === 'auditor'
-      ? raceRoleSupportsNativeSteer(cfg?.engine, meta?.capabilities?.steer)
-      : undefined;
+  const steerNative = isSteerableRole(role)
+    ? raceRoleSupportsNativeSteer(cfg?.engine, meta?.capabilities?.steer)
+    : undefined;
   let builderChangeSummary: ReturnType<NonNullable<SessionQueryPort['sessionTouchedSummary']>>;
   if (
     role === 'builder' &&
@@ -338,7 +400,8 @@ export function buildRaceViewModel(
   const roles: Partial<Record<RaceRole, RaceViewRoleConfig>> = {};
   const roleViews: Partial<Record<RaceRole, RaceRoleViewModel>> = {};
 
-  for (const role of RACE_ROLES) {
+  for (const role of RACE_RUNTIME_ROLES) {
+    if (role === 'preJudge') continue;
     const cfg = g.roles[role];
     if (cfg) {
       roles[role] = {
@@ -349,6 +412,7 @@ export function buildRaceViewModel(
         ...(role === 'builder' && g.sessions.builder ? { presetLocked: true } : {}),
       };
     }
+    if (!cfg && !g.sessions[role] && (role === 'auditor2' || role === 'auditor3')) continue;
     roleViews[role] = projectRoleView(
       g,
       role,
@@ -432,12 +496,17 @@ export function buildRaceViewModel(
   return {
     head,
     id: g.id,
+    mode: staticMeta.mode,
     prompt: g.prompt,
+    ...(staticMeta.hasSourcePlan ? { hasSourcePlan: true, ...(staticMeta.sourcePlanChars !== undefined ? { sourcePlanChars: staticMeta.sourcePlanChars } : {}) } : {}),
+    ...(g.continuation ? { continuation: g.continuation } : {}),
+    ...(g.auditWorkspaceMoved ? { auditWorkspaceMoved: true } : {}),
     ...(staticMeta.cwdGroupId ? { cwdGroupId: staticMeta.cwdGroupId } : {}),
     ...(includeBodies ? { cwd: g.cwd, ...(options.workspace ? { workspace: options.workspace } : {}) } : {}),
     parentSessionId: g.parentSessionId,
     stage: g.stage,
     circuitRank: staticMeta.circuitRank,
+    circuitActiveRank: staticMeta.circuitActiveRank,
     fillRank: staticMeta.fillRank,
     stageClock: {
       running: stageRunning,
@@ -480,38 +549,30 @@ export function buildRaceViewModel(
     hasFinalPlan: staticMeta.hasFinalPlan,
     ...(g.audit
       ? {
-          audit: {
-            passed: g.audit.passed,
-            issues: g.audit.issues,
-            ...(g.audit.issuesTruncated ? { issuesTruncated: true } : {}),
-            hasBody: hasAuditBody(g.audit.body),
-          },
+          audit: projectAuditSummary(g.audit),
         }
       : {}),
     ...(g.auditOverridden ? { auditOverridden: true } : {}),
+    ...(staticMeta.auditRoleBindings ? { auditRoleBindings: staticMeta.auditRoleBindings } : {}),
+    ...(staticMeta.eliminatedAuditors ? { eliminatedAuditors: staticMeta.eliminatedAuditors } : {}),
+    ...(staticMeta.auditSlotFaults ? { auditSlotFaults: staticMeta.auditSlotFaults } : {}),
+    ...(staticMeta.auditActiveCount !== undefined
+      ? { auditActiveCount: staticMeta.auditActiveCount, auditSettledCount: staticMeta.auditSettledCount ?? 0 }
+      : {}),
     repairRound: g.repairRound,
     maxRepairRounds: g.maxRepairRounds,
     ...(g.repairHistory
       ? {
           repairHistory: includeBodies
             ? g.repairHistory
-            : g.repairHistory.map((r) => ({
-                ...r,
-                trigger: {
-                  passed: r.trigger.passed,
-                  issues: r.trigger.issues,
-                  ...(r.trigger.issuesTruncated ? { issuesTruncated: true } : {}),
-                },
-                ...(r.outcome
-                  ? {
-                      outcome: {
-                        passed: r.outcome.passed,
-                        issues: r.outcome.issues,
-                        ...(r.outcome.issuesTruncated ? { issuesTruncated: true } : {}),
-                      },
-                    }
-                  : {}),
-              })),
+            : g.repairHistory.map((r) => {
+                const { builderReplySummary: _reply, ...rest } = r;
+                return {
+                  ...rest,
+                  trigger: stripAuditBodies(r.trigger),
+                  ...(r.outcome ? { outcome: stripAuditBodies(r.outcome) } : {}),
+                };
+              }),
         }
       : {}),
     ...(staticMeta.repairReviewRound !== undefined ? { repairReviewRound: staticMeta.repairReviewRound } : {}),
@@ -539,8 +600,11 @@ export function buildRaceViewModel(
             ...(g.finalPlan !== undefined ? { finalPlan: g.finalPlan } : {}),
             ...(g.annotations.length > 0 ? { annotations: [...g.annotations] } : {}),
             ...(typeof g.audit?.body === 'string' ? { auditBody: g.audit.body } : {}),
+            ...(g.audit?.subAudits?.length ? { auditSubAudits: g.audit.subAudits } : {}),
+            ...(collectPendingSubAuditBodies(g) ? { pendingSubAuditBodies: collectPendingSubAuditBodies(g) } : {}),
             ...(g.preJudgeRecommendation?.detail !== undefined ? { preJudgeDetail: g.preJudgeRecommendation.detail } : {}),
             ...(g.contextSeed !== undefined ? { contextSeed: g.contextSeed } : {}),
+            ...(g.planSubject !== undefined ? { sourcePlan: g.planSubject } : {}),
             ...(g.designateComment ? { designateComment: g.designateComment } : {}),
           },
         }

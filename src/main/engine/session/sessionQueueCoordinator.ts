@@ -14,7 +14,13 @@ import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import type { OutboxStore } from '../../outbox/OutboxStore';
 import type { OutboxEnqueueInput, OutboxMoveDirection } from '../../outbox/types';
-import { evaluateHostControlCommand, type HostControlState } from '../ir';
+import { evaluateHostControlCommand } from '../ir';
+import {
+  buildHostControlState,
+  formatHostControlPromptRejection,
+  resolveHandoffTakingOverForCall,
+  resolveRaceWriteLockedForCall,
+} from './hostControlState';
 import type { CommandCausalityTracker } from './commandCausality';
 import type { LiveSession } from './sessionTypes';
 
@@ -49,6 +55,8 @@ export interface QueueCoordinatorHost {
   isAccountHandovering?(sessionId: string): boolean;
   isCancelling?(sessionId: string): boolean;
   isCompacting?(sessionId: string): boolean;
+  liveRaceWriteLockKey?(sessionId: string): string | undefined;
+  readonly hostHandoffLease?: ReadonlyMap<string, string>;
   worktreeOpBlocking(sessionId: string): boolean;
   hasActiveTurnRetry(sessionId: string): boolean;
   isShuttingDown(): boolean;
@@ -69,6 +77,8 @@ export interface QueueCoordinatorHost {
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
       dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -89,6 +99,7 @@ export interface QueueCoordinatorHost {
     commandId?: string,
     webDebugCard?: WebDebugCard,
     sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
@@ -98,7 +109,7 @@ export interface QueueCoordinatorHost {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
-    extras?: { selections?: ChatSelection[]; displayText?: string },
+    extras?: { selections?: ChatSelection[]; displayText?: string; bypassRaceHostLockKey?: string },
   ): Promise<void>;
   onQueueConsumed?(sessionId: string, item: QueuedMessage): void;
   onUserSteerAccepted?(sessionId: string): void;
@@ -236,17 +247,29 @@ export class SessionQueueCoordinator {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] } = {},
+    extras: {
+      selections?: ChatSelection[];
+      displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
+    } = {},
   ): Promise<boolean> {
     this.enqueue({
       sessionId,
       id: clientId,
       clientId,
       text,
+      displayText: extras.displayText,
       attachments,
       selections: extras.selections?.length ? extras.selections : undefined,
       xagentDispatch: extras.xagentDispatch,
       sessionLinks: extras.sessionLinks?.length ? extras.sessionLinks : undefined,
+      dispatchContext: extras.dispatchContext,
+      bypassRaceHostLockKey: extras.bypassRaceHostLockKey,
+      raceHandoffEligible: extras.raceHandoffEligible,
       goal: goal || undefined,
     });
     return true;
@@ -352,24 +375,30 @@ export class SessionQueueCoordinator {
 
     // Idle fallback: send directly as a normal turn (or goal), removing from queue only after dispatch reaches engine.
     if (!busy) {
-      const idleControlState: HostControlState = {
+      const userBypassKey = item.source === undefined ? item.bypassRaceHostLockKey : undefined;
+      const idleControlState = buildHostControlState({
         status: s.meta.status,
         closing: this.host.isClosing(sessionId),
         undoing: this.host.isUndoing(sessionId),
-        compacting: this.host.isCompacting?.(sessionId) === true,
+        compacting: this.host.isCompacting?.(sessionId),
         dispatching: this.host.isDispatching(sessionId),
         worktreeBusy: this.host.worktreeOpBlocking(sessionId),
-        archived: Boolean(s.meta.archived),
-        locked: Boolean(s.meta.locked),
-        cancelling: this.host.isCancelling?.(sessionId) === true,
-      };
+        archived: s.meta.archived,
+        locked: s.meta.locked,
+        cancelling: this.host.isCancelling?.(sessionId),
+        raceWriteLocked: resolveRaceWriteLockedForCall(this.host.liveRaceWriteLockKey?.(sessionId), userBypassKey),
+        handoffTakingOver: resolveHandoffTakingOverForCall(this.host.hostHandoffLease?.get(sessionId)),
+      });
       const idleDecision = evaluateHostControlCommand(idleControlState, 'prompt');
       if (!idleDecision.allowed) {
         return {
           sessionId,
           items: list,
           outcome: 'rejected',
-          error: L('会话正在处理压缩或回退，请稍候', 'Session is busy with compaction or rollback — please wait'),
+          error:
+            idleDecision.reason === 'race-write-locked' || idleDecision.reason === 'handoff-taking-over'
+              ? formatHostControlPromptRejection(idleDecision.reason)
+              : L('会话正在处理压缩或回退，请稍候', 'Session is busy with compaction or rollback — please wait'),
         };
       }
       this.userStopLatch.delete(sessionId);
@@ -377,10 +406,13 @@ export class SessionQueueCoordinator {
         if (item.goal) {
           const engineGoal = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
           const display = item.displayText ?? item.text;
-          const goalExtras = item.selections?.length
-            ? { selections: item.selections, displayText: display }
-            : display !== item.text
-              ? { displayText: display }
+          const goalExtras =
+            item.selections?.length || display !== item.text || userBypassKey
+              ? {
+                  ...(item.selections?.length ? { selections: item.selections } : {}),
+                  ...(item.selections?.length || display !== item.text ? { displayText: display } : {}),
+                  ...(userBypassKey ? { bypassRaceHostLockKey: userBypassKey } : {}),
+                }
               : undefined;
           await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
@@ -410,6 +442,8 @@ export class SessionQueueCoordinator {
               ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
               ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
               ...(item.dispatchContext ? { dispatchContext: item.dispatchContext } : {}),
+              ...(userBypassKey ? { bypassRaceHostLockKey: userBypassKey } : {}),
+              ...(item.source === undefined && item.raceHandoffEligible ? { raceHandoffEligible: true } : {}),
               displayText: item.displayText ?? item.text,
             },
             'dispatch',
@@ -483,6 +517,7 @@ export class SessionQueueCoordinator {
         item.commandId,
         item.webDebugCard,
         item.sessionLinks,
+        item.source === undefined ? item.bypassRaceHostLockKey : undefined,
       );
     } catch (err) {
       if (isXAgentDispatchUnavailableError(err)) {
@@ -920,7 +955,7 @@ export class SessionQueueCoordinator {
     if (!s) return;
     if (s.meta.archived) return;
 
-    const blockedBy = this.blockReason(sessionId, s);
+    const blockedBy = this.blockReason(sessionId, s, nextItem);
     if (blockedBy) {
       log.debug('session', 'outbox dispatch blocked', { sessionId, blockedBy, noRetry: opts?.noRetry === true });
       if (opts?.noRetry && !wantsResume) return;
@@ -959,7 +994,7 @@ export class SessionQueueCoordinator {
       }
       if (this.blockedHeadBySession.get(sessionId) === head.id) return;
       if (currentSession.meta.archived) return;
-      if (this.blockReason(sessionId, currentSession)) {
+      if (this.blockReason(sessionId, currentSession, head)) {
         if (!opts?.noRetry || fireWantsResume) this.tryDispatchNext(sessionId);
         return;
       }
@@ -1000,9 +1035,16 @@ export class SessionQueueCoordinator {
     this.inFlightPreAccept.set(sessionId, { itemId: item.id, commandId: item.commandId });
     let advanceQueueAfterDrop = false;
     try {
+      const userBypassKey = item.source === undefined ? item.bypassRaceHostLockKey : undefined;
       if (item.goal) {
         const engineGoal = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
-        const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
+        const goalExtras =
+          item.selections?.length || userBypassKey
+            ? {
+                ...(item.selections?.length ? { selections: item.selections, displayText: item.text } : {}),
+                ...(userBypassKey ? { bypassRaceHostLockKey: userBypassKey } : {}),
+              }
+            : undefined;
         await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, confirmAccepted, goalExtras);
         confirmAccepted();
         return;
@@ -1056,6 +1098,8 @@ export class SessionQueueCoordinator {
           ...(item.sessionLinks?.length ? { sessionLinks: item.sessionLinks } : {}),
           ...(item.sessionLink ? { sessionLink: item.sessionLink } : {}),
           ...(item.dispatchContext ? { dispatchContext: item.dispatchContext } : {}),
+          ...(userBypassKey ? { bypassRaceHostLockKey: userBypassKey } : {}),
+          ...(item.source === undefined && item.raceHandoffEligible ? { raceHandoffEligible: true } : {}),
           displayText: item.displayText ?? item.text,
         },
         undefined,
@@ -1108,23 +1152,28 @@ export class SessionQueueCoordinator {
     }
   }
 
-  private blockReason(sessionId: string, s: LiveSession): string | null {
+  private blockReason(sessionId: string, s: LiveSession, headItem?: QueuedMessage): string | null {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.starting) return 'status';
     if (this.host.isAccountHandovering?.(sessionId)) return 'handovering';
     if (this.queueDispatchArmed.has(sessionId)) return 'armed';
     if (this.host.isDispatching(sessionId)) return 'dispatching';
+    // 仅纯用户项（source === undefined）可凭与 live 权威写锁键严格等值的 bypassRaceHostLockKey 放行；
+    // cron / auto 项永不放行；阶段/轮次推进或重启后锁键变化即自动失配重拦。
+    const headBypassKey = headItem && headItem.source === undefined ? headItem.bypassRaceHostLockKey : undefined;
     const decision = evaluateHostControlCommand(
-      {
+      buildHostControlState({
         status: s.meta.status,
         closing: this.host.isClosing(sessionId),
         undoing: this.host.isUndoing(sessionId),
-        compacting: this.host.isCompacting?.(sessionId) === true,
+        compacting: this.host.isCompacting?.(sessionId),
         dispatching: this.host.isDispatching(sessionId),
         worktreeBusy: this.host.worktreeOpBlocking(sessionId),
-        archived: Boolean(s.meta.archived),
-        locked: Boolean(s.meta.locked),
-        cancelling: this.host.isCancelling?.(sessionId) === true,
-      },
+        archived: s.meta.archived,
+        locked: s.meta.locked,
+        cancelling: this.host.isCancelling?.(sessionId),
+        raceWriteLocked: resolveRaceWriteLockedForCall(this.host.liveRaceWriteLockKey?.(sessionId), headBypassKey),
+        handoffTakingOver: resolveHandoffTakingOverForCall(this.host.hostHandoffLease?.get(sessionId)),
+      }),
       'prompt',
     );
     if (!decision.allowed) return decision.reason;

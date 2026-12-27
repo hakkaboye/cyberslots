@@ -18,7 +18,13 @@ import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch, sanitizeCliSettings, sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { DEFAULT_MAX_REPAIR_ROUNDS, sanitizeRaceMaxRepairRounds } from '@shared/race';
-import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
+import {
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  migrateAuditorDefaultToGeneralPreset,
+  sanitizeAuditRolePresets,
+  sanitizeAuditorPresetIds,
+} from '@shared/raceAuditRoles';
+import { RACE_DEFAULT_ROLES, mergeRaceSettingsPatch, sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import { DEFAULT_SESSION_LINK_SETTINGS, sanitizeSessionLinkSettings } from '@shared/sessionLink';
@@ -318,8 +324,14 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   // SessionManager.buildAdapter 抛「未知引擎」（且角色会话已按 omp 迁移时，
   // 只读角色会因旧引擎名误判 planMode 而漏挂 READONLY_GUARD）。
   // 非法/未知引擎回落该角色默认并留痕（与其它设置消毒同口径）。
+  const rawRaceRolesFiltered =
+    s.race?.roles && typeof s.race.roles === 'object' && !Array.isArray(s.race.roles)
+      ? Object.fromEntries(
+          Object.entries(s.race.roles).filter(([role]) => (RACE_DEFAULT_ROLES as readonly string[]).includes(role)),
+        )
+      : s.race?.roles;
   const raceRoles = sanitizePersistedRaceRoles(
-    s.race?.roles,
+    rawRaceRolesFiltered,
     DEFAULTS.race.roles,
     DEFAULTS.race.roles.racerA?.engine ?? 'codex',
     {
@@ -329,6 +341,23 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         log.warn('settings', 'race role engine unknown, falling back to default', { role, engine, fallback, phase: 'migrate' }),
     },
   );
+  const sanitizedAuditPresets = sanitizeAuditRolePresets(s.race?.auditRolePresets, {
+    onLegacyMigrated: (id) =>
+      log.info('settings', 'race audit preset engine migrated: omp-rpc -> omp', { id, phase: 'migrate' }),
+    onUnknownEngine: (id, engine) =>
+      log.warn('settings', 'race audit preset engine unknown, clearing binding', { id, engine, phase: 'migrate' }),
+  });
+  const { auditRolePresets } = migrateAuditorDefaultToGeneralPreset(sanitizedAuditPresets, raceRoles.auditor);
+  const defaultAuditorPresetIds = sanitizeAuditorPresetIds(s.race?.defaultAuditorPresetIds, auditRolePresets, {
+    allowDuplicates: false,
+    minCount: 1,
+    fallbackToGeneral: true,
+  });
+  const rememberedAuditorPresetIds = sanitizeAuditorPresetIds(s.race?.rememberedAuditorPresetIds, auditRolePresets, {
+    allowDuplicates: false,
+    minCount: 0,
+    fallbackToGeneral: false,
+  });
 
   // ── 文档附件模型级覆盖的引擎 id 正名（幂等；必须早于 sanitizeDocumentAttachments）──
   // sanitizeDocumentAttachments 按 ENGINE_IDS 过滤条目 —— 旧 `omp-rpc` 条目会在加载时
@@ -442,6 +471,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         s.race?.defaultMaxRepairRounds,
         DEFAULTS.race.defaultMaxRepairRounds ?? DEFAULT_MAX_REPAIR_ROUNDS,
       ),
+      auditRolePresets,
+      defaultAuditorPresetIds: defaultAuditorPresetIds.length ? defaultAuditorPresetIds : [DEFAULT_BUILTIN_AUDIT_PRESET_ID],
+      ...(rememberedAuditorPresetIds.length ? { rememberedAuditorPresetIds } : {}),
       worktreeIsolation:
         typeof s.race?.worktreeIsolation === 'boolean' ? s.race.worktreeIsolation : DEFAULTS.race.worktreeIsolation,
       diffReview: typeof s.race?.diffReview === 'boolean' ? s.race.diffReview : DEFAULTS.race.diffReview,
@@ -586,18 +618,36 @@ function normalizeLegacyEngineIdsInPatch(patch: SettingsWritePatch): SettingsWri
     });
     if (touched) out.documentAttachments = { ...out.documentAttachments, overrides };
   }
-  if (out.race && out.race.roles && typeof out.race.roles === 'object') {
+  if (out.race && (out.race.roles || out.race.auditRolePresets)) {
+    const nextRace: AppSettings['race'] = { ...out.race };
     let touched = false;
-    const roles: Record<string, RaceRoleDefaultSetting> = {};
-    for (const [role, cfg] of Object.entries(out.race.roles)) {
-      if (cfg && (cfg.engine as string) === legacy) {
-        roles[role] = { ...cfg, engine: 'omp' };
+    if (nextRace.roles && typeof nextRace.roles === 'object') {
+      const roles: Record<string, RaceRoleDefaultSetting> = {};
+      for (const [role, cfg] of Object.entries(nextRace.roles)) {
+        if (cfg && (cfg.engine as string) === legacy) {
+          roles[role] = { ...cfg, engine: 'omp' };
+          touched = true;
+        } else {
+          roles[role] = cfg;
+        }
+      }
+      if (touched) nextRace.roles = roles;
+    }
+    if (Array.isArray(nextRace.auditRolePresets)) {
+      let presetTouched = false;
+      const presets = nextRace.auditRolePresets.map((p) => {
+        if (p && typeof p === 'object' && (p.defaultEngine as string | undefined) === legacy) {
+          presetTouched = true;
+          return { ...p, defaultEngine: 'omp' as const };
+        }
+        return p;
+      });
+      if (presetTouched) {
+        nextRace.auditRolePresets = presets;
         touched = true;
-      } else {
-        roles[role] = cfg;
       }
     }
-    if (touched) out.race = { ...out.race, roles };
+    if (touched) out.race = nextRace as AppSettings['race'];
   }
   return out;
 }
@@ -822,6 +872,16 @@ export class SettingsStore {
     // Composer 位置偏好按设备/引擎/动作增量合并：整字段覆盖会洗掉另一端改的其它引擎。
     if (patch.composerLayout !== undefined) {
       clean.composerLayout = mergeComposerLayout(this.get().composerLayout, patch.composerLayout);
+    }
+    // 赛马设置统一走 mergeRaceSettingsPatch（覆盖桌面布尔位、角色默认与审计角色预设/删除命令）。
+    if (patch.race !== undefined) {
+      const mergedRace = mergeRaceSettingsPatch(before.race, patch.race);
+      if (mergedRace) {
+        clean.race = mergedRace;
+      } else {
+        log.warn('settings', 'invalid race settings patch ignored');
+        clean.race = before.race;
+      }
     }
     // 身份字段拆分写 remote-identity.json（settings.json 落盘投影由 persist 剥离）。
     if (clean.remote) {

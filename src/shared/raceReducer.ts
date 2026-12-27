@@ -10,14 +10,18 @@
  */
 
 import type {
+  AuditorRole,
   RaceAdoptStrategy,
   RaceArtifacts,
   RaceAuditResult,
+  RaceAuditRoleBinding,
+  RaceAuditSlotFault,
   RaceEvent,
   RaceGroup,
   RaceOutcome,
   RacePendingSteer,
   RacePendingSteerReturnReason,
+  RacePendingSubAudit,
   RacePreJudgeMode,
   RacePreJudgeRecommendation,
   RaceRepairDecision,
@@ -29,7 +33,7 @@ import type {
   RaceSteerableRole,
   RacerRole,
 } from './race';
-import { RACER_ROLES, strategyTargetRacer } from './race';
+import { RACER_ROLES, activeAuditorRoles, isAuditorRole, isSteerableRole, strategyTargetRacer } from './race';
 import { preJudgeModeHasRole } from './raceSpec';
 import { updatePreparingRoles } from './raceRoleState';
 import {
@@ -46,8 +50,11 @@ import {
   STEERABLE_ROLES,
   appendStageNotes,
   appendUniqueId,
+  clearAuditorStageNotes,
   clearStageNotesForRole,
   nextRevision,
+  reduceAuditorEliminate,
+  reduceAuditorSetRoster,
   reduceBuilderSetReverting,
   reducePreJudgeSetMode,
   reduceRepairReopen,
@@ -77,7 +84,9 @@ export interface RaceRuntimeState {
   revertingBuilder: boolean;
   /** 当前持有 `revertingBuilder` 锁的代际，防旧异步回退收尾误清新一轮锁。 */
   revertingBuilderGeneration?: number;
-  retryingRoles: RacerRole[];
+  retryingRoles: RaceRole[];
+  /** 运行时单槽位重试令牌（不落盘）：仅推进目标槽位，防止旧回合迟到回调污染并发兄弟槽位。 */
+  roleRetryTokens: Partial<Record<RaceRole, number>>;
   generation: number;
   activeAttempts: Partial<Record<RaceRole, string>>;
   bgDrainSessions: string[];
@@ -90,8 +99,10 @@ function clonePendingSteers(
   src?: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>,
 ): Partial<Record<RaceSteerableRole, RacePendingSteer[]>> {
   const out: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = {};
-  if (src?.builder?.length) out.builder = src.builder.map((item) => ({ ...item }));
-  if (src?.auditor?.length) out.auditor = src.auditor.map((item) => ({ ...item }));
+  for (const role of STEERABLE_ROLES) {
+    const list = src?.[role];
+    if (list?.length) out[role] = list.map((item) => ({ ...item }));
+  }
   return out;
 }
 
@@ -101,6 +112,7 @@ export function createInitialRaceRuntimeState(g?: Partial<RaceGroup>): RaceRunti
     resuming: false,
     revertingBuilder: Boolean(g?.revertingBuilder),
     retryingRoles: [],
+    roleRetryTokens: {},
     generation: 0,
     activeAttempts: {},
     bgDrainSessions: g?.bgDrainSessions ? [...g.bgDrainSessions] : [],
@@ -145,6 +157,9 @@ export type RaceTransition =
       type: 'role.updateConfig';
       role: RaceRole;
       config: RaceRoleConfig;
+      auditRoleBinding?: RaceAuditRoleBinding;
+      clearAuditorSlotState?: boolean;
+      skipGenerationBump?: boolean;
       invalidateStageArtifacts?: boolean;
       retireSession?: boolean;
       clearBuilderProgress?: boolean;
@@ -173,9 +188,19 @@ export type RaceTransition =
   | { type: 'repair.startTurn'; round: number; builderMessageId: string; builderSessionId: string; deliveredPlan?: boolean }
   | { type: 'repair.ackReconciledPrompt'; round: number; builderSessionId: string }
   | { type: 'repair.rollbackStart'; round: number; builderSessionId: string; rollbackPlan?: boolean }
-  | { type: 'repair.finishTurn'; round: number; decision?: RaceRepairDecision; endedAt?: number }
+  | { type: 'repair.finishTurn'; round: number; decision?: RaceRepairDecision; builderReplySummary?: string; endedAt?: number }
   | { type: 'repair.recordOutcome'; audit: RaceAuditResult }
-  | { type: 'audit.record'; audit: RaceAuditResult }
+  | { type: 'audit.subRecorded'; role: AuditorRole; result: RacePendingSubAudit; retryToken?: number }
+  | { type: 'audit.slotFault'; role: AuditorRole; fault: RaceAuditSlotFault; retryToken?: number }
+  | { type: 'audit.clearSlotForRetry'; role: AuditorRole }
+  | { type: 'audit.eliminateRole'; role: AuditorRole }
+  | {
+      type: 'audit.setRoster';
+      roles: Partial<Record<AuditorRole, RaceRoleConfig>>;
+      bindings: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
+      retireRoles?: AuditorRole[];
+    }
+  | { type: 'audit.record'; audit: RaceAuditResult; auditWorkspaceMoved?: boolean }
   | { type: 'audit.override' }
   | {
       type: 'repair.reopen';
@@ -188,7 +213,7 @@ export type RaceTransition =
   | { type: 'finish'; outcome: RaceOutcome }
   | { type: 'receipt.recorded'; receiptKey: string }
   | { type: 'runtime.setChainActive'; active: boolean }
-  | { type: 'runtime.setRetrying'; role: RacerRole; active: boolean }
+  | { type: 'runtime.setRetrying'; role: RaceRole; active: boolean }
   | { type: 'runtime.setBgDrain'; sessionId: string; awaiting: boolean }
   | { type: 'runtime.bumpGeneration' }
   | { type: 'runtime.setAttempt'; role: RaceRole; attemptId?: string }
@@ -246,6 +271,8 @@ const GENERATION_GUARDED_TYPES: ReadonlySet<RaceTransition['type']> = new Set([
   'repair.openRound',
   'repair.startTurn',
   'repair.finishTurn',
+  'audit.subRecorded',
+  'audit.slotFault',
   'audit.record',
 ]);
 
@@ -477,7 +504,9 @@ export function applyRaceTransition(
         roleAt: {},
         pendingSteers: steerRes.pendingSteers,
         chainActive:
-          transition.stage === 'planning' || transition.stage === 'rebuttal'
+          transition.stage === 'planning' ||
+          transition.stage === 'rebuttal' ||
+          (transition.stage === 'auditing' && activeAuditorRoles(record).length > 1)
             ? true
             : transition.stage === 'judging' || isTerminalTarget
               ? false
@@ -490,11 +519,14 @@ export function applyRaceTransition(
         nextStageNotes = clearStageNotesForRole(nextStageNotes, 'builder');
       }
       if (transition.stage !== 'auditing') {
-        nextStageNotes = clearStageNotesForRole(nextStageNotes, 'auditor');
+        nextStageNotes = clearAuditorStageNotes(nextStageNotes);
       }
+      const clearAuditRoundState = transition.stage !== record.stage || transition.stage !== 'auditing';
       const nextRec = nextRevision(record, ctx.now, {
         stage: transition.stage,
         ...(terminal ? { outcome: terminal.outcome, delivered: terminal.delivered } : {}),
+        ...(clearAuditRoundState ? { pendingSubAudits: undefined, auditSlotFaults: undefined } : {}),
+        ...(transition.stage !== 'auditing' && transition.stage !== 'done' ? { auditWorkspaceMoved: undefined } : {}),
         interrupted: false,
         error: undefined,
         preparingRoles: undefined,
@@ -715,7 +747,7 @@ export function applyRaceTransition(
           : {}),
       });
       const steerRes =
-        transition.role === 'builder' || transition.role === 'auditor'
+        isSteerableRole(transition.role)
           ? returnAcceptedSteers(
               runtime.pendingSteers,
               'halted',
@@ -802,6 +834,7 @@ export function applyRaceTransition(
         preparingRoles: undefined,
         revertingBuilder: undefined,
         stageNotes: undefined,
+        auditWorkspaceMoved: undefined,
         stage: 'planning',
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
@@ -1018,7 +1051,7 @@ export function applyRaceTransition(
       const round = record.repairRound + 1;
       const entry: RaceRepairRound = { round, trigger: transition.trigger, startedAt: transition.startedAt ?? ctx.now };
       const repairHistory = [...(record.repairHistory ?? []), entry];
-      const nextStageNotes = clearStageNotesForRole(record.stageNotes, 'auditor');
+      const nextStageNotes = clearAuditorStageNotes(record.stageNotes);
       const nextRec = nextRevision(record, ctx.now, {
         repairRound: round,
         repairHistory,
@@ -1026,9 +1059,12 @@ export function applyRaceTransition(
         interrupted: false,
         error: undefined,
         buildingStartedFor: undefined,
+        pendingSubAudits: undefined,
+        auditSlotFaults: undefined,
+        auditWorkspaceMoved: undefined,
         ...(nextStageNotes !== record.stageNotes ? { stageNotes: nextStageNotes } : {}),
       });
-      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, (role) => role === 'auditor');
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, (role) => isAuditorRole(role));
       const nextRuntime: RaceRuntimeState = { ...runtime, stageAt: undefined, roleAt: {}, pendingSteers: steerRes.pendingSteers };
       return {
         record: nextRec,
@@ -1134,9 +1170,16 @@ export function applyRaceTransition(
       const hist = record.repairHistory ?? [];
       const idx = hist.findIndex((r) => r.round === transition.round);
       if (idx < 0) return reject('missing_round');
+      const clippedReply = transition.builderReplySummary?.trim().slice(0, 4000);
       const repairHistory = hist.map((r, i) =>
         i === idx
-          ? { ...r, decision: transition.decision, endedAt: transition.endedAt ?? ctx.now, triggerReconciledPending: undefined }
+          ? {
+              ...r,
+              decision: transition.decision,
+              ...(clippedReply ? { builderReplySummary: clippedReply } : {}),
+              endedAt: transition.endedAt ?? ctx.now,
+              triggerReconciledPending: undefined,
+            }
           : r,
       );
       const nextRec = nextRevision(record, ctx.now, { repairHistory, cleanRedo: undefined });
@@ -1166,6 +1209,96 @@ export function applyRaceTransition(
       };
     }
 
+    case 'audit.subRecorded': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      if (
+        transition.retryToken !== undefined &&
+        transition.retryToken !== (runtime.roleRetryTokens[transition.role] ?? 0)
+      ) {
+        return reject('stale_retry_token');
+      }
+      if (record.eliminatedAuditors?.includes(transition.role)) {
+        return reject('eliminated_auditor');
+      }
+      const nextPending = { ...(record.pendingSubAudits ?? {}), [transition.role]: transition.result };
+      let nextFaults = record.auditSlotFaults;
+      if (record.auditSlotFaults?.[transition.role]) {
+        const cp = { ...record.auditSlotFaults };
+        delete cp[transition.role];
+        nextFaults = Object.keys(cp).length > 0 ? cp : undefined;
+      }
+      const nextRec = nextRevision(record, ctx.now, {
+        pendingSubAudits: nextPending,
+        auditSlotFaults: nextFaults,
+      });
+      return {
+        record: nextRec,
+        runtime,
+        events: [{ type: 'race.auditSubRecorded', role: transition.role, passed: transition.result.passed, repairRound: record.repairRound }],
+        changed: true,
+        runtimeChanged: false,
+      };
+    }
+
+    case 'audit.slotFault': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      if (
+        transition.retryToken !== undefined &&
+        transition.retryToken !== (runtime.roleRetryTokens[transition.role] ?? 0)
+      ) {
+        return reject('stale_retry_token');
+      }
+      if (record.eliminatedAuditors?.includes(transition.role)) {
+        return reject('eliminated_auditor');
+      }
+      // 严禁迟到故障覆盖已落盘的有效裁决。
+      if (record.pendingSubAudits?.[transition.role]) {
+        return reject('already_settled');
+      }
+      const nextFaults = { ...(record.auditSlotFaults ?? {}), [transition.role]: transition.fault };
+      const nextRec = nextRevision(record, ctx.now, { auditSlotFaults: nextFaults });
+      return {
+        record: nextRec,
+        runtime,
+        events: [{ type: 'race.auditSlotFault', role: transition.role, fault: transition.fault }],
+        changed: true,
+        runtimeChanged: false,
+      };
+    }
+
+    case 'audit.clearSlotForRetry': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      if (!isAuditorRole(transition.role)) return reject('invalid_state');
+      const nextPending = record.pendingSubAudits ? { ...record.pendingSubAudits } : undefined;
+      if (nextPending) delete nextPending[transition.role];
+      const nextFaults = record.auditSlotFaults ? { ...record.auditSlotFaults } : undefined;
+      if (nextFaults) delete nextFaults[transition.role];
+      const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'halted', ctx.now, (r) => r === transition.role);
+      const nextTokens = {
+        ...runtime.roleRetryTokens,
+        [transition.role]: (runtime.roleRetryTokens[transition.role] ?? 0) + 1,
+      };
+      const nextRec = nextRevision(record, ctx.now, {
+        pendingSubAudits: nextPending && Object.keys(nextPending).length > 0 ? nextPending : undefined,
+        auditSlotFaults: nextFaults && Object.keys(nextFaults).length > 0 ? nextFaults : undefined,
+        interrupted: false,
+        error: undefined,
+      });
+      return {
+        record: nextRec,
+        runtime: { ...runtime, roleRetryTokens: nextTokens, pendingSteers: steerRes.pendingSteers },
+        events: steerRes.events,
+        changed: true,
+        runtimeChanged: true,
+      };
+    }
+
+    case 'audit.eliminateRole':
+      return reduceAuditorEliminate(record, runtime, transition.role, ctx);
+
+    case 'audit.setRoster':
+      return reduceAuditorSetRoster(record, runtime, transition, ctx);
+
     case 'audit.record': {
       if (record.stage === 'done') return reject('terminal_stage_locked');
       const audit: RaceAuditResult = {
@@ -1173,6 +1306,7 @@ export function applyRaceTransition(
         issues: transition.audit.issues,
         ...(transition.audit.issuesTruncated ? { issuesTruncated: true } : {}),
         body: transition.audit.body,
+        ...(transition.audit.subAudits?.length ? { subAudits: transition.audit.subAudits } : {}),
       };
       const hist = record.repairHistory;
       let repairHistory = hist;
@@ -1183,6 +1317,9 @@ export function applyRaceTransition(
       }
       const nextRec = nextRevision(record, ctx.now, {
         audit,
+        pendingSubAudits: undefined,
+        auditSlotFaults: undefined,
+        auditWorkspaceMoved: transition.auditWorkspaceMoved ? true : undefined,
         ...(repairHistory !== hist ? { repairHistory } : {}),
       });
       events.push({
@@ -1191,6 +1328,7 @@ export function applyRaceTransition(
         issues: audit.issues,
         ...(audit.issuesTruncated ? { issuesTruncated: true } : {}),
         body: audit.body,
+        ...(audit.subAudits?.length ? { subAudits: audit.subAudits } : {}),
         repairRound: record.repairRound,
       });
       return { record: nextRec, runtime, events, changed: true, runtimeChanged: false };
@@ -1211,6 +1349,8 @@ export function applyRaceTransition(
         cleanRedo: undefined,
         preparingRoles: undefined,
         revertingBuilder: undefined,
+        pendingSubAudits: undefined,
+        auditSlotFaults: undefined,
         stageNotes: undefined,
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
@@ -1262,6 +1402,8 @@ export function applyRaceTransition(
         builderHandoff: undefined,
         cleanRedo: undefined,
         revertingBuilder: undefined,
+        pendingSubAudits: undefined,
+        auditSlotFaults: undefined,
         stageNotes: undefined,
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);

@@ -13,7 +13,7 @@ import { MODEL_VISIBILITY_SPEC_LIST } from '@shared/modelCatalog';
 import { sanitizeComposerLayoutPatch } from '@shared/composerLayout';
 import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
-import { mergeRaceSettingsPatch } from '@shared/raceSettings';
+import { RACE_DESKTOP_BOOLEAN_FLAGS, mergeRaceSettingsPatch } from '@shared/raceSettings';
 import { sanitizeKimiSubagentModel } from '../config/settings';
 
 /** 手机端可修改的公开设置白名单消毒。只允许改 PublicSettings 投影出来的字段，
@@ -205,7 +205,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     patch.engineDefaults = mergeEngineDefaultsPatch(current.engineDefaults, p.engineDefaults);
   }
   if (p.race !== undefined) {
-    const race = mergeRaceSettingsPatch(current.race, p.race);
+    if (!p.race || typeof p.race !== 'object' || Array.isArray(p.race)) return null;
+    // 桌面独占布尔开关禁止经手机 RPC 修改。
+    const sanitizedRaceRaw = { ...(p.race as Record<string, unknown>) };
+    for (const flag of RACE_DESKTOP_BOOLEAN_FLAGS) delete sanitizedRaceRaw[flag];
+    const race = mergeRaceSettingsPatch(current.race, sanitizedRaceRaw);
     if (!race) return null;
     patch.race = race;
   }

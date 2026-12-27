@@ -533,6 +533,21 @@ export class PiAdapter
     const channel = this.channel;
     if (!channel || this.disposed) return;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
+    // 清理尚未应答的扩展 UI / 提问挂起项并广播 permission.resolved，防止 Exit ① / 手动停止在 awaiting 态僵持。
+    if (this.pendingUi.size > 0) {
+      for (const [requestId, pending] of [...this.pendingUi.entries()]) {
+        if (pending.timer) clearTimeout(pending.timer);
+        this.pendingUi.delete(requestId);
+        this.questions.settle(requestId, 'cancelled');
+        try {
+          channel.write({ type: 'extension_ui_response', id: requestId, cancelled: true });
+        } catch {
+          /* best effort: channel may already be closing */
+        }
+        this.kernel.applyIntent(decodePiPermissionResolvedFrame(requestId));
+      }
+      if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
+    }
     if (this.steeredTurnId !== undefined || this.steerInFlightCount > 0) {
       this.steeredTurnId = undefined;
       try {

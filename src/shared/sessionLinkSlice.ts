@@ -22,6 +22,7 @@ import {
   type SessionLinkTurnOutlineItem,
 } from './sessionLink';
 import { expandSessionLinkDisplayText } from './sessionLinkChips';
+import { projectHistoryForHandover } from './raceHandoverProjection';
 import { formatSessionLinkReturnPlainText, parseSessionLinkReturnEnvelope } from './sessionLinkReturn';
 import { cutTail, cutText, truncateOneLine } from './text';
 import { collectTurnOutline, type TurnOutlineItem } from './turnOutline';
@@ -147,7 +148,8 @@ export function buildSessionLinkOutline(input: {
   const crossWorkspace =
     Boolean(input.hostWorkspaceKey) && Boolean(targetWs) && targetWs !== input.hostWorkspaceKey;
   const budget = Math.max(350, input.charBudget ?? SLICE_OUTLINE_MAX_CHARS);
-  const outline = collectTurnOutline(input.messages);
+  const projectedMessages = projectHistoryForHandover(input.messages, { includePending: true });
+  const outline = collectTurnOutline(projectedMessages);
   const totalTurns = outline.length;
   const limit = Math.max(1, Math.min(50, input.limit ?? SLICE_OUTLINE_DEFAULT_LIMIT));
   const maxOffset = Math.max(0, totalTurns - limit);
@@ -177,7 +179,7 @@ export function buildSessionLinkOutline(input: {
   const changedFilesBudget = Math.min(2_000, Math.floor(budget * 0.35));
   const changedFiles: string[] = [];
   let filesUsed = 0;
-  for (const entry of collectChangedFiles(input.messages, { basenamesOnly: crossWorkspace }).slice(0, 40)) {
+  for (const entry of collectChangedFiles(projectedMessages, { basenamesOnly: crossWorkspace }).slice(0, 40)) {
     const item = cutText(entry.summary, 120);
     if (filesUsed + item.length + 4 > changedFilesBudget) break;
     changedFiles.push(item);
@@ -311,6 +313,8 @@ function formatSingleTurn(
       if (!m.text.trim()) continue;
       const tag = m.planDoc ? 'Assistant [Plan]' : 'Assistant';
       textParts.push(`${tag}: ${capMiddle(redact(m.text.trim()), cap)}`);
+    } else if (m.kind === 'race_result') {
+      if (m.text.trim()) textParts.push(capMiddle(redact(m.text.trim()), cap));
     } else if (m.kind === 'error') {
       const msg = redact(m.message);
       errorLines.push(`Error: ${cutText(msg, SLICE_TOOL_ERR_CAP)}`);
@@ -413,7 +417,8 @@ export interface SessionSliceOutput {
 
 /** 将单个目标对话按 scope 与字符预算渲染为安全可读切片文本。 */
 export function buildSessionLinkSlice(input: BuildSessionSliceInput): SessionSliceOutput {
-  const outline = collectTurnOutline(input.messages);
+  const projectedMessages = projectHistoryForHandover(input.messages, { includePending: true });
+  const outline = collectTurnOutline(projectedMessages);
   const totalTurns = outline.length;
   const budget = Math.max(350, input.charBudget ?? scopeDefaultBudget(input.scope));
   const selected = selectTurnsForScope(outline, input.scope, input.turnIds, input.turnIndices);
@@ -449,8 +454,8 @@ export function buildSessionLinkSlice(input: BuildSessionSliceInput): SessionSli
     const turn = selected[i]!;
     const outlineIdx = outline.findIndex((x) => x.id === turn.id);
     const nextTurn = outlineIdx >= 0 && outlineIdx + 1 < outline.length ? outline[outlineIdx + 1]! : undefined;
-    const endPos = nextTurn ? nextTurn.msgIndex : input.messages.length;
-    const turnMessages = input.messages.slice(turn.msgIndex, endPos);
+    const endPos = nextTurn ? nextTurn.msgIndex : projectedMessages.length;
+    const turnMessages = projectedMessages.slice(turn.msgIndex, endPos);
 
     const block = formatSingleTurn(turn, turnMessages, {
       lastTurnOnly: input.scope === 'last_turn',

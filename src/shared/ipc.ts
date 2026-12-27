@@ -431,6 +431,8 @@ export const IPC = {
   raceCreate: 'race:create',
   raceList: 'race:list',
   raceGet: 'race:get',
+  raceArtifact: 'race:artifact',
+  raceHandoffToHost: 'race:handoff-to-host',
   raceAdopt: 'race:adopt',
   raceRevokeAdopt: 'race:revoke-adopt',
   raceRerunJudge: 'race:rerun-judge',
@@ -443,6 +445,9 @@ export const IPC = {
   raceUpdateRole: 'race:update-role',
   raceStopRole: 'race:stop-role',
   raceRetryRacer: 'race:retry-racer',
+  raceSetAuditorRoster: 'race:set-auditor-roster',
+  raceRetryAuditor: 'race:retry-auditor',
+  raceEliminateAuditor: 'race:eliminate-auditor',
   raceEliminate: 'race:eliminate',
   raceRestartPlanning: 'race:restart-planning',
   raceCancel: 'race:cancel',
@@ -1104,11 +1109,15 @@ export interface SessionPromptRequest {
   sessionLink?: SessionLinkPromptMeta;
   /** 仅主进程投递模型侧携带：派发瞬间拍下的源对话上下文快照（绝不入消息库）。 */
   dispatchContext?: string;
+  /** 赛马写锁单次放行键（用户确认本阶段放行时携带；阶段/轮次推进即失配重拦）。 */
+  bypassRaceHostLockKey?: string;
+  /** 是否允许本轮顺风车消费宿主待消费的 `kind: 'race_result'` 卡（fail-closed 白名单，缺省 false）。 */
+  raceHandoffEligible?: boolean;
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
-  raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+  raceResult?: import('./domain/session').RaceResultPayload;
 }
 
 export interface OutboxEnqueueRequest {
@@ -1123,6 +1132,8 @@ export interface OutboxEnqueueRequest {
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
   dispatchContext?: string;
+  bypassRaceHostLockKey?: string;
+  raceHandoffEligible?: boolean;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;
@@ -1788,21 +1799,62 @@ export interface CancelSessionResult {
   goalPauseFailed?: boolean;
 }
 
-/** 赛马结果卡的落库改写请求（交付态翻案：人工放行）。`delivery` 为改写后的
- *  交付字段；`lang` 用于正文尾部交付段重写时语言识别失败的回落。 */
+/** 赛马结果卡的落库改写请求（交付态翻案：人工放行 / 续修重开）。`delivery` 与 `RaceResultPayload` 同源；
+ *  `lang` 用于正文尾部交付段重写时语言识别失败的回落。 */
 export interface SessionRaceResultPatchRequest {
   sessionId: string;
   raceId: string;
-  delivery: {
-    delivered: boolean;
-    overridden?: boolean;
-    reopened?: boolean;
-    auditPassed: boolean;
-    repairRound: number;
-    version: number;
-    finalPlan: string;
-  };
+  delivery: Omit<import('./domain/session').RaceResultPayload, 'raceId' | 'prompt'>;
   lang?: 'zh' | 'en';
+}
+
+/** 桌面按需拉取赛马产物正文请求（与手机 RPC `race.artifact` 同源）。 */
+export interface RaceArtifactRequest {
+  raceId: string;
+  kind: import('./remote').RemoteRaceArtifactKind;
+  subRole?: import('./raceAuditRoles').AuditorRole;
+  round?: number;
+}
+
+/** `plan_only` 定稿页 Exit ①：交回主对话实施请求。 */
+export interface RaceHandoffToHostRequest {
+  raceId: string;
+  /** 宿主运行中或存在未决审批时，用户二次确认中止旧回合并按定稿方案接管实施。 */
+  confirmTakeover?: boolean;
+  /** 可选补充实施说明。 */
+  note?: string;
+}
+
+/** Exit ① 交回主对话实施回执。 */
+export type RaceHandoffToHostResult =
+  | {
+      ok: true;
+      status: 'delivered' | 'queued';
+      hostSessionId: string;
+      userMessageId: string;
+    }
+  | {
+      ok: false;
+      reason:
+        | 'host_busy_confirm_required'
+        | 'host_not_found'
+        | 'host_readonly'
+        | 'host_archived'
+        | 'race_not_ready'
+        | 'lease_busy'
+        | 'quiescence_timeout'
+        | 'background_work_active'
+        | 'worktree_busy'
+        | 'dispatch_failed';
+      hostSessionId?: string;
+      hostStatus?: string;
+      hasPendingApproval?: boolean;
+      error?: string;
+    };
+
+export interface RaceResumeOptions {
+  forceConcurrentWrite?: boolean;
+  forceTakeover?: boolean;
 }
 
 /** 全局搜索请求（跨会话搜索标题 + 消息内容）。 */
@@ -2183,7 +2235,17 @@ export interface CyberSlotsApi {
   sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] }>;
   /** Steer the in-flight turn; resolves false when not steerable.
    *  displayText = 回显/落库用的显示文本（选区信封等机器前缀不进气泡）；缺省 = text。 */
-  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]): Promise<boolean>;
+  sessionSteer(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    messageId?: string,
+    displayText?: string,
+    selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
+    sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
+  ): Promise<boolean>;
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。
    *  · `'cancelled'`  —— 已撤回（队列项保留在原位置，清 steering 标记后按普通排队项派发）；
    *  · `'consumed'`   —— 已进入当前回合，无法撤回（渲染层如实提示，不删除队列项）；
@@ -2191,7 +2253,13 @@ export interface CyberSlotsApi {
    *  · `'unknown'`    —— 协议错误/超时等无法判定（按失败提示，不假装成功）。 */
   sessionCancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
-  sessionGoalSet(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void>;
+  sessionGoalSet(
+    sessionId: string,
+    objective: string,
+    attachments?: string[],
+    userMessageId?: string,
+    bypassRaceHostLockKey?: string,
+  ): Promise<void>;
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
@@ -2789,7 +2857,11 @@ export interface CyberSlotsApi {
   /** 主进程已就地改写赛马结果卡：渲染层按 id 替换该卡（并删除被去重的旧卡），
    *  防止陈旧视图在后续 digest 对账时把卡片翻回旧交付态。 */
   onSessionRaceResultPatched(
-    listener: (payload: { sessionId: string; message: UnifiedMessage; removedIds?: string[] }) => void,
+    listener: (payload: {
+      sessionId: string;
+      message: Extract<UnifiedMessage, { kind: 'user' | 'race_result' }>;
+      removedIds?: string[];
+    }) => void,
   ): () => void;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败的聚合计数）。 */
   compatAuditGet(): Promise<CompatAuditSnapshot>;
@@ -2800,6 +2872,10 @@ export interface CyberSlotsApi {
   raceCreate(req: RaceCreateRequest): Promise<RaceViewModel>;
   raceList(): Promise<RaceViewModel[]>;
   raceGet(raceId: string): Promise<RaceViewModel | null>;
+  /** 桌面按需拉取赛马产物正文（与手机 `race.artifact` 共用键与实现）。 */
+  raceArtifact(req: RaceArtifactRequest): Promise<import('./remote').RemoteRaceArtifact>;
+  /** `plan_only` 定稿页 Exit ①：将冻结权威方案交回宿主对话实施。 */
+  raceHandoffToHost(req: RaceHandoffToHostRequest): Promise<RaceHandoffToHostResult>;
   /** 裁判阶段第一步：用户选定采纳策略（4选1 + 可选评语）→ 裁判出最终方案。 */
   raceAdopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): Promise<void>;
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时），回到选策略关口。 */
@@ -2810,8 +2886,8 @@ export interface CyberSlotsApi {
   raceRevise(raceId: string, annotation: string): Promise<void>;
   /** 定稿裁判方案 → 交给 Builder 执行。 */
   raceFinalize(raceId: string, opts?: RaceFinalizeOptions): Promise<void>;
-  /** 重启后继续被打断的赛马（重跑当前阶段）。 */
-  raceResume(raceId: string): Promise<void>;
+  /** 重启后继续被打断的赛马（重跑当前阶段；支持并发写盘覆盖与回滚接管选项）。 */
+  raceResume(raceId: string, opts?: RaceResumeOptions): Promise<void>;
   /** 审计未通过时由用户人工放行：接受当前实现并交付，停止审计-修复循环。 */
   raceOverrideAudit(raceId: string): Promise<void>;
   /** 修复预算耗尽未交付时显式追加修复轮数继续（可同步换执行者并可选回退前任改动）。 */
@@ -2824,6 +2900,15 @@ export interface CyberSlotsApi {
   raceStopRole(raceId: string, role: RaceRole): Promise<boolean>;
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧不受影响）。 */
   raceRetryRacer(raceId: string, role: RaceRole): Promise<void>;
+  /** 审计前调整审计角色编组（仅 planning/rebuttal/judging/building 开放）。 */
+  raceSetAuditorRoster(
+    raceId: string,
+    auditors: Array<{ role: import('./raceAuditRoles').AuditorRole; config: RaceRoleConfig; binding: import('./raceAuditRoles').RaceAuditRoleBinding }>,
+  ): Promise<void>;
+  /** 单槽位审计重试：只重跑指定审计槽位，不影响并发兄弟槽位。 */
+  raceRetryAuditor(raceId: string, role: import('./raceAuditRoles').AuditorRole): Promise<void>;
+  /** 永久移除当轮无有效裁决的故障审计槽位（至少保留 1 路）。 */
+  raceEliminateAuditor(raceId: string, role: import('./raceAuditRoles').AuditorRole): Promise<void>;
   /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。 */
   /** ✂ 剔除选手（三人以上在场且裁判选策略前；剩余 ≥2；不可逆）。 */
   raceEliminate(raceId: string, role: RaceRole): Promise<void>;

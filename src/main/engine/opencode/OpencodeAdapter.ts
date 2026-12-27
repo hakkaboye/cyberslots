@@ -1043,6 +1043,7 @@ export class OpencodeAdapter
     // surface 下一问，取消途中反而再挂起一轮。这里直接逐卡定格 + 清账。
     // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
     //（`core/form.ts`），不取消就永不回收，中断后模型仍卡在 question 工具上。
+    const deleteFormPromises: Promise<unknown>[] = [];
     this.questions.settleOpen('cancel', {
       emitResolved: (state) => this.kernel.applyIntent(questionResolvedEventFromState(state)),
       clearFlows: true,
@@ -1053,11 +1054,13 @@ export class OpencodeAdapter
         // `quiet=true`：这是「用户主动停止」路径，DELETE 失败只留痕（log + 兼容审计），
         // 不再往会话里塞一张「作答未能送达」错误卡 —— 与 dispose 同口径（用户想停，
         // 此刻再弹错误卡没有可操作性）。
-        void this.forms.deleteForm(
-          flow.formId,
-          L('用户中止了回合，未作答', 'Turn interrupted by the user before answering'),
-          true,
-          flow.sessionId,
+        deleteFormPromises.push(
+          this.forms.deleteForm(
+            flow.formId,
+            L('用户中止了回合，未作答', 'Turn interrupted by the user before answering'),
+            true,
+            flow.sessionId,
+          ),
         );
       },
     });
@@ -1067,6 +1070,12 @@ export class OpencodeAdapter
     // 永不触发，「停止无效」的兜底被关掉、回合可无限挂。
     this.turnWatchdog.resume();
     this.mcpSession?.abortInFlight(this.boundGen, this.sessionID);
+    if (deleteFormPromises.length > 0) {
+      await Promise.race([
+        Promise.allSettled(deleteFormPromises),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+      ]);
+    }
     await this.steers.withdrawPendingOnAbort(1_500);
     return this.sendInterrupt();
   }

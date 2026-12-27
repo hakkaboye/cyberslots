@@ -19,6 +19,7 @@ import {
   bridgeSteerQueued,
 } from './outboxBridge';
 import { deliverOrQueuePromptImpl, isSessionPromptInFlight } from './promptDelivery';
+import { activeBypassRaceHostLockKey } from './raceStore';
 import { showToast } from './toastStore';
 
 export type ChatQueueActions = Pick<
@@ -51,25 +52,36 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
           selections,
           xagentDispatch,
           sessionLinks,
+          raceHandoffEligible: true,
           queuedMessage: false,
         });
       }
       let ok = false;
       try {
+        const bypassRaceHostLockKey = activeBypassRaceHostLockKey(sessionId);
         // 选区随信封下发（与 steerQueued 同口径）：注入不丢「这段代码/这条批注」。
-        ok = await window.cyberslots.sessionSteer(
-          sessionId,
-          (selections?.length ? serializeSelections(selections, get().settings?.language === 'en' ? 'en' : 'zh') : '') + text,
-          attachments,
-          crypto.randomUUID(),
-          // 回显/落库用显示文本（用户真正打的那段）：信封只随请求下发。
-          // 缺省时 SessionManager 用整段信封正文回显（echoText = displayText ?? text），
-          // 选区信封会永久落进权威消息库、加载期重序列化判据命中不了（见 steerQueued 同参注释）。
-          text,
-          selections,
-          xagentDispatch,
-          sessionLinks,
-        );
+        ok = bypassRaceHostLockKey
+          ? await window.cyberslots.sessionSteer(
+              sessionId,
+              (selections?.length ? serializeSelections(selections, get().settings?.language === 'en' ? 'en' : 'zh') : '') + text,
+              attachments,
+              crypto.randomUUID(),
+              text,
+              selections,
+              xagentDispatch,
+              sessionLinks,
+              bypassRaceHostLockKey,
+            )
+          : await window.cyberslots.sessionSteer(
+              sessionId,
+              (selections?.length ? serializeSelections(selections, get().settings?.language === 'en' ? 'en' : 'zh') : '') + text,
+              attachments,
+              crypto.randomUUID(),
+              text,
+              selections,
+              xagentDispatch,
+              sessionLinks,
+            );
       } catch (err) {
         if (isXAgentDispatchUnavailableError(err)) {
           set((s) => ({
@@ -93,7 +105,11 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       }
       if (ok) return 'steered';
       // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉；并等待权威入队回执。
-      const queued = await get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch, sessionLinks });
+      const queued = await get().enqueueTo(sessionId, text, attachments, selections, {
+        xagentDispatch,
+        sessionLinks,
+        raceHandoffEligible: true,
+      });
       return queued ? 'queued' : 'failed';
     },
 
@@ -192,7 +208,12 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       stampTurnStart(set, get, sessionId);
       set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
       try {
-        await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id);
+        const bypassRaceHostLockKey = activeBypassRaceHostLockKey(sessionId);
+        if (bypassRaceHostLockKey) {
+          await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id, bypassRaceHostLockKey);
+        } else {
+          await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id);
+        }
         return 'sent';
       } catch (err) {
         // 失败/投递期取消回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注）。

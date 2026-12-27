@@ -54,6 +54,12 @@ import {
   type RaceSteerableRole,
   type RaceSteeringDelivery,
 } from '@shared/race';
+import {
+  activeAuditorRoles,
+  isAuditorRole,
+  isSteerableRole,
+  resolveAuditRoleLabels,
+} from '@shared/raceAuditRoles';
 import { useRaceInterventionController } from '@shared-ui/hooks/useRaceInterventionController';
 import type { EngineId, SteerCancelResult, UnifiedMessage } from '@shared/types';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
@@ -119,7 +125,9 @@ export default function RaceLaneSheet({
   const showToast = useRemoteStore((s) => s.showToast);
   const stopRaceRole = useRemoteStore((s) => s.stopRaceRole);
   const retryRacer = useRemoteStore((s) => s.retryRacer);
+  const retryRaceAuditor = useRemoteStore((s) => s.retryRaceAuditor);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
+  const auditRolePresets = useRemoteStore((s) => s.settings?.race?.auditRolePresets);
   const raceMessages = useRemoteStore((s) => s.raceMessages);
   const raceMessageWindows = useRemoteStore((s) => s.raceMessageWindows);
   const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
@@ -494,11 +502,13 @@ export default function RaceLaneSheet({
     setRoleBusy(true);
     try {
       const isRacer = role === 'racerA' || role === 'racerB' || role === 'racerC';
+      const activeAuditors = race ? activeAuditorRoles(race) : [];
       if (isRacer) {
         if (!(await retryRacer(raceId, role))) showToast(t('raceDecisionError'));
+      } else if (isAuditorRole(role) && activeAuditors.length > 1) {
+        if (!(await retryRaceAuditor(raceId, role))) showToast(t('raceDecisionError'));
       } else {
-        // 非选手角色没有「只补跑该角色」的通道：重试 = 重跑当前阶段（与桌面
-        // AuditCard / JudgePanel 的 ↻ 同语义，走 resume 的阶段调度）。
+        // 非选手单路角色没有「只补跑该角色」的通道：重试 = 重跑当前阶段。
         await resumeRace(raceId);
       }
     } catch {
@@ -528,7 +538,7 @@ export default function RaceLaneSheet({
   // ── 💬 人工补充指令（执行者/审计员运行中；含图片附件）─────────────────
   // 只在**正在施工/审计**的角色泳道开放：选手规划/反驳阶段严禁人工插话（会污染
   // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑或只读回看即无入口。
-  const steerRole: RaceSteerableRole | null = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
+  const steerRole: RaceSteerableRole | null = shownRole && isSteerableRole(shownRole) ? shownRole : null;
   const activeLaneActions = shownRole ? surface?.laneHeader[shownRole] : undefined;
   const canSteer = !readOnly && Boolean(role && activeLaneActions?.showSteer);
   const rolePendingSteers = steerRole ? race?.roleViews?.[steerRole]?.pendingSteers : undefined;
@@ -846,7 +856,16 @@ export default function RaceLaneSheet({
   // （裸 sonnet 会被误读成「跑的就是 Sonnet」）；引擎已有左侧图标，副标题不再重复引擎名，避免挤掉思考深度。
   const modelText = cfg ? engineRoleModelLabel(cfg.engine, cfg.modelId, race?.modelLabels, locale, { short: true }) : '';
   const effortText = cfg?.effort ?? '';
-  const roleLabel = shownRole ? t(MOBILE_ROLE_KEYS[shownRole]) : '';
+  const roleLabel = (() => {
+    if (!shownRole) return '';
+    if (isAuditorRole(shownRole) && race) {
+      const auditors = activeAuditorRoles(race);
+      if (auditors.length > 1 || race.auditRoleBindings?.[shownRole]) {
+        return resolveAuditRoleLabels(auditors, race.auditRoleBindings, locale, auditRolePresets)[shownRole];
+      }
+    }
+    return t(MOBILE_ROLE_KEYS[shownRole]);
+  })();
   const firstLoad = fetchState === 'loading';
   const planDock = Boolean(approvalCard && isPlanReviewSurface(approvalCard));
 

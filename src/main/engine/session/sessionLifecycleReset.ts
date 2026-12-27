@@ -41,6 +41,9 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
   readonly deferredCompletion: SessionStateBags['deferredCompletion'];
   readonly deferredRealizeTimers: SessionStateBags['deferredRealizeTimers'];
   readonly pendingGoalDoneMsg: SessionStateBags['pendingGoalDoneMsg'];
+  readonly pendingRaceDoneMsgs?: SessionStateBags['pendingRaceDoneMsgs'];
+  readonly hostHandoffLease?: SessionStateBags['hostHandoffLease'];
+  readonly raceHandoffTurnSettlement?: SessionStateBags['raceHandoffTurnSettlement'];
   readonly bgNoticeBuf: SessionStateBags['bgNoticeBuf'];
   readonly eventRouter: Pick<SessionEventRouter, 'forgetRuntimeFold' | 'forgetSession' | 'clearAll'>;
   readonly sessions: SessionStateBags['sessions'];
@@ -59,6 +62,9 @@ export interface SessionDeleteResetHost
       | 'userStopPendingOpenTurn'
       | 'adapterSubagentApplyPending'
       | 'adapterSubagentApplyKeys'
+      | 'pendingRaceDoneMsgs'
+      | 'hostHandoffLease'
+      | 'raceHandoffTurnSettlement'
     > {
   readonly adapterSubagentApplyPending?: SessionStateBags['adapterSubagentApplyPending'];
   readonly adapterSubagentApplyKeys?: SessionStateBags['adapterSubagentApplyKeys'];
@@ -179,6 +185,9 @@ export function resetSessionCloseState(
   host.deferredCompletion.delete(sessionId);
   clearDeferredRealizeTimers(host.deferredRealizeTimers, sessionId);
   host.pendingGoalDoneMsg.delete(sessionId);
+  host.pendingRaceDoneMsgs?.delete(sessionId);
+  host.hostHandoffLease?.delete(sessionId);
+  host.raceHandoffTurnSettlement?.delete(sessionId);
   host.eventRouter.forgetRuntimeFold(sessionId);
   clearBgNoticeTimers(host.bgNoticeBuf, sessionId);
   host.discardOpenPendingTurn?.(sessionId);
@@ -256,6 +265,9 @@ export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   clearBgNoticeTimers(host.bgNoticeBuf);
   clearDeferredRealizeTimers(host.deferredRealizeTimers);
   host.pendingGoalDoneMsg.clear();
+  host.pendingRaceDoneMsgs?.clear();
+  host.hostHandoffLease?.clear();
+  host.raceHandoffTurnSettlement?.clear();
   host.goalDispatchInFlight.clear();
   host.goalStatus.clear();
   host.goalClocks.clear();

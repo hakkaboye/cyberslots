@@ -13,7 +13,9 @@ import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
 import type { RaceStage, RacerRole } from '@shared/race';
-import { formatAuditIssueCount, hasAuditBody, RACER_ROLES } from '@shared/race';
+import { formatAuditIssueCount, hasAuditBody, RACER_ROLES, resolveRaceWorkflowMode } from '@shared/race';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
+import { activeAuditorRoles, resolveAuditRoleLabels, type AuditorRole } from '@shared/raceAuditRoles';
 import { RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
@@ -34,14 +36,17 @@ import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
-import ArtifactZoom from './ArtifactZoom';
+import ArtifactZoom, { type ArtifactZoomTab } from './ArtifactZoom';
 import ArtifactsPreview from './ArtifactsPreview';
+import AuditLanes from './AuditLanes';
+import { RaceAuditVoteSummary } from './RaceAuditVoteSummary';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
-import { ReopenActionBar } from './RaceM3Controls';
+import { CwdWriteConflictStrip, ReopenActionBar } from './RaceM3Controls';
 import RaceSteerRail from './RaceSteerRail';
-import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
+import { buildRaceCloneSource, hasActiveHostRace, isRaceCwdConflictError } from '@shared/raceM3Ui';
+import PlanOnlyDoneSection from './PlanOnlyDoneSection';
 import {
   raceErrorDismissSignature,
   resolveRaceCircuitAwaitingKind,
@@ -66,7 +71,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 function roleSubtitle(
   t: (key: MsgKey, params?: TParams) => string,
   race: RaceViewModel,
-  role: RacerRole | 'builder' | 'auditor',
+  role: RacerRole | 'builder' | AuditorRole,
   modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
 ): string {
   const cfg = race.roles[role];
@@ -137,6 +142,22 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   });
   // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
   const [seedOpen, setSeedOpen] = useState(false);
+  const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const handleResume = async (forceConcurrentWrite = false): Promise<void> => {
+    if (resuming) return;
+    setResuming(true);
+    try {
+      await resumeRace(forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined);
+      setResumeConflictOpen(false);
+    } catch (err) {
+      if (isRaceCwdConflictError(err)) {
+        setResumeConflictOpen(true);
+      }
+    } finally {
+      setResuming(false);
+    }
+  };
 
   // Esc = 顶栏「返回」：回赛马宿主对话（与按钮同一路径）。
   const goBack = (): void => {
@@ -345,6 +366,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       )}
 
       <RaceCircuit
+        mode={race.mode}
         stage={stage}
         repairRound={race.repairRound}
         repairEnd={repairEnd}
@@ -393,11 +415,22 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             <TuneEntryButton onClick={() => openTune()} variant="banner" tipKey="raceTuneRacersTitle" />
           )}
           <button
-            onClick={() => void resumeRace()}
-            className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
+            disabled={resuming}
+            onClick={() => void handleResume(false)}
+            className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
           >
             {t('raceResume')}
           </button>
+        </div>
+      )}
+
+      {resumeConflictOpen && (
+        <div className="mx-6 mb-2">
+          <CwdWriteConflictStrip
+            busy={resuming}
+            onWait={() => setResumeConflictOpen(false)}
+            onProceed={() => void handleResume(true)}
+          />
         </div>
       )}
 
@@ -422,8 +455,9 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
                 <TuneEntryButton onClick={() => openTune()} variant="banner" tipKey="raceTuneRacersTitle" />
               )}
               <button
-                onClick={() => void resumeRace()}
-                className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
+                disabled={resuming}
+                onClick={() => void handleResume(false)}
+                className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
               >
                 {t('raceRetryStage')}
               </button>
@@ -480,7 +514,12 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
               )
             )}
 
-            {buildish && <BuilderSection race={race} awaitingHighlight={awaitingFocus?.kind === 'undelivered'} />}
+            {buildish &&
+              (stage === 'done' && RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].finalizeAs === 'done_plan' ? (
+                <PlanOnlyDoneSection race={race} />
+              ) : (
+                <BuilderSection race={race} awaitingHighlight={awaitingFocus?.kind === 'undelivered'} />
+              ))}
           </>
         )}
       </div>
@@ -797,6 +836,9 @@ export function AuditCard({
   const builderStopping = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:builder`]));
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
+  const [zoomInitialTabId, setZoomInitialTabId] = useState<string | undefined>(undefined);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const presets = useChatStore((s) => s.settings?.race?.auditRolePresets);
   // 现场实时泳道的放大弹层（LaneZoom）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
   const [zoomedLane, setZoomedLane] = useState(false);
@@ -909,6 +951,44 @@ export function AuditCard({
         ? 'flex min-h-0 max-h-[50%] shrink flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden'
         : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4 overflow-hidden';
   const isUndeliveredTarget = !review && layout === 'done' && (reopenAllowed || overrideAllowed);
+  const activeAuditors = activeAuditorRoles(race);
+  const auditLabels = resolveAuditRoleLabels(activeAuditors, race.auditRoleBindings, lang, presets);
+  const singleRoleName =
+    activeAuditors.length === 1 && race.auditRoleBindings?.auditor ? auditLabels.auditor : undefined;
+  const subAudits = race.bodies?.auditSubAudits ?? audit?.subAudits;
+  const isMultiAuditResult = Boolean(subAudits && subAudits.length > 1);
+  const voteItems = isMultiAuditResult
+    ? subAudits!.map((sub) => ({
+        role: sub.role,
+        label: sub.label || auditLabels[sub.role],
+        passed: sub.passed,
+        issueCount: sub.issues.length,
+        faulted: Boolean(sub.fault),
+      }))
+    : [];
+  const auditTabs: ArtifactZoomTab[] | undefined =
+    isMultiAuditResult && audit
+      ? [
+          {
+            id: 'summary',
+            label: t('raceAuditTabSummary'),
+            text: auditBody || audit.issues.map((i) => `- ${i}`).join('\n\n') || t('raceAuditNoBody'),
+          },
+          ...subAudits!.map((sub) => {
+            const fullSub = race.bodies?.auditSubAudits?.find((x) => x.role === sub.role);
+            return {
+              id: sub.role,
+              label: sub.label || auditLabels[sub.role],
+              tone: (sub.fault ? 'fault' : sub.passed ? 'pass' : 'fail') as 'pass' | 'fail' | 'fault',
+              text:
+                fullSub?.body ||
+                sub.fault?.message ||
+                sub.issues.map((i) => `- ${i}`).join('\n\n') ||
+                t('raceAuditNoBody'),
+            };
+          }),
+        ]
+      : undefined;
   const subtitle = roleSubtitle(t, race, 'auditor', modelLabel);
   const auditorRunningLabel = t(
     raceDisplayStatusKey(
@@ -927,6 +1007,11 @@ export function AuditCard({
     >
       <div className="mb-2 flex shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
         <span className="shrink-0">🛡 {t('raceStageAuditing')}</span>
+        {singleRoleName && (
+          <span className="shrink-0 rounded bg-bg-input px-1.5 py-0.5 text-[10.5px] font-medium text-ink-soft">
+            {singleRoleName}
+          </span>
+        )}
         <Tip content={subtitle}>
           {/* min-w-0 必需：flex 行内不设则 min-width:auto 阻止收缩，长型号名会把
               右侧状态簇（shrink-0）顶出卡片被 overflow-hidden 裁掉。 */}
@@ -1106,9 +1191,26 @@ export function AuditCard({
         )
       ) : audit ? (
         <>
-          <div className={`shrink-0 text-[13px] font-semibold ${audit.passed ? 'text-accent' : 'text-err'}`}>
-            {audit.passed ? t('raceAuditPassed') : t('raceAuditFailed', { n: formatAuditIssueCount(audit) })}
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className={`text-[13px] font-semibold ${audit.passed ? 'text-accent' : 'text-err'}`}>
+              {audit.passed ? t('raceAuditPassed') : t('raceAuditFailed', { n: formatAuditIssueCount(audit) })}
+            </div>
+            {voteItems.length > 1 && (
+              <RaceAuditVoteSummary
+                items={voteItems}
+                compact
+                onSelect={(role) => {
+                  setZoomInitialTabId(role);
+                  setZoomed(true);
+                }}
+              />
+            )}
           </div>
+          {race.auditWorkspaceMoved && (
+            <div className="mt-1.5 rounded-lg bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
+              {t('raceAuditWorkspaceMovedNotice')}
+            </div>
+          )}
           {/* 正文：未通过一律展示（dock/done/full 都卡内滚动）；通过仅在回看全高时展示 */}
           {(!audit.passed || layout === 'full') && (
             <div className="mt-2 min-h-0 flex-1 overflow-y-auto">
@@ -1214,7 +1316,12 @@ export function AuditCard({
         <ArtifactZoom
           title={t('raceStageAuditing')}
           text={auditBody ?? audit.issues.map((i) => `- ${i}`).join('\n\n')}
-          onClose={() => setZoomed(false)}
+          tabs={auditTabs}
+          initialTabId={zoomInitialTabId}
+          onClose={() => {
+            setZoomed(false);
+            setZoomInitialTabId(undefined);
+          }}
         />
       )}
       <LaneZoom
@@ -1359,11 +1466,17 @@ export function BuilderSection({
     />
   );
 
+  if (race.stage === 'auditing' && !review && activeAuditorRoles(race).length > 1) {
+    return <AuditLanes race={race} />;
+  }
+
   if (race.stage === 'done' && !review) {
+    const showBuilderLane =
+      Boolean(race.sessions.builder) || RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].entryStage !== 'auditing';
     // 完成页锁滞：无页面级滚动条 —— 泳道/审计平分剩余高度，横幅/统计贴底。
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-        <div className="flex min-h-0 flex-1">{lane}</div>
+        {showBuilderLane && <div className="flex min-h-0 flex-1">{lane}</div>}
         {race.audit && <AuditCard race={race} layout="done" awaitingHighlight={awaitingHighlight} />}
         <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
           {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)

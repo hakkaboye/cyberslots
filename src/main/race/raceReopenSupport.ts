@@ -10,6 +10,8 @@ import {
   type RaceSetPreJudgeModeOptions,
   type RaceAdoptStrategy,
   hasAuditBody,
+  raceFlowSpec,
+  resolveRaceWorkflowMode,
   sameCwdWriteConflicts,
   strategyTargetRacer,
   validateDesignateStrategy,
@@ -23,6 +25,8 @@ import type { RaceSessionHost } from './RaceOrchestrator';
 import {
   continueBuildPrompt,
   continueRepairAfterReconcilePrompt,
+  directBuildPlanProblems,
+  finalPlanProblems,
   reconcileAuditResult,
   reconcileRaceGroupAudits,
   repairPrompt,
@@ -59,7 +63,7 @@ export interface RaceReopenSupportHost {
 
 /** 当前工作区是否存在另一场正在写盘或审计（且未停摆）的赛马。 */
 export function hasSameCwdWriteConflict(
-  groups: Map<string, RaceGroup>,
+  groups: ReadonlyMap<string, RaceGroup>,
   raceId: string,
   cwd: string,
 ): boolean {
@@ -97,6 +101,9 @@ export function applyRaceReopen(
 
   const revertChanges = Boolean(opts.revertBuilderChanges);
   const priorBuilderIds = revertChanges ? collectBuilderSessionIds(g) : [];
+  if (revertChanges && priorBuilderIds.length === 0) {
+    throw new Error('race_revert_no_builder_session');
+  }
   const prevBuilderId = g.sessions.builder;
   const retireBuilderSession = Boolean(respawn || revertChanges);
   const willAsyncRevert = Boolean(revertChanges && priorBuilderIds.length > 0 && ctx.host.revertBuilderSessions);
@@ -172,8 +179,18 @@ export function applyRaceReopen(
       }
     }
     if (ctx.runtimeOf(g.id).generation !== gen || g.stage === 'done') return;
-    if (g.audit && !g.audit.passed) {
-      await ctx.runRepair(g, g.audit);
+    const activeAuds = Object.keys(g.roles).filter(
+      (r) => (r === 'auditor' || r === 'auditor2' || r === 'auditor3') && !g.eliminatedAuditors?.includes(r),
+    );
+    if (activeAuds.length === 0) return;
+    const liveAudit = g.audit?.subAudits?.length
+      ? {
+          ...g.audit,
+          subAudits: g.audit.subAudits.filter((s) => !g.eliminatedAuditors?.includes(s.role)),
+        }
+      : g.audit;
+    if (liveAudit && !liveAudit.passed) {
+      await ctx.runRepair(g, liveAudit);
     } else {
       await ctx.runAuditing(g);
     }
@@ -205,7 +222,9 @@ export function applyRaceSetPreJudgeMode(
       throw new Error('race_invalid_state');
     }
     const target = strategyTargetRacer(opts.designateStrategy);
-    if (target && (!g.roles[target] || g.eliminated?.includes(target))) {
+    if (target === 'source') {
+      if (!g.planSubject?.trim()) throw new Error('race_invalid_state');
+    } else if (target && (!g.roles[target] || g.eliminated?.includes(target))) {
       throw new Error('race_invalid_state');
     }
   }
@@ -307,7 +326,7 @@ export function isRoleValidForReopen(role: RaceRole): boolean {
   return role === 'builder';
 }
 
-/** 建场前置校验：同宿主活跃冲突 + designateStrategy 合法性。 */
+/** 建场前置校验：同宿主活跃冲突 + 模式输入门 + 同工作区写冲突（build_audit）+ designateStrategy 合法性。 */
 export function validateRaceCreatePreconditions(
   groups: ReadonlyMap<string, RaceGroup>,
   req: RaceCreateRequest,
@@ -319,13 +338,33 @@ export function validateRaceCreatePreconditions(
       }
     }
   }
-  const designateCheck = validateDesignateStrategy(
-    req.preJudgeMode ?? 'off',
-    req.designateStrategy,
-    { hasRacerC: Boolean(req.roles?.racerC) },
-  );
-  if (!designateCheck.ok) {
-    throw new Error('invalid_params: designateStrategy');
+  const mode = resolveRaceWorkflowMode(req.mode);
+  const spec = raceFlowSpec(mode);
+  if (mode === 'build_audit') {
+    const textPlan = (req.sourcePlan ?? req.prompt ?? '').trim();
+    if (!textPlan) {
+      throw new Error('invalid_params: build_audit requires non-empty plan');
+    }
+    const problems = req.continuation ? finalPlanProblems(textPlan) : directBuildPlanProblems(textPlan);
+    if (problems.length > 0) {
+      throw new Error(`invalid_params: ${problems.join('; ')}`);
+    }
+    if (!req.forceConcurrentWrite && hasSameCwdWriteConflict(groups, req.id ?? '', req.cwd)) {
+      throw new Error('race_cwd_write_conflict');
+    }
+  }
+  if (spec.participatesInPlanning) {
+    const designateCheck = validateDesignateStrategy(
+      req.preJudgeMode ?? 'off',
+      req.designateStrategy,
+      {
+        hasRacerC: Boolean(req.roles?.racerC),
+        hasSourcePlan: Boolean(req.sourcePlan?.trim()),
+      },
+    );
+    if (!designateCheck.ok) {
+      throw new Error('invalid_params: designateStrategy');
+    }
   }
 }
 
@@ -434,7 +473,7 @@ export function buildRepairRollbackTransition(opts: {
   };
 }
 
-/** 构造修复回合发给执行者的提示词与方案投递标记。 */
+/** 构造修复回合发给执行者的提示词与方案投递标记（兼容无 `finalPlan` 的 `audit_repair` 模式）。 */
 export async function prepareRepairTurnPrompt(
   deps: { host: RaceSessionHost; stale: (g: RaceGroup, gen: number) => boolean },
   g: RaceGroup,
@@ -445,9 +484,10 @@ export async function prepareRepairTurnPrompt(
 ): Promise<{ stale: boolean; needsPlanHandoff: boolean; promptText: string }> {
   const finalPlan = g.finalPlan?.trim() ? g.finalPlan : undefined;
   const cleanRedo = Boolean(g.cleanRedo);
-  const needsPlanHandoff = !resuming && !g.builderPlanSessions?.includes(builderId) && Boolean(finalPlan);
+  const firstTurnForBuilder = !resuming && !g.builderPlanSessions?.includes(builderId);
+  const needsPlanHandoff = firstTurnForBuilder && Boolean(finalPlan);
   const handoff =
-    needsPlanHandoff || cleanRedo
+    needsPlanHandoff || cleanRedo || firstTurnForBuilder
       ? await collectBuilderHandoffContext(deps.host, g, builderId, 'repairing', myGen, deps.stale)
       : undefined;
   if (deps.stale(g, myGen)) {
@@ -458,6 +498,7 @@ export async function prepareRepairTurnPrompt(
     ...(hasAuditBody(triggerAudit.body) ? { auditBody: triggerAudit.body } : {}),
     ...(triggerAudit.issuesTruncated ? { issuesTruncated: true } : {}),
   };
+  const taskPrompt = !finalPlan && firstTurnForBuilder ? g.prompt : undefined;
   const promptText = resuming
     ? entry.triggerReconciledPending
       ? continueRepairAfterReconcilePrompt(triggerAudit.issues, auditMeta)
@@ -466,9 +507,11 @@ export async function prepareRepairTurnPrompt(
         ...(cleanRedo ? { cleanRedo: true } : {}),
         ...(needsPlanHandoff
           ? { finalPlan, ...(cleanRedo ? {} : { changesDigest: handoff?.changesDigest }), handoff }
-          : cleanRedo && handoff
-            ? { handoff }
-            : {}),
+          : {
+              ...(taskPrompt ? { taskPrompt } : {}),
+              ...(!cleanRedo && handoff?.changesDigest ? { changesDigest: handoff.changesDigest } : {}),
+              ...(handoff ? { handoff } : {}),
+            }),
         ...auditMeta,
       });
   return { stale: false, needsPlanHandoff, promptText };

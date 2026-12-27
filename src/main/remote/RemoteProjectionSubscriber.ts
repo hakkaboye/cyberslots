@@ -160,6 +160,14 @@ export function attachRemoteProjectionSubscriber(
         remote.push('session.invalidate', { sessionId, reason: 'plan-implemented' });
       }
     }),
+    bus.on('session.raceResultPatched', ({ sessionId }) => {
+      const remote = deps.getRemote();
+      if (!remote) return;
+      const meta = deps.sessions.metaOf(sessionId);
+      if (meta && isRemoteEventVisible(meta)) {
+        remote.push('session.invalidate', { sessionId });
+      }
+    }),
     bus.on('outbox.snapshot', ({ sessionId, items }) => {
       const remote = deps.getRemote();
       if (!remote) return;

@@ -3,7 +3,12 @@
  */
 
 import { statSync } from 'node:fs';
-import { IPC } from '@shared/ipc';
+import {
+  IPC,
+  type RaceArtifactRequest,
+  type RaceHandoffToHostRequest,
+  type RaceResumeOptions,
+} from '@shared/ipc';
 import {
   MOBILE_ATTACHMENT_BASE64_TOTAL_MAX,
   MOBILE_DOCUMENT_BASE64_MAX,
@@ -13,7 +18,9 @@ import {
 } from '@shared/mobileAttachmentPolicy';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import type {
+  AuditorRole,
   RaceAdoptStrategy,
+  RaceAuditRoleBinding,
   RaceCreateRequest,
   RaceFinalizeOptions,
   RaceInterventionMode,
@@ -25,6 +32,7 @@ import type {
   RaceSteerableRole,
   RaceUpdateRoleOptions,
 } from '@shared/race';
+import { activeAuditorRoles } from '@shared/raceAuditRoles';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
 
@@ -38,6 +46,13 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   });
   handle(IPC.raceList, () => race.viewModels());
   handle(IPC.raceGet, (_e, raceId: string) => race.viewModel(raceId));
+  handle(IPC.raceArtifact, (_e, req: RaceArtifactRequest) =>
+    apps.raceControl.readArtifact(req.raceId, req.kind, {
+      ...(req.subRole !== undefined ? { subRole: req.subRole } : {}),
+      ...(req.round !== undefined ? { round: req.round } : {}),
+    }),
+  );
+  handle(IPC.raceHandoffToHost, (_e, req: RaceHandoffToHostRequest) => apps.raceControl.handoffToHost(req));
   handle(IPC.raceAdopt, (_e, raceId: string, strategy: RaceAdoptStrategy, comment?: string) =>
     apps.raceControl.adopt(raceId, strategy, comment),
   );
@@ -47,13 +62,27 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   handle(IPC.raceSetPreJudgeMode, (_e, raceId: string, opts: RaceSetPreJudgeModeOptions) =>
     apps.raceControl.setPreJudgeMode(raceId, { ...(opts ?? {}), checkAllowed: true }),
   );
-  handle(IPC.raceResume, (_e, raceId: string) => apps.raceControl.resume(raceId));
+  handle(IPC.raceResume, (_e, raceId: string, opts?: RaceResumeOptions) => apps.raceControl.resume(raceId, opts));
   handle(IPC.raceOverrideAudit, (_e, raceId: string) => apps.raceControl.overrideAudit(raceId));
   handle(IPC.raceUpdateRole, (_e, raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions) =>
     apps.raceControl.updateRole(raceId, role, cfg, { ...(opts ?? {}), checkAllowed: true }),
   );
   handle(IPC.raceStopRole, (_e, raceId: string, role: RaceRole) => apps.raceControl.stopRole(raceId, role));
   handle(IPC.raceRetryRacer, (_e, raceId: string, role: RaceRole) => apps.raceControl.retryRacer(raceId, role));
+  handle(
+    IPC.raceSetAuditorRoster,
+    (
+      _e,
+      raceId: string,
+      auditors: Array<{ role: AuditorRole; config: RaceRoleConfig; binding: RaceAuditRoleBinding }>,
+    ) => apps.raceControl.setAuditorRoster(raceId, auditors, { checkAllowed: true }),
+  );
+  handle(IPC.raceRetryAuditor, (_e, raceId: string, role: AuditorRole) =>
+    apps.raceControl.retryAuditor(raceId, role, { checkAllowed: true }),
+  );
+  handle(IPC.raceEliminateAuditor, (_e, raceId: string, role: AuditorRole) =>
+    apps.raceControl.eliminateAuditor(raceId, role, { checkAllowed: true }),
+  );
   handle(IPC.raceRevokeAdopt, (_e, raceId: string) => apps.raceControl.revokeAdopt(raceId));
   handle(IPC.raceRerunJudge, (_e, raceId: string) => apps.raceControl.rerunJudge(raceId));
   handle(IPC.raceEliminate, (_e, raceId: string, role: RaceRole) => apps.raceControl.eliminateRacer(raceId, role));
@@ -72,12 +101,18 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
       opts?: RaceSendSteeringOptions,
     ) => {
       const group = race.get(raceId);
-      const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
-        ? 'builder' : group?.sessions.auditor === sessionId && group.stage === 'auditing' ? 'auditor' : undefined;
+      const role: RaceSteerableRole | undefined =
+        group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
+          ? 'builder'
+          : group?.stage === 'auditing'
+            ? activeAuditorRoles(group).find((r) => group.sessions[r] === sessionId)
+            : undefined;
       if (!group || !role || group.interrupted) throw new Error('race_not_steerable');
+      const roleCfg = group.roles[role];
+      if (!roleCfg) throw new Error('race_not_steerable');
       if (attachments !== undefined) {
         if (!Array.isArray(attachments)) throw new Error('race_invalid_attachment');
-        const imgLimit = imageLimitForEngine(group.roles[role].engine);
+        const imgLimit = imageLimitForEngine(roleCfg.engine);
         let imgCount = 0;
         let docCount = 0;
         let imgBytes = 0;

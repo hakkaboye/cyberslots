@@ -337,7 +337,8 @@ function isReminderSuffixBlocker(it: StreamItemOf<AnyMsg>): boolean {
     m.kind === 'permission' ||
     m.kind === 'ask_user' ||
     m.kind === 'system' ||
-    m.kind === 'user'
+    m.kind === 'user' ||
+    m.kind === 'race_result'
   ) {
     return true;
   }
@@ -899,9 +900,9 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
   const closedTurns = new Set<number>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
-    // 会话公告与透明 plan（空条目 / sessionLevel / turnId<=0）可以在 turn_end 前后到达，
-    // 均不落对话流、不开启新回合。
-    if (m.kind === 'system' || isTransparentPlanMsg(m)) continue;
+    // 会话公告、被动赛马结果卡（turnId=-1）与透明 plan（空条目 / sessionLevel / turnId<=0）
+    // 可以在 turn_end 前后到达，均不开启新回合。
+    if (m.kind === 'system' || m.kind === 'race_result' || isTransparentPlanMsg(m)) continue;
     // 已作答/已结清的审批卡在 buildStream 里整行不渲染，且外部审批（browser/computer）
     // 固定带 turnId: 0，不得拖累后续已封口回合误判仍在途。
     if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;

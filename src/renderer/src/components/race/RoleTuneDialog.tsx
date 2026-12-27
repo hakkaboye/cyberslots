@@ -24,6 +24,21 @@ import {
   type RaceRole,
   type RaceRoleConfig,
 } from '@shared/race';
+import {
+  AUDITOR_ROLES,
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  assignAuditPresetOrdinals,
+  buildAuditRoleBinding,
+  isAuditorRole,
+  resolveEffectiveAuditRolePresets,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
+import {
+  buildAuditorRosterPayload,
+  resizeAuditorSlots,
+  type AuditorSlotDraft,
+} from '@shared-ui/hooks/useRaceAuditorSelectionController';
+import AuditRolePicker from './AuditRolePicker';
 import { preJudgeModeHasRole } from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, resolveTuneDialogRolePhase, resolveTuneDialogRoles } from '@shared/raceViewModel';
 import { stripIpcError } from '@shared/ipcError';
@@ -68,12 +83,21 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const tuneReopenRounds = useRaceStore((s) => s.tuneReopenRounds);
   const closeTune = useRaceStore((s) => s.closeTune);
   const updateRole = useRaceStore((s) => s.updateRole);
+  const setAuditorRoster = useRaceStore((s) => s.setAuditorRoster);
   const reopen = useRaceStore((s) => s.reopen);
   const setPreJudgeModeAction = useRaceStore((s) => s.setPreJudgeMode);
   const race = useRaceStore((s) => (s.activeRaceId ? s.races[s.activeRaceId] : undefined));
   const availability = useChatStore((s) => s.engineAvailability);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const rawAuditPresets = useChatStore((s) => s.settings?.race?.auditRolePresets);
+  const effectiveAuditPresets = useMemo(
+    () => resolveEffectiveAuditRolePresets(rawAuditPresets, lang),
+    [rawAuditPresets, lang],
+  );
   const engineOrder = useEngineOrder();
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>> | null>(null);
+  const [auditorSlots, setAuditorSlots] = useState<AuditorSlotDraft[]>([]);
+  const [rosterDirty, setRosterDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reopenRounds, setReopenRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
   const [handoverMode, setHandoverMode] = useState<BuilderHandoverMode>('keep');
@@ -111,7 +135,8 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'desktop' }) : null;
   // 可调角色：走 `@shared/raceViewModel` 单一真源（overall 档随草稿 preJudgeMode 动态显隐 preJudge 行，未配时回落 judge）。
   const canEditPreJudge = Boolean(race && overall && surface?.stageBody.canSetPreJudgeMode);
-  const tuneRoles = race
+  const canEditAuditorRoster = Boolean(race && overall && surface?.stageBody.canSetAuditorRoster);
+  const baseTuneRoles = race
     ? resolveTuneDialogRoles(
         {
           ...race,
@@ -122,6 +147,15 @@ export default function RoleTuneDialog(): JSX.Element | null {
         focusRole ?? undefined,
       )
     : [];
+  const tuneRoles = canEditAuditorRoster
+    ? [
+        ...baseTuneRoles.filter((r) => !isAuditorRole(r)),
+        ...auditorSlots.map((s) => s.role),
+      ]
+    : baseTuneRoles;
+  const canEditAuditorPersona = Boolean(
+    race && (canEditAuditorRoster || tuneRoles.some(isAuditorRole)),
+  );
 
   // 打开时从当前赛马配置初始化草稿；每次打开/关闭/阶段切换都推进代次并复位保存态，防止旧回包干扰新上下文。
   useEffect(() => {
@@ -149,11 +183,29 @@ export default function RoleTuneDialog(): JSX.Element | null {
       next.preJudge = { engine: jc.engine, modelId: jc.modelId ?? '', effort: jc.effort ?? '', agentPreset: jc.agentPreset };
     }
     setDrafts(next);
+    const existingAuditors = AUDITOR_ROLES.filter((r) => Boolean(race.roles[r]));
+    const nextAudSlots: AuditorSlotDraft[] = (existingAuditors.length ? existingAuditors : (['auditor'] as const)).map((r) => {
+      const cfg = race.roles[r] ?? race.roles.auditor ?? { engine: engineOrder[0] ?? 'codex', modelId: '', effort: '' };
+      return {
+        role: r,
+        presetId: race.auditRoleBindings?.[r]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+        engine: cfg.engine,
+        modelId: cfg.modelId ?? '',
+        effort: cfg.effort ?? '',
+        configDirty: false,
+      };
+    });
+    setAuditorSlots(nextAudSlots);
+    setRosterDirty(false);
     setReopenRounds(clampReopenRounds(tuneReopenRounds ?? DEFAULT_REOPEN_ADD_ROUNDS));
     setHandoverMode('keep');
     setConflictOpen(false);
     setPreJudgeMode(initMode);
-    const validStrategies = availableDesignateStrategies(Boolean(race.roles.racerC), race.eliminated);
+    const validStrategies = availableDesignateStrategies(
+      Boolean(race.roles.racerC),
+      race.eliminated,
+      race.hasSourcePlan,
+    );
     setDesignateStrategy(
       race.designateStrategy && validStrategies.includes(race.designateStrategy)
         ? race.designateStrategy
@@ -174,18 +226,31 @@ export default function RoleTuneDialog(): JSX.Element | null {
     const isRoleDirtyNow = (role: TuneRole): boolean => {
       const d = drafts[role];
       const cfg = race.roles[role] ?? (role === 'preJudge' ? race.roles.judge : undefined);
+      const bindingDirty =
+        isAuditorRole(role) &&
+        !canEditAuditorRoster &&
+        (() => {
+          const slot = auditorSlots.find((s) => s.role === role);
+          const origPresetId = race.auditRoleBindings?.[role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+          return Boolean(slot && slot.presetId !== origPresetId);
+        })();
       return (
-        !!d &&
-        !!cfg &&
-        (d.engine !== cfg.engine ||
-          d.modelId.trim() !== (cfg.modelId ?? '') ||
-          (d.effort || undefined) !== (cfg.effort || undefined) ||
-          (d.agentPreset || undefined) !== (cfg.agentPreset || undefined))
+        bindingDirty ||
+        (!!d &&
+          !!cfg &&
+          (d.engine !== cfg.engine ||
+            d.modelId.trim() !== (cfg.modelId ?? '') ||
+            (d.effort || undefined) !== (cfg.effort || undefined) ||
+            (d.agentPreset || undefined) !== (cfg.agentPreset || undefined)))
       );
     };
     const dirtyNow = tuneRoles.some(isRoleDirtyNow);
     const isReopenNow = Boolean(tuneReopenRounds !== null || (surface?.stageBody.canReopen && focusRole === 'builder'));
-    const validStrategiesNow = availableDesignateStrategies(Boolean(race.roles.racerC), race.eliminated);
+    const validStrategiesNow = availableDesignateStrategies(
+      Boolean(race.roles.racerC),
+      race.eliminated,
+      race.hasSourcePlan,
+    );
     const swapRollbackNow = resolveBuilderSwapRollbackState(
       {
         stage: race.stage,
@@ -217,7 +282,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
       validStrategies: validStrategiesNow,
       swapRollback: swapRollbackNow,
       phaseMeta: phaseMetaNow,
-      canSave: dirtyNow || isReopenNow || preJudgeDirtyNow || revertBuilderNow,
+      canSave: dirtyNow || isReopenNow || preJudgeDirtyNow || revertBuilderNow || (canEditAuditorRoster && rosterDirty),
     };
   }
 
@@ -230,13 +295,22 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const isRoleDirty = (role: TuneRole): boolean => {
     const d = viewDrafts[role];
     const cfg = viewRace.roles[role] ?? (role === 'preJudge' ? viewRace.roles.judge : undefined);
+    const bindingDirty =
+      isAuditorRole(role) &&
+      !canEditAuditorRoster &&
+      (() => {
+        const slot = auditorSlots.find((s) => s.role === role);
+        const origPresetId = viewRace.auditRoleBindings?.[role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+        return Boolean(slot && slot.presetId !== origPresetId);
+      })();
     return (
-      !!d &&
-      !!cfg &&
-      (d.engine !== cfg.engine ||
-        d.modelId.trim() !== (cfg.modelId ?? '') ||
-        (d.effort || undefined) !== (cfg.effort || undefined) ||
-        (d.agentPreset || undefined) !== (cfg.agentPreset || undefined))
+      bindingDirty ||
+      (!!d &&
+        !!cfg &&
+        (d.engine !== cfg.engine ||
+          d.modelId.trim() !== (cfg.modelId ?? '') ||
+          (d.effort || undefined) !== (cfg.effort || undefined) ||
+          (d.agentPreset || undefined) !== (cfg.agentPreset || undefined)))
     );
   };
   const dirty = view.tuneRoles.some(isRoleDirty);
@@ -254,17 +328,83 @@ export default function RoleTuneDialog(): JSX.Element | null {
 
   const onRowChange = (role: TuneRole, p: Partial<RaceRoleRowValue>): void => {
     if (savingRef.current) return;
-    setDrafts((prev) =>
-      prev?.[role]
-        ? {
-            ...prev,
-            [role]: applyConcreteRoleChange(role, prev[role]!, p, {
-              editablePreset: builderPresetEditable,
-              preserveLockedPreset: true,
-            }),
-          }
-        : prev,
+    const baseDraft = drafts?.[role] ?? (auditorSlots.find((s) => s.role === role) ? {
+      engine: auditorSlots.find((s) => s.role === role)!.engine,
+      modelId: auditorSlots.find((s) => s.role === role)!.modelId,
+      effort: auditorSlots.find((s) => s.role === role)!.effort,
+    } : undefined);
+    if (!baseDraft) return;
+    const nextDraft = applyConcreteRoleChange(role, baseDraft, p, {
+      editablePreset: builderPresetEditable,
+      preserveLockedPreset: true,
+    });
+    setDrafts((prev) => ({ ...(prev ?? {}), [role]: nextDraft }));
+    if (isAuditorRole(role) && canEditAuditorRoster) {
+      setAuditorSlots((prev) =>
+        prev.map((s) =>
+          s.role === role
+            ? { ...s, engine: nextDraft.engine, modelId: nextDraft.modelId, effort: nextDraft.effort, configDirty: true }
+            : s,
+        ),
+      );
+      setRosterDirty(true);
+    }
+  };
+
+  const handleRosterCountChange = (nextCount: 1 | 2 | 3): void => {
+    if (savingRef.current || !race || !canEditAuditorRoster) return;
+    const fallbackCfg = race.roles.auditor ?? { engine: engineOrder[0] ?? 'codex', modelId: '', effort: '' };
+    const nextSlots = resizeAuditorSlots({
+      current: auditorSlots,
+      nextCount,
+      presets: effectiveAuditPresets,
+      fallback: { engine: fallbackCfg.engine, modelId: fallbackCfg.modelId ?? '', effort: fallbackCfg.effort },
+      engineOrder,
+      availability,
+      allowDuplicates: true,
+    });
+    setAuditorSlots(nextSlots);
+    setDrafts((prev) => {
+      const next = { ...(prev ?? {}) };
+      for (const s of nextSlots) {
+        if (!next[s.role]) next[s.role] = { engine: s.engine, modelId: s.modelId, effort: s.effort };
+      }
+      return next;
+    });
+    setRosterDirty(true);
+  };
+
+  const handleRosterPresetChange = (role: AuditorRole, presetId: string): void => {
+    if (savingRef.current || !canEditAuditorPersona) return;
+    const preset = effectiveAuditPresets.find((p) => p.id === presetId);
+    setAuditorSlots((prev) =>
+      prev.map((s) => {
+        if (s.role !== role) return s;
+        if (s.configDirty || !preset?.defaultEngine) return { ...s, presetId };
+        return {
+          ...s,
+          presetId,
+          engine: preset.defaultEngine,
+          modelId: preset.defaultModelId ?? '',
+          effort: preset.defaultEffort ?? '',
+        };
+      }),
     );
+    if (preset?.defaultEngine) {
+      setDrafts((prev) => {
+        const slot = auditorSlots.find((s) => s.role === role);
+        if (!slot || slot.configDirty) return prev;
+        return {
+          ...(prev ?? {}),
+          [role]: {
+            engine: preset.defaultEngine!,
+            modelId: preset.defaultModelId ?? '',
+            effort: preset.defaultEffort ?? '',
+          },
+        };
+      });
+    }
+    setRosterDirty(true);
   };
 
   const requestClose = (): void => {
@@ -309,17 +449,28 @@ export default function RoleTuneDialog(): JSX.Element | null {
         closeTune();
         return;
       }
-      const saveChangedRoles = async (skipPreJudge: boolean): Promise<void> => {
+      const saveChangedRoles = async (skipPreJudge: boolean, skipAuditors: boolean): Promise<void> => {
         const targetRoles = snapshotRoles.filter((role) => {
           if (skipPreJudge && role === 'preJudge') return false;
+          if (skipAuditors && isAuditorRole(role)) return false;
           const forceBuilderRevert = role === 'builder' && revertBuilderChanges;
           return (isRoleDirty(role) || forceBuilderRevert) && Boolean(snapshotDrafts[role]);
         });
         const plan = orderRolesForBatchSave(targetRoles, { stage: snapshotStage, revertBuilderChanges });
+        const ordinals = assignAuditPresetOrdinals(auditorSlots.map((s) => s.presetId));
         for (const step of plan) {
           if (!isCurrent()) return;
           const d = snapshotDrafts[step.role];
           if (!d) continue;
+          let auditRoleBinding: import('@shared/raceAuditRoles').RaceAuditRoleBinding | undefined;
+          if (isAuditorRole(step.role)) {
+            const slotIdx = auditorSlots.findIndex((s) => s.role === step.role);
+            const slot = slotIdx >= 0 ? auditorSlots[slotIdx] : undefined;
+            const origPresetId = race.auditRoleBindings?.[step.role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+            if (slot && slot.presetId !== origPresetId) {
+              auditRoleBinding = buildAuditRoleBinding(slot.presetId, rawAuditPresets, lang, ordinals[slotIdx]);
+            }
+          }
           await updateRole(
             step.role,
             {
@@ -332,7 +483,10 @@ export default function RoleTuneDialog(): JSX.Element | null {
                 ? { agentPreset: d.agentPreset }
                 : {}),
             },
-            step.opts,
+            {
+              ...(step.opts ?? {}),
+              ...(auditRoleBinding ? { auditRoleBinding } : {}),
+            },
             targetRaceId,
           );
           if (!isCurrent()) return;
@@ -360,7 +514,20 @@ export default function RoleTuneDialog(): JSX.Element | null {
         });
         if (!isCurrent()) return;
       }
-      await saveChangedRoles(preJudgeDirty);
+      const rosterChanged = canEditAuditorRoster && rosterDirty && auditorSlots.length > 0;
+      if (rosterChanged) {
+        const payload = buildAuditorRosterPayload(
+          auditorSlots.map((slot) => {
+            const d = snapshotDrafts[slot.role];
+            return d ? { ...slot, engine: d.engine, modelId: d.modelId, effort: d.effort } : slot;
+          }),
+          rawAuditPresets,
+          lang,
+        );
+        await setAuditorRoster(payload, targetRaceId);
+        if (!isCurrent()) return;
+      }
+      await saveChangedRoles(preJudgeDirty, rosterChanged);
       if (!isCurrent()) return;
       closeTune();
     } catch (err) {
@@ -425,6 +592,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
               designateStrategy={designateStrategy}
               designateComment={designateComment}
               hasRacerC={Boolean(viewRace.roles.racerC)}
+              hasSourcePlan={viewRace.hasSourcePlan}
               eliminated={viewRace.eliminated}
               onModeChange={(nextMode) => {
                 setPreJudgeMode(nextMode);
@@ -435,6 +603,36 @@ export default function RoleTuneDialog(): JSX.Element | null {
               onStrategyChange={setDesignateStrategy}
               onCommentChange={setDesignateComment}
             />
+          )}
+
+          {canEditAuditorRoster && (
+            <div className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px]">
+              <span className="text-ink-soft">{t('raceAuditorCountLabel')}</span>
+              <div
+                role="radiogroup"
+                aria-label={t('raceAuditorCountLabel')}
+                className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5"
+              >
+                {([1, 2, 3] as const).map((n) => {
+                  const active = auditorSlots.length === n;
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      data-tune-auditor-count={n}
+                      onClick={() => handleRosterCountChange(n)}
+                      className={`min-w-[24px] rounded-md px-2 py-0.5 text-[11px] transition ${
+                        active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
+                      }`}
+                    >
+                      {t('raceAuditorCountOption', { n })}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           )}
 
           <RaceRoleColumns />
@@ -449,6 +647,30 @@ export default function RoleTuneDialog(): JSX.Element | null {
               availability={availability}
               builderPresetEditable={builderPresetEditable}
               meta={phaseMeta}
+              roleLabels={
+                auditorSlots.length > 1
+                  ? Object.fromEntries(
+                      auditorSlots.map((s, idx) => [s.role, t('raceAuditorSlotTitle', { n: idx + 1 })]),
+                    )
+                  : undefined
+              }
+              roleExtra={
+                canEditAuditorPersona
+                  ? Object.fromEntries(
+                      auditorSlots
+                        .filter((s) => view.tuneRoles.includes(s.role))
+                        .map((s) => [
+                          s.role,
+                          <AuditRolePicker
+                            key={s.role}
+                            value={s.presetId}
+                            presets={effectiveAuditPresets}
+                            onChange={(pid) => handleRosterPresetChange(s.role, pid)}
+                          />,
+                        ]),
+                    )
+                  : undefined
+              }
               rowDataAttr="data-tune-role"
               variant="card"
               onChange={onRowChange}

@@ -12,7 +12,14 @@
 import { create } from 'zustand';
 
 import type {
+  RaceArtifactRequest,
+  RaceHandoffToHostRequest,
+  RaceHandoffToHostResult,
+  RaceResumeOptions,
+} from '@shared/ipc';
+import type {
   RaceAdoptStrategy,
+  RaceContinuationRef,
   RaceEventEnvelope,
   RaceFinalizeOptions,
   RacePreJudgeMode,
@@ -23,8 +30,13 @@ import type {
   RaceSetPreJudgeModeOptions,
   RaceStage,
   RaceUpdateRoleOptions,
+  RaceWorkflowMode,
 } from '@shared/race';
-import type { RaceCloneSource } from '@shared/raceM3Ui';
+import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
+import { isRoleParticipatingInMode } from '@shared/raceFlow';
+import type { AuditorRole, RaceAuditRoleBinding } from '@shared/raceAuditRoles';
+import { resolveEffectiveHostRaceLock, type RaceCloneSource } from '@shared/raceM3Ui';
+import type { RaceLaunchPrefill } from '@shared-ui/hooks/useRaceLaunchController';
 import {
   classifyRaceSnapshotPull,
   classifyRaceSnapshotPush,
@@ -54,6 +66,10 @@ interface RaceState {
   setupOpen: boolean;
   /** §4.4 从已有赛马复用配置克隆开新场。 */
   setupCloneSource: RaceCloneSource | null;
+  /** 4 模式发令预填（PlanDoc「多模型审辩」/ Exit ③「转执行并审修」等）。 */
+  setupPrefill: RaceLaunchPrefill | null;
+  /** 桌面按需拉取的赛马产物正文缓存（`raceArtifactCacheKey` 索引，与手机端同键）。 */
+  artifactCache: Record<string, string>;
   /** 角色配置调整弹窗（按当前环节 / 整场总控两档，可选聚焦单角色）。 */
   tuneOpen: boolean;
   /** §4.1b 从未交付点「换执行者续修」进入调参时预填的追加轮数。 */
@@ -75,7 +91,8 @@ interface RaceState {
   /** 人工放行被拒绝的瞬态提示（含 workspace busy / 常规失败，由 AuditCard 展示）。 */
   overrideRejectNotice: { raceId: string; kind: 'blocked' | 'error'; seq: number } | null;
   init(): Promise<void>;
-  openSetup(cloneFrom?: RaceCloneSource): void;
+  openSetup(cloneFrom?: RaceCloneSource, prefill?: RaceLaunchPrefill): void;
+  openSetupWithPrefill(prefill: RaceLaunchPrefill): void;
   closeSetup(): void;
   startRace(
     prompt: string,
@@ -89,6 +106,14 @@ interface RaceState {
     attachments?: string[],
     contextRecipe?: import('@shared/raceContext').RaceContextRecipe,
     maxRepairRounds?: number,
+    auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>,
+    launchExtras?: {
+      mode?: RaceWorkflowMode;
+      sourcePlan?: string;
+      continuation?: RaceContinuationRef;
+      continuationRequestId?: string;
+      forceConcurrentWrite?: boolean;
+    },
   ): Promise<void>;
   openRace(raceId: string): void;
   closeRace(): void;
@@ -101,8 +126,10 @@ interface RaceState {
   finalize(opts?: RaceFinalizeOptions): Promise<void>;
   reopen(raceId: string, opts?: RaceReopenOptions): Promise<void>;
   setPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions): Promise<void>;
-  resumeRace(): Promise<void>;
-  resumeRaceById(raceId: string): Promise<void>;
+  resumeRace(opts?: RaceResumeOptions): Promise<void>;
+  resumeRaceById(raceId: string, opts?: RaceResumeOptions): Promise<void>;
+  handoffToHost(req: RaceHandoffToHostRequest): Promise<RaceHandoffToHostResult>;
+  fetchRaceArtifact(req: RaceArtifactRequest): Promise<string>;
   overrideAudit(): Promise<boolean>;
   clearOverrideRejectNotice(raceId?: string): void;
   openTune(focusRole?: RaceRole, opts?: { reopenRounds?: number }): void;
@@ -112,6 +139,12 @@ interface RaceState {
   updateRole(role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions, targetRaceId?: string): Promise<void>;
   retryRacer(role: RaceRole): Promise<void>;
   eliminateRacer(role: RaceRole): Promise<void>;
+  setAuditorRoster(
+    auditors: Array<{ role: AuditorRole; config: RaceRoleConfig; binding: RaceAuditRoleBinding }>,
+    targetRaceId?: string,
+  ): Promise<void>;
+  retryAuditor(role: AuditorRole): Promise<void>;
+  eliminateAuditor(role: AuditorRole): Promise<void>;
   restartPlanning(): Promise<void>;
   cancelRace(): Promise<void>;
   stopRole(role: RaceRole): Promise<boolean>;
@@ -275,6 +308,8 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   raceViews: {},
   setupOpen: false,
   setupCloneSource: null,
+  setupPrefill: null,
+  artifactCache: {},
   tuneOpen: false,
   tuneReopenRounds: null,
   tuneOverall: false,
@@ -307,16 +342,35 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     unsubscribe = window.cyberslots.onRaceEvent((envelope) => applyRaceEnvelope(set, envelope));
   },
 
-  openSetup(cloneFrom) {
-    set({ setupOpen: true, setupCloneSource: cloneFrom ?? null });
+  openSetup(cloneFrom, prefill) {
+    set({
+      setupOpen: true,
+      setupCloneSource: cloneFrom ?? null,
+      setupPrefill: prefill ?? null,
+    });
+  },
+
+  openSetupWithPrefill(prefill) {
+    set({
+      setupOpen: true,
+      setupCloneSource: null,
+      setupPrefill: prefill,
+    });
   },
 
   closeSetup() {
-    set({ setupOpen: false, setupCloneSource: null });
+    set({ setupOpen: false, setupCloneSource: null, setupPrefill: null });
   },
 
-  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe, maxRepairRounds) {
-    const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e))];
+  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe, maxRepairRounds, auditRoleBindings, launchExtras) {
+    const mode = launchExtras?.mode ?? 'full';
+    const trustEngines = [
+      ...new Set(
+        (Object.entries(roles) as Array<[RaceRole, RaceRoleConfig | undefined]>)
+          .filter(([role, cfg]) => Boolean(cfg?.engine) && isRoleParticipatingInMode(role, mode))
+          .map(([, cfg]) => cfg!.engine),
+      ),
+    ];
     const autoTrust = getChatRaceBridge().getWorkspaceAutoTrust();
     for (const engine of autoTrust ? [] : trustEngines) {
       const chk = await window.cyberslots.trustCheck({ engine, cwd }).catch(() => undefined);
@@ -324,12 +378,12 @@ export const useRaceStore = create<RaceState>((set, get) => ({
         useTrustStore.getState().requestTrust({
           engine,
           cwd,
-          resume: () => get().startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe, maxRepairRounds),
+          resume: () => get().startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe, maxRepairRounds, auditRoleBindings, launchExtras),
         });
         return;
       }
     }
-    rlog.info('race', 'race start requested', { cwd, promptChars: prompt.length, attachments: attachments?.length ?? 0, parentSessionId, preJudgeMode, maxRepairRounds });
+    rlog.info('race', 'race start requested', { cwd, mode, promptChars: prompt.length, attachments: attachments?.length ?? 0, parentSessionId, preJudgeMode, maxRepairRounds });
     const vm = await window.cyberslots.raceCreate({
       prompt,
       attachments,
@@ -342,6 +396,12 @@ export const useRaceStore = create<RaceState>((set, get) => ({
       preJudgeMode,
       designateStrategy,
       designateComment,
+      ...(auditRoleBindings && Object.keys(auditRoleBindings).length > 0 ? { auditRoleBindings } : {}),
+      ...(launchExtras?.mode ? { mode: launchExtras.mode } : {}),
+      ...(launchExtras?.sourcePlan ? { sourcePlan: launchExtras.sourcePlan } : {}),
+      ...(launchExtras?.continuation ? { continuation: launchExtras.continuation } : {}),
+      ...(launchExtras?.continuationRequestId ? { continuationRequestId: launchExtras.continuationRequestId } : {}),
+      ...(launchExtras?.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
     }).catch((err) => {
       rlog.error('race', 'raceCreate ipc failed', { cwd }, err);
       throw err;
@@ -356,6 +416,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
       activeRaceId: vm.id,
       setupOpen: false,
       setupCloneSource: null,
+      setupPrefill: null,
       errorDismissed: { ...s.errorDismissed, [vm.id]: undefined },
       ...(parentSessionId ? { raceViews: { ...s.raceViews, [parentSessionId]: vm.id } } : {}),
     }));
@@ -442,10 +503,14 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     });
   },
 
-  async resumeRaceById(raceId) {
+  async resumeRaceById(raceId, opts) {
     if (!raceId) return;
     try {
-      await window.cyberslots.raceResume(raceId);
+      if (opts) {
+        await window.cyberslots.raceResume(raceId, opts);
+      } else {
+        await window.cyberslots.raceResume(raceId);
+      }
     } catch (err) {
       rlog.error('race', 'raceResume ipc failed', { raceId }, err);
       refreshRace(set, raceId);
@@ -453,10 +518,24 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     }
   },
 
-  async resumeRace() {
+  async resumeRace(opts) {
     const raceId = get().activeRaceId;
     if (!raceId) return;
-    await get().resumeRaceById(raceId);
+    await get().resumeRaceById(raceId, opts);
+  },
+
+  async handoffToHost(req) {
+    return window.cyberslots.raceHandoffToHost(req);
+  },
+
+  async fetchRaceArtifact(req) {
+    const key = raceArtifactCacheKey(req.raceId, req.kind, {
+      subRole: req.subRole,
+      round: req.round,
+    });
+    const res = await window.cyberslots.raceArtifact(req);
+    set((s) => ({ artifactCache: { ...s.artifactCache, [key]: res.text } }));
+    return res.text;
   },
 
   async overrideAudit() {
@@ -554,6 +633,24 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     await window.cyberslots.raceEliminate(raceId, role);
   },
 
+  async setAuditorRoster(auditors, targetRaceId) {
+    const raceId = targetRaceId ?? get().activeRaceId;
+    if (!raceId) return;
+    await window.cyberslots.raceSetAuditorRoster(raceId, auditors);
+  },
+
+  async retryAuditor(role) {
+    const raceId = get().activeRaceId;
+    if (!raceId) return;
+    await window.cyberslots.raceRetryAuditor(raceId, role);
+  },
+
+  async eliminateAuditor(role) {
+    const raceId = get().activeRaceId;
+    if (!raceId) return;
+    await window.cyberslots.raceEliminateAuditor(raceId, role);
+  },
+
   async restartPlanning() {
     const raceId = get().activeRaceId;
     if (!raceId) return;
@@ -611,3 +708,11 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     await window.cyberslots.raceDismissPreJudge(raceId);
   },
 }));
+
+/** 若宿主当前处于赛马写锁阶段且用户已点「本阶段放行」，返回精确的写锁放行键（`id:mode:stage:repairRound`）。 */
+export function activeBypassRaceHostLockKey(sessionId: string): string | undefined {
+  const { races, hostLockUnlockedKeys } = useRaceStore.getState();
+  const lock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
+  if (!lock || lock.locked) return undefined;
+  return hostLockUnlockedKeys[lock.lockKey] ? lock.lockKey : undefined;
+}

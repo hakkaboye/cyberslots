@@ -383,7 +383,7 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
       },
     );
     expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'mobile' }).laneHeader.auditor?.showRetry).toBe(true);
-    expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'desktop' }).laneHeader.auditor?.showRetry).toBe(false);
+    expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'desktop' }).laneHeader.auditor?.showRetry).toBe(true);
   });
 
   it('buildRaceRoleViewModelFields · settling=true 在 idle 时保持 running / canStop=true / canRetry=false', () => {

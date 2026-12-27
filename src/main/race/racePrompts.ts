@@ -10,7 +10,9 @@ import type {
   RacePreJudgeRecommendation,
   RaceRepairDecision,
   RaceRole,
+  RaceSteerableRole,
 } from '@shared/race';
+import { isAuditorRole } from '@shared/race';
 import { MAX_AUDIT_ISSUES } from '@shared/raceAuditParser';
 import { isConversationSeed } from '@shared/raceSeed';
 import { L, mainLang } from '../i18n';
@@ -84,9 +86,33 @@ export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' 
   return taskWithSeed(g.prompt, inherited ? undefined : g.contextSeed, inherited);
 }
 
-/** ① Planning: each racer plans the task independently (blind, parallel). */
-export function planPrompt(task: string): string {
+/** ① Planning: each racer plans the task independently (blind, parallel).
+ *  当提供 `opts.planSubject`（审辩已有方案 critique）时，引导选手独立审视原方案并给出完整替代/改进方案。 */
+export function planPrompt(task: string, opts?: { planSubject?: string }): string {
   const isEn = mainLang() === 'en';
+  const subject = opts?.planSubject?.trim();
+  if (subject) {
+    return [
+      isEn
+        ? 'You are competing in a "Plan Critique & Race": an existing proposal ([Original Plan (Source Plan)]) is provided below. Independently critique its flaws, hidden risks, edge cases, and over-engineering, then produce ONE **complete, concise, actionable plan** (either a refined version of the original or a stronger competing approach).'
+        : '你正在参加一场"方案审辩赛马"：下方附有一份已有草案【原方案（Source Plan）】。请先独立审视其缺陷、遗漏风险、边界漏洞或过度设计，再产出一份**完整、简洁、可执行的实施方案**（可在原方案基础上大幅改进，也可提出更优替代路线）。',
+      isEn
+        ? 'Requirements: explicitly list concrete flaws/blind spots found in the Original Plan, then present your full executable plan with key steps, verifiable acceptance criteria, and risk/rollback notes; scope changes to the module/file level — do NOT write code.'
+        : '要求：明确列出你发现的原方案具体缺陷与盲区，再给出你主张的完整可执行方案（含关键步骤、可验证验收标准、风险与回滚考量）；改动范围列到模块/文件级即可，不要写代码。',
+      isEn
+        ? 'Take a single clear stance: propose one definitive approach rather than listing mutually exclusive alternatives; if requirements are ambiguous, state the most reasonable assumptions and proceed without asking for clarification.'
+        : '方案立场：给出单一明确主张，不罗列互斥备选；任务模糊处按最合理假设作答并注明假设，不要反问等澄清。',
+      isEn
+        ? 'Delivery: output the full critique and plan directly as your reply body; do NOT write any file, and do NOT substitute a file path or summary.'
+        : '交卷方式：完整审辩与方案直接作为回复正文输出；不要写入任何文件，也不要只给文件路径或「见报告」式的摘要。',
+      '',
+      isEn ? '[Task / Critique Focus]' : '【任务 / 审辩焦点】',
+      task,
+      '',
+      isEn ? '[Original Plan (Source Plan)]' : '【原方案（Source Plan）】',
+      subject,
+    ].join('\n');
+  }
   return [
     isEn
       ? 'You are competing in a "Plan Race": independently produce a **concise, actionable implementation plan** for the task below.'
@@ -111,8 +137,13 @@ export function planPrompt(task: string): string {
  * ownership: 驳（攻·对手方案）/ 吸纳（取·对手之长，声明而非改稿）/
  * 辩护（守·自己方案的争议点，预防性）。
  */
-export function rebuttalPrompt(ownPlan: string, opponents: Array<{ label: string; plan: string }>): string {
+export function rebuttalPrompt(
+  ownPlan: string,
+  opponents: Array<{ label: string; plan: string }>,
+  opts?: { planSubject?: string },
+): string {
   const isEn = mainLang() === 'en';
+  const subject = opts?.planSubject?.trim();
   const oppBlocks = opponents
     .map((o) => `${isEn ? `[Racer ${o.label}'s Plan]` : `【选手 ${o.label} 的方案】`}\n${o.plan}`)
     .join('\n\n');
@@ -146,6 +177,12 @@ export function rebuttalPrompt(ownPlan: string, opponents: Array<{ label: string
       ? 'Keep language concise and bulleted; output the full content directly as your reply body and do NOT write to any file.'
       : '语言精炼，分条陈述；完整内容直接作为回复正文输出，不要写入任何文件。',
     '',
+    ...(subject
+      ? [
+          `${isEn ? '[Original Plan (Source Plan, reference only)]' : '【原方案（Source Plan，供对照参考）】'}\n${subject}`,
+          '',
+        ]
+      : []),
     oppBlocks,
     '',
     `${isEn ? '[Your Own Plan (for reference only — do NOT modify)]' : '【你自己的方案（供见，勿改）】'}\n${ownPlan}`,
@@ -154,22 +191,44 @@ export function rebuttalPrompt(ownPlan: string, opponents: Array<{ label: string
 
 /**
  * ③ Judge plan synthesis —— the USER picks the adoption strategy first
- * (adopt X / prefer X, plus an optional comment); the judge then produces
- * ONE final plan under that directive. Supports 2–3 racers.
+ * (adopt X / prefer X / adoptSource / preferSource, plus an optional comment);
+ * the judge then produces ONE final plan under that directive. Supports 2–3 racers + Source Plan.
  */
 function adoptDirective(strategy: string): string {
-  const norm = strategy === 'aOverB' ? 'preferA' : strategy === 'bOverA' ? 'preferB' : strategy;
-  const who = norm.endsWith('A') ? 'A' : norm.endsWith('B') ? 'B' : 'C';
-  if (norm.startsWith('adopt')) {
-    return L(
-      `用户已决定【采纳选手 ${who} 的方案】：请以 ${who} 方案为最终方案，仅做必要的整理与完善（吸收其辩护中的澄清），不引入其他选手的方案结构。`,
-      `The user has decided: [Adopt Racer ${who}'s Plan]. Use ${who}'s plan as the final plan, making only necessary cleanup and refinements (incorporating clarifications from their defense), without introducing other racers' plan structures.`,
-    );
+  switch (strategy) {
+    case 'adoptSource':
+      return L(
+        '用户已决定【采纳原方案（Source Plan）】：请以【原方案（Source Plan）】作为最终方案，仅吸收各选手审辩中经证实的必要澄清与微调，不推翻原方案主体结构。',
+        'The user has decided: [Adopt Original Plan (Source Plan)]. Use the [Original Plan (Source Plan)] as the final plan, making only verified cleanup and refinements from the critique without replacing its primary structure.',
+      );
+    case 'preferSource':
+      return L(
+        '用户已决定【以原方案（Source Plan）为准，结合其余】：请以【原方案（Source Plan）】为主体框架，融入各选手方案与反驳中经得起推敲的改进点。',
+        'The user has decided: [Prefer Original Plan (Source Plan), combining others]. Use the [Original Plan (Source Plan)] as the primary framework while incorporating merits from racers that withstood rebuttal.',
+      );
+    case 'adoptA':
+    case 'adoptB':
+    case 'adoptC': {
+      const who = strategy.slice(-1);
+      return L(
+        `用户已决定【采纳选手 ${who} 的方案】：请以 ${who} 方案为最终方案，仅做必要的整理与完善（吸收其辩护中的澄清），不引入其他选手的方案结构。`,
+        `The user has decided: [Adopt Racer ${who}'s Plan]. Use ${who}'s plan as the final plan, making only necessary cleanup and refinements (incorporating clarifications from their defense), without introducing other racers' plan structures.`,
+      );
+    }
+    case 'preferA':
+    case 'aOverB':
+    case 'preferB':
+    case 'bOverA':
+    case 'preferC':
+    default: {
+      const norm = strategy === 'aOverB' ? 'preferA' : strategy === 'bOverA' ? 'preferB' : strategy;
+      const who = norm.endsWith('A') ? 'A' : norm.endsWith('B') ? 'B' : 'C';
+      return L(
+        `用户已决定【以选手 ${who} 为准，结合其余】：请以 ${who} 方案为主体框架，融入其他选手方案中经得起反驳的优点。`,
+        `The user has decided: [Prefer Racer ${who}, combining others]. Use ${who}'s plan as the primary framework while incorporating merits from other racers' plans that withstood rebuttal.`,
+      );
+    }
   }
-  return L(
-    `用户已决定【以选手 ${who} 为准，结合其余】：请以 ${who} 方案为主体框架，融入其他选手方案中经得起反驳的优点。`,
-    `The user has decided: [Prefer Racer ${who}, combining others]. Use ${who}'s plan as the primary framework while incorporating merits from other racers' plans that withstood rebuttal.`,
-  );
 }
 
 export interface JudgeRacerInput {
@@ -195,8 +254,10 @@ export function judgeFusePrompt(
   strategy: RaceAdoptStrategy,
   comment?: string,
   eliminated?: string[],
+  opts?: { planSubject?: string },
 ): string {
   const isEn = mainLang() === 'en';
+  const subject = opts?.planSubject?.trim();
   const sections = formatJudgeRacerSections(racers, isEn);
   return [
     isEn
@@ -236,7 +297,9 @@ export function judgeFusePrompt(
           'Engine-private artifacts (virtual paths such as local://) and approvals are completely invisible to the downstream builder (a separate engine process); the plan can only be delivered via this reply body.',
           'II. Design Provenance (Table): | Design Point | Source | Notes |',
           '   · Granularity at major design points (section/step level); every major point must appear in the table;',
-          '   · Source must be one of: Racer X / Consensus (agreed or mutually adopted) / Judge Addition;',
+          subject
+            ? '   · Source must be one of: Original Plan (Source) / Racer X / Consensus (agreed or mutually adopted) / Judge Addition;'
+            : '   · Source must be one of: Racer X / Consensus (agreed or mutually adopted) / Judge Addition;',
           '   · "Judge Addition" is strictly limited to essential fusion glue, and the Notes column must explain why it cannot be omitted;',
           'III. Trade-offs: summarize what points were dropped relative to the user\'s decision and why.',
         ]
@@ -255,12 +318,17 @@ export function judgeFusePrompt(
           '引擎私有工件（local:// 等虚拟路径）与审批单对下游执行者（另一个引擎进程）完全不可见，方案只能通过本回复正文交付。',
           '二、设计溯源（表格）：| 设计点 | 来源 | 说明 |',
           '   · 粒度为主要设计点（章节/步骤级），每个主要设计点都必须入表，不许遗漏；',
-          '   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；',
+          subject
+            ? '   · 来源只能是：原方案（Source） ／ 选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；'
+            : '   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；',
           '   · 「裁判补充」仅限融合所必需的粘合设计，必须在说明列解释为什么缺它不行；',
           '三、取舍说明：对照用户决策，说明舍弃了哪些点及原因。',
         ]),
     '',
     `${isEn ? '[Task]' : '【任务】'}\n${task}`,
+    ...(subject
+      ? ['', `${isEn ? '[Original Plan (Source Plan)]' : '【原方案（Source Plan）】'}\n${subject}`]
+      : []),
     '',
     sections,
   ].join('\n');
@@ -477,28 +545,89 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
   return lines.join('\n');
 }
 
+export interface AuditPromptOptions {
+  userNotes?: readonly string[];
+  roleLabel?: string;
+  roleFocusPrompt?: string;
+  /** 第 2+ 轮复审差分模式：prior_fail = 附带执行者回复摘要核查修复项；prior_pass = 聚焦回归风险。 */
+  reauditMode?: 'prior_fail' | 'prior_pass';
+  builderReplySummary?: string;
+  /** 审计证据模式：`workspace_review` 用于 `audit_repair`（面向当前工作区与任务上下文开放审修）。 */
+  auditEvidence?: 'builder_diff' | 'workspace_review';
+  /** 当前修复轮次（0 = 初次审计，>=1 = 修复后复审）。 */
+  repairRound?: number;
+  /** 审修任务/关注焦点正文（`audit_repair` 无 finalPlan 时使用）。 */
+  taskPrompt?: string;
+}
+
 /**
- * ⑤ Audit: independent review of the builder's diff. The auditor must end
- * its reply with a machine-readable verdict line so the orchestrator can
+ * ⑤ Audit: independent review of the builder's diff (or workspace in `audit_repair`).
+ * The auditor must end its reply with a machine-readable verdict line so the orchestrator can
  * branch pass/fail deterministically.
  */
 export function auditPrompt(
   finalPlan: string,
   diffDigest: string,
-  opts?: { userNotes?: readonly string[] },
+  opts?: AuditPromptOptions,
 ): string {
   const isEn = mainLang() === 'en';
   const userNotes = (opts?.userNotes ?? []).map((n) => n.trim()).filter(Boolean);
+  const roleLabel = opts?.roleLabel?.trim();
+  const focusPrompt = opts?.roleFocusPrompt?.trim();
+  const replySummary = opts?.reauditMode === 'prior_fail' ? opts?.builderReplySummary?.trim() : undefined;
+  const isWorkspaceReview = opts?.auditEvidence === 'workspace_review';
+  const isWorkspaceRound0 = isWorkspaceReview && (opts?.repairRound ?? 0) === 0;
+  const specText = isWorkspaceReview ? (opts?.taskPrompt?.trim() || finalPlan) : finalPlan;
   return [
-    isEn
-      ? 'You are an independent auditor. Review the [Diff Digest] below against the [Final Plan] to determine whether the implementation is correct, complete, free of unauthorized edits, and free of clear risks.'
-      : '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
-    isEn
-      ? 'You are auditing the builder\'s implementation results, not the plan prose. If internal planning workflow phrases ("this round is read-only", "analysis and planning only", etc.) leaked into the Final Plan, never use them to excuse zero changes; if [Diff Digest] shows no file changes, you MUST NOT output PASS and must list the unimplemented items.'
-      : '你审计的是执行者的实施结果，不是方案文本质量。最终方案若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
-    isEn
-      ? 'Verify acceptance criteria carefully: criteria verifiable from the diff must truly be satisfied or FAIL; criteria not directly verifiable from the diff (runtime behavior, manual checks) should be assessed by design soundness and plan compliance.'
-      : '重点核对方案中的验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与方案描述判断其合理性。',
+    isWorkspaceRound0
+      ? isEn
+        ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Inspect the current workspace directly (read relevant files, git diff/status, and tests as needed) against the [Audit Task & Focus] below to identify real bugs, contract violations, security/concurrency hazards, or missing requirements.`
+        : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请直接审阅当前工作区（按需读取相关文件、git diff/status 与测试），围绕下方【审修任务与关注点】核查真实缺陷、契约违背、并发/安全隐患或遗漏要求。`
+      : isWorkspaceReview
+        ? isEn
+          ? `You are an independent code auditor${roleLabel ? ` (${roleLabel})` : ''}. Re-audit the builder's repair changes in [Diff Digest] and the current workspace against the [Audit Task & Focus] and prior audit issues to verify that every issue is properly fixed without regressions.`
+          : `你是独立代码审计员${roleLabel ? `（${roleLabel}）` : ''}。请结合下方【改动摘要】与当前工作区代码，对照【审修任务与关注点】及上轮审计问题进行复审，核查修复是否完整落实且无回归。`
+        : isEn
+          ? `You are an independent auditor${roleLabel ? ` (${roleLabel})` : ''}. Review the [Diff Digest] below against the [Final Plan] to determine whether the implementation is correct, complete, free of unauthorized edits, and free of clear risks.`
+          : `你是独立审计员${roleLabel ? `（${roleLabel}）` : ''}。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。`,
+    ...(focusPrompt
+      ? [
+          '',
+          isEn ? `[Audit Role Focus${roleLabel ? `: ${roleLabel}` : ''}]` : `【本路审计角色职责${roleLabel ? `：${roleLabel}` : ''}】`,
+          focusPrompt,
+        ]
+      : []),
+    ...(opts?.reauditMode === 'prior_pass'
+      ? [
+          '',
+          isEn
+            ? '[Re-Audit Focus] Your prior audit round passed. Please focus on whether the latest repair introduced any regressions, side effects, or broken contracts.'
+            : '【复审重点】你在上一轮审计中已给出 PASS；本轮请重点核查执行者的最新修复是否引入回归、副作用或破坏既有契约。',
+        ]
+      : []),
+    ...(replySummary
+      ? [
+          '',
+          isEn
+            ? '[Builder Reply Summary for Previous Failed Audit]'
+            : '【执行者对上轮未通过审计的修复说明】',
+          replySummary,
+        ]
+      : []),
+    ...(isWorkspaceRound0
+      ? [
+          isEn
+            ? 'Note: This is an open workspace audit (no prior builder turn ran yet). An empty [Diff Digest] is normal — do NOT fail merely because [Diff Digest] is empty; base your verdict strictly on concrete findings in the codebase.'
+            : '注意：本轮是开放式工作区审修（尚无前置执行者回合）。【改动摘要】为空属正常现象，切勿仅因【改动摘要】为空而判 FAIL；请严格依据你对当前工作区代码的实际核查结果给出裁决。',
+        ]
+      : [
+          isEn
+            ? 'You are auditing the builder\'s implementation results, not the plan prose. If internal planning workflow phrases ("this round is read-only", "analysis and planning only", etc.) leaked into the specification, never use them to excuse zero changes; if [Diff Digest] shows no file changes, you MUST NOT output PASS and must list the unimplemented items.'
+            : '你审计的是执行者的实施结果，不是方案文本质量。任务书若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
+          isEn
+            ? 'Verify acceptance criteria carefully: criteria verifiable from the diff must truly be satisfied or FAIL; criteria not directly verifiable from the diff (runtime behavior, manual checks) should be assessed by design soundness and compliance.'
+            : '重点核对验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与要求描述判断其合理性。',
+        ]),
     '',
     isEn
       ? 'On the **very last line** of your reply, output ONLY one of the following verdicts (for machine parsing):'
@@ -518,7 +647,7 @@ export function auditPrompt(
         ]
       : []),
     '',
-    `${isEn ? '[Final Plan]' : '【最终方案】'}\n${finalPlan}`,
+    `${isWorkspaceReview ? (isEn ? '[Audit Task & Focus]' : '【审修任务与关注点】') : isEn ? '[Final Plan]' : '【最终方案】'}\n${specText}`,
     '',
     `${isEn ? '[Diff Digest]' : '【改动摘要】'}\n${diffDigest.trim() ? diffDigest : isEn ? '(no file changes)' : '（无文件改动）'}`,
   ].join('\n');
@@ -527,6 +656,8 @@ export function auditPrompt(
 export interface RepairPromptContext {
   /** 新换上来的空白执行者尚未见过【最终方案】时传入，附带接手说明与完整方案。 */
   finalPlan?: string;
+  /** 无最终方案的 `audit_repair` 模式下可选附带审修任务背景。 */
+  taskPrompt?: string;
   /** true = 前任改动已被干净回退到干净基线，禁止带入「保留前任半成品」交接措辞。 */
   cleanRedo?: boolean;
   /** 新执行者接手时附带前任执行者已有改动摘要，帮助快速定位工作区现状。 */
@@ -624,6 +755,18 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
   }
   if (finalPlan) {
     appendPlanAndDigest(lines, finalPlan, changesDigest, isEn);
+  } else {
+    const taskPrompt = context?.taskPrompt?.trim();
+    if (changesDigest) {
+      lines.push(
+        '',
+        isEn ? '[Existing Workspace Changes Summary (from prior builder)]' : '【当前工作区已有改动摘要（前任执行者产出）】',
+        changesDigest,
+      );
+    }
+    if (taskPrompt) {
+      lines.push('', isEn ? '[Audit Task & Context]' : '【审修任务背景】', taskPrompt);
+    }
   }
   return lines.join('\n');
 }
@@ -708,14 +851,15 @@ const FOLLOW_UP_OPENING: Record<
 
 /** ⑦ 编排器托管的同会话追加 / 打断续跑提示词（全 8 引擎统一通道）。 */
 export function followUpTurnPrompt(
-  role: 'builder' | 'auditor',
+  role: RaceSteerableRole,
   stage: 'building' | 'repairing' | 'auditing',
   items: readonly { text: string; attachmentCount?: number }[],
   opts?: { interrupted?: boolean },
 ): string {
   const isEn = mainLang() === 'en';
   const mode = opts?.interrupted ? 'interrupted' : 'afterTurn';
-  const opening = FOLLOW_UP_OPENING[role][mode][isEn ? 'en' : 'zh'];
+  const openingKey = isAuditorRole(role) ? 'auditor' : 'builder';
+  const opening = FOLLOW_UP_OPENING[openingKey][mode][isEn ? 'en' : 'zh'];
 
   const normalized = items.map((it) => {
     const t = it.text.trim();
@@ -864,6 +1008,34 @@ export function finalPlanProblems(plan: string | undefined): string[] {
   return problems;
 }
 
+/** 用户直发 `build_audit` 的轻量门槛（无 200 字结构硬限，仅拦空文本、规划期整轮只读串话与引擎私有虚拟路径）。 */
+export function directBuildPlanProblems(plan: string | undefined): string[] {
+  const text = (plan ?? '').trim();
+  const problems: string[] = [];
+  if (!text) {
+    problems.push(L('实施指令/方案为空', 'Implementation plan/instruction is empty'));
+    return problems;
+  }
+  if (READ_ONLY_PLAN_RE.test(text)) {
+    problems.push(
+      L(
+        '输入方案包含规划阶段的整轮只读约束，与实施阶段冲突；请移除后再发起执行',
+        'Input plan contains round-wide read-only planning directives that conflict with execution; remove them before starting',
+      ),
+    );
+  }
+  const vref = VIRTUAL_REF_RE.exec(text);
+  if (vref) {
+    problems.push(
+      L(
+        `输入方案引用了引擎私有虚拟路径（${vref[0]}）：下游执行者无法读取，请贴入完整方案正文`,
+        `Input plan references an engine-private virtual path (${vref[0]}): downstream builder cannot read it; paste the full plan body`,
+      ),
+    );
+  }
+  return problems;
+}
+
 /** Title shown in the sidebar/session list for a race role session. */
 export function roleSessionTitle(role: RaceRole, racePrompt: string): string {
   const head = racePrompt.slice(0, 16);
@@ -874,6 +1046,8 @@ export function roleSessionTitle(role: RaceRole, racePrompt: string): string {
     judge: L('⚖裁判', '⚖Judge'),
     builder: L('🔨执行', '🔨Build'),
     auditor: L('🛡审计', '🛡Audit'),
+    auditor2: L('🛡审计2', '🛡Audit 2'),
+    auditor3: L('🛡审计3', '🛡Audit 3'),
     preJudge: L('🔍初审', '🔍PreJudge'),
   };
   return `${tag[role]} · ${head}`;
@@ -892,8 +1066,10 @@ export function preJudgePrompt(
   task: string,
   racers: JudgeRacerInput[],
   eliminated?: string[],
+  opts?: { planSubject?: string },
 ): string {
   const isEn = mainLang() === 'en';
+  const subject = opts?.planSubject?.trim();
   const sections = formatJudgeRacerSections(racers, isEn);
   return [
     isEn
@@ -905,11 +1081,18 @@ export function preJudgePrompt(
           'Available strategies:',
           '- adoptA / adoptB / adoptC: adopt one racer\'s plan (minor cleanup only, without importing structures from other racers)',
           '- preferA / preferB / preferC: use one racer as the primary framework while blending in strengths from the others',
+          ...(subject
+            ? [
+                '- adoptSource / preferSource: keep the [Original Plan (Source Plan)] as the final plan or primary framework while blending in verified improvements',
+              ]
+            : []),
           '',
           'Output markdown in your reply using strictly the following headings (fixed for programmatic parsing):',
           '',
           '## Recommended Strategy',
-          '(single line only: adoptX or preferX where X is A/B/C)',
+          subject
+            ? '(single line only: adoptX or preferX where X is A/B/C/Source)'
+            : '(single line only: adoptX or preferX where X is A/B/C)',
           '',
           '## One-Line Summary',
           '(<= 12 words summarizing the core rationale)',
@@ -924,11 +1107,16 @@ export function preJudgePrompt(
           '可选策略：',
           '- adoptA / adoptB / adoptC：采纳某一方方案（仅做必要整理，不引入其他选手结构）',
           '- preferA / preferB / preferC：以某方为主体框架，融合其余选手优点',
+          ...(subject
+            ? ['- adoptSource / preferSource：采纳【原方案】或以【原方案】为主体框架融合各选手经验证的改进点']
+            : []),
           '',
           '请在回复中严格按以下结构输出 markdown（标题固定，供程序解析）：',
           '',
           '## 推荐策略',
-          '（仅一行：adoptX 或 preferX，X 为 A/B/C）',
+          subject
+            ? '（仅一行：adoptX 或 preferX，X 为 A/B/C/Source）'
+            : '（仅一行：adoptX 或 preferX，X 为 A/B/C）',
           '',
           '## 一句话结论',
           '（≤60 字，概括推荐理由的核心）',
@@ -949,6 +1137,9 @@ export function preJudgePrompt(
       : []),
     '',
     `${isEn ? '[Task]' : '【任务】'}\n${task}`,
+    ...(subject
+      ? ['', `${isEn ? '[Original Plan (Source Plan)]' : '【原方案（Source Plan）】'}\n${subject}`]
+      : []),
     '',
     sections,
   ].join('\n');
@@ -956,7 +1147,7 @@ export function preJudgePrompt(
 
 /**
  * 解析 AI 初审的 markdown 输出为结构化推荐结果。纯函数，可独立单测。
- *  - strategy：从全文查找 adoptX / preferX（不限于"## 推荐策略"节，容错）
+ *  - strategy：从全文查找 adoptX / preferX（支持 A/B/C 及仅在 hasSourcePlan 时合法的 Source）
  *  - activeRacers：若提供，推荐字母必须在活跃未剔除选手集合内；否则视为幻觉/已剔除选手推荐并返回 null
  *  - summary：从"## 一句话结论" / "## One-Line Summary"节提取首行
  *  - detail：原始 markdown 全文（弹窗展示用）
@@ -965,17 +1156,25 @@ export function preJudgePrompt(
 export function parsePreJudgeRecommendation(
   transcript: string,
   activeRacers?: readonly string[],
+  opts?: { hasSourcePlan?: boolean },
 ): RacePreJudgeRecommendation | null {
   const text = transcript.trim();
-  // 查找首个 adoptX / preferX（容错：不限制在标题节内）
-  const m = /\b(adopt|prefer)([ABC])\b/i.exec(text);
+  const m = /\b(adopt|prefer)(Source|[ABC])\b/i.exec(text);
   if (!m) return null;
-  const letter = m[2]!.toUpperCase();
-  if (activeRacers) {
-    const allowed = new Set(activeRacers.map((r) => r.replace(/^racer/i, '').toUpperCase()));
-    if (!allowed.has(letter)) return null;
+  const prefix = m[1]!.toLowerCase() as 'adopt' | 'prefer';
+  const rawTarget = m[2]!;
+  let strategy: RaceAdoptStrategy;
+  if (rawTarget.toLowerCase() === 'source') {
+    if (!opts?.hasSourcePlan) return null;
+    strategy = `${prefix}Source` as RaceAdoptStrategy;
+  } else {
+    const letter = rawTarget.toUpperCase();
+    if (activeRacers) {
+      const allowed = new Set(activeRacers.map((r) => r.replace(/^racer/i, '').toUpperCase()));
+      if (!allowed.has(letter)) return null;
+    }
+    strategy = `${prefix}${letter}` as RaceAdoptStrategy;
   }
-  const strategy = `${m[1]!.toLowerCase()}${letter}` as RaceAdoptStrategy;
 
   // 提取"## 一句话结论" 或 "## One-Line Summary" 节的首行
   const summaryMatch = /##\s*(?:一句话结论|One[- ]Line\s+Summary|Summary)\s*\n+([^\n]+)/i.exec(text);

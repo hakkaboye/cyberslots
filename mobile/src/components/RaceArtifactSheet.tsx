@@ -8,8 +8,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageSquarePlus, X } from 'lucide-react';
 
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { resolveAuditRoleLabels, type AuditorRole } from '@shared/raceAuditRoles';
 import type { RaceViewModel, RaceViewRoleConfig } from '@shared/raceViewModel';
 import { useI18nStore, useT } from '../i18n';
+import { raceArtifactCacheKey } from '../store/raceArtifactActions';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { MdShell } from './MdBody';
@@ -20,6 +22,8 @@ import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 export default function RaceArtifactSheet({
   raceId,
   kind,
+  initialSubRole,
+  round,
   title,
   roleConfig,
   modelLabels,
@@ -31,6 +35,10 @@ export default function RaceArtifactSheet({
 }: {
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
+  /** 多路审计初始选中的子审计槽位；未传时默认汇总视图。 */
+  initialSubRole?: AuditorRole;
+  /** 可选审计轮次（按 `(raceId, kind, subRole, round)` 缓存）。 */
+  round?: number;
   title: string;
   roleConfig?: RaceViewRoleConfig<string> | null;
   /** claude 别名槽位 → 展示名（race.modelLabels 投影）：把 sonnet 等槽位别名
@@ -47,11 +55,14 @@ export default function RaceArtifactSheet({
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
+  const auditRolePresets = useRemoteStore((s) => s.settings?.race?.auditRolePresets);
   const [activeKind, setActiveKind] = useState<RemoteRaceArtifactKind | null>(kind);
+  const [activeSubRole, setActiveSubRole] = useState<AuditorRole | undefined>(initialSubRole);
 
   useEffect(() => {
     setActiveKind(kind);
-  }, [kind]);
+    setActiveSubRole(kind === 'audit' ? initialSubRole : undefined);
+  }, [kind, initialSubRole]);
 
   const availableTabs = useMemo(() => {
     if (!race) return [];
@@ -104,23 +115,57 @@ export default function RaceArtifactSheet({
   }, [race, t]);
 
   const effectiveKind = activeKind ?? kind;
+  const effectiveSubRole = effectiveKind === 'audit' ? activeSubRole : undefined;
+  const auditSubTabs = useMemo(() => {
+    if (!race || effectiveKind !== 'audit') return [];
+    const subs = race.audit?.subAudits;
+    if (!subs || subs.length <= 1) return [];
+    const labels = resolveAuditRoleLabels(
+      subs.map((s) => s.role),
+      race.auditRoleBindings,
+      locale,
+      auditRolePresets,
+    );
+    return [
+      { id: 'summary' as const, subRole: undefined as AuditorRole | undefined, label: t('raceAuditTabSummary') },
+      ...subs.map((s) => ({
+        id: s.role,
+        subRole: s.role as AuditorRole | undefined,
+        label: s.label || labels[s.role] || s.role,
+        passed: s.passed,
+        faulted: Boolean(s.fault),
+      })),
+    ];
+  }, [auditRolePresets, effectiveKind, locale, race, t]);
   const activeTab = availableTabs.find((x) => x.kind === effectiveKind);
   const effectiveTitle = activeTab ? activeTab.label : title;
-  const effectiveRoleConfig = activeTab?.roleConfig !== undefined ? activeTab.roleConfig : roleConfig;
+  const effectiveRoleConfig =
+    effectiveKind === 'audit' && effectiveSubRole && race?.roles?.[effectiveSubRole]
+      ? race.roles[effectiveSubRole]
+      : activeTab?.roleConfig !== undefined
+        ? activeTab.roleConfig
+        : roleConfig;
 
+  const artifactOpts = useMemo(
+    () =>
+      effectiveSubRole || round !== undefined
+        ? { ...(effectiveSubRole ? { subRole: effectiveSubRole } : {}), ...(round !== undefined ? { round } : {}) }
+        : undefined,
+    [effectiveSubRole, round],
+  );
   const lastKeyRef = useRef('');
   const lastTitleRef = useRef('');
   const lastRoleConfigRef = useRef<RaceViewRoleConfig<string> | null>(null);
   if (effectiveKind) {
-    lastKeyRef.current = `${raceId}:${effectiveKind}`;
+    lastKeyRef.current = raceArtifactCacheKey(raceId, effectiveKind, artifactOpts);
     lastTitleRef.current = effectiveTitle;
     if (effectiveRoleConfig !== undefined) lastRoleConfigRef.current = effectiveRoleConfig;
   }
   const currentCfg = lastRoleConfigRef.current;
-  const currentKey = effectiveKind ? `${raceId}:${effectiveKind}` : lastKeyRef.current;
+  const currentKey = effectiveKind ? raceArtifactCacheKey(raceId, effectiveKind, artifactOpts) : lastKeyRef.current;
   const cachedText = useRemoteStore((s) => (currentKey ? s.raceArtifacts[currentKey] : undefined));
   /** 服务端正文为空串时回落到本地摘要；undefined 表示结果尚未回来（≠ 空正文）。 */
-  const text = cachedText || fallbackText;
+  const text = cachedText || (effectiveSubRole ? undefined : fallbackText);
   const loaded = cachedText !== undefined;
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const [failed, setFailed] = useState(false);
@@ -135,13 +180,13 @@ export default function RaceArtifactSheet({
       prevArtifactKeyRef.current = '';
       return;
     }
-    const nextKey = `${raceId}:${effectiveKind}`;
+    const nextKey = raceArtifactCacheKey(raceId, effectiveKind, artifactOpts);
     if (prevArtifactKeyRef.current !== nextKey) {
       prevArtifactKeyRef.current = nextKey;
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
       setHasScrolledTop(false);
     }
-  }, [kind, raceId, effectiveKind]);
+  }, [kind, raceId, effectiveKind, artifactOpts]);
 
   // 每次打开都重拉：冻结产物（plan/rebuttal）不变，finalPlan 随版本更替；
   // 新鲜度由「打开动作」保证；失败置 failed 走重试态（有本地摘要时保留摘要并提示）。
@@ -149,10 +194,13 @@ export default function RaceArtifactSheet({
     if (!effectiveKind) return;
     const seq = ++seqRef.current;
     setFailed(false);
-    void loadRaceArtifact(raceId, effectiveKind).then((ok) => {
+    const req = artifactOpts
+      ? loadRaceArtifact(raceId, effectiveKind, artifactOpts)
+      : loadRaceArtifact(raceId, effectiveKind);
+    void req.then((ok) => {
       if (seqRef.current === seq && !ok) setFailed(true);
     });
-  }, [raceId, effectiveKind, loadRaceArtifact]);
+  }, [raceId, effectiveKind, artifactOpts, loadRaceArtifact]);
 
   useEffect(() => {
     fetchArtifact();
@@ -195,7 +243,10 @@ export default function RaceArtifactSheet({
             <button
               key={tab.kind}
               type="button"
-              onClick={() => setActiveKind(tab.kind)}
+              onClick={() => {
+                setActiveKind(tab.kind);
+                if (tab.kind !== 'audit') setActiveSubRole(undefined);
+              }}
               className={`shrink-0 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 ${
                 effectiveKind === tab.kind
                   ? 'bg-accent text-white shadow-xs'
@@ -205,6 +256,31 @@ export default function RaceArtifactSheet({
               {tab.label}
             </button>
           ))}
+        </div>
+      )}
+      {auditSubTabs.length > 0 && (
+        <div
+          data-testid="race-artifact-audit-subtabs"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-5 pb-2.5 no-scrollbar"
+        >
+          {auditSubTabs.map((sub) => {
+            const active = (sub.subRole ?? undefined) === (effectiveSubRole ?? undefined);
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                data-audit-subtab={sub.id}
+                onClick={() => setActiveSubRole(sub.subRole)}
+                className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition active:scale-95 ${
+                  active
+                    ? 'bg-accent-soft text-accent ring-1 ring-accent/40'
+                    : 'bg-bg-panel text-ink-soft active:bg-bg-hover'
+                }`}
+              >
+                {sub.label}
+              </button>
+            );
+          })}
         </div>
       )}
       {/* min-h-0 flex-1 接管剩余空间并内部滚动（替代 max-h-[72vh] 挤占兄弟高度）；

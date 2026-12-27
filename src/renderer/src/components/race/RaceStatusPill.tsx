@@ -18,10 +18,17 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RacePillActionKind, RacePillKind } from '@shared/raceView';
+import {
+  activeAuditorRoles,
+  currentAuditReportRound,
+  isAuditorRole,
+  resolveAuditRoleLabels,
+} from '@shared/raceAuditRoles';
 import { resolveRaceRoleDisplayStatus, type RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import {
   activeRaceViewModelForSession,
   isRaceViewModelDismissed,
+  raceHasDoneDeliverable,
   raceViewModelsForSession,
   resolveRaceStageElapsedMs,
   resolveRaceSurfaceActions,
@@ -168,7 +175,7 @@ function PillToneIcon({ tone }: { tone: RacePillTone }): JSX.Element {
 }
 
 export interface RaceArtifactEntry {
-  kind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
+  kind: 'finalPlan' | 'sourcePlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
   title: string;
   roleLabel?: string;
   text: string;
@@ -187,6 +194,14 @@ export function getRaceArtifactEntries(race: RaceViewModel, t: (key: MsgKey, par
       roleLabel: t('raceRoleJudge'),
       text: bodies.finalPlan,
       icon: '📋',
+    });
+  }
+  if (bodies?.sourcePlan) {
+    entries.push({
+      kind: 'sourcePlan',
+      title: t('raceArtifactSourcePlan'),
+      text: bodies.sourcePlan,
+      icon: '📄',
     });
   }
   if (art?.planA) {
@@ -368,9 +383,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const [zoomedArtifact, setZoomedArtifact] = useState<RaceArtifactEntry | null>(null);
   const error = race?.error;
   const isDone = race?.stage === 'done';
-  const isDonePlan = Boolean(race && isDone && (race.hasFinalPlan || race.finalPlanVersion > 0));
-  // 原地整行展开仅保留给「正常完赛且已交付最终方案」；未完赛与需人工处理的终态一律整行直达赛马页。
-  const canExpandInline = Boolean(race && isDonePlan && !race.needsAttention && !error);
+  const isDoneDeliverable = Boolean(race && isDone && raceHasDoneDeliverable(race));
+  // 原地整行展开仅保留给「正常完赛且有可展开产物（含最终方案或审修报告）」；未完赛与需人工处理的终态一律整行直达赛马页。
+  const canExpandInline = Boolean(race && isDoneDeliverable && !race.needsAttention && !error);
   const roles = race?.pitRoles ?? [];
   const canExpand = canExpandInline || Boolean(race && (!isDone || !canExpandInline) && roles.length > 0);
   const { open, toggle } = useRailExpanded({
@@ -394,10 +409,11 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const titleKey = PILL_TITLE_KEY_BY_KIND[surface.pill.kind];
   const shortActionKey = surface.pill.shortAction ? PILL_SHORT_ACTION_KEY_BY_ACTION[surface.pill.shortAction] : undefined;
   const title =
-    // 仅正常完赛才以「最终方案 vN」作标题；未交付/中断/错误终态必须保留各自
-    // 标题，否则被 vN 吞掉，用户看不到「未交付待处理」的事实。
+    // 仅正常完赛才以「最终方案 vN」作标题；无方案的审修场次显示「赛马 · 已完成」避免拼出伪标题。
     isDone && titleKey === 'raceStatusDone'
-      ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
+      ? race.hasFinalPlan
+        ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
+        : t('raceStatusDone')
       : titleKey === 'raceStatusRunning' || titleKey === 'raceStatusInterrupted'
       ? t(titleKey, { stage: t(raceStageKey(race.stage, Boolean(race.roles?.racerC))) })
       : t(titleKey);
@@ -422,6 +438,48 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       activity: terminalState === 'skipped' ? null : (rv?.activity ?? null),
     };
   });
+  const lang = useChatStore.getState().settings?.language ?? 'zh';
+  const presets = useChatStore.getState().settings?.race?.auditRolePresets;
+  const activeAuditors = activeAuditorRoles(race);
+  const auditLabels = resolveAuditRoleLabels(activeAuditors, race.auditRoleBindings, lang, presets);
+  const multiAuditor = activeAuditors.length > 1;
+  const auditorMemberRows = memberRows.filter((m) => isAuditorRole(m.role));
+  const collapsedChips: Array<{
+    key: string;
+    label: string;
+    status: RaceChipStatus;
+    displayStatus: RaceRoleDisplayStatus;
+    terminalState?: import('@shared/raceViewModel').RaceTerminalRoleState;
+  }> = [];
+  let pushedMultiAuditChip = false;
+  for (const m of memberRows) {
+    if (multiAuditor && isAuditorRole(m.role)) {
+      if (pushedMultiAuditChip) continue;
+      pushedMultiAuditChip = true;
+      const total = race.auditActiveCount ?? activeAuditors.length;
+      const settled = race.auditSettledCount ?? 0;
+      const anyStopped = auditorMemberRows.some((x) => x.status === 'stopped' || x.terminalState === 'stopped');
+      const allDone = total > 0 && settled >= total;
+      const label =
+        race.stage === 'auditing'
+          ? t('raceAuditProgressChip', { m: settled, n: total })
+          : t('raceAuditCountChip', { n: total });
+      collapsedChips.push({
+        key: 'auditors-collapsed',
+        label,
+        status: anyStopped ? 'stopped' : allDone ? 'done' : auditorMemberRows.some((x) => x.status === 'running') ? 'running' : 'waiting',
+        displayStatus: allDone ? 'finished' : 'running',
+      });
+      continue;
+    }
+    collapsedChips.push({
+      key: m.role,
+      label: t(raceRoleShortKey(m.role)),
+      status: m.status,
+      displayStatus: m.displayStatus,
+      terminalState: m.terminalState,
+    });
+  }
   const goRace = (): void => {
     openRace(race.id);
   };
@@ -432,6 +490,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       kind: 'race_artifact',
       raceId: race.id,
       artifactKind: entry.kind,
+      ...(entry.kind === 'audit' ? { round: currentAuditReportRound(race) } : {}),
       title: entry.title,
       roleLabel: entry.roleLabel,
       text: entry.text,
@@ -499,9 +558,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                         : 'hover:bg-bg-hover/80 active:scale-[0.98]'
                     }`}
                   >
-                    {memberRows.map((m) => (
+                    {collapsedChips.map((m) => (
                       <span
-                        key={m.role}
+                        key={m.key}
                         className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
                           m.terminalState === 'skipped'
                             ? 'text-ink-faint opacity-55'
@@ -518,7 +577,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                           terminalState={m.terminalState}
                           mode="mini"
                         />
-                        {t(raceRoleShortKey(m.role))}
+                        {m.label}
                       </span>
                     ))}
                     <svg
@@ -565,7 +624,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
       {/* 原地展开区：完赛显示产物清单（含底部通栏赛马视图入口），未完赛由芯片组控制显示成员态势 */}
       <CollapsibleGroup expanded={open}>
-        <div className="border-t border-line/40 pb-2 pt-1.5">
+        <div className={open ? 'border-t border-line/40 pb-2 pt-1.5' : 'pb-2 pt-1.5'}>
           {canExpandInline ? (
             <div className="space-y-1">
               {artifacts.map((a) => (
@@ -654,7 +713,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                     </RailLeadIcon>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className={`shrink-0 text-[12px] font-semibold ${isSkipped ? 'text-ink-faint' : 'text-ink'}`}>
-                      {t(raceRoleKey(m.role))}
+                      {isAuditorRole(m.role) && race.auditRoleBindings?.[m.role]
+                        ? auditLabels[m.role]
+                        : t(raceRoleKey(m.role))}
                     </span>
                     <span className={`shrink-0 text-[10px] ${rowToneCls}`}>{rowStatusText}</span>
                     <span className="min-w-0 flex-1" />

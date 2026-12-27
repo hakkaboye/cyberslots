@@ -37,6 +37,7 @@ vi.mock('../../src/main/log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { CHANNEL_PERF_OVERRIDES } from '@shared/channelPerfPolicy';
 import { IPC } from '@shared/ipc';
 import {
   RACE_ROLES,
@@ -46,6 +47,16 @@ import {
   type RacePreJudgeMode,
   type RaceRole,
 } from '@shared/race';
+import {
+  RACE_FLOW_SPECS,
+  RACE_WORKFLOW_MODES,
+  participatingRoles,
+  raceCircuitNodeIndex,
+  raceHoldsWriteLock,
+  raceHostLockKey,
+  resolveRaceCircuitProgress,
+  type RaceWorkflowMode,
+} from '@shared/raceFlow';
 import {
   RACE_PARAMLESS_COMMANDS,
   raceAvailableCommands,
@@ -456,6 +467,9 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
         'overrideAudit',
         'updateRole',
         'retryRacer',
+        'setAuditorRoster',
+        'retryAuditor',
+        'eliminateAuditor',
         'stopRole',
         'eliminateRacer',
         'restartPlanning',
@@ -498,6 +512,25 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
             return;
           case 'retryRacer':
             service.retryRacer('race-spec-1', 'racerA', { checkAllowed: true });
+            return;
+          case 'setAuditorRoster':
+            service.setAuditorRoster(
+              'race-spec-1',
+              [
+                {
+                  role: 'auditor',
+                  config: { engine: 'codex', modelId: '' },
+                  binding: { presetId: 'builtin:general', focusPrompt: 'check' },
+                },
+              ],
+              { checkAllowed: true },
+            );
+            return;
+          case 'retryAuditor':
+            service.retryAuditor('race-spec-1', 'auditor', { checkAllowed: true });
+            return;
+          case 'eliminateAuditor':
+            service.eliminateAuditor('race-spec-1', 'auditor2', { checkAllowed: true });
             return;
           case 'stopRole':
             service.stopRole('race-spec-1', 'builder', { checkAllowed: true });
@@ -596,7 +629,7 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
         const fnText = fnDecl!.getText();
         expect(fnText).toContain('checkAllowed: true');
         if (spec.type === 'updateRole' || spec.type === 'stopRole') {
-          expect(fnText).toContain('preJudge');
+          expect(fnText).toMatch(/preJudge|RACE_RUNTIME_ROLES/);
         }
       }
     }
@@ -613,6 +646,18 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
       restartPlanning: { raceId: baseGroup.id },
       eliminateRacer: { raceId: baseGroup.id, role: 'racerC' },
       retryRacer: { raceId: baseGroup.id, role: 'racerA' },
+      setAuditorRoster: {
+        raceId: baseGroup.id,
+        auditors: [
+          {
+            role: 'auditor',
+            config: { engine: 'codex', modelId: '' },
+            binding: { presetId: 'builtin:general', focusPrompt: 'check' },
+          },
+        ],
+      },
+      retryAuditor: { raceId: baseGroup.id, role: 'auditor' },
+      eliminateAuditor: { raceId: baseGroup.id, role: 'auditor2' },
       updateRole: { raceId: baseGroup.id, role: 'preJudge', cfg: { engine: 'codex', modelId: 'gpt-5' } },
       stopRole: { raceId: baseGroup.id, role: 'preJudge' },
       overrideAudit: { raceId: baseGroup.id },
@@ -711,7 +756,7 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
     ];
 
     const paramlessMap: Record<
-      Exclude<RaceCommandType, 'eliminateRacer' | 'retryRacer' | 'updateRole' | 'stopRole'>,
+      Exclude<RaceCommandType, 'eliminateRacer' | 'retryRacer' | 'retryAuditor' | 'eliminateAuditor' | 'updateRole' | 'stopRole'>,
       (vm: RaceViewModel, s: RaceSurfaceActions) => boolean
     > = {
       adopt: (_vm, s) => s.stageBody.canAdopt,
@@ -722,6 +767,7 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
       acceptPreJudge: (_vm, s) => s.stageBody.canAcceptPreJudge,
       dismissPreJudge: (_vm, s) => s.stageBody.canDismissPreJudge,
       restartPlanning: (_vm, s) => s.stageBody.canRestartPlanning && s.topbar.canRestartPlanning,
+      setAuditorRoster: (_vm, s) => s.stageBody.canSetAuditorRoster,
       overrideAudit: (_vm, s) => s.stageBody.canOverrideAudit,
       reopen: (_vm, s) => s.stageBody.canReopen,
       setPreJudgeMode: (_vm, s) => s.stageBody.canSetPreJudgeMode,
@@ -823,6 +869,7 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
 
     const sampleGroup = makeGroup({
       contextSeed: 'CS',
+      planSubject: 'SP',
       artifacts: {
         planA: 'PA',
         planB: 'PB',
@@ -863,5 +910,99 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
         raceActionSlotIndex(RACE_ACTION_ORDER[i]!),
       );
     }
+  });
+
+  it('RACE_FLOW_SPECS (AST RaceWorkflowMode ↔ RACE_WORKFLOW_MODES) 与双值电路进度、宿主写锁、参赛角色单源对齐', () => {
+    const astModes = extractStringUnionAlias('src/shared/raceFlow.ts', 'RaceWorkflowMode');
+    expect(astModes.sort()).toEqual([...RACE_WORKFLOW_MODES].sort());
+    expect(Object.keys(RACE_FLOW_SPECS).sort()).toEqual([...RACE_WORKFLOW_MODES].sort());
+
+    for (const mode of RACE_WORKFLOW_MODES as readonly RaceWorkflowMode[]) {
+      const spec = RACE_FLOW_SPECS[mode];
+      expect(spec.mode).toBe(mode);
+      expect(spec.circuitStages.length).toBeGreaterThanOrEqual(3);
+      expect(spec.circuitStages[spec.circuitStages.length - 1]).toBe('done');
+      expect(raceCircuitNodeIndex(spec.entryStage, mode)).toBe(0);
+      expect(resolveRaceCircuitProgress(mode, 'config', 0)).toEqual({ activeIdx: -1, reachedIdx: -1 });
+      expect(resolveRaceCircuitProgress(mode, 'done', 0)).toEqual({
+        activeIdx: spec.circuitStages.length,
+        reachedIdx: spec.circuitStages.length - 1,
+      });
+      if (spec.loopEdge) {
+        expect(spec.loopEdge.from).toBeGreaterThanOrEqual(0);
+        expect(spec.loopEdge.to).toBeGreaterThan(spec.loopEdge.from);
+        expect(spec.loopEdge.to).toBeLessThan(spec.circuitStages.length);
+      }
+      // 终态与打断态永不持宿主写锁
+      expect(raceHoldsWriteLock({ mode, stage: 'done', repairRound: 0 })).toBe(false);
+      expect(raceHoldsWriteLock({ mode, stage: 'building', repairRound: 0, interrupted: true })).toBe(false);
+    }
+
+    // plan_only 全程不锁；audit_repair 第 0 轮只读不锁、第 1 轮复审持锁
+    for (const stage of ['planning', 'rebuttal', 'judging', 'done'] as const) {
+      expect(raceHoldsWriteLock({ mode: 'plan_only', stage, repairRound: 0 })).toBe(false);
+    }
+    expect(raceHoldsWriteLock({ mode: 'audit_repair', stage: 'auditing', repairRound: 0 })).toBe(false);
+    expect(raceHoldsWriteLock({ mode: 'audit_repair', stage: 'repairing', repairRound: 1 })).toBe(true);
+    expect(raceHoldsWriteLock({ mode: 'audit_repair', stage: 'auditing', repairRound: 1 })).toBe(true);
+    expect(raceHostLockKey({ id: 'r1', mode: 'audit_repair', stage: 'auditing', repairRound: 1 })).toBe(
+      'r1:audit_repair:auditing:1',
+    );
+
+    // 参赛角色随模式严格收敛
+    const baseRoles = makeGroup().roles;
+    expect(participatingRoles({ mode: 'plan_only', roles: baseRoles })).toEqual(['racerA', 'racerB', 'racerC', 'judge']);
+    expect(participatingRoles({ mode: 'build_audit', roles: baseRoles })).toEqual(['builder', 'auditor']);
+    expect(participatingRoles({ mode: 'audit_repair', roles: baseRoles })).toEqual(['builder', 'auditor']);
+  });
+
+  it('v12 Exit ① handoffToHost 跨端通道（IPC/preload/AppService/RPC/perfPolicy）与多引擎交接面全量对齐', () => {
+    // 1. IPC / preload / race.ipc / RaceControlAppService / rpcRaceRoutes / rpcRaceHandlers
+    const preloadKeys = extractPreloadIpcInvokes('src/preload/index.ts');
+    expect(preloadKeys.has('raceHandoffToHost')).toBe(true);
+    const ipcHandlers = extractIpcHandlers('src/main/ipc/race.ipc.ts');
+    const handoffIpc = ipcHandlers.get('raceHandoffToHost');
+    expect(handoffIpc).toBeDefined();
+    expect(callsInside(handoffIpc!).some((c) => c.chain === 'apps.raceControl.handoffToHost')).toBe(true);
+
+    const methods = extractAppServiceMethods('src/main/app/raceControl.ts', 'RaceControlAppService');
+    expect(methods.has('handoffToHost')).toBe(true);
+
+    const rpcRoutes = extractRpcRaceRoutes('src/main/remote/rpcRaceRoutes.ts');
+    const rpcHandlerName = rpcRoutes.get('race.handoffToHost');
+    expect(rpcHandlerName).toBe('raceHandoffToHost');
+    const rpcFns = extractExportedFunctions('src/main/remote/rpcRaceHandlers.ts');
+    const handoffRpc = rpcFns.get(rpcHandlerName!);
+    expect(handoffRpc).toBeDefined();
+    expect(callsInside(handoffRpc!).some((c) => c.chain === 'host.apps.raceControl.handoffToHost')).toBe(true);
+
+    // 2. 长异步/批量通道性能画像覆盖 race:handoff-to-host / race.handoffToHost
+    expect(
+      CHANNEL_PERF_OVERRIDES.some(
+        (o) => o.channel === IPC.raceHandoffToHost && o.transport === 'ipc' && o.profile === 'long-async',
+      ),
+    ).toBe(true);
+    expect(
+      CHANNEL_PERF_OVERRIDES.some(
+        (o) => o.channel === 'race.handoffToHost' && o.transport === 'rpc' && o.profile === 'long-async',
+      ),
+    ).toBe(true);
+
+    // 3. 全部 5 路原生 Codec + historySeed + sessionExport 均必须显式处理 race_result，且 compactionReaders 绑定前缀常量
+    const raceResultConsumers = [
+      'src/main/engine/codec/claudeCodec.ts',
+      'src/main/engine/codec/codexCodec.ts',
+      'src/main/engine/codec/dshCodec.ts',
+      'src/main/engine/codec/opencodeCodec.ts',
+      'src/main/engine/codec/piJsonlShared.ts',
+      'src/main/engine/historySeed.ts',
+      'src/main/engine/sessionExport.ts',
+    ];
+    for (const rel of raceResultConsumers) {
+      const text = readFileSync(path.join(ROOT, rel), 'utf8');
+      expect(text, `${rel} 缺少 race_result 处理分支`).toMatch(/case\s+['"]race_result['"]/);
+    }
+    const compactionReaders = readFileSync(path.join(ROOT, 'src/main/engine/compactionReaders.ts'), 'utf8');
+    expect(compactionReaders).toContain('RACE_HANDOVER_NOTE_PREFIXES');
   });
 });

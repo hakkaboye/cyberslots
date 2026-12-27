@@ -1,16 +1,28 @@
-import type { ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { ChevronRight } from 'lucide-react';
 
 import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds, type RaceMaxRepairRounds } from '@shared/race';
-import { RACE_ADOPT_STRATEGIES } from '@shared/raceSettings';
+import {
+  AUDITOR_ROLES,
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  resolveEffectiveAuditRolePresets,
+  sanitizeAuditorPresetIds,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
+import { RACE_RACER_ADOPT_STRATEGIES } from '@shared/raceSettings';
+import { toPersistedAuditRolePreset } from '@shared-ui/hooks/useRaceAuditRolePresetController';
+import { pickNextAuditorPresetId } from '@shared-ui/hooks/useRaceAuditorSelectionController';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
-import { RaceRoleConfigList } from './race/RaceRoleConfigList';
+import { MobileAuditRoleManagerSheet } from './race/MobileAuditRoleManagerSheet';
+import { RaceRoleConfigList, type RaceAuditRolePickerConfig } from './race/RaceRoleConfigList';
+import type { RaceRoleValue } from './race/raceRoleModel';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { haptics } from '../services/haptics';
 import { useRemoteStore } from '../store/remoteStore';
-import { useT, type MobileMsgKey } from '../i18n';
+import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
 import type {
   EngineInfo,
   PublicSettingsPatch,
@@ -24,10 +36,14 @@ const STRATEGY_LABEL_KEYS: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
   adoptC: 'raceAdoptAdoptC',
+  adoptSource: 'raceAdoptAdoptSource',
   preferA: 'raceAdoptPreferA',
   preferB: 'raceAdoptPreferB',
   preferC: 'raceAdoptPreferC',
+  preferSource: 'raceAdoptPreferSource',
 };
+
+const NON_AUDITOR_ROLES: readonly RemoteRaceRole[] = RACE_ROLES.filter((r) => r !== 'auditor');
 
 function Section({ title, children }: { title: string; children: ReactNode }): JSX.Element {
   return (
@@ -58,7 +74,76 @@ export function RaceSettingsPanel({
   commit,
 }: RaceSettingsPanelProps): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const engineDefaults = useRemoteStore((s) => s.settings?.engineDefaults);
+  const [managerOpen, setManagerOpen] = useState(false);
+
+  const rawAuditPresets = race?.auditRolePresets;
+  const resolvedPresets = useMemo(
+    () => resolveEffectiveAuditRolePresets(rawAuditPresets, locale),
+    [rawAuditPresets, locale],
+  );
+  const activePresetIds = useMemo(
+    () =>
+      sanitizeAuditorPresetIds(race?.defaultAuditorPresetIds, rawAuditPresets, {
+        allowDuplicates: false,
+      }),
+    [race?.defaultAuditorPresetIds, rawAuditPresets],
+  );
+  const activeAuditorSlots = useMemo(
+    () => AUDITOR_ROLES.slice(0, activePresetIds.length),
+    [activePresetIds.length],
+  );
+  const auditorFallbackRole = race?.roles.auditor;
+  const auditorValues = useMemo<Partial<Record<RemoteRaceRole, RaceRoleValue>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, RaceRoleValue>> = {};
+    activeAuditorSlots.forEach((role, idx) => {
+      const preset = resolvedPresets.find((p) => p.id === activePresetIds[idx]);
+      out[role] = preset?.defaultEngine
+        ? {
+            engine: preset.defaultEngine,
+            modelId: preset.defaultModelId ?? '',
+            effort: preset.defaultEffort ?? '',
+          }
+        : auditorFallbackRole;
+    });
+    return out;
+  }, [activeAuditorSlots, activePresetIds, auditorFallbackRole, resolvedPresets]);
+
+  const auditorLabelOverrides = useMemo<Partial<Record<RemoteRaceRole, string>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, string>> = {};
+    activeAuditorSlots.forEach((role, idx) => {
+      out[role] = t('raceAuditorSlotTitle', { n: idx + 1 });
+    });
+    return out;
+  }, [activeAuditorSlots, t]);
+
+  const auditRolePickers = useMemo<Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>> = {};
+    activeAuditorSlots.forEach((role, idx) => {
+      const curId = activePresetIds[idx] ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+      const preset = resolvedPresets.find((p) => p.id === curId) ?? resolvedPresets[0];
+      out[role] = {
+        value: curId,
+        label: preset?.name ?? curId,
+        options: resolvedPresets.map((p) => ({
+          value: p.id,
+          label: p.name,
+          description: p.description,
+          disabled: activePresetIds.some((otherId, otherIdx) => otherIdx !== idx && otherId === p.id),
+        })),
+        onChange: (nextPresetId) => {
+          if (activePresetIds.some((otherId, otherIdx) => otherIdx !== idx && otherId === nextPresetId)) {
+            return;
+          }
+          const next = [...activePresetIds];
+          next[idx] = nextPresetId;
+          commit({ race: { defaultAuditorPresetIds: next } });
+        },
+      };
+    });
+    return out;
+  }, [activeAuditorSlots, activePresetIds, commit, resolvedPresets]);
 
   if (!race) {
     return (
@@ -97,18 +182,60 @@ export function RaceSettingsPanel({
 
   const currentMode = race.defaultPreJudgeMode ?? 'off';
   const catalogEngineIds = [
-    ...RACE_ROLES.filter((role) => role !== 'racerC' || race.enableRacerC),
-    ...(currentMode === 'suggest' || currentMode === 'auto' ? ['preJudge' as const] : []),
-  ].map((role) => role === 'preJudge'
-    ? race.roles.preJudge?.engine ?? race.roles.judge?.engine
-    : race.roles[role]?.engine)
-    .filter((id): id is NonNullable<typeof id> => Boolean(id));
+    ...NON_AUDITOR_ROLES.filter((role) => role !== 'racerC' || race.enableRacerC).map((role) => race.roles[role]?.engine),
+    ...activePresetIds.map((id) => resolvedPresets.find((p) => p.id === id)?.defaultEngine ?? race.roles.auditor?.engine),
+    ...(currentMode === 'suggest' || currentMode === 'auto'
+      ? [race.roles.preJudge?.engine ?? race.roles.judge?.engine]
+      : []),
+  ].filter((id): id is NonNullable<typeof id> => Boolean(id));
   const catalogDegraded = catalogEngineIds.some((id) => catalog[id]?.modelsDegraded === true || !catalog[id]);
-  const strategies = RACE_ADOPT_STRATEGIES.filter((strategy) => race.enableRacerC || !strategy.endsWith('C'));
+  const strategies = RACE_RACER_ADOPT_STRATEGIES.filter((strategy) => race.enableRacerC || !strategy.endsWith('C'));
   const strategyOptions: SelectOption<RemoteRaceAdoptStrategy>[] = strategies.map((strategy) => ({
     value: strategy,
     label: t(STRATEGY_LABEL_KEYS[strategy]),
   }));
+
+  const handleAuditorCountChange = (nextCount: 1 | 2 | 3): void => {
+    if (nextCount <= activePresetIds.length) {
+      commit({ race: { defaultAuditorPresetIds: activePresetIds.slice(0, nextCount) } });
+      return;
+    }
+    const next = [...activePresetIds];
+    while (next.length < nextCount) {
+      next.push(pickNextAuditorPresetId(next, resolvedPresets, false));
+    }
+    commit({ race: { defaultAuditorPresetIds: next } });
+  };
+
+  const handleAuditorRoleChange = (role: RemoteRaceRole, patch: Partial<RaceRoleValue>): void => {
+    const idx = AUDITOR_ROLES.indexOf(role as AuditorRole);
+    if (idx < 0) return;
+    const presetId = activePresetIds[idx] ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+    const preset = resolvedPresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    const base = auditorValues[role] ?? race.roles.auditor;
+    const nextEngine = patch.engine ?? base?.engine ?? 'codex';
+    const nextModelId =
+      patch.modelId !== undefined ? patch.modelId : nextEngine === base?.engine ? (base?.modelId ?? '') : '';
+    const nextEffort =
+      patch.effort !== undefined ? patch.effort : nextEngine === base?.engine ? (base?.effort ?? '') : '';
+    const updated = toPersistedAuditRolePreset(
+      {
+        id: preset.id,
+        isNew: false,
+        builtin: preset.builtin,
+        name: preset.name,
+        description: preset.description,
+        focusPrompt: preset.focusPrompt,
+        defaultEngine: nextEngine as import('@shared/types').EngineId,
+        defaultModelId: nextModelId,
+        defaultEffort: nextEffort,
+      },
+      locale,
+    );
+    commit({ race: { auditRolePresets: [updated] } });
+  };
+
   const renderRoleList = (roleList: readonly RemoteRaceRole[]): JSX.Element => (
     <RaceRoleConfigList
       roles={roleList}
@@ -149,7 +276,51 @@ export function RaceSettingsPanel({
         </div>
       )}
       <Section title={t('raceRoleDefaults')}>
-        {renderRoleList(RACE_ROLES)}
+        {renderRoleList(NON_AUDITOR_ROLES)}
+        <div className="mt-2.5">
+          <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+            <span className="text-[11.5px] font-medium text-ink-soft">
+              {t('raceAuditorDefaultCountLabel')}
+            </span>
+            <div className="flex items-center gap-2">
+              <Segmented
+                size="sm"
+                value={String(activeAuditorSlots.length)}
+                options={[1, 2, 3].map((n) => ({
+                  id: String(n),
+                  label: t('raceAuditorCountOption', { n }),
+                }))}
+                onChange={(id) => handleAuditorCountChange(Number(id) as 1 | 2 | 3)}
+              />
+              <button
+                type="button"
+                data-mobile-settings-manage-audit-roles=""
+                onClick={() => {
+                  haptics.impact('light');
+                  setManagerOpen(true);
+                }}
+                className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent transition active:opacity-75"
+              >
+                <span>{t('raceAuditorManagePresets')}</span>
+                <ChevronRight size={13} />
+              </button>
+            </div>
+          </div>
+          <RaceRoleConfigList
+            roles={activeAuditorSlots}
+            values={auditorValues}
+            engines={engines}
+            catalog={catalog}
+            engineDefaults={engineDefaults}
+            allowEmptyDefault
+            showAgentPreset={false}
+            active={!managerOpen}
+            roleLabelOverrides={auditorLabelOverrides}
+            auditRolePicker={auditRolePickers}
+            rowDataAttr="data-race-role"
+            onChangeRole={handleAuditorRoleChange}
+          />
+        </div>
         <SettingGroup className="mt-2.5">
           <SettingRow label={t('raceEnableCDefault')}>
             <Toggle
@@ -209,6 +380,17 @@ export function RaceSettingsPanel({
           <div className="mt-2.5">{renderRoleList(['preJudge'])}</div>
         )}
       </Section>
+
+      <MobileAuditRoleManagerSheet
+        open={managerOpen}
+        onClose={() => setManagerOpen(false)}
+        rawPresets={rawAuditPresets}
+        lang={locale}
+        engines={engines}
+        catalog={catalog}
+        engineDefaults={engineDefaults}
+        onCommit={(patch) => commit({ race: patch })}
+      />
     </>
   );
 }

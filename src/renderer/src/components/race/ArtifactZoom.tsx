@@ -4,6 +4,7 @@
  * 支持下载 md；Esc / 点遮罩 / ✕ 关闭。
  */
 
+import { useEffect, useState } from 'react';
 import { Download, MessageSquarePlus, X } from 'lucide-react';
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
@@ -12,18 +13,39 @@ import { MdRender } from '../MdRender';
 import { IconButton } from '../IconButton';
 import OverlaySurface from '../OverlaySurface';
 
+export interface ArtifactZoomTab {
+  id: string;
+  label: string;
+  tone?: 'pass' | 'fail' | 'fault';
+  text: string;
+}
+
 export default function ArtifactZoom({
   title,
   text,
+  tabs,
+  initialTabId,
   onQuote,
+  onQuoteTab,
   onClose,
 }: {
   title: string;
   text: string;
+  tabs?: readonly ArtifactZoomTab[];
+  initialTabId?: string;
   onQuote?: () => void;
+  onQuoteTab?: (tab: ArtifactZoomTab) => void;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
+  const [activeTabId, setActiveTabId] = useState<string>(() => initialTabId ?? tabs?.[0]?.id ?? '');
+  useEffect(() => {
+    if (initialTabId) setActiveTabId(initialTabId);
+  }, [initialTabId]);
+  const activeTab = tabs?.length ? (tabs.find((tb) => tb.id === activeTabId) ?? tabs[0]) : undefined;
+  const shownText = activeTab ? activeTab.text : text;
+  const shownTitle = activeTab ? `${title} · ${activeTab.label}` : title;
+  const canQuote = Boolean((activeTab && onQuoteTab) || onQuote);
 
   return (
     <OverlaySurface
@@ -41,12 +63,13 @@ export default function ArtifactZoom({
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
-          {onQuote && (
+          {canQuote && (
             <IconButton
               bare
               label={t('raceQuoteToChat')}
               onClick={() => {
-                onQuote();
+                if (activeTab && onQuoteTab) onQuoteTab(activeTab);
+                else onQuote?.();
                 onClose();
               }}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-accent active:scale-95"
@@ -54,9 +77,9 @@ export default function ArtifactZoom({
               <MessageSquarePlus size={14} />
             </IconButton>
           )}
-           <IconButton
+          <IconButton
             label={t('raceDownloadMd')}
-            onClick={() => downloadMarkdown(title, text)}
+            onClick={() => downloadMarkdown(shownTitle, shownText)}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <Download size={14} />
@@ -70,8 +93,39 @@ export default function ArtifactZoom({
             <X size={16} />
           </IconButton>
         </div>
+        {tabs && tabs.length > 1 && (
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line/60 px-5 py-2">
+            {tabs.map((tab) => {
+              const active = activeTab?.id === tab.id;
+              const dotCls =
+                tab.tone === 'pass'
+                  ? 'bg-accent'
+                  : tab.tone === 'fail'
+                    ? 'bg-err'
+                    : tab.tone === 'fault'
+                      ? 'bg-warn'
+                      : '';
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  data-artifact-tab={tab.id}
+                  onClick={() => setActiveTabId(tab.id)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] transition ${
+                    active
+                      ? 'bg-accent-soft font-semibold text-accent'
+                      : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                  }`}
+                >
+                  {dotCls && <span className={`h-1.5 w-1.5 rounded-full ${dotCls}`} />}
+                  <span>{tab.label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          <MdRender text={text} className="md-body text-[13px]" a={MdLink} />
+          <MdRender text={shownText} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
     </OverlaySurface>

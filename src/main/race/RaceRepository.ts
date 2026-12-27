@@ -25,7 +25,7 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { SCHEMA_VERSION } from '../config/schemaVersion';
+import { migrateRaceRecordV5ToV6, SCHEMA_VERSION } from '../config/schemaVersion';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 
 // perf-hygiene-allow[P1]: startup-only race metadata read/backup
@@ -167,19 +167,23 @@ export class RaceRepository {
       }
       let rolesChanged = false;
       let auditsChanged = false;
+      let schemaChanged = false;
       const normalized = parsed.races.map((raw) => {
         const r = normalizeLoadedRoles(raw.roles, this.fallbackEngine);
         rolesChanged ||= r.changed;
         const withRoles = r.changed ? { ...raw, roles: r.roles } : raw;
         const a = reconcileLoadedAudits(withRoles);
         auditsChanged ||= a.changed;
-        return a.group;
+        const v6 = migrateRaceRecordV5ToV6(a.group as unknown as Record<string, unknown>);
+        schemaChanged ||= v6.changed;
+        return v6.record as unknown as RaceGroup;
       });
       const groups = reconcileLoaded(normalized, aliveSessionIds);
-      this.pendingAuditReconcileBackup = auditsChanged ? `${file}.v${parsed.version}.bak` : undefined;
+      const needsBackup = auditsChanged || schemaChanged || parsed.version < RACES_FILE_VERSION;
+      this.pendingAuditReconcileBackup = needsBackup ? `${file}.v${parsed.version}.bak` : undefined;
       return {
         groups,
-        needsWrite: rolesChanged || auditsChanged || parsed.version < RACES_FILE_VERSION,
+        needsWrite: rolesChanged || auditsChanged || schemaChanged || parsed.version < RACES_FILE_VERSION,
         authoritative: true,
       };
     } catch (err) {

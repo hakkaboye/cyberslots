@@ -460,12 +460,17 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 压缩清零信号只清除运行时占用环，绝不得把 used:0 回填到前面的 turn_end 统计行。
       if (event.origin === 'compaction-reset') return messages;
       // kimi 的 usage_update 可能晚于 turn.ended 到达 — 回填到刚结束回合的统计行，
-      // 避免统计行只剩用时一段（e2e 实测）。
-      const last = messages[messages.length - 1];
+      // 跳过紧跟在 turn_end 之后的被动赛马结果卡或系统公告，避免统计行只剩用时一段（e2e 实测）。
+      let tailIdx = messages.length - 1;
+      while (tailIdx >= 0 && (messages[tailIdx]!.kind === 'race_result' || messages[tailIdx]!.kind === 'system')) {
+        tailIdx -= 1;
+      }
+      const last = tailIdx >= 0 ? messages[tailIdx] : undefined;
       if (last && last.kind === 'turn_end' && last.usage?.contextUsed == null && last.usage?.inputTokens == null) {
         return [
-          ...messages.slice(0, -1),
+          ...messages.slice(0, tailIdx),
           { ...last, usage: { ...last.usage, contextUsed: event.used, contextMax: event.size || undefined } },
+          ...messages.slice(tailIdx + 1),
         ];
       }
       return messages;

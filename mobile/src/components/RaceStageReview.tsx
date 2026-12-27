@@ -13,13 +13,14 @@
  */
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ChevronRight, Eye, Maximize2, RotateCcw, Scissors, SlidersHorizontal } from 'lucide-react';
+import { ChevronRight, Eye, Maximize2, RotateCcw, Scissors, SlidersHorizontal, Trash2 } from 'lucide-react';
 
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 import { hasAuditBody, type RaceRole, type RaceStage } from '@shared/race';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
 import { RACE_CONFIRM_ARMED_TIMEOUT_MS, type RaceConfirmMode } from '@shared/raceSpec';
 import {
   pitRolesForStageView,
@@ -49,6 +50,8 @@ export const ROLE_KEYS: Record<RaceRole, MobileMsgKey> = {
   judge: 'raceRoleJudge',
   builder: 'raceRoleBuilder',
   auditor: 'raceRoleAuditor',
+  auditor2: 'raceRoleAuditor2',
+  auditor3: 'raceRoleAuditor3',
   preJudge: 'raceRolePreJudge',
 };
 
@@ -217,6 +220,8 @@ export function RacerEngineBadge({
 export interface MobileRaceRoleCardProps {
   race: RaceViewModel<string>;
   role: RaceRole;
+  /** 可选显示名覆盖（多审计槽位显示解析后的角色预设名）。 */
+  roleLabelOverride?: string;
   readOnly?: boolean;
   viewStage?: RaceStage;
   statusOverride?: RaceMemberStatus;
@@ -227,19 +232,60 @@ export interface MobileRaceRoleCardProps {
   canRetry?: boolean;
   canTune?: boolean;
   canEliminate?: boolean;
+  /** 故障审计槽位 3s 武装移除（方案 A：严格限定无有效裁决的故障槽位）。 */
+  canEliminateFaultAuditor?: boolean;
+  eliminateFaultConfirmMode?: RaceConfirmMode;
+  /** 槽位故障横幅文案（如失败/停止/滞留/无裁决）。 */
+  faultBannerText?: string;
   onStop?: () => void;
   onRetry?: () => void;
   onTune?: () => void;
   onEliminate?: () => void;
+  onEliminateFaultAuditor?: () => void;
   currency?: 'usd' | 'cny';
   cnyRate?: number;
   onOpen: () => void;
+}
+
+function FaultRemoveRoleButton({
+  confirmMode = 'two-step-3s',
+  resetKey,
+  onConfirm,
+}: {
+  confirmMode?: RaceConfirmMode;
+  resetKey: string;
+  onConfirm: () => void;
+}): JSX.Element {
+  const t = useT();
+  const { armed, trigger } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode,
+    resetKey,
+    onConfirm,
+  });
+  return (
+    <button
+      type="button"
+      data-mobile-audit-eliminate=""
+      aria-label={armed ? t('raceAuditEliminateArmedTitle') : t('raceAuditEliminateTitle')}
+      onClick={(e) => {
+        e.stopPropagation();
+        trigger();
+      }}
+      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition active:scale-90 ${
+        armed ? 'bg-err/15 text-err' : 'text-ink-faint active:bg-err/10 active:text-err'
+      }`}
+    >
+      <Trash2 size={14} />
+    </button>
+  );
 }
 
 /** 统一角色卡片：现场（RacePage）与只读回看（RaceStageReview）共用同一份渲染实现。 */
 export function MobileRaceRoleCard({
   race,
   role,
+  roleLabelOverride,
   readOnly = false,
   viewStage,
   statusOverride,
@@ -250,10 +296,14 @@ export function MobileRaceRoleCard({
   canRetry = false,
   canTune = false,
   canEliminate = false,
+  canEliminateFaultAuditor = false,
+  eliminateFaultConfirmMode,
+  faultBannerText,
   onStop,
   onRetry,
   onTune,
   onEliminate,
+  onEliminateFaultAuditor,
   currency = 'usd',
   cnyRate = 7.2,
   onOpen,
@@ -319,7 +369,7 @@ export function MobileRaceRoleCard({
       <div className="flex items-center gap-2">
         <RacerEngineBadge engine={cfg?.engine} status={badgeStatus} />
         <span className="shrink-0 text-[13px] font-semibold leading-none" style={{ color: 'var(--ink)' }}>
-          {t(ROLE_KEYS[role])}
+          {roleLabelOverride ?? t(ROLE_KEYS[role])}
         </span>
         {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：同排其余项一律 shrink-0。 */}
         {cfg?.modelId && (
@@ -417,6 +467,28 @@ export function MobileRaceRoleCard({
         </div>
       )}
 
+      {faultBannerText && !readOnly && (
+        <div
+          data-mobile-audit-fault={role}
+          className="mt-1.5 flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-[11px]"
+          style={{ background: 'color-mix(in srgb, var(--warn) 10%, transparent)', color: 'var(--warn)' }}
+        >
+          <span className="min-w-0 truncate">{faultBannerText}</span>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetry();
+              }}
+              className="shrink-0 font-semibold"
+            >
+              {t('raceRetry')}
+            </button>
+          )}
+        </div>
+      )}
+
       {!isSkipped && (
         <div
           className="mt-2 flex items-center gap-0.5 border-t pt-1.5"
@@ -425,7 +497,14 @@ export function MobileRaceRoleCard({
           <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
             {!readOnly && status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
           </span>
-          {/* 按钮顺序统一：调整配置在前，重试/暂停等启停控制居后，放大视图收口最右（与赛马顶栏一致）。 */}
+          {/* 按钮顺序统一（契约 687）：故障移除 → 调整配置 → 重试/暂停 → 放大视图最右。 */}
+          {!readOnly && canEliminateFaultAuditor && onEliminateFaultAuditor && (
+            <FaultRemoveRoleButton
+              confirmMode={eliminateFaultConfirmMode}
+              resetKey={`${race.id}:${role}:${race.auditSlotFaults?.[role as import('@shared/raceAuditRoles').AuditorRole]?.at ?? 0}`}
+              onConfirm={onEliminateFaultAuditor}
+            />
+          )}
           {!readOnly && canTune && onTune && (
             <RoleActionButton label={t('raceTuneAdjust')} onClick={onTune}>
               <SlidersHorizontal size={14} />
@@ -544,7 +623,7 @@ export default function RaceStageReview({
   const raceSettings = useRemoteStore((s) => s.settings);
   const currency = (raceSettings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = raceSettings?.cnyRate ?? 7.2;
-  const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
+  const planText = useRemoteStore((s) => s.raceArtifacts[raceArtifactCacheKey(race.id, 'finalPlan')]);
 
   const [localRound, setLocalRound] = useState<number>(
     () => repairRound ?? race.repairReviewRound ?? (race.repairRound || 1),

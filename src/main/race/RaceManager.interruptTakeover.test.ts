@@ -270,7 +270,7 @@ async function seedStageRace(
   g.finalPlan = '# Final Plan\nFix file preview width overlap.';
   g.finalPlanVersion = 1;
   if (stage === 'auditing') {
-    g.sessions.builder = host.id;
+    g.sessions.builder = `seed-builder-${g.id}`;
   }
   if (stage === 'repairing') {
     const trigger = { passed: false, issues: ['Fix narrow pane overlap'], body: 'VERDICT: FAIL\n- Fix narrow pane overlap' };

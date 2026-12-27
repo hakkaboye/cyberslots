@@ -4,8 +4,11 @@
  * 注意 D6 依赖约束：`src/main/app/**` 对 `src/main/race/**` 仅允许 `import type`。
  */
 
+import type { RaceHandoffToHostRequest, RaceHandoffToHostResult, RaceResumeOptions } from '@shared/ipc';
 import type {
+  AuditorRole,
   RaceAdoptStrategy,
+  RaceAuditRoleBinding,
   RaceCreateRequest,
   RaceFinalizeOptions,
   RaceGroup,
@@ -19,6 +22,8 @@ import type {
   RaceSteeringDelivery,
   RaceUpdateRoleOptions,
 } from '@shared/race';
+import { participatingRoles } from '@shared/race';
+import { activeAuditorRoles, isAuditorRole, isSteerableRole } from '@shared/raceAuditRoles';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { RACE_OVERRIDE_BLOCKED_BY_REPAIR, raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import type { RemoteRaceArtifactKind } from '@shared/remote';
@@ -27,6 +32,11 @@ import { log } from '../log/logger';
 import type { RaceManager } from '../race/RaceManager';
 import { trustService } from '../trust/trustService';
 import { AppCodedError } from './appResult';
+import {
+  handoffPlanOnlyRaceToHost,
+  type RaceHandoffDispatchPort,
+  type RaceHandoffSessionPort,
+} from './raceHandoff';
 
 const SCOPE = 'app.raceControl';
 
@@ -41,6 +51,7 @@ export const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = [
   'audit',
   'preJudgeDetail',
   'contextSeed',
+  'sourcePlan',
 ];
 
 export type RaceControlPort = Pick<
@@ -57,6 +68,9 @@ export type RaceControlPort = Pick<
   | 'overrideAudit'
   | 'updateRole'
   | 'retryRacer'
+  | 'setAuditorRoster'
+  | 'retryAuditor'
+  | 'eliminateAuditor'
   | 'stopRole'
   | 'eliminateRacer'
   | 'restartPlanning'
@@ -78,6 +92,10 @@ export interface RaceControlTrustPort {
 export interface RaceControlAppDeps {
   race?: RaceControlPort;
   trust?: RaceControlTrustPort;
+  handoff?: {
+    sessions: RaceHandoffSessionPort;
+    dispatch: RaceHandoffDispatchPort;
+  };
 }
 
 export interface SteerRoleInput {
@@ -94,16 +112,54 @@ export interface SteerRoleInput {
 }
 
 export function readRaceArtifactBody(
-  group: Pick<RaceGroup, 'finalPlan' | 'audit' | 'preJudgeRecommendation' | 'artifacts' | 'contextSeed'>,
+  group: Pick<
+    RaceGroup,
+    | 'finalPlan'
+    | 'planSubject'
+    | 'audit'
+    | 'preJudgeRecommendation'
+    | 'artifacts'
+    | 'contextSeed'
+    | 'stage'
+    | 'repairRound'
+    | 'repairHistory'
+    | 'pendingSubAudits'
+  >,
   kind: RemoteRaceArtifactKind,
+  opts?: { subRole?: AuditorRole; round?: number },
 ): string {
   if (kind === 'contextSeed') return group.contextSeed ?? '';
   if (kind === 'finalPlan') return group.finalPlan ?? '';
   if (kind === 'audit') {
+    if (opts?.subRole) {
+      const targetRound = opts.round;
+      if (targetRound !== undefined && targetRound !== group.repairRound) {
+        const hist = group.repairHistory?.find((r) => r.round === targetRound + 1);
+        const sub = hist?.trigger?.subAudits?.find((s) => s.role === opts.subRole);
+        return sub?.body ?? '';
+      }
+      if (group.stage === 'auditing') {
+        const pending = group.pendingSubAudits?.[opts.subRole];
+        if (pending?.body !== undefined) return pending.body;
+      }
+      const sub = group.audit?.subAudits?.find((s) => s.role === opts.subRole);
+      if (sub?.body !== undefined) return sub.body;
+      if (opts.subRole === 'auditor' && !group.audit?.subAudits?.length) {
+        const body = group.audit?.body ?? '';
+        return body.trim() ? body : '';
+      }
+      return '';
+    }
+    if (opts?.round !== undefined && opts.round !== group.repairRound) {
+      const hist = group.repairHistory?.find((r) => r.round === opts.round! + 1);
+      const body = hist?.trigger?.body ?? '';
+      return body.trim() ? body : '';
+    }
     const body = group.audit?.body ?? '';
     return body.trim() ? body : '';
   }
   if (kind === 'preJudgeDetail') return group.preJudgeRecommendation?.detail ?? '';
+  if (kind === 'sourcePlan') return group.planSubject ?? '';
   return group.artifacts?.[kind] ?? '';
 }
 
@@ -143,7 +199,14 @@ export class RaceControlAppService {
     const cwd = opts?.autoTrustCwd;
     if (cwd) {
       const trust = this.deps.trust ?? trustService;
-      const engines = [...new Set(Object.values(req.roles).map((c) => c?.engine).filter((e): e is EngineId => !!e))];
+      const activeRoles = participatingRoles({ mode: req.mode, roles: req.roles });
+      const engines = [
+        ...new Set(
+          (activeRoles.length ? activeRoles.map((r) => req.roles[r]?.engine) : Object.values(req.roles).map((c) => c?.engine)).filter(
+            (e): e is EngineId => !!e,
+          ),
+        ),
+      ];
       for (const engine of engines) {
         await trust.confirm(engine, cwd).catch((err) => {
           log.warn(SCOPE, 'race auto trust failed', { engine, cwd }, err instanceof Error ? err : undefined);
@@ -174,13 +237,41 @@ export class RaceControlAppService {
     this.cancel(raceId, { checkAllowed: true });
   }
 
-  resume(raceId: string, opts?: { checkAllowed?: boolean }): void {
+  resume(raceId: string, opts?: RaceResumeOptions & { checkAllowed?: boolean }): void {
     const race = this.requireRace();
     if (opts?.checkAllowed) {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'resume' });
     }
-    race.resume(raceId);
+    const forward = opts?.forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined;
+    try {
+      race.resume(raceId, forward);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'race_cwd_write_conflict') {
+        throw new AppCodedError('conflict', msg);
+      }
+      if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
+      throw err;
+    }
+  }
+
+  async handoffToHost(req: RaceHandoffToHostRequest): Promise<RaceHandoffToHostResult> {
+    const race = this.requireRace();
+    if (!this.deps.handoff) {
+      throw new AppCodedError('internal', 'race_handoff_unavailable');
+    }
+    if (!req || typeof req.raceId !== 'string' || !req.raceId.trim()) {
+      throw new AppCodedError('invalid-params', 'invalid_params: raceId');
+    }
+    return handoffPlanOnlyRaceToHost(
+      {
+        race,
+        sessions: this.deps.handoff.sessions,
+        dispatch: this.deps.handoff.dispatch,
+      },
+      req,
+    );
   }
 
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string, opts?: { checkAllowed?: boolean }): void {
@@ -339,6 +430,37 @@ export class RaceControlAppService {
     race.retryRacer(raceId, role);
   }
 
+  setAuditorRoster(
+    raceId: string,
+    auditors: Array<{ role: AuditorRole; config: RaceRoleConfig; binding: RaceAuditRoleBinding }>,
+    opts?: { checkAllowed?: boolean },
+  ): void {
+    const race = this.requireRace();
+    if (opts?.checkAllowed) {
+      const group = this.requireGroup(raceId);
+      this.assertCommandAllowed(group, { type: 'setAuditorRoster' });
+    }
+    race.setAuditorRoster(raceId, auditors);
+  }
+
+  retryAuditor(raceId: string, role: AuditorRole, opts?: { checkAllowed?: boolean }): void {
+    const race = this.requireRace();
+    if (opts?.checkAllowed) {
+      const group = this.requireGroup(raceId);
+      this.assertCommandAllowed(group, { type: 'retryAuditor', role });
+    }
+    race.retryAuditor(raceId, role);
+  }
+
+  eliminateAuditor(raceId: string, role: AuditorRole, opts?: { checkAllowed?: boolean }): void {
+    const race = this.requireRace();
+    if (opts?.checkAllowed) {
+      const group = this.requireGroup(raceId);
+      this.assertCommandAllowed(group, { type: 'eliminateAuditor', role });
+    }
+    race.eliminateAuditor(raceId, role);
+  }
+
   stopRole(raceId: string, role: RaceRole, opts?: { checkAllowed?: boolean }): boolean {
     const race = this.requireRace();
     if (opts?.checkAllowed) {
@@ -425,32 +547,58 @@ export class RaceControlAppService {
     race.revokeAdopt(raceId);
   }
 
-  readArtifact(raceId: string, kind: string): { kind: RemoteRaceArtifactKind; text: string } {
+  readArtifact(
+    raceId: string,
+    kind: string,
+    opts?: { subRole?: string; round?: number },
+  ): { kind: RemoteRaceArtifactKind; subRole?: AuditorRole; round?: number; text: string } {
     if (!(RACE_ARTIFACT_KINDS as readonly string[]).includes(kind)) {
       throw new AppCodedError('invalid-params', 'invalid_params: kind');
     }
+    let subRole: AuditorRole | undefined;
+    if (opts?.subRole !== undefined) {
+      if (!isAuditorRole(opts.subRole)) {
+        throw new AppCodedError('invalid-params', 'invalid_params: subRole');
+      }
+      subRole = opts.subRole;
+    }
+    let round: number | undefined;
+    if (opts?.round !== undefined) {
+      if (typeof opts.round !== 'number' || !Number.isInteger(opts.round) || opts.round < 0) {
+        throw new AppCodedError('invalid-params', 'invalid_params: round');
+      }
+      round = opts.round;
+    }
     const group = this.requireGroup(raceId);
     const k = kind as RemoteRaceArtifactKind;
-    return { kind: k, text: readRaceArtifactBody(group, k) };
+    return {
+      kind: k,
+      ...(subRole ? { subRole } : {}),
+      ...(round !== undefined ? { round } : {}),
+      text: readRaceArtifactBody(group, k, { subRole, round }),
+    };
   }
 
   async steerRole(input: SteerRoleInput): Promise<{ delivery: RaceSteeringDelivery }> {
     const race = this.requireRace();
     const group = this.requireGroup(input.raceId);
     const role = input.role;
-    if (role !== 'builder' && role !== 'auditor') {
+    if (!isSteerableRole(role)) {
       throw new AppCodedError('invalid-params', 'invalid_params: role');
     }
     const sessionId = group.sessions[role];
     const stageMatches =
       role === 'builder'
         ? group.stage === 'building' || group.stage === 'repairing'
-        : group.stage === 'auditing';
+        : group.stage === 'auditing' && activeAuditorRoles(group).includes(role);
     if (!stageMatches || group.interrupted || !sessionId) {
       throw new AppCodedError('race-invalid-state', 'race_invalid_state');
     }
     const stageAtRequest = group.stage;
     const configAtRequest = group.roles[role];
+    if (!configAtRequest) {
+      throw new AppCodedError('race-invalid-state', 'race_invalid_state');
+    }
     const text = input.text.trim();
     const promoting = input.mode === 'interrupt' && Boolean(input.promoteSteerId?.trim());
     const reusedPaths =
@@ -505,11 +653,11 @@ export class RaceControlAppService {
   ): Promise<{ delivery: RaceSteeringDelivery }> {
     const race = this.requireRace();
     const group = race.get(raceId);
-    const role =
+    const role: RaceSteerableRole | undefined =
       group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
         ? 'builder'
-        : group?.sessions.auditor === sessionId && group.stage === 'auditing'
-          ? 'auditor'
+        : group?.stage === 'auditing'
+          ? activeAuditorRoles(group).find((r) => group.sessions[r] === sessionId)
           : undefined;
     if (!group || !role || group.interrupted) {
       throw new AppCodedError('race-invalid-state', 'race_not_steerable');
@@ -529,7 +677,7 @@ export class RaceControlAppService {
   async cancelSteering(raceId: string, role: string, steerId: string): Promise<SteerCancelResult> {
     const race = this.requireRace();
     this.requireGroup(raceId);
-    if (role !== 'builder' && role !== 'auditor') {
+    if (!isSteerableRole(role)) {
       throw new AppCodedError('invalid-params', 'invalid_params: role');
     }
     const id = steerId.trim();
@@ -540,7 +688,7 @@ export class RaceControlAppService {
   dismissSteering(raceId: string, role: string, steerId: string): boolean {
     const race = this.requireRace();
     this.requireGroup(raceId);
-    if (role !== 'builder' && role !== 'auditor') {
+    if (!isSteerableRole(role)) {
       throw new AppCodedError('invalid-params', 'invalid_params: role');
     }
     const id = steerId.trim();

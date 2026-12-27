@@ -495,6 +495,23 @@ const REPEAT_DENYLIST = [
   'mergeAskReturnSignature',
   'resolveBackgroundCountsState',
   'resolveBackgroundRailViewState',
+  // v12 赛马 4 档工作流 / 双值电路进度 / 宿主写锁 / 跨引擎历史交接与结果卡徽标单源（真源 @shared/raceFlow / @shared/raceHandoverProjection / @shared/raceResultReport / @shared/domain/session）
+  'resolveRaceWorkflowMode',
+  'raceFlowSpec',
+  'raceCircuitNodeIndex',
+  'resolveRaceCircuitProgress',
+  'raceHoldsWriteLock',
+  'raceHostLockKey',
+  'isRoleParticipatingInMode',
+  'participatingRoles',
+  'projectHistoryForHandover',
+  'markPendingRaceHandoffsConsumedForFork',
+  'hasRaceHandoverNotePrefix',
+  'ensureRaceHandoverNotePrefix',
+  'buildRaceResultDeliveryFromGroup',
+  'resolveRaceResultCardBadges',
+  'isRaceResultMessage',
+  'deriveRaceResultHandoffDisplayState',
 ];
 
 /**

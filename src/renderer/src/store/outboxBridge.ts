@@ -9,6 +9,7 @@ import { rlog } from '../log/logger';
 import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE } from '@shared/xagentDispatch';
 import { showToast } from './toastStore';
 import { translate } from '../i18n';
+import { activeBypassRaceHostLockKey } from './raceStore';
 
 export interface OutboxBridgeState {
   sessions: SessionMeta[];
@@ -127,6 +128,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     sessionLinks?: QueuedMessage['sessionLinks'];
     webDebugCard?: QueuedMessage['webDebugCard'];
     resumeHeldQueue?: boolean;
+    raceHandoffEligible?: boolean;
   },
   onError?: (error: unknown) => void,
 ): Promise<boolean> {
@@ -153,6 +155,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     } as Partial<S>;
   });
 
+  const bypassRaceHostLockKey = activeBypassRaceHostLockKey(sessionId);
   return window.cyberslots
     .outboxEnqueue({
       sessionId,
@@ -167,6 +170,8 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
       xagentDispatch: extra?.xagentDispatch,
       ...(extra?.sessionLinks?.length ? { sessionLinks: extra.sessionLinks } : {}),
       ...(extra?.resumeHeldQueue ? { resumeHeldQueue: true } : {}),
+      ...(extra?.raceHandoffEligible ? { raceHandoffEligible: true } : {}),
+      ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
     })
     .then((res) => {
       applyIfCurrentSeq(set, sessionId, seq, res.items);

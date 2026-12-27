@@ -596,7 +596,7 @@ describe('HostControlKernel production wiring', () => {
     rmSync(host.userDataDir, { recursive: true, force: true });
   });
 
-  it('statically proves all seven commands are evaluated in production coordinators', () => {
+  it('statically proves all host control commands are evaluated in production coordinators', () => {
     const root = fileURLToPath(new URL('.', import.meta.url));
     const sf = ts.createSourceFile(
       'hostControlWiring.ts',
@@ -620,6 +620,8 @@ describe('HostControlKernel production wiring', () => {
       ts.forEachChild(node, visit);
     };
     visit(sf);
-    expect(commands).toEqual(new Set(['startRuntime', 'prompt', 'undo', 'compact', 'archive', 'worktreeOp', 'close']));
+    expect(commands).toEqual(
+      new Set(['startRuntime', 'prompt', 'steer', 'continueTurn', 'undo', 'compact', 'archive', 'worktreeOp', 'close']),
+    );
   });
 });

@@ -15,7 +15,9 @@ import {
   isDesignateStrategyValid,
   normalizeDesignateStrategy,
   raceCwdGroupId,
+  raceHostLockKey,
   resolveHostRaceLock,
+  resolveRaceWorkflowMode,
   sameCwdActiveRaces,
   sameCwdWriteConflicts,
   sanitizeRaceMaxRepairRounds,
@@ -24,6 +26,7 @@ import {
   type DesignateStrategyValidationContext,
   type DesignateStrategyValidationResult,
   type RaceAdoptStrategy,
+  type RaceAuditRoleBinding,
   type RaceCwdConflictTarget,
   type RaceHostLockInfo,
   type RaceMaxRepairRounds,
@@ -32,6 +35,8 @@ import {
   type RaceRoleConfig,
   type RaceStage,
   type RaceUpdateRoleOptions,
+  type RaceWorkflowMode,
+  type AuditorRole,
 } from './race';
 import type { RaceViewBodies, RaceViewModel } from './raceViewModel';
 
@@ -40,6 +45,7 @@ export {
   isDesignateStrategyValid,
   normalizeDesignateStrategy,
   raceCwdGroupId,
+  raceHostLockKey,
   sameCwdActiveRaces,
   sameCwdWriteConflicts,
   strategyTargetRacer,
@@ -53,12 +59,17 @@ export type BuilderHandoverMode = 'keep' | 'revert';
 
 export interface RaceCloneSource {
   raceId: string;
+  mode?: RaceWorkflowMode;
   prompt: string;
+  /** 仅克隆 `build_audit` 时保留实施冻结方案；`plan_only` / `full` 克隆一律剥离旧审辩原稿与血缘。 */
+  sourcePlan?: string;
   cwd?: string;
   cwdGroupId?: string;
   parentSessionId?: string;
   roles: Partial<Record<RaceRole, RaceRoleConfig>>;
   includeC: boolean;
+  /** 审计角色冻结绑定（复制时保留原场人设与提示词快照；运行期移除的故障槽位随 roles 保留自动恢复）。 */
+  auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
   preJudgeMode: RacePreJudgeMode;
   designateStrategy?: RaceAdoptStrategy;
   designateComment?: string;
@@ -79,12 +90,13 @@ export interface EffectiveHostRaceLock {
   locked: boolean;
 }
 
-export function raceHostLockKey(lock: Pick<RaceHostLockInfo, 'raceId' | 'stage'>): string {
-  return `${lock.raceId}:${lock.stage}`;
-}
-
 export function resolveEffectiveHostRaceLock(
-  races: ReadonlyArray<Pick<RaceViewModel<string>, 'id' | 'parentSessionId' | 'stage' | 'interrupted' | 'updatedAt'>>,
+  races: ReadonlyArray<
+    Pick<RaceViewModel<string>, 'id' | 'parentSessionId' | 'stage' | 'interrupted' | 'updatedAt'> & {
+      mode?: RaceWorkflowMode;
+      repairRound?: number;
+    }
+  >,
   sessionId: string | undefined,
   unlockedKeys: Readonly<Record<string, boolean | undefined>>,
 ): EffectiveHostRaceLock | null {
@@ -136,9 +148,23 @@ export function partitionHostRaces<
 export function buildRaceCloneSource<TEngine extends string = string>(
   race: Pick<
     RaceViewModel<TEngine>,
-    'id' | 'prompt' | 'cwd' | 'cwdGroupId' | 'parentSessionId' | 'roles' | 'preJudgeMode' | 'designateStrategy' | 'maxRepairRounds'
-  > & { bodies?: Pick<RaceViewBodies, 'designateComment'> },
+    | 'id'
+    | 'prompt'
+    | 'cwd'
+    | 'cwdGroupId'
+    | 'parentSessionId'
+    | 'roles'
+    | 'preJudgeMode'
+    | 'designateStrategy'
+    | 'maxRepairRounds'
+    | 'auditRoleBindings'
+  > & {
+    mode?: RaceWorkflowMode;
+    bodies?: Pick<RaceViewBodies, 'designateComment' | 'finalPlan' | 'sourcePlan'>;
+  },
+  opts?: { sourcePlan?: string },
 ): RaceCloneSource {
+  const mode = resolveRaceWorkflowMode(race.mode);
   const roles: Partial<Record<RaceRole, RaceRoleConfig>> = {};
   for (const [role, cfg] of Object.entries(race.roles) as Array<[RaceRole, RaceRoleConfig | undefined]>) {
     if (!cfg) continue;
@@ -151,14 +177,29 @@ export function buildRaceCloneSource<TEngine extends string = string>(
   }
   const cwdGroupId = race.cwdGroupId ?? raceCwdGroupId(race.cwd);
   const designateComment = race.bodies?.designateComment?.trim() ? race.bodies.designateComment : undefined;
+  const auditRoleBindings = race.auditRoleBindings
+    ? (Object.fromEntries(
+        Object.entries(race.auditRoleBindings)
+          .filter(([, b]) => Boolean(b))
+          .map(([slot, b]) => [slot, { ...b! }]),
+      ) as Partial<Record<AuditorRole, RaceAuditRoleBinding>>)
+    : undefined;
+  // 仅 build_audit 克隆保留实施冻结方案；其余模式剥离旧血缘（sourcePlan/continuation/continuationRequestId）。
+  const rawBuildPlan =
+    mode === 'build_audit'
+      ? (opts?.sourcePlan ?? race.bodies?.finalPlan ?? race.bodies?.sourcePlan)?.trim()
+      : undefined;
   return {
     raceId: race.id,
+    mode,
     prompt: race.prompt,
+    ...(rawBuildPlan ? { sourcePlan: rawBuildPlan } : {}),
     cwd: race.cwd,
     ...(cwdGroupId ? { cwdGroupId } : {}),
     parentSessionId: race.parentSessionId,
     roles,
     includeC: Boolean(race.roles.racerC),
+    ...(auditRoleBindings && Object.keys(auditRoleBindings).length > 0 ? { auditRoleBindings } : {}),
     preJudgeMode: race.preJudgeMode ?? 'off',
     designateStrategy: race.designateStrategy,
     ...(designateComment !== undefined ? { designateComment } : {}),

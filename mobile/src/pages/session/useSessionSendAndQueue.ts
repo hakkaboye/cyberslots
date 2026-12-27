@@ -45,6 +45,7 @@ import {
 } from '../../services/attachments';
 import { haptics } from '../../services/haptics';
 import { sendTimeoutMs } from '../../services/images';
+import { activeMobileBypassRaceHostLockKey } from '../useSessionRaceRelay';
 import {
   client,
   useRemoteStore,
@@ -522,6 +523,7 @@ export function useSessionSendAndQueue({
     }
     let expectId: string = localId;
     try {
+      const bypassRaceHostLockKey = activeMobileBypassRaceHostLockKey(reqSessionId);
       const r = await client.call<{ accepted: true; messageId?: string }>(
         'session.send',
         {
@@ -533,6 +535,7 @@ export function useSessionSendAndQueue({
           ...(sels ? { selections: sels } : {}),
           ...(xagentDispatchArg ? { xagentDispatch: xagentDispatchArg } : {}),
           ...(sessionLinksArg?.length ? { sessionLinks: sessionLinksArg } : {}),
+          ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
         },
         sendTimeoutMs(attachments, 15_000, text),
       );
@@ -679,6 +682,7 @@ export function useSessionSendAndQueue({
       if (previewsList?.length) setPreviews((pv) => ({ ...pv, [localId]: previewsList }));
     }
     try {
+      const bypassRaceHostLockKey = activeMobileBypassRaceHostLockKey(reqSessionId);
       const r = await client.call<{ accepted: true; messageId?: string }>(
         'session.goalSet',
         {
@@ -688,6 +692,7 @@ export function useSessionSendAndQueue({
           ...(attachments ? { attachments } : {}),
           ...(fileAtts ? { fileAttachments: fileAtts } : {}),
           ...(sels.length ? { selections: sels } : {}),
+          ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
         },
         sendTimeoutMs(attachments, 15_000, text),
       );
@@ -1105,6 +1110,7 @@ export function useSessionSendAndQueue({
       clearSubmittedDrafts();
       setEnqueuingFor(enqSessionId, true);
       try {
+        const bypassRaceHostLockKey = activeMobileBypassRaceHostLockKey(enqSessionId);
         await client.call(
           'session.enqueue',
           {
@@ -1117,6 +1123,7 @@ export function useSessionSendAndQueue({
             ...(asGoal ? { goal: true } : {}),
             ...(queuedXAgentDispatch ? { xagentDispatch: queuedXAgentDispatch } : {}),
             ...(readLinksArg ? { sessionLinks: readLinksArg } : {}),
+            ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
           },
           sendTimeoutMs(atts, 20_000, text),
         );

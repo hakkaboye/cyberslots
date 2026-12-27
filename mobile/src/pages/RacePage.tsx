@@ -16,10 +16,12 @@ import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { useForeground } from '../hooks/useForeground';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { PlanetOrbit } from '../components/PlanetOrbit';
+import MobilePlanOnlyDoneCard from '../components/MobilePlanOnlyDoneCard';
+import { MobileCwdConflictNotice } from '../components/RaceM3Controls';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
@@ -28,9 +30,17 @@ import RaceStageReview, { MobileRaceRoleCard } from '../components/RaceStageRevi
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection } from '../components/RaceStatusPill';
-import { RACE_STAGE_ORDER, isTerminalStage, type RaceRole, type RaceStage } from '@shared/race';
-import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
-import { raceCircuitRank } from '@shared/raceRoleState';
+import { isTerminalStage, resolveRaceWorkflowMode, type RaceRole, type RaceStage } from '@shared/race';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
+import {
+  activeAuditorRoles,
+  currentAuditReportRound,
+  isAuditorRole,
+  resolveAuditRoleLabels,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
+import { buildRaceCloneSource, hasActiveHostRace, isRaceCwdConflictError } from '@shared/raceM3Ui';
+import { resolveRaceCircuitProgress } from '@shared/raceRoleState';
 import { preJudgeModeHasRole, RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import {
   pitRolesForStageView,
@@ -43,19 +53,18 @@ import {
   type RaceCircuitAwaitingKind,
 } from '@shared/raceViewModel';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
-import type { RemoteRaceArtifactKind } from '../rpc/protocol';
-
-/** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
- *  顺序唯一真源在 @shared/race 的 RACE_STAGE_ORDER，端内不再重定义。 */
-const STAGE_ORDER: RaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
+import { useRaceAuditOverrideController } from '@shared-ui/hooks/useRaceAuditOverrideController';
+import type { RemoteRaceArtifact, RemoteRaceArtifactKind } from '../rpc/protocol';
 
 const STRATEGY_KEYS: Record<string, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
   adoptC: 'raceAdoptAdoptC',
+  adoptSource: 'raceAdoptAdoptSource',
   preferA: 'raceAdoptPreferA',
   preferB: 'raceAdoptPreferB',
   preferC: 'raceAdoptPreferC',
+  preferSource: 'raceAdoptPreferSource',
 };
 
 const STAGE_KEYS: Record<RaceStage, MobileMsgKey> = {
@@ -92,6 +101,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const eliminateRacer = useRemoteStore((s) => s.eliminateRacer);
   const retryRacer = useRemoteStore((s) => s.retryRacer);
+  const retryRaceAuditor = useRemoteStore((s) => s.retryRaceAuditor);
+  const eliminateRaceAuditor = useRemoteStore((s) => s.eliminateRaceAuditor);
+  const overrideRaceAudit = useRemoteStore((s) => s.overrideRaceAudit);
   const revokeRaceAdopt = useRemoteStore((s) => s.revokeRaceAdopt);
   const showToast = useRemoteStore((s) => s.showToast);
   const sessions = useRemoteStore((s) => s.sessions);
@@ -110,6 +122,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const [laneAnchorId, setLaneAnchorId] = useState<string | undefined>(undefined);
   const [view, setView] = useState<StepperViewTarget | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
+  const [artifactSubRole, setArtifactSubRole] = useState<AuditorRole | undefined>(undefined);
+  const [artifactRound, setArtifactRound] = useState<number | undefined>(undefined);
   const [artifactTitle, setArtifactTitle] = useState('');
   const [tuneOpen, setTuneOpen] = useState(false);
   // 从角色卡/执行过程抽屉进入时预聚焦该角色（RaceTuneSheet focusRole）；
@@ -138,6 +152,26 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const allRaces = useRemoteStore((s) => s.races);
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
   const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const handleResumeRace = async (forceConcurrentWrite = false): Promise<void> => {
+    if (resuming) return;
+    setResuming(true);
+    try {
+      await (forceConcurrentWrite ? resumeRace(raceId, { forceConcurrentWrite: true }) : resumeRace(raceId));
+      setResumeConflictOpen(false);
+      const latest = useRemoteStore.getState().raceViewModels?.[raceId];
+      if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+    } catch (err) {
+      if (isRaceCwdConflictError(err)) {
+        setResumeConflictOpen(true);
+      } else {
+        showToast(t('raceDecisionError'));
+      }
+    } finally {
+      setResuming(false);
+    }
+  };
 
   // 错误横幅手动关闭（仅隐藏提示；重试入口仍在横幅/泳道重试钮上），
   // 换一场赛马或错误内容变化时自动复位。
@@ -196,6 +230,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     }
 
     const deliveryChips: ChipItem[] = [];
+    if (race?.hasSourcePlan) {
+      deliveryChips.push({ kind: 'sourcePlan', title: t('raceArtifactSourcePlan') });
+    }
     // AI 初审意见也是本场产出物（采纳后依然可回看全文，2026-09-30 报障）：
     // 正文走 race.artifact kind='preJudgeDetail'，与桌面「详情」弹窗同源。
     if (race?.preJudgeRecommendation) {
@@ -226,8 +263,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     return { racerRows, deliveryChips, totalCount };
   }, [race, t, locale]);
 
-  const openArtifact = (kind: RemoteRaceArtifactKind, title: string): void => {
+  const openArtifact = (
+    kind: RemoteRaceArtifactKind,
+    title: string,
+    opts?: { subRole?: AuditorRole; round?: number },
+  ): void => {
     setArtifactTitle(title);
+    setArtifactSubRole(opts?.subRole);
+    setArtifactRound(opts?.round);
     setArtifactKind(kind);
   };
   const renderArtifactChip = (c: {
@@ -332,6 +375,48 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const hasRacerC = Boolean(race?.roles.racerC);
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile', errorDismissed }) : null;
   const steerBadges = useMemo(() => (race ? summarizeRaceSteerBadges(race) : {}), [race]);
+  const activeAuditors = useMemo(() => (race ? activeAuditorRoles(race) : []), [race]);
+  const auditRoleLabels = useMemo(
+    () =>
+      race && activeAuditors.length > 0
+        ? resolveAuditRoleLabels(
+            activeAuditors,
+            race.auditRoleBindings,
+            locale,
+            raceSettings?.race?.auditRolePresets,
+          )
+        : undefined,
+    [activeAuditors, locale, race, raceSettings?.race?.auditRolePresets],
+  );
+  const reauditPriorAudit =
+    race && race.stage === 'auditing' && race.repairRound > 0 && race.audit && !race.audit.passed && !race.delivered
+      ? race.audit
+      : undefined;
+  const [reauditOverriding, setReauditOverriding] = useState(false);
+  const reauditOverrideCtrl = useRaceAuditOverrideController({
+    raceId: race?.id ?? raceId,
+    stage: race?.stage ?? 'config',
+    audit: reauditPriorAudit,
+    delivered: race?.delivered ?? false,
+    review: false,
+    interrupted: race?.interrupted ?? false,
+    canOverrideAudit: Boolean(surface?.stageBody.canOverrideAudit),
+    overrideBlockedReason: surface?.stageBody.overrideBlockedReason,
+    overrideConfirmMode: surface?.stageBody.overrideConfirmMode ?? 'two-step-3s',
+    busy: reauditOverriding,
+    resetKeyExtra: race?.repairRound ?? 0,
+    onConfirm: async () => {
+      if (!race || reauditOverriding) return 'error';
+      setReauditOverriding(true);
+      const ok = await overrideRaceAudit(race.id);
+      setReauditOverriding(false);
+      if (!ok) {
+        showToast(t('raceDecisionError'));
+        return 'error';
+      }
+      return 'ok';
+    },
+  });
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const awaitingKind = race ? resolveRaceCircuitAwaitingKind(race) : undefined;
@@ -406,9 +491,17 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     );
   }
   // 进度秩（已到达语义）：circuitRank 在 repairing 阶段等于 auditing（4），而进度条
-  // 画到「当前节点」building（3）而非越过到审计（与桌面 RaceCircuit 连线同口径）。
-  const currentIdx = race.circuitRank;
-  const fillIdx = race.stage === 'repairing' ? raceCircuitRank('building') : currentIdx;
+  // 参数化 N 节点电路 + 双值进度秩（按 RACE_FLOW_SPECS[mode] 单一真源派生）。
+  const raceMode = resolveRaceWorkflowMode(race.mode);
+  const flowSpec = RACE_FLOW_SPECS[raceMode];
+  const circuitStages = flowSpec.circuitStages;
+  const N = circuitStages.length;
+  const { activeIdx, reachedIdx } = resolveRaceCircuitProgress(raceMode, race.stage, race.repairRound);
+  const fillIdx = Math.min(N - 1, Math.max(0, activeIdx));
+  const loopEdge = flowSpec.loopEdge;
+  const loopMinIdx = loopEdge ? Math.min(loopEdge.from, loopEdge.to) : -1;
+  const loopMaxIdx = loopEdge ? Math.max(loopEdge.from, loopEdge.to) : -1;
+  const hasLoopGeometry = Boolean(loopEdge && loopMinIdx >= 0 && loopMaxIdx > loopMinIdx && N > 1);
   const shown = view?.stage ?? race.stage;
   const reviewRepair = view?.stage === 'repairing';
   const viewRepairRound = reviewRepair ? (view?.repairRound ?? race.repairRound) : 0;
@@ -466,8 +559,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       });
       return;
     }
-    // 非选手角色没有单角色补跑通道：重试 = 重跑当前阶段（resume 阶段调度，
-    // 与桌面 AuditCard / JudgePanel 的 ↻ 同语义）。
+    if (isAuditorRole(role) && activeAuditors.length > 1) {
+      void retryRaceAuditor(race.id, role).then((ok) => {
+        if (!ok) showToast(t('raceDecisionError'));
+      });
+      return;
+    }
+    // 非选手单路角色没有单角色补跑通道：重试 = 重跑当前阶段（resume 阶段调度）。
     void resumeRace(race.id).catch(() => showToast(t('raceDecisionError')));
   };
 
@@ -586,14 +684,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
         >
 
-          {/* 阶段轨道时间轴：6 节点水平分布 */}
+          {/* 阶段轨道时间轴：按模式参数化 N 节点真等分分布（零 gap-0.5，每格内 px-0.5 保 0.0px 圆心几何对齐） */}
           <div className="relative isolate pt-1.5 pb-0.5">
             {/* 贯穿底线：居中在圆点中心高度 (6px padding-top + 11px 半径 = 17px) */}
             <div
               className="absolute top-[17px] z-0 h-[2px] -translate-y-1/2 rounded-full"
               style={{
-                left: 'calc(100% / 12)',
-                right: 'calc(100% / 12)',
+                left: `calc(100% / ${2 * N})`,
+                right: `calc(100% / ${2 * N})`,
                 background: 'var(--line)',
               }}
             />
@@ -601,17 +699,22 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             <div
               className="absolute top-[17px] z-0 h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
               style={{
-                left: 'calc(100% / 12)',
-                width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, fillIdx / (STAGE_ORDER.length - 1)))})`,
+                left: `calc(100% / ${2 * N})`,
+                width: `calc((100% - 100% / ${N}) * ${Math.min(1, Math.max(0, fillIdx / Math.max(1, N - 1)))})`,
                 background: 'var(--accent)',
               }}
             />
-            {/* 6 节点网格 */}
-            <div className="relative z-10 grid grid-cols-6 items-start gap-0.5">
-              {STAGE_ORDER.map((stage, i) => {
-                const rank = raceCircuitRank(stage);
+            {/* N 节点真等分网格（无 grid gap，单元用 px-0.5 保首尾圆心与轨道精确重合） */}
+            <div
+              data-testid="mobile-race-stepper"
+              className={`relative z-10 grid items-start ${N === 6 ? 'grid-cols-6' : ''}`}
+              style={{ gridTemplateColumns: `repeat(${N}, minmax(0, 1fr))` }}
+            >
+              {circuitStages.map((stage, i) => {
                 const nodeStatus = resolveRaceCircuitNodeStatus({
+                  mode: raceMode,
                   stage: race.stage,
+                  repairRound: race.repairRound,
                   nodeStage: stage,
                   awaitingKind,
                   hasError: Boolean(race.error),
@@ -623,11 +726,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isErrored = nodeStatus === 'error';
                 const isInterrupted = nodeStatus === 'interrupted';
                 const isLooping = nodeStatus === 'looping';
-                const isReached = rank <= currentIdx;
+                const isReached = i <= reachedIdx;
                 const isCurrentStyle = isRunning || isAwaiting || isErrored || isInterrupted || isLooping;
                 const isViewingNode = reviewing && !reviewRepair && shown === stage;
                 const nodeAction = resolveRaceCircuitNodeAction({
+                  mode: raceMode,
                   stage: race.stage,
+                  repairRound: race.repairRound,
                   nodeStage: stage,
                   nodeStatus,
                   awaitingKind,
@@ -643,7 +748,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       : t('raceBackToCurrent', { stage: nodeLabel })
                   : undefined;
                 const stageBadge =
-                  stage === 'building'
+                  stage === 'building' || stage === 'repairing'
                     ? steerBadges.building
                     : stage === 'auditing'
                       ? steerBadges.auditing
@@ -670,7 +775,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     }
                     aria-label={nodeAriaLabel}
                     title={nodeAriaLabel}
-                    className={`flex flex-col items-center border-0 bg-transparent p-0 text-center ${
+                    className={`flex flex-col items-center border-0 bg-transparent px-0.5 py-0 text-center ${
                       nodeAction.clickable ? 'cursor-pointer' : 'cursor-default'
                     }`}
                   >
@@ -783,10 +888,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 );
               })}
             </div>
-            {/* 修复回环支线（审计 → 执行 的折返）：与桌面 RaceCircuit 同构、
-                同几何（执行=第 4 格中心 58.33%、审计=第 5 格中心 75%）。
-                可点性与点击目标同源于 race.repairReviewRound（有已收笔轮次时可点入只读回看）。 */}
-            {(race.repairRound > 0 || race.stage === 'repairing') && (() => {
+            {/* 修复回环支线：按 spec.loopEdge 与节点数 N 参数化落位两节点圆心 */}
+            {hasLoopGeometry && (race.repairRound > 0 || race.stage === 'repairing') && (() => {
               const isViewingLoop = reviewing && reviewRepair;
               const loopColor = isViewingLoop
                 ? 'var(--accent)'
@@ -823,7 +926,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     className={`absolute flex flex-col items-center border-0 bg-transparent p-0 ${
                       race.stage === 'repairing' ? 'race-repair-loop--live' : ''
                     } ${repairLoopAction.clickable ? 'cursor-pointer' : 'cursor-default'}`}
-                    style={{ left: 'calc(100% / 12 * 7)', width: 'calc(100% / 6)' }}
+                    style={{
+                      left: `calc(100% * ${(loopMinIdx + 0.5) / N})`,
+                      width: `calc(100% * ${(loopMaxIdx - loopMinIdx) / N})`,
+                    }}
                   >
                     <div
                       className="h-2.5 w-full rounded-b-[10px]"
@@ -961,16 +1067,27 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 {surface.banner.showResume && (
                   <button
                     type="button"
+                    disabled={resuming}
                     onClick={() => {
                       setErrorDismissed(false);
-                      void resumeRace(race.id).then(() => showToast(t('racePageResume')));
+                      void handleResumeRace(false);
                     }}
-                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
+                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-40"
                     style={{ background: 'var(--accent)' }}
                   >
                     <Play size={12} /> {t('racePageResume')}
                   </button>
                 )}
+              </div>
+            )}
+
+            {resumeConflictOpen && (
+              <div className="mb-3">
+                <MobileCwdConflictNotice
+                  busy={resuming}
+                  onWait={() => setResumeConflictOpen(false)}
+                  onProceed={() => void handleResumeRace(true)}
+                />
               </div>
             )}
 
@@ -991,7 +1108,67 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               onSwapBuilder={(rounds) => openTuneFor('builder', rounds)}
             />
 
-            {isTerminalStage(race.stage) ? (
+            {/* 复审期精简人工放行 / 回看上轮报告横条（审计中 RaceAuditCard 遵循契约 271 隐藏） */}
+            {reauditPriorAudit && (
+              <div
+                data-mobile-audit-reaudit-bar=""
+                className="mb-3 flex items-center justify-between gap-2 rounded-2xl border px-3 py-2 text-[11.5px]"
+                style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+              >
+                <span className="min-w-0 truncate text-ink-soft">
+                  {t('raceAuditReauditBanner', { n: race.repairRound })}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openArtifact('audit', t('raceAuditViewPriorReport'), {
+                        round: currentAuditReportRound(race),
+                      })
+                    }
+                    className="rounded-lg px-2 py-1 text-[11px] text-ink-soft active:bg-bg-hover"
+                    style={{ border: '1px solid var(--line)' }}
+                  >
+                    {t('raceAuditViewPriorReport')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!surface?.stageBody.canOverrideAudit || reauditOverriding}
+                    onClick={() => reauditOverrideCtrl.triggerOverride()}
+                    className="rounded-lg px-2.5 py-1 text-[11px] font-semibold transition active:scale-95 disabled:opacity-40"
+                    style={
+                      reauditOverrideCtrl.armed
+                        ? { background: 'var(--err)', color: '#fff' }
+                        : { background: 'var(--accent)', color: '#fff' }
+                    }
+                  >
+                    {reauditOverrideCtrl.armed ? t('raceAuditOverrideArmed') : t('raceAuditOverride')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {race.auditWorkspaceMoved && (
+              <div
+                className="mb-3 rounded-2xl px-3 py-2 text-[11.5px]"
+                style={{
+                  background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
+                  color: 'var(--warn)',
+                }}
+              >
+                {t('raceAuditWorkspaceMovedNotice')}
+              </div>
+            )}
+
+            {isTerminalStage(race.stage) && flowSpec.finalizeAs === 'done_plan' && (
+              <MobilePlanOnlyDoneCard
+                race={race}
+                hostAvailable={Boolean(parentSession && !parentSession.archivedAt)}
+                onQuoteFinalPlan={handleQuoteArtifact}
+              />
+            )}
+
+            {isTerminalStage(race.stage) && flowSpec.finalizeAs !== 'done_plan' ? (
               <div
                 className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
@@ -1081,11 +1258,47 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                   {executionRoles.map((role) => {
                     const laneActions = surface?.laneHeader[role];
                     const roleView = race.roleViews[role];
+                    const isAudit = isAuditorRole(role);
+                    const slotFault = isAudit ? race.auditSlotFaults?.[role] : undefined;
+                    const faultKey: MobileMsgKey =
+                      slotFault?.kind === 'stopped'
+                        ? 'raceAuditSlotFaultStopped'
+                        : slotFault?.kind === 'stalled'
+                          ? 'raceAuditSlotFaultStalled'
+                          : slotFault?.kind === 'no-verdict'
+                            ? 'raceAuditSlotFaultNoVerdict'
+                            : 'raceAuditSlotFaultFailed';
+                    const canEliminateFault = Boolean(
+                      isAudit &&
+                        activeAuditors.length > 1 &&
+                        laneActions?.showEliminate &&
+                        !roleView?.auditSubResult,
+                    );
+                    const auditLabel =
+                      isAudit && (activeAuditors.length > 1 || race.auditRoleBindings?.[role])
+                        ? auditRoleLabels?.[role]
+                        : undefined;
                     return (
                       <MobileRaceRoleCard
                         key={role}
                         race={race}
                         role={role}
+                        roleLabelOverride={auditLabel}
+                        faultBannerText={
+                          slotFault && !roleView?.auditSubResult
+                            ? slotFault.message || t(faultKey)
+                            : undefined
+                        }
+                        canEliminateFaultAuditor={canEliminateFault}
+                        eliminateFaultConfirmMode={surface?.stageBody.eliminateAuditorConfirmMode}
+                        onEliminateFaultAuditor={
+                          isAudit
+                            ? () =>
+                                void eliminateRaceAuditor(race.id, role).then((ok) => {
+                                  if (!ok) showToast(t('raceDecisionError'));
+                                })
+                            : undefined
+                        }
                         canStop={laneActions?.showStop ?? false}
                         canRetry={laneActions?.showRetry ?? false}
                         canTune={laneActions?.showTune ?? false}
@@ -1128,8 +1341,25 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                   title={hostActive ? t('raceHostActiveNoNewTip') : t('raceCloneConfigTip')}
                   onClick={() => {
                     if (hostActive || !race.parentSessionId) return;
-                    setRaceFireClone(buildRaceCloneSource(race));
-                    location.hash = `session/${race.parentSessionId}`;
+                    const baseClone = buildRaceCloneSource(race);
+                    const hostId = race.parentSessionId;
+                    if (!flowSpec.participatesInPlanning && flowSpec.entryStage === 'building' && !baseClone.sourcePlan && race.hasFinalPlan) {
+                      void client
+                        .call<RemoteRaceArtifact>('race.artifact', { raceId: race.id, kind: 'finalPlan' }, 15_000)
+                        .then(
+                          (art) => {
+                            setRaceFireClone({ ...baseClone, ...(art.text ? { sourcePlan: art.text } : {}) });
+                            location.hash = `session/${hostId}`;
+                          },
+                          () => {
+                            setRaceFireClone(baseClone);
+                            location.hash = `session/${hostId}`;
+                          },
+                        );
+                      return;
+                    }
+                    setRaceFireClone(baseClone);
+                    location.hash = `session/${hostId}`;
                   }}
                   className="mt-2.5 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl text-[12.5px] font-medium transition active:scale-[0.99] disabled:opacity-40"
                   style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
@@ -1164,6 +1394,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         raceId={raceId}
         race={race}
         kind={artifactKind}
+        initialSubRole={artifactSubRole}
+        round={artifactRound}
         title={artifactTitle}
         roleConfig={(() => {
           const artRole = artifactKind && race ? artifactRoleOf(artifactKind) : undefined;
@@ -1172,7 +1404,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         modelLabels={race?.modelLabels}
         fallbackText={artifactFallbackText}
         onQuote={parentSession ? handleQuoteArtifact : undefined}
-        onClose={() => setArtifactKind(null)}
+        onClose={() => {
+          setArtifactKind(null);
+          setArtifactSubRole(undefined);
+          setArtifactRound(undefined);
+        }}
       />
 
       {/* 调整角色抽屉（改引擎/模型/思考深度，保存即生效）；总控档列全角色 */}

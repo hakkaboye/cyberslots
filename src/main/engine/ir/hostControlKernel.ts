@@ -11,11 +11,18 @@ export interface HostControlState {
   readonly archived: boolean;
   readonly locked: boolean;
   readonly cancelling: boolean;
+  /** 宿主挂接的赛马正处于写盘阶段且未放行（由 `raceHoldsWriteLock` 唯一真源派生）。 */
+  readonly raceWriteLocked?: boolean;
+  /** Exit ① 赛马接管租约活跃中（仅对非本租约持有者生效，杜绝静默窗并发插入）。 */
+  readonly handoffTakingOver?: boolean;
 }
 
 export type HostControlCommand =
   | 'startRuntime'
   | 'prompt'
+  | 'steer'
+  | 'setGoal'
+  | 'continueTurn'
   | 'undo'
   | 'compact'
   | 'archive'
@@ -32,7 +39,9 @@ export type HostControlRejectReason =
   | 'locked'
   | 'worktree-busy'
   | 'dispatching'
-  | 'status-busy';
+  | 'status-busy'
+  | 'race-write-locked'
+  | 'handoff-taking-over';
 
 export type HostControlDecision =
   | { readonly allowed: true }
@@ -73,10 +82,25 @@ export function evaluateHostControlCommand(
     return { allowed: true };
   }
 
-  if (command === 'prompt') {
+  if (command === 'prompt' || command === 'steer' || command === 'setGoal') {
     if (state.compacting) return { allowed: false, reason: 'compacting' };
     if (state.archived) return { allowed: false, reason: 'archived' };
     if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
+    if (state.handoffTakingOver) return { allowed: false, reason: 'handoff-taking-over' };
+    if (state.raceWriteLocked) return { allowed: false, reason: 'race-write-locked' };
+    return { allowed: true };
+  }
+
+  if (command === 'continueTurn') {
+    if (state.compacting) return { allowed: false, reason: 'compacting' };
+    if (state.archived) return { allowed: false, reason: 'archived' };
+    if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
+    if (state.handoffTakingOver) return { allowed: false, reason: 'handoff-taking-over' };
+    if (state.raceWriteLocked) return { allowed: false, reason: 'race-write-locked' };
+    if (state.dispatching) return { allowed: false, reason: 'dispatching' };
+    if (state.status === 'running' || state.status === 'awaiting' || state.status === 'starting') {
+      return { allowed: false, reason: 'status-busy' };
+    }
     return { allowed: true };
   }
 
@@ -84,6 +108,7 @@ export function evaluateHostControlCommand(
     if (state.compacting) return { allowed: false, reason: 'compacting' };
     if (state.archived) return { allowed: false, reason: 'archived' };
     if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
+    if (state.handoffTakingOver) return { allowed: false, reason: 'handoff-taking-over' };
     if (
       !canCompactSession({
         archived: state.archived,
@@ -102,6 +127,8 @@ export function evaluateHostControlCommand(
     if (state.archived) return { allowed: false, reason: 'archived' };
     if (state.compacting) return { allowed: false, reason: 'compacting' };
     if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
+    if (state.handoffTakingOver) return { allowed: false, reason: 'handoff-taking-over' };
+    if (state.raceWriteLocked) return { allowed: false, reason: 'race-write-locked' };
     if (state.dispatching) return { allowed: false, reason: 'dispatching' };
     if (state.status === 'running' || state.status === 'awaiting') {
       return { allowed: false, reason: 'status-busy' };
@@ -112,6 +139,8 @@ export function evaluateHostControlCommand(
   // command === 'worktreeOp' | 'worktreePlanBranch'
   if (state.compacting) return { allowed: false, reason: 'compacting' };
   if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
+  if (state.handoffTakingOver) return { allowed: false, reason: 'handoff-taking-over' };
+  if (state.raceWriteLocked) return { allowed: false, reason: 'race-write-locked' };
   if (state.dispatching) return { allowed: false, reason: 'dispatching' };
   if (
     state.status === 'running' ||

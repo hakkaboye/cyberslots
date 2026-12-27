@@ -1,10 +1,15 @@
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, type SteerCancelResult } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
-  RACE_ROLES,
+  AUDITOR_ROLES,
+  RACE_RUNTIME_ROLES,
   RACER_ROLES,
+  activeAuditorRoles,
+  isAuditorRole,
+  isRoleParticipatingInMode,
   raceHasPendingRevision,
   raceOutcome,
+  type AuditorRole,
   type RaceGroup,
   type RaceRole,
   type RaceRoleConfig,
@@ -16,6 +21,7 @@ import {
   type RaceUpdateRoleOptions,
   type RacerRole,
 } from '@shared/race';
+import { sameAuditRoleBinding } from '@shared/raceAuditRoles';
 import { RACE_OVERRIDE_BLOCKED_BY_REPAIR } from '@shared/raceMachine';
 import { raceCommandAllowed, type RaceRuntimeState, type RaceTransition, type RaceTransitionResult } from '@shared/raceReducer';
 import { raceRoleActive, raceRoleConfigOf, raceRoleFinished } from '@shared/raceRoleState';
@@ -30,13 +36,13 @@ import type { RoleTurnRunner } from './RoleTurnRunner';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { L } from '../i18n';
 
-/** 收集本场历任执行者会话 ID（按先后顺序去重，供改动摘要与干净回退共用）。 */
+/** 收集本场历任执行者会话 ID（按先后顺序去重，强制排除宿主会话 ID，供改动摘要与干净回退共用）。 */
 export function collectBuilderSessionIds(g: RaceGroup): string[] {
   const ids: string[] = [];
   for (const sid of g.builderSessions ?? []) {
-    if (sid && !ids.includes(sid)) ids.push(sid);
+    if (sid && sid !== g.parentSessionId && !ids.includes(sid)) ids.push(sid);
   }
-  if (g.sessions.builder && !ids.includes(g.sessions.builder)) {
+  if (g.sessions.builder && g.sessions.builder !== g.parentSessionId && !ids.includes(g.sessions.builder)) {
     ids.push(g.sessions.builder);
   }
   return ids;
@@ -98,6 +104,7 @@ export interface RaceRoleSupportHost {
   runPreJudge(g: RaceGroup): Promise<void>;
   runRevise(g: RaceGroup, annotation: string): Promise<void>;
   resume(raceId: string, opts?: { forceTakeover?: boolean }): void;
+  retryAuditor(raceId: string, role: AuditorRole): void;
   requestInterruptTakeover(raceId: string, role: RaceSteerableRole, sessionId: string): void;
   clearInterruptTakeover(raceId: string, role: RaceSteerableRole): void;
   hasQueuedAfterTurn(raceId: string, role: RaceSteerableRole, sessionId: string, steerId?: string): boolean;
@@ -125,7 +132,7 @@ export function normalizeRaceRoleConfig(role: RaceRole, cfg: RaceRoleConfig): Ra
 export function normalizeRaceCreateRoles(roles: RaceRoleConfigs): RaceRoleConfigs {
   const out = { ...roles };
   const index = out as unknown as Record<string, RaceRoleConfig | undefined>;
-  for (const role of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
+  for (const role of RACE_RUNTIME_ROLES) {
     const cfg = index[role];
     if (!cfg) continue;
     index[role] = normalizeRaceRoleConfig(role, cfg);
@@ -177,7 +184,7 @@ export function applyRaceUpdateRole(
   if (role === 'preJudge') return applyRaceUpdatePreJudge(ctx, g, cfg);
   if (role === 'judge') return applyRaceUpdateJudge(ctx, g, cfg);
   if (role === 'builder') return applyRaceUpdateBuilder(ctx, g, cfg, opts);
-  if (role === 'auditor') return applyRaceUpdateAuditor(ctx, g, cfg, opts);
+  if (isAuditorRole(role)) return applyRaceUpdateAuditor(ctx, g, role, cfg, opts);
   if (!(RACER_ROLES as readonly string[]).includes(role)) return;
   const racer = role as RacerRole;
   const prev = g.roles[racer];
@@ -317,9 +324,14 @@ function applyRaceUpdateBuilder(
   const preparing = Boolean(g.preparingRoles?.includes('builder'));
   const sessionBusy = ctx.isRoleSessionBusy(builderId);
   const running = sessionBusy || preparing;
-  const auditorBusy = ctx.isRoleSessionBusy(g.sessions.auditor) || Boolean(g.preparingRoles?.includes('auditor'));
+  const auditorBusy = activeAuditorRoles(g).some(
+    (r) => ctx.isRoleSessionBusy(g.sessions[r]) || Boolean(g.preparingRoles?.includes(r)),
+  );
   if (revertChanges) {
     const priorBuilderIds = collectBuilderSessionIds(g);
+    if (priorBuilderIds.length === 0) {
+      throw new Error('race_revert_no_builder_session');
+    }
     // 仅避让同闭环配对角色（auditor）。
     if (auditorBusy) {
       ctx.commitTransition(g, { type: 'role.updateConfig', role: 'builder', config: cfg });
@@ -437,23 +449,35 @@ function applyRaceUpdateBuilder(
 function applyRaceUpdateAuditor(
   ctx: RaceRoleSupportHost,
   g: RaceGroup,
+  role: AuditorRole,
   cfg: RaceRoleConfig,
   opts?: RaceUpdateRoleOptions,
 ): void {
-  const prev = g.roles.auditor;
-  if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
-  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
-  ctx.commitTransition(g, { type: 'role.updateConfig', role: 'auditor', config: cfg });
+  const prev = g.roles[role];
+  if (!prev) return;
+  const nextBinding = opts?.auditRoleBinding;
+  const bindingChanged = Boolean(nextBinding && !sameAuditRoleBinding(g.auditRoleBindings?.[role], nextBinding));
+  const cfgChanged = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId || prev.effort !== cfg.effort;
+  if (!cfgChanged && !bindingChanged) return;
+  const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId || bindingChanged;
+  const isMultiAuditing = g.stage === 'auditing' && activeAuditorRoles(g).length > 1;
+  ctx.commitTransition(g, {
+    type: 'role.updateConfig',
+    role,
+    config: cfg,
+    ...(bindingChanged ? { auditRoleBinding: nextBinding } : {}),
+    ...(isMultiAuditing ? { clearAuditorSlotState: true, skipGenerationBump: true } : {}),
+  });
   if (g.stage !== 'auditing' && g.stage !== 'repairing') return;
-  const auditorId = g.sessions.auditor;
-  const preparing = Boolean(g.preparingRoles?.includes('auditor'));
+  const auditorId = g.sessions[role];
+  const preparing = Boolean(g.preparingRoles?.includes(role));
   const sessionBusy = ctx.isRoleSessionBusy(auditorId);
   const running = sessionBusy || preparing;
   // 仅在 repairing 阶段允许由同批紧随的 builder 更新接管重跑；若主进程已推进至 auditing，
   // 必须忽略 deferResume 并立刻热切审计员，防止旧审计员继续跑到交付或中断态停死。
   if (opts?.deferResume && g.stage === 'repairing') {
     if (respawn && !sessionBusy && auditorId) {
-      ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
+      ctx.roleRunner.abortRoleTurn(g.id, role, 'retire-session', { cancelHost: false });
       ctx.touch(g);
     }
     return;
@@ -462,16 +486,20 @@ function applyRaceUpdateAuditor(
   // 仅避让同闭环配对角色（builder，含其预检建会话窗口）。
   if (ctx.isRoleSessionBusy(g.sessions.builder) || Boolean(g.preparingRoles?.includes('builder'))) {
     if (respawn && !sessionBusy && auditorId) {
-      ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
+      ctx.roleRunner.abortRoleTurn(g.id, role, 'retire-session', { cancelHost: false });
       ctx.touch(g);
     }
     return;
   }
   if (respawn && auditorId) {
-    ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
+    ctx.roleRunner.abortRoleTurn(g.id, role, 'retire-session');
   }
   if (preparing) {
-    ctx.setRolePreparing(g, 'auditor', false);
+    ctx.setRolePreparing(g, role, false);
+  }
+  if (isMultiAuditing) {
+    ctx.retryAuditor(g.id, role);
+    return;
   }
   ctx.resume(g.id, { forceTakeover: true });
 }
@@ -597,7 +625,7 @@ export async function applyRaceSendSteering(
     g.stage === 'building' || g.stage === 'repairing'
       ? 'builder'
       : g.stage === 'auditing'
-        ? 'auditor'
+        ? activeAuditorRoles(g).find((r) => g.sessions[r] === sessionId)
         : undefined;
   if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
     throw new Error('race_not_steerable');
@@ -819,11 +847,11 @@ export function activeStageRolesOf(g: RaceGroup): RaceRole[] {
         : g.stage === 'building'
           ? ['builder']
           : g.stage === 'auditing'
-            ? ['auditor']
+            ? activeAuditorRoles(g)
             : g.stage === 'repairing'
-              ? ['builder', 'auditor']
+              ? ['builder', ...activeAuditorRoles(g)]
               : [];
-  return candidates.filter((role) => raceRoleActive(g, role, g.stage));
+  return candidates.filter((role) => isRoleParticipatingInMode(role, g.mode) && raceRoleActive(g, role, g.stage));
 }
 
 /** 判断角色会话是否在引擎/宿主前台真正在飞或正在改动工作区（与 UI `canStop`/工作区写锁同口径）。 */
@@ -866,7 +894,7 @@ export function partitionResumeBusyRoles(
 export function applyRaceStopRole(ctx: RaceRoleSupportHost, raceId: string, role: RaceRole): boolean {
   const g = ctx.groups.get(raceId);
   if (!g || !raceCommandAllowed(g, { type: 'stopRole', role }).ok) return false;
-  if (role === 'builder' || role === 'auditor') {
+  if (role === 'builder' || isAuditorRole(role)) {
     ctx.clearInterruptTakeover(raceId, role);
   }
   const res = ctx.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
@@ -945,7 +973,7 @@ export function applyRaceOverrideAudit(ctx: RaceRoleSupportHost, raceId: string)
     throw new Error(RACE_OVERRIDE_BLOCKED_BY_REPAIR);
   }
   const outcome = raceOutcome(g);
-  for (const role of ['builder', 'auditor'] as const) {
+  for (const role of ['builder', ...AUDITOR_ROLES] as const) {
     ctx.roleRunner.abortRoleTurn(raceId, role, 'supersede', { cancelIfIdle: false });
   }
   ctx.settleStageTimer(g);

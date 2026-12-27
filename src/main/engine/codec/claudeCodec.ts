@@ -418,6 +418,12 @@ export function encodeClaudeTranscript(
         emit('user', { isMeta: true, message: userTextMsg(formatErrorNote(m.message)) });
         break;
       }
+      case 'race_result': {
+        if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) break;
+        if (!m.text.trim()) break;
+        emit('user', { isMeta: true, message: userTextMsg(m.text) });
+        break;
+      }
       case 'thinking': {
         stats.skipped.thinking++; // v1 不写思考链（见文件头）
         break;

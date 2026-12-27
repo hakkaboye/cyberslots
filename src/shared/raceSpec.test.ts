@@ -25,12 +25,14 @@ const ALL_COMMANDS: readonly RaceCommandType[] = [
   ...RACE_PARAMLESS_COMMANDS,
   'eliminateRacer',
   'retryRacer',
+  'retryAuditor',
+  'eliminateAuditor',
   'updateRole',
   'stopRole',
 ];
 
 describe('raceSpec · RACE_COMMAND_SPECS', () => {
-  it('覆盖全部 15 个 RaceCommandType 并精确对齐 IPC 通道与端到端映射', () => {
+  it('覆盖全部 20 个 RaceCommandType 并精确对齐 IPC 通道与端到端映射', () => {
     expect(Object.keys(RACE_COMMAND_SPECS).sort()).toEqual([...ALL_COMMANDS].sort());
 
     for (const cmd of ALL_COMMANDS) {

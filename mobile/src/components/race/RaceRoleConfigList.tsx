@@ -16,7 +16,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { CircleHelp, Lock } from 'lucide-react';
+import { ChevronDown, CircleHelp, Lock } from 'lucide-react';
 
 import { useLocale, useT, type MobileMsgKey } from '../../i18n';
 import type {
@@ -46,10 +46,22 @@ export const RACE_ROLE_LABEL_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   judge: 'raceRoleJudge',
   builder: 'raceRoleBuilder',
   auditor: 'raceRoleAuditor',
+  auditor2: 'raceRoleAuditor2',
+  auditor3: 'raceRoleAuditor3',
   preJudge: 'raceRolePreJudge',
 };
 
-type RoleField = 'engine' | 'model' | 'effort';
+type RoleField = 'engine' | 'model' | 'effort' | 'preset';
+
+export interface RaceAuditRolePickerConfig {
+  /** 当前选中预设展示名。 */
+  label: string;
+  /** 当前选中预设 id。 */
+  value: string;
+  /** 可选预设列表。 */
+  options: readonly { value: string; label: string; description?: string; disabled?: boolean }[];
+  onChange: (presetId: string) => void;
+}
 
 export interface RaceRoleItemMeta {
   /** 总控档环节归属徽标文案（当前环节 / 待执行 / 已过）。 */
@@ -77,6 +89,10 @@ export interface RaceRoleConfigListProps {
   hideRoleName?: boolean;
   /** 逐角色附加元数据（环节归属徽标 / 修改标记）。 */
   roleMeta?: Partial<Record<RemoteRaceRole, RaceRoleItemMeta>>;
+  /** 可选角色显示名覆盖（如多审计显示 `审计 1` / `审计 2`）。 */
+  roleLabelOverrides?: Partial<Record<RemoteRaceRole, string>>;
+  /** 审计角色预设选择器（存在时在卡片内渲染两层无框头：`审计 1` + phase 左，`预设 ▾` ≥30px 热区右）。 */
+  auditRolePicker?: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>;
   /** 行根节点 data-* 属性名，默认 'data-race-role'。 */
   rowDataAttr?: 'data-race-role' | 'data-tune-role';
   /** 父容器打开态；父抽屉关闭时自动复位内部展开状态。 */
@@ -104,6 +120,8 @@ export function RaceRoleConfigList({
   builderPresetEditable = true,
   hideRoleName = false,
   roleMeta,
+  roleLabelOverrides,
+  auditRolePicker,
   rowDataAttr = 'data-race-role',
   active = true,
   onPickerOpenChange,
@@ -148,7 +166,10 @@ export function RaceRoleConfigList({
   const activeRole = activePicker?.role;
   const activeState = activeRole ? stateOf(activeRole) : null;
   const activeValue = activeRole ? valueOf(activeRole) : null;
-  const activeRoleLabel = activeRole ? t(RACE_ROLE_LABEL_KEYS[activeRole]) : '';
+  const activeRoleLabel = activeRole
+    ? (roleLabelOverrides?.[activeRole] ?? t(RACE_ROLE_LABEL_KEYS[activeRole]))
+    : '';
+  const activePresetPicker = activeRole ? auditRolePicker?.[activeRole] : undefined;
 
   const openFieldPicker = (role: RemoteRaceRole, field: RoleField): void => {
     haptics.impact('light');
@@ -205,8 +226,9 @@ export function RaceRoleConfigList({
         {roles.map((role) => {
           const val = valueOf(role);
           const state = stateOf(role);
-          const roleName = t(RACE_ROLE_LABEL_KEYS[role]);
+          const roleName = roleLabelOverrides?.[role] ?? t(RACE_ROLE_LABEL_KEYS[role]);
           const meta = roleMeta?.[role];
+          const presetPicker = auditRolePicker?.[role];
           const modelDisplay = state.modelShortText || t('raceFireModelEmpty');
           const modelMuted = !state.modelShortText;
           const effortDisplay = state.effortText || '—';
@@ -214,9 +236,40 @@ export function RaceRoleConfigList({
 
           return (
             <div key={role} {...rowProps}>
-              <div className={`flex items-center gap-1.5 ${rowPadCls}`}>
+              {/* 审计槽位两层无框头（不受 hideRoleName 影响）：左「审计 N + 阶段」，右「预设名 ▾」≥30px 热区 */}
+              {presetPicker && (
+                <div className="flex items-center justify-between gap-2 px-3.5 pt-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[12px] font-semibold text-ink">{roleName}</span>
+                    {meta?.dirty && (
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: 'var(--accent)' }}
+                      />
+                    )}
+                    {meta?.phaseLabel && (
+                      <span
+                        data-tune-phase={meta.phaseAttr}
+                        className="truncate text-[10px] text-ink-faint"
+                      >
+                        {meta.phaseLabel}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    data-audit-role-trigger={role}
+                    onClick={() => openFieldPicker(role, 'preset')}
+                    className="inline-flex min-h-[30px] max-w-[60%] shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-accent transition active:scale-[0.98] active:bg-bg-hover"
+                  >
+                    <span className="truncate">{presetPicker.label}</span>
+                    <ChevronDown size={13} className="shrink-0 opacity-75" />
+                  </button>
+                </div>
+              )}
+              <div className={`flex items-center gap-1.5 ${presetPicker ? 'px-3.5 pb-2.5 pt-0.5' : rowPadCls}`}>
                 <EngineIcon engine={val.engine} size={14} className="shrink-0" />
-                {!hideRoleName && (
+                {!hideRoleName && !presetPicker && (
                   <div className="flex w-14 shrink-0 flex-col justify-center">
                     <div className="flex items-center gap-1">
                       <span className="truncate text-[12px] font-semibold leading-snug text-ink">
@@ -396,6 +449,23 @@ export function RaceRoleConfigList({
         searchable={false}
         emptyText={t('raceFireEffortUnsupported')}
         onChange={handleEffortPick}
+      />
+
+      <SelectSheet
+        open={picker?.field === 'preset'}
+        onClose={() => setPicker(null)}
+        title={t('raceAuditRolePickerTitle')}
+        value={activePresetPicker?.value ?? ''}
+        options={(activePresetPicker?.options ?? []).map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+          ...(opt.description ? { description: opt.description } : {}),
+          ...(opt.disabled ? { disabled: opt.disabled } : {}),
+        }))}
+        searchable={false}
+        onChange={(presetId) => {
+          activePresetPicker?.onChange(presetId);
+        }}
       />
     </>
   );

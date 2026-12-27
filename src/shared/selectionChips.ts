@@ -634,6 +634,7 @@ export function toRemoteSelectionRefs(
 /** 赛马产物引用标记值域 ↔ RPC RemoteRaceArtifactKind 映射（preJudgeDetail ⇄ preJudge）。 */
 const SELECTION_ARTIFACT_KINDS: ReadonlySet<RaceArtifactSelection['artifactKind']> = new Set([
   'finalPlan',
+  'sourcePlan',
   'planA',
   'planB',
   'planC',

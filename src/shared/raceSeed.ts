@@ -18,6 +18,14 @@
  */
 
 import type { RaceRole } from './race';
+import type {
+  RaceResultAuditStatus,
+  RaceResultDeliveryKind,
+  RaceResultHandoffDisplayState,
+  RaceResultHandoffState,
+  RaceResultPayload,
+} from './domain/session';
+import { isRaceResultOverridden } from './raceResultReport';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 
 export type SeedLang = 'zh' | 'en';
@@ -40,7 +48,7 @@ export type SeedLang = 'zh' | 'en';
 export const SEED_RECEIVER_ROLES = ['racerA', 'racerB', 'racerC', 'judge', 'preJudge'] as const;
 
 /** 明确不接收摘录的角色（UI tip 用，后端接线见 RaceOrchestrator）。 */
-export const SEED_EXCLUDED_ROLES = ['builder', 'auditor'] as const;
+export const SEED_EXCLUDED_ROLES = ['builder', 'auditor', 'auditor2', 'auditor3'] as const;
 
 /** 本场实际收件人：选手 C 与 AI 初审按当场开关出现。 */
 export function seedReceiverRoles(opts?: { racerC?: boolean; preJudge?: boolean }): RaceRole[] {
@@ -80,6 +88,10 @@ export interface RaceSeedItem {
   raceResultAuditPassed?: boolean;
   /** 历史赛马卡是否人工放行（与 auditPassed:false 组合标注）。 */
   raceResultOverridden?: boolean;
+  /** 历史赛马卡审计轴状态（`not_run` 绝不误标人工放行）。 */
+  raceResultAuditStatus?: RaceResultAuditStatus;
+  /** 历史赛马卡模式轴交付物类别（`plan` 唯一判定 `plan_only`）。 */
+  raceResultDeliveryKind?: RaceResultDeliveryKind;
   /** 用户是否编辑过本条目（conversation 模式对赛马卡改用编辑后的文本）。 */
   textEdited?: boolean;
 }
@@ -98,15 +110,13 @@ export interface SeedSourceMessage {
   streaming?: boolean;
   /** 引擎声明的计划正文卡：即使内容像围栏/记账也保留（既有例外语义）。 */
   planDoc?: boolean;
-  /** user 消息携带的赛马交付卡。 */
-  raceResult?: {
-    raceId: string;
-    prompt: string;
-    finalPlan: string;
-    version: number;
-    delivered: boolean;
+  /** 主进程内部赛马接力同步态（仅桌面完整消息库存在；手机端经 `raceResult.handoffDisplayState` 投影）。 */
+  handoff?: RaceResultHandoffState;
+  /** user 或 race_result 消息携带的赛马交付卡（与 `RaceResultPayload` 与 `RemoteRaceResult` 同构）。 */
+  raceResult?: Omit<RaceResultPayload, 'auditPassed' | 'repairRound'> & {
     auditPassed?: boolean;
-    overridden?: boolean;
+    repairRound?: number;
+    handoffDisplayState?: RaceResultHandoffDisplayState;
   };
   /** 纯图片/附件提问也需要生成可勾选轮次（正文可为空）。
    *  桌面给 attachments；手机 RemoteMessage 投影给 imageCount/documentCount。 */
@@ -171,27 +181,76 @@ const SEED_RACE_PREFIX_MANUAL: Record<SeedLang, string> = {
   en: 'Previous race (audit failed · manually approved): ',
 };
 
-/** 历史赛马最终方案块标题（未交付 / 审计未通过人工放行都如实标注）。 */
+/**
+ * 契约 36 统一选择谓词（`raceSeed.buildSeedItems`、`RaceManager.create`、`raceContext.buildRaceContextSnapshot` 三处唯一真源）：
+ * - 普通 `user`（含历史 `kind: 'user' + raceResult`）一律可选；
+ * - 一等公民 `kind: 'race_result'` 仅排除 Exit ① 已内联进实施提问的重复卡（`consumedInline === true` / `handoffDisplayState === 'inline-consumed'`），
+ *   四模式完赛后均立即可在 `RaceSetup` 勾选。
+ */
+export function isRaceSeedSelectableMessage(
+  m: Pick<SeedSourceMessage, 'kind' | 'handoff' | 'raceResult'> | null | undefined,
+): boolean {
+  if (!m) return false;
+  if (m.kind === 'user') return true;
+  if (m.kind !== 'race_result') return false;
+  if (m.handoff) {
+    return m.handoff.consumedInline !== true;
+  }
+  if (m.raceResult?.handoffDisplayState !== undefined) {
+    return m.raceResult.handoffDisplayState !== 'inline-consumed';
+  }
+  return true;
+}
+
+/** 历史赛马最终方案/审修块标题（未交付 / 人工放行 / 仅出方案 / 无方案审修均如实标注）。 */
 function racePlanHeader(
   lang: SeedLang,
-  version: number,
-  delivered: boolean,
-  auditPassed?: boolean,
-  overridden?: boolean,
+  race: {
+    version: number;
+    delivered: boolean;
+    auditPassed?: boolean;
+    overridden?: boolean;
+    auditStatus?: RaceResultAuditStatus;
+    deliveryKind?: RaceResultDeliveryKind;
+    hasFinalPlan?: boolean;
+  },
 ): string {
-  if (!delivered) {
+  const isAuditOnly = race.deliveryKind === 'audit' && !race.hasFinalPlan;
+  const overridden = isRaceResultOverridden({
+    delivered: race.delivered,
+    overridden: race.overridden,
+    auditPassed: race.auditPassed,
+    auditStatus: race.auditStatus,
+    deliveryKind: race.deliveryKind,
+  });
+  if (isAuditOnly) {
+    if (!race.delivered) {
+      return lang === 'en'
+        ? '[Previous race audit & repair summary (not delivered)]'
+        : '【上一场赛马审修结果（未交付）】';
+    }
+    if (overridden) {
+      return lang === 'en'
+        ? '[Previous race audit & repair summary (audit failed · manually approved)]'
+        : '【上一场赛马审修结果（审计未通过 · 人工放行）】';
+    }
     return lang === 'en'
-      ? `[Previous race final plan v${version} (not delivered)]`
-      : `【上一场赛马最终方案 v${version}（未交付）】`;
+      ? '[Previous race audit & repair summary]'
+      : '【上一场赛马审修结果】';
   }
-  if (overridden || auditPassed === false) {
+  if (!race.delivered) {
     return lang === 'en'
-      ? `[Previous race final plan v${version} (audit failed · manually approved)]`
-      : `【上一场赛马最终方案 v${version}（审计未通过 · 人工放行）】`;
+      ? `[Previous race final plan v${race.version} (not delivered)]`
+      : `【上一场赛马最终方案 v${race.version}（未交付）】`;
+  }
+  if (overridden) {
+    return lang === 'en'
+      ? `[Previous race final plan v${race.version} (audit failed · manually approved)]`
+      : `【上一场赛马最终方案 v${race.version}（审计未通过 · 人工放行）】`;
   }
   return lang === 'en'
-    ? `[Previous race final plan v${version}]`
-    : `【上一场赛马最终方案 v${version}】`;
+    ? `[Previous race final plan v${race.version}]`
+    : `【上一场赛马最终方案 v${race.version}】`;
 }
 
 // -------------------------------------------------------------- 分类
@@ -374,7 +433,11 @@ export function buildSeedItems(
       closeRound();
       afterGap = true;
     }
-    if (m.kind === 'user') {
+    if (m.kind === 'race_result' && !isRaceSeedSelectableMessage(m)) {
+      // Exit ① 已内联进实施提问的重复结果卡直接跳过，绝不调用 closeRound() 切碎当前轮次。
+      continue;
+    }
+    if (m.kind === 'user' || m.kind === 'race_result') {
       closeRound();
       afterGap = false;
       // 历史赛马交付卡：text 保持宿主原消息（user-only 逐字节兼容）；
@@ -388,14 +451,25 @@ export function buildSeedItems(
       const race = m.raceResult;
       if (race) {
         const plan = (race.finalPlan ?? '').trim();
+        const body = plan || (race.auditSummary ?? '').trim();
         item.isRaceResult = true;
         item.raceResultPrompt = (race.prompt ?? '').trim();
         const delivered = race.delivered !== false;
         item.raceResultDelivered = delivered;
         item.raceResultAuditPassed = race.auditPassed;
         item.raceResultOverridden = race.overridden;
-        const header = racePlanHeader(lang, race.version, delivered, race.auditPassed, race.overridden);
-        round = { item, base: plan ? `${header}\n${plan}` : header, bodies: [], files: [], turnId: m.turnId };
+        item.raceResultAuditStatus = race.auditStatus;
+        item.raceResultDeliveryKind = race.deliveryKind;
+        const header = racePlanHeader(lang, {
+          version: race.version,
+          delivered,
+          auditPassed: race.auditPassed,
+          overridden: race.overridden,
+          auditStatus: race.auditStatus,
+          deliveryKind: race.deliveryKind,
+          hasFinalPlan: Boolean(plan),
+        });
+        round = { item, base: body ? `${header}\n${body}` : header, bodies: [], files: [], turnId: m.turnId };
       } else {
         round = { item, bodies: [], files: [], turnId: m.turnId };
       }
@@ -472,6 +546,8 @@ export function mergeSeedItems(prev: readonly RaceSeedItem[], fresh: readonly Ra
       p.raceResultDelivered === merged.raceResultDelivered &&
       p.raceResultAuditPassed === merged.raceResultAuditPassed &&
       p.raceResultOverridden === merged.raceResultOverridden &&
+      p.raceResultAuditStatus === merged.raceResultAuditStatus &&
+      p.raceResultDeliveryKind === merged.raceResultDeliveryKind &&
       p.textEdited === merged.textEdited;
     if (!same) changed = true;
     return merged;
@@ -650,9 +726,17 @@ function renderAssistantBlock(
 /** conversation 顶层要求行：历史赛马卡用任务要求（未交付如实标注），其余用用户原文。 */
 function conversationRequestText(it: RaceSeedItem, lang: SeedLang): string {
   if (it.isRaceResult && it.raceResultPrompt && !it.textEdited) {
-    const prefix = it.raceResultDelivered === false
+    const delivered = it.raceResultDelivered !== false;
+    const overridden = isRaceResultOverridden({
+      delivered,
+      overridden: it.raceResultOverridden,
+      auditPassed: it.raceResultAuditPassed,
+      auditStatus: it.raceResultAuditStatus,
+      deliveryKind: it.raceResultDeliveryKind,
+    });
+    const prefix = !delivered
       ? SEED_RACE_PREFIX_UNDELIVERED[lang]
-      : (it.raceResultOverridden || it.raceResultAuditPassed === false)
+      : overridden
         ? SEED_RACE_PREFIX_MANUAL[lang]
         : SEED_RACE_PREFIX[lang];
     return `${prefix}${it.raceResultPrompt}`;

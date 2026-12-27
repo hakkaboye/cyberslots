@@ -6,14 +6,19 @@
  */
 
 import {
+  AUDITOR_ROLES,
   RACE_ROLES,
+  RACE_RUNTIME_ROLES,
   RACER_ROLES,
+  isAuditorRole,
   isTerminalStage,
   isWorkStage,
   raceOutcome,
   raceResumeDirectly,
   raceTerminalNeedsAttention,
-  strategyTargetRacer,
+  resolveRaceCircuitProgress,
+  resolveRaceWorkflowMode,
+  strategyTargetRacerOnly,
   tuneableRolesForStage,
   type RaceGroup,
   type RaceRole,
@@ -22,7 +27,7 @@ import {
 import { raceAvailableCommands, raceCommandAllowed } from './raceMachine';
 import { isRaceRoleLiveBusy, raceMemberStatus } from './raceMemberStatus';
 import { raceNoticeSignature } from './raceNotice';
-import { raceCircuitRank, racePitRolesForStage, raceStageRank, resolveTerminalRoleState } from './raceRoleState';
+import { racePitRolesForStage, raceStageRank, resolveTerminalRoleState } from './raceRoleState';
 import { deriveRacePill } from './raceView';
 import type { RaceRoleViewModel, RaceViewModel, RaceViewRoleConfig } from './raceViewModel';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from './remote';
@@ -105,7 +110,9 @@ export function classifyRaceSnapshotPull(
 export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewModel<string> {
   if (r.viewModel) return r.viewModel as RaceViewModel<string>;
 
-  const rawDesignatedTarget = strategyTargetRacer(r.designateStrategy);
+  const mode = resolveRaceWorkflowMode(r.mode);
+  const progress = resolveRaceCircuitProgress(mode, r.stage, r.repairRound);
+  const rawDesignatedTarget = strategyTargetRacerOnly(r.designateStrategy);
   const designateClearedByElimination = Boolean(
     rawDesignatedTarget && r.eliminated?.includes(rawDesignatedTarget),
   );
@@ -117,7 +124,11 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
 
   const pseudoGroup: RaceGroup = {
     id: r.id,
+    mode,
     prompt: r.prompt,
+    ...(r.hasSourcePlan ? { planSubject: '1' } : {}),
+    ...(r.continuation ? { continuation: r.continuation } : {}),
+    ...(r.auditWorkspaceMoved ? { auditWorkspaceMoved: true } : {}),
     cwd: '',
     roles: rawRoles as unknown as RaceGroup['roles'],
     stage: r.stage,
@@ -148,6 +159,9 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     delivered: r.delivered,
     outcome: r.outcome,
     eliminated: r.eliminated as RacerRole[] | undefined,
+    ...(r.auditRoleBindings ? { auditRoleBindings: r.auditRoleBindings } : {}),
+    ...(r.eliminatedAuditors ? { eliminatedAuditors: r.eliminatedAuditors } : {}),
+    ...(r.auditSlotFaults ? { auditSlotFaults: r.auditSlotFaults } : {}),
     interrupted: r.interrupted,
     ...(r.revertingBuilder ? { revertingBuilder: true } : {}),
     error: r.error,
@@ -171,9 +185,11 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
   const outcomeKind = r.outcome ?? raceOutcome(pseudoGroup);
   const needsAttention = outcomeKind === 'undelivered' || (!r.outcome && raceTerminalNeedsAttention(pseudoGroup));
   const canResumeDirectly = raceResumeDirectly(pseudoGroup);
-  const tuneableRoles = (isTerminalStage(r.stage) ? [] : tuneableRolesForStage(r.stage, pseudoGroup.eliminated)).filter(
-    (role) => raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok,
-  );
+  const tuneableRoles = (
+    isTerminalStage(r.stage)
+      ? []
+      : tuneableRolesForStage(r.stage, pseudoGroup.eliminated, pseudoGroup.roles, pseudoGroup.eliminatedAuditors, mode)
+  ).filter((role) => raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok);
   const availableCommands = raceAvailableCommands(pseudoGroup);
   const canRevokeAdopt =
     r.stage === 'judging' && Boolean(r.adoptStrategy) && !r.hasFinalPlan && availableCommands.includes('revokeAdopt');
@@ -182,7 +198,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
 
   const roles: Partial<Record<RaceRole, RaceViewRoleConfig<string>>> = {};
   const roleViews: Partial<Record<RaceRole, RaceRoleViewModel>> = {};
-  const allRoles: RaceRole[] = [...RACE_ROLES];
+  const allRoles: RaceRole[] = [...RACE_RUNTIME_ROLES.filter((role) => role !== 'preJudge')];
   if (rawRoles.preJudge || rawSessions.preJudge || rawRoleViews.preJudge || r.preJudgeReviewing) {
     allRoles.push('preJudge');
   }
@@ -199,12 +215,15 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     const rv = rawRoleViews[role];
     if (!rv && !cfg) continue;
     const isRacer = (RACER_ROLES as readonly string[]).includes(role);
-    const eliminated = isRacer && Boolean(r.eliminated?.includes(role));
+    const isAud = isAuditorRole(role);
+    const eliminated =
+      (isRacer && Boolean(r.eliminated?.includes(role))) ||
+      (isAud && Boolean(r.eliminatedAuditors?.includes(role)));
     const isDesignatedTarget =
       isRacer &&
       !eliminated &&
       pseudoGroup.preJudgeMode === 'designate' &&
-      strategyTargetRacer(pseudoGroup.designateStrategy) === role;
+      strategyTargetRacerOnly(pseudoGroup.designateStrategy) === role;
     const hasSession = Boolean(rawSessions[role]);
     const backgroundPending = Boolean(rv?.backgroundPending);
     const preparing = Boolean(rv?.preparing && !r.interrupted && !isTerminalStage(r.stage));
@@ -266,12 +285,23 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
         !isTerminalStage(r.stage) &&
         !eliminated &&
         !r.interrupted &&
-        tuneableRolesForStage(r.stage, pseudoGroup.eliminated).includes(role) &&
+        tuneableRolesForStage(r.stage, pseudoGroup.eliminated, pseudoGroup.roles, pseudoGroup.eliminatedAuditors, mode).includes(role) &&
         raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok,
       canEliminate:
         isRacer &&
         !eliminated &&
         raceCommandAllowed(pseudoGroup, { type: 'eliminateRacer', role: role as RacerRole }).ok,
+      ...(isAud
+        ? {
+            canRetryAuditor:
+              !eliminated &&
+              !liveBusy &&
+              raceCommandAllowed(pseudoGroup, { type: 'retryAuditor', role }).ok,
+            canEliminateAuditor:
+              !eliminated &&
+              raceCommandAllowed(pseudoGroup, { type: 'eliminateAuditor', role }).ok,
+          }
+        : {}),
     };
   }
 
@@ -297,11 +327,16 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       revision: r.revision ?? 0,
     },
     id: r.id,
+    mode,
     prompt: r.prompt,
+    ...(r.hasSourcePlan ? { hasSourcePlan: true, ...(r.sourcePlanChars !== undefined ? { sourcePlanChars: r.sourcePlanChars } : {}) } : {}),
+    ...(r.continuation ? { continuation: r.continuation } : {}),
+    ...(r.auditWorkspaceMoved ? { auditWorkspaceMoved: true } : {}),
     ...(r.cwdGroupId ? { cwdGroupId: r.cwdGroupId } : {}),
     parentSessionId: r.parentSessionId,
     stage: r.stage,
-    circuitRank: raceCircuitRank(r.stage),
+    circuitRank: r.circuitRank ?? progress.reachedIdx,
+    circuitActiveRank: r.circuitActiveRank ?? progress.activeIdx,
     fillRank: raceStageRank(r.stage),
     stageClock: {
       running: Boolean(workStage && r.stageAt != null && !r.interrupted && !r.error),
@@ -351,6 +386,9 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     hasFinalPlan: r.hasFinalPlan,
     ...(r.audit ? { audit: r.audit } : {}),
     ...(r.auditOverridden ? { auditOverridden: true } : {}),
+    ...(r.auditRoleBindings ? { auditRoleBindings: r.auditRoleBindings } : {}),
+    ...(r.eliminatedAuditors?.length ? { eliminatedAuditors: [...r.eliminatedAuditors] } : {}),
+    ...(r.auditSlotFaults && Object.keys(r.auditSlotFaults).length > 0 ? { auditSlotFaults: r.auditSlotFaults } : {}),
     repairRound: r.repairRound,
     maxRepairRounds: r.maxRepairRounds,
     roles,
@@ -411,7 +449,7 @@ export function viewModelToRemoteRaceGroup(vm: RaceViewModel): RemoteRaceGroup {
   const roles: RemoteRaceGroup['roles'] = {};
   const roleViews: RemoteRaceGroup['roleViews'] = {};
 
-  for (const role of RACE_ROLES) {
+  for (const role of [...RACE_ROLES, ...AUDITOR_ROLES.filter((r) => r !== 'auditor')]) {
     const cfg = vm.roles[role];
     if (cfg) {
       roles[role] = {
@@ -444,6 +482,12 @@ export function viewModelToRemoteRaceGroup(vm: RaceViewModel): RemoteRaceGroup {
 
   return {
     id: vm.id,
+    ...(vm.mode ? { mode: vm.mode } : {}),
+    ...(vm.hasSourcePlan ? { hasSourcePlan: true, ...(vm.sourcePlanChars !== undefined ? { sourcePlanChars: vm.sourcePlanChars } : {}) } : {}),
+    ...(vm.continuation ? { continuation: vm.continuation } : {}),
+    ...(vm.auditWorkspaceMoved ? { auditWorkspaceMoved: true } : {}),
+    circuitRank: vm.circuitRank,
+    ...(vm.circuitActiveRank !== undefined ? { circuitActiveRank: vm.circuitActiveRank } : {}),
     prompt: vm.prompt,
     ...(vm.cwdGroupId ? { cwdGroupId: vm.cwdGroupId } : {}),
     stage: vm.stage,

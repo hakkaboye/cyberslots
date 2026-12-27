@@ -22,6 +22,7 @@ import type { OpenLocalFile } from './MobileMdLink';
 import { haptics } from '../services/haptics';
 import type { MobileMsgKey } from '../i18n/types';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
+import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, stageAccumulatedMs as stageElapsedMs, type RaceRole, type RaceStage } from '@shared/race';
 import type { RaceRoleDisplayStatus } from '@shared/raceRoleState';
@@ -32,6 +33,7 @@ import {
   findSessionRaceRole,
   isRaceViewModelDismissed,
   pitRolesForStageView,
+  raceHasDoneDeliverable,
   resolveRaceSurfaceActions,
   type RaceViewModel,
 } from '@shared/raceViewModel';
@@ -53,12 +55,19 @@ export function getMobileRaceArtifactEntries(
   t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
 ): MobileRaceArtifactEntry[] {
   const entries: MobileRaceArtifactEntry[] = [];
-  if (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0) {
+  if (race.hasFinalPlan) {
     entries.push({
       kind: 'finalPlan',
       title: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
       roleLabel: t('raceRoleJudge'),
       icon: '📋',
+    });
+  }
+  if (race.hasSourcePlan) {
+    entries.push({
+      kind: 'sourcePlan',
+      title: t('raceArtifactSourcePlan'),
+      icon: '📄',
     });
   }
   if (race.artifacts?.planA) {
@@ -155,6 +164,7 @@ export function artifactRoleOf(kind: RemoteRaceArtifactKind): RaceRole | undefin
       return 'auditor';
     case 'preJudgeDetail':
       return 'preJudge';
+    case 'sourcePlan':
     case 'contextSeed':
       return undefined;
   }
@@ -300,6 +310,7 @@ const MOBILE_DISPLAY_STATUS_KEYS: Record<RaceRoleDisplayStatus, MobileMsgKey> = 
   reauditing: 'raceRoleReauditing',
   pending_review: 'raceRolePendingReview',
   pending_reaudit: 'raceRolePendingReaudit',
+  audit_settled: 'raceRoleAuditSettled',
   waiting: 'racePillWaiting',
   stopped: 'racePillStopped',
   finished: 'racePillFinished',
@@ -318,6 +329,7 @@ const MOBILE_TERMINAL_STATUS_KEYS: Record<RaceTerminalRoleState, MobileMsgKey> =
   finished: 'racePillFinished',
   stopped: 'raceRoleTerminalStopped',
   skipped: 'raceRoleTerminalSkipped',
+  removed: 'raceRoleTerminalSkipped',
 };
 
 /** 终态阶段（done）三态展示文案（已冲线 / 已中止 / 未执行），消费 RaceRoleViewModel.terminalRoleState。 */
@@ -355,6 +367,8 @@ export const MOBILE_ROLE_KEYS: Record<RaceRole, MobileMsgKey> = {
   judge: 'raceRoleJudge',
   builder: 'raceRoleBuilder',
   auditor: 'raceRoleAuditor',
+  auditor2: 'raceRoleAuditor2',
+  auditor3: 'raceRoleAuditor3',
   preJudge: 'raceRolePreJudge',
 };
 
@@ -368,6 +382,8 @@ export const MOBILE_ROLE_SHORT_KEYS: Record<RaceRole, MobileMsgKey> = {
   judge: 'raceRoleShortJudge',
   builder: 'raceRoleShortBuilder',
   auditor: 'raceRoleShortAuditor',
+  auditor2: 'raceRoleShortAuditor2',
+  auditor3: 'raceRoleShortAuditor3',
   preJudge: 'raceRoleShortPreJudge',
 };
 
@@ -453,15 +469,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
 
   // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
   const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
-  const isDonePlan = Boolean(race && isTerminalStage(race.stage) && race.hasFinalPlan);
-  /**
-   * 原地展开只对「正常完赛且已交付最终方案」开放（2026-11-15 用户裁决，契约 576）：
-   * 未完赛（进行中 / 待决策 / 打断 / 报错）与「未交付终态」一律走**整行直达赛马页** ——
-   * 这两种态原地展开只能看到各角色一行状态，既解决不了「选策略 / 定稿批注 / 重试当前阶段」，
-   * 还得再点一次才能进赛马页。
-   */
+  const isDoneDeliverable = Boolean(race && isTerminalStage(race.stage) && raceHasDoneDeliverable(race));
   const canExpandInline = Boolean(
-    race && isDonePlan && !race.needsAttention && !race.error,
+    race && isDoneDeliverable && !race.needsAttention && !race.error,
   );
   // 展开态是用户交互偏好（默认收起），按赛马实例（race.id）隔离持久化；
   // 不可原地展开 / 离场只是临时抑制，不写偏好。
@@ -524,7 +534,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
   };
 
   const handleQuoteKind = (kind: RemoteRaceArtifactKind, itemTitle: string): void => {
-    const key = `${race.id}:${kind}`;
+    const key = raceArtifactCacheKey(race.id, kind);
     const cached = useRemoteStore.getState().raceArtifacts[key];
     if (cached) {
       handleQuote(cached, itemTitle, kind);

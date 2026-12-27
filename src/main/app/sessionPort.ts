@@ -7,7 +7,7 @@
  */
 
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
-import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchRequest } from '@shared/ipc';
+import type { CancelSessionResult, OutboxMutationResult, SessionCreateRequest, SessionRaceResultPatchRequest } from '@shared/ipc';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult, RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
@@ -21,6 +21,8 @@ import type {
   PermissionMode,
   PromptDeliveryResult,
   PromptOrigin,
+  RaceResultHandoffState,
+  RaceResultPayload,
   SessionMeta,
   SessionUsageCost,
   ShadowRefusal,
@@ -34,8 +36,21 @@ import type { TurnSettlementKernelProfile } from '../engine/ir';
 import type { CommandSettlement } from '../engine/session/commandCausality';
 import type { SessionDomainEventPort } from '../engine/session/domainEventPort';
 import type { EngineHandoverReceipt } from '../engine/session/sessionTypes';
+import type { OutboxEnqueueInput } from '../outbox/types';
 
 export type { SessionDomainEventPort } from '../engine/session/domainEventPort';
+
+export interface PassiveRaceResultCardRequest {
+  sessionId: string;
+  raceId: string;
+  prompt: string;
+  delivery: Omit<RaceResultPayload, 'raceId' | 'prompt'>;
+  lang?: 'zh' | 'en';
+  /** 仅在持久化真正落盘后调用（用于延迟盖章 `deliveredReceiptKey`）。 */
+  onPersisted?: () => void;
+  /** true = 立即落库（如 Exit ① 派发前或启动对账补建），不走回合边界挂起队列。 */
+  immediate?: boolean;
+}
 
 export interface RemoteRuntimeSnapshotView {
   models?: { current: string; available: string[] };
@@ -51,9 +66,14 @@ export interface SessionQueryPort {
   hasSession(sessionId: string): boolean;
   isArchived(sessionId: string): boolean;
   isSessionBusy(sessionId: string): boolean;
+  isCancelling(sessionId: string): boolean;
+  worktreeOpBlocking(sessionId: string): boolean;
+  /** 宽口径后台任务活跃判定（`@shared/toolPresentation#hasActiveBackgroundWork`，覆盖全部后台任务来源）。 */
+  hasActiveBackgroundWork(sessionId: string): boolean;
   isWorkspaceBusy?(sessionId: string): boolean;
   isDispatching?(sessionId: string): boolean;
   isUserStopped?(sessionId: string): boolean;
+  liveRaceWriteLockKey?(sessionId: string): string | undefined;
   getMessages(sessionId: string): UnifiedMessage[];
   getMessagesAsync?(sessionId: string): Promise<UnifiedMessage[]>;
   transcript(sessionId: string): string;
@@ -105,12 +125,16 @@ export interface SessionCommandPort {
     userMsgExtras?: {
       selections?: ChatSelection[];
       webDebugCard?: WebDebugCard;
-      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      raceResult?: RaceResultPayload;
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
       dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
+      /** 仅内存态的 Exit ① 接管租约放行令牌（绝不落盘）。 */
+      handoffLeaseToken?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -129,8 +153,29 @@ export interface SessionCommandPort {
     commandId?: string,
     webDebugCard?: WebDebugCard,
     sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
+  setPlanMode(sessionId: string, active: boolean): Promise<boolean>;
+  outboxEnqueue(req: OutboxEnqueueInput): OutboxMutationResult;
+  /** Exit ① 宿主接管原子单飞租约：已被其他调用持有时返回 `null`。 */
+  acquireHandoffLease(sessionId: string): string | null;
+  /** 验令牌释放 Exit ① 接管租约，并立即唤醒 Outbox 排队派发。 */
+  releaseHandoffLease(sessionId: string, token: string): void;
+  /** 赛马退出写锁时通知宿主立即尝试唤醒因写锁滞留的 Outbox 队列。 */
+  onRaceWriteLockChanged(sessionId: string): void;
+  /** 清理宿主消息中残留的 `planExitRequestId`（Exit ① 接管取消旧审批后收口）。 */
+  clearHostPlanExitRequestId?(sessionId: string): Promise<void>;
+  /** Tier 1 被动赛马结果卡交付（回合在跑时自动缓冲并在回合边界紧随 turn_end 落盘）。 */
+  deliverPassiveRaceResultCard?(req: PassiveRaceResultCardRequest): Promise<boolean>;
+  /** 原位更新 `kind: 'race_result'` 卡的内部接力同步态（Exit ① 受理后置 consumedInline 等）。 */
+  patchRaceResultCardHandoff?(
+    sessionId: string,
+    raceId: string,
+    updater: (prev: RaceResultHandoffState | undefined) => RaceResultHandoffState | undefined,
+  ): Promise<boolean>;
+  /** 启动期注册宿主写锁键权威查询器。 */
+  setRaceWriteLockResolver?(resolver: (sessionId: string) => string | undefined): void;
   rename(sessionId: string, title: string): void;
   setModel(sessionId: string, modelId: string): Promise<ModelSwitchEffect | undefined>;
   switchProvider?(

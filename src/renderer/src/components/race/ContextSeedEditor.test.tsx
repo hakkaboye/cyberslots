@@ -277,7 +277,7 @@ describe('ContextSeedEditor', () => {
   it('收件人清单取自共享契约表：选手/裁判/初审收到，执行与审计不收', () => {
     const labels = seedRecipientLabels(['racerA', 'racerB', 'racerC', 'judge', 'preJudge'], translate);
     expect(labels.to).toBe('选手 A · 选手 B · 选手 C · 裁判 · 初审');
-    expect(labels.not).toBe('执行者 · 审计');
+    expect(labels.not).toBe('执行者 · 审计 · 审计 2 · 审计 3');
   });
 
   it('双模式分段挂载 seg-track / seg-pill，禁态保持禁点与悬停隔离', () => {

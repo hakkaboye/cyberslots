@@ -16,7 +16,7 @@
  */
 
 import type { RaceEvent, RaceGroup, RaceRole, RaceStageStats, RaceWorkStage } from '@shared/race';
-import { RACE_ROLES, isWorkStage } from '@shared/race';
+import { RACE_RUNTIME_ROLES, isWorkStage } from '@shared/race';
 import type { UsageInfo } from '@shared/types';
 
 function mergeRoleDurations(
@@ -34,8 +34,7 @@ function mergeRoleDurations(
 }
 
 function roleForSession(g: RaceGroup, sessionId: string): RaceRole | undefined {
-  if (g.sessions.preJudge === sessionId) return 'preJudge';
-  for (const role of RACE_ROLES) {
+  for (const role of RACE_RUNTIME_ROLES) {
     if (g.sessions[role] === sessionId) return role;
   }
   return undefined;

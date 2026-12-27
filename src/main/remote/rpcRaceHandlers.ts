@@ -5,13 +5,20 @@ import { type EngineId, type SteerCancelResult, type WorkflowAgentTranscript, no
 import type { RemoteMessage, RemoteMessageBody, RemoteRaceGroup, RemoteRaceDefaults, RemoteRaceCreateResult, RemoteRaceArtifact, RemoteRaceLaneSubscribeResult, RemoteStreamSnapshot } from '@shared/remote';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { RaceManager } from '../race/RaceManager';
+import type { RaceHandoffToHostResult } from '@shared/ipc';
 import {
   RACE_MAX_REPAIR_OPTIONS,
   RACER_ROLES,
-  RACE_ROLES,
+  isRaceWorkflowMode,
+  participatingRoles,
+  raceFlowSpec,
+  resolveRaceWorkflowMode,
   sanitizeRaceMaxRepairRounds,
   validateDesignateStrategy,
+  type AuditorRole,
   type RaceAdoptStrategy,
+  type RaceAuditRoleBinding,
+  type RaceContinuationRef,
   type RaceCreateRequest,
   type RaceGroup,
   type RaceInterventionMode,
@@ -19,8 +26,16 @@ import {
   type RaceRole,
   type RaceRoleConfig,
   type RaceSteeringDelivery,
+  type RaceWorkflowMode,
   type RacerRole,
 } from '@shared/race';
+import {
+  AUDITOR_ROLES,
+  MAX_AUDIT_ROLE_NAME_CHARS,
+  MAX_AUDIT_ROLE_PROMPT_CHARS,
+  RACE_RUNTIME_ROLES,
+  isAuditorRole,
+} from '@shared/raceAuditRoles';
 import { raceRoleConfigOf } from '@shared/raceRoleState';
 import type { ApplicationServices } from '../composition/application';
 import { RemoteError } from './deviceRegistry';
@@ -116,10 +131,51 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     judge: role('judge', defaults.roles.judge),
     builder: role('builder', defaults.roles.builder),
     auditor: role('auditor', defaults.roles.auditor),
+    ...('auditor2' in rawRoles && rawRoles.auditor2 ? { auditor2: role('auditor2', defaults.roles.auditor) } : {}),
+    ...('auditor3' in rawRoles && rawRoles.auditor3 ? { auditor3: role('auditor3', defaults.roles.auditor) } : {}),
   };
+  const auditRoleBindings = parseAuditRoleBindings(params.auditRoleBindings, cfg);
+
+  const rawWorkflowMode = params.mode;
+  if (rawWorkflowMode !== undefined && !isRaceWorkflowMode(rawWorkflowMode)) {
+    throw new RemoteError(-32602, 'invalid_params: mode');
+  }
+  const workflowMode: RaceWorkflowMode = resolveRaceWorkflowMode(rawWorkflowMode);
+  const flowSpec = raceFlowSpec(workflowMode);
+  const sourcePlan =
+    typeof params.sourcePlan === 'string' && params.sourcePlan.trim()
+      ? params.sourcePlan.trim().slice(0, 200_000)
+      : undefined;
+  let continuation: RaceContinuationRef | undefined;
+  if (params.continuation !== undefined) {
+    if (!params.continuation || typeof params.continuation !== 'object' || Array.isArray(params.continuation)) {
+      throw new RemoteError(-32602, 'invalid_params: continuation');
+    }
+    const c = params.continuation as Record<string, unknown>;
+    if (typeof c.fromRaceId !== 'string' || !c.fromRaceId.trim()) {
+      throw new RemoteError(-32602, 'invalid_params: continuation.fromRaceId');
+    }
+    const fromPlanVersion =
+      typeof c.fromPlanVersion === 'number' && Number.isInteger(c.fromPlanVersion) && c.fromPlanVersion >= 0
+        ? c.fromPlanVersion
+        : undefined;
+    continuation = {
+      fromRaceId: c.fromRaceId.trim().slice(0, 128),
+      ...(fromPlanVersion !== undefined ? { fromPlanVersion } : {}),
+    };
+  }
+  const continuationRequestId =
+    typeof params.continuationRequestId === 'string' && params.continuationRequestId.trim()
+      ? params.continuationRequestId.trim().slice(0, 128)
+      : undefined;
+  const forceConcurrentWrite = params.forceConcurrentWrite === true;
 
   const rawMode = params.preJudgeMode === undefined ? defaults.defaultPreJudgeMode : params.preJudgeMode;
-  const preJudgeMode = RACE_PRE_JUDGE_MODES.includes(rawMode as RacePreJudgeMode) ? (rawMode as RacePreJudgeMode) : defaults.defaultPreJudgeMode;
+  const preJudgeMode = flowSpec.participatesInPlanning
+    ? RACE_PRE_JUDGE_MODES.includes(rawMode as RacePreJudgeMode)
+      ? (rawMode as RacePreJudgeMode)
+      : defaults.defaultPreJudgeMode
+    : 'off';
   if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
     cfg.preJudge = role('preJudge', defaults.roles.preJudge ?? defaults.roles.judge);
   }
@@ -130,7 +186,10 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   const candidateStrategy = typeof rawStrategy === 'string' ? rawStrategy : defaults.defaultDesignateStrategy;
   let designateStrategy: RaceAdoptStrategy | undefined;
   if (preJudgeMode === 'designate') {
-    const verdict = validateDesignateStrategy('designate', candidateStrategy, { hasRacerC: includeC });
+    const verdict = validateDesignateStrategy('designate', candidateStrategy, {
+      hasRacerC: includeC,
+      hasSourcePlan: Boolean(sourcePlan),
+    });
     if (!verdict.ok) {
       throw new RemoteError(-32602, 'invalid_params: designateStrategy');
     }
@@ -153,12 +212,15 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
     maxRepairRounds = rawRounds;
   }
 
-  const raceRacerEngines = [cfg.racerA?.engine, cfg.racerB?.engine, cfg.racerC?.engine];
+  const activeRoles = participatingRoles({ mode: workflowMode, roles: cfg });
+  const raceEngines = activeRoles.length
+    ? activeRoles.map((r) => cfg[r]?.engine)
+    : [cfg.racerA?.engine, cfg.racerB?.engine, cfg.racerC?.engine];
   const attachmentPaths = await ingestAttachments(
     host.deps,
     meta.id,
     mergeAttachmentParams(params.images, params.attachments),
-    raceAttachmentLimits(raceRacerEngines),
+    raceAttachmentLimits(raceEngines),
   );
 
   const rawSeed = params.contextSeed;
@@ -171,9 +233,15 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   const group = await wrapAppRpc(() =>
     host.apps.raceControl.create(
       {
+        mode: workflowMode,
+        ...(sourcePlan ? { sourcePlan } : {}),
+        ...(continuation ? { continuation } : {}),
+        ...(continuationRequestId ? { continuationRequestId } : {}),
+        ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
         prompt,
         cwd: meta.cwd,
         roles: cfg,
+        ...(auditRoleBindings ? { auditRoleBindings } : {}),
         parentSessionId: meta.id,
         contextSeed: contextSeed || undefined,
         contextRecipe,
@@ -206,10 +274,55 @@ export function raceGet(host: RpcRaceHost, params: Record<string, unknown>): Rem
   return projectRace(host, group);
 }
 
+function parseAuditRoleBindingEntry(raw: unknown): RaceAuditRoleBinding | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const presetId = typeof obj.presetId === 'string' ? obj.presetId.trim().slice(0, 80) : '';
+  if (!presetId) return undefined;
+  if (obj.focusPrompt !== undefined && typeof obj.focusPrompt !== 'string') return undefined;
+  const focusPrompt = typeof obj.focusPrompt === 'string' ? obj.focusPrompt.trim().slice(0, MAX_AUDIT_ROLE_PROMPT_CHARS) : '';
+  const customName =
+    typeof obj.customName === 'string' && obj.customName.trim()
+      ? obj.customName.trim().slice(0, MAX_AUDIT_ROLE_NAME_CHARS)
+      : undefined;
+  const displayName =
+    typeof obj.displayName === 'string' && obj.displayName.trim()
+      ? obj.displayName.trim().slice(0, MAX_AUDIT_ROLE_NAME_CHARS)
+      : undefined;
+  const ordinal =
+    typeof obj.ordinal === 'number' && Number.isInteger(obj.ordinal) && obj.ordinal >= 2 && obj.ordinal <= 3
+      ? obj.ordinal
+      : undefined;
+  const isBuiltinText = obj.isBuiltinText === true ? true : undefined;
+  return {
+    presetId,
+    focusPrompt,
+    ...(customName ? { customName } : {}),
+    ...(displayName ? { displayName } : {}),
+    ...(ordinal ? { ordinal } : {}),
+    ...(isBuiltinText ? { isBuiltinText } : {}),
+  };
+}
+
+function parseAuditRoleBindings(
+  raw: unknown,
+  roles: Partial<Record<RaceRole, RaceRoleConfig>>,
+): Partial<Record<AuditorRole, RaceAuditRoleBinding>> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Partial<Record<AuditorRole, RaceAuditRoleBinding>> = {};
+  for (const ar of AUDITOR_ROLES) {
+    if (!roles[ar] || !(ar in obj)) continue;
+    const entry = parseAuditRoleBindingEntry(obj[ar]);
+    if (!entry) throw new RemoteError(-32602, `invalid_params: auditRoleBindings.${ar}`);
+    out[ar] = entry;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function parseRaceLaneRole(role: unknown): RaceRole {
-  // preJudge 是编排器内部临时角色，不在 RACE_ROLES 配置遍历里，但手机端
-  // AI 初审直播 lane 需要单独拉取与订阅它的实时流。
-  if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
+  // 统一使用运行时全角色表（包含 auditor2 / auditor3 / preJudge，契约 484）。
+  if (typeof role !== 'string' || !(RACE_RUNTIME_ROLES as readonly string[]).includes(role)) {
     throw new RemoteError(-32602, 'invalid_params: role');
   }
   return role as RaceRole;
@@ -266,7 +379,7 @@ export function raceUnsubscribeLane(
   let sessionId = typeof params.sessionId === 'string' && params.sessionId ? params.sessionId : undefined;
   if (!sessionId && typeof params.raceId === 'string' && typeof params.role === 'string') {
     const group = host.deps.race?.get(params.raceId);
-    if (group && (params.role === 'preJudge' || (RACE_ROLES as readonly string[]).includes(params.role))) {
+    if (group && typeof params.role === 'string' && (RACE_RUNTIME_ROLES as readonly string[]).includes(params.role)) {
       sessionId = group.sessions[params.role as RaceRole];
     }
   }
@@ -347,8 +460,32 @@ export function raceStop(host: RpcRaceHost, params: Record<string, unknown>): Re
 
 export function raceResume(host: RpcRaceHost, params: Record<string, unknown>): Record<string, never> {
   const { group } = requireRace(host, params.raceId);
-  wrapAppRpcSync(() => host.apps.raceControl.resume(group.id));
+  const forceConcurrentWrite = params.forceConcurrentWrite === true;
+  wrapAppRpcSync(() =>
+    host.apps.raceControl.resume(group.id, {
+      ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+    }),
+  );
   return {};
+}
+
+export async function raceHandoffToHost(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): Promise<RaceHandoffToHostResult> {
+  const { group } = requireRace(host, params.raceId);
+  const confirmTakeover = params.confirmTakeover === true;
+  const note =
+    typeof params.note === 'string' && params.note.trim()
+      ? params.note.trim().slice(0, 4000)
+      : undefined;
+  return wrapAppRpc(() =>
+    host.apps.raceControl.handoffToHost({
+      raceId: group.id,
+      ...(confirmTakeover ? { confirmTakeover: true } : {}),
+      ...(note ? { note } : {}),
+    }),
+  );
 }
 
 export function raceAdopt(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
@@ -450,7 +587,20 @@ export function raceSetPreJudgeMode(host: RpcRaceHost, params: Record<string, un
 export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceArtifact {
   const { group } = requireRace(host, params.raceId);
   if (typeof params.kind !== 'string') throw new RemoteError(-32602, 'invalid_params: kind');
-  return wrapAppRpcSync(() => host.apps.raceControl.readArtifact(group.id, params.kind as string));
+  const subRole = params.subRole === undefined ? undefined : params.subRole;
+  if (subRole !== undefined && (typeof subRole !== 'string' || !isAuditorRole(subRole))) {
+    throw new RemoteError(-32602, 'invalid_params: subRole');
+  }
+  const round = params.round === undefined ? undefined : params.round;
+  if (round !== undefined && (typeof round !== 'number' || !Number.isInteger(round) || round < 0)) {
+    throw new RemoteError(-32602, 'invalid_params: round');
+  }
+  return wrapAppRpcSync(() =>
+    host.apps.raceControl.readArtifact(group.id, params.kind as string, {
+      ...(subRole !== undefined ? { subRole } : {}),
+      ...(round !== undefined ? { round } : {}),
+    }),
+  );
 }
 
 export function raceOverrideAudit(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
@@ -470,6 +620,52 @@ export function raceRetryRacer(host: RpcRaceHost, params: Record<string, unknown
   const { group } = requireRace(host, params.raceId);
   if (typeof params.role !== 'string' || !(RACER_ROLES as readonly string[]).includes(params.role)) throw new RemoteError(-32602, 'invalid_params: role');
   wrapAppRpcSync(() => host.apps.raceControl.retryRacer(group.id, params.role as RacerRole, { checkAllowed: true }));
+  return projectRace(host, group);
+}
+
+export function raceSetAuditorRoster(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
+  const { group } = requireRace(host, params.raceId);
+  const rawList = params.auditors;
+  if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > AUDITOR_ROLES.length) {
+    throw new RemoteError(-32602, 'invalid_params: auditors');
+  }
+  const auditors: Array<{ role: AuditorRole; config: RaceRoleConfig; binding: RaceAuditRoleBinding }> = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = rawList[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new RemoteError(-32602, `invalid_params: auditors[${i}]`);
+    }
+    const obj = item as Record<string, unknown>;
+    const role = obj.role;
+    if (typeof role !== 'string' || role !== AUDITOR_ROLES[i]) {
+      throw new RemoteError(-32602, `invalid_params: auditors[${i}].role`);
+    }
+    const rawCfg = obj.config && typeof obj.config === 'object' ? (obj.config as Record<string, unknown>) : null;
+    if (!rawCfg) throw new RemoteError(-32602, `invalid_params: auditors[${i}].config`);
+    const config = parseRpcRoleConfig(group, role, rawCfg, `auditors[${i}].config`);
+    const binding = parseAuditRoleBindingEntry(obj.binding);
+    if (!binding) throw new RemoteError(-32602, `invalid_params: auditors[${i}].binding`);
+    auditors.push({ role, config, binding });
+  }
+  wrapAppRpcSync(() => host.apps.raceControl.setAuditorRoster(group.id, auditors, { checkAllowed: true }));
+  return projectRace(host, group);
+}
+
+export function raceRetryAuditor(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
+  const { group } = requireRace(host, params.raceId);
+  if (typeof params.role !== 'string' || !isAuditorRole(params.role)) {
+    throw new RemoteError(-32602, 'invalid_params: role');
+  }
+  wrapAppRpcSync(() => host.apps.raceControl.retryAuditor(group.id, params.role as AuditorRole, { checkAllowed: true }));
+  return projectRace(host, group);
+}
+
+export function raceEliminateAuditor(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
+  const { group } = requireRace(host, params.raceId);
+  if (typeof params.role !== 'string' || !isAuditorRole(params.role)) {
+    throw new RemoteError(-32602, 'invalid_params: role');
+  }
+  wrapAppRpcSync(() => host.apps.raceControl.eliminateAuditor(group.id, params.role as AuditorRole, { checkAllowed: true }));
   return projectRace(host, group);
 }
 
@@ -510,18 +706,25 @@ function parseRpcRoleConfig(
 export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   const role = params.role;
-  if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
+  if (typeof role !== 'string' || !(RACE_RUNTIME_ROLES as readonly string[]).includes(role)) {
     throw new RemoteError(-32602, 'invalid_params: role');
   }
   const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};
   const cfg = parseRpcRoleConfig(group, role as RaceRole, raw, 'cfg');
   const revertBuilderChanges = params.revertBuilderChanges === true;
   const deferResume = params.deferResume === true;
+  let auditRoleBinding: RaceAuditRoleBinding | undefined;
+  if (isAuditorRole(role) && params.auditRoleBinding !== undefined) {
+    const parsedBinding = parseAuditRoleBindingEntry(params.auditRoleBinding);
+    if (!parsedBinding) throw new RemoteError(-32602, 'invalid_params: auditRoleBinding');
+    auditRoleBinding = parsedBinding;
+  }
   wrapAppRpcSync(() =>
     host.apps.raceControl.updateRole(group.id, role as RaceRole, cfg, {
       checkAllowed: true,
       ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
       ...(deferResume ? { deferResume: true } : {}),
+      ...(auditRoleBinding ? { auditRoleBinding } : {}),
     }),
   );
   return projectRace(host, group);
@@ -530,7 +733,9 @@ export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown
 export function raceStopRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   const role = params.role;
-  if (!(RACE_ROLES as readonly unknown[]).includes(role) && role !== 'preJudge') throw new RemoteError(-32602, 'invalid_params: role');
+  if (typeof role !== 'string' || !(RACE_RUNTIME_ROLES as readonly string[]).includes(role)) {
+    throw new RemoteError(-32602, 'invalid_params: role');
+  }
   wrapAppRpcSync(() => host.apps.raceControl.stopRole(group.id, role as RaceRole, { checkAllowed: true }));
   return projectRace(host, group);
 }
@@ -578,7 +783,7 @@ export async function raceWorkflowTranscript(host: RpcRaceHost, params: Record<s
 export function raceRoleSessionId(host: RpcRaceHost, params: Record<string, unknown>): string {
   const { group } = requireRace(host, params.raceId);
   const role = params.role;
-  if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
+  if (typeof role !== 'string' || !(RACE_RUNTIME_ROLES as readonly string[]).includes(role)) {
     throw new RemoteError(-32602, 'invalid_params: role');
   }
   const sessionId = group.sessions[role as RaceRole];

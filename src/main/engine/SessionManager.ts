@@ -52,8 +52,11 @@ import type { SwitchProviderRequest, SwitchProviderResult } from '@shared/codexP
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
+import { hasActiveBackgroundWork as hasActiveBgWork } from '@shared/toolPresentation';
 import { assertSessionWriteControlAllowed, resolveAdapterMcpAccess } from './session/sessionAccessGuard';
+import { hasInFlightSteerCancel } from './session/hostControlState';
 import { type RaceBuilderChangeSummary, type RaceBuilderRevertResult, type RaceGroup } from '@shared/race';
+import type { PassiveRaceResultCardRequest } from '../app/sessionPort';
 import type {
   CancelSessionResult,
   SearchHit,
@@ -772,6 +775,8 @@ export class SessionManager implements SessionPort {
       isSessionBusy: (sessionId) => this.isSessionBusy(sessionId),
       hasPendingWork: (sessionId, ignoreIdleAdapter, ignoreStarting) => this.hasPendingWork(sessionId, ignoreIdleAdapter, ignoreStarting),
       worktreeOpBlocking: (sessionId) => this.worktreeOpBlocking(sessionId),
+      liveRaceWriteLockKey: (sessionId) => this.liveRaceWriteLockKey(sessionId),
+      flushPendingRaceDoneMsgs: (sessionId) => this.flushPendingRaceDoneMsgs(sessionId),
       turnRetryOf: (sessionId) => this.turnRetryOf(sessionId),
       prompt: (...args) => this.prompt(...args),
       steer: (...args) => this.steer(...args),
@@ -830,6 +835,7 @@ export class SessionManager implements SessionPort {
       queueBgNotice: (sessionId, name) => this.queueBgNotice(sessionId, name),
       cancelBgNotice: (sessionId) => this.clearBgNoticeTimers(sessionId),
       announceGoalDone: (sessionId, objective, timeUsedSeconds) => this.announceGoalDone(sessionId, objective, timeUsedSeconds),
+      patchRaceResultCardHandoff: (sessionId, raceId, updater) => this.patchRaceResultCardHandoff(sessionId, raceId, updater),
       flushPendingSteerEcho: (sessionId, messageId, turnId) => this.flushPendingSteerEcho(sessionId, messageId, turnId),
       cancelPendingSteerEcho: (sessionId, messageId, preserveLateConfirmation) =>
         this.cancelPendingSteerEcho(sessionId, messageId, preserveLateConfirmation),
@@ -1189,6 +1195,44 @@ export class SessionManager implements SessionPort {
 
   setRaceActiveResolver(resolver: (sessionId: string) => boolean): void {
     this.derivedRegistry.raceActiveForHost = resolver;
+  }
+
+  setRaceWriteLockResolver(resolver: (sessionId: string) => string | undefined): void {
+    this.derivedRegistry.raceWriteLockKeyForHost = resolver;
+  }
+
+  liveRaceWriteLockKey(sessionId: string): string | undefined {
+    return this.derivedRegistry.raceWriteLockKeyForHost(sessionId);
+  }
+
+  /** Exit ① 宿主接管原子单飞租约：已被占用则返回 `null` 防双端并发接管。 */
+  acquireHandoffLease(sessionId: string): string | null {
+    if (this.smState.hostHandoffLease.has(sessionId)) return null;
+    const token = this.nextId();
+    this.smState.hostHandoffLease.set(sessionId, token);
+    return token;
+  }
+
+  /** 验令牌释放 Exit ① 接管租约，并立即唤醒 Outbox 队列避免入队项滞留。 */
+  releaseHandoffLease(sessionId: string, token: string): void {
+    if (this.smState.hostHandoffLease.get(sessionId) !== token) return;
+    this.smState.hostHandoffLease.delete(sessionId);
+    this.queueCoordinator.tryDispatchNext(sessionId);
+  }
+
+  /** 赛马退出写锁（进 done / interrupted）时立即唤醒宿主 Outbox 排队项。 */
+  onRaceWriteLockChanged(sessionId: string): void {
+    this.queueCoordinator.tryDispatchNext(sessionId);
+  }
+
+  /** 会话是否处于显式中止/撤回 steer 在途（与 sessionCoordinatorAssembly 共用复合键判定）。 */
+  isCancelling(sessionId: string): boolean {
+    return hasInFlightSteerCancel(this.smState.steerCancelInFlight, sessionId) || this.userStopPending.has(sessionId);
+  }
+
+  /** 宽口径后台任务活跃判定（覆盖 bgAlive/bgPending 与全部 bgTasks 非终态项）。 */
+  hasActiveBackgroundWork(sessionId: string): boolean {
+    return hasActiveBgWork(this.backgroundCountsFor(sessionId), this.backgroundTasksSnapshot(sessionId)?.tasks);
   }
 
   private sessionLinkMaterializer?: (
@@ -2003,6 +2047,7 @@ export class SessionManager implements SessionPort {
     commandId?: string,
     webDebugCard?: WebDebugCard,
     sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
   ): Promise<boolean> {
     const effectiveMessageId = messageId?.trim() ? messageId : this.nextId();
     return this.promptCoordinator.steer(
@@ -2016,6 +2061,7 @@ export class SessionManager implements SessionPort {
       commandId,
       webDebugCard,
       sessionLinks,
+      bypassRaceHostLockKey,
     );
   }
 
@@ -2072,7 +2118,7 @@ export class SessionManager implements SessionPort {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
-    extras?: { selections?: ChatSelection[]; displayText?: string },
+    extras?: { selections?: ChatSelection[]; displayText?: string; bypassRaceHostLockKey?: string },
     skipAccountRecoveryWait = false,
   ): Promise<void> {
     return this.promptCoordinator.setGoal(
@@ -2643,8 +2689,8 @@ export class SessionManager implements SessionPort {
 
   // ------------------------------------------------------------ worktree 合流 / 迁移
 
-  /** 本会话或共享同一检出的会话是否有 worktree 写操作占用（prompt/steer 拦截用）。 */
-  private worktreeOpBlocking(sessionId: string): boolean {
+  /** 本会话或共享同一检出的会话是否有 worktree 写操作占用（prompt/steer 拦截与 Exit ① 静默校验共用）。 */
+  worktreeOpBlocking(sessionId: string): boolean {
     return this.promptCoordinator.worktreeOpBlocking(sessionId);
   }
 
@@ -2970,6 +3016,83 @@ export class SessionManager implements SessionPort {
   /** 就地改写落库的赛马结果卡（交付态翻案：人工放行）。 */
   async patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean> {
     return this.persistenceCoordinator.patchRaceResultCard(req);
+  }
+
+  /**
+   * Tier 1 被动赛马结果卡交付：
+   * - 宿主已有同 `raceId` 卡，或 `immediate === true`，或宿主当前不在 `running`/`awaiting` → 立即落库/原位 patch；
+   * - 宿主正忙且尚无卡 → 暂存 `pendingRaceDoneMsgs`（按 raceId 合并），在回合边界（`turn.ended` / `idle` / `promptInner` / Exit ①）落盘后再回调 `onPersisted`。
+   */
+  async deliverPassiveRaceResultCard(req: PassiveRaceResultCardRequest): Promise<boolean> {
+    const { sessionId, raceId, prompt, delivery, lang, onPersisted, immediate } = req;
+    const s = this.sessions.get(sessionId);
+    if (!s) return false;
+    const busy = s.meta.status === 'running' || s.meta.status === 'awaiting' || this.turnOpen.has(sessionId);
+    const hasExisting = this.messageStore
+      .get(sessionId)
+      .some((m) => (m.kind === 'race_result' || m.kind === 'user') && m.raceResult?.raceId === raceId);
+    if (!immediate && busy && !hasExisting) {
+      let bucket = this.smState.pendingRaceDoneMsgs.get(sessionId);
+      if (!bucket) {
+        bucket = new Map();
+        this.smState.pendingRaceDoneMsgs.set(sessionId, bucket);
+      }
+      const prev = bucket.get(raceId);
+      const mergedOnPersisted =
+        prev?.onPersisted && onPersisted
+          ? () => {
+              prev.onPersisted?.();
+              onPersisted();
+            }
+          : (onPersisted ?? prev?.onPersisted);
+      bucket.set(raceId, { raceId, prompt, delivery, lang, onPersisted: mergedOnPersisted });
+      return true;
+    }
+    await this.persistenceCoordinator.appendOrPatchPassiveRaceResultCard({
+      sessionId,
+      raceId,
+      prompt,
+      delivery,
+      lang,
+    });
+    onPersisted?.();
+    return true;
+  }
+
+  /** 回合边界（turn.ended / idle / promptInner / Exit ①）冲刷暂存的被动赛马结果卡，持久化成功后再盖回执。 */
+  async flushPendingRaceDoneMsgs(sessionId: string): Promise<void> {
+    const bucket = this.smState.pendingRaceDoneMsgs.get(sessionId);
+    if (!bucket || bucket.size === 0) return;
+    const entries = [...bucket.values()];
+    this.smState.pendingRaceDoneMsgs.delete(sessionId);
+    for (const entry of entries) {
+      try {
+        await this.persistenceCoordinator.appendOrPatchPassiveRaceResultCard({
+          sessionId,
+          raceId: entry.raceId,
+          prompt: entry.prompt,
+          delivery: entry.delivery,
+          lang: entry.lang,
+        });
+        entry.onPersisted?.();
+      } catch (err) {
+        log.warn('session', 'flush pending race result card failed', { sessionId, raceId: entry.raceId }, err);
+      }
+    }
+  }
+
+  async patchRaceResultCardHandoff(
+    sessionId: string,
+    raceId: string,
+    updater: (
+      prev: import('@shared/types').RaceResultHandoffState | undefined,
+    ) => import('@shared/types').RaceResultHandoffState | undefined,
+  ): Promise<boolean> {
+    return this.persistenceCoordinator.patchRaceResultCardHandoff(sessionId, raceId, updater);
+  }
+
+  async clearHostPlanExitRequestId(sessionId: string): Promise<void> {
+    return this.persistenceCoordinator.clearHostPlanExitRequestId(sessionId);
   }
 
   /** 整包替换（fork/切引擎历史复制、undo 截断后的整体写）。 */

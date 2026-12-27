@@ -25,6 +25,7 @@ export type OutboxSnapshotSubscriber = (sessionId: string, items: QueuedMessage[
 export type OutboxConsumedSubscriber = (sessionId: string, item: QueuedMessage) => void;
 export type SubagentAppliedSubscriber = (status: SubagentApplyStatus) => void;
 export type PlanImplementedSubscriber = (sessionId: string, messageId: string) => void;
+export type RaceResultPatchedSubscriber = (sessionId: string) => void;
 
 export interface SessionDomainEventPort {
   onEnvelopeBatch(listener: DomainEnvelopeBatchSubscriber): () => void;
@@ -38,6 +39,7 @@ export interface SessionDomainEventPort {
   onOutboxConsumed(listener: OutboxConsumedSubscriber): () => void;
   onSubagentApplied(listener: SubagentAppliedSubscriber): () => void;
   onPlanImplemented(listener: PlanImplementedSubscriber): () => void;
+  onRaceResultPatched?(listener: RaceResultPatchedSubscriber): () => void;
   emitEnvelopeBatch(batch: readonly EngineEventEnvelope[]): void;
   emitSessionClosed(sessionId: string): void;
   emitSessionArchived(sessionId: string): void;
@@ -49,6 +51,7 @@ export interface SessionDomainEventPort {
   emitOutboxConsumed(sessionId: string, item: QueuedMessage): void;
   emitSubagentApplied(status: SubagentApplyStatus): void;
   emitPlanImplemented(sessionId: string, messageId: string): void;
+  emitRaceResultPatched?(sessionId: string): void;
   clear(): void;
 }
 
@@ -65,6 +68,7 @@ export function createDomainEventPort(): SessionDomainEventPort {
   const outboxConsumedListeners = new Set<OutboxConsumedSubscriber>();
   const subagentAppliedListeners = new Set<SubagentAppliedSubscriber>();
   const planImplementedListeners = new Set<PlanImplementedSubscriber>();
+  const raceResultPatchedListeners = new Set<RaceResultPatchedSubscriber>();
 
   return {
     onEnvelopeBatch(listener) {
@@ -110,6 +114,10 @@ export function createDomainEventPort(): SessionDomainEventPort {
     onPlanImplemented(listener) {
       planImplementedListeners.add(listener);
       return () => planImplementedListeners.delete(listener);
+    },
+    onRaceResultPatched(listener) {
+      raceResultPatchedListeners.add(listener);
+      return () => raceResultPatchedListeners.delete(listener);
     },
     emitEnvelopeBatch(batch) {
       if (batch.length === 0) return;
@@ -211,6 +219,15 @@ export function createDomainEventPort(): SessionDomainEventPort {
         }
       }
     },
+    emitRaceResultPatched(sessionId) {
+      for (const listener of [...raceResultPatchedListeners]) {
+        try {
+          listener(sessionId);
+        } catch (err) {
+          log.error('session', 'domain event raceResultPatched listener failed', { sessionId }, err);
+        }
+      }
+    },
     clear() {
       batchListeners.clear();
       closedListeners.clear();
@@ -223,6 +240,7 @@ export function createDomainEventPort(): SessionDomainEventPort {
       outboxConsumedListeners.clear();
       subagentAppliedListeners.clear();
       planImplementedListeners.clear();
+      raceResultPatchedListeners.clear();
     },
   };
 }

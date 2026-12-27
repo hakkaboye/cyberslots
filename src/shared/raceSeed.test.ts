@@ -216,14 +216,14 @@ describe('serializeContextSeed', () => {
 });
 
 describe('分发契约常量', () => {
-  it('收件人 + 排除项并集覆盖全部角色（含 preJudge）', () => {
-    const all = new Set<string>([...RACE_ROLES, 'preJudge']);
+  it('收件人 + 排除项并集覆盖全部角色（含 preJudge 与多路审计槽位）', () => {
+    const all = new Set<string>([...RACE_ROLES, 'auditor2', 'auditor3', 'preJudge']);
     const covered = new Set<string>([...SEED_RECEIVER_ROLES, ...SEED_EXCLUDED_ROLES]);
     expect([...all].sort()).toEqual([...covered].sort());
   });
 
   it('执行与审计恒定不收摘录', () => {
-    expect([...SEED_EXCLUDED_ROLES]).toEqual(['builder', 'auditor']);
+    expect([...SEED_EXCLUDED_ROLES]).toEqual(['builder', 'auditor', 'auditor2', 'auditor3']);
     for (const r of seedReceiverRoles({ racerC: true, preJudge: true })) {
       expect([...(SEED_EXCLUDED_ROLES as readonly string[])]).not.toContain(r);
     }

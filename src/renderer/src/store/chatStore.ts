@@ -5,7 +5,7 @@
 
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
-import { useRaceStore } from './raceStore';
+import { activeBypassRaceHostLockKey, useRaceStore } from './raceStore';
 import { registerChatRaceBridge } from './chatRaceBridge';
 import { captureInteractionRequestTime } from './interactionStateStore';
 import {
@@ -41,7 +41,6 @@ import { resolveSessionEffortCatalog } from './chatStoreEffortCatalog';
 import { resolveFoldProfile, type FoldProfile } from '@shared/transcriptFold';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { appendPendingMessage } from './pendingMessages';
-import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
 import { useTrustStore } from './trustStore';
@@ -1087,10 +1086,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   async sendPrompt(text, attachments, selections, xagentDispatch?: XAgentDispatchSpec) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
-    await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections, undefined, 'user', undefined, xagentDispatch);
+    await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections, undefined, 'user', undefined, xagentDispatch, undefined, true);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch', xagentDispatch?: XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]) {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch', xagentDispatch?: XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[], raceHandoffEligible?: boolean) {
     const { efforts } = get();
     // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
@@ -1196,6 +1195,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let dispatchSucceeded = false;
     let errorHandled = false;
     try {
+      const bypassRaceHostLockKey = activeBypassRaceHostLockKey(sessionId);
       const delivery = await window.cyberslots.sessionPrompt({
         sessionId,
         text: finalText,
@@ -1215,6 +1215,8 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         webDebugCard: userMsg.webDebugCard,
         xagentDispatch: userMsg.xagentDispatch,
         sessionLinks: userMsg.sessionLinks,
+        ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+        ...(raceHandoffEligible ? { raceHandoffEligible: true } : {}),
       }).catch(async (err) => {
         if (isXAgentDispatchUnavailableError(err)) {
           removePendingMessage(set, sessionId, userMsg.id);
@@ -1291,96 +1293,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
-  async sendRaceResult(sessionId, result) {
-    const lang = (get().settings?.language ?? 'zh') as 'zh' | 'en';
-    const delivery = {
-      delivered: result.delivered,
-      overridden: result.overridden,
-      auditPassed: result.auditPassed,
-      repairRound: result.repairRound,
-      version: result.version,
-      finalPlan: result.finalPlan,
-    };
-    // **交付态翻案走主进程权威**（不再在渲染层视图里"合并"）：一场赛马可能发
-    // 两次结果（先「未交付」，用户事后人工放行再发一次「已交付（人工放行）」）。
-    // 旧实现在**视图**里找同 raceId 的卡就地替换 —— 落库的仍是旧态，渲染层一
-    // 重启就从磁盘水合回「未交付」，导出/搜索/换引擎种子也读到自相矛盾的正文
-    //（2026-09-30 用户报障）。判据必须在权威侧：主进程确有该卡即就地改写并去重。
-    //
-    // **顺序红线**：patch 必须先于 announceSystem 完成 —— 手机端的三段式
-    // refetch 由该公告的 noteAppended 驱动，反序会 refetch 到旧值且不再自动重取。
-    let patched = false;
-    try {
-      patched = await window.cyberslots.sessionRaceResultPatch({ sessionId, raceId: result.raceId, delivery, lang });
-    } catch (err) {
-      // 翻案失败不该阻断交付：退化为「按首次交付落库」，卡状态由加载期收敛兜底。
-      rlog.error('chat', 'sessionRaceResultPatch ipc failed', { sessionId, raceId: result.raceId }, err);
-    }
-    if (patched) {
-      announceSystem(
-        sessionId,
-        lang === 'zh'
-          ? `赛马成果已人工放行交付（最终方案 v${result.version}）。`
-          : `Race results delivered via manual override (final plan v${result.version}).`,
-      );
-      return;
-    }
-    // 主进程无卡 = 首次交付：走正常落库路径（append + 通知引擎）。
-    // 守卫只该守这条真会向引擎注入 prompt 的路径 —— 放在函数最上方会让
-    // 「宿主正忙时放行」变成卡永远陈旧（宿主常驻不淘汰，加载期收敛也够不着，
-    // 只能重启才修好），而上面的 patch 是元数据直写、不需要会话空闲。
-    const hostStatus = get().sessions.find((m) => m.id === sessionId)?.status;
-    if (hostStatus === 'running' || hostStatus === 'awaiting') {
-      throw new Error(`${AUTOMATED_PROMPT_BLOCKED}:${hostStatus}`);
-    }
-    const engineText = buildRaceResultReport(
-      { ...delivery, prompt: result.prompt },
-      lang,
-    );
-    // user 消息携带 raceResult 标记 —— UI 渲染为赛马结果卡片，而非普通用户气泡。
-    // text 存完整汇报文本（持久化 + compact 时保留语义）。
-    const userMsg: UnifiedMessage = {
-      kind: 'user',
-      id: crypto.randomUUID(),
-      turnId: -1,
-      text: engineText,
-      createdAt: Date.now(),
-      raceResult: result,
-    };
-    // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
-    mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
-    // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
-    stampTurnStart(set, get, sessionId);
-    const dispatchEpoch = beginPromptDispatchEpoch(sessionId);
-    set((s) => applyPromptSendingStart(s, sessionId));
-    let dispatchSucceeded = false;
-    try {
-      const delivery = await window.cyberslots.sessionPrompt({
-        sessionId,
-        text: engineText,
-        userMessageId: userMsg.id,
-        origin: 'auto',
-        ack: 'dispatch',
-        // 赛马结果卡随用户消息落库（主进程权威消息库）。
-        raceResult: result,
-      }).catch((err) => {
-        // 主进程复验仍被安全门拦截：撤回未送达的结果卡，再交给调用方降级公告。
-        if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED)) {
-          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
-        }
-        rlog.error('chat', 'sendRaceResult prompt failed', { sessionId, raceId: result.raceId }, err);
-        throw err;
-      });
-      if (delivery?.delivered === false) {
-        mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
-        throw new Error('prompt not delivered');
-      }
-      dispatchSucceeded = true;
-    } finally {
-      set((s) => applyPromptSendingEnd(s, sessionId, 'dispatch', dispatchSucceeded, dispatchEpoch));
-    }
-  },
-
   addSelection(sessionId, sel) {
     set((s) => {
       const list = s.selections[sessionId] ?? [];
@@ -1400,7 +1312,13 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
           return x.path === sel.path && x.startLine === sel.startLine && x.endLine === sel.endLine && x.text === sel.text;
         }
         if (isRaceArtifactSelection(sel) && isRaceArtifactSelection(x)) {
-          return x.raceId === sel.raceId && x.artifactKind === sel.artifactKind && x.text === sel.text;
+          return (
+            x.raceId === sel.raceId &&
+            x.artifactKind === sel.artifactKind &&
+            x.subRole === sel.subRole &&
+            x.round === sel.round &&
+            x.text === sel.text
+          );
         }
         return false;
       });

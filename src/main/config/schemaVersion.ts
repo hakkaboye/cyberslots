@@ -30,6 +30,7 @@
 
 import { migrateLegacyComposerLayout } from '@shared/composerLayout';
 import { migrateRacesAuditIssues } from '@shared/raceAuditParser';
+import { isRaceWorkflowMode } from '@shared/raceFlow';
 import { WEB_TAB_LIMIT_DEFAULT } from '@shared/webBrowser';
 
 /** 旧版内置浏览器默认页签上限（v2 → v3 仅将仍停留在旧默认 8 的配置升级为 20）。 */
@@ -41,7 +42,70 @@ const NEXT_SHADOW_MAX_BYTES = 1 * 1024 ** 3;
 const NEXT_SHADOW_MAX_REPO_BYTES = 1 * 1024 ** 3;
 
 /** 当前持久化代次。**改这个数字必须同时新增一个迁移函数**（见 MIGRATIONS）。 */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
+
+const LEGACY_RECEIPT_OUTCOMES = new Set(['delivered', 'overridden', 'undelivered', 'aborted']);
+
+function isRaceRecordShape(raw: unknown): raw is Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return (
+    typeof r.id === 'string' &&
+    typeof r.stage === 'string' &&
+    typeof r.finalPlanVersion === 'number' &&
+    Boolean(r.roles && typeof r.roles === 'object' && !Array.isArray(r.roles))
+  );
+}
+
+/** 升级单条历史赛马记录（v5 → v6）：补 `mode: 'full'`，并把 3 段 `deliveredReceiptKey` 升级为 4 段（含 `repairRound`）。 */
+export function migrateRaceRecordV5ToV6<T extends Record<string, unknown>>(
+  raw: T,
+): { record: T; changed: boolean } {
+  let changed = false;
+  let next: Record<string, unknown> | undefined;
+  if (!isRaceWorkflowMode(raw.mode)) {
+    next = { ...raw, mode: 'full' };
+    changed = true;
+  }
+  const receipt = raw.deliveredReceiptKey;
+  if (typeof receipt === 'string' && receipt.length > 0) {
+    const parts = receipt.split(':');
+    // 旧格式：`${raceId}:${version}:${outcome}`（3 段且末段是合法 RaceOutcome）→ 升级为 `${raceId}:${version}:${repairRound}:${outcome}`
+    if (parts.length === 3 && LEGACY_RECEIPT_OUTCOMES.has(parts[2]!)) {
+      const repairRound =
+        typeof raw.repairRound === 'number' && Number.isFinite(raw.repairRound) ? raw.repairRound : 0;
+      const upgraded = `${parts[0]}:${parts[1]}:${repairRound}:${parts[2]}`;
+      next = { ...(next ?? raw), deliveredReceiptKey: upgraded };
+      changed = true;
+    }
+  }
+  return { record: (changed ? next : raw) as T, changed };
+}
+
+function migrateRacesV5ToV6(data: unknown): unknown {
+  if (Array.isArray(data)) {
+    if (data.length === 0 || !data.every(isRaceRecordShape)) return data;
+    let changed = false;
+    const out = data.map((item) => {
+      const res = migrateRaceRecordV5ToV6(item);
+      if (res.changed) changed = true;
+      return res.record;
+    });
+    return changed ? out : data;
+  }
+  if (!data || typeof data !== 'object') return data;
+  const obj = data as Record<string, unknown>;
+  if (!Array.isArray(obj.races)) return data;
+  if (obj.races.length === 0) return data;
+  if (!obj.races.every(isRaceRecordShape)) return data;
+  let changed = false;
+  const out = obj.races.map((item) => {
+    const res = migrateRaceRecordV5ToV6(item);
+    if (res.changed) changed = true;
+    return res.record;
+  });
+  return changed ? { ...obj, races: out } : data;
+}
 
 /** 未标版本的旧数据 = v0（历史数据全部由此起步）。 */
 export const LEGACY_VERSION = 0;
@@ -130,6 +194,13 @@ export const MIGRATIONS: readonly Migration[] = [
         },
       };
     },
+  },
+  // v5 → v6：为 races.json 历史赛马补齐默认工作流模式 `mode: 'full'`，并将 3 段 `deliveredReceiptKey`
+  // 升级为含 `repairRound` 的 4 段键（shape-guarded：非赛马文件原引用透传零重写）。
+  {
+    from: 5,
+    description: '为历史赛马补齐 mode=full 并升级 deliveredReceiptKey 含 repairRound',
+    migrate: (data) => migrateRacesV5ToV6(data),
   },
 ];
 

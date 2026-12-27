@@ -98,6 +98,10 @@ export async function remoteSessionSend(
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
   const preserveFifo = params.preserveFifo === true;
+  const bypassRaceHostLockKey =
+    typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
+      ? params.bypassRaceHostLockKey.trim().slice(0, 200)
+      : undefined;
 
   const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
   const existing = sendInFlight.get(key);
@@ -139,6 +143,8 @@ export async function remoteSessionSend(
           selections: selections.length ? selections : undefined,
           xagentDispatch,
           sessionLinks,
+          ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+          raceHandoffEligible: true,
           resumeHeldQueue: true,
         });
       });
@@ -172,6 +178,8 @@ export async function remoteSessionSend(
       displayText: text,
       xagentDispatch,
       sessionLinks,
+      ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+      raceHandoffEligible: true,
       ack: 'dispatch',
       enforceIdleGate: true,
       autoTitle: true,
@@ -213,6 +221,10 @@ async function remoteSessionGoalSet(
     ...goalFileRefPaths,
   ];
   const engineObjective = (goalSelections.length ? serializeSelections(goalSelections, mainLang()) : '') + objective;
+  const bypassRaceHostLockKey =
+    typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
+      ? params.bypassRaceHostLockKey.trim().slice(0, 200)
+      : undefined;
   const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
     const messageId = randomUUID();
     try {
@@ -223,6 +235,7 @@ async function remoteSessionGoalSet(
         attachments: attachmentPaths.length ? attachmentPaths : undefined,
         userMessageId: messageId,
         extras: goalSelections.length ? { selections: goalSelections, displayText: objective } : undefined,
+        ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
         enforceRemoteGate: true,
         autoTitle: true,
         fileRefPaths: goalFileRefPaths,

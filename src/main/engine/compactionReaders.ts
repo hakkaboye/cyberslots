@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { RACE_HANDOVER_NOTE_PREFIXES } from '@shared/raceHandoverProjection';
 import { writeFileAtomicSync } from '../util/atomicFile';
 import { claudeProjectSlug } from './codec/claudeCodec';
 import { decodeDshFrames, dshSessionDir } from './codec/dshCodec';
@@ -35,6 +36,7 @@ const DSH_NOTE_PREFIXES = [
   '[AI Question]',
   '[Error]',
   '[Subagent]',
+  ...RACE_HANDOVER_NOTE_PREFIXES,
 ];
 
 /** 从跨引擎交接生成的首条用户消息中提取内嵌 `<compaction_summary>` 正文（多跳交接透传）。 */

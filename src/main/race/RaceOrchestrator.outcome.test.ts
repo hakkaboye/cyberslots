@@ -97,7 +97,7 @@ function makeHarness(canned: Record<string, Canned[]>): Harness {
   return { host, events, fireTurnEnd: (sid, stopReason = 'end_turn') => listeners.get(sid)?.(stopReason, undefined, false, undefined) };
 }
 
-async function flush(times = 80): Promise<void> {
+async function flush(times = 240): Promise<void> {
   for (let i = 0; i < times; i++) await Promise.resolve();
 }
 

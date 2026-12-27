@@ -137,6 +137,8 @@ const RACE_ROLE_KEYS: Record<RaceRole, MsgKey> = {
   judge: 'raceRoleJudge',
   builder: 'raceRoleBuilder',
   auditor: 'raceRoleAuditor',
+  auditor2: 'raceRoleAuditor2',
+  auditor3: 'raceRoleAuditor3',
   preJudge: 'raceRolePreJudge',
 };
 export const raceRoleKey = (role: RaceRole): MsgKey => RACE_ROLE_KEYS[role];
@@ -151,6 +153,8 @@ const RACE_ROLE_SHORT_KEYS: Record<RaceRole, MsgKey> = {
   judge: 'raceRoleShortJudge',
   builder: 'raceRoleShortBuilder',
   auditor: 'raceRoleShortAuditor',
+  auditor2: 'raceRoleShortAuditor2',
+  auditor3: 'raceRoleShortAuditor3',
   preJudge: 'raceRoleShortPreJudge',
 };
 export const raceRoleShortKey = (role: RaceRole): MsgKey => RACE_ROLE_SHORT_KEYS[role];
@@ -161,6 +165,7 @@ const RACE_DISPLAY_STATUS_KEYS: Record<RaceRoleDisplayStatus, MsgKey> = {
   reauditing: 'raceRoleReauditing',
   pending_review: 'raceRolePendingReview',
   pending_reaudit: 'raceRolePendingReaudit',
+  audit_settled: 'raceRoleAuditSettled',
   waiting: 'racePitWaiting',
   stopped: 'raceLaneStopped',
   finished: 'raceLaneFinished',
@@ -183,9 +188,11 @@ const RACE_ADOPT_KEYS: Record<RaceAdoptStrategy, MsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
   adoptC: 'raceAdoptAdoptC',
+  adoptSource: 'raceAdoptAdoptSource',
   preferA: 'raceAdoptPreferA',
   preferB: 'raceAdoptPreferB',
   preferC: 'raceAdoptPreferC',
+  preferSource: 'raceAdoptPreferSource',
 };
 
 /** Translated adoption-strategy label; tolerates legacy aOverB/bOverA and unknown values. */

@@ -13,6 +13,7 @@ import { CronAppService, type CronAppDeps } from '../app/cronApp';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { PromptAppService, type PromptAppDeps } from '../app/promptApp';
 import { RaceControlAppService, type RaceControlAppDeps } from '../app/raceControl';
+import type { RaceHandoffSessionPort } from '../app/raceHandoff';
 import { SessionDispatchAppService, type SessionDispatchDeps } from '../app/sessionDispatch';
 import { SessionLinkAppService, type SessionLinkAppDeps } from '../app/sessionLinkApp';
 import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
@@ -31,7 +32,8 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
     SkillProposalDeps['sessions'] &
     WorktreeAppDeps['sessions'] &
     WorkspaceCatalogDeps['sessions'] &
-    SubagentRoleAppDeps['sessions'];
+    SubagentRoleAppDeps['sessions'] &
+    Partial<RaceHandoffSessionPort>;
   cron?: CronAppDeps['cron'] & SessionLifecycleDeps['cron'];
   race?: RaceControlAppDeps['race'] & SessionLifecycleDeps['race'];
   domainEvents?: Pick<DomainEventBus, 'emit'>;
@@ -123,9 +125,22 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     sessions: deps.sessions,
     settings: deps.settings,
   });
+  const canHandoff =
+    typeof deps.sessions?.acquireHandoffLease === 'function' &&
+    typeof deps.sessions?.releaseHandoffLease === 'function' &&
+    typeof deps.sessions?.deliverPassiveRaceResultCard === 'function' &&
+    typeof deps.sessions?.patchRaceResultCardHandoff === 'function';
   const raceControl = new RaceControlAppService({
     race: deps.race,
     trust: deps.trust,
+    ...(canHandoff
+      ? {
+          handoff: {
+            sessions: deps.sessions as unknown as RaceHandoffSessionPort,
+            dispatch: sessionDispatch,
+          },
+        }
+      : {}),
   });
   return {
     settings,

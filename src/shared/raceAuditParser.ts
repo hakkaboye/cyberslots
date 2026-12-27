@@ -624,6 +624,10 @@ export function reconcileAuditResult(audit: RaceAuditResult): RaceAuditResult {
     const { body: _badBody, ...rest } = audit;
     return rest;
   }
+  // 多路审计聚合结果保留按角色分节结构与公平截断标记，禁止走单路旧版反向前缀纠偏（否则会 O(N²) 并损坏 issuesTruncated）。
+  if (Array.isArray(audit.subAudits) && audit.subAudits.length > 0) {
+    return audit;
+  }
   if (audit.passed || !Array.isArray(audit.issues) || typeof audit.body !== 'string' || !audit.body.trim()) {
     return audit;
   }

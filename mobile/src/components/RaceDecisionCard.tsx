@@ -10,6 +10,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, Undo2, X } from 'lucide-react';
 
+import { resolveRaceWorkflowMode } from '@shared/race';
+import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
+import { availableDesignateStrategies } from '@shared/raceM3Ui';
 import { RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
@@ -25,16 +29,12 @@ const STRATEGY_KEY: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
   adoptC: 'raceAdoptAdoptC',
+  adoptSource: 'raceAdoptAdoptSource',
   preferA: 'raceAdoptPreferA',
   preferB: 'raceAdoptPreferB',
   preferC: 'raceAdoptPreferC',
+  preferSource: 'raceAdoptPreferSource',
 };
-
-const RACER_LETTERS = [
-  { role: 'racerA', letter: 'A' },
-  { role: 'racerB', letter: 'B' },
-  { role: 'racerC', letter: 'C' },
-] as const;
 
 /** AI 初审意见横幅（结论一行 + 详情 + 可选采纳/忽略）。
  *
@@ -146,7 +146,7 @@ export default function RaceDecisionCard({
   const rerunRaceJudge = useRemoteStore((s) => s.rerunRaceJudge);
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const showToast = useRemoteStore((s) => s.showToast);
-  const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
+  const planText = useRemoteStore((s) => s.raceArtifacts[raceArtifactCacheKey(race.id, 'finalPlan')]);
 
   const [strategy, setStrategy] = useState<RemoteRaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
@@ -257,11 +257,11 @@ export default function RaceDecisionCard({
 
   // ④a 采纳决策
   if (surface.stageBody.canAdopt) {
-    const letters = RACER_LETTERS.filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role)).map((r) => r.letter);
-    const strategies: RemoteRaceAdoptStrategy[] = [
-      ...letters.map((l) => `adopt${l}` as RemoteRaceAdoptStrategy),
-      ...letters.map((l) => `prefer${l}` as RemoteRaceAdoptStrategy),
-    ];
+    const strategies: RemoteRaceAdoptStrategy[] = availableDesignateStrategies(
+      Boolean(race.roles.racerC),
+      race.eliminated,
+      race.hasSourcePlan,
+    );
     const submitAdopt = async (): Promise<void> => {
       if (!strategy || sending) return;
       setSending(true);
@@ -551,7 +551,11 @@ export default function RaceDecisionCard({
                 ) : (
                   <Check size={14} />
                 )}
-                {hasNote ? t('raceReviseSubmit') : t('raceFinalizeSubmit')}
+                {hasNote
+                  ? t('raceReviseSubmit')
+                  : RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].finalizeAs === 'done_plan'
+                    ? t('raceFinalizePlanOnly')
+                    : t('raceFinalizeSubmit')}
               </button>
               {finalizeConflict && (
                 <MobileCwdConflictNotice

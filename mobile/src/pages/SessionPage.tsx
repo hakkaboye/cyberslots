@@ -52,11 +52,8 @@ import { dshPresetLabel } from '@shared/dshPresets';
 import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
-import {
-  partitionHostRaces,
-  resolveEffectiveHostRaceLock,
-  type RaceCloneSource,
-} from '@shared/raceM3Ui';
+import { type RaceCloneSource } from '@shared/raceM3Ui';
+import { useSessionRaceRelay } from './useSessionRaceRelay';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
@@ -151,7 +148,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sessionActivity = useSessionActivity(sessionId);
 
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
-  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
@@ -203,22 +199,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
   const showLivePill = liveCapable && liveHasRecord && livePillLinger;
 
-  const raceFireClone = useRemoteStore((s) => s.raceFireClone);
-  const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
-  const raceHostUnlockedKeys = useRemoteStore((s) => s.raceHostUnlockedKeys);
-  const unlockRaceHostOnce = useRemoteStore((s) => s.unlockRaceHostOnce);
-
-  const { unfinished: unfinishedHostRaces, finished: finishedHostRaces } = useMemo(
-    () => partitionHostRaces(Object.values(raceViewModels ?? {}), sessionId),
-    [raceViewModels, sessionId],
-  );
-  const unfinishedRace = unfinishedHostRaces[0];
-  const lastFinishedRace = finishedHostRaces[0];
-  const hostRaceLock = useMemo(
-    () => resolveEffectiveHostRaceLock(Object.values(raceViewModels ?? {}), sessionId, raceHostUnlockedKeys),
-    [raceViewModels, sessionId, raceHostUnlockedKeys],
-  );
-  const hostRaceLocked = !effectiveArchivedView && Boolean(hostRaceLock?.locked);
+  const {
+    raceFireClone,
+    raceFirePrefill,
+    setRaceFireClone,
+    unlockRaceHostOnce,
+    finishedHostRaces,
+    unfinishedRace,
+    lastFinishedRace,
+    hostRaceLock,
+    hostRaceLocked,
+    openPlanCritique,
+  } = useSessionRaceRelay(sessionId, effectiveArchivedView);
 
   // ── 草稿（文字 / 图片 / 非图片文档 / 文件引用魔法贴）──
   const draft = useRemoteStore((s) => s.drafts[sessionId] ?? '');
@@ -813,10 +805,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
 
   useEffect(() => {
-    if (!effectiveArchivedView && raceFireClone?.parentSessionId === sessionId) {
+    if (
+      !effectiveArchivedView &&
+      (raceFireClone?.parentSessionId === sessionId || raceFirePrefill?.parentSessionId === sessionId)
+    ) {
       setRaceFireOpen(true);
     }
-  }, [effectiveArchivedView, raceFireClone, sessionId, setRaceFireOpen]);
+  }, [effectiveArchivedView, raceFireClone, raceFirePrefill, sessionId, setRaceFireOpen]);
 
   const dshModeLabel =
     engineSupportsAgentPreset(session?.engine) && session?.agentPreset
@@ -1600,6 +1595,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       onBusyUndoClick,
       onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
       onImplementPlanInWorktree: planWorktreeEligible ? implementPlanDocInWorktree : undefined,
+      onCritiquePlan:
+        !effectiveArchivedView && session?.readOnlyPolicy?.allowWriteControlOps !== false
+          ? (msgId, planText) => openPlanCritique(msgId, planText, () => setRaceFireOpen(true))
+          : undefined,
       planWorktreeBusy: planIsolateBusy,
       planActionBusy,
       canReviewPlan: !effectiveArchivedView && session?.readOnlyPolicy?.allowWriteControlOps !== false,
@@ -1639,6 +1638,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       handleImplementPlan,
       planWorktreeEligible,
       implementPlanDocInWorktree,
+      openPlanCritique,
+      setRaceFireOpen,
       planIsolateBusy,
       planActionBusy,
       session?.readOnlyPolicy?.allowWriteControlOps,

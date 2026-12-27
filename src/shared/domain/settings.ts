@@ -195,6 +195,12 @@ export interface RaceSettings {
   defaultPreJudgeMode: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy;
   defaultMaxRepairRounds?: RaceMaxRepairRounds;
+  /** 审计角色预设（内置覆写 + 自定义，最多 20 条自定义）。缺省使用 5 个内置双语预设。 */
+  auditRolePresets?: import('../raceAuditRoles').RaceAuditRolePreset[];
+  /** 默认启用的审计角色预设 ID 列表（长度 1..3，设置页禁重；默认人数由此唯一派生）。 */
+  defaultAuditorPresetIds?: string[];
+  /** 记忆上次多路审计的角色预设 ID 列表（用于 2→1→2 / 3→1→3 切回恢复）。 */
+  rememberedAuditorPresetIds?: string[];
   roles: Record<string, RaceRoleDefaultSetting>;
   worktreeIsolation: boolean;
   diffReview: boolean;

@@ -52,6 +52,8 @@ export type EnqueueExtra = Partial<
 > & {
   /** 空闲且被停止/错误闩锁扣留时，允许主进程解除闩锁并按 FIFO 派发既有队首。 */
   resumeHeldQueue?: boolean;
+  /** 仅显式用户输入路径置 true，允许 Tier 2 赛马被动结果卡顺风车注入。 */
+  raceHandoffEligible?: boolean;
 };
 
 export interface PromptDeliveryStore extends PromptDeliveryState {
@@ -66,6 +68,7 @@ export interface PromptDeliveryStore extends PromptDeliveryState {
     ack?: 'dispatch',
     xagentDispatch?: XAgentDispatchSpec,
     sessionLinks?: SessionLinkDraftItem[],
+    raceHandoffEligible?: boolean,
   ): Promise<void>;
   enqueueTo(
     sessionId: string,
@@ -88,6 +91,8 @@ export interface DeliverPromptOptions {
   ack?: 'dispatch';
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
+  /** 仅显式用户输入路径置 true，允许 Tier 2 赛马被动结果卡顺风车注入。 */
+  raceHandoffEligible?: boolean;
   /** 排队提示文案；省略则使用通用 `queueAddedToast`，传 `false` 显式静音。 */
   queuedMessage?: string | false;
   /** 已归档阻止提示文案；省略则使用通用 `inputArchived`，传 `false` 显式静音。 */
@@ -158,13 +163,14 @@ export async function deliverOrQueuePromptImpl(
   const sessionLinks = opts.sessionLinks?.length ? opts.sessionLinks : undefined;
   const enqueuePrompt = async (resumeHeldQueue: boolean): Promise<DeliverPromptOutcome> => {
     const extra: EnqueueExtra | undefined =
-      opts.webDebugCard || opts.xagentDispatch || sessionLinks || automated || resumeHeldQueue
+      opts.webDebugCard || opts.xagentDispatch || sessionLinks || automated || resumeHeldQueue || opts.raceHandoffEligible
         ? {
             ...(automated ? { source: (origin === 'cron' ? 'cron' : 'auto') as QueuedMessage['source'] } : {}),
             ...(opts.webDebugCard ? { webDebugCard: opts.webDebugCard } : {}),
             ...(opts.xagentDispatch ? { xagentDispatch: opts.xagentDispatch } : {}),
             ...(sessionLinks ? { sessionLinks } : {}),
             ...(resumeHeldQueue ? { resumeHeldQueue: true } : {}),
+            ...(opts.raceHandoffEligible ? { raceHandoffEligible: true } : {}),
           }
         : undefined;
     try {
@@ -202,9 +208,11 @@ export async function deliverOrQueuePromptImpl(
       opts.ack ?? 'dispatch',
       opts.xagentDispatch,
     ] as const;
-    await (sessionLinks
-      ? state.sendPromptTo(...baseArgs, sessionLinks)
-      : state.sendPromptTo(...baseArgs));
+    await (opts.raceHandoffEligible
+      ? state.sendPromptTo(...baseArgs, sessionLinks, true)
+      : sessionLinks
+        ? state.sendPromptTo(...baseArgs, sessionLinks)
+        : state.sendPromptTo(...baseArgs));
     return 'sent';
   } catch (err) {
     const msg = cleanErrorMessage(err);

@@ -24,6 +24,7 @@
 import { isCompactionNotice, isCompletedCompactionMessage } from '@shared/compaction';
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import { engineManifest, engineSupportsOverflowCompact } from '@shared/engines';
+import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { countTextTokens, NON_ASCII_TOKENS_PER_CHAR } from '@shared/seedTokens';
 import { cutText } from '@shared/text';
 import type { EngineId, EngineSwitchPlan, SessionMeta, UnifiedMessage } from '@shared/types';
@@ -492,9 +493,10 @@ function splitLeadingCompactionSummary(
  * `serializeHistoryFitted`，行为不变。
  */
 export function serializeHandoverHistory(
-  messages: UnifiedMessage[],
+  rawMessages: UnifiedMessage[],
   budgetChars: number,
 ): SeedStats {
+  const messages = projectHistoryForHandover(rawMessages);
   const split = splitLeadingCompactionSummary(messages);
   if (!split) {
     const res = serializeHistoryFitted(messages, budgetChars);
@@ -689,9 +691,10 @@ export function fitHandoverHistoryForWindow(
  *  - 区分 ASCII 代码文本（~3.2 字符/token）与非 ASCII 中文文本（~0.9 token/字符），并计入内联图片开销。
  */
 export function estimateNativeTranscriptTokens(
-  messages: ReadonlyArray<UnifiedMessage>,
+  rawMessages: ReadonlyArray<UnifiedMessage>,
   engine?: EngineId,
 ): number {
+  const messages = projectHistoryForHandover(rawMessages);
   if (messages.length === 0) return 0;
   const maxImages = engineManifest(engine)?.fiveImageLimit ? 5 : DEFAULT_MAX_IMAGES;
   const accounting = (engine ? codecFor(engine)?.tokenAccounting : undefined) ?? {};
@@ -790,6 +793,10 @@ export function estimateNativeTranscriptTokens(
       case 'error':
         total += countTextTokens(m.message) + 12;
         break;
+      case 'race_result':
+        if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) break;
+        if (m.text.trim()) total += countTextTokens(m.text) + 12;
+        break;
       default:
         break;
     }
@@ -842,7 +849,8 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
 
   // 预检保持同步（契约 469）：这里刻意用**不含文档正文**的同步切片，量到的是文本
   // 种子体量的下界；真实交接生成种子后还有一次「按实际内容与长度补判」。
-  const resolved = resolveCompactedHistorySync(srcMeta, history, lookupSession);
+  const projectedHistory = projectHistoryForHandover(history);
+  const resolved = resolveCompactedHistorySync(srcMeta, projectedHistory, lookupSession);
   const effectiveHistory = resolved.messages;
   const measured = serializeHistoryWithStats(effectiveHistory, { budget: 'full' });
   const seedChars = effectiveHistory.length ? measured.text.length : 0;

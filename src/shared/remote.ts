@@ -1291,21 +1291,11 @@ export interface RemoteTaskCardView {
   };
 }
 
-/** 赛马结果汇报投影（桌面 UnifiedMessage.raceResult 的同构精简版）：
- *  手机端据此渲染「赛马完成 · 最终方案」卡片，而非普通用户气泡。 */
-export interface RemoteRaceResult {
-  raceId: string;
-  prompt: string;
-  finalPlan: string;
-  version: number;
-  delivered: boolean;
-  /** §4.1b 从未交付状态续修重新打开，尚未二次完结前为 true。 */
-  reopened?: boolean;
-  /** 审计未通过但用户人工放行交付（显示「人工放行」而非普通已交付）。 */
-  overridden?: boolean;
-  auditPassed: boolean;
-  repairRound: number;
-}
+/** 赛马结果汇报投影（桌面 RaceResultPayload 的同构投影 + 安全只读接力展示位）：
+ *  主进程剥离内部 `handoff` 对象，仅外发 `handoffDisplayState`；老 `kind:'user'+raceResult` 缺省。 */
+export type RemoteRaceResult = import('./domain/session').RaceResultPayload & {
+  handoffDisplayState?: import('./domain/session').RaceResultHandoffDisplayState;
+};
 
 /** 选区引用魔法贴的手机端投影（marker 由桌面主进程按共享 selectionChips 预计算，
  *  手机端直接用作切分锚点——语言/格式零漂移；快照正文不出主机，点击查看时经
@@ -1349,6 +1339,7 @@ export interface RemoteRemoveQueuedResult {
  *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[]; sessionLink?: SessionLinkPromptMeta; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
+  | { kind: 'race_result'; id: string; turnId: number; text: string; createdAt: number; raceResult: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string; continuedAfterStop?: 'todo_reminder' }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1798,6 +1789,20 @@ export interface RemoteRaceSetPreJudgeModeOptions {
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
 export interface RemoteRaceGroup {
   id: string;
+  /** 赛马工作流模式（缺省/旧桌面回落 `'full'`）。 */
+  mode?: import('./raceFlow').RaceWorkflowMode;
+  /** 是否携带审辩原稿 / 冻结输入方案（正文按需经 race.artifact kind='sourcePlan' 拉取）。 */
+  hasSourcePlan?: boolean;
+  /** 审辩原稿字符数（纯数字元信息）。 */
+  sourcePlanChars?: number;
+  /** 从 plan_only 转 build_audit 时的上游血缘。 */
+  continuation?: import('./race').RaceContinuationRef;
+  /** audit_repair 重跑期间工作区持续外部变更时的注记标记。 */
+  auditWorkspaceMoved?: boolean;
+  /** 电路进度已到达最远节点下标（`resolveRaceCircuitProgress.reachedIdx`）。 */
+  circuitRank?: number;
+  /** 电路进度当前活跃节点下标（`resolveRaceCircuitProgress.activeIdx`）。 */
+  circuitActiveRank?: number;
   prompt: string;
   stage: RaceStage;
   /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
@@ -1816,6 +1821,9 @@ export interface RemoteRaceGroup {
   /** 归一化工作目录的不透明分组哈希（P0-3）：供同目录并发赛马提示匹配，不泄露宿主机真实路径。 */
   cwdGroupId?: string;
   eliminated?: RaceRole[];
+  auditRoleBindings?: Partial<Record<import('./raceAuditRoles').AuditorRole, import('./raceAuditRoles').RaceAuditRoleBinding>>;
+  eliminatedAuditors?: import('./raceAuditRoles').AuditorRole[];
+  auditSlotFaults?: Partial<Record<import('./raceAuditRoles').AuditorRole, import('./raceAuditRoles').RaceAuditSlotFault>>;
   roles: Partial<Record<RaceRole, RemoteRaceRoleConfig>>;
   sessions: Partial<Record<RaceRole, string>>;
   roleViews: Partial<Record<RaceRole, RemoteRaceRoleView>>;
@@ -1844,7 +1852,13 @@ export interface RemoteRaceGroup {
   /** 最近一条批注（judging 修订循环展示用；无批注时缺省）。 */
   lastAnnotation?: string;
   /** 最新审计结论摘要（issues 外发；正文经 race.artifact kind='audit' 拉取）。 */
-  audit?: { passed: boolean; issues: string[]; issuesTruncated?: boolean; hasBody: boolean };
+  audit?: {
+    passed: boolean;
+    issues: string[];
+    issuesTruncated?: boolean;
+    hasBody: boolean;
+    subAudits?: import('./raceAuditRoles').RaceSubAuditSummary[];
+  };
   /** 审计未通过但用户已人工放行交付。 */
   auditOverridden?: boolean;
   /** claude 别名槽位 → 展示名（`ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME` 或实际模型
@@ -1904,6 +1918,9 @@ export interface RemoteRaceDefaults {
   defaultPreJudgeMode: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy;
   defaultMaxRepairRounds?: RaceMaxRepairRounds;
+  auditRolePresets?: import('./raceAuditRoles').RaceAuditRolePreset[];
+  defaultAuditorPresetIds?: string[];
+  rememberedAuditorPresetIds?: string[];
   roles: Partial<Record<RaceRole, RemoteRaceRoleDefault>>;
 }
 
@@ -1924,6 +1941,7 @@ export type RemoteRaceArtifactKind =
   | 'rebuttalB'
   | 'rebuttalC'
   | 'finalPlan'
+  | 'sourcePlan'
   | 'audit'
   | 'preJudgeDetail'
   | 'contextSeed';
@@ -1931,6 +1949,10 @@ export type RemoteRaceArtifactKind =
 /** race.artifact 响应：kind 回显 + 正文（尚未产出时 text 为空串）。 */
 export interface RemoteRaceArtifact {
   kind: RemoteRaceArtifactKind;
+  /** 多路审计子报告稳定槽位标识（回显以便新手机对旧桌面防串档）。 */
+  subRole?: import('./raceAuditRoles').AuditorRole;
+  /** 审计报告轮次（0 = 初审，1+ = 修复后复审）。 */
+  round?: number;
   text: string;
 }
 
@@ -2759,6 +2781,10 @@ export interface PublicRaceSettingsPatch {
   defaultPreJudgeMode?: RemoteRaceDefaults['defaultPreJudgeMode'];
   defaultDesignateStrategy?: RemoteRaceDefaults['defaultDesignateStrategy'] | null;
   defaultMaxRepairRounds?: RaceMaxRepairRounds;
+  auditRolePresets?: import('./raceAuditRoles').RaceAuditRolePreset[];
+  deleteAuditRolePresetIds?: string[];
+  defaultAuditorPresetIds?: string[];
+  rememberedAuditorPresetIds?: string[] | null;
   roles?: Partial<Record<keyof RemoteRaceDefaults['roles'], Partial<RemoteRaceRoleDefault>>>;
 }
 

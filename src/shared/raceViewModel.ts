@@ -17,25 +17,37 @@ import type { RaceHandoverReceipt } from './raceContext';
 import { raceAvailableCommands, raceCommandAllowed, type RaceCommand } from './raceMachine';
 import { isRaceRoleLiveBusy, raceMemberStatus, type RaceMemberStatus } from './raceMemberStatus';
 import {
+  AUDITOR_ROLES,
   RACE_ROLES,
+  RACE_RUNTIME_ROLES,
   RACER_ROLES,
+  activeAuditorRoles,
   allTuneableRoles,
+  isAuditorRole,
   isTerminalStage,
   isWorkStage,
   preJudgeFailed,
   raceAwaitingDecision,
+  raceCircuitNodeIndex,
   raceCwdGroupId,
+  raceFlowSpec,
   raceHasPendingRevision,
   raceOutcome,
   raceResumeDirectly,
   raceTerminalNeedsAttention,
+  resolveRaceCircuitProgress,
+  resolveRaceWorkflowMode,
   stageAccumulatedMs,
-  strategyTargetRacer,
+  strategyTargetRacerOnly,
   tuneRolePhase,
   tuneableRolesForStage,
+  type AuditorRole,
   type RaceAdoptStrategy,
   type RaceArtifacts,
+  type RaceAuditRoleBinding,
+  type RaceAuditSlotFault,
   type RaceBuilderChangeSummary,
+  type RaceContinuationRef,
   type RaceGroup,
   type RaceOutcome,
   type RacePendingSteer,
@@ -44,12 +56,13 @@ import {
   type RaceRole,
   type RaceStage,
   type RaceStats,
+  type RaceWorkflowMode,
   type RacerRole,
   type TuneRolePhase,
 } from './race';
+import type { RaceSubAuditResult, RaceSubAuditSummary } from './raceAuditRoles';
 import { raceNoticeSignature } from './raceNotice';
 import {
-  raceCircuitRank,
   racePitRolesForStage,
   raceStageRank,
   resolveTerminalRoleState,
@@ -158,11 +171,22 @@ export interface RaceRoleViewModel {
   steerNative?: boolean;
   /** 仅 `builder` 在执行/修复/审计/未交付终态附带的前任文件改动摘要（用于换执行者交接 vs 回退控件）。 */
   builderChangeSummary?: RaceBuilderChangeSummary;
+  /** 当轮审计槽位已产出结果摘要或故障信息（多路审计屏障期间逐槽位更新）。 */
+  auditSubResult?: {
+    passed: boolean;
+    issueCount: number;
+    issuesTruncated?: boolean;
+    hasBody: boolean;
+    fault?: RaceAuditSlotFault;
+  };
   /** 权威角色级动作许可（客户端不再自写判断）。 */
   canStop: boolean;
   canRetry: boolean;
   canTune: boolean;
   canEliminate: boolean;
+  /** 多路审计槽位重试与故障永久移除许可（方案 A：严禁删除有效 FAIL）。 */
+  canRetryAuditor?: boolean;
+  canEliminateAuditor?: boolean;
 }
 
 /** 顶部横幅语义投影（错误 / 中断可恢复 / 反悔等）。 */
@@ -190,8 +214,14 @@ export interface RaceViewBodies {
   finalPlan?: string;
   annotations?: string[];
   auditBody?: string;
+  /** 桌面本机按槽位直读的当轮/终轮子审计正文与明细。 */
+  auditSubAudits?: RaceSubAuditResult[];
+  /** 桌面本机按需直读的 `pendingSubAudits` 各槽位正文。 */
+  pendingSubAuditBodies?: Partial<Record<AuditorRole, string>>;
   preJudgeDetail?: string;
   contextSeed?: string;
+  /** 审辩原稿或 `build_audit` 冻结输入方案（仅桌面本机按需直读，远程经 `race.artifact` 拉取）。 */
+  sourcePlan?: string;
   /** designate 模式下赛前评语正文（仅桌面本机克隆配置用，远程投影不随列表外发）。 */
   designateComment?: string;
 }
@@ -200,7 +230,17 @@ export interface RaceViewBodies {
 export interface RaceViewModel<TEngine extends string = EngineId> {
   head: RaceViewEnvelopeHead;
   id: string;
+  /** 赛马工作流模式（4 档互斥，缺省回落 `'full'`）。 */
+  mode?: RaceWorkflowMode;
   prompt: string;
+  /** 是否存在审辩原稿 / 冻结输入方案（正文桌面在 `bodies.sourcePlan`，远程经 `race.artifact` 拉取）。 */
+  hasSourcePlan?: boolean;
+  /** 审辩原稿 / 输入方案字符数（纯数字元信息）。 */
+  sourcePlanChars?: number;
+  /** 从 `plan_only` 定稿页转入 `build_audit` 的血缘信息。 */
+  continuation?: RaceContinuationRef;
+  /** `audit_repair` 复跑期间工作区持续外部变更时的注记标记。 */
+  auditWorkspaceMoved?: boolean;
   /** 仅桌面本机投影附带工作目录；远程投影省略。 */
   cwd?: string;
   /** 无路径同工作区分组键（由 `raceCwdGroupId(cwd)` 派生，跨端同源用于发令/冲突检测）。 */
@@ -209,7 +249,10 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   workspace?: string;
   parentSessionId?: string;
   stage: RaceStage;
+  /** 电路进度已到达最远节点下标（`resolveRaceCircuitProgress.reachedIdx`）。 */
   circuitRank: number;
+  /** 电路进度当前活跃节点下标（`resolveRaceCircuitProgress.activeIdx`）。 */
+  circuitActiveRank?: number;
   fillRank: number;
   stageClock: RaceViewStageClock;
   /** 兼容既有字段：与 `stageClock` 同源。 */
@@ -256,8 +299,18 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
     issues: string[];
     issuesTruncated?: boolean;
     hasBody: boolean;
+    subAudits?: RaceSubAuditSummary[];
   };
   auditOverridden?: boolean;
+  /** 冻结的各审计槽位角色绑定（独立于 roles，供 UI 展示角色名）。 */
+  auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
+  /** 已永久移除的故障审计槽位列表。 */
+  eliminatedAuditors?: AuditorRole[];
+  /** 当前审计轮次持久化故障账本。 */
+  auditSlotFaults?: Partial<Record<AuditorRole, RaceAuditSlotFault>>;
+  /** 当前审计轮次已完成有效裁决的槽位数 / 在场未移除活跃槽位数。 */
+  auditSettledCount?: number;
+  auditActiveCount?: number;
   repairRound: number;
   maxRepairRounds: number;
   repairHistory?: RaceRepairRound[];
@@ -341,6 +394,8 @@ export interface RaceStageBodySurfaceActions {
   abortConfirmMode: 'direct' | 'two-step-3s';
   overrideConfirmMode: 'direct' | 'two-step-3s';
   eliminateConfirmMode: 'direct' | 'two-step-3s';
+  eliminateAuditorConfirmMode: 'direct' | 'two-step-3s';
+  canSetAuditorRoster: boolean;
 }
 
 export interface RacePillSurfaceActions {
@@ -360,7 +415,7 @@ export interface RaceSurfaceActions {
   pill: RacePillSurfaceActions;
 }
 
-const ROLE_ORDER: readonly RaceRole[] = [...RACE_ROLES, 'preJudge'];
+const ROLE_ORDER: readonly RaceRole[] = [...RACE_RUNTIME_ROLES];
 
 /** 纯表决策：根据权威 `RaceViewModel` 与平台/本地暂态计算各区域动作与让位关系。 */
 export function resolveRaceSurfaceActions<TEngine extends string>(
@@ -379,16 +434,24 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
     if (!rv) continue;
     const isSteerableRole =
       (role === 'builder' && (vm.stage === 'building' || vm.stage === 'repairing')) ||
-      (role === 'auditor' && vm.stage === 'auditing');
+      (isAuditorRole(role) && vm.stage === 'auditing' && !rv.eliminated);
     const isRacer = (RACER_ROLES as readonly string[]).includes(role);
+    const isAud = isAuditorRole(role);
     const showRetry = isRacer
       ? rv.canRetry && (rv.memberStatus === 'stopped' || rv.status === 'error')
-      : platform === 'mobile' && !done && rv.memberStatus === 'stopped';
+      : isAud
+        ? Boolean(
+            rv.canRetryAuditor &&
+              !rv.eliminated &&
+              !liveRetryHidden(rv) &&
+              (rv.memberStatus === 'stopped' || rv.status === 'error' || Boolean(vm.auditSlotFaults?.[role])),
+          )
+        : platform === 'mobile' && !done && rv.memberStatus === 'stopped';
     laneHeader[role] = {
       showStop: rv.canStop,
       showRetry,
       showTune: rv.canTune,
-      showEliminate: rv.canEliminate,
+      showEliminate: isAud ? Boolean(rv.canEliminateAuditor) : rv.canEliminate,
       showSteer:
         isSteerableRole &&
         !vm.interrupted &&
@@ -467,6 +530,8 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
       abortConfirmMode: raceCommandConfirmMode('cancel', platform),
       overrideConfirmMode: raceCommandConfirmMode('overrideAudit', platform),
       eliminateConfirmMode: raceCommandConfirmMode('eliminateRacer', platform),
+      eliminateAuditorConfirmMode: raceCommandConfirmMode('eliminateAuditor', platform),
+      canSetAuditorRoster: cmds.has('setAuditorRoster'),
     },
     pill: {
       visible: pillVisible,
@@ -486,12 +551,22 @@ export function raceViewModelsForSession<T extends Pick<RaceViewModel<string>, '
   return racesForSession(vms, sessionId);
 }
 
-/** 某宿主/角色会话当前应浮现在输入框上方的唯一活跃赛马（跳过 config / 普通 done，保留 needsAttention 与完赛带方案）。 */
+/** 终局赛马是否存在可展示的完赛交付内容（方案或审计结论；非 aborted 终局）。双端 RaceStatusPill 与 activeRaceViewModelForSession 共用。 */
+export function raceHasDoneDeliverable(
+  vm: Pick<RaceViewModel<string>, 'hasFinalPlan'> &
+    Partial<Pick<RaceViewModel<string>, 'outcomeKind' | 'audit'>>,
+): boolean {
+  if (vm.outcomeKind === 'aborted') return false;
+  return vm.hasFinalPlan || Boolean(vm.audit && (vm.audit.hasBody || vm.audit.issues.length > 0));
+}
+
+/** 某宿主/角色会话当前应浮现在输入框上方的唯一活跃赛马（跳过 config / 普通 done，保留 needsAttention 与完赛交付）。 */
 export function activeRaceViewModelForSession<
   T extends Pick<
     RaceViewModel<string>,
     'id' | 'parentSessionId' | 'sessions' | 'updatedAt' | 'stage' | 'needsAttention' | 'hasFinalPlan'
-  >,
+  > &
+    Partial<Pick<RaceViewModel<string>, 'outcomeKind' | 'audit'>>,
 >(
   vms: readonly T[],
   sessionId: string,
@@ -507,7 +582,7 @@ export function activeRaceViewModelForSession<
   const needsAttention = mine.find((r) => r.stage === 'done' && r.needsAttention);
   if (needsAttention) return needsAttention;
   if (opts?.includeDeliveredWithPlan) {
-    return mine.find((r) => r.stage === 'done' && r.hasFinalPlan);
+    return mine.find((r) => r.stage === 'done' && raceHasDoneDeliverable(r));
   }
   return undefined;
 }
@@ -524,11 +599,11 @@ export function findSessionRaceRole(
   return undefined;
 }
 
-/** 从采纳策略反查被采纳选手角色（`adoptA`/`preferA` → `'racerA'` 等）。 */
+/** 从采纳策略反查被采纳选手角色（`adoptA`/`preferA` → `'racerA'`；`'source'` 显式映射为 `null`）。 */
 export function resolveRaceAdoptRacer(
   vm: Pick<RaceViewModel<string>, 'adoptStrategy'> | undefined,
 ): RacerRole | null {
-  return strategyTargetRacer(vm?.adoptStrategy);
+  return strategyTargetRacerOnly(vm?.adoptStrategy);
 }
 
 /** 手机/桌面首页排序优先级（待决策 3 > 异常/待处理/打断 2 > 运行中 1）。 */
@@ -632,7 +707,11 @@ export function resolveRaceStageElapsedMs(
 
 /** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控，可选预聚焦单角色）。 */
 export function resolveTuneDialogRoles(
-  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner' | 'preJudgeMode' | 'revertingBuilder'> & {
+  vm: Pick<
+    RaceViewModel<string>,
+    'stage' | 'eliminated' | 'eliminatedAuditors' | 'roles' | 'banner' | 'preJudgeMode' | 'revertingBuilder'
+  > & {
+    mode?: RaceWorkflowMode;
     canReopen?: boolean;
   },
   overall: boolean,
@@ -643,7 +722,9 @@ export function resolveTuneDialogRoles(
     return vm.roles.builder ? ['builder'] : [];
   }
   const preJudgeOff = vm.preJudgeMode === 'off' || vm.preJudgeMode === 'designate';
-  const candidates = overall ? allTuneableRoles(vm.stage, vm.eliminated) : vm.banner.tuneableRoles;
+  const candidates = overall
+    ? allTuneableRoles(vm.stage, vm.eliminated, vm.roles, vm.eliminatedAuditors, vm.mode)
+    : vm.banner.tuneableRoles;
   const allowed = candidates.filter((r) => {
     if (r === 'preJudge') {
       return !preJudgeOff && Boolean(vm.roles.preJudge ?? vm.roles.judge);
@@ -663,15 +744,22 @@ export function resolveTuneDialogRolePhase(
 
 /** 态势条指定回看/现场环节下的角色集合（现场直读 `vm.pitRoles`，回看按 `viewStage` 计算）。 */
 export function pitRolesForStageView(
-  vm: Pick<RaceViewModel<string>, 'stage' | 'pitRoles' | 'roles' | 'eliminated' | 'preJudgeMode'>,
+  vm: Pick<RaceViewModel<string>, 'stage' | 'pitRoles' | 'roles' | 'eliminated' | 'preJudgeMode'> & {
+    mode?: RaceWorkflowMode;
+    sessions?: RaceViewModel<string>['sessions'];
+    eliminatedAuditors?: AuditorRole[];
+  },
   viewStage: RaceStage,
 ): RaceRole[] {
   if (viewStage === vm.stage) return [...vm.pitRoles];
   const roles = racePitRolesForStage(
     {
+      mode: vm.mode,
       roles: vm.roles as RaceGroup['roles'],
       eliminated: vm.eliminated.filter((r): r is RacerRole => (RACER_ROLES as readonly string[]).includes(r)),
+      eliminatedAuditors: vm.eliminatedAuditors,
       preJudgeMode: vm.preJudgeMode,
+      sessions: vm.sessions,
     },
     viewStage,
   );
@@ -706,10 +794,36 @@ export function resolveRoleLaneElapsedMs(
   return rv.stageRoleDurationMs;
 }
 
+function liveRetryHidden(rv: RaceRoleViewModel): boolean {
+  return rv.memberStatus === 'running' || Boolean(rv.backgroundPending) || Boolean(rv.preparing);
+}
+
+/** 计算多路审计是否存在「其余健康槽位已收口、仅剩故障槽位卡住屏障」需人工介入态势。 */
+export function auditBarrierNeedsAttention(
+  g: Pick<RaceGroup, 'stage' | 'roles' | 'eliminatedAuditors' | 'pendingSubAudits' | 'auditSlotFaults'>,
+): boolean {
+  if (g.stage !== 'auditing') return false;
+  const active = activeAuditorRoles(g);
+  if (active.length === 0) return false;
+  let hasFault = false;
+  for (const role of active) {
+    const settled = Boolean(g.pendingSubAudits?.[role]);
+    const faulted = !settled && Boolean(g.auditSlotFaults?.[role]);
+    if (faulted) {
+      hasFault = true;
+      continue;
+    }
+    if (!settled) return false;
+  }
+  return hasFault;
+}
+
 /** 根据 `RaceGroup` 与静态字段计算 `RaceViewModel` 共享不变骨架（供主进程与纯函数单测复用）。 */
 export function computeRaceViewStaticMeta(g: RaceGroup): {
+  mode: RaceWorkflowMode;
   cwdGroupId?: string;
   circuitRank: number;
+  circuitActiveRank: number;
   fillRank: number;
   outcomeKind: RaceOutcome | undefined;
   needsAttention: boolean;
@@ -720,6 +834,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   designateStrategy?: RaceAdoptStrategy;
   designateFallbackReason?: 'eliminated';
   hasFinalPlan: boolean;
+  hasSourcePlan?: boolean;
+  sourcePlanChars?: number;
   repairReviewRound: number | undefined;
   noticeSignature: string;
   availableCommands: RaceCommand['type'][];
@@ -729,7 +845,15 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   artifacts: RaceViewModel['artifacts'];
   hasContextSeed?: boolean;
   contextSeedCount?: number;
+  auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
+  eliminatedAuditors?: AuditorRole[];
+  auditSlotFaults?: Partial<Record<AuditorRole, RaceAuditSlotFault>>;
+  auditSettledCount?: number;
+  auditActiveCount?: number;
 } {
+  const mode = resolveRaceWorkflowMode(g.mode);
+  const spec = raceFlowSpec(mode);
+  const progress = resolveRaceCircuitProgress(mode, g.stage, g.repairRound);
   const art = g.artifacts ?? {};
   const availableCommands = raceAvailableCommands(g);
   const canRevokeAdopt =
@@ -739,9 +863,9 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     !preJudgeModeAutoFinalizes(g.preJudgeMode) &&
     availableCommands.includes('revokeAdopt');
   const canResumeDirectly = raceResumeDirectly(g);
-  const tuneableRoles = (isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated)).filter((role) =>
-    raceCommandAllowed(g, { type: 'updateRole', role }).ok,
-  );
+  const tuneableRoles = (
+    isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated, g.roles, g.eliminatedAuditors, mode)
+  ).filter((role) => raceCommandAllowed(g, { type: 'updateRole', role }).ok);
   const haltedAvailable = Boolean(g.interrupted && !isTerminalStage(g.stage));
   let bannerKind: RaceBannerViewModel['kind'] = 'none';
   if (g.error) {
@@ -756,13 +880,22 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   for (const role of RACE_ROLES) {
     if (g.roles[role]) availableRoles.push(role);
   }
-  if (g.roles.preJudge || g.sessions.preJudge || preJudgeModeHasRole(g.preJudgeMode)) {
+  for (const role of AUDITOR_ROLES) {
+    if (role !== 'auditor' && g.roles[role] && !availableRoles.includes(role)) {
+      availableRoles.push(role);
+    }
+  }
+  if (spec.participatesInPlanning && (g.roles.preJudge || g.sessions.preJudge || preJudgeModeHasRole(g.preJudgeMode))) {
     if (!availableRoles.includes('preJudge')) availableRoles.push('preJudge');
   }
 
+  const activeAuditors = spec.participatesInAuditing ? activeAuditorRoles(g) : [];
+  const settledAuditors = activeAuditors.filter((r) => Boolean(g.pendingSubAudits?.[r])).length;
+  const auditAttention = spec.participatesInAuditing && auditBarrierNeedsAttention(g);
+
   const rawPitRoles = racePitRolesForStage(g, g.stage);
   const pitRoles = g.preJudgeMode === 'designate' ? rawPitRoles.filter((r) => r !== 'preJudge') : rawPitRoles;
-  const rawDesignatedTarget = g.preJudgeMode === 'designate' ? strategyTargetRacer(g.designateStrategy) : null;
+  const rawDesignatedTarget = g.preJudgeMode === 'designate' ? strategyTargetRacerOnly(g.designateStrategy) : null;
   const designateClearedByElimination = Boolean(
     rawDesignatedTarget && g.eliminated?.includes(rawDesignatedTarget),
   );
@@ -776,14 +909,19 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   const trimmedContextSeed = g.contextSeed?.trim();
   const hasContextSeed = Boolean(trimmedContextSeed);
   const contextSeedCount = trimmedContextSeed ? countSeedEntries(trimmedContextSeed) : undefined;
+  const trimmedSourcePlan = g.planSubject?.trim();
+  const hasSourcePlan = Boolean(trimmedSourcePlan);
+  const sourcePlanChars = trimmedSourcePlan ? trimmedSourcePlan.length : undefined;
   const cwdGroupId = raceCwdGroupId(g.cwd);
 
   return {
+    mode,
     ...(cwdGroupId ? { cwdGroupId } : {}),
-    circuitRank: raceCircuitRank(g.stage),
+    circuitRank: progress.reachedIdx,
+    circuitActiveRank: progress.activeIdx,
     fillRank: raceStageRank(g.stage),
     outcomeKind: raceOutcome(g),
-    needsAttention: raceTerminalNeedsAttention(g),
+    needsAttention: raceTerminalNeedsAttention(g) || auditAttention,
     canResumeDirectly,
     awaitingDecision: raceAwaitingDecision(g),
     awaitingFinalize: g.stage === 'judging' && Boolean(g.finalPlan) && !g.delivered && !raceHasPendingRevision(g),
@@ -796,6 +934,7 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     ...(designateStrategy ? { designateStrategy } : {}),
     ...(designateFallbackReason ? { designateFallbackReason } : {}),
     hasFinalPlan: Boolean(g.finalPlan),
+    ...(hasSourcePlan ? { hasSourcePlan: true, sourcePlanChars } : {}),
     repairReviewRound: repairReviewRound(g),
     noticeSignature: raceNoticeSignature(g),
     availableCommands,
@@ -819,6 +958,12 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     },
     ...(hasContextSeed ? { hasContextSeed: true } : {}),
     ...(contextSeedCount !== undefined ? { contextSeedCount } : {}),
+    ...(g.auditRoleBindings && Object.keys(g.auditRoleBindings).length > 0
+      ? { auditRoleBindings: g.auditRoleBindings }
+      : {}),
+    ...(g.eliminatedAuditors?.length ? { eliminatedAuditors: [...g.eliminatedAuditors] } : {}),
+    ...(g.auditSlotFaults && Object.keys(g.auditSlotFaults).length > 0 ? { auditSlotFaults: g.auditSlotFaults } : {}),
+    ...(activeAuditors.length > 0 ? { auditActiveCount: activeAuditors.length, auditSettledCount: settledAuditors } : {}),
   };
 }
 
@@ -849,14 +994,19 @@ export function buildRaceRoleViewModelFields(params: {
   builderChangeSummary?: RaceBuilderChangeSummary;
 }): RaceRoleViewModel {
   const { group: g, role, sessionId, status, backgroundPending } = params;
-  const failed = role === 'preJudge' && preJudgeFailed(g);
+  const isAud = isAuditorRole(role);
+  const slotFault = isAud ? g.auditSlotFaults?.[role] : undefined;
+  const pendingSub = isAud ? g.pendingSubAudits?.[role] : undefined;
+  const failed = (role === 'preJudge' && preJudgeFailed(g)) || (isAud && Boolean(slotFault) && !pendingSub);
   const isRacer = (RACER_ROLES as readonly string[]).includes(role);
-  const eliminated = isRacer && Boolean(g.eliminated?.includes(role as RacerRole));
+  const eliminated =
+    (isRacer && Boolean(g.eliminated?.includes(role as RacerRole))) ||
+    (isAud && Boolean(g.eliminatedAuditors?.includes(role)));
   const isDesignatedTarget =
     isRacer &&
     !eliminated &&
     g.preJudgeMode === 'designate' &&
-    strategyTargetRacer(g.designateStrategy) === role;
+    strategyTargetRacerOnly(g.designateStrategy) === role;
   const hasSession = Boolean(sessionId);
   const settlingBusy = Boolean(params.settling) && !g.interrupted && status !== 'error' && status !== 'closed';
   const liveBusy = hasSession && (isRaceRoleLiveBusy(status, backgroundPending, g.interrupted) || settlingBusy);
@@ -887,11 +1037,22 @@ export function buildRaceRoleViewModelFields(params: {
     !liveBusy &&
     raceCommandAllowed(g, { type: 'retryRacer', role: role as RacerRole }).ok;
 
+  const canRetryAuditor =
+    isAud &&
+    !eliminated &&
+    !liveBusy &&
+    raceCommandAllowed(g, { type: 'retryAuditor', role }).ok;
+
+  const canEliminateAuditor =
+    isAud &&
+    !eliminated &&
+    raceCommandAllowed(g, { type: 'eliminateAuditor', role }).ok;
+
   const canTune =
     !isTerminalStage(g.stage) &&
     !eliminated &&
     !g.interrupted &&
-    tuneableRolesForStage(g.stage, g.eliminated).includes(role) &&
+    tuneableRolesForStage(g.stage, g.eliminated, g.roles, g.eliminatedAuditors, g.mode).includes(role) &&
     raceCommandAllowed(g, { type: 'updateRole', role }).ok;
 
   const canEliminate =
@@ -900,6 +1061,23 @@ export function buildRaceRoleViewModelFields(params: {
     raceCommandAllowed(g, { type: 'eliminateRacer', role: role as RacerRole }).ok;
 
   const terminalRoleState = resolveTerminalRoleState(g, role, hasSession);
+  const auditSubResult = isAud
+    ? pendingSub
+      ? {
+          passed: pendingSub.passed,
+          issueCount: pendingSub.issues.length,
+          ...(pendingSub.issuesTruncated ? { issuesTruncated: true } : {}),
+          hasBody: Boolean(pendingSub.body?.trim()),
+        }
+      : slotFault
+        ? {
+            passed: false,
+            issueCount: 0,
+            hasBody: false,
+            fault: slotFault,
+          }
+        : undefined
+    : undefined;
 
   return {
     role,
@@ -929,32 +1107,43 @@ export function buildRaceRoleViewModelFields(params: {
     ...(params.pendingSteers?.length ? { pendingSteers: params.pendingSteers } : {}),
     ...(params.steerNative !== undefined ? { steerNative: params.steerNative } : {}),
     ...(params.builderChangeSummary !== undefined ? { builderChangeSummary: params.builderChangeSummary } : {}),
+    ...(auditSubResult ? { auditSubResult } : {}),
     canStop,
     canRetry,
     canTune,
     canEliminate,
+    ...(isAud ? { canRetryAuditor, canEliminateAuditor } : {}),
   };
 }
 
-export type RaceSteerBadgeSummary = Partial<Record<'building' | 'auditing', { count: number; returned: boolean }>>;
+export type RaceSteerBadgeSummary = Partial<Record<'building' | 'repairing' | 'auditing', { count: number; returned: boolean }>>;
 
-/** 汇总可引导环节（执行 / 审计）的待送达与退回指令角标，供双端电路节点共用（R8）。 */
+/** 汇总可引导环节（执行 / 修复 / 审计）的待送达与退回指令角标，供双端电路节点共用（R8）。 */
 export function summarizeRaceSteerBadges(
-  vm: Pick<RaceViewModel<string>, 'roleViews'>,
+  vm: Pick<RaceViewModel<string>, 'roleViews'> & { mode?: RaceWorkflowMode },
 ): RaceSteerBadgeSummary {
   const out: RaceSteerBadgeSummary = {};
   const builderSteers = vm.roleViews.builder?.pendingSteers;
   if (builderSteers?.length) {
-    out.building = {
+    const anchor = raceFlowSpec(vm.mode).repairAnchorStage === 'repairing' ? 'repairing' : 'building';
+    out[anchor] = {
       count: builderSteers.length,
       returned: builderSteers.some((s) => s.status === 'returned'),
     };
   }
-  const auditorSteers = vm.roleViews.auditor?.pendingSteers;
-  if (auditorSteers?.length) {
+  let auditCount = 0;
+  let auditReturned = false;
+  for (const role of AUDITOR_ROLES) {
+    const steers = vm.roleViews[role]?.pendingSteers;
+    if (steers?.length) {
+      auditCount += steers.length;
+      if (steers.some((s) => s.status === 'returned')) auditReturned = true;
+    }
+  }
+  if (auditCount > 0) {
     out.auditing = {
-      count: auditorSteers.length,
-      returned: auditorSteers.some((s) => s.status === 'returned'),
+      count: auditCount,
+      returned: auditReturned,
     };
   }
   return out;
@@ -1008,32 +1197,36 @@ export function resolveRaceCircuitAwaitingKind(
   return undefined;
 }
 
-/** 推导电路进度条单个节点的语义状态（双端统一真源，区分 AI 运行 / 等人工确认 / 报错 / 打断）。 */
+/** 推导电路进度条单个节点的语义状态（双端统一真源，按模式双值进度 `{ activeIdx, reachedIdx }` 统一推导）。 */
 export function resolveRaceCircuitNodeStatus(params: {
   stage: RaceStage;
   nodeStage: RaceStage;
+  mode?: RaceWorkflowMode;
+  repairRound?: number;
   awaitingKind?: RaceCircuitAwaitingKind;
   hasError?: boolean;
   interrupted?: boolean;
 }): RaceCircuitNodeStatus {
-  const { stage, nodeStage, awaitingKind, hasError, interrupted } = params;
+  const { stage, nodeStage, mode = 'full', repairRound = 0, awaitingKind, hasError, interrupted } = params;
+  // 契约 822：修复预算耗尽未交付的终局末位节点须保持呼吸等待态，可点击定位到续修/放行卡片。
   if (stage === 'done') {
     if (nodeStage === 'done' && awaitingKind === 'undelivered') return 'awaiting';
     return 'done';
   }
-  if (stage === 'repairing' && nodeStage === 'auditing') {
-    return 'looping';
-  }
-  const activeRank = stage === 'repairing' ? raceCircuitRank('building') : raceCircuitRank(stage);
-  if (activeRank < 0) return 'pending';
-  const nodeRank = raceCircuitRank(nodeStage);
-  if (nodeRank < activeRank) return 'done';
-  if (nodeRank === activeRank) {
+  const nodeIdx = raceCircuitNodeIndex(nodeStage, mode);
+  if (nodeIdx < 0) return 'pending';
+  const { activeIdx, reachedIdx } = resolveRaceCircuitProgress(mode, stage, repairRound);
+  if (activeIdx < 0) return 'pending';
+  if (nodeIdx === activeIdx) {
     if (hasError) return 'error';
     if (interrupted) return 'interrupted';
     if (awaitingKind !== undefined) return 'awaiting';
     return 'running';
   }
+  if (nodeIdx > activeIdx && nodeIdx <= reachedIdx) {
+    return 'looping';
+  }
+  if (nodeIdx < activeIdx) return 'done';
   return 'pending';
 }
 
@@ -1041,6 +1234,8 @@ export function resolveRaceCircuitNodeStatus(params: {
 export function resolveRaceCircuitNodeAction(params: {
   stage: RaceStage;
   nodeStage: RaceStage;
+  mode?: RaceWorkflowMode;
+  repairRound?: number;
   nodeStatus: RaceCircuitNodeStatus;
   awaitingKind?: RaceCircuitAwaitingKind;
   reviewing: boolean;
@@ -1050,6 +1245,8 @@ export function resolveRaceCircuitNodeAction(params: {
   const {
     stage,
     nodeStage,
+    mode = 'full',
+    repairRound = 0,
     nodeStatus,
     awaitingKind,
     reviewing,
@@ -1059,8 +1256,10 @@ export function resolveRaceCircuitNodeAction(params: {
   if (nodeStatus === 'awaiting' && awaitingKind) {
     return { clickable: true, kind: 'focus-awaiting', awaitingKind, nextView: null };
   }
-  const isCurrent = nodeStage === stage || (stage === 'repairing' && nodeStage === 'building');
-  const isReached = stage === 'done' || raceCircuitRank(nodeStage) <= raceCircuitRank(stage);
+  const nodeIdx = raceCircuitNodeIndex(nodeStage, mode);
+  const { activeIdx, reachedIdx } = resolveRaceCircuitProgress(mode, stage, repairRound);
+  const isCurrent = nodeIdx >= 0 && (stage === 'done' ? nodeStage === 'done' : nodeIdx === activeIdx);
+  const isReached = nodeIdx >= 0 && (stage === 'done' || nodeIdx <= reachedIdx);
   if (reviewing) {
     if (isCurrent || isViewingNode) return { clickable: true, kind: 'back-to-live', nextView: null };
     if (isReached && nodeStatus !== 'looping') return { clickable: true, kind: 'review', nextView: { stage: nodeStage } };

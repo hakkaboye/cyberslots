@@ -191,11 +191,14 @@ function MessageItem({
     case 'turn_end':
       return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} turnMetrics={turnMetrics} />;
 
+    case 'race_result':
+      return <RaceResultDivider msg={msg} />;
+
     case 'system':
       return <SystemMessageItem msg={msg} sessionId={sessionId} />;
 
     default:
-      return null;
+      return assertNever(msg);
   }
 }
 

@@ -13,7 +13,14 @@
  *     `stage !== 'judging'` 之类的内联判据（编排器 / RPC 全部走 raceCommandAllowed）。
  *   - 本文件只依赖 `./race` 的类型与常量，同时被主进程、渲染层、手机端打包。
  */
-import { RACER_ROLES, raceOutcome } from './race';
+import {
+  RACER_ROLES,
+  activeAuditorRoles,
+  isAuditorRole,
+  isRoleParticipatingInMode,
+  raceFlowSpec,
+  raceOutcome,
+} from './race';
 import type { RaceGroup, RaceOutcome, RaceRole, RaceStage, RacerRole } from './race';
 
 /** 命令词汇表（与编排器公开方法一一对应）。 */
@@ -28,6 +35,9 @@ export type RaceCommand =
   | { type: 'restartPlanning' }
   | { type: 'eliminateRacer'; role: RaceRole }
   | { type: 'retryRacer'; role: RaceRole }
+  | { type: 'setAuditorRoster' }
+  | { type: 'retryAuditor'; role: RaceRole }
+  | { type: 'eliminateAuditor'; role: RaceRole }
   | { type: 'updateRole'; role: RaceRole }
   | { type: 'stopRole'; role: RaceRole }
   | { type: 'overrideAudit' }
@@ -63,11 +73,16 @@ export type RaceMachineState = Pick<
   | 'repairRound'
   | 'maxRepairRounds'
   | 'revertingBuilder'
->;
+> &
+  Partial<Pick<RaceGroup, 'mode' | 'planSubject' | 'pendingSubAudits' | 'eliminatedAuditors' | 'auditSlotFaults'>> & {
+    /** 可选显式标记是否携带审辩原方案（供无 `planSubject` 的远端投影使用）。 */
+    hasSourcePlan?: boolean;
+  };
 
 const ALL_STAGES: readonly RaceStage[] = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'];
 const NOT_DONE: readonly RaceStage[] = ALL_STAGES.filter((s) => s !== 'done');
 const PICK_WINDOW: readonly RaceStage[] = ['planning', 'rebuttal', 'judging'];
+const PRE_AUDIT_ROSTER_WINDOW: readonly RaceStage[] = ['planning', 'rebuttal', 'judging', 'building'];
 
 /**
  * 粗粒度阶段窗（数据表）：命令只允许在这些环节发起。
@@ -84,6 +99,9 @@ export const COMMAND_STAGES: Readonly<Record<RaceCommandType, readonly RaceStage
   restartPlanning: PICK_WINDOW,
   eliminateRacer: PICK_WINDOW,
   retryRacer: ['planning', 'rebuttal'],
+  setAuditorRoster: PRE_AUDIT_ROSTER_WINDOW,
+  retryAuditor: ['auditing'],
+  eliminateAuditor: ['auditing'],
   updateRole: NOT_DONE,
   // 单角色停止：只中止该角色在飞回合（不终止整场赛马，与 cancel 严格区分）。
   stopRole: NOT_DONE,
@@ -99,59 +117,84 @@ type ExtraRule = (g: RaceMachineState, cmd: RaceCommand) => boolean;
 
 /** 细粒度谓词：与阶段窗取交集。缺省 = 无附加条件。 */
 const EXTRA_RULES: Partial<Record<RaceCommandType, ExtraRule>> = {
-  adopt: (g) => !g.adopt,
-  revise: (g) => !!g.finalPlan,
-  finalize: (g) => !!g.finalPlan,
-  rerunJudge: (g) => !!g.adopt,
-  revokeAdopt: (g) => !!g.adopt && !g.finalPlan,
-  acceptPreJudge: (g) => !!g.preJudgeRecommendation && !g.adopt,
-  dismissPreJudge: (g) => !g.adopt,
-  // 重赛只在裁判选策略前：已采纳或已出方案后不提供回退。
-  restartPlanning: (g) => !g.adopt && !g.finalPlan,
+  adopt: (g) => raceFlowSpec(g.mode).participatesInPlanning && !g.adopt,
+  revise: (g) => raceFlowSpec(g.mode).participatesInPlanning && !!g.finalPlan,
+  finalize: (g) => raceFlowSpec(g.mode).participatesInPlanning && !!g.finalPlan,
+  rerunJudge: (g) => raceFlowSpec(g.mode).participatesInPlanning && !!g.adopt,
+  revokeAdopt: (g) => raceFlowSpec(g.mode).participatesInPlanning && !!g.adopt && !g.finalPlan,
+  acceptPreJudge: (g) => raceFlowSpec(g.mode).participatesInPlanning && !!g.preJudgeRecommendation && !g.adopt,
+  dismissPreJudge: (g) => raceFlowSpec(g.mode).participatesInPlanning && !g.adopt,
+  // 重赛只在裁判选策略前且模式包含规划阶段：已采纳或已出方案后不提供回退。
+  restartPlanning: (g) => raceFlowSpec(g.mode).participatesInPlanning && !g.adopt && !g.finalPlan,
   // 剔除窗口：judging 仅限未采纳；铁规：剩余参赛选手 ≥ 2。
   eliminateRacer: (g, cmd) => {
     if (cmd.type !== 'eliminateRacer') return false;
+    if (!raceFlowSpec(g.mode).participatesInPlanning) return false;
     if (g.stage === 'judging' && g.adopt) return false;
     if (!(RACER_ROLES as readonly string[]).includes(cmd.role)) return false;
     const racer = cmd.role as RacerRole;
     if (!g.roles[racer] || g.eliminated?.includes(racer)) return false;
     return RACER_ROLES.filter((r) => !!g.roles[r] && !g.eliminated?.includes(r)).length > 2;
   },
-  retryRacer: (_g, cmd) => cmd.type === 'retryRacer' && (RACER_ROLES as readonly string[]).includes(cmd.role),
-  // 未参赛 / 已剔除的选手不接受调整；裁判永远可调（出方案前换裁判是常规操作）；
-  // 初审在 AI 初审模式或已配初审配置时可调（off / designate 不调）。
+  retryRacer: (g, cmd) =>
+    cmd.type === 'retryRacer' &&
+    raceFlowSpec(g.mode).participatesInPlanning &&
+    (RACER_ROLES as readonly string[]).includes(cmd.role),
+  // 审计前编组调整仅在参与审计的模式且未进入 auditing 前开放；异步回退改动期间锁住。
+  setAuditorRoster: (g) => raceFlowSpec(g.mode).participatesInAuditing && !g.revertingBuilder,
+  // 单槽位审计重试：仅限参与审计的模式、auditing 阶段、已配置且未移除的审计槽位。
+  retryAuditor: (g, cmd) => {
+    if (cmd.type !== 'retryAuditor') return false;
+    if (!raceFlowSpec(g.mode).participatesInAuditing) return false;
+    if (!isAuditorRole(cmd.role)) return false;
+    return Boolean(g.roles[cmd.role]) && !g.eliminatedAuditors?.includes(cmd.role);
+  },
+  // 方案 A（严禁删反对票）：仅允许移除当轮在 auditSlotFaults 有故障且无有效裁决的槽位，且至少保留 1 路活跃审计。
+  eliminateAuditor: (g, cmd) => {
+    if (cmd.type !== 'eliminateAuditor') return false;
+    if (!raceFlowSpec(g.mode).participatesInAuditing) return false;
+    if (!isAuditorRole(cmd.role)) return false;
+    if (!g.roles[cmd.role] || g.eliminatedAuditors?.includes(cmd.role)) return false;
+    if (!g.auditSlotFaults?.[cmd.role]) return false;
+    if (g.pendingSubAudits?.[cmd.role]) return false;
+    return activeAuditorRoles(g).length > 1;
+  },
+  // 仅放行当前模式实际参赛的角色；未参赛 / 已剔除的选手不接受调整；已移除的故障审计槽位不可再调。
   updateRole: (g, cmd) => {
     if (cmd.type !== 'updateRole') return false;
     if (g.revertingBuilder) return false;
+    if (!isRoleParticipatingInMode(cmd.role, g.mode)) return false;
     if (cmd.role === 'judge') return true;
     if (cmd.role === 'preJudge') {
       if (g.preJudgeMode === 'off' || g.preJudgeMode === 'designate') return false;
       return Boolean(g.roles.preJudge || g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto');
     }
     if (!g.roles[cmd.role]) return false;
+    if (isAuditorRole(cmd.role)) return !g.eliminatedAuditors?.includes(cmd.role);
     return !g.eliminated?.includes(cmd.role as RacerRole);
   },
-  // 单角色停止：参赛资格同 updateRole（未参赛/已剔除者无回合可停）；
-  // `preJudge` 是编排器内部临时角色（不在 roles 里），由编排器按在飞回合兜底。
+  // 单角色停止：参赛资格同 updateRole（未参赛/已剔除者无回合可停）。
   stopRole: (g, cmd) => {
     if (cmd.type !== 'stopRole') return false;
     if (g.revertingBuilder) return false;
+    if (!isRoleParticipatingInMode(cmd.role, g.mode)) return false;
     if (cmd.role === 'preJudge') return true;
     if (!g.roles[cmd.role]) return false;
+    if (isAuditorRole(cmd.role)) return !g.eliminatedAuditors?.includes(cmd.role);
     return !g.eliminated?.includes(cmd.role as RacerRole);
   },
-  // 按终局性质判：有审计结论且未通过、未交付；未终结（审计 FAIL 后的回环窗口）或「预算耗尽未交付」可放行，
-  // 「用户中止」(aborted) 不得被标成人工放行；异步回退前任改动期间同样禁止交付。
+  // 按终局性质判：有审计结论且未通过、未交付；plan_only 不参与审计一律拒绝。
   overrideAudit: (g) => {
+    if (!raceFlowSpec(g.mode).participatesInAuditing) return false;
     if (g.revertingBuilder) return false;
     if (!g.audit || g.audit.passed || g.delivered) return false;
     const outcome = raceOutcome(g);
     return outcome === undefined || outcome === 'undelivered';
   },
-  // 预算耗尽未交付（且未放行/未交付/未中止）允许显式追加轮数重进 repairing；aborted / delivered / overridden 保持死墙。
-  reopen: (g) => raceOutcome(g) === 'undelivered',
-  // 赛中允许在规划/反驳/未采纳裁判窗切换初审模式；已采纳后锁定。
-  setPreJudgeMode: (g) => g.stage !== 'judging' || !g.adopt,
+  // 预算耗尽未交付允许显式追加轮数重进 repairing；plan_only 不参与审修禁止重开。
+  reopen: (g) => raceFlowSpec(g.mode).participatesInAuditing && raceOutcome(g) === 'undelivered',
+  // 赛中允许在包含规划的模式的规划/反驳/未采纳裁判窗切换初审模式；已采纳后锁定。
+  setPreJudgeMode: (g) => raceFlowSpec(g.mode).participatesInPlanning && (g.stage !== 'judging' || !g.adopt),
   // 异步回退前任 builder 改动期间阻塞普通 resume，只放行显式 forceTakeover 接管（P0-4）。
   resume: (g, cmd) => (cmd.type === 'resume' && cmd.forceTakeover === true) || !g.revertingBuilder,
 };
@@ -174,6 +217,7 @@ export const RACE_PARAMLESS_COMMANDS = [
   'acceptPreJudge',
   'dismissPreJudge',
   'restartPlanning',
+  'setAuditorRoster',
   'overrideAudit',
   'reopen',
   'setPreJudgeMode',

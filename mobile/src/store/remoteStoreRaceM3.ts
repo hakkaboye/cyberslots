@@ -93,6 +93,7 @@ export async function callRaceUpdateRoleAction(
     const payload: Record<string, unknown> = { raceId, role, cfg };
     if (opts?.revertBuilderChanges) payload.revertBuilderChanges = true;
     if (opts?.deferResume) payload.deferResume = true;
+    if (opts?.auditRoleBinding) payload.auditRoleBinding = opts.auditRoleBinding;
     return await client.call<RemoteRaceGroup>('race.updateRole', payload, 15_000);
   } catch {
     return null;

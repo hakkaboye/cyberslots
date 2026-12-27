@@ -8,6 +8,29 @@ import type { IPC } from './ipc';
 import type { RacePreJudgeMode, RaceRole } from './race';
 import type { RaceCommandType } from './raceMachine';
 import type { RemoteRaceArtifactKind } from './remote';
+export {
+  RACE_FLOW_SPECS,
+  RACE_WORKFLOW_MODES,
+  isRaceWorkflowMode,
+  isRoleParticipatingInMode,
+  participatingRoles,
+  raceCircuitNodeIndex,
+  raceFlowSpec,
+  raceHoldsWriteLock,
+  raceHostLockKey,
+  resolveRaceCircuitProgress,
+  resolveRaceWorkflowMode,
+  type ParticipatingRolesLike,
+  type RaceAuditEvidenceKind,
+  type RaceAuditStatus,
+  type RaceCircuitProgress,
+  type RaceDeliveryKind,
+  type RaceFinalizeTarget,
+  type RaceFlowLoopEdge,
+  type RaceFlowSpec,
+  type RaceWorkflowMode,
+  type RaceWriteLockLike,
+} from './raceFlow';
 
 export type RaceConfirmMode = 'direct' | 'two-step-3s';
 export type RaceCommandCategory = 'decision' | 'stage' | 'role' | 'lifecycle';
@@ -29,7 +52,7 @@ export interface RaceCommandSpec {
   appServiceMethod: string;
 }
 
-/** 赛马全量命令元数据真源：覆盖 17 个 RaceCommandType 与双端 IPC / RPC / AppService 映射。 */
+/** 赛马全量命令元数据真源：覆盖 20 个 RaceCommandType 与双端 IPC / RPC / AppService 映射。 */
 export const RACE_COMMAND_SPECS: Readonly<Record<RaceCommandType, RaceCommandSpec>> = {
   adopt: {
     type: 'adopt',
@@ -141,6 +164,39 @@ export const RACE_COMMAND_SPECS: Readonly<Record<RaceCommandType, RaceCommandSpe
     rpcMethod: 'race.retryRacer',
     appServiceMethod: 'retryRacer',
   },
+  setAuditorRoster: {
+    type: 'setAuditorRoster',
+    category: 'role',
+    destructive: 'none',
+    roleScoped: false,
+    confirmMode: { desktop: 'direct', mobile: 'direct' },
+    ipcKey: 'raceSetAuditorRoster',
+    ipcChannel: 'race:set-auditor-roster',
+    rpcMethod: 'race.setAuditorRoster',
+    appServiceMethod: 'setAuditorRoster',
+  },
+  retryAuditor: {
+    type: 'retryAuditor',
+    category: 'role',
+    destructive: 'none',
+    roleScoped: true,
+    confirmMode: { desktop: 'direct', mobile: 'direct' },
+    ipcKey: 'raceRetryAuditor',
+    ipcChannel: 'race:retry-auditor',
+    rpcMethod: 'race.retryAuditor',
+    appServiceMethod: 'retryAuditor',
+  },
+  eliminateAuditor: {
+    type: 'eliminateAuditor',
+    category: 'role',
+    destructive: 'high',
+    roleScoped: true,
+    confirmMode: { desktop: 'two-step-3s', mobile: 'two-step-3s' },
+    ipcKey: 'raceEliminateAuditor',
+    ipcChannel: 'race:eliminate-auditor',
+    rpcMethod: 'race.eliminateAuditor',
+    appServiceMethod: 'eliminateAuditor',
+  },
   updateRole: {
     type: 'updateRole',
     category: 'role',
@@ -224,10 +280,12 @@ export type RaceConfirmSpecKey =
   | 'cancel'
   | 'stopRole'
   | 'eliminateRacer'
+  | 'eliminateAuditor'
   | 'overrideAudit'
   | 'restartPlanning'
   | 'resume'
-  | 'retryRacer';
+  | 'retryRacer'
+  | 'retryAuditor';
 
 export interface RaceDestructiveConfirmSpec {
   command: RaceConfirmSpecKey;
@@ -240,10 +298,12 @@ export const RACE_DESTRUCTIVE_CONFIRM_SPECS: Readonly<Record<RaceConfirmSpecKey,
   cancel: { command: 'cancel', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
   stopRole: { command: 'stopRole', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
   eliminateRacer: { command: 'eliminateRacer', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
+  eliminateAuditor: { command: 'eliminateAuditor', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
   overrideAudit: { command: 'overrideAudit', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
   restartPlanning: { command: 'restartPlanning', confirmMode: 'two-step-3s', timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS },
   resume: { command: 'resume', confirmMode: 'direct', timeoutMs: 0 },
   retryRacer: { command: 'retryRacer', confirmMode: 'direct', timeoutMs: 0 },
+  retryAuditor: { command: 'retryAuditor', confirmMode: 'direct', timeoutMs: 0 },
 };
 
 /** 查询指定命令在目标端上的确认模式（单一真源）。 */
@@ -326,7 +386,8 @@ export type RaceDesktopArtifactKind =
   | 'finalPlan'
   | 'audit'
   | 'preJudge'
-  | 'contextSeed';
+  | 'contextSeed'
+  | 'sourcePlan';
 
 export type RaceArtifactPhase = 'config' | 'planning' | 'rebuttal' | 'judging' | 'auditing';
 
@@ -334,11 +395,12 @@ export interface RaceArtifactSpec {
   kind: RemoteRaceArtifactKind;
   desktopKind: RaceDesktopArtifactKind;
   phase: RaceArtifactPhase;
-  role: RaceRole;
+  role?: RaceRole;
 }
 
 export const RACE_ARTIFACT_KIND_ORDER: readonly RemoteRaceArtifactKind[] = [
   'contextSeed',
+  'sourcePlan',
   'planA',
   'planB',
   'planC',
@@ -353,6 +415,7 @@ export const RACE_ARTIFACT_KIND_ORDER: readonly RemoteRaceArtifactKind[] = [
 /** 赛马产物跨端元数据真源：对齐远程 RemoteRaceArtifactKind 与桌面 artifactKind。 */
 export const RACE_ARTIFACT_SPECS: Readonly<Record<RemoteRaceArtifactKind, RaceArtifactSpec>> = {
   contextSeed: { kind: 'contextSeed', desktopKind: 'contextSeed', phase: 'config', role: 'racerA' },
+  sourcePlan: { kind: 'sourcePlan', desktopKind: 'sourcePlan', phase: 'config' },
   planA: { kind: 'planA', desktopKind: 'planA', phase: 'planning', role: 'racerA' },
   planB: { kind: 'planB', desktopKind: 'planB', phase: 'planning', role: 'racerB' },
   planC: { kind: 'planC', desktopKind: 'planC', phase: 'planning', role: 'racerC' },

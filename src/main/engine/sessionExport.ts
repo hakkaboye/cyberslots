@@ -173,6 +173,14 @@ export function buildSessionMarkdown(
           lines.push('');
         }
         break;
+      case 'race_result':
+        if (m.text.trim()) {
+          lines.push('### Race Result');
+          lines.push('');
+          lines.push(m.text);
+          lines.push('');
+        }
+        break;
       default:
         break;
     }
@@ -285,6 +293,13 @@ export function buildSessionPlainText(
       case 'system':
         if (m.text.trim()) {
           lines.push(`[System: ${m.text}]`);
+          lines.push('');
+        }
+        break;
+      case 'race_result':
+        if (m.text.trim()) {
+          lines.push('[Race Result]');
+          lines.push(m.text);
           lines.push('');
         }
         break;

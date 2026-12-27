@@ -10,19 +10,32 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, CopyPlus, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
+import { AlertTriangle, ChevronRight, CopyPlus, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
   RACE_MAX_REPAIR_OPTIONS,
-  availableDesignateStrategies,
   normalizeDesignateStrategy,
   sameCwdActiveRaces,
   sanitizeRaceMaxRepairRounds,
   type RaceCwdConflictTarget,
   type RaceMaxRepairRounds,
+  type RaceWorkflowMode,
 } from '@shared/race';
-import { isRaceHostConflictError } from '@shared/raceM3Ui';
+import {
+  AUDITOR_ROLES,
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  resolveEffectiveAuditRolePresets,
+  sanitizeAuditorPresetIds,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
+import {
+  buildAuditRoleBindingsMap,
+  useRaceAuditorSelectionController,
+} from '@shared-ui/hooks/useRaceAuditorSelectionController';
+import { useRaceLaunchController } from '@shared-ui/hooks/useRaceLaunchController';
+import { isRaceCwdConflictError, isRaceHostConflictError } from '@shared/raceM3Ui';
+import { MobileCwdConflictNotice } from './RaceM3Controls';
 import {
   seedReceiverRoles,
   serializeContextSeed,
@@ -49,8 +62,9 @@ import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { BrandHero } from './BrandHero';
 import MobileContextSeedEditor from './MobileContextSeedEditor';
-import { RaceRoleConfigList } from './race/RaceRoleConfigList';
-import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
+import { MobileAuditRoleManagerSheet } from './race/MobileAuditRoleManagerSheet';
+import { RaceRoleConfigList, type RaceAuditRolePickerConfig } from './race/RaceRoleConfigList';
+import { materializeRoleCatalogDefaults, type RaceRoleValue } from './race/raceRoleModel';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
 import { Sheet } from './Sheet';
@@ -83,14 +97,21 @@ const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
     judge: { engine: 'codex', modelId: '', effort: '' },
     builder: { engine: 'codex', modelId: '', effort: '' },
     auditor: { engine: 'codex', modelId: '', effort: '' },
+    auditor2: { engine: 'kimi', modelId: '', effort: '' },
+    auditor3: { engine: 'opencode', modelId: '', effort: '' },
   },
 };
 
-const ROLE_ORDER: RemoteRaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'];
-const ALL_ROLES: RemoteRaceRole[] = [...ROLE_ORDER, 'preJudge'];
+const NON_AUDITOR_ROLE_ORDER: RemoteRaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder'];
+const ALL_ROLES: RemoteRaceRole[] = [...NON_AUDITOR_ROLE_ORDER, ...AUDITOR_ROLES, 'preJudge'];
 
 function roleDefaults(defaults: RemoteRaceDefaults, role: RemoteRaceRole): RemoteRaceRoleConfig {
-  const d = role === 'preJudge' ? defaults.roles.preJudge ?? defaults.roles.judge : defaults.roles[role];
+  const d =
+    role === 'preJudge'
+      ? defaults.roles.preJudge ?? defaults.roles.judge
+      : role === 'auditor2' || role === 'auditor3'
+        ? defaults.roles[role] ?? defaults.roles.auditor
+        : defaults.roles[role];
   const engine = d?.engine ?? 'codex';
   const preset = sanitizeRaceRoleAgentPreset(role, engine, d?.agentPreset);
   return {
@@ -118,10 +139,13 @@ export default function RaceFireSheet({
   const raceDefaults = useRemoteStore((s) => s.raceDefaults);
   const cloneSource = useRemoteStore((s) => s.raceFireClone);
   const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
+  const raceFirePrefill = useRemoteStore((s) => s.raceFirePrefill);
+  const setRaceFirePrefill = useRemoteStore((s) => s.setRaceFirePrefill);
   const races = useRemoteStore((s) => s.races);
   const raceViewModels = useRemoteStore((s) => s.raceViewModels);
   const sessions = useRemoteStore((s) => s.sessions);
   const refreshRaceDefaults = useRemoteStore((s) => s.refreshRaceDefaults);
+  const updateSettings = useRemoteStore((s) => s.updateSettings);
   const fireRace = useRemoteStore((s) => s.fireRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
@@ -137,16 +161,18 @@ export default function RaceFireSheet({
     wasOpenRef.current = open;
     // 只在打开后关闭时清零：SessionPage 首帧挂载 open=false 会早于父级自动打开效应执行，
     // 直接判断 !open 会在 RacePage -> #session/<host> 跳转时把刚写入的 raceFireClone 抹掉。
-    if (wasOpen && !open && cloneSource) {
-      setRaceFireClone(null);
+    if (wasOpen && !open) {
+      if (cloneSource) setRaceFireClone(null);
+      if (raceFirePrefill) setRaceFirePrefill(null);
     }
-  }, [open, cloneSource, setRaceFireClone]);
+  }, [open, cloneSource, raceFirePrefill, setRaceFireClone, setRaceFirePrefill]);
 
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RemoteRaceRole, RemoteRaceRoleConfig>>(
       () => Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(FALLBACK_DEFAULTS, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>,
   );
   const [racerC, setRacerC] = useState(false);
+  const launch = useRaceLaunchController({ includeC: racerC });
   const [preJudgeMode, setPreJudgeMode] = useState<RemoteRacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RemoteRaceAdoptStrategy | ''>('');
   const [designateComment, setDesignateComment] = useState('');
@@ -175,11 +201,42 @@ export default function RaceFireSheet({
   });
   const historyIncomplete = seedHistory.incomplete;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
+  const [auditManagerOpen, setAuditManagerOpen] = useState(false);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const { catalog, loading: catalogLoading, error: catalogError } = useEngineSettingsCatalogState(open);
   const [defaultsApplied, setDefaultsApplied] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  const rawAuditPresets = settings?.race?.auditRolePresets ?? raceDefaults?.auditRolePresets;
+  const resolvedAuditPresets = useMemo(
+    () => resolveEffectiveAuditRolePresets(rawAuditPresets, locale),
+    [rawAuditPresets, locale],
+  );
+  const engineOrder = useMemo(
+    () => (engines.length > 0 ? engines.map((e) => e.id) : (['codex', 'kimi', 'opencode', 'claude'] as const)),
+    [engines],
+  );
+  const auditorAvailability = useMemo(
+    () => (engines.length > 0 ? Object.fromEntries(engines.map((e) => [e.id, true])) : null),
+    [engines],
+  );
+  const auditorFallback = useMemo(
+    () => ({
+      engine: (raceDefaults?.roles.auditor?.engine ?? FALLBACK_DEFAULTS.roles.auditor?.engine ?? 'codex') as import('@shared/types').EngineId,
+      modelId: raceDefaults?.roles.auditor?.modelId ?? '',
+      effort: raceDefaults?.roles.auditor?.effort ?? '',
+    }),
+    [raceDefaults?.roles.auditor],
+  );
+  const auditorCtrl = useRaceAuditorSelectionController({
+    presets: resolvedAuditPresets,
+    fallback: auditorFallback,
+    engineOrder: engineOrder as unknown as readonly import('@shared/types').EngineId[],
+    availability: auditorAvailability,
+    allowDuplicates: true,
+    initialPresetIds: [DEFAULT_BUILTIN_AUDIT_PRESET_ID],
+  });
 
   const promptInputRef = useRef<HTMLTextAreaElement>(null);
   // ── STT 语音识别状态机（共享 hook：与 SessionPage 同一套收尾冲刷/防丢字逻辑）──
@@ -234,6 +291,12 @@ export default function RaceFireSheet({
       return;
     }
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
+    const mergedPrefill = raceFirePrefill
+      ? raceFirePrefill
+      : cloneSource
+        ? { mode: cloneSource.mode, sourcePlan: cloneSource.sourcePlan }
+        : null;
+    launch.resetFromPrefill(mergedPrefill);
     setPrompt('');
     if (cloneSource) {
       const cr = cloneSource.roles;
@@ -264,6 +327,25 @@ export default function RaceFireSheet({
       );
       setDesignateComment(cloneSource.designateComment ?? '');
       setMaxRepairRounds(sanitizeRaceMaxRepairRounds(cloneSource.maxRepairRounds));
+      const clonedSlots = AUDITOR_ROLES.filter((r) => Boolean(cr[r] || cloneSource.auditRoleBindings?.[r]));
+      const clonedPresetIds = sanitizeAuditorPresetIds(
+        clonedSlots.map((r) => cloneSource.auditRoleBindings?.[r]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID),
+        rawAuditPresets,
+        { allowDuplicates: true },
+      );
+      const clonedOverrides: Partial<Record<AuditorRole, { engine: import('@shared/types').EngineId; modelId?: string; effort?: string; presetId?: string }>> = {};
+      clonedSlots.forEach((r, idx) => {
+        const cfg = cr[r] ?? clonedRoles[r];
+        if (cfg) {
+          clonedOverrides[AUDITOR_ROLES[idx]!] = {
+            engine: cfg.engine as import('@shared/types').EngineId,
+            modelId: cfg.modelId,
+            effort: cfg.effort,
+            presetId: cloneSource.auditRoleBindings?.[r]?.presetId,
+          };
+        }
+      });
+      auditorCtrl.reset(clonedPresetIds, clonedOverrides);
     } else {
       setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
       setRacerC(defaults.enableRacerC);
@@ -276,11 +358,16 @@ export default function RaceFireSheet({
       );
       setDesignateComment('');
       setMaxRepairRounds(sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds));
+      const defaultIds = sanitizeAuditorPresetIds(defaults.defaultAuditorPresetIds, rawAuditPresets, {
+        allowDuplicates: true,
+      });
+      auditorCtrl.reset(defaultIds);
     }
     setImages([]);
     setDocs([]);
     setSending(false);
     setRolePickerOpen(false);
+    setAuditManagerOpen(false);
     setStrategyOpen(false);
     setDefaultsApplied(Boolean(cloneSource || raceDefaults));
     setLoading(true);
@@ -299,15 +386,54 @@ export default function RaceFireSheet({
     return () => {
       cancelled = true;
     };
-  }, [open, sessionId, cloneSource]);
+  }, [open, sessionId, cloneSource, raceFirePrefill]);
 
-  const visibleRoles = useMemo(() => ROLE_ORDER.filter((role) => role !== 'racerC' || racerC), [racerC]);
+  const visibleNonAuditorRoles = useMemo(
+    () => launch.visibleNonAuditorRoles as RemoteRaceRole[],
+    [launch.visibleNonAuditorRoles],
+  );
+  const auditorSlotValues = useMemo<Partial<Record<RemoteRaceRole, RaceRoleValue>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, RaceRoleValue>> = {};
+    for (const slot of auditorCtrl.slots) {
+      out[slot.role] = {
+        engine: slot.engine,
+        modelId: slot.modelId,
+        effort: slot.effort,
+      };
+    }
+    return out;
+  }, [auditorCtrl.slots]);
+  const auditorLabelOverrides = useMemo<Partial<Record<RemoteRaceRole, string>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, string>> = {};
+    auditorCtrl.slots.forEach((slot, idx) => {
+      out[slot.role] = t('raceAuditorSlotTitle', { n: idx + 1 });
+    });
+    return out;
+  }, [auditorCtrl.slots, t]);
+  const auditRolePickers = useMemo<Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>>(() => {
+    const out: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>> = {};
+    for (const slot of auditorCtrl.slots) {
+      const preset = resolvedAuditPresets.find((p) => p.id === slot.presetId) ?? resolvedAuditPresets[0];
+      out[slot.role] = {
+        value: slot.presetId,
+        label: preset?.name ?? slot.presetId,
+        options: resolvedAuditPresets.map((p) => ({
+          value: p.id,
+          label: p.name,
+          description: p.description,
+        })),
+        onChange: (nextPresetId) => auditorCtrl.setPreset(slot.role, nextPresetId),
+      };
+    }
+    return out;
+  }, [auditorCtrl, resolvedAuditPresets]);
   const degradedEngineIds = useMemo(
     () => [
-      ...visibleRoles,
-      ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? ['preJudge' as const] : []),
-    ].map((role) => roles[role]?.engine),
-    [roles, visibleRoles, preJudgeMode],
+      ...visibleNonAuditorRoles.map((role) => roles[role]?.engine),
+      ...auditorCtrl.slots.map((s) => s.engine),
+      ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? [roles.preJudge?.engine] : []),
+    ],
+    [roles, visibleNonAuditorRoles, auditorCtrl.slots, preJudgeMode],
   );
 
   // race.defaults 异步到达后的补种：面板已打开且尚未应用过真实默认时才回填，
@@ -324,6 +450,10 @@ export default function RaceFireSheet({
       }) ?? 'adoptA',
     );
     setMaxRepairRounds(sanitizeRaceMaxRepairRounds(raceDefaults.defaultMaxRepairRounds));
+    const defaultIds = sanitizeAuditorPresetIds(raceDefaults.defaultAuditorPresetIds, raceDefaults.auditRolePresets, {
+      allowDuplicates: true,
+    });
+    auditorCtrl.reset(defaultIds);
     setDefaultsApplied(true);
   }, [open, raceDefaults, defaultsApplied]);
 
@@ -331,6 +461,15 @@ export default function RaceFireSheet({
   useEffect(() => {
     if (!open) return;
     setRoles((prev) => materializeRoleCatalogDefaults(prev, catalog, settings?.engineDefaults));
+    auditorCtrl.reconcile((slot) => {
+      const mat = materializeRoleCatalogDefaults(
+        { [slot.role]: { engine: slot.engine, modelId: slot.modelId, effort: slot.effort } },
+        catalog,
+        settings?.engineDefaults,
+      )[slot.role];
+      if (!mat || (mat.modelId === slot.modelId && mat.effort === slot.effort)) return slot;
+      return { ...slot, modelId: mat.modelId ?? '', effort: mat.effort ?? '' };
+    });
   }, [open, catalog, settings?.engineDefaults]);
 
   // 系统返回：自包含 LIFO 栈帧（契约 59；子弹层 SelectSheet / EnginePickerSheet 自带独立栈帧）。
@@ -338,30 +477,28 @@ export default function RaceFireSheet({
   useBackIntercept(open && sttActive, stopVoiceInput, { modal: 'race-fire-voice' });
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(() => {
-    const allowed = new Set(availableDesignateStrategies(racerC));
+    const allowed = new Set(launch.validDesignateStrategies);
     return (
       [
         { value: 'adoptA', label: t('raceAdoptAdoptA') },
         { value: 'adoptB', label: t('raceAdoptAdoptB') },
         { value: 'adoptC', label: t('raceAdoptAdoptC') },
+        { value: 'adoptSource', label: t('raceAdoptAdoptSource') },
         { value: 'preferA', label: t('raceAdoptPreferA') },
         { value: 'preferB', label: t('raceAdoptPreferB') },
         { value: 'preferC', label: t('raceAdoptPreferC') },
+        { value: 'preferSource', label: t('raceAdoptPreferSource') },
       ] as SelectOption<RemoteRaceAdoptStrategy>[]
     ).filter((o) => allowed.has(o.value));
-  }, [t, racerC]);
+  }, [t, launch.validDesignateStrategies]);
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
-  // 赛马图片只随规划回合下发给**选手**（RaceOrchestrator 的 runPreJudge/runTurn 均不带
-  // attachments —— 已核源码；racerC 未启用时不算）。任一收图选手为 omp 时按 5 张收口，
-  // 其余保持 6 张（与服务端 race.create 的 raceImageLimitForEngines 同源，不引入更严的假闸）。
-  const raceReceivers = [
-    roles.racerA.engine,
-    roles.racerB.engine,
-    ...(racerC ? [roles.racerC.engine] : []),
-  ];
+  // 赛马图片只随规划回合下发给**选手**（非规划模式仅计参与角色，不误触发 omp 5 张闸）。
+  const raceReceivers = launch.participatesInPlanning
+    ? [roles.racerA.engine, roles.racerB.engine, ...(racerC ? [roles.racerC.engine] : [])]
+    : visibleNonAuditorRoles.map((r) => roles[r].engine);
   const raceImageLimit = raceImageLimitForEngines(raceReceivers);
-  const submit = async (): Promise<void> => {
+  const submit = async (forceConcurrentWrite = false): Promise<void> => {
     if (sending || loading || catalogLoading) return;
     let promptText = prompt.trim();
     if (isVoiceBusy()) {
@@ -370,6 +507,10 @@ export default function RaceFireSheet({
     }
     if (!promptText) {
       showToast(t('raceFireNeedPrompt'));
+      return;
+    }
+    if (launch.requiresSourcePlan && !launch.sourcePlan.trim()) {
+      showToast(t('raceSourcePlanRequiredLabel'));
       return;
     }
     if (!imagesReady) {
@@ -401,42 +542,79 @@ export default function RaceFireSheet({
     }
     setSending(true);
     try {
-        const payloadRoles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>> = {};
-        for (const role of ROLE_ORDER) {
-          if (role === 'racerC' && !racerC) continue;
-          payloadRoles[role] = roles[role];
+      const payloadRoles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>> = {};
+      for (const role of visibleNonAuditorRoles) {
+        payloadRoles[role] = roles[role];
+      }
+      if (launch.showAuditorSection) {
+        for (const slot of auditorCtrl.slots) {
+          payloadRoles[slot.role] = {
+            engine: slot.engine,
+            modelId: slot.modelId.trim(),
+            ...(slot.effort ? { effort: slot.effort } : {}),
+          };
         }
-        if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
-          payloadRoles.preJudge = roles.preJudge;
-        }
-      const hasSeedHistory = raceSeedHistory(historyWindow).messages.length > 0;
+      }
+      if (launch.showPreJudgeSection && (preJudgeMode === 'suggest' || preJudgeMode === 'auto')) {
+        payloadRoles.preJudge = roles.preJudge;
+      }
+      const auditRoleBindings = launch.showAuditorSection
+        ? buildAuditRoleBindingsMap(auditorCtrl.slots, rawAuditPresets, locale)
+        : undefined;
+      const seedMessages = raceSeedHistory(historyWindow).messages;
+      const hasSeedHistory = seedMessages.length > 0;
       const effectiveDesignateStrategy =
-        preJudgeMode === 'designate'
-          ? normalizeDesignateStrategy(designateStrategy, { hasRacerC: racerC, fallback: 'adoptA' })
+        launch.showPreJudgeSection && preJudgeMode === 'designate'
+          ? launch.convergeDesignateStrategy((designateStrategy || undefined) as import('@shared/race').RaceAdoptStrategy | undefined, 'adoptA')
           : undefined;
+      let contextRecipe =
+        hasSeedHistory || !withContext || seedMode === 'conversation'
+          ? buildRaceContextRecipe(seedItems, withContext, seedMode)
+          : undefined;
+      if (contextRecipe && launch.critiqueSourceMessageId && launch.hasSourcePlan && seedMessages.length > 0) {
+        const msgIdx = seedMessages.findIndex((m) => m.id === launch.critiqueSourceMessageId);
+        if (msgIdx > 0) {
+          for (let j = msgIdx - 1; j >= 0; j--) {
+            if (seedMessages[j]!.kind === 'user') {
+              const turnUserId = seedMessages[j]!.id;
+              const prevStrip = contextRecipe.stripAssistantIds ?? [];
+              if (!prevStrip.includes(turnUserId)) {
+                contextRecipe = { ...contextRecipe, stripAssistantIds: [...prevStrip, turnUserId] };
+              }
+              break;
+            }
+          }
+        }
+      }
       const result = await fireRace({
         parentSessionId: sessionId,
         prompt: promptText,
         roles: payloadRoles,
-        racerC,
-        maxRepairRounds,
-        preJudgeMode,
+        racerC: launch.showRacerCToggle ? racerC : false,
+        auditRoleBindings,
+        maxRepairRounds: launch.showRepairBudgetSection ? maxRepairRounds : 0,
+        preJudgeMode: launch.showPreJudgeSection ? preJudgeMode : 'off',
         designateStrategy: effectiveDesignateStrategy,
-        designateComment: preJudgeMode === 'designate' && designateComment.trim() ? designateComment.trim() : undefined,
+        designateComment: launch.showPreJudgeSection && preJudgeMode === 'designate' && designateComment.trim() ? designateComment.trim() : undefined,
         images: images.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })),
         // 文档走独立字段（服务端与旧 images 合并后统一校验落盘；空数组不下发）。
         documents: docs.length > 0 ? draftDocumentsToPayload(docs) : undefined,
         // 摘要载荷：宿主消息在手上时**总是**带上（关掉 = 空串，服务端以参数存在
         // 为准，不回落自动生成）；手里没有消息时才缺席，交服务端按同口径兜底。
         contextSeed: hasSeedHistory ? (withContext ? serializeContextSeed(seedItems, locale, seedMode) : '') : undefined,
-        // user-only + 空窗口继续走旧服务端兜底；conversation/none 的选择始终权威。
-        contextRecipe: hasSeedHistory || !withContext || seedMode === 'conversation' ? buildRaceContextRecipe(seedItems, withContext, seedMode) : undefined,
+        contextRecipe,
+        ...launch.buildCreateExtras({ forceConcurrentWrite }),
       });
+      launch.setCwdConflictOpen(false);
       onClose();
       showToast(t('raceFireSuccess'));
       // 发起成功直达赛马页（投影已就地入 store，页面立即可渲染）。
       if (result) location.hash = `race/${result.raceId}`;
     } catch (err) {
+      if (isRaceCwdConflictError(err)) {
+        launch.setCwdConflictOpen(true);
+        return;
+      }
       if (isRaceHostConflictError(err)) {
         showToast(t('raceHostActiveConflictToast'));
       } else {
@@ -448,8 +626,11 @@ export default function RaceFireSheet({
     }
   };
 
-  /** 本场实际收件人（选手 C / AI 初审按当场配置出现），摘录编辑器据此渲染说明。 */
-  const seedRecipients = seedReceiverRoles({ racerC, preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto' });
+  /** 本场实际收件人（按选手 C / AI 初审动态推导），摘录编辑器据此渲染说明。 */
+  const seedRecipients = seedReceiverRoles({
+    racerC: launch.showRacerCToggle && racerC,
+    preJudge: launch.showPreJudgeSection && (preJudgeMode === 'suggest' || preJudgeMode === 'auto'),
+  });
 
   return (
     <>
@@ -458,7 +639,7 @@ export default function RaceFireSheet({
         onClose={sending ? () => undefined : onClose}
         dock
         fullHeight
-        dismissable={!sending && !rolePickerOpen && !strategyOpen}
+        dismissable={!sending && !rolePickerOpen && !strategyOpen && !auditManagerOpen}
         cardClassName="h-[100dvh] flex flex-col"
       >
         <EngineCatalogDegradedNotice
@@ -501,6 +682,33 @@ export default function RaceFireSheet({
             </div>
           ) : (
             <>
+          {/* 4 档工作流模式选择器 */}
+          <div className="mb-3">
+            <Segmented
+              fullWidth
+              className="w-full"
+              value={launch.mode}
+              options={[
+                { id: 'full', label: t('raceModeFull') },
+                { id: 'plan_only', label: t('raceModePlanOnly') },
+                { id: 'build_audit', label: t('raceModeBuildAudit') },
+                { id: 'audit_repair', label: t('raceModeAuditRepair') },
+              ]}
+              onChange={(id) => launch.setMode(id as RaceWorkflowMode)}
+            />
+            <p className="mt-1 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              {t(
+                launch.mode === 'plan_only'
+                  ? 'raceModeHintPlanOnly'
+                  : launch.mode === 'build_audit'
+                    ? 'raceModeHintBuildAudit'
+                    : launch.mode === 'audit_repair'
+                      ? 'raceModeHintAuditRepair'
+                      : 'raceModeHintFull',
+              )}
+            </p>
+          </div>
+
           {sameCwdRaces.length > 0 && (
             <div
               data-testid="mobile-race-fire-cwd-notice"
@@ -535,7 +743,15 @@ export default function RaceFireSheet({
               onClick={(e) => recordSelection(e.currentTarget)}
               onKeyUp={(e) => recordSelection(e.currentTarget)}
               rows={4}
-              placeholder={t('raceFirePromptPlaceholder')}
+              placeholder={
+                launch.mode === 'plan_only'
+                  ? t('racePromptPlaceholderPlanOnly')
+                  : launch.mode === 'build_audit'
+                    ? t('racePromptPlaceholderBuildAudit')
+                    : launch.mode === 'audit_repair'
+                      ? t('racePromptPlaceholderAuditRepair')
+                      : t('raceFirePromptPlaceholder')
+              }
               className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 pr-10 text-[13px] outline-none"
               style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
             />
@@ -580,6 +796,25 @@ export default function RaceFireSheet({
                   <span>{t('raceCloneFillLastPrompt')}</span>
                 </button>
               )}
+            </div>
+          )}
+
+          {launch.showSourcePlanInput && (
+            <div className="mt-2.5">
+              <div className="mb-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+                {launch.requiresSourcePlan ? t('raceSourcePlanRequiredLabel') : t('raceSourcePlanCritiqueLabel')}
+              </div>
+              <textarea
+                data-testid="mobile-race-fire-source-plan"
+                value={launch.sourcePlan}
+                onChange={(e) => launch.setSourcePlan(e.target.value)}
+                rows={4}
+                placeholder={
+                  launch.requiresSourcePlan ? t('raceSourcePlanBuildPlaceholder') : t('raceSourcePlanPlaceholder')
+                }
+                className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[12.5px] outline-none"
+                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+              />
             </div>
           )}
 
@@ -662,7 +897,8 @@ export default function RaceFireSheet({
             )}
           </div>
 
-          {/* 摘录：携带本对话上下文（逐条勾选 / 就地编辑；有助手产出时可选完整脉络） */}
+          {/* 摘录：携带本对话上下文（仅规划参与模式展示，执行与审计不接收摘录） */}
+          {launch.participatesInPlanning && (
           <MobileContextSeedEditor
             items={seedItems}
             enabled={withContext}
@@ -678,11 +914,14 @@ export default function RaceFireSheet({
             onToggleAll={handleToggleAllSeeds}
             onToggleAssistant={handleToggleSeedAssistant}
           />
+          )}
 
-          {/* 角色配置 */}
+          {/* 角色配置（仅展示当前模式参与的角色） */}
+          {visibleNonAuditorRoles.length > 0 && (
           <div className="mt-3">
             <div className="mb-1.5 flex items-center justify-between">
               <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceFireRoles')}</span>
+              {launch.showRacerCToggle && (
               <label className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
                 <input
                   type="checkbox"
@@ -692,31 +931,91 @@ export default function RaceFireSheet({
                     setRacerC(checked);
                     if (!checked) {
                       setDesignateStrategy((cur) =>
-                        normalizeDesignateStrategy(cur, { hasRacerC: false, fallback: 'adoptA' }) ?? 'adoptA',
+                        normalizeDesignateStrategy(cur, { hasRacerC: false, hasSourcePlan: launch.hasSourcePlan, fallback: 'adoptA' }) ?? 'adoptA',
                       );
                     }
                   }}
                 />
                 {t('raceFireRacerC')}
               </label>
+              )}
             </div>
             <RaceRoleConfigList
-              roles={visibleRoles}
+              roles={visibleNonAuditorRoles}
               values={roles}
               engines={engines}
               catalog={catalog}
               engineDefaults={settings?.engineDefaults}
               allowEmptyDefault={false}
               showAgentPreset
-              active={open}
+              active={open && !auditManagerOpen}
               onPickerOpenChange={setRolePickerOpen}
               onChangeRole={(role, patch) =>
                 setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
               }
             />
           </div>
+          )}
+
+          {/* 审计人数与多角色预设（仅参与审计的模式展示） */}
+          {launch.showAuditorSection && (
+          <div className="mt-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+                {t('raceAuditorCountLabel')}
+              </span>
+              <button
+                type="button"
+                data-mobile-fire-manage-audit-roles=""
+                onClick={() => setAuditManagerOpen(true)}
+                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent transition active:opacity-75"
+              >
+                <span>{t('raceAuditorManagePresets')}</span>
+                <ChevronRight size={12} />
+              </button>
+            </div>
+            <Segmented
+              fullWidth
+              className="mb-2 w-full"
+              value={String(auditorCtrl.count)}
+              options={[1, 2, 3].map((n) => ({
+                id: String(n),
+                label: t('raceAuditorCountOption', { n }),
+              }))}
+              onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
+            />
+            <RaceRoleConfigList
+              roles={auditorCtrl.slots.map((s) => s.role)}
+              values={auditorSlotValues}
+              engines={engines}
+              catalog={catalog}
+              engineDefaults={settings?.engineDefaults}
+              allowEmptyDefault={false}
+              showAgentPreset
+              active={open && !auditManagerOpen}
+              roleLabelOverrides={auditorLabelOverrides}
+              auditRolePicker={auditRolePickers}
+              onPickerOpenChange={setRolePickerOpen}
+              onChangeRole={(role, patch) => {
+                const slot = auditorCtrl.slots.find((s) => s.role === role);
+                if (!slot) return;
+                const nextEngine = (patch.engine ?? slot.engine) as import('@shared/types').EngineId;
+                const nextModelId =
+                  patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
+                const nextEffort =
+                  patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
+                auditorCtrl.patchConfig(role as AuditorRole, {
+                  engine: nextEngine,
+                  modelId: nextModelId,
+                  effort: nextEffort,
+                });
+              }}
+            />
+          </div>
+          )}
 
           {/* 最大修复轮次 */}
+          {launch.showRepairBudgetSection && (
           <div className="mt-3">
             <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceRepairBudgetLabel')}</span>
             <Segmented
@@ -730,8 +1029,10 @@ export default function RaceFireSheet({
               onChange={(id) => setMaxRepairRounds(Number(id) as RaceMaxRepairRounds)}
             />
           </div>
+          )}
 
           {/* AI 初审 */}
+          {launch.showPreJudgeSection && (
           <div className="mt-3">
             <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceFirePreJudgeLabel')}</span>
             <Segmented
@@ -747,7 +1048,7 @@ export default function RaceFireSheet({
                 setPreJudgeMode(nextMode);
                 if (nextMode === 'designate') {
                   setDesignateStrategy((cur) =>
-                    normalizeDesignateStrategy(cur, { hasRacerC: racerC, fallback: 'adoptA' }) ?? 'adoptA',
+                    normalizeDesignateStrategy(cur, { hasRacerC: racerC, hasSourcePlan: launch.hasSourcePlan, fallback: 'adoptA' }) ?? 'adoptA',
                   );
                 }
               }}
@@ -793,6 +1094,17 @@ export default function RaceFireSheet({
               </div>
             )}
           </div>
+          )}
+
+          {launch.cwdConflictOpen && (
+            <div className="mt-3">
+              <MobileCwdConflictNotice
+                busy={sending}
+                onWait={() => launch.setCwdConflictOpen(false)}
+                onProceed={() => void submit(true)}
+              />
+            </div>
+          )}
 
           <div className="mt-3 space-y-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
             <div>· {t('raceFireAutoTrust')}</div>
@@ -829,6 +1141,19 @@ export default function RaceFireSheet({
         value={designateStrategy || 'adoptA'}
         options={adoptOptions}
         onChange={(v) => setDesignateStrategy(v)}
+      />
+
+      <MobileAuditRoleManagerSheet
+        open={open && auditManagerOpen}
+        onClose={() => setAuditManagerOpen(false)}
+        rawPresets={rawAuditPresets}
+        lang={locale}
+        engines={engines}
+        catalog={catalog}
+        engineDefaults={settings?.engineDefaults}
+        onCommit={(patch) => {
+          void updateSettings({ race: patch }).then(() => refreshRaceDefaults());
+        }}
       />
     </>
   );

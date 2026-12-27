@@ -48,6 +48,7 @@ export interface StreamRenderContext {
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
   onImplementPlanInWorktree?: (msgId: string, planExitRequestId?: string) => void;
+  onCritiquePlan?: (msgId: string, planText: string) => void;
   planWorktreeBusy?: boolean;
   /** PlanDocCard 执行型操作忙碌态（显式排除 awaiting，避免待审批态误禁用「在 Worktree 中实施」）。 */
   planActionBusy?: boolean;

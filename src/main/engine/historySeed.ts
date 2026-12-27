@@ -19,6 +19,7 @@
 
 import { estimateSeedTokens } from '@shared/seedTokens';
 import { engineManifest } from '@shared/engines';
+import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { expandSessionLinkDisplayText, filterStandaloneSessionLinks, formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { formatSessionLinkReturnPlainText, parseSessionLinkReturnEnvelope } from '@shared/sessionLinkReturn';
 import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
@@ -301,6 +302,11 @@ function seedLine(
       return `${L('【错误】', '[Error] ')}${clip(m.message, uncapped ? UNCAPPED : 300)}`;
     case 'system':
       return `${L('【系统】', '[System] ')}${clip(m.text, uncapped ? UNCAPPED : 300)}`;
+    case 'race_result': {
+      if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) return null;
+      if (!m.text.trim()) return null;
+      return clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP);
+    }
     default:
       return null; // thinking / turn_end
   }
@@ -320,7 +326,7 @@ export function serializeHistoryWithStats(
   messages: UnifiedMessage[],
   opts?: SeedOptions,
 ): SeedStats {
-  return serializeHistoryWithStatsInternal(messages, opts);
+  return serializeHistoryWithStatsInternal(projectHistoryForHandover(messages), opts);
 }
 
 function serializeHistoryWithStatsInternal(
@@ -697,9 +703,10 @@ export function textSeedFits(
  *  为什么单开函数而不是给调用方开选项：**预检框显示的取舍必须与实际生成的种子同源**，
  *  两处各算一次等于允许两个数字漂移。 */
 export function serializeHistoryFitted(
-  messages: UnifiedMessage[],
+  rawMessages: UnifiedMessage[],
   budgetChars: number,
 ): SeedStats {
+  const messages = projectHistoryForHandover(rawMessages);
   const toolOutputCache = new Map<UnifiedMessage, SeedToolOutput>();
   // 量尺与产出**同一个开关**（keepSubagentOutputs:true 两处都开）：子代理输出豁免切点，
   // 若只在产出侧打开，量出的长度就不含这批豁免 → 切点偏晚、真种子超预算。

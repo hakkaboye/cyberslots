@@ -29,8 +29,7 @@ import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { stripSelectionEnvelope } from '@shared/selectionChips';
 import { LEGACY_SIDECHAT_GUARD } from '@shared/sidechat';
 import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
-import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
-import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
+import { type RaceGroup } from '@shared/race';
 import { isImplausibleContextUsed } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
@@ -57,6 +56,15 @@ import {
   SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES,
 } from '../subagentTranscriptFile';
 import { ContextSeedStore } from './contextSeedStore';
+import {
+  appendOrPatchPassiveRaceResultCard,
+  healRaceResultCards,
+  patchRaceResultCardHandoffInStore,
+  patchRaceResultCardInStore,
+  type AppendOrPatchPassiveRaceResultInput,
+  type HostRaceResultMessage,
+} from './sessionRaceResultStore';
+export { healRaceResultCards, sameDelivery } from './sessionRaceResultStore';
 import {
   SUBAGENT_TRANSCRIPT_CACHE_MAX,
   type LiveSession,
@@ -112,7 +120,8 @@ export interface PersistenceHost {
   ) => Promise<WorkflowAgentTranscript | undefined>;
   readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
   stripLegacyStaleCapabilities: (meta: SessionMeta) => boolean | undefined;
-  readonly domainEvents?: Pick<SessionDomainEventPort, 'emitPlanImplemented'>;
+  readonly domainEvents?: Pick<SessionDomainEventPort, 'emitPlanImplemented' | 'emitRaceResultPatched'>;
+  emitNoteAppended?: (sessionId: string, note: UnifiedMessage) => void;
 }
 
 export interface PersistenceSearchIo {
@@ -597,52 +606,53 @@ export class SessionPersistenceCoordinator {
     return true;
   }
 
+  private get raceResultStoreHost() {
+    return {
+      messageStore: this.host.messageStore,
+      getTarget: () => this.host.getTarget() ?? null,
+      emitNoteAppended: this.host.emitNoteAppended,
+      notifyRemoteInvalidate: (sessionId: string) => this.host.domainEvents?.emitRaceResultPatched?.(sessionId),
+    };
+  }
+
   async patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean> {
-    const { sessionId, raceId, delivery } = req;
-    const report: RaceResultReportInput = {
-      prompt: '',
-      finalPlan: delivery.finalPlan,
-      version: delivery.version,
-      delivered: delivery.delivered,
-      overridden: delivery.overridden,
-      reopened: delivery.reopened,
-      auditPassed: delivery.auditPassed,
-      repairRound: delivery.repairRound,
-    };
-    const cards = this.host.messageStore
-      .get(sessionId)
-      .map((m, index) => ({ m, index }))
-      .filter((x) => x.m.kind === 'user' && x.m.raceResult?.raceId === raceId);
-    if (cards.length === 0) return false;
-    const consistent = cards.filter((x) => sameDelivery(x.m, delivery));
-    const keep = (consistent.length > 0 ? consistent[consistent.length - 1] : cards[cards.length - 1])!;
-    const removedIds: string[] = [];
-    for (const c of cards) {
-      if (c.m.id === keep.m.id) continue;
-      if (this.host.messageStore.remove(sessionId, c.m.id)) removedIds.push(c.m.id);
-    }
-    const prev = keep.m as Extract<UnifiedMessage, { kind: 'user' }>;
-    const mergedRaceResult = { ...prev.raceResult!, ...delivery };
-    if (delivery.reopened) mergedRaceResult.reopened = true;
-    else delete mergedRaceResult.reopened;
-    const next: Extract<UnifiedMessage, { kind: 'user' }> = {
-      ...prev,
-      text: rewriteRaceResultReportDelivery(prev.text, report, req.lang ?? 'zh'),
-      raceResult: mergedRaceResult,
-    };
-    this.host.messageStore.patch(sessionId, prev.id, () => next);
-    this.host.messageStore.flush(sessionId);
-    await this.host.messageStore.snapshot(sessionId, { awaitFresh: true });
-    const target = this.host.getTarget();
-    if (target && !target.isDestroyed()) {
-      try {
-        target.send(IPC.sessionRaceResultPatched, { sessionId, message: next, removedIds });
-      } catch {
-        /* 渲染帧失效 */
+    return patchRaceResultCardInStore(this.raceResultStoreHost, req);
+  }
+
+  async appendOrPatchPassiveRaceResultCard(
+    req: AppendOrPatchPassiveRaceResultInput,
+  ): Promise<{ created: boolean; message: HostRaceResultMessage }> {
+    return appendOrPatchPassiveRaceResultCard(this.raceResultStoreHost, req);
+  }
+
+  async patchRaceResultCardHandoff(
+    sessionId: string,
+    raceId: string,
+    updater: (
+      prev: import('@shared/types').RaceResultHandoffState | undefined,
+    ) => import('@shared/types').RaceResultHandoffState | undefined,
+  ): Promise<boolean> {
+    return patchRaceResultCardHandoffInStore(this.raceResultStoreHost, sessionId, raceId, updater);
+  }
+
+  /** Exit ① 接管取消旧审批后清理宿主消息上残留的 `planExitRequestId`，防旧按钮误触发。 */
+  async clearHostPlanExitRequestId(sessionId: string): Promise<void> {
+    const msgs = this.host.messageStore.get(sessionId);
+    let patched = false;
+    for (const m of msgs) {
+      if (m.kind === 'text' && m.planExitRequestId) {
+        this.host.messageStore.patch(sessionId, m.id, (prev) => {
+          if (prev.kind !== 'text' || !prev.planExitRequestId) return prev;
+          const { planExitRequestId: _cleared, ...rest } = prev;
+          return rest;
+        });
+        patched = true;
       }
     }
-    log.info('session', 'race result card patched', { sessionId, raceId, removed: removedIds.length });
-    return true;
+    if (!patched) return;
+    this.host.messageStore.flush(sessionId);
+    await this.host.messageStore.snapshot(sessionId, { awaitFresh: true });
+    this.host.domainEvents?.emitRaceResultPatched?.(sessionId);
   }
 
   saveMessages(
@@ -931,13 +941,21 @@ export class SessionPersistenceCoordinator {
 export function extractSearchText(msg: UnifiedMessage): string | undefined {
   switch (msg.kind) {
     case 'user': return formatSessionLinkPlainText(msg.text, msg.sessionLinks);
+    case 'race_result': return msg.text;
     case 'text': return msg.text;
     case 'thinking': return msg.text;
     case 'error': return msg.message;
     case 'system': return msg.text;
     case 'tool_call': return msg.title;
     case 'ask_user': return msg.question;
-    default: return undefined;
+    case 'plan':
+    case 'permission':
+    case 'turn_end':
+      return undefined;
+    default: {
+      const _exhaustive: never = msg;
+      return _exhaustive;
+    }
   }
 }
 
@@ -963,88 +981,6 @@ export function reconcileLoadedMessages(
     : withToolHistory;
   const reconciled = reconcilePersistedMessages(withPlaceholders, hooks?.stripsImplausibleContextUsed);
   return raceById ? healRaceResultCards(reconciled, raceById) : reconciled;
-}
-
-/** 卡片现有交付字段是否已与目标一致（去重与改写判定共用）。 */
-export function sameDelivery(
-  m: UnifiedMessage,
-  d: { delivered: boolean; overridden?: boolean; reopened?: boolean; auditPassed: boolean; repairRound: number; version: number },
-): boolean {
-  const r = m.kind === 'user' ? m.raceResult : undefined;
-  if (!r) return false;
-  return (
-    !!r.delivered === d.delivered &&
-    !!r.overridden === !!d.overridden &&
-    !!r.reopened === !!d.reopened &&
-    !!r.auditPassed === d.auditPassed &&
-    r.repairRound === d.repairRound &&
-    r.version === d.version
-  );
-}
-
-function raceDeliveryFromAuthority(
-  g: RaceGroup,
-  outcome: RaceOutcome,
-  fallback: { auditPassed: boolean; repairRound: number; version: number; finalPlan: string },
-): { delivered: boolean; overridden?: boolean; auditPassed: boolean; repairRound: number; version: number; finalPlan: string } {
-  return {
-    delivered: outcome === 'delivered' || outcome === 'overridden',
-    overridden: outcome === 'overridden' ? true : undefined,
-    auditPassed: g.audit ? g.audit.passed : fallback.auditPassed,
-    repairRound: typeof g.repairRound === 'number' ? g.repairRound : fallback.repairRound,
-    version: g.finalPlanVersion || fallback.version,
-    finalPlan: g.finalPlan || fallback.finalPlan,
-  };
-}
-
-export function healRaceResultCards(
-  messages: UnifiedMessage[],
-  raceById: (raceId: string) => RaceGroup | undefined,
-): UnifiedMessage[] {
-  const byRace = new Map<string, number[]>();
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]!;
-    const raceId = m.kind === 'user' ? m.raceResult?.raceId : undefined;
-    if (!raceId) continue;
-    const arr = byRace.get(raceId);
-    if (arr) arr.push(i);
-    else byRace.set(raceId, [i]);
-  }
-  if (byRace.size === 0) return messages;
-
-  const drop = new Set<number>();
-  const replace = new Map<number, UnifiedMessage>();
-  for (const [raceId, idxs] of byRace) {
-    const g = raceById(raceId);
-    if (!g) continue;
-    const outcome = raceOutcome(g);
-    if (!outcome) continue;
-    const lastIdx = idxs[idxs.length - 1]!;
-    const last = messages[lastIdx]! as Extract<UnifiedMessage, { kind: 'user' }>;
-    const target = raceDeliveryFromAuthority(g, outcome, {
-      auditPassed: last.raceResult!.auditPassed,
-      repairRound: last.raceResult!.repairRound,
-      version: last.raceResult!.version,
-      finalPlan: last.raceResult!.finalPlan,
-    });
-    const consistent = idxs.filter((i) => sameDelivery(messages[i]!, target));
-    const keep = consistent.length > 0 ? consistent[consistent.length - 1]! : lastIdx;
-    for (const i of idxs) if (i !== keep) drop.add(i);
-    const card = messages[keep]! as Extract<UnifiedMessage, { kind: 'user' }>;
-    const text = rewriteRaceResultReportDelivery(card.text, { prompt: '', ...target });
-    if (!sameDelivery(card, target) || text !== card.text) {
-      const nextRaceResult = { ...card.raceResult!, ...target };
-      delete nextRaceResult.reopened;
-      replace.set(keep, { ...card, raceResult: nextRaceResult, text });
-    }
-  }
-  if (drop.size === 0 && replace.size === 0) return messages;
-  const out: UnifiedMessage[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (drop.has(i)) continue;
-    out.push(replace.get(i) ?? messages[i]!);
-  }
-  return out;
 }
 
 export function reconcilePersistedMessages(

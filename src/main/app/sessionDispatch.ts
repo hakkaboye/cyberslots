@@ -30,9 +30,9 @@ import type {
   PromptDeliveryResult,
   PromptOrigin,
   QueuedMessage,
+  RaceResultPayload,
   SessionMeta,
   SteerCancelResult,
-  UnifiedMessage,
   WebDebugCard,
 } from '@shared/types';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -64,11 +64,15 @@ export interface SessionDispatchPort {
     userMsgExtras?: {
       selections?: ChatSelection[];
       webDebugCard?: WebDebugCard;
-      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      raceResult?: RaceResultPayload;
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
+      dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
+      handoffLeaseToken?: string;
     },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
@@ -86,6 +90,7 @@ export interface SessionDispatchPort {
     commandId?: string,
     webDebugCard?: WebDebugCard,
     sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   enqueueRemote?(
@@ -94,7 +99,15 @@ export interface SessionDispatchPort {
     attachments?: string[],
     clientId?: string,
     goal?: boolean,
-    extras?: { selections?: ChatSelection[]; displayText?: string; xagentDispatch?: XAgentDispatchSpec; sessionLinks?: SessionLinkDraftItem[] },
+    extras?: {
+      selections?: ChatSelection[];
+      displayText?: string;
+      xagentDispatch?: XAgentDispatchSpec;
+      sessionLinks?: SessionLinkDraftItem[];
+      dispatchContext?: string;
+      bypassRaceHostLockKey?: string;
+      raceHandoffEligible?: boolean;
+    },
   ): Promise<unknown>;
   steerRemoteQueued?(sessionId: string, id: string, text: string): Promise<boolean>;
   removeRemoteQueued?(sessionId: string, id: string): Promise<boolean>;
@@ -117,7 +130,7 @@ export interface SessionDispatchPort {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
-    extras?: { selections?: ChatSelection[]; displayText?: string },
+    extras?: { selections?: ChatSelection[]; displayText?: string; bypassRaceHostLockKey?: string },
   ): Promise<void>;
   controlGoal(sessionId: string, action: GoalControlAction): Promise<void>;
   fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
@@ -167,12 +180,16 @@ export interface DispatchPromptInput {
   origin?: PromptOrigin;
   selections?: ChatSelection[];
   webDebugCard?: WebDebugCard;
-  raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+  raceResult?: RaceResultPayload;
   displayText?: string;
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
   dispatchContext?: string;
+  bypassRaceHostLockKey?: string;
+  raceHandoffEligible?: boolean;
+  /** 仅内存态 Exit ① 接管租约放行令牌（绝不落盘）。 */
+  handoffLeaseToken?: string;
   enginePrefix?: string;
   ack?: 'dispatch';
   skipAccountRecoveryWait?: boolean;
@@ -197,6 +214,7 @@ export interface DispatchSteerInput {
   selections?: ChatSelection[];
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
+  bypassRaceHostLockKey?: string;
 }
 
 export interface DispatchEnqueueInput {
@@ -210,6 +228,9 @@ export interface DispatchEnqueueInput {
   xagentDispatch?: XAgentDispatchSpec;
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
+  dispatchContext?: string;
+  bypassRaceHostLockKey?: string;
+  raceHandoffEligible?: boolean;
   /** 空闲且主进程 Outbox 已有排队项时，按 FIFO 追加并解除停止/错误闩锁推进旧队首。 */
   resumeHeldQueue?: boolean;
 }
@@ -221,7 +242,8 @@ export interface DispatchGoalInput {
   userMessageId?: string;
   commandId?: string;
   onAccepted?: () => void;
-  extras?: { selections?: ChatSelection[]; displayText?: string };
+  extras?: { selections?: ChatSelection[]; displayText?: string; bypassRaceHostLockKey?: string };
+  bypassRaceHostLockKey?: string;
   /** true = 远端设目标：执行 liveEdit/busy 门禁、先 announceUser 回显、再 setGoal。 */
   enforceRemoteGate?: boolean;
   autoTitle?: boolean;
@@ -317,11 +339,15 @@ export class SessionDispatchAppService {
       | {
           selections?: ChatSelection[];
           webDebugCard?: WebDebugCard;
-          raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+          raceResult?: RaceResultPayload;
           displayText?: string;
           xagentDispatch?: XAgentDispatchSpec;
           sessionLinks?: SessionLinkDraftItem[];
           sessionLink?: SessionLinkPromptMeta;
+          dispatchContext?: string;
+          bypassRaceHostLockKey?: string;
+          raceHandoffEligible?: boolean;
+          handoffLeaseToken?: string;
         }
       | undefined;
     ack: 'dispatch' | undefined;
@@ -367,6 +393,9 @@ export class SessionDispatchAppService {
       input.sessionLinks?.length ||
       input.sessionLink !== undefined ||
       input.dispatchContext !== undefined ||
+      input.bypassRaceHostLockKey !== undefined ||
+      input.raceHandoffEligible !== undefined ||
+      input.handoffLeaseToken !== undefined ||
       effectiveDisplayText !== undefined;
 
     const extras = hasExtras
@@ -378,6 +407,9 @@ export class SessionDispatchAppService {
           ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
           ...(input.sessionLink !== undefined ? { sessionLink: input.sessionLink } : {}),
           ...(input.dispatchContext !== undefined ? { dispatchContext: input.dispatchContext } : {}),
+          ...(input.bypassRaceHostLockKey !== undefined ? { bypassRaceHostLockKey: input.bypassRaceHostLockKey } : {}),
+          ...(input.raceHandoffEligible !== undefined ? { raceHandoffEligible: input.raceHandoffEligible } : {}),
+          ...(input.handoffLeaseToken !== undefined ? { handoffLeaseToken: input.handoffLeaseToken } : {}),
           ...(effectiveDisplayText !== undefined ? { displayText: effectiveDisplayText } : {}),
         }
       : undefined;
@@ -469,6 +501,7 @@ export class SessionDispatchAppService {
       undefined,
       undefined,
       input.sessionLinks,
+      input.bypassRaceHostLockKey,
     ]);
     if (ok) {
       this.deps.xagent?.onParentUserTurn(input.sessionId);
@@ -495,6 +528,9 @@ export class SessionDispatchAppService {
         xagentDispatch: input.xagentDispatch,
         sessionLinks: input.sessionLinks?.length ? input.sessionLinks : undefined,
         sessionLink: input.sessionLink,
+        dispatchContext: input.dispatchContext,
+        bypassRaceHostLockKey: input.bypassRaceHostLockKey,
+        raceHandoffEligible: input.raceHandoffEligible,
         goal: input.goal || undefined,
         resumeHeldQueue: true,
       });
@@ -507,12 +543,18 @@ export class SessionDispatchAppService {
       input.selections?.length ||
       input.displayText !== undefined ||
       input.xagentDispatch !== undefined ||
-      input.sessionLinks?.length
+      input.sessionLinks?.length ||
+      input.dispatchContext !== undefined ||
+      input.bypassRaceHostLockKey !== undefined ||
+      input.raceHandoffEligible !== undefined
         ? {
             ...(input.selections?.length ? { selections: input.selections } : {}),
             ...(input.displayText !== undefined ? { displayText: input.displayText } : {}),
             ...(input.xagentDispatch !== undefined ? { xagentDispatch: input.xagentDispatch } : {}),
             ...(input.sessionLinks?.length ? { sessionLinks: input.sessionLinks } : {}),
+            ...(input.dispatchContext !== undefined ? { dispatchContext: input.dispatchContext } : {}),
+            ...(input.bypassRaceHostLockKey !== undefined ? { bypassRaceHostLockKey: input.bypassRaceHostLockKey } : {}),
+            ...(input.raceHandoffEligible !== undefined ? { raceHandoffEligible: input.raceHandoffEligible } : {}),
           }
         : undefined;
     return this.deps.sessions.enqueueRemote(
@@ -587,6 +629,13 @@ export class SessionDispatchAppService {
       );
     }
 
+    const mergedGoalExtras =
+      input.extras || input.bypassRaceHostLockKey !== undefined
+        ? {
+            ...(input.extras ?? {}),
+            ...(input.bypassRaceHostLockKey !== undefined ? { bypassRaceHostLockKey: input.bypassRaceHostLockKey } : {}),
+          }
+        : undefined;
     await this.deps.sessions.setGoal(
       input.sessionId,
       input.objective,
@@ -594,7 +643,7 @@ export class SessionDispatchAppService {
       input.userMessageId,
       input.commandId,
       input.onAccepted,
-      input.extras,
+      mergedGoalExtras,
     );
   }
 

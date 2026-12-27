@@ -17,16 +17,91 @@ import { fmtCost } from './format';
 import type { EngineId, PermissionMode } from './types';
 import { capabilityOf, engineSupportsAgentPreset } from './engineCapabilities';
 import type { RaceContextRecipe } from './raceContext';
+import {
+  AUDITOR_ROLES,
+  RACE_RUNTIME_ROLES,
+  STEERABLE_ROLES,
+  activeAuditorRoles,
+  configuredAuditorRoles,
+  isAuditorRole,
+  isSteerableRole,
+  type AuditorRole,
+  type RaceAuditRoleBinding,
+  type RaceAuditSlotFault,
+  type RacePendingSubAudit,
+  type RaceSubAuditResult,
+  type SteerableRole,
+} from './raceAuditRoles';
+
+import {
+  RACE_FLOW_SPECS,
+  RACE_WORKFLOW_MODES,
+  isRaceWorkflowMode,
+  isRoleParticipatingInMode,
+  participatingRoles,
+  raceCircuitNodeIndex,
+  raceFlowSpec,
+  raceHoldsWriteLock,
+  raceHostLockKey,
+  resolveRaceCircuitProgress,
+  resolveRaceWorkflowMode,
+  type ParticipatingRolesLike,
+  type RaceAuditEvidenceKind,
+  type RaceAuditStatus,
+  type RaceCircuitProgress,
+  type RaceDeliveryKind,
+  type RaceFinalizeTarget,
+  type RaceFlowLoopEdge,
+  type RaceFlowSpec,
+  type RaceWorkflowMode,
+  type RaceWriteLockLike,
+} from './raceFlow';
+
+export {
+  AUDITOR_ROLES,
+  RACE_FLOW_SPECS,
+  RACE_RUNTIME_ROLES,
+  RACE_WORKFLOW_MODES,
+  STEERABLE_ROLES,
+  activeAuditorRoles,
+  configuredAuditorRoles,
+  isAuditorRole,
+  isRaceWorkflowMode,
+  isRoleParticipatingInMode,
+  isSteerableRole,
+  participatingRoles,
+  raceCircuitNodeIndex,
+  raceFlowSpec,
+  raceHoldsWriteLock,
+  raceHostLockKey,
+  resolveRaceCircuitProgress,
+  resolveRaceWorkflowMode,
+  type AuditorRole,
+  type ParticipatingRolesLike,
+  type RaceAuditEvidenceKind,
+  type RaceAuditRoleBinding,
+  type RaceAuditSlotFault,
+  type RaceAuditStatus,
+  type RaceCircuitProgress,
+  type RaceDeliveryKind,
+  type RaceFinalizeTarget,
+  type RaceFlowLoopEdge,
+  type RaceFlowSpec,
+  type RacePendingSubAudit,
+  type RaceSubAuditResult,
+  type RaceWorkflowMode,
+  type RaceWriteLockLike,
+};
 
 // ------------------------------------------------------------------ roles
 
-/** The participants of a race（racerC 为可选第三选手）.
+/** The participants of a race（racerC 为可选第三选手；auditor2/auditor3 为可选并行只读审计槽位）.
  *  preJudge 为编排器内部临时角色（AI 初审），复用 judge 配置但拥有独立会话，
  *  不计入 RACE_ROLES（配置 UI 不展示），仅用于 sessions/preJudgeRecommendation。 */
-export type RaceRole = 'racerA' | 'racerB' | 'racerC' | 'judge' | 'builder' | 'auditor' | 'preJudge';
+export type RaceRole = 'racerA' | 'racerB' | 'racerC' | 'judge' | 'builder' | 'auditor' | 'auditor2' | 'auditor3' | 'preJudge';
 
 /** 允许在运行中人工追加补充指令（steer 通道）的角色子集（契约 422）。 */
-export type RaceSteerableRole = 'builder' | 'auditor';
+export type RaceSteerableRole = SteerableRole;
 
 /** 赛马运行中人工介入投递模式：
  * - `'steer'`：原生回合内实时插话（需引擎支持 steer，不支持时明确报错，契约 422）
@@ -159,6 +234,8 @@ export interface RaceUpdateRoleOptions {
   revertBuilderChanges?: boolean;
   /** 同批多角色保存时的前置调用：仅落盘配置并按需退役空闲会话，暂不抢先拉起阶段链（由同批最后一个角色更新统一接管重跑）。 */
   deferResume?: boolean;
+  /** 仅审计槽位有意义：同时更新冻结的审计角色人设绑定（变更时按 respawn 退役旧会话重跑该路）。 */
+  auditRoleBinding?: RaceAuditRoleBinding;
 }
 
 export interface RaceReopenOptions {
@@ -218,6 +295,10 @@ export interface RaceRoleConfigs {
   judge: RaceRoleConfig;
   builder: RaceRoleConfig;
   auditor: RaceRoleConfig;
+  /** 第 2 路只读审计槽位（可选）。 */
+  auditor2?: RaceRoleConfig;
+  /** 第 3 路只读审计槽位（可选）。 */
+  auditor3?: RaceRoleConfig;
   /** AI 初审角色配置（可选；未配置时 fallback 到 judge 配置兼容旧数据）。 */
   preJudge?: RaceRoleConfig;
 }
@@ -268,6 +349,8 @@ export const RACE_ROLE_LABELS: Record<RaceRole, string> = {
   judge: '裁判',
   builder: '执行者',
   auditor: '审计',
+  auditor2: '审计 2',
+  auditor3: '审计 3',
   preJudge: '初审',
 };
 
@@ -295,23 +378,36 @@ export function isTerminalStage(stage: RaceStage): boolean {
 export function tuneableRolesForStage(
   stage: RaceStage,
   eliminated?: readonly RaceRole[],
+  roles?: Partial<Record<RaceRole, unknown>>,
+  eliminatedAuditors?: readonly AuditorRole[],
+  mode?: RaceWorkflowMode,
 ): RaceRole[] {
   const racers = RACER_ROLES.filter((r) => !eliminated?.includes(r));
+  const auditors: RaceRole[] = roles
+    ? activeAuditorRoles({ roles, eliminatedAuditors })
+    : ['auditor'];
+  let list: RaceRole[];
   switch (stage) {
     case 'planning':
     case 'rebuttal':
-      return [...racers];
+      list = [...racers];
+      break;
     case 'judging':
-      return [...racers, 'preJudge', 'judge'];
+      list = [...racers, 'preJudge', 'judge'];
+      break;
     case 'building':
-      return ['builder'];
+      list = ['builder'];
+      break;
     case 'auditing':
-      return ['auditor'];
+      list = auditors;
+      break;
     case 'repairing':
-      return ['builder', 'auditor'];
+      list = ['builder', ...auditors];
+      break;
     default:
       return [];
   }
+  return list.filter((r) => isRoleParticipatingInMode(r, mode));
 }
 
 /**
@@ -330,10 +426,21 @@ export function tuneableRolesForStage(
  * `done` 返回空集：`raceCommandAllowed` 对 `updateRole` 的门是 NOT_DONE，
  * 赛马终结后再列角色只会让用户点了没反应。
  */
-export function allTuneableRoles(stage: RaceStage, eliminated?: readonly RaceRole[]): RaceRole[] {
+export function allTuneableRoles(
+  stage: RaceStage,
+  eliminated?: readonly RaceRole[],
+  roles?: Partial<Record<RaceRole, unknown>>,
+  eliminatedAuditors?: readonly AuditorRole[],
+  mode?: RaceWorkflowMode,
+): RaceRole[] {
   if (stage === 'done') return [];
   const racers = RACER_ROLES.filter((r) => !eliminated?.includes(r));
-  return [...racers, 'preJudge', 'judge', 'builder', 'auditor'];
+  const auditors: RaceRole[] = roles
+    ? activeAuditorRoles({ roles, eliminatedAuditors })
+    : ['auditor'];
+  return ([...racers, 'preJudge', 'judge', 'builder', ...auditors] as RaceRole[]).filter((r) =>
+    isRoleParticipatingInMode(r, mode),
+  );
 }
 
 /** 角色相对当前环节的位置（仅用于界面标注「当前环节 / 待执行 / 已过」）。 */
@@ -347,6 +454,8 @@ const ROLE_WORK_STAGES: Record<RaceRole, readonly RaceStage[]> = {
   judge: ['judging'],
   builder: ['building', 'repairing'],
   auditor: ['auditing', 'repairing'],
+  auditor2: ['auditing', 'repairing'],
+  auditor3: ['auditing', 'repairing'],
   preJudge: ['judging'],
 };
 
@@ -583,7 +692,9 @@ export function raceCwdGroupId(cwd: string | undefined): string | undefined {
 
 export interface RaceCwdConflictTarget {
   id: string;
+  mode?: RaceWorkflowMode;
   stage: RaceStage;
+  repairRound?: number;
   cwd?: string;
   cwdGroupId?: string;
   interrupted?: boolean;
@@ -625,7 +736,7 @@ export function sameCwdActiveRaces<T extends RaceCwdConflictTarget>(
   return races.filter((r) => r.id !== excludeRaceId && r.stage !== 'done' && matchesRaceCwdTarget(r, target));
 }
 
-/** 同工作区内当前正在执行写盘/审计（且未停摆）的赛马（用于定稿/续修强写冲突阻断）。 */
+/** 同工作区内当前正在执行写盘/审计（且未停摆）的赛马（用于定稿/续修强写冲突阻断；消费 raceHoldsWriteLock 唯一真源）。 */
 export function sameCwdWriteConflicts<T extends RaceCwdConflictTarget>(
   races: readonly T[],
   cwdOrTarget: string | { cwd?: string; cwdGroupId?: string },
@@ -636,8 +747,7 @@ export function sameCwdWriteConflicts<T extends RaceCwdConflictTarget>(
   return races.filter(
     (r) =>
       r.id !== excludeRaceId &&
-      isWriteLockStage(r.stage) &&
-      !r.interrupted &&
+      raceHoldsWriteLock(r) &&
       matchesRaceCwdTarget(r, target),
   );
 }
@@ -645,19 +755,23 @@ export function sameCwdWriteConflicts<T extends RaceCwdConflictTarget>(
 export interface RaceHostLockInfo {
   locked: true;
   raceId: string;
+  mode: RaceWorkflowMode;
   stage: RaceWriteLockStage;
+  repairRound: number;
   targetRole: RaceSteerableRole;
 }
 
-/** Plan A 宿主对话写锁判定：宿主旗下赛马在 building/repairing/auditing 且未打断时锁住普通聊天发送。 */
+/** Plan A 宿主对话写锁判定：统一消费 `raceHoldsWriteLock` 单一真源（`plan_only` 全程不锁、`audit_repair` 首轮审计不锁）。 */
 export function resolveHostRaceLock(
-  race: { id: string; stage: RaceStage; interrupted?: boolean } | undefined,
+  race: { id: string; mode?: RaceWorkflowMode; stage: RaceStage; repairRound?: number; interrupted?: boolean } | undefined,
 ): RaceHostLockInfo | null {
-  if (!race || race.interrupted || !isWriteLockStage(race.stage)) return null;
+  if (!race || !raceHoldsWriteLock(race) || !isWriteLockStage(race.stage)) return null;
   return {
     locked: true,
     raceId: race.id,
+    mode: resolveRaceWorkflowMode(race.mode),
     stage: race.stage,
+    repairRound: race.repairRound ?? 0,
     targetRole: race.stage === 'auditing' ? 'auditor' : 'builder',
   };
 }
@@ -772,16 +886,25 @@ function resolveRoleBaseMode(role: RaceRole, cfg: RaceRoleConfig): Omit<RaceRole
 // ------------------------------------------------------------- race group
 
 /** 裁判阶段的采纳策略 —— 由用户先选，裁判据此产出最终方案：
- *  adoptX = 采纳单方；preferX = 以某选手为准、融合其余选手优点。 */
-export type RaceAdoptStrategy = 'adoptA' | 'adoptB' | 'adoptC' | 'preferA' | 'preferB' | 'preferC';
+ *  adoptX = 采纳单方；preferX = 以某选手为准、融合其余选手优点；
+ *  adoptSource / preferSource = 审辩已有方案（critique）时保留/以原方案为主轴。 */
+export type RaceRacerAdoptStrategy = 'adoptA' | 'adoptB' | 'adoptC' | 'preferA' | 'preferB' | 'preferC';
+export type RaceAdoptStrategy = RaceRacerAdoptStrategy | 'adoptSource' | 'preferSource';
 
-export const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
+/** 仅限选手维度的采纳策略（全局默认设置专用，不含原方案策略）。 */
+export const RACE_RACER_ADOPT_STRATEGIES: readonly RaceRacerAdoptStrategy[] = [
   'adoptA',
   'adoptB',
   'adoptC',
   'preferA',
   'preferB',
   'preferC',
+] as const;
+
+export const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
+  ...RACE_RACER_ADOPT_STRATEGIES,
+  'adoptSource',
+  'preferSource',
 ] as const;
 
 export const RACE_ADOPT_LABELS: Record<RaceAdoptStrategy, string> = {
@@ -791,6 +914,8 @@ export const RACE_ADOPT_LABELS: Record<RaceAdoptStrategy, string> = {
   preferA: '以 A 为准，结合其余',
   preferB: '以 B 为准，结合其余',
   preferC: '以 C 为准，结合其余',
+  adoptSource: '采纳原方案',
+  preferSource: '以原方案为准，结合其余',
 };
 
 /** 策略展示名（兼容旧数据 aOverB/bOverA 与未知值）。 */
@@ -800,8 +925,8 @@ export function adoptLabel(strategy: string): string {
   return (RACE_ADOPT_LABELS as Record<string, string>)[strategy] ?? strategy;
 }
 
-/** 从采纳策略反查目标选手角色（`adoptA`/`preferA` → `'racerA'`，兼容旧 `aOverB`/`bOverA`；无效返回 null）。 */
-export function strategyTargetRacer(strategy: string | undefined): RacerRole | null {
+/** 从采纳策略反查目标方（`'source'` | `'racerA'` | `'racerB'` | `'racerC'`，兼容旧 `aOverB`/`bOverA`；无效返回 null）。 */
+export function strategyTargetRacer(strategy: string | undefined): 'source' | RacerRole | null {
   switch (strategy) {
     case 'adoptA':
     case 'preferA':
@@ -814,25 +939,37 @@ export function strategyTargetRacer(strategy: string | undefined): RacerRole | n
     case 'adoptC':
     case 'preferC':
       return 'racerC';
+    case 'adoptSource':
+    case 'preferSource':
+      return 'source';
     default:
       return null;
   }
 }
 
+/** 仅返回选手角色目标（`'source'` 显式映射为 `null`，供泳道高亮与剔除判定使用）。 */
+export function strategyTargetRacerOnly(strategy: string | undefined): RacerRole | null {
+  const target = strategyTargetRacer(strategy);
+  return target && target !== 'source' ? target : null;
+}
+
 export interface DesignateStrategyValidationContext {
   hasRacerC?: boolean;
+  hasSourcePlan?: boolean;
   roles?: Partial<Record<RaceRole, unknown>>;
   eliminated?: readonly RaceRole[];
 }
 
-/** 赛中/赛前 `designate` 模式下可用的采纳策略列表：剔除未启用 C 与已淘汰选手（双端与编排器同源）。 */
+/** 赛中/赛前可用采纳策略列表：剔除未启用 C 与已淘汰选手；仅 `hasSourcePlan` 为真时开放原方案策略。 */
 export function availableDesignateStrategies(
   hasRacerC: boolean,
   eliminated?: readonly RaceRole[],
+  hasSourcePlan = false,
 ): RaceAdoptStrategy[] {
   return RACE_ADOPT_STRATEGIES.filter((st) => {
-    if (!hasRacerC && st.endsWith('C')) return false;
     const target = strategyTargetRacer(st);
+    if (target === 'source') return hasSourcePlan;
+    if (!hasRacerC && st.endsWith('C')) return false;
     if (target && eliminated?.includes(target)) return false;
     return true;
   });
@@ -840,12 +977,21 @@ export function availableDesignateStrategies(
 
 function validStrategiesForContext(opts: DesignateStrategyValidationContext): RaceAdoptStrategy[] {
   const hasRacerC = opts.roles ? Boolean(opts.roles.racerC) : Boolean(opts.hasRacerC);
-  const candidates = availableDesignateStrategies(hasRacerC, opts.eliminated);
+  const candidates = availableDesignateStrategies(hasRacerC, opts.eliminated, Boolean(opts.hasSourcePlan));
   if (!opts.roles) return candidates;
   return candidates.filter((st) => {
     const target = strategyTargetRacer(st);
+    if (target === 'source') return Boolean(opts.hasSourcePlan);
     return target !== null && Boolean(opts.roles![target]);
   });
+}
+
+/** 任意采纳命令（adopt / preJudge / designate）的统一策略有效性校验真源。 */
+export function isAdoptStrategyValid(
+  strategy: string | undefined,
+  opts: DesignateStrategyValidationContext,
+): strategy is RaceAdoptStrategy {
+  return isDesignateStrategyValid(strategy, opts);
 }
 
 /** 判断指定策略对当前在场未剔除选手是否有效（P1-3）。 */
@@ -932,6 +1078,8 @@ export interface RaceAuditResult {
   issuesTruncated?: boolean;
   /** Full markdown body from the auditor (for rich preview). */
   body?: string;
+  /** 多路审计各槽位独立结论（单路兼容期缺省或长度 1；契约 483 空交付兜底置 undefined）。 */
+  subAudits?: RaceSubAuditResult[];
 }
 
 /** 格式化未通过审计问题计数（超限时标 `+`，如 `100+`；双端共用单一真源）。 */
@@ -984,6 +1132,8 @@ export interface RaceRepairRound {
   /** 旧版已向 `builderStartedFor` 发过残缺/截断审计清单后，在升级纠偏时补全了 `trigger.issues`：
    *  下一次同会话 `resume` 必须改发一次增量补遗提示词（保留已有改动并补齐遗漏项），送达后清除。 */
   triggerReconciledPending?: boolean;
+  /** 执行者完成本轮修复时的简要回复摘录（≤4000 字），第 2+ 轮复审时仅发给上轮 FAIL 的审计槽位。 */
+  builderReplySummary?: string;
 }
 
 // -------------------------------------------------------------- run stats
@@ -1184,10 +1334,25 @@ export interface RaceArtifacts {
  * `sessions`. Persisted alongside SessionMeta so a race can resume after
  * restart from its `stage`.
  */
+export interface RaceContinuationRef {
+  fromRaceId: string;
+  fromPlanVersion?: number;
+}
+
 export interface RaceGroup {
   id: string;
+  /** 赛马工作流模式（4 档互斥，缺省/历史数据按 `'full'` 解释）。 */
+  mode?: RaceWorkflowMode;
   /** The shared task prompt both racers plan against. */
   prompt: string;
+  /** 已有方案原稿（`plan_only` / `full` critique 审辩原稿，不与 `finalPlan` 混写）。 */
+  planSubject?: string;
+  /** 从 `plan_only` 定稿页转 `build_audit` 时的上游血缘。 */
+  continuation?: RaceContinuationRef;
+  /** 转 `build_audit` 的幂等防重请求键。 */
+  continuationRequestId?: string;
+  /** `audit_repair` 重跑期间工作区仍持续外部变更时的注记标记。 */
+  auditWorkspaceMoved?: boolean;
   /** 任务附件（绝对路径，图片为主）：随双选手规划回合发给引擎。
    *  持久化 —— 重试/重跑规划/重启续跑仍带得上原图。 */
   attachments?: string[];
@@ -1279,6 +1444,14 @@ export interface RaceGroup {
   /** 被剔除的选手（标记式，不删数据）：退出后续回合与裁判输入；
    *  会话/产物保留可查。仅三人及以上在场且裁判选策略前可剔，剩余 ≥2。 */
   eliminated?: RacerRole[];
+  /** 各审计槽位冻结的人设绑定（独立于 `roles[slot]`，调模型不会冲掉提示词/角色名）。 */
+  auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
+  /** 当前审计轮次已完成但尚未收口汇总的各槽位结果（绑定 digestHash，供重启续跑精确跳过已完成槽位）。 */
+  pendingSubAudits?: Partial<Record<AuditorRole, RacePendingSubAudit>>;
+  /** 本场赛马内被永久移除的故障审计槽位（仅允许无有效裁决的故障/停滞/中止槽位移除，且至少保留 1 路）。 */
+  eliminatedAuditors?: AuditorRole[];
+  /** 持久化单槽位故障账本（供 `raceCommandAllowed` 纯判定 `eliminateAuditor` 与滞留横幅）。 */
+  auditSlotFaults?: Partial<Record<AuditorRole, RaceAuditSlotFault>>;
   /** 发起对话的压缩摘录（可选）：注入双选手规划回合作为背景资料。 */
   contextSeed?: string;
   /** conversation 的冻结历史快照；只存主进程引用，消息正文由专用存储承载。 */
@@ -1345,6 +1518,16 @@ export function toRaceGroupMeta(g: RaceGroup): RaceGroupMeta {
 export interface RaceCreateRequest {
   /** 主进程创建时预分配（与快照文件名同源）；外部客户端无需传。 */
   id?: string;
+  /** 赛马工作流模式（缺省 `'full'`）。 */
+  mode?: RaceWorkflowMode;
+  /** `plan_only` critique 审辩原稿或 `build_audit` 冻结实施输入方案。 */
+  sourcePlan?: string;
+  /** 由 `plan_only` 只读定稿页转入 `build_audit` 的血缘信息。 */
+  continuation?: RaceContinuationRef;
+  /** 转 `build_audit` 幂等防重请求键（主进程 `requestId → raceId` 台账去重）。 */
+  continuationRequestId?: string;
+  /** `build_audit` 同目录存在其他写盘/审计中赛马时显式强制并发。 */
+  forceConcurrentWrite?: boolean;
   /** conversation 的快照引用，由 RaceManager 写入；消息正文在专用存储。 */
   contextSnapshotId?: string;
   prompt: string;
@@ -1367,6 +1550,8 @@ export interface RaceCreateRequest {
   designateStrategy?: RaceAdoptStrategy;
   /** designate 模式下的评语（指导裁判出方案）。 */
   designateComment?: string;
+  /** 发令时冻结的各审计槽位角色绑定（缺省时由主进程按内置综合审计初始化）。 */
+  auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
 }
 
 // ----------------------------------------------------------------- events
@@ -1390,7 +1575,23 @@ export type RaceEvent =
   /** Judge produced/updated the fused final plan. */
   | { type: 'race.finalPlan'; version: number; text: string }
   /** Auditor returned a verdict. */
-  | { type: 'race.audit'; passed: boolean; issues: string[]; issuesTruncated?: boolean; body?: string; repairRound: number }
+  | {
+      type: 'race.audit';
+      passed: boolean;
+      issues: string[];
+      issuesTruncated?: boolean;
+      body?: string;
+      subAudits?: RaceSubAuditResult[];
+      repairRound: number;
+    }
+  /** 单个审计槽位本轮产出结果（多路审计屏障期间即时刷新）。 */
+  | { type: 'race.auditSubRecorded'; role: AuditorRole; passed: boolean; repairRound: number }
+  /** 单个审计槽位故障（不污染整场 race.error 横幅）。 */
+  | { type: 'race.auditSlotFault'; role: AuditorRole; fault: RaceAuditSlotFault }
+  /** 故障审计槽位被永久移除。 */
+  | { type: 'race.auditorEliminated'; role: AuditorRole }
+  /** 审计前编组变更（setAuditorRoster）。 */
+  | { type: 'race.auditorRoster'; roles: AuditorRole[] }
   /** 修复回环台账更新（整表替换 —— 每轮修复起止/表态/重审都会改表，
    *  逐字段增量事件会让渲染层重复实现一遍合并规则，得不偿失）。 */
   | { type: 'race.repair'; repairHistory: RaceRepairRound[] }

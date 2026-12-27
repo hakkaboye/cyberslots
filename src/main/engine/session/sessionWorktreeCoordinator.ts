@@ -61,6 +61,11 @@ import { resolveCompactedHistory } from '../compactionHistory';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { shadowRepoNameFor } from '../shadowGitStaging';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
+import {
+  buildHostControlState,
+  resolveHandoffTakingOverForCall,
+  resolveRaceWriteLockedForCall,
+} from './hostControlState';
 import type { MessageStore } from '../messageStore';
 import { buildWorktreeMergeSummaryText, resolveRehomeNativeCodec, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
 import {
@@ -91,6 +96,8 @@ export interface WorktreeHost {
   readonly undoingSessions?: ReadonlySet<string>;
   readonly compactingSessions?: ReadonlySet<string>;
   isCancelling?: (sessionId: string) => boolean;
+  liveRaceWriteLockKey?: (sessionId: string) => string | undefined;
+  readonly hostHandoffLease?: ReadonlyMap<string, string>;
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
   require: (sessionId: string) => LiveSession;
   policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>) => SessionPolicy;
@@ -584,17 +591,19 @@ export class SessionWorktreeCoordinator {
   }
 
   private controlState(s: LiveSession): HostControlState {
-    return {
+    return buildHostControlState({
       status: s.meta.status,
-      closing: this.host.closingSessions?.has(s.meta.id) === true,
-      undoing: this.host.undoingSessions?.has(s.meta.id) === true,
-      compacting: this.host.compactingSessions?.has(s.meta.id) === true,
+      closing: this.host.closingSessions?.has(s.meta.id),
+      undoing: this.host.undoingSessions?.has(s.meta.id),
+      compacting: this.host.compactingSessions?.has(s.meta.id),
       dispatching: (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 0,
       worktreeBusy: this.host.worktreeOpsBusy.has(s.meta.id),
-      archived: Boolean(s.meta.archived),
-      locked: Boolean(s.meta.locked),
-      cancelling: this.host.isCancelling?.(s.meta.id) === true,
-    };
+      archived: s.meta.archived,
+      locked: s.meta.locked,
+      cancelling: this.host.isCancelling?.(s.meta.id),
+      raceWriteLocked: resolveRaceWriteLockedForCall(this.host.liveRaceWriteLockKey?.(s.meta.id)),
+      handoffTakingOver: resolveHandoffTakingOverForCall(this.host.hostHandoffLease?.get(s.meta.id)),
+    });
   }
 
   assertIdleForWorktreeOps(s: LiveSession, actionZh: string, actionEn: string): void {

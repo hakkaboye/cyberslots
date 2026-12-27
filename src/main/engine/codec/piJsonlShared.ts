@@ -289,6 +289,12 @@ export function encodePiFamilyTranscript<TCtx extends NativeCodecContext>(
         noteLine(formatErrorNote(m.message));
         break;
       }
+      case 'race_result': {
+        if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) break;
+        if (!m.text.trim()) break;
+        noteLine(m.text);
+        break;
+      }
       case 'thinking': {
         stats.skipped.thinking++;
         break;

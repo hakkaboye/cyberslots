@@ -1,5 +1,6 @@
 import type { Dispatch, MutableRefObject, RefObject, SetStateAction } from 'react';
 import { extractFileChips } from '@shared/fileChips';
+import { raceArtifactCacheKey } from '@shared/raceArtifactCacheKey';
 import { MOBILE_IMAGE_BASE64_MAX, imageDraftIssue } from '@shared/mobileImagePolicy';
 import {
   extractSelections,
@@ -26,6 +27,7 @@ import {
 } from '../../services/attachments';
 import { haptics } from '../../services/haptics';
 import { sendTimeoutMs } from '../../services/images';
+import { activeMobileBypassRaceHostLockKey } from '../useSessionRaceRelay';
 import {
   client,
   useRemoteStore,
@@ -50,7 +52,7 @@ export function resolveQueueRaceSelections(
     const parsed = parseRaceArtifactRefPath(ref.path);
     if (!parsed) continue;
     const remoteKind = fromSelectionArtifactKind(parsed.artifactKind);
-    const cached = artifacts[`${parsed.raceId}:${remoteKind}`] ?? '';
+    const cached = artifacts[raceArtifactCacheKey(parsed.raceId, remoteKind)] ?? '';
     if (!cached) void loadRaceArtifact(parsed.raceId, remoteKind);
     const rawRange = ref.rangeLabel?.trim() ?? '';
     const roleLabel = rawRange.startsWith('(') && rawRange.endsWith(')') ? rawRange.slice(1, -1) : rawRange || undefined;
@@ -354,9 +356,20 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
   const steerSels = resolveQueueRaceSelections(q);
   host.setSteeringId(q.id);
   host.setQueuedSteering(sessionId, q.id, true, false);
+  const bypassRaceHostLockKey = activeMobileBypassRaceHostLockKey(sessionId);
   try {
     if (q.synced) {
-      const r = await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+      const r = await client.call<RemoteSteerQueuedResult>(
+        'session.steerQueued',
+        {
+          sessionId,
+          id: q.id,
+          text: q.text,
+          synced: true,
+          ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+        },
+        120_000,
+      );
       if (r?.outcome === 'held') {
         host.setQueuedSteering(sessionId, q.id, false, false);
         host.showToast(host.t('steerHeldOnStop'));
@@ -378,7 +391,17 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
     const fileRefs = workspaceFileRefs(q.fileAttachments);
     const r = await client.call<RemoteSteerQueuedResult>(
       'session.steerQueued',
-      { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}), ...(steerSels.length ? { selections: steerSels } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}), ...(q.sessionLinks?.length ? { sessionLinks: q.sessionLinks } : {}) },
+      {
+        sessionId,
+        id: q.id,
+        text: q.text,
+        ...(attachments ? { attachments } : {}),
+        ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}),
+        ...(steerSels.length ? { selections: steerSels } : {}),
+        ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}),
+        ...(q.sessionLinks?.length ? { sessionLinks: q.sessionLinks } : {}),
+        ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+      },
       120_000,
     );
     if (r?.steered) {

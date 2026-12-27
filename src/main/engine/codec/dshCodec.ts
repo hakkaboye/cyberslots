@@ -1222,6 +1222,12 @@ export function encodeDshSessionLog(
         note(formatErrorNote(m.message));
         break;
       }
+      case 'race_result': {
+        if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) break;
+        if (!m.text.trim()) break;
+        note(m.text);
+        break;
+      }
       case 'thinking': {
         stats.skipped.thinking++; // 不写思考链（与另三个 codec 同取舍）
         break;

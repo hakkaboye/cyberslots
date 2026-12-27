@@ -34,6 +34,7 @@ export type MainDomainEvent =
   | { type: 'session.userTurnDispatched'; sessionId: string }
   | { type: 'session.subagentApplied'; status: SubagentApplyStatus }
   | { type: 'session.planImplemented'; sessionId: string; messageId: string }
+  | { type: 'session.raceResultPatched'; sessionId: string }
   | { type: 'outbox.snapshot'; sessionId: string; items: QueuedMessage[] }
   | { type: 'outbox.consumed'; sessionId: string; item: QueuedMessage }
   | { type: 'settings.changed'; next: AppSettings; before?: AppSettings }
@@ -139,6 +140,9 @@ export function bridgeSessionDomainPort(bus: DomainEventBus, port: SessionDomain
     port.onOutboxConsumed((sessionId, item) => bus.emit({ type: 'outbox.consumed', sessionId, item })),
     port.onSubagentApplied((status) => bus.emit({ type: 'session.subagentApplied', status })),
     port.onPlanImplemented((sessionId, messageId) => bus.emit({ type: 'session.planImplemented', sessionId, messageId })),
+    ...(port.onRaceResultPatched
+      ? [port.onRaceResultPatched((sessionId) => bus.emit({ type: 'session.raceResultPatched', sessionId }))]
+      : []),
   ];
   return () => {
     for (const off of unsubs) off();

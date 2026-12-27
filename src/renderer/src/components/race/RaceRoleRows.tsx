@@ -16,6 +16,7 @@
  */
 
 import { Lock } from 'lucide-react';
+import type { ReactNode } from 'react';
 
 import type { EngineId, PartialEngineMap } from '@shared/types';
 import type { ModelOption } from '@shared/modelCatalog';
@@ -31,11 +32,11 @@ import { Tip } from '../Tip';
 
 /**
  * 列宽唯一真源：表头与数据行引用同一串。
- * 首列 88px 容得下「执行者」+ 引擎微标；末列 96px 与思考档文案等宽。
+ * 首列 116px 容得下「审计 1」+ 引擎微标 + 行内阶段徽标及第二行角色选择器；末列 96px 与思考档文案等宽。
  */
-export const RACE_ROLE_GRID = 'grid-cols-[88px_1fr_1.4fr_96px]';
+export const RACE_ROLE_GRID = 'grid-cols-[116px_1fr_1.4fr_96px]';
 /** DSH 模式附翼栅格：左列留空，控件左缘与上方「引擎」列同轴（契约 261）。 */
-const PRESET_GRID = 'grid-cols-[88px_1fr]';
+const PRESET_GRID = 'grid-cols-[116px_1fr]';
 
 export interface RaceRoleRowValue {
   engine: EngineId;
@@ -90,6 +91,10 @@ export interface RaceRoleRowsProps {
    */
   builderPresetEditable?: boolean;
   meta?: Partial<Record<RaceRole, RaceRoleRowMeta>>;
+  /** 可选自定义角色展示名（如多路审计时显示「审计 1 / 审计 2 / 审计 3」）。 */
+  roleLabels?: Partial<Record<RaceRole, string>>;
+  /** 首列第二行附加插槽（如审计角色预设无边框幽灵选择器）。 */
+  roleExtra?: Partial<Record<RaceRole, ReactNode>>;
   /** 行根 data-* 属性名；调整角色弹窗用 `data-tune-role`（回归锚点）。 */
   rowDataAttr?: 'data-race-role' | 'data-tune-role';
   variant?: 'plain' | 'card';
@@ -107,6 +112,8 @@ export function RaceRoleRows({
   availability,
   builderPresetEditable = true,
   meta,
+  roleLabels,
+  roleExtra,
   rowDataAttr = 'data-race-role',
   variant = 'plain',
   onChange,
@@ -148,13 +155,11 @@ export function RaceRoleRows({
             className={variant === 'card' ? 'rounded-xl border border-line/60 bg-bg-panel/70 px-3 py-2.5' : undefined}
           >
             <div className={`mb-1.5 grid ${RACE_ROLE_GRID} items-center gap-2`}>
-              <div className="flex min-w-0 flex-col">
-                <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-ink">
-                  <EngineIcon engine={d.engine} size={13} className="shrink-0" />
-                  <span className="truncate">{t(raceRoleKey(role))}</span>
-                </span>
+              <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-ink">
+                <EngineIcon engine={d.engine} size={13} className="shrink-0" />
+                <span className="min-w-0 truncate">{roleLabels?.[role] ?? t(raceRoleKey(role))}</span>
                 {phase && (
-                  <span data-tune-phase={phase} className="mt-0.5 truncate text-[10px] leading-none text-ink-faint">
+                  <span data-tune-phase={phase} className="ml-auto shrink-0 text-[10px] font-normal leading-none text-ink-faint">
                     {t(PHASE_KEY[phase])}
                   </span>
                 )}
@@ -206,6 +211,12 @@ export function RaceRoleRows({
                 </Select>
               )}
             </div>
+            {roleExtra?.[role] && (
+              <div data-role-extra={role} className={`mb-2 grid ${PRESET_GRID} items-center gap-2`}>
+                <span />
+                <div className="min-w-0 w-fit">{roleExtra[role]}</div>
+              </div>
+            )}
             {showPreset && (
               <div data-preset-wing="editable" className={`mb-1.5 grid ${PRESET_GRID} items-center gap-2`}>
                 <span />

@@ -17,6 +17,7 @@ export class SessionDerivedRegistry {
   raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
   raceById: (raceId: string) => RaceGroup | undefined = () => undefined;
   raceActiveForHost: (sessionId: string) => boolean = () => false;
+  raceWriteLockKeyForHost: (sessionId: string) => string | undefined = () => undefined;
 
   readonly derivedSessionResolvers = new Map<string, (parentSessionId: string) => string[]>();
   readonly derivedUsageResolvers = new Map<string, (parentSessionId: string) => DerivedUsageSnapshot[]>();

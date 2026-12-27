@@ -1,10 +1,31 @@
-import type { EngineId, GoalInfo, PermissionMode, SessionMeta, SlashCommandInfo, UnifiedMessage } from '@shared/types';
+import type { EngineId, GoalInfo, PermissionMode, RaceResultPayload, SessionMeta, SlashCommandInfo, UnifiedMessage } from '@shared/types';
 import type { GoalClock } from '@shared/goalDuration';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { TurnOutputDurationTracker } from '../outputDuration';
 import type { RuntimeWireRecorder } from '../runtimeWire/recorder';
 import { InFlightTurnTracker } from './inFlightTurnTracker';
 import type { EngineHandoverReceipt, LiveSession, TurnErrorEntry } from './sessionTypes';
+
+/** 回合在跑/待审批期间暂存的赛马完结被动结果卡载荷（按 raceId 合并，在回合边界紧随 turn_end 落盘）。 */
+export interface PendingRaceDoneEntry {
+  raceId: string;
+  prompt: string;
+  delivery: Omit<RaceResultPayload, 'raceId' | 'prompt'>;
+  lang?: 'zh' | 'en';
+  /** 持久化成功后再回调盖章 `deliveredReceiptKey`。 */
+  onPersisted?: () => void;
+}
+
+/** Tier 2 顺风车消费在途结算台账（独立于 seedPreserve/seedErroredTurns，覆盖全部失败/中止终态）。 */
+export interface RaceHandoffTurnSettlementEntry {
+  handoffRefs: Array<{
+    raceId: string;
+    handoffId: string;
+    revision: number;
+  }>;
+  commandId?: string;
+  userMessageId?: string;
+}
 
 export interface BgNoticeEntry {
   names: string[];
@@ -34,6 +55,12 @@ export interface SessionStateBags {
   readonly goalDispatchInFlight: Set<string>;
   /** Goal 完成公告暂存（回合在跑时挂起，turn.ended 后补插）。 */
   readonly pendingGoalDoneMsg: Map<string, UnifiedMessage>;
+  /** 赛马完结被动结果卡暂存（宿主运行/待审批时按 raceId 合并挂起，回合边界紧随 turn_end 落盘后再盖回执）。 */
+  readonly pendingRaceDoneMsgs: Map<string, Map<string, PendingRaceDoneEntry>>;
+  /** Exit ① 宿主接管原子单飞租约（sessionId → leaseToken，纯内存不落盘）。 */
+  readonly hostHandoffLease: Map<string, string>;
+  /** Tier 2 顺风车消费在途回合结算台账（独立于 seedPreserve/seedErroredTurns）。 */
+  readonly raceHandoffTurnSettlement: Map<string, RaceHandoffTurnSettlementEntry>;
   /** 后台任务完成公告合并窗。 */
   readonly bgNoticeBuf: Map<string, BgNoticeEntry>;
   readonly closingSessions: Set<string>;
@@ -131,6 +158,9 @@ export function createSessionManagerState(
     goalClocks: new Map(),
     goalDispatchInFlight: new Set(),
     pendingGoalDoneMsg: new Map(),
+    pendingRaceDoneMsgs: new Map(),
+    hostHandoffLease: new Map(),
+    raceHandoffTurnSettlement: new Map(),
     bgNoticeBuf: new Map(),
     closingSessions: new Set(),
     closingInFlight: new Map(),

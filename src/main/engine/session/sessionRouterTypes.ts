@@ -135,6 +135,7 @@ export interface EventRouterHost {
   queueBgNotice: (sessionId: string, name?: string) => void;
   cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
+  flushPendingRaceDoneMsgs?: (sessionId: string) => Promise<void>;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
   cancelPendingSteerEcho: (sessionId: string, messageId: string, preserveLateConfirmation?: boolean) => void;
   notifyBuiltinMcpTurnEnded: (sessionId: string) => void;

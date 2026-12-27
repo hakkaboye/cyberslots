@@ -14,8 +14,27 @@
  * 具体引擎适配器 —— 本文件同时被主进程投影与渲染层打包。
  */
 
-import type { RaceGroup, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage, RacerRole } from './race';
-import { RACER_ROLES, preJudgeFailed, raceHasPendingRevision, raceOutcome } from './race';
+import type {
+  AuditorRole,
+  RaceGroup,
+  RaceRole,
+  RaceRoleConfig,
+  RaceRoleConfigs,
+  RaceStage,
+  RaceWorkflowMode,
+  RacerRole,
+} from './race';
+import {
+  RACER_ROLES,
+  isAuditorRole,
+  isRoleParticipatingInMode,
+  preJudgeFailed,
+  raceHasPendingRevision,
+  raceOutcome,
+  resolveRaceCircuitProgress,
+} from './race';
+export { raceCircuitNodeIndex, resolveRaceCircuitProgress } from './raceFlow';
+import { configuredAuditorRoles } from './raceAuditRoles';
 import type { RaceMemberStatus } from './raceMemberStatus';
 import { preJudgeModeHasRole } from './raceSpec';
 import { truncateOneLine } from './text';
@@ -30,7 +49,7 @@ export type RaceRoleActiveLike = Pick<
   RaceGroup,
   'eliminated' | 'preJudgeMode' | 'preJudgeSettled' | 'preJudgeRecommendation' | 'adopt' | 'finalPlan'
 > &
-  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion'>>;
+  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion' | 'eliminatedAuditors'>>;
 
 /** 冲线判定所需的最小结构子集（done 阶段恒 true，故不需要 sessions；
  *  初审降级例外只读 preJudgeSettled / preJudgeRecommendation）。 */
@@ -38,7 +57,7 @@ export type RaceRoleFinishedLike = Pick<
   RaceGroup,
   'artifacts' | 'finalPlan' | 'preJudgeSettled' | 'preJudgeRecommendation' | 'adopt' | 'audit'
 > &
-  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion'>>;
+  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion' | 'pendingSubAudits' | 'eliminatedAuditors'>>;
 
 function judgeRevisionPending(
   g: Partial<Pick<RaceGroup, 'finalPlan' | 'revisionPending' | 'annotations' | 'finalPlanVersion'>>,
@@ -56,7 +75,8 @@ function judgeRevisionPending(
 }
 
 /** 本环节角色集合所需的最小结构子集。 */
-export type RacePitRolesLike = Pick<RaceGroup, 'roles' | 'eliminated' | 'preJudgeMode'>;
+export type RacePitRolesLike = Pick<RaceGroup, 'roles' | 'eliminated' | 'preJudgeMode'> &
+  Partial<Pick<RaceGroup, 'mode' | 'eliminatedAuditors' | 'sessions'>>;
 
 /**
  * 阶段线性序号（**必须含 repairing**）。
@@ -83,34 +103,15 @@ export function raceStageRank(stage: RaceStage): number {
 }
 
 /**
- * 赛程电路 HUD 的**进度秩**（双端唯一口径）：该阶段在六个电路节点
- * （planning → rebuttal → judging → building → auditing → done）中的位置，
- * 用于「节点是否已到达 / 是否已点亮 / 回看是否可点」。
- *
- * - `repairing` = `auditing` 的秩（4）：修复回环意味着审计已经跑过并判了 FAIL，
- *   回环不另占一格；审计节点仍算「已到达」（桌面 `RaceCircuit` 原有口径，
- *   修复期间执行节点才是 current，审计节点用回环色而非 ✓）。
- * - `config` = -1：配置态不属于电路节点，任何节点都还没到达。
- *
- * 不要拿 `raceStageRank` 顶替：那是「是否已越过某阶段」的全序（repairing 在
- * auditing **之后** = 6，服务角色冲线判定），与 HUD 节点位置是两个问题。
- * 也不要再用 `RACE_STAGE_ORDER.indexOf(...)` 端内各写一份 —— 那份表缺
- * repairing，三处私有副本曾因此对 repairing 给出三种不同答案。
+ * 赛程电路 HUD 进度秩（由 `RACE_FLOW_SPECS[mode]` 声明式派生，已删除历史 6 节点固定表）。
+ * 返回已到达最远节点下标 `reachedIdx`（`config` 为 -1；`full` 下 `repairing` = 4）。
  */
-const RACE_CIRCUIT_RANK: Record<RaceStage, number> = {
-  config: -1,
-  planning: 0,
-  rebuttal: 1,
-  judging: 2,
-  building: 3,
-  auditing: 4,
-  repairing: 4,
-  done: 5,
-};
-
-/** 赛程电路 HUD 进度秩（repairing 视作 auditing 段；config 为 -1）。 */
-export function raceCircuitRank(stage: RaceStage): number {
-  return RACE_CIRCUIT_RANK[stage];
+export function raceCircuitRank(
+  stage: RaceStage,
+  mode: RaceWorkflowMode = 'full',
+  repairRound = 0,
+): number {
+  return resolveRaceCircuitProgress(mode, stage, repairRound).reachedIdx;
 }
 
 /** preJudge 是编排器内部临时角色：只有显式开启 AI 初审模式（suggest / auto）时才上态势条；
@@ -136,8 +137,10 @@ export function raceRoleActive(g: RaceRoleActiveLike, role: RaceRole, stage: Rac
     return false;
   }
   if (stage === 'building') return role === 'builder';
-  if (stage === 'auditing') return role === 'auditor';
-  // 修复回环期间实际跑回合的只有 builder；auditor 虽同列于态势区（racePitRolesForStage），
+  if (stage === 'auditing') {
+    return isAuditorRole(role) && !g.eliminatedAuditors?.includes(role);
+  }
+  // 修复回环期间实际跑回合的只有 builder；auditor* 虽同列于态势区（racePitRolesForStage），
   // 但处于等待执行者修完后复审的状态（active=false → 机械态 waiting → 展示态 pending_reaudit「待复审」）。
   // 若置 true，在 finished=false 且复用首轮空闲会话（status='idle'）时会被 raceMemberStatus
   // 误判为 stopped（「已停止」）。角色调参准入由独立的 tuneableRolesForStage / tuneRolePhase 负责。
@@ -188,24 +191,33 @@ export function raceRoleFinished(
       if (stage === 'repairing' && actualStage === 'repairing') return false;
       return actualStage === 'done' || raceStageRank(actualStage) > raceStageRank('building');
     }
-    case 'auditor': {
-      // 编排器处于 auditing（首次或修复后重审）或 repairing（上轮未通过、等修完复审）期间，
-      // 审计闭环尚未收束（g.audit 只是最近一轮已出炉的历史报告快照），绝不算冲线；
-      // 一旦本轮产出有效通过或修复配额耗尽，编排器在同一同步帧内即切入 done。
-      if (actualStage === 'auditing' || actualStage === 'repairing') return false;
-      return actualStage === 'done' || !!g.audit;
+    case 'auditor':
+    case 'auditor2':
+    case 'auditor3': {
+      // 多路审计进行中，已交卷的槽位标记 finished（由 resolveRaceRoleDisplayStatus 映射为 'audit_settled'，不挂 🏁）；
+      // 未交卷或正在修复回环中绝不算冲线。
+      if (actualStage === 'auditing') {
+        return Boolean(g.pendingSubAudits?.[role]);
+      }
+      if (actualStage === 'repairing') return false;
+      if (actualStage === 'done') return true;
+      if (g.audit?.subAudits?.length) {
+        return g.audit.subAudits.some((s) => s.role === role);
+      }
+      return role === 'auditor' ? !!g.audit : false;
     }
     default:
       return false;
   }
 }
 
-export type RaceTerminalRoleState = 'finished' | 'stopped' | 'skipped';
+export type RaceTerminalRoleState = 'finished' | 'stopped' | 'skipped' | 'removed';
 
 export type RaceTerminalRoleStateLike = Pick<RaceGroup, 'stage' | 'sessions'> &
   Partial<
     Pick<
       RaceGroup,
+      | 'mode'
       | 'outcome'
       | 'delivered'
       | 'auditOverridden'
@@ -219,6 +231,7 @@ export type RaceTerminalRoleStateLike = Pick<RaceGroup, 'stage' | 'sessions'> &
       | 'preJudgeRecommendation'
       | 'preJudgeSettled'
       | 'eliminated'
+      | 'eliminatedAuditors'
       | 'stats'
       | 'repairHistory'
     >
@@ -274,7 +287,13 @@ export function resolveTerminalRoleState(
   hasSession?: boolean,
 ): RaceTerminalRoleState | undefined {
   if (g.stage !== 'done') return undefined;
+  if (isAuditorRole(role) && g.eliminatedAuditors?.includes(role)) {
+    return 'removed';
+  }
   const sessionPresent = hasSession ?? Boolean(g.sessions[role]);
+  if (!isRoleParticipatingInMode(role, g.mode) && !sessionPresent) {
+    return 'skipped';
+  }
   const outcome = raceOutcome({
     stage: g.stage,
     outcome: g.outcome,
@@ -323,8 +342,16 @@ export function resolveTerminalRoleState(
       break;
     }
     case 'auditor':
-      produced = lastRepair ? Boolean(lastRepair.outcome) : Boolean(g.audit);
+    case 'auditor2':
+    case 'auditor3': {
+      const targetAudit = lastRepair ? lastRepair.outcome : g.audit;
+      if (targetAudit?.subAudits?.length) {
+        produced = targetAudit.subAudits.some((s) => s.role === role);
+      } else {
+        produced = role === 'auditor' ? Boolean(targetAudit) : false;
+      }
       break;
+    }
   }
 
   if (produced) return 'finished';
@@ -344,9 +371,19 @@ export function racePitRolesForStage(g: RacePitRolesLike, stage: RaceStage): Rac
     return [...(preJudgeVisible(g) ? (['preJudge'] as RaceRole[]) : []), 'judge'];
   }
   if (stage === 'building') return ['builder'];
-  if (stage === 'auditing' || stage === 'repairing') return ['builder', 'auditor'];
+  if (stage === 'auditing' || stage === 'repairing') {
+    const auditors = configuredAuditorRoles(g.roles);
+    return ['builder', ...(auditors.length ? auditors : (['auditor'] as AuditorRole[]))];
+  }
   if (stage === 'done') {
-    return [...RACER_ROLES.filter((r) => !!g.roles[r]), 'judge', 'builder', 'auditor'];
+    const auditors = configuredAuditorRoles(g.roles);
+    const all: RaceRole[] = [
+      ...RACER_ROLES.filter((r) => !!g.roles[r]),
+      'judge',
+      'builder',
+      ...(auditors.length ? auditors : (['auditor'] as AuditorRole[])),
+    ];
+    return all.filter((r) => isRoleParticipatingInMode(r, g.mode) || Boolean(g.sessions?.[r]));
   }
   return [];
 }
@@ -388,6 +425,7 @@ export type RaceRoleDisplayStatus =
   | 'reauditing'
   | 'pending_review'
   | 'pending_reaudit'
+  | 'audit_settled'
   | 'waiting'
   | 'stopped'
   | 'finished';
@@ -403,7 +441,8 @@ export interface RaceRoleDisplayStatusInput {
  * 赛马角色展示态派生（方案 B：执行 ⇄ 审计闭环内去「🏁」化，细分回环专属文案）：
  * - running：修复回环中的执行者 → repairing（修复中）；repairRound > 0 重审中的审计员 → reauditing（复审中）；其余 → running（进行中）；
  * - waiting：修复回环中的审计员 → pending_reaudit（待复审）；其余 → waiting（等待中）；
- * - finished：处于 auditing / repairing 闭环未收束期间的执行者 → pending_review（待审阅，不挂 🏁）；其余 → finished（已冲线 🏁）；
+ * - finished：处于 auditing / repairing 闭环未收束期间的执行者 → pending_review（待审阅，不挂 🏁）；
+ *   多路 auditing 期间已出结论等待其余槽位的审计员 → audit_settled（已出结论，不挂 🏁）；其余 → finished（已冲线 🏁）；
  * - stopped：一律保持 stopped（已停止）。
  */
 export function resolveRaceRoleDisplayStatus(input: RaceRoleDisplayStatusInput): RaceRoleDisplayStatus {
@@ -411,18 +450,22 @@ export function resolveRaceRoleDisplayStatus(input: RaceRoleDisplayStatusInput):
   if (status === 'stopped') return 'stopped';
   if (status === 'running') {
     if (role === 'builder' && stage === 'repairing') return 'repairing';
-    if (role === 'auditor' && stage === 'auditing' && repairRound > 0) return 'reauditing';
+    if (isAuditorRole(role) && stage === 'auditing' && repairRound > 0) return 'reauditing';
     return 'running';
   }
   if (status === 'waiting') {
-    if (role === 'auditor' && (stage === 'repairing' || (stage === 'auditing' && repairRound > 0))) {
+    if (isAuditorRole(role) && (stage === 'repairing' || (stage === 'auditing' && repairRound > 0))) {
       return 'pending_reaudit';
     }
     return 'waiting';
   }
-  // status === 'finished'：闭环未收束（auditing / repairing）时，builder 仅是本轮已交卷待审阅，不挂冲线旗
+  // status === 'finished'：闭环未收束（auditing / repairing）时，builder 仅是本轮已交卷待审阅，不挂冲线旗；
+  // 单槽位已出结论但其余审计槽位仍在跑时，标 audit_settled 也不挂整场冲线旗。
   if (role === 'builder' && (stage === 'auditing' || stage === 'repairing')) {
     return 'pending_review';
+  }
+  if (isAuditorRole(role) && stage === 'auditing') {
+    return 'audit_settled';
   }
   return 'finished';
 }

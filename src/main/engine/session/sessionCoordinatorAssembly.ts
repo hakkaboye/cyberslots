@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type {
   AppSettings,
-  ChatSelection,
   EngineEvent,
   EngineEventEnvelope,
   EngineId,
@@ -16,9 +15,9 @@ import type {
   SubagentApplyStatus,
   TowerSnapshot,
   UnifiedMessage,
-  WebDebugCard,
   WorkflowAgentTranscript,
 } from '@shared/types';
+import { IPC } from '@shared/ipc';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { OutboxStore } from '../../outbox';
 import { isPathWithin, pathKeyOf } from '../../util/pathFlavor';
@@ -44,6 +43,8 @@ import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SessionAccountRecovery } from '../engineAccountRecovery';
 import type { CommandCausalityTracker } from './commandCausality';
 import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
+import { hasInFlightSteerCancel } from './hostControlState';
+import { settleRaceHandoffOnTurnEnd } from './sessionRaceHandoffHelper';
 import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { SessionPersistenceCoordinator } from './sessionPersistenceHelpers';
@@ -164,6 +165,7 @@ export interface SessionCoordinatorAssemblyDeps {
   isSessionBusy: (sessionId: string) => boolean;
   hasPendingWork: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
   worktreeOpBlocking: (sessionId: string) => boolean;
+  liveRaceWriteLockKey?: (sessionId: string) => string | undefined;
   turnRetryOf: (sessionId: string) => RetryRecord | undefined;
   prompt: (
     sessionId: string,
@@ -172,16 +174,7 @@ export interface SessionCoordinatorAssemblyDeps {
     effort?: string,
     userMessageId?: string,
     origin?: PromptOrigin,
-    userMsgExtras?: {
-      selections?: ChatSelection[];
-      webDebugCard?: WebDebugCard;
-      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
-      displayText?: string;
-      xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
-      sessionLinks?: import('@shared/sessionLink').SessionLinkDraftItem[];
-      sessionLink?: import('@shared/sessionLink').SessionLinkPromptMeta;
-      dispatchContext?: string;
-    },
+    userMsgExtras?: Parameters<SessionPromptCoordinator['prompt']>[6],
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
     commandId?: string,
@@ -189,7 +182,7 @@ export interface SessionCoordinatorAssemblyDeps {
   ) => Promise<PromptDeliveryResult>;
   steer: QueueCoordinatorHost['steer'];
   cancelSteer: (sessionId: string, messageId: string) => Promise<SteerCancelResult>;
-  setGoal: (sessionId: string, objective: string, attachments?: string[]) => Promise<void>;
+  setGoal: QueueCoordinatorHost['setGoal'];
   forward: (sessionId: string, event: EngineEvent) => EngineEventEnvelope | void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   derivedFamilyTimestamps: (metas: readonly SessionMeta[]) => Map<string, number>;
@@ -261,6 +254,14 @@ export interface SessionCoordinatorAssemblyDeps {
   queueBgNotice: (sessionId: string, name?: string) => void;
   cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
+  flushPendingRaceDoneMsgs?: (sessionId: string) => Promise<void>;
+  patchRaceResultCardHandoff?: (
+    sessionId: string,
+    raceId: string,
+    updater: (
+      prev: import('@shared/types').RaceResultHandoffState | undefined,
+    ) => import('@shared/types').RaceResultHandoffState | undefined,
+  ) => Promise<boolean>;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
   cancelPendingSteerEcho: (sessionId: string, messageId: string, preserveLateConfirmation?: boolean) => void;
   replaySeedBudgetForSync: (sessionId: string) => number;
@@ -399,7 +400,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   const nowMs = deps.nowMs ?? (() => Date.now());
   const nextId = deps.nextId ?? randomUUID;
   const isCancelling = (id: string) =>
-    (state.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || state.userStopPending.has(id);
+    hasInFlightSteerCancel(state.steerCancelInFlight, id) || state.userStopPending.has(id);
 
   const turnClock = new TurnClock({
     isActiveTurn: (sessionId) => {
@@ -433,6 +434,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     isUndoing: deps.isUndoing,
     isCompacting: (sessionId) => state.compactingSessions.has(sessionId),
     isCancelling,
+    liveRaceWriteLockKey: deps.liveRaceWriteLockKey,
+    hostHandoffLease: state.hostHandoffLease,
     isClosing: (sessionId) => state.closingSessions.has(sessionId),
     isAccountHandovering: (sessionId) =>
       deps.agyRecovery.isHandovering(sessionId) ||
@@ -512,7 +515,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     diskMtimeMs: deps.diskMtimeMs,
     domainEvents: {
       emitPlanImplemented: (sessionId, messageId) => eventRouter.domainEvents.emitPlanImplemented(sessionId, messageId),
+      emitRaceResultPatched: (sessionId) => eventRouter.domainEvents.emitRaceResultPatched?.(sessionId),
     },
+    emitNoteAppended: (sessionId, note) => deps.forward(sessionId, { type: 'session.noteAppended', message: note }),
   });
 
   usageLedgerCoordinator = new SessionUsageLedgerCoordinator({
@@ -674,6 +679,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     queueBgNotice: deps.queueBgNotice,
     cancelBgNotice: deps.cancelBgNotice,
     announceGoalDone: deps.announceGoalDone,
+    flushPendingRaceDoneMsgs: deps.flushPendingRaceDoneMsgs,
     flushPendingSteerEcho: deps.flushPendingSteerEcho,
     cancelPendingSteerEcho: deps.cancelPendingSteerEcho,
     replaySeedBudgetForSync: deps.replaySeedBudgetForSync,
@@ -700,6 +706,17 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onEngineEvent: deps.onEngineEvent,
     prompt: deps.prompt,
     cancelSession: deps.cancel,
+    onTurnSettledWithCommand: (sessionId, event, settledCommandId) => {
+      settleRaceHandoffOnTurnEnd(
+        {
+          raceHandoffTurnSettlement: state.raceHandoffTurnSettlement,
+          patchRaceResultCardHandoff: deps.patchRaceResultCardHandoff,
+        },
+        sessionId,
+        event,
+        settledCommandId,
+      );
+    },
   });
 
   const switchCoordinator = new SessionSwitchCoordinator({
@@ -781,6 +798,10 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     closingSessions: state.closingSessions,
     undoingSessions: state.undoingSessions,
     compactingSessions: state.compactingSessions,
+    liveRaceWriteLockKey: deps.liveRaceWriteLockKey,
+    hostHandoffLease: state.hostHandoffLease,
+    flushPendingRaceDoneMsgs: deps.flushPendingRaceDoneMsgs,
+    raceHandoffTurnSettlement: state.raceHandoffTurnSettlement,
     isHandovering: (sessionId) =>
       deps.agyRecovery.isHandovering(sessionId) || runtimeLifecycle.isHandovering(sessionId),
     isProviderHandovering: deps.isProviderHandovering,
@@ -1031,6 +1052,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     undoingSessions: state.undoingSessions,
     compactingSessions: state.compactingSessions,
     isCancelling,
+    liveRaceWriteLockKey: deps.liveRaceWriteLockKey,
+    hostHandoffLease: state.hostHandoffLease,
     rehomeTrimCache: state.rehomeTrimCache,
     require: deps.require,
     policyOf: deps.policyOf,
@@ -1108,6 +1131,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     undoingSessions: state.undoingSessions,
     compactingSessions: state.compactingSessions,
     worktreeOpsBusy: state.worktreeOpsBusy,
+    liveRaceWriteLockKey: deps.liveRaceWriteLockKey,
+    hostHandoffLease: state.hostHandoffLease,
     retiredPromptMarks: state.retiredPromptMarks,
     recoveredChangeSessions: state.recoveredChangeSessions,
     queueCoordinator,
@@ -1154,6 +1179,20 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onUndoBlockerCleared: (sessionId) => {
       const engine = state.sessions.get(sessionId)?.meta.engine;
       if (engine) deps.notifyEngineIdleListeners(engine);
+    },
+    onRaceResultCardsReset: (sessionId, cards) => {
+      if (cards.length === 0) return;
+      const target = deps.getTarget();
+      for (const card of cards) {
+        if (target && !target.isDestroyed()) {
+          try {
+            target.send(IPC.sessionRaceResultPatched, { sessionId, message: card, removedIds: [] });
+          } catch {
+            /* ignore */
+          }
+        }
+        eventRouter.domainEvents.emitRaceResultPatched?.(sessionId);
+      }
     },
     pruneSubagentApplyPending: deps.pruneSubagentApplyPending,
     onSessionDeletedState: deps.onSessionDeletedState,

@@ -770,22 +770,7 @@ export interface ChatState {
     ack?: 'dispatch',
     xagentDispatch?: XAgentDispatchSpec,
     sessionLinks?: SessionLinkDraftItem[],
-  ): Promise<void>;
-  /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
-   *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
-   *  包含赛马产物 —— 用户后续可直接就方案提问。 */
-  sendRaceResult(
-    sessionId: string,
-    result: {
-      raceId: string;
-      prompt: string;
-      finalPlan: string;
-      version: number;
-      delivered: boolean;
-      overridden?: boolean;
-      auditPassed: boolean;
-      repairRound: number;
-    },
+    raceHandoffEligible?: boolean,
   ): Promise<void>;
   addSelection(sessionId: string, sel: ChatSelection): void;
   removeSelection(sessionId: string, id: string): void;

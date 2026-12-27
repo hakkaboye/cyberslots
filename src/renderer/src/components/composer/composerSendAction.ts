@@ -467,6 +467,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
         selections: sels,
         xagentDispatch: ctx.xagentDispatch,
         sessionLinks,
+        raceHandoffEligible: true,
         queuedMessage: false,
       })
       .then(

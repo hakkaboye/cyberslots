@@ -67,6 +67,7 @@ export default function RaceLane({
   stopTitle,
   stopBusy,
   onRetry,
+  retryTitle,
   onEliminate,
   eliminateDesignatedTarget,
   eliminateConfirmMode,
@@ -111,6 +112,8 @@ export default function RaceLane({
   stopBusy?: boolean;
   /** 提供则在「已停止」态显示 ↻ 单选手重试按钮（只重跑本选手）。 */
   onRetry?: () => void;
+  /** 重试按钮的悬浮提示文案（缺省为选手口径 raceLaneRetryTitle）。 */
+  retryTitle?: string;
   /** 提供则显示 ✂ 剔除按钮（二段确认；仅三人以上在场时由父层传入）。 */
   onEliminate?: () => void;
   /** 被剔除者是否为「指定选手」预置目标（二次确认文案提示会切回手动选策略）。 */
@@ -482,7 +485,7 @@ export default function RaceLane({
               />
             )}
             {!done && !showBusy && onRetry && sessionId && (
-              <Tip content={t('raceLaneRetryTitle')}>
+              <Tip content={retryTitle ?? t('raceLaneRetryTitle')}>
                 <button
                   onClick={onRetry}
                   className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"

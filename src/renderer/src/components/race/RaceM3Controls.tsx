@@ -261,6 +261,7 @@ export function MidRacePreJudgeBar({
   designateStrategy,
   designateComment,
   hasRacerC,
+  hasSourcePlan,
   eliminated,
   onModeChange,
   onStrategyChange,
@@ -270,13 +271,14 @@ export function MidRacePreJudgeBar({
   designateStrategy?: RaceAdoptStrategy;
   designateComment: string;
   hasRacerC: boolean;
+  hasSourcePlan?: boolean;
   eliminated?: readonly RaceRole[];
   onModeChange: (mode: RacePreJudgeMode) => void;
   onStrategyChange: (strategy: RaceAdoptStrategy) => void;
   onCommentChange: (comment: string) => void;
 }): JSX.Element {
   const t = useT();
-  const allowedStrategies = availableDesignateStrategies(hasRacerC, eliminated);
+  const allowedStrategies = availableDesignateStrategies(hasRacerC, eliminated, hasSourcePlan);
   return (
     <div
       data-testid="race-mid-prejudge-bar"

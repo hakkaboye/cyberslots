@@ -8,7 +8,8 @@
  */
 
 import type { RaceRole } from './race';
-import type { RaceSeedItem } from './raceSeed';
+import { isRaceSeedSelectableMessage, type RaceSeedItem } from './raceSeed';
+import { isRaceResultOverridden } from './raceResultReport';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { isCompactionNotice } from './compaction';
 import type { UnifiedMessage } from './types';
@@ -102,37 +103,54 @@ export function buildRaceContextRecipe(items: readonly RaceSeedItem[], enabled: 
 }
 
 function raceResultMessage(
-  m: Extract<UnifiedMessage, { kind: 'user' }>,
+  m: Pick<Extract<UnifiedMessage, { kind: 'user' | 'race_result' }>, 'id' | 'turnId' | 'text' | 'createdAt' | 'raceResult'>,
+  snapTurnId: number,
   editedText?: string,
   lang: 'zh' | 'en' = 'zh',
 ): UnifiedMessage[] {
   const race = m.raceResult;
   if (!race) return [];
   const prompt = (editedText ?? race.prompt).trim() || m.text;
-  const status = lang === 'en'
-    ? (!race.delivered
-      ? 'Not delivered, historical reference only'
-      : race.overridden || race.auditPassed === false
-        ? 'Audit failed · manually approved, historical reference only'
-        : 'Delivered')
-    : (!race.delivered
-      ? '未交付，仅作历史见'
-      : race.overridden || race.auditPassed === false
-        ? '审计未通过 · 人工放行，仅作历史见'
-        : '已交付');
+  const planBody = (race.finalPlan ?? '').trim();
+  const body = planBody || (race.auditSummary ?? '').trim() || m.text.trim();
+  const overridden = isRaceResultOverridden(race);
+  let status: string;
+  if (race.deliveryKind === 'plan') {
+    status = lang === 'en'
+      ? (race.delivered ? 'Plan finalized' : 'Not finalized, historical reference only')
+      : (race.delivered ? '方案已定稿' : '未完成，仅作历史见');
+  } else if (!race.delivered) {
+    status = lang === 'en'
+      ? (race.auditStatus === 'not_run' ? 'Not audited · Not delivered, historical reference only' : 'Not delivered, historical reference only')
+      : (race.auditStatus === 'not_run' ? '未审计 · 未交付，仅作历史见' : '未交付，仅作历史见');
+  } else if (overridden) {
+    status = lang === 'en'
+      ? 'Audit failed · manually approved, historical reference only'
+      : '审计未通过 · 人工放行，仅作历史见';
+  } else {
+    status = lang === 'en' ? 'Delivered' : '已交付';
+  }
+  const isAuditSummary = !planBody && race.deliveryKind === 'audit';
+  const heading = isAuditSummary
+    ? (lang === 'en'
+      ? `[Historical Race Audit & Repair Summary · ${status}]`
+      : `【历史赛马审修结果 · ${status}】`)
+    : (lang === 'en'
+      ? `[Historical Race Plan v${race.version} · ${status}]`
+      : `【历史赛马方案 v${race.version} · ${status}】`);
   return [{
     kind: 'text',
     id: `${m.id}:race-context`,
-    turnId: m.turnId,
+    turnId: snapTurnId,
     text: lang === 'en'
-      ? `[Historical Race Plan v${race.version} · ${status}]\nTask: ${prompt}\n\n${race.finalPlan}`
-      : `【历史赛马方案 v${race.version} · ${status}】\n任务：${prompt}\n\n${race.finalPlan}`,
+      ? `${heading}\nTask: ${prompt}\n\n${body}`
+      : `${heading}\n任务：${prompt}\n\n${body}`,
     streaming: false,
     createdAt: m.createdAt + 1,
   }];
 }
 
-/** 主进程权威构建。includedIds 只对应用户轮次，助手内容按该轮开关归并。 */
+/** 主进程权威构建。includedIds 只对应用户轮次（及可选赛马结果卡），助手内容按该轮开关归并。 */
 export function buildRaceContextSnapshot(
   hostMessages: readonly UnifiedMessage[],
   recipe: RaceContextRecipe,
@@ -145,8 +163,30 @@ export function buildRaceContextSnapshot(
   const stripped = new Set(recipe.stripAssistantIds ?? []);
   const messages: UnifiedMessage[] = [];
   const planIndexByRound = new Map<string, number>();
+  // 预扫宿主正 turnId 上界，确保物化后的 `kind: 'race_result'`（原 turnId: -1）恒落正数 >= 1，
+  // 守住 `rebindRaceContextSnapshot`、用量归属、`turnFold` 与 `steerPolicy` 不变式。
+  let nextSynthTurnId = hostMessages.reduce((acc, x) => (x.turnId > acc ? x.turnId : acc), 0);
   let currentId: string | undefined;
   for (const m of hostMessages) {
+    if (m.kind === 'race_result') {
+      // 未通过可选判据或未勾选时直接跳过，绝不修改 currentId（以免切碎紧邻用户轮次）。
+      if (!isRaceSeedSelectableMessage(m) || !included.has(m.id)) continue;
+      const text = (recipe.editedTexts?.[m.id] ?? (m.raceResult?.prompt?.trim() || m.text)).trim();
+      if (!text) continue;
+      const snapTurnId = m.turnId > 0 ? m.turnId : ++nextSynthTurnId;
+      messages.push({
+        kind: 'user',
+        id: m.id,
+        turnId: snapTurnId,
+        text,
+        createdAt: m.createdAt,
+      });
+      if (!stripped.has(m.id)) {
+        messages.push(...raceResultMessage(m, snapTurnId, recipe.editedTexts?.[m.id], lang));
+      }
+      currentId = undefined;
+      continue;
+    }
     if (m.kind === 'user') {
       currentId = included.has(m.id) ? m.id : undefined;
       if (!currentId) continue;
@@ -157,7 +197,7 @@ export function buildRaceContextSnapshot(
         continue;
       }
       messages.push({ ...userMessage, text });
-      if (!stripped.has(m.id)) messages.push(...raceResultMessage(m, recipe.editedTexts?.[m.id], lang));
+      if (!stripped.has(m.id)) messages.push(...raceResultMessage(m, m.turnId, recipe.editedTexts?.[m.id], lang));
       continue;
     }
     if (!currentId || stripped.has(currentId)) continue;

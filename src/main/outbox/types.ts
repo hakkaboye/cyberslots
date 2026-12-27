@@ -19,6 +19,8 @@ export interface OutboxEnqueueInput {
   sessionLinks?: SessionLinkDraftItem[];
   sessionLink?: SessionLinkPromptMeta;
   dispatchContext?: string;
+  bypassRaceHostLockKey?: string;
+  raceHandoffEligible?: boolean;
   source?: QueuedMessage['source'];
   unattendedAuto?: boolean;
   goal?: boolean;

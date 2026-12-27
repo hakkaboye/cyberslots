@@ -43,6 +43,14 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   const sessionLink = sanitizeSessionLinkPromptMeta(m.sessionLink);
   if (sessionLink) copy.sessionLink = sessionLink;
   if (typeof m.dispatchContext === 'string' && m.dispatchContext) copy.dispatchContext = m.dispatchContext;
+  if (m.source === undefined) {
+    if (typeof m.bypassRaceHostLockKey === 'string' && m.bypassRaceHostLockKey) {
+      copy.bypassRaceHostLockKey = m.bypassRaceHostLockKey;
+    }
+    if (m.raceHandoffEligible === true) {
+      copy.raceHandoffEligible = true;
+    }
+  }
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
@@ -113,6 +121,14 @@ export function sanitizeOutboxRecord(
         item.dispatchContext = obj.dispatchContext.slice(0, 42_000);
       }
       if (obj.source === 'cron' || obj.source === 'auto') item.source = obj.source;
+      if (item.source === undefined) {
+        if (typeof obj.bypassRaceHostLockKey === 'string' && obj.bypassRaceHostLockKey.trim()) {
+          item.bypassRaceHostLockKey = obj.bypassRaceHostLockKey.trim().slice(0, 200);
+        }
+        if (obj.raceHandoffEligible === true) {
+          item.raceHandoffEligible = true;
+        }
+      }
       if (typeof obj.unattendedAuto === 'boolean') item.unattendedAuto = obj.unattendedAuto;
       if (obj.goal === true) item.goal = true;
       if (typeof obj.cronTaskName === 'string' && obj.cronTaskName) item.cronTaskName = obj.cronTaskName;
@@ -239,6 +255,11 @@ export class OutboxStore {
       item.dispatchContext = input.dispatchContext.slice(0, 42_000);
     }
     if (input.source) item.source = input.source;
+    if (!item.source) {
+      const bypass = input.bypassRaceHostLockKey?.trim();
+      if (bypass) item.bypassRaceHostLockKey = bypass.slice(0, 200);
+      if (input.raceHandoffEligible === true) item.raceHandoffEligible = true;
+    }
     if (typeof input.unattendedAuto === 'boolean') item.unattendedAuto = input.unattendedAuto;
     if (input.goal) item.goal = true;
     if (input.cronTaskName) item.cronTaskName = input.cronTaskName;

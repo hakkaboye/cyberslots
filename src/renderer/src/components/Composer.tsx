@@ -46,6 +46,7 @@ import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
 import { resolveEffectiveHostRaceLock, partitionHostRaces } from '@shared/raceM3Ui';
 import { ComposerRaceHistoryMenu, HostRaceLockBanner } from './race/RaceM3Controls';
+import { RaceModeHint } from './race/RaceModeHint';
 import { useT, useLang, raceStageKey } from '../i18n';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useDesktopVoiceInput } from '../hooks/useDesktopVoiceInput';
@@ -953,6 +954,7 @@ function Composer({
           {effectiveHostLock?.locked && !archived && (
             <HostRaceLockBanner onUnlockOnce={() => unlockHostLockOnce(effectiveHostLock.lockKey)} />
           )}
+          <RaceModeHint sessionId={sessionId} />
 
           <ChipInput
             ref={chipRef}

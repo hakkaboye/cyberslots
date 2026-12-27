@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto';
 
 import { formatEngineSwitchDetail, fullHandoverBlocked } from '@shared/engineSwitch';
 import { engineSupportsOverflowCompact } from '@shared/engines';
+import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import type { WorktreeMergeFinalizeEntry } from '@shared/ipc';
 import type { AppSettings, EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -46,6 +47,16 @@ export interface RehomeAnchor {
 }
 
 /** 消息列表里是否存在值得跨目录交接/披露的真实对话内容（纯 system/turn_end 除外）。 */
+export function isModelIdHidden(modelId: string | undefined, hiddenSlugs?: ReadonlySet<string>): boolean {
+  if (!modelId || !hiddenSlugs?.size) return false;
+  if (hiddenSlugs.has(modelId)) return true;
+  if (modelId.includes('/') || modelId.includes(':')) return false;
+  for (const h of hiddenSlugs) {
+    if (h.endsWith(`/${modelId}`) || h.endsWith(`:${modelId}`)) return true;
+  }
+  return false;
+}
+
 export function hasConversationalHistory(messages: readonly UnifiedMessage[]): boolean {
   return messages.some(
     (m) =>
@@ -366,7 +377,7 @@ export function runNativeHandover(
   };
   try {
     if (codec.newSessionId) ctx.sessionId = codec.newSessionId(ctx);
-    const { artifact, stats } = codec.encode(history, ctx);
+    const { artifact, stats } = codec.encode(projectHistoryForHandover(history), ctx);
     const path = codec.materialize(artifact, ctx);
     const engineSessionId = codec.resumeTargetFromPath ? path : ctx.sessionId;
     const chars = artifact.length;
@@ -624,9 +635,10 @@ export async function runPendingNativeHandover(host: PendingInjectHost, s: CwdRe
     return;
   }
   try {
+    const projectedHistory = projectHistoryForHandover(history);
     const effective = s.meta.raceHandoverReceipt
-      ? history
-      : (await resolveCompactedHistory(s.meta, history, (sid) => host.lookupSessionMeta(sid))).messages;
+      ? projectedHistory
+      : (await resolveCompactedHistory(s.meta, projectedHistory, (sid) => host.lookupSessionMeta(sid))).messages;
     const docNativeExts = host.documentNativeExtensions(s);
     const modelDocs = host.adapterModelDocumentExtensions();
     const docSettings = host.settings().documentAttachments;

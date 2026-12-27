@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto';
 import type { EngineEventEnvelope, UsageInfo } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceWorkStage } from '@shared/race';
-import { isWorkStage } from '@shared/race';
+import { RACE_RUNTIME_ROLES, isWorkStage } from '@shared/race';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { BG_DRAIN_MAX_WAIT_MS } from '../infra/turnSettle';
@@ -830,7 +830,7 @@ export class RoleTurnRunner {
     for (const k of [...this.completingKeys.keys()]) {
       if (k.startsWith(prefix)) this.completingKeys.delete(k);
     }
-    const allRoles: RaceRole[] = ['racerA', 'racerB', 'racerC', 'preJudge', 'judge', 'builder', 'auditor'];
+    const allRoles: readonly RaceRole[] = RACE_RUNTIME_ROLES;
     for (const role of allRoles) {
       if (seenRoles.has(role)) continue;
       const sid = this.host.resolveSessionId?.(raceId, role);

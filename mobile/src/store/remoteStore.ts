@@ -19,7 +19,18 @@ import type {
   RaceFinalizeOptions,
   RaceUpdateRoleOptions,
 } from '@shared/race';
+import type { AuditorRole } from '@shared/raceAuditRoles';
 import type { RaceCloneSource } from '@shared/raceM3Ui';
+import {
+  eliminateRaceAuditorAction,
+  loadRaceArtifactAction,
+  retryRaceAuditorAction,
+  setRaceAuditorRosterAction,
+  type LoadRaceArtifactOptions,
+  type RaceAuditorRosterEntry,
+  type RaceFireInput,
+} from './raceArtifactActions';
+export type { RaceFireInput };
 import {
   callRaceFinalizeAction,
   callRaceOverrideAuditAction,
@@ -56,12 +67,10 @@ import {
   RemoteQueueConsumedItem,
   RemoteWorkspaceEntry,
   RemoteRaceAdoptStrategy,
-  RemoteRaceArtifact,
   RemoteRaceArtifactKind,
   RemoteRaceCreateResult,
   RemoteRaceDefaults,
   RemoteRaceGroup,
-  RemoteRacePreJudgeMode,
   RemoteRaceRole,
   RemoteRaceRoleConfig,
   RaceViewModel,
@@ -118,6 +127,17 @@ import {
   applyRacePullList,
   applyRacePullSingle,
 } from './raceSnapshotReducer';
+import type { RaceHandoffToHostRequest, RaceHandoffToHostResult, RaceResumeOptions } from '@shared/ipc';
+import type { RaceLaunchPrefill } from '@shared-ui/hooks/useRaceLaunchController';
+import {
+  adoptRaceAction,
+  fireRaceAction,
+  handoffRaceToHostAction,
+  loadRaceAction,
+  resumeRaceAction,
+  reviseRaceAction,
+  stopRaceRoleAction,
+} from './raceFireActions';
 import type { RaceSnapshotCursor } from '@shared/raceSnapshotSync';
 import { bindMobileSessionLinkRpc } from './sessionLinkStore';
 import { bindMobilePromptsRpc, useMobilePromptsStore } from './promptsStore';
@@ -160,7 +180,6 @@ import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } 
 import { mlog, normalizeMobileLogWireAck, setSink } from '../log/logger';
 import { translate } from '../i18n';
 import { reconcileActivePushNotifications } from '../pushDismiss';
-import { sendTimeoutMs } from '../services/images';
 import { clearMobileProviderCatalogCache } from '../services/mobileProviderCatalogCache';
 import {
   COLD_START_PAGE_LIMIT,
@@ -239,25 +258,6 @@ export interface ToastItem {
 export type ToastInput = string | ToastItem;
 
 // RelayFailover 类型与状态机已抽至 ./relayFailover（上文 re-export 维持公开面）。
-
-/** 手机端发起赛马的请求载荷（roles 缺省时服务端回退桌面默认）。 */
-export interface RaceFireInput {
-  parentSessionId: string;
-  prompt: string;
-  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
-  racerC?: boolean;
-  maxRepairRounds?: number;
-  preJudgeMode?: RemoteRacePreJudgeMode;
-  designateStrategy?: string;
-  designateComment?: string;
-  images?: { mime: string; dataBase64: string; name?: string }[];
-  /** 非图片附件（PDF / Office / 文本 / 代码）：服务端与 images 合并后统一校验落盘。 */
-  documents?: { mime: string; dataBase64: string; name?: string }[];
-  /** 用户摘录（在发令面板逐条勾选/编辑后序列化）。**存在即为权威**：传空串
-   *  表示用户关掉了携带，服务端不回落自动生成；缺席（老客户端）才兜底生成。 */
-  contextSeed?: string;
-  contextRecipe?: import('@shared/raceContext').RaceContextRecipe;
-}
 // QueuedMessage 已抽至 ./remoteStoreEvents（上文 export type 维持导入面）。
 
 /** 本地待发图片附件（按会话内存草稿，切会话不丢；base64 不持久化到 localStorage）。 */
@@ -350,6 +350,8 @@ export interface RemoteStore extends PersistedState {
   raceHostUnlockedKeys: Record<string, true>;
   /** §4.4 克隆复用配置的源草稿（由 RacePage / + 菜单写入，RaceFireSheet 关闭清零）。 */
   raceFireClone: RaceCloneSource | null;
+  /** 4 模式发令预填（PlanDoc「多模型审辩」/ Exit ③「转执行并审修」等）。 */
+  raceFirePrefill: (RaceLaunchPrefill & { parentSessionId?: string }) | null;
   /** §4.3B 最近一次同工作区并发写盘拒绝（finalize/reopen 返回 false 后由调用方弹出轻量确认）。 */
   raceLastCwdConflict: RaceCwdConflictState | null;
   /** 最近一次人工放行失败原因（含 workspace busy / 常规失败，供 AuditCard 区分提示文案）。 */
@@ -440,7 +442,8 @@ export interface RemoteStore extends PersistedState {
   stopRace: (raceId: string) => Promise<void>;
   /** 单角色停止：只中止该角色当前回合（race.stopRole；不终止整场赛马）。 */
   stopRaceRole: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
-  resumeRace: (raceId: string) => Promise<void>;
+  resumeRace: (raceId: string, opts?: RaceResumeOptions) => Promise<void>;
+  handoffRaceToHost: (req: RaceHandoffToHostRequest) => Promise<RaceHandoffToHostResult>;
   /** 裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。失败返回 false（状态门槛不满足/网络错误）。 */
   adoptRace: (raceId: string, strategy: RemoteRaceAdoptStrategy, comment?: string) => Promise<boolean>;
   /** 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
@@ -455,9 +458,16 @@ export interface RemoteStore extends PersistedState {
   unlockRaceHostOnce: (lockKey: string) => void;
   /** §4.4 设置或清空克隆配置源。 */
   setRaceFireClone: (clone: RaceCloneSource | null) => void;
+  setRaceFirePrefill: (prefill: (RaceLaunchPrefill & { parentSessionId?: string }) | null) => void;
   clearRaceCwdConflict: () => void;
   /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
-  loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind) => Promise<boolean>;
+  loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind, opts?: LoadRaceArtifactOptions) => Promise<boolean>;
+  /** 审计前调整审计槽位人数与预设（race.setAuditorRoster）。 */
+  setRaceAuditorRoster: (raceId: string, roster: readonly RaceAuditorRosterEntry[]) => Promise<boolean>;
+  /** 单审计槽位重试（race.retryAuditor）。 */
+  retryRaceAuditor: (raceId: string, role: AuditorRole) => Promise<boolean>;
+  /** 移除无有效裁决的故障审计槽位（race.eliminateAuditor）。 */
+  eliminateRaceAuditor: (raceId: string, role: AuditorRole) => Promise<boolean>;
   /** 按需拉取工具卡大正文（session.messageBody），结果缓存进 messageBodies；失败返回 false
    *  （旧桌面无此方法时容忍，卡保持折叠可重试）。同一 messageId 的在途请求复用，不重复发。 */
   loadMessageBody: (sessionId: string, messageId: string) => Promise<boolean>;
@@ -870,6 +880,7 @@ export const useRemoteStore = create<RemoteStore>()(
       raceArtifacts: {},
       raceHostUnlockedKeys: {},
       raceFireClone: null,
+      raceFirePrefill: null,
       raceLastCwdConflict: null,
       raceOverrideLastReject: null,
       messageBodies: {},
@@ -1304,57 +1315,9 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      fireRace: async (input) => {
-        const docs = input.documents ?? [];
-        const timeout = sendTimeoutMs(
-          [...(input.images ?? []), ...docs].map((im) => ({ dataBase64: im.dataBase64 })),
-          30_000,
-          input.prompt,
-        );
-        const result = await client.call<RemoteRaceCreateResult>(
-          'race.create',
-          {
-            parentSessionId: input.parentSessionId,
-            prompt: input.prompt,
-            roles: input.roles,
-            racerC: input.racerC,
-            ...(input.maxRepairRounds !== undefined ? { maxRepairRounds: input.maxRepairRounds } : {}),
-            preJudgeMode: input.preJudgeMode,
-            designateStrategy: input.designateStrategy,
-            designateComment: input.designateComment,
-            images: input.images,
-            // 文档走独立字段：服务端与旧 images 合并后统一校验（race.create 兼容两代客户端）。
-            ...(docs.length > 0 ? { attachments: docs } : {}),
-            contextSeed: input.contextSeed,
-            contextRecipe: input.contextRecipe,
-          },
-          timeout,
-        );
-        // 就地插入返回投影，RaceStatusPill 立即出现，无需等下一轮 5s 轮询。
-        set((s) => ({
-          ...applyRacePullSingle(
-            { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
-            result.race,
-          ),
-          racesLoaded: true,
-        }));
-        return result;
-      },
+      fireRace: (input) => fireRaceAction(client, set, applyRacePullSingle, input),
 
-      loadRace: async (raceId) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.get', { raceId }, 15_000);
-          set((s) => ({
-            ...applyRacePullSingle(
-              { races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} },
-              race,
-            ),
-            racesLoaded: true,
-          }));
-        } catch {
-          // 页面仍可用本地 races 缓存；无缓存时页面自行展示空态。
-        }
-      },
+      loadRace: (raceId) => loadRaceAction(client, set, applyRacePullSingle, raceId),
 
       loadRaceMessages: (raceId, role, opts) => loadRaceMessagesAction(client, set, get, raceId, role, opts),
       loadOlderRaceMessages: (raceId, role, opts) => loadOlderRaceMessagesAction(client, set, get, raceId, role, opts),
@@ -1364,42 +1327,19 @@ export const useRemoteStore = create<RemoteStore>()(
         await get().loadRace(raceId);
       },
 
-      stopRaceRole: async (raceId, role) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.stopRole', { raceId, role }, 15_000);
-          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
-          return true;
-        } catch {
-          // 无在飞回合 / 旧桌面无此方法：如实返回失败，卡片据此报错而不是装成功。
-          return false;
-        }
-      },
+      stopRaceRole: (raceId, role) => stopRaceRoleAction(client, set, applyRacePullSingle, raceId, role),
 
-      resumeRace: async (raceId) => {
-        await client.call('race.resume', { raceId }, 15_000);
+      resumeRace: async (raceId, opts) => {
+        await resumeRaceAction(client, raceId, opts);
         await get().loadRace(raceId);
       },
 
-      /** 决策类操作共用：响应即最新投影（编排器同步落状态），就地覆盖无需等轮询。 */
-      adoptRace: async (raceId, strategy, comment) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.adopt', { raceId, strategy, comment }, 15_000);
-          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      handoffRaceToHost: (req) => handoffRaceToHostAction(client, req),
 
-      reviseRace: async (raceId, annotation) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.revise', { raceId, annotation }, 15_000);
-          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      /** 决策类操作共用：响应即最新投影（编排器同步落状态），就地覆盖无需等轮询。 */
+      adoptRace: (raceId, strategy, comment) => adoptRaceAction(client, set, applyRacePullSingle, raceId, strategy, comment),
+
+      reviseRace: (raceId, annotation) => reviseRaceAction(client, set, applyRacePullSingle, raceId, annotation),
 
       unlockRaceHostOnce: (lockKey) => {
         set((s) => ({ raceHostUnlockedKeys: { ...s.raceHostUnlockedKeys, [lockKey]: true } }));
@@ -1407,6 +1347,10 @@ export const useRemoteStore = create<RemoteStore>()(
 
       setRaceFireClone: (clone) => {
         set({ raceFireClone: clone });
+      },
+
+      setRaceFirePrefill: (prefill) => {
+        set({ raceFirePrefill: prefill });
       },
 
       clearRaceCwdConflict: () => {
@@ -1446,16 +1390,10 @@ export const useRemoteStore = create<RemoteStore>()(
         return true;
       },
 
-      loadRaceArtifact: async (raceId, kind) => {
-        try {
-          const result = await client.call<RemoteRaceArtifact>('race.artifact', { raceId, kind }, 30_000);
-          set({ raceArtifacts: { ...get().raceArtifacts, [`${raceId}:${kind}`]: result.text } });
-          return true;
-        } catch {
-          // 旧桌面无此方法（method_not_found）时保持缓存缺省：查看器转重试态，有本地摘要则先展示摘要。
-          return false;
-        }
-      },
+      loadRaceArtifact: (raceId, kind, opts) => loadRaceArtifactAction(client, set, get, raceId, kind, opts),
+      setRaceAuditorRoster: (raceId, roster) => setRaceAuditorRosterAction(client, set, applyRacePullSingle, raceId, roster),
+      retryRaceAuditor: (raceId, role) => retryRaceAuditorAction(client, set, applyRacePullSingle, raceId, role),
+      eliminateRaceAuditor: (raceId, role) => eliminateRaceAuditorAction(client, set, applyRacePullSingle, raceId, role),
 
       loadMessageBody: async (sessionId, messageId) => {
         const key = `${sessionId}:${messageId}`;

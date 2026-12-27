@@ -13,7 +13,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
-import { useT } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 import {
   DEFAULT_REOPEN_ADD_ROUNDS,
   clampReopenRounds,
@@ -21,6 +21,20 @@ import {
   type RacePreJudgeMode,
   type RaceRole,
 } from '@shared/race';
+import {
+  AUDITOR_ROLES,
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  assignAuditPresetOrdinals,
+  buildAuditRoleBinding,
+  isAuditorRole,
+  resolveEffectiveAuditRolePresets,
+  sanitizeAuditorPresetIds,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
+import {
+  buildAuditorRosterPayload,
+  useRaceAuditorSelectionController,
+} from '@shared-ui/hooks/useRaceAuditorSelectionController';
 import { preJudgeModeHasRole } from '@shared/raceSpec';
 import {
   resolveRaceSurfaceActions,
@@ -48,9 +62,11 @@ import {
 import {
   RACE_ROLE_LABEL_KEYS,
   RaceRoleConfigList,
+  type RaceAuditRolePickerConfig,
   type RaceRoleItemMeta,
 } from './race/RaceRoleConfigList';
-import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
+import { materializeRoleCatalogDefaults, type RaceRoleValue } from './race/raceRoleModel';
+import { Segmented } from './Segmented';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
@@ -59,6 +75,7 @@ import type {
   EngineId,
   EngineInfo,
 } from '../rpc/protocol';
+import type { EngineId as SharedEngineId } from '@shared/types';
 
 type TuneRole = RaceRole;
 
@@ -96,7 +113,9 @@ export default function RaceTuneSheet({
   reopenRounds?: number | null;
 }): JSX.Element | null {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
+  const setRaceAuditorRoster = useRemoteStore((s) => s.setRaceAuditorRoster);
   const reopenRace = useRemoteStore((s) => s.reopenRace);
   const setRacePreJudgeMode = useRemoteStore((s) => s.setRacePreJudgeMode);
   const showToast = useRemoteStore((s) => s.showToast);
@@ -118,9 +137,40 @@ export default function RaceTuneSheet({
 
   const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
   const canEditPreJudge = Boolean(overall && surface.stageBody.canSetPreJudgeMode);
+  const canEditAuditorRoster = Boolean(overall && surface.stageBody.canSetAuditorRoster);
+  const rawAuditPresets = settings?.race?.auditRolePresets;
+  const resolvedAuditPresets = useMemo(
+    () => resolveEffectiveAuditRolePresets(rawAuditPresets, locale),
+    [rawAuditPresets, locale],
+  );
+  const engineOrder = useMemo(
+    () => (engines.length > 0 ? engines.map((e) => e.id) : (['codex', 'kimi', 'opencode', 'claude'] as const)),
+    [engines],
+  );
+  const auditorAvailability = useMemo(
+    () => (engines.length > 0 ? Object.fromEntries(engines.map((e) => [e.id, true])) : null),
+    [engines],
+  );
+  const auditorFallback = useMemo(
+    () => ({
+      engine: (race.roles.auditor?.engine ?? 'codex') as SharedEngineId,
+      modelId: race.roles.auditor?.modelId ?? '',
+      effort: race.roles.auditor?.effort ?? '',
+    }),
+    [race.roles.auditor],
+  );
+  const auditorCtrl = useRaceAuditorSelectionController({
+    presets: resolvedAuditPresets,
+    fallback: auditorFallback,
+    engineOrder: engineOrder as unknown as readonly SharedEngineId[],
+    availability: auditorAvailability,
+    allowDuplicates: true,
+    initialPresetIds: [DEFAULT_BUILTIN_AUDIT_PRESET_ID],
+  });
+  const [rosterInitialSignature, setRosterInitialSignature] = useState('');
   const validStrategies = useMemo(
-    () => availableDesignateStrategies(Boolean(race.roles.racerC), race.eliminated),
-    [race.roles.racerC, race.eliminated],
+    () => availableDesignateStrategies(Boolean(race.roles.racerC), race.eliminated, race.hasSourcePlan),
+    [race.roles.racerC, race.eliminated, race.hasSourcePlan],
   );
   // 可调角色：走 @shared/raceViewModel#resolveTuneDialogRoles 单一真源（overall 档随草稿 preJudgeMode 动态显隐 preJudge 行）。
   const tuneRoles = useMemo<TuneRole[]>(
@@ -135,6 +185,10 @@ export default function RaceTuneSheet({
         focusRole,
       ),
     [race, overall, focusRole, canEditPreJudge, preJudgeMode, surface.stageBody.canReopen],
+  );
+  const canEditAuditorPersona = useMemo(
+    () => canEditAuditorRoster || tuneRoles.some(isAuditorRole),
+    [canEditAuditorRoster, tuneRoles],
   );
 
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
@@ -179,6 +233,36 @@ export default function RaceTuneSheet({
         : (validStrategies[0] ?? 'adoptA'),
     );
     setDesignateComment('');
+    if (canEditAuditorPersona) {
+      const existingAuditors = AUDITOR_ROLES.filter((r) => Boolean(race.roles[r]));
+      const initSlots = existingAuditors.length > 0 ? existingAuditors : (['auditor'] as const);
+      const presetIds = sanitizeAuditorPresetIds(
+        initSlots.map((r) => race.auditRoleBindings?.[r]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID),
+        rawAuditPresets,
+        { allowDuplicates: true },
+      );
+      const overrides: Partial<Record<AuditorRole, { engine: SharedEngineId; modelId?: string; effort?: string; presetId?: string }>> = {};
+      initSlots.forEach((r, idx) => {
+        const cfg = race.roles[r];
+        if (cfg) {
+          overrides[AUDITOR_ROLES[idx]!] = {
+            engine: cfg.engine as SharedEngineId,
+            modelId: cfg.modelId,
+            effort: cfg.effort,
+            presetId: race.auditRoleBindings?.[r]?.presetId,
+          };
+        }
+      });
+      auditorCtrl.reset(presetIds, overrides);
+      setRosterInitialSignature(
+        initSlots
+          .map((r, idx) => {
+            const cfg = race.roles[r];
+            return `${AUDITOR_ROLES[idx]}:${presetIds[idx]}:${cfg?.engine ?? ''}:${cfg?.modelId ?? ''}:${cfg?.effort ?? ''}`;
+          })
+          .join('|'),
+      );
+    }
     setSaving(false);
     setLoading(true);
     let cancelled = false;
@@ -213,14 +297,20 @@ export default function RaceTuneSheet({
   const changedRoles = tuneRoles.filter((r) => {
     const d = drafts[r];
     const o = orig[r];
-    return (
+    const cfgChanged =
       !!d &&
       !!o &&
       (d.engine !== o.engine ||
         d.modelId !== o.modelId ||
         d.effort !== o.effort ||
-        (d.agentPreset || undefined) !== (o.agentPreset || undefined))
-    );
+        (d.agentPreset || undefined) !== (o.agentPreset || undefined));
+    if (cfgChanged) return true;
+    if (isAuditorRole(r) && !canEditAuditorRoster) {
+      const slot = auditorCtrl.slots.find((s) => s.role === r);
+      const origPresetId = race.auditRoleBindings?.[r]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+      return Boolean(slot && slot.presetId !== origPresetId);
+    }
+    return false;
   });
   const dirty = changedRoles.length > 0;
   const isReopenMode = Boolean(
@@ -244,7 +334,11 @@ export default function RaceTuneSheet({
     (preJudgeMode !== (race.preJudgeMode ?? 'off') ||
       (preJudgeMode === 'designate' &&
         (designateStrategy !== race.designateStrategy || designateComment.trim().length > 0)));
-  const canSave = dirty || isReopenMode || preJudgeDirty || revertBuilderChanges;
+  const rosterSignature = auditorCtrl.slots
+    .map((s) => `${s.role}:${s.presetId}:${s.engine}:${s.modelId}:${s.effort}`)
+    .join('|');
+  const rosterDirty = canEditAuditorRoster && rosterSignature !== rosterInitialSignature;
+  const canSave = dirty || isReopenMode || preJudgeDirty || revertBuilderChanges || rosterDirty;
 
   const save = async (forceConcurrentWrite = false): Promise<void> => {
     if (saving || loading || catalogLoading) return;
@@ -289,16 +383,29 @@ export default function RaceTuneSheet({
     }
     const atomicPreJudge = preJudgeDirty && preJudgeModeHasRole(preJudgeMode);
     const rolesWithoutPreJudge = preJudgeDirty ? changedRoles.filter((r) => r !== 'preJudge') : changedRoles;
+    const rolesWithoutRoster = rosterDirty
+      ? rolesWithoutPreJudge.filter((r) => !isAuditorRole(r))
+      : rolesWithoutPreJudge;
     // P1-6：前次换执行者回退失败（sessions.builder 已清但仍有未回滚改动）时，同配置选择回退也必须外发 updateRaceRole('builder', ..., { revertBuilderChanges: true })。
     const rolesToSave =
-      revertBuilderChanges && drafts.builder && !rolesWithoutPreJudge.includes('builder')
-        ? [...rolesWithoutPreJudge, 'builder' as TuneRole]
-        : rolesWithoutPreJudge;
+      revertBuilderChanges && drafts.builder && !rolesWithoutRoster.includes('builder')
+        ? [...rolesWithoutRoster, 'builder' as TuneRole]
+        : rolesWithoutRoster;
 
     const saveChangedRoles = async (): Promise<boolean> => {
       const plan = orderRolesForBatchSave(rolesToSave, { stage: race.stage, revertBuilderChanges });
+      const ordinals = assignAuditPresetOrdinals(auditorCtrl.slots.map((s) => s.presetId));
       for (const step of plan) {
         const d = drafts[step.role]!;
+        let auditRoleBinding: import('@shared/raceAuditRoles').RaceAuditRoleBinding | undefined;
+        if (isAuditorRole(step.role) && !canEditAuditorRoster) {
+          const slotIdx = auditorCtrl.slots.findIndex((s) => s.role === step.role);
+          const slot = slotIdx >= 0 ? auditorCtrl.slots[slotIdx] : undefined;
+          const origPresetId = race.auditRoleBindings?.[step.role]?.presetId ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
+          if (slot && slot.presetId !== origPresetId) {
+            auditRoleBinding = buildAuditRoleBinding(slot.presetId, rawAuditPresets, locale, ordinals[slotIdx]);
+          }
+        }
         const res = await updateRaceRole(
           race.id,
           step.role,
@@ -311,7 +418,10 @@ export default function RaceTuneSheet({
               ? { agentPreset: d.agentPreset }
               : {}),
           },
-          step.opts,
+          {
+            ...(step.opts ?? {}),
+            ...(auditRoleBinding ? { auditRoleBinding } : {}),
+          },
         );
         if (!res) return false;
       }
@@ -346,6 +456,10 @@ export default function RaceTuneSheet({
           : {}),
       });
     }
+    if (ok && rosterDirty) {
+      const rosterPayload = buildAuditorRosterPayload(auditorCtrl.slots, rawAuditPresets, locale);
+      ok = await setRaceAuditorRoster(race.id, rosterPayload);
+    }
     if (ok) {
       ok = await saveChangedRoles();
     }
@@ -360,7 +474,76 @@ export default function RaceTuneSheet({
     }
   };
 
-  const singleRole = tuneRoles.length === 1 ? tuneRoles[0] : undefined;
+  const singleRole = !canEditAuditorRoster && tuneRoles.length === 1 ? tuneRoles[0] : undefined;
+  const nonAuditorTuneRoles = useMemo(
+    () => (canEditAuditorPersona ? tuneRoles.filter((r) => !isAuditorRole(r)) : tuneRoles),
+    [canEditAuditorPersona, tuneRoles],
+  );
+  const visibleRolesForList = useMemo(
+    () =>
+      canEditAuditorRoster
+        ? [...nonAuditorTuneRoles, ...auditorCtrl.slots.map((s) => s.role)]
+        : tuneRoles,
+    [auditorCtrl.slots, canEditAuditorRoster, nonAuditorTuneRoles, tuneRoles],
+  );
+  const auditorSlotValues = useMemo<Partial<Record<RaceRole, RaceRoleValue>>>(() => {
+    const out: Partial<Record<RaceRole, RaceRoleValue>> = {};
+    for (const s of auditorCtrl.slots) {
+      out[s.role] = { engine: s.engine, modelId: s.modelId, effort: s.effort };
+    }
+    return out;
+  }, [auditorCtrl.slots]);
+  const mergedListValues = useMemo(
+    () => (canEditAuditorRoster ? { ...drafts, ...auditorSlotValues } : drafts),
+    [auditorSlotValues, canEditAuditorRoster, drafts],
+  );
+  const auditorLabelOverrides = useMemo<Partial<Record<RaceRole, string>>>(() => {
+    const out: Partial<Record<RaceRole, string>> = {};
+    auditorCtrl.slots.forEach((s, idx) => {
+      out[s.role] =
+        auditorCtrl.slots.length === 1
+          ? t('raceRoleAuditor')
+          : t('raceAuditorSlotTitle', { n: idx + 1 });
+    });
+    return out;
+  }, [auditorCtrl.slots, t]);
+  const auditRolePickers = useMemo<Partial<Record<RaceRole, RaceAuditRolePickerConfig>>>(() => {
+    const out: Partial<Record<RaceRole, RaceAuditRolePickerConfig>> = {};
+    for (const slot of auditorCtrl.slots) {
+      const preset = resolvedAuditPresets.find((p) => p.id === slot.presetId) ?? resolvedAuditPresets[0];
+      out[slot.role] = {
+        value: slot.presetId,
+        label: preset?.name ?? slot.presetId,
+        options: resolvedAuditPresets.map((p) => ({
+          value: p.id,
+          label: p.name,
+          description: p.description,
+        })),
+        onChange: (nextPresetId) => {
+          auditorCtrl.setPreset(slot.role, nextPresetId);
+          if (!canEditAuditorRoster && !slot.configDirty) {
+            const nextPreset = resolvedAuditPresets.find((p) => p.id === nextPresetId);
+            if (nextPreset?.defaultEngine) {
+              setDrafts((prev) =>
+                prev[slot.role]
+                  ? {
+                      ...prev,
+                      [slot.role]: {
+                        ...prev[slot.role]!,
+                        engine: nextPreset.defaultEngine as EngineId,
+                        modelId: nextPreset.defaultModelId ?? '',
+                        effort: nextPreset.defaultEffort ?? '',
+                      },
+                    }
+                  : prev,
+              );
+            }
+          }
+        },
+      };
+    }
+    return out;
+  }, [auditorCtrl, canEditAuditorRoster, resolvedAuditPresets]);
   const roleMeta = useMemo<Partial<Record<RaceRole, RaceRoleItemMeta>>>(() => {
     const out: Partial<Record<RaceRole, RaceRoleItemMeta>> = {};
     for (const role of tuneRoles) {
@@ -447,6 +630,7 @@ export default function RaceTuneSheet({
                   designateStrategy={designateStrategy}
                   designateComment={designateComment}
                   hasRacerC={Boolean(race.roles.racerC)}
+                  hasSourcePlan={race.hasSourcePlan}
                   eliminated={race.eliminated}
                   onModeChange={(nextMode) => {
                     setPreJudgeMode(nextMode);
@@ -459,25 +643,68 @@ export default function RaceTuneSheet({
                 />
               )}
 
-              <RaceRoleConfigList
-                roles={tuneRoles}
-                values={drafts}
-                engines={engines}
-                catalog={catalog}
-                engineDefaults={engineDefaults}
-                allowEmptyDefault={false}
-                showAgentPreset
-                builderPresetEditable={!(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder))}
+              {canEditAuditorRoster && (
+                <div className="mb-2.5">
+                  <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+                    <span className="text-[11.5px] font-medium text-ink-soft">
+                      {t('raceAuditorCountLabel')}
+                    </span>
+                    <span className="text-[10.5px] text-ink-faint">
+                      {t('raceAuditRoleRosterPreAuditOnly')}
+                    </span>
+                  </div>
+                  <Segmented
+                    fullWidth
+                    className="w-full"
+                    value={String(auditorCtrl.count)}
+                    options={[1, 2, 3].map((n) => ({
+                      id: String(n),
+                      label: t('raceAuditorCountOption', { n }),
+                    }))}
+                    onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
+                  />
+                </div>
+              )}
+
+              {visibleRolesForList.length > 0 && (
+                <RaceRoleConfigList
+                  roles={visibleRolesForList}
+                  values={mergedListValues}
+                  engines={engines}
+                  catalog={catalog}
+                  engineDefaults={engineDefaults}
+                  allowEmptyDefault={false}
+                  showAgentPreset
+                  builderPresetEditable={!(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder))}
                   hideRoleName={!!singleRole}
-                roleMeta={roleMeta}
-                rowDataAttr="data-tune-role"
-                active={open}
-                onChangeRole={(role, p) =>
-                  setDrafts((prev) =>
-                    prev[role] ? { ...prev, [role]: { ...prev[role]!, ...(p as Partial<RoleDraft>) } } : prev,
-                  )
-                }
-              />
+                  roleMeta={roleMeta}
+                  roleLabelOverrides={canEditAuditorPersona ? auditorLabelOverrides : undefined}
+                  auditRolePicker={canEditAuditorPersona ? auditRolePickers : undefined}
+                  rowDataAttr="data-tune-role"
+                  active={open}
+                  onChangeRole={(role, patch) => {
+                    if (isAuditorRole(role) && canEditAuditorPersona) {
+                      const slot = auditorCtrl.slots.find((s) => s.role === role);
+                      if (slot) {
+                        const nextEngine = (patch.engine ?? slot.engine) as SharedEngineId;
+                        const nextModelId =
+                          patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
+                        const nextEffort =
+                          patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
+                        auditorCtrl.patchConfig(role, {
+                          engine: nextEngine,
+                          modelId: nextModelId,
+                          effort: nextEffort,
+                        });
+                      }
+                      if (canEditAuditorRoster) return;
+                    }
+                    setDrafts((prev) =>
+                      prev[role] ? { ...prev, [role]: { ...prev[role]!, ...(patch as Partial<RoleDraft>) } } : prev,
+                    );
+                  }}
+                />
+              )}
 
               <MobileBuilderHandoverBar state={swapRollback} mode={handoverMode} onModeChange={setHandoverMode} />
 

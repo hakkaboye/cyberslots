@@ -235,7 +235,9 @@ describe('raceReducer 并发与乱序属性不变量', () => {
             expect(raceAvailableCommands(record).length).toBeGreaterThanOrEqual(1);
             if (record.eliminated?.length && record.designateStrategy) {
               const target = strategyTargetRacer(record.designateStrategy);
-              expect(record.eliminated.includes(target!)).toBe(false);
+              if (target && target !== 'source') {
+                expect(record.eliminated.includes(target)).toBe(false);
+              }
             }
             if (step.transition.type === 'halt.markInterrupted' && res.changed) {
               expect(record.interrupted).toBe(true);

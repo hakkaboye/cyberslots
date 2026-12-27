@@ -43,7 +43,8 @@ import { asContextWindowAware, type FacetedEngineAdapter } from '../EngineAdapte
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
-import { evaluateHostControlCommand, type HostControlState } from '../ir';
+import { evaluateHostControlCommand } from '../ir';
+import { buildHostControlState, formatHostControlStartRejection } from './hostControlState';
 import type { RetryChain } from '../lifecycle/retryChain';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
 import { isModelNotFoundError, isStartupModelUnavailableError, pickReplacementModel } from '../modelHeal';
@@ -326,24 +327,22 @@ export class SessionRuntimeLifecycle {
     if (this.host.isShuttingDown()) {
       throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
     }
-    const state: HostControlState = {
+    const state = buildHostControlState({
       status: s.meta.status,
       closing: this.host.closingSessions.has(s.meta.id),
       undoing: this.host.undoingSessions.has(s.meta.id),
-      compacting: this.host.compactingSessions?.has(s.meta.id) === true,
+      compacting: this.host.compactingSessions?.has(s.meta.id),
       dispatching: this.host.isDispatching(s.meta.id),
       worktreeBusy: false,
-      archived: Boolean(s.meta.archived),
-      locked: Boolean(s.meta.locked),
+      archived: s.meta.archived,
+      locked: s.meta.locked,
       cancelling: false,
-    };
+      raceWriteLocked: false,
+      handoffTakingOver: false,
+    });
     const decision = evaluateHostControlCommand(state, 'startRuntime');
     if (!decision.allowed) {
-      throw new Error(
-        decision.reason === 'closing'
-          ? L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly')
-          : L('会话正在回退，请稍后重试', 'Session is rolling back — try again shortly'),
-      );
+      throw new Error(formatHostControlStartRejection(decision.reason));
     }
   }
 

@@ -59,7 +59,21 @@ import {
 } from '../EngineAdapter';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { estimateSeedTokens } from '../historySeed';
-import { evaluateHostControlCommand, type HostControlState } from '../ir';
+import { evaluateHostControlCommand } from '../ir';
+import {
+  assertHostControlPromptAllowed,
+  buildHostControlState,
+  resolveHandoffTakingOverForCall,
+  resolveRaceWriteLockedForCall,
+  type HostControlStateInput,
+} from './hostControlState';
+import {
+  applyTier2RaceHandoffToPromptExtras,
+  buildRecoveryReplayExtras,
+  clearRaceHandoffSettlement,
+  type PromptUserMsgExtrasLike,
+} from './sessionRaceHandoffHelper';
+import type { RaceHandoffTurnSettlementEntry } from './sessionManagerState';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
@@ -131,6 +145,10 @@ export interface PromptHost {
   readonly closingSessions?: ReadonlySet<string>;
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: ReadonlySet<string>;
+  readonly liveRaceWriteLockKey?: (sessionId: string) => string | undefined;
+  readonly hostHandoffLease?: ReadonlyMap<string, string>;
+  readonly flushPendingRaceDoneMsgs?: (sessionId: string) => Promise<void>;
+  readonly raceHandoffTurnSettlement?: Map<string, RaceHandoffTurnSettlementEntry>;
   readonly userStopPending: Set<string>;
   readonly userStopPendingOpenTurn?: Set<string>;
   readonly turnOpen: Set<string>;
@@ -442,6 +460,37 @@ export class SessionPromptCoordinator {
     });
   }
 
+  private hostControlInput(
+    sessionId: string,
+    live: LiveSession | undefined,
+    opts?: {
+      closingOverride?: boolean;
+      cancelling?: boolean;
+      bypassRaceHostLockKey?: string;
+      handoffLeaseToken?: string;
+    },
+  ): HostControlStateInput {
+    return {
+      status: live?.meta.status ?? 'idle',
+      closing: opts?.closingOverride ?? this.host.closingSessions?.has(sessionId),
+      undoing: this.host.undoingSessions.has(sessionId),
+      compacting: this.host.compactingSessions?.has(sessionId),
+      dispatching: this.isDispatching(sessionId),
+      worktreeBusy: this.worktreeOpBlocking(sessionId),
+      archived: live?.meta.archived,
+      locked: live?.meta.locked,
+      cancelling: opts?.cancelling ?? false,
+      raceWriteLocked: resolveRaceWriteLockedForCall(
+        this.host.liveRaceWriteLockKey?.(sessionId),
+        opts?.bypassRaceHostLockKey,
+      ),
+      handoffTakingOver: resolveHandoffTakingOverForCall(
+        this.host.hostHandoffLease?.get(sessionId),
+        opts?.handoffLeaseToken,
+      ),
+    };
+  }
+
   async prompt(
     sessionId: string,
     text: string,
@@ -449,16 +498,7 @@ export class SessionPromptCoordinator {
     effort?: string,
     userMessageId?: string,
     origin: PromptOrigin = 'user',
-    userMsgExtras?: {
-      selections?: ChatSelection[];
-      webDebugCard?: WebDebugCard;
-      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
-      displayText?: string;
-      xagentDispatch?: XAgentDispatchSpec;
-      sessionLinks?: SessionLinkDraftItem[];
-      sessionLink?: SessionLinkPromptMeta;
-      dispatchContext?: string;
-    },
+    userMsgExtras?: PromptUserMsgExtrasLike,
     ack?: 'dispatch',
     skipAccountRecoveryWait = false,
     commandId?: string,
@@ -467,42 +507,13 @@ export class SessionPromptCoordinator {
   ): Promise<PromptDeliveryResult> {
     const live = this.host.sessions.get(sessionId);
     assertNotProviderHandovering(this.host.isProviderHandovering, sessionId);
-    const promptState: HostControlState = {
-      status: live?.meta.status ?? 'idle',
-      closing: this.host.closingSessions?.has(sessionId) === true && this.host.isHandovering?.(sessionId) !== true,
-      undoing: this.host.undoingSessions.has(sessionId),
-      compacting: this.host.compactingSessions?.has(sessionId) === true,
-      dispatching: this.isDispatching(sessionId),
-      worktreeBusy: this.worktreeOpBlocking(sessionId),
-      archived: Boolean(live?.meta.archived),
-      locked: Boolean(live?.meta.locked),
-      // 手动 prompt 在 promptInner 中通过 turnOrdering.waitCancelQuiescence 等待中止静默，不直接拒绝；
-      // 队列自动派发在 SessionQueueCoordinator 中以 cancelling=true 门控。
-      cancelling: false,
-    };
-    const promptDecision = evaluateHostControlCommand(promptState, 'prompt');
-    if (!promptDecision.allowed) {
-      switch (promptDecision.reason) {
-        case 'closing':
-          throw new Error(L('会话正在关闭，请稍候再发送', 'Session is closing — please wait'));
-        case 'undoing':
-          throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
-        case 'compacting':
-          throw new Error(L('会话正在压缩上下文，请稍候再发送', 'Session is compacting context — please wait'));
-        case 'worktree-busy':
-          throw new Error(
-            L(
-              '会话正在合流/迁移隔离区，完成后再发送',
-              'Session is merging/migrating its isolated checkout — send again once finished',
-            ),
-          );
-        case 'archived':
-        default:
-          throw new Error(
-            L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'),
-          );
-      }
-    }
+    assertHostControlPromptAllowed(
+      this.hostControlInput(sessionId, live, {
+        closingOverride: this.host.closingSessions?.has(sessionId) === true && this.host.isHandovering?.(sessionId) !== true,
+        bypassRaceHostLockKey: userMsgExtras?.bypassRaceHostLockKey,
+        handoffLeaseToken: userMsgExtras?.handoffLeaseToken,
+      }),
+    );
     const sanitizedWebDebugCard = sanitizeWebDebugCard(userMsgExtras?.webDebugCard);
     if (userMsgExtras?.webDebugCard !== undefined) {
       userMsgExtras = { ...userMsgExtras, webDebugCard: sanitizedWebDebugCard };
@@ -574,6 +585,7 @@ export class SessionPromptCoordinator {
         );
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
+        if (!dispatched) clearRaceHandoffSettlement(this.host, sessionId);
         if (dispatched) {
           const closingByUser =
             (this.host.closingSessions?.has(sessionId) === true ||
@@ -734,16 +746,7 @@ export class SessionPromptCoordinator {
     origin: PromptOrigin,
     signal: AbortSignal,
     markDispatched: () => void,
-    userMsgExtras?: {
-      selections?: ChatSelection[];
-      webDebugCard?: WebDebugCard;
-      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
-      displayText?: string;
-      xagentDispatch?: XAgentDispatchSpec;
-      sessionLinks?: SessionLinkDraftItem[];
-      sessionLink?: SessionLinkPromptMeta;
-      dispatchContext?: string;
-    },
+    userMsgExtras?: PromptUserMsgExtrasLike,
     dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking') => void },
     commandId?: string,
     skipAccountRecoveryWait = false,
@@ -766,25 +769,17 @@ export class SessionPromptCoordinator {
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId, signal));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
+    userMsgExtras = await applyTier2RaceHandoffToPromptExtras(
+      this.host,
+      sessionId,
+      text,
+      userMsgExtras,
+      userMessageId,
+      commandId,
+    );
+    throwIfAborted(signal);
     const unattendedAuto = origin === 'cron';
-    const recoveryExtras =
-      userMsgExtras &&
-      (userMsgExtras.selections?.length ||
-        userMsgExtras.webDebugCard ||
-        userMsgExtras.xagentDispatch ||
-        userMsgExtras.sessionLinks?.length ||
-        userMsgExtras.sessionLink ||
-        userMsgExtras.dispatchContext)
-        ? {
-            ...(userMsgExtras.selections?.length ? { selections: userMsgExtras.selections } : {}),
-            ...(userMsgExtras.webDebugCard ? { webDebugCard: userMsgExtras.webDebugCard } : {}),
-            ...(userMsgExtras.xagentDispatch ? { xagentDispatch: userMsgExtras.xagentDispatch } : {}),
-            ...(userMsgExtras.sessionLinks?.length ? { sessionLinks: userMsgExtras.sessionLinks } : {}),
-            ...(userMsgExtras.sessionLink ? { sessionLink: userMsgExtras.sessionLink } : {}),
-            ...(userMsgExtras.dispatchContext ? { dispatchContext: userMsgExtras.dispatchContext } : {}),
-            ...(userMsgExtras.displayText !== undefined ? { displayText: userMsgExtras.displayText } : {}),
-          }
-        : undefined;
+    const recoveryExtras = buildRecoveryReplayExtras(userMsgExtras);
     this.host.agyRecovery.notePrompt(sessionId, {
       text,
       attachments,
@@ -1354,6 +1349,13 @@ export class SessionPromptCoordinator {
     if (this.host.isProviderHandovering?.(sessionId)) return false;
     const s = this.host.sessions.get(sessionId);
     if (!s) return false;
+    const continueDecision = evaluateHostControlCommand(
+      buildHostControlState(
+        this.hostControlInput(sessionId, s, { cancelling: this.host.isCancelling?.(sessionId) }),
+      ),
+      'continueTurn',
+    );
+    if (!continueDecision.allowed) return false;
     const continued = await requestNativeContinue({
       archived: s.meta.archived,
       status: s.meta.status,
@@ -1386,13 +1388,16 @@ export class SessionPromptCoordinator {
     commandId?: string,
     webDebugCard?: WebDebugCard,
     sessionLinks?: SessionLinkDraftItem[],
+    bypassRaceHostLockKey?: string,
   ): Promise<boolean> {
-    if (this.host.undoingSessions.has(sessionId)) return false;
-    if (this.host.compactingSessions?.has(sessionId)) return false;
     if (this.host.isProviderHandovering?.(sessionId)) return false;
-    if (this.worktreeOpBlocking(sessionId)) return false;
+    const live = this.host.sessions.get(sessionId);
+    const steerDecision = evaluateHostControlCommand(
+      buildHostControlState(this.hostControlInput(sessionId, live, { bypassRaceHostLockKey })),
+      'steer',
+    );
+    if (!steerDecision.allowed) return false;
     if (xagentDispatch !== undefined) {
-      const live = this.host.sessions.get(sessionId);
       if (!live) throw new XAgentDispatchUnavailableError('session_not_found');
       const prepared = applyXAgentDispatchEnvelope({
         meta: live.meta,
@@ -1680,15 +1685,16 @@ export class SessionPromptCoordinator {
     userMessageId?: string,
     commandId?: string,
     onAccepted?: () => void,
-    extras?: { selections?: ChatSelection[]; displayText?: string },
+    extras?: { selections?: ChatSelection[]; displayText?: string; bypassRaceHostLockKey?: string },
     skipAccountRecoveryWait = false,
   ): Promise<void> {
     const s = this.host.require(sessionId);
     assertNotProviderHandovering(this.host.isProviderHandovering, sessionId);
     assertSessionWriteControlAllowed(s.meta, 'setGoal');
-    if (s.meta.archived) {
-      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before setting goals'));
-    }
+    assertHostControlPromptAllowed(
+      this.hostControlInput(sessionId, s, { bypassRaceHostLockKey: extras?.bypassRaceHostLockKey }),
+      'setGoal',
+    );
     const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, 'goal');
     this.host.goalDispatchInFlight.add(sessionId);
     const ctrl = new AbortController();

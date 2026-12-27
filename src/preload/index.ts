@@ -219,11 +219,12 @@ const api: CyberSlotsApi = {
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionMessageExists: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMessageExists, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
-  sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks) =>
-    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks),
+  sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks, bypassRaceHostLockKey) =>
+    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks, bypassRaceHostLockKey),
   sessionCancelSteer: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionCancelSteer, sessionId, messageId),
-  sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
+  sessionGoalSet: (sessionId, objective, attachments, userMessageId, bypassRaceHostLockKey) =>
+    ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId, bypassRaceHostLockKey),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
   sessionSwarmSnapshot: (sessionId) => ipcRenderer.invoke(IPC.sessionSwarmSnapshot, sessionId),
@@ -535,7 +536,11 @@ const api: CyberSlotsApi = {
   onSessionRaceResultPatched: (listener) => {
     const wrapped = (
       _e: Electron.IpcRendererEvent,
-      payload: { sessionId: string; message: UnifiedMessage; removedIds?: string[] },
+      payload: {
+        sessionId: string;
+        message: Extract<UnifiedMessage, { kind: 'user' | 'race_result' }>;
+        removedIds?: string[];
+      },
     ): void => listener(payload);
     ipcRenderer.on(IPC.sessionRaceResultPatched, wrapped);
     return () => ipcRenderer.removeListener(IPC.sessionRaceResultPatched, wrapped);
@@ -755,6 +760,8 @@ const api: CyberSlotsApi = {
   raceCreate: (req) => ipcRenderer.invoke(IPC.raceCreate, req),
   raceList: () => ipcRenderer.invoke(IPC.raceList),
   raceGet: (raceId) => ipcRenderer.invoke(IPC.raceGet, raceId),
+  raceArtifact: (req) => ipcRenderer.invoke(IPC.raceArtifact, req),
+  raceHandoffToHost: (req) => ipcRenderer.invoke(IPC.raceHandoffToHost, req),
   raceAdopt: (raceId, strategy, comment) => ipcRenderer.invoke(IPC.raceAdopt, raceId, strategy, comment),
   raceRevokeAdopt: (raceId) => ipcRenderer.invoke(IPC.raceRevokeAdopt, raceId),
   raceRerunJudge: (raceId) => ipcRenderer.invoke(IPC.raceRerunJudge, raceId),
@@ -762,11 +769,14 @@ const api: CyberSlotsApi = {
   raceFinalize: (raceId, opts) => ipcRenderer.invoke(IPC.raceFinalize, raceId, opts),
   raceReopen: (raceId, opts) => ipcRenderer.invoke(IPC.raceReopen, raceId, opts),
   raceSetPreJudgeMode: (raceId, opts) => ipcRenderer.invoke(IPC.raceSetPreJudgeMode, raceId, opts),
-  raceResume: (raceId) => ipcRenderer.invoke(IPC.raceResume, raceId),
+  raceResume: (raceId, opts) => ipcRenderer.invoke(IPC.raceResume, raceId, opts),
   raceOverrideAudit: (raceId) => ipcRenderer.invoke(IPC.raceOverrideAudit, raceId),
   raceUpdateRole: (raceId, role, cfg, opts) => ipcRenderer.invoke(IPC.raceUpdateRole, raceId, role, cfg, opts),
   raceStopRole: (raceId, role) => ipcRenderer.invoke(IPC.raceStopRole, raceId, role),
   raceRetryRacer: (raceId, role) => ipcRenderer.invoke(IPC.raceRetryRacer, raceId, role),
+  raceSetAuditorRoster: (raceId, auditors) => ipcRenderer.invoke(IPC.raceSetAuditorRoster, raceId, auditors),
+  raceRetryAuditor: (raceId, role) => ipcRenderer.invoke(IPC.raceRetryAuditor, raceId, role),
+  raceEliminateAuditor: (raceId, role) => ipcRenderer.invoke(IPC.raceEliminateAuditor, raceId, role),
   raceEliminate: (raceId, role) => ipcRenderer.invoke(IPC.raceEliminate, raceId, role),
   raceRestartPlanning: (raceId) => ipcRenderer.invoke(IPC.raceRestartPlanning, raceId),
   raceCancel: (raceId) => ipcRenderer.invoke(IPC.raceCancel, raceId),

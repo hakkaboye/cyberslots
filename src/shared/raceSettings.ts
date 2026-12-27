@@ -1,18 +1,29 @@
 import { engineSupportsAgentPreset } from './engineCapabilities';
 import {
+  DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  MAX_CUSTOM_AUDIT_ROLE_PRESETS,
+  applyDeleteAuditRolePresets,
+  isBuiltinAuditPresetId,
+  sanitizeAuditRolePresets,
+  sanitizeAuditorPresetIds,
+  type RaceAuditRolePreset,
+} from './raceAuditRoles';
+import {
   RACE_ADOPT_STRATEGIES,
   RACE_MAX_REPAIR_OPTIONS,
+  RACE_RACER_ADOPT_STRATEGIES,
   RACE_ROLES,
   type RaceAdoptStrategy,
   type RaceMaxRepairRounds,
   type RacePreJudgeMode,
+  type RaceRacerAdoptStrategy,
   type RaceRole,
 } from './race';
 import { LEGACY_ENGINE_ID_OMP_RPC, normalizeEngineId, type RaceRoleDefaultSetting, type RaceSettings } from './types';
 
 export const RACE_DEFAULT_ROLES: readonly RaceRole[] = [...RACE_ROLES, 'preJudge'];
 export const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
-export { RACE_ADOPT_STRATEGIES };
+export { RACE_ADOPT_STRATEGIES, RACE_RACER_ADOPT_STRATEGIES, type RaceRacerAdoptStrategy };
 export const RACE_BUILDER_AGENT_PRESETS = ['standard', 'minimal'] as const;
 export type RaceBuilderAgentPreset = (typeof RACE_BUILDER_AGENT_PRESETS)[number];
 
@@ -80,12 +91,36 @@ export interface RaceRoleDefaultPatch {
   agentPreset?: string | null;
 }
 
+export const RACE_DESKTOP_BOOLEAN_FLAGS = [
+  'worktreeIsolation',
+  'diffReview',
+  'raceReport',
+  'snapshotReplay',
+  'diffArena',
+  'roleLibrary',
+  'resumeTimeline',
+] as const;
+export type RaceDesktopBooleanFlag = (typeof RACE_DESKTOP_BOOLEAN_FLAGS)[number];
+
 export interface RaceSettingsPatch {
   enableRacerC?: boolean;
   defaultPreJudgeMode?: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy | null;
   defaultMaxRepairRounds?: RaceMaxRepairRounds;
+  /** 增量合并预设（按 id 覆写/新增）；若需删除自定义预设请传 `deleteAuditRolePresetIds`。 */
+  auditRolePresets?: RaceAuditRolePreset[];
+  /** 显式删除自定义审计角色预设（原子同步摘除 default/remembered 引用）。 */
+  deleteAuditRolePresetIds?: string[];
+  defaultAuditorPresetIds?: string[];
+  rememberedAuditorPresetIds?: string[] | null;
   roles?: Partial<Record<RaceRole, RaceRoleDefaultPatch>>;
+  worktreeIsolation?: boolean;
+  diffReview?: boolean;
+  raceReport?: boolean;
+  snapshotReplay?: boolean;
+  diffArena?: boolean;
+  roleLibrary?: boolean;
+  resumeTimeline?: boolean;
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -119,7 +154,7 @@ export function mergeRaceSettingsPatch(current: RaceSettings, raw: unknown): Rac
     if (raw.defaultDesignateStrategy === null || raw.defaultDesignateStrategy === '') {
       delete next.defaultDesignateStrategy;
     } else {
-      if (!RACE_ADOPT_STRATEGIES.includes(raw.defaultDesignateStrategy as RaceAdoptStrategy)) return null;
+      if (!RACE_RACER_ADOPT_STRATEGIES.includes(raw.defaultDesignateStrategy as RaceRacerAdoptStrategy)) return null;
       next.defaultDesignateStrategy = raw.defaultDesignateStrategy as RaceAdoptStrategy;
     }
   }
@@ -131,6 +166,68 @@ export function mergeRaceSettingsPatch(current: RaceSettings, raw: unknown): Rac
       return null;
     }
     next.defaultMaxRepairRounds = raw.defaultMaxRepairRounds as RaceMaxRepairRounds;
+  }
+  for (const flag of RACE_DESKTOP_BOOLEAN_FLAGS) {
+    if (raw[flag] === undefined) continue;
+    if (typeof raw[flag] !== 'boolean') return null;
+    next[flag] = raw[flag];
+  }
+  if (raw.auditRolePresets !== undefined) {
+    if (!Array.isArray(raw.auditRolePresets)) return null;
+    const incoming = sanitizeAuditRolePresets(raw.auditRolePresets);
+    if (incoming.length === 0 && raw.auditRolePresets.length > 0) return null;
+    const mergedMap = new Map<string, RaceAuditRolePreset>();
+    for (const p of next.auditRolePresets ?? []) mergedMap.set(p.id, p);
+    for (const p of incoming) mergedMap.set(p.id, p);
+    const merged = [...mergedMap.values()];
+    const customCount = merged.filter((p) => !isBuiltinAuditPresetId(p.id)).length;
+    if (customCount > MAX_CUSTOM_AUDIT_ROLE_PRESETS) return null;
+    next.auditRolePresets = merged;
+  }
+  if (raw.deleteAuditRolePresetIds !== undefined) {
+    if (!Array.isArray(raw.deleteAuditRolePresetIds) || raw.deleteAuditRolePresetIds.some((x) => typeof x !== 'string')) {
+      return null;
+    }
+    const deleted = applyDeleteAuditRolePresets(next, raw.deleteAuditRolePresetIds);
+    next.auditRolePresets = deleted.auditRolePresets;
+    next.defaultAuditorPresetIds = deleted.defaultAuditorPresetIds;
+    if (deleted.rememberedAuditorPresetIds?.length) {
+      next.rememberedAuditorPresetIds = deleted.rememberedAuditorPresetIds;
+    } else {
+      delete next.rememberedAuditorPresetIds;
+    }
+  }
+  if (raw.defaultAuditorPresetIds !== undefined) {
+    if (!Array.isArray(raw.defaultAuditorPresetIds) || raw.defaultAuditorPresetIds.some((x) => typeof x !== 'string')) {
+      return null;
+    }
+    const sanitized = sanitizeAuditorPresetIds(raw.defaultAuditorPresetIds, next.auditRolePresets, {
+      allowDuplicates: false,
+      minCount: 1,
+      fallbackToGeneral: false,
+    });
+    if (sanitized.length === 0) return null;
+    next.defaultAuditorPresetIds = sanitized;
+  } else if (raw.deleteAuditRolePresetIds !== undefined && !next.defaultAuditorPresetIds?.length) {
+    next.defaultAuditorPresetIds = [DEFAULT_BUILTIN_AUDIT_PRESET_ID];
+  }
+  if (raw.rememberedAuditorPresetIds !== undefined) {
+    if (raw.rememberedAuditorPresetIds === null) {
+      delete next.rememberedAuditorPresetIds;
+    } else if (
+      !Array.isArray(raw.rememberedAuditorPresetIds) ||
+      raw.rememberedAuditorPresetIds.some((x) => typeof x !== 'string')
+    ) {
+      return null;
+    } else {
+      const sanitized = sanitizeAuditorPresetIds(raw.rememberedAuditorPresetIds, next.auditRolePresets, {
+        allowDuplicates: false,
+        minCount: 0,
+        fallbackToGeneral: false,
+      });
+      if (sanitized.length > 0) next.rememberedAuditorPresetIds = sanitized;
+      else delete next.rememberedAuditorPresetIds;
+    }
   }
   if (raw.roles === undefined) return next;
   if (!isRecord(raw.roles)) return null;

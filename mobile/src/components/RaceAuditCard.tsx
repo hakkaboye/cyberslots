@@ -11,12 +11,18 @@
 import { useState } from 'react';
 
 import { DEFAULT_REOPEN_ADD_ROUNDS, formatAuditIssueCount } from '@shared/race';
+import {
+  resolveAuditRoleBaseName,
+  resolveAuditRoleLabels,
+  type AuditorRole,
+} from '@shared/raceAuditRoles';
 import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { useRaceAuditOverrideController } from '@shared-ui/hooks/useRaceAuditOverrideController';
-import { useT } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { MdInline } from './MdBody';
+import { RaceAuditVoteSummary } from './race/RaceAuditVoteSummary';
 import { MobileCwdConflictNotice, MobileReopenRoundStepper } from './RaceM3Controls';
 import { StopRoleButton } from './RaceStopRoleButton';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
@@ -31,10 +37,12 @@ export default function RaceAuditCard({
   race: RaceViewModel<string>;
   review?: boolean;
   awaitingHighlight?: boolean;
-  onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
+  onViewArtifact: (kind: RemoteRaceArtifactKind, title: string, opts?: { subRole?: AuditorRole; round?: number }) => void;
   onSwapBuilder?: (rounds: number) => void;
 }): JSX.Element | null {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
+  const presets = useRemoteStore((s) => s.settings?.race?.auditRolePresets);
   const overrideRaceAudit = useRemoteStore((s) => s.overrideRaceAudit);
   const stopRaceRole = useRemoteStore((s) => s.stopRaceRole);
   const reopenRace = useRemoteStore((s) => s.reopenRace);
@@ -100,6 +108,55 @@ export default function RaceAuditCard({
 
   const isUndeliveredTarget =
     !review && (surface.stageBody.canReopen || surface.stageBody.canOverrideAudit);
+  const subAudits = audit?.subAudits;
+  const isMultiAudit = Boolean(subAudits && subAudits.length > 1);
+  const singleRoleBadge =
+    !isMultiAudit && race.auditRoleBindings?.auditor
+      ? resolveAuditRoleBaseName(race.auditRoleBindings.auditor, locale, presets)
+      : undefined;
+  const roleLabels = isMultiAudit
+    ? resolveAuditRoleLabels(
+        subAudits!.map((s) => s.role),
+        race.auditRoleBindings,
+        locale,
+        presets,
+      )
+    : undefined;
+  const voteItems = isMultiAudit
+    ? subAudits!.map((sub) => ({
+        role: sub.role,
+        label: sub.label || roleLabels?.[sub.role] || sub.role,
+        passed: sub.passed,
+        issueCount: sub.issues.length,
+        faulted: Boolean(sub.fault),
+      }))
+    : [];
+  const multiDisplayIssues = isMultiAudit
+    ? (() => {
+        const list: { role: AuditorRole; label: string; issue: string }[] = [];
+        for (const sub of subAudits!) {
+          if (sub.passed && !sub.fault) continue;
+          const label = sub.label || roleLabels?.[sub.role] || sub.role;
+          for (const issue of sub.issues.slice(0, 2)) {
+            if (list.length >= 6) break;
+            list.push({ role: sub.role, label, issue });
+          }
+          if (list.length >= 6) break;
+        }
+        return list;
+      })()
+    : [];
+  const totalMultiIssueCount = isMultiAudit
+    ? subAudits!.reduce((sum, s) => sum + (s.passed && !s.fault ? 0 : s.issues.length), 0)
+    : 0;
+  const hiddenMultiIssues = Math.max(0, totalMultiIssueCount - multiDisplayIssues.length);
+  const showReportBtn = Boolean(
+    audit?.hasBody || (isMultiAudit && subAudits!.some((s) => s.hasBody)),
+  );
+  const openAuditorTab = (subRole?: AuditorRole): void => {
+    if (subRole) onViewArtifact('audit', t('raceAuditReport'), { subRole });
+    else onViewArtifact('audit', t('raceAuditReport'));
+  };
   return (
     <div
       data-race-awaiting-target={isUndeliveredTarget ? 'undelivered' : undefined}
@@ -108,15 +165,24 @@ export default function RaceAuditCard({
     >
       <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
         <span>🛡</span> {t('raceStageAuditing')}
+        {singleRoleBadge && (
+          <span
+            data-audit-single-role-badge=""
+            className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium text-ink-soft"
+            style={{ background: 'var(--bg-hover)' }}
+          >
+            {singleRoleBadge}
+          </span>
+        )}
         {!review && stage === 'repairing' && (
           <span className="text-[10.5px] font-normal" style={{ color: 'var(--warn)' }}>
             {t('raceAuditRepairing', { n: race.repairRound, max: race.maxRepairRounds })}
           </span>
         )}
-        {audit?.hasBody && (
+        {showReportBtn && (
           <button
             type="button"
-            onClick={() => onViewArtifact('audit', t('raceAuditReport'))}
+            onClick={() => openAuditorTab()}
             className="ml-auto rounded-lg px-1.5 py-0.5 text-[10.5px]"
             style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
           >
@@ -132,7 +198,40 @@ export default function RaceAuditCard({
           <div className="mt-1.5 text-[12.5px] font-semibold" style={{ color: audit.passed ? 'var(--accent)' : 'var(--err)' }}>
             {audit.passed ? t('racePageAuditPassed') : t('raceAuditFailedN', { n: formatAuditIssueCount(audit) })}
           </div>
-          {!audit.passed && audit.issues.length > 0 && (
+          {isMultiAudit && (
+            <RaceAuditVoteSummary
+              className="mt-2"
+              compact
+              items={voteItems}
+              onSelect={(subRole) => openAuditorTab(subRole)}
+            />
+          )}
+          {!audit.passed && isMultiAudit && multiDisplayIssues.length > 0 && (
+            <div className="mt-1.5 space-y-1">
+              {multiDisplayIssues.map((entry, i) => (
+                <div
+                  key={`${entry.role}:${i}`}
+                  className="flex items-start gap-1 text-[11.5px] leading-relaxed"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  <span className="shrink-0 font-medium text-ink-faint">[{entry.label}]</span>
+                  <div className="min-w-0 flex-1">
+                    <MdInline text={entry.issue} />
+                  </div>
+                </div>
+              ))}
+              {hiddenMultiIssues > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openAuditorTab()}
+                  className="text-[11px] font-medium text-accent"
+                >
+                  {t('raceAuditMoreIssues', { n: hiddenMultiIssues })}
+                </button>
+              )}
+            </div>
+          )}
+          {!audit.passed && !isMultiAudit && audit.issues.length > 0 && (
             <div className="mt-1.5 space-y-1">
               {audit.issues.slice(0, 5).map((issue, i) => (
                 <div

@@ -24,7 +24,8 @@ import {
 } from 'lucide-react';
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
-import { RACE_STAGE_ORDER } from '@shared/race';
+import { resolveRaceWorkflowMode } from '@shared/race';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
 import type { RaceViewModel } from '@shared/raceViewModel';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { isSessionUnreadVisible, NO_HOST_RACE, resolveSessionActivity } from '@shared/sessionActivity';
@@ -1258,7 +1259,9 @@ function RaceStrip({ races }: { races: RaceViewModel[] }): JSX.Element {
       </div>
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
-          const idx = g.circuitRank;
+          const activeIdx = g.circuitActiveRank ?? g.circuitRank;
+          const reachedIdx = g.circuitRank;
+          const segStages = RACE_FLOW_SPECS[resolveRaceWorkflowMode(g.mode)].circuitStages.filter((s) => s !== 'done');
           const waiting = g.awaitingDecision;
           const canResume = g.canResumeDirectly;
           return (
@@ -1277,19 +1280,18 @@ function RaceStrip({ races }: { races: RaceViewModel[] }): JSX.Element {
               className="group flex w-full cursor-pointer items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
             >
               <span className="min-w-0 flex-1 truncate text-[12px] text-ink">{g.prompt}</span>
-              {/* 阶段分段进度条 */}
+              {/* 阶段分段进度条（按当前赛马模式动态段数，区分当前激活段与已达段） */}
               <span className="flex shrink-0 items-center gap-0.5">
-                {RACE_STAGE_ORDER.slice(1, -1).map((st, i) => (
+                {segStages.map((st, i) => (
                   <Tip key={st} content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
                       className={`h-1 w-5 rounded-full transition-colors ${
-                        i < idx
-                          ? 'bg-accent'
-                          : i === idx
-                            ? // 已打断 = 没有任何回合在跑：当前段静止，不再脉动谎报「进行中」。
-                              g.interrupted
-                              ? 'bg-accent'
-                              : 'bg-accent animate-pulse'
+                        i === activeIdx
+                          ? g.interrupted
+                            ? 'bg-accent'
+                            : 'bg-accent animate-pulse'
+                          : i < reachedIdx
+                            ? 'bg-accent'
                             : 'bg-line'
                       }`}
                     />

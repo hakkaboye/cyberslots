@@ -725,7 +725,22 @@ export interface RaceArtifactSelection {
   id: string;
   kind: 'race_artifact';
   raceId: string;
-  artifactKind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit' | 'contextSeed';
+  artifactKind:
+    | 'finalPlan'
+    | 'sourcePlan'
+    | 'planA'
+    | 'planB'
+    | 'planC'
+    | 'rebuttalA'
+    | 'rebuttalB'
+    | 'rebuttalC'
+    | 'preJudge'
+    | 'audit'
+    | 'contextSeed';
+  /** 多路审计子报告稳定槽位标识（`auditor` / `auditor2` / `auditor3`；整份汇总时缺省）。 */
+  subRole?: import('../raceAuditRoles').AuditorRole;
+  /** 审计报告轮次（0 = 初次审计，1+ = 修复后重审）。 */
+  round?: number;
   title: string;
   roleLabel?: string;
   text: string;
@@ -754,6 +769,11 @@ export interface QueuedMessage {
   sessionLink?: SessionLinkPromptMeta;
   /** 仅主进程 Outbox 队列暂存：派发时拍下的源对话上下文快照，出队投递模型后不进消息库。 */
   dispatchContext?: string;
+  /** 赛马写锁单次放行键（`${raceId}:${mode}:${stage}:${repairRound}`，随 outbox.json 持久化；
+   *  出队前与主进程 live 权威锁键严格等值比对，阶段/轮次推进或重启失配自动重拦；仅纯用户项可携带）。 */
+  bypassRaceHostLockKey?: string;
+  /** 是否允许出队时顺风车消费宿主待消费的 `kind: 'race_result'` 卡（fail-closed 白名单，缺省 false）。 */
+  raceHandoffEligible?: boolean;
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
@@ -828,10 +848,97 @@ export function isSidecarBlobRef(value: unknown): value is SidecarBlobRef {
     typeof ref.bytes === 'number' && Number.isSafeInteger(ref.bytes) && ref.bytes >= 0;
 }
 
+/** 赛马结果卡交付物类型（模式轴）：与审计轴正交。 */
+export type RaceResultDeliveryKind = 'code' | 'plan' | 'audit';
+
+/** 赛马结果卡审计状态（审计轴）：与模式轴正交。 */
+export type RaceResultAuditStatus = 'passed' | 'failed' | 'not_run';
+
+/** 远端安全投影的赛马接力展示态（主进程剥离内部 handoff 后唯一外发）。 */
+export type RaceResultHandoffDisplayState = 'pending' | 'consumed' | 'inline-consumed';
+
+/** 主进程内部赛马结果卡接力同步态（落盘于 `kind: 'race_result'`，远端投影剥离）。 */
+export interface RaceResultHandoffState {
+  /** 稳定接力 id（默认 `handoff:${raceId}`）。 */
+  handoffId: string;
+  status: 'pending' | 'consumed';
+  /** 卡片语义修订号（每次结果刷新/翻案/重开递增，用于决定完整注入或状态增量）。 */
+  revision: number;
+  /** 上次已成功顺风车消费时的修订号（0 = 尚未消费）。 */
+  lastConsumedRevision: number;
+  /** 最近一次变更原因（供增量提示或审计）。 */
+  deltaReason?: 'initial' | 'override' | 'reopen' | 'redeliver' | 'undo-reset';
+  /** 消费本卡的权威去重键（如 `${handoffId}:${commandId|userMessageId}` 或 `'engine-switch'`）。 */
+  consumedByKey?: string;
+  /** 消费本卡的宿主用户消息 id（undoToMessage 回退该消息时精准翻回 pending）。 */
+  consumedByMessageId?: string;
+  /** 是否已由 Exit ① 内联进实施 user 提问正文（true 时历史投影与 RaceSetup 均跳过防双份）。 */
+  consumedInline?: boolean;
+}
+
+/**
+ * 赛马结果汇报的单一共享载荷真源（统一桌面 `UnifiedMessage`、手机 `RemoteRaceResult`、
+ * `SeedSourceMessage['raceResult']`、`SessionRaceResultPatchRequest.delivery` 与 `raceResultReport`）。
+ */
+export interface RaceResultPayload {
+  raceId: string;
+  prompt: string;
+  /** 最终方案正文（`audit_repair` 无方案时可省略）。 */
+  finalPlan?: string;
+  version: number;
+  delivered: boolean;
+  /** 审计未通过但用户人工放行交付（UI 显示「人工放行」而非普通已交付）。 */
+  overridden?: boolean;
+  /** 未交付后显式追加修复轮数继续执行中。 */
+  reopened?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+  /** 交付物类别（模式轴）：`plan` 唯一判定 `plan_only`。 */
+  deliveryKind?: RaceResultDeliveryKind;
+  /** 审计轴状态：`not_run` 仅抑制审计徽标并输出「未审计」，绝不混判为 `plan_only`。 */
+  auditStatus?: RaceResultAuditStatus;
+  /** 审修结果摘要（供无 `finalPlan` 的 `audit_repair` 报告/上下文回落，杜绝插值 `"undefined"`）。 */
+  auditSummary?: string;
+}
+
+export function deriveRaceResultHandoffDisplayState(
+  handoff?: RaceResultHandoffState,
+): RaceResultHandoffDisplayState | undefined {
+  if (!handoff) return undefined;
+  if (handoff.status === 'consumed') {
+    return handoff.consumedInline ? 'inline-consumed' : 'consumed';
+  }
+  return 'pending';
+}
+
+export type WithRequiredRaceResult<T> = T extends { kind: 'race_result' }
+  ? T
+  : T extends { kind: 'user'; raceResult?: infer R }
+    ? T & { raceResult: NonNullable<R> }
+    : T extends { kind: infer K; raceResult?: infer R }
+      ? string extends K
+        ? T & { kind: 'user' | 'race_result'; raceResult: NonNullable<R> }
+        : never
+      : never;
+
+/**
+ * 赛马结果卡的跨端共享谓词：同时兼容新的一等公民 `kind: 'race_result'`
+ * 与历史持久化 `kind: 'user' + raceResult`。
+ */
+export function isRaceResultMessage<T extends { kind: string }>(
+  m: T | null | undefined,
+): m is WithRequiredRaceResult<T> {
+  return Boolean(
+    m &&
+      (m.kind === 'race_result' || m.kind === 'user') &&
+      Boolean((m as { raceResult?: unknown }).raceResult),
+  );
+}
+
 /** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
 export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
   'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'steer', 'sentAsGoal',
-  'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'streaming', 'messageId', 'planDoc', 'planImplemented',
+  'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'handoff', 'streaming', 'messageId', 'planDoc', 'planImplemented',
   'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
   'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
   'planReview', 'background', 'blocking', 'persistence', 'options', 'origin', 'browserAction',
@@ -865,21 +972,19 @@ export type UnifiedMessage =
       sessionLink?: SessionLinkPromptMeta;
       /** 内置浏览器调试数据魔法贴（raw 报告在 text；UI 摘要展示）。 */
       webDebugCard?: WebDebugCard;
-      /** 赛马结果汇报：UI 渲染为可折叠卡片（最终方案 + 执行结果），
-       *  text 字段含完整汇报文本（发给引擎作 AI 上下文，使后续提问能基于赛马结果回答）。 */
-      raceResult?: {
-        raceId: string;
-        prompt: string;
-        finalPlan: string;
-        version: number;
-        delivered: boolean;
-        /** 审计未通过但用户人工放行交付（UI 显示「人工放行」而非普通已交付）。 */
-        overridden?: boolean;
-        /** 未交付后显式追加修复轮数继续执行中。 */
-        reopened?: boolean;
-        auditPassed: boolean;
-        repairRound: number;
-      };
+      /** 历史兼容：旧版本赛马结果汇报（新交付一律写入 `kind: 'race_result'` 一等公民）。 */
+      raceResult?: RaceResultPayload;
+    }
+  | {
+      /** 一等公民赛马结果卡（回合边界被动落盘，不污染 `kind === 'user'` 语义；确定性 id = `race_result:${raceId}`）。 */
+      kind: 'race_result';
+      id: string;
+      turnId: number;
+      text: string;
+      createdAt: number;
+      raceResult: RaceResultPayload;
+      /** 主进程内部接力同步态（远端投影时剥离，不暴露给手机端）。 */
+      handoff?: RaceResultHandoffState;
     }
   | {
       kind: 'text';

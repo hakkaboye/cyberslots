@@ -33,7 +33,12 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
 import { errorCardView, retryCountdownSeconds } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
-import { parseRaceResultDeliveryBadges } from '@shared/raceResultReport';
+import type { RaceAuditStatus, RaceDeliveryKind } from '@shared/raceFlow';
+import {
+  parseRaceResultDeliveryBadges,
+  resolveRaceResultCardBadges,
+} from '@shared/raceResultReport';
+import type { RaceResultHandoffDisplayState } from '@shared/domain/session';
 import { usePlanAnnotation } from './usePlanAnnotation';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -220,6 +225,14 @@ export function MessageBubble({
       return <TodoCard entries={msg.entries} />;
     case 'error':
       return <ErrorBubble msg={msg} historicalPreSwitch={historicalPreSwitch} />;
+    case 'race_result':
+      return (
+        <RaceResultDivider
+          result={msg.raceResult}
+          rawText={msg.text}
+          handoffDisplayState={msg.raceResult.handoffDisplayState}
+        />
+      );
     case 'system':
       if (msg.notice?.type === 'sessionLink') {
         return (
@@ -845,8 +858,19 @@ function PlanDocCard({
               <span>{t('planReviewAnnotations')}{annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}</span>
             </button>
           )}
-          {(effectiveImplement || (effectiveImplementInWorktree && !msg.planImplemented)) && (
+          {(streamCtx?.onCritiquePlan || effectiveImplement || (effectiveImplementInWorktree && !msg.planImplemented)) && (
           <div className="mt-2 flex flex-wrap justify-end gap-2">
+            {allowWriteOps && !msg.planImplemented && streamCtx?.onCritiquePlan && (
+              <button
+                type="button"
+                data-plan-critique-race=""
+                onClick={() => streamCtx.onCritiquePlan?.(msg.id, msg.text)}
+                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[12px] font-medium text-ink-soft transition active:scale-[0.98] active:bg-bg-hover"
+              >
+                <RaceHorse size={13} className="shrink-0" />
+                <span>{t('planCritiqueRace')}</span>
+              </button>
+            )}
             {effectiveImplementInWorktree && !msg.planImplemented && (
               <button
                 type="button"
@@ -911,12 +935,16 @@ function parseRaceResultText(text: string): {
   overridden: boolean;
   delivered: boolean;
   reopened: boolean;
+  auditStatus?: RaceAuditStatus;
+  deliveryKind?: RaceDeliveryKind;
 } {
   const vMatch = text.match(/【最终方案\s*v?(\d+)】|\[Final Plan\s*v?(\d+)\]/i);
-  const version = vMatch ? parseInt(vMatch[1] ?? vMatch[2] ?? '1', 10) : 1;
+  const version = vMatch ? parseInt(vMatch[1] ?? vMatch[2] ?? '0', 10) : 0;
 
   let prompt = '';
-  const taskMatch = text.match(/(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|$)/i);
+  const taskMatch = text.match(
+    /(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|【审修结果】|\[Audit & Repair Summary\]|$)/i,
+  );
   if (taskMatch && taskMatch[1]) {
     prompt = taskMatch[1].trim();
   }
@@ -929,71 +957,106 @@ function parseRaceResultText(text: string): {
     finalPlan = text;
   }
 
-  const { auditPassed, overridden, delivered, reopened } = parseRaceResultDeliveryBadges(text);
+  const { auditPassed, overridden, delivered, reopened, auditStatus, deliveryKind } = parseRaceResultDeliveryBadges(text);
 
-  return { prompt, finalPlan, version, auditPassed, overridden, delivered, reopened };
+  return {
+    prompt,
+    finalPlan,
+    version,
+    auditPassed,
+    overridden,
+    delivered,
+    reopened,
+    ...(auditStatus ? { auditStatus } : {}),
+    ...(deliveryKind ? { deliveryKind } : {}),
+  };
 }
 
-/** 赛马结果里程碑卡片 — 移动端与桌面端同构（克制轻柔的提问同系底衬，替代展开数百行方案的大卡片）。 */
+const MOBILE_DELIVERY_BADGE_META: Record<
+  ReturnType<typeof resolveRaceResultCardBadges>['deliveryBadgeKind'],
+  { key: MobileMsgKey; cls: string }
+> = {
+  plan_finalized: { key: 'raceResultPlanFinalized', cls: 'bg-ok/10 text-ok' },
+  plan_not_finalized: { key: 'raceResultPlanNotFinalized', cls: 'bg-err/10 text-err' },
+  overridden: { key: 'raceResultDeliveredOverride', cls: 'bg-warn/10 text-warn' },
+  delivered: { key: 'raceResultDelivered', cls: 'bg-ok/10 text-ok' },
+  reopened: { key: 'raceResultReopened', cls: 'bg-warn/10 text-warn' },
+  not_delivered: { key: 'raceResultNotDelivered', cls: 'bg-err/10 text-err' },
+};
+
+/** 赛马结果里程碑卡片 — 移动端与桌面端同构，徽标判定统一委托 resolveRaceResultCardBadges。 */
 function RaceResultDivider({
   result,
   rawText,
+  handoffDisplayState,
 }: {
   result?: RemoteRaceResult;
   rawText: string;
+  handoffDisplayState?: RaceResultHandoffDisplayState;
 }): JSX.Element {
   const t = useT();
   const parsed = useMemo(() => (!result ? parseRaceResultText(rawText) : null), [result, rawText]);
 
-  const version = result?.version ?? parsed?.version ?? 1;
-  const auditPassed = result ? result.auditPassed : (parsed?.auditPassed ?? true);
-  const overridden = result ? (!!result.overridden || (result.delivered && !result.auditPassed)) : (parsed?.overridden ?? false);
-  const delivered = result ? result.delivered : (parsed?.delivered ?? true);
-  const reopened = Boolean(result ? (result.reopened && !delivered) : parsed?.reopened);
-  // legacy 文本解析拿不到 raceId（正文里没有可靠标记），回看按钮只在结构化
-  // result 携带 raceId 时出现 —— parsed 永远提供不了，不再引用它的死字段。
+  const input = result ?? {
+    version: parsed?.version ?? 0,
+    auditPassed: parsed?.auditPassed ?? true,
+    overridden: parsed?.overridden ?? false,
+    delivered: parsed?.delivered ?? true,
+    reopened: parsed?.reopened ?? false,
+    auditStatus: parsed?.auditStatus,
+    deliveryKind: parsed?.deliveryKind,
+  };
+  const badges = resolveRaceResultCardBadges(input);
+  const deliveryMeta = MOBILE_DELIVERY_BADGE_META[badges.deliveryBadgeKind];
   const effectiveRaceId = result?.raceId;
   const repairRound = result?.repairRound ?? 0;
+  const titleText = badges.isPlanOnly
+    ? t('raceResultPlanOnly')
+    : input.deliveryKind === 'audit'
+      ? t('raceResultAuditSummaryTitle')
+      : t('raceResultTitle');
+  const handoffLabel =
+    handoffDisplayState === 'pending'
+      ? t('raceResultHandoffPending')
+      : handoffDisplayState === 'inline-consumed'
+        ? t('raceResultHandoffInline')
+        : handoffDisplayState === 'consumed'
+          ? t('raceResultHandoffConsumed')
+          : null;
 
   return (
     <div
       data-race-result-card=""
+      data-race-handoff-state={handoffDisplayState}
       className="my-2 flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3 py-2 text-[11px] text-ink-faint select-none"
     >
       <span className="text-[13px] leading-none select-none">🏇</span>
-      <span className="font-medium text-ink">{t('raceResultTitle')}</span>
-      <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
-        v{version}
-      </span>
-      <span
-        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-          auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
-        }`}
-      >
-        {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
-      </span>
-      <span
-        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-          overridden
-            ? 'bg-warn/10 text-warn'
-            : delivered
-              ? 'bg-ok/10 text-ok'
-              : reopened
-                ? 'bg-warn/10 text-warn'
-                : 'bg-err/10 text-err'
-        }`}
-      >
-        {overridden
-          ? t('raceResultDeliveredOverride')
-          : delivered
-            ? t('raceResultDelivered')
-            : reopened
-              ? t('raceResultReopened')
-              : t('raceResultNotDelivered')}
+      <span className="font-medium text-ink">{titleText}</span>
+      {badges.showVersion && (
+        <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
+          v{input.version}
+        </span>
+      )}
+      {badges.auditBadgeKind !== 'none' && (
+        <span
+          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+            badges.auditBadgeKind === 'passed' ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
+          }`}
+        >
+          {badges.auditBadgeKind === 'passed' ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+        </span>
+      )}
+      <span className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${deliveryMeta.cls}`}>
+        {t(deliveryMeta.key)}
       </span>
       {repairRound > 0 && (
         <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
           {t('raceResultRepairRound', { n: repairRound })}
+        </span>
+      )}
+      {handoffLabel && (
+        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+          {handoffLabel}
         </span>
       )}
       {effectiveRaceId && (

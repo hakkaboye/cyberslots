@@ -426,6 +426,12 @@ export function encodeOpencodeImport(
         note(formatErrorNote(m.message));
         break;
       }
+      case 'race_result': {
+        if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) break;
+        if (!m.text.trim()) break;
+        note(m.text);
+        break;
+      }
       case 'turn_end': {
         // v2 用 `idle` 标记「自上一个 marker 起的 step 属于同一回合」——
         // **随行写入**而不是丢弃：它是引擎划分 turn 的权威信号，丢了会让所有历史

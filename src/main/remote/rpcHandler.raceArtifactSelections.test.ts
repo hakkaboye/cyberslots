@@ -164,6 +164,7 @@ describe('rpcHandler · 赛马产物魔法贴 selections 链路', () => {
     expect(extras).toEqual({
       displayText: '最终方案 v1 (裁判)(race:race-1:finalPlan) 请落实执行',
       selections: [sampleSelection],
+      raceHandoffEligible: true,
     });
     expect(sessions.rename).toHaveBeenCalledWith('s1', '请落实执行');
   });
@@ -295,7 +296,7 @@ describe('rpcHandler · 赛马产物魔法贴 selections 链路', () => {
       undefined,
       'cli-q1',
       false,
-      { selections: [sampleSelection] },
+      { selections: [sampleSelection], raceHandoffEligible: true },
     );
 
     await busyRpc.rpc.handle(

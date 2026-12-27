@@ -45,6 +45,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
       xagentDispatch: req.xagentDispatch,
       sessionLinks: req.sessionLinks,
       sessionLink: req.sessionLink,
+      dispatchContext: req.dispatchContext,
+      bypassRaceHostLockKey: req.bypassRaceHostLockKey,
+      raceHandoffEligible: req.raceHandoffEligible,
       ack: req.ack,
       commandId: req.commandId,
     });
@@ -194,16 +197,16 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );
-  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: import('@shared/types').ChatSelection[], xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[]) =>
-    apps.sessionDispatch.steer({ sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks }),
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string, selections?: import('@shared/types').ChatSelection[], xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec, sessionLinks?: SessionLinkDraftItem[], bypassRaceHostLockKey?: string) =>
+    apps.sessionDispatch.steer({ sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks, bypassRaceHostLockKey }),
   );
   // 引导中撤回：只撤「已受理、尚未消费」的 steer；'consumed' 如实返回给渲染层
   // 提示「已进入当前回合，无法撤回」（不静默删除队列项）。
   handle(IPC.sessionCancelSteer, (_e, sessionId: string, messageId: string) =>
     apps.sessionDispatch.cancelSteer(sessionId, messageId),
   );
-  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
-    apps.sessionDispatch.setGoal({ sessionId, objective, attachments, userMessageId }),
+  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string, bypassRaceHostLockKey?: string) =>
+    apps.sessionDispatch.setGoal({ sessionId, objective, attachments, userMessageId, bypassRaceHostLockKey }),
   );
   handle(IPC.sessionGoalControl, (_e, sessionId: string, action: GoalControlAction) =>
     apps.sessionDispatch.controlGoal(sessionId, action),

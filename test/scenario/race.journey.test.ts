@@ -17,6 +17,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { isRaceResultMessage } from '@shared/domain/session';
 import { raceAwaitingDecision, raceOutcome, resolveRaceStats } from '@shared/race';
 import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
 import { raceMemberStatus } from '@shared/raceMemberStatus';
@@ -382,12 +383,15 @@ describe('赛马全链旅程（场景）', () => {
     await world.races.flushHostDeliveries();
     const fetched = world.races.get(g.id)!;
     expect(raceOutcome(fetched)).toBe('delivered');
-    expect(fetched.deliveredReceiptKey).toBe(`${g.id}:${fetched.finalPlanVersion}:delivered`);
+    expect(fetched.deliveredReceiptKey).toBe(`${g.id}:${fetched.finalPlanVersion}:${fetched.repairRound}:delivered`);
     expect(toRemoteRaceGroup(fetched, world.sessions).stage).toBe('done');
     const hostCards = () =>
-      world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+      world.sessions.getMessages(host.id).filter((m) => isRaceResultMessage(m) && m.raceResult.raceId === g.id);
     expect(hostCards()).toHaveLength(1);
-    expect(hostCards()[0]?.kind === 'user' ? hostCards()[0].raceResult?.delivered : undefined).toBe(true);
+    const firstCard = hostCards()[0];
+    expect(firstCard?.kind).toBe('race_result');
+    expect(firstCard?.kind === 'race_result' ? firstCard.raceResult.delivered : undefined).toBe(true);
+    expect(firstCard?.kind === 'race_result' ? firstCard.handoff?.status : undefined).toBe('pending');
 
     // 重复投递同一完赛状态：幂等回执键拦住，绝不落第二张卡
     world.races.emit(g.id, { type: 'race.done', delivered: true });
@@ -443,21 +447,21 @@ describe('赛马全链旅程（场景）', () => {
     await until(world, 'done undelivered', () => g.stage === 'done');
     await world.races.flushHostDeliveries();
     expect(raceOutcome(g)).toBe('undelivered');
-    const cardsBefore = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    const cardsBefore = world.sessions.getMessages(host2.id).filter((m) => isRaceResultMessage(m) && m.raceResult.raceId === g.id);
     expect(cardsBefore).toHaveLength(1);
-    expect(cardsBefore[0]?.kind === 'user' ? cardsBefore[0].raceResult?.delivered : undefined).toBe(false);
+    expect(cardsBefore[0]?.kind === 'race_result' ? cardsBefore[0].raceResult.delivered : undefined).toBe(false);
 
     // 人工放行：必须原位翻案为 overridden=true，绝不产生第二张结果卡
     world.races.overrideAudit(g.id);
     await world.races.flushHostDeliveries();
     expect(raceOutcome(g)).toBe('overridden');
-    expect(g.deliveredReceiptKey).toBe(`${g.id}:${g.finalPlanVersion}:overridden`);
-    const cardsAfter = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(g.deliveredReceiptKey).toBe(`${g.id}:${g.finalPlanVersion}:${g.repairRound}:overridden`);
+    const cardsAfter = world.sessions.getMessages(host2.id).filter((m) => isRaceResultMessage(m) && m.raceResult.raceId === g.id);
     expect(cardsAfter).toHaveLength(1);
     const patchedCard = cardsAfter[0];
-    expect(patchedCard?.kind === 'user' ? patchedCard.raceResult?.delivered : undefined).toBe(true);
-    expect(patchedCard?.kind === 'user' ? patchedCard.raceResult?.overridden : undefined).toBe(true);
-    expect(patchedCard?.kind === 'user' ? patchedCard.text : '').toContain('已交付（人工放行）');
+    expect(patchedCard?.kind === 'race_result' ? patchedCard.raceResult.delivered : undefined).toBe(true);
+    expect(patchedCard?.kind === 'race_result' ? patchedCard.raceResult.overridden : undefined).toBe(true);
+    expect(patchedCard?.kind === 'race_result' ? patchedCard.text : '').toContain('已交付（人工放行）');
     const overrideNotes = world.sessions.getMessages(host2.id).filter((m) => m.kind === 'system' && m.text.includes('人工放行交付'));
     expect(overrideNotes).toHaveLength(1);
   }, 90_000);
@@ -531,7 +535,7 @@ describe('赛马全链旅程（场景）', () => {
     await world.races.flushHostDeliveries();
     expect(raceOutcome(g)).toBe('undelivered');
 
-    const beforeCards = world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    const beforeCards = world.sessions.getMessages(host.id).filter((m) => isRaceResultMessage(m) && m.raceResult.raceId === g.id);
     expect(beforeCards).toHaveLength(1);
 
     // 触发 reopen(+2) 后宿主卡原位变更为「继续修复中」
@@ -542,12 +546,12 @@ describe('赛马全链旅程（场景）', () => {
     await until(world, 'reopen 完赛 delivered', () => g.stage === 'done' && raceOutcome(g) === 'delivered');
     await world.races.flushHostDeliveries();
 
-    const afterCards = world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    const afterCards = world.sessions.getMessages(host.id).filter((m) => isRaceResultMessage(m) && m.raceResult.raceId === g.id);
     expect(afterCards).toHaveLength(1);
     const card = afterCards[0];
-    expect(card?.kind === 'user' ? card.raceResult?.delivered : undefined).toBe(true);
-    expect(card?.kind === 'user' ? card.raceResult?.reopened : undefined).toBeUndefined();
-    expect(card?.kind === 'user' ? card.text : '').toContain('已交付');
+    expect(card?.kind === 'race_result' ? card.raceResult.delivered : undefined).toBe(true);
+    expect(card?.kind === 'race_result' ? card.raceResult.reopened : undefined).toBeUndefined();
+    expect(card?.kind === 'race_result' ? card.text : '').toContain('已交付');
     const sysTexts = world.sessions
       .getMessages(host.id)
       .filter((m) => m.kind === 'system')

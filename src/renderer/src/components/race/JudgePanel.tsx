@@ -10,8 +10,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero } from '../brand';
 
-import type { RaceAdoptStrategy, RacerRole } from '@shared/race';
-import { RACER_ROLES } from '@shared/race';
+import { resolveRaceWorkflowMode, type RaceAdoptStrategy } from '@shared/race';
+import { RACE_FLOW_SPECS } from '@shared/raceFlow';
+import { availableDesignateStrategies, isRaceCwdConflictError } from '@shared/raceM3Ui';
 import {
   RACE_CONFIRM_ARMED_TIMEOUT_MS,
   preJudgeModeAutoFinalizes,
@@ -24,7 +25,6 @@ import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
-import { isRaceCwdConflictError } from '@shared/raceM3Ui';
 import { CwdWriteConflictStrip } from './RaceM3Controls';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
@@ -39,8 +39,6 @@ import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
 import RaceStopButton from './RaceStopButton';
 import TuneEntryButton from './TuneEntryButton';
-
-const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
 
 export default function JudgePanel({
   race,
@@ -194,11 +192,11 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
     );
   }
 
-  const letters = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated.includes(r)).map((r) => LETTER[r]);
-  const strategies: RaceAdoptStrategy[] = [
-    ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
-    ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
-  ];
+  const strategies = availableDesignateStrategies(
+    Boolean(race.roles.racerC),
+    race.eliminated,
+    race.hasSourcePlan,
+  );
   const judge = race.roles.judge;
   // auto 模式下 banner 为只读（不可采纳/忽略，AI 已自动采纳）。
   const isAutoMode = preJudgeModeAutoFinalizes(race.preJudgeMode);
@@ -231,7 +229,7 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
           auto 模式下为只读过场（AI 已自动采纳，banner 仅展示推荐 + 查看理由）。 */}
       {preJudge && <PreJudgeBanner preJudge={preJudge} detail={race.bodies?.preJudgeDetail} actions={!isAutoMode} />}
 
-      <div className={`mb-3 grid gap-2 ${letters.length > 2 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+      <div className={`mb-3 grid gap-2 ${strategies.length > 4 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {strategies.map((st) => (
           <button
             key={st}
@@ -363,9 +361,10 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
   const t = useT();
   const [compareOpen, setCompareOpen] = useState(false);
   const [preJudgeZoom, setPreJudgeZoom] = useState(false);
-  const [zoomRacerPlan, setZoomRacerPlan] = useState<{ letter: string; text: string } | null>(null);
+  const [zoomRacerPlan, setZoomRacerPlan] = useState<{ title: string; text: string } | null>(null);
 
   const art = race.bodies?.artifacts ?? {};
+  const sourcePlan = race.bodies?.sourcePlan;
   const racers = (
     [
       { role: 'racerA' as const, letter: 'A', plan: art.planA, rebuttal: art.rebuttalA },
@@ -374,7 +373,7 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
     ] as const
   ).filter((r) => !!race.roles[r.role] && !race.eliminated.includes(r.role));
   const planChips = racers.filter((r): r is (typeof racers)[number] & { plan: string } => Boolean(r.plan));
-  const hasAnyArtifact = racers.some((r) => Boolean(r.plan || r.rebuttal));
+  const hasAnyArtifact = Boolean(sourcePlan) || racers.some((r) => Boolean(r.plan || r.rebuttal));
   const preJudge = race.preJudgeRecommendation;
   const preJudgeDetail = race.bodies?.preJudgeDetail;
   if (!hasAnyArtifact && !preJudge) return null;
@@ -385,13 +384,23 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
         {!preJudge && (
           <span className="shrink-0 text-[11.5px] text-ink-faint">{t('raceRacerRefLabel')}</span>
         )}
-        {planChips.length > 0 && (
+        {(sourcePlan || planChips.length > 0) && (
           <div className="flex shrink-0 items-center gap-1">
+            {sourcePlan && (
+              <button
+                key="sourcePlan"
+                type="button"
+                onClick={() => setZoomRacerPlan({ title: t('raceArtifactSourcePlan'), text: sourcePlan })}
+                className="rounded-md border border-line bg-bg-input px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('raceArtifactSourcePlan')}
+              </button>
+            )}
             {planChips.map((r) => (
               <button
                 key={r.role}
                 type="button"
-                onClick={() => setZoomRacerPlan({ letter: r.letter, text: r.plan })}
+                onClick={() => setZoomRacerPlan({ title: t('raceZoomPlanTitle', { letter: r.letter }), text: r.plan })}
                 className="rounded-md border border-line bg-bg-input px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >
                 {t('raceRacerPlanChip', { letter: r.letter })}
@@ -453,7 +462,7 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
       )}
       {zoomRacerPlan && (
         <ArtifactZoom
-          title={t('raceZoomPlanTitle', { letter: zoomRacerPlan.letter })}
+          title={zoomRacerPlan.title}
           text={zoomRacerPlan.text}
           onClose={() => setZoomRacerPlan(null)}
         />
@@ -645,7 +654,10 @@ function ReviewStep({
               onClick={() => void submitFinalize(false)}
               className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
             >
-              <Check size={14} /> {t('raceFinalize')}
+              <Check size={14} />{' '}
+              {RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].finalizeAs === 'done_plan'
+                ? t('raceFinalizePlanOnly')
+                : t('raceFinalize')}
             </button>
           </div>
           {finalizeConflict && (
