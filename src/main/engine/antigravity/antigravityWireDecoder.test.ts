@@ -58,6 +58,9 @@ describe('antigravityWireDecoder (pure wire -> CanonicalFrame)', () => {
     });
     expect(settled.toolFrame.mode).toBe('snapshot');
     expect(settled.toolFrame.status).toBe('completed');
+    // 终态未带新标题时 omit toolFrame.title（防 ToolCardController 对已清洗标题二次剥壳），保留 effectiveTitle 供适配器跟踪
+    expect(settled.toolFrame.title).toBeUndefined();
+    expect(settled.effectiveTitle).toBe('Write file');
     expect(validateCanonicalFrame(settled.toolFrame)).toEqual({ ok: true });
   });
 

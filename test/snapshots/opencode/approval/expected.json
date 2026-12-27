@@ -20,7 +20,7 @@
   },
   {
     "content": {
-      "text": "<text:length=21>"
+      "command": "<text:length=21>"
     },
     "status": "in_progress",
     "title": "<text:length=21>",
@@ -61,6 +61,7 @@
   },
   {
     "content": {
+      "command": "<text:length=21>",
       "text": "<text:length=17>"
     },
     "status": "completed",

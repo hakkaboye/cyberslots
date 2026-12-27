@@ -260,7 +260,7 @@ export class OmpAdapter
       bgLedger: this.bgLedger,
       emitFrame: (frame) => this.kernel.applyIntent(frame),
       getSpawnGen: () => this.spawnGen,
-      getToolTitle: (toolCallId) => this.turnLifecycle.toolTitles.get(toolCallId),
+      getToolTitle: (toolCallId) => this.kernel.getToolCard(toolCallId)?.title,
       findViewByEngineId: (id) => this.subagentBatch.findViewByEngineId(id),
       getSubagents: () => this.subagentBatch.subagents.values(),
       isAmbiguousId: (id) => this.subagentBatch.ambiguousIds.has(id),

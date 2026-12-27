@@ -4080,7 +4080,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4237,7 +4237,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4401,6 +4401,85 @@
         "filesSha256": "dc132c7914bcb2b3ec2e8ae4b91c8cacaeb3463e606f359a381a62a415d934d9"
       },
       "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "omp",
+      "version": "19.8.11",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "dd8bd72a4a62183dc8c37691e7edc2eea7169ef7ee9c8286b1f9d4a97011540d",
+      "recordedAt": "2026-12-27T06:09:37.154Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: approval/plan/shell/shell-error expected.json refreshed after bash title fallback to args.command (raw content.command preserved, shell stdout blocked from title)."
+      ],
+      "revision": {
+        "gitHead": "808bb6f00dcabd0f332fd52ef194495e15060bed",
+        "dirty": true,
+        "filesSha256": "7d0da14fc311b431b6cd7a1545b1000673eaa95ea329acd800b996f79d167cc3"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.6.7",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "1d3ac197a2b7f0e6bdd542ef5937c2a357f92010ee5bb33d3d2c638ef4686c4b",
+      "recordedAt": "2026-12-27T06:09:37.154Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background：in:ws:session.tool.progress 与 in:ws:session.tool.success 的 $.data.metadata.toolCalls[].input.limit 为数值型可选工具入参；run1/run5 方差仅 $.data.metadata.toolCalls[].input.namespace 1 处，小于基线 2 处。question-free-text：in:ws:form.created 的 $.data.form.fields[].options[] 与 in:ws:session.tool.called 的 $.data.input.questions[].options[] 为 custom:true 的加性候选，opencodeFormFlow 已映射 label/description/value；无删除、类型变化或未分类帧。",
+        "accepted-review: approval/background/basic-turn/cancel/capability-probe/compact/edit/plan/question/question-free-text/question-multi/resume/shell/shell-error/steer/steer-ack/steer-cancel/subagent/todowrite 共19场景 drive=ok 且 runtimeInvariantViolations=0；逐场景审阅 expected：toolCallId/requestId 为上游 Identifier 动态值，used/usage 为真实 token 波动，thinking.delta/text.delta 数量与位置为模型输出变化，question-free-text 的 options[0] 是 custom:true 的可选建议且自由文本回喂成功，工具/审批/提问/子代理卡与 turn.ended 均正常；cancel 仅 _mergedLength 值变化。",
+        "accepted-review: approval/shell/shell-error expected.json refreshed after input.command moved from content.text to content.command and retained across terminal output updates; execute sandbox tool unchanged."
+      ],
+      "revision": {
+        "gitHead": "808bb6f00dcabd0f332fd52ef194495e15060bed",
+        "dirty": true,
+        "filesSha256": "9d225f9b6c87c75886cf65c04ccc76a82487f9377f07ecb9018c9cc9e5b09dc6"
+      },
+      "rollbackCompatible": true,
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"

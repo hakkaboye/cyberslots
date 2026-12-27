@@ -773,4 +773,164 @@ describe('OmpTurnLifecycle', () => {
       expect(msg!.content?.text).toBe(item.result);
     }
   });
+
+  it('uses cleaned shell command as title when bash has no intent, keeps raw content.command, and locks against stdout overwrite', () => {
+    const { tl, events } = setup();
+    tl.openTurn(false);
+
+    const rawSameCwd = 'cd /tmp/project && echo DIST_OK';
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-cwd',
+      toolName: 'bash',
+      args: { command: rawSameCwd },
+    });
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-bash-cwd',
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: 'DIST_OK' }] },
+      isError: false,
+    });
+
+    const rawOtherCwd = 'cd /other/dir && ls -la';
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-other',
+      toolName: 'bash',
+      args: { command: rawOtherCwd },
+    });
+
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-intent',
+      toolName: 'bash',
+      intent: '检查构建产物',
+      args: { command: rawSameCwd },
+    });
+
+    const rawMultiline = 'pwsh -Command "cd /tmp/project\necho line2"';
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-multi',
+      toolName: 'bash',
+      args: { command: rawMultiline },
+    });
+
+    let folded: UnifiedMessage[] = [];
+    for (const ev of events) {
+      folded = foldMessages(folded, ev, { now: () => 1 });
+    }
+    const cardOf = (id: string) =>
+      folded.find(
+        (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === id,
+      );
+
+    expect(cardOf('tc-bash-cwd')).toMatchObject({
+      title: 'echo DIST_OK',
+      content: { command: rawSameCwd, text: 'DIST_OK' },
+    });
+    expect(cardOf('tc-bash-other')).toMatchObject({
+      title: rawOtherCwd,
+      content: { command: rawOtherCwd },
+    });
+    expect(cardOf('tc-bash-intent')).toMatchObject({
+      title: '检查构建产物',
+      content: { command: rawSameCwd },
+    });
+    expect(cardOf('tc-bash-multi')).toMatchObject({
+      title: 'echo line2',
+      content: { command: rawMultiline },
+    });
+
+    // orphan shell update/end 不许拿 stdout 首行充当卡标题或后台 railTitle，回落工具名
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-bash-orphan',
+      toolName: 'bash',
+      partialResult: {
+        content: [{ type: 'text', text: 'secret stdout line\nmore' }],
+        details: { async: { jobId: 'job-bash-orphan', state: 'running', type: 'shell' } },
+      },
+    });
+    const orphanBg = events.find(
+      (e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> =>
+        e.type === 'background.task.upsert' && e.task.link?.toolCallId === 'tc-bash-orphan',
+    );
+    expect(orphanBg?.task.title).toBe('bash');
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-bash-orphan',
+      toolName: 'bash',
+      result: { content: [{ type: 'text', text: 'secret stdout end' }] },
+      isError: false,
+    });
+
+    // end 之后迟到的 shell update 不得覆写锁定标题
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-bash-cwd',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text: 'late stdout chunk' }] },
+    });
+
+    // 大小写不敏感 pwsh / shell + args.cmd 原文不 trim
+    const rawPadded = '  cd /tmp/project && echo PAD  ';
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-pwsh-cmd',
+      toolName: 'Pwsh',
+      args: { cmd: rawPadded },
+    });
+
+    // 无 args/intent 开卡的 bash 在 update/end 省略 toolName 时仍按已登记卡 toolName 阻止 stdout 泄漏到 title
+    tl.onToolStart({
+      type: 'tool_execution_start',
+      toolCallId: 'tc-bash-notoolname',
+      toolName: 'bash',
+    });
+    tl.onToolUpdate({
+      type: 'tool_execution_update',
+      toolCallId: 'tc-bash-notoolname',
+      partialResult: { content: [{ type: 'text', text: 'must not become title' }] },
+    });
+
+    let foldedAfter: UnifiedMessage[] = [];
+    for (const ev of events) {
+      foldedAfter = foldMessages(foldedAfter, ev, { now: () => 1 });
+    }
+    const cardAfter = (id: string) =>
+      foldedAfter.find(
+        (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolCallId === id,
+      );
+    expect(cardAfter('tc-bash-orphan')).toMatchObject({
+      title: 'bash',
+      content: { text: 'secret stdout end' },
+    });
+    expect(cardAfter('tc-bash-cwd')).toMatchObject({
+      title: 'echo DIST_OK',
+      content: { command: rawSameCwd },
+    });
+    expect(cardAfter('tc-pwsh-cmd')).toMatchObject({
+      title: 'echo PAD',
+      content: { command: rawPadded },
+    });
+    expect(cardAfter('tc-bash-notoolname')?.title).toBe('bash');
+  });
+
+  it('batchTaskParents onToolEnd keeps early-return order without opening extra turn or emitting parent kernel card', () => {
+    const { tl, events, batch } = setup();
+    batch.batchTaskParents.add('tc-batch-parent');
+    const syncSpy = vi.spyOn(batch, 'syncBatchMembersFromAck');
+    tl.onToolEnd({
+      type: 'tool_execution_end',
+      toolCallId: 'tc-batch-parent',
+      toolName: 'task',
+      result: { content: [{ type: 'text', text: 'batch done' }] },
+      isError: false,
+    });
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === 'tool.upsert' && e.toolCallId === 'tc-batch-parent')).toBe(false);
+    expect(events.some((e) => e.type === 'turn.started')).toBe(false);
+  });
 });

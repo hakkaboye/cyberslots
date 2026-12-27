@@ -463,6 +463,7 @@ export class AntigravityAdapter
         this.upsertTool(update, isUpdate, extraContent, forcedStatus),
       getCommandArg: (callId) =>
         str(this.core.toolArgs.get(callId)?.CommandLine) ?? str(this.core.toolArgs.get(callId)?.command),
+      getCwd: () => this.opts.cwd,
       listOpenExecuteTools: () => {
         const openTools: OpenExecuteToolSummary<ToolCallStatus>[] = [];
         for (const id of this.turnToolCallIds) {
@@ -2165,7 +2166,7 @@ export class AntigravityAdapter
       this.kernel.applyIntent({ kind: 'plan.document', turnId, text: planText });
     }
     const status = decoded.toolFrame.status;
-    const effectiveTitle = decoded.toolFrame.title ?? id;
+    const effectiveTitle = decoded.effectiveTitle ?? id;
     const effectiveKind = decoded.toolFrame.toolKind;
     this.turnWatchdog.feed();
     if (!isTerminal(status)) {
