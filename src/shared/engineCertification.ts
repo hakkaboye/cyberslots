@@ -37,7 +37,7 @@ import type { EngineId } from './types';
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: ['0.3.0-rc.5'],
-  kimi: [],
+  kimi: ['2.11.0'],
   omp: ['19.8.11'],
   claude: ['2.1.357'],
   codex: ['0.177.4'],
@@ -54,9 +54,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 };
 
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
-export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
-  kimi: ['2.11.0'],
-};
+export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {};
 
 let probationEnabledOverride: boolean | undefined;
 

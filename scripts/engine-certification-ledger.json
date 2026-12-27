@@ -4368,8 +4368,42 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.11.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "7b9f5a294ef65780a023baad3f7b7fba1ecdd22ccabf67dbfb119edb00f61997",
+      "recordedAt": "2026-12-26T12:25:40.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [],
+      "revision": {
+        "gitHead": "87cc6261bbe3f2bf8a0cd2b86aa1f16928827831",
+        "dirty": true,
+        "filesSha256": "dc132c7914bcb2b3ec2e8ae4b91c8cacaeb3463e606f359a381a62a415d934d9"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
     }
   ]
 }
