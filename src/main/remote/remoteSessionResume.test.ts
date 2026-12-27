@@ -275,4 +275,138 @@ describe('RemoteSessionResume 跨端契约统一真源与 sync 元数据保留',
     const tools = res.events.filter((e) => e.method === 'session.toolActivity');
     expect(tools.map((e) => (e.params as { kind: string }).kind)).toEqual(['browser', 'computer']);
   });
+
+  it('终态 session.taskProgress 剥离大 transcript 入回放环（不触发 128KiB 清环）、同卡去重且保留 session.invalidate', () => {
+    const resume = new RemoteSessionResume();
+    const start = resume.currentCursor();
+
+    // 非终态（含 running）仍只折叠为 session.invalidate
+    resume.recordBroadcast('session.taskProgress', { sessionId: 's1', messageId: 'm1', status: 'in_progress', line: 'step 1' });
+    resume.recordBroadcast('session.taskProgress', { sessionId: 's1', messageId: 'm1', status: 'running', line: 'step 2' });
+    // 终态携带 200 KiB 大 transcript：整字段剥离后轻量入环，绝不清空回放环
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'completed',
+      durationMs: 1000,
+      transcript: [{ seq: 1, kind: 'text', text: 'x'.repeat(200_000), ts: 1 }],
+    });
+    // 同卡二次终态更新 + 第二张独立卡终态
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'completed',
+      durationMs: 2000,
+      subagent: { stats: { totalToolUseCount: 115 } },
+    });
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm2',
+      status: 'failed',
+      durationMs: 500,
+    });
+
+    const res = resume.negotiate(start);
+    expect(res.status).toBe('replayed');
+    if (res.status !== 'replayed' || !res.events) return;
+    expect(res.events).toEqual([
+      {
+        method: 'session.taskProgress',
+        params: {
+          sessionId: 's1',
+          messageId: 'm1',
+          status: 'completed',
+          durationMs: 2000,
+          subagent: { stats: { totalToolUseCount: 115 } },
+        },
+      },
+      { method: 'session.invalidate', params: { sessionId: 's1' } },
+      {
+        method: 'session.taskProgress',
+        params: {
+          sessionId: 's1',
+          messageId: 'm2',
+          status: 'failed',
+          durationMs: 500,
+        },
+      },
+    ]);
+  });
+
+  it('hidden 连接放行轻量终态 session.taskProgress 但仍登记 dirtySessionIds；超 16KiB 重型终态与运行态继续抑制', () => {
+    const resume = new RemoteSessionResume();
+    resume.setConnHidden('r0:c1', true);
+
+    // 轻量终态：放行（return false），但必须记录 dirtySessionIds 保证回前台拉权威快照
+    expect(
+      resume.shouldSuppressForHiddenConn('r0:c1', 'session.taskProgress', {
+        sessionId: 's-compact',
+        messageId: 'm1',
+        status: 'completed',
+        durationMs: 900,
+      }),
+    ).toBe(false);
+    // 重型终态（>16 KiB transcript）：仍抑制防慢消费者积压，同时记 dirty
+    expect(
+      resume.shouldSuppressForHiddenConn('r0:c1', 'session.taskProgress', {
+        sessionId: 's-heavy',
+        messageId: 'm2',
+        status: 'completed',
+        transcript: [{ seq: 1, kind: 'text', text: 'y'.repeat(20_000), ts: 1 }],
+      }),
+    ).toBe(true);
+    // 非终态 running / in_progress：继续抑制
+    expect(
+      resume.shouldSuppressForHiddenConn('r0:c1', 'session.taskProgress', {
+        sessionId: 's-running',
+        messageId: 'm3',
+        status: 'running',
+      }),
+    ).toBe(true);
+
+    const exit = resume.setConnHidden('r0:c1', false);
+    expect(exit.dirtySessionIds.sort()).toEqual(['s-compact', 's-heavy', 's-running']);
+  });
+
+  it('同卡重开（Wave 2 / runEpoch 重试）驱逐回放环内已过时的 Wave 1 终态条目，不影响其他卡片', () => {
+    const resume = new RemoteSessionResume();
+    const start = resume.currentCursor();
+
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-reopen',
+      status: 'completed',
+      wave: 1,
+    });
+    const afterWave1 = resume.currentCursor();
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-other',
+      status: 'completed',
+    });
+    // m-reopen 进入 Wave 2 运行态：必须从环中驱逐较早的 Wave 1 completed
+    resume.recordBroadcast('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-reopen',
+      status: 'in_progress',
+      wave: 2,
+    });
+
+    const res = resume.negotiate(start);
+    expect(res.status).toBe('replayed');
+    if (res.status !== 'replayed' || !res.events) return;
+    expect(res.events).toEqual([
+      { method: 'session.taskProgress', params: { sessionId: 's1', messageId: 'm-other', status: 'completed' } },
+      { method: 'session.invalidate', params: { sessionId: 's1' } },
+    ]);
+
+    // 从 Wave 1 完成瞬间游标断线重连：环内 seq 存在被驱逐空洞时仍必须连续返回 replayed 而非 stale
+    const resAfterW1 = resume.negotiate(afterWave1);
+    expect(resAfterW1.status).toBe('replayed');
+    if (resAfterW1.status !== 'replayed' || !resAfterW1.events) return;
+    expect(resAfterW1.events).toEqual([
+      { method: 'session.taskProgress', params: { sessionId: 's1', messageId: 'm-other', status: 'completed' } },
+      { method: 'session.invalidate', params: { sessionId: 's1' } },
+    ]);
+  });
 });

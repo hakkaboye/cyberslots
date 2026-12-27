@@ -125,7 +125,6 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
       : deniedAck(a?.sessionId));
   handle(IPC.webSetBounds, (e, a: { sessionId: string; rect: Electron.Rectangle | null }) => {
     if (!a || !assertMainWindow(auth(), e.sender, IPC.webSetBounds)) return;
-    if (a.rect) service.touch(a.sessionId);
     service.setBounds(a.sessionId, a.rect);
   });
   handle(IPC.webFreezeFrame, (e, a: { sessionId: string }): Promise<string | null> => {

@@ -6,7 +6,7 @@
  * 双端 Composer 依据真实会话能力动态隐藏，设置页仅给出派生出的短能力标注。
  */
 
-import { ENGINE_IDS } from './engines';
+import { BUILT_IN_ENGINE_IDS } from './engines';
 import {
   engineDisplayLabel,
   normalizeEngineId,
@@ -520,7 +520,7 @@ export function resolveComposerActionEngineSupport(action: ComposerActionId): Co
   const unsupportedEngines: EngineId[] = [];
   const conditionalEngines: EngineId[] = [];
 
-  for (const engine of ENGINE_IDS) {
+  for (const engine of BUILT_IN_ENGINE_IDS) {
     if (isEngineListedForSettingsAction(engine, action)) {
       supportedEngines.push(engine);
       if (action === 'plan' && engineSupportsAgentPreset(engine)) {
@@ -743,7 +743,7 @@ export function migrateLegacyComposerLayout(
       if (id && !orderedEngines.includes(id)) orderedEngines.push(id);
     }
   }
-  for (const id of ENGINE_IDS) {
+  for (const id of BUILT_IN_ENGINE_IDS) {
     if (!orderedEngines.includes(id)) orderedEngines.push(id);
   }
 

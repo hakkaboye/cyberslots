@@ -391,6 +391,7 @@ export const CAPABILITY_FACE_CANARY_TESTS = Object.freeze({
       dsh: 'DSH：',
       pi: 'Pi：',
       antigravity: 'Antigravity：',
+      acp: 'ACP：',
     }),
   }),
 });
@@ -888,6 +889,15 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
       'stream-json system/init 握手（capabilities / tools / slash_commands / skills / permissionMode）',
     ]),
   }),
+  acp: Object.freeze({
+    kind: 'closed-source',
+    changelogUrl: 'https://github.com/agentclientprotocol/agent-client-protocol/releases',
+    changelogNote: '通用自定义 ACP v1 适配器面向用户自配本地 ACP CLI（如 qoderclicn / codebuddy），以 ACP 协议规范发布说明与各目标 CLI 实测为准',
+    cliProbes: Object.freeze([
+      'JSON-RPC initialize 握手（protocolVersion / agentCapabilities.loadSession / promptCapabilities.image）',
+      '显式会话检查 session/new（区分 session-ready 与 -32000 鉴权缺失）',
+    ]),
+  }),
 });
 
 /** 解析指定引擎的上游核查来源（只返回相对路径与是否检出，不泄露本机绝对路径）。 */
@@ -1202,12 +1212,12 @@ export function checkSettingSwitchAuditConsistency(options = {}) {
   }
 
   let settingSource = options.settingSwitchEffectSource;
-  if (settingSource === undefined) {
+  if (settingSource === undefined && platformDefaults.effort !== undefined) {
     const settingPath = options.settingSwitchEffectFile ?? PATHS.settingSwitchEffectFile;
     if (existsSync(settingPath)) settingSource = readFileSync(settingPath, 'utf8');
   }
   const platformEffort = settingSource !== undefined ? parsePlatformEffortSwitchEffect(settingSource) : undefined;
-  if (settingSource !== undefined && platformEffort === undefined) {
+  if (platformDefaults.effort !== undefined && settingSource !== undefined && platformEffort === undefined) {
     errors.push('未能从 settingSwitchEffect.ts 解析 EFFORT_SWITCH_EFFECT（fail-closed）');
   }
   if (platformDefaults.effort !== undefined && isSettingSwitchHot('effort', platformEffort)) {

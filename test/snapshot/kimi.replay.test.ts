@@ -649,13 +649,20 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
   }
   if (!promptText) throw new Error(`${scenario}: 录制缺少 prompt 出站正文占位`);
 
-  // steer：同一回合的第二次 POST /prompts（第一次是 prompt 本身）。
-  const promptPosts = frames
+  // steer：旧代是同一回合的第二次 POST /prompts（第一次是 prompt 本身），
+  // 2.11 起改为 PUT /prompts/:promptId 更新在途输入，正文仍在 content[0].text。
+  const outHttp = frames
     .map(asRecord)
     .filter((envelope) => envelope?.channel === 'http' && envelope.direction === 'out')
     .map((envelope) => asRecord(envelope?.payload))
-    .filter((payload) => payload?.method === 'POST' && String(payload.url ?? '').endsWith('/prompts'));
-  const steerBody = asRecord(asRecord(promptPosts[1])?.body);
+    .filter((payload): payload is Record<string, unknown> => payload !== undefined);
+  const promptPosts = outHttp.filter(
+    (payload) => payload.method === 'POST' && String(payload.url ?? '').endsWith('/prompts'),
+  );
+  const steerPut = outHttp.find(
+    (payload) => payload.method === 'PUT' && /\/prompts\/[^/]+$/.test(String(payload.url ?? '')),
+  );
+  const steerBody = asRecord(steerPut ? steerPut.body : promptPosts[1]?.body);
   const steerContent = Array.isArray(steerBody?.content) ? asRecord(steerBody!.content[0]) : undefined;
   const steerText = asString(steerContent?.text);
 
@@ -932,7 +939,7 @@ async function runScenario(
   // 等 prompt POST 响应被适配器消费（active.promptId 落地），再放 WS 完成帧。
   await new Promise<void>((resolve) => setTimeout(resolve, 20));
 
-  // steer 场景：回合已 active，按录制的第二次 POST /prompts 注入补充指令。
+  // steer 场景：回合已 active，按录制的第二次 POST /prompts（或 2.11 的 PUT /prompts/:id）注入补充指令。
   if (scenario === 'steer') {
     if (data.steerText === undefined) throw new Error('steer: 录制缺少第二次 POST /prompts');
     const accepted = await rig.driver.steer(data.steerText, undefined, 'kimi-steer-replay');

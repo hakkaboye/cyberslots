@@ -43,7 +43,7 @@ export interface UseJumpLockResult {
   pagingOlder: boolean;
   cancelJump: (reason: JumpReason) => void;
   clearAllJumpFlash: () => void;
-  assertJumpPosition: () => void;
+  assertJumpPosition: (alreadyCompensatedDelta?: number) => void;
   beginJumpToMessage: (messageId: string, opts?: { align?: JumpAlign; pagingOlder?: boolean }) => boolean;
   handleJumpToTurn: (msgId: string, align?: JumpAlign) => Promise<void>;
   handleJumpToQuestion: (msgId: string) => void;
@@ -66,11 +66,13 @@ export function useJumpLock({
     loadingOlderRef,
     olderInFlightRef,
     pendingOlderLoadRef,
+    pendingScrollOlderLoadRef,
     windowCommitPinRef,
     stickToBottomRef,
     switchGuardRef,
     lastScrollTopRef,
     lastScrollHeightRef,
+    programmaticScrollTopRef,
     nearSettleTimerRef,
     nearSettleTopRef,
     nearSettleHeightRef,
@@ -198,9 +200,11 @@ export function useJumpLock({
     if (target == null) return;
     if (Math.abs(el.scrollTop - target) > 0.5) {
       el.scrollTop = target;
+      programmaticScrollTopRef.current = el.scrollTop;
       lastScrollTopRef.current = el.scrollTop;
+      jumpLockRef.current.lastTop = el.scrollTop;
     }
-    scrollCallbacksRef.current.sampleViewAnchor();
+    scrollCallbacksRef.current.syncViewAnchorNow();
   };
 
   /** 事务收尾：归零状态并交还滚动状态机（第 5 步）。 */
@@ -218,6 +222,7 @@ export function useJumpLock({
     setJumping(false);
     setPagingOlder(false);
     lock.phase = 'idle';
+    lock.direction = 'unknown';
     lock.messageId = '';
     lock.aimTop = null;
     lock.aimHeight = 0;
@@ -226,6 +231,7 @@ export function useJumpLock({
     lock.missingSince = 0;
     lock.askedOlder = false;
     lock.pagingOlder = false;
+    lock.pagingDone = false;
     // 高亮**不在这里摘**：旧节点的脉冲由它自己的定时器收尾（各闪各的 2s，与旧观感一致），
     // 只归零句柄即可 —— 节点级定时器已按节点记账，不存在「句柄丢了没人摘」的泄漏。
     // 真正要清扫的是卸载/切会话（节点即将丢弃，见 clearAllJumpFlash）。
@@ -236,18 +242,29 @@ export function useJumpLock({
     lastScrollTopRef.current = null;
     lastScrollHeightRef.current = null;
     downwardAccumRef.current = 0;
-    // 后台暖加载的释放恢复：飞行期被闸门挡下的自动续载意图在此一次性放行
+    // 后台暖加载与被闸停的滚动预取释放恢复：先收状态，待最终对齐后再按实况放行
+    const hadPendingAuto = pendingOlderLoadRef.current;
+    const hadPendingScroll = pendingScrollOlderLoadRef.current;
     if (reason !== 'restart') {
-      if (reason === 'hidden' || reason === 'session-switch' || reason === 'unmount') {
-        pendingOlderLoadRef.current = false;
-      } else if (pendingOlderLoadRef.current) {
-        pendingOlderLoadRef.current = false;
-        const w = windowRef.current;
-        if (queueAutoLoad && w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
-          queueAutoLoad(0);
-        }
-      }
+      pendingOlderLoadRef.current = false;
+      pendingScrollOlderLoadRef.current = false;
     }
+    const resumePendingLoads = (elNow: HTMLElement | null): void => {
+      if (reason === 'restart' || reason === 'hidden' || reason === 'session-switch' || reason === 'unmount') return;
+      const w = windowRef.current;
+      if (w.sessionId !== sessionId || document.visibilityState === 'hidden') return;
+      if (hadPendingAuto && queueAutoLoad && shouldAutoWarmOlder(w)) {
+        queueAutoLoad(0);
+      } else if (
+        hadPendingScroll &&
+        reason !== 'scroll-bottom' &&
+        elNow &&
+        elNow.scrollTop < 80 &&
+        hasOlderMessages(w, minStart)
+      ) {
+        void loadOlder({ trigger: 'scroll' });
+      }
+    };
     if (
       reason === 'user-intent' ||
       reason === 'scroll-bottom' ||
@@ -260,24 +277,31 @@ export function useJumpLock({
       // 切会话按旧会话位置缓存处理，卸载/切后台不触发渲染副作用。
       // **'hidden' 必须在早退清单内**：否则会走下面的 done 收尾，把「切后台那一刻飞行
       // 半程的 ratio」写进 scrollCache（位置保真回归）。落点落盘只 sanction 自然结束（'done'）。
+      resumePendingLoads(listRef.current);
       return;
     }
     const el = listRef.current;
-    if (!el) return;
+    if (!el) {
+      resumePendingLoads(null);
+      return;
+    }
     // 交还前最后一次对位
     if (reason === 'done') {
       const node = findJumpNode(targetId);
       if (node) snapJumpTo(el, node, align);
+      else scrollCallbacksRef.current.syncViewAnchorNow();
     }
     // 保持离底（绝不回退贴底），并把最终落点写进 scrollCache
     stickToBottomRef.current = false;
     setAtBottom(false);
     saveScrollPos(sessionId, el, false);
+    resumePendingLoads(el);
   };
   cancelJumpRef.current = cancelJump;
 
   const finishJumpPaging = (lock: JumpLock, el: HTMLElement, now = performance.now()): void => {
     lock.pagingOlder = false;
+    lock.pagingDone = false;
     setPagingOlder(false);
     lock.startedAt = now;
     lock.phase = 'flight';
@@ -297,8 +321,8 @@ export function useJumpLock({
     }
   };
 
-  /** 内容把目标挪走 / 动画被腰斩：重新起一次平滑动画（重定向有上限）。 */
-  const retargetJump = (): void => {
+  /** 内容把目标挪走 / 动画被腰斩：同帧先补齐目标上方未补偿位移再续飞，防上冲回拉。 */
+  const retargetJump = (compensateDelta = 0): void => {
     const lock = jumpLockRef.current;
     const el = listRef.current;
     if (!lock.active || lock.phase !== 'flight' || !el) return;
@@ -306,23 +330,55 @@ export function useJumpLock({
     if (!node) return;
     const target = jumpTargetFor(el, node, lock.align);
     if (target == null) return;
-    const distance = Math.abs(el.scrollTop - target);
+    const hasComp = Number.isFinite(compensateDelta) && Math.abs(compensateDelta) >= 0.5;
+    const projectedTop = hasComp ? clampJumpTop(el, el.scrollTop + compensateDelta) : el.scrollTop;
+    // 向上跳严禁停在目标上方后再向下回拉（如前插折拢/补偿欠补把 scrollTop 推过 target）：
+    // 在同帧 layout pass / tick 内直接钉到 target，避免画出「冲过头又拉回来」的反向轨迹。
+    if (lock.direction === 'up' && projectedTop < target - 2) {
+      if (Math.abs(el.scrollTop - target) > 0.5) {
+        el.scrollTop = target;
+        programmaticScrollTopRef.current = el.scrollTop;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      lock.lastTop = el.scrollTop;
+      lock.stableFrames += 1;
+      lock.stallFrames = 0;
+      scrollCallbacksRef.current.syncViewAnchorNow();
+      return;
+    }
+    const distance = Math.abs(projectedTop - target);
     if (distance <= JUMP_TOLERANCE_PX) {
+      if (hasComp && Math.abs(el.scrollTop - projectedTop) >= 0.5) {
+        el.scrollTop = projectedTop;
+        programmaticScrollTopRef.current = el.scrollTop;
+        lastScrollTopRef.current = el.scrollTop;
+        lock.lastTop = el.scrollTop;
+        scrollCallbacksRef.current.syncViewAnchorNow();
+      }
       lock.stableFrames += 1;
       return;
     }
     const withinWindow = performance.now() - lock.startedAt < (JUMP_FLIGHT_MS * 2) / 3;
     if (!withinWindow || distance < JUMP_INSTANT_PX || lock.retargets >= JUMP_MAX_RETARGETS) {
-      el.scrollTop = target;
+      if (Math.abs(el.scrollTop - target) > 0.5) {
+        el.scrollTop = target;
+        programmaticScrollTopRef.current = el.scrollTop;
+      }
       lastScrollTopRef.current = el.scrollTop;
-      scrollCallbacksRef.current.sampleViewAnchor();
+      lock.lastTop = el.scrollTop;
+      scrollCallbacksRef.current.syncViewAnchorNow();
       return;
+    }
+    if (hasComp && Math.abs(el.scrollTop - projectedTop) >= 0.5) {
+      el.scrollTop = projectedTop;
+      programmaticScrollTopRef.current = el.scrollTop;
     }
     lock.retargets += 1;
     lock.stableFrames = 0;
     lock.stallFrames = 0;
     el.scrollTo({ top: target, behavior: 'smooth' });
     lastScrollTopRef.current = el.scrollTop;
+    lock.lastTop = el.scrollTop;
   };
 
   const jumpTick = (): void => {
@@ -338,9 +394,12 @@ export function useJumpLock({
     const now = performance.now();
     const node = findJumpNode(lock.messageId);
     if (!node) {
-      if (lock.pagingOlder) {
+      if (lock.pagingOlder && !lock.pagingDone) {
         scheduleJumpTick();
         return;
+      }
+      if (lock.pagingOlder && lock.pagingDone) {
+        finishJumpPaging(lock, el, now);
       }
       // 目标缺失（窗口被 refetch 换源 / 还没前插到）：下一帧重试；持续约 300ms 仍缺失
       // 才补一页历史续命（与既有 searchHighlight 重试模式一致），此后继续重试到 hold 结束。
@@ -383,14 +442,20 @@ export function useJumpLock({
       scheduleJumpTick();
       return;
     }
-    const drift = base != null && prevAim != null ? Math.abs(base - prevAim) : 0;
+    const driftDelta = base != null && prevAim != null ? base - prevAim : 0;
+    const drift = Math.abs(driftDelta);
+    const canCompensate =
+      base != null && prevAim != null && drift >= JUMP_DRIFT_MIN_PX && prevAim <= el.scrollTop + JUMP_TOP_PAD + 4;
     const distance = Math.abs(el.scrollTop - target);
     const elapsed = now - lock.startedAt;
     if (lock.phase === 'flight' && elapsed >= JUMP_FLIGHT_MS) {
       // 飞行硬上限到点：一次瞬时校正强制收口（系统级打断平滑动画的确定性兜底）。
-      el.scrollTop = target;
+      if (Math.abs(el.scrollTop - target) > 0.5) {
+        el.scrollTop = target;
+        programmaticScrollTopRef.current = el.scrollTop;
+      }
       lastScrollTopRef.current = el.scrollTop;
-      scrollCallbacksRef.current.sampleViewAnchor();
+      scrollCallbacksRef.current.syncViewAnchorNow();
       lock.stableFrames += 1;
       if (lock.stableFrames >= JUMP_STABLE_FRAMES) {
         lock.phase = 'hold';
@@ -403,7 +468,14 @@ export function useJumpLock({
       return;
     }
     if (lock.phase === 'flight') {
-      if (distance <= JUMP_TOLERANCE_PX) {
+      if (canCompensate) {
+        // 目标上方未补偿的异步高度变化（图片/Mermaid/HTML 预览/慢速工具卡）：先同帧补偿再续飞。
+        retargetJump(driftDelta);
+        lock.stallFrames = 0;
+      } else if (lock.direction === 'up' && el.scrollTop < target - JUMP_TOLERANCE_PX) {
+        retargetJump(0);
+        lock.stallFrames = 0;
+      } else if (distance <= JUMP_TOLERANCE_PX) {
         lock.stableFrames += 1;
         if (lock.stableFrames >= JUMP_STABLE_FRAMES) {
           // 稳定 3 帧 = 落定：进入 1.5s 抗漂移 hold，到点释放并落盘。
@@ -422,12 +494,15 @@ export function useJumpLock({
         if (drift >= JUMP_DRIFT_MIN_PX || lock.stallFrames >= JUMP_STALL_FRAMES) {
           if (!retargetWindowOpen || lock.retargets >= JUMP_MAX_RETARGETS || distance < JUMP_INSTANT_PX) {
             // 平滑动画被系统级打断（滚动手势/合成器）或重定向预算耗尽：一次瞬时校正收口。
-            el.scrollTop = target;
+            if (Math.abs(el.scrollTop - target) > 0.5) {
+              el.scrollTop = target;
+              programmaticScrollTopRef.current = el.scrollTop;
+            }
             lastScrollTopRef.current = el.scrollTop;
-            scrollCallbacksRef.current.sampleViewAnchor();
+            scrollCallbacksRef.current.syncViewAnchorNow();
           } else {
             // 内容把目标整体挪走（前插/图片回包/折叠）：结构性重定向吸收漂移。
-            retargetJump();
+            retargetJump(0);
           }
           lock.stallFrames = 0;
         }
@@ -436,14 +511,15 @@ export function useJumpLock({
     } else if (distance > 0.5) {
       // settle/hold：只瞬时对齐，不再起新动画。
       el.scrollTop = target;
+      programmaticScrollTopRef.current = el.scrollTop;
       lastScrollTopRef.current = el.scrollTop;
-      if (drift >= JUMP_DRIFT_MIN_PX) scrollCallbacksRef.current.sampleViewAnchor();
+      if (drift >= JUMP_DRIFT_MIN_PX) scrollCallbacksRef.current.syncViewAnchorNow();
     }
     scheduleJumpTick();
   };
 
-  /** 内容高度变化时的对齐入口（RO / 前插补偿调用）：飞行中重定向、hold 中瞬时对齐。 */
-  const assertJumpPosition = (): void => {
+  /** 内容高度变化时的对齐入口（RO / 前插补偿调用）：飞行中补偿重定向、hold 中瞬时对齐。 */
+  const assertJumpPosition = (alreadyCompensatedDelta = 0): void => {
     const lock = jumpLockRef.current;
     if (!lock.active) return;
     const el = listRef.current;
@@ -468,9 +544,35 @@ export function useJumpLock({
     lock.aimHeight = node.offsetHeight;
     const target = jumpTargetForTop(el, base, lock.aimHeight, lock.align);
     const aimed = prevAim == null ? null : jumpTargetForTop(el, prevAim, prevHeight, lock.align);
-    if (aimed != null && Math.abs(target - aimed) < JUMP_DRIFT_MIN_PX) return; // 瞄准点未变：不重定向
-    if (lock.phase === 'flight') retargetJump();
-    else snapJumpTo(el, node, lock.align);
+    const overshotUpward = lock.phase === 'flight' && lock.direction === 'up' && el.scrollTop < target - 2;
+    if (
+      aimed != null &&
+      Math.abs(target - aimed) < JUMP_DRIFT_MIN_PX &&
+      Math.abs(alreadyCompensatedDelta) < 0.5 &&
+      !overshotUpward
+    ) {
+      return; // 瞄准点未变且无补偿打断：不重定向
+    }
+    if (lock.phase === 'flight') {
+      let compensateDelta = 0;
+      if (prevAim != null) {
+        const driftDelta = base - prevAim;
+        if (Math.abs(alreadyCompensatedDelta) < 0.5) {
+          if (Math.abs(driftDelta) >= JUMP_DRIFT_MIN_PX && prevAim <= el.scrollTop + JUMP_TOP_PAD + 4) {
+            compensateDelta = driftDelta;
+          }
+        } else {
+          const preCompScrollTop = el.scrollTop - alreadyCompensatedDelta;
+          const deficit = driftDelta - alreadyCompensatedDelta;
+          if (prevAim <= preCompScrollTop + JUMP_TOP_PAD + 4 && deficit >= JUMP_DRIFT_MIN_PX) {
+            compensateDelta = deficit;
+          }
+        }
+      }
+      retargetJump(compensateDelta);
+    } else {
+      snapJumpTo(el, node, lock.align);
+    }
   };
 
   /** 建立定位事务：清近底落定链 + 标志四连 + 高亮 + 首帧滚动。 */
@@ -516,10 +618,18 @@ export function useJumpLock({
     lock.askedOlder = false;
     const isPaging = opts.pagingOlder === true;
     lock.pagingOlder = isPaging;
+    lock.pagingDone = false;
     setPagingOlder(isPaging);
     const node = findJumpNode(messageId);
     if (node) flashJumpNode(lock, node); // 落点 + 高亮原子完成（节点缺失则由看门狗补挂）
     const target = node ? jumpTargetFor(el, node, lock.align) : null;
+    if (isPaging || !node) {
+      lock.direction = 'up';
+    } else if (target != null) {
+      lock.direction = target < el.scrollTop - 0.5 ? 'up' : target > el.scrollTop + 0.5 ? 'down' : 'unknown';
+    } else {
+      lock.direction = 'unknown';
+    }
     // **瞄准基线在起步就播种**（复用这里已经测到的坐标，不新增状态）
     if (node) {
       const base = itemTopInContent(node);
@@ -529,13 +639,21 @@ export function useJumpLock({
       }
     }
     if (target != null && Math.abs(el.scrollTop - target) < JUMP_INSTANT_PX) {
-      el.scrollTop = target; // 距离过近：直接瞬移，不起无意义的平滑动画
+      if (Math.abs(el.scrollTop - target) > 0.5) {
+        el.scrollTop = target; // 距离过近：直接瞬移，不起无意义的平滑动画
+        programmaticScrollTopRef.current = el.scrollTop;
+      }
       lastScrollTopRef.current = el.scrollTop;
+      lock.lastTop = el.scrollTop;
+      scrollCallbacksRef.current.syncViewAnchorNow();
     } else if (target != null) {
       el.scrollTo({ top: target, behavior: 'smooth' });
       lastScrollTopRef.current = el.scrollTop;
+      lock.lastTop = el.scrollTop;
+      scrollCallbacksRef.current.sampleViewAnchor();
+    } else {
+      scrollCallbacksRef.current.sampleViewAnchor();
     }
-    scrollCallbacksRef.current.sampleViewAnchor();
     scheduleJumpTick();
     return true;
   };
@@ -610,10 +728,18 @@ export function useJumpLock({
           return;
         }
         if (loaded || !hasOlderMessages(windowRef.current, minStart)) lock.askedOlder = true;
+        if (loaded && !findJumpNode(msgId)) {
+          // 目标消息已合入窗口但尚未完成 React 布局渲染：保留 pagingOlder 直到同帧
+          // useLayoutEffect([messages]) 完成前插补偿后再起表与起飞，避免过早耗掉飞行预算或记错基线。
+          lock.pagingDone = true;
+          scheduleJumpTick();
+          return;
+        }
         const el = listRef.current;
         if (el) finishJumpPaging(lock, el);
         else {
           lock.pagingOlder = false;
+          lock.pagingDone = false;
           setPagingOlder(false);
         }
         assertJumpPosition();

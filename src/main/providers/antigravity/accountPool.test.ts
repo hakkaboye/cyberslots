@@ -18,6 +18,7 @@ import {
   ANTIGRAVITY_QUOTA_CACHE_TTL_MS,
   ANTIGRAVITY_QUOTA_STALE_MAX_MS,
   AntigravityAccountPool,
+  createAntigravityRecoveryPoolPort,
   disposeAntigravityAccountPool,
   resolveAntigravitySessionAccount,
   type AntigravityAccountPoolOptions,
@@ -4675,5 +4676,309 @@ describe('AntigravityAccountPool (English localization)', () => {
     pools.push(pool4);
     const failoverRes = await pool4.findFailover(1, 'gemini-3-flash');
     expect(failoverRes).toEqual({ kind: 'exhausted' });
+  });
+
+  it('skipAutoSwitch：持久化且保持手动可用，所有自动切入链路严格略过，仍允许自动切出与登出/移除清理', async () => {
+    const root = makeRoot();
+    const cli = join(root, 'fake-skip-auto.cjs');
+    seedCredentials(root, 1);
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    const now = 500_000;
+    const makePool = (queryUsage: QueryUsage) => {
+      const p = new AntigravityAccountPool({
+        rootDir: root,
+        cliPath: cli,
+        isolatedCredentialsSupported: true,
+        now: () => now,
+        queryUsage,
+      });
+      pools.push(p);
+      return p;
+    };
+
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const fullQuota = quota([
+      ['gemini', '5h', 0.9, now + 60_000],
+      ['gemini', 'weekly', 0.9, now + 120_000],
+      ['thirdParty', '5h', 0.9, now + 60_000],
+      ['thirdParty', 'weekly', 0.9, now + 120_000],
+    ], now);
+    const emptyQuota = quota([
+      ['gemini', '5h', 0, now + 60_000],
+      ['gemini', 'weekly', 0, now + 120_000],
+      ['thirdParty', '5h', 0, now + 60_000],
+      ['thirdParty', 'weekly', 0, now + 120_000],
+    ], now);
+    const freeQuota = quota([['gemini', 'weekly', 0.8, now + 120_000]], now);
+
+    const pool1 = makePool(async (acc) => (acc.slot === 1 ? emptyQuota : fullQuota));
+    const snapOn = pool1.setAutoSwitchExcluded(2, true);
+    expect(snapOn.accounts.find((a) => a.slot === 2)?.skipAutoSwitch).toBe(true);
+    expect(pool1.isSlotUsable(2)).toBe(true);
+    expect(pool1.activeSlot).toBe(1);
+
+    // 默认槽 #1 也允许标记略过且不强改 activeSlot；手动切换 activeSlot 不清除略过标记
+    pool1.setAutoSwitchExcluded(1, true);
+    expect(pool1.activeSlot).toBe(1);
+    pool1.setActiveSlot(2);
+    expect(pool1.activeSlot).toBe(2);
+    expect(pool1.snapshot().accounts.find((a) => a.slot === 2)?.skipAutoSwitch).toBe(true);
+    pool1.setActiveSlot(1);
+    pool1.setAutoSwitchExcluded(1, false);
+
+    // 重载实例后标记仍保留
+    const pool2 = makePool(async (acc) => (acc.slot === 1 ? emptyQuota : fullQuota));
+    expect(pool2.snapshot().accounts.find((a) => a.slot === 2)?.skipAutoSwitch).toBe(true);
+    expect(pool2.snapshot().accounts.find((a) => a.slot === 1)?.skipAutoSwitch).toBeUndefined();
+
+    // pickUsableSlot / pickBalancedSlot / hasConfirmedModelSlot 均略过槽 #2
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-3-flash', efforts: ['low'] }],
+      antigravityCatalogKeyForSlot(cli, 2),
+    );
+    expect(pool2.hasConfirmedModelSlot('gemini-3-flash', 1)).toBe(false);
+    expect(pool2.pickUsableSlot({ excludeSlot: 1, modelId: 'gemini-3-flash' })).toBe(3);
+    expect(pool2.pickBalancedSlot({ excludeSlot: 1, modelId: 'gemini-3-flash' })).toBe(3);
+
+    // findFailover 略过槽 #2，切向槽 #3；当 #2 手动使用且耗尽时，允许从 #2 自动切出到 #3
+    await pool2.queryAccount(2, true);
+    await pool2.queryAccount(3, true);
+    expect(await pool2.findFailover(1, 'gemini-3-flash')).toEqual({ kind: 'switch', slot: 3 });
+
+    const poolExit = makePool(async (acc) => (acc.slot === 2 ? emptyQuota : fullQuota));
+    await poolExit.queryAccount(3, true);
+    expect(await poolExit.findFailover(2, 'gemini-3-flash')).toEqual({ kind: 'switch', slot: 3 });
+
+    // 全部健康候选槽均被略过：硬返回 exhausted / pre-turn stay，绝不静默违背略过
+    pool2.setAutoSwitchExcluded(3, true);
+    expect(pool2.pickUsableSlot({ excludeSlot: 1, modelId: 'gemini-3-flash' })).toBeUndefined();
+    expect(pool2.pickBalancedSlot({ excludeSlot: 1, modelId: 'gemini-3-flash' })).toBeUndefined();
+    expect(await pool2.findFailover(1, 'gemini-3-flash')).toEqual({ kind: 'exhausted' });
+    expect(pool2.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({ kind: 'stay' });
+
+    // 若唯一非 Free 候选槽（#2）已被略过，而 #3 为 Free 槽，pickPreTurnFailover 不得误以为 #2 可唤醒而卡 stay
+    const rootPre = makeRoot();
+    const cliPre = join(rootPre, 'fake-skip-preturn-free.cjs');
+    seedCredentials(rootPre, 1);
+    seedCredentials(rootPre, 2);
+    seedCredentials(rootPre, 3);
+    seedState(rootPre, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: {
+        1: { cooldowns: { gemini: now + 60_000 }, cooldownUntil: now + 60_000 },
+        2: { skipAutoSwitch: true },
+      },
+    });
+    const poolPre = new AntigravityAccountPool({
+      rootDir: rootPre,
+      cliPath: cliPre,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async (acc) => (acc.slot === 3 ? freeQuota : acc.slot === 1 ? emptyQuota : fullQuota),
+    });
+    pools.push(poolPre);
+    await poolPre.queryAccount(2, true);
+    await poolPre.queryAccount(3, true);
+    expect(poolPre.pickPreTurnFailover(1, 'gemini-3-flash')).toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 3,
+      reason: 'cached-quota',
+    });
+
+    // 探测期间用户把候选槽（#2）标成略过时，findFailover 二次复核必须放弃切入 #2
+    const rootRace = makeRoot();
+    const cliRace = join(rootRace, 'fake-skip-race.cjs');
+    seedCredentials(rootRace, 1);
+    seedCredentials(rootRace, 2);
+    seedState(rootRace, { version: 1, activeSlot: 1, slots: [1, 2], accounts: {} });
+    let poolRace!: AntigravityAccountPool;
+    poolRace = new AntigravityAccountPool({
+      rootDir: rootRace,
+      cliPath: cliRace,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async (acc) => {
+        if (acc.slot === 1) return emptyQuota;
+        poolRace.setAutoSwitchExcluded(2, true);
+        return fullQuota;
+      },
+    });
+    pools.push(poolRace);
+    expect(await poolRace.findFailover(1, 'gemini-3-flash')).toEqual({ kind: 'exhausted' });
+
+    // logout 与 removeSlot 会清除 skipAutoSwitch（并清理 accounts.json 中空条目）
+    await pool2.logout(2);
+    expect(pool2.snapshot().accounts.find((a) => a.slot === 2)?.skipAutoSwitch).toBeUndefined();
+    const rawAfterLogout = JSON.parse(readFileSync(join(root, 'accounts.json'), 'utf8')) as {
+      accounts: Record<string, { skipAutoSwitch?: boolean }>;
+    };
+    expect(rawAfterLogout.accounts['2']?.skipAutoSwitch).toBeUndefined();
+    await pool2.removeSlot(3);
+    const rawAfterRemove = JSON.parse(readFileSync(join(root, 'accounts.json'), 'utf8')) as {
+      accounts: Record<string, { skipAutoSwitch?: boolean }>;
+    };
+    expect(rawAfterRemove.accounts['3']).toBeUndefined();
+
+    // 校验守卫：单账号平台（含 slot 1）拒绝、报错文案归属 skip、已 disposed 拒绝、缺失槽拒绝
+    const rootShared = makeRoot();
+    const sharedPool = new AntigravityAccountPool({
+      rootDir: rootShared,
+      cliPath: join(rootShared, 'fake-skip-shared.cjs'),
+      isolatedCredentialsSupported: false,
+      now: () => now,
+      queryUsage: async () => fullQuota,
+    });
+    pools.push(sharedPool);
+    expect(() => sharedPool.setAutoSwitchExcluded(1, true)).toThrow(/略过|skipping/);
+    expect(() => sharedPool.setAutoSwitchExcluded(1, false)).toThrow(/略过|skipping/);
+    expect(existsSync(join(rootShared, 'accounts.json'))).toBe(false);
+
+    expect(() => pool2.setAutoSwitchExcluded(99, true)).toThrow(/不可用|unavailable/);
+    await sharedPool.dispose();
+    expect(() => sharedPool.setAutoSwitchExcluded(1, true)).toThrow(/关闭|closed/);
+
+    // 不可用槽（restricted / auth-required）禁设 skip:true，但允许 skip:false 清除已有标记；重复设同值 no-op 不触发广播与落盘
+    const rootGuard = makeRoot();
+    seedCredentials(rootGuard, 1);
+    seedCredentials(rootGuard, 2);
+    seedCredentials(rootGuard, 3);
+    seedState(rootGuard, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: {
+        2: { restrictedAt: now, skipAutoSwitch: true },
+        3: { skipAutoSwitch: 'yes' as unknown as boolean }, // 非布尔脏数据加载时忽略
+      },
+    });
+    const poolGuard = new AntigravityAccountPool({
+      rootDir: rootGuard,
+      cliPath: join(rootGuard, 'fake-skip-guard.cjs'),
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => fullQuota,
+    });
+    pools.push(poolGuard);
+    expect(poolGuard.snapshot().accounts.find((a) => a.slot === 3)?.skipAutoSwitch).toBeUndefined();
+    expect(() => poolGuard.setAutoSwitchExcluded(2, true)).toThrow(/不可用|unavailable/);
+
+    // authRequiredAt（晚于凭据 mtime）持久化且强制刷新遭遇瞬态错误时，snapshot 仍报 error（既有契约），
+    // setAutoSwitchExcluded(slot, true) 拒绝（UI 已将 error 纳入 SKIP_AUTO_SWITCH_BLOCKED_STATUSES 避免误导按钮）
+    const rootAuthErr = makeRoot();
+    const nowAuth = Date.now() + 5_000;
+    seedCredentials(rootAuthErr, 1);
+    seedCredentials(rootAuthErr, 2);
+    seedState(rootAuthErr, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2],
+      accounts: { 2: { authRequiredAt: nowAuth - 10 } },
+    });
+    const poolAuthErr = new AntigravityAccountPool({
+      rootDir: rootAuthErr,
+      cliPath: join(rootAuthErr, 'fake-skip-auth-err.cjs'),
+      isolatedCredentialsSupported: true,
+      now: () => nowAuth,
+      queryUsage: async (acc) => {
+        if (acc.slot === 2) throw new Error('temporary network failure');
+        return fullQuota;
+      },
+    });
+    pools.push(poolAuthErr);
+    await poolAuthErr.queryAccount(2, true);
+    expect(poolAuthErr.snapshot().accounts.find((a) => a.slot === 2)?.status).toBe('error');
+    expect(poolAuthErr.isSlotUsable(2)).toBe(false);
+    expect(() => poolAuthErr.setAutoSwitchExcluded(2, true)).toThrow(/不可用|unavailable/);
+
+    const poolEvents: number[] = [];
+    const unsubEvents = poolGuard.onPoolUpdated((s) => poolEvents.push(s.revision ?? -1));
+    poolGuard.setAutoSwitchExcluded(1, true);
+    expect(poolEvents).toHaveLength(1);
+    poolGuard.setAutoSwitchExcluded(1, true);
+    expect(poolEvents).toHaveLength(1);
+    poolGuard.setAutoSwitchExcluded(2, false);
+    expect(poolEvents).toHaveLength(2);
+    expect(poolGuard.snapshot().accounts.find((a) => a.slot === 2)?.skipAutoSwitch).toBeUndefined();
+    unsubEvents();
+
+    // createAntigravityRecoveryPoolPort 透传 isAutoSwitchExcluded（支撑异步交接提交期二次复核）
+    const port = createAntigravityRecoveryPoolPort({
+      rootDir: () => rootGuard,
+      cliPath: () => join(rootGuard, 'fake-skip-guard.cjs'),
+    });
+    expect(port.isAutoSwitchExcluded?.(1)).toBe(true);
+    expect(port.isAutoSwitchExcluded?.(2)).toBe(false);
+
+    // persist() 抛错时回滚内存态（含原先有值与原先无值两条路径），避免与 accounts.json 和订阅方分叉
+    const persistSpy = vi.spyOn(poolGuard as unknown as { persist: () => void }, 'persist');
+    try {
+      persistSpy.mockImplementationOnce(() => {
+        throw new Error('ENOSPC');
+      });
+      expect(() => poolGuard.setAutoSwitchExcluded(1, false)).toThrow('ENOSPC');
+      expect(poolGuard.isAutoSwitchExcluded(1)).toBe(true);
+      persistSpy.mockImplementationOnce(() => {
+        throw new Error('EROFS');
+      });
+      expect(() => poolGuard.setAutoSwitchExcluded(3, true)).toThrow('EROFS');
+      expect(poolGuard.isAutoSwitchExcluded(3)).toBe(false);
+      expect((poolGuard as unknown as { state: { accounts: Record<string, unknown> } }).state.accounts['3']).toBeUndefined();
+    } finally {
+      persistSpy.mockRestore();
+    }
+
+    // freeFallbacks 二次复核：探测期间唯一 Free 候选槽被标成 skipAutoSwitch 时，不得误切入
+    const rootFreeRace = makeRoot();
+    const cliFreeRace = join(rootFreeRace, 'fake-skip-free-race.cjs');
+    seedCredentials(rootFreeRace, 1);
+    seedCredentials(rootFreeRace, 2);
+    seedCredentials(rootFreeRace, 3);
+    seedState(rootFreeRace, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    let poolFreeRace!: AntigravityAccountPool;
+    poolFreeRace = new AntigravityAccountPool({
+      rootDir: rootFreeRace,
+      cliPath: cliFreeRace,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async (acc) => {
+        if (acc.slot === 1) return emptyQuota;
+        if (acc.slot === 2) return freeQuota;
+        poolFreeRace.setAutoSwitchExcluded(2, true);
+        return emptyQuota;
+      },
+    });
+    pools.push(poolFreeRace);
+    expect(await poolFreeRace.findFailover(1, 'gemini-3-flash')).toEqual({ kind: 'exhausted' });
+
+    // 重新登录成功清除 skipAutoSwitch
+    const rootRelogin = makeRoot();
+    const cliRelogin = createFakeLoginCli({ exitAfterCode: true });
+    fakeClis.push(cliRelogin);
+    seedCredentials(rootRelogin, 1);
+    seedCredentials(rootRelogin, 2);
+    seedState(rootRelogin, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2],
+      accounts: { 2: { skipAutoSwitch: true } },
+    });
+    const poolRelogin = new AntigravityAccountPool({
+      rootDir: rootRelogin,
+      cliPath: cliRelogin.cliPath,
+      isolatedCredentialsSupported: true,
+      now: () => now,
+      queryUsage: async () => fullQuota,
+    });
+    pools.push(poolRelogin);
+    expect(poolRelogin.isAutoSwitchExcluded(2)).toBe(true);
+    await poolRelogin.login(2);
+    await poolRelogin.submitLogin(2, 'http://localhost:1456/oauth-callback?code=RELOGIN_CLEAR_SKIP');
+    await waitFor(() => poolRelogin.snapshot().accounts.find((a) => a.slot === 2)?.status === 'ready');
+    expect(poolRelogin.isAutoSwitchExcluded(2)).toBe(false);
+    expect(readState(rootRelogin).accounts?.['2']?.skipAutoSwitch).toBeUndefined();
   });
 });

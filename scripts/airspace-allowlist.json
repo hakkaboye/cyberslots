@@ -14,6 +14,13 @@
         "B"
       ],
       "reason": "LayerSurface 是浮层 portal 原语；legacy window fallback 必须 portal 到 body，root 路径优先。"
+    },
+    {
+      "file": "src/renderer/src/web/dockedWebViewController.ts",
+      "rules": [
+        "C"
+      ],
+      "reason": "DockedWebViewController 是契约 877 规定的全渲染层停靠 WebContentsView 单一 IPC 写者（webSetBounds / webFreezeFrame）。"
     }
   ]
 }

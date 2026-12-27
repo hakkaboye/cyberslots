@@ -26,7 +26,9 @@ import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
+import { subagentExpansionScopeKey } from '@shared-ui/hooks/useStreamExpansion';
 import { useChatStore } from '../store/chatStore';
+import { SessionCwdContext, useSessionCwd } from './stream/StreamFoldContext';
 import { useLiveTailStore } from '../store/chatStoreLiveTail';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
@@ -57,9 +59,13 @@ export default function ExecTranscriptModalHost({
   fallbackScope?: LayerScope;
 }): JSX.Element | null {
   const t = useT();
+  const parentCwd = useSessionCwd();
   const target = useExecTranscriptStore((s) => s.target);
   // 单槽目标可能属于别的会话（侧栏切走但本 MessageList 仍在过渡帧里），且常驻挂载时 sessionId 可为空串。
   const mine = sessionId && target && target.sessionId === sessionId ? target : null;
+  const liveSessionCwd = useChatStore((s) =>
+    sessionId ? s.sessions.find((m) => m.id === sessionId)?.cwd : undefined,
+  );
   const targetKey = mine
     ? `${mine.sessionId}\u0000${mine.msgId}\u0000${mine.kind}\u0000${mine.agentId ?? ''}`
     : null;
@@ -331,6 +337,11 @@ export default function ExecTranscriptModalHost({
   // 关窗动画（modal-scale-out）需要组件在 open=false 后仍挂一拍：目标一清就 return null
   // 会硬切。故渲染入参留一份「最后一次展示」的快照，离场期间照旧显示原内容；
   // 动画结束后定时清空 lastShown.current，避免大转录 entries 在关窗后常驻堆内存。
+  const isBatchTaskMember = Boolean(mine?.batchMember) || legacyBatch;
+  const activeExpansionScopeKey = subagentExpansionScopeKey(
+    sessionId,
+    kind === 'task' && !isBatchTaskMember ? msgId : agentId ? `${msgId}:${agentId}` : msgId,
+  );
   const shown = useMemo(() => {
     if (!mine) return null;
     if (kind === 'swarm') {
@@ -551,6 +562,7 @@ export default function ExecTranscriptModalHost({
             taskPrompt={taskPrompt}
             taskPromptTruncated={msg.content?.taskPromptTruncated}
             sessionId={sessionId}
+            expansionScopeKey={activeExpansionScopeKey}
             after={
               showSummary ? (
                 <div className="border-t border-line pt-2">
@@ -623,10 +635,26 @@ export default function ExecTranscriptModalHost({
     taskDeferredIdentity,
     shouldFetchDeferred,
     sessionId,
+    activeExpansionScopeKey,
     t,
   ]);
-  const lastShown = useRef<{ key: string; view: NonNullable<typeof shown> } | null>(null);
-  if (shown && targetKey) lastShown.current = { key: targetKey, view: shown };
+  const lastShown = useRef<{
+    key: string;
+    sessionId: string;
+    cwd?: string;
+    expansionScopeKey: string;
+    view: NonNullable<typeof shown>;
+  } | null>(null);
+  const currentCwd = liveSessionCwd ?? parentCwd;
+  if (shown && targetKey) {
+    lastShown.current = {
+      key: targetKey,
+      sessionId,
+      ...(currentCwd !== undefined ? { cwd: currentCwd } : {}),
+      expansionScopeKey: activeExpansionScopeKey,
+      view: shown,
+    };
+  }
   const [, setReleasedTick] = useState(0);
   useEffect(() => {
     // 仅在 store 目标真正关闭（mine === null）后才按离场动画时长回收快照；
@@ -667,10 +695,28 @@ export default function ExecTranscriptModalHost({
     : null;
   // 新目标尚无消息数据时也按该目标键写入占位快照，防止立即关闭 B 时离场动画闪回上一个目标 A。
   if (!shown && !matchedSnapshot && placeholderView && targetKey) {
-    lastShown.current = { key: targetKey, view: placeholderView };
+    lastShown.current = {
+      key: targetKey,
+      sessionId,
+      ...(currentCwd !== undefined ? { cwd: currentCwd } : {}),
+      expansionScopeKey: activeExpansionScopeKey,
+      view: placeholderView,
+    };
   }
   const view = shown ?? matchedSnapshot ?? placeholderView;
+  const snapshot = matchedSnapshot ? lastShown.current : null;
+  const effectiveSessionId = shown ? sessionId : (snapshot?.sessionId ?? sessionId);
+  // 全部 Hook 必须排在 early return 之前（hooks-guard 规则 1），关闭离场动画期间延续 lastShown.cwd。
+  const effectiveSessionCwd = useChatStore((s) =>
+    effectiveSessionId ? s.sessions.find((m) => m.id === effectiveSessionId)?.cwd : undefined,
+  );
   if (!view) return null;
+  const effectiveCwd = shown
+    ? (effectiveSessionCwd ?? parentCwd)
+    : (snapshot?.cwd ?? effectiveSessionCwd ?? parentCwd);
+  const effectiveExpansionScopeKey = shown
+    ? activeExpansionScopeKey
+    : (snapshot?.expansionScopeKey ?? activeExpansionScopeKey);
   // task 卡：结果摘要与转录正文同源时不重复渲染（与卡内 `!receipt` 同款判据）。
   /** 停止 = 一次取消这张卡聚合的全部运行中子代理（引擎按 id 硬杀；已结束的 no-op）。 */
   const handleCancel = async (): Promise<void> => {
@@ -698,28 +744,31 @@ export default function ExecTranscriptModalHost({
   };
 
   return (
-    <SubagentTranscriptModal
-      open={mine != null}
-      title={view.title}
-      name={view.name}
-      status={view.status}
-      fallbackSettled={fallbackSettled}
-      entries={view.entries}
-      closed={view.closed}
-      taskPrompt={view.taskPrompt}
-      summary={view.showSummary ? view.summary : undefined}
-      allowStructuredOutputFallback={view.allowStructuredOutputFallback}
-      receipt={view.receipt}
-      statsPresent={view.statsPresent}
-      sessionId={sessionId}
-      notice={view.notice}
-      canCancel={canCancel}
-      cancelBusy={cancelBusy || cancelRequested}
-      onCancel={() => void handleCancel()}
-      fallbackScope={fallbackScope}
-      modeOverride={effectiveModeOverride}
-      bodyOverride={view.bodyOverride}
-      onClose={() => useExecTranscriptStore.getState().close()}
-    />
+    <SessionCwdContext.Provider value={effectiveCwd}>
+      <SubagentTranscriptModal
+        open={mine != null}
+        title={view.title}
+        name={view.name}
+        status={view.status}
+        fallbackSettled={fallbackSettled}
+        entries={view.entries}
+        closed={view.closed}
+        taskPrompt={view.taskPrompt}
+        summary={view.showSummary ? view.summary : undefined}
+        allowStructuredOutputFallback={view.allowStructuredOutputFallback}
+        receipt={view.receipt}
+        statsPresent={view.statsPresent}
+        sessionId={effectiveSessionId}
+        expansionScopeKey={effectiveExpansionScopeKey}
+        notice={view.notice}
+        canCancel={canCancel}
+        cancelBusy={cancelBusy || cancelRequested}
+        onCancel={() => void handleCancel()}
+        fallbackScope={fallbackScope}
+        modeOverride={effectiveModeOverride}
+        bodyOverride={view.bodyOverride}
+        onClose={() => useExecTranscriptStore.getState().close()}
+      />
+    </SessionCwdContext.Provider>
   );
 }

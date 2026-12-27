@@ -35,6 +35,7 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateResult,
 } from '@shared/ipc';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { resolveWorkspaceName } from '@shared/workspaceName';
 import { L } from '../../i18n';
@@ -51,6 +52,7 @@ import {
   workspacePathKey,
 } from '../../workspace/workspacePaths';
 import type { WorktreeCleanupResidue } from '@shared/worktreeIsolate';
+import { getWorktreeWriteState } from '../../worktree/worktreeMerge';
 import {
   mapWorkspaceToWorktreeStrict as defaultMapWorkspaceToWorktreeStrict,
   type WorktreeError,
@@ -67,7 +69,8 @@ import {
   resolveRaceWriteLockedForCall,
 } from './hostControlState';
 import type { MessageStore } from '../messageStore';
-import { buildWorktreeMergeSummaryText, resolveRehomeNativeCodec, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
+import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
+import { buildWorktreeMergeSummaryText, isNativeRehomeCodecAvailable, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
 import {
   joinSeed,
   rebindNote,
@@ -87,9 +90,10 @@ import {
 export interface WorktreeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
-  readonly messageStore: Pick<MessageStore, 'stamp'>;
+  readonly messageStore: Pick<MessageStore, 'stamp'> &
+    Partial<Pick<MessageStore, 'peekLoaded' | 'readMessagesColdAsync'>>;
   readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'> &
-    Partial<Pick<ChangeTracker, 'inspectForIsolate'>>;
+    Partial<Pick<ChangeTracker, 'inspectForIsolate' | 'clearDiffCaches'>>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly closingSessions?: ReadonlySet<string>;
@@ -445,16 +449,28 @@ export class SessionWorktreeCoordinator {
       trustTargets.push(activeCwd);
     }
     for (const root of trustTargets) {
-      const chk = await this.host.trust.isTrusted(s.meta.engine, root);
+      const isCustomAcp = isCustomAcpEngine(s.meta.engine);
+      const chk = isCustomAcp
+        ? await this.host.trust.isTrusted(s.meta.engine, root, s.meta.customAcpEngineId)
+        : await this.host.trust.isTrusted(s.meta.engine, root);
       if (!chk.trusted) {
-        if (settings.workspaceAutoTrust) {
+        if (!isCustomAcp && settings.workspaceAutoTrust) {
           await this.host.trust.confirm(s.meta.engine, root);
         } else {
-          return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
+          return {
+            meta: { ...s.meta },
+            settings,
+            untrusted: {
+              engine: s.meta.engine,
+              cwd: root,
+              ...(isCustomAcp && s.meta.customAcpEngineId ? { profileId: s.meta.customAcpEngineId } : {}),
+            },
+          };
         }
       }
     }
 
+    return this.runWorktreeOp(s, '调整工作区', 'changing the workspace', async () => {
     let midJoinWarnings: string[] = [];
     if (s.meta.worktree && added.length > 0) {
       try {
@@ -577,6 +593,7 @@ export class SessionWorktreeCoordinator {
     });
 
     return { meta: { ...s.meta }, settings: nextSettings };
+    });
   }
 
   async worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null> {
@@ -659,14 +676,16 @@ export class SessionWorktreeCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s?.meta.worktree) return null;
     const pre = await this.host.worktree.mergePrecheck(s.meta.worktree);
-    const messages = this.host.getMessages(sessionId);
-    const modelId = this.host.currentModelFor(sessionId);
-    const nativeCapable = !!resolveRehomeNativeCodec({
-      engine: s.meta.engine,
-      effectiveModelId: modelId,
-      history: messages,
-    });
+    // Step ① 零 I/O 短路：无原生会话 / 非 CWD 绑定 / 原生搬家 codec 可用 → 绝不读盘或触发冷加载。
+    if (
+      !s.meta.engineSessionId ||
+      !CWD_BOUND_SESSION_ENGINES.has(s.meta.engine) ||
+      isNativeRehomeCodecAvailable(s.meta.engine)
+    ) {
+      return pre;
+    }
     const budget = await this.host.replaySeedBudgetFor(sessionId);
+    // Step ② 查 rehomeTrimCache（此时 nativeCapable 必为 false，signature 不依赖 messages）。
     const signature = JSON.stringify([
       this.host.messageStore.stamp(sessionId),
       s.meta.engineSessionId,
@@ -674,7 +693,7 @@ export class SessionWorktreeCoordinator {
       s.meta.cwd,
       s.meta.modelId,
       s.meta.contextWindow,
-      nativeCapable,
+      false,
       budget,
     ]);
     const cached = this.host.rehomeTrimCache.get(sessionId);
@@ -682,12 +701,26 @@ export class SessionWorktreeCoordinator {
     if (cached?.signature === signature) {
       trims = cached.value;
     } else {
+      // Step ③ 真 cache miss：优先 peekLoaded，否则非驻留异步冷读；degraded 跳过写缓存。
+      let messages: UnifiedMessage[];
+      let degraded = false;
+      const peeked = this.host.messageStore.peekLoaded?.(sessionId);
+      if (peeked) {
+        messages = peeked;
+      } else if (typeof this.host.messageStore.readMessagesColdAsync === 'function') {
+        const cold = await this.host.messageStore.readMessagesColdAsync(sessionId);
+        messages = cold.messages;
+        degraded = cold.degraded === true;
+      } else {
+        messages = this.host.getMessages(sessionId);
+      }
+      if (degraded) return pre;
       const effectiveMessages = (
         await resolveCompactedHistory(s.meta, messages, (sid) => this.host.sessions.get(sid)?.meta)
       ).messages;
       trims = shouldWarnMergeReturnTrimsContext({
         meta: s.meta,
-        nativeCapable,
+        nativeCapable: false,
         messages: effectiveMessages,
         budget,
       });
@@ -696,9 +729,37 @@ export class SessionWorktreeCoordinator {
     return trims ? { ...pre, returnTrimsContext: true } : pre;
   }
 
+  private pendingSummaryCache: { at: number; epoch: number; rosterSig: string; value: WorktreePendingSummary } | null = null;
+  private pendingSummaryCacheGen = 0;
+
+  invalidatePendingSummaryCache(): void {
+    this.pendingSummaryCacheGen += 1;
+    this.pendingSummaryCache = null;
+  }
+
   async worktreePendingSummary(): Promise<WorktreePendingSummary> {
-    const out: WorktreePendingSummary = {};
+    const epoch = getWorktreeWriteState().epoch;
+    const gen = this.pendingSummaryCacheGen;
+    const now = Date.now();
     const targets = [...this.host.sessions.values()].filter((s) => s.meta.worktree && !s.meta.archived);
+    // 绑定活跃 worktree 会话集合签名：自动覆盖新建/删除/归档/回迁/解绑脱离与条目分支基线变化。
+    const rosterSig = targets
+      .map(
+        (s) =>
+          `${s.meta.id}\0${s.meta.worktree!.branch}\0${s.meta.worktree!.entries
+            .map((e) => `${e.repoRoot}\0${e.path}\0${e.branch}\0${e.baseBranch ?? ''}\0${e.baseCommit ?? ''}`)
+            .join('|')}`,
+      )
+      .join('\n');
+    if (
+      this.pendingSummaryCache &&
+      this.pendingSummaryCache.epoch === epoch &&
+      this.pendingSummaryCache.rosterSig === rosterSig &&
+      now - this.pendingSummaryCache.at < 5_000
+    ) {
+      return this.pendingSummaryCache.value;
+    }
+    const out: WorktreePendingSummary = {};
     const concurrency = Math.min(WORKTREE_PENDING_SUMMARY_CONCURRENCY, targets.length);
     let nextIdx = 0;
     const worker = async (): Promise<void> => {
@@ -712,6 +773,10 @@ export class SessionWorktreeCoordinator {
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const ws = getWorktreeWriteState();
+    if (ws.epoch === epoch && ws.activeWriters === 0 && gen === this.pendingSummaryCacheGen) {
+      this.pendingSummaryCache = { at: Date.now(), epoch, rosterSig, value: out };
+    }
     return out;
   }
 
@@ -785,6 +850,7 @@ export class SessionWorktreeCoordinator {
       );
     }
     const res = await this.host.worktree.manageRemoveCheckout(req.path, { force: req.force, keepBranch: holders.length > 0 });
+    this.host.changes.clearDiffCaches?.();
     if (holders.length === 0) {
       await this.destroyUnreferencedWorktreeShadowRoots([req.path]);
     }
@@ -880,6 +946,7 @@ export class SessionWorktreeCoordinator {
     const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
     const committed = entries.filter((r) => r.status === 'done');
     if (committed.length > 0) {
+      this.host.changes.clearDiffCaches?.();
       const summary = committed.map((r) => `${r.branch}@${r.hash}`).join(', ');
       await this.host.appendSystemNote(s.meta.id, {
         kind: 'system',
@@ -920,7 +987,11 @@ export class SessionWorktreeCoordinator {
             err instanceof Error ? err : undefined,
           );
         });
-      return this.host.worktree.mergeApply(s.meta.worktree!);
+      try {
+        return await this.host.worktree.mergeApply(s.meta.worktree!);
+      } finally {
+        this.host.changes.clearDiffCaches?.();
+      }
     });
   }
 
@@ -932,9 +1003,13 @@ export class SessionWorktreeCoordinator {
     const s = this.host.require(sessionId);
     if (!s.meta.worktree) return;
     this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
-    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', () =>
-      this.host.worktree.mergeAbort(s.meta.worktree!),
-    );
+    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', async () => {
+      try {
+        await this.host.worktree.mergeAbort(s.meta.worktree!);
+      } finally {
+        this.host.changes.clearDiffCaches?.();
+      }
+    });
   }
 
   async worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult> {
@@ -974,25 +1049,29 @@ export class SessionWorktreeCoordinator {
         });
       const rows: WorktreeMergeFinalizeEntry[] = [];
       const tips = new Map<string, string>();
-      for (const e of this.host.uniqueWorktreeEntries(wt)) {
-        try {
-          const fin = await this.host.worktree.mergeFinalizeEntry(e);
-          tips.set(e.path, fin.tip);
-          rows.push({
-            sourceRepo: e.sourceRepo,
-            branch: e.branch,
-            status: 'done',
-            baseTip: fin.tip,
-            ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
-          });
-        } catch (err) {
-          rows.push({
-            sourceRepo: e.sourceRepo,
-            branch: e.branch,
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          });
+      try {
+        for (const e of this.host.uniqueWorktreeEntries(wt)) {
+          try {
+            const fin = await this.host.worktree.mergeFinalizeEntry(e);
+            tips.set(e.path, fin.tip);
+            rows.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'done',
+              baseTip: fin.tip,
+              ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
+            });
+          } catch (err) {
+            rows.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
+      } finally {
+        this.host.changes.clearDiffCaches?.();
       }
       const ok = rows.every((r) => r.status === 'done');
       let returned = false;
@@ -1203,12 +1282,18 @@ export class SessionWorktreeCoordinator {
 
   worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult> {
     const s = this.host.sessions.get(req.sessionId);
+    if (s && isCustomAcpEngine(s.meta.engine)) {
+      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
+    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return branchSessionToWorktree(this.branchOutHost(), req);
   }
 
   worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult> {
     const s = this.host.sessions.get(req.sessionId);
+    if (s && isCustomAcpEngine(s.meta.engine)) {
+      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
+    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return implementPlanInWorktree(this.branchOutHost(), req);
   }

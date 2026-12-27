@@ -7,14 +7,28 @@
  * 并把尺寸同步给 PTY。标题与关闭按钮由 RightDock 的统一 tab 栏接管，本组件只渲染终端本体。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { MessageSquarePlus } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 
+import {
+  TERMINAL_MINIMUM_CONTRAST_RATIO,
+  buildTerminalTheme,
+  colorSchemeFromMode,
+  colorSchemeReportSeq,
+  decrpm2031ReplySeq,
+  disposeXtermSafely,
+  formatTerminalErrorLine,
+  type TerminalColorScheme,
+  type TerminalTheme,
+} from '@shared/terminalTheme';
+import { rlog } from '../log/logger';
 import { useChatStore } from '../store/chatStore';
 import {
+  getTerminalColorSchemeMemory,
   getTerminalScrollMemory,
+  setTerminalColorSchemeMemory,
   setTerminalScrollMemory,
 } from '../store/rightPanelMemoryStore';
 import { useT } from '../i18n';
@@ -22,6 +36,7 @@ import { copyText, readClipboardText } from '../lib/clipboard';
 import { isExpandLinkModifiers } from '../shortcuts';
 import { TerminalLinkProvider } from './terminalLinks';
 import { dockWidthTransitionClass } from './rightDockWidth';
+import { createTerminalWebglController, type TerminalWebglController } from './terminalWebgl';
 
 /** 选区浮动按钮的定位快照（相对根容器）。 */
 interface SelBtnState {
@@ -107,58 +122,20 @@ export function fitTerminal(
   return dims;
 }
 
-/** 与应用配色对齐的终端主题（读 CSS 变量，明暗自动跟随）。
- *  ANSI 16 色必须按明暗各配一套 —— xterm 默认调色板是深底设计，
- *  浅色奶油底上亮黄/亮白（PSReadLine 命令名、数字等）会糊成看不清；
- *  浅色版整体压深并向主题暖调靠（yellow → 深金 --accent 系）。 */
-function readTheme(): Record<string, string> {
+/** 与应用配色对齐的终端主题（读 CSS 变量并委托共享模块生成明暗配套配色）。 */
+function readTheme(): TerminalTheme {
   const cs = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string): string => cs.getPropertyValue(name).trim() || fallback;
-  const dark = document.documentElement.dataset.mode === 'dark';
-  const ansi = dark
-    ? {
-        black: '#3a3733',
-        red: '#d14d41',
-        green: '#66a06b',
-        yellow: '#cea54b',
-        blue: '#6f9fd2',
-        magenta: '#b97fb5',
-        cyan: '#5aa8a0',
-        white: '#cecdc3',
-        brightBlack: '#84817a',
-        brightRed: '#e0685c',
-        brightGreen: '#7fb984',
-        brightYellow: '#e3c078',
-        brightBlue: '#8cb4e0',
-        brightMagenta: '#cf9ccb',
-        brightCyan: '#79c2ba',
-        brightWhite: '#f1efe4',
-      }
-    : {
-        black: '#37352f',
-        red: '#b3392f',
-        green: '#34794f',
-        yellow: '#8a681c',
-        blue: '#3a6ea5',
-        magenta: '#8f4e94',
-        cyan: '#247e76',
-        white: '#6f6c64', // 浅底上 white/brightWhite 映射为深墨 — 可读性优先
-        brightBlack: '#79766c',
-        brightRed: '#c5493f',
-        brightGreen: '#3a8f5f',
-        brightYellow: '#96721f',
-        brightBlue: '#2f5f94',
-        brightMagenta: '#7d4287',
-        brightCyan: '#1e6b64',
-        brightWhite: '#37352f',
-      };
-  return {
-    background: v('--bg-input', '#1e1e1e'),
-    foreground: v('--ink', '#d4d4d4'),
-    cursor: v('--accent', '#cea54b'),
-    selectionBackground: v('--bg-active', '#264f78'),
-    ...ansi,
-  };
+  const v = (name: string): string => cs.getPropertyValue(name).trim();
+  const scheme = colorSchemeFromMode(document.documentElement.dataset.mode);
+  return buildTerminalTheme(
+    {
+      background: v('--bg-input'),
+      foreground: v('--ink'),
+      cursor: v('--accent'),
+      selectionBackground: v('--bg-active'),
+    },
+    scheme,
+  );
 }
 
 function applyTerminalScrollMemory(term: Terminal, sessionId: string, termId: string): void {
@@ -191,6 +168,7 @@ export default function TerminalPanel({
   const hostRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const webglCtrlRef = useRef<{ ctrl: TerminalWebglController; termId: string; cwd: string } | null>(null);
   const scrollReadyRef = useRef(false);
   // hidden 是切换 tab 的瞬时态，effect 里读最新值需走 ref。
   const hiddenRef = useRef(hidden);
@@ -208,6 +186,7 @@ export default function TerminalPanel({
       fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace',
       fontSize: 13,
       cursorBlink: true,
+      minimumContrastRatio: TERMINAL_MINIMUM_CONTRAST_RATIO,
       theme: readTheme(),
       // 回滚行数上限：xterm 无「无限」模式，超限行会被丢弃（往上滚不到真正的
       // 开头）。内存代价 ≈ 行数 × 列数 × 8B（BufferLine 按整列宽分配），
@@ -236,11 +215,6 @@ export default function TerminalPanel({
     );
     term.open(host);
     termRef.current = term;
-    try {
-      fitTerminal(term, host);
-    } catch {
-      /* host 可能尚未布局（初始 hidden） */
-    }
 
     /** 选区存在且终点可见时，把「添加到对话」按钮钉到选区末端右下角。 */
     const updateSelBtn = (): void => {
@@ -316,7 +290,7 @@ export default function TerminalPanel({
     };
     const pasteClipboard = (): void => {
       void readClipboardText().then((text) => {
-        if (text) term.paste(text);
+        if (alive && text) term.paste(text);
       });
     };
     term.attachCustomKeyEventHandler((e) => {
@@ -360,43 +334,249 @@ export default function TerminalPanel({
     // 到达的新输出先压入 pending，回放写完再按序补写，避免新旧顺序颠倒。
     let alive = true;
     let replayed = false;
+    let replaying = false;
+    let createFailed = false;
+    let lastSentCols = 0;
+    let lastSentRows = 0;
+    let syncSize = (): void => {};
+    // DEC Mode 2031 / DSR 996 状态（@xterm/xterm@5.5.0 原生未实现，补齐后 omp 等 TUI 可随主题热切）；
+    // 跨重挂载保存在 Tier A rightPanelMemoryStore，解决卸载期切主题与 4MB replay 截尾失同步。
+    const savedSchemeMem = getTerminalColorSchemeMemory(sessionIdRef.current, termId);
+    let mode2031 = savedSchemeMem?.cwd === cwd ? savedSchemeMem.mode2031 : false;
+    let lastReportedScheme: TerminalColorScheme | null =
+      savedSchemeMem?.cwd === cwd ? savedSchemeMem.lastReportedScheme : null;
+    const currentScheme = (): TerminalColorScheme =>
+      colorSchemeFromMode(document.documentElement.dataset.mode);
+    let replayStartScheme: TerminalColorScheme = currentScheme();
+    const persistColorScheme = (): void => {
+      if (!alive || replaying || createFailed) return;
+      setTerminalColorSchemeMemory(sessionIdRef.current, termId, {
+        cwd,
+        mode2031,
+        lastReportedScheme,
+      });
+    };
+    const hasStandaloneParam = (params: (number | number[])[], target: number): boolean =>
+      params.some((p, i) => p === target && !Array.isArray(params[i + 1]));
+    const sendPtyInput = (data: string): void => {
+      if (!alive || createFailed) return;
+      void window.cyberslots.terminalInput(termId, data).catch((err) => {
+        if (!alive) return;
+        rlog.warn('terminal', 'terminal input failed', {
+          termId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    };
     const pending: string[] = [];
     const offData = window.cyberslots.onTerminalData((payload) => {
-      if (payload.id !== termId) return;
+      if (!alive || payload.id !== termId || createFailed) return;
       if (replayed) term.write(payload.data);
       else pending.push(payload.data);
     });
-    void window.cyberslots.terminalCreate(termId, cwd, sessionId).then((replay) => {
+    const parserDisposables: Array<{ dispose: () => void }> = [];
+    if (term.parser) {
+      // 窥探 OSC 10 堆叠查询（OSC 10;fg;? 中 slot 1 为背景查询），闭环启动竞态。
+      parserDisposables.push(
+        term.parser.registerOscHandler(10, (data) => {
+          if (!replaying && data.split(';')[1] === '?') {
+            lastReportedScheme = currentScheme();
+            if (mode2031) persistColorScheme();
+          }
+          return false;
+        }),
+      );
+      // OSC 11（slot 0 为背景）：回放期抑制纯查询以免向存活 PTY 注入脏应答；实时查询仅记背景色。
+      parserDisposables.push(
+        term.parser.registerOscHandler(11, (data) => {
+          const slots = data.split(';');
+          if (slots[0] === '?') {
+            if (replaying && slots.length === 1) return true;
+            if (!replaying) {
+              lastReportedScheme = currentScheme();
+              if (mode2031) persistColorScheme();
+            }
+          }
+          return false;
+        }),
+      );
+      // DECRQM: CSI ? 2031 $ p → 回报 2031 可设置（已开启回报 1$y，未开启回报 2$y）。
+      parserDisposables.push(
+        term.parser.registerCsiHandler({ prefix: '?', intermediates: '$', final: 'p' }, (params) => {
+          if (params.length !== 1 || params[0] !== 2031) return false;
+          if (!replaying) sendPtyInput(decrpm2031ReplySeq(mode2031));
+          return true;
+        }),
+      );
+      // DECSET: CSI ? 2031 h（兼容多参数序列，多参返回 false 透传；排除 2031:0 子参数误匹配）。
+      parserDisposables.push(
+        term.parser.registerCsiHandler({ prefix: '?', final: 'h' }, (params) => {
+          if (!hasStandaloneParam(params, 2031)) return false;
+          mode2031 = true;
+          const cur = currentScheme();
+          if (replaying) {
+            // 回放期保留已记忆的 lastReportedScheme；若无记忆则锚定回放开始时的配色以捕获回放期热切。
+            if (lastReportedScheme === null) lastReportedScheme = replayStartScheme;
+          } else {
+            if (lastReportedScheme !== null && lastReportedScheme !== cur) {
+              sendPtyInput(colorSchemeReportSeq(cur));
+            }
+            lastReportedScheme = cur;
+            persistColorScheme();
+          }
+          return params.length === 1;
+        }),
+      );
+      // DECRST: CSI ? 2031 l。
+      parserDisposables.push(
+        term.parser.registerCsiHandler({ prefix: '?', final: 'l' }, (params) => {
+          if (!hasStandaloneParam(params, 2031)) return false;
+          mode2031 = false;
+          lastReportedScheme = null;
+          persistColorScheme();
+          return params.length === 1;
+        }),
+      );
+      // DSR 996: CSI ? 996 n → CSI ? 997 ; 1|2 n。
+      parserDisposables.push(
+        term.parser.registerCsiHandler({ prefix: '?', final: 'n' }, (params) => {
+          if (params.length !== 1 || params[0] !== 996) return false;
+          if (!replaying) {
+            const cur = currentScheme();
+            lastReportedScheme = cur;
+            sendPtyInput(colorSchemeReportSeq(cur));
+            if (mode2031) persistColorScheme();
+          }
+          return true;
+        }),
+      );
+      // RIS (ESC c) / DECSTR (CSI ! p) 复位时同步清掉 Mode 2031 状态。
+      parserDisposables.push(
+        term.parser.registerEscHandler({ final: 'c' }, () => {
+          mode2031 = false;
+          lastReportedScheme = null;
+          persistColorScheme();
+          return false;
+        }),
+      );
+      parserDisposables.push(
+        term.parser.registerCsiHandler({ intermediates: '!', final: 'p' }, () => {
+          mode2031 = false;
+          lastReportedScheme = null;
+          persistColorScheme();
+          return false;
+        }),
+      );
+    }
+    const flushAfterReplay = (): void => {
       if (!alive) return;
-      if (replay) term.write(replay);
+      replaying = false;
+      // 回放结束（且冲刷 pending 前）补查主题差异：覆盖卸载期切主题、4MB 截尾与回放期切主题。
+      const cur = currentScheme();
+      if (mode2031 && lastReportedScheme !== null && cur !== lastReportedScheme) {
+        lastReportedScheme = cur;
+        sendPtyInput(colorSchemeReportSeq(cur));
+      }
+      persistColorScheme();
       for (const d of pending) term.write(d);
       pending.length = 0;
       replayed = true;
+      // macOS 下 terminalCreate 会 await login shell env，早先发出的 terminalResize
+      // 可能因 PTY 尚未建立被主进程静默丢弃；建档完成后清去重缓存并补同步一次。
+      lastSentCols = 0;
+      lastSentRows = 0;
+      if (!hiddenRef.current) syncSize();
       term.write('', () => {
         if (!alive) return;
         applyTerminalScrollMemory(term, sessionIdRef.current, termId);
         scrollReadyRef.current = true;
       });
-    });
-    const inputDisp = term.onData((data) => void window.cyberslots.terminalInput(termId, data));
+    };
+    void window.cyberslots
+      .terminalCreate(termId, cwd, sessionId)
+      .then((replay) => {
+        if (!alive) return;
+        if (replay) {
+          replayStartScheme = currentScheme();
+          replaying = true;
+          term.write(replay, flushAfterReplay);
+        } else {
+          flushAfterReplay();
+        }
+      })
+      .catch((err) => {
+        if (!alive) return;
+        createFailed = true;
+        replaying = false;
+        pending.length = 0;
+        const message = err instanceof Error ? err.message : String(err);
+        rlog.warn('terminal', 'terminal create failed', { termId, error: message });
+        // 隔离模式（Harness）下不往缓冲写入红字以免干扰渲染断言；真实 PTY 失败给予可见提示。
+        if (!message.includes('[CS_HARNESS_DENIED]')) {
+          term.write(formatTerminalErrorLine(message));
+        }
+      });
+    const inputDisp = term.onData(sendPtyInput);
 
     // 尺寸同步：初次 + 面板 resize / hidden→显示 → fitTerminal → 通知 PTY resize。
-    const syncSize = (): void => {
+    // 仅在可见、拟合有效且行列变化时发送 IPC，避免挂载/RO/字体就绪及隐藏态重复下发 resize。
+    syncSize = (): void => {
+      let dims: { cols: number; rows: number } | null = null;
       try {
-        fitTerminal(term, host);
+        dims = fitTerminal(term, host);
       } catch {
         /* host 尚未布局 */
       }
-      if (term.cols >= 1 && term.rows >= 1) void window.cyberslots.terminalResize(termId, term.cols, term.rows);
+      if (
+        !hiddenRef.current &&
+        !createFailed &&
+        dims &&
+        term.cols >= 1 &&
+        term.rows >= 1 &&
+        (term.cols !== lastSentCols || term.rows !== lastSentRows)
+      ) {
+        const sentCols = term.cols;
+        const sentRows = term.rows;
+        lastSentCols = sentCols;
+        lastSentRows = sentRows;
+        void window.cyberslots.terminalResize(termId, sentCols, sentRows).catch((err) => {
+          if (!alive) return;
+          const errorMsg = err instanceof Error ? err.message : String(err);
+          rlog.warn('terminal', 'terminal resize failed', {
+            termId,
+            error: errorMsg,
+          });
+          // 瞬态 IPC 失败回滚去重缓存以允许后续重试；Harness 拒绝/createFailed 不回滚避免刷日志。
+          if (!createFailed && !errorMsg.includes('[CS_HARNESS_DENIED]') && lastSentCols === sentCols && lastSentRows === sentRows) {
+            lastSentCols = 0;
+            lastSentRows = 0;
+          }
+        });
+      }
       // fit 后单元格尺寸可能变化，重新钉按钮位置。
       updateSelBtn();
     };
-    syncSize();
+    // 桌面端 WebGL2 懒加载保活（消除 DOM 渲染器框线 Span 漏检与 SGR 7 反显缺陷）；
+    // 必须在 updateSelBtn 声明之后构造，避免 syncSize 回调 TDZ。
+    const webglCtrl = createTerminalWebglController({
+      termId,
+      term,
+      isHidden: () => hiddenRef.current,
+      onAfterRendererSwitch: syncSize,
+    });
+    webglCtrlRef.current = { ctrl: webglCtrl, termId, cwd };
+    // 初始可见时先附着 WebGL（内部已触发一次 syncSize，避免挂载期双 fit/resize）。
+    if (!webglCtrl.attachIfVisible()) syncSize();
     const ro = new ResizeObserver(syncSize);
     ro.observe(host);
-    // 字体异步加载就绪后二次校验，避免初始尺寸基于兜底字体导致列数过宽
+    // 字体异步加载就绪后重测字符尺寸并清图集，避免初始尺寸与字形图集停留兜底字体。
     void document.fonts?.ready?.then(() => {
-      if (alive) syncSize();
+      if (!alive) return;
+      (
+        term as unknown as { _core?: { _charSizeService?: { measure?: () => void } } }
+      )._core?._charSizeService?.measure?.();
+      term.clearTextureAtlas?.();
+      if (!hiddenRef.current) syncSize();
     });
     // 仅当前可见且焦点不在文本输入框内时自动聚焦终端，防止后台 tab 预挂载或回退抢走输入焦点。
     if (!hiddenRef.current) {
@@ -408,10 +588,17 @@ export default function TerminalPanel({
       if (!inEditable) term.focus();
     }
 
-    // 运行时切明暗模式 → 重读主题（含 ANSI 调色板），否则旧终端留着
-    // 另一套明暗的颜色会直接不可读。
+    // 运行时切明暗模式 → 重读主题（含 ANSI 调色板），并在开启 DEC Mode 2031 时
+    // 主动向 PTY 发送 CSI ?997;1|2n，令 omp 等支持动态配色的 TUI 实时重绘（无需切对话）。
     const mo = new MutationObserver(() => {
+      if (!alive) return;
       term.options.theme = readTheme();
+      const nextScheme = currentScheme();
+      if (mode2031 && !replaying && nextScheme !== lastReportedScheme) {
+        lastReportedScheme = nextScheme;
+        persistColorScheme();
+        sendPtyInput(colorSchemeReportSeq(nextScheme));
+      }
     });
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
 
@@ -426,12 +613,25 @@ export default function TerminalPanel({
       offResize.dispose();
       offData();
       inputDisp.dispose();
+      for (const d of parserDisposables) d.dispose();
       termEl?.removeEventListener('contextmenu', onContextMenu);
+      // 严格先释放 WebGL 再安全销毁 xterm，规避 _core 先销毁与 Viewport 延迟回调 TypeError。
+      webglCtrl.dispose();
+      webglCtrlRef.current = null;
       termRef.current = null;
-      term.dispose();
+      disposeXtermSafely(term);
       // 后端 shell 保留（不 dispose）—— 关 tab 时由 store.removeTerminal 收尾。
     };
   }, [termId, cwd]);
+
+  // 首次可见（或 LRU 驱逐/contextLoss 恢复）在浏览器绘制与 ResizeObserver 之前同步挂载 WebGL，
+  // 热 tab 切回时仅 O(1) 刷新 LRU；绑定 (termId, cwd) 防止同帧切换实例时误挂载到即将销毁对象。
+  useLayoutEffect(() => {
+    if (hidden) return;
+    const entry = webglCtrlRef.current;
+    if (!entry || entry.termId !== termId || entry.cwd !== cwd) return;
+    entry.ctrl.attachIfVisible();
+  }, [hidden, termId, cwd]);
 
   // 切回终端 tab（hidden false）后恢复已记忆的滚屏高度（display:none 切回可能重置 viewportY）。
   useEffect(() => {
@@ -469,6 +669,7 @@ export default function TerminalPanel({
     // （display:none→flex 会重新触发 animation）。
     <div
       ref={rootRef}
+      data-testid="terminal-panel"
       className={`${hidden ? 'hidden' : `panel-in flex${widthTransition ? ` ${widthTransition}` : ''}`} relative min-h-0 shrink-0 flex-col bg-bg-input`}
       style={{ width }}
     >

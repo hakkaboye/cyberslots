@@ -35,6 +35,7 @@ function makeAvailability(overrides: Partial<EngineMap<boolean>> = {}): EngineMa
     dsh: false,
     pi: false,
     antigravity: false,
+    acp: false,
     ...overrides,
   };
 }

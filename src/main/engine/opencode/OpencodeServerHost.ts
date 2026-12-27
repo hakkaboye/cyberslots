@@ -27,6 +27,7 @@ import { app } from 'electron';
 import { sanitizePublicEndpointUrl } from '@shared/modelCatalog';
 import type { OpencodeCatalog, OpencodeIntegrationsSnapshot, OpencodeModelEntry } from '@shared/types';
 import { L } from '../../i18n';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 import { killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
 import { log } from '../../log/logger';
@@ -411,7 +412,7 @@ export class OpencodeServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
+      env: withLoopbackNoProxy({
         ...env,
         // v2 仍认 OPENCODE_SERVER_PASSWORD（实测 200），且**不再回打明文密码行**。
         // **两个变量必须同时写**：CLI 的读取顺序是 `OPENCODE_PASSWORD` 优先
@@ -435,7 +436,7 @@ export class OpencodeServerHost {
         // 又不与 2.2.x 的硬编码冲突。
         OPENCODE_SERVER_USERNAME: 'opencode',
         ...(sourceContent !== undefined ? { OPENCODE_CONFIG_CONTENT: sourceContent } : {}),
-      },
+      }),
     });
     this.child = child;
     this.stderrTail.length = 0;
@@ -505,6 +506,17 @@ export class OpencodeServerHost {
       });
       child.once('error', (err) => {
         clearTimeout(timer);
+        if (spec.installType === 'bundled') {
+          reject(
+            new Error(
+              L(
+                `无法启动 OpenCode 桌面端内置 CLI（${spec.command}）: ${err.message}（若桌面端正在更新，请等待更新完成后重试，或另行安装独立 CLI）`,
+                `Failed to launch OpenCode Desktop's bundled CLI (${spec.command}): ${err.message} (if the desktop app is updating, wait for it to finish and retry, or install the standalone CLI)`,
+              ),
+            ),
+          );
+          return;
+        }
         reject(new Error(L(`无法启动 opencode CLI: ${err.message}（未安装？运行 npm i -g @opencode/cli）`, `Failed to launch the opencode CLI: ${err.message} (not installed? run npm i -g @opencode/cli)`)));
       });
     }).catch((err) => {

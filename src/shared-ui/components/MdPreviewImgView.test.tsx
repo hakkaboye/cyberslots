@@ -262,4 +262,86 @@ describe('MdPreviewImgView', () => {
     });
     expect(container.innerHTML).toBe('');
   });
+
+  it('传入 onImageClick 时远端与本地已加载图片均带 cursor-zoom-in 并回传解析后的 URL', async () => {
+    const onImageClick = vi.fn();
+    const loadLocalImage = vi.fn(async () => 'data:image/png;base64,LOCAL_OK');
+
+    render(
+      <MdPreviewImgView
+        docPath="/repo/README.md"
+        cacheScope="s1"
+        loadLocalImage={loadLocalImage}
+        src="https://example.com/pic.png"
+        alt="remote-click"
+        onImageClick={onImageClick}
+      />,
+    );
+    const remoteImg = container.querySelector('img') as HTMLImageElement;
+    expect(remoteImg.className).toContain('cursor-zoom-in');
+    act(() => {
+      remoteImg.click();
+    });
+    expect(onImageClick).toHaveBeenLastCalledWith('https://example.com/pic.png');
+
+    await act(async () => {
+      root.render(
+        <MdPreviewImgView
+          docPath="/repo/README.md"
+          cacheScope="s1"
+          loadLocalImage={loadLocalImage}
+          src="assets/pic.png"
+          alt="local-click"
+          onImageClick={onImageClick}
+        />,
+      );
+      await Promise.resolve();
+    });
+    const localImg = container.querySelector('img') as HTMLImageElement;
+    expect(localImg.className).toContain('cursor-zoom-in');
+    act(() => {
+      localImg.click();
+    });
+    expect(onImageClick).toHaveBeenLastCalledWith('data:image/png;base64,LOCAL_OK');
+  });
+
+  it('被 <a href> 包裹或外部 onClick preventDefault 时不触发 onImageClick', () => {
+    const onImageClick = vi.fn();
+    const loadLocalImage = vi.fn(async () => null);
+
+    render(
+      <a href="https://example.com/docs" onClick={(e) => e.preventDefault()}>
+        <MdPreviewImgView
+          docPath="/repo/README.md"
+          cacheScope="s1"
+          loadLocalImage={loadLocalImage}
+          src="https://example.com/badge.png"
+          alt="badge"
+          onImageClick={onImageClick}
+        />
+      </a>,
+    );
+    const wrappedImg = container.querySelector('img') as HTMLImageElement;
+    act(() => {
+      wrappedImg.click();
+    });
+    expect(onImageClick).not.toHaveBeenCalled();
+
+    render(
+      <MdPreviewImgView
+        docPath="/repo/README.md"
+        cacheScope="s1"
+        loadLocalImage={loadLocalImage}
+        src="https://example.com/pic2.png"
+        alt="prevented"
+        onClick={(e) => e.preventDefault()}
+        onImageClick={onImageClick}
+      />,
+    );
+    const preventedImg = container.querySelector('img') as HTMLImageElement;
+    act(() => {
+      preventedImg.click();
+    });
+    expect(onImageClick).not.toHaveBeenCalled();
+  });
 });

@@ -26,6 +26,9 @@ export interface DevHarnessPorts {
     | 'list'
   >;
   domainBus: DomainEventBus;
+  workspaceFoldersById: (workspaceId: string) => readonly string[] | undefined;
+  terminalExists?: (id: string) => boolean;
+  cronTaskExists?: (id: string) => boolean;
   mainWindow: () => BrowserWindow | undefined;
   mainPerfMonitor?: Pick<MainPerfMonitor, 'latest'>;
   collectMainPerfSample: () => MainPerfSample;

@@ -12,6 +12,7 @@ import {
   buildStorePatchForRemovedSessions,
   collectRemovedSessionIdsForReconcile,
   disposeRemovedSessionsEffects,
+  disposeTerminalQuietly,
   reconcileLiveSessionMemories,
 } from './sessionMemoryLifecycle';
 import { deleteTerminalMemory, isSessionMemoryDeleted, markSessionMemoryLive, rebaseCanonicalPath } from './rightPanelMemoryStore';
@@ -26,6 +27,7 @@ import { patchTurnRetryClear, reportContinueError, runCancelTurnRetry, runContin
 import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
+import { precheckCreateSessionTrust, requestSessionTrustIfApplicable } from './trustHelpers';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
@@ -52,7 +54,7 @@ import {
   createChatCatalogInitActions,
   syncAntigravityCliPathChanged,
 } from './chatStoreCatalogInit';
-import { createChatManageActions, syncVisibleSidechatRead } from './chatStoreManageActions';
+import { createChatManageActions, gitCommitDialogOnSelect, resetNavigationOverlayPatch, syncVisibleSidechatRead } from './chatStoreManageActions';
 import { createChatQueueActions } from './chatStoreQueueActions';
 import { applySessionModeSwitch, createChatSessionActions } from './chatStoreSessionActions';
 import { createChatWebActions } from './chatStoreWebActions';
@@ -93,6 +95,7 @@ import {
   withIpcTimeout,
   WORKFLOW_DISMISS_KEY,
   applyRaceResultPatched,
+  applyLocalUndoUi,
   applySessionMessagesTruncated,
 } from './chatStoreHelpers';
 import {
@@ -151,6 +154,7 @@ export {
   applyEnvelope,
   applyEnvelopeBatch,
   applyRaceResultPatched,
+  applyLocalUndoUi,
   applySessionMessagesTruncated,
   bumpSessionUpdatedAt,
   DEFAULT_FILTER,
@@ -218,21 +222,16 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   engineSwitchOver: null,
   antigravityAccountSwitching: {},
   settings: null,
-  settingsOpen: false,
-  settingsFocusEngine: null,
-  settingsFocusCategory: null,
+  shellView: null,
+  homeView: 'dashboard',
   onboardingOpen: false,
-  cronOpen: false,
-  cronAttachSessionId: null,
-  cronListSessionId: null,
-  cronEditTask: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
+  gitCommitDialog: null,
+  gitCommitBusy: false,
+  gitPushError: {},
   worktreeMergeActionError: {},
-  archivedOpen: false,
-  usageOpen: false,
   navigationEpoch: 0,
-  dashboardOpen: true,
   missionZoomSessionId: null,
   lastActivity: {},
   cronTasks: [],
@@ -393,6 +392,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       useTrustStore.getState().requestTrust({
         engine: res.untrusted.engine,
         cwd: res.untrusted.cwd,
+        ...(res.untrusted.profileId ? { profileId: res.untrusted.profileId } : {}),
         resume: () => void get().sessionWorkspaceUpdate(sessionId, members, opts),
       });
       return { deferred: true };
@@ -411,18 +411,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async createSession(req) {
-    // workspaceTrust 预查（主进程 create/startRuntime 还有硬卡口兜底）：未信任
-    // 不开引擎、不进 creating — 弹确认框，确认后 resume 重试本动作。
-    const trustWs = req.workspaceId ? get().settings?.workspaces.find((w) => w.id === req.workspaceId) : undefined;
-    const trustCwd = trustWs?.folders[0] ?? req.cwd ?? '';
-    // 自动信任开启时跳过预查 — 主进程卡口会静默落信任，不弹窗。
-    if (trustCwd && !get().settings?.workspaceAutoTrust) {
-      const chk = await window.cyberslots.trustCheck({ engine: req.engine, cwd: trustCwd }).catch(() => undefined);
-      if (chk && !chk.trusted) {
-        useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
-        return;
-      }
-    }
+    const trustCheck = await precheckCreateSessionTrust(req, get().settings, () => get().createSession(req));
+    if (trustCheck.deferred) return;
+    const { cwd: trustCwd, profileId: trustProfileId } = trustCheck;
     // 任何会话导航都退出赛马全屏视图（赛马继续后台跑，Composer 🏇 可回），
     // 否则 RaceView 压在 ChatView 上，侧栏点击看起来全部失灵。
     const raceStore = useRaceStore.getState();
@@ -439,7 +430,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
-          useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
+          useTrustStore.getState().requestTrust({
+            engine: req.engine,
+            cwd: trustCwd,
+            ...(trustProfileId ? { profileId: trustProfileId } : {}),
+            resume: () => get().createSession(req),
+          });
           return undefined;
         }
         rlog.error('chat', 'sessionCreate ipc failed', { engine: req.engine, cwd: req.cwd }, err);
@@ -488,6 +484,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({
       activeSessionId: id,
       missionZoomSessionId: null,
+      gitCommitDialog: gitCommitDialogOnSelect(s, id),
       engineSwitchOver: s.engineSwitchOver && s.engineSwitchOver.sessionId !== id ? null : s.engineSwitchOver,
       navigationEpoch: prevSessionId !== id || Boolean(currentRaceId) ? s.navigationEpoch + 1 : s.navigationEpoch,
       ...resolveDockFocusSidebarPatch(s, {
@@ -557,12 +554,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       if (!meta) rlog.warn('chat', 'notification activate: session not found', { sessionId });
       return;
     }
-    // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
-    // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
-    get().closeNavigationOverlays();
-    set({ dashboardOpen: false });
     // 赛马角色会话在侧栏隐藏，点击通知应定位到所属赛马页而不是隐藏对话。
     if (meta.raceId) {
+      // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
+      // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
+      get().closeNavigationOverlays();
       const race = useRaceStore.getState().races[meta.raceId];
       if (race) {
         if (race.parentSessionId) {
@@ -578,8 +574,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       }
       return;
     }
-    // 已归档会话先从归档还原，保证侧栏可见、返回可点。
+    // 已归档会话先完成解档再关覆盖层（fail-closed）：避免异步 IPC 等待期内
+    // 壳层先退场短暂露出旧会话停靠 WCV，或解档失败时破坏当前覆盖层。
     if (meta.archived) await get().archiveSession(sessionId, false);
+    get().closeNavigationOverlays();
     // 通知点击的意图是「看这条对话」：显式不恢复该会话停驻的赛马页，
     // 否则会被带到赛马全屏视图而不是对话。
     get().selectSession(sessionId, { restoreRace: false });
@@ -690,7 +688,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   removeTerminal(sessionId, termId) {
-    void window.cyberslots.terminalDispose(termId); // 同步杀掉后端 PTY
+    disposeTerminalQuietly(termId);
     deleteTerminalMemory(sessionId, termId);
     set((s) => ({
       terminals: { ...s.terminals, [sessionId]: (s.terminals[sessionId] ?? []).filter((t) => t.id !== termId) },
@@ -823,42 +821,53 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ...(open ? { navigationEpoch: s.navigationEpoch + 1 } : {}),
     }));
   },
-  closeNavigationOverlays() {
+  closeNavigationOverlays(nextShellView = null) {
     get().cancelWarmUpSessionDebounced();
-    // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
-    get().setSearchPanelOpen(false, 'navigate');
-    set((s) => ({
-      settingsOpen: false,
-      usageOpen: false,
-      archivedOpen: false,
-      cronOpen: false,
-      cronAttachSessionId: null,
-      cronListSessionId: null,
-      cronEditTask: null,
-      worktreeMergeSessionId: null,
-      engineSwitchOver: null,
-      missionZoomSessionId: null,
-      navigationEpoch: s.navigationEpoch + 1,
-    }));
+    // 单次原子更新：同步关闭侧栏搜索、切入 nextShellView 并清理会话作用域模态，
+    // 避免 sidebarSearchOpen: true → nextShellView !== null 时 selectWindowOverlayOpen 出现瞬态 false。
+    if (get().sidebarSearchOpen) {
+      rlog.info('ui.search', 'search panel toggled', { open: false, cause: 'navigate' });
+    }
+    set((s) => resetNavigationOverlayPatch(s, nextShellView));
     const raceStore = useRaceStore.getState();
     raceStore.closeSetup();
     raceStore.closeTune();
   },
   openSettings(opts) {
-    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），
-    // 表现为「快捷键没反应」。先清掉其它覆盖层再开设置。
-    get().closeNavigationOverlays();
-    set({
-      settingsOpen: true,
-      settingsFocusEngine: opts?.engine ?? null,
-      settingsFocusCategory: opts?.category ?? null,
+    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），原子清场并切入 settings。
+    get().closeNavigationOverlays({
+      kind: 'settings',
+      focusEngine: opts?.engine ?? null,
+      focusCategory: opts?.category ?? null,
     });
   },
+  closeShellView(expectedKind) {
+    set((s) => {
+      if (!s.shellView) return s;
+      if (expectedKind && s.shellView.kind !== expectedKind) return s;
+      return { shellView: null };
+    });
+  },
+  clearCronScope() {
+    set((s) =>
+      s.shellView?.kind === 'cron' && s.shellView.scope.mode !== 'all'
+        ? { shellView: { kind: 'cron', scope: { mode: 'all' } } }
+        : s,
+    );
+  },
   clearSettingsFocusEngine() {
-    set({ settingsFocusEngine: null });
+    set((s) =>
+      s.shellView?.kind === 'settings' && s.shellView.focusEngine != null
+        ? { shellView: { ...s.shellView, focusEngine: null } }
+        : s,
+    );
   },
   clearSettingsFocusCategory() {
-    set({ settingsFocusCategory: null });
+    set((s) =>
+      s.shellView?.kind === 'settings' && s.shellView.focusCategory != null
+        ? { shellView: { ...s.shellView, focusCategory: null } }
+        : s,
+    );
   },
   openNewSession(options) {
     const raceStore = useRaceStore.getState();
@@ -872,7 +881,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (options?.project !== undefined) get().setExternalProjectTarget(options.project);
     set((s) => ({
       activeSessionId: null,
-      dashboardOpen: false,
+      homeView: 'new-session',
       ...resolveDockFocusSidebarPatch(s, {
         activeSessionId: null,
         dockFocusBySession: s.dockFocusBySession,
@@ -1246,13 +1255,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
           // dispatch ack 的调用方必须知道「尚未投递」；steerQueued 会把恢复动作
           // 接回自身，避免这里吞掉信任等待并误删队列项。
           if (ack === 'dispatch') throw err;
-          if (m?.cwd) {
-            useTrustStore.getState().requestTrust({
-              engine: m.engine,
-              cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
-            });
-          }
+          requestSessionTrustIfApplicable(m, () =>
+            get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
+          );
           errorHandled = true;
           return;
         }
@@ -1420,12 +1425,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
       bumpSwarmRefreshSeq(sessionId);
       clearSessionSwarmDismiss(set, get, sessionId);
-      mutateUi(set, sessionId, (ui) => {
-        const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-        return idx < 0
-          ? { ...ui, swarmSnapshot: undefined }
-          : { ...ui, swarmSnapshot: undefined, messages: ui.messages.slice(0, idx) };
-      });
+      applyLocalUndoUi(set, sessionId, messageId);
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
@@ -1672,8 +1672,8 @@ useChatStore.subscribe((s, prev) => {
   if (s.settings?.language !== prev.settings?.language) {
     setI18nLang(s.settings?.language);
   }
-  const nextActive = s.dashboardOpen ? null : s.activeSessionId;
-  const prevActive = prev.dashboardOpen ? null : prev.activeSessionId;
+  const nextActive = s.activeSessionId;
+  const prevActive = prev.activeSessionId;
   if (nextActive !== prevActive && typeof window !== 'undefined') {
     const fn = window.cyberslots?.sessionSetActive;
     if (fn) void Promise.resolve(fn(nextActive)).catch(() => undefined);

@@ -35,22 +35,27 @@ import { buildPiLaunchArgs, supportsPiReadOnlyToolAllowlist } from './piAdapterI
 import { log } from '../../log/logger';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { compatAudit } from '../compatAudit';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   CancelableEngineRetry,
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   DialectCensusAware,
+  EffortSyncResult,
+  EffortSyncable,
   EngineAdapter,
   ForkSourceable,
   Forkable,
   BlockedRetryAbortable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   SkillPromptable,
   Steerable,
   SteerBoundaryNotifying,
   TelemetryReadable,
 } from '../EngineAdapter';
+import type { DirectMcpSessionLease } from '../mcp/directMcpLease';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import {
@@ -145,6 +150,8 @@ export interface PiAdapterOptions {
   extensionDir?: string;
   /** per-session MCP 服务器（经官方扩展 API `pi.registerMcpServer` 注入）。 */
   mcpServers?: PiMcpServerSpec[];
+  /** 可选内置 MCP 网关直连租约（取消/看门狗中止在途，退出/销毁吊销）。 */
+  mcpLease?: DirectMcpSessionLease;
   /** 显式注入的额外扩展文件（`--extension <path>`）：录制/测试探针用，生产不传。 */
   extraExtensions?: string[];
   /** 赛马/无人值守：Pi 无审批面，此值不改变行为（保留以对齐统一构造签名）。 */
@@ -178,7 +185,9 @@ export class PiAdapter
     SteerBoundaryNotifying,
     TelemetryReadable,
     ContextWindowAware,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable,
+    McpAccessSyncable
 {
   private readonly opts: PiAdapterOptions;
   readonly pipeline: EngineSessionPipeline;
@@ -530,6 +539,7 @@ export class PiAdapter
   }
 
   async cancel(): Promise<void> {
+    this.opts.mcpLease?.abortInFlight();
     const channel = this.channel;
     if (!channel || this.disposed) return;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
@@ -1300,9 +1310,14 @@ export class PiAdapter
     return true;
   }
 
+  async syncMcpAccess(): Promise<void> {
+    this.opts.mcpLease?.syncAccess();
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.opts.mcpLease?.revoke();
     this.steeredTurnId = undefined;
     this.retryAbortState = undefined;
     this.retryAbortEscalatedTurnId = undefined;
@@ -1410,6 +1425,14 @@ export class PiAdapter
     this.emitThinking();
     // 切模型后的窗口桥接帧（origin 标 model-switch，与其它引擎同口径）。
     this.kernel.applyIntent(decodePiUsageFrame(this.contextUsed, this.contextMax, undefined, 'model-switch'));
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const clean = effort?.trim();
+    if (!clean || !this.channel || this.disposed) return 'next-turn';
+    const target = clampPiThinkingLevel(this.model, clean);
+    await this.setThinkingLevel(target);
+    return target === clean ? 'hot' : { effect: 'hot', effective: target };
   }
 
   private async refreshThinkingLevels(): Promise<void> {
@@ -1604,6 +1627,7 @@ export class PiAdapter
 
   private handleExit(error: Error): void {
     if (this.disposed) return;
+    this.opts.mcpLease?.revoke();
     this.kernel.applyIntent(decodePiSessionStatusFrame('closed', 'engine-exited'));
     if (this.turnActive) {
       this.turnError = { message: error.message, code: 'pi-process-exited', transient: true };
@@ -1613,6 +1637,7 @@ export class PiAdapter
 
   private onWatchdogFire(min: number): void {
     if (!this.turnActive) return;
+    this.opts.mcpLease?.abortInFlight();
     this.kernel.applyIntent(
       decodePiNoticeFrame(
         this.turnId,
@@ -1640,6 +1665,7 @@ export class PiAdapter
   private async terminate(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.opts.mcpLease?.revoke();
     this.steeredTurnId = undefined;
     this.retryAbortState = undefined;
     this.retryAbortEscalatedTurnId = undefined;

@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const DSH_MANIFEST = {
   id: 'dsh',
+  kind: 'builtin',
   label: 'DeepSeek Harness',
   shortLabel: 'DSH',
   tier: 1,
@@ -20,6 +21,7 @@ export const DSH_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'dsh-catalog',
   effortStrategy: 'dsh-catalog',
   effortControl: 'pill-follow-default',

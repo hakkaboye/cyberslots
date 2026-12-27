@@ -114,7 +114,7 @@ function rebaseTextMarkers(
   return { changed, text: out };
 }
 
-/** messages/<id>.json（含 *.undo-bak.json 全量备份，结构同款）：改写 user 消息
+/** messages/<id>.json（仅消息数组；自描述 *.undo-bak.json 由 dataDir.ts 跳过）：改写 user 消息
  *  attachments[]、selections[]（CodeSelection.path / TerminalSelection.cwd）
  *  与 text 里魔法贴标记的路径段。非数组输入原样返回。 */
 export function rebaseMessages(

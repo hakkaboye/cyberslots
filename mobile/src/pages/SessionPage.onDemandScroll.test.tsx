@@ -170,15 +170,14 @@ describe('长对话首屏与后台暖窗', () => {
       expect(requestsOf('session.getMessages')).toHaveLength(0);
       expect(host.querySelector('[data-msg-id="m-1999"]')).not.toBeNull();
 
-      await advance(2_600); // 900ms 起步 + 260ms 分页链
+      await advance(2_600); // 无内部缺口时不再后台自动暖加载
       const warmCalls = requestsOf('session.getMessages').length;
       const loaded = host.querySelectorAll('[data-msg-id]').length;
-      expect(warmCalls).toBeGreaterThan(0);
-      expect(loaded).toBeGreaterThan(80);
-      expect(loaded).toBeLessThan(500); // 不得一路整拉到 2000 条
+      expect(warmCalls).toBe(0);
+      expect(loaded).toBe(80);
       expect(requestsOf('session.getMessages').some((p) => p.offset === 0)).toBe(false);
       await advance(1_200);
-      expect(requestsOf('session.getMessages')).toHaveLength(warmCalls); // 暖窗封顶，链真正停手
+      expect(requestsOf('session.getMessages')).toHaveLength(warmCalls);
 
       const older = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息'));
       expect(older).toBeTruthy(); // 更早历史仍明确可按需取，不是被裁掉
@@ -630,7 +629,8 @@ describe('分页回包与用户滑动竞态', () => {
         calls: requestsOf('session.getMessages').length,
       }));
       const countBeforeClick = host.querySelectorAll('[data-msg-id]').length;
-      expect(countBeforeClick).toBeGreaterThanOrEqual(240);
+      // 取消无缺口暖加载后首屏仅保留首尾页 80 条。
+      expect(countBeforeClick).toBe(80);
       const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
       expect(btn).toBeTruthy();
 
@@ -769,6 +769,65 @@ describe('前插锚点与惯性等待纯函数', () => {
     expect(applied.appliedDelta).toBe(500);
     expect(scroller.scrollTop).toBe(800);
     expect(nodes[2].getBoundingClientRect().top).toBe(100);
+  });
+
+  it('非首项边界折叠组与 gap 首选折叠组自动让位于紧邻稳定项，避免改座欠补', () => {
+    const scroller = document.createElement('div');
+    const content = document.createElement('div');
+    const wrapper = document.createElement('div');
+    content.appendChild(wrapper);
+    // 截断边界回合：m-plan（未折叠固定项）在下标 0，worked-t1 在下标 1（视口顶可见），m-final/m-next 在后
+    const keys = ['m-plan', 'worked-t1', 'm-final', 'm-next'];
+    const nodes = keys.map((key) => {
+      const node = document.createElement('div');
+      node.dataset.itemKey = key;
+      wrapper.appendChild(node);
+      return node;
+    });
+    scroller.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 2_400 });
+    scroller.scrollTop = 400;
+    const beforeRects = [-120, 10, 80, 180];
+    nodes.forEach((node, i) => {
+      node.getBoundingClientRect = () => ({ top: beforeRects[i], bottom: beforeRects[i] + 50 }) as DOMRect;
+    });
+
+    // ① 视口首可见项是下标 1 的 worked-t1：优先把稳定非组项排在前面，worked-t1 仅作尾备选
+    const snap = capturePrependSnapshot(scroller, content)!;
+    expect(snap.anchors.map((a) => a.key)).toEqual(['m-final', 'm-next', 'worked-t1']);
+
+    // 前插 600px 后 worked-t1 改座到 m-plan 上方（位移仅 +200px），m-final 实际位移 +600px：
+    // 锚定 m-final 必须精确补足 +600px，不能被 worked-t1 欠补拉偏。
+    const afterContentTops = [900, 610, 1080, 1180];
+    nodes.forEach((node, i) => {
+      node.getBoundingClientRect = () =>
+        ({ top: afterContentTops[i] - scroller.scrollTop, bottom: afterContentTops[i] + 50 - scroller.scrollTop }) as DOMRect;
+    });
+    const applied = applyPrependCompensation(scroller, content, snap);
+    expect(applied.appliedDelta).toBe(600);
+    expect(scroller.scrollTop).toBe(1000);
+    expect(nodes[2].getBoundingClientRect().top).toBe(80);
+
+    // ② gap 回填 preferredKey 命中 worked-t1：同样优先紧邻非组项，worked-t1 殿后
+    scroller.scrollTop = 400;
+    nodes.forEach((node, i) => {
+      node.getBoundingClientRect = () => ({ top: beforeRects[i], bottom: beforeRects[i] + 50 }) as DOMRect;
+    });
+    const gapSnap = capturePrependSnapshot(scroller, content, { preferredKey: 'worked-t1', viewport: true })!;
+    expect(gapSnap.anchors.map((a) => a.key)).toEqual(['m-final', 'm-next', 'worked-t1']);
+
+    // ③ 仅有折叠组项时仍回退到非窗口首项的组节点（不落空）
+    wrapper.innerHTML = '';
+    const onlyGroups = ['worked-0', 'worked-1'].map((key, i) => {
+      const node = document.createElement('div');
+      node.dataset.itemKey = key;
+      node.getBoundingClientRect = () => ({ top: i * 50, bottom: i * 50 + 40 }) as DOMRect;
+      wrapper.appendChild(node);
+      return node;
+    });
+    expect(onlyGroups.length).toBe(2);
+    const groupOnlySnap = capturePrependSnapshot(scroller, content)!;
+    expect(groupOnlySnap.anchors.map((a) => a.key)).toEqual(['worked-1']);
   });
 
   it('触摸中 / 中段惯性为 busy，顶壁不等待；松手前等待不结束，中止立即退出', async () => {

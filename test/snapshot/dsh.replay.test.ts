@@ -1181,7 +1181,16 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
         const protocolEvents = normalizedEventsOf(normalizeFrames(frames));
         if (scenario === 'background') {
           const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
-          expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain('subagent/catalog');
+          // 语义不变量（契约 598）：后台工作必须被引擎登记。0.4.0 起走通用 `job/registered`
+          // （上游移除 workflow 工具）；旧基线的 `tool-workflow/run-start` / 后台子代理
+          // `subagent/catalog` 同为此类登记证据，按并集判，不钉死单一帧型。
+          const registrationEvidence = ['job/registered', 'tool-workflow/run-start', 'subagent/catalog'].filter((marker) =>
+            text.includes(marker),
+          );
+          expect(
+            registrationEvidence.length,
+            'background 场景没有后台登记帧（job/registered 或 tool-workflow/run-start 或 subagent/catalog）',
+          ).toBeGreaterThan(0);
           expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
           const activeBg = res.preDisposeEvents.filter(
             (event) => event.type === 'background.task.upsert' || (event.type === 'background.status' && event.alive > 0),

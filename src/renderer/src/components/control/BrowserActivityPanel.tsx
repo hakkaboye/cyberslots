@@ -21,6 +21,7 @@ import {
 import type { BrowserPanelState, BrowserSessionActivity } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { selectIsShellViewOpen } from '../../store/shellRoute';
 import { showToast } from '../../store/toastStore';
 import { useT, type MsgKey } from '../../i18n';
 import { BrandHero, BrandSpinner } from '../brand';
@@ -65,8 +66,8 @@ export function BrowserActivityPanel({
   const t = useT();
   const sessionsMeta = useChatStore((s) => s.sessions);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
-  const dashboardOpen = useChatStore((s) => s.dashboardOpen);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
+  const shellViewOpen = useChatStore(selectIsShellViewOpen);
 
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [idleExpanded, setIdleExpanded] = useState(false);
@@ -246,8 +247,8 @@ export function BrowserActivityPanel({
     const isCurrent =
       Boolean(navSessionId) &&
       navSessionId === activeSessionId &&
-      !dashboardOpen &&
-      !activeRaceId;
+      !activeRaceId &&
+      !shellViewOpen;
     return (
       <BrowserActivitySessionRow
         key={rowKey}

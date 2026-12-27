@@ -1069,6 +1069,31 @@ describe('PiAdapter · R1 回归（官方帧序）', () => {
     expect(of(h.events, 'thinking.update').at(-1)?.current).toBe('high');
   });
 
+  it('★ setEffort：直推热切返 hot；被 clamp 时回填 { effect: hot, effective }；清空返 next-turn；拒绝抛错', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    await expect(h.adapter.setEffort('high')).resolves.toBe('hot');
+    expect(h.channel.last('set_thinking_level')).toMatchObject({ level: 'high' });
+    await expect(h.adapter.setEffort(undefined)).resolves.toBe('next-turn');
+
+    // clamp 场景：当前模型若不含 xhigh，clamp 到模型最高档并回填 effective 避免 meta.effort 分叉
+    const clamped = await h.adapter.setEffort('xhigh');
+    if (typeof clamped === 'object') {
+      expect(clamped.effect).toBe('hot');
+      expect(clamped.effective).toBeDefined();
+      expect(h.channel.last('set_thinking_level')).toMatchObject({ level: clamped.effective });
+    } else {
+      expect(clamped).toBe('hot');
+    }
+    await h.adapter.dispose();
+
+    const failCh = new FakePiChannel((cmd) => (cmd.type === 'set_thinking_level' ? { success: false, error: 'boom' } : undefined));
+    const hFail = makeAdapter({}, failCh);
+    await hFail.adapter.start();
+    await expect(hFail.adapter.setEffort('high')).rejects.toThrow('boom');
+    await hFail.adapter.dispose();
+  });
+
   it('★ 摘要/压缩重试可见（契约 425）：第 n/m 次 + 原因，同一 attempt 去重', async () => {
     const h = makeAdapter();
     await h.adapter.start();

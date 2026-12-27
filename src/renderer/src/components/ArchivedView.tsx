@@ -111,7 +111,7 @@ interface DeleteOutcome {
 
 export default function ArchivedView(): JSX.Element | null {
   const t = useT();
-  const open = useChatStore((s) => s.archivedOpen);
+  const open = useChatStore((s) => s.shellView?.kind === 'archived');
   const sessions = useChatStore((s) => s.sessions);
   // 删除流程中枢（单飞闸口 + 实时进度 + 可中止）：历史上的「清空全部 / 按天
   // 清理 / 批量删除」是黑盒长循环 —— 没有进度、无法中止，且删除期间还能点
@@ -367,7 +367,7 @@ export default function ArchivedView(): JSX.Element | null {
     exitBatchMode();
     setBatchDeleteConfirmOpen(false);
     setOutcome(null);
-    useChatStore.setState({ archivedOpen: false });
+    useChatStore.getState().closeShellView('archived');
   };
   const close = (): void => {
     if (deletingAny) return;
@@ -502,6 +502,7 @@ export default function ArchivedView(): JSX.Element | null {
           列表区 flex-1 吸收剩余空间自行滚动。
           编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
       <div
+        data-testid="archived-view"
         className={`flex h-[80vh] ${COLUMN_DIALOG_WIDTH} flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
             <div className="flex items-center justify-between px-5 pb-1 pt-4">

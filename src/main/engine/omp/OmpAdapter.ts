@@ -29,12 +29,15 @@ import type {
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   CancelableEngineRetry,
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   DialectCensusAware,
+  EffortSyncResult,
+  EffortSyncable,
   EngineAdapter,
   Goalable,
   BlockedRetryAbortable,
@@ -63,10 +66,12 @@ import { TurnUsageAccumulator } from '../turnUsage';
 import { SettledTools } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
+import { isValidOmpSessionFile } from '../compactionReaders';
 import { isReadOnlyToolName, readOnlyToolCategory } from '../readOnlyPolicy';
 import { OmpCompactCards } from './compactCard';
 import { extractOmpDataRecord } from './dialect/wireParse';
 import { ompAudit, ompSpawnEnvAsync, resolveOmpCli } from './identity';
+import { resolveOmpResumeTarget } from './resumeTarget';
 import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
 import { createOmpTransport, type OmpExit, type OmpFrame, type OmpTransportLike } from './rpcTransport';
@@ -128,7 +133,8 @@ export class OmpAdapter
     TelemetryReadable,
     ContextWindowAware,
     SubagentInspectable,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable
 {
   private readonly readOnly: boolean;
   private readOnlySettlementFailed = false;
@@ -136,6 +142,8 @@ export class OmpAdapter
   private readOnlyDriftSeen = false;
   private readOnlyDriftReason: string | undefined;
   private transport: OmpTransportLike | undefined;
+  private rawSessionRef: string | undefined;
+  private sessionFilePersisted = false;
   private engineSessionId = '';
   private disposed = false;
   private suppressExitEmit = false;
@@ -190,7 +198,8 @@ export class OmpAdapter
 
     this.approvalMode = new OmpApprovalMode(this.readOnly ? 'default' : opts.permissionMode, {
       hasActiveTurn: () => this.activeTurn !== undefined,
-      hasSession: () => this.engineSessionId.length > 0,
+      // 未落盘前也允许切审批档重启进程（respawnForApproval 会按已落盘状态决定是否带 --session）。
+      hasSession: () => Boolean(this.rawSessionRef || this.engineSessionId),
       isDisposed: () => this.disposed,
       emitModes: () => this.emitModes(),
       pendingApprovalIds: () => this.controlPlane.pendingApprovalIds(),
@@ -251,7 +260,7 @@ export class OmpAdapter
       bgLedger: this.bgLedger,
       emitFrame: (frame) => this.kernel.applyIntent(frame),
       getSpawnGen: () => this.spawnGen,
-      getToolTitle: (toolCallId) => this.turnLifecycle.toolTitles.get(toolCallId),
+      getToolTitle: (toolCallId) => this.kernel.getToolCard(toolCallId)?.title,
       findViewByEngineId: (id) => this.subagentBatch.findViewByEngineId(id),
       getSubagents: () => this.subagentBatch.subagents.values(),
       isAmbiguousId: (id) => this.subagentBatch.ambiguousIds.has(id),
@@ -285,6 +294,7 @@ export class OmpAdapter
       getCwd: () => this.opts.cwd,
       getUnattended: () => this.opts.unattended === true,
       getReadOnly: () => this.readOnly,
+      isDisposed: () => this.disposed,
       getSessionId: () => this.opts.sessionId ?? 'omp',
       onReadOnlySettlementFailed: () => this.failReadOnlyInteractionSettlement(),
       getHostMcpServers: () => this.opts.hostMcpServers,
@@ -307,6 +317,7 @@ export class OmpAdapter
       compactCards: this.compactCards,
       getInitialModelId: () => this.opts.modelId,
       getResumeSessionIdOpt: () => this.opts.resumeSessionId,
+      getReadOnly: () => this.readOnly,
       isDisposed: () => this.disposed,
       getTransport: () => this.transport,
       requireTransport: () => this.requireTransport(),
@@ -314,7 +325,7 @@ export class OmpAdapter
       openTurn: (host) => this.turnLifecycle.openTurn(host),
       settleTurn: (stopReason, extra) => this.turnLifecycle.settleTurn(stopReason, extra),
       setEngineSessionId: (id) => {
-        this.engineSessionId = id;
+        this.setReportedSessionRef(id);
       },
       requestQuiet: (command, label) => this.requestQuiet(command, label),
       emitError: (source, message, code) => this.emitError(source, message, code),
@@ -349,6 +360,7 @@ export class OmpAdapter
         void this.runtimeSync.refreshPlanMode();
       },
       notifySteerBoundary: () => this.steerBoundaryListener?.(),
+      syncPersistedSessionFile: (emitMeta) => this.syncPersistedSessionFile(emitMeta),
       isManualCompactInFlight: () => this.runtimeSync.manualCompactInFlight,
       isCurrentTransport: (t) => this.transport === t,
       forceStopBlockedTurn: (turnId, expectedTransport) => this.forceStopBlockedTurn(turnId, expectedTransport),
@@ -406,7 +418,7 @@ export class OmpAdapter
   }
 
   private ensureResumeModel(): Promise<void> {
-    return this.runtimeSync.ensureResumeModel();
+    return this.runtimeSync.ensureResumeModel(this.opts.preferredModelId).then(() => undefined);
   }
 
   private applyThinkingLevel(effort: string): Promise<void> {
@@ -428,6 +440,7 @@ export class OmpAdapter
   // ---------------------------------------------------------------- lifecycle
 
   async start(): Promise<{ engineSessionId: string }> {
+    const startAt = Date.now();
     if (this.readOnly) {
       this.readOnlyArmed = false;
       this.readOnlyDriftSeen = false;
@@ -437,13 +450,17 @@ export class OmpAdapter
     this.kernel.setStatus('starting');
     this.subagentBatch.subagentUsage.begin();
     this.background.resetBackgroundLedger();
-    await this.ensureResumeModel();
+    const resumeModelRes = await this.runtimeSync.ensureResumeModel(this.opts.preferredModelId);
 
     if (this.disposed) {
       log.warn('engine.omp', 'disposed before model validation', { cwd: this.opts.cwd });
       throw new Error('Engine disposed during start');
     }
-    const validatedModelId = await validateModelBeforeSpawn(this.runtimeSync.currentModelId, this.opts.cwd);
+    const validatedModelId = await validateModelBeforeSpawn(this.runtimeSync.currentModelId, this.opts.cwd, {
+      preferredModelId: this.opts.preferredModelId,
+      ...resumeModelRes,
+    });
+    const resolveModelMs = Date.now() - startAt;
     if (this.disposed) {
       log.warn('engine.omp', 'disposed after model validation', { cwd: this.opts.cwd });
       throw new Error('Engine disposed during start');
@@ -459,13 +476,37 @@ export class OmpAdapter
     }
 
     const adapterAtStart = this;
-    this.approvalMode.noteSpawned(await this.spawnEngine());
-    if (adapterAtStart !== this) {
-      log.debug('engine.omp', 'adapter changed during spawn, skipping cleanup of old instance', { cwd: this.opts.cwd });
-      return { engineSessionId: this.engineSessionId };
+    const expectedSpawnGen = this.spawnGen + 1;
+    // 与 spawnEngine + postSpawnHandshake 并行建立宿主 MCP 桥（只读分支跳过）；
+    // 若中途抛错或 dispose，finally 必定回收已连上的 bridge，杜绝孤儿 stdio 子进程。
+    let bridgeAdopted = false;
+    const bridgePromise = this.readOnly ? undefined : this.controlPlane.connectHostTools();
+    let spawnMs = 0;
+    let handshakeMs = 0;
+    let hostToolsMs = 0;
+    try {
+      const tSpawn = Date.now();
+      this.approvalMode.noteSpawned(await this.spawnEngine());
+      spawnMs = Date.now() - tSpawn;
+      if (adapterAtStart !== this) {
+        log.debug('engine.omp', 'adapter changed during spawn, skipping cleanup of old instance', { cwd: this.opts.cwd });
+        return { engineSessionId: this.engineSessionId };
+      }
+      const tHandshake = Date.now();
+      await this.runtimeSync.postSpawnHandshake();
+      handshakeMs = Date.now() - tHandshake;
+      const tHost = Date.now();
+      bridgeAdopted = true;
+      await this.controlPlane.setupHostTools(
+        bridgePromise,
+        () => !this.disposed && this.spawnGen === expectedSpawnGen,
+      );
+      hostToolsMs = Date.now() - tHost;
+    } finally {
+      if (bridgePromise && !bridgeAdopted) {
+        void bridgePromise.then((bridge) => bridge?.close().catch(() => undefined)).catch(() => undefined);
+      }
     }
-    await this.runtimeSync.postSpawnHandshake();
-    await this.controlPlane.setupHostTools();
 
     this.emitModes();
     if (this.runtimeSync.currentModelId) {
@@ -473,7 +514,41 @@ export class OmpAdapter
     }
     void this.runtimeSync.refreshModelCatalog();
     this.kernel.setStatus('idle');
+    this.syncPersistedSessionFile(false);
+    log.info('engine.omp', 'startup timing', {
+      sessionId: this.opts.sessionId,
+      resumed: Boolean(this.opts.resumeSessionId),
+      resolveModelMs,
+      spawnMs,
+      handshakeMs,
+      hostToolsMs,
+      totalMs: Date.now() - startAt,
+    });
     return { engineSessionId: this.engineSessionId };
+  }
+
+  /**
+   * OMP 19.x 延后到首条助手消息落盘（`#shouldHaveSessionFile`）才真正写出 `.jsonl`；
+   * 未落盘前不得暴露 `engineSessionId`（契约 604），否则空闲回收后下次重开会误判缺失并无限重播降级。
+   * 判据与 `OMP_PLUGIN.isMissingResumeTarget` 完全同源：`resolveOmpResumeTarget` + `isValidOmpSessionFile`。
+   */
+  private setReportedSessionRef(ref: string): void {
+    const clean = ref.trim();
+    this.rawSessionRef = clean || undefined;
+    const resolved = resolveOmpResumeTarget(this.opts.cwd, this.rawSessionRef);
+    this.sessionFilePersisted = isValidOmpSessionFile(resolved);
+    this.engineSessionId = this.sessionFilePersisted && resolved ? resolved : '';
+  }
+
+  private syncPersistedSessionFile(emitMeta: boolean): void {
+    if (this.disposed || this.sessionFilePersisted || !this.rawSessionRef) return;
+    const resolved = resolveOmpResumeTarget(this.opts.cwd, this.rawSessionRef);
+    if (!isValidOmpSessionFile(resolved)) return;
+    this.sessionFilePersisted = true;
+    this.engineSessionId = resolved!;
+    if (emitMeta) {
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: resolved! } });
+    }
   }
 
   private async spawnEngine(): Promise<PermissionMode> {
@@ -658,6 +733,12 @@ export class OmpAdapter
 
   setModel(modelId: string): Promise<void> {
     return this.runtimeSync.setModel(modelId);
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const clean = effort?.trim();
+    if (!clean || !this.transport || this.disposed) return 'next-turn';
+    return this.runtimeSync.setThinkingLevelLive(clean);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -1117,6 +1198,8 @@ export class OmpAdapter
     await old?.dispose(new Error('approval-mode respawn'));
     if (this.disposed) throw new Error('omp: adapter disposed');
     this.kernel.advanceEpoch();
+    this.syncPersistedSessionFile(true);
+    const prevEngineSessionId = this.engineSessionId;
     this.overrideResumePath = this.engineSessionId;
     this.approvalMode.noteSpawned(await this.spawnEngine());
     if (this.disposed) {
@@ -1126,6 +1209,9 @@ export class OmpAdapter
     this.suppressExitEmit = false;
     this.background.resetBackgroundLedger();
     await this.runtimeSync.postSpawnHandshake();
+    if (this.engineSessionId !== prevEngineSessionId) {
+      this.kernel.applyIntent({ kind: 'session.meta', patch: { engineSessionId: this.engineSessionId } });
+    }
     await this.controlPlane.registerHostTools();
     this.emitModes();
     if (this.runtimeSync.currentModelId) {

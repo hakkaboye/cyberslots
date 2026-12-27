@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Copy, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
+import { resolveShellCardCommand } from '@shared/shellCardCommand';
 import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import type { UnifiedMessage } from '@shared/types';
@@ -21,14 +22,16 @@ import { AgentOrbitRing } from '../../AgentOrbitRing';
 import { Tip } from '../../Tip';
 import { BrandSpinner } from '../../brand';
 import { Collapsible } from './Collapsible';
-import { useFoldDefaults } from '../StreamFoldContext';
+import { useFoldDefaults, useSessionCwd } from '../StreamFoldContext';
 
 export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
   const fold = useFoldDefaults();
+  const cwd = useSessionCwd();
   // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。用户点过即听用户。
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [showRawCmd, setShowRawCmd] = useState(false);
   const open = userOpen ?? fold.cardOpen;
   const fallbackSettled = msg.content?.bgFallbackSettled === true;
   const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
@@ -45,6 +48,11 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   const bgReceipt = useMemo(() => parseShellBackgroundReceipt(out), [out]);
   // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出；缺省时回落回执里的描述命令。
   const cmd = rawCmd ?? bgReceipt.descriptionCommand;
+  // 双端同源视图模型：严格匹配当前会话 cwd 且未包装时隐藏冗余 `cd <cwd>` 前缀；复制恒走原文，支持一键切回查看原文。
+  const { displayTitle, canHideCd, displayedCommand: displayedCmd } = useMemo(
+    () => resolveShellCardCommand(msg, cmd, cwd, showRawCmd),
+    [msg, cmd, cwd, showRawCmd],
+  );
   const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
   const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
   const expandable = !!(cmd || realOut || showBgNotice || fallbackSettled);
@@ -122,7 +130,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
             <div className="flex min-h-5 items-center gap-2">
               {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（U5/U6），不得同元素混用 overflow-* */}
               <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium leading-[1.2] text-ink">
-                {msg.title}
+                {displayTitle}
               </span>
               {chevron}
             </div>
@@ -168,7 +176,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
           <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
           {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
               overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
-          <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{displayTitle}</span>
           {label}
           {chevron}
         </button>
@@ -211,7 +219,24 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
           <div className="border-t border-line bg-bg-panel px-3 py-2.5">
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
             <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</span>
+                {canHideCd && (
+                  <Tip content={t('shellCdHiddenTip')} disabled={showRawCmd}>
+                    <button
+                      type="button"
+                      data-shell-toggle-raw-cmd
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowRawCmd((v) => !v);
+                      }}
+                      className="text-[10px] leading-none text-ink-faint/80 transition hover:text-ink-soft"
+                    >
+                      {showRawCmd ? t('shellHideRaw') : t('shellShowRaw')}
+                    </button>
+                  </Tip>
+                )}
+              </div>
               <Tip content={isCopied('cmd') ? t('copied') : t('copyCode')}>
                 <button
                   type="button"
@@ -228,7 +253,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
             </div>
             <div className="rounded-lg bg-bg/85 px-2.5 py-2">
               <pre className="max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink scroll-quiet [overflow-wrap:anywhere]">
-                {cmd}
+                {displayedCmd}
               </pre>
             </div>
           </div>

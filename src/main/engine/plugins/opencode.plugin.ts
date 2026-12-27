@@ -37,6 +37,8 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
   capability: ENGINE_CAPABILITIES.opencode,
   certification: ENGINE_CERTIFIED_VERSIONS.opencode,
   protocolProfile: DEFAULT_OPENCODE_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 1 },
+  builtinMcpTransport: 'gateway-shared',
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -118,7 +120,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
     ]);
     const hasSharedMcp = Boolean(hosts.sharedMcpRouter && hosts.builtinMcpGateway && resolveLiveMcpAccess);
     if (!readOnly) {
-      if (hasSharedMcp) builtinMcp.prewarm();
+      if (hasSharedMcp) builtinMcp.prewarm('gateway');
       else builtinMcp.logDegraded('opencode');
     }
     return new OpencodeAdapter(

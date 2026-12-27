@@ -90,6 +90,7 @@ export interface AntigravityRecoveryPoolPort {
   isLoggedOut?(slot: AntigravityAccountSlotId): boolean;
   isAuthBlocked?(slot: AntigravityAccountSlotId): boolean;
   isSlotUsable?(slot: AntigravityAccountSlotId): boolean;
+  isAutoSwitchExcluded?(slot: AntigravityAccountSlotId): boolean;
   hasRestrictedSlot?(): boolean;
   pickUsableSlot?(options?: {
     excludeSlot?: AntigravityAccountSlotId;
@@ -108,6 +109,9 @@ export interface AntigravityRecoveryPoolPort {
   slotEmail?(slot: AntigravityAccountSlotId): string | undefined;
   onSlotInvalidated?(
     listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,
+  ): () => void;
+  onSlotCredentialsChanged?(
+    listener: (slot: AntigravityAccountSlotId) => void,
   ): () => void;
   cancelUsage(slot: AntigravityAccountSlotId): void;
   markRestricted(slot: AntigravityAccountSlotId): void;

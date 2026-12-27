@@ -28,11 +28,14 @@ import {
   RailSubgroupToggle,
 } from './railRow';
 import { Tip } from './Tip';
+import { ChangesRailShipRow } from './git/ChangesRailShipRow';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
  *  只作提示，不使用原生 title（避免与行级 Tip 形成双 tooltip）。 */
 const CHANGE_CHIP_CLASS =
   'shrink-0 self-center whitespace-nowrap rounded border border-line/60 bg-bg-input/40 px-1 text-[10px] leading-4 text-ink-faint';
+const CHANGE_CHIP_BORDERLESS_CLASS =
+  'shrink-0 self-center whitespace-nowrap rounded bg-bg-active/70 px-1 text-[10px] leading-4 text-ink-faint';
 
 /**
  * 变更行的中性标注 chip（已暂存 / 部分已提交 / 已忽略 / 外部已改 / 纯格式 / 含格式）。
@@ -43,10 +46,13 @@ const CHANGE_CHIP_CLASS =
 export function ChangeEntryChips({
   entry,
   hideIgnoredChip = false,
+  borderless = false,
 }: {
   entry: SessionChangeEntry;
   /** 已置身于「已忽略」独立分组或全忽略视图内时省略重复的「已忽略」微标。 */
   hideIgnoredChip?: boolean;
+  /** 卡片/弹窗内部使用无边框轻底衬（UI 公理 D2）。 */
+  borderless?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const chips: { label: string; hint: string }[] = [];
@@ -72,7 +78,7 @@ export function ChangeEntryChips({
   return (
     <>
       {chips.map((c) => (
-        <span key={c.label} className={CHANGE_CHIP_CLASS}>
+        <span key={c.label} className={borderless ? CHANGE_CHIP_BORDERLESS_CLASS : CHANGE_CHIP_CLASS}>
           {c.label}
           <span className="sr-only"> {c.hint}</span>
         </span>
@@ -294,6 +300,7 @@ export default function ChangesBar({
             </>
           )}
         </div>
+        <ChangesRailShipRow sessionId={sessionId} entries={entries} collapsed={!open} />
       </CollapsibleGroup>
     </div>
   );

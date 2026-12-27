@@ -53,7 +53,7 @@ import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } fr
 import { client, useRemoteStore } from '../store/remoteStore';
 import { resolveEffectiveTaskState, resolveEffectiveWorkflowState, taskProgressKey } from '../store/taskProgressOverlay';
 import { useTranscriptSheetPoll } from './useTranscriptSheetPoll';
-import { useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
+import { SessionIdContext, useSessionId, useWorkflowTranscriptFetcher } from './sessionScope';
 // 工具卡大正文按需取回（与 SkillProposalCard 共用；实现见 useToolBody.ts）。
 import { useMessageBody } from './useToolBody';
 import { AgentOrbitRing } from './AgentOrbitRing';
@@ -611,23 +611,26 @@ export function WorkflowCard({
           closed 按「被查看 agent 自己的状态 ∧ run 未终态」判定 —— 整场还在跑而该 agent 已
           结束时，一份已完结的转录不该被当「未封闭」处理；反向 agent 卡在 running 而 run
           已终态时同样收折（与桌面大窗同口径）。 */}
-      <SubagentTranscriptSheet
-        open={execAgent != null}
-        title={execAgent?.label ?? ''}
-        onClose={() => setExecAgent(null)}
-        entries={execView?.entries ?? []}
-        closed={!active || (execAgentState !== undefined && execAgentState !== 'running' && execAgentState !== 'queued')}
-        taskPrompt={execView?.taskPrompt}
-        notice={
-          execView?.missing
-            ? t('workflowProcessMissing')
-            : execView?.unavailable
-              ? t('workflowProcessUnavailable')
-              : execView?.tooLarge
-                ? t('workflowProcessTooLarge')
-                : undefined
-        }
-      />
+      <SessionIdContext.Provider value={sessionId}>
+        <SubagentTranscriptSheet
+          open={execAgent != null}
+          title={execAgent?.label ?? ''}
+          onClose={() => setExecAgent(null)}
+          taskId={execAgent ? `${msg.id}:${execAgent.id}` : undefined}
+          entries={execView?.entries ?? []}
+          closed={!active || (execAgentState !== undefined && execAgentState !== 'running' && execAgentState !== 'queued')}
+          taskPrompt={execView?.taskPrompt}
+          notice={
+            execView?.missing
+              ? t('workflowProcessMissing')
+              : execView?.unavailable
+                ? t('workflowProcessUnavailable')
+                : execView?.tooLarge
+                  ? t('workflowProcessTooLarge')
+                  : undefined
+          }
+        />
+      </SessionIdContext.Provider>
     </div>
   );
 }
@@ -1241,7 +1244,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           liveEntries: transcript,
           memberTaskPrompt: taskExecView?.taskPrompt,
         })}
-        taskId={msg.id}
+        taskId={legacyBatch && taskTranscriptId ? `${msg.id}:${taskTranscriptId}` : msg.id}
         name={legacyBatch ? undefined : sub?.name}
         closed={!active}
         statsPresent={statsPresent}

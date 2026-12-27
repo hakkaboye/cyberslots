@@ -2323,4 +2323,105 @@ describe('antigravityTranscriptWatch', () => {
       expect(subagentFailureHandledKey(failStep.subagentFailure)).toContain('2026-11-27T01:49:00Z');
     }
   });
+
+  it('peekSubagentNotifications 在活跃 ACP 回合只读增量读取子代理通知与 send_message 回执，排除 run_command 伪匹配且不推进消费游标', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-sub-notify-peek');
+    const oldChild = '63000000-0000-4000-8000-000000000001';
+    const childA = '63000000-0000-4000-8000-000000000002';
+    const windowSteps: number[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => true,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => {
+        for (const s of steps) windowSteps.push(s.stepIndex);
+      },
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    // 上一回合遗留通知不得混入本回合 peek
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T05:00:00Z sender=${oldChild} priority=MESSAGE_PRIORITY_HIGH content=old-report\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+      'utf8',
+    );
+    watcher.markPromptTurnStart();
+    expect(watcher.peekSubagentNotifications()).toEqual([]);
+
+    // 第一拍：写入子代理完成通知 + send_message PLANNER（尚未落盘 GENERIC）+ run_command PLANNER
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 10,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-26T06:14:04Z sender=${childA} priority=MESSAGE_PRIORITY_HIGH content=round4-report\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 11,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'send_message', args: { Recipient: childA, Message: 'follow-up' } },
+            { name: 'run_command', args: { CommandLine: `echo 'Message sent to "${childA}"'` } },
+          ],
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const first = watcher.peekSubagentNotifications();
+    expect(first.map((s) => s.stepIndex)).toEqual([10]);
+
+    // 第二拍：GENERIC 回执跨拍到达 → 补配 planner(11) + generic(12)，同时过滤 run_command(13)
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 12,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Message sent to "${childA}".`,
+        },
+        {
+          step_index: 13,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Message sent to "${childA}"`,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+    const second = watcher.peekSubagentNotifications();
+    expect(second.map((s) => s.stepIndex)).toEqual([11, 12]);
+    expect(watcher.peekSubagentNotifications()).toEqual([]);
+
+    // 关键不变式：peek 未推进消费游标，回合末扫描仍交付本轮全部步骤
+    watcher.collectTurnEndRunningTaskIds();
+    expect(windowSteps).toEqual([10, 11, 12, 13]);
+  });
 });

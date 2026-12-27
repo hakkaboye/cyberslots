@@ -337,6 +337,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       configured: true,
       needsLogin: false,
       showSelect: false,
+      showSkipAutoSwitch: false,
       showAuthAction: false,
       showRemove: false,
     });
@@ -345,6 +346,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       configured: true,
       needsLogin: false,
       showSelect: true,
+      showSkipAutoSwitch: true,
       showAuthAction: false,
       showRemove: false,
     });
@@ -354,17 +356,22 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       showRemove: true,
       showAuthAction: true,
       showSelect: false,
+      showSkipAutoSwitch: false,
     });
     expect(antigravityAccountRowActions(slot5Empty, 1, false)).toMatchObject({
       showRemove: false,
+      showSkipAutoSwitch: false,
     });
 
     const slot1AuthRequired = { slot: 1 as const, isolated: false, configured: true, status: 'auth-required' as const };
     expect(antigravityAccountRowActions(slot1AuthRequired, 1, false)).toMatchObject({
       needsLogin: true,
       showSelect: false,
+      showSkipAutoSwitch: false,
       showAuthAction: true,
     });
+    expect(antigravityAccountRowActions(slot1AuthRequired, 1, true).showSkipAutoSwitch).toBe(false);
+    expect(antigravityAccountRowActions({ slot: 2, isolated: true, configured: true, status: 'unverified' }, 1, true).showSkipAutoSwitch).toBe(false);
 
     const slot1Unknown = { slot: 1 as const, isolated: false, configured: true, status: 'unknown' as const };
     expect(antigravityAccountRowActions(slot1Unknown, 1, false)).toMatchObject({
@@ -383,7 +390,14 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
     expect(antigravityAccountRowActions(slot1Error, 1, false)).toMatchObject({
       needsLogin: true,
       showSelect: false,
+      showSkipAutoSwitch: false,
       showAuthAction: true,
+    });
+    expect(antigravityAccountRowActions(slot1Error, 1, true)).toMatchObject({
+      showSkipAutoSwitch: false,
+    });
+    expect(antigravityAccountRowActions({ ...slot1Error, skipAutoSwitch: true }, 1, true)).toMatchObject({
+      showSkipAutoSwitch: true,
     });
 
     const slot2Restricted = { slot: 2, isolated: true, configured: true, status: 'restricted' as const };
@@ -392,9 +406,17 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       configured: true,
       needsLogin: true,
       showSelect: false,
+      showSkipAutoSwitch: false,
       showAuthAction: true,
       showRemove: true,
     });
+
+    // 已标记 skipAutoSwitch 的槽即便后来变为受限/需重登/未验证/未配置，仍允许显示开关以便手动清除，避免孤立「仅手动」徽标
+    expect(antigravityAccountRowActions({ ...slot2Restricted, skipAutoSwitch: true }, 1, true).showSkipAutoSwitch).toBe(true);
+    expect(antigravityAccountRowActions({ ...slot5Empty, skipAutoSwitch: true }, 1, true).showSkipAutoSwitch).toBe(true);
+    expect(antigravityAccountRowActions({ slot: 2, isolated: true, configured: true, status: 'auth-required', skipAutoSwitch: true }, 1, true).showSkipAutoSwitch).toBe(true);
+    expect(antigravityAccountRowActions({ slot: 2, isolated: true, configured: true, status: 'unverified', skipAutoSwitch: true }, 1, true).showSkipAutoSwitch).toBe(true);
+    expect(antigravityAccountRowActions({ slot: 2, isolated: true, configured: true, status: 'ready', skipAutoSwitch: true }, 1, false).showSkipAutoSwitch).toBe(false);
 
     const slot3LoggingIn = {
       slot: 3,
@@ -402,6 +424,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       configured: true,
       email: 'slot3@example.com',
       status: 'unknown' as const,
+      skipAutoSwitch: true,
       login: { status: 'waiting-for-code' as const, authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?client_id=FAKE' },
     };
     expect(antigravityLoginInProgress(slot3LoggingIn)).toBe(true);
@@ -410,6 +433,7 @@ describe('antigravityMultiAccountSupported 与 antigravityVisibleAccounts', () =
       configured: true,
       needsLogin: true,
       showSelect: false,
+      showSkipAutoSwitch: false,
       showAuthAction: true,
       showRemove: true,
     });

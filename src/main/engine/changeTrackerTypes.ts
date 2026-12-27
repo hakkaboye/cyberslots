@@ -31,11 +31,24 @@ export interface SettledPathSummary {
   ts: number;
 }
 
+export interface HistoricalRecoveryWatermark {
+  stamp: string;
+  rev?: number;
+  version: number;
+  rootKey: string;
+  baselineHash?: string | null;
+  nextTurnSeq?: number;
+  msgCount?: number;
+  lastMessageId?: string;
+}
+
 export interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
   baselineHash: string | null;
   /** 基线快照时刻真实 Git 仓库的 HEAD sha（'' = 当时为空仓无 commit，undefined = 非 Git 仓或旧台账）。 */
   baselineGitHead?: string;
+  /** 多根工作区基线时刻各根目录对应的真实 Git HEAD sha（rootPath → sha / ''）。 */
+  baselineGitHeads?: Map<string, string>;
   /** 本会话编辑过的绝对路径 → 最后编辑 ts（供变更清单过滤到「本对话」范围）。
    *  undo 过滤只认 ts ≥ mark.ts 的文件；ts=0 = 旧格式台账载入，视为恒有效。 */
   touched: Map<string, number>;
@@ -84,6 +97,8 @@ export interface SessionState {
   linked: Map<string, string>;
   /** 单调回合序号分配器（下一个待分配的 turnSeq，从 1 起；持久化）。 */
   nextTurnSeq: number;
+  /** 历史补账已完成水位（磁盘戳/驻留版本/根键/算法版本；宽松校验，缺失或旧版只重扫不判损）。 */
+  historicalRecoveryWatermark?: HistoricalRecoveryWatermark;
 }
 
 export interface PromptMark {
@@ -205,6 +220,7 @@ export interface InFlightTurnStart extends TurnAttributionBuffer {
   readonly intentId?: number;
   readonly root: string;
   readonly createdAt: number;
+  seq?: number;
   opaqueWrites: boolean;
   anySuccessfulMutation: boolean;
   hasMutation: boolean;

@@ -6,7 +6,7 @@
  *  markdown / 工具卡子树）在卡内联视图与全屏抽屉都会卡。窗口化绝不丢数据，只决定
  *  「现在挂载哪些」；展开进度是本地 state，收展不重置。步长与封装见 ./TailWindow
  *  （内层折叠段 WorkedForRow / ToolSummary 复用同一份，勿在此另立魔数）。 */
-import { useMemo, type CSSProperties } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { Square } from 'lucide-react';
 import {
   SUBAGENT_PROMPT_ID,
@@ -15,11 +15,13 @@ import {
   shouldRenderSubagentResult,
   type TranscriptMessage,
 } from '@shared/subagentTranscript';
+import { StreamExpansionScopeContext, subagentExpansionScopeKey } from '@shared-ui/hooks/useStreamExpansion';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { Md } from './MdBody';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
+import { useSessionId } from './sessionScope';
 import { Sheet } from './Sheet';
 import { Ic } from './activityLeaves';
 import { SubagentResultSectionView } from './SubagentResultSection';
@@ -135,6 +137,9 @@ export function SubagentResultSummary({
 export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, statsPresent, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice, allowStructuredOutputFallback = false }:
   TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean; notice?: string }): JSX.Element {
   const t = useT();
+  const parentSessionId = useSessionId();
+  const subagentScopeKey =
+    taskId && taskId !== 'subagent' ? subagentExpansionScopeKey(parentSessionId, taskId) : '';
   const showToast = useRemoteStore((s) => s.showToast);
   const items = useMemo(() => buildMobileTranscriptItems(entries, closed, taskPrompt), [entries, closed, taskPrompt]);
   // 懒渲染窗口：只挂载「窗口起点之后」的条目（卡内联视图与全屏抽屉共用本组件，
@@ -174,25 +179,29 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
     }),
     [closed, showToast, t],
   );
-  return <StreamPane items={visibleItems} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
-    showBackToBottom={showBackToBottom}
-    ctx={streamCtx}
-    before={
-      <>
-        <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier" />
-        {notice ? <div className="mb-2 text-[11px] text-ink-faint">{notice}</div> : null}
-        {beforeNotice}
-      </>
-    }
-    after={
-      showSummary ? (
-        <div className="mt-2 border-t border-line/60 pt-2.5">
-          <SubagentResultSummary bare text={effectiveSummary!} label={t('subagentResult')} />
-        </div>
-      ) : undefined
-    }
-    empty={<div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">{!closed && <BrandSpinner size={13} />}{t(closed ? 'raceNoOutput' : 'raceWaitingOutput')}</div>}
-  />;
+  return (
+    <StreamExpansionScopeContext.Provider value={subagentScopeKey}>
+      <StreamPane key={subagentScopeKey || 'local'} items={visibleItems} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
+        showBackToBottom={showBackToBottom}
+        ctx={streamCtx}
+        before={
+          <>
+            <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier" />
+            {notice ? <div className="mb-2 text-[11px] text-ink-faint">{notice}</div> : null}
+            {beforeNotice}
+          </>
+        }
+        after={
+          showSummary ? (
+            <div className="mt-2 border-t border-line/60 pt-2.5">
+              <SubagentResultSummary bare text={effectiveSummary!} label={t('subagentResult')} />
+            </div>
+          ) : undefined
+        }
+        empty={<div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">{!closed && <BrandSpinner size={13} />}{t(closed ? 'raceNoOutput' : 'raceWaitingOutput')}</div>}
+      />
+    </StreamExpansionScopeContext.Provider>
+  );
 }
 
 export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProps & { maxHeight?: number }): JSX.Element | null {
@@ -228,7 +237,14 @@ export function SubagentTranscriptSheet({
   onCancel?: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const parentSessionId = useSessionId();
   useBackIntercept(open, onClose, { modal: 'subagent-transcript' });
+  // 离场动画期间（open=false 但 Sheet 尚未卸载）保留最近一次有效 taskId，避免作用域骤降为空串引起内容闪折。
+  const [retainedTaskId, setRetainedTaskId] = useState<string | undefined>(props.taskId);
+  if (open && props.taskId && retainedTaskId !== props.taskId) {
+    setRetainedTaskId(props.taskId);
+  }
+  const effectiveTaskId = open ? props.taskId : (props.taskId ?? retainedTaskId);
   return (
     <Sheet open={open} onClose={onClose} dock portal cardClassName="h-[82vh] p-0" dismissable={false}>
       <div className="shrink-0 border-b border-line/50 px-4 py-3">
@@ -268,7 +284,13 @@ export function SubagentTranscriptSheet({
           <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">{name}</div>
         )}
       </div>
-      <SubagentTranscriptBody {...props} allowStructuredOutputFallback={props.allowStructuredOutputFallback ?? true} showMissing />
+      <SubagentTranscriptBody
+        key={`${parentSessionId}:${effectiveTaskId ?? 'subagent'}`}
+        {...props}
+        taskId={effectiveTaskId}
+        allowStructuredOutputFallback={props.allowStructuredOutputFallback ?? true}
+        showMissing
+      />
     </Sheet>
   );
 }

@@ -5,7 +5,7 @@
  *  · 纯函数模块：零 class、零 async/await、零 IO / logger / Registry / Controller 依赖；
  *  · 所有 `tool.upsert` 帧显式声明 `mode: 'patch' | 'snapshot'`（开卡/流式进度与后台在途
  *    用 `'patch'`，终态 `completed` / `failed` / `canceled` 一律 `'snapshot'`）；
- *  · 直接复用于 `OmpAdapter`、`OmpCompactCards`、`OmpTurnLifecycle` 与 `ompWireDecoder.test.ts`。
+ *  · 供 `OmpTurnLifecycle`（`decodeOmpToolCardPayload`）与 `ompWireDecoder.test.ts` 复用。
  */
 
 import type {
@@ -18,7 +18,6 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ompToolKind } from '@shared/ompTool';
-import { shellCommandTitle } from '@shared/shellCommand';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import {
   classifyInboundFrame,
@@ -36,7 +35,10 @@ import {
   asyncJobOf,
   batchTaskOf,
   commandInfoFrom,
+  extractOmpShellCommandTitle,
   goalInfoFrom,
+  isOmpMcpTool,
+  isOmpShellTool,
   isRecord,
   mapOmpTodoPhases,
   mapOmpTodos,
@@ -109,7 +111,6 @@ export function decodeOmpToolCardPayload(input: {
   turnId: number;
   toolCallId: string;
   toolName: string;
-  cwd: string;
   args?: Record<string, unknown>;
   title?: string;
   status?: ToolCallStatus;
@@ -117,10 +118,6 @@ export function decodeOmpToolCardPayload(input: {
   locations?: readonly string[];
 }): CanonicalToolUpsertFrame {
   const rawTitle = input.title;
-  const cleaned =
-    rawTitle !== undefined && rawTitle !== ''
-      ? shellCommandTitle(rawTitle, { cwd: input.cwd }) || rawTitle
-      : undefined;
   let content = input.content;
   if (input.toolName === 'task' && input.args && !content?.taskPrompt) {
     const captured = captureTaskPrompt(input.args.task) ?? captureTaskPrompt(batchTaskOf(input.args));
@@ -131,7 +128,7 @@ export function decodeOmpToolCardPayload(input: {
     mode: isTerminalToolStatus(input.status) ? 'snapshot' : 'patch',
     turnId: input.turnId,
     toolCallId: input.toolCallId,
-    ...(cleaned !== undefined ? { title: cleaned } : {}),
+    ...(rawTitle !== undefined && rawTitle !== '' ? { title: rawTitle } : {}),
     toolKind: ompToolKind(input.toolName),
     ...(input.toolName ? { toolName: input.toolName } : {}),
     ...(input.status !== undefined ? { status: input.status } : {}),
@@ -254,7 +251,6 @@ export function decodeOmpWireRecord(
   raw: unknown,
   context: {
     turnId: number;
-    cwd?: string;
     availableModels?: string[];
   },
 ): CanonicalFrame[] {
@@ -270,7 +266,6 @@ export function decodeOmpWireRecord(
   const type = str(frame.type);
   if (!type) return [];
   const turnId = context.turnId;
-  const cwd = context.cwd ?? '/tmp/workspace';
 
   switch (type) {
     case 'agent_start':
@@ -296,14 +291,18 @@ export function decodeOmpWireRecord(
       const args = isRecord(frame.args) ? frame.args : undefined;
       const intent = str(frame.intent);
       const readPath = toolName === 'read' ? str(args?.path) : undefined;
-      const rawTitle = readPath ?? intent?.split('\n', 1)[0]?.trim();
+      const shellCommand = extractOmpShellCommandTitle(toolName, args);
+      const rawTitle =
+        readPath ??
+        (intent?.split('\n', 1)[0]?.trim() || undefined) ??
+        shellCommand ??
+        (isOmpMcpTool(toolName) ? toolName : undefined);
       const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
       return [
         decodeOmpToolCardPayload({
           turnId,
           toolCallId,
           toolName,
-          cwd,
           args,
           ...(rawTitle ? { title: rawTitle } : {}),
           status: 'in_progress',
@@ -316,14 +315,14 @@ export function decodeOmpWireRecord(
       if (!toolCallId) return [];
       const toolName = str(frame.toolName) ?? '';
       const text = resultText(frame.partialResult);
-      const rawTitle = text?.split('\n', 1)[0]?.trim();
+      const rawTitle =
+        isOmpMcpTool(toolName) || isOmpShellTool(toolName) ? undefined : text?.split('\n', 1)[0]?.trim();
       const content = text !== undefined ? buildToolContent({ text }) : undefined;
       return [
         decodeOmpToolCardPayload({
           turnId,
           toolCallId,
           toolName,
-          cwd,
           ...(rawTitle ? { title: rawTitle } : {}),
           status: 'in_progress',
           ...(content !== undefined ? { content } : {}),
@@ -335,7 +334,8 @@ export function decodeOmpWireRecord(
       if (!toolCallId) return [];
       const toolName = str(frame.toolName) ?? '';
       const text = resultText(frame.result);
-      const rawTitle = text?.split('\n', 1)[0]?.trim();
+      const rawTitle =
+        isOmpMcpTool(toolName) || isOmpShellTool(toolName) ? undefined : text?.split('\n', 1)[0]?.trim();
       const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
       const detached = str(asyncJobOf(frame.result)?.state) === 'running';
       const isLoading = detached && toolName === 'task';
@@ -352,7 +352,6 @@ export function decodeOmpWireRecord(
           turnId,
           toolCallId,
           toolName,
-          cwd,
           ...(rawTitle ? { title: rawTitle } : {}),
           status,
           ...(content !== undefined ? { content } : {}),
@@ -514,7 +513,6 @@ export function decodeOmpWireRecord(
 
 export interface OmpWireDecodeContext {
   turnId?: number;
-  cwd?: string;
   availableModels?: string[];
   emitSafeIgnoreIssue?: boolean;
 }
@@ -554,7 +552,6 @@ function decodeSingleOmpRecordResult(
   return decodeResult(
     decodeOmpWireRecord(raw, {
       turnId: context.turnId ?? 1,
-      cwd: context.cwd,
       availableModels: context.availableModels,
     }),
     cls.result.issues,

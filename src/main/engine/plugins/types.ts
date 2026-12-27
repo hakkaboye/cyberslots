@@ -6,6 +6,7 @@ import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId } from '@
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import type { EngineTier } from '@shared/engineTiers';
+import type { CustomAcpProbeResult } from '@shared/customAcp';
 import type {
   AntigravityCatalogSnapshot,
   ClaudeSkillProposalsProbeResult,
@@ -155,10 +156,26 @@ export interface FileLevelForkResult {
   ompForkFile: boolean;
 }
 
+export type RemoveTranscriptResult =
+  | { status: 'skipped' }
+  | { status: 'removed' }
+  | { status: 'failed'; error: unknown };
+
+export type SidechatTranscriptRemover = (
+  meta: Pick<SessionMeta, 'id' | 'sidechat' | 'engine' | 'cwd' | 'engineSessionId'>,
+  allSessions: Iterable<{ meta: Pick<SessionMeta, 'id' | 'engine' | 'cwd' | 'engineSessionId'> }>,
+) => Promise<RemoveTranscriptResult>;
+
+export interface FileForkHandlerOptions {
+  /** 源会话忙态或历史发生中断收敛时，允许在副本上回退至最近闭合回合边界。 */
+  trimToClosedTurn?: boolean;
+}
+
 export type FileForkHandler = (
   meta: Pick<SessionMeta, 'cwd'>,
   sid: string,
   targetCwd: string,
+  opts?: FileForkHandlerOptions,
 ) => FileLevelForkResult | undefined;
 
 export interface OpencodeCatalogHostPort {
@@ -196,6 +213,7 @@ export interface EngineAccountPoolHandle {
   addSlot(): AntigravityAccountPoolSnapshot;
   removeSlot(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot;
+  setAutoSwitchExcluded(slot: AntigravityAccountSlotId, skip: boolean): AntigravityAccountPoolSnapshot;
   login(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   submitLogin(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   cancelLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
@@ -223,12 +241,26 @@ export interface EngineSharedHostLifecyclePort {
   readonly subagentDegradedReason?: (settings: AppSettings, hosts: EngineHostRefs) => 'external' | 'residual' | undefined;
 }
 
+export interface EngineRuntimePolicy {
+  /** 进程形态：shared-host（复用共享守护进程，轻量会话适配器）vs per-session（每会话独立子进程）。 */
+  readonly processModel: 'shared-host' | 'per-session';
+  /** 空闲挂起 TTL（毫秒）。 */
+  readonly idleTtlMs: number;
+  /** 重启代价权重（1=低，2=中，3=高；超常驻上限时先淘汰低代价引擎）。 */
+  readonly restartCost: 1 | 2 | 3;
+}
+
+export type BuiltinMcpTransport = 'gateway-shared' | 'gateway-direct' | 'in-process' | 'none';
+
 export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly id: Id;
   readonly tier: EngineTier;
   readonly capability: (typeof ENGINE_CAPABILITIES)[Id];
   readonly certification: readonly string[] | undefined;
   readonly protocolProfile: ProtocolProfile;
+  readonly runtimePolicy: EngineRuntimePolicy;
+  /** 内置 MCP 传输通道声明（编译期穷尽校验，禁止按引擎名散写分支）。 */
+  readonly builtinMcpTransport: BuiltinMcpTransport;
   /** Structured capability ports (P4.1 unified facade alongside flat hooks). */
   readonly catalogProvider?: EngineCatalogPort;
   readonly accountPoolProvider?: EngineAccountPoolPort;
@@ -242,7 +274,7 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly stripsImplausibleContextUsed: boolean;
   readonly supportsHostSubagentTranscript: boolean;
   readonly isResumeBlockedByCwd: (meta: SessionMeta, resumeId?: string) => boolean;
-  readonly isMissingResumeTarget?: (engineSessionId: string) => boolean;
+  readonly isMissingResumeTarget?: (engineSessionId: string, cwd?: string) => boolean;
   readonly matchesLiveSessionRef?: (cwd: string, priorId: string, newId: string) => boolean;
   readonly stripLegacyStaleCapabilities?: (meta: SessionMeta) => boolean;
   readonly reconcileToolHistory?: (messages: UnifiedMessage[], sessionId?: string) => UnifiedMessage[];
@@ -270,6 +302,8 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
     parentEngineId: string,
     agentId: string,
   ) => Promise<WorkflowAgentTranscript>;
+  readonly disposeStandbyPool?: () => Promise<void>;
+  readonly invalidateStandbySlot?: (slot: AntigravityAccountSlotId) => Promise<void>;
   readonly createAdapter: (ctx: EngineAdapterBuildContext) => Promise<FacetedEngineAdapter>;
 }
 
@@ -280,5 +314,14 @@ export interface MainEnginePlugin<Id extends EngineId = EngineId> extends Engine
   readonly trustDriver?: EngineTrustDriver;
   readonly compactionReader?: NativeCompactionReader;
   readonly fileForkHandler?: FileForkHandler;
+  /** 源会话忙态/中断收敛时，是否支持在原生会话文件副本上回退至闭合回合边界。 */
+  readonly supportsTrimmedFileFork?: boolean;
+  /** 删除不再被其他会话共享的 sidechat 专属原生转录副本。 */
+  readonly removeUnsharedSidechatTranscript?: SidechatTranscriptRemover;
   readonly probeSkillProposals?: (settings: AppSettings, force?: boolean) => Promise<ClaudeSkillProposalsProbeResult>;
+  readonly probeCustomAcp?: (
+    profileId: string,
+    mode: 'handshake' | 'session',
+    cwd?: string,
+  ) => Promise<CustomAcpProbeResult>;
 }

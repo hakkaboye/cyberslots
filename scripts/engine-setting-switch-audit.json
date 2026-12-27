@@ -7,12 +7,7 @@
     "policy-conservative",
     "not-applicable"
   ],
-  "platformDefaults": {
-    "effort": {
-      "cause": "policy-conservative",
-      "reason": "编排层当前将思考深度切换统一约定为平台级 next-turn 不变量（EFFORT_SWITCH_EFFECT='next-turn'），执行中零线缆写帧、下条 prompt 与自动重试起生效；大版本复查须核对上游是否已稳定开放回合内热切通道。"
-    }
-  },
+  "platformDefaults": {},
   "entries": {
     "codex": {
       "model": {
@@ -28,7 +23,7 @@
       },
       "effort": {
         "cause": "experimental-disabled",
-        "reason": "Codex 常规 effort 随 turn/start 下发；回合内步级设置变更通道 turn/settings/update 受默认关闭的 step_model_switching 门控，且客户端编排层保持平台级 next-turn 约定。",
+        "reason": "Codex 适配器仅在活跃回合经 turn/settings/update({ effort }) 尝试步级热切（不写不可逆的 thread/settings/update effort 默认值），但该 RPC 受默认关闭的 step_model_switching 门控；默认由下一回合 turn/start 显式携带生效，仅回执 applied 时升为 hot。",
         "featureFlag": {
           "key": "step_model_switching",
           "cliCommand": "codex features list",
@@ -42,6 +37,22 @@
         "reason": "Codex 审批策略随 turn/start 固定，thread/settings/update 仅服务后续回合；上游无默认启用的在途权限热切 RPC。"
       }
     },
+    "kimi": {
+      "model": {
+        "cause": "protocol-absent",
+        "reason": "Kimi Code 2.11.0 源码（TurnProcess 构造时快照 runtime.requester()）及本地 mock HTTP 实测均证实：回合内 POST /profile 返回 200 但同回合后续 step 仍用旧模型，仅下一回合生效。"
+      },
+      "effort": {
+        "cause": "protocol-absent",
+        "reason": "Kimi Code 2.11.0 源码（TurnProcess 构造时快照 runtime.requester()）及本地 mock HTTP 实测均证实：回合内 POST /profile 改 thinking 后同回合后续 step 仍用旧 reasoning_effort，仅下一回合生效。"
+      }
+    },
+    "antigravity": {
+      "effort": {
+        "cause": "policy-conservative",
+        "reason": "Antigravity 为闭源 CLI，尚未完成同回合内 session/set_config_option(thought_level) 是否影响后续模型调用的源码或实测核验，保守按 next-turn 登记。"
+      }
+    },
     "omp": {
       "permission": {
         "cause": "protocol-absent",
@@ -52,6 +63,16 @@
       "permission": {
         "cause": "not-applicable",
         "reason": "Pi 核心协议无权限审批面（setMode 对 auto/yolo 显式拒绝），不存在权限档运行期热切通道。"
+      }
+    },
+    "acp": {
+      "model": {
+        "cause": "not-applicable",
+        "reason": "自定义 ACP（Phase 1）不暴露跨 CLI 统一的模型切换控制面，模型由目标 ACP CLI 自身配置决定。"
+      },
+      "permission": {
+        "cause": "policy-conservative",
+        "reason": "自定义 ACP 实行诚实两档（default / yolo）并在宿主侧即时生效，但为防权限放大仅自动放行 rawKind===allow_once，其余选项仍交用户确认。"
       }
     }
   }

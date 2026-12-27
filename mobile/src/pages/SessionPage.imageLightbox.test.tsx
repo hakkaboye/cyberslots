@@ -525,4 +525,310 @@ describe('SessionPage & SideChatOverlay 发送带图提问后立即看图不因�
     });
     expect(lightboxDialog()).toBeNull();
   });
+
+  it('工作区会话：回复内图片链接直达全屏 ImageFileLightbox → 点「在工作区文件中查看」切到 files tab；切会话不清串旧 fileRefOpen', async () => {
+    useRemoteStore.setState({
+      connState: 'ready',
+      sessionsLoaded: true,
+      sessions: [
+        { id: 's-img-a', title: '会话-A', engine: 'codex', chatMode: 'work', status: 'idle', cwd: '/repoA', updatedAt: now, createdAt: now },
+        { id: 's-img-b', title: '会话-B', engine: 'codex', chatMode: 'work', status: 'idle', cwd: '/repoB', updatedAt: now, createdAt: now },
+      ] as never,
+      settings: {} as never,
+      digests: {},
+      approvals: [],
+      toast: null,
+      queues: {},
+      messagesInvalidated: {},
+      streamBySession: {},
+      thinkingBySession: {},
+      dispatching: {},
+      runtimeBySession: {},
+      drafts: {},
+      draftImages: {},
+      draftFiles: {},
+      draftDocs: {},
+      draftSelections: {},
+      draftXAgent: {},
+    });
+
+    const msgA: RemoteMessage = {
+      id: 'm-img-1',
+      kind: 'text',
+      text: '请看 [light-compare.png](light-compare.png) 和 [doc.md](a.png#notes.md)',
+      streaming: false,
+      createdAt: now,
+    } as RemoteMessage;
+
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = params as Record<string, unknown> | undefined;
+      if (method === 'session.getMessagesTail') {
+        const sid = String(p?.sessionId ?? '');
+        return Promise.resolve(sid === 's-img-a' ? { total: 1, items: [msgA] } : { total: 0, items: [] });
+      }
+      if (method === 'session.getMessages') return Promise.resolve({ items: [], total: 0, start: 0 });
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        });
+      }
+      if (method === 'session.getMeta') {
+        const sid = String(p?.sessionId ?? '');
+        const cwd = sid === 's-img-a' ? '/repoA' : '/repoB';
+        return Promise.resolve({
+          id: sid,
+          title: sid,
+          engine: 'codex',
+          chatMode: 'work',
+          modelId: 'gpt-5',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          status: 'idle',
+          cwd,
+          workspaceRoots: [cwd],
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (method === 'fs.resolve') {
+        const rp = String(p?.path ?? '');
+        return Promise.resolve({ path: `/repoA/${rp}` });
+      }
+      if (method === 'fs.read') {
+        const fp = String(p?.path ?? '');
+        if (fp.endsWith('light-compare.png')) {
+          return Promise.resolve({ path: fp, text: '', truncated: false, ext: 'png', size: 2048, binary: true, imageUrl: IMG_A });
+        }
+        return Promise.resolve({ path: fp, text: '# notes', truncated: false, ext: 'md', size: 8 });
+      }
+      if (method === 'fs.tree') return Promise.resolve({ nodes: [], truncated: false });
+      if (method === 'fs.gitStatus') return Promise.resolve({ status: {}, ignored: [], truncated: false });
+      if (method === 'fs.gitBase') return Promise.resolve({ base: null, status: '' });
+      if (method === 'session.changesList') return Promise.resolve([]);
+      return Promise.resolve({});
+    });
+
+    const { root, host } = mount();
+    await act(async () => {
+      root.render(<SessionPage sessionId="s-img-a" />);
+    });
+    await act(async () => {
+      await sleep(60);
+    });
+
+    // 1.5 点击非图片引用 [doc.md](a.png#notes.md)：必须走工作区抽屉而非 ImageFileLightbox
+    const docLink = Array.from(host.querySelectorAll('a')).find((a) => a.textContent?.includes('doc.md'));
+    expect(docLink).toBeTruthy();
+    await act(async () => {
+      docLink!.click();
+      await sleep(60);
+    });
+    expect(lightboxDialog()).toBeNull();
+    expect(document.body.textContent).toContain('a.png#notes.md');
+
+    // 先关闭抽屉，再测点击图片链接直达全屏
+    const sheetCloseBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
+    expect(sheetCloseBtn).not.toBeNull();
+    await act(async () => {
+      sheetCloseBtn!.click();
+      await sleep(240);
+      history.replaceState(null, '');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await sleep(20);
+    });
+
+    // 2. 点击回复里的图片链接：直达全屏 ImageFileLightbox（不先弹文件抽屉）
+    const imgLink = Array.from(host.querySelectorAll('a')).find((a) => a.textContent?.includes('light-compare.png'));
+    expect(imgLink).toBeTruthy();
+    await act(async () => {
+      imgLink!.click();
+      await sleep(40);
+    });
+    const dialog = lightboxDialog();
+    expect(dialog).not.toBeNull();
+    expect(dialog!.querySelector('img')?.getAttribute('src')).toBe(IMG_A);
+    expect(document.body.querySelector('[data-testid="inline-image-zoom"]')).toBeNull();
+
+    // 2. 点「在工作区文件中查看」：关闭全屏灯箱并等待回退落定，打开工作区抽屉并直接展示内联缩放画布
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    try {
+      const stateBeforeClick = history.state;
+      await act(async () => {
+        dialog!.querySelector<HTMLButtonElement>('button[aria-label="在工作区文件中查看"]')!.click();
+      });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const backCallsAfterClick = backSpy.mock.calls.length;
+      await act(async () => {
+        history.replaceState(null, '');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        await sleep(60);
+      });
+      expect({ stateBeforeClick, backCallsAfterClick }).toEqual({
+        stateBeforeClick: { modal: 'lightbox' },
+        backCallsAfterClick: 1,
+      });
+    } finally {
+      backSpy.mockRestore();
+    }
+    expect(document.body.querySelector('[data-testid="inline-image-zoom"]')).not.toBeNull();
+
+    // 3. 切到会话 s-img-b 后再手动点「工作区文件」：抽屉必须在 s-img-b 真正打开，且不得串开会话 A 的 /repoA/light-compare.png
+    const callIdxBefore = callMock.mock.calls.length;
+    await act(async () => {
+      root.render(<SessionPage sessionId="s-img-b" />);
+      await sleep(60);
+    });
+    expect(document.body.querySelector('[data-testid="inline-image-zoom"]')).toBeNull();
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[aria-label="对话操作"]')?.click();
+      await sleep(20);
+    });
+    const wsMenuBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('文件与变更'),
+    );
+    expect(wsMenuBtn).toBeTruthy();
+    await act(async () => {
+      wsMenuBtn!.click();
+    });
+    await act(async () => {
+      await sleep(400);
+    });
+    const callsAfter = callMock.mock.calls.slice(callIdxBefore).map((c) => [c[0], c[1]]);
+    expect(document.body.textContent).toContain('repoB');
+    expect(document.body.querySelector('[data-testid="inline-image-zoom"]')).toBeNull();
+    expect(callsAfter.filter((c) => c[0] === 'fs.tree').map((c) => c[1])).toContainEqual({
+      sessionId: 's-img-b',
+      path: '/repoB',
+    });
+    const readCallsAfter = callsAfter.filter((c) => c[0] === 'fs.read');
+    expect(readCallsAfter.some((c) => String((c[1] as Record<string, unknown> | undefined)?.path ?? '').includes('/repoA/'))).toBe(false);
+  });
+
+  it('第4轮P2回归：onOpenInWorkspace 等待 popstate 期间点开「文件与变更」会取消挂起回调，不被劫持回图片预览', async () => {
+    useRemoteStore.setState({
+      connState: 'ready',
+      sessionsLoaded: true,
+      sessions: [
+        { id: 's-img-cancel', title: '会话-C', engine: 'codex', chatMode: 'work', status: 'idle', cwd: '/repoCancel', updatedAt: now, createdAt: now },
+      ] as never,
+      settings: {} as never,
+      digests: {},
+      approvals: [],
+      toast: null,
+      queues: {},
+      messagesInvalidated: {},
+      streamBySession: {},
+      thinkingBySession: {},
+      dispatching: {},
+      runtimeBySession: {},
+      drafts: {},
+      draftImages: {},
+      draftFiles: {},
+      draftDocs: {},
+      draftSelections: {},
+      draftXAgent: {},
+    });
+    const msg: RemoteMessage = {
+      id: 'm1',
+      kind: 'text',
+      text: '看图 [light-compare.png](light-compare.png)',
+      streaming: false,
+      createdAt: now,
+    } as RemoteMessage;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      const p = params as Record<string, unknown> | undefined;
+      if (method === 'session.getMessagesTail') {
+        return Promise.resolve({ total: 1, items: [msg] });
+      }
+      if (method === 'session.getMessages') {
+        return Promise.resolve({ items: [], total: 0, start: 0 });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        });
+      }
+      if (method === 'session.getMeta') {
+        return Promise.resolve({
+          id: 's-img-cancel',
+          title: 's-img-cancel',
+          engine: 'codex',
+          chatMode: 'work',
+          modelId: 'gpt-5',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          status: 'idle',
+          cwd: '/repoCancel',
+          workspaceRoots: ['/repoCancel'],
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (method === 'fs.resolve') return Promise.resolve({ path: `/repoCancel/${String(p?.path ?? '')}` });
+      if (method === 'fs.read') {
+        return Promise.resolve({ path: String(p?.path ?? ''), text: '', truncated: false, ext: 'png', size: 2048, binary: true, imageUrl: IMG_A });
+      }
+      if (method === 'fs.tree') return Promise.resolve({ nodes: [], truncated: false });
+      if (method === 'fs.gitStatus') return Promise.resolve({ status: {}, ignored: [], truncated: false });
+      if (method === 'fs.gitBase') return Promise.resolve({ base: null, status: '' });
+      if (method === 'session.changesList') return Promise.resolve([]);
+      return Promise.resolve({});
+    });
+
+    const { root, host } = mount();
+    await act(async () => {
+      root.render(<SessionPage sessionId="s-img-cancel" />);
+      await sleep(60);
+    });
+
+    const imgLink = Array.from(host.querySelectorAll('a')).find((a) => a.textContent?.includes('light-compare.png'));
+    expect(imgLink).toBeTruthy();
+    await act(async () => {
+      imgLink!.click();
+      await sleep(40);
+    });
+    const dialog = lightboxDialog();
+    expect(dialog).not.toBeNull();
+
+    // 点击「在工作区文件中查看」但暂不派发 popstate（模拟离场等待窗口）
+    const backSpy = vi.spyOn(history, 'back').mockImplementation(() => undefined);
+    try {
+      await act(async () => {
+        dialog!.querySelector<HTMLButtonElement>('button[aria-label="在工作区文件中查看"]')!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // 等待窗口内点开「文件与变更」：必须取消挂起的 openFileRefPreview
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('button[aria-label="对话操作"]')?.click();
+        await sleep(20);
+      });
+      const wsMenuBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('文件与变更'),
+      );
+      expect(wsMenuBtn).toBeTruthy();
+      await act(async () => {
+        wsMenuBtn!.click();
+      });
+      await act(async () => {
+        history.replaceState(null, '');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        await sleep(400);
+      });
+    } finally {
+      backSpy.mockRestore();
+    }
+
+    expect(document.body.textContent).toContain('repoCancel');
+    expect(document.body.querySelector('[data-testid="inline-image-zoom"]')).toBeNull();
+  });
 });

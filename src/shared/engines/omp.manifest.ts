@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const OMP_MANIFEST = {
   id: 'omp',
+  kind: 'builtin',
   label: 'Oh My Pi',
   shortLabel: 'Oh My Pi',
   tier: 1,
@@ -18,6 +19,7 @@ export const OMP_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'turn-end',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'omp-catalog',
   effortStrategy: 'omp-runtime-or-catalog',
   effortControl: 'pill-spinner-gated',
@@ -51,6 +53,7 @@ export const OMP_MANIFEST = {
   hidesApproxTokens: false,
   glyphScale: 1.303,
   defaultCliChannel: 'npm',
+  handoverSinglePromptByteLimit: 1_048_576,
   overflowCompactSupported: true,
   cwdBoundResume: true,
   worktreeForkNativeCwdSafe: true,

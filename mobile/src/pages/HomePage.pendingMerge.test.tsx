@@ -27,6 +27,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 
 import HomePage from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
+import { clearMobileHostCaches } from '../services/mobileHostCaches';
 import { RpcError } from '../rpc/client';
 import { useI18nStore } from '../i18n';
 import type { SessionSummary, WorktreePendingSummary } from '../rpc/protocol';
@@ -83,6 +84,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
   let pendingCalls: unknown[];
 
   beforeEach(() => {
+    clearMobileHostCaches('host-reset');
     summaryError = null;
     pendingCalls = [];
     vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
@@ -246,14 +248,19 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     // 进会话页 → 首页卸载（开关在 remoteStore，不随组件销毁）
     await act(async () => root.unmount());
 
-    // 回首页（重挂）：开关仍在 → 仍按快照过滤；重挂触发一次重拉
+    // 回首页（重挂）：开关与快照仍在 → 15s TTL 内命中缓存不重复打 RPC；过期/清缓存后重挂会重拉
     root = await renderHome();
     expect(host.textContent).toContain('待合流会话');
     expect(host.textContent).toContain('合并中会话');
     expect(host.textContent).not.toContain('普通会话');
     expect(host.textContent).not.toContain('干净隔离会话');
     expect(filterActiveDot()).toBe(true);
-    expect(pendingCalls.length).toBe(3); // 重挂重拉一次
+    expect(pendingCalls.length).toBe(2); // 15s TTL 命中缓存
+
+    await act(async () => root.unmount());
+    clearMobileHostCaches('reconnect');
+    root = await renderHome();
+    expect(pendingCalls.length).toBe(3); // 重连清 TTL 后重挂重拉一次
 
     await act(async () => root.unmount());
     useRemoteStore.setState({ pendingMergeOnly: false, pendingMerge: null });

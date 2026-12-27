@@ -13,8 +13,9 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
-import { CHANGES_SETTLE_DELAYS_MS, isEditTool } from '@shared/changesVisibility';
+import { CHANGES_SETTLE_DELAYS_MS } from '@shared/changesVisibility';
 import { useChatStore } from '../../store/chatStore';
+import { useFileToolTick } from '../../store/fileToolTick';
 import {
   clearAllCachedChangesForTest,
   deleteCachedChanges,
@@ -160,8 +161,16 @@ export function fetchChangesDeduped(
   return changesFlights.fetchDeduped(sessionId, inflightKey, fetcher);
 }
 
-function fetchChangesShared(sessionId: string, inflightKey = sessionId): Promise<SessionChangeEntry[]> {
-  return fetchChangesDeduped(sessionId, inflightKey, () => window.cyberslots.sessionChangesList(sessionId));
+function fetchChangesShared(
+  sessionId: string,
+  inflightKey = sessionId,
+  fresh = false,
+): Promise<SessionChangeEntry[]> {
+  return fetchChangesDeduped(sessionId, inflightKey, () =>
+    fresh
+      ? window.cyberslots.sessionChangesList(sessionId, { fresh: true })
+      : window.cyberslots.sessionChangesList(sessionId),
+  );
 }
 
 function triggerExternalRefresh(sessionId: string): void {
@@ -181,23 +190,7 @@ export interface ChangedFilesResult {
 }
 
 export function useChangedFiles(sessionId: string): ChangedFilesResult {
-  const editTick = useChatStore((s) => {
-    let n = 0;
-    for (const m of s.ui[sessionId]?.messages ?? []) {
-      if (m.kind === 'tool_call' && isEditish(m.toolKind, m.title)) n++;
-    }
-    return n;
-  });
-  // 终态文件类工具数：工具从 in_progress → completed 时数量不变、状态变，
-  // 单独计数才能在编辑真正落盘后立即刷新（AI 自改自回的常见时序）。
-  const settledFileToolTick = useChatStore((s) => {
-    let n = 0;
-    for (const m of s.ui[sessionId]?.messages ?? []) {
-      if (m.kind !== 'tool_call' || !isFileCapableTool(m.toolKind, m.toolName, m.title)) continue;
-      if (m.status === 'completed' || m.status === 'failed' || m.status === 'canceled') n++;
-    }
-    return n;
-  });
+  const fileToolTick = useFileToolTick(sessionId);
   // 初始值优先用 Tier B 缓存 + Tier C settledGen，避免面板切换 / 重挂载闪空。
   const [entries, setEntries] = useState<SessionChangeEntry[]>(() => getCachedChanges(sessionId)?.changes ?? []);
   const [loading, setLoading] = useState(() => !getCachedChanges(sessionId));
@@ -293,7 +286,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
       reqSeqRef.current += 1;
       timers.forEach(clearTimeout);
     };
-  }, [sessionId, editTick, settledFileToolTick, status]);
+  }, [sessionId, fileToolTick, status]);
 
   // 外部刷新（接受/回退、窗口 focus、终端离焦、切进变更 Tab、Worktree 快捷提交）：
   // 磁盘与台账均已落定，按新代次 key 发起单拍现查（不复用操作前的旧 inflight，同代次多实例仍共享一次 IPC）。
@@ -310,7 +303,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     let alive = true;
     const seq = ++reqSeqRef.current;
     const inflightKey = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
-    void fetchChangesShared(sessionId, inflightKey)
+    void fetchChangesShared(sessionId, inflightKey, true)
       .then((e) => {
         if (
           alive &&
@@ -367,18 +360,4 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
   return { entries, loading, settledSeq };
 }
 
-/** 编辑类工具判定复用 @shared/changesVisibility 的 isEditTool（消除双份
- *  正则漂移；isEditish 标题兜底已包含在其中）。 */
-function isEditish(toolKind: string, title: string): boolean {
-  return isEditTool({ kind: 'tool_call', turnId: 1, toolKind, title });
-}
-
-/** 可能改工作区文件的工具（与主进程 fileMutationRisk 同口径的宽松子集）。
- *  终态刷新用：宁可多刷新一次，不能漏掉 shell 写文件后的自回退。 */
-function isFileCapableTool(toolKind: string, toolName: string | undefined, title: string): boolean {
-  if (['edit', 'write', 'delete', 'move', 'execute', 'shell', 'bash', 'command', 'task'].includes(toolKind)) return true;
-  const name = (toolName ?? '').toLowerCase();
-  if (/(?:^|[^\w])(?:bash|shell|sh|cmd|command|terminal|powershell|pwsh|exec|execute|python|node)(?:$|[^\w])/i.test(name)) return true;
-  if (/(?:^|[^\w])(?:edit_file|write_file|write|create_file|delete_file|move_file|remove_file|apply_patch|patch)(?:$|[^\w])/i.test(name)) return true;
-  return isEditish(toolKind, title);
-}
+export { isEditishTool, isFileCapableTool } from '../../store/fileToolTick';

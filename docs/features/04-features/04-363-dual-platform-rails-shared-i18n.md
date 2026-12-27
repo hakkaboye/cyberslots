@@ -60,3 +60,12 @@
 - **静态门禁**：`npm run typecheck` 四段（node / web / mobile / tests）通过；`check-reuse`（含 `--selftest`）、`split-i18n --selftest`、`run-gates --selftest`、`hooks-guard`、`ui-guard`、`arch-budget`、`verify:artifacts` 通过；桌面 `npm run build` 与 `npm run build:mobile` 均成功产出。
 - **受控全量**：跑过一次，17 文件 / 29 例失败**全部落在其他并发会话的在途改动面**（引擎认证、快照回放、antigravity/xagent 测试等，均不在本模块改动集内），已在收尾报告点名归属，未回退他人改动；本模块自身的 48 个套件在同一轮全量中全绿。
 - **待用户实测**：① 双端打开同一有变更会话 —— 行条文案「N 个文件变更 / N file change(s)」与 `FileDiff` 图标逐字一致；② 左滑隐藏 → 210ms 离场 + Toast，撤销可恢复；让内容真推进后自动重现（含后台任务终态 5 秒窗内隐藏、待办跨回合不误沿用）；③ 新建 worktree 有未提交文件时，合流入口与「仅看待合流」都可见；④ 定时任务抽屉在任务被外部删除后 420ms 平滑离场，不闪没、不留旧会话抽屉；⑤ 切英文界面后，系统通知、远程中继失败提示、SlotBot 气泡与窗口标题均无中文；⑥ `文档 lang` 与界面语言一致。
+
+## 九、中文界面品牌名口径统一为 CyberSlots（2026-12-25）
+
+- **背景**：中文界面此前在标题栏、侧栏品牌行、欢迎向导与主窗口/退出确认弹窗标题使用直译名「赛博老虎机」（`appName` / `onboardingTitle` / `aboutTitle` / 主进程 `L('赛博老虎机', 'CyberSlots')`），而正文、移动端、安装包与英文版统一使用 `CyberSlots`，同一产品两套名字造成品牌割裂，直译名在正式与海外场景也易引博彩联想。判据：**品牌名口径收口** —— 主 UI 统一英文主名，关于页保留中文别名。
+- **中文词典**：`src/renderer/src/i18n/domains/misc.ts` 的 `appName` 改为 `CyberSlots`（标题栏 `App.tsx` 与侧栏底部 `Sidebar.tsx` 同源消费，不各自硬编码）；`onboarding.ts` 的 `onboardingTitle` 改为「欢迎来到 CyberSlots」；`settings.ts` 的 `aboutTitle` 改为「CyberSlots · 赛博老虎机」（英文在前，保留中文别名）。
+- **主进程标题**：`src/main/index.ts` 主窗 `title` 与 `buildQuitDialogCopy().title` 由 `L('赛博老虎机', 'CyberSlots')` 固定为 `'CyberSlots'`。
+- **不变量**：只改中文文案与主进程标题字面量；英文词典、品牌视觉（`BrandMark` / 拉霸动效）、`package.json` 的 `productName`、数据目录与 AUMID（`com.cyberslots.desktop`）、测试样本字符串均不变。
+- **验证（按契约 417 未跑全量）**：`src/renderer/src/components/Sidebar.archived.test.tsx` 品牌行断言同步为 `CyberSlots`；定向 `Sidebar.archived` / `windowHints` 14 例通过；接缝包 `dev-harness-e2e` 22 文件 267 例 + scripts 2 项通过；完整 `npm run typecheck` 通过。**待用户实测**：中文界面标题栏、侧栏品牌行、欢迎层、关于页与窗口/退出确认弹窗标题显示 `CyberSlots`（关于页为 `CyberSlots · 赛博老虎机`）。
+- **行为口诀**：**「主 UI 一律 CyberSlots，中文别名只在关于页作副名；英文在前、中文在后」**。

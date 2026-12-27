@@ -47,6 +47,8 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
   protocolProfile: DEFAULT_PI_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 2 },
+  builtinMcpTransport: 'gateway-direct',
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'cli-probe',
@@ -76,38 +78,93 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
     },
   },
   createAdapter: async (ctx) => {
-    const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, builtinMcp, mcpEntries, runtimeWire, readOnly } = ctx;
-    const [{ projectPiMcpServers }, { mcpInjectedToolHint }, { createPiRuntimeTap }, { PiAdapter }] = await Promise.all([
+    const {
+      meta,
+      settings,
+      userDataDir,
+      sink,
+      hosts,
+      adapterEpoch = 0,
+      resolveLiveMcpAccess,
+      effectiveResumeSessionId,
+      quietResumeFallback,
+      builtinMcp,
+      mcpEntries,
+      runtimeWire,
+      readOnly,
+    } = ctx;
+    const [
+      { projectPiMcpServers },
+      { projectDirectPiServers },
+      { acquireDirectMcpLease },
+      { mcpInjectedToolHint },
+      { createPiRuntimeTap },
+      { PiAdapter },
+    ] = await Promise.all([
       import('../builtinMcp'),
+      import('../mcp/builtinMcpProjection'),
+      import('../mcp/directMcpLease'),
       import('../mcpToolHints'),
       import('../runtimeWire/piTap'),
       import('../pi/PiAdapter'),
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
-    const mcpServers = readOnly ? [] : projectPiMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
-    if (!readOnly) builtinMcp.prewarm();
-    return new PiAdapter(
-      {
-        cwd: meta.cwd,
-        modelId: meta.modelId,
-        permissionMode: meta.permissionMode,
-        planMode: meta.planMode,
-        resumeSessionId: effectiveResumeSessionId,
-        forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
-        quietResumeFallback,
-        systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-        sessionDir: piSessionsDir(userDataDir),
-        cliPath: settings.piCliPath || undefined,
-        extensionDir: join(userDataDir, 'pi-extensions'),
-        mcpServers: mcpServers.length ? mcpServers : undefined,
-        unattended: sessionPolicyFor(meta).unattended,
-        readOnly,
-        turnTimeoutMin: settings.engineTurnTimeoutMin,
-        protocolProfile: resolveProtocolProfile(PI_PLUGIN.protocolProfile),
-        ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
-      },
-      sink,
-    );
+    let mcpServers: ReturnType<typeof projectPiMcpServers> = [];
+    let mcpLease: Awaited<ReturnType<typeof acquireDirectMcpLease>> | undefined;
+    try {
+      if (!readOnly) {
+        if (resolveLiveMcpAccess) {
+          mcpLease = await acquireDirectMcpLease({
+            cyberslotsSessionId: meta.id,
+            engine: 'pi',
+            adapterEpoch,
+            gateway: hosts.builtinMcpGateway,
+            router: hosts.sharedMcpRouter,
+            resolveAccess: resolveLiveMcpAccess,
+          });
+          if (mcpLease.fallbackToStdio) {
+            mcpServers = projectPiMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+            builtinMcp.prewarm('stdio');
+          } else if (mcpLease.staleEpoch) {
+            mcpServers = [];
+          } else {
+            mcpServers = projectDirectPiServers(mcpLease, mcpLease.externalEntries);
+            if (mcpLease.endpoints.length > 0 && !mcpLease.isRevoked()) {
+              builtinMcp.prewarm('gateway');
+            }
+          }
+        } else {
+          mcpServers = projectPiMcpServers(meta.id, builtinMcp.acpMcpServers, mcpEntries);
+          builtinMcp.prewarm('stdio');
+        }
+      }
+      return new PiAdapter(
+        {
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeSessionId: effectiveResumeSessionId,
+          forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
+          quietResumeFallback,
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          sessionDir: piSessionsDir(userDataDir),
+          cliPath: settings.piCliPath || undefined,
+          extensionDir: join(userDataDir, 'pi-extensions'),
+          mcpServers: mcpServers.length ? mcpServers : undefined,
+          mcpLease,
+          unattended: sessionPolicyFor(meta).unattended,
+          readOnly,
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          protocolProfile: resolveProtocolProfile(PI_PLUGIN.protocolProfile),
+          ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),
+        },
+        sink,
+      );
+    } catch (err) {
+      mcpLease?.revoke();
+      throw err;
+    }
   },
 };

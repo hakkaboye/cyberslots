@@ -142,6 +142,28 @@ export async function resolveRemoteSessionPath(
   throw new RemoteError(-32602, 'file_not_found', { path: raw });
 }
 
+/** 按 Unicode 码点与 UTF-8 字节上限截断远程 diff 单侧文本（快路径 `length * 3 <= maxBytes` 零分配）。 */
+export function capRemoteDiffText(
+  value: string | null,
+  maxBytes: number,
+): { value: string | null; truncated: boolean } {
+  if (value === null || value.length * 3 <= maxBytes) {
+    return { value, truncated: false };
+  }
+  let bytes = 0;
+  for (let i = 0; i < value.length; ) {
+    const cp = value.codePointAt(i)!;
+    const unitLen = cp > 0xffff ? 2 : 1;
+    const byteLen = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + byteLen > maxBytes) {
+      return { value: value.slice(0, i), truncated: true };
+    }
+    bytes += byteLen;
+    i += unitLen;
+  }
+  return { value, truncated: false };
+}
+
 export function remoteFsError(err: unknown, fallback: string): RemoteError {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('Path escapes')) return new RemoteError(-32602, 'path_outside_workspace');

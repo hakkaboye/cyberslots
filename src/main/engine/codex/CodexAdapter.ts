@@ -16,14 +16,17 @@ import type {
   ResolvedSubagentDef,
   UsageInfo,
 } from '@shared/types';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   Compactable,
   DialectCensusAware,
   DocumentCapable,
+  EffortSyncable,
   EngineAdapter,
   ForkSourceable,
   Goalable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   RateLimitPolicyAware,
   SkillPromptable,
   Steerable,
@@ -167,8 +170,13 @@ export class CodexAdapter
     Goalable,
     TelemetryReadable,
     DialectCensusAware,
+    EffortSyncable,
+    McpAccessSyncable,
     RateLimitPolicyAware
 {
+  async syncMcpAccess(): Promise<void> {
+    this.opts.mcpLease?.syncAccess();
+  }
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
   readonly steerConfirmable = true;
@@ -432,15 +440,16 @@ export class CodexAdapter
       this.opts.cliEntry,
     );
     this.readOnlySpawnArgs = [...spec.args];
+    const baseEnv = codexSpawnEnv(spec.managedRoot, spec.command);
     const child = (this.child = this.opts.createProcess
       ? this.opts.createProcess({
           command: spec.command,
           args: spec.args,
           cwd: this.opts.cwd,
-          env: codexSpawnEnv(spec.managedRoot, spec.command),
+          env: this.opts.extraEnv ? { ...baseEnv, ...this.opts.extraEnv } : baseEnv,
           shell: spec.shell ?? false,
         })
-      : spawnCodexProcess(spec, this.opts.cwd));
+      : spawnCodexProcess(spec, this.opts.cwd, this.opts.extraEnv));
     log.info('engine.codex', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -460,6 +469,7 @@ export class CodexAdapter
     });
     child.on('exit', (code, signal) => {
       this.rpc?.close('engine exited');
+      this.opts.mcpLease?.revoke();
       if (this.disposed) return;
       this.interactions.settleOpenQuestions('cancel', { resolveFlows: false });
       if (this.watchdogKilling) {
@@ -795,6 +805,7 @@ export class CodexAdapter
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.opts.mcpLease?.revoke();
     this.turnWatchdog.disarm();
     this.subagents.dispose();
     // 开放提问由 pipeline.dispose 统一按 dispose 结清（K6 发裸 resolved）；本地
@@ -937,10 +948,12 @@ export class CodexAdapter
       transient: true,
     });
     this.watchdogKilling = true;
+    this.opts.mcpLease?.revoke();
     killEngineTree(this.child);
   }
 
   async cancel(): Promise<void> {
+    this.opts.mcpLease?.abortInFlight();
     for (const requestId of this.interactions.pendingCancelIds()) this.answerPermission(requestId);
     this.subagents.interruptSubagents();
     if (!this.activeCodexTurnId) {
@@ -968,35 +981,35 @@ export class CodexAdapter
     this.kernel.applyIntent({ kind: 'subagents.update', applied: false, key });
   }
 
-  async setModel(modelId: string): Promise<ModelSwitchEffect> {
-    this.modelId = modelId;
-    this.emitModels();
-    if (!this.threadId) return 'next-turn';
-    const turnId = this.activeCodexTurnId;
-    const collaborationMode = collaborationModeParam(modelId, this.readOnly ? false : this.plan);
+  private async tryUpdateThreadSettings(patch: Record<string, unknown>, logMsg: string, detail: Record<string, unknown>): Promise<void> {
+    if (!this.threadId) return;
     try {
       await withTimeout(
         this.requireRpc().request('thread/settings/update', {
           threadId: this.threadId,
-          model: modelId,
-          ...(collaborationMode ? { collaborationMode } : {}),
+          ...patch,
         }),
         SETTINGS_TIMEOUT_MS,
         timeoutMsg('thread/settings/update', SETTINGS_TIMEOUT_MS),
       );
     } catch (err) {
-      log.debug('engine.codex', 'thread model switch not applied (next turn will carry it)', {
-        modelId,
-        reason: errorMessage(err),
-      });
+      log.debug('engine.codex', logMsg, { ...detail, reason: errorMessage(err) });
     }
-    if (!turnId) return 'next-turn';
+  }
+
+  private async tryUpdateActiveTurnSettings(
+    turnId: string,
+    patch: { model?: string; effort?: string },
+    logMsg: string,
+    detail: Record<string, unknown>,
+  ): Promise<'hot' | 'next-turn'> {
+    if (!this.threadId) return 'next-turn';
     try {
       const res = await withTimeout(
         this.requireRpc().request<Json>('turn/settings/update', {
           threadId: this.threadId,
           turnId,
-          model: modelId,
+          ...patch,
         }),
         SETTINGS_TIMEOUT_MS,
         timeoutMsg('turn/settings/update', SETTINGS_TIMEOUT_MS),
@@ -1006,12 +1019,45 @@ export class CodexAdapter
         compatAudit.record('codex', 'protocol-mismatch', 'turn/settings/update', `unexpected status: ${String(res.status)}`);
       }
     } catch (err) {
-      log.debug('engine.codex', 'turn model hot-switch not applied (thread defaults and next turn will carry it)', {
-        modelId,
-        reason: errorMessage(err),
-      });
+      log.debug('engine.codex', logMsg, { ...detail, reason: errorMessage(err) });
     }
     return 'next-turn';
+  }
+
+  async setModel(modelId: string): Promise<ModelSwitchEffect> {
+    this.modelId = modelId;
+    this.emitModels();
+    if (!this.threadId) return 'next-turn';
+    const collaborationMode = collaborationModeParam(modelId, this.readOnly ? false : this.plan);
+    await this.tryUpdateThreadSettings(
+      { model: modelId, ...(collaborationMode ? { collaborationMode } : {}) },
+      'thread model switch not applied (next turn will carry it)',
+      { modelId },
+    );
+    // 在 await 线程默认值落盘之后再读活跃回合：既避开回合在等待期内结束后的无效 RPC，
+    // 也能捕获等待期内刚完成 turn/start 响应的新活跃回合。
+    const turnId = this.activeCodexTurnId;
+    if (!turnId) return 'next-turn';
+    return this.tryUpdateActiveTurnSettings(
+      turnId,
+      { model: modelId },
+      'turn model hot-switch not applied (thread defaults and next turn will carry it)',
+      { modelId },
+    );
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSwitchEffect> {
+    const clean = effort?.trim();
+    const turnId = this.activeCodexTurnId;
+    // Codex 的 thread/settings/update 无法用 null 清除 effort，故不写入不可逆线程默认值；
+    // 下一回合由 turn/start 显式携带 meta.effort，活跃回合仅经 turn/settings/update 尝试步级热切。
+    if (!clean || !this.threadId || !turnId) return 'next-turn';
+    return this.tryUpdateActiveTurnSettings(
+      turnId,
+      { effort: clean },
+      'turn effort hot-switch not applied (next turn/start will carry it)',
+      { effort: clean },
+    );
   }
 
   async setMode(mode: PermissionMode): Promise<void> {

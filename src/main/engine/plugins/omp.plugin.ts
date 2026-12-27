@@ -4,7 +4,12 @@ import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { OMP_BASE_EFFORTS } from '@shared/types';
 import { ompNativeCodec } from '../codec/ompCodec';
-import { forkOmpTranscript, readOmpCompaction } from '../compactionReaders';
+import {
+  forkOmpTranscript,
+  isValidOmpSessionFile,
+  readOmpCompaction,
+  removeUnsharedSidechatOmpTranscript,
+} from '../compactionReaders';
 import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from '../omp/resumeTarget';
 import { lastOmpVersionError, fetchOmpCatalogCached, resolveOmpCli } from '../ompShared/resolveOmp';
@@ -40,6 +45,8 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   capability: ENGINE_CAPABILITIES.omp,
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
   protocolProfile: DEFAULT_OMP_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 30 * 60_000, restartCost: 3 },
+  builtinMcpTransport: 'in-process',
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'shared-runtime',
@@ -86,9 +93,16 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
     },
   },
   compactionReader: (sid, cwd) => readOmpCompaction(cwd, sid),
-  fileForkHandler: (meta, sid, targetCwd) => {
-    const copied = forkOmpTranscript(meta.cwd, targetCwd, sid);
+  fileForkHandler: (meta, sid, targetCwd, opts) => {
+    const copied = forkOmpTranscript(meta.cwd, targetCwd, sid, opts);
     return copied ? { parentOverflowing: false, engineSessionId: copied, claudeForkKind: false, ompForkFile: true } : undefined;
+  },
+  supportsTrimmedFileFork: true,
+  removeUnsharedSidechatTranscript: removeUnsharedSidechatOmpTranscript,
+  isMissingResumeTarget: (engineSessionId, cwd) => {
+    if (!engineSessionId.trim()) return true;
+    const resolved = resolveOmpResumeTarget(cwd ?? '', engineSessionId);
+    return !isValidOmpSessionFile(resolved);
   },
   matchesLiveSessionRef: (cwd, priorId, newId) => sameOmpSessionRef(cwd, priorId, newId),
   stripLegacyStaleCapabilities: (meta) => {
@@ -111,13 +125,14 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     const hostMcpServers = readOnly ? [] : projectOmpHostMcpServers(meta.id, builtinMcp.ompHostMcpServers, mcpEntries);
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags, 'omp_host_double_underscore');
-    if (!readOnly) builtinMcp.prewarm();
+    if (!readOnly) builtinMcp.prewarm('in-process');
     return new OmpAdapter(
       {
         ...(runtimeWire ? { createTransport: createRuntimeRecordingOmpTransport(OmpTransport, runtimeWire) } : {}),
         cwd: meta.cwd,
         sessionId: meta.id,
         modelId: meta.modelId,
+        preferredModelId: settings.engineDefaults?.[meta.engine]?.modelId || undefined,
         permissionMode: meta.permissionMode,
         resumeSessionId: resolveOmpResumeTarget(meta.cwd, effectiveResumeSessionId),
         systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),

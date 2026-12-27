@@ -12,8 +12,19 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 
+const sidechatRefreshListeners = new Set<() => void>();
+
 vi.mock('../rpc/client', async (importOriginal) =>
-  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
+    methods: {
+      onRefresh: (cb: () => void) => {
+        sidechatRefreshListeners.add(cb);
+        return () => {
+          sidechatRefreshListeners.delete(cb);
+        };
+      },
+    },
+  }),
 );
 
 import SideChatOverlay from './SideChatOverlay';
@@ -1616,5 +1627,318 @@ describe('SideChatOverlay · 移动端 QuestionPin 与 BackToBottom', () => {
     await flush(30);
     expect(toasts).toEqual([]);
     expect(host.querySelector<HTMLButtonElement>('button[aria-label="删除 Sidechat"]')?.disabled).toBe(true);
+  });
+
+  it('SideChatOverlay 刷新时跳过 forkSeedCount 父种子、仅对分支活跃卡上送 refreshIds，且隐藏态跳过后台 invalidate 空跑', async () => {
+    const branchId = 'br-refresh-seed-filter';
+    const seedLive: RemoteMessage = {
+      kind: 'tool_call',
+      id: 'seed-frozen-tool',
+      turnId: 0,
+      title: 'Parent Tool',
+      toolKind: 'other',
+      status: 'in_progress',
+      createdAt: 1,
+    };
+    const branchLive: RemoteMessage = {
+      kind: 'tool_call',
+      id: 'branch-live-tool',
+      turnId: 1,
+      title: 'Branch Subagent',
+      toolKind: 'other',
+      toolName: 'invoke_subagent',
+      status: 'in_progress',
+      createdAt: 2,
+      task: { subagent: { name: 'B' }, progress: { line: 'branch-old-line' } },
+    };
+    const branchDone: RemoteMessage = {
+      ...branchLive,
+      status: 'completed',
+      task: { transcriptDeferred: true, subagent: { name: 'B' }, progress: { line: 'branch-done-line' } },
+    };
+
+    const tailCalls: Array<{ refreshIds?: string[]; refreshSettledOnly?: boolean }> = [];
+    let settled = false;
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      if (method === 'session.getMessagesTail') {
+        const p = (params ?? {}) as { refreshIds?: string[]; refreshSettledOnly?: boolean };
+        tailCalls.push(p);
+        if (!settled) {
+          return {
+            total: 3,
+            items: [seedLive, branchLive, { kind: 'text', id: 'b-t1', turnId: 1, text: 'hi', streaming: false, createdAt: 3 }],
+          };
+        }
+        return {
+          total: 5,
+          items: [
+            { kind: 'text', id: 'b-t2', turnId: 2, text: 'tail-new', streaming: false, createdAt: 4 },
+            { kind: 'text', id: 'b-t3', turnId: 2, text: 'tail-end', streaming: false, createdAt: 5 },
+          ],
+          refreshed: p.refreshIds?.includes('branch-live-tool') ? [branchDone] : [],
+        };
+      }
+      if (method === 'session.getRuntime') return Promise.reject(new Error('no runtime'));
+      if (method === 'session.getMeta') return { status: 'idle' };
+      return {};
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <SideChatOverlay
+          branch={makeBranch(1, branchId)}
+          opening={false}
+          onRetry={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await flush(60);
+    expect(host.textContent).toContain('branch-old-line');
+
+    // 隐藏态收到 invalidate 不得空跑 refetch
+    const beforeHide = tailCalls.length;
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    try {
+      await act(async () => {
+        useRemoteStore.getState().invalidateMessages(branchId);
+      });
+      await flush(220);
+      expect(tailCalls.length).toBe(beforeHide);
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
+
+    // 可见态触发 invalidate：refreshIds 只含分支活跃卡，绝不含 seed-frozen-tool；落地后原地收敛
+    settled = true;
+    await act(async () => {
+      useRemoteStore.getState().invalidateMessages(branchId);
+    });
+    await flush(220);
+    const refreshCall = tailCalls[beforeHide];
+    expect(refreshCall).toBeDefined();
+    expect(refreshCall?.refreshIds).toEqual(['branch-live-tool']);
+    expect(refreshCall?.refreshIds).not.toContain('seed-frozen-tool');
+    expect(host.textContent).not.toContain('branch-old-line');
+    expect(host.textContent).toContain('tail-end');
+  });
+
+  it('SideChatOverlay 响应 client.onRefresh：可见态触发权威全量对账收敛窗外分支卡且与 connState->ready 去重，隐藏态跳过', async () => {
+    const branchId = 'br-onrefresh-reconcile';
+    const branchLive: RemoteMessage = {
+      kind: 'tool_call',
+      id: 'br-live-1',
+      turnId: 1,
+      title: 'Branch Sub',
+      toolKind: 'other',
+      toolName: 'invoke_subagent',
+      status: 'in_progress',
+      createdAt: 2,
+      task: { subagent: { name: 'SubB' }, progress: { line: 'br-stale-line' } },
+    };
+    const branchDone: RemoteMessage = {
+      ...branchLive,
+      status: 'completed',
+      task: { transcriptDeferred: true, subagent: { name: 'SubB' }, progress: { line: 'br-done-line' } },
+    };
+    const tailCalls: Array<{ refreshIds?: string[]; refreshSettledOnly?: boolean }> = [];
+    let settled = false;
+    let holdDefer: ReturnType<typeof Promise.withResolvers<unknown>> | null = null;
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      if (method === 'session.getMessagesTail') {
+        const p = (params ?? {}) as { refreshIds?: string[]; refreshSettledOnly?: boolean };
+        tailCalls.push(p);
+        if (!settled) {
+          return {
+            total: 2,
+            items: [branchLive, { kind: 'text', id: 'bt-1', turnId: 1, text: 'init', streaming: false, createdAt: 3 }],
+          };
+        }
+        if (holdDefer) return holdDefer.promise;
+        return {
+          total: 4,
+          items: [{ kind: 'text', id: 'bt-2', turnId: 2, text: 'after-refresh', streaming: false, createdAt: 4 }],
+          refreshed: p.refreshIds?.includes('br-live-1') ? [branchDone] : [],
+        };
+      }
+      if (method === 'session.getRuntime') return Promise.reject(new Error('no runtime'));
+      if (method === 'session.getMeta') return { status: 'idle' };
+      return {};
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    useRemoteStore.setState({ connState: 'reconnecting' });
+    await act(async () => {
+      root.render(
+        <SideChatOverlay
+          branch={makeBranch(0, branchId)}
+          opening={false}
+          onRetry={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await flush(60);
+    expect(host.textContent).toContain('br-stale-line');
+
+    // ① 隐藏态触发 onRefresh：绝不发起 RPC
+    const beforeHiddenRefresh = tailCalls.length;
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    try {
+      await act(async () => {
+        for (const cb of sidechatRefreshListeners) cb();
+      });
+      await flush(60);
+      expect(tailCalls.length).toBe(beforeHiddenRefresh);
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
+      else Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    }
+
+    // ② 可见态 stale 重连：onRefresh 与 connState->ready 连发只合并为 1 次全量对账（refreshSettledOnly 缺省）
+    settled = true;
+    holdDefer = Promise.withResolvers<unknown>();
+    await act(async () => {
+      for (const cb of sidechatRefreshListeners) cb();
+      useRemoteStore.setState({ connState: 'ready' });
+    });
+    await flush(30);
+    expect(tailCalls.length).toBe(beforeHiddenRefresh + 1);
+    expect(tailCalls.at(-1)?.refreshIds).toEqual(['br-live-1']);
+    expect(tailCalls.at(-1)?.refreshSettledOnly).toBeUndefined();
+
+    await act(async () => {
+      holdDefer!.resolve({
+        total: 4,
+        items: [{ kind: 'text', id: 'bt-2', turnId: 2, text: 'after-refresh', streaming: false, createdAt: 4 }],
+        refreshed: [branchDone],
+      });
+    });
+    await flush(60);
+    expect(host.textContent).not.toContain('br-stale-line');
+    expect(host.textContent).toContain('after-refresh');
+  });
+
+  it('在途 scroll 预取在已加载提问回跳飞行中必须被闸停，绝不半途提交打断定位', async () => {
+    const branchId = 'br-scroll-prefetch-gate';
+    const seedCount = 10;
+    const allMessages: RemoteMessage[] = [];
+    for (let i = 0; i < seedCount; i++) {
+      allMessages.push({
+        id: `seed-${i}`,
+        turnId: 0,
+        kind: i % 2 === 0 ? 'user' : 'text',
+        text: `父历史 ${i}`,
+        ...(i % 2 === 1 ? { streaming: false } : {}),
+        createdAt: 100 + i,
+      } as RemoteMessage);
+    }
+    for (let i = 0; i < 160; i++) {
+      const idx = seedCount + i;
+      const id = i === 20 ? 'br-loaded-q' : `m-${idx}`;
+      allMessages.push({
+        id,
+        turnId: Math.floor(i / 2) + 1,
+        kind: i % 2 === 0 ? 'user' : 'text',
+        text: i === 20 ? '分支已加载提问' : `消息 ${idx}`,
+        ...(i % 2 === 1 ? { streaming: false } : {}),
+        createdAt: 1000 + idx,
+      } as RemoteMessage);
+    }
+    const total = allMessages.length; // 170
+    const tail = allMessages.slice(30); // start = 30 > seedCount = 10，尾窗首条即 br-loaded-q
+    msgGeom.set('br-loaded-q', { top: 0, height: 36 });
+    for (let i = 1; i < tail.length; i++) {
+      msgGeom.set(tail[i]!.id, { top: 40 + i * 24, height: 24 });
+    }
+
+    let releaseOlderFetch: (() => void) | null = null;
+    let olderFetchCount = 0;
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      if (method === 'session.getMessagesTail') return { total, items: tail };
+      if (method === 'session.getMessages') {
+        olderFetchCount += 1;
+        const p = (params ?? {}) as { offset?: number; limit?: number; beforeId?: string };
+        const limit = Math.max(1, p.limit ?? 50);
+        const start = p.beforeId
+          ? Math.max(seedCount, allMessages.findIndex((m) => m.id === p.beforeId) - (limit - 1))
+          : Math.max(seedCount, p.offset ?? seedCount);
+        const end = p.beforeId ? allMessages.findIndex((m) => m.id === p.beforeId) + 1 : start + limit;
+        if (olderFetchCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseOlderFetch = resolve;
+          });
+        }
+        return { total, start, items: allMessages.slice(start, end) };
+      }
+      if (method === 'session.getRuntime') return Promise.reject(new Error('no runtime'));
+      if (method === 'session.getMeta') return { status: 'idle' };
+      return {};
+    });
+
+    // 拦截 scrollTo 让首帧保持飞行中态（不立即一步到位）
+    const origScrollToLocal = Element.prototype.scrollTo;
+    Element.prototype.scrollTo = vi.fn(function (this: HTMLElement, opts?: ScrollToOptions | number) {
+      if (opts && typeof opts === 'object' && typeof opts.top === 'number') {
+        this.scrollTop = Math.round((this.scrollTop + opts.top) / 2);
+      }
+    }) as unknown as typeof Element.prototype.scrollTo;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    try {
+      await act(async () => {
+        root.render(
+          <SideChatOverlay
+            branch={makeBranch(seedCount, branchId)}
+            opening={false}
+            onRetry={() => undefined}
+            onClose={() => undefined}
+          />,
+        );
+      });
+      await flush(60);
+
+      const scroller = host.querySelector<HTMLDivElement>('.session-scroll')!;
+      // 先滚到 70（< 80 触发在途 trigger='scroll'，同时 br-loaded-q 已滚出顶缘 0+36 < 70+4）
+      scrollTopVal = 70;
+      await act(async () => {
+        scroller.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+      await flush(40);
+      expect(olderFetchCount).toBe(1);
+      expect(releaseOlderFetch).not.toBeNull();
+
+      const pinBtn = host.querySelector<HTMLButtonElement>('button[title="回到这条提问"]');
+      expect(pinBtn).not.toBeNull();
+      expect(pinBtn!.textContent).toBe('分支已加载提问');
+      expect(host.querySelector('[data-msg-id="m-10"]')).toBeNull();
+
+      // 点击已加载提问胶囊进入飞行中态，再放行在途 scroll 预取：必须被闸停，m-10 不可中途插入 DOM
+      await act(async () => {
+        pinBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      await act(async () => {
+        releaseOlderFetch!();
+        await Promise.resolve();
+      });
+      await flush(60);
+      expect(host.querySelector('[data-msg-id="m-10"]')).toBeNull();
+    } finally {
+      Element.prototype.scrollTo = origScrollToLocal;
+    }
   });
 });

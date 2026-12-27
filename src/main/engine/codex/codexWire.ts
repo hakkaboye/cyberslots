@@ -16,6 +16,7 @@ import {
   type ResolvedProtocolProfile,
   type UsageBreakdown,
 } from '../ir';
+import type { DirectMcpSessionLease } from '../mcp/directMcpLease';
 import type { SubagentStream } from '../subagentStream';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -131,6 +132,10 @@ export interface CodexAdapterOptions {
   availableModels?: string[];
   modelInputModalities?: string[];
   subagentRoleModels?: Record<string, string>;
+  /** 额外环境变量（如直连 MCP bearer_token_env_var），在 codexSpawnEnv 之后合并覆盖。 */
+  extraEnv?: Record<string, string>;
+  /** 直连 MCP 网关租约（cancel 同步 abortInFlight；dispose/exit/watchdogKill revoke）。 */
+  mcpLease?: DirectMcpSessionLease;
   createProcess?: (options: {
     command: string;
     args: string[];

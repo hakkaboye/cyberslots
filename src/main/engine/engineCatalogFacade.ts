@@ -19,7 +19,7 @@ import type {
   SessionMeta,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import { engineManifest, kimiKapCatalogAvailable } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS, engineManifest, isCustomAcpEngine, kimiKapCatalogAvailable } from '@shared/engines';
 import { mergeEngineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { collectProviderNames, hiddenModelSlugs, modelProviderLabel, modelVisibilitySpec } from '@shared/modelCatalog';
 import {
@@ -37,6 +37,13 @@ import type {
 } from '@shared/remote';
 
 import { readEngineConfigs } from '../config/engineConfigs';
+import {
+  engineConfigProbeKey,
+  engineProbeStore,
+  type EngineProbeCell,
+  type EngineProbeLoadResult,
+  type EngineProbeOpts,
+} from '../config/engineProbeStore';
 import { codexProviderCatalogsWithActiveProfile } from '../config/codexProviders';
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
@@ -94,7 +101,7 @@ export function formatAntigravityPreStartMigrationNotice(
       );
 }
 type AntigravityCommitRecovery = Partial<
-  Pick<SessionAccountRecovery, 'hasRestrictedSlot' | 'isSlotUsable' | 'isSlotModelUnavailable'>
+  Pick<SessionAccountRecovery, 'hasRestrictedSlot' | 'isSlotUsable' | 'isSlotModelUnavailable' | 'isAutoSwitchExcluded'>
 >;
 
 export function isAntigravitySlotValidForCommit(
@@ -105,6 +112,7 @@ export function isAntigravitySlotValidForCommit(
   if (!recovery) return true;
   if (recovery.hasRestrictedSlot?.()) return false;
   if (recovery.isSlotUsable && !recovery.isSlotUsable(slot)) return false;
+  if (recovery.isAutoSwitchExcluded?.(slot)) return false;
   if (modelId && recovery.isSlotModelUnavailable?.(slot, modelId)) return false;
   return true;
 }
@@ -116,6 +124,18 @@ export function assertAntigravitySlotValidForHandover(
 ): boolean {
   if (isAntigravitySlotValidForCommit(recovery, slot)) return true;
   if (allowSkip) return false;
+  if (
+    recovery?.isAutoSwitchExcluded?.(slot) &&
+    !recovery.hasRestrictedSlot?.() &&
+    (!recovery.isSlotUsable || recovery.isSlotUsable(slot))
+  ) {
+    throw new Error(
+      L(
+        `Antigravity 账号槽 ${slot} 在交接期间已设为自动切号略过（仅手动）`,
+        `Antigravity account slot ${slot} was marked manual-only during handover`,
+      ),
+    );
+  }
   throw new Error(
     L(
       `Antigravity 账号槽 ${slot} 在交接期间已不可用或触发 403 熔断`,
@@ -238,8 +258,15 @@ const ENGINE_CATALOG_FRESH_MS = 60_000;
 
 export const DSH_CATALOG_BUDGET_MS = 5_000;
 export const OPENCODE_CATALOG_BUDGET_MS = 15_000;
+export const OMP_CATALOG_BUDGET_MS = 5_000;
 export const PI_CATALOG_BUDGET_MS = 15_000;
 export const KIMI_CATALOG_BUDGET_MS = 5_000;
+
+export interface InvalidateEngineCatalogOptions {
+  coldAntigravityPopulate?: boolean;
+  engines?: readonly EngineId[];
+  invalidateConfigSnap?: boolean;
+}
 
 export interface SegmentCatalog {
   models: ReadonlyArray<unknown>;
@@ -272,28 +299,63 @@ export interface EngineCatalogDeps {
   onOcProviderNames?: (names: Record<string, string>) => void;
 }
 
-let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
-let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
-let enginesLoadingForce = false;
-let enginesLoadingGen = -1;
+let fullSnapMemo: {
+  readonly configKey: string;
+  readonly revision: number;
+  readonly snapGen: number;
+  readonly snap: EngineConfigsSnapshot;
+} | null = null;
 let enginesSnapGen = 0;
 let enginesLoadGeneration = 0;
-let enginesSnapRevision = 0;
+let fullSnapLoadGen = 0;
+let kimiConfigInvalidateGen = 0;
+
+export interface SingleEngineConfigSnapResult {
+  readonly snap: EngineConfigsSnapshot;
+  readonly generation: number;
+  readonly revision: number;
+  /** 本次加载在落地前已被显式强刷/作废推进代次，调用方不得用其覆盖缓存或背书 revision。 */
+  readonly invalidated?: boolean;
+}
+
+const singleEngineLoadSeq = new Map<EngineId, number>();
+const singleEngineCommitSeq = new Map<EngineId, number>();
+const singleEngineSnapLoading = new Map<
+  EngineId,
+  {
+    promise: Promise<SingleEngineConfigSnapResult>;
+    gen: number;
+    engineGen: number;
+    force: boolean;
+    invalidateFull: boolean;
+    configKey: string;
+  }
+>();
+const UNKNOWN_PROBE_LOG_THROTTLE_MS = 30_000;
+const SNAP_PROBE_MISS_LOG_THROTTLE_MS = 30_000;
+let lastUnknownProbeLogAt = 0;
+let lastSnapProbeMissLogAt = 0;
 
 /** 当前引擎配置作废代次（单调递增，供远端目录水合守卫丢弃在途陈旧结果）。 */
 export function engineConfigsGeneration(): number {
-  return enginesSnapGen;
+  return enginesSnapGen + engineProbeStore.generation();
+}
+
+/** 单引擎维度配置作废代次（全量或该引擎定向作废时递增，不连坐无关引擎）。 */
+export function engineConfigGeneration(engine: EngineId): number {
+  return enginesSnapGen + engineProbeStore.engineGeneration(engine);
 }
 
 /** 当前引擎配置快照修订号（作废或刷新落盘缓存时递增，供远端按需重刷 providerBaseUrls）。 */
 export function engineConfigsRevision(): number {
-  return enginesSnapRevision;
+  return engineProbeStore.revision();
 }
 
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog; hasAgy: boolean; kimiRevision?: number; configGeneration: number } | null = null;
 let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
 let engineCatalogLoadingForce = false;
 let engineCatalogLoadingKimiRevision: number | undefined;
+let engineCatalogLoadingKimiConfigGen = -1;
 let engineCatalogLoadingConfigGeneration = -1;
 let engineCatalogGeneration = 0;
 let coldAgyCatalogVersion = 0;
@@ -317,15 +379,48 @@ const engineCatalogSegmentCache = new BoundedLruCache<
 });
 const segmentLoadingMap = new Map<
   string,
-  { promise: Promise<RemoteEngineSettingsCatalog>; gen: number; seq: number; coldAgyVer: number; hasAgy: boolean; force: boolean; kimiRevision?: number; configGeneration: number }
+  { promise: Promise<RemoteEngineSettingsCatalog>; gen: number; seq: number; coldAgyVer: number; hasAgy: boolean; force: boolean; kimiRevision?: number; kimiConfigGen: number; configGeneration: number }
 >();
 
 function catalogHasDegraded(data: RemoteEngineSettingsCatalog): boolean {
   return Object.values(data).some((entry) => entry?.modelsDegraded === true);
 }
 
-/** 作废聚合目录、子集段缓存与引擎快照缓存并推进世代号。 */
-export function invalidateEngineSettingsCatalog(opts?: { coldAntigravityPopulate?: boolean }): void {
+function segKeyContainsAny(segKey: string, targets: ReadonlySet<EngineId>): boolean {
+  const parts = segKey.split('\0');
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (targets.has(parts[i] as EngineId)) return true;
+  }
+  return false;
+}
+
+function clearSegmentCaches(engines?: readonly EngineId[]): void {
+  if (!engines) {
+    engineCatalogSegmentCache.clear();
+    agySegmentKeys.clear();
+    segmentLoadingMap.clear();
+    segmentCacheGeneration += 1;
+    return;
+  }
+  const targetSet = new Set<EngineId>(engines);
+  for (const key of engineCatalogSegmentCache.keys()) {
+    if (segKeyContainsAny(key, targetSet)) {
+      engineCatalogSegmentCache.delete(key);
+      agySegmentKeys.delete(key);
+    }
+  }
+  for (const key of segmentLoadingMap.keys()) {
+    if (segKeyContainsAny(key, targetSet)) segmentLoadingMap.delete(key);
+  }
+  for (const key of segmentLoadSeqByKey.keys()) {
+    if (segKeyContainsAny(key, targetSet)) {
+      segmentLoadSeqByKey.set(key, (segmentLoadSeqByKey.get(key) ?? 0) + 1);
+    }
+  }
+}
+
+/** 作废聚合目录、子集段缓存与（可选的）引擎配置快照缓存并推进世代号。 */
+export function invalidateEngineSettingsCatalog(opts?: InvalidateEngineCatalogOptions): void {
   engineCatalogCache = null;
   if (opts?.coldAntigravityPopulate) {
     coldAgyCatalogVersion += 1;
@@ -337,31 +432,56 @@ export function invalidateEngineSettingsCatalog(opts?: { coldAntigravityPopulate
     }
     return;
   }
-  engineCatalogSegmentCache.clear();
-  agySegmentKeys.clear();
-  segmentLoadingMap.clear();
+  const targetEngines =
+    opts?.engines !== undefined
+      ? [...new Set(opts.engines.filter((id): id is EngineId => id in ENGINE_LABELS))]
+      : undefined;
+  if (targetEngines !== undefined && targetEngines.length === 0) return;
+
+  clearSegmentCaches(targetEngines);
   engineCatalogGeneration += 1;
-  segmentCacheGeneration += 1;
+  engineCatalogLoading = null;
   engineCatalogLoadingAgySettledVer = null;
-  enginesSnapGen += 1;
-  enginesLoadGeneration += 1;
-  enginesSnapRevision += 1;
-  enginesCache = null;
-  enginesLoading = null;
-  enginesLoadingForce = false;
-  enginesLoadingGen = -1;
   engineCatalogLoadingForce = false;
   engineCatalogLoadingKimiRevision = undefined;
+  engineCatalogLoadingKimiConfigGen = -1;
+
+  if (opts?.invalidateConfigSnap === false) return;
+
+  fullSnapMemo = null;
+  if (targetEngines) {
+    for (const engine of targetEngines) {
+      engineProbeStore.invalidateEngine(engine);
+      singleEngineSnapLoading.delete(engine);
+      singleEngineLoadSeq.set(engine, (singleEngineLoadSeq.get(engine) ?? 0) + 1);
+    }
+    return;
+  }
+
+  enginesSnapGen += 1;
+  enginesLoadGeneration += 1;
+  fullSnapLoadGen += 1;
+  engineProbeStore.invalidateTier('full');
+  singleEngineSnapLoading.clear();
+  singleEngineLoadSeq.clear();
+  singleEngineCommitSeq.clear();
 }
 
-export function invalidateKimiCatalogCaches(): void {
+export function invalidateKimiCatalogCaches(opts?: { invalidateConfigSnap?: boolean }): void {
   engineCatalogCache = null;
-  engineCatalogSegmentCache.clear();
-  enginesCache = null;
-  enginesLoadGeneration += 1;
-  enginesLoading = null;
-  enginesLoadingForce = false;
-  enginesLoadingGen = -1;
+  const kimiSet = new Set<EngineId>(['kimi']);
+  for (const key of engineCatalogSegmentCache.keys()) {
+    if (segKeyContainsAny(key, kimiSet)) {
+      engineCatalogSegmentCache.delete(key);
+      agySegmentKeys.delete(key);
+    }
+  }
+  if (opts?.invalidateConfigSnap === false) return;
+  fullSnapMemo = null;
+  kimiConfigInvalidateGen += 1;
+  engineProbeStore.invalidateEngine('kimi');
+  singleEngineSnapLoading.delete('kimi');
+  singleEngineLoadSeq.set('kimi', (singleEngineLoadSeq.get('kimi') ?? 0) + 1);
 }
 
 export function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
@@ -373,69 +493,492 @@ function watchPendingSegments(pending: readonly Promise<SegmentCatalog | null>[]
   for (const promise of pending) void promise.then(onSettled, onSettled);
 }
 
-function hasUnknownProbe(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): boolean {
-  const keys = engines ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
-  for (const id of keys) {
-    const entry = snap?.[id] as { probeState?: string; authProbeState?: string; catalogProbeState?: string } | undefined;
-    if (entry?.probeState === 'unknown' || entry?.authProbeState === 'unknown' || entry?.catalogProbeState === 'unknown') {
-      return true;
-    }
-  }
-  return false;
-}
-
-function startEngineSnapLoad(settings: SettingsStore, force = false): Promise<EngineConfigsSnapshot> {
-  // 仅允许合流同一世代的在途读取；且 force 不得 join 在途非 force 读取，否则手机端/远控显式刷新或作废后的重拉会被旧读取吞掉。
-  if (enginesLoading && enginesLoadingGen === enginesLoadGeneration && (!force || enginesLoadingForce)) return enginesLoading;
-  if (force) {
-    enginesSnapGen += 1;
-    enginesLoadGeneration += 1;
-    enginesSnapRevision += 1;
-    enginesCache = null;
-  }
-  const gen = enginesLoadGeneration;
-  const s = settings.get();
-  const p = readEngineConfigs({
+function probeOptsFromSettings(s: AppSettings): EngineProbeOpts {
+  return {
     claudeCliPath: s.claudeCliPath,
     dshCliPath: s.dshCliPath,
     dshSourceDir: s.dshSourceDir,
     piCliPath: s.piCliPath,
     antigravityCliPath: s.antigravityCliPath,
-    ...(force ? { force: true } : {}),
-  }).then((snap) => {
-    if (gen === enginesLoadGeneration) {
-      // 含 unknown 探针结果的快照绝不写进 60s SWR 缓存，确保下次读取立即自愈。
-      if (!hasUnknownProbe(snap)) enginesCache = { at: Date.now(), snap };
-      enginesSnapRevision += 1;
-    }
-    return snap;
-  });
-  const chained = p.finally(() => {
-    if (enginesLoading === chained) {
-      enginesLoading = null;
-      enginesLoadingForce = false;
-      enginesLoadingGen = -1;
-    }
-  });
-  enginesLoading = chained;
-  enginesLoadingForce = force;
-  enginesLoadingGen = gen;
-  return chained;
+  };
 }
 
-/** 读取引擎安装/配置快照（60s SWR 缓存 + 单飞合并；force=true 绕过缓存同步等待）。 */
+function entryHasUnknownProbe(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const rec = entry as { probeState?: string; authProbeState?: string; catalogProbeState?: string };
+  return rec.probeState === 'unknown' || rec.authProbeState === 'unknown' || rec.catalogProbeState === 'unknown';
+}
+
+const isHealthyProbeCell = (_engine: EngineId, value: unknown): boolean => !entryHasUnknownProbe(value);
+
+function unknownEnginesInSnap(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): EngineId[] {
+  const keys = engines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
+  const out: EngineId[] = [];
+  for (const id of keys) {
+    if (entryHasUnknownProbe(snap?.[id])) out.push(id);
+  }
+  return out;
+}
+
+function hasUnknownProbe(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): boolean {
+  return unknownEnginesInSnap(snap, engines).length > 0;
+}
+
+function noteUnknownEngineProbes(unknown: readonly EngineId[], scope: 'full' | EngineId): void {
+  if (unknown.length === 0) return;
+  const now = Date.now();
+  if (now - lastUnknownProbeLogAt < UNKNOWN_PROBE_LOG_THROTTLE_MS) return;
+  lastUnknownProbeLogAt = now;
+  log.debug('config', 'engine config probe unknown — skipped cache', {
+    scope,
+    unknownEngines: [...unknown],
+  });
+}
+
+function noteSnapProbeMiss(reason: string, engines: readonly EngineId[]): void {
+  const now = Date.now();
+  if (now - lastSnapProbeMissLogAt < SNAP_PROBE_MISS_LOG_THROTTLE_MS) return;
+  lastSnapProbeMissLogAt = now;
+  log.info('config', 'engine snap probe miss', { reason, engines: [...engines] });
+}
+
+interface TierCellInspection {
+  readonly present: Partial<Record<EngineId, EngineProbeCell>>;
+  readonly missing: EngineId[];
+  readonly oldestStoredAt: number;
+  readonly maxRevision: number;
+}
+
+function inspectFullTierCells(
+  configKey: string,
+  engines: readonly EngineId[] = BUILT_IN_ENGINE_IDS,
+): TierCellInspection {
+  const present: Partial<Record<EngineId, EngineProbeCell>> = {};
+  const missing: EngineId[] = [];
+  let oldestStoredAt = Number.POSITIVE_INFINITY;
+  let maxRevision = -1;
+  for (const id of engines) {
+    const cell = engineProbeStore.getCell('full', id);
+    if (cell && cell.configKey === configKey) {
+      present[id] = cell;
+      if (cell.storedAt < oldestStoredAt) oldestStoredAt = cell.storedAt;
+      if (cell.revision > maxRevision) maxRevision = cell.revision;
+    } else {
+      missing.push(id);
+    }
+  }
+  return { present, missing, oldestStoredAt, maxRevision };
+}
+
+function assembleFullSnap(
+  configKey: string,
+  inspection: TierCellInspection,
+  fallback?: EngineConfigsSnapshot,
+  secondary?: Partial<Record<EngineId, EngineProbeCell>>,
+  updateMemo = true,
+): EngineConfigsSnapshot {
+  if (
+    inspection.missing.length === 0 &&
+    fullSnapMemo &&
+    fullSnapMemo.configKey === configKey &&
+    fullSnapMemo.revision === inspection.maxRevision &&
+    fullSnapMemo.snapGen === enginesSnapGen
+  ) {
+    return fullSnapMemo.snap;
+  }
+  const assembled = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
+  for (const id of BUILT_IN_ENGINE_IDS) {
+    const cell = inspection.present[id] ?? secondary?.[id];
+    assembled[id] = cell ? cell.value : fallback?.[id]!;
+  }
+  const snap = assembled as unknown as EngineConfigsSnapshot;
+  if (updateMemo && inspection.missing.length === 0) {
+    fullSnapMemo = {
+      configKey,
+      revision: inspection.maxRevision,
+      snapGen: enginesSnapGen,
+      snap,
+    };
+  }
+  return snap;
+}
+
+function runEngineConfigsProbe(
+  opts: EngineProbeOpts,
+  configKey: string,
+  targetEngines: readonly EngineId[],
+  options: {
+    force: boolean;
+    bypassInFlight?: boolean;
+    background?: boolean;
+    reason: string;
+  },
+): Promise<EngineProbeLoadResult> {
+  const isAll = targetEngines.length === BUILT_IN_ENGINE_IDS.length;
+  if (!options.background && !engineProbeStore.hasInFlight('full', configKey, targetEngines, { forceOnly: options.force })) {
+    noteSnapProbeMiss(options.reason, targetEngines);
+  }
+  return engineProbeStore.load(
+    {
+      tier: 'full',
+      configKey,
+      engines: targetEngines,
+      force: options.force,
+      bypassInFlight: options.bypassInFlight,
+      shouldCommitCell: isHealthyProbeCell,
+      onSettled: ({ snap, currentEngines }) => {
+        const unknown = unknownEnginesInSnap(snap, currentEngines);
+        if (unknown.length > 0) noteUnknownEngineProbes(unknown, isAll ? 'full' : (targetEngines[0] ?? 'full'));
+      },
+    },
+    () =>
+      readEngineConfigs({
+        claudeCliPath: opts.claudeCliPath,
+        dshCliPath: opts.dshCliPath,
+        dshSourceDir: opts.dshSourceDir,
+        piCliPath: opts.piCliPath,
+        antigravityCliPath: opts.antigravityCliPath,
+        ...(options.force ? { force: true } : {}),
+        ...(isAll ? {} : { engines: [...targetEngines] }),
+      }),
+  );
+}
+
+function hasActiveSingleLoad(engine: EngineId, configKey: string): boolean {
+  const inflight = singleEngineSnapLoading.get(engine);
+  return Boolean(
+    inflight &&
+      inflight.gen === enginesLoadGeneration &&
+      inflight.engineGen === engineConfigGeneration(engine) &&
+      inflight.configKey === configKey,
+  );
+}
+
+/** 将缺失引擎拆分为在途单引擎读取与需落库探测子集，并行等待并合并为回退快照，避免抢占并发单引擎 LatestWinsToken 或丢弃单引擎结果。 */
+async function probeMissingEngines(
+  opts: EngineProbeOpts,
+  configKey: string,
+  missing: readonly EngineId[],
+  reason: string,
+): Promise<{
+  storeRes: EngineProbeLoadResult | undefined;
+  fallback: EngineConfigsSnapshot;
+  storeEnginesCount: number;
+}> {
+  const activeSingles: Array<{ id: EngineId; promise: Promise<SingleEngineConfigSnapResult> }> = [];
+  const storeEngines: EngineId[] = [];
+  for (const id of missing) {
+    if (hasActiveSingleLoad(id, configKey)) {
+      activeSingles.push({ id, promise: singleEngineSnapLoading.get(id)!.promise });
+    } else {
+      storeEngines.push(id);
+    }
+  }
+  const storePromise =
+    storeEngines.length > 0
+      ? runEngineConfigsProbe(opts, configKey, storeEngines, { force: false, reason })
+      : Promise.resolve(undefined);
+  const singlesPromise =
+    activeSingles.length > 0
+      ? Promise.all(activeSingles.map(({ promise }) => promise))
+      : Promise.resolve<SingleEngineConfigSnapResult[]>([]);
+  const [storeRes, singleResults] = await Promise.all([storePromise, singlesPromise]);
+  if (activeSingles.length === 0 && storeRes) {
+    return { storeRes, fallback: storeRes.snap, storeEnginesCount: storeEngines.length };
+  }
+  const fallback = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
+  if (storeRes) {
+    for (const id of storeEngines) fallback[id] = storeRes.snap[id];
+  }
+  for (let i = 0; i < activeSingles.length; i += 1) {
+    const singleSnap = singleResults[i]?.snap;
+    if (singleSnap) fallback[activeSingles[i]!.id] = singleSnap[activeSingles[i]!.id];
+  }
+  return {
+    storeRes,
+    fallback: fallback as unknown as EngineConfigsSnapshot,
+    storeEnginesCount: storeEngines.length,
+  };
+}
+
+/** 读取引擎安装/配置快照（接入 engineProbeStore full 槽位：60s SWR + 缺口补探 + 单飞合并；force=true 绕过缓存同步等待）。 */
 export async function loadEngineConfigsSnap(
   force: boolean,
   settings: SettingsStore,
 ): Promise<EngineConfigsSnapshot> {
-  if (force || !enginesCache) return startEngineSnapLoad(settings, force);
-  if (Date.now() - enginesCache.at < ENGINES_SNAP_FRESH_MS) return enginesCache.snap;
-  void startEngineSnapLoad(settings).catch(() => undefined);
-  return enginesCache.snap;
+  const opts = probeOptsFromSettings(settings.get());
+  const configKey = engineConfigProbeKey('full', opts);
+  const now = Date.now();
+
+  if (!force) {
+    const before = inspectFullTierCells(configKey);
+    if (before.missing.length === 0) {
+      if (now - before.oldestStoredAt < ENGINES_SNAP_FRESH_MS) {
+        return assembleFullSnap(configKey, before);
+      }
+      // 60s SWR：先返回陈旧全量快照（保留未受单引擎 SWR 清空的 fullSnapMemo），后台静默刷新过期槽位。
+      const staleEngines = BUILT_IN_ENGINE_IDS.filter((id) => now - before.present[id]!.storedAt >= ENGINES_SNAP_FRESH_MS);
+      const swrTargets = staleEngines.filter((id) => !hasActiveSingleLoad(id, configKey));
+      if (swrTargets.length > 0) {
+        void runEngineConfigsProbe(opts, configKey, swrTargets, {
+          force: false,
+          background: true,
+          reason: 'swr',
+        }).catch(() => undefined);
+      }
+      if (
+        fullSnapMemo &&
+        fullSnapMemo.configKey === configKey &&
+        fullSnapMemo.revision === before.maxRevision &&
+        fullSnapMemo.snapGen === enginesSnapGen
+      ) {
+        return fullSnapMemo.snap;
+      }
+      return assembleFullSnap(configKey, before, undefined, undefined, false);
+    }
+
+    // 缺口补探（gap-fill）：仅探测缺失引擎子集，复用在飞单引擎探测且绝不抢占其 latest-wins 令牌。
+    const gen = enginesLoadGeneration;
+    const fullGenAtStart = fullSnapLoadGen;
+    const snapGenAtStart = enginesSnapGen;
+    const { storeRes, fallback, storeEnginesCount } = await probeMissingEngines(
+      opts,
+      configKey,
+      before.missing,
+      before.missing.length === BUILT_IN_ENGINE_IDS.length ? 'cold' : 'gap-fill',
+    );
+    if (gen !== enginesLoadGeneration) {
+      return storeEnginesCount === BUILT_IN_ENGINE_IDS.length && storeRes
+        ? storeRes.snap
+        : assembleFullSnap(configKey, inspectFullTierCells(configKey), fallback, before.present, false);
+    }
+    const isCleanFull =
+      before.missing.length === BUILT_IN_ENGINE_IDS.length &&
+      storeEnginesCount === BUILT_IN_ENGINE_IDS.length &&
+      fullGenAtStart === fullSnapLoadGen &&
+      storeRes !== undefined &&
+      storeRes.currentEngines.length === BUILT_IN_ENGINE_IDS.length &&
+      storeRes.committedEngines.length === BUILT_IN_ENGINE_IDS.length;
+    if (isCleanFull) {
+      fullSnapMemo = { configKey, revision: storeRes.revision, snapGen: snapGenAtStart, snap: storeRes.snap };
+      return storeRes.snap;
+    }
+    const after = inspectFullTierCells(configKey);
+    const assembled = assembleFullSnap(configKey, after, fallback, before.present, fullGenAtStart === fullSnapLoadGen);
+    const staleOthers = BUILT_IN_ENGINE_IDS.filter((id) => {
+      const c = after.present[id];
+      return c && Date.now() - c.storedAt >= ENGINES_SNAP_FRESH_MS && !hasActiveSingleLoad(id, configKey);
+    });
+    if (staleOthers.length > 0) {
+      void runEngineConfigsProbe(opts, configKey, staleOthers, {
+        force: false,
+        background: true,
+        reason: 'swr',
+      }).catch(() => undefined);
+    }
+    return assembled;
+  }
+
+  // force=true：若已有同 configKey 的在途 force 全量探测则合流，否则作废 full 槽位并推进代次。
+  const hasForceInFlight = engineProbeStore.hasInFlight('full', configKey, BUILT_IN_ENGINE_IDS, { forceOnly: true });
+  if (!hasForceInFlight) {
+    enginesSnapGen += 1;
+    enginesLoadGeneration += 1;
+    fullSnapLoadGen += 1;
+    fullSnapMemo = null;
+    engineProbeStore.invalidateTier('full');
+    singleEngineSnapLoading.clear();
+    singleEngineLoadSeq.clear();
+    singleEngineCommitSeq.clear();
+  }
+  const gen = enginesLoadGeneration;
+  const fullGenAtStart = fullSnapLoadGen;
+  const snapGenAtStart = enginesSnapGen;
+  const res = await runEngineConfigsProbe(opts, configKey, BUILT_IN_ENGINE_IDS, {
+    force: true,
+    bypassInFlight: !hasForceInFlight,
+    reason: 'force',
+  });
+  if (
+    gen === enginesLoadGeneration &&
+    fullGenAtStart === fullSnapLoadGen &&
+    snapGenAtStart === enginesSnapGen &&
+    res.currentEngines.length === BUILT_IN_ENGINE_IDS.length &&
+    res.committedEngines.length === BUILT_IN_ENGINE_IDS.length
+  ) {
+    fullSnapMemo = { configKey, revision: res.revision, snapGen: snapGenAtStart, snap: res.snap };
+    return res.snap;
+  }
+  if (gen === enginesLoadGeneration) {
+    return assembleFullSnap(configKey, inspectFullTierCells(configKey), res.snap, undefined, fullGenAtStart === fullSnapLoadGen);
+  }
+  return res.snap;
+}
+
+async function loadEngineConfigsSubsetSnap(
+  engines: readonly EngineId[],
+  force: boolean,
+  settings: SettingsStore,
+): Promise<EngineConfigsSnapshot> {
+  const opts = probeOptsFromSettings(settings.get());
+  const configKey = engineConfigProbeKey('full', opts);
+  const now = Date.now();
+  if (!force) {
+    const before = inspectFullTierCells(configKey, engines);
+    if (before.missing.length === 0) {
+      if (now - before.oldestStoredAt >= ENGINES_SNAP_FRESH_MS) {
+        const stale = engines.filter((id) => now - before.present[id]!.storedAt >= ENGINES_SNAP_FRESH_MS && !hasActiveSingleLoad(id, configKey));
+        if (stale.length > 0) {
+          void runEngineConfigsProbe(opts, configKey, stale, { force: false, background: true, reason: 'subset-swr' }).catch(() => undefined);
+        }
+      }
+      const assembled = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
+      for (const id of engines) assembled[id] = before.present[id]!.value;
+      return assembled as unknown as EngineConfigsSnapshot;
+    }
+    const { fallback } = await probeMissingEngines(opts, configKey, before.missing, 'subset-miss');
+    const after = inspectFullTierCells(configKey, engines);
+    const assembled = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
+    for (const id of engines) {
+      const cell = after.present[id] ?? before.present[id];
+      assembled[id] = cell ? cell.value : fallback[id];
+    }
+    return assembled as unknown as EngineConfigsSnapshot;
+  }
+  const res = await runEngineConfigsProbe(opts, configKey, engines, {
+    force: true,
+    bypassInFlight: true,
+    reason: 'subset-force',
+  });
+  return res.snap;
+}
+
+function singleSnapViewFromStore(
+  engine: EngineId,
+  cell: EngineProbeCell,
+  configKey: string,
+): EngineConfigsSnapshot {
+  const inspection = inspectFullTierCells(configKey);
+  if (inspection.missing.length === 0) {
+    return assembleFullSnap(configKey, inspection, undefined, undefined, false);
+  }
+  const partial = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
+  for (const id of BUILT_IN_ENGINE_IDS) {
+    const c = inspection.present[id];
+    if (c) partial[id] = c.value;
+  }
+  partial[engine] = cell.value;
+  return partial as unknown as EngineConfigsSnapshot;
+}
+
+/**
+ * 单引擎配置快照读取（返回同源 `{ snap, generation, revision }`，满足契约 872 禁止落盘后补读全局 revision）。
+ * 优先复用 `engineProbeStore` 的 full 槽位；仅目标引擎本身 `unknown` 时跳过写缓存，不受其他引擎探针状态连坐。
+ */
+export async function loadSingleEngineConfigSnap(
+  engine: EngineId,
+  force: boolean,
+  settings: SettingsStore,
+  invalidateFull = true,
+): Promise<SingleEngineConfigSnapResult> {
+  const opts = probeOptsFromSettings(settings.get());
+  const configKey = engineConfigProbeKey('full', opts);
+  const now = Date.now();
+  if (!force) {
+    const cell = engineProbeStore.getCell('full', engine);
+    if (cell && cell.configKey === configKey) {
+      const snap = singleSnapViewFromStore(engine, cell, configKey);
+      const genNow = engineConfigGeneration(engine);
+      if (now - cell.storedAt < ENGINES_SNAP_FRESH_MS) {
+        return { snap, generation: genNow, revision: cell.revision };
+      }
+      // SWR：先返已有单引擎快照，后台静默刷新该引擎（不清空全量 fullSnapMemo，避免 listAvailable 退回同步阻塞探测）。
+      void loadSingleEngineConfigSnap(engine, true, settings, false).catch(() => undefined);
+      return { snap, generation: genNow, revision: cell.revision };
+    }
+    if (hasActiveSingleLoad(engine, configKey)) {
+      return singleEngineSnapLoading.get(engine)!.promise;
+    }
+  } else {
+    const inflight = hasActiveSingleLoad(engine, configKey) ? singleEngineSnapLoading.get(engine) : undefined;
+    if (inflight && inflight.force && (!invalidateFull || inflight.invalidateFull)) {
+      return inflight.promise;
+    }
+    if (invalidateFull) {
+      // 显式单引擎强刷只推进 fullSnapLoadGen、作废本引擎槽位与本引擎旧读取，
+      // 并同步作废聚合目录缓存与相关段，不再连坐无关引擎的在途单引擎读取（契约 872）。
+      fullSnapLoadGen += 1;
+      fullSnapMemo = null;
+      engineProbeStore.invalidateEngine(engine);
+      singleEngineSnapLoading.delete(engine);
+      engineCatalogCache = null;
+      clearSegmentCaches([engine]);
+      engineCatalogGeneration += 1;
+      engineCatalogLoading = null;
+      engineCatalogLoadingForce = false;
+      engineCatalogLoadingAgySettledVer = null;
+      engineCatalogLoadingKimiRevision = undefined;
+      engineCatalogLoadingKimiConfigGen = -1;
+    }
+  }
+
+  const gen = enginesLoadGeneration;
+  const engineGenAtStart = engineConfigGeneration(engine);
+  const engineSeq = (singleEngineLoadSeq.get(engine) ?? 0) + 1;
+  singleEngineLoadSeq.set(engine, engineSeq);
+  const isBackgroundSwr = force && !invalidateFull;
+  const probeForce = !isBackgroundSwr && force;
+  const load = runEngineConfigsProbe(opts, configKey, [engine], {
+    force: probeForce,
+    bypassInFlight: force,
+    background: isBackgroundSwr,
+    reason: isBackgroundSwr ? 'single-swr' : force ? 'single-force' : 'single-miss',
+  }).then((res): SingleEngineConfigSnapResult => {
+    const isCurrent =
+      gen === enginesLoadGeneration &&
+      singleEngineLoadSeq.get(engine) === engineSeq &&
+      res.currentEngines.includes(engine);
+    if (isCurrent) {
+      const committed = res.committedEngines.includes(engine);
+      if (committed) {
+        singleEngineCommitSeq.set(engine, (singleEngineCommitSeq.get(engine) ?? 0) + 1);
+      }
+      return { snap: res.snap, generation: engineGenAtStart, revision: committed ? res.revision : -1 };
+    }
+    return { snap: res.snap, generation: engineGenAtStart, revision: res.revision, invalidated: true };
+  });
+
+  let tracked!: Promise<SingleEngineConfigSnapResult>;
+  tracked = load.finally(() => {
+    if (singleEngineSnapLoading.get(engine)?.promise === tracked) {
+      singleEngineSnapLoading.delete(engine);
+    }
+  });
+  singleEngineSnapLoading.set(engine, {
+    promise: tracked,
+    gen,
+    engineGen: engineGenAtStart,
+    force,
+    invalidateFull,
+    configKey,
+  });
+  return tracked;
 }
 
 export function refreshOmpCatalog(): ReturnType<typeof fetchOmpCatalogCached> {
   return fetchOmpCatalogCached(true);
+}
+
+/** 单引擎可用性查询（只探目标引擎，避免 `session.create` / `forkToEngine` 触发全 8 引擎探测）。 */
+export async function isEngineAvailable(
+  engine: EngineId,
+  force: boolean,
+  settings: SettingsStore,
+): Promise<boolean> {
+  if (isCustomAcpEngine(engine)) return false;
+  let res = await loadSingleEngineConfigSnap(engine, force, settings);
+  if (res.invalidated) res = await loadSingleEngineConfigSnap(engine, false, settings);
+  return mergeEngineAvailabilityFromSnapshot(null, res.snap)[engine];
 }
 
 /** 引擎可用性列表（顺序跟随 settings.engineOrder；对 probeState==='unknown' 保守不折成不可用）。 */
@@ -445,7 +988,9 @@ export async function listAvailableEngines(
 ): Promise<EngineInfo[]> {
   const snap = await loadEngineConfigsSnap(force, settings);
   const avail = mergeEngineAvailabilityFromSnapshot(null, snap);
-  const order = settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const order = (settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[])).filter(
+    (id) => !isCustomAcpEngine(id),
+  );
   return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
 }
 
@@ -548,8 +1093,8 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
 ]);
 
 function normalizeRequestedEngines(raw?: readonly EngineId[]): { all: boolean; list: EngineId[]; key: string } {
-  if (raw === undefined) return { all: true, list: Object.keys(ENGINE_LABELS) as EngineId[], key: '*' };
-  const valid = new Set<string>(Object.keys(ENGINE_LABELS));
+  if (raw === undefined) return { all: true, list: [...BUILT_IN_ENGINE_IDS], key: '*' };
+  const valid = new Set<string>(BUILT_IN_ENGINE_IDS);
   const unique = [...new Set(raw.filter((id): id is EngineId => typeof id === 'string' && valid.has(id)))].sort();
   return { all: false, list: unique, key: unique.join('\0') };
 }
@@ -581,24 +1126,21 @@ async function buildCatalog(
   kimiRevision?: number;
 }> {
   const isSubset = requestedEngines !== undefined;
+  const targetEngines = requestedEngines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
   const wantedSet = isSubset ? new Set<EngineId>(requestedEngines) : undefined;
   const wants = (id: EngineId): boolean => !wantedSet || wantedSet.has(id);
   const settings = deps.settings.get();
   const kimiRevisionAtStart = deps.kimiCatalogRevision?.();
   // 契约 173：refresh 只绕过聚合缓存，严禁把 force 升级传播给底层探针（避免误杀进程/清冷却）。
   const snapLoading = isSubset
-    ? readEngineConfigs({
-        claudeCliPath: settings.claudeCliPath,
-        dshCliPath: settings.dshCliPath,
-        dshSourceDir: settings.dshSourceDir,
-        piCliPath: settings.piCliPath,
-        antigravityCliPath: settings.antigravityCliPath,
-        ...(force ? { force: true } : {}),
-        engines: requestedEngines,
-      })
+    ? loadEngineConfigsSubsetSnap(requestedEngines, force, deps.settings)
     : loadEngineConfigsSnap(force, deps.settings);
   const configGenerationAtStart = engineConfigsGeneration();
+  const configGenByEngineAtStart = new Map(targetEngines.map((e) => [e, engineConfigGeneration(e)]));
   const snapshotGenerationAtStart = enginesLoadGeneration;
+  const fullGenAtStart = fullSnapLoadGen;
+  const kimiConfigGenAtStart = kimiConfigInvalidateGen;
+  const singleCommitAtStart = new Map(singleEngineCommitSeq);
   const snap = await snapLoading;
   const ocRaw =
     wants('opencode') && deps.opencodeHost && snap.opencode?.installed !== false
@@ -608,13 +1150,21 @@ async function buildCatalog(
   const dshRaw =
     wants('dsh') && deps.dshCatalog && snap.dsh?.installed !== false ? deps.dshCatalog.get(force) : null;
   const kimiKapAvailable = kimiKapCatalogAvailable(snap.kimi?.kap);
+  let kimiConfigGenAfterFetch: number | undefined;
+  let kimiEngineGenAfterFetch: number | undefined;
   const kimiRaw: Promise<{ models: readonly KimiCatalogModel[]; error?: string; revision?: number }> | null =
     wants('kimi') && (deps.kimiCatalogSnapshot || deps.kimiCatalog) && kimiKapAvailable && !snap.kimi?.error && snap.kimi?.probeState !== 'unknown'
       ? (deps.kimiCatalogSnapshot
           ? deps.kimiCatalogSnapshot(force, false)
           : deps.kimiCatalog!(force, false).then((models): { models: readonly KimiCatalogModel[]; revision?: number } => ({ models })))
         .then((result) => {
-          if (result.revision !== undefined && result.revision === deps.kimiCatalogRevision?.()) {
+          if (
+            result.revision !== undefined &&
+            result.revision !== kimiRevisionAtStart &&
+            result.revision === deps.kimiCatalogRevision?.()
+          ) {
+            kimiConfigGenAfterFetch = kimiConfigInvalidateGen;
+            kimiEngineGenAfterFetch = engineConfigGeneration('kimi');
             onKimiRevision?.(result.revision);
           }
           return result;
@@ -632,7 +1182,7 @@ async function buildCatalog(
 
   const [ocCatalog, ompCatalog, dshCatalog, agySettledWithVersion, piCatalog, kimiCatalogResult] = await Promise.all([
     ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
-    ompRaw ? settleSegment(ompRaw, 0, 'omp') : Promise.resolve(null),
+    ompRaw ? settleSegment(ompRaw, OMP_CATALOG_BUDGET_MS, 'omp') : Promise.resolve(null),
     dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
     (agy.settled as Promise<AgyCatalogData | null>).then((val) => {
       const ver = coldAgyCatalogVersion;
@@ -647,9 +1197,9 @@ async function buildCatalog(
   const kimiCatalog = kimiCatalogResult?.models ?? [];
   const kimiCatalogError = kimiCatalogResult?.error ?? (kimiRaw && kimiCatalogResult === null ? 'kimi catalog unavailable' : undefined);
 
-  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, agy.raw, piRaw, kimiRaw];
+  const rawList: Array<Promise<SegmentCatalog> | null> = [ocRaw, ompRaw, dshRaw, agy.raw, piRaw, kimiRaw];
   const pending = rawList
-    .filter((_, idx) => [ocCatalog, dshCatalog, agyCatalog, piCatalog, kimiCatalogResult][idx] === null)
+    .filter((_, idx) => [ocCatalog, ompCatalog, dshCatalog, agyCatalog, piCatalog, kimiCatalogResult][idx] === null)
     .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
 
   const modelSource: EngineModelSource = {
@@ -666,7 +1216,7 @@ async function buildCatalog(
       ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
     })),
     kimiCatalog,
-    codexProviderCatalogs: codexProviderCatalogsWithActiveProfile(snap.codex),
+    codexProviderCatalogs: snap.codex ? codexProviderCatalogsWithActiveProfile(snap.codex) : [],
     settings,
     lang: settings.language,
   };
@@ -684,7 +1234,6 @@ async function buildCatalog(
   };
 
   const out: RemoteEngineSettingsCatalog = {};
-  const targetEngines = requestedEngines ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
   for (const engine of targetEngines) {
     const visibilityRows = enumerateEngineVisibilityRows(engine, modelSource);
     const entry = SEGMENT_BUILDERS.get(engine)?.({ ...buildCtx, visibilityRows });
@@ -734,10 +1283,21 @@ async function buildCatalog(
   const hasCurrentKimiSnapshot = Boolean(
     deps.kimiCatalogRevision && wants('kimi') &&
     kimiCatalogResult?.revision !== undefined &&
-    kimiCatalogResult.revision === currentKimiRevision,
+    kimiCatalogResult.revision === currentKimiRevision &&
+    kimiConfigGenAfterFetch === kimiConfigInvalidateGen &&
+    kimiEngineGenAfterFetch === engineConfigGeneration('kimi'),
+  );
+  const staleSingle = targetEngines.some(
+    (engine) =>
+      (singleEngineCommitSeq.get(engine) ?? 0) !== (singleCommitAtStart.get(engine) ?? 0) ||
+      singleEngineSnapLoading.has(engine) ||
+      (!(hasCurrentKimiSnapshot && engineManifest(engine)?.modelCatalogSource === 'kimi-catalog') &&
+        engineConfigGeneration(engine) !== configGenByEngineAtStart.get(engine)),
   );
   const staleConfig = engineConfigsGeneration() !== configGenerationAtStart
-    || (enginesLoadGeneration !== snapshotGenerationAtStart && !hasCurrentKimiSnapshot);
+    || fullSnapLoadGen !== fullGenAtStart
+    || staleSingle
+    || ((enginesLoadGeneration !== snapshotGenerationAtStart || (wants('kimi') && kimiConfigInvalidateGen !== kimiConfigGenAtStart)) && !hasCurrentKimiSnapshot);
   const degraded = staleKimi || staleConfig || [
     ocRaw && (!ocCatalog || ocCatalog.error),
     ompRaw && (!ompCatalog || ompCatalog.error),
@@ -764,6 +1324,7 @@ export async function getEngineSettingsCatalog(
   const norm = normalizeRequestedEngines(opts.engines);
   if (!norm.all && norm.list.length === 0) return {};
   const wantAgy = Boolean(deps.warmAntigravity) && (norm.all || norm.list.includes('antigravity'));
+  const wantKimi = norm.all || norm.list.includes('kimi');
 
   // 1) 新鲜全量缓存直接服务全量或纯投影子集
   if (
@@ -788,6 +1349,7 @@ export async function getEngineSettingsCatalog(
     (!force || engineCatalogLoadingForce) &&
     engineCatalogLoading &&
     engineCatalogLoadingKimiRevision === deps.kimiCatalogRevision?.() &&
+    (!wantKimi || engineCatalogLoadingKimiConfigGen === kimiConfigInvalidateGen) &&
     engineCatalogLoadingConfigGeneration === engineConfigsGeneration() &&
     engineCatalogLoadingGen === engineCatalogGeneration &&
     (!wantAgy || engineCatalogLoadingHasAgy) &&
@@ -820,6 +1382,7 @@ export async function getEngineSettingsCatalog(
       if (
         segInFlight &&
         segInFlight.kimiRevision === deps.kimiCatalogRevision?.() &&
+        (!wantKimi || segInFlight.kimiConfigGen === kimiConfigInvalidateGen) &&
         segInFlight.configGeneration === engineConfigsGeneration() &&
         segInFlight.gen === segmentCacheGeneration &&
         (!wantAgy || segInFlight.coldAgyVer === coldAgyCatalogVersion) &&
@@ -829,13 +1392,21 @@ export async function getEngineSettingsCatalog(
         return segInFlight.promise;
       }
     }
+    if (force) {
+      // 显式子集强刷必须作废全量聚合缓存、重叠子集段、在途全量与目标引擎槽位，避免后续读回旧 full 缓存或并发全量回灌旧值。
+      invalidateEngineSettingsCatalog({ engines: norm.list, invalidateConfigSnap: true });
+    }
     const segGen = segmentCacheGeneration;
     const segSeq = (segmentLoadSeqByKey.get(segKey) ?? 0) + 1;
     segmentLoadSeqByKey.set(segKey, segSeq);
     const segColdAgy = coldAgyCatalogVersion;
+    const segKimiConfigGen = kimiConfigInvalidateGen;
     const loadSeg = buildCatalog(deps, force, refresh, norm.list, undefined, (revision) => {
       const inflight = segmentLoadingMap.get(segKey);
-      if (inflight?.gen === segGen && inflight.seq === segSeq) inflight.kimiRevision = revision;
+      if (inflight?.gen === segGen && inflight.seq === segSeq) {
+        inflight.kimiRevision = revision;
+        inflight.kimiConfigGen = kimiConfigInvalidateGen;
+      }
     }).then(({ data, pending, agyColdVersionAfter, hasUnknown, degraded, kimiRevision }) => {
       if (kimiRevision !== deps.kimiCatalogRevision?.()) return data;
       if (
@@ -875,6 +1446,7 @@ export async function getEngineSettingsCatalog(
       hasAgy: wantAgy,
       force,
       kimiRevision: deps.kimiCatalogRevision?.(),
+      kimiConfigGen: segKimiConfigGen,
       configGeneration: configGen,
     });
     return trackedSeg;
@@ -883,12 +1455,16 @@ export async function getEngineSettingsCatalog(
   const t0 = Date.now();
   const gen = engineCatalogGeneration;
   const loadSeq = ++engineCatalogLoadSeq;
+  const kimiConfigGen = kimiConfigInvalidateGen;
   engineCatalogLoadingStartedColdAgyVer = coldAgyCatalogVersion;
   engineCatalogLoadingAgySettledVer = null;
   const load = buildCatalog(deps, force, refresh, undefined, (ver) => {
     if (loadSeq === engineCatalogLoadSeq) engineCatalogLoadingAgySettledVer = ver;
   }, (revision) => {
-    if (loadSeq === engineCatalogLoadSeq) engineCatalogLoadingKimiRevision = revision;
+    if (loadSeq === engineCatalogLoadSeq) {
+      engineCatalogLoadingKimiRevision = revision;
+      engineCatalogLoadingKimiConfigGen = kimiConfigInvalidateGen;
+    }
   }).then(({ data, pending, agyColdVersionAfter, hasUnknown, degraded, kimiRevision }) => {
     watchPendingSegments(pending, () => {
       if (gen === engineCatalogGeneration && loadSeq === engineCatalogLoadSeq) engineCatalogCache = null;
@@ -908,6 +1484,7 @@ export async function getEngineSettingsCatalog(
       engineCatalogLoading = null;
       engineCatalogLoadingForce = false;
       engineCatalogLoadingKimiRevision = undefined;
+      engineCatalogLoadingKimiConfigGen = -1;
       engineCatalogLoadingConfigGeneration = -1;
       engineCatalogLoadingGen = -1;
       engineCatalogLoadingHasAgy = false;
@@ -919,6 +1496,7 @@ export async function getEngineSettingsCatalog(
   engineCatalogLoading = tracked;
   engineCatalogLoadingForce = force;
   engineCatalogLoadingKimiRevision = deps.kimiCatalogRevision?.();
+  engineCatalogLoadingKimiConfigGen = kimiConfigGen;
   engineCatalogLoadingConfigGeneration = configGen;
   engineCatalogLoadingGen = gen;
   engineCatalogLoadingHasAgy = wantAgy;

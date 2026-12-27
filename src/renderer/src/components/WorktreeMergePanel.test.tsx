@@ -26,6 +26,12 @@ import type {
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useToastStore } from '../store/toastStore';
+import {
+  invalidateWorktreeMergePrecheck,
+  refreshWorktreeMergePrecheck,
+  resetWorktreeMergePrecheckCacheForTest,
+  worktreeMergePrecheckQuery,
+} from '../hooks/useWorktreeMergePrecheck';
 import WorktreeMergePanel from './WorktreeMergePanel';
 
 const roots: Root[] = [];
@@ -119,6 +125,7 @@ const mockSend = vi.fn(async (_sessionId: string, _text: string) => {});
 
 beforeEach(() => {
   mockPrecheck.mockReset();
+  resetWorktreeMergePrecheckCacheForTest();
   mockApply.mockReset();
   mockAbort.mockReset();
   mockFinalize.mockReset();
@@ -130,6 +137,7 @@ beforeEach(() => {
     activeSessionId: 's-wt',
     worktreeMergeSessionId: 's-wt',
     worktreeMergeActionError: {},
+    worktreeDirtyNonce: 0,
     sendPromptTo: mockSend,
   });
   window.cyberslots = {
@@ -287,66 +295,34 @@ describe('WorktreeMergePanel', () => {
     expect(mockFinalize).not.toHaveBeenCalled();
   });
 
-  it('dirty 态双路径：标题默认空（立即提交禁用）→ 带入对话标题 → 立即提交走程序化 IPC 并重拉', async () => {
-    const mockQuickCommit = vi.fn(async () => ({
-      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
-      ok: true,
-    }));
-    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
-    // 脏仓 precheck；提交后重拉返回干净态
-    mockPrecheck
-      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
-      .mockResolvedValue(precheckOf([entry({ commitsAhead: 1 })]));
-
+  it('dirty 态不再渲染内联提交框：点击「提交改动…」原子关闭合流面板并打开 GitCommitDialog（returnToMerge=true）', async () => {
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]));
     await mount();
-    const quickBtn = findButton(document.body as unknown as HTMLDivElement, '立即提交');
-    expect(quickBtn.disabled).toBe(true); // 空标题禁用
 
-    const input = document.body.querySelector('input')!;
-    expect(input.placeholder).toContain('提交标题');
-    // 带入对话标题
+    expect(document.body.querySelector('input')).toBeNull();
     await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+      findButton(document.body as unknown as HTMLDivElement, '提交改动…').click();
     });
-    expect((document.body.querySelector('input') as HTMLInputElement).value).toBe('隔离会话');
 
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
+    const state = useChatStore.getState();
+    expect(state.worktreeMergeSessionId).toBeNull();
+    expect(state.gitCommitDialog).toEqual({
+      sessionId: 's-wt',
+      mode: 'commit',
+      returnToMerge: true,
     });
-    expect(mockQuickCommit).toHaveBeenCalledWith({ sessionId: 's-wt', title: '隔离会话' });
-    // 成功后输入框清空 + 重拉 precheck（第二次返回干净态 → 转 merge 视图）
-    expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
-    expect(mockPrecheck).toHaveBeenCalledTimes(2);
-    // 完成反馈横幅（标题 + 短哈希）+ 视图流转后提交钮消失（不可重复提交）
-    expect(document.body.textContent).toContain('已提交「隔离会话」');
-    expect(document.body.textContent).toContain('abc1234');
-    expect(document.body.textContent).toContain('合并回');
-    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('立即提交'))).toBeUndefined();
-    expect(mockSend).not.toHaveBeenCalled(); // 程序化路径不经引擎
+    expect(mockSend).not.toHaveBeenCalled();
     expect(mockMergeDispatch).not.toHaveBeenCalled();
   });
 
-  it('dirty 立即提交零产出（noop）：显式中性提示，不再只有按钮置灰', async () => {
-    const mockQuickCommit = vi.fn(async () => ({
-      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'noop' as const }],
-      ok: true,
-    }));
-    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
-    // 重拉仍是脏态（打开面板时的脏是陈旧数据）→ 视图不流转，noop 横幅是唯一反馈
+  it('dirty 态「让 AI 提交」不带内联标题参数（由 AI 自拟）', async () => {
     mockPrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]));
-
     await mount();
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
-    });
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
-    });
 
-    expect(mockQuickCommit).toHaveBeenCalledWith({ sessionId: 's-wt', title: '隔离会话' });
-    expect(document.body.textContent).toContain('没有需要提交的改动');
-    expect(document.body.textContent).not.toContain('已提交「');
-    expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '让 AI 提交').click();
+    });
+    expect(mockMergeDispatch).toHaveBeenCalledWith({ sessionId: 's-wt', kind: 'commit' });
   });
 
   it('apply 行级冲突失败上常驻卡：precheck 成功不清卡（闪失根治），机器前缀剥成徽标，「知道了」可清', async () => {
@@ -399,28 +375,6 @@ describe('WorktreeMergePanel', () => {
     expect(mockPrecheck.mock.calls.length).toBeGreaterThan(before);
   });
 
-  it('提交成功但合流被源目录脏重叠阻断（blocked 视图）：成功横幅仍展示', async () => {
-    const mockQuickCommit = vi.fn(async () => ({
-      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
-      ok: true,
-    }));
-    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
-    mockPrecheck
-      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
-      .mockResolvedValue(precheckOf([entry({ commitsAhead: 1, baseDirtyFiles: ['a.ts'] })]));
-
-    await mount();
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
-    });
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
-    });
-
-    expect(document.body.textContent).toContain('已提交「隔离会话」');
-    expect(document.body.textContent).toContain('abc1234');
-  });
-
   it('纯修改型源目录脏重叠（baseAutoStashFiles）：如实披露且视图不阻断（merge 态可发起）', async () => {
     mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 2, baseAutoStashFiles: ['a.ts', 'b.ts'] })]));
     await mount();
@@ -431,52 +385,6 @@ describe('WorktreeMergePanel', () => {
     expect(document.body.textContent).toContain('b.ts');
     expect(document.body.textContent).not.toContain('请先在源目录提交或 stash');
     expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(false);
-  });
-
-  it('dirty 提交标题输入框一键清空：hover 或 focus 且有内容时浮现，点击清空并保留 focus', async () => {
-    mockPrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]));
-    await mount();
-
-    const input = document.body.querySelector('input')!;
-    const inputWrapper = input.parentElement!;
-    // 初始标题为空：无清空按钮
-    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
-
-    // 填入标题
-    await act(async () => {
-      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
-    });
-    expect(input.value).toBe('隔离会话');
-
-    // 初始状态下（无 hover 且无 focus）：清空按钮不展示
-    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
-
-    // 鼠标悬停进入输入框容器：清空按钮浮现
-    await act(async () => {
-      inputWrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
-      inputWrapper.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
-    });
-    expect(document.body.querySelector('button[aria-label="清空标题"]')).not.toBeNull();
-
-    // 鼠标移出：清空按钮隐退
-    await act(async () => {
-      inputWrapper.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
-    });
-    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
-    // 输入框获得 focus：清空按钮浮现
-    await act(async () => {
-      input.focus();
-    });
-    const clearBtn = document.body.querySelector('button[aria-label="清空标题"]') as HTMLButtonElement;
-    expect(clearBtn).not.toBeNull();
-
-    // 点击清空按钮：标题清空且按钮隐退
-    await act(async () => {
-      clearBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-      clearBtn.click();
-    });
-    expect(input.value).toBe('');
-    expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
   });
 
   it('returnTrimsContext：仅勾选回主目录且为真时显示静默副文案，取消勾选即隐藏', async () => {
@@ -500,5 +408,111 @@ describe('WorktreeMergePanel', () => {
     });
     await mount();
     expect(document.body.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
+
+  it('重开面板立即显示上次共享缓存快照，后台强制刷新完成后无缝更新', async () => {
+    worktreeMergePrecheckQuery.seed('s-wt', precheckOf([entry({ commitsAhead: 4 })]));
+    let resolveFresh!: (v: WorktreeMergePrecheck) => void;
+    mockPrecheck.mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((r) => { resolveFresh = r; }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<WorktreeMergePanel />);
+    });
+
+    expect(document.body.textContent).toContain('4 个提交 → main');
+    expect(findButton(container, '合并回 main').disabled).toBe(true);
+
+    await act(async () => {
+      resolveFresh(precheckOf([entry({ commitsAhead: 7 })]));
+    });
+    expect(document.body.textContent).toContain('7 个提交 → main');
+    expect(findButton(container, '合并回 main').disabled).toBe(false);
+  });
+
+  it('写操作后 invalidate 作废写前在途请求，迟到的脏快照不会覆盖提交后结果', async () => {
+    let resolvePreWrite!: (v: WorktreeMergePrecheck) => void;
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
+      .mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((r) => { resolvePreWrite = r; }))
+      .mockResolvedValueOnce(precheckOf([entry({ commitsAhead: 1 })]));
+
+    await mount();
+    const stalePromise = refreshWorktreeMergePrecheck('s-wt', { force: true });
+    invalidateWorktreeMergePrecheck('s-wt');
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '我已提交，刷新').click();
+    });
+    await act(async () => {
+      resolvePreWrite(precheckOf([entry({ dirtyFiles: ['stale.ts'], commitsAhead: 0 })]));
+      await stalePromise;
+    });
+    expect(document.body.textContent).not.toContain('stale.ts');
+
+    await act(async () => {
+      resolvePreWrite(precheckOf([entry({ dirtyFiles: ['stale-prewrite.ts'], commitsAhead: 0 })]));
+      await stalePromise;
+    });
+
+    expect(document.body.textContent).toContain('1 个提交 → main');
+    expect(document.body.textContent).not.toContain('stale-prewrite.ts');
+    expect(worktreeMergePrecheckQuery.peek('s-wt').data?.entries[0]?.commitsAhead).toBe(1);
+  });
+
+  it('重开时强制刷新失败：不再用陈旧缓存驱动 merge/dirty 可操作按钮或派发', async () => {
+    worktreeMergePrecheckQuery.seed('s-wt', precheckOf([entry({ dirtyFiles: ['stale.ts'], commitsAhead: 2 })]));
+    let rejectFresh!: (err: unknown) => void;
+    mockPrecheck.mockReturnValueOnce(new Promise<WorktreeMergePrecheck>((_res, rej) => { rejectFresh = rej; }));
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<WorktreeMergePanel />);
+    });
+
+    // 刷新在途中：缓存预览可见，但动作按钮保持禁用。
+    expect(findButton(container, '提交改动…').disabled).toBe(true);
+    expect(findButton(container, '让 AI 提交').disabled).toBe(true);
+
+    await act(async () => {
+      rejectFresh(new Error('precheck offline'));
+    });
+
+    // 刷新失败后：显示错误与可点重试钮，陈旧 dirty/merge 操作按钮被撤下且不派发。
+    expect(document.body.textContent).toContain('precheck offline');
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('提交改动…'))).toBeUndefined();
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('让 AI 提交'))).toBeUndefined();
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('合并回'))).toBeUndefined();
+    expect(findButton(container, '重试').disabled).toBe(false);
+    expect(mockApply).not.toHaveBeenCalled();
+    expect(mockMergeDispatch).not.toHaveBeenCalled();
+  });
+
+  it('已有 controllerData 后二次刷新失败：动作按钮保持禁用，错误条重试仍可点', async () => {
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ commitsAhead: 2 })]))
+      .mockRejectedValueOnce(new Error('refresh failed'));
+
+    await mount();
+    expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(false);
+
+    // 触发 busy → idle 二次刷新并失败
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
+    });
+    await act(async () => {
+      useChatStore.setState({ sessions: [wtSession({ status: 'idle' })] });
+    });
+
+    expect(document.body.textContent).toContain('refresh failed');
+    expect(findButton(document.body as unknown as HTMLDivElement, '合并回 main').disabled).toBe(true);
+    expect(findButton(document.body as unknown as HTMLDivElement, '重试').disabled).toBe(false);
   });
 });

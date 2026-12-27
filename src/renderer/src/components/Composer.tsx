@@ -8,14 +8,13 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import ColumnOverlay from './ColumnOverlay';
 import { LayerScopeProvider } from '../layers/LayerScope';
 import { useActivePopoverRegistration, useDialogFocusPortal, useWindowPortalLayer } from '../layers/portalLayer';
 import { Z_CLASS } from '../layers/zIndex';
 import PopoverSurface from './PopoverSurface';
+import { AutocompletePortal } from './composer/AutocompletePortal';
 import { ConversationSurfaceReset } from './stream/ConversationColumnShell';
 import {
-  CircleAlert,
   Paperclip,
   Plus,
   Target,
@@ -31,11 +30,14 @@ import {
   type SessionLinkDraftItem,
 } from '@shared/sessionLink';
 import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
+import { renderEngineSwitchDropdownList, resolveEngineBadgeCustomAcpView } from './composer/customAcpBadgeHelpers';
 import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } from '@shared/composerLayout';
 import { isDesktopVoiceEnabled } from '@shared/stt';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
 import { useSessionLinkStore } from '../store/sessionLinkStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_TOP_RAILS_MX, resolveChatColumnLayout } from './chatColumnLayout';
@@ -56,7 +58,7 @@ import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useCo
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
-import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
+import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { showToast } from '../store/toastStore';
 import TowerGlyph from './TowerGlyph';
@@ -87,6 +89,7 @@ import { PromptPickerPopover, PromptTriggerButton } from './composer/PromptPicke
 import { PromptEditorDialog } from './composer/PromptEditorDialog';
 import { SessionLinkLoopRail, useSessionLinkLoopRailVisible } from './sessionLink/SessionLinkLoopRail';
 import {
+  bindWindowDragEndOrDeferredDropCleanup,
   clearActiveSessionDrag,
   getActiveSessionDrag,
   isActiveSessionDragAllowed,
@@ -94,6 +97,7 @@ import {
   parseSessionDragPayload,
   resolveDroppedSessionLinkDraft,
   resolvePastedSessionLinkDraft,
+  type WindowDragCleanupGuard,
 } from '../utils/sessionDrag';
 import { activeFirstRoots } from '../workspaceContext';
 import PlanWidget from './PlanWidget';
@@ -133,6 +137,7 @@ import {
   AddMenuPermissionSubmenu,
   AnimatedBarItem,
   ComposerSendButton,
+  CtxFullDialog,
   DropdownItem,
   PlanToggle,
   SwarmToggle,
@@ -346,10 +351,12 @@ function Composer({
   const [dragZone, setDragZone] = useState<ComposerSessionDropZone | null>(null);
   const [dragArchivedSource, setDragArchivedSource] = useState(false);
   const dragDepthRef = useRef(0);
+  const dragCleanupRef = useRef<WindowDragCleanupGuard | null>(null);
   useEffect(() => {
     setActiveLinkId(null);
     setSessionLinkPickerOpen(false);
     setPromptPickerOpen(false);
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
   }, [sessionId]);
@@ -358,7 +365,8 @@ function Composer({
   const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
   const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
   const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
-  const sessionLinkCapable = !archived && !hostRaceLocked && sessionLinkSettings.enabled;
+  const isCustomAcp = Boolean(meta && isCustomAcpEngine(meta.engine));
+  const sessionLinkCapable = !archived && !hostRaceLocked && !isCustomAcp && sessionLinkSettings.enabled;
   useEffect(() => {
     if (!sessionLinkCapable) setSessionLinkPickerOpen(false);
   }, [sessionLinkCapable]);
@@ -381,15 +389,14 @@ function Composer({
     }
   }, [draftSessionLinks, sessionId, archived, hostRaceLocked]);
   useEffect(() => {
-    const clearDragOverlay = (): void => {
+    const guard = bindWindowDragEndOrDeferredDropCleanup(() => {
       dragDepthRef.current = 0;
       setDragZone(null);
-    };
-    window.addEventListener('dragend', clearDragOverlay);
-    window.addEventListener('drop', clearDragOverlay, true);
+    });
+    dragCleanupRef.current = guard;
     return () => {
-      window.removeEventListener('dragend', clearDragOverlay);
-      window.removeEventListener('drop', clearDragOverlay, true);
+      guard.dispose();
+      if (dragCleanupRef.current === guard) dragCleanupRef.current = null;
     };
   }, []);
   const cancelSession = useChatStore((s) => s.cancelSession);
@@ -602,7 +609,7 @@ function Composer({
     sessionLinkActive: draftSessionLinks.length > 0,
     showCornerToggle: effectiveShowCornerToggle,
     expanded,
-    allowRace: hostPolicy.allowRaceAction,
+    allowRace: hostPolicy.allowRaceAction && !isCustomAcp,
     allowExpand: hostPolicy.allowExpandAction,
   });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
@@ -758,6 +765,7 @@ function Composer({
   );
 
   const handleSessionLinkDrop = (zone: ComposerSessionDropZone, e: React.DragEvent<HTMLDivElement>): void => {
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
     clearActiveSessionDrag();
@@ -805,6 +813,7 @@ function Composer({
       return;
     }
     e.preventDefault();
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current += 1;
     setDragArchivedSource(Boolean(activeDrag?.archived));
     setDragZone(resolveComposerDropZone(e, expandSlotRef.current));
@@ -824,6 +833,7 @@ function Composer({
         if (dragZone !== null) setDragZone(null);
         return;
       }
+      dragCleanupRef.current?.cancelPendingDrop();
       const nextZone = resolveComposerDropZone(e, expandSlotRef.current);
       const blocked = Boolean(activeDrag?.archived) && nextZone === 'dispatch';
       e.dataTransfer.dropEffect = blocked ? 'none' : 'copy';
@@ -847,6 +857,7 @@ function Composer({
       handleSessionLinkDrop(zone, e);
       return;
     }
+    dragCleanupRef.current?.cancelPendingDrop();
     dragDepthRef.current = 0;
     setDragZone(null);
     media.onDrop(e);
@@ -862,49 +873,56 @@ function Composer({
             onZoneHover={setDragZone}
             onDropZone={handleSessionLinkDrop}
             onCancelDrop={() => {
+              dragCleanupRef.current?.cancelPendingDrop();
               dragDepthRef.current = 0;
               setDragZone(null);
             }}
           />
-          {menus.atSessionOpen && (
-            <AtSessionMenu
-              hostSessionId={sessionId}
-              query={menus.atSessionQuery ?? ''}
-              items={menus.atSessionItems}
-              tree={menus.atSessionTree}
-              active={menus.atSessionActiveClamped}
-              loading={menus.atSessionLoading}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setAtSessionActive}
-              onPick={menus.acceptAtSession}
-            />
-          )}
-          {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
-          {menus.atOpen && (
-            <AtFileMenu
-              query={menus.atQuery ?? ''}
-              items={menus.atItems}
-              active={menus.atActiveClamped}
-              loading={menus.atLoading}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setAtActive}
-              onPick={menus.acceptAt}
-            />
-          )}
-          {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
-          {menus.slashOpen && (
-            <SlashMenu
-              items={menus.slashMatches}
-              active={menus.slashActiveClamped}
-              starting={starting}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setSlashActive}
-              onPick={menus.acceptSlash}
-            />
-          )}
+          <AutocompletePortal
+            enabled={hostPolicy.portalMenus}
+            open={menus.atSessionOpen || menus.atOpen || menus.slashOpen}
+            anchorRef={cardRef}
+          >
+            {menus.atSessionOpen && (
+              <AtSessionMenu
+                hostSessionId={sessionId}
+                query={menus.atSessionQuery ?? ''}
+                items={menus.atSessionItems}
+                tree={menus.atSessionTree}
+                active={menus.atSessionActiveClamped}
+                loading={menus.atSessionLoading}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setAtSessionActive}
+                onPick={menus.acceptAtSession}
+              />
+            )}
+            {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
+            {menus.atOpen && (
+              <AtFileMenu
+                query={menus.atQuery ?? ''}
+                items={menus.atItems}
+                active={menus.atActiveClamped}
+                loading={menus.atLoading}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setAtActive}
+                onPick={menus.acceptAt}
+              />
+            )}
+            {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
+            {menus.slashOpen && (
+              <SlashMenu
+                items={menus.slashMatches}
+                active={menus.slashActiveClamped}
+                starting={starting}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setSlashActive}
+                onPick={menus.acceptSlash}
+              />
+            )}
+          </AutocompletePortal>
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除；右上角收放钮在位时预留 pr-11）*/}
           {images.length > 0 && (
             <div className={imagesRowClass}>
@@ -1339,24 +1357,23 @@ function Composer({
         onClose={() => setPromptEditorState({ open: false, editing: null })}
       />
 
-      {ctxFullOpen && (
-        <CtxFullDialog
-          onCompact={() => {
-            // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
-            // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
-            // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
-            // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
-            return useChatStore.getState().compactSession(sessionId);
-          }}
-          onSendAnyway={() => {
-            setCtxFullOpen(false);
-            send({ force: true });
-          }}
-          onClose={() => setCtxFullOpen(false)}
-          busy={busy}
-          compactCapable={compactCapable}
-        />
-      )}
+      <CtxFullDialog
+        open={ctxFullOpen}
+        onCompact={() => {
+          // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
+          // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
+          // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
+          // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
+          return useChatStore.getState().compactSession(sessionId);
+        }}
+        onSendAnyway={() => {
+          setCtxFullOpen(false);
+          send({ force: true });
+        }}
+        onClose={() => setCtxFullOpen(false)}
+        busy={busy}
+        compactCapable={compactCapable}
+      />
 
       <Lightbox
         srcs={draftLightboxSlots(images)}
@@ -1494,6 +1511,7 @@ export function EngineBadge({
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
   const engineOrder = useEngineOrder();
+  const customAcpSnapshot = useCustomAcpStore((s) => s.snapshot);
   const engineSwitch = useChatStore((s) => s.engineSwitch);
   const engineSwitchPlanning = useChatStore((s) => s.engineSwitchPlanning);
   const [open, setOpen] = useState(false);
@@ -1501,6 +1519,7 @@ export function EngineBadge({
   if (!meta) return null;
   // 按设置 engineOrder 列出除当前引擎外的全部选项。
   const others = engineOrder.filter((e) => e !== meta.engine);
+  const acpView = resolveEngineBadgeCustomAcpView(meta, others, customAcpSnapshot);
   // 多目录工作区会话切到无原生多根的引擎时挂「非原生工作区」徽标提醒。
   const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
   const multiRoot = activeFirstRoots(meta, ws).length > 1;
@@ -1512,83 +1531,56 @@ export function EngineBadge({
 
   return (
     <div className="relative">
-      <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${ENGINE_LABELS[meta.engine]}`}>
+      <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${acpView.label}`}>
         <button
           ref={btnRef}
           disabled={switching}
           onClick={() => setOpen(!open)}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover hover:text-ink'}`}
         >
-          {switching ? <BrandSpinner size={14} color="var(--accent)" /> : <EngineIcon engine={meta.engine} size={14} />}
+          {switching ? (
+            <BrandSpinner size={14} color="var(--accent)" />
+          ) : (
+            <EngineIcon engine={meta.engine} customIcon={acpView.customIcon} size={14} />
+          )}
         </button>
       </Tip>
       {open && !switching && (
         <Dropdown onClose={() => setOpen(false)} anchor={portal ? btnRef.current : undefined}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('continueWith')}</div>
-          {others.map((other) => {
-            // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
-            const unavailable = availability ? !availability[other] : false;
-            // dsh 是唯一有「模式」的引擎：切过去时必须一并定下 agent preset
-            //（引擎侧会话跑过首回合即锁死，事后改不了）。故它展开为模式子项，
-            // 每个子项 = 一次「切到 dsh + 该模式」的切换。
-            const dshPresets = other === 'dsh' ? (dshCatalog?.presets ?? []) : [];
-            if (other === 'dsh' && dshPresets.length) {
-              return (
-                <div key={other}>
-                  <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                    {ENGINE_LABELS.dsh}
-                  </div>
-                  {dshPresets.map((p) => (
-                    <DropdownItem
-                      key={`dsh:${p.id}`}
-                      active={false}
-                      onClick={() => {
-                        if (unavailable) return;
-                        setOpen(false);
-                        onSwitchEngine();
-                        void beginEngineSwitch(sessionId, 'dsh', { agentPreset: p.id });
-                      }}
-                    >
-                      <Tip content={unavailable ? t('engineNotDetectedTitle') : t('agentPresetLocked')} disabled={!unavailable}>
-                        <span
-                          className={`flex items-center gap-2 pl-4 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                        >
-                          <EngineIcon engine="dsh" size={13} />
-                          {dshPresetLabel(p, lang)}
-                        </span>
-                      </Tip>
-                    </DropdownItem>
-                  ))}
-                </div>
-              );
-            }
-            return (
-              <DropdownItem
-                key={other}
-                active={false}
-                onClick={() => {
-                  if (unavailable) return;
-                  setOpen(false);
-                  onSwitchEngine();
-                  // 走预检入口而非直接 fork：全量装不下时会先弹决策框，
-                  // 不再让主进程静默把历史压成有损种子。
-                  void beginEngineSwitch(sessionId, other);
-                }}
-              >
-                <Tip content={unavailable ? t('engineNotDetectedTitle') : undefined} disabled={!unavailable}>
-                  <span
-                    className={`flex items-center gap-2 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                  >
-                    <EngineIcon engine={other} size={13} />
-                    {ENGINE_LABELS[other]}
-                    {multiRoot && <PseudoWorkspaceBadge engine={other} />}
-                  </span>
-                </Tip>
+          {renderEngineSwitchDropdownList({
+            others,
+            acpView,
+            availability,
+            dshPresets: dshCatalog?.presets ?? [],
+            formatDshPreset: (p) => dshPresetLabel(p, lang),
+            multiRoot,
+            notDetectedTip: t('engineNotDetectedTitle'),
+            presetLockedTip: t('agentPresetLocked'),
+            onPickBuiltin: (eng, agentPreset) => {
+              setOpen(false);
+              onSwitchEngine();
+              if (agentPreset) void beginEngineSwitch(sessionId, eng, { agentPreset });
+              else void beginEngineSwitch(sessionId, eng);
+            },
+            onPickCustomAcp: (eng, profileId) => {
+              setOpen(false);
+              onSwitchEngine();
+              void beginEngineSwitch(sessionId, eng, { customAcpEngineId: profileId });
+            },
+            renderItem: (key, onClick, content) => (
+              <DropdownItem key={key} active={false} onClick={onClick}>
+                {content}
               </DropdownItem>
-            );
+            ),
+            renderTip: (content, disabled, child) => (
+              <Tip content={content} disabled={disabled}>
+                {child}
+              </Tip>
+            ),
           })}
         </Dropdown>
-        )}
+      )}
     </div>
   );
 }
@@ -2369,72 +2361,6 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
         )}
       </PopoverSurface>
     </div>
-  );
-}
-
-/** 上下文已满 — 发送前强制确认：先压缩 / 执意发送 / 取消。 */
-function CtxFullDialog({
-  onCompact,
-  onSendAnyway,
-  onClose,
-  busy,
-  compactCapable = true,
-}: {
-  /** 触发压缩；返回的 Promise 结算即复位在途闩（内部已吞错，不会 reject）。 */
-  onCompact: () => Promise<void>;
-  onSendAnyway: () => void;
-  onClose: () => void;
-  busy?: boolean;
-  /** 引擎是否支持压缩（能力快照）；false 时隐藏「压缩并继续」入口。 */
-  compactCapable?: boolean;
-}): JSX.Element {
-  const t = useT();
-  useEscClose(true, onClose);
-  // 压缩在途闩（与 `ContextRing` / `ContextOverflowRail` / 手机 `ContextOverflowPill`
-  // 同口径）：`busy` 只挡「回合在跑」，挡不住 dsh 这类**不起回合**的压缩
-  //（`commands/execute` 阻塞式 `/compact`）—— 无闩时用户以为没反应而连点，
-  // 第二次命中引擎 "this process has an active compaction" 拒绝。
-  // 主进程 `SessionManager.compact` 另有权威守卫（跨重挂载存活），此处是即时反馈。
-  const [compacting, setCompacting] = useState(false);
-  return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
-        <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
-          <CircleAlert size={16} className="text-err" />
-          {t('ctxFullTitle')}
-        </div>
-        <p className="mb-4 text-ui leading-6 text-ink-soft">{t('ctxFullBody')}</p>
-        {busy && (
-          <div className="mb-4 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
-            {t('compactBusy')}
-          </div>
-        )}
-        <div className="flex justify-end gap-2">
-          <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
-            {t('cancel')}
-          </button>
-          <button onClick={onSendAnyway} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:border-warn/60 hover:text-warn">
-            {t('ctxSendAnyway')}
-          </button>
-          {!busy && compactCapable && (
-            <button
-              onClick={() => {
-                if (compacting) return; // 在途闩双保险（disabled 已挡）
-                setCompacting(true);
-                // onCompact 返回压缩 Promise（内部已吞错，不会 reject）——
-                // 用 finally 复位闩，避免永久卡「压缩中…」。
-                void onCompact().finally(() => setCompacting(false));
-              }}
-              disabled={compacting}
-              className="flex items-center justify-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {compacting && <BrandSpinner size={12} color="#fff" />}
-              {compacting ? t('ctxOverflowCompacting') : t('ctxCompactNow')}
-            </button>
-          )}
-        </div>
-      </div>
-    </ColumnOverlay>
   );
 }
 

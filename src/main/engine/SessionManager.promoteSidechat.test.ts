@@ -10,8 +10,8 @@
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { EngineId, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import type { EngineId, PermissionMode, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { SessionSwitchCoordinator, type SwitchHost } from './session/sessionSwitchCoordinator';
 import type { SidechatPromoteCoordinatorState, SidechatPromoteDeps } from './session/sidechatPromote';
 import { MessageStore } from './messageStore';
@@ -21,8 +21,17 @@ import {
   makeFakeEngineAdapter,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
+// 真实 SessionManager 在构造期从 `app.getPath('userData')` 读 sessions.json 并恢复进 sessions。
+// 指到共享的 tmpdir() 时，上一轮遗留在 /tmp/sessions.json 的会话会被恢复进来（seam.sessions.size 假红），
+// 故本文件用独立目录并在 afterAll 清理。函数声明会被提升，mock 工厂里引用它不受 vi.mock 提升影响。
+let userDataDir: string | undefined;
+function resolveUserDataDir(): string {
+  userDataDir ??= mkdtempSync(`${tmpdir()}/cs-promote-userdata-`);
+  return userDataDir;
+}
+
 vi.mock('electron', () => ({
-  app: { getPath: () => tmpdir() },
+  app: { getPath: () => resolveUserDataDir() },
   safeStorage: { isEncryptionAvailable: () => false },
 }));
 
@@ -32,6 +41,9 @@ afterEach(() => {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
+});
+afterAll(() => {
+  if (userDataDir) rmSync(userDataDir, { recursive: true, force: true });
 });
 
 const ALL_ENGINES: readonly EngineId[] = ['claude', 'codex', 'kimi', 'opencode', 'omp', 'pi', 'dsh', 'antigravity'];
@@ -57,6 +69,7 @@ function makeMeta(id: string, engine: EngineId, patch: Partial<SessionMeta> = {}
 
 function makeHarness(opts: {
   engine?: EngineId;
+  defaultPermissionMode?: PermissionMode;
   hostPatch?: Partial<SessionMeta>;
   sidechatPatch?: Partial<SessionMeta>;
   messages?: UnifiedMessage[];
@@ -131,6 +144,9 @@ function makeHarness(opts: {
     messageMap.delete(id);
   });
   const settingsStore = new SettingsStore(tmpDir);
+  if (opts.defaultPermissionMode) {
+    settingsStore.set({ defaultPermissionMode: opts.defaultPermissionMode });
+  }
   const saveMessages = vi.fn(async (id: string, msgs: UnifiedMessage[]) => {
     if (opts.saveError) throw opts.saveError;
     messageMap.set(id, msgs);
@@ -265,6 +281,22 @@ describe('SessionSwitchCoordinator.promoteSidechat', () => {
     expect(created.branchSeedTokens).toBeGreaterThan(0);
     expect(h.persistMetasOrThrow).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['yolo', 'auto'] as const)(
+    '转正继承通用设置 defaultPermissionMode=%s 并按引擎能力归一化（Pi 回落 default，不跟父会话）',
+    async (defaultPermissionMode) => {
+      for (const engine of ALL_ENGINES) {
+        const h = makeHarness({
+          engine,
+          defaultPermissionMode,
+          hostPatch: { permissionMode: 'default' },
+          sidechatPatch: { permissionMode: 'default' },
+        });
+        const created = await h.coord.promoteSidechat('sc-1', `op-perm-${defaultPermissionMode}-${engine}`);
+        expect(created.permissionMode).toBe(engine === 'pi' ? 'default' : defaultPermissionMode);
+      }
+    },
+  );
 
   it('非 sidechat 与缺失/非法宿主前置拒绝；已归档宿主允许且目标不继承归档态', async () => {
     const nonSide = makeHarness({ sidechatPatch: { sidechat: undefined } });

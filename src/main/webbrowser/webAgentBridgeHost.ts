@@ -15,6 +15,7 @@ import { L } from '../i18n';
 import { captureAgentTabImpl, noteAgentScreencastCommand, type AgentCaptureOptions } from './webAgentCapture';
 export type { AgentCaptureOptions } from './webAgentCapture';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
+import { ByteWatermarkGate, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET } from './netBuffer';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
 import {
@@ -23,6 +24,11 @@ import {
   onNetWebSocketFrame, onNetWebSocketFrameError, onNetWebSocketHandshakeRequest,
   onNetWebSocketHandshakeResponse, purgeNetEntryMeta, trimGlobalGroupsNetBodies, type NetBodyOutcome, type NetEntryPush,
 } from './netCapture';
+import {
+  buildBuiltinEvidenceProjection,
+  recordPartialClearCutoff,
+  type WebEvidenceProjection,
+} from './webEvidenceProjection';
 import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import { isPopupReady } from './popupWindowSecurity';
@@ -93,6 +99,7 @@ export class WebAgentBridgeHost {
   private readonly captureDiag = new Map<string, BuiltinCaptureDiagnostics>();
   private readonly lastNewTabFailure = new Map<string, AgentNewTabFailure>();
   private readonly newTabSeqBySession = new Map<string, number>();
+  private readonly globalBodyGate = new ByteWatermarkGate(GLOBAL_NET_BODY_BUDGET);
   private newTabSeq = 0;
   private isoSeq = 0;
   private readonly pendingScreencastStarts = new WeakMap<WebTab, number>();
@@ -227,6 +234,7 @@ export class WebAgentBridgeHost {
     this.newTabSeqBySession.clear();
     for (const timer of this.reattachTimers.values()) clearTimeout(timer);
     this.reattachTimers.clear();
+    this.globalBodyGate.reset();
   }
 
   agentCaptureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {
@@ -1005,11 +1013,14 @@ export class WebAgentBridgeHost {
     if (!g || !tab) return false;
     const cutoff = typeof upToTs === 'number' && Number.isFinite(upToTs) ? upToTs : undefined;
     if (target === 'console' || target === 'all') {
+      tab.consoleClearVersion = (tab.consoleClearVersion ?? 0) + 1;
       if (cutoff !== undefined) {
+        tab.consoleLastPartialClearCutoff = recordPartialClearCutoff(tab.consoleLastPartialClearCutoff, cutoff);
         tab.consoleLog = tab.consoleLog.filter((e) => e.ts > cutoff);
         tab.consoleErrorEntries = (tab.consoleErrorEntries ?? []).filter((e) => e.ts > cutoff);
         tab.consoleErrors = tab.consoleErrorEntries.slice(-20).map((e) => e.text);
       } else {
+        tab.consoleLastPartialClearCutoff = undefined;
         tab.consoleErrors = [];
         tab.consoleErrorEntries = [];
         tab.consoleLog = [];
@@ -1019,6 +1030,8 @@ export class WebAgentBridgeHost {
     }
     if (target === 'network' || target === 'all') {
       if (cutoff !== undefined) {
+        tab.networkClearVersion = (tab.networkClearVersion ?? 0) + 1;
+        tab.networkLastPartialClearCutoff = recordPartialClearCutoff(tab.networkLastPartialClearCutoff, cutoff);
         tab.netErrorEntries = (tab.netErrorEntries ?? []).filter((e) => e.ts > cutoff);
         tab.netErrors = tab.netErrorEntries.slice(-20).map((e) => e.text);
         const kept = tab.netLog.filter((e) => e.ts > cutoff);
@@ -1037,6 +1050,7 @@ export class WebAgentBridgeHost {
         clearNetBuffers(tab);
       }
       tab.debugPending.network = [];
+      this.globalBodyGate.reset();
     }
     if (tab.debugWatch && tab.id === g.activeTabId) {
       this.env.send(IPC.webDebugEvent, {
@@ -1251,13 +1265,27 @@ export class WebAgentBridgeHost {
     });
   }
 
+  /** 同步构造指定 `(epoch, tabId)` 的归一化证据投影（epoch 失配或 tab 消失返回 undefined）。 */
+  agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined {
+    const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
+    const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
+    return tab ? buildBuiltinEvidenceProjection(tab) : undefined;
+  }
+
   debugClear(sessionId: string): WebWriteAck {
     const g = this.env.groups.get(sessionId);
     if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.env.activeTab(g);
+    tab.consoleClearVersion = (tab.consoleClearVersion ?? 0) + 1;
+    tab.consoleLastPartialClearCutoff = undefined;
     tab.consoleLog = [];
+    tab.consoleErrors = [];
+    tab.consoleErrorEntries = [];
+    tab.netErrors = [];
+    tab.netErrorEntries = [];
     tab.recentConsoleFingerprints?.clear();
     clearNetBuffers(tab);
+    this.globalBodyGate.reset();
     tab.debugPending = { console: [], network: [] };
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
     this.env.send(IPC.webDebugEvent, {
@@ -1272,7 +1300,13 @@ export class WebAgentBridgeHost {
   }
 
   private trimGlobalBodies(tab: WebTab): void {
-    trimGlobalGroupsNetBodies(this.env.groups.values(), tab);
+    trimGlobalGroupsNetBodies(
+      this.env.groups.values(),
+      tab,
+      GLOBAL_NET_BODY_BUDGET,
+      GLOBAL_NET_BODY_TARGET,
+      this.globalBodyGate,
+    );
   }
 
   debugDrawerToggle(sessionId: string): void {

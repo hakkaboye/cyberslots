@@ -56,7 +56,7 @@ describe('ClaudeAdapter — 跟随默认与清除显式思考档位', () => {
       expect(writes.filter((w) => w === '/effort max')).toHaveLength(1);
 
       // 6) 用户通过 setEffort(undefined) 显式清回「跟随默认」并触发换代 → 新进程不再带 --effort
-      session.adapter.setEffort(undefined);
+      await session.adapter.setEffort(undefined);
       session.adapter.setSubagentModels([
         { slug: 'explorer', description: 'd', prompt: 'p', model: 'haiku' },
       ]);
@@ -65,7 +65,7 @@ describe('ClaudeAdapter — 跟随默认与清除显式思考档位', () => {
       expect(session.spawnCalls[2]!.args).not.toContain('--effort');
 
       // 7) setEffort('high') 后触发换代 → 直接以 --effort high 启动且不额外发 /effort high
-      session.adapter.setEffort('high');
+      await session.adapter.setEffort('high');
       session.adapter.setSubagentModels([
         { slug: 'explorer', description: 'd', prompt: 'p', model: 'opus' },
       ]);
@@ -73,6 +73,80 @@ describe('ClaudeAdapter — 跟随默认与清除显式思考档位', () => {
       expect(session.spawnCalls.length).toBe(4);
       expect(session.spawnCalls[3]!.args.join(' ')).toContain('--effort high');
       expect(writes).not.toContain('/effort high');
+    } finally {
+      await session.adapter.dispose();
+    }
+  });
+
+  it('apply_flag_settings 回执决定 hot / next-turn；覆盖/切模型/进程退出均立即结清并防迟到回写 appliedEffort', async () => {
+    const ctrls: Array<{ id: string; subtype?: string; settings?: Record<string, unknown> }> = [];
+    const prompts: string[] = [];
+    const session = createFakeClaudeSession({
+      autoAckControl: false,
+      onStdinMessage: (msg, proc) => {
+        if (msg.type === 'user') {
+          const text = ((msg.message as { content?: Array<{ text?: string }> } | undefined)?.content?.[0]?.text) ?? '';
+          prompts.push(text);
+          if (text.startsWith('/effort ') || text.startsWith('after-')) {
+            proc.pushStdoutJson({ type: 'result', subtype: 'success', is_error: false, usage: {} });
+          }
+          return;
+        }
+        if (msg.type === 'control_request') {
+          const req = msg.request as { subtype?: string; settings?: Record<string, unknown> } | undefined;
+          const id = String(msg.request_id ?? '');
+          ctrls.push({ id, subtype: req?.subtype, settings: req?.settings });
+          if (req?.subtype === 'initialize' || req?.settings?.effortLevel === 'high') {
+            proc.pushStdoutJson({ type: 'control_response', response: { subtype: 'success', request_id: id, response: {} } });
+          } else if (req?.settings?.effortLevel === 'max') {
+            proc.pushStdoutJson({ type: 'control_response', response: { subtype: 'error', request_id: id, error: 'unsupported' } });
+          }
+          // 'medium' / 'low' 刻意不立即回执，验证覆盖/切模型/退出结算
+        }
+      },
+    });
+
+    try {
+      await session.start();
+      await expect(session.adapter.setEffort('high')).resolves.toBe('hot');
+      await expect(session.adapter.setEffort('max')).resolves.toBe('next-turn');
+      await expect(session.adapter.setEffort(undefined)).resolves.toBe('next-turn');
+
+      const pendingMedium = session.adapter.setEffort('medium');
+      const medCtrl = ctrls.find((c) => c.settings?.effortLevel === 'medium')!;
+      expect(medCtrl.subtype).toBe('apply_flag_settings');
+      await expect(session.adapter.setEffort(undefined)).resolves.toBe('next-turn');
+      session.process()!.pushStdoutJson({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: medCtrl.id, response: {} },
+      });
+      await expect(pendingMedium).resolves.toBe('next-turn');
+
+      // 迟到 ACK 未污染 appliedEffort：后续 prompt('after-clear', ..., 'medium') 仍会补发 /effort medium
+      await session.adapter.prompt('after-clear', undefined, 'medium');
+      expect(prompts).toContain('/effort medium');
+
+      // setModel 使在途 apply_flag_settings 失效
+      const pendingLow = session.adapter.setEffort('low');
+      const lowCtrl = ctrls.find((c) => c.settings?.effortLevel === 'low')!;
+      await session.adapter.setModel('opus');
+      session.process()!.pushStdoutJson({
+        type: 'control_response',
+        response: { subtype: 'success', request_id: lowCtrl.id, response: {} },
+      });
+      await expect(pendingLow).resolves.toBe('next-turn');
+
+      // 进程异常退出立刻结清挂起的 effort 推送（不等 8s 超时）
+      const pendingExit = session.adapter.setEffort('high');
+      const pendingExitPromise = Promise.race([
+        pendingExit,
+        new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 200)),
+      ]);
+      // 注意：此处用 'low' 避免 fake CLI 自动回执 'high'
+      const pendingExitLow = session.adapter.setEffort('low');
+      session.process()!.emitExit(1, null);
+      await expect(pendingExitLow).resolves.toBe('next-turn');
+      await expect(pendingExitPromise).resolves.toBe('hot');
     } finally {
       await session.adapter.dispose();
     }

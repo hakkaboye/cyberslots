@@ -3,6 +3,7 @@ import { basename } from 'node:path';
 
 import { log } from '../log/logger';
 import { retainCorruptCopy, reportPersistError, writeFileAtomicSync } from '../util/atomicFile';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { normalizeCreatedFileIdentity, normalizeTurnStats } from './changeTrackerSemantic';
 import {
@@ -11,6 +12,7 @@ import {
   type AuditTurnRecord,
   type CreatedFileIdentity,
   type EvidenceLevel,
+  type HistoricalRecoveryWatermark,
   type PromptMark,
   type SessionState,
   type SettledPathSummary,
@@ -110,6 +112,33 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
       ...(s.lastUndoSafety.deletedFiles ? { deletedFiles: s.lastUndoSafety.deletedFiles.map(migrate) } : {}),
     };
   }
+  if (s.baselineGitHeads && s.baselineGitHeads.size > 0) {
+    const next = new Map<string, string>();
+    const seen = new Set<string>();
+    const exactCanonical = new Set<string>();
+    for (const [r, sha] of s.baselineGitHeads) {
+      let canon = r;
+      try {
+        canon = canonicalWorkspaceRoot(r);
+      } catch {
+        canon = r;
+      }
+      if (canon !== r) dirty = true;
+      const key = workspacePathKey(canon);
+      if (seen.has(key)) {
+        dirty = true;
+        if (r === canon && !exactCanonical.has(key)) {
+          exactCanonical.add(key);
+          next.set(canon, sha);
+        }
+        continue;
+      }
+      seen.add(key);
+      if (r === canon) exactCanonical.add(key);
+      next.set(canon, sha);
+    }
+    s.baselineGitHeads = next;
+  }
   if (dirty) {
     host.markLedgerDirty();
     persistSessionLedger(host, sessionId);
@@ -126,6 +155,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
     const raw = JSON.parse(readFileSync(f, 'utf8')) as {
       baselineHash?: unknown;
       baselineGitHead?: unknown;
+      baselineGitHeads?: unknown;
       touched?: unknown;
       accepted?: unknown;
       marks?: unknown;
@@ -144,6 +174,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       priorRootChangeRecorded?: unknown;
       linked?: unknown;
       nextTurnSeq?: unknown;
+      historicalRecoveryWatermark?: unknown;
     };
     const touchedValid = Array.isArray(raw.touched) || (!!raw.touched && typeof raw.touched === 'object');
     const linkedValid = !!raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked);
@@ -322,9 +353,43 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         ...turns.map((t) => t.turnSeq ?? 0),
       );
       const nextTurnSeq = Math.max(positiveSeq(raw.nextTurnSeq) ?? 0, maxSeq + 1, 1);
+      const rawWm = raw.historicalRecoveryWatermark as Partial<HistoricalRecoveryWatermark> | null | undefined;
+      const historicalRecoveryWatermark: HistoricalRecoveryWatermark | undefined =
+        rawWm &&
+        typeof rawWm === 'object' &&
+        typeof rawWm.stamp === 'string' &&
+        rawWm.stamp.length > 0 &&
+        typeof rawWm.version === 'number' &&
+        Number.isInteger(rawWm.version) &&
+        typeof rawWm.rootKey === 'string' &&
+        (rawWm.rev === undefined || (typeof rawWm.rev === 'number' && Number.isFinite(rawWm.rev)))
+          ? {
+              stamp: rawWm.stamp,
+              version: rawWm.version,
+              rootKey: rawWm.rootKey,
+              ...(rawWm.rev !== undefined ? { rev: rawWm.rev } : {}),
+              ...(rawWm.baselineHash === null || typeof rawWm.baselineHash === 'string'
+                ? { baselineHash: rawWm.baselineHash }
+                : {}),
+              ...(typeof rawWm.nextTurnSeq === 'number' && Number.isInteger(rawWm.nextTurnSeq)
+                ? { nextTurnSeq: rawWm.nextTurnSeq }
+                : {}),
+              ...(typeof rawWm.msgCount === 'number' && Number.isInteger(rawWm.msgCount) && rawWm.msgCount >= 0
+                ? { msgCount: rawWm.msgCount }
+                : {}),
+              ...(typeof rawWm.lastMessageId === 'string' ? { lastMessageId: rawWm.lastMessageId } : {}),
+            }
+          : undefined;
+      const baselineGitHeads = new Map<string, string>();
+      if (raw.baselineGitHeads && typeof raw.baselineGitHeads === 'object' && !Array.isArray(raw.baselineGitHeads)) {
+        for (const [r, sha] of Object.entries(raw.baselineGitHeads as Record<string, unknown>)) {
+          if (r && typeof sha === 'string') baselineGitHeads.set(r, sha);
+        }
+      }
       host.sessions.set(sessionId, {
         baselineHash: typeof raw.baselineHash === 'string' ? raw.baselineHash : null,
         ...(typeof raw.baselineGitHead === 'string' ? { baselineGitHead: raw.baselineGitHead } : {}),
+        ...(baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         touched,
         accepted,
         marks,
@@ -343,6 +408,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         priorRootChangeRecorded: raw.priorRootChangeRecorded === true ? true : undefined,
         linked,
         nextTurnSeq,
+        ...(historicalRecoveryWatermark ? { historicalRecoveryWatermark } : {}),
       });
       host.markLedgerDirty();
     } else {
@@ -382,6 +448,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
     if (
       !s ||
       (!s.baselineHash &&
+        (!s.baselineGitHeads || s.baselineGitHeads.size === 0) &&
         s.nextTurnSeq <= 1 &&
         s.touched.size === 0 &&
         s.accepted.size === 0 &&
@@ -406,6 +473,9 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
       JSON.stringify({
         baselineHash: s.baselineHash,
         ...(s.baselineGitHead !== undefined ? { baselineGitHead: s.baselineGitHead } : {}),
+        ...(s.baselineGitHeads && s.baselineGitHeads.size > 0
+          ? { baselineGitHeads: Object.fromEntries(s.baselineGitHeads) }
+          : {}),
         touched: Object.fromEntries(s.touched),
         accepted: Object.fromEntries(s.accepted),
         marks: s.marks,
@@ -426,6 +496,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         ...(s.priorRootChangeRecorded ? { priorRootChangeRecorded: true } : {}),
         linked: Object.fromEntries(s.linked),
         nextTurnSeq: s.nextTurnSeq,
+        ...(s.historicalRecoveryWatermark ? { historicalRecoveryWatermark: s.historicalRecoveryWatermark } : {}),
       }),
     );
   } catch (err) {

@@ -6,6 +6,7 @@
 
 import { computeLineDiff, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
 import { analyzeHtmlStaticPreview, type HtmlStaticPreviewAnalysis } from '@shared/htmlPreview';
+import { rlog } from '../../log/logger';
 
 export type FilePreviewMode = 'preview' | 'source' | 'edit';
 
@@ -30,6 +31,19 @@ export function isImageDocExt(ext: string): boolean {
 /** 二进制探测：首 8KB 含 NUL 字节即判二进制（UTF-16 同样按 UTF-8 读出 NUL，宁可只读不可编辑）。 */
 export function isBinaryDiskText(text: string): boolean {
   return text.slice(0, 8192).includes('\0');
+}
+
+/**
+ * 预览侧 IPC 失败降级记录：Harness 隔离硬拒属预期噪声只记 debug，其余真实故障记 warn。
+ * 调用方保留 alive 守卫后调用，避免未捕获 Promise 拒绝又不吞掉真实错误。
+ */
+export function logFilePreviewIpcFailure(op: string, err: unknown, context: Record<string, unknown> = {}): void {
+  const message = err instanceof Error ? err.message : String(err);
+  if (message.includes('CS_HARNESS_DENIED')) {
+    rlog.debug('workspace', `${op} skipped under harness isolation`, context);
+  } else {
+    rlog.warn('workspace', `${op} failed`, { ...context, error: message });
+  }
 }
 
 /** 最终 fail-closed 写盘闸门：阻止只读、未加载、二进制（含磁盘暂变二进制）及任何截断正文写盘。 */

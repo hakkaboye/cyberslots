@@ -5,17 +5,22 @@ import {
   applyOlderSlice,
   canApplyOlderSlice,
   clampOlderPageToMinStart,
+  collectMutableWindowIds,
   emptyWindow,
   hasOlderMessages,
   raceSeedHistory,
   mergeGapWindow,
   mergeOlderWindow,
   mergeTailWindow,
+  mergeTailWithRefreshed,
   olderPageAnchorId,
+  patchWindowMessages,
   runJumpOlderPaging,
+  runSessionOlderPageLoad,
   runSessionOlderRangeLoad,
   sliceMessagesAfterSeed,
   windowFromTail,
+  type MessageWindow,
 } from './messageWindow';
 
 function msg(id: string, turnId = 1): RemoteMessage {
@@ -419,5 +424,490 @@ describe('messageWindow', () => {
     expect(win.total).toBe(22);
     expect(win.items.length).toBe(22);
     expect(win.items[0]!.id).toBe('1001');
+  });
+
+  it('runSessionOlderPageLoad 在已加载目标飞行中闸停在途 scroll 预取，不拦截 manual / 自救页 / 未加载补页', async () => {
+    const makeWin = () => windowFromTail('s-scroll-gate', 300, range(60, 300));
+    let win = makeWin();
+    let loading = false;
+    let scrollPrefetchLocked = false;
+    let scrollPendingCalls = 0;
+    let autoPendingCalls = 0;
+    let beforeApplyCalls = 0;
+    const failRefs = { failStreakRef: { current: 0 }, cooldownUntilRef: { current: 0 } };
+    let releaseFetch!: () => void;
+
+    // 1) 在途 trigger='scroll' 期间，用户点击已加载提问胶囊 → isJumpScrollPrefetchLocked 翻为 true，
+    //    回包后必须干净闸停（窗口不变、不记失败、记录 pending、不触发 beforeApply）
+    const inFlight = runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => scrollPrefetchLocked,
+      onJumpLockedPending: () => {
+        autoPendingCalls += 1;
+      },
+      isJumpScrollPrefetchLocked: () => scrollPrefetchLocked,
+      onJumpScrollPrefetchPending: () => {
+        scrollPendingCalls += 1;
+      },
+      getPageLimit: () => 20,
+      fetchPage: async (fetchStart, limit) => {
+        await new Promise<void>((resolve) => {
+          releaseFetch = resolve;
+        });
+        return { items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart };
+      },
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    await Promise.resolve();
+    scrollPrefetchLocked = true;
+    releaseFetch();
+    await inFlight;
+
+    expect(win.start).toBe(60);
+    expect(beforeApplyCalls).toBe(0);
+    expect(scrollPendingCalls).toBe(1);
+    expect(autoPendingCalls).toBe(0);
+    expect(failRefs.failStreakRef.current).toBe(0);
+
+    // 2) 同等锁态下：manual=true 与无 trigger 自救页必须照常落地
+    await runSessionOlderPageLoad({
+      opts: { manual: true },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => {
+        autoPendingCalls += 1;
+      },
+      isJumpScrollPrefetchLocked: () => true,
+      onJumpScrollPrefetchPending: () => {
+        scrollPendingCalls += 1;
+      },
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(50);
+
+    await runSessionOlderPageLoad({
+      opts: {},
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => true,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(40);
+
+    // 3) 未加载目标补页期间（请求已在途后 isJumpLocked 才翻 true，但 isJumpScrollPrefetchLocked=false）：
+    //    在途 trigger='scroll' 允许落地供跳转复用（对齐 Test M）；已在锁内则不新发起 scroll 预取
+    let pagingJumpLocked = false;
+    let releasePagingFetch!: () => void;
+    const inFlightForPaging = runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => pagingJumpLocked,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => false,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => {
+        await new Promise<void>((resolve) => {
+          releasePagingFetch = resolve;
+        });
+        return { items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart };
+      },
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    await Promise.resolve();
+    pagingJumpLocked = true;
+    releasePagingFetch();
+    await inFlightForPaging;
+    expect(win.start).toBe(30);
+
+    // 已处于定位锁内时，不新发起被动 scroll 预取
+    await runSessionOlderPageLoad({
+      opts: { trigger: 'scroll' },
+      sessionId: 's-scroll-gate',
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => undefined,
+      isJumpScrollPrefetchLocked: () => false,
+      onJumpScrollPrefetchPending: () => undefined,
+      getPageLimit: () => 10,
+      fetchPage: async (fetchStart, limit) => ({ items: range(fetchStart, fetchStart + limit), total: 300, start: fetchStart }),
+      onFetched: () => undefined,
+      waitForIdle: async () => true,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => {
+        beforeApplyCalls += 1;
+      },
+      onAppliedItems: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+      onSingleScrollRetry: () => undefined,
+    });
+    expect(win.start).toBe(30);
+  });
+
+  it('runSessionOlderRangeLoad 等待空闲因定位锁中止时记录 pending 且不计失败', async () => {
+    let win = windowFromTail('s-range-jump', 120, range(80, 120));
+    let loading = false;
+    let pendingCount = 0;
+    const failRefs = { failStreakRef: { current: 0 }, cooldownUntilRef: { current: 0 } };
+    await runSessionOlderRangeLoad({
+      auto: true,
+      sessionId: 's-range-jump',
+      fullLoadMaxTotal: 300,
+      fullLoadPage: 500,
+      isOpActive: () => true,
+      getWindow: () => win,
+      isLoading: () => loading,
+      startLoading: () => {
+        loading = true;
+      },
+      setLoading: (v) => {
+        loading = v;
+      },
+      clearAutoTimer: () => undefined,
+      failRefs,
+      isJumpLocked: () => true,
+      onJumpLockedPending: () => {
+        pendingCount += 1;
+      },
+      fetchRange: async () => ({ items: range(0, 80), total: 120, start: 0 }),
+      waitForIdle: async () => false,
+      enqueueWindowUpdate: async (updater) => {
+        const next = updater(win);
+        if (next) win = next;
+      },
+      beforeApply: () => undefined,
+      onAppliedRange: () => undefined,
+      isVisible: () => true,
+      autoNextDelayMs: 260,
+      autoErrorDelayMs: 900,
+      queueAutoLoad: () => undefined,
+    });
+    expect(win.start).toBe(80);
+    expect(pendingCount).toBe(1);
+    expect(failRefs.failStreakRef.current).toBe(0);
+  });
+
+  it('patchWindowMessages 在带 gap 的窗口中原地替换 prefix 内的卡且不扰动 start / total / gap / 锚点与未改项引用', () => {
+    const old1167: RemoteMessage = {
+      kind: 'tool_call',
+      id: '1167',
+      turnId: 5,
+      title: 'Subagent A',
+      toolKind: 'other',
+      status: 'in_progress',
+      createdAt: 1167,
+    };
+    const old1168: RemoteMessage = { ...old1167, id: '1168', title: 'Subagent B', createdAt: 1168 };
+    const old1169: RemoteMessage = { ...old1167, id: '1169', title: 'Subagent C', createdAt: 1169 };
+    const untouched = msg('1170');
+    const tailHead = msg('1176');
+    const win = {
+      sessionId: 's1',
+      total: 1179,
+      start: 1167,
+      items: [old1167, old1168, old1169, untouched, msg('1171'), tailHead, msg('1177'), msg('1178')],
+      gap: { start: 1172, end: 1176 },
+    };
+    const anchorBefore = olderPageAnchorId(win);
+
+    // 无命中时原引用返回
+    expect(patchWindowMessages(win, [msg('missing')])).toBe(win);
+
+    const settled1167: RemoteMessage = { ...old1167, status: 'completed' };
+    const settled1169: RemoteMessage = { ...old1169, status: 'completed' };
+    const patched = patchWindowMessages(win, [settled1167, settled1169]);
+    expect(patched.start).toBe(1167);
+    expect(patched.total).toBe(1179);
+    expect(patched.gap).toEqual({ start: 1172, end: 1176 });
+    expect(olderPageAnchorId(patched)).toBe(anchorBefore);
+    expect(patched.items.map((m) => m.id)).toEqual(win.items.map((m) => m.id));
+    expect(patched.items[0]).toBe(settled1167);
+    expect(patched.items[1]).toBe(old1168);
+    expect(patched.items[2]).toBe(settled1169);
+    expect(patched.items[3]).toBe(untouched);
+  });
+
+  it('collectMutableWindowIds 覆盖全类型可变消息与 overlayActiveIds，排除已定态消息且倒序截断上限', () => {
+    const items: RemoteMessage[] = [
+      { kind: 'tool_call', id: 'tc-done', turnId: 1, title: 'Read', toolKind: 'read', status: 'completed', createdAt: 1 },
+      { kind: 'tool_call', id: 'tc-wave2', turnId: 1, title: 'Wave2', toolKind: 'other', status: 'completed', createdAt: 2 },
+      { kind: 'tool_call', id: 'tc-live', turnId: 1, title: 'Sub', toolKind: 'other', status: 'in_progress', createdAt: 3 },
+      {
+        kind: 'tool_call',
+        id: 'tc-fb',
+        turnId: 1,
+        title: 'FB',
+        toolKind: 'other',
+        status: 'in_progress',
+        bgFallbackSettled: true,
+        createdAt: 4,
+      },
+      { kind: 'text', id: 't-stream', turnId: 1, text: '...', streaming: true, createdAt: 5 },
+      { kind: 'thinking', id: 'th-stream', turnId: 1, text: '...', streaming: true, createdAt: 6 },
+      { kind: 'text', id: 'plan-open', turnId: 1, text: 'Plan', streaming: false, planDoc: true, createdAt: 7 },
+      { kind: 'text', id: 'plan-done', turnId: 1, text: 'Plan', streaming: false, planDoc: true, planImplemented: true, createdAt: 8 },
+      { kind: 'permission', id: 'perm-open', turnId: 1, requestId: 'r1', title: 'Allow', options: [], createdAt: 9 },
+      { kind: 'permission', id: 'perm-done', turnId: 1, requestId: 'r2', title: 'Allow', options: [], answeredOptionId: 'ok', createdAt: 10 },
+      { kind: 'ask_user', id: 'ask-open', turnId: 1, requestId: 'r3', question: 'Q', options: [], createdAt: 11 },
+      { kind: 'ask_user', id: 'ask-done', turnId: 1, requestId: 'r4', question: 'Q', options: [], multiSelect: true, answeredOptionIds: ['a'], createdAt: 12 },
+      { kind: 'error', id: 'err-retry', turnId: 1, message: '429', retry: { attempt: 1 }, createdAt: 13 },
+      { kind: 'error', id: 'err-done', turnId: 1, message: '429', retry: { exhausted: true }, createdAt: 14 },
+      {
+        kind: 'user',
+        id: 'race-open',
+        turnId: 1,
+        text: 'race',
+        createdAt: 15,
+        raceResult: { raceId: 'r1', prompt: 'p', finalPlan: 'f', version: 1, delivered: false, auditPassed: false, repairRound: 1 },
+      },
+      {
+        kind: 'user',
+        id: 'race-done',
+        turnId: 1,
+        text: 'race',
+        createdAt: 16,
+        raceResult: { raceId: 'r2', prompt: 'p', finalPlan: 'f', version: 1, delivered: true, auditPassed: true, repairRound: 0 },
+      },
+    ];
+    const w = windowFromTail('s1', items.length, items);
+    const ids = collectMutableWindowIds(w, new Set(['tc-wave2']));
+    expect(ids).toEqual([
+      'race-open',
+      'err-retry',
+      'ask-open',
+      'perm-open',
+      'plan-open',
+      'th-stream',
+      't-stream',
+      'tc-fb',
+      'tc-live',
+      'tc-wave2',
+    ]);
+    // maxIds 倒序保留最新 N 条
+    expect(collectMutableWindowIds(w, new Set(['tc-wave2']), 3)).toEqual(['race-open', 'err-retry', 'ask-open']);
+
+    // mergeTailWithRefreshed 同时合并新尾与窗外刷新
+    const merged = mergeTailWithRefreshed(
+      w,
+      items.length + 2,
+      [msg('new-1'), msg('new-2')],
+      [{ kind: 'tool_call', id: 'tc-live', turnId: 1, title: 'Sub', toolKind: 'other', status: 'completed', createdAt: 3 }],
+    );
+    expect(merged.items.find((m) => m.id === 'tc-live')).toMatchObject({ status: 'completed' });
+    expect(merged.items.at(-1)?.id).toBe('new-2');
+  });
+
+  it('collectMutableWindowIds 支持 plan 卡、minStart 排除父种子，以及 tailHint / gap 前缀优先防饿死', () => {
+    const items: RemoteMessage[] = [
+      // 父种子（index 0..1）：不应被 Sidechat minStart=2 纳入
+      { kind: 'tool_call', id: 'seed-live', turnId: 0, title: 'Seed', toolKind: 'other', status: 'in_progress', createdAt: 0 },
+      { kind: 'text', id: 'seed-plan', turnId: 0, text: 'P', streaming: false, planDoc: true, createdAt: 1 },
+      // 分支/前缀活跃卡（index 2..3）
+      { kind: 'tool_call', id: 'prefix-sub', turnId: 1, title: 'Sub', toolKind: 'other', status: 'in_progress', createdAt: 2 },
+      { kind: 'plan', id: 'prefix-plan', turnId: 1, entries: [{ content: 'a', status: 'pending', priority: 'high' }], createdAt: 3 },
+      { kind: 'plan', id: 'session-plan', turnId: 0, sessionLevel: true, entries: [{ content: 'b', status: 'pending', priority: 'high' }], createdAt: 4 },
+      // 尾窗突发 35 条可变项（index 5..39）
+      ...Array.from({ length: 35 }, (_, i) => ({
+        kind: 'tool_call' as const,
+        id: `tail-live-${i}`,
+        turnId: 2,
+        title: `T${i}`,
+        toolKind: 'other',
+        status: 'in_progress' as const,
+        createdAt: 10 + i,
+      })),
+    ];
+    const w = windowFromTail('s1', items.length, items);
+
+    // minStart=2 跳过种子；tailHint=35 保证 prefix-plan & prefix-sub 排在最前不被 35 条尾窗项饿死
+    const ids = collectMutableWindowIds(w, undefined, 32, { minStart: 2, tailHint: 35 });
+    expect(ids).toHaveLength(32);
+    expect(ids.slice(0, 2)).toEqual(['prefix-plan', 'prefix-sub']);
+    expect(ids).not.toContain('seed-live');
+    expect(ids).not.toContain('seed-plan');
+    expect(ids).not.toContain('session-plan');
+
+    // 带 gap 窗口：落在 gap.start 之前的 prefix 可变项优先于尾窗，且覆盖 workflow / proposed / raceResult.reopened
+    const gapPrefix: RemoteMessage[] = [
+      { kind: 'tool_call', id: 'wf-active', turnId: 1, title: 'WF', toolKind: 'other', status: 'completed', workflow: { name: 'w', status: 'in_progress', phases: [], agentsTotal: 1, agentsDone: 0 }, createdAt: 1 },
+      { kind: 'tool_call', id: 'tc-proposed', turnId: 1, title: 'Prop', toolKind: 'other', status: 'proposed', createdAt: 2 },
+      {
+        kind: 'user',
+        id: 'race-reopened',
+        turnId: 1,
+        text: 'R',
+        raceResult: {
+          raceId: 'r1',
+          prompt: 'P',
+          finalPlan: 'Plan',
+          version: 1,
+          delivered: true,
+          reopened: true,
+          auditPassed: true,
+          repairRound: 0,
+        },
+        createdAt: 3,
+      },
+      {
+        kind: 'user',
+        id: 'race-overridden',
+        turnId: 1,
+        text: 'R2',
+        raceResult: {
+          raceId: 'r2',
+          prompt: 'P2',
+          finalPlan: 'Plan2',
+          version: 1,
+          delivered: false,
+          overridden: true,
+          auditPassed: true,
+          repairRound: 0,
+        },
+        createdAt: 4,
+      },
+    ];
+    const gapTail: RemoteMessage[] = Array.from({ length: 34 }, (_, i) => ({
+      kind: 'tool_call' as const,
+      id: `gt-${i}`,
+      turnId: 5,
+      title: `GT${i}`,
+      toolKind: 'other',
+      status: 'in_progress' as const,
+      createdAt: 100 + i,
+    }));
+    const gapWin: MessageWindow = {
+      sessionId: 's-gap',
+      start: 0,
+      total: 50,
+      items: [...gapPrefix, ...gapTail],
+      gap: { start: 4, end: 16 },
+    };
+    const gapIds = collectMutableWindowIds(gapWin, undefined, 32);
+    expect(gapIds).toHaveLength(32);
+    expect(gapIds.slice(0, 3)).toEqual(['race-reopened', 'tc-proposed', 'wf-active']);
+    expect(gapIds).not.toContain('race-overridden');
   });
 });

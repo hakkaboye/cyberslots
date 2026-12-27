@@ -32,12 +32,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=132>",
+      "text": "<text:length=751>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=696>",
+      "text": "<text:length=682>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -48,13 +48,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 1664,
+        "cachedInputTokens": 1536,
         "contextMax": 1048576,
-        "contextUsed": 23898,
-        "inputTokens": 23709,
-        "outputTokens": 189,
-        "totalTokens": 23898,
-        "untimedOutputTokens": 189
+        "contextUsed": 24852,
+        "inputTokens": 24536,
+        "outputTokens": 316,
+        "totalTokens": 24852,
+        "untimedOutputTokens": 316
       }
     },
     {
@@ -66,7 +66,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=696>",
+      "text": "<text:length=682>",
       "turnId": 1
     },
     {
@@ -80,13 +80,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=132>",
+      "text": "<text:length=751>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=696>",
+      "text": "<text:length=682>",
       "turnId": 1
     },
     {
@@ -111,14 +111,13 @@
       },
       "wsIn": {
         "agent": 4,
-        "config": 1,
         "context": 3,
         "goal": 1,
-        "item.delta": 186,
+        "item.delta": 313,
         "item.ended": 3,
         "item.started": 2,
         "item.updated": 1,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,
@@ -136,13 +135,12 @@
       },
       "wsIn": {
         "agent": 4,
-        "config": 1,
         "context": 3,
         "goal": 1,
         "item.ended": 3,
         "item.started": 2,
         "item.updated": 1,
-        "queue": 3,
+        "queue": 1,
         "session": 4,
         "task.list": 1,
         "todo": 1,

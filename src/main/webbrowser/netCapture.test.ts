@@ -7,12 +7,22 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const maskSpy = vi.hoisted(() => ({ fn: null as null | ReturnType<typeof vi.fn> }));
+vi.mock('@shared/sensitiveText', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@shared/sensitiveText')>();
+  const wrapped = vi.fn(actual.maskSensitiveInlineText);
+  maskSpy.fn = wrapped;
+  return { ...actual, maskSensitiveInlineText: wrapped };
+});
+
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { CDP_NET_ENABLE_PARAMS } from './captureDebugger';
 import {
   AGENT_NET_BODY_BUDGET,
+  ByteWatermarkGate,
   GLOBAL_NET_BODY_BUDGET,
   GLOBAL_NET_BODY_TARGET,
+  GLOBAL_TRIM_STEP_BYTES,
   NET_LOG_CAP,
   POST_DATA_MAX,
 } from './netBuffer';
@@ -23,6 +33,7 @@ import {
   dropPreviousDocumentNetBodies,
   finishedKey,
   onAttachedToTarget,
+  onNetEventSourceMessage,
   onNetExtraInfo,
   onNetFailed,
   onNetFinished,
@@ -1169,5 +1180,323 @@ describe('超大响应自动抓取闸门、agent 预算与内存回收', () => {
     expect(fullRec.netLog[0]?.body).toBeUndefined();
     expect(fullRec.netLog[1]?.body).toBe('new');
     expect(fullRec.consoleLog).toHaveLength(50);
+  });
+
+  it('BoundedStreamRing 惰性脱敏：高频 WS/SSE 淘汰的常规帧零正则开销，仅在读取时对存活帧脱敏', async () => {
+    const t = tab();
+    onNetRequest(t, { requestId: 'ws-flood', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/logs' } }, () => undefined);
+    onNetRequest(t, { requestId: 'sse-flood', type: 'EventSource', request: { method: 'GET', url: 'https://a.example/sse-logs' } }, () => undefined);
+
+    maskSpy.fn!.mockClear();
+    const pad = 'L'.repeat(8 * 1024);
+    for (let i = 0; i < 40; i++) {
+      onNetWebSocketFrame(
+        t,
+        {
+          requestId: 'ws-flood',
+          response: {
+            opcode: 1,
+            payloadData: `frame-${i} {"token":"WS_SECRET_TOKEN_${i}"} https://a.example/api?token=URL_WS_TOK_${i} ${pad}`,
+          },
+        },
+        'received',
+        () => undefined,
+      );
+      onNetEventSourceMessage(
+        t,
+        {
+          requestId: 'sse-flood',
+          eventName: 'log',
+          data: `event-${i} {"password":"SSE_SECRET_PWD_${i}"} https://a.example/s?api_key=URL_SSE_KEY_${i} ${pad}`,
+        },
+        () => undefined,
+      );
+    }
+
+    // 80 帧 × ~8KiB > 128KiB 环上限，约 50 帧已淘汰；写入路径对常规帧必须零脱敏调用
+    expect(maskSpy.fn).toHaveBeenCalledTimes(0);
+    const wsState = t.netAgentStreams?.get('ws-flood');
+    const sseState = t.netAgentStreams?.get('sse-flood');
+    expect(wsState).toBeDefined();
+    expect(sseState).toBeDefined();
+    expect(wsState!.ring.length).toBeGreaterThan(0);
+    expect(wsState!.ring.length).toBeLessThan(40);
+    expect(sseState!.ring.length).toBeGreaterThan(0);
+    expect(sseState!.ring.length).toBeLessThan(40);
+    expect(wsState!.ring.toArray().every((f) => !f.masked)).toBe(true);
+
+    // 显式读正文：仅对环内仍存活的帧执行一次脱敏
+    const outcomes = await collectNetworkBodies(t, ['ws-flood', 'sse-flood']);
+    expect(maskSpy.fn!.mock.calls.length).toBe(wsState!.ring.length + sseState!.ring.length);
+
+    const wsOut = outcomes.get('ws-flood');
+    const sseOut = outcomes.get('sse-flood');
+    const wsBody = wsOut && 'body' in wsOut ? wsOut.body : '';
+    const sseBody = sseOut && 'body' in sseOut ? sseOut.body : '';
+    expect(wsBody).toContain('frame-39');
+    expect(wsBody).not.toContain('WS_SECRET_TOKEN_39');
+    expect(wsBody).not.toContain('URL_WS_TOK_39');
+    expect(wsOut && 'wsCapturedFrameCount' in wsOut ? wsOut.wsCapturedFrameCount : 0).toBe(40);
+    expect(wsOut && 'wsFrameCount' in wsOut ? wsOut.wsFrameCount : 0).toBe(wsState!.ring.length);
+    expect(wsOut && 'wsTruncated' in wsOut ? wsOut.wsTruncated : false).toBe(true);
+
+    expect(sseBody).toContain('event-39');
+    expect(sseBody).not.toContain('SSE_SECRET_PWD_39');
+    expect(sseBody).not.toContain('URL_SSE_KEY_39');
+    expect(sseOut && 'wsCapturedFrameCount' in sseOut ? sseOut.wsCapturedFrameCount : 0).toBe(40);
+    expect(sseOut && 'wsFrameCount' in sseOut ? sseOut.wsFrameCount : 0).toBe(sseState!.ring.length);
+    // 变异点：把正则脱敏放回 appendStreamBody 热路径 → 写入后 toHaveBeenCalledTimes(0) 直接红。
+  });
+
+  it('契约 846：超 128KiB 单帧在裁尾边界附近含凭据时先有界预截断脱敏再裁尾，不切掉键名泄密且读时不重复脱敏', async () => {
+    const t = tab();
+    onNetRequest(t, { requestId: 'ws-edge', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/edge' } }, () => undefined);
+    onNetRequest(t, { requestId: 'ws-huge', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/huge' } }, () => undefined);
+
+    // 构造精确跨 128KiB 裁尾边界的帧："password":" 落在边界前被裁掉，仅值半段留在 128KiB 尾窗内；
+    // 同时包含 sk-secret 边界 token。若先裁尾后脱敏，无前缀的 BOUNDARY_RAW_PASSWORD 将明文泄漏。
+    const tailPad = 'B'.repeat(128 * 1024 - 24);
+    const edgePayload = `${'A'.repeat(16 * 1024)}{"token":"sk-secret-boundary-99999999","password":"BOUNDARY_RAW_PASSWORD_8888","p":"${tailPad}"}`;
+    // 构造 >256KiB（超过 2×maxBytes 预截断窗）的超大单帧，凭据同样位于距尾部 128KiB 边界处
+    const hugePayload = `${'H'.repeat(300 * 1024)}{"token":"HUGE_FRAME_BOUNDARY_SECRET_7777","p":"${tailPad}"}`;
+
+    maskSpy.fn!.mockClear();
+    onNetWebSocketFrame(t, { requestId: 'ws-edge', response: { opcode: 1, payloadData: edgePayload } }, 'received', () => undefined);
+    onNetWebSocketFrame(t, { requestId: 'ws-huge', response: { opcode: 1, payloadData: hugePayload } }, 'received', () => undefined);
+    expect(maskSpy.fn).toHaveBeenCalledTimes(2);
+
+    const edgeFrame = t.netAgentStreams?.get('ws-edge')?.ring.toArray()[0];
+    const hugeFrame = t.netAgentStreams?.get('ws-huge')?.ring.toArray()[0];
+    expect(edgeFrame?.masked).toBe(true);
+    expect(edgeFrame!.bytes).toBeLessThanOrEqual(128 * 1024);
+    expect(edgeFrame!.raw).not.toContain('BOUNDARY_RAW_PASSWORD_8888');
+    expect(edgeFrame!.raw).not.toContain('sk-secret-boundary-99999999');
+    expect(hugeFrame?.masked).toBe(true);
+    expect(hugeFrame!.bytes).toBeLessThanOrEqual(128 * 1024);
+    expect(hugeFrame!.raw).not.toContain('HUGE_FRAME_BOUNDARY_SECRET_7777');
+
+    // 已在入环裁尾阶段完成脱敏，读取时直接复用不再重复跑正则
+    maskSpy.fn!.mockClear();
+    const outcomes = await collectNetworkBodies(t, ['ws-edge', 'ws-huge']);
+    expect(maskSpy.fn).toHaveBeenCalledTimes(0);
+    const edgeOut = outcomes.get('ws-edge');
+    const hugeOut = outcomes.get('ws-huge');
+    expect(edgeOut && 'body' in edgeOut ? edgeOut.body : '').not.toContain('BOUNDARY_RAW_PASSWORD_8888');
+    expect(edgeOut && 'body' in edgeOut ? edgeOut.body : '').not.toContain('sk-secret-boundary-99999999');
+    expect(edgeOut && 'wsTruncated' in edgeOut ? edgeOut.wsTruncated : false).toBe(true);
+    expect(hugeOut && 'body' in hugeOut ? hugeOut.body : '').not.toContain('HUGE_FRAME_BOUNDARY_SECRET_7777');
+    expect(hugeOut && 'wsTruncated' in hugeOut ? hugeOut.wsTruncated : false).toBe(true);
+    // 变异点：truncate 钩子先 trimUtf8TailSafe 后脱敏 → BOUNDARY_RAW_PASSWORD_8888 明文泄漏直接红。
+  });
+
+  it('trimGlobalGroupsNetBodies 接入 ByteWatermarkGate：高水位上方净增长不足 64KiB 跳过全量扫描，跨步长放行', () => {
+    const gate = new ByteWatermarkGate(GLOBAL_NET_BODY_BUDGET, GLOBAL_TRIM_STEP_BYTES);
+    // 录制页常驻超 24MiB 高水位且受保护不可淘汰，用于模拟活跃高水位场景
+    const recTab = tab({ lastActiveAt: 10, recording: true });
+    const recChunk = 'r'.repeat(GLOBAL_NET_BODY_BUDGET + 100 * 1024);
+    recTab.netLog.push(entry({ id: 'rec-heavy', body: recChunk }));
+    recTab.netBodyBytes = recChunk.length;
+
+    const idleTab = tab({ lastActiveAt: 20, debugDocumentSeq: 1 });
+    const seed10k = 'a'.repeat(10 * 1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-0', body: seed10k }), { navigationId: 1 }));
+    idleTab.netBodyBytes = seed10k.length;
+
+    const groups = [{ tabs: [recTab, idleTab] }];
+
+    // 首次越过 24MiB 高水位：放行清理 idleTab 并记录 post-trim 水位（recChunk.length）
+    const first = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(first).toEqual({ tabsTouched: 1, reclaimedBytes: seed10k.length });
+    expect(idleTab.netBodyBytes).toBe(0);
+
+    // 净增长 32KiB (< 64KiB 步长) → 门控拦截，跳过全量扫描与淘汰
+    const chunk32k = 'b'.repeat(32 * 1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-1', body: chunk32k }), { navigationId: 1 }));
+    idleTab.netBodyBytes += chunk32k.length;
+    const skipped1 = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(skipped1).toEqual({ tabsTouched: 0, reclaimedBytes: 0 });
+    expect(idleTab.netBodyBytes).toBe(chunk32k.length);
+
+    // 再增 31KiB（累计净增长 63KiB < 64KiB）→ 仍跳过
+    const chunk31k = 'c'.repeat(31 * 1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-2', body: chunk31k }), { navigationId: 1 }));
+    idleTab.netBodyBytes += chunk31k.length;
+    const skipped2 = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(skipped2).toEqual({ tabsTouched: 0, reclaimedBytes: 0 });
+    expect(idleTab.netBodyBytes).toBe(63 * 1024);
+
+    // 再增 1KiB（累计净增长正好 64KiB === GLOBAL_TRIM_STEP_BYTES）→ 放行并清理 idleTab
+    const chunk1k = 'd'.repeat(1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-3', body: chunk1k }), { navigationId: 1 }));
+    idleTab.netBodyBytes += chunk1k.length;
+    const triggered = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(triggered).toEqual({ tabsTouched: 1, reclaimedBytes: 64 * 1024 });
+    expect(idleTab.netBodyBytes).toBe(0);
+
+    // 总字节回落至高水位以下后，门控自动下调基线；再次跃过高水位时立即放行
+    recTab.netLog = [];
+    recTab.netBodyBytes = 0;
+    const below = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(below).toEqual({ tabsTouched: 0, reclaimedBytes: 0 });
+
+    const big25m = 'e'.repeat(GLOBAL_NET_BODY_BUDGET + 1024 * 1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-4', body: big25m }), { navigationId: 1 }));
+    idleTab.netBodyBytes = big25m.length;
+    const reTriggered = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(reTriggered).toEqual({ tabsTouched: 1, reclaimedBytes: big25m.length });
+    expect(idleTab.netBodyBytes).toBe(0);
+    // 变异点：trimGlobalGroupsNetBodies 忽略 gate 参数 → skipped1/skipped2 误淘汰直接红。
+  });
+
+  it('ByteWatermarkGate 峰值回落无死区且 WebAgentBridgeHost.clearAll 重置全局门控', async () => {
+    const gate = new ByteWatermarkGate(GLOBAL_NET_BODY_BUDGET, GLOBAL_TRIM_STEP_BYTES);
+    const recTab = tab({ lastActiveAt: 10, recording: true });
+    const idleTab = tab({ lastActiveAt: 20, debugDocumentSeq: 1 });
+    const groups = [{ tabs: [recTab, idleTab] }];
+
+    // (a) 峰值 25MiB -> recTab 回落到仍高于 24MiB 高水位的 24MiB+100KiB -> 净增 64KiB 立即触发淘汰
+    const peak25m = 'r'.repeat(GLOBAL_NET_BODY_BUDGET + 1024 * 1024);
+    recTab.netLog.push(entry({ id: 'rec-peak', body: peak25m }));
+    recTab.netBodyBytes = peak25m.length;
+    const seed = 's'.repeat(16 * 1024);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-seed', body: seed }), { navigationId: 1 }));
+    idleTab.netBodyBytes = seed.length;
+    expect(trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate)).toEqual({
+      tabsTouched: 1,
+      reclaimedBytes: seed.length,
+    });
+
+    const lowerAboveHw = 'r'.repeat(GLOBAL_NET_BODY_BUDGET + 100 * 1024);
+    recTab.netLog = [entry({ id: 'rec-lower', body: lowerAboveHw })];
+    recTab.netBodyBytes = lowerAboveHw.length;
+    // 首次观察到回落：不淘汰，但将 lastCheckedBytes 下调到 24MiB+100KiB
+    expect(trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate)).toEqual({
+      tabsTouched: 0,
+      reclaimedBytes: 0,
+    });
+    const grow64k = 'g'.repeat(GLOBAL_TRIM_STEP_BYTES);
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-grow-a', body: grow64k }), { navigationId: 1 }));
+    idleTab.netBodyBytes = grow64k.length;
+    expect(trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate)).toEqual({
+      tabsTouched: 1,
+      reclaimedBytes: grow64k.length,
+    });
+    expect(idleTab.netBodyBytes).toBe(0);
+
+    // (b) 峰值 25MiB -> 未经中间检查跌破高水位（recTab 清空），随后直接回升至高水位上方 24MiB+100KiB -> 再增 64KiB 立即触发淘汰
+    recTab.netLog = [entry({ id: 'rec-peak-2', body: peak25m })];
+    recTab.netBodyBytes = peak25m.length;
+    idleTab.netLog = [Object.assign(entry({ id: 'idle-seed-2', body: seed }), { navigationId: 1 })];
+    idleTab.netBodyBytes = seed.length;
+    expect(trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate)).toEqual({
+      tabsTouched: 1,
+      reclaimedBytes: seed.length,
+    });
+
+    // 未调用 trim：recTab 跌到 0，idleTab 直接跃过 24MiB 到 24MiB+100KiB
+    recTab.netLog = [];
+    recTab.netBodyBytes = 0;
+    const jumpAboveHw = 'j'.repeat(GLOBAL_NET_BODY_BUDGET + 100 * 1024);
+    idleTab.netLog = [Object.assign(entry({ id: 'idle-jump', body: jumpAboveHw }), { navigationId: 1 })];
+    idleTab.netBodyBytes = jumpAboveHw.length;
+    expect(trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate)).toEqual({
+      tabsTouched: 0,
+      reclaimedBytes: 0,
+    });
+    idleTab.netLog.push(Object.assign(entry({ id: 'idle-grow-b', body: grow64k }), { navigationId: 1 }));
+    idleTab.netBodyBytes += grow64k.length;
+    const trimAfterJump = trimGlobalGroupsNetBodies(groups, undefined, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, gate);
+    expect(trimAfterJump.tabsTouched).toBe(1);
+    expect(trimAfterJump.reclaimedBytes).toBeGreaterThanOrEqual(jumpAboveHw.length);
+    expect(idleTab.netBodyBytes).toBeLessThanOrEqual(GLOBAL_NET_BODY_TARGET);
+
+    // WebAgentBridgeHost.clearAll() 必须重置 globalBodyGate，防止清理后沿用陈旧高水位
+    const { WebAgentBridgeHost } = await import('./webAgentBridgeHost');
+    const host = new WebAgentBridgeHost({
+      groups: new Map(),
+      send: () => undefined,
+      pushState: () => undefined,
+    } as never);
+    const hostGate = (host as unknown as { globalBodyGate: ByteWatermarkGate }).globalBodyGate;
+    hostGate.record(GLOBAL_NET_BODY_BUDGET + 2 * 1024 * 1024);
+    expect(hostGate.shouldRun(GLOBAL_NET_BODY_BUDGET + 1)).toBe(false);
+    host.clearAll();
+    expect(hostGate.shouldRun(GLOBAL_NET_BODY_BUDGET + 1)).toBe(true);
+  });
+
+  it('契约 846 边界防绕过：>256KiB 帧经 URL 剥离缩至 <128KiB 时不暴露 -preCap 断键凭据，普通大帧仍保留完整 128KiB 尾窗', async () => {
+    const t = tab();
+    onNetRequest(t, { requestId: 'ws-shrink-only', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/s1' } }, () => undefined);
+    onNetRequest(t, { requestId: 'ws-shrink-tail', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/s2' } }, () => undefined);
+    onNetRequest(t, { requestId: 'ws-normal-big', type: 'WebSocket', request: { method: 'GET', url: 'wss://a.example/s3' } }, () => undefined);
+
+    const preCap = 256 * 1024;
+    // (1) "password": 精确落在 -preCap 之前被劈断，紧随其后的超大 #fragment URL 被 redactTextUrls 剥掉后总长 <128KiB
+    const secretVal = '"LEAKED_SECRET_9999"';
+    const urlMid = ',"u":"https://a.example/x#';
+    const closeSuffix = '"}';
+    const fragOnlyLen = preCap - secretVal.length - urlMid.length - closeSuffix.length;
+    const shrinkOnlyPayload = `${'P'.repeat(40 * 1024)}{"password":${secretVal}${urlMid}${'f'.repeat(fragOnlyLen)}${closeSuffix}`;
+
+    // (2) 同上断键 + >128KiB #fragment URL，但尾部保留 6KiB 正常数据 -> 断键凭据被丢弃，尾部标记仍完整保留
+    const cleanTail = `","tail":"${'T'.repeat(6 * 1024)}END_MARKER_OK"}`;
+    const fragTailLen = preCap - secretVal.length - urlMid.length - cleanTail.length;
+    const shrinkWithTailPayload = `${'P'.repeat(40 * 1024)}{"password":${secretVal}${urlMid}${'f'.repeat(fragTailLen)}${cleanTail}`;
+
+    // (3) 普通 >256KiB 帧（无超大 URL）：丢弃 4KiB 前缘保护区后仍剩 ~252KiB > 128KiB，完整保留 128KiB 尾窗
+    const normalBigPayload = `${'N'.repeat(300 * 1024)}END_NORMAL_BIG`;
+
+    onNetWebSocketFrame(t, { requestId: 'ws-shrink-only', response: { opcode: 1, payloadData: shrinkOnlyPayload } }, 'received', () => undefined);
+    onNetWebSocketFrame(t, { requestId: 'ws-shrink-tail', response: { opcode: 1, payloadData: shrinkWithTailPayload } }, 'received', () => undefined);
+    onNetWebSocketFrame(t, { requestId: 'ws-normal-big', response: { opcode: 1, payloadData: normalBigPayload } }, 'received', () => undefined);
+
+    const shrinkOnlyFrame = t.netAgentStreams?.get('ws-shrink-only')?.ring.toArray()[0];
+    const shrinkTailFrame = t.netAgentStreams?.get('ws-shrink-tail')?.ring.toArray()[0];
+    const normalBigFrame = t.netAgentStreams?.get('ws-normal-big')?.ring.toArray()[0];
+
+    expect(shrinkOnlyFrame?.masked).toBe(true);
+    expect(shrinkOnlyFrame?.raw).not.toContain('LEAKED_SECRET_9999');
+    expect(shrinkTailFrame?.masked).toBe(true);
+    expect(shrinkTailFrame?.raw).not.toContain('LEAKED_SECRET_9999');
+    expect(shrinkTailFrame?.raw).toContain('END_MARKER_OK');
+    expect(normalBigFrame?.masked).toBe(true);
+    expect(normalBigFrame?.bytes).toBe(128 * 1024);
+    expect(normalBigFrame?.raw.endsWith('END_NORMAL_BIG')).toBe(true);
+
+    const outcomes = await collectNetworkBodies(t, ['ws-shrink-only', 'ws-shrink-tail', 'ws-normal-big']);
+    const o1 = outcomes.get('ws-shrink-only');
+    const o2 = outcomes.get('ws-shrink-tail');
+    const o3 = outcomes.get('ws-normal-big');
+    expect(o1 && 'body' in o1 ? o1.body : '').not.toContain('LEAKED_SECRET_9999');
+    expect(o2 && 'body' in o2 ? o2.body : '').not.toContain('LEAKED_SECRET_9999');
+    expect(o2 && 'body' in o2 ? o2.body : '').toContain('END_MARKER_OK');
+    expect(o3 && 'body' in o3 ? o3.body : '').toContain('END_NORMAL_BIG');
+  });
+
+  it('非标准/空 type 的流条目在被 2MiB 预算驱逐后仍走流分支返回 stream-dropped，绝不穿透暴露未脱敏 e.body', async () => {
+    const t = tab();
+    // 模拟 responseReceived 早于 requestWillBeSent 导致的空 type 存根，再经 SSE 帧写入未脱敏 e.body 与 netAgentStreams
+    const stub = entry({ id: 'sse-empty-type', type: '' });
+    t.netLog.push(stub);
+    onNetEventSourceMessage(
+      t,
+      { requestId: 'sse-empty-type', eventName: 'message', data: '{"token":"RAW_STREAM_SECRET_777"}' },
+      () => undefined,
+    );
+    expect(stub.body).toContain('RAW_STREAM_SECRET_777');
+
+    // 用其他流把该页签推过 2MiB 预算，驱逐 sse-empty-type 的 agent ring（e.body 仍留在调试抽屉对象上）
+    const fillPayload = 'Z'.repeat(120 * 1024);
+    for (let i = 0; i < 20; i += 1) {
+      const id = `ws-fill-${i}`;
+      onNetRequest(t, { requestId: id, type: 'WebSocket', request: { method: 'GET', url: `wss://a.example/${id}` } }, () => undefined);
+      onNetWebSocketFrame(t, { requestId: id, response: { opcode: 1, payloadData: fillPayload } }, 'received', () => undefined);
+    }
+    expect(t.netAgentStreams?.get('sse-empty-type')?.dropped).toBe(true);
+
+    const outcomes = await collectNetworkBodies(t, ['sse-empty-type']);
+    const out = outcomes.get('sse-empty-type');
+    expect(out && 'code' in out ? out.code : undefined).toBe('stream-dropped');
+    expect(out && 'body' in out ? out.body : '').not.toContain('RAW_STREAM_SECRET_777');
   });
 });

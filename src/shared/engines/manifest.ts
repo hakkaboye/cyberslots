@@ -9,12 +9,15 @@ import type { EngineCliPlanReading } from '../engineCliReadings';
 import type { EngineTier } from '../engineTiers';
 import type { ToolTerminalSemantics, SubagentTranscriptFileLayout } from '../engineCapabilities';
 import type { ModelVisibilitySpec } from '../modelVisibilityTypes';
+import type { EffortSwitchEffect } from '../effortSwitchEffect';
 import type { ModelSwitchEffect } from '../modelSwitchEffect';
 import type { PermissionSwitchEffect } from '../permissionSwitchEffect';
 import type { RaceRoleMode } from '../race';
 import type { SubagentCapability } from '../subagentCapabilities';
 import type { EngineBuiltinAgent } from '../subagentPresets';
 import type { EngineConfigsSnapshot, EngineId, McpToolSupport, PermissionMode, SubagentRole } from '../types';
+
+export type EngineKind = 'builtin' | 'custom-acp';
 
 export type PlanReviewNoteStrategy = 'none' | 'reject-with-note' | 'note-only';
 
@@ -28,7 +31,8 @@ export type EffortSelectionStrategy =
   | 'acp-runtime-or-catalog'
   | 'pi-runtime-or-catalog'
   | 'dsh-catalog'
-  | 'claude-static';
+  | 'claude-static'
+  | 'none';
 
 export type EffortControlVariant =
   | 'compact-refresh'
@@ -43,6 +47,7 @@ export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'de
 export type NativeSlashTrailingSeedMode = 'non-control' | 'skill-prefix';
 
 export type PermissionEffectI18nKey =
+  | 'settingEffectPermAcp'
   | 'settingEffectPermAntigravity'
   | 'settingEffectPermClaude'
   | 'settingEffectPermCodex'
@@ -80,7 +85,8 @@ export type EngineModelCatalogSource =
   | 'dsh-catalog'
   | 'pi-probe'
   | 'antigravity-probe'
-  | 'claude-aliases';
+  | 'claude-aliases'
+  | 'acp-custom';
 
 export type ReadOnlyEnforcement =
   | 'native-tool-fence'
@@ -128,6 +134,8 @@ export interface EngineOnboardingSpec {
 
 export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly id: Id;
+  /** 引擎分类：内置 8 家 vs 用户自定义 ACP 族（零字面量派生 BuiltInEngineId / 守卫真源）。 */
+  readonly kind: EngineKind;
   readonly label: string;
   readonly shortLabel: string;
   readonly tier: EngineTier;
@@ -151,6 +159,7 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly permissionModes: readonly PermissionMode[];
   readonly permissionSwitchEffect: PermissionSwitchEffect;
   readonly modelSwitchEffect: ModelSwitchEffect;
+  readonly effortSwitchEffect: EffortSwitchEffect;
 
   // 模型目录与思考深度策略
   readonly modelCatalogSource: EngineModelCatalogSource;
@@ -195,6 +204,8 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly cliPathSettingKey?: EngineCliPathSettingKey;
   readonly documentChannel?: 'kimiKap' | 'opencodePdf';
   readonly handoverSinglePromptLimit?: number;
+  /** 出站单帧序列化 UTF-8 字节硬上限（含 JSON 转义/信封/尾随换行）；仅按字节限帧且出站不分片的引擎声明（如 omp 1MiB）。 */
+  readonly handoverSinglePromptByteLimit?: number;
   /** 目标引擎的 `/compact` 是否支持在活跃上下文已超模型窗口时分片/降预算压缩（仅 `omp` 为 true）。 */
   readonly overflowCompactSupported: boolean;
   readonly cwdBoundResume: boolean;

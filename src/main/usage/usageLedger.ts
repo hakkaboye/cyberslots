@@ -19,6 +19,7 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 
 import type { EngineId, UsageModelSegment } from '@shared/types';
 import { LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
@@ -101,6 +102,34 @@ export interface UsageLedgerEntry {
   rows: UsageRow[];
 }
 
+/** 批量写入项（appendBatch 单次读-改-写落盘）。 */
+export interface UsageLedgerBatchItem {
+  readonly sessionId: string;
+  readonly engine: LedgerEngineId;
+  readonly rows: readonly UsageRow[];
+}
+
+/** 只读台账最小鸭子类型：兼容完整 UsageLedger 与仅实现 entries() 的单测桩。 */
+export type UsageLedgerReadable = Pick<UsageLedger, 'entries'> &
+  Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
+
+const EMPTY_LEDGER_ENTRIES: readonly Readonly<UsageLedgerEntry>[] = Object.freeze([]);
+
+/** 按 sessionId 优先走 O(1) 索引查询全部匹配条目；测试桩未实现索引方法时退回全表过滤。 */
+export function getLedgerEntriesForSession(
+  ledger: UsageLedgerReadable,
+  sessionId: string,
+): readonly Readonly<UsageLedgerEntry>[] {
+  if (typeof ledger.getAllBySessionId === 'function') {
+    return ledger.getAllBySessionId(sessionId);
+  }
+  if (typeof ledger.getBySessionId === 'function') {
+    const hit = ledger.getBySessionId(sessionId);
+    return hit ? [hit] : EMPTY_LEDGER_ENTRIES;
+  }
+  return ledger.entries().filter((e) => e.sessionId === sessionId);
+}
+
 /** 单行标识：新行优先用 turnId；无 turnId 时退 questionId / 内容指纹。 */
 function usageRowKey(r: UsageRow): string {
   if (r.turnId !== undefined) return `turn:${r.turnId}`;
@@ -176,9 +205,12 @@ function pickMergedRow(prev: UsageRow | undefined, next: UsageRow): UsageRow {
 }
 
 /** merge 模式合并：同标识行按来源权威度与 token 单调性择优，按时间排序。 */
-function mergeUsageRows(existing: UsageRow[], incoming: UsageRow[]): UsageRow[] {
+function mergeUsageRows(existing: readonly UsageRow[], incoming: readonly UsageRow[]): UsageRow[] {
   const byKey = new Map<string, UsageRow>();
-  for (const r of existing) byKey.set(usageRowKey(r), r);
+  for (const r of existing) {
+    const k = usageRowKey(r);
+    byKey.set(k, pickMergedRow(byKey.get(k), r));
+  }
   for (const r of incoming) {
     const k = usageRowKey(r);
     byKey.set(k, pickMergedRow(byKey.get(k), r));
@@ -186,10 +218,98 @@ function mergeUsageRows(existing: UsageRow[], incoming: UsageRow[]): UsageRow[] 
   return [...byKey.values()].sort((a, b) => a.ts - b.ts);
 }
 
+/** 从历史全部匹配条目收集已有行（兼容重复 sessionId 磁盘文件并保留缺省行级 engine 归属）。 */
+function collectExistingRowsForMerge(
+  entries: readonly UsageLedgerEntry[],
+  index: ReadonlyMap<string, UsageLedgerEntry>,
+  sessionId: string,
+  targetEngine: LedgerEngineId,
+  alreadyTouched: boolean,
+  hasDuplicateIds: boolean,
+): readonly UsageRow[] {
+  if (!alreadyTouched && hasDuplicateIds) {
+    const matching = entries.filter((e) => e.sessionId === sessionId);
+    if (matching.length > 1) {
+      const combined: UsageRow[] = [];
+      for (const e of matching) {
+        if (!Array.isArray(e.rows)) continue;
+        for (const r of e.rows) {
+          combined.push(r.engine !== undefined ? r : { ...r, engine: e.engine });
+        }
+      }
+      return combined;
+    }
+    const single = matching[0];
+    if (!single || !Array.isArray(single.rows)) return [];
+    if (single.engine !== targetEngine) {
+      return single.rows.map((r) => (r.engine !== undefined ? r : { ...r, engine: single.engine }));
+    }
+    return single.rows;
+  }
+  const existing = index.get(sessionId);
+  if (!existing || !Array.isArray(existing.rows)) return [];
+  if (existing.engine !== targetEngine) {
+    return existing.rows.map((r) => (r.engine !== undefined ? r : { ...r, engine: existing.engine }));
+  }
+  return existing.rows;
+}
+
+/** append 与 appendBatch 共用的单步/多步合并逻辑：顺序应用每一项（同批重复 sessionId
+ *  与顺序调用多次 append 语义全等），原地更新 index 并返回落盘新数组。 */
+function applyLedgerItems(
+  entries: UsageLedgerEntry[],
+  index: Map<string, UsageLedgerEntry>,
+  items: readonly UsageLedgerBatchItem[],
+  merge: boolean,
+  hasDuplicateIds = false,
+): UsageLedgerEntry[] {
+  const touchedIds = new Set<string>();
+  const orderedTouched: string[] = [];
+  let hadExisting = false;
+  for (const item of items) {
+    const existed = index.has(item.sessionId);
+    if (existed) hadExisting = true;
+    const existingRows = merge
+      ? collectExistingRowsForMerge(
+          entries,
+          index,
+          item.sessionId,
+          item.engine,
+          touchedIds.has(item.sessionId),
+          hasDuplicateIds,
+        )
+      : [];
+    const mergedRows = merge ? mergeUsageRows(existingRows, item.rows) : [...item.rows];
+    const nextEntry: UsageLedgerEntry = {
+      sessionId: item.sessionId,
+      engine: item.engine,
+      rows: mergedRows,
+    };
+    index.set(item.sessionId, nextEntry);
+    if (touchedIds.has(item.sessionId)) {
+      const prevPos = orderedTouched.indexOf(item.sessionId);
+      if (prevPos >= 0) orderedTouched.splice(prevPos, 1);
+    } else {
+      touchedIds.add(item.sessionId);
+    }
+    orderedTouched.push(item.sessionId);
+  }
+  const nextEntries = hadExisting ? entries.filter((e) => !touchedIds.has(e.sessionId)) : [...entries];
+  for (const sid of orderedTouched) {
+    const entry = index.get(sid);
+    if (entry) nextEntries.push(entry);
+  }
+  return nextEntries;
+}
+
 export class UsageLedger {
   /** 台账异步写串行链：读-改-写整文件，防并发删除/回退丢失更新。 */
   private writeChain: Promise<void> = Promise.resolve();
   private cache: { mtimeMs: number; entries: UsageLedgerEntry[] } | null = null;
+  /** 会话 ID 增量索引（实例内维护，严禁提升为模块顶层缓存）：恒与 cache.entries 同步。 */
+  private readonly bySessionId = new Map<string, UsageLedgerEntry>();
+  /** 磁盘文件存在重复 sessionId 时置 true，getAllBySessionId 退回过滤以保持全等语义。 */
+  private hasDuplicateIds = false;
 
   constructor(private readonly file: string) {}
 
@@ -199,30 +319,91 @@ export class UsageLedger {
     sessionId: string,
     engine: LedgerEngineId,
     rows: UsageRow[],
-    opts: { merge?: boolean } = {},
+    opts: { merge?: boolean; onError?: (err: unknown) => void } = {},
   ): Promise<void> {
     if (rows.length === 0) return Promise.resolve();
     const file = this.file;
+    const snapshotRows = [...rows];
+    const merge = opts.merge === true;
+    const onError = opts.onError;
     const run = async (): Promise<void> => {
       try {
-        let entries = this.readEntries(file);
-        // 幂等：同名会话去重（异常重试/重复删除不双计）；merge 模式先取下旧行合并。
-        const existing = opts.merge ? entries.find((e) => e.sessionId === sessionId) : undefined;
-        entries = entries.filter((e) => e.sessionId !== sessionId);
-        const existingRows = existing && Array.isArray(existing.rows) ? existing.rows : [];
-        const mergedRows = opts.merge ? mergeUsageRows(existingRows, rows) : rows;
-        entries.push({ sessionId, engine, rows: mergedRows });
-        await writeFileAtomic(file, JSON.stringify(entries));
-        this.cache = null;
+        const entries = this.readEntries(file);
+        const { index, hasDuplicateIds } = this.buildSessionIndex(entries);
+        const nextEntries = applyLedgerItems(
+          entries,
+          index,
+          [{ sessionId, engine, rows: snapshotRows }],
+          merge,
+          hasDuplicateIds,
+        );
+        const mergedRowsCount = index.get(sessionId)?.rows.length ?? snapshotRows.length;
+        await writeFileAtomic(file, JSON.stringify(nextEntries));
+        await this.syncCacheAfterWrite(file, nextEntries, index);
         log.info('session', 'usage ledger appended', {
           file,
           sessionId,
-          rows: mergedRows.length,
-          entries: entries.length,
-          merge: opts.merge === true,
+          rows: mergedRowsCount,
+          entries: nextEntries.length,
+          merge,
         });
       } catch (err) {
-        log.error('session', 'usage ledger append failed', { file, sessionId, rows: rows.length }, err);
+        log.error('session', 'usage ledger append failed', { file, sessionId, rows: snapshotRows.length }, err);
+        try {
+          onError?.(err);
+        } catch (cbErr) {
+          log.warn('session', 'usage ledger append onError callback failed', { file, sessionId }, cbErr);
+        }
+      }
+    };
+    this.writeChain = this.writeChain.then(run, run);
+    return this.writeChain;
+  }
+
+  /** 批量追加（一次读-改-写 + 单次原子落盘）：空项自动过滤，全空时 no-op 不入 writeChain。 */
+  appendBatch(
+    items: readonly UsageLedgerBatchItem[],
+    opts?: { merge?: boolean; onError?: (err: unknown) => void },
+  ): Promise<void> {
+    const active: UsageLedgerBatchItem[] = [];
+    let totalRows = 0;
+    for (const item of items) {
+      if (item.rows.length === 0) continue;
+      active.push({ sessionId: item.sessionId, engine: item.engine, rows: [...item.rows] });
+      totalRows += item.rows.length;
+    }
+    if (active.length === 0) return Promise.resolve();
+    const file = this.file;
+    const merge = !!opts?.merge;
+    const onError = opts?.onError;
+    const run = async (): Promise<void> => {
+      try {
+        const entries = this.readEntries(file);
+        const { index, hasDuplicateIds } = this.buildSessionIndex(entries);
+        const next = applyLedgerItems(entries, index, active, merge, hasDuplicateIds);
+        await writeFileAtomic(file, JSON.stringify(next));
+        await this.syncCacheAfterWrite(file, next, index);
+        log.info('session', 'usage ledger appended', {
+          file,
+          batch: true,
+          sessions: active.length,
+          sessionIds: active.map((i) => i.sessionId),
+          rows: totalRows,
+          entries: next.length,
+          merge,
+        });
+      } catch (err) {
+        log.error(
+          'session',
+          'usage ledger appendBatch failed',
+          { file, sessions: active.length, rows: totalRows },
+          err,
+        );
+        try {
+          onError?.(err);
+        } catch (cbErr) {
+          log.warn('session', 'usage ledger appendBatch onError callback failed', { file }, cbErr);
+        }
       }
     };
     this.writeChain = this.writeChain.then(run, run);
@@ -231,17 +412,28 @@ export class UsageLedger {
 
   /** 全部台账条目（mtime 命中复用缓存；文件缺失/损坏按空表对待）。 */
   entries(): UsageLedgerEntry[] {
-    const file = this.file;
-    let mtimeMs: number;
-    try {
-      mtimeMs = statSync(file).mtimeMs;
-    } catch {
-      return [];
+    return this.ensureLoaded();
+  }
+
+  /** 按 sessionId O(1) 查询台账条目（经实例内增量索引，避免全表线性扫描）。 */
+  getBySessionId(sessionId: string): Readonly<UsageLedgerEntry> | undefined {
+    this.ensureLoaded();
+    return this.bySessionId.get(sessionId);
+  }
+
+  /** 按 sessionId 查询全部匹配台账条目：唯一 ID 走 O(1) 索引，重复 ID 文件退回过滤保持全等口径。 */
+  getAllBySessionId(sessionId: string): readonly Readonly<UsageLedgerEntry>[] {
+    const entries = this.ensureLoaded();
+    if (!this.hasDuplicateIds) {
+      const entry = this.bySessionId.get(sessionId);
+      return entry ? [entry] : EMPTY_LEDGER_ENTRIES;
     }
-    if (this.cache && this.cache.mtimeMs === mtimeMs) return this.cache.entries;
-    const entries = this.readEntries(file);
-    this.cache = { mtimeMs, entries };
-    return entries;
+    return entries.filter((e) => e.sessionId === sessionId);
+  }
+
+  /** 测试专用：清空内存缓存与会话索引，强制下次读取重新加载磁盘文件。 */
+  resetForTest(): void {
+    this.clearCache();
   }
 
   /** 等待在途写入完成（app 退出前 flush，防丢尾部沉淀）。 */
@@ -258,23 +450,36 @@ export class UsageLedger {
   removeTurns(sessionId: string, turnIds: number[]): Promise<void> {
     if (turnIds.length === 0) return Promise.resolve();
     const file = this.file;
+    const turnIdSet = new Set(turnIds);
     const run = async (): Promise<void> => {
       try {
         const entries = this.readEntries(file);
-        const entry = entries.find((e) => e.sessionId === sessionId);
-        if (!entry || !Array.isArray(entry.rows)) return;
-        const rows = entry.rows.filter((r) => !(r.turnId !== undefined && turnIds.includes(r.turnId)));
-        if (rows.length === entry.rows.length) return;
-        const next =
-          rows.length > 0
-            ? entries.map((e) => (e.sessionId === sessionId ? { ...e, rows } : e))
-            : entries.filter((e) => e.sessionId !== sessionId);
+        const next: UsageLedgerEntry[] = [];
+        let totalRemoved = 0;
+        for (const e of entries) {
+          if (e.sessionId !== sessionId || !Array.isArray(e.rows)) {
+            next.push(e);
+            continue;
+          }
+          const rows = e.rows.filter((r) => !(r.turnId !== undefined && turnIdSet.has(r.turnId)));
+          const removed = e.rows.length - rows.length;
+          if (removed === 0) {
+            next.push(e);
+            continue;
+          }
+          totalRemoved += removed;
+          if (rows.length > 0) {
+            next.push({ ...e, rows });
+          }
+        }
+        if (totalRemoved === 0) return;
+        const { index } = this.buildSessionIndex(next);
         await writeFileAtomic(file, JSON.stringify(next));
-        this.cache = null;
+        await this.syncCacheAfterWrite(file, next, index);
         log.info('session', 'usage ledger turns removed', {
           file,
           sessionId,
-          removed: entry.rows.length - rows.length,
+          removed: totalRemoved,
           entries: next.length,
         });
       } catch (err) {
@@ -283,6 +488,69 @@ export class UsageLedger {
     };
     this.writeChain = this.writeChain.then(run, run);
     return this.writeChain;
+  }
+
+  private ensureLoaded(): UsageLedgerEntry[] {
+    const file = this.file;
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(file).mtimeMs;
+    } catch {
+      this.clearCache();
+      return [];
+    }
+    if (this.cache && this.cache.mtimeMs === mtimeMs) return this.cache.entries;
+    const entries = this.readEntries(file);
+    const { index, hasDuplicateIds } = this.buildSessionIndex(entries);
+    this.setCache(mtimeMs, entries, index, hasDuplicateIds);
+    return entries;
+  }
+
+  private buildSessionIndex(entries: readonly UsageLedgerEntry[]): {
+    index: Map<string, UsageLedgerEntry>;
+    hasDuplicateIds: boolean;
+  } {
+    const index = new Map<string, UsageLedgerEntry>();
+    let hasDuplicateIds = false;
+    for (const entry of entries) {
+      if (index.has(entry.sessionId)) {
+        hasDuplicateIds = true;
+      } else {
+        index.set(entry.sessionId, entry);
+      }
+    }
+    return { index, hasDuplicateIds };
+  }
+
+  private setCache(
+    mtimeMs: number,
+    entries: UsageLedgerEntry[],
+    index: ReadonlyMap<string, UsageLedgerEntry>,
+    hasDuplicateIds: boolean,
+  ): void {
+    this.cache = { mtimeMs, entries };
+    this.bySessionId.clear();
+    for (const [sid, entry] of index) this.bySessionId.set(sid, entry);
+    this.hasDuplicateIds = hasDuplicateIds;
+  }
+
+  private clearCache(): void {
+    this.cache = null;
+    this.bySessionId.clear();
+    this.hasDuplicateIds = false;
+  }
+
+  private async syncCacheAfterWrite(
+    file: string,
+    entries: UsageLedgerEntry[],
+    index: ReadonlyMap<string, UsageLedgerEntry>,
+  ): Promise<void> {
+    try {
+      const st = await stat(file);
+      this.setCache(st.mtimeMs, entries, index, entries.length > index.size);
+    } catch {
+      this.clearCache();
+    }
   }
 
   private readEntries(file: string): UsageLedgerEntry[] {

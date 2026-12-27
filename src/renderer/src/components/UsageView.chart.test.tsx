@@ -53,7 +53,7 @@ describe('UsageView 折线图图例点击显隐', () => {
     } as unknown as typeof window.cyberslots;
 
     useChatStore.setState({
-      usageOpen: true,
+      shellView: { kind: 'usage' },
       engineAvailability: null,
       settings: { language: 'zh', displayCurrency: 'cny', cnyRate: 7.2 } as unknown as AppSettings,
     });
@@ -384,6 +384,7 @@ describe('UsageView 折线图图例点击显隐', () => {
         dsh: false,
         pi: false,
         antigravity: false,
+        acp: false,
       },
     });
 
@@ -419,6 +420,7 @@ describe('UsageView 折线图图例点击显隐', () => {
           dsh: true,
           pi: false,
           antigravity: false,
+          acp: false,
         },
       });
       await Promise.resolve();

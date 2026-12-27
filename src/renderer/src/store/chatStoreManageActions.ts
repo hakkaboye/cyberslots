@@ -51,10 +51,38 @@ import { captureInteractionRequestTime, reconcileInteractionSessions } from './i
 import { buildStorePatchForRemovedSessions, disposeRemovedSessionsEffects } from './sessionMemoryLifecycle';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
+import { peekSessionMemory } from './rightPanelMemoryStore';
 
 /** 单调递增的预览请求序号：避免同毫秒连点同一文件:行号时被 FilePreview 的 path:line:nonce 去重吞掉。 */
 let previewNonceSeq = 0;
 const nextPreviewNonce = (): number => ++previewNonceSeq;
+
+/** 导航切换时原子清场并保留在途 Git 提交弹窗（防丢锁）。 */
+export function resetNavigationOverlayPatch(
+  s: ChatState,
+  nextShellView: ChatState['shellView'],
+): Partial<ChatState> {
+  return {
+    sidebarSearchOpen: false,
+    shellView: nextShellView,
+    worktreeMergeSessionId: null,
+    ...(s.gitCommitBusy ? {} : { gitCommitDialog: null }),
+    engineSwitchOver: null,
+    missionZoomSessionId: null,
+    navigationEpoch: s.navigationEpoch + 1,
+  };
+}
+
+/** 切换会话时关闭非忙态的 Git 提交弹窗（避免跨会话悬浮串窗）。 */
+export function gitCommitDialogOnSelect(
+  s: ChatState,
+  nextSessionId: string,
+): ChatState['gitCommitDialog'] {
+  if (!s.gitCommitBusy && s.gitCommitDialog && s.gitCommitDialog.sessionId !== nextSessionId) {
+    return null;
+  }
+  return s.gitCommitDialog;
+}
 
 export type ChatManageActions = Pick<
   ChatState,
@@ -75,6 +103,7 @@ export type ChatManageActions = Pick<
   | 'clearSentDiffComments'
   | 'requestFilePreview'
   | 'requestChangePreview'
+  | 'requestTurnChangePreview'
   | 'renameSession'
   | 'pinSession'
   | 'lockSession'
@@ -87,6 +116,13 @@ export type ChatManageActions = Pick<
   | 'closeWorktreeMerge'
   | 'setWorktreeMergeActionError'
   | 'clearWorktreeMergeActionError'
+  | 'openGitCommitDialog'
+  | 'closeGitCommitDialog'
+  | 'openCommitFromMerge'
+  | 'returnFromCommitToMerge'
+  | 'setGitCommitBusy'
+  | 'setGitPushError'
+  | 'clearGitPushError'
   | 'refreshWorktreePending'
   | 'bumpWorktreeDirty'
   | 'loadCron'
@@ -346,6 +382,35 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       });
     },
 
+    requestTurnChangePreview(sessionId, messageId, rawPath) {
+      const sessions = get().sessions;
+      const meta = sessions.find((m) => m.id === sessionId);
+      if (!meta || meta.chatMode !== 'work' || !meta.cwd || meta.sidechat || meta.raceId) return;
+      const roots = sessionRootsOf(meta);
+      if (roots.length === 0) return;
+      const path = resolvePanelPath(roots, meta.cwd, rawPath);
+      if (!isPathInsideAnyRoot(path, roots)) return;
+      // 同步推进 changePreviewSeq，作废任何在途异步 requestChangePreview 相对路径解析。
+      changePreviewSeq.set(sessionId, (changePreviewSeq.get(sessionId) ?? 0) + 1);
+      const mem = peekSessionMemory(sessionId);
+      if (mem) mem.workspace.externalDiffGate = null;
+      set((s) => {
+        const nextPending = { ...s.pendingChangePreview };
+        delete nextPending[sessionId];
+        return {
+          pendingChangePreview: nextPending,
+          workspaceViews: {
+            ...s.workspaceViews,
+            [sessionId]: {
+              ...s.workspaceViews[sessionId],
+              diff: { path, turn: { messageId }, external: false, accepted: false },
+            },
+          },
+        };
+      });
+      get().setRightPanel(sessionId, { activeTab: 'changes', open: true });
+    },
+
     async renameSession(id, title) {
       await window.cyberslots.sessionRename(id, title);
       set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, title } : m)) }));
@@ -412,10 +477,22 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       }
       set((s) => {
         // 归档当前正打开的会话 → 退回新会话页（它已从侧栏消失）。
-        const nextActiveSessionId = archived && s.activeSessionId === id ? null : s.activeSessionId;
+        const archivingActive = archived && s.activeSessionId === id;
+        const nextActiveSessionId = archivingActive ? null : s.activeSessionId;
         return {
           sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, archivedAt: archived ? Date.now() : undefined, unread: archived ? false : m.unread } : m)),
           activeSessionId: nextActiveSessionId,
+          ...(archivingActive ? { homeView: 'new-session' as const } : {}),
+          ...(archived && s.gitCommitDialog?.sessionId === id && !s.gitCommitBusy ? { gitCommitDialog: null } : {}),
+          ...(archived && s.gitPushError[id]
+            ? {
+                gitPushError: (() => {
+                  const next = { ...s.gitPushError };
+                  delete next[id];
+                  return next;
+                })(),
+              }
+            : {}),
           cronTasks,
           ...resolveDockFocusSidebarPatch(s, {
             activeSessionId: nextActiveSessionId,
@@ -524,6 +601,57 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       });
     },
 
+    openGitCommitDialog({ sessionId, mode = 'commit', returnToMerge }) {
+      if (get().gitCommitBusy) return;
+      set({ gitCommitDialog: { sessionId, mode, ...(returnToMerge ? { returnToMerge: true } : {}) } });
+    },
+
+    closeGitCommitDialog() {
+      if (get().gitCommitBusy) return;
+      set({ gitCommitDialog: null });
+    },
+
+    openCommitFromMerge(sessionId) {
+      if (get().gitCommitBusy) return;
+      // 单次原子 set：先关合流面板，再开统一提交弹窗（带 returnToMerge）。
+      set({
+        worktreeMergeSessionId: null,
+        gitCommitDialog: { sessionId, mode: 'commit', returnToMerge: true },
+      });
+    },
+
+    returnFromCommitToMerge(sessionId) {
+      set((s) => {
+        if (s.gitCommitDialog && s.gitCommitDialog.sessionId !== sessionId) return s;
+        if (s.gitCommitBusy) return s;
+        const canReopen = s.activeSessionId === sessionId && !s.shellView;
+        return {
+          gitCommitDialog: null,
+          gitCommitBusy: false,
+          ...(canReopen ? { worktreeMergeSessionId: sessionId } : {}),
+        };
+      });
+    },
+
+    setGitCommitBusy(busy) {
+      set({ gitCommitBusy: busy });
+    },
+
+    setGitPushError(sessionId, results) {
+      set((s) => ({
+        gitPushError: { ...s.gitPushError, [sessionId]: { ts: Date.now(), results } },
+      }));
+    },
+
+    clearGitPushError(sessionId) {
+      set((s) => {
+        if (!(sessionId in s.gitPushError)) return s;
+        const next = { ...s.gitPushError };
+        delete next[sessionId];
+        return { gitPushError: next };
+      });
+    },
+
     async refreshWorktreePending() {
       // 在途去重 + 尾随补拉：pendingSummary 每次要跑全套 git 探测，多触发点
       // （回合收尾连发/面板动作叠启动首拉）合并为单次在途请求；在途期间的新
@@ -600,20 +728,17 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
     openCronForSession(sessionId) {
       // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
       if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
-      get().closeNavigationOverlays();
-      set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'attach', sessionId } });
     },
 
     /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */
     openCronListForSession(sessionId) {
-      get().closeNavigationOverlays();
-      set({ cronListSessionId: sessionId, cronAttachSessionId: null, cronEditTask: null, cronOpen: true });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'list', sessionId } });
     },
 
     /** 从面板进入：打开定时任务面板并载入该任务（编辑态）。 */
     openCronEdit(task) {
-      get().closeNavigationOverlays();
-      set({ cronEditTask: task, cronListSessionId: null, cronOpen: true });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'edit', task } });
     },
 
     /** 「定时任务去向」rail 表态：主进程原子处理（候选归属实时校验 + 迁移 + 落定），
@@ -670,7 +795,7 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       get().closeNavigationOverlays();
       set((s) => ({
         activeSessionId: null,
-        dashboardOpen: true,
+        homeView: 'dashboard',
         ...resolveDockFocusSidebarPatch(s, {
           activeSessionId: null,
           dockFocusBySession: s.dockFocusBySession,

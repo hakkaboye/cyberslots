@@ -46,6 +46,13 @@ extraResources:
   # 局域网中继（应用内置 multi-homing 本机腿；运行时 ELECTRON_RUN_AS_NODE spawn）
   - from: resources/relay-server
     to: relay-server
+    # 排除源码目录里由 deploy-lan 同步进来的 resources/relay-server/mobile —— 打包产物的
+    # relay-server/mobile 只能来自下一项 `mobile/dist` 单一真源。否则两个 extraResources
+    # 并发拷入同一目录（不清空目标）会竞态覆盖 index.html/version.json 并混入旧 hash 资源，
+    # 导致局域网 PWA 版本撕裂 / 永久提示「发现新版本」。
+    filter:
+      - '**/*'
+      - '!mobile/**'
   # 移动端静态页面（局域网直连 Web 访问）
   - from: mobile/dist
     to: relay-server/mobile

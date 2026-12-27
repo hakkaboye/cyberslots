@@ -389,6 +389,7 @@ function runtimeHost(session: LiveSession): RuntimeLifecycleHost {
     handoverReceipts: new Map(),
     goalStatus: new Map(),
     runtimeWireRecorders: new Map(),
+    onAdapterEpochBumped: () => undefined,
     isShuttingDown: () => false,
     setShuttingDown: () => undefined,
     isDispatching: () => false,

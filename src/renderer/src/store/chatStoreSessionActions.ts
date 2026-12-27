@@ -1,3 +1,5 @@
+import { resolveTrustTargetCwd } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionSubagentModelResult } from '@shared/ipc';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
@@ -12,6 +14,7 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled } from '../log/perfMonitor';
+import { bumpFileToolTick } from './fileToolTick';
 import {
   emptyUi,
   mergeHydratedMessages,
@@ -36,6 +39,7 @@ import {
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { useRaceStore } from './raceStore';
+import { makeShellView } from './shellRoute';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
 import { captureInteractionRequestTime } from './interactionStateStore';
@@ -390,12 +394,22 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               }
             }
           }
-          const commit = (list: UnifiedMessage[]): number => {
-            const live = get().ui[id]?.messages ?? [];
+          const commit = (list: UnifiedMessage[]): { dropped: number; overflowSeed?: { used: number; size: number } } => {
+            const prevUi = get().ui[id];
+            const live = prevUi?.messages ?? [];
             const { messages: merged, dropped } = mergeHydratedMessages(list, live);
             const persistedIds = new Set(list.map((m) => m.id));
             const cardSummary = extractSessionCardSummary(merged);
             const pendingRequest = findPendingRequest(merged);
+            let nextUsage = prevUi?.usage;
+            let overflowSeed: { used: number; size: number } | undefined;
+            if (!nextUsage) {
+              const seed = usageSeedFromMessages(merged, liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
+              if (seed && seed.size > 0) {
+                nextUsage = { used: seed.used, size: seed.size };
+                overflowSeed = seed;
+              }
+            }
             set((s) => ({
               ...confirmPendingMessages(s, id, persistedIds),
               ui: {
@@ -408,24 +422,16 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                   planProgress: cardSummary.plan,
                   pendingRequest,
                   cardSummary,
+                  ...(nextUsage ? { usage: nextUsage } : {}),
                 },
               },
               efforts: seedEffortsFromMetas(s.efforts, s.sessions),
             }));
-            return dropped;
+            bumpFileToolTick(id);
+            return { dropped, overflowSeed };
           };
-          const dropped = commit(messages);
-          if (!get().ui[id]?.usage) {
-            const seed = usageSeedFromMessages(
-              get().ui[id]?.messages ?? [],
-              liveMeta?.contextWindow,
-              liveMeta?.branchSeedTokens,
-            );
-            if (seed && seed.size > 0) {
-              mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
-              clearOverflowDismissIfResolved(set, get, id, seed);
-            }
-          }
+          const { dropped, overflowSeed } = commit(messages);
+          if (overflowSeed) clearOverflowDismissIfResolved(set, get, id, overflowSeed);
           touchHistory(id);
           scheduleEvictSessionHistories(set, get);
           if (dropped > 0) {
@@ -433,7 +439,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               .then((again) => {
                 if (!isLatestHydrateRequest(id, seq)) return;
                 if (!get().sessions.some((m) => m.id === id)) return;
-                commit(again);
+                const retry = commit(again);
+                if (retry.overflowSeed) clearOverflowDismissIfResolved(set, get, id, retry.overflowSeed);
               })
               .catch(() => undefined);
           }
@@ -458,14 +465,14 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       if (get().engineSwitch || get().engineSwitchPlanning) return;
       const origin = {
         activeSessionId: get().activeSessionId,
-        dashboardOpen: get().dashboardOpen,
+        homeView: get().homeView,
         missionZoomSessionId: get().missionZoomSessionId,
         navigationEpoch: get().navigationEpoch,
         activeRaceId: useRaceStore.getState().activeRaceId,
       };
       const isForkStale = (): boolean =>
         get().activeSessionId !== origin.activeSessionId ||
-        get().dashboardOpen !== origin.dashboardOpen ||
+        get().homeView !== origin.homeView ||
         get().missionZoomSessionId !== origin.missionZoomSessionId ||
         get().navigationEpoch !== origin.navigationEpoch ||
         useRaceStore.getState().activeRaceId !== origin.activeRaceId;
@@ -474,16 +481,26 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       const forkWs = forkMeta?.workspaceId
         ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
         : undefined;
-      const forkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
-      if (forkCwd && !get().settings?.workspaceAutoTrust) {
-        const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
+      const rawForkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
+      const targetIsCustomAcp = isCustomAcpEngine(engine);
+      const forkCwd = resolveTrustTargetCwd(engine, forkMeta?.chatMode, rawForkCwd);
+      const targetProfileId = targetIsCustomAcp ? (opts?.customAcpEngineId ?? forkMeta?.customAcpEngineId) : undefined;
+      if ((forkCwd || targetIsCustomAcp) && (targetIsCustomAcp || !get().settings?.workspaceAutoTrust)) {
+        const chk = await window.cyberslots
+          .trustCheck({ engine, cwd: forkCwd, ...(targetProfileId ? { profileId: targetProfileId } : {}) })
+          .catch(() => undefined);
         if (isForkStale()) {
           set({ engineSwitch: null });
           return;
         }
         if (chk && !chk.trusted) {
           set({ engineSwitch: null });
-          useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine, opts) });
+          useTrustStore.getState().requestTrust({
+            engine,
+            cwd: forkCwd,
+            ...(targetProfileId ? { profileId: targetProfileId } : {}),
+            resume: () => get().forkToEngine(id, engine, opts),
+          });
           return;
         }
       }
@@ -541,13 +558,13 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
     async beginEngineSwitch(id, engine, opts) {
       if (get().engineSwitch || get().engineSwitchPlanning) return;
       const originActiveSessionId = get().activeSessionId;
-      const originDashboardOpen = get().dashboardOpen;
+      const originHomeView = get().homeView;
       const originMissionZoomSessionId = get().missionZoomSessionId;
       const originNavigationEpoch = get().navigationEpoch;
       const originRaceId = useRaceStore.getState().activeRaceId;
       const isStaleNavigation = (): boolean =>
         get().activeSessionId !== originActiveSessionId ||
-        get().dashboardOpen !== originDashboardOpen ||
+        get().homeView !== originHomeView ||
         get().missionZoomSessionId !== originMissionZoomSessionId ||
         get().navigationEpoch !== originNavigationEpoch ||
         useRaceStore.getState().activeRaceId !== originRaceId;
@@ -582,16 +599,13 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       await get().forkToEngine(id, engine, { ...opts, handover: { mode: 'full' } });
     },
 
-    /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：互斥清场并推进 navigationEpoch。 */
+    /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：单次原子互斥清场并推进 navigationEpoch。 */
     openShellView(view) {
       if (view === 'settings') {
         get().openSettings();
         return;
       }
-      get().closeNavigationOverlays();
-      if (view === 'usage') set({ usageOpen: true });
-      else if (view === 'archived') set({ archivedOpen: true });
-      else set({ cronOpen: true });
+      get().closeNavigationOverlays(makeShellView(view));
     },
 
     /** 关闭「历史超出目标窗口」决策框（取消）：不 fork、不建会话，原会话不变。 */
@@ -893,14 +907,14 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       }
       const origin = {
         activeSessionId: get().activeSessionId,
-        dashboardOpen: get().dashboardOpen,
+        homeView: get().homeView,
         missionZoomSessionId: get().missionZoomSessionId,
         navigationEpoch: get().navigationEpoch,
         activeRaceId: useRaceStore.getState().activeRaceId,
       };
       const isPromoteNavStale = (): boolean =>
         get().activeSessionId !== origin.activeSessionId ||
-        get().dashboardOpen !== origin.dashboardOpen ||
+        get().homeView !== origin.homeView ||
         get().missionZoomSessionId !== origin.missionZoomSessionId ||
         get().navigationEpoch !== origin.navigationEpoch ||
         useRaceStore.getState().activeRaceId !== origin.activeRaceId;
@@ -937,9 +951,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             ...(derived.filePreviewViews ? { filePreviewViews: { ...s.filePreviewViews, [created.id]: derived.filePreviewViews } } : {}),
           }));
           if (!isPromoteNavStale()) {
-            // 契约 159：导航前先收起设置/归档/搜索等覆盖层并显式关闭总控台（防 sessionSetActive(null)）。
+            // 契约 159：导航前先收起设置/归档/搜索等覆盖层。
             get().closeNavigationOverlays();
-            set({ dashboardOpen: false });
             // 直接选中新会话（严禁先选宿主，防 syncVisibleSidechatRead 误清 sidechat 未读，契约 788）。
             get().selectSession(created.id);
             get().requestSidebarReveal(created.id);

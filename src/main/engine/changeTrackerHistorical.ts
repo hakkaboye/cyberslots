@@ -13,6 +13,8 @@ import type { UnifiedMessage } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { isAbsolutePath, pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { createScopedDirRealpathCache } from '../util/pathIdentity';
+import { canonicalWorkspaceRoot } from '../workspace/workspacePaths';
 import { dshExecuteCommand } from './dsh/dshFileEdit';
 import {
   applyEvidence,
@@ -71,6 +73,7 @@ export interface BufferClaimHost {
   readonly closedInFlightStarts?: Map<string, InFlightTurnStart[]>;
   readonly sessionRoots?: ReadonlyMap<string, string>;
   sessionCwdFor?: (sessionId: string) => string | undefined;
+  sessionWorkspaceRootsFor?: (sessionId: string) => readonly string[] | undefined;
   isSessionArchived?: (sessionId: string) => boolean;
   changeFamilyRootFor?: ChangeFamilyRootResolver;
 }
@@ -661,6 +664,103 @@ export function hasOtherClaimInBuffers(
   return false;
 }
 
+export type BufferClaimReason = 'pending' | 'scanning' | 'inFlight';
+
+function canonKeyOf(p: string): string {
+  try {
+    return pathKeyOf(canonicalWorkspaceRoot(p));
+  } catch {
+    return pathKeyOf(p);
+  }
+}
+
+/** 精确判定单条 buffer 是否认领目标绝对路径（防跨仓同名相对路径误报、兼容 Monorepo 父子目录、多根非 cwd 根与软链 realpath）。 */
+function bufferClaimsTarget(
+  id: string,
+  buf: { root?: string; files: ReadonlySet<string>; shellNamed?: ReadonlySet<string> },
+  _checkoutTop: string,
+  absPath: string,
+  _rel: string,
+  host: BufferClaimHost,
+): boolean {
+  const rootsToCheck: string[] = [];
+  if (buf.root) {
+    rootsToCheck.push(buf.root);
+  } else {
+    const primary = host.sessionRoots?.get(id) ?? host.sessionCwdFor?.(id);
+    if (primary) rootsToCheck.push(primary);
+    for (const r of host.sessionWorkspaceRootsFor?.(id) ?? []) {
+      if (r && !rootsToCheck.some((x) => canonKeyOf(x) === canonKeyOf(r))) rootsToCheck.push(r);
+    }
+  }
+  if (rootsToCheck.length === 0) return false;
+  const dirCache = createScopedDirRealpathCache();
+  let canonAbs = absPath;
+  try {
+    canonAbs = dirCache.canonicalizeAncestorDir(absPath);
+  } catch {
+    canonAbs = absPath;
+  }
+  for (const r of rootsToCheck) {
+    let canonR = r;
+    try {
+      canonR = canonicalWorkspaceRoot(r);
+    } catch {
+      canonR = r;
+    }
+    const targetRel = normRel(canonR, canonAbs);
+    if (!targetRel || isOutsideRootRel(targetRel)) continue;
+    if (bufferClaimsRel(buf, canonR, targetRel)) return true;
+  }
+  return false;
+}
+
+/** 收集其他活跃会话在在途/待扫/扫描中缓冲内认领目标路径的集合（按绝对路径重算各会话相对路径）。 */
+export function listOtherClaimantsInBuffers(
+  sessionId: string,
+  root: string,
+  rel: string,
+  pendingTurns: Map<string, PendingTurn>,
+  host: BufferClaimHost,
+  absPath?: string,
+): Map<string, BufferClaimReason> {
+  const out = new Map<string, BufferClaimReason>();
+  const targetAbs = absPath ?? pathOpsForPaths(root).join(root, ...rel.split('/'));
+  const isOtherActive = (id: string): boolean =>
+    isOtherChangeSession(sessionId, id, host.changeFamilyRootFor, host.isSessionArchived);
+  const note = (id: string, reason: BufferClaimReason): void => {
+    if (!out.has(id)) out.set(id, reason);
+  };
+  for (const [id, p] of pendingTurns) {
+    if (isOtherActive(id) && bufferClaimsTarget(id, p, root, targetAbs, rel, host)) {
+      note(id, 'pending');
+    }
+  }
+  if (host.closedPendings) {
+    for (const [id, list] of host.closedPendings) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((p) => bufferClaimsTarget(id, p, root, targetAbs, rel, host))) note(id, 'pending');
+    }
+  }
+  if (host.scanningPendings) {
+    for (const [id, list] of host.scanningPendings) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((p) => bufferClaimsTarget(id, p, root, targetAbs, rel, host))) note(id, 'scanning');
+    }
+  }
+  if (host.inFlightTurnStarts) {
+    for (const [id, inf] of host.inFlightTurnStarts) {
+      if (isOtherActive(id) && bufferClaimsTarget(id, inf, root, targetAbs, rel, host)) note(id, 'inFlight');
+    }
+  }
+  if (host.closedInFlightStarts) {
+    for (const [id, list] of host.closedInFlightStarts) {
+      if (!isOtherActive(id)) continue;
+      if (list.some((inf) => bufferClaimsTarget(id, inf, root, targetAbs, rel, host))) note(id, 'inFlight');
+    }
+  }
+  return out;
+}
 /** 判定某路径在当前会话中是否属于「无回合记录且无结算归属摘要的历史 E3，但已被其他活跃会话以回合/在途/E1/E2/lastWriteHash/settledPaths/accepted 持有」的存量错挂条目。 */
 export function isForeignHistoricalE3Path(
   host: ForeignHistoricalHost,
@@ -798,6 +898,18 @@ export function executeNoteShellEvidence(
   return matched;
 }
 
+function extractStaticPrefix(rawPath: string): string {
+  const m = /[*?[{]/.exec(rawPath);
+  if (!m) return rawPath;
+  const cut = rawPath.slice(0, m.index);
+  const lastSep = Math.max(cut.lastIndexOf('/'), cut.lastIndexOf('\\'));
+  return lastSep > 0 ? cut.slice(0, lastSep) : '';
+}
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 export async function recoverHistoricalChangeEvidence(
   sink: HistoricalChangeSink,
   sessionId: string,
@@ -807,22 +919,26 @@ export async function recoverHistoricalChangeEvidence(
 ): Promise<HistoricalRecoverySummary> {
   const stats: HistoricalRecoveryStats = { added: 0, skipped: 0, alreadyPresent: 0 };
   if (opts?.shouldAbort?.()) return { candidates: 0, ...stats, aborted: true };
+  // Stage 1: fetch existing ledger entries (defer baselineChangedPaths until Stage 2 proves shellPaths exist)
   const existing = new Set((await sink.listMerged(sessionId, root)).map((entry) => pathKeyOf(entry.path)));
   if (opts?.shouldAbort?.()) return { candidates: 0, ...stats, aborted: true };
-  const candidates = await sink.baselineChangedPaths(sessionId, root);
-  if (opts?.shouldAbort?.()) return { candidates: candidates.length, ...stats, aborted: true };
 
-  const handled = new Set<string>(existing);
-  const candidateEntries = candidates.map((rel) => ({
-    rel,
-    key: pathKeyOf(pathOpsForPaths(root, rel).join(root, rel)),
-  }));
   const resolveAbs = (p: string): string => {
     const ops = pathOpsForPaths(root, p);
     return isAbsolutePath(p) ? p : ops.resolve(root, p);
   };
-  for (const message of messages) {
-    if (opts?.shouldAbort?.()) return { candidates: candidates.length, ...stats, aborted: true };
+
+  // Stage 2: single scan of messages separating subagentEdits & shellPaths (yield every 64 messages)
+  const subagentEdits: Array<{ toolCallId: string; path: string }> = [];
+  const shellPaths: string[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (i > 0 && i % 64 === 0) {
+      await yieldEventLoop();
+      if (opts?.shouldAbort?.()) return { candidates: 0, ...stats, aborted: true };
+    } else if (opts?.shouldAbort?.()) {
+      return { candidates: 0, ...stats, aborted: true };
+    }
+    const message = messages[i]!;
     if (message.kind !== 'tool_call') continue;
     if (message.content?.progress?.transcript) {
       const edits = successfulSubagentEdits({
@@ -835,23 +951,11 @@ export async function recoverHistoricalChangeEvidence(
         const paths = new Set<string>(edit.locations ?? []);
         if (edit.content?.diff?.path) paths.add(edit.content.diff.path);
         for (const path of paths) {
-          if (opts?.shouldAbort?.()) return { candidates: candidates.length, ...stats, aborted: true };
-          if (isVirtualPath(path)) continue;
-          const abs = resolveAbs(path);
-          const key = pathKeyOf(abs);
-          if (existing.has(key)) {
-            stats.alreadyPresent += 1;
-            continue;
-          }
-          sink.noteEdit(sessionId, path, root, { toolCallId: edit.toolCallId, status: 'completed' });
-          existing.add(key);
-          handled.add(key);
-          stats.added += 1;
+          if (!isVirtualPath(path)) subagentEdits.push({ toolCallId: edit.toolCallId, path });
         }
       }
     }
     if (
-      candidateEntries.length > 0 &&
       message.toolKind === 'execute' &&
       message.status !== 'failed' &&
       message.status !== 'canceled'
@@ -859,36 +963,125 @@ export async function recoverHistoricalChangeEvidence(
       const command = dshExecuteCommand(message.content?.command ?? '');
       if (!commandMayWrite(command)) continue;
       for (const path of shellNamedPaths(command)) {
-        if (opts?.shouldAbort?.()) return { candidates: candidates.length, ...stats, aborted: true };
-        if (isVirtualPath(path)) continue;
-        const abs = resolveAbs(path);
-        const key = pathKeyOf(abs);
-        if (existing.has(key)) {
-          stats.alreadyPresent += 1;
-          continue;
-        }
-        const remainingEntries = candidateEntries.filter((entry) => !handled.has(entry.key));
-        if (remainingEntries.length === 0) continue;
-        const matched = sink.noteShellEvidence(
-          sessionId,
-          path,
-          root,
-          remainingEntries.map((entry) => entry.rel),
-          stats,
-        );
-        for (const recovered of matched) {
-          const rk = pathKeyOf(recovered);
-          existing.add(rk);
-        }
-        const scopeRel = normRel(root, abs);
-        const scopeNamed = new Set([scopeRel]);
-        for (const entry of remainingEntries) {
-          if (shellPathMatches(scopeNamed, entry.rel, root)) handled.add(entry.key);
-        }
+        if (!isVirtualPath(path)) shellPaths.push(path);
       }
     }
   }
-  return { candidates: candidates.length, ...stats };
+
+  const handled = new Set<string>(existing);
+  const candidateEntries: Array<{ rel: string; normKey: string; baseKey: string; key: string }> = [];
+  let candidateCount = 0;
+  if (shellPaths.length > 0) {
+    const candidates = await sink.baselineChangedPaths(sessionId, root);
+    if (opts?.shouldAbort?.()) return { candidates: candidates.length, ...stats, aborted: true };
+    candidateCount = candidates.length;
+    for (const rel of candidates) {
+      const abs = pathOpsForPaths(root, rel).join(root, rel);
+      const norm = normRel(root, abs);
+      const base = norm.slice(norm.lastIndexOf('/') + 1);
+      candidateEntries.push({
+        rel,
+        normKey: relKeyOf(root, norm),
+        baseKey: isWinRoot(root) ? base.toLowerCase() : base,
+        key: pathKeyOf(abs),
+      });
+    }
+  }
+
+  for (let i = 0; i < subagentEdits.length; i += 1) {
+    if (i > 0 && i % 64 === 0) {
+      await yieldEventLoop();
+    }
+    if (opts?.shouldAbort?.()) return { candidates: candidateCount, ...stats, aborted: true };
+    const { toolCallId, path } = subagentEdits[i]!;
+    const abs = resolveAbs(path);
+    const key = pathKeyOf(abs);
+    if (existing.has(key)) {
+      stats.alreadyPresent += 1;
+      continue;
+    }
+    sink.noteEdit(sessionId, path, root, { toolCallId, status: 'completed' });
+    existing.add(key);
+    handled.add(key);
+    stats.added += 1;
+  }
+
+  if (shellPaths.length === 0 || candidateEntries.length === 0) {
+    return { candidates: candidateCount, ...stats };
+  }
+
+  // Stage 3 & 4: candidate Map keyed by basename (unioned with `/` bounded directory prefix scan) + yield every 64 items
+  const remainingByBase = new Map<string, Array<(typeof candidateEntries)[number]>>();
+  const remainingAll: Array<(typeof candidateEntries)[number]> = [];
+  for (const entry of candidateEntries) {
+    if (handled.has(entry.key)) continue;
+    remainingAll.push(entry);
+    const list = remainingByBase.get(entry.baseKey);
+    if (list) list.push(entry);
+    else remainingByBase.set(entry.baseKey, [entry]);
+  }
+  const hasAnyWildcard = (raw: string): boolean => /[*?[{]/.test(raw);
+  const matchesDirPrefix = (normKey: string, prefix: string): boolean =>
+    !prefix || prefix === '.' || normKey === prefix || normKey.startsWith(`${prefix}/`);
+  const pickNarrowedCandidates = (path: string, abs: string): string[] => {
+    const scopeRel = normRel(root, abs);
+    const scopeNorm = relKeyOf(root, scopeRel);
+    const baseRaw = scopeRel.slice(scopeRel.lastIndexOf('/') + 1);
+    const baseKey = isWinRoot(root) ? baseRaw.toLowerCase() : baseRaw;
+    if (!hasAnyWildcard(path)) {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      const exactBucket = remainingByBase.get(baseKey);
+      if (exactBucket) {
+        for (const e of exactBucket) {
+          if (!handled.has(e.key) && !seen.has(e.rel)) {
+            seen.add(e.rel);
+            out.push(e.rel);
+          }
+        }
+      }
+      // 始终合并目录前缀匹配（防止 `src/utils` 与 `other/utils` 同名时漏扫 `src/utils/**`）
+      for (const e of remainingAll) {
+        if (!handled.has(e.key) && !seen.has(e.rel) && (scopeRel.length <= 2 || matchesDirPrefix(e.normKey, scopeNorm))) {
+          seen.add(e.rel);
+          out.push(e.rel);
+        }
+      }
+      return out;
+    }
+    const staticPrefix = extractStaticPrefix(path);
+    const prefixNorm = staticPrefix ? relKeyOf(root, normRel(root, resolveAbs(staticPrefix))) : '';
+    return remainingAll
+      .filter((e) => !handled.has(e.key) && matchesDirPrefix(e.normKey, prefixNorm))
+      .map((e) => e.rel);
+  };
+
+  for (let i = 0; i < shellPaths.length; i += 1) {
+    if (i > 0 && i % 64 === 0) {
+      await yieldEventLoop();
+    }
+    if (opts?.shouldAbort?.()) return { candidates: candidateCount, ...stats, aborted: true };
+    const path = shellPaths[i]!;
+    const abs = resolveAbs(path);
+    const key = pathKeyOf(abs);
+    if (existing.has(key)) {
+      stats.alreadyPresent += 1;
+      continue;
+    }
+    const narrowed = pickNarrowedCandidates(path, abs);
+    if (narrowed.length === 0) continue;
+    const matched = sink.noteShellEvidence(sessionId, path, root, narrowed, stats);
+    for (const recovered of matched) {
+      existing.add(pathKeyOf(recovered));
+    }
+    const scopeRel = normRel(root, abs);
+    const scopeNamed = new Set([scopeRel]);
+    for (const entry of remainingAll) {
+      if (handled.has(entry.key)) continue;
+      if (shellPathMatches(scopeNamed, entry.rel, root)) handled.add(entry.key);
+    }
+  }
+  return { candidates: candidateCount, ...stats };
 }
 
 /** 查询当前磁盘上正被大文件/媒体过滤冻结的相对路径集合（兼容未实现该方法的单测替身）。 */

@@ -8,18 +8,298 @@
     "type": "session.status"
   },
   {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=5>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=9>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=7>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=9>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=4>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=3>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=6>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
+    "turnId": 1,
+    "type": "system.notice"
+  },
+  {
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 7168
+    "used": 7250
   },
   {
     "locations": [
-      "<path:length=13>"
+      "<cwd>/WIRE_EDIT.txt"
     ],
     "status": "in_progress",
-    "title": "<path:length=13>",
-    "toolCallId": "call_00_ET_EWSL2CMnzwp4A3UUwJUZ8592",
+    "title": "<cwd>/WIRE_EDIT.txt",
+    "toolCallId": "call_00_QEZ5C0VpO47rZMiiBVqX4097",
     "toolKind": "other",
     "toolName": "<text:length=5>",
     "turnId": 1,
@@ -29,15 +309,15 @@
     "content": {
       "diff": {
         "newText": "<text:length=12>",
-        "path": "<path:length=13>"
+        "path": "<cwd>/WIRE_EDIT.txt"
       }
     },
     "locations": [
-      "<path:length=13>"
+      "<cwd>/WIRE_EDIT.txt"
     ],
     "status": "in_progress",
-    "title": "<path:length=13>",
-    "toolCallId": "call_00_ET_EWSL2CMnzwp4A3UUwJUZ8592",
+    "title": "<cwd>/WIRE_EDIT.txt",
+    "toolCallId": "call_00_QEZ5C0VpO47rZMiiBVqX4097",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -45,10 +325,10 @@
   },
   {
     "content": {
-      "text": "<text:length=35>"
+      "text": "<text:length=112>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_EWSL2CMnzwp4A3UUwJUZ8592",
+    "toolCallId": "call_00_QEZ5C0VpO47rZMiiBVqX4097",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -56,10 +336,10 @@
   },
   {
     "content": {
-      "text": "<text:length=35>"
+      "text": "<text:length=112>"
     },
     "status": "completed",
-    "toolCallId": "call_00_ET_EWSL2CMnzwp4A3UUwJUZ8592",
+    "toolCallId": "call_00_QEZ5C0VpO47rZMiiBVqX4097",
     "toolKind": "edit",
     "toolName": "write",
     "turnId": 1,
@@ -71,132 +351,12 @@
     "type": "text.delta"
   },
   {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
     "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "text": "<text:length=1>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=6>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=1>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=5>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=8>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=5>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=1>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=1>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=5>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
   },
@@ -231,6 +391,11 @@
     "type": "text.delta"
   },
   {
+    "text": "<text:length=8>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
     "text": "<text:length=2>",
     "turnId": 1,
     "type": "text.delta"
@@ -266,18 +431,13 @@
     "type": "text.delta"
   },
   {
-    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
-    "turnId": 1,
-    "type": "system.notice"
-  },
-  {
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 7230
+    "used": 7315
   },
   {
-    "apiDurationMs": 1139,
+    "apiDurationMs": 1414,
     "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
@@ -288,19 +448,19 @@
         {
           "cachedInputTokens": 13056,
           "calls": 2,
-          "inputTokens": 14296,
+          "inputTokens": 14405,
           "model": "deepseek/deepseek-flash",
-          "outputTokens": 102
+          "outputTokens": 160
         }
       ],
       "cachedInputTokens": 13056,
       "contextMax": 200000,
-      "contextUsed": 7230,
-      "genMs": 1139,
-      "inputTokens": 14296,
-      "mainGenMs": 1139,
-      "outputTokens": 102,
-      "totalTokens": 14398
+      "contextUsed": 7315,
+      "genMs": 1414,
+      "inputTokens": 14405,
+      "mainGenMs": 1414,
+      "outputTokens": 160,
+      "totalTokens": 14565
     }
   },
   {

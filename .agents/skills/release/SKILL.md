@@ -72,8 +72,9 @@ node scripts/release-notes.mjs --repo seeyaSisyphus/cyberslots --tag <tag> --pre
 
 ### Step 3：版本号、提交与流水线触发
 
+- **GitHub CLI 认证前置（强制，防 60 次/小时匿名限流）**：开始查询或监控 CI / Release 流水线前，**必须先执行 `gh auth status`** 确认已登录（5000 次/小时配额）。未登录时先提示用户登录或检查环境，**严禁**回退到未认证的 GitHub REST API 写 60 秒 `curl` 轮询脚本（2026-12-27 `v1.3.4` 实测事故：匿名轮询迅速打爆 60 次/小时限额导致完全盲等与重复触发 run）。监控运行一律优先用 **`gh run watch <run-id> --exit-status`**（或低频认证 `gh run view`）。
 - **并发工作树红线**：提交前核对 `git status` 与 `npm run scope:check`，只精确 `git add` 本次发版文件（如 `package.json`、`package-lock.json`、`.github/release-notes/<tag>.md`），严禁 `git add .` 或混入他人未提交改动；推送前确认 `git log origin/main..HEAD` 无非预期待推提交。
-- **CI 绿灯硬前置（`release.yml` 服务端强制）**：打 tag 或手动触发 `publish=true` 前，目标提交 SHA 必须已有成功的 `ci.yml`（仅认 `push` / `workflow_dispatch`，不认 `pull_request` 合并树）运行记录；`release.yml` 的 `verify` 会在 `publish=true` 时核验该 SHA 的 `ci.yml` 绿灯状态（`skip_checks=true` 仅跳过重复的 Ubuntu 检查，不可绕过此硬闸）。若目标提交命中 `ci.yml` 的 `paths-ignore`（纯 `README*` / `assets/**` / `docs/images/**`），请对该提交所在 ref 手动触发一次 `ci.yml` `workflow_dispatch` 跑绿后再发版（推送 `ci/**` 同样会被 `paths-ignore` 过滤）。
+- **CI 绿灯硬前置（`release.yml` 服务端强制）**：打 tag 或手动触发 `publish=true` 前，目标提交 SHA 必须已有成功的 `ci.yml`（仅认 `push` / `workflow_dispatch`，不认 `pull_request` 合并树）运行记录；`release.yml` 的 `verify` 会在 `publish=true` 时核验该 SHA 的 `ci.yml` 绿灯状态（`skip_checks=true` 仅跳过重复的 Ubuntu 检查，不可绕过此硬闸）。滚动预检分支 `ci/rolling`（`npm run ci:probe`）的绿色 `push` 记录同样满足该 SHA 证明（快进到 `main` 后可直接打 tag，无需重跑一轮 CI）。若目标提交命中 `ci.yml` 的 `paths-ignore`（纯 `README*` / `assets/**` / `docs/images/**`），请对该提交所在 ref 手动触发一次 `ci.yml` `workflow_dispatch` 跑绿后再发版（推送 `ci/**` 同样会被 `paths-ignore` 过滤）。
 - **唯一 `targetSha` 绑定**：手动 `workflow_dispatch` 指定已存在的 tag 时，`release.yml` 的 `meta` 会解析该 tag 的提交 SHA 作为 `targetSha`，所有校验、构建与发布说明统一消费该 SHA，不会混传当前分支的新代码产物。
 - **单测入口约定**（契约 417）：改了脚本或应用代码时，平时只跑定向单测（如 `npx vitest run src/shared/appUpdate.test.ts`）；只有发版前确实需要跑全量时才显式走 `npm run test:full`（CI `.github/workflows/release.yml` 的 `verify` job 也会在 `ubuntu-latest` 执行第二 OS 全量校验）。
 - **推荐草稿先审后转正**：

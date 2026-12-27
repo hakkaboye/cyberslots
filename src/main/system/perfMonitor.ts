@@ -12,7 +12,17 @@ import {
 } from '@shared/perfBudgets';
 import { PerfWindow, perfNow } from '@shared/perfWindow';
 import { log } from '../log/logger';
+import { getKnownManagedChildPids } from '../platform/processOwnership';
+import {
+  getLatestDiagnosisSummary,
+  hasMainActivity,
+  resetMainActivity,
+  STALL_ATTRIBUTION_LAG_MS,
+  takeActivitySummary,
+} from './mainActivity';
 import { managedRuntimeStats, registerManagedInterval, type ManagedIntervalHandle } from './managedRuntime';
+
+export { STALL_ATTRIBUTION_LAG_MS, noteMainActivity, resetMainActivity, type MainActivitySummary } from './mainActivity';
 
 export interface AppProcessMetric {
   pid: number;
@@ -29,6 +39,7 @@ export interface MainPerfSample {
   processByType: Record<string, number>;
   processCpuPercent: number;
   processMemoryMb: number;
+  managedChildCount?: number;
 }
 
 export interface EventLoopReading {
@@ -40,12 +51,13 @@ export interface EventLoopReading {
 }
 
 export type PerfPressure = {
-  kind: 'memory pressure' | 'process bloat';
+  kind: 'memory pressure' | 'process bloat' | 'child process bloat';
   sample: MainPerfSample;
 };
 
 interface MainPerfMonitorDeps {
   now?: () => number;
+  wallNow?: () => number;
   sample?: () => MainPerfSample;
   eventLoop?: () => EventLoopReading;
   logger?: Pick<typeof log, 'info' | 'warn'>;
@@ -72,11 +84,13 @@ export function collectMainPerfSample(metrics: AppProcessMetric[] = app.getAppMe
     processByType,
     processCpuPercent: Math.round(processCpuPercent * 10) / 10,
     processMemoryMb: Math.round((processMemoryKb / 1024) * 10) / 10,
+    managedChildCount: getKnownManagedChildPids().length,
   };
 }
 
 export class MainPerfMonitor {
   private readonly now: () => number;
+  private readonly wallNow: () => number;
   private readonly sample: () => MainPerfSample;
   private readonly readEventLoop: () => EventLoopReading;
   private readonly logger: Pick<typeof log, 'info' | 'warn'>;
@@ -90,6 +104,7 @@ export class MainPerfMonitor {
   private lastEventWarnAt = Number.NEGATIVE_INFINITY;
   private lastMemoryWarnAt = Number.NEGATIVE_INFINITY;
   private lastProcessWarnAt = Number.NEGATIVE_INFINITY;
+  private lastChildProcessWarnAt = Number.NEGATIVE_INFINITY;
   private heapHistory: Array<{ at: number; heapUsedMb: number }> = [];
   private lastSampleAt?: number;
   private latestSample?: MainPerfSample;
@@ -97,6 +112,7 @@ export class MainPerfMonitor {
 
   constructor(deps: MainPerfMonitorDeps = {}) {
     this.now = deps.now ?? perfNow;
+    this.wallNow = deps.wallNow ?? Date.now;
     this.sample = deps.sample ?? (() => collectMainPerfSample());
     this.logger = deps.logger ?? log;
     this.onPressure = deps.onPressure;
@@ -165,14 +181,17 @@ export class MainPerfMonitor {
     )) {
       if (now - this.lastEventWarnAt >= PERF_THROTTLE_MS.mainEventLoop) {
         this.lastEventWarnAt = now;
+        const activity = eventLoop.maxMs >= STALL_ATTRIBUTION_LAG_MS ? takeActivitySummary() : undefined;
         this.logger.warn('perf.main', 'event loop stall', {
           maxLagMs: round(eventLoop.maxMs),
           p95LagMs: round(eventLoop.p95Ms),
           elu: round(eventLoop.elu),
           ...(eventLoop.eluUnavailable ? { eluUnavailable: true } : {}),
+          ...(activity ? { activity } : {}),
         });
       }
     }
+    if (hasMainActivity()) resetMainActivity();
 
     const heapBudget = PERF_BUDGETS['main.heapUsed'];
     const firstHeap = this.heapHistory[0];
@@ -189,6 +208,8 @@ export class MainPerfMonitor {
         this.logger.warn('perf.main', 'memory pressure', { ...sample, growthMb: round(growthMb), growthWindowMs: PERF_MAIN_SAMPLE_MS * (heapBudget.growthSamples - 1) });
       }
     }
+    // 仅按 Electron 进程数越线触发 process bloat：正常内置浏览器 11–13 个 Tab 工作集即可占 2.3–4.8GB，
+    // 按 processMemoryMb >= 2048MB 触发在 Windows 1.3.3 实测产生 495 次误报。
     if (sample.processCount >= PERF_BUDGETS['main.processCount'].warnCount) {
       this.onPressure?.({ kind: 'process bloat', sample });
       if (now - this.lastProcessWarnAt >= PERF_THROTTLE_MS.mainPressure) {
@@ -196,10 +217,21 @@ export class MainPerfMonitor {
         this.logger.warn('perf.main', 'process bloat', { ...sample });
       }
     }
+    const managedChildCount = sample.managedChildCount ?? getKnownManagedChildPids().length;
+    if (managedChildCount >= PERF_BUDGETS['main.managedChildCount'].warnCount) {
+      const childSample: MainPerfSample =
+        sample.managedChildCount === undefined ? { ...sample, managedChildCount } : sample;
+      this.onPressure?.({ kind: 'child process bloat', sample: childSample });
+      if (now - this.lastChildProcessWarnAt >= PERF_THROTTLE_MS.mainPressure) {
+        this.lastChildProcessWarnAt = now;
+        this.logger.warn('perf.main', 'child process bloat', { ...childSample });
+      }
+    }
 
     if (now - this.lastWindowAt >= PERF_WINDOW_MS) {
       const lag = this.lagP95.flush(now);
       const max = this.lagMax.flush(now);
+      const lastDiag = getLatestDiagnosisSummary(this.wallNow());
       this.logger.info('perf.main', 'window', {
         elapsedMs: now - this.lastWindowAt,
         eventLoop: {
@@ -210,6 +242,10 @@ export class MainPerfMonitor {
           ...(eventLoop.eluUnavailable ? { eluUnavailable: true } : {}),
         },
         ...sample,
+        managedChildCount: getKnownManagedChildPids().length,
+        ...(lastDiag
+          ? { lastDiagChild: { count: lastDiag.childCount, memMb: lastDiag.childMemMb, at: lastDiag.at } }
+          : {}),
         managed: managedRuntimeStats(),
       });
       this.lastWindowAt = now;

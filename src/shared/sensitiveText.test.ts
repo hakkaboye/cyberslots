@@ -101,4 +101,30 @@ describe('maskSensitiveInlineText', () => {
     const safeCut = '{"message":"normal diagnostic message truncated';
     expect(maskSensitiveInlineText(safeCut)).toBe(safeCut);
   });
+
+  it('最前置 URL 凭据规则：不泄露首四位、兼容 HTTPS:// 与含 =/@ 密码、不误伤 query、防 ReDoS', () => {
+    expect(maskSensitiveInlineText('remote: https://alice:secret123@github.com/org/repo.git')).toBe(
+      'remote: https://***@github.com/org/repo.git',
+    );
+    expect(maskSensitiveInlineText('HTTPS://user:password=foo@example.com/r.git')).toBe(
+      'HTTPS://***@example.com/r.git',
+    );
+    expect(maskSensitiveInlineText('https://user:p@ssword@example.com/repo.git')).toBe(
+      'https://***@example.com/repo.git',
+    );
+    // query 里的邮箱不被误伤
+    expect(maskSensitiveInlineText('https://example.com/page?email=a@b.com')).toBe(
+      'https://example.com/page?email=a@b.com',
+    );
+    // 新增前缀（github_pat_ / glpat- / npm_ / hf_）
+    expect(maskSensitiveInlineText('err github_pat_1234567890')).toBe('err gith*****************');
+    expect(maskSensitiveInlineText('err glpat-abcdefgh1234')).toBe('err glpa**************');
+    expect(maskSensitiveInlineText('err npm_abcdefgh1234')).toBe('err npm_************');
+    expect(maskSensitiveInlineText('err hf_abcdefgh1234')).toBe('err hf_a***********');
+    // ReDoS 边界：10k 重复字符毫秒级返回
+    const nasty = `https://${'a'.repeat(10_000)}`;
+    const t0 = Date.now();
+    expect(maskSensitiveInlineText(nasty)).toBe(nasty);
+    expect(Date.now() - t0).toBeLessThan(100);
+  });
 });

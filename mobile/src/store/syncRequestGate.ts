@@ -47,6 +47,8 @@ function makeLaneState(authoritativeEpoch?: string): LaneGateState {
 export class SyncRequestGate {
   private resetGen = 0;
   private authoritativeEpoch: string | undefined;
+  private lastEpochChangeAt = 0;
+  private readonly pullStartedAt = new WeakMap<PullToken, number>();
   private readonly lanes = new Map<RemoteSyncLane, LaneGateState>();
 
   private laneOf(lane: RemoteSyncLane): LaneGateState {
@@ -62,6 +64,20 @@ export class SyncRequestGate {
     return this.authoritativeEpoch;
   }
 
+  getResetGen(): number {
+    return this.resetGen;
+  }
+
+  /** 最近一次同主机权威 `hostEpoch` 换代（重启）时刻；换主机/解绑 `resetAll` 后归零。 */
+  getEpochChangedAt(): number {
+    return this.lastEpochChangeAt;
+  }
+
+  /** 读取 `beginPull` 发起时刻（WeakMap 侧表，保持 `PullToken` 字段形态不变）。 */
+  getPullStartedAt(token: PullToken | undefined): number | undefined {
+    return token ? this.pullStartedAt.get(token) : undefined;
+  }
+
   getCursor(lane: RemoteSyncLane): RemoteSyncCursorState {
     return this.laneOf(lane).cursor;
   }
@@ -74,7 +90,9 @@ export class SyncRequestGate {
   setAuthoritativeEpoch(epoch: string | undefined): void {
     if (!epoch) return;
     if (this.authoritativeEpoch === epoch) return;
+    const hadPrior = this.authoritativeEpoch !== undefined;
     this.authoritativeEpoch = epoch;
+    if (hadPrior) this.lastEpochChangeAt = Date.now();
     for (const laneState of this.lanes.values()) {
       const switched = switchSyncEpoch(laneState.cursor, epoch, { authoritative: true });
       if (switched.changed) {
@@ -88,6 +106,7 @@ export class SyncRequestGate {
   resetAll(): void {
     this.resetGen += 1;
     this.authoritativeEpoch = undefined;
+    this.lastEpochChangeAt = 0;
     this.lanes.clear();
   }
 
@@ -97,7 +116,9 @@ export class SyncRequestGate {
     state.nextGen += 1;
     const gen = state.nextGen;
     state.activePullPins.set(gen, new Set());
-    return { lane, scopeKey, gen, resetGen: this.resetGen };
+    const token: PullToken = { lane, scopeKey, gen, resetGen: this.resetGen };
+    this.pullStartedAt.set(token, Date.now());
+    return token;
   }
 
   /** Checks whether `token` is still current with respect to `resetAll()` and legacy order. */

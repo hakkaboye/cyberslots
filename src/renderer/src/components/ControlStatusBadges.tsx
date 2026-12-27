@@ -23,6 +23,8 @@ import {
 
 import type { BrowserPanelState, ComputerPanelState } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
+import { resolveActiveChatSessionId } from '../store/shellRoute';
 import { showToast } from '../store/toastStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -377,7 +379,8 @@ export function ControlStatusBadges(): JSX.Element {
   const browser = useChatStore((s) => s.browser);
   const computer = useChatStore((s) => s.computer);
   const sessions = useChatStore((s) => s.sessions);
-  const activeSessionId = useChatStore((s) => s.activeSessionId);
+  const activeRaceId = useRaceStore((s) => s.activeRaceId);
+  const activeChatSessionId = useChatStore((s) => resolveActiveChatSessionId(s, activeRaceId));
   const computerUseMode = useChatStore((s) => s.settings?.computerUseMode ?? 'foreground');
 
   const showBrowser = shouldShowBrowserControlBadge(browser);
@@ -490,7 +493,7 @@ export function ControlStatusBadges(): JSX.Element {
     modeLabel: computerUseMode === 'background' ? t('controlModeBackground') : t('controlModeForeground'),
     sessionId: showOwnerNote ? ownerNavSessionId : undefined,
     sessionNote: computerSessionNote,
-    sessionClickable: Boolean(showOwnerNote && ownerNavSessionId && ownerNavSessionId !== activeSessionId),
+    sessionClickable: Boolean(showOwnerNote && ownerNavSessionId && ownerNavSessionId !== activeChatSessionId),
     startLabel: t('computerStart'),
     onStart: () => runEnsureAction(() => window.cyberslots.computerEnsure(), computerTitle, t),
     onStop: () => runStopAction(() => window.cyberslots.computerStop(), computerTitle, t),

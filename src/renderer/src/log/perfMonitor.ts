@@ -1,5 +1,6 @@
 import {
   PERF_BUDGETS,
+  PERF_MAX_WINDOW_KEYS,
   PERF_RENDERER_PROJECTOR_WINDOW_MS,
   PERF_SLOW_OPS_PER_WINDOW,
   PERF_THROTTLE_MS,
@@ -206,10 +207,20 @@ export class RendererPerfMonitor {
   }
 }
 
+type StateSetFn<S> = (partial: Partial<S> | ((state: S) => Partial<S>)) => void;
+const rawSetByWrapper = new WeakMap<object, unknown>();
+
+/** 还原由 `projectorPerfTracker.wrapSet` 包装的原始 store `set`，供异步节流写回（如 `scheduleActivityFlush`）解耦投影器同步批计数。 */
+export function unwrapProjectorSet<T extends (...args: never[]) => unknown>(set: T): T {
+  return (rawSetByWrapper.get(set) as T | undefined) ?? set;
+}
+
 export class ProjectorPerfTracker {
   private startedAt?: number;
   private envelopes = 0;
   private sets = 0;
+  private batches = 0;
+  private activeSessions = new Set<string>();
   private rehydrates = { gap: 0, digestMismatch: 0, missingAnchor: 0 };
   private flushTimer?: ReturnType<typeof setInterval>;
 
@@ -230,42 +241,109 @@ export class ProjectorPerfTracker {
 
   noteEnvelopes(count: number): void {
     if (!perfLoggingEnabled()) return;
-    this.envelopes += Math.max(0, count);
     this.flushIfNeeded();
+    this.envelopes += Math.max(0, count);
+  }
+
+  noteBatch(sessionIds?: string | Iterable<string>, envelopeCount?: number): void {
+    if (!perfLoggingEnabled()) return;
+    this.flushIfNeeded();
+    this.batches += 1;
+    if (envelopeCount !== undefined) this.envelopes += Math.max(0, envelopeCount);
+    if (typeof sessionIds === 'string') {
+      if (sessionIds && this.activeSessions.size < PERF_MAX_WINDOW_KEYS) this.activeSessions.add(sessionIds);
+    } else if (sessionIds) {
+      for (const id of sessionIds) {
+        if (this.activeSessions.size >= PERF_MAX_WINDOW_KEYS) break;
+        if (id) this.activeSessions.add(id);
+      }
+    }
   }
 
   noteSet(count = 1): void {
     if (!perfLoggingEnabled()) return;
-    this.sets += Math.max(0, count);
     this.flushIfNeeded();
+    this.sets += Math.max(0, count);
+  }
+
+  /** 包装 Zustand `set`：函数式 updater 短路返回原状态引用（`Object.is(next, s)`）时不计入有效广播次数。 */
+  wrapSet<S>(baseSet: StateSetFn<S>): StateSetFn<S> {
+    const raw = unwrapProjectorSet(baseSet);
+    const wrapped: StateSetFn<S> = (partial) => {
+      if (typeof partial !== 'function') {
+        this.noteSet();
+        raw(partial);
+        return;
+      }
+      let changed = false;
+      raw((s) => {
+        const next = partial(s);
+        if (!Object.is(next, s)) changed = true;
+        return next;
+      });
+      if (changed) this.noteSet();
+    };
+    rawSetByWrapper.set(wrapped, raw);
+    return wrapped;
   }
 
   noteRehydrate(reason: RehydrateReason): void {
     if (!perfLoggingEnabled()) return;
-    this.rehydrates[reason] += 1;
     this.flushIfNeeded();
+    this.rehydrates[reason] += 1;
   }
 
-  snapshot(): { envelopes: number; sets: number; rehydrates: Record<RehydrateReason, number> } {
-    return { envelopes: this.envelopes, sets: this.sets, rehydrates: { ...this.rehydrates } };
+  snapshot(): {
+    envelopes: number;
+    sets: number;
+    batches: number;
+    activeSessions: number;
+    rehydrates: Record<RehydrateReason, number>;
+  } {
+    return {
+      envelopes: this.envelopes,
+      sets: this.sets,
+      batches: this.batches,
+      activeSessions: this.activeSessions.size,
+      rehydrates: { ...this.rehydrates },
+    };
+  }
+
+  resetForTest(): void {
+    this.startedAt = undefined;
+    this.envelopes = 0;
+    this.sets = 0;
+    this.batches = 0;
+    this.activeSessions.clear();
+    this.rehydrates = { gap: 0, digestMismatch: 0, missingAnchor: 0 };
   }
 
   private flushIfNeeded(): void {
     if (!perfLoggingEnabled()) return;
     const now = this.now();
     if (this.startedAt === undefined) this.startedAt = now;
-    if (now - this.startedAt < PERF_RENDERER_PROJECTOR_WINDOW_MS) return;
+    const windowMs = now - this.startedAt;
+    if (windowMs < PERF_RENDERER_PROJECTOR_WINDOW_MS) return;
+    const budget = PERF_BUDGETS['renderer.projectorStorm'];
+    const scale = Math.max(1, windowMs / PERF_RENDERER_PROJECTOR_WINDOW_MS);
     const forced = this.rehydrates.gap + this.rehydrates.digestMismatch + this.rehydrates.missingAnchor;
     const ratio = this.sets > 0 ? this.envelopes / this.sets : this.envelopes;
-    if (
-      this.sets >= PERF_BUDGETS['renderer.projectorStorm'].warnSetCount ||
-      (this.envelopes >= PERF_BUDGETS['renderer.projectorStorm'].warnEnvelopeRatio && ratio <= 1) ||
-      forced >= PERF_BUDGETS['renderer.projectorStorm'].warnRehydrateCount
-    ) {
+    const setsPerBatch = this.batches > 0 ? this.sets / this.batches : 0;
+    const forcedStorm = forced >= budget.warnRehydrateCount;
+    const batchingBroken =
+      (this.sets >= budget.warnLowRatioSetCount * scale && ratio < budget.warnMaxEnvelopePerSet) ||
+      (this.batches > 0 &&
+        setsPerBatch > budget.warnSetsPerBatch &&
+        this.sets >= budget.warnBatchBreakSetCount * scale);
+    const overFrameCap = this.sets >= budget.warnSetCount * scale;
+    if (forcedStorm || batchingBroken || overFrameCap) {
       this.logger.warn('perf.renderer', 'projector storm', {
-        windowMs: now - this.startedAt,
+        windowMs,
         sets: this.sets,
         envelopes: this.envelopes,
+        batches: this.batches,
+        setsPerBatch: Math.round(setsPerBatch * 10) / 10,
+        activeSessions: this.activeSessions.size,
         envelopePerSet: Math.round(ratio * 10) / 10,
         forcedRehydrates: forced,
         ...this.rehydrates,
@@ -274,6 +352,8 @@ export class ProjectorPerfTracker {
     this.startedAt = now;
     this.envelopes = 0;
     this.sets = 0;
+    this.batches = 0;
+    this.activeSessions.clear();
     this.rehydrates = { gap: 0, digestMismatch: 0, missingAnchor: 0 };
   }
 }

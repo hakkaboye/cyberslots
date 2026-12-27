@@ -114,6 +114,19 @@ export function isOpencodeMcpLikeTool(
   return mapToolKind(tool) === 'other';
 }
 
+function firstNonBlank(...vals: unknown[]): string | undefined {
+  for (const v of vals) if (typeof v === 'string' && v.trim()) return v;
+  return undefined;
+}
+
+/** 工具开卡主体候选：命令类（`mapToolKind === 'execute'`，即 bash/shell）优先取 `input.command`，
+ *  跳过仅含空白的候选，避免 `command: '   '` 吞掉 `input.description` 回落。 */
+export function opencodeToolSubject(tool: string, input: Json): string | undefined {
+  return mapToolKind(tool) === 'execute'
+    ? firstNonBlank(input.command, input.description, input.pattern, input.path)
+    : firstNonBlank(input.description, input.command, input.pattern, input.path);
+}
+
 /** 工具入参 → 卡片内容（v2 的入参是结构化对象，没有 v1 的 state.metadata）。 */
 export function toolInputContent(
   tool: string,
@@ -121,7 +134,7 @@ export function toolInputContent(
   opts?: { readonly isMcpTool?: (name: string) => boolean },
 ): ToolCallContent | undefined {
   const c: ToolCallContent = {};
-  if (typeof input.command === 'string') c.text = input.command;
+  if (typeof input.command === 'string' && input.command.trim()) c.command = input.command;
   else if (typeof input.content === 'string' && /write/i.test(tool)) c.text = input.content;
   if (typeof input.matches === 'number') c.matches = input.matches;
   if (isOpencodeMcpLikeTool(tool, opts?.isMcpTool)) {

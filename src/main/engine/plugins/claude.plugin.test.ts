@@ -14,7 +14,7 @@ vi.mock('../claude/ClaudeAdapter', () => ({
 }));
 
 vi.mock('../builtinMcp', () => ({
-  mergeClaudeMcpConfigs: () => ({ path: undefined, serverNames: [] }),
+  mergeClaudeMcpConfigs: () => ({ path: undefined, ownedPath: undefined, serverNames: [] }),
 }));
 
 import type { AppSettings } from '@shared/types';

@@ -234,8 +234,10 @@ describe('renderItemEqual（worked 行额外比 key / 耗时 / 内层递归身�
     expect(renderItemEqual(inner, { type: 'msg', msg: a })).toBe(false);
   });
 
-  it('key / 耗时 / 阶段数 / 内层条数任一不同 → 不等', () => {
+  it('key / anchorId / 耗时 / 阶段数 / 内层条数任一不同 → 不等', () => {
     expect(renderItemEqual(inner, { ...inner, key: '2#0' })).toBe(false);
+    expect(renderItemEqual(inner, { ...inner, anchorId: 'te-2' })).toBe(false);
+    expect(renderItemEqual({ ...inner, anchorId: 'te-1' }, { ...inner, anchorId: 'te-1' })).toBe(true);
     expect(renderItemEqual(inner, { ...inner, durationMs: 2000 })).toBe(false);
     expect(renderItemEqual(outer, { ...outer, stageCount: 3 })).toBe(false);
     expect(renderItemEqual(inner, { ...inner, items: [] })).toBe(false);

@@ -2,6 +2,12 @@ import { mkdirSync } from 'node:fs';
 import { mkdir as mkdirAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { isCustomAcpEngine } from '@shared/engines';
+import {
+  assertCustomAcpReadyForRuntime,
+  ensureSessionStartTrust,
+  isLiveNonResumableCustomAcp,
+} from './sessionCustomAcpGuards';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
@@ -39,7 +45,7 @@ import {
   tryActivateAntigravitySlot,
   type AntigravitySlotModelFallback,
 } from '../engineCatalogFacade';
-import { asContextWindowAware, type FacetedEngineAdapter } from '../EngineAdapter';
+import { asContextWindowAware, asStandbyPoolDetachable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
@@ -65,6 +71,19 @@ import {
 } from './sessionHandshakeMachine';
 import { pruneTurnSlotsBeforeEpoch, type InFlightTurnStore } from './inFlightTurnTracker';
 import {
+  buildRuntimeReadyLogPayload,
+  canSuspendAdapterCore,
+  captureStartEnqueueSnapshot,
+  isStartEnqueueStillCurrent,
+  isWarmUpBlockedByModelFailures,
+  SessionStartGate,
+  selectIdleAdaptersForAntigravitySlot,
+  selectIdleAdaptersToSuspend,
+  shouldDetachStandbyOnPressure,
+  shouldEvictOnSuspend,
+  type StartEnqueueSnapshot,
+} from './sessionStartGate';
+import {
   ADAPTER_DISPOSE_WAIT_MS,
   assertSpawnCwd,
   type EngineHandoverReceipt,
@@ -86,6 +105,7 @@ export interface RuntimeLifecycleHost {
         | 'hasSlot'
         | 'isLoggedOut'
         | 'isSlotUsable'
+        | 'isAutoSwitchExcluded'
         | 'hasRestrictedSlot'
         | 'pickBalancedSlot'
         | 'pickUsableSlot'
@@ -107,6 +127,9 @@ export interface RuntimeLifecycleHost {
   readonly closingSessions: Set<string>;
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: Set<string>;
+  readonly worktreeOpsBusy?: ReadonlySet<string>;
+  readonly seedInflight?: { has(id: string): boolean };
+  turnRetryOf?: (sessionId: string) => unknown;
   readonly adapterDisposals: Map<string, Promise<void>>;
   readonly turnIdBase: Map<string, number>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
@@ -122,8 +145,12 @@ export interface RuntimeLifecycleHost {
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly goalStatus: Map<string, GoalInfo['status']>;
   readonly runtimeWireRecorders: Map<string, unknown>;
+  /** 适配器换代/销毁时推进直连 MCP 会话代次水位并吊销旧代租约（0 分支必选回调）。 */
+  onAdapterEpochBumped: (sessionId: string, nextEpoch: number) => void;
   isShuttingDown: () => boolean;
   setShuttingDown: (value: boolean) => void;
+  isDesktopActiveSession?: (sessionId: string) => boolean;
+  disposeStandbyPools?: () => Promise<void>;
   isDispatching: (sessionId: string) => boolean;
   hasPendingDispatchAbort: (sessionId: string) => boolean;
   hasPendingWork?: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
@@ -185,24 +212,33 @@ export interface RuntimeLifecycleHost {
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
   };
   readonly trust: {
-    isTrusted: (engine: EngineId, cwd: string) => Promise<{ trusted: boolean }>;
-    confirm: (engine: EngineId, cwd: string) => Promise<unknown>;
+    isTrusted: (engine: EngineId, cwd: string, profileId?: string) => Promise<{ trusted: boolean }>;
+    confirm: (engine: EngineId, cwd: string, profileId?: string) => Promise<unknown>;
   };
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
-  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
   refreshOmpCatalog: () => Promise<{ models?: Array<{ slug: string }> } | null | undefined>;
 }
 
-/** 引擎运行时生命周期：懒唤醒、并发/节流启动、模型自愈、空闲挂起与优雅退出。 */
+export type WarmUpOutcome = 'already-resident' | 'started' | 'skipped' | 'failed';
+
+export interface StartRuntimeOuterTiming {
+  readonly outerStartTs: number;
+  readonly preflightMs: number;
+  readonly queueMs: number;
+  readonly gapMs: number;
+}
+
+/** 引擎运行时生命周期：懒唤醒、按引擎分档并发/节流启动、模型自愈、按成本空闲挂起与优雅退出。 */
 export class SessionRuntimeLifecycle {
   private static readonly SPAWN_MIN_GAP_MS = 800;
   private readonly MAX_CONCURRENT_SPAWNS = 2;
+  private readonly MAX_CONCURRENT_LIGHT_STARTS = 6;
   private readonly MAX_RESIDENT_ADAPTERS = 6;
-  private readonly ADAPTER_IDLE_TTL_MS = 10 * 60 * 1000;
-  private activeSpawns = 0;
-  private spawnQueue: Array<() => void> = [];
+  private readonly MAX_RESIDENT_SHARED_HOST_ADAPTERS = 16;
+  private readonly startGate = new SessionStartGate(this.MAX_CONCURRENT_SPAWNS, this.MAX_CONCURRENT_LIGHT_STARTS);
   private lastSpawnAt = 0;
   private readonly bgReconciler = new BackgroundLivenessReconciler();
   private readonly handshakes = new SessionHandshakeMachine();
@@ -312,15 +348,26 @@ export class SessionRuntimeLifecycle {
     await this.trackStarting(s, this.host.startRuntime(s, opts));
   }
 
-  async warmUp(sessionId: string): Promise<void> {
+  async warmUpDetailed(sessionId: string): Promise<WarmUpOutcome> {
     await this.host.agyRecovery.pending(sessionId);
     const s = this.host.sessions.get(sessionId);
-    if (!s || s.adapter || !isKnownEngineId(s.meta.engine)) return;
-    if (s.modelFailureCount && s.meta.modelId) {
-      const limit = this.host.supportsModelNotFoundHeal(s.meta.engine) ? 2 : 1;
-      if ((s.modelFailureCount.get(s.meta.modelId) ?? 0) >= limit) return;
+    if (!s || !isKnownEngineId(s.meta.engine)) return 'skipped';
+    if (s.adapter) return 'already-resident';
+    // 自定义 ACP 跳过后台冷启：仅首条用户消息触发按需启动（避免未信任/不可恢复会话在预热期折成 failed）。
+    if (isCustomAcpEngine(s.meta.engine)) return 'skipped';
+    if (isWarmUpBlockedByModelFailures(s, this.host.supportsModelNotFoundHeal(s.meta.engine))) {
+      return 'skipped';
     }
-    await this.host.ensureRuntime(s).catch(() => undefined);
+    try {
+      await this.host.ensureRuntime(s);
+      return s.adapter ? 'started' : 'skipped';
+    } catch {
+      return 'failed';
+    }
+  }
+
+  async warmUp(sessionId: string): Promise<void> {
+    await this.warmUpDetailed(sessionId);
   }
 
   private assertStartRuntimeAllowed(s: LiveSession): void {
@@ -346,6 +393,16 @@ export class SessionRuntimeLifecycle {
     }
   }
 
+  private startEnqueueCurrent(s: LiveSession, snapshot: StartEnqueueSnapshot): boolean {
+    return isStartEnqueueStillCurrent({
+      session: s,
+      currentSession: this.host.sessions.get(s.meta.id),
+      isShuttingDown: this.host.isShuttingDown(),
+      isClosing: this.host.closingSessions.has(s.meta.id),
+      snapshot,
+    });
+  }
+
   async startRuntime(s: LiveSession, opts?: { unattendedAuto?: boolean }): Promise<void> {
     this.assertStartRuntimeAllowed(s);
     if (!isKnownEngineId(s.meta.engine)) {
@@ -356,7 +413,10 @@ export class SessionRuntimeLifecycle {
         ),
       );
     }
+    assertCustomAcpReadyForRuntime(s.meta, Boolean(s.adapter));
     const startTs = Date.now();
+    // 在任何 await / 排队之前捕获代际与关闭态边界，防等待 StartGate 期间会话被 close 后仍把旧启动拉起。
+    const enqueueSnapshot = captureStartEnqueueSnapshot(s);
     this.noteAdapterUse(s);
     const startCtx: { unattendedAuto?: boolean } =
       opts?.unattendedAuto !== undefined ? { unattendedAuto: opts.unattendedAuto } : {};
@@ -378,22 +438,48 @@ export class SessionRuntimeLifecycle {
         }
         throw err;
       }
-      if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await this.host.trust.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
-        if (this.host.settings.get().workspaceAutoTrust) await this.host.trust.confirm(s.meta.engine, s.meta.cwd);
-        else throw this.host.createUntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
+      await ensureSessionStartTrust({
+        meta: s.meta,
+        isScratchChatDir: this.isScratchChatDir(s.meta),
+        workspaceAutoTrust: this.host.settings.get().workspaceAutoTrust,
+        isTrusted: (eng, cwd, pid) => this.host.trust.isTrusted(eng, cwd, pid),
+        confirm: (eng, cwd, pid) => this.host.trust.confirm(eng, cwd, pid),
+        createUntrustedError: (eng, cwd, pid) => this.host.createUntrustedWorkspaceError(eng, cwd, pid),
+      });
+      if (!this.startEnqueueCurrent(s, enqueueSnapshot)) {
+        log.info('session', 'engine runtime start cancelled during preflight', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+        });
+        return;
       }
-      if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
-        await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
-      }
-      const gapMs = this.lastSpawnAt + SessionRuntimeLifecycle.SPAWN_MIN_GAP_MS - Date.now();
-      if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
-      this.lastSpawnAt = Date.now();
-      this.activeSpawns += 1;
+      const preflightMs = Date.now() - startTs;
+      const permit = await this.startGate.acquire({
+        engine: s.meta.engine,
+        minHeavyGapMs: SessionRuntimeLifecycle.SPAWN_MIN_GAP_MS,
+        getLastHeavySpawnAt: () => this.lastSpawnAt,
+        setLastHeavySpawnAt: (ts) => {
+          this.lastSpawnAt = ts;
+        },
+      });
       try {
-        await this.startRuntimeInner(s, 1, 2, 2, startCtx);
+        if (!this.startEnqueueCurrent(s, enqueueSnapshot)) {
+          log.info('session', 'engine runtime start cancelled while queued', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+            queueMs: permit.queueMs,
+            gapMs: permit.gapMs,
+          });
+          return;
+        }
+        await this.startRuntimeInner(s, 1, 2, 2, startCtx, {
+          outerStartTs: startTs,
+          preflightMs,
+          queueMs: permit.queueMs,
+          gapMs: permit.gapMs,
+        });
       } finally {
-        this.activeSpawns -= 1;
-        this.spawnQueue.shift()?.();
+        permit.release();
       }
     } finally {
       if (this.activeStarts.get(s.meta.id) === startCtx) {
@@ -408,6 +494,7 @@ export class SessionRuntimeLifecycle {
     agySwitchBudget = 2,
     desiredSwitchBudget = 2,
     opts?: { unattendedAuto?: boolean },
+    outerTiming?: StartRuntimeOuterTiming,
   ): Promise<void> {
     this.assertStartRuntimeAllowed(s);
     if (s.desiredModel && s.desiredModel !== s.meta.modelId && desiredSwitchBudget > 0) {
@@ -451,7 +538,7 @@ export class SessionRuntimeLifecycle {
         s.meta.engineSessionId &&
         !s.meta.forkPendingFromId &&
         !s.meta.nativeHandoverPending &&
-        this.host.isMissingResumeTarget(s.meta.engine, s.meta.engineSessionId)
+        this.host.isMissingResumeTarget(s.meta.engine, s.meta.engineSessionId, s.meta.cwd)
       ) {
         log.warn('session', 'resume target transcript missing — starting fresh with seeded history', {
           sessionId: s.meta.id,
@@ -459,14 +546,18 @@ export class SessionRuntimeLifecycle {
         });
         s.meta.engineSessionId = undefined;
       }
+      const tFacts = Date.now();
       const startupFacts = await this.host.messageStore.readStartupFactsAsync(
         s.meta.id,
         (candidate) => isUsageSeedScanCandidate(candidate, s.meta.contextWindow),
       );
+      const startupFactsMs = Date.now() - tFacts;
       const prevAgySlot = s.meta.antigravityAccountSlot;
       const prevEffort = s.meta.effort;
       const buildMeta: SessionMeta = { ...s.meta };
+      const tBuild = Date.now();
       adapter = await this.host.buildAdapter(buildMeta, buildMeta.engineSessionId, startupFacts, epochAtStart);
+      const buildMs = Date.now() - tBuild;
       if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
         log.info('session', 'engine runtime start raced reset, disposing', {
           sessionId: s.meta.id,
@@ -509,8 +600,11 @@ export class SessionRuntimeLifecycle {
       let engineSessionId: string | undefined;
       let pendingModelsUpdate: Extract<EngineEvent, { type: 'models.update' }> | undefined;
       let pendingThinkingUpdate: Extract<EngineEvent, { type: 'thinking.update' }> | undefined;
+      const tAdapterStart = Date.now();
+      let adapterStartMs = 0;
       try {
         ({ engineSessionId } = await adapter.start());
+        adapterStartMs = Date.now() - tAdapterStart;
         await attestReadOnlyAndAnnounce(s, wasResume ? 'restore' : 'start', (id, ev) => this.host.forward(id, ev));
       } finally {
         const flushed = this.handshakes.takeStartupBuffers(s, epochAtStart);
@@ -595,13 +689,24 @@ export class SessionRuntimeLifecycle {
       this.handshakes.markReady(s.meta.id, genAtStart, epochAtStart);
       s.meta.status = 'idle';
       this.host.persistMetas();
-      log.info('session', 'engine runtime ready', {
-        sessionId: s.meta.id,
-        engine: s.meta.engine,
-        engineSessionId,
-        resumed: wasResume,
-        ms: Date.now() - startTs,
-      });
+      const readyNow = Date.now();
+      log.info(
+        'session',
+        'engine runtime ready',
+        buildRuntimeReadyLogPayload({
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+          engineSessionId,
+          // continuedSession 已内含 !!priorEngineSessionId（即 wasResume），避免多计 branches。
+          resumed: continuedSession,
+          startTs,
+          readyNow,
+          outerTiming,
+          startupFactsMs,
+          buildMs,
+          adapterStartMs,
+        }),
+      );
 
       if (s.modelFailureCount && s.meta.modelId) {
         s.modelFailureCount.delete(s.meta.modelId);
@@ -705,6 +810,7 @@ export class SessionRuntimeLifecycle {
           agyHealed === 'slot-switched' ? Math.max(0, agySwitchBudget - 1) : agySwitchBudget,
           desiredAction === 'retry' ? desiredSwitchBudget - 1 : desiredSwitchBudget,
           opts,
+          outerTiming,
         );
       }
       if (
@@ -756,6 +862,7 @@ export class SessionRuntimeLifecycle {
     this.host.userStopPending.delete(s.meta.id);
     this.host.userStopPendingOpenTurn?.delete(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+    this.host.onAdapterEpochBumped(s.meta.id, s.adapterEpoch);
     pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
     if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
       this.handshakes.markClosed(s.meta.id, s);
@@ -897,38 +1004,28 @@ export class SessionRuntimeLifecycle {
     if (meta.cwd) await assertSpawnCwd(meta.cwd);
   }
 
-  canSuspendAdapter(s: LiveSession): boolean {
-    if (!s.adapter || s.starting) return false;
-    if (s.meta.status !== 'idle') return false;
+  canSuspendAdapter(s: LiveSession, ignoreDesktopFocus = false): boolean {
+    // 非可恢复自定义 ACP 活会话豁免空闲驱逐，防止按 LRU 回收后用户正在使用的对话被永久锁成只读（P1-4）。
+    if (isLiveNonResumableCustomAcp(s.meta)) return false;
     const id = s.meta.id;
-    if (this.handshakes.isStartingOrHandovering(id)) return false;
-    if (!sessionPolicyFor(s.meta).suspendable) return false;
-    if (this.host.isDispatching(id)) return false;
-    if (this.host.hasPendingDispatchAbort(id)) return false;
-    if (this.host.hasPendingSteer(id)) return false;
-    if (this.host.steerEcho.hasPending(id)) return false;
-    if (this.host.undoingSessions.has(id)) return false;
-    if (this.host.compactingSessions?.has(id)) return false;
-    if (this.host.turnOpen.has(id)) return false;
-    if (this.host.goalStatus.get(id) && this.host.goalStatus.get(id) !== 'complete') return false;
-    if (
-      projectBackgroundActivity({
+    return canSuspendAdapterCore(this.host, s, {
+      ignoreDesktopFocus,
+      isDesktopActive: this.host.isDesktopActiveSession?.(id) === true,
+      isHandovering: this.handshakes.isStartingOrHandovering(id),
+      suspendablePolicy: sessionPolicyFor(s.meta).suspendable,
+      bgAnyActive: projectBackgroundActivity({
         bgAlive: s.bgAlive,
         bgPending: s.bgPending,
         tasks: s.bgTasks?.snapshot().tasks,
-      }).anyActive
-    ) return false;
-    if (this.host.hasActiveSwarm?.(id)) return false;
-    if (this.host.messageStore.isResident(id)) {
-      const msgs = this.host.getMessages(id);
-      if (
-        hasUnsettledToolCards(msgs) ||
-        keepsAdapterResident(msgs.filter((m) => m.kind === 'ask_user' || m.kind === 'permission'))
-      ) {
-        return false;
-      }
-    }
-    return true;
+      }).anyActive,
+      hasUnsettledTools: hasUnsettledToolCards,
+      keepsResident: (msgs) =>
+        keepsAdapterResident(
+          msgs.filter((m): m is Extract<typeof m, { kind: 'ask_user' | 'permission' }> =>
+            m.kind === 'ask_user' || m.kind === 'permission',
+          ),
+        ),
+    });
   }
 
   sweepIdleAdapters(): void {
@@ -937,25 +1034,21 @@ export class SessionRuntimeLifecycle {
       isHandovering: (sessionId) => this.host.agyRecovery.isHandovering?.(sessionId) === true,
       onBackgroundCleared: this.host.onBackgroundCleared,
     });
-    const now = Date.now();
-    const idle = [...this.host.sessions.values()]
-      .filter((s) => this.canSuspendAdapter(s))
-      .sort((a, b) => a.adapterLastUsedAt - b.adapterLastUsedAt);
-    if (idle.length === 0) return;
-
-    const expired = idle.filter((s) => now - s.adapterLastUsedAt >= this.ADAPTER_IDLE_TTL_MS);
-    const totalToSuspend = Math.max(0, idle.length - this.MAX_RESIDENT_ADAPTERS);
-    const overCap = idle.slice(0, totalToSuspend);
-    const selected = new Set([...expired, ...overCap]);
+    const idle = [...this.host.sessions.values()].filter((s) => this.canSuspendAdapter(s));
+    const selected = selectIdleAdaptersToSuspend(idle, Date.now(), {
+      maxPerSession: this.MAX_RESIDENT_ADAPTERS,
+      maxSharedHost: this.MAX_RESIDENT_SHARED_HOST_ADAPTERS,
+    });
     for (const s of selected) {
       this.suspendAdapter(s, 'idle-sweep');
     }
   }
 
-  suspendAdapter(s: LiveSession, reason: string): void {
+  suspendAdapter(s: LiveSession, reason: string, opts?: { evictMode?: 'sync' | 'defer-dirty' | 'none' }): void {
     const adapter = s.adapter;
     this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
+    if (shouldDetachStandbyOnPressure(reason)) asStandbyPoolDetachable(adapter)?.suppressStandbyRecycle();
     this.handshakes.markClosed(s.meta.id, s);
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
@@ -967,6 +1060,7 @@ export class SessionRuntimeLifecycle {
       sessionId: s.meta.id,
       engine: s.meta.engine,
       reason,
+      idleMs: Math.max(0, Date.now() - s.adapterLastUsedAt),
       engineSessionId: s.meta.engineSessionId,
     });
     const id = s.meta.id;
@@ -977,7 +1071,7 @@ export class SessionRuntimeLifecycle {
       if (this.host.adapterDisposals.get(id) === tracked) this.host.adapterDisposals.delete(id);
     });
     this.host.adapterDisposals.set(id, tracked);
-    void this.host.messageStore.evict(id);
+    if (shouldEvictOnSuspend(reason, opts?.evictMode)) void this.host.messageStore.evict(id);
   }
 
   async awaitAdapterDisposal(sessionId: string): Promise<void> {
@@ -1041,6 +1135,7 @@ export class SessionRuntimeLifecycle {
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
     for (const [sessionId, s] of this.host.sessions) {
       s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+      this.host.onAdapterEpochBumped(sessionId, s.adapterEpoch);
       s.adapter = undefined;
       this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);
@@ -1053,6 +1148,7 @@ export class SessionRuntimeLifecycle {
     await this.host.usageCheckpointLedger.flush();
     await this.host.persistUsageRowCacheNow();
     await this.host.persistMetasNow();
+    await this.host.disposeStandbyPools?.().catch(() => undefined);
     await this.host.disposeAccountPool();
   }
 
@@ -1623,6 +1719,17 @@ export class SessionRuntimeLifecycle {
       await this.host.appendSystemText?.(s.meta.id, res.notice);
     }
     return 'none';
+  }
+
+  suspendIdleAdaptersForAntigravitySlot(slot: AntigravityAccountSlotId): void {
+    for (const s of selectIdleAdaptersForAntigravitySlot(
+      this.host.sessions.values(),
+      slot,
+      antigravityAccountPoolSupported,
+      (item) => this.canSuspendAdapter(item, true),
+    )) {
+      this.suspendAdapter(s, 'credentials-changed');
+    }
   }
 
   async reconcileInvalidatedAntigravitySlot(

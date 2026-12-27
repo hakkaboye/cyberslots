@@ -10,7 +10,7 @@
  *  - 列内浮层（`TurnRail` / `QuestionPin` / `BackToBottom` / `PermissionSheet`）。
  */
 
-import { useCallback, useRef, type CSSProperties, type ReactNode, type UIEventHandler } from 'react';
+import { useCallback, useRef, useState, type CSSProperties, type ReactNode, type UIEventHandler } from 'react';
 
 import type { UnifiedMessage } from '@shared/types';
 import type { StickToBottomApi } from '../../hooks/useStickToBottom';
@@ -31,7 +31,8 @@ export interface StreamViewportProps {
   messages: UnifiedMessage[];
   /** 受控滚动句柄：各宿主按自身历史/可见切片与缓存策略拥有 useStickToBottom 实例。 */
   stick: Pick<StickToBottomApi, 'scrollRef' | 'contentRef' | 'atBottom' | 'onScroll' | 'scrollToBottom' | 'interrupt'> &
-    Partial<Pick<StickToBottomApi, 'jumpToTop'>>;
+    Partial<Pick<StickToBottomApi, 'jumpToTop' | 'acknowledgePrependScroll'>>;
+  hasRestoreRatio?: boolean;
   onScroll?: UIEventHandler<HTMLDivElement>;
   onBeforeJump?: () => void;
   scrollerStyle?: CSSProperties;
@@ -39,6 +40,7 @@ export interface StreamViewportProps {
   showList?: boolean;
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
+  allowTurnChanges?: boolean;
   prependBefore?: ReactNode;
   emptyContent?: ReactNode;
   wrapList?: (list: ReactNode) => ReactNode;
@@ -55,12 +57,14 @@ export function StreamViewport({
   sessionId,
   messages,
   stick,
+  hasRestoreRatio = false,
   onScroll,
   onBeforeJump,
   scrollerStyle,
   showList,
   fetchTurnCosts = true,
   disableTranscriptHost = false,
+  allowTurnChanges = false,
   prependBefore,
   emptyContent,
   wrapList,
@@ -75,15 +79,24 @@ export function StreamViewport({
   stickInterruptRef.current = stick.interrupt;
   const stickJumpRef = useRef(stick.jumpToTop);
   stickJumpRef.current = stick.jumpToTop;
-  const onBeforeJumpRef = useRef(onBeforeJump);
-  onBeforeJumpRef.current = onBeforeJump;
+  const ensureMountedRef = useRef<(() => void) | null>(null);
+  const [mountedBatchVersion, setMountedBatchVersion] = useState(0);
+  const stickAckRef = useRef(stick.acknowledgePrependScroll);
+  stickAckRef.current = stick.acknowledgePrependScroll;
+  const handleEnsureMessageMounted = useCallback(() => {
+    ensureMountedRef.current?.();
+  }, []);
+  const handleMountedBatch = useCallback(() => {
+    setMountedBatchVersion((v) => v + 1);
+    stickAckRef.current?.({ snapToBottomIfFollowing: true });
+  }, []);
   const fallbackBeforeJump = useCallback(() => stickInterruptRef.current(), []);
+  // TurnRail / QuestionPin 均已在 jump() 顶部、onEnsureMessageMounted 之前调用 onBeforeJump={resolvedBeforeJump}，
+  // 此处仅执行滚动动作，避免双击前导中断回调。
   const handleJumpToTop = useCallback((top: number, behavior?: ScrollBehavior) => {
-    onBeforeJumpRef.current?.();
     if (stickJumpRef.current) {
       stickJumpRef.current(top, behavior);
     } else {
-      if (!onBeforeJumpRef.current) stickInterruptRef.current();
       stick.scrollRef.current?.scrollTo({ top: Math.max(0, top), behavior: behavior ?? 'smooth' });
     }
   }, [stick.scrollRef]);
@@ -124,6 +137,11 @@ export function StreamViewport({
       messages={messages}
       fetchTurnCosts={fetchTurnCosts}
       disableTranscriptHost={disableTranscriptHost}
+      progressiveMount={surface === 'main'}
+      hasRestoreRatio={hasRestoreRatio}
+      ensureMountedRef={ensureMountedRef}
+      onMountedBatch={handleMountedBatch}
+      allowTurnChanges={allowTurnChanges}
     />
   ) : null;
 
@@ -162,6 +180,8 @@ export function StreamViewport({
             compactHit={profile.turnRail.compactHit}
             onBeforeJump={resolvedBeforeJump}
             onJumpToTop={handleJumpToTop}
+            onEnsureMessageMounted={handleEnsureMessageMounted}
+            mountedBatchVersion={mountedBatchVersion}
           />
         )}
         {profile.questionPin.enabled && (
@@ -171,6 +191,8 @@ export function StreamViewport({
             scrollRef={stick.scrollRef}
             onBeforeJump={resolvedBeforeJump}
             onJumpToTop={handleJumpToTop}
+            onEnsureMessageMounted={handleEnsureMessageMounted}
+            mountedBatchVersion={mountedBatchVersion}
           />
         )}
         {profile.backToBottom.enabled && (

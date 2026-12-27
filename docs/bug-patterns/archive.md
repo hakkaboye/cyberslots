@@ -1,13 +1,23 @@
 # Bug Pattern Registry（历史归档）
 
-> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 119 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
+> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 133 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
 > 活跃模式见 [index.md](index.md)；维护规则见 [README.md](README.md)。
 > 单文件预算 ≤ 256 KB（超限后按年切分 `archive-YYYY.md`）。
 
 ## 已归档模式
 
+
 | ID | 症状 | 次数 | 域 | 修复模式 | 归档日期 | 备注 |
 |---|---|---:|---|---|---|---|
+| BP-UI-029 | 自写 CSS 类接手 Tailwind 网格时丢掉 `items-stretch`，同排卡片高度参差、卡内贴底动作区错位 | 1 | ui | 自定义网格类必须显式声明 `align-items: stretch` 并在单测里读 CSS 断言禁退回 start/center；禁假定 Grid 默认语义 | 2026-12-26 | 原状态：✅ 契约 562 + 单测锚点（`MissionControl.layout.test.tsx` CSS 静态断言 + 离屏 Electron 几何探针）；最后出现 2026-12-20；为守活跃表 ≤30 迁入归档 |
+| BP-UI-025 | 独立窗自建 Tailwind 入口漏 base 默认值与动画，`.border` 全失效、backdrop/transform 静默失效 | 1 | ui | 仅 utilities 时作用域内补 `--tw-*` 默认值 + `border-style: solid` + 缺失 keyframes，禁引全局 Preflight | 2026-12-26 | 原状态：⚠️ 观察中；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-UI-029 |
+| BP-REMOTE-009 | 解锁重连的自动对账与并发变更读取未单飞，重复重算拖住恢复 | 1 | remote | 自动 refreshAll 共享在途 Promise；同会话同目录 changesList 单飞并在 finally 释放 | 2026-12-25 | 原状态：✅ 单测锚点（remoteStore.approvalsReconcile / sessionLifecycleOpsCoordinator.changes）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | 2026-12-25 | 原状态：⚠️ 观察中；最后出现 2026-12-01；为守活跃表 ≤30 迁入归档 |
+| BP-UI-028 | 1px 流光/扫描线伪元素与紧邻行 border-t 同位叠线 | 2 | ui | `.card-sweep` 进行态紧邻下方首块条件省略 `border-t`（`showSweep && ...` 守卫），终态保留；`ui-guard` U10d 静态硬拦 | 2026-12-25 | 原状态：✅ 单测锚点（`MessageItem.workflowCard` / `TurnParts.workflowCard`）+ `ui-guard` U10d；最后出现 2026-12-17；为守活跃表 ≤30 迁入归档 |
+| BP-UI-027 | 独立窗手写 CSS 截断用 overflow:hidden 切平 g/j/p/y 降部 | 1 | ui | 手写单行截断与 .truncate 同口径：overflow-x: clip + overflow-y: visible + 安全行高 | 2026-12-25 | 原状态：✅ 单测锚点（`popupReloadAndTabs.test.ts`）；最后出现 2026-12-17；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | 2026-12-24 | 原状态：⚠️ 观察中；最后出现 2026-11-15；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-013 | 录制器按内容嗅探决定脱敏，把审批选项令牌化，回放把伪影固化成期望 | 1 | engine | 脱敏只按帧类型/字段名/枚举白名单，禁按 title 文案分支；`snapshot.json` 记脱敏策略版本，重录后逐条人审期望 | 2026-12-24 | 原状态：⚠️ 已重录纠偏，嗅探待收敛；最后出现 2026-11-11；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-046 | 共享宿主换代输入各调用点手拼，漏字段致启动窗口抖动重启 | 1 | engine | 换代输入收口唯一构造函数（全字段同源），调用点禁手拼；同输入不换代回归 | 2026-12-23 | 原状态：✅ 单测锚点（`DshServerHost.error.test.ts` / `dsh.plugin.test.ts`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
 | BP-PROC-016 | 启动期只读一次进程归属元数据，Chromium 尚未迁入 app scope 即判「不适用」并静默跳过 | 1 | process | 归属元数据（`/proc/self/cgroup`）读取一律有界退避重试（累计 ~2.8s、unref 定时器）；终态必落结构化日志，禁首探未命中即静默返回 | 2026-12-23 | 原状态：✅ 单测锚点（`linuxSystemdOomPolicy.test.ts`）+ 真机探针；最后出现 2026-12-12；为守活跃表 ≤30 迁入归档 |
 | BP-PROC-018 | 门禁自检判据放宽成全文匹配、跳过分支零断言，门禁静默变瞎（原重号 BP-PROC-013） | 2 | process | 只认 run 正文并按命令起始边界匹配 + 合成反例；跳过分支保留端到端断言 | 2026-12-22 | 原状态：✅ selftest（`run-gates` / `health-report`，相关 BP-PROC-001）；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
@@ -128,3 +138,11 @@
 | BP-BROWSER-014 | 弹出态页面首屏失败，主窗面板被故障占位顶掉，「激活窗口」找回入口消失 | 1 | browser | 互斥状态占位按固定优先级排链（弹出态 → 故障 → 空态 → 内嵌），弹出态不镜像页面故障 | 2026-12-09 | 原状态：✅ 契约 794 + 单测锚点（`WebBrowserPanel.popupFocus.test.tsx`）；为守活跃表 ≤30 迁入归档 |
 | BP-PROC-017 | 门禁失败注解多行未转义 / 写 stderr，匿名日志读不到失败门禁与上下文（原重号 BP-PROC-012） | 2 | process | 注解一律走 stdout + `%25`/`%0D`/`%0A` 转义；四条 lane 统一 tee + 末 60 行上下文 | 2026-12-22 | 原状态：✅ ci.yml + `coverage-guard`（契约 782）；最后出现 2026-12-07；为守活跃表 ≤30 迁入归档 |
 | BP-BROWSER-015 | 跨窗动作中继无就绪/回执/取消/生命周期绑定，发送挂死、取消后仍执行双发 | 1 | browser | `(sessionId,requestId)` 幂等台账 + 桥接就绪/ack/超时取消 + 双端崩溃重载 fail-fast | 2026-12-23 | 原状态：✅ 单测锚点（`webActionRelay.test.ts` / `chatStore.webRecordingDelivery.test.ts`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-016 | 跨窗待决状态先清后推且无归属回退 fail-open，密码卡丢失/越权代答/非法决策落保存 | 1 | browser | 迁移先建后清再推状态；无归属请求 fail-closed；枚举非法一律拒绝 | 2026-12-24 | 原状态：✅ 单测锚点（`passwordStore.test.ts` / `webHostAuth.test.ts` / `webBrowserIpc.test.ts`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-019 | 静态守卫只扫入口目录/静态字面量，传递共享组件与 DOM API/动态 className 绕过 | 1 | process | 沿 import 闭包扫传递依赖 + 覆盖 DOM API/动态 className + 反例 selftest | 2026-12-24 | 原状态：✅ selftest（`popup-airspace-guard.mjs --selftest`）；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-017 | 截断文本切片保留 V8 父串，64KB 正文钉住整份 MB 响应体致堆 OOM | 1 | browser | 先有界预截断脱敏，再 `cutDetachedText`/`detachDisplayText` 剥离父串；自动取体按原始体积闸门 | 2026-12-26 | 原状态：✅ 契约 846 + 单测锚点（`netBuffer` / `navigationEvidence` / `pwDebugCollector` `--expose-gc` 堆探针）；最后出现 2026-12-19；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-047 | 取消回合混合逐步/累计账跳过残差补齐致漏记用量 | 1 | engine | 逐步账与累计读数并存时按「累计−已入账步和」非负残差补齐且绝不双计；`session.step.failed` 带用量照步入账 | 2026-12-26 | 原状态：✅ 契约 854 + 单测锚点（`opencodeCompactionUsage.test.ts` / `OpencodeAdapter.test.ts`）；最后出现 2026-12-20；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-048 | 响应未结算即清撤单登记，取消窗口内仍误判投递成功吞 Auto-Return | 1 | engine | 在途/撤单登记保留至 DeliveryLatch 真结算；取消先锁 false 再 abort，背压期销毁未 flush 响应 | 2026-12-20 | 原状态：✅ 契约 641 / 854 + 单测锚点（`builtinMcpHttpGateway.test.ts` / `mcpCallKernel.test.ts`）；最后出现 2026-12-20；为守活跃表 ≤30 迁入归档 |
+| BP-UI-033 | 几何 Lint 只按 display/opacity 过滤可见元素，全屏壳层下的底层线条误报 D4 叠线 | 1 | ui | `elementsFromPoint` 三点采样，仅全段被不透明且层叠严格更高的覆盖层遮住才跳过；`pointer-events:none` 与伪元素须严格层叠证明 | 2026-12-26 | 原状态：✅ 契约 894 + 单测锚点（`scripts/lib/layoutLintCore.test.ts` / `scripts/layout-lint.cjs --selftest`）；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-053 | 空待办误当历史致空白分叉 | 1 | engine | 仅滤前导空 plan，复检同判据并留后续清空快照 | 2026-12-23 | 原状态：✅ engineSwitch 单测；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-059 | 延迟落盘引擎上报幽灵 sessionFile 与降级公告回流种子致无限重播 | 1 | engine | 上报与预检同源校验真实落盘文件，首条助手消息落盘后补发 session.meta；降级公告不进 `<history>` 种子并在写入/加载侧去重，遇 ⇄ 即停 | 2026-12-27 | 原状态：✅ 契约 895 + 单测锚点（`OmpAdapter.test.ts` / `SessionManager.seedDowngrade.test.ts` / `SessionManager.legacyNotes.test.ts`）；为守活跃表 ≤30 迁入归档 |

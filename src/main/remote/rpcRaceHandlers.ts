@@ -328,21 +328,48 @@ function parseRaceLaneRole(role: unknown): RaceRole {
   return role as RaceRole;
 }
 
-export function raceMessages(
+function raceRoleCwd(host: RpcRaceHost, group: RaceGroup, sessionId: string): string | undefined {
+  const meta =
+    host.deps.sessions.metaOf?.(sessionId) ??
+    host.deps.sessions.list().find((s) => s.id === sessionId);
+  const cwd = meta?.cwd || group.cwd;
+  return typeof cwd === 'string' && cwd ? cwd : undefined;
+}
+
+export async function raceMessages(
   host: RpcRaceHost,
   params: Record<string, unknown>,
-): { total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+  ctx?: RpcCtx,
+): Promise<{
+  total: number;
+  items: RemoteMessage[];
+  sessionId?: string;
+  cwd?: string;
+  refreshed?: RemoteMessage[];
+  remainingRefreshIds?: string[];
+  stream?: RemoteStreamSnapshot;
+  thinking?: RemoteStreamSnapshot;
+}> {
   const { group } = requireRace(host, params.raceId);
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];
   if (!sessionId) return { total: 0, items: [] };
-  const result = readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages);
-  if (params.tail !== true) return result;
-  const live = host.deps.service?.getActiveStreamSnapshots?.(sessionId);
+  const result = await readRaceMessages(
+    host.deps.sessions,
+    sessionId,
+    params,
+    msgLang(host.deps),
+    toRemoteMessages,
+    {
+      signal: ctx?.signal,
+      captureLive: (rawMsgs) => host.deps.service?.getActiveStreamSnapshots?.(sessionId, rawMsgs),
+    },
+  );
+  const cwd = raceRoleCwd(host, group, sessionId);
   return {
     ...result,
-    ...(live?.stream ? { stream: live.stream } : {}),
-    ...(live?.thinking ? { thinking: live.thinking } : {}),
+    sessionId,
+    ...(cwd ? { cwd } : {}),
   };
 }
 
@@ -357,12 +384,14 @@ export function raceSubscribeLane(
   const role = parseRaceLaneRole(params.role);
   const sessionId = group.sessions[role];
   if (!sessionId) return { ok: true, sessionId: null };
+  const cwd = raceRoleCwd(host, group, sessionId);
   const snapshots = ctx?.connId
     ? host.deps.service?.subscribeLane?.(ctx.connId, sessionId)
     : host.deps.service?.getActiveStreamSnapshots?.(sessionId);
   return {
     ok: true,
     sessionId,
+    ...(cwd ? { cwd } : {}),
     ...(snapshots?.stream ? { stream: snapshots.stream } : {}),
     ...(snapshots?.thinking ? { thinking: snapshots.thinking } : {}),
   };

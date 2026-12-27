@@ -8,6 +8,7 @@
  */
 
 import type { RemoteMessage } from '../rpc/protocol';
+import { MAX_TAIL_REFRESH_IDS, isMutableMessage } from '@shared/remoteMessageRefresh';
 import { renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 
@@ -51,10 +52,9 @@ export const AUTO_WARM_WINDOW_MAX = 240;
 /** 低延迟首屏「整段一次拉齐」的总消息数上限：仅短中会话走整段首屏，超长对话一律先秒开首屏尾窗。 */
 export const FULL_LOAD_MAX_TOTAL = 300;
 
-/** 后台自动暖加载是否仍需推进：存在内部未回填缺口（gap）必补，否则仅在未达暖窗口上限时继续。 */
-export function shouldAutoWarmOlder(w: MessageWindow, warmMax = AUTO_WARM_WINDOW_MAX): boolean {
-  if (w.gap != null) return true;
-  return w.start > 0 && w.items.length < warmMax;
+/** 后台自动暖加载是否仍需推进：仅在存在内部未回填缺口（gap）时补拉；无缺口停止后台预热。 */
+export function shouldAutoWarmOlder(w: MessageWindow, _warmMax = AUTO_WARM_WINDOW_MAX): boolean {
+  return w.gap != null;
 }
 
 /** 比较两次窗口快照的边界形状是否一致（用于在途分页回包前校验窗口未被尾部刷新改写）。 */
@@ -144,6 +144,88 @@ export function mergeTailWindow(window: MessageWindow, total: number, tail: Remo
     items: [...prefix, ...mergedTail],
     ...(gap ? { gap } : {}),
   };
+}
+
+/**
+ * 收集窗口内仍处于可变/未定态的消息 ID（最多 `maxIds` 条），供尾窗刷新通过 `refreshIds`
+ * 随同 1-RTT 响应对账，避免已被挤入 `prefix` 的子代理/后台命令/未答审批/计划卡永久停在旧态：
+ *  - `minStart > 0`（Sidechat `forkSeedCount`）时先切片跳过不可见父会话种子，绝不拿冻结种子占配额；
+ *  - 存在 `gap` 或传入 `tailHint` 时优先采集 `prefix` 段（防尾窗突发可变项挤光 32 条配额饿死前缀卡），
+ *    再补采尾窗边界项（覆盖因服务端新追加消息刚被推入前缀的旧尾卡）。
+ */
+export function collectMutableWindowIds(
+  w: MessageWindow,
+  overlayActiveIds?: ReadonlySet<string>,
+  maxIds = MAX_TAIL_REFRESH_IDS,
+  opts?: { minStart?: number; tailHint?: number },
+): string[] {
+  if (w.items.length === 0 || maxIds <= 0) return [];
+  const minStart = opts?.minStart ?? 0;
+  const scanItems = minStart > 0 ? sliceMessagesAfterSeed(w, minStart) : w.items;
+  if (scanItems.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const collectRange = (fromInclusive: number, toInclusive: number): void => {
+    for (let i = fromInclusive; i >= toInclusive && out.length < maxIds; i -= 1) {
+      const m = scanItems[i]!;
+      if (!m.id || seen.has(m.id)) continue;
+      if (isMutableMessage(m) || overlayActiveIds?.has(m.id)) {
+        seen.add(m.id);
+        out.push(m.id);
+      }
+    }
+  };
+  let prefixEnd = scanItems.length;
+  if (w.gap && minStart <= w.gap.start) {
+    const rawPrefixLen = Math.max(0, Math.min(w.items.length, w.gap.start - w.start));
+    const skipped = minStart > 0 ? Math.max(0, minStart - w.start) : 0;
+    prefixEnd = Math.max(0, Math.min(scanItems.length, rawPrefixLen - skipped));
+  } else if (opts?.tailHint && opts.tailHint > 0 && scanItems.length > opts.tailHint) {
+    prefixEnd = scanItems.length - opts.tailHint;
+  }
+  if (prefixEnd < scanItems.length) {
+    collectRange(prefixEnd - 1, 0);
+    collectRange(scanItems.length - 1, prefixEnd);
+  } else {
+    collectRange(scanItems.length - 1, 0);
+  }
+  return out;
+}
+
+/**
+ * 按 `id` 原地替换窗口中已存在的消息（绝不改动 `start` / `total` / `gap` / 长度 / 顺序）。
+ * 无任何命中时原引用返回，避免触发多余重渲染。
+ */
+export function patchWindowMessages(
+  window: MessageWindow,
+  updates: readonly RemoteMessage[],
+): MessageWindow {
+  if (updates.length === 0 || window.items.length === 0) return window;
+  const byId = new Map<string, RemoteMessage>();
+  for (let i = 0; i < updates.length; i += 1) {
+    const u = updates[i]!;
+    if (u?.id) byId.set(u.id, u);
+  }
+  if (byId.size === 0) return window;
+  let changed = false;
+  const nextItems = window.items.map((m) => {
+    const replacement = byId.get(m.id);
+    if (!replacement || replacement === m) return m;
+    changed = true;
+    return replacement;
+  });
+  return changed ? { ...window, items: nextItems } : window;
+}
+
+/** 合并尾窗并原地回写窗外定向刷新项（`SessionPage` / `SideChatOverlay` / `RaceLaneSheet` 同源入口）。 */
+export function mergeTailWithRefreshed(
+  window: MessageWindow,
+  total: number,
+  tail: RemoteMessage[],
+  refreshed?: readonly RemoteMessage[],
+): MessageWindow {
+  const merged = mergeTailWindow(window, total, tail);
+  return refreshed?.length ? patchWindowMessages(merged, refreshed) : merged;
 }
 
 /** 分支对话（SideChat）渲染切片：跳过 `forkSeedCount` 个父会话种子条，兼容跨越种子边界的 gap。 */
@@ -503,6 +585,8 @@ export type CommitOlderSliceParams = {
   minStart?: number;
   sessionId: string;
   auto?: boolean;
+  /** 是否在定位事务锁期内闸停本次提交（默认与 auto 同值；被动滚动预取可在已加载目标飞行中显式开启）。 */
+  gateDuringJump?: boolean;
   isJumpLocked?: () => boolean;
   onJumpLockedPending?: () => void;
   beforeApply: () => void;
@@ -513,13 +597,14 @@ export async function commitOlderSlice(
   params: CommitOlderSliceParams,
 ): Promise<{ outcome: OlderSliceCommitOutcome; added: RemoteMessage[] }> {
   const auto = params.auto === true;
+  const gateDuringJump = params.gateDuringJump ?? auto;
   const box: { outcome: OlderSliceCommitOutcome; added: RemoteMessage[] } = {
     outcome: 'race',
     added: [],
   };
   await params.enqueueWindowUpdate((cur) => {
     if (cur.sessionId !== params.sessionId) return null;
-    if (auto && params.isJumpLocked?.()) {
+    if (gateDuringJump && params.isJumpLocked?.()) {
       params.onJumpLockedPending?.();
       box.outcome = 'gated';
       return null;
@@ -595,6 +680,8 @@ export function finishOlderLoadCycle(p: FinishOlderLoadParams): void {
 export type SessionOlderPageLoadParams = {
   opts: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' };
   sessionId: string;
+  /** 向上翻页下界（分支会话传 forkSeedCount，默认 0）。 */
+  minStart?: number;
   isOpActive: () => boolean;
   getWindow: () => MessageWindow;
   isLoading: () => boolean;
@@ -604,6 +691,10 @@ export type SessionOlderPageLoadParams = {
   failRefs: OlderFailRefs;
   isJumpLocked: () => boolean;
   onJumpLockedPending: () => void;
+  /** 目标已在当前 DOM 飞行中时为 true，用于闸停在途被动滚动预取（trigger==='scroll' && !manual），不拦未加载补页与自救页。 */
+  isJumpScrollPrefetchLocked?: () => boolean;
+  /** 被动滚动预取被定位事务闸停时的记录回调（缺省回退 onJumpLockedPending）。 */
+  onJumpScrollPrefetchPending?: () => void;
   getPageLimit: () => number;
   fetchPage: (
     fetchStart: number,
@@ -632,10 +723,23 @@ export type SessionOlderPageLoadParams = {
 export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Promise<void> {
   const auto = p.opts.auto === true;
   const manual = p.opts.manual === true;
+  const minStart = p.minStart ?? 0;
+  const isScrollPrefetch = p.opts.trigger === 'scroll' && !manual;
+  const isGatedByJump = (): boolean =>
+    (auto && p.isJumpLocked()) || (isScrollPrefetch && (p.isJumpScrollPrefetchLocked?.() ?? false));
+  const markJumpPending = (): void => {
+    if (isScrollPrefetch && p.onJumpScrollPrefetchPending) p.onJumpScrollPrefetchPending();
+    else p.onJumpLockedPending();
+  };
   if (manual) resetOlderFailure(p.failRefs);
   const initialSnap = p.getWindow();
-  if (p.isLoading() || initialSnap.sessionId !== p.sessionId || !hasOlderMessages(initialSnap)) return;
+  if (p.isLoading() || initialSnap.sessionId !== p.sessionId || !hasOlderMessages(initialSnap, minStart)) return;
   if (auto && !shouldAutoWarmOlder(initialSnap)) return;
+  if (isGatedByJump()) {
+    markJumpPending();
+    return;
+  }
+  if (isScrollPrefetch && p.isJumpLocked()) return;
   if (
     p.opts.trigger === 'scroll' &&
     !manual &&
@@ -658,7 +762,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
       let stepAdvanced = false;
       for (let raceAttempt = 0; raceAttempt <= OLDER_RACE_MAX_RETRIES; raceAttempt++) {
         const snap = p.getWindow();
-        if (!p.isOpActive() || snap.sessionId !== p.sessionId || !hasOlderMessages(snap)) {
+        if (!p.isOpActive() || snap.sessionId !== p.sessionId || !hasOlderMessages(snap, minStart)) {
           stepDone = true;
           break;
         }
@@ -666,27 +770,32 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (auto && p.isJumpLocked()) {
-          p.onJumpLockedPending();
+        if (isGatedByJump()) {
+          markJumpPending();
           stepDone = true;
           break;
         }
         const chunk = p.getPageLimit();
-        const gap = snap.gap;
-        const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(0, snap.start - chunk);
+        const gap = snap.gap != null && snap.gap.end > minStart ? snap.gap : undefined;
+        const fetchStart = gap ? Math.max(minStart, gap.start, gap.end - chunk) : Math.max(minStart, snap.start - chunk);
         const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
         if (limit <= 0) {
           stepDone = true;
           break;
         }
-        const page = await p.fetchPage(fetchStart, limit, olderPageAnchorId(snap), snap.total);
+        const rawPage = await p.fetchPage(fetchStart, limit, olderPageAnchorId(snap), snap.total);
         if (!p.isOpActive()) return;
-        if (page?.anchorMissing) {
+        if (isGatedByJump()) {
+          markJumpPending();
+          stepDone = true;
+          break;
+        }
+        if (rawPage?.anchorMissing) {
           const resynced = await p.onAnchorMissing?.();
           if (!p.isOpActive()) return;
           if (resynced) {
             loadedAny = true;
-            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+            if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
             stepDone = true;
             break;
           }
@@ -694,20 +803,21 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (!page) {
+        if (!rawPage) {
           failed = true;
           stepDone = true;
           break;
         }
+        const page = minStart > 0 ? clampOlderPageToMinStart(rawPage, minStart) : rawPage;
         if (page.items.length > 0) p.onFetched(page.items);
         if (!(await p.waitForIdle(snap, fetchStart, page.items, page.start))) {
           if (!p.isOpActive() || p.getWindow().sessionId !== p.sessionId) return;
-          if (auto && p.isJumpLocked()) {
-            p.onJumpLockedPending();
+          if (isGatedByJump()) {
+            markJumpPending();
             stepDone = true;
             break;
           }
-          if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+          if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
           failed = true;
           stepDone = true;
           break;
@@ -719,10 +829,12 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           items: page.items,
           pageTotal: page.total,
           resolvedStart: page.start,
+          minStart,
           sessionId: p.sessionId,
           auto,
-          isJumpLocked: p.isJumpLocked,
-          onJumpLockedPending: p.onJumpLockedPending,
+          gateDuringJump: auto || isScrollPrefetch,
+          isJumpLocked: isGatedByJump,
+          onJumpLockedPending: markJumpPending,
           beforeApply: () => p.beforeApply(!!gap),
         });
         if (commit.outcome === 'applied') {
@@ -742,7 +854,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
           stepDone = true;
           break;
         }
-        if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow())) continue;
+        if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(p.getWindow(), minStart)) continue;
         failed = true;
         stepDone = true;
         break;
@@ -752,7 +864,7 @@ export async function runSessionOlderPageLoad(p: SessionOlderPageLoadParams): Pr
       visibleSteps += 1;
       if (!ensureVisible || baselineVisible < 0 || !p.getVisibleItemCount) break;
       const curWin = p.getWindow();
-      if (!hasOlderMessages(curWin) || p.getVisibleItemCount(curWin) > baselineVisible) break;
+      if (!hasOlderMessages(curWin, minStart) || p.getVisibleItemCount(curWin) > baselineVisible) break;
     }
     if (allAdded.length > 0) p.onAppliedItems(allAdded);
   } catch {
@@ -832,6 +944,7 @@ export async function runSessionOlderRangeLoad(p: SessionOlderRangeLoadParams): 
       return;
     }
     if (!(await p.waitForIdle(snap, 0, range.items, range.start))) {
+      if (p.auto && p.isJumpLocked()) p.onJumpLockedPending();
       failed = p.isOpActive() && p.getWindow().sessionId === p.sessionId && !(p.auto && p.isJumpLocked());
       return;
     }

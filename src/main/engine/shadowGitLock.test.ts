@@ -37,40 +37,40 @@ describe('shadowGitLock + ShadowGit index.lock 自愈与持续失败判拒', () 
     rmSync(state.userData, { recursive: true, force: true });
   });
 
-  it('prepareShadowIndexLock 仅清理超过 STALE_INDEX_LOCK_MS 的陈旧锁，保留活跃新锁', () => {
+  it('prepareShadowIndexLock 仅清理超过 STALE_INDEX_LOCK_MS 的陈旧锁，保留活跃新锁', async () => {
     const dir = join(state.userData, 'prep-unit');
     mkdirSync(dir, { recursive: true });
-    expect(prepareShadowIndexLock(dir, '/r').hadLock).toBe(false);
+    expect((await prepareShadowIndexLock(dir, '/r')).hadLock).toBe(false);
 
     const lockPath = join(dir, 'index.lock');
     writeFileSync(lockPath, '');
     const now = Date.now();
     // 新锁（未超阈值）绝不能误删，防撞坏在途 git 进程。
-    const fresh = prepareShadowIndexLock(dir, '/r', STALE_INDEX_LOCK_MS, now);
+    const fresh = await prepareShadowIndexLock(dir, '/r', STALE_INDEX_LOCK_MS, now);
     expect(fresh).toMatchObject({ hadLock: true, removedStale: false, blocked: false });
     expect(existsSync(lockPath)).toBe(true);
 
     // 超过 STALE_INDEX_LOCK_MS 的陈旧锁必须自动摘除并放行。
     const staleDate = new Date(now - STALE_INDEX_LOCK_MS - 1_000);
     utimesSync(lockPath, staleDate, staleDate);
-    const stale = prepareShadowIndexLock(dir, '/r', STALE_INDEX_LOCK_MS, now);
+    const stale = await prepareShadowIndexLock(dir, '/r', STALE_INDEX_LOCK_MS, now);
     expect(stale).toMatchObject({ hadLock: false, removedStale: true, blocked: false });
     expect(existsSync(lockPath)).toBe(false);
   });
 
-  it('recoverFailedShadowIndexLock 区分「本进程孤儿锁」与「外部活跃新锁」', () => {
+  it('recoverFailedShadowIndexLock 区分「本进程孤儿锁」与「外部活跃新锁」', async () => {
     const dir = join(state.userData, 'rec-unit');
     mkdirSync(dir, { recursive: true });
     const lockPath = join(dir, 'index.lock');
     writeFileSync(lockPath, '');
 
     // hadLockBefore=true 且未过期 → 外部进程正持有，不删且标记 blocked。
-    const external = recoverFailedShadowIndexLock(dir, '/r', true, STALE_INDEX_LOCK_MS, Date.now());
+    const external = await recoverFailedShadowIndexLock(dir, '/r', true, STALE_INDEX_LOCK_MS, Date.now());
     expect(external).toEqual({ retryable: false, blocked: true });
     expect(existsSync(lockPath)).toBe(true);
 
     // hadLockBefore=false → 确认是本串行链子进程崩溃遗留，立刻清理并允许重试。
-    const orphan = recoverFailedShadowIndexLock(dir, '/r', false, STALE_INDEX_LOCK_MS, Date.now());
+    const orphan = await recoverFailedShadowIndexLock(dir, '/r', false, STALE_INDEX_LOCK_MS, Date.now());
     expect(orphan).toEqual({ retryable: true, blocked: false });
     expect(existsSync(lockPath)).toBe(false);
   });

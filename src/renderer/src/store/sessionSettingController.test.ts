@@ -161,7 +161,7 @@ describe('sessionSettingController — 桌面端设置切换单出口控制器',
       engine: 'claude',
       item: 'effort',
       sessionId: SID,
-      effect: { axis: 'effort', timing: 'next-turn' },
+      effect: { axis: 'effort', timing: 'hot' },
     });
   });
 
@@ -198,8 +198,8 @@ describe('sessionSettingController — 桌面端设置切换单出口控制器',
     expect(useChatStore.getState().settingEffectNotice).toBeNull();
   });
 
-  it('Codex 以主进程返回的实际 hot 覆盖默认 next-turn 提示', async () => {
-    seedSession({ engine: 'codex', status: 'running' });
+  it('Codex 以主进程返回的实际 hot 覆盖默认 next-turn 提示（model 与 effort 同构）', async () => {
+    seedSession({ engine: 'codex', status: 'running', effort: 'low' });
     bridge.sessionSetModel.mockResolvedValueOnce('hot');
 
     await expect(changeSessionModel(SID, 'm2')).resolves.toEqual({ ok: true, changed: true });
@@ -209,6 +209,26 @@ describe('sessionSettingController — 桌面端设置切换单出口控制器',
       item: 'model',
       sessionId: SID,
       effect: { axis: 'model', timing: 'hot' },
+    });
+
+    bridge.sessionSetEffort.mockResolvedValueOnce('hot');
+    await expect(changeSessionEffort(SID, 'high')).resolves.toEqual({ ok: true, changed: true });
+    expect(useChatStore.getState().settingEffectNotice).toMatchObject({
+      engine: 'codex',
+      item: 'effort',
+      sessionId: SID,
+      effect: { axis: 'effort', timing: 'hot' },
+    });
+
+    // 热切引擎运行时降级为 next-turn（如 claude 清回跟随默认 / 旧 CLI 拒绝）覆盖静态 hot
+    seedSession({ engine: 'claude', status: 'running', effort: 'high' });
+    bridge.sessionSetEffort.mockResolvedValueOnce('next-turn');
+    await expect(changeSessionEffort(SID, 'low')).resolves.toEqual({ ok: true, changed: true });
+    expect(useChatStore.getState().settingEffectNotice).toMatchObject({
+      engine: 'claude',
+      item: 'effort',
+      sessionId: SID,
+      effect: { axis: 'effort', timing: 'next-turn' },
     });
   });
 

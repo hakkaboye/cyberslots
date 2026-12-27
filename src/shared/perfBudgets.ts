@@ -24,10 +24,23 @@ export const PERF_BUDGETS = Object.freeze({
   'main.heapUsed': { warnMb: 512, growthMb: 150, growthSamples: 3 },
   'main.largeObject': { warnMb: 128 },
   'main.processCount': { warnCount: 24 },
+  'main.managedChildCount': { warnCount: 12, criticalCount: 20 },
   'renderer.longtask': { collectMs: 50, warnMs: 200 },
   'renderer.sessionSwitch': { collectMs: 0, warnMs: 300 },
   'renderer.droppedFrameRatio': { collectMs: 0, warnRatio: 0.2 },
-  'renderer.projectorStorm': { warnSetCount: 600, warnEnvelopeRatio: 32, warnRehydrateCount: 1 },
+  // 30s 窗口投影器异常判定（契约 686 / 757；窗口因休眠/后台节流拉长时计数阈值按 windowMs/30s 等比缩放，强制重水合不缩放）：
+  //  1) 任何强制重水合 >= warnRehydrateCount (1)；
+  //  2) 合批失效：有效 set 次数 >= warnLowRatioSetCount (300) 且 envelopePerSet < warnMaxEnvelopePerSet (0.85，留足正常生命周期多 set 余量、持续 ≥18% 放大才告警)，
+  //     或批次数 > 0 且 setsPerBatch > warnSetsPerBatch (2.5) 且 sets >= warnBatchBreakSetCount (600)；
+  //  3) 超过 60fps 物理上限：有效 set 次数 >= warnSetCount (1800 = 60 sets/s × 30s；健康多会话 16ms 合批流为 900–1200 sets/30s)。
+  'renderer.projectorStorm': {
+    warnSetCount: 1800,
+    warnLowRatioSetCount: 300,
+    warnMaxEnvelopePerSet: 0.85,
+    warnSetsPerBatch: 2.5,
+    warnBatchBreakSetCount: 600,
+    warnRehydrateCount: 1,
+  },
   'renderer.residentThrash': { windowMs: 60_000, warnEvictions: 5, reloadWithinMs: 10_000 },
   'store.coldLoad': { collectMs: 0, warnMs: 150, warnBytes: 4 * 1024 * 1024 },
   'usage.price': { collectMs: 0, warnMs: 100 },

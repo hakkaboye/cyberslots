@@ -11,6 +11,7 @@ import FileIcon from './fileIcons';
 import type { FsCreateKind, FsNode } from '@shared/ipc';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
+import { rlog } from '../../log/logger';
 // 菜单在点按后立即关闭，菜单内的反馈无处显示，故这些复制保持静默；
 // 走 copyText 是为了拿到「永不抛」的保证（剪贴板不可用时旧写法会同步抛 TypeError）。
 import { copyText } from '../../lib/clipboard';
@@ -454,7 +455,21 @@ export default function FileTree({ roots, activeRoot, activePath = null, dirtyPa
     setError(null);
     try {
       await Promise.all(roots.map((r) => loadDir(r)));
-      const results = await Promise.all(roots.map((r) => window.cyberslots.fsGitStatus(r)));
+      let gitStatus: Record<string, string> = {};
+      let ignoredPaths: string[] = [];
+      try {
+        const results = await Promise.all(roots.map((r) => window.cyberslots.fsGitStatus(r)));
+        gitStatus = Object.assign({}, ...results.map((res) => res.status));
+        ignoredPaths = results.flatMap((res) => res.ignored);
+      } catch (gitErr) {
+        // git 状态获取失败（如 Harness 隔离禁用或目录非 git）仅降级为空徽标，不弹全树红框、不阻塞已展开目录刷新。
+        const message = gitErr instanceof Error ? gitErr.message : String(gitErr);
+        if (message.includes('CS_HARNESS_DENIED')) {
+          rlog.debug('workspace', 'fsGitStatus skipped under harness isolation', { rootsCount: roots.length });
+        } else {
+          rlog.warn('workspace', 'fsGitStatus failed', { rootsCount: roots.length, error: message });
+        }
+      }
       const curCoord = peekSessionCoordination(sessionId);
       if (
         activeSessionRef.current !== sessionId ||
@@ -464,8 +479,8 @@ export default function FileTree({ roots, activeRoot, activePath = null, dirtyPa
       ) {
         return;
       }
-      setGit(Object.assign({}, ...results.map((res) => res.status)));
-      setIgnored(results.flatMap((res) => res.ignored));
+      setGit(gitStatus);
+      setIgnored(ignoredPaths);
       const latestExpanded = Object.values(peekSessionMemory(sessionId)?.fileTree.expanded ?? {});
       await Promise.all(latestExpanded.map((dir) => loadDir(dir)));
     } catch (err) {

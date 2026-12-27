@@ -28,11 +28,12 @@
 import type { BackgroundTaskStatus, BackgroundTaskView } from '@shared/backgroundTask';
 import type { CanonicalFrameSink } from '../ir';
 
-/** workflow run 与子代理/作业分属两个 id 空间（runId 与 childId 都可能撞字符串）。 */
+/** workflow run、子代理与通用作业分属不同 id 空间（runId、childId、jobId 都可能撞字符串）。 */
 const RUN_ID_PREFIX = 'dsh:run:';
 const AGENT_ID_PREFIX = 'dsh:agent:';
+const JOB_ID_PREFIX = 'dsh:job:';
 
-type RailKind = 'workflow' | 'subagent';
+type RailKind = 'workflow' | 'subagent' | 'shell' | 'job';
 
 export class DshRailTasks {
   /** 已上报过的明细 id：只结算自己造过的（迟到/重复终态不得凭空补一条）。 */
@@ -58,6 +59,16 @@ export class DshRailTasks {
   /** 后台子代理 / 作业结算：引擎通知只给「结束了」，没有更细的终态词表时按完成记。 */
   subagentEnd(id: string): void {
     this.settle(`${AGENT_ID_PREFIX}${id}`, 'completed');
+  }
+
+  /** `job/registered`：通用后台作业（bash run_in_background 等）入账，标题用引擎给的命令行/标签。 */
+  jobStart(jobId: string, jobKind: string, title: string): void {
+    this.upsert(`${JOB_ID_PREFIX}${jobId}`, jobKind === 'bash' ? 'shell' : 'job', title, jobId);
+  }
+
+  /** `job/settled` / `tool-jobs` 结算通知：按引擎终态词表收卡（completed / killed→canceled / failed）。 */
+  jobEnd(jobId: string, status: BackgroundTaskStatus): void {
+    this.settle(`${JOB_ID_PREFIX}${jobId}`, status);
   }
 
   /** 计数账本 `rollback()` 的同批出口：有明细才发 reset（空台账帧不造注册表）。 */

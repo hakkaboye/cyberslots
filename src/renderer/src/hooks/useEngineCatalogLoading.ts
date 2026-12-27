@@ -53,6 +53,7 @@ export function useEngineCatalogLoading(
           loading: Boolean(providerId && s.codexProviderCatalogLoading?.[providerId]),
         },
         'claude-aliases': undefined,
+        'acp-custom': undefined,
       } satisfies Record<EngineModelCatalogSource, EngineCatalogEntryState | undefined>,
       { treatUnloadedAsLoading },
     );

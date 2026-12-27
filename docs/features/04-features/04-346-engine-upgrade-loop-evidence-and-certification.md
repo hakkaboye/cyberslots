@@ -258,3 +258,38 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 
 **行为口诀**：**「非热切设置轴必须有结构化原因与特性开关观测，升格即清旧登记；Codex 实验 RPC 与 FeatureSpec 变更进 Rust 协议 diff；热切判定只认工具窗内切模帧与切后新步骤帧，启动期帧与滞后 toolUse 帧不算证据」**。
 
+## 十四、2026-12-25 追加：OMP `cs__` 宿主工具共享层与双端展示收口（代码提交 `3451dd2e5`）
+
+**背景与判据**：OMP 19.8.7+ host tools 已改名为 `cs__<server>__<tool>`（见上一节），但共享解析与双端展示链路仍只识别 `mcp__`：`@shared/mcpToolName` 不认 `cs__`、`turnFoldLabels` 未对非 XAgent MCP 工具分流（`list_windows`/`terminal_read` 被剥空为裸动词、`session_dispatch` 被 `patch` 误判 `Edited`、`cs__` 长前缀漏到对象位）、`LiveTicker` 只过滤 `mcp__`；同时 OMP 工具卡 `takeToolTitle` 在无 `intent` 时把结果正文首行写成 `title`，使 MCP 回执（如 `[screenshot] …`）在活动流反复刷屏并被单行省略号截断。判据：**OMP 19.8.7+ 宿主工具命名适配补齐 + 工具卡标题口径收口**。
+
+- **① OMP 标题隔离（`src/main/engine/omp/{ompWire,ompTurnLifecycle,ompWireDecoder}.ts`）**：新增 `isOmpMcpTool` 单源判定（`cs__*` / `mcp__*` / `mcp:*`）；`onToolStart` 对无 `intent`（或空白 `intent`）的宿主/MCP 工具锁定 `toolName` 为标题；`onToolUpdate` / `onToolEnd` 不再用结果正文首行覆写标题，`takeToolTitle` 仅对 MCP 工具启用 `preserveCardTitle`（防终态后迟到 update 覆写原 `intent`，不波及原生异步 `task`）；`ompWireDecoder` 对称隔离 `tool_execution_start/update/end`，`omp.replay.test.ts` 24/24 快照无漂移。
+- **② 共享层与双端展示（`src/shared/{mcpToolName,turnFoldLabels,messageFold}.ts`、`mobile/src/components/LiveTicker.tsx`）**：`parseMcpToolName` 识别 `cs__<server>__<tool>`（含 `Run cs__…`）；`turnFoldLabels` 将非 XAgent MCP 工具分流（`cyberslots-browser` → `Browsed` + 短工具名/显式目标，其余 → 可读短名或显式 `intent`，不暴露 `cs__`/`mcp__` 前缀）；`messageFold` 新建 `tool_call` 缺 `title` 时优先回落 `toolName` 再回落 `toolCallId`；`LiveTicker` 过滤 `cs__` 噪声前缀。
+- **③ 验证与待实测（按契约 417 未跑全量）**：新增/加强 `ompTurnLifecycle.test.ts`、`ompWireDecoder.test.ts`、`mcpToolName.test.ts`、`turnFold.test.ts`、`messageFold.test.ts`、`LiveTicker.test.tsx` 回归；定向 15 文件 **651 例**、`test/snapshot/omp.replay.test.ts` 24/24、接缝包 `engine-pipeline-conformance` 等 106 文件 **1742/1743 例**（唯一失败为无关的 codex 模型热切用例）、完整 `npm run typecheck` 与 `oxlint` 通过。**待用户实测**：OMP 会话中 `screenshot` / `list_windows` / 浏览器 `take_screenshot` 等 MCP 工具在活动流收起态只显简洁工具名，展开区保留完整回执；手机端 LiveTicker 不泄露 `cs__` 前缀。
+- **行为口诀**：**「MCP 工具无 intent 锁 toolName，结果正文永不反填标题；cs__ 前缀在共享解析、工具标签与移动端同源识别」**。
+
+## 十五、2026-12-27 追加：Kimi 2.11.0 协议适配、子代理模型候选池与观察期晋级（代码提交 `e136a54a9` / `843d77f89` / `87cc6261b`）
+
+**背景与判据**：kimi CLI 由 2.10.1 升到 2.11.0。`engine:protocol:diff` 与候选 wire 全量评估（14 场景驱动全 `ok`、`runtimeInvariantViolations=[]`、`regressions=0`）确认三类协议漂移：① `[secondary_model]` 改为候选池语义（旧 `default_model` / `force` 被剥离，条目与整段以 `null` 删除）；② 在途 steer 由第二次 `POST /prompts` 改为 `PUT /prompts/{prompt_id}`（带 `delivery` 与 `accepted_as`）；③ WS `config` 帧不再推送（改由 HTTP `GET /api/v1/config` 提供，启动期 `refreshCatalog` 已覆盖）、`queue` 帧仅空队列下发（dialect 已声明 `safe-ignore`）、`notification.output` 由 `file` 改为 `preview` / `truncated`（类型层已双形态）。判据：**协议换代适配 + 功能设计遗漏补齐**，无产品能力回归。
+
+- **① 子代理模型候选池（`src/main/engine/kimi/KapServerHost.ts`）** —— `patchSecondaryModel` 先读 `/api/v1/meta` 的 `server_version` 再按代分发：`≥2.11` 走单候选池（其余 `models` 条目 / `providers` / `follow_main` 置 `null` 删除，目标别名保留 `description` / `effort`，`rule` 不动），`<2.11` 保留 `default_model` + `force`；版本读不到时直读重试一次（共 2 次探测），仍失败则 `log.warn` 并跳过本次下发（绝不猜代）。`readSecondaryModel` 区分三态（`undefined` 读失败 / `{}` 干净态 / 有键实况），读失败一律不下发，避免新代盲写只增不删或旧代组成非法 `force+models`。回读 `refreshLiveSecondary` 仅在「单候选且无 providers/follow_main」时报告统一模型，`hasResidualSecondary` 改判候选集非空。残留提示（`src/renderer/src/i18n/domains/misc.ts`）与类型注释（`src/shared/domain/engine.ts`、`src/renderer/src/store/chatStoreTypes.ts`）不再断言「引擎配置接口只覆盖不删除」，改为说明本端无法区分残留与用户手写候选池、刻意不自动清段。`KapServerHost.test.ts` 新增 7 例（池形态收敛、读失败不下发、幂等、多候选不谎报、版本未知不下发、meta 重试成功、旧代读失败/优先级），共 63 例。
+- **② steer PUT 路由与录制适配（`test/helpers/engineCompatibility/kimiDriver.ts`、`test/snapshot/kimi.replay.test.ts`、`test/snapshot/productionComposition.smoke.test.ts`、`scripts/engine-recorders/constants.mjs`）** —— `FakeKapServer` 增加 `PUT /sessions/:id/prompts/{prompt_id}` 模板匹配（客户端随机生成的 `prompt_id` 无法与录制逐字相等），并以 `syntheticSteerPut` 开关限定仅全合成场景开启（旧代录制仍须先撞不支持再降级旧两段式）；回放测试同时识别旧 `POST /prompts` 与 2.11 `PUT`；录制器 kimi `preserveKeys` 补 `accepted_as` / `delivery`，避免脱敏成占位符导致回放误判协议值。
+- **③ 认证晋级** —— `node scripts/engine-doctor.mjs --engine kimi --promote --write --repeat 2 --retry 2` 重录 14 场景 ×2 并落盘 `test/snapshots/kimi/**`，2.10.1 归档至 `test/snapshots/_archive/kimi/2.10.1/`；`scripts/engine-certification-ledger.json` 追加 2.11.0 `live` 条目（probe / `wire-sanitize-v2`），2.10.1 置 `superseded`；`src/shared/engineCertification.ts` 的 `ENGINE_PROBATION_VERSIONS.kimi` 切到 `['2.11.0']`（先入观察期、认证清单为空；同日已转正，见 §十六）。结构差异与 expected 审阅理由已写入台账 `anomalies`。
+- **④ 验证与待实测（按契约 417 未跑全量）** —— `KapServerHost` 63 例、`kimi.replay` / `engineCompatibilitySteer` / `engineCertification.snapshots` 合计 163 例、`productionComposition.smoke` 34 例全绿；`typecheck:quick` 4 套 tsc exit 0；`oxlint` 0 warnings / 0 errors；`scope:check` 本会话改动 0 越界。**待用户实测**：kimi 2.11 设置页切换「统一子代理模型」后重启引擎，子代理按该模型运行且改回默认时如实提示残留；会话中发送 steer 消息由 `PUT /prompts/{id}` 受理并正常续跑。
+
+**关键文件**：`src/main/engine/kimi/{KapServerHost.ts,KapServerHost.test.ts}`、`src/renderer/src/i18n/domains/misc.ts`、`src/shared/domain/engine.ts`、`src/renderer/src/store/chatStoreTypes.ts`、`test/helpers/engineCompatibility/kimiDriver.ts`、`test/snapshot/{kimi.replay.test.ts,productionComposition.smoke.test.ts}`、`scripts/engine-recorders/constants.mjs`、`scripts/engine-certification-ledger.json`、`src/shared/engineCertification.ts`、`test/snapshots/kimi/**`、`test/snapshots/_archive/kimi/2.10.1/**`。
+
+**行为口诀**：**「2.11 候选池用单候选 + null 删除表达统一模型；版本读不到宁可跳过也不猜代；steer 只认 PUT 真值，录制 preserveKeys 留住枚举键；晋级先重录算方差，证据与台账同一提交落地」**。
+
+## 十六、2026-12-27 追加：Kimi 2.11.0 观察期转正为正式认证版本（代码提交 `e1c406edf`）
+
+**背景与判据**：§十五 把 2.11.0 晋级进观察期后，观察期内无事故记录（`test/snapshots/kimi/_incidents/` 为空），按「零事故 + 异常已清」转正。转正必须走唯一写口 `promote(probation=false)`（`--promote --graduate --write`）；`graduateProbation` 只接受 `anomalies` 为空的条目，而本版 `anomalies` 带两条已审阅理由，故走重新晋级路径由 `appendLedger` 把观察期条目置 `superseded`、追加一条 `certified` 条目。
+
+- **① 零重录转正** —— `node scripts/engine-doctor.mjs --engine kimi --from <2.11.0 录制目录> --promote --graduate --write --repeat 2 --retry 2` 复用 §十五 落盘的 14 场景证据（候选与 live 逐字节相同，结构差异 0、`expectedDiff` 为 `CLEAN`、驱动全 `ok`）。台账新增 2.11.0 `live` + `certified` 条目（`anomalies` 为空、`evidenceSha256` 不变），观察期条目转 `superseded`。
+- **② 方差闸的一次真实拦截** —— 首次尝试被 `INCONCLUSIVE` 拒绝：steer 的 run1/run2 只差 WS `ping` / `pong` 保活帧（方差 2 ≥ 基线差异 0）。补录一条真实 2.11.0 steer（`engine-wire-recorder --scenario steer`，无保活帧、与 run1 结构差异 0）作为第二次运行后方差归零，方可晋级。
+- **③ 清单与总表同步** —— `ENGINE_CERTIFIED_VERSIONS.kimi` 改为 `['2.11.0']`、`ENGINE_PROBATION_VERSIONS` 清空；原观察期证据归档到 `test/snapshots/_archive/kimi/2.11.0/`（14 场景三件套，live 夹具字节不变）；`scripts/engine-scenario-coverage.json` 同步 2.10.1 → 2.11.0，否则 `engine-scenario-coverage --check --fail-on-drift` 报总表与磁盘不一致。
+- **④ 验证与待实测（按契约 417 未跑全量）** —— `engineCertification.snapshots` + `kimi.replay` 75 例、`productionComposition.smoke` 34 例全绿；`typecheck:quick` 4 套 tsc exit 0；`engine-capability-evidence --check` 无矛盾/回退；`engine-doctor --status --engine kimi` 为 `CERTIFIED` / `CLEAN (eval=PASS)`；`run-gates engine-upgrade --engine kimi --no-fail-fast` 19/19 跑完，18 绿、唯一红项 `engine-compatibility-guard` 指向 `src/main/engine/engineCapabilityAudit.test.ts` 的合成 Harness 强转旁路（已在 `a8feec738` 入库，非本次改动，未动）。**待用户实测**：设置页 kimi 徽标显示 2.11.0 已认证（不再是观察期），一键升级不再提示未认证。
+
+**关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/_archive/kimi/2.11.0/**`。
+
+**行为口诀**：**「转正要么零事故零异常直接翻牌，要么复用同版本录制走 `--graduate` 重新晋级；方差地板拦下时先补一条干净复录，而不是放宽判据」**。
+

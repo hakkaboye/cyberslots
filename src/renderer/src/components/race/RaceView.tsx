@@ -6,6 +6,7 @@
 
 import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
+import { LayerScopeProvider } from '../../layers/LayerScope';
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
@@ -261,6 +262,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const buildish = stage === 'building' || stage === 'auditing' || stage === 'repairing' || stage === 'done';
 
   return (
+    <LayerScopeProvider scope="window">
     <div ref={rootRef} className="view-enter relative flex h-full min-h-0 flex-col">
       <StageToast raceId={raceId} />
       {/* 顶栏 */}
@@ -526,6 +528,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
       <RoleTuneDialog />
     </div>
+    </LayerScopeProvider>
   );
 }
 

@@ -19,6 +19,8 @@ export interface PendingTrust {
   requestId: number;
   engine: EngineId;
   cwd: string;
+  /** 自定义 ACP 引擎的 Profile ID（独立信任键的一部分）。 */
+  profileId?: string;
   /** 确认信任后要重试的动作（重新发起被拦截的 create/prompt/race）。 */
   resume: () => Promise<void> | void;
 }
@@ -41,10 +43,16 @@ export const useTrustStore = create<TrustStore>((set, get) => ({
     const p = get().pendingTrust;
     if (!p) return;
     set({ pendingTrust: null });
-    const res = await window.cyberslots.trustConfirm({ engine: p.engine, cwd: p.cwd }).catch((err) => {
-      rlog.error('trust', 'trustConfirm ipc failed', { engine: p.engine, cwd: p.cwd }, err);
-      return undefined;
-    });
+    const res = await window.cyberslots
+      .trustConfirm({
+        engine: p.engine,
+        cwd: p.cwd,
+        ...(p.profileId ? { profileId: p.profileId } : {}),
+      })
+      .catch((err) => {
+        rlog.error('trust', 'trustConfirm ipc failed', { engine: p.engine, cwd: p.cwd, profileId: p.profileId }, err);
+        return undefined;
+      });
     // 本程序记录已写、引擎原生状态同步失败不阻断重试 — 记日志即可
     //（下轮会话引擎侧可能再次询问/降级，主进程卡口以本程序记录为准）。
     if (res?.warning) {

@@ -82,7 +82,7 @@ export interface SessionRegistryHooks {
   supportsAgentPreset: (engine: EngineId) => boolean;
   checkTargetModelIssue: (engine: EngineId, modelId: string) => Promise<EngineSwitchPlan['targetModelIssue']>;
   hasNativeAccountRecovery: (engine: EngineId) => boolean;
-  isMissingResumeTarget: (engine: EngineId, engineSessionId: string) => boolean;
+  isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
   listEngineIds: () => EngineId[];
@@ -118,7 +118,7 @@ export interface SessionCoordinatorAssemblyDeps {
   trust: TrustService;
   documentFailureCache: PromptHost['documentFailureCache'];
   notify: (opts: NotifyOptions) => void;
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
   isWorktreeError: (err: unknown) => err is WorktreeError;
   createWorktreeError: (
     code: WorktreeError['code'],
@@ -146,6 +146,8 @@ export interface SessionCoordinatorAssemblyDeps {
   // Manager accessors & delegates
   isShuttingDown: () => boolean;
   setShuttingDown: (value: boolean) => void;
+  isDesktopActiveSession?: (sessionId: string) => boolean;
+  disposeStandbyPools?: () => Promise<void>;
   getTarget: () => RenderTarget | undefined;
   getBatchQueue: () => EngineEventEnvelope[];
   setBatchQueue: (q: EngineEventEnvelope[]) => void;
@@ -329,6 +331,7 @@ export interface SessionCoordinatorAssemblyDeps {
   clearSubagentTranscriptCache: (sessionId: string) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
+  onAdapterEpochBumped: (sessionId: string, nextEpoch: number) => void;
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   prepareRaceContextHandover: LifecycleOpsHost['prepareRaceContextHandover'];
   isProviderHandovering?: (sessionId: string) => boolean;
@@ -901,6 +904,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     closingSessions: state.closingSessions,
     undoingSessions: state.undoingSessions,
     compactingSessions: state.compactingSessions,
+    worktreeOpsBusy: state.worktreeOpsBusy,
+    seedInflight: state.seedInflight,
+    turnRetryOf: deps.turnRetryOf,
     adapterDisposals: state.adapterDisposals,
     turnIdBase: state.turnIdBase,
     lastUsageSnapshot: state.lastUsageSnapshot,
@@ -918,6 +924,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     runtimeWireRecorders: state.runtimeWireRecorders,
     isShuttingDown: deps.isShuttingDown,
     setShuttingDown: deps.setShuttingDown,
+    isDesktopActiveSession: deps.isDesktopActiveSession,
+    disposeStandbyPools: deps.disposeStandbyPools,
+    onAdapterEpochBumped: deps.onAdapterEpochBumped,
     isDispatching: deps.isDispatching,
     hasPendingDispatchAbort: (sessionId) => (state.pendingDispatchAborts.get(sessionId)?.size ?? 0) > 0,
     hasPendingWork: deps.hasPendingWork,
@@ -1305,8 +1314,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     sessionCatalogReady: () => sessionCatalogReadyFromFile(deps.metaFile),
     forward: deps.forward,
     sweepShadow: (liveRoots, opts) => deps.getChanges().sweepShadow(liveRoots, opts),
-    gcShadow: (root, keepSessionIds, opts) =>
-      opts ? deps.getChanges().gcShadow(root, keepSessionIds, opts) : deps.getChanges().gcShadow(root, keepSessionIds),
+    isRepoLocked: (root) => deps.getChanges().isShadowRepoLocked(root),
+    gcShadow: (root, keepSessionIds, opts, control) =>
+      deps.getChanges().gcShadow(root, keepSessionIds, opts, control),
     listShadowRepos: () => deps.getChanges().listShadowRepos(),
     destroyShadowRepo: (name) => deps.getChanges().destroyShadowRepo(name),
     userDataDir: deps.getUserDataDir,

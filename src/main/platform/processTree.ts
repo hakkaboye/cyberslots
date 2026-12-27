@@ -21,8 +21,13 @@ export const KILL_TREE_GRACE_MS = 3_000;
 export interface KillTreeTarget {
   pid?: number | undefined;
   exitCode: number | null;
+  signalCode?: NodeJS.Signals | null;
   killed: boolean;
   kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+function isDirectAlive(target: KillTreeTarget): boolean {
+  return target.exitCode === null && (target.signalCode ?? null) === null;
 }
 
 /** spawn 返回值的窄面：只用到 `error` 事件（taskkill 启动失败回退 child.kill）。 */
@@ -183,7 +188,7 @@ export function killProcessTree(
 
   const ports: ProcessTreePorts = { ...defaultPorts(), ...overrides };
   const pid = target.pid;
-  const directAlive = target.exitCode === null;
+  const directAlive = isDirectAlive(target);
 
   if (!directAlive && !options.group && ports.platform !== 'darwin') {
     return;
@@ -217,11 +222,11 @@ export function killProcessTree(
     }
     scheduleEscalation(() => {
       if (!readId) {
-        if (target.exitCode === null) target.kill('SIGKILL');
+        if (isDirectAlive(target)) target.kill('SIGKILL');
         return;
       }
       const rootExpected = identities.get(pid);
-      if (target.exitCode === null && (!rootExpected || readId(pid) === rootExpected)) {
+      if (isDirectAlive(target) && (!rootExpected || readId(pid) === rootExpected)) {
         target.kill('SIGKILL');
       }
       for (const [member, expected] of identities) {
@@ -249,7 +254,7 @@ export function killProcessTree(
       try {
         ports.signal(-pid, signal);
       } catch {
-        if (target.exitCode === null) target.kill(signal);
+        if (isDirectAlive(target)) target.kill(signal);
       }
     };
     signalGroup('SIGTERM');
@@ -279,7 +284,7 @@ export function killProcessTree(
     : descendants;
   sendDescendantsSignal(initialDescendants, 'SIGTERM', ports);
   scheduleEscalation(() => {
-    const rootStillOurs = target.exitCode === null;
+    const rootStillOurs = isDirectAlive(target);
     if (rootStillOurs) target.kill('SIGKILL');
 
     const finalTargets: number[] = [];

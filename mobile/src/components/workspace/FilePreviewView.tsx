@@ -32,16 +32,20 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { Components } from 'react-markdown';
 import { MdFileBody } from '../MdBody';
-import { Lock, MessageSquarePlus, Pencil, Save } from 'lucide-react';
+import { Lock, Maximize2, MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteFsExistsResult, RemoteGitBaseContent } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import FileIcon from './fileIcons';
 import HtmlFilePreview from './HtmlFilePreview';
+import { InlineImageZoom } from './InlineImageZoom';
+import { MOBILE_IMAGE_PREVIEW_MAX_BYTES } from '../imageZoomMath';
 import { BrandSpinner } from '../BrandSpinner';
+import { Lightbox } from '../Lightbox';
 import { MobileMdLink, type OpenLocalFile } from '../MobileMdLink';
 import { MdPreviewImg } from './MdPreviewImg';
 import { CodeViewer } from './CodeViewer';
@@ -52,8 +56,10 @@ import { useForeground } from '../../hooks/useForeground';
 import { useI18nStore, useT } from '../../i18n';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { MOBILE_Z_CLASS } from '../../layers/zIndex';
+import { haptics } from '../../services/haptics';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { previewLineDiff } from './sourcePreview';
+import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { fmtBytes } from '@shared/format';
 import { resolveMdLinkHref } from '@shared/localLinks';
 
@@ -116,7 +122,7 @@ export function FilePreviewView({
   const [dataKey, setDataKey] = useState(fileKey0);
   const [gitBase, setGitBase] = useState<RemoteGitBaseContent | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [errorState, setErrorState] = useState<{ key: string; msg: string } | null>(null);
   const [mode, setMode] = useState<'preview' | 'source'>('preview');
 
   // -------------------------------------------------------------- 编辑态
@@ -133,9 +139,31 @@ export function FilePreviewView({
    *  编辑）；内容一律保留。桌面 FilePreview.deleted 同款语义。 */
   const [deleted, setDeleted] = useState(false);
   const [unsavedAsk, setUnsavedAsk] = useState(false);
+  const [lightboxState, setLightboxState] = useState<{
+    src: string;
+    isFile: boolean;
+    name: string;
+    size?: number;
+  } | null>(null);
+  const lastLightboxHeaderRef = useRef<{ isFile: boolean; name: string; size?: number }>({ isFile: false, name: '' });
+  if (lightboxState) {
+    lastLightboxHeaderRef.current = {
+      isFile: lightboxState.isFile,
+      name: lightboxState.name,
+      size: lightboxState.size,
+    };
+  }
   const pendingProceedRef = useRef<(() => void) | null>(null);
 
   const fileKeyRef = useRef(fileKey0);
+  const enterEditSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const lastLoadedKeyRef = useRef('');
   // 保存成功后 bump 触发一次重读：快照恢复场景 data 可能为 null，
   // 且 git 状态/文件大小保存后也需要刷新。
@@ -196,7 +224,7 @@ export function FilePreviewView({
   const handleConfirmedGone = useCallback((): void => {
     if (editingRef.current && draftRef.current !== null && draftRef.current !== baselineRef.current) {
       setDeleted(true);
-      setError('');
+      setErrorState(null);
       return;
     }
     draftSnapshots.delete(fileKeyRef.current);
@@ -230,6 +258,9 @@ export function FilePreviewView({
     setSaveError('');
     setUnsavedAsk(false);
     setDeleted(false); // 切文件：orphan 态归属旧文件，随新文件读盘重新判定。
+    setLightboxState(null);
+    enterEditSeqRef.current += 1;
+    setEnteringEdit(false);
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
     setMode(MD_EXTS.has(ext) || HTML_EXTS.has(ext) ? 'preview' : 'source');
   }, [sessionId, path, persistSnapshot]);
@@ -240,7 +271,7 @@ export function FilePreviewView({
     const firstLoad = lastLoadedKeyRef.current !== key;
     lastLoadedKeyRef.current = key;
     if (firstLoad) setLoading(true);
-    setError('');
+    setErrorState(null);
     void Promise.all([
       client.call<RemoteFileContent>('fs.read', { sessionId, path }, 30_000),
       readOnly
@@ -281,7 +312,7 @@ export function FilePreviewView({
         void confirmGone().then((gone) => {
           if (!alive) return;
           if (gone) handleConfirmedGone();
-          else setError(rpcErrorMessage(err, t('readFileFailed'), { path }));
+          else setErrorState({ key, msg: rpcErrorMessage(err, t('readFileFailed'), { path }) });
         });
       })
       .finally(() => {
@@ -292,11 +323,16 @@ export function FilePreviewView({
     };
   }, [sessionId, path, refreshKey, reloadTick, readOnly]);
 
+  // 按当前 fileKey0 同步派生有效数据/错误/gitBase：切文件加载中与失败首帧绝不消费或泄漏上一文件状态
+  const currentData = dataKey === fileKey0 ? data : null;
+  const currentGitBase = dataKey === fileKey0 ? gitBase : null;
+  const error = errorState && errorState.key === fileKey0 ? errorState.msg : '';
+
   // 预览态对已加载文本；编辑态对未保存草稿实时重算（桌面 FilePreview 同口径：
   // 改一行立刻看到 gutter 色条变化，不必等保存）。
   const lineDiff = useMemo(
-    () => previewLineDiff(gitBase, editing && draft !== null ? draft : data?.text ?? ''),
-    [gitBase, editing, draft, data?.text],
+    () => previewLineDiff(currentGitBase, editing && draft !== null ? draft : currentData?.text ?? ''),
+    [currentGitBase, editing, draft, currentData?.text],
   );
   const fileName = path.split(/[\\/]/).pop() ?? path;
 
@@ -311,7 +347,7 @@ export function FilePreviewView({
       selectionSnippet(
         {
           path,
-          ext: data?.ext,
+          ext: currentData?.ext,
           text: sel.text,
           startLine: sel.startLine ?? undefined,
           endLine: sel.endLine ?? undefined,
@@ -323,31 +359,37 @@ export function FilePreviewView({
 
   /** 进入编辑：截断文件先全量读（防截断草稿覆盖全文件）；未截断直接用已加载文本。 */
   const enterEdit = async (): Promise<void> => {
-    if (readOnly || !data || enteringEdit) return;
+    if (readOnly || !currentData || enteringEdit) return;
+    const startKey = fileKeyRef.current;
     setSaveError('');
     setConflictText(null);
-    if (data.truncated) {
+    if (currentData.truncated) {
+      const seq = ++enterEditSeqRef.current;
       setEnteringEdit(true);
       try {
         const full = await client.call<RemoteFileContent>('fs.read', { sessionId, path, full: true }, 60_000);
+        if (!mountedRef.current || fileKeyRef.current !== startKey || enterEditSeqRef.current !== seq) return;
         if (full.binary || full.imageUrl) return;
         setData(full);
-        setDataKey(fileKeyRef.current);
+        setDataKey(startKey);
         setBaseline(full.text);
         setDraft(full.text);
         setEditing(true);
       } catch (err) {
+        if (!mountedRef.current || fileKeyRef.current !== startKey || enterEditSeqRef.current !== seq) return;
         showToast(
           err instanceof Error && err.message.includes('file_too_large')
             ? t('fileTooLargeEdit')
             : rpcErrorMessage(err, t('readFullFileFailed')),
         );
       } finally {
-        setEnteringEdit(false);
+        if (mountedRef.current && fileKeyRef.current === startKey && enterEditSeqRef.current === seq) {
+          setEnteringEdit(false);
+        }
       }
       return;
     }
-    setDraft(data.text);
+    setDraft(currentData.text);
     setEditing(true);
   };
 
@@ -452,9 +494,20 @@ export function FilePreviewView({
   const { mounted: askMounted, leaving: askLeaving } = useEnterLeave(unsavedAsk, 160);
   useBackIntercept(unsavedAsk, () => { if (!saving) setUnsavedAsk(false); }, { modal: 'file-unsaved' });
 
-  const canEdit = !readOnly && !!data && !data.binary && !data.imageUrl;
+  const openStandaloneLightbox = useCallback((): void => {
+    if (!currentData?.imageUrl) return;
+    haptics.impact('light');
+    setLightboxState({ src: currentData.imageUrl, isFile: true, name: fileName, size: currentData.size });
+  }, [currentData?.imageUrl, currentData?.size, fileName]);
+
+  const openMdLightbox = useCallback((src: string): void => {
+    haptics.impact('light');
+    setLightboxState({ src, isFile: false, name: '' });
+  }, []);
+
+  const canEdit = !readOnly && !!currentData && !currentData.binary && !currentData.imageUrl;
   const showReadOnlyHint =
-    readOnly && !loading && !error && !!data && dataKey === fileKey0 && !data.binary && !data.imageUrl;
+    readOnly && !loading && !error && !!currentData && !currentData.binary && !currentData.imageUrl;
   const mdComponents = useMemo<Components>(
     () => ({
       a: (props) => (
@@ -470,10 +523,11 @@ export function FilePreviewView({
           docPath={path}
           sessionId={sessionId}
           refreshKey={refreshKey}
+          onImageClick={openMdLightbox}
         />
       ),
     }),
-    [path, readOnly, onOpenFile, sessionId, refreshKey],
+    [path, readOnly, onOpenFile, sessionId, refreshKey, openMdLightbox],
   );
 
   return (
@@ -491,17 +545,17 @@ export function FilePreviewView({
             className="shrink-0 text-ink-faint"
           />
         )}
-        {gitBase?.status ? (
+        {currentGitBase?.status ? (
           <span
             className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
-            style={{ color: GIT_COLORS[gitBase.status] ?? 'var(--ink-faint)', background: 'var(--bg-active)' }}
+            style={{ color: GIT_COLORS[currentGitBase.status] ?? 'var(--ink-faint)', background: 'var(--bg-active)' }}
           >
-            {gitBase.status}
+            {currentGitBase.status}
           </span>
         ) : null}
-        {data?.size !== undefined && (
+        {currentData?.size !== undefined && (
           <span className="shrink-0 font-mono text-[11px] text-ink-faint">
-            {fmtBytes(data.size)}
+            {fmtBytes(currentData.size)}
           </span>
         )}
         {editing ? (
@@ -535,7 +589,7 @@ export function FilePreviewView({
                 {enteringEdit ? <BrandSpinner size={12} color="var(--accent)" /> : <Pencil size={13} />}
               </button>
             )}
-            {(MD_EXTS.has(data?.ext ?? '') || HTML_EXTS.has(data?.ext ?? '')) && (
+            {(MD_EXTS.has(currentData?.ext ?? '') || HTML_EXTS.has(currentData?.ext ?? '')) && (
               <button
                 onClick={() => setMode((m) => (m === 'preview' ? 'source' : 'preview'))}
                 className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
@@ -543,7 +597,17 @@ export function FilePreviewView({
                 {mode === 'preview' ? t('sourceCode') : t('preview')}
               </button>
             )}
-            {data && (onAddToDraft || onAddFileRef) && (
+            {currentData?.imageUrl && (
+              <button
+                type="button"
+                onClick={openStandaloneLightbox}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover"
+                aria-label={t('imageFullscreen')}
+              >
+                <Maximize2 size={13} />
+              </button>
+            )}
+            {currentData && (onAddToDraft || onAddFileRef) && (
               <button
                 onClick={addFileRef}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover"
@@ -565,7 +629,7 @@ export function FilePreviewView({
           <span className="min-w-0 flex-1">{t('fpReadOnlyOutsideBanner')}</span>
         </div>
       )}
-      {!editing && data?.truncated && (
+      {!editing && currentData?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           {t('fileTooLargePreview')}
         </div>
@@ -622,7 +686,7 @@ export function FilePreviewView({
       )}
 
       <div className="min-h-0 flex-1">
-        {loading ? (
+        {loading || (!currentData && !error) ? (
           <div className="flex h-full items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={14} color="var(--accent)" /> {t('reading')}
           </div>
@@ -631,88 +695,111 @@ export function FilePreviewView({
             <span>{error}</span>
           </div>
         ) : editing && draft !== null ? (
-          <CodeEditor draft={draft} ext={data?.ext ?? path.split('.').pop()?.toLowerCase() ?? ''} lineDiff={lineDiff} onChange={setDraft} />
-        ) : data?.imageUrl ? (
-          <div className="h-full overflow-auto p-3" style={{ background: 'var(--bg-panel)' }}>
-            <img src={data.imageUrl} alt={fileName} className="mx-auto max-h-full max-w-full rounded-lg object-contain" />
-          </div>
-        ) : data?.binary ? (
+          <CodeEditor draft={draft} ext={currentData?.ext ?? path.split('.').pop()?.toLowerCase() ?? ''} lineDiff={lineDiff} onChange={setDraft} />
+        ) : currentData?.imageUrl ? (
+          <InlineImageZoom src={currentData.imageUrl} alt={fileName} onOpenFullscreen={openStandaloneLightbox} />
+        ) : currentData?.binary ? (
           <div className="flex h-full items-center justify-center px-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            {t('binaryNoPreview')}
+            {FILE_CHIP_IMAGE_RE.test(fileName) && currentData.size > MOBILE_IMAGE_PREVIEW_MAX_BYTES
+              ? t('imageTooLargePreview')
+              : t('binaryNoPreview')}
           </div>
-        ) : data ? (
-          HTML_EXTS.has(data.ext) && mode === 'preview' ? (
-            <HtmlFilePreview text={data.text} path={path} />
-          ) : MD_EXTS.has(data.ext) && mode === 'preview' ? (
+        ) : currentData ? (
+          HTML_EXTS.has(currentData.ext) && mode === 'preview' ? (
+            <HtmlFilePreview text={currentData.text} path={path} />
+          ) : MD_EXTS.has(currentData.ext) && mode === 'preview' ? (
             <div className="h-full overflow-auto px-4 py-3">
               <MdFileBody
-                text={data.text}
+                text={currentData.text}
                 docKey={fileKey0}
                 a={mdComponents.a}
                 img={mdComponents.img}
               />
             </div>
           ) : (
-            <CodeViewer text={data.text} ext={data.ext} lineDiff={lineDiff} onAddSelection={onAddToDraft ? addSelection : undefined} />
+            <CodeViewer text={currentData.text} ext={currentData.ext} lineDiff={lineDiff} onAddSelection={onAddToDraft ? addSelection : undefined} />
           )
         ) : null}
       </div>
 
-      {/* 未保存修改三选确认（保存并退出 / 放弃修改 / 取消） */}
-      {askMounted && (
-        <div
-          className={`fixed inset-0 ${MOBILE_Z_CLASS.confirm} flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm ${
-            askLeaving ? 'overlay-out' : 'overlay-in'
-          }`}
-          style={askLeaving ? { pointerEvents: 'none' } : undefined}
-          role="dialog"
-          aria-modal="true"
-        >
+      <Lightbox
+        srcs={lightboxState ? [lightboxState.src] : []}
+        index={lightboxState ? 0 : null}
+        onIndexChange={() => {}}
+        onClose={() => setLightboxState(null)}
+        headerLeft={
+          lastLightboxHeaderRef.current.isFile ? (
+            <div className="flex min-w-0 items-baseline gap-2">
+              <span className="min-w-0 truncate font-mono text-[12.5px] font-medium text-white">
+                {lastLightboxHeaderRef.current.name}
+              </span>
+              {lastLightboxHeaderRef.current.size !== undefined && (
+                <span className="shrink-0 font-mono text-[11px] tabular-nums text-white/65">
+                  {fmtBytes(lastLightboxHeaderRef.current.size)}
+                </span>
+              )}
+            </div>
+          ) : undefined
+        }
+      />
+
+      {/* 未保存修改三选确认（保存并退出 / 放弃修改 / 取消）：Portal 逃逸外层 Sheet z-40 层叠上下文，让 z-[60] 真正高于 Toast */}
+      {askMounted &&
+        createPortal(
           <div
-            className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl ${askLeaving ? 'pop-out' : 'pop-in'}`}
-            style={{ background: 'var(--bg)', border: '1px solid var(--line)' }}
+            className={`fixed inset-0 ${MOBILE_Z_CLASS.confirm} flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm ${
+              askLeaving ? 'overlay-out' : 'overlay-in'
+            }`}
+            style={askLeaving ? { pointerEvents: 'none' } : undefined}
+            role="dialog"
+            aria-modal="true"
           >
-            <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
-              {t('unsavedTitle')}
-            </div>
-            <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-              {t('unsavedBody')}
-            </div>
-            <div className="mt-4 flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={() => void doSave(pendingProceedRef.current ?? undefined)}
-                disabled={saving}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
-                style={{ background: 'var(--accent)' }}
-              >
-                {saving && <BrandSpinner size={13} color="#fff" />}
-                {t('saveAndExit')}
-              </button>
-              <div className="flex items-center justify-end gap-2">
+            <div
+              className={`w-full max-w-xs rounded-2xl p-5 shadow-2xl ${askLeaving ? 'pop-out' : 'pop-in'}`}
+              style={{ background: 'var(--bg)', border: '1px solid var(--line)' }}
+            >
+              <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+                {t('unsavedTitle')}
+              </div>
+              <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                {t('unsavedBody')}
+              </div>
+              <div className="mt-4 flex flex-col gap-2">
                 <button
                   type="button"
-                  onClick={() => setUnsavedAsk(false)}
+                  onClick={() => void doSave(pendingProceedRef.current ?? undefined)}
                   disabled={saving}
-                  className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
-                  style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
+                  style={{ background: 'var(--accent)' }}
                 >
-                  {t('cancel')}
+                  {saving && <BrandSpinner size={13} color="#fff" />}
+                  {t('saveAndExit')}
                 </button>
-                <button
-                  type="button"
-                  onClick={discardAndProceed}
-                  disabled={saving}
-                  className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
-                  style={{ background: 'var(--bg-panel)', color: 'var(--err)' }}
-                >
-                  {t('discardChanges')}
-                </button>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUnsavedAsk(false)}
+                    disabled={saving}
+                    className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
+                    style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+                  >
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={discardAndProceed}
+                    disabled={saving}
+                    className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
+                    style={{ background: 'var(--bg-panel)', color: 'var(--err)' }}
+                  >
+                    {t('discardChanges')}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

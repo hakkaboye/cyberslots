@@ -1,5 +1,6 @@
 import type { AntigravityAccountSlotId, AntigravityCatalogModelView } from '@shared/antigravity';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import type { GitPushRepoResult } from '@shared/gitShip';
 import type {
   AntigravityCatalogSnapshot,
   CronRailActResult,
@@ -15,6 +16,7 @@ import type { SessionLinkDraftItem } from '@shared/sessionLink';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { FoldProfile } from '@shared/transcriptFold';
 import type { CanonicalPathOptions } from './rightPanelMemoryStore';
+import type { HomeView, ShellView, ShellViewKind } from './shellRoute';
 import type { WebActionOutcome, WebDebugSendPayload, WebWorkbenchToast } from '../web/host/WebWorkbenchHost';
 import type {
   AppSettings,
@@ -221,35 +223,31 @@ export interface ChatState {
    *  用于 `+` 按钮、入口行与 Toast 持续呈现 loading 态，防重入与丢状态）。 */
   antigravityAccountSwitching: Record<string, AntigravityAccountSlotId | undefined>;
   settings: AppSettings | null;
-  settingsOpen: boolean;
+  /** 互斥全窗壳层视图（settings / usage / archived / cron；关闭时无损显露底层 MainSurface）。 */
+  shellView: ShellView | null;
+  /** 无活动会话且不在赛马页时的 <main> 兜底视图（永不压过 activeSessionId）。 */
+  homeView: HomeView;
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
    *  自动打开判定在 App.tsx 启动蒙层淡出处：!onboardingCompleted && 无会话。 */
   onboardingOpen: boolean;
-  cronOpen: boolean;
-  /** 「从对话菜单进入新建绑定任务」时记录的会话 id；关闭面板后清空。 */
-  cronAttachSessionId: string | null;
-  /** 「查看本会话定时任务」的列表过滤：非空则定时任务面板只显示该会话的任务；关闭面板后清空。 */
-  cronListSessionId: string | null;
-  /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
-  cronEditTask: CronTask | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck; requestId?: number } | null;
   /** worktree 合流面板（非空即显示）：按 sessionId 打开，打开即 mergePrecheck
    *  拉取实时状态 —— git 是唯一状态机，面板不持有自己的持久状态。 */
   worktreeMergeSessionId: string | null;
+  /** 轻量 Git 收口弹窗（Commit / Push 双模式单挂载）。 */
+  gitCommitDialog: { sessionId: string; mode: 'commit' | 'push'; returnToMerge?: boolean } | null;
+  /** Git 提交执行中标志（供 closeNavigationOverlays 决定是否保留弹窗）。 */
+  gitCommitBusy: boolean;
+  /** 会话级推送失败常驻摘要。 */
+  gitPushError: Record<string, { ts: number; results: GitPushRepoResult[] } | undefined>;
   /** 合流**动作执行**失败的常驻失败卡（sessionId → 消息+时间戳）：与 precheck 错误
    *  分级双轨——precheck 成功绝不清它（闪失根治）；仅「知道了」/「重试」/ 合流成功
    *  可清。内存级：面板重开保留，应用重启消失。 */
   worktreeMergeActionError: Record<string, { msg: string; ts: number }>;
-  /** 「已归档会话」查看入口（模态）。 */
-  archivedOpen: boolean;
-  /** 用量统计视图（全屏覆盖层）。 */
-  usageOpen: boolean;
   /** 导航代次（每次导航/切换壳层覆盖层单调递增）：防切引擎预检或在途延时回调落地复活已关覆盖层。 */
   navigationEpoch: number;
-  /** 总控制台（Mission Control）看板 — 无活动会话时的首页视图。 */
-  dashboardOpen: boolean;
   /** 总控制台 Quick Zoom 弹窗正在查看的会话 id（null = 关闭）。 */
   missionZoomSessionId: string | null;
   setMissionZoomSessionId: (id: string | null) => void;
@@ -423,10 +421,11 @@ export interface ChatState {
   /** 外部传入的目标项目（如系统右键「通过 CyberSlots 打开」），进入 NewSessionView 预选聚焦态。 */
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
-  /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭设置/用量/归档/
-   *  定时任务/侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
-   *  只看板 dashboardOpen 不在此列 —— 它是主视图而非覆盖层，由调用方自管。 */
-  closeNavigationOverlays: () => void;
+  /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭 shellView（设置/用量/
+   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态；
+   *  可选传入 `nextShellView` 在单次原子更新内直接落入新壳层视图，避免瞬态 `shellView: null`。
+   *  homeView 属主视图而非覆盖层，由调用方自管。 */
+  closeNavigationOverlays: (nextShellView?: ShellView | null) => void;
   /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
    *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
    *  可选携带预选项目目标（project 传 null 表示显式清除）。 */
@@ -436,11 +435,13 @@ export interface ChatState {
    *  （对话内「去引擎设置修改」跳转用），category 传入时直达对应工具/主分类页。 */
   openSettings: (opts?: { engine?: EngineId; category?: string }) => void;
   /** 统一壳层覆盖视图打开入口（归档 / 用量 / 定时任务 / 设置）：互斥清理其它覆盖层并推进 navigationEpoch。 */
-  openShellView: (view: 'settings' | 'usage' | 'archived' | 'cron') => void;
-  /** 一次性跳转目标：SettingsView 消费后即清（避免下次手动打开仍被拽走）。 */
-  settingsFocusEngine: EngineId | null;
+  openShellView: (view: ShellViewKind) => void;
+  /** 关闭当前壳层视图；传入 expectedKind 时仅在当前打开的就是该类别时才关闭（防旧关闭误关兄弟视图）。 */
+  closeShellView: (expectedKind?: ShellViewKind) => void;
+  /** 清除定时任务壳层的一次性作用域（attach/edit/list → all），仅在当前处于 cron 视图时生效。 */
+  clearCronScope: () => void;
+  /** 消费设置页一次性跳转目标（仅在当前处于 settings 视图时原地清空）。 */
   clearSettingsFocusEngine: () => void;
-  settingsFocusCategory?: string | null;
   clearSettingsFocusCategory?: () => void;
   /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
   openExternalFolder: (folderPath: string) => void;
@@ -735,6 +736,7 @@ export interface ChatState {
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string, line?: number): void;
+  requestTurnChangePreview(sessionId: string, messageId: string, rawPath: string): void;
   /** 登记一次工作区文件变更（FileTree 删除/改名/移动成功后调用）。
    *  WorkspacePanel 消费：命中已打开文件时关预览 / 迁移路径 / 触发失效探针。 */
   pushFsEvent(sessionId: string, ev: Omit<FsPathEvent, 'nonce'>): void;
@@ -796,7 +798,7 @@ export interface ChatState {
    *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
   subagentApplyEvidence: PartialEngineMap<'ack' | 'assumed'>;
   /** 共享 server 引擎的降级标记：external = kimi 复用用户自跑的 web 实例（写不进去）；
-   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
+   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 仍在（仍绑旧模型，本端不清段）。
    *  有值时设置页改提示未应用，且不弹「已生效」；两端按成因给不同文案。 */
   subagentApplyDegraded: PartialEngineMap<'external' | 'residual'>;
   setSubagentApply(status: SubagentApplyStatus): void;
@@ -917,6 +919,14 @@ export interface ChatState {
   /** 合流动作失败上/下常驻卡（见 worktreeMergeActionError）。 */
   setWorktreeMergeActionError(sessionId: string, msg: string): void;
   clearWorktreeMergeActionError(sessionId: string): void;
+  /** 轻量 Git 收口弹窗控制（含与合流面板的原子交接）。 */
+  openGitCommitDialog(req: { sessionId: string; mode?: 'commit' | 'push'; returnToMerge?: boolean }): void;
+  closeGitCommitDialog(): void;
+  openCommitFromMerge(sessionId: string): void;
+  returnFromCommitToMerge(sessionId: string): void;
+  setGitCommitBusy(busy: boolean): void;
+  setGitPushError(sessionId: string, results: GitPushRepoResult[]): void;
+  clearGitPushError(sessionId: string): void;
   /** 拉取待合流汇总表：无条件执行（侧栏分支图标默认高亮需要数据）——内部
    *  在途去重 + 尾随补拉，各触发点（启动/回合收尾/合流面板动作/筛选开关）
    *  可放心连发。 */
@@ -969,6 +979,8 @@ export interface WorkspaceDiffView {
   external: boolean;
   accepted?: boolean;
   line?: number;
+  /** 仅单轮快照 diff 携带；缺省表示会话累计 diff。 */
+  turn?: { messageId: string };
 }
 
 /** WorkspacePanel 的会话级视图状态：多开文件标签、收起状态与变更 diff 分别保留，

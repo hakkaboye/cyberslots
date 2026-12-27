@@ -19,7 +19,7 @@ import type { MainEnginePlugin } from './types';
  */
 export const DEFAULT_DSH_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
   kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
-  background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow'], scenarioLifecycle: 'intra-or-spontaneous' },
+  background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'workflow', 'job'], scenarioLifecycle: 'intra-or-spontaneous' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.dsh, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
   usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true, timing: { main: 'none', subagent: 'none' } },
   compaction: { mode: 'slash-execute', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, autoCardDedupMax: 16, openCardMode: 'patch', settleCardMode: 'snapshot' },
@@ -43,6 +43,8 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   capability: ENGINE_CAPABILITIES.dsh,
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
   protocolProfile: DEFAULT_DSH_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 2 },
+  builtinMcpTransport: 'gateway-shared',
   supportsAgentPreset: true,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -135,7 +137,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
     const { DshAdapter } = await import('../dsh/DshAdapter');
     const hasSharedMcp = Boolean(hosts.sharedMcpRouter && hosts.builtinMcpGateway && resolveLiveMcpAccess);
     if (!readOnly) {
-      if (hasSharedMcp) builtinMcp.prewarm();
+      if (hasSharedMcp) builtinMcp.prewarm('gateway');
       else builtinMcp.logDegraded('dsh');
     }
     await hosts.dshHost.ensure(dshResolveInput(settings, userDataDir));

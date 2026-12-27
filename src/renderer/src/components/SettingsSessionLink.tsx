@@ -15,11 +15,12 @@ import {
   type SessionLinkDefaultReadScope,
   type SessionLinkSettings,
 } from '@shared/sessionLink';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS, type AppSettings, type EngineId } from '@shared/types';
 import { useT } from '../i18n';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 
-const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
+const ALL_ENGINES = BUILT_IN_ENGINE_IDS as readonly EngineId[];
 
 interface SessionLinkPaneProps {
   settings: AppSettings;

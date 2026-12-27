@@ -79,6 +79,8 @@ function renderStreamItem(it: StreamItem, ctx: StreamRenderContext): JSX.Element
         sessionModelId={ctx.sessionModelId}
         metrics={ctx.turnMetrics?.get(m.id)}
         turnCost={ctx.turnCosts?.[m.id]}
+        promptMessageId={ctx.turnPromptIds?.get(m.id)}
+        onOpenTurnChangeDiff={ctx.onOpenTurnChangeDiff}
         onToast={ctx.onToast ?? noopToast}
       />
     );
@@ -120,6 +122,8 @@ export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: Re
     return (
       <StreamFoldContext.Provider value={ctx.fold ?? STANDARD_FOLD_DEFAULTS_MOBILE}>
         <WorkedForRow
+          workedKey={it.key}
+          anchorId={it.anchorId}
           durationMs={it.durationMs}
           stageCount={it.stageCount}
           items={it.items}

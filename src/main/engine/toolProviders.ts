@@ -10,7 +10,7 @@ export interface BrowserToolProvider {
   claudeMcpConfigPath(sessionId: string): string;
   codexConfigArgs(sessionId: string): string[];
   logDegraded(engine: EngineId): void;
-  prewarm?(): void;
+  prewarm?(mode?: 'gateway' | 'stdio' | 'in-process'): void;
   releaseSession?(sessionId: string): Promise<void>;
   releaseOwnerForSession?(sessionId: string): void;
   turnEnded?(sessionId: string): void;

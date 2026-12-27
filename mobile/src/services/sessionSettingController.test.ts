@@ -112,12 +112,12 @@ describe('mobile/sessionSettingController', () => {
 
     expect(res).toEqual({ ok: true, changed: true });
     expect(callSpy).toHaveBeenCalledWith('session.setEffort', { sessionId: SID, effort: 'low' }, 60_000);
-    expect(onToast).toHaveBeenCalledWith(zh.settingEffectEffortNextTurn, { duration: 4500 });
+    expect(onToast).toHaveBeenCalledWith(zh.settingEffectEffortHot, { duration: 4500 });
   });
 
   it('model：8 引擎运行中均命中对应生效文案，idle 与 starting 均落「操作成功」', async () => {
-    const hot = ['claude', 'omp', 'kimi', 'pi', 'antigravity', 'opencode', 'dsh'];
-    const nextTurn = ['codex'];
+    const hot = ['claude', 'omp', 'pi', 'opencode', 'dsh'];
+    const nextTurn = ['codex', 'kimi', 'antigravity'];
 
     for (const engine of hot) {
       const onToast = vi.fn();
@@ -151,9 +151,18 @@ describe('mobile/sessionSettingController', () => {
     expect(onToast).toHaveBeenCalledWith(zh.settingEffectModelHot, { duration: 4500 });
   });
 
-  it('effort：全 8 引擎 running/awaiting 均弹 settingEffectEffortNextTurn（4500ms），兼容旧桌面 {} 返回并保护 stale seq 与 pushGen', async () => {
-    const engines = ['codex', 'claude', 'kimi', 'omp', 'opencode', 'dsh', 'pi', 'antigravity'];
-    for (const engine of engines) {
+  it('effort：全 8 引擎 running/awaiting 按单源默认弹 hot/next-turn（4500ms），支持 RPC effect 覆盖与旧桌面 {} 兼容并保护 stale seq 与 pushGen', async () => {
+    const hotEngines = ['omp', 'pi', 'opencode', 'dsh', 'claude'];
+    const nextTurnEngines = ['codex', 'kimi', 'antigravity'];
+    for (const engine of hotEngines) {
+      const onToast = vi.fn();
+      seedState({ engine, status: 'running', effort: 'low' });
+      callSpy.mockResolvedValueOnce({});
+      await changeMobileEffort({ sessionId: SID, engine, effort: 'high', currentEffective: 'low', onToast });
+      expect(onToast, engine).toHaveBeenCalledWith(zh.settingEffectEffortHot, { duration: 4500 });
+      expect(useRemoteStore.getState().runtimeBySession[SID]?.thinking?.current).toBe('high');
+    }
+    for (const engine of nextTurnEngines) {
       const onToast = vi.fn();
       seedState({ engine, status: 'running', effort: 'low' });
       callSpy.mockResolvedValueOnce({});
@@ -161,6 +170,25 @@ describe('mobile/sessionSettingController', () => {
       expect(onToast, engine).toHaveBeenCalledWith(zh.settingEffectEffortNextTurn, { duration: 4500 });
       expect(useRemoteStore.getState().runtimeBySession[SID]?.thinking?.current).toBe('high');
     }
+
+    // RPC 实际 effect 覆盖默认值：codex 返回 hot、claude 返回 next-turn，且不把 effect 写入 runtimeBySession
+    const onToastOverride = vi.fn();
+    seedState({ engine: 'codex', status: 'running', effort: 'low' });
+    callSpy.mockResolvedValueOnce({
+      models: { current: 'm-1', available: ['m-1'] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      thinking: { current: 'high', available: ['low', 'high'] },
+      effect: 'hot',
+    });
+    await changeMobileEffort({ sessionId: SID, engine: 'codex', effort: 'high', currentEffective: 'low', onToast: onToastOverride });
+    expect(onToastOverride).toHaveBeenCalledWith(zh.settingEffectEffortHot, { duration: 4500 });
+    expect('effect' in (useRemoteStore.getState().runtimeBySession[SID] ?? {})).toBe(false);
+
+    const onToastDowngrade = vi.fn();
+    seedState({ engine: 'claude', status: 'running', effort: 'low' });
+    callSpy.mockResolvedValueOnce({ effect: 'next-turn' });
+    await changeMobileEffort({ sessionId: SID, engine: 'claude', effort: 'high', currentEffective: 'low', onToast: onToastDowngrade });
+    expect(onToastDowngrade).toHaveBeenCalledWith(zh.settingEffectEffortNextTurn, { duration: 4500 });
 
     // 并发 A -> B：A 失败不得覆盖 B 的最终结果与 toast，B 成功后才弹一次提示
     const onToast = vi.fn();
@@ -208,6 +236,39 @@ describe('mobile/sessionSettingController', () => {
     useRemoteStore.getState().setRuntime(SID, pushedRt);
     dStale.resolve({});
     await pStale;
+    expect(useRemoteStore.getState().runtimeBySession[SID]?.thinking?.current).toBe('high');
+
+    // A → B 突发期间 A 完成触发 pushRuntime 使 pushGen 前移，不得误丢 B 发出后自己的权威回包
+    const onToastBurst = vi.fn();
+    seedState({ engine: 'omp', status: 'running', effort: 'low' });
+    const bA = deferred<unknown>();
+    const bB = deferred<unknown>();
+    callSpy
+      .mockImplementationOnce(() => bA.promise)
+      .mockImplementationOnce(() => bB.promise);
+    const burstA = changeMobileEffort({ sessionId: SID, engine: 'omp', effort: 'medium', currentEffective: 'low', onToast: onToastBurst });
+    const burstB = changeMobileEffort({ sessionId: SID, engine: 'omp', effort: 'high', currentEffective: 'medium', onToast: onToastBurst });
+    bumpRuntimePushGen(SID);
+    useRemoteStore.getState().setRuntime(SID, {
+      models: { current: 'm-1', available: ['m-1'] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      thinking: { current: 'medium', available: ['low', 'medium', 'high'] },
+    });
+    bA.resolve({ effect: 'hot' });
+    await burstA;
+    await vi.waitFor(() =>
+      expect(callSpy.mock.calls.filter((c: unknown[]) => c[0] === 'session.setEffort').at(-1)?.[1]).toEqual({
+        sessionId: SID,
+        effort: 'high',
+      }),
+    );
+    bB.resolve({
+      models: { current: 'm-1', available: ['m-1'] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      thinking: { current: 'high', available: ['low', 'medium', 'high'] },
+      effect: 'hot',
+    });
+    await burstB;
     expect(useRemoteStore.getState().runtimeBySession[SID]?.thinking?.current).toBe('high');
 
     // 单独失败：弹 failed 并触发 loadRuntime 对账

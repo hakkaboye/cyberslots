@@ -38,6 +38,8 @@ type ToolContentInput = Parameters<typeof buildToolContent>[0];
 
 export interface DecodedAntigravityToolResult {
   toolFrame: CanonicalToolUpsertFrame;
+  /** 合并既有标题后的有效展示标题（供适配器内部跟踪/日志/取消匹配用，避免把已清洗标题回灌 `toolFrame.title` 触发二次剥壳）。 */
+  effectiveTitle?: string;
   planDocument?: CanonicalFrame;
   built: ToolPatchResult;
 }
@@ -73,6 +75,7 @@ export function decodeAntigravityToolFrame(input: {
 
   const status = input.forcedStatus ?? built.status;
   const effectiveTitle = built.patch.title ?? input.existingTitle ?? built.title;
+  const frameTitle = built.patch.title ?? (input.existingTitle === undefined ? built.title : undefined);
   const effectiveKind = (built.patch.toolKind ?? input.existingToolKind ?? built.kind) as CanonicalToolUpsertFrame['toolKind'];
   const mode: CanonicalToolUpsertFrame['mode'] = isTerminal(status) ? 'snapshot' : 'patch';
 
@@ -82,7 +85,7 @@ export function decodeAntigravityToolFrame(input: {
     turnId: input.turnId,
     toolCallId: input.id,
     ...(built.toolName === undefined ? {} : { toolName: built.toolName }),
-    ...(effectiveTitle === undefined ? {} : { title: effectiveTitle }),
+    ...(frameTitle === undefined ? {} : { title: frameTitle }),
     ...(effectiveKind === undefined ? {} : { toolKind: effectiveKind }),
     ...(status === undefined ? {} : { status }),
     ...(built.content === undefined ? {} : { content: built.content as ToolCallContent }),
@@ -96,6 +99,7 @@ export function decodeAntigravityToolFrame(input: {
 
   return {
     toolFrame,
+    ...(effectiveTitle === undefined ? {} : { effectiveTitle }),
     ...(planDocument === undefined ? {} : { planDocument }),
     built,
   };

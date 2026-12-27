@@ -8,9 +8,17 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { UsageLedger, usageRowFpVariants, type UsageLedgerEntry, type UsageRow } from './usageLedger';
+import * as atomicFile from '../util/atomicFile';
+import { log } from '../log/logger';
+import {
+  getLedgerEntriesForSession,
+  UsageLedger,
+  usageRowFpVariants,
+  type UsageLedgerEntry,
+  type UsageRow,
+} from './usageLedger';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -223,5 +231,233 @@ describe('UsageLedger', () => {
     expect(r.checkpointSource).toBe('message');
     expect(r.input).toBe(90);
     expect(r.output).toBe(18);
+  });
+
+  it('getBySessionId 增量索引与 entries() 全程一致（加载/覆盖/合并/部分删除/整条删除/删文件/resetForTest）', async () => {
+    const { ledger, file } = makeLedger();
+    expect(ledger.getBySessionId('s1')).toBeUndefined();
+
+    // 写入与覆盖
+    await ledger.append('s1', 'dsh', [row({ turnId: 1, input: 10 })]);
+    await ledger.append('s2', 'claude', [row({ turnId: 2, input: 20 })]);
+    expect(ledger.getBySessionId('s1')).toBe(ledger.entries().find((e) => e.sessionId === 's1'));
+    expect(ledger.getBySessionId('s2')?.rows[0]?.input).toBe(20);
+
+    // 默认覆盖
+    await ledger.append('s1', 'dsh', [row({ turnId: 3, input: 30 })]);
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([3]);
+
+    // merge 合并更新
+    await ledger.append('s1', 'dsh', [row({ turnId: 4, input: 40 })], { merge: true });
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([3, 4]);
+
+    // removeTurns 部分删除与整条删除
+    await ledger.removeTurns('s1', [3]);
+    expect(ledger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([4]);
+    await ledger.removeTurns('s1', [4]);
+    expect(ledger.getBySessionId('s1')).toBeUndefined();
+    expect(ledger.getBySessionId('s2')?.rows[0]?.turnId).toBe(2);
+
+    // 磁盘出现重复 sessionId 时保留首条（与 entries().find 语义一致），resetForTest 后重新加载
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { sessionId: 'dup', engine: 'dsh', rows: [row({ turnId: 1, input: 1 })] },
+        { sessionId: 'dup', engine: 'claude', rows: [row({ turnId: 2, input: 2 })] },
+      ]),
+      'utf8',
+    );
+    ledger.resetForTest();
+    expect(ledger.getBySessionId('dup')?.rows[0]?.input).toBe(1);
+    expect(ledger.getBySessionId('dup')).toBe(ledger.entries().find((e) => e.sessionId === 'dup'));
+
+    // 文件被删除后缓存与索引同步清空
+    rmSync(file, { force: true });
+    expect(ledger.getBySessionId('dup')).toBeUndefined();
+    expect(ledger.entries()).toEqual([]);
+  });
+
+  it('getAllBySessionId 常规唯一 ID 走 O(1) 快路径，重复 ID 文件退回全量过滤与 entries().filter 全等', async () => {
+    const { ledger, file } = makeLedger();
+    expect(ledger.getAllBySessionId('s1')).toEqual([]);
+
+    await ledger.append('s1', 'dsh', [row({ turnId: 1, input: 10 })]);
+    await ledger.append('s2', 'claude', [row({ turnId: 2, input: 20 })]);
+    expect(ledger.getAllBySessionId('s1')).toEqual([ledger.getBySessionId('s1')]);
+    expect(ledger.getAllBySessionId('missing')).toEqual([]);
+
+    // 磁盘存在重复 sessionId：getAllBySessionId 必须返回全部匹配项（与 entries().filter 全等）
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { sessionId: 'dup', engine: 'dsh', rows: [row({ turnId: 1, input: 11 })] },
+        { sessionId: 'other', engine: 'omp', rows: [row({ turnId: 2, input: 22 })] },
+        { sessionId: 'dup', engine: 'claude', rows: [row({ turnId: 3, input: 33 })] },
+      ]),
+      'utf8',
+    );
+    ledger.resetForTest();
+    expect(ledger.getAllBySessionId('dup')).toEqual(ledger.entries().filter((e) => e.sessionId === 'dup'));
+    expect(ledger.getAllBySessionId('dup')).toHaveLength(2);
+    expect(ledger.getAllBySessionId('other')).toHaveLength(1);
+
+    // 写无关会话时重复 ID 仍在磁盘，慢路径继续保持全等
+    await ledger.append('other', 'omp', [row({ turnId: 4, input: 44 })], { merge: true });
+    expect(ledger.getAllBySessionId('dup')).toHaveLength(2);
+    expect(ledger.getAllBySessionId('other')[0]?.rows.map((r) => r.turnId)).toEqual([2, 4]);
+
+    // 覆盖写 dup 后消除重复 ID，自动恢复快路径且只剩一条
+    await ledger.append('dup', 'dsh', [row({ turnId: 5, input: 55 })]);
+    expect(ledger.getAllBySessionId('dup')).toHaveLength(1);
+    expect(ledger.getAllBySessionId('dup')[0]?.rows[0]?.turnId).toBe(5);
+
+    // 删除文件后清空标志与缓存
+    rmSync(file, { force: true });
+    expect(ledger.getAllBySessionId('dup')).toEqual([]);
+
+    // getLedgerEntriesForSession 在只有 entries() 的鸭子桩上退回过滤
+    const stub = {
+      entries: () => [
+        { sessionId: 'a', engine: 'dsh' as const, rows: [row({ turnId: 1 })] },
+        { sessionId: 'b', engine: 'omp' as const, rows: [row({ turnId: 2 })] },
+        { sessionId: 'a', engine: 'claude' as const, rows: [row({ turnId: 3 })] },
+      ],
+    };
+    expect(getLedgerEntriesForSession(stub, 'a')).toHaveLength(2);
+    expect(getLedgerEntriesForSession(stub, 'z')).toEqual([]);
+  });
+
+  it('appendBatch 空列表/全空行项直接 no-op，不进 writeChain 不落盘', async () => {
+    const { ledger, file } = makeLedger();
+    const writeSpy = vi.spyOn(atomicFile, 'writeFileAtomic');
+    try {
+      await ledger.appendBatch([]);
+      await ledger.appendBatch([
+        { sessionId: 's1', engine: 'dsh', rows: [] },
+        { sessionId: 's2', engine: 'omp', rows: [] },
+      ]);
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      writeSpy.mockRestore();
+    }
+  });
+
+  it('appendBatch 单次原子写合并多会话与同批重复 sessionId，与顺序 append 结果全等', async () => {
+    const { ledger: batchLedger, file: batchFile } = makeLedger();
+    const { ledger: seqLedger, file: seqFile } = makeLedger();
+
+    // 先种子两条既有数据
+    await batchLedger.append('s1', 'dsh', [row({ turnId: 1, ts: 1_000, input: 10, checkpointSource: 'inflight' })], { merge: true });
+    await batchLedger.append('s2', 'omp', [row({ turnId: 1, ts: 1_500, input: 20 })], { merge: true });
+    await seqLedger.append('s1', 'dsh', [row({ turnId: 1, ts: 1_000, input: 10, checkpointSource: 'inflight' })], { merge: true });
+    await seqLedger.append('s2', 'omp', [row({ turnId: 1, ts: 1_500, input: 20 })], { merge: true });
+
+    const writeSpy = vi.spyOn(atomicFile, 'writeFileAtomic');
+    const infoSpy = vi.spyOn(log, 'info');
+    try {
+      await batchLedger.appendBatch(
+        [
+          { sessionId: 's2', engine: 'omp', rows: [] }, // 空项过滤，保留 s2 原数据
+          { sessionId: 's1', engine: 'dsh', rows: [row({ turnId: 1, ts: 2_000, input: 50, checkpointSource: 'adapter' })] },
+          { sessionId: 's3', engine: 'claude', rows: [row({ turnId: 2, ts: 2_500, input: 30 })] },
+          { sessionId: 's1', engine: 'dsh', rows: [row({ turnId: 2, ts: 3_000, input: 60 })] },
+        ],
+        { merge: true },
+      );
+
+      // 整批仅执行 1 次原子落盘与 1 次汇总日志
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+      expect(infoSpy).toHaveBeenCalledWith('session', 'usage ledger appended', {
+        file: batchFile,
+        batch: true,
+        sessions: 3,
+        sessionIds: ['s1', 's3', 's1'],
+        rows: 3,
+        entries: 3,
+        merge: true,
+      });
+    } finally {
+      writeSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+
+    // 顺序 append 对照组
+    await seqLedger.append('s1', 'dsh', [row({ turnId: 1, ts: 2_000, input: 50, checkpointSource: 'adapter' })], { merge: true });
+    await seqLedger.append('s3', 'claude', [row({ turnId: 2, ts: 2_500, input: 30 })], { merge: true });
+    await seqLedger.append('s1', 'dsh', [row({ turnId: 2, ts: 3_000, input: 60 })], { merge: true });
+
+    expect(readEntries(batchFile)).toEqual(readEntries(seqFile));
+    expect(batchLedger.getBySessionId('s1')?.rows.map((r) => [r.turnId, r.input])).toEqual([
+      [1, 50],
+      [2, 60],
+    ]);
+    expect(batchLedger.getBySessionId('s2')?.rows[0]?.input).toBe(20);
+    expect(batchLedger.getBySessionId('s3')?.rows[0]?.input).toBe(30);
+
+    // merge=false 覆盖模式：同批重复 sessionId 取后项覆盖
+    await batchLedger.appendBatch([
+      { sessionId: 's1', engine: 'dsh', rows: [row({ turnId: 10, input: 100 })] },
+      { sessionId: 's1', engine: 'dsh', rows: [row({ turnId: 11, input: 110 })] },
+    ]);
+    expect(batchLedger.getBySessionId('s1')?.rows.map((r) => r.turnId)).toEqual([11]);
+  });
+
+  it('磁盘存在重复 sessionId 时，removeTurns 与 merge 合并均保留并正确处理所有重复条目且保留行级 engine', async () => {
+    const { ledger, file } = makeLedger();
+    writeFileSync(
+      file,
+      JSON.stringify([
+        { sessionId: 'dup', engine: 'dsh', rows: [row({ turnId: 1, ts: 100, input: 10 }), row({ turnId: 2, ts: 200, input: 20 })] },
+        { sessionId: 'dup', engine: 'claude', rows: [row({ turnId: 2, ts: 250, input: 25 }), row({ turnId: 3, ts: 300, input: 30 })] },
+      ]),
+      'utf8',
+    );
+    ledger.resetForTest();
+
+    // removeTurns(dup, [2]) 必须清理全部重复条目中的 turn 2，而不覆写/丢弃第二条目的 turn 3
+    await ledger.removeTurns('dup', [2]);
+    const afterRemove = ledger.getAllBySessionId('dup');
+    expect(afterRemove).toHaveLength(2);
+    expect(afterRemove[0]?.rows.map((r) => r.turnId)).toEqual([1]);
+    expect(afterRemove[1]?.rows.map((r) => r.turnId)).toEqual([3]);
+
+    // appendBatch({ merge: true }) 必须汇聚两条历史记录并保留原始行级 engine（turn 1 -> dsh，turn 3 -> claude）
+    await ledger.appendBatch(
+      [{ sessionId: 'dup', engine: 'omp', rows: [row({ turnId: 4, ts: 400, input: 40 })] }],
+      { merge: true },
+    );
+    const merged = ledger.getAllBySessionId('dup');
+    expect(merged).toHaveLength(1);
+    expect(merged[0]?.rows.map((r) => [r.turnId, r.engine])).toEqual([
+      [1, 'dsh'],
+      [3, 'claude'],
+      [4, undefined],
+    ]);
+  });
+
+  it('append 与 appendBatch 写盘失败时触发 onError 回调且不破坏 writeChain', async () => {
+    const { ledger } = makeLedger();
+    const writeSpy = vi.spyOn(atomicFile, 'writeFileAtomic').mockRejectedValueOnce(new Error('EACCES')).mockRejectedValueOnce(new Error('ENOSPC'));
+    const err1 = vi.fn();
+    const err2 = vi.fn();
+    try {
+      await ledger.append('s1', 'dsh', [row({ turnId: 1, input: 10 })], { merge: true, onError: err1 });
+      await ledger.appendBatch(
+        [
+          { sessionId: 's1', engine: 'dsh', rows: [row({ turnId: 1, input: 10 })] },
+          { sessionId: 's2', engine: 'omp', rows: [row({ turnId: 1, input: 20 })] },
+        ],
+        { merge: true, onError: err2 },
+      );
+      expect(err1).toHaveBeenCalledTimes(1);
+      expect(err2).toHaveBeenCalledTimes(1);
+    } finally {
+      writeSpy.mockRestore();
+    }
+
+    // 恢复后后续写入正常落盘
+    await ledger.append('s1', 'dsh', [row({ turnId: 2, input: 30 })], { merge: true });
+    expect(ledger.getBySessionId('s1')?.rows[0]?.turnId).toBe(2);
   });
 });

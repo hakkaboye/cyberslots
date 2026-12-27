@@ -299,12 +299,8 @@ describe.skipIf(!GATE)('OmpAdapter 实机 smoke（真 omp · rpc-ui）', () => {
       const h = makeHarness();
       try {
         const { engineSessionId } = await h.adapter.start();
-        // 会话文件路径为主锚（RPC `--session <path>` 精确恢复的前提）。
-        expect(engineSessionId, 'engineSessionId 应非空').toBeTruthy();
-        expect(
-          engineSessionId.endsWith('.jsonl'),
-          `engineSessionId 应为会话文件路径，实得 ${engineSessionId}`,
-        ).toBe(true);
+        // 契约 604：OMP 19.x 首条助手消息前不落盘，start() 零模型调用时必须上报空串（避免持久化幽灵路径）。
+        expect(engineSessionId, '未落盘前 engineSessionId 应为空串（契约 604）').toBe('');
         // 模型目录事件：至少一条 models.update 且 current 与请求模型一致。
         const models = h.events.filter((e) => e.type === 'models.update');
         expect(models.length, 'start 后应有 models.update').toBeGreaterThan(0);
@@ -334,6 +330,11 @@ describe.skipIf(!GATE)('OmpAdapter 实机 smoke（真 omp · rpc-ui）', () => {
         expect(text, `回合正文应含 PROBE_OK，实得: ${JSON.stringify(text)}`).toContain('PROBE_OK');
         expect(ended.usage, 'turn.ended 应带 usage').toBeTruthy();
         expect(ended.usage!.inputTokens, 'usage.inputTokens 应为正数').toBeGreaterThan(0);
+        // 契约 604：首条助手消息落盘后，适配器必须补发带真实 .jsonl 路径的 session.meta。
+        const persistedMeta = h.events.find(
+          (e) => e.type === 'session.meta' && typeof e.patch.engineSessionId === 'string' && e.patch.engineSessionId.endsWith('.jsonl'),
+        );
+        expect(persistedMeta, '首轮完成后应补发已落盘的 session.meta.engineSessionId').toBeTruthy();
         mark('R1 pass', { inputTokens: ended.usage!.inputTokens, outputTokens: ended.usage!.outputTokens });
       } finally {
         await h.adapter.dispose();

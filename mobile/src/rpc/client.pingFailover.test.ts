@@ -11,6 +11,9 @@ import {
   PROBE_STALE_INBOUND_MS,
   PROBE_STALE_TIMEOUT_MS,
   RpcClient,
+  consumeClientSessionDirtyCutoff,
+  readClientSessionDirtyCutoff,
+  readClientStaleResumeAt,
 } from './client';
 
 /** 假 WebSocket：readyState 停在 CONNECTING → call() 立刻以「未连接」拒绝，模拟 ping 连续失败。 */
@@ -649,5 +652,318 @@ describe('RpcClient 前台探活自适应超时、单飞与游标恢复', () => 
       { method: 'session.invalidate', params: { sessionId: 'sess-a' } },
       { method: 'session.invalidate', params: { sessionId: 'sess-b' } },
     ]);
+  });
+
+  it('可见性对称解锁：setPageVisible(false) 后即便 canResumePred() 为 false，回前台仍必须下发 hidden:false 并触发 onRefresh', async () => {
+    const client = makeClient();
+    client.setCanResume(() => false);
+    const refreshes = vi.fn();
+    client.onRefresh(refreshes);
+
+    const ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    const authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-1', seq: 1 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+
+    client.setPageVisible(false);
+    const visHide = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility').at(-1);
+    expect(visHide?.params).toEqual({ hidden: true });
+    replyRpc(ws, visHide!.id, { ok: true, hostEpoch: 'ep-1', seq: 1, dirtySessionIds: [] });
+    await Promise.resolve();
+
+    client.ensureForegroundConnection();
+    const probePing = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probePing.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const visShow = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility').at(-1);
+    expect(visShow?.params).toEqual({ hidden: false });
+    expect(refreshes).toHaveBeenCalledTimes(2);
+  });
+
+  it('readClientStaleResumeAt 仅在已水合状态遇 stale 重连时写入，up-to-date/replayed 不写入，resetResumeCursor 清零', async () => {
+    const client = makeClient();
+    client.setCanResume(() => true);
+
+    let ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    let authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-1', seq: 5 },
+    });
+    await Promise.resolve();
+    const firstStaleAt = readClientStaleResumeAt(client);
+    expect(typeof firstStaleAt).toBe('number');
+
+    // up-to-date 不改动水位
+    vi.advanceTimersByTime(5_000);
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'up-to-date', hostEpoch: 'ep-1', seq: 5 },
+    });
+    await Promise.resolve();
+    expect(readClientStaleResumeAt(client)).toBe(firstStaleAt);
+
+    // 再次 stale 推进水位
+    vi.advanceTimersByTime(5_000);
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-2', seq: 1 },
+    });
+    await Promise.resolve();
+    expect(readClientStaleResumeAt(client)!).toBeGreaterThan(firstStaleAt!);
+
+    client.resetResumeCursor();
+    expect(readClientStaleResumeAt(client)).toBeUndefined();
+
+    // canResumePred() === false（未水合冷启动）遇 stale 不写水位
+    client.setCanResume(() => false);
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-3', seq: 1 },
+    });
+    await Promise.resolve();
+    expect(readClientStaleResumeAt(client)).toBeUndefined();
+  });
+
+  it('可见性状态机防竞态：探活期间再次切后台绝不发 hidden:false；快速切前后台乱序回包不覆写 sentHiddenToHost', async () => {
+    const client = makeClient();
+    client.setCanResume(() => false);
+    const refreshes = vi.fn();
+    client.onRefresh(refreshes);
+
+    const ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    const authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'stale', hostEpoch: 'ep-1', seq: 1 },
+    });
+    await Promise.resolve();
+    expect(refreshes).toHaveBeenCalledTimes(1);
+
+    // 竞态 A：ensureForegroundConnection 探活在途期间用户再次锁屏（visibilityState='hidden'）
+    const hiddenSpy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      client.setPageVisible(false);
+      const hide1 = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility').at(-1)!;
+      replyRpc(ws, hide1.id, { ok: true, hostEpoch: 'ep-1', seq: 1, dirtySessionIds: [] });
+
+      client.ensureForegroundConnection();
+      const probePing = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+      replyRpc(ws, probePing.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 仍处于 hidden，绝不得发送 hidden:false 或触发 onRefresh
+      expect(sentRpcs(ws).filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false)).toHaveLength(0);
+      expect(refreshes).toHaveBeenCalledTimes(1);
+    } finally {
+      hiddenSpy.mockRestore();
+    }
+
+    // 竞态 B：回前台发 hidden:false (#1 在途) -> 立刻再次隐藏发 hidden:true (#2) -> #1 晚归不得清 sentHiddenToHost
+    client.ensureForegroundConnection();
+    const probePing2 = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probePing2.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 2 });
+    await vi.advanceTimersByTimeAsync(0);
+    const show1 = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false).at(-1)!;
+    expect(show1).toBeDefined();
+
+    // #1 尚未回包，立刻再次隐藏 (#2)
+    client.setPageVisible(false);
+    const hide2 = sentRpcs(ws).filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === true).at(-1)!;
+    replyRpc(ws, hide2.id, { ok: true, hostEpoch: 'ep-1', seq: 2, dirtySessionIds: [] });
+    // 旧的 show1 此时才回包：不得清除 hide2 写入的 sentHiddenToHost
+    replyRpc(ws, show1.id, { ok: true, hostEpoch: 'ep-1', seq: 2, dirtySessionIds: [] });
+    await Promise.resolve();
+
+    // 再次回前台：必须再发一次 hidden:false 解锁 hide2
+    const showCountBefore = sentRpcs(ws).filter(
+      (r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false,
+    ).length;
+    client.ensureForegroundConnection();
+    const probePing3 = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probePing3.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+    const showCountAfter = sentRpcs(ws).filter(
+      (r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false,
+    ).length;
+    expect(showCountAfter).toBe(showCountBefore + 1);
+
+    // 竞态 C：setPageVisible(false) 超时（-32000）可能已达服务端登记 hiddenConns，保留 sentHiddenToHost=true
+    // 确保唤醒时仍补发幂等 hidden:false；仅 -32601（旧桌面不支持）才清除标志。
+    replyRpc(
+      ws,
+      sentRpcs(ws).filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false).at(-1)!.id,
+      { ok: true, hostEpoch: 'ep-1', seq: 3, dirtySessionIds: [] },
+    );
+    await Promise.resolve();
+
+    client.setPageVisible(false);
+    vi.advanceTimersByTime(4_100);
+    await Promise.resolve();
+    const beforeTimeoutWake = sentRpcs(ws).filter(
+      (r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false,
+    ).length;
+    client.ensureForegroundConnection();
+    const probeAfterTimeout = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probeAfterTimeout.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+    const unlockAfterTimeout = sentRpcs(ws).filter(
+      (r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false,
+    );
+    expect(unlockAfterTimeout.length).toBe(beforeTimeoutWake + 1);
+    replyRpc(ws, unlockAfterTimeout.at(-1)!.id, { ok: true, hostEpoch: 'ep-1', seq: 3, dirtySessionIds: [] });
+    await Promise.resolve();
+
+    client.setPageVisible(false);
+    const hideUnsupported = sentRpcs(ws)
+      .filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === true)
+      .at(-1)!;
+    ws.onmessage?.({
+      data: JSON.stringify({
+        v: 1,
+        rpc: { jsonrpc: '2.0', id: hideUnsupported.id, error: { code: -32601, message: 'Method not found' } },
+      }),
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const beforeUnsupportedWake = sentRpcs(ws).filter(
+      (r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false,
+    ).length;
+    client.ensureForegroundConnection();
+    const probeUnsupported = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probeUnsupported.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 3 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(
+      sentRpcs(ws).filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false).length,
+    ).toBe(beforeUnsupportedWake);
+  });
+
+  it('dirtySessionIds 唤醒与 1-RTT replayed 折叠回放均写入按会话脏水位（跳过 undo），并支持 compare-and-delete 消费', async () => {
+    const client = makeClient();
+    client.setCanResume(() => true);
+
+    let ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    let authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: { status: 'up-to-date', hostEpoch: 'ep-1', seq: 10 },
+    });
+    await Promise.resolve();
+
+    // ① 活连接唤醒返回 dirtySessionIds -> 记录 s-dirty 水位
+    client.ensureForegroundConnection();
+    const probe = sentRpcs(ws).filter((r) => r.method === 'device.ping').at(-1)!;
+    replyRpc(ws, probe.id, { ok: true, time: Date.now(), hostEpoch: 'ep-1', seq: 10 });
+    await vi.advanceTimersByTimeAsync(0);
+    const visReq = sentRpcs(ws)
+      .filter((r) => r.method === 'device.setVisibility' && (r.params as { hidden?: boolean })?.hidden === false)
+      .at(-1)!;
+    replyRpc(ws, visReq.id, { ok: true, hostEpoch: 'ep-1', seq: 12, dirtySessionIds: ['s-dirty'] });
+    await Promise.resolve();
+    const dirtyCutoff = readClientSessionDirtyCutoff(client, 's-dirty');
+    expect(typeof dirtyCutoff).toBe('number');
+
+    consumeClientSessionDirtyCutoff(client, 's-dirty', dirtyCutoff! - 1);
+    expect(readClientSessionDirtyCutoff(client, 's-dirty')).toBe(dirtyCutoff);
+    consumeClientSessionDirtyCutoff(client, 's-dirty', dirtyCutoff);
+    expect(readClientSessionDirtyCutoff(client, 's-dirty')).toBeUndefined();
+
+    // ② 1-RTT replayed 回放含普通 session.invalidate 与 undo invalidate：
+    //    仅对普通 invalidate 写入水位（且事件派发前可读），undo 不写入
+    vi.advanceTimersByTime(2_000);
+    let cutoffVisibleInsideEvent: number | undefined;
+    client.onEvent((method, params) => {
+      if (method === 'session.invalidate' && (params as { sessionId?: string })?.sessionId === 's-replayed') {
+        cutoffVisibleInsideEvent = readClientSessionDirtyCutoff(client, 's-replayed');
+      }
+    });
+    client.forceReconnect();
+    ws = live();
+    ws.readyState = 1;
+    ws.onopen?.();
+    authReq = sentRpcs(ws).find((r) => r.method === 'auth')!;
+    replyRpc(ws, authReq.id, {
+      ok: true,
+      protocolVersion: 1,
+      deviceId: 'd1',
+      deviceName: 'iPhone',
+      hostName: 'Host',
+      appVersion: '1.0.0',
+      resume: {
+        status: 'replayed',
+        hostEpoch: 'ep-1',
+        seq: 15,
+        events: [
+          { method: 'session.invalidate', params: { sessionId: 's-replayed' } },
+          { method: 'session.invalidate', params: { sessionId: 's-undo', reason: 'undo' } },
+        ],
+      },
+    });
+    await Promise.resolve();
+    expect(typeof cutoffVisibleInsideEvent).toBe('number');
+    expect(readClientSessionDirtyCutoff(client, 's-replayed')).toBe(cutoffVisibleInsideEvent);
+    expect(readClientSessionDirtyCutoff(client, 's-undo')).toBeUndefined();
   });
 });

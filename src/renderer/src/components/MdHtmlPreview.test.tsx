@@ -105,6 +105,21 @@ async function flush(): Promise<void> {
   });
 }
 
+/** 关闭弹窗会播放 200ms 离场动画：用假时钟确定性推进到 LayerSurface 真正卸载。 */
+async function clickAndWaitForZoomClosed(click: () => void): Promise<void> {
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -421,7 +436,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
-    await act(async () => {
+    await clickAndWaitForZoomClosed(() => {
       ((document.body.querySelectorAll('button[aria-label="' + translate('close') + '"]') as unknown as HTMLButtonElement[])[0]!).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
@@ -441,7 +456,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
-    await act(async () => {
+    await clickAndWaitForZoomClosed(() => {
       (container.querySelector('button[aria-label="' + translate('htmlPreviewShowSource') + '"]') as HTMLButtonElement).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
@@ -454,5 +469,33 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
     const maximize = container.querySelector('button[aria-label="' + translate('htmlPreviewZoomOpen') + '"]') as HTMLButtonElement;
     expect(maximize.disabled).toBe(true);
+  });
+
+  it('切换 <html data-mode> 时自动按新主题重发预览，同值重复变更不抖动', async () => {
+    const prevMode = document.documentElement.dataset.mode;
+    document.documentElement.dataset.mode = 'light';
+    try {
+      await mount(<MdHtmlPreview {...props(DOC, false)} />);
+      expect(publishMock).toHaveBeenCalledTimes(1);
+      expect(lastRequest().theme?.mode).toBe('light');
+
+      // 切换为 dark → 自动重发一次
+      await act(async () => {
+        document.documentElement.dataset.mode = 'dark';
+      });
+      await flush();
+      expect(publishMock).toHaveBeenCalledTimes(2);
+      expect(lastRequest().theme?.mode).toBe('dark');
+
+      // 重复写相同值 → 不重复发布
+      await act(async () => {
+        document.documentElement.dataset.mode = 'dark';
+      });
+      await flush();
+      expect(publishMock).toHaveBeenCalledTimes(2);
+    } finally {
+      if (prevMode === undefined) delete document.documentElement.dataset.mode;
+      else document.documentElement.dataset.mode = prevMode;
+    }
   });
 });

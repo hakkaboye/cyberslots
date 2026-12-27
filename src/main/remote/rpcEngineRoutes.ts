@@ -3,7 +3,7 @@
  */
 
 import type { EngineInfo, RemoteEngineSettingsCatalog } from '@shared/remote';
-import { ENGINE_IDS } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { getProviderQuotas } from '../usage/providerQuota';
@@ -14,7 +14,7 @@ import * as deviceHandlers from './rpcDeviceHandlers';
 import { defineRpcRoutes, type RpcRouteTable } from './rpcRoutes';
 import type { RpcCtx, RpcDeps } from './rpcShared';
 
-const VALID_ENGINE_IDS = new Set<string>(ENGINE_IDS);
+const VALID_ENGINE_IDS = new Set<string>(BUILT_IN_ENGINE_IDS);
 
 export interface RpcEngineRouteHost {
   deps: RpcDeps;
@@ -54,6 +54,7 @@ export function createEngineRoutes(host: RpcEngineRouteHost): RpcRouteTable {
     'antigravity.accountAdd': accountRpc('antigravity.accountAdd'),
     'antigravity.accountRemove': accountRpc('antigravity.accountRemove'),
     'antigravity.accountSelect': accountRpc('antigravity.accountSelect'),
+    'antigravity.accountSkipAutoSwitch': accountRpc('antigravity.accountSkipAutoSwitch'),
     'antigravity.accountLogin': accountRpc('antigravity.accountLogin'),
     'antigravity.accountAuthSubmit': accountRpc('antigravity.accountAuthSubmit'),
     'antigravity.accountLoginCancel': accountRpc('antigravity.accountLoginCancel'),

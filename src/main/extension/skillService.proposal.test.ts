@@ -37,6 +37,7 @@ vi.mock('../log/logger', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 vi.mock('../slash/slashService', () => ({
+  invalidateSlashScanCache: vi.fn(),
   listAllGlobalSkills: async () => [],
   listSlashItems: listSlashItemsMock,
 }));

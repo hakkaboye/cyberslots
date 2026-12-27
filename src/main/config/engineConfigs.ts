@@ -38,6 +38,7 @@ import { readAntigravityCliSnapshotAsync } from '../engine/antigravity/resolveAn
 import { detectKap } from '../engine/kimi/KapServerHost';
 import { claudeConfigDir, claudeStateFile } from '../engine/claude/claudeHome';
 import { codexHomeDir } from '../engine/codex/codexHome';
+import { customAcpProfileStore } from './customAcpProfileStore';
 import {
   invalidateCodexProviderCatalogCache,
   sanitizePublicBaseUrl,
@@ -815,7 +816,17 @@ export async function readEngineConfigs(opts?: {
       ? settleEngineProbe(observeEngineSnapshot('pi', readPiSnapshotAsync(opts?.piCliPath)), remainingBudgetMs, unknownPi)
       : Promise.resolve(unknownPi),
   ]);
-  return { kimi, codex, opencode, omp, antigravity, claude, dsh, pi };
+  return {
+    kimi,
+    codex,
+    opencode,
+    omp,
+    antigravity,
+    claude,
+    dsh,
+    pi,
+    acp: customAcpProfileStore.getAggregateSnapshot(),
+  };
 }
 
 // ---------------------------------------------------------------- utils

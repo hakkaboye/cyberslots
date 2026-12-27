@@ -3,6 +3,7 @@ import type { EngineManifest } from './manifest';
 
 export const KIMI_MANIFEST = {
   id: 'kimi',
+  kind: 'builtin',
   label: 'Kimi Code',
   shortLabel: 'Kimi Code',
   tier: 1,
@@ -19,7 +20,8 @@ export const KIMI_MANIFEST = {
   systemPromptInjection: 'context-seed',
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
-  modelSwitchEffect: 'hot',
+  modelSwitchEffect: 'next-turn',
+  effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'kimi-catalog',
   effortStrategy: 'kimi-catalog',
   effortControl: 'compact-refresh',

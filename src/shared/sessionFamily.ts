@@ -158,3 +158,53 @@ export function computeFamilyTimestamps<T extends SessionFamilyNode>(sessions: T
 
   return familyMax;
 }
+
+/**
+ * 在全量会话宇宙中沿 `parentId` 双向（祖先 + 后代 + 同源兄弟）查找与目标会话同族的全部真实存在 id（含自身）。
+ * - 穿过已归档/隐藏的中间节点，甚至在共同父节点已删除时仍能通过共享 `parentId` 聚合兄弟分支
+ *   （返回集合仅包含 `universe` 中实际存在的节点 id，不含悬空已删除 `parentId`）；
+ * - 使用 visited 集合严格防环；缺失或空白 `hostSessionId` 返回空集。
+ */
+export function computeSameFamilyIds(
+  universe: readonly Pick<SessionFamilyNode, 'id' | 'parentId'>[],
+  hostSessionId: string | undefined,
+): Set<string> {
+  const out = new Set<string>();
+  const trimmedHost = hostSessionId?.trim();
+  if (!trimmedHost) return out;
+
+  const byId = new Map<string, Pick<SessionFamilyNode, 'id' | 'parentId'>>();
+  const children = new Map<string, string[]>();
+  for (const node of universe) {
+    byId.set(node.id, node);
+    const parentId = node.parentId?.trim();
+    if (!parentId) continue;
+    const list = children.get(parentId);
+    if (list) list.push(node.id);
+    else children.set(parentId, [node.id]);
+  }
+
+  const visited = new Set<string>([trimmedHost]);
+  const queue: string[] = [trimmedHost];
+  let head = 0;
+  while (head < queue.length) {
+    const cur = queue[head++]!;
+    const parentId = byId.get(cur)?.parentId?.trim();
+    if (parentId && !visited.has(parentId)) {
+      visited.add(parentId);
+      queue.push(parentId);
+    }
+    const kids = children.get(cur);
+    if (!kids) continue;
+    for (const kid of kids) {
+      if (!visited.has(kid)) {
+        visited.add(kid);
+        queue.push(kid);
+      }
+    }
+  }
+  for (const id of visited) {
+    if (byId.has(id)) out.add(id);
+  }
+  return out;
+}

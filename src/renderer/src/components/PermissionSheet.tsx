@@ -35,6 +35,7 @@ import { SURFACE_PROFILES, type PermissionSheetHostMode } from './stream/convers
 import type { ScriptExplanation, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { Tip } from './Tip';
+import PopoverSurface from './PopoverSurface';
 import { BrandSpinner } from './brand';
 import { isRejectKind } from '@shared/approvalOptions';
 import {
@@ -314,6 +315,7 @@ function PermissionSheet({
               msg={current}
               pager={pager}
               compact={isCard}
+              hidden={hidden}
               allowFreeText={current.allowFreeText !== false}
               onAnswer={(optionId) => answer(current.requestId, optionId)}
               onDismiss={() => answer(current.requestId)}
@@ -432,6 +434,7 @@ function QuestionCard({
   msg,
   pager,
   compact = false,
+  hidden = false,
   allowFreeText,
   onAnswer,
   onDismiss,
@@ -443,6 +446,7 @@ function QuestionCard({
   msg: Extract<UnifiedMessage, { kind: 'ask_user' }>;
   pager: ReactNode;
   compact?: boolean;
+  hidden?: boolean;
   allowFreeText: boolean;
   onAnswer: (optionId: string | string[]) => void;
   onDismiss: () => void;
@@ -493,6 +497,20 @@ function QuestionCard({
     delaySelectionMs: 0,
     popupRightInset: compact ? 180 : 300,
   });
+  const [annScrollTick, setAnnScrollTick] = useState(0);
+  const annAnchorRect = useMemo(() => {
+    void annScrollTick;
+    const el = annBodyRef.current;
+    if (!annPopup || !el) return null;
+    const bRect = el.getBoundingClientRect();
+    const topInView = bRect.top + annPopup.top - el.scrollTop;
+    return {
+      top: Math.max(bRect.top, Math.min(bRect.bottom, topInView - 6)),
+      bottom: Math.max(bRect.top, Math.min(bRect.bottom, topInView)),
+      left: bRect.left + annPopup.left,
+      right: bRect.left + annPopup.left + 1,
+    };
+  }, [annPopup, annBodyRef, annScrollTick]);
   const choices = msg.options.filter((o) => !isRejectKind(o.kind));
   const skipOption = msg.options.find((o) => isRejectKind(o.kind));
   const skip = (): void => {
@@ -599,6 +617,9 @@ function QuestionCard({
               compact ? 'mx-3 max-h-32 bg-bg-panel' : 'mx-4 max-h-72 bg-bg'
             }`}
             onMouseUp={handleAnnSelect}
+            onScroll={() => {
+              if (annPopup) setAnnScrollTick((n) => n + 1);
+            }}
           >
             {annHighlights.flatMap((h) =>
               h.rects.map((r, i) => (
@@ -637,13 +658,20 @@ function QuestionCard({
             <pre className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[12px] leading-5 text-ink-soft">
               {msg.body}
             </pre>
-            {annPopup && (
-              <div
-                data-annotation-popup
-                className="absolute z-30 w-[280px] rounded-lg border border-line bg-bg-input shadow-lg"
-                style={{ top: annPopup.top, left: annPopup.left }}
-              >
-                <div className="flex flex-col gap-2 p-2.5">
+            <PopoverSurface
+              open={Boolean(!hidden && annPopup && annAnchorRect)}
+              anchorRef={annBodyRef}
+              anchorRect={annAnchorRect}
+              align="bottom-start"
+              gap={0}
+              z="z-50"
+              fitViewport
+              animated={false}
+              source="permission.annotation"
+              className="w-[280px] max-w-[calc(100vw-24px)] rounded-lg border border-line bg-bg-input shadow-lg"
+            >
+              {annPopup && (
+                <div data-annotation-popup className="flex flex-col gap-2 p-2.5">
                   {annPopup.selectedText && (
                     <div className="line-clamp-2 text-[11px] text-ink-soft">{t('punctQuoteOpen')}{clampedQuote(annPopup.selectedText)}{t('punctQuoteClose')}</div>
                   )}
@@ -666,8 +694,8 @@ function QuestionCard({
                     </button>
                   </div>
                 </div>
-              </div>
-            )}
+              )}
+            </PopoverSurface>
           </div>
         )}
         {msg.body && !isPlanReview && (

@@ -6,6 +6,7 @@ import {
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, DshCatalog, EngineConfigsSnapshot, EngineId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { SettingsStore } from '../config/settings';
 
 const mockReadEngineConfigs = vi.fn();
@@ -129,7 +130,9 @@ describe('engineCatalogFacade', () => {
     expect(mockReadEngineConfigs).toHaveBeenCalledTimes(3);
 
     const avail = await listAvailableEngines(false, settings);
-    expect(avail.map((a) => a.id)).toEqual(settings.get().engineOrder);
+    expect(avail.map((a) => a.id)).toEqual(
+      settings.get().engineOrder.filter((id) => !isCustomAcpEngine(id)),
+    );
   });
 
   it('caches settings catalog for 60s and coalesces concurrent misses', async () => {
@@ -1094,5 +1097,480 @@ describe('engineCatalogFacade', () => {
     expect(fresh.kimi?.models.some((model) => model.value === 'kimi/k3')).toBe(true);
     expect(await getEngineSettingsCatalog(deps)).toBe(fresh);
     expect(snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it('scoped catalog-only invalidation preserves 8-engine config cache and unrelated segment caches', async () => {
+    const {
+      getEngineSettingsCatalog,
+      invalidateEngineSettingsCatalog,
+      invalidateKimiCatalogCaches,
+      listAvailableEngines,
+    } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    mockReadEngineConfigs.mockResolvedValue(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        antigravity: { installed: true },
+      }),
+    );
+    const dshCatalog = createFakeDshCatalogService();
+    const dshGetSpy = vi.spyOn(dshCatalog, 'get').mockResolvedValue({
+      models: [{ slug: 'ds/r1', provider: 'ds', model: 'r1', displayName: 'R1' }],
+      presets: [{ id: 'standard', isDefault: true }],
+    });
+    let agyVer = 0;
+    const warmAntigravity = vi.fn(() => {
+      agyVer += 1;
+      const seg = Promise.resolve({
+        models: [{ slug: `gemini-v${agyVer}`, displayName: `Gemini v${agyVer}`, efforts: ['high'] }],
+      });
+      return { raw: seg, settled: seg };
+    });
+
+    // 1) 预热 8 引擎配置快照与两个子集段缓存（antigravity 与 dsh）
+    await listAvailableEngines(false, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+    const agyFirst = await getEngineSettingsCatalog({ settings, warmAntigravity }, { engines: ['antigravity'] });
+    expect(agyFirst.antigravity?.models.map((m) => m.value)).toEqual(['gemini-v1']);
+    await getEngineSettingsCatalog({ settings, dshCatalog }, { engines: ['dsh'] });
+    expect(dshGetSpy).toHaveBeenCalledTimes(1);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+
+    // 2) 纯目录作废（invalidateConfigSnap: false）绝不触发 readEngineConfigs，且保留无关 dsh 段缓存
+    invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
+    const avail = await listAvailableEngines(false, settings);
+    expect(avail.find((e) => e.id === 'antigravity')?.available).toBe(true);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+
+    const dshDiag: Array<Record<string, unknown>> = [];
+    await getEngineSettingsCatalog({ settings, dshCatalog }, { engines: ['dsh'], onDiag: (d) => dshDiag.push(d) });
+    expect(dshDiag[0]?.cache).toBe('segment-hit');
+    expect(dshGetSpy).toHaveBeenCalledTimes(1);
+
+    // antigravity 段已重建但依然复用 engineProbeStore 内的配置槽位（零额外 readEngineConfigs）
+    const agySecond = await getEngineSettingsCatalog({ settings, warmAntigravity }, { engines: ['antigravity'] });
+    expect(agySecond.antigravity?.models.map((m) => m.value)).toEqual(['gemini-v2']);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+
+    // 3) Kimi 纯目录作废（invalidateConfigSnap: false）同样保留 8 引擎配置快照
+    invalidateKimiCatalogCaches({ invalidateConfigSnap: false });
+    await listAvailableEngines(false, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+  });
+
+  it('scoped config invalidation gap-fills ONLY invalidated engines in engineProbeStore without re-probing the other 7', async () => {
+    const { invalidateEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const initialSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, home: '/cached-codex' },
+      kimi: { ...makeSnapshot().kimi, home: '/kimi-v1', exists: false },
+    });
+    const gapFillSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      // 若误用全量覆盖，codex 会被改成 /should-not-overwrite；gap-fill 只应采纳 kimi
+      codex: { ...makeSnapshot().codex, home: '/should-not-overwrite', probeState: 'unknown' },
+      kimi: { ...makeSnapshot().kimi, home: '/kimi-v2', exists: true },
+    });
+    mockReadEngineConfigs
+      .mockResolvedValueOnce(initialSnap)
+      .mockResolvedValueOnce(gapFillSnap);
+
+    // 1) 首次全量探测写入 8 个槽位
+    const first = await loadEngineConfigsSnap(false, settings);
+    expect(first.codex.home).toBe('/cached-codex');
+    expect(first.kimi.home).toBe('/kimi-v1');
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+
+    // 2) 仅作废 kimi 配置槽位 → 下次 loadEngineConfigsSnap 只 gap-fill ['kimi']，不重探其余 7 引擎
+    invalidateEngineSettingsCatalog({ engines: ['kimi'], invalidateConfigSnap: true });
+    const afterGapFill = await loadEngineConfigsSnap(false, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+    expect(mockReadEngineConfigs).toHaveBeenLastCalledWith(expect.objectContaining({ engines: ['kimi'] }));
+    expect(afterGapFill.kimi.home).toBe('/kimi-v2');
+    expect(afterGapFill.kimi.exists).toBe(true);
+    expect(afterGapFill.codex.home).toBe('/cached-codex');
+
+    // 3) gap-fill 落地后 8 槽齐全 → 再次读取直接命中缓存（零 readEngineConfigs 调用）
+    const cached = await loadEngineConfigsSnap(false, settings);
+    expect(cached.kimi.home).toBe('/kimi-v2');
+    expect(cached.codex.home).toBe('/cached-codex');
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+  });
+
+  it('enforces OMP_CATALOG_BUDGET_MS on omp segment without blocking settingsCatalog and self-heals on late settle', async () => {
+    vi.useFakeTimers();
+    const { getEngineSettingsCatalog, OMP_CATALOG_BUDGET_MS } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const ompDeferred = Promise.withResolvers<{
+      models: Array<{ slug: string; provider: string; modelID: string; displayName: string }>;
+    }>();
+    mockFetchOmpCatalogCached.mockImplementationOnce(() => ompDeferred.promise);
+
+    // 1) omp 挂起超 OMP_CATALOG_BUDGET_MS → 整包准时返回，省略 omp 段，其余段完整
+    const pending = getEngineSettingsCatalog({ settings });
+    await vi.advanceTimersByTimeAsync(OMP_CATALOG_BUDGET_MS + 10);
+    const first = await pending;
+    expect(first.omp).toBeUndefined();
+    expect(first.codex?.models.map((m) => m.value)).toEqual(['gpt-5']);
+
+    // 2) 迟到落地后自愈，下次请求补齐 omp 段
+    ompDeferred.resolve({
+      models: [{ slug: 'anthropic/claude-opus', provider: 'anthropic', modelID: 'claude-opus', displayName: 'Claude Opus' }],
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    mockFetchOmpCatalogCached.mockResolvedValueOnce({
+      models: [{ slug: 'anthropic/claude-opus', provider: 'anthropic', modelID: 'claude-opus', displayName: 'Claude Opus' }],
+    });
+    const recovered = await getEngineSettingsCatalog({ settings });
+    expect(recovered.omp?.models.map((m) => m.value)).toEqual(['anthropic/claude-opus']);
+  });
+
+  it('gap-fill encountering concurrent full invalidation never leaks unknown placeholders for the other 7 engines', async () => {
+    const { invalidateEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const initialSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, home: '/good-codex', installed: true },
+      claude: { ...makeSnapshot().claude, cliPath: '/good-claude', installed: true },
+      kimi: { ...makeSnapshot().kimi, home: '/kimi-v1', exists: false },
+    });
+    const partialGapFill = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs
+      .mockResolvedValueOnce(initialSnap)
+      .mockReturnValueOnce(partialGapFill.promise);
+
+    await loadEngineConfigsSnap(false, settings);
+    invalidateEngineSettingsCatalog({ engines: ['kimi'], invalidateConfigSnap: true });
+
+    const gapPromise = loadEngineConfigsSnap(false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2));
+
+    // 在途期间发生全局作废：gap-fill 探测仅含 kimi，其余 7 引擎在回包中是 unknown/installed:false 占位
+    invalidateEngineSettingsCatalog();
+    partialGapFill.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        codex: { ...makeSnapshot().codex, home: '/placeholder', installed: false, probeState: 'unknown' },
+        claude: { ...makeSnapshot().claude, cliPath: '/placeholder', installed: false, probeState: 'unknown' },
+        kimi: { ...makeSnapshot().kimi, home: '/kimi-v2', exists: true },
+      }),
+    );
+
+    const res = await gapPromise;
+    expect(res.kimi.home).toBe('/kimi-v2');
+    expect(res.codex.home).toBe('/good-codex');
+    expect(res.codex.installed).toBe(true);
+    expect(res.claude.cliPath).toBe('/good-claude');
+    expect(res.claude.installed).toBe(true);
+  });
+
+  it('gap-fill with partial overlap on in-flight loadSingleEngineConfigSnap awaits both without dropping either engine', async () => {
+    const { invalidateEngineSettingsCatalog, loadEngineConfigsSnap, loadSingleEngineConfigSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const initialSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, home: '/codex-v1' },
+      kimi: { ...makeSnapshot().kimi, home: '/kimi-v1' },
+      dsh: { ...makeSnapshot().dsh, home: '/dsh-v1' },
+    });
+    const singleKimiDeferred = Promise.withResolvers<EngineConfigsSnapshot>();
+    const gapDshDeferred = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs
+      .mockResolvedValueOnce(initialSnap)
+      .mockReturnValueOnce(singleKimiDeferred.promise)
+      .mockReturnValueOnce(gapDshDeferred.promise);
+
+    await loadEngineConfigsSnap(false, settings);
+    invalidateEngineSettingsCatalog({ engines: ['kimi', 'dsh'], invalidateConfigSnap: true });
+
+    // 先启动 kimi 单引擎读取，再启动全量 gap-fill（缺失 kimi + dsh）
+    const singleP = loadSingleEngineConfigSnap('kimi', false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2));
+    const fullP = loadEngineConfigsSnap(false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(3));
+    expect(mockReadEngineConfigs).toHaveBeenLastCalledWith(expect.objectContaining({ engines: ['dsh'] }));
+
+    singleKimiDeferred.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        kimi: { ...makeSnapshot().kimi, home: '/kimi-v2', exists: true },
+      }),
+    );
+    gapDshDeferred.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        dsh: { ...makeSnapshot().dsh, home: '/dsh-v2', installed: true },
+      }),
+    );
+
+    const [, fullRes] = await Promise.all([singleP, fullP]);
+    expect(fullRes.codex.home).toBe('/codex-v1');
+    expect(fullRes.kimi.home).toBe('/kimi-v2');
+    expect(fullRes.dsh.home).toBe('/dsh-v2');
+  });
+
+  it('invalidateKimiCatalogCaches({ invalidateConfigSnap: true }) blocks coalescing onto an in-flight catalog build', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached
+      .mockReturnValueOnce(slowOmp.promise)
+      .mockResolvedValueOnce({ models: [], presets: [] });
+    const snapshot = vi.fn(async () => ({
+      models: [{ model: 'kimi/k3', provider: 'kimi', displayName: 'K3', efforts: ['high'] }],
+      revision: 0,
+    }));
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => 0 };
+
+    const first = getEngineSettingsCatalog(deps);
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
+    invalidateKimiCatalogCaches({ invalidateConfigSnap: true });
+
+    const diags: Array<Record<string, unknown>> = [];
+    const second = getEngineSettingsCatalog(deps, { onDiag: (d) => diags.push(d) });
+    slowOmp.resolve({ models: [], presets: [] });
+    await Promise.all([first, second]);
+
+    expect(diags.some((d) => d.cache === 'coalesced')).toBe(false);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it('coalesced loadSingleEngineConfigSnap respects LatestWinsGate invalidation and never pairs stale snap with a newer revision', async () => {
+    const { engineProbeStore } = await import('../config/engineProbeStore');
+    const { loadEngineConfigsSnap, loadSingleEngineConfigSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const slowFull = Promise.withResolvers<EngineConfigsSnapshot>();
+    const freshCodex = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, home: '/codex-fresh-v2' },
+    });
+    mockReadEngineConfigs
+      .mockReturnValueOnce(slowFull.promise)
+      .mockResolvedValueOnce(freshCodex);
+
+    // 1) 全量探测在途，单引擎非 force 探测合流到同一 engineProbeStore in-flight
+    const fullP = loadEngineConfigsSnap(false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1));
+    const coalescedSingleP = loadSingleEngineConfigSnap('codex', false, settings);
+
+    // 2) 模拟外部作废单引擎并提交新版本（如 cliUpdateDeps.readCurrent / engine.ipc）
+    engineProbeStore.invalidateEngine('codex');
+    const newerRes = await loadSingleEngineConfigSnap('codex', true, settings, false);
+    expect(newerRes.snap.codex.home).toBe('/codex-fresh-v2');
+
+    // 3) 旧全量晚落地：合流的单引擎读取必须返回 invalidated: true，绝不拿旧 snap 错配新 revision
+    slowFull.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        codex: { ...makeSnapshot().codex, home: '/codex-stale-v1' },
+      }),
+    );
+    await fullP;
+    const coalescedRes = await coalescedSingleP;
+    expect(coalescedRes.invalidated).toBe(true);
+    expect(coalescedRes.revision).not.toBe(newerRes.revision);
+  });
+
+  it('coalesced loadEngineConfigsSnap(true) does not bump enginesSnapGen or degrade an in-flight force catalog build', async () => {
+    const { getEngineSettingsCatalog, loadEngineConfigsSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const pendingSnap = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs.mockReturnValueOnce(pendingSnap.promise);
+    const snap = makeSnapshot();
+
+    const catalogP = getEngineSettingsCatalog({ settings }, { force: true });
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1));
+
+    // 并发触发第二次 loadEngineConfigsSnap(true) 合流，不得误推 enginesSnapGen 破坏领航方目录写缓存
+    const concurrentForceP = loadEngineConfigsSnap(true, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+
+    pendingSnap.resolve(snap);
+    const [catalog1] = await Promise.all([catalogP, concurrentForceP]);
+    const catalog2 = await getEngineSettingsCatalog({ settings });
+    expect(catalog2).toBe(catalog1);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1);
+  });
+
+  it('uncommitted unknown single-engine probe returns revision -1 so remote clients never stamp it up-to-date', async () => {
+    const { engineConfigsRevision, loadEngineConfigsSnap, loadSingleEngineConfigSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const slowFull = Promise.withResolvers<EngineConfigsSnapshot>();
+    mockReadEngineConfigs.mockReturnValueOnce(slowFull.promise);
+
+    // 全量探测在途，codex 非 force 单引擎合流；codex 返回 unknown 未落盘而其余 7 引擎落盘推进了 storeRevision
+    const fullP = loadEngineConfigsSnap(false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1));
+    const singleP = loadSingleEngineConfigSnap('codex', false, settings);
+
+    slowFull.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        codex: { ...makeSnapshot().codex, probeState: 'unknown', authProbeState: 'unknown', catalogProbeState: 'unknown' },
+      }),
+    );
+    await fullP;
+    const singleRes = await singleP;
+    expect(singleRes.invalidated).toBeUndefined();
+    expect(singleRes.revision).toBe(-1);
+    expect(singleRes.revision).not.toBe(engineConfigsRevision());
+  });
+
+  it('forced subset getEngineSettingsCatalog invalidates full cache, overlapping segments, and concurrent full builds', async () => {
+    const { getEngineSettingsCatalog } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    mockReadEngineConfigs.mockResolvedValue(makeSnapshot());
+
+    const dshCatalog = createFakeDshCatalogService();
+    let dshVer = 0;
+    vi.spyOn(dshCatalog, 'get').mockImplementation(async () => {
+      dshVer += 1;
+      return {
+        models: [{ slug: `ds/v${dshVer}`, provider: 'ds', model: `v${dshVer}`, displayName: `V${dshVer}` }],
+        presets: [{ id: 'standard', isDefault: true }],
+      };
+    });
+
+    // 1) 预热全量聚合缓存（dsh=v1）和重叠子集缓存 ['codex', 'dsh']
+    const fullV1 = await getEngineSettingsCatalog({ settings, dshCatalog });
+    expect(fullV1.dsh?.models.map((m) => m.value)).toEqual(['ds/v1']);
+
+    // 2) 显式子集强刷 ['dsh'] -> 产出 v2，同时作废 full 缓存
+    const forcedSubset = await getEngineSettingsCatalog({ settings, dshCatalog }, { force: true, engines: ['dsh'] });
+    expect(forcedSubset.dsh?.models.map((m) => m.value)).toEqual(['ds/v2']);
+
+    // 3) 紧接着非 force 读取 ['dsh'] 不得回退到旧 full 缓存里的 v1
+    const afterSubset = await getEngineSettingsCatalog({ settings, dshCatalog }, { engines: ['dsh'] });
+    expect(afterSubset.dsh?.models.map((m) => m.value)).toEqual(['ds/v2']);
+
+    // 4) 并发竞态：在途全量读取启动于强刷之前、晚于强刷落地，不得把旧 dsh 回灌进 engineCatalogCache
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached
+      .mockReturnValueOnce(slowOmp.promise)
+      .mockResolvedValue({ models: [], presets: [] });
+    const racingFull = getEngineSettingsCatalog({ settings, dshCatalog });
+    await vi.waitFor(() => expect(dshVer).toBe(3));
+    const forcedV4 = await getEngineSettingsCatalog({ settings, dshCatalog }, { force: true, engines: ['dsh'] });
+    expect(forcedV4.dsh?.models.map((m) => m.value)).toEqual(['ds/v4']);
+    slowOmp.resolve({ models: [], presets: [] });
+    await racingFull;
+
+    const afterRace = await getEngineSettingsCatalog({ settings, dshCatalog }, { engines: ['dsh'] });
+    expect(afterRace.dsh?.models.map((m) => m.value)).toEqual(['ds/v4']);
+  });
+
+  it('external engineProbeStore.invalidateEngine prevents post-invalidation single/gap-fill from coalescing onto doomed single probe', async () => {
+    const { engineProbeStore } = await import('../config/engineProbeStore');
+    const { loadSingleEngineConfigSnap } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const doomed = Promise.withResolvers<EngineConfigsSnapshot>();
+    const freshSnap = createFakeEngineConfigsSnapshot({
+      ...makeSnapshot(),
+      codex: { ...makeSnapshot().codex, home: '/codex-post-invalidation' },
+    });
+    mockReadEngineConfigs
+      .mockReturnValueOnce(doomed.promise)
+      .mockResolvedValueOnce(freshSnap);
+
+    // Call A 启动并挂入 singleEngineSnapLoading
+    const callA = loadSingleEngineConfigSnap('codex', false, settings);
+    await vi.waitFor(() => expect(mockReadEngineConfigs).toHaveBeenCalledTimes(1));
+
+    // 外部直接作废单引擎（模拟 cliUpdateDeps.readCurrent）
+    engineProbeStore.invalidateEngine('codex');
+
+    // Call B 必须另起新探测，绝不搭车 Call A 导致静默返回 invalidated: true
+    const callBRes = await loadSingleEngineConfigSnap('codex', false, settings);
+    expect(mockReadEngineConfigs).toHaveBeenCalledTimes(2);
+    expect(callBRes.invalidated).toBeUndefined();
+    expect(callBRes.snap.codex.home).toBe('/codex-post-invalidation');
+
+    doomed.resolve(
+      createFakeEngineConfigsSnapshot({
+        ...makeSnapshot(),
+        codex: { ...makeSnapshot().codex, home: '/codex-doomed' },
+      }),
+    );
+    const callARes = await callA;
+    expect(callARes.invalidated).toBe(true);
+  });
+
+  it('external Kimi config invalidation during kimiCatalogSnapshot without revision bump is never swallowed by self-invalidation exemption', async () => {
+    const { getEngineSettingsCatalog, invalidateKimiCatalogCaches } = await import('./engineCatalogFacade');
+    const settings = makeSettingsStore();
+    const snap = makeSnapshot();
+    snap.kimi.kap = { installed: true, running: true };
+    mockReadEngineConfigs.mockResolvedValue(snap);
+
+    const kimiPending = Promise.withResolvers<{
+      models: Array<{ model: string; provider: string; displayName: string; efforts: string[] }>;
+      revision: number;
+    }>();
+    const slowOmp = Promise.withResolvers<{ models: []; presets: [] }>();
+    mockFetchOmpCatalogCached
+      .mockReturnValueOnce(slowOmp.promise)
+      .mockResolvedValue({ models: [], presets: [] });
+    const snapshot = vi
+      .fn()
+      .mockImplementationOnce(() => kimiPending.promise)
+      .mockResolvedValueOnce({
+        models: [{ model: 'kimi/fresh', provider: 'kimi', displayName: 'Fresh', efforts: ['high'] }],
+        revision: 1,
+      });
+    const deps = { settings, kimiCatalogSnapshot: snapshot, kimiCatalogRevision: () => 1 };
+
+    const first = getEngineSettingsCatalog(deps);
+    await vi.waitFor(() => expect(snapshot).toHaveBeenCalledTimes(1));
+
+    // 外部 config 作废（revision 维持 1 不变）发生在 kimiCatalogSnapshot 在途期间
+    invalidateKimiCatalogCaches({ invalidateConfigSnap: true });
+    kimiPending.resolve({
+      models: [{ model: 'kimi/stale', provider: 'kimi', displayName: 'Stale', efforts: ['high'] }],
+      revision: 1,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    // 后续请求不得搭车已被外部作废的 first，且 first 迟到落地后不得覆盖 60s 缓存
+    const diags: Array<Record<string, unknown>> = [];
+    const secondRes = await getEngineSettingsCatalog(deps, { onDiag: (d) => diags.push(d) });
+    slowOmp.resolve({ models: [], presets: [] });
+    await first;
+    const thirdRes = await getEngineSettingsCatalog(deps);
+
+    expect(diags.some((d) => d.cache === 'coalesced')).toBe(false);
+    expect(secondRes.kimi?.models.map((m) => m.value)).toEqual(['kimi-k2', 'kimi/fresh']);
+    expect(thirdRes.kimi?.models.map((m) => m.value)).toEqual(['kimi-k2', 'kimi/fresh']);
+    expect(snapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it('isAntigravitySlotValidForCommit / assertAntigravitySlotValidForHandover / assertAntigravityPreStartSlotValid：交接期被标为 skipAutoSwitch 时阻断自动提交', async () => {
+    const {
+      isAntigravitySlotValidForCommit,
+      assertAntigravitySlotValidForHandover,
+      assertAntigravityPreStartSlotValid,
+    } = await import('./engineCatalogFacade');
+    const excluded = new Set<number>([2]);
+    const restricted = { value: false };
+    const recovery = {
+      hasRestrictedSlot: () => restricted.value,
+      isSlotUsable: () => true,
+      isAutoSwitchExcluded: (slot: number) => excluded.has(slot),
+      isSlotModelUnavailable: () => false,
+    };
+
+    expect(isAntigravitySlotValidForCommit(recovery, 2)).toBe(false);
+    expect(isAntigravitySlotValidForCommit(recovery, 3)).toBe(true);
+    expect(assertAntigravitySlotValidForHandover(recovery, 2, true)).toBe(false);
+    expect(() => assertAntigravitySlotValidForHandover(recovery, 2, false)).toThrow(/仅手动|manual-only/);
+    expect(() => assertAntigravityPreStartSlotValid(recovery, 2, '#1')).toThrow(/没有其他可用账号|no other usable account/);
+
+    // 若同时触发 403 熔断，报错文案优先表达受限/不可用
+    restricted.value = true;
+    expect(() => assertAntigravitySlotValidForHandover(recovery, 2, false)).toThrow(/403|restricted/);
   });
 });

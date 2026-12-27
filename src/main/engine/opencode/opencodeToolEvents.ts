@@ -13,7 +13,7 @@ import { buildToolContent } from '../toolCard';
 import { compatAudit } from '../compatAudit';
 import { TODO_TOOL, type TodoSnapshot } from './opencodeProtocol';
 import { SUBAGENT_TOOL, mapToolKind } from './opencodeFrames';
-import { calledToolContent } from './dialectInbound';
+import { calledToolContent, calledToolSubject } from './dialectInbound';
 import type { OpencodeDecodedToolEvent } from './opencodeWireDecoder';
 export interface OpencodeToolEventsHost {
   getSessionId: () => string;
@@ -120,19 +120,24 @@ export class OpencodeToolEvents {
             return;
           }
         }
-        const subject = evt.subject ?? name;
+        const subject = calledToolSubject(name, evt) ?? name;
+        const isDescriptionOnlyExecute =
+          mapToolKind(name) === 'execute' && !(evt.inputCommand && evt.inputCommand.trim());
         this.toolTitles.set(callId, subject);
-        this.host.toolCards.emitOpen({
-          turnId,
-          toolCallId: callId,
-          mode: 'patch',
-          title: subject,
-          toolKind: mapToolKind(name),
-          toolName: name,
-          status: 'in_progress',
-          content,
-          locations: evt.loc ? [evt.loc] : undefined,
-        });
+        this.host.toolCards.emitOpen(
+          {
+            turnId,
+            toolCallId: callId,
+            mode: 'patch',
+            title: subject,
+            toolKind: mapToolKind(name),
+            toolName: name,
+            status: 'in_progress',
+            content,
+            locations: evt.loc ? [evt.loc] : undefined,
+          },
+          isDescriptionOnlyExecute ? { cleanTitle: 'never' } : undefined,
+        );
         return;
       }
       case 'session.tool.success':
@@ -161,13 +166,14 @@ export class OpencodeToolEvents {
           ...(text || !evt.images?.length ? { text } : {}),
           ...(evt.images?.length ? { images: evt.images } : {}),
         });
+        const existingCardTitle = this.host.toolCards.get(callId)?.title;
         this.host.toolCards.emitSettle({
           turnId,
           toolCallId: callId,
           mode: 'snapshot',
           toolName: name,
           toolKind: mapToolKind(name),
-          title: this.toolTitles.get(callId) ?? name,
+          ...(existingCardTitle === undefined ? { title: this.toolTitles.get(callId) ?? name } : {}),
           status: evt.failed ? 'failed' : 'completed',
           ...(resultContent === undefined ? {} : { content: resultContent }),
         });

@@ -11,9 +11,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 
 import { rlog } from '../log/logger';
+import { projectorPerfTracker } from '../log/perfMonitor';
 import { applyEnvelope, applyEnvelopeBatch, useChatStore } from './chatStore';
-import { hasPromptDispatchTrackForTest, sessionTurnBusy } from './chatStoreHelpers';
-import { cleanupSessionRuntime, resetQueueDispatchForTest } from './chatStoreRuntime';
+import { hasPromptDispatchTrackForTest, mutateUi, mutateUiBatch, sessionTurnBusy, touchActivity } from './chatStoreHelpers';
+import {
+  cleanupSessionRuntime,
+  flushDeferredEvictSessionHistories,
+  historyTouchedAt,
+  MAX_RESIDENT_HISTORIES,
+  resetQueueDispatchForTest,
+  scheduleEvictSessionHistories,
+} from './chatStoreRuntime';
+import { syncKimiRuntimeCatalog } from './kimiCatalogSync';
 import { buildStorePatchForRemovedSessions } from './sessionMemoryLifecycle';
 import type { ChatSetFn } from './chatStoreTypes';
 import {
@@ -425,13 +434,10 @@ describe('desktopEventProjector', () => {
     };
 
     useChatStore.setState({
-      dashboardOpen: true,
+      homeView: 'dashboard',
       activeSessionId: null,
       missionZoomSessionId: SID,
-      settingsOpen: false,
-      usageOpen: false,
-      cronOpen: false,
-      archivedOpen: false,
+      shellView: null,
       sidebarSearchOpen: false,
       sessions: [baseSession({ status: 'running', unread: false, interrupted: { at: 500 } })],
     });
@@ -446,9 +452,9 @@ describe('desktopEventProjector', () => {
     expect(useChatStore.getState().sessions[0]?.unread).toBe(false);
     expect(markReadSpy).toHaveBeenCalledWith(SID, { keepInterrupted: true });
 
-    // When a top-level overlay (e.g. settingsOpen) covers Quick Zoom, turn.ended preserves unread=true.
+    // When a top-level overlay (e.g. settings shell view) covers Quick Zoom, turn.ended preserves unread=true.
     markReadSpy.mockClear();
-    useChatStore.setState({ settingsOpen: true });
+    useChatStore.setState({ shellView: { kind: 'settings' } });
     feed({ event: { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' } });
     expect(useChatStore.getState().sessions[0]?.unread).toBe(true);
     expect(markReadSpy).not.toHaveBeenCalled();
@@ -1515,5 +1521,331 @@ describe('desktopEventProjector batch coalescing & sequence continuity', () => {
     rejectPrompt(new Error('UNTRUSTED_WORKSPACE'));
     await sendUntrusted;
     expect(useChatStore.getState().dispatchAcked?.[SID]).toBeUndefined();
+  });
+
+  it('touchActivity quantizes lastActivityAt to whole seconds so mutateUi and mutateUiBatch short-circuit same-second no-ops', () => {
+    const base = {
+      hydrated: true,
+      messages: [],
+      models: { current: 'm0', available: ['m0'] },
+      modes: { current: 'default' as const, available: ['default' as const], planMode: false },
+      commands: [],
+      lastActivityAt: 0,
+    };
+    const first = touchActivity(base, 1_234);
+    expect(first).not.toBe(base);
+    expect(first.lastActivityAt).toBe(1_234);
+
+    // Same second returns exact same object reference.
+    expect(touchActivity(first, 1_999)).toBe(first);
+    // Next second returns a new object with updated timestamp.
+    const nextSec = touchActivity(first, 2_000);
+    expect(nextSec).not.toBe(first);
+    expect(nextSec.lastActivityAt).toBe(2_000);
+    // Sentinel 0 still updates even inside second 0.
+    const fromZero = touchActivity(base, 500);
+    expect(fromZero.lastActivityAt).toBe(500);
+    expect(touchActivity(fromZero, 999)).toBe(fromZero);
+
+    // mutateUi short-circuits when fn returns the exact same state reference.
+    let state = { ui: { [SID]: first } };
+    let notifications = 0;
+    const fakeSet: ChatSetFn = (partial) => {
+      const next = typeof partial === 'function' ? partial(state as never) : partial;
+      if (next !== state) {
+        notifications += 1;
+        state = { ...state, ...next } as typeof state;
+      }
+    };
+    mutateUi(fakeSet, SID, (ui) => touchActivity(ui, 1_500));
+    expect(notifications).toBe(0);
+    expect(state.ui[SID]).toBe(first);
+
+    mutateUi(fakeSet, SID, (ui) => touchActivity(ui, 2_500));
+    expect(notifications).toBe(1);
+    expect(state.ui[SID].lastActivityAt).toBe(2_500);
+
+    // mutateUiBatch skips same-second no-op envelopes without broadcasting.
+    mutateUiBatch(fakeSet, new Map([[SID, (ui) => touchActivity(ui, 2_999)]]));
+    expect(notifications).toBe(1);
+    mutateUiBatch(fakeSet, new Map([[SID, (ui) => touchActivity(ui, 3_000)]]));
+    expect(notifications).toBe(2);
+    expect(state.ui[SID].lastActivityAt).toBe(3_000);
+
+    // End-to-end resync envelope in the same second triggers zero store updates.
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_100);
+      projectorPerfTracker.resetForTest();
+      useChatStore.setState({ sessions: [baseSession()], ui: { [SID]: { ...base, lastActivityAt: 10_050 } } } as never);
+      let storeNotifications = 0;
+      const unsub = useChatStore.subscribe(() => {
+        storeNotifications += 1;
+      });
+      try {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 10_100,
+          resync: true,
+          event: { type: 'text.delta', turnId: 1, text: 'x', messageId: 'm1' },
+        });
+        expect(storeNotifications).toBe(0);
+        expect(projectorPerfTracker.snapshot()).toMatchObject({
+          sets: 0,
+          batches: 1,
+          envelopes: 1,
+          activeSessions: 1,
+        });
+      } finally {
+        unsub();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('records 0 sets for no-op mutateUiBatch and excludes 200ms scheduleActivityFlush from projectorPerfTracker sets', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(20_100);
+      const s1 = 's-perf-1';
+      const s2 = 's-perf-2';
+      useChatStore.setState({
+        sessions: [baseSession({ id: s1, status: 'running' }), baseSession({ id: s2, status: 'running' })],
+        lastActivity: {},
+        ui: {
+          [s1]: {
+            hydrated: false,
+            messages: [{ kind: 'text', id: 'm-p1', turnId: 1, text: 'hello', streaming: true, createdAt: 1 }],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 20_050,
+            planProgress: { done: 1, total: 2 },
+          },
+          [s2]: {
+            hydrated: false,
+            messages: [{ kind: 'text', id: 'm-p2', turnId: 1, text: 'world', streaming: true, createdAt: 1 }],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 20_050,
+            planProgress: { done: 1, total: 2 },
+          },
+        },
+      } as never);
+
+      // 1) Multi-envelope mutateUiBatch where every updater short-circuits (same-second lastActivityAt, same planProgress, no ops) records 0 sets.
+      projectorPerfTracker.resetForTest();
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: s1,
+          ts: 20_100,
+          event: {
+            type: 'plan.update',
+            turnId: 1,
+            entries: [
+              { content: 'a', status: 'completed' },
+              { content: 'b', status: 'in_progress' },
+            ],
+          },
+        },
+        {
+          sessionId: s2,
+          ts: 20_100,
+          event: {
+            type: 'plan.update',
+            turnId: 1,
+            entries: [
+              { content: 'a', status: 'completed' },
+              { content: 'b', status: 'in_progress' },
+            ],
+          },
+        },
+      ]);
+      expect(projectorPerfTracker.snapshot()).toMatchObject({
+        sets: 0,
+        batches: 1,
+        envelopes: 2,
+        activeSessions: 2,
+      });
+
+      // 2) Real multi-session delta batch records 1 synchronous set; subsequent 200ms scheduleActivityFlush updates lastActivity without adding to sets.
+      projectorPerfTracker.resetForTest();
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: s1,
+          ts: 20_110,
+          event: { type: 'text.delta', turnId: 1, text: ' world', messageId: 'm-p1' },
+          ops: [{ op: 'appendText', id: 'm-p1', text: ' world' }],
+        },
+        {
+          sessionId: s2,
+          ts: 20_111,
+          event: { type: 'text.delta', turnId: 1, text: '!', messageId: 'm-p2' },
+          ops: [{ op: 'appendText', id: 'm-p2', text: '!' }],
+        },
+      ]);
+      expect(projectorPerfTracker.snapshot()).toMatchObject({
+        sets: 1,
+        batches: 1,
+        envelopes: 2,
+        activeSessions: 2,
+      });
+
+      vi.advanceTimersByTime(250);
+      expect(useChatStore.getState().lastActivity[s1]).toBe('hello world');
+      expect(useChatStore.getState().lastActivity[s2]).toBe('world!');
+      expect(projectorPerfTracker.snapshot().sets).toBe(1);
+    } finally {
+      cleanupSessionRuntime('s-perf-1');
+      cleanupSessionRuntime('s-perf-2');
+      vi.useRealTimers();
+    }
+  });
+
+  it('unwraps wrapped set in scheduleEvictSessionHistories and flushDeferredEvictSessionHistories so delayed eviction does not inflate projector sets', () => {
+    vi.useFakeTimers();
+    try {
+      resetQueueDispatchForTest();
+      historyTouchedAt.clear();
+      const idleIds = Array.from({ length: MAX_RESIDENT_HISTORIES + 2 }, (_, i) => `s-evict-${i}`);
+      const activeId = 's-evict-active';
+      const ui: Record<string, unknown> = {};
+      for (let i = 0; i < idleIds.length; i += 1) {
+        const id = idleIds[i]!;
+        historyTouchedAt.set(id, 1000 + i);
+        ui[id] = {
+          hydrated: true,
+          messages: [{ kind: 'text', id: `m-${id}`, turnId: 1, text: 'hello', streaming: false, createdAt: 1 }],
+          models: { current: 'm0', available: ['m0'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+          lastActivityAt: 0,
+        };
+      }
+      ui[activeId] = {
+        hydrated: true,
+        messages: [{ kind: 'text', id: 'm-active', turnId: 1, text: 'active', streaming: true, createdAt: 1 }],
+        models: { current: 'm0', available: ['m0'] },
+        modes: { current: 'default', available: ['default'], planMode: false },
+        commands: [],
+        lastActivityAt: 0,
+      };
+      useChatStore.setState({
+        activeSessionId: activeId,
+        sessions: [
+          ...idleIds.map((id) => baseSession({ id, status: 'idle' })),
+          baseSession({ id: activeId, status: 'running' }),
+        ],
+        ui,
+        queues: {},
+        turnRetry: {},
+      } as never);
+
+      projectorPerfTracker.resetForTest();
+      const wrappedSet = projectorPerfTracker.wrapSet((fn) => useChatStore.setState(fn));
+
+      // Schedule while active session is running -> deferred without pinning/counting wrappedSet.
+      scheduleEvictSessionHistories(wrappedSet, useChatStore.getState);
+      vi.advanceTimersByTime(2500);
+      expect(useChatStore.getState().ui[idleIds[0]!]?.messages.length).toBe(1);
+      expect(projectorPerfTracker.snapshot().sets).toBe(0);
+
+      // Active session settles -> flushDeferredEvictSessionHistories triggers real eviction with 0 projector sets.
+      useChatStore.setState({
+        sessions: [
+          ...idleIds.map((id) => baseSession({ id, status: 'idle' })),
+          baseSession({ id: activeId, status: 'idle' }),
+        ],
+      });
+      flushDeferredEvictSessionHistories(wrappedSet, useChatStore.getState);
+      vi.advanceTimersByTime(2500);
+      expect(useChatStore.getState().ui[idleIds[0]!]?.messages).toEqual([]);
+      expect(useChatStore.getState().ui[idleIds[0]!]?.hydrated).toBe(false);
+      expect(projectorPerfTracker.snapshot().sets).toBe(0);
+    } finally {
+      resetQueueDispatchForTest();
+      historyTouchedAt.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('idempotent session.dispatching, session.dispatchAborted, and syncKimiRuntimeCatalog return prev state with 0 counted sets', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(30_100);
+      const catalog = [{ model: 'kimi-k2', displayName: 'Kimi K2', provider: 'kimi' }];
+      useChatStore.setState({
+        sessions: [baseSession({ status: 'idle' })],
+        dispatching: {},
+        dispatchAcked: {},
+        kimiCatalog: catalog,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 30_050,
+            turnStartedAt: 30_000,
+          },
+        },
+      } as never);
+
+      projectorPerfTracker.resetForTest();
+      const beforeState = useChatStore.getState();
+      let storeNotifications = 0;
+      const unsub = useChatStore.subscribe(() => {
+        storeNotifications += 1;
+      });
+      try {
+        // 1) Idempotent session.dispatching(false) when already unset.
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 30_100,
+          event: { type: 'session.dispatching', active: false },
+        });
+        expect(storeNotifications).toBe(0);
+        expect(useChatStore.getState()).toBe(beforeState);
+        expect(projectorPerfTracker.snapshot().sets).toBe(0);
+
+        // 2) Idempotent session.dispatchAborted when dispatchAcked is unset and no messageId.
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 30_100,
+          event: { type: 'session.dispatchAborted', origin: 'user', persisted: false, phase: 'runtime' },
+        });
+        expect(storeNotifications).toBe(0);
+        expect(useChatStore.getState()).toBe(beforeState);
+        expect(projectorPerfTracker.snapshot().sets).toBe(0);
+
+        // 3) Idempotent syncKimiRuntimeCatalog with identical catalog.
+        const wrappedSet = projectorPerfTracker.wrapSet((fn) => useChatStore.setState(fn));
+        syncKimiRuntimeCatalog(wrappedSet, [{ model: 'kimi-k2', displayName: 'Kimi K2', provider: 'kimi' }]);
+        expect(storeNotifications).toBe(0);
+        expect(useChatStore.getState()).toBe(beforeState);
+        expect(projectorPerfTracker.snapshot().sets).toBe(0);
+
+        // 4) Idempotent session.dispatching(true) when already active and turnStartedAt is already stamped.
+        useChatStore.setState({ dispatching: { [SID]: true } });
+        const activeState = useChatStore.getState();
+        storeNotifications = 0;
+        projectorPerfTracker.resetForTest();
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+          sessionId: SID,
+          ts: 30_100,
+          event: { type: 'session.dispatching', active: true },
+        });
+        expect(storeNotifications).toBe(0);
+        expect(useChatStore.getState()).toBe(activeState);
+        expect(projectorPerfTracker.snapshot().sets).toBe(0);
+      } finally {
+        unsub();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

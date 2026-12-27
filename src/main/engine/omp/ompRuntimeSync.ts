@@ -8,17 +8,20 @@
  *  - `compact` / `setGoal` / `controlGoal` / `onTodoReminder` / `onCommandOutput` / `onNotice` / `onRpcFrameError`。
  */
 
-import { readFileSync } from 'node:fs';
+import { open, readFile, stat } from 'node:fs/promises';
 
-import type { GoalControlAction, GoalInfo, PlanEntry } from '@shared/types';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
+import type { EffortSyncResult } from '../EngineAdapter';
+import type { GoalControlAction, GoalInfo, OmpCatalog, PlanEntry } from '@shared/types';
 import { classifyOmpCompactRejection } from '@shared/compaction';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { CanonicalFrameSink } from '../ir';
+import { pickReplacementModel } from '../modelHeal';
 import type { OmpCompactCards } from './compactCard';
 import { isBlockedOmpProvider } from '../ompShared/resolveOmp';
-import { fetchOmpCatalogCached, ompAudit } from './identity';
+import { fetchOmpCatalogCached, ompAudit, peekOmpCatalogCached } from './identity';
 import { decodeOmpModelsFrame, decodeOmpNoticeFrame } from './ompWireDecoder';
 import {
   extractOmpCommandsArray,
@@ -28,6 +31,7 @@ import {
   extractOmpModelSlugs,
   extractOmpSavedResumeModel,
   extractOmpSubRecord,
+  hasExplicitOmpDefaultModelChange,
 } from './dialect/wireParse';
 import { OMP_NO_TIMEOUT, type OmpFrame, type OmpTransport } from './rpcTransport';
 import {
@@ -43,38 +47,120 @@ import {
   str,
 } from './ompWire';
 
-/** 从 omp 会话 JSONL 尾部回溯最近一条有效的默认模型引用（供恢复路径保真，不瞎覆盖）。 */
-function readSavedResumeModel(resumePath: string): string | undefined {
+const OMP_RESUME_MODEL_TAIL_BYTES = 128 * 1024;
+
+/**
+ * 异步从 omp 会话 JSONL 尾部窗口回溯最近一条有效的默认模型引用（大历史零同步阻塞主进程）。
+ * 与 `extractOmpSavedResumeModel` 严格等价：只有尾部窗口内存在显式非 fallback default `model_change`
+ * 才提前返回（避免窗口外显式 `model_change` 被窗口内 assistant message 误覆盖）；其余情况异步回退全文。
+ */
+export async function readSavedResumeModelAsync(resumePath: string): Promise<string | undefined> {
   if (!resumeSessionFileExists(resumePath)) return undefined;
   try {
-    return extractOmpSavedResumeModel(readFileSync(resumePath, 'utf8'));
+    const info = await stat(resumePath);
+    if (info.size <= OMP_RESUME_MODEL_TAIL_BYTES) {
+      return extractOmpSavedResumeModel(await readFile(resumePath, 'utf8'));
+    }
+    const fh = await open(resumePath, 'r');
+    try {
+      // 多读前 1 字节判断偏移是否恰好落在行首，避免无条件丢弃完整首行。
+      const readOffset = info.size - OMP_RESUME_MODEL_TAIL_BYTES - 1;
+      const readLen = OMP_RESUME_MODEL_TAIL_BYTES + 1;
+      const buf = Buffer.allocUnsafe(readLen);
+      const { bytesRead } = await fh.read(buf, 0, readLen, readOffset);
+      if (bytesRead > 1) {
+        let start = -1;
+        if (buf[0] === 0x0a) {
+          start = 1;
+        } else {
+          // 直接在 Buffer 上跳过半截首行（UTF-8 中 0x0a 永不出现在多字节序列内），避免大字符串切片驻留。
+          const nl = buf.indexOf(0x0a, 1);
+          if (nl >= 0 && nl + 1 < bytesRead) start = nl + 1;
+        }
+        if (start >= 0) {
+          const tail = buf.toString('utf8', start, bytesRead);
+          if (hasExplicitOmpDefaultModelChange(tail)) {
+            const fromTail = extractOmpSavedResumeModel(tail);
+            if (fromTail) return fromTail;
+          }
+        }
+      }
+    } finally {
+      await fh.close().catch(() => undefined);
+    }
+    return extractOmpSavedResumeModel(await readFile(resumePath, 'utf8'));
   } catch {
     return undefined;
   }
 }
 
-/** 启动前校验模型是否在最新的目录里；缺席则自动回退首项（断网/报错按原样透传）。 */
+export interface ValidateModelBeforeSpawnOptions {
+  preferredModelId?: string;
+  /** 同一启动链内已拉取过的目录，避免恢复+校验重复触发 `omp models --json`。 */
+  prefetchedCatalog?: OmpCatalog;
+  /** 预拉取目录是否已经过强制刷新。 */
+  prefetchedForced?: boolean;
+}
+
+/**
+ * 启动前校验模型是否在目录里（仅新鲜缓存零阻塞直通；过期/缺席/错误冷却至多强刷一次，回退顺序对齐契约 173）。
+ */
 export async function validateModelBeforeSpawn(
   modelId: string | undefined,
   sessionId: string,
+  opts?: ValidateModelBeforeSpawnOptions,
 ): Promise<string | undefined> {
   if (!modelId) return undefined;
   try {
-    const catalog = await fetchOmpCatalogCached(true);
-    if ('error' in catalog || !catalog) {
-      log.warn('engine.omp', 'model validation skipped due to catalog error', {
-        sessionId,
-        requested: modelId,
-        error: catalog?.error || 'catalog not returned',
-      });
-      return modelId;
+    if (!opts?.prefetchedCatalog) {
+      const peek = peekOmpCatalogCached?.();
+      if (peek && !peek.stale && peek.data.models.some((m) => m.slug === modelId)) {
+        return modelId;
+      }
     }
-    const slugs = catalog.models.map((m) => m.slug);
+
+    let catalog = opts?.prefetchedCatalog ?? (await fetchOmpCatalogCached(false, { swr: false }));
+    let forced = opts?.prefetchedForced === true;
+    const isUsable = (c: OmpCatalog | undefined): boolean =>
+      Boolean(c && !c.error && c.models.length > 0);
+    if (!isUsable(catalog)) {
+      if (!forced) {
+        forced = true;
+        const fresh = await fetchOmpCatalogCached(true);
+        if (isUsable(fresh)) catalog = fresh;
+      }
+      if (!isUsable(catalog)) {
+        log.warn('engine.omp', 'model validation skipped due to unavailable catalog', {
+          sessionId,
+          requested: modelId,
+          error: catalog?.error || 'empty catalog',
+        });
+        return modelId;
+      }
+    }
+    let slugs = catalog.models.map((m) => m.slug);
     if (slugs.includes(modelId)) return modelId;
-    const preferred = catalog.models[0]?.slug;
-    for (const slug of [preferred, ...slugs]) {
-      if (slug && slug !== modelId) return slug;
+
+    // 缓存未命中目标模型时仅强刷一次确认是否刚新增；强刷失败或空目录按原样透传。
+    if (!forced) {
+      forced = true;
+      const fresh = await fetchOmpCatalogCached(true);
+      if (isUsable(fresh)) {
+        catalog = fresh;
+        slugs = catalog.models.map((m) => m.slug);
+        if (slugs.includes(modelId)) return modelId;
+      } else {
+        log.warn('engine.omp', 'model validation refresh unavailable; keeping requested model', {
+          sessionId,
+          requested: modelId,
+          error: fresh?.error || 'empty catalog',
+        });
+        return modelId;
+      }
     }
+
+    const replacement = pickReplacementModel(modelId, opts?.preferredModelId, slugs);
+    if (replacement) return replacement;
     log.warn('engine.omp', 'model not found before spawn, no replacement available', {
       sessionId,
       requested: modelId,
@@ -95,6 +181,7 @@ export interface OmpRuntimeSyncHost {
   readonly compactCards: OmpCompactCards;
   getInitialModelId: () => string | undefined;
   getResumeSessionIdOpt: () => string | undefined;
+  getReadOnly?: () => boolean;
   isDisposed: () => boolean;
   getTransport: () => Pick<OmpTransport, 'request'> | undefined;
   requireTransport: () => Pick<OmpTransport, 'request'>;
@@ -154,29 +241,55 @@ export class OmpRuntimeSync {
     return this.engineContextWindow || this.fallbackContextWindow || undefined;
   }
 
-  async ensureResumeModel(): Promise<void> {
+  /**
+   * 合并恢复模型解析与启动前模型校验：单次启动链共享同一目录结果，
+   * 仅新鲜缓存零子进程直通；过期/缺席/冷却失败至多强刷一次（契约 173）。
+   */
+  async ensureResumeModel(preferredModelId?: string): Promise<{ prefetchedCatalog?: OmpCatalog; prefetchedForced?: boolean }> {
     const resume = this.overrideResumePath ?? this.host.getResumeSessionIdOpt();
-    if (!resume || this.host.getInitialModelId() || this.overrideModelId) return;
+    if (!resume || this.host.getInitialModelId() || this.overrideModelId) return {};
     try {
-      const catalog = await fetchOmpCatalogCached(true);
-      const models = catalog?.models ?? [];
-      const saved = readSavedResumeModel(resume);
-      if (saved && saved !== 'unknown/unknown' && models.some((m) => m.slug === saved)) {
-        this.overrideModelId = saved;
-        this.currentModelId = saved;
-        log.info('engine.omp', 'resume model restored from session', { model: saved, resume });
-        return;
+      const saved = await readSavedResumeModelAsync(resume);
+      const validSaved = saved && saved !== 'unknown/unknown' ? saved : undefined;
+      const peek = peekOmpCatalogCached?.();
+      if (peek && !peek.stale && validSaved && peek.data.models.some((m) => m.slug === validSaved)) {
+        this.overrideModelId = validSaved;
+        this.currentModelId = validSaved;
+        log.info('engine.omp', 'resume model restored from session (swr)', { model: validSaved, resume });
+        return { prefetchedCatalog: peek.data, prefetchedForced: false };
       }
-      const first = models[0]?.slug;
-      if (!first) {
+
+      let catalog = await fetchOmpCatalogCached(false, { swr: false });
+      let forced = false;
+      let models = catalog?.models ?? [];
+      const unusable = Boolean(catalog?.error || models.length === 0);
+      if (unusable || (validSaved && !models.some((m) => m.slug === validSaved))) {
+        const fresh = await fetchOmpCatalogCached(true);
+        forced = true;
+        if (fresh && !fresh.error && fresh.models.length > 0) {
+          catalog = fresh;
+          models = fresh.models;
+        }
+      }
+      if (validSaved && models.some((m) => m.slug === validSaved)) {
+        this.overrideModelId = validSaved;
+        this.currentModelId = validSaved;
+        log.info('engine.omp', 'resume model restored from session', { model: validSaved, resume });
+        return { prefetchedCatalog: catalog, prefetchedForced: forced };
+      }
+      const slugs = models.map((m) => m.slug);
+      const fallback = pickReplacementModel(validSaved ?? '', preferredModelId, slugs) ?? models[0]?.slug;
+      if (!fallback) {
         ompAudit('rejected-method', 'resume-model-fallback', 'catalog empty/unavailable');
-        return;
+        return { prefetchedCatalog: catalog, prefetchedForced: forced };
       }
-      this.overrideModelId = first;
-      this.currentModelId = first;
-      log.info('engine.omp', 'resume model fallback resolved', { model: first, resume });
+      this.overrideModelId = fallback;
+      this.currentModelId = fallback;
+      log.info('engine.omp', 'resume model fallback resolved', { model: fallback, resume });
+      return { prefetchedCatalog: catalog, prefetchedForced: forced };
     } catch (err) {
       ompAudit('rejected-method', 'resume-model-fallback', String(err));
+      return {};
     }
   }
 
@@ -212,6 +325,7 @@ export class OmpRuntimeSync {
       ompAudit('protocol-mismatch', 'get_state-without-sessionFile', state);
     }
 
+    const expectedModel = this.currentModelId;
     this.applyModelInfo(extractOmpDataRecord(state.model));
     if (!this.currentModelId && this.modelValues.length > 0) this.currentModelId = this.modelValues[0];
     this.planMode = state.planModeEnabled === true;
@@ -221,19 +335,46 @@ export class OmpRuntimeSync {
     const todoEntries = mapOmpTodoPhases(state.todoPhases);
     if (todoEntries) this.host.emitPlanUpdate(0, todoEntries, true);
 
-    await this.host.requestQuiet({ type: 'set_subagent_subscription', level: 'events' }, 'set_subagent_subscription');
-    await this.host.requestQuiet({ type: 'set_ask_dialog', enabled: true }, 'set_ask_dialog');
+    await Promise.all([
+      this.host.requestQuiet({ type: 'set_subagent_subscription', level: 'events' }, 'set_subagent_subscription'),
+      this.host.requestQuiet({ type: 'set_ask_dialog', enabled: true }, 'set_ask_dialog'),
+    ]);
+    // 契约 286：resume 路径引擎可能以持久化旧模型覆盖 `--model`，仅非只读会话主动对齐（失败仅留痕不阻断）。
+    if (
+      !this.host.getReadOnly?.() &&
+      this.host.getResumeSessionIdOpt() &&
+      expectedModel &&
+      splitModelRef(expectedModel).provider &&
+      this.currentModelId &&
+      this.currentModelId !== expectedModel
+    ) {
+      await this.reconcileModelAfterStart(expectedModel);
+    }
     void this.refreshCommands();
   }
 
-  async applyThinkingLevel(effort: string): Promise<void> {
+  private async reconcileModelAfterStart(expectedModel: string): Promise<void> {
+    try {
+      await this.setModel(expectedModel);
+    } catch (err) {
+      log.warn('engine.omp', 'post-start resume model reconcile failed', {
+        expected: expectedModel,
+        actual: this.currentModelId,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private auditThinkingDomain(effort: string): void {
     if (this.modelEfforts && this.modelEfforts.length > 0 && !this.modelEfforts.includes(effort)) {
       ompAudit('protocol-mismatch', 'thinking-level-silent:out-of-domain', {
         effort,
         available: this.modelEfforts,
       });
     }
-    await this.host.requestQuiet({ type: 'set_thinking_level', level: effort }, 'set_thinking_level');
+  }
+
+  private async readbackThinkingLevel(effort: string): Promise<string | undefined> {
     const state = await this.getState().catch((err: unknown) => {
       ompAudit('protocol-mismatch', 'thinking-level-readback-failed', {
         effort,
@@ -245,6 +386,47 @@ export class OmpRuntimeSync {
     if (applied !== undefined && applied.toLowerCase() !== effort.toLowerCase()) {
       ompAudit('protocol-mismatch', 'thinking-level-silent:not-applied', { effort, applied });
     }
+    return applied;
+  }
+
+  async applyThinkingLevel(effort: string): Promise<void> {
+    this.auditThinkingDomain(effort);
+    await this.host.requestQuiet({ type: 'set_thinking_level', level: effort }, 'set_thinking_level');
+    await this.readbackThinkingLevel(effort);
+  }
+
+  /** 运行期显式热切思考档：失败上抛由编排层回滚；回读明确不符时同步真实值（未变则抛错、已 clamp 则回填 `effective`）。 */
+  async setThinkingLevelLive(effort: string): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const transport = this.host.getTransport();
+    if (!transport || this.host.isDisposed()) return 'next-turn';
+    const prevLevel = this.currentThinkingLevel;
+    this.auditThinkingDomain(effort);
+    const res = await transport.request(
+      { type: 'set_thinking_level', level: effort },
+      { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
+    );
+    if (res.success !== true) {
+      const detail = str(res.error) ?? L('切换思考深度被引擎拒绝', 'Thinking level switch rejected by the engine');
+      ompAudit('rejected-method', 'set_thinking_level', detail);
+      throw new Error(detail);
+    }
+    const applied = await this.readbackThinkingLevel(effort);
+    if (applied !== undefined && applied.toLowerCase() !== effort.toLowerCase()) {
+      this.currentThinkingLevel = applied;
+      this.host.emitThinkingUpdate(applied, this.modelEfforts ?? [], this.currentModelId);
+      if (prevLevel && applied.toLowerCase() === prevLevel.toLowerCase()) {
+        throw new Error(
+          L(
+            `引擎未应用思考深度 ${effort}（当前仍为 ${applied}）`,
+            `Engine did not apply thinking level ${effort} (still ${applied})`,
+          ),
+        );
+      }
+      return { effect: 'hot', effective: applied };
+    }
+    this.currentThinkingLevel = effort;
+    this.host.emitThinkingUpdate(effort, this.modelEfforts ?? [], this.currentModelId);
+    return 'hot';
   }
 
   async setModel(modelId: string): Promise<void> {

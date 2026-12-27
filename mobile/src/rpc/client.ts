@@ -8,7 +8,7 @@
  */
 
 import type { AuthResult, Envelope, RemoteScreencastFrame, RemoteSyncEnvelopeMeta } from './protocol';
-import type { RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
+import { toRemoteHostInfo, type RemoteHostInfo, type RemoteResumeCursor, type RemoteVisibilityResult } from '@shared/remote';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
 import { BOOT_MARKS } from '@shared/bootTrace';
@@ -144,6 +144,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
   'session.changesDiff': 30_000,
+  'session.turnFileDiff': 30_000,
   // worktree 合流全链路：precheck/classify 要在源仓跑 diff+status（慢机 + WAN 链路
   // 下 30s 是 git 子进程自身的超时上限，客户端必须更宽）；finalize/apply/quickCommit
   // 是 stash+merge+apply 多步串行 git 写操作，还会与影子 git 快照争 .git/index.lock
@@ -155,7 +156,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'worktree.mergeFinalize': 180_000,
   'worktree.mergeDispatch': 60_000,
   'worktree.pendingSummary': 120_000,
-  'worktree.quickCommit': 120_000,
+  'worktree.quickCommit': 630_000,
   'worktree.isolatePrecheck': 60_000,
   'worktree.branchToWorktree': 120_000,
   'worktree.implementPlanInWorktree': 120_000,
@@ -418,12 +419,27 @@ interface Listeners {
   latency: Set<(ms: number | null) => void>;
   /** auth 成功响应携带的桌面中继候选列表（多归地址切换数据源）。 */
   relays: Set<(relays: string[]) => void>;
+  /** auth 成功响应携带的桌面主机信息（主机名 / 版本 / 构建时间 / 构建来源）。 */
+  hostInfo: Set<(info: RemoteHostInfo) => void>;
   /** 回前台探活判死通知（用于联动 RelayFailover，避免 probe-dead 绕过 onLost 被 12s 预算扣留）。 */
   probeDead: Set<() => void>;
 }
 
 const rpcResponseSyncMap = new WeakMap<Promise<unknown>, RemoteSyncEnvelopeMeta>();
 const clientResumeEpochMap = new WeakMap<RpcClient, string>();
+const clientStaleResumeAtMap = new WeakMap<RpcClient, number>();
+const clientSessionDirtyCutoffMap = new WeakMap<RpcClient, Map<string, number>>();
+
+function markClientSessionDirtyCutoff(client: RpcClient, sessionId: string, cutoffMs: number): void {
+  if (!sessionId || !(cutoffMs > 0)) return;
+  let map = clientSessionDirtyCutoffMap.get(client);
+  if (!map) {
+    map = new Map<string, number>();
+    clientSessionDirtyCutoffMap.set(client, map);
+  }
+  const prev = map.get(sessionId) ?? 0;
+  if (cutoffMs > prev) map.set(sessionId, cutoffMs);
+}
 
 export function attachRpcSync<T>(promise: Promise<T>, sync: RemoteSyncEnvelopeMeta | undefined): Promise<T> {
   if (sync) rpcResponseSyncMap.set(promise, sync);
@@ -436,6 +452,32 @@ export function readRpcSync(promise: Promise<unknown>): RemoteSyncEnvelopeMeta |
 
 export function readClientResumeEpoch(client: RpcClient): string | undefined {
   return clientResumeEpochMap.get(client);
+}
+
+/** 最近一次重连触发 `stale`（或非增量全量刷新）时的客户端时间戳，供会话对账清理重连前陈旧 overlay。 */
+export function readClientStaleResumeAt(client: RpcClient): number | undefined {
+  return clientStaleResumeAtMap.get(client);
+}
+
+/** 读取指定会话因隐藏态抑制（`dirtySessionIds`）或 1-RTT 折叠回放（`replayed`）记录的陈旧 overlay 水位。 */
+export function readClientSessionDirtyCutoff(client: RpcClient, sessionId: string | undefined): number | undefined {
+  if (!sessionId) return undefined;
+  return clientSessionDirtyCutoffMap.get(client)?.get(sessionId);
+}
+
+/** 权威全量对账完整落地后按 compare-and-delete 消费该会话脏水位，绝不误删对账在途新写入的更高水位。 */
+export function consumeClientSessionDirtyCutoff(
+  client: RpcClient,
+  sessionId: string | undefined,
+  cutoff: number | undefined,
+): void {
+  if (!sessionId || cutoff === undefined) return;
+  const map = clientSessionDirtyCutoffMap.get(client);
+  if (!map) return;
+  if (map.get(sessionId) === cutoff) {
+    map.delete(sessionId);
+    if (map.size === 0) clientSessionDirtyCutoffMap.delete(client);
+  }
 }
 
 function deviceNameFromUA(): string {
@@ -453,7 +495,7 @@ export class RpcClient {
     number,
     { resolve: (v: unknown, sync?: RemoteSyncEnvelopeMeta) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
-  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), probeDead: new Set() };
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), hostInfo: new Set(), probeDead: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -488,6 +530,8 @@ export class RpcClient {
   private probeInFlight: { ws: WebSocket; promise: Promise<boolean> } | null = null;
   private resumeCursor: RemoteResumeCursor | null = null;
   private lastPingHasResume = false;
+  private sentHiddenToHost = false;
+  private visibilitySeq = 0;
   private canResumePred: (() => boolean) | null = null;
 
   state: ClientState = 'disconnected';
@@ -498,6 +542,8 @@ export class RpcClient {
   hostId = '';
   token = '';
   deviceId = '';
+  /** 最近一次已认证成功的主机信息（供迟到订阅者立即回放；clearToken 时清空）。 */
+  private lastHostInfo: RemoteHostInfo | null = null;
 
   // ---------------------------------------------------------------- events
 
@@ -532,6 +578,16 @@ export class RpcClient {
     this.listeners.relays.add(cb);
     return () => this.listeners.relays.delete(cb);
   }
+  /** auth 成功响应带来桌面主机信息时触发（设置页「设备与主机信息」数据源）。
+   *  每次重认证都会来一发 —— 桌面升级 / 换主机后不必重新配对即可看到新版本。
+   *  若已有已认证的最近主机信息，订阅时会**立即回放一次**：防止局域网冷启动首次 auth
+   *  在订阅方挂载前完成、此后连接稳定不再重认证导致订阅方永远收不到（红队 P1 时序洞）。
+   *  `clearToken()`（解绑 / 撤销 / 切主机）会清空缓存，绝不向新订阅者回放旧主机信息。 */
+  onHostInfo(cb: (info: RemoteHostInfo) => void): () => void {
+    this.listeners.hostInfo.add(cb);
+    if (this.lastHostInfo) cb(this.lastHostInfo);
+    return () => this.listeners.hostInfo.delete(cb);
+  }
   /** 回前台探活判死通知（供 RelayFailover 同步置位失败态，避免滞留在老腿 12s）。 */
   onProbeDead(cb: () => void): () => void {
     this.listeners.probeDead.add(cb);
@@ -545,17 +601,35 @@ export class RpcClient {
   resetResumeCursor(): void {
     this.resumeCursor = null;
     this.lastPingHasResume = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     clientResumeEpochMap.delete(this);
+    clientStaleResumeAtMap.delete(this);
+    clientSessionDirtyCutoffMap.delete(this);
   }
   /** 通知客户端页面可见性变更：隐藏时停 ping 定时器并通知桌面暂停高频流推送；
-   *  回到可见时恢复定时心跳（即时探活由 ensureForegroundConnection 承担）。 */
+   *  回到可见时恢复定时心跳（即时探活与 hidden:false 解锁由 ensureForegroundConnection 承担）。 */
   setPageVisible(visible: boolean): void {
     if (!visible) {
       this.stopPing();
       if (this.isConnected() && this.state === 'ready') {
+        const hiddenWs = this.ws;
+        const seq = ++this.visibilitySeq;
+        this.sentHiddenToHost = true;
         void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: true }, 4_000)
           .then((res) => this.captureResumeCursor(res))
-          .catch(() => undefined);
+          .catch((err) => {
+            // 仅确认旧桌面不支持该方法（-32601）时清标志；超时时请求可能已达服务端并将本连接
+            // 记入 hiddenConns，保留 sentHiddenToHost=true 确保唤醒时补发幂等 hidden:false。
+            if (
+              this.ws === hiddenWs &&
+              seq === this.visibilitySeq &&
+              err instanceof RpcError &&
+              err.code === -32601
+            ) {
+              this.sentHiddenToHost = false;
+            }
+          });
       }
       return;
     }
@@ -594,6 +668,14 @@ export class RpcClient {
     for (const cb of this.listeners.relays) cb(clean);
   }
 
+  private emitHostInfo(res: AuthResult): void {
+    // 防御：无 token 时不发主机信息（未认证/已清 token 的连接不具备权威主机身份）。
+    if (!this.token) return;
+    const info = toRemoteHostInfo(res);
+    this.lastHostInfo = info;
+    for (const cb of this.listeners.hostInfo) cb(info);
+  }
+
   private setState(s: ClientState): void {
     if (this.state === s) return;
     this.state = s;
@@ -617,6 +699,8 @@ export class RpcClient {
     }
     if (hostId !== this.hostId) {
       this.resetResumeCursor();
+      // 换主机不得向新主机回放旧主机信息（即使调用方没先 clearToken）。
+      this.lastHostInfo = null;
     }
     this.relayUrl = next;
     this.hostId = hostId;
@@ -678,6 +762,8 @@ export class RpcClient {
       this.lastInboundAt = 0;
       this.wsCreatedAt = 0;
       this.wsCreatedWhileHidden = false;
+      this.sentHiddenToHost = false;
+      this.visibilitySeq += 1;
       this.probeInFlight = null;
       this.stopPing();
       this.rejectAllPending('connection closed');
@@ -699,6 +785,8 @@ export class RpcClient {
   }
 
   disconnect(): void {
+    // 断开连接作废当前在途 auth：旧 socket 上已排队的 auth 回包不得在新连接就绪后再写回 hostInfo / ready。
+    this.authGeneration += 1;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.stopPing();
@@ -708,6 +796,8 @@ export class RpcClient {
     this.lastInboundAt = 0;
     this.wsCreatedAt = 0;
     this.wsCreatedWhileHidden = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.probeInFlight = null;
     if (ws) {
       ws.onclose = null;
@@ -753,14 +843,22 @@ export class RpcClient {
           this.forceReconnect('probe-dead');
           return;
         }
-        if ((typeof document === 'undefined' || document.visibilityState === 'visible') && !this.pingTimer) {
+        // 探活在途期间用户再次锁屏/切后台：绝不发 hidden:false 解锁服务端或触发后台全量刷新。
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          return;
+        }
+        if (!this.pingTimer) {
           this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
         }
         if (this.lastPingHasResume && this.canResumePred?.() === true) {
+          const seq = ++this.visibilitySeq;
+          const wakeCutoff = Date.now();
           void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: false }, 5_000)
             .then((res) => {
+              if (this.ws === probedWs && seq === this.visibilitySeq) this.sentHiddenToHost = false;
               this.captureResumeCursor(res);
               for (const sid of res?.dirtySessionIds ?? []) {
+                markClientSessionDirtyCutoff(this, sid, wakeCutoff);
                 for (const cb of this.listeners.event) cb('session.invalidate', { sessionId: sid });
               }
             })
@@ -768,6 +866,17 @@ export class RpcClient {
               this.emitRefresh();
             });
         } else {
+          // 对称解锁：即便此前因 sessionsLoaded=false 或缺 resume 走全量刷新，只要本连接
+          // 发过 hidden:true，必须显式补发 hidden:false 解除服务端 hiddenConns 抑制。
+          if (this.sentHiddenToHost) {
+            const seq = ++this.visibilitySeq;
+            void this.call<RemoteVisibilityResult>('device.setVisibility', { hidden: false }, 5_000)
+              .then((res) => {
+                if (this.ws === probedWs && seq === this.visibilitySeq) this.sentHiddenToHost = false;
+                this.captureResumeCursor(res);
+              })
+              .catch(() => undefined);
+          }
           this.emitRefresh();
         }
       });
@@ -815,6 +924,8 @@ export class RpcClient {
    *  （锁屏僵尸 socket 正是它最常见的形态）。手动强刷不传 —— 那是用户主动行为，
    *  不是链路信号，记进去只会污染判读。 */
   forceReconnect(cause?: ReconnectCause): void {
+    // 强制重连同样作废旧 socket 上在途的 auth（rejectAllPending 已拒掉 pending 调用，这里再挡住迟到回包）。
+    this.authGeneration += 1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -825,6 +936,8 @@ export class RpcClient {
     this.lastInboundAt = 0;
     this.wsCreatedAt = 0;
     this.wsCreatedWhileHidden = false;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.probeInFlight = null;
     if (ws) {
       if (cause) this.noteDisconnect(undefined, this.connectedAt ? Date.now() - this.connectedAt : 0, cause);
@@ -867,6 +980,8 @@ export class RpcClient {
     if (gen !== this.authGeneration) throw new Error('stale auth response');
     this.token = res.deviceToken!;
     this.deviceId = res.deviceId;
+    // 配对/迁移成功与重连 auth 同口径：立刻广播主机信息，不等下一轮重连才拿到桌面构建元数据。
+    this.emitHostInfo(res);
     this.emitRelays(res.relays);
     this.setState('ready');
     this.startPing();
@@ -875,6 +990,8 @@ export class RpcClient {
 
   private async authenticate(): Promise<void> {
     const gen = ++this.authGeneration;
+    this.sentHiddenToHost = false;
+    this.visibilitySeq += 1;
     this.setState('authenticating');
     const canResume = !!this.resumeCursor && this.canResumePred?.() === true;
     try {
@@ -889,23 +1006,44 @@ export class RpcClient {
         },
         DEFAULT_TIMEOUT_MS,
       )) as AuthResult;
-      if (gen !== this.authGeneration) return; // 已被 peerConnected 作废
+      if (gen !== this.authGeneration || !this.token) return; // 已被 peerConnected / clearToken / 撤销作废
       const hasResume = this.captureResumeCursor(res.resume);
       this.lastPingHasResume = hasResume;
       this.deviceId = res.deviceId;
+      this.emitHostInfo(res);
       this.emitRelays(res.relays);
       this.setState('ready');
       mark(BOOT_MARKS.authOk);
       this.startPing();
       mark(BOOT_MARKS.ready);
       if (canResume && (res.resume?.status === 'up-to-date' || res.resume?.status === 'replayed')) {
-        for (const ev of res.resume.events ?? []) {
+        const events = res.resume.events ?? [];
+        if (res.resume.status === 'replayed' && events.length > 0) {
+          // 在派发回放事件前记录水位：回放环内随后派发的轻量终态 taskProgress 将以 >= replayCutoff
+          // 落盘（不被误杀），而断连期间被折叠为 session.invalidate 的旧活跃 overlay 可被安全收口。
+          const replayCutoff = Date.now();
+          for (const ev of events) {
+            if (ev.method !== 'session.invalidate' || !ev.params || typeof ev.params !== 'object') continue;
+            const p = ev.params as { sessionId?: unknown; reason?: unknown };
+            if (p.reason === 'undo') continue;
+            if (typeof p.sessionId === 'string' && p.sessionId) {
+              markClientSessionDirtyCutoff(this, p.sessionId, replayCutoff);
+            }
+          }
+        }
+        for (const ev of events) {
           for (const cb of this.listeners.event) cb(ev.method, ev.params, ev.sync);
         }
         return;
       }
+      if (this.canResumePred?.() === true) {
+        clientStaleResumeAtMap.set(this, Date.now());
+        clientSessionDirtyCutoffMap.delete(this);
+      }
       this.emitRefresh();
     } catch (err) {
+      // 旧 auth 的错误（含 4001 / -32001）已作废：不能清掉新一轮 auth 刚建立的 token 或重复触发 revoked。
+      if (gen !== this.authGeneration) return;
       const code = err instanceof RpcError ? err.code : 0;
       if (code === 4001 || code === -32001) {
         // token 失效/版本不匹配 → 清 token 回配对页（撤销后 socket 的 4001 close 不重复清）。
@@ -920,6 +1058,10 @@ export class RpcClient {
   clearToken(): void {
     this.token = '';
     this.deviceId = '';
+    // 作废该 token 名下所有在途 auth：否则解绑/设备撤销后晚到的 auth ok 仍会通过
+    // `gen !== this.authGeneration` 检查，把已清掉的 hostInfo 写回并把状态置回 ready。
+    this.authGeneration += 1;
+    this.lastHostInfo = null;
     this.resetResumeCursor();
   }
 

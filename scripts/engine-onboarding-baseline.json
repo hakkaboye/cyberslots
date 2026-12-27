@@ -1,9 +1,11 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-24T00:35:35.302Z",
+  "generatedAt": "2026-12-26T09:23:09.390Z",
   "recordEngineIdFiles": [
+    "src/main/config/engineProbeStore.ts",
     "src/main/devHarness/engineIsolation.ts",
     "src/main/engine/cliUpdateHistory.ts",
+    "src/main/engine/engineCatalogFacade.ts",
     "src/main/engine/ir/backgroundShadowParity.test.ts",
     "src/main/engine/plugins/index.ts",
     "src/shared/domain/engine.ts",

@@ -48,7 +48,7 @@ const Gutter = memo(
         <div
           key={i}
           className={`pl-2 pr-2 text-right font-mono text-[11px]${kind ? ` pv-diff-gutter-${kind}` : ''}`}
-          style={{ height: ROW_H, lineHeight: `${ROW_H}px`, color: 'var(--ink-faint)' }}
+          style={{ height: ROW_H, lineHeight: `${ROW_H}px`, color: 'var(--code-gutter)' }}
         >
           {i}
         </div>,

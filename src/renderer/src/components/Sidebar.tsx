@@ -63,7 +63,11 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [freshWorkspaceId, setFreshWorkspaceId] = useState<string | null>(null);
   // 「Projects 组头 + → 选引擎 → 浏览目录 → 建会话」的中间态：浏览器第二步也要带上
   // 第一步选定的 dsh 模式（否则这一步把模式吞掉）。
-  const [quickProjectEngine, setQuickProjectEngine] = useState<{ engine: EngineId; agentPreset?: string } | null>(null);
+  const [quickProjectEngine, setQuickProjectEngine] = useState<{
+    engine: EngineId;
+    agentPreset?: string;
+    customAcpEngineId?: string;
+  } | null>(null);
   // 浮出侧栏打开工作区/目录弹窗（含无 column host 时就地渲染的遮罩）期间保活 peek，
   // 否则外层容器切回 opacity-0 会把就地挂载的工作区弹窗一并隐形。
   useSidebarPeekLock(!!overlay && (wsDialog.open || quickProjectEngine !== null));
@@ -165,17 +169,31 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const quickNewChat = (engine: EngineId, opts?: EnginePickOpts): void =>
     // dsh 模式（会话级、创建时定）：菜单里选的是哪个模式就带哪个，缺省由主进程
     // 按 engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
-    void createSession({ engine, cwd: '', ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+    void createSession({
+      engine,
+      cwd: '',
+      ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
+      ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+    });
   const quickNewProject = async (engine: EngineId, opts?: EnginePickOpts): Promise<void> => {
     const mode = settings?.folderPickerMode ?? 'builtin';
     if (mode === 'native') {
       const dir = await window.cyberslots.dialogPickFolder();
       if (dir) {
-        await createSession({ engine, cwd: dir, ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+        await createSession({
+          engine,
+          cwd: dir,
+          ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
+          ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+        });
       }
     } else {
       // 目录浏览是第二步：模式随预选一起暂存，选完目录再一并带上（否则此处丢模式）。
-      setQuickProjectEngine({ engine, agentPreset: opts?.agentPreset });
+      setQuickProjectEngine({
+        engine,
+        agentPreset: opts?.agentPreset,
+        customAcpEngineId: opts?.customAcpEngineId,
+      });
     }
   };
   return (
@@ -191,6 +209,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         <div className="flex items-center gap-[5px] pl-2 pr-[7px] pb-1 pt-[5px]">
           <Tip content={formatShortcutText(`${t('newSession')} (Ctrl+N)`)}>
             <button
+              data-testid="sidebar-new-session"
               onClick={() => {
                 // 新建对话落地页也是导航 —— 统一出口：退出赛马全屏视图（赛马后台继续）
                 // 并关闭设置页等覆盖层。
@@ -205,6 +224,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
               -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。 */}
           <Tip content={formatShortcutText(`${t('mcTitle')} (Ctrl+D)`)}>
             <button
+              data-testid="sidebar-mission-btn"
               onClick={() => useChatStore.getState().openDashboard()}
               className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
@@ -238,6 +258,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           <div className="flex items-center gap-1">
             <Tip content={formatShortcutText(`${t('search')} (Ctrl+F)`)}>
               <button
+                data-testid="sidebar-search-btn"
                 onClick={() => setSearchOpen(!searchOpen)}
                 className={`rounded-md p-1 transition hover:bg-bg-hover ${searchOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
               >
@@ -325,6 +346,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             与上方会话树对齐 23.5px 图标轴 / 39px 文字轴（契约 291）。 */}
         <div className="px-2 pb-2 pt-2">
           <button
+            data-testid="sidebar-cron-btn"
             onClick={() => useChatStore.getState().openShellView('cron')}
             className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
@@ -334,6 +356,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             {t('scheduled')}
           </button>
           <button
+            data-testid="sidebar-archived-btn"
             onClick={() => useChatStore.getState().openShellView('archived')}
             className="flex w-full items-center gap-2 rounded-lg py-2 pl-2 pr-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
@@ -382,6 +405,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             await createSession({
               engine: picked.engine,
               cwd: folders[0],
+              ...(picked.customAcpEngineId ? { customAcpEngineId: picked.customAcpEngineId } : {}),
               ...(picked.agentPreset ? { agentPreset: picked.agentPreset } : {}),
             });
           }}

@@ -58,7 +58,7 @@ export interface ComputerToolDef {
 const HANDLE_PROP: Record<string, unknown> = {
   handle: {
     type: 'number',
-    description: 'Window handle from list_windows (required for background coordinate actions).',
+    description: 'Window handle (bg coords).',
   },
 };
 
@@ -91,7 +91,7 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'tree',
     tier: 'read',
     description:
-      'Enumerate visible accessibility elements (UIA/AT-SPI/AX): id|windowTitle|controlType|name|x,y,w,h|metadata (desktop px). Prefer tree+id; Electron exposes no tree (use screenshot+coords).',
+      'Enumerate visible accessibility elements (UIA/AT-SPI/AX): id|windowTitle|controlType|name|x,y,w,h|metadata (desktop coords). Prefer tree+id; Electron exposes no tree (use screenshot+coords).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -452,6 +452,25 @@ function targetOf(args: Record<string, unknown>): string {
   if (typeof args.id === 'number') return `#${args.id}`;
   if (typeof args.x === 'number' && typeof args.y === 'number') return `(${args.x},${args.y})`;
   return L('(无目标)', '(no target)');
+}
+
+/** 主屏截图模型回执：中性陈述图尺寸与桌面坐标，严控 BUDGET.confirmMaxChars 内。 */
+export function formatPrimaryScreenshotNote(
+  scale: { shotW: number; shotH: number; screenW: number; screenH: number } | undefined,
+): string {
+  if (!scale || scale.shotW <= 0 || scale.shotH <= 0) {
+    return L('[screenshot] 已捕获主屏截图', '[screenshot] Primary screen screenshot captured');
+  }
+  if (scale.shotW === scale.screenW && scale.shotH === scale.screenH) {
+    return L(
+      `[screenshot] 主屏 ${scale.shotW}x${scale.shotH}（与桌面坐标 1:1；有效 0–${scale.shotW - 1}, 0–${scale.shotH - 1}，直传或 space:"shot" 均可）`,
+      `[screenshot] Primary ${scale.shotW}x${scale.shotH} (1:1 with desktop coords; valid 0–${scale.shotW - 1}, 0–${scale.shotH - 1}; direct or space:"shot")`,
+    );
+  }
+  return L(
+    `[screenshot] 主屏图 ${scale.shotW}x${scale.shotH}（图坐标 0–${scale.shotW - 1}, 0–${scale.shotH - 1}，传 space:"shot" 自动换算；桌面坐标 ${scale.screenW}x${scale.screenH}，默认直传）`,
+    `[screenshot] Primary image ${scale.shotW}x${scale.shotH} (image coords 0–${scale.shotW - 1}, 0–${scale.shotH - 1}, pass space:"shot" to auto-scale; desktop ${scale.screenW}x${scale.screenH}, default direct)`,
+  );
 }
 
 /** 动作的人类可读摘要 —— 输入文本只给长度，绝不携带内容。 */

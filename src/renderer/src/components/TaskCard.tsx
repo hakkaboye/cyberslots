@@ -19,6 +19,7 @@ import { useT } from '../i18n';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { openExecTranscript } from '../store/execTranscriptStore';
 import { useTaskCardOpen } from '../store/taskCardExpansion';
+import { subagentExpansionScopeKey } from '@shared-ui/hooks/useStreamExpansion';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { EngineIcon } from './EngineIcon';
 import { SubagentLivenessChip } from './SubagentLivenessChip';
@@ -197,6 +198,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
       msgId: msg.id,
       kind: 'task',
       ...(firstAgentId !== undefined ? { agentId: firstAgentId } : {}),
+      ...(preferFirstLegacyMember && legacyBatch ? { batchMember: true } : {}),
       label: preferFirstLegacyMember && legacyBatch ? (legacyMembers[0] ?? t('subagentTask')) : (msg.title || t('subagentTask')),
     });
   };
@@ -405,6 +407,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
                     taskPromptTruncated={c.taskPromptTruncated}
                     stats={expandedStats}
                     sessionId={sessionId}
+                    expansionScopeKey={subagentExpansionScopeKey(sessionId, msg.id)}
                   />
                 ) : null}
                 <div className="border-t border-line bg-bg-panel px-3 py-2">
@@ -434,7 +437,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
               </>
             ) : (transcript.length > 0 || !!c?.taskPrompt) ? (
               <>
-                <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} />
+                <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} expansionScopeKey={subagentExpansionScopeKey(sessionId, msg.id)} />
                 {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                     折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                     渲染为「任务」段（briefOnly），此处不再重复。 */}

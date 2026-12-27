@@ -40,6 +40,8 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   capability: ENGINE_CAPABILITIES.codex,
   certification: ENGINE_CERTIFIED_VERSIONS.codex,
   protocolProfile: DEFAULT_CODEX_FALLBACK_PROFILE,
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 2 },
+  builtinMcpTransport: 'gateway-direct',
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -72,6 +74,9 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
       settings,
       userDataDir,
       sink,
+      hosts,
+      adapterEpoch = 0,
+      resolveLiveMcpAccess,
       resumeSessionId,
       quietResumeFallback,
       extraRoots,
@@ -92,6 +97,8 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
       { CodexAdapter },
       { codexDirectCatalogArgs },
       { registryCodexArgsSafe },
+      { acquireDirectMcpLease },
+      { projectDirectCodexArgs },
     ] = await Promise.all([
       import('node:child_process'),
       import('../../config/engineConfigs'),
@@ -103,6 +110,8 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
       import('../codex/CodexAdapter'),
       import('../codex/directExposureCatalog'),
       import('../claude/claudeMcpConfig'),
+      import('../mcp/directMcpLease'),
+      import('../mcp/builtinMcpProjection'),
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     let availableModels: string[] = [];
@@ -141,78 +150,109 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
     const configuredModelId = meta.modelId || launchPlan.defaultModel || '';
     const codexModelInputModalities = catalog.find((m) => m.slug === configuredModelId)?.inputModalities;
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
-    const mcpOverrideArgs = readOnly
-      ? []
-      : [
-          ...builtinMcp.codexConfigArgs,
-          ...registryCodexArgsSafe(mcpEntries),
-        ];
-    if (!readOnly) builtinMcp.prewarm();
-    const readOnlySystemPrompt = readOnly ? readOnlySystemInstruction() : '';
-    const providerPinArgs = pinProvider
-      ? [
-          '-c',
-          `model_provider=${tomlScalar(launchPlan.effectiveProviderId)}`,
-          ...(configuredModelId ? ['-c', `model=${tomlScalar(configuredModelId)}`] : []),
-          ...(!meta.effort && launchPlan.profileEffort
-            ? ['-c', `model_reasoning_effort=${tomlScalar(launchPlan.profileEffort)}`]
-            : []),
-        ]
-      : [];
-    const webSearchCompatArgs = launchPlan.disableWebSearch
-      ? ['-c', 'web_search="disabled"']
-      : [];
-    let catalogRefOverride: string | null = launchPlan.catalogRef ?? null;
-    if (mcpOverrideArgs.length && pinProvider && !launchPlan.catalogRef && codexCfg.catalogRef) {
-      // codex-cli 0.179.0 会拒收空的 model_catalog_json；非默认 provider 无独立目录时仍对顶层目录打直曝补丁，避免 MCP 工具退回 tool_search 延迟暴露。
-      log.warn('engine.codex', 'pinned codex provider has no dedicated model_catalog_json; patching top-level catalog for direct MCP exposure', {
-        sessionId: meta.id,
-        providerId: launchPlan.effectiveProviderId,
-      });
-      catalogRefOverride = codexCfg.catalogRef;
-    }
-    return new CodexAdapter(
-      {
-        ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
-        cwd: meta.cwd,
-        modelId: configuredModelId,
-        ...(pinProvider ? { modelProvider: launchPlan.effectiveProviderId } : {}),
-        autoPersistProvider: isEffectiveMultiProvider,
-        permissionMode: meta.permissionMode,
-        planMode: meta.planMode,
-        resumeThreadId: resumeSessionId,
-        quietResumeFallback,
-        forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
-        forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
-        unattended: sessionPolicyFor(meta).unattended,
-        readOnly,
-        configOverrideArgs: [
-          ...providerPinArgs,
-          ...webSearchCompatArgs,
-          ...mcpOverrideArgs,
-          ...(mcpOverrideArgs.length
-            ? codexDirectCatalogArgs(codexCfg, userDataDir, {
-                providerId: launchPlan.effectiveProviderId,
-                catalogRefOverride,
-              })
-            : []),
-          ...codexDeveloperInstructionsArgs(
-            codexCfg,
-            mergeSystemPromptSafe(engineSysPrompt, toolHint, readOnlySystemPrompt),
+    let mcpOverrideArgs: string[] = [];
+    let mcpExtraEnv: Record<string, string> | undefined;
+    let mcpLease: Awaited<ReturnType<typeof acquireDirectMcpLease>> | undefined;
+    try {
+      if (!readOnly) {
+        if (resolveLiveMcpAccess) {
+          mcpLease = await acquireDirectMcpLease({
+            cyberslotsSessionId: meta.id,
+            engine: 'codex',
+            adapterEpoch,
+            gateway: hosts.builtinMcpGateway,
+            router: hosts.sharedMcpRouter,
+            resolveAccess: resolveLiveMcpAccess,
+          });
+          if (mcpLease.fallbackToStdio) {
+            mcpOverrideArgs = [...builtinMcp.codexConfigArgs, ...registryCodexArgsSafe(mcpEntries)];
+            builtinMcp.prewarm('stdio');
+          } else if (mcpLease.staleEpoch) {
+            mcpOverrideArgs = [];
+          } else {
+            const projected = projectDirectCodexArgs(mcpLease, mcpLease.externalEntries);
+            mcpOverrideArgs = projected.args;
+            mcpExtraEnv = Object.keys(projected.env).length ? projected.env : undefined;
+            if (mcpLease.endpoints.length > 0 && !mcpLease.isRevoked()) {
+              builtinMcp.prewarm('gateway');
+            }
+          }
+        } else {
+          mcpOverrideArgs = [...builtinMcp.codexConfigArgs, ...registryCodexArgsSafe(mcpEntries)];
+          builtinMcp.prewarm('stdio');
+        }
+      }
+      const readOnlySystemPrompt = readOnly ? readOnlySystemInstruction() : '';
+      const providerPinArgs = pinProvider
+        ? [
+            '-c',
+            `model_provider=${tomlScalar(launchPlan.effectiveProviderId)}`,
+            ...(configuredModelId ? ['-c', `model=${tomlScalar(configuredModelId)}`] : []),
+            ...(!meta.effort && launchPlan.profileEffort
+              ? ['-c', `model_reasoning_effort=${tomlScalar(launchPlan.profileEffort)}`]
+              : []),
+          ]
+        : [];
+      const webSearchCompatArgs = launchPlan.disableWebSearch
+        ? ['-c', 'web_search="disabled"']
+        : [];
+      let catalogRefOverride: string | null = launchPlan.catalogRef ?? null;
+      if (mcpOverrideArgs.length && pinProvider && !launchPlan.catalogRef && codexCfg.catalogRef) {
+        // codex-cli 0.179.0 会拒收空的 model_catalog_json；非默认 provider 无独立目录时仍对顶层目录打直曝补丁，避免 MCP 工具退回 tool_search 延迟暴露。
+        log.warn('engine.codex', 'pinned codex provider has no dedicated model_catalog_json; patching top-level catalog for direct MCP exposure', {
+          sessionId: meta.id,
+          providerId: launchPlan.effectiveProviderId,
+        });
+        catalogRefOverride = codexCfg.catalogRef;
+      }
+      return new CodexAdapter(
+        {
+          ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
+          cwd: meta.cwd,
+          modelId: configuredModelId,
+          ...(pinProvider ? { modelProvider: launchPlan.effectiveProviderId } : {}),
+          autoPersistProvider: isEffectiveMultiProvider,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeThreadId: resumeSessionId,
+          quietResumeFallback,
+          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
+          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
+          unattended: sessionPolicyFor(meta).unattended,
+          readOnly,
+          configOverrideArgs: [
+            ...providerPinArgs,
+            ...webSearchCompatArgs,
+            ...mcpOverrideArgs,
+            ...(mcpOverrideArgs.length
+              ? codexDirectCatalogArgs(codexCfg, userDataDir, {
+                  providerId: launchPlan.effectiveProviderId,
+                  catalogRefOverride,
+                })
+              : []),
+            ...codexDeveloperInstructionsArgs(
+              codexCfg,
+              mergeSystemPromptSafe(engineSysPrompt, toolHint, readOnlySystemPrompt),
+            ),
+            ...(readOnly ? ['-c', 'features.multi_agent=false'] : codexSubagentOverrideArgsForDir(subagentDefs, userDataDir)),
+          ],
+          extraWritableRoots: readOnly ? [] : extraRoots,
+          availableModels,
+          subagentRoleModels: Object.fromEntries(
+            (readOnly ? [] : subagentDefs).filter((d) => d.model).map((d) => [d.slug, d.model as string]),
           ),
-          ...(readOnly ? ['-c', 'features.multi_agent=false'] : codexSubagentOverrideArgsForDir(subagentDefs, userDataDir)),
-        ],
-        extraWritableRoots: readOnly ? [] : extraRoots,
-        availableModels,
-        subagentRoleModels: Object.fromEntries(
-          (readOnly ? [] : subagentDefs).filter((d) => d.model).map((d) => [d.slug, d.model as string]),
-        ),
-        modelInputModalities: codexModelInputModalities,
-        turnTimeoutMin: settings.engineTurnTimeoutMin,
-        protocolProfile: resolveProtocolProfile(CODEX_PLUGIN.protocolProfile),
-      },
-      sink,
-    );
+          modelInputModalities: codexModelInputModalities,
+          ...(mcpExtraEnv ? { extraEnv: mcpExtraEnv } : {}),
+          mcpLease,
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          protocolProfile: resolveProtocolProfile(CODEX_PLUGIN.protocolProfile),
+        },
+        sink,
+      );
+    } catch (err) {
+      mcpLease?.revoke();
+      throw err;
+    }
   },
 };
 

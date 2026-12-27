@@ -46,7 +46,7 @@ import { claudeConfigDir, codexHomeDir, kimiHomeDir } from '../config/engineConf
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { listAllGlobalSkills, listSlashItems } from '../slash/slashService';
+import { invalidateSlashScanCache, listAllGlobalSkills, listSlashItems } from '../slash/slashService';
 import { isSamePath } from '../util/pathFlavor';
 import {
   computeContentHash,
@@ -233,6 +233,7 @@ export class SkillService {
 
   private saveEntry(updated: ManagedSkillEntry): void {
     this.settings.set({ skills: this.entries().map((e) => (e.id === updated.id ? updated : e)) });
+    invalidateSlashScanCache();
   }
 
   private srcDir(entry: ManagedSkillEntry): string {
@@ -415,6 +416,7 @@ export class SkillService {
       await copyDirFiltered(destDir, tmpDir);
       const hash = await computeContentHash(tmpDir);
       await removeManagedDir(app.getPath('userData'), entry.name);
+      invalidateSlashScanCache();
       await rm(destDir, { recursive: true, force: true });
       await rename(tmpDir, this.srcDir(entry));
       this.saveEntry({ ...entry, contentHash: hash });
@@ -434,6 +436,7 @@ export class SkillService {
       const entry = this.mustFind(id);
       await this.unprojectAll(entry);
       await removeManagedDir(app.getPath('userData'), entry.name);
+      invalidateSlashScanCache();
       this.settings.set({ skills: this.entries().filter((e) => e.id !== id) });
       log.info('extension', 'skill deleted', { id, name: entry.name });
       return { ok: true };
@@ -718,6 +721,7 @@ export class SkillService {
       const { entry, dir } = resolved;
       if (!alreadySaved) {
         await replaceSkillMdAtomic(dir, resolved.canonical);
+        invalidateSlashScanCache();
         const contentHash = await computeContentHash(dir);
         this.saveEntry({ ...entry, description: proposal.description, contentHash });
       } else {
@@ -733,7 +737,10 @@ export class SkillService {
       const outcomes = await this.applyProposalTargets(updated.id, targets);
       return this.finishProposalOutcome(updated, outcomes, alreadySaved);
     }
-    if (!alreadySaved) await replaceFileAtomic(resolved.file, resolved.canonical, resolved.mode);
+    if (!alreadySaved) {
+      await replaceFileAtomic(resolved.file, resolved.canonical, resolved.mode);
+      invalidateSlashScanCache(dirname(resolved.file));
+    }
     this.receipts().record(receiptKey, { targetPath: resolved.file, savedAt: Date.now() });
     log.info('extension', 'skill proposal improvement applied in place', {
       ...logBase,

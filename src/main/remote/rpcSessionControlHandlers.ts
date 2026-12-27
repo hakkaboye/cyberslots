@@ -1,14 +1,16 @@
 /**
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
-import { isAntigravityAccountSlot } from '@shared/antigravity';
+import { isCustomAcpEngine } from '@shared/engines';
+import { antigravityAccountPoolSupported, isAntigravityAccountSlot } from '@shared/antigravity';
 import type { CodexProviderCatalog, SwitchProviderResult } from '@shared/codexProvider';
 import { discoverCodexProviderCatalog } from '../config/codexProviders';
-import { loadEngineConfigsSnap } from '../engine/engineCatalogFacade';
+import * as engineCatalogFacade from '../engine/engineCatalogFacade';
 import { ProviderSwitchConfirmRequiredError } from '../engine/session/sessionProviderSwitch';
 import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { canCompactSession } from '@shared/sessionActivity';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
@@ -34,7 +36,8 @@ export interface RpcSessionControlHost {
   readonly apps: ApplicationServices;
   readonly compactingSessions?: Set<string>;
   engineList(force: boolean): Promise<EngineInfo[]>;
-  hydrateEngineCatalog(meta: SessionMeta): Promise<void>;
+  engineAvailable?: (engine: import('@shared/types').EngineId, force: boolean) => Promise<boolean>;
+  hydrateEngineCatalog(meta: SessionMeta): Promise<{ snapMs?: number; hydratorMs?: number } | void>;
   pushRuntime(sessionId: string): void;
 }
 
@@ -81,6 +84,14 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
   }
   const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+  if (sessionLinks) {
+    for (const link of sessionLinks) {
+      const targetMeta = sessions.metaOf(link.targetSessionId);
+      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+      }
+    }
+  }
   if (goal && xagentDispatch) throw new RemoteError(-32602, 'invalid_params: xagentDispatch');
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
@@ -143,6 +154,14 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
   }
   const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+  if (sessionLinks) {
+    for (const link of sessionLinks) {
+      const targetMeta = sessions.metaOf(link.targetSessionId);
+      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+      }
+    }
+  }
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
@@ -315,15 +334,45 @@ export async function sessionWarmUp(host: RpcSessionControlHost, params: Record<
   const sessions = host.deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
-  const t0 = Date.now();
-  await sessions.warmUp(meta.id);
-  const warmMs = Date.now() - t0;
-  // 目录水合：codex/kimi 等引擎不发 thinking.update，思考档位从引擎目录补齐
-  // 并立即回推 runtime —— 手机打开会话后选择器即有可选项。
-  const t1 = Date.now();
-  await host.hydrateEngineCatalog(meta);
-  // 成因：引擎预热与目录水合各占多少 —— 线上 4.5s 那次两者都有嫌疑。
-  ctx.diag = { warmMs, hydrateMs: Date.now() - t1 };
+  const runWarm = async (): Promise<{ ms: number; outcome: string }> => {
+    const t0 = Date.now();
+    const outcome =
+      typeof sessions.warmUpDetailed === 'function'
+        ? await sessions.warmUpDetailed(meta.id)
+        : (await sessions.warmUp(meta.id), 'unknown');
+    return { ms: Date.now() - t0, outcome };
+  };
+  const runHydrate = async (): Promise<{ ms: number; snapMs?: number; hydratorMs?: number }> => {
+    const t0 = Date.now();
+    const diag = await host.hydrateEngineCatalog(meta);
+    return {
+      ms: Date.now() - t0,
+      ...(diag && typeof diag.snapMs === 'number' ? { snapMs: diag.snapMs } : {}),
+      ...(diag && typeof diag.hydratorMs === 'number' ? { hydratorMs: diag.hydratorMs } : {}),
+    };
+  };
+
+  let warmRes: { ms: number; outcome: string };
+  let hydRes: { ms: number; snapMs?: number; hydratorMs?: number };
+  // Antigravity 适配器未常驻时先让正式适配器启动并顺带回写槽位目录，避免并行另起第二个 ACP 探针进程；
+  // 其余引擎（以及已常驻的 Antigravity）warmUp 与目录水合并行等待，既砍耗时又保住移动端 models.pending 语义。
+  const agyNeedsColdStartFirst =
+    antigravityAccountPoolSupported(meta.engine) &&
+    (typeof sessions.hasLiveAdapter !== 'function' || !sessions.hasLiveAdapter(meta.id));
+  if (agyNeedsColdStartFirst) {
+    warmRes = await runWarm();
+    hydRes = await runHydrate();
+  } else {
+    [warmRes, hydRes] = await Promise.all([runWarm(), runHydrate()]);
+  }
+  ctx.diag = {
+    engine: meta.engine,
+    warmOutcome: warmRes.outcome,
+    warmMs: warmRes.ms,
+    hydrateMs: hydRes.ms,
+    ...(hydRes.snapMs !== undefined ? { snapMs: hydRes.snapMs } : {}),
+    ...(hydRes.hydratorMs !== undefined ? { hydratorMs: hydRes.hydratorMs } : {}),
+  };
   host.pushRuntime(meta.id);
   return {};
 }
@@ -365,14 +414,18 @@ export async function sessionSetModel(host: RpcSessionControlHost, params: Recor
   return effect ? { effect } : {};
 }
 
-export function sessionSetEffort(host: RpcSessionControlHost, params: Record<string, unknown>): SessionRuntimeView {
+export async function sessionSetEffort(
+  host: RpcSessionControlHost,
+  params: Record<string, unknown>,
+): Promise<SessionRuntimeView & { effect?: EffortSwitchEffect }> {
   const sessions = host.deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const effort = params.effort === null || params.effort === undefined ? null : str(params.effort, 'effort', 64);
-  sessions.setEffort(meta.id, effort);
+  const effect = await sessions.setEffort(meta.id, effort);
   host.pushRuntime(meta.id);
-  return host.deps.service.buildRuntimeView(meta);
+  const view = host.deps.service.buildRuntimeView(meta);
+  return effect ? { ...view, effect } : view;
 }
 
 export async function sessionSetMode(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ mode: string }> {
@@ -417,8 +470,19 @@ export async function sessionGetProviderCatalog(
   const providerId = str(params.providerId, 'providerId', 128).trim();
   if (!providerId) throw new RemoteError(-32602, 'invalid_params: providerId');
   const force = params.force === true;
-  const snap = await loadEngineConfigsSnap(force, host.deps.settings);
-  host.deps.service.setCodexConfigSnapshot?.(snap.codex);
+  let snap: Awaited<ReturnType<typeof engineCatalogFacade.loadEngineConfigsSnap>>;
+  let canCommitSnap = true;
+  if (typeof engineCatalogFacade.loadSingleEngineConfigSnap === 'function') {
+    let res = await engineCatalogFacade.loadSingleEngineConfigSnap('codex', force, host.deps.settings);
+    if (res.invalidated) {
+      res = await engineCatalogFacade.loadSingleEngineConfigSnap('codex', false, host.deps.settings);
+    }
+    snap = res.snap;
+    canCommitSnap = !res.invalidated;
+  } else {
+    snap = await engineCatalogFacade.loadEngineConfigsSnap(force, host.deps.settings);
+  }
+  if (canCommitSnap) host.deps.service.setCodexConfigSnapshot?.(snap.codex);
   return discoverCodexProviderCatalog(providerId, {
     home: snap.codex.home,
     version: snap.codex.version,
@@ -678,9 +742,11 @@ export async function sessionEngineSwitchPlan(host: RpcSessionControlHost, param
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
-  const engines = await host.engineList(false);
-  const info = engines.find((e) => e.id === engineId);
-  if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
+  const available = host.engineAvailable
+    ? await host.engineAvailable(engineId, false)
+    : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);
+  if (!available) throw new RemoteError(-32602, 'engine_unavailable');
   return sessions.planEngineSwitch(meta.id, engineId, {
     modelId: optStr(params.modelId, 256),
     effort: optStr(params.effort, 64),
@@ -695,9 +761,11 @@ export async function sessionForkToEngine(host: RpcSessionControlHost, params: R
   const prevEngine = meta.engine;
   const prevSlot = meta.antigravityAccountSlot;
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
-  const engines = await host.engineList(false);
-  const info = engines.find((e) => e.id === engineId);
-  if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
+  const available = host.engineAvailable
+    ? await host.engineAvailable(engineId, false)
+    : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);
+  if (!available) throw new RemoteError(-32602, 'engine_unavailable');
   const handover = parseHandover(params.handover);
   const modelId = optStr(params.modelId, 256);
   const effort = optStr(params.effort, 64);
@@ -795,6 +863,7 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
  *  传播引擎原生状态；返回体只含 propagated/warning 摘要，无敏感字段。 */
 export async function trustConfirm(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ propagated: boolean; warning?: string }> {
   const engineId = coerceEngineId(str(params.engine, 'engine', 64));
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
   const cwd = str(params.cwd, 'cwd', 1024);
   const r = await trustService.confirm(engineId, cwd);
   log.info(SCOPE, 'trust confirmed via remote', { engine: engineId });

@@ -77,7 +77,7 @@ const ALIASES = [
   ['@test/', 'test/'],
   ['@/', 'src/renderer/src/'],
 ];
-const ENGINE_ADAPTERS = ['claude', 'codex', 'omp', 'opencode', 'kimi', 'dsh', 'antigravity', 'pi'];
+const ENGINE_ADAPTERS = ['claude', 'codex', 'omp', 'opencode', 'kimi', 'dsh', 'antigravity', 'pi', 'acp-custom'];
 
 export const RULES = {
   D1: 'shared-pure',
@@ -95,6 +95,8 @@ export const RULES = {
   D13: 'ipc-composer-no-direct-engine-import',
   D14: 'dialect-pure',
   D15: 'non-chat-no-heavy-data',
+  D16: 'util-leaf',
+  D17: 'infra-leaf',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -257,6 +259,19 @@ const IPC_CONVERGED_DOMAIN_DIRS = ['src/main/cron', 'src/main/race', 'src/main/w
 const D15_FROM_RE = /^src\/renderer\/src\/components\/|^mobile\/src\/(?:components|pages)\//u;
 const D15_CONVERSATION_RE = /(?:^|\/)(?:ChatView|MessageList|MessageItem|MessageBubble|Race[^/]*|SideChat[^/]*|StreamPane|SessionPage|TurnParts|TurnRail|PermissionSheet|QuestionPin|PlanDocPanel|PlanWidget|BackgroundRail|WorkflowRail|SessionUsageChip|Composer)\.tsx$|\/(?:race|stream)\/|^mobile\/src\/pages\/session\//u;
 const D15_TARGET_RE = /(?:chatStoreRuntime|messageStore|messageFold|messageFoldHelpers|messageOps|messageWindow)\.ts$/u;
+/** D16/D17：底层叶子层（src/main/util、src/main/infra）禁止依赖任何领域目录（value / type / dynamic 全拦）。 */
+const LEAF_FORBIDDEN_DOMAIN_DIRS = [
+  'src/main/engine',
+  'src/main/remote',
+  'src/main/worktree',
+  'src/main/race',
+  'src/main/cron',
+  'src/main/sessionLink',
+  'src/main/browser',
+  'src/main/webbrowser',
+  'src/main/computer',
+  'src/main/xagent',
+];
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -306,6 +321,10 @@ export function violationsOf(edges) {
     }
     if (DIALECT_MOD_RE.test(from) && to.startsWith('pkg:')) {
       if (to.startsWith('pkg:node:') || DIALECT_FORBIDDEN_PKGS.has(to)) add('D14', e);
+    }
+    // D17：infra 叶子层禁止依赖 pkg:electron（必须在 pkg:* continue 之前判断）。
+    if (under(from, 'src/main/infra') && to === 'pkg:electron') {
+      add('D17', e);
     }
     if (to.startsWith('pkg:')) {
       if (to === 'pkg:electron' && under(from, 'src/shared')) add('D1', e);
@@ -377,6 +396,10 @@ export function violationsOf(edges) {
       add('D13', e);
     }
     if (D15_FROM_RE.test(from) && !D15_CONVERSATION_RE.test(from) && D15_TARGET_RE.test(to)) add('D15', e);
+    // D16：src/main/util 禁止反向依赖任何领域目录（value / type / dynamic 全拦）。
+    if (under(from, 'src/main/util') && LEAF_FORBIDDEN_DOMAIN_DIRS.some((p) => under(to, p))) add('D16', e);
+    // D17：src/main/infra 禁止反向依赖任何领域目录（value / type / dynamic 全拦）。
+    if (under(from, 'src/main/infra') && LEAF_FORBIDDEN_DOMAIN_DIRS.some((p) => under(to, p))) add('D17', e);
   }
   return [...out].sort();
 }
@@ -760,6 +783,11 @@ function selftest() {
     put('src/renderer/src/components/ArchivedView.tsx', "import { fold } from '@shared/messageFold';\nexport const archived = fold;\n");
     put('mobile/src/pages/ArchivePage.tsx', "import { fold } from '@shared/messageFold';\nexport const archive = fold;\n");
     put('src/renderer/src/components/newPanel/FuturePanel.tsx', "import { fold } from '@shared/messageFold';\nexport const future = fold;\n");
+    // D16/D17：util / infra 叶子层边界（正反例）
+    put('src/main/util/okPath.ts', "import { pure } from '../../shared/pure';\nexport const okPath = pure;\n");
+    put('src/main/util/badUtil.ts', "import { x } from '../engine/m';\nimport type { R } from '../remote/rpc';\nexport const bu = x;\nexport type BU = R;\n");
+    put('src/main/infra/okInfra.ts', "import { okPath } from '../util/okPath';\nexport const okInfra = okPath;\n");
+    put('src/main/infra/badInfra.ts', "import { app } from 'electron';\nimport type { T } from '../engine/m';\nexport const bi = app;\nexport type BI = T;\n");
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -848,6 +876,12 @@ function selftest() {
     expect(has('D15', 'src/renderer/src/components/ArchivedView.tsx', 'src/shared/messageFold.ts'), 'D15 应拦桌面归档页');
     expect(has('D15', 'mobile/src/pages/ArchivePage.tsx', 'src/shared/messageFold.ts'), 'D15 应拦手机归档页');
     expect(has('D15', 'src/renderer/src/components/newPanel/FuturePanel.tsx', 'src/shared/messageFold.ts'), 'D15 应拦未来非正文面板');
+    expect(!has('D16', 'src/main/util/okPath.ts', 'src/shared/pure.ts'), 'D16 不应拦 util→shared');
+    expect(has('D16', 'src/main/util/badUtil.ts', 'src/main/engine/m.ts'), 'D16 应拦 util→engine');
+    expect(has('D16', 'src/main/util/badUtil.ts', 'src/main/remote/rpc.ts'), 'D16 应拦 util→remote type');
+    expect(!has('D17', 'src/main/infra/okInfra.ts', 'src/main/util/okPath.ts'), 'D17 不应拦 infra→util');
+    expect(has('D17', 'src/main/infra/badInfra.ts', 'pkg:electron'), 'D17 应拦 infra→electron');
+    expect(has('D17', 'src/main/infra/badInfra.ts', 'src/main/engine/m.ts'), 'D17 应拦 infra→engine type');
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -904,7 +938,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D15 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D17 正反例 + 棘轮三态）');
   return 0;
 }
 

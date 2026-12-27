@@ -15,6 +15,7 @@ import type { ReadOnlyEnforcement } from '@shared/engines/manifest';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
 import type { UsageInFlightSnapshot } from './ir/usageKernel';
 import type { SteerTurnTopology } from '@shared/steerPolicy';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
@@ -371,10 +372,18 @@ export interface DialectCensusAware {
   getDialectCensus(): DialectCensusSnapshot;
 }
 
+/** 会话级思考档位同步结果：当引擎对目标档位做了 clamp 或回读修正时回填 `effective`，
+ *  保证 `meta.effort` 与引擎实际落定值一致（避免静默分叉）。 */
+export interface EffortSyncResult {
+  readonly effect: EffortSwitchEffect;
+  readonly effective?: string;
+}
+
 /** 会话级思考档位覆盖同步 facet（契约 486）：用户在会话层面变更或清回「跟随默认」时
- *  即时通知常驻适配器同步其本地档位缓存，使「清除覆盖」与内部无参 prompt（重试/压缩/队列）解耦。 */
+ *  即时通知常驻适配器同步其本地档位缓存或热推至引擎会话，并返回实际生效时机（及可选实际落定值）；
+ *  返回 `void` 时由编排层回落 `effortSwitchEffect(engine)`。 */
 export interface EffortSyncable {
-  setEffort(effort: string | undefined): void;
+  setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect | void> | EffortSyncResult | EffortSwitchEffect | void;
 }
 
 /** 429 自动重试策略同步 facet：引擎侧 retry 入口可实时读取 `rateLimitPolicy`（`'delay' | 'never'`）。 */
@@ -389,6 +398,17 @@ export interface RateLimitPolicyAware {
 export interface BlockedRetryAbortable {
   abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void>;
 }
+
+/** 运行期 MCP 权限热同步 facet（共享宿主引擎 opencode/dsh 与直连网关租约引擎共用，契约 486）。 */
+export interface McpAccessSyncable {
+  syncMcpAccess(): Promise<void>;
+}
+
+/** 压力挂起时抑制温备池回收 facet（保持 dispose() 0 参签名不变，契约 486）。 */
+export interface StandbyPoolDetachable {
+  suppressStandbyRecycle(): void;
+}
+
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
     SubagentConfigurable &
@@ -415,7 +435,9 @@ export type EngineAdapterFacets = Partial<
     EffortSyncable &
     RateLimitPolicyAware &
     BlockedRetryAbortable &
-    ReadOnlyAttestable
+    ReadOnlyAttestable &
+    McpAccessSyncable &
+    StandbyPoolDetachable
 >;
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
 export type FacetedEngineAdapter = EngineAdapter & EngineAdapterFacets;
@@ -545,4 +567,12 @@ export function asBlockedRetryAbortable(adapter: FacetedEngineAdapter | undefine
 
 export function asReadOnlyAttestable(adapter: FacetedEngineAdapter | undefined): ReadOnlyAttestable | undefined {
   return hasMethod(adapter, 'assertReadOnlyEnforced') ? adapter : undefined;
+}
+
+export function asMcpAccessSyncable(adapter: FacetedEngineAdapter | undefined): McpAccessSyncable | undefined {
+  return hasMethod(adapter, 'syncMcpAccess') ? adapter : undefined;
+}
+
+export function asStandbyPoolDetachable(adapter: FacetedEngineAdapter | undefined): StandbyPoolDetachable | undefined {
+  return hasMethod(adapter, 'suppressStandbyRecycle') ? adapter : undefined;
 }

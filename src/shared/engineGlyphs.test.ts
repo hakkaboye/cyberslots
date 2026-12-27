@@ -78,8 +78,8 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
 
   it('光学归一墨迹表：覆盖全部引擎，墨迹落在各自官方视窗内且以 DSH 鲸鱼为基准光学等重', () => {
     // 双端所有图标位置共用一张表：少一个引擎就会出现「其他图标没白边、它还很小」。
-    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
-    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['acp', 'antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['acp', 'antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
     // DSH 是视觉基准：scale 保持 1.0 原汁原味
     expect(ENGINE_GLYPH_OPTICAL_SCALES.dsh).toBe(1.0);
     const viewBoxes: EngineMap<number> = {
@@ -91,6 +91,7 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
       dsh: 50,
       pi: 800,
       antigravity: 24,
+      acp: 24,
     };
     for (const [id, ink] of Object.entries(ENGINE_GLYPH_INK) as Array<[EngineId, (typeof ENGINE_GLYPH_INK)[EngineId]]>) {
       expect(ink.vb, `${id} 视窗尺寸漂移`).toBe(viewBoxes[id]);

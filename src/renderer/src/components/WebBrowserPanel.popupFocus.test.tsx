@@ -18,8 +18,9 @@ import { translate } from '../i18n';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
 import { useWebPasswordStore } from '../store/webPasswordStore';
-import { ensureSessionMemory } from '../store/rightPanelMemoryStore';
+import { ensureSessionMemory, resetAllRightPanelMemoryForTest } from '../store/rightPanelMemoryStore';
 import { resetUiPreferenceStoreForTest } from '../store/uiPreferenceStore';
+import { dockedWebViewController } from '../web/dockedWebViewController';
 import WebBrowserPanel from './WebBrowserPanel';
 
 class FakeResizeObserver {
@@ -98,7 +99,11 @@ async function mount(popped: boolean, overrides: Partial<WebViewState> = {}): Pr
   });
 }
 
+let prevCyberslots: unknown;
+
 beforeEach(() => {
+  prevCyberslots = window.cyberslots;
+  dockedWebViewController.resetForTest();
   resetUiPreferenceStoreForTest();
   vi.stubGlobal('ResizeObserver', FakeResizeObserver);
   window.cyberslots = {
@@ -110,6 +115,8 @@ beforeEach(() => {
     webBookmarkList: vi.fn(async () => []),
     webUrlPool: vi.fn(async () => []),
     webDebugWatch: vi.fn(async () => undefined),
+    webDebugSnapshot: vi.fn(async () => ({ console: [], network: [] })),
+    onWebDebugEvent: vi.fn(() => () => undefined),
     webSetBounds: vi.fn(async () => undefined),
   } as unknown as typeof window.cyberslots;
 });
@@ -120,11 +127,29 @@ afterEach(async () => {
       root.unmount();
     });
   }
+  dockedWebViewController.resetForTest();
+  useAirspaceStore.getState().clear();
+  resetUiPreferenceStoreForTest();
+  resetAllRightPanelMemoryForTest();
+  useWebPasswordStore.getState().setPending(null);
   document.body.innerHTML = '';
   mockFocus.mockClear();
   mockPopToggle.mockClear();
+  if (prevCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+  else window.cyberslots = prevCyberslots as typeof window.cyberslots;
   vi.unstubAllGlobals();
-  useChatStore.setState({ webViews: {}, rightPanels: {} });
+  vi.restoreAllMocks();
+  useChatStore.setState({
+    activeSessionId: null,
+    shellView: null,
+    webViews: {},
+    rightPanels: {},
+    webAnnotations: {},
+    webRecordings: {},
+    webShortcut: null,
+    dockFocusBySession: {},
+    browser: { status: 'off', actions: [], acting: false },
+  });
 });
 
 describe('WebBrowserPanel 弹出态「激活窗口」', () => {
@@ -565,37 +590,39 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     const mem = ensureSessionMemory(SID);
     if (mem) mem.web.session.drawerOpen = true;
 
-    await act(async () => {
-      useChatStore.setState({
-        webRecordings: {
-          [SID]: [
-            {
-              id: 'step-1',
-              createdAt: 100,
-              action: 'click',
-              selector: '#btn',
-              url: 'https://example.com',
-              title: 'Example',
-              ownership: 'local',
-            },
-          ],
-        },
+    try {
+      await act(async () => {
+        useChatStore.setState({
+          webRecordings: {
+            [SID]: [
+              {
+                id: 'step-1',
+                createdAt: 100,
+                action: 'click',
+                selector: '#btn',
+                url: 'https://example.com',
+                title: 'Example',
+                ownership: 'local',
+              },
+            ],
+          },
+        });
       });
-    });
 
-    await mount(true, {
-      recording: { active: false, paused: false, stepCount: 1, stopSeq: 1, stopReason: 'user' },
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
+      await mount(true, {
+        recording: { active: false, paused: false, stepCount: 1, stopSeq: 1, stopReason: 'user' },
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
 
-    expect(webRecordSnapshot).not.toHaveBeenCalled();
-    expect(webDebugWatch).not.toHaveBeenCalled();
-    expect(document.body.textContent).not.toContain(translate('webRecordReviewTitle'));
-    expect(document.body.textContent).not.toContain(translate('dbgEmpty'));
-
-    if (mem) mem.web.session.drawerOpen = false;
+      expect(webRecordSnapshot).not.toHaveBeenCalled();
+      expect(webDebugWatch).not.toHaveBeenCalled();
+      expect(document.body.textContent).not.toContain(translate('webRecordReviewTitle'));
+      expect(document.body.textContent).not.toContain(translate('dbgEmpty'));
+    } finally {
+      if (mem) mem.web.session.drawerOpen = false;
+    }
   });
 
   it('view 切回 status=off 时立即关掉残留 WebDebugDrawer 与 WebErrorReportReview', async () => {
@@ -622,27 +649,30 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
       mem.web.session.errorReviewOpen = true;
     }
 
-    await mount(false, { status: 'ready' });
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(document.body.textContent).toContain(translate('dbgConsole'));
-    expect(document.body.textContent).toContain(translate('webErrReviewTitle'));
+    try {
+      await mount(false, { status: 'ready' });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(document.body.textContent).toContain(translate('dbgConsole'));
+      expect(document.body.textContent).toContain(translate('webErrReviewTitle'));
 
-    await act(async () => {
-      useChatStore.setState((s) => ({
-        webViews: { ...s.webViews, [SID]: { ...s.webViews[SID]!, status: 'off', epoch: 0 } },
-      }));
-    });
-    await act(async () => {
-      await Promise.resolve();
-    });
+      await act(async () => {
+        useChatStore.setState((s) => ({
+          webViews: { ...s.webViews, [SID]: { ...s.webViews[SID]!, status: 'off', epoch: 0 } },
+        }));
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
 
-    expect(document.body.textContent).not.toContain(translate('dbgConsole'));
-    expect(document.body.textContent).not.toContain(translate('webErrReviewTitle'));
-    if (mem) {
-      mem.web.session.drawerOpen = false;
-      mem.web.session.errorReviewOpen = false;
+      expect(document.body.textContent).not.toContain(translate('dbgConsole'));
+      expect(document.body.textContent).not.toContain(translate('webErrReviewTitle'));
+    } finally {
+      if (mem) {
+        mem.web.session.drawerOpen = false;
+        mem.web.session.errorReviewOpen = false;
+      }
     }
   });
 
@@ -683,6 +713,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     vi.useFakeTimers();
 
     try {
+      useChatStore.setState({ activeSessionId: SID });
       await mount(false, { status: 'ready' });
       await act(async () => {
         useChatStore.setState((s) => ({
@@ -710,12 +741,12 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
 
       // 打开全屏设置叠层或收起右栏时，停靠卡退场，避免与 App 全局兜底双份挂载
       await act(async () => {
-        useChatStore.setState({ settingsOpen: true });
+        useChatStore.setState({ shellView: { kind: 'settings' } });
       });
       expect(document.querySelector('[data-web-password-dock]')).toBeNull();
 
       await act(async () => {
-        useChatStore.setState({ settingsOpen: false });
+        useChatStore.setState({ shellView: null });
       });
       expect(document.querySelector('[data-web-password-dock]')).not.toBeNull();
 
@@ -749,7 +780,7 @@ describe('WebBrowserPanel 无地址空态工具栏按钮与去除控制态势条
     } finally {
       vi.useRealTimers();
       useWebPasswordStore.getState().setPending(null);
-      useChatStore.setState({ settingsOpen: false });
+      useChatStore.setState({ activeSessionId: null, shellView: null });
       useAirspaceStore.getState().clear();
     }
   });

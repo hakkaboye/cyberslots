@@ -126,6 +126,18 @@ export interface SessionMeta {
   antigravityAccountSlot?: import('../antigravity').AntigravityAccountSlotId;
   /** 会话级绑定的 Codex `[model_providers.<id>]`（或内置 `'openai'`）；缺省 = 继承 `~/.codex/config.toml` 顶层 `model_provider`。 */
   codexProviderId?: string;
+  /** 自定义 ACP 会话绑定的 Profile ID（仅 `kind === 'custom-acp'` 引擎有值，不可变）。 */
+  customAcpEngineId?: string;
+  /** 自定义 ACP Profile 名称快照（Profile 被删除/停用后只读历史仍显示原名称）。 */
+  customAcpEngineLabel?: string;
+  /** 自定义 ACP Profile 图标快照（Profile 被删除/停用后保留原徽标与配色）。 */
+  customAcpEngineIcon?: import('../customAcp').CustomAcpProfileIcon;
+  /** 会话创建时的 Profile 配置代次（供脱敏导出与诊断）。 */
+  customAcpConfigRevision?: number;
+  /** 会话创建/绑定时的配置指纹（变更时拒绝静默恢复到不同二进制/环境）。 */
+  customAcpConfigFingerprint?: import('../customAcp').CustomAcpConfigFingerprint;
+  /** 握手实测该 ACP CLI 是否支持 `loadSession`/`session/resume`（false = 重启/进程退出后只读）。 */
+  acpResumable?: boolean;
   title: string;
   titleUpdatedAt?: number;
   /** Working directory ('' = pure-chat mode, no workspace bound). */

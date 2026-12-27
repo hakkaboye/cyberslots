@@ -21,6 +21,7 @@ import {
   WorktreeError,
 } from './gitRunner';
 import { readOwnership } from './ownership';
+import { isPushActive, resolveRepoLockKey, withRepoWrite } from './repoWriteGate';
 
 /** 宿主操作接口：复用 WorktreeService 的仓库级互斥锁与安全拆链删除逻辑。 */
 export interface WorktreeManageHost {
@@ -225,8 +226,21 @@ export async function manageRemoveCheckout(
       ),
     );
   }
-  const mutexKey = repoAlive ? repoRoot : path;
-  return host.repoMutex(mutexKey, async () => {
+  const lockKey = repoAlive ? await resolveRepoLockKey(repoRoot, { strict: true }) : path;
+  return withRepoWrite(lockKey, async () => {
+    const currentBranch = repoAlive
+      ? await gitRead(path, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '')
+      : '';
+    if (
+      repoAlive &&
+      ((branch && isPushActive(lockKey, branch)) ||
+        (currentBranch && currentBranch !== branch && isPushActive(lockKey, currentBranch)))
+    ) {
+      throw new WorktreeError(
+        'MERGE_NOT_READY',
+        L('分支正在推送中，请等待推送完成后再删除检出', 'Branch push is in progress — wait for push to finish before removing the checkout'),
+      );
+    }
     if (repoAlive) await host.removeCheckout(repoRoot, path);
     else await rm(path, { recursive: true, force: true }).catch(() => undefined);
     let branchKept = true;
@@ -252,11 +266,15 @@ export async function manageRemoveCheckout(
  * 处理。删除连同 unset config 双写，不留僵尸配置；分支已不存在时幂等清
  * config 后返回（删除语义已达成）。
  */
-export async function manageDeleteBranch(host: WorktreeManageHost, repoRoot: string, branch: string, force?: boolean): Promise<void> {
+export async function manageDeleteBranch(_host: WorktreeManageHost, repoRoot: string, branch: string, force?: boolean): Promise<void> {
   if (!existsSync(repoRoot) || !(await gitOk(repoRoot, ['rev-parse', '--git-dir']))) {
     throw new Error(L(`源仓库已不存在：${repoRoot}`, `Source repo is gone: ${repoRoot}`));
   }
-  await host.repoMutex(repoRoot, async () => {
+  const lockKey = await resolveRepoLockKey(repoRoot, { strict: true });
+  await withRepoWrite(lockKey, async () => {
+    if (isPushActive(lockKey, branch)) {
+      throw new Error(L('分支正在推送中，请等待推送完成后再删除分支', 'Branch push is in progress — wait for push to finish before deleting the branch'));
+    }
     if (!(await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]))) {
       await git(repoRoot, ['config', '--unset', `branch.${branch}.base`]).catch(() => undefined);
       return;

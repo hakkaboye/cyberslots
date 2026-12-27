@@ -25,10 +25,15 @@ export type AcpPermissionDecision =
       toolCallId?: string;
     };
 
+export interface AcpPermissionOptionLike extends PermissionOptionView {
+  /** 未经默认填充的原始 wire `kind`（严格模式下仅 `rawKind === 'allow_once'` 允许自动放行）。 */
+  rawKind?: string;
+}
+
 export interface AcpPermissionInput {
   /** 调用方决定：antigravity 优先 toolCallId，qoder 用 JSON-RPC id。 */
   requestId: string;
-  options: PermissionOptionView[];
+  options: AcpPermissionOptionLike[];
   title: string;
   body?: string;
   /** 计划文本（只在 ask 分支回传，供调用方决定 planReview）。 */
@@ -38,6 +43,8 @@ export interface AcpPermissionInput {
   turnActive: boolean;
   /** 是否进入自动放行（antigravity: unattended||yolo；qoder: unattended）。 */
   autoApprove: boolean;
+  /** 严格 `allow_once` 模式（自定义 ACP）：仅当 `rawKind === 'allow_once'` 才自动放行，否则回落人工确认。 */
+  strictAllowOnceOnly?: boolean;
 }
 
 /** 纯判定：顺序与两家既有实现逐条对齐，不做任何副作用。 */
@@ -45,6 +52,23 @@ export function planAcpPermission(input: AcpPermissionInput): AcpPermissionDecis
   if (!input.turnActive) return { action: 'cancel', reason: 'outside-turn' };
 
   if (input.autoApprove) {
+    if (input.strictAllowOnceOnly) {
+      const strictPicked = input.options.find((option) => option.rawKind === 'allow_once');
+      if (strictPicked) {
+        return { action: 'auto', optionId: strictPicked.optionId, picked: 'allow' };
+      }
+      // 严格模式下无明确 allow_once：不静默选 allow_always 或首个选项，直接转交人工确认（空列表才取消）。
+      if (input.options.length === 0) return { action: 'cancel', reason: 'no-options' };
+      return {
+        action: 'ask',
+        requestId: input.requestId,
+        options: input.options,
+        title: input.title,
+        ...(input.body !== undefined ? { body: input.body } : {}),
+        ...(input.planText !== undefined ? { planText: input.planText } : {}),
+        ...(input.toolCallId !== undefined ? { toolCallId: input.toolCallId } : {}),
+      };
+    }
     // 两家既有口径一致：优先 allow*，没有则退到第一个选项；空列表才取消。
     const picked = input.options.find((option) => option.kind.startsWith('allow')) ?? input.options[0];
     if (picked) return { action: 'auto', optionId: picked.optionId, picked: picked.kind.startsWith('allow') ? 'allow' : 'first' };

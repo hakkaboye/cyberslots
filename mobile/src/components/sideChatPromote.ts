@@ -12,6 +12,7 @@ import {
   type SessionReadOnlyPolicyView,
 } from '@shared/engines/readOnlySpec';
 import { hasSubstantiveSidechatMessages, sidechatPromoteFingerprint } from '@shared/sidechatMessages';
+import { forgetStreamExpansionForSession } from '@shared-ui/hooks/streamExpansionStore';
 import type { SidechatPromoteResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -43,6 +44,7 @@ export function useMobileSidechatPromoting(sessionId: string): boolean {
 
 export function clearMobileSidechatPromoteOpId(sessionId: string): void {
   promoteOpIds.delete(sessionId);
+  forgetStreamExpansionForSession(sessionId);
 }
 
 export function resetMobileSidechatPromoteForTest(): void {
@@ -164,6 +166,9 @@ export function runMobileSidechatPromote(deps: MobileSidechatPromoteDeps): Promi
       if (deps.onPromoted) deps.onPromoted(r.sessionId);
       else deps.requestClose(true);
     } catch (err) {
+      if (isSidechatSelfNotFoundError(err)) {
+        clearMobileSidechatPromoteOpId(targetSessionId);
+      }
       if (!deps.isOpAlive(targetSessionId, deps.opGen)) return;
       if (deps.onFailed?.(err)) return;
       deps.toast(deps.t(resolvePromoteErrorKey(err)));

@@ -2,6 +2,7 @@
 /**
  * 外观设置页（SettingsAppearance）与设置页分类拆页回归测试：
  * - 验证「外观」页包含对话区宽度卡 + 5 项迁入的视觉/布局设置，且「通用」页不再重复挂载；
+ * - 验证「详细过程（CLI 风格）」与「输入框功能区设置」只挂在「外观」页（「通用」页不再出现）；
  * - 拖拽滑块实时写 `:root` CSS 变量与 `data-chat-wide`，松手才 commit；
  * - 4 个预设刻度直达并落盘，双击滑块复位默认 768px；
  * - 窄窗口（mainArea < target + 48）显示当前窗口生效上限提示与轨道上限刻度，但不覆盖用户偏好。
@@ -87,10 +88,8 @@ describe('SettingsAppearance 与外观页拆分', () => {
   it('外观页收纳对话区宽度与 5 项视觉/布局设置，通用页不再重复出现', async () => {
     useChatStore.setState({
       settings: makeSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
-      settingsFocusEngine: null,
-      settingsFocusCategory: null,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
     });
 
@@ -102,6 +101,8 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(generalText).not.toContain('对话区宽度');
     expect(generalText).not.toContain('界面缩放');
     expect(generalText).not.toContain('右侧面板默认宽度');
+    expect(generalText).not.toContain('详细过程');
+    expect(generalText).not.toContain('输入框功能区设置');
 
     await act(async () => {
       navButton('外观').click();
@@ -116,6 +117,18 @@ describe('SettingsAppearance 与外观页拆分', () => {
     expect(appearanceText).toContain('右侧面板默认宽度');
     expect(appearanceText).toContain('文件树收起宽度');
     expect(appearanceText).toContain('代码折叠行数');
+    expect(appearanceText).toContain('详细过程（CLI 风格）');
+    expect(appearanceText).toContain('输入框功能区设置');
+    expect(appearanceText).toContain('输入框显示 Provider 名');
+    expect(appearanceText).toContain('显示自定义站点地址（Host）');
+    // 用户拍板：「详细过程（CLI 风格）」排在「外观」页最后一个区块（在输入框功能区之后）
+    const sectionTexts = Array.from(container.querySelectorAll('section[data-settings-section]')).map(
+      (el) => el.textContent ?? '',
+    );
+    expect(sectionTexts.at(-1)).toContain('详细过程（CLI 风格）');
+    expect(sectionTexts.findIndex((t) => t.includes('输入框功能区设置'))).toBeLessThan(
+      sectionTexts.findIndex((t) => t.includes('详细过程（CLI 风格）')),
+    );
     const rows = Array.from(container.querySelectorAll('[data-settings-row]')).map(
       (el) => el.textContent ?? '',
     );
@@ -131,7 +144,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     });
     useChatStore.setState({
       settings: makeSettings(),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
@@ -200,7 +213,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     const saveSettings = vi.fn();
     useChatStore.setState({
       settings: makeSettings({ chatContentWidth: 1152, zoomFactor: 1 }),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,
@@ -256,7 +269,7 @@ describe('SettingsAppearance 与外观页拆分', () => {
     const saveSettings = vi.fn();
     useChatStore.setState({
       settings: makeSettings({ language: 'en' }),
-      settingsOpen: true,
+      shellView: { kind: 'settings' },
       sidebarCollapsed: false,
       saveSettings: saveSettings as never,
       refreshEngineConfigs: (() => Promise.resolve()) as never,

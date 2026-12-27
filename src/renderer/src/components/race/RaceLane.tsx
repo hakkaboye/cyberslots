@@ -557,7 +557,7 @@ export default function RaceLane({
             ) : (
               <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
                 {handover && <HandoverHint handover={handover} />}
-                <MessageList sessionId={sessionId} messages={visible} />
+                <MessageList key={sessionId} sessionId={sessionId} messages={visible} />
               </div>
             )}
           </>

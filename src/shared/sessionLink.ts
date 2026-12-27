@@ -8,6 +8,7 @@
  */
 
 import { MCP_TOOL_SUPPORT, type EngineId } from './domain/engine';
+import { isCustomAcpEngine } from './engines';
 import type { SessionMeta } from './domain/session';
 import { cutText, truncateOneLine } from './text';
 
@@ -213,6 +214,8 @@ export interface SessionLinkCandidate {
   updatedAt: number;
   lastMessagePreview?: string;
   sameWorkspace?: boolean;
+  /** true = 与宿主会话处于同一 fork/切引擎血统家族（含祖先、后代与兄弟分支）。 */
+  sameFamily?: boolean;
   mcpSupported?: boolean;
 }
 
@@ -376,9 +379,9 @@ export function computeWorkspaceScopeKey(meta: WorkspaceScopeMeta): string {
 }
 
 export function isSessionHiddenFromLinkCatalog(
-  meta: Pick<SessionMeta, 'sidechat' | 'raceId' | 'derivedKind'>,
+  meta: Pick<SessionMeta, 'sidechat' | 'raceId' | 'derivedKind'> & { engine?: EngineId },
 ): boolean {
-  return Boolean(meta.sidechat || meta.raceId || meta.derivedKind);
+  return Boolean(meta.sidechat || meta.raceId || meta.derivedKind || isCustomAcpEngine(meta.engine));
 }
 
 export interface LinkEligibilityInput {

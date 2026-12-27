@@ -34,7 +34,7 @@ export interface ShadowGcHost {
   minFreeBytes(): number;
   maxRepoBytes(): number;
   gcTimeoutMs(): number;
-  freeDiskBytes(fresh: boolean): number;
+  freeDiskBytes(fresh: boolean): number | Promise<number>;
   git(
     gitdir: string,
     root: string,
@@ -237,7 +237,7 @@ export async function runShadowGc(
       // Phase 2.2: 磁盘预检先于改写 refs、清索引与 prune，避免低磁盘跳过时已删掉过期 ref 导致后续 startup GC 误判 refsUnchanged 跳过大包。
       const minFree = host.minFreeBytes();
       if (minFree > 0) {
-        const free = host.freeDiskBytes(true);
+        const free = await host.freeDiskBytes(true);
         const requiredBytes =
           kept === 0 ? GC_EMPTY_MIN_FREE_BYTES : Math.max(minFree, Math.ceil(before * 1.2) + GC_REPACK_HEADROOM_BYTES);
         if (free < requiredBytes) {
@@ -334,14 +334,14 @@ export async function runShadowGc(
       let indexCleared = false;
       const canClear = kept === 0 && (ctx?.canClearEmptyIndex ? ctx.canClearEmptyIndex() : true);
       if (canClear && (await pathExists(join(gitdir, 'index')))) {
-        const preLock = prepareShadowIndexLock(gitdir, root);
+        const preLock = await prepareShadowIndexLock(gitdir, root);
         if (!preLock.hadLock) {
           await markGcPending();
           const clr = await host.git(gitdir, root, ['read-tree', '--empty'], { workTree: false });
           if (clr.code === 0) {
             indexCleared = true;
           } else {
-            recoverFailedShadowIndexLock(gitdir, root, preLock.hadLock);
+            await recoverFailedShadowIndexLock(gitdir, root, preLock.hadLock);
             log.warn('changes', 'shadow git gc clear empty index failed; continuing', {
               root,
               stderr: cutText(clr.stderr.trim(), 240),

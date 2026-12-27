@@ -9,11 +9,13 @@ const h = vi.hoisted(() => ({
   probeRelayReachability: vi.fn(),
   jsQR: vi.fn(),
   isConnected: vi.fn(() => true),
-  pairWithInvite: vi.fn(async () => ({
+  pairWithInvite: vi.fn(async (): Promise<Record<string, unknown>> => ({
     deviceToken: 'tok-1',
     deviceId: 'dev-1',
     hostName: 'Desktop',
     appVersion: '0.1.0',
+    buildAt: '2026-12-25T07:24:22.000Z',
+    channel: 'release',
   })),
   pairWithTransfer: vi.fn(),
   disconnect: vi.fn(),
@@ -153,7 +155,19 @@ describe('PairPage · 多候选探活、安装引导与诊断文案', () => {
       ['wss://172.17.0.1:9190', 'wss://192.168.1.20:9190'],
     );
     expect(h.pairWithInvite).toHaveBeenCalledWith('inv-1', expect.any(String));
-    expect(h.onPaired).toHaveBeenCalled();
+    expect(h.onPaired).toHaveBeenCalledWith(
+      'tok-1',
+      'dev-1',
+      expect.any(String),
+      // 关键：传给 onPaired 的 hostInfo 是纯 RemoteHostInfo 投影（保留 buildAt/channel，
+      // 绝不带 deviceToken / ok / deviceId）。
+      {
+        hostName: 'Desktop',
+        appVersion: '0.1.0',
+        buildAt: '2026-12-25T07:24:22.000Z',
+        channel: 'release',
+      },
+    );
 
     // 4004 桌面离线精确诊断
     h.probeRelayReachability.mockResolvedValueOnce({ url: 'wss://vps.example.com/ws', status: 'host-offline', code: 4004, ms: 20 });

@@ -1,10 +1,20 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { TurnLifecycleKernel } from '../ir';
 import { SettledTools } from '../toolCard';
 import { OmpCompactCards } from './compactCard';
-import { OmpRuntimeSync } from './ompRuntimeSync';
+import * as ompIdentity from './identity';
+import { QuestionKernelController } from '../ir';
+import { TurnWatchdog } from '../turnWatchdog';
+import { OmpApprovalMode } from './approvalMode';
+import { OmpHostToolsBridge } from './hostToolsBridge';
+import { OmpControlPlane } from './ompControlPlane';
+import { OmpRuntimeSync, readSavedResumeModelAsync, validateModelBeforeSpawn } from './ompRuntimeSync';
+import { hasExplicitOmpDefaultModelChange } from './dialect/wireParse';
 
 function setup(
   opts: {
@@ -178,5 +188,387 @@ describe('OmpRuntimeSync', () => {
 
     const legacyCtx = setup({ initialPlanModeEnabled: 'missing', nextPlanMode: 'missing' });
     await expect(legacyCtx.sync.setPlanMode(true)).rejects.toThrow(/19\.8\.3/);
+  });
+
+  it('validateModelBeforeSpawn 仅新鲜缓存零阻塞放行；过期/缺席/错误冷却最多强刷一次并按 preferredModelId 回退', async () => {
+    const peekSpy = vi.spyOn(ompIdentity, 'peekOmpCatalogCached');
+    const fetchSpy = vi.spyOn(ompIdentity, 'fetchOmpCatalogCached');
+    try {
+      // 1) 新鲜缓存命中：零 fetch 调用
+      peekSpy.mockReturnValue({
+        stale: false,
+        data: { models: [{ slug: 'openai/gpt-5', provider: 'openai', modelID: 'gpt-5' }] },
+      });
+      fetchSpy.mockClear();
+      expect(await validateModelBeforeSpawn('openai/gpt-5', 's1')).toBe('openai/gpt-5');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2) 过期 SWR 缓存：必须等待刷新；若模型已被移除则按契约 173 回退，不得陈旧直通
+      peekSpy.mockReturnValue({
+        stale: true,
+        data: { models: [{ slug: 'openai/removed', provider: 'openai', modelID: 'removed' }] },
+      });
+      fetchSpy.mockResolvedValue({
+        models: [{ slug: 'openai/next', provider: 'openai', modelID: 'next' }],
+      });
+      expect(await validateModelBeforeSpawn('openai/removed', 's1')).toBe('openai/next');
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
+
+      // 3) 缓存未命中且命中错误冷却：强刷一次自愈
+      peekSpy.mockReturnValue(undefined);
+      fetchSpy.mockReset();
+      fetchSpy
+        .mockResolvedValueOnce({ models: [], error: 'cached failure' })
+        .mockResolvedValueOnce({
+          models: [
+            { slug: 'p/first', provider: 'p', modelID: 'first' },
+            { slug: 'p/default-pref', provider: 'p', modelID: 'default-pref' },
+          ],
+        });
+      const recovered = await validateModelBeforeSpawn('p/removed', 's1', { preferredModelId: 'p/default-pref' });
+      expect(recovered).toBe('p/default-pref');
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
+
+      // 4) 缓存未命中目标模型：先读非 force，仍缺席则强刷一次，并按 preferredModelId 优先回退（契约 173）
+      peekSpy.mockReturnValue(undefined);
+      fetchSpy.mockReset();
+      fetchSpy.mockResolvedValue({
+        models: [
+          { slug: 'p/first', provider: 'p', modelID: 'first' },
+          { slug: 'p/default-pref', provider: 'p', modelID: 'default-pref' },
+        ],
+      });
+      const replaced = await validateModelBeforeSpawn('p/removed', 's1', { preferredModelId: 'p/default-pref' });
+      expect(replaced).toBe('p/default-pref');
+      expect(fetchSpy.mock.calls).toEqual([[false, { swr: false }], [true]]);
+    } finally {
+      peekSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('readSavedResumeModelAsync 对 >128KB 大会话文件与 extractOmpSavedResumeModel 严格等价', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'omp-tail-'));
+    try {
+      // 1) 尾部存在显式非 fallback model_change：直接命中尾部窗口
+      const file = join(dir, 'big.jsonl');
+      const padLine = JSON.stringify({ type: 'message', message: { role: 'user', text: 'x'.repeat(2048) } });
+      const lines = [
+        JSON.stringify({ type: 'model_change', role: 'default', model: 'p/old-model' }),
+        ...Array.from({ length: 80 }, () => padLine),
+        JSON.stringify({ type: 'model_change', role: 'default', model: 'p/latest-model' }),
+      ];
+      writeFileSync(file, lines.join('\r\n'), 'utf8');
+      expect(await readSavedResumeModelAsync(file)).toBe('p/latest-model');
+      expect(hasExplicitOmpDefaultModelChange(lines.join('\r\n'))).toBe(true);
+
+      // 2) 窗口外存在显式 model_change、窗口内只有 assistant message：必须回退全文而非被 message 覆盖
+      const file2 = join(dir, 'explicit-before-tail.jsonl');
+      const lines2 = [
+        JSON.stringify({ type: 'model_change', role: 'default', model: 'p/explicit-outside' }),
+        ...Array.from({ length: 80 }, () => padLine),
+        JSON.stringify({ type: 'message', message: { role: 'assistant', provider: 'p', model: 'fallback-msg' } }),
+      ];
+      writeFileSync(file2, lines2.join('\n'), 'utf8');
+      expect(await readSavedResumeModelAsync(file2)).toBe('p/explicit-outside');
+
+      // 3) 窗口恰好落在行首：完整首行不得被丢弃
+      const file3 = join(dir, 'exact-boundary.jsonl');
+      const boundaryLine = `${JSON.stringify({ type: 'model_change', role: 'default', model: 'p/at-boundary' })}\n`;
+      const tailPad = ' '.repeat(128 * 1024 - Buffer.byteLength(boundaryLine, 'utf8'));
+      const prefix = `${JSON.stringify({ type: 'model_change', role: 'default', model: 'p/earlier' })}\n`;
+      writeFileSync(file3, prefix + boundaryLine + tailPad, 'utf8');
+      expect(await readSavedResumeModelAsync(file3)).toBe('p/at-boundary');
+
+      // 4) 单条超长行无换行且文件不存在边界
+      const file4 = join(dir, 'single-long-line.jsonl');
+      writeFileSync(
+        file4,
+        JSON.stringify({ type: 'model_change', role: 'default', model: 'p/giant', pad: 'z'.repeat(140 * 1024) }),
+        'utf8',
+      );
+      expect(await readSavedResumeModelAsync(file4)).toBe('p/giant');
+      expect(await readSavedResumeModelAsync(join(dir, 'missing.jsonl'))).toBeUndefined();
+      expect(
+        hasExplicitOmpDefaultModelChange(
+          JSON.stringify({ type: 'model_change', role: 'default', model: 'p/fallback', resolvedModelIsFallback: true }),
+        ),
+      ).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('契约 286：只读会话不发 set_model；非只读会话 set_model 失败仅留痕不阻断启动', async () => {
+    const makeSync = (readOnly: boolean, setModelFails = false) => {
+      const requestMock = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+        if (cmd.type === 'get_state') {
+          return {
+            success: true,
+            data: {
+              sessionFile: '/tmp/sess.jsonl',
+              model: { provider: 'openai', id: 'old-model', contextWindow: 128000 },
+            },
+          };
+        }
+        if (cmd.type === 'set_model') {
+          if (setModelFails) return { success: false, error: 'denied' };
+          return { success: true, data: {} };
+        }
+        return { success: true, data: {} };
+      });
+      const transport = { request: requestMock };
+      const compactCards = new OmpCompactCards({
+        emitFrame: () => {},
+        turnId: () => 1,
+        windows: () => ({ engine: 0, fallback: 0 }),
+        refreshUsage: () => Promise.resolve(undefined),
+      });
+      const sync = new OmpRuntimeSync({
+        emitFrame: () => {},
+        compactCards,
+        getInitialModelId: () => 'anthropic/new-model',
+        getResumeSessionIdOpt: () => '/tmp/sess.jsonl',
+        getReadOnly: () => readOnly,
+        isDisposed: () => false,
+        getTransport: () => transport,
+        requireTransport: () => transport,
+        getActiveTurn: () => undefined,
+        openTurn: () => 1,
+        settleTurn: () => {},
+        setEngineSessionId: () => {},
+        requestQuiet: async (cmd) => {
+          await requestMock(cmd);
+        },
+        emitError: () => {},
+        emitPlanUpdate: () => {},
+        emitUsageUpdate: () => {},
+        emitGoalUpdate: () => {},
+        emitThinkingUpdate: () => {},
+      });
+      return { sync, requestMock };
+    };
+
+    const ro = makeSync(true);
+    await ro.sync.postSpawnHandshake();
+    expect(ro.requestMock.mock.calls.some(([cmd]) => cmd.type === 'set_model')).toBe(false);
+
+    const failRw = makeSync(false, true);
+    await expect(failRw.sync.postSpawnHandshake()).resolves.toBeUndefined();
+    expect(failRw.requestMock.mock.calls.some(([cmd]) => cmd.type === 'set_model')).toBe(true);
+  });
+
+  it('契约 286：resume 握手 get_state 回报旧持久化模型时，主动调用 set_model 对齐期望模型', async () => {
+    const events: EngineEvent[] = [];
+    const settled = new SettledTools();
+    const kernel = new TurnLifecycleKernel({
+      sessionId: 'rs-286',
+      engine: 'omp',
+      emit: (e) => events.push(e),
+      toolCardOptions: { getCwd: () => '/tmp/project', settled },
+    });
+    const requestMock = vi.fn().mockImplementation(async (cmd: { type: string; provider?: string; modelId?: string }) => {
+      if (cmd.type === 'get_state') {
+        return {
+          success: true,
+          data: {
+            sessionFile: '/tmp/sess.jsonl',
+            model: { provider: 'openai', id: 'old-model', contextWindow: 128000 },
+          },
+        };
+      }
+      if (cmd.type === 'set_model') {
+        return {
+          success: true,
+          data: { provider: cmd.provider, id: cmd.modelId, contextWindow: 200000 },
+        };
+      }
+      return { success: true, data: {} };
+    });
+    const transport = { request: requestMock };
+    let sync!: OmpRuntimeSync;
+    const compactCards = new OmpCompactCards({
+      emitFrame: (frame) => kernel.applyIntent(frame),
+      turnId: () => 1,
+      windows: () => ({ engine: sync.engineContextWindow, fallback: sync.fallbackContextWindow }),
+      refreshUsage: () => Promise.resolve(undefined),
+    });
+    sync = new OmpRuntimeSync({
+      emitFrame: (f) => kernel.applyIntent(f),
+      compactCards,
+      getInitialModelId: () => 'anthropic/new-model',
+      getResumeSessionIdOpt: () => '/tmp/sess.jsonl',
+      isDisposed: () => false,
+      getTransport: () => transport,
+      requireTransport: () => transport,
+      getActiveTurn: () => undefined,
+      openTurn: () => 1,
+      settleTurn: () => {},
+      setEngineSessionId: () => {},
+      requestQuiet: async (cmd) => {
+        await requestMock(cmd);
+      },
+      emitError: () => {},
+      emitPlanUpdate: () => {},
+      emitUsageUpdate: () => {},
+      emitGoalUpdate: () => {},
+      emitThinkingUpdate: () => {},
+    });
+
+    await sync.postSpawnHandshake();
+    expect(sync.currentModelId).toBe('anthropic/new-model');
+    expect(
+      requestMock.mock.calls.some(
+        ([cmd]) => cmd.type === 'set_model' && cmd.provider === 'anthropic' && cmd.modelId === 'new-model',
+      ),
+    ).toBe(true);
+  });
+
+  it('OmpControlPlane.setupHostTools 在并发 dispose 后立即关闭晚到的 bridge 防止子进程泄漏', async () => {
+    let disposed = false;
+    const closeMock = vi.fn(async () => undefined);
+    const realBridge = await OmpHostToolsBridge.connect(
+      [
+        {
+          name: 'demo',
+          type: 'in-process',
+          listTools: () => [{ name: 't1', inputSchema: { type: 'object' } }],
+          callTool: async () => ({ content: [] }),
+          close: closeMock,
+        },
+      ],
+      { cwd: '/tmp', audit: vi.fn() },
+    );
+    const requestMock = vi.fn(async () => ({ success: true, data: {} }));
+    const questionKernel = new QuestionKernelController();
+    const turnWatchdog = new TurnWatchdog(() => 0, vi.fn(), vi.fn());
+    const approvalMode = new OmpApprovalMode('default', {
+      hasActiveTurn: () => false,
+      hasSession: () => true,
+      isDisposed: () => disposed,
+      emitModes: vi.fn(),
+      pendingApprovalIds: () => [],
+      approve: vi.fn(),
+      respawn: async () => 'default',
+      reportError: vi.fn(),
+      reportStatus: vi.fn(),
+      logError: vi.fn(),
+    });
+    const plane = new OmpControlPlane({
+      kernel: { applyIntent: vi.fn(), setStatus: vi.fn() },
+      applyDecodeResult: vi.fn(),
+      questionKernel,
+      settleQuestionsOnTurnEnd: (opts) =>
+        questionKernel.submit({
+          kind: 'question.control',
+          op: 'turn-ended',
+          reason: opts?.reason ?? 'turn-end',
+          ...(opts?.turnId === undefined ? {} : { turnId: opts.turnId }),
+          forceSettle: true,
+          emitResolved: opts?.emitResolved !== false,
+        }),
+      turnWatchdog,
+      approvalMode,
+      getCwd: () => '/tmp',
+      getUnattended: () => false,
+      getReadOnly: () => false,
+      isDisposed: () => disposed,
+      getHostMcpServers: () => undefined,
+      getTurnId: () => 1,
+      hasActiveTurn: () => false,
+      getTransport: () => undefined,
+      requireTransport: () => ({ request: requestMock }),
+      emitError: vi.fn(),
+      emitQuestionRequest: vi.fn(),
+    });
+
+    let resolveConnect!: (b: OmpHostToolsBridge) => void;
+    const preconnected = new Promise<OmpHostToolsBridge>((r) => {
+      resolveConnect = r;
+    });
+    const setupPromise = plane.setupHostTools(preconnected);
+    disposed = true;
+    resolveConnect(realBridge);
+    await setupPromise;
+
+    expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(plane.hostTools).toBeUndefined();
+    expect(requestMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('OmpRuntimeSync.setThinkingLevelLive', () => {
+  function makeLiveSync(handler: (cmd: Record<string, unknown>) => Promise<{ success: boolean; data?: Record<string, unknown>; error?: string }>) {
+    const events: Array<{ current: string; available: string[]; model?: string }> = [];
+    const transport = { request: vi.fn(handler) };
+    const compactCards = new OmpCompactCards({
+      emitFrame: () => undefined,
+      turnId: () => 1,
+      windows: () => ({ engine: 0, fallback: 0 }),
+      refreshUsage: () => Promise.resolve(undefined),
+    });
+    const sync = new OmpRuntimeSync({
+      emitFrame: () => undefined,
+      compactCards,
+      getInitialModelId: () => 'p/m',
+      getResumeSessionIdOpt: () => undefined,
+      isDisposed: () => false,
+      getTransport: () => transport,
+      requireTransport: () => transport,
+      getActiveTurn: () => undefined,
+      openTurn: () => 1,
+      settleTurn: () => undefined,
+      setEngineSessionId: () => undefined,
+      requestQuiet: async () => undefined,
+      emitError: () => undefined,
+      emitPlanUpdate: () => undefined,
+      emitUsageUpdate: () => undefined,
+      emitGoalUpdate: () => undefined,
+      emitThinkingUpdate: (current, available, model) => events.push({ current, available, model }),
+    });
+    sync.currentModelId = 'p/m';
+    sync.modelEfforts = ['low', 'high'];
+    return { sync, events, transport };
+  }
+
+  it('成功且回读一致 → 更新本地档、发 thinking.update 并返 hot', async () => {
+    const { sync, events } = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'high' } }
+        : { success: true },
+    );
+    await expect(sync.setThinkingLevelLive('high')).resolves.toBe('hot');
+    expect(sync.currentThinkingLevel).toBe('high');
+    expect(events.at(-1)).toMatchObject({ current: 'high', available: ['low', 'high'], model: 'p/m' });
+  });
+
+  it('引擎拒绝 → 抛错且不修改 currentThinkingLevel', async () => {
+    const { sync, events } = makeLiveSync(async () => ({ success: false, error: 'invalid level' }));
+    sync.currentThinkingLevel = 'low';
+    await expect(sync.setThinkingLevelLive('high')).rejects.toThrow('invalid level');
+    expect(sync.currentThinkingLevel).toBe('low');
+    expect(events).toEqual([]);
+  });
+
+  it('回读与目标不符且等于旧档 → 抛错（引擎忽略切换）；已 clamp 到新档 → 返回 { effect: hot, effective }', async () => {
+    const ignored = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'low' } }
+        : { success: true },
+    );
+    ignored.sync.currentThinkingLevel = 'low';
+    await expect(ignored.sync.setThinkingLevelLive('high')).rejects.toThrow('low');
+    expect(ignored.sync.currentThinkingLevel).toBe('low');
+    expect(ignored.events.at(-1)).toMatchObject({ current: 'low', available: ['low', 'high'], model: 'p/m' });
+
+    const clamped = makeLiveSync(async (cmd) =>
+      cmd.type === 'get_state'
+        ? { success: true, data: { thinkingLevel: 'medium' } }
+        : { success: true },
+    );
+    clamped.sync.currentThinkingLevel = 'low';
+    await expect(clamped.sync.setThinkingLevelLive('high')).resolves.toEqual({ effect: 'hot', effective: 'medium' });
+    expect(clamped.sync.currentThinkingLevel).toBe('medium');
+    expect(clamped.events.at(-1)).toMatchObject({ current: 'medium', available: ['low', 'high'], model: 'p/m' });
   });
 });

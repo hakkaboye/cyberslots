@@ -10,6 +10,7 @@ import {
   matchCatalogModelEntry,
   resolveEngineTargetDefaults,
 } from './engineTargetDefaults';
+import { isCustomAcpEngine } from './engines';
 import { inheritPermissionMode } from './permissionModes';
 import { MCP_TOOL_SUPPORT, normalizeEngineId, type EngineDefaults, type EngineId, type PermissionMode } from './types';
 import { XAGENT_MAX_DEPTH, type XAgentAccess } from './xagent';
@@ -89,6 +90,15 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
       };
     }
     engine = norm;
+  }
+
+  if (isCustomAcpEngine(engine)) {
+    const availableIds = input.catalog.filter((e) => e.available && !isCustomAcpEngine(e.id)).map((e) => e.id);
+    return {
+      ok: false,
+      code: 'engine_unavailable',
+      message: `Engine "${engine}" is not supported for cross-engine subagent delegation. Available engines: ${availableIds.join(', ') || 'none'}.`,
+    };
   }
 
   const entry = input.catalog.find((e) => e.id === engine);

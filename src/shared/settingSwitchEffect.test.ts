@@ -1,21 +1,37 @@
 import { describe, expect, it } from 'vitest';
 
+import { EFFORT_SWITCH_EFFECT_MAP, effortSwitchEffect } from './effortSwitchEffect';
 import { ENGINE_IDS } from './engines';
 import { MODEL_SWITCH_EFFECT } from './modelSwitchEffect';
 import { permissionSwitchEffect } from './permissionSwitchEffect';
 import {
-  EFFORT_SWITCH_EFFECT,
   isSettingEffectBusy,
   resolveSettingEffectDecision,
   resolveStaticSettingEffect,
+  withActualEffortSwitchEffect,
   withActualModelSwitchEffect,
 } from './settingSwitchEffect';
 import type { SessionStatus } from './types';
 
 describe('settingSwitchEffect 统一生效判定门面', () => {
-  it('effort 当前为平台级 next-turn 不变量，全 8 引擎及未知引擎一致返回 next-turn', () => {
-    expect(EFFORT_SWITCH_EFFECT).toBe('next-turn');
-    for (const engine of [...ENGINE_IDS, undefined, 'future-engine']) {
+  it('effort 与 EFFORT_SWITCH_EFFECT_MAP 单源严格一致，未知引擎回落 next-turn', () => {
+    expect(EFFORT_SWITCH_EFFECT_MAP).toEqual({
+      omp: 'hot',
+      pi: 'hot',
+      opencode: 'hot',
+      dsh: 'hot',
+      claude: 'hot',
+      codex: 'next-turn',
+      kimi: 'next-turn',
+      antigravity: 'next-turn',
+    });
+    for (const engine of ENGINE_IDS) {
+      expect(resolveStaticSettingEffect({ axis: 'effort', engine }), engine).toEqual({
+        axis: 'effort',
+        timing: effortSwitchEffect(engine),
+      });
+    }
+    for (const engine of [undefined, 'future-engine']) {
       expect(resolveStaticSettingEffect({ axis: 'effort', engine }), String(engine)).toEqual({
         axis: 'effort',
         timing: 'next-turn',
@@ -30,6 +46,7 @@ describe('settingSwitchEffect 统一生效判定门面', () => {
         timing: MODEL_SWITCH_EFFECT[engine],
       });
     }
+    expect(MODEL_SWITCH_EFFECT.kimi).toBe('next-turn');
     expect(resolveStaticSettingEffect({ axis: 'model', engine: undefined })).toEqual({
       axis: 'model',
       timing: 'next-turn',
@@ -40,11 +57,16 @@ describe('settingSwitchEffect 统一生效判定门面', () => {
     });
   });
 
-  it('模型写结果可双向覆盖静态默认；缺失回执与非模型轴保持原判定', () => {
+  it('模型/思考深度写结果可双向覆盖静态默认；缺失回执与非目标轴保持原判定', () => {
     expect(withActualModelSwitchEffect({ axis: 'model', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'model', timing: 'hot' });
     expect(withActualModelSwitchEffect({ axis: 'model', timing: 'hot' }, 'next-turn')).toEqual({ axis: 'model', timing: 'next-turn' });
     expect(withActualModelSwitchEffect({ axis: 'model', timing: 'next-turn' }, undefined)).toEqual({ axis: 'model', timing: 'next-turn' });
     expect(withActualModelSwitchEffect({ axis: 'effort', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'effort', timing: 'next-turn' });
+
+    expect(withActualEffortSwitchEffect({ axis: 'effort', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'effort', timing: 'hot' });
+    expect(withActualEffortSwitchEffect({ axis: 'effort', timing: 'hot' }, 'next-turn')).toEqual({ axis: 'effort', timing: 'next-turn' });
+    expect(withActualEffortSwitchEffect({ axis: 'effort', timing: 'hot' }, undefined)).toEqual({ axis: 'effort', timing: 'hot' });
+    expect(withActualEffortSwitchEffect({ axis: 'model', timing: 'next-turn' }, 'hot')).toEqual({ axis: 'model', timing: 'next-turn' });
   });
 
   it('permission 与 permissionSwitchEffect(engine, to) 逐档一致（含 opencode/dsh 降 default 与 omp YOLO）', () => {

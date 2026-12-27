@@ -31,6 +31,7 @@ export function codexSnapshotAuthed(
 
 export const CODEX_MANIFEST = {
   id: 'codex',
+  kind: 'builtin',
   label: 'Codex',
   shortLabel: 'Codex',
   tier: 1,
@@ -47,6 +48,7 @@ export const CODEX_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'next-turn',
   modelSwitchEffect: 'next-turn',
+  effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'codex-config',
   effortStrategy: 'codex-config',
   effortControl: 'pill-follow-default',

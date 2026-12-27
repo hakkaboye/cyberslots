@@ -1,98 +1,28 @@
 /**
- * useWebFreezeFrame — 主窗网页面板 airspace 隐藏时的瞬时冻帧截图协调 Hook。
+ * useWebFreezeFrame — 主窗网页面板 airspace 隐藏时的瞬时冻帧抓取封装。
  *
- * 仅在「视图本就可见 + 非弹出态 + 非故障态 + 因 airspace 临时让位」时触发一次
- * `webFreezeFrame(sessionId)` 抓取内存静态图；若 120ms 超时、失败、无该方法（测试桩）
- * 或期间后台切页，自动退回 `airspaceHiddenHint` 文字提示。
+ * 仅导出纯底层调用包装 `startWebFreezeCapture`，由唯一 IPC 写者
+ * `DockedWebViewController` 驱动（契约 843 / 877）；旧 React Hook 已彻底移除防半迁移（契约 202）。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-
-export interface UseWebFreezeFrameOptions {
-  sessionId: string;
-  hasView: boolean;
-  popped: boolean;
-  hidden: boolean;
-  blocking: boolean;
-  /** 会话 / 组代次 / 活动 tab 键：任一变更即作废旧冻帧。 */
-  resetKey: string;
-}
-
-export function useWebFreezeFrame({
-  sessionId,
-  hasView,
-  popped,
-  hidden,
-  blocking,
-  resetKey,
-}: UseWebFreezeFrameOptions): {
-  freezeSrc: string | null;
-  capturing: boolean;
-  hideBounds: (isBlocking: boolean) => void;
-} {
-  const active = hasView && !popped && hidden && !blocking;
-  const [freezeSrc, setFreezeSrc] = useState<string | null>(null);
-  const [capturing, setCapturing] = useState(false);
-
-  const genRef = useRef(0);
-  const startedCycleRef = useRef(false);
-  const activeRef = useRef(active);
-  activeRef.current = active;
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      genRef.current += 1;
-    };
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!active) {
-      genRef.current += 1;
-      startedCycleRef.current = false;
-      setFreezeSrc(null);
-      setCapturing(false);
-    }
-  }, [active]);
-
-  useLayoutEffect(() => {
-    genRef.current += 1;
-    startedCycleRef.current = false;
-    setFreezeSrc(null);
-    setCapturing(false);
-  }, [resetKey]);
-
-  const hideBounds = useCallback(
-    (isBlocking: boolean) => {
-      const freezeFn = window.cyberslots?.webFreezeFrame;
-      if (isBlocking || !activeRef.current || startedCycleRef.current || typeof freezeFn !== 'function') {
-        void window.cyberslots?.webSetBounds(sessionId, null).catch(() => undefined);
-        return;
-      }
-      startedCycleRef.current = true;
-      const gen = genRef.current;
-      setCapturing(true);
-      void Promise.resolve()
-        .then(() => freezeFn(sessionId))
-        .then((src) => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-          if (src) setFreezeSrc(src);
-        })
-        .catch(() => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-        })
-        .finally(() => {
-          if (!mountedRef.current || genRef.current !== gen || !activeRef.current) return;
-          setCapturing(false);
-          void window.cyberslots?.webSetBounds(sessionId, null).catch(() => undefined);
-        });
-    },
-    [sessionId],
-  );
-
-  return { freezeSrc, capturing, hideBounds };
+/** 同步启动一次冻帧抓取（兼容同步 throw 与 reject），回调必定至多触发一次。 */
+export function startWebFreezeCapture(
+  sessionId: string,
+  freezeFn: (sessionId: string) => Promise<string | null>,
+  onSettled: (src: string | null) => void,
+): void {
+  let settled = false;
+  const done = (src: string | null): void => {
+    if (settled) return;
+    settled = true;
+    onSettled(src);
+  };
+  let pending: Promise<string | null>;
+  try {
+    pending = Promise.resolve(freezeFn(sessionId));
+  } catch {
+    pending = Promise.resolve(null);
+  }
+  // 先在独立 .then 中把 reject 归一化为 null，再调 done：避免 onSettled 自身抛错触发二次回调。
+  void pending.then((src) => src ?? null, () => null).then(done);
 }

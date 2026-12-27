@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const ANTIGRAVITY_MANIFEST = {
   id: 'antigravity',
+  kind: 'builtin',
   label: 'Antigravity',
   shortLabel: 'Antigravity',
   tier: 1,
@@ -17,7 +18,8 @@ export const ANTIGRAVITY_MANIFEST = {
   systemPromptInjection: 'append',
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
-  modelSwitchEffect: 'hot',
+  modelSwitchEffect: 'next-turn',
+  effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'antigravity-probe',
   effortStrategy: 'acp-runtime-or-catalog',
   effortControl: 'pill-follow-default',

@@ -11,6 +11,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import MessageItem from './MessageItem';
+import { SessionCwdContext } from './stream/StreamFoldContext';
 import type { UnifiedMessage } from '../../../shared/types';
 
 const RAW = '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -NoProfile -Command "cd D:\\ai-agent\\cyberslots; npm run typecheck"';
@@ -203,5 +204,87 @@ describe('桌面端命令卡展开区', () => {
     expect(el.textContent).toContain('4s');
     const spinner = el.querySelector('path.brand-sparkle');
     expect(spinner, '进行态必须由 BrandSpinner 承载').not.toBeNull();
+  });
+
+  it('SessionCwdContext 下卡面标题与展开区 Command 均严格隐藏等价 cd <cwd> 前缀，支持查看原文且复制恒为原文', async () => {
+    const cwd = '/workspace/cyberslots';
+    const rawSame = `cd ${cwd} && echo DIST_OK`;
+    const rawOther = 'cd /tmp && echo OTHER_OK';
+    const winCwd = 'D:\\ai-agent\\cyberslots';
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+    });
+    try {
+      await act(async () => {
+        root.render(
+          <SessionCwdContext.Provider value={cwd}>
+            <MessageItem
+              msg={{ ...shellMsg({ command: rawSame, text: 'DIST_OK' }), title: 'bash' } as unknown as UnifiedMessage}
+              sessionId="test-session"
+            />
+          </SessionCwdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe('echo DIST_OK');
+      await expand(host);
+      const cmdPre = (): HTMLPreElement | null => host.querySelector('pre');
+      expect(cmdPre()?.textContent).toBe('echo DIST_OK');
+      expect(host.textContent).not.toContain(`cd ${cwd}`);
+
+      // 复制按钮始终复制完整原始命令（带 cd <cwd>）
+      const copyBtn = host.querySelectorAll('button[aria-label]')[0] as HTMLButtonElement | undefined;
+      await act(async () => {
+        copyBtn?.click();
+      });
+      expect(copied).toBe(rawSame);
+
+      // 一键切换查看原文 / 再次隐藏
+      const toggleBtn = host.querySelector('[data-shell-toggle-raw-cmd]') as HTMLButtonElement | null;
+      expect(toggleBtn).not.toBeNull();
+      await act(async () => {
+        toggleBtn?.click();
+      });
+      expect(cmdPre()?.textContent).toBe(rawSame);
+      await act(async () => {
+        toggleBtn?.click();
+      });
+      expect(cmdPre()?.textContent).toBe('echo DIST_OK');
+
+      // 其他目录：原样展示且无切换按钮
+      await act(async () => {
+        root.render(
+          <SessionCwdContext.Provider value={cwd}>
+            <MessageItem
+              msg={{ ...shellMsg({ command: rawOther }), title: rawOther } as unknown as UnifiedMessage}
+              sessionId="test-session"
+            />
+          </SessionCwdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe(rawOther);
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')).toBeNull();
+      expect(cmdPre()?.textContent).toBe(rawOther);
+
+      // shell 解释器包装：即使传入匹配 cwd，展开区仍保守保留原始包装且不出现切换按钮
+      await act(async () => {
+        root.render(
+          <SessionCwdContext.Provider value={winCwd}>
+            <MessageItem msg={shellMsg({ command: RAW })} sessionId="test-session" />
+          </SessionCwdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')).toBeNull();
+      expect(cmdPre()?.textContent).toBe(RAW);
+    } finally {
+      if (origClipboard) Object.defineProperty(navigator, 'clipboard', origClipboard);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
   });
 });

@@ -1,7 +1,7 @@
 /**
  * CyberSlots — 本地局域网部署脚本 (deploy-lan.mjs)
  *
- * 1. 构建 mobile/dist（或复用最新产物）
+ * 1. 按新鲜度（源码 mtime + version.json 的版本号/构建来源）构建或复用 mobile/dist
  * 2. 同步 mobile/dist 至:
  *    - resources/relay-server/mobile
  *    - dist/win-unpacked/resources/relay-server/mobile（若存在）
@@ -16,6 +16,7 @@ import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { collectMobileStaleness } from './mobile-guard.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MOBILE_DIST = path.join(ROOT, 'mobile', 'dist');
 const RELAY_MOBILE_SRC = path.join(ROOT, 'resources', 'relay-server', 'mobile');
@@ -28,15 +29,19 @@ const UNPACKED_DIRS = [
 ];
 
 console.log('== [1/5] 检查/构建移动端产物 ==');
-if (!existsSync(path.join(MOBILE_DIST, 'index.html')) || !existsSync(path.join(MOBILE_DIST, 'version.json'))) {
-  console.log('执行 mobile 构建...');
+// 与 dist.mjs 共用同一份新鲜度判据（mobile-guard）：源码 mtime + version.json 的
+// version / channel 与当前根 package.json / CS_BUILD_CHANNEL 对账，防「复用上一次的
+// local 产物发到 local/release 目标」或「根版本号已 bump 却复用旧版本号 PWA」。
+const staleReason = collectMobileStaleness(ROOT);
+if (staleReason) {
+  console.log(`mobile/dist 需重建（${staleReason}）→ 执行 mobile 构建...`);
   execSync('npm --prefix mobile run build', { cwd: ROOT, stdio: 'inherit' });
 } else {
-  console.log('复用现有 mobile/dist 最新构建产物。');
+  console.log('复用现有 mobile/dist（新鲜度与版本/来源对账一致）。');
 }
 
 const versionJson = JSON.parse(readFileSync(path.join(MOBILE_DIST, 'version.json'), 'utf8'));
-console.log('当前构建时间戳:', versionJson.buildAt);
+console.log(`当前构建信息: version=${versionJson.version} channel=${versionJson.channel} buildAt=${versionJson.buildAt}`);
 
 console.log('\n== [2/5] 同步静态资源至本地局域网中继目录 ==');
 // 同步到 resources/relay-server/mobile
@@ -194,7 +199,22 @@ if (homeRes.ok && homeRes.status === 200) {
 // 测试 version.json
 const verRes = await testGet(`https://127.0.0.1:${RELAY_PORT}/version.json`);
 if (verRes.ok && verRes.status === 200) {
-  console.log(`✓ 局域网版本对账接口正常！返回:`, verRes.body.trim());
+  // 契约 156：/version.json 的 buildAt 必须与本次构建强一致，杜绝「产物拷了旧的/缓存了旧的」撕裂。
+  // 必须 JSON 解析后精确比对且 buildAt 为非空字符串：子串匹配/数字/空白会被误判放行。
+  let remoteBuildAt = '';
+  try {
+    const parsed = JSON.parse(verRes.body);
+    remoteBuildAt = typeof parsed?.buildAt === 'string' ? parsed.buildAt.trim() : '';
+  } catch {
+    /* 解析失败按不一致处理 */
+  }
+  const expectedBuildAt = typeof versionJson.buildAt === 'string' ? versionJson.buildAt.trim() : '';
+  if (expectedBuildAt && remoteBuildAt === expectedBuildAt) {
+    console.log(`✓ 局域网版本对账接口正常（buildAt 一致）！返回:`, verRes.body.trim());
+  } else {
+    console.log(`❌ 局域网 /version.json 与本次构建不一致：期望 buildAt=${expectedBuildAt || '(空)'}，线上返回:`, verRes.body.trim());
+    process.exitCode = 1;
+  }
 } else {
   console.log(`⚠️ 版本接口访问未就绪:`, verRes);
 }
@@ -221,4 +241,6 @@ if (lanCandidates.length === 0) {
     console.log('   （以上地址本机自测未通过；若手机打不开，请检查防火墙与是否同一网段）');
   }
 }
-process.exit(0);
+// 保留前面校验写下的退出码（旧代码无条件 exit(0) 会把 /version.json 不一致等失败吞成成功，
+// 使 deploy-all 的 execSync 继续在版本撕裂的产物上往下部署）。
+process.exit(process.exitCode ?? 0);

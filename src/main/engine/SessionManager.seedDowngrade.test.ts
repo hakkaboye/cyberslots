@@ -24,13 +24,16 @@ vi.mock('./modelContextWindow', () => ({
 }));
 
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
+import { log } from '../log/logger';
 import { PiAdapter } from './pi/PiAdapter';
 import { FakePiChannel } from './pi/fixtures/fakeChannel';
+import { OMP_PLUGIN } from './plugins/omp.plugin';
 import { PI_PLUGIN } from './plugins/pi.plugin';
 import { SessionManager } from './SessionManager';
 import {
   createTestLiveSession,
   createTestSessionManager,
+  hookMethod,
   makeFakeEngineAdapter,
   makeTestSessionMeta,
   sessionManagerSeam,
@@ -256,6 +259,311 @@ describe('Pi 延迟建档与毒 id 防重播 / 防双重种子', () => {
     expect(PI_PLUGIN.isMissingResumeTarget?.('   ')).toBe(true);
     expect(PI_PLUGIN.isMissingResumeTarget?.(join(state.dir, 'missing-pi.jsonl'))).toBe(true);
     expect(PI_PLUGIN.isMissingResumeTarget?.(existing)).toBe(false);
+  });
+
+  function makeOmpTitleSlot(title: string, updatedAt = '2026-12-25T00:49:00.000Z'): string {
+    const base = JSON.stringify({ type: 'title', v: 1, title, source: 'auto', updatedAt, pad: '' });
+    return JSON.stringify({
+      type: 'title',
+      v: 1,
+      title,
+      source: 'auto',
+      updatedAt,
+      pad: ' '.repeat(Math.max(0, 255 - Buffer.byteLength(base, 'utf8'))),
+    });
+  }
+
+  it('★ OMP_PLUGIN.isMissingResumeTarget：仅放行合法 session 头及物理首行合规 19.x title 槽，严拒非法前置/BOM+title', () => {
+    const valid = join(state.dir, 'real-omp.jsonl');
+    const titleFirst = join(state.dir, 'real-omp-19-title-first.jsonl');
+    const titleBlankSession = join(state.dir, 'title-blank-session-omp.jsonl');
+    const blankThenSession = join(state.dir, 'blank-then-session-omp.jsonl');
+    const titleOnly = join(state.dir, 'title-only-omp.jsonl');
+    const titleThenMsg = join(state.dir, 'title-then-msg-omp.jsonl');
+    const badBeforeSession = join(state.dir, 'bad-before-session-omp.jsonl');
+    const bomTitleFirst = join(state.dir, 'bom-title-first-omp.jsonl');
+    const incompleteTitle = join(state.dir, 'incomplete-title-omp.jsonl');
+    const badTitleSource = join(state.dir, 'bad-title-source-omp.jsonl');
+    const titleChangeFirst = join(state.dir, 'title-change-first-omp.jsonl');
+    const sessionInfoFirst = join(state.dir, 'session-info-first-omp.jsonl');
+    const fakePreambleFirst = join(state.dir, 'fake-preamble-first-omp.jsonl');
+    const doubleTitleFirst = join(state.dir, 'double-title-first-omp.jsonl');
+    const blankThenTitle = join(state.dir, 'blank-then-title-omp.jsonl');
+    const nonObjectPrefix = join(state.dir, 'non-object-prefix-omp.jsonl');
+    const bad = join(state.dir, 'bad-omp.jsonl');
+    const empty = join(state.dir, 'empty-omp.jsonl');
+    const titleSlot = makeOmpTitleSlot('排查 OMP 恢复回归');
+    expect(Buffer.byteLength(`${titleSlot}\n`, 'utf8')).toBe(256);
+    const sessionLine = JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: '019c1234-5678-7000-8000-000000000001',
+      timestamp: '2026-12-25T00:49:00.000Z',
+      cwd: state.dir,
+    });
+
+    writeFileSync(valid, '{"type":"session","version":3}\n');
+    writeFileSync(
+      titleFirst,
+      `${titleSlot}\n${sessionLine}\n{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}\n`,
+    );
+    writeFileSync(titleBlankSession, `${titleSlot}\n\n${sessionLine}\n`);
+    writeFileSync(blankThenSession, `\n${sessionLine}\n`);
+    writeFileSync(titleOnly, `${titleSlot}\n`);
+    writeFileSync(
+      titleThenMsg,
+      `${titleSlot}\n{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}\n`,
+    );
+    writeFileSync(badBeforeSession, `{"type":"not-session"}\n${sessionLine}\n`);
+    // OMP updateSessionTitle 从偏移 0 盲覆写 256 字节且 readTextSync 不剥 BOM，故 BOM + title 不可放行给 omp --session
+    writeFileSync(bomTitleFirst, `\uFEFF${titleSlot}\n${sessionLine}\n`);
+    writeFileSync(incompleteTitle, `{"type":"title"}\n${sessionLine}\n`);
+    writeFileSync(
+      badTitleSource,
+      `${JSON.stringify({ type: 'title', v: 1, title: 'x', source: 'other', updatedAt: '2026-12-25T00:49:00.000Z', pad: '' })}\n${sessionLine}\n`,
+    );
+    writeFileSync(
+      titleChangeFirst,
+      `${JSON.stringify({ type: 'title_change', id: 'tc1', parentId: null, title: 'x', source: 'auto' })}\n${sessionLine}\n`,
+    );
+    writeFileSync(sessionInfoFirst, `{"type":"session_info","name":"x"}\n${sessionLine}\n`);
+    writeFileSync(fakePreambleFirst, `{"type":"foo","v":1,"pad":""}\n${sessionLine}\n`);
+    writeFileSync(doubleTitleFirst, `${titleSlot}\n${titleSlot}\n${sessionLine}\n`);
+    writeFileSync(blankThenTitle, `\n${titleSlot}\n${sessionLine}\n`);
+    writeFileSync(nonObjectPrefix, `null\n${sessionLine}\n`);
+    writeFileSync(bad, '{"type":"not-session"}\n');
+    writeFileSync(empty, '');
+
+    expect(OMP_PLUGIN.isMissingResumeTarget?.('', state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.('   ', state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(join(state.dir, 'missing-omp.jsonl'), state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(empty, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(bad, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(titleOnly, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(titleThenMsg, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(badBeforeSession, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(bomTitleFirst, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(incompleteTitle, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(badTitleSource, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(titleChangeFirst, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(sessionInfoFirst, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(fakePreambleFirst, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(doubleTitleFirst, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(blankThenTitle, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(nonObjectPrefix, state.dir)).toBe(true);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(valid, state.dir)).toBe(false);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(titleFirst, state.dir)).toBe(false);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(titleBlankSession, state.dir)).toBe(false);
+    expect(OMP_PLUGIN.isMissingResumeTarget?.(blankThenSession, state.dir)).toBe(false);
+  });
+
+  it('★ OMP 19.x title-first 会话在空闲回收后重开：不误判缺失、保留原 engineSessionId、绝不降级重播历史', async () => {
+    const sm = makeSM();
+    const ompFile = join(state.dir, '2026-12-25T00-49-00-000Z_019c1234-5678-7000-8000-000000000002.jsonl');
+    const titleSlot = makeOmpTitleSlot('旧会话恢复验证');
+    writeFileSync(
+      ompFile,
+      `${titleSlot}\n${JSON.stringify({
+        type: 'session',
+        version: 3,
+        id: '019c1234-5678-7000-8000-000000000002',
+        timestamp: '2026-12-25T00:49:00.000Z',
+        cwd: state.dir,
+      })}\n{"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}}\n`,
+    );
+
+    const seenResumeIds: Array<string | undefined> = [];
+    const it = sessionManagerSeam(sm);
+    let freshCounter = 0;
+    it.setBuildAdapter(async (_meta, resumeSessionId) => {
+      seenResumeIds.push(resumeSessionId);
+      const sessionFile = resumeSessionId ?? join(state.dir, `fresh-omp-${++freshCounter}.jsonl`);
+      return makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: sessionFile }),
+        dispose: async () => undefined,
+      });
+    });
+
+    const meta = metaOf('omp-title-first', {
+      engine: 'omp',
+      cwd: state.dir,
+      engineSessionId: ompFile,
+      contextWindow: 1_000_000,
+    });
+    inject(sm, meta, history());
+
+    await sm.warmUp(meta.id);
+    expect(seenResumeIds).toEqual([ompFile]);
+    expect(meta.engineSessionId).toBe(ompFile);
+    expect(meta.contextSeed).toBeUndefined();
+
+    // 模拟空闲回收后重新打开旧会话
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    await sm.warmUp(meta.id);
+
+    expect(seenResumeIds).toEqual([ompFile, ompFile]);
+    expect(meta.engineSessionId).toBe(ompFile);
+    expect(meta.contextSeed).toBeUndefined();
+    expect(sm.getMessages(meta.id).some((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toBe(false);
+  });
+
+  it('★ OMP 幽灵锚点被清空后启动的新会话尚未落盘（返回空 id）：空闲回收再重开绝不二次降级、绝不重复弹「未能恢复」，且降级 ready 日志如实记 resumed:false', async () => {
+    const sm = makeSM();
+    const logSpy = vi.spyOn(log, 'info');
+    const forwardSpy = hookMethod<[string, EngineEvent], void>(sm, 'forward');
+    try {
+      const ghostFile = join(state.dir, '2026-12-25T05-10-36-356Z_01a2ab9b-ae44-776d-b36f-ad4d3b549d28.jsonl');
+      const seenResumeIds: Array<string | undefined> = [];
+      const it = sessionManagerSeam(sm);
+      it.setBuildAdapter(async (_meta, resumeSessionId) => {
+        seenResumeIds.push(resumeSessionId);
+        // 模拟修复后的 OmpAdapter：新会话文件尚未落盘前 start() 严格返回空串（契约 604）
+        return makeFakeEngineAdapter({
+          start: async () => ({ engineSessionId: '' }),
+          dispose: async () => undefined,
+        });
+      });
+
+      const meta = metaOf('omp-ghost-recovery', {
+        engine: 'omp',
+        cwd: state.dir,
+        engineSessionId: ghostFile,
+        contextWindow: 1_000_000,
+      });
+      inject(sm, meta, history());
+
+      await sm.warmUp(meta.id);
+      expect(seenResumeIds).toEqual([undefined]);
+      expect(meta.engineSessionId).toBeUndefined();
+      expect(
+        forwardSpy.calls.some(
+          ([sid, ev]) => sid === meta.id && ev.type === 'session.meta' && ev.patch.engineSessionId === '',
+        ),
+      ).toBe(true);
+      const readyCalls = logSpy.mock.calls.filter(
+        ([scope, msg, data]) =>
+          scope === 'session' &&
+          msg === 'engine runtime ready' &&
+          (data as Record<string, unknown> | undefined)?.sessionId === meta.id,
+      );
+      expect(readyCalls).toHaveLength(1);
+      expect((readyCalls[0]![2] as Record<string, unknown>).resumed).toBe(false);
+      const noticesAfterFirst = sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'));
+      expect(noticesAfterFirst).toHaveLength(1);
+      const seedAfterFirst = meta.contextSeed;
+      expect(seedAfterFirst).toBeTruthy();
+
+      // 模拟未发消息前空闲回收后再次打开：不得再报「未能恢复」，不得叠种
+      it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+      await sm.warmUp(meta.id);
+      expect(seenResumeIds).toEqual([undefined, undefined]);
+      expect(meta.engineSessionId).toBeUndefined();
+      expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+      expect(meta.contextSeed).toBe(seedAfterFirst);
+    } finally {
+      forwardSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('★ 降级披露公告绝不回流 <history> 种子，重复降级（含存量被污染种子）幂等收敛不堆叠多条「未能恢复」', async () => {
+    const sm = makeSM();
+    const it = sessionManagerSeam(sm);
+    const ghostA = join(state.dir, 'ghost-a.jsonl');
+    const ghostB = join(state.dir, 'ghost-b.jsonl');
+    const ghostC = join(state.dir, 'ghost-c.jsonl');
+    it.setBuildAdapter(async () =>
+      makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: '' }),
+        dispose: async () => undefined,
+      }),
+    );
+
+    const meta = metaOf('omp-dedup-notice', {
+      engine: 'omp',
+      cwd: state.dir,
+      engineSessionId: ghostA,
+      contextWindow: 1_000_000,
+    });
+    inject(sm, meta, history());
+
+    // 第 1 次降级：写出干净种子（不含降级公告）+ 追加 1 条「未能恢复」
+    await sm.warmUp(meta.id);
+    const seed1 = meta.contextSeed ?? '';
+    expect(seed1).toBeTruthy();
+    expect(seed1).not.toContain('未能恢复自己的会话记录');
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 即使此后再次出现失效锚点（无新回合）：seedHistoryFor 必须命中幂等（wrote:false），种子与公告均不增殖
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.engineSessionId = ghostB;
+    await sm.warmUp(meta.id);
+    expect(meta.contextSeed).toBe(seed1);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 存量被旧构建污染的种子（在 </history> 内部夹带了旧公告）：再次降级时应清洗种子，且尾部已有同公告时原位收敛不追加第 2 条
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    const polluted = seed1.replace(
+      '\n</history>',
+      '\n【系统】⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续（3/3 轮历史已重播）\n</history>',
+    );
+    expect(polluted).not.toBe(seed1);
+    meta.contextSeed = polluted;
+    meta.engineSessionId = ghostC;
+    await sm.warmUp(meta.id);
+    expect(meta.contextSeed).toBe(seed1);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 原位 patch 分支：当尾部已有降级公告但明细变化（如旧预算/旧文案）且后面跟着普通系统消息时，原位更新原 id 不追加第 2 条
+    const existingNotice = sm
+      .getMessages(meta.id)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.includes('未能恢复'))!;
+    it.messageStore.patch(meta.id, existingNotice.id, (prev) =>
+      prev.kind === 'system' ? { ...prev, detail: '旧明细占位' } : prev,
+    );
+    it.messageStore.append(meta.id, { kind: 'system', id: 'other-sys-tail', turnId: -1, text: 'MCP 注入面降级', createdAt: 999 });
+    const patchedForwardSpy = hookMethod<[string, UnifiedMessage, string | null], void>(sm, 'forwardPatchedMessage');
+    try {
+      it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+      meta.contextSeed = polluted;
+      meta.engineSessionId = join(state.dir, 'ghost-patch.jsonl');
+      await sm.warmUp(meta.id);
+      const afterPatchNotices = sm
+        .getMessages(meta.id)
+        .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.includes('未能恢复'));
+      expect(afterPatchNotices).toHaveLength(1);
+      expect(afterPatchNotices[0]!.id).toBe(existingNotice.id);
+      expect(afterPatchNotices[0]!.detail).not.toBe('旧明细占位');
+      expect(patchedForwardSpy.calls.some(([sid, msg]) => sid === meta.id && msg.id === existingNotice.id)).toBe(true);
+    } finally {
+      patchedForwardSpy.mockRestore();
+    }
+
+    // 跨引擎切换分割线 ⇄ 边界：绝不越过 ⇄ 改写切换前的旧引擎降级公告，应在分割线下方新增
+    it.messageStore.append(meta.id, {
+      kind: 'system',
+      id: 'switch-div-1',
+      turnId: -1,
+      text: '⇄ Oh My Pi → Claude Code',
+      createdAt: 1000,
+    });
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.contextSeed = undefined;
+    meta.engineSessionId = join(state.dir, 'ghost-after-switch.jsonl');
+    await sm.warmUp(meta.id);
+    const noticesAfterSwitch = sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'));
+    expect(noticesAfterSwitch).toHaveLength(2);
+    expect(noticesAfterSwitch[0]!.id).toBe(existingNotice.id);
+
+    // 发生真实新回合后若再次降级：允许追加新的披露公告（不误吞跨回合真实降级）
+    it.messageStore.append(meta.id, userMsg(99));
+    it.messageStore.append(meta.id, textMsg(99));
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.contextSeed = undefined;
+    meta.engineSessionId = join(state.dir, 'ghost-after-turn.jsonl');
+    await sm.warmUp(meta.id);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(3);
+    expect(meta.contextSeed).not.toContain('未能恢复自己的会话记录');
   });
 
   it('★ 切入 Pi → 休眠回收 → 再次 warmUp（未发首条消息前）：绝不落假 engineSessionId、绝不报 pi-resume-missing、种子不翻倍', async () => {

@@ -1,18 +1,19 @@
 /**
- * BuiltinMcpHttpGateway — 共享宿主引擎（OpenCode / DSH）的单一标准 MCP Streamable HTTP 网关。
+ * BuiltinMcpHttpGateway — 共享宿主引擎（OpenCode / DSH）与直连引擎（Pi / Antigravity /
+ * Claude / Codex）的单一标准 MCP Streamable HTTP 网关。
  *
  * 设计契约（两轮架构审定收口）：
- *   1. **只服务 4 路内置 CyberSlots MCP**（`cyberslots-browser` / `cyberslots-computer` /
- *      `cyberslots-agents` / `cyberslots-sessions`），用户外部 MCP 走引擎原生客户端直连；
+ *   1. **只服务内置 CyberSlots MCP**（`cyberslots-browser` / `cyberslots-computer` /
+ *      `cyberslots-agents` / `cyberslots-sessions` / `cyberslots-terminal`），用户外部 MCP 走引擎原生客户端直连；
  *   2. **极简标准 MCP Streamable HTTP**：POST JSON-RPC 2.0（`application/json` 应答 / 通知 202），
- *      GET & DELETE 明确回 `405 Method Not Allowed`（OpenCode 2.6.5 与 DSH `@modelcontextprotocol/client@2.2.0`
- *      均原生兼容无 `Mcp-Session-Id` + GET 405）；
- *   3. **`server.requestTimeout = 0`**（防 Node 24 默认 300s 提前杀掉 3600s `agent_wait` 长阻塞，Blocker 9）；
+ *      GET & DELETE 先鉴权（401）再回 `405 Method Not Allowed`（兼容无 `Mcp-Session-Id` + GET 405）；
+ *   3. **`server.requestTimeout = 0` & `keepAliveTimeout = 65_000`**（防 Node 24 默认 300s 提前杀掉
+ *      3600s `agent_wait` 长阻塞，同时保连接复用，Blocker 9）；
  *   4. **最外层 HTTP 独占 `onDeliverySettled` 终局写权**（经 `mcpCallKernel` 绑定 `DeliveryLatch` +
  *      `bindHttpDeliveryLifecycle`，禁读 `req.destroyed`，仅 `res.end` 且 `writableFinished` 才 `true`，契约 641 / 714）；
  *   5. **有界关闭**：`close()` 先 abort 全部在途调用，再关监听并在短宽限后销毁残余 socket，绝不被长连接卡死（P0-5）。
  *
- * 叶子边界：不 import electron / SessionManager / 具体引擎适配器。
+ * 叶子边界（D17）：通过 `McpGatewayAuthorizer` 依赖倒置解耦，不 import electron / engine / 具体适配器。
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -28,19 +29,65 @@ import {
   readHttpBody,
 } from './mcpCallKernel';
 import { log } from '../log/logger';
-import type { SessionMcpRouter, SharedMcpEngineId } from '../engine/mcp/SessionMcpRouter';
 
-const GATEWAY_ROUTE_RE = /^\/mcp\/(opencode|dsh)\/([^/?#]+)$/;
+export type SharedMcpEngineId = 'opencode' | 'dsh';
+
+export type GatewayRoute =
+  | { readonly kind: 'shared'; readonly engine: SharedMcpEngineId; readonly serverName: string }
+  | { readonly kind: 'direct'; readonly serverName: string };
+
+export type GatewayAuthResult =
+  | {
+      readonly ok: true;
+      /** 鉴权域键（严禁含明文 Bearer token）：
+       *  - shared: `shared:${engine}:${hostGen}`
+       *  - direct: `direct:${tokenId}`（tokenId 为独立 UUID，零凭据暴露） */
+      readonly authScopeKey: string;
+      readonly cancelRequiresSessionId: boolean;
+      readonly instructionsMode: 'initialize' | 'system-prompt';
+      readonly engineForInstructions?: SharedMcpEngineId;
+      /** direct 策略热禁用标记（不发 401，供 resources/read 等只读入口识别）。 */
+      readonly policyDisabled?: boolean;
+    }
+  | { readonly ok: false };
+
+export type GatewayBeginCallResult =
+  | {
+      readonly ok: true;
+      readonly cyberslotsSessionId: string;
+      readonly authScopeKey: string;
+      readonly engineSessionId?: string;
+      readonly callId: string;
+      readonly controller: AbortController;
+      readonly release: () => void;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403;
+      readonly code: 'unauthorized' | 'missing_session_id' | 'session_not_registered' | 'server_denied';
+      readonly message: string;
+    };
+
+export interface McpGatewayAuthorizer {
+  authorizeGateway(route: GatewayRoute, token: string): GatewayAuthResult;
+  beginGatewayCall(input: {
+    route: GatewayRoute;
+    token: string;
+    claimedEngineSessionId?: string;
+  }): GatewayBeginCallResult;
+  /** 网关 doClose() 关停前必须先中止全部在途调用（契约 854）。 */
+  abortAllInFlight(): void;
+}
+
+const SHARED_GATEWAY_ROUTE_RE = /^\/mcp\/(opencode|dsh)\/([^/?#]+)$/;
+const DIRECT_GATEWAY_ROUTE_RE = /^\/mcp\/session\/([^/?#]+)$/;
 const OPENCODE_SESSION_META_KEY = 'ai.opencode/sessionID';
 const DSH_SESSION_HEADER = 'x-cyberslots-dsh-session';
 const DEFAULT_CLOSE_GRACE_MS = 250;
-const CANCEL_REQUIRES_SESSION_ID: Record<SharedMcpEngineId, boolean> = {
-  opencode: false,
-  dsh: true,
-};
+const GATEWAY_KEEP_ALIVE_TIMEOUT_MS = 65_000;
 
 export interface BuiltinMcpHttpGatewayOptions {
-  readonly router: SessionMcpRouter;
+  readonly router: McpGatewayAuthorizer;
   /** 按 `(providerId, engine)` 渲染标准 MCP `initialize.result.instructions`（与 contextSeed 同源）。 */
   readonly renderInstructions?: (providerId: string, engine: SharedMcpEngineId) => string;
   /** 关闭时销毁残余长连接 socket 的宽限（ms，单测可设极小值）。 */
@@ -86,12 +133,39 @@ function extractClaimedEngineSessionId(
   return CLAIMED_SESSION_EXTRACTORS[engine](req, params);
 }
 
+function parseGatewayRoute(urlPath: string): GatewayRoute | 'bad_server_name' | undefined {
+  const sharedMatch = SHARED_GATEWAY_ROUTE_RE.exec(urlPath);
+  if (sharedMatch) {
+    try {
+      return {
+        kind: 'shared',
+        engine: sharedMatch[1] as SharedMcpEngineId,
+        serverName: decodeURIComponent(sharedMatch[2]!),
+      };
+    } catch {
+      return 'bad_server_name';
+    }
+  }
+  const directMatch = DIRECT_GATEWAY_ROUTE_RE.exec(urlPath);
+  if (directMatch) {
+    try {
+      return {
+        kind: 'direct',
+        serverName: decodeURIComponent(directMatch[1]!),
+      };
+    } catch {
+      return 'bad_server_name';
+    }
+  }
+  return undefined;
+}
+
 interface InFlightGatewayRpc {
   readonly callId: string;
-  readonly engine: SharedMcpEngineId;
-  readonly hostGen: number;
+  readonly routeKind: GatewayRoute['kind'];
+  readonly authScopeKey: string;
   readonly serverName: string;
-  readonly engineSessionId: string;
+  readonly engineSessionId?: string;
   readonly jsonRpcId: string | number;
   readonly cancel: () => void;
 }
@@ -126,6 +200,10 @@ export class BuiltinMcpHttpGateway {
 
   unregisterServer(serverName: string): void {
     this.serversByName.delete(serverName);
+  }
+
+  getServer(serverName: string): BuiltinMcpGatewayServer | undefined {
+    return this.serversByName.get(serverName);
   }
 
   listRegisteredServers(): BuiltinMcpGatewayServer[] {
@@ -206,6 +284,7 @@ export class BuiltinMcpHttpGateway {
     // Node 24 默认 requestTimeout = 300s，会先于 3600s 杀掉 agent_wait 长阻塞（Blocker 9）。
     server.requestTimeout = 0;
     server.headersTimeout = 60_000;
+    server.keepAliveTimeout = GATEWAY_KEEP_ALIVE_TIMEOUT_MS;
     server.on('connection', (sock) => {
       this.sockets.add(sock);
       sock.once('close', () => this.sockets.delete(sock));
@@ -255,28 +334,24 @@ export class BuiltinMcpHttpGateway {
         return;
       }
 
-      const match = GATEWAY_ROUTE_RE.exec(urlPath);
-      if (!match) {
+      const route = parseGatewayRoute(urlPath);
+      if (!route) {
         res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not_found"}');
         return;
       }
-      const engine = match[1] as SharedMcpEngineId;
-      let serverName: string;
-      try {
-        serverName = decodeURIComponent(match[2]!);
-      } catch {
+      if (route === 'bad_server_name') {
         res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":"bad_server_name"}');
         return;
       }
 
       const token = bearerTokenOf(req);
-      const hostGen = this.opts.router.validateHostToken(engine, token);
-      if (hostGen === undefined) {
+      const auth = this.opts.router.authorizeGateway(route, token);
+      if (!auth.ok) {
         res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
         return;
       }
 
-      // Streamable HTTP 极简无状态模式：GET SSE 与 DELETE 均回 405，客户端按规范正常退回 POST-only。
+      // Streamable HTTP 极简无状态模式：GET SSE 与 DELETE 均在鉴权后回 405（未授权恒 401，契约 854）。
       if (req.method === 'GET' || req.method === 'DELETE') {
         res.writeHead(405, { allow: 'POST', 'content-type': 'application/json' }).end('{"error":"method_not_allowed"}');
         return;
@@ -286,7 +361,7 @@ export class BuiltinMcpHttpGateway {
         return;
       }
 
-      const server = this.serversByName.get(serverName);
+      const server = this.serversByName.get(route.serverName);
       if (!server) {
         res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"unknown_mcp_server"}');
         return;
@@ -328,14 +403,17 @@ export class BuiltinMcpHttpGateway {
       //   · 其余通知（如 `notifications/initialized`）统一回 202 Accepted。
       if (id === undefined || id === null) {
         if (method === 'notifications/cancelled') {
-          this.handleCancelledNotification(req, engine, hostGen, server.serverName, params);
+          this.handleCancelledNotification(req, route, auth, server.serverName, params);
         }
         res.writeHead(202).end();
         return;
       }
 
       if (method === 'initialize') {
-        const instructions = this.opts.renderInstructions?.(server.id, engine)?.trim();
+        const instructions =
+          auth.instructionsMode === 'initialize' && auth.engineForInstructions
+            ? this.opts.renderInstructions?.(server.id, auth.engineForInstructions)?.trim()
+            : undefined;
         const result: Record<string, unknown> = {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {}, resources: {} },
@@ -381,12 +459,15 @@ export class BuiltinMcpHttpGateway {
 
       if (method === 'resources/read') {
         const uri = typeof params?.uri === 'string' && params.uri ? params.uri : `cyberslots://${server.id}/status`;
+        const text = auth.policyDisabled
+          ? `${server.serverName} MCP server is currently disabled for this session.`
+          : `${server.serverName} MCP server online; see tools/list.`;
         res.writeHead(200, { 'content-type': 'application/json' }).end(
           JSON.stringify({
             jsonrpc: '2.0',
             id,
             result: {
-              contents: [{ uri, mimeType: 'text/plain', text: `${server.serverName} MCP server online; see tools/list.` }],
+              contents: [{ uri, mimeType: 'text/plain', text }],
             },
           }),
         );
@@ -400,8 +481,20 @@ export class BuiltinMcpHttpGateway {
         return;
       }
 
+      if (method === 'server/discover') {
+        // 某些 MCP 客户端（如 Antigravity / 新版 SDK）握手前会探测 server/discover；标准回 -32601 且零 warn 噪音。
+        res.writeHead(200, { 'content-type': 'application/json' }).end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            error: { code: -32601, message: 'Method not found: server/discover' },
+          }),
+        );
+        return;
+      }
+
       if (method === 'tools/call') {
-        await this.handleToolsCall(req, res, engine, token, server, id, params);
+        await this.handleToolsCall(req, res, route, token, server, id, params);
         return;
       }
 
@@ -425,7 +518,7 @@ export class BuiltinMcpHttpGateway {
   private async handleToolsCall(
     req: IncomingMessage,
     res: ServerResponse,
-    engine: SharedMcpEngineId,
+    route: GatewayRoute,
     token: string,
     server: BuiltinMcpGatewayServer,
     id: string | number,
@@ -439,16 +532,17 @@ export class BuiltinMcpHttpGateway {
       return;
     }
 
-    const claimedEngineSessionId = extractClaimedEngineSessionId(engine, req, params);
-    const admission = this.opts.router.beginCall({
-      engine,
+    const claimedEngineSessionId =
+      route.kind === 'shared' ? extractClaimedEngineSessionId(route.engine, req, params) : undefined;
+    const admission = this.opts.router.beginGatewayCall({
+      route,
       token,
       claimedEngineSessionId,
-      serverName: server.serverName,
     });
     if (!admission.ok) {
-      log.warn('mcp.gateway', 'shared MCP tool call denied (fail-closed)', {
-        engine,
+      log.warn('mcp.gateway', `${route.kind} MCP tool call denied (fail-closed)`, {
+        routeKind: route.kind,
+        ...(route.kind === 'shared' ? { engine: route.engine } : {}),
         server: server.serverName,
         tool: toolName,
         code: admission.code,
@@ -468,7 +562,7 @@ export class BuiltinMcpHttpGateway {
       return;
     }
 
-    const { binding, callId, controller, release } = admission;
+    const { cyberslotsSessionId, authScopeKey, engineSessionId, callId, controller, release } = admission;
     const latch = createDeliveryLatch();
     const delivery = bindHttpDeliveryLifecycle(req, res, latch, () => controller.abort());
     let writingResponse = false;
@@ -480,10 +574,10 @@ export class BuiltinMcpHttpGateway {
     controller.signal.addEventListener('abort', onAbort, { once: true });
     const rpcEntry: InFlightGatewayRpc = {
       callId,
-      engine,
-      hostGen: binding.hostGen,
+      routeKind: route.kind,
+      authScopeKey,
       serverName: server.serverName,
-      engineSessionId: binding.engineSessionId,
+      ...(engineSessionId !== undefined ? { engineSessionId } : {}),
       jsonRpcId: id,
       cancel: () => {
         latch.settle(false);
@@ -512,7 +606,7 @@ export class BuiltinMcpHttpGateway {
 
     try {
       const result = await invokeWithAbort(
-        server.execute(binding.cyberslotsSessionId, toolName, normArgs, {
+        server.execute(cyberslotsSessionId, toolName, normArgs, {
           callId,
           signal: controller.signal,
           onDeliverySettled: (cb) => latch.onDeliverySettled(cb),
@@ -563,19 +657,38 @@ export class BuiltinMcpHttpGateway {
 
   private handleCancelledNotification(
     req: IncomingMessage,
-    engine: SharedMcpEngineId,
-    hostGen: number,
+    route: GatewayRoute,
+    auth: Extract<GatewayAuthResult, { ok: true }>,
     serverName: string,
     params: Record<string, unknown> | undefined,
   ): void {
     const rawReqId = params?.requestId;
     if (typeof rawReqId !== 'string' && typeof rawReqId !== 'number') return;
-    const claimedSid = extractClaimedEngineSessionId(engine, req, params);
-    if (CANCEL_REQUIRES_SESSION_ID[engine] && !claimedSid) return;
+    if (route.kind === 'direct') {
+      // direct 路由严禁提取 claimedSid，仅凭鉴权域 tokenId + serverName + 严格 JSON-RPC id === 1:1 精确命中。
+      const matches = [...this.inFlightRpc].filter(
+        (entry) =>
+          entry.routeKind === 'direct' &&
+          entry.authScopeKey === auth.authScopeKey &&
+          entry.serverName === serverName &&
+          entry.jsonRpcId === rawReqId,
+      );
+      if (matches.length !== 1) return;
+      const target = matches[0]!;
+      log.info('mcp.gateway', 'direct MCP tool call cancelled via notifications/cancelled', {
+        server: serverName,
+        requestId: rawReqId,
+        callId: target.callId,
+      });
+      target.cancel();
+      return;
+    }
+    const claimedSid = extractClaimedEngineSessionId(route.engine, req, params);
+    if (auth.cancelRequiresSessionId && !claimedSid) return;
     const matches = [...this.inFlightRpc].filter(
       (entry) =>
-        entry.engine === engine &&
-        entry.hostGen === hostGen &&
+        entry.routeKind === 'shared' &&
+        entry.authScopeKey === auth.authScopeKey &&
         entry.serverName === serverName &&
         entry.jsonRpcId === rawReqId &&
         (!claimedSid || entry.engineSessionId === claimedSid),
@@ -585,7 +698,7 @@ export class BuiltinMcpHttpGateway {
     if (matches.length !== 1) {
       if (matches.length > 1) {
         log.warn('mcp.gateway', 'ambiguous notifications/cancelled skipped (multiple matching in-flight ids)', {
-          engine,
+          engine: route.engine,
           server: serverName,
           requestId: rawReqId,
           matchCount: matches.length,
@@ -595,7 +708,7 @@ export class BuiltinMcpHttpGateway {
     }
     const target = matches[0]!;
     log.info('mcp.gateway', 'shared MCP tool call cancelled via notifications/cancelled', {
-      engine,
+      engine: route.engine,
       server: serverName,
       requestId: rawReqId,
       callId: target.callId,

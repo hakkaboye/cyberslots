@@ -31,7 +31,7 @@ function sameKimiCatalog(
 export function syncKimiRuntimeCatalog(set: ChatSetFn, catalog: readonly KimiCatalogModel[] | undefined): void {
   if (!catalog?.length) return;
   set((state) => {
-    if (sameKimiCatalog(state.kimiCatalog ?? [], catalog)) return {};
+    if (sameKimiCatalog(state.kimiCatalog ?? [], catalog)) return state;
     runtimeCatalogRevision += 1;
     return { kimiCatalog: [...catalog], kimiCatalogError: undefined, kimiCatalogLoading: false };
   });

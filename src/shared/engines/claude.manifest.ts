@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const CLAUDE_MANIFEST = {
   id: 'claude',
+  kind: 'builtin',
   label: 'Claude Code',
   shortLabel: 'Claude Code',
   tier: 1,
@@ -18,6 +19,7 @@ export const CLAUDE_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live-pending',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'claude-aliases',
   effortStrategy: 'claude-static',
   effortControl: 'pill-follow-default',

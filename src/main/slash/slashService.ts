@@ -43,8 +43,10 @@
  * 同名同类去重：项目级优先于全局（覆盖语义）；多级项目目录近 cwd 者优先。
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
-import { readdir, readFile, realpath } from 'node:fs/promises';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { access, open, readdir, realpath, stat } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { app } from 'electron';
@@ -74,6 +76,90 @@ const SKIP_DESCEND = new Set(['references', 'scripts', 'assets', 'node_modules']
 const MAX_DEPTH = 2;
 /** 项目级目录链级数上限（git 根 → cwd 通常 1-3 级，防御过深嵌套拖慢扫描）。 */
 const MAX_PROJECT_LEVELS = 6;
+/** 项目链与扫描结果 TTL 缓存（30s，写入 skill 或 session.changesInvalidated 立即失效）。 */
+const SLASH_CACHE_TTL_MS = 30_000;
+const SLASH_CACHE_MAX_ENTRIES = 64;
+
+/** 有界 LRU+TTL 存储（构造期强制容量上限，避免顶层无界 Map）。 */
+class BoundedTtlEntries<V extends { at: number }> {
+  private readonly store = new Map<string, V>();
+
+  constructor(
+    private readonly maxEntries: number,
+    private readonly ttlMs: number,
+  ) {}
+
+  get(key: string, now: number): V | undefined {
+    const hit = this.store.get(key);
+    if (!hit) return undefined;
+    if (now - hit.at >= this.ttlMs) {
+      this.store.delete(key);
+      return undefined;
+    }
+    return hit;
+  }
+
+  set(key: string, value: V): void {
+    this.store.delete(key);
+    this.store.set(key, value);
+    while (this.store.size > this.maxEntries) {
+      const oldest = this.store.keys().next().value;
+      if (oldest === undefined) break;
+      this.store.delete(oldest);
+    }
+  }
+
+  deleteWhere(pred: (key: string, value: V) => boolean): void {
+    for (const [k, v] of this.store) {
+      if (pred(k, v)) this.store.delete(k);
+    }
+  }
+
+  clear(): void {
+    this.store.clear();
+  }
+}
+
+const projectDirsMemo = new BoundedTtlEntries<{ at: number; dirs: string[] }>(
+  SLASH_CACHE_MAX_ENTRIES,
+  SLASH_CACHE_TTL_MS,
+);
+const scanAllMemo = new BoundedTtlEntries<{ at: number; cwd: string; extraRoots: string[]; items: SlashItem[] }>(
+  SLASH_CACHE_MAX_ENTRIES,
+  SLASH_CACHE_TTL_MS,
+);
+let slashCacheGen = 0;
+
+/** 按 root（或全局）使斜线扫描缓存失效（`skillService` 写盘与 `session.changesInvalidated` 调用）。 */
+export function invalidateSlashScanCache(root?: string): void {
+  slashCacheGen += 1;
+  if (!root) {
+    projectDirsMemo.clear();
+    scanAllMemo.clear();
+    return;
+  }
+  projectDirsMemo.deleteWhere((k, v) => isSamePath(k, root) || v.dirs.some((d) => isSamePath(d, root)));
+  scanAllMemo.deleteWhere(
+    (_k, v) =>
+      Boolean(v.cwd && (isSamePath(v.cwd, root) || isPathWithinIdentity(root, v.cwd) || isPathWithinIdentity(v.cwd, root))) ||
+      v.extraRoots.some((r) => isSamePath(r, root)),
+  );
+}
+
+export function resetSlashScanCacheForTest(): void {
+  slashCacheGen += 1;
+  projectDirsMemo.clear();
+  scanAllMemo.clear();
+}
+
+async function pathExistsAsync(p: string): Promise<boolean> {
+  try {
+    await access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** Claude Code 内置斜杠能力缓存（来自真实 init.slash_commands / commands.update），
  *  避免把引擎内置项写死在代码里。首次需要 Claude 会话 init 后生成。 */
@@ -169,38 +255,56 @@ interface Root {
  */
 
 /**
- * 项目级扫描目录链：git 根 → cwd 每一级，**按离 cwd 由近到远返回**（scanAll
- * first-seen 去重时近者优先）。无 git 根时仅 cwd（claude 2.1.220 实测：非
- * git 父目录的 .claude 不被加载；kimi findProjectRoot 无 .git 退回 cwd）。
+ * 项目级扫描目录链（异步 + 30s 缓存）：git 根 → cwd 每一级，**按离 cwd 由近到远返回**。
  */
-function projectDirs(cwd: string): string[] {
+async function projectDirsAsync(cwd: string, fresh = false): Promise<string[]> {
+  if (!cwd) return [];
+  const now = Date.now();
+  if (!fresh) {
+    const hit = projectDirsMemo.get(cwd, now);
+    if (hit) return hit.dirs;
+  }
+  const gen = slashCacheGen;
   const chain: string[] = [];
   let cur = cwd;
+  let result: string[] | undefined;
   for (let i = 0; i < 64; i++) {
     chain.unshift(cur);
-    if (existsSync(join(cur, '.git'))) break; // .git 可为文件（worktree/submodule）
+    if (await pathExistsAsync(join(cur, '.git'))) break;
     const parent = dirname(cur);
-    if (parent === cur) return [cwd];
+    if (parent === cur) {
+      result = [cwd];
+      break;
+    }
     cur = parent;
   }
-  return chain.reverse().slice(0, MAX_PROJECT_LEVELS);
+  const dirs = result ?? chain.reverse().slice(0, MAX_PROJECT_LEVELS);
+  if (gen === slashCacheGen) {
+    projectDirsMemo.set(cwd, { at: now, dirs });
+  }
+  return dirs;
 }
 
-function scanRoots(
+async function scanRoots(
   cwd: string,
   extraRoots: string[] = [],
   engine?: EngineId,
-): { skills: Root[]; commands: Root[] } {
+  fresh = false,
+): Promise<{ skills: Root[]; commands: Root[]; gitRoot?: string }> {
   const codexHome = codexHomeDir();
   const kimiHome = kimiHomeDir();
   const ocHome = join(homedir(), '.config', 'opencode');
-  // opencode home 级配置目录（源码 config/paths.ts 的 ~/.opencode 上溯项）。
   const ocHomeAlt = join(homedir(), '.opencode');
   const claudeHome = claudeConfigDir();
-  const skills: Root[] = [
+  const policy = engine ? (ENGINE_MANIFESTS[engine].slashPolicy as SlashEnginePolicy) : undefined;
+  const keepEngine = (e: SlashItem['engine']): boolean => {
+    if (!engine || policy?.hideAllScanned) return true;
+    if (e === 'generic') return !policy?.hideGenericSkills;
+    return e === engine;
+  };
+  const allSkills: Root[] = [
     { dir: join(codexHome, 'skills'), engine: 'codex', scope: 'global' },
     { dir: join(kimiHome, 'skills'), engine: 'kimi', scope: 'global' },
-    // opencode 单复数都扫（源码 OPENCODE_SKILL_PATTERN = "{skill,skills}"）。
     { dir: join(ocHome, 'skills'), engine: 'opencode', scope: 'global' },
     { dir: join(ocHome, 'skill'), engine: 'opencode', scope: 'global' },
     { dir: join(ocHomeAlt, 'skills'), engine: 'opencode', scope: 'global' },
@@ -208,25 +312,21 @@ function scanRoots(
     { dir: join(claudeHome, 'skills'), engine: 'claude', scope: 'global' },
     { dir: join(homedir(), '.agents', 'skills'), engine: 'generic', scope: 'global' },
   ];
-  const commands: Root[] = [
+  const allCommands: Root[] = [
     { dir: join(codexHome, 'prompts'), engine: 'codex', scope: 'global' },
-    // opencode 两种拼写都扫（commands 现行 / command 历史）。
     { dir: join(ocHome, 'commands'), engine: 'opencode', scope: 'global' },
     { dir: join(ocHome, 'command'), engine: 'opencode', scope: 'global' },
     { dir: join(ocHomeAlt, 'commands'), engine: 'opencode', scope: 'global' },
     { dir: join(ocHomeAlt, 'command'), engine: 'opencode', scope: 'global' },
     { dir: join(claudeHome, 'commands'), engine: 'claude', scope: 'global' },
   ];
+  let gitRoot: string | undefined;
   if (cwd) {
-    // 项目级：git 根 → cwd 每一级（近 cwd 者排前，first-seen 去重近者优先）。
-    const dirs = projectDirs(cwd);
-    const gitRoot = dirs[dirs.length - 1]!; // 链尾 = git 根（无 git 根时 = cwd）
+    const dirs = await projectDirsAsync(cwd, fresh);
+    gitRoot = dirs[dirs.length - 1];
     for (const dir of dirs) {
-      skills.push(
+      allSkills.push(
         { dir: join(dir, '.codex', 'skills'), engine: 'codex', scope: 'project' },
-        // kimi 项目技能只认 git 根单级（scanner.ts findProjectRoot 单根，
-        // PROJECT_BRAND_DIRS 锚定该根）——中间层的 .kimi-code/skills 引擎
-        // 不加载，扫了就是幽灵入口。
         ...(dir === gitRoot
           ? [{ dir: join(dir, '.kimi-code', 'skills'), engine: 'kimi', scope: 'project' } as Root]
           : []),
@@ -235,7 +335,7 @@ function scanRoots(
         { dir: join(dir, '.claude', 'skills'), engine: 'claude', scope: 'project' },
         { dir: join(dir, '.agents', 'skills'), engine: 'generic', scope: 'project' },
       );
-      commands.push(
+      allCommands.push(
         { dir: join(dir, '.codex', 'prompts'), engine: 'codex', scope: 'project' },
         { dir: join(dir, '.opencode', 'commands'), engine: 'opencode', scope: 'project' },
         { dir: join(dir, '.opencode', 'command'), engine: 'opencode', scope: 'project' },
@@ -243,21 +343,19 @@ function scanRoots(
       );
     }
   }
-  // 额外工作区根（多根会话的其余根）：仅对「实测会从额外根加载技能」的引擎
-  // 扫描（登记表见 MULTI_ROOT_SKILL_SUBDIRS）。**严格单级、不上溯祖先** ——
-  // claude `--add-dir` 实测只加载该目录自身的 .claude/*，祖先层不加载（上溯
-  // 会把引擎没加载的条目摆进菜单 = 幽灵入口）。**不扫 .agents/skills** ——
-  // claude 不认该根（实测 dsh 型目录 14 个技能对 claude 完全不可见），扫了
-  // 就是一批点击即报错的幽灵。
   const subdirs = engine ? engineManifest(engine)?.multiRootSkillSubdirs : undefined;
   if (engine && subdirs && extraRoots.length) {
     for (const root of extraRoots) {
       if (!root || isSamePath(root, cwd)) continue;
-      skills.push({ dir: join(root, subdirs.skills), engine, scope: 'project' });
-      commands.push({ dir: join(root, subdirs.commands), engine, scope: 'project' });
+      allSkills.push({ dir: join(root, subdirs.skills), engine, scope: 'project' });
+      allCommands.push({ dir: join(root, subdirs.commands), engine, scope: 'project' });
     }
   }
-  return { skills, commands };
+  return {
+    skills: allSkills.filter((r) => keepEngine(r.engine)),
+    commands: policy?.hideAllScanned ? [] : allCommands.filter((r) => keepEngine(r.engine)),
+    gitRoot,
+  };
 }
 
 /**
@@ -295,10 +393,12 @@ export async function listSlashItems(
   pushed?: SlashCommandInfo[],
   managedRoot?: string,
   extraRoots: string[] = [],
+  opts?: { fresh?: boolean },
 ): Promise<SlashItem[]> {
-  const all = await scanAll(cwd, extraRoots, engine);
+  const fresh = opts?.fresh === true;
+  const all = await scanAll(cwd, extraRoots, engine, fresh);
   // kimi 的项目级 generic 收窄需要 git 根基准（visible 第三参）。
-  const dirs = cwd ? projectDirs(cwd) : [];
+  const dirs = cwd ? await projectDirsAsync(cwd, fresh) : [];
   const gitRoot = dirs[dirs.length - 1];
   // 可见展示列表：本会话引擎 + generic；同名同类去重（项目级覆盖全局）。
   const visibleAll = all.filter((item) => visible(item, engine, gitRoot));
@@ -354,22 +454,48 @@ async function markManaged(items: SlashItem[], managedRoot: string): Promise<voi
 
 /** stat 跟随 symlink 判目录（readdir Dirent 是 lstat 语义：投影 symlink 的
  *  isDirectory() 为 false，需 stat 跟随才能下钻到 SKILL.md）。 */
-function statIsDir(p: string): boolean {
+async function statIsDirAsync(p: string): Promise<boolean> {
   try {
-    return statSync(p).isDirectory();
+    return (await stat(p)).isDirectory();
   } catch {
     return false;
   }
 }
 
-/** 扫描全部根（不受可见性过滤），项目级排前—供去重与来源回贴共用。 */
-async function scanAll(cwd: string, extraRoots: string[] = [], engine?: EngineId): Promise<SlashItem[]> {
-  const roots = scanRoots(cwd, extraRoots, engine);
+/** 扫描目标根（30s TTL 缓存，fresh=true 绕过），项目级排前—供去重与来源回贴共用。 */
+async function scanAll(
+  cwd: string,
+  extraRoots: string[] = [],
+  engine?: EngineId,
+  fresh = false,
+): Promise<SlashItem[]> {
+  const normCwd = cwd ? cwd.replace(/\\/g, '/').replace(/\/+$/, '') : '';
+  const normExtra = [...extraRoots].filter(Boolean).map((r) => r.replace(/\\/g, '/').replace(/\/+$/, '')).sort();
+  const key = [
+    engine ?? '*',
+    homedir(),
+    codexHomeDir(),
+    claudeConfigDir(),
+    kimiHomeDir(),
+    normCwd,
+    normExtra.join('\0'),
+  ].join('\0');
+  const now = Date.now();
+  if (!fresh) {
+    const hit = scanAllMemo.get(key, now);
+    if (hit) return hit.items;
+  }
+  const gen = slashCacheGen;
+  const roots = await scanRoots(cwd, extraRoots, engine, fresh);
   const groups = await Promise.all([
     ...roots.skills.map((r) => scanSkills(r)),
     ...roots.commands.map((r) => scanCommands(r)),
   ]);
-  return groups.flat().sort((a, b) => (a.scope === b.scope ? 0 : a.scope === 'project' ? -1 : 1));
+  const items = groups.flat().sort((a, b) => (a.scope === b.scope ? 0 : a.scope === 'project' ? -1 : 1));
+  if (gen === slashCacheGen) {
+    scanAllMemo.set(key, { at: now, cwd, extraRoots: [...extraRoots], items });
+  }
+  return items;
 }
 
 /**
@@ -795,12 +921,12 @@ function pickRegistryEntry(
   return best;
 }
 
-function localFileExpansionAllowed(
+async function localFileExpansionAllowed(
   item: SlashItem,
   engine: EngineId,
   cwd: string,
   pushed: RegistryCommandInfo | undefined,
-): boolean {
+): Promise<boolean> {
   const policy = ENGINE_MANIFESTS[engine].slashPolicy as SlashEnginePolicy;
   const src = pushed?.source?.trim().toLowerCase();
   if (item.kind === 'skill') {
@@ -817,7 +943,7 @@ function localFileExpansionAllowed(
     return item.kind === 'skill' && isExplicitSkillPushed(pushed);
   }
   if (item.engine !== engine && item.engine !== 'generic') return false;
-  const dirs = cwd ? projectDirs(cwd) : [];
+  const dirs = cwd ? await projectDirsAsync(cwd, true) : [];
   return visible(item, engine, dirs[dirs.length - 1]);
 }
 
@@ -925,6 +1051,7 @@ export async function routeSlashPrompt(
       engineCommands ? [...engineCommands] : undefined,
       undefined,
       extraRoots,
+      { fresh: true },
     );
     const pushedSrc = pushedForGate?.source?.trim().toLowerCase();
     const matchExact = (predicate?: (it: SlashItem) => boolean): SlashItem | undefined =>
@@ -941,7 +1068,7 @@ export async function routeSlashPrompt(
     const expandNativeFile =
       expandForFacts &&
       (delivery.kind === 'expand' || !pushed) &&
-      localFileExpansionAllowed(nativeItem, engine, cwd, pushedForGate);
+      (await localFileExpansionAllowed(nativeItem, engine, cwd, pushedForGate));
     if (nativeItem.kind === 'skill') {
       if (expandNativeFile) {
         const body = await safeReadCommandBody(nativeItem.path);
@@ -968,7 +1095,7 @@ export async function routeSlashPrompt(
     }
     return null;
   }
-  const items = await listSlashItems(cwd, engine, undefined, undefined, extraRoots);
+  const items = await listSlashItems(cwd, engine, undefined, undefined, extraRoots, { fresh: true });
   const canDispatchRegistryCommand =
     capabilityOf(engine, 'commandCatalog')?.state !== 'unsupported' &&
     capabilityOf(engine, 'nativeSlashCommand')?.state === 'native';
@@ -997,7 +1124,7 @@ export async function routeSlashPrompt(
     if (item.kind === 'command') {
       // 有事实/seed 且来源准入：模板客户端全文展开；常规注册表命令不被同名文件顶替。
       if (expandForFacts) {
-        if (item.path && localFileExpansionAllowed(item, engine, cwd, registryEntry)) {
+        if (item.path && (await localFileExpansionAllowed(item, engine, cwd, registryEntry))) {
           const body = await safeReadCommandBody(item.path);
           if (body) return { type: 'text', text: substituteArgs(body, args) };
         }
@@ -1112,7 +1239,7 @@ async function scanSkills(root: Root): Promise<SlashItem[]> {
     if (depth >= MAX_DEPTH) return;
     for (const e of entries) {
       // symlink 指向目录同样下钻（托管 skill 投影 = 引擎目录里的 symlink/junction）。
-      const asDir = e.isDirectory() || (e.isSymbolicLink() && statIsDir(join(dir, e.name)));
+      const asDir = e.isDirectory() || (e.isSymbolicLink() && (await statIsDirAsync(join(dir, e.name))));
       if (!asDir) continue;
       if (SKIP_DESCEND.has(e.name)) continue;
       // 隐藏目录只下钻 codex 根的 .system（codex 内置技能缓存）；kimi 等引擎
@@ -1121,7 +1248,7 @@ async function scanSkills(root: Root): Promise<SlashItem[]> {
       await walk(join(dir, e.name), depth + 1, false);
     }
   }
-  if (existsSync(root.dir)) await walk(root.dir, 0, true);
+  if (await pathExistsAsync(root.dir)) await walk(root.dir, 0, true);
   return out;
 }
 
@@ -1138,7 +1265,7 @@ async function scanCommands(root: Root): Promise<SlashItem[]> {
       return;
     }
     for (const e of entries) {
-      const asDir = e.isDirectory() || (e.isSymbolicLink() && statIsDir(join(dir, e.name)));
+      const asDir = e.isDirectory() || (e.isSymbolicLink() && (await statIsDirAsync(join(dir, e.name))));
       if (asDir) {
         if (e.name.startsWith('.') || depth >= MAX_DEPTH) continue;
         await walk(join(dir, e.name), [...rel, e.name], depth + 1);
@@ -1157,7 +1284,7 @@ async function scanCommands(root: Root): Promise<SlashItem[]> {
       });
     }
   }
-  if (existsSync(root.dir)) await walk(root.dir, [], 0);
+  if (await pathExistsAsync(root.dir)) await walk(root.dir, [], 0);
   return out;
 }
 
@@ -1193,11 +1320,22 @@ async function parseCommandDesc(path: string): Promise<string> {
 }
 
 async function readHead(path: string, cap: number): Promise<string> {
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
   try {
+    fh = await open(path, 'r');
+    const maxBytes = 8192;
+    if (cap <= 0) return '';
+    const buf = Buffer.allocUnsafe(maxBytes);
+    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+    if (bytesRead <= 0) return '';
+    const decoder = new StringDecoder('utf8');
+    const text = decoder.write(buf.subarray(0, bytesRead));
     // 容忍 UTF-8 BOM（Windows 编辑器常见，否则 frontmatter 锚定失败）。
-    return (await readFile(path, 'utf8')).replace(/^﻿/, '').slice(0, cap);
+    return text.replace(/^\ufeff/, '').slice(0, cap);
   } catch {
     return '';
+  } finally {
+    await fh?.close().catch(() => undefined);
   }
 }
 

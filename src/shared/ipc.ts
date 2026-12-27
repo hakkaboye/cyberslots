@@ -5,8 +5,10 @@
  */
 
 import type { DerivedSessionKind } from './sessionPolicy';
+import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
+import type { TurnChangesResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
@@ -25,6 +27,13 @@ import type {
   SessionLinkUiStateSnapshot,
 } from './sessionLink';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
+import type {
+  AdminCustomAcpProfileInput,
+  AdminCustomAcpStoreSnapshot,
+  CustomAcpGroupAnchor,
+  CustomAcpProbeResult,
+  CustomAcpTrustSummary,
+} from './customAcp';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
   AppSettings,
@@ -96,6 +105,24 @@ import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
+import type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+} from './gitShip';
+export type {
+  GitCommitRequest,
+  GitCommitResult,
+  GitPushRequest,
+  GitPushResult,
+  GitShipErrorCode,
+  SessionGitCommitPlan,
+  SessionGitStatus,
+};
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type {
   RaceAdoptStrategy,
@@ -177,6 +204,8 @@ export const IPC = {
   sessionChangesRevertSafety: 'session:changes-revert-safety',
   sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
+  sessionTurnChanges: 'session:turn-changes',
+  sessionTurnFileDiff: 'session:turn-file-diff',
   sessionMessageExists: 'session:message-exists',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
@@ -219,6 +248,10 @@ export const IPC = {
   worktreePendingSummary: 'worktree:pending-summary',
   /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
   worktreeQuickCommit: 'worktree:quick-commit',
+  gitSessionStatus: 'git:session-status',
+  gitCommitPlan: 'git:commit-plan',
+  gitCommit: 'git:commit',
+  gitPush: 'git:push',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
   /** 普通空闲会话派生隔离 worktree（预检 / 派生 / Plan 一键实施）。 */
@@ -339,6 +372,7 @@ export const IPC = {
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
+  antigravityAccountSkipAutoSwitch: 'antigravity:account-skip-auto-switch',
   antigravityAccountLogin: 'antigravity:account-login',
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
   antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
@@ -717,6 +751,15 @@ export const IPC = {
   // --- 语音输入（STT）桌面凭据签发 ---
   sttGetTencentSignedUrl: 'stt:get-tencent-signed-url',
   sttGetVertexToken: 'stt:get-vertex-token',
+  // --- 自定义 ACP CLI 引擎配置管理（仅桌面本地可信 IPC） ---
+  customAcpList: 'custom-acp:list',
+  customAcpUpsert: 'custom-acp:upsert',
+  customAcpDelete: 'custom-acp:delete',
+  customAcpReorder: 'custom-acp:reorder',
+  customAcpSetGroupAnchor: 'custom-acp:set-group-anchor',
+  customAcpProbe: 'custom-acp:probe',
+  customAcpGetTrustSummary: 'custom-acp:get-trust-summary',
+  customAcpUpdated: 'custom-acp:updated',
 } as const;
 
 export interface SessionCreateRequest {
@@ -751,6 +794,8 @@ export interface SessionCreateRequest {
   scheduleAntigravitySlot?: boolean;
   /** 新建 Codex 会话时显式绑定的 `[model_providers.<id>]`（或内置 `'openai'`）；缺省跟随 `config.toml` 默认。 */
   codexProviderId?: string;
+  /** 新建自定义 ACP 会话时显式绑定的本地 profile ID（`engine` 为 custom-acp 时必填）。 */
+  customAcpEngineId?: string;
 }
 
 
@@ -791,7 +836,7 @@ export interface SessionWorkspaceUpdateResult {
   /** 同集合命中多个工作区实体，调用方让用户选择后携带 workspaceId 重试。 */
   ambiguous?: WorkspaceInfo[];
   /** 新增/切换目录未过 trust 门；UI 弹 trust 确认后原参数重试。 */
-  untrusted?: { engine: EngineId; cwd: string };
+  untrusted?: { engine: EngineId; cwd: string; profileId?: string };
 }
 
 
@@ -875,6 +920,16 @@ export interface WorktreeMergePrecheckEntry {
    *  已跟踪修改）：不阻断 —— finalize 走「临时 stash → ff → apply 恢复」自动
    *  通道（行级冲突全回滚），面板如实披露将临时收起。 */
   baseAutoStashFiles?: string[];
+  /** 可选扩展字段（供统一 GitBranchChip 与推送感知复用，全部可选兼容旧宿主与移动端夹具）。 */
+  currentBranch?: string;
+  dirtyCount?: number;
+  pushAhead?: number;
+  pushBehind?: number;
+  hasUpstream?: boolean;
+  upstreamRemote?: string;
+  upstreamBranch?: string;
+  hasLocalCommit?: boolean;
+  pushMismatch?: boolean;
 }
 
 /** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
@@ -965,7 +1020,12 @@ export interface WorktreeQuickCommitEntry {
    *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
   status: 'done' | 'noop' | 'error';
   hash?: string;
+  postCommitTimeout?: boolean;
   error?: string;
+  code?: GitShipErrorCode;
+  stderrTail?: string;
+  detail?: string;
+  truncated?: boolean;
 }
 
 export interface WorktreeQuickCommitResult {
@@ -1890,6 +1950,8 @@ export interface SearchHit {
 export interface TrustCheckRequest {
   engine: EngineId;
   cwd: string;
+  /** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任时必填。 */
+  profileId?: string;
 }
 export interface TrustCheckResult {
   trusted: boolean;
@@ -1955,6 +2017,8 @@ export interface RemoteScreencastInputConfigureRequest {
 export interface TrustConfirmRequest {
   engine: EngineId;
   cwd: string;
+  /** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任时必填。 */
+  profileId?: string;
 }
 export interface TrustConfirmResult {
   /** 引擎原生状态是否也写入成功（omp/opencode 无引擎面，恒 false）。 */
@@ -2120,7 +2184,7 @@ export interface CyberSlotsApi {
   /** 渲染层向会话追加系统公告（主进程落盘 + 双端同步）；text 上限 600 字符。 */
   sessionAppendNote(sessionId: string, text: string): Promise<void>;
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */
-  sessionSetEffort(sessionId: string, effort: string | null): Promise<void>;
+  sessionSetEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect>;
   sessionSetMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode>;
   /** 计划模式独立开关；返回生效值（与权限档解耦，退 plan 不动权限）。 */
   sessionSetPlanMode(sessionId: string, active: boolean): Promise<boolean>;
@@ -2153,6 +2217,11 @@ export interface CyberSlotsApi {
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
+  /** 轻量 Git 收口：只读状态 / 提交计划 / 提交 / 推送。 */
+  gitSessionStatus(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionGitStatus>;
+  gitCommitPlan(sessionId: string): Promise<SessionGitCommitPlan>;
+  gitCommit(req: GitCommitRequest): Promise<GitCommitResult>;
+  gitPush(req: GitPushRequest): Promise<GitPushResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   /** 普通空闲会话派生隔离 worktree 预检 / 派生 / Plan 一键实施。 */
@@ -2212,7 +2281,7 @@ export interface CyberSlotsApi {
    *  切会话/重连后补拉（事件只在状态变化时下发）。 */
   sessionShadowRefusal(sessionId: string): Promise<ShadowRefusal | null>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
-  sessionChangesList(sessionId: string): Promise<SessionChangeEntry[]>;
+  sessionChangesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]>;
   /** 单文件编辑前/后内容（diff 视图）。 */
   sessionChangesDiff(sessionId: string, path: string): Promise<SessionChangeDiff>;
   /** 回退（默认只撤销本会话的改动，保留其他会话/手改）；path 省略 = 全部回退；
@@ -2227,6 +2296,10 @@ export interface CyberSlotsApi {
   sessionChangesUndoRevert(sessionId: string): Promise<string[]>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  sessionTurnChanges(sessionId: string, messageId: string): Promise<TurnChangesResult>;
+  /** 只读读取某次提问对应物理回合中单文件的 before → after 快照正文。 */
+  sessionTurnFileDiff(sessionId: string, messageId: string, path: string): Promise<TurnFileDiffResult>;
   /** 查询主进程权威消息库中是否存在指定消息 ID。用于区分「真正未落库」与
    * 「已落库但未回填回合号」——后者属于异常状态，应由根本性修复处理。 */
   sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;
@@ -2468,6 +2541,7 @@ export interface CyberSlotsApi {
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountSkipAutoSwitch(slot: AntigravityAccountSlotId, skip: boolean): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
@@ -3043,6 +3117,15 @@ export interface CyberSlotsApi {
   // --- 语音输入（STT）桌面凭据签发（私钥/密钥永不出主进程） ---
   sttGetTencentSignedUrl(): Promise<{ wsUrl: string; voiceId: string }>;
   sttGetVertexToken(): Promise<{ accessToken: string; expiresInSec: number; projectId: string; location: string; model: string }>;
+  // --- 自定义 ACP CLI 引擎配置管理（仅桌面本地 IPC，永不回传加密 env 明文） ---
+  customAcpList(): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpUpsert(input: AdminCustomAcpProfileInput): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpDelete(id: string): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpReorder(ids: string[]): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpSetGroupAnchor(anchor: CustomAcpGroupAnchor): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpProbe(id: string, mode: 'handshake' | 'session'): Promise<CustomAcpProbeResult>;
+  customAcpGetTrustSummary(profileId: string, cwd: string): Promise<CustomAcpTrustSummary | null>;
+  onCustomAcpUpdated(listener: (snapshot: AdminCustomAcpStoreSnapshot) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

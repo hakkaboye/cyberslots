@@ -32,6 +32,7 @@ import { Sheet } from './Sheet';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
 import { WorkflowCard, type ToolCallMsg } from './TurnParts';
+import { SessionIdContext } from './sessionScope';
 
 // 状态词 → 样式的唯一映射留在端内（这里是样式表，不是状态判据）；谁该红、谁该转圈、
 // 谁显示「失败」全由 `@shared/workflowStatus` 决定。旧实现自写 `running/paused/completed`
@@ -332,7 +333,9 @@ export default function WorkflowRailPill({
             // 卡内内容区自带 max-h 限高与独立滚动，抽屉 header 与卡头都不会被长内容滚走。
             <div className="overflow-y-auto flex-1 min-h-0 px-2 py-2.5">
               {currentMsg ? (
-                <WorkflowCard msg={currentMsg} sessionId={sessionId} />
+                <SessionIdContext.Provider value={sessionId}>
+                  <WorkflowCard msg={currentMsg} sessionId={sessionId} />
+                </SessionIdContext.Provider>
               ) : (
                 <div className="py-8 text-center text-xs text-ink-faint">
                   {current.name} ({current.agentsDone}/{current.agentsTotal})

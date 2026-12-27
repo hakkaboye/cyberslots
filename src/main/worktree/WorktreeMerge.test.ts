@@ -33,7 +33,10 @@ vi.mock('../trust/trustService', () => ({
 }));
 vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
+import * as gitRunner from './gitRunner';
 import { mapWorktreeToRoot, WorktreeError, worktreeService } from './WorktreeService';
+import { isRepoLockHeld, resolveRepoLockKey } from './repoWriteGate';
+import { getWorktreeWriteState, gitRawPathspec, runMergePrecheck, withWorktreeWrite } from './worktreeMerge';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -492,6 +495,164 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
     // pathMap from/to 一一对应父/新检出的同相对位置
     const paMap = fk.pathMap.find((m) => m.from.endsWith(join('pa')))!;
     expect(paMap.to).toBe(join(fk.worktree.entries[0]!.path, 'pa'));
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('源仓仅发版 bump 根 version + 父检出挂有共享软链：forkFrom 零误报且根/嵌套 node_modules 均正常共享', async () => {
+    const repo = await makeRepo();
+    const lockOf = (version: string) =>
+      JSON.stringify(
+        {
+          name: 'app',
+          version,
+          lockfileVersion: 3,
+          requires: true,
+          packages: {
+            '': { name: 'app', version, license: 'MIT', dependencies: { zod: '4.4.3' } },
+            'node_modules/zod': { version: '4.4.3' },
+          },
+        },
+        null,
+        2,
+      );
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.3.2', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockOf('1.3.2'));
+    mkdirSync(join(repo, 'mobile'));
+    writeFileSync(join(repo, 'mobile', 'package.json'), JSON.stringify({ name: 'mobile', version: '1.0.0' }));
+    writeFileSync(join(repo, 'mobile', 'package-lock.json'), JSON.stringify({ name: 'mobile', version: '1.0.0', lockfileVersion: 3 }));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'v1.3.2']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'root-marker.txt'), 'ok');
+    mkdirSync(join(repo, 'mobile', 'node_modules'));
+    writeFileSync(join(repo, 'mobile', 'node_modules', 'mobile-marker.txt'), 'ok');
+
+    // 父 worktree 建于 v1.3.2，自动挂好根与 mobile 两条共享软链，并带有真实未跟踪文件。
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    expect(lstatSync(join(pe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(lstatSync(join(pe.path, 'mobile', 'node_modules')).isSymbolicLink()).toBe(true);
+    writeFileSync(join(pe.path, 'new-feature.ts'), 'export const ok = true;\n');
+
+    // 模拟主仓随后发版 v1.3.3（仅根包自身 version 变化，第三方依赖不变）。
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.3.3', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockOf('1.3.3'));
+    git(repo, ['add', 'package.json', 'package-lock.json']);
+    git(repo, ['commit', '-m', 'chore(release): v1.3.3']);
+
+    // 切引擎 forkFrom：不误报「未共享 node_modules」，也不把父检出软链误报成「未随迁移携带」。
+    const fk = await worktreeService.forkFrom(parent, 'omp');
+    const fe = fk.worktree.entries[0]!;
+    expect(fk.warnings).toEqual([]);
+    expect(lstatSync(join(fe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'node_modules', 'root-marker.txt'))).toBe(true);
+    expect(lstatSync(join(fe.path, 'mobile', 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'mobile', 'node_modules', 'mobile-marker.txt'))).toBe(true);
+    expect(readFileSync(join(fe.path, 'new-feature.ts'), 'utf8')).toBe('export const ok = true;\n');
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('父检出未提交改过依赖清单：forkFrom 先携带再建链，准确识别漂移而不误链旧 node_modules', async () => {
+    const repo = await makeRepo();
+    const lockWith = (depVer: string) =>
+      JSON.stringify({
+        name: 'app',
+        version: '1.0.0',
+        lockfileVersion: 3,
+        packages: {
+          '': { name: 'app', version: '1.0.0', dependencies: { zod: depVer } },
+          'node_modules/zod': { version: depVer },
+        },
+      });
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'app', version: '1.0.0', dependencies: { zod: '4.4.3' } }));
+    writeFileSync(join(repo, 'package-lock.json'), lockWith('4.4.3'));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'old');
+
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    const pe = parent.entries[0]!;
+    // 父检出未提交改了依赖版本（工作树脏，但 tip 未提交）。
+    writeFileSync(join(pe.path, 'package-lock.json'), lockWith('4.5.0'));
+
+    const fk = await worktreeService.forkFrom(parent, 'omp');
+    const fe = fk.worktree.entries[0]!;
+    expect(readFileSync(join(fe.path, 'package-lock.json'), 'utf8')).toContain('4.5.0');
+    expect(existsSync(join(fe.path, 'node_modules'))).toBe(false);
+    expect(fk.warnings).toHaveLength(1);
+    expect(fk.warnings[0]).toContain('未共享 node_modules');
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
+
+  it('源仓增量新增未提交依赖包（不改既有包）：旧 worktree 切引擎 forkFrom 仍零警告共享 node_modules', async () => {
+    const repo = await makeRepo();
+    const baseLock = {
+      name: 'app',
+      version: '1.3.3',
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': {
+          name: 'app',
+          version: '1.3.3',
+          dependencies: { zod: '4.4.3' },
+          devDependencies: { '@xterm/xterm': '5.5.0' },
+        },
+        'node_modules/zod': { version: '4.4.3' },
+        'node_modules/@xterm/xterm': { version: '5.5.0', dev: true },
+      },
+    };
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({ name: 'app', version: '1.3.3', dependencies: { zod: '4.4.3' }, devDependencies: { '@xterm/xterm': '5.5.0' } }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(baseLock, null, 2));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'base deps']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'ok');
+
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    expect(lstatSync(join(parent.entries[0]!.path, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    // 模拟主仓随后增量安装新包 @xterm/addon-webgl（既有依赖版本未变动）。
+    const addedLock = {
+      ...baseLock,
+      packages: {
+        ...baseLock.packages,
+        '': {
+          ...baseLock.packages[''],
+          devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+        },
+        'node_modules/@xterm/addon-webgl': { version: '0.18.0', dev: true },
+      },
+    };
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({
+        name: 'app',
+        version: '1.3.3',
+        dependencies: { zod: '4.4.3' },
+        devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+      }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(addedLock, null, 2));
+
+    const fk = await worktreeService.forkFrom(parent, 'pi');
+    const fe = fk.worktree.entries[0]!;
+    expect(fk.warnings).toEqual([]);
+    expect(lstatSync(join(fe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'node_modules', 'marker.txt'))).toBe(true);
+
     await worktreeService.cleanup(fk.worktree);
     await worktreeService.cleanup(parent);
   });
@@ -1074,25 +1235,25 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
   });
 
-  it('worktree 旧快照缺钩子脚本（pre-commit 必挂）时 --no-verify 照常提交', async () => {
+  it('quickCommit 走常规 pre-commit 钩子（不再 --no-verify）：钩子失败返回 HOOK_FAILED 且不生成提交', async () => {
     const repo = await makeRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
 
-    // 模拟真实事故：pre-commit 钩子引用 worktree 快照里不存在的脚本
-    //（scripts/lint-guard.mjs 后来在主仓新增，旧 worktree 没有 → MODULE_NOT_FOUND）
     const hooksDir = git(e.path, ['rev-parse', '--git-common-dir']).trim() + '/hooks';
     writeFileSync(
       join(hooksDir, 'pre-commit'),
-      '#!/bin/sh\nnode scripts/definitely-missing-in-old-snapshot.mjs\n',
+      '#!/bin/sh\necho "pre-commit blocked" >&2\nexit 1\n',
       { mode: 0o755 },
     );
     try {
+      const before = git(e.path, ['rev-parse', 'HEAD']);
       writeFileSync(join(e.path, 'a.txt'), 'modified');
-      const rows = await worktreeService.quickCommit(wt, 'fix: 钩子挡不住的提交');
-      expect(rows[0]!.status).toBe('done'); // 去掉 --no-verify → 钩子非零退出 → error 变红
-      expect(git(e.path, ['log', '-1', '--pretty=%s'])).toBe('fix: 钩子挡不住的提交');
-      expect(git(e.path, ['status', '--porcelain'])).toBe('');
+      const rows = await worktreeService.quickCommit(wt, 'fix: 钩子拦截');
+      expect(rows[0]!.status).toBe('error');
+      expect(rows[0]!.code).toBe('HOOK_FAILED');
+      expect(rows[0]!.stderrTail).toContain('pre-commit blocked');
+      expect(git(e.path, ['rev-parse', 'HEAD'])).toBe(before);
     } finally {
       await rm(join(hooksDir, 'pre-commit'), { force: true });
     }
@@ -1187,5 +1348,246 @@ describe("carryChanges trim 回归", () => {
     await worktreeService.carryChanges(wt.entries);
     expect(readFileSync(join(wt.entries[0]!.path, "a.txt"), "utf8")).toBe("hello\nCHANGED\n\n");
     await worktreeService.cleanup(wt);
+  });
+});
+
+describe('mergePrecheck 单飞 / 写世代 / 并发与 repoMutex 回收', () => {
+  it('共享检出的两条会话（含逆序 entries 与尾斜杠）合并为同一次在途 precheck；落定后不缓存（外部提交立即可见）', async () => {
+    const repoA = await makeRepo();
+    const repoB = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repoA, repoB], 'codex');
+    const [eA, eB] = wt.entries;
+    commitIn(eA!.path, 'a1.txt', 'v1', 'task A');
+    commitIn(eB!.path, 'b1.txt', 'v1', 'task B');
+
+    const wtVariant = {
+      branch: wt.branch,
+      entries: [
+        { ...eB!, sourceRepo: `${eB!.sourceRepo}/` },
+        { ...eA!, path: `${eA!.path}/` },
+      ],
+    };
+
+    const origGitRead = gitRunner.gitRead;
+    const seenPaths = new Set<string>();
+    let releaseParallel!: () => void;
+    const bothEntered = new Promise<void>((resolve) => {
+      releaseParallel = resolve;
+    });
+    const branchReadCalls: string[] = [];
+    const spy = vi.spyOn(gitRunner, 'gitRead').mockImplementation(async (cwd, args, timeoutMs) => {
+      if (args[0] === 'branch' && args[1] === '--show-current') {
+        branchReadCalls.push(cwd);
+        seenPaths.add(cwd);
+        if (seenPaths.size >= 2) releaseParallel();
+        // 只有 Promise.all 并行执行两个 entry 才能在限时前共同进入此处。
+        await Promise.race([bothEntered, new Promise<void>((r) => setTimeout(r, 1500))]);
+      }
+      return origGitRead(cwd, args, timeoutMs);
+    });
+    try {
+      const [r1, r2] = await Promise.all([runMergePrecheck(wt), runMergePrecheck(wtVariant)]);
+      expect(seenPaths.size).toBe(2); // 两仓并行探测
+      expect(branchReadCalls).toHaveLength(2); // 两条会话共享同一次飞行（而非 4 次）
+      expect(r1.entries.map((r) => r.branch)).toEqual(wt.entries.map((e) => e.branch));
+      expect(r2.entries).toHaveLength(2);
+      expect(r1.entries[0]!.commitsAhead).toBe(1);
+      expect(r2.entries[0]!.commitsAhead).toBe(1);
+
+      // 落定后绝不做 TTL 缓存：外部/AI 新提交在下一次 precheck 必须立刻可见。
+      commitIn(eA!.path, 'a2.txt', 'v2', 'external AI commit');
+      const r3 = await runMergePrecheck(wt);
+      expect(r3.entries[0]!.commitsAhead).toBe(2);
+      expect(branchReadCalls).toHaveLength(4);
+    } finally {
+      spy.mockRestore();
+    }
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('飞行期间发生写世代漂移：写后调用方不复用旧飞行、触发至多 1 次有界重试且旧飞行收尾不误删新飞行', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'x.txt', 'v1', 'task');
+
+    const origGitRead = gitRunner.gitRead;
+    let calls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstEntered!: () => void;
+    const firstStarted = new Promise<void>((resolve) => {
+      firstEntered = resolve;
+    });
+    const spy = vi.spyOn(gitRunner, 'gitRead').mockImplementation(async (cwd, args, timeoutMs) => {
+      if (args[0] === 'branch' && args[1] === '--show-current') {
+        calls += 1;
+        if (calls === 1) {
+          firstEntered();
+          await firstGate;
+        }
+      }
+      return origGitRead(cwd, args, timeoutMs);
+    });
+    try {
+      const pOld = runMergePrecheck(wt);
+      await firstStarted;
+      // 模拟飞行期间完成一次写提交，推进 worktreeWriteEpoch
+      await withWorktreeWrite(async () => {
+        commitIn(e.path, 'y.txt', 'v2', 'after flight start');
+      });
+      // 写后调用方必须绕过旧飞行发起新探测，拿到 commitsAhead=2
+      const rNew = await runMergePrecheck(wt);
+      expect(rNew.entries[0]!.commitsAhead).toBe(2);
+      expect(calls).toBe(2);
+
+      // 放行旧飞行：其收尾不得误删新飞行，且自身因世代漂移最多重试 1 次拿到 commitsAhead=2
+      releaseFirst();
+      const rOld = await pOld;
+      expect(rOld.entries[0]!.commitsAhead).toBe(2);
+      expect(calls).toBe(3); // 旧飞行(1) + 写后新飞行(1) + 旧飞行有界重试(1)
+    } finally {
+      spy.mockRestore();
+    }
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('withWorktreeWrite 入场与 finally（含抛错）均推进世代且维持 activeWriters；写期间发起的 precheck 不复用旧飞行', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    commitIn(e.path, 'x.txt', 'v1', 'task');
+
+    const startState = getWorktreeWriteState();
+    let midState: { epoch: number; activeWriters: number } | null = null;
+    await expect(
+      withWorktreeWrite(async () => {
+        midState = getWorktreeWriteState();
+        // 写期间发起 precheck：必须正常完成且不阻塞/不污染后续读。
+        const during = await runMergePrecheck(wt);
+        expect(during.entries[0]!.commitsAhead).toBe(1);
+        throw new Error('simulated write failure');
+      }),
+    ).rejects.toThrow('simulated write failure');
+
+    expect(midState!.epoch).toBe(startState.epoch + 1);
+    expect(midState!.activeWriters).toBe(startState.activeWriters + 1);
+    const endState = getWorktreeWriteState();
+    expect(endState.activeWriters).toBe(startState.activeWriters);
+    expect(endState.epoch).toBe(startState.epoch + 2);
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('WorktreeService.repoMutex 统一委托 repoWriteGate：执行中持锁、resolve/reject 排空后立即回收且规范化 common-dir 键', async () => {
+    const repo = await makeRepo();
+    const svc = worktreeService as unknown as {
+      repoMutex<T>(k: string, fn: () => Promise<T>): Promise<T>;
+    };
+    const key = await resolveRepoLockKey(repo);
+    expect(isRepoLockHeld(key)).toBe(false);
+
+    let lockedDuring = false;
+    await svc.repoMutex(`${repo}/`, async () => {
+      lockedDuring = isRepoLockHeld(key);
+    });
+    expect(lockedDuring).toBe(true);
+    expect(isRepoLockHeld(key)).toBe(false);
+
+    await expect(
+      svc.repoMutex(repo, async () => {
+        expect(isRepoLockHeld(key)).toBe(true);
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(isRepoLockHeld(key)).toBe(false);
+  });
+
+  it('runQuickCommit 对非 ASCII 且含空格的共享依赖软链返回 noop（不误报脏也不提交失败）', async () => {
+    const repo = await makeRepo();
+    const pkgRel = '中文 目录';
+    mkdirSync(join(repo, pkgRel), { recursive: true });
+    writeFileSync(join(repo, pkgRel, 'package.json'), '{"name":"zh-pkg"}');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'add spaced non-ascii pkg']);
+    mkdirSync(join(repo, pkgRel, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, pkgRel, 'node_modules', 'dep.js'), 'module.exports = 1;');
+
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    expect(lstatSync(join(e.path, pkgRel, 'node_modules')).isSymbolicLink()).toBe(true);
+    const before = git(e.path, ['rev-parse', 'HEAD']);
+    expect(await worktreeService.quickCommit(wt, 'noop')).toEqual([
+      { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' },
+    ]);
+    expect(git(e.path, ['rev-parse', 'HEAD'])).toBe(before);
+    await worktreeService.cleanup(wt);
+  });
+
+  it('gitRawPathspec 强制 LC_ALL=C；旧 Git 回退按字符预算分片、超长单路径拒绝入 argv、禁分片命令超预算直接报错', async () => {
+    const seenEnvs: Array<Record<string, string>> = [];
+    const rawChunks: string[][] = [];
+    const mockRawWithInput = async (
+      _cwd: string,
+      _args: string[],
+      _input: string,
+      _timeoutMs?: number,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      seenEnvs.push(extraEnv);
+      return { code: 129, stdout: '', stderr: "error: unknown option `pathspec-from-file'" };
+    };
+    const mockRaw = async (
+      _cwd: string,
+      args: string[],
+      _timeoutMs?: number,
+      extraEnv: Record<string, string> = {},
+    ) => {
+      seenEnvs.push(extraEnv);
+      const sep = args.indexOf('--');
+      rawChunks.push(sep >= 0 ? args.slice(sep + 1) : []);
+      return { code: 0, stdout: '', stderr: '' };
+    };
+
+    // 1. 字符预算分片（大量长路径超出 12_000 字符总预算）
+    const manyLong = Array.from({ length: 40 }, (_, i) => `dir/${'x'.repeat(350)}-${i}.ts`);
+    const ok = await gitRawPathspec('/tmp', ['checkout', 'HEAD'], manyLong, 1000, true, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(ok.code).toBe(0);
+    expect(rawChunks.length).toBeGreaterThan(1);
+    for (const chunk of rawChunks) {
+      const totalChars = chunk.reduce((sum, p) => sum + p.length + 3, 'checkout HEAD --'.length + 3);
+      expect(totalChars).toBeLessThanOrEqual(12_000);
+    }
+    for (const env of seenEnvs) {
+      expect(env.LC_ALL).toBeUndefined();
+      expect(env.LC_MESSAGES).toBe('C');
+      expect(env.LANGUAGE).toBe('C');
+      expect(env.GIT_LITERAL_PATHSPECS).toBe('1');
+    }
+
+    // 2. 超长单路径：绝不落入 argv
+    rawChunks.length = 0;
+    const huge = ['ok.ts', 'z'.repeat(5_000)];
+    const tooLong = await gitRawPathspec('/tmp', ['checkout', 'HEAD'], huge, 1000, true, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(tooLong.code).toBe(-1);
+    expect(rawChunks).toHaveLength(0);
+
+    // 3. allowChunkFallback=false（stash push）超单分片预算时拒绝分片与溢出 argv
+    const noChunk = await gitRawPathspec('/tmp', ['stash', 'push', '-m', 'm'], manyLong, 1000, false, {
+      rawWithInput: mockRawWithInput,
+      raw: mockRaw,
+    });
+    expect(noChunk.code).toBe(-1);
+    expect(rawChunks).toHaveLength(0);
   });
 });

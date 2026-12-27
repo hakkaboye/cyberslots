@@ -24,7 +24,7 @@ export function TaskLegacyMembers({
 }): JSX.Element {
   const t = useT();
   const open = (memberId: string): void => {
-    openExecTranscript({ sessionId, msgId, kind: 'task', agentId: memberId, label: memberId });
+    openExecTranscript({ sessionId, msgId, kind: 'task', agentId: memberId, batchMember: true, label: memberId });
   };
   return (
     <div className="border-t border-line/60 bg-bg-panel/40 px-3 py-2 space-y-0.5">

@@ -57,27 +57,32 @@ export const CM_THEME = EditorView.theme({
   '.cm-line': { padding: '0 12px' },
   // gutter 底色必须不透明：横向滚动时 .cm-gutters 是 sticky 钉在左侧（zIndex 200），
   // 透明背景会让代码内容滑到行号列底下透出来（行号与代码重叠）。用 bg 与容器同色。
-  '.cm-gutters': { backgroundColor: 'var(--bg)', borderRight: 'none', color: 'var(--ink-faint)' },
+  // 行号非活跃态走专属 --code-gutter（各皮肤实际渲染底色上为 3.51-3.99:1 柔和退阶，避免纯白肤发虚及编辑↔预览切换闪跳）。
+  '.cm-gutters': {
+    backgroundColor: 'var(--bg)',
+    borderRight: 'none',
+    color: 'var(--code-gutter)',
+  },
   // 行号列：每行由 LineGutterMarker 渲染「行号 + 14px 图标槽」，flex 居右，
   // padding/gap 与预览态 NumberedSource 的 px-2（左右 8px）+ w-3.5 图标槽完全一致，
   // 切换编辑/预览模式行号列宽度恒定不跳动。minWidth 兜底 1-2 位数。
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '30px', padding: '0 8px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
   '.cm-line-gutter-inner': { display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
   '.cm-line-gutter-num': { fontVariantNumeric: 'tabular-nums', whiteSpace: 'pre' },
-  '.cm-foldSlot': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '18px', flexShrink: '0' },
+  '.cm-foldSlot': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '14px', flexShrink: '0' },
   // 选区：隐藏 CM 默认的字符级矩形层，改用 mark 装饰（SELECTION_LINE_HIGHLIGHT）。
   // 必须匹配 CM 基础主题 `.cm-scroller .cm-selectionLayer` 的选择器深度，
   // 否则基础主题特异性更高会覆盖。用 background 短属性覆盖基础主题的 background。
   '&.cm-focused .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
   '& .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
-  // brand-hi 18%：mark 装饰按字符级精确区间覆盖（首行从 range.from 起、末行到 range.to 止），
+  // 选区走不透明 --code-selection-bg（暗色冷板岩、暖浅冷石蓝、纯白中性冷灰），与搜索高亮拉开色相且叠加活跃行不漂白：
+  // mark 装饰按字符级精确区间覆盖（首行从 range.from 起、末行到 range.to 止），
   // 拖选行内一段时只高亮选中段而非整行；去行末空白，背景宽度 = 选中内容宽度。
-  '.cm-selected-mark': { backgroundColor: 'color-mix(in srgb, var(--brand-hi) 18%, transparent)' },
+  '.cm-selected-mark': { backgroundColor: 'var(--code-selection-bg)' },
   // 当光标行落在选区内时，左侧 inset 阴影标明光标位置；与选区背景叠加可见。
-  '.cm-cursor-in-selection': { boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--brand-hi) 70%, transparent)' },
-  // 光标所在行（非选区）— 暖调中性提亮，bg-hover 比容器 bg-input 亮一级，
-  // 深浅主题自动切换（暗=#2c2a27，亮=#eceae8），不用 alpha 混合避免 CM 底色渗透。
-  '.cm-activeLine': { backgroundColor: 'var(--bg-hover)' },
+  '.cm-cursor-in-selection': { boxShadow: 'inset 2px 0 0 var(--code-selection-cursor)' },
+  // 光标所在行（非选区）：暗色收敛为轻微提亮 #22201e，浅/纯白沿用 --bg-hover，全皮肤 ≥ 5.0:1。
+  '.cm-activeLine': { backgroundColor: 'var(--code-active-line)' },
   // 当前行行号：背景用 bg-active（比正文当前行的 bg-hover 再强一档：
   // 深色里更亮、浅色里更深），让「行号块」作为当前行锚点更明确，文字提为 ink。
   // 这里不能写 &.cm-light / &.cm-dark —— CM 根节点上的明暗类名是 baseTheme
@@ -99,6 +104,7 @@ export const CM_THEME = EditorView.theme({
   '.cm-panels': {
     backgroundColor: 'transparent',
     border: 'none',
+    color: 'var(--ink)',
   },
   '.cm-panels-top': {
     position: 'absolute',
@@ -118,11 +124,12 @@ export const CM_THEME = EditorView.theme({
     fontSize: '12px',
     outline: 'none',
   },
-  '.cm-textfield:focus': { borderColor: 'var(--accent)' },
+  '.cm-textfield:focus': { borderColor: 'var(--code-ui-accent)' },
   '.cm-button': {
-    backgroundColor: 'var(--accent-soft)',
-    color: 'var(--accent)',
-    border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
+    backgroundColor: 'var(--code-ui-accent-soft)',
+    backgroundImage: 'none',
+    color: 'var(--code-ui-accent)',
+    border: '1px solid color-mix(in srgb, var(--code-ui-accent) 35%, transparent)',
     borderRadius: '4px',
     padding: '2px 8px',
     fontSize: '11px',
@@ -130,9 +137,15 @@ export const CM_THEME = EditorView.theme({
     cursor: 'pointer',
   },
   '.cm-button:hover': {
-    backgroundColor: 'color-mix(in srgb, var(--accent) 12%, var(--accent-soft))',
-    borderColor: 'color-mix(in srgb, var(--accent) 55%, transparent)',
-    color: 'var(--accent)',
+    backgroundColor: 'color-mix(in srgb, var(--code-ui-accent) 8%, var(--code-ui-accent-soft))',
+    backgroundImage: 'none',
+    borderColor: 'color-mix(in srgb, var(--code-ui-accent) 55%, transparent)',
+    color: 'var(--code-ui-accent)',
+  },
+  '.cm-button:active': {
+    backgroundColor: 'color-mix(in srgb, var(--code-ui-accent) 8%, var(--code-ui-accent-soft))',
+    backgroundImage: 'none',
+    borderColor: 'color-mix(in srgb, var(--code-ui-accent) 72%, transparent)',
   },
   // ── 自动补全 / 工具提示 ──
   '.cm-tooltip': {
@@ -143,19 +156,26 @@ export const CM_THEME = EditorView.theme({
     boxShadow: '0 8px 24px rgb(0 0 0 / 14%)',
     overflow: 'hidden',
   },
-  '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--accent-soft)', color: 'var(--ink)' },
-  '.cm-completionDetail': { color: 'var(--ink-faint)', marginLeft: '6px', fontSize: '10.5px' },
+  '.cm-tooltip-section:not(:first-child)': { borderTop: '1px solid var(--line)' },
+  '.cm-tooltip-autocomplete ul li[aria-selected]': { backgroundColor: 'var(--code-ui-accent-soft)', color: 'var(--ink)' },
+  '.cm-tooltip-autocomplete-disabled ul li[aria-selected]': { backgroundColor: 'var(--bg-hover)', color: 'var(--ink-soft)' },
+  '.cm-snippetField': { backgroundColor: 'color-mix(in srgb, var(--code-ui-accent) 16%, transparent)' },
+  '& .cm-tooltip-above .cm-tooltip-arrow:before': { borderTopColor: 'var(--line)' },
+  '& .cm-tooltip-above .cm-tooltip-arrow:after': { borderTopColor: 'var(--bg-input)' },
+  '& .cm-tooltip-below .cm-tooltip-arrow:before': { borderBottomColor: 'var(--line)' },
+  '& .cm-tooltip-below .cm-tooltip-arrow:after': { borderBottomColor: 'var(--bg-input)' },
+  '.cm-completionDetail': { color: 'var(--ink-soft)', marginLeft: '6px', fontSize: '10.5px' },
   '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace', fontSize: '12px', maxHeight: '220px' },
   // ── 代码折叠（foldGutter 扩展已移除，折叠图标合并到行号列，详见 LineGutterMarker） ──
   '.cm-foldMarker': {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'center',
-    width: '18px',
+    width: '14px',
     height: '20px',
     cursor: 'pointer',
     borderRadius: '3px',
-    color: 'var(--ink-faint)',
+    // 不显式设 color：常规行继承 .cm-gutters 的 --code-gutter，活跃行继承 .cm-activeLineGutter 的 --ink。
     position: 'relative',
     // 热区向左扩到整个行号列、上下各溢出 2px——11px 箭头本身太小不好点。
     '&::before': { content: '""', position: 'absolute', left: '-26px', right: '-2px', top: '-2px', bottom: '-2px' },
@@ -169,7 +189,7 @@ export const CM_THEME = EditorView.theme({
     fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace',
     fontSize: '11px',
     lineHeight: '16px',
-    color: 'var(--ink-faint)',
+    color: 'var(--ink-soft)',
     backgroundColor: 'transparent',
     border: 'none',
     borderRadius: '4px',
@@ -182,42 +202,149 @@ export const CM_THEME = EditorView.theme({
     '&:hover': { color: 'var(--ink)', backgroundColor: 'var(--bg-hover)' },
   },
   // ── 匹配高亮（搜索命中 / 选中词 / 括号）──
+  // 搜索命中与括号走模式感知变量（暗/暖浅黑金、纯白冷蓝 --info，契约 648），选中词走中性 --ink；
+  // 当前命中强于普通命中，不透明底 + 内嵌清透明防双层叠亮，括号仅用轮廓避免叠加压暗。
   '.cm-searchMatch': {
-    backgroundColor: 'color-mix(in srgb, var(--accent) 26%, transparent)',
-    outline: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)',
+    backgroundColor: 'var(--code-match-bg)',
+    outline: '1px solid var(--code-match-outline)',
+    borderRadius: '2px',
   },
-  '.cm-searchMatch-selected': { backgroundColor: 'var(--selection-bg)' },
-  '.cm-selectionMatch': { backgroundColor: 'color-mix(in srgb, var(--accent) 20%, transparent)' },
-  '.cm-matchingBracket': {
-    backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
-    outline: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)',
+  '.cm-searchMatch.cm-searchMatch-selected': {
+    backgroundColor: 'var(--code-match-current-bg)',
+    outline: '1px solid var(--code-match-current-outline)',
+    borderRadius: '2px',
+  },
+  '.cm-searchMatch-selected .cm-selected-mark': { backgroundColor: 'transparent' },
+  '.cm-searchMatch .cm-selectionMatch': { backgroundColor: 'transparent', outline: 'none' },
+  '.cm-selectionMatch': {
+    backgroundColor: 'var(--code-selection-match-bg)',
+    outline: '1px solid var(--code-selection-match-outline)',
+    borderRadius: '2px',
+  },
+  '.cm-specialChar': { color: 'var(--err)' },
+  // 必须匹配 &.cm-focused .cm-matchingBracket（特异性 0,3,0）以压过 @codemirror/language 内置 baseTheme 的青绿底 #328c8252。
+  '&.cm-focused .cm-matchingBracket, .cm-matchingBracket': {
+    backgroundColor: 'var(--code-bracket-bg)',
+    outline: '1px solid var(--code-bracket-outline)',
+    borderRadius: '2px',
+  },
+  '&.cm-focused .cm-nonmatchingBracket, .cm-nonmatchingBracket': {
+    backgroundColor: 'transparent',
+    outline: '1px solid var(--err)',
+    borderRadius: '2px',
   },
   '.cm-trailingSpace': { backgroundColor: 'color-mix(in srgb, var(--err) 22%, transparent)' },
 });
 
-/** token 色映射 — 与 index.css 的 .hljs 规则逐类对应。 */
+/** token 色映射 — CyberSlots「黑金羊皮纸 / 宣纸墨韵」，与 index.css 的 .hljs 规则逐类同源：
+ *  1) 容器/继承标签（quote / heading / link / meta / special(string)）必须前置：HighlightStyle 按数组顺序产出
+ *     同特异性规则，靠后者胜；若把容器标签放在叶子之后，会洗白 Markdown 列表/引用/链接及 JS 模板插值内部高亮；
+ *  2) 普通变量、导入绑定、形参定义回归主墨 --ink（约 60% 视觉留白，根治大面积刺眼蓝）；不显式声明 tags.content，
+ *     由 .cm-editor 根继承 --ink，防止 BulletList/Paragraph 等祖先标签覆写子 token；
+ *  3) 注释保持正体不斜，保障长时阅读中文注释清晰不发虚。 */
 export const CM_HIGHLIGHT = HighlightStyle.define([
-  { tag: tags.comment, color: 'var(--ink-faint)', fontStyle: 'italic' },
+  // ── 容器/继承标签（最先声明，允许内部叶子 token 覆盖） ──
+  { tag: tags.quote, color: 'var(--code-comment)' },
+  { tag: tags.heading, color: 'var(--code-title)', fontWeight: '600' },
+  { tag: tags.link, color: 'var(--code-type)' },
+  { tag: tags.meta, color: 'var(--code-punct)' },
+  { tag: tags.special(tags.string), color: 'var(--code-string)' },
+  // ── 叶子语义标签 ──
+  { tag: [tags.comment, tags.lineComment, tags.blockComment, tags.docComment], color: 'var(--code-comment)' },
+  { tag: [tags.controlKeyword, tags.moduleKeyword], color: 'var(--code-control)' },
   {
-    tag: [tags.keyword, tags.moduleKeyword, tags.controlKeyword, tags.operatorKeyword, tags.definitionKeyword, tags.modifier],
+    tag: [
+      tags.keyword,
+      tags.definitionKeyword,
+      tags.modifier,
+      tags.operatorKeyword,
+      tags.bool,
+      tags.null,
+      tags.atom,
+      tags.self,
+      tags.standard(tags.tagName),
+      tags.function(tags.punctuation),
+      tags.special(tags.brace),
+    ],
     color: 'var(--code-keyword)',
   },
   {
-    tag: [tags.string, tags.special(tags.string), tags.regexp, tags.inserted, tags.attributeName, tags.attributeValue],
-    color: 'var(--code-string)',
-  },
-  { tag: [tags.number, tags.bool, tags.atom, tags.typeName, tags.link], color: 'var(--code-number)' },
-  {
-    tag: [tags.function(tags.variableName), tags.function(tags.propertyName), tags.className, tags.name, tags.labelName, tags.definition(tags.variableName)],
+    tag: [
+      tags.function(tags.variableName),
+      tags.function(tags.definition(tags.variableName)),
+      tags.function(tags.propertyName),
+      tags.function(tags.definition(tags.propertyName)),
+      tags.macroName,
+      tags.escape,
+    ],
     color: 'var(--code-title)',
   },
   {
-    tag: [tags.variableName, tags.propertyName, tags.definition(tags.propertyName), tags.standard(tags.variableName), tags.self],
+    tag: [
+      tags.typeName,
+      tags.definition(tags.typeName),
+      tags.className,
+      tags.definition(tags.className),
+      tags.tagName,
+      tags.namespace,
+      tags.annotation,
+    ],
+    color: 'var(--code-type)',
+  },
+  {
+    tag: [tags.string, tags.docString, tags.character, tags.attributeValue, tags.regexp, tags.monospace],
+    color: 'var(--code-string)',
+  },
+  { tag: [tags.number, tags.integer, tags.float, tags.unit, tags.color], color: 'var(--code-number)' },
+  {
+    tag: [
+      tags.propertyName,
+      tags.definition(tags.propertyName),
+      tags.special(tags.propertyName),
+      tags.attributeName,
+      tags.special(tags.variableName),
+      tags.labelName,
+    ],
     color: 'var(--code-attr)',
   },
-  { tag: tags.deleted, color: 'var(--err)' },
+  {
+    tag: [tags.variableName, tags.definition(tags.variableName), tags.standard(tags.variableName)],
+    color: 'var(--ink)',
+  },
+  {
+    tag: [
+      tags.operator,
+      tags.definitionOperator,
+      tags.logicOperator,
+      tags.compareOperator,
+      tags.arithmeticOperator,
+      tags.bitwiseOperator,
+      tags.updateOperator,
+    ],
+    color: 'var(--ink-soft)',
+  },
+  {
+    tag: [
+      tags.punctuation,
+      tags.separator,
+      tags.bracket,
+      tags.brace,
+      tags.paren,
+      tags.squareBracket,
+      tags.angleBracket,
+      tags.derefOperator,
+      tags.processingInstruction,
+      tags.contentSeparator,
+    ],
+    color: 'var(--code-punct)',
+  },
+  { tag: tags.url, color: 'var(--code-type)', textDecoration: 'underline' },
+  { tag: tags.inserted, color: 'var(--ok)' },
+  { tag: [tags.deleted, tags.invalid], color: 'var(--err)' },
+  { tag: tags.changed, color: 'var(--warn)' },
   { tag: tags.emphasis, fontStyle: 'italic' },
   { tag: tags.strong, fontWeight: '600' },
+  { tag: tags.strikethrough, textDecoration: 'line-through' },
 ]);
 
 /** 稳定的 basicSetup 配置：对象引用必须恒定，否则 @uiw/react-codemirror 每次渲染

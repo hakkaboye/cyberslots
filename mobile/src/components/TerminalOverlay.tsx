@@ -36,6 +36,14 @@ import { haptics } from '../services/haptics';
 import { translate, useT, type MobileMsgKey } from '../i18n';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { baseName as pathBaseName } from '@shared/format';
+import {
+  TERMINAL_MINIMUM_CONTRAST_RATIO,
+  buildTerminalTheme,
+  colorSchemeFromMode,
+  disposeXtermSafely,
+  formatTerminalErrorLine,
+  type TerminalTheme,
+} from '@shared/terminalTheme';
 
 /** 键入攒批窗口：xterm onData 是逐键粒度，直接发会打穿 relay 60 次/分钟限速。 */
 const INPUT_FLUSH_MS = 120;
@@ -62,56 +70,20 @@ const LIMIT_TIP_KEYS: MobileMsgKey[] = [
 
 type TermViewSource = { kind: 'mine' } | { kind: 'desktop'; terminalId: string; label: string };
 
-/** xterm 主题（拷贝自桌面 TerminalPanel.readTheme）：ANSI 16 色按明暗各配一套，
- *  CSS 变量名桌面/手机同源，直接读计算样式。 */
-function readTheme(): Record<string, string> {
+/** xterm 主题（委托 @shared/terminalTheme，与桌面端同源）。 */
+function readTheme(): TerminalTheme {
   const cs = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string): string => cs.getPropertyValue(name).trim() || fallback;
-  const dark = document.documentElement.dataset.mode === 'dark';
-  const ansi = dark
-    ? {
-        black: '#3a3733',
-        red: '#d14d41',
-        green: '#66a06b',
-        yellow: '#cea54b',
-        blue: '#6f9fd2',
-        magenta: '#b97fb5',
-        cyan: '#5aa8a0',
-        white: '#cecdc3',
-        brightBlack: '#84817a',
-        brightRed: '#e0685c',
-        brightGreen: '#7fb984',
-        brightYellow: '#e3c078',
-        brightBlue: '#8cb4e0',
-        brightMagenta: '#cf9ccb',
-        brightCyan: '#79c2ba',
-        brightWhite: '#f1efe4',
-      }
-    : {
-        black: '#37352f',
-        red: '#b3392f',
-        green: '#34794f',
-        yellow: '#8a681c',
-        blue: '#3a6ea5',
-        magenta: '#8f4e94',
-        cyan: '#247e76',
-        white: '#6f6c64',
-        brightBlack: '#79766c',
-        brightRed: '#c5493f',
-        brightGreen: '#3a8f5f',
-        brightYellow: '#96721f',
-        brightBlue: '#2f5f94',
-        brightMagenta: '#7d4287',
-        brightCyan: '#1e6b64',
-        brightWhite: '#37352f',
-      };
-  return {
-    background: v('--bg-input', '#1e1e1e'),
-    foreground: v('--ink', '#d4d4d4'),
-    cursor: v('--accent', '#cea54b'),
-    selectionBackground: v('--bg-active', '#264f78'),
-    ...ansi,
-  };
+  const v = (name: string): string => cs.getPropertyValue(name).trim();
+  const scheme = colorSchemeFromMode(document.documentElement.dataset.mode);
+  return buildTerminalTheme(
+    {
+      background: v('--bg-input'),
+      foreground: v('--ink'),
+      cursor: v('--accent'),
+      selectionBackground: v('--bg-active'),
+    },
+    scheme,
+  );
 }
 
 /** 终端标签的项目名：与手机端项目分组同口径（盘根 / 尾分隔符不落空串）。 */
@@ -145,6 +117,7 @@ function TermView({
       cursorBlink: !readOnly,
       // 只读视图不吃键：xterm 层就断掉输入捕获（服务端另有结构性保证）。
       disableStdin: readOnly,
+      minimumContrastRatio: TERMINAL_MINIMUM_CONTRAST_RATIO,
       theme: readTheme(),
       // 手机内存远小于桌面：回滚行数取桌面（50000）的 1/5，千行级回看足够。
       scrollback: 10000,
@@ -191,7 +164,16 @@ function TermView({
       }
       const openCall = readOnly
         ? client.call<RemoteTerminalOpenResult>('terminal.attach', { sessionId, terminalId }, 15_000)
-        : client.call<RemoteTerminalOpenResult>('terminal.open', { sessionId, cols: term.cols, rows: term.rows }, 15_000);
+        : client.call<RemoteTerminalOpenResult>(
+            'terminal.open',
+            {
+              sessionId,
+              cols: term.cols,
+              rows: term.rows,
+              colorScheme: colorSchemeFromMode(document.documentElement.dataset.mode),
+            },
+            15_000,
+          );
       void openCall
         .then((r) => {
           if (disposed || gen !== openGen) return;
@@ -208,7 +190,7 @@ function TermView({
           opening = false;
           // 恢复失败：允许后续 onRefresh / 下一次 ready 边沿再试。
           recoveredEpoch = -1;
-          term.write(`\r\n\x1b[31m${translate('termUnavailable', { err: err instanceof Error ? err.message : String(err) })}\x1b[0m\r\n`);
+          term.write(formatTerminalErrorLine(translate('termUnavailable', { err: err instanceof Error ? err.message : String(err) })));
         });
     };
 
@@ -277,6 +259,12 @@ function TermView({
     });
     ro.observe(host);
 
+    // 跟随系统/设置实时切换 data-mode，立即刷新终端底色与对比度。
+    const mo = new MutationObserver(() => {
+      if (!disposed) term.options.theme = readTheme();
+    });
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
+
     return () => {
       disposed = true;
       if (!readOnly) sendRef.current = undefined;
@@ -286,9 +274,10 @@ function TermView({
       offState();
       dataSub?.dispose();
       ro.disconnect();
+      mo.disconnect();
       if (flushTimer != null) window.clearTimeout(flushTimer);
       if (resizeTimer != null) window.clearTimeout(resizeTimer);
-      term.dispose();
+      disposeXtermSafely(term);
       // 切走/关层即解除桌面附着（自己的远程 PTY 由外层 unmount 统一 dispose）。
       if (readOnly) void client.call('terminal.detach', { sessionId, terminalId }, 10_000).catch(() => undefined);
     };

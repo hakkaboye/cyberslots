@@ -314,6 +314,37 @@ export function normalizeSessionEvent(
       }
       return { kind: 'workflowRunEnd', sessionId, runId, stopReason: strOr(data.stopReason) ?? '' };
     }
+    case 'job/registered': {
+      const jobId = strOr(data.jobId) ?? '';
+      if (!jobId) {
+        return { kind: 'unknown', sessionId, frameType: 'event:job/registered:no-jobId', raw: event };
+      }
+      const toolCall = isObj(data.toolCall) ? data.toolCall : undefined;
+      const callId = strOr(toolCall?.callId);
+      return {
+        kind: 'jobRegistered',
+        sessionId,
+        jobId,
+        jobKind: strOr(data.kind) ?? '',
+        label: strOr(data.label) ?? '',
+        ...(callId === undefined ? {} : { callId }),
+      };
+    }
+    case 'job/settled': {
+      const jobId = strOr(data.jobId) ?? '';
+      if (!jobId) {
+        return { kind: 'unknown', sessionId, frameType: 'event:job/settled:no-jobId', raw: event };
+      }
+      const detail = strOr(data.detail);
+      return {
+        kind: 'jobSettled',
+        sessionId,
+        jobId,
+        jobKind: strOr(data.kind) ?? '',
+        status: strOr(data.status) ?? '',
+        ...(detail === undefined ? {} : { detail }),
+      };
+    }
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };

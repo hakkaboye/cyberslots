@@ -32,6 +32,11 @@ import {
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { fmtElapsed } from '@shared/format';
+import {
+  useStreamExpansion,
+  useStreamExpansionScope,
+  useThinkingOverrides,
+} from '@shared-ui/hooks/useStreamExpansion';
 import type { RemoteMessage } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
 import { getJumpTargetForSession, subscribeJumpTarget, type JumpTarget } from '../services/jumpLockSignal';
@@ -109,58 +114,138 @@ export function ActivityGroup({
   );
   const windowOpen = tailOnly ? holdOpen : active || holdOpen;
 
-  // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树：用户手动展开的
-  // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图
-  // 的展开状态提升到 ActivityGroup 级，边界切换不再吞掉用户选择。
+  // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树，切会话或折入 Worked for
+  // 也会重挂载组件。展开偏好（含活动窗「展开全部」与思考展开）由跨卸载共享缓存按
+  // `(scopeKey, groupId/thinkingId)` 持有：边界切换与会话切换都不吞用户选择。
   // 「详细过程（CLI 风格）」只改默认值（`userOpen ?? defaults`），用户点过即听用户的。
-  const { toolSummaryOpen, settleCollapse, thinkingOpen } = useFoldDefaults();
-  const [summaryUserOpen, setSummaryUserOpen] = useState<boolean | null>(null);
-  const summaryOpen = summaryUserOpen ?? toolSummaryOpen;
+  const { toolSummaryOpen, settleCollapse, thinkingOpen, activityWindowRows } = useFoldDefaults();
+  const fullWindow = !Number.isFinite(activityWindowRows);
   const sessionId = useSessionId();
+  const scopeKey = useStreamExpansionScope(sessionId);
+  const [summaryUserOpen, setSummaryUserOpen] = useStreamExpansion(scopeKey, 'group', group.id);
   const getSessionJumpTarget = useCallback(() => getJumpTargetForSession(sessionId), [sessionId]);
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getSessionJumpTarget, () => null);
   const containsJumpTarget = jumpTarget != null && group.entries.some((e) => e.id === jumpTarget.messageId);
-  useLayoutEffect(() => {
-    if (containsJumpTarget && !windowOpen) {
-      setSummaryUserOpen(true);
-      setCollapsing(false);
-    }
-  }, [containsJumpTarget, windowOpen, jumpTarget?.nonce]);
-  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
-  const setThinkOverride = (id: string, open: boolean): void => {
-    setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
-  };
+  const thinkingIds = useMemo(
+    () =>
+      group.entries
+        .filter((e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking')
+        .map((e) => e.id),
+    [group.entries],
+  );
+  const [thinkOverrides, setThinkOverride] = useThinkingOverrides(scopeKey, thinkingIds);
+  const hasExpandedThinking = thinkingIds.some((id) => thinkOverrides[id] === true);
+  // 仅展开过组内思考（未点 showAll）时，封口首帧即以展开态挂载 Collapsible（零 0fr 闪烁），
+  // 且后台封口/直接折入 WorkedForRow 后重挂也能承接；手动收起（summaryUserOpen === false）优先。
+  const baseSummaryOpen = summaryUserOpen ?? (hasExpandedThinking ? true : toolSummaryOpen);
+  const groupIdentity = `${scopeKey}\u0000${group.id}`;
+  const [locateOpen, setLocateOpen] = useState(() => containsJumpTarget && !windowOpen && !baseSummaryOpen);
+  // 运行中活动窗命中定位信号时的纯局部临时全展（不写穿全局缓存，守住契约 725 / 746）。
+  const [locateShowAll, setLocateShowAll] = useState(false);
+  const locateSig = containsJumpTarget && !windowOpen && jumpTarget ? `${jumpTarget.messageId}:${jumpTarget.nonce}` : null;
+  const locateGuardRef = useRef<{ identity: string; sig: string | null }>({
+    identity: groupIdentity,
+    sig: containsJumpTarget && !windowOpen ? locateSig : null,
+  });
   // 运行期 true→false 的单次阻尼收拢：顶栏立即换成可交互摘要，旧预览窗
   // 220ms 收起后卸载。冷启动 / 历史首屏（prev=false）不播动画。
   const [collapsing, setCollapsing] = useState(false);
 
-  // 组从展开收拢为摘要的那一刻，若用户正展开着某条已结束的思考，
-  // 直接落定到打开摘要，让正在阅读的正文连续可见（不播放自动收拢）。
-  const prevWindowOpen = useRef(windowOpen);
   useLayoutEffect(() => {
-    const wasOpen = prevWindowOpen.current;
-    prevWindowOpen.current = windowOpen;
-    if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（组内当前存在用户展开的思考 / 正被定位）：直接落定，不播自动收拢。
-    // 只检组内现存条目（避免临时合成思考 id 替换后残留键把摘要误展开）。
-    if (
-      containsJumpTarget ||
-      group.entries.some((e) => e.kind === 'thinking' && thinkOverrides[e.id] === true)
-    ) {
-      setSummaryUserOpen(true);
+    const prev = locateGuardRef.current;
+    if (prev.identity !== groupIdentity) {
+      locateGuardRef.current = {
+        identity: groupIdentity,
+        sig: containsJumpTarget && !windowOpen ? locateSig : null,
+      };
+      setLocateOpen(containsJumpTarget && !windowOpen && !baseSummaryOpen);
+      setLocateShowAll(false);
       return;
     }
-    // 用户此前已展开摘要：保持（不写覆盖、不播动画）。
-    if (summaryUserOpen === true) return;
+    if (!windowOpen || fullWindow || summaryUserOpen === true) {
+      setLocateShowAll(false);
+    }
+    if (baseSummaryOpen) setLocateOpen(false);
+    if (!containsJumpTarget || windowOpen) {
+      locateGuardRef.current.sig = null;
+      return;
+    }
+    if (locateSig === prev.sig) return;
+    locateGuardRef.current.sig = locateSig;
+    setCollapsing(false);
+    if (!baseSummaryOpen) setLocateOpen(true);
+  }, [groupIdentity, containsJumpTarget, windowOpen, fullWindow, summaryUserOpen, locateSig, baseSummaryOpen]);
+
+  // 组从展开收拢为摘要的那一刻，若用户已点击展开活动窗全部步骤、或正展开着某条思考，
+  // 直接落定到打开摘要，让正在阅读的内容连续可见（不播放自动收拢）。
+  // 同时绑定 `(scopeKey, group.id)` 身份，防止复用组件实例切会话时串态误播收拢动画。
+  const prevWindowOpen = useRef<{ identity: string; open: boolean }>({
+    identity: groupIdentity,
+    open: windowOpen,
+  });
+  useLayoutEffect(() => {
+    const prev = prevWindowOpen.current;
+    const sameIdentity = prev.identity === groupIdentity;
+    const wasOpen = sameIdentity && prev.open;
+    prevWindowOpen.current = { identity: groupIdentity, open: windowOpen };
+    if (!sameIdentity) {
+      setCollapsing(false);
+    }
+    // 标准档下非活动窗且组内仍有用户展开的思考：锁存 group=true（随后合上思考不致整组坍塌）。
+    if (!windowOpen && !toolSummaryOpen && summaryUserOpen === null && hasExpandedThinking) {
+      setSummaryUserOpen(true);
+    }
+    if (!wasOpen || windowOpen) return;
+    // 实际封口态保持展开（含用户展开活动窗、组内有展开思考且未被显式收起、详细档默认展开）或命中定位高亮：直接落定，不播自动收拢。
+    if (baseSummaryOpen || containsJumpTarget) {
+      if (containsJumpTarget && !baseSummaryOpen) setLocateOpen(true);
+      return;
+    }
     // 详细过程档：不播 220ms 收拢动画，摘要按默认值落定展开（不出现 DampedCollapse）。
     if (!settleCollapse) return;
     setCollapsing(true);
-  }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
+  }, [groupIdentity, windowOpen, toolSummaryOpen, summaryUserOpen, hasExpandedThinking, baseSummaryOpen, containsJumpTarget, settleCollapse, setSummaryUserOpen]);
   useEffect(() => {
     if (!collapsing) return;
     const id = setTimeout(() => setCollapsing(false), 220);
     return () => clearTimeout(id);
   }, [collapsing]);
+
+  const summaryOpen = locateOpen || baseSummaryOpen;
+  // 活动窗收起回 3 行滚动态等价于「撤销全展回到默认（null）」，不误锁后续切详细过程档（契约 746）。
+  const handleShowAllChange = useCallback(
+    (open: boolean) => {
+      setLocateShowAll(false);
+      setSummaryUserOpen(open ? true : null);
+    },
+    [setSummaryUserOpen],
+  );
+  const handleLocateShowAll = useCallback(() => {
+    setLocateShowAll(true);
+  }, []);
+  const handleSummaryOpenChange = useCallback(
+    (next: boolean) => {
+      if (!next && locateOpen && summaryUserOpen === null && !toolSummaryOpen && !hasExpandedThinking) {
+        setLocateOpen(false);
+        return;
+      }
+      setLocateOpen(false);
+      if (next) setCollapsing(false);
+      setSummaryUserOpen(next);
+    },
+    [locateOpen, summaryUserOpen, toolSummaryOpen, hasExpandedThinking, setSummaryUserOpen],
+  );
+  // 若该组此前在完成态被手动合上（summaryUserOpen === false），后续迟到流式重开活动窗时，
+  // 用户在窗内主动展开思考必须覆盖旧的 false，否则封口瞬间正在阅读的思考正文会突然被折没。
+  const handleWindowThinkOverride = useCallback(
+    (id: string, open: boolean) => {
+      if (open && summaryUserOpen === false) {
+        setSummaryUserOpen(null);
+      }
+      setThinkOverride(id, open);
+    },
+    [summaryUserOpen, setSummaryUserOpen, setThinkOverride],
+  );
 
   // 引擎对这批工具调用的一行摘要（claude tool_use_summary）：折叠/进行中都显示，
   // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
@@ -180,8 +265,11 @@ export function ActivityGroup({
         rows={rows}
         header={header}
         groupSummary={groupSummary}
+        showAll={locateShowAll || summaryUserOpen === true}
+        onShowAllChange={handleShowAllChange}
+        onLocateShowAll={handleLocateShowAll}
         thinkOverrides={thinkOverrides}
-        onThinkOverride={setThinkOverride}
+        onThinkOverride={handleWindowThinkOverride}
         jumpTarget={jumpTarget}
       />
     );
@@ -256,7 +344,7 @@ export function ActivityGroup({
         failed={counts.failed}
         rows={rows}
         open={summaryOpen}
-        onOpenChange={setSummaryUserOpen}
+        onOpenChange={handleSummaryOpenChange}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
         jumpTarget={jumpTarget}
@@ -278,6 +366,9 @@ function ActivityWindow({
   rows,
   header,
   groupSummary,
+  showAll,
+  onShowAllChange,
+  onLocateShowAll,
   thinkOverrides,
   onThinkOverride,
   jumpTarget,
@@ -286,12 +377,14 @@ function ActivityWindow({
   rows: Array<CollapsedRow<GroupEntry>>;
   header: ActivityWindowHeaderState;
   groupSummary?: string;
+  showAll: boolean;
+  onShowAllChange: (open: boolean) => void;
+  onLocateShowAll: () => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
   jumpTarget?: JumpTarget | null;
 }): JSX.Element {
   const [fallbackStart] = useState(() => Date.now());
-  const [showAll, setShowAll] = useState(false);
   const fold = useFoldDefaults();
   const start = group.entries[0]?.createdAt || fallbackStart;
   const [now, setNow] = useState(() => Date.now());
@@ -338,16 +431,20 @@ function ActivityWindow({
             aria-expanded={showAll}
             onClick={() => {
               haptics.impact('light');
-              setShowAll(!showAll);
+              onShowAllChange(!showAll);
             }}
-            className="ml-auto flex shrink-0 items-center gap-1 font-mono text-[11px] leading-none tabular-nums active:opacity-70"
+            className="ml-auto flex h-full shrink-0 items-center gap-1 font-mono text-[11px] leading-none tabular-nums active:opacity-70"
             style={{ color: 'var(--ink-faint)' }}
           >
-            <span>{meta}</span>
-            <Ic name={showAll ? 'chevD' : 'chevR'} size={11} />
+            {/* text-box 按当前字体的 Cap/Baseline 裁剪行盒，避免等宽数字与箭头纵轴错位（同桌面 ActivityWindow）。 */}
+            <span className="[text-box:trim-both_cap_alphabetic]">{meta}</span>
+            <Ic name={showAll ? 'chevD' : 'chevR'} size={11} className="shrink-0" />
           </button>
         ) : meta ? (
-          <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+          <span
+            className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums [text-box:trim-both_cap_alphabetic]"
+            style={{ color: 'var(--ink-faint)' }}
+          >
             {meta}
           </span>
         ) : null}
@@ -365,7 +462,7 @@ function ActivityWindow({
         onThinkOverride={onThinkOverride}
         jumpTarget={jumpTarget}
         showAll={showAll}
-        onShowAllChange={setShowAll}
+        onLocateShowAll={onLocateShowAll}
       />
     </div>
   );
@@ -419,7 +516,7 @@ function ActivityPreview({
   jumpTarget,
   allowShowAll = true,
   showAll = false,
-  onShowAllChange,
+  onLocateShowAll,
 }: {
   rows: Array<CollapsedRow<GroupEntry>>;
   scanning?: boolean;
@@ -428,7 +525,7 @@ function ActivityPreview({
   jumpTarget?: JumpTarget | null;
   allowShowAll?: boolean;
   showAll?: boolean;
-  onShowAllChange?: (showAll: boolean) => void;
+  onLocateShowAll?: () => void;
 }): JSX.Element {
   // 标准档默认全部折叠；详细过程档默认展开（`userOpen ?? defaults`）。选择由
   // ActivityGroup 持有，避免窗口开合卸载本组件时丢失。
@@ -449,13 +546,21 @@ function ActivityPreview({
     wasShowAll.current = showAll;
   }, [revealIndex, showAll, start]);
   useLayoutEffect(() => {
-    if (!allowShowAll || fullWindow || targetIndex < 0) return;
-    if (targetIndex < tailStart && autoExpandedNonce.current !== jumpTarget?.nonce) {
-      autoExpandedNonce.current = jumpTarget?.nonce ?? null;
-      if (!showAll) onShowAllChange?.(true);
+    if (!allowShowAll || !jumpTarget || targetIndex < 0) {
+      if (!jumpTarget || targetIndex < 0) autoExpandedNonce.current = null;
+      return;
+    }
+    if (fullWindow) {
+      // 详细档已全量展示，记录已消费的定位 nonce，防止高亮未清空前切回标准档误触发自动展开。
+      autoExpandedNonce.current = jumpTarget.nonce;
+      return;
+    }
+    if (targetIndex < tailStart && autoExpandedNonce.current !== jumpTarget.nonce) {
+      autoExpandedNonce.current = jumpTarget.nonce;
+      if (!showAll) onLocateShowAll?.();
     }
     if (targetIndex < tailStart || (showAll && targetIndex < start)) revealIndex(Math.min(start, targetIndex));
-  }, [allowShowAll, fullWindow, jumpTarget?.nonce, onShowAllChange, revealIndex, showAll, start, tailStart, targetIndex]);
+  }, [allowShowAll, fullWindow, jumpTarget, onLocateShowAll, revealIndex, showAll, start, tailStart, targetIndex]);
 
   // 三行预览的展开正文挂在下方稳定 keyed 列表，窗口内正文排在窗口外标题之前；
   // 查看全部步骤与详细档在原行内联展开，仅窗口外的展开思考保留在下方列表。

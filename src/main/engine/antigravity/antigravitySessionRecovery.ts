@@ -63,6 +63,9 @@ export function createAntigravitySessionRecovery(deps: {
     ...(deps.accountPool.isLoggedOut ? { isLoggedOut: (slot) => deps.accountPool.isLoggedOut!(slot) } : {}),
     ...(deps.accountPool.isAuthBlocked ? { isAuthBlocked: (slot) => deps.accountPool.isAuthBlocked!(slot) } : {}),
     ...(deps.accountPool.isSlotUsable ? { isSlotUsable: (slot) => deps.accountPool.isSlotUsable!(slot) } : {}),
+    ...(deps.accountPool.isAutoSwitchExcluded
+      ? { isAutoSwitchExcluded: (slot) => deps.accountPool.isAutoSwitchExcluded!(slot) }
+      : {}),
     ...(deps.accountPool.hasRestrictedSlot ? { hasRestrictedSlot: () => deps.accountPool.hasRestrictedSlot!() } : {}),
     ...(deps.accountPool.pickUsableSlot ? { pickUsableSlot: (options) => deps.accountPool.pickUsableSlot!(options) } : {}),
     ...(deps.accountPool.pickBalancedSlot ? { pickBalancedSlot: (options) => deps.accountPool.pickBalancedSlot!(options) } : {}),
@@ -81,6 +84,9 @@ export function createAntigravitySessionRecovery(deps: {
       : {}),
     ...(deps.accountPool.slotEmail ? { slotEmail: (slot) => deps.accountPool.slotEmail!(slot) } : {}),
     ...(deps.accountPool.onSlotInvalidated ? { onSlotInvalidated: (listener) => deps.accountPool.onSlotInvalidated!(listener) } : {}),
+    ...(deps.accountPool.onSlotCredentialsChanged
+      ? { onSlotCredentialsChanged: (listener) => deps.accountPool.onSlotCredentialsChanged!(listener) }
+      : {}),
     cancelProbe: async (slot) => {
       await deps.accountPool.cancelUsage(slot);
     },

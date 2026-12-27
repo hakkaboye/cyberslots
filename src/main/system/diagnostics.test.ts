@@ -15,8 +15,9 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+const getAppMetricsMock = vi.hoisted(() => vi.fn<() => Array<{ pid: number; type: string }>>(() => []));
 vi.mock('electron', () => ({
-  app: { getPath: () => 'C:/tmp/cyberslots-diag-test' },
+  app: { getPath: () => 'C:/tmp/cyberslots-diag-test', getAppMetrics: () => getAppMetricsMock() },
 }));
 
 /** 假 PowerShell：按调用序吐出帧。回调用 `(err, {stdout, stderr})` 形态喂 promisify。 */
@@ -40,6 +41,7 @@ import {
   parseLinuxProcStat,
   parseLinuxProcStatm,
 } from './diagnostics';
+import { getLatestDiagnosisSummary, resetLatestDiagnosisSummaryForTest } from './mainActivity';
 
 const SAMPLE_WINDOW_MS = 1200;
 
@@ -97,11 +99,15 @@ describe('createDiagnosisTrigger', () => {
     vi.useFakeTimers();
     execFile.mockReset();
     logWarn.mockReset();
+    getAppMetricsMock.mockReset();
+    getAppMetricsMock.mockReturnValue([]);
+    resetLatestDiagnosisSummaryForTest();
     answerWithAlternatingFrames();
   });
 
   afterEach(() => {
     Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+    resetLatestDiagnosisSummaryForTest();
     vi.useRealTimers();
   });
 
@@ -220,6 +226,18 @@ describe('createDiagnosisTrigger', () => {
       'high load diagnosis captured',
       expect.objectContaining({ verdict: expect.any(String) }),
     );
+  });
+
+  it('captures read-only child process summary into mainActivity when app metrics are available', async () => {
+    getAppMetricsMock.mockReturnValue([{ pid: process.pid, type: 'Browser' }]);
+    const trigger = createDiagnosisTrigger();
+    await fire(trigger);
+    const summary = getLatestDiagnosisSummary();
+    expect(summary).toBeDefined();
+    expect(summary?.childCount).toBe(1);
+    // frame() gives child node.exe WorkingSetSize = 2e9 bytes = 1907.3 MiB
+    expect(summary?.childMemMb).toBe(1907.3);
+    expect(typeof summary?.at).toBe('number');
   });
 });
 

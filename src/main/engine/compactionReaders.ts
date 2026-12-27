@@ -3,12 +3,15 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { RACE_HANDOVER_NOTE_PREFIXES } from '@shared/raceHandoverProjection';
+import type { SessionMeta } from '@shared/types';
 import { writeFileAtomicSync } from '../util/atomicFile';
+import { isPathWithinPhysical } from '../util/pathIdentity';
 import { claudeProjectSlug } from './codec/claudeCodec';
 import { decodeDshFrames, dshSessionDir } from './codec/dshCodec';
 import { ompSessionFileName, ompSessionSlug, uuidv7At } from './codec/ompCodec';
@@ -18,9 +21,9 @@ import { codexHomeDir } from './codex/codexHome';
 import { dshHome } from './dsh/resolveDsh';
 import { resolveOmpResumeTarget } from './omp/resumeTarget';
 import { ompSessionStorage } from './ompShared/ompHome';
-import type { FileLevelForkResult, NativeCompactionExtract } from './plugins/types';
+import type { FileLevelForkResult, NativeCompactionExtract, RemoveTranscriptResult } from './plugins/types';
 
-export type { FileLevelForkResult, NativeCompactionExtract };
+export type { FileLevelForkResult, NativeCompactionExtract, RemoveTranscriptResult };
 
 export const SUMMARY_OPEN_TAG = '<compaction_summary>';
 export const SUMMARY_CLOSE_TAG = '</compaction_summary>';
@@ -98,20 +101,324 @@ export function forkClaudeTranscript(parentEngineSessionId: string, targetCwd?: 
   }
 }
 
+const OMP_HEADER_CHUNK_BYTES = 8192;
+/** 对齐 OMP 19.x `session-header-id.ts` 的 `SESSION_HEADER_READ_LIMIT`（1 MiB）。 */
+const OMP_HEADER_MAX_BYTES = 1024 * 1024;
+const OMP_READ_EINTR_RETRIES = 3;
+
+function parseJsonObjectLine(line: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 严格对齐 OMP 19.x `session-title-slot.ts#parseTitleSlotObject`。 */
+function isOmpTitleSlotRecord(rec: Record<string, unknown>): boolean {
+  return (
+    rec.type === 'title' &&
+    rec.v === 1 &&
+    typeof rec.title === 'string' &&
+    typeof rec.updatedAt === 'string' &&
+    typeof rec.pad === 'string' &&
+    (rec.source === undefined || rec.source === 'auto' || rec.source === 'user')
+  );
+}
+
+/**
+ * 分类 OMP 会话文件头部行。
+ * 对齐 OMP 19.x `session-loader.ts` / `session-header-id.ts`：
+ * - 仅物理第 1 行允许至多 1 条合法 `type:'title'` 定宽槽（且拒绝前置 `\uFEFF`，
+ *   避免 OMP `updateSessionTitle` 偏移 0 覆写 256 字节时破坏第 2 行 `session` 头，
+ *   以及 `readTextSync` 不剥 BOM 导致读失败）；
+ * - 其余非空前置行一律拒绝，首个非空记录（或紧跟 `title` 槽的首个非空记录）必须是 `type:'session'`。
+ */
+function classifyOmpHeaderLine(
+  rawLine: string,
+  isPhysicalFirstLine: boolean,
+): 'empty' | 'session' | 'title' | 'invalid' {
+  const noCr = rawLine.replace(/\r$/, '');
+  const hasLeadingBom = isPhysicalFirstLine && noCr.startsWith('\uFEFF');
+  const candidate = hasLeadingBom ? noCr.slice(1) : noCr;
+  // 不使用 .trim()（会静默吞掉非首行或前置空格后的 \uFEFF，与 JSON.parse / OMP ignoreBOM 语义不一致）
+  if (!candidate.replace(/[ \t]+/g, '')) return 'empty';
+  const rec = parseJsonObjectLine(candidate);
+  if (!rec) return 'invalid';
+  if (rec.type === 'session') return 'session';
+  if (isPhysicalFirstLine && !hasLeadingBom && isOmpTitleSlotRecord(rec)) return 'title';
+  return 'invalid';
+}
+
+function readSyncRetry(fd: number, buf: Buffer, offset: number, length: number, position: number): number {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return readSync(fd, buf, offset, length, position);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'EINTR' && attempt < OMP_READ_EINTR_RETRIES) continue;
+      throw err;
+    }
+  }
+}
+
+function isHeaderLineEndedAt(fd: number, offset: number): boolean {
+  const b1 = Buffer.allocUnsafe(1);
+  const n1 = readSyncRetry(fd, b1, 0, 1, offset);
+  if (n1 <= 0 || b1[0] === 0x0a) return true;
+  if (b1[0] !== 0x0d) return false;
+  const b2 = Buffer.allocUnsafe(1);
+  const n2 = readSyncRetry(fd, b2, 0, 1, offset + 1);
+  return n2 <= 0 || b2[0] === 0x0a;
+}
+
+/**
+ * 校验 omp 会话文件真实存在、非空且文件头部含合法 `type:'session'` JSONL 头（契约 604/876）。
+ * OMP 19.x 真实会话文件仅在物理第 1 行允许可选定宽 `type:'title'` 槽，其后首个非空行必须为 `type:'session'`；
+ * 仅按 8 KiB 块读取文件头部（上限 1 MiB，对齐 OMP 上游），常规会话 1 次读取即返回。
+ */
+export function isValidOmpSessionFile(file: string | undefined): boolean {
+  if (!file) return false;
+  let fd: number | undefined;
+  try {
+    // 以 O_NONBLOCK（POSIX）打开并 fstat 校验常规文件：跟随符号链接、避免 stat+open 竞态与 FIFO 阻塞。
+    fd = openSync(file, constants.O_RDONLY | (constants.O_NONBLOCK || 0));
+    if (!fstatSync(fd).isFile()) return false;
+    const buf = Buffer.allocUnsafe(OMP_HEADER_CHUNK_BYTES);
+    let total = 0;
+    let pendingParts: Buffer[] = [];
+    let isPhysicalFirstLine = true;
+
+    const flushPending = (part?: Buffer): Buffer => {
+      if (pendingParts.length === 0) return part ?? Buffer.alloc(0);
+      const lineBuf = Buffer.concat(part ? [...pendingParts, part] : pendingParts);
+      pendingParts = [];
+      return lineBuf;
+    };
+
+    const inspectLine = (lineBuf: Buffer): 'continue' | 'valid' | 'invalid' => {
+      const kind = classifyOmpHeaderLine(lineBuf.toString('utf8'), isPhysicalFirstLine);
+      isPhysicalFirstLine = false;
+      if (kind === 'session') return 'valid';
+      if (kind === 'invalid') return 'invalid';
+      return 'continue';
+    };
+
+    while (total < OMP_HEADER_MAX_BYTES) {
+      const toRead = Math.min(buf.length, OMP_HEADER_MAX_BYTES - total);
+      const bytesRead = readSyncRetry(fd, buf, 0, toRead, total);
+      if (bytesRead <= 0) {
+        return pendingParts.length > 0 && inspectLine(flushPending()) === 'valid';
+      }
+      total += bytesRead;
+      const chunk = buf.subarray(0, bytesRead);
+      let cursor = 0;
+      while (cursor < chunk.length) {
+        const nl = chunk.indexOf(0x0a, cursor);
+        if (nl < 0) break;
+        const verdict = inspectLine(flushPending(chunk.subarray(cursor, nl)));
+        if (verdict === 'valid') return true;
+        if (verdict === 'invalid') return false;
+        cursor = nl + 1;
+      }
+      if (cursor < chunk.length) {
+        pendingParts.push(Buffer.from(chunk.subarray(cursor)));
+      }
+    }
+    if (pendingParts.length > 0 && isHeaderLineEndedAt(fd, total)) {
+      return inspectLine(flushPending()) === 'valid';
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore close failure */
+      }
+    }
+  }
+}
+
+/** 异步静默删除本应用分叉创建的 omp `.jsonl` 副本（回滚/清理叶子，不阻塞事件循环）。 */
+export async function removeOmpForkFile(file: string): Promise<RemoveTranscriptResult> {
+  try {
+    await rm(file, { force: true });
+    return { status: 'removed' };
+  } catch (error) {
+    return { status: 'failed', error };
+  }
+}
+
+/** 同步判定不再被其他会话共享的 sidechat 专属 omp `.jsonl` 路径并异步删除（纯叶子，不引 logger / electron；由 omp.plugin 按引擎分发）。 */
+export function removeUnsharedSidechatOmpTranscript(
+  meta: Pick<SessionMeta, 'id' | 'sidechat' | 'engine' | 'cwd' | 'engineSessionId'>,
+  allSessions: Iterable<{ meta: Pick<SessionMeta, 'id' | 'engine' | 'cwd' | 'engineSessionId'> }>,
+): Promise<RemoveTranscriptResult> {
+  if (!meta.sidechat || !meta.engineSessionId) {
+    return Promise.resolve({ status: 'skipped' });
+  }
+  const target = resolveOmpResumeTarget(meta.cwd, meta.engineSessionId);
+  const storage = ompSessionStorage();
+  if (!target || !storage.verified || !isPathWithinPhysical(target, storage.sessionsRoot)) {
+    return Promise.resolve({ status: 'skipped' });
+  }
+  for (const s of allSessions) {
+    const other = s.meta;
+    if (other.id === meta.id || other.engine !== meta.engine || !other.engineSessionId) continue;
+    if (resolveOmpResumeTarget(other.cwd, other.engineSessionId) === target) {
+      return Promise.resolve({ status: 'skipped' });
+    }
+  }
+  return removeOmpForkFile(target);
+}
+
+export interface ForkOmpTranscriptOptions {
+  /** 源会话忙态或发生中断收敛时，在副本上沿活跃分支回退至最后闭合回合边界（绝不改写源或拷贝悬空 toolCall）。 */
+  trimToClosedTurn?: boolean;
+}
+
+function trimOmpLinesToClosedTurn(lines: string[]): string[] | undefined {
+  if (lines.length <= 1) return undefined;
+  const headerLine = lines[0]!;
+  const entries: Record<string, unknown>[] = [];
+  const rawByObj = new Map<Record<string, unknown>, string>();
+  const trailingTitleLines: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const raw = lines[i]!;
+    let obj: Record<string, unknown>;
+    try {
+      obj = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (obj.type === 'title') {
+      trailingTitleLines.push(raw);
+      continue;
+    }
+    entries.push(obj);
+    rawByObj.set(obj, raw);
+  }
+  const active = activePiFamilyBranch(entries);
+  if (active.length === 0) return undefined;
+
+  const toolResultIds = new Set<string>();
+  for (const obj of active) {
+    if (obj.type !== 'message') continue;
+    const msg = obj.message as Record<string, unknown> | undefined;
+    if (msg?.role === 'toolResult' && typeof msg.toolCallId === 'string' && msg.toolCallId) {
+      toolResultIds.add(msg.toolCallId);
+    }
+  }
+
+  const openToolCalls = new Set<string>();
+  let awaitingAssistant = false;
+  let lastClosedIdx = -1;
+  for (let i = 0; i < active.length; i++) {
+    const obj = active[i]!;
+    if (obj.type !== 'message') {
+      if (openToolCalls.size === 0 && !awaitingAssistant) lastClosedIdx = i;
+      continue;
+    }
+    const msg = obj.message as Record<string, unknown> | undefined;
+    const role = msg?.role;
+    if (role === 'user') {
+      if (msg?.attribution !== 'agent') awaitingAssistant = true;
+      continue;
+    }
+    if (role === 'toolResult') {
+      if (typeof msg?.toolCallId === 'string') openToolCalls.delete(msg.toolCallId);
+      continue;
+    }
+    if (role === 'assistant') {
+      const content = Array.isArray(msg?.content) ? msg.content : [];
+      let hasUnpaired = false;
+      let hasAnyToolCall = false;
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        const rec = block as Record<string, unknown>;
+        if (rec.type === 'toolCall') {
+          hasAnyToolCall = true;
+          if (typeof rec.id === 'string' && rec.id) {
+            if (!toolResultIds.has(rec.id)) hasUnpaired = true;
+            openToolCalls.add(rec.id);
+          }
+        }
+      }
+      if (hasUnpaired) break;
+      const stopReason = typeof msg?.stopReason === 'string' ? msg.stopReason : undefined;
+      if (stopReason === 'toolUse' || (hasAnyToolCall && stopReason === undefined)) {
+        awaitingAssistant = true;
+        continue;
+      }
+      if (openToolCalls.size === 0) {
+        awaitingAssistant = false;
+        lastClosedIdx = i;
+      }
+    }
+  }
+
+  if (lastClosedIdx < 0) return undefined;
+  if (lastClosedIdx === active.length - 1 && openToolCalls.size === 0 && !awaitingAssistant) {
+    return lines;
+  }
+  const kept = active
+    .slice(0, lastClosedIdx + 1)
+    .map((obj) => rawByObj.get(obj))
+    .filter((l): l is string => l !== undefined);
+  return kept.length > 0 ? [headerLine, ...trailingTitleLines, ...kept] : undefined;
+}
+
+interface ParsedOmpTranscript {
+  leadingTitle?: string;
+  /** 非空行切片，索引 0 恒为 `type:'session'` 头。 */
+  lines: string[];
+}
+
+function parseOmpCompleteTranscript(file: string): ParsedOmpTranscript | undefined {
+  const complete = readRawCompleteLines(file);
+  if (complete.length === 0) return undefined;
+  const firstKind = classifyOmpHeaderLine(complete[0]!, true);
+  if (firstKind === 'invalid') return undefined;
+  if (firstKind === 'session') {
+    const lines = complete.filter((l) => l.trim().length > 0);
+    return lines.length > 0 ? { lines } : undefined;
+  }
+  const leadingTitle = firstKind === 'title' ? complete[0]! : undefined;
+  for (let i = 1; i < complete.length; i++) {
+    const kind = classifyOmpHeaderLine(complete[i]!, false);
+    if (kind === 'empty') continue;
+    if (kind === 'session') {
+      const lines = complete.slice(i).filter((l) => l.trim().length > 0);
+      return lines.length > 0 ? { leadingTitle, lines } : undefined;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
 /** 复制 omp 原生会话 `.jsonl` 到全新会话文件。 */
 export function forkOmpTranscript(
   parentCwd: string,
   targetCwd: string,
   parentEngineSessionId: string,
+  opts?: ForkOmpTranscriptOptions,
 ): string | undefined {
   try {
     const srcFile = resolveOmpResumeTarget(parentCwd, parentEngineSessionId);
     if (!srcFile) return undefined;
     const storage = ompSessionStorage();
     if (!storage.verified) return undefined;
-    const lines = readCompleteJsonlLines(srcFile);
-    if (lines.length === 0) return undefined;
-    const header = JSON.parse(lines[0]!) as Record<string, unknown>;
+    const parsed = parseOmpCompleteTranscript(srcFile);
+    if (!parsed) return undefined;
+    const lines = opts?.trimToClosedTurn ? trimOmpLinesToClosedTurn(parsed.lines) : parsed.lines;
+    if (!lines || lines.length === 0) return undefined;
+    const rawHeaderLine = parsed.leadingTitle ? lines[0]! : lines[0]!.replace(/^\uFEFF/, '');
+    const header = JSON.parse(rawHeaderLine) as Record<string, unknown>;
     if (header.type !== 'session') return undefined;
     const now = Date.now();
     const newId = uuidv7At(now);
@@ -124,20 +431,23 @@ export function forkOmpTranscript(
     const outDir = join(storage.sessionsRoot, ompSessionSlug(targetCwd, homedir(), tmpdir()));
     mkdirSync(outDir, { recursive: true });
     const outFile = join(outDir, ompSessionFileName(newId, now));
-    writeFileAtomicSync(outFile, `${[nextHeader, ...lines.slice(1)].join('\n')}\n`);
+    const outLines = parsed.leadingTitle
+      ? [parsed.leadingTitle, nextHeader, ...lines.slice(1)]
+      : [nextHeader, ...lines.slice(1)];
+    writeFileAtomicSync(outFile, `${outLines.join('\n')}\n`);
     return outFile;
   } catch {
     return undefined;
   }
 }
 
-function readCompleteJsonlLines(file: string): string[] {
+function readRawCompleteLines(file: string): string[] {
   const raw = readFileSync(file, 'utf8');
-  if (!raw) return [];
-  return raw
-    .split(/\r?\n/)
-    .slice(0, -1)
-    .filter((l) => l.trim().length > 0);
+  return raw ? raw.split(/\r?\n/).slice(0, -1) : [];
+}
+
+function readCompleteJsonlLines(file: string): string[] {
+  return readRawCompleteLines(file).filter((l) => l.trim().length > 0);
 }
 
 function extractTextFromBlocks(content: unknown): string {

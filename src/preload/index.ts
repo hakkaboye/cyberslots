@@ -11,6 +11,7 @@ import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, Cron
 import type { WebAnnotation, WebAnnotationEvent, WebBookmarkSnapshot, WebDebugEvent, WebDownloadEvent, WebPasswordSaveAsk, WebPermissionAsk, WebPopupBookmarkAction, WebPopupZoomState, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import type { AdminCustomAcpStoreSnapshot } from '@shared/customAcp';
 import type { AppUpdateState } from '@shared/appUpdate';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -188,6 +189,10 @@ const api: CyberSlotsApi = {
   worktreeMergeDispatch: (req) => ipcRenderer.invoke(IPC.worktreeMergeDispatch, req),
   worktreePendingSummary: () => ipcRenderer.invoke(IPC.worktreePendingSummary),
   worktreeQuickCommit: (req) => ipcRenderer.invoke(IPC.worktreeQuickCommit, req),
+  gitSessionStatus: (sessionId, opts) => ipcRenderer.invoke(IPC.gitSessionStatus, sessionId, opts),
+  gitCommitPlan: (sessionId) => ipcRenderer.invoke(IPC.gitCommitPlan, sessionId),
+  gitCommit: (req) => ipcRenderer.invoke(IPC.gitCommit, req),
+  gitPush: (req) => ipcRenderer.invoke(IPC.gitPush, req),
   worktreeMigrate: (req) => ipcRenderer.invoke(IPC.worktreeMigrate, req),
   worktreeIsolatePrecheck: (req) => ipcRenderer.invoke(IPC.worktreeIsolatePrecheck, req),
   worktreeBranchToWorktree: (req) => ipcRenderer.invoke(IPC.worktreeBranchToWorktree, req),
@@ -210,13 +215,15 @@ const api: CyberSlotsApi = {
   sessionCompact: (sessionId) => ipcRenderer.invoke(IPC.sessionCompact, sessionId),
   sessionContinue: (sessionId) => ipcRenderer.invoke(IPC.sessionContinue, sessionId),
   sessionShadowRefusal: (sessionId) => ipcRenderer.invoke(IPC.sessionShadowRefusal, sessionId),
-  sessionChangesList: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesList, sessionId),
+  sessionChangesList: (sessionId, opts) => ipcRenderer.invoke(IPC.sessionChangesList, sessionId, opts),
   sessionChangesDiff: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesDiff, sessionId, path),
   sessionChangesRevert: (sessionId, path, force) => ipcRenderer.invoke(IPC.sessionChangesRevert, sessionId, path, force),
   sessionChangesAccept: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesAccept, sessionId, path),
   sessionChangesRevertSafety: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesRevertSafety, sessionId),
   sessionChangesUndoRevert: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesUndoRevert, sessionId),
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
+  sessionTurnChanges: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionTurnChanges, sessionId, messageId),
+  sessionTurnFileDiff: (sessionId, messageId, path) => ipcRenderer.invoke(IPC.sessionTurnFileDiff, sessionId, messageId, path),
   sessionMessageExists: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMessageExists, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId, displayText, selections, xagentDispatch, sessionLinks, bypassRaceHostLockKey) =>
@@ -395,6 +402,7 @@ const api: CyberSlotsApi = {
   antigravityAccountAdd: () => ipcRenderer.invoke(IPC.antigravityAccountAdd),
   antigravityAccountRemove: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRemove, slot),
   antigravityAccountSelect: (slot) => ipcRenderer.invoke(IPC.antigravityAccountSelect, slot),
+  antigravityAccountSkipAutoSwitch: (slot, skip) => ipcRenderer.invoke(IPC.antigravityAccountSkipAutoSwitch, slot, skip),
   antigravityAccountLogin: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogin, slot),
   antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
   antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
@@ -927,6 +935,18 @@ const api: CyberSlotsApi = {
   },
   sttGetTencentSignedUrl: () => ipcRenderer.invoke(IPC.sttGetTencentSignedUrl),
   sttGetVertexToken: () => ipcRenderer.invoke(IPC.sttGetVertexToken),
+  customAcpList: () => ipcRenderer.invoke(IPC.customAcpList),
+  customAcpUpsert: (input) => ipcRenderer.invoke(IPC.customAcpUpsert, input),
+  customAcpDelete: (id) => ipcRenderer.invoke(IPC.customAcpDelete, id),
+  customAcpReorder: (ids) => ipcRenderer.invoke(IPC.customAcpReorder, ids),
+  customAcpSetGroupAnchor: (anchor) => ipcRenderer.invoke(IPC.customAcpSetGroupAnchor, anchor),
+  customAcpProbe: (id, mode) => ipcRenderer.invoke(IPC.customAcpProbe, id, mode),
+  customAcpGetTrustSummary: (profileId, cwd) => ipcRenderer.invoke(IPC.customAcpGetTrustSummary, profileId, cwd),
+  onCustomAcpUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, snapshot: AdminCustomAcpStoreSnapshot): void => listener(snapshot);
+    ipcRenderer.on(IPC.customAcpUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.customAcpUpdated, wrapped);
+  },
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile: (file) => webUtils.getPathForFile(file),
 };

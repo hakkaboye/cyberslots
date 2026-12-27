@@ -57,6 +57,14 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT } from '../i18n';
 import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
+import {
+  buildMobileHostKey,
+  clearMobileHostCaches,
+  readMobileHomeCreateCache,
+  readMobilePendingSummaryCache,
+  writeMobileHomeCreateCache,
+  writeMobilePendingSummaryCache,
+} from '../services/mobileHostCaches';
 
 // ── 首页位置记忆（进入会话/设置等深页再返回时恢复）─────────────────
 // HomePage 在 App 的 key=route.page 下会随路由切换卸载/重挂，模块级缓存
@@ -64,27 +72,10 @@ import { haptics } from '../services/haptics';
 // 「滚动位置随分区重置」：restore 只在首页本次挂载的初始 tab 上执行一次。
 let homeSavedScroll = 0;
 
-// ── 新建对话弹层数据缓存（模块级：HomePage 重挂载不丢）──
-// 引擎可用性在桌面侧是 spawn CLI 的秒级重探测，不能每次开弹层/重挂首页都
-// 现拉。TTL 内直接同步采用缓存（零 RPC）；过期由下次打开时静默刷新兜底
-//（桌面侧另有 SWR 快照缓存双保险，过期请求也即时返回旧值）。
-const CREATE_DATA_TTL_MS = 60_000;
-const createCache: {
-  engines?: EngineInfo[];
-  projects?: RemoteProjectEntry[];
-  workspaces?: RemoteWorkspaceEntry[];
-  at: number;
-} = { at: 0 };
-
-function createCacheFresh(): boolean {
-  return createCache.at > 0 && Date.now() - createCache.at < CREATE_DATA_TTL_MS;
-}
+// ── 新建对话弹层数据缓存已收口至 mobileHostCaches.ts（按 hostId\0deviceId 分区）──
 
 export function clearCreateCacheForTest(): void {
-  createCache.at = 0;
-  createCache.engines = undefined;
-  createCache.projects = undefined;
-  createCache.workspaces = undefined;
+  clearMobileHostCaches('host-reset');
   useRemoteStore.setState({ engines: [] });
 }
 
@@ -205,13 +196,22 @@ export default function HomePage(): JSX.Element {
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
   // 初值直接吃模块缓存：进页即有列表，不等 RPC。
-  const [engines, setEngines] = useState<EngineInfo[]>(() => createCache.engines ?? []);
+  const [engines, setEngines] = useState<EngineInfo[]>(() => {
+    const st = useRemoteStore.getState();
+    return readMobileHomeCreateCache(buildMobileHostKey(st.hostId, st.deviceId)).value.engines ?? [];
+  });
   const [enginesLoading, setEnginesLoading] = useState(false);
   // dsh 模式清单（仅选中 dsh 时拉；见下方 effect）。空数组 = 未拉到/该引擎无此概念。
   const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; description?: string; isDefault?: true }>>([]);
   const [agentPreset, setAgentPreset] = useState<string>('');
-  const [projects, setProjects] = useState<RemoteProjectEntry[]>(() => createCache.projects ?? []);
-  const [workspacesRpc, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => createCache.workspaces ?? []);
+  const [projects, setProjects] = useState<RemoteProjectEntry[]>(() => {
+    const st = useRemoteStore.getState();
+    return readMobileHomeCreateCache(buildMobileHostKey(st.hostId, st.deviceId)).value.projects ?? [];
+  });
+  const [workspacesRpc, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => {
+    const st = useRemoteStore.getState();
+    return readMobileHomeCreateCache(buildMobileHostKey(st.hostId, st.deviceId)).value.workspaces ?? [];
+  });
   // 工作区实体列表的权威源是 settings 投影（桌面增删改都广播 settings.updated）；
   // workspace.list 只服务旧桌面兜底（不投影 workspaces 字段时仍能列出实体）。
   // 两者共用同一形状，优先吃 settings —— 桌面改名后手机端无需任何请求即同步。
@@ -344,27 +344,39 @@ export default function HomePage(): JSX.Element {
     didMountRef.current = true;
   }, [collapsedGroups, groupSteps, hostId]);
 
-  /** 拉取待合流摘要：失败/旧桌面无此方法（-32601）一律静默，保留旧数据不打扰用户。 */
-  const fetchPendingMerge = useCallback((): void => {
+  /** 拉取待合流摘要：默认走 15s 宿主级 TTL 缓存；打开筛选抽屉/切换开关时 `force=true` 穿透；失败/旧桌面无此方法（-32601）一律静默。 */
+  const fetchPendingMerge = useCallback((force = false): void => {
+    const st = useRemoteStore.getState();
+    const hostKey = buildMobileHostKey(st.hostId, st.deviceId);
+    if (!force) {
+      const cached = readMobilePendingSummaryCache(hostKey);
+      if (cached) {
+        if (st.pendingMerge !== cached) useRemoteStore.setState({ pendingMerge: cached });
+        return;
+      }
+    }
     if (pendingInflightRef.current) return;
     pendingInflightRef.current = true;
     void client
       .call<WorktreePendingSummary>('worktree.pendingSummary', {})
-      .then((r) => useRemoteStore.setState({ pendingMerge: r ?? {} }))
+      .then((r) => {
+        const value = r ?? {};
+        writeMobilePendingSummaryCache(hostKey, value);
+        useRemoteStore.setState({ pendingMerge: value });
+      })
       .catch(() => undefined)
       .finally(() => {
         pendingInflightRef.current = false;
       });
   }, []);
-  // 拉取时机：①开关由关转开立即拉（开关在抽屉内，此刻抽屉必开）；
-  // ②开关开启状态下重开筛选抽屉时重拉保新鲜（覆盖桌面侧外部提交场景）。
+  // 拉取时机：①开关由关转开立即穿透拉取（开关在抽屉内，此刻抽屉必开）；
+  // ②开关开启状态下重开筛选抽屉时强制重拉保新鲜（覆盖桌面侧外部提交场景）。
   useEffect(() => {
-    if (pendingOnly && sortOpen) fetchPendingMerge();
+    if (pendingOnly && sortOpen) fetchPendingMerge(true);
   }, [pendingOnly, sortOpen, fetchPendingMerge]);
-  // ③组件重挂（进会话页再回来）无条件拉一次 —— 分支图标默认高亮依赖最新
-  //   快照，不再 gate 在「仅看待合流」开关上（开关只是筛选视图）。
+  // ③组件重挂（进会话页再回来）按 15s TTL 复用缓存，超期后自动拉取最新快照。
   useEffect(() => {
-    fetchPendingMerge();
+    fetchPendingMerge(false);
   }, [fetchPendingMerge]);
 
   const toggleGroup = (key: string): void => {
@@ -513,21 +525,23 @@ export default function HomePage(): JSX.Element {
    *  过期/缺失才发请求 —— 已有旧数据时静默刷新（不白转圈），弹层先显旧值、
    *  新值到了无缝替换。挂载预取与 FAB 打开共用本入口。 */
   const loadCreateData = useCallback((): void => {
-    if (createCacheFresh() && createCache.engines) {
-      adoptEngines(createCache.engines);
-      setProjects(createCache.projects ?? []);
-      setWorkspaces(createCache.workspaces ?? []);
+    const st = useRemoteStore.getState();
+    const hostKey = buildMobileHostKey(st.hostId, st.deviceId);
+    const cached = readMobileHomeCreateCache(hostKey);
+    if (cached.fresh && cached.value.engines) {
+      adoptEngines(cached.value.engines);
+      setProjects(cached.value.projects ?? []);
+      setWorkspaces(cached.value.workspaces ?? []);
       return;
     }
     // 有任何旧数据可显示 → 静默刷新；完全空白才出 loading 占位。
-    const silent = !!(createCache.engines?.length || createCache.projects?.length);
+    const silent = !!(cached.value.engines?.length || cached.value.projects?.length);
     if (!silent) setEnginesLoading(true);
     void client
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then((list) => {
         if (!Array.isArray(list)) return;
-        createCache.engines = list;
-        createCache.at = Date.now();
+        writeMobileHomeCreateCache(hostKey, { engines: list });
         adoptEngines(list);
       })
       .catch(() => undefined)
@@ -536,7 +550,7 @@ export default function HomePage(): JSX.Element {
       .call<RemoteProjectEntry[]>('project.list', {})
       .then((list) => {
         if (!Array.isArray(list)) return;
-        createCache.projects = list;
+        writeMobileHomeCreateCache(hostKey, { projects: list });
         setProjects(list);
       })
       .catch(() => undefined);
@@ -544,9 +558,8 @@ export default function HomePage(): JSX.Element {
     void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {})
       .then((list) => {
-        // 创建工作区或更新的请求已发出 → 本响应是旧快照，不能覆盖新列表。
         if (wsSeq !== workspaceListSeqRef.current || !Array.isArray(list)) return;
-        createCache.workspaces = list;
+        writeMobileHomeCreateCache(hostKey, { workspaces: list });
         setWorkspaces(list);
       })
       .catch(() => undefined);
@@ -672,7 +685,8 @@ export default function HomePage(): JSX.Element {
     workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
     setWorkspaces((prev) => {
       const next = [workspace, ...prev.filter((w) => w.id !== workspace.id)];
-      createCache.workspaces = next;
+      const st = useRemoteStore.getState();
+      writeMobileHomeCreateCache(buildMobileHostKey(st.hostId, st.deviceId), { workspaces: next });
       return next;
     });
     const ok = await createSession({ cwd: '', workspaceId: workspace.id, worktree: worktreeOn }, workspace.name);
@@ -881,7 +895,7 @@ export default function HomePage(): JSX.Element {
         refreshAll('manual'),
         client.pingOnce().catch(() => undefined),
       ]);
-      fetchPendingMerge(); // 手动刷新联动待合流快照（分支图标高亮保新鲜）
+      fetchPendingMerge(true); // 手动刷新联动待合流快照（分支图标高亮保新鲜）
       void loadCreateData();
       await minSpin;
       const ok = listRes.status === 'fulfilled' && listRes.value === true;
@@ -900,7 +914,7 @@ export default function HomePage(): JSX.Element {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div data-testid="mobile-home-page" className="flex h-full flex-col">
       {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 不画底部分隔线） */}
       <div
         className="shrink-0 select-none"

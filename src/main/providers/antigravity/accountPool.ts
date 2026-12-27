@@ -109,6 +109,7 @@ import {
   readSlotAccountEmail,
   reconcileProDowngrade,
   reconcileSlotCooldowns,
+  setAccountAutoSwitchExcluded,
   slotGeminiHome,
   slotTokenPath,
   type AccountState,
@@ -119,11 +120,13 @@ import {
   buildAccountSnapshotCatalogExtras,
   hasConfirmedAntigravityModelSlot,
   hasRestrictedAntigravitySlot,
+  assertIsolatedMutableSlot,
   poolClosedError,
   poolClosedText,
   resolveSessionAccountSlot,
   sharedCredentialSlotText,
   shouldInvalidateCatalogOnLiveQuota,
+  shouldUpdateAutoSwitchExcluded,
   supersededView,
 } from './accountPoolSnapshot';
 
@@ -209,6 +212,7 @@ export class AntigravityAccountPool {
   private readonly usageMeta = new Map<AntigravityAccountSlotId, AntigravityUsageGroupMeta>();
   private readonly channelHealth = new AntigravityChannelHealth();
   private readonly invalidationListeners = new Set<(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void>();
+  private readonly credentialsChangedListeners = new Set<(slot: AntigravityAccountSlotId) => void>();
   private readonly quotaListeners = new Set<(slot: AntigravityAccountSlotId, view: AntigravityAccountView) => void>();
 
   constructor(options: AntigravityAccountPoolOptions) {
@@ -562,6 +566,13 @@ export class AntigravityAccountPool {
     };
   }
 
+  onSlotCredentialsChanged(listener: (slot: AntigravityAccountSlotId) => void): () => void {
+    this.credentialsChangedListeners.add(listener);
+    return () => {
+      this.credentialsChangedListeners.delete(listener);
+    };
+  }
+
   private emitSlotInvalidated(slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out'): void {
     for (const listener of [...this.invalidationListeners]) {
       try {
@@ -570,6 +581,19 @@ export class AntigravityAccountPool {
         log.warn('engine.antigravity', 'slot invalidation listener failed', {
           slot,
           reason,
+          error: diagnostic(error),
+        });
+      }
+    }
+  }
+
+  private emitSlotCredentialsChanged(slot: AntigravityAccountSlotId): void {
+    for (const listener of [...this.credentialsChangedListeners]) {
+      try {
+        listener(slot);
+      } catch (error) {
+        log.warn('engine.antigravity', 'slot credentials-changed listener failed', {
+          slot,
           error: diagnostic(error),
         });
       }
@@ -605,13 +629,17 @@ export class AntigravityAccountPool {
   }
 
   isSlotUsable(slot: AntigravityAccountSlotId): boolean {
-    if (!this.slotMutable(slot) || this.loggedOut.has(slot)) {
+    if (!this.slotMutable(slot) || this.loggedOut.has(slot) || this.isSlotTransitioning(slot)) {
       return false;
     }
     if (!this.credentialIsolated(slot) || !this.hasStoredCredentials(slot)) return false;
     if (this.restricted(slot)) return false;
     if (this.isAuthBlocked(slot)) return false;
     return true;
+  }
+
+  isAutoSwitchExcluded(slot: AntigravityAccountSlotId): boolean {
+    return this.state.accounts[slot]?.skipAutoSwitch === true;
   }
 
   noteModelUnavailable(slot: AntigravityAccountSlotId, modelId: string): void {
@@ -652,6 +680,8 @@ export class AntigravityAccountPool {
     this.clearSlotModelAvailability(slot);
     this.channelHealth.clearSlot(slot);
     forgetAntigravityCatalog(antigravityCatalogKeyForSlot(this.options.cliPath, slot));
+    this.bumpCredVersion(slot);
+    this.emitSlotCredentialsChanged(slot);
   }
 
   private currentCliVersion(): string | undefined {
@@ -717,7 +747,7 @@ export class AntigravityAccountPool {
     return hasConfirmedAntigravityModelSlot(
       this.managedSlots,
       excludeSlot,
-      (s) => this.isSlotUsable(s),
+      (s) => this.isSlotUsable(s) && !this.isAutoSwitchExcluded(s),
       (s) => this.catalogSupportForSlot(s, modelId, version),
       (s) => this.isSlotModelUnavailable(s, modelId, version),
     );
@@ -808,6 +838,7 @@ export class AntigravityAccountPool {
       credentialsRefreshedSinceAuthRequired: (slot) => this.credentialsRefreshedSinceAuthRequired(slot),
       onCredentialsRefreshed: (slot) => this.onCredentialsRefreshed(slot),
       isSlotUsable: (slot) => this.isSlotUsable(slot),
+      isAutoSwitchExcluded: (slot) => this.isAutoSwitchExcluded(slot),
       isLoggingIn: (slot) => this.isSlotTransitioning(slot),
       slotCooldownFor: (slot, channel) => this.slotCooldownFor(slot, channel),
       channelCooldownFor: (slot, channel) => this.channelCooldownFor(slot, channel),
@@ -978,6 +1009,7 @@ export class AntigravityAccountPool {
           status: this.accountStatus(slot, configured, view, missingCliError),
           ...(quota ? { quota: { ...quota, windows: quota.windows.map((window) => ({ ...window })) } } : {}),
           ...(staleQuota ? { staleQuota: { ...staleQuota, windows: staleQuota.windows.map((window) => ({ ...window })) } } : {}),
+          ...(persisted?.skipAutoSwitch === true ? { skipAutoSwitch: true } : {}),
           ...extras,
         };
       }),
@@ -1083,6 +1115,30 @@ export class AntigravityAccountPool {
     this.state.activeSlot = slot;
     this.markSlotDirty(slot);
     this.persist();
+    const snap = this.snapshot();
+    this.emitPoolUpdated(snap);
+    return snap;
+  }
+
+  setAutoSwitchExcluded(slot: AntigravityAccountSlotId, skip: boolean): AntigravityAccountPoolSnapshot {
+    const changed = shouldUpdateAutoSwitchExcluded({
+      disposed: this.disposed,
+      multiAccountIsolated: this.credentialIsolated(2),
+      mutable: this.slotMutable(slot),
+      usable: this.isSlotUsable(slot),
+      current: this.isAutoSwitchExcluded(slot),
+      skip,
+    });
+    if (!changed) return this.snapshot();
+    const prev = this.state.accounts[slot];
+    setAccountAutoSwitchExcluded(this.state, slot, skip);
+    try {
+      this.persist();
+    } catch (error) {
+      assignAccountState(this.state, slot, prev ?? {});
+      throw error;
+    }
+    log.info('engine.antigravity', 'account auto-switch skip updated', { slot, skipAutoSwitch: skip });
     const snap = this.snapshot();
     this.emitPoolUpdated(snap);
     return snap;
@@ -1738,18 +1794,16 @@ export class AntigravityAccountPool {
   }
 
   async login(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
-    if (this.disposed) throw poolClosedError();
-    if (!this.credentialIsolated(slot)) {
-      throw new Error(sharedCredentialSlotText('login'));
-    }
-    if (!this.slotMutable(slot)) {
-      throw new Error(
-        L(
-          '该账号槽不可用或正在移除，请先新增槽位后再登录',
-          'This account slot is unavailable or being removed; add a slot before signing in',
-        ),
-      );
-    }
+    assertIsolatedMutableSlot({
+      disposed: this.disposed,
+      credentialIsolated: this.credentialIsolated(slot),
+      mutable: this.slotMutable(slot),
+      action: 'login',
+      unavailableMessage: L(
+        '该账号槽不可用或正在移除，请先新增槽位后再登录',
+        'This account slot is unavailable or being removed; add a slot before signing in',
+      ),
+    });
     const pending = this.loginInFlight.get(slot);
     if (pending) return pending;
     this.channelHealth.clearSlot(slot);
@@ -1834,10 +1888,13 @@ export class AntigravityAccountPool {
             delete nextState.cooldownUntil;
             delete nextState.cooldowns;
             delete nextState.loggedOutAt;
+            delete nextState.skipAutoSwitch;
             assignAccountState(this.state, slot, nextState);
           }
           this.persist();
           this.bumpCredVersion(slot);
+          // 换号重新登录成功必须立刻作废该槽位温备与回收代际，防止旧账号 PID 被新账号会话领取串号。
+          this.emitSlotCredentialsChanged(slot);
           await this.queryAccount(slot, true);
           this.emitPoolUpdated();
         },
@@ -2000,6 +2057,7 @@ export function createAntigravityRecoveryPoolPort(deps: {
     isLoggedOut: (slot) => pool().isLoggedOut(slot),
     isAuthBlocked: (slot) => pool().isAuthBlocked(slot),
     isSlotUsable: (slot) => pool().isSlotUsable(slot),
+    isAutoSwitchExcluded: (slot) => pool().isAutoSwitchExcluded(slot),
     hasRestrictedSlot: () => pool().hasRestrictedSlot(),
     pickUsableSlot: (options) => pool().pickUsableSlot(options),
     pickBalancedSlot: (options) => pool().pickBalancedSlot(options),
@@ -2010,6 +2068,7 @@ export function createAntigravityRecoveryPoolPort(deps: {
     slotEffortsForModel: (slot, modelId) => pool().slotEffortsForModel(slot, modelId),
     slotEmail: (slot) => pool().slotEmail(slot),
     onSlotInvalidated: (listener) => pool().onSlotInvalidated(listener),
+    onSlotCredentialsChanged: (listener) => pool().onSlotCredentialsChanged(listener),
     cancelUsage: (slot) => pool().cancelUsage(slot),
     markRestricted: (slot) => pool().markRestricted(slot),
     activateSlot: (slot) => {

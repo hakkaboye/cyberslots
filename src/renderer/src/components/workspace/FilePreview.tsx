@@ -59,6 +59,7 @@ import {
   isRevalidatedDiskNoop,
   isSameFilePreviewSnap,
   isSameGitBase,
+  logFilePreviewIpcFailure,
   resolveHtmlScriptHeaderFlags,
   resolveInitialFileHydration,
   resolveLoadedFileMode,
@@ -400,13 +401,19 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       setGitBase(cachedGit);
       lineDiffRef.current = computeLineDiffForGitBase(cachedGit, draftRef.current);
     }
-    void window.cyberslots.gitBaseContent(root, path).then((g) => {
-      if (!alive || !g) return;
-      patchCachedFilePreviewGitBase(sessionId, path, g, pathOpts);
-      setGitBase((prev) => (isSameGitBase(prev, g) ? prev : g));
-      // 标记表由 useMemo 随 gitBase 重算；这里只需刷新 ref 供编辑器 reconfig。
-      lineDiffRef.current = computeLineDiff(g.base, draftRef.current);
-    });
+    void window.cyberslots
+      .gitBaseContent(root, path)
+      .then((g) => {
+        if (!alive || !g) return;
+        patchCachedFilePreviewGitBase(sessionId, path, g, pathOpts);
+        setGitBase((prev) => (isSameGitBase(prev, g) ? prev : g));
+        // 标记表由 useMemo 随 gitBase 重算；这里只需刷新 ref 供编辑器 reconfig。
+        lineDiffRef.current = computeLineDiff(g.base, draftRef.current);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        logFilePreviewIpcFailure('gitBaseContent', err, { path });
+      });
     return () => {
       alive = false;
     };
@@ -1814,11 +1821,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
                 {sticky.length > 0 && (
                   <div data-sticky-bar="" className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/45 bg-bg">
                     {sticky.map((s) => (
-                      <Tip content={`L${s.ln}`}>
+                      <Tip key={s.ln} content={`L${s.ln}`}>
                         <button
-                          key={s.ln}
                           onClick={() => jumpToLine(s.ln)}
-                          className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                          className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-soft transition-colors hover:bg-bg-hover hover:text-ink"
                         >
                           <span className="inline-block whitespace-pre" style={{ paddingLeft: stickyPad, transform: `translateX(${-stickyX}px)` }}>
                             {s.text}

@@ -8,6 +8,7 @@
 
 import { createReadStream } from 'node:fs';
 import { appendFile, open, readFile, stat } from 'node:fs/promises';
+import { StringDecoder } from 'node:string_decoder';
 
 import type { SessionMessagesTailResult } from '@shared/ipc';
 import { applyOps, applyOpsTolerant, type MessageOp } from '@shared/messageOps';
@@ -18,7 +19,8 @@ import { log } from '../log/logger';
 import { retainCorruptCopy } from '../util/atomicFile';
 import {
   normalizeKeepTurns,
-  scanTailMessagesFromSnapshotText,
+  scanReverseSnapshotObjectsRawAsync,
+  scanTailMessagesFromSnapshotRawAsync,
   snapshotPrefixMayHaveApprovalAsync,
   TAIL_DIRECT_READ_BYTES,
   TAIL_READ_WINDOWS,
@@ -52,17 +54,19 @@ export interface RecoveryResult {
   snapshotCorrupt: boolean;
   replayedJournal: boolean;
   reconciled: boolean;
+  reconciledClean: boolean;
   badTail: boolean;
 }
 
 const TAIL_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 const TAIL_SCAN_MAX_MESSAGES = 256;
 const MAX_TAIL_JOURNAL_REPLAY_BYTES = 1 * 1024 * 1024;
-const STREAMING_COLD_READ_THRESHOLD_BYTES = 10 * 1024 * 1024;
-const STREAMING_CHUNK_BYTES = 256 * 1024;
+const JOURNAL_FACTS_TAIL_BYTES = 1 * 1024 * 1024;
+export const STREAMING_COLD_READ_THRESHOLD_BYTES = 2 * 1024 * 1024;
+export const STREAMING_CHUNK_BYTES = 32 * 1024;
 
-function isJsonWs(ch: string): boolean {
-  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+function isJsonWsByte(b: number): boolean {
+  return b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
 }
 
 /** 合并快照与非空 journal 的最新磁盘 mtime（任一文件发生非 ENOENT stat 异常时返 Date.now() 防错误跳过）。 */
@@ -110,7 +114,8 @@ export interface FlushableSessionLike {
   rev: number;
   chain: Promise<void>;
   snapInFlight: boolean;
-  pendingLines: readonly string[];
+  pendingOps: readonly unknown[];
+  journalResetPending?: boolean;
 }
 
 export function collectFlushPassChains<T extends FlushableSessionLike>(
@@ -145,68 +150,91 @@ export function isAnyStateBusyForFlush<T extends FlushableSessionLike>(
 ): boolean {
   for (const st of states) {
     if (st.snapInFlight || captured.get(st) !== st.chain) return true;
-    if (st.pendingLines.length > 0 && failedStateRev.get(st) !== st.rev) return true;
+    if ((st.pendingOps.length > 0 || st.journalResetPending) && failedStateRev.get(st) !== st.rev) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * 面向超大快照（>10 MiB）的流式数组解析器：逐块（256 KiB）扫描顶层 JSON 对象，
- * 避免 `readFile` 把整个 50+ MiB 快照作为单块字符串驻留 V8 堆。
+ * 面向大快照（>2 MiB）的 raw `Buffer` 32 KiB 流式对象扫描内核：
+ * 逐块扫描顶层 JSON 对象字节区间，严禁拼 >32 KiB 的无界 JS 整包字符串。
  * 语法异常或非数组时严格返回 `snapshotCorrupt: true`，与 `JSON.parse` 语义一致。
  */
-export async function readSnapshotMessagesStreamingAsync(snapFile: string): Promise<{
-  messages: UnifiedMessage[];
+export async function streamSnapshotMessagesAsync(
+  snapFile: string,
+  onMessage: (msg: UnifiedMessage) => void,
+): Promise<{
   snapshotBytes: number;
   snapshotCorrupt: boolean;
   readErr?: unknown;
 }> {
-  const messages: UnifiedMessage[] = [];
   let snapshotBytes = 0;
   let state: 'start' | 'after-open' | 'after-comma' | 'in-obj' | 'after-obj' | 'done' = 'start';
   let arrayClosed = false;
   let depth = 0;
   let inString = false;
   let escaped = false;
-  let objParts: string[] = [];
-  let firstChunk = true;
+  let objChunks: Buffer[] = [];
+  let objChunkLen = 0;
+  let bomChecked = false;
+  let bomSkip: number[] = [];
 
   try {
     for await (const rawChunk of createReadStream(snapFile, {
-      encoding: 'utf8',
       highWaterMark: STREAMING_CHUNK_BYTES,
     })) {
-      let chunk = String(rawChunk);
-      snapshotBytes += Buffer.byteLength(chunk, 'utf8');
-      if (firstChunk) {
-        firstChunk = false;
-        if (chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
+      let buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      snapshotBytes += buf.length;
+      if (!bomChecked) {
+        for (let k = 0; k < buf.length && bomSkip.length < 3; k += 1) {
+          bomSkip.push(buf[k]!);
+        }
+        if (bomSkip.length === 3) {
+          bomChecked = true;
+          if (bomSkip[0] === 0xef && bomSkip[1] === 0xbb && bomSkip[2] === 0xbf) {
+            const consumedPrev = snapshotBytes - buf.length;
+            const drop = 3 - consumedPrev;
+            if (drop > 0) buf = buf.subarray(drop);
+          }
+        } else if (bomSkip.length > 0 && bomSkip[0] !== 0xef) {
+          bomChecked = true;
+        } else if (bomSkip.length === 2 && bomSkip[1] !== 0xbb) {
+          bomChecked = true;
+        } else {
+          // Wait for remaining BOM bytes in next chunk (tiny file edge case)
+          continue;
+        }
       }
       let objSliceStart = state === 'in-obj' ? 0 : -1;
-      for (let i = 0; i < chunk.length; i += 1) {
-        const ch = chunk[i]!;
+      for (let i = 0; i < buf.length; i += 1) {
+        const b = buf[i]!;
         if (state === 'in-obj') {
           if (inString) {
             if (escaped) escaped = false;
-            else if (ch === '\\') escaped = true;
-            else if (ch === '"') inString = false;
+            else if (b === 0x5c) escaped = true; // '\\'
+            else if (b === 0x22) inString = false; // '"'
             continue;
           }
-          if (ch === '"') {
+          if (b === 0x22) {
             inString = true;
-          } else if (ch === '{') {
+          } else if (b === 0x7b) {
             depth += 1;
-          } else if (ch === '}') {
+          } else if (b === 0x7d) {
             depth -= 1;
             if (depth === 0) {
-              objParts.push(chunk.slice(objSliceStart, i + 1));
-              const rawObj = objParts.length === 1 ? objParts[0]! : objParts.join('');
-              objParts = [];
+              const part = Buffer.from(buf.subarray(objSliceStart, i + 1));
+              objChunks.push(part);
+              objChunkLen += part.length;
+              const rawBuf = objChunks.length === 1 ? objChunks[0]! : Buffer.concat(objChunks, objChunkLen);
+              objChunks = [];
+              objChunkLen = 0;
               objSliceStart = -1;
               try {
-                messages.push(JSON.parse(rawObj) as UnifiedMessage);
+                onMessage(JSON.parse(rawBuf.toString('utf8')) as UnifiedMessage);
               } catch {
-                return { messages: [], snapshotBytes, snapshotCorrupt: true };
+                return { snapshotBytes, snapshotCorrupt: true };
               }
               state = 'after-obj';
             }
@@ -214,84 +242,364 @@ export async function readSnapshotMessagesStreamingAsync(snapFile: string): Prom
           continue;
         }
 
-        if (isJsonWs(ch)) continue;
+        if (isJsonWsByte(b)) continue;
         if (state === 'start') {
-          if (ch !== '[') return { messages: [], snapshotBytes, snapshotCorrupt: true };
+          if (b !== 0x5b) return { snapshotBytes, snapshotCorrupt: true }; // '['
           state = 'after-open';
         } else if (state === 'after-open') {
-          if (ch === ']') {
+          if (b === 0x5d) {
+            // ']'
             state = 'done';
             arrayClosed = true;
-          } else if (ch === '{') {
+          } else if (b === 0x7b) {
+            // '{'
             state = 'in-obj';
             depth = 1;
             inString = false;
             escaped = false;
-            objParts = [];
+            objChunks = [];
+            objChunkLen = 0;
             objSliceStart = i;
           } else {
-            return { messages: [], snapshotBytes, snapshotCorrupt: true };
+            return { snapshotBytes, snapshotCorrupt: true };
           }
         } else if (state === 'after-comma') {
-          if (ch === '{') {
+          if (b === 0x7b) {
             state = 'in-obj';
             depth = 1;
             inString = false;
             escaped = false;
-            objParts = [];
+            objChunks = [];
+            objChunkLen = 0;
             objSliceStart = i;
           } else {
-            // 严禁接受 JSON 尾逗号（如 `[{"id":"m1"},]`），与 JSON.parse 严格等价。
-            return { messages: [], snapshotBytes, snapshotCorrupt: true };
+            return { snapshotBytes, snapshotCorrupt: true };
           }
         } else if (state === 'after-obj') {
-          if (ch === ',') {
+          if (b === 0x2c) {
             state = 'after-comma';
-          } else if (ch === ']') {
+          } else if (b === 0x5d) {
             state = 'done';
             arrayClosed = true;
           } else {
-            return { messages: [], snapshotBytes, snapshotCorrupt: true };
+            return { snapshotBytes, snapshotCorrupt: true };
           }
         } else {
-          // Trailing non-whitespace after closing `]`
-          return { messages: [], snapshotBytes, snapshotCorrupt: true };
+          return { snapshotBytes, snapshotCorrupt: true };
         }
       }
       if (state === 'in-obj' && objSliceStart >= 0) {
-        objParts.push(chunk.slice(objSliceStart));
+        const part = Buffer.from(buf.subarray(objSliceStart));
+        objChunks.push(part);
+        objChunkLen += part.length;
       }
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { messages: [], snapshotBytes: 0, snapshotCorrupt: false };
+      return { snapshotBytes: 0, snapshotCorrupt: false };
     }
-    return { messages: [], snapshotBytes, snapshotCorrupt: true, readErr: err };
+    return { snapshotBytes, snapshotCorrupt: true, readErr: err };
   }
 
   if (!arrayClosed) {
-    return { messages: [], snapshotBytes, snapshotCorrupt: true };
+    return { snapshotBytes, snapshotCorrupt: true };
   }
-  return { messages, snapshotBytes, snapshotCorrupt: false };
+  return { snapshotBytes, snapshotCorrupt: false };
+}
+
+/** 面向超大快照（>2 MiB）的流式数组解析器（复用 raw Buffer 32 KiB 扫描内核）。 */
+export async function readSnapshotMessagesStreamingAsync(snapFile: string): Promise<{
+  messages: UnifiedMessage[];
+  snapshotBytes: number;
+  snapshotCorrupt: boolean;
+  readErr?: unknown;
+}> {
+  const messages: UnifiedMessage[] = [];
+  const res = await streamSnapshotMessagesAsync(snapFile, (msg) => messages.push(msg));
+  return res.snapshotCorrupt || res.readErr !== undefined
+    ? { messages: [], snapshotBytes: res.snapshotBytes, snapshotCorrupt: true, readErr: res.readErr }
+    : { messages, snapshotBytes: res.snapshotBytes, snapshotCorrupt: false };
+}
+
+export interface SnapshotWindowIndexEntry {
+  start: number;
+  end: number;
+  id: string;
 }
 
 /**
- * 纯只读冷恢复核：≤10 MiB 走 `readRawSnapshotAndJournalAsync` + `replaySnapshotAndJournal`，
- * >10 MiB 自动切流式对象解析（避开整包字符串峰值）并共用同一套 journal 重放 + reconcile 逻辑。
+ * 4 门控通过后的轻量窗口索引 + 定向字节切片读取器（51 MB 快照堆峰 < 4 MiB）：
+ * 单遍 raw `Buffer` 32 KiB 扫描顶层 `{start, end, id}`（严格 `depth === 1` 的顶层 `"id"` 键），
+ * 仅对目标窗口 `[startIdx, startIdx + limit)` 与 `refreshIds` 定向 `fh.read + JSON.parse`。
  */
-export async function readColdRecoveryAsync(opts: {
+export async function sliceSnapshotWindowAsync(
+  snapFile: string,
+  opts: {
+    offset?: number;
+    limit: number;
+    beforeId?: string;
+    refreshIds?: readonly string[];
+  },
+): Promise<{ total: number; items: UnifiedMessage[]; refreshed: UnifiedMessage[]; remainingRefreshIds: string[] } | null> {
+  const index: SnapshotWindowIndexEntry[] = [];
+  let fileOffset = 0;
+  let state: 'start' | 'after-open' | 'after-comma' | 'in-obj' | 'after-obj' | 'done' = 'start';
+  let arrayClosed = false;
+  let depth = 0;
+  let arrayDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let objStart = -1;
+  let curId = '';
+  let strBuf: number[] = [];
+  let expectingKey = false;
+  let lastKey = '';
+  let expectingIdValue = false;
+  let capturingId = false;
+  let bomChecked = false;
+  let bomSkip: number[] = [];
+
+  try {
+    for await (const rawChunk of createReadStream(snapFile, { highWaterMark: STREAMING_CHUNK_BYTES })) {
+      let buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      let chunkBase = fileOffset;
+      fileOffset += buf.length;
+      if (!bomChecked) {
+        for (let k = 0; k < buf.length && bomSkip.length < 3; k += 1) bomSkip.push(buf[k]!);
+        if (bomSkip.length === 3) {
+          bomChecked = true;
+          if (bomSkip[0] === 0xef && bomSkip[1] === 0xbb && bomSkip[2] === 0xbf) {
+            const drop = 3 - chunkBase;
+            if (drop > 0) {
+              buf = buf.subarray(drop);
+              chunkBase += drop;
+            }
+          }
+        } else if (bomSkip.length > 0 && bomSkip[0] !== 0xef) {
+          bomChecked = true;
+        } else if (bomSkip.length === 2 && bomSkip[1] !== 0xbb) {
+          bomChecked = true;
+        } else {
+          continue;
+        }
+      }
+      for (let i = 0; i < buf.length; i += 1) {
+        const b = buf[i]!;
+        if (state === 'in-obj') {
+          if (inString) {
+            if (escaped) {
+              if (expectingKey || capturingId) {
+                if (strBuf.length >= (capturingId ? 1024 : 128)) return null;
+                strBuf.push(0x5c, b);
+              }
+              escaped = false;
+            } else if (b === 0x5c) {
+              escaped = true;
+            } else if (b === 0x22) {
+              inString = false;
+              if (expectingKey) {
+                lastKey = Buffer.from(strBuf).toString('utf8');
+                expectingKey = false;
+                strBuf = [];
+              } else if (capturingId) {
+                try {
+                  curId = JSON.parse(`"${Buffer.from(strBuf).toString('utf8')}"`) as string;
+                } catch {
+                  curId = Buffer.from(strBuf).toString('utf8');
+                }
+                capturingId = false;
+                strBuf = [];
+              }
+            } else if (expectingKey || capturingId) {
+              if (strBuf.length >= (capturingId ? 1024 : 128)) return null;
+              strBuf.push(b);
+            }
+            continue;
+          }
+          if (b === 0x22) {
+            inString = true;
+            if (depth === 1 && arrayDepth === 0 && expectingIdValue) {
+              capturingId = true;
+              expectingIdValue = false;
+              strBuf = [];
+            } else if (depth === 1 && arrayDepth === 0 && expectingKey) {
+              strBuf = [];
+            }
+          } else if (b === 0x5b) {
+            if (depth === 1) arrayDepth += 1;
+            expectingKey = false;
+            expectingIdValue = false;
+          } else if (b === 0x5d) {
+            if (depth === 1 && arrayDepth > 0) arrayDepth -= 1;
+            expectingKey = false;
+            expectingIdValue = false;
+          } else if (b === 0x7b) {
+            depth += 1;
+            expectingKey = false;
+            expectingIdValue = false;
+          } else if (b === 0x7d) {
+            depth -= 1;
+            expectingKey = false;
+            expectingIdValue = false;
+            if (depth === 0) {
+              index.push({ start: objStart, end: chunkBase + i + 1, id: curId });
+              objStart = -1;
+              curId = '';
+              arrayDepth = 0;
+              state = 'after-obj';
+            }
+          } else if (depth === 1 && arrayDepth === 0 && b === 0x3a) {
+            // ':'
+            if (lastKey === 'id' && !curId) expectingIdValue = true;
+            lastKey = '';
+          } else if (depth === 1 && arrayDepth === 0 && b === 0x2c) {
+            // ','
+            expectingKey = true;
+            expectingIdValue = false;
+            lastKey = '';
+          } else if (depth === 1 && arrayDepth === 0 && !isJsonWsByte(b)) {
+            expectingIdValue = false;
+          }
+          continue;
+        }
+        if (isJsonWsByte(b)) continue;
+        if (state === 'start') {
+          if (b !== 0x5b) return null;
+          state = 'after-open';
+        } else if (state === 'after-open') {
+          if (b === 0x5d) {
+            state = 'done';
+            arrayClosed = true;
+          } else if (b === 0x7b) {
+            state = 'in-obj';
+            depth = 1;
+            inString = false;
+            escaped = false;
+            objStart = chunkBase + i;
+            curId = '';
+            expectingKey = true;
+            expectingIdValue = false;
+            lastKey = '';
+          } else return null;
+        } else if (state === 'after-comma') {
+          if (b === 0x7b) {
+            state = 'in-obj';
+            depth = 1;
+            inString = false;
+            escaped = false;
+            objStart = chunkBase + i;
+            curId = '';
+            expectingKey = true;
+            expectingIdValue = false;
+            lastKey = '';
+          } else return null;
+        } else if (state === 'after-obj') {
+          if (b === 0x2c) state = 'after-comma';
+          else if (b === 0x5d) {
+            state = 'done';
+            arrayClosed = true;
+          } else return null;
+        } else return null;
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { total: 0, items: [], refreshed: [], remainingRefreshIds: [] };
+    }
+    return null;
+  }
+  if (!arrayClosed) return null;
+
+  const total = index.length;
+  let endIdx = total;
+  if (opts.beforeId) {
+    const pos = index.findIndex((e) => e.id === opts.beforeId);
+    if (pos < 0) return null;
+    endIdx = pos;
+  } else if (opts.offset !== undefined && opts.offset > 0) {
+    endIdx = Math.max(0, total - opts.offset);
+  }
+  const safeLimit = Math.max(0, opts.limit);
+  const startIdx = Math.max(0, endIdx - safeLimit);
+  const targetEntries = index.slice(startIdx, endIdx);
+
+  const tailIds = new Set<string>();
+  for (const e of targetEntries) if (e.id) tailIds.add(e.id);
+  const byId = new Map<string, SnapshotWindowIndexEntry>();
+  for (const e of index) if (e.id && !tailIds.has(e.id)) byId.set(e.id, e);
+  const refreshTargets: SnapshotWindowIndexEntry[] = [];
+  const remainingRefreshIds: string[] = [];
+  if (opts.refreshIds?.length) {
+    const seenRefresh = new Set<string>();
+    for (const id of opts.refreshIds) {
+      if (seenRefresh.has(id) || tailIds.has(id)) continue;
+      seenRefresh.add(id);
+      const hit = byId.get(id);
+      if (hit) refreshTargets.push(hit);
+      // 缺失/已删 ID 静默跳过，绝不塞入 remainingRefreshIds。
+    }
+  }
+
+  let fh: Awaited<ReturnType<typeof open>>;
+  try {
+    fh = await open(snapFile, 'r');
+  } catch {
+    return null;
+  }
+  try {
+    const readEntry = async (entry: SnapshotWindowIndexEntry): Promise<UnifiedMessage | null> => {
+      const len = entry.end - entry.start;
+      const buf = Buffer.allocUnsafe(len);
+      let got = 0;
+      while (got < len) {
+        const { bytesRead } = await fh.read(buf, got, len - got, entry.start + got);
+        if (bytesRead <= 0) break;
+        got += bytesRead;
+      }
+      if (got !== len) return null;
+      return JSON.parse(buf.toString('utf8')) as UnifiedMessage;
+    };
+    const items: UnifiedMessage[] = [];
+    for (const e of targetEntries) {
+      const parsed = await readEntry(e);
+      if (!parsed) return null;
+      items.push(parsed);
+    }
+    const refreshed: UnifiedMessage[] = [];
+    for (const e of refreshTargets) {
+      const parsed = await readEntry(e);
+      if (!parsed) return null;
+      refreshed.push(parsed);
+    }
+    return { total, items, refreshed, remainingRefreshIds };
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/**
+ * 唯一共享异步恢复核（供 `MessageStore.stateAsync(retainEvidence: true)` 与 `readColdRecoveryAsync(retainEvidence: false)` 同源消费）：
+ * ≤2 MiB 走 `readRawSnapshotAndJournalAsync` + `replaySnapshotAndJournal`，
+ * >2 MiB 自动切 raw `Buffer` 32 KiB 流式对象解析并共用同一套 journal 重放 + reconcile 逻辑。
+ */
+export async function recoverSnapshotAndJournalAsync(opts: {
   sessionId: string;
   snapFile: string;
   jrnFile: string;
   reconcile?: MessageLoadReconcile;
-}): Promise<{
-  messages: UnifiedMessage[];
-  snapStamp: string | undefined;
-  jrnStamp: string | undefined;
-  snapMtimeMs: number;
-  latestMtimeMs: number;
-  degraded: boolean;
-}> {
+  retainEvidence?: boolean;
+}): Promise<
+  RecoveryResult & {
+    snapStamp: string | undefined;
+    jrnStamp: string | undefined;
+    snapMtimeMs: number;
+    latestMtimeMs: number;
+    degraded: boolean;
+  }
+> {
+  const retainEvidence = opts.retainEvidence !== false;
   const [snapMeta, jrnMeta] = await Promise.all([
     computeFileStampAsync(opts.snapFile),
     computeFileStampAsync(opts.jrnFile, { emptyAsZero: true }),
@@ -308,10 +616,10 @@ export async function readColdRecoveryAsync(opts: {
       snapReadErr: raw.snapReadErr,
       jrnReadErr: raw.jrnReadErr,
       reconcile: opts.reconcile,
-      retainEvidence: false,
+      retainEvidence,
     });
     return {
-      messages: rec.messages,
+      ...rec,
       snapStamp: raw.snapStamp,
       jrnStamp: raw.jrnStamp,
       snapMtimeMs: raw.snapMtimeMs,
@@ -333,11 +641,16 @@ export async function readColdRecoveryAsync(opts: {
 
   let messages = streamed.messages;
   const snapshotCorrupt = streamed.snapshotCorrupt || streamed.readErr !== undefined;
+  if (snapshotCorrupt && retainEvidence) retainCorruptCopy(opts.snapFile);
+  let replayedJournal = false;
   let badTail = false;
+  let journalBytes = 0;
   if (jrnRes.err === undefined && jrnRes.raw !== undefined) {
     const parsed = parseJournalOps(jrnRes.raw);
     badTail = parsed.badTail;
     if (parsed.ops.length > 0) {
+      replayedJournal = true;
+      journalBytes = Buffer.byteLength(jrnRes.raw, 'utf8');
       if (snapshotCorrupt) {
         messages = applyOpsTolerant(messages, parsed.ops, () => 'append');
       } else {
@@ -348,21 +661,62 @@ export async function readColdRecoveryAsync(opts: {
         }
       }
     }
+    if (badTail && retainEvidence) retainCorruptCopy(opts.jrnFile);
   }
+  let reconciled = false;
   if (opts.reconcile) {
     try {
-      messages = opts.reconcile(messages, opts.sessionId);
+      const next = opts.reconcile(messages, opts.sessionId);
+      if (next !== messages) {
+        messages = next;
+        reconciled = true;
+      }
     } catch (err) {
       log.error('messageStore', 'cold load reconcile failed', { sessionId: opts.sessionId }, err);
     }
   }
+  const reconciledClean = !snapshotCorrupt && !badTail && !replayedJournal && !reconciled && jrnRes.err === undefined;
   return {
     messages,
+    snapshotBytes: streamed.snapshotBytes,
+    journalBytes,
+    snapshotCorrupt,
+    replayedJournal,
+    reconciled,
+    reconciledClean,
+    badTail,
     snapStamp: snapMeta.stamp,
     jrnStamp: jrnMeta.stamp,
     snapMtimeMs: snapMeta.mtimeMs,
     latestMtimeMs: Math.max(snapMeta.mtimeMs, jrnMeta.size > 0 ? jrnMeta.mtimeMs : 0),
     degraded: snapshotCorrupt || jrnRes.err !== undefined || badTail,
+  };
+}
+
+/** 纯只读冷恢复核：委托共享 `recoverSnapshotAndJournalAsync`（`retainEvidence: false`）。 */
+export async function readColdRecoveryAsync(opts: {
+  sessionId: string;
+  snapFile: string;
+  jrnFile: string;
+  reconcile?: MessageLoadReconcile;
+}): Promise<{
+  messages: UnifiedMessage[];
+  snapStamp: string | undefined;
+  jrnStamp: string | undefined;
+  snapMtimeMs: number;
+  latestMtimeMs: number;
+  degraded: boolean;
+  reconciledClean: boolean;
+}> {
+  const res = await recoverSnapshotAndJournalAsync({ ...opts, retainEvidence: false });
+  return {
+    messages: res.messages,
+    snapStamp: res.snapStamp,
+    jrnStamp: res.jrnStamp,
+    snapMtimeMs: res.snapMtimeMs,
+    latestMtimeMs: res.latestMtimeMs,
+    degraded: res.degraded,
+    reconciledClean: res.reconciledClean,
   };
 }
 
@@ -531,7 +885,17 @@ export function replaySnapshotAndJournal(opts: {
     }
   }
 
-  return { messages, snapshotBytes, journalBytes, snapshotCorrupt, replayedJournal, reconciled, badTail };
+  const reconciledClean = !snapshotCorrupt && !badTail && !replayedJournal && !reconciled && jrnReadErr === undefined;
+  return {
+    messages,
+    snapshotBytes,
+    journalBytes,
+    snapshotCorrupt,
+    replayedJournal,
+    reconciled,
+    reconciledClean,
+    badTail,
+  };
 }
 
 /** 只认对象数组；倒扫时跳过字符串内的括号，损坏或超预算一律按无候选降级。 */
@@ -606,44 +970,121 @@ export async function scanSnapshotFacts(
 ): Promise<MessageStartupFacts> {
   let hasHistory = false;
   let maxTurnId = 0;
+  let lastAccepted: UnifiedMessage | undefined;
+  let fileSize = 0;
+  let tailStartOffset = 0;
   let carry = '';
-  let tailLength = 0;
-  const tailChunks: string[] = [];
   try {
-    for await (const chunk of createReadStream(file, { encoding: 'utf8' })) {
-      const piece = String(chunk);
-      if (piece.includes('{')) hasHistory = true;
-      maxTurnId = maxTurnIdIn(carry + piece, maxTurnId);
-      carry = piece.slice(-32);
-      tailChunks.push(piece);
-      tailLength += piece.length;
-      while (tailLength > TAIL_SCAN_MAX_BYTES && tailChunks.length > 1) {
-        tailLength -= tailChunks[0]!.length;
-        tailChunks.shift();
-      }
+    const s = await stat(file);
+    fileSize = s.size;
+    tailStartOffset = Math.max(0, fileSize - TAIL_SCAN_MAX_BYTES);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
+    log.warn('messageStore', 'startup snapshot stat failed', { file }, err);
+    return { hasHistory: true, maxTurnId: 0, degraded: true };
+  }
+  // 单遍 raw Buffer 32 KiB 扫描（StringDecoder 防止跨块多字节 UTF-8 拆分）。
+  let seen = 0;
+  const decoder = new StringDecoder('utf8');
+  try {
+    for await (const rawChunk of createReadStream(file, { highWaterMark: STREAMING_CHUNK_BYTES })) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      seen += buf.length;
+      if (!hasHistory && buf.indexOf(0x7b) >= 0) hasHistory = true;
+      const chunkText = decoder.write(buf);
+      maxTurnId = maxTurnIdIn(carry + chunkText, maxTurnId);
+      carry = (carry + chunkText).slice(-32);
     }
+    const tailText = decoder.end();
+    if (tailText) maxTurnId = maxTurnIdIn(carry + tailText, maxTurnId);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
     log.warn('messageStore', 'startup snapshot read failed', { file }, err);
     return { hasHistory: true, maxTurnId: 0, degraded: true };
   }
-  const tail = tailChunks.join('').slice(-TAIL_SCAN_MAX_BYTES);
-  return { hasHistory, maxTurnId, message: findLastMessageInSnapshot(tail, accept) };
+  if (hasHistory && seen > 0) {
+    const tail = await scanSnapshotTailSatisfying(
+      file,
+      (reversed) => {
+        for (let i = 0; i < reversed.length; i += 1) {
+          if (accept(reversed[i]!)) return true;
+        }
+        return false;
+      },
+      { maxBytes: Math.min(TAIL_SCAN_MAX_BYTES, fileSize - tailStartOffset || fileSize), maxMessages: TAIL_SCAN_MAX_MESSAGES },
+    );
+    if (tail) {
+      lastAccepted = tail.messages.findLast(accept);
+    }
+  }
+  return { hasHistory, maxTurnId, message: lastAccepted };
 }
 
 export async function scanJournalFacts(
   file: string,
   accept: (message: UnifiedMessage) => boolean,
 ): Promise<MessageStartupFacts & { blockFallback?: boolean; removedIds?: ReadonlySet<string> }> {
-  let raw: string;
+  let fileSize: number;
   try {
-    raw = await readFile(file, 'utf8');
+    fileSize = (await stat(file)).size;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
+    log.warn('messageStore', 'startup journal stat failed', { file }, err);
+    return { hasHistory: true, maxTurnId: 0, degraded: true };
+  }
+  if (fileSize <= 0) return { hasHistory: false, maxTurnId: 0 };
+  // 流式统计 maxTurnId 与 hasHistory（避免超大 journal readFile 打爆堆），同时仅对有界尾窗解析 op。
+  let hasHistory = false;
+  let maxTurnId = 0;
+  let carry = '';
+  const decoder = new StringDecoder('utf8');
+  try {
+    for await (const rawChunk of createReadStream(file, { highWaterMark: STREAMING_CHUNK_BYTES })) {
+      const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      const text = decoder.write(buf);
+      if (!hasHistory && text.trim().length > 0) hasHistory = true;
+      maxTurnId = maxTurnIdIn(carry + text, maxTurnId);
+      carry = (carry + text).slice(-32);
+    }
+    const tailText = decoder.end();
+    if (tailText) {
+      if (!hasHistory && tailText.trim().length > 0) hasHistory = true;
+      maxTurnId = maxTurnIdIn(carry + tailText, maxTurnId);
+    }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
     log.warn('messageStore', 'startup journal read failed', { file }, err);
     return { hasHistory: true, maxTurnId: 0, degraded: true };
   }
-  const lines = raw.split('\n');
+  let rawTail = '';
+  const readLen = Math.min(fileSize, JOURNAL_FACTS_TAIL_BYTES);
+  const offset = fileSize - readLen;
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(file, 'r');
+    const buf = Buffer.allocUnsafe(readLen);
+    let got = 0;
+    while (got < readLen) {
+      const { bytesRead } = await fh.read(buf, got, readLen - got, offset + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    let start = 0;
+    if (offset > 0) {
+      while (start < got && start < 4 && (buf[start]! & 0xc0) === 0x80) start += 1;
+    }
+    rawTail = buf.toString('utf8', start, got);
+    if (offset > 0) {
+      const firstNl = rawTail.indexOf('\n');
+      if (firstNl >= 0) rawTail = rawTail.slice(firstNl + 1);
+    }
+  } catch (err) {
+    log.warn('messageStore', 'startup journal tail read failed', { file }, err);
+    return { hasHistory: true, maxTurnId, degraded: true };
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+  const lines = rawTail.split('\n');
   const removedIds = new Set<string>();
   let blockFallback = false;
   let message: UnifiedMessage | undefined;
@@ -669,7 +1110,7 @@ export async function scanJournalFacts(
       break;
     }
   }
-  return { hasHistory: lines.some((line) => line.trim().length > 0), maxTurnId: maxTurnIdIn(raw, 0), message, blockFallback, removedIds };
+  return { hasHistory, maxTurnId, message, blockFallback, removedIds };
 }
 
 /**
@@ -828,25 +1269,14 @@ export async function readRecentTurnsWithJournalAsync(
     }
     for (const windowBytes of TAIL_READ_WINDOWS) {
       const readLen = Math.min(size, windowBytes);
-      const offset = size - readLen;
-      const isFullFile = offset === 0;
-      const raw = await readRange(offset, readLen, !isFullFile);
-      if (isFullFile) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          return null;
-        }
-        return Array.isArray(parsed) ? finalize(parsed as UnifiedMessage[], true, false) : null;
-      }
-      const outcome = scanTailMessagesFromSnapshotText(raw, keepTurns);
+      const outcome = await scanTailMessagesFromSnapshotRawAsync(fh, size, readLen, keepTurns);
       if (outcome.status === 'invalid') return null;
       if (outcome.status === 'reached-start') return finalize(outcome.messages, true, false);
       if (outcome.status === 'satisfied') {
+        const boundaryOffset = outcome.boundaryByteOffset ?? Math.max(0, size - readLen);
         if (
           outcome.hasEarlierBeforeBoundary &&
-          (await snapshotPrefixMayHaveApprovalAsync(fh, size, offset, raw, outcome.prefixEndCharIndex))
+          (await snapshotPrefixMayHaveApprovalAsync(fh, size, boundaryOffset, ''))
         ) {
           return null;
         }
@@ -884,75 +1314,18 @@ export async function scanSnapshotTailSatisfying(
   try {
     const { size } = await fh.stat();
     if (size <= 0) return { messages: [], reachedStart: true };
-    const readLen = Math.min(size, maxBytes);
-    const offset = size - readLen;
-    const isFull = offset === 0;
-    const buf = Buffer.allocUnsafe(readLen);
-    let totalRead = 0;
-    while (totalRead < readLen) {
-      const { bytesRead } = await fh.read(buf, totalRead, readLen - totalRead, offset + totalRead);
-      if (bytesRead <= 0) break;
-      totalRead += bytesRead;
-    }
-    let startByte = 0;
-    if (!isFull) {
-      while (startByte < totalRead && startByte < 4 && (buf[startByte]! & 0xc0) === 0x80) startByte += 1;
-    }
-    const raw = buf.toString('utf8', startByte, totalRead);
-    let end = raw.length - 1;
-    while (end >= 0 && raw.charCodeAt(end) <= 32) end -= 1;
-    if (end < 0 || raw[end] !== ']') return null;
-    end -= 1;
-    while (end >= 0 && raw.charCodeAt(end) <= 32) end -= 1;
-    if (end < 0) return null;
-    if (raw[end] === '[') return { messages: [], reachedStart: true };
-
     const reversed: UnifiedMessage[] = [];
     let sawUser = false;
-    while (end >= 0 && reversed.length < maxMessages) {
-      while (end >= 0 && raw.charCodeAt(end) <= 32) end -= 1;
-      if (end < 0) return null;
-      if (raw[end] === '[') return { messages: reversed.reverse(), reachedStart: true };
-      if (raw[end] !== '}') return null;
-      let depth = 0;
-      let inString = false;
-      let start = -1;
-      for (let i = end; i >= 0; i -= 1) {
-        const ch = raw[i];
-        if (ch === '"' && !quoteEscaped(raw, i)) {
-          inString = !inString;
-          continue;
-        }
-        if (inString) continue;
-        if (ch === '}') depth += 1;
-        else if (ch === '{') {
-          depth -= 1;
-          if (depth === 0) {
-            start = i;
-            break;
-          }
-        }
-      }
-      if (start < 0) return null;
-      let msg: UnifiedMessage;
-      try {
-        msg = JSON.parse(raw.slice(start, end + 1)) as UnifiedMessage;
-      } catch {
-        return null;
-      }
-      if (!msg || typeof msg !== 'object' || typeof msg.kind !== 'string') return null;
+    const status = await scanReverseSnapshotObjectsRawAsync(fh, size, maxBytes, (msg) => {
       reversed.push(msg);
       if (msg.kind === 'user') sawUser = true;
-      if (isSatisfied(reversed, sawUser)) return { messages: reversed.reverse(), reachedStart: false };
-      end = start - 1;
-      while (end >= 0 && raw.charCodeAt(end) <= 32) end -= 1;
-      if (end < 0) return null;
-      if (raw[end] === ',') {
-        end -= 1;
-        continue;
-      }
-      if (raw[end] === '[') return { messages: reversed.reverse(), reachedStart: true };
-      return null;
+      if (isSatisfied(reversed, sawUser)) return 'stop';
+      if (reversed.length >= maxMessages) return 'stop';
+      return 'continue';
+    });
+    if (status === 'reached-start') return { messages: reversed.reverse(), reachedStart: true };
+    if (status === 'stopped' && isSatisfied(reversed, sawUser)) {
+      return { messages: reversed.reverse(), reachedStart: false };
     }
     return null;
   } catch {

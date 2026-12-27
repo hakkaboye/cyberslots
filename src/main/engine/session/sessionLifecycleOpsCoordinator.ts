@@ -1,12 +1,19 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeJsonArrayAtomic } from '../../util/atomicFile';
 
 import {
   antigravityAccountPoolSupported,
   clampAntigravityEffort,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
+import {
+  buildCustomAcpMetaFields,
+  ensureCreateSessionTrust,
+  resolveCreateSessionInitialState,
+  resolveCustomAcpProfileForCreate,
+} from './sessionCustomAcpGuards';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import type {
   AppSettings,
@@ -45,8 +52,7 @@ import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
-import { serializeHandoverHistory } from '../compactionHistory';
-import { recoverHistoricalChangeEvidence } from '../changeTrackerHistorical';
+import { serializeHandoverForEngine } from '../compactionHistory';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
@@ -60,11 +66,20 @@ import {
   resolveRaceWriteLockedForCall,
 } from './hostControlState';
 import { resetRaceResultHandoffsAfterUndo } from './sessionRaceResultStore';
-import { assertSessionFileRollbackAllowed } from './sessionAccessGuard';
+import {
+  assertNotWorktreeBusy,
+  assertNotWorktreeOrUndoBusy,
+  assertSessionFileRollbackAllowed,
+  assertSharedWorktreeIdle,
+  runWithWorktreeBusySet,
+} from './sessionAccessGuard';
+import { createChangesListFlightGate } from './changesListFlightGate';
+import { runGuardedHistoricalRecovery } from './historicalRecoveryGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
+import { runSessionTurnChanges, runSessionTurnFileDiff } from './turnChangesOps';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
 
 export interface LifecycleOpsHost {
@@ -74,14 +89,25 @@ export interface LifecycleOpsHost {
   readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
   readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'> &
     Partial<Pick<typeof worktreeService, 'forkFrom' | 'classifySessionChanges' | 'classifySessionChangesDetailed'>>;
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
   createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
   sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
   supportsAgentPreset: (engine: EngineId) => boolean;
   retainTowerSessionHint: (meta: SessionMeta) => void;
   readonly messageStore: Pick<MessageStore, 'evict' | 'delete'> &
-    Partial<Pick<MessageStore, 'getHydratedSync' | 'getHydratedAsync' | 'hydrateMessagesSync'>>;
+    Partial<
+      Pick<
+        MessageStore,
+        | 'getHydratedSync'
+        | 'getHydratedAsync'
+        | 'hydrateMessagesSync'
+        | 'isResident'
+        | 'hasUnsettledDiskWrites'
+        | 'diskFullStamp'
+        | 'revOfIfResident'
+      >
+    >;
   readonly changes: Pick<
     ChangeTracker,
     | 'listMerged'
@@ -113,6 +139,12 @@ export interface LifecycleOpsHost {
         | 'touchedPathsFor'
         | 'lifecycleGeneration'
         | 'invalidatePathIndex'
+        | 'getDiffCacheEpoch'
+        | 'getHistoricalRecoveryBaseline'
+        | 'getHistoricalRecoveryWatermark'
+        | 'setHistoricalRecoveryWatermark'
+        | 'turnChanges'
+        | 'turnFileDiff'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -251,7 +283,7 @@ export interface LifecycleOpsHost {
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
 export class SessionLifecycleOpsCoordinator {
-  private readonly changesListFlights = new Map<string, Promise<SessionChangeEntry[]>>();
+  private readonly changesListGate = createChangesListFlightGate(() => this.host.changes.getDiffCacheEpoch?.());
   /** 空闲会话首次历史补账单飞表：防并发 changesList 重入同一会话恢复。 */
   private readonly recoveringChangeSessions = new Map<string, Promise<boolean>>();
   /** 在途期间新到来的补账请求（旧任务退场后串行补跑一轮，杜绝旧代挂起时丢弃新代恢复）。 */
@@ -309,26 +341,21 @@ export class SessionLifecycleOpsCoordinator {
           : ''
         : workspace?.folders[0] ?? req.cwd ?? '',
     );
-    const creatingWorktree = req.worktree?.mode === 'new' && !!cwd;
+    const customAcpProfile = resolveCustomAcpProfileForCreate(req);
+
+    const creatingWorktree = !customAcpProfile && req.worktree?.mode === 'new' && !!cwd;
     const xagentCrossEngineWork = Boolean(parentMeta && parentIsWork && req.engine !== parentMeta.engine);
-    const trustCandidates = cwd
-      ? [
-          cwd,
-          ...(parentMeta && parentIsWork
-            ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd))
-            : []),
-        ]
-      : [];
-    const pendingStoreConfirmRoots: string[] = [];
-    for (const root of trustCandidates) {
-      const trustCheck = await this.host.trust.isTrusted(req.engine, root);
-      if (!trustCheck.trusted) {
-        if (settings.workspaceAutoTrust) await this.host.trust.confirm(req.engine, root);
-        else throw this.host.createUntrustedWorkspaceError(req.engine, root);
-      } else if (xagentCrossEngineWork && trustCheck.source === 'store') {
-        pendingStoreConfirmRoots.push(root);
-      }
-    }
+    const pendingStoreConfirmRoots = await ensureCreateSessionTrust({
+      engine: req.engine,
+      cwd,
+      extraRoots: parentMeta && parentIsWork ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd)) : [],
+      xagentCrossEngineWork,
+      workspaceAutoTrust: settings.workspaceAutoTrust,
+      profileId: customAcpProfile?.id,
+      isTrusted: (eng, root, pid) => this.host.trust.isTrusted(eng, root, pid),
+      confirm: (eng, root, pid) => this.host.trust.confirm(eng, root, pid),
+      createUntrustedError: (eng, root, pid) => this.host.createUntrustedWorkspaceError(eng, root, pid),
+    });
     let worktreeMeta: SessionWorktree | undefined;
     let worktreeWarnings: string[] = [];
     let effectiveCwd = cwd;
@@ -502,6 +529,7 @@ export class SessionLifecycleOpsCoordinator {
       slotEfforts && slotEfforts.efforts.length > 0
         ? clampAntigravityEffort(initialEffort, slotEfforts.efforts, slotEfforts.defaultEffort)
         : initialEffort;
+    const initialState = resolveCreateSessionInitialState(req.engine, modelId, effectiveEffort);
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -520,9 +548,10 @@ export class SessionLifecycleOpsCoordinator {
       parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
       ...(assignedAgySlot !== undefined ? { antigravityAccountSlot: assignedAgySlot } : {}),
       ...(inheritedCodexProviderId ? { codexProviderId: inheritedCodexProviderId } : {}),
+      ...buildCustomAcpMetaFields(customAcpProfile),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
-      modelId,
-      effort: effectiveEffort,
+      modelId: initialState.modelId,
+      effort: initialState.effort,
       permissionMode: normalizePermissionMode(
         req.engine,
         req.permissionMode ?? settings.defaultPermissionMode,
@@ -531,7 +560,7 @@ export class SessionLifecycleOpsCoordinator {
         ? (req.planMode ?? settings.defaultPlanMode)
         : false,
       agentPreset,
-      status: 'starting',
+      status: initialState.status,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       pinned: false,
@@ -589,7 +618,9 @@ export class SessionLifecycleOpsCoordinator {
         req.parentSessionId ? { copyTranscriptsFrom: req.parentSessionId } : undefined,
       );
     }
-    void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
+    if (!initialState.skipColdStart) {
+      void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
+    }
     return meta;
   }
 
@@ -631,37 +662,15 @@ export class SessionLifecycleOpsCoordinator {
       return curState === `${startEpoch}|${startTrackerGen}|${rootKey}`;
     };
     task = (async (): Promise<boolean> => {
-      const startedAt = Date.now();
-      const msgs =
-        typeof this.host.messageStore?.getHydratedAsync === 'function'
-          ? await this.host.messageStore.getHydratedAsync(sessionId)
-          : typeof this.host.messageStore?.getHydratedSync === 'function'
-            ? this.host.messageStore.getHydratedSync(sessionId)
-            : this.host.getMessages(sessionId);
-      if (!isCurrent()) return false;
-      log.info('changes', 'historical recovery started', {
+      const outcome = await runGuardedHistoricalRecovery({
         sessionId,
         root,
-        messages: msgs.length,
+        store: this.host.messageStore,
+        getMessagesFallback: (id) => this.host.getMessages(id),
+        changes: this.host.changes,
+        isCurrent,
       });
-      const summary = await recoverHistoricalChangeEvidence(
-        this.host.changes,
-        sessionId,
-        root,
-        msgs,
-        { shouldAbort: () => !isCurrent() },
-      );
-      log.info('changes', 'historical recovery completed', {
-        sessionId,
-        root,
-        candidates: summary.candidates,
-        added: summary.added,
-        skipped: summary.skipped,
-        alreadyPresent: summary.alreadyPresent,
-        ms: Date.now() - startedAt,
-        ...(summary.aborted ? { aborted: true } : {}),
-      });
-      if (summary.aborted) {
+      if (outcome.aborted) {
         this.changeRecoveryAbortState.set(sessionId, {
           epoch: startEpoch,
           trackerGen: startTrackerGen,
@@ -673,7 +682,8 @@ export class SessionLifecycleOpsCoordinator {
       if (isCurrent()) {
         this.changeRecoveryAbortState.delete(sessionId);
         this.host.recoveredChangeSessions.add(sessionId);
-        if (summary.added > 0) {
+        if (outcome.added > 0) {
+          this.changesListGate.invalidateSession(sessionId);
           this.host.changeRollup?.onChangesVisible?.(sessionId);
           return true;
         }
@@ -732,26 +742,23 @@ export class SessionLifecycleOpsCoordinator {
     }
     // 非 parentId 挂接或未开上卷的子会话补账新增时，兜底通知宿主刷新视图。
     if (anyChildAdded) {
+      this.changesListGate.invalidateSession(hostSessionId);
       this.host.changeRollup?.onChangesVisible?.(hostSessionId);
     }
   }
 
-  async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
+  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
-    const existing = this.changesListFlights.get(flightKey);
-    if (existing) return existing;
-    const flight = this.computeChangesList(s);
-    this.changesListFlights.set(flightKey, flight);
-    try {
-      return await flight;
-    } finally {
-      if (this.changesListFlights.get(flightKey) === flight) this.changesListFlights.delete(flightKey);
+    if (opts?.fresh) {
+      this.changesListGate.invalidateSession(sessionId);
+      return this.computeChangesList(s, true);
     }
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false));
   }
 
-  private async computeChangesList(s: LiveSession): Promise<SessionChangeEntry[]> {
+  private async computeChangesList(s: LiveSession, fresh = false): Promise<SessionChangeEntry[]> {
     const sessionId = s.meta.id;
     this.host.changeRollup?.autoLinkAll();
     if (s.meta.status === 'idle') {
@@ -760,7 +767,10 @@ export class SessionLifecycleOpsCoordinator {
     }
     const includeSuspects =
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
-    const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
+    const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, {
+      includeSuspects,
+      ...(fresh ? { fresh: true } : {}),
+    });
     if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
     const baselineGitHead = this.host.changes.baselineGitHeadFor?.(sessionId, s.meta.cwd);
@@ -774,6 +784,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
+        ...(fresh ? { fresh: true } : {}),
       });
       if (states.size === 0) return entries;
       return entries.map((entry) => {
@@ -898,63 +909,84 @@ export class SessionLifecycleOpsCoordinator {
     return this.host.changes.diffMerged(sessionId, s.meta.cwd, path);
   }
 
+  invalidateChangesSession(sessionId: string): void {
+    this.changesListGate.invalidateSession(sessionId);
+  }
+
   async changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.host.sessions.get(sessionId);
-    if (s) assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
-    if (s?.meta.archived) {
+    if (!s) return { reverted: [], conflicts: [] };
+    assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再回退变更', 'Workspace or Git operation is in progress — wait before reverting changes');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再回退变更', 'Another session sharing this isolated checkout is busy — wait before reverting changes');
+    if (s.meta.archived) {
       throw new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes'));
     }
-    if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
+    if (path && !this.changePathInsideSession(s.meta, path)) {
       return { reverted: [], conflicts: [] };
     }
-    this.bumpChangeRecoveryEpoch(sessionId);
-    let excludePaths: Set<string> | undefined;
-    const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
-    if (gate.checkFailed) {
-      throw new Error(
-        L(
-          '无法确认文件 Git 提交状态，已中止回退以保护已提交内容',
-          'Unable to verify Git commit status; revert aborted to protect committed files',
-        ),
-      );
-    }
-    if (path) {
-      if (gate.committed.has(pathKeyOf(path))) {
-        return { reverted: [], conflicts: [] };
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      this.bumpChangeRecoveryEpoch(sessionId);
+      let excludePaths: Set<string> | undefined;
+      const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
+      if (gate.checkFailed) {
+        throw new Error(
+          L(
+            '无法确认文件 Git 提交状态，已中止回退以保护已提交内容',
+            'Unable to verify Git commit status; revert aborted to protect committed files',
+          ),
+        );
       }
-    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
-      excludePaths = new Set([...gate.committed, ...gate.ignored]);
-    }
-    return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
+      if (path) {
+        if (gate.committed.has(pathKeyOf(path))) {
+          return { reverted: [], conflicts: [] };
+        }
+      } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+        excludePaths = new Set([...gate.committed, ...gate.ignored]);
+      }
+      try {
+        return await this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
     assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再接受变更', 'Workspace or Git operation is in progress — wait before accepting changes');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再接受变更', 'Another session sharing this isolated checkout is busy — wait before accepting changes');
     if (path && !this.changePathInsideSession(s.meta, path)) {
       const inLedger = (this.host.changes.touchedPathsFor?.(sessionId, s.meta.cwd) ?? []).some(
         (p) => pathKeyOf(p) === pathKeyOf(path),
       );
       if (!inLedger) return;
     }
-    let excludePaths: Set<string> | undefined;
-    const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
-    if (gate.checkFailed) {
-      throw new Error(
-        L(
-          '无法确认文件 Git 提交状态，已中止接受以保护已提交内容',
-          'Unable to verify Git commit status; accept aborted to protect committed files',
-        ),
-      );
-    }
-    if (path) {
-      const k = pathKeyOf(path);
-      if (gate.committed.has(k) || gate.ignored.has(k)) return;
-    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
-      excludePaths = new Set([...gate.committed, ...gate.ignored]);
-    }
-    await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      let excludePaths: Set<string> | undefined;
+      const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
+      if (gate.checkFailed) {
+        throw new Error(
+          L(
+            '无法确认文件 Git 提交状态，已中止接受以保护已提交内容',
+            'Unable to verify Git commit status; accept aborted to protect committed files',
+          ),
+        );
+      }
+      if (path) {
+        const k = pathKeyOf(path);
+        if (gate.committed.has(k) || gate.ignored.has(k)) return;
+      } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+        excludePaths = new Set([...gate.committed, ...gate.ignored]);
+      }
+      try {
+        await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
@@ -963,12 +995,21 @@ export class SessionLifecycleOpsCoordinator {
 
   async changesUndoRevert(sessionId: string): Promise<string[]> {
     const s = this.host.sessions.get(sessionId);
-    if (s) assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
-    if (s?.meta.archived) {
+    if (!s) return [];
+    assertSessionFileRollbackAllowed(s.meta, 'fileRollback');
+    assertNotWorktreeOrUndoBusy(this.host.worktreeOpsBusy, this.host.undoingSessions, sessionId, '会话正在执行工作区/提交操作，请稍后再撤销回退', 'Workspace or Git operation is in progress — wait before undoing revert');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, s.meta.worktree, this.host.sessions, this.host.sharesWorktree, '共享该隔离区的另一会话正在执行操作，请稍后再撤销回退', 'Another session sharing this isolated checkout is busy — wait before undoing revert');
+    if (s.meta.archived) {
       throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
     }
-    if (s) this.bumpChangeRecoveryEpoch(sessionId);
-    return s ? this.host.changes.undoLastRevert(sessionId, s.meta.cwd) : Promise.resolve([]);
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
+      this.bumpChangeRecoveryEpoch(sessionId);
+      try {
+        return await this.host.changes.undoLastRevert(sessionId, s.meta.cwd);
+      } finally {
+        this.changesListGate.invalidateSession(sessionId);
+      }
+    });
   }
 
   linkChanges(hostSessionId: string, builderSessionId: string): void {
@@ -988,7 +1029,12 @@ export class SessionLifecycleOpsCoordinator {
       });
       return;
     }
-    this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+    try {
+      this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      this.changesListGate.invalidateSession(builderSessionId);
+    }
   }
 
   sessionTouchedSummary(
@@ -999,15 +1045,20 @@ export class SessionLifecycleOpsCoordinator {
     return this.host.changes.touchedSummary?.(sessionIds, cwd, refusedReason);
   }
 
-  revertBuilderSessions(
+  async revertBuilderSessions(
     hostSessionId: string | undefined,
     sessionIds: readonly string[],
     root: string,
   ): Promise<RaceBuilderRevertResult> {
     if (!this.host.changes.revertSessionsToBaseline) {
-      return Promise.resolve({ reverted: false, reason: 'unavailable' });
+      return { reverted: false, reason: 'unavailable' };
     }
-    return this.host.changes.revertSessionsToBaseline(sessionIds, root, hostSessionId);
+    try {
+      return await this.host.changes.revertSessionsToBaseline(sessionIds, root, hostSessionId);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      sessionIds.forEach((id) => this.changesListGate.invalidateSession(id));
+    }
   }
 
   async absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> {
@@ -1033,7 +1084,12 @@ export class SessionLifecycleOpsCoordinator {
       });
       return;
     }
-    this.host.changes.absorb(hostSessionId, sourceSessionId, source.meta.cwd);
+    try {
+      this.host.changes.absorb(hostSessionId, sourceSessionId, source.meta.cwd);
+    } finally {
+      this.changesListGate.invalidateSession(hostSessionId);
+      this.changesListGate.invalidateSession(sourceSessionId);
+    }
   }
 
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
@@ -1057,6 +1113,14 @@ export class SessionLifecycleOpsCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (s?.meta.archived) return Promise.resolve(null);
     return s ? this.host.changes.undoPreview(sessionId, s.meta.cwd, messageId) : Promise.resolve(null);
+  }
+
+  turnChanges(sessionId: string, messageId: string) {
+    return runSessionTurnChanges(this.host, sessionId, messageId);
+  }
+
+  turnFileDiff(sessionId: string, messageId: string, path: string) {
+    return runSessionTurnFileDiff(this.host, sessionId, messageId, path);
   }
 
   messageExists(sessionId: string, messageId: string): boolean {
@@ -1100,11 +1164,19 @@ export class SessionLifecycleOpsCoordinator {
       await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
 
       try {
-        writeFileSync(
-          this.host.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json'),
-          JSON.stringify(messages),
-          'utf8',
-        );
+        const bakFile = this.host.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json');
+        const cutMsg = messages[idx];
+        const anchorBeforeId = idx > 0 ? (messages[idx - 1]?.id ?? null) : null;
+        const header = {
+          version: 1,
+          sessionId,
+          undoneAt: Date.now(),
+          cutIndex: idx,
+          cutMessageId: cutMsg?.id ?? null,
+          anchorBeforeId,
+        };
+        const prefix = `${JSON.stringify(header).slice(0, -1)},"removed":`;
+        await writeJsonArrayAtomic(bakFile, messages.slice(idx), { prefix, suffix: '}' });
       } catch {
         /* best effort */
       }
@@ -1161,7 +1233,7 @@ export class SessionLifecycleOpsCoordinator {
           : truncated;
       const replaySeed =
         replaySource.length > 0
-          ? serializeHandoverHistory(replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
+          ? serializeHandoverForEngine(s.meta.engine, replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
           : undefined;
       s.meta.contextSeed = replaySeed;
       if (replaySeed) this.host.queueSeedDocumentUpgrade(sessionId, replaySeed);
@@ -1185,6 +1257,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(target.sessionLinks?.length ? { sessionLinks: target.sessionLinks } : {}),
       };
     } finally {
+      this.changesListGate.invalidateSession(sessionId);
       this.host.undoingSessions.delete(sessionId);
       if (completed) this.host.queueCoordinator?.onUndoSettled?.(sessionId);
       const latest = this.host.sessions.get(sessionId);
@@ -1487,6 +1560,7 @@ export class SessionLifecycleOpsCoordinator {
     if (!handovering) this.host.abortPendingDispatches(sessionId);
     this.host.clearSubagentTranscriptCache(sessionId);
     this.bumpChangeRecoveryEpoch(sessionId);
+    this.changesListGate.invalidateSession(sessionId);
     this.host.recoveredChangeSessions.delete(sessionId);
     const hadAdapter = !!s.adapter;
     const adapter = s.adapter;
@@ -1495,13 +1569,14 @@ export class SessionLifecycleOpsCoordinator {
     await adapter?.dispose().catch(() => undefined);
     this.host.forgetSessionRuntimeStateOnClose(sessionId);
     this.host.releaseBuiltinMcpSession(sessionId);
+    const mcpDir = join(this.host.userDataDir, 'claude-mcp');
+    const mcpPattern = claudeMcpConfigFilePattern(sessionId);
     try {
-      rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {
-        force: true,
-      });
-    } catch {
-      /* ignore */
-    }
+      for (const name of await readdir(mcpDir)) {
+        if (!mcpPattern.test(name)) continue;
+        await rm(join(mcpDir, name), { force: true }).catch(() => undefined);
+      }
+    } catch { /* ignore missing dir */ }
     s.meta.status = 'closed';
     if (handovering) {
       this.host.resetEngineBgTasks(s);
@@ -1536,6 +1611,9 @@ export class SessionLifecycleOpsCoordinator {
     if (!this.host.sessions.has(sessionId)) return;
     const deletedMeta = this.host.sessions.get(sessionId)!.meta;
     const wt = deletedMeta.worktree;
+    assertNotWorktreeBusy(this.host.worktreeOpsBusy, sessionId, '会话正在执行工作区/提交操作，结束后才能删除', 'Finish the active workspace or Git operation before deleting this session');
+    assertSharedWorktreeIdle(this.host.worktreeOpsBusy, sessionId, wt, this.host.sessions, this.host.sharesWorktree);
+    return runWithWorktreeBusySet(this.host.worktreeOpsBusy, sessionId, async () => {
     // 只读 sidechat 共享父会话 worktree 且从不登记 ownership，删除分支绝不清理检出。
     const wtLastRef =
       !!wt &&
@@ -1622,6 +1700,7 @@ export class SessionLifecycleOpsCoordinator {
         });
     }
     log.info('session', 'session deleted', { sessionId, engine });
+    });
   }
 
   private formatChangesDigest(entries: readonly SessionChangeEntry[], widened: number): string {
@@ -1686,4 +1765,10 @@ export class SessionLifecycleOpsCoordinator {
     }
     return this.formatChangesDigest(entries, widenedTotal);
   }
+}
+
+/** 匹配某会话产生的全部私有 Claude MCP 配置文件（历史名、`.e<epoch>-<leaseSeq>`、`.e<epoch>-stdio-<seq>`），严防 `s1` 误删 `s10`。 */
+export function claudeMcpConfigFilePattern(sessionId: string): RegExp {
+  const escapedSid = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^claude-mcp-${escapedSid}(?:\\.e\\d+(?:-(?:stdio-)?\\d+)?)?\\.json$`);
 }

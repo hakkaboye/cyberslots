@@ -6,7 +6,7 @@ import { engineManifest, mapEngineManifests } from '../engines';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | 'acp';
 
 export type EngineMap<T> = Record<EngineId, T>;
 
@@ -24,6 +24,7 @@ export const ENGINE_PROCESS_OWNERSHIP = {
   claude: 'local-child',
   dsh: 'local-child',
   pi: 'local-child',
+  acp: 'local-child',
 } as const satisfies Record<EngineId, EngineProcessOwnership>;
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
@@ -66,8 +67,9 @@ export interface SubagentApplyStatus {
   degraded?: boolean;
   /** 降级成因（两端据此给不同文案，绝不笼统说「未应用」）：
    *  - external：kimi 复用了用户自跑的 web 实例，配置根本写不进去；
-   *  - residual：用户改回「跟随引擎默认」，但引擎侧残留的 [secondary_model] 删不掉
-   *    （POST /config 是 merge 语义），子代理仍绑定残留模型 —— 显示≠实际的现场。 */
+   *  - residual：用户改回「跟随引擎默认」，但引擎侧仍留着 [secondary_model]（可能是本应用
+   *    早先写下的残留，也可能是用户手写的候选池 —— 本端刻意不自动清段），子代理仍绑定
+   *    该配置 —— 显示≠实际的现场。 */
   degradedReason?: 'external' | 'residual';
   /** 最近一次下发的证据档（ack = 引擎回执 / assumed = 未回执或被拒，只算已投递）：
    *  两端据此区分「确认生效」与「按投递处理」，绝不把投递当生效。 */
@@ -303,6 +305,8 @@ export interface EngineSwitchOptions {
   /** 目标为 dsh 时的 agent preset（如 'standard'/'minimal'）。缺省 → 目标引擎
    *  配置默认（跨引擎）或源会话值（同引擎续聊）→ 再由 dsh 侧默认兜底。 */
   agentPreset?: string;
+  /** 目标为自定义 ACP 时的 Profile ID。 */
+  customAcpEngineId?: string;
   handover?: EngineSwitchHandover;
 }
 
@@ -331,6 +335,9 @@ export interface EngineSwitchPlan {
   turns: number;
   /** 目标引擎在该会话将采用的模型 id（按引擎默认链解析后；用于文案与换模型建议）。 */
   targetModelId: string;
+  /** 目标为自定义 ACP 时的 Profile ID 与预检指纹（防 TOCTOU）。 */
+  targetCustomAcpEngineId?: string;
+  targetConfigFingerprint?: string;
   /** estTokens / window（window 已知时）；供双端文案直接使用。 */
   ratio?: number;
   /** 目标引擎是否有可用的**原生交接** codec。true 时全量档不经过文本种子，

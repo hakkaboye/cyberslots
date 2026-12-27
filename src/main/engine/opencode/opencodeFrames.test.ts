@@ -97,8 +97,9 @@ describe('搬出函数保真（S1 零行为变化）', () => {
     expect(stripSubagentEnvelope('  裸正文  ')).toBe('裸正文');
   });
 
-  it('toolInputContent：command 优先；write 类才取 content；MCP 工具保留序列化入参，原生工具保持原形', () => {
-    expect(toolInputContent('bash', { command: 'ls', content: 'ignored' })).toEqual({ text: 'ls' });
+  it('toolInputContent：command 优先且写入 content.command；空白 command 忽略；write 类才取 content；MCP 工具保留序列化入参，原生工具保持原形', () => {
+    expect(toolInputContent('bash', { command: 'ls', content: 'ignored' })).toEqual({ command: 'ls' });
+    expect(toolInputContent('shell', { command: '   ' })).toBeUndefined();
     expect(toolInputContent('write', { content: 'x' })).toEqual({ text: 'x' });
     expect(toolInputContent('read', { content: 'x' })).toBeUndefined();
     expect(toolInputContent('grep', { matches: 3 })).toEqual({ matches: 3 });

@@ -11,7 +11,7 @@
  * 本文件只依赖 shared 内部纯逻辑，不触 node / DOM / react。
  */
 
-import { shellCommandTitle } from './shellCommand';
+import { shellCommandTitle, type ShellPathMode } from './shellCommand';
 
 /** 工具名 → CS 归一化 `toolKind`（ACP 枚举口径：read|edit|search|execute|fetch|other）。 */
 export function ompToolKind(toolName: string): string | undefined {
@@ -148,9 +148,9 @@ export function extractJsonToolTarget(
   kind: 'execute' | 'search' | 'read' | 'fetch' | 'edit',
 ): string | undefined {
   if (kind === 'execute') {
-    const cmd = (msg.command ?? msg.content?.command)?.trim();
-    if (cmd && !cmd.startsWith('{') && !cmd.includes('Invoke-Expression')) {
-      return cmd.split(/\r?\n/, 1)[0]!.trim() || undefined;
+    const cmd = msg.command ?? msg.content?.command;
+    if (cmd && cmd.trim() && !cmd.trimStart().startsWith('{') && !cmd.includes('Invoke-Expression')) {
+      return cmd;
     }
   }
   const raw = (msg.content?.text ?? msg.detail ?? msg.command ?? msg.content?.command)?.trim();
@@ -188,15 +188,38 @@ export function finalizeToolLabel(verb: string, object: string | undefined, tool
   return { verb, object };
 }
 
+export interface DirectToolLabelOptions {
+  cwd?: string;
+  /** 单行语义（`ToolRow` 传 `true` 切首行；`ShellCard` 传 `false` 保留多行）。 */
+  singleLine?: boolean;
+  /** 路径比较口径（双端 UI 统一传 `'strict'` 与展开区同源）。 */
+  pathMode?: ShellPathMode;
+}
+
 export function resolveDirectToolLabel(
   msg: ToolTargetSource,
   verb: string,
   kind: 'execute' | 'search' | 'fetch',
   toolName: string,
+  opts?: DirectToolLabelOptions,
 ): { verb: string; object?: string } {
-  const obj = isRedundantToolObject(msg.title, verb, toolName)
+  const isDegenerate = isRedundantToolObject(msg.title, verb, toolName);
+  const rawObj = isDegenerate
     ? (extractJsonToolTarget(msg, kind) ?? (kind === 'search' ? msg.locations?.[0] : undefined) ?? msg.title)
     : msg.title;
+  let obj = rawObj;
+  if (kind === 'execute' && rawObj) {
+    if (opts?.cwd || opts?.pathMode || isDegenerate) {
+      obj =
+        shellCommandTitle(rawObj, {
+          ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+          ...(opts?.pathMode ? { pathMode: opts.pathMode } : {}),
+        }) || rawObj;
+    }
+    if (opts?.singleLine && obj) {
+      obj = obj.split(/\r?\n/, 1)[0]?.trim() || obj;
+    }
+  }
   return finalizeToolLabel(verb, obj, toolName);
 }
 

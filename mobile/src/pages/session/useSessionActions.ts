@@ -43,17 +43,16 @@ import { copyText } from '../../services/clipboard';
 import {
   client,
   loadRuntime,
-  loadTailWindow,
   useRemoteStore,
   type DraftDocument,
   type DraftFileRef,
   type LocalImage as DraftImage,
 } from '../../store/remoteStore';
 import { getRuntimePushGen } from '../../store/remoteRuntimePush';
-import { mergeTailWindow, type MessageWindow } from '../messageWindow';
+import type { MessageWindow } from '../messageWindow';
 import { submitRenameFlow } from '../sessionRename';
 import { replaceSessionRoute } from '../sessionSearchReturn';
-import { REFRESH_TAIL, STOP_CONFIRM_TIMEOUT_MS, isBridgeBubbleId } from './sessionScrollHelpers';
+import { STOP_CONFIRM_TIMEOUT_MS, isBridgeBubbleId } from './sessionScrollHelpers';
 import type { SessionSharedRefs } from './sessionSharedRefs';
 
 export interface UseSessionActionsParams {
@@ -233,11 +232,17 @@ export function useSessionActions({
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
   const [showFiles, setShowFiles] = useState(false);
   const [filesInitialTab, setFilesInitialTab] = useState<'files' | 'changes'>('files');
-  // 会话切换复用同一 SessionPage 实例时立刻清掉旧会话的 wsMeta 与抽屉态，防止 B 会话复用 A 的工作区根。
+  const openSheetSeqRef = useRef(0);
+  // 会话切换复用同一 SessionPage 实例时立刻清掉旧会话的 wsMeta、fileRefOpen 与抽屉态，并作废在飞 getMeta（含卸载清理），防止 B 会话复用 A 的工作区根或 A→B→A 串回旧请求。
   useEffect(() => {
+    openSheetSeqRef.current += 1;
     setWsMeta(null);
     setShowFiles(false);
     setShowWs(false);
+    setRawFileRefOpen(null);
+    return () => {
+      openSheetSeqRef.current += 1;
+    };
   }, [sessionId]);
   const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
@@ -591,63 +596,90 @@ export function useSessionActions({
 
   const openWorkspaceSheet = async (): Promise<void> => {
     setShowTitleMenu(false);
+    const seq = ++openSheetSeqRef.current;
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+      if (!mountedRef.current || seq !== openSheetSeqRef.current || activeSessionIdRef.current !== sessionId) return;
       setWsMeta(m);
       setShowWs(true);
     } catch {
-      showToast(t('readSessionInfoFailed'));
+      if (mountedRef.current && seq === openSheetSeqRef.current && activeSessionIdRef.current === sessionId) {
+        showToast(t('readSessionInfoFailed'));
+      }
     }
   };
 
   const openFilesSheet = async (initialTab: 'files' | 'changes' = 'files'): Promise<void> => {
     setShowTitleMenu(false);
-    setFilesInitialTab(initialTab);
+    const seq = ++openSheetSeqRef.current;
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (!mountedRef.current || seq !== openSheetSeqRef.current || activeSessionIdRef.current !== sessionId) return;
+      setRawFileRefOpen(null);
+      setFilesInitialTab(initialTab);
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
+      if (mountedRef.current && seq === openSheetSeqRef.current && activeSessionIdRef.current === sessionId) {
+        showToast(t('readSessionInfoFailed'));
+      }
     }
   };
 
   const openChangesSheet = async (): Promise<void> => {
-    setFilesInitialTab('changes');
+    const seq = ++openSheetSeqRef.current;
     if (wsMeta && wsMeta.id === sessionId) {
+      setRawFileRefOpen(null);
+      setFilesInitialTab('changes');
       setShowFiles(true);
       return;
     }
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
-      if (activeSessionIdRef.current !== sessionId) return;
+      if (!mountedRef.current || seq !== openSheetSeqRef.current || activeSessionIdRef.current !== sessionId) return;
+      setRawFileRefOpen(null);
+      setFilesInitialTab('changes');
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
+      if (mountedRef.current && seq === openSheetSeqRef.current && activeSessionIdRef.current === sessionId) {
+        showToast(t('readSessionInfoFailed'));
+      }
     }
   };
 
-  const [fileRefOpen, setFileRefOpen] = useState<{ path: string; nonce: number } | null>(null);
+  const [rawFileRefOpen, setRawFileRefOpen] = useState<{ sessionId: string; path: string; nonce: number } | null>(null);
+  const fileRefNonceRef = useRef(0);
+  const fileRefOpen =
+    rawFileRefOpen && rawFileRefOpen.sessionId === sessionId
+      ? { path: rawFileRefOpen.path, nonce: rawFileRefOpen.nonce }
+      : null;
   const openFileRefPreview = useCallback(
     async (path: string): Promise<void> => {
       haptics.impact('light');
-      setFileRefOpen({ path, nonce: Date.now() });
-      if (wsMeta && wsMeta.id === sessionId) {
+      const seq = ++openSheetSeqRef.current;
+      const commitOpen = (): void => {
+        fileRefNonceRef.current += 1;
+        setFilesInitialTab('files');
+        setRawFileRefOpen({ sessionId, path, nonce: fileRefNonceRef.current });
         setShowFiles(true);
+      };
+      if (wsMeta && wsMeta.id === sessionId) {
+        commitOpen();
         return;
       }
       try {
         const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
-        if (activeSessionIdRef.current !== sessionId) return;
+        if (!mountedRef.current || seq !== openSheetSeqRef.current || activeSessionIdRef.current !== sessionId) return;
         setWsMeta(m);
-        setShowFiles(true);
+        commitOpen();
       } catch {
-        if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
+        if (mountedRef.current && seq === openSheetSeqRef.current && activeSessionIdRef.current === sessionId) {
+          showToast(t('readSessionInfoFailed'));
+        }
       }
     },
-    [wsMeta, sessionId, showToast],
+    [wsMeta, sessionId, showToast, t],
   );
 
   const [selView, setSelView] = useState<SelectionViewTarget | null>(null);
@@ -948,14 +980,9 @@ export function useSessionActions({
       setUndoTarget(null);
       setUndoPreview(undefined);
 
-      void loadTailWindow(reqSessionId, REFRESH_TAIL, { adaptive: true })
-        .then((r) => {
-          if (r && activeSessionIdRef.current === reqSessionId) {
-            const merged = mergeTailWindow(windowRef.current, r.total, r.items);
-            commitWindow(merged);
-          }
-        })
-        .catch(() => undefined);
+      // 复用会话共享尾窗编排器（enqueueWindowUpdate / sessionGenRef / reqSeq / adaptivePageLimit），
+      // 同步拉取截断后的最新尾窗并原地收敛幸存前缀中的可变卡片与 overlay。
+      void refs.refetchRef.current();
     } catch (err) {
       const switched = activeSessionIdRef.current !== reqSessionId;
       if (

@@ -6,11 +6,13 @@
  */
 import { join } from 'node:path';
 import { app } from 'electron';
+import { isCustomAcpEngine } from '@shared/engines';
 import { type AppSettings, type SessionMeta, type SubagentApplyStatus } from '@shared/types';
 import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type PublicSettings, type RemoteCronTask, type RemoteEngineSettingsCatalog } from '@shared/remote';
-import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, listAvailableEngines } from '../engine/engineCatalogFacade';
+import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, isEngineAvailable, listAvailableEngines } from '../engine/engineCatalogFacade';
 import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
+import { noteMainActivity } from '../system/mainActivity';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { assertHarnessRpcAllowed, beginHarnessIpc, endHarnessIpc, trackHarnessRpcResult } from '../devHarness/isolationPolicy';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
@@ -147,6 +149,11 @@ export class RpcHandler {
     return listAvailableEngines(force, this.deps.settings);
   }
 
+  /** 单引擎可用性查询（避免远端 session.create / forkToEngine 触发全 8 引擎探测）。 */
+  async engineAvailable(engine: import('@shared/types').EngineId, force: boolean): Promise<boolean> {
+    return isEngineAvailable(engine, force, this.deps.settings);
+  }
+
   /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录（委托 engineCatalogFacade）。 */
   async engineSettingsCatalog(
     force: boolean,
@@ -188,6 +195,7 @@ export class RpcHandler {
       assertHarnessRpcAllowed(method, params, { sanitizedSettingsPatch });
       const route = this.routes[method];
       if (!route) throw new RemoteError(-32601, 'method_not_found');
+      noteMainActivity(`rpc:${method}`);
       const result = await route(params, ctx);
       trackHarnessRpcResult(method, result);
       return result;
@@ -227,7 +235,7 @@ export class RpcHandler {
   applyHiddenModelsSideEffects(before: AppSettings | undefined, next: AppSettings): void {
     if (!before) return;
     if (!hiddenModelsChanged(before, next)) return;
-    invalidateEngineSettingsCatalog();
+    invalidateEngineSettingsCatalog({ invalidateConfigSnap: false });
     for (const meta of this.deps.sessions.list()) {
       if (isRemoteEventVisible(meta)) this.deps.service.pushRuntimeFor(meta.id);
     }
@@ -245,7 +253,7 @@ export class RpcHandler {
     if (!sessionId) throw new RemoteError(-32602, 'invalid_params');
     const meta = archived
       ? requireRemoteSession(sessions, sessionId)
-      : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId);
+      : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId && !isCustomAcpEngine(s.engine));
     if (!meta) throw new RemoteError(4004, 'session not found');
     if (archived) {
       if (meta.locked) throw new RemoteError(4011, 'locked');
@@ -294,7 +302,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const meta = sessions.list().find((s) => s.id === sessionId);
-    if (!meta || !meta.sidechat) throw new RemoteError(4004, 'session not found');
+    if (!meta || !meta.sidechat || isCustomAcpEngine(meta.engine)) throw new RemoteError(4004, 'session not found');
     await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'sidechat closed via remote', { sessionId: meta.id });
     return {};
@@ -314,6 +322,7 @@ export class RpcHandler {
       sessionReadHost: () => this.sessionReadHost(),
       sessionControlHost: () => this.sessionControlHost(),
       engineList: (f) => this.engineList(f),
+      engineAvailable: (e, f) => this.engineAvailable(e, f),
       pushRuntime: (id) => this.pushRuntime(id),
       sessionSetArchived: (p) => this.sessionSetArchived(p),
       sessionDelete: (p) => this.sessionDelete(p),
@@ -360,7 +369,7 @@ export class RpcHandler {
       deps: this.deps,
       digestCache: this.digestCache,
       compactingSessions: this.compactingSessions,
-      hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m),
+      hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m).then(() => undefined),
     };
   }
 
@@ -373,6 +382,7 @@ export class RpcHandler {
       },
       compactingSessions: this.compactingSessions,
       engineList: (f) => this.engineList(f),
+      engineAvailable: (e, f) => this.engineAvailable(e, f),
       hydrateEngineCatalog: (m) => remoteHydrateEngineCatalog(this.deps, m),
       pushRuntime: (id) => this.pushRuntime(id),
     };
@@ -417,8 +427,8 @@ export class RpcHandler {
   private raceCreate(params: Record<string, unknown>) {
     return raceHandlers.raceCreate(this.raceHost(), params);
   }
-  private raceMessages(params: Record<string, unknown>) {
-    return raceHandlers.raceMessages(this.raceHost(), params);
+  private raceMessages(params: Record<string, unknown>, ctx?: RpcCtx) {
+    return raceHandlers.raceMessages(this.raceHost(), params, ctx);
   }
   private raceMessageBody(params: Record<string, unknown>) {
     return raceHandlers.raceMessageBody(this.raceHost(), params);

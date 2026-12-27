@@ -2,7 +2,7 @@
  * onboarding — 新手引导引擎三态推导与摘要（双端共享纯函数，无 UI/Node 依赖）。
  */
 
-import { engineManifest, type EngineOnboardingReading, type EngineOnboardingSpec, type OnboardingEngineStatus } from './engines';
+import { engineManifest, isCustomAcpEngine, type EngineOnboardingReading, type EngineOnboardingSpec, type OnboardingEngineStatus } from './engines';
 import type { EngineConfigsSnapshot, EngineId, EngineMap } from './types';
 
 export interface OnboardingEngineEntry {
@@ -70,6 +70,7 @@ export function summarizeOnboardingEngines(
   const missing: EngineId[] = [];
 
   for (const id of order) {
+    if (isCustomAcpEngine(id)) continue;
     const manifest = engineManifest(id);
     if (!manifest) continue;
     const reading = resolveOnboardingEngineState(id, availability, snap);

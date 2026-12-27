@@ -115,7 +115,38 @@ describe('TerminalService shell 接线', () => {
       rows: 24,
       cwd: tmp,
     });
-    expect(options.env).toBe(process.env);
+    expect(options.env).not.toBe(process.env);
+    expect(options.env.COLORTERM).toBe('truecolor');
+    expect(options.env.TERM_PROGRAM).toBe('CyberSlots');
+    expect(process.env.TERM_PROGRAM).not.toBe('CyberSlots');
+  });
+
+  it('注入 resolveColorScheme / appVersion，并允许 create 显式覆盖 colorScheme', () => {
+    const saved = process.env.ELECTRON_RUN_AS_NODE;
+    process.env.ELECTRON_RUN_AS_NODE = '1';
+    try {
+      queuePty();
+      queuePty();
+      const service = new TerminalService({
+        resolveColorScheme: () => 'light',
+        appVersion: '2.0.0',
+      });
+
+      service.create('t-default', tmp);
+      service.create('t-override', tmp, undefined, { colorScheme: 'dark' });
+
+      const firstEnv = (ptyMock.spawn.mock.calls[0] as [string, string[], { env: Record<string, string> }])[2].env;
+      const secondEnv = (ptyMock.spawn.mock.calls[1] as [string, string[], { env: Record<string, string> }])[2].env;
+
+      expect(firstEnv.COLORFGBG).toBe('0;15');
+      expect(firstEnv.TERM_PROGRAM_VERSION).toBe('2.0.0');
+      expect('ELECTRON_RUN_AS_NODE' in firstEnv).toBe(false);
+      expect(secondEnv.COLORFGBG).toBe('15;0');
+      expect(process.env.ELECTRON_RUN_AS_NODE).toBe('1');
+    } finally {
+      if (saved === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+      else process.env.ELECTRON_RUN_AS_NODE = saved;
+    }
   });
 
   it.skipIf(process.platform === 'win32')('POSIX 下存在的 $SHELL 被实际采用（args 为空数组）', () => {
@@ -865,5 +896,28 @@ describe('TerminalService Agent 生命周期与 metadata', () => {
       shellExitCode: 64,
     });
     expect(service.listAgentTerminals('owner')).toHaveLength(64);
+  });
+
+  it('hasLiveOrExited 覆盖 live 与 exitedReplays，dispose 与 FIFO 淘汰后返回 false（不改变 has 的 live 语义）', () => {
+    const service = new TerminalService();
+    const first = queuePty();
+    service.create('t-check', tmp, 'owner-a');
+    expect(service.has('t-check')).toBe(true);
+    expect(service.hasLiveOrExited('t-check')).toBe(true);
+
+    first.emitExit(0);
+    expect(service.has('t-check')).toBe(false);
+    expect(service.hasLiveOrExited('t-check')).toBe(true);
+
+    service.dispose('t-check');
+    expect(service.hasLiveOrExited('t-check')).toBe(false);
+
+    for (let i = 0; i < 65; i++) {
+      const fake = queuePty();
+      service.create(`ev-${String(i).padStart(3, '0')}`, tmp);
+      fake.emitExit(0);
+    }
+    expect(service.hasLiveOrExited('ev-000')).toBe(false);
+    expect(service.hasLiveOrExited('ev-064')).toBe(true);
   });
 });

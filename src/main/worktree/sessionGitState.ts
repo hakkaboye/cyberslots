@@ -14,7 +14,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, 
 
 import type { ChangeGitState } from '@shared/changesVisibility';
 
+import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
 import { isAbsolutePath, pathOpsForPaths, relativePath } from '../util/pathFlavor';
+import { createScopedDirRealpathCache, type ScopedDirRealpathCache } from '../util/pathIdentity';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import {
   existsOnDisk,
@@ -24,12 +26,10 @@ import {
   gitReadRaw,
   LIT,
   NOT_GIT_REPO_RE,
-  porcelainStatus,
   probeRepoHead,
 } from './gitRunner';
 
-const COMMIT_CHECK_CHUNK_MAX_PATHS = 100;
-const COMMIT_CHECK_CHUNK_MAX_CHARS = 12_000;
+const IGNORED_STATUS_PREFIX = ['status', '--porcelain', '-z', '-uall', '--ignored=traditional', '--no-renames', '--'] as const;
 
 export interface SessionChangeGitInput {
   readonly path: string;
@@ -58,26 +58,6 @@ export interface ClassifySessionChangesDetailedResult {
   readonly checkFailed: boolean;
 }
 
-function chunkPathspecs(paths: readonly string[]): string[][] {
-  const chunks: string[][] = [];
-  let cur: string[] = [];
-  let curChars = 0;
-  for (const p of paths) {
-    if (
-      cur.length > 0 &&
-      (cur.length >= COMMIT_CHECK_CHUNK_MAX_PATHS || curChars + p.length + 1 > COMMIT_CHECK_CHUNK_MAX_CHARS)
-    ) {
-      chunks.push(cur);
-      cur = [];
-      curChars = 0;
-    }
-    cur.push(p);
-    curChars += p.length + 1;
-  }
-  if (cur.length > 0) chunks.push(cur);
-  return chunks;
-}
-
 function normalizeRepoRelKey(rel: string, caseInsensitive: boolean): string {
   // POSIX 下反斜杠是合法文件名字符，不可折叠为目录分隔符，否则 `a\b` 与 `a/b` 会发生键冲突。
   const clean = (process.platform === 'win32' ? rel.replace(/\\/g, '/') : rel)
@@ -88,28 +68,6 @@ function normalizeRepoRelKey(rel: string, caseInsensitive: boolean): string {
 
 export function isRelativeEscape(rel: string, pathSep: string): boolean {
   return !rel || rel === '.' || rel === '..' || rel.startsWith(`..${pathSep}`) || rel.startsWith('../') || isAbsolute(rel);
-}
-
-/** 仅解析最近存在祖先目录的真实路径（不追踪末段文件本身的符号链接），
- *  既打通符号链接目录（如 .claude/skills → .agents/skills、macOS /tmp → /private/tmp），
- *  又保留未跟踪叶节点符号链接本体供 git status 检出。 */
-function canonicalizeAncestorDir(absPath: string): string {
-  const leaf = basename(absPath);
-  const startDir = dirname(absPath);
-  if (startDir === absPath) return absPath;
-  const tail: string[] = [];
-  let cur = startDir;
-  for (;;) {
-    try {
-      const real = realpathSync.native(cur);
-      return tail.length > 0 ? join(real, ...tail.reverse(), leaf) : join(real, leaf);
-    } catch {
-      const parent = dirname(cur);
-      if (parent === cur) return absPath;
-      tail.push(basename(cur));
-      cur = parent;
-    }
-  }
 }
 
 function toRepoRel(
@@ -162,7 +120,7 @@ const MAX_EXTERNAL_SYMLINK_HOPS = 16;
 
 /** 解析仓外路径上的符号链接（含悬空软链与悬空父目录软链，有限跳数防环）。
  *  返回 `null` = 路径上不存在符号链接；`'blocked'` = 读取失败/成环/超限；字符串 = 归一化目标路径。 */
-function resolveExternalSymlinkTarget(absPath: string): string | 'blocked' | null {
+function resolveExternalSymlinkTarget(absPath: string, dirCache: ScopedDirRealpathCache): string | 'blocked' | null {
   let currentPath = absPath;
   const seen = new Set<string>();
   let hops = 0;
@@ -187,7 +145,7 @@ function resolveExternalSymlinkTarget(absPath: string): string | 'blocked' | nul
     }
 
     if (!foundStat || !foundStat.isSymbolicLink()) {
-      return hops === 0 ? null : canonicalizeAncestorDir(currentPath);
+      return hops === 0 ? null : dirCache.canonicalizeAncestorDir(currentPath);
     }
 
     if (hops >= MAX_EXTERNAL_SYMLINK_HOPS) return 'blocked';
@@ -204,7 +162,7 @@ function resolveExternalSymlinkTarget(absPath: string): string | 'blocked' | nul
     try {
       const real = realpathSync.native(cur);
       const joined = tail.length > 0 ? join(real, ...tail.slice().reverse()) : real;
-      return canonicalizeAncestorDir(joined);
+      return dirCache.canonicalizeAncestorDir(joined);
     } catch {
       let rawTarget: string;
       try {
@@ -246,6 +204,7 @@ export function classifySessionPathCandidate(
   rawAbs: string,
   folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
   nestedCache: Map<string, boolean>,
+  dirCache: ScopedDirRealpathCache = createScopedDirRealpathCache(),
 ): SessionPathClassifyResult {
   let abs = rawAbs;
   for (const pair of folderPairs) {
@@ -269,11 +228,11 @@ export function classifySessionPathCandidate(
   }
 
   const lexicalInside = isLexicallyInsideRepo(rawTop, canonicalTop, abs);
-  const ancestorResolved = canonicalizeAncestorDir(abs);
+  const ancestorResolved = dirCache.canonicalizeAncestorDir(abs);
   const base = toRepoRel(rawTop, canonicalTop, ancestorResolved);
   if (!base) {
     if (lexicalInside) return { kind: 'blocked' };
-    const linkTarget = resolveExternalSymlinkTarget(ancestorResolved);
+    const linkTarget = resolveExternalSymlinkTarget(ancestorResolved, dirCache);
     if (linkTarget === 'blocked') return { kind: 'blocked' };
     if (linkTarget !== null) {
       const target = toRepoRel(rawTop, canonicalTop, linkTarget);
@@ -336,8 +295,9 @@ function resolveSessionPathCandidates(
   rawAbs: string,
   folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
   nestedCache: Map<string, boolean>,
+  dirCache: ScopedDirRealpathCache,
 ): string[] | null {
-  const res = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
+  const res = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache, dirCache);
   return res.kind === 'in-repo' ? res.rels : null;
 }
 
@@ -352,8 +312,9 @@ function indexPorcelainDirty(rawOut: string, caseInsensitive: boolean): Porcelai
   const dirs: Array<{ prefix: string; xy: string }> = [];
   const exactEntries: Array<{ key: string; xy: string }> = [];
   if (!rawOut) return { exact, dirs, exactEntries };
-  const statusMap = porcelainStatus(rawOut);
-  for (const [gitPath, xy] of statusMap) {
+  for (const rec of parsePorcelainV1Z(rawOut)) {
+    const gitPath = rec.path;
+    const xy = rec.xy;
     if (gitPath.endsWith('/')) {
       dirs.push({ prefix: `${normalizeRepoRelKey(gitPath, caseInsensitive)}/`, xy });
     } else {
@@ -472,8 +433,9 @@ export async function countUncommittedSessionPaths(
   const seenGroupKeys = new Set<string>();
   const seenExternalKeys = new Set<string>();
   const nestedCache = new Map<string, boolean>();
+  const dirCache = createScopedDirRealpathCache();
   for (const rawAbs of sessionChangedAbsPaths) {
-    const classified = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
+    const classified = classifySessionPathCandidate(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache, dirCache);
     if (classified.kind === 'blocked') {
       uncommittedCount += 1;
       continue;
@@ -550,15 +512,28 @@ async function scanIgnoredDirty(
   const exact = new Map<string, string[]>();
   const dirs: Array<{ prefix: string; xy: string }> = [];
   const exactEntries: Array<{ key: string; xy: string }> = [];
-  for (const chunk of chunkPathspecs(rels)) {
+  let chunks: string[][];
+  try {
+    chunks = chunkPathspecs(rels, { prefixArgs: IGNORED_STATUS_PREFIX });
+  } catch (err) {
+    if (!(err instanceof PathspecTooLongError)) throw err;
+    // 单条 pathspec 超预算时回落全树 `-uall --ignored=traditional --no-renames`，避免崩溃或 ENAMETOOLONG。
     let out: string;
     try {
       out = await gitReadExact(
         canonicalTop,
-        ['status', '--porcelain', '-z', '-uall', '--ignored=traditional', '--no-renames', '--', ...chunk],
+        ['status', '--porcelain', '-z', '-uall', '--ignored=traditional', '--no-renames'],
         timeoutMs,
-        LIT,
       );
+    } catch {
+      return null;
+    }
+    return out ? indexPorcelainDirty(out, caseInsensitive) : { exact, dirs, exactEntries };
+  }
+  for (const chunk of chunks) {
+    let out: string;
+    try {
+      out = await gitReadExact(canonicalTop, [...IGNORED_STATUS_PREFIX, ...chunk], timeoutMs, LIT);
     } catch {
       return null;
     }
@@ -582,7 +557,11 @@ interface OwnerRootCandidate {
 }
 
 /** 选出路径最内层归属根（最长前缀优先，双口径兼容符号链接根如 macOS /tmp → /private/tmp）。 */
-function ownerRootForPath(absPath: string, rootCandidates: readonly OwnerRootCandidate[]): string | undefined {
+function ownerRootForPath(
+  absPath: string,
+  rootCandidates: readonly OwnerRootCandidate[],
+  dirCache: ScopedDirRealpathCache,
+): string | undefined {
   if (rootCandidates.length === 0) return undefined;
   const matchBest = (pathKey: string): string | undefined => {
     let best: string | undefined;
@@ -601,7 +580,7 @@ function ownerRootForPath(absPath: string, rootCandidates: readonly OwnerRootCan
   };
   const direct = matchBest(workspacePathKey(absPath));
   if (direct) return direct;
-  const canonAbs = canonicalizeAncestorDir(absPath);
+  const canonAbs = dirCache.canonicalizeAncestorDir(absPath);
   if (canonAbs !== absPath) {
     const viaCanon = matchBest(workspacePathKey(canonAbs));
     if (viaCanon) return viaCanon;
@@ -678,13 +657,25 @@ async function readCommittedPathsSinceBaseline(
   if (baselineGitHead === '') {
     // 会话基线时为空仓（0 commit），现已诞生首个或多个 commit：凡存在于 HEAD 树的候选路径均已被提交过。
     const out = new Set<string>();
-    for (const chunk of chunkPathspecs(candidateRels)) {
-      const res = await gitReadRaw(
-        canonicalTop,
-        ['ls-tree', '-r', '--name-only', '-z', headSha, '--', ...chunk],
-        15000,
-        LIT,
-      );
+    const prefixArgs = ['ls-tree', '-r', '--name-only', '-z', headSha, '--'];
+    let chunks: string[][];
+    try {
+      chunks = chunkPathspecs(candidateRels, { prefixArgs });
+    } catch (err) {
+      if (!(err instanceof PathspecTooLongError)) throw err;
+      // 单条 pathspec 超预算时回落全树 `ls-tree` 并仅保留候选键，避免崩溃或 ENAMETOOLONG。
+      const candidateKeys = new Set(candidateRels.map((r) => normalizeRepoRelKey(r, caseInsensitive)));
+      const res = await gitReadRaw(canonicalTop, ['ls-tree', '-r', '--name-only', '-z', headSha], 15000);
+      if (res.code !== 0) return { kind: 'error' };
+      for (const p of res.stdout.split('\0')) {
+        if (!p) continue;
+        const k = normalizeRepoRelKey(p, caseInsensitive);
+        if (candidateKeys.has(k)) out.add(k);
+      }
+      return { kind: 'paths', paths: out };
+    }
+    for (const chunk of chunks) {
+      const res = await gitReadRaw(canonicalTop, [...prefixArgs, ...chunk], 15000, LIT);
       if (res.code !== 0) return { kind: 'error' };
       for (const p of res.stdout.split('\0')) {
         if (p) out.add(normalizeRepoRelKey(p, caseInsensitive));
@@ -734,8 +725,21 @@ async function readCommittedPathsSinceBaseline(
   return { kind: 'paths', paths: out };
 }
 
-/** 同请求单飞表：RightDock / ChangesBar / 手机端并发拉取同一清单时共享一次 git 探测。 */
-const classifyInflight = new Map<string, Promise<ClassifySessionChangesDetailedResult>>();
+/** 同请求单飞表 + 失效代次：提交/推送/合流后推进代次，阻断在途陈旧分类结果复用。 */
+let classifyEpoch = 0;
+const classifyInflight = new Map<string, { epoch: number; promise: Promise<ClassifySessionChangesDetailedResult> }>();
+
+export function invalidateGitClassifyInflight(checkoutKey?: string): void {
+  classifyEpoch += 1;
+  if (!checkoutKey) {
+    classifyInflight.clear();
+    return;
+  }
+  const needle = checkoutKey.toLowerCase();
+  for (const k of [...classifyInflight.keys()]) {
+    if (k.toLowerCase().includes(needle)) classifyInflight.delete(k);
+  }
+}
 
 /**
  * 批量只读分类会话变更条目的真实 Git 提交态（带探测失败标记）：
@@ -754,7 +758,31 @@ export async function classifySessionChangeGitStatesDetailed(
   roots: readonly string[],
   opts?: ClassifySessionChangesOptions,
 ): Promise<ClassifySessionChangesDetailedResult> {
-  const trackable = entries.filter((e) => e.tracked !== false || e.gitState === 'ignored');
+  const primaryRootKey = opts?.baselineGitRoot
+    ? workspacePathKey(canonicalWorkspaceRoot(opts.baselineGitRoot))
+    : roots[0]
+      ? workspacePathKey(canonicalWorkspaceRoot(roots[0]))
+      : '';
+  const hasSecondaryRoot = roots.some(
+    (r) => workspacePathKey(canonicalWorkspaceRoot(r)) !== primaryRootKey,
+  );
+  const trackable = (() => {
+    if (!hasSecondaryRoot) {
+      return entries.filter((e) => e.tracked !== false || e.gitState === 'ignored');
+    }
+    const dirCache = createScopedDirRealpathCache();
+    const candidates: OwnerRootCandidate[] = roots.map((r) => ({
+      raw: r,
+      rawKey: workspacePathKey(r),
+      canonKey: workspacePathKey(canonicalWorkspaceRoot(r)),
+    }));
+    return entries.filter((e) => {
+      if (e.tracked !== false || e.gitState === 'ignored') return true;
+      const owner = ownerRootForPath(e.path, candidates, dirCache);
+      if (!owner) return false;
+      return workspacePathKey(canonicalWorkspaceRoot(owner)) !== primaryRootKey;
+    });
+  })();
   if (trackable.length === 0 || roots.length === 0) {
     return { states: new Map(), checkFailed: false };
   }
@@ -781,18 +809,30 @@ export async function classifySessionChangeGitStatesDetailed(
       .join('\u0000'),
   ].join('\u0002');
 
-  const existing = classifyInflight.get(key);
-  if (existing) {
-    const shared = await existing;
-    return { states: new Map(shared.states), checkFailed: shared.checkFailed };
-  }
+  let retries = 0;
+  for (;;) {
+    const startEpoch = classifyEpoch;
+    const existing = classifyInflight.get(key);
+    if (existing && existing.epoch === startEpoch) {
+      const shared = await existing.promise;
+      if (classifyEpoch !== startEpoch && retries < 1) {
+        retries += 1;
+        continue;
+      }
+      return { states: new Map(shared.states), checkFailed: shared.checkFailed };
+    }
 
-  const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
-    if (classifyInflight.get(key) === run) classifyInflight.delete(key);
-  });
-  classifyInflight.set(key, run);
-  const resolved = await run;
-  return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
+    const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
+      if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
+    });
+    classifyInflight.set(key, { epoch: startEpoch, promise: run });
+    const resolved = await run;
+    if (classifyEpoch !== startEpoch && retries < 1) {
+      retries += 1;
+      continue;
+    }
+    return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
+  }
 }
 
 export async function classifySessionChangeGitStates(
@@ -811,6 +851,8 @@ async function runClassifySessionChangeGitStates(
 ): Promise<ClassifySessionChangesDetailedResult> {
   const result = new Map<string, ChangeGitState>();
   let checkFailed = false;
+  // 请求作用域祖先目录 realpath 缓存：跨 ownerRootForPath 与候选路径解析复用，请求结束即随函数栈释放。
+  const dirCache = createScopedDirRealpathCache();
 
   // 1. 按归属根分组，并并发探测各根对应的 Git 检出根（仅确认 `not a git repository` 才跳过，其余错误置 checkFailed）。
   const rootCandidates: OwnerRootCandidate[] = roots.map((r) => ({
@@ -820,7 +862,7 @@ async function runClassifySessionChangeGitStates(
   }));
   const byOwnerRoot = new Map<string, SessionChangeGitInput[]>();
   for (const e of entries) {
-    const owner = ownerRootForPath(e.path, rootCandidates);
+    const owner = ownerRootForPath(e.path, rootCandidates, dirCache);
     if (!owner) continue;
     const list = byOwnerRoot.get(owner);
     if (list) list.push(e);
@@ -927,7 +969,7 @@ async function runClassifySessionChangeGitStates(
       const nestedCache = new Map<string, boolean>();
       const resolvedEntries: Array<{ entry: SessionChangeGitInput; rels: string[] }> = [];
       for (const entry of bucket.entries) {
-        const rels = resolveSessionPathCandidates(rawTop, canonicalTop, entry.path, folderPairs, nestedCache);
+        const rels = resolveSessionPathCandidates(rawTop, canonicalTop, entry.path, folderPairs, nestedCache, dirCache);
         if (!rels) continue;
         resolvedEntries.push({ entry, rels });
       }

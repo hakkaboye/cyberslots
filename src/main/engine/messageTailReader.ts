@@ -273,6 +273,236 @@ export function scanTailMessagesFromSnapshotText(raw: string, keepTurns: number)
   return { status: 'need-more', messages: [], hasEarlierBeforeBoundary: false };
 }
 
+/** 严格 32 KiB raw Buffer 反向逐对象扫描（仅对单个闭合 JSON 对象执行 utf8 解码与 JSON.parse）。 */
+export async function scanReverseSnapshotObjectsRawAsync(
+  fh: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+  maxBytes: number,
+  onObject: (msg: UnifiedMessage, objEndFileOffset: number) => 'stop' | 'continue',
+): Promise<'stopped' | 'reached-start' | 'need-more' | 'invalid'> {
+  if (fileSize <= 0) return 'reached-start';
+  const CHUNK = 32 * 1024;
+  const minOffset = Math.max(0, fileSize - maxBytes);
+  let bufOffset = fileSize;
+  let buf = Buffer.alloc(0);
+  let cursor = -1;
+  const loadPrev = async (): Promise<boolean> => {
+    if (bufOffset <= minOffset) return false;
+    const keep = cursor >= 0 ? cursor + 1 : 0;
+    const readEnd = bufOffset;
+    const readStart = Math.max(minOffset, readEnd - CHUNK);
+    const readLen = readEnd - readStart;
+    if (readLen <= 0) return false;
+    const piece = Buffer.allocUnsafe(readLen);
+    let got = 0;
+    while (got < readLen) {
+      const { bytesRead } = await fh.read(piece, got, readLen - got, readStart + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    if (got !== readLen) return false;
+    buf = keep > 0 ? Buffer.concat([piece, buf.subarray(0, keep)]) : piece;
+    bufOffset = readStart;
+    cursor = readLen - 1;
+    return true;
+  };
+  const isWs = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+  const skipWs = async (): Promise<number | null> => {
+    for (;;) {
+      while (cursor >= 0 && isWs(buf[cursor]!)) cursor -= 1;
+      if (cursor >= 0) return buf[cursor]!;
+      if (!(await loadPrev())) return null;
+    }
+  };
+  const tailByte = await skipWs();
+  if (tailByte === null) return 'need-more';
+  if (tailByte !== 0x5d) return 'invalid';
+  cursor -= 1;
+  const afterClose = await skipWs();
+  if (afterClose === null) return 'need-more';
+  if (afterClose === 0x5b) return 'reached-start';
+
+  const readChunkBefore = async (endFileOffset: number): Promise<Buffer<ArrayBuffer> | null> => {
+    const readStart = Math.max(minOffset, endFileOffset - CHUNK);
+    const readLen = endFileOffset - readStart;
+    if (readLen <= 0) return null;
+    const piece = Buffer.allocUnsafe(readLen);
+    let got = 0;
+    while (got < readLen) {
+      const { bytesRead } = await fh.read(piece, got, readLen - got, readStart + got);
+      if (bytesRead <= 0) break;
+      got += bytesRead;
+    }
+    return got === readLen ? piece : null;
+  };
+  for (;;) {
+    const endByte = await skipWs();
+    if (endByte === null) return 'need-more';
+    if (endByte === 0x5b) return 'reached-start';
+    if (endByte !== 0x7d) return 'need-more';
+    const endIdx = cursor;
+    const objEndFileOffset = bufOffset + endIdx + 1;
+    // 分片逆向收集（无平方级 Buffer.concat）：超大单条对象仅在闭合时一次 concat。
+    const revChunks: Buffer<ArrayBuffer>[] = [buf.subarray(0, endIdx + 1)];
+    let revChunkIdx = 0;
+    let curBuf = revChunks[0]!;
+    let curOffset = bufOffset;
+    let i = endIdx;
+    let depth = 0;
+    let inString = false;
+    let objStartChunkIdx = -1;
+    let objStartIdxInChunk = -1;
+    const loadMorePrefix = async (): Promise<boolean> => {
+      if (revChunkIdx + 1 < revChunks.length) {
+        revChunkIdx += 1;
+        curBuf = revChunks[revChunkIdx]!;
+        curOffset -= curBuf.length;
+        i = curBuf.length - 1;
+        return true;
+      }
+      const prevStart = curOffset;
+      const piece = await readChunkBefore(prevStart);
+      if (!piece) return false;
+      revChunks.push(piece);
+      revChunkIdx = revChunks.length - 1;
+      curBuf = piece;
+      curOffset = prevStart - piece.length;
+      i = piece.length - 1;
+      return true;
+    };
+    const isEscapedRevAt = async (quoteChunkIdx: number, quotePos: number): Promise<boolean> => {
+      let slashes = 0;
+      let cIdx = quoteChunkIdx;
+      let pos = quotePos - 1;
+      let chunkBase = curOffset;
+      for (;;) {
+        const cb = revChunks[cIdx]!;
+        while (pos >= 0 && cb[pos] === 0x5c) {
+          slashes += 1;
+          pos -= 1;
+        }
+        if (pos >= 0) return slashes % 2 === 1;
+        if (cIdx + 1 < revChunks.length) {
+          cIdx += 1;
+          chunkBase -= revChunks[cIdx]!.length;
+          pos = revChunks[cIdx]!.length - 1;
+          continue;
+        }
+        const piece = await readChunkBefore(chunkBase);
+        if (!piece) return slashes % 2 === 1;
+        revChunks.push(piece);
+        cIdx = revChunks.length - 1;
+        chunkBase -= piece.length;
+        pos = piece.length - 1;
+      }
+    };
+    for (;;) {
+      if (i < 0) {
+        if (!(await loadMorePrefix())) return 'need-more';
+        continue;
+      }
+      const b = curBuf[i]!;
+      if (b === 0x22) {
+        if (!(await isEscapedRevAt(revChunkIdx, i))) inString = !inString;
+        i -= 1;
+        continue;
+      }
+      if (inString) {
+        i -= 1;
+        continue;
+      }
+      if (b === 0x7d) depth += 1;
+      else if (b === 0x7b) {
+        depth -= 1;
+        if (depth === 0) {
+          objStartChunkIdx = revChunkIdx;
+          objStartIdxInChunk = i;
+          break;
+        }
+      }
+      i -= 1;
+    }
+    if (objStartChunkIdx < 0) return 'need-more';
+    // 仅拼闭合对象自身覆盖的分片（O(N) 一次分配）。
+    const objParts: Buffer<ArrayBuffer>[] = [revChunks[objStartChunkIdx]!.subarray(objStartIdxInChunk)];
+    for (let k = objStartChunkIdx - 1; k >= 0; k -= 1) {
+      objParts.push(revChunks[k]!);
+    }
+    const objBuf = objParts.length === 1 ? objParts[0]! : Buffer.concat(objParts);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(objBuf.toString('utf8'));
+    } catch {
+      return 'invalid';
+    }
+    if (!parsed || typeof parsed !== 'object' || typeof (parsed as { kind?: unknown }).kind !== 'string') {
+      return 'invalid';
+    }
+    if (onObject(parsed as UnifiedMessage, objEndFileOffset) === 'stop') {
+      return 'stopped';
+    }
+    // 复用未消费的前缀分片（零重复读盘），将 buf/bufOffset/cursor 复位至对象起点之前。
+    if (objStartChunkIdx > 0) {
+      buf = revChunks[objStartChunkIdx]!;
+      bufOffset = curOffset;
+      cursor = objStartIdxInChunk - 1;
+    } else {
+      cursor = objStartIdxInChunk - 1;
+    }
+    const sep = await skipWs();
+    if (sep === null) return 'need-more';
+    if (sep === 0x2c) {
+      cursor -= 1;
+      continue;
+    }
+    if (sep === 0x5b) return 'reached-start';
+    return 'invalid';
+  }
+}
+
+/** 严格 32 KiB raw Buffer 反向尾部回合读取（取代大窗整块 toString('utf8')）。 */
+export async function scanTailMessagesFromSnapshotRawAsync(
+  fh: Awaited<ReturnType<typeof open>>,
+  fileSize: number,
+  maxBytes: number,
+  keepTurns: number,
+): Promise<ReverseScanOutcome & { boundaryByteOffset?: number }> {
+  const safeKeepTurns = normalizeKeepTurns(keepTurns);
+  const reversed: UnifiedMessage[] = [];
+  let contentTurns = 0;
+  let currentSegHasContent = false;
+  let boundaryByteOffset: number | undefined;
+  const status = await scanReverseSnapshotObjectsRawAsync(fh, fileSize, maxBytes, (msg, objEnd) => {
+    if (msg.kind === 'turn_end') {
+      if (currentSegHasContent) {
+        contentTurns += 1;
+        currentSegHasContent = false;
+        if (contentTurns >= safeKeepTurns) {
+          boundaryByteOffset = objEnd;
+          return 'stop';
+        }
+      }
+      reversed.push(msg);
+    } else {
+      currentSegHasContent = true;
+      reversed.push(msg);
+    }
+    return 'continue';
+  });
+  if (status === 'stopped') {
+    return {
+      status: 'satisfied',
+      messages: reversed.reverse(),
+      hasEarlierBeforeBoundary: true,
+      boundaryByteOffset,
+    };
+  }
+  if (status === 'reached-start') {
+    return { status: 'reached-start', messages: reversed.reverse(), hasEarlierBeforeBoundary: false };
+  }
+  return { status, messages: [], hasEarlierBeforeBoundary: false };
+}
+
 /**
  * 异步局部读取冷快照文件末尾最近 `maxTurns` 个回合。
  * - 文件不存在或为空：返回空结果；
@@ -320,31 +550,16 @@ export async function readRecentTurnsFromSnapshotFile(
 
     for (const windowBytes of readWindows) {
       const readLen = Math.min(size, windowBytes);
-      const offset = size - readLen;
-      const isFullFile = offset === 0;
-      const { buf, bytesRead } = await readExactRange(fh, offset, readLen);
-      const raw = decodeTailChunkUtf8(buf, bytesRead, !isFullFile);
-
-      if (isFullFile) {
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          return null;
-        }
-        if (!Array.isArray(parsed)) return null;
-        return finalizeFromFullMessages(parsed as UnifiedMessage[], keepTurns, reconcile);
-      }
-
-      const outcome = scanTailMessagesFromSnapshotText(raw, keepTurns);
+      const outcome = await scanTailMessagesFromSnapshotRawAsync(fh, size, readLen, keepTurns);
       if (outcome.status === 'invalid') return null;
       if (outcome.status === 'reached-start') {
         return finalizeFromFullMessages(outcome.messages, keepTurns, reconcile);
       }
       if (outcome.status === 'satisfied') {
+        const boundaryOffset = outcome.boundaryByteOffset ?? Math.max(0, size - readLen);
         if (
           outcome.hasEarlierBeforeBoundary &&
-          (await snapshotPrefixMayHaveApprovalAsync(fh, size, offset, raw, outcome.prefixEndCharIndex))
+          (await snapshotPrefixMayHaveApprovalAsync(fh, size, boundaryOffset, ''))
         ) {
           return null;
         }

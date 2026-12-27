@@ -21,6 +21,7 @@ import { copyFileSync, existsSync, readFileSync } from 'node:fs';
 import { reconcileRaceGroupAudits } from '@shared/raceAuditParser';
 import { raceTerminalPatch, toPersistedRaceGroup } from '@shared/raceReducer';
 import { raceWaitingForUser, type RaceGroup } from '@shared/race';
+import { isCustomAcpEngine } from '@shared/engines';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId } from '@shared/types';
 import { L } from '../i18n';
@@ -93,7 +94,7 @@ export function normalizeLoadedRoles(
       out[role] = { ...cfg, engine: 'omp' };
       changed = true;
       log.info('race', 'legacy role engine migrated: omp-rpc -> omp', { role, phase: 'load' });
-    } else if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
+    } else if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine) || isCustomAcpEngine(engine)) {
       const fallback = fallbackEngine(role);
       // 引擎回退必须同时清旧模型的 slug（如 gemini-* → codex），否则首跑 modelNotFound。
       const next = { ...cfg, engine: fallback, modelId: '' } as Record<string, unknown>;

@@ -36,6 +36,9 @@ import {
 } from 'lucide-react';
 
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
+import { ACP_MANIFEST, isCustomAcpEngine } from '@shared/engines';
+import { customAcpDisplayLabel } from '@shared/customAcp';
 import { runSingleSessionArchive, runSingleSessionDelete, sessionActionBlockedKey } from '../store/chatStoreManageActions';
 import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
@@ -61,7 +64,7 @@ import { resolveComposerHostForSurface } from './stream/conversationSurface';
 import { StreamViewport } from './stream/StreamViewport';
 import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
 import WorktreeMigrateDialog from './WorktreeMigrateDialog';
-import WorktreeBranchChip from './WorktreeBranchChip';
+import GitBranchChip from './git/GitBranchChip';
 import DshModeChip from './DshModeChip';
 import { SessionUsageChip } from './SessionUsageChip';
 import { summarizeDesktopSessionDeleteWarning } from './hostRaceDeleteWarn';
@@ -118,6 +121,8 @@ export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const customAcpProfiles = useCustomAcpStore((s) => s.snapshot.profiles);
+  const isCustomAcp = Boolean(meta && isCustomAcpEngine(meta.engine));
   const archived = !!meta?.archived;
   const { activity, hostSidechat } = useSessionActivityWithSidechat(sessionId);
   const persistedMessages = useChatStore((s) => s.ui[sessionId]?.messages) ?? EMPTY_MESSAGES;
@@ -206,7 +211,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       const width = el.clientWidth;
       setHeaderLayout((prev) => {
         const next = resolveChatHeaderLayout(width, prev);
-        return next.compact === prev.compact && next.hideSecondaryCwd === prev.hideSecondaryCwd
+        return next.compact === prev.compact &&
+          next.hideSecondaryCwd === prev.hideSecondaryCwd &&
+          next.hideBranchText === prev.hideBranchText &&
+          next.narrowBranch === prev.narrowBranch &&
+          next.cwdMaxTier === prev.cwdMaxTier
           ? prev
           : next;
       });
@@ -296,6 +305,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 又被自动贴底」的复发点（ResizeObserver 抢在滚轮 scroll 事件之前钉底）。
   // 滚动位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
+  // 冻结进入会话时刻的 restoreRatio 快照（与 useStickToBottom:501 严格同口径）：
+  // 防止会话中途上滚写回 wasAtBottom=false 后翻转触发全量同步挂载风暴与 QuestionPin 落点偏移。
+  const hasRestoreRatio = useMemo(() => chatViewScrollCache.restoreRatio(sessionId) != null, [sessionId]);
   const stick = useStickToBottom(messages, sessionId, {
     restoreRatio: () => chatViewScrollCache.restoreRatio(sessionId),
     onPersist: (el, atBottom) => chatViewScrollCache.save(sessionId, el, atBottom),
@@ -522,9 +534,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 让原处理优先。
   const addSidechatTabRef = useRef(addSidechatTab);
   addSidechatTabRef.current = addSidechatTab;
+  const isCustomAcpRef = useRef(isCustomAcp);
+  isCustomAcpRef.current = isCustomAcp;
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 's') return;
+      if (isCustomAcpRef.current) return;
       const el = e.target as HTMLElement | null;
       if (el?.closest?.('.xterm')) return;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return;
@@ -689,8 +704,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       )}
       {isWork && <RailSeparator />}
 
-      {/* ④ 会话分支：sidechat（所有会话可用） */}
-      {meta && (
+      {/* ④ 会话分支：sidechat（自定义 ACP 首期不支持） */}
+      {meta && !isCustomAcp && (
         <RailButton
           title={sidechatRailTip}
           active={sidechatTabFocused}
@@ -704,7 +719,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           {sidechatOpening ? <BrandSpinner size={16} className="text-accent" /> : <MessagesSquare size={16} />}
         </RailButton>
       )}
-      {meta && <RailSeparator />}
+      {meta && !isCustomAcp && <RailSeparator />}
 
       {/* ⑤ AI 工具：内置浏览器（网页） */}
       <RailButton
@@ -839,17 +854,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       },
                     ]
                   : []),
-                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发。
-                ...(isWork && !meta.worktree
+                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发（自定义 ACP 首期不支持）。
+                ...(isWork && !meta.worktree && !isCustomAcp
                   ? [
                       {
                         icon: <GitBranch size={13} />,
                         label: t('worktreeIsolateMenu'),
-                        disabled:
-                          archived ||
-                          workspaceBusy ||
-                          isolateChecking ||
-                          (isolatePrecheck !== null && !isolatePrecheck.eligible),
+                        disabled: archived || workspaceBusy || isolateChecking,
                         title: archived
                           ? t('archivedActionDisabled')
                           : workspaceBusy
@@ -906,20 +917,24 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   title: deleteBlocked ? deleteBlockedTitle : deleteWarnText ?? undefined,
                   onClick: () => runSingleSessionDelete(useChatStore.getState().requestDeleteSession, sessionId),
                 },
-                // === 组 3：定时任务自动化 ===
-                {
-                  icon: <CalendarPlus size={13} />,
-                  label: t('cronStripAdd'),
-                  disabled: archived,
-                  title: archived ? t('archivedActionDisabled') : undefined,
-                  divider: true,
-                  onClick: () => useChatStore.getState().openCronForSession(sessionId),
-                },
-                {
-                  icon: <ListTodo size={13} />,
-                  label: t('cronViewForChat'),
-                  onClick: () => useChatStore.getState().openCronListForSession(sessionId),
-                },
+                // === 组 3：定时任务自动化（自定义 ACP 首期不支持） ===
+                ...(!isCustomAcp
+                  ? [
+                      {
+                        icon: <CalendarPlus size={13} />,
+                        label: t('cronStripAdd'),
+                        disabled: archived,
+                        title: archived ? t('archivedActionDisabled') : undefined,
+                        divider: true,
+                        onClick: () => useChatStore.getState().openCronForSession(sessionId),
+                      },
+                      {
+                        icon: <ListTodo size={13} />,
+                        label: t('cronViewForChat'),
+                        onClick: () => useChatStore.getState().openCronListForSession(sessionId),
+                      },
+                    ]
+                  : []),
                 // === 组 4：数据导出 ===
                 {
                   icon: <FileDown size={13} />,
@@ -991,12 +1006,27 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 </div>
               }
             >
-              <span className="min-w-0 max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
+              <span
+                className={`min-w-0 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft ${
+                  headerLayout.cwdMaxTier === 'sm'
+                    ? 'max-w-[120px]'
+                    : headerLayout.cwdMaxTier === 'md'
+                      ? 'max-w-[160px]'
+                      : 'max-w-64'
+                }`}
+              >
                 {displayRoots.length > 1 ? workspaceLabel : displayCwd}
               </span>
             </Tip>
           )}
-          {meta?.worktree && <WorktreeBranchChip sessionId={sessionId} worktree={meta.worktree} />}
+          {isWork && meta && (
+            <GitBranchChip
+              sessionId={sessionId}
+              worktree={meta.worktree}
+              hideText={headerLayout.hideBranchText}
+              narrow={headerLayout.narrowBranch}
+            />
+          )}
           {/* dsh 模式 chip（只读）：模式是会话身份、事后不可改，且没有别的显示面 */}
           <DshModeChip meta={meta} compact={headerLayout.compact} />
           </div>
@@ -1022,8 +1052,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               surface="main"
               sessionId={sessionId}
               messages={messages}
+              hasRestoreRatio={hasRestoreRatio}
               stick={stick}
               showList={hydrated || messages.length > 0}
+              allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}
               emptyContent={
                 <ChatStreamEmptyState
                   sessionId={sessionId}
@@ -1034,6 +1066,60 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               }
             />
 
+            {(() => {
+              if (!meta || !isCustomAcp || archived) return null;
+              const profile = meta.customAcpEngineId
+                ? customAcpProfiles.find((p) => p.id === meta.customAcpEngineId)
+                : undefined;
+              const name = customAcpDisplayLabel(
+                meta.engine,
+                meta.customAcpEngineId,
+                customAcpProfiles,
+                meta.customAcpEngineLabel,
+              );
+              let text: string | null = null;
+              let canOpenSettings = false;
+              if (!profile) {
+                text = t('customAcpReadOnlyBannerDeleted', { name });
+              } else if (!profile.enabled) {
+                text = t('customAcpReadOnlyBannerDisabled', { name });
+                canOpenSettings = true;
+              } else if (profile.needsRebind) {
+                text = t('customAcpReadOnlyBannerNeedsRebind', { name });
+                canOpenSettings = true;
+              } else if (
+                meta.acpResumable === false &&
+                Boolean(meta.engineSessionId) &&
+                (meta.status === 'closed' || meta.status === 'error')
+              ) {
+                text = t('customAcpReadOnlyBannerNoResume');
+              }
+              if (!text) return null;
+              return (
+                <div className="mx-5 mb-2 flex items-center justify-between gap-3 rounded-xl bg-warn/10 px-3.5 py-2 text-[12px] text-warn">
+                  <span className="min-w-0 flex-1 leading-snug">{text}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {canOpenSettings && (
+                      <button
+                        type="button"
+                        onClick={() => useChatStore.getState().openSettings({ engine: ACP_MANIFEST.id })}
+                        className="rounded-lg bg-warn/15 px-2.5 py-1 text-[11.5px] font-medium text-warn transition hover:bg-warn/25"
+                      >
+                        {t('settings')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => void useChatStore.getState().forkSession(sessionId)}
+                      className="rounded-lg bg-bg px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      {t('customAcpContinueNewSession')}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
             <Composer sessionId={sessionId} hostMode={resolveComposerHostForSurface('main')} />
             {/* 列内浮层的持久 scope root：必须是 columnHost 的最后一个子节点，
                 zIndex 55 高于 Composer 内 z-50 的 hover 卡，低于 window root 60。 */}
@@ -1217,24 +1303,48 @@ export const Heartbeat = memo(function Heartbeat({
  * 让 dock 从右缘滑入/滑出的同时，中间消息区同步平滑让位（而非瞬移回流）。
  * 收起时等过渡结束再卸载子树。
  */
-function DockReveal({ open, children }: { open: boolean; children: React.ReactNode }): JSX.Element | null {
+export function DockReveal({ open, children }: { open: boolean; children: React.ReactNode }): JSX.Element | null {
   const [mounted, setMounted] = useState(open);
   const [expanded, setExpanded] = useState(open);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) {
+      // 仅在尚未展开且容器宽度已为 0 时直接卸载；收起中途极快折返（容器仍有宽）继续走过渡 + 兜底定时器。
+      const curW = containerRef.current?.getBoundingClientRect().width ?? 0;
+      if (!expandedRef.current && curW <= 0) {
+        setExpanded(false);
+        setMounted(false);
+        return;
+      }
       setExpanded(false);
-      return;
+      // 兜底防 transitionend 丢失（如系统减少动效或标签页节流）。
+      const fallback = window.setTimeout(() => setMounted(false), 350);
+      return () => window.clearTimeout(fallback);
     }
     setMounted(true);
-    // 先以 0fr 挂载，隔帧再展开，保证过渡动画触发。
-    const raf = requestAnimationFrame(() => requestAnimationFrame(() => setExpanded(true)));
-    return () => cancelAnimationFrame(raf);
+    // 先以 0fr 挂载，隔帧再展开，保证过渡动画触发；同步追踪内外层 rAF 清理防快速折返卡在 1fr。
+    let cancelled = false;
+    let innerRaf = 0;
+    const outerRaf = requestAnimationFrame(() => {
+      if (cancelled) return;
+      innerRaf = requestAnimationFrame(() => {
+        if (!cancelled) setExpanded(true);
+      });
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(outerRaf);
+      if (innerRaf) cancelAnimationFrame(innerRaf);
+    };
   }, [open]);
 
   if (!mounted) return null;
   return (
     <div
+      ref={containerRef}
       // min-w-0（非 shrink-0）：窗口不够宽时由 dock 被裁剪收缩，中间列保住保底宽度
       // justify-end：轨道右对齐，保证收合过渡中面板内容右缘焊死在右侧 rail 上，不发生脱轨向左收拢
       className="grid h-full min-h-0 min-w-0 justify-end"
@@ -1249,7 +1359,7 @@ function DockReveal({ open, children }: { open: boolean; children: React.ReactNo
         transition: 'grid-template-columns 280ms cubic-bezier(0.32, 0.72, 0, 1)',
       }}
       onTransitionEnd={(e) => {
-        if (e.propertyName === 'grid-template-columns' && !open) setMounted(false);
+        if (e.target === e.currentTarget && e.propertyName === 'grid-template-columns' && !open) setMounted(false);
       }}
     >
       {/* 右对齐 + 裁剪：收窄时 dock 保持贴右缘，呈现从右滑入/滑出。
@@ -1371,6 +1481,7 @@ function TermRailButton({
       <Tip content={title} side="left">
       <button
         ref={btnRef}
+        data-testid="rail-terminal-btn"
         onClick={() => {
           if (open) setOpen(false);
           else if (onClick() === 'menu') setOpen(true);

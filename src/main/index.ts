@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray, webContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray, webContents } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -40,12 +40,16 @@ import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
 import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { dshResolveInput, isDshLaunchAvailable } from './engine/dsh/resolveDsh';
 import { TerminalService } from './terminal/TerminalService';
+import { getDesktopAppVersion } from './appVersion';
+import { colorSchemeFromMode } from '@shared/terminalTheme';
 import { TerminalReadService } from './terminal/TerminalReadService';
 import { TerminalMcpProvider } from './terminal/TerminalMcpProvider';
 import { attachTerminalSessionLifecycle } from './terminal/terminalSessionLifecycle';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
 import { getSharedSkillService } from './extension/skillService';
+import { invalidateSlashScanCache } from './slash/slashService';
+import { defaultAntigravityStandbyPool } from './engine/antigravity/antigravityAcpStandbyPool';
 import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
 import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { DirectUsageRecorder } from './usage/directUsage';
@@ -113,6 +117,7 @@ import { redactErrorLine } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { handleIpc } from './util/ipcHandle';
 import { sendToRenderer } from './util/ipcSend';
+import { customAcpProfileStore } from './config/customAcpProfileStore';
 import { invalidateEngineConfigsSnapshot, registerIpc } from './ipc';
 import { emitMetadataInvalidated, registerMetadataInvalidator } from './engine/metadataInvalidation';
 import { initBootstrapDisplayStore } from './engine/bootstrapDisplayStore';
@@ -189,6 +194,7 @@ import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
 import {
   configureHarnessIsolation,
+  configureHarnessSafeStorage,
   createScriptedHarnessAdapter,
   harnessEnabled,
   harnessOffline,
@@ -213,7 +219,10 @@ if (isDev) {
   app.commandLine.appendSwitch('disable-gpu-disk-cache');
   app.commandLine.appendSwitch('disable-http-cache');
 }
-if (isHarness) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+if (isHarness) {
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  configureHarnessSafeStorage(app, safeStorage);
+}
 
 // HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
 // ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
@@ -317,7 +326,7 @@ let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
 function buildQuitDialogCopy() {
   return {
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
     active: L(
       '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
@@ -363,7 +372,7 @@ function createWindow(appSettings: AppSettings): void {
     ...boundsForBrowserWindow(savedBounds),
     minWidth: 960,
     minHeight: 600,
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     icon: iconPath,
     backgroundColor: chrome.bg,
     show: false,
@@ -1153,8 +1162,8 @@ function startApp(): void {
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost(isHarness ? { adoptExternal: false } : undefined);
-    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches());
-    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches());
+    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: true }));
+    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: false }));
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
     // host / catalog / plugin 必须共用 dshResolveInput（含 presetPatchDir），否则 keyOf 抖动会重启宿主。
     const currentDshInput = () => dshResolveInput(settings.get(), app.getPath('userData'));
@@ -1177,8 +1186,23 @@ function startApp(): void {
           .catch(() => undefined);
       }
     });
-    terminal = new TerminalService();
+    terminal = new TerminalService({
+      resolveColorScheme: () => colorSchemeFromMode(resolveMode(settings.get().themeMode)),
+      appVersion: getDesktopAppVersion(),
+    });
     terminalRead = new TerminalReadService(terminal);
+    // 在 SessionManager 构造前加载隔离侧车 custom-acp-profiles.json（不解密 encEnv，防启动 Keychain 弹窗）。
+    customAcpProfileStore.load();
+    trustService.setCustomAcpTrustBridge({
+      isTrusted: (profileId, cwd) => customAcpProfileStore.isTrustedGrant(profileId, cwd),
+      confirm: (profileId, cwd) => customAcpProfileStore.addTrustedGrant(profileId, cwd),
+    });
+    customAcpProfileStore.onChange((snapshot) => {
+      emitMetadataInvalidated('custom-acp-profiles');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        sendToRenderer(mainWindow, IPC.customAcpUpdated, snapshot, { mode: 'coalesce-latest' });
+      }
+    });
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage, {
@@ -1333,6 +1357,15 @@ function startApp(): void {
     domainBus.on('session.deleted', ({ sessionId }) => {
       sessionLink?.onSessionDeleted(sessionId);
     });
+    domainBus.on('session.changesInvalidated', ({ sessionId }) => {
+      const meta = sessions?.list().find((m) => m.id === sessionId);
+      if (meta?.cwd) {
+        invalidateSlashScanCache(meta.cwd);
+        for (const r of meta.workspaceRoots ?? []) invalidateSlashScanCache(r);
+      } else {
+        invalidateSlashScanCache();
+      }
+    });
     domainBus.on('session.closed', ({ sessionId }) => {
       sessionLink?.onSessionClosed(sessionId);
     });
@@ -1429,7 +1462,7 @@ function startApp(): void {
     });
     const unsubSlotInvalidated = agyPool.onSlotInvalidated((slot) => {
       pendingForgottenAgySlots.add(slot);
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(slot);
       remote?.clearAntigravityCatalogCache(slot);
     });
@@ -1448,7 +1481,7 @@ function startApp(): void {
       }
       if (event.slot !== undefined) pendingForgottenAgySlots.delete(event.slot);
       else pendingForgottenAgySlots.clear();
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(event.slot);
       remote?.clearAntigravityCatalogCache(event.slot);
       pushAgyPoolSnap(snap, event.slot !== undefined ? [event.slot] : 'all');
@@ -1622,19 +1655,28 @@ function startApp(): void {
       osSessionEnding = true;
     });
     computer.setLockResolver(() => screenLocked);
-    // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
-    // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
-    if (!isHarness) void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
+    // 预热 MCP loopback 出口（仅无统一 HTTP 网关时启用；网关模式由 builtinMcpGateway 承接）。
+    if (!isHarness && !builtinMcpGateway) void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
     const deviceMonitor = getDeviceMonitor();
     const diagnosisTrigger = createDiagnosisTrigger();
     const memoryPressureRelief = createMemoryPressureRelief({
+      collectSample: () => collectMainPerfSample(),
       reclaimers: [
         { name: 'webBrowser', reclaim: (level) => webBrowser?.reclaimMemory(level === 'critical') },
         { name: 'browser', reclaim: (level) => browser?.reclaimMemory(level === 'critical') },
         { name: 'computer', reclaim: (level) => computer?.reclaimMemory(level === 'critical') },
+        {
+          name: 'idleAdapters',
+          scopes: ['memory pressure', 'child process bloat'],
+          reclaim: (level, reason) => {
+            if (level === 'critical') void defaultAntigravityStandbyPool().drain();
+            const reasonKind = reason === 'child process bloat' ? 'child process bloat' : 'memory pressure';
+            return sessions?.reclaimIdleAdapters(level, reasonKind);
+          },
+        },
         { name: 'sessions', reclaim: (level) => sessions?.reclaimMemory(level) },
       ],
     });
@@ -1668,6 +1710,9 @@ function startApp(): void {
         cdpPort: Number.isSafeInteger(harnessCdpPort) && harnessCdpPort >= 1024 && harnessCdpPort <= 65535 ? harnessCdpPort : null,
         sessions,
         domainBus,
+        workspaceFoldersById: (workspaceId) => settings.get().workspaces.find((workspace) => workspace.id === workspaceId)?.folders,
+        terminalExists: (id) => terminal?.hasLiveOrExited(id) ?? false,
+        cronTaskExists: (id) => cron?.list().some((task) => task.id === id) ?? false,
         mainWindow: () => mainWindow,
         mainPerfMonitor,
         collectMainPerfSample: () => collectMainPerfSample(),
@@ -1694,27 +1739,48 @@ function startApp(): void {
     // 组合根集中注册元数据缓存失效器（metadataInvalidation 保持零业务静态依赖，防 D3/D7；按原因精确作用域）。
     for (const dispose of disposeMetadataInvalidators) dispose();
     disposeMetadataInvalidators = [
-      registerMetadataInvalidator('engine-configs-snapshot', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
-          invalidateEngineConfigsSnapshot();
+      registerMetadataInvalidator('engine-configs-snapshot', (reason, opts) => {
+        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
+          invalidateEngineConfigsSnapshot(opts?.engines);
         }
       }),
-      registerMetadataInvalidator('engine-settings-catalog', () => invalidateEngineSettingsCatalog()),
-      registerMetadataInvalidator('claude-probe-cache', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+      registerMetadataInvalidator('engine-settings-catalog', (reason, opts) => {
+        if (reason === 'custom-acp-profiles') return;
+        if (reason === 'antigravity-account') {
+          invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
+        } else if (reason === 'opencode-watcher') {
+          invalidateEngineSettingsCatalog({ engines: ['opencode'], invalidateConfigSnap: false });
+        } else if (opts?.engines?.length) {
+          invalidateEngineSettingsCatalog({ engines: opts.engines, invalidateConfigSnap: true });
+        } else {
+          invalidateEngineSettingsCatalog();
+        }
+      }),
+      registerMetadataInvalidator('claude-probe-cache', (reason, opts) => {
+        if (
+          reason !== 'opencode-watcher' &&
+          reason !== 'antigravity-account' &&
+          reason !== 'custom-acp-profiles' &&
+          (!opts?.engines?.length || opts.engines.includes('claude'))
+        ) {
           resetClaudeProbeCache();
         }
       }),
       registerMetadataInvalidator('cli-version-probes', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
           invalidateAllCliVersionProbes();
         }
       }),
-      registerMetadataInvalidator('bootstrap-display', (reason) => {
+      registerMetadataInvalidator('bootstrap-display', (reason, opts) => {
+        if (reason === 'custom-acp-profiles') return;
         if (reason === 'opencode-watcher') {
           void bootstrapDisplayStore.clearEngine('opencode').catch(() => undefined);
         } else if (reason === 'antigravity-account') {
           void bootstrapDisplayStore.clearEngine('antigravity').catch(() => undefined);
+        } else if (opts?.engines?.length) {
+          for (const engine of opts.engines) {
+            void bootstrapDisplayStore.clearEngine(engine).catch(() => undefined);
+          }
         } else {
           void bootstrapDisplayStore.clearAll().catch(() => undefined);
         }
@@ -1910,8 +1976,7 @@ function startApp(): void {
       // 共享宿主 MCP 热对账（P0-2 / 审查 P1-3）：
       //  1) 立即同步 Router 与活跃会话（OpenCode 实时同步权限；DSH 经 `csMcp/syncSession` 全量热同步，免重启宿主）；
       //  2) 仅当结构化连接参数或界面语言变化时在空闲边界重启 opencodeHost（启动期间变更入队待 ready 冲刷）。
-      sessions?.syncSharedMcpSessions('opencode');
-      sessions?.syncSharedMcpSessions('dsh');
+      sessions?.syncMcpSessions();
       const nextKey = opencodeMcpStructuralKey(next, currentBuiltinServerNames());
       if (opencodeMcpSync.setDesiredKey(nextKey)) {
         triggerIdleOpencodeMcpRestart('restarting idle opencode host after MCP structural change');
@@ -2003,7 +2068,7 @@ function startApp(): void {
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {
-        invalidateEngineSettingsCatalog();
+        invalidateEngineSettingsCatalog({ engines: [outcome.engine], invalidateConfigSnap: true });
         if (antigravityAccountPoolSupported(outcome.engine)) {
           invalidateAntigravityCliPresence();
           invalidateAntigravityCatalogProbe();
@@ -2096,7 +2161,7 @@ function startApp(): void {
     setTimeout(() => {
       if (isHarness) return;
       void sessions
-        ?.shadowMaintenance('startup')
+        ?.shadowMaintenance('startup', { skipIfBusy: true })
         .then((r) => {
           if (r.clean.removedRepos > 0 || r.clean.removedTmpPacks > 0 || r.gc) {
             log.info('app.startup', 'shadow-git maintenance done', { clean: r.clean, gc: r.gc ?? undefined });

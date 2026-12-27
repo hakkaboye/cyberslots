@@ -20,6 +20,7 @@ export const ENGINE_ISOLATION_MATRIX: Record<EngineId, EngineIsolationSpec> = {
   opencode: { homeEnv: ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENCODE_CONFIG_CONTENT', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'], credentialPrefixes: ['OPENCODE_'], allowSharedHost: false, allowSharedAccountSlot: false },
   dsh: { homeEnv: ['DSH_HOME'], credentialPrefixes: ['DSH_', 'DEEPSEEK_'], allowSharedHost: false, allowSharedAccountSlot: false },
   antigravity: { homeEnv: ['GEMINI_HOME'], credentialPrefixes: ['GEMINI_', 'GOOGLE_'], allowSharedHost: false, allowSharedAccountSlot: false },
+  acp: { homeEnv: [], credentialPrefixes: [], allowSharedHost: false, allowSharedAccountSlot: false },
 };
 
 const SENSITIVE_ENV_KEY = /(?:_API_KEY|_TOKEN|_SECRET|_PASSWORD|_CREDENTIALS?)$/i;
@@ -51,6 +52,7 @@ const HOME_ENV_BUILDERS: Record<EngineId, (root: string) => NodeJS.ProcessEnv> =
   opencode: (root) => ({ OPENCODE_CONFIG_DIR: join(root, 'config') }),
   dsh: (root) => ({ DSH_HOME: root }),
   antigravity: (root) => ({ GEMINI_HOME: root }),
+  acp: () => ({}),
 };
 
 export function harnessEngineEnv(engine: EngineId, source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

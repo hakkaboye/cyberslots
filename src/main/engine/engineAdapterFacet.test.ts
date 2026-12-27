@@ -149,6 +149,8 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'DialectCensusAware',
           'TelemetryReadable',
           'DocumentCapable',
+          'McpAccessSyncable',
+          'StandbyPoolDetachable',
         ],
       },
       {
@@ -164,6 +166,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'ContextWindowAware',
           'DialectCensusAware',
           'EffortSyncable',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -179,6 +182,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'Goalable',
           'TelemetryReadable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -196,6 +200,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'TelemetryReadable',
           'ContextWindowAware',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -227,6 +232,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'TelemetryReadable',
           'NativeInjectable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -243,6 +249,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'ContextWindowAware',
           'Continuable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -371,21 +378,21 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
     await unsupported.dispose();
   });
 
-  it('★ EffortSyncable 唯由 ClaudeAdapter 实现，且 setEffort 只更新待下发覆盖、零在途帧', async () => {
+  it('★ EffortSyncable 由热切/步级通道引擎实现，kimi 与闭源 antigravity 不实现', async () => {
     const claude = new ClaudeAdapter({ cwd: '.' }, () => undefined);
     expect(asEffortSyncable(claude)).toBe(claude);
-    expect(() => claude.setEffort('high')).not.toThrow();
-    expect(() => claude.setEffort(undefined)).not.toThrow();
+    await expect(claude.setEffort('high')).resolves.toBe('next-turn');
+    await expect(claude.setEffort(undefined)).resolves.toBe('next-turn');
     await claude.dispose();
 
     const prototypes: Array<[string, object, boolean]> = [
       ['claude', ClaudeAdapter.prototype, true],
-      ['codex', CodexAdapter.prototype, false],
+      ['codex', CodexAdapter.prototype, true],
       ['kimi', KimiKapAdapter.prototype, false],
-      ['omp', OmpAdapter.prototype, false],
-      ['opencode', OpencodeAdapter.prototype, false],
-      ['dsh', DshAdapter.prototype, false],
-      ['pi', PiAdapter.prototype, false],
+      ['omp', OmpAdapter.prototype, true],
+      ['opencode', OpencodeAdapter.prototype, true],
+      ['dsh', DshAdapter.prototype, true],
+      ['pi', PiAdapter.prototype, true],
       ['antigravity', AntigravityAdapter.prototype, false],
     ];
     for (const [engine, proto, expected] of prototypes) {

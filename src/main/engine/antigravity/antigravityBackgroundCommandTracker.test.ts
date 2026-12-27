@@ -10,6 +10,7 @@ function makeTracker(options?: {
   turnActive?: () => boolean;
   commandArgs?: Record<string, string>;
   openTools?: OpenExecuteToolSummary<'in_progress'>[];
+  cwd?: string;
 }) {
   const events: EngineEvent[] = [];
   const kernel = new TurnLifecycleKernel({
@@ -38,6 +39,7 @@ function makeTracker(options?: {
       upserts.push({ update, isUpdate, extraContent: extraContent as Record<string, unknown> | undefined, forcedStatus });
     },
     getCommandArg: (callId) => options?.commandArgs?.[callId],
+    ...(options?.cwd !== undefined ? { getCwd: () => options.cwd } : {}),
     listOpenExecuteTools: () => options?.openTools ?? [],
     isTurnActive: options?.turnActive ?? (() => true),
     clearFailureLatch: () => {
@@ -117,6 +119,51 @@ describe('AntigravityBackgroundCommandTracker', () => {
 
     // Prevent unused vi import warning check
     expect(vi).toBeDefined();
+  });
+
+  it('strips leading cd <cwd> in background command titles only when getCwd matches', () => {
+    const ctx = makeTracker({
+      cwd: '/repo',
+      commandArgs: {
+        'call-same': 'cd /repo && npm run build',
+        'call-other': 'cd /tmp && npm run build',
+      },
+    });
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-same',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-1' } }],
+      },
+      'in_progress',
+      'build',
+    );
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-other',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-2' } }],
+      },
+      'in_progress',
+      'build',
+    );
+    const titleOf = (id: string) =>
+      ctx.events.find(
+        (e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> =>
+          e.type === 'background.task.upsert' && e.task.id === id,
+      )?.task.title;
+    expect(titleOf('sess/task-1')).toBe('npm run build');
+    expect(titleOf('sess/task-2')).toBe('cd /tmp && npm run build');
+
+    // 无 command 回落到已清洗 title 时不得二次剥壳嵌套包装
+    const nested = "bash -c 'echo nested'";
+    ctx.tracker.track(
+      {
+        toolCallId: 'call-nested',
+        content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: sess/task-3' } }],
+      },
+      'in_progress',
+      nested,
+    );
+    expect(titleOf('sess/task-3')).toBe(nested);
   });
 
   it('canceled task revokes ledger without terminated/continueTurn, and sanitizes multiline titles', () => {

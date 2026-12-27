@@ -7,7 +7,19 @@
 
 import { useId } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
+import {
+  ACP_FALLBACK_GLYPH_PATH,
+  ACP_FALLBACK_GLYPH_VIEWBOX,
+  AGY_ARCH_PATH,
+  AGY_STOPS,
+  ENGINE_GLYPH_PATHS,
+  METAL_STOPS,
+  OMP_STOPS,
+  PI_MARK_PATHS,
+  PI_MARK_VIEWBOX,
+  engineGlyphInkTransform,
+} from '@shared/engineGlyphs';
+import { isCustomAcpEngine } from '@shared/engines';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
@@ -78,6 +90,20 @@ export function EngineIcon({
             ))}
           </g>,
         )}
+      </svg>
+    );
+  }
+  if (isCustomAcpEngine(id)) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={ACP_FALLBACK_GLYPH_VIEWBOX}
+        fill="currentColor"
+        aria-hidden="true"
+        className={className}
+      >
+        {wrapInk(<path d={ACP_FALLBACK_GLYPH_PATH} />)}
       </svg>
     );
   }

@@ -4451,6 +4451,56 @@ describe('toolLabel 裸工具名去重与 JSON 参数目标抢救', () => {
     ).toEqual({ verb: 'Ran', object: 'npm run typecheck' });
   });
 
+  it('传入 cwd 时从 title 与 command 兜底剥除等价的 cd <cwd> 前缀（cd 到其他目录保持原样）', () => {
+    const cwd = '/workspace/cyberslots';
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          command: 'cd /workspace/cyberslots && echo DIST_OK',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'echo DIST_OK' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'cd /workspace/cyberslots && npm test',
+          toolKind: 'execute',
+          toolName: 'bash',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'npm test' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          content: { text: JSON.stringify({ command: 'cd /workspace/cyberslots && ls -la' }) },
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'ls -la' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          command: 'cd /tmp && echo OTHER_OK',
+        }),
+        { cwd },
+      ),
+    ).toEqual({ verb: 'Ran', object: 'cd /tmp && echo OTHER_OK' });
+  });
+
   it('回归（Antigravity 首帧缺 toolName）：title 抄进 toolName 时文件名里的 eval 不再误判成 Evaluated', () => {
     expect(
       toolLabel(
@@ -4872,5 +4922,88 @@ describe('★ todo_reminder 续跑前已完成交付（continuedAfterStop）折�
       )
       .map((sub) => sub.msg.id);
     expect(nestedSystemIds).toEqual([]);
+  });
+});
+
+describe('MCP / OMP 宿主工具 toolLabel 展示分流（防对象剥空、动词错配与前缀外显）', () => {
+  it('cs__/mcp__ 非 XAgent 工具无自定义标题时展示可读短名，不被通用动词表剥空或错配', () => {
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-computer__screenshot',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-computer__screenshot',
+      } as never),
+    ).toEqual({ verb: 'Screenshot' });
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-computer__list_windows',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-computer__list_windows',
+      } as never),
+    ).toEqual({ verb: 'List windows' });
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-terminal__terminal_read',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-terminal__terminal_read',
+      } as never),
+    ).toEqual({ verb: 'Terminal read' });
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-sessions__session_dispatch',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-sessions__session_dispatch',
+      } as never),
+    ).toEqual({ verb: 'Session dispatch' });
+    expect(
+      toolLabel({
+        title: '派发核查任务',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-sessions__session_dispatch',
+      } as never),
+    ).toEqual({ verb: '派发核查任务' });
+  });
+
+  it('内置浏览器 MCP 工具走 Browsed + 短工具名或显式目标，不暴露 cs__/mcp__ 长前缀', () => {
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-browser__take_screenshot',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-browser__take_screenshot',
+      } as never),
+    ).toEqual({ verb: 'Browsed', object: 'take_screenshot' });
+    expect(
+      toolLabel({
+        title: 'https://example.com',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-browser__navigate_page',
+      } as never),
+    ).toEqual({ verb: 'Browsed', object: 'https://example.com' });
+  });
+
+  it('OMP cs__cyberslots-agents__* 走 XAgent 格式化视图，不再错落为 Delegated cs__...', () => {
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-agents__agent_spawn',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-agents__agent_spawn',
+        content: { text: JSON.stringify({ ok: true, taskId: 'xt-9', engine: 'codex', role: 'reviewer' }) },
+      } as never),
+    ).toEqual({ verb: 'Delegated', object: 'reviewer · codex' });
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-agents__agent_wait',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-agents__agent_wait',
+        content: { text: JSON.stringify({ ok: true, settled: true, tasks: [{ taskId: 'xt-9', status: 'completed' }] }) },
+      } as never),
+    ).toEqual({ verb: 'Waited', object: '1 agent' });
+    expect(
+      toolLabel({
+        title: 'cs__cyberslots-agents__agent_status',
+        toolKind: 'other',
+        toolName: 'cs__cyberslots-agents__agent_status',
+      } as never),
+    ).toEqual({ verb: 'Checked', object: undefined });
   });
 });

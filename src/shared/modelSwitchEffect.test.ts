@@ -20,7 +20,7 @@ describe('modelSwitchEffect · 逐引擎生效方式', () => {
 
   it('★ 热切引擎清单与适配器实现一致', () => {
     const hot = ENGINES.filter((e) => MODEL_SWITCH_EFFECT[e] === 'hot');
-    expect(hot.sort()).toEqual(['antigravity', 'claude', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(hot.sort()).toEqual(['claude', 'dsh', 'omp', 'opencode', 'pi']);
   });
 
   it('★ dsh / opencode 已建会话立即下发且失败上抛，登记 hot', () => {

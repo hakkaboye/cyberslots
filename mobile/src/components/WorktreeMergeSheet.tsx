@@ -208,9 +208,13 @@ export default function WorktreeMergeSheet(props: {
         useRemoteStore.getState().invalidateMessages(sid);
       }
       if (r.ok) {
-        useRemoteStore
-          .getState()
-          .showToast(hashes ? tg('worktreeMergeCommitted', { title }) : tg('worktreeMergeCommitNoop'));
+        const timedOut = r.entries.some((e) => e.postCommitTimeout);
+        const msg = hashes
+          ? timedOut
+            ? `${tg('worktreeMergeCommitted', { title })} · ${tg('gitShipErrTimeout')}`
+            : tg('worktreeMergeCommitted', { title })
+          : tg('worktreeMergeCommitNoop');
+        useRemoteStore.getState().showToast(msg);
       }
     },
     onFinalizeSuccess: (_sid, r) => {
@@ -275,6 +279,14 @@ export default function WorktreeMergeSheet(props: {
         {actionError && (() => {
           const { code, text } = stripCodePrefix(actionError.msg);
           const { text: desc, files } = parseWorktreeErrorBody(text);
+          const lines = desc.split('\n');
+          const hasLongDetail = lines.length > 4 || desc.length > 320;
+          const summaryDesc = hasLongDetail
+            ? (() => {
+                const tail = lines.slice(-4).join('\n');
+                return tail.length > 320 ? `…${tail.slice(-319)}` : tail;
+              })()
+            : desc;
           return (
             <div
               className="mb-3 rounded-2xl px-3 py-2.5"
@@ -289,9 +301,22 @@ export default function WorktreeMergeSheet(props: {
                   {new Date(actionError.ts).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
                 </span>
               </div>
-              <p className="mt-1 whitespace-pre-line break-words text-[12px] leading-snug" style={{ color: 'var(--ink)' }}>
-                {desc}
+              <p className="mt-1 whitespace-pre-wrap break-words text-[12px] leading-snug" style={{ color: 'var(--ink)' }}>
+                {summaryDesc}
               </p>
+              {hasLongDetail && (
+                <details className="mt-1.5">
+                  <summary className="cursor-pointer select-none text-[11px] font-medium" style={{ color: 'var(--err)' }}>
+                    {t('gitShipExpandDetail')}
+                  </summary>
+                  <pre
+                    className="mt-1 max-h-[30vh] overflow-auto whitespace-pre-wrap break-words rounded-xl px-2.5 py-2 font-mono text-[10.5px] leading-4"
+                    style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                  >
+                    {desc}
+                  </pre>
+                </details>
+              )}
               {files.length > 0 && <FileList files={files} maxClass="max-h-[22vh]" />}
               {code && (
                 <div className="mt-1 font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
@@ -327,12 +352,23 @@ export default function WorktreeMergeSheet(props: {
         {commitOutcome?.kind === 'done' && (view === 'merge' || view === 'conflict' || view === 'nothing' || view === 'blocked') && (
           <div
             className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
-            style={{ background: 'color-mix(in srgb, var(--ok) 12%, transparent)' }}
+            style={{
+              background: commitOutcome.postCommitTimeout
+                ? 'color-mix(in srgb, var(--warn) 12%, transparent)'
+                : 'color-mix(in srgb, var(--ok) 12%, transparent)',
+            }}
           >
-            <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />
-            <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
+            {commitOutcome.postCommitTimeout ? (
+              <AlertTriangle size={13} className="shrink-0" style={{ color: 'var(--warn)' }} />
+            ) : (
+              <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />
+            )}
+            <span className="min-w-0 flex-1 break-words text-[12px]" style={{ color: 'var(--ink)' }}>
               {t('worktreeMergeCommitted', { title: commitOutcome.title })}
               <span style={{ color: 'var(--ink-faint)' }}>{t('punctParenOpen')}{commitOutcome.hashes}{t('punctParenClose')}</span>
+              {commitOutcome.postCommitTimeout && (
+                <span className="ml-1.5" style={{ color: 'var(--warn)' }}>{t('gitShipErrTimeout')}</span>
+              )}
             </span>
           </div>
         )}
@@ -350,7 +386,7 @@ export default function WorktreeMergeSheet(props: {
             className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
             style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)' }}
           >
-            <span className="min-w-0 flex-1 break-all text-[12px] leading-snug" style={{ color: 'var(--err)' }}>
+            <span className="min-w-0 flex-1 whitespace-pre-line break-words text-[12px] leading-snug" style={{ color: 'var(--err)' }}>
               {error}
             </span>
             <button
@@ -422,7 +458,7 @@ export default function WorktreeMergeSheet(props: {
                   )}
                   <FileList files={e.dirtyFiles} />
                   {entryErrors[entryKey(e)] && (
-                    <div className="mt-1 break-all text-[11.5px] leading-4" style={{ color: 'var(--err)' }}>
+                    <div className="mt-1 whitespace-pre-line break-words text-[11.5px] leading-4" style={{ color: 'var(--err)' }}>
                       {entryErrors[entryKey(e)]}
                     </div>
                   )}

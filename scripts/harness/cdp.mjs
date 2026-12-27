@@ -1,30 +1,70 @@
-import { mkdir } from 'node:fs/promises';
+import { mkdir, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { chromium } from 'playwright-core';
 
-import { assert, ROOT } from './common.mjs';
+import { assert, ROOT, sleep } from './common.mjs';
+
+export const NON_INVOKE_SAFE_METHODS = Object.freeze([
+  'getPathForFile',
+  'logWrite',
+  'remoteQueueSync',
+  'remoteQueueConsumed',
+  'xagentComposerPresence',
+]);
+
+export function isInvokeSafeMethod(method) {
+  return typeof method === 'string' && !/^on[A-Z]/.test(method) && !NON_INVOKE_SAFE_METHODS.includes(method);
+}
 
 let bridgePromise;
 
 async function bridge() {
-  bridgePromise ??= (async () => {
-    const esbuild = await import('esbuild');
-    const outfile = join(ROOT, '.dev', 'harness-cache', 'bridge.mjs');
-    await mkdir(join(ROOT, '.dev', 'harness-cache'), { recursive: true });
-    await esbuild.build({
-      entryPoints: [join(ROOT, 'scripts', 'harness', 'bridge-entry.ts')],
-      bundle: true,
-      format: 'esm',
-      platform: 'node',
-      packages: 'external',
-      alias: { '@shared': join(ROOT, 'src', 'shared') },
-      outfile,
-      logLevel: 'silent',
+  if (!bridgePromise) {
+    bridgePromise = (async () => {
+      const esbuild = await import('esbuild');
+      const cacheDir = join(ROOT, '.dev', 'harness-cache');
+      const outfile = join(cacheDir, 'bridge.mjs');
+      const tmpOut = join(cacheDir, `bridge.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.mjs`);
+      await mkdir(cacheDir, { recursive: true });
+      let importTarget = tmpOut;
+      try {
+        await esbuild.build({
+          entryPoints: [join(ROOT, 'scripts', 'harness', 'bridge-entry.ts')],
+          bundle: true,
+          format: 'esm',
+          platform: 'node',
+          packages: 'external',
+          alias: { '@shared': join(ROOT, 'src', 'shared') },
+          outfile: tmpOut,
+          logLevel: 'silent',
+        });
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await rename(tmpOut, outfile);
+            importTarget = outfile;
+            break;
+          } catch (error) {
+            const code = error?.code;
+            if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 2) {
+              await sleep(50 * (attempt + 1));
+              continue;
+            }
+            // rename 失败时不回退到可能陈旧的 outfile，直接加载本次新建的 tmpOut 并在 finally 清理。
+            importTarget = tmpOut;
+            break;
+          }
+        }
+        return await import(`${pathToFileURL(importTarget).href}?v=${Date.now()}-${process.pid}`);
+      } finally {
+        await rm(tmpOut, { force: true }).catch(() => undefined);
+      }
+    })().catch((error) => {
+      bridgePromise = undefined;
+      throw error;
     });
-    return import(`${pathToFileURL(outfile).href}?v=${Date.now()}`);
-  })();
+  }
   return bridgePromise;
 }
 
@@ -45,24 +85,37 @@ export async function systemBrowserSpecs() {
   return (await bridge()).browserSpecs();
 }
 
-export async function withCdp(instance, fn) {
+export async function connectCdp(instance) {
   assert(instance.cdpPort, 'CDP port is unavailable; start the Harness instance first');
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${instance.cdpPort}`, { timeout: 8000 });
-  const errors = [];
   let cdp;
+  let closed = false;
   try {
     const page = await selectMainPage(browser);
+    const errors = [];
     const recentErrors = new Map();
     const recordError = (source, error, message) => {
       const text = String(message ?? '');
       const now = Date.now();
+      if (recentErrors.size >= 500) {
+        for (const [k, ts] of recentErrors) {
+          if (now - ts > 5_000) recentErrors.delete(k);
+        }
+        while (recentErrors.size >= 500) {
+          const oldestKey = recentErrors.keys().next().value;
+          if (oldestKey === undefined) break;
+          recentErrors.delete(oldestKey);
+        }
+      }
       const previous = recentErrors.get(text);
       if (previous && now - previous < 500) return;
+      recentErrors.delete(text);
       recentErrors.set(text, now);
       const normalized = error instanceof Error ? error : new Error(text || 'Renderer error');
       errors.push({ source, error: normalized });
     };
-    page.on('pageerror', (error) => recordError('pageerror', error, error?.message ?? String(error)));
+    const onPageError = (error) => recordError('pageerror', error, error?.message ?? String(error));
+    page.on('pageerror', onPageError);
     cdp = await page.context().newCDPSession(page);
     await cdp.send('Runtime.enable').catch(() => undefined);
     const onException = (event) => {
@@ -75,23 +128,87 @@ export async function withCdp(instance, fn) {
       recordError('Runtime.exceptionThrown', new Error(String(message)), String(message));
     };
     cdp.on('Runtime.exceptionThrown', onException);
-    try {
-      const value = await fn(page, cdp, errors);
-      return { value, errors };
-    } catch (error) {
-      error.harnessErrors = errors;
-      throw error;
-    } finally {
+    const onDisconnected = () => {
+      closed = true;
+    };
+    const onPageClose = () => {
+      closed = true;
+    };
+    let listenersAttached = true;
+    const detachListeners = () => {
+      if (!listenersAttached) return;
+      listenersAttached = false;
+      page.off('pageerror', onPageError);
+      page.off('close', onPageClose);
+      browser.off('disconnected', onDisconnected);
       cdp.off('Runtime.exceptionThrown', onException);
-    }
-  } finally {
+    };
+    browser.on('disconnected', onDisconnected);
+    page.on('close', onPageClose);
+    let queue = Promise.resolve();
+    return {
+      bootId: instance.bootId,
+      page,
+      cdp,
+      isConnected: () => !closed && browser.isConnected() && !page.isClosed(),
+      drainErrors: () => errors.splice(0, errors.length),
+      run: async (fn) => {
+        const execute = async () => {
+          try {
+            const value = await fn(page, cdp, errors);
+            return { value, errors: errors.splice(0, errors.length) };
+          } catch (error) {
+            const drained = errors.splice(0, errors.length);
+            if (error && (typeof error === 'object' || typeof error === 'function')) {
+              try {
+                Object.defineProperty(error, 'harnessErrors', { value: drained, configurable: true, writable: true, enumerable: false });
+              } catch {
+                /* frozen/sealed error: leave untouched */
+              }
+            }
+            throw error;
+          }
+        };
+        const pending = queue.then(execute, execute);
+        queue = pending.then(() => undefined, () => undefined);
+        return pending;
+      },
+      close: async () => {
+        const alreadyClosed = closed;
+        closed = true;
+        detachListeners();
+        await queue.catch(() => undefined);
+        if (alreadyClosed) return;
+        await cdp.detach().catch(() => undefined);
+        await browser.close().catch(() => undefined);
+      },
+    };
+  } catch (error) {
+    closed = true;
     if (cdp) await cdp.detach().catch(() => undefined);
     await browser.close().catch(() => undefined);
+    throw error;
   }
 }
 
+export async function withCdp(instance, fn) {
+  const conn = await connectCdp(instance);
+  try {
+    return await conn.run(fn);
+  } finally {
+    await conn.close();
+  }
+}
+
+export async function evaluateFn(page, fn, arg) {
+  if (typeof fn === 'function') {
+    return arg === undefined ? page.evaluate(fn) : page.evaluate(fn, arg);
+  }
+  return page.evaluate(String(fn));
+}
+
 export async function callApi(page, method, args = []) {
-  assert(!/^on[A-Z]/.test(method) && !['getPathForFile', 'logWrite', 'remoteQueueSync', 'remoteQueueConsumed', 'xagentComposerPresence'].includes(method), `Method is not invoke-safe: ${method}`);
+  assert(isInvokeSafeMethod(method), `Method is not invoke-safe: ${method}`);
   const result = await page.evaluate(async ({ methodName, methodArgs }) => {
     try {
       const target = window.cyberslots?.[methodName];
@@ -113,6 +230,9 @@ export async function callApi(page, method, args = []) {
   if (!result.ok) {
     const error = new Error(result.error?.message ?? `API ${method} failed`);
     error.name = result.error?.name ?? 'Error';
+    if (typeof result.error?.stack === 'string' && result.error.stack) {
+      error.stack = `${error.stack ?? `${error.name}: ${error.message}`}\n--- remote ---\n${result.error.stack}`;
+    }
     const code = result.error?.code ?? /\[([A-Z][A-Z0-9_]+)\]/.exec(result.error?.message ?? '')?.[1];
     if (code !== undefined) error.code = code;
     throw error;
@@ -353,7 +473,7 @@ export async function act(page, registry, backendByKey, action, args = []) {
   } else if (action === 'fill-css') {
     await page.locator(String(args[0])).fill(String(args[1] ?? ''), { timeout: 5000 });
   } else if (action === 'evaluate') {
-    return page.evaluate(String(args[0]));
+    return evaluateFn(page, args[0], args[1]);
   } else {
     throw new Error(`Unknown action: ${action}`);
   }

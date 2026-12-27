@@ -7,12 +7,12 @@
  */
 
 import { useEffect, useMemo, useState, type MouseEvent } from 'react';
-import { ChevronRight, Folder, Layers, Link2, MessageSquare, Search, X } from 'lucide-react';
+import { ChevronRight, Folder, GitBranch, Layers, Link2, MessageSquare, Search, X } from 'lucide-react';
 
 import type { SessionLinkCandidate, SessionLinkDraftItem, SessionLinkMode } from '@shared/sessionLink';
 import {
+  partitionAndPromoteSessionLinkGroups,
   prepareSessionLinkTreeMetas,
-  promoteCurrentWorkspaceGroups,
   resolveCandidateFallbackFields,
 } from '@shared/sessionLinkTree';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -128,8 +128,14 @@ function MobileSessionLinkCandidateList({
   }, [hostSessionId]);
 
   const { groups, universe, candidateById } = useMemo(() => {
+    type MobileGroup = ReturnType<
+      typeof partitionAndPromoteSessionLinkGroups<
+        SessionSummary,
+        ReturnType<typeof groupSessionsByProject<SessionSummary>>[number]
+      >
+    >[number];
     const empty = {
-      groups: [] as ReturnType<typeof promoteCurrentWorkspaceGroups<SessionSummary, ReturnType<typeof groupSessionsByProject<SessionSummary>>[number]>>,
+      groups: [] as MobileGroup[],
       universe: [] as SessionSummary[],
       candidateById: new Map<string, SessionLinkCandidate>(),
     };
@@ -137,6 +143,7 @@ function MobileSessionLinkCandidateList({
     const fullStoreUniverse = mergeSessionUniverse(sessions, archivedSessions);
     const validWorkspaceIds = new Set(workspaces.map((w) => w.id));
     const prepared = prepareSessionLinkTreeMetas<SessionSummary>({
+      hostSessionId,
       candidates: items,
       storeSessions: fullStoreUniverse,
       toFallbackMeta: (c) => ({
@@ -155,17 +162,29 @@ function MobileSessionLinkCandidateList({
       }),
     });
     const chatLabel = t('cronPickerChats');
-    const rawGroups = groupSessionsByProject(prepared.sortedSessions, workspaces, chatLabel);
     const hostMeta = hostSessionId ? fullStoreUniverse.find((s) => s.id === hostSessionId) : undefined;
     const hostGroupKey = hostMeta
       ? groupSessionsByProject([hostMeta], workspaces, chatLabel)[0]?.key
       : undefined;
 
     return {
-      groups: promoteCurrentWorkspaceGroups(rawGroups, prepared.candidateById, {
-        hostGroupKey,
-        sameWorkspaceLabel: t('sessionLinkSameWorkspace'),
-        otherWorkspaceLabel: t('sessionLinkOtherWorkspace'),
+      groups: partitionAndPromoteSessionLinkGroups({
+        sortedSessions: prepared.sortedSessions,
+        sameFamilyIds: prepared.sameFamilyIds,
+        candidateById: prepared.candidateById,
+        buildPositionGroups: (rest) => groupSessionsByProject(rest, workspaces, chatLabel),
+        buildSameFamilyGroup: (familySessions, label, key) => ({
+          key,
+          kind: 'project' as const,
+          label,
+          sessions: familySessions,
+        }),
+        options: {
+          hostGroupKey,
+          sameFamilyLabel: t('sessionLinkSameFamily'),
+          sameWorkspaceLabel: t('sessionLinkSameWorkspace'),
+          otherWorkspaceLabel: t('sessionLinkOtherWorkspace'),
+        },
       }),
       universe: prepared.universe,
       candidateById: prepared.candidateById,
@@ -212,7 +231,7 @@ function MobileSessionLinkCandidateList({
             const railProps = computeMobileRailProps(visibleRows);
 
             return (
-              <div key={gKey} data-sl-group-kind={g.kind}>
+              <div key={gKey} data-sl-group-kind={g.isSameFamily ? 'family' : g.kind}>
                 <button
                   type="button"
                   onClick={() => toggleGroup(gKey)}
@@ -227,7 +246,9 @@ function MobileSessionLinkCandidateList({
                     }`}
                   />
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center self-center">
-                    {g.kind === 'workspace' ? (
+                    {g.isSameFamily ? (
+                      <GitBranch size={13} style={{ color: 'var(--accent)' }} />
+                    ) : g.kind === 'workspace' ? (
                       <Layers size={13} style={{ color: 'var(--accent)' }} />
                     ) : g.kind === 'project' ? (
                       <Folder size={13} style={{ color: 'var(--accent)' }} />
@@ -328,8 +349,13 @@ function MobileSessionLinkCandidateList({
                                   {candidate.title}
                                 </span>
                                 {candidate.archived && (
-                                  <span className="shrink-0 rounded bg-bg-panel px-1 py-0.5 text-[9.5px] text-ink-faint">
+                                  <span className="shrink-0 whitespace-nowrap rounded bg-bg-panel px-1 py-0.5 text-[9.5px] text-ink-faint">
                                     {t('sessionLinkArchivedBadge')}
+                                  </span>
+                                )}
+                                {candidate.sameWorkspace === false && (
+                                  <span className="shrink-0 whitespace-nowrap rounded bg-info/10 px-1 py-0.5 text-[9.5px] text-info">
+                                    {t('sessionLinkCrossWorkspaceBadge')}
                                   </span>
                                 )}
                               </span>

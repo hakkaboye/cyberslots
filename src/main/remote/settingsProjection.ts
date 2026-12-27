@@ -7,6 +7,7 @@
  * CronTask → RemoteCronTask（保留 prompt/attachments/cwd/workspaceId 供手机编辑回传）。
  */
 
+import { isCustomAcpEngine } from '@shared/engines';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import {
   deriveRaceResultHandoffDisplayState,
@@ -867,9 +868,10 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
  *  且它与正文**同源不同道**：被折掉的部分读者随时能在会话正文里看到全文。
  *  **唯一调用面就是列表**（全仓 grep `oneLine(` 只有 `digestActivity` 内五处）；
  *  若日后有人把它用到详情页/正文渲染，那处必须改读全文 —— 详情页没有「一行」这个约束。 */
+import { firstNonEmptyLine, firstTwoNonEmptyLines, oneLineDigest } from '../util/digestText';
+
 function oneLine(s: string, cap: number): string {
-  const flat = s.replace(/\s+/g, ' ').trim();
-  return flat.length > cap ? `${flat.slice(0, cap)}…` : flat;
+  return oneLineDigest(s, cap);
 }
 
 /** 尾扫取「当前执行内容一行文字」（桌面总控台 SessionCard 同族口径）：
@@ -900,7 +902,7 @@ export function digestActivity(status: SessionMeta['status'], interrupted: boole
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i]!;
       if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return oneLine(m.title, 120);
-      if (m.kind === 'text' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+      if (m.kind === 'text' && m.text.trim()) return firstNonEmptyLine(m.text, 120);
       if (m.kind === 'user') break;
     }
     return undefined;
@@ -909,20 +911,19 @@ export function digestActivity(status: SessionMeta['status'], interrupted: boole
     for (let i = msgs.length - 1; i >= 0; i--) {
       const m = msgs[i]!;
       if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return oneLine(m.title, 120);
-      if (m.kind === 'text' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+      if (m.kind === 'text' && m.text.trim()) return firstNonEmptyLine(m.text, 120);
       if (m.kind === 'user' && (m.text.trim() || m.sessionLinks?.length)) {
         const clean = formatSessionLinkPlainText(m.text, m.sessionLinks);
-        if (clean) return oneLine(clean.split('\n', 1)[0] ?? '', 120);
+        if (clean) return firstNonEmptyLine(clean, 120);
       }
     }
     return undefined;
   }
-  // idle/closed（done）：最后一段成果正文的首两行。
+  // idle/closed（done）：最后一段成果正文的首两行（有界扫描，零全串 .split('\n')）。
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]!;
     if (m.kind === 'text' && m.text.trim()) {
-      const lines = m.text.trim().split('\n').filter((l) => l.trim());
-      return oneLine(lines.slice(0, 2).join(' '), 160);
+      return firstTwoNonEmptyLines(m.text, 160);
     }
     if (m.kind === 'user') break;
   }
@@ -1021,7 +1022,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     closeBehavior: s.closeBehavior,
     defaultPermissionMode: s.defaultPermissionMode,
     defaultPlanMode: s.defaultPlanMode,
-    engineOrder: s.engineOrder,
+    engineOrder: s.engineOrder?.filter((id) => !isCustomAcpEngine(id)),
     // 工作区实体（名称/目录数/成员显示名，绝对路径不外发）：手机端首页按 workspaceId
     // 聚合分组、创建抽屉列实体、组头「N 目录」胶囊列成员，三处共用同一投影 —— 少了它，
     // 工作区会话在手机端只能按 cwd 散成项目组，自定义名字与成员清单永久不可见。

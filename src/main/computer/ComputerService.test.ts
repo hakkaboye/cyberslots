@@ -17,12 +17,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { setMainLang } from '../i18n';
 
+function makeDefaultPrimaryDisplay() {
+  return {
+    id: 1,
+    size: { width: 1920, height: 1080 },
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    scaleFactor: 1,
+  };
+}
+
 const screenMockState = vi.hoisted(() => ({
   enabled: false,
+  primaryDisplay: {
+    id: 1,
+    size: { width: 1920, height: 1080 },
+    bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+    scaleFactor: 1,
+  },
   axTrusted: true,
   axTrustCalls: [] as boolean[],
   screenPermission: 'granted',
-  getSources: vi.fn(async () => [] as Array<{ display_id: string; thumbnail: { isEmpty: () => boolean; toJPEG: (q: number) => Buffer; getSize: () => { width: number; height: number } } }>),
+  getSources: vi.fn(async (_opts?: unknown) => [] as Array<{ display_id: string; thumbnail: { isEmpty: () => boolean; toJPEG: (q: number) => Buffer; getSize: () => { width: number; height: number } } }>),
   createFromBuffer: vi.fn((): { isEmpty: () => boolean; toJPEG: () => Buffer; getSize: () => { width: number; height: number } } => ({
     isEmpty: () => true,
     toJPEG: () => Buffer.alloc(0),
@@ -37,7 +52,7 @@ vi.mock('electron', () => ({
   screen: {
     getPrimaryDisplay: () => {
       if (!screenMockState.enabled) throw new Error('screen mock disabled');
-      return { id: 1, size: { width: 1920, height: 1080 }, bounds: { x: 0, y: 0, width: 1920, height: 1080 } };
+      return screenMockState.primaryDisplay;
     },
   },
   systemPreferences: {
@@ -69,7 +84,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { ComputerService } from './ComputerService';
-import { OWNER_IDLE_TTL_MS } from './policy';
+import { BUDGET, OWNER_IDLE_TTL_MS } from './policy';
 import { log } from '../log/logger';
 
 type Send = ReturnType<typeof vi.fn>;
@@ -1311,6 +1326,10 @@ describe('主屏截图 sidecar capture_screen 兜底（附-1）', () => {
       const okRes = await p;
       expect(okRes.isError).toBeUndefined();
       expect(okRes.content[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
+      expect(okRes.content[1]).toMatchObject({
+        type: 'text',
+        text: '[screenshot] 主屏图 1280x720（图坐标 0–1279, 0–719，传 space:"shot" 自动换算；桌面坐标 1920x1080，默认直传）',
+      });
       expect(hostCall).toHaveBeenCalledWith('capture_screen', { maxDim: 1568, x: 0, y: 0, w: 1920, h: 1080 }, 10_000);
 
       // blank:true（全黑/纯色驱动空帧）必须拒收并继续回退报错
@@ -1931,5 +1950,188 @@ describe('远程观测状态推送（多会话并发 + 在途动作摘要）', (
     } finally {
       await svc.stop();
     }
+  });
+});
+
+describe('主屏 screenshot 回执文案（中立紧凑、1:1 / 缩小 / HiDPI / 降档 1024）', () => {
+  const realPlatform = process.platform;
+
+  function makeThumb(width: number, height: number, bytes: Buffer) {
+    return {
+      isEmpty: () => false,
+      toJPEG: () => bytes,
+      getSize: () => ({ width, height }),
+    };
+  }
+
+  function noteOf(res: { content: Array<{ type: string; text?: string }> }): string {
+    return (res.content.find((c) => c.type === 'text') as { text: string }).text;
+  }
+
+  function realPrimaryHarness(): ComputerService {
+    const { svc } = harness();
+    (svc as unknown as { run: unknown }).run = (
+      ComputerService.prototype as unknown as { run: unknown }
+    ).run;
+    return svc;
+  }
+
+  afterEach(() => {
+    screenMockState.enabled = false;
+    screenMockState.primaryDisplay = makeDefaultPrimaryDisplay();
+    screenMockState.getSources.mockReset().mockResolvedValue([]);
+    setMainLang('zh');
+    Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+  });
+
+  it('100% 缩小（1920x1080 → 1568x882）：中英文中性紧凑、图坐标紧贴图尺寸、无「已缩放为/物理像素」且 ≤ confirmMaxChars', async () => {
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = makeDefaultPrimaryDisplay();
+    let seq = 0;
+    screenMockState.getSources.mockImplementation(async () => [
+      { display_id: '1', thumbnail: makeThumb(1568, 882, Buffer.from(`shot-${++seq}`)) },
+    ]);
+
+    const svc = realPrimaryHarness();
+    setMainLang('zh');
+    const zhRes = await svc.execute('s1', 'screenshot', {});
+    expect(zhRes.isError).toBeUndefined();
+    const zhNote = noteOf(zhRes);
+    expect(zhNote).toBe(
+      '[screenshot] 主屏图 1568x882（图坐标 0–1567, 0–881，传 space:"shot" 自动换算；桌面坐标 1920x1080，默认直传）',
+    );
+    expect(zhNote).not.toContain('已缩放为');
+    expect(zhNote).not.toContain('物理像素');
+    expect(zhNote.length).toBeLessThanOrEqual(BUDGET.confirmMaxChars);
+
+    setMainLang('en');
+    const enRes = await svc.execute('s1', 'screenshot', {});
+    expect(enRes.isError).toBeUndefined();
+    const enNote = noteOf(enRes);
+    expect(enNote).toBe(
+      '[screenshot] Primary image 1568x882 (image coords 0–1567, 0–881, pass space:"shot" to auto-scale; desktop 1920x1080, default direct)',
+    );
+    expect(enNote).not.toContain('scaled to');
+    expect(enNote).not.toContain('physical');
+    expect(enNote.length).toBeLessThanOrEqual(BUDGET.confirmMaxChars);
+    await svc.stop();
+  });
+
+  it('1:1 未缩放（1440x900 → 1440x900）：声明与桌面坐标 1:1 且仍保留 space:"shot" 可用', async () => {
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = {
+      id: 1,
+      size: { width: 1440, height: 900 },
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      scaleFactor: 1,
+    };
+    let seq = 0;
+    screenMockState.getSources.mockImplementation(async () => [
+      { display_id: '1', thumbnail: makeThumb(1440, 900, Buffer.from(`one-to-one-${++seq}`)) },
+    ]);
+
+    const svc = realPrimaryHarness();
+    setMainLang('zh');
+    const zhNote = noteOf(await svc.execute('s1', 'screenshot', {}));
+    expect(zhNote).toBe(
+      '[screenshot] 主屏 1440x900（与桌面坐标 1:1；有效 0–1439, 0–899，直传或 space:"shot" 均可）',
+    );
+    expect(zhNote).not.toContain('已缩放为');
+    expect(zhNote.length).toBeLessThanOrEqual(BUDGET.confirmMaxChars);
+
+    setMainLang('en');
+    const enNote = noteOf(await svc.execute('s1', 'screenshot', {}));
+    expect(enNote).toBe(
+      '[screenshot] Primary 1440x900 (1:1 with desktop coords; valid 0–1439, 0–899; direct or space:"shot")',
+    );
+    expect(enNote).not.toContain('scaled to');
+    expect(enNote.length).toBeLessThanOrEqual(BUDGET.confirmMaxChars);
+    await svc.stop();
+  });
+
+  it('Win/macOS HiDPI（逻辑 1536x864 @1.25x，物理缩略图 1568x882）：中性并列图坐标与桌面坐标，不制造「放大」假象', async () => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = {
+      id: 1,
+      size: { width: 1536, height: 864 },
+      bounds: { x: 0, y: 0, width: 1536, height: 864 },
+      scaleFactor: 1.25,
+    };
+    screenMockState.getSources.mockResolvedValue([
+      { display_id: '1', thumbnail: makeThumb(1568, 882, Buffer.from('hidpi-shot')) },
+    ]);
+
+    const svc = realPrimaryHarness();
+    const res = await svc.execute('s1', 'screenshot', {});
+    expect(res.isError).toBeUndefined();
+    expect(screenMockState.getSources).toHaveBeenCalledWith(
+      expect.objectContaining({ thumbnailSize: { width: 1568, height: 882 } }),
+    );
+    const note = noteOf(res);
+    expect(note).toBe(
+      '[screenshot] 主屏图 1568x882（图坐标 0–1567, 0–881，传 space:"shot" 自动换算；桌面坐标 1536x864，默认直传）',
+    );
+    expect(note).not.toContain('已缩放为');
+    await svc.stop();
+  });
+
+  it('超 600KB 预算触发 1024px 降档重抓时，回执如实输出 1024x576 与 0–1023, 0–575 范围', async () => {
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = makeDefaultPrimaryDisplay();
+    const hugeBuf = Buffer.alloc(Math.ceil((BUDGET.screenshotDataUrlMaxChars * 3) / 4) + 1024, 0xab);
+    const smallBuf = Buffer.from('fallback-1024-jpeg');
+    screenMockState.getSources
+      .mockResolvedValueOnce([{ display_id: '1', thumbnail: makeThumb(1568, 882, hugeBuf) }])
+      .mockResolvedValueOnce([{ display_id: '1', thumbnail: makeThumb(1024, 576, smallBuf) }]);
+
+    const svc = realPrimaryHarness();
+    const res = await svc.execute('s1', 'screenshot', {});
+    expect(res.isError).toBeUndefined();
+    expect(screenMockState.getSources).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ thumbnailSize: { width: 1024, height: 576 } }),
+    );
+    expect(noteOf(res)).toBe(
+      '[screenshot] 主屏图 1024x576（图坐标 0–1023, 0–575，传 space:"shot" 自动换算；桌面坐标 1920x1080，默认直传）',
+    );
+    await svc.stop();
+  });
+
+  it('Linux X11 HiDPI（1920x1080 @2x → 物理桌面 3840x2160）：回执如实标注桌面坐标 3840x2160', async () => {
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = {
+      id: 1,
+      size: { width: 1920, height: 1080 },
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      scaleFactor: 2,
+    };
+    screenMockState.getSources.mockResolvedValue([
+      { display_id: '1', thumbnail: makeThumb(1568, 882, Buffer.from('linux-hidpi-shot')) },
+    ]);
+
+    const svc = realPrimaryHarness();
+    const res = await svc.execute('s1', 'screenshot', {});
+    expect(res.isError).toBeUndefined();
+    expect(noteOf(res)).toBe(
+      '[screenshot] 主屏图 1568x882（图坐标 0–1567, 0–881，传 space:"shot" 自动换算；桌面坐标 3840x2160，默认直传）',
+    );
+    await svc.stop();
+  });
+
+  it('空 sessionId（外部 MCP 调用）不写会话缩放表，走通用主屏回执兜底', async () => {
+    screenMockState.enabled = true;
+    screenMockState.primaryDisplay = makeDefaultPrimaryDisplay();
+    screenMockState.getSources.mockResolvedValue([
+      { display_id: '1', thumbnail: makeThumb(1568, 882, Buffer.from('ext-mcp-shot')) },
+    ]);
+
+    const svc = realPrimaryHarness();
+    setMainLang('zh');
+    expect(noteOf(await svc.execute('', 'screenshot', {}))).toBe('[screenshot] 已捕获主屏截图');
+    setMainLang('en');
+    expect(noteOf(await svc.execute('', 'screenshot', {}))).toBe('[screenshot] Primary screen screenshot captured');
+    await svc.stop();
   });
 });

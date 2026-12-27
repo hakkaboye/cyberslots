@@ -64,6 +64,56 @@ export function clearActiveSessionDrag(): void {
   activeSessionDragSnapshot = null;
 }
 
+export interface WindowDragCleanupGuard {
+  cancelPendingDrop: () => void;
+  dispose: () => void;
+}
+
+/**
+ * 监听全局 `dragend` 与捕获阶段 `drop`，兜底清理拖拽浮层/高亮与租约。
+ *
+ * `drop` 捕获回调必须推迟到下一宏任务（`setTimeout(..., 0)`），绝不可同步或走 `queueMicrotask`：
+ * React 18 将原生 `drop` 判为离散事件（DiscreteEventPriority / SyncLane），且浏览器会在
+ * `window` 捕获监听器返回后、React root 冒泡监听器执行前运行 microtask checkpoint；
+ * 若在捕获阶段同步改 state（或释放租约触发卡片重排/卸载），React 会在 microtask 内立即卸载落区
+ * 并 detach fiber，导致后续到达 React root 的 `drop` 从 `event.target` 解析不到任何实例而静默丢弃全部 `onDrop`。
+ * 推迟到下一宏任务既保证 React `onDrop` 先完整执行，又保留对子节点 `stopPropagation()`
+ * 与拖源中途卸载（无 `dragend` 冒泡）的兜底清理能力。
+ */
+export function bindWindowDragEndOrDeferredDropCleanup(onCleanup: () => void): WindowDragCleanupGuard {
+  if (typeof window === 'undefined') {
+    return { cancelPendingDrop: () => {}, dispose: () => {} };
+  }
+  let dropTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelPendingDrop = (): void => {
+    if (dropTimer !== null) {
+      clearTimeout(dropTimer);
+      dropTimer = null;
+    }
+  };
+  const onDragEnd = (): void => {
+    cancelPendingDrop();
+    onCleanup();
+  };
+  const onDropCapture = (): void => {
+    if (dropTimer !== null) return;
+    dropTimer = setTimeout(() => {
+      dropTimer = null;
+      onCleanup();
+    }, 0);
+  };
+  window.addEventListener('dragend', onDragEnd);
+  window.addEventListener('drop', onDropCapture, true);
+  return {
+    cancelPendingDrop,
+    dispose: () => {
+      cancelPendingDrop();
+      window.removeEventListener('dragend', onDragEnd);
+      window.removeEventListener('drop', onDropCapture, true);
+    },
+  };
+}
+
 export function isSessionDragTransfer(dt: DataTransfer | null | undefined): boolean {
   if (!dt?.types) return false;
   return Array.from(dt.types).includes(SESSION_NODE_MIME);

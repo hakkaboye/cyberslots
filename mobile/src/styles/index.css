@@ -30,12 +30,26 @@
   --brand-star: #a9832d;
   --shimmer-hi: var(--ink);
   --claude-brand: #d97757;
-  /* 代码 token 色（hljs 浅色 = GitHub Light 风格，与桌面同源） */
-  --code-keyword: #a626a4;
-  --code-string: #2e9e63;
-  --code-number: #b76b01;
-  --code-title: #2f6feb;
-  --code-attr: #c5493f;
+  /* 代码语法色（CyberSlots「宣纸墨韵」浅色档，与桌面同源；--code-control 仅桌面 CM6 消费，其余 8 项语法色供 .hljs 使用，--code-gutter 供行号列使用） */
+  --code-comment: #5b6645;
+  --code-keyword: #3c4d8f;
+  --code-control: #8c3d79;
+  --code-title: #825712;
+  --code-type: #166b6b;
+  --code-string: #a34527;
+  --code-number: #236f38;
+  --code-attr: #0f5f87;
+  --code-punct: #5b636e;
+  --code-gutter: #728094;
+  /* 文本选区背景：直接 rgba 值（避免部分 WebView 对 ::selection 内 color-mix 兼容退化） */
+  --selection-bg: rgba(37, 99, 235, 0.11);
+  /* 代码 diff 行色（.md-diff-* 与 .hljs-addition/deletion 共源，均达 WCAG AA ≥ 5.6:1） */
+  --code-diff-add-fg: #1a6a3b;
+  --code-diff-add-bg: #e2f0e8;
+  --code-diff-del-fg: #a32828;
+  --code-diff-del-bg: #f7e3e3;
+  --code-diff-hunk-fg: #525a66;
+  --code-diff-hunk-bg: #e6eaf0;
 }
 
 [data-mode='dark'] {
@@ -63,12 +77,25 @@
   --brand-star: #cea54b;
   --shimmer-hi: var(--ink);
   --claude-brand: #e0785a;
-  /* 代码 token 色（hljs 深色 = Flexoki 风格，与桌面同源） */
-  --code-keyword: #c586c0;
-  --code-string: #87a987;
-  --code-number: #d0a215;
-  --code-title: #66b3ff;
-  --code-attr: #d1837a;
+  /* 代码语法色（CyberSlots「黑金羊皮纸」暗色档，与桌面同源；--code-control 仅桌面 CM6 消费，其余 8 项语法色供 .hljs 使用，--code-gutter 供行号列使用） */
+  --code-comment: #84a176;
+  --code-keyword: #879ccb;
+  --code-control: #c48faf;
+  --code-title: #dbc38a;
+  --code-type: #6cbda5;
+  --code-string: #ce9d82;
+  --code-number: #b9ce9f;
+  --code-attr: #8fbcd4;
+  --code-punct: #9e9990;
+  --code-gutter: #7c7870;
+  --selection-bg: rgba(246, 226, 164, 0.08);
+  /* 代码 diff 行色（.md-diff-* 与 .hljs-addition/deletion 共源，均达 WCAG AA ≥ 5.4:1） */
+  --code-diff-add-fg: #81bc86;
+  --code-diff-add-bg: #212d22;
+  --code-diff-del-fg: #e5867b;
+  --code-diff-del-bg: #332220;
+  --code-diff-hunk-fg: #a6a198;
+  --code-diff-hunk-bg: #2d2b29;
 }
 
 html,
@@ -102,6 +129,11 @@ body {
 input::placeholder,
 textarea::placeholder {
   color: var(--ink-faint);
+}
+
+/* 文本选区跟随主题色（与桌面同源，防止长按划选代码时出现系统刺眼蓝） */
+::selection {
+  background: var(--selection-bg);
 }
 
 /* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块 + 胶囊全圆角，极低存在感，触屏滑动淡雅不抢视线，
@@ -692,19 +724,22 @@ body {
 .md-code-block pre code > .md-diff-add {
   display: inline;
   white-space: pre-wrap;
-  color: #30a46c;
+  color: var(--code-diff-add-fg);
+  background: var(--code-diff-add-bg);
 }
 
 .md-code-block pre code > .md-diff-del {
   display: inline;
   white-space: pre-wrap;
-  color: #e5484d;
+  color: var(--code-diff-del-fg);
+  background: var(--code-diff-del-bg);
 }
 
 .md-code-block pre code > .md-diff-hunk {
   display: inline;
   white-space: pre-wrap;
-  color: #6c7b95;
+  color: var(--code-diff-hunk-fg);
+  background: var(--code-diff-hunk-bg);
 }
 
 /* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
@@ -1724,50 +1759,55 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
 .text-ink-soft { color: var(--ink-soft); }
 .text-ink-faint { color: var(--ink-faint); }
 
-/* highlight.js token 色：全部消费主题变量（--code-* 与 --ink* / --ok / --err，与桌面同源） */
+/* highlight.js token 色：全部消费主题变量（--code-*、--code-diff-* 与 --ink*，与桌面同源）。
+   注：highlight.js 不区分控制流与声明关键字，--code-control 仅由桌面 CodeMirror 6 消费，其余 8 项语法 --code-* 供 .hljs 使用（另加 --code-diff-* 与 --ink*）。 */
 .hljs { color: var(--ink); }
 .hljs-comment,
-.hljs-quote { color: var(--ink-faint); font-style: italic; }
+.hljs-quote { color: var(--code-comment); }
 .hljs-doctag { color: var(--code-keyword); }
 .hljs-keyword,
-.hljs-selector-tag,
 .hljs-meta .hljs-keyword,
-.hljs-section,
-.hljs-operator,
+.hljs-meta-keyword,
 .hljs-variable.language_,
-.hljs-template-tag { color: var(--code-keyword); }
+.hljs-template-tag,
+.hljs-literal { color: var(--code-keyword); }
 .hljs-string,
 .hljs-regexp,
-.hljs-attribute,
 .hljs-meta .hljs-string,
-.hljs-meta-string { color: var(--code-string); }
-.hljs-addition { color: var(--ok); background-color: color-mix(in srgb, var(--ok) 12%, transparent); }
-.hljs-deletion { color: var(--err); background-color: color-mix(in srgb, var(--err) 12%, transparent); }
+.hljs-meta-string,
+.hljs-code { color: var(--code-string); }
+.hljs-addition { color: var(--code-diff-add-fg); background-color: var(--code-diff-add-bg); }
+.hljs-deletion { color: var(--code-diff-del-fg); background-color: var(--code-diff-del-bg); }
 .hljs-number,
-.hljs-literal,
-.hljs-type,
 .hljs-symbol,
 .hljs-bullet,
-.hljs-link,
 .hljs-variable.constant_ { color: var(--code-number); }
 .hljs-title,
-.hljs-title.class_,
 .hljs-title.function_,
-.hljs-name,
+.hljs-section,
 .hljs-selector-id,
 .hljs-selector-class,
-.hljs-builtin-name { color: var(--code-title); }
+.hljs-selector-tag,
+.hljs-selector-pseudo,
+.hljs-builtin-name,
+.hljs-char.escape_ { color: var(--code-title); }
+.hljs-section { font-weight: 600; }
+.hljs-title.class_,
+.hljs-type,
+.hljs-built_in,
+.hljs-name,
+.hljs-link { color: var(--code-type); }
+.hljs-link { text-decoration: underline; }
 .hljs-attr,
+.hljs-attribute,
 .hljs-property,
 .hljs-variable,
 .hljs-template-variable,
-.hljs-selector-attr,
-.hljs-selector-pseudo,
-.hljs-built_in { color: var(--code-attr); }
+.hljs-selector-attr { color: var(--code-attr); }
+.hljs-operator { color: var(--ink-soft); }
 .hljs-meta,
-.hljs-meta-keyword,
 .hljs-tag,
-.hljs-punctuation { color: var(--ink-soft); }
+.hljs-punctuation { color: var(--code-punct); }
 .hljs-subst,
 .hljs-params,
 .hljs-function,
@@ -1792,7 +1832,7 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
   min-width: 44px;
   padding-left: 8px;
   background: var(--bg-panel);
-  color: var(--ink-faint);
+  color: var(--code-gutter);
   box-sizing: border-box;
 }
 .pv-code {

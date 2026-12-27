@@ -34,6 +34,7 @@ import {
   loadTailWindow,
   nextPageLimit,
 } from './remoteStore';
+import { loadTailWindow as rpcLoadTailWindow } from '../services/remoteRpc';
 
 type PageParams = { sessionId: string; offset?: number; limit?: number };
 const callMock = client.call as unknown as Mock<(method: string, params?: unknown) => Promise<unknown>>;
@@ -246,6 +247,35 @@ describe('自适应页大小 —— loadTailWindow（首屏 / 刷新窗）', () 
     learnPageBytes(sid, PAGE_LIMIT_MAX, [{ text: 'x'.repeat(4_500_000) }]); // 账本 → 233
     expect(adaptivePageLimit(sid, 140)).toBe(140);
     expect(adaptivePageLimit(sid, PAGE_LIMIT_MAX)).toBe(233);
+  });
+
+  it('loadTailWindow 携带 refreshIds 时 learnPageBytes 只度量尾窗 items，巨大 refreshed 与 skipLearn 不污染页长账本', async () => {
+    const sid = 'adaptive-refreshed-isolation';
+    const light = lightPage(20);
+    const hugeRefreshed: RemoteMessage = {
+      kind: 'text',
+      id: 'big-prefix',
+      turnId: 1,
+      text: 'x'.repeat(3_000_000),
+      streaming: false,
+      createdAt: 1,
+    };
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.getMessagesTail') {
+        return Promise.resolve({ total: 20, items: light.slice(-10), refreshed: [hugeRefreshed] });
+      }
+      return Promise.resolve({});
+    });
+
+    const res = await rpcLoadTailWindow(client, sid, 140, { adaptive: true, refreshIds: ['big-prefix'] });
+    expect(res.refreshed).toEqual([hugeRefreshed]);
+    expect(adaptivePageLimit(sid, 140)).toBe(20);
+
+    callMock.mockImplementationOnce(() =>
+      Promise.resolve({ total: 20, items: hugeItemPage(1), refreshed: [hugeRefreshed] }),
+    );
+    await rpcLoadTailWindow(client, sid, 1, { adaptive: true, skipLearn: true, refreshIds: ['big-prefix'] });
+    expect(adaptivePageLimit(sid, 140)).toBe(20);
   });
 });
 

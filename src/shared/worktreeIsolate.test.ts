@@ -10,6 +10,7 @@ import {
   resolvePrecheckAfterLoad,
   shouldCacheWorktreeIsolatePrecheck,
   shouldRecheckAfterIsolateSubmitError,
+  shouldRetryWorktreeIsolatePrecheck,
   shouldWatchWorktreeIsolateRecheck,
   worktreeBranchNameErrorKey,
   worktreeIsolateIneligibleMessageKey,
@@ -141,6 +142,15 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
     ).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'busy' })).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'not-git' })).toBe(false);
+    // 无判拒的 shadow-unavailable 是瞬态（diff 失败 / 基线未落账），可恢复；带判拒则属稳定终态。
+    expect(isWorktreeIsolateCleanlinessBlocked({ ...base, reason: 'shadow-unavailable' })).toBe(true);
+    expect(
+      isWorktreeIsolateCleanlinessBlocked({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked({ ...base, eligible: true })).toBe(false);
     expect(isWorktreeIsolateCleanlinessBlocked(null)).toBe(false);
 
@@ -149,6 +159,14 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'multi-root-unverifiable', multiRootBlockKind: 'source-dirty' })).toBe(false);
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'git-probe-failed' })).toBe(false);
     expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'busy' })).toBe(false);
+    expect(shouldCacheWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(false);
+    expect(
+      shouldCacheWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(true);
 
     // B1：eligible 遭遇瞬态失败后 fail-closed 置 null，但 retryOnRecheck 保持监听挂载。
     const eligibleState = resolvePrecheckAfterLoad(null, 's1\0', '/a|/b', { ...base, eligible: true, changedCount: 0 });
@@ -182,6 +200,31 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
       multiRootBlockKind: 'session-changed',
     });
     expect(shouldWatchWorktreeIsolateRecheck(sessionChanged)).toBe(false);
+  });
+
+  it('shouldRetryWorktreeIsolatePrecheck 只对瞬态结果放行自动重查', () => {
+    const base = { eligible: false, changedCount: 1, nonGitFolders: [], baseBranches: [], sourceDirtyCount: 0 };
+    expect(shouldRetryWorktreeIsolatePrecheck(null)).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'busy' })).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'git-probe-failed' })).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, eligible: true, changedCount: 0 })).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'has-changes' })).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'not-git' })).toBe(false);
+    expect(
+      shouldRetryWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'multi-root-unverifiable',
+        multiRootBlockKind: 'source-dirty',
+      }),
+    ).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(true);
+    expect(
+      shouldRetryWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'shadow-unavailable',
+        shadowRefusal: { reason: 'too-large' },
+      }),
+    ).toBe(false);
   });
 
   it('worktreeIsolateIneligibleMessageSpec 精确区分多根细类并带源脏数量', () => {

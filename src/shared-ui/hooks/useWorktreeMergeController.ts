@@ -20,7 +20,9 @@ import { deriveWorktreeMergeRail } from '@shared/worktreeMergeRail';
 
 export type WorktreeMergeBusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit' | 'done';
 export type WorktreeMergeView = 'loading' | 'success' | 'conflict' | 'dirty' | 'nothing' | 'blocked' | 'merge';
-export type WorktreeCommitOutcome = { kind: 'done'; title: string; hashes: string } | { kind: 'noop' };
+export type WorktreeCommitOutcome =
+  | { kind: 'done'; title: string; hashes: string; postCommitTimeout?: boolean }
+  | { kind: 'noop' };
 
 export function worktreeEntryKey(e: { sourceRepo: string; branch: string }): string {
   return `${e.sourceRepo}|${e.branch}`;
@@ -188,6 +190,7 @@ export function useWorktreeMergeController({
   onImpactLight,
 }: UseWorktreeMergeControllerOptions) {
   const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
+  const [dataSessionId, setDataSessionId] = useState<string | null>(null);
   const [fetchedLastRef, setFetchedLastRef] = useState(true);
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState<WorktreeMergeBusyKind | null>(null);
@@ -257,6 +260,7 @@ export function useWorktreeMergeController({
         const res = await cbRef.current.fetchPrecheck(sid);
         if (!isAlive(sid, token)) return;
         setData(res.precheck);
+        setDataSessionId(sid);
         if (res.lastRef !== undefined) setFetchedLastRef(res.lastRef);
         setError(null);
       } catch (err) {
@@ -279,6 +283,7 @@ export function useWorktreeMergeController({
   useEffect(() => {
     if (!open || !sessionId) return;
     setData(null);
+    setDataSessionId(null);
     setResult(null);
     setError(null);
     setEntryErrors({});
@@ -459,13 +464,18 @@ export function useWorktreeMergeController({
       const r = await cbRef.current.quickCommit(sessionId, title);
       cbRef.current.onAfterMutate?.(sessionId);
       if (!r.ok) {
-        const { errors } = collectEntryErrors(r.entries);
+        const { errors, firstError } = collectEntryErrors(r.entries);
         setEntryErrors(errors);
+        const errEntry = r.entries.find((e) => e.status === 'error');
+        const body = errEntry?.detail || errEntry?.stderrTail || firstError || actionFailedText;
+        const msg = errEntry?.code && !body.startsWith(errEntry.code) ? `${errEntry.code}: ${body}` : body;
+        cbRef.current.setActionError(sessionId, msg);
         cbRef.current.onQuickCommitDone?.(sessionId, r, title, null);
       } else {
         const done = r.entries.filter((e) => e.status === 'done');
         const hashes = done.length > 0 ? done.map((e) => `${e.branch}@${e.hash}`).join(', ') : null;
-        if (hashes) setCommitOutcome({ kind: 'done', title, hashes });
+        const postCommitTimeout = done.some((e) => e.postCommitTimeout);
+        if (hashes) setCommitOutcome({ kind: 'done', title, hashes, ...(postCommitTimeout ? { postCommitTimeout: true } : {}) });
         else setCommitOutcome({ kind: 'noop' });
         setCommitTitle('');
         cbRef.current.onQuickCommitDone?.(sessionId, r, title, hashes);
@@ -479,8 +489,9 @@ export function useWorktreeMergeController({
     }
   };
 
+  const scopedData = dataSessionId === sessionId ? data : null;
   const derived = deriveWorktreeMergeState({
-    data,
+    data: scopedData,
     result,
     busy,
     cleanup,
@@ -493,7 +504,8 @@ export function useWorktreeMergeController({
     sessionStatus === 'running' || sessionStatus === 'awaiting' || sessionStatus === 'starting';
 
   return {
-    data,
+    data: scopedData,
+    dataSessionId: scopedData ? dataSessionId : null,
     lastRef,
     checking,
     busy,

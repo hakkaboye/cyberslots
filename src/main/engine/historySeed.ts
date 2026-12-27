@@ -33,6 +33,51 @@ import {
   formatUnfinishedSubagentProgress,
 } from './subagentHandoverProgress';
 
+/**
+ * 判断系统消息是否为「引擎未能恢复原生会话、已降级按新会话重播历史」的 UI 披露公告。
+ * 此类公告仅供用户可见，绝不可再序列化回 `<history>` 种子（否则每追加一条公告会让下次
+ * 种子递增 ~47 字符、击穿 `seedHistoryFor` 的 `existing.startsWith(seed)` 幂等守卫，
+ * 进而循环触发重复公告并污染模型上下文）。
+ */
+export function isSeedDowngradeSystemNotice(text: string): boolean {
+  const trimmed = text.trimStart();
+  return (
+    trimmed.startsWith('⚠ ') &&
+    (trimmed.includes('未能恢复自己的会话记录，已按新会话继续') ||
+      trimmed.includes('could not restore its own session; continuing in a fresh one'))
+  );
+}
+
+/**
+ * 加载期收敛连续堆叠的重复降级披露公告：同一静默区间内（仅隔普通 `system` 消息，
+ * 遇真实非 `system` 消息或跨引擎切换分割线 `⇄` 重置）仅保留最新 1 条。
+ * 无重复时原样返回入参引用（零拷贝、便于调用方判断 `changed`）。
+ */
+export function collapseDuplicateSeedDowngradeNotices(messages: UnifiedMessage[]): UnifiedMessage[] {
+  let out: UnifiedMessage[] | undefined;
+  let lastDowngradeIdx = -1;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.kind !== 'system' || m.text.trimStart().startsWith('⇄')) {
+      lastDowngradeIdx = -1;
+      if (out) out.push(m);
+      continue;
+    }
+    if (isSeedDowngradeSystemNotice(m.text)) {
+      if (lastDowngradeIdx >= 0) {
+        if (!out) out = messages.slice(0, i);
+        out.splice(lastDowngradeIdx, 1);
+        lastDowngradeIdx = out.length;
+        out.push(m);
+        continue;
+      }
+      lastDowngradeIdx = out ? out.length : i;
+    }
+    if (out) out.push(m);
+  }
+  return out ?? messages;
+}
+
 export { estimateSeedTokens };
 
 export const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
@@ -66,6 +111,8 @@ export const SEED_REPLAY_MAX_CHARS = 600_000;
  *  取值 = 2 × SEED_REPLAY_MAX_CHARS（现实最大窗口 1M 的两倍余量，超出即无窗口可容）。 */
 export const SEED_ABSOLUTE_MAX_CHARS = 1_200_000;
 /** Antigravity ACP 单次文本投递上限已在 EngineManifest.handoverSinglePromptLimit 声明（57_600）。 */
+/** 字节限帧引擎（如 omp 1MiB）在种子生成阶段预留给 JSON 信封、工作区事实、只读约束、附件注记与用户提问的 UTF-8 字节余量。 */
+export const SEED_FRAME_RESERVE_BYTES = 64 * 1024;
 /** 「丢上下文 → 重播」的种子预算（字符）：取本会话已知窗口的一半（另一半留给
  *  系统提示/工具定义/本轮消息/输出），夹在 [SEED_MAX_CHARS, SEED_REPLAY_MAX_CHARS]。
  *  窗口未知（引擎从未上报）→ 回落缺省预算 —— 宁可少带，不可发不出去。 */
@@ -301,6 +348,7 @@ function seedLine(
     case 'error':
       return `${L('【错误】', '[Error] ')}${clip(m.message, uncapped ? UNCAPPED : 300)}`;
     case 'system':
+      if (isSeedDowngradeSystemNotice(m.text)) return null;
       return `${L('【系统】', '[System] ')}${clip(m.text, uncapped ? UNCAPPED : 300)}`;
     case 'race_result': {
       if (m.handoff?.status === 'pending' || m.handoff?.consumedInline === true) return null;
@@ -640,6 +688,24 @@ export function handoverSinglePromptCharLimit(engine?: EngineId): number {
   return (engine ? engineManifest(engine)?.handoverSinglePromptLimit : undefined) ?? SEED_ABSOLUTE_MAX_CHARS;
 }
 
+/** 引擎出站单帧的 UTF-8 JSON 字节硬上限（含信封/转义/尾随换行）；未按字节限帧的引擎返回 undefined。 */
+export function handoverSinglePromptByteLimit(engine?: EngineId): number | undefined {
+  const limit = engine ? engineManifest(engine)?.handoverSinglePromptByteLimit : undefined;
+  return typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : undefined;
+}
+
+/** 一段文本在 JSON 字符串字面量内占用的精确 UTF-8 字节数（不含外层双引号）。 */
+export function jsonStringPayloadBytes(text: string): number {
+  if (!text) return 0;
+  return Math.max(0, Buffer.byteLength(JSON.stringify(text), 'utf8') - 2);
+}
+
+/** 文本种子生成阶段的 UTF-8 JSON 字节预算（扣除信封、facts、约束、附件注记与提问余量）。 */
+export function handoverSeedByteBudget(engine?: EngineId): number | undefined {
+  const limit = handoverSinglePromptByteLimit(engine);
+  return limit === undefined ? undefined : Math.max(0, limit - SEED_FRAME_RESERVE_BYTES);
+}
+
 /** 「正文全留」档的字符硬上限：窗口未知或落 40k 地板时取 min(SEED_MAX_CHARS, 协议硬限)，
  *  窗口已知且大于地板时取协议/物理硬限（具体字符预算再由内容密度推导）。 */
 export function handoverSeedCharLimit(windowTokens: number | undefined, engine?: EngineId): number {
@@ -670,6 +736,10 @@ export function textSeedFits(
   const chars = typeof seedOrChars === 'string' ? seedOrChars.length : seedOrChars;
   const protocolLimit = handoverSinglePromptCharLimit(engine);
   if (chars > protocolLimit) return false;
+  if (typeof seedOrChars === 'string') {
+    const byteLimit = handoverSeedByteBudget(engine);
+    if (byteLimit !== undefined && jsonStringPayloadBytes(seedOrChars) > byteLimit) return false;
+  }
   if (windowTokens && windowTokens > 0) {
     const estTokens =
       estTokensOverride ?? (typeof seedOrChars === 'string' ? estimateSeedTokens(seedOrChars) : chars);

@@ -6,9 +6,11 @@
  */
 
 import { existsSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
 import type { SessionChangeEntry, SessionRevertResult } from '@shared/ipc';
+import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated } from './changeTrackerAttribution';
 import * as fallback from './changeTrackerFallback';
@@ -37,15 +39,17 @@ import type {
 import { isHeavyShadowExcludedRel, type ShadowGit, type ShadowOpContext } from './shadowGit';
 
 const DIFFSTAT_SCOPE_MAX_PATHS = 200;
+const DIFFSTAT_SCOPE_MAX_CHARS = 16_000;
 
 export interface ChangeListHost {
   readonly shadow: ShadowGit;
   readonly sessions: Map<string, SessionState>;
-  readonly diffStatCache: Map<string, { at: number; value: Map<string, DiffEntry> }>;
-  readonly diffStatInflight: Map<string, Promise<Map<string, DiffEntry>>>;
-  readonly diffStatDetailedCache: Map<string, { at: number; value: Map<string, DetailedDiffEntry> }>;
-  readonly diffStatDetailedInflight: Map<string, Promise<Map<string, DetailedDiffEntry>>>;
+  readonly diffStatCache: Map<string, { at: number; epoch: string | number; value: Map<string, DiffEntry> }>;
+  readonly diffStatInflight: Map<string, { epoch: string | number; promise: Promise<Map<string, DiffEntry>> }>;
+  readonly diffStatDetailedCache: Map<string, { at: number; epoch: string | number; value: Map<string, DetailedDiffEntry> }>;
+  readonly diffStatDetailedInflight: Map<string, { epoch: string | number; promise: Promise<Map<string, DetailedDiffEntry>> }>;
   readonly diffCacheEpoch: number;
+  diffEpochFor?(root: string): string;
   awaitRebind(sessionId: string): Promise<void>;
   clearDiffCaches?(): void;
   ensureLoaded(sessionId: string): void;
@@ -86,23 +90,24 @@ export function sharedDiffStat(
 ): Promise<Map<string, DiffEntry>> {
   const scoped = !!paths && paths.length > 0;
   const key = scoped ? root + '|' + hash + '|' + paths!.join('\u0000') : root + '|' + hash;
+  const readEpoch = (): string | number => (host.diffEpochFor ? host.diffEpochFor(root) : host.diffCacheEpoch);
+  const epoch = readEpoch();
   const hit = host.diffStatCache.get(key);
-  if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
+  if (hit && hit.epoch === epoch && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
   const run = host.diffStatInflight.get(key);
-  if (run) return run;
-  const epoch = host.diffCacheEpoch;
+  if (run && run.epoch === epoch) return run.promise;
   const p = host.shadow
     .diffStat(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
-      if (host.diffCacheEpoch === epoch) {
-        host.diffStatCache.set(key, { at: Date.now(), value });
+      if (readEpoch() === epoch) {
+        host.diffStatCache.set(key, { at: Date.now(), epoch, value });
       }
       return value;
     })
     .finally(() => {
-      if (host.diffStatInflight.get(key) === p) host.diffStatInflight.delete(key);
+      if (host.diffStatInflight.get(key)?.promise === p) host.diffStatInflight.delete(key);
     });
-  host.diffStatInflight.set(key, p);
+  host.diffStatInflight.set(key, { epoch, promise: p });
   return p;
 }
 
@@ -118,8 +123,8 @@ export function scopedDiffStat(
   return sharedDiffStat(host, root, hash, scope, ctx);
 }
 
-/** diffStatDetailed 的 5s TTL + 单飞缓存（scoped 时键并入工作树签名）。 */
-export function sharedDiffStatDetailed(
+/** diffStatDetailed 的 5s TTL + 单飞缓存（scoped 时键并入异步工作树签名）。 */
+export async function sharedDiffStatDetailed(
   host: ChangeListHost,
   root: string,
   hash: string,
@@ -127,60 +132,76 @@ export function sharedDiffStatDetailed(
   ctx?: ShadowOpContext,
 ): Promise<Map<string, DetailedDiffEntry>> {
   const scoped = !!paths && paths.length > 0;
-  const key = scoped
-    ? `${root}|${hash}|${paths!.join('\u0000')}|${worktreeSignature(root, paths!)}`
-    : `${root}|${hash}`;
-  const hit = host.diffStatDetailedCache.get(key);
-  if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
-  const run = host.diffStatDetailedInflight.get(key);
-  if (run) return run;
+  const readEpoch = (): string | number => (host.diffEpochFor ? host.diffEpochFor(root) : host.diffCacheEpoch);
+  const preSigEpoch = readEpoch();
+  const sig = scoped ? await worktreeSignatureAsync(root, paths!) : '';
+  const key = scoped ? `${root}|${hash}|${paths!.join('\u0000')}|${sig}` : `${root}|${hash}`;
+  const epoch = readEpoch();
+  if (epoch === preSigEpoch) {
+    const hit = host.diffStatDetailedCache.get(key);
+    if (hit && hit.epoch === epoch && Date.now() - hit.at < 5_000) return hit.value;
+    const run = host.diffStatDetailedInflight.get(key);
+    if (run && run.epoch === epoch) return run.promise;
+  }
   // 签名换键会留下旧键：粗粒度封顶（清空整表），避免长跑无界增长。
   if (host.diffStatDetailedCache.size >= 64) host.diffStatDetailedCache.clear();
-  const epoch = host.diffCacheEpoch;
   const p = host.shadow
     .diffStatDetailed(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
-      if (host.diffCacheEpoch === epoch) {
-        host.diffStatDetailedCache.set(key, { at: Date.now(), value });
+      if (readEpoch() === epoch) {
+        host.diffStatDetailedCache.set(key, { at: Date.now(), epoch, value });
       }
       return value;
     })
     .finally(() => {
-      if (host.diffStatDetailedInflight.get(key) === p) host.diffStatDetailedInflight.delete(key);
+      if (host.diffStatDetailedInflight.get(key)?.promise === p) host.diffStatDetailedInflight.delete(key);
     });
-  host.diffStatDetailedInflight.set(key, p);
+  host.diffStatDetailedInflight.set(key, { epoch, promise: p });
   return p;
 }
 
-function worktreeSignature(root: string, paths: readonly string[]): string {
-  const parts: string[] = [];
-  for (const rel of paths) {
-    try {
-      const st = statSync(join(root, rel));
-      parts.push(`${st.mtimeMs}:${st.size}`);
-    } catch {
-      parts.push('-');
-    }
-  }
+async function worktreeSignatureAsync(root: string, paths: readonly string[]): Promise<string> {
+  const parts = await Promise.all(
+    paths.map(async (rel) => {
+      try {
+        const st = await stat(join(root, rel));
+        return `${st.mtimeMs}:${st.size}`;
+      } catch {
+        return '-';
+      }
+    }),
+  );
   return parts.join(',');
 }
 
-/** list() 的 diffStat 路径域：只要本会话碰过的文件；超上限退回整树口径。 */
+/** list() 的 diffStat 路径域：只要本会话碰过的文件；超数量(200)或字符预算(16K)退回整树口径。 */
 export function computeDiffScopeFor(
   relOf: (root: string, abs: string) => string,
   root: string,
   paths: Iterable<string>,
 ): string[] | undefined {
   const rels: string[] = [];
-  let over = false;
+  let totalChars = 0;
   for (const abs of paths) {
     const rel = relOf(root, abs);
-    if (!isOutsideRootRel(rel)) rels.push(rel);
-    if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) over = true;
+    if (isOutsideRootRel(rel)) continue;
+    rels.push(rel);
+    totalChars += rel.length + 3;
+    if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS || totalChars > DIFFSTAT_SCOPE_MAX_CHARS) {
+      return undefined;
+    }
   }
   if (rels.length === 0) return [];
-  if (over) return undefined;
-  return rels;
+  try {
+    const chunks = chunkPathspecs(rels, {
+      maxPaths: DIFFSTAT_SCOPE_MAX_PATHS,
+      maxChars: DIFFSTAT_SCOPE_MAX_CHARS,
+    });
+    return chunks.length === 1 ? chunks[0]! : undefined;
+  } catch (err) {
+    if (err instanceof PathspecTooLongError) return undefined;
+    throw err;
+  }
 }
 
 export function hasSessionTurnStats(
@@ -498,6 +519,7 @@ export async function runAcceptChanges(
   excludePaths?: ReadonlySet<string>,
 ): Promise<void> {
   await host.awaitRebind(sessionId);
+  try {
   host.clearDiffCaches?.(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
@@ -593,6 +615,9 @@ export async function runAcceptChanges(
   }
   reclaimAbsentConfirmedCreated(s, host.activeConfirmedNewFiles?.(sessionId));
   host.persist?.(sessionId);
+  } finally {
+    host.clearDiffCaches?.();
+  }
 }
 
 export async function runAcceptMerged(

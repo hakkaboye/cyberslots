@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
-import { antigravityAccountPoolSupported, formatAntigravityAccountLabel } from '@shared/antigravity';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import * as acpGuard from './sessionCustomAcpGuards';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { codexProviderScopeMatches, type CodexProviderSessionScope } from '../modelContextWindow';
 import type {
@@ -25,7 +26,7 @@ import {
   useNativeHandover,
   type EngineSwitchDividerMode,
 } from '@shared/engineSwitch';
-import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissionModes';
+import { normalizePermissionMode } from '@shared/permissionModes';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import { markPendingRaceHandoffsConsumedForFork, projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { L, mainLang } from '../../i18n';
@@ -46,10 +47,17 @@ import {
   estimateNativeTranscriptTokens,
   fitHandoverHistoryForWindow,
   planSwitchMeasurement,
-  prepareFileLevelFork,
   resolveCompactedHistory,
-  serializeHandoverHistory,
+  serializeHandoverForEngine,
 } from '../compactionHistory';
+import {
+  buildBranchFallbackNote,
+  buildForkTextSeed,
+  buildForkWarningsNote,
+  commitForkOrRollback,
+  resolveForkFileLevel,
+  serializeSeedWithSuffixReserve,
+} from './sessionForkHelpers';
 import { prepareHandoverDocuments } from '../handoverDocuments';
 import { enrichAntigravityUnfinishedSubagentProgress, isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { recoverInterruptedMessages } from '../historyRecovery';
@@ -68,7 +76,6 @@ import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { MessageStore } from '../messageStore';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import {
-  buildUnexpectedSeedDowngradeNote,
   formatNativeStatsSummary,
   isModelIdHidden,
   patchStoredSystemNote,
@@ -76,6 +83,7 @@ import {
   runPendingNativeHandover,
   runPrepareCwdRehome,
   stripPriorHistorySeed,
+  upsertUnexpectedSeedDowngradeNote,
   type CwdRehomeHost,
 } from '../sessionRehome';
 import type { RuntimeSnap } from './sessionEventRouter';
@@ -369,6 +377,7 @@ export class SessionSwitchCoordinator {
 
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
+    acpGuard.assertCustomAcpForkAllowed(src.meta, opts);
     if (!opts?.sidechat) assertSessionWriteControlAllowed(src.meta, 'forkSession');
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
     let runtimeEnsureFailed = false;
@@ -434,8 +443,14 @@ export class SessionSwitchCoordinator {
 
     const sourceBusy = sourceBusyAtEntry || this.handoverSourceBusy(sessionId);
     const seedOnly = sourceBusy || historyRecovered || inheritedSlot.changed || runtimeEnsureFailed || !!src.meta.contextSeed;
-    const fileFork = seedOnly ? undefined : prepareFileLevelFork(src.meta, cwd, this.host.usageSnapshotFor(sessionId));
+    const fileFork = resolveForkFileLevel(src.meta, cwd, this.host.usageSnapshotFor(sessionId), {
+      seedOnly,
+      sourceCompacting: this.host.compactingSessions.has(sessionId),
+      slotChanged: inheritedSlot.changed,
+      runtimeEnsureFailed,
+    });
     const hasFileFork = !!(fileFork?.engineSessionId || fileFork?.forkPendingFromId);
+    const createdOmpForkFile = fileFork?.ompForkFile && fileFork.engineSessionId ? fileFork.engineSessionId : undefined;
     const cwdChanged = !isSameWorkspacePath(cwd, src.meta.cwd);
     const preferLazyFork = cwdChanged && CWD_BOUND_SESSION_ENGINES.has(src.meta.engine);
     const forkable = asForkable(src.adapter);
@@ -449,17 +464,17 @@ export class SessionSwitchCoordinator {
         ? await forkSourceable.forkSource()
         : null;
     const useSeed = !(native || hasFileFork || lazyFork);
-    const effectiveHistory = useSeed
-      ? (await resolveCompactedHistory(src.meta, history, (sid) => this.host.sessions.get(sid)?.meta)).messages
-      : history;
-    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId) : undefined;
-    const forkSeedSource = useSeed ? this.hydrateUnfinishedSubagents(sessionId, effectiveHistory) : effectiveHistory;
-    const forkSeedHistory = useSeed
-      ? (await prepareHandoverDocuments(forkSeedSource, new Set())).messages
-      : forkSeedSource;
-    const forkSeed = useSeed
-      ? fitHandoverHistoryForWindow(forkSeedHistory, forkWindow, src.meta.engine).stats
+    const seedBundle = useSeed
+      ? await buildForkTextSeed({
+          srcMeta: src.meta,
+          history,
+          lookupMeta: (sid) => this.host.sessions.get(sid)?.meta,
+          resolveWindow: () => this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId),
+          hydrateSubagents: (msgs) => this.hydrateUnfinishedSubagents(sessionId, msgs),
+        })
       : undefined;
+    const forkWindow = seedBundle?.forkWindow;
+    const forkSeed = seedBundle?.forkSeed;
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
       | { id: string; text: string }
       | undefined;
@@ -474,6 +489,7 @@ export class SessionSwitchCoordinator {
       ...(engineSupportsSessionProviderSwitch(src.meta.engine) && src.meta.codexProviderId?.trim()
         ? { codexProviderId: src.meta.codexProviderId.trim() }
         : {}),
+      ...acpGuard.copyCustomAcpMetaFields(src.meta),
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -512,28 +528,34 @@ export class SessionSwitchCoordinator {
       bgAlive: 0,
       bgPending: 0,
     });
-    const result = opts?.sidechat ? await this.host.applySidechatDefaults(meta) : meta;
-    this.host.persistMetas();
-    await this.host.saveMessages(id, history, { copyTranscriptsFrom: sessionId });
+    const result = await commitForkOrRollback({
+      id,
+      parentId: sessionId,
+      meta,
+      history,
+      sidechat: !!opts?.sidechat,
+      createdOmpForkFile,
+      forkedWorktree,
+      applySidechatDefaults: (m) => this.host.applySidechatDefaults(m),
+      persistMetas: () => this.host.persistMetas(),
+      persistMetasOrThrow: this.host.persistMetasOrThrow ? () => this.host.persistMetasOrThrow!() : undefined,
+      persistMetasNow: this.host.persistMetasNow ? () => this.host.persistMetasNow!() : undefined,
+      saveMessages: (sid, msgs, saveOpts) => this.host.saveMessages(sid, msgs, saveOpts),
+      deleteSession: (sid) => this.host.sessions.delete(sid),
+      cleanupWorktree: (wt) => this.host.worktree.cleanup(wt),
+    });
     // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
     // 忙源切换公告仅用于普通 fork 对话与切引擎。
     if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
     if (branchFallback && history.length > 0 && inheritedSlot.slot !== undefined) {
-      const slotLabel = formatAntigravityAccountLabel(
-        inheritedSlot.slot,
-        this.host.agyRecovery?.slotEmail?.(inheritedSlot.slot),
-      );
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          `⚠ Antigravity ${slotLabel} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
-          `⚠ Antigravity ${slotLabel} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
+      await this.host.appendSystemNote(
+        id,
+        buildBranchFallbackNote(
+          inheritedSlot.slot,
+          this.host.agyRecovery?.slotEmail?.(inheritedSlot.slot),
+          branchFallback,
         ),
-        createdAt: Date.now(),
-      };
-      await this.host.appendSystemNote(id, note);
+      );
     }
     await this.appendForkWarnings(id, forkedWarnings);
     log.info('session', 'session forked', {
@@ -578,7 +600,7 @@ export class SessionSwitchCoordinator {
     if (src) assertSessionWriteControlAllowed(src.meta, 'forkToEngine');
     const ho = opts?.handover;
     const hoKey = ho?.mode ?? 'full';
-    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
+    const key = `${sessionId}->${engine}:${opts?.customAcpEngineId ?? ''}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
     const inflight = this.host.forkEngineInflight.get(key);
     if (inflight) return inflight;
     const task = this.forkToEngineInner(sessionId, engine, opts);
@@ -601,28 +623,13 @@ export class SessionSwitchCoordinator {
     targetPreset: string | undefined;
     targetPermissionMode: PermissionMode;
   } {
-    const engineChanged = engine !== src.meta.engine;
-    const defaults = this.host.settings.get().engineDefaults?.[engine];
-    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
-    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
-    const targetPreset =
-      !this.host.supportsAgentPreset(engine)
-        ? undefined
-        : opts?.agentPreset ||
-          (engineChanged ? defaults?.agentPreset || undefined : src.meta.agentPreset) ||
-          undefined;
-    return {
-      engineChanged,
-      targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
-      targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
-      targetPreset,
-      targetPermissionMode: inheritPermissionMode(
-        src.meta.engine,
-        src.meta.permissionMode,
-        engine,
-        this.host.settings.get().defaultPermissionMode,
-      ),
-    };
+    return acpGuard.resolveSessionSwitchTarget({
+      srcMeta: src.meta,
+      engine,
+      settings: this.host.settings.get(),
+      supportsAgentPreset: this.host.supportsAgentPreset(engine),
+      opts,
+    });
   }
 
   private async codexProviderForSession(sessionProviderId?: string): Promise<CodexProviderSessionScope | undefined> {
@@ -636,6 +643,7 @@ export class SessionSwitchCoordinator {
     needProseFit = true,
   ): Promise<EngineSwitchPlan> {
     const src = this.host.require(sessionId);
+    acpGuard.resolveCustomAcpSwitchTarget(src.meta, engine, opts, false);
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
     const codexProvider = engineSupportsSessionProviderSwitch(engine)
@@ -838,15 +846,15 @@ export class SessionSwitchCoordinator {
     stats: SeedStats | undefined,
     budget: number | undefined,
   ): Promise<void> {
-    const built = buildUnexpectedSeedDowngradeNote(engine, stats, budget);
-    if (!built) return;
-    await this.host.appendSystemNote(sessionId, {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text: built.text,
-      detail: built.detail,
-      createdAt: Date.now(),
+    await upsertUnexpectedSeedDowngradeNote({
+      sessionId,
+      engine,
+      stats,
+      budget,
+      messages: this.host.getMessages(sessionId),
+      messageStore: this.host.messageStore,
+      forwardPatched: (next, afterId) => this.host.forwardPatchedMessage(sessionId, next, afterId),
+      appendSystemNote: (note) => this.host.appendSystemNote(sessionId, note),
     });
   }
 
@@ -901,7 +909,8 @@ export class SessionSwitchCoordinator {
     const prepared = await prepareHandoverDocuments(history, new Set());
     if (prepared.messages === history) return;
     if (s.meta.contextSeed !== expectedSeed) return;
-    const nextSeed = serializeHandoverHistory(
+    const nextSeed = serializeHandoverForEngine(
+      s.meta.engine,
       prepared.messages,
       this.replaySeedBudgetForSync(sessionId),
     ).text;
@@ -964,10 +973,8 @@ export class SessionSwitchCoordinator {
     const extraSuffix = raceHandover
       ? buildInitialContextSeed(this.host.settings.get().engineDefaults, s.meta.engine)
       : trailingOnly;
-    const extraReserve = extraSuffix ? extraSuffix.length + 2 : 0;
-    if (extraReserve >= budget) return { wrote: false, budget };
-    const effectiveBudget = budget - extraReserve;
-    const stats = serializeHandoverHistory(enrichedHistory, effectiveBudget);
+    const stats = serializeSeedWithSuffixReserve(s.meta.engine, enrichedHistory, budget, extraSuffix);
+    if (!stats) return { wrote: false, budget };
     const seed = stats.text;
     if (!hasHistorySeedBody(seed)) return { wrote: false, stats, budget };
     if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
@@ -1040,6 +1047,7 @@ export class SessionSwitchCoordinator {
     const clearedCodexProvider =
       src.meta.codexProviderId !== undefined && !engineSupportsSessionProviderSwitch(engine);
     if (clearedCodexProvider) delete src.meta.codexProviderId;
+    const customAcpPatch = acpGuard.syncCustomAcpMetaOnInPlaceSwitch(src.meta, engine, opts);
     const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, engine, target.targetModel);
     if (inheritedSlot.changed) src.meta.antigravityAccountSlot = inheritedSlot.slot;
     src.meta.engineSessionId = undefined;
@@ -1061,7 +1069,7 @@ export class SessionSwitchCoordinator {
     src.meta.permissionMode = target.targetPermissionMode;
     if (plan.window && plan.window > 0) src.meta.contextWindow = plan.window;
     else delete src.meta.contextWindow;
-    if (target.engineChanged || inheritedSlot.changed || clearedCodexProvider || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
+    if (target.engineChanged || inheritedSlot.changed || clearedCodexProvider || customAcpPatch || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
       this.host.runtimeSnaps.delete(src.meta.id);
       this.host.persistMetas();
       this.host.forward(src.meta.id, {
@@ -1071,6 +1079,7 @@ export class SessionSwitchCoordinator {
           modelId: src.meta.modelId,
           ...(inheritedSlot.changed ? { antigravityAccountSlot: src.meta.antigravityAccountSlot } : {}),
           ...(clearedCodexProvider ? { codexProviderId: undefined } : {}),
+          ...(customAcpPatch ?? {}),
           effort: src.meta.effort,
           permissionMode: src.meta.permissionMode,
           planMode: src.meta.planMode,
@@ -1091,6 +1100,7 @@ export class SessionSwitchCoordinator {
     opts?: EngineSwitchOptions,
   ): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
+    const acpProfile = acpGuard.resolveCustomAcpSwitchTarget(src.meta, engine, opts, true);
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const switchTarget = this.resolveSwitchTarget(src, engine, opts);
@@ -1287,6 +1297,7 @@ export class SessionSwitchCoordinator {
       engine,
       antigravityAccountSlot: inheritedSlot.slot,
       ...(inheritedCodexProviderId ? { codexProviderId: inheritedCodexProviderId } : {}),
+      ...acpGuard.buildCustomAcpMetaFields(acpProfile),
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -1366,11 +1377,12 @@ export class SessionSwitchCoordinator {
     const capImages = nativeCodec?.capability.images ?? false;
     const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
     const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
+    const { fromLabel, toLabel } = acpGuard.resolveEngineSwitchLabels(src.meta, engine, acpProfile);
     const divider: UnifiedMessage = {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, lang),
+      text: formatEngineSwitchTitle(fromLabel, toLabel, handoverMode, lang),
       detail: formatEngineSwitchDetail({
         mode: handoverMode,
         lang,
@@ -1435,13 +1447,7 @@ export class SessionSwitchCoordinator {
 
   private async appendForkWarnings(sessionId: string, warnings: readonly string[]): Promise<void> {
     if (warnings.length === 0) return;
-    await this.host.appendSystemNote(sessionId, {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text: warnings.map((w) => `⚠ ${w}`).join('\n'),
-      createdAt: Date.now(),
-    });
+    await this.host.appendSystemNote(sessionId, buildForkWarningsNote(warnings));
   }
 
   patchDividerDetail(sessionId: string, detail: string): UnifiedMessage | undefined {

@@ -8,18 +8,20 @@
  * 4. TaskRow 开关使用精确的 transition-colors 与 transition-transform。
  */
 
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CronTask, SessionMeta } from '@shared/types';
 import { reset } from '../layers/layerStore';
 import LayerRoot from '../layers/LayerRoot';
-import { useChatStore } from '../store/chatStore';
+import { useAirspaceStore } from '../store/airspaceStore';
+import { resetQueueDispatchForTest, useChatStore } from '../store/chatStore';
 import ScheduledView from './ScheduledView';
 
 const roots: Root[] = [];
 const containers: HTMLDivElement[] = [];
+let prevCyberslots: typeof window.cyberslots | undefined;
 
 /** IPC 桥兜底：cronList 携带延迟返回，赋予测试对异步对账阶段的真实判别力 */
 function stubBridge(delayMs = 0): void {
@@ -33,6 +35,11 @@ function stubBridge(delayMs = 0): void {
       return useChatStore.getState().cronTasks;
     },
     cronRunsList: async () => [],
+    opencodeCatalogGet: async () => null,
+    piCatalogGet: async () => null,
+    kimiCatalogGet: async () => null,
+    antigravityCatalogGet: async () => null,
+    engineConfigsGet: async () => undefined,
     onCronChanged: () => () => undefined,
     onCronRunsChanged: () => () => undefined,
   };
@@ -101,17 +108,21 @@ async function renderModal(): Promise<HTMLElement> {
 }
 
 beforeEach(() => {
+  prevCyberslots = window.cyberslots;
   reset();
+  useAirspaceStore.getState().clear();
   stubBridge(0);
   useChatStore.setState({
-    cronOpen: false,
+    activeSessionId: null,
+    shellView: null,
+    sidebarSearchOpen: false,
+    missionZoomSessionId: null,
+    opencodeCatalog: null,
     cronTasks: [],
     cronRuns: [],
-    cronListSessionId: null,
-    cronAttachSessionId: null,
-    cronEditTask: null,
     sessions: [],
   });
+  resetQueueDispatchForTest();
 });
 
 afterEach(async () => {
@@ -123,6 +134,22 @@ afterEach(async () => {
   roots.length = 0;
   for (const c of containers) c.remove();
   containers.length = 0;
+  reset();
+  resetQueueDispatchForTest();
+  useAirspaceStore.getState().clear();
+  useChatStore.setState({
+    activeSessionId: null,
+    shellView: null,
+    sidebarSearchOpen: false,
+    missionZoomSessionId: null,
+    opencodeCatalog: null,
+    cronTasks: [],
+    cronRuns: [],
+    sessions: [],
+    ui: {},
+  });
+  if (prevCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+  else window.cyberslots = prevCyberslots;
 });
 
 describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
@@ -136,8 +163,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     useChatStore.setState({
       sessions: [s1, s2],
       cronTasks: [t1, t2, t3],
-      cronOpen: true,
-      cronListSessionId: 'sess-1',
+      shellView: { kind: 'cron', scope: { mode: 'list', sessionId: 'sess-1' } },
     });
 
     const container = await renderModal();
@@ -156,8 +182,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     });
 
     // store 层面已立即清空，确保侧栏全局入口不继承旧会话
-    expect(useChatStore.getState().cronOpen).toBe(false);
-    expect(useChatStore.getState().cronListSessionId).toBeNull();
+    expect(useChatStore.getState().shellView).toBeNull();
 
     // 但处于 200ms 离场动画阶段的弹窗视图依然牢牢锁定本会话，绝不突变为全局全量长列表！
     expect(container.textContent).toContain('任务1-绑定项目A');
@@ -173,8 +198,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     useChatStore.setState({
       sessions: [s1],
       cronTasks: [t1],
-      cronOpen: true,
-      cronListSessionId: 'sess-1',
+      shellView: { kind: 'cron', scope: { mode: 'list', sessionId: 'sess-1' } },
     });
 
     const container = await renderModal();
@@ -185,16 +209,15 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
 
-    // Esc 关闭后 store 中的 cronListSessionId 被即刻清理
-    expect(useChatStore.getState().cronOpen).toBe(false);
-    expect(useChatStore.getState().cronListSessionId).toBeNull();
+    // Esc 关闭后 store 中的 cron scope 被即刻清理
+    expect(useChatStore.getState().shellView).toBeNull();
   });
 
   it('任务列表中已关闭任务开关使用精确的 transition-colors 与 transition-transform', async () => {
     const tDisabled = sampleTask('t-off', '已停用任务', undefined, false);
     useChatStore.setState({
       cronTasks: [tDisabled],
-      cronOpen: true,
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
     });
     const container = await renderModal();
 
@@ -216,7 +239,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     const tExisting = sampleTask('t-exist', '已有任务', undefined, true);
     useChatStore.setState({
       cronTasks: [tExisting],
-      cronOpen: false,
+      shellView: null,
     });
 
     const container = await renderModal();
@@ -224,7 +247,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
 
     // 打开弹窗（立即触发 open 跳变，此时 loadCron 仍在 60ms 的在途网络中）
     await act(async () => {
-      useChatStore.setState({ cronOpen: true });
+      useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'all' } } });
     });
 
     // 在异步对账在途期间：直接呈现既有任务，绝无「正在读取计划任务...」或 loading 骨架遮蔽闪现
@@ -245,7 +268,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
   it('root 路径：ScheduledView 落在 window root，带 data-layer-* 与内联 zIndex', async () => {
     useChatStore.setState({
       cronTasks: [sampleTask('t-root', '根路径任务', undefined, true)],
-      cronOpen: true,
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
     });
     const container = await renderModal();
     const surface = container.querySelector('[data-layer-source="view.scheduled"]') as HTMLElement;
@@ -259,5 +282,145 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     expect(surface.style.zIndex).toBe(
       String(40 * 100000 + Number(surface.dataset.layerSeq)),
     );
+  });
+
+  it('已开态下经 openCronEdit / openCronForSession / openCronListForSession / 外部 setState / openShellView 重入时正确消费新 scope', async () => {
+    const s1: SessionMeta = { ...sampleSession('sess-1', '项目A对话'), engine: 'claude', cwd: 'D:\\repo-a' };
+    const s2 = sampleSession('sess-2', '项目B对话');
+    const t1 = sampleTask('t1', '任务1-重入编辑', 'sess-1', true);
+    const t2 = sampleTask('t2', '任务2-项目B', 'sess-2', true);
+    useChatStore.setState({
+      sessions: [s1, s2],
+      cronTasks: [t1, t2],
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
+    });
+    const container = await renderModal();
+    expect(container.textContent).toContain('任务1-重入编辑');
+    expect(container.textContent).toContain('任务2-项目B');
+
+    // 1. 已在 cron 列表态时触发 openCronEdit -> 消费 edit scope、进入编辑态并清回 all
+    await act(async () => {
+      useChatStore.getState().openCronEdit(t1);
+    });
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'cron', scope: { mode: 'all' } });
+    expect((container.querySelector('input') as HTMLInputElement | null)?.value).toBe('任务1-重入编辑');
+
+    // 2. 已在编辑态时触发 openCronForSession('sess-1') -> 切到绑定该会话的新建表单（继承引擎/目录），并清回 all
+    await act(async () => {
+      useChatStore.getState().openCronForSession('sess-1');
+    });
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'cron', scope: { mode: 'all' } });
+    expect((container.querySelector('input') as HTMLInputElement | null)?.value).toBe('');
+    expect(container.textContent).toContain('新建自动任务');
+    expect(container.textContent).toContain('项目A对话');
+    expect(container.textContent).toContain('repo-a');
+
+    // 3. 已在新建表单时触发 openCronListForSession('sess-1') -> 退出编辑态并过滤为 sess-1 列表
+    await act(async () => {
+      useChatStore.getState().openCronListForSession('sess-1');
+    });
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'cron', scope: { mode: 'list', sessionId: 'sess-1' } });
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.textContent).toContain('任务1-重入编辑');
+    expect(container.textContent).not.toContain('任务2-项目B');
+
+    // 4. 外部直接 setState 写入 edit scope（不递增 navigationEpoch）同样被消费
+    const epochBefore = useChatStore.getState().navigationEpoch;
+    await act(async () => {
+      useChatStore.setState({ shellView: { kind: 'cron', scope: { mode: 'edit', task: t2 } } });
+    });
+    expect(useChatStore.getState().navigationEpoch).toBe(epochBefore);
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'cron', scope: { mode: 'all' } });
+    expect((container.querySelector('input') as HTMLInputElement | null)?.value).toBe('任务2-项目B');
+
+    // 5. 再从编辑态触发 openShellView('cron') -> 回到全量列表态
+    await act(async () => {
+      useChatStore.getState().openShellView('cron');
+    });
+    expect(container.querySelector('input')).toBeNull();
+    expect(container.textContent).toContain('任务1-重入编辑');
+    expect(container.textContent).toContain('任务2-项目B');
+  });
+
+  it('编辑表单期间无关动作推进全局 navigationEpoch（如异步 selectSession / 搜索 / missionZoom）绝不清空草稿', async () => {
+    const s1 = sampleSession('sess-1', '项目A对话');
+    const s2 = sampleSession('sess-2', '项目B对话');
+    const t1 = sampleTask('t1', '原始名称', 'sess-1', true);
+    useChatStore.setState({
+      activeSessionId: 'sess-1',
+      sessions: [s1, s2],
+      cronTasks: [t1],
+      shellView: { kind: 'cron', scope: { mode: 'all' } },
+    });
+    const container = await renderModal();
+
+    await act(async () => {
+      useChatStore.getState().openCronEdit(t1);
+    });
+    const nameInput = container.querySelector('input') as HTMLInputElement | null;
+    expect(nameInput?.value).toBe('原始名称');
+
+    // 用户输入草稿名称
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    await act(async () => {
+      setter?.call(nameInput, '用户未保存草稿');
+      nameInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect((container.querySelector('input') as HTMLInputElement | null)?.value).toBe('用户未保存草稿');
+
+    const epochBefore = useChatStore.getState().navigationEpoch;
+    // 模拟后台 worktree 建会话落盘 selectSession、打开侧栏搜索、以及 missionZoom 推进 navigationEpoch
+    await act(async () => {
+      useChatStore.getState().selectSession('sess-2');
+      useChatStore.getState().setSearchPanelOpen(true, 'hotkey');
+      useChatStore.setState((s) => ({
+        missionZoomSessionId: 'sess-2',
+        navigationEpoch: s.navigationEpoch + 1,
+      }));
+    });
+    expect(useChatStore.getState().navigationEpoch).toBeGreaterThan(epochBefore);
+    // 表单仍在编辑态且草稿毫发无损
+    expect((container.querySelector('input') as HTMLInputElement | null)?.value).toBe('用户未保存草稿');
+  });
+
+  it('StrictMode 首挂即带 edit scope 时精准去重，不重复发 loadCron IPC 且保留编辑态', async () => {
+    const cronList = vi.fn(async () => useChatStore.getState().cronTasks);
+    const strictBase: Record<string, unknown> = {
+      cronList,
+      cronRunsList: async () => [],
+      opencodeCatalogGet: async () => null,
+      piCatalogGet: async () => null,
+      kimiCatalogGet: async () => null,
+      antigravityCatalogGet: async () => null,
+      engineConfigsGet: async () => undefined,
+      onCronChanged: () => () => undefined,
+      onCronRunsChanged: () => () => undefined,
+    };
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = new Proxy(strictBase, {
+      get: (target, key) => (key in target ? target[key as string] : async () => []),
+    });
+
+    const t1 = sampleTask('t-strict', '严格模式任务', undefined, true);
+    useChatStore.setState({
+      cronTasks: [t1],
+      shellView: { kind: 'cron', scope: { mode: 'edit', task: t1 } },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    containers.push(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <StrictMode>
+          <LayerRoot scope="window" />
+          <ScheduledView />
+        </StrictMode>,
+      );
+    });
+    expect(cronList).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().shellView).toEqual({ kind: 'cron', scope: { mode: 'all' } });
+    expect((document.body.querySelector('input') as HTMLInputElement | null)?.value).toBe('严格模式任务');
   });
 });

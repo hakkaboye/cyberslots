@@ -214,6 +214,8 @@ export interface OmpAdapterOptions {
   /** 宿主会话 id（仅用于只读审计日志摘要，不入 wire）。 */
   sessionId?: string;
   modelId?: string;
+  /** 引擎级默认模型（模型不可用预校验回退时优先使用，对齐契约 173）。 */
+  preferredModelId?: string;
   permissionMode?: PermissionMode;
   /** 恢复既有引擎会话（**会话文件绝对路径** = 本适配器的 engineSessionId 主锚）。 */
   resumeSessionId?: string;
@@ -426,6 +428,40 @@ export function parseTaskResultEnvelopes(text: string): TaskResultEnvelope[] {
   return out;
 }
 
+/**
+ * OMP 宿主工具（`cs__<server>__<tool>`，19.8.7+）与原生 MCP 工具（`mcp__…` / `mcp:…`）。
+ * 这类工具通常无 `intent`，不得用结果正文首行反填卡片标题（避免把模型坐标/状态回执当工具名刷屏）。
+ */
+export function isOmpMcpTool(toolName: string): boolean {
+  return /^(?:(?:cs|mcp)__|mcp:)/i.test(toolName);
+}
+
+/** OMP shell 工具判定（大小写不敏感覆盖 bash / pwsh / shell）。 */
+export function isOmpShellTool(toolName: string): boolean {
+  const lower = toolName.toLowerCase();
+  return lower === 'bash' || lower === 'pwsh' || lower === 'shell';
+}
+
+/** 提取 OMP shell 命令原文（供 `content.command` 保真，不做 trim 或清洗）。 */
+export function extractOmpRawShellCommand(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  if (!args || !isOmpShellTool(toolName)) return undefined;
+  if (typeof args.command === 'string' && args.command.trim()) return args.command;
+  if (typeof args.cmd === 'string' && args.cmd.trim()) return args.cmd;
+  return undefined;
+}
+
+/** 提取 OMP shell 命令标题候选（去首尾空白，供未带 intent 时的标题兜底）。 */
+export function extractOmpShellCommandTitle(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+): string | undefined {
+  const raw = extractOmpRawShellCommand(toolName, args);
+  return raw ? raw.trim() : undefined;
+}
+
 /** 从 `tool_execution_start.args` 取命令原文 / 写文件内容。 */
 export function toolCardContentFor(
   toolName: string,
@@ -433,11 +469,11 @@ export function toolCardContentFor(
   intent: string | undefined,
 ): ToolCardContentInput | undefined {
   if (!args) return intent ? { text: intent } : undefined;
+  if (isOmpShellTool(toolName)) {
+    const command = extractOmpRawShellCommand(toolName, args);
+    return command !== undefined ? { command } : intent ? { text: intent } : undefined;
+  }
   switch (toolName) {
-    case 'bash': {
-      const command = str(args.command);
-      return command ? { command } : intent ? { text: intent } : undefined;
-    }
     case 'write': {
       const path = str(args.path) ?? str(args.file_path);
       const content = str(args.content);

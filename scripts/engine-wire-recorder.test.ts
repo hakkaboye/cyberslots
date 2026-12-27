@@ -33,7 +33,6 @@ vi.mock('electron', () => ({
 
 import { KapServerHost } from '../src/main/engine/kimi/KapServerHost';
 import { ENGINE_PLUGINS, resolvePluginProtocolProfile } from '../src/main/engine/plugins';
-import type { EngineId } from '@shared/types';
 import {
   BACKGROUND_SCENARIO_LIFECYCLES,
   ENGINE_DEFAULTS as RECORDER_ENGINE_DEFAULTS,
@@ -794,11 +793,12 @@ describe('runWithRetry 退避（上游 429/503 是窗口级故障，零延迟重
 });
 
 describe('ProtocolProfile background.scenarioLifecycle 与录制器注册表一致性', () => {
-  it('8 引擎 background.scenarioLifecycle 与 ENGINE_DEFAULTS / backgroundScenarioLifecycle 一一对应', () => {
-    const ids = Object.keys(ENGINE_PLUGINS) as EngineId[];
+  it('8 个内置引擎 background.scenarioLifecycle 与 ENGINE_DEFAULTS / backgroundScenarioLifecycle 一一对应', () => {
+    const ids = Object.keys(RECORDER_ENGINE_DEFAULTS) as Array<keyof typeof RECORDER_ENGINE_DEFAULTS>;
     const valid = new Set<string>(BACKGROUND_SCENARIO_LIFECYCLES);
     expect(ids).toHaveLength(8);
     for (const id of ids) {
+      expect(ENGINE_PLUGINS[id]).toBeTruthy();
       const fromPlugin = resolvePluginProtocolProfile(id)?.background.scenarioLifecycle;
       expect(fromPlugin, `${id} 缺少 background.scenarioLifecycle`).toBeTruthy();
       expect(valid.has(fromPlugin!)).toBe(true);

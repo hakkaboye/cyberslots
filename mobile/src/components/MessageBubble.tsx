@@ -179,6 +179,7 @@ export function MessageBubble({
             <PlanDocCard
               msg={msg}
               onImage={openSingleImage}
+              onOpenFileRef={onOpenFileRef}
               onImplement={onImplementPlan}
               onImplementInWorktree={effectiveImplementInWorktree}
               canReview={canReviewPlan}
@@ -650,6 +651,7 @@ function SystemNoteBubble({
 function PlanDocCard({
   msg,
   onImage,
+  onOpenFileRef,
   onImplement,
   onImplementInWorktree,
   canReview = false,
@@ -659,6 +661,7 @@ function PlanDocCard({
 }: {
   msg: Extract<RemoteMessage, { kind: 'text' }>;
   onImage: (src: string) => void;
+  onOpenFileRef?: (path: string) => void;
   onImplement?: (msgId: string) => void;
   onImplementInWorktree?: (msgId: string, planExitRequestId?: string) => void;
   /** 是否允许批注重审；false（泳道/子代理转录）则整块批注 UI 不渲染。 */
@@ -784,7 +787,7 @@ function PlanDocCard({
             {idx + 1}
           </button>
         ))}
-        <Md text={msg.text} onImage={onImage} streaming={msg.streaming} />
+        <Md text={msg.text} onImage={onImage} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
         {canAnnotate && popup && (
           <div
             data-annotation-popup

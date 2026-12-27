@@ -4,8 +4,8 @@
  * 背景：dock「网页」tab 的真实页面是主进程 WebContentsView，恒在所有 HTML 之上。
  * 任何会伸进该区域的浮层（全屏模态、锚定菜单、整页视图）都必须先让原生 view
  * 归零隐藏，否则浮层被盖住、看不到也点不到。历史上这条隐藏链是 WebBrowserPanel
- * 里逐信号手写的 12 项 OR（settingsOpen/sendGateOpen/menuShown/...），每新增一个
- * 浮层就要回去改一次面板——漏一处就是「弹窗被网页盖住」。
+ * 里逐信号手写的 12 项 OR（各类覆盖层布尔位/菜单态），每新增一个浮层就要回去改
+ * 一次面板——漏一处就是「弹窗被网页盖住」。
  *
  * 本 store 把「谁需要让位」收敛为引用计数：
  * - overlay：全屏模态/灯箱（OverlaySurface window 模式自动登记），会渲染右下角
@@ -18,13 +18,16 @@
  *
  * **严禁**用 WebViewState.visible 做判据：隐藏 view 会把 visible 置 false，
  * 形成「隐藏 → 判无 dock → 改挂载目标 → 再隐藏」的反馈环。useNativeDockPresent
- * 只读 activeSessionId / rightPanels / activeTab / webViews.status / popped。
+ * 复用 `shellRoute.resolveActiveChatSessionId` 白名单与 rightPanels / activeTab /
+ * webViews.status / popped 联合判定（契约 445 / 877）。
  */
 
 import { useLayoutEffect } from 'react';
 import { create } from 'zustand';
 
 import { useChatStore } from './chatStore';
+import { useRaceStore } from './raceStore';
+import { resolveActiveChatSessionId } from './shellRoute';
 
 export type AirspaceKind = 'overlay' | 'popover' | 'view';
 
@@ -109,8 +112,9 @@ export function useAirspaceLayer(active: boolean, kind: AirspaceKind, source: st
  * 状态由 HTML 占位顶替、主进程 bounds 归零，原生 view 确实不在屏上，故排除。
  */
 export function useNativeDockPresent(): boolean {
+  const activeRaceId = useRaceStore((s) => s.activeRaceId);
   return useChatStore((s) => {
-    const id = s.activeSessionId;
+    const id = resolveActiveChatSessionId(s, activeRaceId);
     if (!id) return false;
     const panel = s.rightPanels[id];
     if (!panel?.open || panel.activeTab !== 'web') return false;

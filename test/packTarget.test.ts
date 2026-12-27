@@ -380,6 +380,14 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
       expect(fileFilters(config)).toContain('!node_modules/@napi-rs/**');
       expect(fileFilters(config)).toContain('!node_modules/**/*.map');
       expect(extraTargets(config)).toEqual(commonExtraTargets);
+      // 打包产物内 relay-server/mobile 只能来自 mobile/dist 单一真源：resources/relay-server
+      // 必须排除源码目录里的 mobile/（deploy-lan 同步的旧产物），否则两个 extraResources
+      // 并发写同一目标目录会竞态覆盖 index.html/version.json。
+      const relayResource = (config.extraResources ?? []).find((item) => item.to === 'relay-server');
+      // 必须同时含正向 **/* 与负向 !mobile/**：只有 !mobile/** 会把 relay.js 一并排除。
+      expect(relayResource?.filter, 'resources/relay-server 必须只过滤 mobile/**').toEqual(['**/*', '!mobile/**']);
+      const mobileResource = (config.extraResources ?? []).find((item) => item.to === 'relay-server/mobile');
+      expect(mobileResource?.from).toBe('mobile/dist');
 
       // electron-builder 显式 publish: null 时，PublishManager 不会推断 GitHub publisher 也不会写出 app-update.yml。
       const fakePackager = {

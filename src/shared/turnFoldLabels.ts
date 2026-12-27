@@ -5,6 +5,7 @@
 
 import { finalizeToolLabel, resolveDirectToolLabel, resolveToolFileTarget } from './ompTool';
 import { asRecord } from './jsonNarrow';
+import { parseMcpToolName, type ParsedMcpToolName } from './mcpToolName';
 import { isAgentToolName, splitReadSelector, unwrapReadTitle } from './toolPresentation';
 import type { ToolCallView } from './turnFold';
 import { formatXAgentMessageView } from './xagentMessageView';
@@ -50,19 +51,57 @@ const TOOL_VERBS: Array<[RegExp, string]> = [
   [/write/, 'Wrote'],
 ];
 
+function isSameMcpIdentity(title: string, toolName: string, parsedTool: ParsedMcpToolName): boolean {
+  const lowerTitle = title.toLowerCase();
+  if (lowerTitle === toolName.toLowerCase() || lowerTitle === parsedTool.tool.toLowerCase()) return true;
+  const parsedTitle = parseMcpToolName(title);
+  if (!parsedTitle) return false;
+  const normServer = (s: string | undefined): string => (s ?? '').toLowerCase().replace(/_/g, '-');
+  return (
+    parsedTitle.tool.toLowerCase() === parsedTool.tool.toLowerCase() &&
+    (!parsedTitle.server || !parsedTool.server || normServer(parsedTitle.server) === normServer(parsedTool.server))
+  );
+}
+
+export interface ToolLabelOptions {
+  /** 会话 cwd：仅在命令前缀 `cd <cwd>` 与会话 cwd 等价时剥除（不影响 `cd` 到其他目录）。 */
+  cwd?: string;
+}
+
 /** 动词位 + 对象位（文件类提取纯文件名，防止全路径撑爆排版）。 */
-export function toolLabel(msg: ToolCallView): { verb: string; object?: string } {
-  // 代理间消息类（SendMessage / ListAgents）的行标签由它们的**结果字段**决定
+export function toolLabel(msg: ToolCallView, opts?: ToolLabelOptions): { verb: string; object?: string } {
+  // 代理间消息类（SendMessage / ListAgents / cyberslots-agents）的行标签由它们的**结果字段**决定
   // （动词区分「唤醒已在跑的代理」与「发消息」，对象取 CLI 自报的短引用）——
   // 走通用动词表只会得到 'Messaged' + 工具原名当对象，读不出对谁做了什么。
   const agentMsg = agentMessageView(msg);
   if (agentMsg) return { verb: agentMsg.verb, object: agentMsg.object };
+  // 非 XAgent 的 MCP / 宿主工具（`mcp__*` / `cs__*` / `mcp:*` / 内置服务直连名）：
+  // 不走通用子串动词表（否则 `list_windows` / `terminal_read` 会被 `isRedundantToolObject`
+  // 剥空为裸 `Listed` / `Read`，`session_dispatch` 会被 `patch` 误判为 `Edited`，且浏览器工具
+  // 会把长前缀 `cs__cyberslots-browser__…` 暴露到对象位）。
+  const mcp = parseMcpToolName(msg.toolName);
+  if (mcp) {
+    const trimmedTitle = (msg.title ?? '').trim();
+    const isRawName = !trimmedTitle || isSameMcpIdentity(trimmedTitle, msg.toolName ?? '', mcp);
+    if (/^cyberslots[-_]browser$/i.test(mcp.server ?? '')) {
+      return { verb: 'Browsed', object: isRawName ? mcp.tool : trimmedTitle };
+    }
+    if (!isRawName) return { verb: trimmedTitle };
+    const readable = mcp.tool.replace(/_/g, ' ');
+    return { verb: readable.charAt(0).toUpperCase() + readable.slice(1) };
+  }
   const name = (msg.toolName ?? '').toLowerCase();
   // 命令与搜索行的对象是**主体原文**（命令行 / pattern），不是路径片段：
   // 搜索根与 pattern 里的 `/` 会被 `cleanFile` 截成末段（`src/**/*.ts` → `*.ts`、
   // `grep {pattern, path}` → 目录名），行内读不出「搜了什么 / 跑了什么」
   //（2026-10-18 真机 `Grepped grep` 同族报障）。
-  if (msg.toolKind === 'execute') return resolveDirectToolLabel(msg, 'Ran', 'execute', name);
+  if (msg.toolKind === 'execute') {
+    return resolveDirectToolLabel(msg, 'Ran', 'execute', name, {
+      cwd: opts?.cwd,
+      singleLine: true,
+      pathMode: 'strict',
+    });
+  }
   if (msg.toolKind === 'search') {
     const hit = TOOL_VERBS.find(([re]) => name && re.test(name));
     return resolveDirectToolLabel(msg, hit?.[1] ?? 'Searched', 'search', name);

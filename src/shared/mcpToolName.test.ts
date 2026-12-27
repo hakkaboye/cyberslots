@@ -184,4 +184,38 @@ describe('mcpToolName', () => {
     expect(extractXAgentToolName('cyberslots_agents_agent_wait')).toBe('agent_wait');
     expect(extractXAgentToolName('cyberslots-sessions_session_read')).toBeUndefined();
   });
+
+  it('recognizes OMP 19.8.7+ cs__<server>__<tool> host tools across builtin servers and xagent', () => {
+    expect(parseMcpToolName('cs__cyberslots-computer__screenshot')).toEqual({
+      server: 'cyberslots-computer',
+      tool: 'screenshot',
+    });
+    expect(parseMcpToolName('cs__cyberslots-browser__take_screenshot')).toEqual({
+      server: 'cyberslots-browser',
+      tool: 'take_screenshot',
+    });
+    expect(parseMcpToolName('cs__cyberslots-terminal__terminal_read')).toEqual({
+      server: 'cyberslots-terminal',
+      tool: 'terminal_read',
+    });
+    expect(parseMcpToolName('cs__cyberslots-sessions__session_dispatch')).toEqual({
+      server: 'cyberslots-sessions',
+      tool: 'session_dispatch',
+    });
+    expect(parseMcpToolName('cs__cyberslots-agents__agent_spawn')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_spawn',
+    });
+    expect(parseMcpToolName('Run cs__cyberslots-agents__agent_wait')).toEqual({
+      server: 'cyberslots-agents',
+      tool: 'agent_wait',
+    });
+    expect(isBuiltinMcpTool('cs__cyberslots-computer__screenshot')).toBe(true);
+    expect(isBuiltinMcpTool('cs__cyberslots-agents__agent_spawn')).toBe(true);
+    expect(isBuiltinMcpTool('cs__other__ping')).toBe(false);
+    expect(extractXAgentToolName('cs__cyberslots-agents__agent_spawn')).toBe('agent_spawn');
+    expect(extractXAgentToolName('cs__cyberslots-agents__agent_wait')).toBe('agent_wait');
+    expect(extractXAgentToolName('cs__cyberslots-computer__screenshot')).toBeUndefined();
+    expect(readableMcpToolName('cs__cyberslots-computer__list_windows')).toBe('list windows');
+  });
 });

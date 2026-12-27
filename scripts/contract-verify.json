@@ -12,6 +12,16 @@
         "src/renderer/src/components/MessageItem.tsx"
       ]
     },
+    "52": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SettingsPage.buildInfo.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/SettingsPage.tsx",
+        "mobile/src/buildInfo.ts"
+      ]
+    },
     "62": {
       "kind": "invariant",
       "verify": [
@@ -194,6 +204,18 @@
         "src/main/engine/subagentStream.ts",
         "src/main/engine/kimi/KimiKapAdapter.ts",
         "src/main/engine/omp/OmpAdapter.ts"
+      ]
+    },
+    "156": {
+      "kind": "process",
+      "verify": [
+        "test/mobileGuard.test.ts"
+      ],
+      "owner": [
+        "scripts/mobile-guard.mjs",
+        "scripts/deploy-lan.mjs",
+        "scripts/deploy-all.mjs",
+        "mobile/vite.config.ts"
       ]
     },
     "158": {
@@ -5797,6 +5819,7 @@
       "verify": [
         "src/main/webbrowser/webFreezeFrame.test.ts",
         "src/renderer/src/web/useWebFreezeFrame.test.tsx",
+        "src/renderer/src/web/dockedWebViewController.test.tsx",
         "src/renderer/src/components/WebBrowserPanel.airspace.test.tsx",
         "src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx",
         "src/renderer/src/components/AirspaceMigration.test.tsx",
@@ -5806,6 +5829,8 @@
         "src/main/webbrowser/webFreezeFrame.ts",
         "src/main/webbrowser/webBrowserIpc.ts",
         "src/main/webbrowser/webBrowserTypes.ts",
+        "src/renderer/src/web/dockedWebViewController.ts",
+        "src/renderer/src/web/useDockedWebView.ts",
         "src/renderer/src/web/useWebFreezeFrame.ts",
         "src/renderer/src/web/WebFreezeOverlay.tsx",
         "src/renderer/src/components/WebPasswordSaveCard.tsx",
@@ -6369,6 +6394,359 @@
         "src/shared-ui/hooks/useWorktreeIsolateController.ts",
         "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
         "mobile/src/pages/session/useWorktreeIsolateAction.ts"
+      ]
+    },
+    "876": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/compactionHistory.test.ts",
+        "src/main/engine/session/sessionCoordinators.unit.test.ts",
+        "src/main/engine/session/worktreeBranchOut.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/shared/engines/manifest.ts",
+        "src/main/engine/plugins/omp.plugin.ts",
+        "src/main/engine/historySeed.ts",
+        "src/main/engine/compactionHistory.ts",
+        "src/main/engine/compactionReaders.ts",
+        "src/main/engine/session/sessionSeedShrink.ts",
+        "src/main/engine/session/sessionForkHelpers.ts"
+      ]
+    },
+    "877": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/web/dockedWebViewController.test.tsx",
+        "src/renderer/src/store/shellRoute.test.ts",
+        "src/renderer/src/components/WebBrowserPanel.airspace.test.tsx",
+        "src/renderer/src/hooks/useAppAirspaceViewReasons.test.tsx",
+        "src/main/webbrowser/webBounds.test.ts",
+        "scripts/airspace-guard.mjs",
+        "scripts/airspace-guard.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/shellRoute.ts",
+        "src/renderer/src/store/chatStore.ts",
+        "src/renderer/src/store/chatStoreTypes.ts",
+        "src/renderer/src/store/chatStoreManageActions.ts",
+        "src/renderer/src/store/chatStoreSessionActions.ts",
+        "src/renderer/src/web/dockedWebViewController.ts",
+        "src/renderer/src/web/useDockedWebView.ts",
+        "src/renderer/src/web/useWebFreezeFrame.ts",
+        "src/renderer/src/components/ChatView.tsx",
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/renderer/src/store/airspaceStore.ts",
+        "src/renderer/src/hooks/useAppAirspaceViewReasons.ts",
+        "scripts/airspace-allowlist.json",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/webBoundsUtil.ts",
+        "src/main/webbrowser/webBrowserIpc.ts"
+      ]
+    },
+    "878": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/SessionToolbar.singleEffort.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SessionToolbar.tsx",
+        "mobile/src/pages/session/useSessionComposerLayout.ts",
+        "mobile/src/hooks/useMobileSideChatBarLayout.ts"
+      ]
+    },
+    "879": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/actionEvidence.test.ts",
+        "src/main/browser/sessionGate.test.ts",
+        "src/main/infra/mcpLoopback.test.ts",
+        "src/main/browser/BrowserServiceActionScope.test.ts",
+        "src/main/browser/BrowserService.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/sessionGate.ts",
+        "src/main/browser/actionReceipt.ts",
+        "src/main/browser/actionEvidence.ts",
+        "src/main/browser/actionScope.ts",
+        "src/main/browser/browserExecuteGate.ts",
+        "src/main/browser/BrowserService.ts",
+        "src/main/infra/mcpLoopback.ts",
+        "src/main/util/evidenceProjection.ts",
+        "src/main/webbrowser/webEvidenceProjection.ts"
+      ]
+    },
+    "880": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/connection/devtoolsAuth.test.ts",
+        "src/main/browser/EverydayBrowserHost.test.ts",
+        "src/main/browser/browserHostUtils.test.ts"
+      ],
+      "owner": [
+        "src/main/browser/connection/devtoolsAuth.ts",
+        "src/main/browser/EverydayBrowserHost.ts",
+        "src/main/browser/browserHostUtils.ts",
+        "src/main/browser/hostTypes.ts"
+      ]
+    },
+    "881": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/QuestionPin.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/QuestionPin.tsx",
+        "src/renderer/src/components/stream/leaves/UserBubble.tsx"
+      ]
+    },
+    "882": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared-ui/hooks/useStreamExpansion.test.tsx",
+        "src/renderer/src/components/MessageList.thinkingFold.test.tsx",
+        "src/renderer/src/components/SubagentTranscript.liveWindow.test.tsx",
+        "mobile/src/components/TurnParts.thinkingFold.test.tsx",
+        "mobile/src/components/SubagentTranscript.test.tsx",
+        "src/renderer/src/components/mission/LiveSessionCard.subagentModal.test.tsx",
+        "mobile/src/store/interactionStateStore.test.ts",
+        "src/renderer/src/store/sessionMemoryLifecycle.test.ts",
+        "src/shared/streamItems.test.ts"
+      ],
+      "owner": [
+        "src/shared-ui/hooks/streamExpansionStore.ts",
+        "src/shared-ui/hooks/useStreamExpansion.ts",
+        "src/shared/turnFold.ts",
+        "src/shared/streamItems.ts",
+        "src/renderer/src/components/MessageList.tsx",
+        "src/renderer/src/components/stream/ActivityWindow.tsx",
+        "src/renderer/src/components/stream/TranscriptItem.tsx",
+        "src/renderer/src/components/stream/TranscriptPane.tsx",
+        "src/renderer/src/components/SubagentTranscript.tsx",
+        "src/renderer/src/components/ExecTranscriptModalHost.tsx",
+        "mobile/src/components/ActivityGroup.tsx",
+        "mobile/src/components/TurnStats.tsx",
+        "mobile/src/components/SubagentTranscript.tsx",
+        "mobile/src/store/sessionListReconcile.ts",
+        "mobile/src/store/interactionStateStore.ts",
+        "mobile/src/store/remoteRuntimePush.ts",
+        "mobile/src/components/sideChatPromote.ts"
+      ]
+    },
+    "883": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/computer/policy.test.ts",
+        "src/main/computer/ComputerService.test.ts"
+      ],
+      "owner": [
+        "src/main/computer/policy.ts",
+        "src/main/computer/ComputerService.ts"
+      ]
+    },
+    "885": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/sessionMessageReads.test.ts",
+        "src/main/remote/remoteSessionResume.test.ts",
+        "src/shared/remoteEventContracts.test.ts",
+        "mobile/src/store/tailWindowSync.test.ts",
+        "mobile/src/pages/SessionPage.staleSubagentReconcile.test.tsx",
+        "mobile/src/store/remoteStore.taskProgress.test.ts",
+        "mobile/src/store/raceMessageWindow.test.ts",
+        "mobile/src/rpc/client.pingFailover.test.ts"
+      ],
+      "owner": [
+        "src/shared/remoteMessageRefresh.ts",
+        "src/shared/remoteEventContracts.ts",
+        "src/main/remote/remoteSessionResume.ts",
+        "src/main/remote/sessionMessageReads.ts",
+        "src/main/remote/raceMessageReads.ts",
+        "mobile/src/pages/messageWindow.ts",
+        "mobile/src/services/remoteRpc.ts",
+        "mobile/src/store/tailWindowSync.ts",
+        "mobile/src/store/taskProgressOverlay.ts",
+        "mobile/src/store/remoteStoreEvents.ts",
+        "mobile/src/store/raceMessageWindow.ts",
+        "mobile/src/rpc/client.ts",
+        "mobile/src/pages/session/useSessionMessages.ts",
+        "mobile/src/components/SideChatOverlay.tsx"
+      ]
+    },
+    "886": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/worktree/sharedDeps.test.ts",
+        "src/main/worktree/WorktreeMerge.test.ts",
+        "src/main/worktree/WorktreeService.test.ts"
+      ],
+      "owner": [
+        "src/main/worktree/sharedDeps.ts",
+        "src/main/worktree/WorktreeService.ts"
+      ]
+    },
+    "887": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/styles/themeTokens.test.ts",
+        "src/renderer/src/components/workspace/filePreviewCodeMirror.highlight.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/workspace/filePreviewCodeMirror.ts",
+        "src/renderer/src/styles/index.css",
+        "mobile/src/styles/index.css"
+      ]
+    },
+    "888": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/imageZoomMath.test.ts",
+        "mobile/src/components/Lightbox.test.tsx",
+        "mobile/src/components/workspace/ImageFileLightbox.test.tsx",
+        "mobile/src/components/workspace/FilePreviewView.imageZoom.test.tsx",
+        "mobile/src/components/workspace/WorkspaceFilesSheet.resolve.test.tsx",
+        "mobile/src/pages/SessionPage.imageLightbox.test.tsx",
+        "mobile/src/hooks/useBackIntercept.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/imageZoomMath.ts",
+        "mobile/src/components/Lightbox.tsx",
+        "mobile/src/components/workspace/InlineImageZoom.tsx",
+        "mobile/src/components/workspace/ImageFileLightbox.tsx",
+        "mobile/src/components/workspace/FilePreviewView.tsx",
+        "mobile/src/components/workspace/WorkspaceFilesSheet.tsx",
+        "mobile/src/pages/SessionPage.tsx",
+        "mobile/src/pages/session/useSessionActions.ts",
+        "mobile/src/hooks/useBackIntercept.ts"
+      ]
+    },
+    "889": {
+      "kind": "invariant",
+      "verify": [
+        "scripts/lib/buildChannel.test.ts",
+        "mobile/src/rpc/client.test.ts",
+        "src/main/remote/remoteService.authBuildInfo.test.ts",
+        "src/main/appVersion.test.ts"
+      ],
+      "owner": [
+        "scripts/lib/buildChannel.mjs",
+        "src/main/buildInfo.ts",
+        "src/main/appVersion.ts",
+        "src/shared/remote.ts",
+        "mobile/src/store/hostInfoSync.ts"
+      ]
+    },
+    "890": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/engineCompatibilityEffortSwitch.test.ts",
+        "src/shared/settingSwitchEffect.test.ts",
+        "src/main/engine/SessionManager.setEffort.test.ts"
+      ],
+      "owner": [
+        "src/shared/effortSwitchEffect.ts",
+        "src/shared/settingSwitchEffect.ts",
+        "src/main/engine/EngineAdapter.ts",
+        "src/main/engine/session/sessionSubagentCoordinator.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts"
+      ]
+    },
+    "891": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/terminalTheme.test.ts",
+        "src/main/terminal/terminalEnv.test.ts",
+        "src/renderer/src/components/TerminalPanel.keepAlive.test.tsx",
+        "mobile/src/components/TerminalOverlay.reconnect.test.tsx"
+      ],
+      "owner": [
+        "src/shared/terminalTheme.ts",
+        "src/main/terminal/terminalEnv.ts",
+        "src/renderer/src/components/TerminalPanel.tsx",
+        "src/renderer/src/components/terminalWebgl.ts",
+        "mobile/src/components/TerminalOverlay.tsx"
+      ]
+    },
+    "892": {
+      "kind": "process",
+      "verify": [
+        "src/main/devHarness/isolationPolicy.test.ts",
+        "src/renderer/src/store/sessionMemoryLifecycle.test.ts",
+        "src/renderer/src/components/TerminalPanel.keepAlive.test.tsx"
+      ],
+      "owner": [
+        "src/main/devHarness/isolationPolicy.ts",
+        "src/renderer/src/components/TerminalPanel.tsx",
+        "src/renderer/src/store/chatStore.ts",
+        "src/renderer/src/store/sessionMemoryLifecycle.ts",
+        "src/renderer/src/App.tsx"
+      ]
+    },
+    "893": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SessionPage.questionJump.test.tsx",
+        "mobile/src/pages/messageWindow.test.ts",
+        "mobile/src/components/SideChatOverlay.scrollPin.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/session/useJumpLock.ts",
+        "mobile/src/pages/session/useSessionScroll.ts",
+        "mobile/src/pages/session/sessionScrollHelpers.ts",
+        "mobile/src/pages/session/useSessionMessages.ts",
+        "mobile/src/pages/messageWindow.ts",
+        "mobile/src/pages/prependAnchor.ts",
+        "mobile/src/components/SideChatOverlay.tsx"
+      ]
+    },
+    "894": {
+      "kind": "process",
+      "verify": [
+        "src/main/devHarness/isolationPolicy.test.ts",
+        "src/main/webbrowser/webSessionPartition.harness.test.ts",
+        "scripts/lib/layoutLintCore.test.ts"
+      ],
+      "owner": [
+        "src/main/devHarness/isolationPolicy.ts",
+        "src/main/webbrowser/webSessionPartition.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "scripts/lib/layoutLintCore.mjs"
+      ]
+    },
+    "895": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/OmpAdapter.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts",
+        "src/main/engine/SessionManager.legacyNotes.test.ts",
+        "src/main/engine/historySeed.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/omp/ompTurnLifecycle.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/engine/historySeed.ts",
+        "src/main/engine/sessionRehome.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts",
+        "src/main/engine/session/sessionPersistenceHelpers.ts"
+      ]
+    },
+    "896": {
+      "kind": "process",
+      "verify": [
+        "test/ciGuard.test.ts",
+        "test/platformArchitecture.contract.test.ts",
+        "scripts/run-gates.mjs",
+        "scripts/ci-rolling-push.mjs"
+      ],
+      "owner": [
+        ".github/workflows/release.yml",
+        ".github/workflows/ci.yml",
+        "package.json",
+        "scripts/run-gates.mjs",
+        "scripts/ci-rolling-push.mjs",
+        "scripts/lib/buildChannel.mjs",
+        ".agents/skills/release/SKILL.md"
       ]
     }
   }

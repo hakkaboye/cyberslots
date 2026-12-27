@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const OPENCODE_MANIFEST = {
   id: 'opencode',
+  kind: 'builtin',
   label: 'opencode',
   shortLabel: 'opencode',
   tier: 2,
@@ -19,6 +20,7 @@ export const OPENCODE_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'opencode-catalog',
   effortStrategy: 'opencode-catalog',
   effortControl: 'pill-follow-default',

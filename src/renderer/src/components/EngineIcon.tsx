@@ -13,7 +13,21 @@ import { Tip } from './Tip';
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
+import type { CustomAcpProfileIcon, CustomAcpColorToken } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
+import {
+  ACP_FALLBACK_GLYPH_PATH,
+  ACP_FALLBACK_GLYPH_VIEWBOX,
+  AGY_ARCH_PATH,
+  AGY_STOPS,
+  ENGINE_GLYPH_PATHS,
+  METAL_STOPS,
+  OMP_STOPS,
+  PI_MARK_PATHS,
+  PI_MARK_VIEWBOX,
+  engineGlyphInkTransform,
+  type EngineGlyphId,
+} from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
@@ -62,18 +76,44 @@ export function useEngineOrder(): EngineId[] {
 // （pi 走官方三色多 path，不在本表）。
 const ENGINE_PATHS: Record<EngineGlyphId, string> = ENGINE_GLYPH_PATHS;
 
+const CUSTOM_ACP_TOKEN_CLASSES: Record<CustomAcpColorToken, string> = {
+  slate: 'bg-slate-500/15 text-slate-600 dark:text-slate-300',
+  blue: 'bg-blue-500/15 text-blue-600 dark:text-blue-300',
+  emerald: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300',
+  amber: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+  rose: 'bg-rose-500/15 text-rose-600 dark:text-rose-300',
+  violet: 'bg-violet-500/15 text-violet-600 dark:text-violet-300',
+  cyan: 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300',
+  orange: 'bg-orange-500/15 text-orange-700 dark:text-orange-300',
+};
+
 export function EngineIcon({
   engine,
   size = 14,
   className,
+  customIcon,
 }: {
   engine: EngineId;
   size?: number;
   className?: string;
+  customIcon?: CustomAcpProfileIcon;
 }): JSX.Element {
   const gradId = useId();
   // 退役 id 展示层归一：滚动升级时可能收到旧宿主发来的 `omp-rpc`，不归一会画不出字形。
   const id = coerceEngineId(engine);
+  if (isCustomAcpEngine(id) && customIcon?.kind === 'monogram' && customIcon.text) {
+    const token = customIcon.colorToken ?? 'slate';
+    const fontSize = Math.max(8, Math.round(size * (customIcon.text.length > 1 ? 0.56 : 0.68)));
+    return (
+      <span
+        aria-hidden="true"
+        style={{ width: size, height: size, fontSize }}
+        className={`inline-flex shrink-0 select-none items-center justify-center rounded-[4px] font-semibold leading-none ${CUSTOM_ACP_TOKEN_CLASSES[token]} ${className ?? ''}`}
+      >
+        {customIcon.text}
+      </span>
+    );
+  }
   // 墨迹光学归一（@shared/engineGlyphs 的墨迹表 + 比例）：各品牌官方视窗留白差异巨大
   // （pi 800 视窗墨迹只占 58.7%，omp 62.5%，codex 占满 100%），同 size 直接画会
   // 「大小不一、墨心不齐」。两端所有 EngineIcon 位置统一把墨迹最大边铺满视窗并居中 ——
@@ -122,6 +162,20 @@ export function EngineIcon({
             ))}
           </g>,
         )}
+      </svg>
+    );
+  }
+  if (isCustomAcpEngine(id)) {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox={ACP_FALLBACK_GLYPH_VIEWBOX}
+        fill="currentColor"
+        aria-hidden="true"
+        className={className}
+      >
+        {wrapInk(<path d={ACP_FALLBACK_GLYPH_PATH} />)}
       </svg>
     );
   }

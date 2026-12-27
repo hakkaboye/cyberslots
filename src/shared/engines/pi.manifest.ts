@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const PI_MANIFEST = {
   id: 'pi',
+  kind: 'builtin',
   label: 'Pi',
   shortLabel: 'Pi',
   tier: 2,
@@ -19,6 +20,7 @@ export const PI_MANIFEST = {
   permissionModes: ['default'],
   permissionSwitchEffect: 'none',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'pi-probe',
   effortStrategy: 'pi-runtime-or-catalog',
   effortControl: 'pill-follow-default',

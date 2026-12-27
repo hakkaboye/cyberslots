@@ -23,8 +23,9 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ENGINE_IDS } from '@shared/engines';
-import { EFFORT_SWITCH_EFFECT, resolveStaticSettingEffect } from '@shared/settingSwitchEffect';
+import { ENGINE_IDS, engineEffortStrategy } from '@shared/engines';
+import { EFFORT_SWITCH_EFFECT_MAP, effortSwitchEffect } from '@shared/effortSwitchEffect';
+import { resolveStaticSettingEffect } from '@shared/settingSwitchEffect';
 import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId } from '@shared/types';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -62,6 +63,7 @@ vi.mock('../../src/main/engine/dsh/resolveDsh', async (importOriginal) => {
 });
 
 import type { SessionManager } from '../../src/main/engine/SessionManager';
+import { customAcpProfileStore } from '../../src/main/config/customAcpProfileStore';
 import { asEffortSyncable, type EngineAdapter } from '../../src/main/engine/EngineAdapter';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
@@ -134,15 +136,16 @@ function makeSM(): SessionManager {
   return sm;
 }
 
-export const ALL_ENGINES_NEXT_TURN: Record<EngineId, 'next-turn'> = {
+export const EXPECTED_EFFORT_EFFECT: Record<EngineId, 'hot' | 'next-turn'> = {
+  omp: 'hot',
+  pi: 'hot',
+  opencode: 'hot',
+  dsh: 'hot',
+  claude: 'hot',
   codex: 'next-turn',
-  claude: 'next-turn',
   kimi: 'next-turn',
-  omp: 'next-turn',
-  opencode: 'next-turn',
-  dsh: 'next-turn',
-  pi: 'next-turn',
   antigravity: 'next-turn',
+  acp: 'next-turn',
 };
 
 interface ClaudeInboundFrame {
@@ -305,11 +308,13 @@ interface EffortConformanceSessionHooks {
   readonly sessionId: string;
   readonly cwd: string;
   readonly modelId: string;
+  readonly expectedMidTurnEffect: 'hot' | 'next-turn';
   readonly steerable?: boolean;
   setup: (emit: (event: EngineEvent) => void) => {
     adapter: EngineAdapter;
     start: () => Promise<void>;
     outboundCount: () => number;
+    assertMidTurnSetEffort?: (expectedEffort: string, prevOutboundCount: number) => Promise<void>;
     waitForTurnPromptAndAssertEffort: (turnIndex: number, expectedEffort: string) => Promise<void>;
     assertSteerWirePayload: (steerText: string, prevOutboundCount: number) => Promise<void>;
     finishTurn: (turnIndex: number) => Promise<void> | void;
@@ -353,11 +358,16 @@ async function verifyEngineEffortLifecycleWithSessionManager(spec: EffortConform
   await pause(25);
   const outboundBeforeSetEffort = runtime.outboundCount();
 
-  // 2) 回合进行中切换 high → 只改状态与 session.meta 广播，零线缆写帧
-  sm.setEffort(spec.sessionId, 'high');
+  // 2) 回合进行中切换 high → 按引擎真实能力热切并回传实际 effect，或保持零线缆写帧并返回 next-turn
+  const actualEffect = await sm.setEffort(spec.sessionId, 'high');
+  expect(actualEffect, `${spec.engine}: 在途 setEffort 实际回执`).toBe(spec.expectedMidTurnEffect);
   expect(live.meta.effort).toBe('high');
   await pause(30);
-  expect(runtime.outboundCount(), `${spec.engine}: 在途 setEffort 不得向线缆发帧`).toBe(outboundBeforeSetEffort);
+  if (runtime.assertMidTurnSetEffort) {
+    await runtime.assertMidTurnSetEffort('high', outboundBeforeSetEffort);
+  } else {
+    expect(runtime.outboundCount(), `${spec.engine}: 在途 setEffort 不得向线缆发帧`).toBe(outboundBeforeSetEffort);
+  }
   seam.flushBatchNow();
   expect(
     events.some((e) => e.sessionId === spec.sessionId && e.event.type === 'session.meta' && e.event.patch.effort === 'high'),
@@ -396,7 +406,7 @@ async function verifyEngineEffortLifecycleWithSessionManager(spec: EffortConform
   await t3;
   await vi.waitFor(() => expect(sm.retryChainFor(spec.sessionId)?.get()?.phase).toBe('waiting'), { timeout: 15_000 });
 
-  sm.setEffort(spec.sessionId, 'medium');
+  await sm.setEffort(spec.sessionId, 'medium');
   expect(live.meta.effort).toBe('medium');
 
   await runtime.waitForTurnPromptAndAssertEffort(4, 'medium');
@@ -414,12 +424,17 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
   codex: async () => {
     const dir = makeTempDir('effort-codex-');
     const agent = writeCodexFakeAgent(dir, { autoCompleteTurns: false });
-    cleanups.push(async () => agent.kill());
+    cleanups.push(async () => {
+      agent.kill();
+      // SIGKILL 后必须等子进程真正退出，否则 Windows 仍持有 cwd/日志句柄，afterEach 的 rmSync 会 EPERM。
+      await agent.waitForExit().catch(() => undefined);
+    });
     await verifyEngineEffortLifecycleWithSessionManager({
       engine: 'codex',
       sessionId: 'codex-effort-conf',
       cwd: dir,
       modelId: 'gpt-fake-a',
+      expectedMidTurnEffect: 'next-turn',
       setup: (emit) => {
         const adapter = new CodexAdapter(
           {
@@ -439,6 +454,11 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             await adapter.start();
           },
           outboundCount: () => agent.requests().length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = agent.requests().slice(prevCount);
+            expect(added.some((f) => f.method === 'thread/settings/update' && f.params?.effort !== undefined)).toBe(false);
+            expect(added.some((f) => f.method === 'turn/settings/update' && f.params?.effort === expectedEffort)).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             await vi.waitFor(() => expect(turnStarts().length).toBeGreaterThanOrEqual(turnIndex), { timeout: 15_000 });
             const frame = turnStarts()[turnIndex - 1];
@@ -483,6 +503,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: 'claude-effort-conf',
       cwd: dir,
       modelId: 'claude-sonnet-4-5',
+      expectedMidTurnEffect: 'hot',
       setup: (emit) => {
         const adapter = new ClaudeAdapter(
           { cwd: dir, cliEntry: fake.cliEntry, permissionMode: 'default', turnTimeoutMin: 0 },
@@ -491,6 +512,19 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
         const userText = (f: ClaudeInboundFrame): string => {
           const content = (f.message as { content?: Array<{ text?: string }> } | undefined)?.content;
           return typeof content?.[0]?.text === 'string' ? content[0].text : '';
+        };
+        const effortOfFrame = (f: ClaudeInboundFrame): string | undefined => {
+          if (f.type === 'user' && userText(f).startsWith('/effort ')) {
+            return userText(f).slice('/effort '.length).trim();
+          }
+          if (
+            f.type === 'control_request' &&
+            f.request?.subtype === 'apply_flag_settings' &&
+            typeof (f.request.settings as Record<string, unknown> | undefined)?.effortLevel === 'string'
+          ) {
+            return String((f.request.settings as Record<string, unknown>).effortLevel);
+          }
+          return undefined;
         };
         const turnUserFrames = () =>
           fake.readInbound().filter((f) => f.type === 'user' && !f.uuid && !userText(f).startsWith('/effort '));
@@ -502,19 +536,28 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             await adapter.start();
           },
           outboundCount: () => fake.readInbound().length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = fake.readInbound().slice(prevCount);
+            expect(
+              added.some(
+                (f) =>
+                  f.type === 'control_request' &&
+                  f.request?.subtype === 'apply_flag_settings' &&
+                  (f.request.settings as Record<string, unknown> | undefined)?.effortLevel === expectedEffort,
+              ),
+            ).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             await vi.waitFor(() => expect(turnUserFrames().length).toBeGreaterThanOrEqual(turnIndex), { timeout: 15_000 });
             const inbound = fake.readInbound();
             const turns = inbound.filter((f) => f.type === 'user' && !f.uuid && !userText(f).startsWith('/effort '));
             const targetUser = turns[turnIndex - 1];
             const targetAt = targetUser ? inbound.indexOf(targetUser) : inbound.length;
-            // 内部 `/effort` 命令自「内部命令按身份认领」起会带 uuid（供 command_lifecycle
-            // 回执认领），故此处只能按正文前缀识别，不能再按「无 uuid」过滤。
-            const effortCmds = inbound
+            const efforts = inbound
               .slice(0, targetAt + 1)
-              .filter((f) => f.type === 'user' && userText(f).startsWith('/effort '))
-              .map(userText);
-            expect(effortCmds.at(-1)).toBe(`/effort ${expectedEffort}`);
+              .map(effortOfFrame)
+              .filter((e): e is string => Boolean(e));
+            expect(efforts.at(-1)).toBe(expectedEffort);
           },
           assertSteerWirePayload: async (text, prevCount) => {
             // steer 帧是父进程写 stdin、子进程再落盘：两者天然有延迟，直接切片读会
@@ -548,6 +591,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: FAKE_KAP_SESSION_ID,
       cwd,
       modelId: 'kimi-fake-1',
+      expectedMidTurnEffect: 'next-turn',
       setup: (emit) => {
         const unsub = pipeline.eventSource.subscribe(emit);
         let promptBaselineCount = 0;
@@ -673,6 +717,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: 'omp-effort-conf',
       cwd,
       modelId: 'anthropic/claude-sonnet-4-5',
+      expectedMidTurnEffect: 'hot',
       setup: (emit) => {
         const unsub = harness.eventSource.subscribe(emit);
         const promptReqs = () => harness.fake.requests.filter((r) => r.type === 'prompt');
@@ -681,7 +726,11 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
           start: async () => {
             await harness.start();
           },
-          outboundCount: () => harness.fake.requests.length + harness.fake.outbound.length,
+          outboundCount: () => harness.fake.requests.length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = harness.fake.requests.slice(prevCount);
+            expect(added.some((r) => r.type === 'set_thinking_level' && r.level === expectedEffort)).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             await vi.waitFor(() => expect(promptReqs().length).toBeGreaterThanOrEqual(turnIndex), { timeout: 15_000 });
             const pReq = promptReqs()[turnIndex - 1];
@@ -692,9 +741,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             expect(thinkingReq).toMatchObject({ type: 'set_thinking_level', level: expectedEffort });
           },
           assertSteerWirePayload: async (_text, prevCount) => {
-            const added = harness.fake.requests.slice(
-              prevCount - harness.fake.outbound.length,
-            );
+            const added = harness.fake.requests.slice(prevCount);
             expect(added.some((r) => r.type === 'steer')).toBe(true);
             expect(added.some((r) => r.type === 'set_thinking_level' || r.type === 'prompt')).toBe(false);
           },
@@ -756,6 +803,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: OPENCODE_TEST_SESSION_ID,
       cwd,
       modelId: 'fake/model-a',
+      expectedMidTurnEffect: 'hot',
       setup: (emit) => {
         const adapter = new OpencodeAdapter(
           { cwd, modelId: 'fake/model-a', permissionMode: 'default', turnTimeoutMin: 0 },
@@ -775,7 +823,6 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
         };
         const promptIndices: Record<number, number> = { 1: 0, 2: 2, 3: 3, 4: 4 };
         const promptCalls = () => http.calls.filter((c) => c.path.endsWith('/prompt'));
-        const modelCalls = () => http.calls.filter((c) => c.path.endsWith('/model'));
         return {
           adapter,
           start: async () => {
@@ -783,6 +830,16 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             await http.waitForEventStream();
           },
           outboundCount: () => http.calls.length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = http.calls.slice(prevCount);
+            expect(
+              added.some(
+                (c) =>
+                  c.path.endsWith('/model') &&
+                  (c.body as { model?: { variant?: string } } | undefined)?.model?.variant === expectedEffort,
+              ),
+            ).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             const idx = promptIndices[turnIndex]!;
             await vi.waitFor(() => expect(promptCalls().length).toBeGreaterThanOrEqual(idx + 1), { timeout: 15_000 });
@@ -799,7 +856,6 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             const added = http.calls.slice(prevCount);
             expect(added.some((c) => c.path.endsWith('/prompt'))).toBe(true);
             expect(added.some((c) => c.path.endsWith('/model'))).toBe(false);
-            expect(modelCalls().length).toBe(1);
           },
           finishTurn: (turnIndex) => {
             pushSse('session.text.delta', { text: `ok-${turnIndex}` });
@@ -850,6 +906,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId,
       cwd,
       modelId: 'provider-a/model-a',
+      expectedMidTurnEffect: 'hot',
       setup: (emit) => {
         const adapter = new DshAdapter(
           { cwd, sessionId, modelId: 'provider-a/model-a', permissionMode: 'default', turnTimeoutMin: 0 },
@@ -867,6 +924,16 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             baselineRpc = rpcCalls.length;
           },
           outboundCount: () => rpcCalls.length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = rpcCalls.slice(prevCount);
+            expect(
+              added.some(
+                (c) =>
+                  c.endpoint === 'session/selectModel' &&
+                  (c.args as { request?: { reasoningEffort?: string } } | undefined)?.request?.reasoningEffort === expectedEffort,
+              ),
+            ).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             const pIdx = turnPromptIndices[turnIndex]!;
             await vi.waitFor(() => expect(promptCalls().length).toBeGreaterThanOrEqual(pIdx + 1), { timeout: 15_000 });
@@ -929,6 +996,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: 'pi-effort-conf',
       cwd,
       modelId: 'anthropic/claude-sonnet-4',
+      expectedMidTurnEffect: 'hot',
       setup: (emit) => {
         const adapter = new PiAdapter(
           {
@@ -950,6 +1018,10 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
             await adapter.start();
           },
           outboundCount: () => channel.sent.length,
+          assertMidTurnSetEffort: async (expectedEffort, prevCount) => {
+            const added = channel.sent.slice(prevCount);
+            expect(added.some((c) => c.type === 'set_thinking_level' && c.level === expectedEffort)).toBe(true);
+          },
           waitForTurnPromptAndAssertEffort: async (turnIndex, expectedEffort) => {
             await vi.waitFor(() => expect(promptCmds().length).toBeGreaterThanOrEqual(turnIndex), { timeout: 15_000 });
             const pCmd = promptCmds()[turnIndex - 1];
@@ -993,6 +1065,7 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       sessionId: 'agy-effort-conf',
       cwd: ctrlDir,
       modelId: 'gemini-4-argon-medium',
+      expectedMidTurnEffect: 'next-turn',
       steerable: false,
       setup: (emit) => {
         harness = createAntigravityHarness({
@@ -1051,113 +1124,132 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
       },
     });
   },
+  acp: async () => {
+    // 自定义 ACP（T2）无统一思考深度控制面（effortStrategy='none'），由目标 CLI 自身配置决定。
+    expect(engineEffortStrategy('acp')).toBe('none');
+  },
 };
 
-describe('思考深度（effort）全 8 引擎编排层不变量（next-turn）', () => {
-  it('共享门面对全 8 引擎统一解析为 next-turn', () => {
-    expect(EFFORT_SWITCH_EFFECT).toBe('next-turn');
+describe('思考深度（effort）全 8 引擎编排层契约与真实热切回执', () => {
+  it('共享门面按 manifest 单源解析全 8 引擎 effort 默认生效时机', () => {
+    expect(EFFORT_SWITCH_EFFECT_MAP).toEqual(EXPECTED_EFFORT_EFFECT);
     for (const engine of ENGINE_IDS) {
+      expect(effortSwitchEffect(engine), engine).toBe(EXPECTED_EFFORT_EFFECT[engine]);
       expect(resolveStaticSettingEffect({ axis: 'effort', engine })).toEqual({
         axis: 'effort',
-        timing: ALL_ENGINES_NEXT_TURN[engine],
+        timing: EXPECTED_EFFORT_EFFECT[engine],
       });
     }
   });
 
-  it('★ 8 引擎全量：setEffort 在途零发帧 → steer 不重发 → 出队排期与 turnRetry 自动读取 meta.effort', async () => {
+  it('★ 8 引擎全量（无 EffortSyncable 假适配器）：setEffort 只落 meta.effort 并返 next-turn → steer 不重发 → 出队排期与 turnRetry 自动读取 meta.effort', async () => {
+    customAcpProfileStore.load();
+    await customAcpProfileStore.upsert({
+      id: 'effort-test-acp',
+      label: 'Effort Test ACP',
+      enabled: true,
+      command: process.execPath,
+      args: [],
+    });
     vi.useFakeTimers();
 
-    for (const engine of ENGINE_IDS) {
-      const sm = makeSM();
-      const sid = `s-${engine}`;
-      const promptEfforts: Array<string | undefined> = [];
-      const steerTexts: string[] = [];
-      const controlCalls: string[] = [];
-      const events: EngineEventEnvelope[] = [];
-      sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
+    try {
+      for (const engine of ENGINE_IDS) {
+        const sm = makeSM();
+        const sid = `s-${engine}`;
+        const promptEfforts: Array<string | undefined> = [];
+        const steerTexts: string[] = [];
+        const controlCalls: string[] = [];
+        const events: EngineEventEnvelope[] = [];
+        sm.domainEvents.onEnvelopeBatch((batch) => events.push(...batch));
 
-      const meta = makeTestSessionMeta(sid, engine, {
-        cwd: '',
-        chatMode: 'chat',
-        modelId: 'default',
-        effort: 'low',
-        status: 'running',
-      });
-      const live = createTestLiveSession(meta, {
-        adapter: makeFakeEngineAdapter({
-          prompt: async (_text, _att, effort) => {
-            promptEfforts.push(effort);
-            live.meta.status = 'idle';
-          },
-          steer: async (text) => {
-            steerTexts.push(text);
-            return true;
-          },
-          setModel: async (modelId) => {
-            controlCalls.push(`setModel:${modelId}`);
-          },
-          setMode: async (mode) => {
-            controlCalls.push(`setMode:${mode}`);
-          },
-        }),
-        adapterLastUsedAt: Date.now(),
-      });
-      sessionManagerSeam(sm).sessions.set(sid, live);
-      sessionManagerSeam(sm).runtimeSnaps.set(sid, {
-        thinking: { current: 'low', available: ['low', 'medium', 'high', 'max'] },
-      });
-      sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.started', turnId: 1 });
+        const meta = makeTestSessionMeta(sid, engine, {
+          cwd: '',
+          chatMode: 'chat',
+          modelId: 'default',
+          effort: 'low',
+          status: 'running',
+          ...(engine === 'acp' ? { customAcpEngineId: 'effort-test-acp' } : {}),
+        });
+        const live = createTestLiveSession(meta, {
+          adapter: makeFakeEngineAdapter({
+            prompt: async (_text, _att, effort) => {
+              promptEfforts.push(effort);
+              live.meta.status = 'idle';
+            },
+            steer: async (text) => {
+              steerTexts.push(text);
+              return true;
+            },
+            setModel: async (modelId) => {
+              controlCalls.push(`setModel:${modelId}`);
+            },
+            setMode: async (mode) => {
+              controlCalls.push(`setMode:${mode}`);
+            },
+          }),
+          adapterLastUsedAt: Date.now(),
+        });
+        sessionManagerSeam(sm).sessions.set(sid, live);
+        sessionManagerSeam(sm).runtimeSnaps.set(sid, {
+          thinking: { current: 'low', available: ['low', 'medium', 'high', 'max'] },
+        });
+        sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.started', turnId: 1 });
 
-      // 1) 回合进行中改 effort → 只改 meta.effort 与 session.meta 广播，零 wire 调用
-      sm.setEffort(sid, 'high');
-      expect(live.meta.effort).toBe('high');
-      expect(promptEfforts, `${engine}: setEffort 不得立即触发 prompt`).toEqual([]);
-      expect(controlCalls, `${engine}: setEffort 不得在途触发 setModel/setMode`).toEqual([]);
-      sessionManagerSeam(sm).flushBatchNow();
-      expect(
-        events.some((e) => e.sessionId === sid && e.event.type === 'session.meta' && e.event.patch.effort === 'high'),
-        engine,
-      ).toBe(true);
+        // 1) 回合进行中改 effort → 无 EffortSyncable 时只改 meta.effort 与 session.meta 广播，返 next-turn，零额外控制帧
+        await expect(sm.setEffort(sid, 'high')).resolves.toBe('next-turn');
+        expect(live.meta.effort).toBe('high');
+        expect(promptEfforts, `${engine}: setEffort 不得立即触发 prompt`).toEqual([]);
+        expect(controlCalls, `${engine}: setEffort 不得在途触发 setModel/setMode`).toEqual([]);
+        sessionManagerSeam(sm).flushBatchNow();
+        expect(
+          events.some((e) => e.sessionId === sid && e.event.type === 'session.meta' && e.event.patch.effort === 'high'),
+          engine,
+        ).toBe(true);
 
-      // 2) 回合进行中 steer → 只走 adapter.steer，不携带也不会重新派发 effort
-      sm.setEffort(sid, 'max');
-      const steered = await sm.steer(sid, 'keep going', undefined, `steer-${engine}`);
-      expect(steered, engine).toBe(true);
-      expect(steerTexts, engine).toEqual(['keep going']);
-      expect(promptEfforts, `${engine}: steer 不得触发 prompt`).toEqual([]);
-      expect(controlCalls, `${engine}: steer 不得触发 setModel/setMode`).toEqual([]);
+        // 2) 回合进行中 steer → 只走 adapter.steer，不携带也不会重新派发 effort
+        await expect(sm.setEffort(sid, 'max')).resolves.toBe('next-turn');
+        const steered = await sm.steer(sid, 'keep going', undefined, `steer-${engine}`);
+        expect(steered, engine).toBe(true);
+        expect(steerTexts, engine).toEqual(['keep going']);
+        expect(promptEfforts, `${engine}: steer 不得触发 prompt`).toEqual([]);
+        expect(controlCalls, `${engine}: steer 不得触发 setModel/setMode`).toEqual([]);
 
-      // 3) 运行中排队消息（不显式传 effort）→ 回合结束转 idle 后由 outbox 自动读取 meta.effort('max') 出队
-      sm.outboxEnqueue({ sessionId: sid, text: 'queued next turn' });
-      sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
-      sessionManagerSeam(sm).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
-      await vi.advanceTimersByTimeAsync(600);
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
-      expect(promptEfforts, `${engine}: outbox 出队应自动读取 meta.effort`).toEqual(['max']);
+        // 3) 运行中排队消息（不显式传 effort）→ 回合结束转 idle 后由 outbox 自动读取 meta.effort('max') 出队
+        sm.outboxEnqueue({ sessionId: sid, text: 'queued next turn' });
+        sessionManagerSeam(sm).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+        sessionManagerSeam(sm).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
+        await vi.advanceTimersByTimeAsync(600);
+        for (let i = 0; i < 10; i += 1) await Promise.resolve();
+        expect(promptEfforts, `${engine}: outbox 出队应自动读取 meta.effort`).toEqual(['max']);
 
-      // 4) 回合出错挂起 turnRetry 后再切 effort('medium') → 自动重试读取最新 meta.effort
-      sessionManagerSeam(sm).turnError.set(sid, {
-        turnId: 2,
-        source: 'provider',
-        message: '503 Service Unavailable',
-      });
-      sessionManagerSeam(sm).handleTurnEndedRetry(sid, {
-        type: 'turn.ended',
-        turnId: 2,
-        stopReason: 'error',
-      });
-      expect(sm.retryChainFor(sid)?.get()?.phase).toBe('waiting');
-      sm.setEffort(sid, 'medium');
-      await vi.advanceTimersByTimeAsync(1_100);
-      expect(promptEfforts, `${engine}: turnRetry 应读取最新 meta.effort`).toEqual(['max', 'medium']);
-      sessionManagerSeam(sm).cancelTurnRetry(sid, 'user-cancel', false);
+        // 4) 回合出错挂起 turnRetry 后再切 effort('medium') → 自动重试读取最新 meta.effort
+        sessionManagerSeam(sm).turnError.set(sid, {
+          turnId: 2,
+          source: 'provider',
+          message: '503 Service Unavailable',
+        });
+        sessionManagerSeam(sm).handleTurnEndedRetry(sid, {
+          type: 'turn.ended',
+          turnId: 2,
+          stopReason: 'error',
+        });
+        expect(sm.retryChainFor(sid)?.get()?.phase).toBe('waiting');
+        await expect(sm.setEffort(sid, 'medium')).resolves.toBe('next-turn');
+        await vi.advanceTimersByTimeAsync(1_100);
+        expect(promptEfforts, `${engine}: turnRetry 应读取最新 meta.effort`).toEqual(['max', 'medium']);
+        sessionManagerSeam(sm).cancelTurnRetry(sid, 'user-cancel', false);
+      }
+    } finally {
+      vi.useRealTimers();
+      await customAcpProfileStore.delete('effort-test-acp').catch(() => undefined);
     }
   });
 });
 
 describe('思考深度（effort）全 8 引擎真适配层一致性契约（P1-8）', () => {
   it.each(ENGINE_IDS)(
-    '真实 %s 适配层在回合发送时携带目标思考档位且不违背 next-turn',
+    '真实 %s 适配层在途 setEffort 行为与 effortSwitchEffect 真源一致，且后续回合携带目标思考档位',
     async (engine) => {
       await EFFORT_ADAPTER_CONFORMANCE[engine]();
     },

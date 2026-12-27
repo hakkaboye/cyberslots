@@ -33,6 +33,11 @@ export interface StreamRenderContext {
   /** 各回合预估费用（键 = turn_end 消息 id，主进程算价；useTurnCosts 取回）。
    *  **身份必须稳定**（同上）。 */
   turnCosts?: Record<string, RemoteTurnUsageCost>;
+  /** 各回合对应的首个用户提问 ID（键 = turn_end 消息 id；仅主会话 work 模式且有 createdAt 时注入）。
+   *  **身份必须稳定**（同上）。 */
+  turnPromptIds?: Map<string, string>;
+  /** 点击本轮文件变更条目打开只读快照 diff 抽屉。 */
+  onOpenTurnChangeDiff?: (target: { messageId: string; path: string }) => void;
   onToast?: (text: string) => void;
   /** 流内 Waiting 行 / 提问记录行点击定位审批卡（不传则行不可点，只留记录）。 */
   onOpenApproval?: (requestId: string) => void;

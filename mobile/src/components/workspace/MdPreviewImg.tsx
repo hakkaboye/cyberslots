@@ -17,12 +17,14 @@ export interface MdPreviewImgProps extends ImgHTMLAttributes<HTMLImageElement> {
   docPath: string;
   sessionId: string;
   refreshKey: number | string;
+  onImageClick?: (resolvedUrl: string) => void;
 }
 
 export const MdPreviewImg = memo(function MdPreviewImg({
   docPath,
   sessionId,
   refreshKey,
+  onImageClick,
   ...props
 }: MdPreviewImgProps): JSX.Element | null {
   const loadLocalImage = useCallback(
@@ -39,6 +41,7 @@ export const MdPreviewImg = memo(function MdPreviewImg({
       docPath={docPath}
       cacheScope={`${sessionId}|${refreshKey}`}
       loadLocalImage={loadLocalImage}
+      onImageClick={onImageClick}
     />
   );
 });

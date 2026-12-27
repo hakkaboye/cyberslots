@@ -11,7 +11,14 @@ function feedTool(toolEvents: OpencodeToolEvents, type: string, data: Record<str
   const decoded = decodeOpencodeInboundSse({ type, data });
   if (decoded.event.kind === 'tool') toolEvents.onDecodedToolEvent(decoded.event.event);
 }
-function createHarness(opts: { bgSettled?: boolean; turnActive?: boolean } = {}) {
+function createHarness(
+  opts: {
+    bgSettled?: boolean;
+    turnActive?: boolean;
+    cwd?: string;
+    cleanTitle?: 'always' | 'execute-only' | 'never';
+  } = {},
+) {
   const events: EngineEvent[] = [];
   const held: string[] = [];
   const released: string[] = [];
@@ -21,7 +28,8 @@ function createHarness(opts: { bgSettled?: boolean; turnActive?: boolean } = {})
 
   const toolCards = new ToolCardController({
     emit: (ev) => events.push(ev),
-    cleanTitle: 'never',
+    ...(opts.cwd ? { getCwd: () => opts.cwd } : {}),
+    cleanTitle: opts.cleanTitle ?? 'never',
     settledGuard: true,
   });
 
@@ -162,5 +170,147 @@ describe('OpencodeToolEvents', () => {
       metadata: { sessionID: 'child_ok', status: 'completed', exit: 1 },
     });
     expect(h.subSettled.at(-1)).toMatchObject({ callId: 'call_sub_ok', failed: false });
+  });
+
+  it('strips leading cd <cwd> only on execute cards when configured with getCwd and execute-only policy', () => {
+    const h = createHarness({ cwd: '/repo', cleanTitle: 'execute-only' });
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_same_cwd',
+      name: 'bash',
+      input: { command: 'cd /repo && npm test' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_same_cwd',
+      title: 'npm test',
+      content: { command: 'cd /repo && npm test' },
+    });
+
+    // shell 终态 output 写入 content.text，开卡 content.command 原文必须保留
+    feedTool(h.toolEvents, 'session.tool.success', {
+      id: 'call_same_cwd',
+      content: [{ type: 'text', text: 'ALL PASSED' }],
+      metadata: { exit: 0 },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_same_cwd',
+      title: 'npm test',
+      status: 'completed',
+      content: { command: 'cd /repo && npm test', text: 'ALL PASSED' },
+    });
+
+    // shell 同时带 description + command（即使 session.tool.called 省略 name）仍优先取 command
+    feedTool(h.toolEvents, 'session.tool.input.started', {
+      id: 'call_desc_cmd',
+      name: 'shell',
+    });
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_desc_cmd',
+      input: { description: 'cd /repo && 描述文本', command: 'cd /repo && git status' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_desc_cmd',
+      title: 'git status',
+      content: { command: 'cd /repo && git status' },
+    });
+
+    // 代码沙盒 execute 工具（input.code）仍归 toolKind: 'other'，不被误认作 shell
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_exec_sandbox',
+      name: 'execute',
+      input: { code: 'return 1;' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_exec_sandbox',
+      toolKind: 'other',
+      title: 'execute',
+    });
+
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_other_cwd',
+      name: 'bash',
+      input: { command: 'cd /tmp && npm test' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_other_cwd',
+      title: 'cd /tmp && npm test',
+    });
+
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_read',
+      name: 'read',
+      input: { path: 'cd /repo && file.txt' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_read',
+      title: 'cd /repo && file.txt',
+    });
+
+    // 仅含空白 command 时回落 description，且无有效 command 的人写 description 不被当命令清洗
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_desc_only',
+      name: 'shell',
+      input: { command: '   ', description: 'cd /repo && 人工描述' },
+    });
+    expect(h.events.at(-1)).toMatchObject({
+      toolCallId: 'call_desc_only',
+      title: 'cd /repo && 人工描述',
+    });
+    const descOnlyEv = h.events.at(-1);
+    if (descOnlyEv?.type === 'tool.upsert') {
+      expect(descOnlyEv.content?.command).toBeUndefined();
+    }
+
+    // 空字符串 command 不得写入 content.command: ''
+    feedTool(h.toolEvents, 'session.tool.called', {
+      id: 'call_empty_cmd',
+      name: 'shell',
+      input: { command: '', description: '空命令描述' },
+    });
+    const emptyCmdEv = h.events.at(-1);
+    expect(emptyCmdEv?.type).toBe('tool.upsert');
+    if (emptyCmdEv?.type === 'tool.upsert') {
+      expect(emptyCmdEv.content?.command).toBeUndefined();
+      expect(emptyCmdEv.title).toBe('空命令描述');
+    }
+
+    // session.moved 更新 cwd 后终态 settle 不重洗已开卡标题
+    let dynamicCwd = '/repo';
+    const movedEvents: EngineEvent[] = [];
+    const movedCards = new ToolCardController({
+      emit: (ev) => movedEvents.push(ev),
+      getCwd: () => dynamicCwd,
+      cleanTitle: 'execute-only',
+      settledGuard: true,
+    });
+    const movedToolEvents = new OpencodeToolEvents({
+      getSessionId: () => 'ses_1',
+      getTurnId: () => 1,
+      isTurnActive: () => true,
+      toolCards: movedCards,
+      holdTool: () => undefined,
+      releaseTool: () => undefined,
+      emitPlanUpdate: () => undefined,
+      captureSubagentPrompt: () => undefined,
+      isBgSettled: () => false,
+      onSubagentProgress: () => undefined,
+      onSubagentCalled: () => false,
+      onSubagentSettled: () => undefined,
+    });
+    feedTool(movedToolEvents, 'session.tool.called', {
+      id: 'call_moved',
+      name: 'shell',
+      input: { command: 'cd /repo && echo hi' },
+    });
+    dynamicCwd = '/other';
+    feedTool(movedToolEvents, 'session.tool.success', {
+      id: 'call_moved',
+      content: [{ type: 'text', text: 'hi' }],
+      metadata: { exit: 0 },
+    });
+    const movedEndEv = movedEvents.at(-1);
+    expect(movedEndEv?.type).toBe('tool.upsert');
+    if (movedEndEv?.type === 'tool.upsert') {
+      expect(movedEndEv.title).toBe('echo hi');
+    }
   });
 });

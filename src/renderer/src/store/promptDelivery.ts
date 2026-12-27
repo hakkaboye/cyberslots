@@ -12,6 +12,8 @@
  *    轻量 Toast；空闲且队空 → `sendPromptTo`（失败走错误 Toast）。
  */
 
+import { resolveTrustTargetCwd } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
 import {
   AUTOMATED_PROMPT_BLOCKED,
   isAutomatedPromptOrigin,
@@ -39,7 +41,10 @@ export interface PromptInFlightFlags {
 }
 
 export interface PromptDeliveryState {
-  sessions: ReadonlyArray<Pick<SessionMeta, 'id' | 'status' | 'archived'> & Partial<Pick<SessionMeta, 'engine' | 'cwd'>>>;
+  sessions: ReadonlyArray<
+    Pick<SessionMeta, 'id' | 'status' | 'archived'> &
+      Partial<Pick<SessionMeta, 'engine' | 'cwd' | 'chatMode' | 'customAcpEngineId'>>
+  >;
   sending?: Record<string, boolean>;
   dispatching?: Record<string, boolean>;
   dispatchAcked?: Record<string, boolean>;
@@ -222,12 +227,16 @@ export async function deliverOrQueuePromptImpl(
     }
     if (msg.includes('UNTRUSTED_WORKSPACE')) {
       const m = get().sessions.find((x) => x.id === sessionId);
-      if (m?.cwd && m.engine) {
-        useTrustStore.getState().requestTrust({
-          engine: m.engine as EngineId,
-          cwd: m.cwd,
-          resume: () => deliverOrQueuePromptImpl(get, sessionId, opts).then(() => undefined),
-        });
+      if (m?.engine) {
+        const targetCwd = resolveTrustTargetCwd(m.engine as EngineId, m.chatMode, m.cwd);
+        if (targetCwd) {
+          useTrustStore.getState().requestTrust({
+            engine: m.engine as EngineId,
+            cwd: targetCwd,
+            ...(isCustomAcpEngine(m.engine) && m.customAcpEngineId ? { profileId: m.customAcpEngineId } : {}),
+            resume: () => deliverOrQueuePromptImpl(get, sessionId, opts).then(() => undefined),
+          });
+        }
       }
       return 'blocked';
     }

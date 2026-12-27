@@ -155,16 +155,24 @@ async function renderPage(settings: PublicSettings): Promise<HTMLDivElement> {
   roots.push(root);
   await act(async () => root.render(<SettingsPage />));
   await flush();
+  // 与桌面同步：「输入框功能区设置」已从「通用」移入「外观」分类。
+  const appearanceTab = [...host.querySelectorAll<HTMLButtonElement>('.no-scrollbar button')].find(
+    (b) => (b.textContent ?? '').trim() === '外观',
+  );
+  expect(appearanceTab).toBeTruthy();
+  await act(async () => appearanceTab!.click());
+  await flush();
   return host;
 }
 
-describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => {
-  it('不再单独出现「输入框」分类，通用页呈现展开 + 菜单、不含固定控制项且无从电脑复制', async () => {
+describe('SettingsPage · 外观内联 Option B WYSIWYG 功能区设置', () => {
+  it('不再单独出现「输入框」分类，外观页呈现展开 + 菜单、不含固定控制项且无从电脑复制', async () => {
     const host = await renderPage(baseSettings({}, true));
     const catTabs = Array.from(host.querySelectorAll('.no-scrollbar button')).map((b) =>
       (b.textContent ?? '').trim(),
     );
     expect(catTabs).not.toContain('输入框');
+    expect(catTabs).toContain('外观');
     expect(host.textContent).toContain('输入框功能区设置');
     expect(host.textContent).not.toContain('选择引擎');
     expect(host.textContent).not.toContain('从电脑复制');
@@ -255,6 +263,10 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
       mobile: { placements: { expand: 'menu' } },
       mobileActiveShortcuts: true,
     });
+    const shortcutsPill = host.querySelector<HTMLElement>('[data-composer-preview-shortcuts="on"]')!;
+    expect(shortcutsPill.className).toContain('min-w-0');
+    expect(shortcutsPill.className).toContain('overflow-hidden');
+    expect(shortcutsPill.firstElementChild?.className).toContain('px-3');
   });
 
   it('旧宿主 undefined 只读升级提示，不渲染编辑控件', async () => {
@@ -314,6 +326,7 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
 
   it('★ 输入框显示 Provider 名三态下拉与显示自定义站点地址（Host）开关写回 mobile，且 applyPublicSettingsPatch 正确处理往返', async () => {
     const host = await renderPage(baseSettings({}));
+    expect(host.querySelector('[data-composer-preview-composer="1"]')?.textContent).toContain('Claude/Sonnet');
     const modeTrigger = Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(
       (b) => b.textContent?.includes('仅多 Provider（默认）'),
     )!;
