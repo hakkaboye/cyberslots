@@ -288,6 +288,8 @@ export interface LoadTailWindowOptions extends TailRefreshOptions {
 export interface TailWindowResult {
   total: number;
   items: RemoteMessage[];
+  sessionId?: string;
+  cwd?: string;
   refreshed?: RemoteMessage[];
   remainingRefreshIds?: string[];
   stream?: RemoteStreamSnapshot;
@@ -312,6 +314,8 @@ function normalizeTailWindowResult(res: Partial<TailWindowResult> | undefined): 
   return {
     total,
     items,
+    ...(typeof res?.sessionId === 'string' && res.sessionId ? { sessionId: res.sessionId } : {}),
+    ...(typeof res?.cwd === 'string' && res.cwd ? { cwd: res.cwd } : {}),
     ...(Array.isArray(res?.refreshed) ? { refreshed: res.refreshed } : {}),
     ...(Array.isArray(res?.remainingRefreshIds) && res.remainingRefreshIds.length > 0
       ? { remainingRefreshIds: res.remainingRefreshIds }

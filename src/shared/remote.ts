@@ -2898,6 +2898,8 @@ export interface RemoteStreamSnapshot {
 export interface RemoteRaceLaneSubscribeResult {
   ok: true;
   sessionId: string | null;
+  /** 角色会话工作目录（供手机端泳道命令卡严格隐藏冗余 `cd <cwd>` 前缀）。 */
+  cwd?: string;
   stream?: RemoteStreamSnapshot;
   thinking?: RemoteStreamSnapshot;
 }

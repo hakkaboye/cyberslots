@@ -29,9 +29,11 @@ import type { RemoteMessage, RemoteRaceGroup } from '../rpc/protocol';
 import {
   acquireLaneSub,
   bumpRaceWindowEpoch,
+  getRaceLaneCwd,
   isLaneSubActive,
   isRaceTailInFlight,
   loadRaceMessagesAction,
+  raceLaneCwdKey,
   releaseLaneSub,
   type RaceMessageSliceState,
 } from './raceMessageWindow';
@@ -587,5 +589,69 @@ describe('raceMessageWindow · 乱序防护与活跃流基线种子化', () => {
     expect(await loadRaceMessagesAction(fakeClient, store.set, store.get, 'r1', 'racerA')).toBe(true);
     expect(paramsLog).toHaveLength(5);
     expect(paramsLog[4]).not.toHaveProperty('refreshSettledOnly');
+  });
+
+  it('laneCwd 按 sessionId 隔离且忽略过期乱序回包的 cwd 覆写', async () => {
+    const store = makeState();
+    let resolveOld!: (v: unknown) => void;
+    let resolveNew!: (v: unknown) => void;
+    let call = 0;
+    const fakeClient = {
+      call: () =>
+        new Promise((res) => {
+          call += 1;
+          if (call === 1) resolveOld = res;
+          else resolveNew = res;
+        }),
+    } as unknown as RpcClient;
+
+    // 请求 1 针对旧会话 sess-race-a
+    const pOld = loadRaceMessagesAction(fakeClient, store.set, store.get, 'r1', 'racerA');
+    // 重跑切到新会话 sess-race-b
+    store.set({
+      races: [{ ...store.get().races[0]!, sessions: { racerA: 'sess-race-b' } }],
+    });
+    const pNew = loadRaceMessagesAction(fakeClient, store.set, store.get, 'r1', 'racerA');
+
+    resolveNew({ total: 0, items: [], cwd: '/wt-new' });
+    await pNew;
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-b'))).toBe('/wt-new');
+
+    // 旧会话回包迟到：不得污染新会话 cwd，也不得覆盖旧键（已被 newer session 取代）
+    resolveOld({ total: 0, items: [], cwd: '/wt-old' });
+    await pOld;
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-b'))).toBe('/wt-new');
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-a'))).toBeUndefined();
+
+    // 换到新 sessionId 且新回包不含 cwd 时不得泄漏旧 cwd
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-c'))).toBeUndefined();
+
+    // 移动端尚无 sessionId 时回包不得写入无会话键 `${raceId}:${role}`
+    store.set({ races: [{ ...store.get().races[0]!, sessions: {} }] });
+    const pNoSid = loadRaceMessagesAction(
+      { call: async () => ({ total: 0, items: [], cwd: '/wt-nosid' }) } as unknown as RpcClient,
+      store.set,
+      store.get,
+      'r1',
+      'racerA',
+    );
+    await pNoSid;
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', undefined))).toBeUndefined();
+
+    // 服务端已切到新 sessionId 返回 cwd 但客户端仍在旧 sessionId 时，不得污染旧 sessionId 键
+    store.set({ races: [{ ...store.get().races[0]!, sessions: { racerA: 'sess-race-s1' } }] });
+    const pMismatch = loadRaceMessagesAction(
+      { call: async () => ({ total: 0, items: [], sessionId: 'sess-race-s2', cwd: '/wt-s2' }) } as unknown as RpcClient,
+      store.set,
+      store.get,
+      'r1',
+      'racerA',
+    );
+    await pMismatch;
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-s1'))).toBeUndefined();
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-s2'))).toBeUndefined();
+
+    bumpRaceWindowEpoch();
+    expect(getRaceLaneCwd(raceLaneCwdKey('r1', 'racerA', 'sess-race-b'))).toBeUndefined();
   });
 });
