@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { shellCommandLabel, shellCommandTitle, stripEchoedCommand } from './shellCommand';
+import { shellCommandLabel, shellCommandTitle, stripEchoedCommand, stripExactLeadingCd } from './shellCommand';
 
 const PWSh = '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe"';
 const CWD = 'D:\\ai-agent\\cyberslots';
@@ -53,6 +53,9 @@ describe('shellCommandLabel：引擎自加的 cd <cwd> 前缀', () => {
     expect(shellCommandLabel(`${PWSh} -Command "cd ${CWD}; node -e 1"`, { cwd: CWD })).toBe('node -e 1');
     expect(shellCommandLabel(`cd ${CWD}; git status -s`, { cwd: CWD })).toBe('git status -s');
     expect(shellCommandLabel(`cd ${CWD} && npm test`, { cwd: CWD })).toBe('npm test');
+    expect(shellCommandLabel(`cd ${CWD}\nnpm test`, { cwd: CWD })).toBe('npm test');
+    expect(shellCommandLabel(`cd ${CWD}  \r\n  npm test`, { cwd: CWD })).toBe('npm test');
+    expect(shellCommandLabel(`${PWSh} -Command "cd ${CWD}\necho line2"`, { cwd: CWD })).toBe('echo line2');
     // 路径写法差异（大小写 / 正反斜杠 / 尾斜杠）仍算同一个 cwd。
     expect(shellCommandLabel('cd d:/AI-AGENT/cyberslots/; ls', { cwd: CWD })).toBe('ls');
   });
@@ -220,5 +223,129 @@ describe('stripEchoedCommand：剥掉工具结果头部的命令回显段', () =
     const cmd = 'npm test';
     const text = 'npm test\nok 1\nnpm test\nok 2';
     expect(stripEchoedCommand(text, cmd)).toBe('ok 1\nnpm test\nok 2');
+  });
+});
+
+describe('stripExactLeadingCd：展开区 Command 严格剥离冗余 cd <cwd>', () => {
+  it('严格匹配各种分隔符、成对引号、连写、POSIX 根与 Windows/MSYS 等价路径', () => {
+    const posix = '/workspace/cyberslots';
+    expect(stripExactLeadingCd(`cd ${posix} && echo DIST_OK`, posix)).toEqual({ command: 'echo DIST_OK', stripped: true });
+    expect(stripExactLeadingCd(`cd ${posix}; echo DIST_OK`, posix)).toEqual({ command: 'echo DIST_OK', stripped: true });
+    expect(stripExactLeadingCd(`cd ${posix}\necho DIST_OK`, posix)).toEqual({ command: 'echo DIST_OK', stripped: true });
+    expect(stripExactLeadingCd(`  cd "${posix}/"  \r\n  echo DIST_OK`, posix)).toEqual({ command: 'echo DIST_OK', stripped: true });
+    expect(stripExactLeadingCd(`cd '${posix}' && echo a\necho b`, posix)).toEqual({ command: 'echo a\necho b', stripped: true });
+    expect(stripExactLeadingCd(`cd ${posix} && cd ${posix} && echo a`, posix)).toEqual({ command: 'echo a', stripped: true });
+    // 带空格路径（成对引号）
+    expect(stripExactLeadingCd('cd "/home/my dir/repo" && ls', '/home/my dir/repo')).toEqual({ command: 'ls', stripped: true });
+    // POSIX 3 个及以上前导斜杠按 POSIX.1-2017 等价于 /
+    expect(stripExactLeadingCd('cd /// && pwd', '/')).toEqual({ command: 'pwd', stripped: true });
+    expect(stripExactLeadingCd('cd /repo//sub && ls', '/repo/sub')).toEqual({ command: 'ls', stripped: true });
+    // 保留后续切到其他目录的 cd
+    expect(stripExactLeadingCd(`cd ${posix} && cd /tmp && ls`, posix)).toEqual({ command: 'cd /tmp && ls', stripped: true });
+    // Windows cwd：大小写不敏感、双反斜杠、MSYS 盘符、盘根与 UNC
+    expect(stripExactLeadingCd('cd /d/ai-agent/cyberslots && pnpm test', CWD)).toEqual({ command: 'pnpm test', stripped: true });
+    expect(stripExactLeadingCd('cd "D:\\\\AI-Agent\\\\CyberSlots" && pnpm test', CWD)).toEqual({ command: 'pnpm test', stripped: true });
+    expect(stripExactLeadingCd('cd /c && dir', 'C:\\')).toEqual({ command: 'dir', stripped: true });
+    expect(stripExactLeadingCd('cd "\\\\srv\\share" && dir', '\\\\srv\\share')).toEqual({ command: 'dir', stripped: true });
+    expect(stripExactLeadingCd('cd //srv/share && dir', '\\\\srv\\share')).toEqual({ command: 'dir', stripped: true });
+  });
+
+  it('任何可能改变语义或不够确定的写法一律保守不剥', () => {
+    const posix = '/workspace/cyberslots';
+    const unchanged = [
+      // 其他目录 / 大小写不同（POSIX 区分大小写） / 子目录
+      ['cd /tmp && ls', posix],
+      ['cd /workspace/CYBERSLOTS && ls', posix],
+      [`cd ${posix}/sub && ls`, posix],
+      // 裸盘符 / 盘符相对路径 / 相对 cwd / POSIX A:/ vs /a
+      ['cd D: && ls', 'D:\\'],
+      ['cd "D:" && ls', 'D:\\'],
+      ['cd D:repo && ls', 'D:\\repo'],
+      ['cd "C:\\repo" && ls', '.'],
+      ['cd "C:\\repo" && ls', 'repo'],
+      ['cd "C:\\repo" && ls', 'C:foo'],
+      ['cd A:/ && ls', '/a'],
+      // 引号内首尾空格与带空格 cwd 不得静默 trim
+      ['cd " /repo " && ls', '/repo'],
+      ['cd "/repo " && ls', '/repo'],
+      ['cd /repo && ls', '/repo '],
+      // Windows 双引号末尾奇数反斜杠（转义闭合引号）及全部未加引号反斜杠（MSYS Bash 吞反斜杠）
+      ['cd "D:\\repo\\" && ls', 'D:\\repo'],
+      ['cd "C:\\" && ls', 'C:\\'],
+      ['cd D:\\repo && ls', 'D:\\repo'],
+      ['cd \\\\srv\\share && dir', '\\\\srv\\share'],
+      // POSIX 前导双斜杠 // 与 / 或 /// 不等价
+      ['cd //workspace/cyberslots && ls', posix],
+      ['cd // && ls', '/'],
+      ['cd ///srv/share && ls', '//srv/share'],
+      ['cd "///srv/share" && ls', '\\\\srv\\share'],
+      // POSIX 下含反斜杠转义（不得把 \ 归一成 /）
+      ['cd /home/my\\ dir/repo && ls', '/home/my/ dir/repo'],
+      ['cd "/home/my\\/repo" && ls', '/home/my/repo'],
+      // POSIX cwd 为 /d/... 时不启用 Windows 盘符别名（消除 S1 残留），//srv/share 也不把 \\ 当分隔符
+      ['cd d:/ai-agent/cyberslots && ls', '/d/ai-agent/cyberslots'],
+      ['cd \\\\srv\\share && dir', '//srv/share'],
+      ['cd "\\\\srv\\share" && dir', '//srv/share'],
+      // 缺引号 / 残缺单边引号 / 外层包裹引号
+      [`cd "${posix} && ls`, posix],
+      [`"cd ${posix} && ls`, posix],
+      [`"cd ${posix} && ls"`, posix],
+      // 双引号动态展开
+      [`cd "$REPO" && ls`, '$REPO'],
+      ['cd "`pwd`" && ls', '`pwd`'],
+      // 非顺序分隔符 / 重定向 / 注释
+      [`cd ${posix} & ls`, posix],
+      [`cd ${posix} | cat`, posix],
+      [`cd ${posix} > log && ls`, posix],
+      [`cd ${posix} 2>&1 && ls`, posix],
+      [`cd ${posix} # comment\nls`, posix],
+      [`cd "${posix}" # comment && ls`, posix],
+      // 旗标 / 内建前缀 / 子壳 / 环境变量前置
+      [`cd -P ${posix} && ls`, posix],
+      [`cd -L ${posix} && ls`, posix],
+      [`builtin cd ${posix} && ls`, posix],
+      [`command cd ${posix} && ls`, posix],
+      [`(cd ${posix} && ls)`, posix],
+      [`FOO=1 cd ${posix} && ls`, posix],
+      // 剥完为空 / 缺 cwd / 解释器包装 / `$ ` 提示符
+      [`cd ${posix}`, posix],
+      [`cd ${posix} &&   `, posix],
+      [`cd ${posix} && ls`, undefined],
+      [`${PWSh} -NoProfile -Command "cd ${CWD}; npm run typecheck"`, CWD],
+      [`$ cd ${posix} && ls`, posix],
+    ] as const;
+    for (const [cmd, cwd] of unchanged) {
+      expect(stripExactLeadingCd(cmd, cwd), `${cmd} @ ${String(cwd)}`).toEqual({ command: cmd, stripped: false });
+    }
+  });
+
+  it('shellCommandTitle pathMode=strict 与 stripExactLeadingCd 同口径，label 亦拒绝尾奇数反斜杠续行', () => {
+    expect(shellCommandTitle('cd d:/repo && echo ok', { cwd: '/d/repo', pathMode: 'strict' })).toBe('cd d:/repo && echo ok');
+    expect(shellCommandTitle('cd d:/repo && echo ok', { cwd: '/d/repo', pathMode: 'label' })).toBe('echo ok');
+    expect(shellCommandTitle('cd C:\\repo\\\necho ok', { cwd: 'C:\\repo', pathMode: 'label' })).toBe('cd C:\\repo\\\necho ok');
+    expect(shellCommandTitle('cd /repo\\\necho ok', { cwd: '/repo', pathMode: 'label' })).toBe('cd /repo\\\necho ok');
+    expect(shellCommandTitle('cd D:\\repo && echo ok', { cwd: 'D:\\repo', pathMode: 'strict' })).toBe('cd D:\\repo && echo ok');
+    expect(shellCommandTitle('cd /d/repo && echo ok', { cwd: 'D:\\repo', pathMode: 'strict' })).toBe('echo ok');
+    // `///srv/share` 不得被折成 `//srv/share`
+    expect(shellCommandLabel('cd ///srv/share && ls', { cwd: '//srv/share' })).toBe('cd ///srv/share && ls');
+    // 双反斜杠末尾为偶数时正常剥离
+    expect(stripExactLeadingCd('cd "D:\\\\" && dir', 'D:\\')).toEqual({ command: 'dir', stripped: true });
+    // 空白/空引号 cwd 与 candidate 不得与 `/` 误判等
+    expect(shellCommandTitle('cd / && rm -rf x', { cwd: '   ', pathMode: 'label' })).toBe('cd / && rm -rf x');
+    expect(shellCommandTitle('cd / && rm -rf x', { cwd: '""', pathMode: 'label' })).toBe('cd / && rm -rf x');
+    expect(shellCommandTitle('cd "" && ls', { cwd: '/', pathMode: 'label' })).toBe('cd "" && ls');
+    expect(shellCommandTitle('cd / && ls', { cwd: '/', pathMode: 'label' })).toBe('ls');
+    // `cd` 后直接换行语义是 `cd` 到 HOME 再执行 `<cwd>`，不得误剥
+    expect(shellCommandTitle('cd\n/repo\necho ok', { cwd: '/repo', pathMode: 'label' })).toBe('cd\n/repo\necho ok');
+    // 不得拆碎复合分隔符 `;;` / `;&` / `;;&` / `&&&`
+    for (const cmd of [
+      'cd /repo ;; echo ok',
+      'cd /repo ;& echo ok',
+      'cd /repo ;;& echo ok',
+      'cd /repo &&& echo ok',
+    ]) {
+      expect(stripExactLeadingCd(cmd, '/repo')).toEqual({ command: cmd, stripped: false });
+      expect(shellCommandTitle(cmd, { cwd: '/repo', pathMode: 'label' })).toBe(cmd);
+    }
   });
 });
