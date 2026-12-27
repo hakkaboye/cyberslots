@@ -41,6 +41,19 @@ import { decodeAntigravityPermissionRequestFrame } from './antigravityWireDecode
 import { classifyAntigravityAcpMethod } from './dialect';
 import { agyRecord, extractAcpPermissionBody } from './dialect/wireParse';
 
+const ALLOWED_ACP_TOOL_KINDS = new Set([
+  'read',
+  'edit',
+  'delete',
+  'move',
+  'search',
+  'execute',
+  'think',
+  'fetch',
+  'switch_mode',
+  'other',
+]);
+
 export interface PendingPermission {
   requestId: string;
   resolve: (response: RequestPermissionResponse) => void;
@@ -209,8 +222,8 @@ export class AntigravityInteractionCoordinator {
     const title = str(params.toolCall.title) ?? L('需要授权', 'Permission required');
     if (this.host.isReadOnly?.() === true) {
       const toolCall = agyRecord(params.toolCall) ?? {};
-      const rawKind = typeof toolCall.kind === 'string' ? toolCall.kind : undefined;
-      const rawName = typeof toolCall.name === 'string' ? toolCall.name : undefined;
+      const rawKind = typeof toolCall.kind === 'string' && toolCall.kind.trim() ? toolCall.kind.trim() : undefined;
+      const rawName = typeof toolCall.name === 'string' && toolCall.name.trim() ? toolCall.name.trim() : undefined;
       const rawTitle = typeof toolCall.title === 'string' ? toolCall.title : undefined;
       const decision = decideReadOnlyPermissionRequest({
         ...(rawName === undefined ? {} : { toolName: rawName }),
@@ -225,11 +238,18 @@ export class AntigravityInteractionCoordinator {
           ? { outcome: { outcome: 'selected', optionId: allowOption.optionId } }
           : { outcome: { outcome: 'cancelled' } };
       }
+      const normalizedKind = rawKind?.toLowerCase();
       log.warn('session', 'read-only permission request denied', {
         sessionId: this.host.getSessionId?.() ?? requestId.slice(0, 24),
         engine: 'antigravity',
-        toolCategory: readOnlyToolCategory(rawName ?? rawTitle ?? title),
-        reason: 'tool-deny',
+        toolCategory: decision.action !== 'unknown'
+          ? decision.action
+          : readOnlyToolCategory(rawName),
+        reason: decision.reason,
+        hasToolName: Boolean(rawName),
+        toolKind: normalizedKind
+          ? (ALLOWED_ACP_TOOL_KINDS.has(normalizedKind) ? normalizedKind : 'non-standard')
+          : 'none',
       });
       const reject = options.find((o) => o.kind === 'reject_once' || o.kind === 'reject_always') ??
         options.find((o) => /reject|deny|cancel/i.test(`${o.optionId} ${o.name}`));

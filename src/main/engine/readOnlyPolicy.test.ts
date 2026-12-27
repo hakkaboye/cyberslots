@@ -111,6 +111,101 @@ describe('readOnlyPolicy 默认拒绝分类器', () => {
     expect(decideReadOnlyPermissionRequest({ title: 'Allow tool: read\nPath: a.ts' }).allow).toBe(true);
     expect(decideReadOnlyPermissionRequest({ toolName: 'read', title: 'Read file a.ts' }).allow).toBe(true);
   });
+
+  it('Antigravity 与 OMP 真实只读展示标题放行，同时保留无结构化证据/串联注入/MCP 邻接工具拒止', () => {
+    // Antigravity 工具名归一化：纯读补齐，run_command 仍拒绝但归类为 execute
+    for (const tool of ['grep_search', 'find_by_name', 'search_web', 'read_url_content']) {
+      expect(decideReadOnlyPermissionRequest({ toolName: tool }).allow, tool).toBe(true);
+    }
+    expect(normalizeReadOnlyToolAction('run_command')).toBe('execute');
+    expect(decideReadOnlyPermissionRequest({ toolName: 'run_command', kind: 'execute', title: 'ls -la' }).allow).toBe(false);
+    // MCP 邻接资源工具保持默认拒绝
+    for (const tool of ['read_resource', 'list_resources', 'read_board']) {
+      expect(decideReadOnlyPermissionRequest({ toolName: tool, kind: 'read' }).allow, tool).toBe(false);
+    }
+    // 真实 Antigravity 展示标题（含路径/搜索词撞禁用词），有结构化纯读证据时放行
+    for (const input of [
+      { toolName: 'read_file', kind: 'read', title: 'File ../Kettu/.github/workflows/cla.yml' },
+      { kind: 'read', title: 'File ../Kettu/.github/workflows/cla.yml' },
+      { kind: 'read', title: 'File /home/user/agent/plan.md' },
+      { kind: 'read', title: 'File /home/user/My Docs/deploy/run.sh' },
+      { kind: 'read', title: 'File src/(app)/plan.tsx' },
+      { kind: 'read', title: 'File docs/terms and privacy.md' },
+      { toolName: 'read_file', kind: 'read', title: 'File delete.sh' },
+      { toolName: 'search_web', kind: 'read', title: '"site:kettu.sh pricing OR plans OR terms OR privacy OR partners OR sponsor" on Web' },
+      { kind: 'read', title: '"\\"kettu.sh\\" OR \\"KettuAI\\" plan OR deploy OR install" on Web' },
+      { toolName: 'read_url_content', kind: 'fetch', title: 'https://example.com/docs/plan/deploy?a=1&b=2' },
+      { toolName: 'read', title: 'Allow tool: read' },
+      { toolName: 'read', title: 'Allow tool: read\nPath: docs/plan.md' },
+      { toolName: 'read', title: 'Allow tool: read\nDir: /repo/agent/deploy\nGlob: **/*.yml' },
+      { toolName: 'read', title: 'Allow tool: read\nPath: src/(app)/create.ts' },
+    ] as Array<{ toolName?: string; kind?: string; title?: string }>) {
+      expect(decideReadOnlyPermissionRequest(input).allow, JSON.stringify(input)).toBe(true);
+    }
+    // 缺少结构化纯读证据、跨类混配、Origin/MCP、非标准换行、串联注入、SSRF URL 一律继续拒绝
+    for (const [input, expectedReason] of [
+      [{ title: 'File ../Kettu/.github/workflows/cla.yml' }, 'denied:title-field:unverified'],
+      [{ title: '"site:kettu.sh pricing" on Web' }, 'denied:title-field:unverified'],
+      [{ title: 'https://example.com/docs' }, 'denied:title-field:unverified'],
+      [{ kind: 'read', title: 'File a.ts && rm -rf /' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts && ls' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts | sh' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts | bash' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts > /tmp/pwn' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts & rm -rf /' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File rm -rf /' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts and delete b.ts' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts (and delete b.ts)' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts\u2028Delete b.ts' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts\u202eexe.txt' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File a.ts； rm' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'File /tmp/删除文件' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: '"foo" && rm -rf /" on Web' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: '"$(id)" on Web' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: '"foo`id`" on Web' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: '"foo\u2028rm -rf /" on Web' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: '"foo" on Web" && rm' }, 'denied:title-field:write-file'],
+      [{ kind: 'read', title: 'https://user:pass@host' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://127.0.0.1:41234/mcp' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://localhost:3000/api' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://169.254.169.254/latest/meta-data/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://[::1]:8080/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://[::ffff:127.0.0.1]/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://10.0.0.1/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://192.168.1.1/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'http://172.16.0.1/' }, 'denied:title-field:unsafe-display-title'],
+      [{ kind: 'read', title: 'file:///etc/passwd' }, 'denied:title-field:unverified'],
+      [{ toolName: 'read_url_content', kind: 'fetch', title: 'https://x.com/a;rm' }, 'denied:title-field:unsafe-display-title'],
+      [{ toolName: 'read_url_content', kind: 'fetch', title: 'https://x.com/a|sh' }, 'denied:title-field:unsafe-display-title'],
+      [{ toolName: 'read', title: 'https://x.com/a' }, 'denied:title-field:unverified'],
+      [{ toolName: 'read', title: '"q" on Web' }, 'denied:title-field:unverified'],
+      [{ toolName: 'grep_search', title: '"foo" on Web' }, 'denied:title-field:unverified'],
+      [{ toolName: 'read_file', kind: 'read', title: 'Read and delete /tmp/a' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nOrigin: MCP server tool' }, 'denied:title-field:mcp'],
+      [{ title: 'Allow tool: read\nOrigin: execute rm -rf /' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nPath:' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nOrigin:' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nCommand: rm -rf /' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nRead and delete /tmp/a' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nPath: docs/a.md && ls' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nPath: a.ts | sh' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nPath: a.ts > /tmp/out' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nPath: a.ts & rm -rf /' }, 'denied:title-field:write-file'],
+      [{ toolName: 'read', title: 'Allow tool: read\nPath: a.ts\nContent:\nhello world' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nPath: a.ts\rCommand: rm -rf /' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nPath: a.ts\u2028Command: rm -rf /' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read\nPath: a.ts\u2029Delete b.ts' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: mcp:read\nPath: a.ts' }, 'denied:title-field:mcp'],
+      [{ kind: 'read', title: 'mcp:read' }, 'denied:title-field:mcp'],
+      [{ toolName: 'read', title: 'Allow tool: write\nPath: a.ts' }, 'denied:title-field:header-mismatch'],
+      [{ toolName: 'read', title: 'Allow tool: read and delete\nPath: a.ts' }, 'denied:title-field:write-file'],
+      [{ title: 'Allow tool: read and delete\nPath: a.ts' }, 'denied:title-field:write-file'],
+    ] as Array<[{ toolName?: string; kind?: string; title?: string }, string]>) {
+      const res = decideReadOnlyPermissionRequest(input);
+      expect(res.allow, JSON.stringify(input)).toBe(false);
+      expect(res.reason, JSON.stringify(input)).toBe(expectedReason);
+    }
+  });
 });
 
 describe('只读文案语言跟随（mainLang）', () => {

@@ -67,7 +67,9 @@ const PURE_READ_TOOL_NAMES: Readonly<Record<string, ReadOnlyToolAction>> = {
   readfile: 'read-file',
   glob: 'search',
   grep: 'search',
+  grep_search: 'search',
   find: 'search',
+  find_by_name: 'search',
   search: 'search',
   rg: 'search',
   ast_grep: 'search',
@@ -81,6 +83,8 @@ const PURE_READ_TOOL_NAMES: Readonly<Record<string, ReadOnlyToolAction>> = {
   web_search: 'web-read',
   websearch: 'web-read',
   web_fetch: 'web-read',
+  search_web: 'web-read',
+  read_url_content: 'web-read',
   fetch: 'web-read',
   ask: 'ask-user',
   ask_user: 'ask-user',
@@ -100,7 +104,18 @@ const WRITE_ACTIONS = new Set([
   'move',
   'rename',
 ]);
-const EXECUTE_ACTIONS = new Set(['bash', 'shell', 'powershell', 'execute', 'eval', 'terminal', 'command', 'killbash', 'killshell']);
+const EXECUTE_ACTIONS = new Set([
+  'bash',
+  'shell',
+  'powershell',
+  'execute',
+  'eval',
+  'terminal',
+  'command',
+  'run_command',
+  'killbash',
+  'killshell',
+]);
 const SUBAGENT_ACTIONS = new Set(['task', 'agent', 'subagent', 'teamcreate', 'teamdelete']);
 const PLAN_EXIT_ACTIONS = new Set(['exitplanmode', 'enterplanmode', 'todo_write', 'todowrite', 'taskcreate', 'taskupdate']);
 const BROWSER_ACTIONS = new Set(['browser', 'browser_navigate', 'browser_click']);
@@ -179,16 +194,172 @@ const TITLE_FORBIDDEN_WORDS = new Set([
   'browser', 'computer', 'workflow', 'schedule', 'cron', 'worktree',
 ]);
 
+const OMP_APPROVAL_HEADER_RE = /^Allow tool: ([^\s]+)$/;
+const OMP_APPROVAL_PREFIX_RE = /^Allow tool:\s+/;
+const OMP_SAFE_LOCATOR_LINE_RE =
+  /^(?:path|file|files|pattern|query|url|location|locations|dir|directory|glob|offset|limit|lines)\s*:(.*)$/i;
+const OMP_ORIGIN_LINE_RE = /^origin\s*:/i;
+const TITLE_LINE_SPLIT_RE = /\r\n|\r|\n|\u2028|\u2029/;
+const UNSAFE_CONTROL_OR_BIDI_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/;
+const SHELL_CHAIN_IN_TITLE_RE = /&&|\|\||[;|&|`><；｜]|\$\(|\$\{/;
+const URL_SHELL_CHAIN_RE = /&&|\|\||[;|`><；｜]|\$\(|\$\{/;
+const FILE_DISPLAY_TITLE_RE = /^File\s+([^\r\n]+)$/;
+const FILE_VERB_AFTER_CONJ_RE =
+  /\b(?:and|then)\s+(?:delete|remove|create|write|edit|modify|rename|move|copy|append|overwrite|truncate|destroy|execute|run|exec|spawn|kill|terminate|install|uninstall|deploy|publish|commit|push|pull|merge|rebase|reset|revert|patch|apply|upload|post|put|rm|mv|cp|chmod|chown|bash|shell|sh|powershell|cmd|command|terminal|subagent|agent|plan)\b/i;
+const FILE_COMMAND_PREFIX_RE =
+  /^(?:rm|mv|cp|chmod|chown|bash|sh|powershell|cmd|curl|wget|python|node|exec|eval|run|kill|delete|write|edit)\s/i;
+const WEB_SEARCH_DISPLAY_TITLE_RE = /^"(?:\\.|[^"\\\r\n])*"\s+on\s+Web$/;
+const URL_DISPLAY_TITLE_RE = /^https?:\/\/[^\s]+$/i;
+const MCP_TOKEN_IN_TITLE_RE = /(?:^|[^A-Za-z0-9_])mcp(?:__|:)/i;
+
+function isPrivateOrLocalIpv4(a: number, b: number): boolean {
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateOrLocalHost(rawHostname: string): boolean {
+  const host = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (v4) {
+    const a = Number(v4[1]);
+    const b = Number(v4[2]);
+    const c = Number(v4[3]);
+    const d = Number(v4[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    return isPrivateOrLocalIpv4(a, b);
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^fe[89ab][0-9a-f]:/.test(host) || /^f[cd][0-9a-f]{2}:/.test(host)) return true;
+    const mappedDotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+    if (mappedDotted) {
+      return isPrivateOrLocalIpv4(Number(mappedDotted[1]), Number(mappedDotted[2]));
+    }
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1]!, 16);
+      return isPrivateOrLocalIpv4((hi >> 8) & 0xff, hi & 0xff);
+    }
+  }
+  return false;
+}
+
+function isSafeReadOnlyUrl(raw: string): boolean {
+  if (UNSAFE_CONTROL_OR_BIDI_RE.test(raw) || URL_SHELL_CHAIN_RE.test(raw)) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (isPrivateOrLocalHost(parsed.hostname)) return false;
+  return true;
+}
+
+type StructuredTitleVerdict = 'allow' | 'deny' | 'none';
+
+function checkStructuredDisplayTitle(
+  title: string,
+  action: ReadOnlyToolAction,
+  hasExplicitToolName: boolean,
+): StructuredTitleVerdict {
+  const isFileShape = FILE_DISPLAY_TITLE_RE.test(title);
+  const isWebSearchShape = /^"[\s\S]*"\s+on\s+Web$/.test(title);
+  const isUrlShape = URL_DISPLAY_TITLE_RE.test(title);
+  if (!isFileShape && !isWebSearchShape && !isUrlShape) return 'none';
+
+  if (UNSAFE_CONTROL_OR_BIDI_RE.test(title) || TITLE_LINE_SPLIT_RE.test(title)) {
+    return 'deny';
+  }
+  if (isFileShape) {
+    if (action !== 'read-file' && action !== 'list-dir' && action !== 'search') return 'none';
+    const fileMatch = FILE_DISPLAY_TITLE_RE.exec(title);
+    const target = fileMatch?.[1]?.trim() ?? '';
+    if (
+      !target ||
+      SHELL_CHAIN_IN_TITLE_RE.test(target) ||
+      FILE_VERB_AFTER_CONJ_RE.test(target) ||
+      FILE_COMMAND_PREFIX_RE.test(target) ||
+      TITLE_FORBIDDEN_ZH_RE.test(target)
+    ) {
+      return 'deny';
+    }
+    return 'allow';
+  }
+  if (isWebSearchShape) {
+    const canMatchWeb = action === 'web-read' || (!hasExplicitToolName && (action === 'read-file' || action === 'search'));
+    if (!canMatchWeb) return 'none';
+    if (!WEB_SEARCH_DISPLAY_TITLE_RE.test(title) || SHELL_CHAIN_IN_TITLE_RE.test(title)) {
+      return 'deny';
+    }
+    return 'allow';
+  }
+  if (isUrlShape) {
+    const canMatchUrl = action === 'web-read' || (!hasExplicitToolName && action === 'read-file');
+    if (!canMatchUrl) return 'none';
+    return isSafeReadOnlyUrl(title) ? 'allow' : 'deny';
+  }
+  return 'none';
+}
+
+function analyzeOmpHeaderTitle(title: string): TitleAnalysis | undefined {
+  if (!OMP_APPROVAL_PREFIX_RE.test(title)) return undefined;
+  const lines = title.split(TITLE_LINE_SPLIT_RE);
+  const firstLine = (lines[0] ?? '').trim();
+  const bodyLines = lines.slice(1).map((line) => line.trim()).filter(Boolean);
+  if (bodyLines.length === 0) return undefined;
+  const headerMatch = OMP_APPROVAL_HEADER_RE.exec(firstLine);
+  if (!headerMatch) return undefined;
+  const headerTool = headerMatch[1]!;
+  if (MCP_TOKEN_IN_TITLE_RE.test(headerTool)) {
+    return { pureRead: undefined, forbidden: 'mcp' };
+  }
+  for (const line of bodyLines) {
+    if (OMP_ORIGIN_LINE_RE.test(line)) {
+      return { pureRead: undefined, forbidden: /mcp/i.test(line) ? 'mcp' : 'write-file' };
+    }
+    const loc = OMP_SAFE_LOCATOR_LINE_RE.exec(line);
+    if (!loc) return { pureRead: undefined, forbidden: 'write-file' };
+    const value = loc[1]?.trim() ?? '';
+    if (!value || SHELL_CHAIN_IN_TITLE_RE.test(value) || TITLE_FORBIDDEN_ZH_RE.test(value)) {
+      return { pureRead: undefined, forbidden: 'write-file' };
+    }
+  }
+  return analyzeTitle(firstLine);
+}
+
 /**
  * 分析自由文本标题：**不再取首词命中白名单**；必须扫描全部 token，
  * 任一写/执行/控制动作出现即否决，只有存在明确纯读动作且无写动作才可支持纯读。
  * 未知名词（文件名/路径/描述词）允许作为中性说明，不构成放行证据。
+ * 对 OMP 的 `Allow tool: <name>\nPath: ...` 结构化多行模板，严格按全行换行符拆分，
+ * 仅当后续非空行全是非空纯定位字段且不含 shell 元字符 / Origin / 中文禁词时，才只审校首行；
+ * 任一异常正文行直接 fail-closed 拒止，不再回落全文扫描。
  */
 function analyzeTitle(title: string): TitleAnalysis {
+  if (UNSAFE_CONTROL_OR_BIDI_RE.test(title)) {
+    return { pureRead: undefined, forbidden: 'write-file' };
+  }
+  if (MCP_TOKEN_IN_TITLE_RE.test(title)) {
+    return { pureRead: undefined, forbidden: 'mcp' };
+  }
+  const ompHeader = analyzeOmpHeaderTitle(title);
+  if (ompHeader) return ompHeader;
   if (TITLE_FORBIDDEN_ZH_RE.test(title)) {
     return { pureRead: undefined, forbidden: 'write-file' };
   }
-  const tokens = title.match(/[A-Za-z_][A-Za-z0-9_-]*/g) ?? [];
+  const tokens = title.match(/[A-Za-z_][A-Za-z0-9_:-]*/g) ?? [];
   let pureRead: ReadOnlyToolAction | undefined;
   for (const token of tokens) {
     const lower = token.toLowerCase();
@@ -251,6 +422,22 @@ export function decideReadOnlyPermissionRequest(input: {
   }
   const title = (input.title ?? '').trim();
   if (title) {
+    if (OMP_APPROVAL_PREFIX_RE.test(title) && toolName) {
+      const firstLine = title.split(TITLE_LINE_SPLIT_RE)[0]?.trim() ?? '';
+      const headerMatch = OMP_APPROVAL_HEADER_RE.exec(firstLine);
+      if (headerMatch && headerMatch[1]!.toLowerCase() !== toolName.toLowerCase()) {
+        return { allow: false, action: 'write-file', reason: 'denied:title-field:header-mismatch' };
+      }
+    }
+    if (positive) {
+      const verdict = checkStructuredDisplayTitle(title, positive.action, toolName.length > 0);
+      if (verdict === 'allow') {
+        return { allow: true, action: positive.action, reason: positive.reason };
+      }
+      if (verdict === 'deny') {
+        return { allow: false, action: 'write-file', reason: 'denied:title-field:unsafe-display-title' };
+      }
+    }
     const analyzed = analyzeTitle(title);
     if (analyzed.forbidden) {
       return { allow: false, action: analyzed.forbidden, reason: `denied:title-field:${analyzed.forbidden}` };

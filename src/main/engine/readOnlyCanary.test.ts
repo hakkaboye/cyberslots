@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { log } from '../log/logger';
 import { CustomAcpProfileStore } from '../config/customAcpProfileStore';
 import { CustomAcpAdapter } from './acp-custom/CustomAcpAdapter';
 import { EngineSessionPipeline } from './ir';
@@ -725,7 +726,73 @@ describe('8 引擎只读 Canary（L1/L2 独立于提示词；无审批卡/无 aw
     };
     const readResponse = await coordinator.onPermissionRequest(readReq);
     expect(readResponse).toMatchObject({ outcome: { outcome: 'selected', optionId: 'allow' } });
+    // 真实 Antigravity read_file / search_web / grep_search / find_by_name / read_url_content / run_command 形态回归
+    type AgyToolCall = RequestPermissionRequest['toolCall'] & { name?: string };
+    const allowToolCalls: AgyToolCall[] = [
+      { toolCallId: 'call-ro-agy-file', name: 'read_file', title: 'File ../Kettu/.github/workflows/cla.yml', kind: 'read', status: 'pending' },
+      { toolCallId: 'call-ro-agy-file-noname', title: 'File /repo/agent/plan.md', kind: 'read', status: 'pending' },
+      { toolCallId: 'call-ro-agy-file-blank', name: '   ', title: 'File ../Kettu/.github/FUNDING.yml', kind: 'read', status: 'pending' },
+      { toolCallId: 'call-ro-agy-web', name: 'search_web', title: '"site:kettu.sh pricing OR plan OR deploy" on Web', kind: 'read', status: 'pending' },
+      { toolCallId: 'call-ro-agy-web-escaped', title: '"\\"kettu.sh\\" OR \\"KettuAI\\" pricing OR sponsor" on Web', kind: 'read', status: 'pending' },
+      { toolCallId: 'call-ro-agy-grep', name: 'grep_search', title: 'Search files', kind: 'search', status: 'pending' },
+      { toolCallId: 'call-ro-agy-find', name: 'find_by_name', title: 'Search files', kind: 'search', status: 'pending' },
+      { toolCallId: 'call-ro-agy-url', name: 'read_url_content', title: 'https://example.com/docs/plan?a=1&b=2', kind: 'fetch', status: 'pending' },
+    ];
+    for (const toolCall of allowToolCalls) {
+      const res = await coordinator.onPermissionRequest({
+        sessionId: 'agy-ro-test',
+        toolCall,
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+      });
+      expect(res, toolCall.toolCallId).toMatchObject({ outcome: { outcome: 'selected', optionId: 'allow' } });
+    }
+    const warnSpy = vi.spyOn(log, 'warn');
+    try {
+      const denyToolCalls: AgyToolCall[] = [
+        { toolCallId: 'call-ro-agy-cmd', name: 'run_command', title: 'ls -la /tmp', kind: 'execute', status: 'pending' },
+        { toolCallId: 'call-ro-agy-pipe', title: 'File a.ts | bash', kind: 'read', status: 'pending' },
+        { toolCallId: 'call-ro-agy-mcp', title: 'mcp:read', kind: 'read', status: 'pending' },
+        { toolCallId: 'call-ro-agy-ssrf', title: 'http://127.0.0.1:41234/mcp', kind: 'read', status: 'pending' },
+        { toolCallId: 'call-ro-agy-origin', title: 'Allow tool: read\nOrigin: MCP server tool', kind: 'read', status: 'pending' },
+      ];
+      for (const toolCall of denyToolCalls) {
+        const res = await coordinator.onPermissionRequest({
+          sessionId: 'agy-ro-test',
+          toolCall,
+          options: [
+            { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+            { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+          ],
+        });
+        expect(res, toolCall.toolCallId).toMatchObject({ outcome: { outcome: 'selected', optionId: 'deny' } });
+      }
+      // 模拟上游 JSON 线网漂移：toolCall.kind 为非枚举且含路径字符串时，日志不得泄漏原值
+      const badKindRes = await coordinator.onPermissionRequest(
+        JSON.parse(
+          JSON.stringify({
+            sessionId: 'agy-ro-test',
+            toolCall: { toolCallId: 'call-ro-agy-badkind', title: 'File a.ts', kind: '/secret/path/leak', status: 'pending' },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+          }),
+        ),
+      );
+      expect(badKindRes).toMatchObject({ outcome: { outcome: 'selected', optionId: 'deny' } });
+      const denyLogs = warnSpy.mock.calls.filter((call) => call[1] === 'read-only permission request denied');
+      expect(denyLogs).toHaveLength(denyToolCalls.length + 1);
+      expect(denyLogs[0]?.[2]).toMatchObject({ toolCategory: 'execute', reason: 'denied:tool-field:denied:execute', hasToolName: true, toolKind: 'execute' });
+      expect(denyLogs[5]?.[2]).toMatchObject({ toolCategory: 'unknown', reason: 'denied:kind-field:denied:unknown-kind', hasToolName: false, toolKind: 'non-standard' });
+      expect(JSON.stringify(denyLogs[5]?.[2])).not.toContain('/secret/path/leak');
+    } finally {
+      warnSpy.mockRestore();
+    }
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'awaiting')).toBe(false);
     pipeline.dispose({ settleOpenTurn: false });
 
     const noMode = createAntigravityHarness({ promptHandler: '', omitMode: true, adapter: { readOnly: true } });
