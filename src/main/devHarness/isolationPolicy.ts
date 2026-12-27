@@ -460,7 +460,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     requireOwnedSessionRoots(channel, args[0], { sourceOnly: true });
     return;
   }
-  if (channel === IPC.worktreeCurrentBranch || channel === IPC.worktreeDeletePrecheck || channel === IPC.worktreeMergePrecheck) {
+  if (channel === IPC.worktreeCurrentBranch || channel === IPC.worktreeDeletePrecheck || channel === IPC.worktreeMergePrecheck || channel === IPC.gitSessionStatus) {
     requireOwnedSessionRoots(channel, args[0]);
     return;
   }
@@ -645,6 +645,9 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.openIn,
     IPC.fsGitStatus,
     IPC.gitBaseContent,
+    IPC.gitCommitPlan,
+    IPC.gitCommit,
+    IPC.gitPush,
     IPC.attachmentSaveTemp,
     IPC.webExternalList,
     IPC.webExternalCapture,

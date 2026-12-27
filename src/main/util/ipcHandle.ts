@@ -135,7 +135,7 @@ function summarizeArg(arg: unknown, depth = 0, allowLocator = false): unknown {
 function allowPositionalLocator(channel: string, index: number): boolean {
   if (channel === 'fs:write') return index === 0 || index === 2;
   if (channel.startsWith('session:')) return index === 0 && channel !== 'session:create';
-  if (channel.startsWith('fs:') || channel.startsWith('data-dir:') || channel.startsWith('worktree:')) return index === 0;
+  if (channel.startsWith('fs:') || channel.startsWith('data-dir:') || channel.startsWith('worktree:') || channel.startsWith('git:')) return index === 0;
   return false;
 }
 

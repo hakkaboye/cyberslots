@@ -26,6 +26,8 @@ export type SidechatGuardAction =
   | 'worktreeMigrate'
   | 'worktreeMerge'
   | 'quickCommit'
+  | 'gitCommit'
+  | 'gitPush'
   | 'planImplement'
   | 'forkSession'
   | 'forkToEngine'
@@ -201,6 +203,60 @@ export function assertNotProviderHandovering(
 ): void {
   if (isProviderHandovering?.(sessionId)) {
     throw new Error(L('会话正在切换 Provider，请稍候再试', 'Session is switching provider — please wait'));
+  }
+}
+
+/** 工作区/Git 提交窗口期拒止并发文件回退、接受或删会话（避免破坏在途检出操作）。 */
+export function assertNotWorktreeBusy(
+  busy: ReadonlySet<string> | undefined,
+  sessionId: string,
+  zh: string,
+  en: string,
+): void {
+  if (busy?.has(sessionId)) throw new Error(L(zh, en));
+}
+
+/** 变更回退/接受/撤销回退入口对称拒止 worktreeOpsBusy 与 undoingSessions。 */
+export function assertNotWorktreeOrUndoBusy(
+  busy: ReadonlySet<string> | undefined,
+  undoing: ReadonlySet<string> | undefined,
+  sessionId: string,
+  zh: string,
+  en: string,
+): void {
+  if (busy?.has(sessionId) || undoing?.has(sessionId)) throw new Error(L(zh, en));
+}
+
+/** 在 worktreeOpsBusy 互斥集合内执行异步操作（防止 await 安全闸期间与 gitCommit/merge 交错）。 */
+export async function runWithWorktreeBusySet<T>(
+  busy: Set<string> | undefined,
+  sessionId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!busy) return fn();
+  busy.add(sessionId);
+  try {
+    return await fn();
+  } finally {
+    busy.delete(sessionId);
+  }
+}
+
+/** 删会话前校验共享同一隔离区的其他会话不在执行工作区/Git 操作。 */
+export function assertSharedWorktreeIdle(
+  busy: ReadonlySet<string> | undefined,
+  sessionId: string,
+  wt: SessionMeta['worktree'],
+  sessions: ReadonlyMap<string, Pick<LiveSession, 'meta'>>,
+  sharesWorktree: (a: SessionMeta['worktree'], b: SessionMeta['worktree']) => boolean,
+  zh = '共享该隔离区的另一会话正在执行操作，结束后才能删除',
+  en = 'Another session sharing this isolated checkout is busy — wait before deleting',
+): void {
+  if (!wt || !busy) return;
+  for (const x of sessions.values()) {
+    if (x.meta.id !== sessionId && busy.has(x.meta.id) && sharesWorktree(x.meta.worktree, wt)) {
+      throw new Error(L(zh, en));
+    }
   }
 }
 

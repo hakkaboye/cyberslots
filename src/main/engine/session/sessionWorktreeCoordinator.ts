@@ -448,6 +448,7 @@ export class SessionWorktreeCoordinator {
       }
     }
 
+    return this.runWorktreeOp(s, '调整工作区', 'changing the workspace', async () => {
     let midJoinWarnings: string[] = [];
     if (s.meta.worktree && added.length > 0) {
       try {
@@ -570,6 +571,7 @@ export class SessionWorktreeCoordinator {
     });
 
     return { meta: { ...s.meta }, settings: nextSettings };
+    });
   }
 
   async worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null> {
