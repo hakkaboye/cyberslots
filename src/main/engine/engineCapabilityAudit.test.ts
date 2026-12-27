@@ -258,7 +258,9 @@ describe('commandCatalog · 负锚点（emulated 引擎不得有原生拉取方�
 
   it('★ 合成 Harness scriptedAdapter 跳过能力漂移审计，避免每次冷启误报 9 条告警', () => {
     const record = vi.fn();
-    const synthetic = { [Symbol.for('cyberslots.syntheticHarnessAdapter')]: true } as unknown as EngineAdapter;
+    const synthetic = Object.assign(makeFakeEngineAdapter(), {
+      [Symbol.for('cyberslots.syntheticHarnessAdapter')]: true,
+    });
     const findings = auditAdapterCapabilities('kimi', synthetic, { record, seen: () => false, markSeen: () => undefined });
     expect(findings).toEqual([]);
     expect(record).not.toHaveBeenCalled();
