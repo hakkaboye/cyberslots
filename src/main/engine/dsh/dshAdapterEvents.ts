@@ -35,6 +35,7 @@ import {
   decodeDshToolCallFrame,
   decodeDshToolResultFrame,
 } from './dshWireDecoder';
+import type { DshJobRuntime } from './DshJobRuntime';
 import type { DshWorkflowCoordinator } from './dshWorkflowRun';
 import {
   assistantChunkKeyOf,
@@ -74,6 +75,8 @@ const DSH_WIRE_TYPE_BY_KIND: Partial<Record<DshNormalizedEvent['kind'], string>>
   workflowAgentStart: 'tool-workflow/agent-start',
   workflowAgentEnd: 'tool-workflow/agent-end',
   workflowRunEnd: 'tool-workflow/run-end',
+  jobRegistered: 'job/registered',
+  jobSettled: 'job/settled',
 };
 
 /**
@@ -389,6 +392,7 @@ export interface DshEventHost {
   openSubagentCard(callId: string, name: string, args: string): void;
   attachSubagentCatalog(childId: string, label: string | undefined, mode: string, name?: string): void;
   readonly subagentRuntime: DshSubagentRuntime;
+  readonly jobRuntime: DshJobRuntime;
   readonly workflow: DshWorkflowCoordinator;
   isWorkflowTool(name: string): boolean;
   readonly compaction: DshCompaction;
@@ -591,6 +595,8 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       // 收不到就等于那张卡永远转圈。按 summary 里的 `[status: …]` 收卡。
       if (evt.sourceKind === 'tool-jobs' && evt.sourceSummary) {
         host.subagentRuntime.settleJobNotice(evt.sourceSummary, evt.text);
+        // 通用后台作业（bash 等）同形通知：`job/settled` 之外的独立结算路径，重复结算幂等。
+        host.jobRuntime.settleNotice(evt.text);
       }
       // 续跑轮次推进（source.kind='goal'）：goal/change **不**随轮次提交，
       // 这是唯一的实时轮次信号。整份快照 + 新轮次发出，不触碰 status
@@ -718,6 +724,12 @@ export function dispatchDshEvent(host: DshEventHost, evt: DshNormalizedEvent): v
       return;
     case 'workflowRunEnd':
       host.workflow.onWorkflowRunEnd(evt);
+      return;
+    case 'jobRegistered':
+      host.jobRuntime.register(evt);
+      return;
+    case 'jobSettled':
+      host.jobRuntime.settle(evt);
       return;
     case 'usage':
       host.markLiveUsageSeen();
