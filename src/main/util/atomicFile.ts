@@ -93,10 +93,10 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
 
 /** 异步原子写：与 sync 同口径（tmp → rename + Windows 占用退避），退避用 await 不阻塞事件循环。
  *  tmp 路径同样按次唯一（见 uniqueTmp 注释：共用 `${file}.tmp` 会让并发写互相吃掉）。 */
-export async function writeFileAtomic(file: string, data: string): Promise<void> {
+export async function writeFileAtomic(file: string, data: string, opts?: { mode?: number }): Promise<void> {
   const tmp = uniqueTmp(file);
   try {
-    await fsp.writeFile(tmp, data, 'utf8');
+    await fsp.writeFile(tmp, data, opts?.mode !== undefined ? { encoding: 'utf8', mode: opts.mode } : 'utf8');
     await renameWithRetry(tmp, file);
   } catch (err) {
     try {
@@ -108,8 +108,8 @@ export async function writeFileAtomic(file: string, data: string): Promise<void>
   }
 }
 
-export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
-  await writeFileAtomic(file, JSON.stringify(value, null, 2));
+export async function writeJsonAtomic(file: string, value: unknown, opts?: { mode?: number }): Promise<void> {
+  await writeFileAtomic(file, JSON.stringify(value, null, 2), opts);
 }
 
 const STREAM_WRITE_CHUNK_BYTES = 64 * 1024;
@@ -180,6 +180,83 @@ export async function writeJsonArrayStringsAtomic(
     await renameWithRetry(tmp, file);
     const renameMs = performance.now() - tRename0;
     return { bytes: totalBytes, tmpWriteMs, renameMs };
+  } catch (err) {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+const EXTERNAL_STREAM_BUF_BYTES = 256 * 1024;
+
+/**
+ * 外部 Buffer 流式原子写 JSON 数组（支持自描述对象包装 `{ prefix, suffix }` 与可选 `fsync`）：
+ * 预分配单个 256 KiB 外部 Buffer 槽，逐条 `JSON.stringify` 后直接编码/分片写入并立刻释放 JS 字符串，
+ * 避免生成整包大字符串或整份 `itemsJson: string[]` 数组驻留 V8 堆。默认 `fsync = false`（与旧路径同速）。
+ */
+export async function writeJsonArrayAtomic(
+  file: string,
+  items: readonly unknown[],
+  opts?: { prefix?: string; suffix?: string; fsync?: boolean },
+): Promise<{ bytes: number; stringifyMs: number; tmpWriteMs: number; renameMs: number }> {
+  const tmp = uniqueTmp(file);
+  const slot = Buffer.allocUnsafe(EXTERNAL_STREAM_BUF_BYTES);
+  let pos = 0;
+  let totalBytes = 0;
+  let stringifyMs = 0;
+  const tWrite0 = performance.now();
+  let fh: fsp.FileHandle | undefined;
+  try {
+    fh = await fsp.open(tmp, 'w');
+    const activeFh = fh;
+    const flushSlot = async (): Promise<void> => {
+      if (pos === 0) return;
+      totalBytes += await writeAllBuffer(activeFh, slot.subarray(0, pos));
+      pos = 0;
+    };
+    const writeString = async (str: string): Promise<void> => {
+      if (str.length === 0) return;
+      const byteLen = Buffer.byteLength(str, 'utf8');
+      if (byteLen <= slot.length) {
+        if (pos + byteLen > slot.length) await flushSlot();
+        pos += slot.write(str, pos, byteLen, 'utf8');
+        return;
+      }
+      await flushSlot();
+      const big = Buffer.from(str, 'utf8');
+      for (let off = 0; off < big.length; off += EXTERNAL_STREAM_BUF_BYTES) {
+        const end = Math.min(big.length, off + EXTERNAL_STREAM_BUF_BYTES);
+        totalBytes += await writeAllBuffer(activeFh, big.subarray(off, end));
+      }
+    };
+    const writeAsciiByte = async (b: number): Promise<void> => {
+      if (pos >= slot.length) await flushSlot();
+      slot[pos] = b;
+      pos += 1;
+    };
+
+    if (opts?.prefix) await writeString(opts.prefix);
+    await writeAsciiByte(0x5b); // '['
+    for (let i = 0; i < items.length; i += 1) {
+      if (i > 0) await writeAsciiByte(0x2c); // ','
+      const ts = performance.now();
+      const json = JSON.stringify(items[i]) ?? 'null';
+      stringifyMs += performance.now() - ts;
+      await writeString(json);
+    }
+    await writeAsciiByte(0x5d); // ']'
+    if (opts?.suffix) await writeString(opts.suffix);
+    await flushSlot();
+    if (opts?.fsync) await activeFh.sync();
+    await activeFh.close();
+    fh = undefined;
+    const tmpWriteMs = performance.now() - tWrite0;
+    const tRename0 = performance.now();
+    await renameWithRetry(tmp, file);
+    const renameMs = performance.now() - tRename0;
+    return { bytes: totalBytes, stringifyMs, tmpWriteMs, renameMs };
   } catch (err) {
     if (fh) {
       await fh.close().catch(() => undefined);
