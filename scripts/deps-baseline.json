@@ -1,5 +1,9 @@
 {
-  "violations": [],
+  "violations": [
+    "D17|src/main/infra/turnSettle.ts->src/main/engine/ir/protocolProfile.ts",
+    "D17|src/main/infra/turnSettle.ts->src/main/engine/ir/turnSettlementKernel.ts",
+    "D17|src/main/infra/turnSettle.ts->src/main/engine/session/commandCausality.ts"
+  ],
   "cycles": [],
   "history": [
     {
@@ -103,6 +107,12 @@
       "reason": "Clear remaining 11 D13 IPC/Composer direct engine imports via plugin ports and ComposerAccountSlot; zero out deps-baseline",
       "added": 0,
       "removed": 11
+    },
+    {
+      "date": "2026-12-26",
+      "reason": "Add D16 (util-leaf) and D17 (infra-leaf) rules; record 3 preexisting turnSettle->engine historical edges (builtinMcpHttpGateway->SessionMcpRouter cleared via McpGatewayAuthorizer DIP)",
+      "added": 3,
+      "removed": 0
     }
   ]
 }
