@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -79,9 +79,13 @@ async function initRepo(path: string): Promise<void> {
 
 async function createDesktopWorkspace(harness: Harness, title: string, planMode = false): Promise<{ source: SessionMeta; repoA: string; repoB: string }> {
   const nonce = crypto.randomUUID();
-  const repoA = join(harness.paths.sandboxDir, `wt-${nonce}-a`);
-  const repoB = join(harness.paths.sandboxDir, `wt-${nonce}-b`);
-  await Promise.all([initRepo(repoA), initRepo(repoB)]);
+  const rawRepoA = join(harness.paths.sandboxDir, `wt-${nonce}-a`);
+  const rawRepoB = join(harness.paths.sandboxDir, `wt-${nonce}-b`);
+  await Promise.all([initRepo(rawRepoA), initRepo(rawRepoB)]);
+  // Windows runner 的 CS_DEV_HOME 可能是 8.3 短路径；主进程建会话前会 realpath，
+  // 信任记录必须写同一物理路径，否则 pathKeyOf 精确匹配会判 UNTRUSTED_WORKSPACE。
+  const repoA = await realpath(rawRepoA);
+  const repoB = await realpath(rawRepoB);
   const created = await harness.api('workspaceCreate', { folders: [repoA, repoB] });
   await harness.api('trustConfirm', { engine: 'kimi', cwd: repoA });
   await harness.api('trustConfirm', { engine: 'kimi', cwd: repoB });
@@ -289,9 +293,12 @@ describe('E2E 手机端多目录 Worktree 入口', () => {
       await mobileDown({ profile: paths.profile });
       const instance = await upProfile(paths, { withRemote: true, fresh: true });
       const nonce = crypto.randomUUID();
-      const repoA = join(paths.sandboxDir, `mobile-wt-${nonce}-a`);
-      const repoB = join(paths.sandboxDir, `mobile-wt-${nonce}-b`);
-      await Promise.all([initRepo(repoA), initRepo(repoB)]);
+      const rawRepoA = join(paths.sandboxDir, `mobile-wt-${nonce}-a`);
+      const rawRepoB = join(paths.sandboxDir, `mobile-wt-${nonce}-b`);
+      await Promise.all([initRepo(rawRepoA), initRepo(rawRepoB)]);
+      // 与桌面场景同口径：信任记录与 sessionCreate 必须使用同一物理（realpath）路径。
+      const repoA = await realpath(rawRepoA);
+      const repoB = await realpath(rawRepoB);
       const title = `Mobile clean multiroot ${nonce}`;
       const result = await mobileUp({
         profile: paths.profile,
