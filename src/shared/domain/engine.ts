@@ -66,8 +66,9 @@ export interface SubagentApplyStatus {
   degraded?: boolean;
   /** 降级成因（两端据此给不同文案，绝不笼统说「未应用」）：
    *  - external：kimi 复用了用户自跑的 web 实例，配置根本写不进去；
-   *  - residual：用户改回「跟随引擎默认」，但引擎侧残留的 [secondary_model] 删不掉
-   *    （POST /config 是 merge 语义），子代理仍绑定残留模型 —— 显示≠实际的现场。 */
+   *  - residual：用户改回「跟随引擎默认」，但引擎侧仍留着 [secondary_model]（可能是本应用
+   *    早先写下的残留，也可能是用户手写的候选池 —— 本端刻意不自动清段），子代理仍绑定
+   *    该配置 —— 显示≠实际的现场。 */
   degradedReason?: 'external' | 'residual';
   /** 最近一次下发的证据档（ack = 引擎回执 / assumed = 未回执或被拒，只算已投递）：
    *  两端据此区分「确认生效」与「按投递处理」，绝不把投递当生效。 */
