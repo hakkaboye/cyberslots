@@ -259,12 +259,13 @@ describe('三处接线同源：package / 调度器 / CI', () => {
     expect(listed).toContain('platform: L1[platform]');
   });
 
-  it('CI 保留三条 Windows lane，并新增双 OS platform 矩阵（无 continue-on-error）', () => {
+  it('CI 保留 Windows 全量与独立 E2E lane，并维持三 OS platform 矩阵（无 continue-on-error）', () => {
     const yml = readSource('.github/workflows/ci.yml');
-    // 全量仍 Windows：三条原 lane 的 runner 与聚合调用都不得漂移。
+    // 全量与活体 E2E 仍跑 Windows：各 lane 的 runner 与聚合调用都不得漂移。
     for (const [job, lane] of [
       ['static', 'static'],
       ['test', 'behavior'],
+      ['e2e', 'e2e'],
       ['coverage', 'coverage'],
     ] as const) {
       const block = stripYamlComments(jobBlock(yml, job));
@@ -279,7 +280,7 @@ describe('三处接线同源：package / 调度器 / CI', () => {
     expect(platform).toContain('matrix:');
     expect(platform).toContain('os: [windows-latest, ubuntu-latest, macos-latest]');
     expect(platform).toContain('runs-on: ${{ matrix.os }}');
-    // 安装口与三条 Windows lane 同一份 Node/npm 参数。
+    // 安装口与 Windows lane 同一份 Node/npm 参数。
     expect(platform).toContain('node-version: ${{ env.NODE_VERSION }}');
     expect(platform).toContain('npm ci ${{ env.NPM_CI_FLAGS }}');
     expect(platform).toContain('node scripts/run-gates.mjs platform');
@@ -288,7 +289,7 @@ describe('三处接线同源：package / 调度器 / CI', () => {
     expect(stripYamlComments(yml)).not.toContain('continue-on-error');
 
     const aggregate = stripYamlComments(jobBlock(yml, 'all-checks-passed'));
-    expect(aggregate).toContain('needs: [static, test, coverage, platform]');
+    expect(aggregate).toContain('needs: [static, test, e2e, coverage, platform]');
   });
 
   it('test/tsconfig.json 纳入本契约与平台入口测试（否则结构断言从不被类型检查）', () => {

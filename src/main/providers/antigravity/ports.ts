@@ -90,6 +90,7 @@ export interface AntigravityRecoveryPoolPort {
   isLoggedOut?(slot: AntigravityAccountSlotId): boolean;
   isAuthBlocked?(slot: AntigravityAccountSlotId): boolean;
   isSlotUsable?(slot: AntigravityAccountSlotId): boolean;
+  isAutoSwitchExcluded?(slot: AntigravityAccountSlotId): boolean;
   hasRestrictedSlot?(): boolean;
   pickUsableSlot?(options?: {
     excludeSlot?: AntigravityAccountSlotId;

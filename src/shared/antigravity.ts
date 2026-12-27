@@ -300,6 +300,8 @@ export interface AntigravityAccountView {
   usageModels?: Partial<Record<AntigravityQuotaChannel, string[]>>;
   /** 本进程已实测返回 model-unavailable 的归一化模型 key。 */
   unavailableModels?: string[];
+  /** true = 自动切号与自动选槽时略过该账号，仅允许手动切换（不影响手动选槽与允许自动切出）。 */
+  skipAutoSwitch?: boolean;
 }
 
 export interface AntigravityAccountPoolSnapshot {
@@ -392,6 +394,7 @@ export interface AntigravityAccountRowActionState {
   configured: boolean;
   needsLogin: boolean;
   showSelect: boolean;
+  showSkipAutoSwitch: boolean;
   showAuthAction: boolean;
   showRemove: boolean;
 }
@@ -551,6 +554,13 @@ export function antigravityLoginModalState(
   };
 }
 
+const SKIP_AUTO_SWITCH_BLOCKED_STATUSES: ReadonlySet<AntigravityAccountView['status']> = new Set([
+  'unverified',
+  'restricted',
+  'auth-required',
+  'error',
+]);
+
 /** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出/移除」按钮显隐口径（双端共用）。 */
 export function antigravityAccountRowActions(
   account: AntigravityAccountView,
@@ -566,9 +576,13 @@ export function antigravityAccountRowActions(
     : !configured || account.status === 'auth-required' || account.status === 'restricted');
   const active = multiAccount && activeSlot === account.slot;
   const showSelect = multiAccount && configured && !needsLogin;
+  const showSkipAutoSwitch =
+    multiAccount &&
+    !loggingIn &&
+    (account.skipAutoSwitch === true || (configured && !SKIP_AUTO_SWITCH_BLOCKED_STATUSES.has(account.status)));
   const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;
   const showRemove = multiAccount && account.slot !== 1;
-  return { active, configured, needsLogin, showSelect, showAuthAction, showRemove };
+  return { active, configured, needsLogin, showSelect, showSkipAutoSwitch, showAuthAction, showRemove };
 }
 
 export interface AntigravityCatalogModelView {

@@ -4277,7 +4277,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -4404,6 +4404,64 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "dsh",
+      "version": "0.4.0-rc.1",
+      "scenarios": [
+        "approval",
+        "assistant-stream-text",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "snapshot-projections",
+        "steer",
+        "subagent",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "f7a3d129aaae5c729329d0a1fb40973e8e9ed3d26c16cd69b64600879e97748b",
+      "recordedAt": "2026-12-27T04:47:09.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: background/shell/shell-error：上游 0.4.0 移除 workflow 工具（deepseek-harness #10511），request/header.tools 不再含 script/meta/args 入参、tool-workflow/run-start|agent-start|agent-end|run-end 帧消失，后台任务改由 job/registered 与 job/settled 驱动；request/context.systemPromptUpdate 为条件字段本批未触发；usage.cacheWriteTokens、assistant-stream chunk 的 requestId/traceId 与 replayState.blocks[].signature 为新增附加字段，projections.modelSelection.next 由显式 session/selectModel 填入。适配器已接 job/* 入账与终态映射，其余新增附加字段按宽容读取忽略。 (approval:76, assistant-stream-text:71, background:94, basic-turn:76, cancel:61, compact:66, edit:76, plan:69, question:71, question-multi:70, resume:110, shell:69, shell-error:69, snapshot-projections:71, steer:71, subagent:66, tool-result-v4:69)",
+        "accepted-review: 逐场景审阅 17 个 expected.json：无 IR 事件类型丢失，eventTypes 均净增（background 15→16、shell/shell-error 14→16、basic-turn 12→13）。background 的 workflow run 卡被 bash 后台 job 的 background.task.upsert/settled 取代（上游删工具），shell 与 shell-error 新增的 bash 后台 job 明细属既有漏报补齐；events[3].available 9→13 与 events[4].model wb/g:deepseek-flash→deepseek-flash 是账号目录与本次 --model-id 选型差异，models.update 增加来自显式 selectModel；其余为模型行为方差（步骤数、thinking.delta/text.delta 分段、approval events 35→33）。assistant-stream-text/snapshot-projections/tool-result-v4 同为上述选型与方差。卡片/审批/提问/子代理外观无退化，无未知帧 ProtocolIssue。"
+      ],
+      "revision": {
+        "gitHead": "b83c9a79adf23c873aa0d05d8b5a3a89c017303f",
+        "dirty": true,
+        "filesSha256": "1bc22998c18cad61d7231515186b801d014ec4cc2a551d9e2859a71f44616444"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-27T04:53:28.595Z",
+        "reason": "S1b-Delta 按 dsh-v0.3.0-rc.5..dsh-v0.4.0-rc.1 源码 diff 复核全部 13 项 ENGINE_CAPABILITIES unsupported（goalLiveEdit/swarm/tower/subagentRoles/builtinAgentSwitches/builtinAgentTakeovers/nativeSkillPrompt/nativeInject/nativeDocumentAttach/modelDocDetection/swarmState/towerState/contextLostSignal）：subagent 工具入参与 descriptor 字段集未变（仅 Zod 校验重构），仍无角色/agentType；nativeSkillPrompt 仍无 prompt 输入项；nativeInject/nativeDocumentAttach/modelDocDetection/contextLostSignal 无新通道。SUBAGENT_STATS：totalTokens、totalToolUseCount 仍 unproven、totalDurationMs 仍 client-not-connected deferred（subagentTiming.settledMs 未变），无 contradiction/NATIVE_MAPPING_REGRESSION/SOURCE_DROPPED_REGRESSION。7 项 ENGINE_PARITY waived 与 nonHotSettingSwitches=0 维持。新增 environment/change 已归类 safe-ignore；新增 session/resumeQueue 与 models/catalog auxiliarySlots 本期不接入。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 13,
+          "emulatedFaces": 0,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 1,
+          "deferredSubagentStats": 1,
+          "nonHotSettingSwitches": 0,
+          "actionableSettingSwitches": 0,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 7,
+          "unrecordableScenarios": 0,
+          "total": 22
+        }
+      }
     },
     {
       "engine": "omp",

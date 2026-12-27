@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, SkipForward, Trash2, X } from 'lucide-react';
 
 import {
   antigravityAccountQuotaSummary,
@@ -792,7 +792,10 @@ export function AntigravityAccounts({
       {visibleAccounts.length > 0 && (
         <SettingGroup>
           {visibleAccounts.map((account) => {
-            const { active, configured, needsLogin, showSelect, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const { active, configured, needsLogin, showSelect, showSkipAutoSwitch, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const skipAutoSwitch = account.skipAutoSwitch === true;
+            const skipAriaLabel = t('antigravitySkipAutoSwitch');
+            const showManualBadge = skipAutoSwitch && multiAccount;
             const loggingIn = antigravityLoginInProgress(account);
             const startingHere = loginStartingSlot === account.slot;
             const quotaSummary = antigravityAccountQuotaSummary(account);
@@ -840,8 +843,27 @@ export function AntigravityAccounts({
                       {titleText}
                     </span>
                   </div>
-                  {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
+                  {(showSkipAutoSwitch || canRefreshSlot || showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1">
+                      {showSkipAutoSwitch && (
+                        <button
+                          type="button"
+                          aria-label={skipAriaLabel}
+                          aria-pressed={skipAutoSwitch}
+                          disabled={busy !== undefined}
+                          onClick={() => {
+                            haptic.impact('light');
+                            void call(`skip-${account.slot}`, () => client.call('antigravity.accountSkipAutoSwitch', { slot: account.slot, skip: !skipAutoSwitch }, 60_000));
+                          }}
+                          className={`flex h-7 w-7 items-center justify-center rounded-lg transition active:scale-[0.95] disabled:opacity-40 ${
+                            skipAutoSwitch
+                              ? 'bg-warn/15 text-warn active:bg-warn/25'
+                              : 'text-ink-faint active:bg-bg-hover active:text-ink'
+                          }`}
+                        >
+                          <SkipForward size={13} />
+                        </button>
+                      )}
                       {canRefreshSlot && (
                         <button
                           type="button"
@@ -916,23 +938,35 @@ export function AntigravityAccounts({
                     </div>
                   )}
                 </div>
-                {showStatusLine && (
+                {(showManualBadge || showStatusLine) && (
                   <div
                     className={`mt-1 flex items-center gap-1.5 text-[11.5px] leading-normal ${
                       !loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'
                     }`}
                   >
-                    <span
-                      aria-hidden="true"
-                      className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`}
-                    />
-                    <span className="truncate">{statusLabel(account)}</span>
+                    {showManualBadge && (
+                      <span
+                        data-antigravity-manual-only={account.slot}
+                        className="shrink-0 whitespace-nowrap rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium leading-[14px] text-warn"
+                      >
+                        {t('antigravityManualOnlyBadge')}
+                      </span>
+                    )}
+                    {showStatusLine && (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`}
+                        />
+                        <span className="truncate">{statusLabel(account)}</span>
+                      </>
+                    )}
                   </div>
                 )}
                 {(quotaSummary.length > 0 || staleTimeText) && (
                   <div
                     className={`${
-                      showStatusLine ? 'mt-1' : 'mt-1.5'
+                      showManualBadge || showStatusLine ? 'mt-1' : 'mt-1.5'
                     } flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums`}
                   >
                     <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">

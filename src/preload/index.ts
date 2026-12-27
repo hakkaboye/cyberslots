@@ -394,6 +394,7 @@ const api: CyberSlotsApi = {
   antigravityAccountAdd: () => ipcRenderer.invoke(IPC.antigravityAccountAdd),
   antigravityAccountRemove: (slot) => ipcRenderer.invoke(IPC.antigravityAccountRemove, slot),
   antigravityAccountSelect: (slot) => ipcRenderer.invoke(IPC.antigravityAccountSelect, slot),
+  antigravityAccountSkipAutoSwitch: (slot, skip) => ipcRenderer.invoke(IPC.antigravityAccountSkipAutoSwitch, slot, skip),
   antigravityAccountLogin: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogin, slot),
   antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
   antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
