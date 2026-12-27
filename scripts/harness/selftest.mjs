@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { resolveScenarioRun } from './cli.mjs';
 import { assert, errorSignature, parseFiniteIntegerOption, positionalArgs } from './common.mjs';
 import { mobileDown, recordMobileCleanup } from './mobile.mjs';
 import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree } from './process.mjs';
-import { assertSandboxCwd, downProfile, ensureSyntheticProfile, freePort, harnessEnv, profilePaths } from './profile.mjs';
+import { assertSandboxCwd, cleanupE2eProfile, downProfile, ensureSyntheticProfile, freePort, gcE2eProfiles, harnessEnv, profilePaths } from './profile.mjs';
 
 const previousHome = process.env.CS_DEV_HOME;
 const temp = await mkdtemp(join(tmpdir(), 'cs-harness-selftest-'));
@@ -154,6 +155,95 @@ try {
   assert(positionalArgs(['--count', '5', '--json']).length === 0, 'benchmark options must not become positional arguments');
   assert(positionalArgs(['foo', '--regex', '--max-chars', '10']).join(' ') === 'foo', 'find options must not enter the query');
   assert(positionalArgs(['--profile', 'x', 'session-1']).join(' ') === 'session-1', 'profile options must leave the session id');
+  const vitestScenarioFile = join(temp, 'sample.scenario.ts');
+  const moduleScenarioFile = join(temp, 'sample.mjs');
+  await writeFile(vitestScenarioFile, 'export {};\n');
+  await writeFile(moduleScenarioFile, 'export default async () => ({ ok: true });\n');
+  const standalonePlan = resolveScenarioRun('sample.scenario.ts', {
+    root: temp,
+    argv: ['node', 'cli.mjs', 'run', 'sample.scenario.ts'],
+    env: { CS_HARNESS_E2E_ATTACH: '1', CS_HARNESS_E2E_PROFILE: 'stale-profile', KEEP: 'yes' },
+  });
+  assert(
+    standalonePlan.mode === 'vitest' &&
+      standalonePlan.scenarioArg === 'sample.scenario.ts' &&
+      standalonePlan.attachProfile === undefined &&
+      standalonePlan.env.CS_HARNESS_E2E_ATTACH === undefined &&
+      standalonePlan.env.CS_HARNESS_E2E_PROFILE === undefined &&
+      standalonePlan.env.KEEP === 'yes',
+    'vitest .scenario.ts without --profile must run standalone and clear inherited attach env',
+  );
+  const attachPlan = resolveScenarioRun('./sample.scenario.ts', {
+    root: temp,
+    argv: ['node', 'cli.mjs', 'run', './sample.scenario.ts', '--', '--profile', 'feature-a'],
+    env: {},
+  });
+  assert(
+    attachPlan.mode === 'vitest' &&
+      attachPlan.attachProfile === 'feature-a' &&
+      attachPlan.env.CS_HARNESS_E2E_ATTACH === '1' &&
+      attachPlan.env.CS_HARNESS_E2E_PROFILE === 'feature-a',
+    'vitest .scenario.ts with -- --profile must attach to the explicit profile',
+  );
+  const eqAttachPlan = resolveScenarioRun('sample.scenario.ts', {
+    root: temp,
+    argv: ['node', 'cli.mjs', 'run', 'sample.scenario.ts', '--profile=feature-b'],
+    env: {},
+  });
+  assert(
+    eqAttachPlan.mode === 'vitest' && eqAttachPlan.attachProfile === 'feature-b',
+    'vitest .scenario.ts with --profile=name must attach to the explicit profile',
+  );
+  for (const badArgv of [
+    ['node', 'cli.mjs', 'run', 'sample.scenario.ts', '--profile'],
+    ['node', 'cli.mjs', 'run', 'sample.scenario.ts', '--profile='],
+    ['node', 'cli.mjs', 'run', 'sample.scenario.ts', '--profile', '--json'],
+  ]) {
+    let badProfileRejected = false;
+    try {
+      resolveScenarioRun('sample.scenario.ts', { root: temp, argv: badArgv, env: {} });
+    } catch {
+      badProfileRejected = true;
+    }
+    assert(badProfileRejected, `invalid --profile flag must fail: ${badArgv.join(' ')}`);
+  }
+  let missingScenarioRejected = false;
+  try {
+    resolveScenarioRun('missing.scenario.ts', { root: temp, argv: ['node', 'cli.mjs', 'run', 'missing.scenario.ts'], env: {} });
+  } catch (error) {
+    missingScenarioRejected = String(error?.message ?? error).includes('not found');
+  }
+  assert(missingScenarioRejected, 'missing scenario file must fail closed');
+  const modulePlan = resolveScenarioRun('sample.mjs', {
+    root: temp,
+    argv: ['node', 'cli.mjs', 'run', 'sample.mjs'],
+    env: {},
+  });
+  assert(modulePlan.mode === 'module', 'non-.scenario.ts module must keep default-export module mode');
+  {
+    const gcBase = join(temp, 'gc-base');
+    const deadDir = join(gcBase, 'e2e-999999');
+    const namedDir = join(gcBase, 'default');
+    const lockedDir = join(gcBase, 'e2e-888888');
+    await mkdir(deadDir, { recursive: true });
+    await mkdir(namedDir, { recursive: true });
+    await mkdir(lockedDir, { recursive: true });
+    await mkdir(join(gcBase, 'locks'), { recursive: true });
+    await writeFile(join(gcBase, 'locks', 'e2e-888888.lock.json'), JSON.stringify({ launcherPid: process.pid }));
+    const dry = await gcE2eProfiles(gcBase, { dryRun: true });
+    assert(dry.wouldRemove === 1 && dry.skipped === 1 && dry.removed === 0, 'gc dry-run must only plan dead e2e-* removal');
+    const real = await gcE2eProfiles(gcBase, { dryRun: false });
+    assert(real.removed === 1 && real.skipped === 1, 'gc must remove dead e2e-* and skip live-locked e2e-*');
+    assert((await stat(namedDir)).isDirectory(), 'gc must never remove non-ephemeral named profiles');
+    assert((await stat(lockedDir)).isDirectory(), 'gc must skip live-locked e2e-* profiles');
+    let nonE2eRejected = false;
+    try {
+      await cleanupE2eProfile({ ...profilePaths('default'), base: gcBase, profileDir: namedDir });
+    } catch {
+      nonE2eRejected = true;
+    }
+    assert(nonE2eRejected, 'cleanupE2eProfile must refuse non-e2e profile names');
+  }
   const savedEnv = { OPENAI_API_KEY: process.env.OPENAI_API_KEY, CS_HARNESS_LIVE_KEYS: process.env.CS_HARNESS_LIVE_KEYS };
   process.env.OPENAI_API_KEY = 'selftest-secret';
   process.env.GIT_CONFIG_GLOBAL = '/tmp/selftest-gitconfig';

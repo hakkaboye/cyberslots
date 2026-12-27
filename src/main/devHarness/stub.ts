@@ -11,10 +11,12 @@ export function trackHarnessRpcResult(): void {}
 
 export class HarnessIsolationError extends Error {
   readonly code = 'CS_HARNESS_DENIED';
+  readonly detail: string;
 
-  constructor() {
+  constructor(_channel = '', detail = '') {
     super();
     this.name = 'HarnessIsolationError';
+    this.detail = detail;
   }
 }
 export function beginHarnessIpc(): void {}

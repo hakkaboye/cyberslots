@@ -251,6 +251,11 @@ describe('createLinuxChildIsolator', () => {
     });
     const result = await isolator.isolate({ pid: 3333, kind: 'engine-session', tag: 'omp' });
     expect(result).toMatchObject({ status: 'degraded', reason: 'slice-caps-failed' });
+    expect(log.warn).toHaveBeenCalledWith(
+      'platform.isolation',
+      'harness cgroup slice setup degraded',
+      expect.objectContaining({ pid: 3333, stderr: 'permission denied' }),
+    );
     const busctl = execCommand.mock.calls.find(([file]) => file === 'busctl');
     expect(busctl?.[1].join(' ')).toContain('app-cyberslots-dev-');
     expect(busctl?.[1].join(' ')).not.toContain(ENGINE_SLICE_NAME);

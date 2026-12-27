@@ -460,4 +460,31 @@ describe('ScriptedHarnessAdapter', () => {
       message: expect.stringContaining('no text payload'),
     });
   });
+
+  it('REPLAY 缺 toolCallId 的同工具连续 upsert 复用未终结卡片 ID，终结后可开新卡', async () => {
+    const fixture = join(cwd, 'tool-reuse.json');
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'completed' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'completed' },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    const adapter = createScriptedHarnessAdapter(ctx);
+    expect(Reflect.get(adapter as object, Symbol.for('cyberslots.syntheticHarnessAdapter'))).toBe(true);
+    await adapter.prompt(`REPLAY:${fixture}`);
+    const upserts = events.filter((event) => event.type === 'tool.upsert');
+    expect(upserts).toHaveLength(5);
+    expect(upserts[0]?.toolCallId).toBe(upserts[1]?.toolCallId);
+    expect(upserts[1]?.toolCallId).toBe(upserts[2]?.toolCallId);
+    expect(upserts[3]?.toolCallId).not.toBe(upserts[2]?.toolCallId);
+    expect(upserts[3]?.toolCallId).toBe(upserts[4]?.toolCallId);
+  });
 });

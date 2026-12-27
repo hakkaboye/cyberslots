@@ -138,18 +138,42 @@ function stableEnvironmentValue(value) {
   return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableEnvironmentValue(value[key])}`).join(',')}}`;
 }
 
+export function dedupeHistoryByRun(runs) {
+  const byRun = new Map();
+  const anonymous = [];
+  for (const [index, run] of runs.entries()) {
+    const id = typeof run?.runId === 'string' && run.runId ? run.runId : undefined;
+    if (!id) {
+      anonymous.push(run);
+      continue;
+    }
+    const seq = Number.isFinite(Number(run.historySeq)) ? Number(run.historySeq) : index;
+    const prev = byRun.get(id);
+    if (!prev || seq >= prev.seq) {
+      byRun.set(id, { run, seq });
+    }
+  }
+  return [...[...byRun.values()].map((entry) => entry.run), ...anonymous];
+}
+
 export function flakyAssessment(runs) {
+  const uniqueRuns = dedupeHistoryByRun(runs);
   const groups = new Map();
-  for (const run of runs) {
+  for (const run of uniqueRuns) {
     const environment = run.environment ?? {};
     const environmentKey = Object.keys(environment).sort().map((key) => `${key}=${stableEnvironmentValue(environment[key])}`).join(',');
-    const key = [run.profile, run.bootId ? 'boot-present' : 'boot-missing', environmentKey, ...(run.actions ?? [])].join('|');
+    const key = [run.profile, run.scenario ?? '', run.bootId ? 'boot-present' : 'boot-missing', environmentKey, ...(run.actions ?? [])].join('|');
     const group = groups.get(key) ?? [];
     group.push(run);
     groups.set(key, group);
   }
   return [...groups.entries()].map(([key, group]) => {
-    const meta = { groupKey: key, profile: group[0]?.profile, actions: group[0]?.actions ?? [] };
+    const meta = {
+      groupKey: key,
+      profile: group[0]?.profile,
+      ...(group[0]?.scenario ? { scenario: group[0].scenario } : {}),
+      actions: group[0]?.actions ?? [],
+    };
     if (group.length < 3) return { ...meta, status: 'inconclusive', runs: group.length, reason: 'fewer than three comparable runs' };
     const outcomes = new Set(group.map((run) => run.ok));
     return outcomes.size > 1
@@ -234,12 +258,21 @@ async function selftest() {
     if (verdicts[0]?.status !== 'suspect' || verdicts[0]?.profile !== 'p' || verdicts[0]?.groupKey === undefined) {
       throw new Error(`flaky selftest failed: ${JSON.stringify(verdicts)}`);
     }
+    const intraRun = flakyAssessment([
+      { runId: 'same-run', historySeq: 1, ok: true, profile: 'p', actions: ['a'] },
+      { runId: 'same-run', historySeq: 2, ok: false, profile: 'p', actions: ['a'] },
+      { runId: 'same-run', historySeq: 3, ok: true, profile: 'p', actions: ['a'] },
+      { runId: 'same-run', historySeq: 4, ok: false, profile: 'p', actions: ['a'] },
+    ]);
+    if (intraRun.length !== 1 || intraRun[0]?.runs !== 1 || intraRun[0]?.status !== 'inconclusive') {
+      throw new Error(`flaky dedupe selftest failed: ${JSON.stringify(intraRun)}`);
+    }
     const mobileGroups = flakyAssessment([
       { ok: true, profile: 'p', actions: ['a'], environment: { mobile: { status: 'observed', paired: true } } },
       { ok: true, profile: 'p', actions: ['a'], environment: { mobile: { status: 'unavailable' } } },
     ]);
     if (mobileGroups.length !== 2) throw new Error(`mobile environment grouping selftest failed: ${JSON.stringify(mobileGroups)}`);
-    console.log('test-diagnostics --selftest: OK（JSONL 坏行可见、空/缺失证据分流、raw 分位保留、全 perf 流 strict 统计、结构化环境分组与保守 flaky 判据正常）');
+    console.log('test-diagnostics --selftest: OK（JSONL 坏行可见、空/缺失证据分流、raw 分位保留、全 perf 流 strict 统计、runId去重、结构化环境分组与保守 flaky 判据正常）');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
