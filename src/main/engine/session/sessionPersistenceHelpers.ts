@@ -33,6 +33,15 @@ import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { isImplausibleContextUsed } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
+import {
+  buildColdSearchIndexItems,
+  reclaimTranscriptMap,
+  resolveColdSearchStamp,
+  type PersistenceSearchIo,
+  type SearchIndexEntry,
+  type SearchIndexItem,
+} from './sessionSearchIndex';
+export type { PersistenceSearchIo };
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { isCompactionFailureText } from '@shared/compaction';
@@ -79,13 +88,6 @@ const SEARCH_YIELD_EVERY = 8;
 const SEARCH_INDEX_MAX_SESSIONS = 512;
 const SEARCH_INDEX_MAX_BYTES = 64 * 1024 * 1024;
 
-interface SearchIndexEntry {
-  mtimeMs: number;
-  at: number;
-  bytes: number;
-  entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
-}
-
 export interface PersistenceHost {
   readonly sessions: Map<string, LiveSession>;
   readonly messageStore: Pick<
@@ -116,11 +118,6 @@ export interface PersistenceHost {
   readonly domainEvents?: Pick<SessionDomainEventPort, 'emitPlanImplemented'>;
 }
 
-export interface PersistenceSearchIo {
-  stat: (path: Parameters<typeof stat>[0]) => Promise<{ mtimeMs: number }>;
-  readFile: (path: Parameters<typeof readFile>[0], encoding: 'utf8') => Promise<string>;
-}
-
 /** 持久化、历史整理、全文检索、子代理转录与计划/赛马卡落盘协调器。 */
 export class SessionPersistenceCoordinator {
   private readonly subagentTranscriptCache = new Map<string, SubagentTranscriptCacheEntry>();
@@ -142,18 +139,12 @@ export class SessionPersistenceCoordinator {
   }
 
   /** 内存压力主动释放（契约 448 的运行期轻档）：清理纯只读搜索索引缓存与子代理转录缓存。 */
-  reclaimMemory(severe = false): { searchEntriesCleared: number; transcriptsCleared: number } {
-    let transcriptsCleared = 0;
-    if (severe) {
-      transcriptsCleared = this.subagentTranscriptCache.size;
-      this.subagentTranscriptCache.clear();
-    } else if (this.subagentTranscriptCache.size > 2) {
-      const drop = this.subagentTranscriptCache.size - 2;
-      for (const key of [...this.subagentTranscriptCache.keys()].slice(0, drop)) {
-        this.subagentTranscriptCache.delete(key);
-        transcriptsCleared += 1;
-      }
-    }
+  reclaimMemory(
+    severe = false,
+    opts?: { skipSearchIndex?: boolean },
+  ): { searchEntriesCleared: number; transcriptsCleared: number } {
+    const transcriptsCleared = reclaimTranscriptMap(this.subagentTranscriptCache, severe);
+    if (opts?.skipSearchIndex) return { searchEntriesCleared: 0, transcriptsCleared };
     const searchEntriesCleared = severe ? this.searchIndexCache.stats().entries : 0;
     if (severe) this.searchIndexCache.clear();
     return { searchEntriesCleared, transcriptsCleared };
@@ -701,20 +692,20 @@ export class SessionPersistenceCoordinator {
       if (hits.length >= limit) break;
       const resident = this.host.messageStore.isResident(meta.id);
       const file = this.host.messagesFile(meta.id);
-      let stamp = 0;
+      let stamp: number | string = 0;
+      let hasJournal = false;
       let source: UnifiedMessage[] | undefined;
       if (resident) {
-        stamp = this.host.messageStore.revOf(meta.id);
+        stamp = `r${this.host.messageStore.revOf(meta.id)}`;
         source = this.host.messageStore.get(meta.id);
       } else {
-        try {
-          stamp = (await this.searchIo.stat(file)).mtimeMs;
-        } catch {
-          continue;
-        }
+        const resolved = await resolveColdSearchStamp(file, this.searchIo);
+        if (!resolved) continue;
+        stamp = resolved.key;
+        hasJournal = resolved.hasJournal;
       }
       const operationAt = Date.now();
-      let entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
+      let entries: SearchIndexItem[];
       const cached = this.searchIndexCache.get(meta.id);
       if (cached && cached.mtimeMs === stamp) {
         entries = cached.entries;
@@ -723,26 +714,41 @@ export class SessionPersistenceCoordinator {
         this.searchIndexCache.set(meta.id, cached);
       } else {
         try {
-          const disk = source ?? (JSON.parse(await this.searchIo.readFile(file, 'utf8')) as UnifiedMessage[]);
+          let built: { entries: SearchIndexItem[]; bytes: number } | null;
+          if (source) {
+            const messages = meta.raceId ? sliceInheritedHistory(source, meta.forkSeedCount) : source;
+            const resEntries: SearchIndexItem[] = [];
+            let resBytes = 0;
+            for (const msg of messages) {
+              const text = extractSearchText(msg);
+              if (!text) continue;
+              const lowerText = text.toLowerCase();
+              resBytes += (text.length + lowerText.length) * 2;
+              resEntries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
+            }
+            built = { entries: resEntries, bytes: resBytes };
+          } else {
+            built = await buildColdSearchIndexItems({
+              meta,
+              file,
+              hasJournal,
+              io: this.searchIo,
+              extractSearchText,
+            });
+          }
+          if (!built) continue;
           if (!source && !this.host.sessions.has(meta.id)) continue;
           const concurrent = this.searchIndexCache.get(meta.id);
           if (concurrent && (concurrent !== cached || concurrent.at > operationAt)) {
             entries = concurrent.entries;
           } else {
-            if (!source && (await this.searchIo.stat(file)).mtimeMs !== stamp) continue;
-            const unscoped = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
-            const messages = meta.raceId ? sliceInheritedHistory(unscoped, meta.forkSeedCount) : unscoped;
-            entries = [];
-            let bytes = 0;
-            for (const msg of messages) {
-              const text = extractSearchText(msg);
-              if (!text) continue;
-              const lowerText = text.toLowerCase();
-              bytes += (text.length + lowerText.length) * 2;
-              entries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
+            if (!source) {
+              const post = await resolveColdSearchStamp(file, this.searchIo);
+              if (!post || post.key !== stamp) continue;
             }
+            entries = built.entries;
             this.searchIndexCache.delete(meta.id);
-            this.searchIndexCache.set(meta.id, { mtimeMs: stamp, at: Date.now(), bytes, entries });
+            this.searchIndexCache.set(meta.id, { mtimeMs: stamp, stamp: String(stamp), at: Date.now(), bytes: built.bytes, entries });
           }
           parsedSinceYield += 1;
           if (parsedSinceYield >= SEARCH_YIELD_EVERY) {

@@ -11,6 +11,8 @@
  *  避免 56 MB 历史每攒 1 MB journal 就触发 ~56 倍写放大。 */
 export const SNAPSHOT_OPS_THRESHOLD = 2000;
 export const SNAPSHOT_OPS_MAX_THRESHOLD = 10_000;
+/** 不受脏字节门控的硬 op 上限（确保 >16 MiB 区间仍能在 10_000 ops 时强制压平）。 */
+export const SNAPSHOT_HARD_OPS_CAP = 10_000;
 export const SNAPSHOT_BYTES_THRESHOLD = 1 * 1024 * 1024;
 export const SNAPSHOT_ADAPTIVE_RATIO = 0.25;
 export const SNAPSHOT_BYTES_MAX_THRESHOLD = 16 * 1024 * 1024;
@@ -20,6 +22,8 @@ export const AUTO_SNAPSHOT_COOLDOWN_MS = 15_000;
 export const AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER = 2;
 /** 延后快照定时器的最小唤醒延迟（避免时钟抖动造成 0ms 忙等）。 */
 export const AUTO_SNAPSHOT_MIN_DELAY_MS = 50;
+/** 大历史 `turn-end` 尾沿静默压缩延迟（45–60s，每次新 journal op 重置）。 */
+export const QUIET_COMPACT_DELAY_MS = 50_000;
 
 export type SnapshotWriteReason =
   | 'explicit'
@@ -27,7 +31,9 @@ export type SnapshotWriteReason =
   | 'evict'
   | 'replaceAll'
   | 'reconciled'
-  | 'legacy-offload';
+  | 'legacy-offload'
+  | 'turn-end'
+  | 'quiet-compact';
 
 export interface SnapshotCooldownInput {
   now: number;
@@ -67,6 +73,12 @@ export type SnapshotScheduleDecision =
       clearTimer: false;
       deadlineAt: number;
       deferredCompactPending: boolean;
+    }
+  | {
+      action: 'defer-quiet';
+      flushJournal: true;
+      clearTimer: false;
+      quietDelayMs: number;
     }
   | {
       action: 'run';
@@ -124,7 +136,14 @@ export function decideSnapshotSchedule(facts: SnapshotScheduleFacts): SnapshotSc
       };
     }
     const { ops: opsLimit, bytes: bytesLimit } = computeSnapshotThresholds(facts.historyBytes);
-    if (facts.journalOps <= opsLimit && facts.journalBytes <= bytesLimit) {
+    const minDirtyBytesForOps =
+      facts.historyBytes >= LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES
+        ? Math.min(512 * 1024, bytesLimit * 0.25)
+        : 0;
+    const opsTriggered =
+      facts.journalOps > SNAPSHOT_HARD_OPS_CAP ||
+      (facts.journalOps > opsLimit && facts.journalBytes >= minDirtyBytesForOps);
+    if (!opsTriggered && facts.journalBytes <= bytesLimit) {
       return {
         action: 'skip',
         flushJournal: false,
@@ -176,7 +195,19 @@ export function decideSnapshotSchedule(facts: SnapshotScheduleFacts): SnapshotSc
         deferredCompactPending: facts.deferredCompactPending,
       };
     }
-    if (facts.reason !== 'reconciled') {
+    if (facts.reason === 'turn-end') {
+      const { bytes: bytesLimit } = computeSnapshotThresholds(facts.historyBytes);
+      const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
+      if (facts.journalBytes <= hardBytesLimit) {
+        return {
+          action: 'defer-quiet',
+          flushJournal: true,
+          clearTimer: false,
+          quietDelayMs: QUIET_COMPACT_DELAY_MS,
+        };
+      }
+    }
+    if (facts.reason !== 'reconciled' && facts.reason !== 'quiet-compact') {
       const { bytes: bytesLimit } = computeSnapshotThresholds(facts.historyBytes);
       const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
       const cooled = snapshotCooldownElapsed({

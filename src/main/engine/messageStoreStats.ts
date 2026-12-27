@@ -1,0 +1,184 @@
+/**
+ * messageStoreStats — MessageStore 常驻观测、冷加载告警与内存压力脏队列 helper（从 messageStore.ts 外拆）。
+ */
+
+import { PERF_BUDGETS, PERF_SLOW_OPS_PER_WINDOW, PERF_THROTTLE_MS } from '@shared/perfBudgets';
+import { log } from '../log/logger';
+
+export const RESIDENT_STATS_INFO_INTERVAL_MS = 5 * 60_000;
+export const RESIDENT_STATS_WARN_INTERVAL_MS = 60_000;
+export const RESIDENT_STATS_HEAP_WARN_MB = 512;
+export const RESIDENT_STATS_SNAP_COUNT_WARN = 10;
+export const RESIDENT_STATS_SNAP_BYTES_WARN = 32 * 1024 * 1024;
+export const MAX_RESIDENT_BYTES_DEFAULT = 160 * 1024 * 1024;
+
+export function toMb(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
+
+export interface ResidentStatsWindow {
+  lastStatsLogAt: number;
+  snapshotsSinceStats: number;
+  snapshotBytesSinceStats: number;
+  maxSnapshotMsSinceStats: number;
+  maxStringifyMsSinceStats: number;
+  evictionsSinceStats: number;
+  coldLoadsSinceStats: number;
+  maxColdLoadMsSinceStats: number;
+  coldLoadBytesSinceStats: number;
+  evictionRevivalsSinceStats: number;
+  coldLoadWarnsSinceStats: number;
+  lastColdLoadWarnAt: number;
+  totalColdLoads: number;
+  totalColdLoadBytes: number;
+  maxColdLoadMs: number;
+}
+
+export function recordColdLoadAndWarn(
+  win: ResidentStatsWindow,
+  opts: {
+    sessionId: string;
+    ms: number;
+    bytes: number;
+    now: number;
+    sidecarOffloaded: boolean;
+  },
+): void {
+  const { sessionId, ms, bytes, now, sidecarOffloaded } = opts;
+  win.totalColdLoads += 1;
+  win.totalColdLoadBytes += bytes;
+  win.maxColdLoadMs = Math.max(win.maxColdLoadMs, ms);
+  win.coldLoadsSinceStats += 1;
+  win.coldLoadBytesSinceStats += bytes;
+  win.maxColdLoadMsSinceStats = Math.max(win.maxColdLoadMsSinceStats, ms);
+  if (
+    (ms >= PERF_BUDGETS['store.coldLoad'].warnMs || bytes >= PERF_BUDGETS['store.coldLoad'].warnBytes) &&
+    win.coldLoadWarnsSinceStats < PERF_SLOW_OPS_PER_WINDOW &&
+    now - win.lastColdLoadWarnAt >= PERF_THROTTLE_MS.storeColdLoad
+  ) {
+    win.coldLoadWarnsSinceStats += 1;
+    win.lastColdLoadWarnAt = now;
+    log.warn('perf.store', 'cold load slow', {
+      sessionId,
+      ms: Math.round(ms * 10) / 10,
+      bytes,
+      sidecarOffloaded,
+      asyncOnly: true,
+    });
+  }
+}
+
+export function maybeFlushResidentStatsLog(
+  win: ResidentStatsWindow,
+  stats: {
+    sessions: number;
+    bytes: number;
+    pendingEvict: number;
+    revFloor: number;
+    coldLoads: number;
+    maxColdLoadMs: number;
+    evictionRevivals: number;
+  },
+  maxResidentBytes: number,
+  now = Date.now(),
+): void {
+  const elapsed = now - win.lastStatsLogAt;
+  const mem = process.memoryUsage();
+  const heapUsedMb = toMb(mem.heapUsed);
+  const elevated =
+    stats.bytes > maxResidentBytes ||
+    heapUsedMb >= RESIDENT_STATS_HEAP_WARN_MB ||
+    win.snapshotsSinceStats >= RESIDENT_STATS_SNAP_COUNT_WARN ||
+    win.snapshotBytesSinceStats >= RESIDENT_STATS_SNAP_BYTES_WARN;
+  const minInterval = elevated ? RESIDENT_STATS_WARN_INTERVAL_MS : RESIDENT_STATS_INFO_INTERVAL_MS;
+  if (elapsed < minInterval) return;
+
+  win.lastStatsLogAt = now;
+  const payload = {
+    ...stats,
+    heapUsedMb,
+    heapTotalMb: toMb(mem.heapTotal),
+    rssMb: toMb(mem.rss),
+    externalMb: toMb(mem.external),
+    snapshots: win.snapshotsSinceStats,
+    snapshotBytes: win.snapshotBytesSinceStats,
+    maxSnapshotMs: Math.round(win.maxSnapshotMsSinceStats * 10) / 10,
+    maxStringifyMs: Math.round(win.maxStringifyMsSinceStats * 10) / 10,
+    evictions: win.evictionsSinceStats,
+    evictionRevivals: win.evictionRevivalsSinceStats,
+    coldLoads: win.coldLoadsSinceStats,
+    maxColdLoadMs: Math.round(win.maxColdLoadMsSinceStats * 10) / 10,
+    coldLoadBytes: win.coldLoadBytesSinceStats,
+    windowMs: elapsed,
+  };
+  win.snapshotsSinceStats = 0;
+  win.snapshotBytesSinceStats = 0;
+  win.maxSnapshotMsSinceStats = 0;
+  win.maxStringifyMsSinceStats = 0;
+  win.evictionsSinceStats = 0;
+  win.coldLoadsSinceStats = 0;
+  win.maxColdLoadMsSinceStats = 0;
+  win.coldLoadBytesSinceStats = 0;
+  win.evictionRevivalsSinceStats = 0;
+  win.coldLoadWarnsSinceStats = 0;
+  if (elevated) log.warn('messageStore', 'resident stats elevated', payload);
+  else log.info('messageStore', 'resident stats', payload);
+}
+
+export function selectDirtyReclaimCandidates(
+  entries: Iterable<[string, { dirty: boolean }]>,
+  opts: {
+    level: 'warn' | 'critical';
+    protectId?: string;
+    existingQueue: readonly string[];
+    isSkip: (id: string) => boolean;
+  },
+): string[] {
+  const dirtyLimit = opts.level === 'critical' ? Number.POSITIVE_INFINITY : 4;
+  const queued = new Set(opts.existingQueue);
+  const out: string[] = [];
+  for (const [id, st] of entries) {
+    if (out.length >= dirtyLimit) break;
+    if (id === opts.protectId || !st.dirty || queued.has(id) || opts.isSkip(id)) continue;
+    out.push(id);
+  }
+  return out;
+}
+
+export function buildSnapshotLogPayload(opts: {
+  sessionId: string;
+  reason: string;
+  totalSnapshots: number;
+  sessionCount: number;
+  messagesLen: number;
+  bytes: number;
+  stringifyMs: number;
+  tmpWriteMs: number;
+  renameMs: number;
+  writeMs: number;
+  offloadedCards: number;
+  offloadedBytes?: number;
+  journalOps?: number;
+  journalBytes?: number;
+  slowOrLarge: boolean;
+}): Record<string, unknown> {
+  const mem = opts.slowOrLarge ? process.memoryUsage() : undefined;
+  return {
+    sessionId: opts.sessionId,
+    reason: opts.reason,
+    count: opts.totalSnapshots,
+    sessionCount: opts.sessionCount,
+    messages: opts.messagesLen,
+    bytes: opts.bytes,
+    stringifyMs: Math.round(opts.stringifyMs * 10) / 10,
+    tmpWriteMs: Math.round(opts.tmpWriteMs * 10) / 10,
+    renameMs: Math.round(opts.renameMs * 10) / 10,
+    writeMs: Math.round(opts.writeMs * 10) / 10,
+    ...(opts.offloadedCards > 0
+      ? { offloadedCards: opts.offloadedCards, offloadedBytes: opts.offloadedBytes ?? 0 }
+      : {}),
+    ...(opts.journalOps !== undefined ? { journalOps: opts.journalOps } : {}),
+    ...(opts.journalBytes !== undefined ? { journalBytes: opts.journalBytes } : {}),
+    ...(mem ? { heapUsedMb: toMb(mem.heapUsed), rssMb: toMb(mem.rss) } : {}),
+  };
+}
