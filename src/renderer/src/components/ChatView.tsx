@@ -296,6 +296,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 又被自动贴底」的复发点（ResizeObserver 抢在滚轮 scroll 事件之前钉底）。
   // 滚动位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
+  // 冻结进入会话时刻的 restoreRatio 快照（与 useStickToBottom:501 严格同口径）：
+  // 防止会话中途上滚写回 wasAtBottom=false 后翻转触发全量同步挂载风暴与 QuestionPin 落点偏移。
+  const hasRestoreRatio = useMemo(() => chatViewScrollCache.restoreRatio(sessionId) != null, [sessionId]);
   const stick = useStickToBottom(messages, sessionId, {
     restoreRatio: () => chatViewScrollCache.restoreRatio(sessionId),
     onPersist: (el, atBottom) => chatViewScrollCache.save(sessionId, el, atBottom),
@@ -1022,6 +1025,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               surface="main"
               sessionId={sessionId}
               messages={messages}
+              hasRestoreRatio={hasRestoreRatio}
               stick={stick}
               showList={hydrated || messages.length > 0}
               emptyContent={

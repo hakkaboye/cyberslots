@@ -158,7 +158,7 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
       },
     }));
     // 锚定时刻拍变更台账基线，settle 时重取比对（= 该回合是否有文件改动）。
-    void window.cyberslots.sessionChangesList(sessionId).then((entries) => {
+    void window.cyberslots.sessionChangesList(sessionId, { fresh: true }).then((entries) => {
       const sig = changesSig(entries);
       set((s) => ({
         batches: {
@@ -176,7 +176,7 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
       // 延迟重取兜底（与 useChangedFiles 同口径）。
       const timer = setTimeout(() => {
         settleTimers.delete(b.id);
-        void window.cyberslots.sessionChangesList(sessionId).then((entries) => {
+        void window.cyberslots.sessionChangesList(sessionId, { fresh: true }).then((entries) => {
           const sig = changesSig(entries);
           set((s) => {
             const cur = (s.batches[sessionId] ?? []).find((x) => x.id === b.id);

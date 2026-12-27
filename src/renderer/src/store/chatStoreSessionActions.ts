@@ -12,6 +12,7 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled } from '../log/perfMonitor';
+import { bumpFileToolTick } from './fileToolTick';
 import {
   emptyUi,
   mergeHydratedMessages,
@@ -391,12 +392,22 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               }
             }
           }
-          const commit = (list: UnifiedMessage[]): number => {
-            const live = get().ui[id]?.messages ?? [];
+          const commit = (list: UnifiedMessage[]): { dropped: number; overflowSeed?: { used: number; size: number } } => {
+            const prevUi = get().ui[id];
+            const live = prevUi?.messages ?? [];
             const { messages: merged, dropped } = mergeHydratedMessages(list, live);
             const persistedIds = new Set(list.map((m) => m.id));
             const cardSummary = extractSessionCardSummary(merged);
             const pendingRequest = findPendingRequest(merged);
+            let nextUsage = prevUi?.usage;
+            let overflowSeed: { used: number; size: number } | undefined;
+            if (!nextUsage) {
+              const seed = usageSeedFromMessages(merged, liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
+              if (seed && seed.size > 0) {
+                nextUsage = { used: seed.used, size: seed.size };
+                overflowSeed = seed;
+              }
+            }
             set((s) => ({
               ...confirmPendingMessages(s, id, persistedIds),
               ui: {
@@ -409,24 +420,16 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                   planProgress: cardSummary.plan,
                   pendingRequest,
                   cardSummary,
+                  ...(nextUsage ? { usage: nextUsage } : {}),
                 },
               },
               efforts: seedEffortsFromMetas(s.efforts, s.sessions),
             }));
-            return dropped;
+            bumpFileToolTick(id);
+            return { dropped, overflowSeed };
           };
-          const dropped = commit(messages);
-          if (!get().ui[id]?.usage) {
-            const seed = usageSeedFromMessages(
-              get().ui[id]?.messages ?? [],
-              liveMeta?.contextWindow,
-              liveMeta?.branchSeedTokens,
-            );
-            if (seed && seed.size > 0) {
-              mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
-              clearOverflowDismissIfResolved(set, get, id, seed);
-            }
-          }
+          const { dropped, overflowSeed } = commit(messages);
+          if (overflowSeed) clearOverflowDismissIfResolved(set, get, id, overflowSeed);
           touchHistory(id);
           scheduleEvictSessionHistories(set, get);
           if (dropped > 0) {
@@ -434,7 +437,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               .then((again) => {
                 if (!isLatestHydrateRequest(id, seq)) return;
                 if (!get().sessions.some((m) => m.id === id)) return;
-                commit(again);
+                const retry = commit(again);
+                if (retry.overflowSeed) clearOverflowDismissIfResolved(set, get, id, retry.overflowSeed);
               })
               .catch(() => undefined);
           }

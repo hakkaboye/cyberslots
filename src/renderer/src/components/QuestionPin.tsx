@@ -147,6 +147,8 @@ function QuestionPin({
   columnLayout: columnLayoutProp,
   onBeforeJump,
   onJumpToTop,
+  onEnsureMessageMounted,
+  mountedBatchVersion,
 }: {
   sessionId: string;
   scrollRef: React.RefObject<HTMLDivElement>;
@@ -158,6 +160,10 @@ function QuestionPin({
   onBeforeJump?: () => void;
   /** 可选统一滚动端口（收口到 useStickToBottom.jumpToTop，遵守契约 856）。 */
   onJumpToTop?: (top: number, behavior?: ScrollBehavior) => void;
+  /** 渐进挂载宿主：点击跳转前同步挂载全部前缀，保证 measureQuestionBounds 稳定。 */
+  onEnsureMessageMounted?: () => void;
+  /** 渐进挂载分批推进版本号：推进时重建偏移表。 */
+  mountedBatchVersion?: number;
 }): JSX.Element | null {
   const t = useT();
   const { surface, isPortalReset } = useConversationSurfaceState();
@@ -467,7 +473,7 @@ function QuestionPin({
   // 节流时间戳与突发期窗口由上方 [scrollRef, sessionId] effect 独占维护，避免消息更新打断在途流式突发保护。
   useEffect(() => {
     updateRef.current();
-  }, [scrollRef, sessionId, userMsgs, docFallbackLabel, imageFallbackLabel]);
+  }, [scrollRef, sessionId, userMsgs, docFallbackLabel, imageFallbackLabel, mountedBatchVersion]);
 
   // 胶囊挂载/换文案后刷新 cachedMetricsRef.pinH（不阻塞滚动热路径）。
   useLayoutEffect(() => {
@@ -478,6 +484,9 @@ function QuestionPin({
   if (!pinned || pinned.sessionId !== sessionId) return null;
 
   const jump = (): void => {
+    // 先打断跟随再触发 ensureMounted（flushSync）：避免跟随态点击提问时先写底再跳顶闪烁。
+    onBeforeJump?.();
+    onEnsureMessageMounted?.();
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${escapeCssAttrValue(pinned.id)}"]`);
     if (scroller && node instanceof HTMLElement) {
@@ -486,8 +495,6 @@ function QuestionPin({
       if (onJumpToTop) {
         onJumpToTop(top, 'smooth');
       } else {
-        // 先打断跟随再跳：回看本轮提问是「用户明确要看历史」的意图，落点不得被拽回。
-        onBeforeJump?.();
         scroller.scrollTo({ top, behavior: 'smooth' });
       }
     }

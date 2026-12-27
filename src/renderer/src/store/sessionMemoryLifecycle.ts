@@ -23,6 +23,7 @@ import { chatViewScrollCache } from '../hooks/useStickToBottom';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
+import { clearFileToolTicks } from './fileToolTick';
 import {
   captureInteractionRequestTime,
   copyInteractionSession,
@@ -258,6 +259,7 @@ export function disposeRemovedSessionsEffects(
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
   }
+  clearFileToolTicks(actualRemoved);
 }
 
 /** 提取全量列表对账中应连带清理的消失会话 id（尊重 requestTime 之后的并发新建会话）。 */

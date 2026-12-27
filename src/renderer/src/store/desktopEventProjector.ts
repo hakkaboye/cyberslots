@@ -9,13 +9,21 @@
  */
 
 import { shouldDeferTurnCompletion } from '@shared/backgroundTask';
-import { hasRuntimePatchEventType, isBatchableUiEventType } from '@shared/engineEventPerfPolicy';
+import { hasRuntimePatchEventType } from '@shared/engineEventPerfPolicy';
 import {
   classifyEnvelopeSequence,
   envelopeCursorKey,
   type EnvelopeCursor,
 } from '@shared/envelopeSequence';
-import { applyOpsTolerant, messagesDigest, type MessageOp } from '@shared/messageOps';
+import {
+  applyOpsWithFileToolTick,
+  isTxEligibleEnvelope,
+  processProjectionTxBatch,
+  scheduleThrottledWorktreePendingRefresh,
+  type ProjectionTxDeps,
+} from './chatStoreProjectionTx';
+import { bumpFileToolTick } from './fileToolTick';
+import { messagesDigest } from '@shared/messageOps';
 import {
   decodeRuntimeFoldWirePatch,
   foldSessionRuntime,
@@ -43,6 +51,7 @@ import {
   clearDispatchAckRecord,
   clearPromptDispatchEpoch,
   clearSessionSwarmDismiss,
+  emptyUi,
   touchActivity,
 } from './chatStoreHelpers';
 import {
@@ -190,9 +199,33 @@ function samePlanProgress(
   return a.done === b.done && a.total === b.total;
 }
 
-function isBatchableUiEnvelope(envelope: EngineEventEnvelope): boolean {
-  if (envelope.resync) return false;
-  return isBatchableUiEventType(envelope.event.type);
+function makeProjectionTxDeps(): ProjectionTxDeps {
+  return {
+    emptyUi,
+    touchActivity,
+    isMainOwnedQueueEvent,
+    isActivitySideEffectEvent,
+    resolveSessionPlanContext,
+    resolveRuntimePatch,
+    applyRuntimePatchToUi,
+    mergeKimiCatalogFromRuntimePatch,
+    kimiCatalogFromRuntimeUpdate,
+    syncKimiRuntimeCatalog,
+    applyLightweightProjections,
+    findPendingRequest,
+    extractSessionCardSummary,
+    scheduleMissingAnchorHydration,
+    syncUsageContextWindow,
+    resolveActiveSessionViewMode,
+    markActiveSessionRead,
+    clearOverflowDismissIfResolved,
+    clearDispatchAckRecord,
+    clearPromptDispatchEpoch,
+    applyLiveTailOps,
+    hasPendingOrInFlightTail,
+    invalidateLiveTail,
+    invalidateLiveTailIfActive,
+  };
 }
 
 function isActivitySideEffectEvent(event: EngineEvent): boolean {
@@ -226,147 +259,6 @@ function applyLightweightProjections(ui: SessionUiState, event: EngineEvent): Se
     return { ...ui, pendingRequest: nextPending };
   }
   return ui;
-}
-
-/** 将一批多会话交错的纯 UI 信封合为单次 Zustand `set()` 与每会话单次 `applyOpsTolerant`，
- *  消除 16+ 路并发流下每信封一次全树 selector 广播风暴；严格保持每会话事件与 ops 顺序。 */
-function processBatchableEnvelopes(
-  set: DesktopSetFn,
-  get: DesktopGetFn,
-  host: DesktopProjectorHost,
-  envelopes: readonly EngineEventEnvelope[],
-): void {
-  interface SessionBatchPlan {
-    ops: MessageOp[];
-    runtimeSteps: Array<{ event: EngineEvent; runtimePatch: RuntimeFoldWirePatch | undefined }>;
-    planEntries?: Extract<EngineEvent, { type: 'plan.update' }>['entries'];
-    lastTextDeltaTurnId?: number;
-    lastUsage?: { used: number; size: number };
-    resetOverflowDismiss?: boolean;
-    lastActivityEvent?: EngineEvent;
-  }
-
-  const perSession = new Map<string, SessionBatchPlan>();
-  for (const envelope of envelopes) {
-    const { sessionId, event, ops, runtimePatch } = envelope;
-    let plan = perSession.get(sessionId);
-    if (!plan) {
-      plan = { ops: [], runtimeSteps: [] };
-      perSession.set(sessionId, plan);
-    }
-    if (ops?.length) {
-      for (const op of ops) plan.ops.push(op);
-    }
-    const isQueueOnly = isMainOwnedQueueEvent(event);
-    if (!isQueueOnly) {
-      if (hasRuntimePatchEventType(event.type)) {
-        plan.runtimeSteps.push({ event, runtimePatch });
-      }
-      if (event.type === 'plan.update') {
-        plan.planEntries = event.entries;
-      } else if (event.type === 'text.delta') {
-        plan.lastTextDeltaTurnId = event.turnId;
-      } else if (event.type === 'usage.update') {
-        if (event.origin === 'compaction-reset') {
-          plan.lastUsage = undefined;
-          plan.resetOverflowDismiss = true;
-        } else {
-          plan.lastUsage = { used: event.used, size: event.size };
-        }
-      }
-      if (isActivitySideEffectEvent(event)) {
-        plan.lastActivityEvent = event;
-      }
-    }
-  }
-
-  const now = Date.now();
-  const sessionsSnapshot = get().sessions;
-  const missingAnchors: Array<{ sessionId: string; afterId: string }> = [];
-  const updaters = new Map<string, (ui: SessionUiState) => SessionUiState>();
-  let latestKimiCatalog: readonly KimiCatalogModel[] | undefined;
-
-  for (const [sessionId, plan] of perSession) {
-    const sessionCtx =
-      plan.runtimeSteps.length > 0
-        ? resolveSessionPlanContext(sessionsSnapshot, sessionId, plan.runtimeSteps[0]!.event)
-        : undefined;
-    updaters.set(sessionId, (ui) => {
-      let next: SessionUiState = touchActivity(ui, now);
-      if (plan.ops.length > 0) {
-        next = {
-          ...next,
-          messages: applyOpsTolerant(next.messages, plan.ops, (op) => {
-            if (next.hydrated) missingAnchors.push({ sessionId, afterId: op.afterId ?? '' });
-          }),
-        };
-      }
-      if (plan.runtimeSteps.length > 0 && sessionCtx) {
-        for (const step of plan.runtimeSteps) {
-          const patch = resolveRuntimePatch(next, step.event, step.runtimePatch, sessionCtx.planModeAllowed);
-          latestKimiCatalog = mergeKimiCatalogFromRuntimePatch(
-            latestKimiCatalog,
-            kimiCatalogFromRuntimeUpdate(step.event),
-          );
-          if (patch) {
-            next = applyRuntimePatchToUi(
-              next,
-              patch,
-              sessionCtx.planModeAllowed,
-              sessionCtx.fallbackPermissionMode,
-            );
-          }
-        }
-      }
-      if (plan.planEntries !== undefined) {
-        const nextPlan = summarizePlanEntries(plan.planEntries);
-        if (!samePlanProgress(next.planProgress, nextPlan)) {
-          next = { ...next, planProgress: nextPlan };
-        }
-      }
-      return next;
-    });
-  }
-
-  host.mutateUiBatch!(set, updaters);
-  // KAP 目录是 server 级而非单会话私有：最新 models.update.catalog 同步全局缓存，
-  // 防止设置页仍拿旧全局目录覆盖刚更新的会话目录。
-  syncKimiRuntimeCatalog(set, latestKimiCatalog);
-
-  for (const miss of missingAnchors) {
-    projectorPerfTracker.noteRehydrate('missingAnchor');
-    scheduleMissingAnchorHydration(get, miss.sessionId, miss.afterId);
-  }
-  const stateAfter = get();
-  for (const [sessionId, plan] of perSession) {
-    const curUi = stateAfter.ui[sessionId];
-    if (plan.ops.length > 0) {
-      applyLiveTailOps(sessionId, plan.ops, Boolean(curUi?.hydrated));
-    }
-    if (curUi?.hydrated || (curUi?.messages?.length ?? 0) > 0) host.touchHistory(sessionId);
-    if (plan.lastTextDeltaTurnId !== undefined && get().planPreview[sessionId]) {
-      const msgs = get().ui[sessionId]?.messages ?? [];
-      const cur = msgs.find((m) => m.id === get().planPreview[sessionId]);
-      if (cur && cur.kind === 'text' && !cur.planDoc) {
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i]!;
-          if (m.kind === 'text' && m.planDoc && m.turnId === plan.lastTextDeltaTurnId) {
-            get().setPlanPreview(sessionId, m.id);
-            break;
-          }
-        }
-      }
-    }
-    if (plan.resetOverflowDismiss) {
-      clearOverflowDismissIfResolved(set, get, sessionId, undefined, true);
-    }
-    if (plan.lastUsage) {
-      clearOverflowDismissIfResolved(set, get, sessionId, plan.lastUsage);
-    }
-    if (plan.lastActivityEvent) {
-      host.noteActivity(set, get, sessionId, plan.lastActivityEvent);
-    }
-  }
 }
 
 function uiFoldSlice(ui: SessionUiState): SessionRuntimeFoldState {
@@ -718,16 +610,17 @@ function flushReadyItems(items: PendingGapItem[]): void {
         : [head.envelope];
     if (head.host.mutateUiBatch && coalesced.length > 1) {
       let k = 0;
+      const deps = makeProjectionTxDeps();
       while (k < coalesced.length) {
-        if (!isBatchableUiEnvelope(coalesced[k]!)) {
+        if (!isTxEligibleEnvelope(coalesced[k]!)) {
           processDesktopEnvelope(head.set, head.get, head.host, coalesced[k]!);
           k += 1;
           continue;
         }
         let end = k + 1;
-        while (end < coalesced.length && isBatchableUiEnvelope(coalesced[end]!)) end += 1;
+        while (end < coalesced.length && isTxEligibleEnvelope(coalesced[end]!)) end += 1;
         if (end - k > 1) {
-          processBatchableEnvelopes(head.set, head.get, head.host, coalesced.slice(k, end));
+          processProjectionTxBatch(head.set, head.get, head.host, coalesced.slice(k, end), deps);
         } else {
           processDesktopEnvelope(head.set, head.get, head.host, coalesced[k]!);
         }
@@ -1021,17 +914,20 @@ function processDesktopEnvelope(
   const wasTurnBusy = isStatusEvent ? host.sessionTurnBusy(get, sessionId) : false;
   const statusEnteringBusy = isStatusEvent && !wasTurnBusy && host.isBusyStatus(event.status);
   const statusSettlingIdle = isStatusEvent && STATUS_SETTLING_IDLE.has(event.status);
+  let fileToolChanged = false;
   host.mutateUi(set, sessionId, (ui) => {
     let next: SessionUiState = touchActivity(ui, now);
     if (ops?.length) {
+      const applied = applyOpsWithFileToolTick(next.messages, ops, (op) => {
+        if (next.hydrated) {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
+          scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
+        }
+      });
+      fileToolChanged = applied.fileToolChanged;
       next = {
         ...next,
-        messages: applyOpsTolerant(next.messages, ops, (op) => {
-          if (next.hydrated) {
-            projectorPerfTracker.noteRehydrate('missingAnchor');
-            scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
-          }
-        }),
+        messages: applied.messages,
       };
     }
     if (needsRuntimePatch) {
@@ -1057,6 +953,7 @@ function processDesktopEnvelope(
   });
 
   syncKimiRuntimeCatalog(set, latestKimiCatalog);
+  if (fileToolChanged) bumpFileToolTick(sessionId);
   const curUi = get().ui[sessionId];
   if (ops?.length) {
     applyLiveTailOps(sessionId, ops, Boolean(curUi?.hydrated));
@@ -1098,7 +995,7 @@ function processDesktopEnvelope(
         host.clearActivity(set, get, sessionId);
         host.clearCancelling(set, sessionId);
         host.scheduleEvictHistories?.(set, get);
-        void get().refreshWorktreePending();
+        scheduleThrottledWorktreePendingRefresh(get);
         if (!curUi?.hydrated && (event.status === 'error' || !hadTurnEnded)) {
           invalidateLiveTailIfActive(sessionId);
         }

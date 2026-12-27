@@ -94,6 +94,7 @@ import {
   withIpcTimeout,
   WORKFLOW_DISMISS_KEY,
   applyRaceResultPatched,
+  applyLocalUndoUi,
   applySessionMessagesTruncated,
 } from './chatStoreHelpers';
 import {
@@ -152,6 +153,7 @@ export {
   applyEnvelope,
   applyEnvelopeBatch,
   applyRaceResultPatched,
+  applyLocalUndoUi,
   applySessionMessagesTruncated,
   bumpSessionUpdatedAt,
   DEFAULT_FILTER,
@@ -1513,12 +1515,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
       bumpSwarmRefreshSeq(sessionId);
       clearSessionSwarmDismiss(set, get, sessionId);
-      mutateUi(set, sessionId, (ui) => {
-        const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-        return idx < 0
-          ? { ...ui, swarmSnapshot: undefined }
-          : { ...ui, swarmSnapshot: undefined, messages: ui.messages.slice(0, idx) };
-      });
+      applyLocalUndoUi(set, sessionId, messageId);
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,

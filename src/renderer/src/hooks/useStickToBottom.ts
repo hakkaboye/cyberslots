@@ -164,7 +164,7 @@ export interface StickToBottomApi {
    * 顶部前插更早消息并补偿 scrollTop 后调用：同步内部位移基准与清空累计向下量，
    * 防止前插写入触发的 scroll 事件被误判为「用户向下回滚」。
    */
-  acknowledgePrependScroll: (opts?: { wasNotScrollable?: boolean }) => void;
+  acknowledgePrependScroll: (opts?: { wasNotScrollable?: boolean; snapToBottomIfFollowing?: boolean }) => void;
 }
 
 export interface ScrollPositionCache {
@@ -815,9 +815,23 @@ export function useStickToBottom<T>(
     if (el) opts.current.onPersist?.(el, false);
   };
 
-  const acknowledgePrependScroll = (ackOpts?: { wasNotScrollable?: boolean }): void => {
+  const acknowledgePrependScroll = (ackOpts?: {
+    wasNotScrollable?: boolean;
+    snapToBottomIfFollowing?: boolean;
+  }): void => {
     const el = scrollRef.current;
     if (!el) return;
+    if (ackOpts?.snapToBottomIfFollowing) {
+      // 渐进挂载批次提交：跟随态走 writeBottom(el, false) 尊重闸 2；离底态严禁无补偿覆写滚动基线。
+      if (canFollow()) {
+        writeBottom(el, false);
+        prevScrollHeight.current = el.scrollHeight;
+        prevClientHeight.current = el.clientHeight;
+        downwardAccum.current = 0;
+        downwardIntent.current = false;
+      }
+      return;
+    }
     lastWritten.current = el.scrollTop;
     prevScrollTop.current = el.scrollTop;
     prevScrollHeight.current = el.scrollHeight;

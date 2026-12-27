@@ -32,6 +32,8 @@ function TurnRail({
   compactHit,
   onBeforeJump,
   onJumpToTop,
+  onEnsureMessageMounted,
+  mountedBatchVersion,
 }: {
   sessionId: string;
   scrollRef: React.RefObject<HTMLDivElement>;
@@ -43,6 +45,10 @@ function TurnRail({
   onBeforeJump?: () => void;
   /** 可选统一滚动端口（收口到 useStickToBottom.jumpToTop，遵守契约 856）。 */
   onJumpToTop?: (top: number, behavior?: ScrollBehavior) => void;
+  /** 渐进挂载宿主：跳转前同步挂载全部前缀消息，保证 offsetTop 落点稳定。 */
+  onEnsureMessageMounted?: () => void;
+  /** 渐进挂载分批推进版本号：独立触发一次 rAF 重测偏移。 */
+  mountedBatchVersion?: number;
 }): JSX.Element | null {
   const t = useT();
   const { surface, isPortalReset } = useConversationSurfaceState();
@@ -170,6 +176,12 @@ function TurnRail({
     };
   }, [turnKey, scrollRef]);
 
+  useEffect(() => {
+    if (mountedBatchVersion === undefined || mountedBatchVersion === 0) return;
+    const raf = requestAnimationFrame(() => measureRef.current());
+    return () => cancelAnimationFrame(raf);
+  }, [mountedBatchVersion]);
+
   // 滚动联动：视口 35% 高度线之下最后一轮为「当前轮」，映射到最近的刻度
   const updateActive = useCallback(() => {
     const scroller = scrollRef.current;
@@ -254,6 +266,9 @@ function TurnRail({
     leaveTimer.current = setTimeout(() => setHoveredTurnId(null), 220);
   };
   const jump = (id: string) => (): void => {
+    // 先打断跟随再触发 ensureMounted（flushSync）：避免跟随态跳转时先写底再跳顶闪烁。
+    onBeforeJump?.();
+    onEnsureMessageMounted?.();
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${escapeCssAttrValue(id)}"]`);
     if (scroller && node instanceof HTMLElement) {
@@ -261,8 +276,6 @@ function TurnRail({
       if (onJumpToTop) {
         onJumpToTop(top, 'smooth');
       } else {
-        // 先打断跟随再跳：跳转是「用户明确要看历史」的意图，落点不得被在途推流拽回。
-        onBeforeJump?.();
         scroller.scrollTo({ top, behavior: 'smooth' });
       }
     }

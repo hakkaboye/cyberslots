@@ -16,6 +16,7 @@ import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { persistDismissMap } from './dismissMap';
+import { bumpFileToolTick, messageMatchesFileTool } from './fileToolTick';
 import { findPendingRequest, planProgress } from './sessionCardSummary';
 import { showToast } from './toastStore';
 import type {
@@ -222,8 +223,10 @@ export function applySessionMessagesTruncated(
   // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
   // 锚点（本端发起的回退已自行截断），也必须清掉后台任务台账与隐藏签名 ——
   // 否则旧引擎的幽灵任务会一直留在 rail 上，直到下一次新任务出现。
+  let removedFileTool = false;
   mutateUi(set, payload.sessionId, (u) => {
     const truncated = idx >= 0 ? u.messages.slice(0, idx) : undefined;
+    removedFileTool = idx >= 0 && u.messages.slice(idx).some(messageMatchesFileTool);
     return {
       ...u,
       backgroundTasks: undefined,
@@ -239,6 +242,19 @@ export function applySessionMessagesTruncated(
         : {}),
     };
   });
+  if (removedFileTool) bumpFileToolTick(payload.sessionId);
+}
+
+/** 本地回退后同步截断视图消息并按需推进 `fileToolTick`。 */
+export function applyLocalUndoUi(set: ChatSetFn, sessionId: string, messageId: string): void {
+  let removedFileTool = false;
+  mutateUi(set, sessionId, (ui) => {
+    const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
+    if (idx < 0) return { ...ui, swarmSnapshot: undefined };
+    removedFileTool = ui.messages.slice(idx).some(messageMatchesFileTool);
+    return { ...ui, swarmSnapshot: undefined, messages: ui.messages.slice(0, idx) };
+  });
+  if (removedFileTool) bumpFileToolTick(sessionId);
 }
 
 /**

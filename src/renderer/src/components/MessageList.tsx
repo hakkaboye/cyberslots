@@ -14,8 +14,10 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { flushSync } from 'react-dom';
 import { Telescope, TerminalSquare } from 'lucide-react';
+import { isPinnableQuestion } from '@shared/questionPin';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { toolGroupSummary } from '@shared/turnFold';
@@ -107,16 +109,42 @@ function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): st
   return out;
 }
 
+const PROGRESSIVE_INITIAL_TAIL = 40;
+const PROGRESSIVE_BATCH_SIZE = 40;
+
+function computeInitialStart(items: readonly RenderItem[]): number {
+  if (items.length <= PROGRESSIVE_INITIAL_TAIL) return 0;
+  let lastPinnable = -1;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i]!;
+    if (it.type === 'msg' && it.msg.kind === 'user' && isPinnableQuestion(it.msg)) {
+      lastPinnable = i;
+      break;
+    }
+  }
+  return lastPinnable >= 0
+    ? Math.min(items.length - PROGRESSIVE_INITIAL_TAIL, lastPinnable)
+    : items.length - PROGRESSIVE_INITIAL_TAIL;
+}
+
 function MessageList({
   sessionId,
   messages,
   fetchTurnCosts = true,
   disableTranscriptHost = false,
+  progressiveMount = false,
+  hasRestoreRatio = false,
+  ensureMountedRef,
+  onMountedBatch,
 }: {
   sessionId: string;
   messages: UnifiedMessage[];
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
+  progressiveMount?: boolean;
+  hasRestoreRatio?: boolean;
+  ensureMountedRef?: MutableRefObject<(() => void) | null>;
+  onMountedBatch?: () => void;
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
@@ -334,6 +362,95 @@ function MessageList({
     () => ({ provided: true, sessionId, status, archived, sending, dispatching, undoing }),
     [sessionId, status, archived, sending, dispatching, undoing],
   );
+  const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated === true);
+  const highlightHit = useMemo(
+    () =>
+      highlightId != null &&
+      items.some((it) => renderItemIds(it).includes(highlightId)),
+    [highlightId, items],
+  );
+  const targetStart = useMemo(
+    () => (progressiveMount ? computeInitialStart(items) : 0),
+    [progressiveMount, items],
+  );
+  const [mountState, setMountState] = useState<{
+    sessionId: string;
+    hydrated: boolean;
+    start: number;
+  }>(() => ({
+    sessionId,
+    hydrated,
+    start: !progressiveMount || hasRestoreRatio || highlightHit ? 0 : targetStart,
+  }));
+  const isMountReset = mountState.sessionId !== sessionId || (!mountState.hydrated && hydrated);
+  const effectiveStart = !progressiveMount
+    ? 0
+    : isMountReset
+      ? hasRestoreRatio || highlightHit
+        ? 0
+        : targetStart
+      : hasRestoreRatio || (highlightHit && mountState.start > 0)
+        ? 0
+        : Math.min(mountState.start, targetStart);
+
+  useLayoutEffect(() => {
+    setMountState((prev) => {
+      const reset = prev.sessionId !== sessionId || (!prev.hydrated && hydrated);
+      if (reset) {
+        return prev.sessionId === sessionId && prev.hydrated === hydrated && prev.start === effectiveStart
+          ? prev
+          : { sessionId, hydrated, start: effectiveStart };
+      }
+      const nextStart = Math.min(prev.start, effectiveStart);
+      if (prev.hydrated === hydrated && prev.start === nextStart) return prev;
+      return { sessionId, hydrated, start: nextStart };
+    });
+  }, [sessionId, hydrated, effectiveStart]);
+
+  const onMountedBatchRef = useRef(onMountedBatch);
+  onMountedBatchRef.current = onMountedBatch;
+  const lastCommittedStartRef = useRef<{ sessionId: string; start: number }>({ sessionId, start: effectiveStart });
+
+  useLayoutEffect(() => {
+    const prev = lastCommittedStartRef.current;
+    lastCommittedStartRef.current = { sessionId, start: effectiveStart };
+    if (prev.sessionId === sessionId && effectiveStart < prev.start) {
+      onMountedBatchRef.current?.();
+    }
+  }, [sessionId, effectiveStart]);
+
+  useEffect(() => {
+    if (!ensureMountedRef) return;
+    const ensure = (): void => {
+      flushSync(() => {
+        setMountState((prev) => (prev.start === 0 && prev.sessionId === sessionId && prev.hydrated === hydrated ? prev : { sessionId, hydrated, start: 0 }));
+      });
+    };
+    ensureMountedRef.current = ensure;
+    return () => {
+      if (ensureMountedRef.current === ensure) ensureMountedRef.current = null;
+    };
+  }, [ensureMountedRef, sessionId, hydrated]);
+
+  useEffect(() => {
+    if (!progressiveMount || effectiveStart <= 0) return;
+    const step = (): void => {
+      setMountState((prev) => {
+        if (prev.sessionId !== sessionId) return prev;
+        const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - PROGRESSIVE_BATCH_SIZE);
+        return nextStart === prev.start ? prev : { ...prev, start: nextStart };
+      });
+    };
+    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+      const handle = window.requestIdleCallback(step, { timeout: 120 });
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timer = setTimeout(step, 16);
+    return () => clearTimeout(timer);
+  }, [progressiveMount, sessionId, effectiveStart]);
+
+  const visibleItems = effectiveStart > 0 ? items.slice(effectiveStart) : items;
+
   // 零新增 DOM 包裹层（保护 prependScrollAnchor 直接子项、RaceLane/StreamViewport gap 与 offsetTop 基准）。
   return (
     <SessionMetaContext.Provider value={metaCtxValue}>
@@ -341,7 +458,14 @@ function MessageList({
         <SessionEffortContext.Provider value={effortCtxValue}>
           <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
             <StreamFoldContext.Provider value={fold}>
-              {items.map((it) =>
+              {effectiveStart > 0 && (
+                <div
+                  data-progressive-placeholder=""
+                  aria-hidden="true"
+                  style={{ height: Math.min(effectiveStart * 64, 4800) }}
+                />
+              )}
+              {visibleItems.map((it) =>
                 it.type === 'msg' ? (
                   <div key={it.msg.id} data-msg-id={it.msg.id}>
                     <MessageItem
