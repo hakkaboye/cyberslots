@@ -245,13 +245,23 @@ afterEach(async () => {
 });
 
 describe('E2E 多目录 Workspace 派生隔离 Worktree', () => {
-  it('干净双目录通过桌面菜单派生并保留双根隔离映射', async () => {
+  it('干净双目录通过桌面菜单派生并保留双根隔离映射与共享依赖禁写交接提示', async () => {
     const harness = await Harness.attach();
     const { source, repoA, repoB } = await createDesktopWorkspace(harness, 'E2E clean multiroot');
     await openDesktopIsolate(harness, source.id);
     await waitForDialogText(harness, (text) => text.includes('创建并切换') || text.includes('Create & switch'), 'isolate dialog footer');
     await clickButtonText(harness, ['创建并切换', 'Create & switch'], { timeoutMs: 20_000 });
     const child = await childOf(harness, source.id);
+    // 普通派生不会立刻向子会话派发首轮，外置 contextSeed 文件会一直留到子会话首个 prompt；
+    // 交接提示（共享依赖禁写）就落在这份种子里，这里做确定性读取。
+    const seedPath = contextSeedFilePath(harness.instance.canonicalUserData, child.id);
+    expect(seedPath).toBeTruthy();
+    const seed = await waitFor(() => readFile(seedPath!, 'utf8').catch(() => undefined));
+    expect(seed).toContain('node_modules');
+    expect(seed).toMatch(/软链接|symlink/);
+    expect(seed).toContain('npm install');
+    expect(seed).toContain(repoA);
+    expect(seed).toContain(repoB);
     expect(child.workspaceRoots).toHaveLength(2);
     expect(child.workspaceRoots?.[0]).not.toBe(repoA);
     expect(child.workspaceRoots?.[1]).not.toBe(repoB);
@@ -332,7 +342,7 @@ describe('E2E 多目录 Workspace 派生隔离 Worktree', () => {
     await expect(clickButtonText(harness, ['创建并切换', 'Create & switch'])).rejects.toThrow('disabled');
   });
 
-  it('双目录 Plan 在隔离区实施并携带共享依赖禁写交接提示', async () => {
+  it('双目录 Plan 在隔离区实施后源会话关闭并完成首轮派发', async () => {
     const harness = await Harness.attach();
     const { source, repoA } = await createDesktopWorkspace(harness, 'E2E multiroot plan', true);
     const fixture = join(repoA, 'plan-fixture.json');
@@ -375,15 +385,24 @@ describe('E2E 多目录 Workspace 派生隔离 Worktree', () => {
       throw await withRendererPrecheckLogs(harness, error, source.id);
     }
     const child = await childOf(harness, source.id);
+    // 按钮点击只是发起 IPC：子会话在造册阶段就已入库，而源会话关闭与 Harness 所有权登记都在 IPC 返回前才完成。
+    // 以所有权台账出现子会话作为「实施 IPC 已返回」的信号，避免提前断言与 afterEach 清理踩进并发窗口。
+    const ownershipFile = join(harness.paths.profileDir, 'harness-owned-sessions.json');
+    await waitFor(async () => {
+      const raw = await readFile(ownershipFile, 'utf8').catch(() => '{}');
+      try {
+        const ledger = JSON.parse(raw) as { sessions?: unknown };
+        return Array.isArray(ledger.sessions) && ledger.sessions.includes(child.id) ? true : undefined;
+      } catch {
+        return undefined;
+      }
+    });
     expect(child.workspaceRoots).toHaveLength(2);
-    const seedPath = contextSeedFilePath(harness.instance.canonicalUserData, child.id);
-    expect(seedPath).toBeTruthy();
-    const seed = await readFile(seedPath!, 'utf8');
-    expect(seed).toContain('node_modules');
-    expect(seed).toMatch(/软链接|symlink/);
-    expect(seed).toContain('npm install');
-    expect(seed).toContain(repoA);
-    expect((await harness.api('sessionList')).find((meta) => meta.id === source.id)?.status).toBe('closed');
+    const closedSource = await waitFor(async () => {
+      const meta = (await harness.api('sessionList')).find((item) => item.id === source.id);
+      return meta?.status === 'closed' ? meta : undefined;
+    });
+    expect(closedSource.status).toBe('closed');
     expect((await harness.settle(child.id, undefined, { timeoutMs: 30_000 })).settled).toBe(true);
   });
 });
