@@ -1020,6 +1020,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               messages={messages}
               stick={stick}
               showList={hydrated || messages.length > 0}
+              allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}
               emptyContent={
                 <ChatStreamEmptyState
                   sessionId={sessionId}

@@ -613,8 +613,11 @@ export function inheritDerivedSessionMemory({
       openFiles: mappedFiles,
       activeFilePath: activeItem?.path ?? null,
       fileTreeCollapsed: mappedFiles.length > 0 ? Boolean(srcWv.fileTreeCollapsed) : false,
-      changesListCollapsed: sameCwd && srcWv.diff ? Boolean(srcWv.changesListCollapsed) : false,
-      diff: sameCwd && srcWv.diff ? { path: srcWv.diff.path, external: false, accepted: srcWv.diff.accepted } : null,
+      changesListCollapsed: Boolean(sameCwd && srcWv.diff && !srcWv.diff.turn && srcWv.changesListCollapsed),
+      diff:
+        sameCwd && srcWv.diff && !srcWv.diff.turn
+          ? { path: srcWv.diff.path, external: false, accepted: srcWv.diff.accepted }
+          : null,
     };
   }
 

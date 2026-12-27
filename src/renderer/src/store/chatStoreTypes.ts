@@ -729,6 +729,7 @@ export interface ChatState {
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string, line?: number): void;
+  requestTurnChangePreview(sessionId: string, messageId: string, rawPath: string): void;
   /** 登记一次工作区文件变更（FileTree 删除/改名/移动成功后调用）。
    *  WorkspacePanel 消费：命中已打开文件时关预览 / 迁移路径 / 触发失效探针。 */
   pushFsEvent(sessionId: string, ev: Omit<FsPathEvent, 'nonce'>): void;
@@ -978,6 +979,8 @@ export interface WorkspaceDiffView {
   external: boolean;
   accepted?: boolean;
   line?: number;
+  /** 仅单轮快照 diff 携带；缺省表示会话累计 diff。 */
+  turn?: { messageId: string };
 }
 
 /** WorkspacePanel 的会话级视图状态：多开文件标签、收起状态与变更 diff 分别保留，

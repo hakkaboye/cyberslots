@@ -51,6 +51,7 @@ import { captureInteractionRequestTime, reconcileInteractionSessions } from './i
 import { buildStorePatchForRemovedSessions, disposeRemovedSessionsEffects } from './sessionMemoryLifecycle';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
+import { peekSessionMemory } from './rightPanelMemoryStore';
 
 /** 单调递增的预览请求序号：避免同毫秒连点同一文件:行号时被 FilePreview 的 path:line:nonce 去重吞掉。 */
 let previewNonceSeq = 0;
@@ -75,6 +76,7 @@ export type ChatManageActions = Pick<
   | 'clearSentDiffComments'
   | 'requestFilePreview'
   | 'requestChangePreview'
+  | 'requestTurnChangePreview'
   | 'renameSession'
   | 'pinSession'
   | 'lockSession'
@@ -344,6 +346,35 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
         }
         if (fallbackAllowed) open(fallback);
       });
+    },
+
+    requestTurnChangePreview(sessionId, messageId, rawPath) {
+      const sessions = get().sessions;
+      const meta = sessions.find((m) => m.id === sessionId);
+      if (!meta || meta.chatMode !== 'work' || !meta.cwd || meta.sidechat || meta.raceId) return;
+      const roots = sessionRootsOf(meta);
+      if (roots.length === 0) return;
+      const path = resolvePanelPath(roots, meta.cwd, rawPath);
+      if (!isPathInsideAnyRoot(path, roots)) return;
+      // 同步推进 changePreviewSeq，作废任何在途异步 requestChangePreview 相对路径解析。
+      changePreviewSeq.set(sessionId, (changePreviewSeq.get(sessionId) ?? 0) + 1);
+      const mem = peekSessionMemory(sessionId);
+      if (mem) mem.workspace.externalDiffGate = null;
+      set((s) => {
+        const nextPending = { ...s.pendingChangePreview };
+        delete nextPending[sessionId];
+        return {
+          pendingChangePreview: nextPending,
+          workspaceViews: {
+            ...s.workspaceViews,
+            [sessionId]: {
+              ...s.workspaceViews[sessionId],
+              diff: { path, turn: { messageId }, external: false, accepted: false },
+            },
+          },
+        };
+      });
+      get().setRightPanel(sessionId, { activeTab: 'changes', open: true });
     },
 
     async renameSession(id, title) {

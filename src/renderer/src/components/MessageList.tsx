@@ -19,6 +19,7 @@ import { Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { toolGroupSummary } from '@shared/turnFold';
+import { buildTurnPromptIds } from '@shared/turnChanges';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import {
   resolveWorkedExpansionId,
@@ -112,11 +113,13 @@ function MessageList({
   messages,
   fetchTurnCosts = true,
   disableTranscriptHost = false,
+  allowTurnChanges = false,
 }: {
   sessionId: string;
   messages: UnifiedMessage[];
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
+  allowTurnChanges?: boolean;
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
@@ -126,6 +129,7 @@ function MessageList({
   const sessionCodexProviderId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.codexProviderId);
   const sessionAgySlot = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.antigravityAccountSlot);
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const sessionCreatedAt = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.createdAt);
   const sessionModels = useChatStore((s) => s.ui[sessionId]?.models);
   const agySlotModels = useChatStore((s) => antigravityModelsForSession(s, sessionAgySlot));
   const sessionEffort = useChatStore((s) => s.efforts[sessionId]);
@@ -252,6 +256,10 @@ function MessageList({
   }, [streamResult]);
   const items = streamResult.items;
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
+  const turnPromptIds = useMemo(
+    () => (allowTurnChanges ? buildTurnPromptIds(messages, sessionCreatedAt) : undefined),
+    [allowTurnChanges, messages, sessionCreatedAt],
+  );
   const preSwitchErrorIds = useMemo(() => collectPreSwitchErrorIds(messages), [messages]);
   // 单回合过程指标：逐 id 值相等复用旧对象引用，ref 回写移至提交后 useLayoutEffect（契约 856）。
   const prevTurnMetricsRef = useRef<Map<string, TurnMetrics>>(new Map());
@@ -352,6 +360,7 @@ function MessageList({
                       conclusionText={it.msg.kind === 'turn_end' ? (turnConclusions.get(it.msg.id) ?? '') : undefined}
                       turnCost={it.msg.kind === 'turn_end' ? turnCosts[it.msg.id] : undefined}
                       turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics.get(it.msg.id) : undefined}
+                      promptMessageId={it.msg.kind === 'turn_end' ? turnPromptIds?.get(it.msg.id) : undefined}
                       historicalPreSwitch={it.msg.kind === 'error' && preSwitchErrorIds.has(it.msg.id) ? true : undefined}
                     />
                   </div>
@@ -390,6 +399,7 @@ function MessageList({
                       turnConclusions={turnConclusions}
                       turnCosts={turnCosts}
                       turnMetrics={turnMetrics}
+                      turnPromptIds={turnPromptIds}
                       highlightId={highlightId}
                       highlightNonce={highlightNonce}
                     />
@@ -431,6 +441,7 @@ function WorkedFor({
   turnConclusions,
   turnCosts,
   turnMetrics,
+  turnPromptIds,
   highlightId,
   highlightNonce,
 }: {
@@ -443,6 +454,7 @@ function WorkedFor({
   turnConclusions?: Map<string, string>;
   turnCosts?: Record<string, TurnUsageCost>;
   turnMetrics?: Map<string, TurnMetrics>;
+  turnPromptIds?: Map<string, string>;
   highlightId?: string;
   highlightNonce?: number;
 }): JSX.Element {
@@ -542,6 +554,7 @@ function WorkedFor({
               turnConclusions={turnConclusions}
               turnCosts={turnCosts}
               turnMetrics={turnMetrics}
+              turnPromptIds={turnPromptIds}
               highlightId={highlightId}
               highlightNonce={highlightNonce}
             />
@@ -554,6 +567,7 @@ function WorkedFor({
               conclusionText={it.msg.kind === 'turn_end' ? turnConclusions?.get(it.msg.id) : undefined}
               turnCost={it.msg.kind === 'turn_end' ? turnCosts?.[it.msg.id] : undefined}
               turnMetrics={it.msg.kind === 'turn_end' ? turnMetrics?.get(it.msg.id) : undefined}
+              promptMessageId={it.msg.kind === 'turn_end' ? turnPromptIds?.get(it.msg.id) : undefined}
             />
           </div>
         ) : (
@@ -592,6 +606,7 @@ const WorkedForMemo = memo(WorkedFor, (prev, next) => {
     if (prev.turnConclusions?.get(id) !== next.turnConclusions?.get(id)) return false;
     if (prev.turnCosts?.[id] !== next.turnCosts?.[id]) return false;
     if (prev.turnMetrics?.get(id) !== next.turnMetrics?.get(id)) return false;
+    if (prev.turnPromptIds?.get(id) !== next.turnPromptIds?.get(id)) return false;
   }
   return true;
 });
