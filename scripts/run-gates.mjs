@@ -33,11 +33,12 @@
  * 纪律：本脚本只负责**编排与汇总**，不实现任何判据 —— 每条门禁都是既有脚本，
  * 这样门禁本身仍可单独运行与单独自检。
  */
-import { execFileSync, spawn } from 'node:child_process';
-import { readFileSync, existsSync, rmSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path, { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { freezeHarnessEvidenceFromDevHome } from './harness/evidence-freeze.mjs';
 
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const VITEST_ENTRY = 'node_modules/vitest/vitest.mjs';
@@ -352,7 +353,22 @@ const GATES = {
     args: ['run', 'test:e2e'],
     shardOnlyIndex: 1,
     isolatedDevHome: true,
+    isolatedRunsDir: true,
     runAfterIfPresent: ['test', 'perf:budget'],
+  },
+  'harness:e2e:desktop': {
+    label: 'Dev Harness 桌面 E2E 观察档（shared + isolated）',
+    cmd: process.execPath,
+    args: ['scripts/harness/run-e2e-suite.mjs', '--suite', 'desktop'],
+    isolatedDevHome: true,
+    isolatedRunsDir: true,
+  },
+  'harness:e2e:mobile': {
+    label: 'Dev Harness 移动模拟 E2E 观察档（remote-mobile）',
+    cmd: process.execPath,
+    args: ['scripts/harness/run-e2e-suite.mjs', '--suite', 'mobile'],
+    isolatedDevHome: true,
+    isolatedRunsDir: true,
   },
   'harness:selftest': {
     label: 'Dev Harness 隔离/分析/产物门禁自检',
@@ -973,6 +989,10 @@ const AGGREGATES = {
     'release-notes:selftest',
   ],
   'ci-behavior': ['test', 'perf:budget', 'harness:e2e'],
+  // 观察期独立 E2E 聚合（供 .github/workflows/e2e.yml 调用；暂不并入 ci-all 以避免与 ci-behavior 双跑，
+  // 满足 14 天观察门槛后再合入 ci.yml 并从 ci-behavior 摘除旧 harness:e2e）。
+  'ci-e2e-desktop': ['harness:e2e:desktop'],
+  'ci-e2e-mobile': ['harness:e2e:mobile'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
   // 跨平台定向：CI 的 platform job 在 windows-latest / ubuntu-latest 两个 runner 上
   // 调用本聚合（同一份清单、同一 SHA）。单独命名而不并进 ci-static，是因为它必须
@@ -1193,6 +1213,15 @@ function resolveGateInvocation(gate, { baseEnv = process.env, engine, shard = nu
       `cs-harness-gate-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
     );
   }
+  if (gate.isolatedRunsDir && !env.CS_HARNESS_RUNS_DIR?.trim()) {
+    const labelSlug = String(gate.args?.at(-1) ?? 'e2e').replace(/[^A-Za-z0-9_-]/g, '-');
+    env.CS_HARNESS_RUNS_DIR = join(
+      ROOT,
+      '.dev',
+      'test-runs',
+      `gate-${labelSlug}-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    );
+  }
   const args = [...(gate.args ?? [])];
   if (shard && gate.allowShard) {
     if (gate.cmd === 'npm') args.push('--', `--shard=${shard.spec}`);
@@ -1201,8 +1230,75 @@ function resolveGateInvocation(gate, { baseEnv = process.env, engine, shard = nu
   return { cmd: gate.cmd, args, env };
 }
 
+const activeSignalCleanups = new Set();
+const activeSignalChildren = new Set();
+let activeReceivedSignal;
+let signalHandlersInstalled = false;
+let signalExiting = false;
+
+function signalChildTree(child, signal) {
+  if (!child?.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      if (signal === 'SIGKILL') {
+        spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' });
+      } else {
+        child.kill(signal);
+      }
+      return;
+    }
+    try {
+      process.kill(-child.pid, signal);
+    } catch {
+      child.kill(signal);
+    }
+  } catch {
+    /* child may have already exited */
+  }
+}
+
+function ensureProcessSignalHandlers() {
+  if (signalHandlersInstalled) return;
+  signalHandlersInstalled = true;
+  const onSignal = (signal) => {
+    activeReceivedSignal = activeReceivedSignal ?? signal;
+    for (const child of activeSignalChildren) signalChildTree(child, signal);
+    if (signalExiting) return;
+    signalExiting = true;
+    const forceKillTimer = setTimeout(() => {
+      for (const child of activeSignalChildren) signalChildTree(child, 'SIGKILL');
+    }, 5_000);
+    forceKillTimer.unref?.();
+    const waitForChildren = new Promise((resolveWait) => {
+      if (activeSignalChildren.size === 0) {
+        resolveWait();
+        return;
+      }
+      const timer = setTimeout(resolveWait, 6_000);
+      timer.unref?.();
+      const poll = setInterval(() => {
+        if (activeSignalChildren.size === 0) {
+          clearInterval(poll);
+          clearTimeout(timer);
+          resolveWait();
+        }
+      }, 50);
+      poll.unref?.();
+    });
+    void waitForChildren
+      .then(() => Promise.allSettled([...activeSignalCleanups].map((fn) => fn())))
+      .finally(() => {
+        clearTimeout(forceKillTimer);
+        process.exit(activeReceivedSignal === 'SIGINT' ? 130 : 143);
+      });
+  };
+  process.on('SIGINT', () => onSignal('SIGINT'));
+  process.on('SIGTERM', () => onSignal('SIGTERM'));
+}
+
 /** 跑一条门禁；返回 {ok, code, ms}。 */
 function runGate(name, gate, { engine, shard = null, baseEnv = process.env } = {}) {
+  ensureProcessSignalHandlers();
   return new Promise((resolve) => {
     const started = Date.now();
     const { cmd, args, env } = resolveGateInvocation(gate, { baseEnv, engine, shard });
@@ -1211,26 +1307,66 @@ function runGate(name, gate, { engine, shard = null, baseEnv = process.env } = {
       env,
       stdio: 'inherit',
       shell: false,
+      detached: process.platform !== 'win32',
       // Windows 上 npm 是 .cmd，spawn 不带 shell 找不到 —— 显式走 npm.cmd。
       ...(process.platform === 'win32' && cmd === 'npm' ? { shell: true } : {}),
     });
+    const isStrictlyInsideDir = (target, rootDir) => {
+      const resolveReal = (p) => {
+        const abs = path.resolve(p);
+        try {
+          return realpathSync(abs);
+        } catch {
+          return abs;
+        }
+      };
+      const norm = (p) => (process.platform === 'win32' ? resolveReal(p).toLowerCase() : resolveReal(p));
+      const rel = path.relative(norm(rootDir), norm(target));
+      return Boolean(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+    };
+    let cleanupPromise;
     const cleanupIsolatedDevHome = () => {
-      if (!gate.isolatedDevHome || !env.CS_DEV_HOME) return;
-      if (!path.resolve(env.CS_DEV_HOME).startsWith(path.resolve(os.tmpdir()))) return;
-      try {
-        rmSync(env.CS_DEV_HOME, { recursive: true, force: true });
-      } catch {
-        /* cleanup is best-effort; next run uses a fresh path */
-      }
+      cleanupPromise ??= (async () => {
+        if (!gate.isolatedDevHome || !env.CS_DEV_HOME) return;
+        if (env.CS_HARNESS_RUNS_DIR?.trim()) {
+          await freezeHarnessEvidenceFromDevHome({
+            devHome: env.CS_DEV_HOME,
+            runsDir: env.CS_HARNESS_RUNS_DIR.trim(),
+          }).catch((err) => {
+            console.warn(`[gates] ${name} 证据冻结失败：${err?.message ?? err}`);
+          });
+        }
+        if (!isStrictlyInsideDir(env.CS_DEV_HOME, os.tmpdir())) return;
+        try {
+          rmSync(env.CS_DEV_HOME, { recursive: true, force: true });
+        } catch {
+          /* cleanup is best-effort; next run uses a fresh path */
+        }
+      })();
+      return cleanupPromise;
+    };
+    activeSignalChildren.add(child);
+    activeSignalCleanups.add(cleanupIsolatedDevHome);
+    let settled = false;
+    const finalize = (result) => {
+      if (settled) return;
+      settled = true;
+      activeSignalChildren.delete(child);
+      void cleanupIsolatedDevHome().finally(() => {
+        activeSignalCleanups.delete(cleanupIsolatedDevHome);
+        if (activeReceivedSignal) {
+          // 由进程级信号协调器统一等待全部并发兄弟门禁完成清理并 exit。
+          return;
+        }
+        resolve(result);
+      });
     };
     child.on('error', (err) => {
       console.error(`[gates] ${name} 无法启动：${err.message}`);
-      cleanupIsolatedDevHome();
-      resolve({ ok: false, code: -1, ms: Date.now() - started });
+      finalize({ ok: false, code: -1, ms: Date.now() - started });
     });
     child.on('close', (code) => {
-      cleanupIsolatedDevHome();
-      resolve({ ok: code === 0, code, ms: Date.now() - started });
+      finalize({ ok: code === 0, code, ms: Date.now() - started });
     });
   });
 }
@@ -1614,6 +1750,9 @@ async function cmdSelftest() {
     if (gate.isolatedDevHome !== undefined && typeof gate.isolatedDevHome !== 'boolean') {
       problems.push(`[selftest] 门禁 ${name} 的 isolatedDevHome 不是布尔值`);
     }
+    if (gate.isolatedRunsDir !== undefined && typeof gate.isolatedRunsDir !== 'boolean') {
+      problems.push(`[selftest] 门禁 ${name} 的 isolatedRunsDir 不是布尔值`);
+    }
     if (
       gate.shardOnlyIndex !== undefined &&
       (typeof gate.shardOnlyIndex !== 'number' || !Number.isSafeInteger(gate.shardOnlyIndex) || gate.shardOnlyIndex < 1)
@@ -1656,6 +1795,27 @@ async function cmdSelftest() {
     }
     if (!harnessGate.runAfterIfPresent?.includes('perf:budget')) {
       problems.push('[selftest] harness:e2e 必须排在 perf:budget 之后');
+    }
+  }
+  const e2ePair = planGates(['ci-e2e-desktop', 'ci-e2e-mobile']);
+  if (!e2ePair.includes('harness:e2e:desktop') || !e2ePair.includes('harness:e2e:mobile') || e2ePair.length !== 2) {
+    problems.push(`[selftest] ci-e2e-desktop 与 ci-e2e-mobile 必须使用不同 gate ID 且各执行一次：${JSON.stringify(e2ePair)}`);
+  }
+  for (const id of ['harness:e2e:desktop', 'harness:e2e:mobile']) {
+    const g = GATES[id];
+    if (!g?.isolatedDevHome || !g?.isolatedRunsDir) {
+      problems.push(`[selftest] ${id} 必须同时开启 isolatedDevHome 与 isolatedRunsDir`);
+    } else {
+      const invA = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH } });
+      const invB = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH } });
+      if (!invA.env.CS_HARNESS_RUNS_DIR || invA.env.CS_HARNESS_RUNS_DIR === invB.env.CS_HARNESS_RUNS_DIR) {
+        problems.push(`[selftest] ${id} 未生成唯一的 CS_HARNESS_RUNS_DIR`);
+      }
+      const explicitRuns = join(os.tmpdir(), 'explicit-e2e-runs');
+      const invExplicit = resolveGateInvocation(g, { baseEnv: { PATH: process.env.PATH, CS_HARNESS_RUNS_DIR: explicitRuns } });
+      if (invExplicit.env.CS_HARNESS_RUNS_DIR !== explicitRuns) {
+        problems.push(`[selftest] ${id} 必须保留显式传入的 CS_HARNESS_RUNS_DIR`);
+      }
     }
   }
 

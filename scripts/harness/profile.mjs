@@ -1,13 +1,13 @@
 import { spawn } from 'node:child_process';
 import { execFile } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { closeSync, openSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
-import { assert, readJson, ROOT, sha1, sleep, writeJsonAtomic } from './common.mjs';
+import { assert, errorSignature, readJson, ROOT, sha1, sleep, writeJsonAtomic } from './common.mjs';
 import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree, terminateUnverifiedProcess, waitProcessExit } from './process.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -42,14 +42,14 @@ function pathsOverlap(left, right) {
   const b = canonicalPath(right);
   const aToB = relative(a, b);
   const bToA = relative(b, a);
-  const inside = (rel) => rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  const inside = (rel) => rel === '' || (rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\') && !isAbsolute(rel));
   return inside(aToB) || inside(bToA);
 }
 
 export function profilePaths(profile = 'default') {
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(profile)) throw new Error(`Invalid profile: ${profile}`);
   const explicitHome = process.env.CS_DEV_HOME?.trim();
-  if (explicitHome !== undefined ? !isAbsolute(explicitHome) : false) {
+  if (explicitHome !== undefined && explicitHome !== '' && !isAbsolute(explicitHome)) {
     throw new Error(`CS_DEV_HOME must be an absolute path: ${explicitHome}`);
   }
   if (explicitHome && pathsOverlap(explicitHome, ROOT)) {
@@ -64,6 +64,15 @@ export function profilePaths(profile = 'default') {
   const profileDir = join(base, profile);
   const userdata = join(profileDir, 'userdata');
   const sandboxDir = join(profileDir, 'sandboxes');
+  const explicitRunsDir = process.env.CS_HARNESS_RUNS_DIR?.trim();
+  if (explicitRunsDir !== undefined && explicitRunsDir !== '' && !isAbsolute(explicitRunsDir)) {
+    throw new Error(`CS_HARNESS_RUNS_DIR must be an absolute path: ${explicitRunsDir}`);
+  }
+  const runsDir = explicitRunsDir ? resolve(explicitRunsDir) : join(ROOT, '.dev', 'test-runs');
+  if (pathsOverlap(runsDir, profileDir) || pathsOverlap(runsDir, userdata)) {
+    throw new Error(`CS_HARNESS_RUNS_DIR must not overlap profileDir/userdata: ${runsDir}`);
+  }
+  const currentRunSuffix = explicitRunsDir ? `-${sha1(canonicalPath(runsDir)).slice(0, 8)}` : '';
   return {
     profile,
     base,
@@ -73,10 +82,11 @@ export function profilePaths(profile = 'default') {
     demoRepo: join(sandboxDir, 'demo-repo'),
     instanceFile: join(profileDir, 'instance.json'),
     supervisorFile: join(profileDir, 'supervisor.json'),
+    bootstrapLogFile: join(profileDir, 'bootstrap.log'),
     lockFile: join(base, 'locks', `${profile}.lock.json`),
     backupsDir: join(base, 'backups'),
-    runsDir: join(ROOT, '.dev', 'test-runs'),
-    currentRunFile: join(ROOT, '.dev', `harness-current-${repoKey}-${profile}.json`),
+    runsDir,
+    currentRunFile: join(ROOT, '.dev', `harness-current-${repoKey}-${profile}${currentRunSuffix}.json`),
   };
 }
 
@@ -234,6 +244,14 @@ export async function settleSession(instance, options) {
   }
 }
 
+async function bootstrapLogTail(paths, maxLines = 40) {
+  if (!paths?.bootstrapLogFile) return '';
+  const text = await readFile(paths.bootstrapLogFile, 'utf8').catch(() => '');
+  if (!text) return '';
+  const tail = text.split(/\r?\n/).filter(Boolean).slice(-maxLines).map((line) => errorSignature(line));
+  return tail.length > 0 ? `\nbootstrap.log tail:\n${tail.join('\n')}` : '';
+}
+
 async function waitForInstance(paths, supervisor, timeoutMs = 240_000) {
   const deadline = Date.now() + timeoutMs;
   let lastHealth;
@@ -244,12 +262,14 @@ async function waitForInstance(paths, supervisor, timeoutMs = 240_000) {
       if (lastHealth.rendererReady) return instance;
     }
     if (supervisor?.exitCode !== null && supervisor?.exitCode !== undefined) {
-      throw new Error(`Dev supervisor exited with code ${supervisor.exitCode}`);
+      throw new Error(`Dev supervisor exited with code ${supervisor.exitCode}${await bootstrapLogTail(paths)}`);
     }
-    if (supervisor?.signalCode) throw new Error(`Dev supervisor exited with signal ${supervisor.signalCode}`);
+    if (supervisor?.signalCode) {
+      throw new Error(`Dev supervisor exited with signal ${supervisor.signalCode}${await bootstrapLogTail(paths)}`);
+    }
     await sleep(200);
   }
-  throw new Error(`Harness startup timed out; last health=${JSON.stringify(lastHealth ?? null)}`);
+  throw new Error(`Harness startup timed out; last health=${JSON.stringify(lastHealth ?? null)}${await bootstrapLogTail(paths)}`);
 }
 
 async function productionDataDirs() {
@@ -486,14 +506,29 @@ export async function upProfile(paths, { fresh = false, live = false, withRemote
       // 必须全平台 detached：Scenario 在 Vitest test worker 内调用 restartProfile() 时，
       // 新 supervisor 若跟随 worker 进程组/生命周期，worker 回收会连带杀死 Harness，
       // 后续场景全部 attach 失败（Windows 上 detached:false 已实测复现）。
-      supervisor = spawn(process.execPath, [join(ROOT, 'scripts', 'dev.mjs'), '--frozen'], {
-        cwd: ROOT,
-        env,
-        detached: true,
-        shell: false,
-        windowsHide: true,
-        stdio: 'ignore',
-      });
+      // stdout/stderr 重定向到 profileDir/bootstrap.log（文件 fd 而非 pipe，仍保持 unref 可退出），
+      // 防止启动失败时只剩 "startup timed out" 而无任何阶段日志。
+      await appendFile(
+        paths.bootstrapLogFile,
+        `\n=== harness bootstrap profile=${paths.profile} at=${new Date().toISOString()} withRemote=${withRemote} live=${live} ===\n`,
+        { encoding: 'utf8', mode: 0o600 },
+      );
+      const bootstrapFd = openSync(paths.bootstrapLogFile, 'a', 0o600);
+      try {
+        supervisor = spawn(process.execPath, [join(ROOT, 'scripts', 'dev.mjs'), '--frozen'], {
+          cwd: ROOT,
+          env,
+          detached: true,
+          shell: false,
+          windowsHide: true,
+          stdio: ['ignore', bootstrapFd, bootstrapFd],
+        });
+        supervisor.on('error', (spawnErr) => {
+          void appendFile(paths.bootstrapLogFile, `supervisor spawn error: ${errorSignature(spawnErr)}\n`, 'utf8').catch(() => undefined);
+        });
+      } finally {
+        closeSync(bootstrapFd);
+      }
       supervisorIdentity = await processIdentity(supervisor.pid);
       if (!supervisorIdentity) throw new Error('Cannot establish dev supervisor identity');
       await writeJsonAtomic(paths.supervisorFile, { pid: supervisor.pid, identity: supervisorIdentity, startedAt: Date.now() });

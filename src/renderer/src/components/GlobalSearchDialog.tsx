@@ -313,6 +313,7 @@ export default function GlobalSearchDialog({
         <Search size={18} className="shrink-0 self-center text-accent" />
         <input
           ref={inputRef}
+          data-testid="global-search-input"
           value={query}
           onChange={(e) => handleInputChange(e.target.value)}
           onKeyDown={handleKeyDown}

@@ -1,8 +1,27 @@
-import { stat, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative } from 'node:path';
 
-import { appendNdjson, errorSignature, nowId, readJson, writeJsonAtomic } from './common.mjs';
+import { appendNdjson, errorSignature, nowId, readJson, sha1, writeJsonAtomic } from './common.mjs';
 import { harnessRequest } from './profile.mjs';
+
+function toPosixRelative(baseDir, filePath) {
+  const rel = relative(baseDir, filePath).replace(/\\/g, '/');
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  return rel;
+}
+
+function sanitizePageUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return 'unknown';
+  if (rawUrl === 'about:blank') return 'about:blank';
+  if (rawUrl.startsWith('data:')) return 'data:<redacted>';
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<invalid-url>';
+  }
+}
 
 function logFlushFailureReasons(perf) {
   if (!perf || typeof perf !== 'object') return ['flush-response-missing'];
@@ -268,29 +287,51 @@ export async function recordAction(run, action, fn, { expectError } = {}) {
 /** @param {{ failure?: boolean, expectedFailure?: boolean, file?: string, action?: string }} [options] */
 export async function recordArtifact(run, page, name = 'artifact', options = {}) {
   const { failure = false, expectedFailure = false, file: requestedFile, action } = options;
-  if (!page) return undefined;
+  if (!page) {
+    if (failure && !expectedFailure) {
+      const manifest = await readJson(run.manifestFile, run.manifest);
+      manifest.ok = false;
+      manifest.failureReasons ??= [];
+      manifest.failureReasons.push(`artifact:${String(name)}:no-page`);
+      manifest.updatedAt = new Date().toISOString();
+      await writeJsonAtomic(run.manifestFile, manifest);
+      await writeReport(run, manifest);
+    }
+    return undefined;
+  }
   const slug = String(name).replace(/[^A-Za-z0-9_.-]/g, '-').slice(0, 80) || 'artifact';
   const file = requestedFile ?? join(run.dir, 'artifacts', `${slug}-${Date.now()}.png`);
   if (!requestedFile) {
     const { screenshot } = await import('./cdp.mjs');
     await screenshot(page, file);
   }
-  const info = await stat(file);
-  if (!info.isFile() || info.size <= 0) throw new Error(`Harness artifact is empty: ${file}`);
+  const info = await lstat(file);
+  if (info.isSymbolicLink() || !info.isFile() || info.size <= 0) throw new Error(`Harness artifact is invalid or empty: ${file}`);
+  const bytes = await readFile(file);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const relativePath = toPosixRelative(run.dir, file);
+  const recordedFile = relativePath ?? `<external>/${sha1(file).slice(0, 8)}-${basename(file)}`;
   const manifest = await readJson(run.manifestFile, run.manifest);
   const artifacts = new Set(manifest.artifacts ?? []);
-  artifacts.add(file);
+  artifacts.add(recordedFile);
   manifest.artifacts = [...artifacts];
   manifest.artifactRecords ??= [];
-  if (!manifest.artifactRecords.some((entry) => entry.file === file)) {
-    manifest.artifactRecords.push({
-      file,
-      name: slug,
-      at: new Date().toISOString(),
-      action: action ?? manifest.lastAction ?? null,
-      pageUrl: typeof page.url === 'function' ? page.url() : 'unknown',
-      expectedFailure,
-    });
+  const nextRecord = {
+    file: recordedFile,
+    size: info.size,
+    sha256,
+    name: slug,
+    at: new Date().toISOString(),
+    action: action ?? manifest.lastAction ?? null,
+    pageUrl: typeof page.url === 'function' ? sanitizePageUrl(page.url()) : 'unknown',
+    expectedFailure,
+    ...(relativePath ? {} : { external: true }),
+  };
+  const existingIdx = manifest.artifactRecords.findIndex((entry) => entry.file === recordedFile);
+  if (existingIdx >= 0) {
+    manifest.artifactRecords[existingIdx] = nextRecord;
+  } else {
+    manifest.artifactRecords.push(nextRecord);
   }
   if (failure && !expectedFailure) {
     manifest.ok = false;
@@ -308,10 +349,10 @@ export async function recordArtifact(run, page, name = 'artifact', options = {})
   return file;
 }
 
-/** @param {{ expected?: boolean, action?: string }} [options] */
+/** @param {{ expected?: boolean, file?: string, action?: string }} [options] */
 export async function recordFailureArtifact(run, page, name = 'failure', options = {}) {
-  const { expected = false, action } = options;
-  return recordArtifact(run, page, name, { failure: true, expectedFailure: expected, action });
+  const { expected = false, file, action } = options;
+  return recordArtifact(run, page, name, { failure: true, expectedFailure: expected, file, action });
 }
 
 export async function markRunCoverage(run, target, { status = 'observed', via, reason, mobile } = {}) {

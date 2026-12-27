@@ -104,6 +104,8 @@
     "../scripts/harness/bridge-entry.ts",
     "../scripts/harness/recorder.test.ts",
     "../scripts/harness/settleSession.test.ts",
+    "../scripts/harness/harnessSdk.parity.test.ts",
+    "../scripts/harness/evidenceSecurity.test.ts",
     "composerMultilineCopyPaste.chromium.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
     "../src/preload/index.d.ts",

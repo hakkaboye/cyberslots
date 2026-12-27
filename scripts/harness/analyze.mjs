@@ -1,18 +1,34 @@
 #!/usr/bin/env node
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { appendNdjson, readJson, ROOT } from './common.mjs';
 
-async function readStrictViolations(manifest) {
-  const logsRoot = manifest.canonicalUserData ? join(manifest.canonicalUserData, 'logs') : undefined;
-  if (!logsRoot) return { count: null, source: 'unavailable' };
-  const names = await readdir(logsRoot).catch(() => null);
-  if (!names) return { count: null, source: 'unavailable', badLines: 0 };
-  const logNames = names.filter((entry) => /^main-\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry));
-  if (logNames.length === 0) return { count: null, source: 'unavailable', badLines: 0 };
+async function readStrictViolations(manifest, runDir) {
+  const safeProfile = typeof manifest.profile === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(manifest.profile)
+    ? manifest.profile
+    : '';
+  const candidateDirs = [
+    ...(runDir ? [join(runDir, 'logs')] : []),
+    ...(runDir && safeProfile ? [join(runDir, '..', 'collected-logs', safeProfile)] : []),
+    ...(manifest.canonicalUserData && manifest.canonicalUserData !== '<frozen>' ? [join(manifest.canonicalUserData, 'logs')] : []),
+  ];
+  let logsRoot;
+  let logNames = [];
+  for (const dir of candidateDirs) {
+    const names = await readdir(dir).catch(() => null);
+    if (!names) continue;
+    const matched = names.filter((entry) => /^main-\d{4}-\d{2}-\d{2}\.jsonl$/.test(entry));
+    if (matched.length > 0) {
+      logsRoot = dir;
+      logNames = matched;
+      break;
+    }
+  }
+  if (!logsRoot) return { count: null, source: 'unavailable', badLines: 0 };
   const startedAt = Date.parse(manifest.startedAt ?? '');
   const finishedAt = Date.parse(manifest.finishedAt ?? '');
   let count = 0;
@@ -40,7 +56,74 @@ async function readStrictViolations(manifest) {
     }
   }
   if (readableLogs === 0) return { count: null, source: 'unavailable', badLines };
-  return { count, source: 'logs', badLines };
+  const isBundled = Boolean(
+    runDir && (
+      logsRoot === join(runDir, 'logs') ||
+      (safeProfile && logsRoot === join(runDir, '..', 'collected-logs', safeProfile))
+    ),
+  );
+  return { count, source: isBundled ? 'bundled-logs' : 'logs', badLines };
+}
+
+async function verifyArtifactIntegrity(dir, manifest) {
+  const issues = [];
+  for (const record of manifest.artifactRecords ?? []) {
+    if (!record || typeof record.file !== 'string' || !record.file) {
+      issues.push({ file: String(record?.file ?? ''), reason: 'invalid-record' });
+      continue;
+    }
+    if (record.external) continue;
+    if (isAbsolute(record.file)) {
+      issues.push({ file: record.file, reason: 'non-portable-absolute-path' });
+      continue;
+    }
+    const resolved = resolve(dir, record.file);
+    const rel = relative(dir, resolved);
+    if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
+      issues.push({ file: record.file, reason: 'path-escape' });
+      continue;
+    }
+    const dirInfo = await lstat(dir).catch(() => undefined);
+    if (dirInfo?.isSymbolicLink()) {
+      issues.push({ file: record.file, reason: 'symlink-forbidden' });
+      continue;
+    }
+    const relParts = rel.split(/[\\/]/).filter(Boolean);
+    let symlinkFound = false;
+    let cursor = dir;
+    for (const part of relParts) {
+      cursor = join(cursor, part);
+      const partInfo = await lstat(cursor).catch(() => undefined);
+      if (!partInfo) break;
+      if (partInfo.isSymbolicLink()) {
+        symlinkFound = true;
+        break;
+      }
+    }
+    if (symlinkFound) {
+      issues.push({ file: record.file, reason: 'symlink-forbidden' });
+      continue;
+    }
+    const info = await lstat(resolved).catch(() => undefined);
+    if (!info || info.isSymbolicLink() || !info.isFile()) {
+      issues.push({ file: record.file, reason: info?.isSymbolicLink() ? 'symlink-forbidden' : 'missing' });
+      continue;
+    }
+    if (typeof record.size !== 'number' || typeof record.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(record.sha256)) {
+      issues.push({ file: record.file, reason: 'missing-size-or-sha256' });
+      continue;
+    }
+    if (info.size !== record.size) {
+      issues.push({ file: record.file, reason: `size-mismatch:${info.size}!=${record.size}` });
+      continue;
+    }
+    const bytes = await readFile(resolved);
+    const actual = createHash('sha256').update(bytes).digest('hex');
+    if (actual !== record.sha256) {
+      issues.push({ file: record.file, reason: 'sha256-mismatch' });
+    }
+  }
+  return issues;
 }
 
 async function readNdjson(file) {
@@ -67,10 +150,12 @@ async function readNdjson(file) {
 export async function analyzeRun(dir) {
   let manifest;
   let manifestMissing = false;
+  let manifestBadLine;
   try {
     manifest = JSON.parse(await readFile(join(dir, 'manifest.json'), 'utf8'));
   } catch (error) {
     if (error?.code === 'ENOENT') manifestMissing = true;
+    else manifestBadLine = { file: join(dir, 'manifest.json'), line: 0, error: String(error?.message ?? error) };
     manifest = await readJson(join(dir, 'manifest.json'), {});
   }
   const [actions, errors, perf] = await Promise.all([
@@ -93,7 +178,8 @@ export async function analyzeRun(dir) {
   }
   const artifactFiles = await readdir(join(dir, 'artifacts')).catch(() => []);
   const artifacts = [...new Set([...artifactFiles, ...(manifest.artifacts ?? [])])];
-  const strict = await readStrictViolations(manifest);
+  const strict = await readStrictViolations(manifest, dir);
+  const artifactIntegrityIssues = await verifyArtifactIntegrity(dir, manifest);
   const missingFiles = [
     ...(manifestMissing ? ['manifest.json'] : []),
     ...(actions.missing ? ['actions.ndjson'] : []),
@@ -106,7 +192,7 @@ export async function analyzeRun(dir) {
     actions: actions.rows.length,
     errors: errors.rows.filter((row) => !row.expected).length,
     expectedErrors: errors.rows.filter((row) => row.expected).length,
-    badLines: [...actions.badLines, ...errors.badLines, ...perf.badLines],
+    badLines: [...(manifestBadLine ? [manifestBadLine] : []), ...actions.badLines, ...errors.badLines, ...perf.badLines],
     missingFiles,
     errorEvidence: errors.missing
       ? 'missing'
@@ -127,6 +213,7 @@ export async function analyzeRun(dir) {
     strictViolationsSource: strict.source,
     strictViolationBadLines: strict.badLines,
     artifacts: artifacts.sort(),
+    artifactIntegrityIssues,
   };
   await writeFile(join(dir, 'perf-summary.json'), JSON.stringify(summary, null, 2));
   return summary;
@@ -197,6 +284,40 @@ async function selftest() {
     if (withLogs.strictViolations !== 2 || withLogs.strictViolationsSource !== 'logs') {
       throw new Error(`analyze strict log source selftest failed: ${JSON.stringify(withLogs)}`);
     }
+    // 冻结日志优先级 + 产物 SHA-256 篡改检测反例
+    const bundledLogDir = join(dir, 'logs');
+    await mkdir(bundledLogDir, { recursive: true });
+    await writeFile(
+      join(bundledLogDir, 'main-2026-01-01.jsonl'),
+      `${JSON.stringify({ ts: '2026-01-01T00:00:00.000Z', scope: 'perf.ipc', msg: 'perf.strict', data: { channel: 'bundled' } })}\n`,
+    );
+    await mkdir(join(dir, 'artifacts'), { recursive: true });
+    await writeFile(join(dir, 'artifacts', 'ok.png'), Buffer.from([1, 2, 3, 4]));
+    await writeFile(join(dir, 'artifacts', 'tampered.png'), Buffer.from([9, 9, 9, 9]));
+    await writeFile(
+      join(dir, 'manifest.json'),
+      JSON.stringify({
+        runId: 'selftest',
+        profile: 'p',
+        startedAt: '2025-12-31T23:00:00.000Z',
+        finishedAt: '2026-01-01T01:00:00.000Z',
+        canonicalUserData: '<frozen>',
+        artifactRecords: [
+          { file: 'artifacts/ok.png', size: 4, sha256: createHash('sha256').update(Buffer.from([1, 2, 3, 4])).digest('hex') },
+          { file: 'artifacts/tampered.png', size: 4, sha256: '0'.repeat(64) },
+          { file: '/abs/path.png', size: 1, sha256: '0'.repeat(64) },
+        ],
+      }),
+    );
+    const bundled = await analyzeRun(dir);
+    if (
+      bundled.strictViolations !== 1 ||
+      bundled.strictViolationsSource !== 'bundled-logs' ||
+      !bundled.artifactIntegrityIssues.some((issue) => issue.file === 'artifacts/tampered.png' && issue.reason === 'sha256-mismatch') ||
+      !bundled.artifactIntegrityIssues.some((issue) => issue.file === '/abs/path.png' && issue.reason === 'non-portable-absolute-path')
+    ) {
+      throw new Error(`analyze bundled-logs / integrity selftest failed: ${JSON.stringify(bundled)}`);
+    }
     const emptyDir = await mkdtemp(join(tmpdir(), 'cs-harness-analyze-empty-'));
     try {
       await writeFile(join(emptyDir, 'manifest.json'), JSON.stringify({ runId: 'empty', ok: true }));
@@ -239,7 +360,7 @@ async function selftest() {
       { ok: true, profile: 'p', actions: ['a'], environment: { mobile: { status: 'unavailable' } } },
     ]);
     if (mobileGroups.length !== 2) throw new Error(`mobile environment grouping selftest failed: ${JSON.stringify(mobileGroups)}`);
-    console.log('test-diagnostics --selftest: OK（JSONL 坏行可见、空/缺失证据分流、raw 分位保留、全 perf 流 strict 统计、结构化环境分组与保守 flaky 判据正常）');
+    console.log('test-diagnostics --selftest: OK（JSONL 坏行可见、空/缺失证据分流、raw 分位保留、冻结日志优先、SHA-256 完整性与保守 flaky 判据正常）');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -247,7 +368,12 @@ async function selftest() {
 
 async function main() {
   if (process.argv.includes('--selftest')) return selftest();
-  const runsDir = join(ROOT, '.dev', 'test-runs');
+  const runsDirIdx = process.argv.indexOf('--runs-dir');
+  const runsDir = runsDirIdx >= 0 && process.argv[runsDirIdx + 1]
+    ? resolve(process.argv[runsDirIdx + 1])
+    : process.env.CS_HARNESS_RUNS_DIR?.trim()
+      ? resolve(process.env.CS_HARNESS_RUNS_DIR.trim())
+      : join(ROOT, '.dev', 'test-runs');
   const runFlagIndex = process.argv.indexOf('--run');
   const requested = runFlagIndex >= 0 ? process.argv[runFlagIndex + 1] : undefined;
   const runId = requested && requested !== '--json' ? requested : (await readdir(runsDir)).filter((name) => name.startsWith('run-')).sort().at(-1);

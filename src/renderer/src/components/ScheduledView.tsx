@@ -222,6 +222,7 @@ export default function ScheduledView(): JSX.Element | null {
       onClick={editing ? undefined : close}
     >
       <div
+        data-testid="scheduled-view"
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >

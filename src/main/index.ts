@@ -1679,6 +1679,8 @@ function startApp(): void {
         sessions,
         domainBus,
         workspaceFoldersById: (workspaceId) => settings.get().workspaces.find((workspace) => workspace.id === workspaceId)?.folders,
+        terminalExists: (id) => terminal?.has(id) ?? false,
+        cronTaskExists: (id) => cron?.list().some((task) => task.id === id) ?? false,
         mainWindow: () => mainWindow,
         mainPerfMonitor,
         collectMainPerfSample: () => collectMainPerfSample(),

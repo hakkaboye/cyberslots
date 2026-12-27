@@ -1114,7 +1114,7 @@ export default function ArchivePage(): JSX.Element {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div data-testid="mobile-archive-page" className="flex h-full flex-col">
       {/* 顶部通透导航栏：第一排纯粹标题栏，绝不挤占标题 */}
       <div
         className="flex shrink-0 items-center justify-between px-3.5 py-2.5"

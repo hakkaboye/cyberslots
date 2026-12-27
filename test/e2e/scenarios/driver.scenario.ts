@@ -1,30 +1,56 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
+import { Scope } from '../sdk/cleanup';
 import { Harness } from '../sdk/harness';
+import { waitFor } from '../sdk/waits';
+
+let activeScope: Scope | undefined;
 
 describe('E2E AX uid 驱动', () => {
+  afterEach(async () => {
+    const scope = activeScope;
+    activeScope = undefined;
+    if (scope) await scope.dispose();
+  });
+
   it('uid click/fill 使用真实 backendNodeId，并支持文本输入', async () => {
     const harness = await Harness.attach();
-    await harness.createSession('E2E uid driver');
-    let sessionLine: string | undefined;
-    for (let attempt = 0; attempt < 40 && !sessionLine; attempt += 1) {
+    const scope = new Scope();
+    activeScope = scope;
+
+    const session = await harness.createSession('E2E uid driver');
+    scope.trackSession(harness, session.id);
+
+    const sessionLine = await waitFor(async () => {
       const snapshot = await harness.snap({ maxChars: 60_000 }) as { text: string };
-      sessionLine = snapshot.text.split('\n').find((line) => line.includes('E2E uid driver') && line.includes('uid='));
-      if (!sessionLine) await new Promise((resolveWait) => setTimeout(resolveWait, 50));
-    }
-    expect(sessionLine).toBeDefined();
-    const sessionUid = Number(/uid=(\d+)/.exec(sessionLine!)?.[1]);
+      return snapshot.text.split('\n').find((line) => line.includes('E2E uid driver') && line.includes('uid='));
+    }, {
+      timeoutMs: 15_000,
+      intervalMs: 100,
+      label: 'AX snapshot exposes created session row',
+    });
+    const sessionUid = Number(/uid=(\d+)/.exec(sessionLine)?.[1]);
     expect(Number.isSafeInteger(sessionUid)).toBe(true);
     await harness.act('click', sessionUid);
 
-    const composerSnapshot = await harness.snap() as { text: string };
-    const composerLine = composerSnapshot.text.split('\n').find((line) => line.includes('textbox') && line.includes('uid='));
-    expect(composerLine).toBeDefined();
-    const composerUid = Number(/uid=(\d+)/.exec(composerLine!)?.[1]);
+    const composerLine = await waitFor(async () => {
+      const snapshot = await harness.snap() as { text: string };
+      return snapshot.text.split('\n').find((line) => line.includes('textbox') && line.includes('uid='));
+    }, {
+      timeoutMs: 15_000,
+      intervalMs: 100,
+      label: 'AX snapshot exposes composer textbox',
+    });
+    const composerUid = Number(/uid=(\d+)/.exec(composerLine)?.[1]);
     expect(Number.isSafeInteger(composerUid)).toBe(true);
     const marker = 'uid-driven-text';
     await harness.act('fill', composerUid, marker);
-    const value = await harness.act('evaluate', 'document.activeElement ? (document.activeElement.value || document.activeElement.textContent || "") : ""');
-    expect(String(value)).toContain(marker);
+    const value = await harness.eval(() => {
+      const el = document.activeElement as HTMLInputElement | HTMLTextAreaElement | HTMLElement | null;
+      if (!el) return '';
+      if ('value' in el && typeof el.value === 'string') return el.value;
+      return el.textContent ?? '';
+    });
+    expect(value).toContain(marker);
   });
 });

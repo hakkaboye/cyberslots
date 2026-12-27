@@ -951,7 +951,7 @@ export default function MissionControl(): JSX.Element {
   };
 
   return (
-    <div className="view-enter flex h-full flex-col overflow-hidden">
+    <div data-testid="mission-control-view" className="view-enter flex h-full flex-col overflow-hidden">
       {/* 头部：标题 + 双区比率切换 + 概览/实况切换 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="self-center text-accent" />
