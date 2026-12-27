@@ -142,14 +142,14 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
   }
 
   it('★ 热切引擎显示「已热切」文案', () => {
-    for (const engine of ['claude', 'omp', 'kimi', 'pi', 'antigravity', 'opencode', 'dsh'] as const) {
+    for (const engine of ['claude', 'omp', 'pi', 'opencode', 'dsh'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelHot);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelNextTurn);
     }
   });
 
-  it('★ codex 默认配置显示「下次提问生效」', () => {
-    for (const engine of ['codex'] as const) {
+  it('★ codex / kimi / antigravity 默认配置显示「下次提问生效」', () => {
+    for (const engine of ['codex', 'kimi', 'antigravity'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelNextTurn);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelHot);
     }
@@ -167,26 +167,38 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     expect(src).not.toMatch(/engine\s*===\s*'(claude|omp|kimi|pi|codex|opencode|antigravity|dsh)'/);
   });
 
-  it('★ 思考深度（effort）提示：全八引擎（含 codex/antigravity）统一显示 settingEffectEffortNextTurn', () => {
-    const engines: EngineId[] = ['codex', 'opencode', 'claude', 'kimi', 'omp', 'dsh', 'pi', 'antigravity'];
-    for (const engine of engines) {
+  it('★ 思考深度（effort）提示：热切引擎显示 settingEffectEffortHot，其余默认 next-turn 且支持运行时回执覆盖', () => {
+    const hotEngines: EngineId[] = ['omp', 'pi', 'opencode', 'dsh', 'claude'];
+    const nextTurnEngines: EngineId[] = ['codex', 'kimi', 'antigravity'];
+    for (const engine of hotEngines) {
       useChatStore.setState({
-        settingEffectNotice: {
-          id: Date.now(),
-          engine,
-          item: 'effort',
-          effect: { axis: 'effort', timing: 'next-turn' },
-        },
+        settingEffectNotice: { id: Date.now(), engine, item: 'effort', effect: { axis: 'effort', timing: 'hot' } },
       });
       act(() => root.render(<SettingEffectToast />));
-      expect(container.textContent ?? '', `${engine} with effect`).toContain(zh.settingEffectEffortNextTurn);
+      expect(container.textContent ?? '', `${engine} hot`).toContain(zh.settingEffectEffortHot);
 
       useChatStore.setState({
-        settingEffectNotice: {
-          id: Date.now(),
-          engine,
-          item: 'effort',
-        },
+        settingEffectNotice: { id: Date.now(), engine, item: 'effort' },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine} fallback`).toContain(zh.settingEffectEffortHot);
+
+      // 运行时降级回落（如 claude 清回跟随默认 / 无子进程）覆盖静态 hot
+      useChatStore.setState({
+        settingEffectNotice: { id: Date.now(), engine, item: 'effort', effect: { axis: 'effort', timing: 'next-turn' } },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine} downgraded`).toContain(zh.settingEffectEffortNextTurn);
+    }
+    for (const engine of nextTurnEngines) {
+      useChatStore.setState({
+        settingEffectNotice: { id: Date.now(), engine, item: 'effort', effect: { axis: 'effort', timing: 'next-turn' } },
+      });
+      act(() => root.render(<SettingEffectToast />));
+      expect(container.textContent ?? '', `${engine} next-turn`).toContain(zh.settingEffectEffortNextTurn);
+
+      useChatStore.setState({
+        settingEffectNotice: { id: Date.now(), engine, item: 'effort' },
       });
       act(() => root.render(<SettingEffectToast />));
       expect(container.textContent ?? '', `${engine} fallback`).toContain(zh.settingEffectEffortNextTurn);

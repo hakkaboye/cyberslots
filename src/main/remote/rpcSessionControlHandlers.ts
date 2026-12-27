@@ -9,6 +9,7 @@ import { ProviderSwitchConfirmRequiredError } from '../engine/session/sessionPro
 import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { hasDispatchSessionLinkItems, sanitizeSessionLinkDraftItems } from '@shared/sessionLink';
 import { canCompactSession } from '@shared/sessionActivity';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
@@ -391,14 +392,18 @@ export async function sessionSetModel(host: RpcSessionControlHost, params: Recor
   return effect ? { effect } : {};
 }
 
-export function sessionSetEffort(host: RpcSessionControlHost, params: Record<string, unknown>): SessionRuntimeView {
+export async function sessionSetEffort(
+  host: RpcSessionControlHost,
+  params: Record<string, unknown>,
+): Promise<SessionRuntimeView & { effect?: EffortSwitchEffect }> {
   const sessions = host.deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const effort = params.effort === null || params.effort === undefined ? null : str(params.effort, 'effort', 64);
-  sessions.setEffort(meta.id, effort);
+  const effect = await sessions.setEffort(meta.id, effort);
   host.pushRuntime(meta.id);
-  return host.deps.service.buildRuntimeView(meta);
+  const view = host.deps.service.buildRuntimeView(meta);
+  return effect ? { ...view, effect } : view;
 }
 
 export async function sessionSetMode(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ mode: string }> {

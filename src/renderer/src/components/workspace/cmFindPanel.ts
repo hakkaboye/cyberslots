@@ -110,6 +110,18 @@ function countMatches(state: EditorState, query: SearchQuery, selFrom: number, s
   return { total, capped, index };
 }
 
+/** 从当前选区起点（无后续命中时回绕至文首）选取最近一个匹配区间。 */
+function pickMatchSelection(
+  state: EditorState,
+  q: SearchQuery,
+): { anchor: number; head: number } | undefined {
+  if (!q.search || !q.valid) return undefined;
+  const from = state.selection.main.from;
+  let hit = q.getCursor(state, from).next();
+  if (hit.done && from > 0) hit = q.getCursor(state, 0).next();
+  return hit.done ? undefined : { anchor: hit.value.from, head: hit.value.to };
+}
+
 /* ── 持久化回调接口 ────────────────────── */
 
 export interface VsFindPanelSyncState {
@@ -155,6 +167,7 @@ class VsFindPanel implements Panel {
 
   // count label
   private countLabel: HTMLSpanElement;
+  private destroyed = false;
 
   constructor(view: EditorView, opts: VsFindPanelOptions = {}) {
     this.view = view;
@@ -260,10 +273,25 @@ class VsFindPanel implements Panel {
   /* ── Panel 生命周期 ──── */
 
   mount(): void {
-    if (this.opts.shouldFocusOnMount?.() !== false) {
-      this.searchField.focus();
-      this.searchField.select();
-    }
+    const shouldFocus = this.opts.shouldFocusOnMount?.() !== false;
+    if (!shouldFocus) return;
+    this.searchField.focus();
+    this.searchField.select();
+    // 主动打开面板且已有记忆查询词时重新定位当前/首个匹配（恢复态重挂不抢焦点也不改光标）。
+    // Panel.mount() 位于 CM6 update 周期内，须延后到 microtask 再派发事务。
+    const mountQuery = this.query;
+    queueMicrotask(() => {
+      if (this.destroyed || !this.dom.isConnected || !this.query.eq(mountQuery)) return;
+      const nextSelection = pickMatchSelection(this.view.state, this.query);
+      if (!nextSelection) return;
+      const sel = this.view.state.selection.main;
+      if (sel.from === nextSelection.anchor && sel.to === nextSelection.head) return;
+      this.view.dispatch({ selection: nextSelection, scrollIntoView: true });
+    });
+  }
+
+  destroy(): void {
+    this.destroyed = true;
   }
 
   get pos(): number {
@@ -293,9 +321,12 @@ class VsFindPanel implements Panel {
       title,
       'aria-label': title,
     }, [label]) as HTMLButtonElement;
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', (e) => {
       btn.classList.toggle('active');
       this.commit();
+      // 鼠标点按（detail > 0）后把焦点交还搜索框，便于紧接按 Enter 跳转；
+      // 键盘激活（Space/Enter，detail === 0）保留按钮焦点，便于连续切换。
+      if (e.detail > 0) this.searchField.focus();
     });
     return btn;
   }
@@ -320,9 +351,20 @@ class VsFindPanel implements Panel {
       wholeWord: this.wordBtn.classList.contains('active'),
       replace: this.replaceField.value,
     });
+    const searchChanged =
+      q.search !== this.query.search ||
+      q.caseSensitive !== this.query.caseSensitive ||
+      q.regexp !== this.query.regexp ||
+      q.wholeWord !== this.query.wholeWord;
     if (!q.eq(this.query)) {
       this.query = q;
-      this.view.dispatch({ effects: setSearchQuery.of(q) });
+      // 仅搜索词或匹配选项变更时同步定位当前/首个匹配（对齐 VS Code 与 PreviewFindBar），
+      // 改替换文本时不移动光标；不调用 view.focus()，保持搜索框输入焦点。
+      const nextSelection = searchChanged ? pickMatchSelection(this.view.state, q) : undefined;
+      this.view.dispatch({
+        effects: setSearchQuery.of(q),
+        ...(nextSelection ? { selection: nextSelection, scrollIntoView: true } : {}),
+      });
     }
     this.opts.onQueryChange?.({
       findQuery: q.search,

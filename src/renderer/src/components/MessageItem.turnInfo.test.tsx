@@ -100,10 +100,13 @@ async function openInfo(): Promise<void> {
   });
 }
 
-/** tip 内两列 grid 逐行取值（label → value），避免「页面上某处出现过」的假绿。 */
+/** tip 内两列 grid 逐行取值（label → value），避免「页面上某处出现过」的假绿。
+ *  `PopoverSurface` portal 到 `document.body`，因此从 `[data-turn-info-popover]` 根内查询。 */
 function infoRows(): Record<string, string> {
-  const grid = host.querySelector('div[class*="grid-cols-[auto_1fr]"]');
-  expect(grid, '回答信息小卡未渲染').toBeTruthy();
+  const rootEl = document.body.querySelector('[data-turn-info-popover]');
+  expect(rootEl, '回答信息小卡未渲染').toBeTruthy();
+  const grid = rootEl!.querySelector('div[class*="grid-cols-[auto_1fr]"]');
+  expect(grid, '回答信息小卡 grid 未渲染').toBeTruthy();
   const spans = Array.from(grid!.querySelectorAll(':scope > span'));
   const rows: Record<string, string> = {};
   for (let i = 0; i + 1 < spans.length; i += 2) {

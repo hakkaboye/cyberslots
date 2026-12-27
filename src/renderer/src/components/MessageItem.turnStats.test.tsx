@@ -132,9 +132,11 @@ describe('TurnStats · Codex 会话 Provider 目录', () => {
     const infoButton = host.querySelector<HTMLButtonElement>('button[aria-label]');
     expect(infoButton).not.toBeNull();
     await act(async () => infoButton?.focus());
-    expect(host.textContent).toContain('Custom Friendly');
-    expect(host.textContent).toContain('Max');
-    expect(host.textContent).not.toContain('Global Friendly');
+    const popover = document.body.querySelector('[data-turn-info-popover]');
+    expect(popover, '回答信息小卡未渲染').not.toBeNull();
+    expect(popover!.textContent).toContain('Custom Friendly');
+    expect(popover!.textContent).toContain('Max');
+    expect(popover!.textContent).not.toContain('Global Friendly');
   });
 });
 
@@ -253,6 +255,72 @@ describe('TurnStats · 桌面端窄宽自适应从上行 token 换行', () => {
     } finally {
       mock.restore();
     }
+  });
+
+  it('带 promptMessageId 时在 ⓘ 右侧外露「本轮文件变更」按钮并按点击懒加载，ⓘ 卡片不再重复显示', async () => {
+    const turnChangesSpy = vi.fn(async () => ({
+      status: 'ok' as const,
+      messageId: 'u1',
+      files: [{ path: '/repo/a.ts', name: 'a.ts', adds: 3, dels: 1, status: 'modified' as const, tracked: true, diffable: true }],
+      totalAdds: 3,
+      totalDels: 1,
+    }));
+    const reqPreviewSpy = vi.fn();
+    useChatStore.setState({
+      settings: { language: 'zh' },
+      sessions: [{ id: 's-turn', engine: 'codex', modelId: 'm1', chatMode: 'work', cwd: '/repo' }],
+      ui: {},
+      requestTurnChangePreview: reqPreviewSpy,
+    } as never);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionTurnChanges: turnChangesSpy,
+    };
+
+    await act(async () => {
+      root.render(
+        <MessageItem
+          msg={richTurnEnd()}
+          sessionId="s-turn"
+          conclusionText="最终结论"
+          promptMessageId="u1"
+        />,
+      );
+    });
+
+    const statsRoot = host.querySelector('.group\\/stats') as HTMLElement;
+    const prefix = statsRoot.firstElementChild as HTMLElement;
+    const buttons = Array.from(prefix.querySelectorAll('button'));
+    expect(buttons).toHaveLength(4);
+    expect(buttons[2]!.getAttribute('aria-label')).toBe('回答信息');
+    expect(buttons[3]!.getAttribute('aria-label')).toBe('本轮文件变更');
+    expect(turnChangesSpy).not.toHaveBeenCalled();
+
+    // ⓘ 纯元信息卡内不再重复渲染「本轮文件变更」
+    await act(async () => buttons[2]!.focus());
+    const infoPopover = document.body.querySelector('[data-turn-info-popover]');
+    expect(infoPopover).not.toBeNull();
+    expect(infoPopover!.textContent).not.toContain('本轮文件变更');
+    await act(async () => buttons[2]!.blur());
+
+    // 点击外露按钮后才懒加载并展示列表，点击文件立即收起浮层并打开 turn diff
+    await act(async () => {
+      buttons[3]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+    });
+    expect(turnChangesSpy).toHaveBeenCalledWith('s-turn', 'u1');
+    const changesPopover = document.body.querySelector('[data-turn-changes-popover]');
+    expect(changesPopover).not.toBeNull();
+    expect(changesPopover!.textContent).toContain('a.ts');
+
+    const fileBtn = changesPopover!.querySelector('button');
+    expect(fileBtn).not.toBeNull();
+    await act(async () => {
+      fileBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.querySelector('[data-turn-changes-popover]')).toBeNull();
+    expect(reqPreviewSpy).toHaveBeenCalledWith('s-turn', 'u1', '/repo/a.ts');
   });
 
   it('极窄分栏（292px）按项折行且无行首/行尾悬空点号，变宽后自动恢复单行', async () => {

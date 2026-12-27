@@ -207,6 +207,7 @@ export interface InFlightTurnStart extends TurnAttributionBuffer {
   readonly intentId?: number;
   readonly root: string;
   readonly createdAt: number;
+  seq?: number;
   opaqueWrites: boolean;
   anySuccessfulMutation: boolean;
   hasMutation: boolean;

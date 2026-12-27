@@ -849,11 +849,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       {
                         icon: <GitBranch size={13} />,
                         label: t('worktreeIsolateMenu'),
-                        disabled:
-                          archived ||
-                          workspaceBusy ||
-                          isolateChecking ||
-                          (isolatePrecheck !== null && !isolatePrecheck.eligible),
+                        disabled: archived || workspaceBusy || isolateChecking,
                         title: archived
                           ? t('archivedActionDisabled')
                           : workspaceBusy
@@ -1043,6 +1039,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               messages={messages}
               stick={stick}
               showList={hydrated || messages.length > 0}
+              allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}
               emptyContent={
                 <ChatStreamEmptyState
                   sessionId={sessionId}
@@ -1414,6 +1411,7 @@ function TermRailButton({
       <Tip content={title} side="left">
       <button
         ref={btnRef}
+        data-testid="rail-terminal-btn"
         onClick={() => {
           if (open) setOpen(false);
           else if (onClick() === 'menu') setOpen(true);

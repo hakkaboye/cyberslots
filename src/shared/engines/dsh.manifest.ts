@@ -20,6 +20,7 @@ export const DSH_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'live',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'dsh-catalog',
   effortStrategy: 'dsh-catalog',
   effortControl: 'pill-follow-default',

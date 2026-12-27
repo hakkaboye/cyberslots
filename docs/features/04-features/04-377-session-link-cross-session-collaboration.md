@@ -85,6 +85,10 @@
 * 层级：按 `parentId` 链路缩进并画导轨；跨引擎分支显示 `⇄`；组头可点击折叠 / 展开（`onMouseDown` 先 `preventDefault()`，不抢编辑器或搜索框焦点）。
 * 运行中：优先读实时活跃态（桌面 `useSessionActivityMap()` / 移动同源），回退候选自带 `running`，在引擎图标外圈渲染 `PlanetOrbit` 星轨并打 `data-running="true"`。
 * 排序：本工作区 / 当前项目组稳定置顶并带「当前工作区」标识；组内按家族最近活动排序（`sessionLinkTree`）。
+* **同族对话置顶（2026-12-27 新增，代码提交 `9ab51b9b7`）**：`@@` 与 `+ → 关联对话` 两条入口（双端对称）将宿主所在 `parentId` 血统家族（祖先 / 后代 / 兄弟，含跨工作区 fork、已归档中间节点与共同父节点已删的同源分支）抽离为顶部可折叠的 **「同族对话」 / `Same family`** 分组（`data-sl-group-kind="family"`、`GitBranch` 图标），组内保留树形导轨、`⇄` 跨引擎标记与折叠 / 展开；无同族候选时完全不出现该组。排序优先级：**同族 → 当前工作区 → 家族最近活动（`computeFamilyTimestamps`）→ `updatedAt` → 候选原始顺序**。
+  * 主进程 `SessionLinkReader.listCandidates` 先用 `computeSameFamilyIds` 求同族连通分量并按同族优先排序，再执行 `.slice(0, 60)`，避免较早的父 / 兄弟 fork 被截断；仅在候选上存在 `sameFamily: true` 下发（可选字段兼容旧端与 MCP `session_list`）。同工作区安全闸 `isEligibleSessionLinkTarget`、跨工作区 `cwd` / 预览脱敏与 `query` 口径完全不变。
+  * 双端共享 `prepareSessionLinkTreeMetas` + `partitionAndPromoteSessionLinkGroups`（`SESSION_LINK_SAME_FAMILY_GROUP_KEY`），兼容仅存本地 `parentId` 血统的旧宿主与后端 `sameFamily` 标记；桌面 `AtSessionMenu` 在 `open === true` 切 `hostSessionId` 时同步清空折叠态，避免共享组键跨会话串味。
+  * 同族组内行内显式保留「跨工作区」徽标（桌面 `compact` 态与移动端均可见），组头不挂「当前工作区」角标，避免误读 fork 归属与误派。
 * 键盘：`ArrowDown / ArrowUp / Enter / Tab` 与树形**可见**行 1:1 对应（折叠后跳过隐藏子行并 `scrollIntoView` 跟滚）；候选拉取上限放宽到 60，避免分支 / 跨组项被截断。
 
 ---

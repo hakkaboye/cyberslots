@@ -20,6 +20,14 @@ import type {
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
 import type { ChangeGitState } from './changesVisibility';
+export type {
+  TurnChangeFile,
+  TurnChangesDegradedReason,
+  TurnChangesResult,
+  TurnChangesStatus,
+  TurnFileDiffMissing,
+  TurnFileDiffResult,
+} from './turnChanges';
 import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import {
@@ -2389,14 +2397,59 @@ export interface RemoteVisibilityResult {
   dirtySessionIds: string[];
 }
 
+/**
+ * 构建来源通道：`local` = 本机构建；`release` = Release 流水线产物。
+ * 取值口径唯一真源 = `scripts/lib/buildChannel.mjs`（构建期注入 `__BUILD_CHANNEL__`）。
+ */
+export type BuildChannel = 'local' | 'release';
+
+/** 把构建期/线上传来的通道值收敛为合法枚举；无法识别一律 null（界面不显示来源徽标，绝不猜）。 */
+export function normalizeBuildChannel(raw: unknown): BuildChannel | null {
+  return raw === 'local' || raw === 'release' ? raw : null;
+}
+
+/**
+ * 主机（桌面端）身份与构建元数据 —— auth 成功响应的投影，手机端设置页
+ * 「设备与主机信息」的数据源。`buildAt` / `channel` 由较新桌面下发，旧桌面缺省。
+ */
+export interface RemoteHostInfo {
+  hostName: string;
+  appVersion: string;
+  /** 桌面构建时间（ISO 8601）；旧桌面缺省。 */
+  buildAt?: string;
+  /** 桌面构建来源；旧桌面缺省。 */
+  channel?: BuildChannel;
+}
+
+/**
+ * 从 auth 成功响应提取纯 `RemoteHostInfo` 投影（单一真源）。
+ * 只保留 4 个主机字段 —— 绝不把 `deviceToken` / `resume` 等会话载荷带进 `store.hostInfo`；
+ * 非法 `channel` 与缺失/非法 `buildAt` 一律省略（宁缺毋假，界面据此隐藏徽标/整行）。
+ */
+export function toRemoteHostInfo(raw: Pick<AuthResult, 'hostName' | 'appVersion'> & Partial<Pick<AuthResult, 'buildAt' | 'channel'>>): RemoteHostInfo {
+  const channel = normalizeBuildChannel(raw.channel);
+  // 只收 ISO 8601（YYYY-MM-DDTHH:mm...）可解析时间：Date.parse('99') 会误解析成 1999-01-01，
+  // 放进来会伪造「桌面构建时间」误导用户判断桌面新旧。
+  const buildAt =
+    typeof raw.buildAt === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(raw.buildAt.trim()) &&
+    !Number.isNaN(Date.parse(raw.buildAt.trim()))
+      ? raw.buildAt.trim()
+      : undefined;
+  return {
+    hostName: typeof raw.hostName === 'string' ? raw.hostName : '',
+    appVersion: typeof raw.appVersion === 'string' ? raw.appVersion : '',
+    ...(buildAt ? { buildAt } : {}),
+    ...(channel ? { channel } : {}),
+  };
+}
+
 /** auth 成功响应载荷（deviceToken 仅 type='invite' 返回一次） */
-export interface AuthResult {
+export interface AuthResult extends RemoteHostInfo {
   ok: true;
   protocolVersion: number;
   deviceId: string;
   deviceName: string;
-  hostName: string;
-  appVersion: string;
   deviceToken?: string;
   /** 桌面当前生效的全部中继候选（多归；手机端刷新地址切换列表）。 */
   relays?: string[];
@@ -2853,6 +2906,8 @@ export interface RemoteStreamSnapshot {
 export interface RemoteRaceLaneSubscribeResult {
   ok: true;
   sessionId: string | null;
+  /** 角色会话工作目录（供手机端泳道命令卡严格隐藏冗余 `cd <cwd>` 前缀）。 */
+  cwd?: string;
   stream?: RemoteStreamSnapshot;
   thinking?: RemoteStreamSnapshot;
 }

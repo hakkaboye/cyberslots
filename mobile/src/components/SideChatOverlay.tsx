@@ -91,19 +91,18 @@ import {
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import {
-  clampOlderPageToMinStart,
-  commitOlderSlice,
+  OLDER_ERROR_DELAY_MS,
   emptyWindow,
   findGapAnchorKey,
   hasOlderMessages,
   mergeTailWindow,
-  olderPageAnchorId,
   renderItemHeadId,
   renderItemMessageIds,
+  runSessionOlderPageLoad,
   sliceMessagesAfterSeed,
   type MessageWindow,
 } from '../pages/messageWindow';
-import { trackOlderTask } from '../pages/session/sessionScrollHelpers';
+import { isJumpScrollPrefetchLocked, trackOlderTask } from '../pages/session/sessionScrollHelpers';
 import { useSessionSharedRefs } from '../pages/session/sessionSharedRefs';
 import { useJumpLock } from '../pages/session/useJumpLock';
 import { useSessionScroll } from '../pages/session/useSessionScroll';
@@ -115,8 +114,6 @@ const REFETCH_DELAYS = [150, 1000, 3500];
 const REFRESH_TAIL = 140;
 /** 历史前插分页大小。 */
 const OLDER_CHUNK = 150;
-const OLDER_RACE_MAX_RETRIES = 2;
-const OLDER_FAIL_COOLDOWN_MS = 900;
 
 /** 触屏设备不拦截 Enter（虚拟键盘无 Shift，换行只能靠 Enter；同 SessionPage）。 */
 const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
@@ -789,117 +786,58 @@ export default function SideChatOverlay({
     (opts: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' } = {}): Promise<void> => {
       const opGen = refs.sessionGenRef.current;
       if (!isOpAlive(sessionId, opGen)) return Promise.resolve();
-      const manual = opts.manual === true;
-      if (manual) clearOlderRetry();
       return trackOlderTask(
         refs.olderInFlightRef,
-        (async () => {
-          const initialSnap = refs.windowRef.current;
-          if (
-            !isOpAlive(sessionId, opGen) ||
-            refs.loadingOlderRef.current ||
-            initialSnap.sessionId !== sessionId ||
-            !hasOlderMessages(initialSnap, seed)
-          ) {
-            return;
-          }
-          if (opts.trigger === 'scroll' && !manual) {
-            if (refs.jumpLockRef.current.active) return;
-            if (performance.now() < refs.olderRetryCooldownUntilRef.current) return;
-          }
-          refs.loadingOlderRef.current = true;
-          setLoadingOlder(true);
-          let failed = false;
-          let loadedAny = false;
-          try {
-            for (let raceAttempt = 0; raceAttempt <= OLDER_RACE_MAX_RETRIES; raceAttempt++) {
-              const snap = refs.windowRef.current;
-              if (!isOpAlive(sessionId, opGen) || snap.sessionId !== sessionId || !hasOlderMessages(snap, seed)) {
-                break;
-              }
-              const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
-              // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见 OLDER_PAGE_MAX_WITH_ANCHOR）。
-              const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
-              const fetchStart = gap ? Math.max(seed, gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
-              const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
-              if (limit <= 0) break;
-              const anchorId = olderPageAnchorId(snap);
-              const rawPage = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
-              if (!isOpAlive(sessionId, opGen)) return;
-              if (rawPage?.anchorMissing) {
-                const resynced = await refetch();
-                if (!isOpAlive(sessionId, opGen)) return;
-                if (resynced) {
-                  loadedAny = true;
-                  if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-                  break;
-                }
-                failed = true;
-                break;
-              }
-              // 锚点对不上 / 短页 / 无锚点时的 total 不符：丢弃本批并进入冷却。
-              if (!rawPage) {
-                failed = true;
-                break;
-              }
-              const page = clampOlderPageToMinStart(rawPage, seed);
-              if (page.items.length > 0) learnPageBytes(sessionId, page.items.length, page.items);
-              const ok = await refs.scrollCallbacksRef.current.waitForScrollIdleBeforePrepend(
-                opGen,
-                snap,
-                fetchStart,
-                page.items,
-                page.start,
-              );
-              if (!ok) {
-                if (!isOpAlive(sessionId, opGen) || refs.windowRef.current.sessionId !== sessionId) return;
-                if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-                failed = true;
-                break;
-              }
-              if (!isOpAlive(sessionId, opGen)) return;
-              const commit = await commitOlderSlice({
-                enqueueWindowUpdate,
-                snap,
-                fetchStart,
-                items: page.items,
-                pageTotal: page.total,
-                resolvedStart: page.start,
-                minStart: seed,
-                sessionId,
-                beforeApply: () => {
-                  refs.scrollCallbacksRef.current.capturePrependAnchor(gap ? refs.gapAnchorKeyRef.current : null, !!gap);
-                  refs.windowCommitPinRef.current = refs.scrollCallbacksRef.current.shouldPinWindowCommit();
-                },
-              });
-              if (!isOpAlive(sessionId, opGen)) return;
-              if (commit.outcome === 'applied' || commit.outcome === 'satisfied') {
-                clearOlderRetry();
-                loadedAny = true;
-                break;
-              }
-              if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-              failed = true;
-              break;
-            }
-          } catch {
-            failed = true; /* 静默：滚到顶/点击可再触发 */
-          } finally {
-            if (isOpAlive(sessionId, opGen)) {
-              if (failed && !loadedAny) {
-                refs.olderFailStreakRef.current += 1;
-                refs.olderRetryCooldownUntilRef.current =
-                  performance.now() +
-                  Math.min(8_000, OLDER_FAIL_COOLDOWN_MS * Math.pow(2, Math.min(3, refs.olderFailStreakRef.current - 1)));
-              }
-              refs.loadingOlderRef.current = false;
-              setLoadingOlder(false);
-            }
-          }
-        })(),
+        runSessionOlderPageLoad({
+          opts: { ...opts, auto: false },
+          sessionId,
+          minStart: seed,
+          isOpActive: () => isOpAlive(sessionId, opGen),
+          getWindow: () => refs.windowRef.current,
+          isLoading: () => refs.loadingOlderRef.current,
+          startLoading: () => {
+            refs.loadingOlderRef.current = true;
+            setLoadingOlder(true);
+            refs.prependSnapRef.current = null;
+          },
+          setLoading: (loading) => {
+            refs.loadingOlderRef.current = loading;
+            setLoadingOlder(loading);
+          },
+          clearAutoTimer: () => undefined,
+          failRefs: {
+            failStreakRef: refs.olderFailStreakRef,
+            cooldownUntilRef: refs.olderRetryCooldownUntilRef,
+          },
+          isJumpLocked: () => refs.jumpLockRef.current.active,
+          onJumpLockedPending: () => undefined,
+          isJumpScrollPrefetchLocked: () => isJumpScrollPrefetchLocked(refs.jumpLockRef.current),
+          onJumpScrollPrefetchPending: () => {
+            refs.pendingScrollOlderLoadRef.current = true;
+          },
+          // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见 OLDER_PAGE_MAX_WITH_ANCHOR）。
+          getPageLimit: () => Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR),
+          fetchPage: (fetchStart, limit, anchorId, expectedTotal) =>
+            fetchOlderPage(sessionId, fetchStart, limit, anchorId, expectedTotal),
+          onFetched: (items) => learnPageBytes(sessionId, items.length, items),
+          onAnchorMissing: () => refetch(),
+          waitForIdle: (snap, fetchStart, items, resolvedStart) =>
+            refs.scrollCallbacksRef.current.waitForScrollIdleBeforePrepend(opGen, snap, fetchStart, items, resolvedStart),
+          enqueueWindowUpdate,
+          beforeApply: (hasGap) => {
+            refs.scrollCallbacksRef.current.capturePrependAnchor(hasGap ? refs.gapAnchorKeyRef.current : null, hasGap);
+            refs.windowCommitPinRef.current = refs.scrollCallbacksRef.current.shouldPinWindowCommit();
+          },
+          onAppliedItems: () => undefined,
+          isVisible: () => false,
+          autoNextDelayMs: 0,
+          autoErrorDelayMs: OLDER_ERROR_DELAY_MS,
+          queueAutoLoad: () => undefined,
+          onSingleScrollRetry: () => undefined,
+        }),
       );
     },
-    [sessionId, seed, refetch, enqueueWindowUpdate, refs, clearOlderRetry, isOpAlive],
+    [sessionId, seed, refetch, enqueueWindowUpdate, refs, isOpAlive],
   );
 
   // ── 发送 / 停止（迷你 doSend：图片走 session.send attachments；4009 busy 只提示不转队列）──

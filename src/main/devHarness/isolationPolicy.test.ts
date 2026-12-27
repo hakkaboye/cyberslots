@@ -19,6 +19,7 @@ import {
   HarnessIsolationError,
   harnessEnabled,
   harnessOwnedRaceIds,
+  isHarnessWebUrlAllowed,
   seedHarnessOwnedRaces,
   seedHarnessOwnedSessions,
   setHarnessRunLease,
@@ -31,6 +32,8 @@ let sandbox = '';
 let userData = '';
 let sessionMetas = new Map<string, SessionMeta>();
 let workspaceFolders = new Map<string, string[]>();
+let existingTerminals = new Set<string>();
+let existingCronIds = new Set<string>();
 let defaultAppDescriptor: PropertyDescriptor | undefined;
 
 function makeMeta(id: string, cwd: string, extra: Partial<SessionMeta> = {}): SessionMeta {
@@ -65,11 +68,15 @@ beforeEach(() => {
   userData = join(root, 'userdata');
   sessionMetas = new Map();
   workspaceFolders = new Map();
+  existingTerminals = new Set();
+  existingCronIds = new Set();
   configureHarnessIsolation({ bootId: 'boot-test', profileDir: root, sandboxDir: sandbox });
   configureHarnessWorkspaceAccess({
     userDataDir: userData,
     metaOf: (sessionId) => sessionMetas.get(sessionId),
     workspaceFoldersById: (workspaceId) => workspaceFolders.get(workspaceId),
+    terminalExists: (id) => existingTerminals.has(id),
+    cronTaskExists: (id) => existingCronIds.has(id),
   });
 });
 
@@ -85,6 +92,79 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.codexProviderCatalog, ['openai', {}])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.codexProviderCatalogsGet, [])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ codexHiddenModels: ['gpt-test'] }])).toThrow(HarnessIsolationError);
+  });
+
+  it('只读 appInfoGet / systemThemeGet 与纯界面 themeSync 允许访问；terminal:* 仅放行沙盒 + 自有会话/已登记终端', () => {
+    expect(() => assertHarnessIpcAllowed(IPC.appInfoGet, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.systemThemeGet, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.themeSync, [{ mode: 'light' }])).not.toThrow();
+
+    // 未拥有会话 / 越界 cwd / 未登记终端 id / 缺 owner 或带 owner 碰撞既有终端 一律硬拒
+    existingTerminals.add('preexisting-term');
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['preexisting-term', sandbox])).toThrow(HarnessIsolationError);
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['preexisting-term', sandbox, 'owned-session'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 's1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', '/real-project', 'owned-session'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).toThrow(HarnessIsolationError);
+
+    // handler 失败（未调用 trackHarnessIpcResult）不得预登记终端 id
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t-fail', sandbox, 'owned-session'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t-fail', 'ls\n'])).toThrow(HarnessIsolationError);
+
+    // 自有会话 + 沙盒 cwd 成功建档后，仅该终端 id 的 input/resize/dispose 放行；dispose 成功后立即失效
+    expect(() => assertHarnessIpcAllowed(IPC.terminalCreate, ['t1', sandbox, 'owned-session'])).not.toThrow();
+    trackHarnessIpcResult(IPC.terminalCreate, '', ['t1', sandbox, 'owned-session']);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 0, 24])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t2', 'ls\n'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t2'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalDispose, ['t1'])).not.toThrow();
+    trackHarnessIpcResult(IPC.terminalDispose, undefined, ['t1']);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalInput, ['t1', 'ls\n'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.terminalResize, ['t1', 80, 24])).toThrow(HarnessIsolationError);
+  });
+
+  it('cronSave/cronDelete 仅放行沙盒路径 + 全量自有会话 + 显式安全非保留 id，cronRunNow 保持拦截', () => {
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-cron-session' });
+    existingCronIds.add('preexisting-cron');
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: '', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'new', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: '_unsafe', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'preexisting-cron', cwd: sandbox }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: '/real-project' }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionId: 'foreign' }])).toThrow(HarnessIsolationError);
+    // 多目标 sessionIds 逐项校验（严禁只校验第 0 项漏放第 1..N 项）
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: ['owned-cron-session', 'foreign'] }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: [{ sessionId: 'owned-cron-session' }] }])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [{ id: 'c1', cwd: sandbox, sessionIds: [] }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['unowned-cron'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.cronRunNow, ['c1'])).toThrow(HarnessIsolationError);
+
+    // handler 失败（未调用 trackHarnessIpcResult）不得授予删除权
+    const failedTask = { id: 'cron-fail-1', cwd: sandbox, sessionId: 'owned-cron-session' };
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [failedTask])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-fail-1'])).toThrow(HarnessIsolationError);
+
+    const validTask = {
+      id: 'cron-e2e-1',
+      name: 'E2E',
+      cron: '0 9 * * *',
+      prompt: 'hi',
+      engine: 'kimi',
+      cwd: sandbox,
+      sessionId: 'owned-cron-session',
+      sessionIds: ['owned-cron-session'],
+      enabled: false,
+      createdAt: 1,
+    };
+    expect(() => assertHarnessIpcAllowed(IPC.cronSave, [validTask])).not.toThrow();
+    trackHarnessIpcResult(IPC.cronSave, [validTask], [validTask]);
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-e2e-1'])).not.toThrow();
+    trackHarnessIpcResult(IPC.cronDelete, [], ['cron-e2e-1']);
+    expect(() => assertHarnessIpcAllowed(IPC.cronDelete, ['cron-e2e-1'])).toThrow(HarnessIsolationError);
   });
 
   it('文件写必须同时约束目标与自报 root，生产路径在调用前硬拒', () => {
@@ -164,7 +244,12 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: '/real-project' })).toThrow(HarnessIsolationError);
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, workspaceId: 'real-workspace' })).toThrow(HarnessIsolationError);
     expect(() => assertHarnessRpcAllowed('session.create', { cwd: sandbox, worktree: true })).toThrow('worktree creation');
-    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 's1' })).toThrow('allowlist');
+    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 's1' })).toThrow('not owned');
+    trackHarnessRpcResult('session.create', { id: 'owned-rpc' });
+    expect(() => assertHarnessRpcAllowed('terminal.open', { sessionId: 'owned-rpc' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.input', { sessionId: 'owned-rpc', data: 'ls\n' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.attach', { sessionId: 'owned-rpc', terminalId: 't1' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('terminal.attach', { sessionId: 'owned-rpc' })).toThrow('missing terminal id');
     expect(() => assertHarnessRpcAllowed('settings.update', { browserUse: { mode: 'everyday' } })).toThrow('validated');
     expect(() =>
       assertHarnessRpcAllowed('settings.update', { browserUse: { mode: 'everyday' } }, { sanitizedSettingsPatch: { browserUse: { mode: 'everyday' } } }),
@@ -239,6 +324,48 @@ describe('HarnessIsolationPolicy', () => {
       expect(() => assertHarnessRpcAllowed(method, {})).not.toThrow();
     }
     expect(() => assertHarnessRpcAllowed('cron.save', {})).toThrow('allowlist');
+  });
+
+  it('SessionLink 仅放行自有会话的只读查询（IPC/RPC），写通道保持硬拒', () => {
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkState, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkListCandidates, [null])).toThrow('invalid session-link request');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkListCandidates, [[]])).toThrow('invalid session-link request');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkListCandidates, [{ hostSessionId: '   ' }])).toThrow('missing session id');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkListCandidates, [{ hostSessionId: 'foreign' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkSourceOutline, [{ hostSessionId: 'foreign' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkOutline, [{ hostSessionId: 'foreign', targetSessionId: 'owned-a' }])).toThrow('not owned');
+
+    const a = join(sandbox, 'repo-a');
+    const b = join(sandbox, 'repo-b');
+    ownSession(makeMeta('owned-a', a));
+    ownSession(makeMeta('owned-b', b));
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkListCandidates, [{ hostSessionId: 'owned-a', query: 'fork' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkSourceOutline, [{ hostSessionId: 'owned-a' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkOutline, [{ hostSessionId: 'owned-a', targetSessionId: 'owned-b' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkOutline, [{ hostSessionId: 'owned-a', targetSessionId: 'foreign' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionLinkOutline, [{ hostSessionId: 'owned-a', targetSessionId: '  ' }])).toThrow('missing session id');
+
+    for (const deniedIpc of [IPC.sessionLinkSubmit, IPC.sessionLinkCancel, IPC.sessionLinkDismissAlerts]) {
+      expect(() => assertHarnessIpcAllowed(deniedIpc, [{ hostSessionId: 'owned-a' }])).toThrow('operation family is disabled');
+    }
+
+    // RPC 仍受 CS_HARNESS_WITH_REMOTE=1 门禁约束
+    expect(() => assertHarnessRpcAllowed('sessionLink.listCandidates', { hostSessionId: 'owned-a' })).toThrow('disabled');
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    expect(() => assertHarnessRpcAllowed('sessionLink.state', {})).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('sessionLink.listCandidates', { hostSessionId: 'owned-a' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('sessionLink.listCandidates', { sessionId: 'owned-a' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('sessionLink.listCandidates', { hostSessionId: 'foreign' })).toThrow('not owned');
+    expect(() => assertHarnessRpcAllowed('sessionLink.listCandidates', { sessionId: '  ' })).toThrow('missing session id');
+    expect(() => assertHarnessRpcAllowed('sessionLink.sourceOutline', { sessionId: 'owned-a' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('sessionLink.sourceOutline', { hostSessionId: 'foreign' })).toThrow('not owned');
+    expect(() => assertHarnessRpcAllowed('sessionLink.outline', { sessionId: 'owned-a', targetSessionId: 'owned-b' })).not.toThrow();
+    expect(() => assertHarnessRpcAllowed('sessionLink.outline', { hostSessionId: 'owned-a', targetSessionId: 'foreign' })).toThrow('not owned');
+    expect(() => assertHarnessRpcAllowed('sessionLink.outline', { hostSessionId: 'foreign', targetSessionId: 'owned-b' })).toThrow('not owned');
+
+    for (const deniedRpc of ['sessionLink.submit', 'sessionLink.cancel', 'sessionLink.dismissAlerts']) {
+      expect(() => assertHarnessRpcAllowed(deniedRpc, { hostSessionId: 'owned-a', linkId: 'l1' })).toThrow('allowlist');
+    }
   });
 
   it('提示词读写走真实 IPC 且不开放原生文件导入导出', () => {
@@ -546,6 +673,74 @@ describe('HarnessIsolationPolicy', () => {
     })).not.toThrow();
     expect(() => assertHarnessRpcAllowed('race.steer', { raceId: 'rpc-race-1', attachments: ['/etc/passwd'] })).toThrow('outside the Harness sandbox');
   });
+
+  it('停靠 web:* 仅放行自有会话与受控回环/沙盒 URL，外网/越界路径及敏感 web:* 通道一律硬拒', () => {
+    const htmlFile = join(sandbox, 'demo.html');
+    const outsideDir = join(root, 'outside-web');
+    mkdirSync(sandbox, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    symlinkSync(outsideDir, join(sandbox, 'web-escape'), 'dir');
+    const fileUrl = (p: string) => `file://${p.replace(/\\/g, '/')}`;
+
+    // URL 白名单纯判定
+    expect(isHarnessWebUrlAllowed('about:blank')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://127.0.0.1:41234/page.html')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://localhost:3000/')).toBe(true);
+    expect(isHarnessWebUrlAllowed('http://[::1]:5173/')).toBe(true);
+    expect(isHarnessWebUrlAllowed(fileUrl(htmlFile))).toBe(true);
+    expect(isHarnessWebUrlAllowed(fileUrl(join(sandbox, 'web-escape', 'secret.html')))).toBe(false);
+    expect(isHarnessWebUrlAllowed('file:///etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed('file://evil-host/etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed('https://example.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('http://localhost.evil.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('http://127.0.0.1.evil.com/')).toBe(false);
+    expect(isHarnessWebUrlAllowed('javascript:alert(1)')).toBe(false);
+    expect(isHarnessWebUrlAllowed('data:text/html,<h1>hi</h1>')).toBe(false);
+
+    // 未拥有会话一律硬拒
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'foreign', url: 'http://127.0.0.1:3000/' }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.webSetBounds, [{ sessionId: 'foreign', rect: null }])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.webFreezeFrame, [{ sessionId: 'foreign' }])).toThrow('not owned');
+
+    // 自有会话放行受控生命周期与回环/沙盒 URL
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'web-owned' });
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: '' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: 'http://127.0.0.1:3000/' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webOpen, [{ sessionId: 'web-owned', url: 'https://example.com/' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: htmlFile }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: '/etc/passwd' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: join(sandbox, 'web-escape', 'a.html') }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webNavigate, [{ sessionId: 'web-owned', url: 'localhost:4321' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webTabNew, [{ sessionId: 'web-owned', url: 'http://localhost:4321/b' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webTabNew, [{ sessionId: 'web-owned', url: 'https://example.com/' }])).toThrow('not allowed');
+    expect(() => assertHarnessIpcAllowed(IPC.webSetBounds, [{ sessionId: 'web-owned', rect: null }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webFreezeFrame, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webGetState, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webClose, [{ sessionId: 'web-owned' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webUrlPool, [{ root: sandbox }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webUrlPool, [{ root: '/real-project' }])).toThrow('outside the Harness sandbox');
+
+    // 高危/外部 web:* 通道保持硬拒
+    for (const ch of [
+      IPC.webChromeProfiles,
+      IPC.webChromeImport,
+      IPC.webTrustCert,
+      IPC.webOpenDevtools,
+      IPC.webUrlProbe,
+      IPC.webClearAllData,
+      IPC.webPasswordList,
+      IPC.webBookmarkExportHtml,
+    ]) {
+      expect(() => assertHarnessIpcAllowed(ch, [{ sessionId: 'web-owned' }])).toThrow(HarnessIsolationError);
+    }
+
+    // live 模式允许外链 HTTP(S)，但仍禁止沙盒外 file://
+    vi.stubEnv('CS_TEST_LIVE', '1');
+    expect(isHarnessWebUrlAllowed('https://example.com/')).toBe(true);
+    expect(isHarnessWebUrlAllowed('file:///etc/passwd')).toBe(false);
+    expect(isHarnessWebUrlAllowed(fileUrl(htmlFile))).toBe(true);
+  });
 });
 
 describe('8 引擎隔离矩阵', () => {
@@ -579,5 +774,54 @@ describe('8 引擎隔离矩阵', () => {
     expect(opencode.OPENCODE_CONFIG_CONTENT).toBeUndefined();
     expect(opencode.OPENCODE_CONFIG_DIR).toBe(join(root, 'engine-homes', 'opencode', 'config'));
     expect(opencode.HOME).toBe(join(root, 'home'));
+  });
+});
+
+describe('启动期只读/界面与受控读取通道', () => {
+  it('放行纯状态同步/隔离 profile 只读通道，并按自有会话与沙盒边界约束', () => {
+    for (const ch of [
+      IPC.appLoginItemGet,
+      IPC.appContextMenuGet,
+      IPC.worktreePendingSummary,
+      IPC.compatAuditGet,
+      IPC.xagentParentSignals,
+      IPC.webSyncSessions,
+      IPC.webThemeSync,
+      IPC.webMainBridgeReady,
+      IPC.webBookmarkSnapshot,
+      IPC.webChromeHistory,
+    ]) {
+      expect(() => assertHarnessIpcAllowed(ch, [])).not.toThrow();
+    }
+
+    expect(() => assertHarnessIpcAllowed(IPC.fsGitStatus, [sandbox])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewPublish, [{ id: 'p1', html: '<p>hi</p>', revision: 1 }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewRelease, ['p1'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewSave, ['p1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewOpenExternal, ['p1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed('html-preview:unknown', ['p1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, [sandbox, 'src/a.ts'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, [sandbox, '../outside.ts'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, ['/real-project', 'a.ts'])).toThrow(HarnessIsolationError);
+
+    expect(() => assertHarnessIpcAllowed(IPC.turnUsageCosts, ['foreign-session', []])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.webDebugWatch, [{ sessionId: 'foreign-session', on: true }])).toThrow(HarnessIsolationError);
+    trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-read' });
+    expect(() => assertHarnessIpcAllowed(IPC.turnUsageCosts, ['owned-read', []])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webDebugWatch, [{ sessionId: 'owned-read', on: true }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webRecordSnapshot, [{ sessionId: 'owned-read' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.webAnnotationsSnapshot, [{ sessionId: 'owned-read' }])).not.toThrow();
+
+    vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
+    expect(() => assertHarnessRpcAllowed('screencast.activity', { sessionId: 'foreign-session' })).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessRpcAllowed('screencast.activity', { sessionId: 'owned-read' })).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.settingsSet, [{ onboardingCompleted: true }])).not.toThrow();
+    try {
+      assertHarnessIpcAllowed(IPC.settingsSet, [{ codexHiddenModels: ['x'] }]);
+      throw new Error('expected HarnessIsolationError');
+    } catch (err) {
+      expect(err).toBeInstanceOf(HarnessIsolationError);
+      expect((err as HarnessIsolationError).detail).toContain('codexHiddenModels');
+    }
   });
 });

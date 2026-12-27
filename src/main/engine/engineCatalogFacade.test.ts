@@ -1544,4 +1544,30 @@ describe('engineCatalogFacade', () => {
     expect(thirdRes.kimi?.models.map((m) => m.value)).toEqual(['kimi-k2', 'kimi/fresh']);
     expect(snapshot).toHaveBeenCalledTimes(2);
   });
+
+  it('isAntigravitySlotValidForCommit / assertAntigravitySlotValidForHandover / assertAntigravityPreStartSlotValid：交接期被标为 skipAutoSwitch 时阻断自动提交', async () => {
+    const {
+      isAntigravitySlotValidForCommit,
+      assertAntigravitySlotValidForHandover,
+      assertAntigravityPreStartSlotValid,
+    } = await import('./engineCatalogFacade');
+    const excluded = new Set<number>([2]);
+    const restricted = { value: false };
+    const recovery = {
+      hasRestrictedSlot: () => restricted.value,
+      isSlotUsable: () => true,
+      isAutoSwitchExcluded: (slot: number) => excluded.has(slot),
+      isSlotModelUnavailable: () => false,
+    };
+
+    expect(isAntigravitySlotValidForCommit(recovery, 2)).toBe(false);
+    expect(isAntigravitySlotValidForCommit(recovery, 3)).toBe(true);
+    expect(assertAntigravitySlotValidForHandover(recovery, 2, true)).toBe(false);
+    expect(() => assertAntigravitySlotValidForHandover(recovery, 2, false)).toThrow(/仅手动|manual-only/);
+    expect(() => assertAntigravityPreStartSlotValid(recovery, 2, '#1')).toThrow(/没有其他可用账号|no other usable account/);
+
+    // 若同时触发 403 熔断，报错文案优先表达受限/不可用
+    restricted.value = true;
+    expect(() => assertAntigravitySlotValidForHandover(recovery, 2, false)).toThrow(/403|restricted/);
+  });
 });

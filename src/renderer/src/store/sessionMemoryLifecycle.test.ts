@@ -31,6 +31,7 @@ import {
   setCachedTreeChildren,
 } from './rightPanelMemoryStore';
 import { chatViewScrollCache } from '../hooks/useStickToBottom';
+import { rlog } from '../log/logger';
 import type { ChatState } from './chatStoreTypes';
 
 function makeMeta(id: string, overrides: Partial<SessionMeta> = {}): SessionMeta {
@@ -53,7 +54,7 @@ describe('sessionMemoryLifecycle · 清理对称、派生继承、路径迁移�
     annotationCache.clear();
   });
 
-  it('onSessionMetasChanged 等价清理已移除会话全量内存与批注，且按契约 762 绝不误清仍存活的 sidechat 子会话', () => {
+  it('onSessionMetasChanged 等价清理已移除会话全量内存与批注，且按契约 762 绝不误清仍存活的 sidechat 子会话', async () => {
     const parent = makeMeta('s-parent');
     const deadSibling = makeMeta('s-dead');
     const liveChild = makeMeta('s-child', { sidechat: true, parentId: 's-parent' });
@@ -186,6 +187,24 @@ describe('sessionMemoryLifecycle · 清理对称、派生继承、路径迁移�
     expect(getStreamExpansion(orphanSub, 'group', 'g-orphan')).toBeNull();
     expect(getStreamExpansion('s-child', 'group', 'g1')).toBe(true);
     expect(getStreamExpansion(childSub, 'worked', 'turn-end:st-end')).toBe(true);
+
+    // terminalDispose 返回 rejected Promise（如 Harness 隔离硬拒）时优雅捕获不抛未捕获拒绝
+    const warnSpy = vi.spyOn(rlog, 'warn').mockImplementation(() => undefined);
+    const rejectDispose = vi.fn(async () => {
+      throw new Error('[CS_HARNESS_DENIED] Harness blocked terminal:dispose');
+    });
+    window.cyberslots = { ...window.cyberslots, terminalDispose: rejectDispose };
+    const snap2 = {
+      ...fakeState,
+      terminals: { 's-dead': [{ id: 'term-dead-2', cwd: '/repo/main' }] },
+      draftAttachments: {},
+    } as unknown as ChatState;
+    expect(() => disposeRemovedSessionsEffects(['s-dead'], snap2, nextLive.map((m) => m.id))).not.toThrow();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(rejectDispose).toHaveBeenCalledWith('term-dead-2');
+    expect(warnSpy).toHaveBeenCalledWith('terminal', 'terminal dispose failed', expect.objectContaining({ termId: 'term-dead-2' }));
+    warnSpy.mockRestore();
   });
 
   it('派生继承 4 类分支：只读态按矩阵复制，核心未保存草稿留在原会话，并归一化 activeTab', () => {

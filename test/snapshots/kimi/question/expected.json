@@ -41,7 +41,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=244>",
+      "text": "<text:length=199>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -75,7 +75,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=78>",
+      "text": "<text:length=54>",
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
@@ -92,13 +92,13 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 24704,
+        "cachedInputTokens": 25344,
         "contextMax": 1048576,
-        "contextUsed": 23213,
-        "inputTokens": 46221,
-        "outputTokens": 169,
-        "totalTokens": 46390,
-        "untimedOutputTokens": 169
+        "contextUsed": 24007,
+        "inputTokens": 47836,
+        "outputTokens": 147,
+        "totalTokens": 47983,
+        "untimedOutputTokens": 147
       }
     },
     {
@@ -110,7 +110,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=78>",
+      "text": "<text:length=54>",
       "toolKind": "other",
       "toolName": "AskUserQuestion",
       "turnId": 1
@@ -141,7 +141,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=78>",
+      "detail": "<text:length=54>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
@@ -151,7 +151,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=244>",
+      "text": "<text:length=199>",
       "turnId": 1
     },
     {
@@ -211,17 +211,16 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 134,
+        "item.delta": 112,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 5,
-        "queue": 3,
+        "queue": 1,
         "session": 6,
-        "task": 3,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 1,
@@ -239,16 +238,15 @@
       },
       "wsIn": {
         "agent": 3,
-        "config": 1,
         "context": 4,
         "goal": 1,
         "interaction": 3,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 5,
-        "queue": 3,
+        "queue": 1,
         "session": 6,
-        "task": 3,
+        "task": 4,
         "task.list": 1,
         "todo": 1,
         "turn.ended": 1,

@@ -7,6 +7,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { GoalControlAction, GoalInfo, PermissionMode } from '@shared/types';
 import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
 
@@ -69,6 +70,11 @@ export class ClaudeGoalRuntime {
   plan: boolean;
   appliedMode: { mode: PermissionMode; plan: boolean };
   readonly pendingModePushes = new Map<string, { mode: PermissionMode; plan: boolean }>();
+  private readonly pendingEffortPushes = new Map<
+    string,
+    { effort: string; gen: number; timer: NodeJS.Timeout; resolve: (effect: EffortSwitchEffect) => void }
+  >();
+  private effortPushGen = 0;
 
   resumeUsageRequest: { requestId: string; timer: NodeJS.Timeout } | undefined;
   lastContextSize = 0;
@@ -117,6 +123,7 @@ export class ClaudeGoalRuntime {
   // ------------------------------------------------ spawn / reset / dispose
 
   resetOnSpawn(): void {
+    this.settlePendingEffortPushes('next-turn');
     this.appliedEffort = claudeSpawnEffortLevel(this.effort);
     this.internalCommandMeta = undefined;
     this.staleInternalResults.length = 0;
@@ -138,6 +145,7 @@ export class ClaudeGoalRuntime {
     this.lastContextSize = 0;
     this.lastApiInputTokens = 0;
     this.clearResumeUsageRequest();
+    this.settlePendingEffortPushes('next-turn');
     this.staleInternalResults.length = 0;
     this.unconfirmedInternalCommands.length = 0;
     this.abortPendingInternalCommand();
@@ -160,6 +168,7 @@ export class ClaudeGoalRuntime {
 
   dispose(): void {
     this.clearResumeUsageRequest();
+    this.settlePendingEffortPushes('next-turn');
     this.abortPendingInternalCommand();
     this.settleGoalCommand(false);
     this.staleInternalResults.length = 0;
@@ -183,6 +192,7 @@ export class ClaudeGoalRuntime {
   }
 
   onModelChanged(): void {
+    this.effortPushGen += 1;
     if (this.effort) this.appliedEffort = undefined;
   }
 
@@ -217,13 +227,14 @@ export class ClaudeGoalRuntime {
   /** 用户清除显式档位切回「跟随默认」时清空本地缓存档位，防止后续重拉进程在
    *  `buildSpawnArgs` 中继续拼旧 `--effort`（不发会改写用户 settings.json 的 `/effort auto`）。 */
   clearEffortOverride(): void {
+    this.effortPushGen += 1;
     this.effort = undefined;
     this.appliedEffort = undefined;
   }
 
   /** 同步会话级思考档位覆盖（来自 `SessionManager.setEffort` 或无子进程时的首轮下发）：
    *  - 传 `undefined`/空白时清空覆盖；
-   *  - 传合法档位时仅更新目标 `effort`（保留 `appliedEffort`，活跃进程下回合按需热切 `/effort`，重拉进程直带 `--effort`）。 */
+   *  - 传合法档位时仅更新目标 `effort`（保留 `appliedEffort`，活跃进程由 `pushEffortLive` 尝试热切，重拉进程直带 `--effort`）。 */
   setEffortOverride(effort: string | undefined): void {
     const clean = effort?.trim();
     if (!clean) {
@@ -231,8 +242,74 @@ export class ClaudeGoalRuntime {
       return;
     }
     if (CLAUDE_EFFORTS.includes(clean)) {
+      this.effortPushGen += 1;
       this.effort = clean;
     }
+  }
+
+  settlePendingEffortPushes(effect: EffortSwitchEffect): void {
+    for (const entry of this.pendingEffortPushes.values()) {
+      clearTimeout(entry.timer);
+      entry.resolve(effect);
+    }
+    this.pendingEffortPushes.clear();
+  }
+
+  /** 通过 `apply_flag_settings` 向存活 Claude 进程热推 `effortLevel`（2.1.357 实测同回合生效）；
+   *  清空档位、无子进程、拒绝、超时或被后续请求覆盖一律回落 `next-turn`（不打断运行回合）。 */
+  pushEffortLive(effort: string | undefined): Promise<EffortSwitchEffect> {
+    this.setEffortOverride(effort);
+    const clean = effort?.trim();
+    if (!clean || !CLAUDE_EFFORTS.includes(clean) || !this.host.hasChild() || this.host.isDisposed()) {
+      return Promise.resolve('next-turn');
+    }
+    const gen = this.effortPushGen;
+    const requestId = `effort-${randomUUID().slice(0, 8)}`;
+    return new Promise<EffortSwitchEffect>((resolve) => {
+      const timer = setTimeout(() => {
+        if (!this.pendingEffortPushes.delete(requestId)) return;
+        log.debug('engine.claude', 'apply_flag_settings effort timed out; falling back to next-turn', {
+          requestId,
+          effort: clean,
+        });
+        resolve('next-turn');
+      }, INTERNAL_COMMAND_TIMEOUT_MS);
+      timer.unref?.();
+      this.pendingEffortPushes.set(requestId, { effort: clean, gen, timer, resolve });
+      const sent = this.host.send({
+        type: 'control_request',
+        request_id: requestId,
+        request: { subtype: 'apply_flag_settings', settings: { effortLevel: clean } },
+      });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingEffortPushes.delete(requestId);
+        resolve('next-turn');
+      }
+    });
+  }
+
+  handleEffortSettingsResponse(requestId: string, subtype?: string, error?: string): void {
+    const pending = this.pendingEffortPushes.get(requestId);
+    if (!pending) return;
+    this.pendingEffortPushes.delete(requestId);
+    clearTimeout(pending.timer);
+    if (subtype === 'success') {
+      if (
+        pending.gen === this.effortPushGen &&
+        this.effort === pending.effort &&
+        this.host.hasChild() &&
+        !this.host.isDisposed()
+      ) {
+        this.appliedEffort = pending.effort;
+        pending.resolve('hot');
+        return;
+      }
+      pending.resolve('next-turn');
+      return;
+    }
+    compatAudit.record('claude', 'rejected-method', 'apply_flag_settings', error ?? subtype ?? 'unknown');
+    pending.resolve('next-turn');
   }
 
   async syncEffortBeforePrompt(effort: string | undefined): Promise<void> {

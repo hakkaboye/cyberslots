@@ -63,8 +63,13 @@ function isSameMcpIdentity(title: string, toolName: string, parsedTool: ParsedMc
   );
 }
 
+export interface ToolLabelOptions {
+  /** 会话 cwd：仅在命令前缀 `cd <cwd>` 与会话 cwd 等价时剥除（不影响 `cd` 到其他目录）。 */
+  cwd?: string;
+}
+
 /** 动词位 + 对象位（文件类提取纯文件名，防止全路径撑爆排版）。 */
-export function toolLabel(msg: ToolCallView): { verb: string; object?: string } {
+export function toolLabel(msg: ToolCallView, opts?: ToolLabelOptions): { verb: string; object?: string } {
   // 代理间消息类（SendMessage / ListAgents / cyberslots-agents）的行标签由它们的**结果字段**决定
   // （动词区分「唤醒已在跑的代理」与「发消息」，对象取 CLI 自报的短引用）——
   // 走通用动词表只会得到 'Messaged' + 工具原名当对象，读不出对谁做了什么。
@@ -90,7 +95,13 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
   // 搜索根与 pattern 里的 `/` 会被 `cleanFile` 截成末段（`src/**/*.ts` → `*.ts`、
   // `grep {pattern, path}` → 目录名），行内读不出「搜了什么 / 跑了什么」
   //（2026-10-18 真机 `Grepped grep` 同族报障）。
-  if (msg.toolKind === 'execute') return resolveDirectToolLabel(msg, 'Ran', 'execute', name);
+  if (msg.toolKind === 'execute') {
+    return resolveDirectToolLabel(msg, 'Ran', 'execute', name, {
+      cwd: opts?.cwd,
+      singleLine: true,
+      pathMode: 'strict',
+    });
+  }
   if (msg.toolKind === 'search') {
     const hit = TOOL_VERBS.find(([re]) => name && re.test(name));
     return resolveDirectToolLabel(msg, hit?.[1] ?? 'Searched', 'search', name);

@@ -86,7 +86,9 @@ import {
   GENERATION_FAILED_RE,
   type TurnFailure,
   asyncJobOf,
+  extractOmpShellCommandTitle,
   isOmpMcpTool,
+  isOmpShellTool,
   mapOmpTodos,
   num,
   parseTaskResultEnvelopes,
@@ -130,6 +132,7 @@ export interface OmpTurnLifecycleHost {
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   refreshPlanMode?: () => void;
   notifySteerBoundary?: () => void;
+  syncPersistedSessionFile?: (emitMeta: boolean) => void;
   isManualCompactInFlight?: () => boolean;
   isCurrentTransport?: (transport: Pick<OmpTransport, 'request'>) => boolean;
   forceStopBlockedTurn?: (turnId: number, expectedTransport?: Pick<OmpTransport, 'request'>) => Promise<void>;
@@ -143,7 +146,7 @@ export class OmpTurnLifecycle {
   sessionSettled = false;
   promptSettled = false;
   pendingPrompt: OmpPendingPrompt | undefined;
-  readonly toolTitles = new Map<string, string>();
+  readonly toolTitles = new Set<string>();
   readonly turnSettlement: TurnSettlementController;
   readonly retryKernel: RetryKernelController;
 
@@ -270,6 +273,7 @@ export class OmpTurnLifecycle {
 
   /** 本地斜杠命令回执（`prompt` ack 含 `agentInvoked: false`）：不会有 `prompt_result`，静默收口且不发假 `turn.ended`。 */
   completeLocalPrompt(pendingRef: OmpPendingPrompt): void {
+    this.host.syncPersistedSessionFile?.(true);
     pendingRef.cancelledBeforeAwait = true;
     if (this.pendingPrompt === pendingRef) this.pendingPrompt = undefined;
     pendingRef.handle.reject('local-command');
@@ -391,6 +395,7 @@ export class OmpTurnLifecycle {
     } else {
       this.lastCompletedStopMessage = undefined;
     }
+    this.host.syncPersistedSessionFile?.(true);
   }
 
   onTodoReminder(frame: OmpFrame): void {
@@ -439,11 +444,14 @@ export class OmpTurnLifecycle {
       }
     }
     const readPath = toolName === 'read' ? str(args?.path) : undefined;
+    const shellCommand = extractOmpShellCommandTitle(toolName, args);
     const title =
       readPath ??
       this.takeToolTitle(toolCallId, intent) ??
+      shellCommand ??
       (isOmpMcpTool(toolName) ? this.takeToolTitle(toolCallId, toolName) : undefined);
-    if (readPath) this.toolTitles.set(toolCallId, readPath);
+    // 仅登记标题锁：清洗与唯一真源落在 ToolCardController（kernel.getToolCard(id)?.title）。
+    if (readPath || shellCommand) this.toolTitles.add(toolCallId);
     this.emitToolCard(turn, toolCallId, toolName, args, {
       ...(title !== undefined ? { title } : {}),
       status: 'in_progress',
@@ -456,22 +464,30 @@ export class OmpTurnLifecycle {
     if (!toolCallId) return;
     this.noteRealToolCall(toolCallId);
     const toolName = str(frame.toolName) ?? '';
+    const resolvedToolName = toolName || this.host.kernel.getToolCard(toolCallId)?.toolName || '';
     const text = resultText(frame.partialResult);
-    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'update');
-    const mcp = isOmpMcpTool(toolName);
-    const title = this.takeToolTitle(toolCallId, mcp ? toolName : text, mcp);
-    const railTitle = this.toolTitles.get(toolCallId) ?? this.host.kernel.getToolCard(toolCallId)?.title ?? title;
-    this.host.background.observeAsyncJob(frame.partialResult, {
-      toolCallId,
-      toolName,
-      ...(railTitle !== undefined ? { title: railTitle } : {}),
-    });
+    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, resolvedToolName, text, 'update');
+    const mcp = isOmpMcpTool(resolvedToolName);
+    const shell = isOmpShellTool(resolvedToolName);
+    // shell 帧与纯解码器同口径：禁止 stdout 首行覆写或充当 orphan 标题；MCP 保留工具名回退。
+    const title = shell
+      ? undefined
+      : this.takeToolTitle(toolCallId, mcp ? resolvedToolName : text, mcp);
     const turn = this.ensureTurn(false);
     const content = text !== undefined ? buildToolContent({ text }) : undefined;
     this.emitToolCard(turn, toolCallId, toolName, undefined, {
       ...(title !== undefined ? { title } : {}),
       status: 'in_progress',
       ...(content !== undefined ? { content } : {}),
+    });
+    const railTitle =
+      this.host.kernel.getToolCard(toolCallId)?.title ??
+      title ??
+      (shell ? resolvedToolName || undefined : undefined);
+    this.host.background.observeAsyncJob(frame.partialResult, {
+      toolCallId,
+      toolName,
+      ...(railTitle !== undefined ? { title: railTitle } : {}),
     });
   }
 
@@ -481,21 +497,26 @@ export class OmpTurnLifecycle {
     this.noteRealToolCall(toolCallId);
     this.host.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
-    if (toolName === 'ask') this.host.controlPlane.clearPendingSelectOtherNote();
-    if (toolName === 'propose') this.host.refreshPlanMode?.();
+    const resolvedToolName = toolName || this.host.kernel.getToolCard(toolCallId)?.toolName || '';
+    if (resolvedToolName === 'ask') this.host.controlPlane.clearPendingSelectOtherNote();
+    if (resolvedToolName === 'propose') this.host.refreshPlanMode?.();
     const text = resultText(frame.result);
-    const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
-    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'end');
+    const locations = toolResultLocationsFor(resolvedToolName, frame.result) ?? resolvedToolLocationsFor(resolvedToolName, frame.result);
+    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, resolvedToolName, text, 'end');
     this.host.batch.applyJobSnapshots(frame.result);
-    const mcp = isOmpMcpTool(toolName);
-    const title = this.takeToolTitle(toolCallId, mcp ? toolName : text, mcp);
-    const railTitle = this.toolTitles.get(toolCallId) ?? this.host.kernel.getToolCard(toolCallId)?.title ?? title;
-    this.host.background.observeAsyncJob(frame.result, {
-      toolCallId,
-      toolName,
-      ...(railTitle !== undefined ? { title: railTitle } : {}),
-    });
+    const mcp = isOmpMcpTool(resolvedToolName);
+    const shell = isOmpShellTool(resolvedToolName);
+    const title = shell
+      ? undefined
+      : this.takeToolTitle(toolCallId, mcp ? resolvedToolName : text, mcp);
+    // 保留批父卡既有早退与事件顺序（批父卡无 kernel 卡，不得提前 ensureTurn）。
     if (this.host.batch.batchTaskParents.has(toolCallId)) {
+      const batchRailTitle = this.host.kernel.getToolCard(toolCallId)?.title ?? title;
+      this.host.background.observeAsyncJob(frame.result, {
+        toolCallId,
+        toolName,
+        ...(batchRailTitle !== undefined ? { title: batchRailTitle } : {}),
+      });
       this.host.batch.syncBatchMembersFromAck(toolCallId, frame);
       this.toolTitles.delete(toolCallId);
       this.host.background.clearScanLens(toolCallId);
@@ -518,6 +539,15 @@ export class OmpTurnLifecycle {
       ...(content !== undefined ? { content } : {}),
       ...(locations !== undefined ? { locations } : {}),
     });
+    const railTitle =
+      this.host.kernel.getToolCard(toolCallId)?.title ??
+      title ??
+      (shell ? resolvedToolName || undefined : undefined);
+    this.host.background.observeAsyncJob(frame.result, {
+      toolCallId,
+      toolName,
+      ...(railTitle !== undefined ? { title: railTitle } : {}),
+    });
     this.toolTitles.delete(toolCallId);
     this.host.background.clearScanLens(toolCallId);
   }
@@ -525,10 +555,12 @@ export class OmpTurnLifecycle {
   onTurnEnd(frame: OmpFrame): void {
     const message = extractOmpMessageFields(frame);
     if (!message || message.role !== 'assistant') return;
+    this.host.syncPersistedSessionFile?.(true);
     if (this.activeTurn) this.host.notifySteerBoundary?.();
   }
 
   onAgentEnd(frame: OmpFrame): void {
+    this.host.syncPersistedSessionFile?.(true);
     const awaiting = frame.awaitingAsyncWork === true;
     if (this.turnSettlement.isTurnActive()) this.activeBackgroundPending = awaiting;
     if (awaiting) this.host.background.registerAsyncWork();
@@ -536,6 +568,7 @@ export class OmpTurnLifecycle {
   }
 
   onPromptResult(frame: OmpFrame): void {
+    this.host.syncPersistedSessionFile?.(true);
     const id = str(frame.id);
     const pending = this.pendingPrompt;
     const turn = this.activeTurn;
@@ -568,6 +601,7 @@ export class OmpTurnLifecycle {
   }
 
   onSessionSettled(): void {
+    this.host.syncPersistedSessionFile?.(true);
     if (this.host.isManualCompactInFlight?.()) return;
     this.sessionSettled = true;
     this.host.background.settleBackgroundJobs();
@@ -805,6 +839,7 @@ export class OmpTurnLifecycle {
     stopReason: string,
     extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean; emitIdle?: boolean },
   ): void {
+    this.host.syncPersistedSessionFile?.(true);
     const turn = this.activeTurn;
     if (!turn) return;
     this.toolPlaceholders.close(turn.id);
@@ -1010,7 +1045,7 @@ export class OmpTurnLifecycle {
     if (preserveCardTitle && this.host.kernel.getToolCard(toolCallId)?.title) return undefined;
     const title = candidate?.split('\n', 1)[0]?.trim();
     if (!title) return undefined;
-    this.toolTitles.set(toolCallId, title);
+    this.toolTitles.add(toolCallId);
     return title;
   }
 
@@ -1033,7 +1068,6 @@ export class OmpTurnLifecycle {
         turnId,
         toolCallId,
         toolName,
-        cwd: this.host.getCwd(),
         ...(args !== undefined ? { args } : {}),
         ...(extra.title !== undefined ? { title: extra.title } : {}),
         ...(extra.status !== undefined ? { status: extra.status } : {}),

@@ -15,11 +15,12 @@ export interface ScrollCallbacks {
     resolvedStart?: number,
   ) => Promise<boolean>;
   sampleViewAnchor: () => void;
+  syncViewAnchorNow: () => void;
   resetOnSwitch: () => void;
 }
 
 export interface JumpCallbacks {
-  assertJumpPosition: () => void;
+  assertJumpPosition: (alreadyCompensatedDelta?: number) => void;
   clearAllJumpFlash: () => void;
   beginJumpToMessage: (messageId: string, opts?: { align?: JumpAlign; pagingOlder?: boolean }) => boolean;
   handleJumpToTurn: (msgId: string, align?: JumpAlign) => Promise<void>;
@@ -40,6 +41,7 @@ export interface SessionSharedRefs {
   initialLoadGenRef: MutableRefObject<number | null>;
   autoLoadTimerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>;
   pendingOlderLoadRef: MutableRefObject<boolean>;
+  pendingScrollOlderLoadRef: MutableRefObject<boolean>;
   foregroundSyncRunRef: MutableRefObject<number>;
   foregroundSyncBusyRef: MutableRefObject<boolean>;
   foregroundAutoRetryAtRef: MutableRefObject<number>;
@@ -83,6 +85,7 @@ const NOOP_SCROLL_CALLBACKS: ScrollCallbacks = {
   capturePrependAnchor: () => undefined,
   waitForScrollIdleBeforePrepend: async () => true,
   sampleViewAnchor: () => undefined,
+  syncViewAnchorNow: () => undefined,
   resetOnSwitch: () => undefined,
 };
 
@@ -109,6 +112,7 @@ export function useSessionSharedRefs(sessionId: string): SessionSharedRefs {
   const initialLoadGenRef = useRef<number | null>(null);
   const autoLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingOlderLoadRef = useRef(false);
+  const pendingScrollOlderLoadRef = useRef(false);
   const foregroundSyncRunRef = useRef(0);
   const foregroundSyncBusyRef = useRef(false);
   const foregroundAutoRetryAtRef = useRef(0);
@@ -163,6 +167,7 @@ export function useSessionSharedRefs(sessionId: string): SessionSharedRefs {
       initialLoadGenRef,
       autoLoadTimerRef,
       pendingOlderLoadRef,
+      pendingScrollOlderLoadRef,
       foregroundSyncRunRef,
       foregroundSyncBusyRef,
       foregroundAutoRetryAtRef,

@@ -8,14 +8,13 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import ColumnOverlay from './ColumnOverlay';
 import { LayerScopeProvider } from '../layers/LayerScope';
 import { useActivePopoverRegistration, useDialogFocusPortal, useWindowPortalLayer } from '../layers/portalLayer';
 import { Z_CLASS } from '../layers/zIndex';
 import PopoverSurface from './PopoverSurface';
+import { AutocompletePortal } from './composer/AutocompletePortal';
 import { ConversationSurfaceReset } from './stream/ConversationColumnShell';
 import {
-  CircleAlert,
   Paperclip,
   Plus,
   Target,
@@ -134,6 +133,7 @@ import {
   AddMenuPermissionSubmenu,
   AnimatedBarItem,
   ComposerSendButton,
+  CtxFullDialog,
   DropdownItem,
   PlanToggle,
   SwarmToggle,
@@ -873,45 +873,51 @@ function Composer({
               setDragZone(null);
             }}
           />
-          {menus.atSessionOpen && (
-            <AtSessionMenu
-              hostSessionId={sessionId}
-              query={menus.atSessionQuery ?? ''}
-              items={menus.atSessionItems}
-              tree={menus.atSessionTree}
-              active={menus.atSessionActiveClamped}
-              loading={menus.atSessionLoading}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setAtSessionActive}
-              onPick={menus.acceptAtSession}
-            />
-          )}
-          {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
-          {menus.atOpen && (
-            <AtFileMenu
-              query={menus.atQuery ?? ''}
-              items={menus.atItems}
-              active={menus.atActiveClamped}
-              loading={menus.atLoading}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setAtActive}
-              onPick={menus.acceptAt}
-            />
-          )}
-          {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
-          {menus.slashOpen && (
-            <SlashMenu
-              items={menus.slashMatches}
-              active={menus.slashActiveClamped}
-              starting={starting}
-              inside={expanded}
-              compact={hostPolicy.compactAutocomplete}
-              onActiveChange={menus.setSlashActive}
-              onPick={menus.acceptSlash}
-            />
-          )}
+          <AutocompletePortal
+            enabled={hostPolicy.portalMenus}
+            open={menus.atSessionOpen || menus.atOpen || menus.slashOpen}
+            anchorRef={cardRef}
+          >
+            {menus.atSessionOpen && (
+              <AtSessionMenu
+                hostSessionId={sessionId}
+                query={menus.atSessionQuery ?? ''}
+                items={menus.atSessionItems}
+                tree={menus.atSessionTree}
+                active={menus.atSessionActiveClamped}
+                loading={menus.atSessionLoading}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setAtSessionActive}
+                onPick={menus.acceptAtSession}
+              />
+            )}
+            {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
+            {menus.atOpen && (
+              <AtFileMenu
+                query={menus.atQuery ?? ''}
+                items={menus.atItems}
+                active={menus.atActiveClamped}
+                loading={menus.atLoading}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setAtActive}
+                onPick={menus.acceptAt}
+              />
+            )}
+            {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
+            {menus.slashOpen && (
+              <SlashMenu
+                items={menus.slashMatches}
+                active={menus.slashActiveClamped}
+                starting={starting}
+                inside={expanded}
+                compact={hostPolicy.compactAutocomplete}
+                onActiveChange={menus.setSlashActive}
+                onPick={menus.acceptSlash}
+              />
+            )}
+          </AutocompletePortal>
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除；右上角收放钮在位时预留 pr-11）*/}
           {images.length > 0 && (
             <div className={imagesRowClass}>
@@ -1345,24 +1351,23 @@ function Composer({
         onClose={() => setPromptEditorState({ open: false, editing: null })}
       />
 
-      {ctxFullOpen && (
-        <CtxFullDialog
-          onCompact={() => {
-            // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
-            // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
-            // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
-            // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
-            return useChatStore.getState().compactSession(sessionId);
-          }}
-          onSendAnyway={() => {
-            setCtxFullOpen(false);
-            send({ force: true });
-          }}
-          onClose={() => setCtxFullOpen(false)}
-          busy={busy}
-          compactCapable={compactCapable}
-        />
-      )}
+      <CtxFullDialog
+        open={ctxFullOpen}
+        onCompact={() => {
+          // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
+          // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
+          // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
+          // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
+          return useChatStore.getState().compactSession(sessionId);
+        }}
+        onSendAnyway={() => {
+          setCtxFullOpen(false);
+          send({ force: true });
+        }}
+        onClose={() => setCtxFullOpen(false)}
+        busy={busy}
+        compactCapable={compactCapable}
+      />
 
       <Lightbox
         srcs={draftLightboxSlots(images)}
@@ -2375,72 +2380,6 @@ export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element |
         )}
       </PopoverSurface>
     </div>
-  );
-}
-
-/** 上下文已满 — 发送前强制确认：先压缩 / 执意发送 / 取消。 */
-function CtxFullDialog({
-  onCompact,
-  onSendAnyway,
-  onClose,
-  busy,
-  compactCapable = true,
-}: {
-  /** 触发压缩；返回的 Promise 结算即复位在途闩（内部已吞错，不会 reject）。 */
-  onCompact: () => Promise<void>;
-  onSendAnyway: () => void;
-  onClose: () => void;
-  busy?: boolean;
-  /** 引擎是否支持压缩（能力快照）；false 时隐藏「压缩并继续」入口。 */
-  compactCapable?: boolean;
-}): JSX.Element {
-  const t = useT();
-  useEscClose(true, onClose);
-  // 压缩在途闩（与 `ContextRing` / `ContextOverflowRail` / 手机 `ContextOverflowPill`
-  // 同口径）：`busy` 只挡「回合在跑」，挡不住 dsh 这类**不起回合**的压缩
-  //（`commands/execute` 阻塞式 `/compact`）—— 无闩时用户以为没反应而连点，
-  // 第二次命中引擎 "this process has an active compaction" 拒绝。
-  // 主进程 `SessionManager.compact` 另有权威守卫（跨重挂载存活），此处是即时反馈。
-  const [compacting, setCompacting] = useState(false);
-  return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
-        <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
-          <CircleAlert size={16} className="text-err" />
-          {t('ctxFullTitle')}
-        </div>
-        <p className="mb-4 text-ui leading-6 text-ink-soft">{t('ctxFullBody')}</p>
-        {busy && (
-          <div className="mb-4 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
-            {t('compactBusy')}
-          </div>
-        )}
-        <div className="flex justify-end gap-2">
-          <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
-            {t('cancel')}
-          </button>
-          <button onClick={onSendAnyway} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:border-warn/60 hover:text-warn">
-            {t('ctxSendAnyway')}
-          </button>
-          {!busy && compactCapable && (
-            <button
-              onClick={() => {
-                if (compacting) return; // 在途闩双保险（disabled 已挡）
-                setCompacting(true);
-                // onCompact 返回压缩 Promise（内部已吞错，不会 reject）——
-                // 用 finally 复位闩，避免永久卡「压缩中…」。
-                void onCompact().finally(() => setCompacting(false));
-              }}
-              disabled={compacting}
-              className="flex items-center justify-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              {compacting && <BrandSpinner size={12} color="#fff" />}
-              {compacting ? t('ctxOverflowCompacting') : t('ctxCompactNow')}
-            </button>
-          )}
-        </div>
-      </div>
-    </ColumnOverlay>
   );
 }
 

@@ -299,7 +299,7 @@ describe('Lightbox 画廊切换', () => {
     const h = await mountWithLayerRoot('window', renderTree(0));
 
     const dialogSurface = document.body.querySelector<HTMLElement>('[data-layer-source="dialog.frame"]')!;
-    const lightboxSurface = document.body.querySelector<HTMLElement>('[data-layer-source="column.overlay"]')!;
+    const lightboxSurface = document.body.querySelector<HTMLElement>('[data-layer-source="media.lightbox"]')!;
     expectRootPath(dialogSurface, h.rootEl);
     expectRootPath(lightboxSurface, h.rootEl);
     expect(lightboxSurface.dataset.layerScope).toBe('window');

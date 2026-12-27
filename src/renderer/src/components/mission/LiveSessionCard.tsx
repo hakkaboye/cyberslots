@@ -19,6 +19,7 @@ import {
 import { fmtShort, timeAgo } from '@shared/format';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useT } from '../../i18n';
+import { LayerScopeProvider } from '../../layers/LayerScope';
 import { useChatStore } from '../../store/chatStore';
 import {
   LIVE_CARD_INITIAL_TURNS,
@@ -242,6 +243,7 @@ function LiveSessionCardInner({
   );
 
   return (
+    <LayerScopeProvider scope="window">
     <ConversationColumnShell surface="mission-card">
       <div
         ref={setCardRef}
@@ -611,6 +613,7 @@ function LiveSessionCardInner({
       )}
       </div>
     </ConversationColumnShell>
+    </LayerScopeProvider>
   );
 }
 

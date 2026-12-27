@@ -63,6 +63,7 @@ import {
   resolveSubagentTailSnapshot,
   resolveSwarmControlDispatch,
   resolveSwarmWakeupDecision,
+  routeTranscriptWindowSteps,
   setBoundedMap,
   splitSubagentTailSnapshot,
   subagentDetailKey,
@@ -97,6 +98,7 @@ import {
   resolveAntigravityTranscriptFile,
   type AntigravityTranscriptWatcher,
 } from './antigravityTranscriptWatch';
+import { buildActiveTurnSubagentRouteCallbacks } from './antigravityTurnWindowBoundary';
 
 /** 空回执等待原生派发证据的默认窗口（毫秒）。 */
 export const DEFAULT_SUBAGENT_BIND_TIMEOUT_MS = 5_000;
@@ -123,7 +125,7 @@ export interface AntigravitySubagentControllerHost {
     AntigravityTranscriptWatcher,
     'turnEndSubagentDispatches' | 'collectTurnEndRunningTaskIds' | 'startWatching'
   > &
-    Partial<Pick<AntigravityTranscriptWatcher, 'peekSubagentDispatches'>>;
+    Partial<Pick<AntigravityTranscriptWatcher, 'peekSubagentDispatches' | 'peekSubagentNotifications'>>;
   upsertTool(
     update: Record<string, unknown>,
     isUpdate: boolean,
@@ -137,6 +139,12 @@ export interface AntigravitySubagentControllerHost {
   canWatch(): boolean;
   isDisposed(): boolean;
   isTurnActive?: () => boolean;
+  canPeekNotifications?: () => boolean;
+  onActiveTurnSubagentMessage?: (msg: AntigravitySubagentMessage) => void;
+  onActiveTurnSubagentFailure?: (
+    failure: AntigravitySubagentFailure,
+    precomputed?: ReturnType<AntigravitySubagentController['failWorker']>,
+  ) => void;
   sessionId?: () => string;
   cwd?: () => string;
   acpArgs?: () => readonly string[];
@@ -152,6 +160,7 @@ export class AntigravitySubagentController {
   private deadline = 0;
   private disposed = false;
   private bindingFromTranscript = false;
+  private peekingNotifications = false;
   private settlingAll = false;
   private readonly handled = new Set<string>();
   private readonly handledChildren = new Set<string>();
@@ -191,6 +200,7 @@ export class AntigravitySubagentController {
     pollMs: () => this.host.pollMs,
     isDisposed: () => this.isStopped(),
     onProgress: (callId, progress) => this.emitCardProgress(callId, progress),
+    onPollTick: () => this.pollActiveTurnSubagentNotifications(),
   }));
   private flushScheduled = false;
   private _cardKernel: SubagentCardKernelController | undefined;
@@ -1748,6 +1758,51 @@ export class AntigravitySubagentController {
     this.swarmDispatchedTurn = false;
     this.swarmPostedTurn = false;
     this.idleParkedTicks = 0;
+  }
+
+  private pollActiveTurnSubagentNotifications(): void {
+    if (
+      this.peekingNotifications ||
+      this.isStopped() ||
+      !this.host.isTurnActive?.() ||
+      this.host.canPeekNotifications?.() === false
+    ) {
+      return;
+    }
+    const steps = this.host.transcript.peekSubagentNotifications?.();
+    if (!steps || steps.length === 0) return;
+    this.peekingNotifications = true;
+    try {
+      routeTranscriptWindowSteps(
+        steps,
+        buildActiveTurnSubagentRouteCallbacks({
+          hasAnyUnbound: this.hasAnyUnbound,
+          bindActiveTurn: () => this.bindFromTranscript({ activeTurn: true }),
+          hasChild: (childId) => this.lifecycle.hasChild(childId),
+          handleMessage: (msg) =>
+            this.host.onActiveTurnSubagentMessage
+              ? this.host.onActiveTurnSubagentMessage(msg)
+              : void this.complete(msg, { expectContinuation: false }),
+          markMessageHandled: (msg) => this.markCompletionHandled(msg),
+          markFailureHandled: (failure) => this.markFailureHandled(failure),
+          completeSettledWakeup: (msg, lastWakeupStepIndex, wakeupCount) =>
+            void this.completeSettledWindowWakeup(msg, undefined, lastWakeupStepIndex, wakeupCount),
+          failSettledWakeup: (failure, lastWakeupStepIndex, wakeupCount) =>
+            this.failSettledWindowWakeup(failure, lastWakeupStepIndex, wakeupCount),
+          handleFailure: (failure, settled) =>
+            this.host.onActiveTurnSubagentFailure
+              ? this.host.onActiveTurnSubagentFailure(
+                  failure,
+                  settled as ReturnType<AntigravitySubagentController['failWorker']> | undefined,
+                )
+              : !settled && void this.failWorker(failure),
+          reactivateTrailingWakeup: (childId) =>
+            void this.reactivateSubagent(childId, { source: 'transcript' }),
+        }),
+      );
+    } finally {
+      this.peekingNotifications = false;
+    }
   }
 
   private maybeStartWatching(): void {

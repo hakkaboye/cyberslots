@@ -18,6 +18,7 @@ export const OMP_MANIFEST = {
   permissionModes: ['default', 'auto', 'yolo'],
   permissionSwitchEffect: 'turn-end',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'omp-catalog',
   effortStrategy: 'omp-runtime-or-catalog',
   effortControl: 'pill-spinner-gated',

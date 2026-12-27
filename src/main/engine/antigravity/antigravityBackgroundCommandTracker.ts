@@ -35,8 +35,16 @@ export interface BackgroundCommandMeta {
 const MAX_BG_TITLE_LEN = 60;
 
 /** 契约 199：公告与后台任务条只取单行简洁标题，禁止原始多行命令体进入。 */
-function compactBgCommandTitle(raw: string): string {
-  const firstLine = shellCommandTitle(raw).split(/\r?\n/, 1)[0]?.trim() || raw.split(/\r?\n/, 1)[0]?.trim() || raw.trim();
+function compactRawTitle(raw: string): string {
+  const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() || raw.trim();
+  return firstLine.length > MAX_BG_TITLE_LEN ? `${firstLine.slice(0, MAX_BG_TITLE_LEN - 1)}…` : firstLine;
+}
+
+function compactBgCommandTitle(raw: string, cwd?: string): string {
+  const firstLine =
+    shellCommandTitle(raw, cwd ? { cwd } : {}).split(/\r?\n/, 1)[0]?.trim() ||
+    raw.split(/\r?\n/, 1)[0]?.trim() ||
+    raw.trim();
   return firstLine.length > MAX_BG_TITLE_LEN ? `${firstLine.slice(0, MAX_BG_TITLE_LEN - 1)}…` : firstLine;
 }
 
@@ -50,6 +58,7 @@ export interface AntigravityBackgroundCommandTrackerDeps {
     forcedStatus?: ToolCallStatus,
   ) => void;
   readonly getCommandArg: (callId: string) => string | undefined;
+  readonly getCwd?: () => string | undefined;
   readonly listOpenExecuteTools: () => OpenExecuteToolSummary<ToolCallStatus>[];
   readonly isTurnActive: () => boolean;
   readonly clearFailureLatch: () => void;
@@ -93,7 +102,7 @@ export class AntigravityBackgroundCommandTracker {
     } else {
       this.deps.background.settle({
         key: tracked.ledgerKey,
-        title: compactBgCommandTitle(tracked.command ?? tracked.title),
+        title: this.titleFor(tracked.command, tracked.title),
         onUnderflow: 'ignore',
         expectContinuation: false,
       });
@@ -136,7 +145,7 @@ export class AntigravityBackgroundCommandTracker {
       this.byTask.set(taskId, meta);
       this.byCall.set(callId, meta);
     }
-    this.deps.background.register(taskId, { title: compactBgCommandTitle(meta.command ?? meta.title) });
+    this.deps.background.register(taskId, { title: this.titleFor(meta.command, meta.title) });
     this.upsertDetail(taskId, meta, 'running');
   }
 
@@ -190,7 +199,7 @@ export class AntigravityBackgroundCommandTracker {
       });
       return;
     }
-    const displayTitle = meta ? compactBgCommandTitle(meta.command ?? meta.title) : undefined;
+    const displayTitle = meta ? this.titleFor(meta.command, meta.title) : undefined;
     const settled = this.deps.background.settle({
       key: ledgerKey,
       ...(displayTitle ? { title: displayTitle } : {}),
@@ -241,7 +250,7 @@ export class AntigravityBackgroundCommandTracker {
       if (taskId) this.byTask.set(taskId, meta);
       else this.unlinked.push(meta);
       this.deps.upsertTool({ toolCallId: tool.id, status: tool.status }, true, { background: true });
-      this.deps.background.register(ledgerKey, { title: compactBgCommandTitle(tool.command ?? tool.title) });
+      this.deps.background.register(ledgerKey, { title: this.titleFor(tool.command, tool.title) });
       this.upsertDetail(ledgerKey, meta, 'running');
     }
   }
@@ -285,7 +294,7 @@ export class AntigravityBackgroundCommandTracker {
       engine: 'antigravity',
       kind: 'shell',
       status,
-      title: compactBgCommandTitle(meta.command ?? meta.title),
+      title: this.titleFor(meta.command, meta.title),
       startedAt: now,
       updatedAt: now,
       ...(progressText ? { progressText } : {}),
@@ -307,6 +316,10 @@ export class AntigravityBackgroundCommandTracker {
       ...(exitCode === undefined ? {} : { exitCode }),
       endedAt: Date.now(),
     });
+  }
+
+  private titleFor(command: string | undefined, fallbackTitle: string): string {
+    return command ? compactBgCommandTitle(command, this.deps.getCwd?.()) : compactRawTitle(fallbackTitle);
   }
 
   private removeMeta(meta: BackgroundCommandMeta): void {

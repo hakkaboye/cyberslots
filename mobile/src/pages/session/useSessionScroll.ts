@@ -57,6 +57,8 @@ export function useSessionScroll({
     tailLoadedRef,
     loadingOlderRef,
     olderFailStreakRef,
+    pendingOlderLoadRef,
+    pendingScrollOlderLoadRef,
     prependSnapRef,
     windowCommitPinRef,
     touchActiveRef,
@@ -130,6 +132,14 @@ export function useSessionScroll({
     });
   };
 
+  const syncViewAnchorNow = (): void => {
+    if (viewAnchorRafRef.current) {
+      cancelAnimationFrame(viewAnchorRafRef.current);
+      viewAnchorRafRef.current = 0;
+    }
+    viewAnchorRef.current = sampleViewAnchorsNow(listRef.current, contentRef.current);
+  };
+
   const sampleViewAnchor = (): void => {
     if (viewAnchorRafRef.current) return;
     viewAnchorRafRef.current = requestAnimationFrame(() => {
@@ -148,11 +158,7 @@ export function useSessionScroll({
     lastScrollTopRef.current = el.scrollTop;
     lastScrollHeightRef.current = el.scrollHeight;
     if (refreshViewAnchors && contentRef.current) {
-      if (viewAnchorRafRef.current) {
-        cancelAnimationFrame(viewAnchorRafRef.current);
-        viewAnchorRafRef.current = 0;
-      }
-      viewAnchorRef.current = sampleViewAnchorsNow(el, contentRef.current);
+      syncViewAnchorNow();
     }
   };
 
@@ -191,6 +197,8 @@ export function useSessionScroll({
     lastScrollAtRef.current = 0;
     if (viewAnchorRafRef.current) cancelAnimationFrame(viewAnchorRafRef.current);
     viewAnchorRafRef.current = 0;
+    pendingOlderLoadRef.current = false;
+    pendingScrollOlderLoadRef.current = false;
     touchActiveRef.current = false;
     touchEpochRef.current += 1;
     touchStartTopRef.current = null;
@@ -219,6 +227,7 @@ export function useSessionScroll({
     capturePrependAnchor,
     waitForScrollIdleBeforePrepend,
     sampleViewAnchor,
+    syncViewAnchorNow,
     resetOnSwitch,
   };
 
@@ -242,11 +251,13 @@ export function useSessionScroll({
     const el = listRef.current;
     const content = contentRef.current;
     if (jumpLockRef.current.active) {
+      let appliedDelta = 0;
       if (el && content) {
-        const { appliedDelta } = applyPrependCompensation(el, content, snap);
+        const res = applyPrependCompensation(el, content, snap);
+        appliedDelta = res.appliedDelta;
         if (appliedDelta !== 0) noteProgrammaticScroll(el, appliedDelta, false);
       }
-      jumpCallbacksRef.current.assertJumpPosition();
+      jumpCallbacksRef.current.assertJumpPosition(appliedDelta);
       return;
     }
     if (!el || !content) return;
@@ -440,7 +451,7 @@ export function useSessionScroll({
       // RO 在同一帧钉底：滚动容器是唯一写入方，卡片不写滚动位置。
       if (tapped && el && startedAt != null && Math.abs(el.scrollTop - touchPrependShiftRef.current - startedAt) <= 1) {
         touchActiveRef.current = false;
-        if (stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
+        if (!jumpLockRef.current.active && stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
           el.scrollTop = el.scrollHeight;
         }
         return;
@@ -452,7 +463,7 @@ export function useSessionScroll({
         if (activeSessionIdRef.current !== sessionId || touchEpochRef.current !== epoch) return;
         const el2 = listRef.current;
         touchActiveRef.current = false;
-        if (!el2) return;
+        if (!el2 || jumpLockRef.current.active) return;
         if (startedAt != null) {
           const lateDelta = el2.scrollTop - touchPrependShiftRef.current - startedAt;
           // 迟到的 scrollTop 下降不可判为「用户上滑」：点击 Thinking 折叠、

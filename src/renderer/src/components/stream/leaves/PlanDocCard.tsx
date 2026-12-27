@@ -11,6 +11,8 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../../../hooks/usePlanWorktreeIsolate';
 import { useT } from '../../../i18n';
+import { useLayerTransition } from '../../../layers/useLayerTransition';
+import { MOTION_MODAL } from '../../../lib/motionTokens';
 import {
   downloadMarkdown,
   extractPlanTitle,
@@ -82,6 +84,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
   const [modalOpen, setModalOpen] = useState(false);
+  const { mounted: modalMounted, stage: modalStage } = useLayerTransition(modalOpen, MOTION_MODAL);
   const implementing = useSyncExternalStore(
     subscribePlanImplement,
     () => isPlanImplementing(sessionId),
@@ -267,11 +270,20 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
       </div>
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
-      {modalOpen && (
-        <ColumnOverlay z="z-50" onEscape={() => setModalOpen(false)} className="flex items-center justify-center bg-transparent overlay-fade-in" onClick={() => setModalOpen(false)}>
+      {modalMounted && (
+        <ColumnOverlay
+          z="z-50"
+          source="plan.preview"
+          active={modalOpen}
+          mounted={modalMounted}
+          leaving={modalStage === 'leaving'}
+          onEscape={() => setModalOpen(false)}
+          className={`flex items-center justify-center ${modalStage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+          onClick={() => setModalOpen(false)}
+        >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
+            className={`flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl ${modalStage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">

@@ -121,12 +121,12 @@ export async function applySidechatSessionDefaults(deps: {
   settings: { get: () => AppSettings };
   sessions: Map<string, LiveSession>;
   setPlanMode: (sessionId: string, active: boolean) => Promise<boolean>;
-  setEffort: (sessionId: string, effort: string | null) => void;
+  setEffort: (sessionId: string, effort: string | null) => Promise<unknown> | void;
 }): Promise<SessionMeta> {
   deps.meta.planMode = false;
   deps.meta.permissionMode = 'default';
   const defaultEffort = deps.settings.get().engineDefaults?.[deps.meta.engine]?.effort;
-  if (defaultEffort) deps.setEffort(deps.meta.id, defaultEffort);
+  if (defaultEffort) await deps.setEffort(deps.meta.id, defaultEffort);
   return deps.sessions.get(deps.meta.id)?.meta ?? deps.meta;
 }
 

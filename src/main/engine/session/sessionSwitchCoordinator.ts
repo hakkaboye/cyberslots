@@ -74,13 +74,13 @@ import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { MessageStore } from '../messageStore';
 import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
 import {
-  buildUnexpectedSeedDowngradeNote,
   formatNativeStatsSummary,
   patchStoredSystemNote,
   runNativeHandover,
   runPendingNativeHandover,
   runPrepareCwdRehome,
   stripPriorHistorySeed,
+  upsertUnexpectedSeedDowngradeNote,
   type CwdRehomeHost,
 } from '../sessionRehome';
 import type { RuntimeSnap } from './sessionEventRouter';
@@ -864,15 +864,15 @@ export class SessionSwitchCoordinator {
     stats: SeedStats | undefined,
     budget: number | undefined,
   ): Promise<void> {
-    const built = buildUnexpectedSeedDowngradeNote(engine, stats, budget);
-    if (!built) return;
-    await this.host.appendSystemNote(sessionId, {
-      kind: 'system',
-      id: randomUUID(),
-      turnId: -1,
-      text: built.text,
-      detail: built.detail,
-      createdAt: Date.now(),
+    await upsertUnexpectedSeedDowngradeNote({
+      sessionId,
+      engine,
+      stats,
+      budget,
+      messages: this.host.getMessages(sessionId),
+      messageStore: this.host.messageStore,
+      forwardPatched: (next, afterId) => this.host.forwardPatchedMessage(sessionId, next, afterId),
+      appendSystemNote: (note) => this.host.appendSystemNote(sessionId, note),
     });
   }
 

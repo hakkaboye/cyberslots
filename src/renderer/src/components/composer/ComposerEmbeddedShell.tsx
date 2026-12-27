@@ -46,7 +46,7 @@ export function resolveTopRailsContainer(opts: {
   }
   return {
     mode: 'stacked',
-    className: `${opts.mxClass} -mb-px overflow-hidden empty:hidden ${opts.radiusClass} border border-b-0 border-line bg-bg${
+    className: `${opts.mxClass} -mb-px overflow-hidden empty:hidden ${opts.radiusClass} border border-b-0 border-line bg-bg [&>*:last-child]:border-b-0${
       opts.compact ? ' flex min-h-0 shrink flex-col' : ''
     }`,
   };

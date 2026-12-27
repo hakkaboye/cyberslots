@@ -71,7 +71,14 @@ describe('ScriptedHarnessAdapter', () => {
     writeFileSync(fixture, JSON.stringify({
       events: [
         { type: 'turn.started' },
-        { type: 'permission.request', title: 'ExitPlanMode', planReview: true, options: [] },
+        {
+          type: 'permission.request',
+          title: 'ExitPlanMode',
+          body: '计划评审正文内容',
+          planReview: true,
+          planReviewIntent: true,
+          options: [],
+        },
         { type: 'turn.ended', stopReason: 'end_turn' },
       ],
     }));
@@ -81,7 +88,15 @@ describe('ScriptedHarnessAdapter', () => {
     expect(events.findIndex((event) => event.type === 'session.status' && event.status === 'awaiting')).toBeLessThan(
       events.findIndex((event) => event.type === 'permission.request'),
     );
-    expect(events.some((event) => event.type === 'permission.request' && event.planReview === true)).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'permission.request' &&
+          event.planReview === true &&
+          event.planReviewIntent === true &&
+          event.body === '计划评审正文内容',
+      ),
+    ).toBe(true);
   });
 
   it('SideChat 具备只读证明且 WRITE 不产生磁盘写入', async () => {
@@ -459,5 +474,72 @@ describe('ScriptedHarnessAdapter', () => {
     expect(events.find((event) => event.type === 'error')).toMatchObject({
       message: expect.stringContaining('no text payload'),
     });
+  });
+
+  it('REPLAY 同回合按 toolName 复用 toolCallId，空补丁沿用上一张卡且跨回合隔离', async () => {
+    const fixture = join(cwd, 'tool-reuse.json');
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Write', status: 'in_progress' },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Bash', status: 'in_progress' },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Write', status: 'completed' },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Bash', status: 'failed' },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+          { type: 'turn.started', turnId: 2 },
+          { type: 'tool.upsert', turnId: 2, toolName: 'Write', status: 'completed' },
+          { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt(`REPLAY:${fixture}`);
+    const tools = events.filter((event) => event.type === 'tool.upsert');
+    expect(tools).toHaveLength(7);
+    const turn1 = tools.filter((event) => event.turnId === 1);
+    const turn2 = tools.filter((event) => event.turnId === 2);
+    const write1Id = turn1[0]!.toolCallId;
+    const bash1Id = turn1[2]!.toolCallId;
+    expect(write1Id).toBeTruthy();
+    expect(bash1Id).toBeTruthy();
+    expect(write1Id).not.toBe(bash1Id);
+    expect(turn1[1]!.toolCallId).toBe(write1Id);
+    expect(turn1[3]!.toolCallId).toBe(write1Id);
+    expect(turn1[4]!.toolCallId).toBe(write1Id);
+    expect(turn1[5]!.toolCallId).toBe(bash1Id);
+    expect(turn2).toHaveLength(1);
+    expect(turn2[0]!.toolCallId).not.toBe(write1Id);
+  });
+
+  it('REPLAY 缺 toolCallId 的同工具连续 upsert 复用未终结卡片 ID，终结后可开新卡', async () => {
+    const fixture = join(cwd, 'tool-reuse-open.json');
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'completed' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'in_progress' },
+          { type: 'tool.upsert', toolName: 'AskUserQuestion', status: 'completed' },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    const adapter = createScriptedHarnessAdapter(ctx);
+    expect(Reflect.get(adapter as object, Symbol.for('cyberslots.syntheticHarnessAdapter'))).toBe(true);
+    await adapter.prompt(`REPLAY:${fixture}`);
+    const upserts = events.filter((event) => event.type === 'tool.upsert');
+    expect(upserts).toHaveLength(5);
+    expect(upserts[0]?.toolCallId).toBe(upserts[1]?.toolCallId);
+    expect(upserts[1]?.toolCallId).toBe(upserts[2]?.toolCallId);
+    expect(upserts[3]?.toolCallId).not.toBe(upserts[2]?.toolCallId);
+    expect(upserts[3]?.toolCallId).toBe(upserts[4]?.toolCallId);
   });
 });

@@ -591,6 +591,71 @@ describe('fork 隔离会话 = 开新方向（forkFrom）', () => {
     await worktreeService.cleanup(fk.worktree);
     await worktreeService.cleanup(parent);
   });
+
+  it('源仓增量新增未提交依赖包（不改既有包）：旧 worktree 切引擎 forkFrom 仍零警告共享 node_modules', async () => {
+    const repo = await makeRepo();
+    const baseLock = {
+      name: 'app',
+      version: '1.3.3',
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': {
+          name: 'app',
+          version: '1.3.3',
+          dependencies: { zod: '4.4.3' },
+          devDependencies: { '@xterm/xterm': '5.5.0' },
+        },
+        'node_modules/zod': { version: '4.4.3' },
+        'node_modules/@xterm/xterm': { version: '5.5.0', dev: true },
+      },
+    };
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({ name: 'app', version: '1.3.3', dependencies: { zod: '4.4.3' }, devDependencies: { '@xterm/xterm': '5.5.0' } }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(baseLock, null, 2));
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'base deps']);
+    mkdirSync(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'ok');
+
+    const { worktree: parent } = await worktreeService.create([repo], 'codex');
+    expect(lstatSync(join(parent.entries[0]!.path, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    // 模拟主仓随后增量安装新包 @xterm/addon-webgl（既有依赖版本未变动）。
+    const addedLock = {
+      ...baseLock,
+      packages: {
+        ...baseLock.packages,
+        '': {
+          ...baseLock.packages[''],
+          devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+        },
+        'node_modules/@xterm/addon-webgl': { version: '0.18.0', dev: true },
+      },
+    };
+    writeFileSync(
+      join(repo, 'package.json'),
+      JSON.stringify({
+        name: 'app',
+        version: '1.3.3',
+        dependencies: { zod: '4.4.3' },
+        devDependencies: { '@xterm/xterm': '5.5.0', '@xterm/addon-webgl': '0.18.0' },
+      }),
+    );
+    writeFileSync(join(repo, 'package-lock.json'), JSON.stringify(addedLock, null, 2));
+
+    const fk = await worktreeService.forkFrom(parent, 'pi');
+    const fe = fk.worktree.entries[0]!;
+    expect(fk.warnings).toEqual([]);
+    expect(lstatSync(join(fe.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(fe.path, 'node_modules', 'marker.txt'))).toBe(true);
+
+    await worktreeService.cleanup(fk.worktree);
+    await worktreeService.cleanup(parent);
+  });
 });
 
 describe('fork 降级：父任务分支已被删除（契约 369）', () => {

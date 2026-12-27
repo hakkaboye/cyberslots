@@ -34,9 +34,15 @@ import { RemoteError } from './deviceRegistry';
 import { collectUndoAttachments } from './attachmentStore';
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, resolveWorkspaceFileInRoots, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrlAsync, inlineImageMime } from '../engine/attachments';
-import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveRemoteSessionPath, resolveSessionFs, sessionRootsOf } from './remoteFs';
+import {
+  isValidTurnChangesMessageId,
+  TURN_FILE_DIFF_REMOTE_MAX_BYTES,
+  type TurnChangesResult,
+  type TurnFileDiffResult,
+} from '@shared/turnChanges';
+import { capRemoteDiffText, DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveRemoteSessionPath, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toRemoteWorkspaceEntry, toSafeMeta, toSessionSummary } from './settingsProjection';
-import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, assertNotUndoing, str, type RpcDeps, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
+import { SCOPE, type RpcCtx, requireRemoteSession, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, assertNotUndoing, str, type RpcDeps, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
 import { assertSessionWriteControlAllowed } from '../engine/session/sessionAccessGuard';
 
 export interface RpcWorktreeFsHost {
@@ -424,6 +430,49 @@ export async function sessionChangesDiff(host: RpcWorktreeFsHost, params: Record
     const after = cap(d.after);
     return { path: d.path, before, after, ...(before !== d.before || after !== d.after ? { truncated: true } : {}) };
   }
+
+/** session.turnChanges：只读查询某次提问对应首个已落账物理回合的文件变更清单（支持已归档 work 会话回查）。 */
+export async function sessionTurnChanges(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<TurnChangesResult> {
+  const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
+  if (
+    meta.sidechat === true ||
+    meta.chatMode !== 'work' ||
+    meta.derivedKind === 'xagent' ||
+    meta.derivedKind === 'raceRole'
+  ) {
+    throw new RemoteError(4004, 'session not found');
+  }
+  if (!isValidTurnChangesMessageId(params.messageId)) throw new RemoteError(-32602, 'invalid_params: messageId');
+  return host.deps.sessions.turnChanges(meta.id, params.messageId);
+}
+
+/** session.turnFileDiff：只读读取某次提问对应物理回合中单文件的 before → after 快照（128 KiB UTF-8/侧截断）。 */
+export async function sessionTurnFileDiff(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<TurnFileDiffResult> {
+  const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
+  if (
+    meta.sidechat === true ||
+    meta.chatMode !== 'work' ||
+    meta.derivedKind === 'xagent' ||
+    meta.derivedKind === 'raceRole'
+  ) {
+    throw new RemoteError(4004, 'session not found');
+  }
+  if (!isValidTurnChangesMessageId(params.messageId)) throw new RemoteError(-32602, 'invalid_params: messageId');
+  const raw = str(params.path, 'path', 1024);
+  const { target } = resolveSessionFs(meta, raw);
+  const d = await host.deps.sessions.turnFileDiff(meta.id, params.messageId, target);
+  const beforeCap = capRemoteDiffText(d.before, TURN_FILE_DIFF_REMOTE_MAX_BYTES);
+  const afterCap = capRemoteDiffText(d.after, TURN_FILE_DIFF_REMOTE_MAX_BYTES);
+  const truncated = Boolean(d.truncated || beforeCap.truncated || afterCap.truncated);
+  return {
+    path: d.path,
+    before: beforeCap.value,
+    after: afterCap.value,
+    ...(truncated ? { truncated: true } : {}),
+    ...(d.missing ? { missing: d.missing } : {}),
+    ...(d.netNoop ? { netNoop: true } : {}),
+  };
+}
 
 /** session.undoPreview：「回退到某提问」将被撤销的文件清单与未归属变更数。 */
 export async function sessionUndoPreview(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<RemoteUndoPreview | null> {

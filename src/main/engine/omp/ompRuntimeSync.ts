@@ -10,6 +10,8 @@
 
 import { open, readFile, stat } from 'node:fs/promises';
 
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
+import type { EffortSyncResult } from '../EngineAdapter';
 import type { GoalControlAction, GoalInfo, OmpCatalog, PlanEntry } from '@shared/types';
 import { classifyOmpCompactRejection } from '@shared/compaction';
 
@@ -363,14 +365,16 @@ export class OmpRuntimeSync {
     }
   }
 
-  async applyThinkingLevel(effort: string): Promise<void> {
+  private auditThinkingDomain(effort: string): void {
     if (this.modelEfforts && this.modelEfforts.length > 0 && !this.modelEfforts.includes(effort)) {
       ompAudit('protocol-mismatch', 'thinking-level-silent:out-of-domain', {
         effort,
         available: this.modelEfforts,
       });
     }
-    await this.host.requestQuiet({ type: 'set_thinking_level', level: effort }, 'set_thinking_level');
+  }
+
+  private async readbackThinkingLevel(effort: string): Promise<string | undefined> {
     const state = await this.getState().catch((err: unknown) => {
       ompAudit('protocol-mismatch', 'thinking-level-readback-failed', {
         effort,
@@ -382,6 +386,47 @@ export class OmpRuntimeSync {
     if (applied !== undefined && applied.toLowerCase() !== effort.toLowerCase()) {
       ompAudit('protocol-mismatch', 'thinking-level-silent:not-applied', { effort, applied });
     }
+    return applied;
+  }
+
+  async applyThinkingLevel(effort: string): Promise<void> {
+    this.auditThinkingDomain(effort);
+    await this.host.requestQuiet({ type: 'set_thinking_level', level: effort }, 'set_thinking_level');
+    await this.readbackThinkingLevel(effort);
+  }
+
+  /** 运行期显式热切思考档：失败上抛由编排层回滚；回读明确不符时同步真实值（未变则抛错、已 clamp 则回填 `effective`）。 */
+  async setThinkingLevelLive(effort: string): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const transport = this.host.getTransport();
+    if (!transport || this.host.isDisposed()) return 'next-turn';
+    const prevLevel = this.currentThinkingLevel;
+    this.auditThinkingDomain(effort);
+    const res = await transport.request(
+      { type: 'set_thinking_level', level: effort },
+      { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
+    );
+    if (res.success !== true) {
+      const detail = str(res.error) ?? L('切换思考深度被引擎拒绝', 'Thinking level switch rejected by the engine');
+      ompAudit('rejected-method', 'set_thinking_level', detail);
+      throw new Error(detail);
+    }
+    const applied = await this.readbackThinkingLevel(effort);
+    if (applied !== undefined && applied.toLowerCase() !== effort.toLowerCase()) {
+      this.currentThinkingLevel = applied;
+      this.host.emitThinkingUpdate(applied, this.modelEfforts ?? [], this.currentModelId);
+      if (prevLevel && applied.toLowerCase() === prevLevel.toLowerCase()) {
+        throw new Error(
+          L(
+            `引擎未应用思考深度 ${effort}（当前仍为 ${applied}）`,
+            `Engine did not apply thinking level ${effort} (still ${applied})`,
+          ),
+        );
+      }
+      return { effect: 'hot', effective: applied };
+    }
+    this.currentThinkingLevel = effort;
+    this.host.emitThinkingUpdate(effort, this.modelEfforts ?? [], this.currentModelId);
+    return 'hot';
   }
 
   async setModel(modelId: string): Promise<void> {

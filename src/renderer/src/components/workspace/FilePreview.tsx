@@ -59,6 +59,7 @@ import {
   isRevalidatedDiskNoop,
   isSameFilePreviewSnap,
   isSameGitBase,
+  logFilePreviewIpcFailure,
   resolveHtmlScriptHeaderFlags,
   resolveInitialFileHydration,
   resolveLoadedFileMode,
@@ -400,13 +401,19 @@ export default function FilePreview({ path, root, showRootName, sessionId, linkS
       setGitBase(cachedGit);
       lineDiffRef.current = computeLineDiffForGitBase(cachedGit, draftRef.current);
     }
-    void window.cyberslots.gitBaseContent(root, path).then((g) => {
-      if (!alive || !g) return;
-      patchCachedFilePreviewGitBase(sessionId, path, g, pathOpts);
-      setGitBase((prev) => (isSameGitBase(prev, g) ? prev : g));
-      // 标记表由 useMemo 随 gitBase 重算；这里只需刷新 ref 供编辑器 reconfig。
-      lineDiffRef.current = computeLineDiff(g.base, draftRef.current);
-    });
+    void window.cyberslots
+      .gitBaseContent(root, path)
+      .then((g) => {
+        if (!alive || !g) return;
+        patchCachedFilePreviewGitBase(sessionId, path, g, pathOpts);
+        setGitBase((prev) => (isSameGitBase(prev, g) ? prev : g));
+        // 标记表由 useMemo 随 gitBase 重算；这里只需刷新 ref 供编辑器 reconfig。
+        lineDiffRef.current = computeLineDiff(g.base, draftRef.current);
+      })
+      .catch((err) => {
+        if (!alive) return;
+        logFilePreviewIpcFailure('gitBaseContent', err, { path });
+      });
     return () => {
       alive = false;
     };

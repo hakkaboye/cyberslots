@@ -10,7 +10,7 @@
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineId, PermissionMode, SessionMeta, SessionWorktree, UnifiedMessage } from '@shared/types';
 import { SessionSwitchCoordinator, type SwitchHost } from './session/sessionSwitchCoordinator';
 import type { SidechatPromoteCoordinatorState, SidechatPromoteDeps } from './session/sidechatPromote';
@@ -21,8 +21,17 @@ import {
   makeFakeEngineAdapter,
 } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
+// 真实 SessionManager 在构造期从 `app.getPath('userData')` 读 sessions.json 并恢复进 sessions。
+// 指到共享的 tmpdir() 时，上一轮遗留在 /tmp/sessions.json 的会话会被恢复进来（seam.sessions.size 假红），
+// 故本文件用独立目录并在 afterAll 清理。函数声明会被提升，mock 工厂里引用它不受 vi.mock 提升影响。
+let userDataDir: string | undefined;
+function resolveUserDataDir(): string {
+  userDataDir ??= mkdtempSync(`${tmpdir()}/cs-promote-userdata-`);
+  return userDataDir;
+}
+
 vi.mock('electron', () => ({
-  app: { getPath: () => tmpdir() },
+  app: { getPath: () => resolveUserDataDir() },
   safeStorage: { isEncryptionAvailable: () => false },
 }));
 
@@ -32,6 +41,9 @@ afterEach(() => {
     const dir = tempDirs.pop();
     if (dir) rmSync(dir, { recursive: true, force: true });
   }
+});
+afterAll(() => {
+  if (userDataDir) rmSync(userDataDir, { recursive: true, force: true });
 });
 
 const ALL_ENGINES: readonly EngineId[] = ['claude', 'codex', 'kimi', 'opencode', 'omp', 'pi', 'dsh', 'antigravity'];

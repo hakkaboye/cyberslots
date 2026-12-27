@@ -8,7 +8,7 @@
  */
 
 import type { AuthResult, Envelope, RemoteScreencastFrame, RemoteSyncEnvelopeMeta } from './protocol';
-import type { RemoteResumeCursor, RemoteVisibilityResult } from '@shared/remote';
+import { toRemoteHostInfo, type RemoteHostInfo, type RemoteResumeCursor, type RemoteVisibilityResult } from '@shared/remote';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
 import { BOOT_MARKS } from '@shared/bootTrace';
@@ -144,6 +144,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
   'session.changesDiff': 30_000,
+  'session.turnFileDiff': 30_000,
   // worktree 合流全链路：precheck/classify 要在源仓跑 diff+status（慢机 + WAN 链路
   // 下 30s 是 git 子进程自身的超时上限，客户端必须更宽）；finalize/apply/quickCommit
   // 是 stash+merge+apply 多步串行 git 写操作，还会与影子 git 快照争 .git/index.lock
@@ -418,6 +419,8 @@ interface Listeners {
   latency: Set<(ms: number | null) => void>;
   /** auth 成功响应携带的桌面中继候选列表（多归地址切换数据源）。 */
   relays: Set<(relays: string[]) => void>;
+  /** auth 成功响应携带的桌面主机信息（主机名 / 版本 / 构建时间 / 构建来源）。 */
+  hostInfo: Set<(info: RemoteHostInfo) => void>;
   /** 回前台探活判死通知（用于联动 RelayFailover，避免 probe-dead 绕过 onLost 被 12s 预算扣留）。 */
   probeDead: Set<() => void>;
 }
@@ -492,7 +495,7 @@ export class RpcClient {
     number,
     { resolve: (v: unknown, sync?: RemoteSyncEnvelopeMeta) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }
   >();
-  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), probeDead: new Set() };
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set(), hostInfo: new Set(), probeDead: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -539,6 +542,8 @@ export class RpcClient {
   hostId = '';
   token = '';
   deviceId = '';
+  /** 最近一次已认证成功的主机信息（供迟到订阅者立即回放；clearToken 时清空）。 */
+  private lastHostInfo: RemoteHostInfo | null = null;
 
   // ---------------------------------------------------------------- events
 
@@ -572,6 +577,16 @@ export class RpcClient {
   onRelays(cb: (relays: string[]) => void): () => void {
     this.listeners.relays.add(cb);
     return () => this.listeners.relays.delete(cb);
+  }
+  /** auth 成功响应带来桌面主机信息时触发（设置页「设备与主机信息」数据源）。
+   *  每次重认证都会来一发 —— 桌面升级 / 换主机后不必重新配对即可看到新版本。
+   *  若已有已认证的最近主机信息，订阅时会**立即回放一次**：防止局域网冷启动首次 auth
+   *  在订阅方挂载前完成、此后连接稳定不再重认证导致订阅方永远收不到（红队 P1 时序洞）。
+   *  `clearToken()`（解绑 / 撤销 / 切主机）会清空缓存，绝不向新订阅者回放旧主机信息。 */
+  onHostInfo(cb: (info: RemoteHostInfo) => void): () => void {
+    this.listeners.hostInfo.add(cb);
+    if (this.lastHostInfo) cb(this.lastHostInfo);
+    return () => this.listeners.hostInfo.delete(cb);
   }
   /** 回前台探活判死通知（供 RelayFailover 同步置位失败态，避免滞留在老腿 12s）。 */
   onProbeDead(cb: () => void): () => void {
@@ -653,6 +668,14 @@ export class RpcClient {
     for (const cb of this.listeners.relays) cb(clean);
   }
 
+  private emitHostInfo(res: AuthResult): void {
+    // 防御：无 token 时不发主机信息（未认证/已清 token 的连接不具备权威主机身份）。
+    if (!this.token) return;
+    const info = toRemoteHostInfo(res);
+    this.lastHostInfo = info;
+    for (const cb of this.listeners.hostInfo) cb(info);
+  }
+
   private setState(s: ClientState): void {
     if (this.state === s) return;
     this.state = s;
@@ -676,6 +699,8 @@ export class RpcClient {
     }
     if (hostId !== this.hostId) {
       this.resetResumeCursor();
+      // 换主机不得向新主机回放旧主机信息（即使调用方没先 clearToken）。
+      this.lastHostInfo = null;
     }
     this.relayUrl = next;
     this.hostId = hostId;
@@ -760,6 +785,8 @@ export class RpcClient {
   }
 
   disconnect(): void {
+    // 断开连接作废当前在途 auth：旧 socket 上已排队的 auth 回包不得在新连接就绪后再写回 hostInfo / ready。
+    this.authGeneration += 1;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.stopPing();
@@ -897,6 +924,8 @@ export class RpcClient {
    *  （锁屏僵尸 socket 正是它最常见的形态）。手动强刷不传 —— 那是用户主动行为，
    *  不是链路信号，记进去只会污染判读。 */
   forceReconnect(cause?: ReconnectCause): void {
+    // 强制重连同样作废旧 socket 上在途的 auth（rejectAllPending 已拒掉 pending 调用，这里再挡住迟到回包）。
+    this.authGeneration += 1;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -951,6 +980,8 @@ export class RpcClient {
     if (gen !== this.authGeneration) throw new Error('stale auth response');
     this.token = res.deviceToken!;
     this.deviceId = res.deviceId;
+    // 配对/迁移成功与重连 auth 同口径：立刻广播主机信息，不等下一轮重连才拿到桌面构建元数据。
+    this.emitHostInfo(res);
     this.emitRelays(res.relays);
     this.setState('ready');
     this.startPing();
@@ -975,10 +1006,11 @@ export class RpcClient {
         },
         DEFAULT_TIMEOUT_MS,
       )) as AuthResult;
-      if (gen !== this.authGeneration) return; // 已被 peerConnected 作废
+      if (gen !== this.authGeneration || !this.token) return; // 已被 peerConnected / clearToken / 撤销作废
       const hasResume = this.captureResumeCursor(res.resume);
       this.lastPingHasResume = hasResume;
       this.deviceId = res.deviceId;
+      this.emitHostInfo(res);
       this.emitRelays(res.relays);
       this.setState('ready');
       mark(BOOT_MARKS.authOk);
@@ -1010,6 +1042,8 @@ export class RpcClient {
       }
       this.emitRefresh();
     } catch (err) {
+      // 旧 auth 的错误（含 4001 / -32001）已作废：不能清掉新一轮 auth 刚建立的 token 或重复触发 revoked。
+      if (gen !== this.authGeneration) return;
       const code = err instanceof RpcError ? err.code : 0;
       if (code === 4001 || code === -32001) {
         // token 失效/版本不匹配 → 清 token 回配对页（撤销后 socket 的 4001 close 不重复清）。
@@ -1024,6 +1058,10 @@ export class RpcClient {
   clearToken(): void {
     this.token = '';
     this.deviceId = '';
+    // 作废该 token 名下所有在途 auth：否则解绑/设备撤销后晚到的 auth ok 仍会通过
+    // `gen !== this.authGeneration` 检查，把已清掉的 hostInfo 写回并把状态置回 ready。
+    this.authGeneration += 1;
+    this.lastHostInfo = null;
     this.resetResumeCursor();
   }
 

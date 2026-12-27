@@ -20,6 +20,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useSessionCwd } from '../hooks/useSessionCwd';
 import { useRemoteStore } from '../store/remoteStore';
 
 /** 滚动区收集的行数上限（可视约 3 行，溢出静默滚动贴底）。 */
@@ -45,9 +46,9 @@ function plain(line: string): string {
 
 /** 工具行文本：toolLabel 动词+对象为底，MCP 噪声（mcp__/cs__ 标识 / xd:// URI）不外显——
  *  verb/object 染 URI 时按 mcp__/cs__server__tool 命名约定还原工具名。 */
-function toolLineText(m: Extract<RemoteMessage, { kind: 'tool_call' }>): string {
+function toolLineText(m: Extract<RemoteMessage, { kind: 'tool_call' }>, cwd?: string): string {
   const name = (m.toolName ?? '').toLowerCase();
-  const { verb, object: rawObject } = toolLabel(m);
+  const { verb, object: rawObject } = toolLabel(m, cwd ? { cwd } : undefined);
   const clean = (v: string | undefined): string | undefined =>
     v && !v.includes('mcp__') && !v.includes('cs__') && !v.includes('://') ? v : undefined;
   const object = clean(rawObject);
@@ -57,14 +58,14 @@ function toolLineText(m: Extract<RemoteMessage, { kind: 'tool_call' }>): string 
 }
 
 /** 从消息尾窗收集当前未封闭回合的动态行（新→旧遍历，turn_end/user 边界即止）。 */
-function collectLines(items: RemoteMessage[], thinkingLabel: string): TickLine[] {
+function collectLines(items: RemoteMessage[], thinkingLabel: string, cwd?: string): TickLine[] {
   const out: TickLine[] = [];
   for (let i = items.length - 1; i >= 0 && out.length < MAX_LINES; i--) {
     const m = items[i]!;
     if (m.kind === 'turn_end' || m.kind === 'user') break;
     if (m.kind === 'tool_call') {
       if ((m.toolName ?? '').toLowerCase().includes('todo')) continue;
-      out.push({ id: m.id, text: toolLineText(m), running: isToolCallActive(m) });
+      out.push({ id: m.id, text: toolLineText(m, cwd), running: isToolCallActive(m) });
       continue;
     }
     if (m.kind === 'thinking') {
@@ -119,6 +120,7 @@ export function LiveTicker({
   const t = useT();
   const isLandscape = useMediaQuery('(orientation: landscape)');
   const storeStream = useRemoteStore((s) => (sessionId ? s.streamBySession[sessionId] : undefined));
+  const sessionCwd = useSessionCwd(sessionId);
   const activeStream = stream !== undefined ? stream : storeStream;
   // 横屏垂直空间寸土寸金：默认收起为单行胶囊（用户可再展开；翻转不强改用户选择）。
   const [collapsed, setCollapsed] = useState(isLandscape);
@@ -133,7 +135,7 @@ export function LiveTicker({
       activeStream ? { turnId: activeStream.turnId, text: activeStream.text } : null,
       0,
     ).base;
-    const collected = collectLines(view, t('liveTickThinking'));
+    const collected = collectLines(view, t('liveTickThinking'), sessionCwd);
     // stream 通道的活正文：落盘流式段缺席时补一条（滚动区只要「正在进行」语义）。
     if (activeStream && !activeStream.ended && activeStream.text.trim()) {
       const hasLiveText = view.some((m) => m.kind === 'text' && m.streaming && m.turnId === activeStream.turnId);
@@ -142,7 +144,7 @@ export function LiveTicker({
     if (collected.length > 0) return collected.reverse();
     // 无进行中回合：结论驻留（上一回合最终回复结尾，静态展示）。
     return collectFinalReply(messages);
-  }, [messages, activeStream, t]);
+  }, [messages, activeStream, t, sessionCwd]);
 
   const busy = lines.some((l) => l.running);
 

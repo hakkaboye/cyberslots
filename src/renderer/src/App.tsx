@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { rlog } from './log/logger';
 
 import { useBoardInboxCount } from './hooks/useBoardInboxCount';
 import { useChatStore } from './store/chatStore';
@@ -402,7 +403,12 @@ export default function App(): JSX.Element {
   // 设置或 system 模式的权威主进程主题尚未对账前不推，避免陈旧 matchMedia 反向覆盖。
   useEffect(() => {
     if (!themeMode || !themeReady) return;
-    void window.cyberslots.themeSync({ mode });
+    void window.cyberslots.themeSync({ mode }).catch((err) => {
+      rlog.warn('app', 'theme sync failed', {
+        mode,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
     // 内置浏览器 view 背景等主题联动（当前为预留契约，附录 E/P2）。
     void window.cyberslots.webThemeSync(mode).catch(() => undefined);
   }, [themeMode, themeReady, mode]);

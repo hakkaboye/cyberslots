@@ -72,6 +72,7 @@ import {
   SYNC_PILL_DELAY_MS,
   TIMEOUT_FALLBACK_MATCH_AFTER_MS,
   TIMEOUT_FALLBACK_MATCH_BEFORE_MS,
+  isJumpScrollPrefetchLocked,
   scrollCache,
   trackOlderTask,
 } from './sessionScrollHelpers';
@@ -137,6 +138,7 @@ export function useSessionMessages({
     initialLoadGenRef,
     autoLoadTimerRef,
     pendingOlderLoadRef,
+    pendingScrollOlderLoadRef,
     foregroundSyncRunRef,
     foregroundSyncBusyRef,
     foregroundAutoRetryAtRef,
@@ -358,6 +360,10 @@ export function useSessionMessages({
           isJumpLocked: () => jumpLockRef.current.active,
           onJumpLockedPending: () => {
             pendingOlderLoadRef.current = true;
+          },
+          isJumpScrollPrefetchLocked: () => isJumpScrollPrefetchLocked(jumpLockRef.current),
+          onJumpScrollPrefetchPending: () => {
+            pendingScrollOlderLoadRef.current = true;
           },
           // 按本会话自适应上限（有锚点上限压一格留给紧邻锚点校验）
           getPageLimit: () => Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR),

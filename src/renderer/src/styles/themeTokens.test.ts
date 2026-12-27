@@ -185,9 +185,10 @@ function blocks(cssRaw: string, opts: { includeAtRules?: boolean } = {}): Block[
   return out;
 }
 
-/** 将声明体解析为小写 prop -> value Map（字符串/括号感知按 `;` 拆分，防截断 data URI；剥离 !important、末尾胜出）。 */
+/** 将声明体解析为小写 prop -> value Map（字符串/括号感知按 `;` 拆分，尊重 !important 优先级与末尾胜出）。 */
 function parseDecls(body: string): Map<string, string> {
   const map = new Map<string, string>();
+  const importantProps = new Set<string>();
   let cur = '';
   let paren = 0;
   let quote: string | null = null;
@@ -195,8 +196,13 @@ function parseDecls(body: string): Map<string, string> {
     const colon = cur.indexOf(':');
     if (colon > 0) {
       const prop = cur.slice(0, colon).trim().toLowerCase();
-      const val = cur.slice(colon + 1).replace(/\s*!important\s*$/i, '').trim();
-      if (prop && val) map.set(prop, val);
+      const rawVal = cur.slice(colon + 1).trim();
+      const isImportant = /\s*!important$/i.test(rawVal);
+      const val = rawVal.replace(/\s*!important$/i, '').trim();
+      if (prop && val && (isImportant || !importantProps.has(prop))) {
+        map.set(prop, val);
+        if (isImportant) importantProps.add(prop);
+      }
     }
     cur = '';
   };
@@ -379,13 +385,18 @@ function serializeRuleMap(m: Map<string, Map<string, string>>): Array<[string, A
     .map(([sel, decls]) => [sel, [...decls.entries()].sort(([a], [b]) => a.localeCompare(b))]);
 }
 
-/** 仅匹配不含伪类（:hover/:active 等）且位于顶层或 @layer 的基础目标类规则，防状态/媒体规则污染基态断言。 */
+/** 仅匹配目标类位于最右复合选择器、不含伪类且处于顶层或 @layer 的规则，防后代/状态/媒体规则污染基态断言。 */
 function finalDeclsForClass(css: string, classToken: string): Map<string, string> {
   const clsRe = new RegExp(`\\.${classToken}(?![\\w-])`);
   const merged = new Map<string, string>();
   for (const b of blocks(css, { includeAtRules: true })) {
     if (b.atContext.some((a) => !/^@layer\b/i.test(a))) continue;
-    if (!b.selectors.some((s) => clsRe.test(s) && !/:[a-z]/i.test(s))) continue;
+    const matched = b.selectors.some((s) => {
+      if (/:[a-z]/i.test(s)) return false;
+      const tail = s.split(/[\s>+~]+/).at(-1) ?? '';
+      return clsRe.test(tail);
+    });
+    if (!matched) continue;
     for (const [k, v] of parseDecls(b.body)) merged.set(k, v);
   }
   return merged;
@@ -449,14 +460,15 @@ describe('主题语义色 token 完备性', () => {
       desktopVar("[data-mode='white']", '--bg-panel').toLowerCase(),
     );
 
-    const cleanCss = DESKTOP_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    const cleanCss = stripCssComments(DESKTOP_CSS);
     const utilMatch = [...cleanCss.matchAll(/@tailwind\s+utilities\s*;/g)].at(-1);
     expect(utilMatch, '缺少 @tailwind utilities;').toBeTruthy();
     const afterUtilities = cleanCss.slice(utilMatch!.index! + utilMatch![0].length);
-    const noLayers = afterUtilities.replace(/@layer\s+[^{]+\{[^}]*\}/g, '');
-    expect(noLayers).toMatch(/(?:^|[\r\n}])\s*\.seg-track\s*\{/);
-    expect(noLayers).toMatch(/(?:^|[\r\n}])\s*\.seg-pill\s*\{/);
-    expect(noLayers).toContain(".seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg");
+    // 跳过 @layer 嵌套块，仅检查顶层未分层规则
+    const topBlocks = blocks(afterUtilities);
+    expect(topBlocks.some((b) => b.selectors.includes('.seg-track'))).toBe(true);
+    expect(topBlocks.some((b) => b.selectors.includes('.seg-pill'))).toBe(true);
+    expect(afterUtilities).toContain(".seg-track button:not([data-active='true']):not([aria-disabled='true']):not(:disabled) > svg");
   });
 
   it('桌面暖色护眼浅肤（:root）严格遵循「暖白宣纸 × 暖云石」单调明度阶梯与三通道等差极低黄度约束', () => {
@@ -506,7 +518,7 @@ describe('主题语义色 token 完备性', () => {
   });
 
   it('白色模式（[data-mode="white"]）下设置搜索与编辑器高亮均改用冷灰/冷蓝 --info，禁含黄/金 token（契约 648）', () => {
-    const cleanCss = DESKTOP_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    const cleanCss = stripCssComments(DESKTOP_CSS);
     expect(cleanCss).toMatch(/\[data-mode=['"]white['"]\]\s+\.settings-search-hit\s*\{[^}]*var\(--info\)/);
     expect(cleanCss).not.toMatch(/\[data-mode=['"]white['"]\]\s+\.settings-search-hit\s*\{[^}]*var\(--accent/);
     expect(cleanCss).toMatch(/\[data-mode=['"]white['"]\]\s+\.search-flash\s*\{[^}]*search-flash-pulse-white/);
@@ -666,7 +678,17 @@ describe('主题语义色 token 完备性', () => {
         const uiFg = resolveColorValue(map, '--code-ui-accent');
         const uiBg = resolveColorValue(map, '--code-ui-accent-soft');
         expect(contrastRatio(uiFg, uiBg), `${c.name} --code-ui-accent 静息对比度不足`).toBeGreaterThanOrEqual(4.5);
-        expect(contrastRatio(uiFg, blendHex(uiFg, uiBg, 0.08)), `${c.name} --code-ui-accent hover/active 对比度不足`).toBeGreaterThanOrEqual(4.5);
+        // 直接从 filePreviewCodeMirror.ts 解析 .cm-button:hover / :active 的 color-mix 占比，防 8% 被改大却假绿
+        const cmSrc = readFileSync(resolve(__dirname, '../components/workspace/filePreviewCodeMirror.ts'), 'utf8');
+        for (const state of ['hover', 'active'] as const) {
+          const re = new RegExp(`'\\.cm-button:${state}'\\s*:\\s*\\{[^}]*backgroundColor\\s*:\\s*'color-mix\\([^']*var\\(--code-ui-accent\\)\\s+(\\d+(?:\\.\\d+)?)%`);
+          const m = re.exec(cmSrc);
+          expect(m, `缺少 .cm-button:${state} backgroundColor color-mix 声明`).toBeTruthy();
+          expect(
+            contrastRatio(uiFg, blendHex(uiFg, uiBg, Number(m![1]) / 100)),
+            `${c.name} --code-ui-accent :${state} (${m![1]}%) 对比度不足`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
 
         const inkSoft = resolveColorValue(map, '--ink-soft');
         const foldBg = blendHex(resolveColorValue(map, '--ink'), baseBg, 0.06);

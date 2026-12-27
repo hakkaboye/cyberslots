@@ -18,6 +18,13 @@ export function useSessionId(): string {
   return useContext(SessionIdContext);
 }
 
+/** 显式会话工作目录通道（赛马泳道等不在 `sessions` / `metaBySession` 内的视图由宿主注入）。 */
+export const SessionCwdContext = createContext<string | undefined>(undefined);
+
+export function useContextCwd(): string | undefined {
+  return useContext(SessionCwdContext);
+}
+
 /** 工具卡大正文的**取回通道**（默认走 session.messageBody）。
  *
  *  为什么需要单独一层：赛马角色会话带 `raceId`，被 `session.messageBody` 的守卫

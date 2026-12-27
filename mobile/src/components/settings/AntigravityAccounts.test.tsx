@@ -840,4 +840,182 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       scrollIntoViewSpy.mockRestore();
     }
   });
+
+  it('skipAutoSwitch：多账号模式下切换仅手动（bg-warn/15 + 静态 aria-label + 次行徽标），异常已标槽可清除', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const hapticSpy = vi.spyOn(haptics, 'impact');
+    const multiPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'm2@example.com',
+          skipAutoSwitch: true,
+          quota: { queriedAt: FRESH_AT, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.5 }] },
+        },
+        { slot: 3, isolated: true, configured: true, status: 'restricted' },
+        { slot: 4, isolated: true, configured: true, status: 'restricted', skipAutoSwitch: true },
+        { slot: 5, isolated: true, configured: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
+    let currentPool: AntigravityAccountPoolSnapshot = multiPool;
+    let rev = 1;
+    callMock.mockImplementation(async (method, params) => {
+      if (method === 'antigravity.accountSkipAutoSwitch') {
+        const { slot, skip } = params as { slot: number; skip: boolean };
+        currentPool = {
+          ...currentPool,
+          revision: ++rev,
+          accounts: currentPool.accounts.map((acc) =>
+            acc.slot === slot ? { ...acc, ...(skip ? { skipAutoSwitch: true } : { skipAutoSwitch: undefined }) } : acc,
+          ),
+        };
+        return currentPool;
+      }
+      return currentPool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const row1 = container.querySelector('[data-antigravity-slot="1"]')!;
+    const row2 = container.querySelector('[data-antigravity-slot="2"]')!;
+    const row3 = container.querySelector('[data-antigravity-slot="3"]')!;
+    const row4 = container.querySelector('[data-antigravity-slot="4"]')!;
+    const row5 = container.querySelector('[data-antigravity-slot="5"]')!;
+    const btn1 = row1.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    const btn2 = row2.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    const btn4 = row4.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    expect(btn1).not.toBeNull();
+    expect(btn2).not.toBeNull();
+    expect(btn4).not.toBeNull();
+    expect(btn1!.getAttribute('aria-pressed')).toBe('false');
+    expect(btn2!.getAttribute('aria-pressed')).toBe('true');
+    expect(btn2!.className).toContain('bg-warn/15');
+    expect(btn2!.className).not.toContain('bg-warn/12');
+    const badge2 = row2.querySelector('[data-antigravity-manual-only="2"]')!;
+    expect(badge2.textContent).toBe('仅手动');
+    expect(badge2.className).toContain('bg-warn/15');
+    expect(badge2.className).not.toContain('bg-warn/12');
+    // 手机窄屏：「仅手动」徽标放在标题行外的次行，不挤压邮箱宽度，且配额行顶距收紧为 mt-1
+    const titleRow2 = row2.querySelector('div.flex.items-center.justify-between')!;
+    expect(titleRow2.contains(badge2)).toBe(false);
+    expect(row2.querySelector('div.tabular-nums')?.className).toContain('mt-1 ');
+    expect(row3.querySelector('button[aria-pressed]')).toBeNull();
+    expect(row4.querySelector('[data-antigravity-manual-only="4"]')?.textContent).toBe('仅手动');
+    expect(btn4!.getAttribute('aria-pressed')).toBe('true');
+    expect(row5.querySelector('button[aria-pressed]')).toBeNull();
+
+    await act(async () => {
+      btn1!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(hapticSpy).toHaveBeenCalledWith('light');
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountSkipAutoSwitch', { slot: 1, skip: true }, 60_000);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(row1.querySelector('[data-antigravity-manual-only="1"]')?.textContent).toBe('仅手动');
+
+    await act(async () => {
+      btn2!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountSkipAutoSwitch', { slot: 2, skip: false }, 60_000);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(row2.querySelector('[data-antigravity-manual-only="2"]')).toBeNull();
+    expect(btn2!.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      btn4!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountSkipAutoSwitch', { slot: 4, skip: false }, 60_000);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(row4.querySelector('[data-antigravity-manual-only="4"]')).toBeNull();
+    expect(row4.querySelector('button[aria-pressed]')).toBeNull();
+  });
+
+  it('skipAutoSwitch：单账号隐藏按钮与徽标；RPC 在途 busy 禁用与失败告警不翻转徽标', async () => {
+    useI18nStore.setState({ locale: 'en' });
+    const singlePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'solo@example.com', skipAutoSwitch: true },
+      ],
+    };
+    callMock.mockImplementation(async () => singlePool);
+    const singleContainer = document.createElement('div');
+    document.body.appendChild(singleContainer);
+    const singleRoot = createRoot(singleContainer);
+    roots.push(singleRoot);
+    await act(async () => {
+      singleRoot.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(singleContainer.querySelector('button[aria-pressed]')).toBeNull();
+    expect(singleContainer.querySelector('[data-antigravity-manual-only="1"]')).toBeNull();
+
+    await act(async () => singleRoot.unmount());
+    roots.pop();
+    clearAntigravityPoolCache(client.call);
+    const multiPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'm2@example.com', skipAutoSwitch: true },
+      ],
+    };
+    const deferred = Promise.withResolvers<AntigravityAccountPoolSnapshot>();
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accountSkipAutoSwitch') return deferred.promise;
+      return multiPool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    const btn1 = container.querySelector<HTMLButtonElement>('[data-antigravity-slot="1"] button[aria-label="Skip in auto-switch (manual only)"]');
+    expect(btn1).not.toBeNull();
+    expect(container.querySelector('[data-antigravity-manual-only="2"]')?.textContent).toBe('Manual');
+
+    await act(async () => {
+      btn1!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(btn1!.disabled).toBe(true);
+    await act(async () => {
+      deferred.reject(new Error('rpc skip failed'));
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('rpc skip failed');
+    expect(container.querySelector('[data-antigravity-manual-only="1"]')).toBeNull();
+    expect(btn1!.disabled).toBe(false);
+  });
 });

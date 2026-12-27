@@ -1828,4 +1828,117 @@ describe('SideChatOverlay · 移动端 QuestionPin 与 BackToBottom', () => {
     expect(host.textContent).not.toContain('br-stale-line');
     expect(host.textContent).toContain('after-refresh');
   });
+
+  it('在途 scroll 预取在已加载提问回跳飞行中必须被闸停，绝不半途提交打断定位', async () => {
+    const branchId = 'br-scroll-prefetch-gate';
+    const seedCount = 10;
+    const allMessages: RemoteMessage[] = [];
+    for (let i = 0; i < seedCount; i++) {
+      allMessages.push({
+        id: `seed-${i}`,
+        turnId: 0,
+        kind: i % 2 === 0 ? 'user' : 'text',
+        text: `父历史 ${i}`,
+        ...(i % 2 === 1 ? { streaming: false } : {}),
+        createdAt: 100 + i,
+      } as RemoteMessage);
+    }
+    for (let i = 0; i < 160; i++) {
+      const idx = seedCount + i;
+      const id = i === 20 ? 'br-loaded-q' : `m-${idx}`;
+      allMessages.push({
+        id,
+        turnId: Math.floor(i / 2) + 1,
+        kind: i % 2 === 0 ? 'user' : 'text',
+        text: i === 20 ? '分支已加载提问' : `消息 ${idx}`,
+        ...(i % 2 === 1 ? { streaming: false } : {}),
+        createdAt: 1000 + idx,
+      } as RemoteMessage);
+    }
+    const total = allMessages.length; // 170
+    const tail = allMessages.slice(30); // start = 30 > seedCount = 10，尾窗首条即 br-loaded-q
+    msgGeom.set('br-loaded-q', { top: 0, height: 36 });
+    for (let i = 1; i < tail.length; i++) {
+      msgGeom.set(tail[i]!.id, { top: 40 + i * 24, height: 24 });
+    }
+
+    let releaseOlderFetch: (() => void) | null = null;
+    let olderFetchCount = 0;
+    callMock.mockImplementation(async (method: string, params?: unknown) => {
+      if (method === 'session.getMessagesTail') return { total, items: tail };
+      if (method === 'session.getMessages') {
+        olderFetchCount += 1;
+        const p = (params ?? {}) as { offset?: number; limit?: number; beforeId?: string };
+        const limit = Math.max(1, p.limit ?? 50);
+        const start = p.beforeId
+          ? Math.max(seedCount, allMessages.findIndex((m) => m.id === p.beforeId) - (limit - 1))
+          : Math.max(seedCount, p.offset ?? seedCount);
+        const end = p.beforeId ? allMessages.findIndex((m) => m.id === p.beforeId) + 1 : start + limit;
+        if (olderFetchCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseOlderFetch = resolve;
+          });
+        }
+        return { total, start, items: allMessages.slice(start, end) };
+      }
+      if (method === 'session.getRuntime') return Promise.reject(new Error('no runtime'));
+      if (method === 'session.getMeta') return { status: 'idle' };
+      return {};
+    });
+
+    // 拦截 scrollTo 让首帧保持飞行中态（不立即一步到位）
+    const origScrollToLocal = Element.prototype.scrollTo;
+    Element.prototype.scrollTo = vi.fn(function (this: HTMLElement, opts?: ScrollToOptions | number) {
+      if (opts && typeof opts === 'object' && typeof opts.top === 'number') {
+        this.scrollTop = Math.round((this.scrollTop + opts.top) / 2);
+      }
+    }) as unknown as typeof Element.prototype.scrollTo;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    try {
+      await act(async () => {
+        root.render(
+          <SideChatOverlay
+            branch={makeBranch(seedCount, branchId)}
+            opening={false}
+            onRetry={() => undefined}
+            onClose={() => undefined}
+          />,
+        );
+      });
+      await flush(60);
+
+      const scroller = host.querySelector<HTMLDivElement>('.session-scroll')!;
+      // 先滚到 70（< 80 触发在途 trigger='scroll'，同时 br-loaded-q 已滚出顶缘 0+36 < 70+4）
+      scrollTopVal = 70;
+      await act(async () => {
+        scroller.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }));
+        scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
+      });
+      await flush(40);
+      expect(olderFetchCount).toBe(1);
+      expect(releaseOlderFetch).not.toBeNull();
+
+      const pinBtn = host.querySelector<HTMLButtonElement>('button[title="回到这条提问"]');
+      expect(pinBtn).not.toBeNull();
+      expect(pinBtn!.textContent).toBe('分支已加载提问');
+      expect(host.querySelector('[data-msg-id="m-10"]')).toBeNull();
+
+      // 点击已加载提问胶囊进入飞行中态，再放行在途 scroll 预取：必须被闸停，m-10 不可中途插入 DOM
+      await act(async () => {
+        pinBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      await act(async () => {
+        releaseOlderFetch!();
+        await Promise.resolve();
+      });
+      await flush(60);
+      expect(host.querySelector('[data-msg-id="m-10"]')).toBeNull();
+    } finally {
+      Element.prototype.scrollTo = origScrollToLocal;
+    }
+  });
 });

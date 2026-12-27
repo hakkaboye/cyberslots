@@ -1,3 +1,4 @@
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import { samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
 import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
 import { UNIFIED_MESSAGE_KNOWN_FIELDS } from '@shared/types';
@@ -486,12 +487,14 @@ export function flushDeferredEvictSessionHistories(set?: ChatSetFn, get?: ChatGe
 export async function enqueueEffortWrite(
   sessionId: string,
   effort: string | undefined,
-): Promise<{ ok: boolean; error?: unknown }> {
+): Promise<{ ok: boolean; effect?: EffortSwitchEffect; error?: unknown }> {
   const prev = effortWriteChains.get(sessionId) ?? Promise.resolve();
-  let result: { ok: boolean; error?: unknown } = { ok: true };
+  let result: { ok: boolean; effect?: EffortSwitchEffect; error?: unknown } = { ok: true };
   const next = prev
     .then(() => window.cyberslots.sessionSetEffort(sessionId, effort ?? null))
-    .then(() => undefined)
+    .then((effect) => {
+      if (effect === 'hot' || effect === 'next-turn') result = { ok: true, effect };
+    })
     .catch((err) => {
       // 持久化失败不阻断 UI（交互式入口会额外提示并对账；非交互路径仅记日志）。
       rlog.error('chat', 'sessionSetEffort ipc failed', { sessionId }, err);

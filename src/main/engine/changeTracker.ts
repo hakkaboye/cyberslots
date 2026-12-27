@@ -72,6 +72,7 @@ import { app } from 'electron';
 
 import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
+import type { TurnChangesResult, TurnFileDiffResult } from '@shared/turnChanges';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import * as fallback from './changeTrackerFallback';
@@ -103,7 +104,7 @@ import {
   type HistoricalRecoveryStats,
   type KeepHashMode,
 } from './changeTrackerHistorical';
-import { isDriveRoot, ShadowGit, type ShadowOpContext } from './shadowGit';
+import { isDriveRoot, isHeavyShadowExcludedRel, isShadowBinarySkippedRel, ShadowGit, type ShadowOpContext } from './shadowGit';
 import { sweepShadowRepos } from './shadowGitGc';
 import { collectGcKeepHashesInLock, EphemeralHashPinStore } from './shadowGitStaging';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
@@ -156,6 +157,12 @@ import {
   type IsolateCheckHost,
 } from './changeTrackerIsolate';
 import { applySettledOpaqueWrite, runTurnEndScan, type TurnScanHost } from './changeTrackerTurnScan';
+import {
+  runTurnChangesQuery,
+  runTurnFileDiff,
+  type MessageCreatedAtResolver,
+  type TurnChangesHost,
+} from './changeTrackerTurnChanges';
 import {
   MAX_MARKS,
   MAX_TURNS,
@@ -382,6 +389,7 @@ export class ChangeTracker {
         }
         const seq = s.nextTurnSeq;
         s.nextTurnSeq = seq + 1;
+        inFlight.seq = seq;
         dirty = true;
         const gen = this.pendingTurnGen.get(sessionId) ?? 0;
         const multiRoots = this.sessionWorkspaceRootsFor?.(sessionId);
@@ -1236,6 +1244,10 @@ export class ChangeTracker {
     let releaseMarkPin: (() => void) | undefined;
     try {
     await this.awaitRebind(sessionId);
+    if (this.deleted.has(sessionId)) return;
+    if (opts?.signal?.aborted) return;
+    if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
+    const startRoot = root;
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     // turnSeq 必须在 await snapshot **之前**捕获：快照是异步的，期间可能
@@ -1259,9 +1271,13 @@ export class ChangeTracker {
     if (!hash) return;
     if (opts?.signal?.aborted) return;
     if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
-    // 快照成功后重新取 state：快照期间若发生 rebind，旧对象可能已被清账
-    // 丢弃，写入旧对象会静默丢 mark。
-    const s = this.state(sessionId);
+    // 快照成功后禁止无条件调用 this.state(sessionId)（已删除会话会复活僵尸台账）；
+    // 同时拦截快照等待窗内发生的 clear() / rebindRoot() / 切主目录。
+    if (this.deleted.has(sessionId)) return;
+    const s = this.sessions.get(sessionId);
+    if (!s || s !== before) return;
+    const curRoot = this.sessionRoots.get(sessionId);
+    if (curRoot !== undefined && pathKeyOf(curRoot) !== pathKeyOf(startRoot)) return;
     // 借用运行回合的 seq 必须在 **await 之后**复核：snapshot 是整树 add +
     // write-tree（大根可达数秒），期间 turn.ended 完全可能到达并把同一个
     // pending.closed 置位（scanTurnEnd 还在排队）。若仍写旧回合的 seq，undo
@@ -1295,8 +1311,10 @@ export class ChangeTracker {
   /** 丢弃某个提问的快照标记（steer 注入失败时清理孤儿标记，避免台账堆积）。 */
   async dropMark(sessionId: string, messageId: string): Promise<void> {
     await this.awaitRebind(sessionId);
+    if (this.deleted.has(sessionId)) return;
     this.ensureLoaded(sessionId);
-    const s = this.state(sessionId);
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
     const before = s.marks.length;
     s.marks = s.marks.filter((m) => m.messageId !== messageId);
     if (s.marks.length !== before) this.persist(sessionId);
@@ -1306,6 +1324,27 @@ export class ChangeTracker {
    *  计数；null = 无快照（旧消息/cron）。 */
   async undoPreview(sessionId: string, root: string, messageId: string): Promise<UndoPreview | null> {
     return runUndoPreview(this.undoHost(), sessionId, root, messageId);
+  }
+
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess、零锁竞争）。 */
+  async turnChanges(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    resolveCreatedAt?: MessageCreatedAtResolver,
+  ): Promise<TurnChangesResult> {
+    return runTurnChangesQuery(this.turnChangesHost(), sessionId, root, messageId, resolveCreatedAt);
+  }
+
+  /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
+  async turnFileDiff(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    absPath: string,
+    opts?: { maxBytes?: number; resolveCreatedAt?: MessageCreatedAtResolver },
+  ): Promise<TurnFileDiffResult> {
+    return runTurnFileDiff(this.turnChangesHost(), sessionId, root, messageId, absPath, opts);
   }
 
   /** 执行回退：还原回退集内的文件，并丢弃该时点及之后的 marks/turns。
@@ -2129,6 +2168,29 @@ export class ChangeTracker {
     return {
       refusal,
       unavailable: refusal !== null || diffFailed,
+    };
+  }
+
+  private turnChangesHost(): TurnChangesHost {
+    return {
+      sessions: this.sessions,
+      deleted: this.deleted,
+      pendingTurns: this.pendingTurns,
+      closedPendings: this.closedPendings,
+      scanningPendings: this.scanningPendings,
+      inFlightTurnStarts: this.inFlightTurnStarts,
+      closedInFlightStarts: this.closedInFlightStarts,
+      awaitRebind: (sessionId) => this.awaitRebind(sessionId),
+      ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
+      ensureCanonicalPaths: (sessionId, root) => this.ensureCanonicalPaths(sessionId, root),
+      state: (sessionId) => this.state(sessionId),
+      shadowCheckForRoot: (root) => this.shadowCheckForRoot(root),
+      readSnapshotPairReadOnly: (root, beforeHash, afterHash, abs, opts) =>
+        this.shadow.readSnapshotPairReadOnly(root, beforeHash, afterHash, abs, opts),
+      isHeavyShadowExcludedRel,
+      isShadowBinarySkippedRel,
+      canonicalAbs: (root, rawPath) => this.canonicalAbs(root, rawPath),
+      relOf: (root, abs) => this.relOf(root, abs),
     };
   }
 

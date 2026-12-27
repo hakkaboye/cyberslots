@@ -32,6 +32,7 @@ import {
   type MultiSliceSourceItem,
   type SessionSliceOutput,
 } from '@shared/sessionLinkSlice';
+import { computeSameFamilyIds } from '@shared/sessionFamily';
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { collectTurnOutline } from '@shared/turnOutline';
 import type { SessionLinkSessionPort, SessionLinkSettingsPort } from './ports';
@@ -80,9 +81,16 @@ export class SessionLinkReader {
     const q = (req.query ?? '').trim().toLowerCase();
     const includeArchived = Boolean(req.includeArchived);
 
-    const rows: Array<{ sameWs: boolean; updatedAt: number; item: SessionLinkCandidate }> = [];
+    const allMetas = this.sessions.list();
+    const sameFamilyIds = computeSameFamilyIds(allMetas, req.hostSessionId);
+    const rows: Array<{
+      sameFamily: boolean;
+      sameWs: boolean;
+      updatedAt: number;
+      item: SessionLinkCandidate;
+    }> = [];
 
-    for (const meta of this.sessions.list()) {
+    for (const meta of allMetas) {
       if (meta.id === req.hostSessionId) continue;
       if (isSessionHiddenFromLinkCatalog(meta)) continue;
       if (meta.archived && !includeArchived) continue;
@@ -130,7 +138,9 @@ export class SessionLinkReader {
       }
       const lastMessagePreview = rawPreviewText ? previewSessionText(redactErrorRaw(rawPreviewText)) : undefined;
 
+      const sameFamily = sameFamilyIds.has(meta.id);
       rows.push({
+        sameFamily,
         sameWs: !elig.crossWorkspace,
         updatedAt: meta.updatedAt || meta.createdAt || 0,
         item: {
@@ -146,12 +156,14 @@ export class SessionLinkReader {
           updatedAt: meta.updatedAt || meta.createdAt || 0,
           ...(lastMessagePreview ? { lastMessagePreview } : {}),
           sameWorkspace: !elig.crossWorkspace,
+          ...(sameFamily ? { sameFamily: true } : {}),
           mcpSupported: isSessionLinkMcpCapable(meta.engine),
         },
       });
     }
 
     rows.sort((a, b) => {
+      if (a.sameFamily !== b.sameFamily) return a.sameFamily ? -1 : 1;
       if (a.sameWs !== b.sameWs) return a.sameWs ? -1 : 1;
       return b.updatedAt - a.updatedAt;
     });

@@ -57,7 +57,8 @@
   --info: #2f6feb;
   /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
-  --selection-bg: rgba(180, 150, 70, 0.10);  /* ============ Motion tokens ============
+  --selection-bg: rgba(180, 150, 70, 0.10);
+  /* ============ Motion tokens ============
      UI 过渡时长/缓动的单一真源：所有 overlay/menu/modal/tab/tip 动画类
      与 hooks 均读这些变量，保持统一默认节奏（系统减动效时由 @media 统一压为 1ms）。
      品牌拉霸/流光等「运行状态语义」动画不在此列，保持各自叙事时长。 */
@@ -755,6 +756,12 @@ input[type='number']::-webkit-inner-spin-button {
 .oc-chip-input[data-empty='true']::before {
   content: attr(data-placeholder);
   position: absolute;
+  inset: 0;
+  padding: inherit;
+  /* 窄栏单行省略：脱离文档流的占位符若折成两行，会溢出 min-h-[3.25rem] 撞上引导条或底栏 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   /* 占位符统一步调采用 ink-faint，与原生 ::placeholder 同步保持柔和分层 */
   color: var(--ink-faint);
   pointer-events: none;

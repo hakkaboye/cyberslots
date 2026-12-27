@@ -302,11 +302,202 @@ export function runLayoutLintInPage(rootEl, options) {
   const hLines = [];
   const FORM_TAGS = { INPUT: 1, TEXTAREA: 1, SELECT: 1, BUTTON: 1 };
 
-  function pushLine(el, y, left, right, source, isFullBox) {
+  function pushLine(el, y, left, right, source, isFullBox, requireStackProof) {
     const width = right - left;
     if (width < 16) return;
     if (isInsideSurface(el, 'segmented') || isInsideSurface(el, 'sticky')) return;
-    hLines.push({ el, y, left, right, width, source, isFullBox });
+    if (isSegmentOccluded(el, y, left, right, !!requireStackProof)) return;
+    hLines.push({ el, y, left, right, width, source, isFullBox, requireStackProof: !!requireStackProof });
+  }
+
+  const opaqueCoverCache = new WeakMap();
+
+  function isOpaqueCover(el) {
+    if (opaqueCoverCache.has(el)) return opaqueCoverCache.get(el);
+    const cs = win.getComputedStyle(el);
+    let opaque = false;
+    if (cs && cs.display !== 'none' && cs.visibility !== 'hidden' && parseAlpha(cs.backgroundColor) >= 0.99) {
+      opaque = true;
+      let anc = el;
+      while (anc && anc.nodeType === 1) {
+        const acs = anc === el ? cs : win.getComputedStyle(anc);
+        if (!acs || acs.display === 'none' || acs.visibility === 'hidden' || parseFloat(acs.opacity || '1') < 0.99) {
+          opaque = false;
+          break;
+        }
+        anc = anc.parentElement;
+      }
+    }
+    opaqueCoverCache.set(el, opaque);
+    return opaque;
+  }
+
+  function zOrderOf(node) {
+    const cs = win.getComputedStyle(node);
+    if (!cs) return null;
+    const zRaw = cs.zIndex;
+    const z = zRaw && zRaw !== 'auto' ? parseInt(zRaw, 10) : null;
+    if (z !== null && Number.isFinite(z)) {
+      if (cs.position && cs.position !== 'static') return z;
+      const parent = node.parentElement;
+      if (parent) {
+        const pcs = win.getComputedStyle(parent);
+        if (pcs && /^(?:inline-)?(?:flex|grid)$/.test(pcs.display || '')) return z;
+      }
+    }
+    return null;
+  }
+
+  function createsStackingContext(node) {
+    if (node === doc.documentElement) return true;
+    const cs = win.getComputedStyle(node);
+    if (!cs) return false;
+    if (zOrderOf(node) !== null) return true;
+    if (cs.isolation === 'isolate') return true;
+    if (parseFloat(cs.opacity || '1') < 1) return true;
+    if (cs.transform && cs.transform !== 'none') return true;
+    if (cs.filter && cs.filter !== 'none') return true;
+    if (cs.backdropFilter && cs.backdropFilter !== 'none') return true;
+    if (cs.position === 'fixed' || cs.position === 'sticky') return true;
+    return false;
+  }
+
+  function isStrictlyAboveInStackingOrder(cover, el) {
+    const ancestors = new Set();
+    let cur = cover;
+    while (cur && cur.nodeType === 1) {
+      ancestors.add(cur);
+      cur = cur.parentElement;
+    }
+    let lca = el;
+    while (lca && lca.nodeType === 1 && !ancestors.has(lca)) {
+      lca = lca.parentElement;
+    }
+    if (!lca) return false;
+    const pathTo = (target) => {
+      const chain = [];
+      let n = target;
+      while (n && n !== lca) {
+        chain.push(n);
+        n = n.parentElement;
+      }
+      chain.reverse();
+      return chain;
+    };
+    const branchLayerZ = (chain) => {
+      for (let i = 0; i < chain.length; i++) {
+        if (createsStackingContext(chain[i])) {
+          const z = zOrderOf(chain[i]);
+          return z === null ? 0 : z;
+        }
+      }
+      return 0;
+    };
+    return branchLayerZ(pathTo(cover)) > branchLayerZ(pathTo(el));
+  }
+
+  function createsFixedContainingBlock(cs) {
+    if (cs.transform && cs.transform !== 'none') return true;
+    if (cs.filter && cs.filter !== 'none') return true;
+    if (cs.backdropFilter && cs.backdropFilter !== 'none') return true;
+    if (cs.perspective && cs.perspective !== 'none') return true;
+    const contain = cs.contain || '';
+    if (/\b(?:layout|paint|strict|content)\b/.test(contain)) return true;
+    return false;
+  }
+
+  /**
+   * 判定采样点 (x, y) 是否落在任一有效 overflow 祖先的 padding box 裁剪区之外。
+   * 严格遵循 CSS 包含块链：normal 受所有祖先裁剪；absolute 仅从最近定位/包含块起裁剪；
+   * fixed 仅从 transform/filter/backdropFilter/perspective/contain 包含块起裁剪。
+   * jsdom 下未布局（width/height 为 0）的祖先不参与对应轴裁剪，避免误伤无 mock rect 的单测。
+   */
+  function isPointClippedByOverflow(el, x, y) {
+    let mode = 'normal';
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const ccs = win.getComputedStyle(cur);
+      if (ccs) {
+        if (ccs.position === 'fixed') {
+          mode = 'fixed';
+        } else if (ccs.position === 'absolute' && mode === 'normal') {
+          mode = 'absolute';
+        }
+      }
+      const anc = cur.parentElement;
+      if (!anc || anc.nodeType !== 1 || anc === doc.documentElement) break;
+      const acs = win.getComputedStyle(anc);
+      if (!acs) {
+        cur = anc;
+        continue;
+      }
+      const isFixedCB = createsFixedContainingBlock(acs);
+      const isAbsCB = (acs.position && acs.position !== 'static') || isFixedCB;
+      let participates = true;
+      if (mode === 'fixed') {
+        if (isFixedCB) mode = 'normal';
+        else participates = false;
+      } else if (mode === 'absolute') {
+        if (isAbsCB) mode = 'normal';
+        else participates = false;
+      }
+      if (participates) {
+        const ov = acs.overflow || '';
+        const ox = acs.overflowX && acs.overflowX !== 'visible' ? acs.overflowX : ov;
+        const oy = acs.overflowY && acs.overflowY !== 'visible' ? acs.overflowY : ov;
+        const clipsX = ox === 'hidden' || ox === 'auto' || ox === 'clip' || ox === 'scroll';
+        const clipsY = oy === 'hidden' || oy === 'auto' || oy === 'clip' || oy === 'scroll';
+        if (clipsX || clipsY) {
+          const ar = anc.getBoundingClientRect();
+          const borderPx = (widthRaw, styleRaw) => {
+            if (!styleRaw || styleRaw === 'none' || styleRaw === 'hidden') return 0;
+            const n = parseFloat(widthRaw || '0');
+            return Number.isFinite(n) && n > 0 ? n : 0;
+          };
+          const bt = borderPx(acs.borderTopWidth, acs.borderTopStyle);
+          const bb = borderPx(acs.borderBottomWidth, acs.borderBottomStyle);
+          const bl = borderPx(acs.borderLeftWidth, acs.borderLeftStyle);
+          const br = borderPx(acs.borderRightWidth, acs.borderRightStyle);
+          if (clipsX && ar.width > 0 && (x < ar.left + bl || x > ar.right - br)) return true;
+          if (clipsY && ar.height > 0 && (y < ar.top + bt || y > ar.bottom - bb)) return true;
+        }
+      }
+      cur = anc;
+    }
+    return false;
+  }
+
+  function isPointOccluded(el, x, y, requireStackProof) {
+    if (isPointClippedByOverflow(el, x, y)) return true;
+    if (typeof doc.elementsFromPoint !== 'function') return false;
+    if (vw > 0 && vh > 0 && (x < 0 || y < 0 || x >= vw || y >= vh)) return false;
+    let stack;
+    try {
+      stack = doc.elementsFromPoint(x, y);
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(stack) || stack.length === 0) return false;
+    for (let i = 0; i < stack.length; i++) {
+      const hit = stack[i];
+      if (!hit || hit.nodeType !== 1) continue;
+      if (hit === el || el.contains(hit) || hit.contains(el)) return false;
+      if (isOpaqueCover(hit)) {
+        if (!requireStackProof || isStrictlyAboveInStackingOrder(hit, el)) return true;
+      }
+    }
+    return false;
+  }
+
+  function isSegmentOccluded(el, y, left, right, requireStackProof) {
+    const width = right - left;
+    if (width <= 0) return false;
+    const pad = Math.min(2, width * 0.25);
+    const xs = [left + pad, (left + right) / 2, right - pad];
+    for (let i = 0; i < xs.length; i++) {
+      if (!isPointOccluded(el, xs[i], y, requireStackProof)) return false;
+    }
+    return true;
   }
 
   function hasInsetHorizontalShadow(boxShadow) {
@@ -352,15 +543,16 @@ export function runLayoutLintInPage(rootEl, options) {
     const blVis = bl >= 0.5 && cs.borderLeftStyle !== 'none' && parseAlpha(cs.borderLeftColor) > 0.01;
     const brVis = br >= 0.5 && cs.borderRightStyle !== 'none' && parseAlpha(cs.borderRightColor) > 0.01;
     const isFullBox = btVis && bbVis && blVis && brVis;
+    const requireStackProof = cs.pointerEvents === 'none';
 
-    if (btVis) pushLine(el, rect.top + bt / 2, rect.left, rect.right, 'border-top', isFullBox);
-    if (bbVis) pushLine(el, rect.bottom - bb / 2, rect.left, rect.right, 'border-bottom', isFullBox);
+    if (btVis) pushLine(el, rect.top + bt / 2, rect.left, rect.right, 'border-top', isFullBox, requireStackProof);
+    if (bbVis) pushLine(el, rect.bottom - bb / 2, rect.left, rect.right, 'border-bottom', isFullBox, requireStackProof);
 
     // 1–2px 实色/渐变水平条（如 <div className="h-px bg-line" /> 或 <hr>）
     if (rect.height >= 0.5 && rect.height <= 2.5 && !btVis && !bbVis) {
       const hasBg = parseAlpha(cs.backgroundColor) > 0.01 || (cs.backgroundImage && cs.backgroundImage !== 'none');
       if (hasBg) {
-        pushLine(el, (rect.top + rect.bottom) / 2, rect.left, rect.right, 'bar-element', false);
+        pushLine(el, (rect.top + rect.bottom) / 2, rect.left, rect.right, 'bar-element', false, requireStackProof);
       }
     }
 
@@ -368,7 +560,7 @@ export function runLayoutLintInPage(rootEl, options) {
     const shadowSides = hasInsetHorizontalShadow(cs.boxShadow);
     for (let s = 0; s < shadowSides.length; s++) {
       const { side, isFullBox: shadowFullBox } = shadowSides[s];
-      pushLine(el, side === 'top' ? rect.top + 0.5 : rect.bottom - 0.5, rect.left, rect.right, `box-shadow-${side}`, shadowFullBox);
+      pushLine(el, side === 'top' ? rect.top + 0.5 : rect.bottom - 0.5, rect.left, rect.right, `box-shadow-${side}`, shadowFullBox, requireStackProof);
     }
 
     // 伪元素 ::before / ::after 水平线（捕获 `.card-sweep::after` 渐变金线与 `.tool-scan`）
@@ -416,26 +608,39 @@ export function runLayoutLintInPage(rootEl, options) {
               pLeft = Math.max(rect.left, pRight - pw);
             }
           }
-          pushLine(el, py, pLeft, pRight, `pseudo${pseudo}`, false);
+          pushLine(el, py, pLeft, pRight, `pseudo${pseudo}`, false, true);
         }
       }
     }
   }
 
   // ── 2. 叠线判定（D4：平行线间距 ≤ 4px 且横向重叠 > 50%） ──
+  const layerPlaneOf = (el) =>
+    typeof el.closest === 'function' ? el.closest('[data-layer-scope], [data-layer-popover]') : null;
   const reportedStacked = new Set();
   for (let i = 0; i < hLines.length; i++) {
     for (let j = i + 1; j < hLines.length; j++) {
       const a = hLines[i];
       const b = hLines[j];
       if (a.el === b.el) continue;
+      // 跳过分属不同浮层平面（如底层页面 vs LayerRoot 弹窗 / Popover 浮层）的平行线对，
+      // 避免毛玻璃 modal-backdrop 下模糊的底面线条与前景弹窗边框误报叠线；同平面内仍严格拦截。
+      if (layerPlaneOf(a.el) !== layerPlaneOf(b.el)) continue;
       // 跳过纯按钮/输入框四边完整边框与其他线的偶发邻接
       if ((a.isFullBox && FORM_TAGS[a.el.tagName]) || (b.isFullBox && FORM_TAGS[b.el.tagName])) continue;
       const dy = Math.abs(a.y - b.y);
       if (dy > stackedGap) continue;
-      const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      const ovLeft = Math.max(a.left, b.left);
+      const ovRight = Math.min(a.right, b.right);
+      const overlap = ovRight - ovLeft;
       const minW = Math.min(a.width, b.width);
       if (overlap <= minW * 0.5) continue;
+      if (
+        isSegmentOccluded(a.el, a.y, ovLeft, ovRight, a.requireStackProof) ||
+        isSegmentOccluded(b.el, b.y, ovLeft, ovRight, b.requireStackProof)
+      ) {
+        continue;
+      }
       const exA = checkExempt(a.el, 'stacked-divider');
       const exB = checkExempt(b.el, 'stacked-divider');
       if (exA || exB) continue;

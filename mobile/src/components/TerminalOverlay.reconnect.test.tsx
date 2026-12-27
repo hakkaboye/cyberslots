@@ -24,6 +24,8 @@ interface FakeTerm {
   rows: number;
   written: string[];
   resets: number;
+  ctorOptions: Record<string, unknown>;
+  options: Record<string, unknown>;
 }
 
 const xt = vi.hoisted(() => ({ instances: [] as FakeTerm[] }));
@@ -34,7 +36,11 @@ vi.mock('@xterm/xterm', () => ({
     rows = 24;
     written: string[] = [];
     resets = 0;
-    constructor() {
+    ctorOptions: Record<string, unknown>;
+    options: Record<string, unknown>;
+    constructor(opts?: Record<string, unknown>) {
+      this.ctorOptions = opts ?? {};
+      this.options = { ...(opts ?? {}) };
       xt.instances.push(this as FakeTerm);
     }
     loadAddon(): void {}
@@ -151,7 +157,10 @@ function unmount(): void {
   act(() => root.unmount());
 }
 
+const initialDatasetMode = document.documentElement.dataset.mode;
+
 beforeEach(() => {
+  document.documentElement.dataset.mode = 'light';
   useI18nStore.setState({ locale: 'zh' });
   bridge.calls.length = 0;
   bridge.stateCbs.clear();
@@ -167,6 +176,8 @@ beforeEach(() => {
 afterEach(() => {
   unmount();
   host.remove();
+  if (initialDatasetMode === undefined) delete document.documentElement.dataset.mode;
+  else document.documentElement.dataset.mode = initialDatasetMode;
   vi.clearAllMocks();
 });
 
@@ -256,5 +267,61 @@ describe('TerminalOverlay 1-RTT 重连恢复', () => {
     const deskTerm = xt.instances.at(-1)!;
     expect(deskTerm.resets).toBe(1);
     expect(deskTerm.written.join('')).toContain('replay');
+  });
+
+  it('开启 minimumContrastRatio 4.5、上报 colorScheme 并随 data-mode 动态刷新主题（卸载后停止监听）', async () => {
+    await mount();
+    const term = xt.instances[0]!;
+    expect(term.ctorOptions.minimumContrastRatio).toBe(4.5);
+    expect((callsOf('terminal.open')[0]!.params as Record<string, unknown>).colorScheme).toBe('light');
+
+    await act(async () => {
+      document.documentElement.dataset.mode = 'dark';
+      await Promise.resolve();
+    });
+    expect((term.options.theme as Record<string, string>).brightWhite).toBe('#f1efe4');
+
+    await act(async () => {
+      document.documentElement.dataset.mode = 'light';
+      await Promise.resolve();
+    });
+    expect((term.options.theme as Record<string, string>).brightWhite).toBe('#a5a198');
+
+    unmount();
+    await flush();
+    await act(async () => {
+      document.documentElement.dataset.mode = 'dark';
+      await Promise.resolve();
+    });
+    expect((term.options.theme as Record<string, string>).brightWhite).toBe('#a5a198');
+  });
+
+  it('重连 terminal.open 实时上报最新 colorScheme，且只读 terminal.attach 不携带 colorScheme', async () => {
+    await mount();
+    expect((callsOf('terminal.open')[0]!.params as Record<string, unknown>).colorScheme).toBe('light');
+
+    await act(async () => {
+      document.documentElement.dataset.mode = 'dark';
+      await Promise.resolve();
+    });
+    await emitState('reconnecting');
+    await emitState('ready');
+    expect((callsOf('terminal.open')[1]!.params as Record<string, unknown>).colorScheme).toBe('dark');
+
+    const deskBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate('termViewDesktop')}"]`);
+    await act(async () => {
+      deskBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const deskEntry = Array.from(document.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('1234'),
+    );
+    await act(async () => {
+      deskEntry!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect('colorScheme' in (callsOf('terminal.attach')[0]!.params as Record<string, unknown>)).toBe(false);
   });
 });

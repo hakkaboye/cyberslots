@@ -130,6 +130,26 @@ describe('Linux 自绘窗口三键（契约 144）', () => {
     expect(api.windowToggleMaximize).toHaveBeenCalledTimes(1);
   });
 
+  it('三键 IPC 被策略拒绝时吞掉 rejection，不抛未处理异常', async () => {
+    const api = stubApi('linux', { focused: true, maximized: false });
+    api.windowClose.mockRejectedValueOnce(new Error('CS_HARNESS_DENIED'));
+    api.windowMinimize.mockRejectedValueOnce(new Error('CS_HARNESS_DENIED'));
+    api.windowToggleMaximize.mockRejectedValueOnce(new Error('CS_HARNESS_DENIED'));
+    const h = mount();
+    await flush();
+    const [close, min, max] = buttons(h);
+    await act(async () => {
+      close!.click();
+      min!.click();
+      max!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(api.windowClose).toHaveBeenCalledTimes(1);
+    expect(api.windowMinimize).toHaveBeenCalledTimes(1);
+    expect(api.windowToggleMaximize).toHaveBeenCalledTimes(1);
+  });
+
   it('聚焦出红黄绿、失焦转灰（macOS 语义）', async () => {
     const api = stubApi('linux', { focused: true, maximized: false });
     const h = mount();

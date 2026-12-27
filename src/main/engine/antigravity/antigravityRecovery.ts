@@ -79,6 +79,7 @@ export interface AntigravityRecoveryHost {
   isLoggedOut?: (slot: AntigravityAccountSlotId) => boolean;
   isAuthBlocked?: (slot: AntigravityAccountSlotId) => boolean;
   isSlotUsable?: (slot: AntigravityAccountSlotId) => boolean;
+  isAutoSwitchExcluded?: (slot: AntigravityAccountSlotId) => boolean;
   hasRestrictedSlot?: () => boolean;
   pickUsableSlot?: (options?: {
     excludeSlot?: AntigravityAccountSlotId;
@@ -408,6 +409,10 @@ export class AntigravityRecovery {
 
   isSlotUsable(slot: AntigravityAccountSlotId): boolean {
     return this.host.isSlotUsable ? this.host.isSlotUsable(slot) : true;
+  }
+
+  isAutoSwitchExcluded(slot: AntigravityAccountSlotId): boolean {
+    return this.host.isAutoSwitchExcluded ? this.host.isAutoSwitchExcluded(slot) : false;
   }
 
   hasRestrictedSlot(): boolean {

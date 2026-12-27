@@ -5,13 +5,13 @@
 
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { antigravityAccountPoolSupported, mergeAntigravityCatalogModels } from '@shared/antigravity';
-import { Check, ClipboardCheck, Copy, Info } from 'lucide-react';
+import { Check, ClipboardCheck, Copy } from 'lucide-react';
 
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
-import { effortLabel, fmtDurationShort, fmtElapsed, fmtInt } from '@shared/format';
+import { effortLabel, fmtElapsed } from '@shared/format';
 import { isUserStoppedTurn } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
-import { ENGINE_LABELS, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
+import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
 import { resolveCodexCatalogForSession } from '@shared/codexProvider';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { resolveEffectiveEffort } from '../../../effort';
@@ -31,6 +31,8 @@ import {
   useSessionMetaContext,
 } from '../MessageContexts';
 import { Tip } from '../../Tip';
+import { TurnChangesPopover } from './TurnChangesPopover';
+import { TurnInfoPopover } from './TurnInfoPopover';
 
 const RESIZE_THROTTLE_MS = 200;
 
@@ -95,6 +97,7 @@ export function TurnStats({
   conclusionText,
   turnCost,
   turnMetrics,
+  promptMessageId,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'turn_end' }>;
   sessionId: string;
@@ -103,6 +106,8 @@ export function TurnStats({
   turnCost?: TurnUsageCost;
   /** 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时；缺省 = 不渲染新 4 行）。 */
   turnMetrics?: TurnMetrics;
+  /** 主会话 work 模式下该 turn_end 对应的首个用户提问 ID（懒加载本轮文件变更用）。 */
+  promptMessageId?: string;
 }): JSX.Element | null {
   const t = useT();
   const metaCtx = useSessionMetaContext(sessionId);
@@ -168,7 +173,6 @@ export function TurnStats({
   const lang = labelsCtx.provided ? (labelsCtx.lang ?? 'zh') : (storeLang ?? 'zh');
   // 两个独立反馈态（正文 / 结论）用 key 区分，不再各声明一个 useState。
   const { isCopied, copy: copyText } = useCopyFeedback();
-  const [infoOpen, setInfoOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const prefixRef = useRef<HTMLDivElement>(null);
   const statsRef = useRef<HTMLSpanElement>(null);
@@ -196,7 +200,8 @@ export function TurnStats({
   const statsKey = `${stoppedText ?? ''}\0${statsParts.join('\0')}`;
   const hasStats = statsParts.length > 0;
   const hasConclusion = Boolean(conclusionText);
-  const rendered = parts.length > 0 || Boolean(turnMetrics);
+  const hasTurnChanges = Boolean(promptMessageId);
+  const rendered = parts.length > 0 || Boolean(turnMetrics) || hasTurnChanges;
   const infoEngine = msg.engine ?? engine;
   const infoModelId = msg.modelId ?? sessionModelId ?? '';
   const infoAgySlot =
@@ -301,7 +306,7 @@ export function TurnStats({
       window.removeEventListener('resize', scheduleCheck);
       if (resizeTimer !== undefined) clearTimeout(resizeTimer);
     };
-  }, [rendered, hasStats, hasConclusion, statsKey, stoppedText, statsParts.length]);
+  }, [rendered, hasStats, hasConclusion, hasTurnChanges, statsKey, stoppedText, statsParts.length]);
 
   // 行内统计为空但仍有单回合指标时照常渲染：ⓘ 信息卡是这些指标的唯一入口，
   // 早退会让「无 token / 无用时 / 无费用」的回合（如 kimi ACP 近似行）看不到 tip。
@@ -403,66 +408,19 @@ export function TurnStats({
             {isCopied('answer') ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
           </button>
         </Tip>
-        {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
-        <span
-          className="relative flex shrink-0 items-center"
-          onMouseEnter={() => setInfoOpen(true)}
-          onMouseLeave={() => setInfoOpen(false)}
-        >
-          <button
-            type="button"
-            aria-label={t('answerInfo')}
-            onFocus={() => setInfoOpen(true)}
-            onBlur={() => setInfoOpen(false)}
-            className="flex shrink-0 items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-          >
-            <Info size={10} />
-          </button>
-          {infoOpen && (
-            <div className="pointer-events-none absolute bottom-5 left-0 z-20 whitespace-nowrap rounded-xl border border-line bg-bg-input px-3 py-2 font-sans text-[12px] leading-5 shadow-lg">
-              <div className="grid grid-cols-[auto_1fr] gap-x-3">
-                <span className="text-ink-faint">{t('completedAt')}</span>
-                <span className="tabular-nums text-ink-soft">{new Date(msg.createdAt).toLocaleString()}</span>
-                {infoEngine && (
-                  <>
-                    <span className="text-ink-faint">{t('engine')}</span>
-                    <span className="text-ink-soft">{ENGINE_LABELS[infoEngine]}</span>
-                  </>
-                )}
-                {infoModel && (
-                  <>
-                    <span className="text-ink-faint">{t('model')}</span>
-                    <span className="text-ink-soft">{infoModel}</span>
-                  </>
-                )}
-                {infoEffort && (
-                  <>
-                    <span className="text-ink-faint">{t('effort')}</span>
-                    <span className="text-ink-soft">{effortLabel(infoEffort)}</span>
-                  </>
-                )}
-                {turnMetrics && (
-                  <>
-                    <span className="text-ink-faint">{t('turnInfoApiCalls')}</span>
-                    <span className="tabular-nums text-ink-soft">
-                      {(turnMetrics.estimatedCalls ? '≈ ' : '') + fmtInt(turnMetrics.calls)}
-                    </span>
-                    <span className="text-ink-faint">{t('turnInfoLlmTime')}</span>
-                    <span className="tabular-nums text-ink-soft">
-                      {turnMetrics.llmMs != null ? fmtDurationShort(turnMetrics.llmMs) : '—'}
-                    </span>
-                    <span className="text-ink-faint">{t('turnInfoToolCalls')}</span>
-                    <span className="tabular-nums text-ink-soft">{fmtInt(turnMetrics.toolCalls)}</span>
-                    <span className="text-ink-faint">{t('turnInfoToolTime')}</span>
-                    <span className="tabular-nums text-ink-soft">
-                      {turnMetrics.toolMs != null ? fmtDurationShort(turnMetrics.toolMs) : '—'}
-                    </span>
-                  </>
-                )}
-              </div>
-            </div>
-          )}
-        </span>
+        {/* 回答信息 — 复制图标右侧，悬浮/点击弹出 PopoverSurface 纯元信息小卡 */}
+        <TurnInfoPopover
+          sessionId={sessionId}
+          msg={msg}
+          infoEngine={infoEngine}
+          infoModel={infoModel}
+          infoEffort={infoEffort ? effortLabel(infoEffort) : undefined}
+          turnMetrics={turnMetrics}
+        />
+        {/* 本轮文件变更 — 仅工作模式且非继承/Goal/续跑回合外露，点击后懒加载 */}
+        {promptMessageId && (
+          <TurnChangesPopover sessionId={sessionId} promptMessageId={promptMessageId} />
+        )}
         {stoppedText && <span className="shrink-0 whitespace-nowrap">{stoppedText}</span>}
       </div>
       {!wrapped && stoppedText && hasStats && (

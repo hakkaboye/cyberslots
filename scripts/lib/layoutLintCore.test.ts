@@ -412,4 +412,191 @@ describe('layoutLintCore 几何扫描内核', () => {
     expect(result).toMatchObject({ ok: false, blind: true, reason: 'no-visible-elements' });
     expect(result.stats.elementsScanned).toBe(0);
   });
+
+  it('D4 层叠遮挡过滤：全屏不透明高 z 覆盖层遮挡底层线条不误报；半透明/局部遮挡仍报红；pointer-events:none 伪线不误跳过', () => {
+    const root = document.createElement('div');
+    root.style.position = 'relative';
+    document.body.appendChild(root);
+    mockRect(root, { left: 0, top: 0, width: 1200, height: 800 });
+
+    const main = document.createElement('main');
+    main.style.isolation = 'isolate';
+    const underlyingHeader = document.createElement('header');
+    underlyingHeader.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    main.appendChild(underlyingHeader);
+
+    const overlay = document.createElement('div');
+    overlay.style.position = 'absolute';
+    overlay.style.zIndex = '30';
+    overlay.style.backgroundColor = 'rgb(15, 14, 14)';
+    overlay.style.opacity = '1';
+    const usageCard = document.createElement('div');
+    usageCard.style.borderTop = '1px solid rgb(100, 100, 100)';
+    overlay.appendChild(usageCard);
+
+    root.append(main, overlay);
+    mockRect(main, { left: 0, top: 0, width: 1200, height: 800 });
+    mockRect(underlyingHeader, { left: 200, top: 87, width: 800, height: 40 }); // border-bottom y=126.5
+    mockRect(overlay, { left: 0, top: 0, width: 1200, height: 800 });
+    mockRect(usageCard, { left: 200, top: 127, width: 800, height: 200 }); // border-top y=127.5 (dy=1px)
+
+    const efp = vi.fn((x: number, y: number) => {
+      if (y === 126.5) return [overlay, underlyingHeader, main, root, document.body];
+      if (y === 127.5) return [usageCard, overlay, underlyingHeader, main, root, document.body];
+      return [overlay, root, document.body];
+    });
+    Object.defineProperty(document, 'elementsFromPoint', { value: efp, configurable: true, writable: true });
+    try {
+      // 1) 完全不透明高 z 层盖住底层 header 线条 → 0 stacked-divider
+      const occluded = runLayoutLintInPage(root);
+      expect(occluded.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(0);
+      expect(occluded.stats.linesFound).toBe(1);
+
+      // 2) 覆盖层半透明（如 fade 动画 opacity: 0.5）→ 不算完全遮挡，仍必须报红
+      overlay.style.opacity = '0.5';
+      const translucent = runLayoutLintInPage(root);
+      expect(translucent.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+      overlay.style.opacity = '1';
+
+      // 3) 仅局部遮挡（只有中间点被挡，两端仍露在外面）→ 不跳过，仍必须报红
+      efp.mockImplementation((x: number, y: number) => {
+        if (y === 126.5) {
+          return x > 500 && x < 700 ? [overlay, underlyingHeader, main, root] : [underlyingHeader, main, root];
+        }
+        return [usageCard, overlay, main, root];
+      });
+      const partial = runLayoutLintInPage(root);
+      expect(partial.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+
+      // 4) pointer-events:none 伪线/元素：仅被同级静态实色背景压在下面时不得误判为遮挡，被 z-30 覆盖层盖住时才跳过
+      const wrap = document.createElement('div');
+      wrap.style.position = 'relative';
+      const bgSibling = document.createElement('div');
+      bgSibling.style.backgroundColor = 'rgb(255, 255, 255)';
+      const peLine = document.createElement('div');
+      peLine.style.pointerEvents = 'none';
+      peLine.style.position = 'absolute';
+      peLine.style.borderTop = '1px solid rgb(120, 120, 120)';
+      const neighbor = document.createElement('div');
+      neighbor.style.borderBottom = '1px solid rgb(120, 120, 120)';
+      wrap.append(bgSibling, peLine, neighbor);
+      document.body.innerHTML = '';
+      document.body.appendChild(wrap);
+      mockRect(wrap, { left: 0, top: 0, width: 400, height: 200 });
+      mockRect(bgSibling, { left: 0, top: 0, width: 400, height: 200 });
+      mockRect(peLine, { left: 0, top: 40, width: 400, height: 20 });
+      mockRect(neighbor, { left: 0, top: 20, width: 400, height: 20 });
+      efp.mockImplementation((_x: number, y: number) =>
+        y === 40.5 ? [bgSibling, wrap, document.body] : [neighbor, bgSibling, wrap, document.body],
+      );
+      const peVisible = runLayoutLintInPage(wrap);
+      expect(peVisible.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+
+      // 5) pointer-events:none 伪线/元素被更高层叠上下文（z-30）不透明层盖住时正确跳过
+      const highCover = document.createElement('div');
+      highCover.style.position = 'absolute';
+      highCover.style.zIndex = '30';
+      highCover.style.backgroundColor = 'rgb(15, 14, 14)';
+      wrap.appendChild(highCover);
+      mockRect(highCover, { left: 0, top: 0, width: 400, height: 200 });
+      efp.mockImplementation(() => [highCover, bgSibling, wrap, document.body]);
+      const peOccluded = runLayoutLintInPage(wrap);
+      expect(peOccluded.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(0);
+      expect(peOccluded.stats.linesFound).toBe(0);
+    } finally {
+      Reflect.deleteProperty(document, 'elementsFromPoint');
+    }
+  });
+
+  it('跨 [data-layer-scope] / [data-layer-popover] 前后浮层平面不误报 stacked-divider，但同平面内仍严格拦截', () => {
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+
+    const bgLine = document.createElement('div');
+    bgLine.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    const modal = document.createElement('div');
+    modal.setAttribute('data-layer-scope', 'window');
+    modal.style.backgroundColor = 'rgba(0, 0, 0, 0.15)';
+    const dialog = document.createElement('div');
+    dialog.style.borderTop = '1px solid rgb(100, 100, 100)';
+    modal.appendChild(dialog);
+    root.append(bgLine, modal);
+
+    mockRect(root, { left: 0, top: 0, width: 1200, height: 800 });
+    mockRect(bgLine, { left: 200, top: 100, width: 600, height: 40 }); // y=139.5
+    mockRect(modal, { left: 0, top: 0, width: 1200, height: 800 });
+    mockRect(dialog, { left: 200, top: 142, width: 600, height: 200 }); // y=142.5 (dy=3px)
+
+    const crossPlane = runLayoutLintInPage(root);
+    expect(crossPlane.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(0);
+
+    // 同弹窗平面内出现两条间距 ≤ 4px 的平行线仍必须命中
+    const innerLine = document.createElement('div');
+    innerLine.style.borderTop = '1px solid rgb(100, 100, 100)';
+    dialog.appendChild(innerLine);
+    mockRect(innerLine, { left: 200, top: 144, width: 600, height: 20 }); // y=144.5 (dy=2px)
+
+    const samePlane = runLayoutLintInPage(root);
+    expect(samePlane.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+  });
+
+  it('被 overflow 滚动祖先裁切到可视区外的边框不误报 stacked-divider；可视区内与逃逸的 fixed 仍严格检查', () => {
+    // 1) 复现 PermissionSheet（max-h + overflow-y:auto）内底边滑出可视区，与外层 Live 卡底边间距 ≤ 4px
+    const card = document.createElement('div');
+    card.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    const scrollBox = document.createElement('div');
+    scrollBox.style.overflowY = 'auto';
+    const sheet = document.createElement('div');
+    sheet.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    scrollBox.appendChild(sheet);
+    card.appendChild(scrollBox);
+    document.body.appendChild(card);
+
+    mockRect(card, { left: 290, top: 120, width: 380, height: 406 }); // bottom y=526 → border center 525.5
+    mockRect(scrollBox, { left: 290, top: 268.75, width: 380, height: 256 }); // clip bottom y=524.75
+    mockRect(sheet, { left: 297, top: 272.75, width: 369, height: 255.25 }); // bottom y=528 → border center 527.5 (clipped!)
+
+    const clipped = runLayoutLintInPage(card);
+    expect(clipped.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(0);
+
+    // 2) 若 sheet 底边仍在 scrollBox 可视区内且与 card 底边间距 ≤ 4px → 仍必须命中
+    mockRect(sheet, { left: 297, top: 270, width: 369, height: 254 }); // bottom y=524 → border center 523.5 (inside 524.75!)
+    const visible = runLayoutLintInPage(card);
+    expect(visible.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+
+    // 3) position: fixed 脱离普通 overflow: hidden 祖先，不被误判为裁切，仍必须命中叠线
+    const plainClip = document.createElement('div');
+    plainClip.style.overflow = 'hidden';
+    const fixedBar = document.createElement('div');
+    fixedBar.style.position = 'fixed';
+    fixedBar.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    plainClip.appendChild(fixedBar);
+    const refBar = document.createElement('div');
+    refBar.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    document.body.innerHTML = '';
+    document.body.append(plainClip, refBar);
+    mockRect(plainClip, { left: 0, top: 0, width: 400, height: 100 });
+    mockRect(fixedBar, { left: 0, top: 180, width: 400, height: 20 }); // y=199.5 (outside plainClip, but fixed!)
+    mockRect(refBar, { left: 0, top: 182, width: 400, height: 20 }); // y=201.5 (dy=2px)
+    const fixedRes = runLayoutLintInPage(document.body);
+    expect(fixedRes.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(1);
+
+    // 4) position: absolute 位于 position: relative + overflow: hidden 包含块内且越界 → 视为被裁切，跳过误报
+    const relClip = document.createElement('div');
+    relClip.style.position = 'relative';
+    relClip.style.overflow = 'hidden';
+    const absChild = document.createElement('div');
+    absChild.style.position = 'absolute';
+    absChild.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    relClip.appendChild(absChild);
+    const siblingOuter = document.createElement('div');
+    siblingOuter.style.borderBottom = '1px solid rgb(100, 100, 100)';
+    document.body.innerHTML = '';
+    document.body.append(relClip, siblingOuter);
+    mockRect(relClip, { left: 0, top: 0, width: 400, height: 100 });
+    mockRect(absChild, { left: 0, top: 90, width: 400, height: 20 }); // y=109.5 (clipped by relClip 100!)
+    mockRect(siblingOuter, { left: 0, top: 92, width: 400, height: 20 }); // y=111.5 (dy=2px)
+    const absRes = runLayoutLintInPage(document.body);
+    expect(absRes.violations.filter((v) => v.rule === 'stacked-divider')).toHaveLength(0);
+  });
 });

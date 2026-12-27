@@ -12,6 +12,7 @@ import {
   buildStorePatchForRemovedSessions,
   collectRemovedSessionIdsForReconcile,
   disposeRemovedSessionsEffects,
+  disposeTerminalQuietly,
   reconcileLiveSessionMemories,
 } from './sessionMemoryLifecycle';
 import { deleteTerminalMemory, isSessionMemoryDeleted, markSessionMemoryLive, rebaseCanonicalPath } from './rightPanelMemoryStore';
@@ -688,7 +689,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   removeTerminal(sessionId, termId) {
-    void window.cyberslots.terminalDispose(termId); // 同步杀掉后端 PTY
+    disposeTerminalQuietly(termId);
     deleteTerminalMemory(sessionId, termId);
     set((s) => ({
       terminals: { ...s.terminals, [sessionId]: (s.terminals[sessionId] ?? []).filter((t) => t.id !== termId) },

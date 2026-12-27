@@ -105,11 +105,52 @@
    - 若首个可见项恰好为窗口首条且属于折叠组或工具组（`worked-*` / `tools-*`，唯独该类项会在回合补全时改座或换 key），自动顺延一项；
    - 锚点缺失时安全回退 `scrollHeight` 差值补偿。
 
+### 七、定位飞行期「先上窜再回拉」过程异常收口（2026-12-26，契约 893 · BP-MOBILE-002）
+
+1. **问题与判据**：
+   - 用户反馈：「有时候手机端，点击提问气泡，会感觉画面往上滑了很多又被拉下来了，虽然最终定位位置是对的，但过程不对。」
+   - 前述一~六已把**落点**锁死（12±8px 落定、漂移门控、auto 批弃置、可见项锚定），但**过程轨迹**没有被任何判据约束：只要终态对位，中间允许出现「先冲过目标上方再被平滑拉回」的反向段。
+   - 判据拆两半：**属功能设计遗漏**的是闸门只覆盖 `auto` 一档（被动滚动预取无闸门）与分支会话自成一套翻页实现（多入口不一致）；**属纯代码缺陷**（登记 BP-MOBILE-002、不重复计入功能流水）的是目标上方异步增高未同帧补偿、向上跳转补页后折叠改座产生负向补偿、非首项折叠组锚点欠补。
+
+2. **闸门覆盖被动滚动预取（`mobile/src/pages/messageWindow.ts` / `sessionScrollHelpers.ts` / `useSessionMessages.ts` / `useJumpLock.ts`）**：
+   - 新增 `isJumpScrollPrefetchLocked(lock)`：`lock.active && !lock.pagingOlder && lock.aimTop != null` 才算「目标已在当前 DOM 且正在平滑飞行」，此时被动滚动预取会以「半途前插」的形式打断飞行。
+   - `runSessionOlderPageLoad` 增加 `isJumpScrollPrefetchLocked` / `onJumpScrollPrefetchPending` 以及提交期闸门 `gateDuringJump`（缺省仍与 `auto` 同值，避免改动既有语义）；只闸停 `trigger: 'scroll' && !manual`，**手动滚顶、目标缺失自救页（`loadOlder()` 无 auto/scroll）与未加载目标跨页补页一律放行**。
+   - pending 记账拆成两路：`pendingOlderLoadRef`（auto 暖加载）与 `pendingScrollOlderLoadRef`（被动预取），`resetOnSwitch` 一并清零。
+   - 释锁恢复在 `cancelJump` 末尾按实况判定：`restart` / `hidden` / `session-switch` / `unmount` 不恢复；auto 走既有 `queueAutoLoad(0)`；被动预取要求 `reason !== 'scroll-bottom'`、`scrollTop < 80` 且 `hasOlderMessages(w, minStart)`，才续 `loadOlder({ trigger: 'scroll' })`（用户已回底则绝不再拉历史）。
+   - `runSessionOlderRangeLoad` 等待空闲因定位锁中止时补记 pending 且不计失败（回前台不再误判失败冷却）。
+
+3. **飞行期未补偿位移同帧补齐（`useJumpLock.ts` / `useSessionScroll.ts` / `sessionSharedRefs.ts`）**：
+   - `ScrollCallbacks` 新增同步版 `syncViewAnchorNow()`（取消在途 rAF 立即采样），`JumpCallbacks.assertJumpPosition` 增加 `alreadyCompensatedDelta` 入参。
+   - `useSessionScroll` 的锁内 `messages` 布局效应把 `applyPrependCompensation` 的 `appliedDelta` 原样传给 `assertJumpPosition`；后者扣除已补偿量得到目标上方**未补偿**增量（`prevAim <= preCompScrollTop + JUMP_TOP_PAD + 4` 才认账），交 `retargetJump(compensateDelta)` 先同帧写 `scrollTop` 再 `scrollTo({ behavior: 'smooth' })` 续飞，`jumpTick` 同样在 `canCompensate` 分支走该路径（图片 / Mermaid / HTML 预览 / 慢速工具卡迟到增高）。
+   - 所有程序化写 `scrollTop` 的位置（瞬移、硬上限收口、settle/hold 对齐、反向钉位）统一同步刷新 `programmaticScrollTopRef` 与 `lock.lastTop`，并把 `sampleViewAnchor()` 换成 `syncViewAnchorNow()`，避免「写入已发生、锚点仍是上一帧」的二次误判。
+
+4. **向上跳转绝不回拉（`JumpLock.direction`）**：
+   - `JumpLock` 新增 `direction: 'up' | 'down' | 'unknown'`，`beginJumpToMessage` 按目标与当前 `scrollTop` 关系判定；`pagingOlder` 或目标尚未进 DOM 一律记 `up`（跨页补齐天然是向上）。
+   - `retargetJump` 在 `direction === 'up'` 且投影落点 `projectedTop < target - 2` 时**直接同帧钉到 `target` 并返回**，不再起平滑动画 —— 这就是「补页补出目标后边界回合瞬间折拢、负向补偿把 `scrollTop` 砸到目标上方」时的反向轨迹根除点；`assertJumpPosition` 的早退条件也补 `overshotUpward` 判据，冲过目标上方时必须重定向。
+
+5. **跨页补齐的帧边界（`pagingDone`）**：
+   - 新增 `lock.pagingDone`：目标消息已合入窗口但尚未完成 React 布局渲染时置位并继续 `scheduleJumpTick`，**保留** `pagingOlder` 直到同帧 `useLayoutEffect([messages])` 补偿完成，`finishJumpPaging` / `cancelJump` 才能解除并起表；`jumpTick` 见到 `pagingOlder && pagingDone` 直接走 `finishJumpPaging`，杜绝「过早耗掉飞行预算或记错瞄准基线」。
+
+6. **前插锚点优先非折叠稳定项（`mobile/src/pages/prependAnchor.ts`）**：
+   - 原实现只跳过 `i === 0` 的 `worked-*` / `tools-*`；边界回合以非折叠项开头时，组项落在 `i >= 1`，或 gap `preferredKey` 直接命中组项，仍会采到「会改座」的锚点而欠补。
+   - 改为把组项一律收进 `groupFallbacks` 尾备选：先尽力采紧邻的非折叠稳定项，只有在稳定项不足 `PREP_ANCHOR_MAX` 时才用组项兜底。
+
+7. **分支会话复用同一翻页实现（`mobile/src/components/SideChatOverlay.tsx`）**：
+   - 删除 `SideChatOverlay` 内自建的 `loadOlder` 全量实现（race 重试、冷却、`commitOlderSlice` 拼装），整体改为调用 `runSessionOlderPageLoad`，以 `minStart: forkSeedCount` 传下界（内部对 `hasOlderMessages` / `fetchStart` / `clampOlderPageToMinStart` 统一生效），并按本层 refs 接线 `pendingScrollOlderLoadRef` / `isJumpScrollPrefetchLocked` / `prependSnapRef` 清理。
+   - 净减 91 行，分支会话从此与主会话共用同一闸门、同一失败冷却与同一 pending 恢复口径；同时消掉 `arch-budget-guard` 因修复引入的分支数越界。
+
+8. **验证（按契约 417 未跑全量）**：
+   - `typecheck:mobile`、`typecheck:tests`、`scope-guard`（12 个改动全在声明面内）、`run-seam-tests`（8 个生产文件未命中接缝包）与 12 文件 `oxlint`（0 error，存量 1 warning 不在本会话改动内）全绿。
+   - 定向 Vitest 6 文件 **84/84 通过**：`SessionPage.questionJump.test.tsx` 22 例（新增 P / Q / R）、`messageWindow.test.ts` 22 例（新增 scroll 预取闸门与 range pending 记账）、`SideChatOverlay.scrollPin.test.tsx` 15 例（新增分支在途 scroll 预取闸停）、`SessionPage.onDemandScroll.test.tsx` 10 例（新增非首项 / gap 折叠组锚点）、`QuestionPin.test.tsx` 与 `SessionPage.stickyBottom.test.tsx` 全绿。
+   - **待用户实测**：真机 PWA 下「长回复含 Mermaid / 图片 / HTML 预览」与「仍有更早消息的超长多阶段任务链」两类会话点击吸顶提问气泡，须单向平滑落位、全程无上冲再回拉。
+
 ---
 
 ## 研发规范沉淀
 
 在根目录 `AGENTS.md` 沉淀固化 **第 279 条契约：移动端提问胶囊定位事务与后台续载并发互斥及防拉扯去闪烁契约（强制）**，并补齐前插零位移补偿改锚视口首个可见项规范。
+
+2026-12-26 追加收口：契约正文已按领域拆分到 `docs/agents/mobile.md`，本次沉淀 **第 893 条契约：移动端提问胶囊定位飞行期过程轨迹与翻页闸门口径契约（强制）**（过程轨迹不得有反向段、闸门按入口逐档接线、主/分支会话共用同一翻页实现），可执行绑定登记在 `scripts/contract-verify.json`（`mobile/src/pages/SessionPage.questionJump.test.tsx` P/Q/R + `mobile/src/pages/messageWindow.test.ts` + `mobile/src/components/SideChatOverlay.scrollPin.test.tsx`）。
 
 ---
 

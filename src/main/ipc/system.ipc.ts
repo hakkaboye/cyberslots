@@ -16,6 +16,7 @@ import { loginItemStatus, setLoginItemEnabled } from '../platform/autostart';
 import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from '../platform/contextMenu';
 import { explainScript } from '../scriptExplain';
 import { invalidateStorageUsage, scanStorageUsage } from '../storage/storageUsage';
+import { getDesktopAppVersion } from '../appVersion';
 import { generateTitle } from '../titleGen';
 import { setPricingExcluded, setUserPricing } from '../usage/pricing';
 import { handleIpc as handle } from '../util/ipcHandle';
@@ -109,7 +110,7 @@ export function registerSystemIpc({
     app.quit();
   });
   handle(IPC.appInfoGet, () => ({
-    version: app.getVersion(),
+    version: getDesktopAppVersion(),
     electron: process.versions.electron ?? '',
     chrome: process.versions.chrome ?? '',
     node: process.versions.node ?? '',

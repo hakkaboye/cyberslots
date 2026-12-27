@@ -11,6 +11,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LayerScopeProvider } from '../layers/LayerScope';
 
 import { ZOOM_LIMITS, fitWidthScale } from '@shared/zoomPan';
 
@@ -558,12 +559,23 @@ describe('桌面 HtmlPreviewZoom：顶部对齐与交互模式原生滚动', () 
   });
 });
 
-describe('桌面 HtmlPreviewZoom：遮罩纯透明（契约 289）', () => {
-  it('遮罩层采用纯透明（bg-transparent），杜绝会话列 bg-black 污浊黑块', async () => {
+describe('桌面 HtmlPreviewZoom：遮罩随作用域分流（契约 289）', () => {
+  it('column 作用域纯透明（bg-transparent），window 作用域自适应毛玻璃（modal-backdrop），均杜绝 bg-black 污浊黑块', async () => {
+    const col = await mount(
+      <LayerScopeProvider scope="column">
+        <HtmlPreviewZoom {...props()} />
+      </LayerScopeProvider>,
+    );
+    const colOverlay = queryOne('.md-html-preview-zoom');
+    expect(colOverlay).not.toBeNull();
+    expect(colOverlay!.className).toContain('bg-transparent');
+    expect(colOverlay!.className).not.toContain('bg-black/');
+    await act(async () => col.root.unmount());
+
     await mount(<HtmlPreviewZoom {...props()} />);
-    const overlay = queryOne('.md-html-preview-zoom');
-    expect(overlay).not.toBeNull();
-    expect(overlay!.className).toContain('bg-transparent');
-    expect(overlay!.className).not.toContain('bg-black/');
+    const winOverlay = queryOne('.md-html-preview-zoom');
+    expect(winOverlay).not.toBeNull();
+    expect(winOverlay!.className).toContain('modal-backdrop');
+    expect(winOverlay!.className).not.toContain('bg-black/');
   });
 });

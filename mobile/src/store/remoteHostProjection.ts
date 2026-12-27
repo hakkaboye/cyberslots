@@ -17,6 +17,7 @@ import type {
   PendingApproval,
   PublicSettings,
   RemoteCronTask,
+  RemoteHostInfo,
   RemoteMessage,
   RemoteMessageBody,
   RemoteNotificationItem,
@@ -38,7 +39,7 @@ import type { TaskProgressMap, ToolActivityMap } from './taskProgressOverlay';
 
 export interface RemoteHostProjectionState {
   replacedNotice: boolean;
-  hostInfo: { hostName: string; appVersion: string } | null;
+  hostInfo: RemoteHostInfo | null;
   latencyMs: number | null;
   deviceMetrics: DevicePerformanceMetrics | null;
   sessionsLoaded: boolean;

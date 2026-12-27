@@ -21,6 +21,7 @@ import {
 
 import { chatViewScrollCache } from '../hooks/useStickToBottom';
 import { invalidateSessionGitStatus } from '../hooks/useSessionGitStatus';
+import { rlog } from '../log/logger';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
@@ -230,6 +231,16 @@ export function buildStorePatchForRemovedSessions(
   return patch;
 }
 
+/** 释放单个终端 PTY：容忍隔离模式（Harness）硬拒与测试桩返回 undefined，避免产生未捕获 Promise 拒绝。 */
+export function disposeTerminalQuietly(termId: string): void {
+  void Promise.resolve(window.cyberslots?.terminalDispose?.(termId)).catch((err) => {
+    rlog.warn('terminal', 'terminal dispose failed', {
+      termId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}
+
 /** 释放被删会话的端内/主进程副作用资源、运行时、RightDock 内存桶与批注缓存。 */
 export function disposeRemovedSessionsEffects(
   removedIds: readonly string[],
@@ -249,7 +260,7 @@ export function disposeRemovedSessionsEffects(
 
   for (const id of actualRemoved) {
     for (const tm of snapshotState.terminals[id] ?? []) {
-      void window.cyberslots?.terminalDispose?.(tm.id);
+      disposeTerminalQuietly(tm.id);
     }
     for (const att of snapshotState.draftAttachments?.[id] ?? []) {
       if (att.preview && !att.preview.startsWith('data:')) {
@@ -612,8 +623,11 @@ export function inheritDerivedSessionMemory({
       openFiles: mappedFiles,
       activeFilePath: activeItem?.path ?? null,
       fileTreeCollapsed: mappedFiles.length > 0 ? Boolean(srcWv.fileTreeCollapsed) : false,
-      changesListCollapsed: sameCwd && srcWv.diff ? Boolean(srcWv.changesListCollapsed) : false,
-      diff: sameCwd && srcWv.diff ? { path: srcWv.diff.path, external: false, accepted: srcWv.diff.accepted } : null,
+      changesListCollapsed: Boolean(sameCwd && srcWv.diff && !srcWv.diff.turn && srcWv.changesListCollapsed),
+      diff:
+        sameCwd && srcWv.diff && !srcWv.diff.turn
+          ? { path: srcWv.diff.path, external: false, accepted: srcWv.diff.accepted }
+          : null,
     };
   }
 

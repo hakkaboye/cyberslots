@@ -23,6 +23,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import type { FsNode, FsReplaceResult, FsSearchFileHits, SessionChangeEntry } from '@shared/ipc';
 import { samplePayloadBytes } from '@shared/channelPerfPolicy';
 import { SessionScopedRegistry } from '@shared/sessionScopedRegistry';
+import type { TerminalColorScheme } from '@shared/terminalTheme';
 import type { WebDebugCard } from '@shared/types';
 
 // ── 平台与根目录感知的路径规范化（v11 §1.2）────────────────────────────────────
@@ -454,6 +455,12 @@ export interface TerminalScrollMemory {
   offsetFromBottomRows: number;
 }
 
+export interface TerminalColorSchemeMemory {
+  cwd: string;
+  mode2031: boolean;
+  lastReportedScheme: TerminalColorScheme | null;
+}
+
 export interface SideChatScrollMemory {
   ratio: number;
   atBottom: boolean;
@@ -533,6 +540,7 @@ export interface SessionRightPanelMemory {
   diffViewByPath: Map<string, DiffViewMemory>;
   search: SearchPanelMemory;
   terminalById: Map<string, TerminalScrollMemory>;
+  terminalColorSchemeById: Map<string, TerminalColorSchemeMemory>;
   sidechatScroll: SideChatScrollMemory | null;
   planDocByMsgId: Map<string, PlanDocPanelMemory>;
   web: {
@@ -698,6 +706,7 @@ function createDefaultSessionMemory(): SessionRightPanelMemory {
     diffViewByPath: new Map(),
     search: createDefaultSearchPanelMemory(),
     terminalById: new Map(),
+    terminalColorSchemeById: new Map(),
     sidechatScroll: null,
     planDocByMsgId: new Map(),
     web: {
@@ -775,6 +784,8 @@ export function onRightPanelSessionDisposed(listener: (sessionId: string | null)
 // Tier B 只读可重取派生缓存（双上限）
 const fileTreeChildrenLru = new BoundedPayloadLru<string, { rawPath: string; nodes: FsNode[] }>(240, 8 * 1024 * 1024);
 const diffDataLru = new BoundedPayloadLru<string, { rawPath: string; payload: unknown }>(64, 16 * 1024 * 1024);
+const turnDiffViewLru = new BoundedPayloadLru<string, { messageId: string; rawPath: string; memory: DiffViewMemory }>(128, 4 * 1024 * 1024);
+const turnDiffDataLru = new BoundedPayloadLru<string, { messageId: string; rawPath: string; payload: unknown }>(64, 16 * 1024 * 1024);
 export interface CachedFilePreviewEntry {
   kind: 'text' | 'image' | 'binary';
   text?: string;
@@ -919,6 +930,40 @@ function rekeyTierBLruForInsensitiveRoot<V extends { rawPath: string }>(
   }
 }
 
+function rekeyTurnDiffLruForInsensitiveRoot(sessionId: string, root: string): void {
+  const opts: CanonicalPathOptions = { root, sessionId };
+  for (const [oldMapKey, item] of turnDiffViewLru.entriesForSession(sessionId)) {
+    if (!isPathSameOrUnder(item.value.rawPath, root, opts)) continue;
+    const newCk = panelPathKey(item.value.rawPath, opts);
+    const scopedCk = `${item.value.messageId}\0${newCk}`;
+    const newMapKey = makeTierBPathKey(sessionId, scopedCk);
+    if (newMapKey === oldMapKey) continue;
+    turnDiffViewLru.delete(oldMapKey);
+    if (!turnDiffViewLru.has(newMapKey)) {
+      turnDiffViewLru.set(
+        newMapKey,
+        {
+          ...item.value,
+          memory: { ...item.value.memory, canonicalKey: newCk, rawPath: item.value.rawPath },
+        },
+        sessionId,
+        scopedCk,
+      );
+    }
+  }
+  for (const [oldMapKey, item] of turnDiffDataLru.entriesForSession(sessionId)) {
+    if (!isPathSameOrUnder(item.value.rawPath, root, opts)) continue;
+    const newCk = panelPathKey(item.value.rawPath, opts);
+    const scopedCk = `${item.value.messageId}\0${newCk}`;
+    const newMapKey = makeTierBPathKey(sessionId, scopedCk);
+    if (newMapKey === oldMapKey) continue;
+    turnDiffDataLru.delete(oldMapKey);
+    if (!turnDiffDataLru.has(newMapKey)) {
+      turnDiffDataLru.set(newMapKey, item.value, sessionId, scopedCk);
+    }
+  }
+}
+
 function rekeySessionPathsForInsensitiveRoot(sessionId: string, root: string): void {
   const opts: CanonicalPathOptions = { root, sessionId };
   const mem = tierABuckets.get(sessionId);
@@ -945,6 +990,7 @@ function rekeySessionPathsForInsensitiveRoot(sessionId: string, root: string): v
   }
   rekeyTierBLruForInsensitiveRoot(fileTreeChildrenLru, sessionId, root);
   rekeyTierBLruForInsensitiveRoot(diffDataLru, sessionId, root);
+  rekeyTurnDiffLruForInsensitiveRoot(sessionId, root);
   rekeyTierBLruForInsensitiveRoot(fileContentLru, sessionId, root);
 }
 
@@ -1024,6 +1070,8 @@ export function listAllRightPanelTrackedSessionIds(): string[] {
   for (const k of liveClockBySession.keys()) ids.add(k);
   for (const k of fileTreeChildrenLru.sessionIds()) ids.add(k);
   for (const k of diffDataLru.sessionIds()) ids.add(k);
+  for (const k of turnDiffViewLru.sessionIds()) ids.add(k);
+  for (const k of turnDiffDataLru.sessionIds()) ids.add(k);
   for (const k of fileContentLru.sessionIds()) ids.add(k);
   for (const k of searchGroupsLru.sessionIds()) ids.add(k);
   for (const k of changesLru.sessionIds()) ids.add(k);
@@ -1112,6 +1160,8 @@ export function disposeRightPanelSession(sessionId: string, opts?: { tombstone?:
   sessionRegistry.disposeSession(sessionId);
   fileTreeChildrenLru.deleteBySession(sessionId);
   diffDataLru.deleteBySession(sessionId);
+  turnDiffViewLru.deleteBySession(sessionId);
+  turnDiffDataLru.deleteBySession(sessionId);
   fileContentLru.deleteBySession(sessionId);
   searchGroupsLru.deleteBySession(sessionId);
   changesLru.deleteBySession(sessionId);
@@ -1143,6 +1193,8 @@ export function resetAllRightPanelMemoryForTest(): void {
   deletedTombstones.clear();
   fileTreeChildrenLru.clear();
   diffDataLru.clear();
+  turnDiffViewLru.clear();
+  turnDiffDataLru.clear();
   fileContentLru.clear();
   searchGroupsLru.clear();
   changesLru.clear();
@@ -1247,6 +1299,25 @@ export function setTerminalScrollMemory(
 export function deleteTerminalMemory(sessionId: string, termId: string): void {
   const mem = peekSessionMemory(sessionId);
   mem?.terminalById.delete(termId);
+  mem?.terminalColorSchemeById.delete(termId);
+}
+
+export function getTerminalColorSchemeMemory(
+  sessionId: string,
+  termId: string,
+): TerminalColorSchemeMemory | null {
+  const mem = peekSessionMemory(sessionId);
+  return mem?.terminalColorSchemeById.get(termId) ?? null;
+}
+
+export function setTerminalColorSchemeMemory(
+  sessionId: string,
+  termId: string,
+  state: TerminalColorSchemeMemory,
+): void {
+  const mem = ensureSessionMemory(sessionId);
+  if (!mem) return;
+  mem.terminalColorSchemeById.set(termId, state);
 }
 
 export function getOrCreatePlanDocMemory(
@@ -1635,6 +1706,64 @@ export function getCachedDiffData<T = unknown>(
   if (isSessionMemoryDeleted(sessionId)) return undefined;
   const k = makeTierBPathKey(sessionId, panelPathKey(rawPath, { ...opts, sessionId }));
   return diffDataLru.get(k)?.payload as T | undefined;
+}
+
+export function getOrCreateTurnDiffViewMemory(
+  sessionId: string,
+  messageId: string,
+  rawPath: string,
+  opts?: CanonicalPathOptions,
+): DiffViewMemory | null {
+  if (!sessionId || !messageId || isSessionMemoryDeleted(sessionId)) return null;
+  const ck = panelPathKey(rawPath, { ...opts, sessionId });
+  const scopedCk = `${messageId}\0${ck}`;
+  const mapKey = makeTierBPathKey(sessionId, scopedCk);
+  const existing = turnDiffViewLru.get(mapKey);
+  if (existing) {
+    existing.rawPath = rawPath;
+    existing.memory.rawPath = rawPath;
+    return existing.memory;
+  }
+  const memory = createDefaultDiffViewMemory(rawPath, ck);
+  turnDiffViewLru.set(mapKey, { messageId, rawPath, memory }, sessionId, scopedCk);
+  return memory;
+}
+
+export function peekTurnDiffViewMemory(
+  sessionId: string,
+  messageId: string,
+  rawPath: string,
+  opts?: CanonicalPathOptions,
+): DiffViewMemory | null {
+  if (!sessionId || !messageId || isSessionMemoryDeleted(sessionId)) return null;
+  const ck = panelPathKey(rawPath, { ...opts, sessionId });
+  const mapKey = makeTierBPathKey(sessionId, `${messageId}\0${ck}`);
+  return turnDiffViewLru.get(mapKey)?.memory ?? null;
+}
+
+export function getCachedTurnDiffData<T = unknown>(
+  sessionId: string,
+  messageId: string,
+  rawPath: string,
+  opts?: CanonicalPathOptions,
+): T | undefined {
+  if (!sessionId || !messageId || isSessionMemoryDeleted(sessionId)) return undefined;
+  const ck = panelPathKey(rawPath, { ...opts, sessionId });
+  const mapKey = makeTierBPathKey(sessionId, `${messageId}\0${ck}`);
+  return turnDiffDataLru.get(mapKey)?.payload as T | undefined;
+}
+
+export function setCachedTurnDiffData(
+  sessionId: string,
+  messageId: string,
+  rawPath: string,
+  payload: unknown,
+  opts?: CanonicalPathOptions,
+): void {
+  if (!sessionId || !messageId || isSessionMemoryDeleted(sessionId)) return;
+  const ck = panelPathKey(rawPath, { ...opts, sessionId });
+  const scopedCk = `${messageId}\0${ck}`;
+  turnDiffDataLru.set(makeTierBPathKey(sessionId, scopedCk), { messageId, rawPath, payload }, sessionId, scopedCk);
 }
 
 export function setCachedDiffData(

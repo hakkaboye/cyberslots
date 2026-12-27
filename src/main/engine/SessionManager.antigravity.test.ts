@@ -2625,7 +2625,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
           expect(patches.some((p) => p.antigravityAccountSlot === 2 && p.effort === 'high')).toBe(true);
           // setModel + setEffort 同样对目标槽做向下钳制
           await manager.setModel(sid, 'claude-opus-4-6');
-          manager.setEffort(sid, 'xhigh');
+          await manager.setEffort(sid, 'xhigh');
           expect(manager.metaOf(sid)?.effort).toBe('high');
         } finally {
           off();

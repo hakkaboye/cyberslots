@@ -55,6 +55,7 @@ export {
   type AgentRoster,
   type CollapsedRow,
   type RosterMember,
+  type ToolLabelOptions,
 } from './turnFoldLabels';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */

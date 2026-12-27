@@ -28,6 +28,7 @@ import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelay
 import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
 import { subagentExpansionScopeKey } from '@shared-ui/hooks/useStreamExpansion';
 import { useChatStore } from '../store/chatStore';
+import { SessionCwdContext, useSessionCwd } from './stream/StreamFoldContext';
 import { useLiveTailStore } from '../store/chatStoreLiveTail';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
@@ -58,9 +59,13 @@ export default function ExecTranscriptModalHost({
   fallbackScope?: LayerScope;
 }): JSX.Element | null {
   const t = useT();
+  const parentCwd = useSessionCwd();
   const target = useExecTranscriptStore((s) => s.target);
   // 单槽目标可能属于别的会话（侧栏切走但本 MessageList 仍在过渡帧里），且常驻挂载时 sessionId 可为空串。
   const mine = sessionId && target && target.sessionId === sessionId ? target : null;
+  const liveSessionCwd = useChatStore((s) =>
+    sessionId ? s.sessions.find((m) => m.id === sessionId)?.cwd : undefined,
+  );
   const targetKey = mine
     ? `${mine.sessionId}\u0000${mine.msgId}\u0000${mine.kind}\u0000${mine.agentId ?? ''}`
     : null;
@@ -636,11 +641,19 @@ export default function ExecTranscriptModalHost({
   const lastShown = useRef<{
     key: string;
     sessionId: string;
+    cwd?: string;
     expansionScopeKey: string;
     view: NonNullable<typeof shown>;
   } | null>(null);
+  const currentCwd = liveSessionCwd ?? parentCwd;
   if (shown && targetKey) {
-    lastShown.current = { key: targetKey, sessionId, expansionScopeKey: activeExpansionScopeKey, view: shown };
+    lastShown.current = {
+      key: targetKey,
+      sessionId,
+      ...(currentCwd !== undefined ? { cwd: currentCwd } : {}),
+      expansionScopeKey: activeExpansionScopeKey,
+      view: shown,
+    };
   }
   const [, setReleasedTick] = useState(0);
   useEffect(() => {
@@ -682,12 +695,25 @@ export default function ExecTranscriptModalHost({
     : null;
   // 新目标尚无消息数据时也按该目标键写入占位快照，防止立即关闭 B 时离场动画闪回上一个目标 A。
   if (!shown && !matchedSnapshot && placeholderView && targetKey) {
-    lastShown.current = { key: targetKey, sessionId, expansionScopeKey: activeExpansionScopeKey, view: placeholderView };
+    lastShown.current = {
+      key: targetKey,
+      sessionId,
+      ...(currentCwd !== undefined ? { cwd: currentCwd } : {}),
+      expansionScopeKey: activeExpansionScopeKey,
+      view: placeholderView,
+    };
   }
   const view = shown ?? matchedSnapshot ?? placeholderView;
-  if (!view) return null;
   const snapshot = matchedSnapshot ? lastShown.current : null;
   const effectiveSessionId = shown ? sessionId : (snapshot?.sessionId ?? sessionId);
+  // 全部 Hook 必须排在 early return 之前（hooks-guard 规则 1），关闭离场动画期间延续 lastShown.cwd。
+  const effectiveSessionCwd = useChatStore((s) =>
+    effectiveSessionId ? s.sessions.find((m) => m.id === effectiveSessionId)?.cwd : undefined,
+  );
+  if (!view) return null;
+  const effectiveCwd = shown
+    ? (effectiveSessionCwd ?? parentCwd)
+    : (snapshot?.cwd ?? effectiveSessionCwd ?? parentCwd);
   const effectiveExpansionScopeKey = shown
     ? activeExpansionScopeKey
     : (snapshot?.expansionScopeKey ?? activeExpansionScopeKey);
@@ -718,29 +744,31 @@ export default function ExecTranscriptModalHost({
   };
 
   return (
-    <SubagentTranscriptModal
-      open={mine != null}
-      title={view.title}
-      name={view.name}
-      status={view.status}
-      fallbackSettled={fallbackSettled}
-      entries={view.entries}
-      closed={view.closed}
-      taskPrompt={view.taskPrompt}
-      summary={view.showSummary ? view.summary : undefined}
-      allowStructuredOutputFallback={view.allowStructuredOutputFallback}
-      receipt={view.receipt}
-      statsPresent={view.statsPresent}
-      sessionId={effectiveSessionId}
-      expansionScopeKey={effectiveExpansionScopeKey}
-      notice={view.notice}
-      canCancel={canCancel}
-      cancelBusy={cancelBusy || cancelRequested}
-      onCancel={() => void handleCancel()}
-      fallbackScope={fallbackScope}
-      modeOverride={effectiveModeOverride}
-      bodyOverride={view.bodyOverride}
-      onClose={() => useExecTranscriptStore.getState().close()}
-    />
+    <SessionCwdContext.Provider value={effectiveCwd}>
+      <SubagentTranscriptModal
+        open={mine != null}
+        title={view.title}
+        name={view.name}
+        status={view.status}
+        fallbackSettled={fallbackSettled}
+        entries={view.entries}
+        closed={view.closed}
+        taskPrompt={view.taskPrompt}
+        summary={view.showSummary ? view.summary : undefined}
+        allowStructuredOutputFallback={view.allowStructuredOutputFallback}
+        receipt={view.receipt}
+        statsPresent={view.statsPresent}
+        sessionId={effectiveSessionId}
+        expansionScopeKey={effectiveExpansionScopeKey}
+        notice={view.notice}
+        canCancel={canCancel}
+        cancelBusy={cancelBusy || cancelRequested}
+        onCancel={() => void handleCancel()}
+        fallbackScope={fallbackScope}
+        modeOverride={effectiveModeOverride}
+        bodyOverride={view.bodyOverride}
+        onClose={() => useExecTranscriptStore.getState().close()}
+      />
+    </SessionCwdContext.Provider>
   );
 }

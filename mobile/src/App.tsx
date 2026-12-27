@@ -4,6 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { CircleGauge, Settings } from 'lucide-react';
 
 import { client, useRemoteStore, type ToastItem } from './store/remoteStore';
+import { initHostInfoSync } from './store/hostInfoSync';
 import {
   handleXAgentRemoteEvent,
   registerXAgentRpcTransport,
@@ -120,6 +121,9 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     mark(BOOT_MARKS.mount);
+    // 主机信息订阅（幂等常驻）：client.onHostInfo 对迟到订阅者会立即回放最近一次认证结果，
+    // 所以即使在冷启动首帧 auth 已完成后才执行，也不会漏掉主机名/版本/构建来源。
+    initHostInfoSync();
     init();
     registerXAgentRpcTransport(client);
     const offXAgent = client.onEvent((method, params, sync) => {

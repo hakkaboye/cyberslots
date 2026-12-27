@@ -97,6 +97,8 @@ export const ENGINE_DEFAULTS = Object.freeze({
       'activity',
       'last_turn_outcome',
       'pending_interaction',
+      'accepted_as',
+      'delivery',
     ]),
   }),
   omp: Object.freeze({
