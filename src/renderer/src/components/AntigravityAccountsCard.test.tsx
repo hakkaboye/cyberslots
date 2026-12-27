@@ -35,6 +35,7 @@ type ApiMocks = {
   antigravityAccountsGet: ReturnType<typeof vi.fn>;
   antigravityAccountRefresh: ReturnType<typeof vi.fn>;
   antigravityAccountSelect: ReturnType<typeof vi.fn>;
+  antigravityAccountSkipAutoSwitch: ReturnType<typeof vi.fn>;
   antigravityAccountLogin: ReturnType<typeof vi.fn>;
   antigravityAccountAuthSubmit: ReturnType<typeof vi.fn>;
   antigravityAccountLoginCancel: ReturnType<typeof vi.fn>;
@@ -48,6 +49,7 @@ function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
     antigravityAccountsGet: overrides.antigravityAccountsGet ?? vi.fn(async () => pool),
     antigravityAccountRefresh: overrides.antigravityAccountRefresh ?? vi.fn(async () => pool),
     antigravityAccountSelect: overrides.antigravityAccountSelect ?? vi.fn(async () => pool),
+    antigravityAccountSkipAutoSwitch: overrides.antigravityAccountSkipAutoSwitch ?? vi.fn(async () => pool),
     antigravityAccountLogin: overrides.antigravityAccountLogin ?? vi.fn(async () => pool),
     antigravityAccountAuthSubmit: overrides.antigravityAccountAuthSubmit ?? vi.fn(async () => pool),
     antigravityAccountLoginCancel: overrides.antigravityAccountLoginCancel ?? vi.fn(async () => pool),
@@ -972,5 +974,162 @@ describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () 
     api.antigravityAccountsGet.mockResolvedValue({ ...pool, multiAccountSupported: true });
     await clickRefresh(container);
     expect(container.textContent).toContain('额度耗尽自动切号');
+  });
+});
+
+describe('AntigravityAccountsCard · 自动切号略过开关', () => {
+  const realSettings = useChatStore.getState().settings;
+
+  afterEach(async () => {
+    for (const root of roots.splice(0)) await act(async () => root.unmount());
+    useChatStore.setState({ settings: realSettings });
+  });
+
+  it('多账号模式下可切换 skipAutoSwitch 并显示「仅手动」徽标（bg-warn/15 + 静态 aria-label），异常已标槽可清除', async () => {
+    useChatStore.setState({ settings: { language: 'zh', antigravityCliPath: '', antigravityAutoSwitch: true } as never });
+    const multiPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com', skipAutoSwitch: true },
+        { slot: 3, isolated: true, configured: false, status: 'unverified' },
+        { slot: 4, isolated: true, configured: true, status: 'restricted' },
+        { slot: 5, isolated: true, configured: true, status: 'restricted', skipAutoSwitch: true },
+        { slot: 6, isolated: true, configured: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
+    let currentPool: AntigravityAccountPoolSnapshot = multiPool;
+    let rev = 1;
+    const skipMock = vi.fn(async (slot: number, skip: boolean) => {
+      currentPool = {
+        ...currentPool,
+        revision: ++rev,
+        accounts: currentPool.accounts.map((acc) => (acc.slot === slot ? { ...acc, skipAutoSwitch: skip || undefined } : acc)),
+      };
+      return currentPool;
+    });
+    mockApi({
+      antigravityAccountsGet: vi.fn(async () => currentPool),
+      antigravityAccountSkipAutoSwitch: skipMock,
+    });
+    const container = await mount();
+
+    const row1 = container.querySelector('[data-antigravity-slot="1"]')!;
+    const row2 = container.querySelector('[data-antigravity-slot="2"]')!;
+    const row3 = container.querySelector('[data-antigravity-slot="3"]')!;
+    const row4 = container.querySelector('[data-antigravity-slot="4"]')!;
+    const row5 = container.querySelector('[data-antigravity-slot="5"]')!;
+    const row6 = container.querySelector('[data-antigravity-slot="6"]')!;
+    const btn1 = row1.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    const btn2 = row2.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    const btn5 = row5.querySelector<HTMLButtonElement>('button[aria-label="自动切号时略过（仅手动切换）"]');
+    expect(btn1).not.toBeNull();
+    expect(btn2).not.toBeNull();
+    expect(btn5).not.toBeNull();
+    expect(btn1!.getAttribute('aria-pressed')).toBe('false');
+    expect(btn2!.getAttribute('aria-pressed')).toBe('true');
+    expect(btn2!.className).toContain('bg-warn/15');
+    expect(btn2!.className).not.toContain('bg-warn/12');
+    const badge2 = row2.querySelector('[data-antigravity-manual-only="2"]');
+    expect(badge2?.textContent).toBe('仅手动');
+    expect(badge2?.className).toContain('bg-warn/15');
+    expect(badge2?.className).not.toContain('bg-warn/12');
+    expect(row3.querySelector('button[aria-pressed]')).toBeNull();
+    expect(row4.querySelector('button[aria-pressed]')).toBeNull();
+    expect(row5.querySelector('[data-antigravity-manual-only="5"]')?.textContent).toBe('仅手动');
+    expect(btn5!.getAttribute('aria-pressed')).toBe('true');
+    expect(row6.querySelector('button[aria-pressed]')).toBeNull();
+
+    await act(async () => {
+      btn1!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(skipMock).toHaveBeenCalledWith(1, true);
+    await flush();
+    expect(row1.querySelector('[data-antigravity-manual-only="1"]')?.textContent).toBe('仅手动');
+
+    await act(async () => {
+      btn2!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(skipMock).toHaveBeenCalledWith(2, false);
+    await flush();
+    expect(row2.querySelector('[data-antigravity-manual-only="2"]')).toBeNull();
+    expect(btn2!.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      btn5!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(skipMock).toHaveBeenCalledWith(5, false);
+    await flush();
+    expect(row5.querySelector('[data-antigravity-manual-only="5"]')).toBeNull();
+    expect(row5.querySelector('button[aria-pressed]')).toBeNull();
+  });
+
+  it('单账号模式隐藏按钮与徽标；旧 preload 缺失接口隐藏按钮；在途 busy 禁用与失败告警保持原状态', async () => {
+    useChatStore.setState({ settings: { language: 'en', antigravityCliPath: '', antigravityAutoSwitch: true } as never });
+    const singlePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: false,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'solo@example.com', skipAutoSwitch: true },
+      ],
+    };
+    mockApi({ antigravityAccountsGet: vi.fn(async () => singlePool) });
+    const singleContainer = await mount();
+    expect(singleContainer.querySelector('button[aria-pressed]')).toBeNull();
+    expect(singleContainer.querySelector('[data-antigravity-manual-only="1"]')).toBeNull();
+
+    const multiPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'a1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'a2@example.com', skipAutoSwitch: true },
+      ],
+    };
+    const oldApi = {
+      antigravityAccountsGet: vi.fn(async () => multiPool),
+      antigravityAccountRefresh: vi.fn(async () => multiPool),
+      antigravityAccountSelect: vi.fn(async () => multiPool),
+      antigravityAccountLogin: vi.fn(async () => multiPool),
+      antigravityAccountAuthSubmit: vi.fn(async () => multiPool),
+      antigravityAccountLoginCancel: vi.fn(async () => multiPool),
+      antigravityAccountLogout: vi.fn(async () => multiPool),
+      antigravityAccountAdd: vi.fn(async () => multiPool),
+      antigravityAccountRemove: vi.fn(async () => multiPool),
+    };
+    Object.defineProperty(window, 'cyberslots', { value: oldApi, configurable: true });
+    const oldContainer = await mount();
+    expect(oldContainer.querySelector('button[aria-pressed]')).toBeNull();
+
+    const deferred = Promise.withResolvers<AntigravityAccountPoolSnapshot>();
+    const errSkip = vi.fn(() => deferred.promise);
+    mockApi({
+      antigravityAccountsGet: vi.fn(async () => multiPool),
+      antigravityAccountSkipAutoSwitch: errSkip,
+    });
+    const container = await mount();
+    const btn1 = container.querySelector<HTMLButtonElement>('[data-antigravity-slot="1"] button[aria-label="Skip in auto-switch (manual only)"]');
+    expect(btn1).not.toBeNull();
+    expect(container.querySelector('[data-antigravity-manual-only="2"]')?.textContent).toBe('Manual');
+    await act(async () => {
+      btn1!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(btn1!.disabled).toBe(true);
+    await act(async () => {
+      deferred.reject(new Error('skip failed'));
+      await Promise.resolve();
+    });
+    await flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('skip failed');
+    expect(container.querySelector('[data-antigravity-manual-only="1"]')).toBeNull();
+    expect(btn1!.disabled).toBe(false);
   });
 });

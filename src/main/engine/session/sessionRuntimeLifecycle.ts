@@ -95,6 +95,7 @@ export interface RuntimeLifecycleHost {
         | 'hasSlot'
         | 'isLoggedOut'
         | 'isSlotUsable'
+        | 'isAutoSwitchExcluded'
         | 'hasRestrictedSlot'
         | 'pickBalancedSlot'
         | 'pickUsableSlot'

@@ -64,6 +64,7 @@ export interface AccountFailoverHost {
   credentialsRefreshedSinceAuthRequired(slot: AntigravityAccountSlotId): boolean;
   onCredentialsRefreshed(slot: AntigravityAccountSlotId): void;
   isSlotUsable(slot: AntigravityAccountSlotId): boolean;
+  isAutoSwitchExcluded?(slot: AntigravityAccountSlotId): boolean;
   isLoggingIn(slot: AntigravityAccountSlotId): boolean;
   slotCooldownFor(slot: AntigravityAccountSlotId, channel: AntigravityQuotaModelChannel): number;
   channelCooldownFor(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): number;
@@ -190,7 +191,12 @@ export function pickUsableAntigravitySlot(
     activeRank: number;
   }> = [];
   for (const slot of host.managedSlots()) {
-    if (slot === options?.excludeSlot || !host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
+    if (
+      slot === options?.excludeSlot ||
+      host.isAutoSwitchExcluded?.(slot) ||
+      !host.isSlotUsable(slot) ||
+      host.isLoggingIn(slot)
+    ) continue;
     const knownQuota = host.knownQuota(slot);
     const catalogSupport = modelId
       ? antigravityCatalogSupportsModel(antigravityCatalogKeyForSlot(host.cliPath(), slot), modelId, cliVersion)
@@ -270,7 +276,12 @@ export function pickBalancedAntigravitySlot(
   }> = [];
 
   for (const slot of slots) {
-    if (slot === options?.excludeSlot || !host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
+    if (
+      slot === options?.excludeSlot ||
+      host.isAutoSwitchExcluded?.(slot) ||
+      !host.isSlotUsable(slot) ||
+      host.isLoggingIn(slot)
+    ) continue;
     if (modelId && (host.isModelKnownUnavailable(slot, modelId) || host.isSlotModelUnavailable?.(slot, modelId) === true)) {
       continue;
     }
@@ -560,6 +571,7 @@ function slotPassesCandidateFilter(
 ): { catalogSupport: ReturnType<typeof antigravityCatalogSupportsModel>; knownQuota: AntigravityAccountQuotaView | undefined } | undefined {
   if (host.isLoggedOut(slot) || !host.credentialIsolated(slot)) return undefined;
   if (host.restricted(slot) || !host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) return undefined;
+  if (host.isAutoSwitchExcluded?.(slot)) return undefined;
   if (host.authBlocked(slot) && !host.credentialsRefreshedSinceAuthRequired(slot)) return undefined;
   if (isSlotUnavailableForModel(host, slot, modelId)) return undefined;
   const cliVersion = host.expectedCliVersion?.();
@@ -587,6 +599,7 @@ function hasAnyOtherNonFreeCandidate(
     if (excluded.has(slot)) continue;
     if (host.isLoggedOut(slot) || !host.credentialIsolated(slot)) continue;
     if (host.restricted(slot) || !host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) continue;
+    if (host.isAutoSwitchExcluded?.(slot)) continue;
     if (host.authBlocked(slot) && !host.credentialsRefreshedSinceAuthRequired(slot)) continue;
     if (isSlotUnavailableForModel(host, slot, modelId)) continue;
     const cliVersion = host.expectedCliVersion?.();
@@ -718,6 +731,7 @@ export function pickPreTurnAntigravityFailover(
   for (const slot of host.managedSlots()) {
     if (slot === fromSlot || host.isLoggedOut(slot) || !host.credentialIsolated(slot)) continue;
     if (!host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) continue;
+    if (host.isAutoSwitchExcluded?.(slot)) continue;
     if (host.authBlocked(slot)) continue;
     if (isSlotUnavailableForModel(host, slot, modelId)) continue;
     const cliVersion = host.expectedCliVersion?.();
@@ -791,6 +805,7 @@ export async function evaluateAntigravityFailover(
     if (host.isDisposed()) return { kind: 'unconfirmed' };
     if (host.restricted(slot)) return { kind: 'restricted' };
     if (!host.hasStoredCredentials(slot) || host.isLoggingIn(slot)) continue;
+    if (host.isAutoSwitchExcluded?.(slot)) continue;
     if (host.authBlocked(slot)) {
       if (host.credentialsRefreshedSinceAuthRequired(slot)) host.onCredentialsRefreshed(slot);
       else continue;
@@ -854,7 +869,12 @@ export async function evaluateAntigravityFailover(
   for (const { slot } of candidates) {
     if (host.isDisposed()) return { kind: 'unconfirmed' };
     if (hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
-    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot) || isSlotUnavailableForModel(host, slot, modelId)) {
+    if (
+      host.isAutoSwitchExcluded?.(slot) ||
+      !host.isSlotUsable(slot) ||
+      host.isLoggingIn(slot) ||
+      isSlotUnavailableForModel(host, slot, modelId)
+    ) {
       continue;
     }
     const catalogKey = antigravityCatalogKeyForSlot(host.cliPath(), slot);
@@ -873,7 +893,7 @@ export async function evaluateAntigravityFailover(
     const candidate = await host.queryAccount(slot, true);
     if (host.isDisposed()) return { kind: 'unconfirmed' };
     if (candidate.status === 'restricted' || hasAnyRestrictedSlot(host)) return { kind: 'restricted' };
-    if (!host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
+    if (host.isAutoSwitchExcluded?.(slot) || !host.isSlotUsable(slot) || host.isLoggingIn(slot)) continue;
     if (candidate.status !== 'ready') {
       if (candidate.status === 'error' || candidate.status === 'unknown') {
         sawCandidateUnconfirmed = true;
@@ -917,7 +937,12 @@ export async function evaluateAntigravityFailover(
   const afterNow = host.now();
   const afterCliVersion = host.expectedCliVersion?.();
   const usableFreeFallbacks = freeFallbacks.filter((f) => {
-    if (!host.isSlotUsable(f.slot) || host.isLoggingIn(f.slot) || isSlotUnavailableForModel(host, f.slot, modelId)) {
+    if (
+      host.isAutoSwitchExcluded?.(f.slot) ||
+      !host.isSlotUsable(f.slot) ||
+      host.isLoggingIn(f.slot) ||
+      isSlotUnavailableForModel(host, f.slot, modelId)
+    ) {
       return false;
     }
     if (host.slotCooldownFor(f.slot, channel) > afterNow) return false;

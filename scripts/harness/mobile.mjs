@@ -85,6 +85,22 @@ async function waitHttp(url, timeoutMs = 30_000) {
   throw new Error(`Mobile PWA did not become ready: ${url}`);
 }
 
+/**
+ * 复用既有 Vite 前的探活。满载 CI runner 上首次请求可能超过单次 2s 超时，
+ * 单次探测会把健康服务误判成死亡并白白重启（2026-12-27 Windows shard 1 连续 attach 用例失败）。
+ */
+const REUSE_PROBE_TIMEOUT_MS = 15_000;
+
+async function probeReusableVite(url, timeoutMs = REUSE_PROBE_TIMEOUT_MS) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const response = await fetch(url, { signal: AbortSignal.timeout(2000) }).catch(() => undefined);
+    if (response?.ok) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(250);
+  }
+}
+
 async function lanSpkiFingerprint(paths) {
   const pem = await readFile(join(paths.userdata, 'remote-lan', 'cert.pem'), 'utf8');
   const certificate = new X509Certificate(pem);
@@ -202,10 +218,16 @@ export async function mobileUp({ profile = 'default', screenshot = true, pair = 
     if (current !== existing.viteIdentity) {
       throw new Error(`inconclusive: mobile Vite ${existing.vitePid} identity mismatch`);
     }
-    const alive = await fetch(existing.url, { signal: AbortSignal.timeout(2000) }).catch(() => undefined);
-    if (alive?.ok && !pair && !onPage && !screenshot && !existing.deviceId) return { ...existing, attached: true, paired: false, screenshot: null };
-    if (alive?.ok) reuseVite = existing;
-    else await stopVite(existing.vitePid, existing.viteIdentity);
+    const alive = await probeReusableVite(existing.url);
+    if (alive) {
+      if (!pair && !onPage && !screenshot && !existing.deviceId) return { ...existing, attached: true, paired: false, screenshot: null };
+      reuseVite = existing;
+    } else {
+      console.error(`[mobile] reuse rejected: Vite ${existing.vitePid} did not answer ${existing.url} within ${REUSE_PROBE_TIMEOUT_MS}ms; restarting on a fresh port`);
+      await stopVite(existing.vitePid, existing.viteIdentity);
+    }
+  } else if (existing?.vitePid) {
+    console.error(`[mobile] reuse rejected: recorded Vite ${existing.vitePid} is not running; starting a fresh one`);
   }
 
   const desktopInstance = (pair || existing?.deviceId) ? await readLiveInstance(paths, { rendererReady: true }) : undefined;
