@@ -505,7 +505,7 @@ describe('OmpRuntimeSync.setThinkingLevelLive', () => {
       emitFrame: () => undefined,
       turnId: () => 1,
       windows: () => ({ engine: 0, fallback: 0 }),
-      refreshUsage: () => undefined,
+      refreshUsage: () => Promise.resolve(undefined),
     });
     const sync = new OmpRuntimeSync({
       emitFrame: () => undefined,
