@@ -9,11 +9,13 @@ import { useEscClose } from '../hooks/useEscClose';
 import { isEditableTarget } from '../shortcuts';
 
 import type { EngineId, PartialEngineMap, WorkspaceInfo } from '@shared/types';
+import { ACP_MANIFEST, isCustomAcpEngine } from '@shared/engines';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { deriveProjects } from '@shared/projects';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
+import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../store/customAcpStore';
 import { useRaceStore } from '../store/raceStore';
 import { useXAgentStore } from '../store/xagentStore';
 import { engineHintTooltip, enginePseudoWsKey, useLang, useT } from '../i18n';
@@ -65,7 +67,19 @@ export default function NewSessionView(): JSX.Element {
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   // 列表顺序跟随设置 engineOrder；默认选中排序首位引擎。
   const engineOrder = useEngineOrder();
+  const customAcpSnapshot = useCustomAcpStore((s) => s.snapshot);
+  const enabledCustomAcpProfiles = useMemo(
+    () => selectEnabledCustomAcpProfiles(customAcpSnapshot),
+    [customAcpSnapshot],
+  );
   const [engine, setEngine] = useState<EngineId>(engineOrder[0] ?? 'codex');
+  const [selectedCustomAcpId, setSelectedCustomAcpId] = useState<string | null>(null);
+  const [showAllCustomAcp, setShowAllCustomAcp] = useState(false);
+  const isCustomAcpSelected = isCustomAcpEngine(engine);
+  const selectedCustomAcpProfile = useMemo(
+    () => (selectedCustomAcpId ? enabledCustomAcpProfiles.find((p) => p.id === selectedCustomAcpId) ?? null : null),
+    [enabledCustomAcpProfiles, selectedCustomAcpId],
+  );
   // dsh 模式：会话级临时覆盖（'' = 跟随设置默认 → dsh 侧默认）。仅 engine==='dsh' 时呈现。
   const [agentPreset, setAgentPreset] = useState<string>('');
   // 未配置时的「实际会用什么」：dsh 清单的 isDefault 项（拿不到则回落通用文案）。
@@ -134,12 +148,12 @@ export default function NewSessionView(): JSX.Element {
         if (isEditableTarget(e.target)) return;
         if (creating || nonGitConfirm) return;
         e.preventDefault();
-        void start(externalProjectTarget.cwd, undefined, worktreeOn, externalProjectTarget.name);
+        void start(externalProjectTarget.cwd, undefined, isCustomAcpSelected ? false : worktreeOn, externalProjectTarget.name);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine]);
+  }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine, isCustomAcpSelected, selectedCustomAcpId]);
 
   const handleWorktreeToggle = (val: boolean): void => {
     setWorktreeOn(val);
@@ -167,6 +181,10 @@ export default function NewSessionView(): JSX.Element {
   const [engineRowWidth, setEngineRowWidth] = useState<number | null>(null);
 
   useLayoutEffect(() => {
+    if (isCustomAcpEngine(engine)) {
+      setPill(null);
+      return;
+    }
     const el = tabRefs.current[engine];
     if (!el) return;
     setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
@@ -223,13 +241,32 @@ export default function NewSessionView(): JSX.Element {
       window.removeEventListener('resize', update);
     };
   }, [dshCatalog]);
-  // 探测结果到达后，若当前选中引擎未安装 → 自动切到首个可用引擎，
-  // 避免默认选中一个置灰项导致建会话必败。
+  // 探测结果到达后，若当前选中引擎未安装或自定义 ACP 配置被禁用/删除 → 自动回落到首个可用目标。
   useEffect(() => {
+    if (isCustomAcpEngine(engine)) {
+      if (selectedCustomAcpId && enabledCustomAcpProfiles.some((p) => p.id === selectedCustomAcpId)) return;
+      if (enabledCustomAcpProfiles[0]) {
+        setSelectedCustomAcpId(enabledCustomAcpProfiles[0].id);
+        return;
+      }
+      const firstBuiltin = engineOrder.find((id) => availability?.[id]) ?? engineOrder[0];
+      if (firstBuiltin) {
+        setEngine(firstBuiltin);
+        setSelectedCustomAcpId(null);
+      }
+      return;
+    }
     if (!availability || availability[engine]) return;
     const first = engineOrder.find((id) => availability[id]);
-    if (first) setEngine(first);
-  }, [availability, engine, engineOrder]);
+    if (first) {
+      setEngine(first);
+      return;
+    }
+    if (enabledCustomAcpProfiles[0]) {
+      setEngine(ACP_MANIFEST.id);
+      setSelectedCustomAcpId(enabledCustomAcpProfiles[0].id);
+    }
+  }, [availability, engine, engineOrder, selectedCustomAcpId, enabledCustomAcpProfiles]);
 
   // 选中 dsh 时按需拉取模式清单（本页是模式下拉的唯一入口，但目录只在
   // 设置页/会话内/赛马面板被拉过 —— 漏这一步则新建页下拉恒空，用户「选不了模式」）。
@@ -256,20 +293,28 @@ export default function NewSessionView(): JSX.Element {
     label?: string,
   ): Promise<void> => {
     setError(null);
+    const effectiveWorktree = !isCustomAcpSelected && Boolean(worktree);
+    if (isCustomAcpSelected && !selectedCustomAcpProfile) {
+      setError(t('customAcpEmpty'));
+      return;
+    }
     try {
       await createSession({
         engine,
         cwd,
         workspaceId,
+        ...(isCustomAcpSelected && selectedCustomAcpProfile
+          ? { customAcpEngineId: selectedCustomAcpProfile.id }
+          : {}),
         // dsh 模式（会话级临时覆盖，不写回设置）：留空则由主进程按
         // engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
         ...(engineSupportsAgentPreset(engine) && agentPreset ? { agentPreset } : {}),
-        ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
+        ...(effectiveWorktree ? { worktree: { mode: 'new' as const } } : {}),
       });
       setExternalProjectTarget(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (worktree && (msg.includes('NOT_GIT') || msg.includes('not a git repository'))) {
+      if (effectiveWorktree && (msg.includes('NOT_GIT') || msg.includes('not a git repository'))) {
         setNonGitConfirm({
           cwd,
           workspaceId,
@@ -303,8 +348,9 @@ export default function NewSessionView(): JSX.Element {
 
   const projects = useProjects();
   // 全引擎未装（04-48）：跳过了首启引导的用户在落地页仍有常驻出口 ——
-  // 探测未返回（null）不算，避免探测慢时误报。
-  const allMissing = !!availability && !engineOrder.some((id) => availability[id]);
+  // 探测未返回（null）不算，避免探测慢时误报；已启用自定义 ACP 时也不算全未装。
+  const allMissing =
+    !!availability && !engineOrder.some((id) => availability[id]) && enabledCustomAcpProfiles.length === 0;
   const readyEngineCount = useMemo(
     () => (availability ? engineOrder.filter((id) => availability[id]).length : 0),
     [availability, engineOrder],
@@ -361,7 +407,10 @@ export default function NewSessionView(): JSX.Element {
                   data-active={engine === id}
                   aria-disabled={unavailable}
                   onClick={() => {
-                    if (!unavailable) setEngine(id);
+                    if (!unavailable) {
+                      setEngine(id);
+                      setSelectedCustomAcpId(null);
+                    }
                   }}
                   className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
                     ? 'cursor-not-allowed text-ink-faint opacity-40'
@@ -381,6 +430,45 @@ export default function NewSessionView(): JSX.Element {
             );
           })}
         </div>
+        {/* 已启用的自定义 ACP 引擎轻量扩展行（超过 4 个自动折叠，遵守 D1/D2 无套娃框） */}
+        {enabledCustomAcpProfiles.length > 0 && (
+          <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1.5">
+            {(showAllCustomAcp ? enabledCustomAcpProfiles : enabledCustomAcpProfiles.slice(0, 4)).map((profile) => {
+              const active = isCustomAcpSelected && selectedCustomAcpId === profile.id;
+              return (
+                <Tip key={profile.id} content={profile.command}>
+                  <button
+                    type="button"
+                    data-active={active}
+                    onClick={() => {
+                      setEngine(ACP_MANIFEST.id);
+                      setSelectedCustomAcpId(profile.id);
+                    }}
+                    className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] transition ${
+                      active
+                        ? 'bg-bg font-semibold text-ink shadow-sm ring-1 ring-accent/40'
+                        : 'bg-bg-panel/80 text-ink-soft hover:bg-bg-hover hover:text-ink'
+                    }`}
+                  >
+                    <EngineIcon engine={ACP_MANIFEST.id} customIcon={profile.icon} size={13} />
+                    <span className="max-w-[140px] truncate">{profile.label}</span>
+                  </button>
+                </Tip>
+              );
+            })}
+            {enabledCustomAcpProfiles.length > 4 && (
+              <button
+                type="button"
+                onClick={() => setShowAllCustomAcp((v) => !v)}
+                className="rounded-full bg-bg-panel/60 px-2.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                {showAllCustomAcp
+                  ? t('close')
+                  : t('customAcpMoreProfiles', { n: enabledCustomAcpProfiles.length - 4 })}
+              </button>
+            )}
+          </div>
+        )}
         {/* dsh 模式手风琴展开区：采用 CSS Grid 0fr ↔ 1fr 优雅单向向下推移后续内容，
             顶部引擎选择器绝对纹丝不动（0px 晃动）。 */}
         <div
@@ -469,8 +557,8 @@ export default function NewSessionView(): JSX.Element {
           </div>
         </div>
       </div>
-      {/* 隔离 worktree 设置行：对齐手机端卡片宽度（max-w-[504px]），
-          主副标题结构化排版，与下方三卡片左右边缘绝对同轴对齐，消除孤儿小按钮突兀感 */}
+      {/* 隔离 worktree 设置行：自定义 ACP 首期不支持 Worktree 隔离，选中时隐藏 */}
+      {!isCustomAcpSelected && (
       <div
         data-testid="worktree-toggle-row"
         onClick={() => handleWorktreeToggle(!worktreeOn)}
@@ -503,6 +591,7 @@ export default function NewSessionView(): JSX.Element {
           <Toggle checked={worktreeOn} onChange={handleWorktreeToggle} />
         </div>
       </div>
+      )}
 
       {externalProjectTarget ? (
         <div className="view-enter flex w-full max-w-[480px] flex-col items-center gap-4">
@@ -555,7 +644,11 @@ export default function NewSessionView(): JSX.Element {
               ) : (
                 <Sparkles size={15} />
               )}
-              <span>{t('startConversationWith', { engine: ENGINE_LABELS[engine] })}</span>
+              <span>
+                {t('startConversationWith', {
+                  engine: isCustomAcpSelected && selectedCustomAcpProfile ? selectedCustomAcpProfile.label : ENGINE_LABELS[engine],
+                })}
+              </span>
             </button>
 
             <div className="flex items-center gap-1.5 text-[11.5px] text-ink-faint">
@@ -736,7 +829,11 @@ export default function NewSessionView(): JSX.Element {
           <BrandSpinner size={14} color="var(--accent)" />{' '}
           {creatingWorktree
             ? t('worktreePreparing')
-            : `${t('startingEngine')} ${ENGINE_LABELS[creatingEngine ?? engine]} …`}
+            : `${t('startingEngine')} ${
+                isCustomAcpSelected && selectedCustomAcpProfile
+                  ? selectedCustomAcpProfile.label
+                  : ENGINE_LABELS[creatingEngine ?? engine]
+              } …`}
         </div>
       )}
       {error && <div className="max-w-lg rounded-lg bg-err/10 px-4 py-2 text-ui text-err">{error}</div>}

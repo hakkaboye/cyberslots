@@ -305,10 +305,10 @@ describe('HarnessIsolationPolicy', () => {
   });
 });
 
-describe('8 引擎隔离矩阵', () => {
+describe('全引擎隔离矩阵', () => {
   it('覆盖全部引擎并剥离进程环境凭据', () => {
     expect(Object.keys(ENGINE_ISOLATION_MATRIX).sort()).toEqual(
-      ['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi'].sort(),
+      ['acp', 'antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi'].sort(),
     );
     const env = sanitizedHarnessEnv({ PATH: '/bin', OPENAI_API_KEY: 'secret', CODEBUDDY_AUTH_TOKEN: 'secret', SAFE: '1' });
     expect(env).toEqual({ PATH: '/bin', SAFE: '1' });

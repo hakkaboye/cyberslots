@@ -1,4 +1,5 @@
 import type { AntigravityConfigSnapshot } from './antigravity';
+import type { AcpAggregateConfigSnapshot } from './customAcp';
 import type { ProbeFreshnessState } from './engineAuth';
 import type {
   ClaudeConfigSnapshot,
@@ -19,4 +20,6 @@ export interface EngineConfigsSnapshot {
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
   pi: PiConfigSnapshot;
+  /** 叠加于 readEngineConfigs 的自定义 ACP 聚合摘要（不占内置 EngineProbeStore 槽位）。 */
+  acp?: AcpAggregateConfigSnapshot;
 }

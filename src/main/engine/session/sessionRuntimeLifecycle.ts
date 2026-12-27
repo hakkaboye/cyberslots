@@ -2,6 +2,12 @@ import { mkdirSync } from 'node:fs';
 import { mkdir as mkdirAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 
+import { isCustomAcpEngine } from '@shared/engines';
+import {
+  assertCustomAcpReadyForRuntime,
+  ensureSessionStartTrust,
+  isLiveNonResumableCustomAcp,
+} from './sessionCustomAcpGuards';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
@@ -196,10 +202,10 @@ export interface RuntimeLifecycleHost {
     markOwnership: (wt: SessionWorktree, owner: { sessionId: string; engine: EngineId }) => Promise<void>;
   };
   readonly trust: {
-    isTrusted: (engine: EngineId, cwd: string) => Promise<{ trusted: boolean }>;
-    confirm: (engine: EngineId, cwd: string) => Promise<unknown>;
+    isTrusted: (engine: EngineId, cwd: string, profileId?: string) => Promise<{ trusted: boolean }>;
+    confirm: (engine: EngineId, cwd: string, profileId?: string) => Promise<unknown>;
   };
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
   isMissingResumeTarget: (engine: EngineId, engineSessionId: string, cwd?: string) => boolean;
   matchesLiveSessionRef: (engine: EngineId, cwd: string, priorId: string, newId: string) => boolean;
   supportsModelNotFoundHeal: (engine: EngineId) => boolean;
@@ -337,6 +343,8 @@ export class SessionRuntimeLifecycle {
     const s = this.host.sessions.get(sessionId);
     if (!s || !isKnownEngineId(s.meta.engine)) return 'skipped';
     if (s.adapter) return 'already-resident';
+    // 自定义 ACP 跳过后台冷启：仅首条用户消息触发按需启动（避免未信任/不可恢复会话在预热期折成 failed）。
+    if (isCustomAcpEngine(s.meta.engine)) return 'skipped';
     if (isWarmUpBlockedByModelFailures(s, this.host.supportsModelNotFoundHeal(s.meta.engine))) {
       return 'skipped';
     }
@@ -397,6 +405,7 @@ export class SessionRuntimeLifecycle {
         ),
       );
     }
+    assertCustomAcpReadyForRuntime(s.meta, Boolean(s.adapter));
     const startTs = Date.now();
     // 在任何 await / 排队之前捕获代际与关闭态边界，防等待 StartGate 期间会话被 close 后仍把旧启动拉起。
     const enqueueSnapshot = captureStartEnqueueSnapshot(s);
@@ -421,10 +430,14 @@ export class SessionRuntimeLifecycle {
         }
         throw err;
       }
-      if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await this.host.trust.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
-        if (this.host.settings.get().workspaceAutoTrust) await this.host.trust.confirm(s.meta.engine, s.meta.cwd);
-        else throw this.host.createUntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
-      }
+      await ensureSessionStartTrust({
+        meta: s.meta,
+        isScratchChatDir: this.isScratchChatDir(s.meta),
+        workspaceAutoTrust: this.host.settings.get().workspaceAutoTrust,
+        isTrusted: (eng, cwd, pid) => this.host.trust.isTrusted(eng, cwd, pid),
+        confirm: (eng, cwd, pid) => this.host.trust.confirm(eng, cwd, pid),
+        createUntrustedError: (eng, cwd, pid) => this.host.createUntrustedWorkspaceError(eng, cwd, pid),
+      });
       if (!this.startEnqueueCurrent(s, enqueueSnapshot)) {
         log.info('session', 'engine runtime start cancelled during preflight', {
           sessionId: s.meta.id,
@@ -984,6 +997,8 @@ export class SessionRuntimeLifecycle {
   canSuspendAdapter(s: LiveSession, ignoreDesktopFocus = false): boolean {
     if (!s.adapter || s.starting) return false;
     if (s.meta.status !== 'idle') return false;
+    // 非可恢复自定义 ACP 活会话豁免空闲驱逐，防止按 LRU 回收后用户正在使用的对话被永久锁成只读（P1-4）。
+    if (isLiveNonResumableCustomAcp(s.meta)) return false;
     const id = s.meta.id;
     if (!ignoreDesktopFocus && this.host.isDesktopActiveSession?.(id) === true) return false;
     if (this.handshakes.isStartingOrHandovering(id)) return false;

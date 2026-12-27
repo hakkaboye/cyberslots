@@ -33,6 +33,7 @@ function allFalseAvailability(overrides: Partial<EngineMap<boolean>> = {}): Engi
     dsh: false,
     pi: false,
     antigravity: false,
+    acp: false,
     ...overrides,
   };
 }

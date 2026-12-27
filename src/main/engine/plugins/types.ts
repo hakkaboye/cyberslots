@@ -6,6 +6,7 @@ import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId } from '@
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import type { EngineTier } from '@shared/engineTiers';
+import type { CustomAcpProbeResult } from '@shared/customAcp';
 import type {
   AntigravityCatalogSnapshot,
   ClaudeSkillProposalsProbeResult,
@@ -313,4 +314,9 @@ export interface MainEnginePlugin<Id extends EngineId = EngineId> extends Engine
   /** 删除不再被其他会话共享的 sidechat 专属原生转录副本。 */
   readonly removeUnsharedSidechatTranscript?: SidechatTranscriptRemover;
   readonly probeSkillProposals?: (settings: AppSettings, force?: boolean) => Promise<ClaudeSkillProposalsProbeResult>;
+  readonly probeCustomAcp?: (
+    profileId: string,
+    mode: 'handshake' | 'session',
+    cwd?: string,
+  ) => Promise<CustomAcpProbeResult>;
 }

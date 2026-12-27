@@ -5,12 +5,16 @@
  *  2. 8/8 `*WireDecoder.ts` 均有真实生产 import（非 test 文件引用），无死 façade；
  *  3. `codex` 不再在方言目录 `codex/dialect/` 外保留 `KNOWN_IGNORED_*` 开关表。
  */
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { CustomAcpProfileStore } from '../../config/customAcpProfileStore';
+import { CustomAcpAdapter } from '../acp-custom/CustomAcpAdapter';
 import { asDialectCensusAware, type FacetedEngineAdapter } from '../EngineAdapter';
 import { setProtocolIssueObserver, type ProtocolIssue } from './protocolIssue';
 import { createAntigravityHarness } from '../antigravity/fixtures/fakeAgent';
@@ -50,11 +54,11 @@ afterEach(async () => {
   await Promise.all(cleanups.splice(0).map((fn) => fn().catch(() => undefined)));
 });
 
-describe('P1.1 / P1.2: 8/8 dialect census, unknown-frame issue, and WireDecoder production wiring', () => {
-  it('all 8 *WireDecoder.ts modules have at least one production import and codex has no duplicate catalog outside dialect/', () => {
+describe('P1.1 / P1.2: 9/9 dialect census, unknown-frame issue, and WireDecoder production wiring', () => {
+  it('all 9 *WireDecoder.ts modules have at least one production import and codex has no duplicate catalog outside dialect/', () => {
     const prodFiles = collectProdFiles(ENGINE_ROOT);
     const wireDecoders = prodFiles.filter((file) => /WireDecoder\.ts$/u.test(file));
-    expect(wireDecoders.length).toBe(8);
+    expect(wireDecoders.length).toBe(9);
 
     for (const decoderPath of wireDecoders) {
       const base = basename(decoderPath, '.ts');
@@ -166,5 +170,65 @@ describe('P1.1 / P1.2: 8/8 dialect census, unknown-frame issue, and WireDecoder 
     await piAdapter.start();
     piChannel.emit({ type: 'future_pi_probe_event', probe: 1 });
     assertCensus(piAdapter, 'pi', 'future_pi_probe_event');
+
+    // 9. acp (custom ACP)
+    const acpDir = mkdtempSync(join(tmpdir(), 'acp-dialect-test-'));
+    const acpStore = new CustomAcpProfileStore({ dataDir: () => acpDir });
+    await acpStore.upsert({
+      id: 'dialect-probe-acp',
+      label: 'Dialect Probe ACP',
+      enabled: true,
+      command: process.execPath,
+      args: [],
+    });
+    const acpStdin = new PassThrough();
+    const acpStdout = new PassThrough();
+    let acpBuf = '';
+    acpStdin.on('data', (chunk: Buffer) => {
+      acpBuf += chunk.toString('utf8');
+      for (let idx = acpBuf.indexOf('\n'); idx >= 0; idx = acpBuf.indexOf('\n')) {
+        const line = acpBuf.slice(0, idx).trim();
+        acpBuf = acpBuf.slice(idx + 1);
+        if (!line) continue;
+        const req = JSON.parse(line) as { id?: number; method?: string };
+        if (req.method === 'initialize') {
+          acpStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (req.method === 'session/new') {
+          acpStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'acp-sess-1' } })}\n`);
+        } else if (req.method === 'session/prompt') {
+          acpStdout.write(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 'acp-sess-1', update: { sessionUpdate: 'future_acp_probe_event', probe: 1 } },
+            })}\n`,
+          );
+          acpStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`);
+        }
+      }
+    });
+    const acpAdapter = new CustomAcpAdapter(
+      {
+        profileId: 'dialect-probe-acp',
+        cwd: acpDir,
+        store: acpStore,
+        createTransport: () => ({
+          stdin: acpStdin,
+          stdout: acpStdout,
+          dispose: async () => {
+            acpStdin.end();
+            acpStdout.end();
+          },
+        }),
+      },
+      () => undefined,
+    );
+    cleanups.push(async () => {
+      await acpAdapter.dispose();
+      rmSync(acpDir, { recursive: true, force: true });
+    });
+    await acpAdapter.start();
+    await acpAdapter.prompt('hi');
+    assertCensus(acpAdapter, 'acp', 'future_acp_probe_event');
   });
 });

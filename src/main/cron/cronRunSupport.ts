@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:
 import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { isSafeCronTaskId, safeCronTaskIdOrNull, sanitizeCronTaskId } from '@shared/cronTaskId';
@@ -61,7 +62,9 @@ export function normalizeCronEngine(
     log.info('cron', 'legacy omp-rpc engine migrated to omp', { taskId: task.id, name: task.name, field, phase });
     return 'omp';
   }
-  if (typeof value === 'string' && Object.hasOwn(ENGINE_LABELS, value)) return value as EngineId;
+  if (typeof value === 'string' && Object.hasOwn(ENGINE_LABELS, value) && !isCustomAcpEngine(value)) {
+    return value as EngineId;
+  }
   if (value !== undefined && value !== null && value !== '') {
     log.warn('cron', 'invalid engine value dropped', {
       taskId: task.id,

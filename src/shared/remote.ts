@@ -120,6 +120,8 @@ export type {
   TerminalSelection,
   WebDebugCard,
 };
+import { isCustomAcpEngine } from './engines';
+import type { CustomAcpProfileIcon, CustomAcpTargetState } from './customAcp';
 import type { AntigravityAccountSlotId } from './antigravity';
 import type {
   RaceAdoptStrategy,
@@ -453,17 +455,25 @@ export interface RemotePushDeviceView {
   lastSeenAt?: number;
 }
 
-/** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat/隐藏派生子会话。 */
-export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'>): boolean {
+/** 桌面侧栏/项目可见会话：不含归档/赛马角色/sidechat/隐藏派生子会话（保留 custom-acp）。 */
+export function isDesktopSessionVisible(
+  m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'>,
+): boolean {
   return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent';
 }
 
-/** 事件推送可见性 = 非归档、非赛马、非隐藏派生子会话（**放行 sidechat 分支**）。sidechat 不进
- *  手机会话列表（防幻影条目），但手机 SideChatOverlay 需要它的 stream /
- *  invalidate / turnEnded / runtime 事件 —— 仅供事件门槛使用，列表投影
- *  仍用 isRemoteVisible。 */
-export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId' | 'derivedKind'>): boolean {
-  return !m.archived && !m.raceId && m.derivedKind !== 'xagent';
+/** 手机可见会话 = 桌面侧栏普通内置引擎会话，不含归档/赛马角色/sidechat/隐藏派生子会话与 Phase 1 custom-acp。 */
+export function isRemoteVisible(
+  m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'> & { engine?: EngineId | string },
+): boolean {
+  return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent' && !isCustomAcpEngine(m.engine);
+}
+
+/** 事件推送可见性 = 非归档、非赛马、非隐藏派生子会话且非 Phase 1 custom-acp（**放行 sidechat 分支**）。 */
+export function isRemoteEventVisible(
+  m: Pick<SessionMeta, 'archived' | 'raceId' | 'derivedKind'> & { engine?: EngineId | string },
+): boolean {
+  return !m.archived && !m.raceId && m.derivedKind !== 'xagent' && !isCustomAcpEngine(m.engine);
 }
 
 /** 模型展示黑名单是否真的变了。集合顺序不参与比较，避免无意义地重推全部会话 runtime。 */
@@ -792,6 +802,9 @@ export interface SessionSummary {
   antigravityAccountSlot?: AntigravityAccountSlotId;
   /** 会话级绑定的 Codex Provider ID（缺省跟随 ~/.codex/config.toml 默认）。 */
   codexProviderId?: string;
+  customAcpEngineLabel?: string;
+  customAcpEngineIcon?: CustomAcpProfileIcon;
+  customAcpTargetState?: CustomAcpTargetState;
   unread?: boolean;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
@@ -837,6 +850,8 @@ export type SafeSessionMeta = Pick<
   | 'agentPreset'
   | 'antigravityAccountSlot'
   | 'codexProviderId'
+  | 'customAcpEngineLabel'
+  | 'customAcpEngineIcon'
   | 'status'
   | 'createdAt'
   | 'updatedAt'
@@ -858,6 +873,7 @@ export type SafeSessionMeta = Pick<
   worktreeEntries?: { path: string; sourceRepo: string }[];
   /** 只读策略视图（sidechat 分支锁定只读；普通会话 read-write）。 */
   readOnlyPolicy?: SessionReadOnlyPolicyView;
+  customAcpTargetState?: CustomAcpTargetState;
 };
 
 /** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
@@ -2723,7 +2739,7 @@ export interface WebPushStatus {
 
 export interface SessionLocateResult {
   found: boolean;
-  reason?: 'archived' | 'race' | 'sidechat';
+  reason?: 'archived' | 'race' | 'sidechat' | 'unsupported-engine';
 }
 
 export interface PublicEngineDefaults {

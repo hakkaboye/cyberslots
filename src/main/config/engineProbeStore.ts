@@ -10,7 +10,7 @@
  *  - 全部可变状态收口在 `createEngineProbeStore()` 闭包内，避免顶层无界 Map（perf-hygiene P7）。
  */
 
-import { ENGINE_IDS } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import type { EngineConfigsSnapshot, EngineId } from '@shared/types';
 import { createLatestWinsGate, type LatestWinsToken } from '../util/concurrency';
 
@@ -130,14 +130,14 @@ interface InternalInFlight {
   readonly promise: Promise<EngineProbeLoadResult>;
 }
 
-const VALID_ENGINE_ID_SET: ReadonlySet<EngineId> = new Set(ENGINE_IDS);
+const VALID_ENGINE_ID_SET: ReadonlySet<EngineId> = new Set(BUILT_IN_ENGINE_IDS);
 
 function cellKey(tier: EngineProbeTier, engine: EngineId): string {
   return `${tier}\0${engine}`;
 }
 
 function normalizeEngines(engines?: readonly EngineId[]): EngineId[] {
-  if (!engines) return [...ENGINE_IDS];
+  if (!engines) return [...BUILT_IN_ENGINE_IDS];
   const seen = new Set<EngineId>();
   const out: EngineId[] = [];
   for (const id of engines) {
@@ -240,7 +240,7 @@ export function createEngineProbeStore(): EngineProbeStore {
       let newestStoredAt = Number.NEGATIVE_INFINITY;
       let maxRevision = -1;
       let commonConfigKey: string | undefined;
-      for (const id of ENGINE_IDS) {
+      for (const id of BUILT_IN_ENGINE_IDS) {
         const cell = tierCells[id];
         if (!cell) return undefined;
         if (filter?.configKey !== undefined && cell.configKey !== filter.configKey) return undefined;
@@ -410,7 +410,7 @@ export function createEngineProbeStore(): EngineProbeStore {
       storeRevision += 1;
       cells[tier] = {};
       removeInFlightsMatching((entry) => entry.tier === tier);
-      for (const id of ENGINE_IDS) gate.invalidate(cellKey(tier, id));
+      for (const id of BUILT_IN_ENGINE_IDS) gate.invalidate(cellKey(tier, id));
     },
 
     invalidateEngine(engine: EngineId): void {

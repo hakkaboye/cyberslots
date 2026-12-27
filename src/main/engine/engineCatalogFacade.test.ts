@@ -6,6 +6,7 @@ import {
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, DshCatalog, EngineConfigsSnapshot, EngineId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { SettingsStore } from '../config/settings';
 
 const mockReadEngineConfigs = vi.fn();
@@ -129,7 +130,9 @@ describe('engineCatalogFacade', () => {
     expect(mockReadEngineConfigs).toHaveBeenCalledTimes(3);
 
     const avail = await listAvailableEngines(false, settings);
-    expect(avail.map((a) => a.id)).toEqual(settings.get().engineOrder);
+    expect(avail.map((a) => a.id)).toEqual(
+      settings.get().engineOrder.filter((id) => !isCustomAcpEngine(id)),
+    );
   });
 
   it('caches settings catalog for 60s and coalesces concurrent misses', async () => {

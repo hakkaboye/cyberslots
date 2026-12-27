@@ -41,6 +41,7 @@ const MODEL_EFFECT_KEYS: Record<ModelSwitchEffect, MobileMsgKey> = {
 
 const PERM_EFFECT_KEYS: Record<PermissionSwitchEffect, MobileMsgKey> = {
   live: 'settingEffectPermLive',
+  'live-allow-once': 'settingEffectPermAcp',
   'live-pending': 'settingEffectPermLivePending',
   'omp-yolo': 'settingEffectPermOmpYolo',
   'turn-end': 'settingEffectPermTurnEnd',

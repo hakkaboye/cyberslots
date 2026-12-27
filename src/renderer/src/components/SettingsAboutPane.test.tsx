@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppUpdateState } from '@shared/appUpdate';
 import { formatBuildTime } from '@shared/dates';
-import { ENGINE_IDS } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS } from '@shared/types';
 import { setI18nLang } from '../i18nLang';
 import { useAppUpdateStore } from '../store/appUpdateStore';
@@ -43,7 +43,7 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   useChatStore.setState({
-    settings: { engineOrder: [...ENGINE_IDS] } as never,
+    settings: { engineOrder: [...BUILT_IN_ENGINE_IDS] } as never,
     shellView: { kind: 'settings' },
     onboardingOpen: false,
     engineAvailability: {
@@ -55,6 +55,7 @@ beforeEach(() => {
       dsh: false,
       pi: false,
       antigravity: true,
+      acp: false,
     },
     refreshEngineConfigs: vi.fn(async () => undefined) as never,
   });
@@ -91,8 +92,8 @@ describe('SettingsAboutPane — 「关于」页', () => {
     expect(text).toContain('Electron 44.5.1 · Chromium 152.0.7977.130 · Node 24.14.0');
     expect(text).toContain('Linux (x64)');
     expect(text).toContain(formatBuildTime((globalThis as { __BUILD_AT__?: string }).__BUILD_AT__ ?? ''));
-    expect(text).toContain(`已接入引擎（${ENGINE_IDS.length}）`);
-    for (const id of ENGINE_IDS) {
+    expect(text).toContain(`已接入引擎（${BUILT_IN_ENGINE_IDS.length}）`);
+    for (const id of BUILT_IN_ENGINE_IDS) {
       const card = container.querySelector(`[data-about-engine="${id}"]`);
       expect(card, `缺少引擎卡片 ${id}`).not.toBeNull();
       expect(card?.textContent).toContain(ENGINE_LABELS[id]);
@@ -174,7 +175,7 @@ describe('SettingsAboutPane — 「关于」页', () => {
     expect(writeText).toHaveBeenCalledTimes(1);
     const copiedText = (writeText.mock.calls as unknown as [[string]])[0][0];
     expect(copiedText).toContain('CyberSlots v0.1.0');
-    expect(copiedText).toContain(`Engines (${ENGINE_IDS.length}):`);
+    expect(copiedText).toContain(`Engines (${BUILT_IN_ENGINE_IDS.length}):`);
     expect(copyBtn!.textContent).toContain('已复制');
   });
 
@@ -196,7 +197,7 @@ describe('SettingsAboutPane — 「关于」页', () => {
 
     const text = container.textContent ?? '';
     expect(text).toContain('CyberSlots');
-    expect(text).toContain(`Supported Engines (${ENGINE_IDS.length})`);
+    expect(text).toContain(`Supported Engines (${BUILT_IN_ENGINE_IDS.length})`);
     expect(text).toContain('macOS (arm64)');
     expect(text).not.toMatch(/[\u4e00-\u9fff]/);
   });

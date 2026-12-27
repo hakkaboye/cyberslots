@@ -14,7 +14,7 @@
  *     节流通知用户，避免 45 分钟 304 次错误无人知晓的重演。
  */
 
-import { copyFileSync, promises as fsp, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, promises as fsp, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { log } from '../log/logger';
@@ -50,11 +50,19 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+export interface AtomicWriteOptions {
+  /** POSIX 文件权限位（如 `0o600`）；仅在非 win32 下生效并在 rename 前强设，避免受 umask 放宽。 */
+  mode?: number;
+}
+
 /** 原子写文本：tmp 写入失败（如 ENOSPC）时旧文件不被触碰；rename 失败同样清理 tmp。 */
-export function writeFileAtomicSync(file: string, data: string): void {
+export function writeFileAtomicSync(file: string, data: string, opts?: AtomicWriteOptions): void {
   const tmp = uniqueTmp(file);
   try {
     writeFileSync(tmp, data, 'utf8');
+    if (opts?.mode !== undefined && process.platform !== 'win32') {
+      chmodSync(tmp, opts.mode);
+    }
     for (let attempt = 0; ; attempt++) {
       try {
         renameSync(tmp, file);
@@ -74,8 +82,8 @@ export function writeFileAtomicSync(file: string, data: string): void {
   }
 }
 
-export function writeJsonAtomicSync(file: string, value: unknown): void {
-  writeFileAtomicSync(file, JSON.stringify(value, null, 2));
+export function writeJsonAtomicSync(file: string, value: unknown, opts?: AtomicWriteOptions): void {
+  writeFileAtomicSync(file, JSON.stringify(value, null, 2), opts);
 }
 
 /** tmp → 目标的 rename 退避重试；调用方自持 tmp 生命周期（失败时 tmp 仍在，由调用方清理）。 */
@@ -93,10 +101,15 @@ export async function renameWithRetry(from: string, to: string): Promise<void> {
 
 /** 异步原子写：与 sync 同口径（tmp → rename + Windows 占用退避），退避用 await 不阻塞事件循环。
  *  tmp 路径同样按次唯一（见 uniqueTmp 注释：共用 `${file}.tmp` 会让并发写互相吃掉）。 */
-export async function writeFileAtomic(file: string, data: string): Promise<void> {
+export async function writeFileAtomic(file: string, data: string, opts?: AtomicWriteOptions): Promise<void> {
   const tmp = uniqueTmp(file);
   try {
-    await fsp.writeFile(tmp, data, 'utf8');
+    if (opts?.mode !== undefined && process.platform !== 'win32') {
+      await fsp.writeFile(tmp, data, { encoding: 'utf8', mode: opts.mode });
+      await fsp.chmod(tmp, opts.mode);
+    } else {
+      await fsp.writeFile(tmp, data, 'utf8');
+    }
     await renameWithRetry(tmp, file);
   } catch (err) {
     try {
@@ -108,8 +121,8 @@ export async function writeFileAtomic(file: string, data: string): Promise<void>
   }
 }
 
-export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
-  await writeFileAtomic(file, JSON.stringify(value, null, 2));
+export async function writeJsonAtomic(file: string, value: unknown, opts?: AtomicWriteOptions): Promise<void> {
+  await writeFileAtomic(file, JSON.stringify(value, null, 2), opts);
 }
 
 const STREAM_WRITE_CHUNK_BYTES = 64 * 1024;

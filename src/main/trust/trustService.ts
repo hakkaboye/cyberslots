@@ -26,6 +26,8 @@ import { app } from 'electron';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import { CUSTOM_ACP_CHAT_ONLY_CWD } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineId } from '@shared/types';
 
 import { enginePlugin } from '../engine/plugins';
@@ -40,8 +42,13 @@ export class UntrustedWorkspaceError extends Error {
   constructor(
     readonly engine: EngineId,
     readonly cwd: string,
+    readonly profileId?: string,
   ) {
-    super(`${UntrustedWorkspaceError.PREFIX}: ${engine}: ${cwd}`);
+    super(
+      profileId
+        ? `${UntrustedWorkspaceError.PREFIX}: ${engine}: ${profileId}: ${cwd}`
+        : `${UntrustedWorkspaceError.PREFIX}: ${engine}: ${cwd}`,
+    );
     this.name = 'UntrustedWorkspaceError';
   }
 }
@@ -65,6 +72,12 @@ export interface KimiTrustBridge {
   confirm(cwd: string): Promise<void>;
 }
 
+/** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任桥。 */
+export interface CustomAcpTrustBridge {
+  isTrusted(profileId: string, cwd: string): boolean;
+  confirm(profileId: string, cwd: string): Promise<void>;
+}
+
 /** 目录比较键（兼容导出）：唯一实现见 `util/pathFlavor.pathKeyOf`。 */
 export { pathKeyOf as dirKey };
 
@@ -76,9 +89,14 @@ export class TrustService {
   private dirs = new Set<string>(); // dirKey 集合（精确匹配）
   private loaded = false;
   private kimiBridge: KimiTrustBridge | undefined;
+  private customAcpBridge: CustomAcpTrustBridge | undefined;
 
   setKimiTrustBridge(bridge: KimiTrustBridge): void {
     this.kimiBridge = bridge;
+  }
+
+  setCustomAcpTrustBridge(bridge: CustomAcpTrustBridge | undefined): void {
+    this.customAcpBridge = bridge;
   }
 
   private file(): string {
@@ -111,7 +129,15 @@ export class TrustService {
     return [...this.dirs];
   }
 
-  async isTrusted(engine: EngineId, cwd: string): Promise<TrustCheckResult> {
+  async isTrusted(engine: EngineId, cwd: string, profileId?: string): Promise<TrustCheckResult> {
+    if (isCustomAcpEngine(engine)) {
+      if (!profileId || !this.customAcpBridge) return { trusted: false, source: 'store' };
+      const normalizedCwd = cwd.trim() || CUSTOM_ACP_CHAT_ONLY_CWD;
+      return {
+        trusted: this.customAcpBridge.isTrusted(profileId, normalizedCwd),
+        source: 'store',
+      };
+    }
     this.ensureLoaded();
     if (!cwd) return { trusted: true, source: 'exempt' };
     if (this.dirs.has(pathKeyOf(cwd))) return { trusted: true, source: 'store' };
@@ -129,7 +155,16 @@ export class TrustService {
     return { trusted: false, source: 'engine' };
   }
 
-  async confirm(engine: EngineId, cwd: string): Promise<TrustConfirmResult> {
+  async confirm(engine: EngineId, cwd: string, profileId?: string): Promise<TrustConfirmResult> {
+    if (isCustomAcpEngine(engine)) {
+      if (!profileId || !this.customAcpBridge) {
+        throw new Error('Custom ACP trust confirmation requires a valid profileId.');
+      }
+      const normalizedCwd = cwd.trim() || CUSTOM_ACP_CHAT_ONLY_CWD;
+      await this.customAcpBridge.confirm(profileId, normalizedCwd);
+      log.info('trust', 'custom acp trust granted', { engine, profileId, chatOnly: normalizedCwd === CUSTOM_ACP_CHAT_ONLY_CWD });
+      return { propagated: false };
+    }
     this.ensureLoaded();
     this.dirs.add(pathKeyOf(cwd));
     this.save();
@@ -150,6 +185,7 @@ export class TrustService {
    * 逐目标尽力而为，单点失败不阻断其余（confirm 内部已不抛传播错）。
    */
   async inheritTrusted(engine: EngineId, targets: string[]): Promise<void> {
+    if (isCustomAcpEngine(engine)) return;
     for (const t of targets) {
       if (!t) continue;
       try {

@@ -36,6 +36,9 @@ import {
 } from 'lucide-react';
 
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
+import { ACP_MANIFEST, isCustomAcpEngine } from '@shared/engines';
+import { customAcpDisplayLabel } from '@shared/customAcp';
 import { runSingleSessionArchive, runSingleSessionDelete, sessionActionBlockedKey } from '../store/chatStoreManageActions';
 import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
@@ -118,6 +121,8 @@ export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const customAcpProfiles = useCustomAcpStore((s) => s.snapshot.profiles);
+  const isCustomAcp = Boolean(meta && isCustomAcpEngine(meta.engine));
   const archived = !!meta?.archived;
   const { activity, hostSidechat } = useSessionActivityWithSidechat(sessionId);
   const persistedMessages = useChatStore((s) => s.ui[sessionId]?.messages) ?? EMPTY_MESSAGES;
@@ -522,9 +527,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 让原处理优先。
   const addSidechatTabRef = useRef(addSidechatTab);
   addSidechatTabRef.current = addSidechatTab;
+  const isCustomAcpRef = useRef(isCustomAcp);
+  isCustomAcpRef.current = isCustomAcp;
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || e.key.toLowerCase() !== 's') return;
+      if (isCustomAcpRef.current) return;
       const el = e.target as HTMLElement | null;
       if (el?.closest?.('.xterm')) return;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return;
@@ -689,8 +697,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       )}
       {isWork && <RailSeparator />}
 
-      {/* ④ 会话分支：sidechat（所有会话可用） */}
-      {meta && (
+      {/* ④ 会话分支：sidechat（自定义 ACP 首期不支持） */}
+      {meta && !isCustomAcp && (
         <RailButton
           title={sidechatRailTip}
           active={sidechatTabFocused}
@@ -704,7 +712,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           {sidechatOpening ? <BrandSpinner size={16} className="text-accent" /> : <MessagesSquare size={16} />}
         </RailButton>
       )}
-      {meta && <RailSeparator />}
+      {meta && !isCustomAcp && <RailSeparator />}
 
       {/* ⑤ AI 工具：内置浏览器（网页） */}
       <RailButton
@@ -839,8 +847,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       },
                     ]
                   : []),
-                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发。
-                ...(isWork && !meta.worktree
+                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发（自定义 ACP 首期不支持）。
+                ...(isWork && !meta.worktree && !isCustomAcp
                   ? [
                       {
                         icon: <GitBranch size={13} />,
@@ -906,20 +914,24 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   title: deleteBlocked ? deleteBlockedTitle : deleteWarnText ?? undefined,
                   onClick: () => runSingleSessionDelete(useChatStore.getState().requestDeleteSession, sessionId),
                 },
-                // === 组 3：定时任务自动化 ===
-                {
-                  icon: <CalendarPlus size={13} />,
-                  label: t('cronStripAdd'),
-                  disabled: archived,
-                  title: archived ? t('archivedActionDisabled') : undefined,
-                  divider: true,
-                  onClick: () => useChatStore.getState().openCronForSession(sessionId),
-                },
-                {
-                  icon: <ListTodo size={13} />,
-                  label: t('cronViewForChat'),
-                  onClick: () => useChatStore.getState().openCronListForSession(sessionId),
-                },
+                // === 组 3：定时任务自动化（自定义 ACP 首期不支持） ===
+                ...(!isCustomAcp
+                  ? [
+                      {
+                        icon: <CalendarPlus size={13} />,
+                        label: t('cronStripAdd'),
+                        disabled: archived,
+                        title: archived ? t('archivedActionDisabled') : undefined,
+                        divider: true,
+                        onClick: () => useChatStore.getState().openCronForSession(sessionId),
+                      },
+                      {
+                        icon: <ListTodo size={13} />,
+                        label: t('cronViewForChat'),
+                        onClick: () => useChatStore.getState().openCronListForSession(sessionId),
+                      },
+                    ]
+                  : []),
                 // === 组 4：数据导出 ===
                 {
                   icon: <FileDown size={13} />,
@@ -1034,6 +1046,60 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               }
             />
 
+            {(() => {
+              if (!meta || !isCustomAcp || archived) return null;
+              const profile = meta.customAcpEngineId
+                ? customAcpProfiles.find((p) => p.id === meta.customAcpEngineId)
+                : undefined;
+              const name = customAcpDisplayLabel(
+                meta.engine,
+                meta.customAcpEngineId,
+                customAcpProfiles,
+                meta.customAcpEngineLabel,
+              );
+              let text: string | null = null;
+              let canOpenSettings = false;
+              if (!profile) {
+                text = t('customAcpReadOnlyBannerDeleted', { name });
+              } else if (!profile.enabled) {
+                text = t('customAcpReadOnlyBannerDisabled', { name });
+                canOpenSettings = true;
+              } else if (profile.needsRebind) {
+                text = t('customAcpReadOnlyBannerNeedsRebind', { name });
+                canOpenSettings = true;
+              } else if (
+                meta.acpResumable === false &&
+                Boolean(meta.engineSessionId) &&
+                (meta.status === 'closed' || meta.status === 'error')
+              ) {
+                text = t('customAcpReadOnlyBannerNoResume');
+              }
+              if (!text) return null;
+              return (
+                <div className="mx-5 mb-2 flex items-center justify-between gap-3 rounded-xl bg-warn/10 px-3.5 py-2 text-[12px] text-warn">
+                  <span className="min-w-0 flex-1 leading-snug">{text}</span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {canOpenSettings && (
+                      <button
+                        type="button"
+                        onClick={() => useChatStore.getState().openSettings({ engine: ACP_MANIFEST.id })}
+                        className="rounded-lg bg-warn/15 px-2.5 py-1 text-[11.5px] font-medium text-warn transition hover:bg-warn/25"
+                      >
+                        {t('settings')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => void useChatStore.getState().forkSession(sessionId)}
+                      className="rounded-lg bg-bg px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      {t('customAcpContinueNewSession')}
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
             <Composer sessionId={sessionId} hostMode={resolveComposerHostForSurface('main')} />
             {/* 列内浮层的持久 scope root：必须是 columnHost 的最后一个子节点，
                 zIndex 55 高于 Composer 内 z-50 的 hover 卡，低于 window root 60。 */}

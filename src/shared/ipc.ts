@@ -25,6 +25,13 @@ import type {
   SessionLinkUiStateSnapshot,
 } from './sessionLink';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
+import type {
+  AdminCustomAcpProfileInput,
+  AdminCustomAcpStoreSnapshot,
+  CustomAcpGroupAnchor,
+  CustomAcpProbeResult,
+  CustomAcpTrustSummary,
+} from './customAcp';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type {
   AppSettings,
@@ -712,6 +719,15 @@ export const IPC = {
   // --- 语音输入（STT）桌面凭据签发 ---
   sttGetTencentSignedUrl: 'stt:get-tencent-signed-url',
   sttGetVertexToken: 'stt:get-vertex-token',
+  // --- 自定义 ACP CLI 引擎配置管理（仅桌面本地可信 IPC） ---
+  customAcpList: 'custom-acp:list',
+  customAcpUpsert: 'custom-acp:upsert',
+  customAcpDelete: 'custom-acp:delete',
+  customAcpReorder: 'custom-acp:reorder',
+  customAcpSetGroupAnchor: 'custom-acp:set-group-anchor',
+  customAcpProbe: 'custom-acp:probe',
+  customAcpGetTrustSummary: 'custom-acp:get-trust-summary',
+  customAcpUpdated: 'custom-acp:updated',
 } as const;
 
 export interface SessionCreateRequest {
@@ -746,6 +762,8 @@ export interface SessionCreateRequest {
   scheduleAntigravitySlot?: boolean;
   /** 新建 Codex 会话时显式绑定的 `[model_providers.<id>]`（或内置 `'openai'`）；缺省跟随 `config.toml` 默认。 */
   codexProviderId?: string;
+  /** 新建自定义 ACP 会话时显式绑定的本地 profile ID（`engine` 为 custom-acp 时必填）。 */
+  customAcpEngineId?: string;
 }
 
 
@@ -786,7 +804,7 @@ export interface SessionWorkspaceUpdateResult {
   /** 同集合命中多个工作区实体，调用方让用户选择后携带 workspaceId 重试。 */
   ambiguous?: WorkspaceInfo[];
   /** 新增/切换目录未过 trust 门；UI 弹 trust 确认后原参数重试。 */
-  untrusted?: { engine: EngineId; cwd: string };
+  untrusted?: { engine: EngineId; cwd: string; profileId?: string };
 }
 
 
@@ -1838,6 +1856,8 @@ export interface SearchHit {
 export interface TrustCheckRequest {
   engine: EngineId;
   cwd: string;
+  /** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任时必填。 */
+  profileId?: string;
 }
 export interface TrustCheckResult {
   trusted: boolean;
@@ -1903,6 +1923,8 @@ export interface RemoteScreencastInputConfigureRequest {
 export interface TrustConfirmRequest {
   engine: EngineId;
   cwd: string;
+  /** 自定义 ACP 引擎按 `(profileId, realPath, cwd)` 隔离信任时必填。 */
+  profileId?: string;
 }
 export interface TrustConfirmResult {
   /** 引擎原生状态是否也写入成功（omp/opencode 无引擎面，恒 false）。 */
@@ -2958,6 +2980,15 @@ export interface CyberSlotsApi {
   // --- 语音输入（STT）桌面凭据签发（私钥/密钥永不出主进程） ---
   sttGetTencentSignedUrl(): Promise<{ wsUrl: string; voiceId: string }>;
   sttGetVertexToken(): Promise<{ accessToken: string; expiresInSec: number; projectId: string; location: string; model: string }>;
+  // --- 自定义 ACP CLI 引擎配置管理（仅桌面本地 IPC，永不回传加密 env 明文） ---
+  customAcpList(): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpUpsert(input: AdminCustomAcpProfileInput): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpDelete(id: string): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpReorder(ids: string[]): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpSetGroupAnchor(anchor: CustomAcpGroupAnchor): Promise<AdminCustomAcpStoreSnapshot>;
+  customAcpProbe(id: string, mode: 'handshake' | 'session'): Promise<CustomAcpProbeResult>;
+  customAcpGetTrustSummary(profileId: string, cwd: string): Promise<CustomAcpTrustSummary | null>;
+  onCustomAcpUpdated(listener: (snapshot: AdminCustomAcpStoreSnapshot) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

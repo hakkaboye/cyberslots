@@ -28,6 +28,17 @@ vi.mock('electron', () => ({
   },
 }));
 
+// 隔离宿主机全局安装的 omp CLI：resume 阶段 ensureResumeModel 不得探测本机目录，
+// 避免随开发机本地模型配置变化触发额外 reconcileModelAfterStart RPC 导致回放请求 ID 漂移。
+vi.mock('../../src/main/engine/omp/identity', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../../src/main/engine/omp/identity')>();
+  return {
+    ...orig,
+    peekOmpCatalogCached: () => undefined,
+    fetchOmpCatalogCached: async () => ({ models: [] }),
+  };
+});
+
 import type { RemoteMessage } from '@shared/remote';
 import type { EngineEvent, ToolCallContent, UnifiedMessage, UsageInfo } from '@shared/types';
 

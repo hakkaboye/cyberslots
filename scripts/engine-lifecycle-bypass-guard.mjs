@@ -1013,7 +1013,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
   const engineDirFiles = new Set();
   let scanned = 0;
   for (const engineDir of engines) {
-    const engineId = engineDir.split(sep).pop();
+    const rawEngineId = engineDir.split(sep).pop();
+    const engineId = rawEngineId === 'acp-custom' ? 'acp' : rawEngineId;
     if (!authoritative.has(engineId)) {
       throw new Error(
         `[engine-lifecycle-guard] 引擎目录 ${toPosix(relative(root, engineDir))} 缺少 plugins/${engineId}.plugin.ts：K6 接线真值不可判定（fail-closed）`,

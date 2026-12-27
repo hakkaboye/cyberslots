@@ -169,9 +169,12 @@ export async function assertSpawnCwd(cwd: string): Promise<void> {
   if (!st.isDirectory()) throw new WorkspaceMissingError(cwd, 'file');
 }
 
-/** 单个会话 meta 的**广播**投影：剥掉 contextSeed 与协议级交接待注入标记。 */
+/** 单个会话 meta 的**广播**投影：剥掉 contextSeed、协议级交接待注入标记与自定义 ACP 内部指纹。 */
 export function projectMetaForBroadcast(meta: SessionMeta): SessionMeta {
-  return metaNeedsBroadcastStrip(meta) ? stripMetaForBroadcast(meta) : meta;
+  const stripped = metaNeedsBroadcastStrip(meta) ? stripMetaForBroadcast(meta) : meta;
+  if (stripped.customAcpConfigFingerprint === undefined) return stripped;
+  const { customAcpConfigFingerprint: _fp, ...safe } = stripped;
+  return safe;
 }
 
 /** 会话 meta 的**广播**投影：剥掉 contextSeed 与协议级交接待注入标记，并过滤内部 XAgent 子会话。 */

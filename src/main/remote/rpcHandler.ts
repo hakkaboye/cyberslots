@@ -6,6 +6,7 @@
  */
 import { join } from 'node:path';
 import { app } from 'electron';
+import { isCustomAcpEngine } from '@shared/engines';
 import { type AppSettings, type SessionMeta, type SubagentApplyStatus } from '@shared/types';
 import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type PublicSettings, type RemoteCronTask, type RemoteEngineSettingsCatalog } from '@shared/remote';
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, isEngineAvailable, listAvailableEngines } from '../engine/engineCatalogFacade';
@@ -250,7 +251,7 @@ export class RpcHandler {
     if (!sessionId) throw new RemoteError(-32602, 'invalid_params');
     const meta = archived
       ? requireRemoteSession(sessions, sessionId)
-      : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId);
+      : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId && !isCustomAcpEngine(s.engine));
     if (!meta) throw new RemoteError(4004, 'session not found');
     if (archived) {
       if (meta.locked) throw new RemoteError(4011, 'locked');
@@ -299,7 +300,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const meta = sessions.list().find((s) => s.id === sessionId);
-    if (!meta || !meta.sidechat) throw new RemoteError(4004, 'session not found');
+    if (!meta || !meta.sidechat || isCustomAcpEngine(meta.engine)) throw new RemoteError(4004, 'session not found');
     await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'sidechat closed via remote', { sessionId: meta.id });
     return {};

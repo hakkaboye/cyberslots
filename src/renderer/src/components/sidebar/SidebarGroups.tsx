@@ -583,9 +583,10 @@ export function WorkspaceGroup({
               engine,
               cwd: '',
               workspaceId: workspace.id,
+              ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
               // dsh 模式（会话级、创建时定死）随菜单选择一并落库。
               ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
-              ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
+              ...(opts?.worktree && !opts?.customAcpEngineId ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
           btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
@@ -761,9 +762,10 @@ export function ProjectGroup({
             void createSession({
               engine,
               cwd,
+              ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
               // dsh 模式（会话级、创建时定死）随菜单选择一并落库。
               ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
-              ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
+              ...(opts?.worktree && !opts?.customAcpEngineId ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
           btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"

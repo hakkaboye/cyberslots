@@ -7,6 +7,7 @@
  * CronTask → RemoteCronTask（保留 prompt/attachments/cwd/workspaceId 供手机编辑回传）。
  */
 
+import { isCustomAcpEngine } from '@shared/engines';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import type {
   EngineId,
@@ -971,7 +972,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     closeBehavior: s.closeBehavior,
     defaultPermissionMode: s.defaultPermissionMode,
     defaultPlanMode: s.defaultPlanMode,
-    engineOrder: s.engineOrder,
+    engineOrder: s.engineOrder?.filter((id) => !isCustomAcpEngine(id)),
     // 工作区实体（名称/目录数/成员显示名，绝对路径不外发）：手机端首页按 workspaceId
     // 聚合分组、创建抽屉列实体、组头「N 目录」胶囊列成员，三处共用同一投影 —— 少了它，
     // 工作区会话在手机端只能按 cwd 散成项目组，自定义名字与成员清单永久不可见。

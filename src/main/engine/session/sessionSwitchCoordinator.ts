@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import * as acpGuard from './sessionCustomAcpGuards';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { codexProviderScopeMatches, type CodexProviderSessionScope } from '../modelContextWindow';
 import type {
@@ -25,7 +26,7 @@ import {
   useNativeHandover,
   type EngineSwitchDividerMode,
 } from '@shared/engineSwitch';
-import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissionModes';
+import { normalizePermissionMode } from '@shared/permissionModes';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
@@ -384,6 +385,7 @@ export class SessionSwitchCoordinator {
 
   async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
+    acpGuard.assertCustomAcpForkAllowed(src.meta, opts);
     if (!opts?.sidechat) assertSessionWriteControlAllowed(src.meta, 'forkSession');
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
     let runtimeEnsureFailed = false;
@@ -495,6 +497,7 @@ export class SessionSwitchCoordinator {
       ...(engineSupportsSessionProviderSwitch(src.meta.engine) && src.meta.codexProviderId?.trim()
         ? { codexProviderId: src.meta.codexProviderId.trim() }
         : {}),
+      ...acpGuard.copyCustomAcpMetaFields(src.meta),
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -607,7 +610,7 @@ export class SessionSwitchCoordinator {
     if (src) assertSessionWriteControlAllowed(src.meta, 'forkToEngine');
     const ho = opts?.handover;
     const hoKey = ho?.mode ?? 'full';
-    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
+    const key = `${sessionId}->${engine}:${opts?.customAcpEngineId ?? ''}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
     const inflight = this.host.forkEngineInflight.get(key);
     if (inflight) return inflight;
     const task = this.forkToEngineInner(sessionId, engine, opts);
@@ -630,28 +633,13 @@ export class SessionSwitchCoordinator {
     targetPreset: string | undefined;
     targetPermissionMode: PermissionMode;
   } {
-    const engineChanged = engine !== src.meta.engine;
-    const defaults = this.host.settings.get().engineDefaults?.[engine];
-    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
-    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
-    const targetPreset =
-      !this.host.supportsAgentPreset(engine)
-        ? undefined
-        : opts?.agentPreset ||
-          (engineChanged ? defaults?.agentPreset || undefined : src.meta.agentPreset) ||
-          undefined;
-    return {
-      engineChanged,
-      targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
-      targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
-      targetPreset,
-      targetPermissionMode: inheritPermissionMode(
-        src.meta.engine,
-        src.meta.permissionMode,
-        engine,
-        this.host.settings.get().defaultPermissionMode,
-      ),
-    };
+    return acpGuard.resolveSessionSwitchTarget({
+      srcMeta: src.meta,
+      engine,
+      settings: this.host.settings.get(),
+      supportsAgentPreset: this.host.supportsAgentPreset(engine),
+      opts,
+    });
   }
 
   private async codexProviderForSession(sessionProviderId?: string): Promise<CodexProviderSessionScope | undefined> {
@@ -665,6 +653,7 @@ export class SessionSwitchCoordinator {
     needProseFit = true,
   ): Promise<EngineSwitchPlan> {
     const src = this.host.require(sessionId);
+    acpGuard.resolveCustomAcpSwitchTarget(src.meta, engine, opts, false);
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
     const codexProvider = engineSupportsSessionProviderSwitch(engine)
@@ -1063,6 +1052,7 @@ export class SessionSwitchCoordinator {
     const clearedCodexProvider =
       src.meta.codexProviderId !== undefined && !engineSupportsSessionProviderSwitch(engine);
     if (clearedCodexProvider) delete src.meta.codexProviderId;
+    const customAcpPatch = acpGuard.syncCustomAcpMetaOnInPlaceSwitch(src.meta, engine, opts);
     const inheritedSlot = this.resolveInheritedAntigravitySlot(src.meta, engine, target.targetModel);
     if (inheritedSlot.changed) src.meta.antigravityAccountSlot = inheritedSlot.slot;
     src.meta.engineSessionId = undefined;
@@ -1084,7 +1074,7 @@ export class SessionSwitchCoordinator {
     src.meta.permissionMode = target.targetPermissionMode;
     if (plan.window && plan.window > 0) src.meta.contextWindow = plan.window;
     else delete src.meta.contextWindow;
-    if (target.engineChanged || inheritedSlot.changed || clearedCodexProvider || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
+    if (target.engineChanged || inheritedSlot.changed || clearedCodexProvider || customAcpPatch || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
       this.host.runtimeSnaps.delete(src.meta.id);
       this.host.persistMetas();
       this.host.forward(src.meta.id, {
@@ -1094,6 +1084,7 @@ export class SessionSwitchCoordinator {
           modelId: src.meta.modelId,
           ...(inheritedSlot.changed ? { antigravityAccountSlot: src.meta.antigravityAccountSlot } : {}),
           ...(clearedCodexProvider ? { codexProviderId: undefined } : {}),
+          ...(customAcpPatch ?? {}),
           effort: src.meta.effort,
           permissionMode: src.meta.permissionMode,
           planMode: src.meta.planMode,
@@ -1114,6 +1105,7 @@ export class SessionSwitchCoordinator {
     opts?: EngineSwitchOptions,
   ): Promise<SessionMeta> {
     const src = this.host.require(sessionId);
+    const acpProfile = acpGuard.resolveCustomAcpSwitchTarget(src.meta, engine, opts, true);
     const sourceBusyAtEntry = this.handoverSourceBusy(sessionId);
     const { recovered: history } = this.handoverHistorySnapshot(sessionId, src.meta.modelId);
     const switchTarget = this.resolveSwitchTarget(src, engine, opts);
@@ -1309,6 +1301,7 @@ export class SessionSwitchCoordinator {
       engine,
       antigravityAccountSlot: inheritedSlot.slot,
       ...(inheritedCodexProviderId ? { codexProviderId: inheritedCodexProviderId } : {}),
+      ...acpGuard.buildCustomAcpMetaFields(acpProfile),
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -1388,11 +1381,12 @@ export class SessionSwitchCoordinator {
     const capImages = nativeCodec?.capability.images ?? false;
     const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
     const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
+    const { fromLabel, toLabel } = acpGuard.resolveEngineSwitchLabels(src.meta, engine, acpProfile);
     const divider: UnifiedMessage = {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, lang),
+      text: formatEngineSwitchTitle(fromLabel, toLabel, handoverMode, lang),
       detail: formatEngineSwitchDetail({
         mode: handoverMode,
         lang,

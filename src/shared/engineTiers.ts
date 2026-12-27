@@ -36,6 +36,7 @@ export const ENGINE_TIER: Record<EngineId, EngineTier> = Object.freeze({
   antigravity: 1,
   opencode: 2,
   pi: 2,
+  acp: 2,
 });
 
 /** 该引擎的档位。表是完整 `Record`，不存在「未登记」返回值。 */

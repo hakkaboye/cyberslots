@@ -14,6 +14,7 @@ export type MetadataInvalidationReason =
   | 'cli-update-done'
   | 'antigravity-account'
   | 'opencode-watcher'
+  | 'custom-acp-profiles'
   | 'manual';
 
 export type MetadataInvalidatorFn = (reason: MetadataInvalidationReason) => void;

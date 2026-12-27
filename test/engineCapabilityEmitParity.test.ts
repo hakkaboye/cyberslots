@@ -25,6 +25,7 @@ import {
   ENGINE_CAPABILITIES,
   type CapabilityFace,
 } from '../src/shared/engineCapabilities';
+import { BUILT_IN_ENGINE_IDS, isCustomAcpEngine } from '../src/shared/engines';
 import type { EngineId, PartialEngineMap } from '../src/shared/types';
 import { listScenarios } from './snapshot/replay';
 
@@ -37,6 +38,7 @@ const PARITY_ENGINES: readonly EngineId[] = [
   'claude',
   'dsh',
   'pi',
+  'acp',
 ];
 
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -55,7 +57,8 @@ function readRepoSource(relPath: string): string | undefined {
 
 /** 递归收集 `src/main/engine/<engine>/` 下全部非测试 `.ts` 源码（消除手工清单漏记/重复键）。 */
 function collectEngineNonTestFiles(engine: EngineId): string[] {
-  const root = path.join(REPO_ROOT, 'src/main/engine', engine);
+  const dirName = engine === 'acp' ? 'acp-custom' : engine;
+  const root = path.join(REPO_ROOT, 'src/main/engine', dirName);
   const out: string[] = [];
   function walk(dir: string): void {
     if (!fs.existsSync(dir)) return;
@@ -332,7 +335,7 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
     for (const face of EVENT_FAMILY_FACES) {
       expect(NEGATIVE_EVENT_GUARDS[face], `${face} 缺负向守卫正则`).toBeDefined();
     }
-    expect(PARITY_ENGINES).toHaveLength(8);
+    expect(PARITY_ENGINES).toHaveLength(9);
   });
 
   it('★ 目录发现无漏网：antigravity / pi 子目录文件全部纳入扫描（无手工清单覆盖冲突）', () => {
@@ -411,8 +414,10 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
     }
   });
 
-  it('★ 运行时快照明细（expected.json）：全 8 引擎均非空且实际发出的事件族绝不能在矩阵中标为 unsupported/emulated；未豁免的 native 面必须真有事件产出', () => {
+  it('★ 运行时快照明细（expected.json）：内置 8 引擎均非空且实际发出的事件族绝不能在矩阵中标为 unsupported/emulated；未豁免的 native 面必须真有事件产出', () => {
     for (const engine of PARITY_ENGINES) {
+      // 通用自定义 ACP 禁用 runtimeWire 录制，无静态 test/snapshots/acp/ 录制目录（负向源码守卫与真实子进程锚点单测覆盖）
+      if (isCustomAcpEngine(engine)) continue;
       const events = loadSnapshotEngineEvents(engine);
       expect(events.length, `${engine} 快照 expected.json 解析出的 EngineEvent 集合不得为空（禁止静默跳过）`).toBeGreaterThan(0);
       const observedFaces = inferObservedEventFaces(events);
@@ -540,8 +545,9 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     ).toBe(false);
   });
 
-  it('★ 关键格复核：全部 8 引擎的 askUserFreeText 均为 native 且消费 note', () => {
-    expect(PARITY_ENGINES.every((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native')).toBe(true);
+  it('★ 关键格复核：全部 8 个内置引擎的 askUserFreeText 均为 native 且消费 note（acp 诚实声明 unsupported）', () => {
+    expect(BUILT_IN_ENGINE_IDS.every((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native')).toBe(true);
+    expect(ENGINE_CAPABILITIES.acp.askUserFreeText.state).toBe('unsupported');
     expect(consumesFreeText(readEngineNonTestCode('dsh'))).toBe(true);
     expect(consumesFreeText(readEngineNonTestCode('codex'))).toBe(true);
     expect(consumesFreeText(readEngineNonTestCode('pi'))).toBe(true);

@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useState } from 'react';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { ENGINE_LABELS, type EngineId } from '@shared/types';
 import {
   DEFAULT_XAGENT_SETTINGS,
@@ -20,7 +21,7 @@ import { useRemoteStore } from '../../store/remoteStore';
 import { Segmented } from '../Segmented';
 import { SettingGroup, SettingRow, Toggle } from '../SettingRow';
 
-const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
+const ALL_ENGINES = BUILT_IN_ENGINE_IDS as readonly EngineId[];
 
 function ClampedIntInput({
   value,

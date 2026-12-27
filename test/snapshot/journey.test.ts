@@ -26,6 +26,14 @@ vi.mock('electron', () => ({
     isPackaged: false,
   },
 }));
+vi.mock('../../src/main/engine/omp/identity', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../../src/main/engine/omp/identity')>();
+  return {
+    ...orig,
+    peekOmpCatalogCached: () => undefined,
+    fetchOmpCatalogCached: async () => ({ models: [] }),
+  };
+});
 vi.mock('../../src/main/log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   logDir: () => electronState.userData,

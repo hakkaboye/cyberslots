@@ -18,6 +18,7 @@ import { OmpAdapter } from '../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
+import { CustomAcpAdapter } from '../src/main/engine/acp-custom/CustomAcpAdapter';
 import type { FacetedEngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
@@ -45,5 +46,6 @@ export function buildStubAdapters(): Record<EngineId, () => FacetedEngineAdapter
     // Pi：构造期不起进程、不探测版本（都在 start() 里）——未 start 的实例即可反映
     // 「原型上有哪些能力方法」。
     pi: () => new PiAdapter({ cwd: '.', sessionDir: '/tmp/pi-sessions', permissionMode: 'default', turnTimeoutMin: 0 }, () => undefined),
+    acp: () => new CustomAcpAdapter({ profileId: 'stub-acp', cwd: '.', permissionMode: 'default', turnTimeoutMin: 0 }, () => undefined),
   };
 }

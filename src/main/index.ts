@@ -113,6 +113,7 @@ import { redactErrorLine } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { handleIpc } from './util/ipcHandle';
 import { sendToRenderer } from './util/ipcSend';
+import { customAcpProfileStore } from './config/customAcpProfileStore';
 import { invalidateEngineConfigsSnapshot, registerIpc } from './ipc';
 import { emitMetadataInvalidated, registerMetadataInvalidator } from './engine/metadataInvalidation';
 import { initBootstrapDisplayStore } from './engine/bootstrapDisplayStore';
@@ -1179,6 +1180,18 @@ function startApp(): void {
     });
     terminal = new TerminalService();
     terminalRead = new TerminalReadService(terminal);
+    // 在 SessionManager 构造前加载隔离侧车 custom-acp-profiles.json（不解密 encEnv，防启动 Keychain 弹窗）。
+    customAcpProfileStore.load();
+    trustService.setCustomAcpTrustBridge({
+      isTrusted: (profileId, cwd) => customAcpProfileStore.isTrustedGrant(profileId, cwd),
+      confirm: (profileId, cwd) => customAcpProfileStore.addTrustedGrant(profileId, cwd),
+    });
+    customAcpProfileStore.onChange((snapshot) => {
+      emitMetadataInvalidated('custom-acp-profiles');
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        sendToRenderer(mainWindow, IPC.customAcpUpdated, snapshot, { mode: 'coalesce-latest' });
+      }
+    });
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage, {
@@ -1696,22 +1709,27 @@ function startApp(): void {
     for (const dispose of disposeMetadataInvalidators) dispose();
     disposeMetadataInvalidators = [
       registerMetadataInvalidator('engine-configs-snapshot', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
           invalidateEngineConfigsSnapshot();
         }
       }),
-      registerMetadataInvalidator('engine-settings-catalog', () => invalidateEngineSettingsCatalog()),
+      registerMetadataInvalidator('engine-settings-catalog', (reason) => {
+        if (reason !== 'custom-acp-profiles') {
+          invalidateEngineSettingsCatalog();
+        }
+      }),
       registerMetadataInvalidator('claude-probe-cache', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
           resetClaudeProbeCache();
         }
       }),
       registerMetadataInvalidator('cli-version-probes', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account') {
+        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
           invalidateAllCliVersionProbes();
         }
       }),
       registerMetadataInvalidator('bootstrap-display', (reason) => {
+        if (reason === 'custom-acp-profiles') return;
         if (reason === 'opencode-watcher') {
           void bootstrapDisplayStore.clearEngine('opencode').catch(() => undefined);
         } else if (reason === 'antigravity-account') {

@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const OMP_MANIFEST = {
   id: 'omp',
+  kind: 'builtin',
   label: 'Oh My Pi',
   shortLabel: 'Oh My Pi',
   tier: 1,

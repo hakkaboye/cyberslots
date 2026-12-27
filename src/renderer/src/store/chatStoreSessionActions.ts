@@ -1,3 +1,5 @@
+import { resolveTrustTargetCwd } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { EngineSwitchPlan, PermissionMode, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionSubagentModelResult } from '@shared/ipc';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
@@ -475,16 +477,26 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       const forkWs = forkMeta?.workspaceId
         ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
         : undefined;
-      const forkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
-      if (forkCwd && !get().settings?.workspaceAutoTrust) {
-        const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
+      const rawForkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
+      const targetIsCustomAcp = isCustomAcpEngine(engine);
+      const forkCwd = resolveTrustTargetCwd(engine, forkMeta?.chatMode, rawForkCwd);
+      const targetProfileId = targetIsCustomAcp ? (opts?.customAcpEngineId ?? forkMeta?.customAcpEngineId) : undefined;
+      if ((forkCwd || targetIsCustomAcp) && (targetIsCustomAcp || !get().settings?.workspaceAutoTrust)) {
+        const chk = await window.cyberslots
+          .trustCheck({ engine, cwd: forkCwd, ...(targetProfileId ? { profileId: targetProfileId } : {}) })
+          .catch(() => undefined);
         if (isForkStale()) {
           set({ engineSwitch: null });
           return;
         }
         if (chk && !chk.trusted) {
           set({ engineSwitch: null });
-          useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine, opts) });
+          useTrustStore.getState().requestTrust({
+            engine,
+            cwd: forkCwd,
+            ...(targetProfileId ? { profileId: targetProfileId } : {}),
+            resume: () => get().forkToEngine(id, engine, opts),
+          });
           return;
         }
       }

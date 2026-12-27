@@ -34,8 +34,11 @@ import {
   type SessionActivitySnapshot,
 } from '@shared/sessionActivity';
 import type { SessionMeta } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
+import { customAcpDisplayIcon } from '@shared/customAcp';
 
 import { useChatStore } from '../../store/chatStore';
+import { useCustomAcpStore } from '../../store/customAcpStore';
 import { runSingleSessionArchive, runSingleSessionDelete, sessionActionBlockedKey } from '../../store/chatStoreManageActions';
 import { summarizeDesktopSessionDeleteWarning } from '../hostRaceDeleteWarn';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
@@ -429,6 +432,16 @@ export function SessionRow({
 }): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
+  const customAcpProfiles = useCustomAcpStore((s) => s.snapshot.profiles);
+  const customAcpIcon = isCustomAcpEngine(meta.engine)
+    ? customAcpDisplayIcon(
+        meta.engine,
+        meta.customAcpEngineId,
+        customAcpProfiles,
+        meta.customAcpEngineIcon,
+        meta.customAcpEngineLabel,
+      )
+    : undefined;
   // 统一裁决：行状态/归档闸口只认共享快照；赛马徽标只用低频 host summary，
   // 最近一场 prompt 由 selector 返回字符串（latestId 换场即刷新，不订阅整张 RaceViewModel）。
   const { activity, hostSidechat } = useSessionActivityWithSidechat(meta.id);
@@ -673,7 +686,7 @@ export function SessionRow({
         />
       ) : isBranch ? null : (
         <SidebarLeadSlot hoverFade>
-          <EngineIcon engine={meta.engine} size={12} className="shrink-0 text-ink-soft" />
+          <EngineIcon engine={meta.engine} customIcon={customAcpIcon} size={12} className="shrink-0 text-ink-soft" />
         </SidebarLeadSlot>
       )}
       {/* 发生过分叉的会话家族（子分支或有分支的父会话）：默认常态常驻展示引擎图标，
@@ -684,7 +697,7 @@ export function SessionRow({
           与普通根行 13px 汉字首字中线（31 + 6.5 = 37.5px）对齐，且跨层级折叠箭头与引擎图标同轴。 */}
       {(isBranch || hasChildren) && (
         <SidebarLeadSlot className={hasChildren ? '-ml-px' : undefined}>
-          <EngineIcon engine={meta.engine} size={12} className="shrink-0 text-ink-soft" />
+          <EngineIcon engine={meta.engine} customIcon={customAcpIcon} size={12} className="shrink-0 text-ink-soft" />
         </SidebarLeadSlot>
       )}
         {renaming ? (

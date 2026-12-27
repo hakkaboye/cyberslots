@@ -31,6 +31,7 @@ export function codexSnapshotAuthed(
 
 export const CODEX_MANIFEST = {
   id: 'codex',
+  kind: 'builtin',
   label: 'Codex',
   shortLabel: 'Codex',
   tier: 1,

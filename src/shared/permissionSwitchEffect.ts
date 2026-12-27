@@ -42,6 +42,7 @@ import type { EngineId, EngineMap, PermissionMode } from './types';
 /** 执行中切权限档的生效方式（文案分派用；语义见文件头逐条证据）。 */
 export type PermissionSwitchEffect =
   | 'live'
+  | 'live-allow-once'
   | 'live-pending'
   | 'omp-yolo'
   | 'turn-end'
@@ -64,7 +65,7 @@ export function permissionSwitchEffect(
   if (!engine) return 'next-turn';
   const base = (PERMISSION_SWITCH_EFFECT as Record<string, PermissionSwitchEffect | undefined>)[engine] ?? 'next-turn';
   // 宿主侧闸门：切到 auto/yolo 才会代答挂起卡；切回 default 只剩「新请求即时按新档」。
-  if (base === 'live' && to === 'default') return 'live-pending';
+  if ((base === 'live' || base === 'live-allow-once') && to === 'default') return 'live-pending';
   // omp 的大写 YOLO 只有宿主侧即时放行这一条路是即时的；引擎侧仍要等回合结束重启。
   if (base === 'turn-end' && to === 'yolo') return 'omp-yolo';
   return base;

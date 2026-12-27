@@ -5,9 +5,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { CustomAcpProfileStore } from '../config/customAcpProfileStore';
+import { CustomAcpAdapter } from './acp-custom/CustomAcpAdapter';
 import { EngineSessionPipeline } from './ir';
 import { AntigravityInteractionCoordinator, type PendingElicitation, type PendingPermission } from './antigravity/antigravityAdapterInteractions';
 import { AcpSessionCore } from './acp/acpSessionCore';
@@ -935,5 +938,92 @@ describe('只读运行期权威态重读、漂移取消与标题反例回归', (
     expect(allowRes).toMatchObject({ outcome: { outcome: 'selected', optionId: 'allow' } });
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
     pipeline.dispose({ settleOpenTurn: false });
+  });
+
+  it('ACP：readOnly 强制 approval-veto 断言有效，L2 秒拒全部 session/request_permission 且无审批卡/无 awaiting', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-acp-ro-'));
+    const store = new CustomAcpProfileStore({ dataDir: () => dir });
+    await store.upsert({
+      id: 'ro-canary-acp',
+      label: 'ReadOnly Canary ACP',
+      enabled: true,
+      command: process.execPath,
+      args: [],
+    });
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const permissionOutcomes: Array<Record<string, unknown>> = [];
+    let buf = '';
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      for (let idx = buf.indexOf('\n'); idx >= 0; idx = buf.indexOf('\n')) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line) as { id?: number | string; method?: string; result?: Record<string, unknown> };
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-ro-1' } })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: '2.0',
+              id: 701,
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'acp-ro-1',
+                toolCall: { toolCallId: 'tc-ro-1', title: 'Write file', kind: 'edit', status: 'pending' },
+                options: [
+                  { optionId: 'allow', name: 'Allow once', kind: 'allow_once' },
+                  { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+                ],
+              },
+            })}\n`,
+          );
+          setTimeout(() => {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } })}\n`);
+          }, 20);
+        } else if (msg.id === 701 && msg.result) {
+          permissionOutcomes.push(msg.result);
+        }
+      }
+    });
+
+    const events: EngineEvent[] = [];
+    const adapter = new CustomAcpAdapter(
+      {
+        profileId: 'ro-canary-acp',
+        cwd: dir,
+        store,
+        readOnly: true,
+        permissionMode: 'yolo',
+        createTransport: () => ({
+          stdin,
+          stdout,
+          dispose: async () => {
+            stdin.end();
+            stdout.end();
+          },
+        }),
+      },
+      (e) => events.push(e),
+    );
+    cleanups.push(async () => {
+      await adapter.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    await adapter.start();
+    expect(await adapter.assertReadOnlyEnforced()).toMatchObject({
+      enforcement: 'approval-veto',
+      active: true,
+    });
+    await adapter.prompt('attempt write');
+    expect(permissionOutcomes).toHaveLength(1);
+    expect(permissionOutcomes[0]).toMatchObject({ outcome: { outcome: 'cancelled' } });
+    expect(of(events, 'permission.request')).toHaveLength(0);
+    expect(of(events, 'session.status').some((e) => e.status === 'awaiting')).toBe(false);
   });
 });

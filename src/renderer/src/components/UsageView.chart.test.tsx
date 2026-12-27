@@ -384,6 +384,7 @@ describe('UsageView 折线图图例点击显隐', () => {
         dsh: false,
         pi: false,
         antigravity: false,
+        acp: false,
       },
     });
 
@@ -419,6 +420,7 @@ describe('UsageView 折线图图例点击显隐', () => {
           dsh: true,
           pi: false,
           antigravity: false,
+          acp: false,
         },
       });
       await Promise.resolve();

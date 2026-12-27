@@ -12,7 +12,7 @@ import type {
   WorkspaceCreateResult,
 } from '@shared/ipc';
 import { deriveProjects } from '@shared/projects';
-import type { RemoteFsListing, RemoteProjectEntry } from '@shared/remote';
+import { isRemoteVisible, type RemoteFsListing, type RemoteProjectEntry } from '@shared/remote';
 import type { AppSettings, FolderPickerStart, SessionMeta, WorkspaceInfo } from '@shared/types';
 import { browseDirectory, listDirs, listRoots, listStart, type FsListing } from '../fs/browse';
 import { log } from '../log/logger';
@@ -45,7 +45,10 @@ export class WorkspaceCatalogAppService {
     return deriveProjects(
       metas,
       this.deps.settings.get().workspaces ?? [],
-      familyTimes ? { familyTimes } : undefined,
+      {
+        ...(familyTimes ? { familyTimes } : {}),
+        visibility: isRemoteVisible,
+      },
     );
   }
 

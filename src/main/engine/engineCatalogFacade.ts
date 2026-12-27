@@ -19,7 +19,7 @@ import type {
   SessionMeta,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import { engineManifest, kimiKapCatalogAvailable } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS, engineManifest, isCustomAcpEngine, kimiKapCatalogAvailable } from '@shared/engines';
 import { mergeEngineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { collectProviderNames, hiddenModelSlugs, modelProviderLabel, modelVisibilitySpec } from '@shared/modelCatalog';
 import {
@@ -408,7 +408,7 @@ function watchPendingSegments(pending: readonly Promise<SegmentCatalog | null>[]
 }
 
 function unknownEnginesInSnap(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): EngineId[] {
-  const keys = engines ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const keys = engines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
   const out: EngineId[] = [];
   for (const id of keys) {
     const entry = snap?.[id] as { probeState?: string; authProbeState?: string; catalogProbeState?: string } | undefined;
@@ -443,7 +443,7 @@ function seedSingleEngineSnapCacheFromFull(
 ): { merged: EngineConfigsSnapshot; hasPendingNewer: boolean } {
   let merged: EngineConfigsSnapshot = snap;
   let hasPendingNewer = false;
-  for (const id of Object.keys(ENGINE_LABELS) as EngineId[]) {
+  for (const id of BUILT_IN_ENGINE_IDS) {
     const committedNewer = (singleEngineCommitSeq.get(id) ?? 0) !== (commitSnapshot.get(id) ?? 0);
     const loadingNow = singleEngineSnapLoading.has(id);
     if (committedNewer || loadingNow) {
@@ -645,6 +645,7 @@ export async function isEngineAvailable(
   force: boolean,
   settings: SettingsStore,
 ): Promise<boolean> {
+  if (isCustomAcpEngine(engine)) return false;
   let res = await loadSingleEngineConfigSnap(engine, force, settings);
   if (res.invalidated) res = await loadSingleEngineConfigSnap(engine, false, settings);
   return mergeEngineAvailabilityFromSnapshot(null, res.snap)[engine];
@@ -657,7 +658,9 @@ export async function listAvailableEngines(
 ): Promise<EngineInfo[]> {
   const snap = await loadEngineConfigsSnap(force, settings);
   const avail = mergeEngineAvailabilityFromSnapshot(null, snap);
-  const order = settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const order = (settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[])).filter(
+    (id) => !isCustomAcpEngine(id),
+  );
   return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
 }
 
@@ -760,8 +763,8 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
 ]);
 
 function normalizeRequestedEngines(raw?: readonly EngineId[]): { all: boolean; list: EngineId[]; key: string } {
-  if (raw === undefined) return { all: true, list: Object.keys(ENGINE_LABELS) as EngineId[], key: '*' };
-  const valid = new Set<string>(Object.keys(ENGINE_LABELS));
+  if (raw === undefined) return { all: true, list: [...BUILT_IN_ENGINE_IDS], key: '*' };
+  const valid = new Set<string>(BUILT_IN_ENGINE_IDS);
   const unique = [...new Set(raw.filter((id): id is EngineId => typeof id === 'string' && valid.has(id)))].sort();
   return { all: false, list: unique, key: unique.join('\0') };
 }
@@ -898,7 +901,7 @@ async function buildCatalog(
   };
 
   const out: RemoteEngineSettingsCatalog = {};
-  const targetEngines = requestedEngines ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const targetEngines = requestedEngines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
   for (const engine of targetEngines) {
     const visibilityRows = enumerateEngineVisibilityRows(engine, modelSource);
     const entry = SEGMENT_BUILDERS.get(engine)?.({ ...buildCtx, visibilityRows });

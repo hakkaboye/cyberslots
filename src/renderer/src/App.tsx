@@ -3,6 +3,7 @@ import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 import { useBoardInboxCount } from './hooks/useBoardInboxCount';
 import { useChatStore } from './store/chatStore';
+import { useCustomAcpStore } from './store/customAcpStore';
 import { selectWindowOverlayOpen } from './store/shellRoute';
 import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
@@ -296,6 +297,12 @@ export default function App(): JSX.Element {
   // 键盘导航体系（Alt 系会话切换 / Ctrl+L 聚焦输入框 / Esc 焦点乒乓 /
   // 数字键审批应答 / 打字即聚焦）统一走 shortcuts.ts；下方是既有 Ctrl 系。
   useEffect(() => installGlobalShortcuts(), []);
+
+  // 加载并订阅桌面自定义 ACP 配置快照（零加密 env 明文）。
+  useEffect(() => {
+    void useCustomAcpStore.getState().load();
+    return useCustomAcpStore.getState().subscribe();
+  }, []);
 
   // 托盘「新建会话」与 Ctrl+N 同一行为：走统一导航出口 —— 退出赛马视图/总控台、
   // 关闭设置页等覆盖层，回到新建会话页（openNewSession）。

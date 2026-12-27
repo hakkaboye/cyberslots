@@ -5,6 +5,7 @@
  */
 
 import { promises as fsp } from 'node:fs';
+import { isCustomAcpEngine } from '@shared/engines';
 import {
   computeWorkspaceScopeKey,
   deriveSessionLinkExecutionPlan,
@@ -46,7 +47,7 @@ function isHiddenSessionId(
     typeof sessions.metaOf === 'function'
       ? sessions.metaOf(sessionId)
       : sessions.list?.().find((m) => m.id === sessionId);
-  return Boolean(meta && isSessionHiddenFromLinkCatalog(meta));
+  return Boolean(meta && (isSessionHiddenFromLinkCatalog(meta) || isCustomAcpEngine(meta.engine)));
 }
 
 const MAX_REMOTE_SESSION_LINK_BYTES = 64 * 1024;
@@ -256,6 +257,15 @@ export function createSessionLinkRoutes(getHost: () => RpcSessionLinkHost): RpcR
       const links = sanitizeSessionLinkDraftItems(params.links, defaultScope) ?? [];
       if (links.length === 0 || (hasRawDispatch && !links.some((l) => l.mode === 'dispatch'))) {
         throw new RemoteError(-32602, 'invalid_params: links');
+      }
+      // R-2：全模式（含 read 与 dispatch）逐条拦自定义 ACP 目标（规避 validateRawSessionLinkDispatchRequest 跳过 read）。
+      if (host.deps?.sessions) {
+        for (const link of links) {
+          const targetMeta = host.deps.sessions.metaOf(link.targetSessionId);
+          if (targetMeta && (isSessionHiddenFromLinkCatalog(targetMeta) || isCustomAcpEngine(targetMeta.engine))) {
+            throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+          }
+        }
       }
       const deps = host.deps;
       const plan = deriveSessionLinkExecutionPlan(links);

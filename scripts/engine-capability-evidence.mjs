@@ -803,6 +803,13 @@ export function extractSubagentRawEvidence(engine, frames, snapshot = {}) {
       return extractAntigravityRawEvidence(frames, snapshot);
     case 'pi':
       return extractPiRawEvidence(frames);
+    case 'acp':
+      return {
+        applicable: false,
+        totalTokens: { observed: false },
+        totalDurationMs: { observed: false },
+        totalToolUseCount: { observed: false },
+      };
     default:
       throw new Error(`EVIDENCE_SCHEMA: 未知引擎 ${String(engine)}`);
   }
@@ -975,9 +982,9 @@ export function auditCapabilityEvidence({
   const members = [];
   const scannedEngines = [];
   const missingEngines = [];
-  let deferredPiEntry = null;
+  const deferredNoSubagentEntries = [];
 
-  const emitPiNoSubagent = (eng, engineDecl) => {
+  const emitNoSubagent = (eng, engineDecl) => {
     scannedEngines.push({
       engine: eng,
       present: false,
@@ -1011,17 +1018,16 @@ export function auditCapabilityEvidence({
       const scenarioDir = existsSync(nestedDir) ? nestedDir : flatDir && existsSync(flatDir) ? flatDir : undefined;
       if (scenarioDir) scenarioEntries.push({ scenario: scenName, dir: scenarioDir });
     }
-    const isPiNoSubagent =
-      eng === 'pi' &&
+    const isNoSubagentEngine =
       scenarioEntries.length === 0 &&
       SUBAGENT_STATS_KEYS.every((f) => engineDecl[f]?.unsupportedCause === 'not-applicable');
 
-    if (isPiNoSubagent) {
-      // 多引擎且 allowMissingScenario 时延迟 emit pi：避免仅因 pi=not-applicable 把全无 subagent 目录误判为非空。
+    if (isNoSubagentEngine) {
+      // 多引擎且 allowMissingScenario 时延迟 emit not-applicable 引擎（pi / acp）：避免把全无 subagent 目录误判为非空。
       if (engine === undefined && allowMissingScenario) {
-        deferredPiEntry = { engine: eng, engineDecl };
+        deferredNoSubagentEntries.push({ engine: eng, engineDecl });
       } else {
-        emitPiNoSubagent(eng, engineDecl);
+        emitNoSubagent(eng, engineDecl);
       }
       continue;
     }
@@ -1107,11 +1113,15 @@ export function auditCapabilityEvidence({
     }
   }
 
-  if (deferredPiEntry) {
+  if (deferredNoSubagentEntries.length > 0) {
     if (scannedEngines.some((e) => e.present === true)) {
-      emitPiNoSubagent(deferredPiEntry.engine, deferredPiEntry.engineDecl);
+      for (const entry of deferredNoSubagentEntries) {
+        emitNoSubagent(entry.engine, entry.engineDecl);
+      }
     } else {
-      missingEngines.push(deferredPiEntry.engine);
+      for (const entry of deferredNoSubagentEntries) {
+        missingEngines.push(entry.engine);
+      }
     }
   }
 

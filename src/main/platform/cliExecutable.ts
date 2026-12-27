@@ -39,6 +39,15 @@ export interface ResolveCliEntryOptions extends CliResolveOptions {
   buildJsSpec?: (filePath: string, extraArgs: string[]) => CliCommandSpec | undefined;
   fallbackJsLookup?: (dirname: string) => string | undefined;
   unwrappedShimPolicy?: 'reject' | 'shell';
+  /** 拒绝 UNC 路径（`\\host\share` 或 `//host/share`），用于高风险自定义本地 CLI。 */
+  rejectUnc?: boolean;
+  /** 严格 shim 解包：先按原路径解析 `%~dp0` 再 realpath，且拒绝多分支指向不同目标的 shim。 */
+  strictShimUnwrap?: boolean;
+}
+
+export function isUncPath(filePath: string): boolean {
+  const trimmed = filePath.trim();
+  return /^(\\\\|\/\/)/.test(trimmed);
 }
 
 type ElectronProcess = NodeJS.Process & { noAsar?: boolean };
@@ -77,7 +86,10 @@ const nodeFileSystem: CliResolveFileSystem = {
   fileSize: nodeStatSize,
   accessExecutable: (filePath) => accessSync(filePath, constants.X_OK),
   readFile: (filePath) => readFileSync(filePath),
-  realpath: (filePath) => withNoAsarForPath(filePath, () => realpathSync(filePath)),
+  realpath: (filePath) =>
+    withNoAsarForPath(filePath, () =>
+      typeof realpathSync.native === 'function' ? realpathSync.native(filePath) : realpathSync(filePath),
+    ),
 };
 
 export function stripSurroundingQuotes(value: string): string {
@@ -420,11 +432,9 @@ export function hasCustomShimEnvironment(text: string): boolean {
 }
 
 function readShimText(shimPath: string, fileSystem: CliResolveFileSystem): string | undefined {
-  try {
-    return fileSystem.readFile(shimPath).subarray(0, SHIM_READ_LIMIT).toString('utf8').replace(/^\uFEFF/, '');
-  } catch {
-    return undefined;
-  }
+  const buf = readCliFileBounded(shimPath, SHIM_READ_LIMIT, fileSystem);
+  if (!buf) return undefined;
+  return buf.toString('utf8').replace(/^\uFEFF/, '');
 }
 
 function pathOpsFor(filePath: string, platform: NodeJS.Platform) {
@@ -625,15 +635,36 @@ function unwrapPackageShimFromTargets(
   shimPath: string,
   platform: NodeJS.Platform,
   fileSystem: CliResolveFileSystem,
+  opts?: { strictSingleTarget?: boolean; rejectUnc?: boolean },
 ): string | undefined {
   const shimOps = pathOpsFor(shimPath, platform);
   const normalizedShimDir = shimOps.normalize(shimOps.dirname(shimPath)).replace(/[\\/]+$/, '');
   const inBinDir = /[\\/]node_modules[\\/]\.bin$/i.test(normalizedShimDir);
 
+  if (opts?.strictSingleTarget) {
+    const resolvedTargets: string[] = [];
+    for (const raw of rawTargets) {
+      if (!/\.(?:js|mjs|cjs|exe)$/i.test(raw)) return undefined;
+      const target = resolveAnchoredPath(raw, shimPath, platform);
+      if (!target) return undefined;
+      if (opts.rejectUnc && isUncPath(target)) return undefined;
+      if (!inBinDir && !/[\\/]node_modules[\\/]/i.test(target)) return undefined;
+      if (/\.asar[\\/]/i.test(target)) return undefined;
+      resolvedTargets.push(target);
+    }
+    if (resolvedTargets.length === 0) return undefined;
+    const keyOf = (p: string): string => (shimOps === win32 ? p.toLowerCase() : p);
+    const firstKey = keyOf(resolvedTargets[0]!);
+    if (resolvedTargets.some((t) => keyOf(t) !== firstKey)) return undefined;
+    const target = resolvedTargets[0]!;
+    return fileSystem.isFile(target) ? target : undefined;
+  }
+
   for (const raw of rawTargets) {
     if (!/\.(?:js|mjs|cjs|exe)$/i.test(raw)) continue;
     const target = resolveAnchoredPath(raw, shimPath, platform);
     if (!target) continue;
+    if (opts?.rejectUnc && isUncPath(target)) continue;
     if (!inBinDir && !/[\\/]node_modules[\\/]/i.test(target)) continue;
     // Electron 对 .asar 子路径的 isFile/statSync 会永久打开并缓存归档句柄，且普通 Node 无法直接执行归档内 JS。
     if (/\.asar[\\/]/i.test(target)) continue;
@@ -725,44 +756,55 @@ export function resolveCliEntry(
   opts: ResolveCliEntryOptions = {},
 ): ResolvedCliEntry | undefined {
   const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  if (opts.rejectUnc && isUncPath(filePath)) return undefined;
   let realPath = filePath;
   try {
     realPath = fileSystem.realpath(filePath);
   } catch {
     // Keep the original path for diagnostics when realpath is unavailable.
   }
+  if (opts.rejectUnc && isUncPath(realPath)) return undefined;
   const buildJs = (target: string, unwrapped: boolean): ResolvedCliEntry | undefined => {
+    const resolvedTarget = opts.strictShimUnwrap ? resolveCliRealpath(target, fileSystem) : target;
+    if (opts.rejectUnc && isUncPath(resolvedTarget)) return undefined;
     const spec = opts.buildJsSpec
-      ? opts.buildJsSpec(target, extraArgs)
+      ? opts.buildJsSpec(resolvedTarget, extraArgs)
       : {
           command: opts.nodeRuntime ?? process.execPath,
-          args: [target, ...extraArgs],
-          label: `node ${target}`,
+          args: [resolvedTarget, ...extraArgs],
+          label: `node ${resolvedTarget}`,
           shell: false,
         };
-    return spec ? { ...spec, realPath: target, unwrapped } : undefined;
+    return spec ? { ...spec, realPath: resolvedTarget, unwrapped } : undefined;
   };
   if (isJsEntry(realPath)) return buildJs(realPath, false);
-  if (isShimScript(realPath)) {
+  if (isShimScript(realPath) || (opts.strictShimUnwrap && isShimScript(filePath))) {
     const platform = opts.platform ?? process.platform;
-    const ops = pathOpsFor(realPath, platform);
+    const anchorPath = opts.strictShimUnwrap && isShimScript(filePath) ? filePath : realPath;
+    const ops = pathOpsFor(anchorPath, platform);
     const shimText = readShimText(realPath, fileSystem);
     const hasCustomEnv = shimText !== undefined && hasCustomShimEnvironment(shimText);
-    const passthroughTargets = shimText && !hasCustomEnv ? inspectShimPassthrough(shimText, realPath) : [];
+    const passthroughTargets = shimText && !hasCustomEnv ? inspectShimPassthrough(shimText, anchorPath) : [];
     const target =
       (!hasCustomEnv && passthroughTargets.length > 0
-        ? unwrapPackageShimFromTargets(passthroughTargets, realPath, platform, fileSystem)
-        : undefined) ?? (!hasCustomEnv ? opts.fallbackJsLookup?.(ops.dirname(realPath)) : undefined);
+        ? unwrapPackageShimFromTargets(passthroughTargets, anchorPath, platform, fileSystem, {
+            strictSingleTarget: opts.strictShimUnwrap,
+            rejectUnc: opts.rejectUnc,
+          })
+        : undefined) ?? (!hasCustomEnv ? opts.fallbackJsLookup?.(ops.dirname(anchorPath)) : undefined);
     if (target) {
+      if (opts.rejectUnc && isUncPath(target)) return undefined;
       if (isJsEntry(target)) {
         const jsSpec = buildJs(target, true);
         if (jsSpec) return jsSpec;
       }
       if (/\.exe$/i.test(target)) {
-        return { command: target, args: extraArgs, label: target, shell: false, realPath: target, unwrapped: true };
+        const targetRealPath = opts.strictShimUnwrap ? resolveCliRealpath(target, fileSystem) : target;
+        if (opts.rejectUnc && isUncPath(targetRealPath)) return undefined;
+        return { command: target, args: extraArgs, label: target, shell: false, realPath: targetRealPath, unwrapped: true };
       }
     }
-    if (/\.ps1$/i.test(realPath) && !hasCustomEnv && shimText !== undefined) {
+    if (/\.ps1$/i.test(realPath) && !hasCustomEnv && shimText !== undefined && !opts.strictShimUnwrap) {
       const sibling = resolvePs1SiblingFallback(realPath, passthroughTargets, platform, fileSystem);
       if (sibling) return resolveCliEntry(sibling, extraArgs, opts);
     }

@@ -117,6 +117,7 @@ const ENGINE_ADAPTERS = Object.freeze({
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
   antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
+  acp: 'src/main/engine/acp-custom/CustomAcpAdapter.ts',
 });
 
 const privateNameCache = new Map();
@@ -217,7 +218,8 @@ function allPrivateNames(root) {
 /** @param {string} root @param {string} absFile */
 function privateNamesForFile(root, absFile) {
   const posix = toPosix(absFile);
-  const engine = /(?:^|\/)src\/main\/engine\/([^/]+)\//u.exec(posix)?.[1];
+  const rawEngine = /(?:^|\/)src\/main\/engine\/([^/]+)\//u.exec(posix)?.[1];
+  const engine = rawEngine === 'acp-custom' ? 'acp' : rawEngine;
   if (engine && Object.hasOwn(ENGINE_ADAPTERS, engine)) {
     return privateNamesForAdapter(root, ENGINE_ADAPTERS[engine]);
   }

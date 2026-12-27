@@ -175,6 +175,7 @@ export function enumerateRawEngineModelOptions(engine: EngineId, src: EngineMode
       ...(m.provider ? { group: m.provider, groupLabel: modelProviderLabel(m.provider) } : {}),
     })),
     'antigravity-probe': () => antigravityModels.map((m) => ({ value: m.slug, label: m.displayName || m.slug })),
+    'acp-custom': () => [],
     'opencode-catalog': () => {
       const names = collectProviderNames(ocCatalog?.models ?? []);
       return (ocCatalog?.models ?? []).map((m) => ({
@@ -257,6 +258,7 @@ function modelContextWindow(engine: EngineId, modelId: string, src: EngineModelS
     'dsh-catalog': () => src.dshCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
     'pi-probe': () => src.piModels.find((m) => m.slug === modelId)?.contextWindow,
     'antigravity-probe': () => src.antigravityModels.find((m) => m.slug === modelId)?.contextWindow,
+    'acp-custom': () => undefined,
     'opencode-catalog': () => src.ocCatalog?.models?.find((m) => m.slug === modelId)?.contextWindow,
   };
   return readers[source]();
@@ -370,6 +372,7 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
       return piModels.find((m) => !hidden.has(m.slug))?.slug ?? '';
     },
     'antigravity-probe': () => enumerateEngineModelOptions(engine, src)[0]?.value ?? '',
+    'acp-custom': () => '',
     'opencode-catalog': () => {
       if (!ocCatalog) return '';
       const hidden = new Set(hiddenModelSlugs(src.settings, engine));
@@ -413,6 +416,7 @@ export function engineModelEfforts(engine: EngineId, modelId: string, src: Engin
       return entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
     },
     'claude-aliases': () => CLAUDE_EFFORTS,
+    'acp-custom': () => [],
   };
   return readers[source]() ?? [];
 }
@@ -492,6 +496,7 @@ export function engineModelDefaultEffort(engine: EngineId, modelId: string, src:
         ? entry.defaultEffort
         : efforts[efforts.length - 1];
     },
+    'acp-custom': () => undefined,
   };
   return readers[source]();
 }
@@ -557,6 +562,7 @@ export function modelDisplayLabel(
         stripPrefix: false,
         lang,
       }),
+    'acp-custom': () => sharedModelDisplayLabel(id, { stripPrefix: false, lang }),
   };
   const source = engine ? engineManifest(engine)?.modelCatalogSource : undefined;
   return readers[source ?? 'codex-config']();
@@ -624,6 +630,7 @@ const THINKING_FALLBACK_BY_SOURCE: Record<
     const defaultEffort = efforts.includes(candidate) ? candidate : efforts[efforts.length - 1];
     return { efforts, defaultEffort };
   },
+  'acp-custom': () => undefined,
 };
 
 export function resolveEngineThinkingFallback(
@@ -817,6 +824,7 @@ export function engineModelCatalogKnown(engine: EngineId, src: EngineModelSource
     'dsh-catalog': () => (src.dshCatalog?.models?.length ?? 0) > 0,
     'pi-probe': () => src.piModels.length > 0,
     'antigravity-probe': () => src.antigravityModels.length > 0,
+    'acp-custom': () => false,
   };
   return knownBySource[source]();
 }
@@ -844,6 +852,7 @@ export function engineModelKnown(engine: EngineId, modelId: string, src: EngineM
     'dsh-catalog': () => Boolean(dshCatalog?.models?.some((m) => m.slug === trimmed)),
     'pi-probe': () => piModels.some((m) => m.slug === trimmed),
     'antigravity-probe': () => antigravityModels.some((m) => m.slug === canonical),
+    'acp-custom': () => false,
   };
   return knownBySource[source]();
 }

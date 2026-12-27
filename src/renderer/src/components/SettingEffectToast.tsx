@@ -47,6 +47,7 @@ const MODEL_BODY_KEYS: Record<ModelSwitchEffect, MsgKey> = {
 
 const PERM_BODY_KEYS: Record<PermissionSwitchEffect, MsgKey> = {
   live: 'settingEffectPermLive',
+  'live-allow-once': 'settingEffectPermAcp',
   'live-pending': 'settingEffectPermLivePending',
   'omp-yolo': 'settingEffectPermOmpYolo',
   'turn-end': 'settingEffectPermTurnEnd',

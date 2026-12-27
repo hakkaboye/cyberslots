@@ -81,6 +81,7 @@ export const AGENT_PRESET_ENGINES: Record<EngineId, boolean> = {
   claude: false,
   dsh: true,
   pi: false,
+  acp: false,
 };
 
 export function engineSupportsAgentPreset(engine: string | undefined): boolean {
@@ -104,6 +105,7 @@ export const TOOL_TERMINAL_SEMANTICS: Record<EngineId, ToolTerminalSemantics> = 
   antigravity: 'fold-merged',
   claude: 'fold-merged',
   pi: 'fold-merged',
+  acp: 'fold-merged',
 };
 
 export function toolTerminalCarriesStructure(engine: EngineId): boolean {
@@ -1486,6 +1488,148 @@ export const ENGINE_CAPABILITIES = {
     ),
   },
 
+  // ---------------------------------------------------------------- acp（通用自定义 ACP CLI，T2 核心面）
+  // 任意本地 ACP v1 CLI 仅保证公共最小核心面（握手、流式回复、停止、工具卡、权限裁决与可选 session/load）；
+  // 所有 34 个扩展能力面按诚实基线显式声明 unsupported，绝不伪造不支持的控件或吞掉报错。
+  acp: {
+    goal: U(
+      '通用自定义 ACP v1 规范没有 Goal 协议方法与持续目标执行状态机，无法跨 CLI 保证原生长目标闭环',
+      '双端隐藏 Goal 入口与 GoalBar，并禁止对自定义 ACP 会话下发 Goal',
+    ),
+    goalLiveEdit: U(
+      '通用自定义 ACP v1 规范不支持运行中热改目标或原生 Goal 能力，不存在可编辑目标状态',
+      '双端隐藏运行中编辑 Goal 入口',
+    ),
+    steer: U(
+      '通用自定义 ACP v1 规范没有标准运行中插话 steer RPC，不能跨 CLI 保证在途注入语义',
+      '忙碌时仅允许排队到下回合发送，不展示原生引导中控件',
+    ),
+    steerCancel: U(
+      '通用自定义 ACP v1 规范既无原生 steer 注入也没有可撤回消息确认帧，无法撤回在途引导',
+      '不渲染引导撤回图标，排队项在发送前按普通队列管理',
+    ),
+    fork: U(
+      '通用自定义 ACP Phase 1 不承诺 session/fork 协议支持，分叉统一退回会话级历史种子新建路径',
+      '不走原生分叉；需要携带历史时由新建会话历史摘要路径承接',
+    ),
+    compact: U(
+      '通用自定义 ACP v1 规范没有统一的上下文压缩 RPC 与结果水位回流契约',
+      '双端隐藏上下文压缩按钮，避免发起必败请求',
+    ),
+    swarm: U(
+      '通用自定义 ACP v1 规范没有多代理 Swarm 编排协议与看板事件流',
+      '桌面与移动端不渲染 Swarm 开关与看板入口',
+    ),
+    tower: U(
+      '通用自定义 ACP v1 规范没有控制塔分支与任务收件箱编排协议',
+      '双端不渲染 Tower 开关与控制塔行条',
+    ),
+    subagentRoles: U(
+      '通用自定义 ACP v1 规范的 session/new 没有逐角色子代理模型配置字段',
+      '设置页不渲染自定义 ACP 的逐角色模型覆盖区',
+    ),
+    builtinAgentSwitches: U(
+      '通用自定义 ACP CLI 形态由用户本地进程决定，不存在统一的内置代理开关配置面',
+      '设置页不渲染内置代理开关控件',
+    ),
+    builtinAgentTakeovers: U(
+      '通用自定义 ACP CLI 没有把本应用角色覆写到引擎原生代理名的标准协议通道',
+      '设置页不渲染同名接管配置区',
+    ),
+    nativeSlashCommand: U(
+      '通用自定义 ACP v1 规范没有独立斜杠命令执行端点，用户输入统一经 session/prompt 发送',
+      '不调用 adapter.command()，输入按普通提示文本下发',
+    ),
+    commandCatalog: U(
+      '通用自定义 ACP Phase 1 不消费不稳定的自定义斜杠命令目录，也不提供目录拉取端点',
+      '斜杠目录不展示自定义 ACP 专有命令项',
+    ),
+    nativeSkillPrompt: U(
+      '通用自定义 ACP v1 规范的 prompt 内容块没有独立技能协议字段，不支持原生技能直发',
+      '技能统一退回本地文件全文展开为提示文本发送',
+    ),
+    nativeInject: U(
+      '通用自定义 ACP v1 规范没有向会话写入合成历史记录的协议接口',
+      '跨引擎切换统一回落到历史摘要种子文本重放',
+    ),
+    nativeDocumentAttach: U(
+      '通用自定义 ACP Phase 1 不声明原生 PDF/办公文档内容块，避免异构 CLI 拒收非文本资源块',
+      '文档附件按契约 465 统一走本地文本抽取或路径说明降级发送',
+    ),
+    modelDocDetection: U(
+      '通用自定义 ACP Phase 1 不拉取上游模型目录与模态元数据，无法按模型判定文档支持能力',
+      '所有文档附件统一按保守降级路径处理，不按模型开关放行',
+    ),
+    inFlightUsage: U(
+      '通用自定义 ACP CLI 对流式用量字段口径不统一（部分报累计、部分缺失），Phase 1 不上报在途用量',
+      '回合进行中不渲染实时 token 水位估算，避免误导统计',
+    ),
+    contextWindowPush: U(
+      '通用自定义 ACP Phase 1 不拉取模型目录也不接受无保障的窗口覆盖推送，避免虚假上限',
+      '不展示上下文窗口进度环与手动窗口推送',
+    ),
+    askUserForm: U(
+      '通用自定义 ACP Phase 1 明确拒收 elicitation/create（返回 -32601），不桥接结构化表单提问',
+      '仅渲染标准权限确认卡，不弹出多题表单卡',
+    ),
+    askUserFreeText: U(
+      '通用自定义 ACP v1 的 session/request_permission 仅接受预定义 optionId，不含自由文本回答字段',
+      '审批卡隐藏自由文本自定义回复输入框',
+    ),
+    readOnlyAttestation: N(
+      'src/main/engine/readOnlyCanary.test.ts',
+      'ACP：readOnly 强制 approval-veto 断言有效，L2 秒拒全部 session/request_permission 且无审批卡/无 awaiting',
+    ),
+    planStream: U(
+      '通用自定义 ACP Phase 1 不承诺 plan 模式与结构化计划文档流，避免对异构 CLI 输出误解析',
+      '双端隐藏 Plan 模式开关与计划卡片流',
+    ),
+    backgroundLedger: U(
+      '通用自定义 ACP v1 规范没有跨回合后台子任务终态台账事件，无法保证可追踪终态',
+      '不渲染后台任务台账条，避免卡死无终态条目',
+    ),
+    turnEnvelope: U(
+      '通用自定义 ACP Phase 1 仅支持用户发起的同步问答回合，不存在后台唤醒的自起回合包络',
+      '不启用自起回合静默收尾，按显式 PromptResponse 结束回合',
+    ),
+    usageMetering: U(
+      '异构自定义 ACP CLI 的 usage 字段存在累计与增量混报风险，Phase 1 不写入全局费用与用量台账',
+      '回合尾不展示伪造费用或错误估算 token，用量页不含自定义 ACP 分栏',
+    ),
+    goalState: U(
+      '通用自定义 ACP v1 规范没有 Goal 状态推送事件源，适配器不合成 goal.update 事件',
+      '界面不渲染 Goal 状态胶囊与进度栏',
+    ),
+    swarmState: U(
+      '通用自定义 ACP v1 规范没有 Swarm 状态事件源，适配器不发射 swarm.update 事件',
+      '界面不渲染 Swarm 状态回声控件',
+    ),
+    towerState: U(
+      '通用自定义 ACP v1 规范没有控制塔状态事件源，适配器不发射 tower.update 事件',
+      '界面不渲染 Tower 状态条与回声徽标',
+    ),
+    subagentCards: U(
+      '通用自定义 ACP v1 规范没有统一的子代理任务卡事件结构，无法跨 CLI 区分普通工具与子代理',
+      '不渲染专属子代理任务卡，工具调用统一以标准工具卡展示',
+    ),
+    subagentCardFields: U(
+      '通用自定义 ACP v1 规范无统一子代理任务卡通道，不存在子代理结构化字段来源',
+      '所有子代理卡片字段区域不可达',
+    ),
+    thinkingTier: U(
+      '通用自定义 ACP Phase 1 不读写模型思考档 configOptions，交由目标 CLI 自身默认配置控制',
+      '输入框隐藏思考深度胶囊，不发思考档切换请求',
+    ),
+    steerAck: U(
+      '通用自定义 ACP v1 规范没有引导消息消费确认帧，适配器不伪造 steer.confirmed 事件',
+      '队列按普通待发状态展示，不显示引导已确认徽标',
+    ),
+    contextLostSignal: U(
+      '通用自定义 ACP v1 规范没有专用上下文丢失事件，恢复失败统一走只读降级或标准错误通道',
+      '会话无法恢复时通过只读状态横幅与错误提示告知用户',
+    ),
+  },
+
 } satisfies Record<CapabilityEngineId, Record<CapabilityFaceId, CapabilityDeclaration>>;
 
 // ---------------------------------------------------------------- 字段级并列表
@@ -1779,6 +1923,46 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
   },
 
+  // ---------------------------------------------------------------- acp（无子代理面）
+  acp: {
+    taskPrompt: U(
+      '通用自定义 ACP v1 规范没有子代理派发协议，不存在可提取的任务书入参',
+      '不渲染子代理卡，任务书区域不可达',
+    ),
+    transcript: U(
+      '通用自定义 ACP v1 规范没有子代理过程流通道，不存在独立子代理转录流',
+      '不渲染子代理卡，过程流区域不可达',
+    ),
+    resultText: U(
+      '通用自定义 ACP v1 规范没有子代理结果回传帧，工具输出归属主会话工具卡',
+      '不渲染子代理卡，结果区域不可达',
+    ),
+    stats: U(
+      '通用自定义 ACP v1 规范没有逐子代理用量通道，且 Phase 1 不统计异构 CLI 用量',
+      '不渲染子代理卡，用量统计区域不可达',
+    ),
+    background: U(
+      '通用自定义 ACP v1 规范没有跨回合后台子代理终态协议，不标记后台运行子代理',
+      '不渲染子代理卡，后台徽标不可达',
+    ),
+    bgTracking: U(
+      '通用自定义 ACP v1 规范没有后台子代理跟踪通道，不生成异步跟踪状态',
+      '不渲染子代理卡，跟踪徽标不可达',
+    ),
+    agentType: U(
+      '通用自定义 ACP v1 规范没有子代理角色类型字段，不存在可映射的 agentType',
+      '不渲染子代理卡，角色徽标不可达',
+    ),
+    model: U(
+      '通用自定义 ACP v1 规范没有逐子代理模型字段，不存在可展示的子代理模型',
+      '不渲染子代理卡，模型徽标不可达',
+    ),
+    name: U(
+      '通用自定义 ACP v1 规范没有子代理实例名字段，不存在可展示的实例名称',
+      '不渲染子代理卡，名字徽标不可达',
+    ),
+  },
+
 } satisfies Record<CapabilityEngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
 
 // ---------------------------------------------------------------- 子代理 stats 复合子键表
@@ -2002,6 +2186,32 @@ export const SUBAGENT_STATS_CAPABILITIES = {
       evidenceBinding: 'pi.subagent.not_applicable.totalToolUseCount',
     },
   },
+  acp: {
+    totalTokens: {
+      declaration: U(
+        '通用自定义 ACP v1 规范没有子代理能力面，不存在逐子代理 token 统计来源',
+        '不渲染子代理卡，子代理 token 区域不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'acp.subagent.not_applicable.totalTokens',
+    },
+    totalDurationMs: {
+      declaration: U(
+        '通用自定义 ACP v1 规范没有子代理能力面，不存在逐子代理时长统计来源',
+        '不渲染子代理卡，子代理时长区域不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'acp.subagent.not_applicable.totalDurationMs',
+    },
+    totalToolUseCount: {
+      declaration: U(
+        '通用自定义 ACP v1 规范没有子代理能力面，不存在逐子代理工具次数统计来源',
+        '不渲染子代理卡，子代理工具数区域不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'acp.subagent.not_applicable.totalToolUseCount',
+    },
+  },
 } satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>;
 
 // ---------------------------------------------------------------- 快照投影
@@ -2117,6 +2327,7 @@ const UNSTARTED_GOAL_SUPPORTED: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
+  acp: false,
 };
 
 /** 未启动会话（尚无能力快照）是否默认支持 Goal（仅 codex 无条件支持；kimi 视通道而定）。 */
@@ -2135,6 +2346,7 @@ const GOAL_BLOCKED_IS_TERMINAL: Record<EngineId, boolean> = {
   omp: false,
   pi: false,
   antigravity: false,
+  acp: false,
 };
 
 /** blocked 态 Goal 是否属不可恢复终态（仅 Claude Stop hook 结构性失效无法经 resume 重启）。 */
@@ -2153,6 +2365,7 @@ const MAGIC_KEYWORD_ENGINES: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
+  acp: false,
 };
 
 /** 正文魔法关键词（ultrathink/orchestrate/workflowz）提示开关（仅 omp 生效）。 */
@@ -2171,6 +2384,7 @@ const ENGINE_HIDES_APPROX_TOKENS: Record<EngineId, boolean> = {
   dsh: false,
   pi: false,
   antigravity: false,
+  acp: true,
 };
 
 /** 回合用量卡片是否展示 token 数（kimi ACP 降级会话的 approx 字符估算只留用时，不误导显示 token）。 */
@@ -2387,6 +2601,7 @@ export const ENGINE_TURN_SETTLE_QUIET_MS: Record<EngineId, number> = {
   pi: 2_000,
   antigravity: 2_000,
   dsh: 2_000,
+  acp: 2_000,
 };
 
 export function engineTurnSettleQuietMs(engine: EngineId): number {

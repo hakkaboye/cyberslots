@@ -7,6 +7,12 @@ import {
   clampAntigravityEffort,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
+import {
+  buildCustomAcpMetaFields,
+  ensureCreateSessionTrust,
+  resolveCreateSessionInitialState,
+  resolveCustomAcpProfileForCreate,
+} from './sessionCustomAcpGuards';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import type {
   AppSettings,
@@ -67,7 +73,7 @@ export interface LifecycleOpsHost {
   readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
   readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'> &
     Partial<Pick<typeof worktreeService, 'forkFrom' | 'classifySessionChanges' | 'classifySessionChangesDetailed'>>;
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
   createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
   sharesWorktree: (a: SessionWorktree | undefined, b: SessionWorktree | undefined) => boolean;
@@ -296,26 +302,21 @@ export class SessionLifecycleOpsCoordinator {
           : ''
         : workspace?.folders[0] ?? req.cwd ?? '',
     );
-    const creatingWorktree = req.worktree?.mode === 'new' && !!cwd;
+    const customAcpProfile = resolveCustomAcpProfileForCreate(req);
+
+    const creatingWorktree = !customAcpProfile && req.worktree?.mode === 'new' && !!cwd;
     const xagentCrossEngineWork = Boolean(parentMeta && parentIsWork && req.engine !== parentMeta.engine);
-    const trustCandidates = cwd
-      ? [
-          cwd,
-          ...(parentMeta && parentIsWork
-            ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd))
-            : []),
-        ]
-      : [];
-    const pendingStoreConfirmRoots: string[] = [];
-    for (const root of trustCandidates) {
-      const trustCheck = await this.host.trust.isTrusted(req.engine, root);
-      if (!trustCheck.trusted) {
-        if (settings.workspaceAutoTrust) await this.host.trust.confirm(req.engine, root);
-        else throw this.host.createUntrustedWorkspaceError(req.engine, root);
-      } else if (xagentCrossEngineWork && trustCheck.source === 'store') {
-        pendingStoreConfirmRoots.push(root);
-      }
-    }
+    const pendingStoreConfirmRoots = await ensureCreateSessionTrust({
+      engine: req.engine,
+      cwd,
+      extraRoots: parentMeta && parentIsWork ? parentRoots.filter((r) => r && !isSameWorkspacePath(r, cwd)) : [],
+      xagentCrossEngineWork,
+      workspaceAutoTrust: settings.workspaceAutoTrust,
+      profileId: customAcpProfile?.id,
+      isTrusted: (eng, root, pid) => this.host.trust.isTrusted(eng, root, pid),
+      confirm: (eng, root, pid) => this.host.trust.confirm(eng, root, pid),
+      createUntrustedError: (eng, root, pid) => this.host.createUntrustedWorkspaceError(eng, root, pid),
+    });
     let worktreeMeta: SessionWorktree | undefined;
     let worktreeWarnings: string[] = [];
     let effectiveCwd = cwd;
@@ -489,6 +490,7 @@ export class SessionLifecycleOpsCoordinator {
       slotEfforts && slotEfforts.efforts.length > 0
         ? clampAntigravityEffort(initialEffort, slotEfforts.efforts, slotEfforts.defaultEffort)
         : initialEffort;
+    const initialState = resolveCreateSessionInitialState(req.engine, modelId, effectiveEffort);
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -507,9 +509,10 @@ export class SessionLifecycleOpsCoordinator {
       parentId: req.raceId || req.derivedKind === 'xagent' ? req.parentSessionId : undefined,
       ...(assignedAgySlot !== undefined ? { antigravityAccountSlot: assignedAgySlot } : {}),
       ...(inheritedCodexProviderId ? { codexProviderId: inheritedCodexProviderId } : {}),
+      ...buildCustomAcpMetaFields(customAcpProfile),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
-      modelId,
-      effort: effectiveEffort,
+      modelId: initialState.modelId,
+      effort: initialState.effort,
       permissionMode: normalizePermissionMode(
         req.engine,
         req.permissionMode ?? settings.defaultPermissionMode,
@@ -518,7 +521,7 @@ export class SessionLifecycleOpsCoordinator {
         ? (req.planMode ?? settings.defaultPlanMode)
         : false,
       agentPreset,
-      status: 'starting',
+      status: initialState.status,
       createdAt: Date.now(),
       updatedAt: Date.now(),
       pinned: false,
@@ -576,7 +579,9 @@ export class SessionLifecycleOpsCoordinator {
         req.parentSessionId ? { copyTranscriptsFrom: req.parentSessionId } : undefined,
       );
     }
-    void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
+    if (!initialState.skipColdStart) {
+      void this.host.trackStarting(live, this.host.startRuntime(live)).catch(() => undefined);
+    }
     return meta;
   }
 

@@ -3,7 +3,8 @@
  */
 import { join } from 'node:path';
 import { app } from 'electron';
-import { ENGINE_LABELS, type AnnotationSelection, type AppSettings, type ChatSelection, type EngineId, type EngineSwitchHandover, type SessionMeta, type UnifiedMessage } from '@shared/types';
+import { BUILT_IN_ENGINE_IDS, isCustomAcpEngine } from '@shared/engines';
+import type { AnnotationSelection, AppSettings, ChatSelection, EngineId, EngineSwitchHandover, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { XAgentRemotePort } from './xagentRpc';
 import { extractFileChips } from '@shared/fileChips';
 import { canSessionTriggerXAgent, isXAgentDispatchUnavailableError, sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
@@ -48,7 +49,7 @@ import type { ScreencastHub } from './screencastHub';
 export { RACE_ARTIFACT_KINDS, readRaceArtifactBody };
 
 export const SCOPE = 'remote.rpc';
-export const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
+export const REMOTE_ENGINE_IDS = [...BUILT_IN_ENGINE_IDS] as EngineId[];
 
 /** 将应用层 / 领域层异常转为传输层 RemoteError 抛出。 */
 export function throwAsRemoteError(err: unknown): never {
@@ -135,15 +136,15 @@ export function requireRemoteSession(sessions: SessionManager, sessionId: unknow
 export function requireRemoteSessionOrSidechat(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || m.archived || m.raceId) throw new RemoteError(4004, 'session not found');
+  if (!m || m.archived || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
   return m;
 }
 
-/** 会话守卫（sidechat + 归档放行版）：读历史/图片/运行时等只读投影用；race 仍拒绝。 */
+/** 会话守卫（sidechat + 归档放行版）：读历史/图片/运行时等只读投影用；race / custom-acp 仍拒绝。 */
 export function requireRemoteSessionOrSidechatAllowArchived(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || m.raceId) throw new RemoteError(4004, 'session not found');
+  if (!m || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
   return m;
 }
 
@@ -151,7 +152,7 @@ export function requireRemoteSessionOrSidechatAllowArchived(sessions: SessionMan
 export function requireArchivedRemoteSession(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || !m.archived || m.sidechat || m.raceId) throw new RemoteError(4004, 'session not found');
+  if (!m || !m.archived || m.sidechat || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
   return m;
 }
 

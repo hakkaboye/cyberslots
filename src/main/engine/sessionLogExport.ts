@@ -156,11 +156,12 @@ export function buildSessionLogBundle(input: {
   const matchIds = [input.meta.id, input.meta.engineSessionId, input.meta.parentId].filter(
     (x): x is string => typeof x === 'string' && x.length > 0,
   );
+  const { customAcpConfigFingerprint: _fp, ...safeMeta } = input.meta;
   return {
     schema: SCHEMA,
     exportedAt: new Date().toISOString(),
     app: input.appInfo,
-    session: input.meta,
+    session: safeMeta,
     messages: input.messages,
     settings: redactSettingsSnapshot(input.settings),
     logs: { matchIds, files: filterSessionLogLines(input.logFiles, matchIds) },

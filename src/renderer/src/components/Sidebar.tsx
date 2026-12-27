@@ -63,7 +63,11 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [freshWorkspaceId, setFreshWorkspaceId] = useState<string | null>(null);
   // 「Projects 组头 + → 选引擎 → 浏览目录 → 建会话」的中间态：浏览器第二步也要带上
   // 第一步选定的 dsh 模式（否则这一步把模式吞掉）。
-  const [quickProjectEngine, setQuickProjectEngine] = useState<{ engine: EngineId; agentPreset?: string } | null>(null);
+  const [quickProjectEngine, setQuickProjectEngine] = useState<{
+    engine: EngineId;
+    agentPreset?: string;
+    customAcpEngineId?: string;
+  } | null>(null);
   // 浮出侧栏打开工作区/目录弹窗（含无 column host 时就地渲染的遮罩）期间保活 peek，
   // 否则外层容器切回 opacity-0 会把就地挂载的工作区弹窗一并隐形。
   useSidebarPeekLock(!!overlay && (wsDialog.open || quickProjectEngine !== null));
@@ -165,17 +169,31 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const quickNewChat = (engine: EngineId, opts?: EnginePickOpts): void =>
     // dsh 模式（会话级、创建时定）：菜单里选的是哪个模式就带哪个，缺省由主进程
     // 按 engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
-    void createSession({ engine, cwd: '', ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+    void createSession({
+      engine,
+      cwd: '',
+      ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
+      ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+    });
   const quickNewProject = async (engine: EngineId, opts?: EnginePickOpts): Promise<void> => {
     const mode = settings?.folderPickerMode ?? 'builtin';
     if (mode === 'native') {
       const dir = await window.cyberslots.dialogPickFolder();
       if (dir) {
-        await createSession({ engine, cwd: dir, ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+        await createSession({
+          engine,
+          cwd: dir,
+          ...(opts?.customAcpEngineId ? { customAcpEngineId: opts.customAcpEngineId } : {}),
+          ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+        });
       }
     } else {
       // 目录浏览是第二步：模式随预选一起暂存，选完目录再一并带上（否则此处丢模式）。
-      setQuickProjectEngine({ engine, agentPreset: opts?.agentPreset });
+      setQuickProjectEngine({
+        engine,
+        agentPreset: opts?.agentPreset,
+        customAcpEngineId: opts?.customAcpEngineId,
+      });
     }
   };
   return (
@@ -382,6 +400,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             await createSession({
               engine: picked.engine,
               cwd: folders[0],
+              ...(picked.customAcpEngineId ? { customAcpEngineId: picked.customAcpEngineId } : {}),
               ...(picked.agentPreset ? { agentPreset: picked.agentPreset } : {}),
             });
           }}

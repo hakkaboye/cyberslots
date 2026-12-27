@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const DSH_MANIFEST = {
   id: 'dsh',
+  kind: 'builtin',
   label: 'DeepSeek Harness',
   shortLabel: 'DSH',
   tier: 1,

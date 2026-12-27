@@ -8,6 +8,7 @@
  */
 
 import { MCP_TOOL_SUPPORT, type EngineId } from './domain/engine';
+import { isCustomAcpEngine } from './engines';
 import type { SessionMeta } from './domain/session';
 import { cutText, truncateOneLine } from './text';
 
@@ -376,9 +377,9 @@ export function computeWorkspaceScopeKey(meta: WorkspaceScopeMeta): string {
 }
 
 export function isSessionHiddenFromLinkCatalog(
-  meta: Pick<SessionMeta, 'sidechat' | 'raceId' | 'derivedKind'>,
+  meta: Pick<SessionMeta, 'sidechat' | 'raceId' | 'derivedKind'> & { engine?: EngineId },
 ): boolean {
-  return Boolean(meta.sidechat || meta.raceId || meta.derivedKind);
+  return Boolean(meta.sidechat || meta.raceId || meta.derivedKind || isCustomAcpEngine(meta.engine));
 }
 
 export interface LinkEligibilityInput {
