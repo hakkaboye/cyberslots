@@ -413,12 +413,14 @@ class JourneyOmpTransport extends OmpTransport {
       return Promise.resolve({ type: 'response', id, command: type, success: true, data: { protocolVersion: 2 } });
     }
     if (type === 'get_state') {
+      const sessionFile = join(this.cwd, 'omp-session.jsonl');
+      writeFileSync(sessionFile, '{"type":"session","version":3,"id":"omp-journey"}\n', 'utf8');
       return Promise.resolve({
         type: 'response',
         id,
         command: type,
         success: true,
-        data: { sessionFile: join(this.cwd, 'omp-session.jsonl'), model: { provider: 'wb', id: 'deepseek-v4.1-flash', contextWindow: 200_000 } },
+        data: { sessionFile, model: { provider: 'wb', id: 'deepseek-v4.1-flash', contextWindow: 200_000 } },
       });
     }
     if (type === 'get_available_models') {

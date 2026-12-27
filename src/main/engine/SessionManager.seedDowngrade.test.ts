@@ -24,6 +24,7 @@ vi.mock('./modelContextWindow', () => ({
 }));
 
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
+import { log } from '../log/logger';
 import { PiAdapter } from './pi/PiAdapter';
 import { FakePiChannel } from './pi/fixtures/fakeChannel';
 import { OMP_PLUGIN } from './plugins/omp.plugin';
@@ -32,6 +33,7 @@ import { SessionManager } from './SessionManager';
 import {
   createTestLiveSession,
   createTestSessionManager,
+  hookMethod,
   makeFakeEngineAdapter,
   makeTestSessionMeta,
   sessionManagerSeam,
@@ -403,6 +405,165 @@ describe('Pi 延迟建档与毒 id 防重播 / 防双重种子', () => {
     expect(meta.engineSessionId).toBe(ompFile);
     expect(meta.contextSeed).toBeUndefined();
     expect(sm.getMessages(meta.id).some((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toBe(false);
+  });
+
+  it('★ OMP 幽灵锚点被清空后启动的新会话尚未落盘（返回空 id）：空闲回收再重开绝不二次降级、绝不重复弹「未能恢复」，且降级 ready 日志如实记 resumed:false', async () => {
+    const sm = makeSM();
+    const logSpy = vi.spyOn(log, 'info');
+    const forwardSpy = hookMethod<[string, EngineEvent], void>(sm, 'forward');
+    try {
+      const ghostFile = join(state.dir, '2026-12-25T05-10-36-356Z_01a2ab9b-ae44-776d-b36f-ad4d3b549d28.jsonl');
+      const seenResumeIds: Array<string | undefined> = [];
+      const it = sessionManagerSeam(sm);
+      it.setBuildAdapter(async (_meta, resumeSessionId) => {
+        seenResumeIds.push(resumeSessionId);
+        // 模拟修复后的 OmpAdapter：新会话文件尚未落盘前 start() 严格返回空串（契约 604）
+        return makeFakeEngineAdapter({
+          start: async () => ({ engineSessionId: '' }),
+          dispose: async () => undefined,
+        });
+      });
+
+      const meta = metaOf('omp-ghost-recovery', {
+        engine: 'omp',
+        cwd: state.dir,
+        engineSessionId: ghostFile,
+        contextWindow: 1_000_000,
+      });
+      inject(sm, meta, history());
+
+      await sm.warmUp(meta.id);
+      expect(seenResumeIds).toEqual([undefined]);
+      expect(meta.engineSessionId).toBeUndefined();
+      expect(
+        forwardSpy.calls.some(
+          ([sid, ev]) => sid === meta.id && ev.type === 'session.meta' && ev.patch.engineSessionId === '',
+        ),
+      ).toBe(true);
+      const readyCalls = logSpy.mock.calls.filter(
+        ([scope, msg, data]) =>
+          scope === 'session' &&
+          msg === 'engine runtime ready' &&
+          (data as Record<string, unknown> | undefined)?.sessionId === meta.id,
+      );
+      expect(readyCalls).toHaveLength(1);
+      expect((readyCalls[0]![2] as Record<string, unknown>).resumed).toBe(false);
+      const noticesAfterFirst = sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'));
+      expect(noticesAfterFirst).toHaveLength(1);
+      const seedAfterFirst = meta.contextSeed;
+      expect(seedAfterFirst).toBeTruthy();
+
+      // 模拟未发消息前空闲回收后再次打开：不得再报「未能恢复」，不得叠种
+      it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+      await sm.warmUp(meta.id);
+      expect(seenResumeIds).toEqual([undefined, undefined]);
+      expect(meta.engineSessionId).toBeUndefined();
+      expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+      expect(meta.contextSeed).toBe(seedAfterFirst);
+    } finally {
+      forwardSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('★ 降级披露公告绝不回流 <history> 种子，重复降级（含存量被污染种子）幂等收敛不堆叠多条「未能恢复」', async () => {
+    const sm = makeSM();
+    const it = sessionManagerSeam(sm);
+    const ghostA = join(state.dir, 'ghost-a.jsonl');
+    const ghostB = join(state.dir, 'ghost-b.jsonl');
+    const ghostC = join(state.dir, 'ghost-c.jsonl');
+    it.setBuildAdapter(async () =>
+      makeFakeEngineAdapter({
+        start: async () => ({ engineSessionId: '' }),
+        dispose: async () => undefined,
+      }),
+    );
+
+    const meta = metaOf('omp-dedup-notice', {
+      engine: 'omp',
+      cwd: state.dir,
+      engineSessionId: ghostA,
+      contextWindow: 1_000_000,
+    });
+    inject(sm, meta, history());
+
+    // 第 1 次降级：写出干净种子（不含降级公告）+ 追加 1 条「未能恢复」
+    await sm.warmUp(meta.id);
+    const seed1 = meta.contextSeed ?? '';
+    expect(seed1).toBeTruthy();
+    expect(seed1).not.toContain('未能恢复自己的会话记录');
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 即使此后再次出现失效锚点（无新回合）：seedHistoryFor 必须命中幂等（wrote:false），种子与公告均不增殖
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.engineSessionId = ghostB;
+    await sm.warmUp(meta.id);
+    expect(meta.contextSeed).toBe(seed1);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 存量被旧构建污染的种子（在 </history> 内部夹带了旧公告）：再次降级时应清洗种子，且尾部已有同公告时原位收敛不追加第 2 条
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    const polluted = seed1.replace(
+      '\n</history>',
+      '\n【系统】⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续（3/3 轮历史已重播）\n</history>',
+    );
+    expect(polluted).not.toBe(seed1);
+    meta.contextSeed = polluted;
+    meta.engineSessionId = ghostC;
+    await sm.warmUp(meta.id);
+    expect(meta.contextSeed).toBe(seed1);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(1);
+
+    // 原位 patch 分支：当尾部已有降级公告但明细变化（如旧预算/旧文案）且后面跟着普通系统消息时，原位更新原 id 不追加第 2 条
+    const existingNotice = sm
+      .getMessages(meta.id)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.includes('未能恢复'))!;
+    it.messageStore.patch(meta.id, existingNotice.id, (prev) =>
+      prev.kind === 'system' ? { ...prev, detail: '旧明细占位' } : prev,
+    );
+    it.messageStore.append(meta.id, { kind: 'system', id: 'other-sys-tail', turnId: -1, text: 'MCP 注入面降级', createdAt: 999 });
+    const patchedForwardSpy = hookMethod<[string, UnifiedMessage, string | null], void>(sm, 'forwardPatchedMessage');
+    try {
+      it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+      meta.contextSeed = polluted;
+      meta.engineSessionId = join(state.dir, 'ghost-patch.jsonl');
+      await sm.warmUp(meta.id);
+      const afterPatchNotices = sm
+        .getMessages(meta.id)
+        .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.includes('未能恢复'));
+      expect(afterPatchNotices).toHaveLength(1);
+      expect(afterPatchNotices[0]!.id).toBe(existingNotice.id);
+      expect(afterPatchNotices[0]!.detail).not.toBe('旧明细占位');
+      expect(patchedForwardSpy.calls.some(([sid, msg]) => sid === meta.id && msg.id === existingNotice.id)).toBe(true);
+    } finally {
+      patchedForwardSpy.mockRestore();
+    }
+
+    // 跨引擎切换分割线 ⇄ 边界：绝不越过 ⇄ 改写切换前的旧引擎降级公告，应在分割线下方新增
+    it.messageStore.append(meta.id, {
+      kind: 'system',
+      id: 'switch-div-1',
+      turnId: -1,
+      text: '⇄ Oh My Pi → Claude Code',
+      createdAt: 1000,
+    });
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.contextSeed = undefined;
+    meta.engineSessionId = join(state.dir, 'ghost-after-switch.jsonl');
+    await sm.warmUp(meta.id);
+    const noticesAfterSwitch = sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'));
+    expect(noticesAfterSwitch).toHaveLength(2);
+    expect(noticesAfterSwitch[0]!.id).toBe(existingNotice.id);
+
+    // 发生真实新回合后若再次降级：允许追加新的披露公告（不误吞跨回合真实降级）
+    it.messageStore.append(meta.id, userMsg(99));
+    it.messageStore.append(meta.id, textMsg(99));
+    it.suspendAdapter(it.sessions.get(meta.id)!, 'idle-sweep');
+    meta.contextSeed = undefined;
+    meta.engineSessionId = join(state.dir, 'ghost-after-turn.jsonl');
+    await sm.warmUp(meta.id);
+    expect(sm.getMessages(meta.id).filter((m) => m.kind === 'system' && m.text.includes('未能恢复'))).toHaveLength(3);
+    expect(meta.contextSeed).not.toContain('未能恢复自己的会话记录');
   });
 
   it('★ 切入 Pi → 休眠回收 → 再次 warmUp（未发首条消息前）：绝不落假 engineSessionId、绝不报 pi-resume-missing、种子不翻倍', async () => {
