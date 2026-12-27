@@ -439,8 +439,9 @@ export default function MdHtmlPreview({
       {body}
       {note && <div className="md-html-preview-note">{note}</div>}
       {runtimeError && !failed && <div className="md-html-preview-note">{runtimeError}</div>}
-      {zoomOpen && url !== null && !blocked && (
+      {url !== null && !blocked && (
         <HtmlPreviewZoom
+          open={zoomOpen}
           url={url}
           title={badge}
           interactiveDoc={info.needs.inlineScripts}

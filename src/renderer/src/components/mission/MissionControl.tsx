@@ -35,6 +35,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { useXAgentStore } from '../../store/xagentStore';
 import { raceStageKey, useT } from '../../i18n';
 import { anyOverlayOpen } from '../../shortcuts';
+import { LayerScopeProvider } from '../../layers/LayerScope';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { LiveSessionCard } from './LiveSessionCard';
 import { MissionControlQuickZoom } from './MissionControlQuickZoom';
@@ -951,6 +952,7 @@ export default function MissionControl(): JSX.Element {
   };
 
   return (
+    <LayerScopeProvider scope="window">
     <div className="view-enter flex h-full flex-col overflow-hidden">
       {/* 头部：标题 + 双区比率切换 + 概览/实况切换 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
@@ -1184,6 +1186,7 @@ export default function MissionControl(): JSX.Element {
         fallbackScope="window"
       />
     </div>
+    </LayerScopeProvider>
   );
 }
 

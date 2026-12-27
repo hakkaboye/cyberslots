@@ -439,6 +439,8 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.sessionBackgroundTasks,
   IPC.sessionSetActive,
   IPC.sessionSearch,
+  IPC.htmlPreviewPublish,
+  IPC.htmlPreviewRelease,
   IPC.sessionShadowRefusal,
   IPC.sessionChangesList,
   IPC.sessionChangesDiff,
@@ -823,7 +825,9 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     channel.startsWith('terminal:') ||
     channel.startsWith('xagent:') ||
     channel.startsWith('session-link:') ||
-    channel.startsWith('html-preview:') ||
+    (channel.startsWith('html-preview:') &&
+      channel !== IPC.htmlPreviewPublish &&
+      channel !== IPC.htmlPreviewRelease) ||
     channel === IPC.mcpImportEngine
   ) {
     deny(channel, 'operation family is disabled in Harness mode');

@@ -11,6 +11,7 @@ import { join, relative } from 'node:path';
 
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { SURFACE_PROFILES } from '../components/stream/conversationSurface';
 
 const ROOT = process.cwd();
 const R = 'src/renderer/src';
@@ -384,6 +385,125 @@ export function scanLegacyOverlayTransition(source: string): string[] {
   return hits;
 }
 
+/** L7（AST）：统一对话列宿主与顶级视图（总控台 / 赛马）主导出组件 return 根必须为 LayerScopeProvider 或 DialogFrame。 */
+export function hasLayerScopeBinding(source: string): boolean {
+  const sf = parseTsx(source);
+  const unwrapRoot = (expr: ts.Expression): ts.Expression => {
+    let cur = expr;
+    while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur)) cur = cur.expression;
+    return cur;
+  };
+  const rootTagName = (expr: ts.Expression): string | null => {
+    const cur = unwrapRoot(expr);
+    if (ts.isJsxElement(cur)) return cur.openingElement.tagName.getText(sf);
+    if (ts.isJsxSelfClosingElement(cur)) return cur.tagName.getText(sf);
+    return null;
+  };
+  const hasExportModifier = (node: ts.Statement): boolean =>
+    ts.canHaveModifiers(node) &&
+    (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) ?? false);
+  const isDefaultExport = (node: ts.Statement): boolean =>
+    ts.canHaveModifiers(node) &&
+    (ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword) ?? false);
+  const isScopeRoot = (expr: ts.Expression): boolean => {
+    const tag = rootTagName(expr);
+    return tag === 'LayerScopeProvider' || tag === 'DialogFrame';
+  };
+  const fnDecls = new Map<string, ts.FunctionDeclaration>();
+  const exportedFns: ts.Node[] = [];
+  const defaultTargets: ts.Node[] = [];
+  const memoNames = new Set<string>();
+  const unwrapExportExpr = (expr: ts.Expression): ts.Expression => {
+    let cur = unwrapRoot(expr);
+    while (ts.isCallExpression(cur) && cur.arguments.length >= 1) {
+      const callee = cur.expression.getText(sf);
+      if (callee === 'memo' || callee === 'forwardRef' || callee === 'React.memo' || callee === 'React.forwardRef') {
+        cur = unwrapRoot(cur.arguments[0]!);
+      } else {
+        break;
+      }
+    }
+    return cur;
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      fnDecls.set(stmt.name.text, stmt);
+      if (isDefaultExport(stmt)) defaultTargets.push(stmt);
+      else if (hasExportModifier(stmt)) exportedFns.push(stmt);
+    } else if (ts.isExportAssignment(stmt)) {
+      const target = unwrapExportExpr(stmt.expression);
+      if (ts.isIdentifier(target)) memoNames.add(target.text);
+      else defaultTargets.push(target);
+    } else if (ts.isVariableStatement(stmt) && hasExportModifier(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (!decl.initializer) continue;
+        const target = unwrapExportExpr(decl.initializer);
+        if (ts.isIdentifier(target)) memoNames.add(target.text);
+        else if (ts.isArrowFunction(target) || ts.isFunctionExpression(target)) exportedFns.push(target);
+      }
+    }
+  }
+  for (const name of memoNames) {
+    const fn = fnDecls.get(name);
+    if (fn) exportedFns.push(fn);
+  }
+  const targets =
+    defaultTargets.length > 0
+      ? defaultTargets
+      : exportedFns.length > 0
+        ? exportedFns
+        : [...fnDecls.values()];
+  if (targets.length === 0) return false;
+  // 在目标组件内收集所有 JSX return（跳过纯空态/加载早退分支：仅检查最大的非早退 JSX 或含核心特征的 return）。
+  const hasCoreJsx = (node: ts.Node): boolean => {
+    let hit = false;
+    const w = (n: ts.Node): void => {
+      if (hit) return;
+      if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+        const tag = n.tagName.getText(sf);
+        if (
+          tag === 'ConversationColumnShell' ||
+          tag === 'StreamViewport' ||
+          tag === 'MessageList' ||
+          tag === 'RaceLane' ||
+          tag === 'QuickZoomContent'
+        ) {
+          hit = true;
+          return;
+        }
+        for (const attr of n.attributes.properties) {
+          if (ts.isJsxAttribute(attr) && (attr.name.getText(sf) === 'data-mc-board' || attr.name.getText(sf) === 'className')) {
+            if (attr.name.getText(sf) === 'data-mc-board' || (attr.initializer?.getText(sf).includes('view-enter') ?? false)) {
+              hit = true;
+              return;
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, w);
+    };
+    w(node);
+    return hit;
+  };
+  let checked = 0;
+  for (const fn of targets) {
+    const returns: ts.Expression[] = [];
+    const walkFn = (n: ts.Node): void => {
+      if (n !== fn && (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n) || ts.isArrowFunction(n))) return;
+      if (ts.isReturnStatement(n) && n.expression && hasCoreJsx(n.expression)) {
+        returns.push(n.expression);
+        return;
+      }
+      ts.forEachChild(n, walkFn);
+    };
+    walkFn(fn);
+    if (returns.length === 0) continue;
+    checked += returns.length;
+    if (!returns.every(isScopeRoot)) return false;
+  }
+  return checked > 0;
+}
+
 function discoverLayerHosts(): string[] {
   return walkTsx(join(ROOT, R))
     .map((file) => relative(ROOT, file).replace(/\\/g, '/'))
@@ -461,6 +581,18 @@ describe('layerContract · 迁移文件静态契约', () => {
     );
     expect(violations).toEqual([]);
   });
+
+  it('L7：统一对话列宿主（SURFACE_PROFILES）、总控台与赛马视图主 return 根必须为 LayerScopeProvider 或 DialogFrame', () => {
+    const hosts = [
+      ...new Set([
+        ...Object.values(SURFACE_PROFILES).map((p) => p.hostFile),
+        `${R}/components/mission/MissionControl.tsx`,
+        `${R}/components/race/RaceView.tsx`,
+      ]),
+    ];
+    const missing = hosts.filter((file) => !hasLayerScopeBinding(read(file)));
+    expect(missing).toEqual([]);
+  });
 });
 
 describe('layerContract · 反例自检（证明扫描器真会红）', () => {
@@ -516,5 +648,12 @@ describe('layerContract · 反例自检（证明扫描器真会红）', () => {
     expect(scanLegacyOverlayTransition("const { mounted } = useOverlayTransition(open, MODAL_DURATION);")).toHaveLength(1);
     expect(scanLegacyOverlayTransition("import { useOverlayTransition as useOT } from './x'; useOT(open);")).toHaveLength(1);
     expect(scanLegacyOverlayTransition("import { MODAL_DURATION } from './useOverlayTransition';")).toHaveLength(0);
+  });
+
+  it('缺少或未在最外层包裹 LayerScopeProvider / DialogFrame 的对话列宿主会被 L7 抓到', () => {
+    expect(hasLayerScopeBinding('function H() { return <ConversationColumnShell surface="mission-card"><div /></ConversationColumnShell>; }')).toBe(false);
+    expect(hasLayerScopeBinding('function H() { return <div><LayerScopeProvider scope="window"><div /></LayerScopeProvider><ConversationColumnShell surface="mission-card"><div /></ConversationColumnShell></div>; }')).toBe(false);
+    expect(hasLayerScopeBinding('function H() { return <LayerScopeProvider scope="window"><ConversationColumnShell surface="mission-card"><div /></ConversationColumnShell></LayerScopeProvider>; }')).toBe(true);
+    expect(hasLayerScopeBinding('function H() { return <DialogFrame open onClose={close}><ConversationColumnShell surface="mission-zoom"><div /></ConversationColumnShell></DialogFrame>; }')).toBe(true);
   });
 });

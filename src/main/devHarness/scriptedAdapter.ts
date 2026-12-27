@@ -168,8 +168,10 @@ function parseReplayEvents(rawEvents: unknown[]): SafeReplayEvent[] {
             ...(typeof rest.multiSelect === 'boolean' ? { multiSelect: rest.multiSelect } : {}),
             ...(typeof rest.canBack === 'boolean' ? { canBack: rest.canBack } : {}),
             ...(typeof rest.planReview === 'boolean' ? { planReview: rest.planReview } : {}),
+            ...(typeof rest.planReviewIntent === 'boolean' ? { planReviewIntent: rest.planReviewIntent } : {}),
             ...(typeof rest.background === 'boolean' ? { background: rest.background } : {}),
             ...(typeof rest.title === 'string' ? { title: rest.title.slice(0, 4096) } : {}),
+            ...(typeof rest.body === 'string' ? { body: rest.body.slice(0, 65536) } : {}),
           },
         });
         continue;
@@ -337,7 +339,9 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       ...(typeof data.multiSelect === 'boolean' ? { multiSelect: data.multiSelect } : {}),
       ...(typeof data.canBack === 'boolean' ? { canBack: data.canBack } : {}),
       ...(typeof data.planReview === 'boolean' ? { planReview: data.planReview } : {}),
+      ...(typeof data.planReviewIntent === 'boolean' ? { planReviewIntent: data.planReviewIntent } : {}),
       ...(typeof data.background === 'boolean' ? { background: data.background } : {}),
+      ...(typeof data.body === 'string' ? { body: data.body } : {}),
     } as unknown as EngineEvent);
   };
 

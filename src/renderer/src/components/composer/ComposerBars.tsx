@@ -8,6 +8,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleAlert,
   ClipboardList,
   Clock,
   CornerDownRight,
@@ -394,7 +395,7 @@ export function GoalDeleteDialog({
       leaving={stage === 'leaving'}
       onEscape={onClose}
       source="composer.goalDelete"
-      className="flex items-center justify-center bg-transparent"
+      className="flex items-center justify-center"
       onClick={onClose}
     >
       <div
@@ -429,6 +430,88 @@ export function GoalDeleteDialog({
             {pending && <BrandSpinner size={12} color="#fff" />}
             {t('goalDeleteConfirm')}
           </button>
+        </div>
+      </div>
+    </ColumnOverlay>
+  );
+}
+
+/** 上下文已满 — 发送前强制确认：先压缩 / 执意发送 / 取消。 */
+export function CtxFullDialog({
+  open,
+  onCompact,
+  onSendAnyway,
+  onClose,
+  busy,
+  compactCapable = true,
+}: {
+  open: boolean;
+  /** 触发压缩；返回的 Promise 结算即复位在途闩（内部已吞错，不会 reject）。 */
+  onCompact: () => Promise<void>;
+  onSendAnyway: () => void;
+  onClose: () => void;
+  busy?: boolean;
+  /** 引擎是否支持压缩（能力快照）；false 时隐藏「压缩并继续」入口。 */
+  compactCapable?: boolean;
+}): JSX.Element | null {
+  const t = useT();
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
+  // 压缩在途闩（与 `ContextRing` / `ContextOverflowRail` / 手机 `ContextOverflowPill`
+  // 同口径）：`busy` 只挡「回合在跑」，挡不住 dsh 这类**不起回合**的压缩
+  //（`commands/execute` 阻塞式 `/compact`）—— 无闩时用户以为没反应而连点，
+  // 第二次命中引擎 "this process has an active compaction" 拒绝。
+  // 主进程 `SessionManager.compact` 另有权威守卫（跨重挂载存活），此处是即时反馈。
+  const [compacting, setCompacting] = useState(false);
+  if (!mounted) return null;
+  const leaving = stage === 'leaving';
+  return (
+    <ColumnOverlay
+      z="z-40"
+      source="composer.ctxFull"
+      active={open}
+      mounted={mounted}
+      leaving={leaving}
+      onEscape={onClose}
+      className={`flex items-center justify-center ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
+      >
+        <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
+          <CircleAlert size={16} className="text-err" />
+          {t('ctxFullTitle')}
+        </div>
+        <p className="mb-4 text-ui leading-6 text-ink-soft">{t('ctxFullBody')}</p>
+        {busy && (
+          <div className="mb-4 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
+            {t('compactBusy')}
+          </div>
+        )}
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
+            {t('cancel')}
+          </button>
+          <button onClick={onSendAnyway} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:border-warn/60 hover:text-warn">
+            {t('ctxSendAnyway')}
+          </button>
+          {!busy && compactCapable && (
+            <button
+              onClick={() => {
+                if (compacting) return; // 在途闩双保险（disabled 已挡）
+                setCompacting(true);
+                // onCompact 返回压缩 Promise（内部已吞错，不会 reject）——
+                // 用 finally 复位闩，避免永久卡「压缩中…」。
+                void onCompact().finally(() => setCompacting(false));
+              }}
+              disabled={compacting}
+              className="flex items-center justify-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {compacting && <BrandSpinner size={12} color="#fff" />}
+              {compacting ? t('ctxOverflowCompacting') : t('ctxCompactNow')}
+            </button>
+          )}
         </div>
       </div>
     </ColumnOverlay>

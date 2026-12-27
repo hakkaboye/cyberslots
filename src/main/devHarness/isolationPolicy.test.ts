@@ -738,6 +738,11 @@ describe('启动期只读/界面与受控读取通道', () => {
     }
 
     expect(() => assertHarnessIpcAllowed(IPC.fsGitStatus, [sandbox])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewPublish, [{ id: 'p1', html: '<p>hi</p>', revision: 1 }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewRelease, ['p1'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewSave, ['p1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.htmlPreviewOpenExternal, ['p1'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed('html-preview:unknown', ['p1'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, [sandbox, 'src/a.ts'])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, [sandbox, '../outside.ts'])).toThrow(HarnessIsolationError);
     expect(() => assertHarnessIpcAllowed(IPC.gitBaseContent, ['/real-project', 'a.ts'])).toThrow(HarnessIsolationError);

@@ -71,7 +71,14 @@ describe('ScriptedHarnessAdapter', () => {
     writeFileSync(fixture, JSON.stringify({
       events: [
         { type: 'turn.started' },
-        { type: 'permission.request', title: 'ExitPlanMode', planReview: true, options: [] },
+        {
+          type: 'permission.request',
+          title: 'ExitPlanMode',
+          body: '计划评审正文内容',
+          planReview: true,
+          planReviewIntent: true,
+          options: [],
+        },
         { type: 'turn.ended', stopReason: 'end_turn' },
       ],
     }));
@@ -81,7 +88,15 @@ describe('ScriptedHarnessAdapter', () => {
     expect(events.findIndex((event) => event.type === 'session.status' && event.status === 'awaiting')).toBeLessThan(
       events.findIndex((event) => event.type === 'permission.request'),
     );
-    expect(events.some((event) => event.type === 'permission.request' && event.planReview === true)).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'permission.request' &&
+          event.planReview === true &&
+          event.planReviewIntent === true &&
+          event.body === '计划评审正文内容',
+      ),
+    ).toBe(true);
   });
 
   it('SideChat 具备只读证明且 WRITE 不产生磁盘写入', async () => {
