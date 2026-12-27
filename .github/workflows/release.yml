@@ -116,12 +116,13 @@ env:
   # 这一组只作用于 runner 安装过程，不改 lockfile。
   NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
 
-  # 构建来源标记：本流水线打出的桌面安装包与随包内置的移动端 PWA（LAN 中继 PWA）一律打 release 标，
-  # 手机端设置页「设备」卡据此区分手机端/桌面端的构建来源（本地构建 vs Release）。
+  # 构建来源标记（契约 889）：`CS_BUILD_CHANNEL: 'release'` 仅下沉注入到下方
+  # build-win / build-linux / build-mac 三个打包 job 的 job 级 env，绝不放在 workflow 顶层 ——
+  # 否则 verify job 执行 `npm test` 时会继承该变量（与本机/ci.yml 环境分叉），
+  # 导致依赖默认 local 通道的用例仅在打 tag 发版阶段才暴露假红（2026-12-27 v1.3.4 实测事故）。
   # 公共 VPS 中继上的 PWA 由 `npm run deploy:all` 部署（不在本 workflow 内）；从 Release 版本部署公共 PWA 时
   # 请运行 `npm run deploy:all -- --channel=release`（缺省 deploy:all = local 本机源码构建）。
   # 取值口径唯一真源 = scripts/lib/buildChannel.mjs（非法值会让构建直接失败）。
-  CS_BUILD_CHANNEL: 'release'
 
 jobs:
   # ---------------------------------------------------------------- 元数据
@@ -385,6 +386,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
+    env:
+      CS_BUILD_CHANNEL: 'release'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -503,6 +506,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: write
+    env:
+      CS_BUILD_CHANNEL: 'release'
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -639,6 +644,8 @@ jobs:
         arch: [arm64, x64]
     permissions:
       contents: write
+    env:
+      CS_BUILD_CHANNEL: 'release'
     steps:
       - name: Checkout
         uses: actions/checkout@v7

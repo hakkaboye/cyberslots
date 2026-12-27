@@ -26,7 +26,8 @@
  *
  * 聚合名与 CI lane 一一对应（见 .github/workflows/ci.yml）：
  *   ci-static    → 类型/AST/文档/卫生/lint（不需要跑起来就能判的问题）
- *   ci-behavior  → 全量单测
+ *   ci-behavior  → 全量单测（4 分片）+ 性能预算回归
+ *   ci-e2e       → Dev Harness 活体 Electron E2E（独立并行 lane）
  *   ci-coverage  → 覆盖率棘轮
  *   ci-all       → 以上全部
  *
@@ -351,9 +352,9 @@ const GATES = {
     label: 'Dev Harness 活体 Electron E2E（单 worker）',
     cmd: 'npm',
     args: ['run', 'test:e2e'],
-    shardOnlyIndex: 1,
     isolatedDevHome: true,
     isolatedRunsDir: true,
+    // 在 CI 走独立 job（ci-e2e）与分片单测并行；本地跑 ci-all 时仍排在 test / perf:budget 之后避免争抢 CPU。
     runAfterIfPresent: ['test', 'perf:budget'],
   },
   'harness:e2e:desktop': {
@@ -885,6 +886,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/release-notes.mjs', '--selftest'],
   },
+  'ci-rolling-push:selftest': {
+    label: '滚动 CI 预检推送脚本（ci/rolling）与定时单元自检',
+    cmd: process.execPath,
+    args: ['scripts/ci-rolling-push.mjs', '--selftest'],
+  },
 };
 
 /** 命名聚合：本地与 CI 共用同一份声明。 */
@@ -987,10 +993,12 @@ const AGGREGATES = {
     'perf-diagnostics:selftest',
     'release-notes:check',
     'release-notes:selftest',
+    'ci-rolling-push:selftest',
   ],
-  'ci-behavior': ['test', 'perf:budget', 'harness:e2e'],
-  // 观察期独立 E2E 聚合（供 .github/workflows/e2e.yml 调用；暂不并入 ci-all 以避免与 ci-behavior 双跑，
-  // 满足 14 天观察门槛后再合入 ci.yml 并从 ci-behavior 摘除旧 harness:e2e）。
+  'ci-behavior': ['test', 'perf:budget'],
+  'ci-e2e': ['harness:e2e'],
+  // 观察期独立 E2E 聚合（供 .github/workflows/e2e.yml 调用；暂不并入 ci-all 以避免与 ci-e2e 双跑，
+  // 满足 14 天观察门槛后再合入 ci.yml 并替换旧 harness:e2e）。
   'ci-e2e-desktop': ['harness:e2e:desktop'],
   'ci-e2e-mobile': ['harness:e2e:mobile'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
@@ -1053,6 +1061,7 @@ const AGGREGATES = {
 AGGREGATES['ci-all'] = [
   ...AGGREGATES['ci-static'],
   ...AGGREGATES['ci-behavior'],
+  ...AGGREGATES['ci-e2e'],
   ...AGGREGATES['ci-coverage'],
   ...AGGREGATES['platform'],
 ];
@@ -1860,14 +1869,14 @@ async function cmdSelftest() {
       }
       return out.join('\n');
     };
-    // 命令起始边界：行首 / `;` / `&` / `|` / `(` / `$(` 之后才算真的调用
+    // 命令起始边界：行首 / `;` / `&` / `|` / `(` / `$(` 之后才算真的调用（允许含数字如 ci-e2e）
     const LANE_CALL_RE =
-      /(?:^|[;&|(]\s*|\$\(\s*)(?:npm run check:ci:([a-z-]+)|node scripts\/run-gates\.mjs ([a-z-]+))/gmu;
+      /(?:^|[;&|(]\s*|\$\(\s*)(?:npm run check:ci:([a-z0-9-]+)|node scripts\/run-gates\.mjs ([a-z0-9-]+))/gmu;
     const laneCallsOf = (yml) =>
       [...extractRunBodies(yml).matchAll(LANE_CALL_RE)].map((m) => (m[1] ? `ci-${m[1]}` : m[2]));
     const invoked = laneCallsOf(ciYml);
     const uniq = [...new Set(invoked)].sort();
-    const expected = ['ci-behavior', 'ci-coverage', 'ci-static', 'platform'];
+    const expected = ['ci-behavior', 'ci-coverage', 'ci-e2e', 'ci-static', 'platform'];
     if (JSON.stringify(uniq) !== JSON.stringify(expected)) {
       problems.push(
         `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
@@ -2294,6 +2303,76 @@ async function cmdSelftest() {
     for (const [label, sample] of shardNegFixtures) {
       if (validateTestShardJob(jobBlockOf(sample, 'test')).length === 0) {
         problems.push(`[selftest] 反例未被检出：${label} 时 validateTestShardJob 仍放行`);
+      }
+    }
+
+    // 独立 E2E lane 守卫：ci.yml 必须声明独立 e2e job 调用 ci-e2e（与 test 分片并行，不再挤在 shard 1 尾部）。
+    const validateE2eJob = (block) => {
+      const errs = [];
+      if (!block) return ['CI 缺少独立的 e2e job 块'];
+      const { steps } = extractStepBlocks(block);
+      const e2eSteps = steps.filter((step) => laneCallsOf(step).includes('ci-e2e'));
+      if (e2eSteps.length === 0) {
+        errs.push('CI e2e job 未找到调用 ci-e2e 的步骤');
+      }
+      return errs;
+    };
+    for (const err of validateE2eJob(jobBlockOf(ciYml, 'e2e'))) {
+      problems.push(`[selftest] ${err}`);
+    }
+    for (const [label, sample] of [
+      ['缺少 e2e job', 'jobs:\n  test:\n    steps:\n      - run: npm run check:ci:behavior\n'],
+      ['e2e job 漏调 ci-e2e', 'jobs:\n  e2e:\n    steps:\n      - name: E2E\n        run: echo skip\n'],
+    ]) {
+      if (validateE2eJob(jobBlockOf(sample, 'e2e')).length === 0) {
+        problems.push(`[selftest] 反例未被检出：${label} 时 validateE2eJob 仍放行`);
+      }
+    }
+
+    // Release 通道变量隔离守卫：CS_BUILD_CHANNEL=release 只能挂在三个 build-* job，严禁挂在 workflow 顶层或 verify 污染单测。
+    const validateReleaseChannelIsolation = (yml) => {
+      const errs = [];
+      const topEnv = /^env:\n([\s\S]*?)(?=^\S)/mu.exec(yml)?.[1] ?? '';
+      if (/\bCS_BUILD_CHANNEL\s*:/u.test(topEnv)) {
+        errs.push('release.yml workflow 顶层 env 不得设置 CS_BUILD_CHANNEL（会污染 verify 单测环境）');
+      }
+      const verifyBlock = jobBlockOf(yml, 'verify');
+      if (/\bCS_BUILD_CHANNEL\s*:/u.test(verifyBlock)) {
+        errs.push('release.yml verify job 不得设置 CS_BUILD_CHANNEL');
+      }
+      for (const buildJob of ['build-win', 'build-linux', 'build-mac']) {
+        const b = jobBlockOf(yml, buildJob);
+        if (!b) {
+          errs.push(`release.yml 缺少 ${buildJob} job 块`);
+        } else if (!/^\s+CS_BUILD_CHANNEL:\s*['"]?release['"]?\s*$/mu.test(b)) {
+          errs.push(`release.yml ${buildJob} job 缺少 CS_BUILD_CHANNEL: 'release'`);
+        }
+      }
+      return errs;
+    };
+    const releaseYml = readFileSync(join(ROOT, '.github', 'workflows', 'release.yml'), 'utf8')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    for (const err of validateReleaseChannelIsolation(releaseYml)) {
+      problems.push(`[selftest] ${err}`);
+    }
+    for (const [label, sample] of [
+      [
+        'workflow 顶层泄露 CS_BUILD_CHANNEL',
+        "env:\n  CS_BUILD_CHANNEL: 'release'\njobs:\n  verify:\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n",
+      ],
+      [
+        'verify job 泄露 CS_BUILD_CHANNEL',
+        "env:\n  NODE_VERSION: '24'\njobs:\n  verify:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n",
+      ],
+      [
+        'build-mac 漏设 CS_BUILD_CHANNEL',
+        "env:\n  NODE_VERSION: '24'\njobs:\n  verify:\n  build-win:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-linux:\n    env:\n      CS_BUILD_CHANNEL: 'release'\n  build-mac:\n    runs-on: macos-latest\n",
+      ],
+    ]) {
+      if (validateReleaseChannelIsolation(sample).length === 0) {
+        problems.push(`[selftest] 反例未被检出：${label} 时 validateReleaseChannelIsolation 仍放行`);
       }
     }
 
