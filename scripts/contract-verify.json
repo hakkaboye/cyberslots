@@ -6748,6 +6748,17 @@
         "scripts/lib/buildChannel.mjs",
         ".agents/skills/release/SKILL.md"
       ]
+    },
+    "897": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/readOnlyPolicy.test.ts",
+        "src/main/engine/readOnlyCanary.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/readOnlyPolicy.ts",
+        "src/main/engine/antigravity/antigravityAdapterInteractions.ts"
+      ]
     }
   }
 }
