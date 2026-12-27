@@ -41,9 +41,9 @@ describe('E2E 消息流卡片与布局视觉验收', () => {
     });
     expect((await harness.settle(session.id, undefined, { timeoutMs: 30_000 })).settled, 'PLAN').toBe(true);
 
-    // 已完成回合默认折叠进 [data-worked-group]，其内工具卡再折叠进 [data-tool-group]；
-    // 因 scriptedAdapter 对无 toolCallId 的回放帧每次生成随机卡 id，必须等待全部 3 个回合都展开并出现 tool-group，
-    // 且通过 dataset.e2eWorkedExpanded / dataset.e2eExpanded 保证每个折叠按钮只点一次（避免反复回折或误点组内子卡片）。
+    // 已完成回合默认折叠进 [data-worked-group]，同回合存在多张工具卡时再折叠进 [data-tool-group]；
+    // scriptedAdapter 已按回合+toolName 复用 toolCallId，因此 edit/shell-error 各收敛为 1 张卡，仅 subagent 回合含 [data-tool-group]；
+    // 通过 dataset.e2eWorkedExpanded / dataset.e2eExpanded 保证每个折叠按钮只点一次（避免反复回折或误点组内子卡片）。
     await waitFor(
       () => harness.eval(() => document.querySelectorAll('[data-worked-group]').length >= 3),
       { timeoutMs: 15_000, intervalMs: 100, label: 'worked groups mounted for all 3 replay turns' },
@@ -85,16 +85,19 @@ describe('E2E 消息流卡片与布局视觉验收', () => {
           hasEditCard: /WIRE_EDIT\.txt/i.test(joined) || /\bWrite\b|Write(?:In|Com|Fai|Unk)/.test(joined),
           hasShellErrorCard: texts.some((txt) => /Bash/i.test(txt) && /fail|错误|失败/i.test(txt)),
           hasSubagentCard: /Subagent task|Delegated Agent/i.test(joined),
+          hasOrphanHarnessCard: /harness-[0-9a-f-]{8,}/i.test(joined),
           hasPlanText: hasPlanHeading,
         };
       });
       lastState = state;
       return (
-        state.workedWithToolGroup >= 3 &&
+        state.workedCount >= 3 &&
+        state.workedWithToolGroup >= 1 &&
         state.msgCount >= 4 &&
         state.hasEditCard &&
         state.hasShellErrorCard &&
         state.hasSubagentCard &&
+        !state.hasOrphanHarnessCard &&
         state.hasPlanText
       )
         ? state
@@ -111,6 +114,7 @@ describe('E2E 消息流卡片与布局视觉验收', () => {
     expect(rendered.hasEditCard).toBe(true);
     expect(rendered.hasShellErrorCard).toBe(true);
     expect(rendered.hasSubagentCard).toBe(true);
+    expect(rendered.hasOrphanHarnessCard).toBe(false);
     expect(rendered.hasPlanText).toBe(true);
 
     // 关闭首次会话切换后才挂载的 composer-onboarding-tip（Got it / 知道了），并在 layout() 前先留存真实删会话前的现场图。

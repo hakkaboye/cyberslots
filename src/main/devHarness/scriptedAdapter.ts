@@ -16,6 +16,8 @@ interface ReplayPending {
   index: number;
   requestId: string;
   turnId: number;
+  toolCallIds: Map<string, string>;
+  lastToolCallId?: string;
 }
 
 interface SafeReplayEvent {
@@ -325,6 +327,8 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       if (item.type === 'turn.started') {
         if (activeTurn === undefined) {
           activeTurn = ++turn;
+          pending.toolCallIds.clear();
+          pending.lastToolCallId = undefined;
           emit({ type: 'turn.started', turnId: activeTurn });
           emit({ type: 'session.status', status: 'running' });
         }
@@ -344,6 +348,8 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           type: 'turn.ended',
           turnId: activeTurn,
         } as unknown as EngineEvent);
+        pending.toolCallIds.clear();
+        pending.lastToolCallId = undefined;
         activeTurn = undefined;
         continue;
       }
@@ -357,8 +363,26 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       }
       if (activeTurn === undefined) continue;
       const data = { ...item.data };
-      if (item.type === 'tool.upsert' && typeof data.toolCallId !== 'string') {
-        data.toolCallId = syntheticCardId('harness');
+      if (item.type === 'tool.upsert') {
+        if (typeof data.toolCallId === 'string' && data.toolCallId) {
+          pending.lastToolCallId = data.toolCallId;
+        } else if (typeof data.toolName === 'string' && data.toolName) {
+          let reused = pending.toolCallIds.get(data.toolName);
+          if (!reused) {
+            reused = syntheticCardId('harness');
+            pending.toolCallIds.set(data.toolName, reused);
+          }
+          data.toolCallId = reused;
+          pending.lastToolCallId = reused;
+        } else if (pending.lastToolCallId) {
+          data.toolCallId = pending.lastToolCallId;
+        } else if (Object.keys(data).length > 0) {
+          const created = syntheticCardId('harness');
+          data.toolCallId = created;
+          pending.lastToolCallId = created;
+        } else {
+          continue;
+        }
       }
       emit({
         ...data,
@@ -485,7 +509,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           if (!replayEvents.some((event) => event.type === 'turn.ended')) {
             throw new Error('Harness replay fixture must contain a terminal turn.ended event');
           }
-          replayPending = { events: replayEvents, index: 0, requestId: '', turnId };
+          replayPending = { events: replayEvents, index: 0, requestId: '', turnId, toolCallIds: new Map() };
           await drainReplay();
           return;
         }

@@ -460,4 +460,44 @@ describe('ScriptedHarnessAdapter', () => {
       message: expect.stringContaining('no text payload'),
     });
   });
+
+  it('REPLAY 同回合按 toolName 复用 toolCallId，空补丁沿用上一张卡且跨回合隔离', async () => {
+    const fixture = join(cwd, 'tool-reuse.json');
+    writeFileSync(
+      fixture,
+      JSON.stringify({
+        events: [
+          { type: 'turn.started', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Write', status: 'in_progress' },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Bash', status: 'in_progress' },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Write', status: 'completed' },
+          { type: 'tool.upsert', turnId: 1 },
+          { type: 'tool.upsert', turnId: 1, toolName: 'Bash', status: 'failed' },
+          { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+          { type: 'turn.started', turnId: 2 },
+          { type: 'tool.upsert', turnId: 2, toolName: 'Write', status: 'completed' },
+          { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' },
+        ],
+      }),
+    );
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt(`REPLAY:${fixture}`);
+    const tools = events.filter((event) => event.type === 'tool.upsert');
+    expect(tools).toHaveLength(7);
+    const turn1 = tools.filter((event) => event.turnId === 1);
+    const turn2 = tools.filter((event) => event.turnId === 2);
+    const write1Id = turn1[0]!.toolCallId;
+    const bash1Id = turn1[2]!.toolCallId;
+    expect(write1Id).toBeTruthy();
+    expect(bash1Id).toBeTruthy();
+    expect(write1Id).not.toBe(bash1Id);
+    expect(turn1[1]!.toolCallId).toBe(write1Id);
+    expect(turn1[3]!.toolCallId).toBe(write1Id);
+    expect(turn1[4]!.toolCallId).toBe(write1Id);
+    expect(turn1[5]!.toolCallId).toBe(bash1Id);
+    expect(turn2).toHaveLength(1);
+    expect(turn2[0]!.toolCallId).not.toBe(write1Id);
+  });
 });

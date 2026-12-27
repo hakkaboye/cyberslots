@@ -755,6 +755,12 @@ input[type='number']::-webkit-inner-spin-button {
 .oc-chip-input[data-empty='true']::before {
   content: attr(data-placeholder);
   position: absolute;
+  inset: 0;
+  padding: inherit;
+  /* 窄栏单行省略：脱离文档流的占位符若折成两行，会溢出 min-h-[3.25rem] 撞上引导条或底栏 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   /* 占位符统一步调采用 ink-faint，与原生 ::placeholder 同步保持柔和分层 */
   color: var(--ink-faint);
   pointer-events: none;
