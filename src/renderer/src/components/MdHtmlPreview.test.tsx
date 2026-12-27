@@ -105,6 +105,21 @@ async function flush(): Promise<void> {
   });
 }
 
+/** 关闭弹窗会播放 200ms 离场动画：用假时钟确定性推进到 LayerSurface 真正卸载。 */
+async function clickAndWaitForZoomClosed(click: () => void): Promise<void> {
+  vi.useFakeTimers();
+  try {
+    await act(async () => {
+      click();
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(250);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
 async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -421,7 +436,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
-    await act(async () => {
+    await clickAndWaitForZoomClosed(() => {
       ((document.body.querySelectorAll('button[aria-label="' + translate('close') + '"]') as unknown as HTMLButtonElement[])[0]!).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
@@ -441,7 +456,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
-    await act(async () => {
+    await clickAndWaitForZoomClosed(() => {
       (container.querySelector('button[aria-label="' + translate('htmlPreviewShowSource') + '"]') as HTMLButtonElement).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();

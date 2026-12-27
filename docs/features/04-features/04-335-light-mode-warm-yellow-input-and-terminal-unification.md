@@ -82,3 +82,80 @@
    - 运行构建与打包检查：`npm run build` 全量打包成功，CSS 产物确认生成 `--bg-input: #fcf8ec;`。
 3. **实测说明**：
    - 用户当前屏幕上呈现的纯白色由于客户端为此前启动的旧实例，重新打包或重启后，输入框、终端、小下拉框与设置页将全部一致转为浅暖黄色。
+
+---
+
+## 终端内 CLI TUI 浅色可读性治理（Issue #53，2026-12-25）
+
+> 属**功能设计遗漏补齐**：浅色主题只治理了终端容器与 ANSI 16 色，未覆盖 CLI TUI 的 24-bit TrueColor（`38;2;r;g;b`）与 256 色（`38;5;n`）输出，也未在 PTY 启动期传递浅色语义。
+
+### 根因与借鉴
+
+- GitHub issue #53 实测：浅底 `#fefdfc` 上 Claude Code 输出 `#a8a8a8`（2.34:1）/ `#888888`（3.49:1）、agy 输出 256 色 `#87afaf`（2.35:1）/ `#87afff`（2.15:1）；用户 Windows 浅色 `omp v19.8.14` 截图出现 `#121212` 深色状态栏与输入行 `#e5e5e7`（1.24:1）。
+- 同级 VS Code（`src/vs/workbench/contrib/terminal/common/terminalConfiguration.ts:239-244`、`browser/xterm/xtermTerminal.ts:263,607,908-976`）采用 `terminal.integrated.minimumContrastRatio = 4.5`（WCAG AA）+ `@xterm/addon-webgl` 默认渲染 + `terminalEnvironment.ts` 注入 `COLORTERM=truecolor`/`TERM_PROGRAM` 并做 Windows 大小写无关 env 合并；VS Code 自身不设 `COLORFGBG`。
+- `@lydell/node-pty@1.1.0` 在 `opt.env !== process.env` 时跳过 Unix `_sanitizeEnv`（`unixTerminal.js:48-50,249-262`），且 `terminal.js:178-185` 的 `_parseEnv` 会把 `undefined` 拼成字符串 `"KEY=undefined"`；克隆 env 必须自行补回清洗并过滤 `undefined`。
+- `@xterm/xterm@5.5.0` DOM 渲染器存在框线符 Span 合并漏检 `treatGlyphAsBackgroundColor`（`DomRendererRowFactory.ts:167-196,450`），且对 `SGR 7` 反显格 `bgOverride` 覆盖导致 `ensureContrastRatio` 以自身为底恒 `undefined`（`DomRendererRowFactory.ts:350-362,456`）；WebGL 渲染器按单字形独立求色，规避该缺陷。
+
+### 关键落地（设计层面）
+
+- **双端共享纯函数** `src/shared/terminalTheme.ts`（严格守 `check-reuse.mjs` R2 零外部依赖 / 零 DOM 全局）：`TERMINAL_MINIMUM_CONTRAST_RATIO = 4.5`、`TerminalColorScheme`、`colorSchemeFromMode`（`dark` → `dark`，`light`/`white`/未解析 → `light`）、`colorFgBgForScheme`（`0;15` / `15;0`）、明暗 ANSI 16 色与配套兜底色；浅色 `brightWhite` 调为 `#a5a198`（与 `black #37352f` 达 4.76:1，消除原 1.00:1 撞色）。
+- **桌面 `TerminalPanel.tsx` + `terminalWebgl.ts`**：开启 `minimumContrastRatio: 4.5`；`@xterm/addon-webgl: "0.18.0"` 入 `devDependencies`；离屏 WebGL2 预探测、首次可见懒加载保活、`useLayoutEffect` 提前同步挂载、6 槽 LRU + `IntersectionObserver` 停帧、3 步安全销毁（先 `addon._renderer?.handleBlur?.()` 清 `0.18.0` 漏注册的 600ms 闪烁定时器，再解绑 `webglcontextlost` 监听后 `addon.dispose()`，最后 `WEBGL_lose_context.loseContext()` 并归零画布）、`document.fonts.ready` 清图集、`onContextLoss` 有界 2 次重试、失败自动回落 DOM。
+- **手机 `TerminalOverlay.tsx`**：保持 DOM 渲染器与契约 130 触控滚动；开启 `minimumContrastRatio: 4.5`；补齐带 `disposed` 守卫的 `data-mode` `MutationObserver` 与 `terminal.open` `colorScheme` 透传。
+- **主进程 PTY 语义** `src/main/terminal/terminalEnv.ts` + `TerminalService.ts` + `src/main/index.ts` + `rpcDeviceHandlers.ts`：浅拷贝不改 `process.env`、过滤 `undefined`、补回 Unix 8 键 `_sanitizeEnv`、清洗 Electron/Snap/GDK/VSCode 与外层终端身份标识（含 `WT_SESSION`、`VTE_VERSION`、`ZELLIJ*`、`CONEMU*`、`ANSICON` 等）；Windows 大小写无关覆写 `COLORTERM=truecolor`、`COLORFGBG=0;15|15;0`、`TERM_PROGRAM=CyberSlots` 与 `TERM_PROGRAM_VERSION`，保留 `NO_COLOR`/`FORCE_COLOR`；桌面 `IPC.terminalCreate` 签名零变动。
+
+### 对比度实算（`@xterm/xterm@5.5.0` `Color.ts` 算法，`minimumContrastRatio = 4.5`）
+
+| 场景 | 原始前景 | 背景 | 原对比度 | 修正后前景 | 修正后对比度 |
+|---|---|---|---|---|---|
+| Claude Code 深灰 1 | `#a8a8a8` | `#fefdfc` | 2.34:1 | `#6c6c6c` | 5.17:1 |
+| Claude Code 深灰 2 | `#888888` | `#fefdfc` | 3.49:1 | `#6d6d6d` | 5.09:1 |
+| agy 256 色 `109` | `#87afaf` | `#fefdfc` | 2.35:1 | `#577171` | 5.16:1 |
+| `omp` 暗色输入正文 | `#e5e5e7` | `#fefdfc` | 1.24:1 | `#6c6c6c` | 5.17:1 |
+| 纯白字压纯白底 | `#ffffff` | `#ffffff` | 1.00:1 | `#6c6c6c` | 5.25:1 |
+| 浅色 `brightWhite` 前景 | `#a5a198` | `#fefdfc` | 2.54:1 | `#77746d` | 4.59:1 |
+| 深色 ANSI `black` / `red` | `#3a3733` / `#d14d41` | `#211f1e` | 1.39 / 3.79:1 | `#8c8a89` / `#db6f66` | 4.78 / 5.06:1 |
+
+### 验证与待用户实测（按契约 417 未跑全量）
+
+三轮双路独立只读对抗审核（代码库/契约/门禁 + VS Code/xterm WebGL/PTY 协议）均收敛至 0 P0/P1 签字放行；落地实现经多轮只读代码复审闭环（代码提交 `ba3f386e0`）。仍需用户实测：Windows 浅色/纯白模式新开终端运行 `omp` / `claude` / `agy` 输入与状态行清晰可读；多个终端 tab 反复切换无黑屏/闪烁/WebGL 上下文告警；手机端浅色查看桌面深色终端文字可读且随主题实时刷新。
+
+---
+
+## 终端运行时主题热切与销毁/回放安全收口（Issue #53 二阶段，2026-12-26）
+
+> 属**功能设计遗漏补齐与收口**（代码提交 `ba3f386e0`）：一阶段解决了「启动期浅色 CLI 配色」与「xterm 前景对比度」，但漏了「运行中切换桌面深/浅/纯白主题时，终端内 CLI TUI 必须同步换肤」这一协议通道；同时实测暴露出终端 IPC 被拒未捕获、xterm 5.5.0 延迟回调在卸载后读取已销毁 renderer 崩溃两类稳定性缺口。
+
+### 1. 现象与根因（深色一块白 / 浅色一块黑，切对话再切回来才正常）
+
+- `omp`（`pi-tui`）按终端报告的明暗选择主题：深色模式里 `hi` 用户消息气泡出现浅色 `#f1f1f1` 白块（`userMessageBg`），或切到浅色后气泡仍是 `titanium` 深色的 `#0f1216` 黑块，直到切换会话再切回来才恢复。
+- 根因：桌面主题切换只改了 `term.options.theme`（xterm 底色与 ANSI 调色板），未把配色变化通知给 PTY 内的 TUI。`@xterm/xterm@5.5.0` **原生未实现 DEC Mode 2031（颜色方案通知）**（`CSI ?2031$p` 被当作未识别模式回报 `0$y`，或完全不回）；而切会话重挂载时旧回放缓存里的 `OSC 11;?` 被新 xterm 用新背景色重新应答，才“碰巧”触发 TUI 重绘换肤。
+- 若简单在回放时直接回放 `OSC 11;?`，又会让历史查询向已回到 shell 的存活 PTY 注入脏应答（终端打印 `]11;rgb:...`）；若只存组件闭包，切会话期间改主题或超 4 MB `REPLAY_CAP` 截尾后重挂载就会丢失同步。
+
+### 2. DEC Mode 2031 / DSR 996 协议补齐与回放安全（桌面 `TerminalPanel.tsx`）
+
+- **共享纯函数序列（`src/shared/terminalTheme.ts`）**：新增 `colorSchemeReportSeq(scheme)`（`dark` → `\x1b[?997;1n`，`light` → `\x1b[?997;2n`）与 `decrpm2031ReplySeq(enabled)`（`\x1b[?2031;1$y` / `\x1b[?2031;2$y`），零外部依赖（R2）。
+- **公开 `term.parser` 扩展（不 monkey-patch 私有解析器，卸载统一 `dispose`）**：
+  - `DECRQM`（`CSI ? 2031 $ p`）：回报 `mode2031` 开关状态（1 已开 / 2 可设置）；
+  - `DECSET` / `DECRST`（`CSI ? ... h/l`）：跟踪 `mode2031` 开关（`mode2031` 刚开启时若 OSC 11 探测后已切主题则立即补发 `997`）；
+  - `DSR 996`（`CSI ? 996 n`）：立即回 `colorSchemeReportSeq`；
+  - `RIS`（`ESC c`）/ `DECSTR`（`CSI ! p`）：复位 `mode2031` 与 `lastReportedScheme`；
+  - **多参数与子参数精确识别**：`hasStandaloneParam` 排除子参数数组（`CSI ? 2031:0 h` 不视为开启 2031）；多参数序列（如 `CSI ? 1004;2031 h`）在自身 handler 处理 2031 后返回 `false` 交还 xterm 处理其余模式；DECRQM 仅单参数且等于 2031 才消费；
+  - **`OSC 11` / `OSC 10` 精确槽位判定与回放静默**：仅当 `OSC 11` 首槽 `slots[0] === '?'` 时视为背景查询（`OSC 11;rgb:...;?` 不误判）；**纯查询 `OSC 11;?`（`slots.length === 1`）在 `replaying` 期返回 `true` 抑制回复**，链式 `OSC 11;?;rgb:...` 返回 `false` 保留设置语义但不覆写 `lastReportedScheme`；`OSC 10` 检查 `slots[1] === '?'`（支持堆叠背景查询 `OSC 10;fg;?`）。
+- **跨重挂载状态记忆与回放后补发**：
+  - 在 `rightPanelMemoryStore.ts` 的 Tier A `SessionRightPanelMemory` 下新增 `terminalColorSchemeById`（存 `{ cwd, mode2031, lastReportedScheme }` 纯结构化数据，零落盘，符合契约 812），随 `deleteTerminalMemory` 与会话销毁同步回收；挂载时按 `savedSchemeMem.cwd === cwd` 恢复。
+  - 回放前锚定 `replayStartScheme = currentScheme()`；回放期间不提前写记忆库、不提前发 `997`（`CSI ?2031h` 优先保留已记忆 `lastReportedScheme`，无记忆才锚定 `replayStartScheme`）。
+  - `flushAfterReplay` 先将 `replaying = false`，在冲刷 `pending` 实时输出**之前**比对 `currentScheme() !== lastReportedScheme`：有差异立即补发一次 `997` 并持久化；随后按序合入 `pending` 与滚动位置恢复。这样卸载期改主题、切会话后改主题、4 MB 截尾甚至空 `replay` 重挂载都能自动追平。
+- **桌面 `data-mode` `MutationObserver`**：更新 `term.options.theme` 后，若 `mode2031` 开启、非回放态且明暗语义变化（`light → white` 同属 `light` 不重复发），立即向 PTY 发送 `colorSchemeReportSeq(nextScheme)`；`omp` 收到 `CSI ?997;1|2n` 后即时切主题并在 100ms 防抖后重查 `OSC 11;?`。
+- **移动端边界**：`TerminalOverlay` 不主动向共享桌面 PTY 推 `997`（避免手机浅色与桌面深色不同主题并发抢写同一 PTY），保持契约 130 DOM 渲染器与触控穿透，继续享受 `minimumContrastRatio: 4.5` + `MutationObserver` 本地 xterm 配色刷新与 `terminal.open` `colorScheme` 上报。
+
+### 3. xterm 5.5.0 延迟回调销毁安全与 IPC 异常治理（纯实现收口）
+
+- **`disposeXtermSafely(term)`（`src/shared/terminalTheme.ts`，桌面与移动双端共用）**：上游 `@xterm/xterm@5.5.0` 在 `Viewport` 构造（`setTimeout`）、`reset()`（`rAF`）、`Viewport._refreshAnimationFrame` 与 `CompositionHelper`（`setTimeout` 组字延迟提交/更新光标）中调度了未登记到 `Disposable` 的回调；在 React StrictMode 双挂载、打开即关 tab 或中文输入法组字中关 tab 时，回调会读已置空的 `_renderService._renderer.value` 抛 `TypeError: Cannot read properties of undefined (reading 'dimensions')`。销毁前统一：① 将 `core.viewport.syncScrollArea` 置为 no-op；② 以 `_coreBrowserService.window` 为 receiver 调 `cancelAnimationFrame` 取消 `viewport._refreshAnimationFrame` 并置 `null`；③ 复位 `core._compositionHelper` 的 `_isComposing = false` 与 `_isSendingComposition = false`；最后 `term.dispose()`。不改全局定时器、不 patch `node_modules`，且通过 `check-reuse.mjs` R2 零裸全局检查。
+- **`formatTerminalErrorLine(message)`**：终端错误提示统一经共享纯函数剥离 OSC（7/8-bit）、DCS/SOS/PM/APC、CSI（7/8-bit）、ESC 序列（含 `\x1bc` RIS、`\x1b(B`）及剩余 C0/DEL/C1 控制字符，换行归一化为 `\r\n`，再由红色 SGR 包裹输出，防止后端异常文本里的转义序列污染终端状态。桌面 `TerminalPanel` 与移动 `TerminalOverlay` 均已接入。
+- **PTY / 主题 IPC 拒绝全部兜底**：`TerminalPanel` 的 `terminalCreate` / `terminalInput` / `terminalResize`、`chatStore.removeTerminal` 与 `sessionMemoryLifecycle` 的 `terminalDispose`（兼容测试桩返回 `undefined` 的 `Promise.resolve(...).catch`）、`App.tsx` 的 `themeSync` 均补 `.catch` + `rlog.warn`（3 参合规），不再产生 `unhandledrejection`（`pageerror`）。`TerminalPanel` 内用 `alive` / `createFailed` 守卫阻断卸载后日志与失败后的二次写入；`terminalResize` 去重缓存仅在非 `createFailed`、非 `[CS_HARNESS_DENIED]` 且发送尺寸仍为最新时回滚以支持瞬态重试，且 `terminalCreate` resolve 后清零缓存补同步一次，修复 macOS 冷启动 `waitForDarwinLoginShellEnv` 期间先发 resize 被丢弃导致 PTY 卡在 80×24 的竞态。
+
+### 4. 关键文件与测试锚点
+
+- **源码**：`src/shared/terminalTheme.ts`、`src/renderer/src/components/terminalWebgl.ts`、`src/renderer/src/components/TerminalPanel.tsx`、`mobile/src/components/TerminalOverlay.tsx`、`src/main/terminal/terminalEnv.ts`、`src/main/terminal/TerminalService.ts`、`src/main/index.ts`、`src/main/remote/rpcDeviceHandlers.ts`、`src/renderer/src/store/rightPanelMemoryStore.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/store/sessionMemoryLifecycle.ts`、`src/renderer/src/App.tsx`。
+- **测试**：`src/shared/terminalTheme.test.ts`、`src/renderer/src/components/terminalWebgl.test.ts`、`src/renderer/src/components/TerminalPanel.keepAlive.test.tsx`、`src/renderer/src/components/TerminalPanel.test.ts`、`src/main/terminal/terminalEnv.test.ts`、`src/main/terminal/TerminalService.test.ts`、`src/main/remote/remoteService.terminal.test.ts`、`mobile/src/components/TerminalOverlay.reconnect.test.tsx`、`src/renderer/src/store/sessionMemoryLifecycle.test.ts`。
+- **已知上游边界**：`@xterm/xterm@5.5.0` 对 `SGR 2`（faint/dim）按 `minimumContrastRatio / 2 = 2.25` 判定，原对比度 ≥ 2.25:1 时仍叠加 `0.5` alpha（与 VS Code 原版行为一致）；`omp` 等 TUI 的输入正文与状态行均为普通 SGR 不走 `dim`，可正常拉深至 ≥4.5:1。

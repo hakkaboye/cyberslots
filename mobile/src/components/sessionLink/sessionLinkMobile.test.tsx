@@ -32,7 +32,7 @@ import { client, useRemoteStore, type QueuedMessage } from '../../store/remoteSt
 import type { RemoteMessage, RemoteQueueConsumedItem } from '../../rpc/protocol';
 import { handleSessionLinkPushEvent, reconcileMobileSessionLinkSettings } from '../../store/sessionLinkEvents';
 import { useMobileSessionLinkStore } from '../../store/sessionLinkStore';
-import { AtSessionSheet } from '../AtSessionSheet';
+import { AtSessionSheet, SessionLinkPickerSheet } from '../AtSessionSheet';
 import { MessageBubble } from '../MessageBubble';
 import { SessionLinkAuditBubble } from '../SessionLinkAuditBubble';
 import { SessionLinkDraftRow } from '../SessionLinkDraftRow';
@@ -2693,6 +2693,113 @@ describe('sessionLink mobile components & store sync', () => {
       expect(window.location.hash).toBe('#session/s1');
     } finally {
       window.location.hash = '';
+      useRemoteStore.setState(prevState);
+    }
+  });
+
+  it('AtSessionSheet pins same-family group at top including cross-workspace fork and backend sameFamily flag', async () => {
+    const prevState = useRemoteStore.getState();
+    useRemoteStore.setState({
+      settings: {
+        ...(prevState.settings ?? {}),
+        workspaces: [
+          { id: 'ws-curr', name: 'Mobile Current WS', folders: ['/repo/curr'] },
+          { id: 'ws-other', name: 'Mobile Other WS', folders: ['/repo/other'] },
+        ],
+      } as never,
+      sessions: [
+        { id: 'm-root', engine: 'claude', title: 'Main Edit', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 100 },
+        { id: 'm-host', parentId: 'm-root', engine: 'claude', title: 'Test Fork Host', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 400 },
+        { id: 'm-sib', parentId: 'm-root', engine: 'codex', title: 'Test Fork Cross', cwd: '/repo/other', chatMode: 'work', workspaceId: 'ws-other', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 200 },
+        { id: 'm-hot', engine: 'kimi', title: 'Hot Unrelated', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 9999 },
+      ],
+      archivedSessions: [],
+    });
+
+    vi.useFakeTimers();
+    const candidates: SessionLinkCandidate[] = [
+      { sessionId: 'm-hot', title: 'Hot Unrelated', engine: 'kimi', kind: 'workspace', cwd: '/repo/curr', workspaceKey: 'ws:ws-curr', turnCount: 6, updatedAt: 9999, sameWorkspace: true },
+      { sessionId: 'm-sib', title: 'Test Fork Cross', engine: 'codex', kind: 'workspace', cwd: '/repo/other', workspaceKey: 'ws:ws-other', turnCount: 2, updatedAt: 200, sameWorkspace: false, sameFamily: true },
+      { sessionId: 'm-root', title: 'Main Edit', engine: 'claude', kind: 'workspace', cwd: '/repo/curr', workspaceKey: 'ws:ws-curr', turnCount: 5, updatedAt: 100, sameWorkspace: true },
+    ];
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue({ items: candidates } as never);
+    try {
+      const el = mountNode(
+        <AtSessionSheet sessionId="m-host" query="" onPick={vi.fn()} onDismiss={vi.fn()} />,
+      );
+      await act(async () => {
+        vi.runAllTimers();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      vi.useRealTimers();
+
+      const groupEls = Array.from(el.querySelectorAll<HTMLElement>('[data-sl-group-kind]'));
+      expect(groupEls.map((g) => g.getAttribute('data-sl-group-kind'))).toEqual(['family', 'workspace']);
+      expect(groupEls[0]?.textContent).toContain('同族对话');
+      expect(groupEls[0]?.textContent).not.toContain('当前工作区');
+      expect(groupEls[0]?.textContent).toContain('Main Edit');
+      expect(groupEls[0]?.textContent).toContain('Test Fork Cross');
+      expect(groupEls[1]?.textContent).toContain('Mobile Current WS');
+      expect(groupEls[1]?.textContent).toContain('Hot Unrelated');
+
+      const sibRow = el.querySelector<HTMLElement>('[data-session-id="m-sib"]')!;
+      expect(sibRow.style.paddingLeft).toBe('28px');
+      expect(sibRow.textContent).toContain('⇄');
+      // 回归 P2-2：移动端跨工作区 fork 归入同族组后仍显式标识「跨工作区」
+      expect(sibRow.textContent).toContain('跨工作区');
+
+      // 折叠同族组后隐藏组内行
+      act(() => {
+        groupEls[0]!.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click();
+      });
+      expect(el.querySelector('[data-session-id="m-root"]')).toBeNull();
+      expect(el.querySelector('[data-session-id="m-hot"]')).not.toBeNull();
+
+      // SessionLinkPickerSheet（+ -> 关联对话）同样置顶同族组且穿透 archivedSessions 中间层
+      useRemoteStore.setState({
+        sessions: [
+          { id: 'ma-root', engine: 'claude', title: 'Archived Mid Root', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 100 },
+          { id: 'ma-host', parentId: 'ma-mid', engine: 'claude', title: 'Host After Arch', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 400 },
+          { id: 'ma-sib', parentId: 'ma-mid', engine: 'codex', title: 'Sib After Arch', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 200 },
+          { id: 'ma-hot', engine: 'kimi', title: 'Hot Other', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 9999 },
+        ],
+        archivedSessions: [
+          { id: 'ma-mid', parentId: 'ma-root', engine: 'claude', title: 'Mid Archived', cwd: '/repo/curr', chatMode: 'work', workspaceId: 'ws-curr', modelId: 'm', permissionMode: 'default', planMode: false, status: 'idle', pinned: false, updatedAt: 150, archivedAt: 160 },
+        ],
+      });
+      callSpy.mockResolvedValue({
+        items: [
+          { sessionId: 'ma-hot', title: 'Hot Other', engine: 'kimi', kind: 'workspace', cwd: '/repo/curr', workspaceKey: 'ws:ws-curr', turnCount: 5, updatedAt: 9999, sameWorkspace: true },
+          { sessionId: 'ma-sib', title: 'Sib After Arch', engine: 'codex', kind: 'workspace', cwd: '/repo/curr', workspaceKey: 'ws:ws-curr', turnCount: 2, updatedAt: 200, sameWorkspace: true },
+          { sessionId: 'ma-root', title: 'Archived Mid Root', engine: 'claude', kind: 'workspace', cwd: '/repo/curr', workspaceKey: 'ws:ws-curr', turnCount: 4, updatedAt: 100, sameWorkspace: true },
+        ],
+      } as never);
+      vi.useFakeTimers();
+      mountNode(
+        <SessionLinkPickerSheet
+          sessionId="ma-host"
+          open
+          onClose={vi.fn()}
+          draftLinks={[]}
+          onPick={vi.fn()}
+          onRemoveLink={vi.fn()}
+          onClearLinks={vi.fn()}
+        />,
+      );
+      await act(async () => {
+        vi.runAllTimers();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      vi.useRealTimers();
+      const pickerGroups = Array.from(document.body.querySelectorAll<HTMLElement>('[data-session-link-picker-sheet] [data-sl-group-kind]'));
+      expect(pickerGroups.map((g) => g.getAttribute('data-sl-group-kind'))).toEqual(['family', 'workspace']);
+      expect(pickerGroups[0]?.textContent).toContain('Archived Mid Root');
+      expect(pickerGroups[0]?.textContent).toContain('Sib After Arch');
+    } finally {
+      vi.useRealTimers();
+      callSpy.mockRestore();
       useRemoteStore.setState(prevState);
     }
   });

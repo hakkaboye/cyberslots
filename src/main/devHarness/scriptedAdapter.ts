@@ -168,8 +168,10 @@ function parseReplayEvents(rawEvents: unknown[]): SafeReplayEvent[] {
             ...(typeof rest.multiSelect === 'boolean' ? { multiSelect: rest.multiSelect } : {}),
             ...(typeof rest.canBack === 'boolean' ? { canBack: rest.canBack } : {}),
             ...(typeof rest.planReview === 'boolean' ? { planReview: rest.planReview } : {}),
+            ...(typeof rest.planReviewIntent === 'boolean' ? { planReviewIntent: rest.planReviewIntent } : {}),
             ...(typeof rest.background === 'boolean' ? { background: rest.background } : {}),
             ...(typeof rest.title === 'string' ? { title: rest.title.slice(0, 4096) } : {}),
+            ...(typeof rest.body === 'string' ? { body: rest.body.slice(0, 65536) } : {}),
           },
         });
         continue;
@@ -273,13 +275,38 @@ function parseReplayEvents(rawEvents: unknown[]): SafeReplayEvent[] {
   return parsed;
 }
 
+const REPLAY_TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'error']);
+
 export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): FacetedEngineAdapter {
   let turn = 0;
   let activeTurn: number | undefined;
   let started = false;
   let disposed = false;
   let replayPending: ReplayPending | undefined;
+  let replayOpenToolIds = new Map<string, string[]>();
   let lastSessionStatus = '';
+
+  const resolveReplayToolCallId = (data: Record<string, unknown>): string => {
+    if (typeof data.toolCallId === 'string' && data.toolCallId) return data.toolCallId;
+    const key = typeof data.toolName === 'string' && data.toolName ? data.toolName : '__anon__';
+    const queue = replayOpenToolIds.get(key) ?? [];
+    const status = typeof data.status === 'string' ? data.status : '';
+    const isTerminal = REPLAY_TERMINAL_TOOL_STATUSES.has(status);
+    let id = queue[0];
+    if (id) {
+      if (isTerminal) {
+        queue.shift();
+        if (queue.length === 0) replayOpenToolIds.delete(key);
+      }
+      return id;
+    }
+    id = syntheticCardId('harness');
+    if (!isTerminal) {
+      queue.push(id);
+      replayOpenToolIds.set(key, queue);
+    }
+    return id;
+  };
 
   const emit = (event: EngineEvent): void => {
     if (disposed) return;
@@ -312,7 +339,9 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       ...(typeof data.multiSelect === 'boolean' ? { multiSelect: data.multiSelect } : {}),
       ...(typeof data.canBack === 'boolean' ? { canBack: data.canBack } : {}),
       ...(typeof data.planReview === 'boolean' ? { planReview: data.planReview } : {}),
+      ...(typeof data.planReviewIntent === 'boolean' ? { planReviewIntent: data.planReviewIntent } : {}),
       ...(typeof data.background === 'boolean' ? { background: data.background } : {}),
+      ...(typeof data.body === 'string' ? { body: data.body } : {}),
     } as unknown as EngineEvent);
   };
 
@@ -345,6 +374,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           turnId: activeTurn,
         } as unknown as EngineEvent);
         activeTurn = undefined;
+        replayOpenToolIds = new Map();
         continue;
       }
       if (item.type === 'session.status') {
@@ -357,8 +387,8 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
       }
       if (activeTurn === undefined) continue;
       const data = { ...item.data };
-      if (item.type === 'tool.upsert' && typeof data.toolCallId !== 'string') {
-        data.toolCallId = syntheticCardId('harness');
+      if (item.type === 'tool.upsert') {
+        data.toolCallId = resolveReplayToolCallId(data);
       }
       emit({
         ...data,
@@ -412,12 +442,14 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
   };
 
   return {
+    [Symbol.for('cyberslots.syntheticHarnessAdapter')]: true,
     start: async () => {
       started = true;
       return { engineSessionId: `harness-${ctx.meta.engine}-${ctx.meta.id}` };
     },
     prompt: async (text: string) => {
       replayPending = undefined;
+      replayOpenToolIds = new Map();
       const turnId = ++turn;
       activeTurn = turnId;
       emit({ type: 'turn.started', turnId });
@@ -528,6 +560,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
     },
     cancel: async () => {
       replayPending = undefined;
+      replayOpenToolIds = new Map();
       if (activeTurn !== undefined) finish(activeTurn, 'cancelled');
     },
     setModel: async () => undefined,
@@ -555,6 +588,7 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
     },
     dispose: async () => {
       replayPending = undefined;
+      replayOpenToolIds = new Map();
       if (activeTurn !== undefined) finish(activeTurn, 'interrupted');
       disposed = true;
     },

@@ -14,6 +14,7 @@
  *     为测试短句（合成，未冒充实测正文）；
  *   · `prompt_result{status:"aborted"}` 取自 raw/24/s2-wait-abort.jsonl 实测形态。
  */
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { OmpAdapter } from '../../../src/main/engine/omp/OmpAdapter';
@@ -509,6 +510,10 @@ export interface OmpTestHarness {
 export function createOmpTestHarness(options: OmpTestHarnessOptions): OmpTestHarness {
   const source = createEngineEventSource();
   const sessionFile = join(options.sessionDir, 'omp-session.jsonl');
+  if (!options.replay) {
+    mkdirSync(options.sessionDir, { recursive: true });
+    writeFileSync(sessionFile, '{"type":"session","version":3,"id":"omp-fake-session"}\n', 'utf8');
+  }
   let fake: FakeOmpTransport | undefined;
 
   const adapter = new OmpAdapter(

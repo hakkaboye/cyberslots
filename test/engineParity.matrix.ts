@@ -310,7 +310,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     probe: {
       kind: 'binding-object',
       file: 'test/conformance/engineCompatibilityEffortSwitch.test.ts',
-      binding: 'ALL_ENGINES_NEXT_TURN',
+      binding: 'EXPECTED_EFFORT_EFFECT',
     },
     stage: 'P3',
   },

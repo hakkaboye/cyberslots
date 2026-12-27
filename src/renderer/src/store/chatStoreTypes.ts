@@ -805,7 +805,7 @@ export interface ChatState {
    *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
   subagentApplyEvidence: PartialEngineMap<'ack' | 'assumed'>;
   /** 共享 server 引擎的降级标记：external = kimi 复用用户自跑的 web 实例（写不进去）；
-   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
+   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 仍在（仍绑旧模型，本端不清段）。
    *  有值时设置页改提示未应用，且不弹「已生效」；两端按成因给不同文案。 */
   subagentApplyDegraded: PartialEngineMap<'external' | 'residual'>;
   setSubagentApply(status: SubagentApplyStatus): void;

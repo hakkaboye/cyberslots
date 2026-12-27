@@ -56,6 +56,25 @@ export interface PreparedCronTreeGroup<T extends SessionMeta = SessionMeta> {
   visibleRows: PreparedCronTreeRow<T>[];
 }
 
+/** 将单个分组内的会话编排为带导轨元数据与折叠状态的可见行（供位置分组与同族置顶组共用）。 */
+export function buildCronTreeRows<T extends SessionMeta>(
+  groupSessions: readonly T[],
+  allSessions: readonly T[],
+  collapsedBranchIds: ReadonlySet<string>,
+): PreparedCronTreeRow<T>[] {
+  const arranged = arrangeSessionTree(groupSessions, allSessions, { maxDepth: 3 });
+  const visible = filterCollapsedTree(arranged, collapsedBranchIds);
+  const railLinesList = computeTreeRailLines(
+    visible.map((v) => ({ row: { depth: v.depth } })),
+  );
+  return visible.map((node, i) => ({
+    node,
+    railLines: railLinesList[i] ?? [],
+    hasChildRowBelow: (visible[i + 1]?.depth ?? 0) > node.depth,
+    childrenCollapsed: node.childrenCollapsed,
+  }));
+}
+
 /** 构造定时任务位置分组 + 组内树形导轨数据（`SessionPickerModal` 与 `CronBoundTargetsTree` 共用）。 */
 export function buildCronTreeGroups<T extends SessionMeta>(
   sortedSessions: readonly T[],
@@ -70,27 +89,14 @@ export function buildCronTreeGroups<T extends SessionMeta>(
     workspaceLabelOf: (w) => projectWorkspaceName(w).main,
   });
 
-  return rawGroups.map((g) => {
-    const arranged = arrangeSessionTree(g.sessions, allSessions, { maxDepth: 3 });
-    const visible = filterCollapsedTree(arranged, collapsedBranchIds);
-    const railLinesList = computeTreeRailLines(
-      visible.map((v) => ({ row: { depth: v.depth } })),
-    );
-    const visibleRows: PreparedCronTreeRow<T>[] = visible.map((node, i) => ({
-      node,
-      railLines: railLinesList[i] ?? [],
-      hasChildRowBelow: (visible[i + 1]?.depth ?? 0) > node.depth,
-      childrenCollapsed: node.childrenCollapsed,
-    }));
-    return {
-      key: g.key,
-      kind: g.kind,
-      label: g.label,
-      folderCount: g.folderCount,
-      sessions: g.sessions,
-      visibleRows,
-    };
-  });
+  return rawGroups.map((g) => ({
+    key: g.key,
+    kind: g.kind,
+    label: g.label,
+    folderCount: g.folderCount,
+    sessions: g.sessions,
+    visibleRows: buildCronTreeRows(g.sessions, allSessions, collapsedBranchIds),
+  }));
 }
 
 /** 位置组图标：工作区 Layers / 项目 Folder / 聊天 MessageSquare（与侧栏同源）。 */
@@ -113,6 +119,7 @@ export function CronSessionGroupHeader({
   count,
   collapsed,
   onToggle,
+  icon,
   badge,
   className = 'flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft',
 }: {
@@ -121,6 +128,7 @@ export function CronSessionGroupHeader({
   count: number;
   collapsed: boolean;
   onToggle: () => void;
+  icon?: ReactNode;
   badge?: ReactNode;
   className?: string;
 }): JSX.Element {
@@ -136,7 +144,7 @@ export function CronSessionGroupHeader({
         className={`shrink-0 transition-transform duration-150 ${collapsed ? '' : 'rotate-90'}`}
       />
       <span className="flex w-[13px] shrink-0 items-center justify-center self-center">
-        <CronGroupIcon kind={kind} className={kind === 'workspace' ? 'text-accent' : ''} />
+        {icon ?? <CronGroupIcon kind={kind} className={kind === 'workspace' ? 'text-accent' : ''} />}
       </span>
       <Tip content={label} onlyOverflow>
         <span className="min-w-0 flex-1 truncate">{label}</span>

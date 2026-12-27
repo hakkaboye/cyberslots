@@ -130,6 +130,7 @@ export interface OmpTurnLifecycleHost {
   refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
   refreshPlanMode?: () => void;
   notifySteerBoundary?: () => void;
+  syncPersistedSessionFile?: (emitMeta: boolean) => void;
   isManualCompactInFlight?: () => boolean;
   isCurrentTransport?: (transport: Pick<OmpTransport, 'request'>) => boolean;
   forceStopBlockedTurn?: (turnId: number, expectedTransport?: Pick<OmpTransport, 'request'>) => Promise<void>;
@@ -270,6 +271,7 @@ export class OmpTurnLifecycle {
 
   /** 本地斜杠命令回执（`prompt` ack 含 `agentInvoked: false`）：不会有 `prompt_result`，静默收口且不发假 `turn.ended`。 */
   completeLocalPrompt(pendingRef: OmpPendingPrompt): void {
+    this.host.syncPersistedSessionFile?.(true);
     pendingRef.cancelledBeforeAwait = true;
     if (this.pendingPrompt === pendingRef) this.pendingPrompt = undefined;
     pendingRef.handle.reject('local-command');
@@ -391,6 +393,7 @@ export class OmpTurnLifecycle {
     } else {
       this.lastCompletedStopMessage = undefined;
     }
+    this.host.syncPersistedSessionFile?.(true);
   }
 
   onTodoReminder(frame: OmpFrame): void {
@@ -525,10 +528,12 @@ export class OmpTurnLifecycle {
   onTurnEnd(frame: OmpFrame): void {
     const message = extractOmpMessageFields(frame);
     if (!message || message.role !== 'assistant') return;
+    this.host.syncPersistedSessionFile?.(true);
     if (this.activeTurn) this.host.notifySteerBoundary?.();
   }
 
   onAgentEnd(frame: OmpFrame): void {
+    this.host.syncPersistedSessionFile?.(true);
     const awaiting = frame.awaitingAsyncWork === true;
     if (this.turnSettlement.isTurnActive()) this.activeBackgroundPending = awaiting;
     if (awaiting) this.host.background.registerAsyncWork();
@@ -536,6 +541,7 @@ export class OmpTurnLifecycle {
   }
 
   onPromptResult(frame: OmpFrame): void {
+    this.host.syncPersistedSessionFile?.(true);
     const id = str(frame.id);
     const pending = this.pendingPrompt;
     const turn = this.activeTurn;
@@ -568,6 +574,7 @@ export class OmpTurnLifecycle {
   }
 
   onSessionSettled(): void {
+    this.host.syncPersistedSessionFile?.(true);
     if (this.host.isManualCompactInFlight?.()) return;
     this.sessionSettled = true;
     this.host.background.settleBackgroundJobs();
@@ -805,6 +812,7 @@ export class OmpTurnLifecycle {
     stopReason: string,
     extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean; emitIdle?: boolean },
   ): void {
+    this.host.syncPersistedSessionFile?.(true);
     const turn = this.activeTurn;
     if (!turn) return;
     this.toolPlaceholders.close(turn.id);

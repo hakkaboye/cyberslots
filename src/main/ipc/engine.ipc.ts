@@ -46,6 +46,7 @@ import {
   probePluginSkillProposals,
 } from '../engine/plugins';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
+import { harnessEnabled, harnessOffline } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import { registerManagedInterval } from '../system/managedRuntime';
@@ -463,6 +464,7 @@ export function registerEngineIpc({
   });
   // Kimi KAP 运行时目录：config 未声明的模型也由主进程补齐；失败交给渲染层保留重试态。
   handle(IPC.kimiCatalogGet, async (_e, force?: boolean) => {
+    if (harnessEnabled() && harnessOffline()) return [];
     const models = await sessions.kimiCatalog(!!force, true, false);
     const labels: Record<string, string> = {};
     for (const m of models) {
@@ -530,6 +532,9 @@ export function registerEngineIpc({
   // - slot === undefined：跨账号池级总集（活跃槽 + 其余健康槽本地缓存并集，供 XAgent / 赛马 / 自动任务 / 设置页选型）；
   // - slot === 'active' 或显式数字槽位：仅该槽单槽目录（供对话内模型选择器使用，不混入他槽）。
   handle(IPC.antigravityCatalogGet, async (_e, force?: boolean, slot?: unknown) => {
+    if (harnessEnabled() && harnessOffline()) {
+      return { models: [], error: 'Antigravity account slot is disabled in offline Harness mode' };
+    }
     const targetSlot = slot === undefined ? undefined : slot === 'active' ? 'active' : accountSlot(slot);
     const cat = await fetchPluginCatalogSnapshot('antigravity', {
       settings: settings.get(),

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   bubbleFamilyRanks,
   computeFamilyTimestamps,
+  computeSameFamilyIds,
   effectiveSessionRank,
   SESSION_STATUS_RANK,
   statusRank,
@@ -94,5 +95,43 @@ describe('bubbleFamilyRanks', () => {
     expect(ranks.get('CY1')).toBe(SESSION_STATUS_RANK.awaiting);
     expect(ranks.get('CY2')).toBe(SESSION_STATUS_RANK.awaiting);
     expect(ranks.get('ORPHAN')).toBe(SESSION_STATUS_RANK.error);
+  });
+});
+
+describe('computeSameFamilyIds', () => {
+  it('覆盖祖先/后代/兄弟，穿透已归档中间节点与已删除共同父节点，并防环', () => {
+    const nodes = [
+      { id: 'root', parentId: undefined },
+      { id: 'mid-arch', parentId: 'root' },
+      { id: 'host', parentId: 'mid-arch' },
+      { id: 'child', parentId: 'host' },
+      { id: 'sibling', parentId: 'mid-arch' },
+      { id: 'uncle', parentId: 'root' },
+      { id: 'other', parentId: undefined },
+      { id: 'orphan-a', parentId: 'deleted-root' },
+      { id: 'orphan-b', parentId: 'deleted-root' },
+      { id: 'cyc-a', parentId: 'cyc-b' },
+      { id: 'cyc-b', parentId: 'cyc-a' },
+      { id: 'self-cyc', parentId: 'self-cyc' },
+    ];
+    expect([...computeSameFamilyIds(nodes, 'host')].sort()).toEqual([
+      'child',
+      'host',
+      'mid-arch',
+      'root',
+      'sibling',
+      'uncle',
+    ]);
+    // 共同父节点已删除时仍能聚合同源兄弟，且返回集不含悬空 id
+    expect([...computeSameFamilyIds(nodes, 'orphan-a')].sort()).toEqual([
+      'orphan-a',
+      'orphan-b',
+    ]);
+    expect([...computeSameFamilyIds(nodes, 'cyc-a')].sort()).toEqual(['cyc-a', 'cyc-b']);
+    expect([...computeSameFamilyIds(nodes, 'self-cyc')]).toEqual(['self-cyc']);
+    expect(computeSameFamilyIds(nodes, undefined).size).toBe(0);
+    expect(computeSameFamilyIds(nodes, '   ').size).toBe(0);
+    expect(computeSameFamilyIds(nodes, 'nonexistent').size).toBe(0);
+    expect(computeSameFamilyIds([], 'host').size).toBe(0);
   });
 });

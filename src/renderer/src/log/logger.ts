@@ -85,10 +85,26 @@ function flush(): void {
   sendBatch(takeBuffer());
 }
 
+let lastFlush: {
+  token: string;
+  ok: boolean;
+  bufferedAfterFlush: number;
+  droppedEntries: number;
+  failedBatches: number;
+} | undefined;
+
 function flushAndAck(token: string): boolean {
   const batch = takeBuffer();
   batch.push({ ts: Date.now(), level: 'info', scope: 'harness.ack', msg: 'renderer flush', data: { token } });
-  return sendBatch(batch);
+  const ok = sendBatch(batch);
+  lastFlush = {
+    token,
+    ok,
+    bufferedAfterFlush: buffer.length,
+    droppedEntries,
+    failedBatches,
+  };
+  return ok;
 }
 
 function scheduleFlush(): void {
@@ -124,10 +140,16 @@ export const rlog = {
   /** 立即冲刷缓冲（页面隐藏/关闭前调用）。 */
   flush,
   flushAndAck,
-  stats: (): { buffered: number; droppedEntries: number; failedBatches: number } => ({
+  stats: (): {
+    buffered: number;
+    droppedEntries: number;
+    failedBatches: number;
+    lastFlush?: { token: string; ok: boolean; bufferedAfterFlush: number; droppedEntries: number; failedBatches: number };
+  } => ({
     buffered: buffer.length,
     droppedEntries,
     failedBatches,
+    ...(lastFlush ? { lastFlush } : {}),
   }),
 };
 

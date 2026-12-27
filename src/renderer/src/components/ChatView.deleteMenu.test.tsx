@@ -12,6 +12,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
+import type { WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import { useChatStore } from '../store/chatStore';
 import { useToastStore } from '../store/toastStore';
 import ChatView from './ChatView';
@@ -187,5 +188,29 @@ describe('ChatView 顶栏 ⋯ 菜单「删除对话」', () => {
       menuButton(panel, '再点一次确认删除').click();
     });
     expect(useToastStore.getState().active).toBeNull();
+  });
+
+  it('预检不合格仍允许打开说明与重试弹层', async () => {
+    window.cyberslots.worktreeIsolatePrecheck = vi.fn(async (): Promise<WorktreeIsolatePrecheck> => ({
+      eligible: false,
+      reason: 'multi-root-unverifiable',
+      multiRootBlockKind: 'source-dirty',
+      changedCount: 1,
+      sourceDirtyCount: 1,
+      nonGitFolders: [],
+      baseBranches: ['main'],
+    }));
+    const host = renderChatView();
+    const panel = await openMenu(host);
+    await act(async () => {});
+    const item = menuButton(panel, '在隔离 Worktree 中继续');
+    expect(item.disabled).toBe(false);
+    await act(async () => {
+      item.click();
+    });
+    const dialog = document.querySelector('[role="dialog"][aria-label="在隔离 Worktree 中继续"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog?.textContent).toContain('多目录工作区源目录当前有 1 处未提交改动');
+    expect(dialog?.textContent).toContain('重试');
   });
 });
