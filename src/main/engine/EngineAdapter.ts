@@ -398,6 +398,17 @@ export interface RateLimitPolicyAware {
 export interface BlockedRetryAbortable {
   abortBlockedRetry(turnId: number, opts?: { escalate?: boolean }): Promise<void>;
 }
+
+/** 运行期 MCP 权限热同步 facet（共享宿主引擎 opencode/dsh 与直连网关租约引擎共用，契约 486）。 */
+export interface McpAccessSyncable {
+  syncMcpAccess(): Promise<void>;
+}
+
+/** 压力挂起时抑制温备池回收 facet（保持 dispose() 0 参签名不变，契约 486）。 */
+export interface StandbyPoolDetachable {
+  suppressStandbyRecycle(): void;
+}
+
 export type EngineAdapterFacets = Partial<
   CancelableEngineRetry &
     SubagentConfigurable &
@@ -424,7 +435,9 @@ export type EngineAdapterFacets = Partial<
     EffortSyncable &
     RateLimitPolicyAware &
     BlockedRetryAbortable &
-    ReadOnlyAttestable
+    ReadOnlyAttestable &
+    McpAccessSyncable &
+    StandbyPoolDetachable
 >;
 /** 宿主持有的适配器完整句柄（核心必选面 + 可选能力 facets）。 */
 export type FacetedEngineAdapter = EngineAdapter & EngineAdapterFacets;
@@ -554,4 +567,12 @@ export function asBlockedRetryAbortable(adapter: FacetedEngineAdapter | undefine
 
 export function asReadOnlyAttestable(adapter: FacetedEngineAdapter | undefined): ReadOnlyAttestable | undefined {
   return hasMethod(adapter, 'assertReadOnlyEnforced') ? adapter : undefined;
+}
+
+export function asMcpAccessSyncable(adapter: FacetedEngineAdapter | undefined): McpAccessSyncable | undefined {
+  return hasMethod(adapter, 'syncMcpAccess') ? adapter : undefined;
+}
+
+export function asStandbyPoolDetachable(adapter: FacetedEngineAdapter | undefined): StandbyPoolDetachable | undefined {
+  return hasMethod(adapter, 'suppressStandbyRecycle') ? adapter : undefined;
 }

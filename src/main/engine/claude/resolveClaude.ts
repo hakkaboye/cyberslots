@@ -22,6 +22,7 @@ import { join, posix, win32 } from 'node:path';
 import { BoundedLruCache } from '@shared/boundedCache';
 import { errorActualTypeOf } from '@shared/errorDetail';
 import { CLAUDE_OFFICIAL_HOSTS, extractEndpointHost, sanitizePublicEndpointUrl } from '@shared/modelCatalog';
+import { log } from '../../log/logger';
 import type { ClaudeConfigSnapshot } from '@shared/types';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
@@ -185,11 +186,48 @@ function envSwitchOn(value: unknown): boolean {
 }
 
 /** 大小写不敏感删除 env 键（spawnEnv 继承自 process.env，可能是小写键）。 */
-function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
+export function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
   const lower = key.toLowerCase();
   for (const k of Object.keys(env)) {
     if (k.toLowerCase() === lower) delete env[k];
   }
+}
+
+function parsePositiveIntMs(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return 0;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : 0;
+  }
+  return 0;
+}
+
+/** 仅当直连 MCP 网关要求的超时大于用户现有进程/settings.json `MCP_TOOL_TIMEOUT` 时覆写。 */
+export function applyClaudeMcpToolTimeout(env: NodeJS.ProcessEnv, minTimeoutMs: number | undefined): void {
+  if (!minTimeoutMs || !Number.isFinite(minTimeoutMs) || minTimeoutMs <= 0) return;
+  const target = Math.ceil(minTimeoutMs);
+  const settingsVal = parsePositiveIntMs(pickEnv(readClaudeSettingsEnv(), 'MCP_TOOL_TIMEOUT'));
+  const envVal = parsePositiveIntMs(pickEnv(env, 'MCP_TOOL_TIMEOUT'));
+  if (settingsVal > 0 && settingsVal < target) {
+    log.warn('engine.claude', 'settings.json MCP_TOOL_TIMEOUT is below builtin MCP gateway timeout and may override spawn env', {
+      settingsTimeoutMs: settingsVal,
+      targetTimeoutMs: target,
+    });
+  }
+  const existing = Math.max(settingsVal, envVal);
+  if (existing >= target) return;
+  if (envVal > 0 && envVal < target) {
+    log.warn('engine.claude', 'raising MCP_TOOL_TIMEOUT to cover builtin MCP gateway timeout', {
+      existingTimeoutMs: envVal,
+      targetTimeoutMs: target,
+    });
+  }
+  deleteEnvKey(env, 'MCP_TOOL_TIMEOUT');
+  env.MCP_TOOL_TIMEOUT = String(target);
 }
 
 /**
@@ -277,6 +315,7 @@ export function applyClaudeSkillProposalPassthrough(
  *  用自带 Node 跑 cli.js 时需 ELECTRON_RUN_AS_NODE=1；PATH shim/native 模式
  *  跑的是独立进程（系统 Node / 原生二进制），不设该变量以免污染其子进程环境。 */
 import { harnessEngineEnv } from '../../devHarness';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 
 export function claudeSpawnEnv(spec: SpawnSpec, skillProposalsEnabled = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = harnessEngineEnv('claude', process.env);
@@ -292,7 +331,7 @@ export function claudeSpawnEnv(spec: SpawnSpec, skillProposalsEnabled = false): 
   // 用户显式配置优先：进程 env 已设则不覆盖；~/.claude/settings.json 的 env 段
   // 由 CLI 自身后读、天然压过进程 env，用户仍可在那里关掉。
   env.CLAUDE_CODE_ENABLE_TODO_TOOLS ??= '1';
-  return env;
+  return withLoopbackNoProxy(env);
 }
 
 /** spawn env = CLI 基础 env ⊕ 引擎内置代理开关（受控变量，见 ENGINE_BUILTIN_AGENTS.escapeEnv）。

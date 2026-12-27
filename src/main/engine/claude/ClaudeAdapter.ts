@@ -13,6 +13,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 
 import type {
   ErrorRetryRateLimitPolicy,
@@ -35,6 +36,7 @@ import type {
   EngineAdapter,
   Goalable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   RateLimitPolicyAware,
   Steerable,
   SteerCancellable,
@@ -97,6 +99,7 @@ import {
   str,
 } from './claudeWire';
 import {
+  applyClaudeMcpToolTimeout,
   claudeSpawnEnvWithBuiltinSwitches,
   claudeSupportsForwardSubagentText,
   claudeSupportsGoalCommand,
@@ -142,8 +145,17 @@ export class ClaudeAdapter
     ContextWindowAware,
     DialectCensusAware,
     EffortSyncable,
+    McpAccessSyncable,
     RateLimitPolicyAware
 {
+  async syncMcpAccess(): Promise<void> {
+    this.opts.mcpLease?.syncAccess();
+  }
+
+  private removeOwnedMcpConfig(): Promise<void> {
+    if (!this.opts.ownedMcpConfigPath) return Promise.resolve();
+    return rm(this.opts.ownedMcpConfigPath, { force: true }).catch(() => undefined);
+  }
   private child: ChildProcessWithoutNullStreams | undefined;
   private sessionId = '';
   private disposed = false;
@@ -629,6 +641,8 @@ export class ClaudeAdapter
     }
     this.kernel.setStatus('error', 'engine-exited');
     this.child = undefined;
+    this.opts.mcpLease?.revoke();
+    void this.removeOwnedMcpConfig();
   }
 
   private emitStartupConfigErrorIfAny(): void {
@@ -672,6 +686,7 @@ export class ClaudeAdapter
     this.resetReadOnlyInitState();
     const spec = resolveClaudeCli(args, this.opts.cliEntry);
     const spawnEnv = claudeSpawnEnvWithBuiltinSwitches(spec, this.agentInit.builtinSwitches, this.skillProposals);
+    if (!this.readOnly) applyClaudeMcpToolTimeout(spawnEnv, this.opts.mcpToolTimeoutMs);
     const child = this.opts.createProcess
       ? this.opts.createProcess({
           command: spec.command,
@@ -797,6 +812,8 @@ export class ClaudeAdapter
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.opts.mcpLease?.revoke();
+    await this.removeOwnedMcpConfig();
     clearTimeout(this.turnWatchdog);
     clearTimeout(this.watchdogKillTimer);
     clearTimeout(this.stopKillTimer);
@@ -952,6 +969,7 @@ export class ClaudeAdapter
   }
 
   async cancel(): Promise<void> {
+    this.opts.mcpLease?.abortInFlight();
     this.controlPlane.cancelOpenQuestions();
     this.controlPlane.cancelOpenPermissions();
     if (!this.promptActive) {
@@ -1511,6 +1529,7 @@ export class ClaudeAdapter
 
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnDone && !this.goalRuntime.injectedTurnActive) return;
+    this.opts.mcpLease?.abortInFlight();
     log.warn('engine.claude', 'turn watchdog fired — no protocol activity', {
       idleMin: min,
       turnId: this.turnId,

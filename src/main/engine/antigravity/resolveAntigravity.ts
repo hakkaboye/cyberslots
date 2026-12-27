@@ -4,6 +4,7 @@ import { posix, win32 } from 'node:path';
 import { harnessControlEnv, harnessEnabled, harnessEngineEnv, harnessProfileDirOf } from '../../devHarness';
 import { L } from '../../i18n';
 import { isPathWithinPhysical } from '../../util/pathIdentity';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 import {
   isRegularFile,
   isShimScript,
@@ -162,7 +163,7 @@ export function antigravitySpawnEnv(
   } else {
     delete env.ELECTRON_RUN_AS_NODE;
   }
-  return env;
+  return withLoopbackNoProxy(env);
 }
 
 export function findAntigravityBinary(explicitPath?: string, opts: CliResolveOptions = {}): string | undefined {

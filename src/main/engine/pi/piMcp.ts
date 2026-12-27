@@ -20,6 +20,7 @@ import type { McpServerEntry } from '@shared/types';
 import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
 import type { McpServer } from '@agentclientprotocol/sdk';
 
+import { MCP_CLIENT_TIMEOUT_BUFFER_MS } from '../mcp/directMcpLease';
 import { MCP_SCRIPT_TIMEOUT_MS } from '../../infra/mcpServerScript';
 import { log } from '../../log/logger';
 import type { PiMcpServerSpec } from './resolvePi';
@@ -28,9 +29,9 @@ import type { PiMcpServerSpec } from './resolvePi';
 type PiMcpConfig = Record<string, unknown>;
 
 /** Pi builtin ACP MCP call timeout (seconds); overrides Pi's 60s default so CyberSlots' 120s approval + 30s action budget (`MCP_SCRIPT_TIMEOUT_MS`) finishes cleanly first. */
-export const PI_ACP_MCP_TIMEOUT_SECONDS = Math.ceil(MCP_SCRIPT_TIMEOUT_MS / 1000) + 15;
+export const PI_ACP_MCP_TIMEOUT_SECONDS = Math.ceil((MCP_SCRIPT_TIMEOUT_MS + MCP_CLIENT_TIMEOUT_BUFFER_MS) / 1000);
 /** Pi `cyberslots-agents` MCP call timeout (seconds); matches `AgentsMcpProvider`'s 3_660_000ms budget (up to 3600s `waitTimeoutSec`). */
-export const PI_AGENTS_MCP_TIMEOUT_SECONDS = 3_660 + 15;
+export const PI_AGENTS_MCP_TIMEOUT_SECONDS = 3_660 + MCP_CLIENT_TIMEOUT_BUFFER_MS / 1000;
 
 function acpTimeoutSeconds(server: McpServer): number {
   return server.name === BUILTIN_MCP_SERVER_NAMES.agents

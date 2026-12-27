@@ -375,6 +375,9 @@ describe('真实边界：不屏蔽 *_NODE 与不预埋 bun.exe 的 Electron-as-N
     expect(antigravitySpawnEnv(agySpec, { HOME: '/slot-2' })).toEqual({
       HOME: '/slot-2',
       ELECTRON_RUN_AS_NODE: '1',
+      ...(process.platform === 'win32'
+        ? { NO_PROXY: '127.0.0.1,localhost,::1' }
+        : { NO_PROXY: '127.0.0.1,localhost,::1', no_proxy: '127.0.0.1,localhost,::1' }),
     });
 
     const dshSpec = resolveDshLaunch(

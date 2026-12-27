@@ -44,6 +44,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.dsh,
   protocolProfile: DEFAULT_DSH_FALLBACK_PROFILE,
   runtimePolicy: { processModel: 'shared-host', idleTtlMs: 10 * 60_000, restartCost: 2 },
+  builtinMcpTransport: 'gateway-shared',
   supportsAgentPreset: true,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,
@@ -136,7 +137,7 @@ export const DSH_PLUGIN: MainEnginePlugin<'dsh'> = {
     const { DshAdapter } = await import('../dsh/DshAdapter');
     const hasSharedMcp = Boolean(hosts.sharedMcpRouter && hosts.builtinMcpGateway && resolveLiveMcpAccess);
     if (!readOnly) {
-      if (hasSharedMcp) builtinMcp.prewarm();
+      if (hasSharedMcp) builtinMcp.prewarm('gateway');
       else builtinMcp.logDegraded('dsh');
     }
     await hosts.dshHost.ensure(dshResolveInput(settings, userDataDir));

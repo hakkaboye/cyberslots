@@ -169,7 +169,8 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
   protocolProfile: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
-  runtimePolicy: { processModel: 'per-session', idleTtlMs: 30 * 60_000, restartCost: 3 },
+  runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 2 },
+  builtinMcpTransport: 'gateway-direct',
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
   accountPoolProvider: {
@@ -207,12 +208,28 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   disposeStandbyPool: () => disposeDefaultAntigravityStandbyPool(),
   invalidateStandbySlot: (slot) => invalidateDefaultAntigravityStandbySlot(slot),
   createAdapter: async (ctx) => {
-    const { meta, settings, userDataDir, sink, effectiveResumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, readOnly } = ctx;
+    const {
+      meta,
+      settings,
+      userDataDir,
+      sink,
+      hosts,
+      adapterEpoch = 0,
+      resolveLiveMcpAccess,
+      effectiveResumeSessionId,
+      quietResumeFallback,
+      extraRoots,
+      builtinMcp,
+      mcpEntries,
+      runtimeWire,
+      readOnly,
+    } = ctx;
     const [
       { mcpInjectedToolHint },
       { resolveAntigravitySessionAccount },
       { createAntigravityRuntimeTap },
       { AntigravityAdapter },
+      { AntigravityMcpSession },
       { createAntigravityAcpProcess },
       { defaultAntigravityStandbyPool },
     ] = await Promise.all([
@@ -220,6 +237,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       import('../../providers/antigravity/accountPool'),
       import('../runtimeWire/antigravityTap'),
       import('../antigravity/AntigravityAdapter'),
+      import('../antigravity/antigravityMcpSession'),
       import('../antigravity/AntigravityAcpProcess'),
       import('../antigravity/antigravityAcpStandbyPool'),
     ]);
@@ -245,9 +263,27 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
         if (clamped) meta.effort = clamped;
       }
     }
-    const antigravityMcpServers = readOnly ? [] : [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
-    if (!readOnly) builtinMcp.prewarm();
+    const mcpSession = new AntigravityMcpSession({
+      sessionId: meta.id,
+      adapterEpoch,
+      readOnly,
+      gateway: hosts.builtinMcpGateway,
+      router: hosts.sharedMcpRouter,
+      resolveAccess: resolveLiveMcpAccess,
+      fallbackStdioServers: () =>
+        readOnly ? [] : [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')],
+      prewarmStdio: () => {
+        if (!readOnly) builtinMcp.prewarm('stdio');
+      },
+      staticMcpServers:
+        readOnly || resolveLiveMcpAccess
+          ? undefined
+          : [...builtinMcp.acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')],
+    });
+    if (!readOnly && resolveLiveMcpAccess && hosts.builtinMcpGateway && hosts.sharedMcpRouter) {
+      builtinMcp.prewarm('gateway');
+    }
     const useStandbyPool =
       !readOnly &&
       !runtimeWire &&
@@ -265,7 +301,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       resumeSessionId: rehomed ? undefined : effectiveResumeSessionId,
       quietResumeFallback,
       extraDirs: extraRoots,
-      mcpServers: antigravityMcpServers.length ? antigravityMcpServers : undefined,
+      mcpSession,
       systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
       contextWindow: meta.contextWindow,
       unattended: sessionPolicyFor(meta).unattended,

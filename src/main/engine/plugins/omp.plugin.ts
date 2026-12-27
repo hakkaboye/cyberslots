@@ -46,6 +46,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
   protocolProfile: DEFAULT_OMP_FALLBACK_PROFILE,
   runtimePolicy: { processModel: 'per-session', idleTtlMs: 30 * 60_000, restartCost: 3 },
+  builtinMcpTransport: 'in-process',
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'shared-runtime',
@@ -124,7 +125,7 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     const hostMcpServers = readOnly ? [] : projectOmpHostMcpServers(meta.id, builtinMcp.ompHostMcpServers, mcpEntries);
     const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags, 'omp_host_double_underscore');
-    if (!readOnly) builtinMcp.prewarm();
+    if (!readOnly) builtinMcp.prewarm('in-process');
     return new OmpAdapter(
       {
         ...(runtimeWire ? { createTransport: createRuntimeRecordingOmpTransport(OmpTransport, runtimeWire) } : {}),

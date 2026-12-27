@@ -459,9 +459,10 @@ export function piCliIdentity(explicitPath?: string, opts?: { timeoutMs?: number
  *  （会话级生效、不写用户全局设置：1.6.0 的 RPC 面 `set_thinking_level` 直接调
  *  `session.setThinkingLevel()`，没有持久化开关，`modes/rpc/rpc-mode.js` 实证）。 */
 import { harnessEngineEnv } from '../../devHarness';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 
 export function piSpawnEnv(): NodeJS.ProcessEnv {
-  return harnessEngineEnv('pi', process.env);
+  return withLoopbackNoProxy(harnessEngineEnv('pi', process.env));
 }
 
 /** 版本探测（共享状态机；缓存键 = 显式 CLI 路径）。 */

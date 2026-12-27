@@ -82,6 +82,7 @@ import type {
   EngineAdapter,
   Forkable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   BlockedRetryAbortable,
   NativeInjectable,
   PermissionAnswerOutcome,
@@ -253,7 +254,8 @@ export class OpencodeAdapter
     TelemetryReadable,
     NativeInjectable,
     DialectCensusAware,
-    EffortSyncable
+    EffortSyncable,
+    McpAccessSyncable
 {
   readonly steerConfirmable = true;
   readonly steerTurnTopology = 'turn-splitting' as const;

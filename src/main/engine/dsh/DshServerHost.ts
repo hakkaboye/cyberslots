@@ -27,6 +27,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 
 import WebSocket from 'ws';
 import { parseDshJsonUnknown } from './dialect/wireParse';
@@ -658,7 +659,9 @@ export class DshServerHost {
         throw new Error('dsh host generation changed before spawn');
       }
       const baseEnv = harnessEngineEnv('dsh', spec.env ?? process.env);
-      const childEnv = expectMcpBridge ? { ...baseEnv, CS_DSH_MCP_HOST_GEN: String(attemptGen) } : baseEnv;
+      const childEnv = withLoopbackNoProxy(
+        expectMcpBridge ? { ...baseEnv, CS_DSH_MCP_HOST_GEN: String(attemptGen) } : baseEnv,
+      );
       const spawnSpec = prepareCliSpawnSpec(spec);
       const spawned = spawn(spawnSpec.command, spawnSpec.args, {
         cwd: spawnSpec.cwd,

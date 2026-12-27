@@ -149,6 +149,8 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'DialectCensusAware',
           'TelemetryReadable',
           'DocumentCapable',
+          'McpAccessSyncable',
+          'StandbyPoolDetachable',
         ],
       },
       {
@@ -164,6 +166,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'ContextWindowAware',
           'DialectCensusAware',
           'EffortSyncable',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -179,6 +182,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'Goalable',
           'TelemetryReadable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -196,6 +200,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'TelemetryReadable',
           'ContextWindowAware',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -227,6 +232,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'TelemetryReadable',
           'NativeInjectable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {
@@ -243,6 +249,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
           'ContextWindowAware',
           'Continuable',
           'DialectCensusAware',
+          'McpAccessSyncable',
         ],
       },
       {

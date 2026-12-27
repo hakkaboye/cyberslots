@@ -115,6 +115,7 @@ export function resolveCodexCli(
  *  直启 vendor exe（managedRoot 存在）时补回 codex.js 启动器原本会设的
  *  CODEX_MANAGED_* 变量，保持行为一致。 */
 import { harnessEngineEnv } from '../../devHarness';
+import { withLoopbackNoProxy } from '../../util/loopbackProxyEnv';
 
 export function codexSpawnEnv(managedRoot?: string, command?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = harnessEngineEnv('codex', process.env);
@@ -130,5 +131,5 @@ export function codexSpawnEnv(managedRoot?: string, command?: string): NodeJS.Pr
     env.CODEX_MANAGED_PACKAGE_ROOT = managedRoot;
     env.CODEX_MANAGED_BY_NPM = '1';
   }
-  return env;
+  return withLoopbackNoProxy(env);
 }

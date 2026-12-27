@@ -88,8 +88,13 @@ export class AgentsMcpProvider implements BuiltinMcpProvider {
     log.info('xagent.call', 'engine MCP surface not wired, cyberslots-agents degraded off for this engine', { engine });
   }
 
-  prewarm(): void {
-    void this.opts.service.refreshCatalogSummary().then(() => this.mcp.ensure()).catch(() => undefined);
+  prewarm(mode: 'gateway' | 'stdio' | 'in-process' = 'stdio'): void {
+    const task = this.opts.service.refreshCatalogSummary();
+    if (mode === 'stdio') {
+      void task.then(() => this.mcp.ensure()).catch(() => undefined);
+    } else {
+      void task.catch(() => undefined);
+    }
   }
 
   async releaseSession(sessionId: string): Promise<void> {

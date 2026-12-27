@@ -21,6 +21,7 @@ import { shellCommandTitle } from '@shared/shellCommand';
 import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
+import type { DirectMcpSessionLease } from '../mcp/directMcpLease';
 import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -179,6 +180,12 @@ export interface ClaudeAdapterOptions {
   forkFromSessionId?: string;
   /** 额外 MCP 服务器配置文件路径 → --mcp-config。 */
   mcpConfigPath?: string;
+  /** 本适配器独占的私有 0o600 MCP 配置文件路径（dispose / 退出时 rmSync）。 */
+  ownedMcpConfigPath?: string;
+  /** 内置 MCP 网关端点要求的最短工具超时毫秒数（仅在高于用户设置时写入 MCP_TOOL_TIMEOUT）。 */
+  mcpToolTimeoutMs?: number;
+  /** 直连 MCP 网关租约（cancel/watchdog 仅 abortInFlight；dispose/退出 revoke）。 */
+  mcpLease?: DirectMcpSessionLease;
   /** 会话 system prompt 追加内容 → --append-system-prompt。 */
   systemPrompt?: string;
   /** mcpConfigPath 物化时的合并 mcpServers key 列表（仅作日志结构化字段）。 */

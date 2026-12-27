@@ -91,8 +91,8 @@ export class SessionsMcpProvider implements BuiltinMcpProvider {
     });
   }
 
-  prewarm(): void {
-    void this.mcp.ensure().catch(() => undefined);
+  prewarm(mode: 'gateway' | 'stdio' | 'in-process' = 'stdio'): void {
+    if (mode === 'stdio') void this.mcp.ensure().catch(() => undefined);
   }
 
   turnEnded(sessionId: string): void {

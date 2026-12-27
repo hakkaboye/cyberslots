@@ -23,6 +23,8 @@ export interface BuiltinMcpContext {
 
 export type BuiltinMcpHintFlag = keyof McpToolHintFlags;
 
+export type BuiltinMcpPrewarmMode = 'gateway' | 'stdio' | 'in-process';
+
 /** N 路内置 MCP provider 抽象（browser / computer / agents / 未来扩展）。 */
 export interface BuiltinMcpProvider {
   /** 稳定标识（作 mergeMcpServerMaps origin 与 Map 去重键）。 */
@@ -38,7 +40,7 @@ export interface BuiltinMcpProvider {
   claudeMcpConfigPath(sessionId: string): string;
   codexConfigArgs(sessionId: string): string[];
   logDegraded(engine: EngineId): void;
-  prewarm?(): void;
+  prewarm?(mode?: BuiltinMcpPrewarmMode): void;
   releaseSession?(sessionId: string): Promise<void>;
   releaseOwnerForSession?(sessionId: string): void;
   turnEnded?(sessionId: string): void;
@@ -51,7 +53,7 @@ export interface CollectedBuiltinMcp {
   codexConfigArgs: string[];
   hintFlags: McpToolHintFlags;
   logDegraded(engine: EngineId): void;
-  prewarm(): void;
+  prewarm(mode?: BuiltinMcpPrewarmMode): void;
 }
 
 /** 将既有 `BrowserToolProvider`/`ComputerToolProvider` 适配为通用 `BuiltinMcpProvider`。 */
@@ -71,14 +73,14 @@ export function adaptLegacyToolProvider(
     claudeMcpConfigPath: (sessionId) => provider.claudeMcpConfigPath(sessionId),
     codexConfigArgs: (sessionId) => provider.codexConfigArgs(sessionId),
     logDegraded: (engine) => provider.logDegraded(engine),
-    prewarm: () => provider.prewarm?.(),
+    prewarm: (mode) => provider.prewarm?.(mode),
     releaseSession: (sessionId) => provider.releaseSession?.(sessionId) ?? Promise.resolve(),
     releaseOwnerForSession: (sessionId) => provider.releaseOwnerForSession?.(sessionId),
     turnEnded: (sessionId) => provider.turnEnded?.(sessionId),
   };
 }
 
-/** 收集当前会话生效的全部内置 MCP provider 及其 ACP / Codex / hint 投影。 */
+/** 收集当前会话生效的全部内置 MCP provider 及其惰性记忆化 ACP / OMP / Codex / hint 投影。 */
 export function collectBuiltinMcp(
   providers: Iterable<BuiltinMcpProvider>,
   ctx: BuiltinMcpContext,
@@ -91,23 +93,38 @@ export function collectBuiltinMcp(
   for (const p of active) {
     if (p.hintFlag) hintFlags[p.hintFlag] = true;
   }
+  let cachedAcp: McpServerStdio[] | undefined;
+  let cachedOmp: HostMcpServerSpec[] | undefined;
+  let cachedCodex: string[] | undefined;
   return {
     active,
-    acpMcpServers: active.flatMap((p) => p.acpMcpServers(ctx.sessionId)),
-    ompHostMcpServers: active.flatMap((p) => {
-      if (p.ompHostMcpServers) return p.ompHostMcpServers(ctx.sessionId);
-      return p.acpMcpServers(ctx.sessionId).flatMap((s) => {
-        const spec = acpServerToHostSpec(s);
-        return spec ? [spec] : [];
-      });
-    }),
-    codexConfigArgs: active.flatMap((p) => p.codexConfigArgs(ctx.sessionId)),
+    // 记忆化 getter：网关/进程内模式零物化 stdio loopback 端口，且保既有数组属性消费方与单测零破坏。
+    get acpMcpServers(): McpServerStdio[] {
+      if (!cachedAcp) cachedAcp = active.flatMap((p) => p.acpMcpServers(ctx.sessionId));
+      return cachedAcp;
+    },
+    get ompHostMcpServers(): HostMcpServerSpec[] {
+      if (!cachedOmp) {
+        cachedOmp = active.flatMap((p) => {
+          if (p.ompHostMcpServers) return p.ompHostMcpServers(ctx.sessionId);
+          return p.acpMcpServers(ctx.sessionId).flatMap((s) => {
+            const spec = acpServerToHostSpec(s);
+            return spec ? [spec] : [];
+          });
+        });
+      }
+      return cachedOmp;
+    },
+    get codexConfigArgs(): string[] {
+      if (!cachedCodex) cachedCodex = active.flatMap((p) => p.codexConfigArgs(ctx.sessionId));
+      return cachedCodex;
+    },
     hintFlags,
     logDegraded(engine: EngineId) {
       for (const p of active) p.logDegraded(engine);
     },
-    prewarm() {
-      for (const p of active) p.prewarm?.();
+    prewarm(mode: BuiltinMcpPrewarmMode = 'stdio') {
+      for (const p of active) p.prewarm?.(mode);
     },
   };
 }
@@ -118,17 +135,20 @@ export function collectBuiltinMcp(
  * 2) 若含 browser/computer（其各自 JSON 已合并 legacyPath），沿用既有去重口径；否则先读 legacyPath (`origin: 'user'`)；
  * 3) 按注册顺序叠加每个 provider 的 `claudeMcpConfigPath` 与扩展注册表 (`origin: 'ext'`)，经 `mergeMcpServerMaps` 合并后原子落盘。
  */
+let stdioMcpConfigSeq = 0;
+
 export function mergeClaudeMcpConfigs(input: {
   sessionId: string;
   providers: readonly BuiltinMcpProvider[];
   mcpEntries: McpServerEntry[];
   legacyPath?: string;
   userDataDir: string;
-}): { path: string | undefined; serverNames: string[] | undefined } {
+  adapterEpoch?: number;
+}): { path: string | undefined; ownedPath: string | undefined; serverNames: string[] | undefined } {
   const registryServers = registryClaudeServers(input.mcpEntries);
   const haveRegistry = Object.keys(registryServers).length > 0;
   if (input.providers.length === 0 && !haveRegistry) {
-    return { path: input.legacyPath, serverNames: undefined };
+    return { path: input.legacyPath, ownedPath: undefined, serverNames: undefined };
   }
   const sources: Array<{ origin: string; servers: Record<string, unknown> }> = [];
   const includesMergedLegacy = input.providers.some((p) => p.id === 'browser' || p.id === 'computer');
@@ -160,9 +180,12 @@ export function mergeClaudeMcpConfigs(input: {
   }
   const dir = join(input.userDataDir, 'claude-mcp');
   mkdirSync(dir, { recursive: true });
-  const file = join(dir, `claude-mcp-${input.sessionId}.json`);
+  const file =
+    input.adapterEpoch !== undefined
+      ? join(dir, `claude-mcp-${input.sessionId}.e${input.adapterEpoch}-stdio-${++stdioMcpConfigSeq}.json`)
+      : join(dir, `claude-mcp-${input.sessionId}.json`);
   writeJsonAtomicSync(file, { mcpServers: merged });
-  return { path: file, serverNames: Object.keys(merged) };
+  return { path: file, ownedPath: file, serverNames: Object.keys(merged) };
 }
 
 export function acpServerToHostSpec(server: McpServer): HostMcpServerSpec | undefined {

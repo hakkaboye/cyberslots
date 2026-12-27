@@ -26,6 +26,7 @@ import type {
   ForkSourceable,
   Goalable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   RateLimitPolicyAware,
   SkillPromptable,
   Steerable,
@@ -170,8 +171,12 @@ export class CodexAdapter
     TelemetryReadable,
     DialectCensusAware,
     EffortSyncable,
+    McpAccessSyncable,
     RateLimitPolicyAware
 {
+  async syncMcpAccess(): Promise<void> {
+    this.opts.mcpLease?.syncAccess();
+  }
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
   readonly steerConfirmable = true;
@@ -435,15 +440,16 @@ export class CodexAdapter
       this.opts.cliEntry,
     );
     this.readOnlySpawnArgs = [...spec.args];
+    const baseEnv = codexSpawnEnv(spec.managedRoot, spec.command);
     const child = (this.child = this.opts.createProcess
       ? this.opts.createProcess({
           command: spec.command,
           args: spec.args,
           cwd: this.opts.cwd,
-          env: codexSpawnEnv(spec.managedRoot, spec.command),
+          env: this.opts.extraEnv ? { ...baseEnv, ...this.opts.extraEnv } : baseEnv,
           shell: spec.shell ?? false,
         })
-      : spawnCodexProcess(spec, this.opts.cwd));
+      : spawnCodexProcess(spec, this.opts.cwd, this.opts.extraEnv));
     log.info('engine.codex', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -463,6 +469,7 @@ export class CodexAdapter
     });
     child.on('exit', (code, signal) => {
       this.rpc?.close('engine exited');
+      this.opts.mcpLease?.revoke();
       if (this.disposed) return;
       this.interactions.settleOpenQuestions('cancel', { resolveFlows: false });
       if (this.watchdogKilling) {
@@ -798,6 +805,7 @@ export class CodexAdapter
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.opts.mcpLease?.revoke();
     this.turnWatchdog.disarm();
     this.subagents.dispose();
     // 开放提问由 pipeline.dispose 统一按 dispose 结清（K6 发裸 resolved）；本地
@@ -940,10 +948,12 @@ export class CodexAdapter
       transient: true,
     });
     this.watchdogKilling = true;
+    this.opts.mcpLease?.revoke();
     killEngineTree(this.child);
   }
 
   async cancel(): Promise<void> {
+    this.opts.mcpLease?.abortInFlight();
     for (const requestId of this.interactions.pendingCancelIds()) this.answerPermission(requestId);
     this.subagents.interruptSubagents();
     if (!this.activeCodexTurnId) {

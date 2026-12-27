@@ -87,6 +87,7 @@ import type {
   Forkable,
   Goalable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   RateLimitPolicyAware,
   SteerCancellable,
   SteerCancelResult,
@@ -273,7 +274,8 @@ export class DshAdapter
     Continuable,
     DialectCensusAware,
     EffortSyncable,
-    RateLimitPolicyAware
+    RateLimitPolicyAware,
+    McpAccessSyncable
 {
   readonly steerConfirmable = true;
 

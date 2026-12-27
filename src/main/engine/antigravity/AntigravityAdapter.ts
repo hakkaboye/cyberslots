@@ -52,7 +52,9 @@ import type {
   EngineAdapter,
   Forkable,
   InFlightUsageSnapshot,
+  McpAccessSyncable,
   PromptPreparable,
+  StandbyPoolDetachable,
   TelemetryReadable,
 } from '../EngineAdapter';
 import {
@@ -195,6 +197,11 @@ import {
   type AntigravityLeaseMeta,
 } from './antigravityAcpStandbyPool';
 import {
+  isAntigravityProcessExited,
+  resolveAntigravityMcpSession,
+  type AntigravityMcpSession,
+} from './antigravityMcpSession';
+import {
   AntigravityInteractionCoordinator,
   type PendingElicitation,
   type PendingPermission,
@@ -235,6 +242,7 @@ export interface AntigravityAdapterOptions {
   quietResumeFallback?: boolean;
   extraDirs?: string[];
   mcpServers?: McpServer[];
+  mcpSession?: AntigravityMcpSession;
   systemPrompt?: string;
   contextWindow?: number;
   cliPath?: string;
@@ -277,12 +285,15 @@ export class AntigravityAdapter
     PromptPreparable,
     DialectCensusAware,
     TelemetryReadable,
-    DocumentCapable
+    DocumentCapable,
+    McpAccessSyncable,
+    StandbyPoolDetachable
 {
   readonly commandsReady: Promise<void>;
   readonly dialectCensus = new DialectCensusTracker('antigravity');
   private readonly nativeDocsSet = new Set<string>(['.pdf']);
   readonly nativeDocumentExtensions: ReadonlySet<string> = this.nativeDocsSet;
+  private readonly mcpSession: AntigravityMcpSession;
   private process: AntigravityAcpProcess | undefined;
   private sessionId: string;
   private started = false;
@@ -384,6 +395,7 @@ export class AntigravityAdapter
       opts.replayQuietMs,
     );
     this.readOnly = opts.readOnly === true;
+    this.mcpSession = resolveAntigravityMcpSession(opts, this.readOnly);
     this.sessionId = opts.resumeSessionId ?? '';
     this.model = opts.modelId ?? '';
     this.permissionMode = antigravityInitialPermissionMode(this.readOnly, opts.permissionMode);
@@ -998,6 +1010,7 @@ export class AntigravityAdapter
         });
       }
       const tOpen = Date.now();
+      await this.mcpSession.prepare();
       const session = await this.openSession(channel);
       const openSessionMs = Date.now() - tOpen;
       this.applySessionState(session, this.opts.resumeSessionId);
@@ -1065,7 +1078,7 @@ export class AntigravityAdapter
   private sessionParams(): AntigravitySessionParams {
     return buildAntigravitySessionParamsFor({
       cwd: this.opts.cwd,
-      ...(this.opts.mcpServers === undefined ? {} : { mcpServers: this.opts.mcpServers }),
+      ...this.mcpSession.mcpServersField(),
       ...(this.opts.extraDirs === undefined ? {} : { extraDirs: this.opts.extraDirs }),
       ...(this.opts.systemPrompt === undefined ? {} : { systemPrompt: this.opts.systemPrompt }),
       readOnly: this.readOnly,
@@ -1073,9 +1086,18 @@ export class AntigravityAdapter
     });
   }
 
+  async syncMcpAccess(): Promise<void> {
+    this.mcpSession.syncMcpAccess();
+  }
+
+  suppressStandbyRecycle(): void {
+    this.standbyLeaseMeta = undefined;
+  }
+
   private applyInitializeCapabilities(raw: unknown): void {
     const parsed = parseAntigravityInitialize(raw);
     const capabilities = parsed.capabilities;
+    this.mcpSession.setHttpSupported(capabilities.mcpHttp);
     this.initializeAgentVersion = parsed.agentVersion;
     this.initializeSystemPrompt = capabilities.systemPromptAppend;
     this.nativeAudioPrompt = capabilities.prompt.audio;
@@ -1498,6 +1520,7 @@ export class AntigravityAdapter
   }
 
   async cancel(): Promise<void> {
+    this.mcpSession.abortInFlight();
     this.executorFailure.clearPending();
     await cancelAntigravityAdapter({
       turnActive: this.turnActive,
@@ -1725,7 +1748,7 @@ export class AntigravityAdapter
     if (!this.started || this.disposed || !this.process || !this.sessionId) return null;
     return forkAntigravitySession({
       connection: this.connection(),
-      params: { ...this.sessionParams(), sessionId: this.sessionId },
+      params: { ...this.sessionParams(), mcpServers: [], sessionId: this.sessionId },
       preferNativeFork: this.nativeForkSessions,
       canCloseForkedChild: this.nativeCloseSessions,
     });
@@ -1734,6 +1757,7 @@ export class AntigravityAdapter
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.mcpSession.dispose();
     this.cancelPreparedPrompt();
     this.suppression.clearPromptPrepare();
     this.suppression.cancelReplaySettlements();
@@ -2389,6 +2413,7 @@ export class AntigravityAdapter
     this.transcriptWatcher.clearConsumedUnseenSteps();
     this.respawning = true;
     this.standbyLeaseMeta = undefined;
+    this.mcpSession.revoke();
     const previousProcess = this.process;
     this.process = undefined;
     this.workflow.cancelAll('canceled', { broadcast: true });
@@ -2408,6 +2433,7 @@ export class AntigravityAdapter
       const channel = this.process.channel ?? sdkChannelFromConnection(this.connection());
       const initialize = await this.initializeAcpChannel(channel);
       this.applyInitializeCapabilities(initialize.raw);
+      await this.mcpSession.prepare();
       const expectedModel = this.droppedModelExpected ?? this.model;
       const session = await this.resumeOrLoadExistingSession();
       this.applySessionState(session, this.sessionId, Boolean(expectedModel));
@@ -2422,6 +2448,7 @@ export class AntigravityAdapter
       if (this.opts.effort) await this.applyEffort(this.opts.effort);
       await this.applyMode();
     } finally {
+      this.mcpSession.revokeIfProcessExited(isAntigravityProcessExited(this.process));
       this.respawning = false;
     }
   }
@@ -2472,6 +2499,7 @@ export class AntigravityAdapter
     if (this.disposed || this.respawning) return;
     this.hadProcessError = true;
     this.standbyLeaseMeta = undefined;
+    this.mcpSession.revoke();
     this.executorFailure.clearPending();
     this.transcriptWatcher.stop();
     this.workflow.cancelAll('failed', {
@@ -2507,6 +2535,7 @@ export class AntigravityAdapter
 
   private onWatchdogFire(minutes: number): void {
     if (!this.turnActive) return;
+    this.mcpSession.abortInFlight();
     this.kernel.applyIntent({
       kind: 'system.notice',
       turnId: this.turnId,
@@ -2529,6 +2558,7 @@ export class AntigravityAdapter
 
   private onWatchdogKill(): void {
     if (!this.turnActive) return;
+    this.mcpSession.revoke();
     this.workflow.cancelAll('failed', {
       broadcast: true,
       error: 'Antigravity turn watchdog timed out',

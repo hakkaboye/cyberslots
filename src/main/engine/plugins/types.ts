@@ -248,6 +248,8 @@ export interface EngineRuntimePolicy {
   readonly restartCost: 1 | 2 | 3;
 }
 
+export type BuiltinMcpTransport = 'gateway-shared' | 'gateway-direct' | 'in-process' | 'none';
+
 export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly id: Id;
   readonly tier: EngineTier;
@@ -255,6 +257,8 @@ export interface EngineDescriptor<Id extends EngineId = EngineId> {
   readonly certification: readonly string[] | undefined;
   readonly protocolProfile: ProtocolProfile;
   readonly runtimePolicy: EngineRuntimePolicy;
+  /** 内置 MCP 传输通道声明（编译期穷尽校验，禁止按引擎名散写分支）。 */
+  readonly builtinMcpTransport: BuiltinMcpTransport;
   /** Structured capability ports (P4.1 unified facade alongside flat hooks). */
   readonly catalogProvider?: EngineCatalogPort;
   readonly accountPoolProvider?: EngineAccountPoolPort;

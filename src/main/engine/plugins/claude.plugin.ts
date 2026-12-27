@@ -38,6 +38,7 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
   certification: ENGINE_CERTIFIED_VERSIONS.claude,
   protocolProfile: CLAUDE_PROTOCOL_PROFILE,
   runtimePolicy: { processModel: 'per-session', idleTtlMs: 10 * 60_000, restartCost: 1 },
+  builtinMcpTransport: 'gateway-direct',
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: true,
@@ -73,50 +74,151 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
       : { parentOverflowing: false, forkPendingFromId: sid, claudeForkKind: 'lazy', ompForkFile: false };
   },
   createAdapter: async (ctx) => {
-    const { meta, settings, userDataDir, sink, resumeSessionId, quietResumeFallback, extraRoots, builtinMcp, mcpEntries, runtimeWire, subagentDefs, readOnly } = ctx;
-    const [{ spawn }, { mergeClaudeMcpConfigs }, { mcpInjectedToolHint }, { createRuntimeRecordingProcess }, { ClaudeAdapter }] =
-      await Promise.all([
-        import('node:child_process'),
-        import('../builtinMcp'),
-        import('../mcpToolHints'),
-        import('../runtimeWire/processTap'),
-        import('../claude/ClaudeAdapter'),
-      ]);
-    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
-    const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
-    const claudeMcp = readOnly
-      ? { path: undefined, serverNames: undefined }
-      : mergeClaudeMcpConfigs({
-          sessionId: meta.id,
-          providers: builtinMcp.active,
-          mcpEntries,
-          legacyPath: settings.claudeMcpConfig || undefined,
-          userDataDir,
-        });
-    if (!readOnly) builtinMcp.prewarm();
-    return new ClaudeAdapter({
-      ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
-      cwd: meta.cwd,
-      modelId: meta.modelId,
-      effort: meta.effort,
-      permissionMode: meta.permissionMode,
-      planMode: meta.planMode,
+    const {
+      meta,
+      settings,
+      userDataDir,
+      sink,
+      hosts,
+      adapterEpoch = 0,
+      resolveLiveMcpAccess,
       resumeSessionId,
       quietResumeFallback,
-      extraDirs: extraRoots,
-      unattended: sessionPolicyFor(meta).unattended,
+      extraRoots,
+      builtinMcp,
+      mcpEntries,
+      runtimeWire,
+      subagentDefs,
       readOnly,
-      subagentRoles: readOnly ? [] : subagentDefs,
-      builtinAgentSwitches: settings.builtinAgentSwitches,
-      builtinAgentTakeovers: settings.builtinAgentTakeovers,
-      skillProposals: !readOnly && settings.claudeSkillProposals === true,
-      forkFromSessionId: meta.forkPendingFromId,
-      mcpConfigPath: claudeMcp.path,
-      mcpServerNames: claudeMcp.serverNames,
-      systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-      cliEntry: settings.claudeCliPath || undefined,
-      turnTimeoutMin: settings.engineTurnTimeoutMin,
-      protocolProfile: resolveProtocolProfile(CLAUDE_PLUGIN.protocolProfile),
-    }, sink);
+    } = ctx;
+    const [
+      { spawn },
+      { rm },
+      { mergeClaudeMcpConfigs },
+      { mcpInjectedToolHint },
+      { createRuntimeRecordingProcess },
+      { ClaudeAdapter },
+      { acquireDirectMcpLease },
+      { projectDirectClaudeConfig },
+    ] = await Promise.all([
+      import('node:child_process'),
+      import('node:fs/promises'),
+      import('../builtinMcp'),
+      import('../mcpToolHints'),
+      import('../runtimeWire/processTap'),
+      import('../claude/ClaudeAdapter'),
+      import('../mcp/directMcpLease'),
+      import('../mcp/builtinMcpProjection'),
+    ]);
+    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
+    const toolHint = readOnly ? '' : mcpInjectedToolHint(builtinMcp.hintFlags);
+    let claudeMcp: {
+      path: string | undefined;
+      ownedPath: string | undefined;
+      serverNames: string[] | undefined;
+      mcpToolTimeoutMs: number | undefined;
+    } = { path: undefined, ownedPath: undefined, serverNames: undefined, mcpToolTimeoutMs: undefined };
+    let mcpLease: Awaited<ReturnType<typeof acquireDirectMcpLease>> | undefined;
+    try {
+      if (!readOnly) {
+        if (resolveLiveMcpAccess) {
+          mcpLease = await acquireDirectMcpLease({
+            cyberslotsSessionId: meta.id,
+            engine: 'claude',
+            adapterEpoch,
+            gateway: hosts.builtinMcpGateway,
+            router: hosts.sharedMcpRouter,
+            resolveAccess: resolveLiveMcpAccess,
+          });
+          if (mcpLease.fallbackToStdio) {
+            const merged = mergeClaudeMcpConfigs({
+              sessionId: meta.id,
+              providers: builtinMcp.active,
+              mcpEntries,
+              legacyPath: settings.claudeMcpConfig || undefined,
+              userDataDir,
+              adapterEpoch,
+            });
+            claudeMcp = {
+              path: merged.path,
+              ownedPath: merged.ownedPath,
+              serverNames: merged.serverNames,
+              mcpToolTimeoutMs: undefined,
+            };
+            builtinMcp.prewarm('stdio');
+          } else if (mcpLease.staleEpoch) {
+            claudeMcp = { path: undefined, ownedPath: undefined, serverNames: undefined, mcpToolTimeoutMs: undefined };
+          } else {
+            const projected = await projectDirectClaudeConfig({
+              lease: mcpLease,
+              legacyPath: settings.claudeMcpConfig || undefined,
+              mcpEntries: mcpLease.externalEntries,
+              userDataDir,
+              sessionId: meta.id,
+              adapterEpoch,
+              leaseSeq: mcpLease.leaseSeq,
+            });
+            claudeMcp = {
+              path: projected.mcpConfigPath,
+              ownedPath: projected.ownedMcpConfigPath,
+              serverNames: projected.serverNames,
+              mcpToolTimeoutMs: projected.mcpToolTimeoutMs,
+            };
+            if (mcpLease.endpoints.length > 0 && !mcpLease.isRevoked()) {
+              builtinMcp.prewarm('gateway');
+            }
+          }
+        } else {
+          const merged = mergeClaudeMcpConfigs({
+            sessionId: meta.id,
+            providers: builtinMcp.active,
+            mcpEntries,
+            legacyPath: settings.claudeMcpConfig || undefined,
+            userDataDir,
+            adapterEpoch,
+          });
+          claudeMcp = {
+            path: merged.path,
+            ownedPath: merged.ownedPath,
+            serverNames: merged.serverNames,
+            mcpToolTimeoutMs: undefined,
+          };
+          builtinMcp.prewarm('stdio');
+        }
+      }
+      return new ClaudeAdapter({
+        ...(runtimeWire ? { createProcess: createRuntimeRecordingProcess(spawn, runtimeWire) } : {}),
+        cwd: meta.cwd,
+        modelId: meta.modelId,
+        effort: meta.effort,
+        permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
+        resumeSessionId,
+        quietResumeFallback,
+        extraDirs: extraRoots,
+        unattended: sessionPolicyFor(meta).unattended,
+        readOnly,
+        subagentRoles: readOnly ? [] : subagentDefs,
+        builtinAgentSwitches: settings.builtinAgentSwitches,
+        builtinAgentTakeovers: settings.builtinAgentTakeovers,
+        skillProposals: !readOnly && settings.claudeSkillProposals === true,
+        forkFromSessionId: meta.forkPendingFromId,
+        mcpConfigPath: claudeMcp.path,
+        ownedMcpConfigPath: claudeMcp.ownedPath,
+        mcpToolTimeoutMs: claudeMcp.mcpToolTimeoutMs,
+        mcpServerNames: claudeMcp.serverNames,
+        mcpLease,
+        systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+        cliEntry: settings.claudeCliPath || undefined,
+        turnTimeoutMin: settings.engineTurnTimeoutMin,
+        protocolProfile: resolveProtocolProfile(CLAUDE_PLUGIN.protocolProfile),
+      }, sink);
+    } catch (err) {
+      mcpLease?.revoke();
+      if (claudeMcp.ownedPath) {
+        await rm(claudeMcp.ownedPath, { force: true }).catch(() => undefined);
+      }
+      throw err;
+    }
   },
 };

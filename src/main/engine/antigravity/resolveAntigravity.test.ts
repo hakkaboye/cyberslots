@@ -75,13 +75,19 @@ describe('resolveAntigravity', () => {
 
   it('antigravitySpawnEnv 在 process.execPath 时注入 ELECTRON_RUN_AS_NODE=1，其余形态清除且保留账号隔离 env', () => {
     const accountEnv = { HOME: '/isolated/slot-2', GEMINI_HOME: '/isolated/slot-2/.gemini', ELECTRON_RUN_AS_NODE: '1' };
+    const loopbackExpected =
+      process.platform === 'win32'
+        ? { NO_PROXY: '127.0.0.1,localhost,::1' }
+        : { NO_PROXY: '127.0.0.1,localhost,::1', no_proxy: '127.0.0.1,localhost,::1' };
     expect(antigravitySpawnEnv({ command: process.execPath }, { HOME: '/isolated/slot-2' })).toEqual({
       HOME: '/isolated/slot-2',
       ELECTRON_RUN_AS_NODE: '1',
+      ...loopbackExpected,
     });
     expect(antigravitySpawnEnv({ command: '/usr/bin/node' }, accountEnv)).toEqual({
       HOME: '/isolated/slot-2',
       GEMINI_HOME: '/isolated/slot-2/.gemini',
+      ...loopbackExpected,
     });
     expect(antigravitySpawnEnv({ command: 'C:\\tools\\agy.exe' }, accountEnv).ELECTRON_RUN_AS_NODE).toBeUndefined();
 

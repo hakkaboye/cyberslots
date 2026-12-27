@@ -130,6 +130,7 @@ interface InFlightWarmEntry {
   readonly generation: number;
   readonly slotGeneration: number;
   claimed: boolean;
+  aborted: boolean;
   promise: Promise<ReadyStandbyEntry | undefined>;
 }
 
@@ -466,14 +467,15 @@ export class AntigravityAcpStandbyPool {
       generation: genAtStart,
       slotGeneration: slotGenAtStart,
       claimed: false,
+      aborted: false,
       promise: Promise.resolve(undefined),
     };
     this.inflight.set(key, entry);
     // 先写入 inflight 再异步启动执行体，防止 createProcess 同步抛错时 finally 早于 set 造成条目永久残留。
     entry.promise = Promise.resolve().then(async (): Promise<ReadyStandbyEntry | undefined> => {
       try {
-        // 异步体真正执行前复核代际与 disposed，防止调度微任务期间失效后仍拉起旧槽位/旧 CLI ACP 进程。
-        if (this.disposed || !this.isTokenCurrent(tokenAtStart, desc.accountSlot)) {
+        // 异步体真正执行前复核代际与 disposed/aborted，防止调度微任务期间失效后仍拉起旧槽位/旧 CLI ACP 进程。
+        if (this.disposed || entry.aborted || !this.isTokenCurrent(tokenAtStart, desc.accountSlot)) {
           return undefined;
         }
         proc = this.createProcess({
@@ -499,6 +501,7 @@ export class AntigravityAcpStandbyPool {
         });
         if (
           this.disposed ||
+          entry.aborted ||
           this.generation !== genAtStart ||
           this.slotGenOf(desc.accountSlot) !== slotGenAtStart ||
           proc.exited
@@ -512,6 +515,7 @@ export class AntigravityAcpStandbyPool {
         const latestCred = await readAntigravityCredentialFingerprint(desc.env);
         if (
           this.disposed ||
+          entry.aborted ||
           this.generation !== genAtStart ||
           this.slotGenOf(desc.accountSlot) !== slotGenAtStart ||
           latestCred !== credFingerprint ||
@@ -584,6 +588,27 @@ export class AntigravityAcpStandbyPool {
             .catch(() => undefined),
         );
       }
+    }
+    await Promise.allSettled(disposals);
+  }
+
+  /** 压力泄压专用排空：销毁全部 ready 并标记在途 inflight aborted，绝不自增 this.generation 以免误杀并发启动。 */
+  async drain(): Promise<void> {
+    for (const timerEntry of this.replenishTimers.values()) clearTimeout(timerEntry.timer);
+    this.replenishTimers.clear();
+    const disposals: Promise<void>[] = [];
+    for (const key of [...this.ready.keys()]) {
+      const entry = this.removeReady(key);
+      if (entry) disposals.push(entry.process.dispose().catch(() => undefined));
+    }
+    for (const [key, flight] of [...this.inflight.entries()]) {
+      flight.aborted = true;
+      this.inflight.delete(key);
+      disposals.push(
+        flight.promise
+          .then((warmed) => (warmed && !flight.claimed ? warmed.process.dispose().catch(() => undefined) : undefined))
+          .catch(() => undefined),
+      );
     }
     await Promise.allSettled(disposals);
   }
