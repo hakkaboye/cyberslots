@@ -558,6 +558,10 @@ export function registerEngineIpc({
   handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
   handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
+  handle(IPC.antigravityAccountSkipAutoSwitch, (_e, slot: unknown, skip: unknown) => {
+    if (typeof skip !== 'boolean') throw new Error('Invalid skipAutoSwitch flag');
+    return accountPool().setAutoSwitchExcluded(accountSlot(slot), skip);
+  });
   handle(IPC.sessionSwitchAntigravityAccount, async (_e, sessionId: string, slot: unknown) =>
     projectMetaForBroadcast(await sessions.switchAntigravityAccount(sessionId, accountSlot(slot))),
   );
