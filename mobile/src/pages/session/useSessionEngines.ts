@@ -4,6 +4,11 @@ import { hasAvailableKnownEngines } from '../../components/EnginePicker';
 import type { ClientState } from '../../rpc/client';
 import type { EngineInfo, SessionSummary } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
+import {
+  buildMobileHostKey,
+  readMobileEnginesCache,
+  writeMobileEnginesCache,
+} from '../../services/mobileHostCaches';
 
 const ENGINE_LIST_TIMEOUT_MS = 30_000;
 
@@ -39,6 +44,7 @@ export function useSessionEngines({
 
   const mountedRef = useRef(true);
   const inFlightRef = useRef<Promise<void> | null>(null);
+  const seqRef = useRef(0);
   const enginesRef = useRef(engines);
   enginesRef.current = engines;
 
@@ -52,17 +58,28 @@ export function useSessionEngines({
   const fetchEngines = useCallback(
     (opts?: { force?: boolean }): Promise<void> => {
       if (effectiveArchivedView) return Promise.resolve();
-      if (inFlightRef.current) return inFlightRef.current;
       const force = opts?.force === true;
+      const st = useRemoteStore.getState();
+      const hostKey = buildMobileHostKey(st.hostId, st.deviceId);
+      if (!force) {
+        const cached = readMobileEnginesCache(hostKey);
+        if (cached && hasAvailableKnownEngines(cached)) {
+          if (mountedRef.current) setEngines(cached);
+          return Promise.resolve();
+        }
+        if (inFlightRef.current) return inFlightRef.current;
+      }
+      const seq = ++seqRef.current;
       setEnginesLoading(true);
       const req = client
         .call<EngineInfo[]>('engine.listAvailable', force ? { force: true } : {}, ENGINE_LIST_TIMEOUT_MS)
         .then((list) => {
-          if (!Array.isArray(list)) return;
+          if (seq !== seqRef.current || !Array.isArray(list)) return;
           const known = list.filter((e) => isKnownEngineId(e.id));
           if (known.length > 0 || !hasAvailableKnownEngines(enginesRef.current)) {
             if (mountedRef.current) setEngines(known);
             if (hasAvailableKnownEngines(known)) {
+              writeMobileEnginesCache(hostKey, known);
               useRemoteStore.setState({ engines: known });
             }
           }
@@ -70,7 +87,7 @@ export function useSessionEngines({
         .catch(() => undefined)
         .finally(() => {
           if (inFlightRef.current === req) inFlightRef.current = null;
-          if (mountedRef.current) setEnginesLoading(false);
+          if (mountedRef.current && seq === seqRef.current) setEnginesLoading(false);
         });
       inFlightRef.current = req;
       return req;

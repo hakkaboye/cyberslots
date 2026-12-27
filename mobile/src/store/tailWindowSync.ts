@@ -66,6 +66,10 @@ export interface TailSyncControlState {
   committedFullReqSeq: number;
   /** 在途 fullRefresh 首包 Promise：常规无 expectId 刷新直接复用，避免 150ms invalidate 抢跑覆盖。 */
   fullHeadPromise: Promise<boolean> | null;
+  /** 在途 fullRefresh 完整周期（含 drainTailRefreshBatches）Promise：供并发 fullRefresh 复用防吞 drainFailed。 */
+  fullSyncPromise: Promise<boolean> | null;
+  fullHeadStaleBeforeMs: number | undefined;
+  fullSyncAllowsDrain: boolean;
   /** 当前在途尾窗首包/常规请求计数：与 activeDrains 协同维护 itemUpdatedSeq，双归零后清空。 */
   activeRequests: number;
   /** 当前在途拆批续拉计数：>0 或多请求并发期间按消息 ID 记录最新落地序号。 */
@@ -85,6 +89,9 @@ export function createTailSyncControlState(): TailSyncControlState {
     committedReqSeq: 0,
     committedFullReqSeq: 0,
     fullHeadPromise: null,
+    fullSyncPromise: null,
+    fullHeadStaleBeforeMs: undefined,
+    fullSyncAllowsDrain: false,
     activeRequests: 0,
     activeDrains: 0,
     itemUpdatedSeq: new Map(),
@@ -101,6 +108,9 @@ export function resetTailSyncControlState(state: TailSyncControlState): void {
   state.committedReqSeq = state.nextReqSeq;
   state.committedFullReqSeq = state.nextReqSeq;
   state.fullHeadPromise = null;
+  state.fullSyncPromise = null;
+  state.fullHeadStaleBeforeMs = undefined;
+  state.fullSyncAllowsDrain = false;
   state.activeRequests = 0;
   state.activeDrains = 0;
   state.itemUpdatedSeq.clear();
@@ -376,12 +386,24 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
     pendingDirtyCutoff !== undefined &&
     !(coverActive && p.control.coveringDirtyCutoff >= pendingDirtyCutoff);
   const effectiveFullRefresh = p.fullRefresh || dirtyNeedsUpgrade;
+  const wantsDrain = p.allowDrain !== false;
+  // 发起 RPC 前快照已知水位：在途发生的唤醒/新脏水位不得被较早快照误剪或误消费。
+  const staleBeforeMs = staleCutoffForAuthoritativeFetch(p.client, effectiveFullRefresh, p.sessionId);
   if (!effectiveFullRefresh && p.coalesceWithFullHead && p.control.fullHeadPromise) {
     return p.control.fullHeadPromise;
   }
+  if (
+    effectiveFullRefresh &&
+    p.coalesceWithFullHead !== false &&
+    !dirtyNeedsUpgrade &&
+    p.control.fullHeadPromise !== null &&
+    p.control.fullSyncPromise !== null &&
+    (p.control.fullHeadStaleBeforeMs ?? 0) >= (staleBeforeMs ?? 0) &&
+    (p.control.fullSyncAllowsDrain || !wantsDrain)
+  ) {
+    return p.control.fullSyncPromise;
+  }
 
-  // 发起 RPC 前快照已知水位：在途发生的唤醒/新脏水位不得被较早快照误剪或误消费。
-  const staleBeforeMs = staleCutoffForAuthoritativeFetch(p.client, effectiveFullRefresh, p.sessionId);
   const reqSeq = ++p.control.nextReqSeq;
   const drainSeq = effectiveFullRefresh ? ++p.control.drainSeq : p.control.drainSeq;
   p.control.activeRequests += 1;
@@ -397,7 +419,7 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
   let coverHeld = false;
   if (effectiveFullRefresh) {
     p.control.coveringDrainSeq = drainSeq;
-    p.control.coveringDirtyCutoff = pendingDirtyCutoff ?? 0;
+    p.control.coveringDirtyCutoff = wantsDrain ? (pendingDirtyCutoff ?? 0) : 0;
     coverHeld = true;
   }
   const releaseCover = (): void => {
@@ -412,20 +434,38 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
 
   let resolveHead: ((ok: boolean) => void) | undefined;
   let headPromise: Promise<boolean> | undefined;
+  let resolveFullSync: ((ok: boolean) => void) | undefined;
+  let syncPromise: Promise<boolean> | undefined;
   if (effectiveFullRefresh) {
     headPromise = new Promise<boolean>((resolve) => {
       resolveHead = resolve;
     });
+    syncPromise = new Promise<boolean>((resolve) => {
+      resolveFullSync = resolve;
+    });
     p.control.fullHeadPromise = headPromise;
+    p.control.fullSyncPromise = syncPromise;
+    p.control.fullHeadStaleBeforeMs = staleBeforeMs;
+    p.control.fullSyncAllowsDrain = p.allowDrain !== false;
   }
   const releaseHead = (ok: boolean): void => {
     if (!headPromise) return;
     if (p.control.resetGen === ctrlGen && p.control.fullHeadPromise === headPromise) {
       p.control.fullHeadPromise = null;
+      p.control.fullHeadStaleBeforeMs = undefined;
     }
     resolveHead?.(ok);
     headPromise = undefined;
     if (p.control.resetGen === ctrlGen) maybeClearFreshItems(p.control);
+  };
+  const releaseFullSync = (ok: boolean): void => {
+    if (!syncPromise) return;
+    if (p.control.resetGen === ctrlGen && p.control.fullSyncPromise === syncPromise) {
+      p.control.fullSyncPromise = null;
+      p.control.fullSyncAllowsDrain = false;
+    }
+    resolveFullSync?.(ok);
+    syncPromise = undefined;
   };
 
   let drainHeld = false;
@@ -451,6 +491,7 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
     });
     if (!p.isAlive()) {
       releaseHead(false);
+      releaseFullSync(false);
       return false;
     }
 
@@ -461,8 +502,10 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
     //  - 仅被非 fullRefresh（如 expectId 发送对账）抢先的 fullRefresh 不得覆写新尾窗，但仍安全
     //    原地合入未被抢先包更新的 `safeItems` 与 prefix `refreshed`、执行水位清理并继续拆批续拉。
     if (supersededByNewerReq && (!effectiveFullRefresh || reqSeq < p.control.committedFullReqSeq)) {
+      const syncResult = p.allowDrain !== false;
       releaseHead(effectiveFullRefresh);
-      return p.allowDrain !== false;
+      releaseFullSync(syncResult);
+      return syncResult;
     }
 
     let primaryOk = true;
@@ -501,6 +544,7 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
         releaseDrain();
         releaseReq();
         releaseHead(false);
+        releaseFullSync(false);
         return false;
       }
       const excludeMessageIds = staleBeforeMs
@@ -540,6 +584,7 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
         releaseDrain();
         releaseReq();
         releaseHead(false);
+        releaseFullSync(false);
         return false;
       }
       const excludeMessageIds = staleBeforeMs
@@ -562,6 +607,7 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
     releaseHead(primaryOk);
     if (!p.isAlive()) {
       releaseDrain();
+      releaseFullSync(false);
       return false;
     }
 
@@ -613,16 +659,20 @@ export async function runSessionTailRefreshSync<S extends { taskProgressByKey: T
       p.isAlive() &&
       !isDocumentHidden() &&
       drainSeq === p.control.drainSeq;
-    return primaryOk && !drainFailed;
+    const okResult = primaryOk && !drainFailed;
+    releaseFullSync(okResult);
+    return okResult;
   } catch {
     releaseDrain();
     releaseReq();
     releaseHead(false);
+    releaseFullSync(false);
     return false;
   } finally {
     releaseDrain();
     releaseReq();
     releaseHead(false);
+    releaseFullSync(false);
     releaseCover();
   }
 }

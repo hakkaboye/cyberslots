@@ -673,7 +673,11 @@ export function WorkspaceFilesSheet({
     const token = { sessionId, pending: false };
     sheetChangesFlightRef.current = token;
     try {
-      const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
+      const entries = await client.call<RemoteSessionChangeEntry[]>(
+        'session.changesList',
+        externalChangesRef.current ? { sessionId, fresh: true } : { sessionId },
+        30_000,
+      );
       if (seq !== changesSeqRef.current) return;
       changesCache.set(sessionId, entries);
       setChangesState({ sessionId, entries, loading: false });

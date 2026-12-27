@@ -10,6 +10,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { RpcError } from '../rpc/client';
 import type { CronRun, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from './remoteStore';
+import { patchSessionUnreadFalse } from './remoteRefreshGate';
 
 const INTERRUPTED_SNOOZE_KEY = 'cs.mobileInterruptedSnooze';
 const PILL_DISMISS_PREFIX = 'cs.mobileInterruptedPill.';
@@ -114,10 +115,14 @@ export function usePillDismissedSig(sessionId: string): string {
  * 打开/离开会话页自动标记未读已读：保留 `interrupted`，让用户可以先点进会话
  * 看清中断上下文，再自己决定点击顶部行条恢复或忽略。
  */
-export function visitSessionMarkRead(sessionId: string, refreshSessions: () => Promise<void>): void {
+export function visitSessionMarkRead(sessionId: string, _refreshSessions?: () => Promise<void>): void {
   try {
     void Promise.resolve(client.call('session.markRead', { sessionId, keepInterrupted: true }))
-      .then(() => refreshSessions())
+      .then(() => {
+        const cur = useRemoteStore.getState().sessions;
+        const patched = patchSessionUnreadFalse(cur, sessionId);
+        if (patched) useRemoteStore.setState({ sessions: patched });
+      })
       .catch(() => undefined);
   } catch {
     // 同步 throw 兜底

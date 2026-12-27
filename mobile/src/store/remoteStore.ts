@@ -43,6 +43,15 @@ import { subscribeForeground } from '../hooks/useForeground';
 import { dualStorage } from './storage';
 import { forgetMobileInteractionSession } from './interactionStateStore';
 import {
+  getReusableRefreshAllFlight,
+  hasRefreshAllInFlight,
+  releaseRefreshAllFlight,
+  resetRefreshGate,
+  runCoalescedDigestsRefresh,
+  runCoalescedSessionsRefresh,
+  trackRefreshAllFlight,
+} from './remoteRefreshGate';
+import {
   type CronRun,
   EngineInfo,
   PendingApproval,
@@ -484,7 +493,7 @@ export interface RemoteStore extends PersistedState {
   rerunRaceJudge: (raceId: string) => Promise<boolean>;
   /** 撤回采纳决策，回到选策略关口（race.revokeAdopt；仅裁判未出方案时）。 */
   revokeRaceAdopt: (raceId: string) => Promise<boolean>;
-  refreshSessions: () => Promise<void>;
+  refreshSessions: (force?: boolean) => Promise<void>;
   /** 仅刷新会话域（sessions + archived + digests），不扇出审批/通知/cron/设置。 */
   refreshSessionDomain: () => Promise<void>;
   /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
@@ -510,7 +519,7 @@ export interface RemoteStore extends PersistedState {
    *  写回，紧跟着的 listChanged/session.list 对账同值收敛；失败路径由调用方回滚。 */
   patchSession: (sessionId: string, patch: Partial<SessionSummary>) => void;
   /** 拉首页卡片摘要（session.digests）；代次守卫 + XAgent 快照对账，失败静默。 */
-  refreshDigests: () => Promise<void>;
+  refreshDigests: (force?: boolean) => Promise<void>;
   /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。
    *  乐观移除起立 5s 墓碑拦截归档前生成的推送/旧快照回声（见模块头 ARCHIVE_TOMBSTONE_MS），
    *  撤销/还原成功解除。 */
@@ -681,9 +690,18 @@ let subagentApplySnapshotPinned: Set<string> | null = null;
 let sessionListEpoch = 0;
 /** refreshAll 自身代次（仅被更新的 refreshAll 递增；并发 refreshSessions 只递增 sessionListEpoch，不得误弃 approvals/notifications/crons/settings）。 */
 let refreshAllEpoch = 0;
-/** 在途 refreshAll 计数：用于阻止 refreshAllOnNavigate 在刚发起 auth-ok/home-mount refreshAll 尚未回包时重复叠发第二轮。 */
-let refreshAllInFlightCount = 0;
-let refreshAllInFlight: Promise<boolean> | null = null;
+
+function resetHostSubStores(call: typeof client.call): void {
+  resetMobileRuntimeCursors();
+  resetRefreshGate('host-reset');
+  clearMobileProviderCatalogCache();
+  resetAntigravityPoolCache(call);
+  resetMobileXAgentStore();
+  useMobileSessionLinkStore.getState().resetHostState();
+  useMobilePromptsStore.getState().resetHostState();
+  bumpRaceWindowEpoch();
+  bumpArchiveBatchEpoch();
+}
 
 /**
  * 待审批对账在途句柄（单飞）：首页横幅点按、会话页与「有待审批时的低频轮询」
@@ -948,14 +966,7 @@ export const useRemoteStore = create<RemoteStore>()(
         client.clearToken();
         client.resetResumeCursor();
         client.configure(relayUrl, hostId, '');
-        resetMobileRuntimeCursors();
-        clearMobileProviderCatalogCache();
-        resetAntigravityPoolCache(client.call);
-        resetMobileXAgentStore();
-        useMobileSessionLinkStore.getState().resetHostState();
-        useMobilePromptsStore.getState().resetHostState();
-        bumpRaceWindowEpoch();
-        bumpArchiveBatchEpoch();
+        resetHostSubStores(client.call);
         set({
           deviceToken: '',
           deviceId: '',
@@ -1008,15 +1019,8 @@ export const useRemoteStore = create<RemoteStore>()(
         client.clearToken();
         client.resetResumeCursor();
         client.disconnect();
-        resetMobileRuntimeCursors();
-        clearMobileProviderCatalogCache();
-        resetAntigravityPoolCache(client.call);
-        resetMobileXAgentStore();
-        useMobileSessionLinkStore.getState().resetHostState();
-        useMobilePromptsStore.getState().resetHostState();
+        resetHostSubStores(client.call);
         volatileTouchedAt.clear();
-        bumpRaceWindowEpoch();
-        bumpArchiveBatchEpoch();
         set({
           deviceToken: '',
           deviceId: '',
@@ -1029,7 +1033,8 @@ export const useRemoteStore = create<RemoteStore>()(
         const automatic = reason !== 'manual' && reason !== 'paired';
         if (automatic) {
           autoRefreshLastAt = Date.now();
-          if (refreshAllInFlight) return refreshAllInFlight;
+          const reused = getReusableRefreshAllFlight(true);
+          if (reused) return reused;
         }
         let run!: Promise<boolean>;
         run = (async (): Promise<boolean> => {
@@ -1037,7 +1042,6 @@ export const useRemoteStore = create<RemoteStore>()(
           const allEpoch = ++refreshAllEpoch;
           const sessionEpoch = ++sessionListEpoch;
           const archivedEpoch = nextArchivedListEpoch();
-          refreshAllInFlightCount += 1;
           refreshReasonCounts[reason ?? 'unknown'] = (refreshReasonCounts[reason ?? 'unknown'] ?? 0) + 1;
           const syncTokens = {
             sessions: remoteSyncGate.beginPull('sessions'),
@@ -1084,22 +1088,21 @@ export const useRemoteStore = create<RemoteStore>()(
               if (ok) lastRefreshAllOkAt = Date.now();
               if (!linkDown) {
                 void get().refreshRaces();
-                void get().refreshDigests();
+                void get().refreshDigests(true);
                 void get().refreshSubagentApplyStatus();
                 useMobilePromptsStore.getState().markStaleAndMaybeRefresh();
               }
             }
             return ok;
           } finally {
-            refreshAllInFlightCount = Math.max(0, refreshAllInFlightCount - 1);
-            if (refreshAllInFlight === run) refreshAllInFlight = null;
+            releaseRefreshAllFlight(run);
             const ms = Math.max(0, perfNow() - perfStartedAt);
             if (ms >= PERF_BUDGETS['mobile.refreshAll'].warnMs) {
               emitMobilePerfWarn('refreshAll', 'refreshAll slow', { reason: reason ?? 'unknown', ms: Math.round(ms * 10) / 10 });
             }
           }
         })();
-        refreshAllInFlight = run;
+        trackRefreshAllFlight(run, automatic);
         return run;
       },
 
@@ -1205,55 +1208,55 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      refreshDigests: async () => {
-        const seq = beginMobileXAgentDigestSync();
-        const tok = remoteSyncGate.beginPull('digests');
-        try {
-          const req = client.call<SessionDigest[]>('session.digests', undefined, 30_000);
-          const list = await req;
-          const sync = readRpcSync(req);
-          if (!Array.isArray(list)) {
-            remoteSyncGate.abortPull(tok);
-            return;
-          }
-          if (!remoteSyncGate.acceptScalarPull(tok, sync).accept) return;
-          const next = commitMobileXAgentDigestSnapshot(seq, list, get().digests);
-          if (next) set({ digests: next });
-        } catch {
-          remoteSyncGate.abortPull(tok);
-          /* 静默：老桌面 -32601 / 断连窗口 —— 卡片按缺省渲染 */
-        } finally {
-          finishMobileXAgentDigestSync(seq);
-        }
-      },
-
-      refreshSessions: async () => {
-        const epoch = ++sessionListEpoch;
-        const tok = remoteSyncGate.beginPull('sessions');
-        try {
-          const req = client.call<SessionSummary[]>('session.list');
-          const sessions = await req;
-          const sync = readRpcSync(req);
-          if (epoch === sessionListEpoch && Array.isArray(sessions)) {
-            const filtered = sessions.filter((s) => !isSessionBuried(s.id));
-            const res = remoteSyncGate.resolveCollectionPull(tok, get().sessions, filtered, (s) => s.id, sync);
-            if (res.applied) {
-              const visible = mergeVisibleSessions(get().sessions, res.items);
-              set({
-                sessions: visible,
-                sessionsLoaded: true,
-                ...stripStaleActivity(visible, get().dispatching, get().streamBySession, get().thinkingBySession),
-              });
+      refreshDigests: (force?: boolean) =>
+        runCoalescedDigestsRefresh(async () => {
+          const seq = beginMobileXAgentDigestSync();
+          const tok = remoteSyncGate.beginPull('digests');
+          try {
+            const req = client.call<SessionDigest[]>('session.digests', undefined, 30_000);
+            const list = await req;
+            const sync = readRpcSync(req);
+            if (!Array.isArray(list)) {
+              remoteSyncGate.abortPull(tok);
+              return;
             }
-          } else {
+            if (!remoteSyncGate.acceptScalarPull(tok, sync).accept) return;
+            const next = commitMobileXAgentDigestSnapshot(seq, list, get().digests);
+            if (next) set({ digests: next });
+          } catch {
+            remoteSyncGate.abortPull(tok);
+          } finally {
+            finishMobileXAgentDigestSync(seq);
+          }
+        }, { force }),
+
+      refreshSessions: (force?: boolean) =>
+        runCoalescedSessionsRefresh(async () => {
+          const epoch = ++sessionListEpoch;
+          const tok = remoteSyncGate.beginPull('sessions');
+          try {
+            const req = client.call<SessionSummary[]>('session.list');
+            const sessions = await req;
+            const sync = readRpcSync(req);
+            if (epoch === sessionListEpoch && Array.isArray(sessions)) {
+              const filtered = sessions.filter((s) => !isSessionBuried(s.id));
+              const res = remoteSyncGate.resolveCollectionPull(tok, get().sessions, filtered, (s) => s.id, sync);
+              if (res.applied) {
+                const visible = mergeVisibleSessions(get().sessions, res.items);
+                set({
+                  sessions: visible,
+                  sessionsLoaded: true,
+                  ...stripStaleActivity(visible, get().dispatching, get().streamBySession, get().thinkingBySession),
+                });
+              }
+            } else {
+              remoteSyncGate.abortPull(tok);
+            }
+          } catch {
             remoteSyncGate.abortPull(tok);
           }
-        } catch {
-          remoteSyncGate.abortPull(tok);
-          /* 静默 */
-        }
-        void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
-      },
+          void get().refreshDigests();
+        }, { force }),
 
       refreshSessionDomain: async () => {
         await Promise.all([get().refreshSessions(), get().refreshArchivedSessions()]);
@@ -2424,7 +2427,7 @@ export function refreshAllOnNavigate(reason: string): void {
   if (st.connState === 'connecting' || st.connState === 'authenticating' || st.connState === 'reconnecting') {
     return;
   }
-  if (refreshAllInFlightCount > 0) {
+  if (hasRefreshAllInFlight()) {
     return;
   }
   if (!st.sessionsLoaded || Date.now() - lastRefreshAllOkAt > NAVIGATE_REFRESH_MAX_AGE_MS) {
@@ -2435,8 +2438,7 @@ export function refreshAllOnNavigate(reason: string): void {
 /** 仅供单测：清掉数据新鲜度判据的模块级状态。 */
 export function __resetNavigateRefreshForTest(): void {
   lastRefreshAllOkAt = 0;
-  refreshAllInFlightCount = 0;
-  refreshAllInFlight = null;
+  resetRefreshGate('host-reset');
 }
 
 /** 自动触发源入口。`reason` 是**归因口径**的一部分，不要漏传（漏了会记为 unknown）。 */
@@ -2583,21 +2585,17 @@ function ensureClientWiring(): void {
       useRemoteStore.setState({ relayCandidates: [...new Set([...relays, s.relayUrl].filter((u) => !!u))] });
     });
     // 每次认证成功都会来一发（连接抖动即触发）→ 走合并节流，见 scheduleAutoRefreshAll。
-    client.onRefresh(() => scheduleAutoRefreshAll('auth-ok'));
+    client.onRefresh(() => {
+      resetRefreshGate('reconnect');
+      scheduleAutoRefreshAll('auth-ok');
+    });
     client.onReplaced(() => useRemoteStore.setState({ replacedNotice: true }));
     client.onRevoked(() => {
       // 先 stop 再清 token/跳 #pair：撤销是权威结论，supervisor 不得换腿/探测（E15/I11）。
       failover?.stop();
       remoteSyncGate.resetAll();
-      resetMobileRuntimeCursors();
-      clearMobileProviderCatalogCache();
-      resetAntigravityPoolCache(client.call);
-      resetMobileXAgentStore();
-      useMobileSessionLinkStore.getState().resetHostState();
-      useMobilePromptsStore.getState().resetHostState();
+      resetHostSubStores(client.call);
       volatileTouchedAt.clear();
-      bumpRaceWindowEpoch();
-      bumpArchiveBatchEpoch();
       useRemoteStore.setState({
         deviceToken: '',
         deviceId: '',

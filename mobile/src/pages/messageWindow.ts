@@ -52,10 +52,9 @@ export const AUTO_WARM_WINDOW_MAX = 240;
 /** 低延迟首屏「整段一次拉齐」的总消息数上限：仅短中会话走整段首屏，超长对话一律先秒开首屏尾窗。 */
 export const FULL_LOAD_MAX_TOTAL = 300;
 
-/** 后台自动暖加载是否仍需推进：存在内部未回填缺口（gap）必补，否则仅在未达暖窗口上限时继续。 */
-export function shouldAutoWarmOlder(w: MessageWindow, warmMax = AUTO_WARM_WINDOW_MAX): boolean {
-  if (w.gap != null) return true;
-  return w.start > 0 && w.items.length < warmMax;
+/** 后台自动暖加载是否仍需推进：仅在存在内部未回填缺口（gap）时补拉；无缺口停止后台预热。 */
+export function shouldAutoWarmOlder(w: MessageWindow, _warmMax = AUTO_WARM_WINDOW_MAX): boolean {
+  return w.gap != null;
 }
 
 /** 比较两次窗口快照的边界形状是否一致（用于在途分页回包前校验窗口未被尾部刷新改写）。 */

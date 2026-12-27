@@ -33,6 +33,7 @@ import {
 } from '../../store/remoteStore';
 import { getRuntimePushGen } from '../../store/remoteRuntimePush';
 import { useSessionReadLedger, visitSessionMarkRead } from '../../store/interruptedTasks';
+import { buildMobileHostKey, shouldSendMobileWarmUp } from '../../services/mobileHostCaches';
 import { hasVisibleActivity } from '../../components/activityTail';
 import { reconcilePendingUserItems } from '../../hooks/useMessageLightbox';
 import { getCachedUserImages, cacheUserImages } from '../../services/images';
@@ -723,7 +724,10 @@ export function useSessionMessages({
       // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
       // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
       // 避免手机端拿到空壳视图后思考深度选择器消失。
-      void client.call('session.warmUp', { sessionId }, 60_000).catch(() => undefined);
+      const st = useRemoteStore.getState();
+      if (shouldSendMobileWarmUp(buildMobileHostKey(st.hostId, st.deviceId), sessionId)) {
+        void client.call('session.warmUp', { sessionId }, 60_000).catch(() => undefined);
+      }
       const expectedPushGen = getRuntimePushGen(sessionId);
       void loadRuntime(sessionId)
         .then((v) => setRuntime(sessionId, v, { expectedPushGen }))

@@ -170,15 +170,14 @@ describe('长对话首屏与后台暖窗', () => {
       expect(requestsOf('session.getMessages')).toHaveLength(0);
       expect(host.querySelector('[data-msg-id="m-1999"]')).not.toBeNull();
 
-      await advance(2_600); // 900ms 起步 + 260ms 分页链
+      await advance(2_600); // 无内部缺口时不再后台自动暖加载
       const warmCalls = requestsOf('session.getMessages').length;
       const loaded = host.querySelectorAll('[data-msg-id]').length;
-      expect(warmCalls).toBeGreaterThan(0);
-      expect(loaded).toBeGreaterThan(80);
-      expect(loaded).toBeLessThan(500); // 不得一路整拉到 2000 条
+      expect(warmCalls).toBe(0);
+      expect(loaded).toBe(80);
       expect(requestsOf('session.getMessages').some((p) => p.offset === 0)).toBe(false);
       await advance(1_200);
-      expect(requestsOf('session.getMessages')).toHaveLength(warmCalls); // 暖窗封顶，链真正停手
+      expect(requestsOf('session.getMessages')).toHaveLength(warmCalls);
 
       const older = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息'));
       expect(older).toBeTruthy(); // 更早历史仍明确可按需取，不是被裁掉
@@ -630,7 +629,8 @@ describe('分页回包与用户滑动竞态', () => {
         calls: requestsOf('session.getMessages').length,
       }));
       const countBeforeClick = host.querySelectorAll('[data-msg-id]').length;
-      expect(countBeforeClick).toBeGreaterThanOrEqual(240);
+      // 取消无缺口暖加载后首屏仅保留首尾页 80 条。
+      expect(countBeforeClick).toBe(80);
       const btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('加载更早消息')) as HTMLButtonElement;
       expect(btn).toBeTruthy();
 
