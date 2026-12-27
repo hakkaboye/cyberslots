@@ -1,5 +1,6 @@
 import type { AntigravityAccountSlotId, AntigravityCatalogModelView } from '@shared/antigravity';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import type { GitPushRepoResult } from '@shared/gitShip';
 import type {
   AntigravityCatalogSnapshot,
   CronRailActResult,
@@ -235,6 +236,12 @@ export interface ChatState {
   /** worktree 合流面板（非空即显示）：按 sessionId 打开，打开即 mergePrecheck
    *  拉取实时状态 —— git 是唯一状态机，面板不持有自己的持久状态。 */
   worktreeMergeSessionId: string | null;
+  /** 轻量 Git 收口弹窗（Commit / Push 双模式单挂载）。 */
+  gitCommitDialog: { sessionId: string; mode: 'commit' | 'push'; returnToMerge?: boolean } | null;
+  /** Git 提交执行中标志（供 closeNavigationOverlays 决定是否保留弹窗）。 */
+  gitCommitBusy: boolean;
+  /** 会话级推送失败常驻摘要。 */
+  gitPushError: Record<string, { ts: number; results: GitPushRepoResult[] } | undefined>;
   /** 合流**动作执行**失败的常驻失败卡（sessionId → 消息+时间戳）：与 precheck 错误
    *  分级双轨——precheck 成功绝不清它（闪失根治）；仅「知道了」/「重试」/ 合流成功
    *  可清。内存级：面板重开保留，应用重启消失。 */
@@ -926,6 +933,14 @@ export interface ChatState {
   /** 合流动作失败上/下常驻卡（见 worktreeMergeActionError）。 */
   setWorktreeMergeActionError(sessionId: string, msg: string): void;
   clearWorktreeMergeActionError(sessionId: string): void;
+  /** 轻量 Git 收口弹窗控制（含与合流面板的原子交接）。 */
+  openGitCommitDialog(req: { sessionId: string; mode?: 'commit' | 'push'; returnToMerge?: boolean }): void;
+  closeGitCommitDialog(): void;
+  openCommitFromMerge(sessionId: string): void;
+  returnFromCommitToMerge(sessionId: string): void;
+  setGitCommitBusy(busy: boolean): void;
+  setGitPushError(sessionId: string, results: GitPushRepoResult[]): void;
+  clearGitPushError(sessionId: string): void;
   /** 拉取待合流汇总表：无条件执行（侧栏分支图标默认高亮需要数据）——内部
    *  在途去重 + 尾随补拉，各触发点（启动/回合收尾/合流面板动作/筛选开关）
    *  可放心连发。 */

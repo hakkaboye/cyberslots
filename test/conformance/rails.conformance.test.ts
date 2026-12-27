@@ -737,6 +737,9 @@ const DESKTOP_RAIL_FILES = [
 /** 挂载在赛马泳道底部的嵌入式行条（不属于 Composer railSlots，但共用 railRow 原语与五槽对齐/芯片规范）。 */
 const DESKTOP_EMBEDDED_RAIL_FILES = ['src/renderer/src/components/race/RaceSteerRail.tsx'] as const;
 
+/** 归属于已有桌面行条的子行组件（不单独渲染 <RailHeaderRow>，但共用 <RailRow> 与几何/芯片守卫）。 */
+const DESKTOP_RAIL_SUBROW_FILES = ['src/renderer/src/components/git/ChangesRailShipRow.tsx'] as const;
+
 const ROW_PRIMITIVES = 'src/renderer/src/components/railRow.tsx';
 const ROW_LAYOUT = 'src/renderer/src/components/railLayout.ts';
 const ROW_PRIMITIVE_IMPORT = /from\s+'(?:\.\.\/|\.\/)railRow'/;
@@ -1200,6 +1203,7 @@ export function unregisteredRailImporters(root = ROOT): string[] {
   const registered = new Set([
     ...DESKTOP_RAIL_ALIGNMENT.map((s) => `${COMPONENT_DIR}${s.file}`),
     ...DESKTOP_EMBEDDED_RAIL_FILES,
+    ...DESKTOP_RAIL_SUBROW_FILES,
   ]);
   return walk(dir).filter((f) => {
     if (f === ROW_PRIMITIVES) return false;
@@ -1218,7 +1222,7 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
 
   it('行条文件不再手写几何字面量，也不自己造折叠箭头', () => {
     const files = Object.fromEntries(
-      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [
+      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES, ...DESKTOP_RAIL_SUBROW_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [
         f,
         read(f),
       ]),
@@ -1234,7 +1238,7 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
 
   it('类别 chip 不得复用 disabled 灰底（rounded-full bg-bg-active）', () => {
     const files = Object.fromEntries(
-      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES].map((f) => [f, read(f)]),
+      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES, ...DESKTOP_RAIL_SUBROW_FILES].map((f) => [f, read(f)]),
     );
     expect(railKindChipViolations(files)).toEqual([]);
   });

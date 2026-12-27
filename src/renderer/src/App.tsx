@@ -21,6 +21,7 @@ import UsageView from './components/UsageView';
 import ScheduledView from './components/ScheduledView';
 import WorktreeDeleteDialog from './components/WorktreeDeleteDialog';
 import WorktreeMergePanel from './components/WorktreeMergePanel';
+import GitCommitDialog from './components/git/GitCommitDialog';
 import ArchivedView from './components/ArchivedView';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
@@ -757,6 +758,7 @@ export default function App(): JSX.Element {
       <ScheduledView />
       <WorktreeDeleteDialog />
       <WorktreeMergePanel />
+      <GitCommitDialog />
       <ArchivedView />
       <RaceSetup />
       <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.getState().setSearchPanelOpen(false, 'dialog')} />

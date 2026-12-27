@@ -20,6 +20,7 @@ import {
 } from '@shared-ui/hooks/streamExpansionStore';
 
 import { chatViewScrollCache } from '../hooks/useStickToBottom';
+import { invalidateSessionGitStatus } from '../hooks/useSessionGitStatus';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
@@ -209,6 +210,13 @@ export function buildStorePatchForRemovedSessions(
       patch.engineSwitchOver = null;
     }
   }
+  if (state.gitCommitDialog && removedSet.has(state.gitCommitDialog.sessionId)) {
+    patch.gitCommitDialog = null;
+    patch.gitCommitBusy = false;
+  }
+  if (state.gitPushError) {
+    patch.gitPushError = omitKeysOptional(state.gitPushError, removedSet);
+  }
 
   Object.assign(
     patch,
@@ -255,6 +263,7 @@ export function disposeRemovedSessionsEffects(
     disposeRightPanelSession(id, { tombstone: true });
     forgetPlanAnnotationsForSession(id);
     forgetStreamExpansionForSession(id);
+    invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
   }
@@ -302,6 +311,7 @@ export function reconcileLiveSessionMemories(liveMetas: readonly SessionMeta[], 
     disposeRightPanelSession(id, { tombstone: true });
     forgetPlanAnnotationsForSession(id);
     forgetStreamExpansionForSession(id);
+    invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
   }

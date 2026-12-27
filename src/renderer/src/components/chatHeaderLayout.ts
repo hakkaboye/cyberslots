@@ -18,17 +18,30 @@ export interface ChatHeaderLayout {
   compact: boolean;
   /** 隐藏次级 cwd chip（< 400 时让位给会话标题与状态）。 */
   hideSecondaryCwd: boolean;
+  /** 分支胶囊收为纯图标（< 640 进入，>= 652 退出）。 */
+  hideBranchText: boolean;
+  /** 分支文字窄宽度档（< 720 进入，>= 732 退出；96px vs 128px）。 */
+  narrowBranch: boolean;
+  /** cwd chip 限宽档位。 */
+  cwdMaxTier: 'sm' | 'md' | 'lg';
 }
 
 export const COMPACT_ENTER_PX = 480;
 export const COMPACT_EXIT_PX = COMPACT_ENTER_PX + 12;
 export const HIDE_CWD_ENTER_PX = 400;
 export const HIDE_CWD_EXIT_PX = HIDE_CWD_ENTER_PX + 12;
+export const HIDE_BRANCH_TEXT_ENTER_PX = 640;
+export const HIDE_BRANCH_TEXT_EXIT_PX = HIDE_BRANCH_TEXT_ENTER_PX + 12;
+export const NARROW_BRANCH_ENTER_PX = 720;
+export const NARROW_BRANCH_EXIT_PX = NARROW_BRANCH_ENTER_PX + 12;
 
 /** 未测量 / 宽度为 0 时的安全回落：宽档，不隐藏任何 chip。 */
 export const DEFAULT_CHAT_HEADER_LAYOUT: ChatHeaderLayout = Object.freeze({
   compact: false,
   hideSecondaryCwd: false,
+  hideBranchText: false,
+  narrowBranch: false,
+  cwdMaxTier: 'lg',
 });
 
 /**
@@ -46,7 +59,18 @@ export function resolveChatHeaderLayout(
   const hideSecondaryCwd = prev?.hideSecondaryCwd
     ? widthPx < HIDE_CWD_EXIT_PX
     : widthPx < HIDE_CWD_ENTER_PX;
-  return { compact, hideSecondaryCwd };
+  const hideBranchText = prev?.hideBranchText
+    ? widthPx < HIDE_BRANCH_TEXT_EXIT_PX
+    : widthPx < HIDE_BRANCH_TEXT_ENTER_PX;
+  const narrowBranch = prev?.narrowBranch
+    ? widthPx < NARROW_BRANCH_EXIT_PX
+    : widthPx < NARROW_BRANCH_ENTER_PX;
+  const cwdMaxTier: 'sm' | 'md' | 'lg' = hideBranchText
+    ? 'sm'
+    : narrowBranch
+      ? 'md'
+      : 'lg';
+  return { compact, hideSecondaryCwd, hideBranchText, narrowBranch, cwdMaxTier };
 }
 
 // ── Heartbeat 状态机 ─────────────────────────────────────────

@@ -155,7 +155,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'worktree.mergeFinalize': 180_000,
   'worktree.mergeDispatch': 60_000,
   'worktree.pendingSummary': 120_000,
-  'worktree.quickCommit': 120_000,
+  'worktree.quickCommit': 630_000,
   'worktree.isolatePrecheck': 60_000,
   'worktree.branchToWorktree': 120_000,
   'worktree.implementPlanInWorktree': 120_000,
