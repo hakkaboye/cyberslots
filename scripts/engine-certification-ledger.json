@@ -3347,7 +3347,7 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation",
       "capabilityAudit": {
         "auditedAt": "2026-12-20T05:14:24.340Z",
@@ -4333,6 +4333,43 @@
       "wireCompatible": true,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.11.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "7b9f5a294ef65780a023baad3f7b7fba1ecdd22ccabf67dbfb119edb00f61997",
+      "recordedAt": "2026-12-26T12:25:40.448Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐帧审阅 kimi 2.10.1→2.11.0 全 14 场景（approval/background/basic-turn/cancel/compact/edit/plan/question/question-multi/resume/shell/shell-error/steer/subagent）：in:ws:config 帧不再推送（改由 HTTP GET /api/v1/config 提供，适配器启动期 refreshCatalog 已覆盖），in:ws:queue 仅在队列清空时下发（dialect 已声明 safe-ignore），notification 的 output 由 $.file 改为 $.preview/$.truncated（类型层已双形态），无能力回归 (basic-turn:239, edit:239, question:239, question-multi:239, cancel:239, approval:239, shell:239, shell-error:239, subagent:241, plan:239, resume:239, compact:239, background:242, steer:243)",
+        "accepted-review: 已逐场景核对 staging expectedDiff：8 个场景的事件条数与顺序差异可归因于本轮实时录制 thinking 段长度与条数抖动（basic-turn 284→0、compact 53→0、steer 9256→1039 等），其余场景仅 config 帧相关差异（in:ws:config 移除、in:ws:queue 合并），无能力回归、regressions=0"
+      ],
+      "revision": {
+        "gitHead": "f578834701f7ac7b48a55d93c07ca3d143dc91aa",
+        "dirty": true,
+        "filesSha256": "11bfa418ad4b10311d04985461fc328599573773cd7e0bed09939010da02ae00"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
     }
   ]
 }
