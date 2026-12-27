@@ -266,6 +266,14 @@ export type {
   WorktreePendingSummary,
   SearchHit,
 } from '@shared/ipc';
+export type {
+  TurnChangeFile,
+  TurnChangesDegradedReason,
+  TurnChangesResult,
+  TurnChangesStatus,
+  TurnFileDiffMissing,
+  TurnFileDiffResult,
+} from '@shared/turnChanges';
 
 /** 会话摘要投影：canonical 的 engine 是 EngineId 联合，移端按 string 放宽；其余字段经 Omit 继承 canonical。 */
 export type SessionSummary = Omit<SharedSessionSummary, 'engine'> & { engine: EngineId };

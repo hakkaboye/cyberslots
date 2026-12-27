@@ -21,6 +21,8 @@ import { MOBILE_Z } from '../layers/zIndex';
 import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence';
 import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
+import { TurnChangeDiffSheet } from '../components/TurnChangeDiffSheet';
+import { activeTurnDiffFor, useMobileTurnPromptIds, type MobileTurnDiffTarget } from './session/mobileTurnChanges';
 import { useLinger } from '../hooks/useLinger';
 import { useSessionApproval } from '../hooks/useSessionApproval';
 import type {
@@ -1063,6 +1065,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     cancelPendingOpenWorkspaceRef.current?.();
     cancelPendingOpenWorkspaceRef.current = null;
     setImageFileOpen(null);
+    setTurnDiffTarget(null);
     resetApprovalUI();
     resetSidechatOnSwitch();
   };
@@ -1526,6 +1529,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const turnTexts = useTurnTexts(messages);
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
+  const turnPromptIds = useMobileTurnPromptIds(session, msgWindow);
+  const [turnDiffTarget, setTurnDiffTarget] = useState<MobileTurnDiffTarget | null>(null);
+  const handleOpenTurnChangeDiff = useCallback(
+    (target: { messageId: string; path: string }) => setTurnDiffTarget({ sessionId, ...target }),
+    [sessionId],
+  );
+  const handleCloseTurnChangeDiff = useCallback(() => setTurnDiffTarget(null), []);
   const turnCosts = useTurnCosts(sessionId, messages);
   const preSwitchErrorIds = usePreSwitchErrorIds(messages);
 
@@ -1627,6 +1637,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       turnTexts,
       turnConclusions,
       turnMetrics,
+      turnPromptIds,
+      onOpenTurnChangeDiff: handleOpenTurnChangeDiff,
       turnCosts,
       onToast: showToast,
       onOpenApproval: openApprovalFor,
@@ -1663,6 +1675,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       turnTexts,
       turnConclusions,
       turnMetrics,
+      turnPromptIds,
+      handleOpenTurnChangeDiff,
       turnCosts,
       preSwitchErrorIds,
       showToast,
@@ -2386,6 +2400,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             { expectClose: true },
           );
         }}
+      />
+      <TurnChangeDiffSheet
+        sessionId={sessionId}
+        target={activeTurnDiffFor(turnDiffTarget, sessionId)}
+        onClose={handleCloseTurnChangeDiff}
       />
       <SessionOverlays
         sessionId={sessionId}
