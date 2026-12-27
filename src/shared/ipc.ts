@@ -340,6 +340,7 @@ export const IPC = {
   antigravityAccountAdd: 'antigravity:account-add',
   antigravityAccountRemove: 'antigravity:account-remove',
   antigravityAccountSelect: 'antigravity:account-select',
+  antigravityAccountSkipAutoSwitch: 'antigravity:account-skip-auto-switch',
   antigravityAccountLogin: 'antigravity:account-login',
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
   antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
@@ -2401,6 +2402,7 @@ export interface CyberSlotsApi {
   antigravityAccountAdd(): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountRemove(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountSkipAutoSwitch(slot: AntigravityAccountSlotId, skip: boolean): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;

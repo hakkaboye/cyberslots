@@ -1748,6 +1748,9 @@ export interface MobileOnlyTranslations {
   antigravityQuotaStaleHint: string;
   antigravityRefreshAccount: string;
   antigravityAccountRefreshing: string;
+  antigravitySkipAutoSwitch: string;
+  antigravityResumeAutoSwitch: string;
+  antigravityManualOnlyBadge: string;
   antigravityAccountSearchPlaceholder: string;
   settingsToolXAgent: string;
   settingsToolXAgentHint: string;

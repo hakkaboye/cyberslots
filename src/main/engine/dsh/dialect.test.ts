@@ -18,6 +18,11 @@ describe('dsh dialect catalogs and wire classification', () => {
     }
     expect(DSH_TURN_END_REASON_CATALOG.isHandled('forked')).toBe(true);
     expect(normalizeFollowItem('s1', { type: 'event', event: { type: 'step/start', data: {} } })).toBeNull();
+    // 0.4.0 session-environment 插件的跟随环境记录：只承载环境 id，无卡面，归类 safe-ignore。
+    expect(normalizeFollowItem('s1', { type: 'event', event: { type: 'environment/change', data: { id: 'env-1' } } })).toBeNull();
+    // 通用后台作业改由 job/* 事件驱动（0.4.0 移除 workflow 工具后的唯一后台通道），不得落入 ignored。
+    expect(DSH_SESSION_EVENT_CATALOG.isIgnored('job/registered')).toBe(false);
+    expect(DSH_SESSION_EVENT_CATALOG.isIgnored('job/settled')).toBe(false);
     expect(normalizeEventsItem({ type: 'emit', event: 'permission-presets/catalog-changed' })).toBeNull();
   });
 
