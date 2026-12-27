@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import type { ShadowRefusal } from '@shared/types';
 import { log } from '../log/logger';
 import { writeJsonAtomic } from '../util/atomicFile';
+import { PathStatMemo } from '../util/pathStatMemo';
 import {
   chunkPathspecs,
   DEFAULT_PATHSPEC_MAX_CHARS,
@@ -64,6 +65,8 @@ export function buildShadowGitEnv(sourceEnv: NodeJS.ProcessEnv = process.env): N
   env.LANGUAGE = 'C';
   return env;
 }
+
+const stagingStatMemo = new PathStatMemo();
 
 /** 被体积闸门或纯二进制媒体/安装包过滤器跳过的路径台账（不写进 info/exclude，不污染契约 737 checkIgnored）。 */
 export const SHADOW_SKIPPED_PATHS_NAME = 'skipped-paths';
@@ -344,8 +347,8 @@ export class SkippedPathsStore {
       }
       if (opts.maxFileBytes > 0) {
         try {
-          const st = await lstat(join(root, clean));
-          if (st.isFile() && st.size > opts.maxFileBytes) skipped.add(raw);
+          const st = await stagingStatMemo.lstatAsync(join(root, clean));
+          if (st && st.isFile() && st.size > opts.maxFileBytes) skipped.add(raw);
         } catch (e) {
           if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') {
             ok = false;
@@ -416,7 +419,7 @@ async function removeIndexEntries(
   scoped: boolean,
 ): Promise<ShadowStageGitResult> {
   if (rels.length === 0) return { code: 0, stdout: '', stderr: '', timedOut: false };
-  const pre = prepareShadowIndexLock(gitdir, root);
+  const pre = await prepareShadowIndexLock(gitdir, root);
   let res = await host.gitWithInput(
     gitdir,
     root,
@@ -426,7 +429,7 @@ async function removeIndexEntries(
   );
   let lockBlocked = pre.blocked;
   if (res.code !== 0) {
-    const rec = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+    const rec = await recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
     lockBlocked ||= rec.blocked;
     if (rec.retryable && !res.timedOut) {
       res = await host.gitWithInput(
@@ -436,7 +439,7 @@ async function removeIndexEntries(
         `${rels.join('\0')}\0`,
         { workTree: false },
       );
-      if (res.code !== 0) lockBlocked ||= recoverFailedShadowIndexLock(gitdir, root, pre.hadLock).blocked;
+      if (res.code !== 0) lockBlocked ||= (await recoverFailedShadowIndexLock(gitdir, root, pre.hadLock)).blocked;
     }
   }
   if (res.code !== 0) {
@@ -738,9 +741,9 @@ export async function stageShadowChanges(
     return stageFilteredPaths(host, gitdir, root, retryPaths, true);
   }
 
-  const checkCleanLock = (hadLock: boolean): ShadowStageGitResult | null => {
+  const checkCleanLock = async (hadLock: boolean): Promise<ShadowStageGitResult | null> => {
     if (!hadLock) return null;
-    const rec = recoverFailedShadowIndexLock(gitdir, root, true);
+    const rec = await recoverFailedShadowIndexLock(gitdir, root, true);
     if (!rec.blocked) return null;
     const blockedRes: ShadowStageGitResult = { code: 1, stdout: '', stderr: 'index.lock blocked', timedOut: false };
     host.recordAddFailure(root, { scoped: false, lockBlocked: true, stderr: blockedRes.stderr });
@@ -750,7 +753,7 @@ export async function stageShadowChanges(
   const runUnscopedOnce = async (
     deferFailureRecord: boolean,
   ): Promise<{ result: ShadowStageGitResult; unmatchedRetryable: boolean; deferredFailure: boolean; lockBlocked: boolean }> => {
-    const pre = prepareShadowIndexLock(gitdir, root);
+    const pre = await prepareShadowIndexLock(gitdir, root);
     const ls = await host.git(gitdir, root, [
       'ls-files',
       '--modified',
@@ -760,13 +763,13 @@ export async function stageShadowChanges(
       '-z',
     ]);
     if (ls.code !== 0) {
-      const rec = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+      const rec = await recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
       host.recordAddFailure(root, { scoped: false, lockBlocked: pre.blocked || rec.blocked, stderr: ls.stderr });
       return { result: ls, unmatchedRetryable: false, deferredFailure: false, lockBlocked: pre.blocked || rec.blocked };
     }
     const candidates = [...new Set(ls.stdout.split('\0').filter(Boolean))];
     if (candidates.length === 0) {
-      const blocked = checkCleanLock(pre.hadLock);
+      const blocked = await checkCleanLock(pre.hadLock);
       if (blocked) return { result: blocked, unmatchedRetryable: false, deferredFailure: false, lockBlocked: true };
       host.clearSnapshotFailure(root);
       return { result: { code: 0, stdout: '', stderr: '', timedOut: false }, unmatchedRetryable: false, deferredFailure: false, lockBlocked: false };
@@ -805,7 +808,7 @@ export async function stageShadowChanges(
     }
     await host.skippedPaths.record(gitdir, root, skippedRels, host.normalizeRel, host.isValidRel, winFlavor);
     if (okPaths.length === 0) {
-      const blocked = checkCleanLock(pre.hadLock);
+      const blocked = await checkCleanLock(pre.hadLock);
       if (blocked) return { result: blocked, unmatchedRetryable: false, deferredFailure: false, lockBlocked: true };
       host.clearSnapshotFailure(root);
       return { result: { code: 0, stdout: '', stderr: '', timedOut: false }, unmatchedRetryable: false, deferredFailure: false, lockBlocked: false };

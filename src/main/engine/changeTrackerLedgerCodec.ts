@@ -11,6 +11,7 @@ import {
   type AuditTurnRecord,
   type CreatedFileIdentity,
   type EvidenceLevel,
+  type HistoricalRecoveryWatermark,
   type PromptMark,
   type SessionState,
   type SettledPathSummary,
@@ -144,6 +145,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       priorRootChangeRecorded?: unknown;
       linked?: unknown;
       nextTurnSeq?: unknown;
+      historicalRecoveryWatermark?: unknown;
     };
     const touchedValid = Array.isArray(raw.touched) || (!!raw.touched && typeof raw.touched === 'object');
     const linkedValid = !!raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked);
@@ -322,6 +324,33 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         ...turns.map((t) => t.turnSeq ?? 0),
       );
       const nextTurnSeq = Math.max(positiveSeq(raw.nextTurnSeq) ?? 0, maxSeq + 1, 1);
+      const rawWm = raw.historicalRecoveryWatermark as Partial<HistoricalRecoveryWatermark> | null | undefined;
+      const historicalRecoveryWatermark: HistoricalRecoveryWatermark | undefined =
+        rawWm &&
+        typeof rawWm === 'object' &&
+        typeof rawWm.stamp === 'string' &&
+        rawWm.stamp.length > 0 &&
+        typeof rawWm.version === 'number' &&
+        Number.isInteger(rawWm.version) &&
+        typeof rawWm.rootKey === 'string' &&
+        (rawWm.rev === undefined || (typeof rawWm.rev === 'number' && Number.isFinite(rawWm.rev)))
+          ? {
+              stamp: rawWm.stamp,
+              version: rawWm.version,
+              rootKey: rawWm.rootKey,
+              ...(rawWm.rev !== undefined ? { rev: rawWm.rev } : {}),
+              ...(rawWm.baselineHash === null || typeof rawWm.baselineHash === 'string'
+                ? { baselineHash: rawWm.baselineHash }
+                : {}),
+              ...(typeof rawWm.nextTurnSeq === 'number' && Number.isInteger(rawWm.nextTurnSeq)
+                ? { nextTurnSeq: rawWm.nextTurnSeq }
+                : {}),
+              ...(typeof rawWm.msgCount === 'number' && Number.isInteger(rawWm.msgCount) && rawWm.msgCount >= 0
+                ? { msgCount: rawWm.msgCount }
+                : {}),
+              ...(typeof rawWm.lastMessageId === 'string' ? { lastMessageId: rawWm.lastMessageId } : {}),
+            }
+          : undefined;
       host.sessions.set(sessionId, {
         baselineHash: typeof raw.baselineHash === 'string' ? raw.baselineHash : null,
         ...(typeof raw.baselineGitHead === 'string' ? { baselineGitHead: raw.baselineGitHead } : {}),
@@ -343,6 +372,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         priorRootChangeRecorded: raw.priorRootChangeRecorded === true ? true : undefined,
         linked,
         nextTurnSeq,
+        ...(historicalRecoveryWatermark ? { historicalRecoveryWatermark } : {}),
       });
       host.markLedgerDirty();
     } else {
@@ -426,6 +456,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         ...(s.priorRootChangeRecorded ? { priorRootChangeRecorded: true } : {}),
         linked: Object.fromEntries(s.linked),
         nextTurnSeq: s.nextTurnSeq,
+        ...(s.historicalRecoveryWatermark ? { historicalRecoveryWatermark: s.historicalRecoveryWatermark } : {}),
       }),
     );
   } catch (err) {

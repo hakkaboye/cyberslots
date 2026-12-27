@@ -1,4 +1,4 @@
-import { lstatSync, unlinkSync } from 'node:fs';
+import { lstat, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { log } from '../log/logger';
@@ -20,9 +20,11 @@ export interface LockRecoveryResult {
   blocked: boolean;
 }
 
-function statLockQuiet(lockPath: string): { missing?: boolean; mtimeMs?: number; error?: unknown } {
+async function statLockQuiet(
+  lockPath: string,
+): Promise<{ missing?: boolean; mtimeMs?: number; error?: unknown }> {
   try {
-    const st = lstatSync(lockPath);
+    const st = await lstat(lockPath);
     return { mtimeMs: st.mtimeMs };
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
@@ -31,9 +33,13 @@ function statLockQuiet(lockPath: string): { missing?: boolean; mtimeMs?: number;
   }
 }
 
-function unlinkLockQuiet(lockPath: string, message: string, meta: Record<string, unknown>): boolean {
+async function unlinkLockQuiet(
+  lockPath: string,
+  message: string,
+  meta: Record<string, unknown>,
+): Promise<boolean> {
   try {
-    unlinkSync(lockPath);
+    await unlink(lockPath);
     log.warn('changes', message, meta);
     return true;
   } catch (err) {
@@ -45,14 +51,14 @@ function unlinkLockQuiet(lockPath: string, message: string, meta: Record<string,
 
 /** Inspect `<gitdir>/index.lock` before running a locking git command inside `ShadowGit.lock(root)`.
  *  Removes stale locks older than `staleMs`, while preserving fresh locks that another process may hold. */
-export function prepareShadowIndexLock(
+export async function prepareShadowIndexLock(
   gitdir: string,
   root: string,
   staleMs = STALE_INDEX_LOCK_MS,
   now = Date.now(),
-): LockPrepResult {
+): Promise<LockPrepResult> {
   const lockPath = join(gitdir, 'index.lock');
-  const probed = statLockQuiet(lockPath);
+  const probed = await statLockQuiet(lockPath);
   if (probed.missing) return { hadLock: false, removedStale: false, blocked: false, lockPath };
   if (probed.error) {
     log.warn('changes', 'failed to stat shadow git index.lock', { root }, probed.error);
@@ -62,7 +68,7 @@ export function prepareShadowIndexLock(
   if (ageMs < staleMs) {
     return { hadLock: true, removedStale: false, blocked: false, lockPath };
   }
-  const removed = unlinkLockQuiet(lockPath, 'removed stale shadow git index.lock', {
+  const removed = await unlinkLockQuiet(lockPath, 'removed stale shadow git index.lock', {
     root,
     ageMs: Math.round(ageMs),
   });
@@ -73,15 +79,15 @@ export function prepareShadowIndexLock(
 
 /** Recover after a serialized git command exited non-zero and left `index.lock` on disk.
  *  Removes the lock if it was orphaned by our own child (`!hadLockBefore`) or has aged past `staleMs`. */
-export function recoverFailedShadowIndexLock(
+export async function recoverFailedShadowIndexLock(
   gitdir: string,
   root: string,
   hadLockBefore: boolean,
   staleMs = STALE_INDEX_LOCK_MS,
   now = Date.now(),
-): LockRecoveryResult {
+): Promise<LockRecoveryResult> {
   const lockPath = join(gitdir, 'index.lock');
-  const probed = statLockQuiet(lockPath);
+  const probed = await statLockQuiet(lockPath);
   if (probed.missing) return { retryable: false, blocked: false };
   if (probed.error) return { retryable: false, blocked: true };
   const ageMs = Math.max(0, now - (probed.mtimeMs ?? now));
@@ -89,7 +95,7 @@ export function recoverFailedShadowIndexLock(
   if (!ownOrphan && ageMs < staleMs) {
     return { retryable: false, blocked: true };
   }
-  const removed = unlinkLockQuiet(lockPath, 'removed orphaned shadow git index.lock after git failure', {
+  const removed = await unlinkLockQuiet(lockPath, 'removed orphaned shadow git index.lock after git failure', {
     root,
     ownOrphan,
     ageMs: Math.round(ageMs),

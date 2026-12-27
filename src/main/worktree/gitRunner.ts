@@ -209,6 +209,16 @@ export async function gitOk(cwd: string, args: string[]): Promise<boolean> {
   }
 }
 
+/** 只读布尔探测（走 GIT_OPTIONAL_LOCKS=0 与 gitReadSemaphore，不与并发 commit 抢 index.lock，契约 366/393）。 */
+export async function gitReadOk(cwd: string, args: string[], timeoutMs = 15000): Promise<boolean> {
+  try {
+    await gitRead(cwd, args, timeoutMs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** porcelain v1 行解析：剥掉 XY 状态码 + 空格前缀（整段 trim 会让首行丢前导空格，
  *  用 1~2 状态字符 + 空格的容错正则），再去引号、rename 取目标侧；兼容 CRLF。 */
 export function porcelainFiles(out: string): string[] {

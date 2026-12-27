@@ -33,10 +33,11 @@ import {
   git,
   gitEnv,
   gitErrTail,
-  gitOk,
   gitRaw,
   gitRead,
   gitReadExact,
+  gitReadOk,
+  gitReadRaw,
   hasStaged,
   listCheckouts,
   LIT,
@@ -241,9 +242,9 @@ async function canMergeNoVerify(): Promise<boolean> {
  *  主仓当前检出分支（回落，UI 明示需用户确认）。 */
 export async function resolveBaseBranch(e: WorktreeEntry): Promise<{ baseBranch: string; fallback: boolean }> {
   if (e.baseBranch) return { baseBranch: e.baseBranch, fallback: false };
-  const cfg = await git(e.repoRoot, ['config', `branch.${e.branch}.base`]).catch(() => '');
+  const cfg = await gitRead(e.repoRoot, ['config', `branch.${e.branch}.base`]).catch(() => '');
   if (cfg) return { baseBranch: cfg, fallback: false };
-  const cur = await git(e.repoRoot, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');
+  const cur = await gitRead(e.repoRoot, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');
   return { baseBranch: cur, fallback: true };
 }
 
@@ -251,13 +252,13 @@ export async function resolveBaseBranch(e: WorktreeEntry): Promise<{ baseBranch:
 export async function isMergedIntoBase(e: WorktreeEntry, knownBaseBranch?: string): Promise<boolean> {
   const baseBranch = knownBaseBranch ?? (await resolveBaseBranch(e)).baseBranch;
   if (!baseBranch) return false;
-  if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) return false;
-  return gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch]);
+  if (!(await gitReadOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) return false;
+  return gitReadOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch]);
 }
 
 export async function countCommitsAhead(e: WorktreeEntry): Promise<number> {
   const range = e.baseCommit ? `${e.baseCommit}..HEAD` : 'HEAD';
-  const out = await git(e.path, ['rev-list', '--count', range]);
+  const out = await gitRead(e.path, ['rev-list', '--count', range]);
   const n = Number(out);
   return Number.isFinite(n) ? n : 0;
 }
@@ -265,7 +266,7 @@ export async function countCommitsAhead(e: WorktreeEntry): Promise<number> {
 /** 从源仓库侧按分支名数新增提交（不依赖检出存在 —— 清理时检出可能已删）。 */
 export async function countBranchCommits(repoRoot: string, e: WorktreeEntry): Promise<number> {
   const range = e.baseCommit ? `${e.baseCommit}..${e.branch}` : e.branch;
-  const out = await git(repoRoot, ['rev-list', '--count', range]);
+  const out = await gitRead(repoRoot, ['rev-list', '--count', range]);
   const n = Number(out);
   return Number.isFinite(n) ? n : 0;
 }
@@ -343,12 +344,12 @@ async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrech
     conflictFiles: null,
     baseCheckedOutAt: null,
   };
-  const repoAlive = existsSync(e.repoRoot) && (await gitOk(e.repoRoot, ['rev-parse', '--git-dir']));
+  const repoAlive = existsSync(e.repoRoot) && (await gitReadOk(e.repoRoot, ['rev-parse', '--git-dir']));
   if (repoAlive) {
     const { baseBranch, fallback } = await resolveBaseBranch(e);
     row.baseBranch = baseBranch;
     row.baseBranchFallback = fallback;
-    row.baseMissing = !baseBranch || !(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]));
+    row.baseMissing = !baseBranch || !(await gitReadOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]));
   } else {
     row.baseMissing = true;
   }
@@ -359,7 +360,7 @@ async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrech
       row.branchSwitched = cur !== e.branch;
       row.dirtyFiles = (await dirtyFilesFor(e.path)).slice(0, DIRTY_LIST_CAP);
       row.commitsAhead = await countCommitsAhead(e);
-      row.mergeInProgress = await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
+      row.mergeInProgress = await gitReadOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD']);
       if (row.mergeInProgress) {
         const un = await gitRead(e.path, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
         row.unresolvedFiles = un.split('\0').filter(Boolean);
@@ -372,13 +373,13 @@ async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrech
   }
   if (repoAlive && !row.baseMissing && row.commitsAhead > 0) {
     row.alreadyMerged = await isMergedIntoBase(e, row.baseBranch);
-    const baseTip = await git(e.repoRoot, ['rev-parse', `refs/heads/${row.baseBranch}`]).catch(() => '');
-    const mergeBase = baseTip ? await git(e.repoRoot, ['merge-base', row.baseBranch, e.branch]).catch(() => '') : '';
+    const baseTip = await gitRead(e.repoRoot, ['rev-parse', `refs/heads/${row.baseBranch}`]).catch(() => '');
+    const mergeBase = baseTip ? await gitRead(e.repoRoot, ['merge-base', row.baseBranch, e.branch]).catch(() => '') : '';
     row.baseMoved = !!mergeBase && mergeBase !== baseTip && !row.alreadyMerged;
     if (row.baseMoved) {
       row.behind = Number(await gitRead(e.repoRoot, ['rev-list', '--count', `${e.branch}..${row.baseBranch}`]).catch(() => '0')) || 0;
       if (!row.checkoutMissing && (await canMergeTree())) {
-        const r = await gitRaw(e.repoRoot, ['merge-tree', '--write-tree', '--name-only', '-z', row.baseBranch, e.branch], 60000);
+        const r = await gitReadRaw(e.repoRoot, ['merge-tree', '--write-tree', '--name-only', '-z', row.baseBranch, e.branch], 60000);
         const tokens = r.stdout.split('\0');
         const names: string[] = [];
         for (let i = 1; i < tokens.length; i++) {
@@ -386,7 +387,7 @@ async function precheckSingleEntry(e: WorktreeEntry): Promise<WorktreeMergePrech
           if (t === '') break;
           names.push(t);
         }
-        row.conflictFiles = r.code === 0 ? [] : names;
+        row.conflictFiles = r.code === 0 ? [] : r.code === 1 ? names : null;
       }
     } else if (mergeBase) {
       row.conflictFiles = [];
@@ -491,14 +492,14 @@ export function runMergeApply(host: WorktreeManageHost, wt: SessionWorktree): Pr
         out.push(row);
         continue;
       }
-      if (!baseBranch || !(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) {
+      if (!baseBranch || !(await gitReadOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${baseBranch}`]))) {
         row.status = 'error';
         row.error = L('基分支已不存在', 'Base branch no longer exists');
         out.push(row);
         continue;
       }
-      const baseTip = await git(e.repoRoot, ['rev-parse', `refs/heads/${baseBranch}`]);
-      const mergeBase = await git(e.repoRoot, ['merge-base', baseBranch, e.branch]).catch(() => '');
+      const baseTip = await gitRead(e.repoRoot, ['rev-parse', `refs/heads/${baseBranch}`]);
+      const mergeBase = await gitRead(e.repoRoot, ['merge-base', baseBranch, e.branch]).catch(() => '');
       if (!mergeBase) {
         row.status = 'error';
         row.error = L('基线与任务分支历史不相关，无法自动合并', 'Unrelated histories; cannot auto-merge');
@@ -551,7 +552,7 @@ export function runMergeAbort(wt: SessionWorktree): Promise<void> {
   return withWorktreeWrite(async () => {
     for (const e of uniqueEntriesByPath(wt.entries)) {
       if (!existsSync(e.path)) continue;
-      if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
+      if (await gitReadOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
         await git(e.path, ['merge', '--abort'], 30000).catch((err) => {
           log.warn('worktree', 'merge abort failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
         });
@@ -574,12 +575,12 @@ export async function runPendingSummary(wt: SessionWorktree): Promise<{ ahead: n
     let absorbed = false;
     if (aheadOfBranch > 0) {
       try {
-        absorbed = e.baseBranch ? await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
+        absorbed = e.baseBranch ? await gitReadOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
       } catch { /* 基线丢失按未合入 */ }
     }
     if (!absorbed) ahead += aheadOfBranch;
     try {
-      if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) merging = true;
+      if (await gitReadOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) merging = true;
     } catch { /* 检出丢失按非合并态 */ }
     let dirtyFiles: string[] = [];
     if (!absorbed) {
@@ -620,7 +621,7 @@ export function runQuickCommit(
         // 仅对未被忽略（会出现在 porcelain 中的 symlink）加排除 pathspec。
         const excludeLinks: string[] = [];
         for (const l of links) {
-          if (!(await gitOk(e.path, ['check-ignore', '-q', '--', l]))) excludeLinks.push(l);
+          if (!(await gitReadOk(e.path, ['check-ignore', '-q', '--', l]))) excludeLinks.push(l);
         }
         const addArgs = excludeLinks.length
           ? ['add', '-A', '--', '.', ...excludeLinks.map((l) => `:(exclude,literal)${l}`)]
@@ -656,20 +657,20 @@ export function runMergeFinalizeEntry(
     if (!existsSync(e.path)) throw new WorktreeError('MERGE_NOT_READY', 'checkout missing');
     const cur = await gitRead(e.path, ['branch', '--show-current']);
     if (cur !== e.branch) throw new WorktreeError('MERGE_NOT_READY', 'branch switched');
-    if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
+    if (await gitReadOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) {
       throw new WorktreeError('MERGE_NOT_READY', 'merge in progress (commit or abort first)');
     }
     const un = await gitRead(e.path, ['diff', '--name-only', '--diff-filter=U', '-z']).catch(() => '');
     if (un) throw new WorktreeError('MERGE_NOT_READY', 'unresolved conflicts');
     if ((await dirtyFilesFor(e.path)).length > 0) throw new WorktreeError('MERGE_NOT_READY', 'uncommitted changes');
-    const head = await git(e.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]);
+    const head = await gitRead(e.repoRoot, ['rev-parse', `refs/heads/${e.branch}`]);
     if ((await countCommitsAhead(e)) === 0) return { tip: head };
     const { baseBranch } = await resolveBaseBranch(e);
     if (!baseBranch) throw new WorktreeError('BRANCH_MISSING', 'no base branch recorded');
-    const baseTip = await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '');
+    const baseTip = await gitRead(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '');
     if (!baseTip) throw new WorktreeError('BRANCH_MISSING', baseBranch);
-    if (await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch])) return { tip: baseTip };
-    if (!(await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', baseTip, e.branch]))) {
+    if (await gitReadOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, baseBranch])) return { tip: baseTip };
+    if (!(await gitReadOk(e.repoRoot, ['merge-base', '--is-ancestor', baseTip, e.branch]))) {
       throw new WorktreeError('MERGE_NOT_READY', 'base tip not contained in task branch');
     }
     let autoStashed: string[] | undefined;
@@ -733,7 +734,7 @@ async function ffWithAutoStash(
   ops: Map<string, string>,
 ): Promise<string[]> {
   const marker = `${AUTO_STASH_MARKER}${baseTip.slice(0, 8)}→${head.slice(0, 8)}`;
-  const stashBefore = await git(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
+  const stashBefore = await gitRead(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
   const push = await gitRawPathspec(at, ['stash', 'push', '-m', marker], files, 60000, false);
   if (push.code !== 0) {
     throw new WorktreeError(
@@ -744,7 +745,7 @@ async function ffWithAutoStash(
       ),
     );
   }
-  const stashHash = await git(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
+  const stashHash = await gitRead(at, ['rev-parse', '-q', '--verify', 'refs/stash']).catch(() => '');
   const own = stashHash !== '' && stashHash !== stashBefore;
   if (!own) log.warn('worktree', 'auto-stash push reported no entry created (files already clean?)', { files: files.length });
   const ff = await gitRaw(at, ['merge', '--ff-only', head], 60000);
@@ -828,7 +829,7 @@ async function restoreTouchedToTip(at: string, tip: string, ops: Map<string, str
 }
 
 async function stashIndexOf(at: string, hash: string, marker: string): Promise<number> {
-  const list = await git(at, ['stash', 'list', '--format=%H%x00%s'], 30000).catch(() => '');
+  const list = await gitRead(at, ['stash', 'list', '--format=%H%x00%s'], 30000).catch(() => '');
   const lines = list.split('\n');
   for (let i = 0; i < lines.length; i++) {
     const [h, subject] = lines[i]!.split('\0');
@@ -900,9 +901,9 @@ export function runMergeCleanupEntry(
       }
     }
     await host.removeCheckout(e.repoRoot, e.path);
-    if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return 'removed';
+    if (!(await gitReadOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return 'removed';
     const { baseBranch } = await resolveBaseBranch(e);
-    const tip = baseBranch ? await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '') : '';
+    const tip = baseBranch ? await gitRead(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '') : '';
     const contained = tip !== '' && tip === expectedTip;
     const noProduce = await countBranchCommits(e.repoRoot, e).then((n) => n === 0, () => false);
     if (contained || noProduce) {

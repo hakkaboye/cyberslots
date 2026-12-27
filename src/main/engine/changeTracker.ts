@@ -77,6 +77,8 @@ import * as fallback from './changeTrackerFallback';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { canonicalPathKey } from '../util/pathIdentity';
+import { ScopedEpochTable } from '../util/scopedEpochTable';
 import { readBaselineGitHead } from '../worktree/sessionGitState';
 import { mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
 import {
@@ -150,6 +152,7 @@ import {
   type DetailedDiffEntry,
   type DiffEntry,
   type FileToolWindow,
+  type HistoricalRecoveryWatermark,
   type IndexedTurn,
   type InFlightTurnStart,
   type PathIndex,
@@ -217,15 +220,15 @@ export class ChangeTracker {
   /** isGitInvisible 的按目录缓存（目录 → 该级是否存在 .git 条目；实例级，不持久化）。 */
   private readonly gitInvisibleCache = new Map<string, boolean>();
   /** diffStat 结果缓存（5s TTL）与在飞去重，见 diffStatShared()。 */
-  private readonly diffStatCache = new Map<string, { at: number; epoch: number; value: Map<string, DiffEntry> }>();
-  private readonly diffStatInflight = new Map<string, { epoch: number; promise: Promise<Map<string, DiffEntry>> }>();
+  private readonly diffStatCache = new Map<string, { at: number; epoch: string | number; value: Map<string, DiffEntry> }>();
+  private readonly diffStatInflight = new Map<string, { epoch: string | number; promise: Promise<Map<string, DiffEntry>> }>();
   /** diffStatDetailed 的同款缓存：list() 在有回合 stats 时走 detailed 分支，
    *  而该分支是 scoped `add -A` + raw + numstat 三次 git spawn —— 桌面端与手机端
    *  轮询各自撞进来会重复付整份代价。键/失效口径与 diffStatShared 完全一致。 */
-  private readonly diffStatDetailedCache = new Map<string, { at: number; epoch: number; value: Map<string, DetailedDiffEntry> }>();
-  private readonly diffStatDetailedInflight = new Map<string, { epoch: number; promise: Promise<Map<string, DetailedDiffEntry>> }>();
-  /** diff 缓存代次：clearDiffCaches 递增以隔离写盘前在飞 promise，防止旧结果回写污染 5s 缓存。 */
-  private diffCacheEpoch = 0;
+  private readonly diffStatDetailedCache = new Map<string, { at: number; epoch: string | number; value: Map<string, DetailedDiffEntry> }>();
+  private readonly diffStatDetailedInflight = new Map<string, { epoch: string | number; promise: Promise<Map<string, DetailedDiffEntry>> }>();
+  /** 分片根代次表：支持单根/多根精确失效，同时通过 getAnyMutationEpoch 保持旧无参契约兼容。 */
+  private readonly diffEpochs = new ScopedEpochTable();
   /** sessionId → 已完成台账路径规范化的根（ensureCanonicalPaths 的幂等标记）。 */
   private readonly canonicalRoots = new Map<string, string>();
   /** 台账路径索引（按 root 分账，脏了整表重建；见 pathIndexFor）。只缓存**当前
@@ -574,7 +577,7 @@ export class ChangeTracker {
       stats,
     );
     if (matched.length > 0) {
-      this.diffCacheEpoch += 1;
+      this.diffEpochs.bumpGlobal();
       this.notifyChangesVisible(sessionId);
     }
     return matched;
@@ -663,7 +666,7 @@ export class ChangeTracker {
     const root = this.sessionRoots.get(sessionId);
     if (route.settled && root && applySettledOpaqueWrite(this.state(sessionId), root, route.settled, toolCallId)) {
       this.markLedgerDirty();
-      this.diffCacheEpoch += 1;
+      this.diffEpochs.bumpGlobal();
       this.persist(sessionId);
     }
   }
@@ -737,12 +740,50 @@ export class ChangeTracker {
 
   /** 只读暴露当前 diff 缓存代次，供协调层在飞单飞闸判定跨写失效（契约 116）。 */
   getDiffCacheEpoch(): number {
-    return this.diffCacheEpoch;
+    return this.diffEpochs.getAnyMutationEpoch();
   }
 
-  /** 变更已落盘：两种 diff 缓存与在飞表代次立刻失效（不吃 TTL 陈旧值，也防写前在飞回写污染）。 */
-  clearDiffCaches(): void {
-    this.diffCacheEpoch += 1;
+  /** 读取/写入历史补账完成水位（宽松字段，供空闲会话跨重启短路冷扫）。 */
+  getHistoricalRecoveryWatermark(sessionId: string): HistoricalRecoveryWatermark | undefined {
+    this.ensureLoaded(sessionId);
+    return this.sessions.get(sessionId)?.historicalRecoveryWatermark;
+  }
+
+  getHistoricalRecoveryBaseline(sessionId: string): { baselineHash: string | null; nextTurnSeq: number } | undefined {
+    this.ensureLoaded(sessionId);
+    const s = this.sessions.get(sessionId);
+    if (!s) return undefined;
+    return { baselineHash: s.baselineHash, nextTurnSeq: s.nextTurnSeq };
+  }
+
+  setHistoricalRecoveryWatermark(sessionId: string, watermark: HistoricalRecoveryWatermark): void {
+    this.ensureLoaded(sessionId);
+    const s = this.state(sessionId);
+    s.historicalRecoveryWatermark = watermark;
+    this.persist(sessionId, { keepHistoricalWatermark: true });
+  }
+
+  /** 变更已落盘或手动强刷：传入 roots 仅作废对应根（按 canonicalPathKey 规范化），省略则全局失效。 */
+  clearDiffCaches(roots?: readonly string[]): void {
+    if (roots && roots.length > 0) {
+      const targetKeys = new Set(roots.filter(Boolean).map((r) => canonicalPathKey(r)));
+      for (const r of roots) if (r) this.diffEpochs.bumpScope(r);
+      const prune = (map: Map<string, unknown>): void => {
+        for (const key of [...map.keys()]) {
+          const sep = key.indexOf('|');
+          const keyRoot = sep >= 0 ? key.slice(0, sep) : key;
+          if (targetKeys.has(canonicalPathKey(keyRoot))) {
+            map.delete(key);
+          }
+        }
+      };
+      prune(this.diffStatCache);
+      prune(this.diffStatInflight);
+      prune(this.diffStatDetailedCache);
+      prune(this.diffStatDetailedInflight);
+      return;
+    }
+    this.diffEpochs.bumpGlobal();
     this.diffStatCache.clear();
     this.diffStatInflight.clear();
     this.diffStatDetailedCache.clear();
@@ -823,7 +864,7 @@ export class ChangeTracker {
         ops.save(id);
       },
     });
-    if (changed) this.diffCacheEpoch += 1;
+    if (changed) this.diffEpochs.bumpGlobal();
     this.notifyChangesVisible(hostId);
     this.notifyChangesVisible(srcId);
   }
@@ -865,7 +906,7 @@ export class ChangeTracker {
     }
     if (mutated) {
       this.markLedgerDirty();
-      this.diffCacheEpoch += 1;
+      this.diffEpochs.bumpGlobal();
     }
     this.notifyChangesVisible(hostId);
   }
@@ -875,7 +916,15 @@ export class ChangeTracker {
     root: string,
     opts?: { includeSuspects?: boolean; fresh?: boolean },
   ): Promise<SessionChangeEntry[]> {
-    if (opts?.fresh) this.clearDiffCaches();
+    if (opts?.fresh) {
+      const freshRoots = new Set<string>([root]);
+      for (const r of this.sessionWorkspaceRootsFor?.(sessionId) ?? []) if (r) freshRoots.add(r);
+      this.ensureLoaded(sessionId);
+      for (const [, linkedRoot] of this.sessions.get(sessionId)?.linked ?? []) {
+        if (linkedRoot) freshRoots.add(linkedRoot);
+      }
+      this.clearDiffCaches([...freshRoots]);
+    }
     // auditList 已内部执行 runListChanges；复用其前缀作为 own，消除 includeSuspects 时的双跑。
     const auditResult = opts?.includeSuspects ? await this.auditList(sessionId, root) : undefined;
     const own = auditResult
@@ -1859,7 +1908,7 @@ export class ChangeTracker {
   /** 使跨会话路径索引缓存失效（供会话归档/取消归档状态切换后立即刷新仲裁视口）。 */
   invalidatePathIndex(): void {
     this.markLedgerDirty();
-    this.diffCacheEpoch += 1;
+    this.diffEpochs.bumpGlobal();
   }
 
   /** 台账结构已变（touched/accepted/turns 增删改）→ 索引下次取用时整表重建。
@@ -2080,8 +2129,9 @@ export class ChangeTracker {
       diffStatDetailedCache: this.diffStatDetailedCache,
       diffStatDetailedInflight: this.diffStatDetailedInflight,
       get diffCacheEpoch(): number {
-        return self.diffCacheEpoch;
+        return self.diffEpochs.getAnyMutationEpoch();
       },
+      diffEpochFor: (root: string) => this.diffEpochs.getScopeEpoch(root),
       awaitRebind: (sessionId) => this.awaitRebind(sessionId),
       clearDiffCaches: () => this.clearDiffCaches(),
       ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
@@ -2115,7 +2165,11 @@ export class ChangeTracker {
     loadSessionLedger(this.ledgerHost(), sessionId);
   }
 
-  private persist(sessionId: string): void {
+  private persist(sessionId: string, opts?: { keepHistoricalWatermark?: boolean }): void {
+    if (!opts?.keepHistoricalWatermark) {
+      const s = this.sessions.get(sessionId);
+      if (s && s.historicalRecoveryWatermark) s.historicalRecoveryWatermark = undefined;
+    }
     persistSessionLedger(this.ledgerHost(), sessionId);
   }
 }

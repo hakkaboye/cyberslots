@@ -15,7 +15,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statfsSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { access, lstat, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, parse, relative, resolve, win32 } from 'node:path';
@@ -32,6 +32,7 @@ import { createKeyedMutex } from '../util/concurrency';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
 import { canonicalPathOf } from '../util/pathIdentity';
 import { shadowEventBus, generateTraceId } from './shadowGitObserver';
+import { emptyExcludesPathFor, ensureEmptyExcludesFileAsync, readFreeDiskBytesAsync } from './shadowGitFs';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 import { cleanStaleTmpPacksInDir, destroyShadowRepoByName, quickPackBytes, runShadowGc } from './shadowGitGc';
 import {
@@ -111,7 +112,6 @@ const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'o
 const SHADOW_EXCLUDE_SEGMENTS = new Set(SHADOW_EXCLUDE.map((x) => x.replace(/\/+$/, '').toLowerCase()));
 /** 影子仓库受控空全局排除文件名：通过 `-c core.excludesFile=<此空文件>` 彻底隔离宿主用户级全局 ignore，
  *  保证影子快照与历史树忽略复核（checkIgnoredAtTree）100% 封闭且可历史重放。 */
-const SHADOW_EMPTY_EXCLUDES_NAME = 'empty-excludes';
 
 function isWinPathFlavor(root?: string): boolean {
   return root ? pathOpsForPaths(root) === win32 : process.platform === 'win32';
@@ -420,17 +420,17 @@ export class ShadowGit {
   ): Promise<ShadowAddLockResult> {
     const execAdd = (): Promise<GitResult> =>
       stdinInput !== undefined ? this.gitWithInput(gitdir, root, args, stdinInput) : this.git(gitdir, root, args);
-    const pre = prepareShadowIndexLock(gitdir, root);
+    const pre = await prepareShadowIndexLock(gitdir, root);
     let add = await execAdd();
     let lockBlocked = pre.blocked;
     if (add.code !== 0) {
-      const rec = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+      const rec = await recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
       lockBlocked ||= rec.blocked;
       // 超时被杀的 add -A 若遗留孤儿 index.lock 仍需清理，但不得盲目整趟重跑一次慢操作。
       if (rec.retryable && !add.timedOut) {
         add = await execAdd();
         if (add.code !== 0) {
-          const post = recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
+          const post = await recoverFailedShadowIndexLock(gitdir, root, pre.hadLock);
           lockBlocked ||= post.blocked;
         }
       }
@@ -451,27 +451,16 @@ export class ShadowGit {
   }
 
   private emptyExcludesPath(gitdir: string): string {
-    return join(gitdir, 'info', SHADOW_EMPTY_EXCLUDES_NAME);
+    return emptyExcludesPathFor(gitdir);
   }
 
-  private ensureEmptyExcludesFile(gitdir: string): string {
-    const file = this.emptyExcludesPath(gitdir);
-    if (!existsSync(file)) {
-      try {
-        mkdirSync(join(gitdir, 'info'), { recursive: true });
-        writeFileSync(file, '', 'utf8');
-      } catch {
-        /* ignore */
-      }
-    }
-    return file;
+  private ensureEmptyExcludesFileAsync(gitdir: string, requireHead = false): Promise<string> {
+    return ensureEmptyExcludesFileAsync(gitdir, requireHead);
   }
 
   /** 影子仓库的固定坐标 + 机器可读参数（单一真源，text/buffer 通道共用）。 */
-  private gitArgv(gitdir: string, root: string, args: string[], workTree = true): string[] {
-    const emptyExcl = existsSync(join(gitdir, 'HEAD'))
-      ? this.ensureEmptyExcludesFile(gitdir)
-      : this.emptyExcludesPath(gitdir);
+  private async gitArgv(gitdir: string, root: string, args: string[], workTree = true): Promise<string[]> {
+    const emptyExcl = await this.ensureEmptyExcludesFileAsync(gitdir, true);
     return [
       // 路径输出一律机器可读：调用方另加 -z 走 NUL 记录（不经过 C-style
       // 引号）；quotePath=false 是双保险（-z 下 git 本就不再引号）。
@@ -504,7 +493,8 @@ export class ShadowGit {
     noteMainActivity('git');
     const workTree = opts?.workTree !== false;
     try {
-      const { stdout, stderr } = await execFileAsync('git', this.gitArgv(gitdir, root, args, workTree), {
+      const argv = await this.gitArgv(gitdir, root, args, workTree);
+      const { stdout, stderr } = await execFileAsync('git', argv, {
         cwd: workTree ? root : gitdir,
         env: this.gitEnv(),
         windowsHide: true,
@@ -535,10 +525,11 @@ export class ShadowGit {
   ): Promise<GitResult> {
     noteMainActivity('git');
     const workTree = opts?.workTree !== false;
+    const argv = await this.gitArgv(gitdir, root, args, workTree);
     return new Promise((resolve) => {
       const child = execFile(
         'git',
-        this.gitArgv(gitdir, root, args, workTree),
+        argv,
         {
           cwd: workTree ? root : gitdir,
           env: this.gitEnv(),
@@ -573,10 +564,11 @@ export class ShadowGit {
     opts?: { timeoutMs?: number },
   ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
     noteMainActivity('git');
+    const argv = await this.gitArgv(gitdir, root, args);
     return new Promise((resolve) => {
       execFile(
         'git',
-        this.gitArgv(gitdir, root, args),
+        argv,
         {
           cwd: root,
           env: this.gitEnv(),
@@ -880,25 +872,18 @@ export class ShadowGit {
   }
 
   /** userData 所在盘对当前用户可用空闲字节（优先 bavail 排除 Linux ext4 root 保留块；探测失败放行不阻断快照）。 */
-  private freeDiskBytes(fresh = false): number {
+  private async freeDiskBytes(fresh = false): Promise<number> {
     const now = Date.now();
     if (!fresh && this.statfsCache && now - this.statfsCache.at < STATFS_CACHE_MS) return this.statfsCache.free;
-    try {
-      const s = statfsSync(app.getPath('userData'));
-      const blocks = typeof s.bavail === 'number' && Number.isFinite(s.bavail) ? s.bavail : s.bfree;
-      if (!(s.bsize > 0) || !(blocks >= 0)) return Number.POSITIVE_INFINITY;
-      const free = blocks * s.bsize;
-      this.statfsCache = { at: now, free };
-      return free;
-    } catch {
-      return Number.POSITIVE_INFINITY;
-    }
+    const free = await readFreeDiskBytesAsync(app.getPath('userData'));
+    if (Number.isFinite(free)) this.statfsCache = { at: now, free };
+    return free;
   }
 
   /** 磁盘空闲地板：低于 minFreeBytes 跳过快照（节流 warn），防影子仓库写爆系统盘。 */
-  private lowOnDisk(root: string): boolean {
+  private async lowOnDisk(root: string): Promise<boolean> {
     if (this.limits.minFreeBytes <= 0) return false;
-    const free = this.freeDiskBytes();
+    const free = await this.freeDiskBytes();
     if (free >= this.limits.minFreeBytes) return false;
     const now = Date.now();
     if (now - (this.lowDiskWarnAt.get(root) ?? 0) > LOW_DISK_WARN_MS) {
@@ -990,7 +975,7 @@ export class ShadowGit {
       let error = '';
       let hash: string | null = null;
       const gitdir = await this.ensure(root);
-      if (gitdir && !this.lowOnDisk(root)) {
+      if (gitdir && !(await this.lowOnDisk(root))) {
         phase = 'add';
         const add = await this.stageChanges(gitdir, root);
         if (add.code === 0) {
@@ -1884,7 +1869,7 @@ export class ShadowGit {
     const states = new Map<string, IgnoreCheckState>(rels.map((raw) => [raw, 'unknown']));
     const { valid, rawByClean } = groupShadowRels(rels, rootForFlavor, false);
     if (valid.length === 0) return { ok: false, ignored, states };
-    const emptyExcl = this.ensureEmptyExcludesFile(gitdir);
+    const emptyExcl = await this.ensureEmptyExcludesFileAsync(gitdir);
     const env: NodeJS.ProcessEnv = { ...this.gitEnv(), GIT_OPTIONAL_LOCKS: '0' };
     const argv = [
       '-c',

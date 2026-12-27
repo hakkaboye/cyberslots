@@ -31,6 +31,17 @@ export interface SettledPathSummary {
   ts: number;
 }
 
+export interface HistoricalRecoveryWatermark {
+  stamp: string;
+  rev?: number;
+  version: number;
+  rootKey: string;
+  baselineHash?: string | null;
+  nextTurnSeq?: number;
+  msgCount?: number;
+  lastMessageId?: string;
+}
+
 export interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
   baselineHash: string | null;
@@ -84,6 +95,8 @@ export interface SessionState {
   linked: Map<string, string>;
   /** 单调回合序号分配器（下一个待分配的 turnSeq，从 1 起；持久化）。 */
   nextTurnSeq: number;
+  /** 历史补账已完成水位（磁盘戳/驻留版本/根键/算法版本；宽松校验，缺失或旧版只重扫不判损）。 */
+  historicalRecoveryWatermark?: HistoricalRecoveryWatermark;
 }
 
 export interface PromptMark {
