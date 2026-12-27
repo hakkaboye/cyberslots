@@ -78,6 +78,10 @@ export function harnessOffline(): boolean {
   return false;
 }
 
+export function isHarnessWebUrlAllowed(): boolean {
+  return true;
+}
+
 export function harnessStrictIsolationEnv(): string {
   return '';
 }
