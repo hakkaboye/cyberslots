@@ -11,6 +11,7 @@ import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, Cron
 import type { WebAnnotation, WebAnnotationEvent, WebBookmarkSnapshot, WebDebugEvent, WebDownloadEvent, WebPasswordSaveAsk, WebPermissionAsk, WebPopupBookmarkAction, WebPopupZoomState, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import type { AdminCustomAcpStoreSnapshot } from '@shared/customAcp';
 import type { AppUpdateState } from '@shared/appUpdate';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -924,6 +925,18 @@ const api: CyberSlotsApi = {
   },
   sttGetTencentSignedUrl: () => ipcRenderer.invoke(IPC.sttGetTencentSignedUrl),
   sttGetVertexToken: () => ipcRenderer.invoke(IPC.sttGetVertexToken),
+  customAcpList: () => ipcRenderer.invoke(IPC.customAcpList),
+  customAcpUpsert: (input) => ipcRenderer.invoke(IPC.customAcpUpsert, input),
+  customAcpDelete: (id) => ipcRenderer.invoke(IPC.customAcpDelete, id),
+  customAcpReorder: (ids) => ipcRenderer.invoke(IPC.customAcpReorder, ids),
+  customAcpSetGroupAnchor: (anchor) => ipcRenderer.invoke(IPC.customAcpSetGroupAnchor, anchor),
+  customAcpProbe: (id, mode) => ipcRenderer.invoke(IPC.customAcpProbe, id, mode),
+  customAcpGetTrustSummary: (profileId, cwd) => ipcRenderer.invoke(IPC.customAcpGetTrustSummary, profileId, cwd),
+  onCustomAcpUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, snapshot: AdminCustomAcpStoreSnapshot): void => listener(snapshot);
+    ipcRenderer.on(IPC.customAcpUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.customAcpUpdated, wrapped);
+  },
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile: (file) => webUtils.getPathForFile(file),
 };

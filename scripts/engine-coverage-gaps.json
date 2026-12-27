@@ -1,4 +1,9 @@
 {
   "note": "认证覆盖缺口（G2 场景矩阵的诚实欠账）。每个引擎要么在 scripts/engine-certification-ledger.json 里有 recorded 夹具，要么必须在这里登记缺口与理由；新引擎接入时两者缺一即被 test/engineCertificationCoverage.test.ts 判红 —— 防「加了引擎但没人发现它从没被录制」的静默遗漏。",
-  "gaps": []
+  "gaps": [
+    {
+      "engine": "acp",
+      "reason": "自定义 ACP（T2）为通用本地协议适配器而非单一上游 CLI（由用户自配 qoderclicn / codebuddy 等可执行程序），无固定上游版本可录制认证夹具；协议与端到端行为由 src/main/engine/acp-custom/acpCustom.test.ts 真实子进程桩覆盖。"
+    }
+  ]
 }

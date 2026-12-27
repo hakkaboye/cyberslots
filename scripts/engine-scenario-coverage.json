@@ -19,7 +19,8 @@
     "dsh",
     "antigravity",
     "opencode",
-    "pi"
+    "pi",
+    "acp"
   ],
   "summary": {
     "covered": 82,
@@ -67,6 +68,9 @@
         "n/a": 4,
         "extra": 11,
         "total": 15
+      },
+      "acp": {
+        "total": 0
       }
     },
     "byDriverType": {

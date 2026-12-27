@@ -17,10 +17,12 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, ChevronRight, Filter, Languages, Moon, Plus, Settings } from 'lucide-react';
 
 import type { AppLanguage, AppSettings, EngineId } from '@shared/types';
+import { ACP_MANIFEST } from '@shared/engines';
 import type { WorktreeInspectResult } from '@shared/ipc';
 import { dshPresetLabel } from '@shared/dshPresets';
 
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../../store/chatStore';
+import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../../store/customAcpStore';
 import { writeUiPreference } from '../../store/uiPreferenceStore';
 import { useLang, useT, type MsgKey } from '../../i18n';
 import { rlog } from '../../log/logger';
@@ -38,6 +40,7 @@ import PopoverSurface from '../PopoverSurface';
 export interface EnginePickOpts {
   worktree?: boolean;
   agentPreset?: string;
+  customAcpEngineId?: string;
 }
 
 /** dsh 模式子菜单的悬浮宽限：进入 120ms 才弹出（防划过误触），离开 200ms 才收起
@@ -81,6 +84,10 @@ export function EnginePick({
   const { menuOpen, leaving } = useMenuAnimation(open);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
+  const customAcpSnapshot = useCustomAcpStore((s) => s.snapshot);
+  const enabledCustomAcpProfiles = selectEnabledCustomAcpProfiles(customAcpSnapshot);
+  const customAcpAnchor = customAcpSnapshot.groupAnchor.afterBuiltin;
+  const anchorInOrder = Boolean(customAcpAnchor && engineOrder.includes(customAcpAnchor));
   // dsh 模式清单：悬浮子菜单的数据源（其余引擎不读）。
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -190,44 +197,81 @@ export function EnginePick({
         className={`${widthCls} max-h-[70vh] overflow-y-auto rounded-[18px] border border-line/70 bg-bg-input p-1.5 shadow-xl`}
       >
         <MenuSection label={t('pickEngine')} />
-        {engineOrder.map((id) => {
-          // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
-          const unavailable = availability ? !availability[id] : false;
-          // dsh 是唯一有「模式」的引擎：一级行与其它引擎同形（点它 = 用**默认模式**
-          // 一步直达），悬浮才浮出模式子菜单 —— 常驻展开会把菜单撑长、把别家引擎挤下去。
-          const hasDshSubmenu = id === 'dsh' && dshPresets.length > 0 && !unavailable;
+        {(() => {
+          const renderCustomAcpItems = (): JSX.Element | null => {
+            if (enabledCustomAcpProfiles.length === 0) return null;
+            return (
+              <>
+                {enabledCustomAcpProfiles.map((profile) => (
+                  <button
+                    key={`acp:${profile.id}`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setDshHover(false);
+                      setDshSubmenu(false);
+                      close();
+                      onPick(ACP_MANIFEST.id, {
+                        worktree: false,
+                        customAcpEngineId: profile.id,
+                      });
+                    }}
+                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
+                  >
+                    <EngineIcon engine={ACP_MANIFEST.id} customIcon={profile.icon} size={13} />
+                    <span className="min-w-0 flex-1 truncate">{profile.label}</span>
+                    {multiRootBadge && <PseudoWorkspaceBadge engine={ACP_MANIFEST.id} />}
+                  </button>
+                ))}
+              </>
+            );
+          };
           return (
-            <Tip key={id} content={unavailable ? t('engineNotDetectedTitle') : undefined}>
-              <button
-                ref={id === 'dsh' ? dshRowRef : undefined}
-                disabled={unavailable}
-                // 与浮层同一事件族（pointer）：混用会让「跨行进入浮层」的落定状态
-                // 变成「已离开」（pointerenter 先到、mouseleave 后到），见文件头说明。
-                onPointerEnter={hasDshSubmenu ? () => setDshHover(true) : undefined}
-                onPointerLeave={hasDshSubmenu ? () => setDshHover(false) : undefined}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  setDshHover(false);
-                  setDshSubmenu(false);
-                  close();
-                  // dsh 不带 agentPreset：主进程按 settings.engineDefaults.dsh.agentPreset
-                  // → dsh 侧 roster 默认 回退（即子菜单里带「默认」徽标的那一项）。
-                  onPick(id, {
-                    worktree: worktreeOn && wtInspect?.available === true,
-                  });
-                }}
-                className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
-                  }`}
-              >
-                <EngineIcon engine={id} size={13} />
-                <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[id]}</span>
-                {/* 有模式可选的行挂 Chevron：否则「悬浮还有下一级」纯靠碰运气。 */}
-                {hasDshSubmenu && <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
-                {multiRootBadge && <PseudoWorkspaceBadge engine={id} />}
-              </button>
-            </Tip>
+            <>
+              {engineOrder.map((id) => {
+                // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
+                const unavailable = availability ? !availability[id] : false;
+                // dsh 是唯一有「模式」的引擎：一级行与其它引擎同形（点它 = 用**默认模式**
+                // 一步直达），悬浮才浮出模式子菜单 —— 常驻展开会把菜单撑长、把别家引擎挤下去。
+                const hasDshSubmenu = id === 'dsh' && dshPresets.length > 0 && !unavailable;
+                return (
+                  <div key={id}>
+                    <Tip content={unavailable ? t('engineNotDetectedTitle') : undefined}>
+                      <button
+                        ref={id === 'dsh' ? dshRowRef : undefined}
+                        disabled={unavailable}
+                        // 与浮层同一事件族（pointer）：混用会让「跨行进入浮层」的落定状态
+                        // 变成「已离开」（pointerenter 先到、mouseleave 后到），见文件头说明。
+                        onPointerEnter={hasDshSubmenu ? () => setDshHover(true) : undefined}
+                        onPointerLeave={hasDshSubmenu ? () => setDshHover(false) : undefined}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setDshHover(false);
+                          setDshSubmenu(false);
+                          close();
+                          // dsh 不带 agentPreset：主进程按 settings.engineDefaults.dsh.agentPreset
+                          // → dsh 侧 roster 默认 回退（即子菜单里带「默认」徽标的那一项）。
+                          onPick(id, {
+                            worktree: worktreeOn && wtInspect?.available === true,
+                          });
+                        }}
+                        className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
+                          }`}
+                      >
+                        <EngineIcon engine={id} size={13} />
+                        <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[id]}</span>
+                        {/* 有模式可选的行挂 Chevron：否则「悬浮还有下一级」纯靠碰运气。 */}
+                        {hasDshSubmenu && <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
+                        {multiRootBadge && <PseudoWorkspaceBadge engine={id} />}
+                      </button>
+                    </Tip>
+                    {anchorInOrder && id === customAcpAnchor && renderCustomAcpItems()}
+                  </div>
+                );
+              })}
+              {!anchorInOrder && renderCustomAcpItems()}
+            </>
           );
-        })}
+        })()}
         {worktreeTarget && (
           <>
             <div className="mx-1.5 my-1 border-t border-line/60" />

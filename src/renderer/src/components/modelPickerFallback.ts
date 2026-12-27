@@ -76,6 +76,7 @@ const FALLBACK_BY_SOURCE: Record<
   },
   'kimi-catalog': (_input, current) => ({ available: current ? [current] : [], hasCatalogFallback: false }),
   'claude-aliases': (_input, current) => ({ available: current ? [current] : [], hasCatalogFallback: false }),
+  'acp-custom': (_input, current) => ({ available: current ? [current] : [], hasCatalogFallback: false }),
 };
 
 export function codexVisibleDefaultModel(

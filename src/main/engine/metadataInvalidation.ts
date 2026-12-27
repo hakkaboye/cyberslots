@@ -16,6 +16,7 @@ export type MetadataInvalidationReason =
   | 'cli-update-done'
   | 'antigravity-account'
   | 'opencode-watcher'
+  | 'custom-acp-profiles'
   | 'manual';
 
 export interface MetadataInvalidationOptions {

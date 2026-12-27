@@ -1,6 +1,7 @@
 /**
  * rpcSessionControlHandlers — 队列、打断、压缩、预热、分叉、引擎切换与审批控制 RPC。
  */
+import { isCustomAcpEngine } from '@shared/engines';
 import { antigravityAccountPoolSupported, isAntigravityAccountSlot } from '@shared/antigravity';
 import type { CodexProviderCatalog, SwitchProviderResult } from '@shared/codexProvider';
 import { discoverCodexProviderCatalog } from '../config/codexProviders';
@@ -82,6 +83,14 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
   }
   const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+  if (sessionLinks) {
+    for (const link of sessionLinks) {
+      const targetMeta = sessions.metaOf(link.targetSessionId);
+      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+      }
+    }
+  }
   if (goal && xagentDispatch) throw new RemoteError(-32602, 'invalid_params: xagentDispatch');
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
@@ -142,6 +151,14 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
   }
   const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+  if (sessionLinks) {
+    for (const link of sessionLinks) {
+      const targetMeta = sessions.metaOf(link.targetSessionId);
+      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+      }
+    }
+  }
   const attachmentPaths = [
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
@@ -720,6 +737,7 @@ export async function sessionEngineSwitchPlan(host: RpcSessionControlHost, param
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
   const available = host.engineAvailable
     ? await host.engineAvailable(engineId, false)
     : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);
@@ -738,6 +756,7 @@ export async function sessionForkToEngine(host: RpcSessionControlHost, params: R
   const prevEngine = meta.engine;
   const prevSlot = meta.antigravityAccountSlot;
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
   const available = host.engineAvailable
     ? await host.engineAvailable(engineId, false)
     : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);
@@ -839,6 +858,7 @@ export async function approvalRespond(host: RpcSessionControlHost, params: Recor
  *  传播引擎原生状态；返回体只含 propagated/warning 摘要，无敏感字段。 */
 export async function trustConfirm(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ propagated: boolean; warning?: string }> {
   const engineId = coerceEngineId(str(params.engine, 'engine', 64));
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
   const cwd = str(params.cwd, 'cwd', 1024);
   const r = await trustService.confirm(engineId, cwd);
   log.info(SCOPE, 'trust confirmed via remote', { engine: engineId });

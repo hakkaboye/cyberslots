@@ -17,6 +17,8 @@ import type { SubagentCapability } from '../subagentCapabilities';
 import type { EngineBuiltinAgent } from '../subagentPresets';
 import type { EngineConfigsSnapshot, EngineId, McpToolSupport, PermissionMode, SubagentRole } from '../types';
 
+export type EngineKind = 'builtin' | 'custom-acp';
+
 export type PlanReviewNoteStrategy = 'none' | 'reject-with-note' | 'note-only';
 
 export type SystemPromptInjectionKind = 'developer' | 'context-seed' | 'append';
@@ -29,7 +31,8 @@ export type EffortSelectionStrategy =
   | 'acp-runtime-or-catalog'
   | 'pi-runtime-or-catalog'
   | 'dsh-catalog'
-  | 'claude-static';
+  | 'claude-static'
+  | 'none';
 
 export type EffortControlVariant =
   | 'compact-refresh'
@@ -44,6 +47,7 @@ export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'de
 export type NativeSlashTrailingSeedMode = 'non-control' | 'skill-prefix';
 
 export type PermissionEffectI18nKey =
+  | 'settingEffectPermAcp'
   | 'settingEffectPermAntigravity'
   | 'settingEffectPermClaude'
   | 'settingEffectPermCodex'
@@ -81,7 +85,8 @@ export type EngineModelCatalogSource =
   | 'dsh-catalog'
   | 'pi-probe'
   | 'antigravity-probe'
-  | 'claude-aliases';
+  | 'claude-aliases'
+  | 'acp-custom';
 
 export type ReadOnlyEnforcement =
   | 'native-tool-fence'
@@ -129,6 +134,8 @@ export interface EngineOnboardingSpec {
 
 export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly id: Id;
+  /** 引擎分类：内置 8 家 vs 用户自定义 ACP 族（零字面量派生 BuiltInEngineId / 守卫真源）。 */
+  readonly kind: EngineKind;
   readonly label: string;
   readonly shortLabel: string;
   readonly tier: EngineTier;

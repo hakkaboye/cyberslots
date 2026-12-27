@@ -16,7 +16,7 @@ import { IPC } from '@shared/ipc';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEventEnvelope, EngineId, SessionStatus, SteerCancelResult, UsageInfo } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
-import { engineManifest } from '@shared/engines';
+import { engineManifest, isCustomAcpEngine } from '@shared/engines';
 import type {
   RaceAdoptStrategy,
   RaceBuilderRevertResult,
@@ -240,6 +240,18 @@ export class RaceManager implements RaceSessionHost {
 
   create(req: RaceCreateRequest): RaceGroup {
     if (req.parentSessionId) {
+      const hostMeta =
+        typeof this.sessions.metaOf === 'function'
+          ? this.sessions.metaOf(req.parentSessionId)
+          : this.sessions.list().find((s) => s.id === req.parentSessionId);
+      if (hostMeta && isCustomAcpEngine(hostMeta.engine)) {
+        throw new Error(
+          L(
+            '自定义 ACP 会话暂不支持发起赛马。',
+            'Custom ACP sessions do not support starting a Race yet.',
+          ),
+        );
+      }
       for (const existing of this.orchestrator.list()) {
         if (existing.parentSessionId === req.parentSessionId && existing.stage !== 'done') {
           throw new Error('race_host_active_conflict');
@@ -1252,6 +1264,8 @@ export class RaceManager implements RaceSessionHost {
   private defaultEngineFor(role: string): EngineId {
     const configured = this.settings.get().race?.roles?.[role]?.engine as string | undefined;
     if (configured === LEGACY_ENGINE_ID_OMP_RPC) return 'omp';
-    return configured && Object.hasOwn(ENGINE_LABELS, configured) ? (configured as EngineId) : 'codex';
+    return configured && Object.hasOwn(ENGINE_LABELS, configured) && !isCustomAcpEngine(configured)
+      ? (configured as EngineId)
+      : 'codex';
   }
 }

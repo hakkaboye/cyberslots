@@ -27,8 +27,12 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     await waitForDarwinLoginShellEnv();
     return projectMetaForBroadcast(await sessions.create(req));
   });
-  handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
-  handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
+  handle(IPC.trustCheck, (_e, req: TrustCheckRequest) =>
+    trustService.isTrusted(req.engine, req.cwd, req.profileId),
+  );
+  handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) =>
+    trustService.confirm(req.engine, req.cwd, req.profileId),
+  );
   handle(IPC.sessionList, () => sessions.listForBroadcast());
   handle(IPC.sessionPrompt, async (_e, req: SessionPromptRequest) => {
     await waitForDarwinLoginShellEnv();

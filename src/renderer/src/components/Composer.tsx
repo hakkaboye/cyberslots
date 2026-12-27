@@ -30,11 +30,14 @@ import {
   type SessionLinkDraftItem,
 } from '@shared/sessionLink';
 import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
+import { renderEngineSwitchDropdownList, resolveEngineBadgeCustomAcpView } from './composer/customAcpBadgeHelpers';
 import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } from '@shared/composerLayout';
 import { isDesktopVoiceEnabled } from '@shared/stt';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
 import { useSessionLinkStore } from '../store/sessionLinkStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_TOP_RAILS_MX, resolveChatColumnLayout } from './chatColumnLayout';
@@ -54,7 +57,7 @@ import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useCo
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
-import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
+import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { showToast } from '../store/toastStore';
 import TowerGlyph from './TowerGlyph';
@@ -361,7 +364,8 @@ function Composer({
   const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
   const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
   const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
-  const sessionLinkCapable = !archived && !hostRaceLocked && sessionLinkSettings.enabled;
+  const isCustomAcp = Boolean(meta && isCustomAcpEngine(meta.engine));
+  const sessionLinkCapable = !archived && !hostRaceLocked && !isCustomAcp && sessionLinkSettings.enabled;
   useEffect(() => {
     if (!sessionLinkCapable) setSessionLinkPickerOpen(false);
   }, [sessionLinkCapable]);
@@ -604,7 +608,7 @@ function Composer({
     sessionLinkActive: draftSessionLinks.length > 0,
     showCornerToggle: effectiveShowCornerToggle,
     expanded,
-    allowRace: hostPolicy.allowRaceAction,
+    allowRace: hostPolicy.allowRaceAction && !isCustomAcp,
     allowExpand: hostPolicy.allowExpandAction,
   });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
@@ -1505,6 +1509,7 @@ export function EngineBadge({
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
   const engineOrder = useEngineOrder();
+  const customAcpSnapshot = useCustomAcpStore((s) => s.snapshot);
   const engineSwitch = useChatStore((s) => s.engineSwitch);
   const engineSwitchPlanning = useChatStore((s) => s.engineSwitchPlanning);
   const [open, setOpen] = useState(false);
@@ -1512,6 +1517,7 @@ export function EngineBadge({
   if (!meta) return null;
   // 按设置 engineOrder 列出除当前引擎外的全部选项。
   const others = engineOrder.filter((e) => e !== meta.engine);
+  const acpView = resolveEngineBadgeCustomAcpView(meta, others, customAcpSnapshot);
   // 多目录工作区会话切到无原生多根的引擎时挂「非原生工作区」徽标提醒。
   const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
   const multiRoot = activeFirstRoots(meta, ws).length > 1;
@@ -1523,83 +1529,56 @@ export function EngineBadge({
 
   return (
     <div className="relative">
-      <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${ENGINE_LABELS[meta.engine]}`}>
+      <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${acpView.label}`}>
         <button
           ref={btnRef}
           disabled={switching}
           onClick={() => setOpen(!open)}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover hover:text-ink'}`}
         >
-          {switching ? <BrandSpinner size={14} color="var(--accent)" /> : <EngineIcon engine={meta.engine} size={14} />}
+          {switching ? (
+            <BrandSpinner size={14} color="var(--accent)" />
+          ) : (
+            <EngineIcon engine={meta.engine} customIcon={acpView.customIcon} size={14} />
+          )}
         </button>
       </Tip>
       {open && !switching && (
         <Dropdown onClose={() => setOpen(false)} anchor={portal ? btnRef.current : undefined}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('continueWith')}</div>
-          {others.map((other) => {
-            // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
-            const unavailable = availability ? !availability[other] : false;
-            // dsh 是唯一有「模式」的引擎：切过去时必须一并定下 agent preset
-            //（引擎侧会话跑过首回合即锁死，事后改不了）。故它展开为模式子项，
-            // 每个子项 = 一次「切到 dsh + 该模式」的切换。
-            const dshPresets = other === 'dsh' ? (dshCatalog?.presets ?? []) : [];
-            if (other === 'dsh' && dshPresets.length) {
-              return (
-                <div key={other}>
-                  <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                    {ENGINE_LABELS.dsh}
-                  </div>
-                  {dshPresets.map((p) => (
-                    <DropdownItem
-                      key={`dsh:${p.id}`}
-                      active={false}
-                      onClick={() => {
-                        if (unavailable) return;
-                        setOpen(false);
-                        onSwitchEngine();
-                        void beginEngineSwitch(sessionId, 'dsh', { agentPreset: p.id });
-                      }}
-                    >
-                      <Tip content={unavailable ? t('engineNotDetectedTitle') : t('agentPresetLocked')} disabled={!unavailable}>
-                        <span
-                          className={`flex items-center gap-2 pl-4 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                        >
-                          <EngineIcon engine="dsh" size={13} />
-                          {dshPresetLabel(p, lang)}
-                        </span>
-                      </Tip>
-                    </DropdownItem>
-                  ))}
-                </div>
-              );
-            }
-            return (
-              <DropdownItem
-                key={other}
-                active={false}
-                onClick={() => {
-                  if (unavailable) return;
-                  setOpen(false);
-                  onSwitchEngine();
-                  // 走预检入口而非直接 fork：全量装不下时会先弹决策框，
-                  // 不再让主进程静默把历史压成有损种子。
-                  void beginEngineSwitch(sessionId, other);
-                }}
-              >
-                <Tip content={unavailable ? t('engineNotDetectedTitle') : undefined} disabled={!unavailable}>
-                  <span
-                    className={`flex items-center gap-2 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                  >
-                    <EngineIcon engine={other} size={13} />
-                    {ENGINE_LABELS[other]}
-                    {multiRoot && <PseudoWorkspaceBadge engine={other} />}
-                  </span>
-                </Tip>
+          {renderEngineSwitchDropdownList({
+            others,
+            acpView,
+            availability,
+            dshPresets: dshCatalog?.presets ?? [],
+            formatDshPreset: (p) => dshPresetLabel(p, lang),
+            multiRoot,
+            notDetectedTip: t('engineNotDetectedTitle'),
+            presetLockedTip: t('agentPresetLocked'),
+            onPickBuiltin: (eng, agentPreset) => {
+              setOpen(false);
+              onSwitchEngine();
+              if (agentPreset) void beginEngineSwitch(sessionId, eng, { agentPreset });
+              else void beginEngineSwitch(sessionId, eng);
+            },
+            onPickCustomAcp: (eng, profileId) => {
+              setOpen(false);
+              onSwitchEngine();
+              void beginEngineSwitch(sessionId, eng, { customAcpEngineId: profileId });
+            },
+            renderItem: (key, onClick, content) => (
+              <DropdownItem key={key} active={false} onClick={onClick}>
+                {content}
               </DropdownItem>
-            );
+            ),
+            renderTip: (content, disabled, child) => (
+              <Tip content={content} disabled={disabled}>
+                {child}
+              </Tip>
+            ),
           })}
         </Dropdown>
-        )}
+      )}
     </div>
   );
 }

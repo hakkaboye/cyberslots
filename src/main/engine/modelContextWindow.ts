@@ -270,6 +270,7 @@ const MODEL_CONTEXT_WINDOW_RESOLVERS: Record<
   },
   // 其余引擎无目录源。
   'antigravity-probe': async () => undefined,
+  'acp-custom': async () => undefined,
 };
 
 export async function resolveModelContextWindow(
@@ -348,6 +349,7 @@ const MODEL_MAX_CONTEXT_WINDOW_RESOLVERS: Record<
     return max;
   },
   'antigravity-probe': async () => undefined,
+  'acp-custom': async () => undefined,
 };
 
 /** 解析目标引擎目录中可用的**最大**上下文窗口（排除用户在设置中隐藏的模型），

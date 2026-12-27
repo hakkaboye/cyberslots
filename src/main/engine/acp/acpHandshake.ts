@@ -100,11 +100,19 @@ export interface AcpOpenSessionOptions<T> {
   resumeSessionId?: string;
   /** `session/load` 参数（缺省 `{ ...params, sessionId }`）。 */
   loadParams?: (params: object, sessionId: string) => object;
-  /** 恢复失败是否降级新建（缺省：任何错误都降级）。 */
+  /** 单次 session/* RPC 超时（毫秒；省略则不加外层 deadline）。 */
+  timeoutMs?: number;
+  /** 是否允许尝试 `session/load`（缺省 true；仅支持 `session/resume` 时可设 false）。 */
+  supportsLoadSession?: boolean;
+  /** 恢复失败是否降级新建（缺省：任何错误都降级；若设分阶段钩子优先使用分阶段钩子）。 */
   shouldFallback?: (error: unknown) => boolean;
+  /** `session/resume` 失败时是否回落到 `session/load`（缺省回落 `shouldFallback`）。 */
+  shouldFallbackResumeToLoad?: (error: unknown) => boolean;
+  /** `session/load` 失败（或不可用）时是否降级到 `session/new`（缺省回落 `shouldFallback`）。 */
+  shouldFallbackLoadToNew?: (error: unknown) => boolean;
   onResumeStart?: () => void;
-  onResumeEnd?: () => void;
-  /** 优先使用 `session/resume`（不回放历史）；失败仍按旧链路回退 `session/load`。 */
+  onResumeEnd?: (info: { expectReplay: boolean; aborted: boolean }) => void;
+  /** 优先使用 `session/resume`（不回放历史）；失败按钩子回退 `session/load`。 */
   preferNativeResume?: boolean;
   /** 降级钩子；`createFresh` 由基座提供，调用方可决定审计/事件的先后与文案。 */
   onFallback?: (error: unknown, createFresh: () => Promise<T>) => Promise<T>;
@@ -115,10 +123,21 @@ export async function acpOpenSession<T = unknown>(
   channel: AcpRequestChannel,
   options: AcpOpenSessionOptions<T>,
 ): Promise<T> {
-  const createFresh = (): Promise<T> =>
-    channel.request(ACP_METHOD.sessionNew, options.params) as Promise<T>;
+  const send = (method: string, params: object): Promise<T> => {
+    const req = channel.request(method, params) as Promise<T>;
+    if (!options.timeoutMs || options.timeoutMs <= 0) return req;
+    return withDeadline(req, options.timeoutMs, () => new Error(`ACP ${method} timed out after ${options.timeoutMs}ms`));
+  };
+  const createFresh = (): Promise<T> => send(ACP_METHOD.sessionNew, options.params);
   const resumeSessionId = options.resumeSessionId;
   if (!resumeSessionId) return createFresh();
+
+  const canFallbackResumeToLoad = options.shouldFallbackResumeToLoad ?? options.shouldFallback;
+  const canFallbackLoadToNew = options.shouldFallbackLoadToNew ?? options.shouldFallback;
+  const supportsLoad = options.supportsLoadSession !== false;
+
+  let expectReplay = true;
+  let aborted = true;
   try {
     options.onResumeStart?.();
     try {
@@ -128,17 +147,27 @@ export async function acpOpenSession<T = unknown>(
       };
       if (options.preferNativeResume) {
         try {
-          return (await channel.request(ACP_METHOD.sessionResume, params)) as T;
+          const resumed = await send(ACP_METHOD.sessionResume, params);
+          expectReplay = false;
+          aborted = false;
+          return resumed;
         } catch (error) {
-          if (options.shouldFallback && !options.shouldFallback(error)) throw error;
+          if (!supportsLoad) throw error;
+          if (canFallbackResumeToLoad && !canFallbackResumeToLoad(error)) throw error;
         }
       }
-      return (await channel.request(ACP_METHOD.sessionLoad, params)) as T;
+      if (!supportsLoad) {
+        throw new Error('ACP agent does not advertise session/load');
+      }
+      const loaded = await send(ACP_METHOD.sessionLoad, params);
+      expectReplay = true;
+      aborted = false;
+      return loaded;
     } finally {
-      options.onResumeEnd?.();
+      options.onResumeEnd?.({ expectReplay, aborted });
     }
   } catch (error) {
-    if (options.shouldFallback && !options.shouldFallback(error)) throw error;
+    if (canFallbackLoadToNew && !canFallbackLoadToNew(error)) throw error;
     if (options.onFallback) return options.onFallback(error, createFresh);
     return createFresh();
   }

@@ -1,6 +1,7 @@
 /**
  * rpcDeviceHandlers — 推送、用量、语音凭证、设备遥测、远程终端与投屏控制 RPC。
  */
+import { isCustomAcpEngine } from '@shared/engines';
 import { type SessionUsageCost, type UsageStatsQuery, type UsageStatsResult, type TurnUsageCostRequest, coerceEngineId } from '@shared/types';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import type { RemoteTerminalOpenResult, RemoteTerminalEntry, RemoteTurnUsageCost, RemotePushDeviceView, RemoteVisibilityResult, WebPushConfig, WebPushPayload, RemoteScreencastSubscribeResult, RemoteScreencastSnapshotResult, RemoteScreencastUnlockResult, RemoteToolActivitySnapshot } from '@shared/remote';
@@ -69,6 +70,7 @@ export function usageStats(host: RpcDeviceHost, params: Record<string, unknown>)
     throw new RemoteError(-32602, 'invalid_params: startTs/endTs');
   }
   const engine = params.engine == null || params.engine === '' ? undefined : coerceEngineId(str(params.engine, 'engine', 64));
+  if (engine && isCustomAcpEngine(engine)) throw new RemoteError(-32602, 'engine_unavailable');
   const query: UsageStatsQuery = { startTs, endTs, engine };
   return host.deps.sessions.usageStats(query);
 }

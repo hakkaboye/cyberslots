@@ -177,8 +177,9 @@ export function enginesWithSourceChanges(changed, knownEngines = undefined) {
     if (path.includes('/__fixtures__/') || path.includes('/fixtures/')) continue;
     const m = ENGINE_SOURCE_RE.exec(path);
     if (!m) continue;
-    const [, engine] = m;
-    if (knownEngines !== undefined && !knownEngines.has(engine)) continue;
+    const [, rawDir] = m;
+    if (knownEngines !== undefined && !knownEngines.has(rawDir)) continue;
+    const engine = rawDir === 'acp-custom' ? 'acp' : rawDir;
     const list = byEngine.get(engine) ?? [];
     list.push(path);
     byEngine.set(engine, list);
@@ -219,6 +220,7 @@ export function hasFixtureOrTest(changed, engine) {
     if (path.startsWith(`test/snapshots/${engine}/`)) return true;
     if (!TEST_FILE_RE.test(path)) return false;
     if (path.startsWith(`src/main/engine/${engine}/`)) return true;
+    if (engine === 'acp' && path.startsWith('src/main/engine/acp-custom/')) return true;
     if (path.startsWith('test/')) return pathHasEngineToken(path, engine);
     if (ENGINE_CROSS_LAYER_TEST_DIR_RE.test(path)) return pathHasEngineToken(path, engine);
     return false;
@@ -548,8 +550,35 @@ export function runSelftest() {
       'Commit C 显式豁免必须只放行 Commit C 自身',
     );
 
+    // 8) acp-custom 目录名归一为 acp 引擎键：裸改红 / 带目录内单测或 acp 快照绿
+    const acpKnown = new Set(['acp-custom']);
+    const acpBare = evaluate({
+      changed: ['src/main/engine/acp-custom/CustomAcpAdapter.ts'],
+      knownEngines: acpKnown,
+    });
+    assert(
+      acpBare.violations.length === 1 && acpBare.violations[0]?.engine === 'acp',
+      'acp-custom 裸改必须归一为 acp 并被拦截',
+    );
+    const acpWithDirTest = evaluate({
+      changed: [
+        'src/main/engine/acp-custom/CustomAcpAdapter.ts',
+        'src/main/engine/acp-custom/customHarness.test.ts',
+      ],
+      knownEngines: acpKnown,
+    });
+    assert(acpWithDirTest.violations.length === 0, 'acp-custom 目录内单测必须放行');
+    const acpWithSnapshot = evaluate({
+      changed: [
+        'src/main/engine/acp-custom/CustomAcpAdapter.ts',
+        'test/snapshots/acp/basic/wire.jsonl',
+      ],
+      knownEngines: acpKnown,
+    });
+    assert(acpWithSnapshot.violations.length === 0, 'test/snapshots/acp/ 快照必须放行 acp-custom');
+
     console.log(
-      'engine-fixture-guard selftest：7 组正/反例全部通过（裸改红 / 夹具绿 / 测试绿 / 豁免绿 / 共享件不报 / 基线棘轮 / 逐提交防累计窗口）',
+      'engine-fixture-guard selftest：8 组正/反例全部通过（裸改红 / 夹具绿 / 测试绿 / 豁免绿 / 共享件不报 / 基线棘轮 / 逐提交防累计窗口 / acp-custom 归一）',
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

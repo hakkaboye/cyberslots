@@ -13,6 +13,8 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
+import { stripUrlSecrets } from '@shared/errorDetail';
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { log } from '../log/logger';
 import type { CompatAuditEntry, CompatAuditKind, CompatAuditSnapshot, EngineId } from '@shared/types';
 
@@ -120,7 +122,10 @@ class CompatAudit {
       let sample: string | undefined;
       if (raw !== undefined) {
         sample = typeof raw === 'string' ? raw : JSON.stringify(raw);
-        if (sample && sample.length > SAMPLE_MAX_CHARS) sample = sample.slice(0, SAMPLE_MAX_CHARS) + '…';
+        if (sample) {
+          sample = maskSensitiveInlineText(stripUrlSecrets(sample));
+          if (sample.length > SAMPLE_MAX_CHARS) sample = sample.slice(0, SAMPLE_MAX_CHARS) + '…';
+        }
       }
       appendFileSync(targetFile, JSON.stringify({ ts, engine, kind, detail, sample }) + '\n', 'utf8');
     } catch (err) {

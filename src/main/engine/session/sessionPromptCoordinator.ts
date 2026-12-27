@@ -28,6 +28,7 @@ import {
   type UnifiedMessage,
   type WebDebugCard,
 } from '@shared/types';
+import { assertCustomAcpReadyForRuntime } from './sessionCustomAcpGuards';
 import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import { goalHasPendingWork } from '../../quitGuard';
@@ -760,6 +761,7 @@ export class SessionPromptCoordinator {
         ),
       );
     }
+    assertCustomAcpReadyForRuntime(s.meta, Boolean(s.adapter));
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId, signal));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);

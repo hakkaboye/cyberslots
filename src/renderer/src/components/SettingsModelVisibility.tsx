@@ -38,6 +38,7 @@ const CATALOG_META_BY_SOURCE: Record<EngineModelCatalogSource, CatalogMeta | und
   'omp-catalog': { error: (s) => s.ompCatalog?.error, retry: (s) => s.loadOmpCatalog },
   'pi-probe': { error: (s) => s.piCatalogError, retry: (s) => s.loadPiCatalog },
   'antigravity-probe': { error: (s) => s.antigravityCatalogError, retry: (s) => s.loadAntigravityCatalog },
+  'acp-custom': undefined,
 };
 
 /** 各引擎子页唯一的模型展示管理入口；目录、字段与增量写均走共享真源。 */

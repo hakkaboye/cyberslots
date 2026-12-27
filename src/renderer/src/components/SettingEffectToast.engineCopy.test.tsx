@@ -53,7 +53,7 @@ describe('SettingEffectToast 按引擎文案', () => {
     expect(text).not.toContain(zh.settingEffectPermCodex);
   });
 
-  it('八引擎各显其文案，且互不串台', () => {
+  it('九引擎各显其文案，且互不串台', () => {
     const expected: Array<[EngineId, string]> = [
       ['codex', zh.settingEffectPermCodex],
       ['opencode', zh.settingEffectPermOpencode],
@@ -63,6 +63,7 @@ describe('SettingEffectToast 按引擎文案', () => {
       ['dsh', zh.settingEffectPermDsh],
       ['pi', zh.settingEffectPermPi],
       ['antigravity', zh.settingEffectPermAntigravity],
+      ['acp', zh.settingEffectPermAcp],
     ];
     for (const [engine, copy] of expected) {
       const text = renderPermissionToast(engine);
@@ -99,9 +100,10 @@ describe('SettingEffectToast 按引擎文案', () => {
     expect(text).toContain(zh.settingEffectPermCodex);
   });
 
-  it('P2-5: permission 六种 timing（live / live-pending / omp-yolo / turn-end / next-turn / none）跨引擎与未知引擎均精确路由', () => {
+  it('P2-5: permission 七种 timing（live / live-allow-once / live-pending / omp-yolo / turn-end / next-turn / none）跨引擎与未知引擎均精确路由', () => {
     const timingCases = [
       ['brand-new-engine', 'live', zh.settingEffectPermLive],
+      ['acp', 'live-allow-once', zh.settingEffectPermAcp],
       ['opencode', 'live-pending', zh.settingEffectPermLivePending],
       ['omp', 'omp-yolo', zh.settingEffectPermOmpYolo],
       ['brand-new-engine', 'turn-end', zh.settingEffectPermTurnEnd],

@@ -64,6 +64,119 @@ export function acpToolStatus(status: unknown): ToolCallStatus | undefined {
   }
 }
 
+/** 含 canceled / cancelled 的扩展工具状态映射（通用自定义 ACP 使用，保持 acpToolStatus 既有契约不变）。 */
+export function acpToolStatusWithCanceled(status: unknown): ToolCallStatus | undefined {
+  if (status === 'canceled' || status === 'cancelled') return 'canceled';
+  return acpToolStatus(status);
+}
+
+export interface AcpExtractedDiff {
+  diff?: { path?: string; oldText?: string; newText?: string };
+  locations: string[];
+  extraText?: string;
+}
+
+/**
+ * 从 ACP `tool_call` / `tool_call_update` 的 `content[]` 提取 `diff` 块。
+ * 严格使用 `typeof v === 'string'`（保留新建文件的 `oldText: ""` 与删除文件的 `newText: ""`），
+ * 多文件 diff 时首项入 `diff`、其余折叠入 `extraText` 并汇总全部路径进 `locations`。
+ */
+export function extractAcpToolDiff(update: Record<string, unknown>): AcpExtractedDiff {
+  const locations: string[] = [];
+  if (!Array.isArray(update.content)) return { locations };
+  const diffs: Array<{ path?: string; oldText?: string; newText?: string }> = [];
+  for (const item of update.content) {
+    if (!isAcpRecord(item) || item.type !== 'diff') continue;
+    const path = typeof item.path === 'string' && item.path.length > 0 ? item.path : undefined;
+    const oldText = typeof item.oldText === 'string' ? item.oldText : undefined;
+    const newText = typeof item.newText === 'string' ? item.newText : undefined;
+    if (path === undefined && oldText === undefined && newText === undefined) continue;
+    if (path && !locations.includes(path)) locations.push(path);
+    diffs.push({
+      ...(path !== undefined ? { path } : {}),
+      ...(oldText !== undefined ? { oldText } : {}),
+      ...(newText !== undefined ? { newText } : {}),
+    });
+  }
+  if (diffs.length === 0) return { locations };
+  const primary = diffs[0]!;
+  if (diffs.length === 1) return { diff: primary, locations };
+  const extraParts = diffs.slice(1).map((d) => {
+    const header = d.path ? `[diff] ${d.path}` : '[diff]';
+    const body = d.newText ?? d.oldText ?? '';
+    return body ? `${header}\n${body}` : header;
+  });
+  return { diff: primary, locations, extraText: extraParts.join('\n\n') };
+}
+
+const RAW_OUTPUT_MAX_CHARS = 32_000;
+
+/**
+ * 从 ACP `tool_call` / `tool_call_update` 提取可展示输出文本（`content[]` 文本块 + `rawOutput` 兜底）。
+ * 严格以 `typeof v === 'string'` 判定，避免把非字符串或空对象误拼接。
+ */
+export function extractAcpRawOutputText(update: Record<string, unknown>): string | undefined {
+  const parts: string[] = [];
+  if (Array.isArray(update.content)) {
+    for (const item of update.content) {
+      if (!isAcpRecord(item)) continue;
+      if (item.type === 'content' && isAcpRecord(item.content)) {
+        const text = acpText(item.content);
+        if (text !== undefined && text.length > 0) parts.push(text);
+      } else if (item.type === 'text' && typeof item.text === 'string' && item.text.length > 0) {
+        parts.push(item.text);
+      } else if (item.type === 'resource' && isAcpRecord(item.resource) && typeof item.resource.text === 'string' && item.resource.text.length > 0) {
+        parts.push(item.resource.text);
+      }
+    }
+  }
+  if (parts.length === 0 && update.rawOutput !== undefined && update.rawOutput !== null) {
+    const raw = update.rawOutput;
+    if (typeof raw === 'string') {
+      if (raw.length > 0) parts.push(raw);
+    } else if (isAcpRecord(raw)) {
+      if (typeof raw.text === 'string' && raw.text.length > 0) parts.push(raw.text);
+      else if (typeof raw.output === 'string' && raw.output.length > 0) parts.push(raw.output);
+      else {
+        const stdout = typeof raw.stdout === 'string' ? raw.stdout : '';
+        const stderr = typeof raw.stderr === 'string' ? raw.stderr : '';
+        if (stdout || stderr) {
+          parts.push([stdout, stderr].filter(Boolean).join('\n'));
+        } else {
+          try {
+            const serialized = JSON.stringify(raw, null, 2);
+            if (serialized && serialized !== '{}') parts.push(serialized);
+          } catch {
+            /* ignore circular */
+          }
+        }
+      }
+    }
+  }
+  if (parts.length === 0) return undefined;
+  const joined = parts.join('\n');
+  return joined.length > RAW_OUTPUT_MAX_CHARS ? `${joined.slice(0, RAW_OUTPUT_MAX_CHARS)}\n…` : joined;
+}
+
+export function acpPermissionOptionsRaw(options: unknown): Array<PermissionOptionView & { rawKind?: string }> {
+  if (!Array.isArray(options)) return [];
+  const out: Array<PermissionOptionView & { rawKind?: string }> = [];
+  for (const option of options) {
+    if (!isAcpRecord(option)) continue;
+    const optionId = acpStr(option.optionId);
+    const name = acpStr(option.name);
+    if (!optionId || !name) continue;
+    const rawKind = acpStr(option.kind);
+    out.push({
+      optionId,
+      name,
+      kind: rawKind ?? 'allow_once',
+      ...(rawKind !== undefined ? { rawKind } : {}),
+      ...(acpStr(option.description) ? { description: acpStr(option.description) } : {}),
+    });
+  }
+  return out;
+}
 export function acpToolLocations(update: Record<string, unknown>): string[] | undefined {
   if (!Array.isArray(update.locations)) return undefined;
   const locations = update.locations

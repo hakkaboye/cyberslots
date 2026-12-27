@@ -79,6 +79,7 @@ const UNLOADED_COUNTS_AS_LOADING: Record<EngineModelCatalogSource, boolean> = {
   'antigravity-probe': false,
   'codex-config': false,
   'claude-aliases': false,
+  'acp-custom': false,
 };
 
 /** 穷举判断某引擎对应的异步模型目录当前是否仍在加载（未知引擎安全返回 false）。 */
@@ -88,7 +89,7 @@ export function isEngineCatalogLoading(
   opts?: IsEngineCatalogLoadingOptions,
 ): boolean {
   const source = engine ? engineManifest(engine)?.modelCatalogSource : undefined;
-  if (!source || source === 'claude-aliases') return false;
+  if (!source || source === 'claude-aliases' || source === 'acp-custom') return false;
   const entry = snapshot[source];
   if (!entry) return false;
   if (entry.loading) return true;

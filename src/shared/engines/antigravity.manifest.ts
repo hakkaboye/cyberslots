@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const ANTIGRAVITY_MANIFEST = {
   id: 'antigravity',
+  kind: 'builtin',
   label: 'Antigravity',
   shortLabel: 'Antigravity',
   tier: 1,

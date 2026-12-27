@@ -56,6 +56,7 @@ export function contextWindowForModel(
         globalCatalog: snap.codexCatalog,
       }).catalog.find((c) => c.slug === modelId)?.contextWindow,
     'claude-aliases': () => undefined,
+    'acp-custom': () => undefined,
   };
   return readers[source]();
 }

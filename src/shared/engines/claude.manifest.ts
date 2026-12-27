@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const CLAUDE_MANIFEST = {
   id: 'claude',
+  kind: 'builtin',
   label: 'Claude Code',
   shortLabel: 'Claude Code',
   tier: 1,

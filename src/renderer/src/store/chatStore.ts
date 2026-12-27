@@ -27,6 +27,7 @@ import { patchTurnRetryClear, reportContinueError, runCancelTurnRetry, runContin
 import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
+import { precheckCreateSessionTrust, requestSessionTrustIfApplicable } from './trustHelpers';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
@@ -392,6 +393,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       useTrustStore.getState().requestTrust({
         engine: res.untrusted.engine,
         cwd: res.untrusted.cwd,
+        ...(res.untrusted.profileId ? { profileId: res.untrusted.profileId } : {}),
         resume: () => void get().sessionWorkspaceUpdate(sessionId, members, opts),
       });
       return { deferred: true };
@@ -410,18 +412,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async createSession(req) {
-    // workspaceTrust 预查（主进程 create/startRuntime 还有硬卡口兜底）：未信任
-    // 不开引擎、不进 creating — 弹确认框，确认后 resume 重试本动作。
-    const trustWs = req.workspaceId ? get().settings?.workspaces.find((w) => w.id === req.workspaceId) : undefined;
-    const trustCwd = trustWs?.folders[0] ?? req.cwd ?? '';
-    // 自动信任开启时跳过预查 — 主进程卡口会静默落信任，不弹窗。
-    if (trustCwd && !get().settings?.workspaceAutoTrust) {
-      const chk = await window.cyberslots.trustCheck({ engine: req.engine, cwd: trustCwd }).catch(() => undefined);
-      if (chk && !chk.trusted) {
-        useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
-        return;
-      }
-    }
+    const trustCheck = await precheckCreateSessionTrust(req, get().settings, () => get().createSession(req));
+    if (trustCheck.deferred) return;
+    const { cwd: trustCwd, profileId: trustProfileId } = trustCheck;
     // 任何会话导航都退出赛马全屏视图（赛马继续后台跑，Composer 🏇 可回），
     // 否则 RaceView 压在 ChatView 上，侧栏点击看起来全部失灵。
     const raceStore = useRaceStore.getState();
@@ -438,7 +431,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
-          useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
+          useTrustStore.getState().requestTrust({
+            engine: req.engine,
+            cwd: trustCwd,
+            ...(trustProfileId ? { profileId: trustProfileId } : {}),
+            resume: () => get().createSession(req),
+          });
           return undefined;
         }
         rlog.error('chat', 'sessionCreate ipc failed', { engine: req.engine, cwd: req.cwd }, err);
@@ -1255,13 +1253,9 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
           // dispatch ack 的调用方必须知道「尚未投递」；steerQueued 会把恢复动作
           // 接回自身，避免这里吞掉信任等待并误删队列项。
           if (ack === 'dispatch') throw err;
-          if (m?.cwd) {
-            useTrustStore.getState().requestTrust({
-              engine: m.engine,
-              cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
-            });
-          }
+          requestSessionTrustIfApplicable(m, () =>
+            get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch, sessionLinks),
+          );
           errorHandled = true;
           return;
         }

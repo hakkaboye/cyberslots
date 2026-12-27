@@ -1160,8 +1160,8 @@ describe('codex 模型/模式热切（真实 app-server 子进程）', () => {
   });
 });
 
-describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
-  it('显式锁定全 8 引擎的 hot / next-turn 口径（与双端 SettingEffectToast / ModelEffortPicker 同源）', () => {
+describe('MODEL_SWITCH_EFFECT 全引擎真源全量锁定', () => {
+  it('显式锁定全引擎的 hot / next-turn 口径（与双端 SettingEffectToast / ModelEffortPicker 同源）', () => {
     const expected: Record<EngineId, 'hot' | 'next-turn'> = {
       claude: 'hot',
       omp: 'hot',
@@ -1171,6 +1171,7 @@ describe('MODEL_SWITCH_EFFECT 8 引擎真源全量锁定', () => {
       codex: 'next-turn',
       opencode: 'hot',
       dsh: 'hot',
+      acp: 'next-turn',
     };
     expect(Object.keys(MODEL_SWITCH_EFFECT).sort()).toEqual([...ENGINE_IDS].sort());
     expect(MODEL_SWITCH_EFFECT).toEqual(expected);

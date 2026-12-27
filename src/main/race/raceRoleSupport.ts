@@ -1,3 +1,4 @@
+import { isCustomAcpEngine } from '@shared/engines';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, type SteerCancelResult } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
@@ -113,9 +114,9 @@ export function normalizeRaceRoleConfig(role: RaceRole, cfg: RaceRoleConfig): Ra
     log.warn('race', 'legacy omp-rpc engine normalized to omp', { role });
     return { ...cfg, engine: 'omp' };
   }
-  if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
+  if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine) || isCustomAcpEngine(engine)) {
     throw new Error(
-      L(`未知引擎: ${String(engine)}（角色 ${role}）`, `Unknown engine: ${String(engine)} (role ${role})`),
+      L(`不支持或未知引擎: ${String(engine)}（角色 ${role}）`, `Unsupported or unknown engine: ${String(engine)} (role ${role})`),
     );
   }
   return cfg;

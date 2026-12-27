@@ -3,6 +3,8 @@ import { isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isSafeCronTaskId } from '@shared/cronTaskId';
+import { CUSTOM_ACP_CHAT_ONLY_CWD } from '@shared/customAcp';
+import { isCustomAcpEngine } from '@shared/engines';
 import { IPC } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 
@@ -686,7 +688,8 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     return;
   }
   if (channel === IPC.trustCheck || channel === IPC.trustConfirm) {
-    const req = args[0] as { cwd?: unknown } | undefined;
+    const req = args[0] as { engine?: string; cwd?: unknown } | undefined;
+    if (isCustomAcpEngine(req?.engine) && req?.cwd === CUSTOM_ACP_CHAT_ONLY_CWD) return;
     requireSandboxPath(channel, req?.cwd);
     return;
   }

@@ -81,6 +81,11 @@ const ENGINE_SCENARIOS: Readonly<Record<EngineId, readonly BgScenarioStep[]>> = 
     { op: 'settle', key: 'pi-1', onUnderflow: 'ignore' },
     { op: 'rollback' },
   ],
+  acp: [
+    { op: 'register', key: 'acp-1', title: 'unnamed' },
+    { op: 'settle', key: 'acp-1', onUnderflow: 'ignore' },
+    { op: 'rollback' },
+  ],
 };
 
 function stepToEvidence(step: BgScenarioStep, nowMs: number): BackgroundEvidence | undefined {
@@ -121,7 +126,7 @@ function stepToEvidence(step: BgScenarioStep, nowMs: number): BackgroundEvidence
 describe('K1 BackgroundLedger v2 shadow parity across all 8 engines', () => {
   it('produces 0 mismatches between runtime BackgroundLedger(profile) and pure reduceBackgroundKernel', () => {
     const engineIds = Object.keys(ENGINE_PLUGINS) as EngineId[];
-    expect(engineIds).toHaveLength(8);
+    expect(engineIds).toHaveLength(9);
 
     for (const engine of engineIds) {
       const resolved = resolvePluginProtocolProfile(engine)!;

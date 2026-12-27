@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ENGINE_IDS } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import type { EngineConfigsSnapshot } from '@shared/types';
 import { createFakeEngineConfigsSnapshot } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { createEngineProbeStore, engineConfigProbeKey, engineProbeStore } from './engineProbeStore';
@@ -67,7 +67,7 @@ describe('engineProbeStore', () => {
     expect(store.getFullSnapshot('full', { configKey: fastKey })).toBeUndefined();
 
     store.invalidateTier('fast');
-    for (const id of ENGINE_IDS) {
+    for (const id of BUILT_IN_ENGINE_IDS) {
       expect(store.getCell('fast', id)).toBeUndefined();
       expect(store.getCell('full', id)).toBeDefined();
     }
@@ -146,7 +146,7 @@ describe('engineProbeStore', () => {
     const batchRes = await pBatch;
     expect(batchRes.snap.codex.version).toBe('1.0.old');
     expect(batchRes.committedEngines).not.toContain('codex');
-    expect(batchRes.committedEngines).toHaveLength(ENGINE_IDS.length - 1);
+    expect(batchRes.committedEngines).toHaveLength(BUILT_IN_ENGINE_IDS.length - 1);
     expect(onSettled).toHaveBeenCalledTimes(1);
     expect(onSettled.mock.calls[0]![0].currentEngines).not.toContain('codex');
 

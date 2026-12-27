@@ -236,7 +236,7 @@ function normalizeMessageParams(value: unknown): Record<string, string | number>
  * 无用，而「哪个键名算敏感」的判定总有漏网；整段剥掉是更安全的默认。
  * 只脱敏 URL 部分，不动正文其余内容。
  */
-function stripUrlSecrets(text: string): string {
+export function stripUrlSecrets(text: string): string {
   // ⚠ **scheme 长度必须有上界**（`{0,31}`）：无上界时 `[a-z][a-z0-9+.-]*` 会在长
   // 小写/数字串上先贪婪吃到尾、再逐字符回退找 `://`，每个起点 O(n) → 整体 O(n²)。
   // 实测（对抗审核）：40k 字符 2.8s、100KB minified JSON **17.6s** —— 而脱敏跑在

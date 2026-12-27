@@ -1,0 +1,1018 @@
+/**
+ * customAcpProfileStore — 通用自定义 ACP 引擎隔离侧车存储（`userData/custom-acp-profiles.json`）。
+ *
+ * 安全与兼容红线：
+ * 1. 与 `settings.json` / `SCHEMA_VERSION` 完全隔离，降级 1.3.3 零损坏；
+ * 2. POSIX 强制 `0o600` 原子写，拒绝 symlink 与非 regular file；损坏或来自更新版本的文件只读留证，永不静默覆写；
+ * 3. `load()` 阶段绝不调用 `safeStorage.decryptString()`（防 macOS Keychain 启动弹窗），仅在 spawn/probe 时惰性解密，失败即 fail-closed；
+ * 4. 信任记录按 `(profileId, realPath, cwdKey)` 隔离存在本文件（绝不写入全局 `trusted-dirs.json`），修改可执行路径自动失效；
+ * 5. 单异步互斥队列串行化所有写操作，杜绝并发覆盖。
+ */
+
+import { app, safeStorage } from 'electron';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
+
+import {
+  CUSTOM_ACP_CHAT_ONLY_CWD,
+  findSensitiveCustomAcpArg,
+  isForbiddenCustomAcpEnvKey,
+  isValidCustomAcpProfileId,
+  normalizeCustomAcpIcon,
+  normalizeGroupAnchor,
+  slugifyCustomAcpProfileId,
+  type AcpAggregateConfigSnapshot,
+  type AdminCustomAcpProfile,
+  type AdminCustomAcpProfileInput,
+  type AdminCustomAcpStoreSnapshot,
+  type CustomAcpConfigFingerprint,
+  type CustomAcpGroupAnchor,
+  type CustomAcpProbeResult,
+  type CustomAcpProfileIcon,
+  type CustomAcpProfileId,
+  type CustomAcpProfileStatus,
+  type CustomAcpTrustSummary,
+  type PublicCustomAcpProfile,
+} from '@shared/customAcp';
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { stripUrlSecrets } from '@shared/errorDetail';
+import { log } from '../log/logger';
+import {
+  isBareCommand,
+  isExecutableFile,
+  isUncPath,
+  resolveCliEntry,
+  resolveCommandOnPath,
+  stripSurroundingQuotes,
+  type ResolvedCliEntry,
+} from '../platform/cliExecutable';
+import { reportPersistError, retainCorruptCopy, writeJsonAtomic, writeJsonAtomicSync } from '../util/atomicFile';
+import { isPathWithin, pathKeyOf } from '../util/pathFlavor';
+
+export const CUSTOM_ACP_STORE_FILENAME = 'custom-acp-profiles.json';
+const STORE_VERSION = 1;
+const MAX_PROFILES = 32;
+const MAX_LABEL_LEN = 80;
+const MAX_ARGS_COUNT = 64;
+const MAX_ARG_LEN = 2048;
+const MAX_ENV_ENTRIES = 64;
+const MAX_SYSTEM_PROMPT_LEN = 16_000;
+const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
+
+interface PersistedProbeSummary {
+  status: CustomAcpProfileStatus;
+  checkedAt: number;
+  error?: string;
+  protocolVersion?: number;
+  agentName?: string;
+  agentVersion?: string;
+  supportsLoadSession?: boolean;
+  supportsResumeSession?: boolean;
+  supportsImagePrompt?: boolean;
+}
+
+interface PersistedCustomAcpProfile {
+  id: CustomAcpProfileId;
+  label: string;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  encEnv?: Record<string, string>;
+  systemPrompt?: string;
+  icon?: CustomAcpProfileIcon;
+  configRevision: number;
+  needsRebind?: boolean;
+  lastProbe?: PersistedProbeSummary;
+}
+
+interface PersistedTrustGrant {
+  profileId: CustomAcpProfileId;
+  realPath: string;
+  cwdKey: string;
+  grantedAt: number;
+}
+
+interface PersistedCustomAcpStoreFile {
+  version: 1;
+  groupAnchor: CustomAcpGroupAnchor;
+  /** 用 safeStorage 加密的 32 字节 HMAC 密钥（用于跨重启稳定的 configFingerprint；绝不在 load() 解密）。 */
+  encFingerprintKey?: string;
+  profiles: PersistedCustomAcpProfile[];
+  trustedGrants: PersistedTrustGrant[];
+}
+
+export interface SafeStoragePort {
+  isEncryptionAvailable(): boolean;
+  encryptString(plainText: string): Buffer;
+  decryptString(encrypted: Buffer): string;
+}
+
+export interface CustomAcpProfileStoreOptions {
+  dataDir?: () => string;
+  safeStorage?: SafeStoragePort;
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  nodeRuntime?: string;
+}
+
+export interface ResolvedCustomAcpSpawn {
+  ok: true;
+  profile: AdminCustomAcpProfile;
+  spawnSpec: ResolvedCliEntry;
+  realPath: string;
+  decryptedEnv: Record<string, string>;
+  systemPrompt?: string;
+  configFingerprint: CustomAcpConfigFingerprint;
+  usesElectronNode: boolean;
+}
+
+export interface FailedCustomAcpSpawn {
+  ok: false;
+  code: 'deleted' | 'disabled' | 'needs-rebind' | 'not-found' | 'spawn-failed';
+  message: string;
+}
+
+export type ResolveCustomAcpSpawnResult = ResolvedCustomAcpSpawn | FailedCustomAcpSpawn;
+
+function defaultSafeStoragePort(): SafeStoragePort {
+  return {
+    isEncryptionAvailable: () => {
+      try {
+        return typeof safeStorage?.isEncryptionAvailable === 'function' && safeStorage.isEncryptionAvailable();
+      } catch {
+        return false;
+      }
+    },
+    encryptString: (plainText) => safeStorage.encryptString(plainText),
+    decryptString: (encrypted) => safeStorage.decryptString(encrypted),
+  };
+}
+
+function defaultDataDir(): string {
+  return app.getPath('userData');
+}
+
+function normalizeTrustCwdKey(cwd: string): string {
+  const trimmed = cwd.trim();
+  if (!trimmed || trimmed === CUSTOM_ACP_CHAT_ONLY_CWD) return CUSTOM_ACP_CHAT_ONLY_CWD;
+  return pathKeyOf(trimmed);
+}
+
+function canonicalNativeRealpath(filePath: string): string {
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(filePath) : realpathSync(filePath);
+  } catch {
+    return filePath;
+  }
+}
+
+function scrubDisplayText(text: string): string {
+  return maskSensitiveInlineText(stripUrlSecrets(text));
+}
+
+function emptyStoreFile(): PersistedCustomAcpStoreFile {
+  return {
+    version: STORE_VERSION,
+    groupAnchor: {},
+    profiles: [],
+    trustedGrants: [],
+  };
+}
+
+function assertRegularFileOrMissing(filePath: string): 'missing' | 'regular' {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new Error(`Refusing non-regular or symlink store file: ${filePath}`);
+    }
+    return 'regular';
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing';
+    throw err;
+  }
+}
+
+function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!isValidCustomAcpProfileId(r.id)) return undefined;
+  const label = typeof r.label === 'string' ? r.label.trim().slice(0, MAX_LABEL_LEN) : '';
+  const command = typeof r.command === 'string' ? r.command.trim() : '';
+  if (!label || !command) return undefined;
+  const args = Array.isArray(r.args)
+    ? r.args.filter((a): a is string => typeof a === 'string').slice(0, MAX_ARGS_COUNT)
+    : [];
+  let encEnv: Record<string, string> | undefined;
+  if (r.encEnv && typeof r.encEnv === 'object' && !Array.isArray(r.encEnv)) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(r.encEnv as Record<string, unknown>)) {
+      if (ENV_KEY_RE.test(k) && !isForbiddenCustomAcpEnvKey(k) && typeof v === 'string' && v.length > 0) {
+        out[k] = v;
+      }
+    }
+    if (Object.keys(out).length > 0) encEnv = out;
+  }
+  const systemPrompt =
+    typeof r.systemPrompt === 'string' && r.systemPrompt.trim()
+      ? r.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LEN)
+      : undefined;
+  const icon = normalizeCustomAcpIcon(r.icon as CustomAcpProfileIcon | undefined, r.id, label);
+  const configRevision =
+    typeof r.configRevision === 'number' && Number.isInteger(r.configRevision) && r.configRevision >= 1
+      ? r.configRevision
+      : 1;
+  const needsRebind = r.needsRebind === true ? true : undefined;
+  let lastProbe: PersistedProbeSummary | undefined;
+  if (r.lastProbe && typeof r.lastProbe === 'object' && !Array.isArray(r.lastProbe)) {
+    const lp = r.lastProbe as Record<string, unknown>;
+    if (typeof lp.status === 'string' && typeof lp.checkedAt === 'number' && Number.isFinite(lp.checkedAt)) {
+      lastProbe = {
+        status: lp.status as CustomAcpProfileStatus,
+        checkedAt: lp.checkedAt,
+        ...(typeof lp.error === 'string' ? { error: lp.error } : {}),
+        ...(typeof lp.protocolVersion === 'number' ? { protocolVersion: lp.protocolVersion } : {}),
+        ...(typeof lp.agentName === 'string' ? { agentName: lp.agentName } : {}),
+        ...(typeof lp.agentVersion === 'string' ? { agentVersion: lp.agentVersion } : {}),
+        ...(typeof lp.supportsLoadSession === 'boolean' ? { supportsLoadSession: lp.supportsLoadSession } : {}),
+        ...(typeof lp.supportsResumeSession === 'boolean' ? { supportsResumeSession: lp.supportsResumeSession } : {}),
+        ...(typeof lp.supportsImagePrompt === 'boolean' ? { supportsImagePrompt: lp.supportsImagePrompt } : {}),
+      };
+    }
+  }
+  return {
+    id: r.id,
+    label,
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
+    command,
+    args,
+    ...(encEnv ? { encEnv } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
+    icon,
+    configRevision,
+    ...(needsRebind ? { needsRebind } : {}),
+    ...(lastProbe ? { lastProbe } : {}),
+  };
+}
+
+function sanitizePersistedGrant(raw: unknown): PersistedTrustGrant | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  if (!isValidCustomAcpProfileId(r.profileId)) return undefined;
+  if (typeof r.realPath !== 'string' || !r.realPath.trim()) return undefined;
+  if (typeof r.cwdKey !== 'string' || !r.cwdKey.trim()) return undefined;
+  return {
+    profileId: r.profileId,
+    realPath: r.realPath,
+    cwdKey: r.cwdKey,
+    grantedAt: typeof r.grantedAt === 'number' && Number.isFinite(r.grantedAt) ? r.grantedAt : Date.now(),
+  };
+}
+
+export class CustomAcpProfileStore {
+  private readonly getDataDir: () => string;
+  private readonly crypto: SafeStoragePort;
+  private readonly platform: NodeJS.Platform;
+  private readonly baseEnv: () => NodeJS.ProcessEnv;
+  private readonly nodeRuntime?: string;
+
+  private loaded = false;
+  private storeCorrupt = false;
+  private revision = 0;
+  private state: PersistedCustomAcpStoreFile = emptyStoreFile();
+  private mutex: Promise<void> = Promise.resolve();
+  private readonly listeners = new Set<(snapshot: AdminCustomAcpStoreSnapshot) => void>();
+
+  private readonly bootId = randomUUID();
+  private readonly ephemeralKey = randomBytes(32);
+  private cachedFingerprintKey: Buffer | undefined;
+
+  constructor(opts: CustomAcpProfileStoreOptions = {}) {
+    this.getDataDir = opts.dataDir ?? defaultDataDir;
+    this.crypto = opts.safeStorage ?? defaultSafeStoragePort();
+    this.platform = opts.platform ?? process.platform;
+    this.baseEnv = () => opts.env ?? process.env;
+    this.nodeRuntime = opts.nodeRuntime;
+  }
+
+  filePath(): string {
+    return join(this.getDataDir(), CUSTOM_ACP_STORE_FILENAME);
+  }
+
+  /** 必须在 `app.whenReady()` 之后、`SessionManager` 构造之前调用；绝不解密 `encEnv`。 */
+  load(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    this.storeCorrupt = false;
+    const file = this.filePath();
+    let kind: 'missing' | 'regular';
+    try {
+      kind = assertRegularFileOrMissing(file);
+    } catch (err) {
+      this.storeCorrupt = true;
+      this.state = emptyStoreFile();
+      log.warn('custom-acp', 'store file rejected (symlink or non-regular)', { file }, err instanceof Error ? err : undefined);
+      return;
+    }
+    if (kind === 'missing') {
+      this.state = emptyStoreFile();
+      return;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(file, 'utf8'));
+    } catch (err) {
+      this.storeCorrupt = true;
+      this.state = emptyStoreFile();
+      retainCorruptCopy(file);
+      log.warn('custom-acp', 'store JSON parse failed; preserving file read-only', { file }, err instanceof Error ? err : undefined);
+      return;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      this.storeCorrupt = true;
+      this.state = emptyStoreFile();
+      retainCorruptCopy(file);
+      log.warn('custom-acp', 'store root must be JSON object; preserving file read-only', { file });
+      return;
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj.version !== STORE_VERSION) {
+      this.storeCorrupt = true;
+      this.state = emptyStoreFile();
+      log.warn('custom-acp', 'store version unsupported; preserving file read-only', { file, version: obj.version });
+      return;
+    }
+    const seen = new Set<string>();
+    const profiles: PersistedCustomAcpProfile[] = [];
+    if (Array.isArray(obj.profiles)) {
+      for (const entry of obj.profiles) {
+        const clean = sanitizePersistedProfile(entry);
+        if (!clean || seen.has(clean.id)) continue;
+        seen.add(clean.id);
+        profiles.push(clean);
+      }
+    }
+    const trustedGrants: PersistedTrustGrant[] = [];
+    if (Array.isArray(obj.trustedGrants)) {
+      for (const entry of obj.trustedGrants) {
+        const clean = sanitizePersistedGrant(entry);
+        if (!clean) continue;
+        if (!seen.has(clean.profileId)) continue;
+        trustedGrants.push(clean);
+      }
+    }
+    const groupAnchor = normalizeGroupAnchor(obj.groupAnchor as CustomAcpGroupAnchor | undefined);
+    const encFingerprintKey = typeof obj.encFingerprintKey === 'string' && obj.encFingerprintKey.length > 0
+      ? obj.encFingerprintKey
+      : undefined;
+    this.state = {
+      version: STORE_VERSION,
+      groupAnchor,
+      ...(encFingerprintKey ? { encFingerprintKey } : {}),
+      profiles,
+      trustedGrants,
+    };
+  }
+
+  private ensureLoaded(): void {
+    if (!this.loaded) this.load();
+  }
+
+  private withMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutex.then(fn, fn);
+    this.mutex = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async persistLocked(): Promise<void> {
+    if (this.storeCorrupt) {
+      throw new Error('Custom ACP profile store is corrupt or from a newer version; writes are blocked to protect existing data.');
+    }
+    const file = this.filePath();
+    assertRegularFileOrMissing(file);
+    mkdirSync(dirname(file), { recursive: true });
+    try {
+      await writeJsonAtomic(file, this.state, { mode: 0o600 });
+    } catch (err) {
+      reportPersistError('custom-acp', file, err);
+      throw err;
+    }
+  }
+
+  onChange(listener: (snapshot: AdminCustomAcpStoreSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notifyChanged(): void {
+    this.revision += 1;
+    const snap = this.getAdminSnapshot();
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(snap);
+      } catch (err) {
+        log.warn('custom-acp', 'store change listener threw', undefined, err instanceof Error ? err : undefined);
+      }
+    }
+  }
+
+  private effectiveStatus(profile: PersistedCustomAcpProfile): CustomAcpProfileStatus {
+    if (!profile.enabled) return 'disabled';
+    if (profile.needsRebind) return 'needs-rebind';
+    return profile.lastProbe?.status ?? 'unverified';
+  }
+
+  private toAdminProfile(profile: PersistedCustomAcpProfile): AdminCustomAcpProfile {
+    const envMeta = Object.keys(profile.encEnv ?? {})
+      .sort()
+      .map((key) => ({ key, isSet: true }));
+    return {
+      id: profile.id,
+      label: profile.label,
+      enabled: profile.enabled,
+      command: profile.command,
+      args: [...profile.args],
+      envMeta,
+      ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
+      icon: normalizeCustomAcpIcon(profile.icon, profile.id, profile.label),
+      configRevision: profile.configRevision,
+      status: this.effectiveStatus(profile),
+      ...(profile.lastProbe?.error ? { lastError: profile.lastProbe.error } : {}),
+      ...(profile.lastProbe?.checkedAt ? { lastCheckedAt: profile.lastProbe.checkedAt } : {}),
+      ...(profile.needsRebind ? { needsRebind: true } : {}),
+    };
+  }
+
+  private toPublicProfile(profile: PersistedCustomAcpProfile): PublicCustomAcpProfile {
+    return {
+      id: profile.id,
+      label: profile.label,
+      enabled: profile.enabled,
+      icon: normalizeCustomAcpIcon(profile.icon, profile.id, profile.label),
+      configRevision: profile.configRevision,
+      status: this.effectiveStatus(profile),
+    };
+  }
+
+  isEncryptionAvailable(): boolean {
+    return this.crypto.isEncryptionAvailable();
+  }
+
+  getAdminSnapshot(): AdminCustomAcpStoreSnapshot {
+    this.ensureLoaded();
+    return {
+      profiles: this.state.profiles.map((p) => this.toAdminProfile(p)),
+      groupAnchor: { ...this.state.groupAnchor },
+      encryptionAvailable: this.isEncryptionAvailable(),
+      ...(this.storeCorrupt ? { storeCorrupt: true } : {}),
+    };
+  }
+
+  getPublicProfiles(): PublicCustomAcpProfile[] {
+    this.ensureLoaded();
+    return this.state.profiles.map((p) => this.toPublicProfile(p));
+  }
+
+  getProfile(id: string | undefined): AdminCustomAcpProfile | undefined {
+    this.ensureLoaded();
+    if (!id) return undefined;
+    const hit = this.state.profiles.find((p) => p.id === id);
+    return hit ? this.toAdminProfile(hit) : undefined;
+  }
+
+  getAggregateSnapshot(): AcpAggregateConfigSnapshot {
+    this.ensureLoaded();
+    const enabled = this.state.profiles.filter((p) => p.enabled && !p.needsRebind);
+    return {
+      installed: enabled.length > 0,
+      profileCount: this.state.profiles.length,
+      availableProfileCount: enabled.length,
+      revision: this.revision,
+    };
+  }
+
+  /** 判定目标配置当前是否可运行（不触发解密）。 */
+  getTargetState(profileId: string | undefined): 'active' | 'disabled' | 'deleted' | 'needs-rebind' {
+    this.ensureLoaded();
+    if (!profileId) return 'deleted';
+    const hit = this.state.profiles.find((p) => p.id === profileId);
+    if (!hit) return 'deleted';
+    if (!hit.enabled) return 'disabled';
+    if (hit.needsRebind) return 'needs-rebind';
+    return 'active';
+  }
+
+  async upsert(input: AdminCustomAcpProfileInput): Promise<AdminCustomAcpStoreSnapshot> {
+    this.ensureLoaded();
+    return this.withMutex(async () => {
+      if (this.storeCorrupt) {
+        throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
+      }
+      const label = typeof input.label === 'string' ? input.label.trim() : '';
+      if (!label || label.length > MAX_LABEL_LEN) {
+        throw new Error(`Display name must be 1–${MAX_LABEL_LEN} characters.`);
+      }
+      const command = stripSurroundingQuotes(typeof input.command === 'string' ? input.command : '');
+      if (!command || command.includes('\0')) {
+        throw new Error('Executable path is required and must not contain NUL characters.');
+      }
+      if (isUncPath(command)) {
+        throw new Error('Network UNC executable paths are not allowed for custom ACP engines.');
+      }
+      const rawArgs = Array.isArray(input.args) ? input.args : [];
+      if (rawArgs.length > MAX_ARGS_COUNT) {
+        throw new Error(`At most ${MAX_ARGS_COUNT} arguments are allowed.`);
+      }
+      const args: string[] = [];
+      for (const rawArg of rawArgs) {
+        if (typeof rawArg !== 'string' || rawArg.includes('\0') || rawArg.length > MAX_ARG_LEN) {
+          throw new Error('Arguments must be valid strings without NUL characters.');
+        }
+        const trimmed = rawArg.trim();
+        if (trimmed) args.push(trimmed);
+      }
+      const sensitiveFlag = findSensitiveCustomAcpArg(args);
+      if (sensitiveFlag) {
+        throw new Error(
+          `Sensitive CLI flag "${sensitiveFlag}" is not allowed in arguments; store secrets in encrypted environment variables instead.`,
+        );
+      }
+      const systemPrompt =
+        typeof input.systemPrompt === 'string' && input.systemPrompt.trim()
+          ? input.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LEN)
+          : undefined;
+
+      const existingIdx = input.id ? this.state.profiles.findIndex((p) => p.id === input.id) : -1;
+      const existing = existingIdx >= 0 ? this.state.profiles[existingIdx] : undefined;
+
+      let id: CustomAcpProfileId;
+      if (existing) {
+        id = existing.id;
+      } else {
+        if (this.state.profiles.length >= MAX_PROFILES) {
+          throw new Error(`At most ${MAX_PROFILES} custom ACP profiles are supported.`);
+        }
+        if (input.id !== undefined && input.id.trim() !== '') {
+          const requested = input.id.trim();
+          if (!isValidCustomAcpProfileId(requested)) {
+            throw new Error(`Invalid or reserved custom ACP profile ID: ${requested}`);
+          }
+          if (this.state.profiles.some((p) => p.id === requested)) {
+            throw new Error(`Custom ACP profile ID already exists: ${requested}`);
+          }
+          id = requested;
+        } else {
+          id = slugifyCustomAcpProfileId(label, new Set(this.state.profiles.map((p) => p.id)));
+        }
+      }
+
+      const nextEncEnv: Record<string, string> = { ...(existing?.encEnv ?? {}) };
+      let envChanged = false;
+      if (input.envPatch?.remove?.length) {
+        for (const rawKey of input.envPatch.remove) {
+          const k = rawKey.trim();
+          if (k in nextEncEnv) {
+            delete nextEncEnv[k];
+            envChanged = true;
+          }
+        }
+      }
+      if (input.envPatch?.set && Object.keys(input.envPatch.set).length > 0) {
+        if (!this.isEncryptionAvailable()) {
+          throw new Error('OS secure storage (safeStorage) is unavailable; cannot save encrypted environment variables.');
+        }
+        for (const [rawKey, rawVal] of Object.entries(input.envPatch.set)) {
+          const k = rawKey.trim();
+          if (!ENV_KEY_RE.test(k)) {
+            throw new Error(`Invalid environment variable name: ${k}`);
+          }
+          if (isForbiddenCustomAcpEnvKey(k)) {
+            throw new Error(`Environment variable "${k}" is forbidden for custom ACP security.`);
+          }
+          if (typeof rawVal !== 'string' || rawVal.includes('\0')) {
+            throw new Error(`Invalid value for environment variable "${k}".`);
+          }
+          nextEncEnv[k] = this.crypto.encryptString(rawVal).toString('base64');
+          envChanged = true;
+        }
+      }
+      if (Object.keys(nextEncEnv).length > MAX_ENV_ENTRIES) {
+        throw new Error(`At most ${MAX_ENV_ENTRIES} environment variables are allowed per profile.`);
+      }
+
+      const commandChanged = !existing || existing.command !== command;
+      const argsChanged =
+        !existing || existing.args.length !== args.length || existing.args.some((a, i) => a !== args[i]);
+      const promptChanged = !existing || (existing.systemPrompt ?? '') !== (systemPrompt ?? '');
+      const execConfigChanged = commandChanged || argsChanged || envChanged || promptChanged;
+
+      const nextProfile: PersistedCustomAcpProfile = {
+        id,
+        label,
+        enabled: Boolean(input.enabled),
+        command,
+        args,
+        ...(Object.keys(nextEncEnv).length > 0 ? { encEnv: nextEncEnv } : {}),
+        ...(systemPrompt ? { systemPrompt } : {}),
+        icon: normalizeCustomAcpIcon(input.icon ?? existing?.icon, id, label),
+        configRevision: existing ? (execConfigChanged ? existing.configRevision + 1 : existing.configRevision) : 1,
+        // 重新保存配置（尤其更新路径）时清除 needsRebind；若修改执行配置则清掉旧探针结果。
+        ...(execConfigChanged ? {} : existing?.lastProbe ? { lastProbe: existing.lastProbe } : {}),
+      };
+
+      if (existingIdx >= 0) {
+        this.state.profiles[existingIdx] = nextProfile;
+      } else {
+        this.state.profiles.push(nextProfile);
+      }
+
+      // 若 command 变更，清掉旧路径关联的信任（保留不同 profile 的记录）。
+      if (existing && commandChanged) {
+        const nextReal = this.resolveExecutablePathOnly(command);
+        const nextRealKey = nextReal ? pathKeyOf(nextReal.realPath) : undefined;
+        this.state.trustedGrants = this.state.trustedGrants.filter(
+          (g) => g.profileId !== id || (nextRealKey !== undefined && pathKeyOf(g.realPath) === nextRealKey),
+        );
+      }
+
+      await this.persistLocked();
+      this.notifyChanged();
+      return this.getAdminSnapshot();
+    });
+  }
+
+  async delete(id: string): Promise<AdminCustomAcpStoreSnapshot> {
+    this.ensureLoaded();
+    return this.withMutex(async () => {
+      if (this.storeCorrupt) {
+        throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
+      }
+      const before = this.state.profiles.length;
+      this.state.profiles = this.state.profiles.filter((p) => p.id !== id);
+      this.state.trustedGrants = this.state.trustedGrants.filter((g) => g.profileId !== id);
+      if (this.state.profiles.length !== before) {
+        await this.persistLocked();
+        this.notifyChanged();
+      }
+      return this.getAdminSnapshot();
+    });
+  }
+
+  async reorder(ids: string[]): Promise<AdminCustomAcpStoreSnapshot> {
+    this.ensureLoaded();
+    return this.withMutex(async () => {
+      if (this.storeCorrupt) {
+        throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
+      }
+      const byId = new Map(this.state.profiles.map((p) => [p.id, p]));
+      const next: PersistedCustomAcpProfile[] = [];
+      for (const id of ids) {
+        const hit = byId.get(id);
+        if (hit) {
+          next.push(hit);
+          byId.delete(id);
+        }
+      }
+      for (const rest of byId.values()) next.push(rest);
+      this.state.profiles = next;
+      await this.persistLocked();
+      this.notifyChanged();
+      return this.getAdminSnapshot();
+    });
+  }
+
+  async setGroupAnchor(anchor: CustomAcpGroupAnchor): Promise<AdminCustomAcpStoreSnapshot> {
+    this.ensureLoaded();
+    return this.withMutex(async () => {
+      if (this.storeCorrupt) {
+        throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
+      }
+      this.state.groupAnchor = normalizeGroupAnchor(anchor);
+      await this.persistLocked();
+      this.notifyChanged();
+      return this.getAdminSnapshot();
+    });
+  }
+
+  async updateProbeResult(result: CustomAcpProbeResult): Promise<void> {
+    this.ensureLoaded();
+    await this.withMutex(async () => {
+      if (this.storeCorrupt) return;
+      const hit = this.state.profiles.find((p) => p.id === result.profileId);
+      if (!hit) return;
+      hit.lastProbe = {
+        status: result.status,
+        checkedAt: result.checkedAt,
+        ...(result.error ? { error: scrubDisplayText(result.error).slice(0, 600) } : {}),
+        ...(result.protocolVersion !== undefined ? { protocolVersion: result.protocolVersion } : {}),
+        ...(result.agentName ? { agentName: result.agentName.slice(0, 120) } : {}),
+        ...(result.agentVersion ? { agentVersion: result.agentVersion.slice(0, 64) } : {}),
+        ...(result.supportsLoadSession !== undefined ? { supportsLoadSession: result.supportsLoadSession } : {}),
+        ...(result.supportsResumeSession !== undefined ? { supportsResumeSession: result.supportsResumeSession } : {}),
+        ...(result.supportsImagePrompt !== undefined ? { supportsImagePrompt: result.supportsImagePrompt } : {}),
+      };
+      await this.persistLocked();
+      this.notifyChanged();
+    });
+  }
+
+  /** 解析可执行文件但不解密 env（供信任校验与状态展示使用）。 */
+  private resolveExecutablePathOnly(
+    rawCommand: string,
+    args: string[] = [],
+  ): { spawnSpec: ResolvedCliEntry; realPath: string; usesElectronNode: boolean } | undefined {
+    const trimmed = stripSurroundingQuotes(rawCommand);
+    if (!trimmed || isUncPath(trimmed)) return undefined;
+    let candidate = trimmed;
+    if (isBareCommand(trimmed)) {
+      const onPath = resolveCommandOnPath(trimmed, {
+        env: this.baseEnv(),
+        platform: this.platform,
+      });
+      if (!onPath || isUncPath(onPath)) return undefined;
+      candidate = onPath;
+    } else if (!isAbsolute(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+      return undefined;
+    } else if (!isExecutableFile(trimmed, this.platform)) {
+      return undefined;
+    }
+    const spec = resolveCliEntry(candidate, args, {
+      env: this.baseEnv(),
+      platform: this.platform,
+      nodeRuntime: this.nodeRuntime,
+      unwrappedShimPolicy: 'reject',
+      rejectUnc: true,
+      strictShimUnwrap: true,
+    });
+    if (!spec) return undefined;
+    const realPath = canonicalNativeRealpath(spec.realPath);
+    if (isUncPath(realPath) || !existsSync(realPath)) return undefined;
+    const usesElectronNode = !this.nodeRuntime && spec.command === process.execPath;
+    return { spawnSpec: { ...spec, realPath }, realPath, usesElectronNode };
+  }
+
+  private getOrCreateFingerprintKey(): { mode: 'keyed' | 'ephemeral'; key: Buffer; bootId?: string } {
+    if (this.cachedFingerprintKey) {
+      return { mode: 'keyed', key: this.cachedFingerprintKey };
+    }
+    if (this.state.encFingerprintKey && this.isEncryptionAvailable()) {
+      try {
+        const plain = this.crypto.decryptString(Buffer.from(this.state.encFingerprintKey, 'base64'));
+        const decoded = Buffer.from(plain, 'base64');
+        if (decoded.length === 32) {
+          this.cachedFingerprintKey = decoded;
+          return { mode: 'keyed', key: decoded };
+        }
+      } catch {
+        // 无法解密旧密钥时回退 ephemeral（fail-closed，跨重启指纹不匹配即不盲目 resume）
+      }
+    }
+    if (!this.state.encFingerprintKey && this.isEncryptionAvailable() && !this.storeCorrupt) {
+      try {
+        const key = randomBytes(32);
+        this.state.encFingerprintKey = this.crypto.encryptString(key.toString('base64')).toString('base64');
+        this.cachedFingerprintKey = key;
+        // 异步落盘密钥（失败时仍保持当前会话内一致，下轮再试）
+        void this.withMutex(async () => {
+          await this.persistLocked();
+        }).catch(() => undefined);
+        return { mode: 'keyed', key };
+      } catch {
+        // 回退 ephemeral
+      }
+    }
+    return { mode: 'ephemeral', key: this.ephemeralKey, bootId: this.bootId };
+  }
+
+  private computeConfigFingerprint(
+    profile: PersistedCustomAcpProfile,
+    realPath: string,
+    spawnKind: string,
+    decryptedEnv: Record<string, string>,
+  ): CustomAcpConfigFingerprint {
+    let statToken = 'stat-unknown';
+    try {
+      const st = statSync(realPath, { bigint: true });
+      statToken = `${st.dev.toString()}:${st.ino.toString()}:${st.size.toString()}:${st.mtimeNs.toString()}`;
+    } catch {
+      /* 容忍极端文件系统 */
+    }
+    const envDigest = Object.keys(decryptedEnv)
+      .sort()
+      .map((k) => `${k}=${createHash('sha256').update(decryptedEnv[k]!).digest('hex')}`);
+    const payload = JSON.stringify({
+      v: 1,
+      id: profile.id,
+      realPath: pathKeyOf(realPath),
+      stat: statToken,
+      spawnKind,
+      args: profile.args,
+      systemPromptHash: profile.systemPrompt
+        ? createHash('sha256').update(profile.systemPrompt).digest('hex')
+        : '',
+      env: envDigest,
+    });
+    const fpKey = this.getOrCreateFingerprintKey();
+    const hash = createHmac('sha256', fpKey.key).update(payload).digest('hex');
+    return {
+      version: 1,
+      mode: fpKey.mode,
+      ...(fpKey.bootId ? { bootId: fpKey.bootId } : {}),
+      hash,
+    };
+  }
+
+  /** 启动/探测前解析：检查状态 + 安全路径解包 + 惰性解密 env（fail-closed） + 计算配置指纹。 */
+  resolveForSpawn(profileId: string, opts?: { allowDisabled?: boolean }): ResolveCustomAcpSpawnResult {
+    this.ensureLoaded();
+    const profile = this.state.profiles.find((p) => p.id === profileId);
+    if (!profile) {
+      return { ok: false, code: 'deleted', message: `Custom ACP profile "${profileId}" does not exist.` };
+    }
+    if (!profile.enabled && !opts?.allowDisabled) {
+      return { ok: false, code: 'disabled', message: `Custom ACP profile "${profile.label}" is disabled.` };
+    }
+    if (profile.needsRebind) {
+      return {
+        ok: false,
+        code: 'needs-rebind',
+        message: `Custom ACP profile "${profile.label}" requires re-confirming its executable path after data directory migration.`,
+      };
+    }
+
+    const trimmedCmd = stripSurroundingQuotes(profile.command);
+    if (!trimmedCmd || isUncPath(trimmedCmd)) {
+      return { ok: false, code: 'spawn-failed', message: 'Executable path is invalid or uses a forbidden UNC path.' };
+    }
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
+    if (!resolved) {
+      const bare = isBareCommand(trimmedCmd);
+      const exists = !bare && (isAbsolute(trimmedCmd) || /^[A-Za-z]:[\\/]/.test(trimmedCmd)) && existsSync(trimmedCmd);
+      return {
+        ok: false,
+        code: exists ? 'spawn-failed' : 'not-found',
+        message: exists
+          ? `Executable "${profile.command}" is not a supported direct binary or pure Node.js package shim.`
+          : `Executable not found: ${profile.command}`,
+      };
+    }
+
+    const decryptedEnv: Record<string, string> = {};
+    const encEntries = Object.entries(profile.encEnv ?? {});
+    if (encEntries.length > 0) {
+      if (!this.isEncryptionAvailable()) {
+        return {
+          ok: false,
+          code: 'spawn-failed',
+          message: 'OS secure storage (safeStorage) is unavailable; cannot decrypt profile environment variables.',
+        };
+      }
+      for (const [k, b64] of encEntries) {
+        if (isForbiddenCustomAcpEnvKey(k)) continue;
+        try {
+          decryptedEnv[k] = this.crypto.decryptString(Buffer.from(b64, 'base64'));
+        } catch {
+          return {
+            ok: false,
+            code: 'spawn-failed',
+            message: `Failed to decrypt environment variable "${k}". Re-enter it in Settings → Custom ACP.`,
+          };
+        }
+      }
+    }
+
+    const spawnKind = resolved.usesElectronNode
+      ? 'electron-node'
+      : resolved.spawnSpec.unwrapped
+        ? 'unwrapped'
+        : 'direct';
+    const configFingerprint = this.computeConfigFingerprint(profile, resolved.realPath, spawnKind, decryptedEnv);
+    return {
+      ok: true,
+      profile: this.toAdminProfile(profile),
+      spawnSpec: resolved.spawnSpec,
+      realPath: resolved.realPath,
+      decryptedEnv,
+      ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
+      configFingerprint,
+      usesElectronNode: resolved.usesElectronNode,
+    };
+  }
+
+  /** 校验 `(profileId, realPath, cwdKey)` 精确信任（绝不退化为全局 trusted-dirs.json）。 */
+  isTrustedGrant(profileId: string, cwd: string): boolean {
+    this.ensureLoaded();
+    const profile = this.state.profiles.find((p) => p.id === profileId);
+    if (!profile || !profile.enabled || profile.needsRebind) return false;
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
+    if (!resolved) return false;
+    const realKey = pathKeyOf(resolved.realPath);
+    const cwdKey = normalizeTrustCwdKey(cwd);
+    return this.state.trustedGrants.some(
+      (g) => g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey,
+    );
+  }
+
+  async addTrustedGrant(profileId: string, cwd: string): Promise<void> {
+    this.ensureLoaded();
+    await this.withMutex(async () => {
+      if (this.storeCorrupt) {
+        throw new Error('Custom ACP store is read-only; cannot persist trust grant.');
+      }
+      const profile = this.state.profiles.find((p) => p.id === profileId);
+      if (!profile) {
+        throw new Error(`Custom ACP profile "${profileId}" does not exist.`);
+      }
+      const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
+      if (!resolved) {
+        throw new Error(`Custom ACP executable cannot be resolved for trust grant: ${profile.command}`);
+      }
+      const realKey = pathKeyOf(resolved.realPath);
+      const cwdKey = normalizeTrustCwdKey(cwd);
+      const exists = this.state.trustedGrants.some(
+        (g) => g.profileId === profileId && pathKeyOf(g.realPath) === realKey && g.cwdKey === cwdKey,
+      );
+      if (exists) return;
+      this.state.trustedGrants.push({
+        profileId,
+        realPath: resolved.realPath,
+        cwdKey,
+        grantedAt: Date.now(),
+      });
+      await this.persistLocked();
+    });
+  }
+
+  /** 为桌面 TrustDialog 构造脱敏后的命令与目录披露摘要（不含 env 明文）。 */
+  getTrustSummary(profileId: string, cwd: string): CustomAcpTrustSummary | null {
+    this.ensureLoaded();
+    const profile = this.state.profiles.find((p) => p.id === profileId);
+    if (!profile) return null;
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
+    const cmdPath = resolved?.realPath ?? profile.command;
+    const argsDisplay = profile.args.map((a) => scrubDisplayText(a)).join(' ');
+    const commandDisplay = argsDisplay ? `${cmdPath} ${argsDisplay}` : cmdPath;
+    const isChatOnly = !cwd.trim() || cwd.trim() === CUSTOM_ACP_CHAT_ONLY_CWD;
+    return {
+      profileId: profile.id,
+      label: profile.label,
+      commandDisplay,
+      cwdDisplay: isChatOnly ? CUSTOM_ACP_CHAT_ONLY_CWD : cwd,
+      isChatOnly,
+      inWorkspace: !isChatOnly,
+    };
+  }
+}
+
+/**
+ * 数据目录迁移期间调用：扫描迁移后的 `custom-acp-profiles.json`，
+ * 将曾指向旧 `userData` 内部的 profile 标记为 `needsRebind: true` 并撤销其旧路径信任，
+ * 避免迁移后静默执行非预期路径或失联二进制。
+ */
+export function rebaseCustomAcpProfilesFile(
+  targetDir: string,
+  oldRoot: string,
+  _opts?: { caseInsensitive?: boolean },
+): boolean {
+  const file = join(targetDir, CUSTOM_ACP_STORE_FILENAME);
+  let kind: 'missing' | 'regular';
+  try {
+    kind = assertRegularFileOrMissing(file);
+  } catch {
+    return false;
+  }
+  if (kind === 'missing') return false;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<PersistedCustomAcpStoreFile>;
+    if (parsed.version !== STORE_VERSION || !Array.isArray(parsed.profiles)) return false;
+    let changed = false;
+    const reboundIds = new Set<string>();
+    for (const profile of parsed.profiles) {
+      if (!profile || typeof profile.command !== 'string') continue;
+      const cmd = stripSurroundingQuotes(profile.command);
+      if (cmd && isPathWithin(cmd, oldRoot)) {
+        profile.needsRebind = true;
+        delete profile.lastProbe;
+        reboundIds.add(profile.id);
+        changed = true;
+      }
+    }
+    if (changed && Array.isArray(parsed.trustedGrants)) {
+      parsed.trustedGrants = parsed.trustedGrants.filter((g) => !reboundIds.has(g.profileId));
+    }
+    if (changed) {
+      writeJsonAtomicSync(file, parsed, { mode: 0o600 });
+    }
+    return changed;
+  } catch (err) {
+    log.warn('custom-acp', 'rebase custom-acp-profiles.json skipped', { file }, err instanceof Error ? err : undefined);
+    return false;
+  }
+}
+
+export const customAcpProfileStore = new CustomAcpProfileStore();

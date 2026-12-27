@@ -10,6 +10,7 @@ vi.mock('electron', () => ({
 }));
 
 import { ENGINE_PLUGINS, resolvePluginProtocolProfile } from '../plugins';
+import { DEFAULT_ACP_FALLBACK_PROFILE } from '../acp-custom/CustomAcpAdapter';
 import { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE } from '../antigravity/AntigravityAdapter';
 import { DEFAULT_CLAUDE_FALLBACK_PROFILE } from '../claude/ClaudeAdapter';
 import { DEFAULT_CODEX_FALLBACK_PROFILE } from '../codex/CodexAdapter';
@@ -25,6 +26,7 @@ import {
 } from './index';
 
 const FALLBACK_PROFILES = {
+  acp: DEFAULT_ACP_FALLBACK_PROFILE,
   antigravity: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
   claude: DEFAULT_CLAUDE_FALLBACK_PROFILE,
   codex: DEFAULT_CODEX_FALLBACK_PROFILE,
@@ -74,7 +76,7 @@ function productionSources(): string[] {
 describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
   it('attaches valid ProtocolProfile directly on all 8 MainEnginePlugins with version overrides', () => {
     const ids = Object.keys(ENGINE_PLUGINS) as EngineId[];
-    expect(ids).toHaveLength(8);
+    expect(ids).toHaveLength(9);
     for (const id of ids) {
       const resolved = resolvePluginProtocolProfile(id);
       expect(resolved?.kernels.background).toBe('authoritative');
@@ -204,6 +206,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
 
   it('declares K8 steer kernel mode and protocol facts on all 8 plugins', () => {
     const expected = {
+      acp: { ackMode: 'unsupported', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'none' },
       antigravity: { ackMode: 'unsupported', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'none' },
       claude: { ackMode: 'confirmable', turnTopology: 'hybrid', cancelSupported: true, boundarySignalKind: 'protocol-ack' },
       codex: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'protocol-ack' },
@@ -231,6 +234,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
       kimi: { main: 'none', subagent: 'none' },
       dsh: { main: 'none', subagent: 'none' },
       antigravity: { main: 'none', subagent: 'transcript-clock' },
+      acp: { main: 'none', subagent: 'none' },
     } as const;
     for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
       expect(resolvePluginProtocolProfile(id)?.usage.timing, `${id}.usage.timing`).toEqual(expected[id]);

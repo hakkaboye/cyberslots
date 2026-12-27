@@ -10,11 +10,11 @@ import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { engineHasModelProvider } from '@shared/engineModelCatalog';
-import { ENGINE_MANIFESTS } from '@shared/engines';
+import { ENGINE_MANIFESTS, isCustomAcpEngine } from '@shared/engines';
 import { isAnnotationSelection } from '@shared/selectionChips';
 import { isUsageSeedScanCandidate, usageSeedFromMessages } from '@shared/usageSeed';
 import { xagentDigestFields } from './xagentRpc';
-import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type RemoteStreamSnapshot, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
+import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type RemoteStreamSnapshot, type SafeSessionMeta, type SessionDigest, type SessionLocateResult, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import * as engineCatalogFacade from '../engine/engineCatalogFacade';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -56,7 +56,7 @@ export function sessionList(host: RpcSessionReadHost, ctx?: RpcCtx): SessionSumm
 export function sessionListArchived(host: RpcSessionReadHost): SessionSummary[] {
   return host.deps.sessions
     .list()
-    .filter((m) => m.archived && !m.sidechat && !m.raceId)
+    .filter((m) => m.archived && !m.sidechat && !m.raceId && !isCustomAcpEngine(m.engine))
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((m) => toSessionSummary(m));
 }
@@ -84,7 +84,7 @@ export async function sessionSearch(host: RpcSessionReadHost, params: Record<str
   const sessionMap = new Map(host.deps.sessions.list().map((s) => [s.id, s]));
   return hits.filter((h) => {
     const meta = sessionMap.get(h.sessionId);
-    if (!meta || meta.sidechat || meta.raceId) return false;
+    if (!meta || meta.sidechat || meta.raceId || isCustomAcpEngine(meta.engine)) return false;
     if (scope) return scope.has(meta.id) && (isRemoteVisible(meta) || meta.archived);
     return isRemoteVisible(meta);
   });
@@ -364,12 +364,13 @@ export function sessionGetMeta(host: RpcSessionReadHost, params: Record<string, 
  * { found:false }。requireRemoteSession 对隐藏会话一律按不存在拒绝，
  * 手机端无从区分 —— 这里补一个只泄露存在性与类别的旁路查询，让
  * 「点击前刚被归档」的场景给出准确文案而非笼统的「不可在手机查看」。 */
-export function sessionLocate(host: RpcSessionReadHost, params: Record<string, unknown>): { found: boolean; reason?: 'archived' | 'race' | 'sidechat' } {
+export function sessionLocate(host: RpcSessionReadHost, params: Record<string, unknown>): SessionLocateResult {
   const sessionId = params.sessionId;
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = host.deps.sessions.list().find((s) => s.id === sessionId);
   if (!m) return { found: false };
   if (isRemoteVisible(m)) return { found: true };
+  if (isCustomAcpEngine(m.engine)) return { found: true, reason: 'unsupported-engine' };
   return { found: true, reason: m.archived ? 'archived' : m.raceId ? 'race' : 'sidechat' };
 }
 

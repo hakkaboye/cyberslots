@@ -42,6 +42,7 @@ import {
   rebaseRaces,
   rebaseSessionMetas,
 } from './pathRebase';
+import { rebaseCustomAcpProfilesFile } from './customAcpProfileStore';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 import { harnessEnabled, harnessProductionDataDirsEnv, harnessStrictIsolationEnv } from '../devHarness/isolationPolicy';
 
@@ -916,6 +917,9 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
     const r = rebaseOutbox(p, oldRoot, target, rebaseOptions);
     return { changed: r.changed, value: r.outbox };
   });
+  if (rebaseCustomAcpProfilesFile(target, oldRoot, rebaseOptions)) {
+    count += 1;
+  }
   if (count > 0) log.info('settings', 'data dir path rebase done', { target, files: count });
   return count;
 }

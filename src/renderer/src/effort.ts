@@ -98,6 +98,7 @@ function resolveCatalogVariantEffort(
 }
 
 const EFFORT_RESOLVERS: Record<EffortSelectionStrategy, (ctx: EffortResolveContext) => EffectiveEffort | undefined> = {
+  none: () => undefined,
   'kimi-catalog': (ctx) => {
     // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
     // 规则两侧共用 @shared/kimiEfforts，不会分叉）；目录无该 id 时回落 config
@@ -206,6 +207,7 @@ const PICKED_MODEL_EFFORT_RESOLVERS: Record<
   EffortSelectionStrategy,
   (ctx: PickedModelEffortContext) => PickedModelEffortResult
 > = {
+  none: () => ({ newOptions: [], domainKnown: true }),
   'omp-runtime-or-catalog': (ctx) => {
     const oEntry = ctx.ompCatalog?.models?.find((c) => c.slug === ctx.modelId);
     const rtOptions =

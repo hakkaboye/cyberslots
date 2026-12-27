@@ -26,7 +26,7 @@ export function killEngineTree(child: ChildProcess, opts?: { group?: boolean }):
  * 注意不能用 child.killed 判死——它只表示信号已发出，不代表进程已退出。
  */
 export function awaitEngineTreeExit(child: ChildProcess, timeoutMs = KILL_TREE_GRACE_MS): Promise<void> {
-  if (child.exitCode !== null) return Promise.resolve();
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     const done = (): void => {
       clearTimeout(timer);

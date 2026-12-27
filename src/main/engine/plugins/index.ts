@@ -2,8 +2,10 @@
  * 主进程引擎插件统一索引（MainEnginePlugin 的唯一编译期穷举汇流点）。
  */
 
+import type { CustomAcpProbeResult } from '@shared/customAcp';
 import type { AntigravityCatalogSnapshot, ClaudeSkillProposalsProbeResult, PiCatalogSnapshot } from '@shared/ipc';
 import type { AppSettings, EngineId, OmpCatalog } from '@shared/types';
+import { ACP_PLUGIN } from './acp.plugin';
 import { ANTIGRAVITY_PLUGIN } from './antigravity.plugin';
 import { CLAUDE_PLUGIN } from './claude.plugin';
 import { CODEX_PLUGIN } from './codex.plugin';
@@ -57,6 +59,7 @@ export const ENGINE_PLUGINS: Readonly<Record<EngineId, MainEnginePlugin>> = {
   claude: CLAUDE_PLUGIN,
   dsh: DSH_PLUGIN,
   pi: PI_PLUGIN,
+  acp: ACP_PLUGIN,
 };
 
 export function enginePlugin(engine: EngineId | string | undefined): MainEnginePlugin | undefined {
@@ -140,4 +143,16 @@ export function probePluginSkillProposals(
     throw new Error(`Engine plugin "${engine}" does not expose probeSkillProposals`);
   }
   return probe(settings, force);
+}
+
+export function probePluginCustomAcp(
+  profileId: string,
+  mode: 'handshake' | 'session',
+  cwd?: string,
+): Promise<CustomAcpProbeResult> {
+  const probe = ACP_PLUGIN.probeCustomAcp;
+  if (!probe) {
+    throw new Error('Custom ACP plugin does not expose probeCustomAcp');
+  }
+  return probe(profileId, mode, cwd);
 }

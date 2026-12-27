@@ -2,6 +2,7 @@ import type { EngineManifest } from './manifest';
 
 export const PI_MANIFEST = {
   id: 'pi',
+  kind: 'builtin',
   label: 'Pi',
   shortLabel: 'Pi',
   tier: 2,

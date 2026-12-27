@@ -3,6 +3,7 @@ import type { EngineManifest } from './manifest';
 
 export const KIMI_MANIFEST = {
   id: 'kimi',
+  kind: 'builtin',
   label: 'Kimi Code',
   shortLabel: 'Kimi Code',
   tier: 1,

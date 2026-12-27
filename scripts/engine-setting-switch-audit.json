@@ -64,6 +64,16 @@
         "cause": "not-applicable",
         "reason": "Pi 核心协议无权限审批面（setMode 对 auto/yolo 显式拒绝），不存在权限档运行期热切通道。"
       }
+    },
+    "acp": {
+      "model": {
+        "cause": "not-applicable",
+        "reason": "自定义 ACP（Phase 1）不暴露跨 CLI 统一的模型切换控制面，模型由目标 ACP CLI 自身配置决定。"
+      },
+      "permission": {
+        "cause": "policy-conservative",
+        "reason": "自定义 ACP 实行诚实两档（default / yolo）并在宿主侧即时生效，但为防权限放大仅自动放行 rawKind===allow_once，其余选项仍交用户确认。"
+      }
     }
   }
 }

@@ -14,6 +14,7 @@ import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 
+import { isCustomAcpEngine } from '@shared/engines';
 import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
 import { safeCronTaskIdOrNull } from '@shared/cronTaskId';
 import { splitBoundSessionIds, taskTargetIds } from '@shared/cronTargets';
@@ -269,7 +270,22 @@ export class CronService {
     };
     // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。绑定总数
     // 不设限（串行/并行均不限）——机器负载由并行派发并发窗口保护。
-    this.setBoundSessions(normalized, this.boundSessionIds(task));
+    const boundIds = this.boundSessionIds(task);
+    if (boundIds.length > 0) {
+      const metasById = new Map(this.sessions.list().map((s) => [s.id, s]));
+      for (const sid of boundIds) {
+        const boundMeta = metasById.get(sid);
+        if (boundMeta && isCustomAcpEngine(boundMeta.engine)) {
+          throw new Error(
+            L(
+              '定时任务暂不支持绑定自定义 ACP 会话。',
+              'Scheduled tasks cannot bind to custom ACP sessions yet.',
+            ),
+          );
+        }
+      }
+    }
+    this.setBoundSessions(normalized, boundIds);
     // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
     // 强制 enabled=false（批量任务仅当全部绑定会话都归档；部分归档照常）。
     // 保留原 pausedByArchive 标记 —— 还原归档时只恢复原本因归档而暂停的
@@ -382,6 +398,14 @@ export class CronService {
     const applied: string[] = [];
     const skipped: { id: string; reason: CronRailSkipReason }[] = [];
     const target = this.sessions.list().find((s) => s.id === to);
+    if (target && isCustomAcpEngine(target.engine)) {
+      throw new Error(
+        L(
+          '定时任务暂不支持迁移到自定义 ACP 会话。',
+          'Scheduled tasks cannot migrate to custom ACP sessions yet.',
+        ),
+      );
+    }
     const fallback = target
       ? {
           engine: target.engine,

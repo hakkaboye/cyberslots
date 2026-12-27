@@ -472,7 +472,8 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
 
   it('★ 声明 unsupported 的引擎必须过负锚点（不发 usage.update）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
-    expect(unsupported).toEqual([]);
+    // acp（自定义 ACP T2 Phase 1）：通用 ACP 不保证一致的上下文水位语义，显式声明 unsupported 且不发射 usage.update。
+    expect(unsupported.sort()).toEqual(['acp']);
   });
 
 });
@@ -643,10 +644,10 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    // pi 核心无后台任务（run 结束即静止）。
+    // pi 核心无后台任务（run 结束即静止）；acp（自定义 ACP T2 Phase 1）无后台任务账本协议面。
     // antigravity 不再在列：它的 execute 卡后台回执 / turn-end 晋升都会进 BackgroundLedger
     // （本面上方那条 positive 用例即证据），能力表已声明 native。
-    expect(unsupported.sort()).toEqual(['pi']);
+    expect(unsupported.sort()).toEqual(['acp', 'pi']);
   });
 
 });
@@ -783,8 +784,8 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state === 'unsupported');
-    // agy：ACP 没有完整压缩方法与水位回流契约，不走第二协议补齐。
-    expect(unsupported).toEqual(['antigravity']);
+    // agy / acp：ACP 没有完整压缩方法与水位回流契约，不走第二协议补齐。
+    expect(unsupported.sort()).toEqual(['acp', 'antigravity']);
   });
 
 });
@@ -892,7 +893,8 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无交互提问面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserForm.state === 'unsupported');
-    expect(unsupported).toEqual([]);
+    // acp（自定义 ACP T2 Phase 1）：仅覆盖标准 session/request_permission 审批卡，无交互提问表单面。
+    expect(unsupported.sort()).toEqual(['acp']);
   });
 
 });
@@ -1002,7 +1004,7 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     // 这正是「接口存在性回答不了对不对」的实例：它们都有 setModel/prompt 通道，
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['claude', 'codex', 'kimi', 'opencode']);
+    expect(unsupported.sort()).toEqual(['acp', 'claude', 'codex', 'kimi', 'opencode']);
     expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'dsh', 'pi', 'antigravity']);
   });
 
@@ -1188,8 +1190,8 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    // pi 核心无计划模式/计划通道（opencode 已随 2.2.2 转 native）。
-    expect(unsupported.sort()).toEqual(['pi']);
+    // pi 核心无计划模式/计划通道；acp（自定义 ACP T2 Phase 1）不发射 plan.* 事件（opencode 已随 2.2.2 转 native）。
+    expect(unsupported.sort()).toEqual(['acp', 'pi']);
   });
 
 });
@@ -1354,7 +1356,8 @@ describe('conformance · 回合包络（引擎自起回合的 running 与背景�
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无自起回合包络）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported');
-    expect(unsupported.sort()).toEqual([]);
+    // acp（自定义 ACP T2 Phase 1）：仅由宿主 session/prompt 驱动回合，不合成空闲自起回合包络。
+    expect(unsupported.sort()).toEqual(['acp']);
   });
 
 });

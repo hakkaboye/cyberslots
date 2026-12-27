@@ -745,7 +745,7 @@ export class SessionManager implements SessionPort {
       trust: trustService,
       documentFailureCache,
       notify: (opts) => notifyWithSession(opts),
-      createUntrustedWorkspaceError: (engine, cwd) => new UntrustedWorkspaceError(engine, cwd),
+      createUntrustedWorkspaceError: (engine, cwd, profileId) => new UntrustedWorkspaceError(engine, cwd, profileId),
       isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
       createWorktreeError: (code, message, residues) => new WorktreeError(code, message, residues),
       mapRootToWorktree,

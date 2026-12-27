@@ -3,6 +3,8 @@
  */
 
 import type { EngineId } from '../types';
+import { ACP_MANIFEST } from './acp.manifest';
+export { ACP_MANIFEST };
 import { ANTIGRAVITY_MANIFEST } from './antigravity.manifest';
 import { CLAUDE_MANIFEST } from './claude.manifest';
 import { CODEX_MANIFEST } from './codex.manifest';
@@ -31,6 +33,7 @@ import { PI_MANIFEST } from './pi.manifest';
 export type {
   EffortControlVariant,
   EffortSelectionStrategy,
+  EngineKind,
   EngineManifest,
   EngineModelCatalogSource,
   EngineOnboardingReading,
@@ -54,9 +57,25 @@ export const ENGINE_MANIFESTS = {
   claude: CLAUDE_MANIFEST,
   dsh: DSH_MANIFEST,
   pi: PI_MANIFEST,
+  acp: ACP_MANIFEST,
 } as const satisfies Record<EngineId, EngineManifest>;
 
 export const ENGINE_IDS: readonly EngineId[] = Object.keys(ENGINE_MANIFESTS) as EngineId[];
+
+/** 内置 8 引擎（排除 `kind === 'custom-acp'` 的通用自定义 ACP 引擎族）。 */
+export type BuiltInEngineId = {
+  [K in EngineId]: (typeof ENGINE_MANIFESTS)[K]['kind'] extends 'builtin' ? K : never;
+}[EngineId];
+
+/** 零字面量判别：该引擎是否为自定义 ACP 引擎族（单源读取 manifest.kind）。 */
+export function isCustomAcpEngine(engine: EngineId | string | undefined): engine is 'acp' {
+  return engineManifest(engine)?.kind === 'custom-acp';
+}
+
+/** 零字面量派生内置 8 引擎列表（供 EngineProbeStore / 远端白名单 / 引导 / 版本更新等内置面共用）。 */
+export const BUILT_IN_ENGINE_IDS: readonly BuiltInEngineId[] = ENGINE_IDS.filter(
+  (id): id is BuiltInEngineId => ENGINE_MANIFESTS[id].kind === 'builtin',
+);
 
 export function mapEngineManifests<T>(pick: (m: EngineManifest) => T): Record<EngineId, T> {
   const out = {} as Record<EngineId, T>;

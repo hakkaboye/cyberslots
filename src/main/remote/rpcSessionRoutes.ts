@@ -12,7 +12,7 @@ import {
   engineHasModelProvider,
   mergeKimiProviderMap,
 } from '@shared/engineModelCatalog';
-import { ENGINE_MANIFESTS, type EngineModelCatalogSource } from '@shared/engines';
+import { ENGINE_MANIFESTS, isCustomAcpEngine, type EngineModelCatalogSource } from '@shared/engines';
 import { sanitizePublicEndpointUrl } from '@shared/modelCatalog';
 import type { EngineInfo, SessionSummary } from '@shared/remote';
 import { serializeSelections } from '@shared/selectionChips';
@@ -118,6 +118,14 @@ export async function remoteSessionSend(
     throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
   }
   const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+  if (sessionLinks) {
+    for (const link of sessionLinks) {
+      const targetMeta = sessions.metaOf(link.targetSessionId);
+      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+      }
+    }
+  }
   const attachmentPaths = [
     ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...fileRefPaths,
@@ -536,6 +544,7 @@ export async function remoteHydrateEngineCatalog(
         ),
       'opencode-catalog': () => hydrateFromRuntimeCatalog(deps.opencodeHost ? () => deps.opencodeHost!.getCatalog(false) : undefined),
       'dsh-catalog': () => hydrateFromRuntimeCatalog(deps.dshCatalog ? () => deps.dshCatalog!.get(false) : undefined),
+      'acp-custom': async () => ({ efforts: [], defaultEffort: undefined }),
     };
     // 必须先登记本次 Codex 配置快照，再捕获代次：否则后续尾部复核会把本次刚推进的代次误判为陈旧并丢弃刚发现的目录。
     if (source === 'codex-config' && snap) {
@@ -686,6 +695,7 @@ async function remoteSessionCreate(
 ): Promise<{ sessionId: string; session: SessionSummary }> {
   const { deps } = host;
   const engineId = coerceEngineId(str(params.engineId, 'engineId', 64));
+  if (isCustomAcpEngine(engineId)) throw new RemoteError(-32602, 'engine_unavailable');
   const available = host.engineAvailable
     ? await host.engineAvailable(engineId, false)
     : Boolean((await host.engineList(false)).find((e) => e.id === engineId)?.available);

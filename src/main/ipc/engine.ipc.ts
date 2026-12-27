@@ -5,10 +5,12 @@
 import { app } from 'electron';
 import { join } from 'node:path';
 import { antigravityAccountPoolSupported, isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
-import { ENGINE_IDS } from '@shared/engines';
+import type { AdminCustomAcpProfileInput, CustomAcpGroupAnchor } from '@shared/customAcp';
+import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
 import { bootstrapCliIdentityOf } from '@shared/bootstrapDisplay';
 import { IPC } from '@shared/ipc';
 import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
+import { customAcpProfileStore } from '../config/customAcpProfileStore';
 import { readCodexConfigAsync, readEngineConfigs } from '../config/engineConfigs';
 import {
   engineConfigProbeKey,
@@ -43,6 +45,7 @@ import {
   fetchPluginCatalogSnapshot,
   getPluginWarmupService,
   openPluginAccountPool,
+  probePluginCustomAcp,
   probePluginSkillProposals,
 } from '../engine/plugins';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
@@ -166,6 +169,28 @@ function persistBootstrapDisplayFromSnapshot(
   }
 }
 
+function withLiveCustomAcpOverlay(snap: EngineConfigsSnapshot): EngineConfigsSnapshot {
+  return { ...snap, acp: customAcpProfileStore.getAggregateSnapshot() };
+}
+
+function summarizeCustomAcpUpsertArgs(args: unknown[]): unknown {
+  const input = args[0] && typeof args[0] === 'object' ? (args[0] as Record<string, unknown>) : undefined;
+  if (!input) return [];
+  const envPatch = input.envPatch && typeof input.envPatch === 'object' ? (input.envPatch as Record<string, unknown>) : undefined;
+  const setKeys = envPatch?.set && typeof envPatch.set === 'object' ? Object.keys(envPatch.set as Record<string, unknown>) : [];
+  const removeKeys = Array.isArray(envPatch?.remove) ? envPatch.remove.length : 0;
+  return [
+    {
+      id: typeof input.id === 'string' ? input.id : undefined,
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : undefined,
+      argsCount: Array.isArray(input.args) ? input.args.length : 0,
+      envSetKeys: setKeys,
+      envRemoveCount: removeKeys,
+      hasSystemPrompt: typeof input.systemPrompt === 'string' && input.systemPrompt.trim().length > 0,
+    },
+  ];
+}
+
 /** 快照 → 单引擎计划读数（版本 + 安装态）的映射在 `engine/engineCliReadings`。 */
 function readEngineConfigsCached(
   force: boolean,
@@ -175,7 +200,7 @@ function readEngineConfigsCached(
   const configKey = engineConfigProbeKey(tier, opts);
   if (force) {
     const clearedProbes = invalidateFailedCliVersionProbes() > 0;
-    const hadForceInFlight = engineProbeStore.hasInFlight(tier, configKey, ENGINE_IDS, { forceOnly: true });
+    const hadForceInFlight = engineProbeStore.hasInFlight(tier, configKey, BUILT_IN_ENGINE_IDS, { forceOnly: true });
     if (clearedProbes) {
       invalidateEngineConfigsSnapshot();
       invalidateEngineSettingsCatalog({ invalidateConfigSnap: true });
@@ -191,7 +216,7 @@ function readEngineConfigsCached(
   if (!force) {
     const cached = engineProbeStore.getFullSnapshot(tier, { configKey });
     if (cached && now - cached.oldestStoredAt < ENGINE_CONFIGS_CACHE_TTL) {
-      return Promise.resolve(cached.snap);
+      return Promise.resolve(withLiveCustomAcpOverlay(cached.snap));
     }
   }
   return engineProbeStore
@@ -205,14 +230,14 @@ function readEngineConfigsCached(
         onSettled: ({ snap, currentEngines }) => {
           if (tier === 'full' && currentEngines.length > 0) {
             const onlyEngines =
-              currentEngines.length === ENGINE_IDS.length ? undefined : new Set<EngineId>(currentEngines);
+              currentEngines.length === BUILT_IN_ENGINE_IDS.length ? undefined : new Set<EngineId>(currentEngines);
             persistBootstrapDisplayFromSnapshot(snap, opts, onlyEngines);
           }
         },
       },
       () => readEngineConfigs({ ...opts, force, tier }),
     )
-    .then((res) => res.snap);
+    .then((res) => withLiveCustomAcpOverlay(res.snap));
 }
 
 export function registerEngineIpc({
@@ -419,7 +444,7 @@ export function registerEngineIpc({
     return result;
   });
   handle(IPC.engineCliRollback, async (_e, engine: EngineId, targetVersion: string) => {
-    if (!ENGINE_IDS.includes(engine) || typeof targetVersion !== 'string') {
+    if (!BUILT_IN_ENGINE_IDS.includes(engine as (typeof BUILT_IN_ENGINE_IDS)[number]) || typeof targetVersion !== 'string') {
       return { ok: false, engine, action: 'rollback' as const, code: 'not-upgradable' as const };
     }
     const result = await runEngineCliRollback(engine, targetVersion, settings.get(), cliUpdateDeps);
@@ -586,4 +611,33 @@ export function registerEngineIpc({
   });
   // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。
   handle(IPC.ompQuota, (_e, force?: boolean) => queryOmpQuota(!!force));
+
+  // 自定义 ACP CLI 引擎管理（仅桌面本地 IPC；env 写入经专用 summarize 绝不入日志）。
+  handle(IPC.customAcpList, () => customAcpProfileStore.getAdminSnapshot(), 'custom-acp');
+  handle(
+    IPC.customAcpUpsert,
+    (_e, input: AdminCustomAcpProfileInput) => customAcpProfileStore.upsert(input),
+    'custom-acp',
+    summarizeCustomAcpUpsertArgs,
+  );
+  handle(IPC.customAcpDelete, (_e, id: string) => customAcpProfileStore.delete(id), 'custom-acp');
+  handle(IPC.customAcpReorder, (_e, ids: string[]) => customAcpProfileStore.reorder(ids), 'custom-acp');
+  handle(
+    IPC.customAcpSetGroupAnchor,
+    (_e, anchor: CustomAcpGroupAnchor) => customAcpProfileStore.setGroupAnchor(anchor),
+    'custom-acp',
+  );
+  handle(
+    IPC.customAcpProbe,
+    async (_e, id: string, mode: 'handshake' | 'session') => {
+      await waitForDarwinLoginShellEnv();
+      return probePluginCustomAcp(id, mode === 'session' ? 'session' : 'handshake');
+    },
+    'custom-acp',
+  );
+  handle(
+    IPC.customAcpGetTrustSummary,
+    (_e, profileId: string, cwd: string) => customAcpProfileStore.getTrustSummary(profileId, cwd),
+    'custom-acp',
+  );
 }

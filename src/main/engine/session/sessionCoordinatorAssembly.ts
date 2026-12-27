@@ -117,7 +117,7 @@ export interface SessionCoordinatorAssemblyDeps {
   trust: TrustService;
   documentFailureCache: PromptHost['documentFailureCache'];
   notify: (opts: NotifyOptions) => void;
-  createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
+  createUntrustedWorkspaceError: (engine: EngineId, cwd: string, profileId?: string) => Error;
   isWorktreeError: (err: unknown) => err is WorktreeError;
   createWorktreeError: (
     code: WorktreeError['code'],

@@ -13,10 +13,11 @@ import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
-import { engineManifest, engineSystemPromptInjection, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
+import { ACP_MANIFEST, engineManifest, engineSystemPromptInjection, isCustomAcpEngine, type EngineModelCatalogSource, type SystemPromptInjectionKind } from '@shared/engines';
 import { canonicalizeEngineModelId, engineUsesDshCatalog } from '@shared/engineModelCatalog';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
+import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../store/customAcpStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
@@ -58,6 +59,7 @@ import { AboutPane } from './SettingsAboutPane';
 import { DataDirCard, StorageUsageCard, FsGuardSection } from './SettingsStorageCards';
 import { CodexConfigCard, KimiConfigCard, OpencodeConfigCard, OmpConfigCard, ClaudeConfigCard, DshConfigCard, CompatAuditCard, LogsCard } from './SettingsEngineCards';
 import { EngineModelVisibility } from './SettingsModelVisibility';
+import { SettingsCustomAcp } from './SettingsCustomAcp';
 
 type MainCategory = 'general' | 'appearance' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 
@@ -254,6 +256,11 @@ export default function SettingsView(): JSX.Element | null {
   const availability = useChatStore((s) => s.engineAvailability);
   const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
   const engineOrder = useEngineOrder();
+  const customAcpSnapshot = useCustomAcpStore((s) => s.snapshot);
+  const enabledCustomAcpCount = useMemo(
+    () => selectEnabledCustomAcpProfiles(customAcpSnapshot).length,
+    [customAcpSnapshot],
+  );
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   const [category, setCategory] = useState<Category>('general');
@@ -313,7 +320,7 @@ export default function SettingsView(): JSX.Element | null {
       const state = useChatStore.getState();
       const sv = state.shellView?.kind === 'settings' ? state.shellView : null;
       const focus = storeFocusEngine ?? sv?.focusEngine ?? null;
-      if (focus && isEngine(focus)) {
+      if (focus && (isEngine(focus) || isCustomAcpEngine(focus))) {
         // 直达该引擎子页：清搜索、从头看（该页旧记忆位置作废，否则落在半截）。
         // setCategory / clearSettingsFocusEngine 触发重渲染 → 下一拍按新分类量胶囊与回贴。
         setCategory(focus);
@@ -432,17 +439,20 @@ export default function SettingsView(): JSX.Element | null {
     scrollRestore.onScroll(e.currentTarget);
   };
 
+  const isCustomAcpCategory = (c: Category): boolean => isCustomAcpEngine(c as EngineId);
   const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
   const categoryLabel = (c: Category): string =>
     c === 'engines'
       ? t('settingsEngines')
       : c === 'tools'
         ? t('settingsTools')
-        : isEngine(c)
-          ? ENGINE_LABELS[c]
-          : isTool(c)
-            ? t(TOOL_CATEGORIES.find((x) => x.id === c)!.key)
-            : t(CATEGORIES.find((x) => x.id === c)!.key);
+        : isCustomAcpCategory(c)
+          ? t('customAcpSection')
+          : isEngine(c)
+            ? ENGINE_LABELS[c]
+            : isTool(c)
+              ? t(TOOL_CATEGORIES.find((x) => x.id === c)!.key)
+              : t(CATEGORIES.find((x) => x.id === c)!.key);
   /** 分类的可搜索词条：静态表 + 工具 hint / 引擎 hint 自动并入（hint 正文很
    *  适合做搜索摘要，且不需要为每个子页逐词维护）。 */
   const categorySearchTerms = (c: Category): readonly MsgKey[] => {
@@ -455,7 +465,19 @@ export default function SettingsView(): JSX.Element | null {
       return [...own, tool.key, tool.hintKey];
     }
     if (c === 'engines') {
-      return [...own, ...engineOrder.map((id) => engineHintKey(id))];
+      return [...own, ...engineOrder.map((id) => engineHintKey(id)), 'customAcpSection'];
+    }
+    if (isCustomAcpCategory(c)) {
+      return [
+        'customAcpSection',
+        'customAcpSubtitle',
+        'customAcpAdd',
+        'customAcpCommand',
+        'customAcpEnv',
+        'customAcpProbeHandshake',
+        'customAcpProbeSession',
+        ...own,
+      ];
     }
     if (isEngine(c)) {
       return [engineHintKey(c), 'engineDefaultTitle', 'engineDefaultHint', ...own];
@@ -466,14 +488,23 @@ export default function SettingsView(): JSX.Element | null {
   const categoryVisible = (c: Category): boolean => {
     if (!query) return true;
     if (categoryLabel(c).toLocaleLowerCase().includes(query)) return true;
+    if (
+      isCustomAcpCategory(c) &&
+      customAcpSnapshot.profiles.some(
+        (p) => p.label.toLocaleLowerCase().includes(query) || p.command.toLocaleLowerCase().includes(query),
+      )
+    ) {
+      return true;
+    }
     return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
   };
   // 前三个固定页（通用 / 外观 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
   const fixedTop = CATEGORIES.slice(0, 3).filter((c) => categoryVisible(c.id));
   const fixedBottom = CATEGORIES.slice(3).filter((c) => categoryVisible(c.id));
   const engineMatches = engineOrder.filter((id) => categoryVisible(id));
+  const customAcpVisible = categoryVisible(ACP_MANIFEST.id);
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
-  const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
+  const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0 || customAcpVisible;
   const toolsGroupVisible = categoryVisible('tools') || toolMatches.length > 0;
   /** Enter 跳转目标：按导航视觉顺序取第一个可见分类；子页优先于其分组
    *  总览页（如搜「Kimi」直接进 Kimi 引擎页），内容区随后自动扫描该页并
@@ -481,6 +512,7 @@ export default function SettingsView(): JSX.Element | null {
   const firstNavMatch: Category | null =
     fixedTop[0]?.id ??
     engineMatches[0] ??
+    (customAcpVisible ? ACP_MANIFEST.id : null) ??
     (categoryVisible('engines') ? 'engines' : null) ??
     toolMatches[0]?.id ??
     (categoryVisible('tools') ? 'tools' : null) ??
@@ -586,6 +618,24 @@ export default function SettingsView(): JSX.Element | null {
               </Tip>
             );
           })}
+          {customAcpVisible && (
+            <button
+              ref={(el) => { navRefs.current[ACP_MANIFEST.id] = el; }}
+              onClick={() => setCategory(ACP_MANIFEST.id)}
+              className={`${navBtnCls(category === ACP_MANIFEST.id)} pl-[29px]`}
+            >
+              <EngineIcon engine={ACP_MANIFEST.id} size={14} />
+              <span className="min-w-0 flex-1 truncate text-left">{t('customAcpSection')}</span>
+              {(compatByEngine?.[ACP_MANIFEST.id]?.length ?? 0) > 0 && (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
+              )}
+              {enabledCustomAcpCount > 0 && (
+                <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] font-medium tabular-nums text-accent">
+                  {enabledCustomAcpCount}
+                </span>
+              )}
+            </button>
+          )}
           </>
           )}
           {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
@@ -651,6 +701,7 @@ export default function SettingsView(): JSX.Element | null {
             {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} searchQuery={settingsQuery} />}
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
+            {isCustomAcpCategory(category) && <SettingsCustomAcp />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
             {category === 'notifications' && (
               <div className="space-y-7">

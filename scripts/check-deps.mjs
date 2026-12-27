@@ -77,7 +77,7 @@ const ALIASES = [
   ['@test/', 'test/'],
   ['@/', 'src/renderer/src/'],
 ];
-const ENGINE_ADAPTERS = ['claude', 'codex', 'omp', 'opencode', 'kimi', 'dsh', 'antigravity', 'pi'];
+const ENGINE_ADAPTERS = ['claude', 'codex', 'omp', 'opencode', 'kimi', 'dsh', 'antigravity', 'pi', 'acp-custom'];
 
 export const RULES = {
   D1: 'shared-pure',

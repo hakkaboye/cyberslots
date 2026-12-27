@@ -56,6 +56,11 @@ export function maskSensitiveInlineText(text: string): string {
         new RegExp(`(${keyBoundary}${keyName}\\s*[:=]\\s*)([^\\s,;"'&]+)`, 'gi'),
         (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
       )
+      // ③b 空格分隔的 CLI 敏感参数（`--api-key <secret>` / `--token <secret>` / `-p <secret>`）
+      .replace(
+        /((?:^|\s)--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer[-_]?token|secret|client[-_]?secret|password|passwd|pwd)\s+)([^\s,;"'&]+)/gi,
+        (_m, p1: string, p2: string) => (p2.startsWith('-') ? `${p1}${p2}` : `${p1}${maskValue(p2)}`),
+      )
       // ④ JSON 形态（`"api_key": "sk-…"` / `"proxy-authorization": "…"`）——
       //    键名允许任意 `[-_.A-Za-z0-9]` 前缀修饰（惰性，命中最近的敏感词）。
       .replace(

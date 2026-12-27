@@ -19,7 +19,7 @@ import type {
   SessionMeta,
 } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import { ENGINE_IDS, engineManifest, kimiKapCatalogAvailable } from '@shared/engines';
+import { BUILT_IN_ENGINE_IDS, engineManifest, isCustomAcpEngine, kimiKapCatalogAvailable } from '@shared/engines';
 import { mergeEngineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { collectProviderNames, hiddenModelSlugs, modelProviderLabel, modelVisibilitySpec } from '@shared/modelCatalog';
 import {
@@ -512,7 +512,7 @@ function entryHasUnknownProbe(entry: unknown): boolean {
 const isHealthyProbeCell = (_engine: EngineId, value: unknown): boolean => !entryHasUnknownProbe(value);
 
 function unknownEnginesInSnap(snap: EngineConfigsSnapshot, engines?: readonly EngineId[]): EngineId[] {
-  const keys = engines ?? ENGINE_IDS;
+  const keys = engines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
   const out: EngineId[] = [];
   for (const id of keys) {
     if (entryHasUnknownProbe(snap?.[id])) out.push(id);
@@ -549,7 +549,10 @@ interface TierCellInspection {
   readonly maxRevision: number;
 }
 
-function inspectFullTierCells(configKey: string, engines: readonly EngineId[] = ENGINE_IDS): TierCellInspection {
+function inspectFullTierCells(
+  configKey: string,
+  engines: readonly EngineId[] = BUILT_IN_ENGINE_IDS,
+): TierCellInspection {
   const present: Partial<Record<EngineId, EngineProbeCell>> = {};
   const missing: EngineId[] = [];
   let oldestStoredAt = Number.POSITIVE_INFINITY;
@@ -584,7 +587,7 @@ function assembleFullSnap(
     return fullSnapMemo.snap;
   }
   const assembled = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
-  for (const id of ENGINE_IDS) {
+  for (const id of BUILT_IN_ENGINE_IDS) {
     const cell = inspection.present[id] ?? secondary?.[id];
     assembled[id] = cell ? cell.value : fallback?.[id]!;
   }
@@ -611,7 +614,7 @@ function runEngineConfigsProbe(
     reason: string;
   },
 ): Promise<EngineProbeLoadResult> {
-  const isAll = targetEngines.length === ENGINE_IDS.length;
+  const isAll = targetEngines.length === BUILT_IN_ENGINE_IDS.length;
   if (!options.background && !engineProbeStore.hasInFlight('full', configKey, targetEngines, { forceOnly: options.force })) {
     noteSnapProbeMiss(options.reason, targetEngines);
   }
@@ -714,7 +717,7 @@ export async function loadEngineConfigsSnap(
         return assembleFullSnap(configKey, before);
       }
       // 60s SWR：先返回陈旧全量快照（保留未受单引擎 SWR 清空的 fullSnapMemo），后台静默刷新过期槽位。
-      const staleEngines = ENGINE_IDS.filter((id) => now - before.present[id]!.storedAt >= ENGINES_SNAP_FRESH_MS);
+      const staleEngines = BUILT_IN_ENGINE_IDS.filter((id) => now - before.present[id]!.storedAt >= ENGINES_SNAP_FRESH_MS);
       const swrTargets = staleEngines.filter((id) => !hasActiveSingleLoad(id, configKey));
       if (swrTargets.length > 0) {
         void runEngineConfigsProbe(opts, configKey, swrTargets, {
@@ -742,27 +745,27 @@ export async function loadEngineConfigsSnap(
       opts,
       configKey,
       before.missing,
-      before.missing.length === ENGINE_IDS.length ? 'cold' : 'gap-fill',
+      before.missing.length === BUILT_IN_ENGINE_IDS.length ? 'cold' : 'gap-fill',
     );
     if (gen !== enginesLoadGeneration) {
-      return storeEnginesCount === ENGINE_IDS.length && storeRes
+      return storeEnginesCount === BUILT_IN_ENGINE_IDS.length && storeRes
         ? storeRes.snap
         : assembleFullSnap(configKey, inspectFullTierCells(configKey), fallback, before.present, false);
     }
     const isCleanFull =
-      before.missing.length === ENGINE_IDS.length &&
-      storeEnginesCount === ENGINE_IDS.length &&
+      before.missing.length === BUILT_IN_ENGINE_IDS.length &&
+      storeEnginesCount === BUILT_IN_ENGINE_IDS.length &&
       fullGenAtStart === fullSnapLoadGen &&
       storeRes !== undefined &&
-      storeRes.currentEngines.length === ENGINE_IDS.length &&
-      storeRes.committedEngines.length === ENGINE_IDS.length;
+      storeRes.currentEngines.length === BUILT_IN_ENGINE_IDS.length &&
+      storeRes.committedEngines.length === BUILT_IN_ENGINE_IDS.length;
     if (isCleanFull) {
       fullSnapMemo = { configKey, revision: storeRes.revision, snapGen: snapGenAtStart, snap: storeRes.snap };
       return storeRes.snap;
     }
     const after = inspectFullTierCells(configKey);
     const assembled = assembleFullSnap(configKey, after, fallback, before.present, fullGenAtStart === fullSnapLoadGen);
-    const staleOthers = ENGINE_IDS.filter((id) => {
+    const staleOthers = BUILT_IN_ENGINE_IDS.filter((id) => {
       const c = after.present[id];
       return c && Date.now() - c.storedAt >= ENGINES_SNAP_FRESH_MS && !hasActiveSingleLoad(id, configKey);
     });
@@ -777,7 +780,7 @@ export async function loadEngineConfigsSnap(
   }
 
   // force=true：若已有同 configKey 的在途 force 全量探测则合流，否则作废 full 槽位并推进代次。
-  const hasForceInFlight = engineProbeStore.hasInFlight('full', configKey, ENGINE_IDS, { forceOnly: true });
+  const hasForceInFlight = engineProbeStore.hasInFlight('full', configKey, BUILT_IN_ENGINE_IDS, { forceOnly: true });
   if (!hasForceInFlight) {
     enginesSnapGen += 1;
     enginesLoadGeneration += 1;
@@ -791,7 +794,7 @@ export async function loadEngineConfigsSnap(
   const gen = enginesLoadGeneration;
   const fullGenAtStart = fullSnapLoadGen;
   const snapGenAtStart = enginesSnapGen;
-  const res = await runEngineConfigsProbe(opts, configKey, ENGINE_IDS, {
+  const res = await runEngineConfigsProbe(opts, configKey, BUILT_IN_ENGINE_IDS, {
     force: true,
     bypassInFlight: !hasForceInFlight,
     reason: 'force',
@@ -800,8 +803,8 @@ export async function loadEngineConfigsSnap(
     gen === enginesLoadGeneration &&
     fullGenAtStart === fullSnapLoadGen &&
     snapGenAtStart === enginesSnapGen &&
-    res.currentEngines.length === ENGINE_IDS.length &&
-    res.committedEngines.length === ENGINE_IDS.length
+    res.currentEngines.length === BUILT_IN_ENGINE_IDS.length &&
+    res.committedEngines.length === BUILT_IN_ENGINE_IDS.length
   ) {
     fullSnapMemo = { configKey, revision: res.revision, snapGen: snapGenAtStart, snap: res.snap };
     return res.snap;
@@ -860,7 +863,7 @@ function singleSnapViewFromStore(
     return assembleFullSnap(configKey, inspection, undefined, undefined, false);
   }
   const partial = {} as Record<EngineId, EngineConfigsSnapshot[EngineId]>;
-  for (const id of ENGINE_IDS) {
+  for (const id of BUILT_IN_ENGINE_IDS) {
     const c = inspection.present[id];
     if (c) partial[id] = c.value;
   }
@@ -972,6 +975,7 @@ export async function isEngineAvailable(
   force: boolean,
   settings: SettingsStore,
 ): Promise<boolean> {
+  if (isCustomAcpEngine(engine)) return false;
   let res = await loadSingleEngineConfigSnap(engine, force, settings);
   if (res.invalidated) res = await loadSingleEngineConfigSnap(engine, false, settings);
   return mergeEngineAvailabilityFromSnapshot(null, res.snap)[engine];
@@ -984,7 +988,9 @@ export async function listAvailableEngines(
 ): Promise<EngineInfo[]> {
   const snap = await loadEngineConfigsSnap(force, settings);
   const avail = mergeEngineAvailabilityFromSnapshot(null, snap);
-  const order = settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[]);
+  const order = (settings.get().engineOrder ?? (Object.keys(ENGINE_LABELS) as EngineId[])).filter(
+    (id) => !isCustomAcpEngine(id),
+  );
   return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
 }
 
@@ -1087,8 +1093,8 @@ const SEGMENT_BUILDERS = new Map<EngineId, SegmentBuilder>([
 ]);
 
 function normalizeRequestedEngines(raw?: readonly EngineId[]): { all: boolean; list: EngineId[]; key: string } {
-  if (raw === undefined) return { all: true, list: Object.keys(ENGINE_LABELS) as EngineId[], key: '*' };
-  const valid = new Set<string>(Object.keys(ENGINE_LABELS));
+  if (raw === undefined) return { all: true, list: [...BUILT_IN_ENGINE_IDS], key: '*' };
+  const valid = new Set<string>(BUILT_IN_ENGINE_IDS);
   const unique = [...new Set(raw.filter((id): id is EngineId => typeof id === 'string' && valid.has(id)))].sort();
   return { all: false, list: unique, key: unique.join('\0') };
 }
@@ -1120,7 +1126,7 @@ async function buildCatalog(
   kimiRevision?: number;
 }> {
   const isSubset = requestedEngines !== undefined;
-  const targetEngines = requestedEngines ?? ENGINE_IDS;
+  const targetEngines = requestedEngines ?? (BUILT_IN_ENGINE_IDS as readonly EngineId[]);
   const wantedSet = isSubset ? new Set<EngineId>(requestedEngines) : undefined;
   const wants = (id: EngineId): boolean => !wantedSet || wantedSet.has(id);
   const settings = deps.settings.get();

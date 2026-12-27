@@ -6,12 +6,14 @@
  */
 
 import type { SessionMeta, WorkspaceInfo } from './types';
-import { isRemoteVisible, pathBaseName, pathKey, sessionProjectKey, type RemoteProjectEntry } from './remote';
+import { isDesktopSessionVisible, pathBaseName, pathKey, sessionProjectKey, type RemoteProjectEntry } from './remote';
 import { computeFamilyTimestamps } from './sessionFamily';
 
 export interface DeriveProjectsOptions {
   /** 预计算的家族活跃时间（如桌面端含 xagent 派生节点）。省略时基于传入 sessions 计算。 */
   familyTimes?: Map<string, number>;
+  /** 会话可见性谓词（默认桌面可见，保留 custom-acp 项目；手机端 project.list 显式传 isRemoteVisible）。 */
+  visibility?: (session: SessionMeta) => boolean;
 }
 
 /**
@@ -24,10 +26,11 @@ export function deriveProjects(
 ): RemoteProjectEntry[] {
   const wsIds = new Set(workspaces.map((w) => w.id));
   const familyTimes = opts?.familyTimes ?? computeFamilyTimestamps([...sessions]);
+  const isVisible = opts?.visibility ?? isDesktopSessionVisible;
   const byKey = new Map<string, { cwd: string; latest: number }>();
 
   for (const s of sessions) {
-    if (!isRemoteVisible(s)) continue;
+    if (!isVisible(s)) continue;
     if (s.chatMode !== 'work') continue;
     if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
     const raw = sessionProjectKey(s);

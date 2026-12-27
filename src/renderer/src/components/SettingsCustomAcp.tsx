@@ -1,0 +1,693 @@
+/**
+ * SettingsCustomAcp — 桌面设置页「自定义 ACP」本地 CLI 配置与探针管理面板。
+ *
+ * 严格遵守：
+ *  - 零明文 env 回显：仅展示已设置的变量名与「已设置」徽标，新增/覆盖/删除通过 envPatch 提交；
+ *  - 风险披露常驻：顶部明示本地进程执行风险与 Phase 1 桌面能力边界；
+ *  - UI 公理 D1/D2：卡片内部控件采用柔和无框底衬（bg-bg-input / bg-bg-hover），杜绝 Box-in-Box 叠框。
+ */
+
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  Pencil,
+  Play,
+  Plus,
+  ShieldAlert,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+import {
+  CUSTOM_ACP_COLOR_TOKENS,
+  defaultMonogramText,
+  type AdminCustomAcpProfile,
+  type CustomAcpColorToken,
+  type CustomAcpProfileIcon,
+  type CustomAcpProfileStatus,
+} from '@shared/customAcp';
+import { ACP_MANIFEST, BUILT_IN_ENGINE_IDS, type BuiltInEngineId } from '@shared/engines';
+import { useT, type MsgKey } from '../i18n';
+import { useCustomAcpStore } from '../store/customAcpStore';
+import { showToast } from '../store/toastStore';
+import { BrandSpinner } from './brand';
+import { ENGINE_LABELS, EngineIcon } from './EngineIcon';
+import { Select } from './Select';
+import { Toggle } from './SettingRow';
+
+const STATUS_BADGE_MAP: Record<CustomAcpProfileStatus, { key: MsgKey; cls: string }> = {
+  unverified: { key: 'customAcpStatusUnverified', cls: 'bg-bg-active text-ink-faint' },
+  initialized: { key: 'customAcpStatusInitialized', cls: 'bg-ok/12 text-ok' },
+  'session-ready': { key: 'customAcpStatusSessionReady', cls: 'bg-ok/15 text-ok' },
+  'auth-required': { key: 'customAcpStatusAuthRequired', cls: 'bg-warn/15 text-warn' },
+  'not-found': { key: 'customAcpStatusNotFound', cls: 'bg-err/12 text-err' },
+  'spawn-failed': { key: 'customAcpStatusSpawnFailed', cls: 'bg-err/12 text-err' },
+  unsupported: { key: 'customAcpStatusUnsupported', cls: 'bg-err/12 text-err' },
+  disabled: { key: 'customAcpStatusDisabled', cls: 'bg-bg-active text-ink-faint' },
+  deleted: { key: 'customAcpStatusDisabled', cls: 'bg-bg-active text-ink-faint' },
+  'needs-rebind': { key: 'customAcpStatusNeedsRebind', cls: 'bg-warn/15 text-warn' },
+};
+
+const COLOR_SWATCH_CLS: Record<CustomAcpColorToken, string> = {
+  slate: 'bg-slate-500',
+  blue: 'bg-blue-500',
+  emerald: 'bg-emerald-500',
+  amber: 'bg-amber-500',
+  rose: 'bg-rose-500',
+  violet: 'bg-violet-500',
+  cyan: 'bg-cyan-500',
+  orange: 'bg-orange-500',
+};
+
+interface ProfileDraft {
+  id?: string;
+  label: string;
+  enabled: boolean;
+  command: string;
+  argsText: string;
+  systemPrompt: string;
+  iconKind: 'monogram' | 'fallback';
+  iconText: string;
+  colorToken: CustomAcpColorToken;
+  existingEnvKeys: string[];
+  envRemove: string[];
+  envPendingSet: Array<{ key: string; value: string }>;
+}
+
+function emptyDraft(): ProfileDraft {
+  return {
+    label: '',
+    enabled: true,
+    command: '',
+    argsText: '--acp',
+    systemPrompt: '',
+    iconKind: 'monogram',
+    iconText: '',
+    colorToken: 'blue',
+    existingEnvKeys: [],
+    envRemove: [],
+    envPendingSet: [],
+  };
+}
+
+function draftFromProfile(profile: AdminCustomAcpProfile): ProfileDraft {
+  return {
+    id: profile.id,
+    label: profile.label,
+    enabled: profile.enabled,
+    command: profile.command,
+    argsText: profile.args.join('\n'),
+    systemPrompt: profile.systemPrompt ?? '',
+    iconKind: profile.icon?.kind === 'fallback' ? 'fallback' : 'monogram',
+    iconText: profile.icon?.text ?? '',
+    colorToken: profile.icon?.colorToken ?? 'slate',
+    existingEnvKeys: profile.envMeta.map((e) => e.key),
+    envRemove: [],
+    envPendingSet: [],
+  };
+}
+
+export function SettingsCustomAcp(): JSX.Element {
+  const t = useT();
+  const snapshot = useCustomAcpStore((s) => s.snapshot);
+  const loaded = useCustomAcpStore((s) => s.loaded);
+  const probingId = useCustomAcpStore((s) => s.probingId);
+  const lastProbeById = useCustomAcpStore((s) => s.lastProbeById);
+  const load = useCustomAcpStore((s) => s.load);
+  const upsert = useCustomAcpStore((s) => s.upsert);
+  const remove = useCustomAcpStore((s) => s.remove);
+  const reorder = useCustomAcpStore((s) => s.reorder);
+  const setGroupAnchor = useCustomAcpStore((s) => s.setGroupAnchor);
+  const probe = useCustomAcpStore((s) => s.probe);
+
+  const [draft, setDraft] = useState<ProfileDraft | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [newEnvKey, setNewEnvKey] = useState('');
+  const [newEnvVal, setNewEnvVal] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!loaded) void load();
+  }, [loaded, load]);
+
+  const openCreate = (): void => {
+    setFormError(null);
+    setNewEnvKey('');
+    setNewEnvVal('');
+    setDraft(emptyDraft());
+  };
+
+  const openEdit = (profile: AdminCustomAcpProfile): void => {
+    setFormError(null);
+    setNewEnvKey('');
+    setNewEnvVal('');
+    setDraft(draftFromProfile(profile));
+  };
+
+  const handleSave = async (): Promise<void> => {
+    if (!draft) return;
+    setFormError(null);
+    const label = draft.label.trim();
+    const command = draft.command.trim();
+    if (!label || !command) {
+      setFormError(`${t('customAcpName')} / ${t('customAcpCommand')}`);
+      return;
+    }
+    const args = draft.argsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const envSet: Record<string, string> = {};
+    for (const entry of draft.envPendingSet) {
+      if (entry.key.trim()) envSet[entry.key.trim()] = entry.value;
+    }
+    const icon: CustomAcpProfileIcon =
+      draft.iconKind === 'fallback'
+        ? { kind: 'fallback', colorToken: draft.colorToken }
+        : {
+            kind: 'monogram',
+            text: draft.iconText.trim() || defaultMonogramText(label),
+            colorToken: draft.colorToken,
+          };
+
+    setSaving(true);
+    try {
+      await upsert({
+        ...(draft.id ? { id: draft.id } : {}),
+        label,
+        enabled: draft.enabled,
+        command,
+        args,
+        ...(Object.keys(envSet).length > 0 || draft.envRemove.length > 0
+          ? {
+              envPatch: {
+                ...(Object.keys(envSet).length > 0 ? { set: envSet } : {}),
+                ...(draft.envRemove.length > 0 ? { remove: draft.envRemove } : {}),
+              },
+            }
+          : {}),
+        ...(draft.systemPrompt.trim() ? { systemPrompt: draft.systemPrompt.trim() } : {}),
+        icon,
+      });
+      setDraft(null);
+      setNewEnvKey('');
+      setNewEnvVal('');
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleEnabled = async (profile: AdminCustomAcpProfile, nextEnabled: boolean): Promise<void> => {
+    try {
+      await upsert({
+        id: profile.id,
+        label: profile.label,
+        enabled: nextEnabled,
+        command: profile.command,
+        args: profile.args,
+        ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
+        ...(profile.icon ? { icon: profile.icon } : {}),
+      });
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleMove = async (index: number, delta: -1 | 1): Promise<void> => {
+    const ids = snapshot.profiles.map((p) => p.id);
+    const target = index + delta;
+    if (target < 0 || target >= ids.length) return;
+    const copy = [...ids];
+    const [item] = copy.splice(index, 1);
+    copy.splice(target, 0, item!);
+    try {
+      await reorder(copy);
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleProbe = async (profileId: string, mode: 'handshake' | 'session'): Promise<void> => {
+    try {
+      const res = await probe(profileId, mode);
+      const badge = STATUS_BADGE_MAP[res.status];
+      showToast({
+        message: `${t(badge.key)}${res.agentName ? ` · ${res.agentName}` : ''}`,
+        kind: res.status === 'initialized' || res.status === 'session-ready' ? 'success' : 'warn',
+      });
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleDelete = async (id: string): Promise<void> => {
+    try {
+      await remove(id);
+      setConfirmDeleteId(null);
+      if (draft?.id === id) setDraft(null);
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleAddPendingEnv = (): void => {
+    if (!draft) return;
+    const key = newEnvKey.trim();
+    if (!key) return;
+    setDraft({
+      ...draft,
+      envRemove: draft.envRemove.filter((k) => k !== key),
+      envPendingSet: [...draft.envPendingSet.filter((e) => e.key !== key), { key, value: newEnvVal }],
+    });
+    setNewEnvKey('');
+    setNewEnvVal('');
+  };
+
+  const readOnlyStore = snapshot.storeCorrupt === true;
+
+  return (
+    <div className="space-y-5">
+      <p className="text-ui leading-6 text-ink-soft">{t('customAcpSubtitle')}</p>
+
+      {readOnlyStore && (
+        <div className="flex items-start gap-2.5 rounded-xl bg-err/10 px-4 py-3 text-ui leading-5 text-err">
+          <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+          <span>{t('customAcpStoreCorruptBanner')}</span>
+        </div>
+      )}
+
+      <div className="flex items-start gap-2.5 rounded-xl bg-warn/10 px-4 py-3 text-[12px] leading-5 text-ink-soft">
+        <ShieldAlert size={15} className="mt-0.5 shrink-0 text-warn" />
+        <span>{t('customAcpRiskBanner')}</span>
+      </div>
+
+      {/* 顶部操作栏：添加 + 分组锚点 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button
+          type="button"
+          disabled={readOnlyStore}
+          onClick={openCreate}
+          className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+        >
+          <Plus size={14} />
+          <span>{t('customAcpAdd')}</span>
+        </button>
+
+        <div className="flex items-center gap-2 text-[12px] text-ink-soft">
+          <span className="shrink-0">{t('customAcpGroupAnchor')}</span>
+          <Select
+            disabled={readOnlyStore}
+            value={snapshot.groupAnchor.afterBuiltin ?? ''}
+            onChange={(val) => {
+              const next = val as BuiltInEngineId | '';
+              void setGroupAnchor(next ? { afterBuiltin: next } : {});
+            }}
+            className="rounded-lg bg-bg-input px-2.5 py-1 text-[12px] text-ink outline-none"
+          >
+            <option value="">{t('customAcpGroupAnchorEnd')}</option>
+            {BUILT_IN_ENGINE_IDS.map((id) => (
+              <option key={id} value={id}>
+                {t('customAcpGroupAnchorAfter', { engine: ENGINE_LABELS[id] })}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+
+      {/* 新建 / 编辑表单 */}
+      {draft && (
+        <div className="space-y-4 rounded-2xl border border-line bg-bg-panel p-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <EngineIcon
+                engine={ACP_MANIFEST.id}
+                size={18}
+                customIcon={
+                  draft.iconKind === 'fallback'
+                    ? { kind: 'fallback', colorToken: draft.colorToken }
+                    : {
+                        kind: 'monogram',
+                        text: draft.iconText.trim() || defaultMonogramText(draft.label || 'ACP'),
+                        colorToken: draft.colorToken,
+                      }
+                }
+              />
+              <span className="text-sm font-semibold">
+                {draft.id ? `${t('customAcpEdit')} · ${draft.label || draft.id}` : t('customAcpAdd')}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDraft(null)}
+              aria-label={t('customAcpCancel')}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <X size={14} />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="space-y-1">
+              <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpName')}</span>
+              <input
+                value={draft.label}
+                onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                placeholder={t('customAcpNamePlaceholder')}
+                className="w-full rounded-lg bg-bg-input px-3 py-1.5 text-ui text-ink outline-none placeholder:text-ink-faint"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpCommand')}</span>
+              <input
+                value={draft.command}
+                onChange={(e) => setDraft({ ...draft, command: e.target.value })}
+                placeholder={t('customAcpCommandPlaceholder')}
+                className="w-full rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpArgs')}</span>
+            <textarea
+              rows={2}
+              value={draft.argsText}
+              onChange={(e) => setDraft({ ...draft, argsText: e.target.value })}
+              placeholder={t('customAcpArgsPlaceholder')}
+              className="w-full resize-y rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+            />
+            <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpArgsHint')}</span>
+          </label>
+
+          {/* 加密环境变量区（永不回显已存明文） */}
+          <div className="space-y-2">
+            <div className="text-[11.5px] font-medium text-ink-soft">{t('customAcpEnv')}</div>
+            {!snapshot.encryptionAvailable ? (
+              <div className="rounded-lg bg-warn/10 px-3 py-2 text-[11.5px] text-warn">
+                {t('customAcpEnvUnavailable')}
+              </div>
+            ) : (
+              <>
+                {(draft.existingEnvKeys.length > 0 || draft.envPendingSet.length > 0) && (
+                  <div className="space-y-1.5">
+                    {draft.existingEnvKeys
+                      .filter((k) => !draft.envRemove.includes(k) && !draft.envPendingSet.some((p) => p.key === k))
+                      .map((key) => (
+                        <div key={key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
+                          <span className="min-w-0 flex-1 truncate font-mono text-ink">{key}</span>
+                          <span className="shrink-0 rounded-md bg-ok/12 px-1.5 py-0.5 text-[10.5px] text-ok">
+                            {t('customAcpEnvSetBadge')}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDraft({ ...draft, envRemove: [...draft.envRemove, key] })}
+                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                          >
+                            {t('customAcpDelete')}
+                          </button>
+                        </div>
+                      ))}
+                    {draft.envPendingSet.map((entry) => (
+                      <div key={entry.key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
+                        <span className="min-w-0 flex-1 truncate font-mono text-ink">{entry.key}</span>
+                        <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
+                          ••••••••
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDraft({
+                              ...draft,
+                              envPendingSet: draft.envPendingSet.filter((p) => p.key !== entry.key),
+                            })
+                          }
+                          className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                        >
+                          {t('customAcpDelete')}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    value={newEnvKey}
+                    onChange={(e) => setNewEnvKey(e.target.value)}
+                    placeholder={t('customAcpEnvKeyPlaceholder')}
+                    className="min-w-[150px] flex-1 rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                  />
+                  <input
+                    type="password"
+                    value={newEnvVal}
+                    onChange={(e) => setNewEnvVal(e.target.value)}
+                    placeholder={t('customAcpEnvValuePlaceholder')}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddPendingEnv();
+                      }
+                    }}
+                    className="min-w-[180px] flex-[1.4] rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                  />
+                  <button
+                    type="button"
+                    disabled={!newEnvKey.trim()}
+                    onClick={handleAddPendingEnv}
+                    className="shrink-0 rounded-lg bg-bg-active px-3 py-1.5 text-[12px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-45"
+                  >
+                    {t('customAcpEnvAdd')}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* 徽章与强调色 */}
+          <div className="space-y-2">
+            <div className="text-[11.5px] font-medium text-ink-soft">{t('customAcpIconSection')}</div>
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="flex items-center gap-2 text-[12px] text-ink-soft">
+                <input
+                  type="checkbox"
+                  checked={draft.iconKind === 'fallback'}
+                  onChange={(e) => setDraft({ ...draft, iconKind: e.target.checked ? 'fallback' : 'monogram' })}
+                />
+                <span>{t('customAcpIconFallback')}</span>
+              </label>
+              {draft.iconKind === 'monogram' && (
+                <input
+                  maxLength={2}
+                  value={draft.iconText}
+                  onChange={(e) => setDraft({ ...draft, iconText: e.target.value })}
+                  placeholder={t('customAcpIconMonogram')}
+                  className="w-32 rounded-lg bg-bg-input px-2.5 py-1 text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                />
+              )}
+              <div className="flex items-center gap-1.5">
+                {CUSTOM_ACP_COLOR_TOKENS.map((token) => (
+                  <button
+                    key={token}
+                    type="button"
+                    aria-label={token}
+                    onClick={() => setDraft({ ...draft, colorToken: token })}
+                    className={`h-5 w-5 rounded-full transition ${COLOR_SWATCH_CLS[token]} ${
+                      draft.colorToken === token ? 'ring-2 ring-accent ring-offset-2 ring-offset-bg-panel' : 'opacity-70 hover:opacity-100'
+                    }`}
+                  />
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpSystemPrompt')}</span>
+            <textarea
+              rows={2}
+              value={draft.systemPrompt}
+              onChange={(e) => setDraft({ ...draft, systemPrompt: e.target.value })}
+              placeholder={t('customAcpSystemPromptPlaceholder')}
+              className="w-full resize-y rounded-lg bg-bg-input px-3 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint"
+            />
+          </label>
+
+          {formError && (
+            <div className="rounded-lg bg-err/10 px-3 py-2 text-[12px] text-err">{formError}</div>
+          )}
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setDraft(null)}
+              className="rounded-full bg-bg-input px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+            >
+              {t('customAcpCancel')}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void handleSave()}
+              className="inline-flex items-center gap-1.5 rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+            >
+              {saving && <BrandSpinner size={12} color="#ffffff" />}
+              <span>{t('customAcpSave')}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 已配置 Profile 列表 */}
+      {snapshot.profiles.length === 0 ? (
+        <div className="rounded-2xl border border-line bg-bg-panel px-4 py-6 text-center text-ui text-ink-faint">
+          {t('customAcpEmpty')}
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {snapshot.profiles.map((profile, idx) => {
+            const statusMeta = STATUS_BADGE_MAP[profile.status] ?? STATUS_BADGE_MAP.unverified;
+            const probing = probingId === profile.id;
+            const latestProbe = lastProbeById[profile.id];
+            const resumableFlag =
+              latestProbe?.supportsLoadSession !== undefined || latestProbe?.supportsResumeSession !== undefined
+                ? Boolean(latestProbe.supportsLoadSession || latestProbe.supportsResumeSession)
+                : undefined;
+
+            return (
+              <div
+                key={profile.id}
+                className="space-y-2.5 rounded-2xl border border-line bg-bg-panel px-4 py-3.5"
+              >
+                <div className="flex items-center gap-3">
+                  <EngineIcon engine={ACP_MANIFEST.id} size={18} customIcon={profile.icon} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-[13.5px] font-semibold text-ink">{profile.label}</span>
+                      <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${statusMeta.cls}`}>
+                        {t(statusMeta.key)}
+                      </span>
+                      {resumableFlag !== undefined && (
+                        <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 text-[10.5px] text-ink-soft">
+                          {resumableFlag ? t('customAcpResumableYes') : t('customAcpResumableNo')}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[11.5px] text-ink-faint">
+                      {profile.command}
+                      {profile.args.length > 0 ? ` ${profile.args.join(' ')}` : ''}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Toggle
+                      checked={profile.enabled}
+                      disabled={readOnlyStore}
+                      onChange={(next) => void handleToggleEnabled(profile, next)}
+                    />
+                  </div>
+                </div>
+
+                {/* 错误 / 探测摘要 */}
+                {(latestProbe?.error || profile.lastError) && (
+                  <div className="rounded-lg bg-err/8 px-3 py-2 font-mono text-[11px] leading-4 text-err break-all">
+                    {latestProbe?.error ?? profile.lastError}
+                    {latestProbe?.stderrSummary ? `\n${latestProbe.stderrSummary}` : ''}
+                  </div>
+                )}
+
+                {/* 操作按钮行 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => void handleProbe(profile.id, 'handshake')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                    >
+                      {probing ? <BrandSpinner size={11} color="var(--accent)" /> : <Play size={11} />}
+                      <span>{probing ? t('customAcpProbing') : t('customAcpProbeHandshake')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => void handleProbe(profile.id, 'session')}
+                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                    >
+                      <CheckCircle2 size={11} />
+                      <span>{t('customAcpProbeSession')}</span>
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      disabled={readOnlyStore || idx === 0}
+                      aria-label={t('customAcpMoveUp')}
+                      onClick={() => void handleMove(idx, -1)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                    >
+                      <ArrowUp size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={readOnlyStore || idx === snapshot.profiles.length - 1}
+                      aria-label={t('customAcpMoveDown')}
+                      onClick={() => void handleMove(idx, 1)}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={readOnlyStore}
+                      aria-label={t('customAcpEdit')}
+                      onClick={() => openEdit(profile)}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+                    >
+                      <Pencil size={11} />
+                      <span>{t('customAcpEdit')}</span>
+                    </button>
+                    {confirmDeleteId === profile.id ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleDelete(profile.id)}
+                          className="rounded-lg bg-err px-2.5 py-1 text-[11.5px] font-medium text-white transition hover:opacity-90"
+                        >
+                          {t('customAcpDelete')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded-lg bg-bg-input px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
+                        >
+                          {t('customAcpCancel')}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={readOnlyStore}
+                        aria-label={t('customAcpDelete')}
+                        onClick={() => setConfirmDeleteId(profile.id)}
+                        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                      >
+                        <Trash2 size={11} />
+                        <span>{t('customAcpDelete')}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

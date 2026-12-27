@@ -35,6 +35,7 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateResult,
 } from '@shared/ipc';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { resolveWorkspaceName } from '@shared/workspaceName';
 import { L } from '../../i18n';
@@ -441,12 +442,23 @@ export class SessionWorktreeCoordinator {
       trustTargets.push(activeCwd);
     }
     for (const root of trustTargets) {
-      const chk = await this.host.trust.isTrusted(s.meta.engine, root);
+      const isCustomAcp = isCustomAcpEngine(s.meta.engine);
+      const chk = isCustomAcp
+        ? await this.host.trust.isTrusted(s.meta.engine, root, s.meta.customAcpEngineId)
+        : await this.host.trust.isTrusted(s.meta.engine, root);
       if (!chk.trusted) {
-        if (settings.workspaceAutoTrust) {
+        if (!isCustomAcp && settings.workspaceAutoTrust) {
           await this.host.trust.confirm(s.meta.engine, root);
         } else {
-          return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
+          return {
+            meta: { ...s.meta },
+            settings,
+            untrusted: {
+              engine: s.meta.engine,
+              cwd: root,
+              ...(isCustomAcp && s.meta.customAcpEngineId ? { profileId: s.meta.customAcpEngineId } : {}),
+            },
+          };
         }
       }
     }
@@ -1261,12 +1273,18 @@ export class SessionWorktreeCoordinator {
 
   worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult> {
     const s = this.host.sessions.get(req.sessionId);
+    if (s && isCustomAcpEngine(s.meta.engine)) {
+      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
+    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return branchSessionToWorktree(this.branchOutHost(), req);
   }
 
   worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult> {
     const s = this.host.sessions.get(req.sessionId);
+    if (s && isCustomAcpEngine(s.meta.engine)) {
+      throw new Error(L('自定义 ACP 引擎暂不支持 Worktree 隔离。', 'Custom ACP engines do not support Worktree isolation yet.'));
+    }
     if (s) assertSessionWriteControlAllowed(s.meta, 'worktreeIsolate');
     return implementPlanInWorktree(this.branchOutHost(), req);
   }
