@@ -812,11 +812,11 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
       log.warn('settings', 'path rebase file skipped', { file }, err);
     }
   };
-  // messages/*.json（含 *.undo-bak.json 全量备份，结构同款）。
+  // messages/*.json（跳过自描述 *.undo-bak.json 备份，避免把 { version, removed: [...] } 当消息数组改写）。
   const msgsDir = join(target, 'messages');
   try {
     for (const name of readdirSync(msgsDir)) {
-      if (!name.endsWith('.json')) continue;
+      if (!name.endsWith('.json') || name.endsWith('.undo-bak.json')) continue;
       rewrite(join(msgsDir, name), (p) => {
         const r = rebaseMessages(p, oldRoot, target, rebaseOptions);
         return { changed: r.changed, value: r.msgs };
