@@ -1,0 +1,148 @@
+# CyberSlots E2E 独立观察工作流（灰度期 ≥14 天、每档 ≥20 次运行）
+#
+# ⚠️ 为什么不并入 ci.yml：
+#   - `ci.yml` 的 `all-checks-passed` 要求所有顶层 job 均成功（契约 344）；
+#   - `release.yml` 在 publish=true 时要求目标 SHA 的 `ci.yml` 绿灯；
+#   - 因此灰度期放独立工作流，**不写 job 级 continue-on-error: true**，失败照常红，
+#     但不会误阻断 PR 合并或发版。达标后再收敛进 `ci.yml` 并加固 `release.yml`。
+#
+# 架构：1 个 Windows runner 顺序跑 2 个独立 gate ID（harness:e2e:desktop / harness:e2e:mobile），
+# 软顺序（desktop 失败后 mobile 仍继续执行），各自独立 CS_DEV_HOME 与独立 artifact root。
+name: E2E (Observational)
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'ci/**']
+    paths-ignore:
+      - 'README*'
+      - 'assets/**'
+      - 'docs/images/**'
+  workflow_dispatch:
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+  NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
+
+jobs:
+  e2e-windows:
+    name: e2e (windows · desktop + mobile)
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
+
+      - name: Resolve Electron version
+        id: electron-ver
+        shell: bash
+        run: |
+          ver=$(node -e "const v = require('./package-lock.json').packages?.['node_modules/electron']?.version; if (typeof v !== 'string' || !/^\d+\.\d+\.\d+/.test(v.trim())) process.exit(1); process.stdout.write(v.trim());")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Electron binary
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\electron\Cache
+          key: ${{ runner.os }}-electron-v${{ steps.electron-ver.outputs.version }}
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
+
+      - name: Ensure electron binary
+        shell: bash
+        run: node -e "require('electron')" || node node_modules/electron/install.js
+
+      - name: Preflight system Chrome/Edge for mobile simulator
+        shell: pwsh
+        run: |
+          node --input-type=module -e "import { systemBrowserSpecs } from './scripts/harness/cdp.mjs'; const s = await systemBrowserSpecs(); if (!s.length) { console.error('No system Chrome/Edge/Chromium installed'); process.exit(1); } console.log('Found browsers:', s.map((x) => x.label + ':' + x.exe).join(', '));"
+
+      - name: Compute fail-closed E2E plan
+        id: plan
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          $planFile = Join-Path $env:RUNNER_TEMP 'e2e-plan.json'
+          if ($env:EVENT_NAME -eq 'pull_request' -and $env:BASE_SHA) {
+            node scripts/harness/select-e2e.mjs --event pull_request --base $env:BASE_SHA --head $env:HEAD_SHA --out $planFile
+          } else {
+            node scripts/harness/select-e2e.mjs --event $env:EVENT_NAME --head $env:HEAD_SHA --full --out $planFile
+          }
+          "plan_file=$planFile" >> $env:GITHUB_OUTPUT
+
+      - name: Run desktop E2E gate (harness:e2e:desktop)
+        id: desktop
+        shell: pwsh
+        env:
+          CS_E2E_PLAN_FILE: ${{ steps.plan.outputs.plan_file }}
+          CS_HARNESS_RUNS_DIR: ${{ runner.temp }}\cs-e2e-runs-desktop
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'e2e-desktop.log'
+          node scripts/run-gates.mjs ci-e2e-desktop 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
+
+      - name: Run mobile E2E gate (harness:e2e:mobile)
+        id: mobile
+        if: ${{ !cancelled() && steps.plan.outcome == 'success' }}
+        shell: pwsh
+        env:
+          CS_E2E_PLAN_FILE: ${{ steps.plan.outputs.plan_file }}
+          CS_HARNESS_RUNS_DIR: ${{ runner.temp }}\cs-e2e-runs-mobile
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'e2e-mobile.log'
+          node scripts/run-gates.mjs ci-e2e-mobile 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
+
+      - name: Upload sanitized desktop evidence bundle
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-evidence-desktop-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\cs-e2e-runs-desktop\upload
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload sanitized mobile evidence bundle
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-evidence-mobile-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\cs-e2e-runs-mobile\upload
+          if-no-files-found: warn
+          retention-days: 14

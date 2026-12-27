@@ -13,6 +13,7 @@
  */
 
 import type { RemoteMessage, RemoteRaceRole, RemoteStreamSnapshot, SessionRuntimeView } from '../rpc/protocol';
+import { estimateRemotePayloadBytes } from '@shared/remoteMessageRefresh';
 import { RpcError, type RpcClient } from '../rpc/client';
 
 // ------------------------------------------------------------- 自适应页大小
@@ -48,11 +49,6 @@ export const PAGE_LIMIT_MAX = 500;
  *  这个比例才敢放 —— 否则会在目标上下反复横跳（放大→超→缩→放大）。 */
 const PAGE_GROWTH_FACTOR = 2;
 const PAGE_GROWTH_HEADROOM = 0.8;
-/** 估算遍历的节点数/深度上限（防病态嵌套把估算本身拖成主线程长任务）。
- *  本机 341 个真实会话实测：单条对象图最深 5 层、500 条整页最多 ≈9 万节点，
- *  远在预算内 —— 触顶只可能是病态数据，届时按「无限重」保守处理（见下）。 */
-const ESTIMATE_MAX_NODES = 200_000;
-const ESTIMATE_MAX_DEPTH = 12;
 
 /**
  * 轻量体量估算：只遍历**已解析**对象、累加字符串长度 ×2，不做 stringify ——
@@ -73,49 +69,7 @@ const ESTIMATE_MAX_DEPTH = 12;
  * 估不动就按「该页无限重」处理 —— 下一页收到最小页大小，宁可多几次往返，也不冒低估。
  */
 export function estimateItemsBytes(items: readonly unknown[]): number {
-  const budget = { left: ESTIMATE_MAX_NODES, truncated: false };
-  const bytes = estimateValueBytes(items, 0, budget);
-  return budget.truncated ? Number.POSITIVE_INFINITY : bytes;
-}
-
-function estimateValueBytes(
-  value: unknown,
-  depth: number,
-  budget: { left: number; truncated: boolean },
-): number {
-  if (budget.left <= 0 || depth > ESTIMATE_MAX_DEPTH) {
-    budget.truncated = true; // 只记「估不完」，不再吐零 —— 零会被当成「这页很轻」
-    return 0;
-  }
-  budget.left -= 1;
-  if (typeof value === 'string') return value.length * 2;
-  if (value == null || typeof value === 'boolean') return 0;
-  if (typeof value === 'number') return 8;
-  if (Array.isArray(value)) {
-    let sum = 0;
-    for (const v of value) {
-      // 预算见底时**必须先置截断标志再退出**：否则「刚好用尽预算」的页会返回一个
-      // 偏小的有限值，被当成「这页很轻」→ 低估（正是要避免的方向）。
-      if (budget.left <= 0) {
-        budget.truncated = true;
-        break;
-      }
-      sum += estimateValueBytes(v, depth + 1, budget);
-    }
-    return sum;
-  }
-  if (typeof value === 'object') {
-    let sum = 0;
-    for (const v of Object.values(value as Record<string, unknown>)) {
-      if (budget.left <= 0) {
-        budget.truncated = true;
-        break;
-      }
-      sum += estimateValueBytes(v, depth + 1, budget);
-    }
-    return sum;
-  }
-  return 0;
+  return estimateRemotePayloadBytes(items);
 }
 
 /**
@@ -320,32 +274,112 @@ export async function fetchOlderRacePage(
   );
 }
 
-/** 赛马单角色泳道尾部窗口拉取：保持 tail: true + limit（默认 120）与既有限制一致。 */
-export async function loadRaceTailWindow(
-  client: RpcClient,
-  raceId: string,
-  role: RemoteRaceRole,
-  limit: number = 120,
-): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
-  const used = Math.max(1, Math.min(GET_MESSAGES_LIMIT_MAX, Math.floor(limit)));
-  const res = await client.call<{
-    total: number;
-    items: RemoteMessage[];
-    stream?: RemoteStreamSnapshot;
-    thinking?: RemoteStreamSnapshot;
-  }>(
-    'race.messages',
-    { raceId, role, limit: used, tail: true },
-    30_000,
-  );
+export interface TailRefreshOptions {
+  refreshIds?: readonly string[];
+  refreshSettledOnly?: boolean;
+}
+
+export interface LoadTailWindowOptions extends TailRefreshOptions {
+  adaptive?: boolean;
+  /** 溢出拆批续拉轮次只取 `refreshed`，跳过 `learnPageBytes` 避免 1 条尾窗污染自适应页账本。 */
+  skipLearn?: boolean;
+}
+
+export interface TailWindowResult {
+  total: number;
+  items: RemoteMessage[];
+  sessionId?: string;
+  cwd?: string;
+  refreshed?: RemoteMessage[];
+  remainingRefreshIds?: string[];
+  stream?: RemoteStreamSnapshot;
+  thinking?: RemoteStreamSnapshot;
+}
+
+function attachRefreshParams(
+  params: Record<string, unknown>,
+  opts?: TailRefreshOptions,
+): Record<string, unknown> {
+  if (!opts?.refreshIds?.length) return params;
+  return {
+    ...params,
+    refreshIds: opts.refreshIds,
+    ...(opts.refreshSettledOnly ? { refreshSettledOnly: true } : {}),
+  };
+}
+
+function normalizeTailWindowResult(res: Partial<TailWindowResult> | undefined): TailWindowResult {
   const items = Array.isArray(res?.items) ? res.items : [];
   const total = typeof res?.total === 'number' ? res.total : items.length;
   return {
     total,
     items,
+    ...(typeof res?.sessionId === 'string' && res.sessionId ? { sessionId: res.sessionId } : {}),
+    ...(typeof res?.cwd === 'string' && res.cwd ? { cwd: res.cwd } : {}),
+    ...(Array.isArray(res?.refreshed) ? { refreshed: res.refreshed } : {}),
+    ...(Array.isArray(res?.remainingRefreshIds) && res.remainingRefreshIds.length > 0
+      ? { remainingRefreshIds: res.remainingRefreshIds }
+      : {}),
     ...(res?.stream ? { stream: res.stream } : {}),
     ...(res?.thinking ? { thinking: res.thinking } : {}),
   };
+}
+
+/** 赛马单角色泳道尾部窗口拉取：保持 tail: true + limit（默认 120），并支持可选窗外 `refreshIds` 定向刷新。 */
+export async function loadRaceTailWindow(
+  client: RpcClient,
+  raceId: string,
+  role: RemoteRaceRole,
+  limit: number = 120,
+  opts?: TailRefreshOptions,
+): Promise<TailWindowResult> {
+  const used = Math.max(1, Math.min(GET_MESSAGES_LIMIT_MAX, Math.floor(limit)));
+  const res = await client.call<TailWindowResult>(
+    'race.messages',
+    attachRefreshParams({ raceId, role, limit: used, tail: true }, opts),
+    30_000,
+  );
+  return normalizeTailWindowResult(res);
+}
+
+/**
+ * 窗外定向刷新溢出拆批续拉器（会话与赛马泳道共用）：
+ * 当服务端因 2 MiB 帧预算返回 `remainingRefreshIds` 时串行续拉剩余批次，
+ * 强守前向推进不变量（每轮剩余长度必须严格递减）与最大轮次上限，遇中断或瞬时错静默收手。
+ */
+export async function drainRemainingRefreshIds(params: {
+  initialRemaining: readonly string[];
+  fetchBatch: (
+    ids: readonly string[],
+  ) => Promise<Pick<TailWindowResult, 'refreshed' | 'remainingRefreshIds'> | null | undefined>;
+  onBatch: (refreshed: RemoteMessage[], handledIds: readonly string[]) => Promise<void> | void;
+  shouldAbort: () => boolean;
+  maxRounds?: number;
+}): Promise<boolean> {
+  const maxRounds = params.maxRounds ?? 6;
+  let pending = [...params.initialRemaining];
+  for (let round = 0; round < maxRounds && pending.length > 0; round += 1) {
+    if (params.shouldAbort()) return false;
+    let res: Pick<TailWindowResult, 'refreshed' | 'remainingRefreshIds'> | null | undefined;
+    try {
+      res = await params.fetchBatch(pending);
+    } catch {
+      return false;
+    }
+    if (params.shouldAbort() || !res) return false;
+    const nextPending = Array.isArray(res.remainingRefreshIds) ? res.remainingRefreshIds : [];
+    const nextSet = new Set(nextPending);
+    const handledIds =
+      res.refreshed !== undefined ? pending.filter((id) => !nextSet.has(id)) : [];
+    if (res.refreshed?.length || handledIds.length > 0) {
+      await params.onBatch(res.refreshed ?? [], handledIds);
+    }
+    if (params.shouldAbort()) return false;
+    if (nextPending.length === 0) return true;
+    if (nextPending.length >= pending.length) return false;
+    pending = nextPending;
+  }
+  return pending.length === 0;
 }
 
 export async function fetchOlderRange(
@@ -431,30 +465,22 @@ export async function loadTailWindow(
   client: RpcClient,
   sessionId: string,
   limit: number,
-  opts: { adaptive?: boolean } = {},
-): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
+  opts: LoadTailWindowOptions = {},
+): Promise<TailWindowResult> {
   const adaptive = opts.adaptive === true;
   const used = adaptive ? adaptivePageLimit(sessionId, limit) : Math.max(1, Math.min(500, Math.floor(limit)));
   try {
-    const res = await client.call<{
-      total: number;
-      items: RemoteMessage[];
-      stream?: RemoteStreamSnapshot;
-      thinking?: RemoteStreamSnapshot;
-    }>(
+    const res = await client.call<TailWindowResult>(
       'session.getMessagesTail',
-      { sessionId, limit: used },
+      attachRefreshParams({ sessionId, limit: used }, opts),
       30_000,
     );
-    const items = Array.isArray(res?.items) ? res.items : [];
-    const total = typeof res?.total === 'number' ? res.total : items.length;
-    if (adaptive) learnPageBytes(sessionId, items.length > 0 ? items.length : used, items);
-    return {
-      total,
-      items,
-      ...(res?.stream ? { stream: res.stream } : {}),
-      ...(res?.thinking ? { thinking: res.thinking } : {}),
-    };
+    const normalized = normalizeTailWindowResult(res);
+    // learnPageBytes 只度量尾窗 items（绝不计入 res.refreshed），skipLearn 时完全跳过。
+    if (adaptive && !opts.skipLearn) {
+      learnPageBytes(sessionId, normalized.items.length > 0 ? normalized.items.length : used, normalized.items);
+    }
+    return normalized;
   } catch (err) {
     if (!(err instanceof RpcError) || err.code !== -32601) throw err;
     const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
@@ -469,7 +495,9 @@ export async function loadTailWindow(
     const tailItems = Array.isArray(tail?.items) ? tail.items : [];
     const tailTotal = typeof tail?.total === 'number' ? tail.total : tailItems.length;
     if (tailTotal <= 0) return { total: 0, items: [] };
-    if (adaptive) learnPageBytes(sessionId, tailItems.length > 0 ? tailItems.length : count, tailItems);
+    if (adaptive && !opts.skipLearn) {
+      learnPageBytes(sessionId, tailItems.length > 0 ? tailItems.length : count, tailItems);
+    }
     if (tailTotal === total) return { total, items: tailItems };
     // 两次 getMessages 之间会话又落了新消息：按 tail.total 重取一次真正尾部。
     const count2 = Math.min(used, tail.total);

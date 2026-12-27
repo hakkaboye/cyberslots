@@ -214,6 +214,8 @@ export interface SessionLinkCandidate {
   updatedAt: number;
   lastMessagePreview?: string;
   sameWorkspace?: boolean;
+  /** true = 与宿主会话处于同一 fork/切引擎血统家族（含祖先、后代与兄弟分支）。 */
+  sameFamily?: boolean;
   mcpSupported?: boolean;
 }
 

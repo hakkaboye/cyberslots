@@ -12,12 +12,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ToolGroupItemOf } from '@shared/turnFold';
 import { foldDefaults } from '@shared/transcriptFold';
+import { clearWorkflowCardState } from '@shared/workflowCardState';
+import { getStreamExpansion } from '@shared-ui/hooks/streamExpansionStore';
 import type { RemoteMessage } from '../rpc/protocol';
 import { setJumpTarget } from '../services/jumpLockSignal';
 
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 import { ActivityGroup } from './ActivityGroup';
+import { SessionIdContext, WorkflowTranscriptFetcherContext } from './sessionScope';
+import { buildRenderItems, RenderItemNode, type StreamRenderContext } from './StreamItems';
 import { StreamFoldContext } from './streamContext';
+import { ToolStandalone, WorkflowCard } from './TurnParts';
 
 const roots: Root[] = [];
 
@@ -32,6 +37,14 @@ async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElemen
   return { container, root };
 }
 
+async function unmountOne(root: Root): Promise<void> {
+  const idx = roots.indexOf(root);
+  if (idx >= 0) roots.splice(idx, 1);
+  await act(async () => {
+    root.unmount();
+  });
+}
+
 afterEach(async () => {
   for (const root of roots.splice(0)) {
     await act(async () => {
@@ -40,6 +53,7 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   setJumpTarget(null);
+  clearWorkflowCardState();
   vi.useRealTimers();
 });
 
@@ -326,7 +340,11 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.textContent).not.toContain('row-0');
 
     const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
-    expect(showAll.closest('[data-activity-mode]')).toBeTruthy();
+    const headerRow = showAll.closest('[data-activity-mode]')!;
+    expect(headerRow).toBeTruthy();
+    expect(headerRow.className).toContain('items-center');
+    expect(showAll.className).toContain('h-full');
+    expect(showAll.querySelector('span')?.className).toContain('[text-box:trim-both_cap_alphabetic]');
     expect(showAll.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       showAll.click();
@@ -872,5 +890,686 @@ describe('verbose transcript（CLI 风格）· 手机端默认展开', () => {
     });
     expect(verboseMount.container.querySelector('[data-damped-collapse]')).toBeNull();
     expect(verboseMount.container.textContent).toContain('Read 2 files');
+  });
+});
+
+describe('移动端活动窗展开承接正文、随 Worked for 收起与跨会话保留现场', () => {
+  it('点开活动窗全部步骤 → 封口出正文时不播收拢动画直接保持展开；若封口前手动收起则照常收拢', async () => {
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`m-keep-${i}`, 'completed', 1000 + i));
+    const { container, root } = await mount(
+      <SessionIdContext.Provider value="m-sess-1">
+        <ActivityGroup group={group(tools)} holdOpen />
+      </SessionIdContext.Provider>,
+    );
+
+    const showAll = container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    await act(async () => {
+      showAll.click();
+    });
+    expect(showAll.getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('m-keep-0');
+
+    // 工具完成、正文到达（holdOpen 翻 false）→ 不播 DampedCollapse，直接保持展开态 ToolSummary
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-sess-1">
+          <ActivityGroup group={group(tools)} holdOpen={false} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(container.textContent).toContain('Read 6 files');
+    expect(container.textContent).toContain('m-keep-0');
+
+    // 对照组：先展开再手动收起，封口时照常播放 DampedCollapse 收拢
+    const tools2 = Array.from({ length: 6 }, (_, i) => readTool(`m-close-${i}`, 'completed', 2000 + i));
+    const m2 = await mount(
+      <SessionIdContext.Provider value="m-sess-2">
+        <ActivityGroup group={group(tools2)} holdOpen />
+      </SessionIdContext.Provider>,
+    );
+    const showAll2 = m2.container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    await act(async () => {
+      showAll2.click();
+    });
+    await act(async () => {
+      showAll2.click();
+    });
+    await act(async () => {
+      m2.root.render(
+        <SessionIdContext.Provider value="m-sess-2">
+          <ActivityGroup group={group(tools2)} holdOpen={false} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(m2.container.querySelector('[data-damped-collapse]')).toBeTruthy();
+  });
+
+  it('回合结束随 Worked for 一起收起，手动展开后切会话再切回完整保留现场且不串会话', async () => {
+    const tools = Array.from({ length: 5 }, (_, i) => readTool(`mw-${i}`, 'completed', 1000 + i));
+    const th = thinking('mw-th', false, '标题\n手机展开思考正文', 1500);
+    const runningMsgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 900 } as RemoteMessage,
+      ...tools,
+      th,
+    ];
+    const renderStream = (sessionId: string, msgs: RemoteMessage[], turnActive: boolean): JSX.Element => {
+      const items = buildRenderItems(msgs, { turnActive, allowTaskRunFold: false });
+      const ctx: StreamRenderContext = { hideUndo: true, busy: turnActive };
+      return (
+        <SessionIdContext.Provider value={sessionId}>
+          {items.map((it) => (
+            <RenderItemNode key={it.type === 'worked' ? `w-${it.key}` : it.type === 'tools' ? it.id : it.msg.id} it={it} ctx={ctx} />
+          ))}
+        </SessionIdContext.Provider>
+      );
+    };
+
+    const mounted = await mount(renderStream('m-s1', runningMsgs, true));
+    // 运行中点开活动窗全部步骤与思考正文
+    await act(async () => {
+      mounted.container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!.click();
+    });
+    clickButtonWithText(mounted.container, 'Thought for 1s');
+    expect(mounted.container.textContent).toContain('mw-0');
+    expect(mounted.container.textContent).toContain('手机展开思考正文');
+
+    // 出正文（回合未结束）→ 保持展开，不突然收起
+    const withText: RemoteMessage[] = [
+      ...runningMsgs,
+      { kind: 'text', id: 'm-txt', turnId: 1, text: '手机正文开始流式输出', streaming: true, createdAt: 1600 } as RemoteMessage,
+    ];
+    await act(async () => {
+      mounted.root.render(renderStream('m-s1', withText, true));
+    });
+    expect(mounted.container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(mounted.container.textContent).toContain('mw-0');
+    expect(mounted.container.textContent).toContain('手机展开思考正文');
+
+    // turn_end 到达 → 随 Worked for 一起收起
+    const finished: RemoteMessage[] = [
+      ...runningMsgs,
+      { kind: 'text', id: 'm-txt', turnId: 1, text: '手机最终正文', streaming: false, createdAt: 1600 } as RemoteMessage,
+      { kind: 'turn_end', id: 'm-te', turnId: 1, stopReason: 'end_turn', durationMs: 2500, createdAt: 2500 } as RemoteMessage,
+    ];
+    await act(async () => {
+      mounted.root.render(renderStream('m-s1', finished, false));
+    });
+    expect(mounted.container.textContent).toContain('Worked for');
+    expect(mounted.container.textContent).toContain('手机最终正文');
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+
+    // 手动展开 Worked for → 内部工具组与思考依然保持展开
+    clickButtonWithText(mounted.container, 'Worked for');
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    expect(mounted.container.textContent).toContain('mw-0');
+    expect(mounted.container.textContent).toContain('手机展开思考正文');
+
+    // 切会话再切回：m-s2 不受影响，回 m-s1 现场仍在
+    await unmountOne(mounted.root);
+    const other = await mount(renderStream('m-s2', finished, false));
+    expect(other.container.querySelector('.collapsible.open')).toBeNull();
+    await unmountOne(other.root);
+    const returned = await mount(renderStream('m-s1', finished, false));
+    expect(returned.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    expect(returned.container.textContent).toContain('mw-0');
+    expect(returned.container.textContent).toContain('手机展开思考正文');
+  });
+
+  it('仅展开思考（未点 showAll）直接 turn_end 折入 WorkedForRow：点开后工具组与思考仍保持展开', async () => {
+    const th = thinking('m-th-only', false, '标题\nMOBILE THINK ONLY BODY', 1000);
+    const t1 = readTool('mto-1', 'completed', 1100);
+    const t2 = readTool('mto-2', 'in_progress', 1200);
+    const runningMsgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 900 } as RemoteMessage,
+      th,
+      t1,
+      t2,
+    ];
+    const renderStream = (msgs: RemoteMessage[], turnActive: boolean): JSX.Element => {
+      const items = buildRenderItems(msgs, { turnActive, allowTaskRunFold: false });
+      const ctx: StreamRenderContext = { hideUndo: true, busy: turnActive };
+      return (
+        <SessionIdContext.Provider value="m-think-direct">
+          {items.map((it) => (
+            <RenderItemNode key={it.type === 'worked' ? `w-${it.key}` : it.type === 'tools' ? it.id : it.msg.id} it={it} ctx={ctx} />
+          ))}
+        </SessionIdContext.Provider>
+      );
+    };
+
+    const mounted = await mount(renderStream(runningMsgs, true));
+    expect(mounted.container.querySelector('[data-activity-show-all]')).toBeNull();
+    clickButtonWithText(mounted.container, 'Thought for 1s');
+    expect(mounted.container.textContent).toContain('MOBILE THINK ONLY BODY');
+
+    // 直接 turn_end 折进 WorkedForRow
+    const finished: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 900 } as RemoteMessage,
+      th,
+      t1,
+      readTool('mto-2', 'completed', 1200),
+      { kind: 'text', id: 'mto-txt', turnId: 1, text: '完成', streaming: false, createdAt: 1300 } as RemoteMessage,
+      { kind: 'turn_end', id: 'mto-te', turnId: 1, stopReason: 'end_turn', durationMs: 2000, createdAt: 2000 } as RemoteMessage,
+    ];
+    await act(async () => {
+      mounted.root.render(renderStream(finished, false));
+    });
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+
+    clickButtonWithText(mounted.container, 'Worked for');
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    expect(mounted.container.textContent).toContain('mto-1');
+    expect(mounted.container.textContent).toContain('MOBILE THINK ONLY BODY');
+
+    // 单独合上思考：工具组锁存保持展开不坍塌；再单点工具组标题即直达收起态
+    clickButtonWithText(mounted.container, 'Thought for 1s');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(mounted.container.textContent).toContain('mto-1');
+    expect(mounted.container.textContent).not.toContain('MOBILE THINK ONLY BODY');
+    clickButtonWithText(mounted.container, 'Read 2 files');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(mounted.container.textContent).not.toContain('mto-1');
+  });
+
+  it('移动端定位信号不污染全局缓存（详细档切回标准档正常收起），且 showAll 收起回 3 行不误锁详细档', async () => {
+    const tools = Array.from({ length: 5 }, (_, i) => readTool(`mloc-${i}`, 'completed', 1000 + i));
+    const finished: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 900 } as RemoteMessage,
+      ...tools,
+      { kind: 'text', id: 'mloc-txt', turnId: 1, text: '完成', streaming: false, createdAt: 1600 } as RemoteMessage,
+      { kind: 'turn_end', id: 'mloc-te', turnId: 1, stopReason: 'end_turn', durationMs: 2000, createdAt: 2000 } as RemoteMessage,
+    ];
+    const renderMode = (verbose: boolean): JSX.Element => {
+      const items = buildRenderItems(finished, { turnActive: false, allowTaskRunFold: false });
+      const ctx: StreamRenderContext = {
+        hideUndo: true,
+        busy: false,
+        fold: foldDefaults(verbose ? 'verbose' : 'standard', 'mobile'),
+      };
+      return (
+        <SessionIdContext.Provider value="m-locate-s1">
+          {items.map((it) => (
+            <RenderItemNode key={it.type === 'worked' ? `w-${it.key}` : it.type === 'tools' ? it.id : it.msg.id} it={it} ctx={ctx} />
+          ))}
+        </SessionIdContext.Provider>
+      );
+    };
+
+    setJumpTarget('mloc-0', 'default', 'm-locate-s1');
+    const mounted = await mount(renderMode(true));
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+
+    // 即使 jumpTarget 尚未清空就切回标准档，也不得把详细档的定位错写成全局展开或强开 locateOpen
+    await act(async () => {
+      mounted.root.render(renderMode(false));
+    });
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+    act(() => {
+      setJumpTarget(null);
+    });
+
+    // showAll 点开后又主动收起回 3 行 → 切详细档应正常展开且不播 DampedCollapse
+    const live = await mount(
+      <StreamFoldContext.Provider value={foldDefaults('standard', 'mobile')}>
+        <SessionIdContext.Provider value="m-reclose-mode">
+          <ActivityGroup group={group(tools)} holdOpen />
+        </SessionIdContext.Provider>
+      </StreamFoldContext.Provider>,
+    );
+    const btn = live.container.querySelector<HTMLButtonElement>('[data-activity-show-all]')!;
+    await act(async () => {
+      btn.click();
+    });
+    await act(async () => {
+      btn.click();
+    });
+    await act(async () => {
+      live.root.render(
+        <StreamFoldContext.Provider value={foldDefaults('verbose', 'mobile')}>
+          <SessionIdContext.Provider value="m-reclose-mode">
+            <ActivityGroup group={group(tools)} holdOpen={false} />
+          </SessionIdContext.Provider>
+        </StreamFoldContext.Provider>,
+      );
+    });
+    expect(live.container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(live.container.querySelector('.collapsible.open')).toBeTruthy();
+  });
+
+  it('复用同一 ActivityGroup 实例切 SessionIdContext 时不把前会话活动窗串成新会话的 DampedCollapse', async () => {
+    const toolsA = [readTool('m-same-0', 'completed', 1000), readTool('m-same-1', 'in_progress', 1100)];
+    const toolsB = [readTool('m-same-0', 'completed', 1000), readTool('m-same-1', 'completed', 1100)];
+    const { container, root } = await mount(
+      <SessionIdContext.Provider value="m-reuse-a">
+        <ActivityGroup group={group(toolsA)} holdOpen />
+      </SessionIdContext.Provider>,
+    );
+    expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="m-reuse-b">
+          <ActivityGroup group={group(toolsB)} holdOpen={false} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+  });
+
+  it('WorkflowCard 脱离父 SessionIdContext（如 WorkflowRailPill）时仍经 propSessionId 保留子代理抽屉展开现场', async () => {
+    const wfMsg = {
+      kind: 'tool_call',
+      id: 'wf-rail-msg',
+      turnId: 1,
+      toolKind: 'other',
+      toolName: 'workflow',
+      title: 'Audit workflow',
+      status: 'completed',
+      createdAt: 1000,
+      workflow: {
+        name: 'Audit workflow',
+        status: 'completed',
+        phases: [
+          {
+            title: 'Phase 1',
+            status: 'completed',
+            agents: [{ id: 'ag-1', label: 'Reviewer', role: 'reviewer', state: 'done', hasTranscript: true }],
+          },
+        ],
+      },
+    } as unknown as ReadTool;
+    const fetcher = async () => ({
+      entries: [
+        { seq: 1, kind: 'tool_call' as const, toolCallId: 'c1', toolKind: 'read' as const, toolName: 'read', text: 'wf-f1.ts', output: 'ok', ts: 1 },
+        { seq: 2, kind: 'tool_call' as const, toolCallId: 'c2', toolKind: 'read' as const, toolName: 'read', text: 'wf-f2.ts', output: 'ok', ts: 2 },
+        { seq: 3, kind: 'text' as const, text: '审查完毕', ts: 3 },
+      ],
+    });
+
+    // 刻意不包 SessionIdContext.Provider，模拟 WorkflowRailPill 挂载于 TopRails 的场景
+    const first = await mount(
+      <WorkflowTranscriptFetcherContext.Provider value={fetcher}>
+        <WorkflowCard msg={wfMsg} sessionId="m-wf-rail-sess" />
+      </WorkflowTranscriptFetcherContext.Provider>,
+    );
+    // 展开卡头与阶段后点击成员 ⤢ 打开子代理抽屉（Sheet 以 portal 挂到 document.body）
+    const openProcessBtn = (): HTMLButtonElement => {
+      const btn = first.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+      if (btn) return btn;
+      // 阶段折叠时先点卡头再点阶段行
+      const cardBtn = first.container.querySelector<HTMLButtonElement>('button');
+      act(() => { cardBtn?.click(); });
+      let proc = first.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+      if (!proc) {
+        const phaseBtn = [...first.container.querySelectorAll('button')].find((b) => b.textContent?.includes('Phase 1'));
+        act(() => { phaseBtn?.click(); });
+        proc = first.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+      }
+      if (!proc) throw new Error('workflow process button not found');
+      return proc;
+    };
+    const procBtn = openProcessBtn();
+    await act(async () => {
+      procBtn.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('Worked');
+    expect(document.body.textContent).not.toContain('wf-f1.ts');
+
+    // 在抽屉里展开 Worked for 与工具组
+    clickButtonWithText(document.body, 'Worked');
+    clickButtonWithText(document.body, 'Read 2 files');
+    expect(document.body.textContent).toContain('wf-f1.ts');
+
+    // 卸载后在另一棵不带 SessionIdContext 的 WorkflowCard 实例中重开同一成员抽屉：展开现场必须保留
+    await unmountOne(first.root);
+    const second = await mount(
+      <WorkflowTranscriptFetcherContext.Provider value={fetcher}>
+        <WorkflowCard msg={wfMsg} sessionId="m-wf-rail-sess" />
+      </WorkflowTranscriptFetcherContext.Provider>,
+    );
+    let procBtn2 = second.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+    if (!procBtn2) {
+      const cardBtn = second.container.querySelector<HTMLButtonElement>('button');
+      act(() => { cardBtn?.click(); });
+      procBtn2 = second.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+    }
+    if (!procBtn2) {
+      const phaseBtn = [...second.container.querySelectorAll('button')].find((b) => b.textContent?.includes('Phase 1'));
+      act(() => { phaseBtn?.click(); });
+      procBtn2 = second.container.querySelector<HTMLButtonElement>('[data-ic="maximize"]')?.closest('button');
+    }
+    expect(procBtn2).toBeTruthy();
+    await act(async () => {
+      procBtn2!.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('wf-f1.ts');
+  });
+
+  it('legacyBatch 多成员 TaskCard 抽屉按成员隔离 taskId，不共享同一展开作用域', async () => {
+    const batchMsg = {
+      kind: 'tool_call',
+      id: 'legacy-batch-1',
+      turnId: 1,
+      toolKind: 'other',
+      toolName: 'task',
+      title: 'Batch subagents',
+      status: 'completed',
+      createdAt: 1000,
+      task: {
+        subagent: { transcriptIds: ['member-a', 'member-b'] },
+      },
+    } as unknown as ReadTool;
+    const fetcher = async (_msgId: string, agentId: string) => ({
+      entries: [
+        { seq: 1, kind: 'tool_call' as const, toolCallId: 'lb1', toolKind: 'read' as const, toolName: 'read', text: `${agentId}-file-1.ts`, output: 'ok', ts: 1 },
+        { seq: 2, kind: 'tool_call' as const, toolCallId: 'lb2', toolKind: 'read' as const, toolName: 'read', text: `${agentId}-file-2.ts`, output: 'ok', ts: 2 },
+        { seq: 3, kind: 'text' as const, text: `${agentId} done`, ts: 3 },
+      ],
+    });
+
+    const { container } = await mount(
+      <SessionIdContext.Provider value="m-legacy-sess">
+        <WorkflowTranscriptFetcherContext.Provider value={fetcher}>
+          <ToolStandalone msg={batchMsg} />
+        </WorkflowTranscriptFetcherContext.Provider>
+      </SessionIdContext.Provider>,
+    );
+    // 展开批量 TaskCard 看到成员列表并打开 member-a 抽屉
+    const cardBtn = container.querySelector<HTMLButtonElement>('button')!;
+    await act(async () => {
+      cardBtn.click();
+    });
+    const memberABtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.includes('member-a') && !b.textContent?.includes('member-b'),
+    );
+    const memberBBtn = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent?.includes('member-b') && !b.textContent?.includes('member-a'),
+    );
+    expect(memberABtn).toBeTruthy();
+    expect(memberBBtn).toBeTruthy();
+
+    await act(async () => {
+      memberABtn!.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('member-a done');
+    clickButtonWithText(document.body, 'Worked');
+    clickButtonWithText(document.body, 'Read 2 files');
+    expect(document.body.textContent).toContain('member-a-file-1.ts');
+
+    // 关闭 member-a 抽屉并切到 member-b：member-b 的 Worked for 与工具组不得被 member-a 串成展开
+    const closeBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.querySelector('[data-ic="x"]'),
+    );
+    expect(closeBtn).toBeTruthy();
+    await act(async () => {
+      closeBtn!.click();
+      vi.advanceTimersByTime(300);
+    });
+    await act(async () => {
+      memberBBtn!.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('member-b done');
+    expect(document.body.textContent).not.toContain('member-b-file-1.ts');
+
+    // 切回 member-a：member-a 刚才展开的现场仍然保留
+    const closeBtn2 = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.querySelector('[data-ic="x"]'),
+    );
+    await act(async () => {
+      closeBtn2!.click();
+      vi.advanceTimersByTime(300);
+    });
+    await act(async () => {
+      memberABtn!.click();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('member-a-file-1.ts');
+  });
+
+  it('移动端运行中活动窗命中 jumpTarget 仅局部展开不写穿全局缓存，且详细档滞留信号切回标准档不误展开', async () => {
+    const tools = Array.from({ length: 5 }, (_, i) => readTool(`mjump-${i}`, 'completed', 1000 + i));
+    const g = group(tools);
+    const { container, root } = await mount(
+      <StreamFoldContext.Provider value={foldDefaults('standard', 'mobile')}>
+        <SessionIdContext.Provider value="m-jump-live">
+          <ActivityGroup group={g} holdOpen />
+        </SessionIdContext.Provider>
+      </StreamFoldContext.Provider>,
+    );
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('false');
+
+    // 定位窗外首条：局部展开，但全局 streamExpansionStore 保持 null
+    act(() => {
+      setJumpTarget('mjump-0', 'default', 'm-jump-live');
+    });
+    expect(container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('true');
+    expect(getStreamExpansion('m-jump-live', 'group', g.id)).toBeNull();
+
+    // 定位清空后活动窗封口：走正常收拢（不锁死为永久展开）
+    act(() => {
+      setJumpTarget(null, 'default', 'm-jump-live');
+    });
+    await act(async () => {
+      root.render(
+        <StreamFoldContext.Provider value={foldDefaults('standard', 'mobile')}>
+          <SessionIdContext.Provider value="m-jump-live">
+            <ActivityGroup group={g} holdOpen={false} />
+          </SessionIdContext.Provider>
+        </StreamFoldContext.Provider>,
+      );
+    });
+    expect(container.querySelector('[data-damped-collapse]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(container.querySelector('.collapsible.open')).toBeNull();
+
+    // 详细档下命中 jumpTarget 且信号未清空前切回标准档：不得误触展开或写缓存
+    const verboseLive = await mount(
+      <StreamFoldContext.Provider value={foldDefaults('verbose', 'mobile')}>
+        <SessionIdContext.Provider value="m-jump-verbose">
+          <ActivityGroup group={g} holdOpen />
+        </SessionIdContext.Provider>
+      </StreamFoldContext.Provider>,
+    );
+    act(() => {
+      setJumpTarget('mjump-0', 'default', 'm-jump-verbose');
+    });
+    await act(async () => {
+      verboseLive.root.render(
+        <StreamFoldContext.Provider value={foldDefaults('standard', 'mobile')}>
+          <SessionIdContext.Provider value="m-jump-verbose">
+            <ActivityGroup group={g} holdOpen />
+          </SessionIdContext.Provider>
+        </StreamFoldContext.Provider>,
+      );
+    });
+    expect(verboseLive.container.querySelector('[data-activity-show-all]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(getStreamExpansion('m-jump-verbose', 'group', g.id)).toBeNull();
+    act(() => {
+      setJumpTarget(null, 'default', 'm-jump-verbose');
+    });
+  });
+
+  it('移动端定位临时展开合上不写 false 锁死详细档，切档往返不残留 locateOpen，且旧 false 被窗内思考覆盖', async () => {
+    const tools = [readTool('mcl-1', 'completed', 1000), readTool('mcl-2', 'completed', 1100)];
+    const finished: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'go', createdAt: 900 } as RemoteMessage,
+      ...tools,
+      { kind: 'text', id: 'mcl-txt', turnId: 1, text: '完成', streaming: false, createdAt: 1300 } as RemoteMessage,
+      { kind: 'turn_end', id: 'mcl-te', turnId: 1, stopReason: 'end_turn', durationMs: 1000, createdAt: 1400 } as RemoteMessage,
+    ];
+    const renderMode = (verbose: boolean): JSX.Element => {
+      const items = buildRenderItems(finished, { turnActive: false, allowTaskRunFold: false });
+      const ctx: StreamRenderContext = {
+        hideUndo: true,
+        busy: false,
+        fold: foldDefaults(verbose ? 'verbose' : 'standard', 'mobile'),
+      };
+      return (
+        <SessionIdContext.Provider value="m-relocate-s1">
+          {items.map((it) => (
+            <RenderItemNode key={it.type === 'worked' ? `w-${it.key}` : it.type === 'tools' ? it.id : it.msg.id} it={it} ctx={ctx} />
+          ))}
+        </SessionIdContext.Provider>
+      );
+    };
+
+    const mounted = await mount(renderMode(false));
+    act(() => {
+      setJumpTarget('mcl-1', 'default', 'm-relocate-s1');
+    });
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    act(() => {
+      setJumpTarget(null, 'default', 'm-relocate-s1');
+    });
+
+    // 合上定位临时展开项不写穿全局 false → 切详细档应正常展开，再切回标准档正常收起
+    clickButtonWithText(mounted.container, 'Read 2 files');
+    clickButtonWithText(mounted.container, 'Worked for');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+
+    await act(async () => {
+      mounted.root.render(renderMode(true));
+    });
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      mounted.root.render(renderMode(false));
+    });
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+
+    // 未手动合上定位临时展开项时直接做「标准 → 详细 → 标准」往返：
+    // 详细档接管展开并清空局部 locateOpen，切回标准档必须正常收起不残留
+    act(() => {
+      setJumpTarget('mcl-1', 'default', 'm-relocate-s1');
+    });
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    act(() => {
+      setJumpTarget(null, 'default', 'm-relocate-s1');
+    });
+    await act(async () => {
+      mounted.root.render(renderMode(true));
+    });
+    expect(mounted.container.querySelectorAll('.collapsible.open').length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      mounted.root.render(renderMode(false));
+    });
+    expect(mounted.container.querySelector('.collapsible.open')).toBeNull();
+
+    // 先手动合上摘要(false) → 迟到流式重开活动窗并展开思考 → 封口保持展开
+    const th = thinking('mre-th', false, 'MOBILE REOPEN THINK', 1150);
+    const settledGroup = group([readTool('mre-1', 'completed', 1000), readTool('mre-2', 'completed', 1100), th]);
+    const reopen = await mount(
+      <SessionIdContext.Provider value="m-reopen-think">
+        <ActivityGroup group={settledGroup} holdOpen={false} />
+      </SessionIdContext.Provider>,
+    );
+    clickButtonWithText(reopen.container, 'Read 2 files');
+    clickButtonWithText(reopen.container, 'Read 2 files');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(reopen.container.querySelector('.collapsible.open')).toBeNull();
+
+    const reopenedGroup = group([
+      readTool('mre-1', 'completed', 1000),
+      readTool('mre-2', 'completed', 1100),
+      th,
+      thinking('mre-th2', true, 'LATE STREAM', 1200),
+    ]);
+    await act(async () => {
+      reopen.root.render(
+        <SessionIdContext.Provider value="m-reopen-think">
+          <ActivityGroup group={reopenedGroup} holdOpen />
+        </SessionIdContext.Provider>,
+      );
+    });
+    clickButtonWithText(reopen.container, 'Thought for 1s');
+    expect(reopen.container.textContent).toContain('MOBILE REOPEN THINK');
+
+    const sealedGroup = group([
+      readTool('mre-1', 'completed', 1000),
+      readTool('mre-2', 'completed', 1100),
+      th,
+      thinking('mre-th2', false, 'LATE STREAM', 1200),
+    ]);
+    await act(async () => {
+      reopen.root.render(
+        <SessionIdContext.Provider value="m-reopen-think">
+          <ActivityGroup group={sealedGroup} holdOpen={false} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(reopen.container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(reopen.container.querySelector('.collapsible.open')).toBeTruthy();
+    expect(reopen.container.textContent).toContain('MOBILE REOPEN THINK');
+
+    // summaryUserOpen=false 且组内保留已展开思考：迟到活动窗封口仍应走阻尼收拢，不硬切消失
+    const dampedTh = thinking('mdamp-th', false, 'MOBILE DAMPED THINK', 1150);
+    const dampedSettled = group([readTool('mdamp-1', 'completed', 1000), readTool('mdamp-2', 'completed', 1100), dampedTh]);
+    const damped = await mount(
+      <SessionIdContext.Provider value="m-damped-false">
+        <ActivityGroup group={dampedSettled} holdOpen={false} />
+      </SessionIdContext.Provider>,
+    );
+    clickButtonWithText(damped.container, 'Read 2 files');
+    clickButtonWithText(damped.container, 'Thought for 1s');
+    expect(damped.container.textContent).toContain('MOBILE DAMPED THINK');
+    clickButtonWithText(damped.container, 'Read 2 files');
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(damped.container.querySelector('.collapsible.open')).toBeNull();
+
+    await act(async () => {
+      damped.root.render(
+        <SessionIdContext.Provider value="m-damped-false">
+          <ActivityGroup
+            group={group([
+              readTool('mdamp-1', 'completed', 1000),
+              readTool('mdamp-2', 'completed', 1100),
+              dampedTh,
+              thinking('mdamp-th2', true, 'LATE', 1200),
+            ])}
+            holdOpen
+          />
+        </SessionIdContext.Provider>,
+      );
+    });
+    await act(async () => {
+      damped.root.render(
+        <SessionIdContext.Provider value="m-damped-false">
+          <ActivityGroup
+            group={group([
+              readTool('mdamp-1', 'completed', 1000),
+              readTool('mdamp-2', 'completed', 1100),
+              dampedTh,
+              thinking('mdamp-th2', false, 'LATE', 1200),
+            ])}
+            holdOpen={false}
+          />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(damped.container.querySelector('[data-damped-collapse]')).toBeTruthy();
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(damped.container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(damped.container.querySelector('.collapsible.open')).toBeNull();
   });
 });

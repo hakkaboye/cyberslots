@@ -17,6 +17,8 @@ export interface MdPreviewImgViewProps extends ImgHTMLAttributes<HTMLImageElemen
   docPath: string;
   cacheScope: string;
   loadLocalImage: (localPath: string, rawSrc: string) => Promise<string | null>;
+  /** 可选点击图片回调（如移动端文件预览打开全屏缩放灯箱）；缺省时保持纯静态图片。 */
+  onImageClick?: (resolvedUrl: string) => void;
 }
 
 let imageCache: ReturnType<typeof createBoundedAsyncCache<string | null>> | null = null;
@@ -53,6 +55,7 @@ export const MdPreviewImgView = memo(function MdPreviewImgView({
   docPath,
   cacheScope,
   loadLocalImage,
+  onImageClick,
   ...rest
 }: MdPreviewImgViewProps): JSX.Element | null {
   const resolution = resolveMdImageSource(docPath, src);
@@ -95,14 +98,32 @@ export const MdPreviewImgView = memo(function MdPreviewImgView({
     ) : null;
   }
 
+  const renderClickableImg = (url: string): JSX.Element => {
+    if (!onImageClick) return <img {...rest} src={url} alt={alt ?? ''} />;
+    const cls = rest.className ? `${rest.className} cursor-zoom-in` : 'cursor-zoom-in';
+    return (
+      <img
+        {...rest}
+        src={url}
+        alt={alt ?? ''}
+        className={cls}
+        onClick={(e) => {
+          rest.onClick?.(e);
+          // 链接包裹的图片（如 [![badge](img)](href)）交由外层 <a> 处理，避免同时弹灯箱与跳转
+          if (!e.defaultPrevented && !e.currentTarget.closest('a[href]')) onImageClick(url);
+        }}
+      />
+    );
+  };
+
   if (resolution.kind === 'remote') {
-    return <img {...rest} src={resolution.url} alt={alt ?? ''} />;
+    return renderClickableImg(resolution.url);
   }
 
   const active = state.key === cacheKey ? state : { key: cacheKey, status: 'loading' as const, url: null };
 
   if (active.status === 'ready' && active.url) {
-    return <img {...rest} src={active.url} alt={alt ?? ''} />;
+    return renderClickableImg(active.url);
   }
 
   if (active.status === 'error') {

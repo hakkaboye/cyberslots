@@ -184,7 +184,6 @@ jobs:
         shell: pwsh
         env:
           CS_VITEST_SHARD: ${{ matrix.shard }}
-          CS_DEV_HOME: ${{ runner.temp }}/cs-harness-dev
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'ci-behavior.log'
           npm run check:ci:behavior 2>&1 | Tee-Object -FilePath $log
@@ -194,6 +193,65 @@ jobs:
             # 把失败门禁名与末 60 行上下文抬成一条注解，Annotations API 可匿名读取。
             # 工作流命令按单行解析：必须把 % / CR 转义并用 %0A 连接，否则只有第 1 行进注解。
             # 用 .NET String.Replace（不碰正则），转义在 join 之前 —— 否则 %0A 自身会被转义成 %250A。
+            $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
+            Write-Host "::error::$tail"
+            exit $code
+          }
+
+  # ---------------------------------------------------------------- Lane 2b
+  # 活体 Electron E2E：从 test shard 1/4 拆出的独立并行 lane（单 worker 隔离 Dev Harness E2E）。
+  # 与 4 个 vitest 分片并行执行，失败可直接单独 rerun，不再等 1/4 全量单测跑完才暴露 E2E 问题。
+  e2e:
+    name: e2e (electron harness)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
+
+      - name: Resolve Electron version
+        id: electron-ver
+        shell: bash
+        run: |
+          ver=$(node -e "const v = require('./package-lock.json').packages?.['node_modules/electron']?.version; if (typeof v !== 'string' || !/^\d+\.\d+\.\d+/.test(v.trim())) process.exit(1); process.stdout.write(v.trim());")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Electron binary
+        uses: actions/cache@v6
+        with:
+          path: ~\AppData\Local\electron\Cache
+          key: ${{ runner.os }}-electron-v${{ steps.electron-ver.outputs.version }}
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
+
+      # npm ci 偶发留下半截 electron（无 path.txt）：补装一次，避免活体启动失败。
+      - name: Ensure electron binary
+        shell: bash
+        run: node -e "require('electron')" || node node_modules/electron/install.js
+
+      - name: E2E gates (ci-e2e)
+        shell: pwsh
+        env:
+          CS_DEV_HOME: ${{ runner.temp }}/cs-harness-dev
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'ci-e2e.log'
+          npm run check:ci:e2e 2>&1 | Tee-Object -FilePath $log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
             $tail = ((Get-Content $log -Tail 60) | ForEach-Object { $_.Replace('%', '%25').Replace("`r", '%0D') }) -join '%0A'
             Write-Host "::error::$tail"
             exit $code
@@ -322,20 +380,21 @@ jobs:
   # 分支保护只挂这一个 required check：lane 增删时不用改保护规则，
   # 也不会因为漏勾某条 lane 而让红着的 PR 合进去。
   #
-  # 判定口径：static / test / platform 任一非 success 即红；
+  # 判定口径：static / test / e2e / platform 任一非 success 即红；
   # coverage 在 push/PR 上按设计跳过（仅 schedule / workflow_dispatch 必跑），
   # 但只要跑过就不得 failure / cancelled，且在 schedule / workflow_dispatch 上不得 skipped。
   # `!cancelled()` 让它在别的 job 失败后仍然运行并给出结论，而不是留下一个「跳过的绿」。
   all-checks-passed:
     name: all checks passed
     runs-on: windows-latest
-    needs: [static, test, coverage, platform]
+    needs: [static, test, e2e, coverage, platform]
     if: ${{ !cancelled() }}
     steps:
       - name: Fail if any needed job did not succeed
         if: >-
           needs.static.result != 'success' ||
           needs.test.result != 'success' ||
+          needs.e2e.result != 'success' ||
           needs.platform.result != 'success' ||
           needs.coverage.result == 'failure' ||
           needs.coverage.result == 'cancelled' ||
@@ -345,8 +404,8 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           Write-Host "needs=$env:NEEDS_JSON"
-          Write-Host "::error::Needed job results: static=${{ needs.static.result }}, test=${{ needs.test.result }}, coverage=${{ needs.coverage.result }}, platform=${{ needs.platform.result }}"
+          Write-Host "::error::Needed job results: static=${{ needs.static.result }}, test=${{ needs.test.result }}, e2e=${{ needs.e2e.result }}, coverage=${{ needs.coverage.result }}, platform=${{ needs.platform.result }}"
           exit 1
       - name: All checks passed
         shell: pwsh
-        run: Write-Host "All needed jobs succeeded (static=${{ needs.static.result }}, test=${{ needs.test.result }}, coverage=${{ needs.coverage.result }}, platform=${{ needs.platform.result }})"
+        run: Write-Host "All needed jobs succeeded (static=${{ needs.static.result }}, test=${{ needs.test.result }}, e2e=${{ needs.e2e.result }}, coverage=${{ needs.coverage.result }}, platform=${{ needs.platform.result }})"

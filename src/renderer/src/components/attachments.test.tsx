@@ -299,7 +299,7 @@ describe('Lightbox 画廊切换', () => {
     const h = await mountWithLayerRoot('window', renderTree(0));
 
     const dialogSurface = document.body.querySelector<HTMLElement>('[data-layer-source="dialog.frame"]')!;
-    const lightboxSurface = document.body.querySelector<HTMLElement>('[data-layer-source="column.overlay"]')!;
+    const lightboxSurface = document.body.querySelector<HTMLElement>('[data-layer-source="media.lightbox"]')!;
     expectRootPath(dialogSurface, h.rootEl);
     expectRootPath(lightboxSurface, h.rootEl);
     expect(lightboxSurface.dataset.layerScope).toBe('window');
@@ -308,18 +308,24 @@ describe('Lightbox 画廊切换', () => {
 
     // 点击灯箱内容区：既不关灯箱也不关父弹窗
     const img = lightboxSurface.querySelector('img')!;
-    act(() => img.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    act(() => {
+      img.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     expect(onLightboxClose).not.toHaveBeenCalled();
     expect(onDialogClose).not.toHaveBeenCalled();
 
     // 点击右上角 × 关闭按钮：只关灯箱，不穿透父弹窗
     const closeBtn = lightboxSurface.querySelector<HTMLButtonElement>(`button[aria-label="${translate('close')}"]`)!;
-    act(() => closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    act(() => {
+      closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     expect(onLightboxClose).toHaveBeenCalledTimes(1);
     expect(onDialogClose).not.toHaveBeenCalled();
 
     // 点击灯箱遮罩：只关灯箱，不穿透到 DialogFrame closeOnBackdrop
-    act(() => lightboxSurface.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    act(() => {
+      lightboxSurface.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
     expect(onLightboxClose).toHaveBeenCalledTimes(2);
     expect(onDialogClose).not.toHaveBeenCalled();
 

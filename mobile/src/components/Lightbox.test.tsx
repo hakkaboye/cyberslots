@@ -7,6 +7,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Lightbox } from './Lightbox';
+import { resetBackInterceptForTest } from '../hooks/useBackIntercept';
 import { useI18nStore } from '../i18n';
 
 const A = 'blob:http://localhost/a.png';
@@ -52,6 +53,8 @@ const imgEl = (): HTMLImageElement => document.querySelector('img') as HTMLImage
 
 describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
   beforeEach(() => {
+    vi.restoreAllMocks();
+    resetBackInterceptForTest();
     // 箭头 aria-label 走 i18n，测试固定 zh 便于按标签定位
     useI18nStore.getState().setLocale('zh');
     // 上一个用例的真实 pushState 会把 { modal: 'lightbox' } 留在 history.state 上，
@@ -61,10 +64,15 @@ describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
 
   afterEach(async () => {
     await act(async () => {
-      for (const m of mounted.splice(0)) m.root.unmount();
+      for (const m of mounted.splice(0)) {
+        m.root.unmount();
+        m.host.remove();
+      }
     });
     // 灯箱走 portal 挂在 body 上，卸载 root 后兜底清掉可能残留的节点
     for (const el of Array.from(document.body.querySelectorAll('[role="dialog"]'))) el.remove();
+    resetBackInterceptForTest();
+    vi.restoreAllMocks();
   });
 
   it('打开图片时 pushState 压栈，触发 popstate 事件时调用 onClose 且不重复 back', async () => {
@@ -553,5 +561,559 @@ describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
     expect(document.querySelector('[aria-label="上一张"]')).toBeNull();
     expect(document.querySelector('[aria-label="下一张"]')).toBeNull();
     expect(dialogEl().textContent).toBe('✕');
+  });
+
+  it('高分辨率大图按 naturalWidth/clientWidth 自适应放宽最大缩放倍率至 12x（突破旧 4x 上限）', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    const img = imgEl();
+    Object.defineProperty(img, 'naturalWidth', { value: 2400, configurable: true });
+    Object.defineProperty(img, 'clientWidth', { value: 375, configurable: true });
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[150, 200], [200, 200]]);
+      // 间距从 50px 拉到 400px -> 8x
+      fireTouch(dialogEl(), 'touchmove', [[0, 200], [400, 200]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+
+    expect(img.style.transform).toContain('scale(8.000)');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('真机 touch 双击期间紧随第一击的合成 click 不得提前关闭灯箱，第二击正常放大 2.5x', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      // touch-action: none 下浏览器在第一击 touchend 后立即派发合成 click
+      dialogEl().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[202, 302]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    expect(imgEl().style.transform).toContain('scale(2.500)');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('放大态轻点绝不关闭灯箱（包含合成 click 与鼠标 click）', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    // 双击进入 2.5x
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      fireTouch(dialogEl(), 'touchstart', [[201, 301]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    expect(imgEl().style.transform).toContain('scale(2.500)');
+
+    // 放大态单击（触屏轻点 + 合成 click）
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      dialogEl().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('forceOpen 加载占位态不触发失效索引自动关闭，且 headerLeft / headerActions 正常渲染', async () => {
+    const onClose = vi.fn();
+    const onAction = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted.push({ root, host });
+
+    await act(async () => {
+      root.render(
+        <Lightbox
+          srcs={[]}
+          index={null}
+          forceOpen
+          emptyContent={<span>读取中…</span>}
+          headerLeft={<span>light-compare.png</span>}
+          headerActions={<button type="button" aria-label="添加到对话" onClick={onAction}>+</button>}
+          onIndexChange={() => {}}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(dialogEl().textContent).toContain('light-compare.png');
+    expect(dialogEl().textContent).toContain('读取中…');
+
+    const actionBtn = dialogEl().querySelector('button[aria-label="添加到对话"]') as HTMLButtonElement;
+    await act(async () => {
+      actionBtn.click();
+    });
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('P0回归：双指缩回 1x 后 2→1 错峰抬指，绝不误判为轻点关闭灯箱', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      // 双指张开后捏回 ~1x
+      fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+      fireTouch(dialogEl(), 'touchmove', [[100, 200], [195, 200]]);
+      // 第 1 指先抬起（屏幕上还剩 1 指）
+      fireTouch(dialogEl(), 'touchend', [[100, 200]]);
+      // 第 2 指随后自然抬起（未拖动）
+      fireTouch(dialogEl(), 'touchend', []);
+      dialogEl().dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('P0回归：带顶栏灯箱双指放大后 2→1 错峰抬指，顶栏保持自动隐藏不被翻回', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted.push({ root, host });
+
+    await act(async () => {
+      root.render(
+        <Lightbox
+          srcs={[A]}
+          index={0}
+          headerLeft={<span>compare.png</span>}
+          onIndexChange={() => {}}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+      fireTouch(dialogEl(), 'touchmove', [[50, 200], [250, 200]]);
+      // 2→1 错峰松手
+      fireTouch(dialogEl(), 'touchend', [[50, 200]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+
+    const header = dialogEl().querySelector('[data-lightbox-chrome="header"]') as HTMLElement;
+    expect(header.className).toContain('opacity-0');
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 放大态真实单指轻点可重新呼出顶栏，且不关闭灯箱
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[180, 260]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    expect(header.className).toContain('opacity-100');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('P1回归：touchcancel 打断 1x 轻触或下拉手势时只回弹，绝不误关或误换图', async () => {
+    const onClose = vi.fn();
+    const onIndexChange = vi.fn();
+    const { render } = mount([A, B], { onClose, onIndexChange });
+    await render(0);
+
+    // 1x 轻触途中被系统取消
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[180, 260]]);
+      fireTouch(dialogEl(), 'touchcancel', []);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 下拉超过 120px 途中被系统取消
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+      fireTouch(dialogEl(), 'touchmove', [[100, 240]]);
+      fireTouch(dialogEl(), 'touchcancel', []);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onIndexChange).not.toHaveBeenCalled();
+    expect(imgEl().style.transform).toContain('scale(1.000)');
+  });
+
+  it('P1回归：1→2 拖拽中途落入双指缩放，自动还原背景与图片透明度', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      // 先下拉一段使背景变透明
+      fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+      fireTouch(dialogEl(), 'touchmove', [[100, 180]]);
+      expect(dialogEl().style.backgroundColor).not.toBe('');
+      // 未松手落第二指进入 pinch
+      fireTouch(dialogEl(), 'touchstart', [[100, 180], [200, 180]]);
+      fireTouch(dialogEl(), 'touchmove', [[50, 180], [250, 180]]);
+    });
+
+    expect(dialogEl().style.backgroundColor).toBe('');
+    expect(imgEl().style.opacity).toBe('');
+    expect(imgEl().style.transform).toContain('scale(2.000)');
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('P1回归：2→1 续接平移时立刻清除 transition，避免前 220ms 拖拽黏滞', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+      // 超拉至 7x 触发回弹 transition，然后先抬一指
+      fireTouch(dialogEl(), 'touchmove', [[0, 200], [700, 200]]);
+      fireTouch(dialogEl(), 'touchend', [[100, 200]]);
+      fireTouch(dialogEl(), 'touchmove', [[140, 200]]);
+    });
+
+    expect(imgEl().style.transition).toBe('none');
+  });
+
+  it('P1回归：放大态关闭离场首帧保留缩放 transform，不瞬间弹回 1x 闪跳', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      fireTouch(dialogEl(), 'touchstart', [[201, 301]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    expect(imgEl().style.transform).toContain('scale(2.500)');
+
+    // 触发关闭进入 180ms 离场动画期
+    await render(null);
+    expect(imgEl().style.transform).toContain('scale(2.500)');
+  });
+
+  it('P2回归：1x 轻触图片后 260ms 内点击顶栏按钮会取消前次单击定时，不误关灯箱', async () => {
+    const onClose = vi.fn();
+    const onAction = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted.push({ root, host });
+
+    await act(async () => {
+      root.render(
+        <Lightbox
+          srcs={[A]}
+          index={0}
+          headerLeft={<span>a.png</span>}
+          headerActions={<button type="button" aria-label="添加到对话" onClick={onAction}>+</button>}
+          onIndexChange={() => {}}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    const actionBtn = dialogEl().querySelector('button[aria-label="添加到对话"]') as HTMLButtonElement;
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[180, 260]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      // 马上触摸并点击顶栏动作按钮
+      fireTouch(actionBtn, 'touchstart', [[300, 20]]);
+      actionBtn.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 300));
+    });
+
+    expect(onAction).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('第2轮P1回归：双击按住后落下第二指切入 pinch，松手正常收尾回弹并隐藏倍率胶囊', async () => {
+    const onClose = vi.fn();
+    const { render } = mount([A], { onClose });
+    await render(0);
+
+    await act(async () => {
+      // 第一击抬起，第二击按下不松手（双击把倍率升至 2.5x）
+      fireTouch(dialogEl(), 'touchstart', [[200, 200]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      fireTouch(dialogEl(), 'touchstart', [[200, 200]]);
+      // 按住同时落下第二指切入 pinch 并缩至 0.75x 弹性越界态（2.5 * 20/100 = 0.5 -> 夹至 0.75）
+      fireTouch(dialogEl(), 'touchstart', [[150, 200], [250, 200]]);
+      fireTouch(dialogEl(), 'touchmove', [[190, 200], [210, 200]]);
+    });
+    // 松手前确实停留在 0.75x 越界态（防止 1.000x 假绿）
+    expect(imgEl().style.transform).toContain('scale(0.750)');
+
+    await act(async () => {
+      // 再张开到 3.5x 确认胶囊先可见，随后收尾回 0.75x 再松手回弹
+      fireTouch(dialogEl(), 'touchmove', [[130, 200], [270, 200]]);
+    });
+    expect(dialogEl().querySelector('[data-testid="lightbox-zoom-badge"]')).not.toBeNull();
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchmove', [[190, 200], [210, 200]]);
+      fireTouch(dialogEl(), 'touchend', [[190, 200]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+
+    // 必须正常执行 pinch 收尾回弹至 1.000x，而不是被双击锁吞掉卡在 0.75x
+    expect(imgEl().style.transform).toContain('scale(1.000)');
+    expect(dialogEl().querySelector('[data-testid="lightbox-zoom-badge"]')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('第2轮P2回归：1→2 拖拽中途切入 pinch 复位 transform；双击放大不残留顶栏 transition: none；多图离场保留计数', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mounted.push({ root, host });
+
+    await act(async () => {
+      root.render(
+        <Lightbox
+          srcs={[A, B]}
+          index={0}
+          headerLeft={<span>a.png</span>}
+          onIndexChange={() => {}}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    // 1→2 拖拽中途切入 pinch：未移动前 transform 已被重置
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+      fireTouch(dialogEl(), 'touchmove', [[100, 180]]);
+      expect(imgEl().style.transform).not.toBe('');
+      fireTouch(dialogEl(), 'touchstart', [[100, 180], [200, 180]]);
+    });
+    expect(imgEl().style.transform).toBe('');
+
+    // 收尾回 1x 后双击放大：顶栏不得残留 transition: none（保住 CSS duration-200 渐变）
+    await act(async () => {
+      fireTouch(dialogEl(), 'touchend', []);
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+      fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+      fireTouch(dialogEl(), 'touchend', []);
+    });
+    const header = dialogEl().querySelector('[data-lightbox-chrome="header"]') as HTMLElement;
+    expect(header.style.transition).toBe('');
+    expect(header.className).toContain('opacity-0');
+
+    // 父级清空 srcs 关闭：离场 180ms 内仍保留 1 / 2 计数胶囊不硬闪消失
+    await act(async () => {
+      root.render(
+        <Lightbox
+          srcs={[]}
+          index={null}
+          headerLeft={<span>a.png</span>}
+          onIndexChange={() => {}}
+          onClose={onClose}
+        />,
+      );
+    });
+    expect(dialogEl().textContent).toContain('1 / 2');
+  });
+
+  it('第3轮P2回归：下拉回弹及 touchcancel 后不残留内联 opacity: 1 锁死顶栏；2→1 错峰抬指不打断 1x 回弹过渡', async () => {
+    vi.useFakeTimers();
+    try {
+      const onClose = vi.fn();
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      mounted.push({ root, host });
+
+      await act(async () => {
+        root.render(
+          <Lightbox
+            srcs={[A]}
+            index={0}
+            headerLeft={<span>a.png</span>}
+            onIndexChange={() => {}}
+            onClose={onClose}
+          />,
+        );
+      });
+
+      const header = dialogEl().querySelector('[data-lightbox-chrome="header"]') as HTMLElement;
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+        vi.advanceTimersByTime(300);
+        // dy = 25px（> DIRECTION_LOCK_PX 且 <= 30px 速度关闭阈值），确保走下拉回弹分支
+        fireTouch(dialogEl(), 'touchmove', [[100, 125]]);
+        vi.advanceTimersByTime(200);
+        fireTouch(dialogEl(), 'touchend', []);
+      });
+      // 下拉回弹期间内联 opacity 先置 1；230ms 过渡结束后必须清空，否则放大态 CSS opacity-0 被压死
+      expect(onClose).not.toHaveBeenCalled();
+      expect(header.style.opacity).toBe('1');
+      await act(async () => {
+        vi.advanceTimersByTime(240);
+      });
+      expect(header.style.opacity).toBe('');
+
+      // touchcancel 后同样在 230ms 过渡结束后清掉内联 opacity: 1
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+        fireTouch(dialogEl(), 'touchmove', [[100, 125]]);
+        fireTouch(dialogEl(), 'touchcancel', []);
+      });
+      expect(onClose).not.toHaveBeenCalled();
+      expect(header.style.opacity).toBe('1');
+      await act(async () => {
+        vi.advanceTimersByTime(240);
+      });
+      expect(header.style.opacity).toBe('');
+
+      // 2→1 缩回 < 1.05x 错峰抬指：第二指抬起不得打断正在播放的 220ms 回弹过渡
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+        fireTouch(dialogEl(), 'touchmove', [[110, 200], [190, 200]]);
+        fireTouch(dialogEl(), 'touchend', [[110, 200]]);
+        fireTouch(dialogEl(), 'touchend', []);
+      });
+      expect(imgEl().style.transition).toContain('220ms');
+      expect(onClose).not.toHaveBeenCalled();
+
+      // forceOpen 占位态不沿用之前多图的计数与箭头
+      await act(async () => {
+        root.render(
+          <Lightbox
+            srcs={[A, B]}
+            index={0}
+            onIndexChange={() => {}}
+            onClose={onClose}
+          />,
+        );
+      });
+      expect(dialogEl().textContent).toContain('1 / 2');
+      await act(async () => {
+        root.render(
+          <Lightbox
+            srcs={[]}
+            index={null}
+            forceOpen
+            emptyContent={<span>正在读取</span>}
+            onIndexChange={() => {}}
+            onClose={onClose}
+          />,
+        );
+      });
+      expect(dialogEl().querySelector('[aria-label="上一张"]')).toBeNull();
+      expect(dialogEl().textContent).not.toContain('1 / 2');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('第4轮回归：捏小 touchcancel 恢复顶栏；回弹 230ms 内双击/pinch 清掉内联 opacity；2→1 微抖不翻转顶栏；hasHeader 下拉不叠加 fade²', async () => {
+    vi.useFakeTimers();
+    try {
+      const onClose = vi.fn();
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+      mounted.push({ root, host });
+
+      await act(async () => {
+        root.render(
+          <Lightbox
+            srcs={[A]}
+            index={0}
+            headerLeft={<span>a.png</span>}
+            onIndexChange={() => {}}
+            onClose={onClose}
+          />,
+        );
+      });
+      const header = dialogEl().querySelector('[data-lightbox-chrome="header"]') as HTMLElement;
+      const closeBtn = dialogEl().querySelector('button[aria-label="关闭"]') as HTMLElement;
+
+      // P2 #5: hasHeader 态下拉只改 headerRef opacity，不给子级关闭按钮写内联 opacity（防 fade²）
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+        fireTouch(dialogEl(), 'touchmove', [[100, 125]]);
+      });
+      expect(Number(header.style.opacity)).toBeLessThan(1);
+      expect(closeBtn.style.opacity).toBe('');
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchend', []);
+      });
+      expect(header.style.opacity).toBe('1');
+
+      // P1 #2: 下拉回弹 230ms 内双击放大至 2.5x，内联 opacity: '1' 必须被清掉，CSS opacity-0 正常生效
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+        fireTouch(dialogEl(), 'touchend', []);
+        fireTouch(dialogEl(), 'touchstart', [[200, 300]]);
+        fireTouch(dialogEl(), 'touchend', []);
+      });
+      expect(header.style.opacity).toBe('');
+      expect(header.className).toContain('opacity-0');
+
+      // P2 #4: 2→1 错峰抬指产生 2px 微抖（≤3px）不得清掉 fromPinch 误翻转顶栏
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+        fireTouch(dialogEl(), 'touchmove', [[80, 200], [220, 200]]);
+        fireTouch(dialogEl(), 'touchend', [[80, 200]]);
+        fireTouch(dialogEl(), 'touchmove', [[82, 200]]);
+        fireTouch(dialogEl(), 'touchend', []);
+        vi.advanceTimersByTime(300);
+      });
+      expect(header.className).toContain('opacity-0');
+
+      // P1 #1: 放大态捏小至 <1.05x 后触发 touchcancel，230ms 后顶栏必须恢复可见（opacity-100 而非永久隐形）
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+        fireTouch(dialogEl(), 'touchmove', [[145, 200], [155, 200]]);
+        fireTouch(dialogEl(), 'touchcancel', []);
+        vi.advanceTimersByTime(240);
+      });
+      expect(header.style.opacity).toBe('');
+      expect(header.className).toContain('opacity-100');
+      expect(header.className).not.toContain('pointer-events-none');
+      expect(onClose).not.toHaveBeenCalled();
+
+      // P1 #2b: touchcancel 回弹 230ms 内双指放大 >1.15x，内联 opacity 同样不得滞留
+      await act(async () => {
+        fireTouch(dialogEl(), 'touchstart', [[100, 100]]);
+        fireTouch(dialogEl(), 'touchmove', [[100, 125]]);
+        fireTouch(dialogEl(), 'touchcancel', []);
+        fireTouch(dialogEl(), 'touchstart', [[100, 200], [200, 200]]);
+        fireTouch(dialogEl(), 'touchmove', [[50, 200], [250, 200]]);
+        fireTouch(dialogEl(), 'touchend', []);
+      });
+      expect(header.style.opacity).toBe('');
+      expect(header.className).toContain('opacity-0');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

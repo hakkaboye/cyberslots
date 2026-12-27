@@ -174,3 +174,47 @@
 ## 5. 2026-12-24 追加：手机端新增「外观」分类并与桌面同序
 
 桌面端已将「详细过程（CLI 风格）」与「输入框功能区设置」从「通用」移入「外观」页后，手机端同步新增 `appearance` 分类（`通用 → 外观 → 权限`），承载 **主题 + 输入框功能区设置（含显示 Provider / Host）+ 详细过程（CLI 风格）**；「通用」页摘除这三项。两端「外观」页顺序统一为 主题 → 输入框功能区设置 → 详细过程（CLI 风格），详细过程排页末。i18n 新增 `catAppearance`（外观 / Appearance）；settings 字段与落盘路径零改动，无迁移。验证：`mobile/src/pages/SettingsPage.verboseTranscript.test.tsx` 与 `SettingsPage.composerLayout.test.tsx` 先切「外观」并断言页末顺序；桌面 `SettingsAppearance.test.tsx` 同步加顺序断言；定向 20 例、`npm run typecheck:quick`、接缝回归 `top-rails-composer` 全绿（按契约 417 未跑全量）。详见 [04-10-settings.md](04-10-settings.md) 同日条目。
+
+
+## 6. 2026-12-25 追加：删除多余「上下文」分类并与桌面分组对齐（双端信息架构收口）
+
+用户反馈手机端设置页多出桌面端没有的「上下文」页签（`mobile/src/pages/SettingsPage.tsx` 早期版本自加），且其中三项归属与桌面不一致：代码折叠行数应在「外观」、HTML 实时预览与外部资源应在「通用」。判据：**手机端不得新增桌面没有的设置分类，每项归属须与桌面同构**（属功能设计遗漏补齐）。
+
+- **删除 `context` 分类**：从 `Category` 联合与 `CATEGORIES` 数组移除 `'context'`，顶部 tab 条不再渲染；i18n 删除孤儿键 `catContext`（`types.ts` / `en.ts` / `zh.ts` 三处同步）。
+- **三项搬家，与桌面同页同序**：
+  - 代码折叠行数（`codeCollapseThreshold`）→ 「外观」页（桌面在 `src/renderer/src/components/SettingsAppearance.tsx` 的 `AppearancePane`；与 [04-42-code-collapse-threshold.md](04-42-code-collapse-threshold.md) 声明的「设置 → 外观」一致），并入主题所在 `SettingGroup`（手机无桌面的面板宽度/文件树宽度项），仍排在输入框功能区设置之前，与桌面顺序一致。
+  - HTML 实时预览（`htmlPreviewEnabled`）+ 预览默认允许外部资源（`htmlPreviewExternalResources`）→ 「通用」页末尾独立分组（桌面在 `src/renderer/src/components/SettingsView.tsx` 的 `GeneralPane` 同为最后一组）。新增 i18n 键 `htmlPreviewSection`（HTML 预览 / HTML preview）作为分组标题，**不复用 `catGeneral`**——否则同屏出现「通用 … 费用显示 … 通用」两枚重名小标题（违反 `docs/agents/mobile.md` 契约 25「严禁复用父级 label 导致重名」的精神）。
+- **漂移兜底 `resolveSavedCategory()`**：模块级浏览态 `savedCategory` 若落到已退役或「`Category` 联合有成员却漏写进 `CATEGORIES`」的无效值，收敛回通用页，避免整页空白无高亮。`savedScrollByCategory` 残留的非法 key 不被读取（只 `get/set` 合法分类，模块刷新即重建），无害。
+- **测试反向锁（防回归）**：`mobile/src/pages/SettingsPage.parity.test.tsx` 新增断言——① tab 条无「上下文」按钮；② 外观页有代码折叠 input 且无 HTML 开关、通用页反之（搬家方向双向锁）；③ 通用页 Section 标题集合里「通用」与「HTML 预览」各恰好 1 次（防 `htmlPreviewSection` 被改回 `catGeneral` 重现重名）。代码折叠定位从 `querySelectorAll('input')[0]` 下标改为按行文案 `inputFor('代码折叠行数')`，抗后续在外观页前置新增输入框。
+- **零迁移**：settings 字段、落盘路径、桌面端均零改动；仅手机端 UI 分组与 i18n 键变化。
+- **验证（按契约 417 未跑全量）**：定向 Vitest 设置页套件 8 文件 **107 例** + i18n parity 17 例全绿；`npm run typecheck:mobile`、`typecheck:tests` 通过；接缝回归 `top-rails-composer` 全绿（UI 公理 D1/D2/D4 零新增分隔线与 box-in-box，`ui-guard` U10' 反模式分隔线 0 新增）。经三轮双子代理独立只读对抗审核收敛至「未发现必须修复项」。**待用户实测**：手机设置 tab 条无「上下文」；外观页有代码折叠行数；通用页底部为独立「HTML 预览」分组。
+
+## 7. 2026-12-26 追加：设置页展示桌面版本号、构建来源与构建时间
+
+用户反馈：手机端设置页只显示「主机名 + 桌面版本」，分不清当前连着的桌面是本机源码构建还是 Release 产物，也不知道版本号到底是多少、构建于何时。判据：**跨端信息可见性补齐（属功能设计遗漏）** —— 桌面侧构建元数据（版本 / 构建时间 / 构建来源）早已具备，缺的是「构建期注入 → auth 下发 → 手机端投影与展示」这条链路。
+
+### 7.1 构建元数据单一真源
+
+- 版本号真源 = 仓库根 `package.json.version`（手机端与桌面同仓同版发布；`mobile/package.json` 的 version 只是独立 package 占位）。
+- 构建来源新增唯一真源 `scripts/lib/buildChannel.mjs`：`CS_BUILD_CHANNEL` 取 `local`（缺省，本机构建）/ `release`（Release 流水线），非法值**直接让构建失败**，绝不在构建期猜测；Release 工作流统一设 `CS_BUILD_CHANNEL: 'release'`，`npm run deploy:all -- --channel=release` 可让公共 PWA 打上 release 标。
+- 注入点：`electron.vite.config.ts` 的 `main.define` 与 `mobile/vite.config.ts` 的 `define` 同注入 `__APP_VERSION__` / `__BUILD_AT__` / `__BUILD_CHANNEL__`；`mobile/dist/version.json` 增量写入 `version` / `channel`（`buildAt` 仍是版本对账唯一基准，见契约 156）。
+- 主进程读取集中在新模块 `src/main/buildInfo.ts`（`MAIN_BUILD_INFO`）：常量就地 `declare` 在模块作用域而非全局 `vite-env.d.ts`，读法一律 `typeof __X__ === 'string'` 守卫 —— vitest 不带 `define`，注入缺失时降级为「无构建信息」而不是 ReferenceError。
+
+### 7.2 桌面下发与版本口径修正
+
+- auth 成功响应（`src/main/remote/remoteService.ts`）新增 `buildAt` / `channel`，注入缺失时**整键不下发**（旧桌面 / 单测环境保持原有响应形状）。
+- 新增 `src/main/appVersion.ts` 的 `getDesktopAppVersion()`：打包态用 `app.getVersion()`，dev 态回落到注入的 `__APP_VERSION__`（dev 以单文件入口启动时 `app.getVersion()` 会返回 Electron 自身版本，手机端会看到 `v44.5.1` 这类假版本）。`appInfoGet`（`src/main/ipc/system.ipc.ts`）与 auth 响应统一走它。
+
+### 7.3 手机端投影、订阅与展示
+
+- `@shared/remote` 新增 `BuildChannel` / `RemoteHostInfo` / `normalizeBuildChannel` / `toRemoteHostInfo`：只投影 `hostName` / `appVersion` / `buildAt` / `channel` 四个字段，**绝不**把 `deviceToken` / `resume` 等会话载荷带进 `store.hostInfo`；非法 `channel` 丢弃，`buildAt` 只收可解析的 ISO 8601（`Date.parse('99')` 会伪造成 1999 年），宁缺毋假。
+- `RpcClient.onHostInfo`：每次 auth 成功（含 `pairWithAuthToken` 配对/迁移）都广播一次，桌面升级 / 换主机后不必重新配对即可看到新版本；对**迟到订阅者立即回放**最近一次已认证结果（局域网冷启动首帧 auth 可能早于 App effect 订阅完成，否则永远收不到）；`clearToken()`（解绑 / 撤销 / 切主机）与 `configure()` 换 `hostId` 清空回放缓存，绝不向新主机回放旧信息；`authGeneration` 递增作废旧 socket 上在途 auth 的迟到回包（含其 4001），防止解绑后复活 `hostInfo` / `ready`。
+- 新增 `mobile/src/store/hostInfoSync.ts` 常驻订阅（`App.tsx` 启动时挂一次，幂等），设置页「设备与主机信息」展示：版本号（`vX.Y.Z`，防重复 `v` 拼接）、来源徽标（本地构建 / Release）、构建时间（按本地时区格式化）。旧桌面缺 `buildAt` / `channel` 时整行 / 徽标**不渲染**，绝不伪造。
+
+### 7.4 涉及文件与验证
+
+- 新增：`scripts/lib/buildChannel.mjs`（+ `.d.mts` / 单测）、`src/main/buildInfo.ts`、`src/main/appVersion.ts`、`mobile/src/buildInfo.ts`、`mobile/src/store/hostInfoSync.ts`；改动：两份 vite 配置、`src/shared/remote.ts`、`src/main/remote/remoteService.ts`、`src/main/ipc/system.ipc.ts`、`mobile/src/rpc/{protocol,client}.ts`、`mobile/src/pages/{SettingsPage,PairPage}.tsx`、`mobile/src/store/{remoteStore,remoteHostProjection}.ts`、`.github/workflows/release.yml`。
+- **验证（按契约 417 未跑全量）**：定向 Vitest 13 文件 **141 例**全绿（`client.test.ts` 新增 8 例覆盖回放 / 退订 / 作废 auth / 4001 / 换 hostId，`SettingsPage.buildInfo.test.tsx`、`hostInfoSync.test.ts`、`appVersion.test.ts`、`remoteService.authBuildInfo.test.ts`、`buildChannel.test.ts` 等），另 `client.pingFailover` 27 例、`packTarget` 33 例全绿；`typecheck:quick` 与 `contract-verify` / `arch-budget` / `perf-hygiene` / `check-reuse` / `ui-guard` / `rpc-wire-parity` / `hooks-guard` 全绿。
+- **待用户实测**：重新部署手机端 + 重启桌面后，手机 设置 → 设备 显示 `v1.3.3`、构建来源徽标与本地时区构建时间；`npm run dev` 下桌面版本应显示 `v1.3.3` 而非 `v44.5.1`；冷启动重开 PWA 后主机名 / 版本自动填充。
+
+> [← 返回按周索引](../changelog/2026-W52.md) / [← 返回总览](../index.md)

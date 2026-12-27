@@ -21,6 +21,7 @@ import { RpcError, type RpcClient } from '../rpc/client';
 import type { RemoteMessage } from '../rpc/protocol';
 import {
   OLDER_PAGE_MAX_WITH_ANCHOR,
+  drainRemainingRefreshIds,
   fetchOlderPage,
   fetchOlderRange,
   loadRuntime,
@@ -182,5 +183,97 @@ describe('remoteRpc —— client 由调用时注入', () => {
       total: 6,
       start: 0,
     });
+  });
+
+  it('drainRemainingRefreshIds 串行续拉全部溢出批次，并守住严格收敛、中断、异常、轮次上限与旧桌面回退', async () => {
+    const batches: string[][] = [];
+    const handledLog: string[][] = [];
+    let calls = 0;
+    const drainDone = await drainRemainingRefreshIds({
+      initialRemaining: ['a', 'b', 'c'],
+      fetchBatch: async (ids) => {
+        calls += 1;
+        if (calls === 1) return { refreshed: [msg(ids[0]!)], remainingRefreshIds: ids.slice(1) };
+        if (calls === 2) return { refreshed: [], remainingRefreshIds: ids.slice(1) }; // b 已被服务端删除，但 handledIds 仍含 b
+        return { refreshed: [msg(ids[0]!)] };
+      },
+      onBatch: (items, handledIds) => {
+        batches.push(items.map((m) => m.id));
+        handledLog.push([...handledIds]);
+      },
+      shouldAbort: () => false,
+    });
+    expect(drainDone).toBe(true);
+    expect(batches).toEqual([['a'], [], ['c']]);
+    expect(handledLog).toEqual([['a'], ['b'], ['c']]);
+
+    // 非收敛保护：服务端返回未缩短的 remainingRefreshIds 时立刻停手，绝不死循环
+    let stallCalls = 0;
+    const stallDone = await drainRemainingRefreshIds({
+      initialRemaining: ['x', 'y'],
+      fetchBatch: async () => {
+        stallCalls += 1;
+        return { refreshed: [], remainingRefreshIds: ['x', 'y'] };
+      },
+      onBatch: () => undefined,
+      shouldAbort: () => false,
+    });
+    expect(stallDone).toBe(false);
+    expect(stallCalls).toBe(1);
+
+    // shouldAbort 在 fetchBatch 返回后命中：绝不得调用 onBatch 写入过期批次
+    let abortCalls = 0;
+    const abortOnBatch = vi.fn();
+    const abortDone = await drainRemainingRefreshIds({
+      initialRemaining: ['a', 'b'],
+      fetchBatch: async () => {
+        abortCalls += 1;
+        return { refreshed: [msg('a')], remainingRefreshIds: ['b'] };
+      },
+      onBatch: abortOnBatch,
+      shouldAbort: () => abortCalls >= 1,
+    });
+    expect(abortDone).toBe(false);
+    expect(abortCalls).toBe(1);
+    expect(abortOnBatch).not.toHaveBeenCalled();
+
+    // fetchBatch 抛错时静默收手并返回 false，不外抛
+    const errOnBatch = vi.fn();
+    await expect(
+      drainRemainingRefreshIds({
+        initialRemaining: ['a'],
+        fetchBatch: async () => {
+          throw new Error('transient');
+        },
+        onBatch: errOnBatch,
+        shouldAbort: () => false,
+      }),
+    ).resolves.toBe(false);
+    expect(errOnBatch).not.toHaveBeenCalled();
+
+    // maxRounds 上限封顶
+    let maxRoundCalls = 0;
+    const cappedDone = await drainRemainingRefreshIds({
+      initialRemaining: ['1', '2', '3', '4'],
+      fetchBatch: async (ids) => {
+        maxRoundCalls += 1;
+        return { refreshed: [msg(ids[0]!)], remainingRefreshIds: ids.slice(1) };
+      },
+      onBatch: () => undefined,
+      shouldAbort: () => false,
+      maxRounds: 2,
+    });
+    expect(cappedDone).toBe(false);
+    expect(maxRoundCalls).toBe(2);
+
+    // 旧桌面（-32601）带 refreshIds 仍优雅回退两次 getMessages 且不带 refreshed
+    const legacy = fakeClient((method, params) => {
+      if (method === 'session.getMessagesTail') throw new RpcError(-32601, 'method not found');
+      const p = params as { limit: number };
+      return p.limit === 1 ? { total: 2, items: [msg('0')] } : { total: 2, items: [msg('0'), msg('1')] };
+    });
+    const fallback = await loadTailWindow(legacy.client, 's-legacy', 5, { refreshIds: ['old-1'] });
+    expect(fallback.total).toBe(2);
+    expect(fallback.refreshed).toBeUndefined();
   });
 });

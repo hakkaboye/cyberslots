@@ -169,6 +169,8 @@ export type DshNormalizedEvent =
   | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number; time?: number }
   | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number; time?: number }
   | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number; time?: number }
+  | { kind: 'jobRegistered'; sessionId: string; jobId: string; jobKind: string; label: string; callId?: string; seq?: number; time?: number }
+  | { kind: 'jobSettled'; sessionId: string; jobId: string; jobKind: string; status: string; detail?: string; seq?: number; time?: number }
   | {
       kind: 'retryScheduled';
       sessionId: string;

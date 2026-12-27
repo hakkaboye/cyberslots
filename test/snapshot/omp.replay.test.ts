@@ -15,7 +15,7 @@
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -716,6 +716,17 @@ describe('omp 真实录制回放', () => {
     expect(meta.normalizer).toBe('omp.rpc.frame');
 
     const env = makeEnv();
+    for (const frame of readWireFrames(BASIC_REF)) {
+      if (!isEnvelope(frame) || frame.channel !== 'rpc' || frame.direction !== 'in') continue;
+      const data = isRecord(frame.payload.data) ? frame.payload.data : undefined;
+      const file = typeof data?.sessionFile === 'string' ? data.sessionFile : undefined;
+      if (file) {
+        const materialized = file.replace('<sessionDir>', env.sessionDir);
+        mkdirSync(dirname(materialized), { recursive: true });
+        writeFileSync(materialized, '{"type":"session","version":3,"id":"omp-replay-basic"}\n', 'utf8');
+        break;
+      }
+    }
     const plan = buildReplayPlan(BASIC_REF, env);
     const harness = makeHarness(env, plan);
     const started = await harness.start();
@@ -1282,7 +1293,7 @@ describe('omp 真实录制回放', () => {
     const env = makeEnv();
     const resumePath = sessionFileToken!.replace('<sessionDir>', env.sessionDir);
     mkdirSync(env.sessionDir, { recursive: true });
-    writeFileSync(resumePath, '{}\n', 'utf8');
+    writeFileSync(resumePath, '{"type":"session","version":3,"id":"01a2a2e1-99f8-7633-85f2-aa00bc79d1d5"}\n', 'utf8');
 
     const plan = buildReplayPlan(RESUME_REF, env);
     const harness = makeHarness(env, plan, resumePath);

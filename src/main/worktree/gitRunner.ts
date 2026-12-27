@@ -7,6 +7,7 @@ import {
   formatWorktreeResiduesBlock,
   type WorktreeCleanupResidue,
 } from '@shared/worktreeIsolate';
+import { noteMainActivity } from '../system/mainActivity';
 import { createAsyncSemaphore } from '../util/concurrency';
 import { chunkPathspecs, parsePorcelainV1Z } from '../util/gitPathspec';
 import { listSharedDepLinks } from './sharedDeps';
@@ -85,14 +86,28 @@ export function gitEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra };
 }
 
+function execGit(
+  cwd: string,
+  args: string[],
+  options: { timeout: number; maxBuffer?: number; extraEnv?: Record<string, string> },
+): Promise<{ stdout: string; stderr: string }> {
+  noteMainActivity('git');
+  return execFileAsync('git', ['-C', cwd, ...args], {
+    timeout: options.timeout,
+    windowsHide: true,
+    ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
+    env: gitEnv(options.extraEnv),
+  });
+}
+
 export async function git(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, env: gitEnv() });
+  const { stdout } = await execGit(cwd, args, { timeout: timeoutMs });
   return stdout.trim();
 }
 
 /** git 原样输出：diff patch 不能用 trim，末尾空上下文行是 hunk 的一部分。 */
 export async function gitExact(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024, env: gitEnv() });
+  const { stdout } = await execGit(cwd, args, { timeout: timeoutMs, maxBuffer: 256 * 1024 * 1024 });
   return stdout;
 }
 
@@ -100,10 +115,9 @@ export async function gitExact(cwd: string, args: string[], timeoutMs = 15000): 
  *  .git/index.lock（status/diff 默认会刷新 index 可选锁）。 */
 export function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
   return gitReadSemaphore.run(async () => {
-    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
+    const { stdout } = await execGit(cwd, args, {
       timeout: timeoutMs,
-      windowsHide: true,
-      env: gitEnv({ GIT_OPTIONAL_LOCKS: '0' }),
+      extraEnv: { GIT_OPTIONAL_LOCKS: '0' },
     });
     return stdout.trim();
   });
@@ -113,11 +127,10 @@ export function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise
  *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。 */
 export function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
   return gitReadSemaphore.run(async () => {
-    const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
+    const { stdout } = await execGit(cwd, args, {
       timeout: timeoutMs,
-      windowsHide: true,
       maxBuffer: 256 * 1024 * 1024,
-      env: gitEnv({ GIT_OPTIONAL_LOCKS: '0', ...extraEnv }),
+      extraEnv: { GIT_OPTIONAL_LOCKS: '0', ...extraEnv },
     });
     return stdout;
   });
@@ -134,11 +147,10 @@ export const LIT: Record<string, string> = { GIT_LITERAL_PATHSPECS: '1' };
  *  就不传 env」的分叉会让默认继承的父进程 GIT_* 残留旁路净化（契约 366）。 */
 export async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<{ code: number; stdout: string; stderr: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], {
+    const { stdout, stderr } = await execGit(cwd, args, {
       timeout: timeoutMs,
-      windowsHide: true,
       maxBuffer: 256 * 1024 * 1024,
-      env: gitEnv(extraEnv),
+      extraEnv,
     });
     return { code: 0, stdout, stderr };
   } catch (err) {

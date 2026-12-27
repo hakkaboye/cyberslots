@@ -8,6 +8,17 @@ import { remoteSyncGate } from '../../store/syncRequestGate';
 import { reconcileToolActivitiesSnapshot } from '../../store/taskProgressOverlay';
 import { useDispatchAbortedEffect } from '../../store/dispatchAborted';
 import {
+  applyStoreTaskProgressReconcile,
+  canRunInvalidatedRefetch,
+  createTailSyncControlState,
+  isDocumentHidden,
+  resetTailSyncControlState,
+  runSessionTailRefreshSync,
+  shouldApplyInitialTail,
+  staleCutoffForAuthoritativeFetch,
+} from '../../store/tailWindowSync';
+import { consumeClientSessionDirtyCutoff, readClientSessionDirtyCutoff } from '../../rpc/client';
+import {
   OLDER_PAGE_MAX_WITH_ANCHOR,
   adaptivePageLimit,
   client,
@@ -61,6 +72,7 @@ import {
   SYNC_PILL_DELAY_MS,
   TIMEOUT_FALLBACK_MATCH_AFTER_MS,
   TIMEOUT_FALLBACK_MATCH_BEFORE_MS,
+  isJumpScrollPrefetchLocked,
   scrollCache,
   trackOlderTask,
 } from './sessionScrollHelpers';
@@ -126,6 +138,7 @@ export function useSessionMessages({
     initialLoadGenRef,
     autoLoadTimerRef,
     pendingOlderLoadRef,
+    pendingScrollOlderLoadRef,
     foregroundSyncRunRef,
     foregroundSyncBusyRef,
     foregroundAutoRetryAtRef,
@@ -249,6 +262,8 @@ export function useSessionMessages({
   const userImageFetchingRef = useRef<Set<string>>(new Set());
   /** 已请求过但桌面没有/读不到图片的 messageId，避免每次渲染都重复拉取。 */
   const userImageMissedRef = useRef<Set<string>>(new Set());
+  /** 尾窗刷新与拆批续拉协同控制器（单源管 fullHead 合并、乱序序号与 drain 取消）。 */
+  const tailSyncCtrlRef = useRef(createTailSyncControlState());
 
   const clearOlderAutoRetry = (): void => {
     olderRetryCooldownUntilRef.current = 0;
@@ -345,6 +360,10 @@ export function useSessionMessages({
           isJumpLocked: () => jumpLockRef.current.active,
           onJumpLockedPending: () => {
             pendingOlderLoadRef.current = true;
+          },
+          isJumpScrollPrefetchLocked: () => isJumpScrollPrefetchLocked(jumpLockRef.current),
+          onJumpScrollPrefetchPending: () => {
+            pendingScrollOlderLoadRef.current = true;
           },
           // 按本会话自适应上限（有锚点上限压一格留给紧邻锚点校验）
           getPageLimit: () => Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR),
@@ -445,6 +464,9 @@ export function useSessionMessages({
     initialLoadGenRef.current = gen;
     try {
       if (client.latencyMs == null && typeof client.probeAlive === 'function') void client.probeAlive(1500);
+      // 发起多跳首屏拉取前快照已知水位：在途发生的唤醒/新脏水位绝不被较早快照误剪或误消费。
+      const initialDirtyCutoff = readClientSessionDirtyCutoff(client, sessionId);
+      const initialStaleBeforeMs = staleCutoffForAuthoritativeFetch(client, true, sessionId);
       const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
       const loaded = await loadInitialSessionItems({
         lowLatency,
@@ -472,9 +494,9 @@ export function useSessionMessages({
         onFetched: (fetched) => learnPageBytes(sessionId, fetched.length, fetched),
       });
       if (!loaded) return;
-      await enqueueWindowUpdate((cur) => {
+      const committed = await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId) return null;
-        if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= loaded.totalNow)) return null;
+        if (!shouldApplyInitialTail(tailLoadedRef.current, cur, loaded.totalNow)) return null;
         const cachedScroll = scrollCache.get(sessionId);
         const hasSavedScroll = !!cachedScroll && !cachedScroll.wasAtBottom;
         windowCommitPinRef.current =
@@ -485,6 +507,18 @@ export function useSessionMessages({
         return mergeTailWindow(cur, loaded.totalNow, loaded.items);
       });
       if (gen !== sessionGenRef.current) return;
+      if (committed) {
+        applyStoreTaskProgressReconcile(
+          useRemoteStore.setState,
+          sessionId,
+          loaded.items,
+          undefined,
+          initialStaleBeforeMs,
+        );
+        if (initialDirtyCutoff !== undefined) {
+          consumeClientSessionDirtyCutoff(client, sessionId, initialDirtyCutoff);
+        }
+      }
       setTailLoaded(true);
       tailLoadedRef.current = true;
       if (shouldAutoWarmOlder(windowRef.current)) {
@@ -506,72 +540,83 @@ export function useSessionMessages({
   }, [enqueueWindowUpdate, fullLoadRttThreshold, loadAllOlder, sessionId]);
 
   /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
-   *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
+   *  保留用户已经向上翻出来的旧前缀，同时经 `refreshIds` 对账仍在前缀中的可变/活跃消息。
+   *  expectId 命中时撤下对应乐观气泡。 */
   const refetch = useCallback(
     async (expectId?: string, opts?: { snapFloor?: boolean }): Promise<boolean> => {
       const gen = sessionGenRef.current;
-      try {
-        const r = await loadTailWindow(sessionId, REFRESH_TAIL, { adaptive: true });
-        if (gen !== sessionGenRef.current) return false;
-        const st = useRemoteStore.getState();
-        const seedOpts = opts?.snapFloor ? { snapFloor: true } : undefined;
-        if (r.stream) st.seedStreamSnapshot?.(sessionId, r.stream, seedOpts);
-        st.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, seedOpts);
-        await enqueueWindowUpdate((cur) => {
-          if (cur.sessionId !== sessionId) return null;
+      const fullRefresh = opts?.snapFloor === true;
+      return runSessionTailRefreshSync({
+        client,
+        sessionId,
+        limit: REFRESH_TAIL,
+        adaptive: true,
+        fullRefresh,
+        coalesceWithFullHead: expectId == null,
+        allowDrain: expectId == null,
+        tailHint: adaptivePageLimit(sessionId, REFRESH_TAIL),
+        control: tailSyncCtrlRef.current,
+        getWindow: () => windowRef.current,
+        getState: () => useRemoteStore.getState(),
+        setState: useRemoteStore.setState,
+        isAlive: () => gen === sessionGenRef.current,
+        beforeWindowMerge: () => {
           // 尾部刷新只在「提交前真实贴底」时跟随钉底；用户已离底但 stick
           // 因事件丢失被误留在 true 时，不得把视口拉回底部。
           windowCommitPinRef.current = scrollCallbacksRef.current.shouldPinWindowCommit();
-          return mergeTailWindow(cur, r.total ?? 0, Array.isArray(r.items) ? r.items : []);
-        });
-        if (gen !== sessionGenRef.current) return false;
-        setTailLoaded(true);
-        tailLoadedRef.current = true;
-        if (
-          !loadingOlderRef.current &&
-          olderFailStreakRef.current < OLDER_FAIL_AUTO_MAX &&
-          shouldAutoWarmOlder(windowRef.current) &&
-          document.visibilityState !== 'hidden'
-        ) {
-          queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
-        }
-        if (expectId && r.items.some((m) => m.id === expectId)) {
-          setPending((p) => p.filter((x) => x.id !== expectId));
-          return true;
-        }
-        // 兜底：按文本+时间窗对账，防止双气泡；同步迁移 previews 与 React key 别名。
-        reconcilePendingUserItems(pendingRef.current, r.items, setPending, setPreviews, noteIdAlias);
-        // 已委托桌面的排队镜像：历史里出现即撤（桌面已派发，无需再镜像）。
-        // 超时兜底项（retryNonce）：历史里出现同文本且时间窗吻合，说明当时
-        // 桌面其实已接单，同样撤掉本机项，避免派发成功后等待队列残留重复行。
-        const queuedItems = useRemoteStore.getState().queues[sessionId] ?? [];
-        for (const item of queuedItems) {
-          const userMatch = (m: RemoteMessage): boolean => m.kind === 'user' && m.text === item.text;
-          if (item.synced) {
-            if (r.items.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
-              removeQueued(sessionId, item.id);
-            }
-          } else if (item.steering) {
-            if (r.items.some((m) => m.kind === 'user' && m.id === item.id)) {
-              removeQueued(sessionId, item.id);
-            }
-          } else if (item.retryNonce) {
-            if (
-              r.items.some(
-                (m) =>
-                  userMatch(m) &&
-                  m.createdAt >= item.createdAt - TIMEOUT_FALLBACK_MATCH_BEFORE_MS &&
-                  m.createdAt <= item.createdAt + TIMEOUT_FALLBACK_MATCH_AFTER_MS,
-              )
-            ) {
-              removeQueued(sessionId, item.id);
+        },
+        enqueueWindowUpdate,
+        onPrimaryResult: (r, safeItems, effectiveFull) => {
+          const st = useRemoteStore.getState();
+          const seedOpts = effectiveFull ? { snapFloor: true } : undefined;
+          if (r.stream) st.seedStreamSnapshot?.(sessionId, r.stream, seedOpts);
+          st.reconcileThinkingSnapshot?.(sessionId, r.thinking, safeItems, seedOpts);
+          setTailLoaded(true);
+          tailLoadedRef.current = true;
+          if (
+            !loadingOlderRef.current &&
+            olderFailStreakRef.current < OLDER_FAIL_AUTO_MAX &&
+            shouldAutoWarmOlder(windowRef.current) &&
+            !isDocumentHidden()
+          ) {
+            queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
+          }
+          if (expectId && safeItems.some((m) => m.id === expectId)) {
+            setPending((p) => p.filter((x) => x.id !== expectId));
+            return true;
+          }
+          // 兜底：按文本+时间窗对账，防止双气泡；同步迁移 previews 与 React key 别名。
+          reconcilePendingUserItems(pendingRef.current, safeItems, setPending, setPreviews, noteIdAlias);
+          // 已委托桌面的排队镜像：历史里出现即撤（桌面已派发，无需再镜像）。
+          // 超时兜底项（retryNonce）：历史里出现同文本且时间窗吻合，说明当时
+          // 桌面其实已接单，同样撤掉本机项，避免派发成功后等待队列残留重复行。
+          const queuedItems = useRemoteStore.getState().queues[sessionId] ?? [];
+          for (const item of queuedItems) {
+            const userMatch = (m: RemoteMessage): boolean => m.kind === 'user' && m.text === item.text;
+            if (item.synced) {
+              if (safeItems.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
+                removeQueued(sessionId, item.id);
+              }
+            } else if (item.steering) {
+              if (safeItems.some((m) => m.kind === 'user' && m.id === item.id)) {
+                removeQueued(sessionId, item.id);
+              }
+            } else if (item.retryNonce) {
+              if (
+                safeItems.some(
+                  (m) =>
+                    userMatch(m) &&
+                    m.createdAt >= item.createdAt - TIMEOUT_FALLBACK_MATCH_BEFORE_MS &&
+                    m.createdAt <= item.createdAt + TIMEOUT_FALLBACK_MATCH_AFTER_MS,
+                )
+              ) {
+                removeQueued(sessionId, item.id);
+              }
             }
           }
-        }
-        return expectId == null;
-      } catch {
-        return false;
-      }
+          return expectId == null;
+        },
+      });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [enqueueWindowUpdate, queueAutoLoad, removeQueued, sessionId],
@@ -654,6 +699,7 @@ export function useSessionMessages({
   useEffect(() => {
     // 切会话：先作废旧代次/在途 timer 并复位窗口，再启动渐进式首屏。
     sessionGenRef.current += 1;
+    resetTailSyncControlState(tailSyncCtrlRef.current);
     initialLoadGenRef.current = null;
     if (autoLoadTimerRef.current) {
       clearTimeout(autoLoadTimerRef.current);
@@ -701,6 +747,7 @@ export function useSessionMessages({
       // 卸载/切会话：作废在途翻页代次并清掉后台暖加载/单次重试定时器；否则回调在组件
       // 卸载后才触发 setLoadingOlder（环境 teardown 后访问 window 会抛 ReferenceError）。
       sessionGenRef.current += 1;
+      resetTailSyncControlState(tailSyncCtrlRef.current);
       if (autoLoadTimerRef.current) {
         clearTimeout(autoLoadTimerRef.current);
         autoLoadTimerRef.current = null;
@@ -827,17 +874,20 @@ export function useSessionMessages({
   );
 
   // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次。
+  // 页面隐藏时直接跳过后台空跑（回前台由 syncForeground 统一收口），防锁屏期空刷把自适应页长压塌。
   useEffect(() => {
-    if (messagesInvalidated === 0) return;
+    if (!canRunInvalidatedRefetch(messagesInvalidated)) return;
     let alive = true;
     const run = async (): Promise<void> => {
       for (let attempt = 0; attempt < REFETCH_DELAYS.length; attempt++) {
         await new Promise((r) => setTimeout(r, REFETCH_DELAYS[attempt]));
-        if (!alive) return;
+        if (!alive || isDocumentHidden()) return;
         const ok = await refetch(undefined);
         if (ok) return;
       }
-      showToast(isZh ? '同步中，可下拉刷新' : 'Syncing, pull to refresh');
+      if (!isDocumentHidden()) {
+        showToast(isZh ? '同步中，可下拉刷新' : 'Syncing, pull to refresh');
+      }
     };
     void run();
     return () => {
@@ -845,6 +895,14 @@ export function useSessionMessages({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messagesInvalidated]);
+
+  // 前台 stale 断线重连或宿主换代触发 onRefresh 时，自动对当前已加载会话做一次权威全量对账。
+  useEffect(() => {
+    return client.onRefresh(() => {
+      if (!tailLoadedRef.current || isDocumentHidden() || foregroundSyncBusyRef.current) return;
+      void refetch(undefined, { snapFloor: true });
+    });
+  }, [foregroundSyncBusyRef, refetch, tailLoadedRef]);
 
   /** 拉取历史用户消息图片（懒加载 + 内存缓存）。
    *  桌面 getMessages 投影只给 imageCount，这里按 messageId 批量取 data URL，

@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray, webContents } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, safeStorage, shell, Tray, webContents } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -40,6 +40,8 @@ import { DshHostRegistry } from './engine/dsh/dshHostRegistry';
 import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { dshResolveInput, isDshLaunchAvailable } from './engine/dsh/resolveDsh';
 import { TerminalService } from './terminal/TerminalService';
+import { getDesktopAppVersion } from './appVersion';
+import { colorSchemeFromMode } from '@shared/terminalTheme';
 import { TerminalReadService } from './terminal/TerminalReadService';
 import { TerminalMcpProvider } from './terminal/TerminalMcpProvider';
 import { attachTerminalSessionLifecycle } from './terminal/terminalSessionLifecycle';
@@ -190,6 +192,7 @@ import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
 import {
   configureHarnessIsolation,
+  configureHarnessSafeStorage,
   createScriptedHarnessAdapter,
   harnessEnabled,
   harnessOffline,
@@ -214,7 +217,10 @@ if (isDev) {
   app.commandLine.appendSwitch('disable-gpu-disk-cache');
   app.commandLine.appendSwitch('disable-http-cache');
 }
-if (isHarness) app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+if (isHarness) {
+  app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+  configureHarnessSafeStorage(app, safeStorage);
+}
 
 // HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
 // ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
@@ -318,7 +324,7 @@ let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
 function buildQuitDialogCopy() {
   return {
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
     active: L(
       '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
@@ -364,7 +370,7 @@ function createWindow(appSettings: AppSettings): void {
     ...boundsForBrowserWindow(savedBounds),
     minWidth: 960,
     minHeight: 600,
-    title: L('赛博老虎机', 'CyberSlots'),
+    title: 'CyberSlots',
     icon: iconPath,
     backgroundColor: chrome.bg,
     show: false,
@@ -1154,8 +1160,8 @@ function startApp(): void {
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost(isHarness ? { adoptExternal: false } : undefined);
-    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches());
-    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches());
+    kapHost.onServerOwnershipChange(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: true }));
+    kapHost.onCatalogChanged(() => invalidateKimiCatalogCaches({ invalidateConfigSnap: false }));
     // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
     // host / catalog / plugin 必须共用 dshResolveInput（含 presetPatchDir），否则 keyOf 抖动会重启宿主。
     const currentDshInput = () => dshResolveInput(settings.get(), app.getPath('userData'));
@@ -1178,7 +1184,10 @@ function startApp(): void {
           .catch(() => undefined);
       }
     });
-    terminal = new TerminalService();
+    terminal = new TerminalService({
+      resolveColorScheme: () => colorSchemeFromMode(resolveMode(settings.get().themeMode)),
+      appVersion: getDesktopAppVersion(),
+    });
     terminalRead = new TerminalReadService(terminal);
     // 在 SessionManager 构造前加载隔离侧车 custom-acp-profiles.json（不解密 encEnv，防启动 Keychain 弹窗）。
     customAcpProfileStore.load();
@@ -1442,7 +1451,7 @@ function startApp(): void {
     });
     const unsubSlotInvalidated = agyPool.onSlotInvalidated((slot) => {
       pendingForgottenAgySlots.add(slot);
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(slot);
       remote?.clearAntigravityCatalogCache(slot);
     });
@@ -1461,7 +1470,7 @@ function startApp(): void {
       }
       if (event.slot !== undefined) pendingForgottenAgySlots.delete(event.slot);
       else pendingForgottenAgySlots.clear();
-      invalidateEngineSettingsCatalog();
+      invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
       sessions?.clearAntigravityRuntimeModels(event.slot);
       remote?.clearAntigravityCatalogCache(event.slot);
       pushAgyPoolSnap(snap, event.slot !== undefined ? [event.slot] : 'all');
@@ -1682,6 +1691,9 @@ function startApp(): void {
         cdpPort: Number.isSafeInteger(harnessCdpPort) && harnessCdpPort >= 1024 && harnessCdpPort <= 65535 ? harnessCdpPort : null,
         sessions,
         domainBus,
+        workspaceFoldersById: (workspaceId) => settings.get().workspaces.find((workspace) => workspace.id === workspaceId)?.folders,
+        terminalExists: (id) => terminal?.hasLiveOrExited(id) ?? false,
+        cronTaskExists: (id) => cron?.list().some((task) => task.id === id) ?? false,
         mainWindow: () => mainWindow,
         mainPerfMonitor,
         collectMainPerfSample: () => collectMainPerfSample(),
@@ -1708,18 +1720,30 @@ function startApp(): void {
     // 组合根集中注册元数据缓存失效器（metadataInvalidation 保持零业务静态依赖，防 D3/D7；按原因精确作用域）。
     for (const dispose of disposeMetadataInvalidators) dispose();
     disposeMetadataInvalidators = [
-      registerMetadataInvalidator('engine-configs-snapshot', (reason) => {
+      registerMetadataInvalidator('engine-configs-snapshot', (reason, opts) => {
         if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
-          invalidateEngineConfigsSnapshot();
+          invalidateEngineConfigsSnapshot(opts?.engines);
         }
       }),
-      registerMetadataInvalidator('engine-settings-catalog', (reason) => {
-        if (reason !== 'custom-acp-profiles') {
+      registerMetadataInvalidator('engine-settings-catalog', (reason, opts) => {
+        if (reason === 'custom-acp-profiles') return;
+        if (reason === 'antigravity-account') {
+          invalidateEngineSettingsCatalog({ engines: ['antigravity'], invalidateConfigSnap: false });
+        } else if (reason === 'opencode-watcher') {
+          invalidateEngineSettingsCatalog({ engines: ['opencode'], invalidateConfigSnap: false });
+        } else if (opts?.engines?.length) {
+          invalidateEngineSettingsCatalog({ engines: opts.engines, invalidateConfigSnap: true });
+        } else {
           invalidateEngineSettingsCatalog();
         }
       }),
-      registerMetadataInvalidator('claude-probe-cache', (reason) => {
-        if (reason !== 'opencode-watcher' && reason !== 'antigravity-account' && reason !== 'custom-acp-profiles') {
+      registerMetadataInvalidator('claude-probe-cache', (reason, opts) => {
+        if (
+          reason !== 'opencode-watcher' &&
+          reason !== 'antigravity-account' &&
+          reason !== 'custom-acp-profiles' &&
+          (!opts?.engines?.length || opts.engines.includes('claude'))
+        ) {
           resetClaudeProbeCache();
         }
       }),
@@ -1728,12 +1752,16 @@ function startApp(): void {
           invalidateAllCliVersionProbes();
         }
       }),
-      registerMetadataInvalidator('bootstrap-display', (reason) => {
+      registerMetadataInvalidator('bootstrap-display', (reason, opts) => {
         if (reason === 'custom-acp-profiles') return;
         if (reason === 'opencode-watcher') {
           void bootstrapDisplayStore.clearEngine('opencode').catch(() => undefined);
         } else if (reason === 'antigravity-account') {
           void bootstrapDisplayStore.clearEngine('antigravity').catch(() => undefined);
+        } else if (opts?.engines?.length) {
+          for (const engine of opts.engines) {
+            void bootstrapDisplayStore.clearEngine(engine).catch(() => undefined);
+          }
         } else {
           void bootstrapDisplayStore.clearAll().catch(() => undefined);
         }
@@ -2022,7 +2050,7 @@ function startApp(): void {
       // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
       // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
       (outcome) => {
-        invalidateEngineSettingsCatalog();
+        invalidateEngineSettingsCatalog({ engines: [outcome.engine], invalidateConfigSnap: true });
         if (antigravityAccountPoolSupported(outcome.engine)) {
           invalidateAntigravityCliPresence();
           invalidateAntigravityCatalogProbe();

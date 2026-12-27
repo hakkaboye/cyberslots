@@ -9,7 +9,9 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { ToolStandalone } from './TurnParts';
+import { ToolRow, ToolStandalone } from './TurnParts';
+import { SessionCwdContext, SessionIdContext } from './sessionScope';
+import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteMessage } from '../rpc/protocol';
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -114,5 +116,137 @@ describe('手机端命令卡展开区', () => {
     expect(titleSpan).toBeTruthy();
     expect(titleSpan?.className).toContain('truncate');
     expect(titleSpan?.className).not.toMatch(/\boverflow(-[xy])?-(hidden|clip|auto|scroll)\b/);
+  });
+
+  it('会话 cwd 匹配时 ToolRow 与 ShellCard 标题及展开区均隐藏等价 cd <cwd> 前缀，支持查看原文且复制恒为原文', async () => {
+    const cwd = '/workspace/cyberslots';
+    const rawSame = `cd ${cwd} && echo DIST_OK`;
+    const rawOther = 'cd /tmp && echo OTHER_OK';
+    const winCwd = 'D:\\ai-agent\\cyberslots';
+    const prevSessions = useRemoteStore.getState().sessions;
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          copied = text;
+        },
+      },
+    });
+    useRemoteStore.setState({ sessions: [{ id: 's-cwd', cwd } as never, { id: 's-win', cwd: winCwd } as never] });
+    try {
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-cwd">
+            <ToolRow msg={msg({ title: 'bash', toolName: 'bash', command: rawSame })} inWindow />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.textContent).toContain('echo DIST_OK');
+      expect(host.textContent).not.toContain(`cd ${cwd}`);
+
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-cwd">
+            <ToolStandalone msg={msg({ title: 'bash', toolName: 'bash', command: rawSame, detail: 'DIST_OK' })} />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe('echo DIST_OK');
+      await expand(host);
+      const cmdPre = (): HTMLPreElement | null => host.querySelector('pre');
+      expect(cmdPre()?.textContent).toBe('echo DIST_OK');
+      expect(host.textContent).not.toContain(`cd ${cwd}`);
+
+      // 复制按钮始终复制完整原始命令
+      const copyBtn = Array.from(host.querySelectorAll('button[aria-label]')).find((b) => !b.hasAttribute('data-shell-toggle-raw-cmd')) as HTMLButtonElement | undefined;
+      await act(async () => {
+        copyBtn?.click();
+      });
+      expect(copied).toBe(rawSame);
+
+      // 一键查看原文 / 再次隐藏
+      const toggleBtn = host.querySelector('[data-shell-toggle-raw-cmd]') as HTMLButtonElement | null;
+      expect(toggleBtn).not.toBeNull();
+      await act(async () => {
+        toggleBtn?.click();
+      });
+      expect(cmdPre()?.textContent).toBe(rawSame);
+      await act(async () => {
+        toggleBtn?.click();
+      });
+      expect(cmdPre()?.textContent).toBe('echo DIST_OK');
+
+      // 其他目录：原样展示且无切换按钮
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-cwd">
+            <ToolRow msg={msg({ title: rawOther, toolName: 'bash', command: rawOther })} inWindow />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.textContent).toContain(rawOther);
+
+      // Sidechat（sessions 列表不含分支会话，cwd 仅在 metaBySession 中）仍可正确隐藏 cd
+      const prevMeta = useRemoteStore.getState().metaBySession;
+      useRemoteStore.setState({ sessions: [], metaBySession: { ...prevMeta, 's-side': { cwd } as never } });
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-side">
+            <ToolStandalone msg={msg({ title: 'bash', toolName: 'bash', command: rawSame, detail: 'DIST_OK' })} />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe('echo DIST_OK');
+      await expand(host);
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')).not.toBeNull();
+      // metaBySession.cwd 为空串时回退 sessions.cwd（|| 而非 ??）
+      useRemoteStore.setState({
+        sessions: [{ id: 's-empty-meta', cwd } as never],
+        metaBySession: { ...prevMeta, 's-empty-meta': { cwd: '' } as never },
+      });
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-empty-meta">
+            <ToolStandalone msg={msg({ title: 'bash', toolName: 'bash', command: rawSame, detail: 'DIST_OK' })} />
+          </SessionIdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe('echo DIST_OK');
+      // 切换按钮不得带有反向静态 aria-label
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')?.getAttribute('aria-label')).toBeNull();
+      useRemoteStore.setState({ metaBySession: prevMeta });
+
+      // 赛马泳道（sessions/metaBySession 均缺席，由 SessionCwdContext 注入）也可正确隐藏 cd
+      await act(async () => {
+        root.render(
+          <SessionCwdContext.Provider value={cwd}>
+            <SessionIdContext.Provider value="s-race-role">
+              <ToolStandalone msg={msg({ title: 'bash', toolName: 'bash', command: rawSame, detail: 'DIST_OK' })} />
+            </SessionIdContext.Provider>
+          </SessionCwdContext.Provider>,
+        );
+      });
+      expect(host.querySelector('button span.truncate')?.textContent).toBe('echo DIST_OK');
+      await expand(host);
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')).not.toBeNull();
+
+      // shell 解释器包装：即使 cwd 匹配，展开区仍保留原始包装且不出现切换按钮
+      await act(async () => {
+        root.render(
+          <SessionIdContext.Provider value="s-win">
+            <ToolStandalone msg={msg({ title: 'npm run typecheck', toolName: 'pwsh', command: RAW })} />
+          </SessionIdContext.Provider>,
+        );
+      });
+      await expand(host);
+      expect(host.querySelector('[data-shell-toggle-raw-cmd]')).toBeNull();
+      expect(cmdPre()?.textContent).toBe(RAW);
+    } finally {
+      useRemoteStore.setState({ sessions: prevSessions });
+      if (origClipboard) Object.defineProperty(navigator, 'clipboard', origClipboard);
+      else delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+    }
   });
 });

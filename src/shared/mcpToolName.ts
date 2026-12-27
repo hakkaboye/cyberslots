@@ -6,7 +6,7 @@
  *     或将 `-` 转为 `_`：`mcp__cyberslots_agents__agent_spawn`
  *   - Antigravity / 部分 ACP：`mcp__cyberslots_agents_agent_spawn`、
  *     `mcp:cyberslots-agents:agent_spawn`、`cyberslots-agents/agent_spawn`
- *   - omp host tools：裸工具名 `agent_spawn`
+ *   - omp host tools：`cs__<server>__<tool>`（19.8.7+）或旧版裸工具名 `agent_spawn`
  *
  * 本模块提供统一解析入口，避免主进程、XAgent、UI 等各处重复写正则。
  */
@@ -37,8 +37,8 @@ const BUILTIN_SERVER_ID_ALTERNATION = Object.keys(BUILTIN_MCP_SERVER_NAMES)
   .join('|');
 const BUILTIN_SERVER_PREFIX_SOURCE = `cyberslots[-_](?:${BUILTIN_SERVER_ID_ALTERNATION})`;
 const BUILTIN_SERVER_PREFIX = new RegExp(`^${BUILTIN_SERVER_PREFIX_SOURCE}$`, 'i');
-const MCP_RUN_PREFIX_RE = new RegExp(`^(?:mcp__|mcp_|mcp:|${BUILTIN_SERVER_PREFIX_SOURCE}[:/._])`, 'i');
-const FLAT_BUILTIN_RE = new RegExp(`^mcp__?(${BUILTIN_SERVER_PREFIX_SOURCE})_(.+)$`, 'i');
+const MCP_RUN_PREFIX_RE = new RegExp(`^(?:mcp__|cs__|mcp_|mcp:|${BUILTIN_SERVER_PREFIX_SOURCE}[:/._])`, 'i');
+const FLAT_BUILTIN_RE = new RegExp(`^(?:mcp|cs)__?(${BUILTIN_SERVER_PREFIX_SOURCE})_(.+)$`, 'i');
 const DIRECT_SERVER_RE = new RegExp(`^(${BUILTIN_SERVER_PREFIX_SOURCE})[:/._](.+)$`, 'i');
 
 export function isBuiltinAgentsServerName(server: string | undefined): boolean {
@@ -72,7 +72,8 @@ export function parseMcpToolName(rawName: string | undefined): ParsedMcpToolName
   }
 
   // 1. Standard `mcp__<server>__<tool>` (handles `xd://mcp__cyberslots-agents__agent_spawn` too)
-  const dbl = /^mcp__(.+?)__(.+)$/.exec(name);
+  //    and OMP 19.8.7+ host tools `cs__<server>__<tool>`
+  const dbl = /^(?:mcp|cs)__(.+?)__(.+)$/i.exec(name);
   if (dbl && dbl[1] && dbl[2]) {
     return { server: dbl[1], tool: dbl[2] };
   }

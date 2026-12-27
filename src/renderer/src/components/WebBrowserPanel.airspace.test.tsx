@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
- * WebBrowserPanel airspace 契约：
- * 1. 隐藏链只剩 `useAirspaceHidden() || blocking`（源码形状锚点，防回退成逐信号 OR）；
+ * WebBrowserPanel airspace 契约（契约 445 / 843 / 877）：
+ * 1. 停靠显隐、路由即隐与冻帧抓图独占委托 `useDockedWebView` / `DockedWebViewController`，严禁回退逐信号 OR；
  * 2. 任意 airspace reason 登记 → webSetBounds(null)，注销 → 恢复上报矩形；
  * 3. blocking（崩溃/卡死/加载错误）仍归零；
  * 4. 弹出态不参与 dock 布局同步；
@@ -20,6 +20,9 @@ import type { WebViewState } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
+import { resetAllRightPanelMemoryForTest } from '../store/rightPanelMemoryStore';
+import { dockedWebViewController } from '../web/dockedWebViewController';
 import WebBrowserPanel from './WebBrowserPanel';
 
 class FakeResizeObserver {
@@ -77,6 +80,7 @@ function view(overrides: Partial<WebViewState> = {}): WebViewState {
 const roots: Root[] = [];
 const setBounds = vi.fn(async (_sessionId: string, _rect: unknown): Promise<void> => undefined);
 const popToggle = vi.fn(async (): Promise<void> => undefined);
+let prevCyberslots: unknown;
 
 async function mount(overrides: Partial<WebViewState> = {}, width = 420): Promise<void> {
   await act(async () => {
@@ -94,10 +98,27 @@ async function mount(overrides: Partial<WebViewState> = {}, width = 420): Promis
   await act(async () => {
     root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={width} />);
   });
-  // 让 rAF 逐帧上报跑一拍。
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 30));
-  });
+  const placeholder = host.querySelector<HTMLElement>('[data-web-dock-placeholder]');
+  if (placeholder) {
+    placeholder.getBoundingClientRect = () =>
+      ({ left: 500, top: 60, right: 500 + width, bottom: 760, x: 500, y: 60, width, height: 700, toJSON: () => ({}) }) as DOMRect;
+  }
+  const expectsShowBounds =
+    !overrides.popped &&
+    overrides.status !== 'off' &&
+    overrides.status !== 'crashed' &&
+    overrides.status !== 'unresponsive' &&
+    overrides.status !== 'error';
+  if (expectsShowBounds) {
+    await vi.waitFor(
+      () => expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) }),
+      { timeout: 2000, interval: 10 },
+    );
+  } else {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+  }
 }
 
 function lastBoundsArg(): unknown {
@@ -106,6 +127,9 @@ function lastBoundsArg(): unknown {
 }
 
 beforeEach(() => {
+  prevCyberslots = window.cyberslots;
+  dockedWebViewController.resetForTest();
+  resetAllRightPanelMemoryForTest();
   localStorage.removeItem('cyberslots:web-narrow-hint-dismissed');
   localStorage.removeItem('cyberslots:web-agent-narrow-hint-dismissed');
   localStorage.removeItem('cyberslots:web-tip-dismissed');
@@ -130,14 +154,29 @@ afterEach(async () => {
       root.unmount();
     });
   }
+  dockedWebViewController.resetForTest();
+  resetAllRightPanelMemoryForTest();
   document.body.innerHTML = '';
   localStorage.removeItem('cyberslots:web-narrow-hint-dismissed');
   localStorage.removeItem('cyberslots:web-agent-narrow-hint-dismissed');
   localStorage.removeItem('cyberslots:web-tip-dismissed');
   act(() => useAirspaceStore.getState().clear());
   setBounds.mockClear();
+  if (prevCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+  else window.cyberslots = prevCyberslots as typeof window.cyberslots;
   vi.unstubAllGlobals();
-  useChatStore.setState({ activeSessionId: null, webViews: {}, rightPanels: {}, dockFocusBySession: {} });
+  vi.restoreAllMocks();
+  useRaceStore.setState({ activeRaceId: null });
+  useChatStore.setState({
+    activeSessionId: null,
+    shellView: null,
+    settings: null,
+    webViews: {},
+    webAnnotations: {},
+    webRecordings: {},
+    rightPanels: {},
+    dockFocusBySession: {},
+  });
 });
 
 describe('WebBrowserPanel airspace 隐藏链', () => {
@@ -250,27 +289,16 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(reasons.some((r) => r.kind === 'popover' && r.source === 'web.addressDropdown')).toBe(true);
   });
 
-  it('源码形状：停靠隐藏与 bounds 写通道独占委托 DockedWebViewController，旧逐信号接线不得回归', () => {
+  it('源码形状：停靠隐藏与 bounds 写通道独占委托 DockedWebViewController，旧逐信号接线不得回归（全仓守卫见 airspace-guard Rule C）', () => {
     const panelSrc = readFileSync(
       join(process.cwd(), 'src/renderer/src/components/WebBrowserPanel.tsx'),
       'utf8',
     );
     expect(panelSrc).toContain('useDockedWebView({');
-    expect(panelSrc).not.toContain('window.cyberslots.webSetBounds(');
-    expect(panelSrc).not.toContain('window.cyberslots.webFreezeFrame(');
+    expect(panelSrc).not.toMatch(/\.?\b(webSetBounds|webFreezeFrame)\s*\(/);
     expect(panelSrc).not.toContain('legacyHiddenChain');
     expect(panelSrc).not.toContain('dockMenusOpen');
     expect(panelSrc).not.toContain('acceptCompareOpen');
-
-    const ctrlSrc = readFileSync(
-      join(process.cwd(), 'src/renderer/src/web/dockedWebViewController.ts'),
-      'utf8',
-    );
-    expect(ctrlSrc).toContain("if (r.kind === 'view') return { kind: 'hidden-immediate', sessionId: hostSessionId };");
-    expect(ctrlSrc).toContain("if (reasons.size > 0) return { kind: 'hidden-freeze', sessionId: hostSessionId };");
-    expect(ctrlSrc).not.toContain('legacyHiddenChain');
-    expect(ctrlSrc).not.toContain('dockMenusOpen');
-    expect(ctrlSrc).not.toContain('acceptCompareOpen');
   });
 
   it('Agent 标签页在 <1280px 侧栏前台围观时提示后台 1080p 与一键放大/弹出/不再提示，>=1280px 隐藏且关闭后不回落普通提示', async () => {
@@ -418,12 +446,15 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
         input.focus();
         input.blur();
       });
-      const blurCall = setTimeoutSpy.mock.calls.find((call) => call[1] === 150);
-      expect(blurCall).toBeTruthy();
+      const blurIdx = setTimeoutSpy.mock.calls.findIndex((call) => call[1] === 150);
+      expect(blurIdx).toBeGreaterThanOrEqual(0);
+      const blurTimerId = setTimeoutSpy.mock.results[blurIdx]?.value;
+      expect(blurTimerId).toBeDefined();
+      clearTimeoutSpy.mockClear();
       await act(async () => {
         for (const r of roots.splice(0)) r.unmount();
       });
-      expect(clearTimeoutSpy).toHaveBeenCalled();
+      expect(clearTimeoutSpy).toHaveBeenCalledWith(blurTimerId);
     } finally {
       setTimeoutSpy.mockRestore();
       clearTimeoutSpy.mockRestore();
@@ -450,19 +481,27 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(frameEl).not.toBeNull();
     expect(frameEl!.querySelector('img')?.getAttribute('src')).toBe('data:image/jpeg;base64,ZnJlZXpl');
     expect(document.querySelector('[data-airspace-hidden-hint]')).toBeNull();
+    expect(lastBoundsArg()).toBeNull();
 
     await act(async () => {
       release();
     });
     expect(document.querySelector('[data-web-freeze-frame]')).toBeNull();
+    // 等待 rAF 真实恢复上屏后，再次触发 overlay 才会进入冻帧抓图路径（避免 !hadShown 假绿）。
+    await vi.waitFor(
+      () => expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) }),
+      { timeout: 2000, interval: 20 },
+    );
 
-    // 捕获失败回退提示文案
+    // 捕获失败回退提示文案且仍发送归零 bounds
     freezeFrame.mockResolvedValueOnce(null as unknown as string);
     await act(async () => {
       release = useAirspaceStore.getState().register({ kind: 'overlay', source: 'test.modal2' });
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(freezeFrame).toHaveBeenCalledTimes(2);
+    expect(lastBoundsArg()).toBeNull();
     expect(document.querySelector('[data-web-freeze-frame]')).toBeNull();
     expect(document.querySelector('[data-airspace-hidden-hint]')).not.toBeNull();
     await act(async () => {

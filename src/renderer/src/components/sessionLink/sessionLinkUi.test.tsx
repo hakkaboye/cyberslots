@@ -35,6 +35,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useSessionLinkStore } from '../../store/sessionLinkStore';
 import { useToastStore } from '../../store/toastStore';
 import ChipInput, { type ChipInputHandle } from '../ChipInput';
+import Composer from '../Composer';
 import { SessionLinkSection } from '../SettingsSessionLink';
 import { UserMessageFlagBadge } from '../UserMessageFlagBadge';
 import MessageItem from '../MessageItem';
@@ -50,9 +51,13 @@ import { SessionLinkPopover } from './SessionLinkPopover';
 import { openLinkedSessionTarget } from './sessionLinkJump';
 import { UserSessionLinkRow } from './UserSessionLinkRow';
 import {
+  SESSION_NODE_MIME,
   applySessionLinkZoomHandover,
+  bindWindowDragEndOrDeferredDropCleanup,
   buildSessionDragPayload,
+  clearActiveSessionDrag,
   resolveDroppedSessionLinkDraft,
+  startSessionNodeDrag,
   type ZoomHandoverDraftStore,
 } from '../../utils/sessionDrag';
 import { useMissionCardSessionLink } from './useMissionCardSessionLink';
@@ -1224,11 +1229,26 @@ describe('sessionLink desktop UI & chip primitives', () => {
       } as unknown as ReactDragEvent<HTMLDivElement>);
     });
     expect(hookRes.slDragOver).toBe(true);
-    act(() => {
-      window.dispatchEvent(new Event('drop', { bubbles: true }));
-    });
-    expect(hookRes.slDragOver).toBe(false);
-    expect(leaseOnDropSpy).toHaveBeenCalled();
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+      });
+      // Capture-phase drop must defer cleanup to macrotask (never sync or microtask)
+      // so React 18 root bubble onDrop runs before any overlay unmount or lease release.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(hookRes.slDragOver).toBe(true);
+      expect(leaseOnDropSpy).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(0);
+      });
+      expect(hookRes.slDragOver).toBe(false);
+      expect(leaseOnDropSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
 
     // Cross-workspace drop shows toast when disabled in settings
     useToastStore.setState({ active: null });
@@ -2572,6 +2592,465 @@ describe('sessionLink desktop UI & chip primitives', () => {
     } finally {
       useChatStore.setState({ settings: prevSettings, sessions: prevSessions } as never);
       useSessionLinkStore.setState({ records: prevRecords });
+    }
+  });
+
+  it('defers window capture drop cleanup to macrotask so ComposerDropZones & card child onDrop survive React 18 SyncLane', async () => {
+    // 1) Guard unit contract: window capture drop must run on macrotask only (never sync or microtask),
+    //    while cancelPendingDrop / dragend / dispose prevent stale fires.
+    vi.useFakeTimers();
+    try {
+      const cleanupSpy = vi.fn();
+      const guard = bindWindowDragEndOrDeferredDropCleanup(cleanupSpy);
+      try {
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        expect(cleanupSpy).not.toHaveBeenCalled();
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(cleanupSpy).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+
+        // cancelPendingDrop suppresses scheduled macrotask cleanup
+        cleanupSpy.mockClear();
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        guard.cancelPendingDrop();
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).not.toHaveBeenCalled();
+
+        // dragend runs synchronously once and cancels any pending drop timer
+        window.dispatchEvent(new Event('drop', { bubbles: true }));
+        window.dispatchEvent(new Event('dragend', { bubbles: true }));
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(0);
+        expect(cleanupSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        guard.dispose();
+      }
+      cleanupSpy.mockClear();
+      window.dispatchEvent(new Event('drop', { bubbles: true }));
+      window.dispatchEvent(new Event('dragend', { bubbles: true }));
+      vi.advanceTimersByTime(0);
+      expect(cleanupSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 2) Full Composer mount: session drag into read & dispatch drop zones inserts chips cleanly,
+    //    window capture drop does not unmount ComposerDropZones before macrotask, external drop
+    //    cleans up on macrotask, and immediate re-entry cancels pending macrotask cleanup.
+    const origMatchMedia = window.matchMedia;
+    if (!window.matchMedia) {
+      window.matchMedia = ((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+    }
+    const prevScrollIntoView = window.HTMLElement.prototype.scrollIntoView;
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
+    Object.assign(window.cyberslots, {
+      sessionChangesList: vi.fn(async () => []),
+      sessionShadowRefusal: vi.fn(async () => null),
+      worktreeMergePrecheck: vi.fn(async () => ({ entries: [], dirty: false, mergeable: false, nothingToMerge: true })),
+      cronList: vi.fn(async () => []),
+      sessionSwarmBoard: vi.fn(async () => ({ posts: [], total: 0 })),
+      onAntigravityAccountsUpdated: vi.fn(() => () => undefined),
+      promptsList: vi.fn(async () => []),
+      sessionLinkListCandidates: vi.fn(async () => ({ items: [] })),
+    });
+    const hostMeta = baseSession('s1', 'Host Session', { cwd: '/repo', chatMode: 'work' });
+    const srcMeta = baseSession('s2', 'Target Chat', { cwd: '/repo', chatMode: 'work' });
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        sendKey: 'enter',
+        workspaces: [],
+        browserUse: { enabled: false },
+        computerUse: false,
+        defaultPermissionMode: 'default',
+        composerLayout: {},
+      } as never,
+      sessions: [hostMeta, srcMeta],
+      activeSessionId: 's1',
+      ui: {
+        s1: {
+          hydrated: true,
+          messages: [],
+          models: { current: 'sonnet', available: ['sonnet'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+          usage: { used: 0, size: 1000 },
+        },
+      },
+      drafts: {},
+      draftAttachments: {},
+      draftSegments: {},
+      selections: {},
+      queues: {},
+    } as never);
+    useSessionLinkStore.setState({
+      settings: { ...DEFAULT_SESSION_LINK_SETTINGS, enabled: true },
+      drafts: {},
+    });
+
+    try {
+      const makeSessionDataTransfer = (source: SessionMeta): DataTransfer => {
+        const serialized = JSON.stringify(buildSessionDragPayload(source, source.title, 'sidebar'));
+        return {
+          types: [SESSION_NODE_MIME],
+          dropEffect: 'none',
+          effectAllowed: 'copyLink',
+          setData: () => {},
+          getData: (mime: string) => (mime === SESSION_NODE_MIME ? serialized : ''),
+          files: [],
+        } as unknown as DataTransfer;
+      };
+      const makeDragEvent = (type: string, dt: DataTransfer, clientX = 40): Event => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'dataTransfer', { value: dt });
+        Object.defineProperty(ev, 'clientX', { value: clientX });
+        return ev;
+      };
+      const primeDrag = (source: SessionMeta): DataTransfer => {
+        const dt = makeSessionDataTransfer(source);
+        startSessionNodeDrag({ dataTransfer: dt } as unknown as ReactDragEvent<HTMLElement>, source, source.title, 'sidebar');
+        return dt;
+      };
+
+      const composerEl = mountNode(<Composer sessionId="s1" />);
+      const card = composerEl.querySelector<HTMLElement>('[data-composer-card]')!;
+      expect(card).not.toBeNull();
+
+      // 2a) Drag into Composer -> drop on read zone inserts read chip and hides overlay
+      const dtRead = primeDrag(srcMeta);
+      act(() => {
+        card.dispatchEvent(makeDragEvent('dragenter', dtRead, 20));
+      });
+      const readZone = composerEl.querySelector<HTMLElement>('[data-drop-zone="read"]')!;
+      expect(readZone).not.toBeNull();
+
+      // Verify window capture drop does NOT synchronously unmount readZone before React bubble listener sees it
+      let connectedAtDocCapture = false;
+      const docCaptureProbe = (): void => {
+        connectedAtDocCapture = readZone.isConnected;
+      };
+      document.addEventListener('drop', docCaptureProbe, true);
+      try {
+        act(() => {
+          readZone.dispatchEvent(makeDragEvent('drop', dtRead, 20));
+        });
+      } finally {
+        document.removeEventListener('drop', docCaptureProbe, true);
+      }
+      expect(connectedAtDocCapture).toBe(true);
+      expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+      const afterRead = useSessionLinkStore.getState().getDraftLinks('s1');
+      expect(afterRead).toHaveLength(1);
+      expect(afterRead[0]).toMatchObject({ targetSessionId: 's2', mode: 'read' });
+      expect(composerEl.querySelector(`[data-link-id="${afterRead[0]!.id}"]`)).not.toBeNull();
+
+      // 2b) Drag into Composer -> drop on dispatch zone inserts/updates dispatch chip
+      const dtDispatch = primeDrag(srcMeta);
+      act(() => {
+        card.dispatchEvent(makeDragEvent('dragenter', dtDispatch, 180));
+      });
+      const dispatchZone = composerEl.querySelector<HTMLElement>('[data-drop-zone="dispatch"]')!;
+      expect(dispatchZone).not.toBeNull();
+      act(() => {
+        dispatchZone.dispatchEvent(makeDragEvent('drop', dtDispatch, 180));
+      });
+      expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+      const afterDispatch = useSessionLinkStore.getState().getDraftLinks('s1');
+      expect(afterDispatch.some((l) => l.targetSessionId === 's2' && l.mode === 'dispatch')).toBe(true);
+
+      // 2c) External drop elsewhere without dragend: overlay stays across microtask, clears on macrotask
+      vi.useFakeTimers();
+      try {
+        const dtOutside = primeDrag(srcMeta);
+        act(() => {
+          card.dispatchEvent(makeDragEvent('dragenter', dtOutside, 20));
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          window.dispatchEvent(new Event('drop', { bubbles: true }));
+        });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+
+        // 2d) New dragenter before macrotask cancels pending drop cleanup
+        const dtReenter = primeDrag(srcMeta);
+        act(() => {
+          card.dispatchEvent(makeDragEvent('dragenter', dtReenter, 20));
+        });
+        act(() => {
+          window.dispatchEvent(new Event('drop', { bubbles: true }));
+          card.dispatchEvent(makeDragEvent('dragenter', dtReenter, 20));
+        });
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).not.toBeNull();
+        act(() => {
+          window.dispatchEvent(new Event('dragend', { bubbles: true }));
+        });
+        expect(composerEl.querySelector('[data-sessionlink-dropzones]')).toBeNull();
+
+        // 3) useMissionCardSessionLink conditional child drop zone stays mounted through drop & clears on macrotask
+        const leaseOnDrop = vi.fn();
+        const childDropSpy = vi.fn();
+        let cardHook!: ReturnType<typeof useMissionCardSessionLink>;
+        function ConditionalZoneCard(): JSX.Element {
+          cardHook = useMissionCardSessionLink({
+            meta: hostMeta,
+            leaseHandlers: { onDragLeave: vi.fn(), onDrop: leaseOnDrop },
+          });
+          return (
+            <div data-mc-card-test="" onDragOver={cardHook.onSessionLinkDragOver} onDrop={cardHook.onSessionLinkDrop}>
+              {cardHook.slDragOver && (
+                <div
+                  data-card-conditional-zone=""
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    childDropSpy(leaseOnDrop.mock.calls.length);
+                  }}
+                />
+              )}
+            </div>
+          );
+        }
+        const cardEl = mountNode(<ConditionalZoneCard />);
+        const dtCard = primeDrag(srcMeta);
+        act(() => {
+          cardHook.onSessionLinkDragOver({
+            dataTransfer: dtCard,
+            preventDefault: () => {},
+          } as unknown as ReactDragEvent<HTMLDivElement>);
+        });
+        const condZone = cardEl.querySelector<HTMLElement>('[data-card-conditional-zone]')!;
+        expect(condZone).not.toBeNull();
+        act(() => {
+          condZone.dispatchEvent(makeDragEvent('drop', dtCard, 20));
+        });
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(childDropSpy).toHaveBeenCalledWith(0);
+        expect(leaseOnDrop).not.toHaveBeenCalled();
+        act(() => {
+          vi.advanceTimersByTime(0);
+        });
+        expect(cardHook.slDragOver).toBe(false);
+        expect(leaseOnDrop).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      clearActiveSessionDrag();
+      window.matchMedia = origMatchMedia;
+      window.HTMLElement.prototype.scrollIntoView = prevScrollIntoView;
+    }
+  });
+
+  it('pins same-family group ahead of current workspace and aligns keyboard indices and collapse', async () => {
+    const prevSettings = useChatStore.getState().settings;
+    useChatStore.setState({
+      settings: {
+        ...(prevSettings ?? {}),
+        workspaces: [
+          { id: 'ws-curr', name: 'Current WS', folders: ['/repo/curr'] },
+          { id: 'ws-other', name: 'Other WS', folders: ['/repo/other'] },
+        ],
+      } as never,
+      sessions: [
+        baseSession('fam-root', 'Main Edit', { workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 100 }),
+        baseSession('fam-host', 'Test Fork Host', { parentId: 'fam-root', workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 500 }),
+        baseSession('fam-sib', 'Test Fork Sib', { parentId: 'fam-root', workspaceId: 'ws-other', cwd: '/repo/other', engine: 'codex', updatedAt: 200 }),
+        baseSession('hot-curr', 'Hot Unrelated', { workspaceId: 'ws-curr', cwd: '/repo/curr', updatedAt: 9999 }),
+      ],
+      activeSessionId: 'fam-host',
+    } as never);
+
+    try {
+      const candidates: SessionLinkCandidate[] = [
+        {
+          sessionId: 'hot-curr',
+          title: 'Hot Unrelated',
+          engine: 'claude',
+          kind: 'workspace',
+          cwd: '/repo/curr',
+          workspaceKey: 'ws:ws-curr',
+          turnCount: 8,
+          updatedAt: 9999,
+          sameWorkspace: true,
+        },
+        {
+          sessionId: 'fam-sib',
+          title: 'Test Fork Sib',
+          engine: 'codex',
+          kind: 'workspace',
+          cwd: '/repo/other',
+          workspaceKey: 'ws:ws-other',
+          turnCount: 2,
+          updatedAt: 200,
+          sameWorkspace: false,
+          sameFamily: true,
+        },
+        {
+          sessionId: 'fam-root',
+          title: 'Main Edit',
+          engine: 'claude',
+          kind: 'workspace',
+          cwd: '/repo/curr',
+          workspaceKey: 'ws:ws-curr',
+          turnCount: 5,
+          updatedAt: 100,
+          sameWorkspace: true,
+          sameFamily: true,
+        },
+      ];
+
+      const el = mountNode(
+        <AtSessionMenu
+          hostSessionId="fam-host"
+          query=""
+          items={candidates}
+          active={0}
+          loading={false}
+          onActiveChange={vi.fn()}
+          onPick={vi.fn()}
+        />,
+      );
+
+      const groupEls = Array.from(el.querySelectorAll<HTMLElement>('[data-sl-group-kind]'));
+      expect(groupEls.map((g) => g.getAttribute('data-sl-group-kind'))).toEqual(['family', 'workspace']);
+      expect(groupEls[0]?.textContent).toContain('同族对话');
+      expect(groupEls[0]?.textContent).not.toContain('当前工作区');
+      expect(groupEls[1]?.textContent).toContain('Current WS');
+      expect(groupEls[1]?.textContent).toContain('当前工作区');
+
+      const indexedRows = Array.from(el.querySelectorAll<HTMLElement>('[data-idx]'));
+      expect(indexedRows.map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual([
+        'fam-root',
+        'fam-sib',
+        'hot-curr',
+      ]);
+
+      // 同族组内维持 parent -> child 导轨缩进与跨引擎 ⇄ 标记
+      const sibRow = el.querySelector<HTMLElement>('[data-session-id="fam-sib"]')!;
+      expect(sibRow.textContent).toContain('⇄');
+      expect((sibRow.children[1] as HTMLElement).style.marginLeft).toBe('22px');
+
+      // 折叠同族组后，仅剩 hot-curr 且索引重排为 0
+      const familyToggle = groupEls[0]!.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      act(() => {
+        familyToggle.click();
+      });
+      const collapsedRows = Array.from(el.querySelectorAll<HTMLElement>('[data-idx]'));
+      expect(collapsedRows.map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual([
+        'hot-curr',
+      ]);
+      expect(collapsedRows[0]?.getAttribute('data-idx')).toBe('0');
+
+      // 回归 P2-1：open 保持 true 时切换 hostSessionId 必须重置同族组折叠态，不能串味到新会话
+      const switchEl = document.createElement('div');
+      document.body.appendChild(switchEl);
+      const switchRoot = createRoot(switchEl);
+      mounted.push({ root: switchRoot, el: switchEl });
+      act(() => {
+        switchRoot.render(
+          <AtSessionMenu
+            hostSessionId="fam-host"
+            query=""
+            items={candidates}
+            active={0}
+            loading={false}
+            compact
+            onActiveChange={vi.fn()}
+            onPick={vi.fn()}
+          />,
+        );
+      });
+      // 回归 P2-2：compact 模式下同族组内的跨工作区 fork 仍必须显示「跨工作区」徽标
+      expect(switchEl.querySelector('[data-session-id="fam-sib"]')?.textContent).toContain('跨工作区');
+      act(() => {
+        switchEl.querySelector<HTMLButtonElement>('[data-sl-group-kind="family"] button[aria-expanded]')!.click();
+      });
+      expect(switchEl.querySelector('[data-sl-group-kind="family"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('false');
+      expect(Array.from(switchEl.querySelectorAll<HTMLElement>('[data-idx]')).map((r) => r.querySelector('[data-session-id]')?.getAttribute('data-session-id'))).toEqual(['hot-curr']);
+      act(() => {
+        switchRoot.render(
+          <AtSessionMenu
+            hostSessionId="fam-sib"
+            query=""
+            items={[candidates[0]!, candidates[2]!]}
+            active={0}
+            loading={false}
+            compact
+            onActiveChange={vi.fn()}
+            onPick={vi.fn()}
+          />,
+        );
+      });
+      expect(switchEl.querySelector('[data-sl-group-kind="family"] button[aria-expanded]')?.getAttribute('aria-expanded')).toBe('true');
+      expect(switchEl.querySelector('[data-session-id="fam-root"]')).not.toBeNull();
+
+      // SessionLinkPickerPopover 在含同族组且折叠后，ArrowDown / Enter 仍与视觉顺序 1:1 对齐
+      const prevListFn = window.cyberslots.sessionLinkListCandidates;
+      const pickerPick = vi.fn();
+      const pickerAnchor = document.createElement('button');
+      document.body.appendChild(pickerAnchor);
+      try {
+        (window.cyberslots as unknown as Record<string, unknown>).sessionLinkListCandidates = vi.fn(async () => candidates);
+        mountNode(
+          <SessionLinkPickerPopover
+            hostSessionId="fam-host"
+            open={true}
+            onOpenChange={() => {}}
+            anchorRef={{ current: pickerAnchor }}
+            draftLinks={[]}
+            onPick={pickerPick}
+            onRemoveLink={() => {}}
+            onClearLinks={() => {}}
+          />,
+        );
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        });
+        const pickerRoot = document.body.querySelector<HTMLElement>('[data-testid="session-link-picker-popover"]')!;
+        const pickerInput = pickerRoot.querySelector<HTMLInputElement>('input')!;
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+        });
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        });
+        act(() => {
+          pickerRoot.querySelector<HTMLButtonElement>('[data-sl-group-kind="family"] button[aria-expanded]')!.click();
+        });
+        act(() => {
+          pickerInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        });
+        expect(pickerPick.mock.calls.map((c) => c[0]?.sessionId)).toEqual(['fam-sib', 'hot-curr']);
+      } finally {
+        (window.cyberslots as unknown as Record<string, unknown>).sessionLinkListCandidates = prevListFn;
+        pickerAnchor.remove();
+      }
+    } finally {
+      useChatStore.setState({ settings: prevSettings } as never);
     }
   });
 });

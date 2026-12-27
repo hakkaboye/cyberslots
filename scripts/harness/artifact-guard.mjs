@@ -12,6 +12,7 @@ const SENTINELS = [
   '__CS_HARNESS__',
   '/trace/run',
   '/session/settle',
+  '/race/script',
   'CS_HARNESS_PROFILE_DIR is required for engine isolation',
   'Harness replay fixture must contain an events array',
   'Harness write escaped the session sandbox',

@@ -74,7 +74,7 @@ export interface ProviderSwitchHost {
   serializeProviderHandover: <T>(sessionId: string, s: LiveSession, task: () => Promise<T>) => Promise<T>;
   onProviderHandoverChange?: (sessionId: string, active: boolean) => void;
   setModelDirect: (sessionId: string, modelId: string, expectedProviderEpoch?: number) => Promise<unknown>;
-  setEffortDirect?: (sessionId: string, effort: string | null, expectedProviderEpoch?: number) => void;
+  setEffortDirect?: (sessionId: string, effort: string | null, expectedProviderEpoch?: number) => Promise<unknown> | void;
 }
 
 function assertProviderSwitchIdle(host: ProviderSwitchHost, s: LiveSession, sessionId: string): void {
@@ -317,7 +317,7 @@ export async function switchCodexSessionProvider(
     assertRequestCurrent();
     const afterModel = host.sessions.get(sessionId) ?? rechecked;
     if (desiredEffortPatch !== undefined && host.setEffortDirect) {
-      host.setEffortDirect(sessionId, desiredEffortPatch, requestProviderEpoch);
+      await host.setEffortDirect(sessionId, desiredEffortPatch, requestProviderEpoch);
     }
     const latest = host.sessions.get(sessionId) ?? afterModel;
     const latestEffective = resolveCodexEffectiveProviderId(
@@ -594,7 +594,7 @@ export async function switchCodexSessionProvider(
     }
     assertRequestCurrent();
     if (desiredEffortPatch !== undefined && host.setEffortDirect) {
-      host.setEffortDirect(sessionId, desiredEffortPatch, sameProviderExpectedEpoch);
+      await host.setEffortDirect(sessionId, desiredEffortPatch, sameProviderExpectedEpoch);
     }
     const latest = host.sessions.get(sessionId) ?? before;
     finalProviderId = resolveCodexEffectiveProviderId(latest.meta.codexProviderId, resolved.activeConfigProvider);

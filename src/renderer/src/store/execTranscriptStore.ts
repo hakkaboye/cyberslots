@@ -31,6 +31,8 @@ export interface ExecTranscriptTarget {
   kind: 'workflow' | 'task' | 'swarm';
   /** 子代理 id（`workflow_agent` 快照的 agentId）；`kind='task'` 时缺省。 */
   agentId?: string;
+  /** 仅旧版批量多成员卡（`TaskLegacyMembers` 及 `TaskCard` 卡头首成员入口）传 true，使大窗在首帧 `msg` 未水合时仍按 `${msgId}:${agentId}` 隔离作用域。 */
+  batchMember?: boolean;
   /** 卡上那一行的显示名（大窗标题）。 */
   label: string;
   /** 若从 window 作用域弹层（如 WorkflowRail 全景大窗）内下钻，必须显式覆盖宿主 scope 避免落回 column root。 */

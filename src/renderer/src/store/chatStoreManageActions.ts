@@ -51,6 +51,7 @@ import { captureInteractionRequestTime, reconcileInteractionSessions } from './i
 import { buildStorePatchForRemovedSessions, disposeRemovedSessionsEffects } from './sessionMemoryLifecycle';
 import { showToast } from './toastStore';
 import { clearXAgentAskReturn } from './xagentStore';
+import { peekSessionMemory } from './rightPanelMemoryStore';
 
 /** 单调递增的预览请求序号：避免同毫秒连点同一文件:行号时被 FilePreview 的 path:line:nonce 去重吞掉。 */
 let previewNonceSeq = 0;
@@ -75,6 +76,7 @@ export type ChatManageActions = Pick<
   | 'clearSentDiffComments'
   | 'requestFilePreview'
   | 'requestChangePreview'
+  | 'requestTurnChangePreview'
   | 'renameSession'
   | 'pinSession'
   | 'lockSession'
@@ -346,6 +348,35 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       });
     },
 
+    requestTurnChangePreview(sessionId, messageId, rawPath) {
+      const sessions = get().sessions;
+      const meta = sessions.find((m) => m.id === sessionId);
+      if (!meta || meta.chatMode !== 'work' || !meta.cwd || meta.sidechat || meta.raceId) return;
+      const roots = sessionRootsOf(meta);
+      if (roots.length === 0) return;
+      const path = resolvePanelPath(roots, meta.cwd, rawPath);
+      if (!isPathInsideAnyRoot(path, roots)) return;
+      // 同步推进 changePreviewSeq，作废任何在途异步 requestChangePreview 相对路径解析。
+      changePreviewSeq.set(sessionId, (changePreviewSeq.get(sessionId) ?? 0) + 1);
+      const mem = peekSessionMemory(sessionId);
+      if (mem) mem.workspace.externalDiffGate = null;
+      set((s) => {
+        const nextPending = { ...s.pendingChangePreview };
+        delete nextPending[sessionId];
+        return {
+          pendingChangePreview: nextPending,
+          workspaceViews: {
+            ...s.workspaceViews,
+            [sessionId]: {
+              ...s.workspaceViews[sessionId],
+              diff: { path, turn: { messageId }, external: false, accepted: false },
+            },
+          },
+        };
+      });
+      get().setRightPanel(sessionId, { activeTab: 'changes', open: true });
+    },
+
     async renameSession(id, title) {
       await window.cyberslots.sessionRename(id, title);
       set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, title } : m)) }));
@@ -602,20 +633,17 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
     openCronForSession(sessionId) {
       // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
       if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
-      get().closeNavigationOverlays();
-      set({ shellView: { kind: 'cron', scope: { mode: 'attach', sessionId } } });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'attach', sessionId } });
     },
 
     /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */
     openCronListForSession(sessionId) {
-      get().closeNavigationOverlays();
-      set({ shellView: { kind: 'cron', scope: { mode: 'list', sessionId } } });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'list', sessionId } });
     },
 
     /** 从面板进入：打开定时任务面板并载入该任务（编辑态）。 */
     openCronEdit(task) {
-      get().closeNavigationOverlays();
-      set({ shellView: { kind: 'cron', scope: { mode: 'edit', task } } });
+      get().closeNavigationOverlays({ kind: 'cron', scope: { mode: 'edit', task } });
     },
 
     /** 「定时任务去向」rail 表态：主进程原子处理（候选归属实时校验 + 迁移 + 落定），

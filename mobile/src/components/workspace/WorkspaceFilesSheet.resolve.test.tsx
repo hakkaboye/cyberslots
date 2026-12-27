@@ -17,10 +17,11 @@
  */
 
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { WorkspaceFilesSheet } from './WorkspaceFilesSheet';
+import { resetBackInterceptForTest } from '../../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { useI18nStore } from '../../i18n';
 import { useThemeStore } from '../../theme';
@@ -71,10 +72,13 @@ function callsOf(method: string): Array<Record<string, unknown>> {
   return mock.mock.calls.filter((c) => c[0] === method).map((c) => c[1] as Record<string, unknown>);
 }
 
+const mountedRoots: Array<{ root: Root; host: HTMLDivElement }> = [];
+
 async function mount(openFile: { path: string; nonce: number }): Promise<{ host: HTMLDivElement; unmount: () => Promise<void> }> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  mountedRoots.push({ root, host });
   await act(async () => {
     root.render(
       <WorkspaceFilesSheet open sessionId="s1" meta={meta()} refreshKey={1} onClose={() => undefined} openFile={openFile} />,
@@ -84,6 +88,8 @@ async function mount(openFile: { path: string; nonce: number }): Promise<{ host:
   return {
     host,
     unmount: async () => {
+      const idx = mountedRoots.findIndex((m) => m.root === root);
+      if (idx >= 0) mountedRoots.splice(idx, 1);
       await act(async () => root.unmount());
       host.remove();
     },
@@ -92,12 +98,20 @@ async function mount(openFile: { path: string; nonce: number }): Promise<{ host:
 
 beforeEach(() => {
   vi.restoreAllMocks();
+  resetBackInterceptForTest();
   useI18nStore.setState({ locale: 'zh' });
   useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
   useThemeStore.setState({ themeMode: 'light', effectiveTheme: 'light' });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await act(async () => {
+    for (const item of mountedRoots.splice(0)) {
+      item.root.unmount();
+      item.host.remove();
+    }
+  });
+  resetBackInterceptForTest();
   vi.restoreAllMocks();
   document.body.innerHTML = '';
 });
@@ -204,14 +218,256 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
     const mOut = await mount({ path: agyPlan, nonce: 1 });
     expect(callsOf('fs.read')[0]?.path).toBe(agyPlan);
     expect(callsOf('fs.gitBase')).toHaveLength(0);
-    expect(mOut.host.querySelector('button[aria-label="编辑"]')).toBeNull();
+    expect(document.body.querySelector('button[aria-label="编辑"]')).toBeNull();
     await mOut.unmount();
 
     // 对照：工作区内的文件（ABS）正常展示「编辑」按钮并拉取 fs.gitBase
     stubClient();
     const mIn = await mount({ path: ABS, nonce: 2 });
     expect(callsOf('fs.gitBase')).toHaveLength(1);
-    expect(mIn.host.querySelector('button[aria-label="编辑"]')).not.toBeNull();
+    expect(document.body.querySelector('button[aria-label="编辑"]')).not.toBeNull();
     await mIn.unmount();
+  });
+
+  it('第2轮P1回归：相对路径 fs.resolve 迟到回包被后续打开请求作废，不覆盖新文件也不弹过期 toast', async () => {
+    let resolveSlow!: (v: unknown) => void;
+    let rejectStale!: (e: Error) => void;
+    stubClient({
+      'fs.resolve': (params?: { path?: string }) => {
+        if (params?.path === 'slow.md') {
+          return new Promise((r) => {
+            resolveSlow = r;
+          });
+        }
+        if (params?.path === 'stale-fail.md') {
+          return new Promise((_r, rej) => {
+            rejectStale = rej;
+          });
+        }
+        return Promise.resolve({ path: '/workspace/project/fast.md' });
+      },
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: `# ${String(params?.path ?? '')}`,
+        truncated: false,
+        size: 10,
+        ext: 'md',
+      }),
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push({ root, host });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={{ path: 'slow.md', nonce: 1 }}
+        />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={{ path: 'fast.md', nonce: 2 }}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent).toContain('fast.md');
+
+    // slow.md 迟到返回：不得覆盖 fast.md
+    await act(async () => {
+      resolveSlow({ path: '/workspace/project/slow.md' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent).toContain('fast.md');
+    expect(document.body.textContent).not.toContain('slow.md');
+
+    // 关闭前发出的 stale-fail.md 在关闭后 reject：不得弹过期 toast
+    useRemoteStore.setState({ toast: null });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={{ path: 'stale-fail.md', nonce: 3 }}
+        />,
+      );
+    });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open={false}
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={null}
+        />,
+      );
+    });
+    await act(async () => {
+      rejectStale(new Error('network error'));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(useRemoteStore.getState().toast).toBeNull();
+
+    // 在飞 fs.resolve 期间切换 initialTab='changes'：迟到回包不得重新顶开详情
+    let resolveBackStale!: (v: unknown) => void;
+    stubClient({
+      'fs.resolve': () =>
+        new Promise((r) => {
+          resolveBackStale = r;
+        }),
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: '# stale',
+        truncated: false,
+        size: 7,
+        ext: 'md',
+      }),
+    });
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          initialTab="files"
+          onClose={() => undefined}
+          openFile={{ path: 'back-cancel.md', nonce: 4 }}
+        />,
+      );
+    });
+    // 切换 initialTab='changes' 作废在飞 resolve
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          initialTab="changes"
+          onClose={() => undefined}
+          openFile={{ path: 'back-cancel.md', nonce: 4 }}
+        />,
+      );
+    });
+    await act(async () => {
+      resolveBackStale({ path: '/workspace/project/back-cancel.md' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent).not.toContain('back-cancel.md');
+  });
+
+  it('第4轮P2回归：脏草稿确认框挂起期间，在飞 fs.resolve 回包不得劫持「← 返回」回调', async () => {
+    let resolveHijack!: (v: unknown) => void;
+    stubClient({
+      'fs.resolve': () =>
+        new Promise((r) => {
+          resolveHijack = r;
+        }),
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? ''),
+        text: 'initial text',
+        truncated: false,
+        size: 12,
+        ext: 'txt',
+      }),
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    mountedRoots.push({ root, host });
+
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={{ path: '/workspace/project/dirty.txt', nonce: 1 }}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    // 进入编辑并制造脏草稿
+    const editBtn = document.body.querySelector('button[aria-label="编辑"]') as HTMLButtonElement;
+    expect(editBtn).toBeTruthy();
+    await act(async () => {
+      editBtn.click();
+    });
+    const textarea = document.body.querySelector('textarea') as HTMLTextAreaElement;
+    expect(textarea).toBeTruthy();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(textarea, 'modified dirty text');
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // 发起一条在飞相对路径 resolve
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="s1"
+          meta={meta()}
+          refreshKey={1}
+          onClose={() => undefined}
+          openFile={{ path: 'hijack.txt', nonce: 2 }}
+        />,
+      );
+    });
+
+    // 点击 UI「← 返回」弹出未保存确认框（此时必须已作废 hijack.txt 的 resolve）
+    const backBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('返回'),
+    ) as HTMLButtonElement;
+    expect(backBtn).toBeTruthy();
+    await act(async () => {
+      backBtn.click();
+    });
+    expect(document.body.textContent).toContain('放弃修改');
+
+    // hijack.txt 迟到 resolve 后再点「放弃修改」：必须回到文件树，不得跳转打开 hijack.txt
+    await act(async () => {
+      resolveHijack({ path: '/workspace/project/hijack.txt' });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const discardBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('放弃修改'),
+    ) as HTMLButtonElement;
+    expect(discardBtn).toBeTruthy();
+    await act(async () => {
+      discardBtn.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.textContent).not.toContain('hijack.txt');
+    expect(document.body.textContent).toContain('变更');
   });
 });

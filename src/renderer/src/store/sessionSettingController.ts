@@ -14,7 +14,9 @@ import { stripIpcError } from '@shared/ipcError';
 import {
   isSettingEffectBusy,
   resolveSettingEffectDecision,
+  withActualEffortSwitchEffect,
   withActualModelSwitchEffect,
+  type EffortSwitchEffect,
 } from '@shared/settingSwitchEffect';
 import type { PermissionMode } from '@shared/types';
 import { resolvePickedModelEfforts } from '../effort';
@@ -110,7 +112,7 @@ async function reconcileEffortOnError(
 async function writeEffortWithSeq(
   sessionId: string,
   next: string | undefined,
-): Promise<{ ok: boolean; error?: unknown; isLatest: boolean }> {
+): Promise<{ ok: boolean; effect?: EffortSwitchEffect; error?: unknown; isLatest: boolean }> {
   const st = useChatStore.getState();
   const meta = st.sessions.find((m) => m.id === sessionId);
   const prevStoredRaw = st.efforts[sessionId] ?? meta?.effort;
@@ -121,7 +123,7 @@ async function writeEffortWithSeq(
   writeEffortStateLocal(sessionId, next);
   const writeRes = await enqueueEffortWrite(sessionId, next);
   if (effortSeqBySession.get(sessionId) !== seq) {
-    return { ok: writeRes.ok, error: writeRes.error, isLatest: false };
+    return { ok: writeRes.ok, effect: writeRes.effect, error: writeRes.error, isLatest: false };
   }
   if (!writeRes.ok) {
     showToast({
@@ -130,7 +132,7 @@ async function writeEffortWithSeq(
     });
     await reconcileEffortOnError(sessionId, seq, prevStored);
   }
-  return { ok: writeRes.ok, error: writeRes.error, isLatest: true };
+  return { ok: writeRes.ok, effect: writeRes.effect, error: writeRes.error, isLatest: true };
 }
 
 function resolveClampForModel(sessionId: string, modelId: string): ClampEffortOnModelChange {
@@ -271,7 +273,7 @@ export async function changeSessionEffort(
   if (opts?.notify !== false && decision.shouldNotifyEffect) {
     useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort', {
       sessionId,
-      effect: decision.effect,
+      effect: withActualEffortSwitchEffect(decision.effect, writeRes.effect),
     });
   }
   return { ok: true, changed: true };

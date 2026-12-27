@@ -618,6 +618,7 @@ export async function runRevert(
   host.persist(sessionId);
   return result;
   } finally {
+    host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
   }
@@ -1076,6 +1077,7 @@ export async function runUndoRevert(
   if (Object.keys(blocked).length > 0) result.blocked = blocked;
   return result;
   } finally {
+    host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
   }
@@ -1157,6 +1159,7 @@ export async function runUndoLastRevert(host: UndoHost, sessionId: string, root:
   host.persist(sessionId);
   return restored;
   } finally {
+    host.clearDiffCaches();
     releaseSafetyPin();
     releaseActiveOp();
   }

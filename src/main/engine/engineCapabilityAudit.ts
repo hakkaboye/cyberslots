@@ -56,6 +56,9 @@ export function auditAdapterCapabilities(
   },
 ): CapabilityAuditFinding[] {
   const findings: CapabilityAuditFinding[] = [];
+  if (Reflect.get(adapter as object, Symbol.for('cyberslots.syntheticHarnessAdapter')) === true) {
+    return findings;
+  }
   const record = deps?.record ?? ((e, kind, detail) => compatAudit.record(e, kind, detail));
   const seen = deps?.seen ?? ((k: string) => reported.has(k));
   const markSeen = deps?.markSeen ?? ((k: string) => reported.add(k));

@@ -13,6 +13,7 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
+import type { ShellView } from '../store/shellRoute';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
@@ -60,15 +61,15 @@ const EMPTY: CronTask = {
 
 export default function ScheduledView(): JSX.Element | null {
   const t = useT();
-  const shellView = useChatStore((s) => s.shellView);
-  const open = shellView?.kind === 'cron';
+  // 订阅 cron 专属 shellView 对象引用：非 cron 壳层切换恒返回 null（零无关重渲染），
+  // 每次 openShellView('cron') / openCron* 或外部 setState 写入均产生新引用，彻底解耦全局 navigationEpoch。
+  const cronShellView = useChatStore((s) => (s.shellView?.kind === 'cron' ? s.shellView : null));
+  const open = cronShellView !== null;
   const tasks = useChatStore((s) => s.cronTasks);
   // 任一 run 在执行 → 列表态标题处挂进行态指示（编辑态标题属于具体任务，不混淆语义）。
   const anyRunning = useChatStore((s) => s.cronRuns.some((r) => r.status === 'running'));
   const sessions = useChatStore((s) => s.sessions);
-  const listSessionId =
-    shellView?.kind === 'cron' && shellView.scope.mode === 'list' ? shellView.scope.sessionId : null;
-  const loadCron = useChatStore((s) => s.loadCron);
+  const listSessionId = cronShellView?.scope.mode === 'list' ? cronShellView.scope.sessionId : null;
   const saveCron = useChatStore((s) => s.saveCron);
   const deleteCron = useChatStore((s) => s.deleteCron);
   const runCronNow = useChatStore((s) => s.runCronNow);
@@ -79,6 +80,9 @@ export default function ScheduledView(): JSX.Element | null {
   const [saving, setSaving] = useState(false);
   /* 执行中编辑的目标对账提示（保存后短暂横幅：追加/移除已同步到进行中的运行） */
   const [reconcileHint, setReconcileHint] = useState<string | null>(null);
+  // 记录本次打开周期内已消费过的 cronShellView 对象引用集合：同时容纳入口 edit/attach 与 clearCronScope 后的 all，
+  // 确保 React StrictMode 首挂双跑 effect 与紧随其后的清 scope 渲染均精准幂等跳过、零重复 loadCron。
+  const handledShellViewsRef = useRef<Set<Extract<ShellView, { kind: 'cron' }>>>(new Set());
 
   useEffect(() => {
     if (!reconcileHint) return;
@@ -87,17 +91,23 @@ export default function ScheduledView(): JSX.Element | null {
   }, [reconcileHint]);
 
   useEffect(() => {
-    if (!open) return;
-    // 只在 cron 视图 false→true 跳变时初始化。禁止把 sessions 等易变数据放进依赖：
-    // 首次运行已清空 scope（edit/attach → all），重跑会落进 else 分支
-    // setEditing(null)，把填了一半的新建表单静默打回总览列表。会话查找改走 getState。
+    if (!cronShellView) {
+      handledShellViewsRef.current.clear();
+      return;
+    }
+    if (handledShellViewsRef.current.has(cronShellView)) return;
+    handledShellViewsRef.current.add(cronShellView);
     const st = useChatStore.getState();
-    const scope = st.shellView?.kind === 'cron' ? st.shellView.scope : null;
-    if (scope?.mode === 'edit') {
+    const scope = cronShellView.scope;
+    if (scope.mode === 'edit') {
       st.clearCronScope();
+      const post = useChatStore.getState().shellView;
+      if (post?.kind === 'cron') handledShellViewsRef.current.add(post);
       setEditing({ ...scope.task });
-    } else if (scope?.mode === 'attach') {
+    } else if (scope.mode === 'attach') {
       st.clearCronScope();
+      const post = useChatStore.getState().shellView;
+      if (post?.kind === 'cron') handledShellViewsRef.current.add(post);
       const sess = st.sessions.find((m) => m.id === scope.sessionId);
       setEditing({
         ...EMPTY,
@@ -116,7 +126,7 @@ export default function ScheduledView(): JSX.Element | null {
       setLoaded(false);
     }
     void st.loadCron().finally(() => setLoaded(true));
-  }, [open]);
+  }, [cronShellView]);
 
   // 锁存打开期间的会话过滤与作用域：在关闭及离场动画期间（open=false 但动画尚在播放）
   // 保持锁定，即使 close() 立即清空了 store 中的 cron scope，正在离场的弹窗
@@ -153,6 +163,8 @@ export default function ScheduledView(): JSX.Element | null {
         // 已归档会话不允许新增定时任务（菜单入口已禁用；这里兜底）。
         if (archivedListSession) return;
         useChatStore.getState().clearCronScope();
+        const post = useChatStore.getState().shellView;
+        if (post?.kind === 'cron') handledShellViewsRef.current.add(post);
         setEditing({
           ...EMPTY,
           sessionId: listSession.id,
@@ -210,6 +222,7 @@ export default function ScheduledView(): JSX.Element | null {
       onClick={editing ? undefined : close}
     >
       <div
+        data-testid="scheduled-view"
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
@@ -563,9 +576,6 @@ function TaskForm({
   const engines = useEngineOrder();
   // 统一桌面端目录与默认/覆盖解析门面（与赛马、XAgent 共用）。
   const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(true);
-  const kimiModels = useChatStore((s) => s.kimiModels);
-  const antigravityModels = useChatStore((s) => s.antigravityModels);
-  const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
   const dshPresets = useMemo(() => catalogs.dshCatalog?.presets ?? [], [catalogs.dshCatalog]);
   const resolveCronDefaults = useCallback(
@@ -647,7 +657,7 @@ function TaskForm({
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
   const piWatch = useMemo(() => (targetEngine ? [targetEngine] : []), [targetEngine]);
-  const { piModels } = usePiCatalogLazyLoad(true, piWatch);
+  usePiCatalogLazyLoad(true, piWatch);
   const settings = useChatStore((s) => s.settings);
 
   // 直接从「引擎设置默认值 → 目录默认 → 显式覆盖」解析有效模型与思考深度，不再显示「引擎默认 / 跟随默认」。
@@ -728,7 +738,6 @@ function TaskForm({
             <EffortSlider
               index={effortIdx}
               count={displayEffortOptions.length}
-              value={effectiveEffort}
               onSelect={(i) => onChange({ ...task, effort: displayEffortOptions[i] })}
             />
             {displayEffortOptions.length > 1 && (
@@ -1241,7 +1250,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
  * 思考深度滑块 — 与对话输入框 EffortPicker 同款（Composer.tsx 的 EffortSlider
  * 样式镜像）：星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。
  */
-function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
+function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);

@@ -806,7 +806,7 @@ function SwarmPillSheetHost({
         entries={transcriptData?.entries ?? []}
         closed={!memberLive}
         taskPrompt={transcriptData?.taskPrompt}
-        taskId={inspectTarget?.agentId}
+        taskId={inspectTarget ? `swarm-board:${inspectTarget.agentId}` : undefined}
         notice={transcriptNotice}
         onClose={closeSheet}
       />

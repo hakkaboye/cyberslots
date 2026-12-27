@@ -52,7 +52,10 @@ export function makeShellView(kind: ShellViewKind): ShellView {
   return { kind };
 }
 
-/** 计算 <main> 当前主视图优先级：race > chat > homeView。 */
+/**
+ * 计算 <main> 当前主视图优先级：race > chat > homeView。
+ * 注意：每次调用返回新对象字面量，非 Zustand selector，禁止直传 `useChatStore(...)`。
+ */
 export function resolveMainSurface(
   chat: Pick<ShellRouteSlice, 'activeSessionId' | 'homeView'>,
   activeRaceId: string | null,
@@ -62,7 +65,10 @@ export function resolveMainSurface(
   return chat.homeView === 'dashboard' ? { kind: 'dashboard' } : { kind: 'new-session' };
 }
 
-/** 计算完整顶层路由：若存在 shellView 则压在 MainSurface 之上。 */
+/**
+ * 计算完整顶层路由：若存在 shellView 则压在 MainSurface 之上。
+ * 注意：每次调用返回新对象字面量，非 Zustand selector，禁止直传 `useChatStore(...)`。
+ */
 export function resolveEffectiveRoute(
   chat: Pick<ShellRouteSlice, 'activeSessionId' | 'homeView' | 'shellView'>,
   activeRaceId: string | null,
@@ -88,7 +94,7 @@ export const selectIsShellViewOpen = (s: Pick<ShellRouteSlice, 'shellView'>): bo
 export const selectWindowOverlayOpen = (s: Pick<ShellRouteSlice, 'shellView' | 'sidebarSearchOpen'>): boolean =>
   s.shellView !== null || s.sidebarSearchOpen;
 
-/** 纯选择器：当前 <main> 是否处于总控台（Mission Control）。 */
+/** 纯选择器：在 `!activeRaceId` 前提下，当前 `<main>` 是否处于总控台（Mission Control）。 */
 export const selectIsDashboardActive = (s: Pick<ShellRouteSlice, 'activeSessionId' | 'homeView'>): boolean =>
   s.activeSessionId === null && s.homeView === 'dashboard';
 

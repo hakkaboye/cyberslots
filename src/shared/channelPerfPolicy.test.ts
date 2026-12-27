@@ -11,11 +11,21 @@ import {
 } from './channelPerfPolicy';
 
 describe('channelPerfPolicy', () => {
-  it('保留旧 IPC 默认与长通道预算', () => {
+  it('保留旧 IPC 默认与长通道预算，并为 engine-cli:update 配置分钟级升级预算', () => {
     expect(ipcBudgetFor('session:list').budgetMs).toBe(150);
-    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'worktree:merge', 'engine-cli:update', 'session:export-logs', 'remote:export-lan-cert']) {
+    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'worktree:merge', 'session:export-logs', 'remote:export-lan-cert']) {
       expect(ipcBudgetFor(channel).budgetMs).toBe(2000);
     }
+    expect(ipcBudgetFor('engine-cli:update').budgetMs).toBe(180_000);
+    expect(channelPerfPolicyFor('ipc', 'engine-cli:update')).toMatchObject({
+      profile: 'long-async',
+      warnMs: 180_000,
+    });
+    expect(ipcBudgetFor('engine-cli:rollback').budgetMs).toBe(180_000);
+    expect(channelPerfPolicyFor('ipc', 'engine-cli:rollback')).toMatchObject({
+      profile: 'long-async',
+      warnMs: 180_000,
+    });
   });
 
   it('RPC 默认保留 1000ms，长任务与大载荷显式分档', () => {

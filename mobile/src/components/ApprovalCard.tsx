@@ -378,6 +378,7 @@ export function ApprovalCard({
               text={card.body}
               className={`md-body text-[12.5px] leading-relaxed select-text ${highlights.length > 0 ? 'pr-6' : ''}`}
               onOpenFile={onOpenFile}
+              onOpenFileRef={onOpenFile}
             />
             {/* 选区/编辑批注弹窗（绝对定位在滚动容器内） */}
             {popup && (

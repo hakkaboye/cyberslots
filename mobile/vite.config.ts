@@ -5,6 +5,8 @@ import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
+import { resolveBuildChannel } from '../scripts/lib/buildChannel.mjs';
+
 // 平台无关纯逻辑（如会话家族时间戳推导）单一实现放桌面 src/shared，移动端经
 // `@shared/*` 别名复用，禁止再抄一份副本（构建期由 Vite 打包进产物，运行时无跨端依赖）。
 const SHARED_DIR = fileURLToPath(new URL('../src/shared', import.meta.url));
@@ -45,6 +47,11 @@ function precompress(outDir: string): Plugin {
 }
 
 const BUILD_AT = new Date().toISOString();
+// 版本号真源 = 仓库根 package.json（手机端与桌面端同仓同版发布；mobile/package.json
+// 的 version 只是独立 package 的占位，不代表 PWA 版本）。构建来源口径见
+// scripts/lib/buildChannel.mjs：缺省 local，Release 流水线注入 CS_BUILD_CHANNEL=release。
+const APP_VERSION = (JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8')) as { version?: string }).version ?? '0.0.0';
+const BUILD_CHANNEL = resolveBuildChannel();
 
 function versionPlugin(): Plugin {
   return {
@@ -54,7 +61,9 @@ function versionPlugin(): Plugin {
       this.emitFile({
         type: 'asset',
         fileName: 'version.json',
-        source: JSON.stringify({ buildAt: BUILD_AT }, null, 2),
+        // buildAt 仍是版本对账唯一基准（契约 156 / useAutoUpdate）；version / channel
+        // 是纯增量，只供部署日志与人工核对「线上跑的是哪一版、哪来的」。
+        source: JSON.stringify({ buildAt: BUILD_AT, version: APP_VERSION, channel: BUILD_CHANNEL }, null, 2),
       });
     },
   };
@@ -74,6 +83,8 @@ export default defineConfig({
   base: './',
   define: {
     __BUILD_AT__: JSON.stringify(BUILD_AT),
+    __APP_VERSION__: JSON.stringify(APP_VERSION),
+    __BUILD_CHANNEL__: JSON.stringify(BUILD_CHANNEL),
   },
   build: {
     outDir: 'dist',

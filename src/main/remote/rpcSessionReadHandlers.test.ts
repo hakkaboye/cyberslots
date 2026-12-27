@@ -12,7 +12,7 @@ vi.mock('../log/logger', () => ({
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
-import { sessionGetUserImages, type RpcSessionReadHost } from './rpcSessionReadHandlers';
+import { sessionGetMessagesTail, sessionGetUserImages, type RpcSessionReadHost } from './rpcSessionReadHandlers';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -123,5 +123,59 @@ describe('sessionGetUserImages', () => {
     const out = await sessionGetUserImages(host, { sessionId: 's1', messageIds: ['u1'] });
     expect(getMessages).toHaveBeenCalledTimes(1);
     expect(out.u1).toEqual([`data:image/jpeg;base64,${jpgBytes.toString('base64')}`]);
+  });
+});
+
+describe('sessionGetMessagesTail — 异步冷读 + refreshIds 透传与 3 次戳漂移守卫（契约 863）', () => {
+  it('经 readMessagesColdAsync 透传 refreshed 且不触发同步 getMessages', async () => {
+    const messages: UnifiedMessage[] = [
+      {
+        kind: 'tool_call',
+        id: 'tc-old',
+        turnId: 1,
+        toolCallId: 'c1',
+        title: 'Subagent',
+        toolKind: 'other',
+        toolName: 'invoke_subagent',
+        status: 'completed',
+        createdAt: 1,
+        content: { subagent: { name: 'A' }, progress: { line: 'done' } },
+      } as UnifiedMessage,
+      { kind: 'text', id: 'm2', turnId: 2, text: 'a', streaming: false, createdAt: 2 },
+      { kind: 'text', id: 'm3', turnId: 2, text: 'b', streaming: false, createdAt: 3 },
+      { kind: 'text', id: 'm4', turnId: 2, text: 'c', streaming: false, createdAt: 4 },
+    ];
+    const getMessages = vi.fn(() => messages);
+    const readMessagesColdAsync = vi.fn(async () => ({ messages, degraded: false }));
+    const host = makeHost({
+      list: () => [makeMeta()],
+      getMessages,
+      readMessagesColdAsync,
+      readMessagesStampAsync: vi.fn(async () => 'stamp-1'),
+    });
+
+    const out = await sessionGetMessagesTail(host, {
+      sessionId: 's1',
+      limit: 2,
+      refreshIds: ['tc-old'],
+      refreshSettledOnly: true,
+    });
+    expect(getMessages).not.toHaveBeenCalled();
+    expect(out.items.map((m) => m.id)).toEqual(['m3', 'm4']);
+    expect(out.refreshed?.map((m) => m.id)).toEqual(['tc-old']);
+  });
+
+  it('连续 3 次消息戳漂移仍严格抛 5001 session_messages_unstable', async () => {
+    let tick = 0;
+    const host = makeHost({
+      list: () => [makeMeta()],
+      getMessages: vi.fn(() => []),
+      readMessagesColdAsync: vi.fn(async () => ({ messages: [], degraded: false })),
+      readMessagesStampAsync: vi.fn(async () => `drift-${++tick}`),
+    });
+
+    await expect(
+      sessionGetMessagesTail(host, { sessionId: 's1', limit: 3, refreshIds: ['tc-old'] }),
+    ).rejects.toMatchObject({ code: 5001, message: 'session_messages_unstable' });
   });
 });

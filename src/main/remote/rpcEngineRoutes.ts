@@ -54,6 +54,7 @@ export function createEngineRoutes(host: RpcEngineRouteHost): RpcRouteTable {
     'antigravity.accountAdd': accountRpc('antigravity.accountAdd'),
     'antigravity.accountRemove': accountRpc('antigravity.accountRemove'),
     'antigravity.accountSelect': accountRpc('antigravity.accountSelect'),
+    'antigravity.accountSkipAutoSwitch': accountRpc('antigravity.accountSkipAutoSwitch'),
     'antigravity.accountLogin': accountRpc('antigravity.accountLogin'),
     'antigravity.accountAuthSubmit': accountRpc('antigravity.accountAuthSubmit'),
     'antigravity.accountLoginCancel': accountRpc('antigravity.accountLoginCancel'),

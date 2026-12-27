@@ -85,7 +85,7 @@ export interface WorktreeHost {
   readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
   readonly messageStore: Pick<MessageStore, 'stamp'>;
   readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'> &
-    Partial<Pick<ChangeTracker, 'inspectForIsolate'>>;
+    Partial<Pick<ChangeTracker, 'inspectForIsolate' | 'clearDiffCaches'>>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly closingSessions?: ReadonlySet<string>;
@@ -788,6 +788,7 @@ export class SessionWorktreeCoordinator {
       );
     }
     const res = await this.host.worktree.manageRemoveCheckout(req.path, { force: req.force, keepBranch: holders.length > 0 });
+    this.host.changes.clearDiffCaches?.();
     if (holders.length === 0) {
       await this.destroyUnreferencedWorktreeShadowRoots([req.path]);
     }
@@ -883,6 +884,7 @@ export class SessionWorktreeCoordinator {
     const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
     const committed = entries.filter((r) => r.status === 'done');
     if (committed.length > 0) {
+      this.host.changes.clearDiffCaches?.();
       const summary = committed.map((r) => `${r.branch}@${r.hash}`).join(', ');
       await this.host.appendSystemNote(s.meta.id, {
         kind: 'system',
@@ -923,7 +925,11 @@ export class SessionWorktreeCoordinator {
             err instanceof Error ? err : undefined,
           );
         });
-      return this.host.worktree.mergeApply(s.meta.worktree!);
+      try {
+        return await this.host.worktree.mergeApply(s.meta.worktree!);
+      } finally {
+        this.host.changes.clearDiffCaches?.();
+      }
     });
   }
 
@@ -935,9 +941,13 @@ export class SessionWorktreeCoordinator {
     const s = this.host.require(sessionId);
     if (!s.meta.worktree) return;
     this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
-    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', () =>
-      this.host.worktree.mergeAbort(s.meta.worktree!),
-    );
+    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', async () => {
+      try {
+        await this.host.worktree.mergeAbort(s.meta.worktree!);
+      } finally {
+        this.host.changes.clearDiffCaches?.();
+      }
+    });
   }
 
   async worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult> {
@@ -977,25 +987,29 @@ export class SessionWorktreeCoordinator {
         });
       const rows: WorktreeMergeFinalizeEntry[] = [];
       const tips = new Map<string, string>();
-      for (const e of this.host.uniqueWorktreeEntries(wt)) {
-        try {
-          const fin = await this.host.worktree.mergeFinalizeEntry(e);
-          tips.set(e.path, fin.tip);
-          rows.push({
-            sourceRepo: e.sourceRepo,
-            branch: e.branch,
-            status: 'done',
-            baseTip: fin.tip,
-            ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
-          });
-        } catch (err) {
-          rows.push({
-            sourceRepo: e.sourceRepo,
-            branch: e.branch,
-            status: 'error',
-            error: err instanceof Error ? err.message : String(err),
-          });
+      try {
+        for (const e of this.host.uniqueWorktreeEntries(wt)) {
+          try {
+            const fin = await this.host.worktree.mergeFinalizeEntry(e);
+            tips.set(e.path, fin.tip);
+            rows.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'done',
+              baseTip: fin.tip,
+              ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
+            });
+          } catch (err) {
+            rows.push({
+              sourceRepo: e.sourceRepo,
+              branch: e.branch,
+              status: 'error',
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
         }
+      } finally {
+        this.host.changes.clearDiffCaches?.();
       }
       const ok = rows.every((r) => r.status === 'done');
       let returned = false;

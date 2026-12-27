@@ -18,15 +18,21 @@ import { setHarnessBoundarySink } from './boundary';
 import { HarnessEventRing, type HarnessRingEvent } from './events';
 import {
   configureHarnessIsolation,
+  configureHarnessWorkspaceAccess,
   harnessEnabled,
+  harnessOwnedCronIds,
+  harnessOwnedRaceIds,
   harnessOwnedSessionIds,
   harnessRunLease,
   harnessWithRemoteFlag,
+  seedHarnessOwnedCrons,
+  seedHarnessOwnedRaces,
   seedHarnessOwnedSessions,
   setHarnessOwnershipListener,
   setHarnessRunLease,
   validateHarnessRuntimeLayout,
 } from './isolationPolicy';
+import { clearRaceScripts, registerRaceScriptPayload, summarizeRaceScripts } from './raceScript';
 import type { DevHarnessPorts, HarnessHealth, HarnessInstanceInfo } from './types';
 
 interface RendererState {
@@ -124,20 +130,35 @@ export class DevHarnessServer {
   static async start(ports: DevHarnessPorts): Promise<DevHarnessServer | undefined> {
     if (!harnessEnabled() || ports.packaged) return undefined;
     configureHarnessIsolation({ bootId: ports.bootId, profileDir: ports.profileDir, sandboxDir: ports.sandboxDir });
+    configureHarnessWorkspaceAccess({
+      userDataDir: ports.userDataDir,
+      metaOf: (sessionId) => ports.sessions.metaOf(sessionId),
+      workspaceFoldersById: ports.workspaceFoldersById,
+      terminalExists: ports.terminalExists,
+      cronTaskExists: ports.cronTaskExists,
+    });
     validateHarnessRuntimeLayout();
     const ownershipFile = join(ports.profileDir, 'harness-owned-sessions.json');
     const loadedOwnership = await readFile(ownershipFile, 'utf8').then(
       (raw) => {
-        const parsed = JSON.parse(raw) as { sessions?: unknown };
+        const parsed = JSON.parse(raw) as { sessions?: unknown; races?: unknown; crons?: unknown };
         if (!parsed || !Array.isArray(parsed.sessions)) throw new Error('ownership ledger must contain a sessions array');
-        return parsed.sessions;
+        if (parsed.races !== undefined && !Array.isArray(parsed.races)) {
+          throw new Error('ownership ledger races field must be an array');
+        }
+        if (parsed.crons !== undefined && !Array.isArray(parsed.crons)) {
+          throw new Error('ownership ledger crons field must be an array');
+        }
+        return { sessions: parsed.sessions, races: parsed.races ?? [], crons: parsed.crons ?? [] };
       },
       (error) => {
-        if (error?.code === 'ENOENT') return [];
+        if (error?.code === 'ENOENT') return { sessions: [], races: [], crons: [] };
         throw new Error(`Harness ownership ledger is unreadable: ${error instanceof Error ? error.message : String(error)}`);
       },
     );
-    seedHarnessOwnedSessions(loadedOwnership);
+    seedHarnessOwnedSessions(loadedOwnership.sessions);
+    seedHarnessOwnedRaces(loadedOwnership.races);
+    seedHarnessOwnedCrons(loadedOwnership.crons);
     const server = createServer();
     const instance = new DevHarnessServer(ports, server);
     try {
@@ -179,7 +200,11 @@ export class DevHarnessServer {
 
   private async persistOwnership(): Promise<void> {
     const file = join(this.ports.profileDir, 'harness-owned-sessions.json');
-    await writeJsonAtomic(file, { sessions: harnessOwnedSessionIds() });
+    await writeJsonAtomic(file, {
+      sessions: harnessOwnedSessionIds(),
+      races: harnessOwnedRaceIds(),
+      crons: harnessOwnedCronIds(),
+    });
     await chmod(file, 0o600).catch(() => undefined);
   }
 
@@ -334,8 +359,10 @@ export class DevHarnessServer {
 
   private async flushLogs(): Promise<Record<string, unknown>> {
     const win = this.ports.mainWindow();
+    const mainPerf = this.ports.mainPerfMonitor?.latest();
     const result: Record<string, unknown> = {
       ipc: snapshotIpcPerformance(),
+      ...(mainPerf ? { main: mainPerf } : {}),
       mobile: { unavailable: true, reason: 'mobile logId ACK is not connected in this run' },
     };
     if (!win || win.isDestroyed()) return { ...result, renderer: { degraded: 'window-unavailable' } };
@@ -348,8 +375,14 @@ export class DevHarnessServer {
       ) as boolean | null;
       if (sent !== true) return { ...result, renderer: { degraded: 'renderer-hook-unavailable' } };
       const received = await pending.promise;
-      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as unknown;
-      return { ...result, renderer: { ack: received.counts, stats } };
+      const stats = await win.webContents.executeJavaScript('window.__CS_HARNESS__.logStats()', true) as Record<string, unknown> | null;
+      const normalizedStats = stats && typeof stats === 'object'
+        ? {
+            ...stats,
+            lastFlush: (stats.lastFlush as { token?: string } | undefined)?.token === token ? stats.lastFlush : undefined,
+          }
+        : stats;
+      return { ...result, renderer: { ack: received.counts, stats: normalizedStats } };
     } catch (error) {
       return { ...result, renderer: { degraded: error instanceof Error ? error.message : String(error) } };
     } finally {
@@ -453,6 +486,25 @@ export class DevHarnessServer {
         json(res, 200, await this.flushLogs());
         return;
       }
+      if (method === 'GET' && url.pathname === '/race/script') {
+        json(res, 200, summarizeRaceScripts());
+        return;
+      }
+      if (method === 'POST' && url.pathname === '/race/script') {
+        const summary = registerRaceScriptPayload(await bodyJson(req));
+        this.ring.record('race.script', { totalRules: summary.totalRules, totalSteps: summary.totalSteps });
+        json(res, 200, summary);
+        return;
+      }
+      if (method === 'DELETE' && url.pathname === '/race/script') {
+        const removed = clearRaceScripts({
+          sessionId: url.searchParams.get('sessionId') ?? undefined,
+          raceId: url.searchParams.get('raceId') ?? undefined,
+          role: url.searchParams.get('role') ?? undefined,
+        });
+        json(res, 200, { ok: true, removed, ...summarizeRaceScripts() });
+        return;
+      }
       if (method === 'POST' && url.pathname === '/quit') {
         json(res, 202, { accepted: true, bootId: this.ports.bootId });
         setTimeout(() => this.ports.requestQuit(), 20).unref();
@@ -465,6 +517,7 @@ export class DevHarnessServer {
   }
 
   async close(): Promise<void> {
+    clearRaceScripts();
     setHarnessOwnershipListener(undefined);
     await this.ownershipWrite.catch(() => undefined);
     await this.persistOwnership().catch((error) => log.warn('harness', 'ownership ledger persist failed', undefined, error));

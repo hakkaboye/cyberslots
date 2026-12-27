@@ -111,7 +111,7 @@ describe('Sidebar 归档栏目入口展示契约', () => {
     const cronBtn = buttons.find((b) => b.textContent?.includes('自动任务'));
     const archiveBtn = buttons.find((b) => b.textContent?.includes('已归档'));
     const brandSpan = Array.from(container.querySelectorAll('span')).find(
-      (el) => el.textContent?.trim() === '赛博老虎机' && el.querySelector('svg'),
+      (el) => el.textContent?.trim() === 'CyberSlots' && el.querySelector('svg'),
     );
 
     expect(cronBtn).toBeDefined();

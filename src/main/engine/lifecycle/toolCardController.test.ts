@@ -86,6 +86,164 @@ describe('toolCardController helpers', () => {
 });
 
 describe('ToolCardController', () => {
+  it('open/settle 在同步 emit 之前回写已清洗 title，无标题 patch 保留原标题且 snapshot 不重复剥嵌套包装', () => {
+    const observedDuringEmit: Array<string | undefined> = [];
+    const ctrl = new ToolCardController({
+      getCwd: () => '/repo',
+      cleanTitle: 'execute-only',
+      emit: () => {
+        observedDuringEmit.push(ctrl.get('tc-clean')?.title);
+      },
+    });
+
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-clean',
+      toolKind: 'execute',
+      title: 'cd /repo && echo hi',
+      status: 'in_progress',
+      content: { command: 'cd /repo && echo hi' },
+    });
+    expect(observedDuringEmit.at(-1)).toBe('echo hi');
+    expect(ctrl.get('tc-clean')?.title).toBe('echo hi');
+
+    // 无标题 patch 不得清空已记录标题
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-clean',
+      mode: 'patch',
+      status: 'in_progress',
+      content: { text: 'running' },
+    });
+    expect(ctrl.get('tc-clean')?.title).toBe('echo hi');
+
+    // 嵌套包装只剥一层：snapshot 终态不带新 title 时不得对已清洗的 state.title 二次剥壳
+    const nested = 'bash -c "bash -c \'echo nested\'"';
+    const first = ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-nested',
+      toolKind: 'execute',
+      title: nested,
+      status: 'in_progress',
+    });
+    expect(first?.title).toBe("bash -c 'echo nested'");
+    const settled = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'tc-nested',
+      mode: 'snapshot',
+      status: 'completed',
+      content: { text: 'nested' },
+    });
+    expect(settled?.title).toBe("bash -c 'echo nested'");
+    expect(ctrl.get('tc-nested')?.title).toBe("bash -c 'echo nested'");
+
+    // 空字符串 title 不得覆盖已有有效 state.title
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-clean',
+      mode: 'patch',
+      title: '',
+      status: 'in_progress',
+    });
+    expect(ctrl.get('tc-clean')?.title).toBe('echo hi');
+
+    // snapshot 无新 title 但 toolKind 从 other 变为 execute 时仍需补洗一次
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-promote',
+      toolKind: 'other',
+      title: 'cd /repo && echo promoted',
+      status: 'in_progress',
+    });
+    expect(ctrl.get('tc-promote')?.title).toBe('cd /repo && echo promoted');
+    const promoted = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'tc-promote',
+      mode: 'snapshot',
+      toolKind: 'execute',
+      status: 'completed',
+    });
+    expect(promoted?.title).toBe('echo promoted');
+    expect(ctrl.get('tc-promote')?.title).toBe('echo promoted');
+
+    // 中间 patch 先把 toolKind 晋升为 execute（无 title）时，最终 snapshot 终态仍应补洗一次
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-promote-mid',
+      toolKind: 'other',
+      title: 'cd /repo && echo mid',
+      status: 'in_progress',
+    });
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-promote-mid',
+      mode: 'patch',
+      toolKind: 'execute',
+      status: 'in_progress',
+      content: { text: 'running' },
+    });
+    const promotedMid = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'tc-promote-mid',
+      mode: 'snapshot',
+      toolKind: 'execute',
+      status: 'completed',
+    });
+    expect(promotedMid?.title).toBe('echo mid');
+    expect(ctrl.get('tc-promote-mid')?.title).toBe('echo mid');
+
+    // snapshot 携带空串 title 时仍视同未带新标题，不得对嵌套包装二次剥壳
+    const settledEmptyTitle = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'tc-nested',
+      mode: 'snapshot',
+      title: '',
+      status: 'completed',
+    });
+    expect(settledEmptyTitle?.title).toBe("bash -c 'echo nested'");
+    expect(ctrl.get('tc-nested')?.title).toBe("bash -c 'echo nested'");
+
+    // 开卡显式 cleanTitle:'never'（如 description-only execute）在终态 settle 时不得被补洗
+    ctrl.emitOpen(
+      {
+        turnId: 1,
+        toolCallId: 'tc-desc-never',
+        toolKind: 'execute',
+        title: 'cd /repo && 人工描述',
+        status: 'in_progress',
+      },
+      { cleanTitle: 'never' },
+    );
+    const descSettled = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'tc-desc-never',
+      mode: 'snapshot',
+      toolKind: 'execute',
+      status: 'completed',
+    });
+    expect(descSettled?.title).toBe('cd /repo && 人工描述');
+
+    // snapshot 通过 opts.isExecute: true 晋升为 execute 时同样补洗一次
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'tc-is-exec',
+      toolKind: 'other',
+      title: 'cd /repo && echo isexec',
+      status: 'in_progress',
+    });
+    const isExecSettled = ctrl.emitSettle(
+      {
+        turnId: 1,
+        toolCallId: 'tc-is-exec',
+        mode: 'snapshot',
+        toolKind: 'other',
+        status: 'completed',
+      },
+      { isExecute: true },
+    );
+    expect(isExecSettled?.title).toBe('echo isexec');
+  });
+
   it('supports frame mode patch vs snapshot on open, dynamic cwd, execute-only title clean, and empty toolCallId', () => {
     let cwd = '/repo/work';
     const ctrl = new ToolCardController({

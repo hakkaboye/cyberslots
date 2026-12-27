@@ -1571,4 +1571,72 @@ describe('DshAdapter 共享 MCP 生命周期（conflict 清理、热同步、can
       await adapter9.dispose();
     }
   });
+
+  it('setEffort：在线热切返 hot；瞬态无 conn 更新本地 this.effort 并返 next-turn；拒绝抛「切换思考深度失败」', async () => {
+    let failSelect = false;
+    const selects: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
+      const req = JSON.parse(String((init as { body: string }).body)) as {
+        rpcId: string;
+        method: string;
+        payload: { args: { request?: Record<string, unknown> } };
+      };
+      if (req.method === 'session/selectModel') {
+        selects.push(req.payload.args.request ?? {});
+        if (failSelect) {
+          return fail(req, 'bad-effort', 'unsupported');
+        }
+        return ok(req, { selected: req.payload.args.request });
+      }
+      if (req.method === 'session/create') return ok(req, { sessionId: 'dsh-eff', agentPreset: 'standard' });
+      if (req.method === 'models/catalog' || req.method === 'session/modelCatalog') {
+        return ok(req, {
+          groups: [
+            {
+              id: 'deepseek',
+              name: 'DeepSeek',
+              models: [
+                {
+                  id: 'chat',
+                  name: 'Chat',
+                  reasoning: { efforts: [{ id: 'low' }, { id: 'medium' }, { id: 'high' }], defaultEffort: 'medium' },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return ok(req, []);
+    });
+    const host = new FakeDshHost();
+    host.setConnection({ origin: 'http://127.0.0.1:40001', cookie: 'tok' });
+    const events: EngineEvent[] = [];
+    const adapter = new DshAdapter(
+      { cwd: '/repo', sessionId: 'dsh-eff', modelId: 'deepseek/chat', permissionMode: 'default', turnTimeoutMin: 0 },
+      host,
+      (e) => events.push(e),
+    );
+    try {
+      await adapter.start();
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'thinking.update')).toBe(true);
+      });
+      await expect(adapter.setEffort('high')).resolves.toBe('hot');
+      expect(selects.at(-1)).toMatchObject({ provider: 'deepseek', model: 'chat', reasoningEffort: 'high' });
+      expect(events.findLast((e) => e.type === 'thinking.update')).toMatchObject({ current: 'high' });
+
+      failSelect = true;
+      await expect(adapter.setEffort('max')).rejects.toThrow(/切换思考深度失败/);
+      failSelect = false;
+      expect(Reflect.get(adapter, 'effort')).toBe('high');
+
+      // 瞬态无连接：返回 next-turn 且仍更新本地 this.effort 并同步 thinking.update，防后续 setModel/重连带回旧 'high'
+      host.setConnection(undefined);
+      await expect(adapter.setEffort(undefined)).resolves.toBe('next-turn');
+      expect(Reflect.get(adapter, 'effort')).toBeUndefined();
+      expect(events.findLast((e) => e.type === 'thinking.update')).toMatchObject({ current: 'medium' });
+    } finally {
+      await adapter.dispose();
+    }
+  });
 });

@@ -250,6 +250,7 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
   let unavailableLogged = false;
   let sliceCapsAppliedKey: string | undefined;
   let sliceCapsFailedKey: string | undefined;
+  let lastSliceFailure: { code?: string; stderr?: string } | undefined;
   let slicePending: Promise<boolean> | undefined;
 
   const deps: LinuxChildIsolationDeps = {
@@ -301,8 +302,13 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
         if (res.ok) {
           sliceCapsAppliedKey = key;
           sliceCapsFailedKey = undefined;
+          lastSliceFailure = undefined;
           return true;
         }
+        lastSliceFailure = {
+          ...(res.code ? { code: res.code } : {}),
+          ...(res.stderr ? { stderr: res.stderr } : {}),
+        };
         if (isHardSystemdUnavailable(res.code, res.stderr)) {
           systemdUnavailable = true;
           if (!unavailableLogged) {
@@ -339,7 +345,11 @@ export function createLinuxChildIsolator(overrides: Partial<LinuxChildIsolationD
 
     const sliceReady = await ensureSliceCaps(caps);
     if (!sliceReady && harness) {
-      log.warn('platform.isolation', 'harness cgroup slice setup degraded', { sliceName, pid });
+      log.warn('platform.isolation', 'harness cgroup slice setup degraded', {
+        sliceName,
+        pid,
+        ...(lastSliceFailure ?? {}),
+      });
     }
     if (systemdUnavailable) {
       if (harness) return { status: 'degraded', unitName: sliceName, caps, reason: 'systemd-unavailable' };

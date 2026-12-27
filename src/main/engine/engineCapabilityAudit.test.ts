@@ -255,4 +255,14 @@ describe('commandCatalog · 负锚点（emulated 引擎不得有原生拉取方�
     expect(capabilityOf('claude', FACE)?.state).toBe('emulated');
     expect(hasPullMethod(makeClaude([]))).toBe(false);
   });
+
+  it('★ 合成 Harness scriptedAdapter 跳过能力漂移审计，避免每次冷启误报 9 条告警', () => {
+    const record = vi.fn();
+    const synthetic = Object.assign(makeFakeEngineAdapter(), {
+      [Symbol.for('cyberslots.syntheticHarnessAdapter')]: true,
+    });
+    const findings = auditAdapterCapabilities('kimi', synthetic, { record, seen: () => false, markSeen: () => undefined });
+    expect(findings).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+  });
 });

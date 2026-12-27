@@ -344,6 +344,20 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 160 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "TurnChangesList",
+      "shared": "src/shared-ui/components/TurnChangesListView.tsx",
+      "desktop": "src/renderer/src/components/TurnChangesList.tsx",
+      "mobile": "mobile/src/components/TurnChangesList.tsx",
+      "exports": ["TurnChangesListView"],
+      "publicExports": { "TurnChangesList": "TurnChangesListView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 labels 与桌面 BrandSpinner，variant='compact'",
+        "mobile": "memo 适配器：useT 注入 labels、移动 BrandSpinner 与 haptics.impact('light')，variant='mobile'"
+      },
+      "wrapperBudget": { "lines": 56, "statements": 10, "tokens": 340 },
+      "copyRunTokens": 40
     }
   ]
 }

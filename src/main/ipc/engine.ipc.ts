@@ -23,7 +23,7 @@ import { getBootstrapDisplayStore } from '../engine/bootstrapDisplayStore';
 import { invalidateFailedCliVersionProbes } from '../engine/cliVersionProbe';
 import { emitMetadataInvalidated } from '../engine/metadataInvalidation';
 import { compatAudit } from '../engine/compatAudit';
-import { invalidateAntigravityCliPresence } from '../engine/engineCatalogFacade';
+import { invalidateAntigravityCliPresence, invalidateEngineSettingsCatalog } from '../engine/engineCatalogFacade';
 import { projectMetaForBroadcast } from '../engine/session/sessionTypes';
 import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from '../engine/engineCliReadings';
 import {
@@ -49,8 +49,10 @@ import {
   probePluginSkillProposals,
 } from '../engine/plugins';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
+import { harnessEnabled, harnessOffline } from '../devHarness/isolationPolicy';
 import { log } from '../log/logger';
 import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
+import { registerManagedInterval } from '../system/managedRuntime';
 import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from '../usage/holidayCalendar';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar } from '../usage/pricing';
@@ -62,9 +64,13 @@ import type { IpcRegisterContext } from './types';
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
 
 /**
- * 作废 engineConfigs 全部 16 个分槽快照缓存 —— 连在途读取一起清理并用世代闸拒绝迟到写回。
+ * 作废 engineConfigs 分槽快照缓存 —— 传入 `engines` 时仅作废指定引擎槽位，否则作废全部 16 个分槽并推进全局世代。
  */
-export function invalidateEngineConfigsSnapshot(): void {
+export function invalidateEngineConfigsSnapshot(engines?: readonly EngineId[]): void {
+  if (engines && engines.length > 0) {
+    for (const engine of engines) engineProbeStore.invalidateEngine(engine);
+    return;
+  }
   engineProbeStore.invalidate();
 }
 
@@ -194,10 +200,16 @@ function readEngineConfigsCached(
   const configKey = engineConfigProbeKey(tier, opts);
   if (force) {
     const clearedProbes = invalidateFailedCliVersionProbes() > 0;
+    const hadForceInFlight = engineProbeStore.hasInFlight(tier, configKey, BUILT_IN_ENGINE_IDS, { forceOnly: true });
     if (clearedProbes) {
       invalidateEngineConfigsSnapshot();
-    } else if (!engineProbeStore.hasInFlight(tier, configKey, BUILT_IN_ENGINE_IDS, { forceOnly: true })) {
-      engineProbeStore.invalidateTier(tier);
+      invalidateEngineSettingsCatalog({ invalidateConfigSnap: true });
+    } else if (!hadForceInFlight) {
+      if (tier === 'full') {
+        invalidateEngineSettingsCatalog({ invalidateConfigSnap: true });
+      } else {
+        engineProbeStore.invalidateTier(tier);
+      }
     }
   }
   const now = Date.now();
@@ -333,16 +345,14 @@ export function registerEngineIpc({
       return engineCliReadingFromSnapshot(res.snap, e).version;
     },
   };
-  /** 排队升级的低频兜底扫描句柄（见下方 setInterval 注释）。 */
-  let cliUpdateQueueSweep: NodeJS.Timeout;
-  const invalidateCliSnapshots = (): void => {
-    emitMetadataInvalidated('cli-update-done');
+  const invalidateCliSnapshots = (engine?: EngineId): void => {
+    emitMetadataInvalidated('cli-update-done', engine ? { engines: [engine] } : undefined);
   };
   // 引擎回到空闲 → 收口排队中的升级（与子代理账本同一批钩子：判据同为「能否停引擎进程」）。
   sessions.onEngineIdleForCliUpdate = (engine) => {
     void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
       // 升级可能刚替换了包文件：让设置页下次读取拿到新版本（含作废在途读取）与新目录。
-      invalidateCliSnapshots();
+      invalidateCliSnapshots(engine);
     });
   };
   // 安全网：排队收口主要靠事件钩子（会话转 idle / 后台账本归零），但「挡住升级」
@@ -350,19 +360,18 @@ export function registerEngineIpc({
   // 其结束路径未必发 session.status 事件。低频兜底扫描保证排队项最终一定收敛，
   // 不会因为某条结束路径没发事件而永久挂着（用户以为排了队、实际永远不执行）。
   // flush 内部会复查忙闸，仍忙则原样保留，故这里无脑调用是幂等且廉价的。
-  cliUpdateQueueSweep = setInterval(() => {
+  registerManagedInterval('cli-update-queue-sweep', 30_000, () => {
     for (const engine of engineCliUpdateQueued()) {
       void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
-        invalidateCliSnapshots();
+        invalidateCliSnapshots(engine);
       });
     }
-  }, 30_000);
-  cliUpdateQueueSweep.unref?.();
+  });
   // 升级状态告知：用户点下按钮后可能已离开设置页，结果必须主动推。
   // 推送出口由 index.ts 注入（mainWindow 归它持有）—— 这里只负责先让快照失效。
   // 版本探测缓存的作废在 core 里（成功：回读校验前；失败：finally），此处不重复清。
   setEngineCliUpdateOutcomeListener((outcome) => {
-    invalidateCliSnapshots();
+    invalidateCliSnapshots(outcome.engine);
     onEngineCliUpdateOutcome?.(outcome);
   });
   /**
@@ -393,7 +402,7 @@ export function registerEngineIpc({
         installed,
         verdict: verdict.kind,
       });
-      invalidateCliSnapshots();
+      invalidateCliSnapshots(engine);
       if (antigravityAccountPoolSupported(engine)) invalidateAntigravityCliPresence();
       if (verdict.kind === 'completed') {
         onEngineCliUpdateOutcome?.({
@@ -415,7 +424,7 @@ export function registerEngineIpc({
       phase: marker.phase,
       at: marker.at,
     });
-    invalidateCliSnapshots();
+    invalidateCliSnapshots(engine);
     if (antigravityAccountPoolSupported(engine)) invalidateAntigravityCliPresence();
   };
   setTimeout(() => {
@@ -431,7 +440,7 @@ export function registerEngineIpc({
     // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照与设置页目录聚合缓存必须失效，
     // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」或旧版本目录。
     engineProbeStore.invalidateEngine(engine);
-    invalidateCliSnapshots();
+    invalidateCliSnapshots(engine);
     return result;
   });
   handle(IPC.engineCliRollback, async (_e, engine: EngineId, targetVersion: string) => {
@@ -440,7 +449,7 @@ export function registerEngineIpc({
     }
     const result = await runEngineCliRollback(engine, targetVersion, settings.get(), cliUpdateDeps);
     engineProbeStore.invalidateEngine(engine);
-    invalidateCliSnapshots();
+    invalidateCliSnapshots(engine);
     return result;
   });
   // 升级进度（阶段 / 字节 / 速度 / ETA）：主进程节流后推，渲染层只做展示。
@@ -480,6 +489,7 @@ export function registerEngineIpc({
   });
   // Kimi KAP 运行时目录：config 未声明的模型也由主进程补齐；失败交给渲染层保留重试态。
   handle(IPC.kimiCatalogGet, async (_e, force?: boolean) => {
+    if (harnessEnabled() && harnessOffline()) return [];
     const models = await sessions.kimiCatalog(!!force, true, false);
     const labels: Record<string, string> = {};
     for (const m of models) {
@@ -547,6 +557,9 @@ export function registerEngineIpc({
   // - slot === undefined：跨账号池级总集（活跃槽 + 其余健康槽本地缓存并集，供 XAgent / 赛马 / 自动任务 / 设置页选型）；
   // - slot === 'active' 或显式数字槽位：仅该槽单槽目录（供对话内模型选择器使用，不混入他槽）。
   handle(IPC.antigravityCatalogGet, async (_e, force?: boolean, slot?: unknown) => {
+    if (harnessEnabled() && harnessOffline()) {
+      return { models: [], error: 'Antigravity account slot is disabled in offline Harness mode' };
+    }
     const targetSlot = slot === undefined ? undefined : slot === 'active' ? 'active' : accountSlot(slot);
     const cat = await fetchPluginCatalogSnapshot('antigravity', {
       settings: settings.get(),
@@ -575,6 +588,10 @@ export function registerEngineIpc({
   handle(IPC.antigravityAccountAdd, () => accountPool().addSlot());
   handle(IPC.antigravityAccountRemove, (_e, slot: unknown) => accountPool().removeSlot(accountSlot(slot)));
   handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
+  handle(IPC.antigravityAccountSkipAutoSwitch, (_e, slot: unknown, skip: unknown) => {
+    if (typeof skip !== 'boolean') throw new Error('Invalid skipAutoSwitch flag');
+    return accountPool().setAutoSwitchExcluded(accountSlot(slot), skip);
+  });
   handle(IPC.sessionSwitchAntigravityAccount, async (_e, sessionId: string, slot: unknown) =>
     projectMetaForBroadcast(await sessions.switchAntigravityAccount(sessionId, accountSlot(slot))),
   );

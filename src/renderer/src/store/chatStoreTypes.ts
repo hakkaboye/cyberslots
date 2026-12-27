@@ -415,9 +415,10 @@ export interface ChatState {
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
   /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭 shellView（设置/用量/
-   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
+   *  归档/定时任务及其全部作用域载荷）、侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态；
+   *  可选传入 `nextShellView` 在单次原子更新内直接落入新壳层视图，避免瞬态 `shellView: null`。
    *  homeView 属主视图而非覆盖层，由调用方自管。 */
-  closeNavigationOverlays: () => void;
+  closeNavigationOverlays: (nextShellView?: ShellView | null) => void;
   /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
    *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
    *  可选携带预选项目目标（project 传 null 表示显式清除）。 */
@@ -728,6 +729,7 @@ export interface ChatState {
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string, line?: number): void;
+  requestTurnChangePreview(sessionId: string, messageId: string, rawPath: string): void;
   /** 登记一次工作区文件变更（FileTree 删除/改名/移动成功后调用）。
    *  WorkspacePanel 消费：命中已打开文件时关预览 / 迁移路径 / 触发失效探针。 */
   pushFsEvent(sessionId: string, ev: Omit<FsPathEvent, 'nonce'>): void;
@@ -804,7 +806,7 @@ export interface ChatState {
    *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
   subagentApplyEvidence: PartialEngineMap<'ack' | 'assumed'>;
   /** 共享 server 引擎的降级标记：external = kimi 复用用户自跑的 web 实例（写不进去）；
-   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 删不掉（仍绑旧模型）。
+   *  residual = 改回「跟随引擎默认」但引擎侧 [secondary_model] 仍在（仍绑旧模型，本端不清段）。
    *  有值时设置页改提示未应用，且不弹「已生效」；两端按成因给不同文案。 */
   subagentApplyDegraded: PartialEngineMap<'external' | 'residual'>;
   setSubagentApply(status: SubagentApplyStatus): void;
@@ -977,6 +979,8 @@ export interface WorkspaceDiffView {
   external: boolean;
   accepted?: boolean;
   line?: number;
+  /** 仅单轮快照 diff 携带；缺省表示会话累计 diff。 */
+  turn?: { messageId: string };
 }
 
 /** WorkspacePanel 的会话级视图状态：多开文件标签、收起状态与变更 diff 分别保留，

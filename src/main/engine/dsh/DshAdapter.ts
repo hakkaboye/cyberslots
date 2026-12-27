@@ -74,12 +74,15 @@ import { DEFAULT_DSH_FALLBACK_PROFILE } from '../plugins/dsh.plugin';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { isWorkflowToolName } from '../workflowView';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
+import { effortEffectFromSent, normalizeEffortInput, settingSwitchError, type SettingSwitchAxis } from '../settingSwitchHelpers';
 import type {
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   Continuable,
   DialectCensusAware,
+  EffortSyncable,
   EngineAdapter,
   Forkable,
   Goalable,
@@ -135,6 +138,7 @@ import {
 } from './dshAdapterEvents';
 import { answerDshPermission, type DshQuestionFlow, type DshQuestionHost } from './dshAdapterQuestions';
 import { requestDshContinuation } from './dshContinuation';
+import { DshJobRuntime } from './DshJobRuntime';
 import { DshWorkflowCoordinator } from './dshWorkflowRun';
 import { DshSubagentRuntime } from './dshSubagentRuntime';
 import { DshCommandsPlugins } from './dshCommandsPlugins';
@@ -269,6 +273,7 @@ export class DshAdapter
     ContextWindowAware,
     Continuable,
     DialectCensusAware,
+    EffortSyncable,
     RateLimitPolicyAware
 {
   readonly steerConfirmable = true;
@@ -405,6 +410,8 @@ export class DshAdapter
   /** 台账明细镜像（rail 可展开列表）：与 `bg` 同批登记/结算，只多给双端「在跑什么」。 */
   private readonly railTasks: DshRailTasks;
   private readonly subagentBackground: DshSubagentBackground;
+  /** 通用后台作业（bash run_in_background 等 `job/*` 事件）入账/结算，与 workflow/子代理共用账本。 */
+  private readonly jobRuntime: DshJobRuntime;
   private readonly subagentRuntime: DshSubagentRuntime;
   private readonly workflow: DshWorkflowCoordinator;
   private readonly compaction: DshCompaction;
@@ -464,6 +471,7 @@ export class DshAdapter
     this.turnSettlement = this.pipeline.settlement;
     this.railTasks = new DshRailTasks((frame) => this.kernel.applyIntent(frame));
     this.subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
+    this.jobRuntime = new DshJobRuntime(this.bg, this.railTasks);
     this.modelId = opts.modelId ?? '';
     this.explicitModel = this.modelId.includes('/');
     this.effort = opts.effort;
@@ -1173,6 +1181,25 @@ export class DshAdapter
     this.emitThinking();
   }
 
+  private activeModelSlug(): string {
+    return this.explicitModel ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSwitchEffect> {
+    const clean = normalizeEffortInput(effort);
+    const slug = this.activeModelSlug();
+    if (!this.sessionID || this.disposed || !slug.includes('/')) {
+      this.effort = clean;
+      return 'next-turn';
+    }
+    const sent = await this.applySelectModel(slug, clean, { errorAxis: 'effort' });
+    if (!sent) {
+      this.effort = clean;
+      this.emitThinking(slug);
+    }
+    return effortEffectFromSent(sent);
+  }
+
   async setMode(mode: PermissionMode): Promise<void> {
     if (this.readOnly) throw new Error(L('只读分支不可切换权限模式', 'Read-only branch cannot change permission mode'));
     // 先下发 `/permission <preset>` 再翻本地态（对齐 setModel / setPlanMode）：
@@ -1458,6 +1485,7 @@ export class DshAdapter
       openSubagentCard: (callId, name, args) => this.openSubagentCard(callId, name, args),
       attachSubagentCatalog: (childId, label, mode, name) => this.attachSubagentCatalog(childId, label, mode, name),
       subagentRuntime: this.subagentRuntime,
+      jobRuntime: this.jobRuntime,
       workflow: this.workflow,
       isWorkflowTool: (name) => isWorkflowToolName(name),
       compaction: this.compaction,
@@ -2491,16 +2519,16 @@ export class DshAdapter
     return this.commandsPlugins.runSlashCommand(line, label, opts);
   }
 
-  /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
+  /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。返回 true 表示 RPC 实际下发并获接受。 */
   private async applySelectModel(
     slug: string,
     effort?: string,
-    opts?: { timeoutMs?: number; retryOnTimeout?: boolean },
-  ): Promise<void> {
+    opts?: { timeoutMs?: number; retryOnTimeout?: boolean; errorAxis?: SettingSwitchAxis },
+  ): Promise<boolean> {
     const conn = this.host.conn();
-    if (!conn) return;
+    if (!conn) return false;
     const idx = slug.indexOf('/');
-    if (idx <= 0) return;
+    if (idx <= 0) return false;
     const provider = slug.slice(0, idx);
     const model = slug.slice(idx + 1);
     const timeoutMs = opts?.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS;
@@ -2522,22 +2550,23 @@ export class DshAdapter
           },
         })
       : await dshRpc(conn, 'session/selectModel', args, timeoutMs);
-    if (!call) return;
+    if (!call) return false;
     if (!call.ok) {
       const message = dshRpcFailureDetail(call);
       log.warn('dsh', 'session/selectModel failed', { sessionId: this.sessionID, slug, message });
       compatAudit.record('dsh', 'rejected-method', 'session/selectModel', message);
-      // 上抛：用户显式切模型必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。
-      throw new Error(L(`切换模型失败：${message}`, `Model switch failed: ${message}`));
+      // 上抛：用户显式切模型/思考深度必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。
+      throw settingSwitchError(opts?.errorAxis ?? 'model', message);
     }
     this.routed = { provider, model };
     this.effort = effort;
     this.emitThinking(slug);
+    return true;
   }
 
   /** effort 轴热切换：沿当前路由重发 selectModel（只换 reasoningEffort）。 */
   private async applyEffort(effort: string): Promise<void> {
-    const slug = this.explicitModel ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+    const slug = this.activeModelSlug();
     if (!slug) return;
     await this.applySelectModel(slug, effort);
   }

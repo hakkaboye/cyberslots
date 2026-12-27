@@ -11,7 +11,34 @@ import type {
 } from '../../shared/webBrowser';
 import { POPUP_TABSTRIP_H } from './popupPlacement';
 import type { DocumentScoped } from '../util/documentEvidence';
-import type { NetBodyDropMetadata } from './netBuffer';
+import type { BoundedStreamRing, NetBodyDropMetadata } from './netBuffer';
+
+export type NetAgentStreamDir = 'sent' | 'received' | 'meta';
+
+export interface NetAgentStreamFrame {
+  ts: number;
+  dir: NetAgentStreamDir;
+  raw: string;
+  bytes: number;
+  masked?: boolean;
+  skipMask?: boolean;
+}
+
+export interface NetAgentStreamState {
+  ring: BoundedStreamRing<NetAgentStreamFrame>;
+  /**
+   * Lazy snapshot view over `ring` for backward-compatible readers (`ring.toArray()`).
+   *
+   * **Unmasked payload contract**: items with `!frame.masked && !frame.skipMask` carry raw
+   * unredacted stream text and MUST pass through `materializeStreamFrame` before exposure to
+   * agents, UI, or logs.
+   */
+  readonly frames: NetAgentStreamFrame[];
+  readonly totalBytes: number;
+  capturedFrames: number;
+  dropped?: boolean;
+  truncated?: boolean;
+}
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -133,14 +160,8 @@ export interface WebTab {
   }>;
   /** 正文总量（字节）：与 NET_BODY_BUDGET 对账，超预算丢最旧条目的正文。 */
   netBodyBytes: number;
-  /** Agent 专用预脱敏流式帧缓冲（WS/SSE，先按整帧脱敏再进滑窗，防滑窗切掉键名泄漏凭据）。 */
-  netAgentStreams?: Map<string, {
-    frames: Array<{ text: string; bytes: number; isDataFrame: boolean }>;
-    totalBytes: number;
-    capturedFrames: number;
-    retainedDataFrames: number;
-    dropped?: boolean;
-  }>;
+  /** Agent 专用流式帧环形缓冲（WS/SSE，常规帧 O(1) 入环读时惰性脱敏，超限单帧先有界预截断脱敏再裁尾）。 */
+  netAgentStreams?: Map<string, NetAgentStreamState>;
   netAgentStreamBytes?: number;
   netTombstones?: Set<string>;
   /** 下一次建条目时打「导航开始」分隔标记（preserve 开时不再无痕断档，见 did-start-navigation）。 */

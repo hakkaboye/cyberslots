@@ -935,11 +935,11 @@ export function applyDesktopEnvelopeBatch(
   envelopes: readonly EngineEventEnvelope[],
 ): void {
   if (envelopes.length === 0) return;
-  projectorPerfTracker.noteEnvelopes(envelopes.length);
-  const set = ((partial: Parameters<DesktopSetFn>[0]) => {
-    projectorPerfTracker.noteSet();
-    return baseSet(partial);
-  }) as DesktopSetFn;
+  projectorPerfTracker.noteBatch(
+    envelopes.map((e) => e.sessionId),
+    envelopes.length,
+  );
+  const set: DesktopSetFn = projectorPerfTracker.wrapSet(baseSet);
   const ready: PendingGapItem[] = [];
   const flushReady = (): void => {
     if (ready.length === 0) return;
@@ -1166,7 +1166,7 @@ function processDesktopEnvelope(
       clearPromptDispatchEpoch(sessionId);
       set((s) => {
         const nextDispatchAcked = clearDispatchAckRecord(s.dispatchAcked, sessionId);
-        return nextDispatchAcked === s.dispatchAcked ? {} : { dispatchAcked: nextDispatchAcked };
+        return nextDispatchAcked === s.dispatchAcked ? s : { dispatchAcked: nextDispatchAcked };
       });
       applySessionDispatchAborted(set, get, {
         sessionId,
@@ -1183,7 +1183,7 @@ function processDesktopEnvelope(
           : clearDispatchAckRecord(s.dispatchAcked, sessionId);
         const dispatchingChanged = event.active !== !!s.dispatching[sessionId];
         const ackChanged = nextDispatchAcked !== s.dispatchAcked;
-        if (!dispatchingChanged && !ackChanged) return {};
+        if (!dispatchingChanged && !ackChanged) return s;
         const patch: { dispatching?: Record<string, boolean>; dispatchAcked?: Record<string, boolean> } = {};
         if (dispatchingChanged) {
           const next = { ...s.dispatching };

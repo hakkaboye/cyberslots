@@ -12,6 +12,7 @@ import {
   buildStorePatchForRemovedSessions,
   collectRemovedSessionIdsForReconcile,
   disposeRemovedSessionsEffects,
+  disposeTerminalQuietly,
   reconcileLiveSessionMemories,
 } from './sessionMemoryLifecycle';
 import { deleteTerminalMemory, isSessionMemoryDeleted, markSessionMemoryLive, rebaseCanonicalPath } from './rightPanelMemoryStore';
@@ -548,11 +549,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       if (!meta) rlog.warn('chat', 'notification activate: session not found', { sessionId });
       return;
     }
-    // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
-    // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
-    get().closeNavigationOverlays();
     // 赛马角色会话在侧栏隐藏，点击通知应定位到所属赛马页而不是隐藏对话。
     if (meta.raceId) {
+      // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
+      // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
+      get().closeNavigationOverlays();
       const race = useRaceStore.getState().races[meta.raceId];
       if (race) {
         if (race.parentSessionId) {
@@ -568,8 +569,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       }
       return;
     }
-    // 已归档会话先从归档还原，保证侧栏可见、返回可点。
+    // 已归档会话先完成解档再关覆盖层（fail-closed）：避免异步 IPC 等待期内
+    // 壳层先退场短暂露出旧会话停靠 WCV，或解档失败时破坏当前覆盖层。
     if (meta.archived) await get().archiveSession(sessionId, false);
+    get().closeNavigationOverlays();
     // 通知点击的意图是「看这条对话」：显式不恢复该会话停驻的赛马页，
     // 否则会被带到赛马全屏视图而不是对话。
     get().selectSession(sessionId, { restoreRace: false });
@@ -680,7 +683,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   removeTerminal(sessionId, termId) {
-    void window.cyberslots.terminalDispose(termId); // 同步杀掉后端 PTY
+    disposeTerminalQuietly(termId);
     deleteTerminalMemory(sessionId, termId);
     set((s) => ({
       terminals: { ...s.terminals, [sessionId]: (s.terminals[sessionId] ?? []).filter((t) => t.id !== termId) },
@@ -813,12 +816,16 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ...(open ? { navigationEpoch: s.navigationEpoch + 1 } : {}),
     }));
   },
-  closeNavigationOverlays() {
+  closeNavigationOverlays(nextShellView = null) {
     get().cancelWarmUpSessionDebounced();
-    // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
-    get().setSearchPanelOpen(false, 'navigate');
+    // 单次原子更新：同步关闭侧栏搜索、切入 nextShellView 并清理会话作用域模态，
+    // 避免 sidebarSearchOpen: true → nextShellView !== null 时 selectWindowOverlayOpen 出现瞬态 false。
+    if (get().sidebarSearchOpen) {
+      rlog.info('ui.search', 'search panel toggled', { open: false, cause: 'navigate' });
+    }
     set((s) => ({
-      shellView: null,
+      sidebarSearchOpen: false,
+      shellView: nextShellView,
       worktreeMergeSessionId: null,
       engineSwitchOver: null,
       missionZoomSessionId: null,
@@ -829,14 +836,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     raceStore.closeTune();
   },
   openSettings(opts) {
-    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），先清场再开。
-    get().closeNavigationOverlays();
-    set({
-      shellView: {
-        kind: 'settings',
-        focusEngine: opts?.engine ?? null,
-        focusCategory: opts?.category ?? null,
-      },
+    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），原子清场并切入 settings。
+    get().closeNavigationOverlays({
+      kind: 'settings',
+      focusEngine: opts?.engine ?? null,
+      focusCategory: opts?.category ?? null,
     });
   },
   closeShellView(expectedKind) {

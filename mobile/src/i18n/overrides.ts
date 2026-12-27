@@ -40,6 +40,12 @@ export const MOBILE_COPY_OVERRIDES: Partial<Record<SharedI18nKey, MobileCopyOver
   cronRailFailed: { reason: 'compact', note: "英文采用 Action failed, please retry", en: 'Action failed, please retry' },
   cronRailDisabled: { reason: 'compact', note: "英文采用紧凑词 Paused", en: 'Paused' },
   cronRailDone: { reason: 'compact', note: "英文采用紧凑词 Done", en: 'Done' },
+  settingEffectEffortHot: {
+    reason: 'compact',
+    note: '移动端 Toast 窄屏省略「到引擎会话 / 当前」紧凑措辞',
+    zh: '已热切：下一次模型调用即用新思考深度（回合不中断）',
+    en: 'Hot-switched: the next model call uses the new effort level',
+  },
   settingEffectModelHot: {
     reason: 'compact',
     note: '移动端 Toast 窄屏省略「到引擎会话 / 当前」紧凑措辞',

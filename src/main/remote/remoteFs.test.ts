@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
-import { resolveSessionFs, resolveSessionReadFs, sessionRootsOf } from './remoteFs';
+import { capRemoteDiffText, resolveSessionFs, resolveSessionReadFs, sessionRootsOf } from './remoteFs';
 
 const win = process.platform === 'win32';
 
@@ -122,6 +122,30 @@ describe('remoteFs 会话边界', () => {
     expect(() => resolveSessionReadFs(m, 'C:\\Users\\u\\.claude\\.credentials.json')).toThrow('path_outside_workspace');
     expect(() => resolveSessionReadFs(m, 'C:\\Users\\u\\.codex\\config.toml')).toThrow('path_outside_workspace');
     expect(() => resolveSessionReadFs(m, 'C:\\other\\a.ts')).toThrow('path_outside_workspace');
+  });
+
+  it('capRemoteDiffText：按 codePointAt UTF-8 字节截断且不撕裂多字节/代理对字符', () => {
+    expect(capRemoteDiffText(null, 8)).toEqual({ value: null, truncated: false });
+    expect(capRemoteDiffText('abc', 9)).toEqual({ value: 'abc', truncated: false });
+
+    const cjk = '你好世界';
+    const cjkCap = capRemoteDiffText(cjk, 7);
+    expect(cjkCap.truncated).toBe(true);
+    expect(cjkCap.value).toBe('你好');
+    expect(Buffer.byteLength(cjkCap.value!, 'utf8')).toBeLessThanOrEqual(7);
+
+    const emoji = 'a😀b😀';
+    const emojiCap = capRemoteDiffText(emoji, 6);
+    expect(emojiCap.truncated).toBe(true);
+    expect(emojiCap.value).toBe('a😀b');
+    expect(Buffer.byteLength(emojiCap.value!, 'utf8')).toBeLessThanOrEqual(6);
+
+    expect(capRemoteDiffText('x', 0)).toEqual({ value: '', truncated: true });
+    expect(capRemoteDiffText('你好', 6)).toEqual({ value: '你好', truncated: false });
+    const lone = 'a\uD800b';
+    const loneCap = capRemoteDiffText(lone, 3);
+    expect(loneCap.truncated).toBe(true);
+    expect(loneCap.value).toBe('a');
   });
 });
 

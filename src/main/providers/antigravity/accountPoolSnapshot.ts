@@ -27,7 +27,7 @@ import type { AntigravityLoginProcess } from './accountLogin';
 import { classifyAntigravityAccountError } from './antigravityQuota';
 import { quotaIsCurrent, type PoolState } from './accountPoolStore';
 
-export type SharedCredentialAction = 'add' | 'remove' | 'select' | 'query' | 'login' | 'start';
+export type SharedCredentialAction = 'add' | 'remove' | 'select' | 'skip' | 'query' | 'login' | 'start';
 
 const SHARED_CREDENTIAL_TEXT: Record<SharedCredentialAction, () => string> = {
   add: () => L(
@@ -41,6 +41,10 @@ const SHARED_CREDENTIAL_TEXT: Record<SharedCredentialAction, () => string> = {
   select: () => L(
     '当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止选择',
     'agy currently uses shared system credentials; backup slot is not a verified isolated account',
+  ),
+  skip: () => L(
+    '当前 agy 使用系统共享凭据，不支持设置自动切号略过',
+    'agy currently uses shared system credentials; skipping slots in auto-switch is not supported',
   ),
   query: () => L(
     '当前 agy 使用系统共享凭据，此槽不是已验证的独立账号',
@@ -64,6 +68,49 @@ export function poolClosedText(): string {
 /** 构造“账号池已关闭”错误实例。 */
 export function poolClosedError(): Error {
   return new Error(poolClosedText());
+}
+
+/** 校验目标槽位是否允许在已隔离、未关闭且未移除的前提下执行变更操作。 */
+export function assertIsolatedMutableSlot(input: {
+  disposed: boolean;
+  credentialIsolated: boolean;
+  mutable: boolean;
+  action: 'login' | 'skip';
+  unavailableMessage: string;
+}): void {
+  if (input.disposed) throw poolClosedError();
+  if (!input.credentialIsolated) throw new Error(SHARED_CREDENTIAL_TEXT[input.action]());
+  if (!input.mutable) throw new Error(input.unavailableMessage);
+}
+
+/** 校验 skipAutoSwitch 变更合法性；返回 false 表示值未变化（no-op，无需落盘/广播）。 */
+export function shouldUpdateAutoSwitchExcluded(input: {
+  disposed: boolean;
+  multiAccountIsolated: boolean;
+  mutable: boolean;
+  usable: boolean;
+  current: boolean;
+  skip: boolean;
+}): boolean {
+  assertIsolatedMutableSlot({
+    disposed: input.disposed,
+    credentialIsolated: input.multiAccountIsolated,
+    mutable: input.mutable,
+    action: 'skip',
+    unavailableMessage: L(
+      '该账号槽不可用或正在移除，请先新增槽位后再操作',
+      'This account slot is unavailable or being removed; add a slot first',
+    ),
+  });
+  if (input.skip && !input.usable) {
+    throw new Error(
+      L(
+        '该账号槽当前不可用，无法设为自动切号略过',
+        'This account slot is currently unavailable and cannot be skipped in auto-switch',
+      ),
+    );
+  }
+  return input.current !== input.skip;
 }
 
 /** 构造查询被更新请求取代时的错误视图。 */
@@ -149,6 +196,7 @@ export function buildAccountPoolSnapshot(input: {
             : {}),
         ...(persisted?.cooldownUntil ? { cooldownUntil: persisted.cooldownUntil } : {}),
         ...(persisted?.cooldowns ? { cooldowns: { ...persisted.cooldowns } } : {}),
+        ...(persisted?.skipAutoSwitch === true ? { skipAutoSwitch: true } : {}),
         ...(login ? { login: { ...login } } : {}),
       };
     }),

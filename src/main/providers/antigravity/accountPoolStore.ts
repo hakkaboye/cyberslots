@@ -51,6 +51,8 @@ export interface AccountState {
   authRequiredAt?: number;
   /** 用户显式退出登录或未配置凭据槽鉴权失败的时刻（落盘：重启后不复查已退出的隔离槽）。 */
   loggedOutAt?: number;
+  /** 用户手动标记「自动切号时略过（仅手动切入）」（落盘：永久生效直到手动恢复/登出/重登/移除）。 */
+  skipAutoSwitch?: boolean;
 }
 
 export interface PoolState {
@@ -188,12 +190,24 @@ export function assignAccountState(
     next.cooldownUntil === undefined &&
     next.cooldowns === undefined &&
     next.authRequiredAt === undefined &&
-    next.loggedOutAt === undefined
+    next.loggedOutAt === undefined &&
+    next.skipAutoSwitch !== true
   ) {
     delete state.accounts[slot];
   } else {
     state.accounts[slot] = next;
   }
+}
+
+export function setAccountAutoSwitchExcluded(
+  state: PoolState,
+  slot: AntigravityAccountSlotId,
+  skip: boolean,
+): void {
+  const next: AccountState = { ...state.accounts[slot] };
+  if (skip) next.skipAutoSwitch = true;
+  else delete next.skipAutoSwitch;
+  assignAccountState(state, slot, next);
 }
 
 export function discoverDiskSlots(rootDir: string): AntigravityAccountSlotId[] {
@@ -376,6 +390,7 @@ export function loadPoolState(input: {
           ...(num(value.cooldownUntil) !== undefined ? { cooldownUntil: num(value.cooldownUntil) } : {}),
           ...(num(value.authRequiredAt) !== undefined ? { authRequiredAt: num(value.authRequiredAt) } : {}),
           ...(stillLoggedOut ? { loggedOutAt } : {}),
+          ...(value.skipAutoSwitch === true ? { skipAutoSwitch: true } : {}),
           ...(Object.keys(cooldowns).length ? { cooldowns } : {}),
         });
       }

@@ -68,9 +68,12 @@ describe('工具清单与分级元数据', () => {
     expect(schema.required).toBeUndefined();
   });
 
-  it('tree schema 带 includeShell 可选参数（含任务栏/开始菜单 XAML 元素）', () => {
-    const props = (toolDef('tree')!.inputSchema.properties ?? {}) as Record<string, unknown>;
+  it('tree schema 带 includeShell 可选参数（含任务栏/开始菜单 XAML 元素）且坐标口径为 desktop coords', () => {
+    const def = toolDef('tree')!;
+    const props = (def.inputSchema.properties ?? {}) as Record<string, unknown>;
     expect(props.includeShell).toMatchObject({ type: 'boolean' });
+    expect(def.description).toContain('(desktop coords)');
+    expect(def.description).not.toContain('(desktop px)');
   });
 });
 

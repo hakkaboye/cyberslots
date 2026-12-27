@@ -35,12 +35,15 @@ import { buildPiLaunchArgs, supportsPiReadOnlyToolAllowlist } from './piAdapterI
 import { log } from '../../log/logger';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import { compatAudit } from '../compatAudit';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type {
   CancelableEngineRetry,
   CommandCatalogAware,
   Compactable,
   ContextWindowAware,
   DialectCensusAware,
+  EffortSyncResult,
+  EffortSyncable,
   EngineAdapter,
   ForkSourceable,
   Forkable,
@@ -178,7 +181,8 @@ export class PiAdapter
     SteerBoundaryNotifying,
     TelemetryReadable,
     ContextWindowAware,
-    DialectCensusAware
+    DialectCensusAware,
+    EffortSyncable
 {
   private readonly opts: PiAdapterOptions;
   readonly pipeline: EngineSessionPipeline;
@@ -1395,6 +1399,14 @@ export class PiAdapter
     this.emitThinking();
     // 切模型后的窗口桥接帧（origin 标 model-switch，与其它引擎同口径）。
     this.kernel.applyIntent(decodePiUsageFrame(this.contextUsed, this.contextMax, undefined, 'model-switch'));
+  }
+
+  async setEffort(effort: string | undefined): Promise<EffortSyncResult | EffortSwitchEffect> {
+    const clean = effort?.trim();
+    if (!clean || !this.channel || this.disposed) return 'next-turn';
+    const target = clampPiThinkingLevel(this.model, clean);
+    await this.setThinkingLevel(target);
+    return target === clean ? 'hot' : { effect: 'hot', effective: target };
   }
 
   private async refreshThinkingLevels(): Promise<void> {

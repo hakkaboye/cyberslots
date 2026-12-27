@@ -9,12 +9,13 @@
  * `MessageItem`（依赖方向由 `test/streamKernel.imports.test.ts` 守门），跨层依赖只走
  * props/插槽 —— 与 `stream/ToolRow`、`stream/ActivityGroupSummary` 同款边界。
  */
-import { useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, type ReactNode } from 'react';
 
 import { type TranscriptMessage } from '@shared/subagentTranscript';
 import { collapseSnapshotRuns, type CollapsedRow, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
 import type { UnifiedMessage } from '@shared/types';
+import { useStreamExpansion, useThinkingOverrides } from '@shared-ui/hooks/useStreamExpansion';
 
 import { MdRender } from '../MdRender';
 import { ACTIVITY_RAIL_AXIS_CLASS } from '../RowIconSlot';
@@ -36,8 +37,16 @@ export interface TranscriptLeaves {
     sessionId: string;
     readOnly?: boolean;
   }) => JSX.Element;
-  /** 思考块（转录侧是**非受控**展开，组件自持开合态）。 */
-  ThinkingBlock: (props: { text: string; streaming: boolean; createdAt: number }) => JSX.Element;
+  /** 思考块（转录组内可受控展开，独立思考块支持跨会话作用域记忆）。 */
+  ThinkingBlock: (props: {
+    text: string;
+    streaming: boolean;
+    createdAt: number;
+    expanded?: boolean;
+    onExpandedChange?: (open: boolean) => void;
+    scopeKey?: string;
+    msgId?: string;
+  }) => JSX.Element;
   /** edit 工具卡（需传 sessionId 供相对路径归一）。 */
   EditCard: (props: { msg: ToolCallMsg; sessionId: string }) => JSX.Element;
   /** shell 工具卡。 */
@@ -95,13 +104,54 @@ export function NoticeLine({
 
 /** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
-export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: TxStreamItem; sessionId?: string; leaves: TranscriptLeaves; live?: boolean }): JSX.Element {
+export function TranscriptItem({
+  it,
+  sessionId,
+  expansionScopeKey,
+  leaves,
+  live = false,
+}: {
+  it: TxStreamItem;
+  sessionId?: string;
+  expansionScopeKey?: string;
+  leaves: TranscriptLeaves;
+  live?: boolean;
+}): JSX.Element {
   const { UserBubble, ThinkingBlock, Collapsible } = leaves;
   const { toolSummaryOpen } = useFoldDefaults();
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = userOpen ?? toolSummaryOpen;
-  // 活动窗内思考展开态（与主对话同构：只有用户点击才展开，流式结束不自动合拢）。
-  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
+  const groupId = it.type === 'tools' ? it.id : undefined;
+  const [userOpen, setUserOpen] = useStreamExpansion(expansionScopeKey, 'group', groupId);
+  // 活动窗内思考展开态（与主对话同构：只有用户点击才展开，流式结束与组封口均不自动合拢）。
+  const thinkingIds = useMemo(
+    () => (it.type === 'tools' ? (it.entries as TxMessage[]).filter((e) => e.kind === 'thinking').map((e) => e.id) : []),
+    [it],
+  );
+  const [thinkOverrides, setThinkOverride] = useThinkingOverrides(expansionScopeKey, thinkingIds);
+  const hasExpandedThinking = thinkingIds.some((id) => thinkOverrides[id] === true);
+  // 仅展开过思考（未点 showAll）时，封口首帧即以展开态挂载 Collapsible（零 0fr 闪烁），
+  // 后台封口/直接折入 WorkedRow 后也能承接；手动收起（userOpen === false）优先。
+  const open = userOpen ?? (hasExpandedThinking ? true : toolSummaryOpen);
+  useLayoutEffect(() => {
+    if (it.type !== 'tools' || live) return;
+    if (!toolSummaryOpen && userOpen === null && hasExpandedThinking) {
+      setUserOpen(true);
+    }
+  }, [it.type, live, toolSummaryOpen, userOpen, hasExpandedThinking, setUserOpen]);
+  const handleShowAllChange = useCallback(
+    (next: boolean) => {
+      setUserOpen(next ? true : null);
+    },
+    [setUserOpen],
+  );
+  const handleWindowThinkOverride = useCallback(
+    (id: string, nextOpen: boolean) => {
+      if (nextOpen && userOpen === false) {
+        setUserOpen(null);
+      }
+      setThinkOverride(id, nextOpen);
+    },
+    [userOpen, setUserOpen, setThinkOverride],
+  );
   // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
   // 但组内条目可能上千，仍不在每次渲染重跑 parseAgentRoster）。
   const { summary, breakdown, rows, counts } = useMemo(() => {
@@ -125,8 +175,10 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
           rows={rows}
           counts={counts}
           entries={it.entries as TxMessage[]}
+          showAll={userOpen === true}
+          onShowAllChange={handleShowAllChange}
           thinkOverrides={thinkOverrides}
-          onThinkOverride={(id, open) => setThinkOverrides((prev) => ({ ...prev, [id]: open }))}
+          onThinkOverride={handleWindowThinkOverride}
         />
       );
     }
@@ -153,7 +205,16 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
         open={open}
         onOpenChange={setUserOpen}
         collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
-        renderRow={(row) => <RowLine row={row} leaves={leaves} sessionId={sessionId} />}
+        renderRow={(row) => (
+          <RowLine
+            row={row}
+            leaves={leaves}
+            sessionId={sessionId}
+            expansionScopeKey={expansionScopeKey}
+            thinkOverrides={thinkOverrides}
+            onThinkOverride={setThinkOverride}
+          />
+        )}
       />
     );
   }
@@ -171,35 +232,88 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
       />
     );
   }
-  if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
+  if (m.kind === 'thinking') {
+    return (
+      <ThinkingBlock
+        text={m.text ?? ''}
+        streaming={m.streaming === true}
+        createdAt={m.createdAt}
+        scopeKey={expansionScopeKey}
+        msgId={m.id}
+      />
+    );
+  }
   if (m.kind === 'notice') return <NoticeLine text={m.text ?? ''} level={m.noticeLevel} />;
-  if (m.kind === 'tool_call') return <EntryLine entry={m} leaves={leaves} sessionId={sessionId} />;
+  if (m.kind === 'tool_call') return <EntryLine entry={m} leaves={leaves} sessionId={sessionId} expansionScopeKey={expansionScopeKey} />;
   // turn_end 只是折叠边界（转录合成），不渲染为内容行。
   if (m.kind === 'turn_end') return <></>;
   return <MarkdownBody text={m.text ?? ''} />;
 }
 
 /** 折叠后的一行：分派顺序在流内核 `stream/ToolRow`（与主对话同一份）；
- *  本件只注入**非受控**思考块、转录侧 `asToolCall` 收口后的快照与工具行。 */
-export function RowLine({ row, leaves, sessionId }: { row: CollapsedRow<TxMessage>; leaves: TranscriptLeaves; sessionId?: string }): JSX.Element {
+ *  本件透传组级思考展开态、转录侧 `asToolCall` 收口后的快照与工具行。 */
+export function RowLine({
+  row,
+  leaves,
+  sessionId,
+  expansionScopeKey,
+  thinkOverrides,
+  onThinkOverride,
+}: {
+  row: CollapsedRow<TxMessage>;
+  leaves: TranscriptLeaves;
+  sessionId?: string;
+  expansionScopeKey?: string;
+  thinkOverrides?: Record<string, boolean>;
+  onThinkOverride?: (id: string, open: boolean) => void;
+}): JSX.Element {
   const { ThinkingBlock, SnapshotRun } = leaves;
+  const fold = useFoldDefaults();
   return (
     <ToolRow<TxMessage, TxMessage>
       row={row}
       renderThinking={(first) => (
-        <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />
+        <ThinkingBlock
+          text={first.text ?? ''}
+          streaming={first.streaming === true}
+          createdAt={first.createdAt}
+          scopeKey={expansionScopeKey}
+          msgId={first.id}
+          expanded={thinkOverrides ? (thinkOverrides[first.id] ?? fold.thinkingOpen) : undefined}
+          onExpandedChange={onThinkOverride ? (next) => onThinkOverride(first.id, next) : undefined}
+        />
       )}
       renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs.map((e) => asToolCall(e))} repeat={repeat} />}
-      renderTool={(entry) => <EntryLine entry={entry} leaves={leaves} sessionId={sessionId} />}
+      renderTool={(entry) => <EntryLine entry={entry} leaves={leaves} sessionId={sessionId} expansionScopeKey={expansionScopeKey} />}
     />
   );
 }
 
 /** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按共享呈现分类分派
  *  （edit → EditCard，shell → ShellCard，其余 → ToolLine），不再手写第二套映射。 */
-export function EntryLine({ entry, leaves, sessionId }: { entry: TxMessage; leaves: TranscriptLeaves; sessionId?: string }): JSX.Element {
+export function EntryLine({
+  entry,
+  leaves,
+  sessionId,
+  expansionScopeKey,
+}: {
+  entry: TxMessage;
+  leaves: TranscriptLeaves;
+  sessionId?: string;
+  expansionScopeKey?: string;
+}): JSX.Element {
   const { ThinkingBlock, EditCard, ShellCard, ToolLine } = leaves;
-  if (entry.kind === 'thinking') return <ThinkingBlock text={entry.text ?? ''} streaming={entry.streaming === true} createdAt={entry.createdAt} />;
+  if (entry.kind === 'thinking') {
+    return (
+      <ThinkingBlock
+        text={entry.text ?? ''}
+        streaming={entry.streaming === true}
+        createdAt={entry.createdAt}
+        scopeKey={expansionScopeKey}
+        msgId={entry.id}
+      />
+    );
+  }
   const msg = asToolCall(entry);
   const pres = toolPresentationOf(msg);
   if (pres === 'edit') return <EditCard msg={msg} sessionId={sessionId ?? ''} />;

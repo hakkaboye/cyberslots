@@ -245,7 +245,7 @@ export default function RaceArtifactSheet({
                 </button>
               </div>
             )}
-            <MdShell text={text} className="md-body text-[12.5px] leading-relaxed" onOpenFile={onOpenFile} />
+            <MdShell text={text} className="md-body text-[12.5px] leading-relaxed" onOpenFile={onOpenFile} onOpenFileRef={onOpenFile} />
           </>
         ) : failed ? (
           <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>

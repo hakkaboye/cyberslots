@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,14 +6,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
+import {
+  createTestLiveSession,
+  makeFakeEngineAdapter,
+} from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { setUserPricing } from '../../usage/pricing';
 import { log } from '../../log/logger';
 
 vi.mock('../../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
-import type { UsageLedgerEntry, UsageRow } from '../../usage/usageLedger';
+import { UsageLedger, type UsageLedgerEntry, type UsageRow } from '../../usage/usageLedger';
+import { InFlightTurnTracker } from './inFlightTurnTracker';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
 
 function makeMeta(over: Partial<SessionMeta> = {}): SessionMeta {
@@ -321,5 +325,248 @@ describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
       else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
       rmSync(aliasConfigDir, { recursive: true, force: true });
     }
+  });
+
+  it('uses O(1) indexed ledger lookups when UsageLedger is wired and preserves duplicate-id parity', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-usage-idx-'));
+    try {
+      const rbFile = join(dir, 'rollback.json');
+      const ckFile = join(dir, 'checkpoint.json');
+      const rollbackLedger = new UsageLedger(rbFile);
+      const checkpointLedger = new UsageLedger(ckFile);
+      await rollbackLedger.append('other', 'claude', [
+        { ts: 1_000, turnId: 1, calls: 1, input: 100, output: 10, cached: 0, model: 'claude-sonnet-4-5' },
+      ]);
+      const rbEntriesSpy = vi.spyOn(rollbackLedger, 'entries');
+      const rbAllSpy = vi.spyOn(rollbackLedger, 'getAllBySessionId');
+      const ckEntriesSpy = vi.spyOn(checkpointLedger, 'entries');
+      const ckAllSpy = vi.spyOn(checkpointLedger, 'getAllBySessionId');
+
+      const h = makeHarness();
+      (h.host as { usageRollbackLedger: UsageRuntimeHost['usageRollbackLedger'] }).usageRollbackLedger = rollbackLedger;
+      (h.host as { usageCheckpointLedger: UsageRuntimeHost['usageCheckpointLedger'] }).usageCheckpointLedger = checkpointLedger;
+
+      const res = h.coordinator.ownUsageCost('race-role-1');
+      expect(res).not.toBeNull();
+      expect(rbAllSpy).toHaveBeenCalledWith('race-role-1');
+      expect(ckAllSpy).toHaveBeenCalledWith('race-role-1');
+      expect(rbEntriesSpy).not.toHaveBeenCalled();
+      expect(ckEntriesSpy).not.toHaveBeenCalled();
+
+      // sessionMaxTurnId also uses O(1) indexed lookups
+      await checkpointLedger.append('race-role-1', 'claude', [
+        { ts: 2_000, turnId: 42, calls: 1, input: 10, output: 5, cached: 0, model: 'claude-sonnet-4-5' },
+      ]);
+      expect(h.coordinator.sessionMaxTurnId('race-role-1', { hasHistory: true, maxTurnId: 1 })).toBe(42);
+      expect(rbEntriesSpy).not.toHaveBeenCalled();
+      expect(ckEntriesSpy).not.toHaveBeenCalled();
+
+      // Duplicate-id rollback file: both entries are accounted for and cache invalidates when second entry changes
+      await checkpointLedger.removeTurns('race-role-1', [42]);
+      writeFileSync(
+        rbFile,
+        JSON.stringify([
+          {
+            sessionId: 'race-role-1',
+            engine: 'claude',
+            rows: [{ ts: 1_100, turnId: 2, calls: 1, input: 1_000, output: 100, cached: 0, model: 'claude-sonnet-4-5' }],
+          },
+          {
+            sessionId: 'race-role-1',
+            engine: 'claude',
+            rows: [{ ts: 1_200, turnId: 3, calls: 1, input: 2_000, output: 200, cached: 0, model: 'claude-sonnet-4-5' }],
+          },
+        ]),
+        'utf8',
+      );
+      rollbackLedger.resetForTest();
+      const dup1 = h.coordinator.ownUsageCost('race-role-1')!;
+      expect(dup1.rows.calls).toBe(4); // live(2) + dupA(1) + dupB(1)
+
+      writeFileSync(
+        rbFile,
+        JSON.stringify([
+          {
+            sessionId: 'race-role-1',
+            engine: 'claude',
+            rows: [{ ts: 1_100, turnId: 2, calls: 1, input: 1_000, output: 100, cached: 0, model: 'claude-sonnet-4-5' }],
+          },
+          {
+            sessionId: 'race-role-1',
+            engine: 'claude',
+            rows: [{ ts: 1_200, turnId: 3, calls: 2, input: 5_000, output: 500, cached: 0, model: 'claude-sonnet-4-5' }],
+          },
+        ]),
+        'utf8',
+      );
+      rollbackLedger.resetForTest();
+      const dup2 = h.coordinator.ownUsageCost('race-role-1')!;
+      expect(dup2.rows.calls).toBe(5);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('batches multi-session checkpoints via appendBatch while keeping single-session append and phantom_suspect detection', () => {
+    const h = makeHarness();
+    const appendSpy = vi.fn(async () => undefined);
+    const appendBatchSpy = vi.fn(async () => undefined);
+    (h.host as { usageCheckpointLedger: UsageRuntimeHost['usageCheckpointLedger'] }).usageCheckpointLedger = {
+      entries: () => [],
+      append: appendSpy,
+      appendBatch: appendBatchSpy,
+      removeTurns: vi.fn(async () => undefined),
+    };
+
+    const s1 = createTestLiveSession(makeMeta({ id: 's1', engine: 'dsh' }), {
+      adapter: makeFakeEngineAdapter({
+        snapshotInFlightUsage: () => ({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 5, apiCalls: 1 }),
+      }),
+    });
+    const s2 = createTestLiveSession(makeMeta({ id: 's2', engine: 'omp' }), {
+      adapter: makeFakeEngineAdapter({
+        snapshotInFlightUsage: () => ({ inputTokens: 200, outputTokens: 40, cachedInputTokens: 0, apiCalls: 2 }),
+      }),
+    });
+    h.host.sessions.set('s1', s1);
+    h.host.sessions.set('s2', s2);
+
+    // Single in-flight session -> calls append(), not appendBatch()
+    h.host.inFlightTurn.set('s1', { turnId: 1, rawTurnId: 1, adapterEpoch: 0, engine: 'dsh', model: 'deepseek-chat' });
+    h.coordinator.sweepUsageCheckpoints();
+    expect(appendSpy).toHaveBeenCalledTimes(1);
+    expect(appendBatchSpy).not.toHaveBeenCalled();
+
+    // Two in-flight sessions -> calls appendBatch() once and still detects phantom_suspect on matching quintuple
+    appendSpy.mockClear();
+    vi.mocked(log.warn).mockClear();
+    h.host.inFlightTurn.set('s1', { turnId: 2, rawTurnId: 2, adapterEpoch: 0, engine: 'dsh', model: 'deepseek-chat' });
+    h.host.inFlightTurn.set('s2', { turnId: 1, rawTurnId: 1, adapterEpoch: 0, engine: 'omp', model: 'deepseek-chat' });
+    h.coordinator.sweepUsageCheckpoints();
+    expect(appendSpy).not.toHaveBeenCalled();
+    expect(appendBatchSpy).toHaveBeenCalledTimes(1);
+    expect(appendBatchSpy).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({ sessionId: 's1', engine: 'dsh', rows: [expect.objectContaining({ turnId: 2, input: 100 })] }),
+        expect.objectContaining({ sessionId: 's2', engine: 'omp', rows: [expect.objectContaining({ turnId: 1, input: 200 })] }),
+      ],
+      expect.objectContaining({ merge: true, onError: expect.any(Function) }),
+    );
+    expect(log.warn).toHaveBeenCalledWith(
+      'usage',
+      'checkpoint.phantom_suspect',
+      expect.objectContaining({ sessionId: 's1', turnId: 2, matchedTurnId: 1, input: 100 }),
+    );
+
+    // checkpointAllInFlight with 2 sessions also batches via appendBatch() and clears inFlightTurn
+    appendBatchSpy.mockClear();
+    h.coordinator.checkpointAllInFlight();
+    expect(appendBatchSpy).toHaveBeenCalledTimes(1);
+    expect(h.host.inFlightTurn.size).toBe(0);
+
+    // Fallback when ledger omits optional appendBatch
+    appendSpy.mockClear();
+    (h.host as { usageCheckpointLedger: UsageRuntimeHost['usageCheckpointLedger'] }).usageCheckpointLedger = {
+      entries: () => [],
+      append: appendSpy,
+      removeTurns: vi.fn(async () => undefined),
+    };
+    h.host.inFlightTurn.set('s1', { turnId: 3, rawTurnId: 3, adapterEpoch: 0, engine: 'dsh', model: 'deepseek-chat' });
+    h.host.inFlightTurn.set('s2', { turnId: 2, rawTurnId: 2, adapterEpoch: 0, engine: 'omp', model: 'deepseek-chat' });
+    h.coordinator.checkpointAllInFlight();
+    expect(appendSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('rolls back lastWritten on appendBatch failure, isolates throwing adapters, and batches multi-slot checkpointInFlightUsage', async () => {
+    const h = makeHarness();
+    let failNextWrite = true;
+    const appendSpy = vi.fn(async () => undefined);
+    const appendBatchSpy = vi.fn(
+      async (_items: unknown, opts?: { merge?: boolean; onError?: (err: unknown) => void }) => {
+        if (failNextWrite) {
+          failNextWrite = false;
+          opts?.onError?.(new Error('disk full'));
+        }
+      },
+    );
+    (h.host as { usageCheckpointLedger: UsageRuntimeHost['usageCheckpointLedger'] }).usageCheckpointLedger = {
+      entries: () => [],
+      append: appendSpy,
+      appendBatch: appendBatchSpy,
+      removeTurns: vi.fn(async () => undefined),
+    };
+
+    const s1 = createTestLiveSession(makeMeta({ id: 's1', engine: 'dsh' }), {
+      adapter: makeFakeEngineAdapter({
+        snapshotInFlightUsage: () => ({ inputTokens: 100, outputTokens: 20, cachedInputTokens: 0, apiCalls: 1 }),
+      }),
+    });
+    const s2 = createTestLiveSession(makeMeta({ id: 's2', engine: 'omp' }), {
+      adapter: makeFakeEngineAdapter({
+        snapshotInFlightUsage: () => {
+          throw new Error('adapter crashed');
+        },
+      }),
+    });
+    const s3 = createTestLiveSession(makeMeta({ id: 's3', engine: 'claude' }), {
+      adapter: makeFakeEngineAdapter({
+        snapshotInFlightUsage: () => ({ inputTokens: 50, outputTokens: 10, cachedInputTokens: 0, apiCalls: 1 }),
+      }),
+    });
+    h.host.sessions.set('s1', s1);
+    h.host.sessions.set('s2', s2);
+    h.host.sessions.set('s3', s3);
+
+    h.host.inFlightTurn.set('s1', { turnId: 1, rawTurnId: 1, adapterEpoch: 0, engine: 'dsh', model: 'deepseek-chat' });
+    h.host.inFlightTurn.set('s2', { turnId: 1, rawTurnId: 1, adapterEpoch: 0, engine: 'omp', model: 'deepseek-chat' });
+    h.host.inFlightTurn.set('s3', { turnId: 1, rawTurnId: 1, adapterEpoch: 0, engine: 'claude', model: 'claude-sonnet' });
+
+    // s2 throws -> isolated; s1 + s3 batch written, write fails -> onError rolls back lastWritten so next sweep retries
+    h.coordinator.sweepUsageCheckpoints();
+    await Promise.resolve();
+    expect(appendBatchSpy).toHaveBeenCalledTimes(1);
+    expect(h.host.inFlightTurn.get('s1')?.lastWritten).toBeUndefined();
+    expect(h.host.inFlightTurn.get('s3')?.lastWritten).toBeUndefined();
+
+    // Next sweep retries identical snapshots and succeeds -> lastWritten persists, third sweep dedupes
+    h.coordinator.sweepUsageCheckpoints();
+    await Promise.resolve();
+    expect(appendBatchSpy).toHaveBeenCalledTimes(2);
+    expect(h.host.inFlightTurn.get('s1')?.lastWritten).toBeDefined();
+    expect(h.host.inFlightTurn.get('s3')?.lastWritten).toBeDefined();
+
+    h.coordinator.sweepUsageCheckpoints();
+    expect(appendBatchSpy).toHaveBeenCalledTimes(2);
+
+    // checkpointInFlightUsage with 2 slots on same session batches via appendBatch
+    appendBatchSpy.mockClear();
+    appendSpy.mockClear();
+    const tracker = new InFlightTurnTracker();
+    (h.host as { inFlightTurn: UsageRuntimeHost['inFlightTurn'] }).inFlightTurn = tracker;
+    const multiSlotAdapter = makeFakeEngineAdapter({
+      snapshotInFlightUsage: (rawTurnId) => ({
+        inputTokens: rawTurnId === 10 ? 111 : 222,
+        outputTokens: 10,
+        cachedInputTokens: 0,
+        apiCalls: 1,
+      }),
+    });
+    tracker.upsertSlot('s1', {
+      turnId: 10,
+      rawTurnId: 10,
+      adapterEpoch: 0,
+      engine: 'dsh',
+      model: 'deepseek-chat',
+    });
+    tracker.upsertSlot('s1', {
+      turnId: 11,
+      rawTurnId: 11,
+      adapterEpoch: 0,
+      engine: 'dsh',
+      model: 'deepseek-chat',
+    });
+    h.coordinator.checkpointInFlightUsage('s1', multiSlotAdapter);
+    expect(appendBatchSpy).toHaveBeenCalledTimes(1);
+    expect(appendSpy).not.toHaveBeenCalled();
   });
 });

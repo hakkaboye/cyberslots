@@ -97,6 +97,7 @@ function MessageItem({
   conclusionText,
   turnCost,
   turnMetrics,
+  promptMessageId,
   historicalPreSwitch,
 }: {
   msg: UnifiedMessage;
@@ -106,6 +107,8 @@ function MessageItem({
   turnCost?: TurnUsageCost;
   /** 该 turn_end 的单回合过程指标（@shared/usageSummary.summarizeTurnMetrics 产出）。 */
   turnMetrics?: TurnMetrics;
+  /** 主会话 work 模式下该 turn_end 对应的首个用户提问 ID。 */
+  promptMessageId?: string;
   historicalPreSwitch?: boolean;
 }): JSX.Element | null {
   switch (msg.kind) {
@@ -169,7 +172,16 @@ function MessageItem({
     }
 
     case 'thinking':
-      return <ThinkingBlock text={msg.text} streaming={msg.streaming} createdAt={msg.createdAt} durationMs={msg.durationMs} />;
+      return (
+        <ThinkingBlock
+          scopeKey={sessionId}
+          msgId={msg.id}
+          text={msg.text}
+          streaming={msg.streaming}
+          createdAt={msg.createdAt}
+          durationMs={msg.durationMs}
+        />
+      );
 
     case 'tool_call':
       return <ToolCallItem msg={msg} sessionId={sessionId} />;
@@ -189,7 +201,16 @@ function MessageItem({
       return <ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />;
 
     case 'turn_end':
-      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} turnMetrics={turnMetrics} />;
+      return (
+        <TurnStats
+          msg={msg}
+          sessionId={sessionId}
+          conclusionText={conclusionText ?? ''}
+          turnCost={turnCost}
+          turnMetrics={turnMetrics}
+          promptMessageId={promptMessageId}
+        />
+      );
 
     case 'system':
       return <SystemMessageItem msg={msg} sessionId={sessionId} />;
@@ -239,6 +260,7 @@ const MessageItemMemo = memo(
     prev.conclusionText === next.conclusionText &&
     prev.turnCost === next.turnCost &&
     prev.turnMetrics === next.turnMetrics &&
+    prev.promptMessageId === next.promptMessageId &&
     prev.historicalPreSwitch === next.historicalPreSwitch,
 );
 export default MessageItemMemo;

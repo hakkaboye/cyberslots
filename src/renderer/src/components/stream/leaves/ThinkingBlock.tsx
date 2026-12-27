@@ -14,6 +14,7 @@ import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
 
 import { fmtElapsed as fmtDuration } from '@shared/format';
 import { thinkingPreview } from '@shared/thinkingPreview';
+import { useStreamExpansion } from '@shared-ui/hooks/useStreamExpansion';
 
 import { RowIconSlot } from '../../RowIconSlot';
 import { ThinkingRevealWindow } from '../../ThinkingRevealWindow';
@@ -27,6 +28,8 @@ export function ThinkingBlock({
   durationMs,
   expanded,
   onExpandedChange,
+  scopeKey,
+  msgId,
 }: {
   text: string;
   streaming: boolean;
@@ -35,13 +38,20 @@ export function ThinkingBlock({
   /** 受控展开态（ToolSummary 用）：由父级跨 active 边界持有，避免子树卸载丢用户选择。 */
   expanded?: boolean;
   onExpandedChange?: (open: boolean) => void;
+  /** 非受控独立思考块的跨会话现场作用域与消息 ID（缺省时退回组件局部态）。 */
+  scopeKey?: string;
+  msgId?: string;
 }): JSX.Element {
   const fold = useFoldDefaults();
   const controlled = expanded !== undefined;
   // 标准档默认折叠（含流式中）；详细过程档默认展开 —— 但**用户点过的节点永远听用户的**
   // （`userOpen ?? defaults`），展开后也不随流式结束自动合拢（旧行为「结束复位 userOpen →
   // 自动折叠」会打断用户正在阅读的正文）。
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [userOpen, setUserOpen] = useStreamExpansion(
+    controlled ? undefined : scopeKey,
+    'thinking',
+    controlled ? undefined : msgId,
+  );
   const open = controlled ? expanded : userOpen ?? fold.thinkingOpen;
   // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
   const preview = useMemo(() => (open ? '' : thinkingPreview(text, streaming)), [open, text, streaming]);

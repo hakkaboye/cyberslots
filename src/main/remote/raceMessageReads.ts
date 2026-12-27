@@ -4,6 +4,7 @@ import type { SessionManager } from '../engine/SessionManager';
 import type { UnifiedMessage } from '@shared/types';
 import { RemoteError } from './deviceRegistry';
 import { raceRoleMessages } from './raceProjection';
+import { resolveTailRefreshedSlice, type TailMessagesResult } from './sessionMessageReads';
 
 export function assertRaceMessageVisible(sessions: SessionManager, sessionId: string, messageId: string): void {
   const visible = raceRoleMessages(sessions, sessionId).messages;
@@ -16,7 +17,7 @@ export function readRaceMessages(
   params: Record<string, unknown>,
   lang: 'zh' | 'en',
   project: (messages: UnifiedMessage[], lang: 'zh' | 'en') => RemoteMessage[],
-): { total: number; items: RemoteMessage[] } {
+): TailMessagesResult {
   let offset = 0;
   if (params.offset !== undefined) {
     if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) throw new RemoteError(-32602, 'invalid_params: offset');
@@ -28,6 +29,15 @@ export function readRaceMessages(
     limit = params.limit;
   }
   const { messages: all } = raceRoleMessages(sessions, sessionId);
-  const items = params.tail === true ? all.slice(-limit) : all.slice(offset, offset + limit);
+  if (params.tail === true) {
+    const tailRaw = all.slice(-limit);
+    const refreshSlice = resolveTailRefreshedSlice(all, tailRaw, params, lang, project);
+    return {
+      total: all.length,
+      items: project(tailRaw, lang),
+      ...(refreshSlice ?? {}),
+    };
+  }
+  const items = all.slice(offset, offset + limit);
   return { total: all.length, items: project(items, lang) };
 }

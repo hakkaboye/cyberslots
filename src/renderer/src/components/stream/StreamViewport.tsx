@@ -39,6 +39,7 @@ export interface StreamViewportProps {
   showList?: boolean;
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
+  allowTurnChanges?: boolean;
   prependBefore?: ReactNode;
   emptyContent?: ReactNode;
   wrapList?: (list: ReactNode) => ReactNode;
@@ -61,6 +62,7 @@ export function StreamViewport({
   showList,
   fetchTurnCosts = true,
   disableTranscriptHost = false,
+  allowTurnChanges = false,
   prependBefore,
   emptyContent,
   wrapList,
@@ -124,6 +126,7 @@ export function StreamViewport({
       messages={messages}
       fetchTurnCosts={fetchTurnCosts}
       disableTranscriptHost={disableTranscriptHost}
+      allowTurnChanges={allowTurnChanges}
     />
   ) : null;
 

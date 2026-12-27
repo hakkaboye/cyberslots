@@ -15,6 +15,7 @@ import { L } from '../i18n';
 import { captureAgentTabImpl, noteAgentScreencastCommand, type AgentCaptureOptions } from './webAgentCapture';
 export type { AgentCaptureOptions } from './webAgentCapture';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
+import { ByteWatermarkGate, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET } from './netBuffer';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
 import {
@@ -98,6 +99,7 @@ export class WebAgentBridgeHost {
   private readonly captureDiag = new Map<string, BuiltinCaptureDiagnostics>();
   private readonly lastNewTabFailure = new Map<string, AgentNewTabFailure>();
   private readonly newTabSeqBySession = new Map<string, number>();
+  private readonly globalBodyGate = new ByteWatermarkGate(GLOBAL_NET_BODY_BUDGET);
   private newTabSeq = 0;
   private isoSeq = 0;
   private readonly pendingScreencastStarts = new WeakMap<WebTab, number>();
@@ -232,6 +234,7 @@ export class WebAgentBridgeHost {
     this.newTabSeqBySession.clear();
     for (const timer of this.reattachTimers.values()) clearTimeout(timer);
     this.reattachTimers.clear();
+    this.globalBodyGate.reset();
   }
 
   agentCaptureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined {
@@ -1047,6 +1050,7 @@ export class WebAgentBridgeHost {
         clearNetBuffers(tab);
       }
       tab.debugPending.network = [];
+      this.globalBodyGate.reset();
     }
     if (tab.debugWatch && tab.id === g.activeTabId) {
       this.env.send(IPC.webDebugEvent, {
@@ -1281,6 +1285,7 @@ export class WebAgentBridgeHost {
     tab.netErrorEntries = [];
     tab.recentConsoleFingerprints?.clear();
     clearNetBuffers(tab);
+    this.globalBodyGate.reset();
     tab.debugPending = { console: [], network: [] };
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
     this.env.send(IPC.webDebugEvent, {
@@ -1295,7 +1300,13 @@ export class WebAgentBridgeHost {
   }
 
   private trimGlobalBodies(tab: WebTab): void {
-    trimGlobalGroupsNetBodies(this.env.groups.values(), tab);
+    trimGlobalGroupsNetBodies(
+      this.env.groups.values(),
+      tab,
+      GLOBAL_NET_BODY_BUDGET,
+      GLOBAL_NET_BODY_TARGET,
+      this.globalBodyGate,
+    );
   }
 
   debugDrawerToggle(sessionId: string): void {

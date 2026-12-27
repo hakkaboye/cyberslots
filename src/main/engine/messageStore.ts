@@ -36,6 +36,7 @@ import { PERF_BUDGETS, PERF_SLOW_OPS_PER_WINDOW, PERF_THROTTLE_MS, perfLoggingEn
 import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
+import { noteMainActivity } from '../system/mainActivity';
 import { reportPersistError, writeJsonArrayStringsAtomic } from '../util/atomicFile';
 import {
   AUTO_SNAPSHOT_MIN_DELAY_MS,
@@ -1957,6 +1958,7 @@ export class MessageStore {
     meta?: SnapshotWriteMeta,
     precomputed?: SnapshotPrecomputed,
   ): Promise<void> {
+    noteMainActivity('store:snapshot');
     mkdirSync(this.dir(), { recursive: true });
     const t0 = performance.now();
     let itemsJson: readonly string[];

@@ -16,6 +16,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetAllRightPanelMemoryForTest } from '../store/rightPanelMemoryStore';
+import { selectIsDashboardActive } from '../store/shellRoute';
 import { resetPromoteSidechatStateForTest } from '../store/chatStoreSessionActions';
 import {
   buildStorePatchForRemovedSessions,
@@ -34,7 +36,6 @@ class FakeResizeObserver {
   unobserve(): void {}
   disconnect(): void {}
 }
-globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
 
 function makeSession(id: string, extra: Partial<SessionMeta> = {}): SessionMeta {
   return {
@@ -55,9 +56,12 @@ function makeSession(id: string, extra: Partial<SessionMeta> = {}): SessionMeta 
 }
 
 const roots: Root[] = [];
+let prevCyberslots: typeof window.cyberslots | undefined;
 
 describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
   beforeEach(() => {
+    prevCyberslots = window.cyberslots;
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
     document.body.innerHTML = '';
     window.cyberslots = new Proxy(
       {
@@ -126,13 +130,28 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
 
   afterEach(async () => {
     resetPromoteSidechatStateForTest();
-    useChatStore.setState({ promotingSidechats: {}, sidechats: {}, rightPanels: {} });
+    resetAllRightPanelMemoryForTest();
     for (const r of roots.splice(0)) {
       await act(async () => {
         r.unmount();
       });
     }
     document.body.innerHTML = '';
+    useChatStore.setState({
+      activeSessionId: null,
+      homeView: 'new-session',
+      shellView: null,
+      sessions: [],
+      settings: null,
+      ui: {},
+      promotingSidechats: {},
+      sidechats: {},
+      rightPanels: {},
+    });
+    if (prevCyberslots === undefined) delete (window as { cyberslots?: unknown }).cyberslots;
+    else window.cyberslots = prevCyberslots;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it.each([
@@ -480,7 +499,7 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
     window.cyberslots = { ...prevBridge, sessionPromoteSidechat } as never;
     const promoted = makeSession('promoted-r6', { parentId: MAIN_ID, sidechat: undefined, status: 'closed' });
     useChatStore.setState({
-      homeView: 'new-session',
+      homeView: 'dashboard',
       sessions: [
         makeSession(MAIN_ID, { status: 'idle' }),
         makeSession(SIDE_ID, { sidechat: true, parentId: MAIN_ID, forkSeedCount: 0 }),
@@ -511,11 +530,12 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
       expect(patch.promotingSidechats).toEqual({});
       disposeRemovedSessionsEffects([SIDE_ID], snap, [MAIN_ID]);
 
-      // 2) 重新发起在途请求（应生成全新 opId），期间用户打开总控台 -> 完成时不劫持导航，但会话正常入库
+      // 2) 重新发起在途请求（应生成全新 opId），期间用户真正进入总控台（activeSessionId=null, homeView='dashboard'）-> 完成时不劫持导航，但会话正常入库
       const p2 = useChatStore.getState().promoteSidechat(SIDE_ID);
       const secondOpId = sessionPromoteSidechat.mock.calls[1]![1];
       expect(secondOpId).not.toBe(firstOpId);
-      useChatStore.setState({ homeView: 'dashboard' });
+      useChatStore.setState({ activeSessionId: null, homeView: 'dashboard' });
+      expect(selectIsDashboardActive(useChatStore.getState())).toBe(true);
       resolveInflight(promoted);
       const created = await p2;
       expect(created?.id).toBe('promoted-r6');
@@ -523,11 +543,12 @@ describe('SideChatPanel 横向边距与主对话同轴对齐契约', () => {
       expect(closeNavigationOverlays).not.toHaveBeenCalled();
       expect(selectSession).not.toHaveBeenCalled();
       expect(requestSidebarReveal).not.toHaveBeenCalled();
-      expect(useChatStore.getState().homeView).toBe('dashboard');
+      expect(selectIsDashboardActive(useChatStore.getState())).toBe(true);
     } finally {
       window.cyberslots = prevBridge;
       useChatStore.setState({
-        homeView: 'new-session',
+        activeSessionId: MAIN_ID,
+        homeView: 'dashboard',
         closeNavigationOverlays: prevCloseOverlays,
         selectSession: prevSelect,
         requestSidebarReveal: prevReveal,

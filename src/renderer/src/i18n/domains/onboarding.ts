@@ -6,7 +6,7 @@
 import { railsOnboardingEn, railsOnboardingZh } from '@shared/i18n/railsOnboarding';
 export const zh = {
   ...railsOnboardingZh,
-  onboardingTitle: "欢迎来到赛博老虎机",
+  onboardingTitle: "欢迎来到 CyberSlots",
   onboardingSubtitle: "把 Claude Code、Codex、Kimi Code、opencode 等主流 AI 编码智能体装进同一个桌面 —— 会话、赛马、远控、浏览器与电脑操作都在这里。",
   onboardingEngineSection: "第一步 · 确认引擎就绪",
   onboardingEngineChecking: "探测中…",

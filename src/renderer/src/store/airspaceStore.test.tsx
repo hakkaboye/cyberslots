@@ -106,7 +106,8 @@ function flags(container: HTMLDivElement): { hidden: string; overlay: string } {
 beforeEach(() => {
   act(() => {
     useAirspaceStore.getState().clear();
-    useChatStore.setState({ activeSessionId: null, rightPanels: {}, webViews: {} });
+    useRaceStore.setState({ activeRaceId: null });
+    useChatStore.setState({ activeSessionId: null, shellView: null, rightPanels: {}, webViews: {} });
   });
 });
 
@@ -119,7 +120,8 @@ afterEach(async () => {
   document.body.innerHTML = '';
   act(() => {
     useAirspaceStore.getState().clear();
-    useChatStore.setState({ activeSessionId: null, rightPanels: {}, webViews: {} });
+    useRaceStore.setState({ activeRaceId: null });
+    useChatStore.setState({ activeSessionId: null, shellView: null, rightPanels: {}, webViews: {} });
   });
 });
 
@@ -190,8 +192,17 @@ describe('useAirspaceHidden / useAirspaceOverlayActive', () => {
     const container = await mount(<LayerProbe active kind="view" source="view.settings" />);
     const probe = container.querySelector('[data-layer-hidden]') as HTMLElement;
     expect(probe.dataset.layerHidden).toBe('1');
+    expect(useAirspaceStore.getState().reasons.size).toBe(1);
 
     const root = roots[0]!;
+    await act(async () => root.render(<LayerProbe active={false} kind="view" source="view.settings" />));
+    expect(probe.dataset.layerHidden).toBe('0');
+    expect(useAirspaceStore.getState().reasons.size).toBe(0);
+
+    await act(async () => root.render(<LayerProbe active kind="view" source="view.settings" />));
+    expect(probe.dataset.layerHidden).toBe('1');
+    expect(useAirspaceStore.getState().reasons.size).toBe(1);
+
     await act(async () => root.unmount());
     roots.splice(0, 1);
     expect(useAirspaceStore.getState().reasons.size).toBe(0);

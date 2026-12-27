@@ -13,14 +13,18 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { resolveShellCardCommand } from '@shared/shellCardCommand';
 import { fmtDurationShort } from '@shared/format';
 import { parseShellBackgroundReceipt, resolveShellBackgroundState } from '@shared/shellBackground';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { thinkingPreview } from '@shared/thinkingPreview';
+import { useStreamExpansion, useStreamExpansionScope } from '@shared-ui/hooks/useStreamExpansion';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
+import { useSessionCwd } from '../hooks/useSessionCwd';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { useSessionId } from './sessionScope';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { BrandSpinner } from './BrandSpinner';
 import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from './RowIconSlot';
@@ -223,9 +227,15 @@ export function ThinkingBlock({
   const { text, streaming, createdAt, durationMs } = msg;
   const fold = useFoldDefaults();
   const controlled = expanded !== undefined;
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const sessionId = useSessionId();
+  const scopeKey = useStreamExpansionScope(sessionId);
+  const [userOpen, setUserOpen] = useStreamExpansion(
+    controlled ? undefined : scopeKey,
+    'thinking',
+    controlled ? undefined : msg.id,
+  );
   // 标准档默认折叠（含流式中）；详细过程档默认展开。用户点击即听用户的，
-  // 展开后不随流式结束复位。
+  // 展开后不随流式结束复位；跨会话保留现场。
   const open = controlled ? expanded : userOpen ?? fold.thinkingOpen;
   // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
   const preview = useMemo(() => (open ? '' : thinkingPreview(text ?? '', streaming === true)), [open, text, streaming]);
@@ -295,9 +305,10 @@ export function ThinkingBlock({
  *  单独成行时（`CollapsedRow`）。 */
 export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?: boolean; repeat?: number }): JSX.Element {
   const t = useT();
+  const cwd = useSessionCwd();
   const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
-  const { verb, object } = toolLabel(msg);
+  const { verb, object } = toolLabel(msg, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   return (
     <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
@@ -358,6 +369,7 @@ export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?
  *  （`SnapshotRun` 用它把被折叠的每条快照逐条渲染成 ToolLine）。 */
 export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?: number; children?: ReactNode }): JSX.Element {
   const t = useT();
+  const cwd = useSessionCwd();
   const [open, setOpen] = useState(false);
   // 正文取回失败（detailDeferred 且 ensure() 返回 false）：行尾占位，点按重试。
   const [bodyError, setBodyError] = useState(false);
@@ -379,7 +391,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   useEffect(() => {
     if (rawDetail) setBodyError(false);
   }, [rawDetail]);
-  const { verb, object } = toolLabel({ ...msg, detail: rawDetail });
+  const { verb, object } = toolLabel({ ...msg, detail: rawDetail }, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
   const canExpand = hasCustomBody || hasBody(effDetail, msg.detailDeferred) || msg.bgFallbackSettled === true;
@@ -507,10 +519,12 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
  *  契约 51：严禁叠加 card-sweep 导致底边重影变粗。 */
 export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
+  const cwd = useSessionCwd();
   const { isCopied, copy } = useCopyFeedback();
   // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开（内部 max-h 内滚不变）。
   const fold = useFoldDefaults();
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const [showRawCmd, setShowRawCmd] = useState(false);
   const open = userOpen ?? fold.cardOpen;
   const fallbackSettled = msg.bgFallbackSettled === true;
   const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
@@ -530,6 +544,11 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const bgReceipt = useMemo(() => parseShellBackgroundReceipt(out), [out]);
   // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出；缺省时回落回执里的描述命令。
   const cmd = rawCmd ?? bgReceipt.descriptionCommand;
+  // 双端同源视图模型：严格匹配当前会话 cwd 且未包装时隐藏冗余 `cd <cwd>` 前缀；复制恒走原文，支持一键切回查看原文。
+  const { displayTitle, canHideCd, displayedCommand: displayedCmd } = useMemo(
+    () => resolveShellCardCommand(msg, cmd, cwd, showRawCmd),
+    [msg, cmd, cwd, showRawCmd],
+  );
   const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
   const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
   const expandable =
@@ -636,7 +655,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <div className="flex min-h-5 items-center gap-2">
               {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（U5/U6），不得同元素混用 overflow-* */}
               <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium leading-[1.2] text-ink">
-                {msg.title}
+                {displayTitle}
               </span>
               {expandable && (
                 <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
@@ -684,7 +703,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
               overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
           <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
-            {msg.title}
+            {displayTitle}
           </span>
           {statusNode}
           {expandable && (
@@ -734,9 +753,26 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
             <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-                Command
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                  Command
+                </span>
+                {canHideCd && (
+                  <button
+                    type="button"
+                    data-shell-toggle-raw-cmd
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      haptics.impact('light');
+                      setShowRawCmd((v) => !v);
+                    }}
+                    className="text-[10px] leading-none active:opacity-70"
+                    style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}
+                  >
+                    {showRawCmd ? t('shellHideRaw') : t('shellShowRaw')}
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={(e) => {
@@ -755,7 +791,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 className="max-h-36 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 scroll-quiet"
                 style={{ color: 'var(--ink)', overflowWrap: 'anywhere' }}
               >
-                {cmd}
+                {displayedCmd}
               </pre>
             </div>
           </div>

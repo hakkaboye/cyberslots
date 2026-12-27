@@ -20,6 +20,7 @@ export const PI_MANIFEST = {
   permissionModes: ['default'],
   permissionSwitchEffect: 'none',
   modelSwitchEffect: 'hot',
+  effortSwitchEffect: 'hot',
   modelCatalogSource: 'pi-probe',
   effortStrategy: 'pi-runtime-or-catalog',
   effortControl: 'pill-follow-default',

@@ -199,7 +199,7 @@ async function settleRollbackOutcome(
     invalidateEngineConfigVersionCache();
     clearPiCatalog();
     invalidateSelfCheckCache();
-    emitMetadataInvalidated('cli-update-done');
+    emitMetadataInvalidated('cli-update-done', { engines: [engine] });
     // Restored binaries (e.g. Gatekeeper cold-start on macOS) can fail the first probe; warm with a retry
     // and clear any transient failure cache so post-rollback reload never sticks on unknown version.
     let restored = await probeCurrentSafe(deps, engine);
@@ -768,7 +768,7 @@ async function runEngineCliUpdateCore(
       invalidateEngineConfigVersionCache();
       clearPiCatalog();
       invalidateSelfCheckCache();
-      emitMetadataInvalidated('cli-update-done');
+      emitMetadataInvalidated('cli-update-done', { engines: [engine] });
       const after = await deps.readCurrent(engine);
       if (plan!.from && !after) {
         const detail = enginePlugin(engine)?.cliSpec?.versionError?.();
@@ -1004,7 +1004,7 @@ async function runEngineCliUpdateCore(
       invalidateAllCliVersionProbes();
       invalidateEngineConfigVersionCache();
       invalidateSelfCheckCache();
-      emitMetadataInvalidated('cli-update-done');
+      emitMetadataInvalidated('cli-update-done', { engines: [engine] });
     }
   }
 }

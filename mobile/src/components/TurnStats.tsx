@@ -1,4 +1,5 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
@@ -6,15 +7,23 @@ import { findWorkedTargetIndex, renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import type { TurnMetrics } from '@shared/usageSummary';
+import {
+  resolveWorkedExpansionId,
+  useStreamExpansion,
+  useStreamExpansionScope,
+} from '@shared-ui/hooks/useStreamExpansion';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
-import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
+import type { RemoteMessage, RemoteTurnUsageCost, TurnChangesResult, TurnChangeFile, TurnChangesStatus } from '../rpc/protocol';
+import { rpcErrorMessage } from '../rpc/errors';
+import { client } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { getJumpTargetForSession, subscribeJumpTarget } from '../services/jumpLockSignal';
 import { useSessionId } from './sessionScope';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
+import { TurnChangesList } from './TurnChangesList';
 import { Collapsible, Ic } from './activityLeaves';
 import { useFoldDefaults } from './streamContext';
 
@@ -168,36 +177,86 @@ function workedChildKey(it: RenderItem): string {
 }
 
 /** 已结束回合的过程折叠行；items 可递归嵌套任务链阶段。 */
-export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
+export function WorkedForRow({
+  workedKey,
+  anchorId,
+  durationMs,
+  stageCount,
+  items,
+  renderItem,
+}: {
+  workedKey?: string;
+  anchorId?: string;
+  durationMs?: number;
+  stageCount?: number;
+  items: RenderItem[];
+  renderItem: (it: RenderItem) => JSX.Element;
+}): JSX.Element {
   const sessionId = useSessionId();
+  const scopeKey = useStreamExpansionScope(sessionId);
   const getSessionJumpTarget = useCallback(() => getJumpTargetForSession(sessionId), [sessionId]);
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getSessionJumpTarget, () => null);
   const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
-  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中仍强制展开（契约 725）。
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中以局部瞬态展开
+  // （不写穿跨会话缓存，守住契约 725 与 746）；跨会话保留现场。
   const { workedOpen } = useFoldDefaults();
-  const [userOpen, setUserOpen] = useState<boolean | null>(() => (targetIndex >= 0 ? true : null));
-  const open = userOpen ?? workedOpen;
+  const lastItemId = useMemo(() => {
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const ids = renderItemIds(items[i]!);
+      if (ids.length > 0) return ids[ids.length - 1];
+    }
+    return undefined;
+  }, [items]);
+  const expansionItemId = resolveWorkedExpansionId(workedKey, stageCount, lastItemId, anchorId);
+  const [userOpen, setUserOpen] = useStreamExpansion(scopeKey, 'worked', expansionItemId);
+  const baseOpen = userOpen ?? workedOpen;
+  const identity = `${scopeKey}\u0000${expansionItemId ?? ''}`;
+  const [locateOpen, setLocateOpen] = useState(() => targetIndex >= 0 && !baseOpen);
+  const open = locateOpen || baseOpen;
   // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
   const { start, showEarlier, revealIndex } = useTailWindow(
     items.length,
     undefined,
     targetIndex >= 0 ? targetIndex : null,
   );
-  const lastJumpNonceRef = useRef<number | null>(jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null);
+  const lastJumpGuardRef = useRef<{ identity: string; nonce: number | null }>({
+    identity,
+    nonce: jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null,
+  });
   useLayoutEffect(() => {
-    if (!jumpTarget || targetIndex < 0) return;
-    if (lastJumpNonceRef.current !== jumpTarget.nonce) {
-      lastJumpNonceRef.current = jumpTarget.nonce;
-      setUserOpen(true);
+    const prev = lastJumpGuardRef.current;
+    if (prev.identity !== identity) {
+      lastJumpGuardRef.current = {
+        identity,
+        nonce: jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null,
+      };
+      setLocateOpen(targetIndex >= 0 && !baseOpen);
+      if (targetIndex >= 0 && targetIndex < start) revealIndex(targetIndex);
+      return;
+    }
+    if (baseOpen) setLocateOpen(false);
+    if (!jumpTarget || targetIndex < 0) {
+      lastJumpGuardRef.current.nonce = null;
+      return;
+    }
+    if (prev.nonce !== jumpTarget.nonce) {
+      lastJumpGuardRef.current.nonce = jumpTarget.nonce;
+      if (!baseOpen) setLocateOpen(true);
     }
     if (targetIndex < start) revealIndex(targetIndex);
-  }, [jumpTarget, targetIndex, start, revealIndex]);
+  }, [identity, jumpTarget, targetIndex, start, revealIndex, baseOpen]);
   return (
     <div>
       <button
         onClick={() => {
           haptics.impact('light');
-          setUserOpen(!open);
+          const next = !open;
+          if (!next && locateOpen && userOpen === null && !workedOpen) {
+            setLocateOpen(false);
+            return;
+          }
+          setLocateOpen(false);
+          setUserOpen(next);
         }}
         className="flex items-center gap-2 py-0.5 text-left text-[13px]"
         style={{ color: 'var(--ink-faint)' }}
@@ -240,6 +299,72 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
   );
 }
 
+const VALID_TURN_CHANGES_STATUS = new Set<TurnChangesStatus>([
+  'ok',
+  'no-record',
+  'no-snapshot',
+  'expired',
+  'shadow-disabled',
+  'unsettled',
+]);
+
+function normalizeTurnChangesResult(raw: unknown, fallbackMessageId: string): TurnChangesResult {
+  if (!raw || typeof raw !== 'object') {
+    return { status: 'no-snapshot', messageId: fallbackMessageId, files: [], totalAdds: 0, totalDels: 0 };
+  }
+  const r = raw as Record<string, unknown>;
+  const status = typeof r.status === 'string' && VALID_TURN_CHANGES_STATUS.has(r.status as TurnChangesStatus)
+    ? (r.status as TurnChangesStatus)
+    : 'no-snapshot';
+  if (!Array.isArray(r.files)) {
+    return { status: 'no-snapshot', messageId: fallbackMessageId, files: [], totalAdds: 0, totalDels: 0 };
+  }
+  const files: TurnChangeFile[] = [];
+  for (const item of r.files) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Record<string, unknown>;
+    if (typeof f.path !== 'string' || !f.path || typeof f.name !== 'string') continue;
+    const adds = typeof f.adds === 'number' && Number.isFinite(f.adds) ? f.adds : 0;
+    const dels = typeof f.dels === 'number' && Number.isFinite(f.dels) ? f.dels : 0;
+    const fileStatus =
+      f.status === 'added' || f.status === 'modified' || f.status === 'deleted' ? f.status : 'modified';
+    files.push({
+      path: f.path,
+      name: f.name,
+      adds,
+      dels,
+      status: fileStatus,
+      tracked: typeof f.tracked === 'boolean' ? f.tracked : true,
+      diffable: typeof f.diffable === 'boolean' ? f.diffable : false,
+      ...(typeof f.root === 'string' ? { root: f.root } : {}),
+      ...(f.confidence === 'confirmed' || f.confidence === 'suspected' || f.confidence === 'legacy'
+        ? { confidence: f.confidence }
+        : {}),
+      ...(typeof f.verified === 'boolean' ? { verified: f.verified } : {}),
+      ...(f.netNoop === true ? { netNoop: true } : {}),
+    });
+  }
+  return {
+    status,
+    messageId: typeof r.messageId === 'string' && r.messageId ? r.messageId : fallbackMessageId,
+    files,
+    totalAdds: typeof r.totalAdds === 'number' && Number.isFinite(r.totalAdds) ? r.totalAdds : 0,
+    totalDels: typeof r.totalDels === 'number' && Number.isFinite(r.totalDels) ? r.totalDels : 0,
+    ...(r.sharedTurn === true ? { sharedTurn: true } : {}),
+    ...(r.unsettled === true ? { unsettled: true } : {}),
+    ...(r.hasLinkedExcluded === true ? { hasLinkedExcluded: true } : {}),
+    ...(r.hasUnattributedSubTurns === true ? { hasUnattributedSubTurns: true } : {}),
+    ...(r.unverifiedTurn === true ? { unverifiedTurn: true } : {}),
+    ...(r.degradedReason === 'too-many-turns' ||
+    r.degradedReason === 'no-turn-seq' ||
+    r.degradedReason === 'transient-shadow-error' ||
+    r.degradedReason === 'legacy-no-stats' ||
+    r.degradedReason === 'multi-record-gap'
+      ? { degradedReason: r.degradedReason }
+      : {}),
+  };
+}
+
 /** 回合结束统计行（同桌面 TurnStats 口径）：复制结论/回答 + 信息卡 + ↑↓·t/s·用时。
  *  移动端自适应：若单行放得下则整行展示；若放不下换行，则将 token 统计独立换至第二行。 */
 export function TurnStats({
@@ -250,6 +375,8 @@ export function TurnStats({
   sessionModelId,
   metrics,
   turnCost,
+  promptMessageId,
+  onOpenTurnChangeDiff,
   onToast,
 }: {
   msg: Extract<RemoteMessage, { kind: 'turn_end' }>;
@@ -262,12 +389,21 @@ export function TurnStats({
   metrics?: TurnMetrics;
   /** 本回合预估费用（主进程 session.turnUsageCosts 算价；缺省 = 不渲染费用行）。 */
   turnCost?: RemoteTurnUsageCost;
+  /** 主会话 work 模式下该 turn_end 对应的首个用户提问 ID（懒加载本轮文件变更）。 */
+  promptMessageId?: string;
+  onOpenTurnChangeDiff?: (target: { messageId: string; path: string }) => void;
   onToast: (s: string) => void;
 }): JSX.Element | null {
   const t = useT();
+  const sessionId = useSessionId();
   // 复制反馈统一走 useCopyFeedback；两个反馈态（正文 / 结论）用 key 区分。
   const { isCopied, copy: copyToClipboard } = useCopyFeedback();
   const [infoOpen, setInfoOpen] = useState(false);
+  const [changesOpen, setChangesOpen] = useState(false);
+  const [changesLoading, setChangesLoading] = useState(false);
+  const [changesError, setChangesError] = useState<string | null>(null);
+  const [changesResult, setChangesResult] = useState<TurnChangesResult | null>(null);
+  const fetchGenRef = useRef(0);
   const [wrapTokens, setWrapTokens] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const metaRef = useRef<HTMLDivElement>(null);
@@ -320,9 +456,64 @@ export function TurnStats({
     return () => window.removeEventListener('resize', check);
   }, [tokenParts.join('|'), metaParts.join('|')]);
 
-  // 行内统计为空但仍有单回合指标/费用时照常渲染：ⓘ 信息卡是这些指标的唯一入口，
-  // 早退会让「无 token / 无用时」的回合看不到 tip。
-  if (metaParts.length === 0 && tokenParts.length === 0 && !metrics && !(turnCost && turnCost.cost > 0)) return null;
+  useEffect(() => {
+    fetchGenRef.current += 1;
+    setChangesOpen(false);
+    setChangesLoading(false);
+    setChangesError(null);
+    setChangesResult(null);
+  }, [sessionId, promptMessageId]);
+
+  const loadTurnChanges = useCallback((): void => {
+    if (!sessionId || !promptMessageId) return;
+    const gen = ++fetchGenRef.current;
+    setChangesLoading(true);
+    setChangesError(null);
+    client
+      .call<TurnChangesResult | null>('session.turnChanges', { sessionId, messageId: promptMessageId }, 15_000)
+      .then((res) => {
+        if (gen !== fetchGenRef.current) return;
+        setChangesResult(normalizeTurnChangesResult(res, promptMessageId));
+      })
+      .catch((err) => {
+        if (gen !== fetchGenRef.current) return;
+        setChangesError(rpcErrorMessage(err, t('turnChangesError')));
+      })
+      .finally(() => {
+        if (gen === fetchGenRef.current) setChangesLoading(false);
+      });
+  }, [sessionId, promptMessageId, t]);
+
+  const handleToggleTurnChanges = (): void => {
+    if (!promptMessageId) return;
+    haptics.impact('light');
+    if (changesOpen) {
+      fetchGenRef.current += 1;
+      setChangesOpen(false);
+      setChangesLoading(false);
+      return;
+    }
+    setChangesOpen(true);
+    const shouldRefetch =
+      !changesResult ||
+      changesResult.status === 'unsettled' ||
+      changesResult.degradedReason === 'transient-shadow-error';
+    if (shouldRefetch && !changesLoading) loadTurnChanges();
+  };
+
+  const handleOpenTurnFile = (file: TurnChangeFile): void => {
+    if (!promptMessageId || !onOpenTurnChangeDiff) return;
+    onOpenTurnChangeDiff({ messageId: promptMessageId, path: file.path });
+  };
+
+  // 行内统计为空但仍有单回合指标/费用/本轮变更入口时照常渲染：ⓘ 信息卡是这些内容的唯一入口。
+  const rendered =
+    metaParts.length > 0 ||
+    tokenParts.length > 0 ||
+    Boolean(metrics) ||
+    Boolean(turnCost && turnCost.cost > 0) ||
+    Boolean(promptMessageId);
+  if (!rendered) return null;
 
   const copy = (text: string, tag: 'answer' | 'conclusion'): void => {
     void copyToClipboard(text, tag).then((ok) => {
@@ -434,6 +625,34 @@ export function TurnStats({
               </>
             )}
           </div>
+          {promptMessageId && (
+            <>
+              <button
+                type="button"
+                aria-expanded={changesOpen}
+                onClick={handleToggleTurnChanges}
+                className="mt-1.5 flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-1.5 text-[12px] text-ink-soft transition active:bg-bg-hover"
+              >
+                <span className="min-w-0 flex-1 truncate text-left">{t('turnChangesEntry')}</span>
+                {changesOpen ? (
+                  <ChevronDown size={14} className="shrink-0 opacity-70" />
+                ) : (
+                  <ChevronRight size={14} className="shrink-0 opacity-70" />
+                )}
+              </button>
+              {changesOpen && (
+                <div className="mt-1 max-h-[240px] overflow-y-auto overscroll-contain">
+                  <TurnChangesList
+                    loading={changesLoading}
+                    error={changesError}
+                    result={changesResult}
+                    onRetry={loadTurnChanges}
+                    onOpenFile={onOpenTurnChangeDiff ? handleOpenTurnFile : undefined}
+                  />
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
     </div>

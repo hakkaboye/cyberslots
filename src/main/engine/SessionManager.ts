@@ -49,6 +49,7 @@ import type {
 } from '@shared/types';
 import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SwitchProviderRequest, SwitchProviderResult } from '@shared/codexProvider';
+import type { EffortSwitchEffect } from '@shared/effortSwitchEffect';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
@@ -1750,7 +1751,13 @@ export class SessionManager implements SessionPort {
       settings: this.settings,
       sessions: this.sessions,
       setPlanMode: (id, active) => this.setPlanMode(id, active),
-      setEffort: (id, effort) => this.setEffort(id, effort),
+      setEffort: (id, effort) =>
+        this.setEffort(id, effort).then(
+          () => undefined,
+          (err) => {
+            log.warn('session', 'sidechat default effort set failed', { sessionId: id, effort }, err);
+          },
+        ),
     });
   }
 
@@ -1982,6 +1989,20 @@ export class SessionManager implements SessionPort {
    *  已归档会话只读：不提供回退预览。 */
   undoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null> {
     return this.lifecycleOpsCoordinator.undoPreview(sessionId, messageId);
+  }
+
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  turnChanges(sessionId: string, messageId: string): ReturnType<SessionLifecycleOpsCoordinator['turnChanges']> {
+    return this.lifecycleOpsCoordinator.turnChanges(sessionId, messageId);
+  }
+
+  /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
+  turnFileDiff(
+    sessionId: string,
+    messageId: string,
+    path: string,
+  ): ReturnType<SessionLifecycleOpsCoordinator['turnFileDiff']> {
+    return this.lifecycleOpsCoordinator.turnFileDiff(sessionId, messageId, path);
   }
 
   /** 查询主进程权威消息库中是否存在指定消息 ID。 */
@@ -2268,7 +2289,12 @@ export class SessionManager implements SessionPort {
               ) {
                 return;
               }
-              this.setEffort(id, effort);
+              return this.setEffort(id, effort).then(
+                () => undefined,
+                (err) => {
+                  log.warn('session', 'direct effort set failed', { sessionId: id, effort }, err);
+                },
+              );
             },
           },
           req,
@@ -2435,12 +2461,12 @@ export class SessionManager implements SessionPort {
     return resolveSubagentDefsForMeta(meta, this.settings.get());
   }
 
-  /** 持久化会话级思考深度（渲染层 picker/新建默认写入；null = 清除， 回落到引擎默认解析链）。 */
-  setEffort(sessionId: string, effort: string | null): void {
+  /** 持久化并按引擎能力热推会话级思考深度（null = 清除，回落到引擎默认解析链）；返回实际生效时机。 */
+  async setEffort(sessionId: string, effort: string | null): Promise<EffortSwitchEffect> {
     const effective = effort
       ? (this.clampAntigravityEffortForSession(sessionId, effort) ?? effort)
       : effort;
-    this.subagentCoordinator.setEffort(sessionId, effective);
+    return this.subagentCoordinator.setEffort(sessionId, effective);
   }
 
   /** 权限档写入口。 */

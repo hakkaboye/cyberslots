@@ -21,6 +21,8 @@ import { MOBILE_Z } from '../layers/zIndex';
 import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence';
 import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
+import { TurnChangeDiffSheet } from '../components/TurnChangeDiffSheet';
+import { activeTurnDiffFor, useMobileTurnPromptIds, type MobileTurnDiffTarget } from './session/mobileTurnChanges';
 import { useLinger } from '../hooks/useLinger';
 import { useSessionApproval } from '../hooks/useSessionApproval';
 import type {
@@ -98,6 +100,11 @@ import GoalStatusPill from '../components/GoalStatusPill';
 import { InterruptedResumePill, useInterruptedResumeView } from '../components/InterruptedResumePill';
 import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { Lightbox } from '../components/Lightbox';
+import {
+  ImageFileLightbox,
+  resolveImageFileTargetPath,
+  type ImageFileLightboxTarget,
+} from '../components/workspace/ImageFileLightbox';
 import { LiveScreenPill } from '../components/LiveScreenPill';
 import { OverlayScrollThumb } from '../components/OverlayScrollThumb';
 import PlanWidget from '../components/PlanWidget';
@@ -121,6 +128,7 @@ import { useLiveStreamMessages } from '../hooks/useLiveStream';
 import { translate, useI18nStore, useT } from '../i18n';
 import { findGapAnchorKey, hasOlderMessages, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import { useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
+import { runAfterBackInterceptSettled } from '../hooks/useBackIntercept';
 import { useMessageLightbox, useStableMessageKeys } from '../hooks/useMessageLightbox';
 import { SessionComposerFooter } from './session/SessionComposerFooter';
 import { SessionHeader } from './session/SessionHeader';
@@ -456,6 +464,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const { openLightbox, closeLightbox, lightboxProps } = useMessageLightbox(sessionId);
+  const [imageFileOpen, setImageFileOpen] = useState<ImageFileLightboxTarget | null>(null);
+  const imageFileNonceRef = useRef(0);
+  const cancelPendingOpenWorkspaceRef = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      cancelPendingOpenWorkspaceRef.current?.();
+      cancelPendingOpenWorkspaceRef.current = null;
+    },
+    [],
+  );
   const { noteIdAlias, resolveReactKey } = useStableMessageKeys(sessionId);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const { engines, enginesLoading, retryEngines } = useSessionEngines({
@@ -1044,6 +1062,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     lastQueueRef.current = nextQueue;
     prevQueueLenRef.current = nextQueue.length;
     closeLightbox();
+    cancelPendingOpenWorkspaceRef.current?.();
+    cancelPendingOpenWorkspaceRef.current = null;
+    setImageFileOpen(null);
+    setTurnDiffTarget(null);
     resetApprovalUI();
     resetSidechatOnSwitch();
   };
@@ -1507,6 +1529,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const turnTexts = useTurnTexts(messages);
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
+  const turnPromptIds = useMobileTurnPromptIds(session, msgWindow);
+  const [turnDiffTarget, setTurnDiffTarget] = useState<MobileTurnDiffTarget | null>(null);
+  const handleOpenTurnChangeDiff = useCallback(
+    (target: { messageId: string; path: string }) => setTurnDiffTarget({ sessionId, ...target }),
+    [sessionId],
+  );
+  const handleCloseTurnChangeDiff = useCallback(() => setTurnDiffTarget(null), []);
   const turnCosts = useTurnCosts(sessionId, messages);
   const preSwitchErrorIds = usePreSwitchErrorIds(messages);
 
@@ -1529,7 +1558,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return () => clearTimeout(timer);
   }, [session, listLoaded, sessionId]);
 
-  const canOpenFileRef = session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined;
+  const handleOpenFileRef = useCallback(
+    (path: string): void => {
+      cancelPendingOpenWorkspaceRef.current?.();
+      cancelPendingOpenWorkspaceRef.current = null;
+      const imgPath = resolveImageFileTargetPath(path);
+      if (imgPath) {
+        haptics.impact('light');
+        imageFileNonceRef.current += 1;
+        setImageFileOpen({ sessionId, path: imgPath, nonce: imageFileNonceRef.current });
+        return;
+      }
+      void openFileRefPreview(path);
+    },
+    [openFileRefPreview, sessionId],
+  );
+  const canOpenFileRef = session?.chatMode === 'work' && !effectiveArchivedView ? handleOpenFileRef : undefined;
+  const activeImageFileTarget =
+    imageFileOpen && imageFileOpen.sessionId === sessionId && !effectiveArchivedView ? imageFileOpen : null;
   const onBusyUndoClick = useCallback(() => showToast(translate('undoBusyToast')), [showToast]);
   const userPreviews = useCallback((id: string) => previews[id] ?? userImages[id], [previews, userImages]);
   const canUndo = !effectiveArchivedView && !busy && !undoing;
@@ -1591,6 +1637,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       turnTexts,
       turnConclusions,
       turnMetrics,
+      turnPromptIds,
+      onOpenTurnChangeDiff: handleOpenTurnChangeDiff,
       turnCosts,
       onToast: showToast,
       onOpenApproval: openApprovalFor,
@@ -1627,6 +1675,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       turnTexts,
       turnConclusions,
       turnMetrics,
+      turnPromptIds,
+      handleOpenTurnChangeDiff,
       turnCosts,
       preSwitchErrorIds,
       showToast,
@@ -1857,7 +1907,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           entries={changes}
           messages={messages}
           separator={separator}
-          onOpen={() => void openChangesSheet()}
+          onOpen={() => {
+            cancelPendingOpenWorkspaceRef.current?.();
+            cancelPendingOpenWorkspaceRef.current = null;
+            void openChangesSheet();
+          }}
         />
       ),
     },
@@ -1929,7 +1983,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const usedReactKeys = new Set<string>();
 
   return (
-    <div className="flex h-full flex-col">
+    <div data-testid="mobile-session-page" className="flex h-full flex-col">
       <SessionHeader
         session={session}
         dshModeLabel={dshModeLabel}
@@ -2329,6 +2383,29 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       />
 
       <Lightbox {...lightboxProps} />
+      <ImageFileLightbox
+        sessionId={sessionId}
+        target={activeImageFileTarget}
+        onClose={() => setImageFileOpen(null)}
+        onAddFileRef={addDraftFileRef}
+        onOpenInWorkspace={(resolvedPath) => {
+          setImageFileOpen(null);
+          cancelPendingOpenWorkspaceRef.current?.();
+          // 等待 Lightbox 虚拟历史回退落定后再开文件抽屉，避免与异步 getMeta / 1→N 返回栈竞争
+          cancelPendingOpenWorkspaceRef.current = runAfterBackInterceptSettled(
+            () => {
+              cancelPendingOpenWorkspaceRef.current = null;
+              void openFileRefPreview(resolvedPath);
+            },
+            { expectClose: true },
+          );
+        }}
+      />
+      <TurnChangeDiffSheet
+        sessionId={sessionId}
+        target={activeTurnDiffFor(turnDiffTarget, sessionId)}
+        onClose={handleCloseTurnChangeDiff}
+      />
       <SessionOverlays
         sessionId={sessionId}
         session={session}
@@ -2366,8 +2443,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         renaming={renaming}
         renameInputRef={renameInputRef}
         onSubmitRename={() => void submitRename()}
-        onOpenWorkspaceSheet={() => void openWorkspaceSheet()}
-        onOpenFilesSheet={() => void openFilesSheet()}
+        onOpenWorkspaceSheet={() => {
+          cancelPendingOpenWorkspaceRef.current?.();
+          cancelPendingOpenWorkspaceRef.current = null;
+          void openWorkspaceSheet();
+        }}
+        onOpenFilesSheet={() => {
+          cancelPendingOpenWorkspaceRef.current?.();
+          cancelPendingOpenWorkspaceRef.current = null;
+          void openFilesSheet();
+        }}
         setShowTerm={setShowTerm}
         setShowLive={setShowLive}
         onTogglePin={() => {

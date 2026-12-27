@@ -345,6 +345,8 @@ export interface MobileOnlyTranslations {
   shellBgReceiptEmpty: string;
   shellLogLabel: string;
   shellCopyLog: string;
+  shellShowRaw: string;
+  shellHideRaw: string;
   subagentDetached: string;
   subagentDetachedTip: string;
   subagentDetachedNote: string;
@@ -568,7 +570,6 @@ export interface MobileOnlyTranslations {
   catGeneral: string;
   catAppearance: string;
   catPermissions: string;
-  catContext: string;
   catEngines: string;
   catNotifications: string;
   catTools: string;
@@ -614,6 +615,7 @@ export interface MobileOnlyTranslations {
   verboseTranscriptHint: string;
   verboseTranscriptAllEngines: string;
   verboseTranscriptMasterCount: string;
+  htmlPreviewSection: string;
   htmlPreviewEnabled: string;
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;
@@ -764,7 +766,8 @@ export interface MobileOnlyTranslations {
   pushDeviceRemoveFailToast: string;
   syncingSettings: string;
   deviceInfo: string;
-  buildTime: string;
+  mobileVersion: string;
+  mobileBuildTime: string;
   checkUpdate: string;
   alreadyLatest: string;
   versionUpdateAvailable: string;
@@ -772,6 +775,9 @@ export interface MobileOnlyTranslations {
   updateLater: string;
   hostName: string;
   desktopVersion: string;
+  desktopBuildTime: string;
+  buildChannelLocal: string;
+  buildChannelRelease: string;
   protocolVersion: string;
   relayUrlText: string;
   deviceNameText: string;
@@ -1545,6 +1551,8 @@ export interface MobileOnlyTranslations {
   imagePrev: string;
   imageNext: string;
   imageCounter: string;
+  imageFullscreen: string;
+  openInWorkspaceFiles: string;
   loading: string;
   retry: string;
   success: string;
@@ -1742,6 +1750,9 @@ export interface MobileOnlyTranslations {
   antigravityQuotaStaleHint: string;
   antigravityRefreshAccount: string;
   antigravityAccountRefreshing: string;
+  antigravitySkipAutoSwitch: string;
+  antigravityResumeAutoSwitch: string;
+  antigravityManualOnlyBadge: string;
   antigravityAccountSearchPlaceholder: string;
   settingsToolXAgent: string;
   settingsToolXAgentHint: string;
@@ -1999,6 +2010,7 @@ export interface MobileOnlyTranslations {
   discardAndReload: string;
   keepMyChanges: string;
   binaryNoPreview: string;
+  imageTooLargePreview: string;
   unsavedTitle: string;
   unsavedBody: string;
   saveAndExit: string;

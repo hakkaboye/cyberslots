@@ -21,6 +21,7 @@ import { existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveDeployChannel } from './lib/buildChannel.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -106,16 +107,30 @@ if (!existsSync(mobileTscBin) && !existsSync(mobileTscBinWin)) {
 }
 
 // 1. 构建移动端
-console.log('==> [1/4] 执行移动端构建 (npm run build --prefix mobile)...');
-execSync('npm run build --prefix mobile', { cwd: ROOT, stdio: 'inherit' });
+// 构建来源口径（scripts/lib/buildChannel.mjs 单一真源）：
+//   缺省 local（本机源码部署）→ 手机端显示「本地构建」；
+//   `npm run deploy:all -- --channel=release` 或环境变量 `CS_BUILD_CHANNEL=release`
+//   → 部署从 Release tag/产物发出的公共 PWA 时显示「Release」。
+// 注意：本脚本只部署 PWA 到公共中继 VPS 与局域网静态目录，不改变桌面端主机自身的来源标。
+const buildEnv = {
+  ...process.env,
+  CS_BUILD_CHANNEL: resolveDeployChannel(cliArgs, process.env),
+};
+console.log(`==> [1/4] 执行移动端构建 (npm run build --prefix mobile, CS_BUILD_CHANNEL=${buildEnv.CS_BUILD_CHANNEL})...`);
+execSync('npm run build --prefix mobile', { cwd: ROOT, stdio: 'inherit', env: buildEnv });
 
 const verFile = path.join(ROOT, 'mobile', 'dist', 'version.json');
 const verData = existsSync(verFile) ? JSON.parse(readFileSync(verFile, 'utf8')) : {};
-console.log(`✓ 移动端构建完成，版本时间戳: ${verData.buildAt}\n`);
+if (verData.channel !== buildEnv.CS_BUILD_CHANNEL) {
+  throw new Error(`mobile/dist/version.json 构建来源对账失败：期望 ${buildEnv.CS_BUILD_CHANNEL}，实际 ${verData.channel}`);
+}
+console.log(`✓ 移动端构建完成，version=${verData.version} channel=${verData.channel} buildAt=${verData.buildAt}\n`);
 
 // 2. 部署至本地局域网
 console.log('==> [2/4] 部署至本地局域网 (deploy:lan)...');
-execSync('node scripts/deploy-lan.mjs', { cwd: ROOT, stdio: 'inherit' });
+// 必须显式传递 CS_BUILD_CHANNEL —— 否则 deploy-lan 内 mobile-guard 按缺省 local 判新鲜，
+// 会把刚构建的 channel=release 判成「channel ≠ local」再重建成 local！
+execSync('node scripts/deploy-lan.mjs', { cwd: ROOT, stdio: 'inherit', env: buildEnv });
 
 // 3. 部署至各个云端中继 VPS
 console.log('\n==> [3/4] 部署至云端中继 VPS...');

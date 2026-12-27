@@ -12,6 +12,7 @@ import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type Public
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, isEngineAvailable, listAvailableEngines } from '../engine/engineCatalogFacade';
 import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
+import { noteMainActivity } from '../system/mainActivity';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { assertHarnessRpcAllowed, beginHarnessIpc, endHarnessIpc, trackHarnessRpcResult } from '../devHarness/isolationPolicy';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
@@ -194,6 +195,7 @@ export class RpcHandler {
       assertHarnessRpcAllowed(method, params, { sanitizedSettingsPatch });
       const route = this.routes[method];
       if (!route) throw new RemoteError(-32601, 'method_not_found');
+      noteMainActivity(`rpc:${method}`);
       const result = await route(params, ctx);
       trackHarnessRpcResult(method, result);
       return result;
@@ -233,7 +235,7 @@ export class RpcHandler {
   applyHiddenModelsSideEffects(before: AppSettings | undefined, next: AppSettings): void {
     if (!before) return;
     if (!hiddenModelsChanged(before, next)) return;
-    invalidateEngineSettingsCatalog();
+    invalidateEngineSettingsCatalog({ invalidateConfigSnap: false });
     for (const meta of this.deps.sessions.list()) {
       if (isRemoteEventVisible(meta)) this.deps.service.pushRuntimeFor(meta.id);
     }

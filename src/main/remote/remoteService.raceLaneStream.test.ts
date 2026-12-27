@@ -159,7 +159,7 @@ describe('RemoteService 赛马泳道按需流式订阅与思考通道', () => {
 
     // 仅 r0:c1 订阅 racerA
     const subRes = await svc.rpc.handle('race.subscribeLane', { raceId: 'race-1', role: 'racerA' }, ctxFor('r0:c1'));
-    expect(subRes).toEqual({ ok: true, sessionId: 'sess-race-a' });
+    expect(subRes).toEqual({ ok: true, sessionId: 'sess-race-a', cwd: '/repo' });
 
     svc.ingestEngineEvents([
       env('sess-race-a', { type: 'thinking.delta', turnId: 2, text: '开始思考' }),
@@ -199,6 +199,7 @@ describe('RemoteService 赛马泳道按需流式订阅与思考通道', () => {
     expect(sub).toEqual({
       ok: true,
       sessionId: 'sess-race-a',
+      cwd: '/repo',
       stream: { turnId: 1, text: '已写前半段' },
     });
 
@@ -219,7 +220,7 @@ describe('RemoteService 赛马泳道按需流式订阅与思考通道', () => {
     const { svc, sent } = makeRaceHarness();
 
     const pre = await svc.rpc.handle('race.subscribeLane', { raceId: 'race-1', role: 'preJudge' }, ctxFor('r0:c1'));
-    expect(pre).toEqual({ ok: true, sessionId: 'sess-prejudge' });
+    expect(pre).toEqual({ ok: true, sessionId: 'sess-prejudge', cwd: '/repo' });
 
     // 隐藏态连接抑制流式帧并记入 dirtySessionIds
     svc.resume.setConnHidden('r0:c1', true);

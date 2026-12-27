@@ -31,6 +31,16 @@ import {
   useMobileSidechatPromoting,
 } from './sideChatPromote';
 import { RpcError } from '../rpc/client';
+import {
+  applyStoreTaskProgressReconcile,
+  canRunInvalidatedRefetch,
+  createTailSyncControlState,
+  resetTailSyncControlState,
+  runSessionTailRefreshSync,
+  shouldApplyInitialTail,
+  staleCutoffForAuthoritativeFetch,
+} from '../store/tailWindowSync';
+import { consumeClientSessionDirtyCutoff, readClientSessionDirtyCutoff } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import { getRuntimePushGen } from '../store/remoteRuntimePush';
@@ -81,19 +91,18 @@ import {
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import {
-  clampOlderPageToMinStart,
-  commitOlderSlice,
+  OLDER_ERROR_DELAY_MS,
   emptyWindow,
   findGapAnchorKey,
   hasOlderMessages,
   mergeTailWindow,
-  olderPageAnchorId,
   renderItemHeadId,
   renderItemMessageIds,
+  runSessionOlderPageLoad,
   sliceMessagesAfterSeed,
   type MessageWindow,
 } from '../pages/messageWindow';
-import { trackOlderTask } from '../pages/session/sessionScrollHelpers';
+import { isJumpScrollPrefetchLocked, trackOlderTask } from '../pages/session/sessionScrollHelpers';
 import { useSessionSharedRefs } from '../pages/session/sessionSharedRefs';
 import { useJumpLock } from '../pages/session/useJumpLock';
 import { useSessionScroll } from '../pages/session/useSessionScroll';
@@ -105,8 +114,6 @@ const REFETCH_DELAYS = [150, 1000, 3500];
 const REFRESH_TAIL = 140;
 /** 历史前插分页大小。 */
 const OLDER_CHUNK = 150;
-const OLDER_RACE_MAX_RETRIES = 2;
-const OLDER_FAIL_COOLDOWN_MS = 900;
 
 /** 触屏设备不拦截 Enter（虚拟键盘无 Shift，换行只能靠 Enter；同 SessionPage）。 */
 const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
@@ -167,6 +174,7 @@ export default function SideChatOverlay({
   const closingRef = useRef(false);
   if (!open) closingRef.current = true;
   const ladderEpochRef = useRef(0);
+  const tailSyncCtrlRef = useRef(createTailSyncControlState());
   const ladderAbortsRef = useRef<Set<() => void>>(new Set());
   const cancelRefetchLadder = useCallback((): void => {
     ladderEpochRef.current += 1;
@@ -183,6 +191,7 @@ export default function SideChatOverlay({
     closingRef.current = true;
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
+    resetTailSyncControlState(tailSyncCtrlRef.current);
     cancelRefetchLadder();
     refs.cancelJumpRef.current('hidden');
     setOpen(false);
@@ -533,16 +542,36 @@ export default function SideChatOverlay({
     endedTurnIdsRef.current.clear();
     metaReqSeqRef.current += 1;
     metaStateEpochRef.current += 1;
+    resetTailSyncControlState(tailSyncCtrlRef.current);
+    const initialDirtyCutoff = readClientSessionDirtyCutoff(client, sessionId);
+    const initialStaleBeforeMs = staleCutoffForAuthoritativeFetch(client, true, sessionId);
     void loadTailWindow(sessionId, REFRESH_TAIL)
       .then(async (r) => {
         if (!alive || !isOpAlive(sessionId, opGen)) return;
-        const curSt = useRemoteStore.getState();
-        if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
-        curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
-        await enqueueWindowUpdate((cur) =>
-          alive && isOpAlive(sessionId, opGen) && cur.sessionId === sessionId ? mergeTailWindow(cur, r.total, r.items) : null,
+        const committed = await enqueueWindowUpdate((cur) =>
+          alive &&
+          isOpAlive(sessionId, opGen) &&
+          cur.sessionId === sessionId &&
+          shouldApplyInitialTail(refs.tailLoadedRef.current, cur, r.total)
+            ? mergeTailWindow(cur, r.total, r.items)
+            : null,
         );
         if (!alive || !isOpAlive(sessionId, opGen)) return;
+        if (committed) {
+          const curSt = useRemoteStore.getState();
+          if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
+          curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
+          applyStoreTaskProgressReconcile(
+            useRemoteStore.setState,
+            sessionId,
+            r.items,
+            undefined,
+            initialStaleBeforeMs,
+          );
+          if (initialDirtyCutoff !== undefined) {
+            consumeClientSessionDirtyCutoff(client, sessionId, initialDirtyCutoff);
+          }
+        }
         refs.tailLoadedRef.current = true;
         setTailLoaded(true);
       })
@@ -556,6 +585,7 @@ export default function SideChatOverlay({
     pollMetaStatus(sessionId, { isStale: () => !alive || !isOpAlive(sessionId, opGen), onNotFound: notifyBranchDeleted });
     return () => {
       alive = false;
+      resetTailSyncControlState(tailSyncCtrlRef.current);
       cancelRefetchLadder();
       metaReqSeqRef.current += 1;
       metaStateEpochRef.current += 1;
@@ -572,45 +602,50 @@ export default function SideChatOverlay({
     setStartingState(branch.status === 'starting');
   }, [branch, setStartingState]);
 
-  /** 尾部刷新（invalidate/发送对账/回前台共用）：合并保留已前插历史，顺带对账乐观气泡。 */
+  /** 尾部刷新（invalidate/发送对账/回前台共用）：复用共享编排器，跳过父种子并按需拆批续拉与收敛 overlay。 */
   const refetch = useCallback(
     async (expectId?: string, opts?: { snapFloor?: boolean }): Promise<boolean> => {
       const targetSessionId = sessionId;
       const opGen = refs.sessionGenRef.current;
-      if (!isOpAlive(targetSessionId, opGen)) return false;
-      try {
-        const r = await loadTailWindow(targetSessionId, REFRESH_TAIL);
-        if (!isOpAlive(targetSessionId, opGen)) return false;
-        const curSt = useRemoteStore.getState();
-        const seedOpts = opts?.snapFloor ? { snapFloor: true } : undefined;
-        if (r.stream) curSt.seedStreamSnapshot?.(targetSessionId, r.stream, seedOpts);
-        curSt.reconcileThinkingSnapshot?.(targetSessionId, r.thinking, r.items, seedOpts);
-        await enqueueWindowUpdate((cur) =>
-          isOpAlive(targetSessionId, opGen) && cur.sessionId === targetSessionId
-            ? mergeTailWindow(cur, r.total, r.items)
-            : null,
-        );
-        if (!isOpAlive(targetSessionId, opGen)) return false;
-        refs.tailLoadedRef.current = true;
-        setTailLoaded(true);
-        if (expectId && r.items.some((m) => m.id === expectId)) {
-          setPending((p) => p.filter((x) => x.id !== expectId));
-          return true;
-        }
-        // 兜底：按文本+时间窗对账，防止双气泡；同步迁移 previews 与 React key 别名。
-        reconcilePendingUserItems(pendingRef.current, r.items, setPending, setPreviews, noteIdAlias);
-        return expectId == null;
-      } catch {
-        return false;
-      }
+      const fullRefresh = opts?.snapFloor === true;
+      return runSessionTailRefreshSync({
+        client,
+        sessionId: targetSessionId,
+        limit: REFRESH_TAIL,
+        fullRefresh,
+        coalesceWithFullHead: expectId == null,
+        allowDrain: expectId == null,
+        minStart: seed,
+        tailHint: REFRESH_TAIL,
+        control: tailSyncCtrlRef.current,
+        getWindow: () => refs.windowRef.current,
+        getState: () => useRemoteStore.getState(),
+        setState: useRemoteStore.setState,
+        isAlive: () => isOpAlive(targetSessionId, opGen),
+        enqueueWindowUpdate,
+        onPrimaryResult: (r, safeItems, effectiveFull) => {
+          const curSt = useRemoteStore.getState();
+          const seedOpts = effectiveFull ? { snapFloor: true } : undefined;
+          if (r.stream) curSt.seedStreamSnapshot?.(targetSessionId, r.stream, seedOpts);
+          curSt.reconcileThinkingSnapshot?.(targetSessionId, r.thinking, safeItems, seedOpts);
+          refs.tailLoadedRef.current = true;
+          setTailLoaded(true);
+          if (expectId && safeItems.some((m) => m.id === expectId)) {
+            setPending((p) => p.filter((x) => x.id !== expectId));
+            return true;
+          }
+          reconcilePendingUserItems(pendingRef.current, safeItems, setPending, setPreviews, noteIdAlias);
+          return expectId == null;
+        },
+      });
     },
-    [sessionId, enqueueWindowUpdate, refs, isOpAlive, noteIdAlias],
+    [sessionId, seed, enqueueWindowUpdate, refs, isOpAlive, noteIdAlias],
   );
   refs.refetchRef.current = refetch;
 
-  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次（同 SessionPage）。
+  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次（同 SessionPage；隐藏态跳过后台空跑）。
   useEffect(() => {
-    if (invalidated === 0 || closingRef.current) return;
+    if (!canRunInvalidatedRefetch(invalidated, closingRef.current)) return;
     let alive = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const run = async (): Promise<void> => {
@@ -621,7 +656,7 @@ export default function SideChatOverlay({
             r();
           }, delay);
         });
-        if (!alive || !mountedRef.current || closingRef.current) return;
+        if (!alive || !mountedRef.current || !canRunInvalidatedRefetch(1, closingRef.current)) return;
         if (await refetch()) return;
       }
     };
@@ -638,7 +673,7 @@ export default function SideChatOverlay({
   // 回前台与断线重连对账：锁屏/隐藏期间流式增量被跳过且 turnEnded 可能丢失，
   // 恢复后立即补拉尾窗（snapFloor 越过历史前缀）、runtime 与最新运行态。
   const syncSidechatState = useCallback((): void => {
-    if (!isOpAlive(sessionId, refs.sessionGenRef.current)) return;
+    if (!isOpAlive(sessionId, refs.sessionGenRef.current) || tailSyncCtrlRef.current.fullHeadPromise) return;
     const targetSessionId = sessionId;
     const opGen = refs.sessionGenRef.current;
     const isStaleSync = (): boolean => !isOpAlive(targetSessionId, opGen);
@@ -658,6 +693,13 @@ export default function SideChatOverlay({
   useForeground(() => {
     if (useRemoteStore.getState().connState === 'ready') syncSidechatState();
   });
+
+  // 前台 stale 断线重连触发 onRefresh 时，对当前已加载分支同步做一次权威对账。
+  useEffect(() => {
+    return client.onRefresh(() => {
+      if (canRunInvalidatedRefetch(refs.tailLoadedRef.current ? 1 : 0, closingRef.current)) syncSidechatState();
+    });
+  }, [refs, syncSidechatState]);
 
   const prevConnStateRef = useRef(connState);
   useEffect(() => {
@@ -744,117 +786,58 @@ export default function SideChatOverlay({
     (opts: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' } = {}): Promise<void> => {
       const opGen = refs.sessionGenRef.current;
       if (!isOpAlive(sessionId, opGen)) return Promise.resolve();
-      const manual = opts.manual === true;
-      if (manual) clearOlderRetry();
       return trackOlderTask(
         refs.olderInFlightRef,
-        (async () => {
-          const initialSnap = refs.windowRef.current;
-          if (
-            !isOpAlive(sessionId, opGen) ||
-            refs.loadingOlderRef.current ||
-            initialSnap.sessionId !== sessionId ||
-            !hasOlderMessages(initialSnap, seed)
-          ) {
-            return;
-          }
-          if (opts.trigger === 'scroll' && !manual) {
-            if (refs.jumpLockRef.current.active) return;
-            if (performance.now() < refs.olderRetryCooldownUntilRef.current) return;
-          }
-          refs.loadingOlderRef.current = true;
-          setLoadingOlder(true);
-          let failed = false;
-          let loadedAny = false;
-          try {
-            for (let raceAttempt = 0; raceAttempt <= OLDER_RACE_MAX_RETRIES; raceAttempt++) {
-              const snap = refs.windowRef.current;
-              if (!isOpAlive(sessionId, opGen) || snap.sessionId !== sessionId || !hasOlderMessages(snap, seed)) {
-                break;
-              }
-              const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
-              // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见 OLDER_PAGE_MAX_WITH_ANCHOR）。
-              const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
-              const fetchStart = gap ? Math.max(seed, gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
-              const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
-              if (limit <= 0) break;
-              const anchorId = olderPageAnchorId(snap);
-              const rawPage = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
-              if (!isOpAlive(sessionId, opGen)) return;
-              if (rawPage?.anchorMissing) {
-                const resynced = await refetch();
-                if (!isOpAlive(sessionId, opGen)) return;
-                if (resynced) {
-                  loadedAny = true;
-                  if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-                  break;
-                }
-                failed = true;
-                break;
-              }
-              // 锚点对不上 / 短页 / 无锚点时的 total 不符：丢弃本批并进入冷却。
-              if (!rawPage) {
-                failed = true;
-                break;
-              }
-              const page = clampOlderPageToMinStart(rawPage, seed);
-              if (page.items.length > 0) learnPageBytes(sessionId, page.items.length, page.items);
-              const ok = await refs.scrollCallbacksRef.current.waitForScrollIdleBeforePrepend(
-                opGen,
-                snap,
-                fetchStart,
-                page.items,
-                page.start,
-              );
-              if (!ok) {
-                if (!isOpAlive(sessionId, opGen) || refs.windowRef.current.sessionId !== sessionId) return;
-                if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-                failed = true;
-                break;
-              }
-              if (!isOpAlive(sessionId, opGen)) return;
-              const commit = await commitOlderSlice({
-                enqueueWindowUpdate,
-                snap,
-                fetchStart,
-                items: page.items,
-                pageTotal: page.total,
-                resolvedStart: page.start,
-                minStart: seed,
-                sessionId,
-                beforeApply: () => {
-                  refs.scrollCallbacksRef.current.capturePrependAnchor(gap ? refs.gapAnchorKeyRef.current : null, !!gap);
-                  refs.windowCommitPinRef.current = refs.scrollCallbacksRef.current.shouldPinWindowCommit();
-                },
-              });
-              if (!isOpAlive(sessionId, opGen)) return;
-              if (commit.outcome === 'applied' || commit.outcome === 'satisfied') {
-                clearOlderRetry();
-                loadedAny = true;
-                break;
-              }
-              if (raceAttempt < OLDER_RACE_MAX_RETRIES && hasOlderMessages(refs.windowRef.current, seed)) continue;
-              failed = true;
-              break;
-            }
-          } catch {
-            failed = true; /* 静默：滚到顶/点击可再触发 */
-          } finally {
-            if (isOpAlive(sessionId, opGen)) {
-              if (failed && !loadedAny) {
-                refs.olderFailStreakRef.current += 1;
-                refs.olderRetryCooldownUntilRef.current =
-                  performance.now() +
-                  Math.min(8_000, OLDER_FAIL_COOLDOWN_MS * Math.pow(2, Math.min(3, refs.olderFailStreakRef.current - 1)));
-              }
-              refs.loadingOlderRef.current = false;
-              setLoadingOlder(false);
-            }
-          }
-        })(),
+        runSessionOlderPageLoad({
+          opts: { ...opts, auto: false },
+          sessionId,
+          minStart: seed,
+          isOpActive: () => isOpAlive(sessionId, opGen),
+          getWindow: () => refs.windowRef.current,
+          isLoading: () => refs.loadingOlderRef.current,
+          startLoading: () => {
+            refs.loadingOlderRef.current = true;
+            setLoadingOlder(true);
+            refs.prependSnapRef.current = null;
+          },
+          setLoading: (loading) => {
+            refs.loadingOlderRef.current = loading;
+            setLoadingOlder(loading);
+          },
+          clearAutoTimer: () => undefined,
+          failRefs: {
+            failStreakRef: refs.olderFailStreakRef,
+            cooldownUntilRef: refs.olderRetryCooldownUntilRef,
+          },
+          isJumpLocked: () => refs.jumpLockRef.current.active,
+          onJumpLockedPending: () => undefined,
+          isJumpScrollPrefetchLocked: () => isJumpScrollPrefetchLocked(refs.jumpLockRef.current),
+          onJumpScrollPrefetchPending: () => {
+            refs.pendingScrollOlderLoadRef.current = true;
+          },
+          // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见 OLDER_PAGE_MAX_WITH_ANCHOR）。
+          getPageLimit: () => Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR),
+          fetchPage: (fetchStart, limit, anchorId, expectedTotal) =>
+            fetchOlderPage(sessionId, fetchStart, limit, anchorId, expectedTotal),
+          onFetched: (items) => learnPageBytes(sessionId, items.length, items),
+          onAnchorMissing: () => refetch(),
+          waitForIdle: (snap, fetchStart, items, resolvedStart) =>
+            refs.scrollCallbacksRef.current.waitForScrollIdleBeforePrepend(opGen, snap, fetchStart, items, resolvedStart),
+          enqueueWindowUpdate,
+          beforeApply: (hasGap) => {
+            refs.scrollCallbacksRef.current.capturePrependAnchor(hasGap ? refs.gapAnchorKeyRef.current : null, hasGap);
+            refs.windowCommitPinRef.current = refs.scrollCallbacksRef.current.shouldPinWindowCommit();
+          },
+          onAppliedItems: () => undefined,
+          isVisible: () => false,
+          autoNextDelayMs: 0,
+          autoErrorDelayMs: OLDER_ERROR_DELAY_MS,
+          queueAutoLoad: () => undefined,
+          onSingleScrollRetry: () => undefined,
+        }),
       );
     },
-    [sessionId, seed, refetch, enqueueWindowUpdate, refs, clearOlderRetry, isOpAlive],
+    [sessionId, seed, refetch, enqueueWindowUpdate, refs, isOpAlive],
   );
 
   // ── 发送 / 停止（迷你 doSend：图片走 session.send attachments；4009 busy 只提示不转队列）──

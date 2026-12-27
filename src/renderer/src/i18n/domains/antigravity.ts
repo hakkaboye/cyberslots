@@ -95,6 +95,9 @@ export const zh = {
   antigravityQuotaStaleHint: "24 小时内缓存读数（仅供参考，不阻断切号）；点击刷新可查实时额度",
   antigravityRefreshAccount: "刷新此账号额度",
   antigravityAccountRefreshing: "查询中…",
+  antigravitySkipAutoSwitch: "自动切号时略过（仅手动切换）",
+  antigravityResumeAutoSwitch: "恢复参与自动切号",
+  antigravityManualOnlyBadge: "仅手动",
 } as const;
 
 export const en: Record<keyof typeof zh, string> = {
@@ -193,4 +196,7 @@ export const en: Record<keyof typeof zh, string> = {
   antigravityQuotaStaleHint: "Cached within 24h for reference (does not lock switching); tap refresh for live quota",
   antigravityRefreshAccount: "Refresh this account",
   antigravityAccountRefreshing: "Refreshing…",
+  antigravitySkipAutoSwitch: "Skip in auto-switch (manual only)",
+  antigravityResumeAutoSwitch: "Include in auto-switch",
+  antigravityManualOnlyBadge: "Manual",
 } as const;

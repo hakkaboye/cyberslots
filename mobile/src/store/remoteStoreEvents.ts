@@ -39,7 +39,12 @@ import { clearRuntimeSwarmOnUndo, shouldClearSwarmDismiss } from './remoteRuntim
 import { archivedPatchFor, mergeVisibleSessions, upsertSession } from './sessionListReconcile';
 import { applyStreamChunk, type StreamBufferEntry } from './streamBuffer';
 import { remoteSyncGate, type PullToken } from './syncRequestGate';
-import { applyTaskProgressEvent, applyToolActivityEvent, pruneTaskProgressForSession } from './taskProgressOverlay';
+import {
+  applyTaskProgressEvent,
+  applyToolActivityEvent,
+  pruneTaskProgressBefore,
+  pruneTaskProgressForSession,
+} from './taskProgressOverlay';
 import type { RemoteStore } from './remoteStore';
 
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
@@ -143,6 +148,15 @@ function abortRefreshTokens(tokens?: RefreshAllSyncTokens): void {
   if (tokens.notifications) remoteSyncGate.abortPull(tokens.notifications);
   if (tokens.crons) remoteSyncGate.abortPull(tokens.crons);
   if (tokens.settings) remoteSyncGate.abortPull(tokens.settings);
+}
+
+/** 按 `remoteSyncGate.getResetGen()` 绑定的宿主 `producerEpoch` 观察状态，单次消费 `gateEpochChangedAt` 防时钟回拨误剪与二次活连接换代被遮蔽（契约 638）。 */
+let observedProducerEpochState:
+  | { resetGen: number; epoch?: string; appliedGateEpochChangedAt: number }
+  | undefined;
+
+export function resetObservedProducerEpoch(): void {
+  observedProducerEpochState = undefined;
 }
 
 /** 归并 `refreshAll` 的六路并发行情并生成安全 store patch（过期 refreshAll 整体让位；仅 session.list 被并发 refreshSessions 抢先时只让位 sessions，其余四域照常按各自同步车道落地）。 */
@@ -256,8 +270,43 @@ export function resolveRefreshAllPatch(
     remoteSyncGate.abortPull(toks.settings);
   }
 
+  const curResetGen = remoteSyncGate.getResetGen();
+  if (observedProducerEpochState && observedProducerEpochState.resetGen !== curResetGen) {
+    observedProducerEpochState = undefined;
+  }
+  const syncEpoch = sR.ok && typeof sR.sync?.producerEpoch === 'string' && sR.sync.producerEpoch
+    ? sR.sync.producerEpoch
+    : undefined;
+  const gateEpochChangedAt = remoteSyncGate.getEpochChangedAt();
+  const prevAppliedGateAt = observedProducerEpochState?.appliedGateEpochChangedAt ?? 0;
+  const freshGateCutoff = gateEpochChangedAt > prevAppliedGateAt ? gateEpochChangedAt : 0;
+  const observedHostRestart =
+    Boolean(syncEpoch) &&
+    observedProducerEpochState?.epoch !== undefined &&
+    observedProducerEpochState.epoch !== syncEpoch;
+  if (syncEpoch || freshGateCutoff > 0) {
+    observedProducerEpochState = {
+      resetGen: curResetGen,
+      epoch: syncEpoch ?? remoteSyncGate.getAuthoritativeEpoch() ?? observedProducerEpochState?.epoch,
+      appliedGateEpochChangedAt: Math.max(prevAppliedGateAt, gateEpochChangedAt),
+    };
+  }
+  // 宿主重启/热重置换代清理：单次消费权威换代水位，并与活连接观测到的 producerEpoch 换代取最大值，
+  // 既防止首次换代水位永久遮蔽后续活连接 resetEpoch，又避免时钟回拨后常规 refreshAll 反复误剪。
+  const observedCutoff = observedHostRestart
+    ? (remoteSyncGate.getPullStartedAt(toks?.sessions) ?? Date.now())
+    : 0;
+  const hostRestartCutoff = Math.max(freshGateCutoff, observedCutoff);
+  const prunedTaskProgress =
+    hostRestartCutoff > 0
+      ? pruneTaskProgressBefore(current.taskProgressByKey, hostRestartCutoff)
+      : current.taskProgressByKey;
+  const taskProgressPatch =
+    prunedTaskProgress !== current.taskProgressByKey ? { taskProgressByKey: prunedTaskProgress } : {};
+
   const basePatch: Partial<RemoteStore> = {
     ...archivedPatch,
+    ...taskProgressPatch,
     ...(approvalsApplied ? { approvals: safeApprovals } : {}),
     ...(notificationsApplied ? { notifications: safeNotifications } : {}),
     ...(cronsApplied ? { crons: safeCrons } : {}),

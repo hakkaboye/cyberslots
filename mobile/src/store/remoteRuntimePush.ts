@@ -7,15 +7,19 @@
 
 import { advanceEnvelopeCursor, type EnvelopeCursor } from '@shared/envelopeSequence';
 import { mergeRemoteRuntimeView } from '@shared/remoteRuntimePatch';
+import { clearStreamExpansion } from '@shared-ui/hooks/streamExpansionStore';
 
 import type { SessionRuntimeView } from '../rpc/protocol';
+import { resetSessionListReconcileState } from './sessionListReconcile';
 
 const runtimeCursors = new Map<string, EnvelopeCursor>();
 
-/** 在切换 host / 重置配对 / 取消配对时清空移动端运行时推送游标。 */
+/** 在切换 host / 重置配对 / 取消配对时清空移动端运行时推送游标与对话流展开缓存。 */
 export function resetMobileRuntimeCursors(): void {
   runtimeCursors.clear();
   runtimePushGen.clear();
+  clearStreamExpansion();
+  resetSessionListReconcileState();
 }
 
 const runtimePushGen = new Map<string, number>();

@@ -12,6 +12,7 @@ import type { SubagentTranscriptEntry } from '@shared/types';
 import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
 import { mergeSubagentTranscript } from '@shared/messageFold';
 import type {
+  RemoteMessage,
   RemoteTaskCardView,
   RemoteTaskProgressEvent,
   RemoteToolActivity,
@@ -141,19 +142,13 @@ export function applyTaskProgressEvent(
 
   const key = taskProgressKey(sid, mid);
   const prev = curMap[key];
-  if (
-    prev !== undefined &&
-    prev.runEpoch !== undefined &&
-    ev.runEpoch !== undefined &&
-    ev.runEpoch < prev.runEpoch
-  ) {
+  const prevEpoch = prev?.runEpoch ?? 1;
+  const evEpoch = ev.runEpoch ?? 1;
+  if (prev !== undefined && evEpoch < prevEpoch) {
     return curMap;
   }
-  const epochChanged =
-    prev !== undefined &&
-    ev.runEpoch !== undefined &&
-    (prev.runEpoch !== undefined ? ev.runEpoch > prev.runEpoch : ev.runEpoch > 1);
-  if (!epochChanged && prev !== undefined && ev.wave !== undefined && ev.wave < (prev.wave ?? 1)) {
+  const epochChanged = prev !== undefined && evEpoch > prevEpoch;
+  if (!epochChanged && prev !== undefined && (ev.wave ?? 1) < (prev.wave ?? 1)) {
     return curMap;
   }
   const waveChanged =
@@ -203,7 +198,7 @@ export function applyTaskProgressEvent(
     status: ev.status,
     runEpoch: ev.runEpoch ?? prev?.runEpoch,
     ...(nextWave !== undefined ? { wave: nextWave } : {}),
-    line: ev.line !== undefined ? (ev.line || undefined) : (waveChanged ? undefined : prev?.line),
+    line: ev.line !== undefined ? (ev.line || undefined) : (resetRunMeta ? undefined : prev?.line),
     ...(reset || prev?.transcriptReset ? { transcriptReset: true } : {}),
     ...(mergedTx ? { transcript: mergedTx } : {}),
     transcriptIds: ev.transcriptIds?.length ? ev.transcriptIds : prev?.transcriptIds,
@@ -261,6 +256,105 @@ export function pruneTaskProgressForSession(curMap: TaskProgressMap, sessionId: 
   return next;
 }
 
+export interface PruneTaskProgressOptions {
+  /** 保护尚未被本次拉取覆盖的 prefix 消息 ID，禁止被 `staleBeforeMs` 盲清。 */
+  excludeMessageIds?: ReadonlySet<string>;
+  /** 仅针对指定 messageId 集合执行水位裁剪（用于拆批续拉逐批精准清旧）。 */
+  onlyMessageIds?: ReadonlySet<string>;
+}
+
+/** 清除早于水位 `cutoffMs`（例如 `stale` 重连前残留）的叠加层；支持会话范围与 ID 保护/白名单。 */
+export function pruneTaskProgressBefore(
+  curMap: TaskProgressMap,
+  cutoffMs: number,
+  sessionId?: string,
+  opts?: PruneTaskProgressOptions,
+): TaskProgressMap {
+  if (!(cutoffMs > 0)) return curMap;
+  const prefix = sessionId ? `${sessionId}\0` : '';
+  const exclude = opts?.excludeMessageIds;
+  const only = opts?.onlyMessageIds;
+  let next: TaskProgressMap | null = null;
+  for (const k of Object.keys(curMap)) {
+    if (prefix && !k.startsWith(prefix)) continue;
+    const item = curMap[k]!;
+    if (exclude?.has(item.messageId)) continue;
+    if (only && !only.has(item.messageId)) continue;
+    if (item.updatedAt < cutoffMs) {
+      if (!next) next = { ...curMap };
+      delete next[k];
+    }
+  }
+  return next ?? curMap;
+}
+
+/** 统一比较 overlay 与消息的 `(runEpoch, wave)` 代次关系（全仓缺省 runEpoch 统一归一为 1，单源防漂移）。 */
+function compareOverlayGeneration(
+  overlay: TaskProgressOverlay | undefined,
+  msgEpoch: number | undefined,
+  msgWave: number,
+): { stale: boolean; epochAhead: boolean; waveAhead: boolean; overlayAhead: boolean } {
+  if (!overlay) {
+    return { stale: false, epochAhead: false, waveAhead: false, overlayAhead: false };
+  }
+  const ovEpoch = overlay.runEpoch ?? 1;
+  const mEpoch = msgEpoch ?? 1;
+  const staleByEpoch = ovEpoch < mEpoch;
+  const sameEpoch = ovEpoch === mEpoch;
+  const staleByWave = sameEpoch && (overlay.wave ?? 1) < msgWave;
+  const stale = staleByEpoch || staleByWave;
+  if (stale) {
+    return { stale: true, epochAhead: false, waveAhead: false, overlayAhead: false };
+  }
+  const epochAhead = ovEpoch > mEpoch;
+  const waveAhead = sameEpoch && (overlay.wave ?? 1) > msgWave;
+  return { stale: false, epochAhead, waveAhead, overlayAhead: epochAhead || waveAhead };
+}
+
+/**
+ * 判定服务端落盘基线 `base` 的过程流是否**严格领先**于本地 `overlayTx`：
+ *  - 任一方为空一律返回 `false`（绝不让旧基线压掉仅推 `line` 的纯进度行 overlay）；
+ *  - 仅在末条 `seq` 严格更大、或同 `seq` 且基线条目严格更成熟时返回 `true`。
+ */
+export function isBaseTranscriptAhead(
+  base: readonly RemoteTranscriptEntry[] | undefined,
+  overlayTx: readonly RemoteTranscriptEntry[] | undefined,
+): boolean {
+  if (!base?.length || !overlayTx?.length) return false;
+  const baseLast = base[base.length - 1]!;
+  const ovLast = overlayTx[overlayTx.length - 1]!;
+  if (baseLast.seq !== ovLast.seq) return baseLast.seq > ovLast.seq;
+  return isEntryMoreAdvanced(baseLast, ovLast) && !isEntryMoreAdvanced(ovLast, baseLast);
+}
+
+/** 收集当前窗口中存在未过期活跃/领先叠加层的消息 ID（供 `collectMutableWindowIds` 覆盖 Wave 2 续跑卡）。 */
+export function collectOverlayActiveMessageIds(
+  curMap: TaskProgressMap,
+  sessionId: string,
+  items: readonly RemoteMessage[],
+): Set<string> {
+  const out = new Set<string>();
+  if (!sessionId || items.length === 0) return out;
+  const prefix = `${sessionId}\0`;
+  let hasAny = false;
+  for (const k of Object.keys(curMap)) {
+    if (k.startsWith(prefix)) {
+      hasAny = true;
+      break;
+    }
+  }
+  if (!hasAny) return out;
+  for (let i = 0; i < items.length; i += 1) {
+    const m = items[i]!;
+    if (m.kind !== 'tool_call') continue;
+    const ov = curMap[taskProgressKey(sessionId, m.id)];
+    if (!ov) continue;
+    const gen = compareOverlayGeneration(ov, m.task?.subagent?.runEpoch, m.task?.subagent?.wave ?? 1);
+    if (!gen.stale && (isActiveToolStatus(ov.status) || gen.overlayAhead)) out.add(m.id);
+  }
+  return out;
+}
+
 function entryPayloadLength(e: RemoteTranscriptEntry): number {
   return (
     (e.text?.length ?? 0) +
@@ -304,15 +398,19 @@ export function mergeLiveTranscript(params: {
   msgRunEpoch: number | undefined;
 }): RemoteTranscriptEntry[] {
   const { base, overlay, msgRunEpoch } = params;
-  const overlayTx = overlay?.transcript;
-  if (!overlay || !overlayTx?.length) return base ?? [];
+  if (!overlay) return base ?? [];
+  const overlayTx = overlay.transcript;
 
-  if (msgRunEpoch !== undefined && overlay.runEpoch !== undefined && overlay.runEpoch < msgRunEpoch) {
+  const ovEpoch = overlay.runEpoch ?? 1;
+  const mEpoch = msgRunEpoch ?? 1;
+  if (ovEpoch < mEpoch) {
     return base ?? [];
   }
-  if (overlay.runEpoch !== undefined && (msgRunEpoch === undefined || overlay.runEpoch > msgRunEpoch)) {
-    return overlayTx;
+  // 代次领先时（含 1-RTT 剥离 transcript 的终态 Epoch 2 回放或重跑首帧）：绝不泄漏 Epoch 1 旧 base。
+  if (ovEpoch > mEpoch) {
+    return overlayTx ?? [];
   }
+  if (!overlayTx?.length) return base ?? [];
   if (
     overlay.transcriptReset &&
     base?.length &&
@@ -366,6 +464,7 @@ function resolveEffectiveTaskMeta(params: {
   validOverlay: TaskProgressOverlay | undefined;
   epochAhead: boolean;
   overlayAhead: boolean;
+  baseAhead: boolean;
   msgDurationMs: number | undefined;
   msgBgFallbackSettled: boolean | undefined;
 }): {
@@ -376,7 +475,7 @@ function resolveEffectiveTaskMeta(params: {
   bgFallbackSettled: boolean;
   subagent: TaskSubagentView | undefined;
 } {
-  const { msgStatus, taskView, validOverlay, epochAhead, overlayAhead, msgDurationMs, msgBgFallbackSettled } = params;
+  const { msgStatus, taskView, validOverlay, epochAhead, overlayAhead, baseAhead, msgDurationMs, msgBgFallbackSettled } = params;
   const msgFallback = msgBgFallbackSettled === true || taskView?.bgFallbackSettled === true;
   if (!validOverlay) {
     return {
@@ -445,6 +544,20 @@ function resolveEffectiveTaskMeta(params: {
       subagent: mergeSubagentFields(taskView?.subagent, validOverlay.subagent),
     };
   }
+  // 双非终态：状态单调推进（in_progress 绝不回退成 pending）；
+  // 当服务端基线严格领先于冻结 overlay 时，以服务端元信息与兜底收尾标记为准。
+  const status: ToolCallStatus =
+    msgStatus === 'in_progress' || validOverlay.status === 'in_progress' ? 'in_progress' : validOverlay.status;
+  if (baseAhead) {
+    return {
+      status,
+      durationMs: msgDurationMs ?? validOverlay.durationMs,
+      receipt: taskView?.receipt ?? validOverlay.receipt,
+      bgTracking: taskView?.bgTracking ?? validOverlay.bgTracking,
+      bgFallbackSettled: msgFallback,
+      subagent: mergeSubagentFields(validOverlay.subagent, taskView?.subagent),
+    };
+  }
   const preserveMsgModel =
     taskView?.subagent?.modelSource === 'engine' &&
     !!validOverlay.subagent &&
@@ -460,7 +573,7 @@ function resolveEffectiveTaskMeta(params: {
       }
     : validOverlay.subagent;
   return {
-    status: validOverlay.status,
+    status,
     durationMs: validOverlay.durationMs ?? msgDurationMs,
     receipt: validOverlay.receipt ?? taskView?.receipt,
     bgTracking: validOverlay.bgTracking ?? taskView?.bgTracking,
@@ -480,47 +593,50 @@ export function resolveEffectiveTaskState(params: {
   const { msgStatus, taskView, bodyProgress, overlay, msgDurationMs, msgBgFallbackSettled } = params;
   const msgEpoch = taskView?.subagent?.runEpoch;
   const msgWave = taskView?.subagent?.wave ?? 1;
-  const staleByEpoch =
-    !!overlay && msgEpoch !== undefined && overlay.runEpoch !== undefined && overlay.runEpoch < msgEpoch;
-  const sameOrUnsetEpoch =
-    overlay?.runEpoch === undefined || msgEpoch === undefined || overlay.runEpoch === msgEpoch;
-  const staleByWave = !!overlay && sameOrUnsetEpoch && (overlay.wave ?? 1) < msgWave;
-  const staleOverlay = staleByEpoch || staleByWave;
-  const validOverlay = staleOverlay ? undefined : overlay;
+  const gen = compareOverlayGeneration(overlay, msgEpoch, msgWave);
+  const validOverlay = gen.stale ? undefined : overlay;
+  const { epochAhead, overlayAhead } = gen;
 
-  const epochAhead =
-    !!validOverlay &&
-    validOverlay.runEpoch !== undefined &&
-    (msgEpoch === undefined || validOverlay.runEpoch > msgEpoch);
-  const waveAhead = !!validOverlay && (validOverlay.wave ?? 1) > msgWave;
-  const overlayAhead = epochAhead || waveAhead;
-
+  const baseTranscript = taskView?.progress?.transcript ?? bodyProgress?.transcript;
+  const baseAhead =
+    !overlayAhead && !!validOverlay && isBaseTranscriptAhead(baseTranscript, validOverlay.transcript);
   const meta = resolveEffectiveTaskMeta({
     msgStatus,
     taskView,
     validOverlay,
     epochAhead,
     overlayAhead,
+    baseAhead,
     msgDurationMs,
     msgBgFallbackSettled,
   });
   const active = !meta.bgFallbackSettled && isActiveToolStatus(meta.status);
-  const baseTranscript = taskView?.progress?.transcript ?? bodyProgress?.transcript;
+  const msgTerminal = !isActiveToolStatus(msgStatus);
+  const msgFallback = msgBgFallbackSettled === true || taskView?.bgFallbackSettled === true;
+  const suppressStaleOverlayTx =
+    !overlayAhead &&
+    !!validOverlay &&
+    isActiveToolStatus(validOverlay.status) &&
+    (msgTerminal || (msgFallback && validOverlay.bgFallbackSettled !== false));
   const transcript = mergeLiveTranscript({
     base: baseTranscript,
-    overlay: validOverlay,
+    overlay: suppressStaleOverlayTx ? undefined : validOverlay,
     msgRunEpoch: msgEpoch,
   });
 
   const progressLine = active
-    ? validOverlay?.line !== undefined
-      ? validOverlay.line
-      : overlayAhead
-        ? undefined
-        : taskView?.progress?.line
+    ? baseAhead
+      ? (taskView?.progress?.line ?? validOverlay?.line)
+      : validOverlay?.line !== undefined
+        ? validOverlay.line
+        : overlayAhead
+          ? undefined
+          : taskView?.progress?.line
     : taskView?.progress?.line;
   const activity = active
-    ? (validOverlay?.activity ?? (overlayAhead ? undefined : taskView?.progress?.activity))
+    ? baseAhead
+      ? (taskView?.progress?.activity ?? validOverlay?.activity)
+      : (validOverlay?.activity ?? (overlayAhead ? undefined : taskView?.progress?.activity))
     : undefined;
   const transcriptIds = validOverlay?.transcriptIds?.length
     ? validOverlay.transcriptIds
@@ -586,4 +702,76 @@ export function resolveEffectiveWorkflowState(params: {
     workflow: preferOverlay ? ovWf : workflow,
     active: isActiveToolStatus(preferOverlay ? overlay.status : msgStatus),
   };
+}
+
+/**
+ * 基于本次从服务端新拉回的权威消息安全收敛 `taskProgressByKey`（严守契约 210 & 565②）：
+ *  - 仅遍历 `freshMessages`（绝不盲清未刷新前缀或跨回合运行中的后台子代理）；
+ *  - 严格保留 `runEpoch` / `wave` 领先的 overlay（Wave 2 续跑）与尚未被 refetch 追平的终态 overlay；
+ *  - 清除：过期代次/波次、服务端已终态而 overlay 仍滞留活跃、服务端已终态且非 `transcriptDeferred`、
+ *    服务端已兜底收尾且 overlay 为旧活跃、以及双方均活跃但服务端转录/工作流已严格领先于冻结 overlay。
+ */
+export function reconcileTaskProgressWithMessages(
+  curMap: TaskProgressMap,
+  sessionId: string,
+  freshMessages: readonly RemoteMessage[],
+): TaskProgressMap {
+  if (!sessionId || freshMessages.length === 0) return curMap;
+  let next: TaskProgressMap | null = null;
+  for (let i = 0; i < freshMessages.length; i += 1) {
+    const m = freshMessages[i]!;
+    if (m.kind !== 'tool_call') continue;
+    const key = taskProgressKey(sessionId, m.id);
+    const ov = (next ?? curMap)[key];
+    if (!ov) continue;
+
+    const gen = compareOverlayGeneration(ov, m.task?.subagent?.runEpoch, m.task?.subagent?.wave ?? 1);
+    if (gen.overlayAhead) continue;
+
+    const msgTerminal = !isActiveToolStatus(m.status);
+    const ovTerminal = !isActiveToolStatus(ov.status);
+    const msgFallback = m.bgFallbackSettled === true || m.task?.bgFallbackSettled === true;
+
+    let shouldDrop = gen.stale;
+    if (!shouldDrop && msgTerminal && !ovTerminal) {
+      shouldDrop = true;
+    } else if (!shouldDrop && msgTerminal && ovTerminal) {
+      // 终态且无内联转录可兜底（非 transcriptDeferred 或已被回放剥离 transcript）时释放 LRU 槽位。
+      if (!m.task?.transcriptDeferred || !ov.transcript?.length) shouldDrop = true;
+    } else if (!shouldDrop && !msgTerminal && !ovTerminal) {
+      if (msgFallback && ov.bgFallbackSettled !== false) {
+        shouldDrop = true;
+      } else if (m.task && isBaseTranscriptAhead(m.task.progress?.transcript, ov.transcript)) {
+        shouldDrop = true;
+      } else if (m.workflow && ov.workflow && workflowProgressScore(m.workflow) > workflowProgressScore(ov.workflow)) {
+        shouldDrop = true;
+      }
+    }
+
+    if (shouldDrop) {
+      if (!next) next = { ...curMap };
+      delete next[key];
+    }
+  }
+  return next ?? curMap;
+}
+
+/** 组合 `stale` 重连水位清理 + 权威消息收敛的单一入口（无变化时原引用返回）。 */
+export function reconcileTaskProgressAfterFetch(
+  curMap: TaskProgressMap,
+  sessionId: string,
+  freshMessages: readonly RemoteMessage[],
+  opts?: {
+    staleBeforeMs?: number;
+    excludeMessageIds?: ReadonlySet<string>;
+    onlyMessageIds?: ReadonlySet<string>;
+  },
+): TaskProgressMap {
+  const afterStale = opts?.staleBeforeMs
+    ? pruneTaskProgressBefore(curMap, opts.staleBeforeMs, sessionId, {
+        excludeMessageIds: opts.excludeMessageIds,
+        onlyMessageIds: opts.onlyMessageIds,
+      })
+    : curMap;
+  return reconcileTaskProgressWithMessages(afterStale, sessionId, freshMessages);
 }

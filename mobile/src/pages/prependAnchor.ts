@@ -154,15 +154,28 @@ export function capturePrependSnapshot(
   }
 
   const anchors: PrependAnchorEntry[] = [];
+  const groupFallbacks: PrependAnchorEntry[] = [];
   if (startIdx >= 0) {
     for (let i = startIdx; i < nodes.length && anchors.length < PREP_ANCHOR_MAX; i++) {
       const node = nodes[i]!;
       const key = node.dataset.itemKey;
       if (!key) continue;
-      // 非首项候选照常纳入；仅窗口最首条折叠组/工具组可能因前插改座产生欠补。
-      if (i === 0 && nodes.length > 1 && !opts.preferredKey && BOUNDARY_GROUP_KEY_RE.test(key)) continue;
       const rectTop = node.getBoundingClientRect().top;
-      anchors.push({ key, top: viewport ? rectTop : rectTop - elTop + scrollTop });
+      const entry = { key, top: viewport ? rectTop : rectTop - elTop + scrollTop };
+      if (BOUNDARY_GROUP_KEY_RE.test(key)) {
+        // 边界回合补全时 `worked-*` / `tools-*` 可能改座（移到未折叠固定项上方）或换 key，
+        // 优先锚定紧邻的非折叠项，仅在无稳定非组项可用时把非窗口首项的组节点作为尾备选。
+        if (i === 0 && nodes.length > 1 && !opts.preferredKey) continue;
+        if (groupFallbacks.length < PREP_ANCHOR_MAX) groupFallbacks.push(entry);
+        continue;
+      }
+      anchors.push(entry);
+    }
+  }
+  if (anchors.length < PREP_ANCHOR_MAX && groupFallbacks.length > 0) {
+    for (const g of groupFallbacks) {
+      if (anchors.length >= PREP_ANCHOR_MAX) break;
+      anchors.push(g);
     }
   }
   return { anchors, viewport, fallbackHeight };

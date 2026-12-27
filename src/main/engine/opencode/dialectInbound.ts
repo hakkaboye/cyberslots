@@ -19,6 +19,7 @@ import {
   isOpencodeMcpLikeTool,
   mapToolKind,
   num,
+  opencodeToolSubject,
   tokensOf,
   toolResultMedia,
 } from './opencodeFrames';
@@ -376,7 +377,7 @@ function decodeToolSse(type: OpencodeDecodedToolEvent['kind'], d: Json): Opencod
     }
     case 'session.tool.called': {
       const input = asRecord(d.input) ?? {};
-      const subjectRaw = firstString(input.description, input.command, input.pattern, input.path);
+      const subject = opencodeToolSubject(rawName ?? '', input);
       return {
         kind: 'session.tool.called',
         callId,
@@ -386,7 +387,7 @@ function decodeToolSse(type: OpencodeDecodedToolEvent['kind'], d: Json): Opencod
         description: firstString(input.description),
         background: input.background === true,
         loc: firstString(input.path, input.filePath, input.file),
-        subject: subjectRaw && subjectRaw.trim() ? subjectRaw : undefined,
+        subject,
         inputCommand: typeof input.command === 'string' ? input.command : undefined,
         inputText: typeof input.content === 'string' ? input.content : undefined,
         inputMatches: typeof input.matches === 'number' ? input.matches : undefined,
@@ -648,6 +649,17 @@ export function decodeOpencodeInboundSse(
 }
 
 
+/** 根据已解析的工具名修正开卡标题主体（`session.tool.called` 省略 `name` 时命令类仍优先取 `input.command`）。 */
+export function calledToolSubject(
+  tool: string,
+  evt: Pick<Extract<OpencodeDecodedToolEvent, { kind: 'session.tool.called' }>, 'subject' | 'inputCommand'>,
+): string | undefined {
+  if (mapToolKind(tool) === 'execute' && evt.inputCommand && evt.inputCommand.trim()) {
+    return evt.inputCommand;
+  }
+  return evt.subject;
+}
+
 /** 根据已解析的工具名与已解码参数生成开卡 `content`（避免 `session.tool.called` 省略 `name` 时丢失字段）。 */
 export function calledToolContent(
   tool: string,
@@ -658,7 +670,7 @@ export function calledToolContent(
   opts?: { readonly isMcpTool?: (name: string) => boolean },
 ): ToolCallContent | undefined {
   const c: ToolCallContent = {};
-  if (evt.inputCommand !== undefined) c.text = evt.inputCommand;
+  if (evt.inputCommand && evt.inputCommand.trim()) c.command = evt.inputCommand;
   else if (evt.inputText !== undefined && /write/i.test(tool)) c.text = evt.inputText;
   if (evt.inputMatches !== undefined) c.matches = evt.inputMatches;
   if (isOpencodeMcpLikeTool(tool, opts?.isMcpTool) && evt.serializedInput) {

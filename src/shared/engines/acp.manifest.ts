@@ -29,6 +29,7 @@ export const ACP_MANIFEST = {
   permissionModes: ['default', 'yolo'],
   permissionSwitchEffect: 'live-allow-once',
   modelSwitchEffect: 'next-turn',
+  effortSwitchEffect: 'next-turn',
   modelCatalogSource: 'acp-custom',
   effortStrategy: 'none',
   effortControl: 'pill-follow-default',

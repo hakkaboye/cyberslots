@@ -25,6 +25,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { BrandSpinner } from '../../brand';
 import { useT } from '../../../i18n';
 import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from '../../RowIconSlot';
+import { useSessionCwd } from '../StreamFoldContext';
 import { Collapsible } from './Collapsible';
 import { ToolImages } from './ToolImages';
 
@@ -50,11 +51,12 @@ function formatToolInputPreview(raw: string | undefined): string | undefined {
 
 export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
   const t = useT();
+  const cwd = useSessionCwd();
   const [open, setOpen] = useState(false);
   const [everOpened, setEverOpened] = useState(false);
   const active = isToolCallActive(msg);
   const failed = msg.status === 'failed';
-  const { verb, object } = toolLabel(msg);
+  const { verb, object } = toolLabel(msg, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   const rawInput = msg.content?.input;
   const rawText = msg.content?.text;

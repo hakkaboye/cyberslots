@@ -8,6 +8,8 @@
  *   经 `emitMetadataInvalidated(reason)` 统一广播。
  */
 
+import type { EngineId } from '@shared/types';
+
 export type MetadataInvalidationReason =
   | 'settings-changed'
   | 'darwin-login-env'
@@ -17,7 +19,14 @@ export type MetadataInvalidationReason =
   | 'custom-acp-profiles'
   | 'manual';
 
-export type MetadataInvalidatorFn = (reason: MetadataInvalidationReason) => void;
+export interface MetadataInvalidationOptions {
+  readonly engines?: readonly EngineId[];
+}
+
+export type MetadataInvalidatorFn = (
+  reason: MetadataInvalidationReason,
+  opts?: MetadataInvalidationOptions,
+) => void;
 
 const invalidators = new Map<string, MetadataInvalidatorFn>();
 
@@ -28,10 +37,13 @@ export function registerMetadataInvalidator(id: string, fn: MetadataInvalidatorF
   };
 }
 
-export function emitMetadataInvalidated(reason: MetadataInvalidationReason): void {
+export function emitMetadataInvalidated(
+  reason: MetadataInvalidationReason,
+  opts?: MetadataInvalidationOptions,
+): void {
   for (const fn of [...invalidators.values()]) {
     try {
-      fn(reason);
+      fn(reason, opts);
     } catch {
       /* 单个失效器异常不得阻断其余缓存清理 */
     }

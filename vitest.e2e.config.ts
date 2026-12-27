@@ -14,14 +14,12 @@ export default defineConfig({
   test: {
     include: ['test/e2e/scenarios/**/*.scenario.ts'],
     globalSetup: ['test/e2e/globalSetup.ts'],
+    setupFiles: ['test/e2e/setup.evidence.ts'],
     environment: 'node',
     maxWorkers: 1,
     fileParallelism: false,
     testTimeout: 600_000,
     hookTimeout: 600_000,
     disableConsoleIntercept: true,
-    fakeTimers: {
-      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date'],
-    },
   },
 });

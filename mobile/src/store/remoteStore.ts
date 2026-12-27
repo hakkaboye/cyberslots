@@ -65,6 +65,7 @@ import {
   RemoteRaceRole,
   RemoteRaceRoleConfig,
   RaceViewModel,
+  RemoteHostInfo,
   RemoteStreamSnapshot,
   RemoteToolActivity,
   SafeSessionMeta,
@@ -294,7 +295,8 @@ export interface RemoteStore extends PersistedState {
   /** 仅日志/诊断，不渲染「已尝试 N」（C-18/D-13）。 */
   connFailureAttempts: number;
   replacedNotice: boolean;
-  hostInfo: { hostName: string; appVersion: string } | null;
+  /** 见 hostInfoSync.ts */
+  hostInfo: RemoteHostInfo | null;
   /** 最近一次 device.ping 往返延迟（ms；断线 null）——首页「已连接 · Nms」。 */
   latencyMs: number | null;
   // 数据（全量替换）
@@ -417,7 +419,7 @@ export interface RemoteStore extends PersistedState {
   setPairingTarget: (relayUrl: string, hostId: string, relays?: string[]) => void;
   /** 手动切换连接地址（多归）：持久化选择并重连。 */
   switchRelay: (url: string) => void;
-  onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
+  onPaired: (token: string, deviceId: string, deviceName: string, info: RemoteHostInfo) => void;
   unpair: () => void;
   refreshAll: (reason?: string) => Promise<boolean>;
   /** 待审批快照对账（approval.list）：横幅/会话卡是「快照 + 推送」双源，断线期丢

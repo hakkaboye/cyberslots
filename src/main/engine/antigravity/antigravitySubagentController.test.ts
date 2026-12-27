@@ -15,6 +15,7 @@ import {
   tagSubagentMessageTimestamp,
   type AntigravitySubagentDispatchEvidence,
 } from './antigravitySubagentLifecycle';
+import type { AntigravityTranscriptStep } from './antigravityTranscriptWatch';
 import { buildAntigravityToolPatch } from './antigravityToolPatch';
 
 const childId = (index: number) => `30000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
@@ -2496,5 +2497,92 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it('活跃回合 onPollTick 消费 msg1+send_message 同批时仅标记 msg1 已消费并保持 running，待 msg2 到达再以 expectContinuation=false 结算', async () => {
+    vi.useFakeTimers();
+    const c1 = childId(901);
+    const settleCalls: Array<{ key?: string; expectContinuation?: boolean }> = [];
+    const cards: CardFrame[] = [];
+    const messagesReceived: string[] = [];
+    let pendingSteps: AntigravityTranscriptStep[] = [];
+    let controller!: AntigravitySubagentController;
+    const host: AntigravitySubagentControllerHost = {
+      background: {
+        register: () => true,
+        revoke: () => true,
+        settle: (opts) => {
+          settleCalls.push({ key: opts.key, expectContinuation: opts.expectContinuation });
+          return true;
+        },
+      },
+      transcript: {
+        turnEndSubagentDispatches: () => [],
+        collectTurnEndRunningTaskIds: () => [],
+        startWatching: () => {},
+        peekSubagentNotifications: () => {
+          const out = pendingSteps;
+          pendingSteps = [];
+          return out;
+        },
+      },
+      upsertTool: (update, isUpdate, extraContent, forcedStatus, turnId) => {
+        cards.push({ update, isUpdate, extra: extraContent, forcedStatus, turnId });
+      },
+      canWatch: () => false,
+      canPeekNotifications: () => true,
+      isDisposed: () => false,
+      isTurnActive: () => true,
+      onActiveTurnSubagentMessage: (msg) => {
+        messagesReceived.push(msg.text);
+        controller.complete(msg, { expectContinuation: false });
+      },
+      pollMs: 10,
+      bindTimeoutMs: 50,
+    };
+    controller = new AntigravitySubagentController(() => host);
+    controllers.push(controller);
+
+    controller.dispatch(
+      { toolCallId: 'call-race-901', status: 'completed', rawOutput: [{ conversationId: c1 }] },
+      brief(901),
+      'in_progress',
+      'Race Auditor',
+    );
+    expect(controller.hasChild(c1)).toBe(true);
+
+    const msg1 = tagSubagentMessageTimestamp(
+      { childId: c1, text: 'wave1-report' },
+      '[Message] timestamp=2026-12-26T06:05:59Z content=wave1-report',
+    )!;
+    const msg2 = tagSubagentMessageTimestamp(
+      { childId: c1, text: 'wave2-report' },
+      '[Message] timestamp=2026-12-26T06:06:13Z content=wave2-report',
+    )!;
+
+    // 同批出现 msg1 + send_message 回执：不得误把 c1 提前结清
+    pendingSteps = [
+      { kind: 'system', stepIndex: 100, subagentMessage: msg1 },
+      {
+        kind: 'planner',
+        stepIndex: 101,
+        toolCalls: [{ resultStepIndex: 102, name: 'send_message', args: { Recipient: c1, Message: 're-check' } }],
+      },
+      { kind: 'generic', stepIndex: 102, status: 'DONE', content: `Message sent to "${c1}".` },
+    ];
+    await vi.advanceTimersByTimeAsync(15);
+    expect(controller.hasChild(c1)).toBe(true);
+    expect(controller.isCompletionHandled(c1, msg1)).toBe(true);
+    expect(messagesReceived).toEqual([]);
+    expect(settleCalls).toEqual([]);
+
+    // 下一拍收到 msg2：立即结清并带 expectContinuation=false
+    pendingSteps = [{ kind: 'system', stepIndex: 103, subagentMessage: msg2 }];
+    await vi.advanceTimersByTimeAsync(15);
+    expect(controller.hasChild(c1)).toBe(false);
+    expect(messagesReceived).toEqual(['wave2-report']);
+    expect(settleCalls).toEqual([{ key: c1, expectContinuation: false }]);
+    expect(cards.at(-1)?.update.status).toBe('completed');
+    expect(cards.at(-1)?.extra?.background).toBe(false);
   });
 });

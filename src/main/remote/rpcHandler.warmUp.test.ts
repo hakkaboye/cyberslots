@@ -293,10 +293,11 @@ describe('单引擎配置缓存与远端 session.warmUp 优化', () => {
       const staleRead = await loadSingleEngineConfigSnap('codex', false, fakeSettings);
       expect(staleRead.snap.codex.home).toBe('/seed');
       await Promise.resolve();
-      // enginesCache 未被清成 null，loadEngineConfigsSnap(false) 仍可立即返回陈旧快照而不阻塞等待新全量探测
+      // 其余 7 引擎槽位未被清成空，loadEngineConfigsSnap(false) 仍可立即返回（不阻塞等待新全量探测），且已纳入刚落地的 codex 新槽位
       readEngineConfigsMock.mockImplementationOnce(() => new Promise<EngineConfigsSnapshot>(() => {}));
       const fullInstant = await loadEngineConfigsSnap(false, fakeSettings);
-      expect(fullInstant.codex.home).toBe('/seed');
+      expect(fullInstant.codex.home).toBe('/swr-fresh');
+      expect(fullInstant.dsh.home).toBe('/d');
     } finally {
       vi.useRealTimers();
     }
@@ -425,5 +426,65 @@ describe('单引擎配置缓存与远端 session.warmUp 优化', () => {
     resolveLateFull(makeSnap({ codex: { ...makeSnap().codex, home: '/late-full-stale' } }));
     expect((await lateFull).codex.home).toBe('/pre-single-fresh');
     expect((await loadSingleEngineConfigSnap('codex', false, fakeSettings)).snap.codex.home).toBe('/pre-single-fresh');
+  });
+
+  it('remoteHydrateEngineCatalog 在异步 hydrator 期间遭遇目标引擎定向作废时丢弃陈旧提交，且不误伤无关引擎', async () => {
+    invalidateEngineSettingsCatalog();
+    readEngineConfigsMock.mockResolvedValue(
+      makeSnap({
+        kimi: {
+          ...makeSnap().kimi,
+          kap: { installed: true, running: true },
+        },
+      }),
+    );
+
+    const kimiPending = Promise.withResolvers<Array<{ model: string; provider: string; displayName: string; efforts: string[] }>>();
+    const setModelLabels = vi.fn();
+    const setModelFallback = vi.fn();
+    const deps = {
+      settings: fakeSettings,
+      sessions: {
+        kimiCatalogSnapshot: vi.fn(() => kimiPending.promise.then((models) => ({ models, revision: 1 }))),
+        kimiCatalogRevision: vi.fn(() => 1),
+      },
+      service: {
+        setThinkingFallback: vi.fn(),
+        setModelLabels,
+        setModelFallback,
+        setModelProviders: vi.fn(),
+        setModelProviderBaseUrls: vi.fn(),
+        setModelBaseUrls: vi.fn(),
+        markModelBaseUrlsHydrated: vi.fn(),
+      },
+    } as unknown as Parameters<typeof remoteHydrateEngineCatalog>[0];
+    const meta = { id: 's-kimi', engine: 'kimi' } as unknown as Parameters<typeof remoteHydrateEngineCatalog>[1];
+
+    const hydrateP = remoteHydrateEngineCatalog(deps, meta);
+    await vi.waitFor(() => expect(deps.sessions.kimiCatalogSnapshot).toHaveBeenCalledTimes(1));
+
+    // 无关引擎定向作废不改变 kimi 的单引擎配置代次；随后对 kimi 本身定向作废应拦截旧提交
+    invalidateEngineSettingsCatalog({ engines: ['codex'], invalidateConfigSnap: true });
+    invalidateEngineSettingsCatalog({ engines: ['kimi'], invalidateConfigSnap: true });
+
+    kimiPending.resolve([{ model: 'kimi/old-v1', provider: 'kimi', displayName: 'Old V1', efforts: ['high'] }]);
+    await hydrateP;
+
+    expect(setModelLabels).not.toHaveBeenCalled();
+    expect(setModelFallback).not.toHaveBeenCalled();
+
+    // 验证无关引擎（codex）作废不会阻止 kimi 正常提交
+    const kimiOkPending = Promise.withResolvers<Array<{ model: string; provider: string; displayName: string; efforts: string[] }>>();
+    (deps.sessions.kimiCatalogSnapshot as ReturnType<typeof vi.fn>).mockImplementationOnce(() =>
+      kimiOkPending.promise.then((models) => ({ models, revision: 1 })),
+    );
+    const hydrateOkP = remoteHydrateEngineCatalog(deps, meta);
+    await vi.waitFor(() => expect(deps.sessions.kimiCatalogSnapshot).toHaveBeenCalledTimes(2));
+    invalidateEngineSettingsCatalog({ engines: ['codex'], invalidateConfigSnap: true });
+    kimiOkPending.resolve([{ model: 'kimi/fresh-v2', provider: 'kimi', displayName: 'Fresh V2', efforts: ['high'] }]);
+    await hydrateOkP;
+
+    expect(setModelLabels).toHaveBeenCalledTimes(1);
+    expect(setModelFallback).toHaveBeenCalledWith('kimi', ['kimi/fresh-v2'], undefined);
   });
 });

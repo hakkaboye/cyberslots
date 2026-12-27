@@ -90,6 +90,7 @@ export const PLATFORM_TEST_FILES = [
   'src/main/engine/systemNode.test.ts',
   'src/main/engine/killTree.test.ts',
   'src/main/terminal/TerminalService.test.ts',
+  'src/main/terminal/terminalEnv.test.ts',
   // 开机自启：门面 / Linux XDG / macOS LaunchAgent / Windows 后端走真实 IPC
   'src/main/platform/autostart.test.ts',
   'src/main/platform/linuxAutostart.test.ts',

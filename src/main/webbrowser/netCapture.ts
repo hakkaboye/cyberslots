@@ -30,11 +30,13 @@ import { eventNavigationId, isPreviousDocument, type DocumentScoped } from '../u
 import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import { CDP_NET_ENABLE_PARAMS } from './captureDebugger';
 import {
-  AGENT_NET_BODY_BUDGET, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET, NET_BODY_BUDGET, NET_LOG_CAP,
-  appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, dropNetBodiesWhere, redactAndCapPostData,
-  trimNetBuffer,
+  AGENT_NET_BODY_BUDGET, BoundedStreamRing, ByteWatermarkGate, GLOBAL_NET_BODY_BUDGET, GLOBAL_NET_BODY_TARGET,
+  NET_BODY_BUDGET, NET_LOG_CAP, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody,
+  dropNetBodiesWhere, redactAndCapPostData, trimNetBuffer, trimUtf8TailSafe,
   type NetBodyDropMetadata,
 } from './netBuffer';
+import type { NetAgentStreamDir, NetAgentStreamFrame, NetAgentStreamState } from './webBrowserTypes';
+export type { NetAgentStreamDir, NetAgentStreamFrame, NetAgentStreamState };
 import { cdpRefOf, entryScope } from './netEntryId';
 import {
   bodyFailureText, droppedNetBodyFailure, isTextMime, planNetBodyFetch, runNetBodyFetch, shouldAutoFetchBody,
@@ -87,17 +89,10 @@ export type NetBodyOutcome =
     }
   | { unavailable: string; code?: NetBodyFailureCode };
 
-export interface NetAgentStreamState {
-  frames: Array<{ text: string; bytes: number; isDataFrame: boolean }>;
-  totalBytes: number;
-  capturedFrames: number;
-  retainedDataFrames: number;
-  dropped?: boolean;
-  truncated?: boolean;
-}
-
 const AGENT_STREAM_MAX_BYTES = 128 * 1024;
 const AGENT_STREAM_TAB_BUDGET = 2 * 1024 * 1024;
+const STREAM_REDACT_PRECAP_MARGIN = 65_536;
+const STREAM_PRECAP_SEVER_GUARD = 4_096;
 const NET_TOMBSTONE_MAX = 4096;
 
 export interface NetTimingInfo {
@@ -269,7 +264,7 @@ export function purgeNetEntryMeta(tab: NetCaptureTab, id: string): void {
   tab.netTimings?.delete(id);
   const st = tab.netAgentStreams?.get(id);
   if (st) {
-    tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - st.totalBytes);
+    tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - st.ring.bytes);
     tab.netAgentStreams!.delete(id);
   }
 }
@@ -466,7 +461,7 @@ export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>
     tab.netTimings?.delete(p.requestId);
     const oldStream = tab.netAgentStreams?.get(p.requestId);
     if (oldStream) {
-      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - oldStream.totalBytes);
+      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - oldStream.ring.bytes);
       tab.netAgentStreams!.delete(p.requestId);
     }
     existing.method = p.request.method ?? existing.method;
@@ -883,22 +878,49 @@ export function onNetWebSocketHandshakeResponse(
   push({ ...e });
 }
 
-function trimUtf8TailSafe(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return detachDisplayText(text);
-  let lo = 0;
-  let hi = Math.min(text.length, maxBytes);
-  let best = '';
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const candidate = cutTail(text, mid);
-    if (Buffer.byteLength(candidate, 'utf8') <= maxBytes) {
-      best = candidate;
-      lo = mid + 1;
-    } else {
-      hi = mid - 1;
-    }
-  }
-  return detachDisplayText(best);
+function redactStreamText(text: string): string {
+  return maskSensitiveInlineText(redactTextUrls(text, 'full'));
+}
+
+/** 超限单帧（>128KiB）先从尾侧有界预截断（max(2×maxBytes, maxBytes+64KiB)）并脱敏，
+ *  若发生过预截断再丢弃被劈开的前缘保护区（4KiB，防止 URL 剥离把载荷压到 ≤maxBytes 后
+ *  把 offset 0 处失键凭据暴露进尾窗），最后按 UTF-8 字节边界安全裁尾并标 masked=true（契约 846）。 */
+function truncateOversizedStreamFrame(frame: NetAgentStreamFrame, maxBytes: number): NetAgentStreamFrame {
+  const preCap = Math.max(maxBytes * 2, maxBytes + STREAM_REDACT_PRECAP_MARGIN);
+  const wasPreCapped = frame.raw.length > preCap;
+  const preWindow = wasPreCapped ? cutTail(frame.raw, preCap) : frame.raw;
+  const redacted = frame.skipMask ? preWindow : redactStreamText(preWindow);
+  const safeTail = wasPreCapped ? cutTail(redacted, Math.max(0, redacted.length - STREAM_PRECAP_SEVER_GUARD)) : redacted;
+  const raw = trimUtf8TailSafe(safeTail, maxBytes);
+  return {
+    ...frame,
+    raw,
+    bytes: Buffer.byteLength(raw, 'utf8'),
+    masked: frame.skipMask ? frame.masked : true,
+  };
+}
+
+function materializeStreamFrame(frame: NetAgentStreamFrame): string {
+  if (frame.masked || frame.skipMask) return frame.raw;
+  return redactStreamText(frame.raw);
+}
+
+function createAgentStreamState(): NetAgentStreamState {
+  const ring = new BoundedStreamRing<NetAgentStreamFrame>({
+    maxBytes: AGENT_STREAM_MAX_BYTES,
+    byteSize: (frame) => frame.bytes,
+    truncate: truncateOversizedStreamFrame,
+  });
+  return {
+    ring,
+    get frames() {
+      return ring.toArray();
+    },
+    get totalBytes() {
+      return ring.bytes;
+    },
+    capturedFrames: 0,
+  };
 }
 
 /** WS/SSE 完整正文追加：单帧/单事件不截断；单条缓冲 512KB 上限，超限丢最旧、保留最新
@@ -907,38 +929,31 @@ function appendStreamBody(
   tab: NetCaptureTab,
   e: WebNetworkEntry,
   line: string,
-  opts?: { isDataFrame?: boolean; skipMask?: boolean },
+  opts: { dir: NetAgentStreamDir; skipMask?: boolean },
 ): void {
   tab.netBodyBytes = appendBodyLine(e, line, tab.netBodyBytes, STREAM_BODY_MAX);
-  const maskedLine = opts?.skipMask ? line : maskSensitiveInlineText(redactTextUrls(line, 'full'));
-  const isDataFrame = opts?.isDataFrame === true;
+  const isDataFrame = opts.dir !== 'meta';
+  const skipMask = opts.skipMask === true;
   const streams = (tab.netAgentStreams ??= new Map());
   let st = streams.get(e.id);
   if (!st) {
-    st = { frames: [], totalBytes: 0, capturedFrames: 0, retainedDataFrames: 0 };
+    st = createAgentStreamState();
     streams.set(e.id, st);
   }
   if (isDataFrame) st.capturedFrames++;
   st.dropped = false;
-  let frameText = maskedLine;
-  let bytes = Buffer.byteLength(frameText, 'utf8');
-  if (bytes + 1 > AGENT_STREAM_MAX_BYTES) {
-    frameText = trimUtf8TailSafe(frameText, Math.max(0, AGENT_STREAM_MAX_BYTES - 1));
-    bytes = Buffer.byteLength(frameText, 'utf8');
-    st.truncated = true;
-    e.bodyTruncated = true;
-  } else {
-    frameText = detachDisplayText(frameText);
-  }
-  st.frames.push({ text: frameText, bytes, isDataFrame });
-  st.totalBytes += bytes;
-  if (isDataFrame) st.retainedDataFrames++;
-  tab.netAgentStreamBytes = (tab.netAgentStreamBytes ?? 0) + bytes;
-  while (st.totalBytes > AGENT_STREAM_MAX_BYTES && st.frames.length > 1) {
-    const gone = st.frames.shift()!;
-    st.totalBytes = Math.max(0, st.totalBytes - gone.bytes);
-    tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - gone.bytes);
-    if (gone.isDataFrame) st.retainedDataFrames = Math.max(0, st.retainedDataFrames - 1);
+  const rawBytes = Buffer.byteLength(line, 'utf8');
+  const frame: NetAgentStreamFrame = {
+    ts: Date.now(),
+    dir: opts.dir,
+    raw: rawBytes <= AGENT_STREAM_MAX_BYTES ? detachDisplayText(line) : line,
+    bytes: rawBytes,
+    ...(skipMask ? { skipMask: true } : {}),
+  };
+  const beforeBytes = st.ring.bytes;
+  const pushRes = st.ring.push(frame);
+  tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - beforeBytes + st.ring.bytes);
+  if (pushRes.itemTruncated || pushRes.evictedFrames > 0 || pushRes.dropped) {
     st.truncated = true;
     e.bodyTruncated = true;
   }
@@ -947,11 +962,9 @@ function appendStreamBody(
       if ((tab.netAgentStreamBytes ?? 0) <= AGENT_STREAM_TAB_BUDGET) break;
       if (candidate.id === e.id) continue;
       const other = streams.get(candidate.id);
-      if (!other || other.frames.length === 0) continue;
-      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - other.totalBytes);
-      other.frames = [];
-      other.totalBytes = 0;
-      other.retainedDataFrames = 0;
+      if (!other || other.ring.length === 0) continue;
+      tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - other.ring.bytes);
+      other.ring.clear();
       other.dropped = true;
       other.truncated = true;
       candidate.bodyTruncated = true;
@@ -976,7 +989,7 @@ export function onNetWebSocketFrame(
   const op = p.response?.opcode;
   const isBinary = op === 2 || op === 9 || op === 10;
   appendStreamBody(tab, e, wsFrameText(dir, op, p.response?.payloadData ?? ''), {
-    isDataFrame: true,
+    dir,
     skipMask: isBinary,
   });
   push({ ...e });
@@ -992,7 +1005,7 @@ export function onNetWebSocketFrameError(
   const p = params as { requestId?: string; errorMessage?: string };
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
-  appendStreamBody(tab, e, wsFrameErrorText(p.errorMessage), { isDataFrame: false });
+  appendStreamBody(tab, e, wsFrameErrorText(p.errorMessage), { dir: 'meta' });
   push({ ...e });
 }
 
@@ -1003,7 +1016,7 @@ export function onNetWebSocketClosed(tab: NetCaptureTab, params: Record<string, 
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
   markFinished(tab, p.requestId, hopOf(tab, p.requestId));
-  appendStreamBody(tab, e, wsClosedText(Date.now() - e.ts), { isDataFrame: false, skipMask: true });
+  appendStreamBody(tab, e, wsClosedText(Date.now() - e.ts), { dir: 'meta', skipMask: true });
   push({ ...e });
 }
 
@@ -1013,7 +1026,7 @@ export function onNetEventSourceMessage(tab: NetCaptureTab, params: Record<strin
   const e = tab.netLog.find((x) => x.id === p.requestId);
   if (!e || !p.requestId) return;
   const name = p.eventName || 'message';
-  appendStreamBody(tab, e, `SSE ${name}\n${String(p.data ?? '')}`, { isDataFrame: true });
+  appendStreamBody(tab, e, `SSE ${name}\n${String(p.data ?? '')}`, { dir: 'received' });
   push({ ...e });
 }
 
@@ -1059,18 +1072,26 @@ export async function collectNetworkBodies(
       continue;
     }
     const agentStream = tab.netAgentStreams?.get(e.id);
-    if (agentStream && agentStream.frames.length > 0 && e.body !== undefined) {
+    if (agentStream && agentStream.ring.length > 0 && e.body !== undefined) {
+      let retainedDataFrames = 0;
+      const body = agentStream.ring.materialize({
+        trailingSeparator: true,
+        transform: (frame) => {
+          if (frame.dir !== 'meta') retainedDataFrames++;
+          return materializeStreamFrame(frame);
+        },
+      });
       out.set(id, {
-        body: `${agentStream.frames.map((f) => f.text).join('\n')}\n`,
+        body,
         base64Encoded: false,
-        wsFrameCount: agentStream.retainedDataFrames,
+        wsFrameCount: retainedDataFrames,
         wsCapturedFrameCount: agentStream.capturedFrames,
-        ...(agentStream.truncated ? { wsTruncated: true } : {}),
+        ...(agentStream.truncated || agentStream.ring.truncated ? { wsTruncated: true } : {}),
       });
       continue;
     }
     const lowerType = (e.type ?? '').toLowerCase();
-    if (lowerType === 'websocket' || lowerType === 'eventsource') {
+    if (agentStream || lowerType === 'websocket' || lowerType === 'eventsource') {
       if (agentStream?.dropped || e.bodyTruncated || e.body !== undefined) {
         const failure = droppedNetBodyFailure(e, agentStream?.dropped === true);
         out.set(id, { code: failure.code, unavailable: bodyFailureText(failure) });
@@ -1154,12 +1175,10 @@ function clearStreamEntry(
   entry: NetCaptureEntry | undefined,
   reason: 'old-document' | 'global-pressure',
 ): number {
-  if (st.frames.length === 0) return 0;
-  const reclaimed = st.totalBytes;
+  if (st.ring.length === 0) return 0;
+  const reclaimed = st.ring.bytes;
   tab.netAgentStreamBytes = Math.max(0, (tab.netAgentStreamBytes ?? 0) - reclaimed);
-  st.frames = [];
-  st.totalBytes = 0;
-  st.retainedDataFrames = 0;
+  st.ring.clear();
   st.dropped = true;
   st.truncated = true;
   if (entry) {
@@ -1224,6 +1243,7 @@ export function trimGlobalGroupsNetBodies(
   protectTab?: NetCaptureTab,
   highWaterBytes = GLOBAL_NET_BODY_BUDGET,
   lowWaterBytes = GLOBAL_NET_BODY_TARGET,
+  gate?: ByteWatermarkGate,
 ): { tabsTouched: number; reclaimedBytes: number } {
   let total = 0;
   const candidates: NetCaptureTab[] = [];
@@ -1234,7 +1254,11 @@ export function trimGlobalGroupsNetBodies(
       if (used > 0) candidates.push(tab);
     }
   }
-  if (total <= highWaterBytes) return { tabsTouched: 0, reclaimedBytes: 0 };
+  if (total <= highWaterBytes) {
+    gate?.shouldRun(total);
+    return { tabsTouched: 0, reclaimedBytes: 0 };
+  }
+  if (gate && !gate.shouldRun(total)) return { tabsTouched: 0, reclaimedBytes: 0 };
 
   candidates.sort((a, b) => {
     const recDiff = Number(Boolean(a.recording)) - Number(Boolean(b.recording));
@@ -1271,6 +1295,7 @@ export function trimGlobalGroupsNetBodies(
     }
   }
 
+  gate?.record(total);
   return { tabsTouched: touched.size, reclaimedBytes };
 }
 

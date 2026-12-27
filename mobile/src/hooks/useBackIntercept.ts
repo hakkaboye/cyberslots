@@ -236,6 +236,20 @@ function reconcile(): void {
   const delta = curLen - prevLen;
 
   if (delta > 0) {
+    // 1→N 同帧切换（如关闭 A、同时打开 B+C）：先把被替换的旧栈顶槽位原地 replaceState 为 B，
+    // 再把其余新增弹层（C...）逐个 pushState，避免底槽残留旧弹层的 history.state。
+    if (prevLen > 0) {
+      const prevTop = prevEntries[prevLen - 1];
+      const slot = cur[prevLen - 1];
+      if (
+        prevTop &&
+        slot &&
+        slot.id !== prevTop.id &&
+        sameHistoryState(history.state, prevTop.state ?? { modalBack: true })
+      ) {
+        history.replaceState(slot.state ?? { modalBack: true }, '');
+      }
+    }
     // 新增了弹层：从旧栈顶之上逐个 pushState。
     for (let i = prevLen; i < curLen; i++) {
       const state = cur[i]?.state ?? { modalBack: true };

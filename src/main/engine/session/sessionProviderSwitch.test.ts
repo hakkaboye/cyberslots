@@ -565,4 +565,24 @@ describe('switchCodexSessionProvider', () => {
     ).rejects.toThrow(/默认配置已变化|defaults changed/);
     expect(driftLive.meta.codexProviderId).toBe('custom');
   });
+
+  it('awaits async setEffortDirect before reading latest.meta.effort into SwitchProviderResult', async () => {
+    const home = makeCodexHome(VALID_MULTI_TOML);
+    const { host, live } = makeHost({
+      home,
+      meta: { codexProviderId: 'custom', modelId: 'old-model', effort: 'low' },
+    });
+    host.setEffortDirect = async (_sid, effort) => {
+      await new Promise((r) => setTimeout(r, 15));
+      live.meta.effort = effort ?? undefined;
+    };
+    const res = await switchCodexSessionProvider(host, {
+      sessionId: 's1',
+      providerId: 'custom',
+      modelId: 'new-model',
+      effort: 'high',
+    });
+    expect(res.effort).toBe('high');
+    expect(live.meta.effort).toBe('high');
+  });
 });

@@ -1581,4 +1581,196 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', { timeout: 18
     }
   }, 180_000);
 
+  it('P 飞行临近落位时目标上方异步增高（Mermaid/图片/预览）：同帧补偿 scrollTop，绝不冲过目标上方再往下回拉', async () => {
+    allMessages = buildConversation(28); // 84 条，轻量快速
+    const { root, host } = await mountPage(1600);
+    try {
+      seedHeights();
+      await scrollToRatio(host, 0.55);
+      expect(await waitFor(host, 'button[aria-label="回到这条提问"]')).not.toBeNull();
+
+      expect(clickPin(host)).toBe(true);
+      const id = flashId(host);
+      expect(id).not.toBeNull();
+
+      // 采样目标相对视口偏移：向上飞时 offset 单调递增接近 +12px，绝不允许冲到 >> +12px 再被往下拉回。
+      const seq: number[] = [];
+      const pushOff = (): void => {
+        const off = offsetOf(host, id!);
+        if (off != null) seq.push(off);
+      };
+      pushOff();
+      for (let i = 0; i < 6; i += 1) {
+        await settle(40);
+        pushOff();
+      }
+      // 临近落位时，目标上方节点突然异步长高 +600px（复刻 Mermaid / HTML 预览 / 图片回包）：
+      // 旧实现不补偿 scrollTop，目标瞬间被顶到 +400~+600px（画面猛地上冲），随后再被平滑往下拉回 +12px。
+      growAboveTarget(host, id!, 600);
+      geom.fireResize();
+      pushOff();
+      for (let i = 0; i < 16; i += 1) {
+        await settle(40);
+        pushOff();
+      }
+
+      const { back, net } = reverseStats(seq);
+      expect(net).toBeGreaterThan(0);
+      expect(Math.max(...seq)).toBeLessThanOrEqual(12 + 8); // 严禁冲过目标上方
+      expect(back).toBeLessThanOrEqual(2); // 零向下回拉段
+      expect(geom.unrelatedCancel).toBe(0);
+
+      await settle(3000);
+      const off = offsetOf(host, id!);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll());
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 180_000);
+
+  it('Q 未加载多阶段任务链补出目标提问后瞬间折拢：同帧防上冲钉位，不甩到目标上方再回拉', async () => {
+    // 构造 > FULL_LOAD_MAX_TOTAL(300) 且任务链长于首屏 3 页补页上限(350)的轻量长会话：
+    //  - 0..319：早期回合 0（折叠为单行 + 1 条高正文 p0-ans），确保目标提问 u-task-root 上方存在高内容（contentTop >= 800）；
+    //  - 320：目标提问 u-task-root；
+    //  - 321..702（382 条）：10 个无 user 的多阶段子任务回合（每阶段 36 条折叠步骤 + 1 条高文本 stg-tx + turn_end），
+    //    首屏尾窗（start≈353）内 afterUser=false（stg-tx 全部展开）；补出 u-task-root 后 afterUser 翻 true 瞬间折拢为
+    //    单条 worked-task 行，导致内容净收缩数千 px。
+    const targetId = 'u-task-root';
+    let stamp = 10_000;
+    const makeSteps = (prefix: string, turnId: number, count: number): RemoteMessage[] =>
+      Array.from({ length: count }, (_, i) =>
+        i % 2 === 0
+          ? ({ id: `${prefix}-th-${i}`, turnId, kind: 'thinking', text: `思考 ${i}`, streaming: false, createdAt: stamp++ } as RemoteMessage)
+          : ({ id: `${prefix}-tc-${i}`, turnId, kind: 'tool_call', title: `Read f_${i}.ts`, toolKind: 'read', toolName: 'read', status: 'completed', createdAt: stamp++ } as RemoteMessage),
+      );
+    const prefix: RemoteMessage[] = [
+      { id: 'p0-u', turnId: 0, kind: 'user', text: '早期提问', createdAt: stamp++ } as RemoteMessage,
+      ...makeSteps('p0', 0, 317),
+      { id: 'p0-ans', turnId: 0, kind: 'text', text: '早期长回答', streaming: false, createdAt: stamp++ } as RemoteMessage,
+      { id: 'p0-te', turnId: 0, kind: 'turn_end', durationMs: 3_000, createdAt: stamp++ } as RemoteMessage,
+    ];
+    const taskStages: RemoteMessage[] = [
+      { id: targetId, turnId: 50, kind: 'user', text: '多阶段任务总提问', createdAt: stamp++ } as RemoteMessage,
+    ];
+    for (let s = 0; s < 10; s += 1) {
+      const turnId = 50 + s;
+      taskStages.push(...makeSteps(`stg-${s}`, turnId, 36));
+      taskStages.push({ id: `stg-tx-${s}`, turnId, kind: 'text', text: `阶段汇报 ${s}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+      taskStages.push({ id: `stg-te-${s}`, turnId, kind: 'turn_end', durationMs: 2_000, createdAt: stamp++ } as RemoteMessage);
+    }
+    taskStages.push({ id: 'stg-final', turnId: 60, kind: 'text', text: '最终汇总结果', streaming: false, createdAt: stamp++ } as RemoteMessage);
+    taskStages.push({ id: 'stg-final-te', turnId: 60, kind: 'turn_end', durationMs: 1_500, createdAt: stamp++ } as RemoteMessage);
+    allMessages = [...prefix, ...taskStages];
+
+    // 停在首屏（600ms，未触发 900ms 暖加载），窗口起点停在任务链中段（无 user）
+    const { root, host } = await mountPage(600);
+    try {
+      // p0-ans 撑高目标提问上方内容（≥800px）；stg-tx 赋予较大高度，令补全 u-task-root 触发折拢时 scrollHeight 骤降数千 px
+      seedHeights((m) => (m.id === 'p0-ans' ? 900 : m.id.startsWith('stg-tx-') ? 500 : heightOf(m)));
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).toBeNull();
+
+      // 停留在任务链中段（可见项全是将被 worked-task 吞并的阶段文本，前插补偿被迫退回负 scrollHeight 差）
+      geom.setScrollTop(500);
+      await settle(60);
+      const pin = await waitFor(host, 'button[aria-label="回到这条提问"]');
+      expect(pin?.textContent).toBe('多阶段任务总提问');
+
+      expect(clickPin(host)).toBe(true);
+      const seq: number[] = [];
+      for (let i = 0; i < 30; i += 1) {
+        await settle(40);
+        const off = offsetOf(host, targetId);
+        if (off != null) seq.push(off);
+      }
+
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).not.toBeNull();
+      expect(seq.length).toBeGreaterThan(0);
+      // 关键判据：折拢后绝不允许 scrollTop 被砸到 0（targetId 偏移数百上千 px）再往下拉回
+      expect(Math.max(...seq)).toBeLessThanOrEqual(12 + 8);
+      expect(reverseStats(seq).back).toBeLessThanOrEqual(2);
+      expect(geom.unrelatedCancel).toBe(0);
+
+      await settle(3000);
+      const off = offsetOf(host, targetId);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll());
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 180_000);
+
+  it('R 已加载目标飞行中闸停在途 scroll 预取：锁内不落地打断平滑滚动，释放且近顶时自动续载', async () => {
+    // 797 条轻量长对话：0..721 为早期大回合（即使自适应单页上限拉满 499，暖加载封顶后 start≈218，m-0 仍未加载），722..796 为 25 轮已加载问答
+    let stamp = 10_000;
+    const earlySteps: RemoteMessage[] = Array.from({ length: 720 }, (_, i) =>
+      i % 2 === 0
+        ? ({ id: `e-th-${i}`, turnId: 0, kind: 'thinking', text: `早思考 ${i}`, streaming: false, createdAt: stamp++ } as RemoteMessage)
+        : ({ id: `e-tc-${i}`, turnId: 0, kind: 'tool_call', title: `Read e_${i}.ts`, toolKind: 'read', toolName: 'read', status: 'completed', createdAt: stamp++ } as RemoteMessage),
+    );
+    const loadedTurns: RemoteMessage[] = [];
+    for (let t = 1; t <= 25; t += 1) {
+      loadedTurns.push({ id: `lu-${t}`, turnId: t, kind: 'user', text: `已加载提问 ${t}`, createdAt: stamp++ } as RemoteMessage);
+      loadedTurns.push({ id: `lth-${t}`, turnId: t, kind: 'thinking', text: `思考 ${t}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+      loadedTurns.push({ id: `ltx-${t}`, turnId: t, kind: 'text', text: `回答 ${t}`, streaming: false, createdAt: stamp++ } as RemoteMessage);
+    }
+    allMessages = [
+      { id: 'm-0', turnId: 0, kind: 'user', text: '最早提问', createdAt: stamp++ } as RemoteMessage,
+      ...earlySteps,
+      { id: 'e-ans', turnId: 0, kind: 'text', text: '早期收口', streaming: false, createdAt: stamp++ } as RemoteMessage,
+      { id: 'e-te', turnId: 0, kind: 'turn_end', durationMs: 5_000, createdAt: stamp++ } as RemoteMessage,
+      ...loadedTurns,
+    ];
+    const { root, host } = await mountPage(2600);
+    try {
+      seedHeights((m) => (m.id.startsWith('e-') ? 1 : m.id === 'lu-1' ? 20 : heightOf(m)));
+      expect(host.querySelector('[data-msg-id="m-0"]')).toBeNull(); // 暖加载封顶后顶部仍有更早历史未加载
+      expect(host.querySelector('[data-msg-id="lu-1"]')).not.toBeNull(); // lu-1 已在 DOM
+      expect(geom.contentTop('lu-1')).toBeLessThanOrEqual(20); // lu-1 贴近窗口顶部，scrollTop=75 时完全滚出顶缘
+
+      // 先停在 260，再扣闸滚入 < 80 阈值触发在途 trigger='scroll'；同时 lu-1 已完全滚出顶缘且距目标 ≥ 48px
+      geom.setScrollTop(260);
+      await settle(60);
+      olderGate = [];
+      geom.setScrollTop(75);
+      await settle(40);
+      expect(olderGate.length).toBeGreaterThan(0); // 前提：确有一批 trigger='scroll' 已在途
+
+      const pin = await waitFor(host, 'button[aria-label="回到这条提问"]');
+      expect(pin?.textContent).toBe('已加载提问 1');
+      const heightBefore = geom.scrollHeight();
+
+      expect(clickPin(host)).toBe(true);
+      const jumpedId = flashId(host);
+      expect(jumpedId).toBe('lu-1');
+
+      // 在飞行中放行在途 scroll 预取：必须被闸停，不得落地改写 scrollHeight 或打断平滑飞行
+      await releaseOlder();
+      const seq: number[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        await settle(40);
+        const off = offsetOf(host, 'lu-1');
+        if (off != null) seq.push(off);
+      }
+      expect(geom.scrollHeight()).toBe(heightBefore);
+      expect(reverseStats(seq).back).toBeLessThanOrEqual(2);
+      expect(geom.unrelatedCancel).toBe(0);
+
+      // 落位完成且释放锁后（落点 scrollTop=0 < 80），被闸停的 scroll 预取自动恢复补页
+      await settle(3200);
+      const off = offsetOf(host, 'lu-1');
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(12); // 目标位于顶部 0，钳制到 scrollTop=0 时 offset=0
+      await pump(1000);
+      expect(geom.scrollHeight()).toBeGreaterThan(heightBefore);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 180_000);
+
 });

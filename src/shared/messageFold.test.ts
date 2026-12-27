@@ -1814,4 +1814,36 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(card.content?.input).toBe('{"timeoutMs":10000}');
     expect(card.content?.text).toBe('{"passed":true}');
   });
+
+  it('tool.upsert：非 task 新卡无 title 时优先回落 toolName 而非随机 toolCallId', () => {
+    const withName = fold(
+      [],
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'call_orphan_1',
+        toolName: 'cs__cyberslots-computer__screenshot',
+        toolKind: 'other',
+        status: 'completed',
+        content: { text: '[screenshot] 主屏图 1568x882' },
+      },
+      ctx,
+    );
+    expect((withName[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).title).toBe(
+      'cs__cyberslots-computer__screenshot',
+    );
+
+    const withoutName = fold(
+      [],
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'call_orphan_2',
+        toolKind: 'other',
+        status: 'completed',
+      },
+      ctx,
+    );
+    expect((withoutName[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).title).toBe('call_orphan_2');
+  });
 });

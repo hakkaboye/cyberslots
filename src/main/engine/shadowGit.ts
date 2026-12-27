@@ -25,6 +25,7 @@ import { app } from 'electron';
 import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
+import { noteMainActivity } from '../system/mainActivity';
 import { dirSize } from '../fs/dirSize';
 import { throwIfAborted } from '../util/async';
 import { createKeyedMutex } from '../util/concurrency';
@@ -33,6 +34,11 @@ import { canonicalPathOf } from '../util/pathIdentity';
 import { shadowEventBus, generateTraceId } from './shadowGitObserver';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 import { cleanStaleTmpPacksInDir, destroyShadowRepoByName, quickPackBytes, runShadowGc } from './shadowGitGc';
+import {
+  readSnapshotPairReadOnly,
+  type ReadOnlySnapshotPairOpts,
+  type ReadOnlySnapshotPairResult,
+} from './shadowGitReadOnly';
 import {
   assessShadowRootByBfs,
   buildShadowGitEnv,
@@ -326,8 +332,8 @@ export class ShadowGit {
     return join(this.base, ShadowGit.repoNameFor(root));
   }
 
-  private lockRepo<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
-    return this.locks.run(repoKey.toLowerCase(), fn);
+  private lockRepo<T>(repoKey: string, fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.locks.run(repoKey.toLowerCase(), fn, signal);
   }
 
   /** 判定指定仓库键（sha1(root) 目录名，大小写无关）此刻是否正持有串行锁。 */
@@ -500,6 +506,7 @@ export class ShadowGit {
     args: string[],
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
+    noteMainActivity('git');
     const workTree = opts?.workTree !== false;
     try {
       const { stdout, stderr } = await execFileAsync('git', this.gitArgv(gitdir, root, args, workTree), {
@@ -531,6 +538,7 @@ export class ShadowGit {
     input: string,
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
+    noteMainActivity('git');
     const workTree = opts?.workTree !== false;
     return new Promise((resolve) => {
       const child = execFile(
@@ -569,6 +577,7 @@ export class ShadowGit {
     args: string[],
     opts?: { timeoutMs?: number },
   ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
+    noteMainActivity('git');
     return new Promise((resolve) => {
       execFile(
         'git',
@@ -1197,6 +1206,33 @@ export class ShadowGit {
     return res.status === 'ok' ? res.content : null;
   }
 
+  /** 零副作用只读读取 `(beforeHash, afterHash)` 双侧快照正文（绝不 init/assess/refuse/destroy 影子仓）。 */
+  readSnapshotPairReadOnly(
+    root: string,
+    beforeHash: string,
+    afterHash: string,
+    abs: string,
+    opts: ReadOnlySnapshotPairOpts,
+  ): Promise<ReadOnlySnapshotPairResult> {
+    return readSnapshotPairReadOnly(
+      {
+        gitdirFor: (r) => this.gitdirFor(r),
+        lockRepo: (repoKey, fn, signal) => this.lockRepo(repoKey, fn, signal),
+        normalizeRel: normalizeShadowRel,
+        isValidRel: isValidShadowRel,
+        isWinFlavor: isWinPathFlavor,
+        isBinarySkippedRel: isShadowBinarySkippedRel,
+        isTimeoutKill,
+        validTreeHashRe: VALID_TREE_HASH_RE,
+      },
+      root,
+      beforeHash,
+      afterHash,
+      abs,
+      opts,
+    );
+  }
+
   /** 快照里某文件的**原始字节**（null = 快照中不存在/不可读）。
    *
    *  与 show() 的差别只在解码：回执校验要按 git blob 协议精确计算 hash，
@@ -1723,6 +1759,7 @@ export class ShadowGit {
       writeFileSync(bse, base, 'utf8');
       writeFileSync(oth, other, 'utf8');
       try {
+        noteMainActivity('git');
         const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
           env: this.gitEnv(),
           windowsHide: true,
@@ -1903,6 +1940,7 @@ export class ShadowGit {
       code: number | string | undefined;
       timedOut: boolean;
     }>((resolvePromise) => {
+      noteMainActivity('git');
       const child = execFile(
         'git',
         argv,

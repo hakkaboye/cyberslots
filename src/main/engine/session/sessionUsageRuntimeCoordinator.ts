@@ -32,7 +32,14 @@ import {
   collectEffectiveSessionRows,
   type EffectiveSessionRow,
 } from '../../usage/effectiveUsageCore';
-import type { CheckpointSource, LedgerEngineId, UsageLedger, UsageLedgerEntry, UsageRow } from '../../usage/usageLedger';
+import {
+  getLedgerEntriesForSession,
+  type CheckpointSource,
+  type LedgerEngineId,
+  type UsageLedger,
+  type UsageLedgerEntry,
+  type UsageRow,
+} from '../../usage/usageLedger';
 import type { AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../../usage/usageGrouping';
 import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
@@ -45,15 +52,22 @@ import {
   buildCheckpointRowFromSnapshot,
   buildCheckpointRowFromUsage,
 } from './sessionUsageCheckpointRow';
+import {
+  collectInFlightCheckpointBatch,
+  hasNonZeroInFlightSnap,
+  markCollectedCheckpointDispatched,
+  recordCheckpointQuintuple,
+  rollbackCollectedCheckpointDispatched,
+  type CollectedCheckpointRow,
+  type RecentCheckpointQuintuple,
+} from './sessionUsageCheckpointBatch';
 import { maxTurnIdWithFallback } from './usageSeedStart';
 import type { LiveSession } from './sessionTypes';
 import { normalizeModelName, priceRowSegments, rowSegments } from './sessionUsageLedgerCoordinator';
 import {
-  buildCheckpointSig,
   deleteTurnSlot,
   getTurnSlot,
   listTurnSlots,
-  sameCheckpointSig,
   upsertTurnSlot,
   type InFlightCheckpointSig,
   type InFlightTurnSlot,
@@ -91,7 +105,7 @@ interface OwnUsageCostCacheEntry {
   pricingTbl: readonly PricingEntry[];
   claudeAliasSig: string;
   liveRows: readonly UsageRow[];
-  sessionRollback: UsageLedgerEntry | undefined;
+  sessionRollbackEntries: readonly Readonly<UsageLedgerEntry>[];
   result: OwnUsageCostResult;
 }
 
@@ -100,7 +114,7 @@ const CLAUDE_ALIAS_SET = new Set(['default', 'custom', 'sonnet', 'opus', 'haiku'
 function mayUseClaudeAlias(
   engine: EngineId,
   liveRows: readonly UsageRow[],
-  rollback: UsageLedgerEntry | undefined,
+  rollbacks: readonly Readonly<UsageLedgerEntry>[],
 ): boolean {
   if (usesClaudeModelLabels(engine)) return true;
   const checkRows = (rows: readonly UsageRow[]): boolean =>
@@ -111,7 +125,10 @@ function mayUseClaudeAlias(
         (r.display !== undefined && CLAUDE_ALIAS_SET.has(r.display)) ||
         (r.byModel?.some((s) => CLAUDE_ALIAS_SET.has(s.model)) ?? false),
     );
-  return checkRows(liveRows) || (rollback ? usesClaudeModelLabels(rollback.engine) || checkRows(rollback.rows) : false);
+  return (
+    checkRows(liveRows) ||
+    rollbacks.some((rollback) => usesClaudeModelLabels(rollback.engine) || checkRows(rollback.rows))
+  );
 }
 
 function claudeAliasFingerprint(): string {
@@ -156,14 +173,26 @@ function sameUsageRow(a: UsageRow, b: UsageRow): boolean {
 }
 
 function sameSessionLedgerEntry(
-  a: UsageLedgerEntry | undefined,
-  b: UsageLedgerEntry | undefined,
+  a: Readonly<UsageLedgerEntry> | undefined,
+  b: Readonly<UsageLedgerEntry> | undefined,
 ): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   if (a.engine !== b.engine || a.rows.length !== b.rows.length) return false;
   for (let i = 0; i < a.rows.length; i += 1) {
     if (!sameUsageRow(a.rows[i]!, b.rows[i]!)) return false;
+  }
+  return true;
+}
+
+function sameSessionLedgerEntries(
+  a: readonly Readonly<UsageLedgerEntry>[],
+  b: readonly Readonly<UsageLedgerEntry>[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!sameSessionLedgerEntry(a[i], b[i])) return false;
   }
   return true;
 }
@@ -199,8 +228,10 @@ export type InFlightTurnEntry = InFlightTurnSlot;
 export interface UsageRuntimeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping' | 'notifications'> };
-  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'>;
-  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries' | 'append' | 'removeTurns'>;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'> &
+    Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'entries' | 'append' | 'removeTurns'> &
+    Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId' | 'appendBatch'>>;
   resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
   resolveCodexProviderForSession?: (sessionProviderId?: string) => Promise<CodexProviderSessionScope | undefined>;
   readonly turnOpen: Set<string>;
@@ -251,7 +282,7 @@ export interface UsageRuntimeHost {
 export class SessionUsageRuntimeCoordinator {
   private readonly lastBgTaskActiveCount = new Map<string, number>();
   private readonly lastBgNonMonitorActiveCount = new Map<string, number>();
-  private readonly recentCheckpointQuintuples = new Map<string, Array<{ turnId: number; quintuple: string }>>();
+  private readonly recentCheckpointQuintuples = new Map<string, RecentCheckpointQuintuple[]>();
   private readonly messageSummaryCache = new Map<string, MessageTimingSummaryCacheEntry>();
   private readonly ownUsageCostCache = new Map<string, OwnUsageCostCacheEntry>();
   private pricingWarnWindowAt = 0;
@@ -396,8 +427,8 @@ export class SessionUsageRuntimeCoordinator {
     buildInFlightRows?: (liveTurnIds: ReadonlySet<number>) => UsageRow[],
     prefetched?: {
       liveRows: UsageRow[];
-      rollbackEntries: UsageLedgerEntry[];
-      checkpointEntries: UsageLedgerEntry[];
+      rollbackEntries: readonly Readonly<UsageLedgerEntry>[];
+      checkpointEntries: readonly Readonly<UsageLedgerEntry>[];
     },
   ): { liveRows: UsageRow[]; ledgerRows: UsageRow[]; rows: EffectiveSessionRow[] } {
     const liveRows = prefetched?.liveRows ?? this.host.usageRows(sessionId, meta.modelId, meta.engine);
@@ -406,8 +437,10 @@ export class SessionUsageRuntimeCoordinator {
     const rows = collectEffectiveSessionRows({
       sessionId,
       liveRows,
-      rollbackEntries: prefetched?.rollbackEntries ?? this.host.usageRollbackLedger.entries(),
-      checkpointEntries: prefetched?.checkpointEntries ?? this.host.usageCheckpointLedger.entries(),
+      rollbackEntries:
+        prefetched?.rollbackEntries ?? getLedgerEntriesForSession(this.host.usageRollbackLedger, sessionId),
+      checkpointEntries:
+        prefetched?.checkpointEntries ?? getLedgerEntriesForSession(this.host.usageCheckpointLedger, sessionId),
       repairLedgerRows: (sid, engine, rs) => this.host.repairLedgerRows(sid, engine, rs),
       authoritativeRowsFor: (sid) => this.host.authoritativeRowsFor(sid),
       inFlightRows,
@@ -584,11 +617,10 @@ export class SessionUsageRuntimeCoordinator {
     const pricingTbl = pricingTable();
     const preStamp = this.host.messageRevisionStamp(sessionId);
     const rawLiveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
-    const rollbackEntries = this.host.usageRollbackLedger.entries();
-    const checkpointEntries = this.host.usageCheckpointLedger.entries();
-    const sessionRollback = rollbackEntries.find((e) => e.sessionId === sessionId);
-    const hasCheckpoint = checkpointEntries.some((e) => e.sessionId === sessionId);
-    const claudeAliasSig = mayUseClaudeAlias(meta.engine, rawLiveRows, sessionRollback)
+    const sessionRollbackEntries = getLedgerEntriesForSession(this.host.usageRollbackLedger, sessionId);
+    const sessionCheckpointEntries = getLedgerEntriesForSession(this.host.usageCheckpointLedger, sessionId);
+    const hasCheckpoint = sessionCheckpointEntries.length > 0;
+    const claudeAliasSig = mayUseClaudeAlias(meta.engine, rawLiveRows, sessionRollbackEntries)
       ? claudeAliasFingerprint()
       : '';
     if (preStamp && !hasCheckpoint) {
@@ -604,7 +636,7 @@ export class SessionUsageRuntimeCoordinator {
         hit.pricingTbl === pricingTbl &&
         hit.claudeAliasSig === claudeAliasSig &&
         hit.liveRows === rawLiveRows &&
-        sameSessionLedgerEntry(hit.sessionRollback, sessionRollback)
+        sameSessionLedgerEntries(hit.sessionRollbackEntries, sessionRollbackEntries)
       ) {
         touchLru(this.ownUsageCostCache, sessionId, hit, USAGE_COST_CACHE_MAX);
         this.notePricingDuration(sessionId, startedAt, true);
@@ -622,8 +654,8 @@ export class SessionUsageRuntimeCoordinator {
     const bucketsForModel = new UsageGroupBuckets(usageGroupingEnabled);
     const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, meta, undefined, {
       liveRows: rawLiveRows,
-      rollbackEntries,
-      checkpointEntries,
+      rollbackEntries: sessionRollbackEntries,
+      checkpointEntries: sessionCheckpointEntries,
     });
     const accumRow = (r: UsageRow): void => {
       for (const s of priceRowSegments(r, cnyRate, pricingTbl)) {
@@ -695,7 +727,7 @@ export class SessionUsageRuntimeCoordinator {
           pricingTbl,
           claudeAliasSig,
           liveRows: rawLiveRows,
-          sessionRollback,
+          sessionRollbackEntries,
           result: cloneOwnUsageCostResult(result),
         },
         USAGE_COST_CACHE_MAX,
@@ -806,9 +838,10 @@ export class SessionUsageRuntimeCoordinator {
       Math.max(this.host.maxSessionTurnId.get(sessionId) ?? 0, startupFacts.maxTurnId),
       () => this.host.getMessages(sessionId),
     );
-    for (const e of [...this.host.usageCheckpointLedger.entries(), ...this.host.usageRollbackLedger.entries()]) {
-      if (e.sessionId !== sessionId) continue;
-      for (const r of e.rows) if (r.turnId !== undefined && r.turnId > max) max = r.turnId;
+    for (const ledger of [this.host.usageCheckpointLedger, this.host.usageRollbackLedger]) {
+      for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
+        for (const r of e.rows) if (r.turnId !== undefined && r.turnId > max) max = r.turnId;
+      }
     }
     return max;
   }
@@ -845,30 +878,45 @@ export class SessionUsageRuntimeCoordinator {
   }
 
   private recordCheckpointAppend(sessionId: string, engine: LedgerEngineId, row: UsageRow): void {
-    const tokens = row.input + row.output + row.cached;
-    if (tokens > 0 && row.turnId !== undefined) {
-      const quintuple = `${engine}|${normalizeModelName(row.model)}|${row.input}|${row.output}|${row.cached}`;
-      const list = this.recentCheckpointQuintuples.get(sessionId) ?? [];
-      const prior = list.find((it) => it.turnId !== row.turnId && it.quintuple === quintuple);
-      if (prior) {
-        log.warn('usage', 'checkpoint.phantom_suspect', {
-          sessionId,
-          turnId: row.turnId,
-          matchedTurnId: prior.turnId,
-          engine,
-          model: row.model,
-          input: row.input,
-          output: row.output,
-          cached: row.cached,
-          ...(row.checkpointSource ? { checkpointSource: row.checkpointSource } : {}),
-        });
-      }
-      const nextList = list.filter((it) => it.turnId !== row.turnId);
-      nextList.push({ turnId: row.turnId, quintuple });
-      if (nextList.length > 8) nextList.shift();
-      this.recentCheckpointQuintuples.set(sessionId, nextList);
-    }
+    recordCheckpointQuintuple(this.recentCheckpointQuintuples, sessionId, engine, row);
     void this.host.usageCheckpointLedger.append(sessionId, engine, [row], { merge: true });
+  }
+
+  private recordCheckpointBatch(items: readonly CollectedCheckpointRow[]): void {
+    if (items.length === 0) return;
+    for (const item of items) {
+      recordCheckpointQuintuple(this.recentCheckpointQuintuples, item.sessionId, item.engine, item.row);
+    }
+    const ledger = this.host.usageCheckpointLedger;
+    if (items.length === 1 || typeof ledger.appendBatch !== 'function') {
+      for (const item of items) {
+        const single = [item];
+        const hasRollback = item.slot !== undefined && item.nextSig !== undefined;
+        markCollectedCheckpointDispatched(single);
+        const onError = hasRollback ? (): void => rollbackCollectedCheckpointDispatched(single) : undefined;
+        const opts = onError ? { merge: true, onError } : { merge: true };
+        try {
+          const p = ledger.append(item.sessionId, item.engine, [item.row], opts);
+          if (onError) void Promise.resolve(p).catch(onError);
+        } catch {
+          onError?.();
+        }
+      }
+      return;
+    }
+    const hasRollback = items.some((item) => item.slot !== undefined && item.nextSig !== undefined);
+    markCollectedCheckpointDispatched(items);
+    const onError = hasRollback ? (): void => rollbackCollectedCheckpointDispatched(items) : undefined;
+    const opts = onError ? { merge: true, onError } : { merge: true };
+    try {
+      const p = ledger.appendBatch(
+        items.map((item) => ({ sessionId: item.sessionId, engine: item.engine, rows: [item.row] })),
+        opts,
+      );
+      if (onError) void Promise.resolve(p).catch(onError);
+    } catch {
+      onError?.();
+    }
   }
 
   onBackgroundTasksSnapshot(sessionId: string, snapshot: BackgroundTaskSnapshot): void {
@@ -1086,84 +1134,67 @@ export class SessionUsageRuntimeCoordinator {
       if (s.adapter) this.host.flushBackgroundUsage(sessionId);
     }
     if (this.host.inFlightTurn.size === 0) return;
-    for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const s = this.host.sessions.get(sessionId);
-      const activeEpoch = s?.adapterEpoch ?? 0;
-      if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
-      const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (
-        !snap ||
-        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0 &&
-          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) === 0)
-      ) {
-        continue;
-      }
-      const nextSig = buildCheckpointSig(snap);
-      if (sameCheckpointSig(inflight.lastWritten, nextSig)) continue;
-      const row = this.checkpointRowFromSnapshot({
-        turnId: inflight.turnId,
-        model: inflight.model,
-        engine: inflight.engine,
-        source: 'inflight',
-        snap,
-        startedAt: inflight.startedAt,
-        ts: Date.now(),
-      });
-      this.recordCheckpointAppend(sessionId, inflight.engine, row);
-      inflight.lastWritten = nextSig;
-    }
+    const collected = collectInFlightCheckpointBatch({
+      sessions: this.host.sessions,
+      inFlightTurn: this.host.inFlightTurn,
+      dedupeByLastWritten: true,
+      buildRow: (inflight, snap) =>
+        this.checkpointRowFromSnapshot({
+          turnId: inflight.turnId,
+          model: inflight.model,
+          engine: inflight.engine,
+          source: 'inflight',
+          snap,
+          startedAt: inflight.startedAt,
+          ts: Date.now(),
+        }),
+    });
+    this.recordCheckpointBatch(collected);
   }
 
   checkpointInFlightUsage(sessionId: string, adapter: FacetedEngineAdapter | undefined): void {
     const activeEpoch = this.host.sessions.get(sessionId)?.adapterEpoch ?? 0;
     const telemetry = asTelemetryReadable(adapter);
+    const collected: CollectedCheckpointRow[] = [];
     for (const inflight of listTurnSlots(this.host.inFlightTurn, sessionId)) {
       if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
-      const snap = telemetry?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (
-        !snap ||
-        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0 &&
-          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) <= 0)
-      ) {
-        continue;
+      try {
+        const snap = telemetry?.snapshotInFlightUsage?.(inflight.rawTurnId);
+        if (!hasNonZeroInFlightSnap(snap)) continue;
+        const row = this.checkpointRowFromSnapshot({
+          turnId: inflight.turnId,
+          model: inflight.model,
+          engine: inflight.engine,
+          source: 'inflight',
+          snap,
+          startedAt: inflight.startedAt,
+          ts: Date.now(),
+        });
+        collected.push({ sessionId, engine: inflight.engine, row });
+      } catch (err) {
+        log.warn('usage', 'in-flight usage snapshot failed', { sessionId, turnId: inflight.turnId }, err);
       }
-      const row = this.checkpointRowFromSnapshot({
-        turnId: inflight.turnId,
-        model: inflight.model,
-        engine: inflight.engine,
-        source: 'inflight',
-        snap,
-        startedAt: inflight.startedAt,
-        ts: Date.now(),
-      });
-      this.recordCheckpointAppend(sessionId, inflight.engine, row);
     }
+    this.recordCheckpointBatch(collected);
   }
 
   checkpointAllInFlight(): void {
-    for (const [sessionId, inflight] of this.host.inFlightTurn) {
-      const s = this.host.sessions.get(sessionId);
-      const activeEpoch = s?.adapterEpoch ?? 0;
-      if (inflight.adapterEpoch !== undefined && inflight.adapterEpoch < activeEpoch) continue;
-      const snap = asTelemetryReadable(s?.adapter)?.snapshotInFlightUsage?.(inflight.rawTurnId);
-      if (
-        !snap ||
-        (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0 &&
-          (snap.mainGenMs ?? 0) + (snap.subagentGenMs ?? 0) <= 0)
-      ) {
-        continue;
-      }
-      const row = this.checkpointRowFromSnapshot({
-        turnId: inflight.turnId,
-        model: inflight.model,
-        engine: inflight.engine,
-        source: 'inflight',
-        snap,
-        startedAt: inflight.startedAt,
-        ts: Date.now(),
-      });
-      this.recordCheckpointAppend(sessionId, inflight.engine, row);
-    }
+    const collected = collectInFlightCheckpointBatch({
+      sessions: this.host.sessions,
+      inFlightTurn: this.host.inFlightTurn,
+      dedupeByLastWritten: false,
+      buildRow: (inflight, snap) =>
+        this.checkpointRowFromSnapshot({
+          turnId: inflight.turnId,
+          model: inflight.model,
+          engine: inflight.engine,
+          source: 'inflight',
+          snap,
+          startedAt: inflight.startedAt,
+          ts: Date.now(),
+        }),
+    });
+    this.recordCheckpointBatch(collected);
     this.host.inFlightTurn.clear();
   }
 }

@@ -43,10 +43,10 @@ const DIFFSTAT_SCOPE_MAX_CHARS = 16_000;
 export interface ChangeListHost {
   readonly shadow: ShadowGit;
   readonly sessions: Map<string, SessionState>;
-  readonly diffStatCache: Map<string, { at: number; value: Map<string, DiffEntry> }>;
-  readonly diffStatInflight: Map<string, Promise<Map<string, DiffEntry>>>;
-  readonly diffStatDetailedCache: Map<string, { at: number; value: Map<string, DetailedDiffEntry> }>;
-  readonly diffStatDetailedInflight: Map<string, Promise<Map<string, DetailedDiffEntry>>>;
+  readonly diffStatCache: Map<string, { at: number; epoch: number; value: Map<string, DiffEntry> }>;
+  readonly diffStatInflight: Map<string, { epoch: number; promise: Promise<Map<string, DiffEntry>> }>;
+  readonly diffStatDetailedCache: Map<string, { at: number; epoch: number; value: Map<string, DetailedDiffEntry> }>;
+  readonly diffStatDetailedInflight: Map<string, { epoch: number; promise: Promise<Map<string, DetailedDiffEntry>> }>;
   readonly diffCacheEpoch: number;
   awaitRebind(sessionId: string): Promise<void>;
   clearDiffCaches?(): void;
@@ -88,23 +88,23 @@ export function sharedDiffStat(
 ): Promise<Map<string, DiffEntry>> {
   const scoped = !!paths && paths.length > 0;
   const key = scoped ? root + '|' + hash + '|' + paths!.join('\u0000') : root + '|' + hash;
-  const hit = host.diffStatCache.get(key);
-  if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
-  const run = host.diffStatInflight.get(key);
-  if (run) return run;
   const epoch = host.diffCacheEpoch;
+  const hit = host.diffStatCache.get(key);
+  if (hit && hit.epoch === epoch && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
+  const run = host.diffStatInflight.get(key);
+  if (run && run.epoch === epoch) return run.promise;
   const p = host.shadow
     .diffStat(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
       if (host.diffCacheEpoch === epoch) {
-        host.diffStatCache.set(key, { at: Date.now(), value });
+        host.diffStatCache.set(key, { at: Date.now(), epoch, value });
       }
       return value;
     })
     .finally(() => {
-      if (host.diffStatInflight.get(key) === p) host.diffStatInflight.delete(key);
+      if (host.diffStatInflight.get(key)?.promise === p) host.diffStatInflight.delete(key);
     });
-  host.diffStatInflight.set(key, p);
+  host.diffStatInflight.set(key, { epoch, promise: p });
   return p;
 }
 
@@ -132,25 +132,25 @@ export function sharedDiffStatDetailed(
   const key = scoped
     ? `${root}|${hash}|${paths!.join('\u0000')}|${worktreeSignature(root, paths!)}`
     : `${root}|${hash}`;
+  const epoch = host.diffCacheEpoch;
   const hit = host.diffStatDetailedCache.get(key);
-  if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
+  if (hit && hit.epoch === epoch && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
   const run = host.diffStatDetailedInflight.get(key);
-  if (run) return run;
+  if (run && run.epoch === epoch) return run.promise;
   // 签名换键会留下旧键：粗粒度封顶（清空整表），避免长跑无界增长。
   if (host.diffStatDetailedCache.size >= 64) host.diffStatDetailedCache.clear();
-  const epoch = host.diffCacheEpoch;
   const p = host.shadow
     .diffStatDetailed(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
       if (host.diffCacheEpoch === epoch) {
-        host.diffStatDetailedCache.set(key, { at: Date.now(), value });
+        host.diffStatDetailedCache.set(key, { at: Date.now(), epoch, value });
       }
       return value;
     })
     .finally(() => {
-      if (host.diffStatDetailedInflight.get(key) === p) host.diffStatDetailedInflight.delete(key);
+      if (host.diffStatDetailedInflight.get(key)?.promise === p) host.diffStatDetailedInflight.delete(key);
     });
-  host.diffStatDetailedInflight.set(key, p);
+  host.diffStatDetailedInflight.set(key, { epoch, promise: p });
   return p;
 }
 
@@ -512,6 +512,7 @@ export async function runAcceptChanges(
   excludePaths?: ReadonlySet<string>,
 ): Promise<void> {
   await host.awaitRebind(sessionId);
+  try {
   host.clearDiffCaches?.(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
@@ -607,6 +608,9 @@ export async function runAcceptChanges(
   }
   reclaimAbsentConfirmedCreated(s, host.activeConfirmedNewFiles?.(sessionId));
   host.persist?.(sessionId);
+  } finally {
+    host.clearDiffCaches?.();
+  }
 }
 
 export async function runAcceptMerged(

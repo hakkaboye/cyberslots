@@ -900,7 +900,7 @@ export default function HomePage(): JSX.Element {
   };
 
   return (
-    <div className="flex h-full flex-col">
+    <div data-testid="mobile-home-page" className="flex h-full flex-col">
       {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 不画底部分隔线） */}
       <div
         className="shrink-0 select-none"

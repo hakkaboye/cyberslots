@@ -879,6 +879,23 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「非开源 patch 升级以真实 12 场景回放定因果，协议零差异也要逐项审阅模型/时序波动；侧信道新增键先查既有消费链再判能力面；同候选先入观察期再走唯一写口转正，认证清单与覆盖总表同批收口」**。
 
+## 39. 2026-12-26：活跃 ACP prompt 回合内实时结算子代理完成通知（BP-ENG-058 · 代码提交 `083bf95d5`）
+
+**背景**：长回合（单轮 ~95 分钟、连续 6 轮共 15 个子代理）中，父转录已通过 `<SYSTEM_MESSAGE>` 收到全部子代理回报，但卡片全部停在 `in_progress` + 金色「后台」徽标、底部 `后台任务 (15)` 不递减；回合结束瞬间才扎堆补结 16 个。日志实证 `12-19` ~ `12-26` 共 218 条 `subagent completion received` 100% 为 `via: "transcript"`、`via: "acp"` 为 0，与 `agy` 升级无关。
+
+**判据：纯代码 bug（功能设计早已要求子代理完成即收卡；实现上活跃回合屏蔽了通知消费）**
+
+- **根因**：`antigravityTranscriptWatch.ts` 的 `pollOnce()` 自接入起在 `turnActive && !isProjectingTurn` 时首行 `if (isBusyOnAcp()) return`；`4427e4b41` / `a83425302` 仅补了活跃回合**派发绑定**的只读 peek（`peekSubagentDispatches`），未补**完成通知**的只读 peek；此前短回合靠回合末扫描或下一条 prompt 前补扫兑现，长回合即暴露积压。
+- **独立只读通知游标**：新增 `peekSubagentNotifications()` 与 `notificationPeek`，增量扫描 `SYSTEM_MESSAGE` 子代理完成/失败通知并跨拍配对 `send_message` 的 `PLANNER_RESPONSE` 与 `GENERIC` 回执、过滤 `run_command` 伪匹配；切文件/回合起跑/开投影回合同步重置，绝不推进 `watchOffset` / `turnStartOffset` / `maxSeenStepIndex`。纯判据提取至 `antigravityTurnWindowBoundary.ts`（`canPeekActiveTurnSubagentNotifications` / `NotificationPeekState` / `collectNotificationPeekStep` / `buildActiveTurnSubagentRouteCallbacks`），守 `arch-budget-guard` 400 分支上限。
+- **随既有 tailer 轮询**：`antigravitySubagentTranscript.ts` 的 host 增加 `onPollTick`，在子代理进度/统计更新后同步调用 `antigravitySubagentController.ts` 的 `pollActiveTurnSubagentNotifications()`；复用 `routeTranscriptWindowSteps` 处理同批 `msg1 + send_message` 复醒竞态（仅标记前序已消费并保持运行，不误提前结算），按契约 722 去重。零额外空转定时器。
+- **结算边界**：`AntigravityAdapter.ts` 经 `canPeekActiveTurnSubagentNotifications()` 限定仅在真实活跃 ACP `prompt()` 回合（`!disposed && started && !respawning && !adoptionBlocked && !projectingTurn && !selfResumed && hasTurnResponse`）调用 `settleSubagentCompletion(msg, false, { expectContinuation: false })`：即时收口卡片（`completed`、清 `background` 徽标）与 `background` 账本，自起回合静默窗口仍走既有转录投影，回合末重扫幂等去重。
+
+**验证（按契约 417 未跑全量）**：定向 Vitest 4 文件 160/160 通过（`antigravityTranscriptWatch.test.ts` / `antigravitySubagentController.test.ts` / `antigravitySubagentTranscript.test.ts` / `AntigravityAdapter.continuation.test.ts`，含新回归：跨拍配对与游标不变式、`onPollTick` 同批复醒竞态、真实 `session/prompt` 未 `end_turn` 前落盘 `SYSTEM_MESSAGE` 即收口且不重复结算）；接缝包 `engine-pipeline-conformance` 18 文件 427/427、`arch-budget-guard`、`scope-guard`、`oxlint`（0/0）、`doc-budget-guard` 全绿，`tsconfig.node.json` 仅余并发会话既有无关 `ompRuntimeSync.test.ts:508` 错误。**待用户实测**：重启加载新代码后，在 Antigravity 会话单回合内连续派发多轮 `invoke_subagent`，子代理回报后约 1 秒内卡片变为完成态并去掉金色「后台」徽标、底部 `后台任务 (N)` 同步递减，回合结束无多余「将在本轮结束后自动接续」公告。
+
+**关键文件**：`src/main/engine/antigravity/antigravityTranscriptWatch.ts`、`src/main/engine/antigravity/antigravityTurnWindowBoundary.ts`、`src/main/engine/antigravity/antigravitySubagentTranscript.ts`、`src/main/engine/antigravity/antigravitySubagentController.ts`、`src/main/engine/antigravity/AntigravityAdapter.ts` 与对应 3 份单测。
+
+**行为口诀**：**「活跃 ACP 回合屏蔽的是转录投影消费游标，不是后台通知舌尖：完成通知必须走独立只读 peek 随既有 tailer 轮询即时收口，且限真实 prompt 回合按 `expectContinuation=false` 结算，绝不抢跑自起静默窗口」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；一条通知只认一轮，复醒换波次键；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

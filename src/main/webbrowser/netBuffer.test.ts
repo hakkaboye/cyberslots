@@ -613,4 +613,26 @@ describe('ByteWatermarkGate · 高水位与净增长门控', () => {
     gate.reset();
     expect(gate.shouldRun(1001)).toBe(true);
   });
+
+  it('峰值后回落仍高于高水位或未经中间检查跌破再回升时，基线同步下调不产生死区', () => {
+    const gate = new ByteWatermarkGate(1000, 100);
+
+    // (a) 峰值高于高水位 -> 回落到仍高于高水位的 1200 -> 净增长 +100 立即放行（无 1200..1700 死区）
+    expect(gate.shouldRun(1600)).toBe(true);
+    gate.record(1600);
+    expect(gate.shouldRun(1200)).toBe(false);
+    expect(gate.shouldRun(1299)).toBe(false);
+    expect(gate.shouldRun(1300)).toBe(true);
+
+    // (b) 峰值高于高水位 -> 未经中间检查直接跌破高水位再回升至高水位上方 -> 基线随下调，再增 +minGrowthBytes 放行
+    gate.record(1600);
+    expect(gate.shouldRun(1100)).toBe(false);
+    expect(gate.shouldRun(1199)).toBe(false);
+    expect(gate.shouldRun(1200)).toBe(true);
+
+    // 负值输入按 0 钳位下调基线
+    gate.record(1500);
+    expect(gate.shouldRun(-50)).toBe(false);
+    expect(gate.shouldRun(1001)).toBe(true);
+  });
 });

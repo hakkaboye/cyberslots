@@ -16,11 +16,13 @@
  * 宿主叶子经 `leaves` 插槽注入（内核不 import `MessageItem`，设计 §3.5）——
  * 宿主 `SubagentTranscript.SubagentTranscriptBody` 在调用点绑定。
  */
-import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
+import { useMemo, type CSSProperties, type ReactNode } from 'react';
 
 import { buildTranscriptMessages, SUBAGENT_PROMPT_ID } from '@shared/subagentTranscript';
+import { renderItemIds } from '@shared/streamItems';
 import { buildStream, foldFinishedTurns } from '@shared/turnFold';
 import type { SubagentTranscriptEntry } from '@shared/types';
+import { resolveWorkedExpansionId, useStreamExpansion } from '@shared-ui/hooks/useStreamExpansion';
 
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import { useT } from '../../i18n';
@@ -80,16 +82,26 @@ export function buildTranscriptItems(
  *  取通宽 —— 它的语义是「过程区到此为止」，跟着缩进会读成局部装饰而非分区边界。 */
 function WorkedRow({
   item,
+  expansionScopeKey,
   render,
   leaves,
 }: {
   item: Extract<TxRenderItem, { type: 'worked' }>;
+  expansionScopeKey?: string;
   render: (it: TxStreamItem) => JSX.Element;
   leaves: TranscriptLeaves;
 }): JSX.Element {
   const { Collapsible } = leaves;
   const { workedOpen } = useFoldDefaults();
-  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const lastItemId = useMemo(() => {
+    for (let i = item.items.length - 1; i >= 0; i -= 1) {
+      const ids = renderItemIds(item.items[i]!);
+      if (ids.length > 0) return ids[ids.length - 1];
+    }
+    return undefined;
+  }, [item.items]);
+  const expansionItemId = resolveWorkedExpansionId(item.key, item.stageCount, lastItemId, item.anchorId);
+  const [userOpen, setUserOpen] = useStreamExpansion(expansionScopeKey, 'worked', expansionItemId);
   const open = userOpen ?? workedOpen;
   return (
     <StreamWorkedRow
@@ -105,7 +117,13 @@ function WorkedRow({
       <TailWindowed
         items={item.items}
         keyOf={renderItemKey}
-        render={(c) => (c.type === 'worked' ? <WorkedRow item={c} render={render} leaves={leaves} /> : render(c))}
+        render={(c) =>
+          c.type === 'worked' ? (
+            <WorkedRow item={c} expansionScopeKey={expansionScopeKey} render={render} leaves={leaves} />
+          ) : (
+            render(c)
+          )
+        }
       />
     </StreamWorkedRow>
   );
@@ -132,6 +150,8 @@ export interface TranscriptPaneProps {
   taskPromptTruncated?: boolean;
   /** 用户气泡内行内文件 chip / 复制的会话通道。 */
   sessionId?: string;
+  /** 展开现场的跨卸载作用域键（按子代理隔离；缺省时回落组件局部态）。 */
+  expansionScopeKey?: string;
   /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知，
    *  绝不静默空白（契约 225）。由调用方按数据源标记传入，本件只负责呈现。 */
   notice?: string;
@@ -149,6 +169,7 @@ export function TranscriptPane({
   taskPrompt,
   taskPromptTruncated,
   sessionId,
+  expansionScopeKey,
   notice,
   leaves,
 }: TranscriptPaneProps & { leaves: TranscriptLeaves }): JSX.Element | null {
@@ -207,7 +228,7 @@ export function TranscriptPane({
         {promptHead && (
           <div data-msg-id={SUBAGENT_PROMPT_ID}>
             {taskPromptTruncated && <div className="text-[11px] text-ink-faint">{t('subagentPromptTruncated')}</div>}
-            <TranscriptItem it={promptHead} sessionId={sessionId} leaves={leaves} />
+            <TranscriptItem it={promptHead} sessionId={sessionId} expansionScopeKey={expansionScopeKey} leaves={leaves} />
           </div>
         )}
         {/* 条目层尾部窗口：默认只把最后 TRANSCRIPT_ITEM_WINDOW 条挂进 DOM，顶部按钮
@@ -217,9 +238,22 @@ export function TranscriptPane({
           keyOf={renderItemKey}
           render={(it) =>
             it.type === 'worked' ? (
-              <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} leaves={leaves} />} leaves={leaves} />
+              <WorkedRow
+                item={it}
+                expansionScopeKey={expansionScopeKey}
+                render={(c) => (
+                  <TranscriptItem it={c} sessionId={sessionId} expansionScopeKey={expansionScopeKey} leaves={leaves} />
+                )}
+                leaves={leaves}
+              />
             ) : (
-              <TranscriptItem it={it} sessionId={sessionId} leaves={leaves} live={liveToolsKey !== null && entryKey(it) === liveToolsKey} />
+              <TranscriptItem
+                it={it}
+                sessionId={sessionId}
+                expansionScopeKey={expansionScopeKey}
+                leaves={leaves}
+                live={liveToolsKey !== null && entryKey(it) === liveToolsKey}
+              />
             )
           }
         />

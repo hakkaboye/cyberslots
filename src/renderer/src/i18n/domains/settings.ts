@@ -856,7 +856,7 @@ export const zh = {
   confirmTitle: "确认操作",
   confirmTitleDanger: "确认执行？",
   confirmGotIt: "知道了",
-  aboutTitle: "赛博老虎机 · CyberSlots",
+  aboutTitle: "CyberSlots · 赛博老虎机",
   aboutText: "多引擎桌面 AI Agent 工作台 —— 直连本机 CLI，集多模型赛马、手机完整远控、研发浏览器、电脑控制与影子 Git 隔离于一体。",
   aboutEnginesTitle: "已接入引擎（{count}）",
   aboutEnginesHint: "直连本机各引擎 CLI 与原有登录态配置，不中转代理、不代管密钥；金色圆点表示本机已检测到。",

@@ -14,6 +14,13 @@
  *     scrollHeight/clientHeight 恒 0，用例需要时自行 defineProperty）。
  */
 
+import { beforeEach } from 'vitest';
+import { clearStreamExpansion } from '@shared-ui/hooks/streamExpansionStore';
+
+beforeEach(() => {
+  clearStreamExpansion();
+});
+
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const g = globalThis as typeof globalThis & {
     ResizeObserver?: unknown;

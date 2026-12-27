@@ -27,16 +27,21 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 const dirs: string[] = [];
+const managers: SessionManager[] = [];
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-oc-move-'));
   dirs.push(state.dir);
 });
-afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+afterEach(async () => {
+  // 走生产出口释放防抖落盘定时器并冲盘，避免 Windows 句柄/迟到写入让目录清理 ENOTEMPTY。
+  for (const sm of managers.splice(0)) await sm.disposeAll().catch(() => undefined);
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 function makeSM(): SessionManager {
-  return createTestSessionManager(state.dir, { workspaces: [] }).sm;
+  const sm = createTestSessionManager(state.dir, { workspaces: [] }).sm;
+  managers.push(sm);
+  return sm;
 }
 
 function injectSession(sm: SessionManager, id: string, patch: Partial<SessionMeta>): void {

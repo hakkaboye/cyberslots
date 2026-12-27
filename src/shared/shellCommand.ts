@@ -73,46 +73,142 @@ function unquoteScript(body: string): string {
   return inner.trim() || body;
 }
 
-/** 路径比较：剥引号、统一分隔符、去尾斜杠；含反斜杠或盘符时按 Windows 不区分大小写。 */
-function samePath(a: string, b: string): boolean {
-  // 分隔符归一：① 反斜杠统一成斜杠；② 折叠重复分隔符 —— 引擎上报的路径常带双反斜杠
-  //（`D:\\ai-agent\\cyberslots`），不折叠就与 cwd 对不上、cd 前缀便剥不掉（实测 omp）；
-  // ③ 但**保留开头的 `//`**：POSIX 下 `//srv/share` 与 `/srv/share` 是实现定义的两种
-  // 路径（UNC 也长这样），折叠掉会把不等价的路径判等（审核实测 `cd //srv/share` 在
-  // cwd `/srv/share` 下被误剥）。
-  const norm = (s: string): string => {
-    const unified = s.trim().replace(/^["']|["']$/g, '').replace(/\\/g, '/');
-    const collapsed = unified.replace(/\/{2,}/g, '/');
-    const keepDouble = unified.startsWith('//');
-    return (keepDouble ? `/${collapsed}` : collapsed).replace(/\/+$/, '');
-  };
-  const x = norm(a);
-  const y = norm(b);
+/** 路径比较模式：`label` 保留历史宽松语义（适配引擎既有标题兼容）；`strict` 严格匹配（双端展示层与展开区同源）。 */
+export type ShellPathMode = 'label' | 'strict';
+
+const WIN_DRIVE_PATH_RE = /^[A-Za-z]:[\\/]/;
+
+function isWindowsPathStrict(p: string): boolean {
+  return WIN_DRIVE_PATH_RE.test(p) || p.startsWith('\\\\');
+}
+
+function isStrictAbsoluteCwd(cwd: string): boolean {
+  return isWindowsPathStrict(cwd) || cwd.startsWith('/');
+}
+
+function hasOddTrailingBackslashes(s: string): boolean {
+  let count = 0;
+  for (let i = s.length - 1; i >= 0 && s[i] === '\\'; i--) count++;
+  return count % 2 === 1;
+}
+
+function normWindowsPath(
+  s: string,
+  opts: { trimOuter: boolean; stripQuotes: boolean; lowercase: boolean; preserveDriveRoot: boolean },
+): string {
+  const trimmed = opts.trimOuter ? s.trim() : s;
+  const unquoted = opts.stripQuotes ? trimmed.replace(/^["']|["']$/g, '') : trimmed;
+  const unified = unquoted.replace(/\\/g, '/');
+  // 保留开头恰为 `//` 的 UNC / 双斜杠语义；`///` 及以上按重复分隔符折成单个 `/`。
+  const keepDouble = unified.startsWith('//') && !unified.startsWith('///');
+  const collapsed = unified.replace(/\/{2,}/g, '/');
+  const full = keepDouble ? `/${collapsed}` : collapsed;
+  let out: string;
+  if (opts.preserveDriveRoot && /^[A-Za-z]:\/+$/.test(full)) out = `${full[0]}:/`;
+  else if (full === '/' || full === '//') out = full;
+  else out = full.replace(/\/+$/, '');
+  return opts.lowercase ? out.toLowerCase() : out;
+}
+
+function normPosixPath(s: string): string {
+  const keepDouble = s.startsWith('//') && !s.startsWith('///');
+  const collapsed = s.replace(/\/{2,}/g, '/');
+  const full = keepDouble ? `/${collapsed}` : collapsed;
+  if (full === '//') return '//';
+  return full.replace(/\/+$/, '') || '/';
+}
+
+/** 仅认「盘符 + `/`」（`D:/...`）或 MSYS 盘符（`/d`、`/d/...`）；拒绝裸 `D:` 与盘符相对 `D:foo`。 */
+function toMsysDrivePath(s: string): string | undefined {
+  const m = /^(?:([A-Za-z]):\/(.*)|\/([A-Za-z])(?:\/(.*))?)$/.exec(s);
+  return m ? `${(m[1] ?? m[3]!).toLowerCase()}:/${m[2] ?? m[4] ?? ''}`.toLowerCase() : undefined;
+}
+
+/**
+ * 参数化路径等价比较核心（`label` 与 `strict` 共用私有归一化辅助）。
+ * - `label`：剥外引号与外空白，兼容历史 `winish` 大小写与 `//srv/share` ≡ `\\srv\share`；
+ * - `strict`：cwd 必须为绝对路径且不静默 trim；引号内 candidate 不 trim；
+ *   POSIX cwd 严格区分大小写、不做反斜杠归一与 MSYS 盘符别名。
+ */
+function samePathCore(candidate: string, cwd: string, mode: ShellPathMode, quoted = false): boolean {
+  if (mode === 'strict') {
+    const c = quoted ? candidate : candidate.trim();
+    const w = cwd;
+    if (!c || !w || !isStrictAbsoluteCwd(w)) return false;
+    if (isWindowsPathStrict(w)) {
+      const x = normWindowsPath(c, { trimOuter: false, stripQuotes: false, lowercase: true, preserveDriveRoot: true });
+      const y = normWindowsPath(w, { trimOuter: false, stripQuotes: false, lowercase: true, preserveDriveRoot: true });
+      if (x === y) return true;
+      const dx = toMsysDrivePath(x);
+      const dy = toMsysDrivePath(y);
+      return dx !== undefined && dx === dy;
+    }
+    return normPosixPath(c) === normPosixPath(w);
+  }
+  const rawC = candidate.trim().replace(/^["']|["']$/g, '').trim();
+  const rawW = cwd.trim().replace(/^["']|["']$/g, '').trim();
+  if (!rawC || !rawW) return false;
+  const x = normWindowsPath(candidate, { trimOuter: true, stripQuotes: true, lowercase: false, preserveDriveRoot: true });
+  const y = normWindowsPath(cwd, { trimOuter: true, stripQuotes: true, lowercase: false, preserveDriveRoot: true });
   if (x === y) return true;
-  // MSYS/Git-Bash 盘符形态等价：omp（Windows 上走 MSYS bash）与模型常写
-  // `cd /d/ai-agent/cyberslots`，而会话 cwd 是 `D:\ai-agent\cyberslots` —— 不做这层
-  // 等价，引擎自加的 cd 前缀就整条剥不掉（实测本机 4541 张卡）。**只在至少一侧本来就是
-  // 盘符路径时启用**：POSIX 下 `/d/foo` 是真实存在的「根目录下的 d 目录」，无条件当盘符
-  // 会误剥（同下方 `//srv` 守则的谨慎口径）。两侧都按小写比较 —— 该分支必然涉及
-  // Windows 路径，而 Windows 文件系统不区分大小写（`D:\AI-Agent` ≡ `d:/ai-agent`）。
-  // 已知残留（审核 S1，接受不修）：本函数拿不到平台信息，故 cwd 恰为 `/<字母>/…`
-  // 的 POSIX 会话里，命令写 `X:/…` 且字母与其余路径相同时会被判等价 —— 需要
-  // 「POSIX 主机 + 该形态 cwd + Windows 盘符命令」三者同时成立，不做非对称特判。
-  const asDrive = (s: string): string | undefined => {
-    // 只认「盘符 + 斜杠」两种写法：`D:foo`（盘符相对路径）语义不同，不参与比较。
-    const m = /^(?:([A-Za-z]):|\/([A-Za-z]))(?:\/(.*))?$/.exec(s);
-    return m ? `${(m[1] ?? m[2]!).toLowerCase()}:/${m[3] ?? ''}`.toLowerCase() : undefined;
-  };
   if (/^[A-Za-z]:/.test(x) || /^[A-Za-z]:/.test(y)) {
-    const dx = asDrive(x);
-    const dy = asDrive(y);
+    const dx = toMsysDrivePath(x);
+    const dy = toMsysDrivePath(y);
     if (dx !== undefined && dx === dy) return true;
   }
-  const winish = /[\\:]/.test(a) || /[\\:]/.test(b);
+  const winish = /[\\:]/.test(candidate) || /[\\:]/.test(cwd);
   return winish && x.toLowerCase() === y.toLowerCase();
 }
 
-/** 剥掉开头的 `cd <会话cwd>;` / `cd <会话cwd> &&`（引擎包装，最多连剥三段；
+/** 严格匹配未包装命令开头的 `cd <target>` + 分隔符（`;` / `&&` / 换行）+ 后续命令体。 */
+const EXACT_LEADING_CD_RE =
+  /^[ \t]*cd[ \t]+(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s;&|\r\n<>()'"`$]+))[ \t]*(?:;(?![;&])|&&(?![&|])|\r?\n)[ \t\r\n]*([\s\S]+)$/;
+
+/**
+ * 严格剥离命令原文开头的冗余 `cd <cwd>` 前缀（供命令卡展开区 `Command` 与严格标题口径复用）。
+ *
+ * 与 `shellCommandTitle`（默认 `label`）的关键区别：
+ *  - **不剥** `$ ` 提示符标记、**不剥** `pwsh -Command` / `bash -c` 等解释器包装、
+ *    **不放行**残缺单边引号；
+ *  - 引号必须成对；cwd 必须绝对且不静默 trim；引号内目标不 trim；
+ *  - 双引号含 `$`/反引号、Windows 双引号末尾奇数反斜杠、POSIX 双引号含 `\` 时保守不剥；
+ *  - **所有模式**下未加引号目标含 `\` 一律保守不剥（MSYS Bash 会吞掉反斜杠，且 `\` + 换行/分隔符属续行/转义）；
+ *  - 仅在目标路径与 `cwd` 通过 `samePathCore(..., 'strict', quoted)` 严格等价且剥后非空时才剥（最多 3 段）；
+ *  - 调用方必须保留原文用于切换「查看原文」与剪贴板复制。
+ */
+export function stripExactLeadingCd(
+  command: string,
+  cwd?: string,
+): { command: string; stripped: boolean } {
+  if (!command || !cwd || !isStrictAbsoluteCwd(cwd)) return { command, stripped: false };
+  const win = isWindowsPathStrict(cwd);
+  let out = command;
+  let stripped = false;
+  for (let i = 0; i < 3; i++) {
+    const m = EXACT_LEADING_CD_RE.exec(out);
+    if (!m) break;
+    const dq = m[1];
+    const sq = m[2];
+    const uq = m[3];
+    const rest = m[4]!;
+    if (!rest.trim()) break;
+    if (
+      dq !== undefined &&
+      (dq.includes('$') || dq.includes('`') || (!win && dq.includes('\\')) || (win && hasOddTrailingBackslashes(dq)))
+    ) {
+      break;
+    }
+    if (uq !== undefined && uq.includes('\\')) break;
+    const target = dq ?? sq ?? uq!;
+    const quoted = dq !== undefined || sq !== undefined;
+    if (!samePathCore(target, cwd, 'strict', quoted)) break;
+    out = rest;
+    stripped = true;
+  }
+  return stripped ? { command: out, stripped: true } : { command, stripped: false };
+}
+
+/** 剥掉开头的 `cd <会话cwd>;` / `cd <会话cwd> &&` / 换行（引擎包装，最多连剥三段；
  *  路径不等于 cwd 时原样返回 —— 那是模型自己的换目录，属于命令语义）。 */
 function stripLeadingCd(body: string, cwd?: string): string {
   if (!cwd) return body;
@@ -120,8 +216,15 @@ function stripLeadingCd(body: string, cwd?: string): string {
   for (let i = 0; i < 3; i++) {
     // 允许开头残留一个引号（畸形引号的命令：整条命令的引号不成对、unquote 拒绝了，
     // 此时 `"cd …` 仍应能剥 —— 实测 omp 有这种引擎自身引号就残缺的样本）。
-    const m = /^["']?cd\s+("[^"]+"|'[^']+'|[^;&|]+?)\s*(?:;|&&)\s*([\s\S]+)$/.exec(out);
-    if (!m || !samePath(m[1]!, cwd)) break;
+    const m = /^["']?cd[ \t]+("[^"]+"|'[^']+'|[^;&|\r\n]+?)[ \t]*(?:;(?![;&])|&&(?![&|])|\r?\n)\s*([\s\S]+)$/.exec(out);
+    if (!m) break;
+    const rawTarget = m[1]!;
+    if (rawTarget.startsWith('"') && rawTarget.endsWith('"')) {
+      if (hasOddTrailingBackslashes(rawTarget.slice(1, -1))) break;
+    } else if (!rawTarget.startsWith("'") && hasOddTrailingBackslashes(rawTarget)) {
+      break;
+    }
+    if (!samePathCore(rawTarget, cwd, 'label')) break;
     out = m[2]!.trim();
   }
   return out || body;
@@ -140,12 +243,17 @@ function unwrapShell(raw: string): string | undefined {
  * 命令 → 卡面标签（**单行**语义）。包装形态返回脚本体首行；未包装命令原样返回
  * （只剥可能的 cd 前缀，不做首行截断）。
  */
-export function shellCommandLabel(command: string, opts: { cwd?: string } = {}): string {
+export function shellCommandLabel(
+  command: string,
+  opts: { cwd?: string; pathMode?: ShellPathMode } = {},
+): string {
   const raw = stripPromptMark(command.trim());
   if (!raw) return raw;
   const body = unwrapShell(raw);
-  if (body === undefined) return stripLeadingCd(raw, opts.cwd) || raw;
-  const stripped = stripLeadingCd(body, opts.cwd);
+  const strip = (s: string): string =>
+    opts.pathMode === 'strict' ? stripExactLeadingCd(s, opts.cwd).command : stripLeadingCd(s, opts.cwd);
+  if (body === undefined) return strip(raw) || raw;
+  const stripped = strip(body);
   // 非空输入恒产出非空标签（剥壳/剥 cd 后为空时回退：先脚本体、再原串）——调用点无需
   // 各自加空标题兜底；`shellCommand.test.ts` 的不变量用例锁住这条。
   return stripped.split(/\r?\n/, 1)[0]?.trim() || body || raw;
@@ -158,11 +266,16 @@ export function shellCommandLabel(command: string, opts: { cwd?: string } = {}):
  * 后文（搜索/导出仍可命中）。
  * 未包装命令原样返回（不剥壳、不切行），只做可能的 cd 前缀剥离。
  */
-export function shellCommandTitle(command: string, opts: { cwd?: string } = {}): string {
+export function shellCommandTitle(
+  command: string,
+  opts: { cwd?: string; pathMode?: ShellPathMode } = {},
+): string {
   const raw = stripPromptMark(command.trim());
   if (!raw) return raw;
   const body = unwrapShell(raw);
-  return stripLeadingCd(body ?? raw, opts.cwd) || body || raw; // 同 label：非空输入恒非空
+  const target = body ?? raw;
+  const stripped = opts.pathMode === 'strict' ? stripExactLeadingCd(target, opts.cwd).command : stripLeadingCd(target, opts.cwd);
+  return stripped || body || raw; // 同 label：非空输入恒非空
 }
 
 /**

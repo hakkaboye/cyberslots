@@ -14,11 +14,18 @@ import {
   dedupeKeyForRemoteEvent,
   extractResumeStreamSessionId,
   getRemoteEventContract,
+  HIDDEN_TASK_PROGRESS_MAX_CHARS,
+  isCompactHiddenTaskProgress,
   isResumeIgnoredMethod,
   isResumeStreamFoldedMethod,
+  isTerminalTaskProgressEvent,
+  isTerminalTaskProgressStatus,
   REMOTE_EVENT_CONTRACTS,
   REMOTE_EVENT_METHODS,
   resolveSyncTargetForRemoteEvent,
+  stripTaskProgressTranscriptForResume,
+  taskProgressEntityKey,
+  taskProgressReplayDedupeKey,
   type RemoteConsumerKind,
   type RemoteDeliveryKind,
   type RemotePayloadKind,
@@ -610,5 +617,87 @@ describe('resolveSyncTargetForRemoteEvent', () => {
     expect(buildSyncEntityKey('s1', 'r1')).toBe(
       resolveSyncTargetForRemoteEvent('approval.new', { sessionId: 's1', requestId: 'r1' })!.key,
     );
+  });
+});
+
+describe('session.taskProgress 终态白名单、回放瘦身与隐藏放行判据', () => {
+  it('显式终态白名单仅放行 completed/failed/canceled，绝不误判 running 或缺省 status', () => {
+    expect(isTerminalTaskProgressStatus('completed')).toBe(true);
+    expect(isTerminalTaskProgressStatus('failed')).toBe(true);
+    expect(isTerminalTaskProgressStatus('canceled')).toBe(true);
+    for (const nonTerm of ['pending', 'in_progress', 'running', '', undefined, null, 1]) {
+      expect(isTerminalTaskProgressStatus(nonTerm)).toBe(false);
+    }
+
+    expect(isTerminalTaskProgressEvent('session.taskProgress', { sessionId: 's1', messageId: 'm1', status: 'completed' })).toBe(true);
+    expect(isTerminalTaskProgressEvent('session.taskProgress', { sessionId: 's1', messageId: 'm1', status: 'running' })).toBe(false);
+    expect(isTerminalTaskProgressEvent('session.taskProgress', { sessionId: 's1', messageId: 'm1' })).toBe(false);
+    expect(isTerminalTaskProgressEvent('session.stream', { sessionId: 's1', status: 'completed' })).toBe(false);
+  });
+
+  it('taskProgressEntityKey / taskProgressReplayDedupeKey 语义边界清晰且保持 dedupeKeyForRemoteEvent 不变', () => {
+    const term = { sessionId: 's1', messageId: 'm1', status: 'completed' };
+    const live = { sessionId: 's1', messageId: 'm1', status: 'in_progress' };
+    expect(dedupeKeyForRemoteEvent('session.taskProgress', term)).toBeNull();
+    expect(taskProgressEntityKey('session.taskProgress', live)).toBe('taskProgress:s1\nm1');
+    expect(taskProgressEntityKey('session.stream', live)).toBeNull();
+    expect(taskProgressReplayDedupeKey('session.taskProgress', term)).toBe('taskProgress:s1\nm1');
+    expect(taskProgressReplayDedupeKey('session.taskProgress', live)).toBeNull();
+    expect(taskProgressReplayDedupeKey('session.taskProgress', { sessionId: 's1', status: 'completed' })).toBeNull();
+  });
+
+  it('stripTaskProgressTranscriptForResume 整字段剥离 transcript 且完整保留元信息（契约 642）', () => {
+    const raw = {
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'completed',
+      durationMs: 12_345,
+      line: 'finished',
+      bgFallbackSettled: false,
+      subagent: { name: 'Auditor', stats: { totalToolUseCount: 115 } },
+      transcript: [{ seq: 1, kind: 'text', text: 'x'.repeat(200_000), ts: 1 }],
+    };
+    const compact = stripTaskProgressTranscriptForResume(raw);
+    expect(compact).toEqual({
+      sessionId: 's1',
+      messageId: 'm1',
+      status: 'completed',
+      durationMs: 12_345,
+      line: 'finished',
+      bgFallbackSettled: false,
+      subagent: { name: 'Auditor', stats: { totalToolUseCount: 115 } },
+    });
+    expect('transcript' in (compact ?? {})).toBe(false);
+    expect(stripTaskProgressTranscriptForResume(null)).toBeNull();
+  });
+
+  it('isCompactHiddenTaskProgress 同时按 16 KiB 守住 transcript 与大型 workflow 终态帧', () => {
+    expect(isCompactHiddenTaskProgress({ sessionId: 's1', status: 'completed' })).toBe(true);
+    expect(
+      isCompactHiddenTaskProgress({
+        sessionId: 's1',
+        status: 'completed',
+        transcript: [{ seq: 1, kind: 'text', text: 'a'.repeat(HIDDEN_TASK_PROGRESS_MAX_CHARS), ts: 1 }],
+      }),
+    ).toBe(true);
+    expect(
+      isCompactHiddenTaskProgress({
+        sessionId: 's1',
+        status: 'completed',
+        transcript: [{ seq: 1, kind: 'text', text: 'a'.repeat(HIDDEN_TASK_PROGRESS_MAX_CHARS + 1), ts: 1 }],
+      }),
+    ).toBe(false);
+    // 大型终态 workflow 同样受控，不得绕过隐藏连接流控
+    expect(
+      isCompactHiddenTaskProgress({
+        sessionId: 's1',
+        status: 'completed',
+        workflow: {
+          name: 'wf',
+          status: 'completed',
+          phases: [{ title: 'p', agents: [{ id: 'a', label: 'A', state: 'done', summary: 'w'.repeat(HIDDEN_TASK_PROGRESS_MAX_CHARS + 100) }] }],
+        },
+      }),
+    ).toBe(false);
   });
 });

@@ -7,7 +7,8 @@ import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
 
 import { installState, subscribeInstall, type InstallState } from '../install';
-import type { DeviceTransferCode, PairingOffer } from '../rpc/protocol';
+import { toRemoteHostInfo } from '@shared/remote';
+import type { AuthResult, DeviceTransferCode, PairingOffer } from '../rpc/protocol';
 import { probeRelayReachability, type RelayProbeResult } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
@@ -177,9 +178,11 @@ export default function PairPage(): JSX.Element {
     });
   };
 
-  const finishPair = async (res: { deviceToken?: string; deviceId: string; deviceName?: string; hostName: string; appVersion: string }): Promise<void> => {
+  const finishPair = async (res: AuthResult): Promise<void> => {
     const name = deviceName.trim() || 'phone';
-    onPaired(res.deviceToken!, res.deviceId, name, { hostName: res.hostName, appVersion: res.appVersion });
+    // 只传主机信息投影：hostInfoSync 在 pairWithAuthToken 内已写入同值，这里是幂等兜底；
+    // 绝不把整包 AuthResult（含 deviceToken / resume）塞进 store.hostInfo。
+    onPaired(res.deviceToken!, res.deviceId, name, toRemoteHostInfo(res));
     await new Promise((r) => setTimeout(r, 350));
     stopCam();
     location.hash = '#home';

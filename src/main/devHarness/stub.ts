@@ -11,10 +11,12 @@ export function trackHarnessRpcResult(): void {}
 
 export class HarnessIsolationError extends Error {
   readonly code = 'CS_HARNESS_DENIED';
+  readonly detail: string;
 
-  constructor() {
+  constructor(_channel = '', detail = '') {
     super();
     this.name = 'HarnessIsolationError';
+    this.detail = detail;
   }
 }
 export function beginHarnessIpc(): void {}
@@ -66,12 +68,18 @@ export function harnessWithRemoteFlag(): boolean {
   return false;
 }
 
+export function configureHarnessSafeStorage(): void {}
+
 export function harnessRemoteAllowed(): boolean {
   return true;
 }
 
 export function harnessOffline(): boolean {
   return false;
+}
+
+export function isHarnessWebUrlAllowed(): boolean {
+  return true;
 }
 
 export function harnessStrictIsolationEnv(): string {
@@ -87,7 +95,11 @@ export function harnessControlEnv(): NodeJS.ProcessEnv {
 }
 
 export function seedHarnessOwnedSessions(): void {}
+export function seedHarnessOwnedRaces(): void {}
 export function setHarnessOwnershipListener(): void {}
 export function harnessOwnedSessionIds(): string[] {
+  return [];
+}
+export function harnessOwnedRaceIds(): string[] {
   return [];
 }

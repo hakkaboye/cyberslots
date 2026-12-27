@@ -468,30 +468,42 @@ export async function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog
 	const env = await ompSpawnEnvAsync();
 	const { promise, resolve } = Promise.withResolvers<OmpCatalog>();
 	const spec = resolveOmpCli(['models', '--json', '--no-extensions'], explicitPath);
-	const child = spawn(spec.command, spec.args, {
-		shell: spec.shell ?? false,
-		windowsHide: true,
-		env,
-		stdio: ['ignore', 'pipe', 'pipe'],
-	});
-	let out = '';
-	let err = '';
-	child.stdout.setEncoding('utf8');
-	child.stdout.on('data', (d: string) => (out += d));
-	child.stderr.setEncoding('utf8');
-	child.stderr.on('data', (d: string) => (err += d));
+	let settled = false;
+	let timer: NodeJS.Timeout | undefined;
 	const done = (r: { models: OmpModelEntry[] } | { error: string }) => {
-		clearTimeout(timer);
+		if (settled) return;
+		settled = true;
+		if (timer) clearTimeout(timer);
 		if ('models' in r) resolve({ models: r.models });
 		else {
 			log.warn('engine.omp', 'fetch model catalog failed', { detail: r.error });
 			resolve({ models: [], error: r.error });
 		}
 	};
-	const timer = setTimeout(() => {
+	let child: ReturnType<typeof spawn>;
+	try {
+		child = spawn(spec.command, spec.args, {
+			shell: spec.shell ?? false,
+			windowsHide: true,
+			env,
+			stdio: ['ignore', 'pipe', 'pipe'],
+		});
+	} catch (e) {
+		const msg = e instanceof Error ? e.message : String(e);
+		done({ error: `${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${msg}` });
+		return promise;
+	}
+	let out = '';
+	let err = '';
+	child.stdout?.setEncoding('utf8');
+	child.stdout?.on('data', (d: string) => (out += d));
+	child.stderr?.setEncoding('utf8');
+	child.stderr?.on('data', (d: string) => (err += d));
+	timer = setTimeout(() => {
 		try { child.kill(); } catch { /* ignore */ }
 		done({ error: L('omp models --json 超时', 'omp models --json timed out') });
 	}, 15_000);
+	timer.unref?.();
 	child.on('error', (e) => {
 		done({ error: `${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${e.message}` });
 	});
@@ -508,14 +520,16 @@ export async function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog
 
 
 /** 进程级目录缓存 —— IPC（桌面设置页）与远程 RPC（手机端设置页）共用同一份：
- *  避免每次请求都 spawn omp models --json。成功与失败结果分开记账：成功缓存 60s，
+ *  避免每次请求都 spawn omp models --json。成功与失败结果分开记账：成功缓存 60s 新鲜窗、
+ *  超期走 SWR（立即返回已有非错目录并后台单飞刷新，绝不把错误/空目录写进成功缓存，契约 173）；
  *  失败/空目录短期冷却 60s（对齐 piCatalogProbe，避免无凭据时反复 spawn + warn）；
- *  并发调用单飞；force = 显式重拉并绕过冷却；代数隔离防迟到旧请求倒灌。 */
+ *  并发调用单飞（含并发 force=true 合并）；force = 显式重拉并绕过冷却；代数隔离防迟到旧请求倒灌。 */
 let ompCatalogCache: { at: number; data: OmpCatalog } | undefined;
 let ompCatalogFailCache: { at: number; data: OmpCatalog } | undefined;
 let ompCatalogInflight: Promise<OmpCatalog> | undefined;
+let ompCatalogInflightForce: Promise<OmpCatalog> | undefined;
 let ompCatalogGen = 0;
-const OMP_CATALOG_TTL_MS = 60_000; // 60 秒新鲜窗口，运行期间新增模型可见
+export const OMP_CATALOG_TTL_MS = 60_000; // 60 秒新鲜窗口，超期走 SWR 后台刷新
 export const OMP_CATALOG_FAIL_TTL_MS = 60_000; // 失败/空结果短期冷却，防止无凭据反复重探
 
 /** 作废 omp 模型目录失败冷却（如 login shell PATH 水合应用后触发重探）。 */
@@ -528,6 +542,7 @@ export function resetOmpCatalogCacheForTest(): void {
   ompCatalogCache = undefined;
   ompCatalogFailCache = undefined;
   ompCatalogInflight = undefined;
+  ompCatalogInflightForce = undefined;
   ompCatalogGen += 1;
 }
 
@@ -542,25 +557,19 @@ export function peekOmpCatalogCached(): { readonly data: OmpCatalog; readonly st
   };
 }
 
-export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
-  if (!force && ompCatalogCache && !ompCatalogCache.data.error && ompCatalogCache.data.models.length > 0) {
-    const age = Date.now() - ompCatalogCache.at;
-    if (age < OMP_CATALOG_TTL_MS) {
-      return Promise.resolve(ompCatalogCache.data);
-    }
-  }
-  if (!force && ompCatalogInflight) return ompCatalogInflight;
-  if (!force && ompCatalogFailCache && Date.now() - ompCatalogFailCache.at < OMP_CATALOG_FAIL_TTL_MS) {
-    return Promise.resolve(ompCatalogFailCache.data);
-  }
+function startOmpCatalogFetch(isBackgroundSwr: boolean, isForce = false): Promise<OmpCatalog> {
   const gen = ++ompCatalogGen;
   const load = fetchOmpCatalog().then((catalog) => {
     if (gen === ompCatalogGen) {
       if (!catalog.error && catalog.models.length > 0) {
         ompCatalogCache = { at: Date.now(), data: catalog };
         ompCatalogFailCache = undefined;
+      } else if (isBackgroundSwr) {
+        // 后台 SWR 刷新遇到失败/空目录：绝不将错误/空目录覆盖到成功缓存（契约 173），
+        // 仅记录短期失败冷却防止每次过期读取反复 spawn。
+        ompCatalogFailCache = { at: Date.now(), data: catalog };
       } else {
-        // 最新一次刷新失败/空目录时清除旧成功缓存，避免后续非 force 读取复活陈旧目录与旧 Host
+        // 显式/冷拉刷新失败/空目录时清除旧成功缓存，避免后续非 force 读取复活陈旧目录与旧 Host
         ompCatalogCache = undefined;
         ompCatalogFailCache = { at: Date.now(), data: catalog };
       }
@@ -570,9 +579,35 @@ export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
   let tracked: Promise<OmpCatalog>;
   tracked = load.finally(() => {
     if (ompCatalogInflight === tracked) ompCatalogInflight = undefined;
+    if (ompCatalogInflightForce === tracked) ompCatalogInflightForce = undefined;
   });
   ompCatalogInflight = tracked;
+  if (isForce) ompCatalogInflightForce = tracked;
   return tracked;
+}
+
+export function fetchOmpCatalogCached(force = false, opts?: { swr?: boolean }): Promise<OmpCatalog> {
+  const allowSwr = opts?.swr !== false;
+  if (!force && ompCatalogCache && !ompCatalogCache.data.error && ompCatalogCache.data.models.length > 0) {
+    const age = Date.now() - ompCatalogCache.at;
+    if (age < OMP_CATALOG_TTL_MS) {
+      return Promise.resolve(ompCatalogCache.data);
+    }
+    if (allowSwr) {
+      const failCooling =
+        ompCatalogFailCache !== undefined && Date.now() - ompCatalogFailCache.at < OMP_CATALOG_FAIL_TTL_MS;
+      if (!ompCatalogInflight && !failCooling) {
+        void startOmpCatalogFetch(true).catch(() => undefined);
+      }
+      return Promise.resolve(ompCatalogCache.data);
+    }
+  }
+  if (force && ompCatalogInflightForce) return ompCatalogInflightForce;
+  if (!force && ompCatalogInflight) return ompCatalogInflight;
+  if (!force && ompCatalogFailCache && Date.now() - ompCatalogFailCache.at < OMP_CATALOG_FAIL_TTL_MS) {
+    return Promise.resolve(ompCatalogFailCache.data);
+  }
+  return startOmpCatalogFetch(false, force);
 }
 
 type Json = Record<string, unknown>;

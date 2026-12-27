@@ -213,6 +213,7 @@ export interface EngineAccountPoolHandle {
   addSlot(): AntigravityAccountPoolSnapshot;
   removeSlot(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot;
+  setAutoSwitchExcluded(slot: AntigravityAccountSlotId, skip: boolean): AntigravityAccountPoolSnapshot;
   login(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   submitLogin(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   cancelLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;

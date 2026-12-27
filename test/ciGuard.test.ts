@@ -107,5 +107,67 @@ describe('ci-guard：假 CI 识别与剥离', () => {
     expect(ciStatic).toContain("'engine-coverage-truth'");
     expect(ciStatic).toContain("'engine-coverage-truth:selftest'");
     expect(ciStatic).toContain("'engine-doctor:selftest'");
+    expect(ciStatic).toContain("'ci-rolling-push:selftest'");
+  });
+
+  it('release.yml 的 CS_BUILD_CHANNEL=release 仅下沉到三个打包 job，不污染 workflow 顶层与 verify 单测', () => {
+    const yml = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+
+    const topEnvBlock = /^env:\n([\s\S]*?)(?=^\S)/mu.exec(yml)?.[1] ?? '';
+    expect(topEnvBlock).not.toContain('CS_BUILD_CHANNEL');
+
+    const jobBlock = (name: string): string => {
+      const lines = yml.split('\n');
+      const start = lines.findIndex((l) => new RegExp(`^  ${name}:\\s*$`, 'u').test(l));
+      if (start < 0) return '';
+      let end = lines.length;
+      for (let i = start + 1; i < lines.length; i += 1) {
+        if (/^  [A-Za-z0-9_-]+:\s*$/u.test(lines[i]) || /^\S/u.test(lines[i])) {
+          end = i;
+          break;
+        }
+      }
+      return lines.slice(start, end).join('\n');
+    };
+
+    expect(jobBlock('verify')).not.toContain('CS_BUILD_CHANNEL');
+    for (const buildJob of ['build-win', 'build-linux', 'build-mac']) {
+      expect(jobBlock(buildJob)).toMatch(/^\s+CS_BUILD_CHANNEL:\s*['"]?release['"]?\s*$/mu);
+    }
+  });
+
+  it('ci.yml 将活体 Electron E2E 拆为独立并行 job，且由 all-checks-passed 强制聚合', () => {
+    const yml = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('#'))
+      .join('\n');
+    expect(yml).toMatch(/^  e2e:\s*$/mu);
+    expect(yml).toContain('npm run check:ci:e2e');
+    expect(yml).toMatch(/needs:\s*\[[^\]]*\be2e\b[^\]]*\]/u);
+    expect(yml).toContain("needs.e2e.result != 'success'");
+  });
+
+  it('本地 typecheck:web 已内联关键纯静态真扫描门禁，避免拖到云端 ci-static 才爆', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    const tcWeb = pkg.scripts?.['typecheck:web'] ?? '';
+    for (const guard of [
+      'scripts/engine-compatibility-guard.mjs',
+      'scripts/engine-contract-binding-guard.mjs',
+      'scripts/engine-coverage-truth.mjs',
+      'scripts/engine-scenario-coverage.mjs',
+      'scripts/engine-capability-evidence.mjs',
+      'scripts/engine-onboard-inventory.mjs',
+      'scripts/conformance-provenance.mjs',
+      'scripts/verify-tracked-artifacts.mjs',
+      'scripts/precommit-guard.mjs',
+      'scripts/run-seam-tests.mjs --validate-only',
+    ]) {
+      expect(tcWeb).toContain(guard);
+    }
   });
 });
