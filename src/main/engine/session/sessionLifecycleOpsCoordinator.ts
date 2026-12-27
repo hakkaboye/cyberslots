@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeJsonArrayAtomic } from '../../util/atomicFile';
 
 import {
   antigravityAccountPoolSupported,
@@ -46,7 +47,6 @@ import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/wor
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverForEngine } from '../compactionHistory';
-import { recoverHistoricalChangeEvidence } from '../changeTrackerHistorical';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
@@ -55,6 +55,7 @@ import { asCompactable, asSessionLifecycleFacet } from '../EngineAdapter';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import { assertSessionFileRollbackAllowed } from './sessionAccessGuard';
 import { createChangesListFlightGate } from './changesListFlightGate';
+import { runGuardedHistoricalRecovery } from './historicalRecoveryGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
@@ -75,7 +76,18 @@ export interface LifecycleOpsHost {
   supportsAgentPreset: (engine: EngineId) => boolean;
   retainTowerSessionHint: (meta: SessionMeta) => void;
   readonly messageStore: Pick<MessageStore, 'evict' | 'delete'> &
-    Partial<Pick<MessageStore, 'getHydratedSync' | 'getHydratedAsync' | 'hydrateMessagesSync'>>;
+    Partial<
+      Pick<
+        MessageStore,
+        | 'getHydratedSync'
+        | 'getHydratedAsync'
+        | 'hydrateMessagesSync'
+        | 'isResident'
+        | 'hasUnsettledDiskWrites'
+        | 'diskFullStamp'
+        | 'revOfIfResident'
+      >
+    >;
   readonly changes: Pick<
     ChangeTracker,
     | 'listMerged'
@@ -108,6 +120,9 @@ export interface LifecycleOpsHost {
         | 'lifecycleGeneration'
         | 'invalidatePathIndex'
         | 'getDiffCacheEpoch'
+        | 'getHistoricalRecoveryBaseline'
+        | 'getHistoricalRecoveryWatermark'
+        | 'setHistoricalRecoveryWatermark'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -620,37 +635,15 @@ export class SessionLifecycleOpsCoordinator {
       return curState === `${startEpoch}|${startTrackerGen}|${rootKey}`;
     };
     task = (async (): Promise<boolean> => {
-      const startedAt = Date.now();
-      const msgs =
-        typeof this.host.messageStore?.getHydratedAsync === 'function'
-          ? await this.host.messageStore.getHydratedAsync(sessionId)
-          : typeof this.host.messageStore?.getHydratedSync === 'function'
-            ? this.host.messageStore.getHydratedSync(sessionId)
-            : this.host.getMessages(sessionId);
-      if (!isCurrent()) return false;
-      log.info('changes', 'historical recovery started', {
+      const outcome = await runGuardedHistoricalRecovery({
         sessionId,
         root,
-        messages: msgs.length,
+        store: this.host.messageStore,
+        getMessagesFallback: (id) => this.host.getMessages(id),
+        changes: this.host.changes,
+        isCurrent,
       });
-      const summary = await recoverHistoricalChangeEvidence(
-        this.host.changes,
-        sessionId,
-        root,
-        msgs,
-        { shouldAbort: () => !isCurrent() },
-      );
-      log.info('changes', 'historical recovery completed', {
-        sessionId,
-        root,
-        candidates: summary.candidates,
-        added: summary.added,
-        skipped: summary.skipped,
-        alreadyPresent: summary.alreadyPresent,
-        ms: Date.now() - startedAt,
-        ...(summary.aborted ? { aborted: true } : {}),
-      });
-      if (summary.aborted) {
+      if (outcome.aborted) {
         this.changeRecoveryAbortState.set(sessionId, {
           epoch: startEpoch,
           trackerGen: startTrackerGen,
@@ -662,7 +655,7 @@ export class SessionLifecycleOpsCoordinator {
       if (isCurrent()) {
         this.changeRecoveryAbortState.delete(sessionId);
         this.host.recoveredChangeSessions.add(sessionId);
-        if (summary.added > 0) {
+        if (outcome.added > 0) {
           this.changesListGate.invalidateSession(sessionId);
           this.host.changeRollup?.onChangesVisible?.(sessionId);
           return true;
@@ -727,14 +720,18 @@ export class SessionLifecycleOpsCoordinator {
     }
   }
 
-  async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
+  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
-    return this.changesListGate.run(flightKey, () => this.computeChangesList(s));
+    if (opts?.fresh) {
+      this.changesListGate.invalidateSession(sessionId);
+      return this.computeChangesList(s, true);
+    }
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false));
   }
 
-  private async computeChangesList(s: LiveSession): Promise<SessionChangeEntry[]> {
+  private async computeChangesList(s: LiveSession, fresh = false): Promise<SessionChangeEntry[]> {
     const sessionId = s.meta.id;
     this.host.changeRollup?.autoLinkAll();
     if (s.meta.status === 'idle') {
@@ -743,7 +740,10 @@ export class SessionLifecycleOpsCoordinator {
     }
     const includeSuspects =
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
-    const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
+    const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, {
+      includeSuspects,
+      ...(fresh ? { fresh: true } : {}),
+    });
     if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
     const baselineGitHead = this.host.changes.baselineGitHeadFor?.(sessionId, s.meta.cwd);
@@ -757,6 +757,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
+        ...(fresh ? { fresh: true } : {}),
       });
       if (states.size === 0) return entries;
       return entries.map((entry) => {
@@ -1132,11 +1133,19 @@ export class SessionLifecycleOpsCoordinator {
       await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
 
       try {
-        writeFileSync(
-          this.host.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json'),
-          JSON.stringify(messages),
-          'utf8',
-        );
+        const bakFile = this.host.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json');
+        const cutMsg = messages[idx];
+        const anchorBeforeId = idx > 0 ? (messages[idx - 1]?.id ?? null) : null;
+        const header = {
+          version: 1,
+          sessionId,
+          undoneAt: Date.now(),
+          cutIndex: idx,
+          cutMessageId: cutMsg?.id ?? null,
+          anchorBeforeId,
+        };
+        const prefix = `${JSON.stringify(header).slice(0, -1)},"removed":`;
+        await writeJsonArrayAtomic(bakFile, messages.slice(idx), { prefix, suffix: '}' });
       } catch {
         /* best effort */
       }
@@ -1515,13 +1524,14 @@ export class SessionLifecycleOpsCoordinator {
     await adapter?.dispose().catch(() => undefined);
     this.host.forgetSessionRuntimeStateOnClose(sessionId);
     this.host.releaseBuiltinMcpSession(sessionId);
+    const mcpDir = join(this.host.userDataDir, 'claude-mcp');
+    const mcpPattern = claudeMcpConfigFilePattern(sessionId);
     try {
-      rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), {
-        force: true,
-      });
-    } catch {
-      /* ignore */
-    }
+      for (const name of await readdir(mcpDir)) {
+        if (!mcpPattern.test(name)) continue;
+        await rm(join(mcpDir, name), { force: true }).catch(() => undefined);
+      }
+    } catch { /* ignore missing dir */ }
     s.meta.status = 'closed';
     if (handovering) {
       this.host.resetEngineBgTasks(s);
@@ -1706,4 +1716,10 @@ export class SessionLifecycleOpsCoordinator {
     }
     return this.formatChangesDigest(entries, widenedTotal);
   }
+}
+
+/** 匹配某会话产生的全部私有 Claude MCP 配置文件（历史名、`.e<epoch>-<leaseSeq>`、`.e<epoch>-stdio-<seq>`），严防 `s1` 误删 `s10`。 */
+export function claudeMcpConfigFilePattern(sessionId: string): RegExp {
+  const escapedSid = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^claude-mcp-${escapedSid}(?:\\.e\\d+(?:-(?:stdio-)?\\d+)?)?\\.json$`);
 }

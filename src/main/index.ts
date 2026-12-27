@@ -46,6 +46,8 @@ import { attachTerminalSessionLifecycle } from './terminal/terminalSessionLifecy
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
 import { getSharedSkillService } from './extension/skillService';
+import { invalidateSlashScanCache } from './slash/slashService';
+import { defaultAntigravityStandbyPool } from './engine/antigravity/antigravityAcpStandbyPool';
 import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
 import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { DirectUsageRecorder } from './usage/directUsage';
@@ -1337,6 +1339,15 @@ function startApp(): void {
     domainBus.on('session.deleted', ({ sessionId }) => {
       sessionLink?.onSessionDeleted(sessionId);
     });
+    domainBus.on('session.changesInvalidated', ({ sessionId }) => {
+      const meta = sessions?.list().find((m) => m.id === sessionId);
+      if (meta?.cwd) {
+        invalidateSlashScanCache(meta.cwd);
+        for (const r of meta.workspaceRoots ?? []) invalidateSlashScanCache(r);
+      } else {
+        invalidateSlashScanCache();
+      }
+    });
     domainBus.on('session.closed', ({ sessionId }) => {
       sessionLink?.onSessionClosed(sessionId);
     });
@@ -1626,9 +1637,8 @@ function startApp(): void {
       osSessionEnding = true;
     });
     computer.setLockResolver(() => screenLocked);
-    // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
-    // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
-    if (!isHarness) void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
+    // 预热 MCP loopback 出口（仅无统一 HTTP 网关时启用；网关模式由 builtinMcpGateway 承接）。
+    if (!isHarness && !builtinMcpGateway) void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
@@ -1640,6 +1650,15 @@ function startApp(): void {
         { name: 'webBrowser', reclaim: (level) => webBrowser?.reclaimMemory(level === 'critical') },
         { name: 'browser', reclaim: (level) => browser?.reclaimMemory(level === 'critical') },
         { name: 'computer', reclaim: (level) => computer?.reclaimMemory(level === 'critical') },
+        {
+          name: 'idleAdapters',
+          scopes: ['memory pressure', 'child process bloat'],
+          reclaim: (level, reason) => {
+            if (level === 'critical') void defaultAntigravityStandbyPool().drain();
+            const reasonKind = reason === 'child process bloat' ? 'child process bloat' : 'memory pressure';
+            return sessions?.reclaimIdleAdapters(level, reasonKind);
+          },
+        },
         { name: 'sessions', reclaim: (level) => sessions?.reclaimMemory(level) },
       ],
     });
@@ -1934,8 +1953,7 @@ function startApp(): void {
       // 共享宿主 MCP 热对账（P0-2 / 审查 P1-3）：
       //  1) 立即同步 Router 与活跃会话（OpenCode 实时同步权限；DSH 经 `csMcp/syncSession` 全量热同步，免重启宿主）；
       //  2) 仅当结构化连接参数或界面语言变化时在空闲边界重启 opencodeHost（启动期间变更入队待 ready 冲刷）。
-      sessions?.syncSharedMcpSessions('opencode');
-      sessions?.syncSharedMcpSessions('dsh');
+      sessions?.syncMcpSessions();
       const nextKey = opencodeMcpStructuralKey(next, currentBuiltinServerNames());
       if (opencodeMcpSync.setDesiredKey(nextKey)) {
         triggerIdleOpencodeMcpRestart('restarting idle opencode host after MCP structural change');

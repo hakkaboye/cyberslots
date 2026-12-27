@@ -39,6 +39,7 @@ export interface MainPerfSample {
   processByType: Record<string, number>;
   processCpuPercent: number;
   processMemoryMb: number;
+  managedChildCount?: number;
 }
 
 export interface EventLoopReading {
@@ -50,7 +51,7 @@ export interface EventLoopReading {
 }
 
 export type PerfPressure = {
-  kind: 'memory pressure' | 'process bloat';
+  kind: 'memory pressure' | 'process bloat' | 'child process bloat';
   sample: MainPerfSample;
 };
 
@@ -83,6 +84,7 @@ export function collectMainPerfSample(metrics: AppProcessMetric[] = app.getAppMe
     processByType,
     processCpuPercent: Math.round(processCpuPercent * 10) / 10,
     processMemoryMb: Math.round((processMemoryKb / 1024) * 10) / 10,
+    managedChildCount: getKnownManagedChildPids().length,
   };
 }
 
@@ -102,6 +104,7 @@ export class MainPerfMonitor {
   private lastEventWarnAt = Number.NEGATIVE_INFINITY;
   private lastMemoryWarnAt = Number.NEGATIVE_INFINITY;
   private lastProcessWarnAt = Number.NEGATIVE_INFINITY;
+  private lastChildProcessWarnAt = Number.NEGATIVE_INFINITY;
   private heapHistory: Array<{ at: number; heapUsedMb: number }> = [];
   private lastSampleAt?: number;
   private latestSample?: MainPerfSample;
@@ -212,6 +215,16 @@ export class MainPerfMonitor {
       if (now - this.lastProcessWarnAt >= PERF_THROTTLE_MS.mainPressure) {
         this.lastProcessWarnAt = now;
         this.logger.warn('perf.main', 'process bloat', { ...sample });
+      }
+    }
+    const managedChildCount = sample.managedChildCount ?? getKnownManagedChildPids().length;
+    if (managedChildCount >= PERF_BUDGETS['main.managedChildCount'].warnCount) {
+      const childSample: MainPerfSample =
+        sample.managedChildCount === undefined ? { ...sample, managedChildCount } : sample;
+      this.onPressure?.({ kind: 'child process bloat', sample: childSample });
+      if (now - this.lastChildProcessWarnAt >= PERF_THROTTLE_MS.mainPressure) {
+        this.lastChildProcessWarnAt = now;
+        this.logger.warn('perf.main', 'child process bloat', { ...childSample });
       }
     }
 

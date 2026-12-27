@@ -91,6 +91,7 @@ import { type OutboxMutationResult, type SessionCreateRequest, type SessionRaceR
 import {
   asRateLimitPolicyAware,
   asSteerable,
+  asMcpAccessSyncable,
   asSteerBoundaryNotifying,
   type FacetedEngineAdapter,
   type SteerCancelResult,
@@ -112,6 +113,13 @@ import type { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { TurnInvariantMonitor } from './turnInvariantMonitor';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
+import {
+  CURRENT_RECONCILE_VERSION,
+  isMetaIndexUsableForDigest,
+  MessageMetaIndexStore,
+  type MessageMetaIndexEntry,
+} from './messageMetaIndex';
+import { sliceSnapshotWindowAsync } from './messageStoreRecovery';
 import type { EngineCliUpdateBlocker } from './engineCliUpdate';
 import { getObservedEngineVersion } from './cliUpdateState';
 import { log } from '../log/logger';
@@ -589,6 +597,8 @@ export class SessionManager implements SessionPort {
   /** 会话消息的主进程权威存储（内存 + journal + 快照）：引擎事件在 forward() 里
    *  折叠落库，渲染层只是同一份折叠的展示侧、永不落盘——渲染层卡顿/崩溃不再
    *  影响数据安全（2026-09-20 渲染层冻结 33 分钟致磁盘停更事故的根治）。 */
+  private readonly messageMetaIndex = new MessageMetaIndexStore(() => this.userDataDir);
+
   private readonly messageStore = new MessageStore(
     // 与 `metaFile` 同因：目录**构造期**捕获（此处是惰性闭包，首次调用发生在
     // 构造函数体之后，届时 `this.userDataDir` 已落定）。写成现取
@@ -611,6 +621,7 @@ export class SessionManager implements SessionPort {
     // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）；
     // 同时保护当前桌面焦点会话（最多 1 条），避免后台扫描或定时 sweep 误驱逐。
     (sessionId) => sessionId === this.desktopActiveSessionId || this.hasPendingWork(sessionId),
+    this.messageMetaIndex,
   );
 
   /** 会话在途工作判据（消息常驻淘汰 + 退出闸门共用）；已删会话不算，
@@ -893,6 +904,12 @@ export class SessionManager implements SessionPort {
       clearSubagentTranscriptCache: (sessionId) => this.clearSubagentTranscriptCache(sessionId),
       pruneSubagentApplyPending: (sessionId) => this.pruneSubagentApplyPending(sessionId),
       onSessionDeletedState: (sessionId, deletedMeta) => this.onSessionDeletedState(sessionId, deletedMeta),
+      // 惰性闭包：`setSharedMcp()` 在构造之后才由 index.ts 注入，严禁传值快照。
+      onAdapterEpochBumped: (sessionId, nextEpoch) =>
+        this.sharedMcpRouter?.retireDirectSession({
+          cyberslotsSessionId: sessionId,
+          maxAdapterEpochExclusive: nextEpoch,
+        }),
       forgetSessionRuntimeStateOnClose: (sessionId) => this.forgetSessionRuntimeStateOnClose(sessionId),
       prepareRaceContextHandover: (snapshot, engine, modelId, cwd, agentPreset, modelProvider) =>
         this.prepareRaceContextHandover(snapshot, engine, modelId, cwd, agentPreset, modelProvider),
@@ -962,7 +979,7 @@ export class SessionManager implements SessionPort {
   /** 内存压力分级回收：合并搜索索引分级裁剪、子代理转录缓存回收与消息库异步排空（仅上报真实完成释放增量）。 */
   reclaimMemory(level: 'warn' | 'critical'): Record<string, number> {
     const search = this.persistenceCoordinator.reclaimSearchIndex(level);
-    const caches = this.persistenceCoordinator.reclaimMemory(level === 'critical');
+    const caches = this.persistenceCoordinator.reclaimMemory(level === 'critical', { skipSearchIndex: true });
     const store = this.messageStore.reclaimMemory(level, this.desktopActiveSessionId);
     return {
       searchEntries: search.evictedEntries,
@@ -971,6 +988,24 @@ export class SessionManager implements SessionPort {
       cleanEvicted: store.cleanEvicted,
       dirtyCompleted: store.completedDelta,
     };
+  }
+
+  /** 压力/子进程膨胀泄压：按重启代价挂起空闲适配器（严禁回收进 standby 池；不动 MessageStore）。 */
+  reclaimIdleAdapters(
+    level: 'warn' | 'critical',
+    reason: 'memory pressure' | 'child process bloat' = 'memory pressure',
+  ): { suspended: number } {
+    const idle = [...this.sessions.values()].filter((s) => this.runtimeLifecycle.canSuspendAdapter(s));
+    const maxSuspend = level === 'critical' ? Number.POSITIVE_INFINITY : 2;
+    idle.sort((a, b) => a.adapterLastUsedAt - b.adapterLastUsedAt);
+    let suspended = 0;
+    for (let i = 0; i < idle.length && suspended < maxSuspend; i += 1) {
+      const s = idle[i]!;
+      if (Date.now() - s.adapterLastUsedAt < (level === 'critical' ? 0 : 15_000)) continue;
+      this.runtimeLifecycle.suspendAdapter(s, reason, { evictMode: 'none' });
+      suspended += 1;
+    }
+    return { suspended };
   }
 
   /** 启动清扫：旧版本曾把隔离会话的 worktree 检出路径（userData/worktrees/...） 持久化为工作区实体且只增不减。 */
@@ -1071,15 +1106,15 @@ export class SessionManager implements SessionPort {
     }
   }
 
-  /** 对指定引擎的活跃会话触发实时 MCP 权限对账（Router 立即撤销 + 会话级权限热同步）。 */
-  syncSharedMcpSessions(engine?: EngineId): void {
+  /** 对活跃会话触发实时 MCP 权限对账（经 McpAccessSyncable facet 统一收口，覆盖共享宿主与直连租约引擎）。 */
+  syncMcpSessions(engine?: EngineId): void {
     for (const s of this.sessions.values()) {
       if (engine && s.meta.engine !== engine) continue;
       if (!s.adapter || s.meta.status === 'closed') continue;
-      const adapter = s.adapter as { syncMcpAccess?: () => Promise<void> };
-      if (typeof adapter.syncMcpAccess === 'function') {
-        void adapter.syncMcpAccess().catch((err) => {
-          log.debug('session', 'shared MCP live sync deferred for retry', {
+      const syncable = asMcpAccessSyncable(s.adapter);
+      if (syncable) {
+        void syncable.syncMcpAccess().catch((err) => {
+          log.debug('session', 'MCP live sync deferred for retry', {
             sessionId: s.meta.id,
             engine: s.meta.engine,
             err: err instanceof Error ? err.message : String(err),
@@ -1915,8 +1950,8 @@ export class SessionManager implements SessionPort {
   }
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。 */
-  async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
-    return this.lifecycleOpsCoordinator.changesList(sessionId);
+  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
+    return this.lifecycleOpsCoordinator.changesList(sessionId, opts);
   }
 
   /** 单文件编辑前/后内容（diff 视图）。主对话入口会解析到实际归属会话。 */
@@ -2929,6 +2964,38 @@ export class SessionManager implements SessionPort {
     return this.messageStore.readMessagesStampAsync(sessionId);
   }
 
+  /** O(1) 纯消息事实伴生索引读取（仅在未驻留、无待写盘、完整磁盘戳一致且 reconciledClean 时命中）。 */
+  peekMetaIndexForDigest(sessionId: string, diskFullStamp: string): MessageMetaIndexEntry | undefined {
+    if (this.messageStore.isResident(sessionId) || this.messageStore.hasUnsettledDiskWrites(sessionId)) {
+      return undefined;
+    }
+    const entry = this.messageMetaIndex.get(sessionId);
+    return isMetaIndexUsableForDigest(entry, diskFullStamp) ? entry : undefined;
+  }
+
+  /** 4 门控通过后的轻量快照窗口读取（51 MB 文件堆峰 < 4 MiB），不满足任一门控返回 null。 */
+  async readSnapshotWindowAsync(
+    sessionId: string,
+    opts: { offset?: number; limit: number; beforeId?: string; refreshIds?: readonly string[] },
+  ): Promise<{ total: number; items: UnifiedMessage[]; refreshed: UnifiedMessage[]; remainingRefreshIds: string[] } | null> {
+    if (this.messageStore.isResident(sessionId) || this.messageStore.hasUnsettledDiskWrites(sessionId)) {
+      return null;
+    }
+    const diskFull = await this.messageStore.readMessagesStampAsync(sessionId);
+    if (!diskFull || diskFull.includes('|')) return null;
+    const entry = this.messageMetaIndex.get(sessionId);
+    if (
+      !entry ||
+      entry.snapshotStamp !== diskFull ||
+      entry.reconcileVersion !== CURRENT_RECONCILE_VERSION ||
+      !entry.reconciledClean ||
+      entry.hasRaceResultCard
+    ) {
+      return null;
+    }
+    return sliceSnapshotWindowAsync(join(this.userDataDir, 'messages', `${sessionId}.json`), opts);
+  }
+
   /** 无 journal 冷快照的有界反向摘要扫描（不满足则返回 null 由调用方回退 readMessagesColdAsync）。 */
   scanColdDigestTailAsync(
     sessionId: string,
@@ -3170,6 +3237,8 @@ export class SessionManager implements SessionPort {
     this.offProtocolIssue();
     this.eventRouter.disposeAllSessionResources();
     await this.runtimeLifecycle.disposeAll();
+    this.sharedMcpRouter?.retireAllDirectSessions();
+    await this.messageMetaIndex.dispose();
     this.turnInvariants.dispose();
     this.towerOps.clearAll();
     disposeAllManagerState(this.lifecycleResetHost);
@@ -3290,12 +3359,17 @@ export class SessionManager implements SessionPort {
       'hydrateSubagents' in adapter &&
       typeof adapter.hydrateSubagents === 'function'
     ) {
-      adapter.hydrateSubagents(
-        await this.messageStore.getHydratedAsync(
-          meta.id,
-          (m) => Boolean(m.content?.subagent?.transcriptIds?.length),
-        ),
-      );
+      try {
+        adapter.hydrateSubagents(
+          await this.messageStore.getHydratedAsync(
+            meta.id,
+            (m) => Boolean(m.content?.subagent?.transcriptIds?.length),
+          ),
+        );
+      } catch (err) {
+        await adapter.dispose().catch(() => undefined);
+        throw err;
+      }
     }
     return adapter;
   }
@@ -3611,10 +3685,12 @@ export class SessionManager implements SessionPort {
   }
 
   private onSessionDeletedState(sessionId: string, deletedMeta: SessionMeta): void {
+    this.sharedMcpRouter?.forgetDirectSession(sessionId);
     this.eventRouter.disposeSessionResources(sessionId);
     if (this.desktopActiveSessionId === sessionId) this.desktopActiveSessionId = undefined;
     resetSessionDeleteState(this.lifecycleResetHost, sessionId, deletedMeta);
     this.runtimeWireRecorders.delete(sessionId);
+    this.worktreeCoordinator.invalidatePendingSummaryCache();
     this.eventRouter.domainEvents.emitSessionDeleted(sessionId);
   }
 
@@ -3625,5 +3701,8 @@ export class SessionManager implements SessionPort {
 
   private loadPersistedMetas(): void {
     this.persistenceCoordinator.loadPersistedMetas(this.metaFile);
+    const liveIds = new Set(this.sessions.keys());
+    this.messageMetaIndex.pruneOrphans(liveIds);
+    void this.messageStore.sweepStaleUndoBackupsAsync(liveIds).catch(() => undefined);
   }
 }

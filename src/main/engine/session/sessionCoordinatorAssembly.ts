@@ -330,6 +330,7 @@ export interface SessionCoordinatorAssemblyDeps {
   clearSubagentTranscriptCache: (sessionId: string) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
+  onAdapterEpochBumped: (sessionId: string, nextEpoch: number) => void;
   forgetSessionRuntimeStateOnClose: (sessionId: string) => void;
   prepareRaceContextHandover: LifecycleOpsHost['prepareRaceContextHandover'];
   isProviderHandovering?: (sessionId: string) => boolean;
@@ -882,6 +883,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     closingSessions: state.closingSessions,
     undoingSessions: state.undoingSessions,
     compactingSessions: state.compactingSessions,
+    worktreeOpsBusy: state.worktreeOpsBusy,
+    seedInflight: state.seedInflight,
+    turnRetryOf: deps.turnRetryOf,
     adapterDisposals: state.adapterDisposals,
     turnIdBase: state.turnIdBase,
     lastUsageSnapshot: state.lastUsageSnapshot,
@@ -901,6 +905,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     setShuttingDown: deps.setShuttingDown,
     isDesktopActiveSession: deps.isDesktopActiveSession,
     disposeStandbyPools: deps.disposeStandbyPools,
+    onAdapterEpochBumped: deps.onAdapterEpochBumped,
     isDispatching: deps.isDispatching,
     hasPendingDispatchAbort: (sessionId) => (state.pendingDispatchAborts.get(sessionId)?.size ?? 0) > 0,
     hasPendingWork: deps.hasPendingWork,

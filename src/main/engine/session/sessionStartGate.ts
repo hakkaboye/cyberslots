@@ -24,12 +24,99 @@ export interface IdleSuspendLimits {
   readonly maxSharedHost: number;
 }
 
+export function shouldDetachStandbyOnPressure(reason: string): boolean {
+  return reason === 'memory pressure' || reason === 'child process bloat';
+}
+
+export function shouldEvictOnSuspend(
+  reason: string,
+  evictMode?: 'sync' | 'defer-dirty' | 'none',
+): boolean {
+  const mode = evictMode ?? (reason === 'idle-sweep' ? 'defer-dirty' : 'none');
+  return mode !== 'none';
+}
+
+export interface ExtraSuspendGuardHost {
+  readonly worktreeOpsBusy?: ReadonlySet<string>;
+  readonly seedInflight?: { has(id: string): boolean };
+  turnRetryOf?: (sessionId: string) => unknown;
+  readonly isDispatching: (sessionId: string) => boolean;
+  readonly hasPendingDispatchAbort: (sessionId: string) => boolean;
+  readonly hasPendingSteer: (sessionId: string) => boolean;
+  readonly steerEcho: { hasPending: (sessionId: string) => boolean };
+  readonly undoingSessions: ReadonlySet<string>;
+  readonly compactingSessions?: ReadonlySet<string>;
+  readonly turnOpen: ReadonlySet<string>;
+  readonly goalStatus: ReadonlyMap<string, string>;
+  hasActiveSwarm?: (sessionId: string) => boolean;
+  readonly messageStore: {
+    isResident: (sessionId: string) => boolean;
+    unsettledIdsOfIfResident?: (sessionId: string) => ReadonlySet<string> | undefined;
+  };
+  readonly getMessages: (sessionId: string) => import('@shared/types').UnifiedMessage[];
+}
+
+export function canSuspendAdapterCore(
+  host: ExtraSuspendGuardHost,
+  s: LiveSession,
+  opts: {
+    ignoreDesktopFocus: boolean;
+    isDesktopActive: boolean;
+    isHandovering: boolean;
+    suspendablePolicy: boolean;
+    bgAnyActive: boolean;
+    hasUnsettledTools: (msgs: import('@shared/types').UnifiedMessage[]) => boolean;
+    keepsResident: (msgs: import('@shared/types').UnifiedMessage[]) => boolean;
+  },
+): boolean {
+  if (!s.adapter || s.starting || s.meta.status !== 'idle') return false;
+  const id = s.meta.id;
+  if (!opts.ignoreDesktopFocus && opts.isDesktopActive) return false;
+  if (opts.isHandovering || !opts.suspendablePolicy) return false;
+  if (
+    host.isDispatching(id) ||
+    host.hasPendingDispatchAbort(id) ||
+    host.hasPendingSteer(id) ||
+    host.steerEcho.hasPending(id) ||
+    host.undoingSessions.has(id) ||
+    host.compactingSessions?.has(id) ||
+    hasExtraSuspendBlocker(host, id) ||
+    host.turnOpen.has(id) ||
+    (host.goalStatus.get(id) && host.goalStatus.get(id) !== 'complete') ||
+    opts.bgAnyActive ||
+    host.hasActiveSwarm?.(id)
+  ) {
+    return false;
+  }
+  const unsettled = host.messageStore.unsettledIdsOfIfResident?.(id);
+  if (unsettled !== undefined) {
+    if (unsettled.size > 0) return false;
+  } else if (host.messageStore.isResident(id)) {
+    const msgs = host.getMessages(id);
+    if (opts.hasUnsettledTools(msgs) || opts.keepsResident(msgs)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 额外运行时阻塞保护：worktree 操作/seed 注入/回合重试中均不得挂起适配器。 */
+export function hasExtraSuspendBlocker(host: ExtraSuspendGuardHost, sessionId: string): boolean {
+  return Boolean(
+    host.worktreeOpsBusy?.has(sessionId) ||
+      host.seedInflight?.has(sessionId) ||
+      host.turnRetryOf?.(sessionId),
+  );
+}
+
 /**
  * 按引擎分档 TTL 与重启代价挑选本轮应挂起的空闲适配器：
  * 1. 各引擎独立按 `policy.idleTtlMs` 判过期（antigravity/omp 30min，其余 10min）；
  * 2. 独立子进程与共享宿主引擎分池计上限，避免轻量共享适配器挤占重进程名额；
  * 3. 超上限时按 `restartCost ASC, adapterLastUsedAt ASC` 优先淘汰低重启代价引擎。
  */
+export const IDLE_CAP_MIN_GRACE_MS = 60_000;
+
 export function selectIdleAdaptersToSuspend(
   idle: readonly LiveSession[],
   now: number,
@@ -58,7 +145,14 @@ export function selectIdleAdaptersToSuspend(
       if (costDiff !== 0) return costDiff;
       return a.adapterLastUsedAt - b.adapterLastUsedAt;
     });
-    for (let i = 0; i < excess; i++) selected.add(pool[i]!);
+    let picked = 0;
+    for (let i = 0; i < pool.length && picked < excess; i++) {
+      const candidate = pool[i]!;
+      // 常规 cap 淘汰须满足 60s 最小空闲宽限，避免刚结束回合的热会话被立刻杀掉重建。
+      if (now - candidate.adapterLastUsedAt < IDLE_CAP_MIN_GRACE_MS) continue;
+      selected.add(candidate);
+      picked += 1;
+    }
   };
   evictOverCap(perSessionAlive, limits.maxPerSession);
   evictOverCap(sharedHostAlive, limits.maxSharedHost);

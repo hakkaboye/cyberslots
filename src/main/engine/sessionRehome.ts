@@ -394,19 +394,24 @@ export function runNativeHandover(
   }
 }
 
+/** 零 I/O 判断引擎是否具备可用的原生会话搬家编解码器（含未实现可选 available?() 的 piNativeCodec）。 */
+export function isNativeRehomeCodecAvailable(engine: EngineId): boolean {
+  const codec = codecFor(engine);
+  if (!codec) return false;
+  try {
+    return !codec.available || codec.available();
+  } catch {
+    return false;
+  }
+}
+
 export function resolveRehomeNativeCodec(params: {
   engine: EngineId;
   effectiveModelId: string;
   history: readonly UnifiedMessage[];
 }): NativeCodec | undefined {
   if (!hasConversationalHistory(params.history)) return undefined;
-  const codec = codecFor(params.engine);
-  if (!codec) return undefined;
-  try {
-    return !codec.available || codec.available() ? codec : undefined;
-  } catch {
-    return undefined;
-  }
+  return isNativeRehomeCodecAvailable(params.engine) ? codecFor(params.engine) : undefined;
 }
 
 export interface CwdRehomeSessionRef {

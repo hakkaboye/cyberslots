@@ -796,6 +796,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       },
       setActiveAccountSlot: () => undefined,
       bumpOrderingEpoch: () => undefined,
+      onAdapterEpochBumped: () => undefined,
       hasPendingSteer: () => false,
       resetEngineBgTasks: () => undefined,
       close: async () => undefined,

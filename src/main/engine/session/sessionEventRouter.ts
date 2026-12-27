@@ -473,7 +473,7 @@ export class SessionEventRouter {
     if (event.type === 'turn.ended') {
       this.host.turnOrdering.afterEngineEvent?.(sessionId, event);
       this.host.messageStore.flush(sessionId);
-      void this.host.messageStore.snapshot(sessionId);
+      void this.host.messageStore.snapshot(sessionId, { reason: 'turn-end' });
       if (envelope && envelope.resync !== true) {
         const digest =
           typeof this.host.messageStore.digestOfIfResident === 'function'

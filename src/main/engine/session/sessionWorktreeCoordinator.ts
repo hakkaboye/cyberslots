@@ -51,6 +51,7 @@ import {
   workspacePathKey,
 } from '../../workspace/workspacePaths';
 import type { WorktreeCleanupResidue } from '@shared/worktreeIsolate';
+import { getWorktreeWriteState } from '../../worktree/worktreeMerge';
 import {
   mapWorkspaceToWorktreeStrict as defaultMapWorkspaceToWorktreeStrict,
   type WorktreeError,
@@ -62,7 +63,8 @@ import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { shadowRepoNameFor } from '../shadowGitStaging';
 import { evaluateHostControlCommand, type HostControlState } from '../ir';
 import type { MessageStore } from '../messageStore';
-import { buildWorktreeMergeSummaryText, resolveRehomeNativeCodec, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
+import { CWD_BOUND_SESSION_ENGINES } from '../sessionCwdBinding';
+import { buildWorktreeMergeSummaryText, isNativeRehomeCodecAvailable, shouldWarnMergeReturnTrimsContext } from '../sessionRehome';
 import {
   joinSeed,
   rebindNote,
@@ -82,7 +84,8 @@ import {
 export interface WorktreeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
-  readonly messageStore: Pick<MessageStore, 'stamp'>;
+  readonly messageStore: Pick<MessageStore, 'stamp'> &
+    Partial<Pick<MessageStore, 'peekLoaded' | 'readMessagesColdAsync'>>;
   readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'> &
     Partial<Pick<ChangeTracker, 'inspectForIsolate' | 'clearDiffCaches'>>;
   readonly dispatchingCount: Map<string, number>;
@@ -650,14 +653,16 @@ export class SessionWorktreeCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (!s?.meta.worktree) return null;
     const pre = await this.host.worktree.mergePrecheck(s.meta.worktree);
-    const messages = this.host.getMessages(sessionId);
-    const modelId = this.host.currentModelFor(sessionId);
-    const nativeCapable = !!resolveRehomeNativeCodec({
-      engine: s.meta.engine,
-      effectiveModelId: modelId,
-      history: messages,
-    });
+    // Step ① 零 I/O 短路：无原生会话 / 非 CWD 绑定 / 原生搬家 codec 可用 → 绝不读盘或触发冷加载。
+    if (
+      !s.meta.engineSessionId ||
+      !CWD_BOUND_SESSION_ENGINES.has(s.meta.engine) ||
+      isNativeRehomeCodecAvailable(s.meta.engine)
+    ) {
+      return pre;
+    }
     const budget = await this.host.replaySeedBudgetFor(sessionId);
+    // Step ② 查 rehomeTrimCache（此时 nativeCapable 必为 false，signature 不依赖 messages）。
     const signature = JSON.stringify([
       this.host.messageStore.stamp(sessionId),
       s.meta.engineSessionId,
@@ -665,7 +670,7 @@ export class SessionWorktreeCoordinator {
       s.meta.cwd,
       s.meta.modelId,
       s.meta.contextWindow,
-      nativeCapable,
+      false,
       budget,
     ]);
     const cached = this.host.rehomeTrimCache.get(sessionId);
@@ -673,12 +678,26 @@ export class SessionWorktreeCoordinator {
     if (cached?.signature === signature) {
       trims = cached.value;
     } else {
+      // Step ③ 真 cache miss：优先 peekLoaded，否则非驻留异步冷读；degraded 跳过写缓存。
+      let messages: UnifiedMessage[];
+      let degraded = false;
+      const peeked = this.host.messageStore.peekLoaded?.(sessionId);
+      if (peeked) {
+        messages = peeked;
+      } else if (typeof this.host.messageStore.readMessagesColdAsync === 'function') {
+        const cold = await this.host.messageStore.readMessagesColdAsync(sessionId);
+        messages = cold.messages;
+        degraded = cold.degraded === true;
+      } else {
+        messages = this.host.getMessages(sessionId);
+      }
+      if (degraded) return pre;
       const effectiveMessages = (
         await resolveCompactedHistory(s.meta, messages, (sid) => this.host.sessions.get(sid)?.meta)
       ).messages;
       trims = shouldWarnMergeReturnTrimsContext({
         meta: s.meta,
-        nativeCapable,
+        nativeCapable: false,
         messages: effectiveMessages,
         budget,
       });
@@ -687,9 +706,37 @@ export class SessionWorktreeCoordinator {
     return trims ? { ...pre, returnTrimsContext: true } : pre;
   }
 
+  private pendingSummaryCache: { at: number; epoch: number; rosterSig: string; value: WorktreePendingSummary } | null = null;
+  private pendingSummaryCacheGen = 0;
+
+  invalidatePendingSummaryCache(): void {
+    this.pendingSummaryCacheGen += 1;
+    this.pendingSummaryCache = null;
+  }
+
   async worktreePendingSummary(): Promise<WorktreePendingSummary> {
-    const out: WorktreePendingSummary = {};
+    const epoch = getWorktreeWriteState().epoch;
+    const gen = this.pendingSummaryCacheGen;
+    const now = Date.now();
     const targets = [...this.host.sessions.values()].filter((s) => s.meta.worktree && !s.meta.archived);
+    // 绑定活跃 worktree 会话集合签名：自动覆盖新建/删除/归档/回迁/解绑脱离与条目分支基线变化。
+    const rosterSig = targets
+      .map(
+        (s) =>
+          `${s.meta.id}\0${s.meta.worktree!.branch}\0${s.meta.worktree!.entries
+            .map((e) => `${e.repoRoot}\0${e.path}\0${e.branch}\0${e.baseBranch ?? ''}\0${e.baseCommit ?? ''}`)
+            .join('|')}`,
+      )
+      .join('\n');
+    if (
+      this.pendingSummaryCache &&
+      this.pendingSummaryCache.epoch === epoch &&
+      this.pendingSummaryCache.rosterSig === rosterSig &&
+      now - this.pendingSummaryCache.at < 5_000
+    ) {
+      return this.pendingSummaryCache.value;
+    }
+    const out: WorktreePendingSummary = {};
     const concurrency = Math.min(WORKTREE_PENDING_SUMMARY_CONCURRENCY, targets.length);
     let nextIdx = 0;
     const worker = async (): Promise<void> => {
@@ -703,6 +750,10 @@ export class SessionWorktreeCoordinator {
       }
     };
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    const ws = getWorktreeWriteState();
+    if (ws.epoch === epoch && ws.activeWriters === 0 && gen === this.pendingSummaryCacheGen) {
+      this.pendingSummaryCache = { at: Date.now(), epoch, rosterSig, value: out };
+    }
     return out;
   }
 

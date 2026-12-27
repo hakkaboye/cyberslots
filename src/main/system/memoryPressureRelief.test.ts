@@ -83,7 +83,7 @@ describe('createMemoryPressureRelief', () => {
     clock += 5_000;
     expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 600 }) })?.level).toBe('warn');
     expect(reclaim).toHaveBeenCalledTimes(1);
-    expect(reclaim).toHaveBeenCalledWith('warn');
+    expect(reclaim).toHaveBeenCalledWith('warn', 'memory pressure');
 
     clock += 5_000;
     expect(relief.handlePressure({ kind: 'process bloat', sample: makeSample({ processCount: 50, processMemoryMb: 5000 }) })).toBeNull();
@@ -92,7 +92,7 @@ describe('createMemoryPressureRelief', () => {
     clock += 5_000;
     expect(relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 1100 }) })?.level).toBe('critical');
     expect(reclaim).toHaveBeenCalledTimes(2);
-    expect(reclaim).toHaveBeenNthCalledWith(2, 'critical');
+    expect(reclaim).toHaveBeenNthCalledWith(2, 'critical', 'memory pressure');
   });
 
   it('runs reclaimers on warn/critical, enforces cooldown, and escalates warn->critical immediately', () => {
@@ -112,7 +112,7 @@ describe('createMemoryPressureRelief', () => {
       sample: makeSample({ heapUsedMb: 300, largeObjectMb: 140 }),
     });
     expect(first?.level).toBe('warn');
-    expect(reclaim).toHaveBeenCalledWith('warn');
+    expect(reclaim).toHaveBeenCalledWith('warn', 'memory pressure');
     expect(logger.warn).toHaveBeenCalledWith(
       'perf.main',
       MEMORY_PRESSURE_RELIEF_MSG,
@@ -138,7 +138,7 @@ describe('createMemoryPressureRelief', () => {
       sample: makeSample({ heapUsedMb: 400, largeObjectMb: 280 }),
     });
     expect(escalated?.level).toBe('critical');
-    expect(reclaim).toHaveBeenNthCalledWith(2, 'critical');
+    expect(reclaim).toHaveBeenNthCalledWith(2, 'critical', 'memory pressure');
 
     // After cooldown expires, another run succeeds
     clock += 30_000;
@@ -171,7 +171,7 @@ describe('createMemoryPressureRelief', () => {
       kind: 'memory pressure',
       sample: makeSample({ heapUsedMb: 600, largeObjectMb: 20 }),
     });
-    expect(second).toHaveBeenCalledWith('warn');
+    expect(second).toHaveBeenCalledWith('warn', 'memory pressure');
     expect(result?.reclaimed).toEqual({ browser: { droppedResponses: 5 } });
     expect(logger.warn).toHaveBeenCalledWith(
       'perf.main',
@@ -231,7 +231,7 @@ describe('createMemoryPressureRelief', () => {
     try {
       expect(handle).toBeDefined();
       relief.handlePressure({ kind: 'memory pressure', sample: makeSample({ heapUsedMb: 600 }) });
-      expect(reclaim).toHaveBeenCalledWith('warn');
+      expect(reclaim).toHaveBeenCalledWith('warn', 'memory pressure');
       expect(logger.warn).not.toHaveBeenCalled();
     } finally {
       handle?.stop();
@@ -259,7 +259,7 @@ describe('createMemoryPressureRelief', () => {
       currentSample = makeSample({ heapUsedMb: 600, processCount: 30, processMemoryMb: 4500 });
       await vi.advanceTimersByTimeAsync(30_000);
       expect(reclaim).toHaveBeenCalledTimes(1);
-      expect(reclaim).toHaveBeenCalledWith('warn');
+      expect(reclaim).toHaveBeenCalledWith('warn', 'memory pressure');
     } finally {
       handle?.stop();
       delete process.env.CS_PERF_LOG;

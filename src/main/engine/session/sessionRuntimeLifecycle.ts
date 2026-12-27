@@ -39,7 +39,7 @@ import {
   tryActivateAntigravitySlot,
   type AntigravitySlotModelFallback,
 } from '../engineCatalogFacade';
-import { asContextWindowAware, type FacetedEngineAdapter } from '../EngineAdapter';
+import { asContextWindowAware, asStandbyPoolDetachable, type FacetedEngineAdapter } from '../EngineAdapter';
 import { auditAdapterCapabilities } from '../engineCapabilityAudit';
 import { attributeStartupError } from '../engineError';
 import { hasUnsettledToolCards } from '../historyRecovery';
@@ -65,12 +65,15 @@ import {
 import { pruneTurnSlotsBeforeEpoch, type InFlightTurnStore } from './inFlightTurnTracker';
 import {
   buildRuntimeReadyLogPayload,
+  canSuspendAdapterCore,
   captureStartEnqueueSnapshot,
   isStartEnqueueStillCurrent,
   isWarmUpBlockedByModelFailures,
   SessionStartGate,
   selectIdleAdaptersForAntigravitySlot,
   selectIdleAdaptersToSuspend,
+  shouldDetachStandbyOnPressure,
+  shouldEvictOnSuspend,
   type StartEnqueueSnapshot,
 } from './sessionStartGate';
 import {
@@ -116,6 +119,9 @@ export interface RuntimeLifecycleHost {
   readonly closingSessions: Set<string>;
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: Set<string>;
+  readonly worktreeOpsBusy?: ReadonlySet<string>;
+  readonly seedInflight?: { has(id: string): boolean };
+  turnRetryOf?: (sessionId: string) => unknown;
   readonly adapterDisposals: Map<string, Promise<void>>;
   readonly turnIdBase: Map<string, number>;
   readonly lastUsageSnapshot: Map<string, { used: number; size: number }>;
@@ -131,6 +137,8 @@ export interface RuntimeLifecycleHost {
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
   readonly goalStatus: Map<string, GoalInfo['status']>;
   readonly runtimeWireRecorders: Map<string, unknown>;
+  /** 适配器换代/销毁时推进直连 MCP 会话代次水位并吊销旧代租约（0 分支必选回调）。 */
+  onAdapterEpochBumped: (sessionId: string, nextEpoch: number) => void;
   isShuttingDown: () => boolean;
   setShuttingDown: (value: boolean) => void;
   isDesktopActiveSession?: (sessionId: string) => boolean;
@@ -840,6 +848,7 @@ export class SessionRuntimeLifecycle {
     this.host.userStopPending.delete(s.meta.id);
     this.host.userStopPendingOpenTurn?.delete(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+    this.host.onAdapterEpochBumped(s.meta.id, s.adapterEpoch);
     pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
     if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
       this.handshakes.markClosed(s.meta.id, s);
@@ -982,38 +991,25 @@ export class SessionRuntimeLifecycle {
   }
 
   canSuspendAdapter(s: LiveSession, ignoreDesktopFocus = false): boolean {
-    if (!s.adapter || s.starting) return false;
-    if (s.meta.status !== 'idle') return false;
     const id = s.meta.id;
-    if (!ignoreDesktopFocus && this.host.isDesktopActiveSession?.(id) === true) return false;
-    if (this.handshakes.isStartingOrHandovering(id)) return false;
-    if (!sessionPolicyFor(s.meta).suspendable) return false;
-    if (this.host.isDispatching(id)) return false;
-    if (this.host.hasPendingDispatchAbort(id)) return false;
-    if (this.host.hasPendingSteer(id)) return false;
-    if (this.host.steerEcho.hasPending(id)) return false;
-    if (this.host.undoingSessions.has(id)) return false;
-    if (this.host.compactingSessions?.has(id)) return false;
-    if (this.host.turnOpen.has(id)) return false;
-    if (this.host.goalStatus.get(id) && this.host.goalStatus.get(id) !== 'complete') return false;
-    if (
-      projectBackgroundActivity({
+    return canSuspendAdapterCore(this.host, s, {
+      ignoreDesktopFocus,
+      isDesktopActive: this.host.isDesktopActiveSession?.(id) === true,
+      isHandovering: this.handshakes.isStartingOrHandovering(id),
+      suspendablePolicy: sessionPolicyFor(s.meta).suspendable,
+      bgAnyActive: projectBackgroundActivity({
         bgAlive: s.bgAlive,
         bgPending: s.bgPending,
         tasks: s.bgTasks?.snapshot().tasks,
-      }).anyActive
-    ) return false;
-    if (this.host.hasActiveSwarm?.(id)) return false;
-    if (this.host.messageStore.isResident(id)) {
-      const msgs = this.host.getMessages(id);
-      if (
-        hasUnsettledToolCards(msgs) ||
-        keepsAdapterResident(msgs.filter((m) => m.kind === 'ask_user' || m.kind === 'permission'))
-      ) {
-        return false;
-      }
-    }
-    return true;
+      }).anyActive,
+      hasUnsettledTools: hasUnsettledToolCards,
+      keepsResident: (msgs) =>
+        keepsAdapterResident(
+          msgs.filter((m): m is Extract<typeof m, { kind: 'ask_user' | 'permission' }> =>
+            m.kind === 'ask_user' || m.kind === 'permission',
+          ),
+        ),
+    });
   }
 
   sweepIdleAdapters(): void {
@@ -1032,10 +1028,11 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  suspendAdapter(s: LiveSession, reason: string): void {
+  suspendAdapter(s: LiveSession, reason: string, opts?: { evictMode?: 'sync' | 'defer-dirty' | 'none' }): void {
     const adapter = s.adapter;
     this.host.turnInvariants.evaluateSilentFinalize?.(s.meta.id, s.meta.engine);
     if (!adapter) return;
+    if (shouldDetachStandbyOnPressure(reason)) asStandbyPoolDetachable(adapter)?.suppressStandbyRecycle();
     this.handshakes.markClosed(s.meta.id, s);
     this.markRetiredEpoch(s);
     this.bumpAdapterEpoch(s);
@@ -1058,7 +1055,7 @@ export class SessionRuntimeLifecycle {
       if (this.host.adapterDisposals.get(id) === tracked) this.host.adapterDisposals.delete(id);
     });
     this.host.adapterDisposals.set(id, tracked);
-    void this.host.messageStore.evict(id);
+    if (shouldEvictOnSuspend(reason, opts?.evictMode)) void this.host.messageStore.evict(id);
   }
 
   async awaitAdapterDisposal(sessionId: string): Promise<void> {
@@ -1122,6 +1119,7 @@ export class SessionRuntimeLifecycle {
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
     for (const [sessionId, s] of this.host.sessions) {
       s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+      this.host.onAdapterEpochBumped(sessionId, s.adapterEpoch);
       s.adapter = undefined;
       this.host.turnInvariants.evaluateSilentFinalize?.(sessionId, s.meta.engine);
       this.host.turnInvariants.forget(sessionId);

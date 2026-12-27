@@ -82,6 +82,7 @@ function makeHost(sessions: Map<string, LiveSession>, overrides?: Partial<Runtim
     handoverReceipts: new Map(),
     goalStatus: new Map(),
     runtimeWireRecorders: new Map(),
+    onAdapterEpochBumped: vi.fn(),
     isShuttingDown: () => false,
     setShuttingDown: vi.fn(),
     isDispatching: () => false,
@@ -129,13 +130,13 @@ function makeHost(sessions: Map<string, LiveSession>, overrides?: Partial<Runtim
 }
 
 describe('SessionRuntimeLifecycle — 按引擎分档空闲挂起、成本优先淘汰与并发通道解耦', () => {
-  it('antigravity 与 omp 空闲 TTL 为 30 分钟，其余引擎为 10 分钟；桌面焦点会话受保护', () => {
+  it('omp 空闲 TTL 为 30 分钟，antigravity 与其余引擎为 10 分钟；桌面焦点会话受保护', () => {
     const now = Date.now();
     const min = 60_000;
     const sessions = new Map<string, LiveSession>([
+      ['agy-5m', makeSession('agy-5m', 'antigravity', now - 5 * min)],
       ['agy-15m', makeSession('agy-15m', 'antigravity', now - 15 * min)],
       ['omp-20m', makeSession('omp-20m', 'omp', now - 20 * min)],
-      ['agy-31m', makeSession('agy-31m', 'antigravity', now - 31 * min)],
       ['codex-11m', makeSession('codex-11m', 'codex', now - 11 * min)],
       ['codex-focus-15m', makeSession('codex-focus-15m', 'codex', now - 15 * min)],
     ]);
@@ -147,25 +148,25 @@ describe('SessionRuntimeLifecycle — 按引擎分档空闲挂起、成本优先
 
     lifecycle.sweepIdleAdapters();
 
-    // 15m/20m 的 agy 与 omp 未超 30m，保留；31m 的 agy 与 11m 的 codex 被挂起；前台焦点受保护
-    expect(sessions.get('agy-15m')!.adapter).toBeDefined();
+    // omp 未超 30m、agy 未超 10m 保留；15m 的 agy 与 11m 的 codex 被挂起；前台焦点受保护
+    expect(sessions.get('agy-5m')!.adapter).toBeDefined();
     expect(sessions.get('omp-20m')!.adapter).toBeDefined();
-    expect(sessions.get('agy-31m')!.adapter).toBeUndefined();
+    expect(sessions.get('agy-15m')!.adapter).toBeUndefined();
     expect(sessions.get('codex-11m')!.adapter).toBeUndefined();
     expect(sessions.get('codex-focus-15m')!.adapter).toBeDefined();
   });
 
-  it('超限淘汰优先驱逐低重启成本引擎，共享宿主引擎不挤占重进程 6 席预算', () => {
+  it('超限淘汰优先驱逐低重启成本引擎（尊重 60s 最小空闲宽限），共享宿主引擎不挤占重进程 6 席预算', () => {
     const now = Date.now();
     const sessions = new Map<string, LiveSession>([
-      // 7 个独立进程会话（超过 6 席上限 1 个）：agy 更久未使用，但 claude 重启代价最低（1 < 3），应先淘汰 claude
+      // 7 个独立进程会话（超过 6 席上限 1 个）：agy 更久未使用，但 claude 重启代价最低（1 < 2 < 3）且已过 60s 宽限，应先淘汰 claude
       ['agy-old', makeSession('agy-old', 'antigravity', now - 5 * 60_000)],
       ['omp-old', makeSession('omp-old', 'omp', now - 4 * 60_000)],
       ['codex-1', makeSession('codex-1', 'codex', now - 3 * 60_000)],
       ['codex-2', makeSession('codex-2', 'codex', now - 2 * 60_000)],
-      ['pi-1', makeSession('pi-1', 'pi', now - 60_000)],
-      ['pi-2', makeSession('pi-2', 'pi', now - 30_000)],
-      ['claude-fresh', makeSession('claude-fresh', 'claude', now - 1_000)],
+      ['pi-1', makeSession('pi-1', 'pi', now - 90_000)],
+      ['pi-2', makeSession('pi-2', 'pi', now - 75_000)],
+      ['claude-eligible', makeSession('claude-eligible', 'claude', now - 65_000)],
       // 4 个共享宿主轻量会话：不应挤占上述 6 席重进程配额
       ['kimi-1', makeSession('kimi-1', 'kimi', now - 10_000)],
       ['kimi-2', makeSession('kimi-2', 'kimi', now - 9_000)],
@@ -176,7 +177,7 @@ describe('SessionRuntimeLifecycle — 按引擎分档空闲挂起、成本优先
 
     lifecycle.sweepIdleAdapters();
 
-    expect(sessions.get('claude-fresh')!.adapter).toBeUndefined();
+    expect(sessions.get('claude-eligible')!.adapter).toBeUndefined();
     expect(sessions.get('agy-old')!.adapter).toBeDefined();
     expect(sessions.get('omp-old')!.adapter).toBeDefined();
     expect(sessions.get('kimi-1')!.adapter).toBeDefined();

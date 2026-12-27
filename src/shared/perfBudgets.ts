@@ -24,6 +24,7 @@ export const PERF_BUDGETS = Object.freeze({
   'main.heapUsed': { warnMb: 512, growthMb: 150, growthSamples: 3 },
   'main.largeObject': { warnMb: 128 },
   'main.processCount': { warnCount: 24 },
+  'main.managedChildCount': { warnCount: 12, criticalCount: 20 },
   'renderer.longtask': { collectMs: 50, warnMs: 200 },
   'renderer.sessionSwitch': { collectMs: 0, warnMs: 300 },
   'renderer.droppedFrameRatio': { collectMs: 0, warnRatio: 0.2 },
