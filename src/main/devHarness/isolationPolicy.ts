@@ -10,6 +10,7 @@ import { isPathWithinPhysical, samePhysicalPath } from '../util/pathIdentity';
 import { normalizeAddressBarInput, normalizeNavUrl } from '../webbrowser/urlClassify';
 import { checkHarnessScopedReadIpc } from './harnessReadPolicy';
 import { checkHarnessSessionLinkIpc, checkHarnessSessionLinkRpc } from './sessionLinkPolicy';
+import { assertTurnChangeIpcArgs, assertTurnChangeRpcParams } from './turnChangeIsolation';
 
 interface OwnedSession {
   bootId: string;
@@ -734,6 +735,8 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.sessionChangesUndoRevert,
     IPC.sessionUndo,
     IPC.sessionUndoPreview,
+    IPC.sessionTurnChanges,
+    IPC.sessionTurnFileDiff,
   ]);
   if (ownedSessionChannels.has(channel)) {
     requireOwnedSession(channel, args);
@@ -744,6 +747,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     if (channel === IPC.sessionChangesDiff || channel === IPC.sessionChangesRevert || channel === IPC.sessionChangesAccept) {
       checkSessionChangePath(channel, args[1]);
     }
+    assertTurnChangeIpcArgs(channel, args, deny, requireSandboxPath);
     return;
   }
   if (channel === IPC.sessionRaceResultPatch) {
@@ -1129,10 +1133,13 @@ export function assertHarnessRpcAllowed(
     'session.send',
     'session.enqueue',
     'session.changesList',
+    'session.turnChanges',
+    'session.turnFileDiff',
     'screencast.activity',
   ]);
   if (ownedRpcMethods.has(method)) {
     requireOwnedSessionId(method, ownedSessionValue(params));
+    assertTurnChangeRpcParams(method, params, deny, requireSandboxPath);
     return;
   }
   if (checkHarnessSessionLinkRpc(method, params, requireOwnedSessionId)) return;

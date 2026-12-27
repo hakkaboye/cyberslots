@@ -1991,6 +1991,20 @@ export class SessionManager implements SessionPort {
     return this.lifecycleOpsCoordinator.undoPreview(sessionId, messageId);
   }
 
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  turnChanges(sessionId: string, messageId: string): ReturnType<SessionLifecycleOpsCoordinator['turnChanges']> {
+    return this.lifecycleOpsCoordinator.turnChanges(sessionId, messageId);
+  }
+
+  /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
+  turnFileDiff(
+    sessionId: string,
+    messageId: string,
+    path: string,
+  ): ReturnType<SessionLifecycleOpsCoordinator['turnFileDiff']> {
+    return this.lifecycleOpsCoordinator.turnFileDiff(sessionId, messageId, path);
+  }
+
   /** 查询主进程权威消息库中是否存在指定消息 ID。 */
   messageExists(sessionId: string, messageId: string): boolean {
     return this.lifecycleOpsCoordinator.messageExists(sessionId, messageId);

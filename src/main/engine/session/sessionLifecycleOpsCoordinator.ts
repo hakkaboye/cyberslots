@@ -59,6 +59,7 @@ import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
+import { runSessionTurnChanges, runSessionTurnFileDiff } from './turnChangesOps';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
 
 export interface LifecycleOpsHost {
@@ -108,6 +109,8 @@ export interface LifecycleOpsHost {
         | 'lifecycleGeneration'
         | 'invalidatePathIndex'
         | 'getDiffCacheEpoch'
+        | 'turnChanges'
+        | 'turnFileDiff'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -1069,6 +1072,14 @@ export class SessionLifecycleOpsCoordinator {
     const s = this.host.sessions.get(sessionId);
     if (s?.meta.archived) return Promise.resolve(null);
     return s ? this.host.changes.undoPreview(sessionId, s.meta.cwd, messageId) : Promise.resolve(null);
+  }
+
+  turnChanges(sessionId: string, messageId: string) {
+    return runSessionTurnChanges(this.host, sessionId, messageId);
+  }
+
+  turnFileDiff(sessionId: string, messageId: string, path: string) {
+    return runSessionTurnFileDiff(this.host, sessionId, messageId, path);
   }
 
   messageExists(sessionId: string, messageId: string): boolean {

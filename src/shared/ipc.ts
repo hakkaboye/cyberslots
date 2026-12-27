@@ -8,6 +8,7 @@ import type { DerivedSessionKind } from './sessionPolicy';
 import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
+import type { TurnChangesResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
@@ -178,6 +179,8 @@ export const IPC = {
   sessionChangesRevertSafety: 'session:changes-revert-safety',
   sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
+  sessionTurnChanges: 'session:turn-changes',
+  sessionTurnFileDiff: 'session:turn-file-diff',
   sessionMessageExists: 'session:message-exists',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
@@ -2177,6 +2180,10 @@ export interface CyberSlotsApi {
   sessionChangesUndoRevert(sessionId: string): Promise<string[]>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
+  /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
+  sessionTurnChanges(sessionId: string, messageId: string): Promise<TurnChangesResult>;
+  /** 只读读取某次提问对应物理回合中单文件的 before → after 快照正文。 */
+  sessionTurnFileDiff(sessionId: string, messageId: string, path: string): Promise<TurnFileDiffResult>;
   /** 查询主进程权威消息库中是否存在指定消息 ID。用于区分「真正未落库」与
    * 「已落库但未回填回合号」——后者属于异常状态，应由根本性修复处理。 */
   sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;

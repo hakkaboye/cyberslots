@@ -20,6 +20,14 @@ import type {
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
 import type { ChangeGitState } from './changesVisibility';
+export type {
+  TurnChangeFile,
+  TurnChangesDegradedReason,
+  TurnChangesResult,
+  TurnChangesStatus,
+  TurnFileDiffMissing,
+  TurnFileDiffResult,
+} from './turnChanges';
 import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import {
