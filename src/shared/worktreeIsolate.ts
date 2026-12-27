@@ -71,6 +71,18 @@ export function shouldCacheWorktreeIsolatePrecheck(pre: WorktreeIsolatePrecheck 
   return pre !== null && pre.reason !== 'busy' && !isWorktreeIsolateCleanlinessBlocked(pre);
 }
 
+/** 预检结果是否属于「等一会儿再查就会变」的瞬态（IPC 失败 / busy / git 探针失败）。
+ *
+ *  `busy` 覆盖回合收尾扫尾、既有改动扫描未完成等主进程内部瞬态；`git-probe-failed`
+ *  常见于冷机/Windows 文件占用导致的探针命令失败。二者都不该作为长期阻断；
+ *  `has-changes` / `multi-root-unverifiable` / `not-git` / `archived` 需要用户动作或
+ *  环境变化，自动重试只会空转。 */
+export function shouldRetryWorktreeIsolatePrecheck(pre: WorktreeIsolatePrecheck | null): boolean {
+  if (pre === null) return true;
+  if (pre.eligible) return false;
+  return pre.reason === 'busy' || pre.reason === 'git-probe-failed';
+}
+
 /** 是否挂前台/终端/重开审批监听：双向覆盖合格态、可恢复阻断态与瞬态失败待重试态。 */
 export function shouldWatchWorktreeIsolateRecheck(
   state: WorktreeIsolatePrecheckWatchState | null,

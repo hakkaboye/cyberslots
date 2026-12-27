@@ -5,7 +5,9 @@
  * - 按 `scopeKey = sessionId + planRequestId` 统一管理状态、单飞、冷却与引用计数全局监听，
  *   并发挂载的 3 处入口共享同一份结果，零冷却抢占与 UI 撕裂；
  * - 保留 `sig = status + changesTick + updatedAt + msgCount + rootsSig` 作为重查触发键；
- * - 双向覆盖 `eligible -> dirty -> eligible` 与瞬态失败后的 `retryOnRecheck` 自愈。
+ * - 双向覆盖 `eligible -> dirty -> eligible` 与瞬态失败后的 `retryOnRecheck` 自愈；
+ * - 瞬态结果（IPC 失败 / busy / git 探针失败）按退避自动重查有限次，覆盖冷机多根扫描
+ *   远超单次 800ms 时实施按钮迟迟不出现的情况。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -16,6 +18,7 @@ import {
   resolvePrecheckAfterLoad,
   shouldCacheWorktreeIsolatePrecheck,
   shouldRecheckAfterIsolateSubmitError,
+  shouldRetryWorktreeIsolatePrecheck,
   shouldWatchWorktreeIsolateRecheck,
   worktreeIsolateSubmitErrorSpec,
   type WorktreeIsolatePrecheck,
@@ -47,6 +50,8 @@ interface PlanWatchEntry {
   rootsSig: string;
   state: WorktreeIsolatePrecheckWatchState | null;
   lastRecheckAt: number;
+  /** 当前 sig 已用掉的瞬态重试次数（换 sig 归零，避免跨状态累计）。 */
+  retryAttempt: number;
   busyTimer?: ReturnType<typeof setTimeout>;
   listeners: Set<() => void>;
   mountCount: number;
@@ -55,6 +60,8 @@ interface PlanWatchEntry {
 const PRECHECK_CACHE_MAX = 64;
 const LATEST_SEQ_MAX = 256;
 const WARNING_TOAST_DURATION_MS = 6000;
+/** 瞬态预检的自动重查退避（首次 800ms，与焦点重查冷却同口径）；用完即止，不无限轮询。 */
+const PRECHECK_RETRY_DELAYS_MS = [WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS, 1600, 3200, 5000, 5000];
 
 const watchEntries = new Map<string, PlanWatchEntry>();
 const inFlightPrechecks = new Map<string, Promise<WorktreeIsolatePrecheck | null>>();
@@ -108,6 +115,7 @@ function getOrCreateEntry(
     rootsSig,
     state: null,
     lastRecheckAt: 0,
+    retryAttempt: 0,
     listeners: new Set(),
     mountCount: 0,
   };
@@ -137,14 +145,35 @@ function isSessionTurnActive(sessionId: string): boolean {
   return status === 'running' || status === 'starting';
 }
 
+/** 按退避表安排一次瞬态重查；第 `attempt` 次超出预算即停止（不无限轮询）。 */
+function schedulePrecheckRetry(
+  entry: PlanWatchEntry,
+  scopeKey: string,
+  sessionId: string,
+  planRequestId: string | undefined,
+  sig: string,
+  rootsSig: string,
+  attempt: number,
+): void {
+  clearEntryBusyTimer(entry);
+  const delay = PRECHECK_RETRY_DELAYS_MS[attempt - 1];
+  if (delay === undefined) return;
+  entry.retryAttempt = attempt;
+  entry.busyTimer = setTimeout(() => {
+    entry.busyTimer = undefined;
+    if (entry.mountCount === 0 || isSessionTurnActive(sessionId)) return;
+    void runScopePrecheck(scopeKey, sessionId, planRequestId, sig, rootsSig, false, true);
+  }, delay);
+}
+
 function runScopePrecheck(
   scopeKey: string,
   sessionId: string,
   planRequestId: string | undefined,
   sig: string,
   rootsSig: string,
-  allowBusyRetry: boolean,
   forceFresh = false,
+  isRetry = false,
 ): Promise<WorktreeIsolatePrecheck | null> {
   const fullKey = `${scopeKey}\0${sig}`;
   if (!forceFresh) {
@@ -157,6 +186,7 @@ function runScopePrecheck(
 
   const entry = getOrCreateEntry(scopeKey, sessionId, planRequestId, rootsSig);
   clearEntryBusyTimer(entry);
+  if (!isRetry) entry.retryAttempt = 0;
   const seq = nextPrecheckSeq(scopeKey);
   const req = {
     sessionId,
@@ -186,20 +216,35 @@ function runScopePrecheck(
           entry.sig = '';
         } else {
           entry.sig = sig;
-          if (
-            allowBusyRetry &&
-            !normalized.eligible &&
-            normalized.reason === 'busy' &&
-            entry.mountCount > 0 &&
-            !isSessionTurnActive(sessionId)
-          ) {
-            entry.busyTimer = setTimeout(() => {
-              entry.busyTimer = undefined;
-              if (entry.mountCount === 0 || isSessionTurnActive(sessionId)) return;
-              void runScopePrecheck(scopeKey, sessionId, planRequestId, entry.sig || sig, entry.rootsSig, false);
-            }, WORKTREE_ISOLATE_RECHECK_COOLDOWN_MS);
-          }
         }
+        const retryable = shouldRetryWorktreeIsolatePrecheck(normalized);
+        if (!retryable) entry.retryAttempt = 0;
+        if (retryable && entry.mountCount > 0 && !isSessionTurnActive(sessionId)) {
+          schedulePrecheckRetry(
+            entry,
+            scopeKey,
+            sessionId,
+            planRequestId,
+            sig,
+            rootsSig,
+            isRetry ? entry.retryAttempt + 1 : 1,
+          );
+        }
+        // 排在退避排程之后打印，retryAttempt 才是「刚排上的那一发」而不是上一次的旧值。
+        // 低频（每次预检 + 有限重试）用 info：默认 CS_LOG_LEVEL=info 也会落盘，便于诊断实施按钮不可点。
+        rlog.info('chat', 'plan worktree isolate precheck', {
+          sessionId,
+          ...(planRequestId ? { planRequestId } : {}),
+          eligible: normalized?.eligible ?? null,
+          ...(normalized?.reason ? { reason: normalized.reason } : {}),
+          ...(normalized?.multiRootBlockKind ? { multiRootBlockKind: normalized.multiRootBlockKind } : {}),
+          ...(normalized?.sourceDirtyCount !== undefined ? { sourceDirtyCount: normalized.sourceDirtyCount } : {}),
+          rootsSig,
+          retryAttempt: entry.retryAttempt,
+          retryPending: entry.busyTimer !== undefined,
+          mountCount: entry.mountCount,
+          turnActive: isSessionTurnActive(sessionId),
+        });
         notifyEntry(entry);
       }
       return normalized;
@@ -239,7 +284,7 @@ function triggerWatchedRecheck(bypassCooldown: boolean, targetScopeKey?: string)
       : undefined;
     const rootsSig = sessionWorkspaceRoots(meta, workspace).join('|');
     const sig = `${meta?.status ?? ''}\0${storeState.changesRefreshTick[entry.sessionId] ?? 0}\0${meta?.updatedAt ?? 0}\0${storeState.ui[entry.sessionId]?.messages.length ?? 0}\0${rootsSig}`;
-    void runScopePrecheck(scopeKey, entry.sessionId, entry.planRequestId, sig, rootsSig, false, bypassCooldown);
+    void runScopePrecheck(scopeKey, entry.sessionId, entry.planRequestId, sig, rootsSig, bypassCooldown);
   }
 }
 
@@ -356,7 +401,7 @@ export function usePlanWorktreeIsolate({
       entry.rootsSig === rootsSig &&
       shouldCacheWorktreeIsolatePrecheck(entry.state?.precheck ?? null);
     if (cachedStable || inFlightPrechecks.has(fullKey)) return;
-    void runScopePrecheck(scopeKey, sessionId, planRequestId, sig, rootsSig, true);
+    void runScopePrecheck(scopeKey, sessionId, planRequestId, sig, rootsSig);
   }, [enabled, sessionId, planRequestId, scopeKey, sig, rootsSig, fullKey, turnActive]);
 
   const entry = watchEntries.get(scopeKey);

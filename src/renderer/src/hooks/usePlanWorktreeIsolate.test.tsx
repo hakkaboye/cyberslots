@@ -6,7 +6,9 @@
  * - status === 'running' | 'starting' 时短路为 eligible = false 且零 IPC
  * - precheck IPC 失败绝不缓存 null，后续重挂/重查可恢复重试
  * - 乱序响应（旧请求晚于新请求返回）不覆写新缓存
- * - 瞬态扫尾自愈（非运行态收到 reason:'busy' 不进长缓存，800ms 后最多重查 1 次，卸载清理 timer）
+ * - 瞬态扫尾自愈（非运行态收到 reason:'busy' / git-probe-failed / IPC 失败按退避自动重查，
+ *   直到 eligible 或预算用尽，卸载清理 timer）
+ * - 退避等待期转为 running 时 timer 到点即弃；预算用尽后窗口重获焦点仍可恢复重查
  * - 点击实施在途切走会话：仅入库 adoptBranchedSession(meta, { switchTo: false }) 不抢焦点
  * - warnings 非空升级为 kind:'warn' Toast 并拼接告警摘要与足够停留时间
  */
@@ -353,11 +355,12 @@ describe('usePlanWorktreeIsolate', () => {
     expect(latest.eligible).toBe(false);
   });
 
-  it('瞬态扫尾自愈：非运行态收到 reason:busy 800ms 后最多重查 1 次，卸载清理 timer', async () => {
+  it('瞬态扫尾自愈：busy 按退避持续重查直到 eligible，预算用尽即停，卸载清理 timer', async () => {
     vi.useFakeTimers();
     const sid = 's-transient-busy';
     useChatStore.setState({ sessions: [makeMeta(sid, { status: 'idle' })], activeSessionId: sid });
     mockPrecheck
+      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason: 'busy' }))
       .mockResolvedValueOnce(makePrecheck({ eligible: false, reason: 'busy' }))
       .mockResolvedValueOnce(makePrecheck({ eligible: true }));
 
@@ -368,27 +371,37 @@ describe('usePlanWorktreeIsolate', () => {
     expect(mockPrecheck).toHaveBeenCalledTimes(1);
     expect(latest.eligible).toBe(false);
 
-    // 800ms 退避重查后自愈为 eligible=true
+    // 冷机多根扫描可能连第 1 次退避都没扫完：必须继续按退避重查而不是停在 1 次
     await flush(() => vi.advanceTimersByTime(800));
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(latest.eligible).toBe(false);
+
+    await flush(() => vi.advanceTimersByTime(1600));
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
     expect(latest.eligible).toBe(true);
 
-    // 若再次仍返回 busy，只重查 1 次，不死循环；且卸载清理未触发 timer
+    // 已合格后不再空转
+    await flush(() => vi.advanceTimersByTime(20_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
     await mounted.unmount();
+
+    // 预算用尽即停：1 次首发 + 5 次退避重查
     resetPlanWorktreeIsolateCacheForTest();
     mockPrecheck.mockReset();
     mockPrecheck.mockResolvedValue(makePrecheck({ eligible: false, reason: 'busy' }));
-
     const mounted2 = await mountHook({ sessionId: sid, enabled: true }, (r) => {
       latest = r;
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(1);
-    await flush(() => vi.advanceTimersByTime(800));
-    expect(mockPrecheck).toHaveBeenCalledTimes(2);
-    await flush(() => vi.advanceTimersByTime(5000));
-    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    for (const delay of [800, 1600, 3200, 5000, 5000]) {
+      await flush(() => vi.advanceTimersByTime(delay));
+    }
+    expect(mockPrecheck).toHaveBeenCalledTimes(6);
+    await flush(() => vi.advanceTimersByTime(30_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(6);
+    expect(latest.eligible).toBe(false);
 
-    // 验证卸载取消挂起的 800ms timer
+    // 验证卸载真正取消挂起的退避 timer（而不只是靠 mountCount===0 的 fire-time 兜底）
     await mounted2.unmount();
     resetPlanWorktreeIsolateCacheForTest();
     mockPrecheck.mockReset();
@@ -397,9 +410,177 @@ describe('usePlanWorktreeIsolate', () => {
       latest = r;
     });
     expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    // 先放掉渲染层日志 600ms 批量冲刷 timer，剩下唯一挂起的就是 800ms 退避重查 timer。
+    await flush(() => vi.advanceTimersByTime(600));
+    expect(vi.getTimerCount()).toBe(1);
     await mounted3.unmount();
+    expect(vi.getTimerCount()).toBe(0);
     await flush(() => vi.advanceTimersByTime(2000));
     expect(mockPrecheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('IPC 瞬态失败与 git 探针失败自动重查：无需重挂或焦点事件即可恢复', async () => {
+    vi.useFakeTimers();
+    const sid = 's-transient-retry';
+    useChatStore.setState({ sessions: [makeMeta(sid, { status: 'awaiting' })], activeSessionId: sid });
+    mockPrecheck
+      .mockRejectedValueOnce(new Error('ipc timeout'))
+      .mockResolvedValueOnce(
+        makePrecheck({ eligible: false, reason: 'git-probe-failed', probeFailedFolders: ['/repo-a'] }),
+      )
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }));
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-r' }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(latest.eligible).toBe(false);
+
+    await flush(() => vi.advanceTimersByTime(800));
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(latest.eligible).toBe(false);
+
+    await flush(() => vi.advanceTimersByTime(1600));
+    expect(mockPrecheck).toHaveBeenCalledTimes(3);
+    expect(latest.eligible).toBe(true);
+
+    await mounted.unmount();
+  });
+
+  it('退避等待中会话转入 running：timer 到点即弃，不发 IPC', async () => {
+    vi.useFakeTimers();
+    const sid = 's-retry-turn-active';
+    useChatStore.setState({ sessions: [makeMeta(sid, { status: 'idle' })], activeSessionId: sid });
+    mockPrecheck.mockResolvedValue(makePrecheck({ eligible: false, reason: 'busy' }));
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(latest.eligible).toBe(false);
+
+    // 同一 act 内先改状态再推进定时器：复现「状态已变、React 尚未提交」的竞态，
+    // 让 timer 回调里的 turnActive 兜底判定真正生效（而不是被 effect cleanup 清掉）。
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === sid ? { ...m, status: 'running' } : m)),
+      }));
+      vi.advanceTimersByTime(800);
+    });
+    await flush();
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+
+    // 残留 timer 不补发；回合结束后转回 idle 走正常挂载路径重查
+    await flush(() => vi.advanceTimersByTime(30_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    mockPrecheck.mockResolvedValueOnce(makePrecheck({ eligible: true }));
+    await flush(() => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === sid ? { ...m, status: 'idle' } : m)),
+      }));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(latest.eligible).toBe(true);
+    await mounted.unmount();
+  });
+
+  it('退避等待期间切换 scope：旧 entry 的挂起 timer 随清理取消，不误发旧请求', async () => {
+    vi.useFakeTimers();
+    const sid = 's-retry-scope-switch';
+    useChatStore.setState({
+      sessions: [makeMeta(sid, { status: 'awaiting', planMode: true })],
+      activeSessionId: sid,
+    });
+    mockPrecheck
+      .mockResolvedValueOnce(makePrecheck({ eligible: false, reason: 'busy' }))
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }));
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-a' }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(mockPrecheck.mock.calls[0]?.[0]).toMatchObject({ planRequestId: 'req-a' });
+    expect(latest.eligible).toBe(false);
+
+    // 切 planRequestId 即切 scopeKey：旧 entry 归零并清理 800ms 退避 timer，新 scope 立即预检
+    await mounted.rerender({ sessionId: sid, enabled: true, planRequestId: 'req-b' });
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(mockPrecheck.mock.calls[1]?.[0]).toMatchObject({ planRequestId: 'req-b' });
+    expect(latest.eligible).toBe(true);
+
+    await flush(() => vi.advanceTimersByTime(20_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    await mounted.unmount();
+  });
+
+  it('三处入口并发挂载时自动退避重试共享同一份单飞 IPC', async () => {
+    vi.useFakeTimers();
+    const sid = 's-shared-retry';
+    useChatStore.setState({
+      sessions: [makeMeta(sid, { status: 'awaiting', planMode: true })],
+      activeSessionId: sid,
+    });
+    const first = deferred<WorktreeIsolatePrecheck>();
+    mockPrecheck
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(makePrecheck({ eligible: true }));
+
+    let r1!: UsePlanWorktreeIsolateResult;
+    let r2!: UsePlanWorktreeIsolateResult;
+    let r3!: UsePlanWorktreeIsolateResult;
+    // 首个请求在途期间三处入口全部挂上：后续入口复用同一在途 promise，不重复发 IPC。
+    const m1 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-shared' }, (r) => (r1 = r));
+    const m2 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-shared' }, (r) => (r2 = r));
+    const m3 = await mountHook({ sessionId: sid, enabled: true, planRequestId: 'req-shared' }, (r) => (r3 = r));
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+
+    await flush(() => {
+      first.resolve(makePrecheck({ eligible: false, reason: 'busy' }));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    expect(r1.eligible).toBe(false);
+
+    await flush(() => vi.advanceTimersByTime(800));
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(r1.eligible).toBe(true);
+    expect(r2.eligible).toBe(true);
+    expect(r3.eligible).toBe(true);
+
+    await flush(() => vi.advanceTimersByTime(20_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    await m1.unmount();
+    await m2.unmount();
+    await m3.unmount();
+  });
+
+  it('退避预算用尽后窗口重获焦点恢复重查', async () => {
+    vi.useFakeTimers();
+    const sid = 's-budget-focus';
+    useChatStore.setState({ sessions: [makeMeta(sid, { status: 'idle' })], activeSessionId: sid });
+    mockPrecheck.mockResolvedValue(makePrecheck({ eligible: false, reason: 'busy' }));
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    const mounted = await mountHook({ sessionId: sid, enabled: true }, (r) => {
+      latest = r;
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(1);
+    for (const delay of [800, 1600, 3200, 5000, 5000]) {
+      await flush(() => vi.advanceTimersByTime(delay));
+    }
+    expect(mockPrecheck).toHaveBeenCalledTimes(6);
+    await flush(() => vi.advanceTimersByTime(30_000));
+    expect(mockPrecheck).toHaveBeenCalledTimes(6);
+
+    // 预算用尽不等于永久放弃：用户侧动作（窗口重获焦点）仍能发起新一轮预检
+    await flush(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(mockPrecheck).toHaveBeenCalledTimes(7);
+    expect(latest.eligible).toBe(false);
+    await mounted.unmount();
   });
 
   it('在途期间用户切走会话：仅入库不抢焦点，且暴露 isPlanWorktreeIsolateBusy；warnings 升级 warn Toast', async () => {

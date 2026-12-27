@@ -10,6 +10,7 @@ import {
   resolvePrecheckAfterLoad,
   shouldCacheWorktreeIsolatePrecheck,
   shouldRecheckAfterIsolateSubmitError,
+  shouldRetryWorktreeIsolatePrecheck,
   shouldWatchWorktreeIsolateRecheck,
   worktreeBranchNameErrorKey,
   worktreeIsolateIneligibleMessageKey,
@@ -182,6 +183,24 @@ describe('isWorktreeIsolateCleanlinessBlocked / watch state machine', () => {
       multiRootBlockKind: 'session-changed',
     });
     expect(shouldWatchWorktreeIsolateRecheck(sessionChanged)).toBe(false);
+  });
+
+  it('shouldRetryWorktreeIsolatePrecheck 只对瞬态结果放行自动重查', () => {
+    const base = { eligible: false, changedCount: 1, nonGitFolders: [], baseBranches: [], sourceDirtyCount: 0 };
+    expect(shouldRetryWorktreeIsolatePrecheck(null)).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'busy' })).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'git-probe-failed' })).toBe(true);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, eligible: true, changedCount: 0 })).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'has-changes' })).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'not-git' })).toBe(false);
+    expect(
+      shouldRetryWorktreeIsolatePrecheck({
+        ...base,
+        reason: 'multi-root-unverifiable',
+        multiRootBlockKind: 'source-dirty',
+      }),
+    ).toBe(false);
+    expect(shouldRetryWorktreeIsolatePrecheck({ ...base, reason: 'shadow-unavailable' })).toBe(false);
   });
 
   it('worktreeIsolateIneligibleMessageSpec 精确区分多根细类并带源脏数量', () => {

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -208,6 +208,29 @@ async function desktopApi<T>(instance: unknown, method: string, args: unknown[] 
   return value as T;
 }
 
+/** 失败时附渲染层 worktree/precheck 日志尾部：按钮不可点是渲染层预检状态问题，主进程侧断言看不到它。 */
+async function withRendererPrecheckLogs(harness: Harness, error: unknown, sessionId: string): Promise<Error> {
+  const head = error instanceof Error ? error.message : String(error);
+  let tail = '';
+  try {
+    // 渲染层日志 600ms 批量缓冲：读取前先冲刷，避免最关键的末条预检结果还在内存里。
+    await harness.flush().catch(() => undefined);
+    const logDir = join(harness.instance.canonicalUserData, 'logs');
+    const files = (await readdir(logDir)).filter((name) => /^renderer-.*\.jsonl$/.test(name)).sort();
+    const latest = files.at(-1);
+    if (latest) {
+      tail = (await readFile(join(logDir, latest), 'utf8'))
+        .split('\n')
+        .filter((line) => line.includes(sessionId) && /worktree|precheck|isolate/i.test(line))
+        .slice(-60)
+        .join('\n');
+    }
+  } catch (logError) {
+    tail = `renderer log unavailable: ${String(logError)}`;
+  }
+  return new Error(tail ? `${head}\n[renderer precheck log]\n${tail}` : head, { cause: error });
+}
+
 afterEach(async () => {
   if (createdSessionIds.size === 0) return;
   const harness = await Harness.attach();
@@ -346,7 +369,11 @@ describe('E2E 多目录 Workspace 派生隔离 Worktree', () => {
     }
     if (!planPre.eligible) throw new Error(`Unexpected plan precheck: ${JSON.stringify(planPre)}`);
     // UI 侧预检由审批卡自己的 hook 拉取，可能晚于主进程 API 结果：按可点窗口重试，直到按钮出现且未禁用。
-    await clickButtonText(harness, ['在 Worktree 中实施', 'Implement in Worktree'], { timeoutMs: 20_000 });
+    try {
+      await clickButtonText(harness, ['在 Worktree 中实施', 'Implement in Worktree'], { timeoutMs: 20_000 });
+    } catch (error) {
+      throw await withRendererPrecheckLogs(harness, error, source.id);
+    }
     const child = await childOf(harness, source.id);
     expect(child.workspaceRoots).toHaveLength(2);
     const seedPath = contextSeedFilePath(harness.instance.canonicalUserData, child.id);
