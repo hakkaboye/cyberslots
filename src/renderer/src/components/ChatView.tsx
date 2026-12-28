@@ -746,7 +746,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
   return (
     <LayerScopeProvider scope="column">
-    <div className="view-enter relative flex h-full min-w-0">
+    <div className="view-enter-fade relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
       <div className="relative flex h-full min-w-[340px] flex-1 flex-col">
         <header ref={headerRef} className={`flex h-12 shrink-0 items-center gap-3 px-5 ${overlayActive ? 'pointer-events-none select-none' : ''}`}>

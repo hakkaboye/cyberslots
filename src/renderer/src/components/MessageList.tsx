@@ -14,7 +14,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { Telescope, TerminalSquare } from 'lucide-react';
 import { isPinnableQuestion } from '@shared/questionPin';
@@ -111,7 +111,11 @@ function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): st
 }
 
 const PROGRESSIVE_INITIAL_TAIL = 40;
-const PROGRESSIVE_BATCH_SIZE = 40;
+const PROGRESSIVE_BATCH_SIZE = 12;
+/** 首屏入场淡入（--motion-fade: 160ms）结束后再启动后台前缀挂载，避免动画期抢占主线程。 */
+const PROGRESSIVE_FIRST_BATCH_DELAY_MS = 200;
+/** 放宽 idle 强制截止窗口，减少高负载交互期的同步抢占长任务。 */
+const PROGRESSIVE_IDLE_TIMEOUT_MS = 500;
 
 function computeInitialStart(items: readonly RenderItem[]): number {
   if (items.length <= PROGRESSIVE_INITIAL_TAIL) return 0;
@@ -146,7 +150,7 @@ function MessageList({
   progressiveMount?: boolean;
   hasRestoreRatio?: boolean;
   ensureMountedRef?: MutableRefObject<(() => void) | null>;
-  onMountedBatch?: () => void;
+  onMountedBatch?: (meta?: { done: boolean }) => void;
   allowTurnChanges?: boolean;
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
@@ -424,7 +428,7 @@ function MessageList({
     const prev = lastCommittedStartRef.current;
     lastCommittedStartRef.current = { sessionId, start: effectiveStart };
     if (prev.sessionId === sessionId && effectiveStart < prev.start) {
-      onMountedBatchRef.current?.();
+      onMountedBatchRef.current?.({ done: effectiveStart === 0 });
     }
   }, [sessionId, effectiveStart]);
 
@@ -441,22 +445,50 @@ function MessageList({
     };
   }, [ensureMountedRef, sessionId, hydrated]);
 
+  const progressiveDelayDoneRef = useRef<{ sessionId: string; hydrated: boolean } | null>(null);
+
   useEffect(() => {
     if (!progressiveMount || effectiveStart <= 0) return;
+    let idleHandle: number | undefined;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let delayTimer: ReturnType<typeof setTimeout> | undefined;
+    const hasIdle = typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function';
+
     const step = (): void => {
-      setMountState((prev) => {
-        if (prev.sessionId !== sessionId) return prev;
-        const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - PROGRESSIVE_BATCH_SIZE);
-        return nextStart === prev.start ? prev : { ...prev, start: nextStart };
+      startTransition(() => {
+        setMountState((prev) => {
+          if (prev.sessionId !== sessionId || prev.hydrated !== hydrated) return prev;
+          const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - PROGRESSIVE_BATCH_SIZE);
+          return nextStart === prev.start ? prev : { ...prev, start: nextStart };
+        });
       });
     };
-    if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
-      const handle = window.requestIdleCallback(step, { timeout: 120 });
-      return () => window.cancelIdleCallback(handle);
+
+    const schedule = (): void => {
+      if (hasIdle) {
+        idleHandle = window.requestIdleCallback(step, { timeout: PROGRESSIVE_IDLE_TIMEOUT_MS });
+      } else {
+        fallbackTimer = setTimeout(step, 16);
+      }
+    };
+
+    const delayKey = progressiveDelayDoneRef.current;
+    if (!delayKey || delayKey.sessionId !== sessionId || delayKey.hydrated !== hydrated) {
+      delayTimer = setTimeout(() => {
+        delayTimer = undefined;
+        progressiveDelayDoneRef.current = { sessionId, hydrated };
+        schedule();
+      }, PROGRESSIVE_FIRST_BATCH_DELAY_MS);
+    } else {
+      schedule();
     }
-    const timer = setTimeout(step, 16);
-    return () => clearTimeout(timer);
-  }, [progressiveMount, sessionId, effectiveStart]);
+
+    return () => {
+      if (delayTimer !== undefined) clearTimeout(delayTimer);
+      if (idleHandle !== undefined) window.cancelIdleCallback(idleHandle);
+      if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
+    };
+  }, [progressiveMount, sessionId, hydrated, effectiveStart]);
 
   const visibleItems = effectiveStart > 0 ? items.slice(effectiveStart) : items;
 

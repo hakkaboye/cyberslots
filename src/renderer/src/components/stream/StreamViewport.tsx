@@ -24,6 +24,9 @@ import TurnRail from '../TurnRail';
 import { ConversationColumnShell, useOptionalConversationSurface } from './ConversationColumnShell';
 import { SURFACE_PROFILES, type UnifiedConversationSurface } from './conversationSurface';
 
+/** 渐进挂载期间向 TurnRail / QuestionPin 广播重测版本的最小节流间隔（ms）；末批（done）立即冲刷。 */
+const MOUNTED_BATCH_VERSION_THROTTLE_MS = 250;
+
 export interface StreamViewportProps {
   /** 可选显式宿主身份；当位于 <ConversationColumnShell> 内时自动继承，若同时传入则必须一致。 */
   surface?: UnifiedConversationSurface;
@@ -86,8 +89,17 @@ export function StreamViewport({
   const handleEnsureMessageMounted = useCallback(() => {
     ensureMountedRef.current?.();
   }, []);
-  const handleMountedBatch = useCallback(() => {
-    setMountedBatchVersion((v) => v + 1);
+  const lastBatchVersionAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const handleMountedBatch = useCallback((meta?: { done: boolean }) => {
+    const done = meta?.done === true;
+    const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+    if (done) {
+      lastBatchVersionAtRef.current = Number.NEGATIVE_INFINITY;
+      setMountedBatchVersion((v) => v + 1);
+    } else if (now - lastBatchVersionAtRef.current >= MOUNTED_BATCH_VERSION_THROTTLE_MS) {
+      lastBatchVersionAtRef.current = now;
+      setMountedBatchVersion((v) => v + 1);
+    }
     stickAckRef.current?.({ snapToBottomIfFollowing: true });
   }, []);
   const fallbackBeforeJump = useCallback(() => stickInterruptRef.current(), []);

@@ -1929,10 +1929,16 @@ input[type='number']::-webkit-inner-spin-button {
   contain: layout style;
 }
 
-/* ============ 主视图淡入（NewSessionView / MissionControl / ChatView / RaceView）============
+/* ============ 主视图淡入（NewSessionView / MissionControl / RaceView）============
    主内容区域视图切换时轻柔淡入，不影响已渲染的内容。 */
 .view-enter {
   animation: view-enter var(--motion-view) ease-out;
+}
+
+/* ChatView 专用纯透明度淡入：避免带 translateY 的 view-enter 在异步历史水合中途上屏时
+   产生残余位移与合成层退阶抖动，也不临时改变 fixed 后代包含块。 */
+.view-enter-fade {
+  animation: overlay-fade var(--motion-fade) ease-out;
 }
 
 @keyframes view-enter {
