@@ -96,6 +96,26 @@ function changesSig(entries: SessionChangeEntry[]): string {
 
 /** settle 延迟定时器（batchId → timer）：批次被手动移除时取消，防误结算。 */
 const settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 按 batchId 严格隔离的快照 FIFO 队列（确保同批次 anchor → settle 有序且跨批次零互踩/零 latest-wins 吞并）。 */
+const batchSnapshotQueue = new Map<string, Promise<void>>();
+const supersededBatchIds = new Set<string>();
+
+function enqueueBatchSnapshot(batchId: string, run: () => Promise<void>): void {
+  if (supersededBatchIds.has(batchId)) return;
+  const prev = batchSnapshotQueue.get(batchId) ?? Promise.resolve();
+  const next = prev
+    .then(() => {
+      if (supersededBatchIds.has(batchId)) return;
+      return run();
+    })
+    .catch(() => undefined)
+    .finally(() => {
+      if (batchSnapshotQueue.get(batchId) === next) {
+        batchSnapshotQueue.delete(batchId);
+      }
+    });
+  batchSnapshotQueue.set(batchId, next);
+}
 
 export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
   batches: {},
@@ -157,8 +177,10 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
         [sessionId]: (s.batches[sessionId] ?? []).map((b) => (b.id === target.id ? { ...b, turnId } : b)),
       },
     }));
-    // 锚定时刻拍变更台账基线，settle 时重取比对（= 该回合是否有文件改动）。
-    void window.cyberslots.sessionChangesList(sessionId, { fresh: true }).then((entries) => {
+    // 锚定时刻按 batchId FIFO 拍变更台账基线，settle 时有序重取比对（跨批次绝不 latest-wins 互踩）。
+    enqueueBatchSnapshot(target.id, async () => {
+      const entries = await window.cyberslots.sessionChangesList(sessionId, { fresh: true });
+      if (supersededBatchIds.has(target.id)) return;
       const sig = changesSig(entries);
       set((s) => ({
         batches: {
@@ -166,7 +188,7 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
           [sessionId]: (s.batches[sessionId] ?? []).map((b) => (b.id === target.id ? { ...b, baseline: sig } : b)),
         },
       }));
-    }).catch(() => undefined);
+    });
   },
 
   settleTurn(sessionId, turnId) {
@@ -176,7 +198,9 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
       // 延迟重取兜底（与 useChangedFiles 同口径）。
       const timer = setTimeout(() => {
         settleTimers.delete(b.id);
-        void window.cyberslots.sessionChangesList(sessionId, { fresh: true }).then((entries) => {
+        enqueueBatchSnapshot(b.id, async () => {
+          const entries = await window.cyberslots.sessionChangesList(sessionId, { fresh: true });
+          if (supersededBatchIds.has(b.id)) return;
           const sig = changesSig(entries);
           set((s) => {
             const cur = (s.batches[sessionId] ?? []).find((x) => x.id === b.id);
@@ -193,17 +217,20 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
               };
             }
             // 静默作废：归因回合台账无改动 → 不进待验收
+            supersededBatchIds.add(b.id);
             return { batches: { ...s.batches, [sessionId]: (s.batches[sessionId] ?? []).filter((x) => x.id !== b.id) } };
           });
-        }).catch(() => undefined);
+        });
       }, 900);
       settleTimers.set(b.id, timer);
     }
   },
 
   removeBatch(sessionId, batchId) {
+    supersededBatchIds.add(batchId);
     const timer = settleTimers.get(batchId);
     if (timer) { clearTimeout(timer); settleTimers.delete(batchId); }
+    batchSnapshotQueue.delete(batchId);
     set((s) => ({
       batches: { ...s.batches, [sessionId]: (s.batches[sessionId] ?? []).filter((b) => b.id !== batchId) },
       compare: s.compare?.batchId === batchId ? null : s.compare,
