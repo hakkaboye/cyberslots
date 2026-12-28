@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SubagentTranscriptEntry, UnifiedMessage, WorkflowAgentTranscript } from '@shared/types';
 import { setI18nLang } from '../../i18nLang';
 import LayerRoot from '../../layers/LayerRoot';
+import { LayerScopeProvider } from '../../layers/LayerScope';
 import { invalidateLiveTail, useLiveTailStore } from '../../store/chatStoreLiveTail';
 import { useExecTranscriptStore } from '../../store/execTranscriptStore';
 import {
@@ -237,6 +238,38 @@ describe('mission-card subagent / workflow 弹窗分流与跨卸载态', () => {
       label: 'Task m-epoch',
     });
     expect(fetchTranscript).not.toHaveBeenCalled();
+  });
+
+  it('Live 卡 TaskCard 点开子代理大窗时使用与放大 Live 卡相同的毛玻璃遮罩', async () => {
+    const msg = taskMsg('m-window-backdrop', {
+      taskPrompt: 'WINDOW_BACKDROP_PROMPT',
+      progress: {
+        line: 'done',
+        transcript: [{ seq: 1, kind: 'text', text: 'WINDOW_BACKDROP_STEP', ts: 1 }],
+      },
+    });
+    mockChat.ui = { s1: { hydrated: true, messages: [msg] } };
+
+    const host = mount(
+      <LayerScopeProvider scope="window">
+        <LayerRoot scope="window" />
+        <ConversationColumnShell surface="mission-card">
+          <TaskCard msg={msg} sessionId="s1" />
+        </ConversationColumnShell>
+        <ExecTranscriptModalHost sessionId="s1" fallbackScope="window" />
+      </LayerScopeProvider>,
+    );
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-task-card-mode="modal"] button')!.click();
+    });
+    await flush();
+
+    const surface = document.body.querySelector<HTMLElement>('[data-layer-source="subagent.transcript"]');
+    expect(surface).not.toBeNull();
+    expect(surface?.dataset.layerScope).toBe('window');
+    expect(surface?.className).toContain('modal-backdrop');
+    expect(surface?.className).not.toContain('bg-transparent');
   });
 
   it('TaskCard 在 mission-zoom 展开后卸载，重挂到 main 仍保留展开态，收起后清除', async () => {

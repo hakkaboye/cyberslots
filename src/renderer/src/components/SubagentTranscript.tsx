@@ -311,7 +311,7 @@ export function SubagentTranscriptModal({
       onEscape={onClose}
       fallbackScope={fallbackScope}
       source={source}
-      className={`flex items-center justify-center ${modeOverride === 'window' ? 'modal-backdrop' : 'bg-transparent'} ${padCls} ${backdropCls}`}
+      className={`flex items-center justify-center ${effectiveScope === 'window' ? 'modal-backdrop' : 'bg-transparent'} ${padCls} ${backdropCls}`}
       onClick={onClose}
     >
       <div
