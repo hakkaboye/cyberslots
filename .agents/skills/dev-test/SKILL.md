@@ -24,6 +24,8 @@ npm run dev:test -- down
 
 默认目录为 `~/.cyberslots-dev/<repoKey>/<profile>/`（Windows 为 `%LOCALAPPDATA%\CyberSlots-dev\...`）。CI 必须给每次 job 独立 `CS_DEV_HOME`。禁止把 userData、worktrees 或引擎 HOME 放进源码仓。`--live` 才允许真实引擎和显式透传凭据；默认全部走 `src/main/devHarness/scriptedAdapter.ts` 的离线适配器。Harness 实例以 frozen 模式启动（主进程与 Renderer 不做热更监听），避免并行会话改文件把运行中的被测实例重启/打断；若被测代码已由上游任务变更，用 `restart` 或重新 `up` 显式加载新源码。
 
+**Harness 专用配置（不继承主程序 settings）**：`<repo>/.dev/harness-settings.json`（或 `--settings-file <path>` / `CS_HARNESS_SETTINGS_FILE`，`--no-settings-file` 关闭）会在每次 `up` / `restart` 前合并进当前 profile 的 `settings.json`；顶层只接受 `engineDefaults`、`race`、CLI 路径（`claudeCliPath` / `dshCliPath` / `dshSourceDir` / `piCliPath` / `antigravityCliPath`）、`*HiddenModels`、`engineOrder`、`language`、`themeMode`、`defaultPermissionMode`、`defaultPlanMode`、`workspaceAutoTrust`。用它把测试环境统一配成便宜模型（例如只写 `engineDefaults` 与 `race.roles`）；未知字段会直接报错，避免拼错后静默沿用昂贵默认值。`--share-cli`（或 `CS_HARNESS_SHARE_CLI=1`）把主环境各引擎的登录态/配置白名单**拷贝**进 profile 的 `engine-homes/<engine>`（不修改主环境，不拷贝 sessions/logs/cache；主环境 OAuth 刷新后需重新 `restart --share-cli` 同步）。
+
 ## 实例与并发语义
 
 - **同一 profile 单实例**：重复 `up` 会读取并附着已存活的 `instance.json`，不会再 spawn Electron；启动/停止由该 profile 的启动锁串行化。
@@ -51,7 +53,7 @@ npm run dev:test -- down
 - 先验真实 UI（`snap/find/act/layout`），再验业务完成态（`settle`、持久化、必要的 `restart` 后 tail），最后看 ACK/日志；不能只看进程还活着。
 - 每个失败动作自动留下 `manifest/actions/errors/perf/report` 与截图；成功截图用 `screenshot` 显式落盘并登记进 `manifest.artifacts/artifactRecords`，路径在返回 JSON 的 `file`。故意失败的负向场景必须传 `expectError`，证据标 `expected:true`，不污染 run 失败率。
 - 需要多路并行可视化时，每一路换独立 profile 并分别保存不同 `--out` 路径；不要把多路动作写进同一个 `default` 实例。
-- 真实引擎与跨端默认仍关闭；只有显式 `--live` / `--with-remote` / `--with-mobile` 才进入对应通道。
+- 真实引擎与跨端默认仍关闭；只有显式 `--live` / `--with-remote` / `--with-mobile` 才进入对应通道；主环境 CLI 登录态仅在显式 `--share-cli` 时拷贝进隔离 profile。
 
 ## 高速驱动
 

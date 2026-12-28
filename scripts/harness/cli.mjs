@@ -115,6 +115,14 @@ async function executeCdp(paths, action, task) {
   });
 }
 
+function hostShareOptions() {
+  return {
+    shareCli: has('--share-cli') || process.env.CS_HARNESS_SHARE_CLI === '1',
+    settingsFile: option('--settings-file'),
+    disableSettingsFile: has('--no-settings-file'),
+  };
+}
+
 function print(value, asJson = false) {
   if (asJson || typeof value !== 'string') console.log(JSON.stringify(value, null, 2));
   else console.log(value);
@@ -124,7 +132,7 @@ async function main() {
   const [, , command, ...args] = process.argv;
   const paths = profilePaths(option('--profile', 'default'));
   if (!command || command === 'help' || command === '--help') {
-    console.log(`CyberSlots Dev Harness\n\nprofile init|up|down|restart|doctor|gc\napi <method> [jsonArgs]\nsnap|find|act|layout|screenshot|settle|benchmark|state|events|logs|run\nOptions: --profile <name> --fresh --live --with-remote --with-mobile --pair --dry-run --out <file> --json`);
+    console.log(`CyberSlots Dev Harness\n\nprofile init|up|down|restart|doctor|gc\napi <method> [jsonArgs]\nsnap|find|act|layout|screenshot|settle|benchmark|state|events|logs|run\nOptions: --profile <name> --fresh --live --with-remote --with-mobile --pair --dry-run --out <file> --json\nHarness config: --share-cli (reuse host CLI auth/config) --settings-file <path> --no-settings-file`);
     return;
   }
   if (command === 'profile') {
@@ -137,7 +145,12 @@ async function main() {
     throw new Error(`Unknown profile command: ${sub}`);
   }
   if (command === 'up') {
-    const instance = await upProfile(paths, { fresh: has('--fresh'), live: has('--live'), withRemote: has('--with-remote') });
+    const instance = await upProfile(paths, {
+      fresh: has('--fresh'),
+      live: has('--live'),
+      withRemote: has('--with-remote'),
+      ...hostShareOptions(),
+    });
     const attachedExisting = instance.started === false;
     try {
       if (has('--pair') && instance.withRemote !== true) {
@@ -145,7 +158,15 @@ async function main() {
       }
       await execute(paths, 'up', async () => ({ attached: true, bootId: instance.bootId }));
       const mobile = has('--with-mobile') ? await mobileUp({ profile: paths.profile, pair: has('--pair') }) : undefined;
-      print({ ok: true, bootId: instance.bootId, harnessPort: instance.harnessPort, cdpPort: instance.cdpPort, profileDir: paths.profileDir, ...(mobile ? { mobile } : {}) });
+      print({
+        ok: true,
+        bootId: instance.bootId,
+        harnessPort: instance.harnessPort,
+        cdpPort: instance.cdpPort,
+        profileDir: paths.profileDir,
+        ...(instance.shared ? { shared: instance.shared } : {}),
+        ...(mobile ? { mobile } : {}),
+      });
     } catch (error) {
       if (attachedExisting) throw error;
       const cleanupErrors = [];
@@ -179,9 +200,17 @@ async function main() {
     return;
   }
   if (command === 'restart') {
-    const instance = await restartProfile(paths, { live: has('--live'), withRemote: has('--with-remote') });
+    const instance = await restartProfile(paths, {
+      live: has('--live'),
+      withRemote: has('--with-remote'),
+      ...hostShareOptions(),
+    });
     await execute(paths, 'restart', async () => ({ restarted: true, bootId: instance.bootId }));
-    print({ ok: true, bootId: instance.bootId });
+    print({
+      ok: true,
+      bootId: instance.bootId,
+      ...(instance.shared ? { shared: instance.shared } : {}),
+    });
     return;
   }
   if (command === 'doctor') {

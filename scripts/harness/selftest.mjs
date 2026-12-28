@@ -8,6 +8,7 @@ import { resolveScenarioRun } from './cli.mjs';
 import { assert, errorSignature, parseFiniteIntegerOption, positionalArgs } from './common.mjs';
 import { mobileDown, recordMobileCleanup } from './mobile.mjs';
 import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree, waitProcessExit } from './process.mjs';
+import { applyHarnessSettings, computeSharedSettings, shareHostCli, validateSettingsOverlay } from './hostShare.mjs';
 import { assertSandboxCwd, cleanupE2eProfile, downProfile, ensureSyntheticProfile, freePort, gcE2eProfiles, harnessEnv, profilePaths } from './profile.mjs';
 
 const previousHome = process.env.CS_DEV_HOME;
@@ -36,6 +37,113 @@ try {
   await ensureSyntheticProfile(paths);
   assert(await realpath(join(paths.profileDir, 'node_modules')) === await realpath(join(process.cwd(), 'node_modules')), 'external dev bundle must resolve repository dependencies through the profile link');
   assertSandboxCwd(paths, paths.demoRepo);
+  {
+    const hostHome = join(temp, 'host-home');
+    const hostEnv = {
+      CODEX_HOME: join(hostHome, '.codex'),
+      CLAUDE_CONFIG_DIR: join(hostHome, '.claude'),
+      KIMI_CODE_HOME: join(hostHome, '.kimi-code'),
+      PI_CODING_AGENT_DIR: join(hostHome, '.pi', 'agent'),
+      OPENCODE_CONFIG_DIR: join(hostHome, '.config', 'opencode'),
+      DSH_HOME: join(hostHome, '.dsh'),
+      GEMINI_HOME: join(hostHome, '.gemini'),
+      OMP_PROFILE: '',
+    };
+    await mkdir(hostEnv.CODEX_HOME, { recursive: true });
+    await writeFile(join(hostEnv.CODEX_HOME, 'auth.json'), '{"token":"host-secret"}');
+    await writeFile(join(hostEnv.CODEX_HOME, 'config.toml'), 'model_catalog_json = "catalog.json"\n');
+    await writeFile(join(hostEnv.CODEX_HOME, 'catalog.json'), '{}');
+    await mkdir(join(hostEnv.CODEX_HOME, 'sessions'), { recursive: true });
+    await writeFile(join(hostEnv.CODEX_HOME, 'sessions', 's.jsonl'), 'must-not-copy');
+    await mkdir(hostEnv.CLAUDE_CONFIG_DIR, { recursive: true });
+    await writeFile(join(hostEnv.CLAUDE_CONFIG_DIR, 'settings.json'), '{"env":{}}');
+    await writeFile(join(hostEnv.CLAUDE_CONFIG_DIR, '.claude.json'), '{"oauth":{}}');
+    await mkdir(hostEnv.KIMI_CODE_HOME, { recursive: true });
+    await writeFile(join(hostEnv.KIMI_CODE_HOME, 'config.toml'), 'default_model = "x"\n');
+    await mkdir(hostEnv.PI_CODING_AGENT_DIR, { recursive: true });
+    await writeFile(join(hostEnv.PI_CODING_AGENT_DIR, 'auth.json'), '{}');
+    await mkdir(join(hostHome, '.omp', 'agent'), { recursive: true });
+    await writeFile(join(hostHome, '.omp', 'agent', 'models.yml'), 'providers: {}\n');
+    await mkdir(hostEnv.OPENCODE_CONFIG_DIR, { recursive: true });
+    await writeFile(join(hostEnv.OPENCODE_CONFIG_DIR, 'opencode.json'), '{}');
+    await mkdir(join(hostEnv.DSH_HOME, 'profiles', 'web'), { recursive: true });
+    await writeFile(join(hostEnv.DSH_HOME, '.credentials.yaml'), 'secret: value\n');
+    await writeFile(join(hostEnv.DSH_HOME, 'profiles', 'web', 'cordis.patch.yml'), 'a: 1\n');
+    await writeFile(join(hostEnv.DSH_HOME, 'profiles', 'web', 'cordis.patch.yml.bak-1'), 'old');
+    await mkdir(join(hostEnv.GEMINI_HOME, 'antigravity-cli'), { recursive: true });
+    await writeFile(join(hostEnv.GEMINI_HOME, 'antigravity-cli', 'antigravity-oauth-token'), '{}');
+
+    const sharePaths = profilePaths('share-selftest');
+    await ensureSyntheticProfile(sharePaths);
+    const cli = await shareHostCli(sharePaths, { env: hostEnv, home: hostHome });
+    assert(cli.engines.length === 8, 'host CLI sharing must cover all file-backed engines');
+    assert(cli.files.every((entry) => !entry.includes('sessions') && !entry.includes('.bak')), 'host CLI sharing must skip sessions/backups');
+    const sharedCodex = join(sharePaths.profileDir, 'engine-homes', 'codex');
+    assert((await readFile(join(sharedCodex, 'auth.json'), 'utf8')).includes('host-secret'), 'codex auth must be copied');
+    assert((await readFile(join(sharedCodex, 'catalog.json'), 'utf8')) === '{}', 'codex referenced catalog must be copied');
+    assert((await stat(join(sharedCodex, 'sessions')).catch(() => null)) === null, 'codex sessions must not be copied');
+    assert((await readFile(join(sharePaths.profileDir, 'engine-homes', 'claude', '.claude.json'), 'utf8')).includes('oauth'), 'claude state file must be copied');
+    assert((await readFile(join(sharePaths.profileDir, 'engine-homes', 'dsh', 'profiles', 'web', 'cordis.patch.yml'), 'utf8')).includes('a: 1'), 'dsh profiles must be copied');
+    assert((await stat(join(sharePaths.profileDir, 'engine-homes', 'dsh', 'profiles', 'web', 'cordis.patch.yml.bak-1')).catch(() => null)) === null, 'dsh backups must not be copied');
+    assert((await readFile(join(sharePaths.profileDir, 'engine-homes', 'antigravity', 'antigravity-cli', 'antigravity-oauth-token'), 'utf8')) === '{}', 'antigravity token must be copied');
+    if (process.platform !== 'win32') {
+      const mode = (await stat(join(sharedCodex, 'auth.json'))).mode & 0o777;
+      assert(mode === 0o600, 'copied CLI secrets must be 0600');
+    }
+
+    const merged = computeSharedSettings(
+      { themeMode: 'dark', remote: { enabled: false } },
+      {
+        overlay: {
+          engineDefaults: { codex: { modelId: 'cheap-model', effort: 'low' } },
+          race: { roles: { builder: { modelId: 'cheap-model' } } },
+          language: 'en',
+        },
+      },
+    );
+    assert(merged.engineDefaults.codex.modelId === 'cheap-model' && merged.engineDefaults.codex.effort === 'low', 'test settings must apply cheap model fields');
+    assert(merged.race.roles.builder.modelId === 'cheap-model', 'test settings must apply race role overrides');
+    assert(merged.remote.enabled === false, 'non-shared profile settings must be preserved');
+    assert(merged.language === 'en', 'test settings must override profile language');
+    let unknownOverlayRejected = false;
+    try {
+      validateSettingsOverlay({ engineDefault: {} });
+    } catch {
+      unknownOverlayRejected = true;
+    }
+    assert(unknownOverlayRejected, 'unknown overlay keys must fail closed instead of silently using expensive defaults');
+    let nonObjectOverlayRejected = false;
+    try {
+      validateSettingsOverlay({ engineDefaults: [] });
+    } catch {
+      nonObjectOverlayRejected = true;
+    }
+    assert(nonObjectOverlayRejected, 'overlay engineDefaults/race must be JSON objects');
+
+    const overlayFile = join(temp, 'harness-settings.json');
+    await writeFile(
+      overlayFile,
+      JSON.stringify({
+        engineDefaults: { codex: { modelId: 'cheap-model', effort: 'low' } },
+        race: { roles: { builder: { engine: 'codex', modelId: 'cheap-model', effort: 'low' } } },
+      }),
+    );
+    const summary = await applyHarnessSettings(sharePaths, {
+      shareCli: true,
+      settingsFile: overlayFile,
+      env: hostEnv,
+      home: hostHome,
+    });
+    assert(summary.settingsOverlay && summary.cliEngines.length === 8, 'harness settings summary must report applied sources');
+    const saved = JSON.parse(await readFile(join(sharePaths.userdata, 'settings.json'), 'utf8'));
+    assert(saved.engineDefaults.codex.modelId === 'cheap-model', 'test settings must be persisted into profile settings');
+    assert(saved.race.roles.builder.modelId === 'cheap-model', 'test race defaults must be persisted into profile settings');
+    assert(!('titleGen' in saved) && !('remote' in saved), 'secrets and remote settings must not leak into profile settings');
+    assert(
+      JSON.stringify(Object.keys(saved).sort()) === JSON.stringify(['engineDefaults', 'race']),
+      'harness settings must only write the test overlay keys into a fresh profile',
+    );
+  }
   let rejected = false;
   try {
     assertSandboxCwd(paths, process.cwd());

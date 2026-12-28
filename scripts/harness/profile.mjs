@@ -8,6 +8,7 @@ import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, syml
 import { promisify } from 'node:util';
 
 import { assert, errorSignature, readJson, ROOT, sha1, sleep, writeJsonAtomic } from './common.mjs';
+import { applyHarnessSettings } from './hostShare.mjs';
 import { acquireProfileLock, processAlive, processIdentity, terminateProcessTree, terminateUnverifiedProcess, waitProcessExit } from './process.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -442,7 +443,17 @@ async function stopUsingInstance(paths) {
   await rm(paths.supervisorFile, { force: true });
 }
 
-export async function upProfile(paths, { fresh = false, live = false, withRemote = false } = {}) {
+export async function upProfile(
+  paths,
+  {
+    fresh = false,
+    live = false,
+    withRemote = false,
+    shareCli = false,
+    settingsFile,
+    disableSettingsFile = false,
+  } = {},
+) {
   await ensureSyntheticProfile(paths);
   if (!fresh) {
     const existing = await readLiveInstance(paths);
@@ -480,6 +491,11 @@ export async function upProfile(paths, { fresh = false, live = false, withRemote
       }
     }
     if (!result) {
+      const shared = await applyHarnessSettings(paths, {
+        shareCli,
+        settingsFile,
+        disableSettingsFile,
+      });
       const [rendererPort, cdpPort, lanPort] = await freePorts(withRemote ? 3 : 2);
       const env = await harnessEnv(paths, rendererPort, cdpPort, live);
       if (withRemote) {
@@ -552,6 +568,9 @@ export async function upProfile(paths, { fresh = false, live = false, withRemote
       }
       result = instance;
       started = true;
+      if (shared && (shared.cliEngines.length > 0 || shared.settingsOverlay)) {
+        result = { ...result, shared };
+      }
     }
   } catch (error) {
     failure = error;

@@ -7,7 +7,21 @@ import { beginRun, finishRun, recordAction } from './recorder.mjs';
 
 const paths = profilePaths(process.env.CS_HARNESS_PROFILE || 'default');
 const tools = [
-  { name: 'harness_up', description: 'Start or attach the isolated CyberSlots Dev Harness', inputSchema: { type: 'object', properties: { fresh: { type: 'boolean' }, live: { type: 'boolean' }, withRemote: { type: 'boolean' } } } },
+  {
+    name: 'harness_up',
+    description: 'Start or attach the isolated CyberSlots Dev Harness',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fresh: { type: 'boolean' },
+        live: { type: 'boolean' },
+        withRemote: { type: 'boolean' },
+        shareCli: { type: 'boolean' },
+        settingsFile: { type: 'string' },
+        noSettingsFile: { type: 'boolean' },
+      },
+    },
+  },
   { name: 'harness_health', description: 'Read Harness health and state', inputSchema: { type: 'object', properties: {} } },
   { name: 'harness_api', description: 'Invoke a typed window.cyberslots IPC method', inputSchema: { type: 'object', required: ['method'], properties: { method: { type: 'string' }, args: { type: 'array', items: {} } } } },
   { name: 'harness_snap', description: 'Capture an accessibility snapshot or find text', inputSchema: { type: 'object', properties: { query: { type: 'string' }, targetUid: { type: 'number' } } } },
@@ -46,7 +60,14 @@ async function recordTool(name, current, fn) {
 
 async function callTool(name, args) {
   if (name === 'harness_up') {
-    const current = await upProfile(paths, { fresh: args.fresh === true, live: args.live === true, withRemote: args.withRemote === true });
+    const current = await upProfile(paths, {
+      fresh: args.fresh === true,
+      live: args.live === true,
+      withRemote: args.withRemote === true,
+      shareCli: args.shareCli === true,
+      settingsFile: typeof args.settingsFile === 'string' ? args.settingsFile : undefined,
+      disableSettingsFile: args.noSettingsFile === true,
+    });
     return Object.fromEntries(Object.entries(current).filter(([key]) => key !== 'token'));
   }
   if (name === 'harness_health') {

@@ -484,8 +484,8 @@ export function parseJsonArgument(raw, fallback = []) {
   return JSON.parse(raw);
 }
 
-const OPTION_VALUE_FLAGS = new Set(['--profile', '--max-chars', '--selector', '--uid', '--since', '--count', '--run', '--turn', '--timeout']);
-const BOOLEAN_FLAGS = new Set(['--json', '--regex', '--fresh', '--live', '--with-remote', '--with-mobile', '--changed', '--e2e', '--selftest']);
+const OPTION_VALUE_FLAGS = new Set(['--profile', '--max-chars', '--selector', '--uid', '--since', '--count', '--run', '--turn', '--timeout', '--settings-file']);
+const BOOLEAN_FLAGS = new Set(['--json', '--regex', '--fresh', '--live', '--with-remote', '--with-mobile', '--changed', '--e2e', '--selftest', '--share-cli', '--no-settings-file']);
 
 export function positionalArgs(args) {
   const out = [];
