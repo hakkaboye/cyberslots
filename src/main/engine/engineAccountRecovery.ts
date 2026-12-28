@@ -5,7 +5,11 @@ import {
   disposeAntigravityAccountPool,
 } from '../providers/antigravity/accountPool';
 import type { AntigravityActiveSessionHint } from '../providers/antigravity/ports';
-import type { AntigravityRecovery, AntigravityRecoveryReplayExtras } from './antigravity/antigravityRecovery';
+import type {
+  AntigravityHandoverSeedOptions,
+  AntigravityRecovery,
+  AntigravityRecoveryReplayExtras,
+} from './antigravity/antigravityRecovery';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 
 export type SessionAccountRecovery = AntigravityRecovery;
@@ -21,8 +25,9 @@ export interface SessionAccountRecoveryDeps {
     sessionId: string,
     slot: AntigravityAccountSlotId,
     replayOriginal: boolean,
-    options?: { activateSlot?: boolean; skipSeed?: boolean },
+    options?: { activateSlot?: boolean; skipSeed?: boolean; seedOpts?: AntigravityHandoverSeedOptions },
   ) => Promise<void>;
+  hasActiveRetry?: (sessionId: string) => boolean;
   announce: (sessionId: string, text: string) => Promise<void>;
   resume: (
     sessionId: string,
@@ -52,6 +57,7 @@ export function createSessionAccountRecovery(deps: SessionAccountRecoveryDeps): 
     meta: deps.meta,
     enabled: deps.enabled,
     handover: deps.handover,
+    ...(deps.hasActiveRetry ? { hasActiveRetry: deps.hasActiveRetry } : {}),
     announce: deps.announce,
     resume: deps.resume,
     resumeGoal: deps.resumeGoal,

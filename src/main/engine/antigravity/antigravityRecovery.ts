@@ -36,7 +36,33 @@ export interface AntigravityRecoveryReplayExtras {
   raceHandoffRefs?: Array<{ raceId: string; handoffId: string; revision: number }>;
 }
 
+export type AntigravityPromptDispatchKind =
+  | 'external'
+  | 'recovery-resume'
+  | 'transient-retry';
+
+export interface AntigravityRecoveryOrigin {
+  messageId?: string;
+  engineText: string;
+  attachments?: string[];
+  extras?: AntigravityRecoveryReplayExtras;
+  /** 首跳首次 turn.started 后只写一次的逻辑回合号（严格 > 0），兼作合成锚点与首跳/多跳判据。 */
+  turnId?: number;
+  /** 用户消息是否已确认真实写入 messageStore。 */
+  persisted?: boolean;
+  /** 是否属尚未迁移到统一落库点的预公告路径（turnId === 0）。 */
+  preAnnouncedTail?: boolean;
+}
+
+export interface AntigravityHandoverSeedOptions {
+  targetUserMessageId?: string;
+  failedTurnId?: number;
+  dropPreAnnouncedTail?: boolean;
+  syntheticOrigin?: AntigravityRecoveryOrigin;
+}
+
 interface Attempt {
+  origin: AntigravityRecoveryOrigin;
   text: string;
   attachments?: string[];
   effort?: string;
@@ -44,6 +70,7 @@ interface Attempt {
   commandId?: string;
   extras?: AntigravityRecoveryReplayExtras;
   toolSeen: boolean;
+  isFirstHop: boolean;
   turnId?: number;
   failedTurnId?: number;
   goalObjective?: string;
@@ -106,8 +133,9 @@ export interface AntigravityRecoveryHost {
     sessionId: string,
     slot: AntigravityAccountSlotId,
     replayOriginal: boolean,
-    options?: { activateSlot?: boolean; skipSeed?: boolean },
+    options?: { activateSlot?: boolean; skipSeed?: boolean; seedOpts?: AntigravityHandoverSeedOptions },
   ): Promise<void>;
+  hasActiveRetry?: (sessionId: string) => boolean;
   announce(sessionId: string, text: string): Promise<void>;
   resume(
     sessionId: string,
@@ -149,9 +177,69 @@ export class AntigravityRecovery {
       unattendedAuto?: boolean;
       commandId?: string;
       extras?: AntigravityRecoveryReplayExtras;
+      dispatchKind?: AntigravityPromptDispatchKind;
+      userMessageId?: string;
+      preAnnouncedTail?: boolean;
     },
   ): void {
-    this.attempts.set(sessionId, { ...input, toolSeen: false });
+    const kind = input.dispatchKind ?? 'external';
+    const prev = this.attempts.get(sessionId);
+    if (kind === 'recovery-resume' && prev && this.inFlight.has(sessionId)) {
+      // 恢复器自己的 resume() 不得更换 Attempt 对象身份（保持 canContinue() 有效），也不得抹掉 origin / toolSeen。
+      if (input.effort !== undefined) prev.effort = input.effort;
+      if (input.commandId && !prev.commandId) prev.commandId = input.commandId;
+      prev.turnId = undefined;
+      prev.failedTurnId = undefined;
+      prev.isFirstHop = false;
+      this.failures.delete(sessionId);
+      this.queuedFailures.delete(sessionId);
+      this.cancelled.delete(sessionId);
+      return;
+    }
+    if (kind === 'transient-retry' || kind === 'recovery-resume') {
+      const origin: AntigravityRecoveryOrigin = prev?.origin ?? {
+        engineText: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.extras !== undefined ? { extras: input.extras } : {}),
+      };
+      this.attempts.set(sessionId, {
+        origin,
+        text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
+        ...(input.commandId ? { commandId: input.commandId } : prev?.commandId ? { commandId: prev.commandId } : {}),
+        ...(input.extras !== undefined ? { extras: input.extras } : {}),
+        toolSeen: prev?.toolSeen ?? false,
+        isFirstHop: false,
+        ...(prev?.goalObjective !== undefined ? { goalObjective: prev.goalObjective } : {}),
+      });
+      this.lastContext.set(sessionId, {
+        ...(input.effort !== undefined ? { effort: input.effort } : {}),
+        ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
+      });
+      this.failures.delete(sessionId);
+      this.queuedFailures.delete(sessionId);
+      this.cancelled.delete(sessionId);
+      return;
+    }
+    this.attempts.set(sessionId, {
+      origin: {
+        ...(input.userMessageId ? { messageId: input.userMessageId } : {}),
+        engineText: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.extras !== undefined ? { extras: input.extras } : {}),
+        ...(input.preAnnouncedTail ? { preAnnouncedTail: true } : {}),
+      },
+      text: input.text,
+      attachments: input.attachments,
+      effort: input.effort,
+      ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
+      ...(input.commandId ? { commandId: input.commandId } : {}),
+      ...(input.extras !== undefined ? { extras: input.extras } : {}),
+      toolSeen: false,
+      isFirstHop: true,
+    });
     this.lastContext.set(sessionId, {
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
@@ -159,6 +247,44 @@ export class AntigravityRecovery {
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
+  }
+
+  /** 标记当前 Attempt 的外部提问已真实落库（仅 append 返回 true 时调用，防吞错导致假 persisted）。 */
+  noteUserPersisted(sessionId: string, messageId: string): void {
+    const attempt = this.attempts.get(sessionId);
+    if (!attempt || !attempt.isFirstHop) return;
+    attempt.origin.messageId = messageId;
+    attempt.origin.persisted = true;
+  }
+
+  /** 捕获真正发给模型的任务正文（含 dispatchContext / sessionLinks / 文档正文，不含 workspaceFacts 与只读约束）。 */
+  noteOriginEngineText(
+    sessionId: string,
+    engineText: string,
+    attachments?: string[],
+  ): void {
+    const attempt = this.attempts.get(sessionId);
+    if (!attempt || !attempt.isFirstHop) return;
+    attempt.origin.engineText = engineText;
+    if (attachments !== undefined) attempt.origin.attachments = attachments;
+  }
+
+  /** 供 buildShrunkSeed / contextLost / upgradeSeedWithDocuments 复用当前活跃回合的 origin（与 recover 注入谓词同源，避免重放原文时双重注入）。 */
+  currentSeedOrigin(sessionId: string): AntigravityRecoveryOrigin | undefined {
+    const attempt = this.attempts.get(sessionId);
+    if (!attempt || !attempt.origin.engineText.trim()) return undefined;
+    const hasPersistedOrigin = Boolean(attempt.origin.persisted && attempt.origin.messageId);
+    const willReplayOriginal = !attempt.toolSeen && (attempt.isFirstHop || !hasPersistedOrigin);
+    if (willReplayOriginal) return undefined;
+    return { ...attempt.origin };
+  }
+
+  /** 重试链终态取消/耗尽时清理因 hasActiveRetry 保活的旧 Attempt，避免后续自起回合误继承旧 origin。 */
+  clearRetryRetainedAttempt(sessionId: string): void {
+    if (this.inFlight.has(sessionId) || this.handovering.has(sessionId)) return;
+    this.attempts.delete(sessionId);
+    this.failures.delete(sessionId);
+    this.queuedFailures.delete(sessionId);
   }
 
   /** 将正在进行的自动切号尝试绑定回原回合的因果 commandId（覆盖自起接续回合等无 notePrompt 入参场景）。 */
@@ -177,6 +303,15 @@ export class AntigravityRecovery {
     attempt.text = text;
     attempt.attachments = attachments;
     attempt.effort = effort ?? attempt.effort;
+    // 未落库且未调工具的 steer：同步维护 origin，防止多跳切号回滚到 steer 前的旧任务文本。
+    if (!attempt.toolSeen && !(attempt.origin.persisted && attempt.origin.messageId)) {
+      const { attachments: _prevAttachments, ...originWithoutAttachments } = attempt.origin;
+      attempt.origin = {
+        ...originWithoutAttachments,
+        engineText: text,
+        ...(attachments !== undefined ? { attachments } : {}),
+      };
+    }
   }
 
   noteGoal(
@@ -191,9 +326,14 @@ export class AntigravityRecovery {
       ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
     });
     this.attempts.set(sessionId, {
+      origin: {
+        engineText: `/goal ${objective}`,
+        ...(attachments ? { attachments } : {}),
+      },
       text: `/goal ${objective}`,
       attachments,
       toolSeen: false,
+      isFirstHop: true,
       goalObjective: objective,
       ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
       ...(options?.commandId ? { commandId: options.commandId } : {}),
@@ -222,12 +362,16 @@ export class AntigravityRecovery {
         if (current) {
           const prev = this.lastContext.get(sessionId);
           const effort = prev?.effort ?? current.effort;
+          // 原生 continuation 必须换代新对象以 supersede 取消旧恢复（canContinue 依赖引用相等），
+          // 同时复制不可变 origin 与累计 toolSeen（不丢原任务）。
           this.attempts.set(sessionId, {
+            origin: attempt?.origin ?? { engineText: turnRetryText() },
             text: turnRetryText(),
             ...(effort !== undefined ? { effort } : {}),
             ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
             ...(attempt?.commandId ? { commandId: attempt.commandId } : {}),
             toolSeen: true,
+            isFirstHop: false,
             turnId: event.turnId,
           });
           this.failures.delete(sessionId);
@@ -243,16 +387,21 @@ export class AntigravityRecovery {
       }
       if (attempt) {
         attempt.turnId = event.turnId;
+        if (attempt.origin.turnId === undefined && Number.isInteger(event.turnId) && event.turnId > 0) {
+          attempt.origin.turnId = event.turnId;
+        }
       } else if (!this.inFlight.has(sessionId) && !this.cancelled.has(sessionId)) {
         const current = this.host.session(sessionId);
         if (current) {
           const prev = this.lastContext.get(sessionId);
           const effort = prev?.effort ?? current.effort;
           attempt = {
+            origin: { engineText: turnRetryText(), turnId: event.turnId > 0 ? event.turnId : undefined },
             text: turnRetryText(),
             ...(effort !== undefined ? { effort } : {}),
             ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
             toolSeen: true,
+            isFirstHop: false,
             turnId: event.turnId,
           };
           this.attempts.set(sessionId, attempt);
@@ -260,7 +409,15 @@ export class AntigravityRecovery {
       }
       return;
     }
-    if (event.type === 'tool.upsert' && attempt && event.toolKind !== 'think' && event.toolKind !== 'compact') attempt.toolSeen = true;
+    if (
+      event.type === 'tool.upsert' &&
+      attempt &&
+      event.toolKind !== 'think' &&
+      event.toolKind !== 'compact' &&
+      (attempt.turnId === undefined || event.turnId === undefined || attempt.turnId === event.turnId)
+    ) {
+      attempt.toolSeen = true;
+    }
     if (event.type === 'error') {
       if (attempt?.turnId !== undefined && event.turnId !== undefined && attempt.turnId !== event.turnId) return;
       const quotaResetMs = parseAntigravityQuotaResetMs(event.message);
@@ -297,7 +454,10 @@ export class AntigravityRecovery {
       const hadFailureForThisTurn =
         prevFailure !== undefined &&
         (prevFailure.turnId === undefined || event.turnId === undefined || prevFailure.turnId === event.turnId);
-      if (!this.inFlight.has(sessionId)) {
+      if (
+        !this.inFlight.has(sessionId) &&
+        (attempt?.turnId === undefined || event.turnId === undefined || attempt.turnId === event.turnId)
+      ) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
       }
@@ -635,7 +795,10 @@ export class AntigravityRecovery {
     return { kind: 'switch', fromSlot: slot, toSlot: decision.slot, modelId: current.modelId };
   }
 
-  async recoverModelUnavailableBeforeTurn(sessionId: string): Promise<boolean> {
+  async recoverModelUnavailableBeforeTurn(
+    sessionId: string,
+    opts?: { replayOriginal?: boolean; skipSeed?: boolean; seedOpts?: AntigravityHandoverSeedOptions },
+  ): Promise<boolean> {
     const res = await this.failoverModelUnavailableSlot(sessionId, { includeLastContext: true });
     if (res.kind !== 'switch') return false;
     if (
@@ -649,7 +812,18 @@ export class AntigravityRecovery {
       return false;
     }
     try {
-      await this.runTrackedHandover(sessionId, () => this.host.handover(sessionId, res.toSlot, false));
+      const handoverOpts =
+        opts && (opts.skipSeed !== undefined || opts.seedOpts !== undefined)
+          ? {
+              ...(opts.skipSeed !== undefined ? { skipSeed: opts.skipSeed } : {}),
+              ...(opts.seedOpts !== undefined ? { seedOpts: opts.seedOpts } : {}),
+            }
+          : undefined;
+      await this.runTrackedHandover(sessionId, () =>
+        handoverOpts
+          ? this.host.handover(sessionId, res.toSlot, opts?.replayOriginal ?? false, handoverOpts)
+          : this.host.handover(sessionId, res.toSlot, opts?.replayOriginal ?? false),
+      );
     } catch (err) {
       log.warn('engine.antigravity', 'pre-turn model-unavailable handover aborted', {
         sessionId,
@@ -673,7 +847,7 @@ export class AntigravityRecovery {
 
   async recoverCooledSlotBeforeTurn(
     sessionId: string,
-    opts: { replayOriginal: boolean; skipSeed: boolean; modelId?: string },
+    opts: { replayOriginal: boolean; skipSeed: boolean; modelId?: string; seedOpts?: AntigravityHandoverSeedOptions },
   ): Promise<boolean> {
     if (
       this.disposed ||
@@ -700,6 +874,7 @@ export class AntigravityRecovery {
       this.host.handover(sessionId, decision.toSlot, opts.replayOriginal, {
         activateSlot: false,
         skipSeed: opts.skipSeed,
+        ...(opts.seedOpts !== undefined ? { seedOpts: opts.seedOpts } : {}),
       }),
     );
     log.info('engine.antigravity', 'pre-turn silent handover', {
@@ -748,7 +923,8 @@ export class AntigravityRecovery {
     const quotaFailure = failure.quotaExhausted === true || failure.code === 'antigravity-quota-exhausted';
     const modelUnavailableFailure = failure.code === 'antigravity-model-unavailable';
     if (!restrictedFailure && ((!quotaFailure && !modelUnavailableFailure) || !this.canContinue(sessionId, attempt))) {
-      if (this.attempts.get(sessionId) === attempt) {
+      // 瞬时错误即将触发自动重试时保留 Attempt.origin，防止重试后再遇额度耗尽丢失原始任务。
+      if (this.attempts.get(sessionId) === attempt && this.host.hasActiveRetry?.(sessionId) !== true) {
         this.attempts.delete(sessionId);
         this.failures.delete(sessionId);
       }
@@ -798,8 +974,24 @@ export class AntigravityRecovery {
         return;
       }
       this.handovering.add(sessionId);
+      const hasPersistedOrigin = Boolean(attempt.origin.persisted && attempt.origin.messageId);
+      const canDropTail =
+        !attempt.toolSeen &&
+        (hasPersistedOrigin ? attempt.isFirstHop : attempt.origin.preAnnouncedTail === true);
+      const shouldReplayOriginal = !attempt.toolSeen && (attempt.isFirstHop || !hasPersistedOrigin);
+      // 准备活体重放原文时绝不往种子注入 syntheticOrigin（否则出现种子 + 活体双份原任务）。
+      const hasSyntheticOrigin = !canDropTail && !shouldReplayOriginal && Boolean(attempt.origin.engineText.trim());
+      const seedOpts: AntigravityHandoverSeedOptions = {
+        ...(attempt.origin.messageId ? { targetUserMessageId: attempt.origin.messageId } : {}),
+        ...(attempt.failedTurnId !== undefined ? { failedTurnId: attempt.failedTurnId } : {}),
+        ...(attempt.origin.preAnnouncedTail && canDropTail ? { dropPreAnnouncedTail: true } : {}),
+        ...(hasSyntheticOrigin ? { syntheticOrigin: { ...attempt.origin } } : {}),
+      };
+      const hasSeedOpts = Object.keys(seedOpts).length > 0;
       try {
-        await this.host.handover(sessionId, decision.slot, !attempt.toolSeen);
+        await (hasSeedOpts
+          ? this.host.handover(sessionId, decision.slot, canDropTail, { seedOpts })
+          : this.host.handover(sessionId, decision.slot, canDropTail));
       } finally {
         this.handovering.delete(sessionId);
       }
@@ -809,34 +1001,37 @@ export class AntigravityRecovery {
       }
       resumeStarted = true;
       const clampedResumeEffort = this.clampEffortForSlot(decision.slot, modelId, attempt.effort);
+      const replayText = attempt.isFirstHop ? attempt.text : attempt.origin.engineText;
+      const replayAttachments = attempt.isFirstHop ? attempt.attachments : attempt.origin.attachments;
+      const replayExtras = attempt.isFirstHop ? attempt.extras : attempt.origin.extras;
       if (attempt.goalObjective && !attempt.toolSeen) {
         if (attempt.commandId !== undefined) {
-          await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments, attempt.commandId);
+          await this.host.resumeGoal(sessionId, attempt.goalObjective, replayAttachments, attempt.commandId);
         } else {
-          await this.host.resumeGoal(sessionId, attempt.goalObjective, attempt.attachments);
+          await this.host.resumeGoal(sessionId, attempt.goalObjective, replayAttachments);
         }
-      } else if (!attempt.toolSeen && attempt.extras !== undefined) {
+      } else if (shouldReplayOriginal && replayExtras !== undefined) {
         await this.host.resume(
           sessionId,
-          attempt.text,
-          attempt.attachments,
+          replayText,
+          replayAttachments,
           clampedResumeEffort,
           attempt.commandId,
-          attempt.extras,
+          replayExtras,
         );
       } else if (attempt.commandId !== undefined) {
         await this.host.resume(
           sessionId,
-          attempt.toolSeen ? turnRetryText() : attempt.text,
-          attempt.toolSeen ? undefined : attempt.attachments,
+          shouldReplayOriginal ? replayText : turnRetryText(),
+          shouldReplayOriginal ? replayAttachments : undefined,
           clampedResumeEffort,
           attempt.commandId,
         );
       } else {
         await this.host.resume(
           sessionId,
-          attempt.toolSeen ? turnRetryText() : attempt.text,
-          attempt.toolSeen ? undefined : attempt.attachments,
+          shouldReplayOriginal ? replayText : turnRetryText(),
+          shouldReplayOriginal ? replayAttachments : undefined,
           clampedResumeEffort,
         );
       }

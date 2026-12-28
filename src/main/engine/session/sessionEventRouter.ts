@@ -86,6 +86,8 @@ export class SessionEventRouter {
   >();
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
   private readonly metaListeners = new Set<() => void>();
+  /** 标记入队时已属 `derivedKind === 'xagent'` 的信封（WeakSet 自动回收、防 16ms 窗内 delete() 后尾批泄漏到桌面渲染层）。 */
+  private readonly desktopHiddenEnvelopes = new WeakSet<EngineEventEnvelope>();
   private readonly retryRouter: SessionRetryRouter;
   private readonly handlerDeps: SessionEventHandlerDeps;
 
@@ -908,6 +910,9 @@ export class SessionEventRouter {
       ...(!foldFailed && runtimePatch ? { runtimePatch } : {}),
     };
     const queue = this.host.getBatchQueue();
+    if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+      this.desktopHiddenEnvelopes.add(envelope);
+    }
     queue.push(envelope);
     if (event.type === 'turn.ended') {
       const goalDone = this.host.pendingGoalDoneMsg.get(sessionId);
@@ -915,12 +920,16 @@ export class SessionEventRouter {
         this.host.pendingGoalDoneMsg.delete(sessionId);
         this.host.messageStore.append(sessionId, goalDone);
         const goalNoteEvent: EngineEvent = { type: 'session.noteAppended', message: goalDone };
-        queue.push({
+        const goalEnv: EngineEventEnvelope = {
           sessionId,
           event: goalNoteEvent,
           ts: Date.now(),
           ...this.sequencer.next(sessionId, 'session'),
-        });
+        };
+        if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+          this.desktopHiddenEnvelopes.add(goalEnv);
+        }
+        queue.push(goalEnv);
       }
     }
     if (!this.host.getBatchTimer()) {
@@ -931,13 +940,17 @@ export class SessionEventRouter {
 
   forwardPatchedMessage(sessionId: string, message: UnifiedMessage, afterId: string | null): void {
     const noteEvent: EngineEvent = { type: 'session.noteAppended', message };
-    this.host.getBatchQueue().push({
+    const env: EngineEventEnvelope = {
       sessionId,
       event: noteEvent,
       ts: Date.now(),
       ...this.sequencer.next(sessionId, 'session'),
       ops: [{ op: 'put', id: message.id, afterId, msg: message }],
-    });
+    };
+    if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+      this.desktopHiddenEnvelopes.add(env);
+    }
+    this.host.getBatchQueue().push(env);
     if (!this.host.getBatchTimer()) {
       this.host.setBatchTimer(setTimeout(() => this.flushBatch(), this.host.batchWindowMs));
     }
@@ -982,8 +995,9 @@ export class SessionEventRouter {
       ...(!resync && rawDigest ? { digest: rawDigest } : {}),
     };
     this.domainEvents.emitEnvelopeBatch([envelope]);
+    const hideFromDesktop = live?.meta.derivedKind === 'xagent';
     const target = this.host.getTarget();
-    if (target && !target.isDestroyed()) {
+    if (!hideFromDesktop && target && !target.isDestroyed()) {
       try {
         target.send(IPC.engineEvent, envelope);
       } catch (err) {
@@ -1027,8 +1041,13 @@ export class SessionEventRouter {
       return;
     }
     if (batch.length === 0) return;
+    // 出口过滤隐藏 XAgent 子会话信封（domainEvents 已收全量）；防桌面端为未入列表的子会话建孤儿 state.ui。
+    const visibleBatch = batch.filter(
+      (env) => !this.desktopHiddenEnvelopes.has(env) && this.host.sessions.get(env.sessionId)?.meta.derivedKind !== 'xagent',
+    );
+    if (visibleBatch.length === 0) return;
     try {
-      target.send(IPC.engineEvent, batch);
+      target.send(IPC.engineEvent, visibleBatch);
     } catch {
       /* 渲染帧不可用时忽略发送错误，状态由主进程 Outbox / MessageStore 兜底 */
     }

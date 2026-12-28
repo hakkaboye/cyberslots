@@ -129,11 +129,28 @@ describe('S4 补种换 keep-prose 档 + 披露真账', () => {
     expect(it.sessions.get('s1')!.meta.contextSeed).toBeTruthy();
   });
 
-  it('已是同一份种子（startsWith 命中）→ 不重复灌（防重入双份）', async () => {
+  it('已是同一份种子（startsWith 命中）→ 不重复灌（防重入双份）；显式 replayOriginal 穿透守卫且保留一次 trailingOnly', async () => {
     const sm = makeSM();
     const it = inject(sm, metaOf('s1', { contextWindow: 1_000_000 }), history());
-    expect((await it.seedHistoryFor('s1')).wrote).toBe(true);
-    expect((await it.seedHistoryFor('s1')).wrote).toBe(false);
+    const r1 = await it.seedHistoryFor('s1');
+    expect(r1.wrote).toBe(true);
+    expect(r1.reason).toBe('wrote');
+    const r2 = await it.seedHistoryFor('s1');
+    expect(r2.wrote).toBe(false);
+    expect(r2.reason).toBe('idempotent');
+
+    // contextSeedIsHandover=true 时，无 replayOriginal 仍早退，显式 replayOriginal 可刷新且 trailing 注记仅保留一次
+    const meta = it.sessions.get('s1')!.meta;
+    meta.contextSeed = `${meta.contextSeed}\n\nTRAILING_ONCE_NOTE`;
+    meta.contextSeedIsHandover = true;
+    const rHandoverGuard = await it.seedHistoryFor('s1');
+    expect(rHandoverGuard.wrote).toBe(false);
+    expect(rHandoverGuard.reason).toBe('already-handover');
+
+    const rReplay = await it.seedHistoryFor('s1', { replayOriginal: false });
+    expect(rReplay.wrote).toBe(true);
+    expect(rReplay.reason).toBe('wrote');
+    expect(meta.contextSeed!.split('TRAILING_ONCE_NOTE')).toHaveLength(2);
   });
 
   it('★ 空会话切号 / 首轮失败 replayOriginal 剥除尾条 user 后无历史：不写空 <history> 信封', async () => {

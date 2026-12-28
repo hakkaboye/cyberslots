@@ -23,6 +23,7 @@ import {
   isValidOmpSessionFile,
   DIGEST_DOCUMENTS_TOTAL_CHARS,
   DIGEST_DOCUMENT_MAX_CHARS,
+  handoverFitDiagnostics,
   planSwitchMeasurement,
   prepareFileLevelFork,
   resolveCompactedHistory,
@@ -1414,5 +1415,115 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       'utf8',
     );
     expect(forkOmpTranscript(cwd, targetCwd, zeroClosedFile, { trimToClosedTurn: true })).toBeUndefined();
+  });
+
+  it('fitHistorySegmentToLimits 在字节密度跳变且启发式未收敛时真触发 clipSeedToJsonBytes 兜底（含兜底标记与保守统计）；极小预算仍返空', () => {
+    // 构造多轮高密度控制字符：en/zh 下让 next.text.length >= prevLen 或 8 轮未收敛，强制命中 clipSeedToJsonBytes
+    const msgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '\u0001'.repeat(60), createdAt: 1 },
+      { kind: 'tool_call', id: 't1', turnId: 1, toolCallId: 'tc1', title: 'run', toolKind: 'bash', status: 'completed', content: { text: 'ok' }, createdAt: 2 },
+    ];
+    let hitClip = false;
+    for (let bChars = 190; bChars <= 600 && !hitClip; bChars += 10) {
+      for (let mBytes = 350; mBytes <= 700; mBytes += 20) {
+        handoverFitDiagnostics.byteClipFallbacks = 0;
+        const res = serializeHandoverHistory(msgs, bChars, { maxJsonBytes: mBytes });
+        if (handoverFitDiagnostics.byteClipFallbacks === 1 && res.text.includes('历史种子超出单帧上限已截断')) {
+          hitClip = true;
+          expect(res.text.length).toBeGreaterThan(0);
+          expect(res.text.length).toBeLessThanOrEqual(bChars);
+          expect(jsonStringPayloadBytes(res.text)).toBeLessThanOrEqual(mBytes);
+          expect(res.truncated).toBe(true);
+          expect(res.text).toContain('历史种子超出单帧上限已截断');
+          expect(res.turns).toBe(1);
+          expect(res.keptToolOutputs).toBe(0);
+          expect(res.keptSubagentOutputs).toBe(0);
+          break;
+        }
+      }
+    }
+    expect(hitClip).toBe(true);
+
+    // 极小预算（连信封/closer 都放不下）仍安全返回空串
+    for (const tiny of [10, 30, 50, 100]) {
+      expect(serializeHandoverHistory(msgs, tiny, { maxJsonBytes: tiny }).text).toBe('');
+    }
+  });
+
+  it('fitHandoverHistoryForWindow 与钉住压缩摘要路径保留 forkIdentity 首行身份边界且严守字符/字节预算', () => {
+    const forkIdentity = { currentSessionId: 'child-1212', parentSessionId: 'parent-7604' };
+    const normal: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一轮问题', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一轮回复', streaming: false, createdAt: 2 },
+    ];
+    const fittedNormal = fitHandoverHistoryForWindow(normal, 128_000, 'dsh', { forkIdentity });
+    expect(fittedNormal.stats.text.startsWith('current_session_id=child-1212\nforked_from_session_id=parent-7604\nhistory_inherited_from=parent-7604\n')).toBe(true);
+    expect(fittedNormal.stats.text).toContain('父会话并非当前会话');
+
+    const withPinned: UnifiedMessage[] = [
+      { kind: 'user', id: 'compact-summary-1', turnId: 1, text: '压缩摘要正文', createdAt: 1 },
+      { kind: 'text', id: 'compact-ack-1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 2, text: '增量问题', createdAt: 3 },
+      { kind: 'text', id: 'a2', turnId: 2, text: '增量回答', streaming: false, createdAt: 4 },
+    ];
+    const fittedPinned = fitHandoverHistoryForWindow(withPinned, 1_000_000, 'omp', { forkIdentity });
+    expect(fittedPinned.stats.text.startsWith('current_session_id=child-1212\nforked_from_session_id=parent-7604\nhistory_inherited_from=parent-7604\n')).toBe(true);
+    // 身份声明只落在首段 pinned 顶部，不重复出现在 rest 段
+    expect(fittedPinned.stats.text.match(/current_session_id=child-1212/g)).toHaveLength(1);
+    expect(jsonStringPayloadBytes(fittedPinned.stats.text)).toBeLessThanOrEqual(handoverSeedByteBudget('omp')!);
+
+    // 超大 pinned 摘要在 Antigravity 57.6k 字符硬限与 OMP 字节硬限下均完整保留首行身份声明且不超预算
+    const hugePinned: UnifiedMessage = {
+      kind: 'user',
+      id: 'compact-summary-huge',
+      turnId: 1,
+      text: '摘'.repeat(400_000),
+      createdAt: 1,
+    };
+    const agyPinned = fitHandoverHistoryForWindow([hugePinned], 1_000_000, 'antigravity', {
+      forkIdentity,
+      extraText: '隔离工作区附注',
+    });
+    expect(agyPinned.stats.text.startsWith('current_session_id=child-1212\nforked_from_session_id=parent-7604\nhistory_inherited_from=parent-7604\n')).toBe(true);
+    expect(agyPinned.stats.text.length + '\n\n隔离工作区附注'.length).toBeLessThanOrEqual(57_600);
+
+    const ompPinned = fitHandoverHistoryForWindow([hugePinned], 1_000_000, 'omp', {
+      forkIdentity,
+      extraText: '隔离工作区附注',
+    });
+    expect(ompPinned.stats.text.startsWith('current_session_id=child-1212\nforked_from_session_id=parent-7604\nhistory_inherited_from=parent-7604\n')).toBe(true);
+    expect(jsonStringPayloadBytes(`${ompPinned.stats.text}\n\n隔离工作区附注`)).toBeLessThanOrEqual(handoverSeedByteBudget('omp')!);
+
+    // planSwitchMeasurement 传入 forkIdentity 时，full 预检字符数与实际 serializeHistoryWithStats 完全一致（跨 57.6k 边界）
+    const boundaryTextLen = 57_600 - serializeHistoryWithStats(normal, { budget: 'full' }).text.length - 50;
+    const boundaryMsgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'ub', turnId: 1, text: 'a'.repeat(boundaryTextLen), createdAt: 1 },
+      { kind: 'text', id: 'ab', turnId: 1, text: 'b', streaming: false, createdAt: 2 },
+    ];
+    const withoutIdPlan = planSwitchMeasurement({
+      srcMeta: makeMeta({ id: 'parent-7604-0000-4000-8000-000000000001', engine: 'claude' }),
+      history: boundaryMsgs,
+      engine: 'antigravity',
+      targetModel: 'm',
+      window: 1_000_000,
+      nativeCapable: false,
+      targetModelIssue: undefined,
+    });
+    const withIdPlan = planSwitchMeasurement({
+      srcMeta: makeMeta({ id: 'parent-7604-0000-4000-8000-000000000001', engine: 'claude' }),
+      history: boundaryMsgs,
+      engine: 'antigravity',
+      targetModel: 'm',
+      window: 1_000_000,
+      nativeCapable: false,
+      targetModelIssue: undefined,
+      forkIdentity: {
+        currentSessionId: '00000000-0000-0000-0000-000000000000',
+        parentSessionId: 'parent-7604-0000-4000-8000-000000000001',
+      },
+    });
+    expect(withoutIdPlan.plan.tier).toBe('ok');
+    expect(withIdPlan.plan.tier).toBe('over');
+    expect(withIdPlan.plan.overReason).toBe('single-prompt-limit');
   });
 });

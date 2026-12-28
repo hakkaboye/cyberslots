@@ -8,7 +8,6 @@ import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { WebContents } from 'electron';
 import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta } from '@shared/sessionLink';
 
@@ -198,6 +197,7 @@ import type { TurnSettlementKernelProfile } from './ir';
 import type {
   EngineHandoverReceipt,
   LiveSession,
+  RenderTarget,
   SessionManagerOptions,
   SubagentTranscriptCacheEntry,
 } from './session/sessionTypes';
@@ -355,7 +355,7 @@ export class SessionManager implements SessionPort {
   private readonly providerHandoverSessions = new Set<string>();
 
   private readonly turnClock: TurnClock;
-  private target: WebContents | undefined;
+  private target: RenderTarget | undefined;
   private readonly changes = new ChangeTracker();
   private readonly turnInvariants = new TurnInvariantMonitor({
     steerProfileOf: (_sessionId, engine) => resolvePluginProtocolProfile(engine)?.steer,
@@ -676,13 +676,15 @@ export class SessionManager implements SessionPort {
     handover: (sessionId, slot, replayOriginal, options) => this.handoverAntigravityAccount(sessionId, slot, replayOriginal, options),
     announce: (sessionId, text) => this.appendSystemText(sessionId, text),
     resume: async (id, text, atts, effort, commandId, extras) => {
-      const res = await this.prompt(id, text, atts, effort, undefined, 'auto', extras, 'dispatch', true, commandId);
+      const resumeExtras = { ...(extras ?? {}), dispatchKind: 'recovery-resume' as const };
+      const res = await this.prompt(id, text, atts, effort, undefined, 'auto', resumeExtras, 'dispatch', true, commandId);
       if (!res.delivered) {
         const err = new Error(`Antigravity failover resume aborted (${res.reason})`);
         err.name = 'AbortError';
         throw err;
       }
     },
+    hasActiveRetry: (id) => this.turnRetryOf(id) !== undefined,
     resumeGoal: (id, obj, atts, commandId) =>
       this.setGoal(id, obj, atts, undefined, commandId, undefined, undefined, true),
     onRecoveryAborted: (sessionId, reason, commandId) => {
@@ -1037,7 +1039,7 @@ export class SessionManager implements SessionPort {
   }
 
   /** Renderer webContents that receives engine events. */
-  attach(target: WebContents): void {
+  attach(target: RenderTarget): void {
     this.target = target;
     this.pushAllOutboxSnapshots();
     this.queueCoordinator.onHostAttached();
@@ -2005,6 +2007,11 @@ export class SessionManager implements SessionPort {
     return this.lifecycleOpsCoordinator.changesList(sessionId, opts);
   }
 
+  /** 主动调度并等待指定宿主会话的历史补账落定（供 `audit_repair` 线索采集消费）。 */
+  awaitChangeRecovery(sessionId: string): Promise<void> {
+    return this.lifecycleOpsCoordinator.awaitChangeRecovery(sessionId);
+  }
+
   /** 单文件编辑前/后内容（diff 视图）。主对话入口会解析到实际归属会话。 */
   changesDiff(sessionId: string, path: string): Promise<SessionChangeDiff> {
     return this.lifecycleOpsCoordinator.changesDiff(sessionId, path);
@@ -2256,6 +2263,11 @@ export class SessionManager implements SessionPort {
   /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
   turnChanges(sessionId: string, messageId: string): ReturnType<SessionLifecycleOpsCoordinator['turnChanges']> {
     return this.lifecycleOpsCoordinator.turnChanges(sessionId, messageId);
+  }
+
+  /** 只读批量返回本会话内「已落账且存在非 netNoop 文件变更」的提问 messageId 列表（零 git subprocess）。 */
+  turnChangesSummary(sessionId: string): ReturnType<SessionLifecycleOpsCoordinator['turnChangesSummary']> {
+    return this.lifecycleOpsCoordinator.turnChangesSummary(sessionId);
   }
 
   /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */
@@ -2790,8 +2802,8 @@ export class SessionManager implements SessionPort {
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
     },
-  ): void {
-    this.persistenceCoordinator.appendUserMessageFromPrompt(sessionId, opts);
+  ): boolean {
+    return this.persistenceCoordinator.appendUserMessageFromPrompt(sessionId, opts);
   }
 
   /** 定时任务在绑定会话忙碌时改为插入主进程 OutboxStore 排队队列（与用户手打排队同一
@@ -3291,6 +3303,24 @@ export class SessionManager implements SessionPort {
     return this.messageStore.readTranscriptSync(sessionId, messageId);
   }
 
+  /** 按需异步读取单张工具卡的外置 `content.diff` / `content.text`（支持内联与侧车外置，零截断）。 */
+  async readMessageToolBlobs(
+    sessionId: string,
+    messageId: string,
+  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null> {
+    if (!this.sessions.has(sessionId)) return null;
+    return (await this.messageStore.readToolBlobsAsync(sessionId, messageId)) ?? null;
+  }
+
+  /** 按需同步读取单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` / `race.messageBody` 复用）。 */
+  readMessageToolBlobsSync(
+    sessionId: string,
+    messageId: string,
+  ): { diff?: { path: string; oldText?: string; newText?: string }; text?: string } | undefined {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readToolBlobsSync(sessionId, messageId);
+  }
+
   /** Workflow 子代理执行过程：按 (messageId, agentId) 读该 agent 的逐字转录。 */
   async workflowAgentTranscript(
     sessionId: string,
@@ -3548,8 +3578,16 @@ export class SessionManager implements SessionPort {
      *  对每行都返回 false，继承行过滤静默失效并沉淀进全局台账（实测 46 条目 /
      *  770 行 / 5.37e9 token 与存活会话逐指纹重复）。其余调用点缺省回读 meta。 */
     sessionCreatedAt?: number,
+    /** 会话派生类型（XAgent 子会话 forced `questions: 0`）。**删除路径必须显式传入**（sessions 已删）。 */
+    derivedKind?: SessionMeta['derivedKind'],
   ): UsageRow[] {
-    return this.usageLedgerCoordinator.usageRows(sessionId, fallbackModel, fallbackEngine, sessionCreatedAt);
+    return this.usageLedgerCoordinator.usageRows(
+      sessionId,
+      fallbackModel,
+      fallbackEngine,
+      sessionCreatedAt,
+      derivedKind,
+    );
   }
 
   /** Kill every child process — called on app quit (anti-orphan). */
@@ -3594,7 +3632,11 @@ export class SessionManager implements SessionPort {
     sessionId: string,
     slot: AntigravityAccountSlotId,
     replayOriginal: boolean,
-    options?: { activateSlot?: boolean; skipSeed?: boolean },
+    options?: {
+      activateSlot?: boolean;
+      skipSeed?: boolean;
+      seedOpts?: import('./antigravity/antigravityRecovery').AntigravityHandoverSeedOptions;
+    },
   ): Promise<void> {
     return this.runtimeLifecycle.handoverAntigravityAccount(
       sessionId,
@@ -3616,7 +3658,14 @@ export class SessionManager implements SessionPort {
   private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts, adapterEpoch = 0): Promise<FacetedEngineAdapter> {
     const sink = this.adapterEventSink(meta.id, adapterEpoch);
     if (this.options.adapterFactory) {
-      const injected = await this.options.adapterFactory(meta.engine, meta.id, { meta, sink, resumeSessionId, startupFacts, adapterEpoch });
+      const injected = await this.options.adapterFactory(meta.engine, meta.id, {
+        meta,
+        sink,
+        resumeSessionId,
+        startupFacts,
+        adapterEpoch,
+        waitForTurnStart: () => this.changes.waitForTurnStart(meta.id),
+      });
       asSteerBoundaryNotifying(injected)?.setSteerBoundaryListener(() => {
         if ((this.sessions.get(meta.id)?.adapterEpoch ?? 0) === adapterEpoch) this.turnOrdering.noteSteerBoundary(meta.id);
       });
@@ -3894,7 +3943,7 @@ export class SessionManager implements SessionPort {
   }
 
   /** 纯聊天会话的 scratch 目录根（应用自管，非用户工作区）。 */
-  private scratchRoot(): string {
+  scratchRoot(): string {
     return this.runtimeLifecycle.scratchRoot();
   }
 
@@ -3903,7 +3952,7 @@ export class SessionManager implements SessionPort {
     this.persistenceCoordinator.removeSessionArtifacts(meta);
   }
 
-  private scratchDirOf(id: string): string {
+  scratchDirOf(id: string): string {
     return this.runtimeLifecycle.scratchDirOf(id);
   }
 

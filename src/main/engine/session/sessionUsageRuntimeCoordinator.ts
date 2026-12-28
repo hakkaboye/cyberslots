@@ -1,5 +1,6 @@
 import { isActiveBackgroundTask, projectBackgroundActivity, type BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
+import { isCustomAcpEngine } from '@shared/engines';
 import type { CodexProviderSessionScope } from '../modelContextWindow';
 import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import {
@@ -258,6 +259,7 @@ export interface UsageRuntimeHost {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
   repairLedgerRows: (sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]) => UsageRow[];
   authoritativeRowsFor: (sessionId: string) => AuthoritativeRow[];
@@ -431,7 +433,7 @@ export class SessionUsageRuntimeCoordinator {
       checkpointEntries: readonly Readonly<UsageLedgerEntry>[];
     },
   ): { liveRows: UsageRow[]; ledgerRows: UsageRow[]; rows: EffectiveSessionRow[] } {
-    const liveRows = prefetched?.liveRows ?? this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const liveRows = prefetched?.liveRows ?? this.host.usageRows(sessionId, meta.modelId, meta.engine, meta.createdAt, meta.derivedKind);
     const liveTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
     const inFlightRows = buildInFlightRows ? buildInFlightRows(liveTurnIds) : undefined;
     const rows = collectEffectiveSessionRows({
@@ -616,7 +618,7 @@ export class SessionUsageRuntimeCoordinator {
     const usageGroupingEnabled = settings.usageGrouping?.enabled === true;
     const pricingTbl = pricingTable();
     const preStamp = this.host.messageRevisionStamp(sessionId);
-    const rawLiveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const rawLiveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine, meta.createdAt, meta.derivedKind);
     const sessionRollbackEntries = getLedgerEntriesForSession(this.host.usageRollbackLedger, sessionId);
     const sessionCheckpointEntries = getLedgerEntriesForSession(this.host.usageCheckpointLedger, sessionId);
     const hasCheckpoint = sessionCheckpointEntries.length > 0;
@@ -877,19 +879,30 @@ export class SessionUsageRuntimeCoordinator {
     return buildCheckpointRowFromUsage({ ...args, tagsUsageRepaired });
   }
 
+  private withCustomAcpProfile(sessionId: string, engine: LedgerEngineId, row: UsageRow): UsageRow {
+    if (!isCustomAcpEngine(row.engine || engine) || row.customAcpEngineId) return row;
+    const profileId = this.host.sessions.get(sessionId)?.meta.customAcpEngineId;
+    return profileId ? { ...row, customAcpEngineId: profileId } : row;
+  }
+
   private recordCheckpointAppend(sessionId: string, engine: LedgerEngineId, row: UsageRow): void {
-    recordCheckpointQuintuple(this.recentCheckpointQuintuples, sessionId, engine, row);
-    void this.host.usageCheckpointLedger.append(sessionId, engine, [row], { merge: true });
+    const attributed = this.withCustomAcpProfile(sessionId, engine, row);
+    recordCheckpointQuintuple(this.recentCheckpointQuintuples, sessionId, engine, attributed);
+    void this.host.usageCheckpointLedger.append(sessionId, engine, [attributed], { merge: true });
   }
 
   private recordCheckpointBatch(items: readonly CollectedCheckpointRow[]): void {
     if (items.length === 0) return;
-    for (const item of items) {
+    const attributedItems = items.map((item) => ({
+      ...item,
+      row: this.withCustomAcpProfile(item.sessionId, item.engine, item.row),
+    }));
+    for (const item of attributedItems) {
       recordCheckpointQuintuple(this.recentCheckpointQuintuples, item.sessionId, item.engine, item.row);
     }
     const ledger = this.host.usageCheckpointLedger;
-    if (items.length === 1 || typeof ledger.appendBatch !== 'function') {
-      for (const item of items) {
+    if (attributedItems.length === 1 || typeof ledger.appendBatch !== 'function') {
+      for (const item of attributedItems) {
         const single = [item];
         const hasRollback = item.slot !== undefined && item.nextSig !== undefined;
         markCollectedCheckpointDispatched(single);
@@ -904,13 +917,13 @@ export class SessionUsageRuntimeCoordinator {
       }
       return;
     }
-    const hasRollback = items.some((item) => item.slot !== undefined && item.nextSig !== undefined);
-    markCollectedCheckpointDispatched(items);
-    const onError = hasRollback ? (): void => rollbackCollectedCheckpointDispatched(items) : undefined;
+    const hasRollback = attributedItems.some((item) => item.slot !== undefined && item.nextSig !== undefined);
+    markCollectedCheckpointDispatched(attributedItems);
+    const onError = hasRollback ? (): void => rollbackCollectedCheckpointDispatched(attributedItems) : undefined;
     const opts = onError ? { merge: true, onError } : { merge: true };
     try {
       const p = ledger.appendBatch(
-        items.map((item) => ({ sessionId: item.sessionId, engine: item.engine, rows: [item.row] })),
+        attributedItems.map((item) => ({ sessionId: item.sessionId, engine: item.engine, rows: [item.row] })),
         opts,
       );
       if (onError) void Promise.resolve(p).catch(onError);

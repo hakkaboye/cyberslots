@@ -56,19 +56,20 @@ import {
   buildForkWarningsNote,
   commitForkOrRollback,
   resolveForkFileLevel,
-  serializeSeedWithSuffixReserve,
 } from './sessionForkHelpers';
 import { prepareHandoverDocuments } from '../handoverDocuments';
-import { enrichAntigravityUnfinishedSubagentProgress, isUnfinishedSubagentCard } from '../subagentHandoverProgress';
+import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { recoverInterruptedMessages } from '../historyRecovery';
 import {
   SEED_RESERVE_RATIO,
-  dropTailUser,
   estimateSeedTokens,
+  forkIdentityForMeta,
   handoverSeedBudget,
   handoverSinglePromptCharLimit,
+  previewForkIdentityForSource,
   replaySeedBudget,
   serializeHistoryWithStats,
+  type SeedForkIdentity,
   type SeedStats,
   textSeedFits,
 } from '../historySeed';
@@ -82,16 +83,24 @@ import {
   runNativeHandover,
   runPendingNativeHandover,
   runPrepareCwdRehome,
-  stripPriorHistorySeed,
   upsertUnexpectedSeedDowngradeNote,
   type CwdRehomeHost,
 } from '../sessionRehome';
 import type { RuntimeSnap } from './sessionEventRouter';
 import { freezeTurnModelSnapshots } from './sessionPersistenceHelpers';
-import { prepareRaceHandover, raceSeedWithInitial } from './raceHandover';
+import { prepareRaceHandover } from './raceHandover';
+import {
+  injectSyntheticOriginForSeed,
+  runSeedHistoryFor,
+  type SeedHistoryForOptions,
+  type SeedHistoryForResult,
+  type SeedOriginInjection,
+} from './sessionSeedShrink';
 import { assertSessionWriteControlAllowed } from './sessionAccessGuard';
 import { promoteSidechatEntry, type SidechatPromoteInflightEntry } from './sidechatPromote';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';
+
+export type { SeedHistoryForOptions, SeedHistoryForResult, SeedOriginInjection };
 
 export interface SwitchHost {
   readonly sessions: Map<string, LiveSession>;
@@ -163,6 +172,7 @@ export interface SwitchHost {
       | 'hasConfirmedModelSlot'
       | 'clampEffortForSlot'
       | 'slotEmail'
+      | 'currentSeedOrigin'
     >
   >;
 }
@@ -180,14 +190,6 @@ function stripLeadingEmptyPlanMessages(messages: UnifiedMessage[]): UnifiedMessa
   let firstHistoryIndex = 0;
   while (firstHistoryIndex < messages.length && !isHandoverHistoryMessage(messages[firstHistoryIndex]!)) firstHistoryIndex += 1;
   return firstHistoryIndex === 0 ? messages : messages.slice(firstHistoryIndex);
-}
-
-/** 判定序列化后的种子是否包含实质历史正文（排除仅有空 `<history>\n\n</history>` 信封的情况）。 */
-function hasHistorySeedBody(seed: string): boolean {
-  const open = seed.indexOf('<history>');
-  const close = open >= 0 ? seed.lastIndexOf('</history>') : -1;
-  if (open < 0 || close < open) return seed.trim().length > 0;
-  return seed.slice(open + '<history>'.length, close).trim().length > 0;
 }
 
 export const PLAN_SWITCH_WINDOW_TIMEOUT_MS = 3_000;
@@ -467,6 +469,7 @@ export class SessionSwitchCoordinator {
     const seedBundle = useSeed
       ? await buildForkTextSeed({
           srcMeta: src.meta,
+          currentSessionId: id,
           history,
           lookupMeta: (sid) => this.host.sessions.get(sid)?.meta,
           resolveWindow: () => this.forkWindowFor(src.meta.engine, branchModel, src.meta.contextWindow, src.meta.codexProviderId),
@@ -674,6 +677,7 @@ export class SessionSwitchCoordinator {
       this.hydrateUnfinishedSubagents(sessionId, history),
       { includePending: true },
     );
+    const previewForkIdentity = previewForkIdentityForSource(src.meta);
     const { plan, effectiveHistory } = planSwitchMeasurement({
       srcMeta: src.meta,
       history: measurementHistory,
@@ -683,6 +687,7 @@ export class SessionSwitchCoordinator {
       nativeCapable,
       targetModelIssue,
       lookupSession: (sid) => this.host.sessions.get(sid)?.meta,
+      ...(previewForkIdentity ? { forkIdentity: previewForkIdentity } : {}),
     });
     if (!nativeCapable && !textSeedFits(window, plan.seedChars, engine, plan.estTokens)) plan.tier = 'over';
     if (nativeCapable && plan.tier === 'over' && plan.window && plan.window > 0 && plan.estTokens > plan.window) {
@@ -690,7 +695,7 @@ export class SessionSwitchCoordinator {
       if (maxWindow > 0) plan.maxModelWindow = maxWindow;
     }
     return needProseFit && plan.tier === 'over'
-      ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine) }
+      ? { ...plan, ...this.keepProseFitFor(plan, effectiveHistory, engine, previewForkIdentity) }
       : plan;
   }
 
@@ -776,9 +781,15 @@ export class SessionSwitchCoordinator {
     plan: EngineSwitchPlan,
     history: UnifiedMessage[],
     engine: SessionMeta['engine'],
+    forkIdentity?: SeedForkIdentity,
   ): { keepProseFit?: EngineSwitchFit } {
     if (plan.tier !== 'over') return {};
-    const { stats: fit, budgetChars, estTokens } = fitHandoverHistoryForWindow(history, plan.window, engine);
+    const { stats: fit, budgetChars, estTokens } = fitHandoverHistoryForWindow(
+      history,
+      plan.window,
+      engine,
+      forkIdentity ? { forkIdentity } : undefined,
+    );
     return {
       keepProseFit: {
         seedChars: fit.text.length,
@@ -902,17 +913,38 @@ export class SessionSwitchCoordinator {
     return size;
   }
 
+  /** 为种子序列化构造统一有效历史（压缩摘要 → 合成缺失 origin 提问 → 交接投影）；供 seedHistoryFor / buildShrunkSeed / upgradeSeedWithDocuments / contextLost 复用。 */
+  async buildEffectiveSeedHistory(
+    sessionId: string,
+    rawMessages: readonly UnifiedMessage[],
+    opts?: { skipCompaction?: boolean; syntheticOrigin?: SeedOriginInjection },
+  ): Promise<UnifiedMessage[]> {
+    const s = this.host.sessions.get(sessionId);
+    if (!s) return [...rawMessages];
+    const compacted = opts?.skipCompaction
+      ? [...rawMessages]
+      : (await resolveCompactedHistory(s.meta, [...rawMessages], (sid) => this.host.sessions.get(sid)?.meta)).messages;
+    const withOrigin = injectSyntheticOriginForSeed(compacted, opts?.syntheticOrigin);
+    return projectHistoryForHandover(withOrigin);
+  }
+
   async upgradeSeedWithDocuments(sessionId: string, expectedSeed: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s || s.meta.contextSeed !== expectedSeed) return;
-    const history = this.hydrateUnfinishedSubagents(sessionId, this.host.getMessages(sessionId));
-    const prepared = await prepareHandoverDocuments(history, new Set());
-    if (prepared.messages === history) return;
+    const rawHistory = this.hydrateUnfinishedSubagents(sessionId, this.host.getMessages(sessionId));
+    const effective = await this.buildEffectiveSeedHistory(sessionId, rawHistory, {
+      skipCompaction: Boolean(s.meta.raceHandoverReceipt),
+      syntheticOrigin: this.host.agyRecovery?.currentSeedOrigin?.(sessionId),
+    });
+    const prepared = await prepareHandoverDocuments(effective, new Set());
+    if (prepared.messages === effective) return;
     if (s.meta.contextSeed !== expectedSeed) return;
+    const forkIdentity = forkIdentityForMeta(s.meta);
     const nextSeed = serializeHandoverForEngine(
       s.meta.engine,
       prepared.messages,
       this.replaySeedBudgetForSync(sessionId),
+      forkIdentity ? { forkIdentity } : undefined,
     ).text;
     if (!nextSeed) return;
     s.meta.contextSeed = nextSeed;
@@ -944,72 +976,13 @@ export class SessionSwitchCoordinator {
 
   async seedHistoryFor(
     sessionId: string,
-    opts?: { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean },
-  ): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number }> {
-    const s = this.host.sessions.get(sessionId);
-    if (!s) return { wrote: false };
+    opts?: SeedHistoryForOptions,
+  ): Promise<SeedHistoryForResult> {
+    if (!this.host.sessions.has(sessionId)) return { wrote: false, reason: 'no-session' };
     const budget = await this.replaySeedBudgetFor(sessionId);
-    const sourceMessages =
-      typeof this.host.messageStore?.getHydratedSync === 'function'
-        ? this.host.messageStore.getHydratedSync(sessionId, (m) => isUnfinishedSubagentCard(m))
-        : this.host.getMessages(sessionId);
-    const effective = projectHistoryForHandover(
-      s.meta.raceHandoverReceipt
-        ? sourceMessages
-        : (await resolveCompactedHistory(s.meta, sourceMessages, (sid) => this.host.sessions.get(sid)?.meta)).messages,
+    return runSeedHistoryFor(this.host, sessionId, opts, budget, (sid, raw, o) =>
+      this.buildEffectiveSeedHistory(sid, raw, o),
     );
-    const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
-    if (scoped.length === 0) return { wrote: false, budget };
-    const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
-    const enrichedHistory = await enrichAntigravityUnfinishedSubagentProgress(
-      seedHistory,
-      s.meta,
-      this.host.userDataDir,
-    );
-    const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
-    const raceHandover = !!s.meta.raceHandoverReceipt;
-    if (existing && s.meta.contextSeedIsHandover) return { wrote: false, budget };
-    const trailingOnly = raceHandover ? undefined : stripPriorHistorySeed(existing);
-    const extraSuffix = raceHandover
-      ? buildInitialContextSeed(this.host.settings.get().engineDefaults, s.meta.engine)
-      : trailingOnly;
-    const stats = serializeSeedWithSuffixReserve(s.meta.engine, enrichedHistory, budget, extraSuffix);
-    if (!stats) return { wrote: false, budget };
-    const seed = stats.text;
-    if (!hasHistorySeedBody(seed)) return { wrote: false, stats, budget };
-    if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
-    if (raceHandover) {
-      s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.host.settings.get());
-      s.meta.contextSeedIsHandover = true;
-    } else {
-      s.meta.contextSeed = trailingOnly ? `${seed}\n\n${trailingOnly}` : seed;
-    }
-    if (s.meta.branchSeedTokens !== undefined) {
-      const actualSeedTokens = estimateSeedTokens(s.meta.contextSeed);
-      s.meta.branchSeedTokens =
-        opts?.branchSeed === 'add'
-          ? s.meta.branchSeedTokens + actualSeedTokens
-          : actualSeedTokens;
-      this.host.usageSeedCache.delete(sessionId);
-    }
-    if (s.meta.raceHandoverReceipt) {
-      s.meta.raceHandoverReceipt = {
-        ...s.meta.raceHandoverReceipt,
-        channel: 'text',
-        turns: Math.max(0, stats.turns - stats.droppedTurns),
-        chars: s.meta.contextSeed.length,
-        droppedTurns: stats.droppedTurns,
-        truncated: stats.truncated,
-        droppedToolOutputs: stats.droppedToolOutputs,
-        keptToolOutputs: stats.keptToolOutputs,
-        keptSubagentOutputs: stats.keptSubagentOutputs,
-        compactedDiffOutputs: stats.compactedDiffOutputs > 0 ? stats.compactedDiffOutputs : undefined,
-        pending: true,
-      };
-      this.host.forward(sessionId, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
-    }
-    this.host.persistMetas();
-    return { wrote: true, stats, budget };
   }
 
   inheritedBranchTitle(meta: SessionMeta): string {
@@ -1251,11 +1224,23 @@ export class SessionSwitchCoordinator {
         );
       }
     }
+    const forkIdentity =
+      id !== src.meta.id
+        ? { currentSessionId: id, parentSessionId: src.meta.id }
+        : undefined;
     const seed = nativeish
       ? undefined
       : handover.mode === 'keep-prose'
-        ? fitHandoverHistoryForWindow(handoverForEncoding, plan.window, engine).stats
-        : serializeHistoryWithStats(handoverForEncoding, { budget: 'full' });
+        ? fitHandoverHistoryForWindow(
+            handoverForEncoding,
+            plan.window,
+            engine,
+            forkIdentity ? { forkIdentity } : undefined,
+          ).stats
+        : serializeHistoryWithStats(handoverForEncoding, {
+            budget: 'full',
+            ...(forkIdentity ? { forkIdentity } : {}),
+          });
     const seedText = seed?.text ?? '';
     if (handover.mode === 'full' && !nativeish && !textSeedFits(plan.window, seedText, engine)) {
       if (forkedWorktree) {

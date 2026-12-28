@@ -32,26 +32,36 @@ function harness(decision: AntigravityFailoverResult = { kind: 'switch', slot: 2
 }
 
 describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
-  it('无工具调用时换新 conversation 并安全重放原文与附件', async () => {
+  it('无工具调用时换新 conversation 并安全重放原文与附件（已落库才 dropTailUser）', async () => {
     const { host, recovery } = harness();
-    recovery.notePrompt('s', { text: '修复登录', attachments: ['image.png'], effort: 'low' });
+    recovery.notePrompt('s', { text: '修复登录', attachments: ['image.png'], effort: 'low', userMessageId: 'u-1' });
+    recovery.noteUserPersisted('s', 'u-1');
     recovery.observe('s', quotaError);
     recovery.observe('s', quotaEnded);
     await recovery.pending('s');
     expect(host.findFailover).toHaveBeenCalledWith(1, 'gemini-3.8-flash-low', { sessionId: 's' });
-    expect(host.handover).toHaveBeenCalledWith('s', 2, true);
+    expect(host.handover).toHaveBeenCalledWith('s', 2, true, {
+      seedOpts: { targetUserMessageId: 'u-1', failedTurnId: 1 },
+    });
     expect(host.resume).toHaveBeenCalledWith('s', '修复登录', ['image.png'], 'low');
     expect(host.announce).toHaveBeenCalledOnce();
   });
 
   it('工具结果未知时不重放原 prompt，只发送继续且不重复附件', async () => {
     const { host, recovery } = harness();
-    recovery.notePrompt('s', { text: '修改文件', attachments: ['image.png'], effort: 'low' });
+    recovery.notePrompt('s', { text: '修改文件', attachments: ['image.png'], effort: 'low', userMessageId: 'u-2' });
+    recovery.noteUserPersisted('s', 'u-2');
     recovery.observe('s', tool);
     recovery.observe('s', quotaError);
     recovery.observe('s', quotaEnded);
     await recovery.pending('s');
-    expect(host.handover).toHaveBeenCalledWith('s', 2, false);
+    expect(host.handover).toHaveBeenCalledWith('s', 2, false, {
+      seedOpts: {
+        targetUserMessageId: 'u-2',
+        failedTurnId: 1,
+        syntheticOrigin: { messageId: 'u-2', persisted: true, engineText: '修改文件', attachments: ['image.png'] },
+      },
+    });
     expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, 'low');
     expect(host.resume).not.toHaveBeenCalledWith('s', '修改文件', expect.anything(), expect.anything());
   });
@@ -189,20 +199,27 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     host.session = vi.fn(() => ({ slot, modelId: 'gemini-3.8-flash-low' }));
     host.findFailover = vi.fn(async (current): Promise<AntigravityFailoverResult> => ({ kind: 'switch', slot: current === 1 ? 2 : 3 }));
     host.handover = vi.fn(async (_sessionId, next) => { slot = next; });
-    recovery.notePrompt('s', { text: 'first' });
+    recovery.notePrompt('s', { text: 'first', userMessageId: 'u-hop' });
+    recovery.noteUserPersisted('s', 'u-hop');
     recovery.observe('s', quotaError);
     recovery.observe('s', quotaEnded);
     let failures = 0;
     host.resume = vi.fn(async () => {
       if (failures++ > 0) return;
-      recovery.notePrompt('s', { text: 'second' });
+      recovery.notePrompt('s', { text: 'first', dispatchKind: 'recovery-resume' });
       recovery.observe('s', { ...quotaError, turnId: 2 });
       recovery.observe('s', { ...quotaEnded, turnId: 2 });
     });
     await recovery.pending('s');
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(host.findFailover).toHaveBeenCalledTimes(2);
-    expect(host.handover).toHaveBeenNthCalledWith(2, 's', 3, true);
+    expect(host.handover).toHaveBeenNthCalledWith(2, 's', 3, false, {
+      seedOpts: {
+        targetUserMessageId: 'u-hop',
+        failedTurnId: 2,
+        syntheticOrigin: expect.objectContaining({ messageId: 'u-hop', persisted: true, engineText: 'first' }),
+      },
+    });
 
     const cancelled = harness();
     let resolveDecision: ((result: AntigravityFailoverResult) => void) | undefined;
@@ -243,7 +260,8 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
 
   it('官方硬额度按回合 resolvedModel 与显式 reset 进入安全切号判断', async () => {
     const { host, recovery } = harness();
-    recovery.notePrompt('s', { text: 'task' });
+    recovery.notePrompt('s', { text: 'task', userMessageId: 'u-reset' });
+    recovery.noteUserPersisted('s', 'u-reset');
     recovery.observe('s', { type: 'turn.started', turnId: 1 });
     recovery.observe('s', {
       ...quotaError,
@@ -255,7 +273,9 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
       sessionId: 's',
       quotaResetMs: 4_044_000,
     });
-    expect(host.handover).toHaveBeenCalledWith('s', 2, true);
+    expect(host.handover).toHaveBeenCalledWith('s', 2, true, {
+      seedOpts: { targetUserMessageId: 'u-reset', failedTurnId: 1 },
+    });
   });
 
   it('原生 continuation 作废旧恢复且保留新 attempt；恢复器 origin:user 续跑不误判', async () => {
@@ -278,7 +298,12 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     recovery.observe('s', { ...quotaEnded, turnId: 2 });
     decisions[1]?.({ kind: 'switch', slot: 3 });
     await recovery.pending('s');
-    expect(host.handover).toHaveBeenCalledWith('s', 3, false);
+    expect(host.handover).toHaveBeenCalledWith('s', 3, false, {
+      seedOpts: {
+        failedTurnId: 2,
+        syntheticOrigin: { engineText: 'first' },
+      },
+    });
     expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, undefined);
 
     const own = harness();
@@ -311,7 +336,8 @@ describe('AntigravityRecovery · 停止与事件归属', () => {
 
   it('迟到 error 不污染下一回合；compact 状态卡不等于工具已执行', async () => {
     const { host, recovery } = harness();
-    recovery.notePrompt('s', { text: 'first' });
+    recovery.notePrompt('s', { text: 'first', userMessageId: 'u-compact' });
+    recovery.noteUserPersisted('s', 'u-compact');
     recovery.observe('s', { type: 'turn.started', turnId: 1 });
     recovery.observe('s', quotaError);
     recovery.observe('s', { ...quotaEnded, turnId: 2 });
@@ -320,7 +346,9 @@ describe('AntigravityRecovery · 停止与事件归属', () => {
     recovery.observe('s', { type: 'turn.started', turnId: 2 });
     recovery.observe('s', { ...quotaEnded, turnId: 2 });
     await recovery.pending('s');
-    expect(host.handover).toHaveBeenCalledWith('s', 2, true);
+    expect(host.handover).toHaveBeenCalledWith('s', 2, true, {
+      seedOpts: { targetUserMessageId: 'u-compact', failedTurnId: 2 },
+    });
   });
 });
 
@@ -439,7 +467,8 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
         noteModelUnavailable,
       },
     );
-    recovery.notePrompt('s', { text: '继续架构优化', effort: 'xhigh' });
+    recovery.notePrompt('s', { text: '继续架构优化', effort: 'xhigh', userMessageId: 'u-pro' });
+    recovery.noteUserPersisted('s', 'u-pro');
     recovery.observe('s', {
       type: 'error',
       turnId: 1,
@@ -456,7 +485,9 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
       reason: 'model-unavailable',
       sessionId: 's',
     });
-    expect(host.handover).toHaveBeenCalledWith('s', 3, true);
+    expect(host.handover).toHaveBeenCalledWith('s', 3, true, {
+      seedOpts: { targetUserMessageId: 'u-pro', failedTurnId: 1 },
+    });
     expect(host.resume).toHaveBeenCalledWith('s', '继续架构优化', undefined, 'xhigh');
     expect(String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '')).toContain('gemini-4-hydrogen');
 
@@ -592,7 +623,12 @@ describe('AntigravityRecovery · pendingOutcome / isHandovering / activateSlot',
     await recovery.pending('s');
 
     expect(host.findFailover).toHaveBeenCalledWith(7, 'gemini-4-hydrogen', { sessionId: 's' });
-    expect(host.handover).toHaveBeenCalledWith('s', 8, false);
+    expect(host.handover).toHaveBeenCalledWith('s', 8, false, {
+      seedOpts: {
+        failedTurnId: 3,
+        syntheticOrigin: { engineText: '继续', turnId: 3 },
+      },
+    });
     expect(host.resume).toHaveBeenCalledWith('s', '继续', undefined, 'xhigh');
     expect(host.announce).toHaveBeenCalledOnce();
 
@@ -1012,7 +1048,9 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     recovery.observe('s-ctx', { ...quotaEnded, turnId: 3 });
     await recovery.pending('s-ctx');
     expect(host.findFailover).toHaveBeenCalledTimes(1);
-    expect(host.handover).toHaveBeenCalledWith('s-ctx', 2, true);
+    expect(host.handover).toHaveBeenCalledWith('s-ctx', 2, false, {
+      seedOpts: { failedTurnId: 3 },
+    });
 
     // 5) Cron 之后用户发起 noteGoal 同样清除旧 Cron 标记
     recovery.notePrompt('s-ctx', { text: 'cron again', unattendedAuto: true });
@@ -1158,5 +1196,121 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
       expect(postTool.host.resume).toHaveBeenCalled();
     });
     expect(vi.mocked(postTool.host.resume).mock.calls[0]).toHaveLength(5);
+  });
+
+  it('未落库 ReturnScheduler 连续两跳无工具重放原任务且不重复注入 syntheticOrigin；pre-tool steer / preAnnouncedTail / clearRetryRetainedAttempt / goalObjective 均闭合', async () => {
+    const toolless = harness();
+    let slot: 1 | 2 | 3 = 1;
+    toolless.host.session = vi.fn(() => ({ slot, modelId: 'gemini-4-hydrogen' }));
+    toolless.host.findFailover = vi.fn(async (current) => ({ kind: 'switch' as const, slot: (current === 1 ? 2 : 3) as 2 | 3 }));
+    toolless.host.handover = vi.fn(async (_sid, next) => { slot = next as 1 | 2 | 3; });
+    toolless.recovery.notePrompt('s-ret', { text: 'R1_ORIGINAL_RETURN_BODY' });
+    // 首跳无工具准备活体重放原文，currentSeedOrigin 必须返回 undefined，避免 shrink 双重注入。
+    expect(toolless.recovery.currentSeedOrigin('s-ret')).toBeUndefined();
+    toolless.recovery.observe('s-ret', { type: 'turn.started', turnId: 10 });
+    toolless.recovery.observe('s-ret', { ...quotaError, turnId: 10 });
+    toolless.recovery.observe('s-ret', { ...quotaEnded, turnId: 10 });
+    let hop = 0;
+    toolless.host.resume = vi.fn(async () => {
+      if (hop++ > 0) return;
+      toolless.recovery.notePrompt('s-ret', { text: 'R1_ORIGINAL_RETURN_BODY', dispatchKind: 'recovery-resume' });
+      toolless.recovery.observe('s-ret', { type: 'turn.started', turnId: 11 });
+      toolless.recovery.observe('s-ret', { ...quotaError, turnId: 11 });
+      toolless.recovery.observe('s-ret', { ...quotaEnded, turnId: 11 });
+    });
+    await toolless.recovery.pending('s-ret');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(toolless.host.resume).toHaveBeenNthCalledWith(1, 's-ret', 'R1_ORIGINAL_RETURN_BODY', undefined, undefined);
+    expect(toolless.host.resume).toHaveBeenNthCalledWith(2, 's-ret', 'R1_ORIGINAL_RETURN_BODY', undefined, undefined);
+    expect(toolless.host.handover).toHaveBeenNthCalledWith(1, 's-ret', 2, false, { seedOpts: { failedTurnId: 10 } });
+    expect(toolless.host.handover).toHaveBeenNthCalledWith(2, 's-ret', 3, false, { seedOpts: { failedTurnId: 11 } });
+
+    // 未落库且未调工具的 steer：第 2 跳必须重放 steer 新正文与新附件，不得回滚到旧任务
+    const steerHop = harness();
+    let steerSlot: 1 | 2 | 3 = 1;
+    steerHop.host.session = vi.fn(() => ({ slot: steerSlot, modelId: 'gemini-4-hydrogen' }));
+    steerHop.host.findFailover = vi.fn(async (current) => ({ kind: 'switch' as const, slot: (current === 1 ? 2 : 3) as 2 | 3 }));
+    steerHop.host.handover = vi.fn(async (_sid, next) => { steerSlot = next as 1 | 2 | 3; });
+    steerHop.recovery.notePrompt('s-st', { text: 'Task A' });
+    steerHop.recovery.noteSteer('s-st', 'Actually do B', ['b.png']);
+    steerHop.recovery.observe('s-st', { type: 'turn.started', turnId: 1 });
+    steerHop.recovery.observe('s-st', { ...quotaError, turnId: 1 });
+    steerHop.recovery.observe('s-st', { ...quotaEnded, turnId: 1 });
+    let sHop = 0;
+    steerHop.host.resume = vi.fn(async () => {
+      if (sHop++ > 0) return;
+      steerHop.recovery.notePrompt('s-st', { text: 'Actually do B', attachments: ['b.png'], dispatchKind: 'recovery-resume' });
+      steerHop.recovery.observe('s-st', { type: 'turn.started', turnId: 2 });
+      steerHop.recovery.observe('s-st', { ...quotaError, turnId: 2 });
+      steerHop.recovery.observe('s-st', { ...quotaEnded, turnId: 2 });
+    });
+    await steerHop.recovery.pending('s-st');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(steerHop.host.resume).toHaveBeenNthCalledWith(2, 's-st', 'Actually do B', ['b.png'], undefined);
+
+    // 赛马 preAnnouncedTail 无工具连跳：两跳均保持 canDropTail=true + dropPreAnnouncedTail=true，绝不注入 syntheticOrigin
+    const preHop = harness();
+    let preSlot: 1 | 2 | 3 = 1;
+    preHop.host.session = vi.fn(() => ({ slot: preSlot, modelId: 'gemini-4-hydrogen' }));
+    preHop.host.findFailover = vi.fn(async (current) => ({ kind: 'switch' as const, slot: (current === 1 ? 2 : 3) as 2 | 3 }));
+    preHop.host.handover = vi.fn(async (_sid, next) => { preSlot = next as 1 | 2 | 3; });
+    preHop.recovery.notePrompt('s-pre-race', { text: 'RACE_TASK', preAnnouncedTail: true });
+    preHop.recovery.observe('s-pre-race', { type: 'turn.started', turnId: 1 });
+    preHop.recovery.observe('s-pre-race', { ...quotaError, turnId: 1 });
+    preHop.recovery.observe('s-pre-race', { ...quotaEnded, turnId: 1 });
+    let pHop = 0;
+    preHop.host.resume = vi.fn(async () => {
+      if (pHop++ > 0) return;
+      preHop.recovery.notePrompt('s-pre-race', { text: 'RACE_TASK', dispatchKind: 'recovery-resume' });
+      preHop.recovery.observe('s-pre-race', { type: 'turn.started', turnId: 2 });
+      preHop.recovery.observe('s-pre-race', { ...quotaError, turnId: 2 });
+      preHop.recovery.observe('s-pre-race', { ...quotaEnded, turnId: 2 });
+    });
+    await preHop.recovery.pending('s-pre-race');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(preHop.host.handover).toHaveBeenNthCalledWith(1, 's-pre-race', 2, true, {
+      seedOpts: { failedTurnId: 1, dropPreAnnouncedTail: true },
+    });
+    expect(preHop.host.handover).toHaveBeenNthCalledWith(2, 's-pre-race', 3, true, {
+      seedOpts: { failedTurnId: 2, dropPreAnnouncedTail: true },
+    });
+
+    // 瞬时重试链：hasActiveRetry=true 时保留 origin；若取消重试则 clearRetryRetainedAttempt 清除陈旧 origin；goalObjective 被 transient-retry 保留
+    const retry = harness({ kind: 'switch', slot: 2 }, { hasActiveRetry: () => true });
+    retry.recovery.notePrompt('s-retry', { text: 'R1_BEFORE_RETRY' });
+    retry.recovery.observe('s-retry', { type: 'turn.started', turnId: 5 });
+    retry.recovery.observe('s-retry', { type: 'error', turnId: 5, source: 'provider', message: '503', transient: true });
+    retry.recovery.observe('s-retry', { type: 'turn.ended', turnId: 5, stopReason: 'error' });
+    retry.recovery.notePrompt('s-retry', { text: '继续', dispatchKind: 'transient-retry' });
+    retry.recovery.observe('s-retry', { type: 'turn.started', turnId: 6 });
+    retry.recovery.observe('s-retry', { ...quotaError, turnId: 6 });
+    retry.recovery.observe('s-retry', { ...quotaEnded, turnId: 6 });
+    await retry.recovery.pending('s-retry');
+    expect(retry.host.resume).toHaveBeenCalledWith('s-retry', 'R1_BEFORE_RETRY', undefined, undefined);
+    expect(retry.host.handover).toHaveBeenCalledWith('s-retry', 2, false, { seedOpts: { failedTurnId: 6 } });
+
+    const stale = harness({ kind: 'switch', slot: 2 }, { hasActiveRetry: () => true });
+    stale.recovery.notePrompt('s-stale', { text: 'OLD_TASK_1' });
+    stale.recovery.observe('s-stale', { type: 'turn.started', turnId: 1 });
+    stale.recovery.observe('s-stale', { type: 'error', turnId: 1, source: 'provider', message: '503', transient: true });
+    stale.recovery.observe('s-stale', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    stale.recovery.clearRetryRetainedAttempt('s-stale');
+    stale.recovery.observe('s-stale', { type: 'turn.started', turnId: 2 });
+    stale.recovery.observe('s-stale', { ...quotaError, turnId: 2 });
+    stale.recovery.observe('s-stale', { ...quotaEnded, turnId: 2 });
+    await stale.recovery.pending('s-stale');
+    expect(stale.host.resume).toHaveBeenCalledWith('s-stale', '继续', undefined, undefined);
+
+    const goalRetry = harness({ kind: 'switch', slot: 2 }, { hasActiveRetry: () => true });
+    goalRetry.recovery.noteGoal('s-goal-r', 'ship goal', ['spec.pdf']);
+    goalRetry.recovery.observe('s-goal-r', { type: 'turn.started', turnId: 1 });
+    goalRetry.recovery.observe('s-goal-r', { type: 'error', turnId: 1, source: 'provider', message: '503', transient: true });
+    goalRetry.recovery.observe('s-goal-r', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    goalRetry.recovery.notePrompt('s-goal-r', { text: '继续', dispatchKind: 'transient-retry' });
+    goalRetry.recovery.observe('s-goal-r', { type: 'turn.started', turnId: 2 });
+    goalRetry.recovery.observe('s-goal-r', { ...quotaError, turnId: 2 });
+    goalRetry.recovery.observe('s-goal-r', { ...quotaEnded, turnId: 2 });
+    await goalRetry.recovery.pending('s-goal-r');
+    expect(goalRetry.host.resumeGoal).toHaveBeenCalledWith('s-goal-r', 'ship goal', ['spec.pdf']);
   });
 });

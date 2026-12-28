@@ -85,7 +85,12 @@ export function stripPriorHistorySeed(seed: string | undefined): string | undefi
   if (!seed || !seed.includes('<history>')) return seed;
   const idxZh = seed.lastIndexOf(HISTORY_SEED_CLOSER_ZH);
   const idxEn = seed.lastIndexOf(HISTORY_SEED_CLOSER_EN);
-  if (idxZh < 0 && idxEn < 0) return seed;
+  if (idxZh < 0 && idxEn < 0) {
+    const closeTag = seed.lastIndexOf('</history>');
+    if (closeTag < 0) return undefined;
+    const afterTag = seed.slice(closeTag + '</history>'.length).trim();
+    return afterTag.length > 0 ? afterTag : undefined;
+  }
   const end = idxEn > idxZh ? idxEn + HISTORY_SEED_CLOSER_EN.length : idxZh + HISTORY_SEED_CLOSER_ZH.length;
   const rest = seed.slice(end).trim();
   return rest.length > 0 ? rest : undefined;

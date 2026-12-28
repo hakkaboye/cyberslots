@@ -60,6 +60,7 @@ import {
   jsonStringPayloadBytes,
   serializeHistoryFitted,
   serializeHistoryWithStats,
+  type SeedForkIdentity,
   type SeedStats,
 } from './historySeed';
 import { enginePlugin } from './plugins';
@@ -499,6 +500,8 @@ function splitLeadingCompactionSummary(
 export interface SerializeHandoverOptions {
   /** 可选 UTF-8 JSON 字符串内容字节硬上限（不含外层双引号），供按字节限帧且出站不分片的引擎（如 omp 1MiB）钳制。 */
   maxJsonBytes?: number;
+  /** 可选：fork/派生会话身份边界（有效且两者不同时写入种子头部）。 */
+  forkIdentity?: SeedForkIdentity;
 }
 
 /** 按引擎物理单帧 UTF-8 字节预算收口 `serializeHandoverHistory`，消除调用点重复的预算推导分支。 */
@@ -513,7 +516,14 @@ export function serializeHandoverForEngine(
     opts?.maxJsonBytes !== undefined && engineByteBudget !== undefined
       ? Math.min(opts.maxJsonBytes, engineByteBudget)
       : (opts?.maxJsonBytes ?? engineByteBudget);
-  return serializeHandoverHistory(messages, budgetChars, maxJsonBytes !== undefined ? { maxJsonBytes } : undefined);
+  const passOpts: SerializeHandoverOptions | undefined =
+    maxJsonBytes !== undefined || opts?.forkIdentity
+      ? {
+          ...(maxJsonBytes !== undefined ? { maxJsonBytes } : {}),
+          ...(opts?.forkIdentity ? { forkIdentity: opts.forkIdentity } : {}),
+        }
+      : undefined;
+  return serializeHandoverHistory(messages, budgetChars, passOpts);
 }
 
 function emptySeedStats(res: SeedStats): SeedStats {
@@ -563,12 +573,17 @@ export function clipSeedToJsonBytes(seed: string, maxJsonBytes: number): string 
   return '';
 }
 
+/** 只读诊断计数：供单测确认字节硬切兜底确实被命中。 */
+export const handoverFitDiagnostics = { byteClipFallbacks: 0 };
+
 function fitHistorySegmentToLimits(
   messages: UnifiedMessage[],
   budgetChars: number,
   maxJsonBytes?: number,
+  forkIdentity?: SeedForkIdentity,
 ): SeedStats {
-  const initial = serializeHistoryFitted(messages, budgetChars);
+  const fitOpts = forkIdentity ? { forkIdentity } : undefined;
+  const initial = serializeHistoryFitted(messages, budgetChars, fitOpts);
   // 剩余预算小于 `<history>` 信封固定开销时，不返回超限空信封，严守 budgetChars（含 Antigravity 57.6k 硬限）。
   if (initial.text.length > budgetChars) return emptySeedStats(initial);
   if (maxJsonBytes === undefined || !initial.text || jsonStringPayloadBytes(initial.text) <= maxJsonBytes) {
@@ -588,12 +603,27 @@ function fitHistorySegmentToLimits(
       Math.max(1, Math.floor((baseChars * maxJsonBytes * 0.96) / actualBytes)),
     );
     curBudget = nextBudget;
-    const next = serializeHistoryFitted(messages, curBudget);
+    const next = serializeHistoryFitted(messages, curBudget, fitOpts);
     if (next.text.length > budgetChars) return emptySeedStats(initial);
     if (!next.text) return next;
     if (jsonStringPayloadBytes(next.text) <= maxJsonBytes) return next;
     if (next.text.length >= prevLen) break;
     cur = next;
+  }
+  // 8 轮启发式因密度上升未收敛时，退回字节级硬切兜底，避免可交付种子整段返空。
+  const clipped = clipSeedToJsonBytes(cur.text, maxJsonBytes);
+  if (clipped && clipped.length <= budgetChars && jsonStringPayloadBytes(clipped) <= maxJsonBytes) {
+    handoverFitDiagnostics.byteClipFallbacks += 1;
+    return {
+      text: clipped,
+      turns: cur.turns,
+      droppedTurns: cur.droppedTurns,
+      truncated: true,
+      keptToolOutputs: 0,
+      droppedToolOutputs: cur.keptToolOutputs + cur.droppedToolOutputs,
+      keptSubagentOutputs: 0,
+      compactedDiffOutputs: 0,
+    };
   }
   return emptySeedStats(initial);
 }
@@ -605,11 +635,15 @@ export function serializeHandoverHistory(
 ): SeedStats {
   const messages = projectHistoryForHandover(rawMessages);
   const maxJsonBytes = opts?.maxJsonBytes;
+  const forkIdentity = opts?.forkIdentity;
   const split = splitLeadingCompactionSummary(messages);
   if (!split) {
-    return fitHistorySegmentToLimits(messages, budgetChars, maxJsonBytes);
+    return fitHistorySegmentToLimits(messages, budgetChars, maxJsonBytes, forkIdentity);
   }
-  const pinned = serializeHistoryWithStats(split.pinned, { budget: 'full' });
+  const pinned = serializeHistoryWithStats(split.pinned, {
+    budget: 'full',
+    ...(forkIdentity ? { forkIdentity } : {}),
+  });
   const restUserTurns = split.rest.filter((m) => m.kind === 'user').length;
   const pinnedBytes = maxJsonBytes !== undefined ? jsonStringPayloadBytes(pinned.text) : 0;
   // 钉住摘要轮自身就超过字符/UTF-8 字节上限时必须硬截断，避免突破协议硬限或导致收缩循环空转；
@@ -708,6 +742,8 @@ const TOKENS_PER_INLINED_IMAGE = 1_600;
 export interface FitHandoverOptions {
   /** 最终会与拟合种子通过 `joinSeed` 拼接的前置/后置文本（如隔离注记、初始系统提示）；预留其字符与 token 开销以防二次拼接顶破双闸。 */
   extraText?: string;
+  /** 可选：fork/派生会话身份边界（有效且两者不同时写入种子头部）。 */
+  forkIdentity?: SeedForkIdentity;
 }
 
 export function fitHandoverHistoryForWindow(
@@ -747,7 +783,12 @@ export function fitHandoverHistoryForWindow(
   const tokenBudget = rawTokenBudget - extraTokens;
   const charCap = rawCharCap - extraChars;
   const serializeOpts: SerializeHandoverOptions | undefined =
-    rawByteCap !== undefined ? { maxJsonBytes: rawByteCap - extraJsonBytes } : undefined;
+    rawByteCap !== undefined || opts?.forkIdentity
+      ? {
+          ...(rawByteCap !== undefined ? { maxJsonBytes: rawByteCap - extraJsonBytes } : {}),
+          ...(opts?.forkIdentity ? { forkIdentity: opts.forkIdentity } : {}),
+        }
+      : undefined;
   const usableTokens = windowTokens && windowTokens > 0 ? Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)) : 0;
   // 窗口未知或极小（落 40k 声明地板）：直接使用地板字符上限（扣除附注预留），确保与 UI 披露的保守预算一致。
   if (usableTokens <= SEED_MAX_CHARS) {
@@ -755,7 +796,10 @@ export function fitHandoverHistoryForWindow(
     return { stats, budgetChars: charCap, estTokens: estimateSeedTokens(stats.text) };
   }
 
-  const fullText = serializeHistoryWithStats(messages, { budget: 'full' }).text;
+  const fullText = serializeHistoryWithStats(messages, {
+    budget: 'full',
+    ...(opts?.forkIdentity ? { forkIdentity: opts.forkIdentity } : {}),
+  }).text;
   const fullChars = fullText.length;
   const fullTokens = estimateSeedTokens(fullText);
   const derived =
@@ -928,6 +972,8 @@ export interface SwitchMeasurementInput {
   nativeCapable: boolean;
   targetModelIssue: EngineSwitchPlan['targetModelIssue'];
   lookupSession?: SessionMetaLookup;
+  /** 可选：预检阶段使用的占位 fork 身份，保持与 `forkToEngineInner` 文本种子开销一致。 */
+  forkIdentity?: SeedForkIdentity;
 }
 
 export interface SwitchMeasurementResult {
@@ -939,7 +985,7 @@ export interface SwitchMeasurementResult {
 
 /** 切引擎纯测量（统一承接压缩历史切片 + 文本种子与原生转录双通道窗口判定）。 */
 export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeasurementResult {
-  const { srcMeta, history, engine, targetModel, window, nativeCapable, targetModelIssue, lookupSession } = input;
+  const { srcMeta, history, engine, targetModel, window, nativeCapable, targetModelIssue, lookupSession, forkIdentity } = input;
   const overflowCompactable = nativeCapable && engineSupportsOverflowCompact(engine);
   if (!history.length) {
     return {
@@ -965,7 +1011,10 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
   const projectedHistory = projectHistoryForHandover(history);
   const resolved = resolveCompactedHistorySync(srcMeta, projectedHistory, lookupSession);
   const effectiveHistory = resolved.messages;
-  const measured = serializeHistoryWithStats(effectiveHistory, { budget: 'full' });
+  const measured = serializeHistoryWithStats(effectiveHistory, {
+    budget: 'full',
+    ...(forkIdentity ? { forkIdentity } : {}),
+  });
   const seedChars = effectiveHistory.length ? measured.text.length : 0;
   const textEstTokens = effectiveHistory.length ? estimateSeedTokens(measured.text) : 0;
   const nativeEstTokens = nativeCapable ? estimateNativeTranscriptTokens(effectiveHistory, engine) : 0;

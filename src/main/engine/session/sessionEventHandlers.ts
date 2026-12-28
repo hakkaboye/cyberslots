@@ -13,7 +13,10 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { canonicalWorkspaceRoot, isSameWorkspacePath, workspacePathKey } from '../../workspace/workspacePaths';
 import { asContextWindowAware } from '../EngineAdapter';
+import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { serializeHandoverForEngine } from '../compactionHistory';
+import { forkIdentityForMeta } from '../historySeed';
+import { injectSyntheticOriginForSeed } from './sessionSeedShrink';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from '../contextOverflowError';
 import {
   commandMayWrite,
@@ -710,10 +713,15 @@ function applyContextLostEvent(
       typeof host.messageStore?.getHydratedSync === 'function'
         ? host.messageStore.getHydratedSync(s.meta.id, (m) => isUnfinishedSubagentCard(m))
         : host.getMessages(s.meta.id);
+    const effective = projectHistoryForHandover(
+      injectSyntheticOriginForSeed(seedMessages, host.currentSeedOrigin?.(s.meta.id)),
+    );
+    const forkIdentity = forkIdentityForMeta(s.meta);
     const seed = serializeHandoverForEngine(
       s.meta.engine,
-      seedMessages,
+      effective,
       host.replaySeedBudgetForSync(s.meta.id),
+      forkIdentity ? { forkIdentity } : undefined,
     ).text;
     s.meta.contextSeed = seed;
     host.persistMetas();

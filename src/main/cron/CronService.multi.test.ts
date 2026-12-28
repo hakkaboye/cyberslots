@@ -842,7 +842,7 @@ describe('CronService 多目标批量任务', () => {
     release();
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     // 后派发的 s2 仍用起跑时快照的 prompt，编辑下次触发才生效。
-    expect(sessions.prompt).toHaveBeenNthCalledWith(2, 's2', '干活', undefined, undefined, undefined, 'auto');
+    expect(sessions.prompt).toHaveBeenNthCalledWith(2, 's2', '干活', undefined, undefined, expect.any(String), 'auto');
   });
 
   it('stopOnError 中止后：执行中追加的 pending 项同样不再派发', async () => {
@@ -889,7 +889,7 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(sessions.prompt).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(sessions.enqueueCron).toHaveBeenCalledTimes(1));
 
-    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'cron');
     expect(sessions.enqueueCron).toHaveBeenCalledWith('s2', '干活', undefined, '批量');
 
     emit('s2', { type: 'turn.started', turnId: 4 } as EngineEvent);
@@ -900,7 +900,7 @@ describe('CronService 多目标批量任务', () => {
     sessions.prompt.mockClear();
     svc.runNow('t-sched', ['s1']);
     await vi.waitFor(() => expect(sessions.prompt).toHaveBeenCalledTimes(1));
-    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
+    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'auto');
   });
 
   it('无头自动任务新建 Antigravity 会话时显式开启开局账号调度（scheduleAntigravitySlot: true）', async () => {

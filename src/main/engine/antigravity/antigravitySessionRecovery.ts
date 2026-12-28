@@ -2,7 +2,11 @@ import { antigravityAccountPoolSupported, type AntigravityAccountSlotId } from '
 import type { SessionMeta } from '@shared/types';
 
 import type { AntigravityActiveSessionHint, AntigravityRecoveryPoolPort } from '../../providers/antigravity/ports';
-import { AntigravityRecovery, type AntigravityRecoveryReplayExtras } from './antigravityRecovery';
+import {
+  AntigravityRecovery,
+  type AntigravityHandoverSeedOptions,
+  type AntigravityRecoveryReplayExtras,
+} from './antigravityRecovery';
 
 export function createAntigravitySessionRecovery(deps: {
   accountPool: AntigravityRecoveryPoolPort;
@@ -12,8 +16,9 @@ export function createAntigravitySessionRecovery(deps: {
     sessionId: string,
     slot: AntigravityAccountSlotId,
     replayOriginal: boolean,
-    options?: { activateSlot?: boolean; skipSeed?: boolean },
+    options?: { activateSlot?: boolean; skipSeed?: boolean; seedOpts?: AntigravityHandoverSeedOptions },
   ) => Promise<void>;
+  hasActiveRetry?: (sessionId: string) => boolean;
   announce: (sessionId: string, text: string) => Promise<void>;
   resume: (
     sessionId: string,
@@ -95,6 +100,7 @@ export function createAntigravitySessionRecovery(deps: {
       deps.accountPool.activateSlot(slot);
     },
     handover: (sessionId, slot, replayOriginal, options) => deps.handover(sessionId, slot, replayOriginal, options),
+    ...(deps.hasActiveRetry ? { hasActiveRetry: deps.hasActiveRetry } : {}),
     announce: deps.announce,
     resume: deps.resume,
     resumeGoal: deps.resumeGoal,

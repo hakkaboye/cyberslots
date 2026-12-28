@@ -171,6 +171,10 @@ export class SessionRetryRouter {
         if (reason === 'user-cancel') {
           this.host.commandCausality?.settleDispatched(sessionId, 'cancelled');
         }
+        // 仅在显式 user-cancel / closed 终态清理重试保活的 Attempt；engine-resumed（引擎自起接续）与运行中 superseded 仍需保留给后续 observeAgyRecovery。
+        if (reason === 'user-cancel' || reason === 'closed') {
+          this.host.clearRetryRetainedAgyAttempt?.(sessionId);
+        }
       },
       onRecovered: (record) => {
         log.info('session', 'turn retry recovered', {
@@ -282,7 +286,10 @@ export class SessionRetryRouter {
         s.meta.effort,
         undefined,
         retry.unattendedAuto ? 'cron' : 'auto',
-        retry.retryDisplayText ? { displayText: retry.retryDisplayText } : undefined,
+        {
+          ...(retry.retryDisplayText ? { displayText: retry.retryDisplayText } : {}),
+          dispatchKind: 'transient-retry',
+        },
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

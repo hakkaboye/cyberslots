@@ -407,4 +407,54 @@ describe('SessionManager S2/S3/S4/S5 seams', () => {
     expect(seam.sessions.get(meta.id)?.closedByUser).toBe(false);
     await sm.disposeAll();
   });
+
+  it('S9: IPC.engineEvent 出口过滤 XAgent 子会话信封（含 delete 后 16ms 尾批、绝不发空数组），local subscribe 仍收到事件', async () => {
+    const sm = makeSM();
+    const sent: Array<{ channel: string; payload: unknown }> = [];
+    sm.attach({
+      isDestroyed: () => false,
+      send: (channel: string, payload: unknown) => {
+        sent.push({ channel, payload });
+      },
+    });
+
+    const parent = await sm.create({ engine: 'codex', cwd: state.dir, title: 'Parent' });
+    const child = await sm.create({
+      engine: 'antigravity',
+      cwd: state.dir,
+      title: 'Child',
+      derivedKind: 'xagent',
+      parentSessionId: parent.id,
+    });
+    const localChildEvents: EngineEvent[] = [];
+    sm.subscribe(child.id, (ev) => localChildEvents.push(ev));
+
+    const seam = sessionManagerSeam(sm);
+    sent.length = 0;
+
+    // 1) 同批混发子会话与父会话事件：target.send 仅放行父会话
+    seam.onEngineEvent(child.id, { type: 'text.delta', turnId: 1, text: 'secret child delta' });
+    seam.onEngineEvent(parent.id, { type: 'text.delta', turnId: 1, text: 'visible parent delta' });
+    sm.flushBatchNow();
+
+    expect(localChildEvents.some((e) => e.type === 'text.delta')).toBe(true);
+    const batchPayloads = sent.flatMap((call) => (Array.isArray(call.payload) ? call.payload : [call.payload])) as Array<{ sessionId?: string }>;
+    expect(batchPayloads.some((env) => env.sessionId === child.id)).toBe(false);
+    expect(batchPayloads.some((env) => env.sessionId === parent.id)).toBe(true);
+
+    // 2) 子会话独有事件后立即 delete（16ms 尾批内 meta 已删）：绝不泄漏到桌面且绝不发 []
+    sent.length = 0;
+    seam.onEngineEvent(child.id, { type: 'text.delta', turnId: 1, text: 'tail before delete' });
+    await sm.delete(child.id);
+    sm.flushBatchNow();
+
+    for (const call of sent) {
+      if (Array.isArray(call.payload)) {
+        expect(call.payload.length).toBeGreaterThan(0);
+        expect((call.payload as Array<{ sessionId?: string }>).some((env) => env.sessionId === child.id)).toBe(false);
+      } else {
+        expect((call.payload as { sessionId?: string }).sessionId).not.toBe(child.id);
+      }
+    }
+  });
 });

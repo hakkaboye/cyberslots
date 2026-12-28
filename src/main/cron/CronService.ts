@@ -704,7 +704,6 @@ export class CronService {
           // 定时任务直发不经渲染层 sendPromptTo：绑定的新会话（默认标题）也要
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
           this.autoTitleFirstPrompt(singleBound, task.prompt);
-          this.sessions.announceUser(singleBound, task.prompt, task.attachments);
           const boundEffort = task.effort
             ? (this.sessions.clampAntigravityEffortForSession?.(singleBound, task.effort) ?? task.effort)
             : undefined;
@@ -713,7 +712,7 @@ export class CronService {
             task.prompt,
             task.attachments,
             boundEffort,
-            undefined,
+            randomUUID(),
             opts.manual ? 'auto' : 'cron',
           );
           // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
@@ -746,14 +745,12 @@ export class CronService {
       this.current(task).lastSessionId = meta.id;
       runSessionId = meta.id;
       fired = true;
-      // Echo the prompt so the session transcript shows what was asked.
-      this.sessions.announceUser(meta.id, task.prompt, task.attachments);
       const delivery = await this.sessions.prompt(
         meta.id,
         task.prompt,
         task.attachments,
         task.effort ? (meta.effort ?? task.effort) : undefined,
-        undefined,
+        randomUUID(),
         opts.manual ? 'auto' : 'cron',
       );
       // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
@@ -1052,11 +1049,10 @@ export class CronService {
     }
   }
 
-  /** 空闲直发：announceUser + prompt（手动触发走 'auto'，定时触发走 'cron'）；与单绑路径同口径。 */
+  /** 空闲直发：统一经 prompt 落库（手动触发走 'auto'，定时触发走 'cron'）；与单绑路径同口径。 */
   private async dispatchToSession(task: CronTask, runRec: CronRun, item: CronRunItem): Promise<void> {
     this.setItem(runRec, item, 'running', { startedAt: Date.now() });
     this.autoTitleFirstPrompt(item.sessionId, task.prompt);
-    this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
     const itemEffort = task.effort
       ? (this.sessions.clampAntigravityEffortForSession?.(item.sessionId, task.effort) ?? task.effort)
       : undefined;
@@ -1065,7 +1061,7 @@ export class CronService {
       task.prompt,
       task.attachments,
       itemEffort,
-      undefined,
+      randomUUID(),
       runRec.trigger === 'manual' ? 'auto' : 'cron',
     );
     // 投递期被中止（用户点停止 / 会话被关 / 引擎重置）时引擎**必然没跑**：

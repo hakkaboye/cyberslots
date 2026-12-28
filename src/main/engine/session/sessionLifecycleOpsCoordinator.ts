@@ -26,6 +26,7 @@ import type {
   SessionWorktree,
   UnifiedMessage,
 } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
 import { planModeSupported } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import type {
@@ -53,6 +54,7 @@ import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/wor
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverForEngine } from '../compactionHistory';
+import { forkIdentityForMeta } from '../historySeed';
 import type { MessageStore } from '../messageStore';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
@@ -74,12 +76,12 @@ import {
   runWithWorktreeBusySet,
 } from './sessionAccessGuard';
 import { createChangesListFlightGate } from './changesListFlightGate';
-import { runGuardedHistoricalRecovery } from './historicalRecoveryGate';
+import { awaitIdleHostHistoricalRecovery, runGuardedHistoricalRecovery } from './historicalRecoveryGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
 import type { SessionQueueCoordinator } from './sessionQueueCoordinator';
 import type { LiveSession, RenderTarget } from './sessionTypes';
-import { runSessionTurnChanges, runSessionTurnFileDiff } from './turnChangesOps';
+import { runSessionTurnChanges, runSessionTurnChangesSummary, runSessionTurnFileDiff } from './turnChangesOps';
 import { extractUsageRows } from './sessionUsageLedgerCoordinator';
 
 export interface LifecycleOpsHost {
@@ -144,11 +146,12 @@ export interface LifecycleOpsHost {
         | 'getHistoricalRecoveryWatermark'
         | 'setHistoricalRecoveryWatermark'
         | 'turnChanges'
+        | 'turnChangesSummary'
         | 'turnFileDiff'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
-  readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'>;
+  readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'> & Partial<Pick<UsageLedger, 'append' | 'entries'>>;
   readonly usageLedger: Pick<UsageLedger, 'append'>;
   readonly closingSessions: Set<string>;
   readonly closingInFlight: Map<string, Promise<void>>;
@@ -237,6 +240,7 @@ export interface LifecycleOpsHost {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
   dropUsageRowCacheEntry: (sessionId: string) => void;
   dropSearchIndex: (sessionId: string) => void;
@@ -529,7 +533,7 @@ export class SessionLifecycleOpsCoordinator {
       slotEfforts && slotEfforts.efforts.length > 0
         ? clampAntigravityEffort(initialEffort, slotEfforts.efforts, slotEfforts.defaultEffort)
         : initialEffort;
-    const initialState = resolveCreateSessionInitialState(req.engine, modelId, effectiveEffort);
+    const initialState = resolveCreateSessionInitialState(req.engine, modelId, effectiveEffort, customAcpProfile);
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -700,6 +704,24 @@ export class SessionLifecycleOpsCoordinator {
     });
     this.recoveringChangeSessions.set(sessionId, task);
     return task;
+  }
+
+  /** 主动调度并等待指定宿主会话的历史补账落定（零新增 AST 分支，委托 historicalRecoveryGate）。 */
+  awaitChangeRecovery(sessionId: string): Promise<void> {
+    return awaitIdleHostHistoricalRecovery(
+      sessionId,
+      (id) => this.idleChangeSession(id),
+      (id, cwd) => this.recoverHistoricalChanges(id, cwd),
+      (id, meta) => this.recoverLinkedDerivedChanges(id, meta),
+      (id) => this.recoveringChangeSessions.get(id),
+      (hostId) => this.host.changes.linkedSessionIds?.(hostId) ?? [],
+      (id) => this.host.recoveredChangeSessions.has(id),
+      {
+        getSession: (id) => this.host.sessions.get(id),
+        effectiveWorkspaceRoots: (meta) => this.host.effectiveWorkspaceRoots(meta),
+        sameWorkspacePath: isSameWorkspacePath,
+      },
+    );
   }
 
   private scheduleHistoricalRecovery(sessionId: string, meta: SessionMeta): void {
@@ -1119,6 +1141,10 @@ export class SessionLifecycleOpsCoordinator {
     return runSessionTurnChanges(this.host, sessionId, messageId);
   }
 
+  turnChangesSummary(sessionId: string) {
+    return runSessionTurnChangesSummary(this.host, sessionId);
+  }
+
   turnFileDiff(sessionId: string, messageId: string, path: string) {
     return runSessionTurnFileDiff(this.host, sessionId, messageId, path);
   }
@@ -1186,7 +1212,12 @@ export class SessionLifecycleOpsCoordinator {
         idx,
         s.meta.engine,
         s.meta.createdAt,
-      );
+        s.meta.derivedKind === 'xagent',
+      ).map((r) => (
+        isCustomAcpEngine(r.engine || s.meta.engine) && s.meta.customAcpEngineId && !r.customAcpEngineId
+          ? { ...r, customAcpEngineId: s.meta.customAcpEngineId }
+          : r
+      ));
       if (removedUsageRows.length > 0) {
         await this.host.usageRollbackLedger.append(sessionId, s.meta.engine, removedUsageRows, {
           merge: true,
@@ -1231,9 +1262,15 @@ export class SessionLifecycleOpsCoordinator {
         truncated.length > 0 && typeof this.host.messageStore?.hydrateMessagesSync === 'function'
           ? this.host.messageStore.hydrateMessagesSync(sessionId, truncated, (m) => isUnfinishedSubagentCard(m))
           : truncated;
+      const forkIdentity = forkIdentityForMeta(s.meta);
       const replaySeed =
         replaySource.length > 0
-          ? serializeHandoverForEngine(s.meta.engine, replaySource, this.host.replaySeedBudgetForSync(sessionId)).text
+          ? serializeHandoverForEngine(
+              s.meta.engine,
+              replaySource,
+              this.host.replaySeedBudgetForSync(sessionId),
+              forkIdentity ? { forkIdentity } : undefined,
+            ).text
           : undefined;
       s.meta.contextSeed = replaySeed;
       if (replaySeed) this.host.queueSeedDocumentUpgrade(sessionId, replaySeed);
@@ -1663,9 +1700,30 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     this.host.persistMetas();
-    const rows = this.host.usageRows(sessionId, modelId, engine, deletedMeta.createdAt);
+    const rows = this.host
+      .usageRows(sessionId, modelId, engine, deletedMeta.createdAt, deletedMeta.derivedKind)
+      .map((r) => (
+        isCustomAcpEngine(r.engine || engine) && deletedMeta.customAcpEngineId && !r.customAcpEngineId
+          ? { ...r, customAcpEngineId: deletedMeta.customAcpEngineId }
+          : r
+      ));
     this.host.dropUsageRowCacheEntry(sessionId);
     this.host.dropSearchIndex(sessionId);
+    if (isCustomAcpEngine(engine) && deletedMeta.customAcpEngineId) {
+      const profileId = deletedMeta.customAcpEngineId;
+      const checkpointStore = this.host.usageCheckpointLedger;
+      if (checkpointStore.entries && checkpointStore.append) {
+        for (const entry of checkpointStore.entries()) {
+          if (entry.sessionId !== sessionId) continue;
+          const attributed = entry.rows.map((r) =>
+            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
+          );
+          if (attributed.some((r, i) => r !== entry.rows[i])) {
+            await checkpointStore.append(sessionId, entry.engine, attributed, { merge: true });
+          }
+        }
+      }
+    }
     if (rows.length > 0) {
       await this.host.usageLedger.append(sessionId, engine, rows);
       await this.host.usageCheckpointLedger.removeTurns(

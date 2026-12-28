@@ -360,26 +360,26 @@ describe('CronService 调度触发的一次性任务在忙碌会话上排队（�
     manualBound.svc.save(manualTask({ id: 'm-bound' }));
     manualBound.svc.runNow('m-bound');
     await vi.waitFor(() => expect(manualBound.sessions.prompt).toHaveBeenCalledTimes(1));
-    expect(manualBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
+    expect(manualBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'auto');
 
     const schedBound = makeService();
     schedBound.svc.save(manualTask({ id: 's-bound', onceAt: Date.now() - 1_000 }));
     (schedBound.svc as unknown as { tick(): void }).tick();
     await vi.waitFor(() => expect(schedBound.sessions.prompt).toHaveBeenCalledTimes(1));
-    expect(schedBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+    expect(schedBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'cron');
 
     // 2) 独立无头会话：手动 runNow → 'auto'，定时 tick → 'cron'
     const manualStandalone = makeService();
     manualStandalone.svc.save(manualTask({ id: 'm-free', sessionId: undefined }));
     manualStandalone.svc.runNow('m-free');
     await vi.waitFor(() => expect(manualStandalone.sessions.prompt).toHaveBeenCalledTimes(1));
-    expect(manualStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
+    expect(manualStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'auto');
 
     const schedStandalone = makeService();
     schedStandalone.svc.save(manualTask({ id: 's-free', sessionId: undefined, onceAt: Date.now() - 1_000 }));
     (schedStandalone.svc as unknown as { tick(): void }).tick();
     await vi.waitFor(() => expect(schedStandalone.sessions.prompt).toHaveBeenCalledTimes(1));
-    expect(schedStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+    expect(schedStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, expect.any(String), 'cron');
 
     // 3) 单绑忙碌排队：定时 tick 不带 manual: true（保持无人值守）
     const schedBusy = makeService({ busy: true });

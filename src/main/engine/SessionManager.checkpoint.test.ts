@@ -502,6 +502,46 @@ describe('SessionManager 在途兜底记账', () => {
     expect(stats.buckets[0]?.questions).toBe(1);
   });
 
+  it('XAgent 子会话即使落盘 kind:user 也不虚增 questions（活跃 / 删除沉淀 / undo 回退台账 / read 侧零化），普通会话仍计 1', async () => {
+    const sm = makeSM();
+    injectSession(sm, 'x-child', 'antigravity', undefined, { derivedKind: 'xagent', parentId: 'p-1' });
+    injectSession(sm, 'normal-1', 'antigravity');
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    const xMsgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'xu-1', turnId: 1, text: 'xagent task', createdAt: now - 2_000 },
+      { kind: 'turn_end', id: 'xt-1', turnId: 1, stopReason: 'end_turn', createdAt: now - 1_000, usage: { inputTokens: 100, outputTokens: 20 }, modelId: 'deepseek-chat' },
+    ];
+    const nMsgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'nu-1', turnId: 1, text: 'normal ask', createdAt: now - 2_000 },
+      { kind: 'turn_end', id: 'nt-1', turnId: 1, stopReason: 'end_turn', createdAt: now - 1_000, usage: { inputTokens: 100, outputTokens: 20 }, modelId: 'deepseek-chat' },
+    ];
+    writeFileSync(join(msgDir, 'x-child.json'), JSON.stringify(xMsgs), 'utf8');
+    writeFileSync(join(msgDir, 'normal-1.json'), JSON.stringify(nMsgs), 'utf8');
+
+    // 1) 活跃态：只有普通会话计 1 问
+    const liveStats = statsOf(sm);
+    expect(liveStats.totals.questions).toBe(1);
+    expect(liveStats.totals.inputTokens).toBe(200);
+
+    // 2) undo 回退台账 & 读侧兜底零化（即使历史行自带 questions: 1，会话存活期间读侧强制归零）
+    injectSession(sm, 'x-child-legacy-rb', 'antigravity', undefined, { derivedKind: 'xagent', parentId: 'p-1' });
+    const rollback = sessionManagerSeam(sm).usageRollbackLedger;
+    await rollback.append('x-child-legacy-rb', 'antigravity', [
+      { ts: now - 500, turnId: 2, calls: 1, input: 10, output: 5, cached: 0, model: 'deepseek-chat', questions: 1, questionTs: now - 500, questionId: 'legacy-q' },
+    ]);
+    await rollback.flush();
+    expect(statsOf(sm).totals.questions).toBe(1);
+
+    // 3) delete 后写入 usageLedger 的新沉淀行 questions 必须为 0
+    await sm.delete('x-child');
+    await sessionManagerSeam(sm).usageLedger.flush();
+    const deletedEntry = sessionManagerSeam(sm).usageLedger.entries().find((e) => e.sessionId === 'x-child');
+    expect(deletedEntry?.rows.every((r) => (r.questions ?? 0) === 0)).toBe(true);
+    expect(statsOf(sm).totals.questions).toBe(1);
+  });
+
   it('会话切换引擎后：各回合按 turn_end.engine 精准归属原引擎，不随会话当前 engine 漂移', () => {
     const sm = makeSM();
     // 会话当前已切到 omp

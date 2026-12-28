@@ -69,6 +69,7 @@ import { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
 import type { TurnOrdering } from './turnOrdering';
 import type { LiveSession, RenderTarget } from './sessionTypes';
 import type { SeedStats } from '../historySeed';
+import type { SeedHistoryForOptions, SeedHistoryForResult } from './sessionSwitchCoordinator';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 
 export interface SessionRegistryHooks {
@@ -200,6 +201,7 @@ export interface SessionCoordinatorAssemblyDeps {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
   repairLedgerRows: (sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]) => UsageRow[];
   authoritativeRowsFor: (sessionId: string) => ReturnType<SessionUsageLedgerCoordinator['authoritativeRowsFor']>;
@@ -240,8 +242,8 @@ export interface SessionCoordinatorAssemblyDeps {
   appendSystemText: (sessionId: string, text: string) => Promise<void>;
   seedHistoryFor: (
     sessionId: string,
-    opts?: { replayOriginal?: boolean },
-  ) => Promise<{ wrote: boolean; budget?: number; stats?: SeedStats }>;
+    opts?: SeedHistoryForOptions,
+  ) => Promise<SeedHistoryForResult>;
   noteRuntimeSnap: (
     sessionId: string,
     patch: {
@@ -687,6 +689,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     cancelPendingSteerEcho: deps.cancelPendingSteerEcho,
     replaySeedBudgetForSync: deps.replaySeedBudgetForSync,
     queueSeedDocumentUpgrade: deps.queueSeedDocumentUpgrade,
+    currentSeedOrigin: (sessionId) => deps.agyRecovery.currentSeedOrigin?.(sessionId),
+    clearRetryRetainedAgyAttempt: (sessionId) => deps.agyRecovery.clearRetryRetainedAttempt?.(sessionId),
     notifySubagentApply: deps.notifySubagentApply,
     refreshTowerSnapshot: (sessionId) =>
       deps.refreshTowerSnapshot(sessionId).then(
@@ -871,6 +875,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onUserTurnDispatched: (sessionId) => eventRouter.domainEvents.emitUserTurnDispatched(sessionId),
     onUserCancel: (sessionId) => queueCoordinator.onUserCancel(sessionId),
     materializeSessionLinks: deps.materializeSessionLinks,
+    currentSeedOrigin: (sessionId) => deps.agyRecovery.currentSeedOrigin?.(sessionId),
     onDispatchingEnded: (sessionId) => {
       queueCoordinator.onDispatchingEnded(sessionId);
       const engine = state.sessions.get(sessionId)?.meta.engine;

@@ -101,6 +101,7 @@ export interface EventRouterHost {
   observeAgyRecovery: (sessionId: string, event: EngineEvent) => void;
   hasPendingAccountRecovery?: (sessionId: string) => boolean;
   unattendedAutoForAccountRecovery: (sessionId: string) => boolean;
+  clearRetryRetainedAgyAttempt?: (sessionId: string) => void;
   bindAccountRecoveryCommandId?: (sessionId: string, commandId: string) => void;
   trackTurnOutputDuration: (sessionId: string, event: EngineEvent) => EngineEvent;
   trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;
@@ -150,6 +151,12 @@ export interface EventRouterHost {
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   forward: (sessionId: string, event: EngineEvent) => EngineEventEnvelope | void;
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch?: number) => void;
+  currentSeedOrigin?: (sessionId: string) => import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin | undefined;
+  buildEffectiveSeedHistory?: (
+    sessionId: string,
+    rawMessages: readonly import('@shared/types').UnifiedMessage[],
+    opts?: { skipCompaction?: boolean; syntheticOrigin?: import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin },
+  ) => Promise<import('@shared/types').UnifiedMessage[]>;
   prompt: (
     sessionId: string,
     text: string,
@@ -157,7 +164,7 @@ export interface EventRouterHost {
     effort?: string,
     systemPrompt?: string,
     origin?: PromptOrigin,
-    opts?: { displayText?: string },
+    opts?: { displayText?: string; dispatchKind?: import('../antigravity/antigravityRecovery').AntigravityPromptDispatchKind },
   ) => Promise<PromptDeliveryResult>;
   readonly commandCausality?: Pick<
     CommandCausalityTracker,

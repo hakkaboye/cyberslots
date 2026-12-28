@@ -953,4 +953,174 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     expect(parentSlotPrompts[1]?.slot).toBe(2);
     expect(manager.metaOf(parentId)?.status).toBe('idle');
   }, 60_000);
+
+  it('子代理首跳已调用工具(toolSeen=true)后切号：子消息库恰有 1 条 kind:user 且 2 号槽种子含原始任务标记', async () => {
+    const { sm: manager, xagent: svc, store, emitToSession, watchParentTurnEnd } = setupHarness();
+    const parentId = 'p-agy-toolseen';
+    watchParentTurnEnd(parentId);
+    const taskMarker = 'XAGENT_UNIQUE_TASK_MARKER_9812';
+    const slotPrompts: Array<{ slot: number | undefined; text: string }> = [];
+
+    const parentMeta = makeParentMeta(parentId);
+    const parentAdapter: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'p-conv-ts' }; },
+      async prompt() {
+        emitToSession(parentId, { type: 'turn.started', turnId: 1 });
+        emitToSession(parentId, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession(parentId, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta, adapter: parentAdapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => {
+        const assignedSlot = m.antigravityAccountSlot ?? 1;
+        return {
+          commandsReady: Promise.resolve(),
+          async start() { return { engineSessionId: `child-ts-slot-${assignedSlot}` }; },
+          async prompt(text: string) {
+            slotPrompts.push({ slot: assignedSlot, text });
+            if (assignedSlot === 1) {
+              emitToSession(m.id, { type: 'turn.started', turnId: 1 });
+              emitToSession(m.id, {
+                type: 'tool.upsert',
+                turnId: 1,
+                toolCallId: 'read-1',
+                toolName: 'read_file',
+                toolKind: 'read',
+                status: 'completed',
+                title: 'src/a.ts',
+                content: { text: 'file contents' },
+              });
+              emitToSession(m.id, { type: 'error', turnId: 1, message: 'Quota exhausted on slot 1', source: 'provider', quotaExhausted: true });
+              emitToSession(m.id, { type: 'turn.ended', turnId: 1, stopReason: 'error', durationMs: 10 });
+              emitToSession(m.id, { type: 'session.status', status: 'error', detail: 'quota exhausted' });
+              return;
+            }
+            emitToSession(m.id, { type: 'turn.started', turnId: 2 });
+            emitToSession(m.id, { type: 'text.delta', turnId: 2, text: 'slot-2 saw original task' });
+            emitToSession(m.id, { type: 'turn.ended', turnId: 2, stopReason: 'end_turn', durationMs: 10 });
+            emitToSession(m.id, { type: 'session.status', status: 'idle' });
+          },
+          async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+        };
+      },
+    );
+
+    const spawnRes = await svc.handleToolCall(parentId, 'agent_spawn', {
+      engine: 'antigravity',
+      role: 'auditor',
+      prompt: `Please audit ${taskMarker}`,
+    });
+    expect(spawnRes.isError).toBeFalsy();
+    const { taskId, childSessionId } = JSON.parse(spawnRes.content[0]!.text!) as { taskId: string; childSessionId?: string };
+
+    await vi.waitFor(() => {
+      const task = store.get(taskId);
+      expect(task?.status).toBe('completed');
+      expect(task?.returnedToParent).toBe(true);
+    }, { timeout: 10_000 });
+
+    const cid = childSessionId ?? store.get(taskId)!.childSessionId!;
+    const childMsgs = manager.getMessages(cid);
+    const userMsgs = childMsgs.filter((m) => m.kind === 'user');
+    expect(userMsgs).toHaveLength(1);
+    expect(userMsgs[0]!.kind === 'user' && userMsgs[0]!.text).toContain(taskMarker);
+    expect(slotPrompts.map((p) => p.slot)).toEqual([1, 2]);
+    expect(slotPrompts[1]!.text).toContain(taskMarker);
+    expect(slotPrompts[1]!.text).toContain('继续');
+  }, 60_000);
+
+  it('父会话已有 Turn 1 历史且收到未落库 ReturnScheduler 回传后，无工具三槽连跳保住 Turn 1 且 origin 唯一标记在最终帧恰出现一次', async () => {
+    const hopCliPath = join(state.dir, 'usage-slots-1-2-exhausted.cjs');
+    const slot2Flag = join(state.dir, 'slot2-exhausted.flag');
+    const groupsJson = JSON.stringify([
+      { name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00Z' }, { window: '5h', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00Z' }] },
+      { name: 'Claude and GPT models', buckets: [{ window: 'weekly', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00Z' }, { window: '5h', remaining_fraction: 0, reset_time: '2030-01-01T00:00:00Z' }] },
+    ]);
+    writeFileSync(
+      hopCliPath,
+      `const fs = require('node:fs');
+const home = process.env.GEMINI_HOME ?? '';
+const exhausted = !home || (home.includes('slot-2') && fs.existsSync(${JSON.stringify(slot2Flag)}));
+const f = exhausted ? 0 : 1;
+const groups = ${groupsJson}.map(g => ({ ...g, buckets: g.buckets.map(b => ({ ...b, remaining_fraction: f })) }));
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`,
+    );
+    await disposeAntigravityAccountPool();
+    const { sm: manager, emitToSession } = setupHarness({ cliPath: hopCliPath });
+    const parentId = 'p-agy-ret-keep';
+    const turn1Marker = 'PARENT_TURN1_MUST_SURVIVE_7741';
+    const originOnlyMarker = 'ORIGIN_ONLY_NO_TOOL_ECHO_8821';
+    const parentPrompts: Array<{ slot: number; text: string }> = [];
+
+    const makeParentAdapter = (slot: number): EngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: `p-ret-conv-${slot}` }; },
+      async prompt(text: string) {
+        parentPrompts.push({ slot, text });
+        if (slot === 1 && text.includes(turn1Marker)) {
+          emitToSession(parentId, { type: 'turn.started', turnId: 1 });
+          emitToSession(parentId, { type: 'text.delta', turnId: 1, text: 'turn 1 done' });
+          emitToSession(parentId, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+          emitToSession(parentId, { type: 'session.status', status: 'idle' });
+          return;
+        }
+        if (slot === 1 || slot === 2) {
+          if (slot === 2) writeFileSync(slot2Flag, '1');
+          const tId = slot === 1 ? 2 : 3;
+          emitToSession(parentId, { type: 'turn.started', turnId: tId });
+          emitToSession(parentId, { type: 'text.delta', turnId: tId, text: `partial-slot-${slot}` });
+          emitToSession(parentId, {
+            type: 'error',
+            turnId: tId,
+            source: 'provider',
+            code: 'antigravity-quota-exhausted',
+            quotaExhausted: true,
+            message: `Quota reached on slot ${slot}`,
+          });
+          emitToSession(parentId, { type: 'turn.ended', turnId: tId, stopReason: 'error', quotaExhausted: true, durationMs: 5 });
+          emitToSession(parentId, { type: 'session.status', status: 'error', detail: 'quota exhausted' });
+          return;
+        }
+        emitToSession(parentId, { type: 'turn.started', turnId: 4 });
+        emitToSession(parentId, { type: 'text.delta', turnId: 4, text: 'slot-3 handled return' });
+        emitToSession(parentId, { type: 'turn.ended', turnId: 4, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession(parentId, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    });
+
+    const parentMeta: SessionMeta = { ...makeParentMeta(parentId), antigravityAccountSlot: 1 };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta, adapter: makeParentAdapter(1), adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => makeParentAdapter(m.antigravityAccountSlot ?? 1),
+    );
+
+    // 1) 完成真实 Turn 1（唯一持久 user 行）
+    await manager.prompt(parentId, turn1Marker, undefined, undefined, 'parent-u1', 'user');
+    // 2) 模拟 ReturnScheduler 无 userMessageId 派发，并触发 #1 → #2 → #3 连续两次无工具切号
+    await manager.prompt(parentId, `Auto-return ${originOnlyMarker}`, undefined, undefined, undefined, 'auto', undefined, 'dispatch');
+
+    await vi.waitFor(() => {
+      expect(manager.metaOf(parentId)?.antigravityAccountSlot).toBe(3);
+      expect(parentPrompts.some((p) => p.slot === 3)).toBe(true);
+    }, { timeout: 45_000 });
+
+    const slot2Prompt = parentPrompts.find((p) => p.slot === 2)!.text;
+    const slot3Prompt = parentPrompts.find((p) => p.slot === 3)!.text;
+    expect(slot2Prompt).toContain(turn1Marker);
+    expect(slot2Prompt.split(originOnlyMarker)).toHaveLength(2);
+    expect(slot3Prompt).toContain(turn1Marker);
+    expect(slot3Prompt.split(originOnlyMarker)).toHaveLength(2);
+    // 父会话消息库绝不能被未落库回传污染出额外 kind:user
+    expect(manager.getMessages(parentId).filter((m) => m.kind === 'user')).toHaveLength(1);
+  }, 60_000);
 });

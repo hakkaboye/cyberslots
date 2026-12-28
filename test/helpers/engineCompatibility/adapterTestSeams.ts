@@ -674,7 +674,7 @@ export interface SessionManagerTestSeam {
   replaySeedBudgetForSync(sessionId: string): number;
   replaySeedBudgetFor(sessionId: string): Promise<number>;
   seedUsageOnStart(s: LiveSession, startupFacts?: MessageStartupFacts): Promise<void>;
-  seedHistoryFor(sessionId: string, opts?: { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean }): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number }>;
+  seedHistoryFor(sessionId: string, opts?: { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean }): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number; reason?: string; suffixChars?: number }>;
   setBuildAdapter(
     fn: (
       meta: SessionMeta,

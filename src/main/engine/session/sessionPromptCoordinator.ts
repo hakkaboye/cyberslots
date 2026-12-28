@@ -75,7 +75,12 @@ import type { RaceHandoffTurnSettlementEntry } from './sessionManagerState';
 import type { RetryRecord } from '../lifecycle/retryChain';
 import type { MessageStore } from '../messageStore';
 import { requestNativeContinue } from '../nativeContinue';
-import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
+import {
+  forkSessionIdentityFactsText,
+  withForkSessionIdentityFacts,
+  withWorkspaceFacts,
+  workspaceFactsText,
+} from '../workspaceFacts';
 import type { RuntimeSnap } from './sessionEventRouter';
 import {
   attestReadOnlySession,
@@ -95,7 +100,12 @@ import { awaitFirstCommandCatalog, type EngineHandoverReceipt, type LiveSession 
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { applyXAgentDispatchEnvelope } from './xagentPromptEnvelope';
-import { clampPromptSeedToFrameLimit, shrinkContextSeedIfNeeded } from './sessionSeedShrink';
+import {
+  buildSeededPromptFrame,
+  clampPromptSeedToFrameLimit,
+  mergeUnseededDocumentResult,
+  shrinkContextSeedIfNeeded,
+} from './sessionSeedShrink';
 
 export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
@@ -105,7 +115,17 @@ export interface PromptHost {
     Partial<Pick<MessageStore, 'getHydratedSync' | 'hydrateMessagesSync'>>;
   readonly changes: Pick<ChangeTracker, 'dropMark' | 'markPrompt'>;
   readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
-    Partial<Pick<SessionAccountRecovery, 'recoverModelUnavailableBeforeTurn' | 'recoverCooledSlotBeforeTurn'>>;
+    Partial<
+      Pick<
+        SessionAccountRecovery,
+        | 'recoverModelUnavailableBeforeTurn'
+        | 'recoverCooledSlotBeforeTurn'
+        | 'noteUserPersisted'
+        | 'noteOriginEngineText'
+        | 'currentSeedOrigin'
+      >
+    >;
+  currentSeedOrigin?: (sessionId: string) => import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin | undefined;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
   readonly steerEcho: Pick<SteerLifecycleCoordinator, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
   readonly steerPolicyOf?: (sessionId: string) => SteerPolicy;
@@ -194,7 +214,7 @@ export interface PromptHost {
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
     },
-  ) => void;
+  ) => boolean | void;
   materializeSessionLinks?: (
     hostSessionId: string,
     links: readonly SessionLinkDraftItem[],
@@ -779,6 +799,14 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const unattendedAuto = origin === 'cron';
     const recoveryExtras = buildRecoveryReplayExtras(userMsgExtras);
+    const dispatchKind = userMsgExtras?.dispatchKind ?? 'external';
+    const msgsBeforePrompt = this.host.getMessages(sessionId);
+    const preAnnouncedTail =
+      !userMessageId &&
+      dispatchKind === 'external' &&
+      origin === 'auto' &&
+      Boolean(s.meta.raceId) &&
+      msgsBeforePrompt.at(-1)?.kind === 'user';
     this.host.agyRecovery.notePrompt(sessionId, {
       text,
       attachments,
@@ -786,6 +814,9 @@ export class SessionPromptCoordinator {
       ...(unattendedAuto ? { unattendedAuto: true } : {}),
       ...(commandId ? { commandId } : {}),
       ...(recoveryExtras ? { extras: recoveryExtras } : {}),
+      dispatchKind,
+      ...(userMessageId ? { userMessageId } : {}),
+      ...(preAnnouncedTail ? { preAnnouncedTail: true } : {}),
     });
     const displayText = pruneOrphanSessionLinkMarkers(
       userMsgExtras?.displayText ?? text,
@@ -812,7 +843,7 @@ export class SessionPromptCoordinator {
           ...(userMsgExtras?.sessionLink ? { sessionLink: userMsgExtras.sessionLink } : {}),
           ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });
-        this.host.appendUserMessageFromPrompt(sessionId, {
+        const persisted = this.host.appendUserMessageFromPrompt(sessionId, {
           userMessageId,
           text: displayText,
           attachments,
@@ -823,6 +854,9 @@ export class SessionPromptCoordinator {
           sessionLinks: userMsgExtras?.sessionLinks,
           sessionLink: userMsgExtras?.sessionLink,
         });
+        if (persisted !== false) {
+          this.host.agyRecovery.noteUserPersisted?.(sessionId, userMessageId);
+        }
         dispatchState?.markPersisted();
       }
     };
@@ -831,9 +865,12 @@ export class SessionPromptCoordinator {
       this.host.persistMetas();
       this.host.forward(sessionId, { type: 'session.meta', patch: { interrupted: undefined } });
     }
-    const marking = userMessageId && s.meta.cwd
-      ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
-      : undefined;
+    // XAgent 隐藏派生子会话跳过 markPromptBestEffort（与 turnChangesOps 排除 xagent 对齐，免白跑 shadow.snapshot）；
+    // 定时任务（Cron）保留快照以支持普通对话内「回退到此提问 / 单轮文件变更」。
+    const marking =
+      userMessageId && s.meta.cwd && s.meta.derivedKind !== 'xagent'
+        ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
+        : undefined;
     const earlyPendingSeed = this.host.seedInflight.get(s.meta.id);
     if (earlyPendingSeed) {
       await this.abortable(signal, earlyPendingSeed);
@@ -846,10 +883,7 @@ export class SessionPromptCoordinator {
       this.host.agyRecovery.recoverCooledSlotBeforeTurn &&
       this.canPreTurnAccountSwitch(s, sessionId)
     ) {
-      const msgs = this.host.getMessages(sessionId);
-      const preAnnouncedTail =
-        !userMessageId && origin === 'auto' && Boolean(s.meta.raceId) && msgs.at(-1)?.kind === 'user';
-      const priorCount = preAnnouncedTail ? msgs.length - 1 : msgs.length;
+      const priorCount = preAnnouncedTail ? msgsBeforePrompt.length - 1 : msgsBeforePrompt.length;
       const skipSeed = priorCount <= 0 || (!s.meta.engineSessionId && Boolean(s.meta.contextSeed));
       try {
         await this.abortable(
@@ -858,6 +892,7 @@ export class SessionPromptCoordinator {
             replayOriginal: preAnnouncedTail,
             skipSeed,
             modelId: s.desiredModel || s.meta.modelId,
+            ...(preAnnouncedTail ? { seedOpts: { dropPreAnnouncedTail: true } } : {}),
           }),
         );
       } catch (err) {
@@ -1043,9 +1078,15 @@ export class SessionPromptCoordinator {
             this.host.agyRecovery.recoverModelUnavailableBeforeTurn
           ) {
             throwIfAborted(signal);
+            const priorCount = preAnnouncedTail ? msgsBeforePrompt.length - 1 : msgsBeforePrompt.length;
+            const skipSeed = priorCount <= 0 || (!s.meta.engineSessionId && Boolean(s.meta.contextSeed));
             const switched = await this.abortable(
               signal,
-              this.host.agyRecovery.recoverModelUnavailableBeforeTurn(sessionId),
+              this.host.agyRecovery.recoverModelUnavailableBeforeTurn(sessionId, {
+                replayOriginal: preAnnouncedTail,
+                skipSeed,
+                ...(preAnnouncedTail ? { seedOpts: { dropPreAnnouncedTail: true } } : {}),
+              }),
             );
             if (switched) {
               throwIfAborted(signal);
@@ -1143,23 +1184,52 @@ export class SessionPromptCoordinator {
     };
     try {
       if (await tryDispatchStructuredRoute()) return;
-      let engineAttachments = attachments;
       await ensurePreparedForTurn();
-      // 若 ensurePreparedForTurn 内收窄种子导致 route 从 null 重算为 command/skill，复用同一派发出口。
       if (await tryDispatchStructuredRoute()) return;
-      if (attachments?.length) {
-        const prepared = await prepareAttachments(engineText);
-        throwIfAborted(signal);
-        engineText = prepared?.text ?? engineText;
-        engineAttachments = prepared ? prepared.attachments : engineAttachments;
-      }
+      const expandLinks = (a: string) => pruneAndExpandSessionLinkText(a, userMsgExtras?.sessionLinks);
+      const baseUnseeded =
+        promptFallbackMode === 'skill' && route?.type === 'skill'
+          ? attachLinks(skillReadInstruction(route.path, expandLinks(route.args)))
+          : attachLinks(expandedEngineBase, nativeSlash && !route);
+      const mergedDocs = mergeUnseededDocumentResult(
+        baseUnseeded,
+        engineText,
+        attachments?.length ? await prepareAttachments(baseUnseeded) : null,
+        attachments,
+      );
+      throwIfAborted(signal);
+      let engineAttachments = mergedDocs.attachments;
+      engineText = mergedDocs.engineText;
+      if (mergedDocs.seedDropped) seedAttached = false;
+      this.host.agyRecovery.noteOriginEngineText?.(sessionId, mergedDocs.originText, engineAttachments);
       appendUser();
       dispatchState?.setPhase('marking');
       await this.abortable(signal, marking ?? Promise.resolve());
       throwIfAborted(signal);
       this.host.touch(s.meta);
-      engineText = withWorkspaceFacts(engineText, facts);
-      engineText = withReadOnlyTurnConstraint(engineText, readOnlyTurnConstraintFor(s.meta));
+      const identityFacts = forkSessionIdentityFactsText(s.meta);
+      const seedCarriesIdentity = (seed: string | undefined, attached: boolean): boolean =>
+        Boolean(
+          attached &&
+            seed &&
+            s.meta.parentId &&
+            seed.includes(`current_session_id=${s.meta.id}\n`) &&
+            seed.includes(`forked_from_session_id=${s.meta.parentId}\n`),
+        );
+      const applyIdentityFacts = (body: string, seed: string | undefined, attached: boolean): string =>
+        withForkSessionIdentityFacts(
+          body,
+          !identityFacts || seedCarriesIdentity(seed, attached) ? undefined : identityFacts,
+        );
+      engineText = withReadOnlyTurnConstraint(
+        withWorkspaceFacts(
+          nativeSlash && !slashCommandExpanded
+            ? engineText
+            : applyIdentityFacts(engineText, lastAppliedSeed, seedAttached),
+          facts,
+        ),
+        readOnlyTurnConstraintFor(s.meta),
+      );
       const clamped = await clampPromptSeedToFrameLimit({
         host: this.host,
         session: s,
@@ -1168,6 +1238,24 @@ export class SessionPromptCoordinator {
         engineText,
         seedAttached,
         attachments: engineAttachments,
+        rebuildFrame: (nextSeed) =>
+          buildSeededPromptFrame({
+            engine: s.meta.engine,
+            nextSeed,
+            initialRoute,
+            text,
+            expandedEngineBase,
+            nativeSlash,
+            docSuffix: mergedDocs.docSuffix,
+            computeFacts: (sd) => workspaceFactsText(s.meta, mapped, sd),
+            attachLinks,
+            expandLinks,
+            wrapFacts: withWorkspaceFacts,
+            wrapIdentity: identityFacts
+              ? (b, sd, attached) => applyIdentityFacts(b, sd, attached)
+              : undefined,
+            wrapReadOnly: (b) => withReadOnlyTurnConstraint(b, readOnlyTurnConstraintFor(s.meta)),
+          }),
       });
       engineText = clamped.engineText;
       seedAttached = clamped.seedAttached;
@@ -1508,7 +1596,7 @@ export class SessionPromptCoordinator {
     }
     try {
       try {
-        if (s.meta.cwd) {
+        if (s.meta.cwd && s.meta.derivedKind !== 'xagent') {
           await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
         }
         throwIfAborted(signal);
@@ -1528,7 +1616,9 @@ export class SessionPromptCoordinator {
       } finally {
         if (!ok) {
           this.host.onSteerRejected?.(sessionId, messageId);
-          await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
+          if (s.meta.derivedKind !== 'xagent') {
+            await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
+          }
           if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);
         }
       }

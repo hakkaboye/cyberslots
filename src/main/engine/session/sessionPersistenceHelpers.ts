@@ -184,8 +184,8 @@ export class SessionPersistenceCoordinator {
       sessionLinks?: SessionLinkDraftItem[];
       sessionLink?: SessionLinkPromptMeta;
     },
-  ): void {
-    if (!opts.userMessageId) return;
+  ): boolean {
+    if (!opts.userMessageId) return false;
     try {
       const persistedSessionLink = opts.sessionLink
         ? (() => {
@@ -213,8 +213,10 @@ export class SessionPersistenceCoordinator {
         userMessageId: opts.userMessageId,
         via: opts.sentAsGoal ? 'goal' : 'prompt',
       });
+      return true;
     } catch (err) {
       log.error('session', 'append user message failed', { sessionId }, err);
+      return false;
     }
   }
 
@@ -689,7 +691,11 @@ export class SessionPersistenceCoordinator {
     const familyTimes = this.host.derivedFamilyTimestamps
       ? this.host.derivedFamilyTimestamps(allMetas)
       : computeFamilyTimestamps(allMetas);
-    const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
+    const sorted = (
+      scope
+        ? allMetas.filter((meta) => scope.has(meta.id))
+        : allMetas.filter((meta) => meta.derivedKind !== 'xagent')
+    ).sort(
       (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
     );
     for (const meta of sorted) {

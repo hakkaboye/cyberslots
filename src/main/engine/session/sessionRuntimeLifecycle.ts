@@ -58,6 +58,7 @@ import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from '../sessionCwdB
 import { emitRehomeOutcome, hasConversationalHistory, type CwdRehomeHost } from '../sessionRehome';
 import type { TurnInvariantMonitor } from '../turnInvariantMonitor';
 import type { SeedStats } from '../historySeed';
+import type { SeedHistoryForOptions, SeedHistoryForResult } from './sessionSwitchCoordinator';
 import { attestReadOnlyAndAnnounce, ensureWorktreeAliveForSession } from './sessionAccessGuard';
 import { resetTurnTransientState } from './sessionLifecycleReset';
 import type { TurnErrorEntry } from './sessionTypes';
@@ -166,8 +167,8 @@ export interface RuntimeLifecycleHost {
   injectPendingNativeHandover: (s: LiveSession, adapter: FacetedEngineAdapter) => Promise<void>;
   seedHistoryFor: (
     sessionId: string,
-    opts?: { replayOriginal?: boolean },
-  ) => Promise<{ wrote: boolean; budget?: number; stats?: SeedStats }>;
+    opts?: SeedHistoryForOptions,
+  ) => Promise<SeedHistoryForResult>;
   rehomeHost: () => CwdRehomeHost;
   announceSeedDowngrade: (
     sessionId: string,
@@ -1161,6 +1162,7 @@ export class SessionRuntimeLifecycle {
       skipSeed?: boolean;
       resolveModelFallback?: boolean;
       onCommitted?: (fallback?: AntigravitySlotModelFallback) => void;
+      seedOpts?: Omit<SeedHistoryForOptions, 'branchSeed' | 'replayOriginal'>;
     },
   ): Promise<void> {
     const initial = this.host.require(sessionId);
@@ -1171,7 +1173,33 @@ export class SessionRuntimeLifecycle {
       async () => {
         if (!opts?.skipSeed) {
           this.host.messageStore.flush(sessionId);
-          await this.host.seedHistoryFor(sessionId, { replayOriginal });
+          const seedRes = await this.host.seedHistoryFor(sessionId, {
+            replayOriginal,
+            ...opts?.seedOpts,
+          });
+          log.info('session', 'antigravity handover seed prepared', {
+            sessionId,
+            slot,
+            replayOriginal,
+            wrote: seedRes?.wrote,
+            reason: seedRes?.reason,
+            chars: this.host.sessions.get(sessionId)?.meta.contextSeed?.length ?? 0,
+            budget: seedRes?.budget,
+            suffixChars: seedRes?.suffixChars,
+            truncated: seedRes?.stats?.truncated,
+            droppedTurns: seedRes?.stats?.droppedTurns,
+          });
+          if (seedRes?.reason === 'suffix-overflow') {
+            log.warn('session', 'antigravity handover aborted due to suffix overflow', {
+              sessionId,
+              slot,
+              budget: seedRes.budget,
+              suffixChars: seedRes.suffixChars,
+            });
+            throw new Error(
+              `ANTIGRAVITY_HANDOVER_SUFFIX_OVERFLOW: suffixChars=${seedRes.suffixChars ?? 0} budget=${seedRes.budget ?? 0}`,
+            );
+          }
         }
         const s = this.host.require(sessionId);
         if (

@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { setMainLang } from '../i18n';
 import { type UnifiedMessage } from '@shared/types';
-import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, dropTailUser, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
+import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, dropTailUser, estimateSeedTokens, forkIdentityForMeta, handoverSeedBudget, previewForkIdentityForSource, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
 
 function userMsg(attachments?: string[], text = '看看这张图', id = 'u1'): UnifiedMessage {
   return { kind: 'user', id, turnId: -1, text, attachments, createdAt: Date.now() };
@@ -802,5 +802,271 @@ describe('historySeed (English localization)', () => {
     expect(trimmed.droppedToolOutputs).toBeGreaterThan(0);
     expect(trimmed.keptToolOutputs).toBe(4 - trimmed.droppedToolOutputs);
     expect(trimmed.compactedDiffOutputs).toBeLessThan(2);
+  });
+});
+
+describe('historySeed Stage D 结构化兜底与 dropTailUser 精确规格', () => {
+  it('单轮与多轮(recentTurns:8)溢出均钉住最后非摘要活动轮【用户】且保持 droppedTurns=0 留紧凑 stub', () => {
+    const single: UnifiedMessage[] = [
+      { kind: 'user', id: 'u-s1', turnId: 1, text: 'SINGLE_TASK_HEAD ' + '中'.repeat(8_000) + ' SINGLE_TASK_TAIL', createdAt: 1 },
+      { kind: 'text', id: 'a-s1', turnId: 1, text: 'FINAL_ERROR_42 ' + 'x'.repeat(2_000), streaming: false, createdAt: 2 },
+    ];
+    const singleRes = serializeHistoryWithStats(single, { budget: 1_200, recentTurns: 1 });
+    expect(singleRes.truncated).toBe(true);
+    expect(singleRes.text.length).toBeLessThanOrEqual(1_200);
+    expect(singleRes.text).toContain('更早内容已截断');
+    expect(singleRes.text).toContain('【用户】SINGLE_TASK_HEAD');
+    expect(singleRes.text).toContain('SINGLE_TASK_TAIL');
+
+    const multi: UnifiedMessage[] = [];
+    for (let i = 1; i <= 8; i++) {
+      multi.push({ kind: 'user', id: `um-${i}`, turnId: i, text: `任务轮-${i}`, createdAt: i * 2 });
+      multi.push({ kind: 'text', id: `am-${i}`, turnId: i, text: '答'.repeat(6_000), streaming: false, createdAt: i * 2 + 1 });
+    }
+    const multiRes = serializeHistoryWithStats(multi, { budget: SEED_MAX_CHARS, recentTurns: 8 });
+    expect(multiRes.truncated).toBe(true);
+    expect(multiRes.droppedTurns).toBe(0);
+    expect(multiRes.text.length).toBeLessThanOrEqual(SEED_MAX_CHARS);
+    expect(multiRes.text).toContain('【用户】任务轮-8');
+    for (let i = 1; i <= 7; i++) {
+      expect(multiRes.text).toContain(`【用户】任务轮-${i}`);
+    }
+  });
+
+  it('排除 compact-summary-* 作为活动任务钉死目标，并保护超长用户 extras/代理对', () => {
+    const onlySummary: UnifiedMessage[] = [
+      { kind: 'user', id: 'compact-summary-1', turnId: 1, text: 'SUMMARY_MARKER ' + 's'.repeat(4_000), createdAt: 1 },
+      { kind: 'text', id: 'compact-ack-1', turnId: 1, text: 'ack '.repeat(600), streaming: false, createdAt: 2 },
+    ];
+    const sumRes = serializeHistoryWithStats(onlySummary, { budget: 600, recentTurns: 1 });
+    expect(sumRes.truncated).toBe(true);
+    expect(sumRes.text.length).toBeLessThanOrEqual(600);
+    expect(sumRes.text).not.toContain('SUMMARY_MARKER');
+
+    const emojiUser: UnifiedMessage[] = [
+      {
+        kind: 'user',
+        id: 'u-emoji',
+        turnId: 1,
+        text: `PREFIX_KEEP ${'😀'.repeat(1_200)} TAIL_CONSTRAINT`,
+        attachments: ['/tmp/a.pdf', '/tmp/b.pdf'],
+        createdAt: 1,
+      },
+      { kind: 'text', id: 'a-emoji', turnId: 1, text: 'latest reply ok', streaming: false, createdAt: 2 },
+    ];
+    const emojiRes = serializeHistoryWithStats(emojiUser, { budget: 900, recentTurns: 1 });
+    expect(emojiRes.truncated).toBe(true);
+    expect(emojiRes.text.length).toBeLessThanOrEqual(900);
+    expect(emojiRes.text).toContain('【用户】PREFIX_KEEP');
+    expect(emojiRes.text).toContain('TAIL_CONSTRAINT');
+    expect(emojiRes.text).toContain('/tmp/a.pdf');
+    expect(emojiRes.text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+
+    // 短正文 + 超长 extras：正文只出现一次，且不插入假「中间内容已省略」
+    const shortBodyLongExtras: UnifiedMessage[] = [
+      {
+        kind: 'user',
+        id: 'u-short-long-ext',
+        turnId: 1,
+        text: 'DO_ONCE',
+        attachments: [`/tmp/${'p'.repeat(1_200)}.pdf`],
+        createdAt: 1,
+      },
+      { kind: 'text', id: 'a-short-long-ext', turnId: 1, text: 'done', streaming: false, createdAt: 2 },
+    ];
+    const shortExtRes = serializeHistoryWithStats(shortBodyLongExtras, { budget: 600, recentTurns: 1 });
+    expect(shortExtRes.truncated).toBe(true);
+    expect(shortExtRes.text.split('DO_ONCE')).toHaveLength(2);
+    expect(shortExtRes.text).not.toContain('中间内容已省略');
+
+    // 空白工具输出 / 子代理输出不虚增 keptToolOutputs / keptSubagentOutputs；单条长尾仅渲染一次 midMarker
+    const blankTools: UnifiedMessage[] = [
+      { kind: 'user', id: 'u-bt', turnId: 1, text: 'check blanks', createdAt: 1 },
+      { kind: 'tool_call', id: 't-bt', turnId: 1, toolCallId: 'c-bt', title: 'bash', toolKind: 'bash', status: 'completed', content: { text: '   ' }, createdAt: 2 },
+      { kind: 'tool_call', id: 's-bt', turnId: 1, toolCallId: 'cs-bt', title: 'sub', toolKind: 'task', status: 'completed', content: { text: '  \n ' }, createdAt: 3 },
+      { kind: 'text', id: 'a-bt', turnId: 1, text: 'TAIL_LONG_'.repeat(300), streaming: false, createdAt: 4 },
+    ];
+    const blankRes = serializeHistoryFitted(blankTools, 500);
+    expect(blankRes.keptToolOutputs).toBe(0);
+    expect(blankRes.keptSubagentOutputs).toBe(0);
+    expect(blankRes.text.split('…（中间内容已省略）…').length - 1).toBeLessThanOrEqual(1);
+  });
+
+  it('overview 100k 路径、200+ omissionLine 有界收口，且 NaN / 负预算 fail-closed', () => {
+    const hugePath = `src/${'a'.repeat(100_000)}.ts`;
+    const withHugePath: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'check path', createdAt: 1 },
+      {
+        kind: 'tool_call',
+        id: 't1',
+        turnId: 1,
+        toolCallId: 'c1',
+        title: 'edit',
+        toolKind: 'edit',
+        locations: [hugePath],
+        status: 'completed',
+        content: { text: 'ok' },
+        createdAt: 2,
+      },
+    ];
+    const pathRes = serializeHistoryWithStats(withHugePath, { budget: 2_000, recentTurns: 1 });
+    expect(pathRes.text.length).toBeLessThanOrEqual(2_000);
+
+    const manyTurns: UnifiedMessage[] = [];
+    for (let i = 1; i <= 220; i++) {
+      manyTurns.push({ kind: 'user', id: `u-${i}`, turnId: i, text: `第${i}轮很长提问${'问'.repeat(50)}`, createdAt: i * 2 });
+      manyTurns.push({ kind: 'text', id: `a-${i}`, turnId: i, text: `答-${i}`.repeat(40), streaming: false, createdAt: i * 2 + 1 });
+    }
+    const omitRes = serializeHistoryWithStats(manyTurns, { budget: 2_000, recentTurns: 1 });
+    expect(omitRes.droppedTurns).toBeGreaterThan(200);
+    expect(omitRes.text.length).toBeLessThanOrEqual(2_000);
+    expect(omitRes.text).toContain('【用户】第220轮');
+
+    const nanRes = serializeHistoryWithStats(withHugePath, { budget: Number.NaN });
+    const negRes = serializeHistoryWithStats(withHugePath, { budget: -100 });
+    expect(nanRes.truncated).toBe(true);
+    expect(negRes.truncated).toBe(true);
+    expect(nanRes.text).toContain('更早内容已截断');
+    expect(negRes.text).toContain('更早内容已截断');
+  });
+
+  it('dropTailUser 选项化：精确 id 防误删新 U2、failedTurnId 仅删有限正整数连续尾部且保摘要、支持 preAnnouncedTail', () => {
+    const summary: UnifiedMessage = { kind: 'user', id: 'compact-summary-1', turnId: 1, text: 'compact sum', createdAt: 1 };
+    const ack: UnifiedMessage = { kind: 'text', id: 'compact-ack-1', turnId: 1, text: 'ack', streaming: false, createdAt: 2 };
+    const u1: UnifiedMessage = { kind: 'user', id: 'u1', turnId: 1, text: 'first', createdAt: 3 };
+    const a1: UnifiedMessage = { kind: 'text', id: 'a1', turnId: 1, text: 'ans1', streaming: false, createdAt: 4 };
+    const u2: UnifiedMessage = { kind: 'user', id: 'u2', turnId: 2, text: 'second', createdAt: 5 };
+    const e2: UnifiedMessage = { kind: 'error', id: 'e2', turnId: 2, message: 'quota', createdAt: 6 };
+
+    // 匹配最后一个真实 user 时精确截尾
+    expect(dropTailUser([summary, ack, u1, a1, u2, e2], { targetUserMessageId: 'u2' })).toEqual([summary, ack, u1, a1]);
+    // 过期 id（非最后真实 user）绝不误删 U2（即使同时传入 failedTurnId: 2 也不得误删 Turn 2）
+    const a2: UnifiedMessage = { kind: 'text', id: 'a2', turnId: 2, text: 'ans2', streaming: false, createdAt: 5.5 };
+    expect(dropTailUser([summary, ack, u1, a1, u2, a2, e2], { targetUserMessageId: 'u1', failedTurnId: 2 })).toEqual([
+      summary,
+      ack,
+      u1,
+      a1,
+      u2,
+      a2,
+      e2,
+    ]);
+    // failedTurnId 为 0 / -1 / undefined 时不删
+    expect(dropTailUser([u1, a1], { failedTurnId: 0 })).toEqual([u1, a1]);
+    expect(dropTailUser([u1, a1], { failedTurnId: -1 })).toEqual([u1, a1]);
+    // failedTurnId 与 compact-summary-* 同号时仅删尾部非摘要残留
+    expect(dropTailUser([summary, ack, u1, e2], { failedTurnId: 2 })).toEqual([summary, ack, u1]);
+    const sameTurnErr: UnifiedMessage = { kind: 'error', id: 'e1', turnId: 1, message: 'quota', createdAt: 5 };
+    expect(dropTailUser([summary, ack, sameTurnErr], { failedTurnId: 1 })).toEqual([summary, ack]);
+    // preAnnouncedTail 删除末尾 turnId===0 非摘要用户行（即使后面已落盘 partial/error/turn_end 尾帧）
+    const pre: UnifiedMessage = { kind: 'user', id: 'pre-1', turnId: 0, text: 'race pre', createdAt: 10 };
+    const preErr: UnifiedMessage = { kind: 'error', id: 'pre-e', turnId: 1, message: 'quota', createdAt: 11 };
+    const preEnd: UnifiedMessage = { kind: 'turn_end', id: 'pre-end', turnId: 1, stopReason: 'error', createdAt: 12 };
+    expect(dropTailUser([u1, a1, pre], { dropPreAnnouncedTail: true })).toEqual([u1, a1]);
+    expect(dropTailUser([u1, a1, pre, preErr, preEnd], { dropPreAnnouncedTail: true, failedTurnId: 1 })).toEqual([u1, a1]);
+    expect(dropTailUser([u1, a1, u2], { dropPreAnnouncedTail: true })).toEqual([u1, a1, u2]);
+  });
+
+  it('forkIdentity 显式标注当前会话与父会话边界（中英文、预算计入、贪心快路径零回退及非法值回落）', async () => {
+    const { stripPriorHistorySeed } = await import('./sessionRehome');
+    const msgs: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '报告制作测试', createdAt: 1 },
+      {
+        kind: 'tool_call',
+        id: 't1',
+        turnId: 1,
+        toolCallId: 'tc1',
+        title: 'edit report',
+        toolKind: 'edit',
+        locations: ['src/report.ts'],
+        status: 'completed',
+        content: { text: 'x'.repeat(800) },
+        createdAt: 2,
+      },
+      { kind: 'text', id: 'a1', turnId: 1, text: '测试完成', streaming: false, createdAt: 3 },
+      { kind: 'user', id: 'u2', turnId: 2, text: '再核查一遍', createdAt: 4 },
+      {
+        kind: 'tool_call',
+        id: 't2',
+        turnId: 2,
+        toolCallId: 'tc2',
+        title: 'run check',
+        toolKind: 'bash',
+        status: 'completed',
+        content: { text: 'y'.repeat(800) },
+        createdAt: 5,
+      },
+      { kind: 'text', id: 'a2', turnId: 2, text: '已核查', streaming: false, createdAt: 6 },
+    ];
+    const forkIdentity = { currentSessionId: '121228ea-child', parentSessionId: '7604a2cc-parent' };
+
+    const zh = serializeHistoryWithStats(msgs, { budget: 'full', forkIdentity });
+    expect(zh.text.startsWith('current_session_id=121228ea-child\nforked_from_session_id=7604a2cc-parent\nhistory_inherited_from=7604a2cc-parent\n')).toBe(true);
+    expect(zh.text).toContain('父会话并非当前会话');
+    expect(zh.text).toContain('继承历史中已改动的文件');
+    expect(zh.text).not.toContain('以下是本会话此前的对话与执行历史');
+    expect(stripPriorHistorySeed(zh.text)).toBeUndefined();
+
+    setMainLang('en');
+    try {
+      const en = serializeHistoryWithStats(msgs, { budget: 'full', forkIdentity });
+      expect(en.text).toContain('current_session_id=121228ea-child');
+      expect(en.text).toContain('forked_from_session_id=7604a2cc-parent');
+      expect(en.text).toContain('history_inherited_from=7604a2cc-parent');
+      expect(en.text).toContain('the parent is NOT this session');
+      expect(en.text).toContain('Files modified in the inherited history');
+      expect(en.text).not.toContain('prior conversation and execution history of this session');
+      expect(stripPriorHistorySeed(en.text)).toBeUndefined();
+    } finally {
+      setMainLang('zh');
+    }
+
+    // 同 ID 或空白 ID 回落普通文案（不输出自指 fork 声明）
+    const selfId = serializeHistoryWithStats(msgs, {
+      budget: 'full',
+      forkIdentity: { currentSessionId: 'same-id', parentSessionId: 'same-id' },
+    });
+    expect(selfId.text).not.toContain('forked_from_session_id=');
+    expect(selfId.text).toContain('以下是本会话此前的对话与执行历史');
+
+    // serializeHistoryFitted 透传 forkIdentity 且量尺与产出同口径（不触发二分回退、严格守预算）
+    const floorWithId = serializeHistoryWithStats(msgs, {
+      budget: 'full',
+      toolOutputFromIndex: msgs.length,
+      keepSubagentOutputs: true,
+      forkIdentity,
+    }).text.length;
+    const prevFallbacks = seedFittedDiagnostics.binaryFallbacks;
+    const fittedBudget = floorWithId + 900;
+    const fitted = serializeHistoryFitted(msgs, fittedBudget, { forkIdentity });
+    expect(seedFittedDiagnostics.binaryFallbacks).toBe(prevFallbacks);
+    expect(fitted.text.length).toBeLessThanOrEqual(fittedBudget);
+    expect(fitted.text).toContain('current_session_id=121228ea-child');
+    expect(fitted.text).toContain('forked_from_session_id=7604a2cc-parent');
+
+    // 空白 ID 回落普通文案；极小或负数预算要么完整保留三行身份头，要么整段返空
+    const blankId = serializeHistoryWithStats(msgs, {
+      budget: 'full',
+      forkIdentity: { currentSessionId: '   ', parentSessionId: '7604a2cc-parent' },
+    });
+    expect(blankId.text).not.toContain('forked_from_session_id=');
+    for (const tiny of [-10, 0, 50, 120]) {
+      const res = serializeHistoryFitted(msgs, tiny, { forkIdentity });
+      if (res.text) {
+        expect(res.text.startsWith('current_session_id=121228ea-child\nforked_from_session_id=7604a2cc-parent\nhistory_inherited_from=7604a2cc-parent\n')).toBe(true);
+      } else {
+        expect(res.text).toBe('');
+      }
+    }
+
+    // forkIdentityForMeta 与 previewForkIdentityForSource 口径
+    expect(forkIdentityForMeta({ id: 'b', parentId: 'a' })).toEqual({ currentSessionId: 'b', parentSessionId: 'a' });
+    expect(forkIdentityForMeta({ id: 'a', parentId: 'a' })).toBeUndefined();
+    expect(forkIdentityForMeta({ id: 'b', parentId: 'a', raceId: 'r1' })).toBeUndefined();
+    expect(forkIdentityForMeta({ id: 'b', parentId: 'a', derivedKind: 'xagent' })).toBeUndefined();
+    const preview = previewForkIdentityForSource({ id: '7604a2cc-0000-4000-8000-000000000001' });
+    expect(preview?.currentSessionId).toHaveLength(36);
+    expect(preview?.parentSessionId).toBe('7604a2cc-0000-4000-8000-000000000001');
+    expect(preview?.currentSessionId).not.toBe(preview?.parentSessionId);
   });
 });

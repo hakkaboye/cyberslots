@@ -2706,4 +2706,366 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     );
     expect(frameBytes).toBeLessThanOrEqual(1_048_576);
   });
+
+  it('clampPromptSeedToFrameLimit：Antigravity 57,600 字符硬限收窄/清空 seed 放行大正文，anchor 缺失或 rebuildFrame 返 undefined 时拒改 meta', async () => {
+    const { clampPromptSeedToFrameLimit } = await import('./sessionSeedShrink');
+    const makeAgySession = (seed: string): { meta: SessionMeta } => ({
+      meta: makeMeta({ engine: 'antigravity', contextSeed: seed }),
+    });
+    const baseHost = {
+      sessions: new Map<string, LiveSession>(),
+      handoverReceipts: new Map(),
+      usageSeedCache: new Map(),
+      lastUsageSnapshot: new Map(),
+      getMessages: (): UnifiedMessage[] => [
+        { kind: 'user', id: 'u1', turnId: 1, text: '历史任务', createdAt: 1 },
+        { kind: 'text', id: 'a1', turnId: 1, text: '历史输出'.repeat(15_000), streaming: false, createdAt: 2 },
+      ],
+      replaySeedBudgetForSync: () => 57_600,
+      persistMetas: vi.fn(),
+      persistMetasNow: vi.fn(async () => undefined),
+      forward: vi.fn(),
+    };
+
+    // 1) seed + 当前提问超过 57,600 字符 → 收窄 seed 并保持 <= 57,600
+    const longSeed = `<history>\n${'h'.repeat(56_000)}\n</history>`;
+    const s1 = makeAgySession(longSeed);
+    const res1 = await clampPromptSeedToFrameLimit({
+      host: baseHost,
+      session: s1,
+      signal: new AbortController().signal,
+      abortable: (_sig, p) => p,
+      engineText: `当前提问：${'q'.repeat(3_000)}\n\n${longSeed}`,
+      seedAttached: true,
+      attachments: undefined,
+      rebuildFrame: (nextSeed) => (nextSeed ? `当前提问：${'q'.repeat(3_000)}\n\n${nextSeed}` : `当前提问：${'q'.repeat(3_000)}`),
+    });
+    expect(res1.seedAttached).toBe(true);
+    expect(res1.engineText.length).toBeLessThanOrEqual(57_600);
+    expect(s1.meta.contextSeed).toBeTruthy();
+
+    // 2) 非 seed 正文自身超过 57,600 → 退化清空 seed，不截断用户正文
+    const hugePrompt = `P_${'x'.repeat(58_000)}`;
+    const s2 = makeAgySession('<history>old</history>');
+    const res2 = await clampPromptSeedToFrameLimit({
+      host: baseHost,
+      session: s2,
+      signal: new AbortController().signal,
+      abortable: (_sig, p) => p,
+      engineText: `${hugePrompt}\n\n<history>old</history>`,
+      seedAttached: true,
+      attachments: undefined,
+      rebuildFrame: (nextSeed) => (nextSeed ? `${hugePrompt}\n\n${nextSeed}` : hugePrompt),
+    });
+    expect(res2.seedAttached).toBe(false);
+    expect(res2.engineText).toBe(hugePrompt);
+    expect(s2.meta.contextSeed).toBeUndefined();
+
+    // 3) rebuildFrame 返回 undefined → 抛错且绝不污染 contextSeed meta
+    const s3 = makeAgySession(longSeed);
+    await expect(
+      clampPromptSeedToFrameLimit({
+        host: baseHost,
+        session: s3,
+        signal: new AbortController().signal,
+        abortable: (_sig, p) => p,
+        engineText: `ask\n\n${'z'.repeat(3_000)}\n\n${longSeed}`,
+        seedAttached: true,
+        attachments: undefined,
+        rebuildFrame: () => undefined,
+      }),
+    ).rejects.toThrow();
+    expect(s3.meta.contextSeed).toBe(longSeed);
+
+    // 4) 无 rebuildFrame 且 lastIndexOf 找不到 prevSeed → 抛错且绝不污染 contextSeed meta
+    const s4 = makeAgySession(longSeed);
+    await expect(
+      clampPromptSeedToFrameLimit({
+        host: baseHost,
+        session: s4,
+        signal: new AbortController().signal,
+        abortable: (_sig, p) => p,
+        engineText: `NO_SEED_ANCHOR ${'z'.repeat(60_000)}`,
+        seedAttached: true,
+        attachments: undefined,
+      }),
+    ).rejects.toThrow();
+    expect(s4.meta.contextSeed).toBe(longSeed);
+
+    // 5) 动态 workspaceFacts 复算：收窄 seed 导致「当前根目录列表」标记消失、facts 重新出现时，有界循环继续收窄保证终帧 <= 57,600
+    const { buildSeededPromptFrame, injectSyntheticOriginForSeed, mergeUnseededDocumentResult } = await import('./sessionSeedShrink');
+    const markedSeed = `<history>\n当前根目录列表\n${'h'.repeat(55_000)}\n</history>`;
+    const s5 = makeAgySession(markedSeed);
+    const frameForSeed = (nextSeed: string) =>
+      buildSeededPromptFrame({
+        engine: 'antigravity',
+        nextSeed,
+        initialRoute: null,
+        text: 'q'.repeat(2_610),
+        expandedEngineBase: 'q'.repeat(2_610),
+        nativeSlash: false,
+        docSuffix: '',
+        computeFacts: (seed) => (seed?.includes('当前根目录列表') ? undefined : '当前根目录列表：\n- /a\n- /b'),
+        attachLinks: (b) => b,
+        expandLinks: (b) => b,
+        wrapFacts: (b, f) => (f ? `${f}\n\n${b}` : b),
+        wrapReadOnly: (b) => b,
+      });
+    const res5 = await clampPromptSeedToFrameLimit({
+      host: baseHost,
+      session: s5,
+      signal: new AbortController().signal,
+      abortable: (_sig, p) => p,
+      engineText: frameForSeed(markedSeed),
+      seedAttached: true,
+      attachments: undefined,
+      rebuildFrame: frameForSeed,
+    });
+    expect(res5.engineText.length).toBeLessThanOrEqual(57_600);
+
+    // 6) mergeUnseededDocumentResult：纯空白 / 空串 + 文档附件保留 seed 并补 \n\n，意外前缀失配则 seedDropped=true
+    const blankMerged = mergeUnseededDocumentResult('   ', '<history>KEEP</history>\n\nUser:  ', { text: '[Attachment 1]', attachments: [] }, ['/a.pdf']);
+    expect(blankMerged.seedDropped).toBe(false);
+    expect(blankMerged.engineText).toBe('<history>KEEP</history>\n\nUser:  \n\n[Attachment 1]');
+    const emptyMerged = mergeUnseededDocumentResult('', '<history>KEEP</history>', { text: '[Attachment 1]', attachments: [] }, ['/a.pdf']);
+    expect(emptyMerged.seedDropped).toBe(false);
+    expect(emptyMerged.engineText).toBe('<history>KEEP</history>\n\n[Attachment 1]');
+    const mismatchMerged = mergeUnseededDocumentResult('hello', '<history>KEEP</history>', { text: 'OTHER', attachments: [] }, ['/a.pdf']);
+    expect(mismatchMerged.seedDropped).toBe(true);
+
+    // 7) injectSyntheticOriginForSeed：attachments: [] 显式清空已提取文档的旧附件，防止重复提取
+    const injected = injectSyntheticOriginForSeed(
+      [{ kind: 'user', id: 'u-doc', turnId: 1, text: 'read pdf', attachments: ['/a.pdf'], createdAt: 1 }],
+      { messageId: 'u-doc', engineText: 'read pdf\n\nDOC_BODY', attachments: [] },
+    );
+    expect((injected[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments).toEqual([]);
+  });
+
+  it('SessionRetryRouter engine-resumed 保留 retry-retained Attempt（user-cancel / closed 才清理），且 handover suffix-overflow 中止切号', async () => {
+    const { SessionRetryRouter } = await import('./sessionRetryRouter');
+    const clearMock = vi.fn();
+    const session = makeSession({ meta: { engine: 'antigravity', status: 'running' } });
+    const retryChains = new Map();
+    const routerHost: EventRouterHost = {
+      sessions: new Map([[session.meta.id, session]]),
+      settings: {
+        get: () => ({
+          errorRetry: { enabled: true, maxAttempts: 3, initialDelayMs: 500, maxDelayMs: 1000, jitterRatio: 0 },
+          notifications: { taskComplete: false, question: false, error: false },
+          language: 'zh',
+        }),
+      },
+      messageStore: { fold: () => [], append: () => undefined, flush: () => undefined, snapshot: async () => undefined, digestOf: () => '' },
+      changes: {
+        noteTurnEnded: () => undefined,
+        scanTurnEnd: async () => undefined,
+        onTurnStart: async () => undefined,
+        rebindRoot: async () => undefined,
+        noteFileCapable: () => undefined,
+        noteShellPaths: () => undefined,
+        noteOpaqueWrite: () => undefined,
+        noteEdit: () => undefined,
+        noteToolTerminal: () => undefined,
+      },
+      turnInvariants: { observe: () => undefined },
+      turnOrdering: {
+        dropRetiredEvent: () => undefined,
+        beforeEngineEvent: () => undefined,
+        retireTurn: () => undefined,
+        dispatchOwnerFor: () => undefined,
+        completeTurnStart: () => ({ source: 'self-resumed' }),
+      },
+      turnError: new Map(),
+      retryChains,
+      userStopPending: new Set<string>(),
+      retryPromptMarkers: new Map<string, string>(),
+      foldPrevPlanMode: new Map(),
+      runtimeSnaps: new Map(),
+      lastUsageSnapshot: new Map(),
+      usageSeedCache: new Map(),
+      seedPreserve: new Set(),
+      seedErroredTurns: new Set(),
+      seedInflight: new Map(),
+      deferredCompletion: new Set(),
+      scanSettle: new Map(),
+      goalDispatchInFlight: new Set(),
+      goalStatus: new Map(),
+      goalClocks: new Map(),
+      pendingGoalDoneMsg: new Map(),
+      steerCancelInFlight: new Map(),
+      turnText: new Map(),
+      turnOpen: new Set(),
+      turnFresh: new Set(),
+      turnFallback: new Map(),
+      turnPlanDoc: new Map(),
+      liveSnippets: new Map(),
+      batchWindowMs: 50,
+      isShuttingDown: () => false,
+      getTarget: () => undefined,
+      notify: () => undefined,
+      uniqueWorktreeEntries: () => [],
+      getBatchQueue: () => [],
+      setBatchQueue: () => undefined,
+      getBatchTimer: () => null,
+      setBatchTimer: () => undefined,
+      bgTasksFor: () => undefined,
+      withSessionTurnId: (_id, ev) => ev,
+      observeAgyRecovery: () => undefined,
+      unattendedAutoForAccountRecovery: () => false,
+      clearRetryRetainedAgyAttempt: clearMock,
+      trackTurnOutputDuration: (_id, ev) => ev,
+      trackUsageCheckpoint: () => undefined,
+      noteAdapterUse: () => undefined,
+      recordSubagentApplyEvidence: () => undefined,
+      stampTurnClock: () => undefined,
+      clearTurnClock: () => undefined,
+      flushBackgroundUsage: () => undefined,
+      markRetiredEpoch: () => undefined,
+      bumpAdapterEpoch: () => 0,
+      persistMetas: () => undefined,
+      sweepIdleAdapters: () => undefined,
+      flushEngineSubagentApply: () => undefined,
+      deliverSessionSystemNote: () => undefined,
+      getMessages: () => [],
+      seedHistoryFor: async () => undefined,
+      noteRuntimeSnap: () => undefined,
+      syncContextWindowForModel: () => undefined,
+      scheduleDeferredRealize: () => undefined,
+      queueBgNotice: () => undefined,
+      announceGoalDone: () => undefined,
+      flushPendingSteerEcho: () => undefined,
+      cancelPendingSteerEcho: () => undefined,
+      notifyBuiltinMcpTurnEnded: () => undefined,
+      replaySeedBudgetForSync: () => 0,
+      queueSeedDocumentUpgrade: () => undefined,
+      refreshTowerSnapshot: async () => emptyTowerSnapshot(),
+      dropTowerSnapshot: () => undefined,
+      emitLiveSnippet: () => undefined,
+      emitLocal: () => undefined,
+      forward: () => undefined,
+      onEngineEvent: () => undefined,
+      prompt: async () => ({ delivered: true }),
+    };
+    const router = new SessionRetryRouter(routerHost);
+    router.ensureRetryChain(session.meta.id).start({
+      retryId: 'r1',
+      failedTurnId: 1,
+      maxAttempts: 2,
+      message: '503',
+      config: { initialDelayMs: 60_000, maxDelayMs: 60_000, jitterRatio: 0 },
+    });
+    // engine-resumed 不得清理 Attempt
+    router.cancelTurnRetry(session.meta.id, 'engine-resumed', false);
+    expect(clearMock).not.toHaveBeenCalled();
+
+    // user-cancel 必须清理 Attempt（重新获取活跃链，避免复用已被 delete 的旧实例）
+    router.ensureRetryChain(session.meta.id).start({
+      retryId: 'r2',
+      failedTurnId: 2,
+      maxAttempts: 2,
+      message: '503',
+      config: { initialDelayMs: 60_000, maxDelayMs: 60_000, jitterRatio: 0 },
+    });
+    router.cancelTurnRetry(session.meta.id, 'user-cancel', false);
+    expect(clearMock).toHaveBeenCalledWith(session.meta.id);
+
+    // suffix-overflow：中止 handover，不提交槽位也不关闭 runtime
+    const closeSpy = vi.fn(async () => undefined);
+    const persistSpy = vi.fn(async () => undefined);
+    const onCommitted = vi.fn();
+    const lcHost: RuntimeLifecycleHost = {
+      sessions: new Map([[session.meta.id, session]]),
+      settings: { get: () => ({ workspaceAutoTrust: false, engineDefaults: undefined }) },
+      userDataDir: '',
+      messageStore: {
+        readStartupFactsAsync: async () => ({ hasHistory: false, maxTurnId: 0 }),
+        isResident: () => false,
+        evict: async () => undefined,
+        flushAll: async () => undefined,
+        flush: () => undefined,
+      },
+      turnInvariants: { reset: () => undefined, forget: () => undefined },
+      agyRecovery: { pending: async () => undefined, dispose: async () => undefined },
+      turnClock: new TurnClock({ isActiveTurn: () => false, now: () => 1000, newId: () => 'c-ov' }),
+      steerEcho: { hasPending: () => false },
+      usageLedger: { flush: async () => undefined },
+      usageRollbackLedger: { flush: async () => undefined },
+      usageCheckpointLedger: { flush: async () => undefined },
+      closingSessions: new Set<string>(),
+      undoingSessions: new Set<string>(),
+      adapterDisposals: new Map(),
+      turnIdBase: new Map(),
+      lastUsageSnapshot: new Map(),
+      inFlightTurn: new Map(),
+      turnOpen: new Set(),
+      turnFresh: new Set(),
+      liveSnippets: new Map(),
+      turnError: new Map(),
+      userStopPending: new Set(),
+      retryChains: new Map(),
+      retryPromptMarkers: new Map(),
+      handoverReceipts: new Map(),
+      goalStatus: new Map(),
+      runtimeWireRecorders: new Map(),
+      isShuttingDown: () => false,
+      setShuttingDown: () => undefined,
+      isDispatching: () => false,
+      hasPendingDispatchAbort: () => false,
+      require: () => session,
+      ensureRuntime: async () => undefined,
+      startRuntime: async () => undefined,
+      buildAdapter: async () => {
+        throw new Error('not needed');
+      },
+      injectPendingNativeHandover: async () => undefined,
+      seedHistoryFor: vi.fn(async () => ({ wrote: false, reason: 'suffix-overflow' as const, budget: 57_600, suffixChars: 60_000 })),
+      rehomeHost: () => ({
+        getMessages: () => [],
+        lookupSessionMeta: () => undefined,
+        effectiveModelId: () => '',
+        settings: () => makeSettings(),
+        persistMetas: () => undefined,
+        seedHistoryFor: async () => ({ wrote: false }),
+        patchNoteById: () => undefined,
+        appendSystemNote: async () => undefined,
+      }),
+      announceSeedDowngrade: async () => undefined,
+      seedUsageOnStart: async () => undefined,
+      sweepIdleAdapters: () => undefined,
+      sessionMaxTurnId: () => 0,
+      flushBackgroundUsage: () => undefined,
+      checkpointInFlightUsage: () => undefined,
+      checkpointAllInFlight: () => undefined,
+      flushBatch: () => undefined,
+      persistMetas: () => undefined,
+      persistMetasNow: persistSpy,
+      persistUsageRowCacheNow: async () => undefined,
+      clearBackgroundTimers: () => undefined,
+      disposeAccountPool: async () => undefined,
+      setActiveAccountSlot: () => undefined,
+      bumpOrderingEpoch: () => undefined,
+      onAdapterEpochBumped: () => undefined,
+      hasPendingSteer: () => false,
+      resetEngineBgTasks: () => undefined,
+      close: closeSpy,
+      getMessages: () => [],
+      forward: () => undefined,
+      onEngineEvent: () => undefined,
+      adapterEpochFor: () => 0,
+      worktree: { ensureAlive: async () => undefined, markOwnership: async () => undefined },
+      trust: { isTrusted: async () => ({ trusted: true }), confirm: async () => undefined },
+      createUntrustedWorkspaceError: (engine, cwd) => new Error(`untrusted:${engine}:${cwd}`),
+      isMissingResumeTarget: () => false,
+      matchesLiveSessionRef: () => false,
+      supportsModelNotFoundHeal: () => false,
+      refreshOmpCatalog: async () => null,
+    };
+    const lc = new SessionRuntimeLifecycle(lcHost);
+    await expect(
+      lc.handoverAntigravityAccount(session.meta.id, 2, false, false, { onCommitted }),
+    ).rejects.toThrow('ANTIGRAVITY_HANDOVER_SUFFIX_OVERFLOW');
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(persistSpy).not.toHaveBeenCalled();
+    expect(onCommitted).not.toHaveBeenCalled();
+  });
 });

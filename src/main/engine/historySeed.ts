@@ -17,12 +17,13 @@
  *  不传 opts = 40k 预算 + SEED_RECENT_TURNS 轮全保真的分层档。
  */
 
+import { cutTail, cutText } from '@shared/text';
 import { estimateSeedTokens } from '@shared/seedTokens';
 import { engineManifest } from '@shared/engines';
 import { projectHistoryForHandover } from '@shared/raceHandoverProjection';
 import { expandSessionLinkDisplayText, filterStandaloneSessionLinks, formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { formatSessionLinkReturnPlainText, parseSessionLinkReturnEnvelope } from '@shared/sessionLinkReturn';
-import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
+import { type EngineId, type PermissionOptionView, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import { L } from '../i18n';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
@@ -124,9 +125,48 @@ export function replaySeedBudget(windowTokens: number | undefined): number {
  *  不截断（clip 的比较对 Infinity 恒为假，天然走原样返回分支）。 */
 const UNCAPPED = Number.POSITIVE_INFINITY;
 
+/** Fork/分支交接种子显式身份声明：防止子会话模型把继承自父会话的历史误判为「本会话」。 */
+export interface SeedForkIdentity {
+  currentSessionId: string;
+  parentSessionId: string;
+}
+
+function normalizeForkIdentity(identity?: SeedForkIdentity): SeedForkIdentity | undefined {
+  if (!identity) return undefined;
+  const currentSessionId = identity.currentSessionId.replace(/[\r\n]+/g, ' ').trim();
+  const parentSessionId = identity.parentSessionId.replace(/[\r\n]+/g, ' ').trim();
+  if (!currentSessionId || !parentSessionId || currentSessionId === parentSessionId) return undefined;
+  return { currentSessionId, parentSessionId };
+}
+
+/** 从会话元数据推导 fork/派生会话身份边界（SSOT；不依赖一次性 `contextSeedIsHandover`，排除赛马与内部派生会话）。 */
+export function forkIdentityForMeta(
+  meta: Pick<SessionMeta, 'id' | 'parentId' | 'raceId' | 'derivedKind'>,
+): SeedForkIdentity | undefined {
+  if (!meta.parentId || meta.raceId || meta.derivedKind) return undefined;
+  return normalizeForkIdentity({ currentSessionId: meta.id, parentSessionId: meta.parentId });
+}
+
+const PLACEHOLDER_FORK_CHILD_ID = '00000000-0000-0000-0000-000000000000';
+
+/** 切引擎预检尚无新子会话 ID 时使用与 UUID 等长的占位身份，保持预检与实际交付的头部字符/token/字节口径一致。 */
+export function previewForkIdentityForSource(
+  srcMeta: Pick<SessionMeta, 'id'>,
+): SeedForkIdentity | undefined {
+  const parentId = srcMeta.id.replace(/[\r\n]+/g, ' ').trim();
+  if (!parentId) return undefined;
+  const currentSessionId =
+    parentId === PLACEHOLDER_FORK_CHILD_ID
+      ? '00000000-0000-0000-0000-000000000001'
+      : PLACEHOLDER_FORK_CHILD_ID;
+  return { currentSessionId, parentSessionId: parentId };
+}
+
 /** 种子序列化选项。缺省（不传 opts）= SEED_MAX_CHARS 预算 + SEED_RECENT_TURNS 轮
  *  全保真的分层档（存量调用方与存量测试不受影响）。 */
 export interface SeedOptions {
+  /** 可选：fork/派生会话身份边界（有效且两者不同时写入种子头部，防止子会话误把父会话认作本会话）。 */
+  forkIdentity?: SeedForkIdentity;
   /** 数字 = 字符预算（超预算从最早轮次起整轮省略）；'full' = 全量档：不设上限、
    *  不丢轮次、不做单条截断（信息无损）。 */
   budget?: number | 'full';
@@ -219,10 +259,68 @@ function clip(s: string, max: number): string {
 
 // estimateSeedTokens 已提取至 `@shared/seedTokens` 并由本模块原样重导出。
 
-/** 原文安全重放时只去掉最后一条失败提问及其错误尾帧，保留此前完整历史。 */
-export function dropTailUser(messages: readonly UnifiedMessage[]): UnifiedMessage[] {
-  const index = messages.findLastIndex((message) => message.kind === 'user');
-  return index < 0 ? [...messages] : messages.slice(0, index);
+export interface DropTailUserOptions {
+  /** 精确待剔除的失败提问消息 ID（必须匹配最后一个非摘要 user）。 */
+  targetUserMessageId?: string;
+  /** 无匹配 targetUserMessageId 时的兜底：仅剔除尾部连续且 turnId 等于该有限正整数的非摘要残片。 */
+  failedTurnId?: number;
+  /** 仅用于尚未迁到统一落库点的预公告路径：剔除末尾一条 turnId === 0 的未执行预公告 user。 */
+  dropPreAnnouncedTail?: boolean;
+}
+
+export function isCompactionSummaryMessage(m: UnifiedMessage): boolean {
+  return m.kind === 'user' && m.id.startsWith('compact-summary-');
+}
+
+function isCompactionEnvelopeMessage(m: UnifiedMessage): boolean {
+  return m.id.startsWith('compact-summary-') || m.id.startsWith('compact-ack-');
+}
+
+/** 原文安全重放时只去掉最后一条失败提问及其错误尾帧，保留此前完整历史与压缩摘要。 */
+export function dropTailUser(
+  messages: readonly UnifiedMessage[],
+  opts?: DropTailUserOptions,
+): UnifiedMessage[] {
+  if (!opts) {
+    const index = messages.findLastIndex((message) => message.kind === 'user' && !isCompactionSummaryMessage(message));
+    return index < 0 ? [...messages] : messages.slice(0, index);
+  }
+  const lastRealUserIdx = messages.findLastIndex(
+    (message) => message.kind === 'user' && !isCompactionSummaryMessage(message),
+  );
+  if (opts.targetUserMessageId) {
+    const targetIdx = messages.findIndex(
+      (message) =>
+        message.kind === 'user' &&
+        message.id === opts.targetUserMessageId &&
+        !isCompactionSummaryMessage(message),
+    );
+    if (targetIdx >= 0 && targetIdx === lastRealUserIdx) {
+      return messages.slice(0, targetIdx);
+    }
+    // 显式锚点过期/未命中最后一个真实 user 时严禁回落到 failedTurnId 误删后续新回合。
+    return [...messages];
+  }
+  if (opts.dropPreAnnouncedTail && lastRealUserIdx >= 0 && messages[lastRealUserIdx]!.turnId === 0) {
+    // 预公告 user（turnId===0）在失败尾帧（error/turn_end）入库后不再位于数组末位，按最后真实 user 整段截尾。
+    return messages.slice(0, lastRealUserIdx);
+  }
+  if (
+    typeof opts.failedTurnId === 'number' &&
+    Number.isInteger(opts.failedTurnId) &&
+    opts.failedTurnId > 0
+  ) {
+    let end = messages.length;
+    while (end > 0) {
+      const m = messages[end - 1]!;
+      if (isCompactionEnvelopeMessage(m) || (end - 1 === 0 && isCompactionSummaryMessage(m))) break;
+      if (m.turnId !== opts.failedTurnId) break;
+      if (m.kind === 'user' && (!opts.targetUserMessageId || m.id !== opts.targetUserMessageId)) break;
+      end -= 1;
+    }
+    return end === messages.length ? [...messages] : messages.slice(0, end);
+  }
+  return [...messages];
 }
 
 function optionName(options: PermissionOptionView[], id?: string): string {
@@ -388,7 +486,13 @@ function serializeHistoryWithStatsInternal(
   const fullMode = opts?.budget === 'full';
   const uncapped = fullMode || opts?.proseUncapped === true;
   // 全量档无上限：下面所有比较对 Infinity 恒为假 = 不省略、不硬截断。
-  const budget = fullMode ? UNCAPPED : typeof opts?.budget === 'number' ? opts.budget : SEED_MAX_CHARS;
+  // NaN / 负值统一 fail-closed 钳到 0，防止 `length > NaN` 恒假绕过截断。
+  const rawBudget = fullMode ? UNCAPPED : typeof opts?.budget === 'number' ? opts.budget : SEED_MAX_CHARS;
+  const budget = fullMode
+    ? UNCAPPED
+    : Number.isFinite(rawBudget)
+      ? Math.max(0, Math.floor(rawBudget))
+      : 0;
   // recentTurns 只决定「最近 N 轮按全保真渲染」；**不再有任何整轮丢弃语义**
   //（2026-09-27 用户口径：`{mode:'recent'}` 那套「更早轮次一律省略」已删除 ——
   // 省略只能由预算驱动，且要走 keep-prose 的「正文全留」路径）。
@@ -447,7 +551,7 @@ function serializeHistoryWithStatsInternal(
           m.kind === 'tool_call' && m.toolKind !== 'think' && m.toolKind !== 'compact'
             ? resolveSeedToolOutput(m, toolOutputCache)
             : undefined;
-        if (resolvedOut?.text) {
+        if (resolvedOut?.text?.trim()) {
           if (keep) {
             keptOutputs += 1;
             if (resolvedOut.synthesizedDiff) compactedDiff += 1;
@@ -570,13 +674,60 @@ function serializeHistoryWithStatsInternal(
   // SEED_MAX_CHARS 的注释写的就是「总预算」，信封与截断前缀必须算在内，否则每次
   // 都在预算之外多带 ~141 字（超窗种子恰好卡在可用窗口边界时，吃掉的正是给系统提示
   // 留的预留）。overview 参与拼接但不随省略变化，故一次性算好。
-  const overview = edited.size
-    ? `${L('本会话此前已改动的文件（磁盘上即当前状态）：', 'Files modified earlier in this session (current state on disk):')}\n${[...edited].slice(0, 40).join('\n')}\n\n`
-    : '';
-  const historyOpenText = L(
-    '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
-    'The following is the prior conversation and execution history of this session (possibly executed by another AI engine). Continue working with this context:',
-  );
+  // 会话概览：全程改动过的文件清单 —— 即使早期轮次被省略，这条关键线索也不丢；
+  // 非全量档对路径单条与总量设上限，防超长路径把 fitBudget 吃成负数。
+  const forkIdentity = normalizeForkIdentity(opts?.forkIdentity);
+  const overviewHeader = forkIdentity
+    ? L(
+        '继承历史中已改动的文件（磁盘上即当前状态）：',
+        'Files modified in the inherited history (current state on disk):',
+      )
+    : L(
+        '本会话此前已改动的文件（磁盘上即当前状态）：',
+        'Files modified earlier in this session (current state on disk):',
+      );
+  let overview = '';
+  if (edited.size) {
+    const rawPaths = [...edited].slice(0, 40);
+    if (fullMode) {
+      overview = `${overviewHeader}\n${rawPaths.join('\n')}\n\n`;
+    } else {
+      const overviewCap = Math.max(0, Math.floor(budget * 0.2));
+      const boundedPaths = rawPaths.map((p) => (p.length > 260 ? `${cutText(p, 259)}…` : p));
+      const candidate = `${overviewHeader}\n${boundedPaths.join('\n')}\n\n`;
+      if (candidate.length <= overviewCap) {
+        overview = candidate;
+      } else if (overviewCap > overviewHeader.length + 12) {
+        const listBudget = overviewCap - overviewHeader.length - 5;
+        const keptLines: string[] = [];
+        let used = 0;
+        for (const p of boundedPaths) {
+          const add = p.length + (keptLines.length > 0 ? 1 : 0);
+          if (used + add > listBudget) break;
+          keptLines.push(p);
+          used += add;
+        }
+        if (keptLines.length > 0) {
+          overview = `${overviewHeader}\n${keptLines.join('\n')}\n…\n\n`;
+        }
+      }
+    }
+  }
+  const historyOpenText = forkIdentity
+    ? L(
+        `current_session_id=${forkIdentity.currentSessionId}\n` +
+          `forked_from_session_id=${forkIdentity.parentSessionId}\n` +
+          `history_inherited_from=${forkIdentity.parentSessionId}\n` +
+          `以下是包含从父会话（${forkIdentity.parentSessionId}）继承内容的对话与执行历史（可能由另一个 AI 引擎执行）。父会话与本会话（${forkIdentity.currentSessionId}）是两个独立会话，父会话并非当前会话，仍可作为 session link 的读取或派单目标；请基于本会话接续上下文继续工作：`,
+        `current_session_id=${forkIdentity.currentSessionId}\n` +
+          `forked_from_session_id=${forkIdentity.parentSessionId}\n` +
+          `history_inherited_from=${forkIdentity.parentSessionId}\n` +
+          `The following conversation and execution history includes history inherited from the parent session (${forkIdentity.parentSessionId}) (possibly executed by another AI engine). The parent session and this current session (${forkIdentity.currentSessionId}) are separate independent sessions — the parent is NOT this session and can still be targeted for session link reads or dispatches. Continue working in this session with this context:`,
+      )
+    : L(
+        '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
+        'The following is the prior conversation and execution history of this session (possibly executed by another AI engine). Continue working with this context:',
+      );
   const historyNoteText = L(
     '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
     'All tool calls and file changes in this history have already been executed; do NOT re-run them. The current files on disk are the source of truth.',
@@ -623,16 +774,333 @@ function serializeHistoryWithStatsInternal(
     }
   }
   let truncated = false;
-  if (transcript.length > fitBudget) {
-    // 保底轮次仍超预算（单轮超长工具输出等极端情形）— 尾部硬截断兑底。
-    // 全量档不会走到这里（无预算）。截断必须**如实披露**：droppedTurns 只数
-    // 「整轮省略」，这条是轮内截断，回执若只报轮数会漏掉这段损失。
-    // keep = 正文还能留多少：夹到 0 起，**不写 `slice(-keep)`**（keep=0 时 slice(-0)
-    // 等于 slice(0)，会把整段正文原样留下 —— 预算极小时反而最长的那个陷阱）。
+  if (transcript.length > fitBudget && Number.isFinite(budget)) {
+    // 仅在最终超限兜底分支触发（不改动 assemble / firstFittingDrop / cutoffByGreedy 算术自校）。
+    // 策略：保留轮留紧凑 user stub（不改变 droppedTurns 契约）、钉住最后一个非摘要活动轮 user 原文
+    // （头部前缀 + 正文头尾，extras 单独定额），工具/子代理卡原子化（全留或仅标题），计数严格按实际入选重算。
     const marker = L('…（更早内容已截断）\n', '... (earlier content truncated)\n');
-    const keep = Math.max(0, fitBudget - marker.length);
-    transcript = keep > 0 ? `${marker}${transcript.slice(-keep)}` : marker.trimEnd();
+    const midMarker = L('…（中间内容已省略）…', '… (middle content omitted) …');
     truncated = true;
+    if (fitBudget <= 0) {
+      keptOutputs = 0;
+      strippedOutputs = 0;
+      keptSubagent = 0;
+      compactedDiff = 0;
+      transcript = marker.trimEnd();
+    } else {
+      let activeTurnIdx = -1;
+      for (let i = turns.length - 1; i >= dropped; i -= 1) {
+        const firstUser = turns[i]!.find((m) => m.kind === 'user');
+        if (firstUser && !isCompactionSummaryMessage(firstUser)) {
+          activeTurnIdx = i;
+          break;
+        }
+      }
+      const boundedOmissionLine = (): string => {
+        if (dropped <= 0) return '';
+        const fullOmit = omissionLine(dropped, omissionJoined(dropped));
+        const omitCap = Math.max(0, Math.floor(fitBudget * 0.2));
+        if (fullOmit.length <= omitCap) return fullOmit;
+        const headPrefix = L(
+          `…（最早 ${dropped} 轮已省略，其间用户问过：`,
+          `... (${dropped} earliest turn(s) omitted; user requests during them: `,
+        );
+        const tailSuffix = L('）', ')');
+        if (omitCap <= headPrefix.length + tailSuffix.length + 1) {
+          const shortOmit = L(`…（最早 ${dropped} 轮已省略）`, `... (${dropped} earliest turn(s) omitted)`);
+          return shortOmit.length <= fitBudget ? shortOmit : '';
+        }
+        const innerBudget = omitCap - headPrefix.length - tailSuffix.length;
+        return `${headPrefix}${cutTail(omissionJoined(dropped), innerBudget)}${tailSuffix}`;
+      };
+      if (activeTurnIdx < 0) {
+        // 无非摘要活动轮 user：退回安全 cutTail（不把 compact-summary-* 当当前任务钉死），计数清零防虚报。
+        keptOutputs = 0;
+        strippedOutputs = 0;
+        keptSubagent = 0;
+        compactedDiff = 0;
+        const keep = Math.max(0, fitBudget - marker.length);
+        transcript = keep > 0 ? `${marker}${cutTail(transcript, keep)}` : marker.trimEnd();
+      } else {
+        const activeTurn = turns[activeTurnIdx]!;
+        const activeUserIdxInTurn = activeTurn.findIndex((m) => m.kind === 'user' && !isCompactionSummaryMessage(m));
+        const activeUser = activeTurn[activeUserIdxInTurn] as Extract<UnifiedMessage, { kind: 'user' }>;
+        let omitText = boundedOmissionLine();
+        const shortOmitText =
+          dropped > 0
+            ? (() => {
+                const s = L(`…（最早 ${dropped} 轮已省略）`, `... (${dropped} earliest turn(s) omitted)`);
+                return s.length <= fitBudget ? s : '';
+              })()
+            : '';
+
+        // 构造活动轮 user 的前缀、正文与 extras 分离表示（防 attachments 挤掉任务约束尾部）
+        const parsedReturn = parseSessionLinkReturnEnvelope(activeUser.text);
+        const userPrefix = parsedReturn ? '' : L('【用户】', '[User] ');
+        const rawUserBody = parsedReturn
+          ? formatSessionLinkReturnPlainText(parsedReturn, { prefix: L('跨对话回传: ', 'Returned from ') })
+          : expandSessionLinkDisplayText(activeUser.text, activeUser.sessionLinks);
+        const userExtrasParts: string[] = [];
+        if (!parsedReturn) {
+          if (activeUser.attachments?.length) {
+            userExtrasParts.push(`${L('附件: ', 'Attachment: ')}${activeUser.attachments.join(', ')}`);
+          }
+          if (activeUser.selections?.length) {
+            userExtrasParts.push(
+              `${L('引用: ', 'Refs: ')}${activeUser.selections
+                .map((sel) =>
+                  'termId' in sel
+                    ? `${sel.cwd}${L(`（终端 ${sel.text.split('\n').length} 行）`, ` (terminal ${sel.text.split('\n').length} lines)`)}`
+                    : 'path' in sel
+                      ? `${sel.path}#L${sel.startLine}-${sel.endLine}`
+                      : sel.kind === 'race_artifact'
+                        ? `${L('赛马产物: ', 'Race artifact: ')}${sel.title}`
+                        : `${sel.url}${L(`（网页批注${sel.selector ? ` ${sel.selector}` : ''}${sel.instruction ? `：${sel.instruction}` : ''}）`, ` (web annotation${sel.selector ? ` ${sel.selector}` : ''}${sel.instruction ? `: ${sel.instruction}` : ''})`)}`,
+                )
+                .join(', ')}`,
+            );
+          }
+          const standaloneLinks = filterStandaloneSessionLinks(activeUser.sessionLinks, activeUser.text, rawUserBody);
+          if (standaloneLinks.length > 0) {
+            userExtrasParts.push(
+              `${L('引用对话: ', 'Referenced sessions: ')}${standaloneLinks.map((l) => `${l.mode === 'dispatch' ? '⚡' : '📖'} ${l.targetTitle || l.targetSessionId}`).join(', ')}`,
+            );
+          }
+        }
+        const userExtrasBlock = userExtrasParts.length
+          ? L(`\n（${userExtrasParts.join('；')}）`, `\n(${userExtrasParts.join('; ')})`)
+          : '';
+        const fullUserLine = `${userPrefix}${rawUserBody}${userExtrasBlock}`;
+
+        // 收集活动轮 user 之后及后续轮次的原子候选消息（按时间顺序）
+        const tailCandidates: Array<{ msg: UnifiedMessage; full: boolean }> = [];
+        for (let j = activeUserIdxInTurn + 1; j < activeTurn.length; j += 1) {
+          tailCandidates.push({ msg: activeTurn[j]!, full: activeTurnIdx >= recentStart });
+        }
+        for (let i = activeTurnIdx + 1; i < turns.length; i += 1) {
+          for (const msg of turns[i]!) {
+            tailCandidates.push({ msg, full: i >= recentStart });
+          }
+        }
+
+        // 先构造保留轮 [dropped, activeTurnIdx - 1] 的紧凑 user stub（排除压缩摘要，保持 droppedTurns 口径不变）
+        const stubLines: string[] = [];
+        for (let i = dropped; i < activeTurnIdx; i += 1) {
+          const uMsg = turns[i]!.find(
+            (m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && !isCompactionSummaryMessage(m),
+          );
+          if (!uMsg) continue;
+          const clean = formatSessionLinkPlainText(uMsg.text, uMsg.sessionLinks).replace(/\s+/g, ' ').trim();
+          stubLines.push(`${L('【用户】', '[User] ')}${cutText(clean || '…', 60)}`);
+        }
+
+        const headParts: string[] = omitText ? [omitText] : [];
+        const contentBudget = Math.max(0, fitBudget - marker.length);
+        const baseAvailForCore = Math.max(0, contentBudget - (omitText ? omitText.length + 2 : 0));
+        // 若存在尾部消息，保底预留最多 45% 给最新轨迹，防超长 user 挤光最新报错/结论
+        const minTailReserve = tailCandidates.length > 0 ? Math.min(Math.floor(baseAvailForCore * 0.45), 1_200) : 0;
+        const userMaxBudget = Math.max(0, baseAvailForCore - minTailReserve - (tailCandidates.length > 0 ? midMarker.length + 2 : 0));
+        let userLine = '';
+        if (fullUserLine.length <= userMaxBudget) {
+          userLine = fullUserLine;
+        } else if (userMaxBudget <= userPrefix.length) {
+          userLine = userMaxBudget > 0 ? cutText(userPrefix, userMaxBudget) : '';
+        } else {
+          const availBody = userMaxBudget - userPrefix.length;
+          // 显式为 extras 预留上限 30%（长正文不吞光附件/选区/引用；短正文不重复拼接也不插假省略标记）。
+          const extrasCap = userExtrasBlock
+            ? Math.min(userExtrasBlock.length, Math.max(0, Math.floor(availBody * 0.3)))
+            : 0;
+          const bodyCap = availBody - extrasCap;
+          if (rawUserBody.length <= bodyCap) {
+            const extrasRem = Math.max(0, availBody - rawUserBody.length);
+            userLine = `${userPrefix}${rawUserBody}${extrasRem > 0 ? cutText(userExtrasBlock, extrasRem) : ''}`;
+          } else if (bodyCap <= midMarker.length) {
+            const bodySlice = cutText(rawUserBody, bodyCap);
+            const extrasRem = Math.max(0, availBody - bodySlice.length);
+            userLine = `${userPrefix}${bodySlice}${extrasRem > 0 ? cutText(userExtrasBlock, extrasRem) : ''}`;
+          } else {
+            const half = Math.floor((bodyCap - midMarker.length) / 2);
+            const tailLen = bodyCap - midMarker.length - half;
+            const headPart = cutText(rawUserBody, half);
+            const tailPart = cutTail(rawUserBody, tailLen);
+            const usedBody = headPart.length + midMarker.length + tailPart.length;
+            const extrasRem = Math.max(0, availBody - usedBody);
+            const extrasSlice = extrasRem > 0 ? cutText(userExtrasBlock, extrasRem) : '';
+            userLine = `${userPrefix}${headPart}${midMarker}${tailPart}${extrasSlice}`;
+          }
+        }
+
+        // 先从尾部反向原子挑选消息（工具/子代理卡全留或仅标题，绝不切半），
+        // 避免保留轮紧凑 user stub 提前瓜分预算导致子代理结论/最新回复被挤掉。
+        const pickTail = (avail: number) => {
+          const picked: Array<{
+            text: string;
+            keptFull: boolean;
+            hasOut: boolean;
+            isSubagent: boolean;
+            synthesizedDiff: boolean;
+          }> = [];
+          let used = 0;
+          let droppedAny = false;
+          for (let idx = tailCandidates.length - 1; idx >= 0; idx -= 1) {
+            const { msg, full } = tailCandidates[idx]!;
+            if (msg.kind === 'tool_call') {
+              if (msg.toolKind === 'think' || msg.toolKind === 'compact') continue;
+              const resolvedOut = resolveSeedToolOutput(msg, toolOutputCache);
+              const hasOut = Boolean(resolvedOut.text?.trim());
+              const isSub = exemptSubagent && isSubagentCard(msg);
+              const byCutoff = indexOf ? (indexOf.get(msg) ?? 0) >= outputFrom! : full;
+              const wantFull = byCutoff || isSub;
+              const fullLine = wantFull
+                ? seedLine(msg, full, lastPlanId, uncapped, true, unfinishedBudgets.get(msg), resolvedOut)
+                : null;
+              const headLine = seedLine(msg, full, lastPlanId, uncapped, false, undefined, resolvedOut);
+              const sep = picked.length > 0 ? 1 : 0;
+              if (fullLine !== null && used + sep + fullLine.length <= avail) {
+                picked.push({
+                  text: fullLine,
+                  keptFull: hasOut,
+                  hasOut,
+                  isSubagent: isSub,
+                  synthesizedDiff: hasOut && resolvedOut.synthesizedDiff,
+                });
+                used += sep + fullLine.length;
+                continue;
+              }
+              if (headLine !== null && used + sep + headLine.length <= avail) {
+                picked.push({
+                  text: headLine,
+                  keptFull: false,
+                  hasOut,
+                  isSubagent: isSub,
+                  synthesizedDiff: false,
+                });
+                used += sep + headLine.length;
+                continue;
+              }
+              droppedAny = true;
+              break;
+            }
+            const line = seedLine(msg, full, lastPlanId, uncapped, full, unfinishedBudgets.get(msg));
+            if (line === null) continue;
+            const sep = picked.length > 0 ? 1 : 0;
+            if (used + sep + line.length <= avail) {
+              picked.push({ text: line, keptFull: false, hasOut: false, isSubagent: false, synthesizedDiff: false });
+              used += sep + line.length;
+              continue;
+            }
+            if (picked.length === 0 && avail > midMarker.length) {
+              // 不在内层重复拼接 midMarker，统一由外层 showMidMarker 负责渲染一次。
+              const cutLine = cutTail(line, avail);
+              picked.push({ text: cutLine, keptFull: false, hasOut: false, isSubagent: false, synthesizedDiff: false });
+              used += cutLine.length;
+              droppedAny = true;
+              break;
+            }
+            droppedAny = true;
+            break;
+          }
+          picked.reverse();
+          return { picked, droppedAny };
+        };
+
+        const computeRem = (omit: string) =>
+          contentBudget -
+          (omit ? omit.length : 0) -
+          (userLine ? userLine.length : 0) -
+          (omit && userLine ? 2 : 0) -
+          (omit || userLine ? 2 : 0);
+
+        // 先尝试不预留 midMarker（若尾部候选全部装下则无需 midMarker）；若出现裁尾再扣减 midMarker。
+        let tailRes = pickTail(Math.max(0, computeRem(omitText)));
+        if (tailRes.droppedAny) {
+          tailRes = pickTail(Math.max(0, computeRem(omitText) - (midMarker.length + 2)));
+        }
+        // 若完整 omissionLine 挤掉了豁免子代理全文，则收窄为短省略提示重试，保住子代理结论完整原子性。
+        if (
+          exemptSubagent &&
+          shortOmitText &&
+          shortOmitText.length < omitText.length &&
+          tailCandidates.some((c) => c.msg.kind === 'tool_call' && isSubagentCard(c.msg)) &&
+          !tailRes.picked.some((item) => item.isSubagent && item.keptFull)
+        ) {
+          let retry = pickTail(Math.max(0, computeRem(shortOmitText)));
+          if (retry.droppedAny) {
+            retry = pickTail(Math.max(0, computeRem(shortOmitText) - (midMarker.length + 2)));
+          }
+          if (retry.picked.some((item) => item.isSubagent && item.keptFull)) {
+            omitText = shortOmitText;
+            headParts.length = 0;
+            headParts.push(omitText);
+            tailRes = retry;
+          }
+        }
+        const selectedTail = tailRes.picked;
+        const droppedAnyTail = tailRes.droppedAny;
+        const remAfterOmitAndUser = computeRem(omitText);
+
+        // 严格按实际入选条目重算 SeedStats 四个工具/子代理计数
+        keptOutputs = 0;
+        strippedOutputs = 0;
+        keptSubagent = 0;
+        compactedDiff = 0;
+        for (const item of selectedTail) {
+          if (!item.hasOut) continue;
+          if (item.keptFull) {
+            keptOutputs += 1;
+            if (item.synthesizedDiff) compactedDiff += 1;
+            if (item.isSubagent) keptSubagent += 1;
+          } else {
+            strippedOutputs += 1;
+          }
+        }
+
+        const tailBlock = selectedTail.length > 0 ? selectedTail.map((s) => s.text).join('\n') : '';
+        const showMidMarker =
+          (droppedAnyTail && selectedTail.length > 0) ||
+          (droppedAnyTail && selectedTail.length === 0 && midMarker.length <= remAfterOmitAndUser);
+        const coreParts: string[] = [...headParts];
+        if (userLine) coreParts.push(userLine);
+        if (showMidMarker) coreParts.push(midMarker);
+        if (tailBlock) coreParts.push(tailBlock);
+
+        // 再用剩余空间填保留轮 [dropped, activeTurnIdx - 1] 的紧凑 user stub（不改变 droppedTurns 契约）
+        const remForStubs = Math.max(0, contentBudget - coreParts.join('\n\n').length);
+        const keptStubs: string[] = [];
+        if (stubLines.length > 0 && remForStubs > 2) {
+          const stubBudget = remForStubs - 2;
+          let stubUsed = 0;
+          for (const sl of stubLines) {
+            const shortLine = sl.length > 28 ? cutText(sl, 28) : sl;
+            const sep = keptStubs.length > 0 ? 1 : 0;
+            const lineToUse = stubUsed + sep + sl.length <= stubBudget ? sl : shortLine;
+            if (stubUsed + sep + lineToUse.length > stubBudget) break;
+            keptStubs.push(lineToUse);
+            stubUsed += sep + lineToUse.length;
+          }
+          if (keptStubs.length > 0) {
+            headParts.push(keptStubs.join('\n'));
+          }
+        }
+
+        const outParts: string[] = [...headParts];
+        if (userLine) outParts.push(userLine);
+        if (showMidMarker) outParts.push(midMarker);
+        if (tailBlock) outParts.push(tailBlock);
+        const body = outParts.join('\n\n');
+        let assembled = contentBudget > 0 && body ? `${marker}${body}` : marker.trimEnd();
+        if (assembled.length > fitBudget) {
+          const keep = Math.max(0, fitBudget - marker.length);
+          assembled = keep > 0 ? `${marker}${cutTail(body, keep)}` : marker.trimEnd();
+          keptOutputs = 0;
+          strippedOutputs = 0;
+          keptSubagent = 0;
+          compactedDiff = 0;
+        }
+        transcript = assembled;
+      }
+    }
   }
 
   const text = [
@@ -775,15 +1243,22 @@ export function textSeedFits(
 export function serializeHistoryFitted(
   rawMessages: UnifiedMessage[],
   budgetChars: number,
+  opts?: Pick<SeedOptions, 'forkIdentity'>,
 ): SeedStats {
   const messages = projectHistoryForHandover(rawMessages);
   const toolOutputCache = new Map<UnifiedMessage, SeedToolOutput>();
+  const forkIdentity = normalizeForkIdentity(opts?.forkIdentity);
   // 量尺与产出**同一个开关**（keepSubagentOutputs:true 两处都开）：子代理输出豁免切点，
   // 若只在产出侧打开，量出的长度就不含这批豁免 → 切点偏晚、真种子超预算。
   const sizeAt = (k: number): number =>
     serializeHistoryWithStatsInternal(
       messages,
-      { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true },
+      {
+        budget: 'full',
+        toolOutputFromIndex: k,
+        keepSubagentOutputs: true,
+        ...(forkIdentity ? { forkIdentity } : {}),
+      },
       toolOutputCache,
     ).text.length;
   // **地板必须是实测渲染量**（不是估算）：`lo === messages.length` 那一支不自校，
@@ -792,7 +1267,7 @@ export function serializeHistoryFitted(
   const floor = sizeAt(messages.length); // 地板：只带正文 + 标题行 + 子代理输出（豁免恒在）
   seedFittedDiagnostics.floorMeasurements += 1;
   const cut = cutoffByGreedy(messages, budgetChars, floor, toolOutputCache);
-  const fitted = renderFitted(messages, budgetChars, cut.lo, toolOutputCache);
+  const fitted = renderFitted(messages, budgetChars, cut.lo, toolOutputCache, forkIdentity);
   // 自校：预测与实际不符 → 退回二分。判据不能只比长度：预测偏低时真渲染会溢出并被
   // 尾部硬截断，而截断后的**长度恰好等于预算**（见预算口径），于是「预测 = 预算」与
   // 「真值 = 预算」长度相等而内容不同 —— 只比长度就漏过去了（结果是多留一张卡并白截
@@ -800,7 +1275,7 @@ export function serializeHistoryFitted(
   // 两条判据都只在**渲染口径漂移**时触发，正常路径永不发生；留着是因为预检框的数字要当承诺用。
   if (cut.lo < messages.length && (fitted.truncated || fitted.text.length !== cut.predicted)) {
     seedFittedDiagnostics.binaryFallbacks += 1;
-    return fittedByBinarySearch(messages, budgetChars, toolOutputCache);
+    return fittedByBinarySearch(messages, budgetChars, toolOutputCache, forkIdentity);
   }
   seedFittedDiagnostics.greedyHits += 1;
   return fitted;
@@ -822,6 +1297,7 @@ function renderFitted(
   budgetChars: number,
   lo: number,
   toolOutputCache?: Map<UnifiedMessage, SeedToolOutput>,
+  forkIdentity?: SeedForkIdentity,
 ): SeedStats {
   return serializeHistoryWithStatsInternal(
     messages,
@@ -830,6 +1306,7 @@ function renderFitted(
       proseUncapped: true,
       toolOutputFromIndex: lo,
       keepSubagentOutputs: true,
+      ...(forkIdentity ? { forkIdentity } : {}),
     },
     toolOutputCache,
   );
@@ -843,11 +1320,17 @@ function fittedByBinarySearch(
   messages: UnifiedMessage[],
   budgetChars: number,
   toolOutputCache?: Map<UnifiedMessage, SeedToolOutput>,
+  forkIdentity?: SeedForkIdentity,
 ): SeedStats {
   const sizeAt = (k: number): number =>
     serializeHistoryWithStatsInternal(
       messages,
-      { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true },
+      {
+        budget: 'full',
+        toolOutputFromIndex: k,
+        keepSubagentOutputs: true,
+        ...(forkIdentity ? { forkIdentity } : {}),
+      },
       toolOutputCache,
     ).text.length;
   let lo = 0;
@@ -857,7 +1340,7 @@ function fittedByBinarySearch(
     if (sizeAt(mid) <= budgetChars) hi = mid;
     else lo = mid + 1;
   }
-  return renderFitted(messages, budgetChars, lo, toolOutputCache);
+  return renderFitted(messages, budgetChars, lo, toolOutputCache, forkIdentity);
 }
 
 /** 贪心求切点：返回最小可行起点 `lo` 与该起点下的**预测**总长度。

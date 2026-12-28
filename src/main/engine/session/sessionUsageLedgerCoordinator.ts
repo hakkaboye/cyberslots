@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { isCustomAcpEngine } from '@shared/engines';
 import {
   type AppSettings,
   type EngineId,
   type EngineUsageRow,
   type ModelUsageRow,
   type PricingEntry,
+  type SessionMeta,
   type UnifiedMessage,
   type UsageBucket,
   type UsageStatsQuery,
@@ -46,7 +48,14 @@ import {
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 
-export const USAGE_ROW_CACHE_VERSION = 7;
+export const USAGE_ROW_CACHE_VERSION = 8;
+
+export interface UnreportedTurnMarker {
+  id?: string;
+  ts: number;
+  turnId?: number;
+  engine?: LedgerEngineId;
+}
 
 export interface UsageRowCacheEntry {
   mtimeMs: number;
@@ -59,7 +68,11 @@ export interface UsageRowCacheEntry {
   fallbackModel?: string | undefined;
   fallbackEngine?: LedgerEngineId | undefined;
   sessionCreatedAt?: number | undefined;
+  /** 是否按 XAgent 子会话口径抑制 questions 计数（与缓存键一致，避免切态误命中）。 */
+  suppressQuestions?: boolean;
   rows: UsageRow[];
+  /** 正常结束但未上报真实 token 用量的回合摘要（可选；缺失时视为 []，兼容旧缓存）。 */
+  unreportedTurns?: UnreportedTurnMarker[];
 }
 
 export interface UsageLedgerHost {
@@ -72,6 +85,7 @@ export interface UsageLedgerHost {
     readMessagesStampAsync?: MessageStore['readMessagesStampAsync'];
     diskLatestMtimeMs?: MessageStore['diskLatestMtimeMs'];
     diskFullStamp?: MessageStore['diskFullStamp'];
+    degradedOf?: MessageStore['degradedOf'];
   };
   readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping'> };
   readonly userDataDir: string;
@@ -90,6 +104,7 @@ export interface UsageLedgerHost {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
 }
 
@@ -112,13 +127,14 @@ export function priceRowSegments(
   return computePricedRowSegments(row, cnyRate, table, resolveClaudeActualModelId);
 }
 
-/** 从消息数组抽取 turn_end 用量行（含提问时刻与回合号）。 */
+/** 从消息数组抽取 turn_end 用量行（含提问时刻与回合号）；`suppressQuestions` 为真时（如 XAgent 子会话）强制 `questions: 0`。 */
 export function extractUsageRows(
   messages: readonly UnifiedMessage[],
   fallbackModel?: string,
   fromIndex = 0,
   fallbackEngine?: LedgerEngineId,
   sessionCreatedAt?: number,
+  suppressQuestions = false,
 ): UsageRow[] {
   const toolCallsByTurn = new Map<number, number>();
   const questionByTurn = new Map<number, { id: string; createdAt: number }>();
@@ -187,9 +203,10 @@ export function extractUsageRows(
         model,
         ...(rawModel ? { display: rawModel } : {}),
         engine: (m.engine as LedgerEngineId) || fallbackEngine,
-        questionTs: question?.createdAt,
-        questionId: question?.id,
-        questions: question ? 1 : 0,
+        questionTs: suppressQuestions ? undefined : question?.createdAt,
+        questionId: suppressQuestions ? undefined : question?.id,
+        questions: suppressQuestions ? 0 : (question ? 1 : 0),
+        ...(isUnreportedTurnEnd(m, u) ? { unreported: true as const, unreportedMessageId: m.id } : {}),
         ...(m.usageRepaired ? { usageRepaired: true as const } : {}),
         ...(typeof m.usage?.toolCalls === 'number' && Number.isFinite(m.usage.toolCalls) && m.usage.toolCalls > 0
           ? { toolCalls: m.usage.toolCalls }
@@ -201,6 +218,36 @@ export function extractUsageRows(
       },
     ];
   });
+}
+
+function isUnreportedTurnEnd(
+  m: Extract<UnifiedMessage, { kind: 'turn_end' }>,
+  usage: ReturnType<typeof normalizeTurnUsage>,
+): boolean {
+  if (m.stopReason === 'error' || m.stopReason === 'cancelled' || m.stopReason === 'canceled' || m.stopReason === 'interrupted' || m.stopReason === 'aborted') return false;
+  if (m.userStopped === true) return false;
+  return !usage || usage.input + usage.output + usage.cached <= 0;
+}
+
+/** 抽取正常结束（非 error/cancelled/interrupted/userStopped）但未上报真实 token 用量的 turn_end 标记。 */
+export function extractUnreportedTurns(
+  messages: readonly UnifiedMessage[],
+  fallbackEngine?: LedgerEngineId,
+  sessionCreatedAt?: number,
+): UnreportedTurnMarker[] {
+  const out: UnreportedTurnMarker[] = [];
+  for (const m of messages) {
+    if (m.kind !== 'turn_end') continue;
+    if (isInheritedTurnEnd(m, sessionCreatedAt)) continue;
+    if (!isUnreportedTurnEnd(m, normalizeTurnUsage(m.usage, 0))) continue;
+    out.push({
+      id: m.id,
+      ts: m.createdAt,
+      turnId: m.turnId,
+      engine: (m.engine as LedgerEngineId) || fallbackEngine,
+    });
+  }
+  return out;
 }
 
 /** 用量行缓存、台账读写对账与全量 usageStats 聚合协调器。 */
@@ -355,6 +402,7 @@ export class SessionUsageLedgerCoordinator {
           !hit ||
           hit.fallbackModel !== s.meta.modelId ||
           hit.fallbackEngine !== s.meta.engine ||
+          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
           (resident ? !this.usageRowCacheFresh(id, hit) : !this.isColdUsageHitFresh(hit, fullStamp));
       } else {
         const f = this.host.messagesFile(id);
@@ -368,6 +416,7 @@ export class SessionUsageLedgerCoordinator {
           !hit ||
           hit.fallbackModel !== s.meta.modelId ||
           hit.fallbackEngine !== s.meta.engine ||
+          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
           (hit.resident === false ? hit.mtimeMs !== mtimeMs : hit.gen !== this.usageRowCacheGen);
       }
       if (stale) {
@@ -428,28 +477,40 @@ export class SessionUsageLedgerCoordinator {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ): UsageRow[] {
+    const resolvedDerivedKind = derivedKind ?? this.host.sessions.get(sessionId)?.meta.derivedKind;
+    const suppressQuestions = resolvedDerivedKind === 'xagent';
     const hit = this.usageRowCache.get(sessionId);
     if (
       hit &&
       this.usageRowCacheFresh(sessionId, hit) &&
       hit.fallbackModel === fallbackModel &&
       hit.fallbackEngine === fallbackEngine &&
-      hit.sessionCreatedAt === sessionCreatedAt
+      hit.sessionCreatedAt === sessionCreatedAt &&
+      Boolean(hit.suppressQuestions) === suppressQuestions
     ) {
       return hit.rows;
     }
     let rows: UsageRow[] = [];
+    let unreportedTurns: UnreportedTurnMarker[] = [];
     try {
+      const msgs = this.host.messageStore.get(sessionId);
+      if (this.host.messageStore.degradedOf?.(sessionId) === true) {
+        return hit?.rows ?? [];
+      }
+      const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
       rows = extractUsageRows(
-        this.host.messageStore.get(sessionId),
+        msgs,
         fallbackModel,
         0,
         fallbackEngine,
-        sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt,
+        createdAt,
+        suppressQuestions,
       );
+      unreportedTurns = extractUnreportedTurns(msgs, fallbackEngine, createdAt);
     } catch {
-      rows = [];
+      return hit?.rows ?? [];
     }
     this.usageRowCache.set(sessionId, {
       mtimeMs:
@@ -463,7 +524,9 @@ export class SessionUsageLedgerCoordinator {
       fallbackModel,
       fallbackEngine,
       sessionCreatedAt,
+      ...(suppressQuestions ? { suppressQuestions: true } : {}),
       rows,
+      ...(unreportedTurns.length > 0 ? { unreportedTurns } : {}),
     });
     this.schedulePersistUsageRowCache();
     return rows;
@@ -479,14 +542,23 @@ export class SessionUsageLedgerCoordinator {
     fallbackModel?: string,
     fallbackEngine?: LedgerEngineId,
     sessionCreatedAt?: number,
+    derivedKind?: SessionMeta['derivedKind'],
   ): Promise<UsageRow[]> {
+    const resolvedDerivedKind = derivedKind ?? this.host.sessions.get(sessionId)?.meta.derivedKind;
+    const suppressQuestions = resolvedDerivedKind === 'xagent';
     const readCold = this.host.messageStore.readMessagesColdAsync?.bind(this.host.messageStore);
     if (!readCold) {
-      return this.usageRows(sessionId, fallbackModel, fallbackEngine, sessionCreatedAt);
+      return this.usageRows(sessionId, fallbackModel, fallbackEngine, sessionCreatedAt, resolvedDerivedKind);
     }
     const readStamp = this.host.messageStore.readMessagesStampAsync?.bind(this.host.messageStore);
     const hit = this.usageRowCache.get(sessionId);
-    if (hit && hit.fallbackModel === fallbackModel && hit.fallbackEngine === fallbackEngine && hit.sessionCreatedAt === sessionCreatedAt) {
+    if (
+      hit &&
+      hit.fallbackModel === fallbackModel &&
+      hit.fallbackEngine === fallbackEngine &&
+      hit.sessionCreatedAt === sessionCreatedAt &&
+      Boolean(hit.suppressQuestions) === suppressQuestions
+    ) {
       const resident = this.host.messageStore.isResident(sessionId);
       if (resident && this.usageRowCacheFresh(sessionId, hit)) {
         return hit.rows;
@@ -499,7 +571,7 @@ export class SessionUsageLedgerCoordinator {
         }
       }
     }
-    const inflightKey = `${sessionId}\0${fallbackModel ?? ''}\0${fallbackEngine ?? ''}\0${sessionCreatedAt ?? ''}`;
+    const inflightKey = `${sessionId}\0${fallbackModel ?? ''}\0${fallbackEngine ?? ''}\0${sessionCreatedAt ?? ''}\0${suppressQuestions ? 1 : 0}`;
     const existing = this.usageRowsInFlight.get(inflightKey);
     if (existing) return existing;
     const holder: { p?: Promise<UsageRow[]> } = {};
@@ -508,15 +580,19 @@ export class SessionUsageLedgerCoordinator {
         for (let attempt = 0; attempt < 3; attempt += 1) {
           const cold = await readCold(sessionId);
           let rows: UsageRow[] = [];
+          let unreportedTurns: UnreportedTurnMarker[] = [];
           let extractFailed = false;
           try {
+            const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
             rows = extractUsageRows(
               cold.messages,
               fallbackModel,
               0,
               fallbackEngine,
-              sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt,
+              createdAt,
+              suppressQuestions,
             );
+            unreportedTurns = extractUnreportedTurns(cold.messages, fallbackEngine, createdAt);
           } catch {
             extractFailed = true;
           }
@@ -545,7 +621,9 @@ export class SessionUsageLedgerCoordinator {
             fallbackModel,
             fallbackEngine,
             sessionCreatedAt,
+            ...(suppressQuestions ? { suppressQuestions: true } : {}),
             rows,
+            ...(unreportedTurns.length > 0 ? { unreportedTurns } : {}),
           });
           this.schedulePersistUsageRowCache();
           return rows;
@@ -565,7 +643,9 @@ export class SessionUsageLedgerCoordinator {
   onMessagesReplaced(sessionId: string, messages: UnifiedMessage[]): void {
     try {
       const meta = this.host.sessions.get(sessionId)?.meta;
-      const rows = extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt);
+      const suppressQuestions = meta?.derivedKind === 'xagent';
+      const rows = extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt, suppressQuestions);
+      const unreportedTurns = extractUnreportedTurns(messages, meta?.engine, meta?.createdAt);
       this.usageRowCache.set(sessionId, {
         mtimeMs:
           this.host.messageStore.mutatedAtOfIfResident(sessionId) ??
@@ -578,7 +658,9 @@ export class SessionUsageLedgerCoordinator {
         fallbackModel: meta?.modelId,
         fallbackEngine: meta?.engine,
         sessionCreatedAt: meta?.createdAt,
+        ...(suppressQuestions ? { suppressQuestions: true } : {}),
         rows,
+        ...(unreportedTurns.length > 0 ? { unreportedTurns } : {}),
       });
       this.schedulePersistUsageRowCache();
     } catch {
@@ -607,7 +689,7 @@ export class SessionUsageLedgerCoordinator {
     };
     try {
       const meta = this.host.sessions.get(sessionId)?.meta;
-      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine)) push(r);
+      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine, meta?.createdAt, meta?.derivedKind)) push(r);
     } catch {
       /* ignore */
     }
@@ -676,7 +758,7 @@ export class SessionUsageLedgerCoordinator {
     const dayIndex = new Map<number, number>();
     if (!hourly) bucketStarts.forEach((ts, i) => dayIndex.set(ts, i));
 
-    const totals = {
+    const totals: UsageStatsResult['totals'] = {
       questions: 0,
       requests: 0,
       inputTokens: 0,
@@ -685,6 +767,13 @@ export class SessionUsageLedgerCoordinator {
       totalTokens: 0,
       costUsd: 0,
       costPartial: false,
+    };
+    let unreportedTurnsCount = 0;
+    const seenUnreported = new Set<string>();
+    const matchesFilter = (rowEngine: LedgerEngineId, rowProfileId: string | undefined): boolean => {
+      if (query.engine && rowEngine !== query.engine) return false;
+      if (query.customAcpEngineId && rowProfileId !== query.customAcpEngineId) return false;
+      return true;
     };
     const cnyRate = this.host.settings.get().cnyRate;
     const pricingTbl = pricingTable();
@@ -775,6 +864,14 @@ export class SessionUsageLedgerCoordinator {
       }
       accum(r, engine);
     };
+    const accumUnreported = (r: UsageRow, engine: LedgerEngineId, sessionId: string, profileId?: string): void => {
+      if (!r.unreported || r.ts < startTs || r.ts > endTs) return;
+      if (!matchesFilter(engine, r.customAcpEngineId ?? profileId)) return;
+      const key = `${sessionId}:${r.unreportedMessageId ?? r.turnId ?? r.ts}`;
+      if (seenUnreported.has(key)) return;
+      seenUnreported.add(key);
+      unreportedTurnsCount += 1;
+    };
 
     for (const s of this.host.sessions.values()) {
       if (startTs > 0) {
@@ -797,21 +894,40 @@ export class SessionUsageLedgerCoordinator {
         if (mtimeMs < startTs) continue;
       }
 
-      for (const r of this.host.usageRows(s.meta.id, s.meta.modelId, s.meta.engine)) {
+      for (const r of this.host.usageRows(s.meta.id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind)) {
         const rowEngine = r.engine || s.meta.engine;
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? s.meta.customAcpEngineId : undefined);
         for (const k of rowFpVariants(r)) liveRowFp.add(k);
         for (const k of rowFpVariants(r)) seenContent.add(k);
-        if (query.engine && rowEngine !== query.engine) continue;
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
         accumUnique(r, rowEngine, s.meta.id);
+      }
+      const unreported = this.usageRowCache.get(s.meta.id)?.unreportedTurns;
+      if (unreported?.length) {
+        for (const u of unreported) {
+          if (u.ts < startTs || u.ts > endTs) continue;
+          const uEngine = u.engine || s.meta.engine;
+          const uProfileId = isCustomAcpEngine(uEngine) ? s.meta.customAcpEngineId : undefined;
+          if (!matchesFilter(uEngine, uProfileId)) continue;
+          const key = `${s.meta.id}:${u.id ?? u.turnId ?? u.ts}`;
+          if (seenUnreported.has(key)) continue;
+          seenUnreported.add(key);
+          unreportedTurnsCount += 1;
+        }
       }
     }
     for (const e of this.host.usageRollbackLedger.entries()) {
+      const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+      const liveProfileId = liveMeta?.customAcpEngineId;
+      const suppressQ = liveMeta?.derivedKind === 'xagent';
       for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
-        if (query.engine && rowEngine !== query.engine) continue;
-        accumUnique(r, rowEngine, e.sessionId);
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
+        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
       }
     }
     for (const e of this.host.usageLedger.entries()) {
@@ -820,11 +936,13 @@ export class SessionUsageLedgerCoordinator {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
-        if (query.engine && rowEngine !== query.engine) continue;
+        const rowProfileId = r.customAcpEngineId;
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
         accumUnique(r, rowEngine, e.sessionId);
+        accumUnreported(r, rowEngine, e.sessionId);
       }
     }
-    if (!query.engine) {
+    if (!query.engine && !query.customAcpEngineId) {
       for (const e of this.host.directUsage.entries()) {
         for (const r of e.rows) {
           if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
@@ -833,6 +951,9 @@ export class SessionUsageLedgerCoordinator {
       }
     }
     for (const e of this.host.usageCheckpointLedger.entries()) {
+      const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+      const liveProfileId = liveMeta?.customAcpEngineId;
+      const suppressQ = liveMeta?.derivedKind === 'xagent';
       const ckRows = dropPhantomCheckpointRows(
         this.repairLedgerRows(e.sessionId, e.engine, e.rows),
         this.authoritativeRowsFor(e.sessionId),
@@ -841,11 +962,14 @@ export class SessionUsageLedgerCoordinator {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
-        if (query.engine && rowEngine !== query.engine) continue;
-        accumUnique(r, rowEngine, e.sessionId);
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
+        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
+    if (unreportedTurnsCount > 0) totals.unreportedTurns = unreportedTurnsCount;
     const byModel: ModelUsageRow[] = bucketsForModel
       .rows()
       .map((r) => ({

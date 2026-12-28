@@ -9,6 +9,7 @@
  *   5. 终态即时释放子会话运行时并保留复用现场；父会话关闭或保留期到期再删除派生记录。
  */
 
+import { randomUUID } from 'node:crypto';
 import { redactErrorMessage } from '@shared/errorDetail';
 import type { EngineEvent, SessionStatus, UsageInfo, UsageModelSegment } from '@shared/types';
 import type {
@@ -639,7 +640,18 @@ export class ChildRunner {
 
     try {
       const dispatchEffort = task.effort !== undefined ? (childMeta.effort ?? task.effort) : undefined;
-      const res = await this.sessions.prompt(childMeta.id, executionPrompt, attachments, dispatchEffort, 'auto');
+      // 仅复用原会话的 resumed 不新增用户消息；initial / retask / 新建空会话的 restarted_with_handover 均需落盘持久化 user 消息。
+      const userMessageId = opts?.resume?.mode === 'resumed' ? undefined : randomUUID();
+      const res = await this.sessions.prompt(
+        childMeta.id,
+        executionPrompt,
+        attachments,
+        dispatchEffort,
+        'auto',
+        undefined,
+        undefined,
+        userMessageId,
+      );
       if (!run.settled && !run.stopGate && !run.cancelled && !run.timedOut && !run.preserveForRestart && res && typeof res === 'object' && res.delivered === false) {
         await this.finishTerminal(run, {
           status: 'failed',
@@ -694,7 +706,16 @@ export class ChildRunner {
       if (st === 'idle') {
         const followUpEffort =
           task.effort !== undefined ? (this.sessions.metaOf(task.childSessionId)?.effort ?? task.effort) : undefined;
-        const res = await this.sessions.prompt(task.childSessionId, message, attachments, followUpEffort, 'auto');
+        const res = await this.sessions.prompt(
+          task.childSessionId,
+          message,
+          attachments,
+          followUpEffort,
+          'auto',
+          undefined,
+          undefined,
+          randomUUID(),
+        );
         if (res && typeof res === 'object' && res.delivered === false) {
           return { ok: false, error: res.reason ?? 'Child session declined prompt' };
         }

@@ -109,6 +109,7 @@ export interface XAgentSessionPort {
     origin?: 'auto' | 'user',
     ack?: 'dispatch',
     onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
+    userMessageId?: string,
   ): Promise<{ delivered?: boolean; reason?: string } | void>;
   isDispatching?(sessionId: string): boolean;
   steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean>;

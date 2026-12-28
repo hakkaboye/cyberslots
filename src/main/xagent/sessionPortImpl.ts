@@ -66,13 +66,14 @@ export function createXAgentSessionPort(
       origin: 'auto' | 'user' = 'auto',
       ack?: 'dispatch',
       onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
+      userMessageId?: string,
     ) {
       return sessions.prompt(
         sessionId,
         text,
         attachments,
         effort,
-        undefined,
+        userMessageId,
         origin,
         undefined,
         ack,
