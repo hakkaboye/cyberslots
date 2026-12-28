@@ -112,11 +112,19 @@ jobs:
         shell: bash
         run: node -e "require('electron')" || node node_modules/electron/install.js
 
+      # baseline-ratchet:ci-diff 在无 PR_BASE_SHA/PUSH_BEFORE_SHA 时回退 origin/main；显式同步防漂移。
+      - name: Fetch origin/main for baseline diff
+        shell: bash
+        run: git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
       # 聚合 ci-static：typecheck(3) + lint + 各门禁自检 + 仓库卫生 + 决策记录。
       # CI 显式传 --no-fail-fast：单条无依赖门禁失败时仍跑完其余独立门禁，一次暴露全部静态债；
       # 硬依赖（needs）失败时仍跳过其下游（如 typecheck 失败时跳过 typecheck:web）。
       - name: Static gates (ci-static)
         shell: pwsh
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           $log = Join-Path $env:RUNNER_TEMP 'ci-static.log'
           npm run check:ci:static -- --no-fail-fast 2>&1 | Tee-Object -FilePath $log

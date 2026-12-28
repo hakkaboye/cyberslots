@@ -1,38 +1,131 @@
 #!/usr/bin/env node
 /** 基线/白名单注册、结构与防膨胀判据自检（真实回归拦截由 commit-msg / land 执行）。 */
-import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   auditBaselineRegistry,
   checkFixtureBaseAncestry,
+  collectCommitBaselineRegressions,
   collectStagedBaselineRegressions,
   detectBaselineRegression,
   REGISTERED_BASELINE_SCHEMAS,
   validateBaselineDocument,
 } from './lib/baselineDiff.mjs';
+import { validateExemptions } from './perf-hygiene-guard.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 function parseArgs(argv) {
   let root = ROOT;
   let json = false;
   let selftest = false;
+  let ciDiff = false;
+  let base = '';
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--root') {
       if (!argv[++i]) throw new Error('--root 缺少目录参数');
       root = resolve(argv[i]);
     } else if (arg.startsWith('--root=')) root = resolve(arg.slice(7));
+    else if (arg === '--base') {
+      if (!argv[++i]) throw new Error('--base 缺少 SHA/ref 参数');
+      base = String(argv[i]).trim();
+    } else if (arg.startsWith('--base=')) base = arg.slice(7).trim();
+    else if (arg === '--ci-diff') ciDiff = true;
     else if (arg === '--json') json = true;
     else if (arg === '--selftest') selftest = true;
     else if (arg === '--help' || arg === '-h') {
-      console.log('用法：node scripts/baseline-ratchet-guard.mjs [--root <dir>] [--json] [--selftest]');
+      console.log('用法：node scripts/baseline-ratchet-guard.mjs [--root <dir>] [--ci-diff] [--base <ref>] [--json] [--selftest]');
       return null;
     } else if (arg !== '--') throw new Error(`未知参数：${arg}`);
   }
-  return { root, json, selftest };
+  return { root, json, selftest, ciDiff, base };
+}
+
+function runGitChecked(cwd, args) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  return {
+    ok: !res.error && res.status === 0,
+    stdout: String(res.stdout ?? '').trim(),
+    stderr: String(res.stderr ?? res.error?.message ?? '').trim(),
+    status: res.status ?? -1,
+  };
+}
+
+/** 仅在 GitHub Actions（GITHUB_ACTIONS === 'true'）或显式传 --base 时执行 CI 基线防膨胀逐提交 diff 校验（fail-closed）。 */
+export function runCiBaselineDiff(root, opts = {}) {
+  const env = opts.env ?? process.env;
+  const explicitBase = String(opts.base ?? '').trim();
+  const inGitHubActions = env.GITHUB_ACTIONS === 'true';
+  if (!inGitHubActions && !explicitBase) {
+    return { skipped: true, reason: '非 GitHub Actions 环境（跳过 --ci-diff；本地不因假 CI=true 误拦）', problems: [], commitsChecked: 0 };
+  }
+
+  const problems = [];
+  const shallow = runGitChecked(root, ['rev-parse', '--is-shallow-repository']);
+  if (!shallow.ok) {
+    return { skipped: false, problems: [`无法判定仓库浅克隆状态（fail-closed）：${shallow.stderr || shallow.status}`], commitsChecked: 0 };
+  }
+  if (shallow.stdout === 'true') {
+    return { skipped: false, problems: ['检测到浅克隆仓库（shallow repo），无法执行权威基线祖先 diff（fail-closed，需 fetch-depth: 0）'], commitsChecked: 0 };
+  }
+
+  const prBase = String(env.PR_BASE_SHA ?? '').trim();
+  const pushBefore = String(env.PUSH_BEFORE_SHA ?? '').trim();
+  const validPushBefore = pushBefore && !/^0+$/u.test(pushBefore) ? pushBefore : '';
+  const baseCandidate = explicitBase || prBase || validPushBefore || 'origin/main';
+
+  const resolvedBase = runGitChecked(root, ['rev-parse', '--verify', `${baseCandidate}^{commit}`]);
+  if (!resolvedBase.ok || !/^[0-9a-f]{40}$/u.test(resolvedBase.stdout)) {
+    return {
+      skipped: false,
+      base: baseCandidate,
+      problems: [`无法解析 CI diff 基线提交「${baseCandidate}」（fail-closed）：${resolvedBase.stderr || 'missing commit'}`],
+      commitsChecked: 0,
+    };
+  }
+  const baseSha = resolvedBase.stdout;
+
+  // 校验证明无已过期/畸形临时性能豁免（复用 perf-hygiene-guard 权威 validateExemptions）。
+  const exemptionsFile = join(root, 'scripts/perf-hygiene-exemptions.json');
+  if (existsSync(exemptionsFile)) {
+    try {
+      const parsed = JSON.parse(readFileSync(exemptionsFile, 'utf8'));
+      const checked = validateExemptions(parsed.entries, opts.now ?? Date.now());
+      for (const p of checked.problems) problems.push(`scripts/perf-hygiene-exemptions.json: ${p}`);
+    } catch (err) {
+      problems.push(`scripts/perf-hygiene-exemptions.json: JSON 解析失败（fail-closed）：${err.message}`);
+    }
+  }
+
+  const revList = runGitChecked(root, ['rev-list', '--right-only', '--reverse', `${baseSha}...HEAD`]);
+  if (!revList.ok) {
+    return {
+      skipped: false,
+      base: baseSha,
+      problems: [...problems, `无法枚举 ${baseSha.slice(0, 8)}...HEAD 提交区间（fail-closed）：${revList.stderr || revList.status}`],
+      commitsChecked: 0,
+    };
+  }
+  const commits = revList.stdout ? revList.stdout.split(/\r?\n/u).filter(Boolean) : [];
+  for (const sha of commits) {
+    const diffTree = runGitChecked(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', '--first-parent', sha]);
+    if (!diffTree.ok) {
+      problems.push(`提交 ${sha.slice(0, 8)} diff-tree 失败（fail-closed）：${diffTree.stderr || diffTree.status}`);
+      continue;
+    }
+    const files = diffTree.stdout ? diffTree.stdout.split(/\r?\n/u).filter(Boolean) : [];
+    const regressions = collectCommitBaselineRegressions(root, sha, files);
+    for (const r of regressions) problems.push(`${sha.slice(0, 8)} ${r}`);
+  }
+  return { skipped: false, base: baseSha, commitsChecked: commits.length, problems };
 }
 
 function selftest() {
@@ -219,6 +312,46 @@ function selftest() {
       if (!collectStagedBaselineRegressions(gitTmp, ['scripts/engine-fixture-baseline.json']).some((p) => p.includes('祖先'))) {
         failures.push('collectStagedBaselineRegressions 未拦截带 reason 的手改倒退 fixture base');
       }
+      // --ci-diff 行为自检（本地 CI=true 跳过 / 真 GHA 缺失 base fail-closed / 膨胀拦截 / 精确 1:1 搬迁放行 / 过期豁免拦截）
+      const localFakeCi = runCiBaselineDiff(gitTmp, { env: { CI: 'true' } });
+      if (!localFakeCi.skipped || localFakeCi.problems.length) {
+        failures.push('非 GitHub Actions 环境注入 CI=true 时 --ci-diff 未显式 skip');
+      }
+      const missingBase = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: 'deadbeef' } });
+      if (missingBase.skipped || !missingBase.problems.length) {
+        failures.push('GITHUB_ACTIONS=true 且 base SHA 无效时未 fail-closed');
+      }
+      // 跨签名 +10/-10 抵消必须阻断；精确同 rule+signature+count 1:1 跨路径搬迁放行
+      const hyBefore = { entries: [{ path: 'src/a.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 10, reason: 'legacy' }], maxAllowDirectives: 0, history: [] };
+      const hyCrossSwap = { entries: [{ path: 'src/b.ts', rule: 'P1-hot-sync-fs', signature: 'sigB', count: 10, reason: 'swap' }], maxAllowDirectives: 0, history: [] };
+      const hyRelocate = { entries: [{ path: 'src/a-moved.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 10, reason: 'moved' }], maxAllowDirectives: 0, history: [] };
+      if (!detectBaselineRegression('scripts/perf-hygiene-baseline.json', hyBefore, hyCrossSwap).length) {
+        failures.push('perf-hygiene 跨签名 +10/-10 抵消未被阻断');
+      }
+      if (detectBaselineRegression('scripts/perf-hygiene-baseline.json', hyBefore, hyRelocate).length) {
+        failures.push('perf-hygiene 精确 1:1 同 rule+signature+count 跨路径搬迁被误报');
+      }
+      const envBefore = { metrics: { a: 1, b: 2 }, history: [] };
+      const envSwap = { metrics: { a: 2, b: 1 }, history: [] };
+      if (!detectBaselineRegression('scripts/perf-envelope-baseline.json', envBefore, envSwap).length) {
+        failures.push('perf-envelope 跨指标 +1/-1 抵消未被阻断');
+      }
+      // 真 commit 区间 --ci-diff 拦截：提交一个 perf-envelope 膨胀 + 一个过期豁免
+      gitRun(['reset', '--hard', shaB]);
+      writeFileSync(join(gitTmp, 'scripts/perf-envelope-baseline.json'), JSON.stringify({ metrics: { a: 1 }, history: [] }, null, 2));
+      writeFileSync(join(gitTmp, 'scripts/perf-hygiene-exemptions.json'), JSON.stringify({ entries: [] }, null, 2));
+      gitRun(['add', 'scripts/perf-envelope-baseline.json', 'scripts/perf-hygiene-exemptions.json']);
+      gitRun(['commit', '-m', 'seed perf baselines']);
+      const shaSeed = gitRun(['rev-parse', 'HEAD']);
+      const cleanCi = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: shaSeed } });
+      if (cleanCi.problems.length) failures.push(`干净 CI 区间被误报：${cleanCi.problems.join('；')}`);
+      writeFileSync(join(gitTmp, 'scripts/perf-envelope-baseline.json'), JSON.stringify({ metrics: { a: 2 }, history: [] }, null, 2));
+      writeFileSync(join(gitTmp, 'scripts/perf-hygiene-exemptions.json'), JSON.stringify({ entries: [{ path: 'src/a.ts', rule: 'P1-hot-sync-fs', signature: 'x', owner: 'qa', reason: 'tmp', expiresAt: '2020-01-01' }] }, null, 2));
+      gitRun(['add', 'scripts/perf-envelope-baseline.json', 'scripts/perf-hygiene-exemptions.json']);
+      gitRun(['commit', '-m', 'bad baseline bump']);
+      const badCi = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: shaSeed }, now: Date.parse('2026-12-28') });
+      if (!badCi.problems.some((p) => p.includes('perf-envelope-baseline.json'))) failures.push('--ci-diff 未拦截区间内 perf-envelope 膨胀');
+      if (!badCi.problems.some((p) => p.includes('已过期'))) failures.push('--ci-diff 未拦截过期 perf-hygiene 临时豁免');
     } finally {
       rmSync(gitTmp, { recursive: true, force: true });
     }
@@ -229,7 +362,7 @@ function selftest() {
     for (const f of failures) console.error(`[baseline-ratchet selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log(`[baseline-ratchet] selftest OK（真仓 ${real.scannedCount} 个文件 + 未登记/失效注册 + 8 族收紧放行/膨胀阻断 + 删除拦截 + fixture-base 祖先方向校验）`);
+  console.log(`[baseline-ratchet] selftest OK（真仓 ${real.scannedCount} 个文件 + 未登记/失效注册 + 8 族收紧放行/膨胀阻断 + 删除拦截 + fixture-base 祖先方向校验 + --ci-diff 门禁）`);
   return 0;
 }
 
@@ -237,6 +370,17 @@ function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts) return;
   if (opts.selftest) process.exit(selftest());
+  if (opts.ciDiff) {
+    const res = runCiBaselineDiff(opts.root, { base: opts.base });
+    if (opts.json) console.log(JSON.stringify({ ok: res.problems.length === 0, ...res }, null, 2));
+    else if (res.skipped) console.log(`[baseline-ratchet] ${res.reason}`);
+    else if (res.problems.length === 0) console.log(`[baseline-ratchet] ci-diff OK（base=${res.base.slice(0, 8)}，检查 ${res.commitsChecked} 个提交，零基线膨胀）`);
+    else {
+      console.error(`[baseline-ratchet] ci-diff 失败（${res.problems.length} 项）：`);
+      for (const p of res.problems) console.error(`  ✗ ${p}`);
+    }
+    process.exit(res.problems.length ? 1 : 0);
+  }
   const result = auditBaselineRegistry(opts.root);
   if (opts.json) console.log(JSON.stringify({ ok: result.problems.length === 0, ...result }, null, 2));
   else if (result.problems.length === 0) console.log(`[baseline-ratchet] OK（扫描 ${result.scannedCount} 个基线/白名单文件，注册表 ${result.registeredCount}/${result.scannedCount} 零漏管，结构与账本校验全部通过）`);

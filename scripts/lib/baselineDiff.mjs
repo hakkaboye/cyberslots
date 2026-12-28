@@ -211,9 +211,32 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
     case 'perf-hygiene': {
       const key = (v) => `${v?.path ?? ''}|${v?.rule ?? ''}|${v?.signature ?? ''}`;
       const old = new Map((beforeObj.entries ?? []).map((v) => [key(v), v]));
-      for (const v of afterObj.entries ?? []) {
-        if (!old.has(key(v))) p.push(`新增性能卫生基线签名：${key(v)}`);
-        else if (Number(v.count ?? 0) > Number(old.get(key(v)).count ?? 0)) p.push(`性能卫生签名计数上升：${key(v)}`);
+      const next = new Map((afterObj.entries ?? []).map((v) => [key(v), v]));
+      // 仅放行同规则 + 同签名 + 同计数的 1:1 跨路径搬迁（拒绝跨规则/跨签名 +10/-10 抵消）。
+      const removedBySig = new Map();
+      for (const [k, v] of old.entries()) {
+        if (next.has(k)) continue;
+        const sig = `${v?.rule ?? ''}|${v?.signature ?? ''}|${Number(v?.count ?? 0)}`;
+        const bucket = removedBySig.get(sig) ?? [];
+        bucket.push(k);
+        removedBySig.set(sig, bucket);
+      }
+      const addedKeys = [];
+      for (const [k, v] of next.entries()) {
+        if (!old.has(k)) {
+          addedKeys.push([k, v]);
+        } else if (Number(v.count ?? 0) > Number(old.get(k).count ?? 0)) {
+          p.push(`性能卫生签名计数上升：${key(v)}`);
+        }
+      }
+      for (const [, v] of addedKeys) {
+        const sig = `${v?.rule ?? ''}|${v?.signature ?? ''}|${Number(v?.count ?? 0)}`;
+        const pair = removedBySig.get(sig);
+        if (pair && pair.length > 0) {
+          pair.shift();
+          continue;
+        }
+        p.push(`新增性能卫生基线签名：${key(v)}`);
       }
       if (Number(afterObj.maxAllowDirectives ?? 0) > Number(beforeObj.maxAllowDirectives ?? 0)) p.push('maxAllowDirectives 上限上调');
       break;

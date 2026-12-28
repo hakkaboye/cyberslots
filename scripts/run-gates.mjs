@@ -483,6 +483,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/arch-hub-guard.mjs', '--selftest'],
   },
+  'baseline-ratchet:ci-diff': {
+    label: 'CI 区间基线防膨胀 diff 校验（仅 GitHub Actions 启用，fail-closed）',
+    cmd: process.execPath,
+    args: ['scripts/baseline-ratchet-guard.mjs', '--ci-diff'],
+  },
   'baseline-ratchet:selftest': {
     label: '全仓基线/白名单注册、结构与防膨胀判据自检',
     cmd: process.execPath,
@@ -664,6 +669,16 @@ const GATES = {
     label: '契约 408 shell 启动守卫自检（反例 / 正例 / 双处接线）',
     cmd: process.execPath,
     args: ['scripts/shell-spawn-guard.mjs', '--selftest'],
+  },
+  'git-spawn-boundary': {
+    label: 'Git 子进程边界守卫 G1（禁绕过 gitRunner / shadowGit 直调 git，含 promisify AST 识别）',
+    cmd: process.execPath,
+    args: ['scripts/git-spawn-boundary-guard.mjs'],
+  },
+  'git-spawn-boundary:selftest': {
+    label: 'Git 子进程边界守卫 G1 自检（直调/别名/promisify 绑定与内联/端到端临时仓）',
+    cmd: process.execPath,
+    args: ['scripts/git-spawn-boundary-guard.mjs', '--selftest'],
   },
   // 跨平台定向测试（Windows/Linux 同 SHA）：清单唯一真源在 scripts/test-platform.mjs，
   // 本门禁只负责编排（契约 344）。CI 的 platform job 在两个 OS 上调用同一聚合；
@@ -870,6 +885,7 @@ const GATES = {
       'test/perf/perfBudget.test.ts',
       'test/perf/perfArchitectureInvariants.test.ts',
       'test/perf/envelope.test.ts',
+      'test/perf/gitSpawnBoundary.test.ts',
     ],
     // 行为 lane 分片执行时只在主分片（1/N）跑一次，并在同批含 test 时排在 test 之后，
     // 避免 4 分片重复跑 4 遍及与全核 Vitest 争抢 4 核 runner 内存/CPU。
@@ -949,6 +965,7 @@ const AGGREGATES = {
     'staged-typecheck:selftest',
     'arch-budget:selftest',
     'arch-hub:selftest',
+    'baseline-ratchet:ci-diff',
     'baseline-ratchet:selftest',
     'agents-md:selftest',
     'airspace:selftest',
@@ -963,6 +980,8 @@ const AGGREGATES = {
     'xagent-boundary:selftest',
     'shell-spawn',
     'shell-spawn:selftest',
+    'git-spawn-boundary',
+    'git-spawn-boundary:selftest',
     'stream-kernel:guard',
     'precommit:guard',
     'precommit:selftest',
