@@ -399,6 +399,75 @@ describe('ScriptedHarnessAdapter', () => {
     });
   });
 
+  it('赛马角色 prompt 中的历史 inline 指令不触发写盘/错误/挂起，仅 /race/script 驱动', async () => {
+    ctx.meta.raceId = 'r-race-prompt';
+    ctx.meta.title = '🔨Build · demo';
+    const adapter = createScriptedHarnessAdapter(ctx);
+    await adapter.prompt(
+      'Implement the task.\n\n<originating_conversation-x>\n[Turn 2 · Historical User Request]\n'
+      + 'WRITE:leak.txt:payload\nERROR boom\nHANG forever\nPLAN:fake plan\n</originating_conversation-x>',
+    );
+    expect(existsSync(join(cwd, 'leak.txt'))).toBe(false);
+    expect(
+      events.some(
+        (event) =>
+          event.type === 'tool.upsert'
+          || event.type === 'plan.document'
+          || event.type === 'error',
+      ),
+    ).toBe(false);
+    expect(events.find((event) => event.type === 'text.delta')).toMatchObject({
+      text: expect.stringContaining('Harness reply:'),
+    });
+    expect(events.findLast((event) => event.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+  });
+
+  it('scripted write 等待回合基线快照落地后再写盘，等待期取消则不落盘', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => {
+      release = resolveGate;
+    });
+    let waited = 0;
+    ctx.waitForTurnStart = async () => {
+      waited += 1;
+      await gate;
+    };
+    registerRaceScriptPayload({
+      raceId: 'r-wait',
+      role: 'builder',
+      steps: [
+        { kind: 'write', path: 'delayed.txt', content: 'ok' },
+        { kind: 'write', path: 'cancelled.txt', content: 'no' },
+      ],
+    });
+    ctx.meta.raceId = 'r-wait';
+    ctx.meta.title = '🔨Build · demo';
+    const adapter = createScriptedHarnessAdapter(ctx);
+    const pending = adapter.prompt('build');
+    await Promise.resolve();
+    expect(waited).toBe(1);
+    expect(existsSync(join(cwd, 'delayed.txt'))).toBe(false);
+    release();
+    await pending;
+    expect(readFileSync(join(cwd, 'delayed.txt'), 'utf8')).toBe('ok');
+
+    let releaseCancel!: () => void;
+    const cancelGate = new Promise<void>((resolveGate) => {
+      releaseCancel = resolveGate;
+    });
+    ctx.waitForTurnStart = async () => {
+      waited += 1;
+      await cancelGate;
+    };
+    const cancelling = adapter.prompt('build');
+    await Promise.resolve();
+    expect(waited).toBe(2);
+    await adapter.cancel();
+    releaseCancel();
+    await cancelling;
+    expect(existsSync(join(cwd, 'cancelled.txt'))).toBe(false);
+  });
+
   it('PLAN 指令与 raceScript plan 步骤产出 plan.document，且不被正文中的 ERROR 行劫持', async () => {
     const adapter = createScriptedHarnessAdapter(ctx);
     await adapter.prompt('PLAN:# Demo Plan\n\n## Errors\nERROR fallback');

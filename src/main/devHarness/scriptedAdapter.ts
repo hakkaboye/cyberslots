@@ -424,6 +424,8 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
     if (ctx.meta.sidechat) throw new Error('Harness WRITE is disabled for read-only sidechat');
     const target = resolve(ctx.meta.cwd, relativePath);
     if (!isPathWithinPhysical(target, ctx.meta.cwd)) throw new Error('Harness write escaped the session sandbox');
+    await ctx.waitForTurnStart?.();
+    if (disposed || activeTurn !== turnId) return;
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, content, 'utf8');
     emit({
@@ -501,74 +503,78 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
           }
         }
 
-        const replayMatch = /(?:^|\n)REPLAY:([^\n]+)$/i.exec(text);
-        if (replayMatch) {
-          const file = replayMatch[1]!.trim();
-          const fixtureRoots = [join(process.cwd(), 'test', 'snapshots'), join(process.cwd(), 'test', 'e2e', 'fixtures')];
-          if (!fixtureRoots.some((root) => isPathWithinPhysical(file, root)) && !isPathWithinPhysical(file, ctx.meta.cwd)) {
-            throw new Error('Harness replay path is outside the session sandbox and registered fixtures');
-          }
-          let parsed: unknown;
-          try {
-            const bytes = await readFile(file);
-            if (bytes.byteLength > REPLAY_MAX_FIXTURE_BYTES) {
-              throw new Error('fixture too large');
+        // 赛马角色 prompt 由编排器拼接（含历史上下文），inline 指令会被历史文本误触发；
+        // 角色行为只由 /race/script 剧本驱动。
+        if (!ctx.meta.raceId) {
+          const replayMatch = /(?:^|\n)REPLAY:([^\n]+)$/i.exec(text);
+          if (replayMatch) {
+            const file = replayMatch[1]!.trim();
+            const fixtureRoots = [join(process.cwd(), 'test', 'snapshots'), join(process.cwd(), 'test', 'e2e', 'fixtures')];
+            if (!fixtureRoots.some((root) => isPathWithinPhysical(file, root)) && !isPathWithinPhysical(file, ctx.meta.cwd)) {
+              throw new Error('Harness replay path is outside the session sandbox and registered fixtures');
             }
-            parsed = JSON.parse(bytes.toString('utf8')) as unknown;
-          } catch {
-            throw new Error(`Harness replay fixture is unreadable or invalid: ${basename(file)}`);
+            let parsed: unknown;
+            try {
+              const bytes = await readFile(file);
+              if (bytes.byteLength > REPLAY_MAX_FIXTURE_BYTES) {
+                throw new Error('fixture too large');
+              }
+              parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+            } catch {
+              throw new Error(`Harness replay fixture is unreadable or invalid: ${basename(file)}`);
+            }
+            if (
+              !parsed ||
+              typeof parsed !== 'object' ||
+              Array.isArray(parsed) ||
+              !Array.isArray((parsed as { events?: unknown }).events)
+            ) {
+              throw new Error('Harness replay fixture must contain an events array');
+            }
+            const events = parseReplayEvents((parsed as { events: unknown[] }).events);
+            if (!events.some((event) => event.type === 'turn.ended')) {
+              throw new Error('Harness replay fixture must contain a terminal turn.ended event');
+            }
+            const startIndex = events.findIndex((event) => event.type === 'turn.started');
+            const replayEvents = startIndex >= 0 ? events.slice(startIndex + 1) : events;
+            if (!replayEvents.some((event) => event.type === 'turn.ended')) {
+              throw new Error('Harness replay fixture must contain a terminal turn.ended event');
+            }
+            replayPending = { events: replayEvents, index: 0, requestId: '', turnId };
+            await drainReplay();
+            return;
           }
-          if (
-            !parsed ||
-            typeof parsed !== 'object' ||
-            Array.isArray(parsed) ||
-            !Array.isArray((parsed as { events?: unknown }).events)
-          ) {
-            throw new Error('Harness replay fixture must contain an events array');
+
+          const writeMatch = /(?:^|\n)WRITE:([^:\n]+):([\s\S]*)$/i.exec(text);
+          if (writeMatch) {
+            await runWrite(turnId, writeMatch[1]?.trim() ?? '', writeMatch[2] ?? '');
+            return;
           }
-          const events = parseReplayEvents((parsed as { events: unknown[] }).events);
-          if (!events.some((event) => event.type === 'turn.ended')) {
-            throw new Error('Harness replay fixture must contain a terminal turn.ended event');
+
+          const delayMatch = /(?:^|\n)DELAY:(\d+):([\s\S]*)$/i.exec(text);
+          if (delayMatch) {
+            await runDelay(turnId, Number(delayMatch[1]) || 0, delayMatch[2] ?? '');
+            return;
           }
-          const startIndex = events.findIndex((event) => event.type === 'turn.started');
-          const replayEvents = startIndex >= 0 ? events.slice(startIndex + 1) : events;
-          if (!replayEvents.some((event) => event.type === 'turn.ended')) {
-            throw new Error('Harness replay fixture must contain a terminal turn.ended event');
+
+          const planMatch = /(?:^|\n)PLAN:([\s\S]*)$/.exec(text);
+          if (planMatch) {
+            const planText = planMatch[1]?.trim() ?? '';
+            if (!planText) {
+              runError(turnId, 'Harness PLAN requires non-empty plan text');
+              return;
+            }
+            runPlan(turnId, planText);
+            return;
           }
-          replayPending = { events: replayEvents, index: 0, requestId: '', turnId };
-          await drainReplay();
-          return;
+
+          if (/(?:^|\n)HANG(?:\s|$)/i.test(text)) return;
+
+          if (/(?:^|\n)ERROR(?:\s|$)/i.test(text)) {
+            runError(turnId);
+            return;
+          }
         }
-
-      const writeMatch = /(?:^|\n)WRITE:([^:\n]+):([\s\S]*)$/i.exec(text);
-      if (writeMatch) {
-        await runWrite(turnId, writeMatch[1]?.trim() ?? '', writeMatch[2] ?? '');
-        return;
-      }
-
-      const delayMatch = /(?:^|\n)DELAY:(\d+):([\s\S]*)$/i.exec(text);
-      if (delayMatch) {
-        await runDelay(turnId, Number(delayMatch[1]) || 0, delayMatch[2] ?? '');
-        return;
-      }
-
-      const planMatch = /(?:^|\n)PLAN:([\s\S]*)$/.exec(text);
-      if (planMatch) {
-        const planText = planMatch[1]?.trim() ?? '';
-        if (!planText) {
-          runError(turnId, 'Harness PLAN requires non-empty plan text');
-          return;
-        }
-        runPlan(turnId, planText);
-        return;
-      }
-
-      if (/(?:^|\n)HANG(?:\s|$)/i.test(text)) return;
-
-      if (/(?:^|\n)ERROR(?:\s|$)/i.test(text)) {
-        runError(turnId);
-        return;
-      }
 
         emit({ type: 'text.delta', turnId, text: `Harness reply: ${text}` });
         finish(turnId, 'end_turn');

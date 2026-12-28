@@ -235,6 +235,8 @@ export interface AdapterFactoryContext {
   resumeSessionId?: string;
   startupFacts?: MessageStartupFacts;
   adapterEpoch: number;
+  /** 注入式（Harness）适配器在写盘前等待本回合基线快照落地，避免瞬时写早于 onTurnStart。 */
+  waitForTurnStart?: () => Promise<void>;
 }
 
 export interface SessionManagerOptions {

@@ -719,6 +719,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.sessionSetLocked,
     IPC.sessionMarkRead,
     IPC.sessionMarkReadBatch,
+    IPC.sessionAppendNote,
     IPC.sessionSteer,
     IPC.sessionCancelSteer,
     IPC.sessionGoalSet,
@@ -836,7 +837,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
   if (channel === IPC.remoteGetStatus || channel === IPC.remotePushList || channel === IPC.remoteScreencastInputGet) return;
 
   if (checkHarnessSessionLinkIpc(channel, args, requireOwnedSessionId, deny)) return;
-  if (checkHarnessScopedReadIpc(channel, args, requireOwnedSessionId, requireSandboxPath, checkSessionChangePath)) return;
+  if (checkHarnessScopedReadIpc(channel, args, requireOwnedSessionId, requireSandboxPath, checkSessionChangePath, requireOwnedRaceId)) return;
 
   const hardDenied = new Set<string>([
     IPC.dataDirSet,

@@ -541,8 +541,10 @@ describe('HarnessIsolationPolicy', () => {
 
   it('会话写通道与变更路径只允许本 run 会话与沙盒内路径', () => {
     expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['foreign', 'm'])).toThrow('not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.sessionAppendNote, ['foreign', 'note'])).toThrow('not owned');
     trackHarnessIpcResult(IPC.sessionCreate, { id: 'owned-session' });
     expect(() => assertHarnessIpcAllowed(IPC.sessionSetModel, ['owned-session', 'm'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.sessionAppendNote, ['owned-session', 'note'])).not.toThrow();
     expect(() => assertHarnessIpcAllowed(IPC.sessionChangesDiff, ['owned-session', '../../etc/passwd'])).toThrow(
       'escapes the session sandbox',
     );
@@ -610,6 +612,9 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.raceCreate, [{ cwd: '', attachments: ['/etc/passwd'] }])).toThrow('outside the Harness sandbox');
 
     expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-1'])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceArtifact, [{ raceId: 'race-1', kind: 'finalPlan' }])).toThrow('race is not owned');
+    expect(() => assertHarnessIpcAllowed(IPC.raceArtifact, [null])).toThrow('missing race id');
+    expect(() => assertHarnessIpcAllowed(IPC.raceArtifact, ['race-1'])).toThrow('missing race id');
     expect(() => assertHarnessIpcAllowed('race:set-auditor-roster', ['race-1', []])).toThrow('race is not owned');
     expect(() => assertHarnessIpcAllowed('race:retry-auditor', ['race-1', 'auditor2'])).toThrow('race is not owned');
     expect(() => assertHarnessIpcAllowed('race:eliminate-auditor', ['race-1', 'auditor2'])).toThrow('race is not owned');
@@ -620,6 +625,8 @@ describe('HarnessIsolationPolicy', () => {
     sessionMetas.set('foreign-role', makeMeta('foreign-role', join(sandbox, 'demo'), { raceId: 'race-foreign' }));
 
     expect(() => assertHarnessIpcAllowed(IPC.raceGet, ['race-1'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceArtifact, [{ raceId: 'race-1', kind: 'finalPlan' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.raceArtifact, [{ raceId: 'race-foreign', kind: 'finalPlan' }])).toThrow('race is not owned');
     expect(() => assertHarnessIpcAllowed(IPC.raceUpdateRole, ['race-1', 'auditor', { engine: 'codex' }])).not.toThrow();
     expect(() => assertHarnessIpcAllowed('race:set-auditor-roster', ['race-1', []])).not.toThrow();
     expect(() => assertHarnessIpcAllowed('race:retry-auditor', ['race-1', 'auditor2'])).not.toThrow();

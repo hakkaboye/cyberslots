@@ -550,6 +550,11 @@ export class ChangeTracker {
     return run;
   }
 
+  /** 等待本会话当前在途回合起始快照（onTurnStart）落地；供注入式 Harness 适配器在写盘前对齐基线。 */
+  async waitForTurnStart(sessionId: string): Promise<void> {
+    await this.inFlightTurnStarts.get(sessionId)?.promise?.catch(() => undefined);
+  }
+
   /** 本回合出现了可能写工作区文件的工具（execute/edit/task/写类 MCP）。
    *  只有这时 scanTurnEnd 才允许把「没有 fileChange 事件」的树间 diff 归因
    *  给本会话 —— 纯浏览器/搜索/任务清单回合不会抢并发改动。除资格开关外，

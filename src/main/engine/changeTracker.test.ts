@@ -67,6 +67,23 @@ describe('ChangeTracker unattributed diff gating', () => {
     await expect(tracker.list('readonly-session', root)).resolves.toEqual([]);
   });
 
+  it('waitForTurnStart 等待在途 onTurnStart 落地，之后写入可被归属', async () => {
+    const waitRoot = join(userData, 'wait-turn-start');
+    mkdirSync(waitRoot, { recursive: true });
+    writeFileSync(join(waitRoot, 'seed.txt'), 'base\n');
+    const tracker = new ChangeTracker();
+    await tracker.waitForTurnStart('idle-session');
+    const started = tracker.onTurnStart('wait-session', waitRoot);
+    await tracker.waitForTurnStart('wait-session');
+    const written = join(waitRoot, 'after-baseline.txt');
+    tracker.noteEdit('wait-session', written, waitRoot);
+    writeFileSync(written, 'changed\n');
+    await started;
+    await tracker.scanTurnEnd('wait-session', waitRoot);
+    const entries = await tracker.list('wait-session', waitRoot);
+    expect(entries.map((entry) => entry.path)).toContain(written);
+  });
+
   it('shell/execute 工具窗口内写入的无事件 diff 只有具名路径才可归因（E3）', async () => {
     const tracker = new ChangeTracker();
     await tracker.onTurnStart('shell-session', root);

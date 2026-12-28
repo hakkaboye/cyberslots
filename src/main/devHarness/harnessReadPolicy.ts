@@ -3,6 +3,7 @@ import { IPC } from '@shared/ipc';
 type RequireOwnedSessionId = (channel: string, sessionId: string | undefined) => void;
 type RequireSandboxPath = (channel: string, value: unknown) => void;
 type CheckChangePath = (channel: string, value: unknown) => void;
+type RequireOwnedRaceId = (channel: string, raceId: unknown) => void;
 
 const HARNESS_ALLOWED_PREFIXED_IPC = new Set<string>([
   IPC.worktreePendingSummary,
@@ -20,7 +21,8 @@ const HARNESS_ALLOWED_PREFIXED_IPC = new Set<string>([
  * - `usage:turn-costs`：仅放行自有会话；
  * - `fs:git-status`：仅放行沙盒内仓库根；
  * - `fs:git-base-content`：同时校验沙盒根与相对路径不越界（含 `..` 与外部绝对路径）；
- * - `fs:is-dir` / `fs:exists` / `attachment:data-url`：非空路径必须落在沙盒内。
+ * - `fs:is-dir` / `fs:exists` / `attachment:data-url`：非空路径必须落在沙盒内；
+ * - `race:artifact`：仅放行本 run 拥有的赛马（按请求对象 `raceId` 校验）。
  */
 export function checkHarnessScopedReadIpc(
   channel: string,
@@ -28,8 +30,16 @@ export function checkHarnessScopedReadIpc(
   requireOwnedSessionId: RequireOwnedSessionId,
   requireSandboxPath: RequireSandboxPath,
   checkChangePath: CheckChangePath,
+  requireOwnedRaceId: RequireOwnedRaceId,
 ): boolean {
   if (HARNESS_ALLOWED_PREFIXED_IPC.has(channel)) return true;
+  if (channel === IPC.raceArtifact) {
+    const req = args[0] && typeof args[0] === 'object' && !Array.isArray(args[0])
+      ? (args[0] as { raceId?: unknown })
+      : undefined;
+    requireOwnedRaceId(channel, req?.raceId);
+    return true;
+  }
   if (channel === IPC.turnUsageCosts) {
     requireOwnedSessionId(channel, typeof args[0] === 'string' && args[0].trim() ? args[0] : undefined);
     return true;
