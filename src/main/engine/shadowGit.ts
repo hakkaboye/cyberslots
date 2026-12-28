@@ -26,6 +26,8 @@ import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { noteMainActivity } from '../system/mainActivity';
+import { recordGitCall } from '../system/gitTelemetry';
+import { perfNow } from '@shared/perfWindow';
 import { dirSize } from '../fs/dirSize';
 import { throwIfAborted } from '../util/async';
 import { createKeyedMutex } from '../util/concurrency';
@@ -496,6 +498,7 @@ export class ShadowGit {
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
     noteMainActivity('git');
+    const start = perfNow();
     const workTree = opts?.workTree !== false;
     try {
       const argv = await this.gitArgv(gitdir, root, args, workTree);
@@ -506,16 +509,19 @@ export class ShadowGit {
         maxBuffer: 64 * 1024 * 1024,
         timeout: opts?.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
       });
+      recordGitCall('shadowGit', args, perfNow() - start, { ok: true });
       return { code: 0, stdout, stderr, timedOut: false };
     } catch (e) {
       const err = e as { code?: unknown; stdout?: string; stderr?: string };
+      const timedOut = isTimeoutKill(e);
+      recordGitCall('shadowGit', args, perfNow() - start, { ok: false, timedOut });
       // 先留原始 code 再做数值归一化：isTimeoutKill 必须能看见 maxBuffer 的
       // 字符串 code（归一化后它就变成 1，与普通失败不可区分）。
       return {
         code: typeof err.code === 'number' ? err.code : 1,
         stdout: err.stdout ?? '',
         stderr: err.stderr ?? String(e),
-        timedOut: isTimeoutKill(e),
+        timedOut,
       };
     }
   }
@@ -619,9 +625,9 @@ export class ShadowGit {
     let p = this.ready.get(root);
     if (p) return p;
     p = (async () => {
-      // 容量闸门：盘根（整盘 cwd）瞬时拒；规模扫描超阈值/超时拒。
+      // 容量闸门：盘根（整盘 cwd）瞬时拒；规模扫描超阈值/超时拒（调用方已持 this.lock(root)，直调 refuseUnlocked 杜绝重入死锁）。
       if (!this.limits.allowDriveRoot && isDriveRoot(root)) {
-        await this.refuse(root, { reason: 'drive-root' });
+        await this.refuseUnlocked(root, { reason: 'drive-root' });
         return null;
       }
       // 快速闸：maxFiles<=0 = 明确不放行任何文件，无需先建库再扫（也避免对
@@ -629,7 +635,7 @@ export class ShadowGit {
       // 销毁的影子库。
       if (this.limits.maxFiles <= 0) {
         // 体积未知：不是「工作树 0 字节」，留给展示层用「未统计」占位。
-        await this.refuse(root, { reason: 'too-large', files: 0 });
+        await this.refuseUnlocked(root, { reason: 'too-large', files: 0 });
         return null;
       }
       const gitdir = this.gitdirFor(root);
@@ -637,7 +643,7 @@ export class ShadowGit {
       if (hadRepo && this.limits.maxRepoBytes > 0) {
         const packBytes = await quickPackBytes(gitdir);
         if (packBytes > this.limits.maxRepoBytes) {
-          await this.refuse(root, { reason: 'repo-too-large', bytes: packBytes });
+          await this.refuseUnlocked(root, { reason: 'repo-too-large', bytes: packBytes });
           return null;
         }
       }
@@ -689,12 +695,14 @@ export class ShadowGit {
       // .gitignore / 影子 info/exclude），而不是原始 BFS 文件数。
       const over = await this.assessRoot(root, gitdir);
       if (over) {
-        await this.refuse(root, over);
+        await this.refuseUnlocked(root, over);
         return null;
       }
       return gitdir;
     })();
-    this.ready.set(root, p);
+    if (!this.findRefusalEntry(this.refusals, root)) {
+      this.ready.set(root, p);
+    }
     return p;
   }
 
@@ -709,7 +717,17 @@ export class ShadowGit {
    *  → 被归成 too-large → 整仓销毁（freedBytes 311MB）→ 527 份变更台账里 504 份
    *  的 baselineHash 变成悬空引用 → diffStat 恒 `fatal: bad object` → 赛马审计
    *  摘要恒为「（无文件改动）」→ 审计对空摘要判 FAIL、修复回环空转。 */
-  private async refuse(root: string, refusal: ShadowRefusal): Promise<void> {
+  /** 无锁外部入口判拒：获取 repo 锁后在锁内复核 expectedRepoSizeGen，封闭 GC/destroy 后置误拒竞态。 */
+  private refuse(root: string, refusal: ShadowRefusal, expectedRepoSizeGen?: number): Promise<void> {
+    return this.lock(root, async () => {
+      if (expectedRepoSizeGen !== undefined && (this.repoSizeGen.get(root) ?? 0) !== expectedRepoSizeGen) {
+        return;
+      }
+      await this.refuseUnlocked(root, refusal);
+    });
+  }
+
+  private async refuseUnlocked(root: string, refusal: ShadowRefusal): Promise<void> {
     this.refusals.set(root, refusal);
     if (refusal.reason === 'scan-timeout') this.scanTimeoutAt.set(root, Date.now());
     let freedBytes = 0;
@@ -719,7 +737,11 @@ export class ShadowGit {
       try {
         if (existsSync(join(gitdir, 'HEAD'))) {
           freedBytes = await dirSize(gitdir);
-          this.destroyUnlocked(root);
+          this.ready.delete(root);
+          this.bumpRepoSizeGen(root);
+          this.skippedPaths.evictCache(gitdir);
+          await rm(gitdir, { recursive: true, force: true }).catch(() => undefined);
+          await access(gitdir).catch(() => undefined);
         }
       } catch {
         /* best effort */
@@ -912,7 +934,7 @@ export class ShadowGit {
     void dirSize(gitdir)
       .then((bytes) => {
         if ((this.repoSizeGen.get(root) ?? 0) !== gen) return;
-        if (bytes > this.limits.maxRepoBytes) void this.refuse(root, { reason: 'repo-too-large', bytes });
+        if (bytes > this.limits.maxRepoBytes) void this.refuse(root, { reason: 'repo-too-large', bytes }, gen);
       })
       .catch(() => undefined);
   }
@@ -2086,18 +2108,6 @@ export class ShadowGit {
       ...this.scanTimeoutAt.keys(),
     ];
     return [...new Set(all)].filter((r) => ShadowGit.repoNameFor(r) === key);
-  }
-
-  private destroyUnlocked(root: string): void {
-    const gitdir = this.gitdirFor(root);
-    this.ready.delete(root);
-    this.bumpRepoSizeGen(root);
-    this.skippedPaths.evictCache(gitdir);
-    try {
-      rmSync(gitdir, { recursive: true, force: true });
-    } catch {
-      /* ignore */
-    }
   }
 
   /** 会话/工作区清理时删除影子仓库（持 repo 级锁，异步删盘并仅在真实删净后清判拒与广播恢复）。 */
