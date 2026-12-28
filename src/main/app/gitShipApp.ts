@@ -34,11 +34,18 @@ import {
   isUnmergedCode,
   netActionOfCodes,
   probeSessionGitStatus,
+  probeSessionGitStatusWithPorcelain,
   readGitlinkPaths,
 } from '../worktree/gitShipProbe';
 import type { GitShipSessionsPort } from './gitShipPort';
 
 const GIT_COMMIT_MSG_MAX_BYTES = 128 * 1024;
+const SESSION_STATUS_TTL_MS = 2_000;
+
+interface StatusFlightEntry {
+  promise: Promise<SessionGitStatus>;
+  gen: number;
+}
 
 export interface GitShipAppDeps {
   sessions: GitShipSessionsPort;
@@ -63,15 +70,54 @@ function isUncommittedShadowEntry(entry: SessionChangeEntry): boolean {
 }
 
 export class GitShipAppService {
+  private readonly statusCache = new Map<string, { at: number; data: SessionGitStatus }>();
+  private readonly statusInFlight = new Map<string, StatusFlightEntry>();
+  private readonly statusGen = new Map<string, number>();
+
   constructor(private readonly deps: GitShipAppDeps) {}
 
-  async sessionStatus(sessionId: string, _opts?: { fresh?: boolean }): Promise<SessionGitStatus> {
+  private invalidateStatusCache(sessionId: string): void {
+    this.statusGen.set(sessionId, (this.statusGen.get(sessionId) ?? 0) + 1);
+    this.statusCache.delete(sessionId);
+    this.statusInFlight.delete(sessionId);
+  }
+
+  async sessionStatus(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionGitStatus> {
     const meta = this.deps.sessions.metaOf(sessionId);
     if (!meta || meta.chatMode !== 'work') {
       return { repos: [], nonGitRoots: [], probeFailures: [], isWorktree: false };
     }
+    const fresh = opts?.fresh === true;
+    if (!fresh) {
+      const cached = this.statusCache.get(sessionId);
+      if (cached && Date.now() - cached.at < SESSION_STATUS_TTL_MS) {
+        return cached.data;
+      }
+      const inflight = this.statusInFlight.get(sessionId);
+      if (inflight) return inflight.promise;
+    } else {
+      this.statusGen.set(sessionId, (this.statusGen.get(sessionId) ?? 0) + 1);
+      this.statusCache.delete(sessionId);
+    }
+    const gen = this.statusGen.get(sessionId) ?? 0;
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
-    return probeSessionGitStatus(roots, meta.cwd, meta.worktree);
+    const entry: StatusFlightEntry = {
+      gen,
+      promise: probeSessionGitStatus(roots, meta.cwd, meta.worktree)
+        .then((data) => {
+          if ((this.statusGen.get(sessionId) ?? 0) === gen) {
+            this.statusCache.set(sessionId, { at: Date.now(), data });
+          }
+          return data;
+        })
+        .finally(() => {
+          if (this.statusInFlight.get(sessionId) === entry) {
+            this.statusInFlight.delete(sessionId);
+          }
+        }),
+    };
+    this.statusInFlight.set(sessionId, entry);
+    return entry.promise;
   }
 
   async commitPlan(sessionId: string): Promise<SessionGitCommitPlan> {
@@ -80,8 +126,8 @@ export class GitShipAppService {
       return { repos: [], nonGitFileCounts: {}, shadowUnseenCount: 0, probeFailures: [], isWorktree: false };
     }
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
-    const [status, changes] = await Promise.all([
-      probeSessionGitStatus(roots, meta.cwd, meta.worktree),
+    const [{ status, porcelainByCheckout }, changes] = await Promise.all([
+      probeSessionGitStatusWithPorcelain(roots, meta.cwd, meta.worktree),
       this.deps.sessions.changesForPlan(sessionId),
     ]);
 
@@ -108,8 +154,9 @@ export class GitShipAppService {
       let porcelain: Awaited<ReturnType<typeof expandPorcelainEntries>>;
       let gitlinks: Set<string>;
       try {
+        const preExpanded = porcelainByCheckout.get(repoStatus.checkoutKey);
         [porcelain, gitlinks] = await Promise.all([
-          expandPorcelainEntries(repoStatus.checkoutTop),
+          preExpanded ? Promise.resolve(preExpanded) : expandPorcelainEntries(repoStatus.checkoutTop),
           readGitlinkPaths(repoStatus.checkoutTop),
         ]);
       } catch (err) {
@@ -380,6 +427,7 @@ export class GitShipAppService {
         results.push(res);
         // HOOK_FAILED 也可能已由 lint-staged 等钩子改写工作树，同样失效 diff 缓存。
         if (res.status === 'done' || res.code === 'HOOK_FAILED') {
+          this.invalidateStatusCache(req.sessionId);
           await this.deps.sessions.invalidateChangesForTarget(allowed.checkoutKey, 'checkout');
         }
       }
@@ -446,6 +494,7 @@ export class GitShipAppService {
       });
       results.push(res);
       if (res.status === 'done') {
+        this.invalidateStatusCache(req.sessionId);
         await this.deps.sessions.invalidateChangesForTarget(allowed.repoLockKey, 'repo');
       }
     }

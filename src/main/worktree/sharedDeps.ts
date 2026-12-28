@@ -71,6 +71,36 @@ async function linkOne(checkoutPath: string, sourceTop: string, rel: string): Pr
   return 'linked';
 }
 
+/**
+ * 只读快速判定：某条 porcelain 相对路径是否可能是本程序自建的共享依赖软链（无需全树 findPackageRoots 扫描）。
+ * 严格对齐全部 4 条语义约束：
+ *  1. 叶子名为 `node_modules` 且父目录层级深度 `<= SCAN_MAX_DEPTH`；
+ *  2. 任一祖先目录段不以 `.` 开头且不为 `node_modules`；
+ *  3. 父目录路径（含自身与祖先）均非软链，且父目录存在 `package.json`；
+ *  4. 叶子自身经 `lstat` 确为 symlink / junction。
+ */
+export async function isSharedDepLinkCandidate(checkoutTop: string, relPosix: string): Promise<boolean> {
+  const clean = relPosix.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!clean) return false;
+  const parts = clean.split('/').filter(Boolean);
+  if (parts.length === 0 || parts[parts.length - 1] !== 'node_modules') return false;
+  const parentParts = parts.slice(0, -1);
+  if (parentParts.length > SCAN_MAX_DEPTH) return false;
+  for (const seg of parentParts) {
+    if (seg === 'node_modules' || seg.startsWith('.')) return false;
+  }
+  let cur = checkoutTop;
+  for (const seg of parentParts) {
+    cur = join(cur, seg);
+    const pst = await lstat(cur).catch(() => null);
+    if (!pst || pst.isSymbolicLink() || !pst.isDirectory()) return false;
+  }
+  const pkgSt = await lstat(join(cur, 'package.json')).catch(() => null);
+  if (!pkgSt || pkgSt.isDirectory()) return false;
+  const leafSt = await lstat(join(cur, 'node_modules')).catch(() => null);
+  return Boolean(leafSt?.isSymbolicLink());
+}
+
 /** 列出检出内本程序自建的共享依赖软链（相对检出根的 posix 路径，如
  *  `node_modules` / `mobile/node_modules`）：package 根扫描口径同 linkSharedDeps，
  *  只认 symlink/junction（真实目录 = 会话自装，与本通道无关）。

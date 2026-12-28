@@ -6,7 +6,7 @@
  * 全程只读 GIT_OPTIONAL_LOCKS=0 + 受 gitReadSemaphore 并发限流。
  */
 
-import { lstat, readlink, realpath } from 'node:fs/promises';
+import { lstat, readFile, readlink, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 /** lstat 视角探测存在性：仅 ENOENT 返回 missing；EACCES/ENOTDIR/ELOOP 等 fail-closed 返回 error。 */
@@ -46,7 +46,7 @@ import { parsePorcelainV1Z, type PorcelainV1ZRecord } from '../util/gitPathspec'
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { gitReadRaw, LIT, probeRepoHead } from './gitRunner';
 import { resolveRepoLockKey } from './repoWriteGate';
-import { isUnderSharedDepLinks, listSharedDepLinks } from './sharedDeps';
+import { isSharedDepLinkCandidate, isUnderSharedDepLinks, listSharedDepLinks } from './sharedDeps';
 import { probeRepoInfo } from './worktreeIsolateProbe';
 
 const LARGE_FILE_HASH_THRESHOLD_BYTES = 16 * 1024 * 1024;
@@ -69,15 +69,7 @@ export interface ExplicitPushTarget {
   remoteBranch?: string;
 }
 
-type ConfigReadSingle = { ok: true; value: string } | { ok: false; error: string };
 type ConfigReadAll = { ok: true; values: string[] } | { ok: false; error: string };
-
-async function readGitConfigSingle(cwd: string, key: string): Promise<ConfigReadSingle> {
-  const res = await gitReadRaw(cwd, ['config', '--get', key], GIT_PROBE_TIMEOUT_MS);
-  if (res.code === 0) return { ok: true, value: res.stdout.trim() };
-  if (res.code === 1) return { ok: true, value: '' };
-  return { ok: false, error: res.stderr || `git config --get ${key} exited ${res.code}` };
-}
 
 async function readGitConfigAll(cwd: string, key: string): Promise<ConfigReadAll> {
   const res = await gitReadRaw(cwd, ['config', '--get-all', key], GIT_PROBE_TIMEOUT_MS);
@@ -96,9 +88,9 @@ export async function listGitRemotes(checkoutTop: string): Promise<string[]> {
   return res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
-/** 探测仓库正在进行的 git 状态操作（使用 git rev-parse --git-path 兼容 linked worktree 的 .git 文件，契约 365）。 */
+/** 探测仓库正在进行的 git 状态操作（单进程 8 参 `rev-parse --git-path`，兼容 linked worktree 与 sequencer/todo，契约 365）。 */
 export async function detectRepoOpInProgress(checkoutTop: string): Promise<GitRepoOpKind | undefined> {
-  const checks: ReadonlyArray<{ marker: string; kind: GitRepoOpKind }> = [
+  const checks: ReadonlyArray<{ marker: string; kind: GitRepoOpKind | 'sequencer' }> = [
     { marker: 'MERGE_HEAD', kind: 'merge' },
     { marker: 'rebase-merge', kind: 'rebase' },
     { marker: 'rebase-apply', kind: 'rebase' },
@@ -106,18 +98,34 @@ export async function detectRepoOpInProgress(checkoutTop: string): Promise<GitRe
     { marker: 'CHERRY_PICK_HEAD', kind: 'cherry-pick' },
     { marker: 'REVERT_HEAD', kind: 'revert' },
     { marker: 'BISECT_LOG', kind: 'bisect' },
+    { marker: 'sequencer/todo', kind: 'sequencer' },
   ];
-  for (const c of checks) {
-    const res = await gitReadRaw(checkoutTop, ['rev-parse', '--git-path', c.marker], 5000);
-    if (res.code !== 0) {
-      throw new Error(res.stderr || `git rev-parse --git-path ${c.marker} exited ${res.code}`);
-    }
-    const rawPath = res.stdout.trim();
+  const args = ['rev-parse', ...checks.flatMap((c) => ['--git-path', c.marker])];
+  const res = await gitReadRaw(checkoutTop, args, 5000);
+  if (res.code !== 0) {
+    throw new Error(res.stderr || `git rev-parse --git-path exited ${res.code}`);
+  }
+  const lines = res.stdout.split(/\r?\n/);
+  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  if (lines.length !== checks.length) {
+    throw new Error(`git rev-parse --git-path line count mismatch (expected ${checks.length}, got ${lines.length})`);
+  }
+  for (let i = 0; i < checks.length; i += 1) {
+    const rawPath = lines[i]!;
     if (!rawPath) continue;
     const abs = isAbsolute(rawPath) ? rawPath : join(checkoutTop, rawPath);
     const state = await probePathExists(abs);
-    if (state === 'exists') return c.kind;
-    if (state === 'error') throw new Error(`cannot inspect git op marker ${c.marker}`);
+    if (state === 'error') throw new Error(`cannot inspect git op marker ${checks[i]!.marker}`);
+    if (state !== 'exists') continue;
+    const kind = checks[i]!.kind;
+    if (kind !== 'sequencer') return kind;
+    try {
+      const firstLine = (await readFile(abs, 'utf8')).split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? '';
+      if (/^(?:pick|p)\b/i.test(firstLine)) return 'cherry-pick';
+      if (/^revert\b/i.test(firstLine)) return 'revert';
+    } catch {
+      /* sequencer/todo 并发消失 — 安全忽略 */
+    }
   }
   return undefined;
 }
@@ -133,9 +141,34 @@ export async function validateShortBranchName(checkoutTop: string, branch: strin
   return normalized;
 }
 
+function escapeGitConfigRegex(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function readGitConfigRegexpLastMap(
+  cwd: string,
+  pattern: string,
+): Promise<{ ok: true; map: Map<string, string> } | { ok: false; error: string }> {
+  const res = await gitReadRaw(cwd, ['config', '--null', '--get-regexp', pattern], GIT_PROBE_TIMEOUT_MS);
+  if (res.code === 1) return { ok: true, map: new Map() };
+  if (res.code !== 0) {
+    return { ok: false, error: res.stderr || `git config --get-regexp exited ${res.code}` };
+  }
+  const map = new Map<string, string>();
+  for (const rec of res.stdout.split('\0')) {
+    if (!rec) continue;
+    const nl = rec.indexOf('\n');
+    const key = (nl === -1 ? rec : rec.slice(0, nl)).toLowerCase();
+    const val = nl === -1 ? '' : rec.slice(nl + 1).trim();
+    if (key) map.set(key, val);
+  }
+  return { ok: true, map };
+}
+
 /**
  * 与 pushBranch 100% 同源的 §5.4 推送目标解析器（兼容 Git 2.43 + 保守三角流策略）。
  * 正常同名跟踪下 %(push:remoteref) 为空串；绝不静默把 feat/x 推上 origin/main。
+ * 单次 `--get-regexp` 合并 4 次 config 查询，保留 branch 名原始大小写精确匹配。
  */
 export async function resolvePushTarget(
   checkoutTop: string,
@@ -144,11 +177,11 @@ export async function resolvePushTarget(
   explicit?: ExplicitPushTarget,
 ): Promise<PushTargetResolution> {
   const refPrefix = `refs/heads/${branch}`;
-  const [pushDefaultRes, cfgBranchRemoteRes, cfgBranchPushRemoteRes, cfgGlobalPushDefaultRes, fer] = await Promise.all([
-    readGitConfigSingle(checkoutTop, 'push.default'),
-    readGitConfigSingle(checkoutTop, `branch.${branch}.remote`),
-    readGitConfigSingle(checkoutTop, `branch.${branch}.pushRemote`),
-    readGitConfigSingle(checkoutTop, 'remote.pushDefault'),
+  const branchRemoteKey = `branch.${branch}.remote`;
+  const branchPushRemoteKey = `branch.${branch}.pushRemote`;
+  const cfgPattern = `^(push\\.default|remote\\.pushdefault|branch\\.${escapeGitConfigRegex(branch)}\\.(remote|pushremote))$`;
+  const [cfgRes, fer] = await Promise.all([
+    readGitConfigRegexpLastMap(checkoutTop, cfgPattern),
     gitReadRaw(
       checkoutTop,
       [
@@ -160,12 +193,9 @@ export async function resolvePushTarget(
     ),
   ]);
 
-  if (!pushDefaultRes.ok || !cfgBranchRemoteRes.ok || !cfgBranchPushRemoteRes.ok || !cfgGlobalPushDefaultRes.ok || fer.code !== 0) {
+  if (!cfgRes.ok || fer.code !== 0) {
     const reason =
-      (!pushDefaultRes.ok && pushDefaultRes.error) ||
-      (!cfgBranchRemoteRes.ok && cfgBranchRemoteRes.error) ||
-      (!cfgBranchPushRemoteRes.ok && cfgBranchPushRemoteRes.error) ||
-      (!cfgGlobalPushDefaultRes.ok && cfgGlobalPushDefaultRes.error) ||
+      (!cfgRes.ok && cfgRes.error) ||
       fer.stderr ||
       `for-each-ref exited ${fer.code}`;
     return {
@@ -175,10 +205,10 @@ export async function resolvePushTarget(
       reason,
     };
   }
-  const pushDefault = pushDefaultRes.value;
-  const cfgBranchRemote = cfgBranchRemoteRes.value;
-  const cfgBranchPushRemote = cfgBranchPushRemoteRes.value;
-  const cfgGlobalPushDefault = cfgGlobalPushDefaultRes.value;
+  const pushDefault = cfgRes.map.get('push.default') ?? '';
+  const cfgBranchRemote = cfgRes.map.get(branchRemoteKey.toLowerCase()) ?? '';
+  const cfgBranchPushRemote = cfgRes.map.get(branchPushRemoteKey.toLowerCase()) ?? '';
+  const cfgGlobalPushDefault = cfgRes.map.get('remote.pushdefault') ?? '';
 
   let pRN = '';
   let pRR = '';
@@ -525,7 +555,7 @@ export async function computePathSignature(
     if (dotGit === 'error') return 'gitlink:err:dirty';
     const [head, dirty] = await Promise.all([
       gitReadRaw(abs, ['rev-parse', 'HEAD'], 5000),
-      gitReadRaw(abs, ['status', '--porcelain', '-z'], 5000),
+      gitReadRaw(abs, ['status', '--porcelain', '-z', '-unormal'], 5000),
     ]);
     const headVal = head.code === 0 ? head.stdout.trim() : '?';
     return `gitlink:${headVal}:${dirty.code !== 0 || dirty.stdout ? 'dirty' : 'clean'}`;
@@ -556,6 +586,33 @@ export interface ExpandedPorcelainResult {
 }
 
 /**
+ * 只读轻量 dirtyCount 探测：单次 `-unormal` porcelain + 按需 `isSharedDepLinkCandidate` O(depth) 判定，
+ * 避免全树 `findPackageRoots` 扫描与 `-uall` 巨目录展开。
+ */
+export async function probePorcelainSummary(checkoutTop: string): Promise<{ dirtyCount: number }> {
+  const rawRes = await gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT);
+  if (rawRes.code !== 0) {
+    throw new Error(rawRes.stderr || `git status failed with code ${rawRes.code}`);
+  }
+  const rawRecords = parsePorcelainV1Z(rawRes.stdout);
+  const paths = new Set<string>();
+  const linkChecks = new Map<string, Promise<boolean>>();
+  for (const rec of rawRecords) {
+    const cleanPath = rec.path.endsWith('/') ? rec.path.slice(0, -1) : rec.path;
+    if (rec.xy === '??' && (cleanPath === 'node_modules' || cleanPath.endsWith('/node_modules'))) {
+      let check = linkChecks.get(cleanPath);
+      if (!check) {
+        check = isSharedDepLinkCandidate(checkoutTop, cleanPath);
+        linkChecks.set(cleanPath, check);
+      }
+      if (await check) continue;
+    }
+    paths.add(cleanPath);
+  }
+  return { dirtyCount: paths.size };
+}
+
+/**
  * 展开工作区 porcelain 记录：
  * - 复用 parsePorcelainV1Z（--no-renames，保留同路径多条记录）；
  * - 遇到折叠的未跟踪目录 `?? dir/`（尾斜杠且非 symlink）时局部调 `-uall` 展开叶子；
@@ -563,7 +620,7 @@ export interface ExpandedPorcelainResult {
  */
 export async function expandPorcelainEntries(checkoutTop: string): Promise<ExpandedPorcelainResult> {
   const [rawRes, depLinks] = await Promise.all([
-    gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '--no-renames'], 30_000, LIT),
+    gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT),
     listSharedDepLinks(checkoutTop),
   ]);
   if (rawRes.code !== 0) {
@@ -719,12 +776,13 @@ export async function probeCheckoutGitStatus(
   const repoLockKey = await resolveRepoLockKey(checkoutTop, { strict: true });
   const isLinkedWorktree = workspacePathKey(canonicalWorkspaceRoot(repoRoot)) !== checkoutKey;
 
-  const [headInfo, remotes, opInProgress, porcelain] = await Promise.all([
+  const [headInfo, remotes, opInProgress, porcelainResult] = await Promise.all([
     readHeadAndBranch(checkoutTop),
     listGitRemotes(checkoutTop),
     detectRepoOpInProgress(checkoutTop),
-    expandPorcelainEntries(checkoutTop),
+    opts?.includePorcelain ? expandPorcelainEntries(checkoutTop) : probePorcelainSummary(checkoutTop),
   ]);
+  const fullPorcelain = opts?.includePorcelain ? (porcelainResult as ExpandedPorcelainResult) : undefined;
 
   let pushResolution: PushTargetResolution = {
     kind: 'no-remote',
@@ -803,10 +861,100 @@ export async function probeCheckoutGitStatus(
     ...(mergeAhead !== undefined ? { mergeAhead } : {}),
     remotes,
     ...(headInfo.lastCommit ? { lastCommit: headInfo.lastCommit } : {}),
-    dirtyCount: porcelain.dirtyCount,
+    dirtyCount: porcelainResult.dirtyCount,
   };
 
-  return { status, porcelain: opts?.includePorcelain ? porcelain : undefined };
+  return { status, porcelain: fullPorcelain };
+}
+
+/** 批量探测会话工作区所有根目录（同时返回展开后的 porcelain，供 commitPlan 复用消除双跑）。 */
+export async function probeSessionGitStatusWithPorcelain(
+  roots: readonly string[],
+  activeCwd: string,
+  worktree?: SessionWorktree,
+): Promise<{ status: SessionGitStatus; porcelainByCheckout: Map<string, ExpandedPorcelainResult> }> {
+  const seenCheckouts = new Map<string, { checkoutTop: string; repoRoot: string; folder: string }>();
+  const nonGitRoots: string[] = [];
+  const probeFailures: GitProbeFailure[] = [];
+  let activeCheckoutKey: string | undefined;
+  const activeKey = activeCwd ? workspacePathKey(canonicalWorkspaceRoot(activeCwd)) : '';
+
+  const probes = await Promise.all(roots.map((folder) => probeRepoInfo(folder)));
+  for (let i = 0; i < roots.length; i += 1) {
+    const folder = roots[i]!;
+    const probed = probes[i]!;
+    if (probed.kind === 'non-git') {
+      nonGitRoots.push(folder);
+      continue;
+    }
+    if (probed.kind === 'probe-failed') {
+      const code = (await probePathExists(folder)) === 'missing' ? 'MISSING' : 'PROBE_FAILED';
+      probeFailures.push({ root: folder, code, detail: probed.reason });
+      continue;
+    }
+    const checkoutKey = workspacePathKey(canonicalWorkspaceRoot(probed.checkoutTop));
+    if (!seenCheckouts.has(checkoutKey)) {
+      seenCheckouts.set(checkoutKey, {
+        checkoutTop: probed.checkoutTop,
+        repoRoot: probed.repoRoot,
+        folder,
+      });
+    }
+    if (activeKey && workspacePathKey(canonicalWorkspaceRoot(folder)) === activeKey) {
+      activeCheckoutKey = checkoutKey;
+    }
+  }
+
+  const porcelainByCheckout = new Map<string, ExpandedPorcelainResult>();
+  const settled = await Promise.all(
+    [...seenCheckouts.entries()].map(async ([checkoutKey, entry]) => {
+      const wtEntry = worktree?.entries.find(
+        (e) => workspacePathKey(canonicalWorkspaceRoot(e.path)) === checkoutKey,
+      );
+      try {
+        const probed = await probeCheckoutGitStatus(entry.checkoutTop, entry.repoRoot, {
+          ...(wtEntry ? { worktreeEntry: { branch: wtEntry.branch, baseCommit: wtEntry.baseCommit } } : {}),
+          includePorcelain: true,
+        });
+        return { ok: true as const, checkoutKey, probed };
+      } catch (err) {
+        return {
+          ok: false as const,
+          failure: {
+            checkoutKey,
+            root: entry.checkoutTop,
+            code: ((await probePathExists(entry.checkoutTop)) === 'missing' ? 'MISSING' : 'PROBE_FAILED') as GitProbeFailure['code'],
+            detail: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
+    }),
+  );
+
+  const repos: GitRepoStatus[] = [];
+  for (const item of settled) {
+    if (item.ok) {
+      repos.push(item.probed.status);
+      if (item.probed.porcelain) porcelainByCheckout.set(item.checkoutKey, item.probed.porcelain);
+    } else {
+      probeFailures.push(item.failure);
+    }
+  }
+
+  if (!activeCheckoutKey && repos.length > 0) {
+    activeCheckoutKey = repos[0]!.checkoutKey;
+  }
+
+  return {
+    status: {
+      repos,
+      nonGitRoots,
+      probeFailures,
+      ...(activeCheckoutKey ? { activeCheckoutKey } : {}),
+      isWorktree: Boolean(worktree),
+    },
+    porcelainByCheckout,
+  };
 }
 
 /** 批量探测会话工作区所有根目录（按 checkoutKey 去重，严格三态 git / non-git / probe-failed）。 */

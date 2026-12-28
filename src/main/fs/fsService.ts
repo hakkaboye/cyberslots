@@ -22,6 +22,7 @@ import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { parsePorcelainV1Z } from '../util/gitPathspec';
+import { gitReadExact } from '../worktree/gitRunner';
 import { isPathWithin } from '../util/pathFlavor';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
@@ -585,7 +586,7 @@ const GIT_STATUS_TIMEOUT_MS = 15_000;
 /** git status 短 TTL 缓存：吸收切 Tab、多根重入、窗口焦点连发导致的重复全树扫描。 */
 const GIT_STATUS_CACHE_TTL_MS = 2_500;
 /** 嵌套仓库并发扫描上限，避免 16 个子仓同时起 32 个 git 进程打爆 I/O。 */
-const NESTED_REPO_CONCURRENCY = 4;
+const NESTED_REPO_CONCURRENCY = 2;
 
 const GIT_STATUS_CACHE_MAX_ENTRIES = 64;
 const GIT_STATUS_CACHE_MAX_BYTES = 8 * 1024 * 1024;
@@ -634,12 +635,13 @@ export function resetGitStatusCacheForTest(): void {
 
 export async function gitStatus(root: string): Promise<Record<string, string>> {
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z', '-uall', '--no-renames'], {
-      cwd: root,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-      timeout: GIT_STATUS_TIMEOUT_MS,
-    });
+    const stdout = await gitReadExact(
+      root,
+      ['status', '--porcelain', '-z', '-uall', '--no-renames'],
+      GIT_STATUS_TIMEOUT_MS,
+      {},
+      4 * 1024 * 1024,
+    );
     return parsePorcelainStatus(root, stdout);
   } catch {
     return {}; // not a git repo / git missing / timeout — silent
@@ -692,13 +694,14 @@ export async function findNestedRepos(root: string): Promise<string[]> {
 async function gitStatusInRepo(root: string): Promise<GitStatusWithIgnored> {
   const [status, ignored] = await Promise.all([
     gitStatus(root),
-    execFileAsync('git', ['status', '--porcelain', '-z', '--ignored=matching', '--no-renames'], {
-      cwd: root,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
-      timeout: GIT_STATUS_TIMEOUT_MS,
-    })
-      .then(({ stdout }) => parsePorcelainIgnored(root, stdout))
+    gitReadExact(
+      root,
+      ['status', '--porcelain', '-z', '-unormal', '--ignored=matching', '--no-renames'],
+      GIT_STATUS_TIMEOUT_MS,
+      {},
+      4 * 1024 * 1024,
+    )
+      .then((stdout) => parsePorcelainIgnored(root, stdout))
       .catch(() => [] as string[]),
   ]);
   return { status, ignored };
@@ -788,20 +791,21 @@ export async function gitBaseContent(root: string, path: string): Promise<GitBas
   try {
     // 从文件所在目录向上发现仓库，而不是 -C root：root 无 git、子目录是
     // 嵌套仓库时文件级基准照样能解析（root 是仓库时二者结果相同）。
-    const repo = await execFileAsync('git', ['-C', dirname(resolve(path)), 'rev-parse', '--show-toplevel'], {
-      windowsHide: true,
-      maxBuffer: 1024 * 1024,
-    });
-    const repoRoot = repo.stdout.trim();
+    const repoRoot = (
+      await gitReadExact(dirname(resolve(path)), ['rev-parse', '--show-toplevel'], GIT_STATUS_TIMEOUT_MS, {}, 1024 * 1024)
+    ).trim();
     if (!repoRoot) return { base: null, status: '' };
     const rel = relative(repoRoot, resolve(path)).split('\\').join('/');
     let status = '';
     try {
-      const st = await execFileAsync('git', ['-C', repoRoot, 'status', '--porcelain', '--', rel], {
-        windowsHide: true,
-        maxBuffer: 1024 * 1024,
-      });
-      const line = st.stdout.split('\n')[0] ?? '';
+      const stOut = await gitReadExact(
+        repoRoot,
+        ['status', '--porcelain', '-unormal', '--', rel],
+        GIT_STATUS_TIMEOUT_MS,
+        {},
+        1024 * 1024,
+      );
+      const line = stOut.split('\n')[0] ?? '';
       const code = line.slice(0, 2).trim();
       status = code ? (code[0] === ' ' ? code[1]! : code[0]!) : '';
       if (status === '?') status = 'U';
@@ -810,12 +814,15 @@ export async function gitBaseContent(root: string, path: string): Promise<GitBas
     }
     let base: string | null = null;
     try {
-      const show = await execFileAsync('git', ['-C', repoRoot, 'show', `HEAD:${rel}`], {
-        windowsHide: true,
-        maxBuffer: 64 * 1024 * 1024,
-      });
+      const showOut = await gitReadExact(
+        repoRoot,
+        ['show', `HEAD:${rel}`],
+        GIT_STATUS_TIMEOUT_MS,
+        {},
+        64 * 1024 * 1024,
+      );
       // 二进制内容含 NUL，逐行 diff 无意义 → 视为无基准。
-      if (!show.stdout.includes('\0')) base = show.stdout;
+      if (!showOut.includes('\0')) base = showOut;
     } catch {
       /* HEAD 无此文件 = 新增/未跟踪 */
     }
