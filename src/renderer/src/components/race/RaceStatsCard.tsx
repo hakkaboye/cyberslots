@@ -9,16 +9,25 @@
  * settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
+import { Share2 } from 'lucide-react';
 import { formatRaceStatsCost, resolveRaceStats } from '@shared/race';
+import { canExportRaceBattleReport } from '@shared/raceBattleReport';
 import { resolveRaceStageElapsedMs, type RaceViewModel } from '@shared/raceViewModel';
 import { raceStageKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
+import { Tip } from '../Tip';
 import { fmtDurationPadded, fmtTokens } from '@shared/format';
 import { useRaceNow } from './StageElapsed';
 
 
-export default function RaceStatsCard({ race }: { race: RaceViewModel }): JSX.Element | null {
+export default function RaceStatsCard({
+  race,
+  onOpenBattleReport,
+}: {
+  race: RaceViewModel;
+  onOpenBattleReport?: () => void;
+}): JSX.Element | null {
   const t = useT();
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
@@ -33,11 +42,13 @@ export default function RaceStatsCard({ race }: { race: RaceViewModel }): JSX.El
   const { rows, total, liveStage } = resolved;
   const anySettled = rows.some((r) => r.settled);
 
+  const canExport = Boolean(onOpenBattleReport && canExportRaceBattleReport(race));
+
   return (
     <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4">
-      <div className="mb-2 flex items-baseline gap-3 text-[13px] font-semibold text-ink">
-        {t('raceStatsTitle')}
-        <span className="font-mono text-[11px] font-normal text-ink-soft">
+      <div className="mb-2 flex items-center gap-3 text-[13px] font-semibold text-ink">
+        <span className="shrink-0">{t('raceStatsTitle')}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-normal text-ink-soft">
           {t('raceStatsTotalTime')} {fmtDurationPadded(total.durationMs)}
           {anySettled && (
             <>
@@ -48,6 +59,19 @@ export default function RaceStatsCard({ race }: { race: RaceViewModel }): JSX.El
             </>
           )}
         </span>
+        {canExport && (
+          <Tip content={t('raceBattleReportTip')}>
+            <button
+              type="button"
+              data-testid="race-stats-battle-report-btn"
+              onClick={onOpenBattleReport}
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-accent transition hover:bg-accent-soft"
+            >
+              <Share2 size={11} />
+              <span>{t('raceBattleReportBtnShort')}</span>
+            </button>
+          </Tip>
+        )}
       </div>
       <table className="w-full text-[11.5px]">
         <thead>

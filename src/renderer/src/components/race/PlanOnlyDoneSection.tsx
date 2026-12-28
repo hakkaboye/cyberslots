@@ -23,7 +23,13 @@ import { Tip } from '../Tip';
 import ArtifactZoom from './ArtifactZoom';
 import RaceStatsCard from './RaceStatsCard';
 
-export default function PlanOnlyDoneSection({ race }: { race: RaceViewModel }): JSX.Element {
+export default function PlanOnlyDoneSection({
+  race,
+  onOpenBattleReport,
+}: {
+  race: RaceViewModel;
+  onOpenBattleReport?: () => void;
+}): JSX.Element {
   const t = useT();
   const [zoomed, setZoomed] = useState(false);
   const allRaces = useRaceStore((s) => s.races);
@@ -212,7 +218,7 @@ export default function PlanOnlyDoneSection({ race }: { race: RaceViewModel }): 
         </div>
       )}
 
-      <RaceStatsCard race={race} />
+      <RaceStatsCard race={race} onOpenBattleReport={onOpenBattleReport} />
       {zoomed && finalPlanText && (
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}

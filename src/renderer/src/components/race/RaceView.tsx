@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Share2, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { LayerScopeProvider } from '../../layers/LayerScope';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -15,6 +15,7 @@ import { RaceHorse } from '../RaceHorse';
 import type { EngineId } from '@shared/types';
 import type { RaceStage, RacerRole } from '@shared/race';
 import { formatAuditIssueCount, hasAuditBody, RACER_ROLES, resolveRaceWorkflowMode } from '@shared/race';
+import { canExportRaceBattleReport } from '@shared/raceBattleReport';
 import { RACE_FLOW_SPECS } from '@shared/raceFlow';
 import { activeAuditorRoles, resolveAuditRoleLabels, type AuditorRole } from '@shared/raceAuditRoles';
 import { RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
@@ -58,6 +59,7 @@ import {
   type RaceViewModel,
 } from '@shared/raceViewModel';
 import RaceStatsCard from './RaceStatsCard';
+import RaceBattleReportModal from './RaceBattleReportModal';
 import { LaneZoom } from './LaneZoom';
 import RoleTuneDialog from './RoleTuneDialog';
 
@@ -143,6 +145,10 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   });
   // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
   const [seedOpen, setSeedOpen] = useState(false);
+  const [battleReportOpen, setBattleReportOpen] = useState(false);
+  useEffect(() => {
+    setBattleReportOpen(false);
+  }, [raceId]);
   const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
   const handleResume = async (forceConcurrentWrite = false): Promise<void> => {
@@ -296,6 +302,23 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节；
             与手机端顶栏同位置（中止左侧）。环节内快捷入口（角色卡 ⚙ / 泳道头 /
             停摆横幅）保留，二者不重复：总控是全集，快捷入口是聚焦单个角色。 */}
+        {canExportRaceBattleReport(race) && (
+          <Tip content={t('raceBattleReportTip')} side="bottom">
+            <button
+              type="button"
+              data-testid="race-topbar-battle-report-btn"
+              onClick={() => setBattleReportOpen(true)}
+              className={`flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1 text-[12px] transition ${
+                stage === 'done'
+                  ? 'border-accent/35 bg-accent-soft font-medium text-accent hover:border-accent/60 hover:opacity-90'
+                  : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+              }`}
+            >
+              <Share2 size={12} />
+              <span>{t('raceBattleReportBtn')}</span>
+            </button>
+          </Tip>
+        )}
         {stage === 'done' && (() => {
           const hostBusy = hasActiveHostRace(Object.values(allRaces), race.parentSessionId, race.id);
           return (
@@ -518,15 +541,24 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
             {buildish &&
               (stage === 'done' && RACE_FLOW_SPECS[resolveRaceWorkflowMode(race.mode)].finalizeAs === 'done_plan' ? (
-                <PlanOnlyDoneSection race={race} />
+                <PlanOnlyDoneSection race={race} onOpenBattleReport={() => setBattleReportOpen(true)} />
               ) : (
-                <BuilderSection race={race} awaitingHighlight={awaitingFocus?.kind === 'undelivered'} />
+                <BuilderSection
+                  race={race}
+                  awaitingHighlight={awaitingFocus?.kind === 'undelivered'}
+                  onOpenBattleReport={() => setBattleReportOpen(true)}
+                />
               ))}
           </>
         )}
       </div>
 
       <RoleTuneDialog />
+      <RaceBattleReportModal
+        open={battleReportOpen}
+        onClose={() => setBattleReportOpen(false)}
+        race={race}
+      />
     </div>
     </LayerScopeProvider>
   );
@@ -1356,11 +1388,13 @@ export function BuilderSection({
   review = false,
   hideAudit = false,
   awaitingHighlight = false,
+  onOpenBattleReport,
 }: {
   race: RaceViewModel;
   review?: boolean;
   hideAudit?: boolean;
   awaitingHighlight?: boolean;
+  onOpenBattleReport?: () => void;
 }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
@@ -1493,7 +1527,7 @@ export function BuilderSection({
                 : t('raceDoneEnded')}
           <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
         </div>
-        <RaceStatsCard race={race} />
+        <RaceStatsCard race={race} onOpenBattleReport={onOpenBattleReport} />
         {laneZoom}
       </div>
     );

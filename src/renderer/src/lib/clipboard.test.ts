@@ -6,7 +6,7 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { copyRich, copyText, readClipboardText } from './clipboard';
+import { copyImageBlob, copyRich, copyText, readClipboardText } from './clipboard';
 
 /** 把 navigator.clipboard 换成给定对象（undefined = 非安全上下文）。 */
 function setClipboard(value: unknown): void {
@@ -136,5 +136,44 @@ describe('copyRich', () => {
     setClipboard({ write, writeText: vi.fn().mockResolvedValue(undefined) });
     await expect(copyRich({ text: 'T', imageDataUrl: 'not-a-data-url' })).resolves.toBe(true);
     expect(Object.keys(FakeClipboardItem.last ?? {})).toEqual(['text/plain']);
+  });
+});
+
+describe('copyImageBlob', () => {
+  class FakeClipboardItem {
+    static last: Record<string, Blob> | null = null;
+    constructor(public items: Record<string, Blob>) {
+      FakeClipboardItem.last = items;
+    }
+  }
+
+  const originalItem = (globalThis as { ClipboardItem?: unknown }).ClipboardItem;
+  afterEach(() => {
+    if (originalItem) (globalThis as { ClipboardItem?: unknown }).ClipboardItem = originalItem;
+    else Reflect.deleteProperty(globalThis as object, 'ClipboardItem');
+  });
+
+  it('成功将 PNG Blob 写入剪贴板并返回 true', async () => {
+    (globalThis as { ClipboardItem?: unknown }).ClipboardItem = FakeClipboardItem;
+    const write = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ write });
+    const png = new Blob(['png-data'], { type: 'image/png' });
+    await expect(copyImageBlob(png)).resolves.toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(FakeClipboardItem.last?.['image/png']).toBe(png);
+  });
+
+  it('剪贴板/ClipboardItem 不可用、空 Blob 或 reject 一律返回 false 且不抛', async () => {
+    Reflect.deleteProperty(globalThis as object, 'ClipboardItem');
+    setClipboard({ write: vi.fn() });
+    await expect(copyImageBlob(new Blob(['x'], { type: 'image/png' }))).resolves.toBe(false);
+
+    (globalThis as { ClipboardItem?: unknown }).ClipboardItem = FakeClipboardItem;
+    setClipboard(undefined);
+    await expect(copyImageBlob(new Blob(['x'], { type: 'image/png' }))).resolves.toBe(false);
+
+    setClipboard({ write: vi.fn().mockRejectedValue(new Error('denied')) });
+    await expect(copyImageBlob(new Blob(['x'], { type: 'image/png' }))).resolves.toBe(false);
+    await expect(copyImageBlob(new Blob([], { type: 'image/png' }))).resolves.toBe(false);
   });
 });
