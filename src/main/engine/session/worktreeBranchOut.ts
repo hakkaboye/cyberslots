@@ -221,7 +221,7 @@ async function prepareBranchHandover(
   host: WorktreeBranchOutHost,
   src: LiveSession,
   newCwd: string,
-  opts: { forceSeedOnly: boolean; extraSeedText?: string },
+  opts: { forceSeedOnly: boolean; extraSeedText?: string; childSessionId?: string },
 ): Promise<PreparedBranchHandover> {
   const engine = src.meta.engine;
   const inheritedSlot = host.resolveInheritedAntigravitySlot(src.meta, engine, src.meta.modelId);
@@ -318,11 +318,20 @@ async function prepareBranchHandover(
       ? host.hydrateUnfinishedSubagents(src.meta.id, effectiveHistory)
       : effectiveHistory;
     const preparedDocs = (await prepareHandoverDocuments(seedSource, new Set())).messages;
+    const forkIdentity =
+      opts.childSessionId && opts.childSessionId !== src.meta.id
+        ? { currentSessionId: opts.childSessionId, parentSessionId: src.meta.id }
+        : undefined;
     const { stats } = fitHandoverHistoryForWindow(
       preparedDocs,
       forkWindow,
       engine,
-      opts.extraSeedText ? { extraText: opts.extraSeedText } : undefined,
+      opts.extraSeedText || forkIdentity
+        ? {
+            ...(opts.extraSeedText ? { extraText: opts.extraSeedText } : {}),
+            ...(forkIdentity ? { forkIdentity } : {}),
+          }
+        : undefined,
     );
     if (stats.text) seedText = stats.text;
   }
@@ -468,6 +477,7 @@ async function branchSessionToWorktreeLocked(
     handover = await prepareBranchHandover(host, src, strictMap.mappedCwd, {
       forceSeedOnly: Boolean(req.exitPlanMode || req.forPlan),
       extraSeedText: isolateNote,
+      childSessionId: childId,
     });
 
     verifyWorkspaceSnapshotUnchanged(

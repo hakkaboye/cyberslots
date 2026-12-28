@@ -208,3 +208,26 @@ export function computeSameFamilyIds(
   }
   return out;
 }
+
+export type SessionRelationToHost = 'parent' | 'child' | 'sibling' | 'same-family';
+
+/**
+ * 判定目标会话相对于宿主会话的血缘关系（O(1)，复用 `computeSameFamilyIds` 结果，供 `session_list` 与 `session_outline` 共用）。
+ * - 优先返回直接关系：`parent` > `child` > `sibling`（含共同父节点已删除）；
+ * - 其余同族节点返回 `same-family`；非同族或宿主自身返回 `undefined`。
+ */
+export function classifySessionRelationToHost(
+  host: Pick<SessionFamilyNode, 'id' | 'parentId'>,
+  target: Pick<SessionFamilyNode, 'id' | 'parentId'>,
+  sameFamilyIds: ReadonlySet<string>,
+): SessionRelationToHost | undefined {
+  const hostId = host.id?.trim();
+  const targetId = target.id?.trim();
+  if (!hostId || !targetId || hostId === targetId) return undefined;
+  const hostParent = host.parentId?.trim() || undefined;
+  const targetParent = target.parentId?.trim() || undefined;
+  if (hostParent && hostParent === targetId) return 'parent';
+  if (targetParent && targetParent === hostId) return 'child';
+  if (hostParent && targetParent && hostParent === targetParent) return 'sibling';
+  return sameFamilyIds.has(targetId) ? 'same-family' : undefined;
+}

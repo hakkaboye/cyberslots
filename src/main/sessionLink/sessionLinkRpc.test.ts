@@ -1121,9 +1121,12 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
     expect(list).toHaveLength(60);
     expect(list.slice(0, 2).map((c) => c.sessionId)).toEqual(['fam-root', 'fam-cross-sib']);
     expect(list[0]?.sameFamily).toBe(true);
+    expect(list[0]?.relationToHost).toBe('same-family');
     expect(list[1]?.sameFamily).toBe(true);
+    expect(list[1]?.relationToHost).toBe('sibling');
     expect(list[1]?.sameWorkspace).toBe(false);
     expect(list[2]?.sameFamily).toBeUndefined();
+    expect(list[2]?.relationToHost).toBeUndefined();
     expect(list[2]?.sessionId).toBe('hot-64');
 
     // 非空 query 仍将匹配同族置顶，且不匹配被脱敏隐藏的跨工作区 cwd
@@ -1131,10 +1134,11 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
     expect(qMatched.map((c) => c.sessionId)).toEqual(['fam-cross-sib']);
     expect(reader.listCandidates({ hostSessionId: 'fam-host', query: '/repo/b' })).toEqual([]);
 
-    // includeArchived=true 时已归档中间节点同样带 sameFamily: true
+    // includeArchived=true 时已归档中间节点同样带 sameFamily: true 且 relationToHost 为 parent
     const withArch = reader.listCandidates({ hostSessionId: 'fam-host', includeArchived: true });
     expect(withArch.slice(0, 3).map((c) => c.sessionId)).toEqual(['fam-mid-arch', 'fam-root', 'fam-cross-sib']);
     expect(withArch[0]?.sameFamily).toBe(true);
+    expect(withArch[0]?.relationToHost).toBe('parent');
     expect(withArch[0]?.archived).toBe(true);
 
     // allowCrossWorkspace=false 时跨工作区同族必须被拦截（fail-closed）
@@ -1187,6 +1191,222 @@ describe('OutboxStore + RPC + Projection SessionLink parity', () => {
     const orphanList = orphanReader.listCandidates({ hostSessionId: 'orp-host' });
     expect(orphanList.map((c) => c.sessionId)).toEqual(['orp-sib', 'orp-hot']);
     expect(orphanList[0]?.sameFamily).toBe(true);
+    expect(orphanList[0]?.relationToHost).toBe('sibling');
     expect(orphanList[1]?.sameFamily).toBeUndefined();
+    expect(orphanList[1]?.relationToHost).toBeUndefined();
+  });
+
+  it('fork 子会话链接父会话回归：种子、session_list、session_outline 均明确区分父子身份且 B→A dispatch 正常执行', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sl-fork-parent-'));
+    try {
+      const { buildForkTextSeed } = await import('../engine/session/sessionForkHelpers');
+      const { buildSessionsMcpManifestJson } = await import('./sessionLinkReturnHelpers');
+      const parentId = '7604a2cc-0000-4000-8000-000000000001';
+      const childId = '121228ea-0000-4000-8000-000000000002';
+      const siblingId = '987a56d3-0000-4000-8000-000000000003';
+      const grandChildId = '44444444-0000-4000-8000-000000000004';
+      const grandParentId = '11111111-0000-4000-8000-000000000000';
+
+      const base: Omit<SessionMeta, 'id' | 'title' | 'updatedAt'> = {
+        engine: 'dsh',
+        cwd: '/repo/report',
+        chatMode: 'work',
+        workspaceId: 'ws-report',
+        modelId: 'dsh-default',
+        permissionMode: 'default',
+        planMode: false,
+        status: 'idle',
+        createdAt: 1,
+        pinned: false,
+      };
+      const parentHistory: UnifiedMessage[] = [
+        { kind: 'user', id: '51fbb64f', turnId: 1, text: '报告制作第一轮', createdAt: 10 },
+        { kind: 'text', id: 'a-1', turnId: 1, text: '第一轮完成', streaming: false, createdAt: 11 },
+        { kind: 'user', id: '09eb5cb9', turnId: 2, text: '报告制作第二轮', createdAt: 20 },
+        { kind: 'text', id: 'a-2', turnId: 2, text: '第二轮完成', streaming: false, createdAt: 21 },
+        { kind: 'user', id: '35ae6bec', turnId: 3, text: '报告制作第三轮', createdAt: 30 },
+        { kind: 'text', id: 'a-3', turnId: 3, text: '菜单可视化测试完成', streaming: false, createdAt: 31 },
+      ];
+      const metaGrandParent: SessionMeta = { ...base, id: grandParentId, title: '祖先会话', updatedAt: 5 };
+      const metaParent: SessionMeta = {
+        ...base,
+        id: parentId,
+        parentId: grandParentId,
+        title: '报告制作菜单可视化测试',
+        updatedAt: 31,
+      };
+      const metaChild: SessionMeta = {
+        ...base,
+        id: childId,
+        parentId,
+        title: '复核总控',
+        forkSeedCount: parentHistory.length,
+        updatedAt: 40,
+      };
+      const metaSibling: SessionMeta = {
+        ...base,
+        id: siblingId,
+        parentId,
+        title: '另一独立报告会话',
+        updatedAt: 35,
+      };
+      const metaGrandChild: SessionMeta = {
+        ...base,
+        id: grandChildId,
+        parentId: childId,
+        title: '子复核会话',
+        updatedAt: 38,
+      };
+      const metas = [metaGrandParent, metaParent, metaChild, metaSibling, metaGrandChild];
+      const messagesById = new Map<string, UnifiedMessage[]>([
+        [parentId, parentHistory],
+        [childId, [...parentHistory]],
+        [siblingId, []],
+        [grandChildId, []],
+        [grandParentId, []],
+      ]);
+
+      // 1) buildForkTextSeed 显式写出当前会话 ID、父会话 ID 与继承说明
+      const { forkSeed } = await buildForkTextSeed({
+        srcMeta: metaParent,
+        currentSessionId: childId,
+        history: parentHistory,
+        lookupMeta: (sid) => metas.find((m) => m.id === sid),
+        resolveWindow: async () => 128_000,
+        hydrateSubagents: (msgs) => msgs,
+      });
+      expect(forkSeed.text).toContain(`current_session_id=${childId}`);
+      expect(forkSeed.text).toContain(`forked_from_session_id=${parentId}`);
+      expect(forkSeed.text).toContain(`history_inherited_from=${parentId}`);
+      expect(forkSeed.text).toContain('父会话并非当前会话');
+
+      // 2) MCP manifest 说明包含 hostSessionId 与 relationToHost
+      const manifest = buildSessionsMcpManifestJson();
+      expect(manifest).toContain('hostSessionId');
+      expect(manifest).toContain('relationToHost');
+
+      // 3) session_list / session_outline 返回 hostSessionId 与细粒度 relationToHost；B→A dispatch 成功
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      const store = new SessionLinkStore(() => join(dir, 'session-links.json'));
+      const service = new SessionLinkService({
+        sessions: {
+          list: () => metas,
+          metaOf: (id) => metas.find((m) => m.id === id),
+          hasSession: (id) => metas.some((m) => m.id === id),
+          getMessages: (id) => messagesById.get(id) ?? [],
+          isSessionBusy: () => false,
+          appendSystemNote: async () => {},
+          prompt: async (req) => {
+            prompts.push({ sessionId: req.sessionId, text: req.text });
+            return { delivered: true };
+          },
+          onCommandSettled: () => () => {},
+        },
+        settings: {
+          get: () => ({ ...DEFAULT_SESSION_LINK_SETTINGS }),
+          getSettings: () => ({ sessionLink: { ...DEFAULT_SESSION_LINK_SETTINGS } }) as unknown as AppSettings,
+          getLanguage: () => 'zh',
+        },
+        store,
+        notify: {
+          onStateChanged: () => {},
+        },
+      });
+      await service.init();
+
+      const listRes = await service.handleToolCall(childId, 'session_list', {});
+      expect(listRes.isError).toBeUndefined();
+      const listPayload = JSON.parse(listRes.content[0] && 'text' in listRes.content[0] ? listRes.content[0].text : '{}') as {
+        hostSessionId: string;
+        sessions: Array<{ sessionId: string; sameFamily?: boolean; relationToHost?: string }>;
+      };
+      expect(listPayload.hostSessionId).toBe(childId);
+      const byId = new Map(listPayload.sessions.map((s) => [s.sessionId, s]));
+      expect(byId.get(childId)).toBeUndefined();
+      expect(byId.get(parentId)?.sameFamily).toBe(true);
+      expect(byId.get(parentId)?.relationToHost).toBe('parent');
+      expect(byId.get(grandChildId)?.relationToHost).toBe('child');
+      expect(byId.get(siblingId)?.relationToHost).toBe('sibling');
+      expect(byId.get(grandParentId)?.relationToHost).toBe('same-family');
+
+      const outlineRes = await service.handleToolCall(childId, 'session_outline', { session_id: parentId });
+      expect(outlineRes.isError).toBeUndefined();
+      const outlinePayload = JSON.parse(
+        outlineRes.content[0] && 'text' in outlineRes.content[0] ? outlineRes.content[0].text : '{}',
+      ) as { hostSessionId?: string; sessionId: string; relationToHost?: string; turns: Array<{ id: string }> };
+      expect(outlinePayload.hostSessionId).toBe(childId);
+      expect(outlinePayload.sessionId).toBe(parentId);
+      expect(outlinePayload.relationToHost).toBe('parent');
+      expect(outlinePayload.turns.map((t) => t.id)).toEqual(['51fbb64f', '09eb5cb9', '35ae6bec']);
+
+      // session_read 与 materializeReadLinks 同样携带 host_session_id / relation_to_host 与父会话区分提示
+      const readRes = await service.handleToolCall(childId, 'session_read', {
+        session_id: parentId,
+        scope: 'recent_3',
+      });
+      expect(readRes.isError).toBeUndefined();
+      const readText = readRes.content[0] && 'text' in readRes.content[0] ? readRes.content[0].text : '';
+      expect(readText).toContain(`host_session_id="${childId}"`);
+      expect(readText).toContain('relation_to_host="parent"');
+      expect(readText).toContain('separate from the current host session');
+
+      const materialized = await service.materializeReadLinks(childId, [
+        { id: 'ml-1', targetSessionId: parentId, mode: 'read', readScope: 'last_turn' },
+      ]);
+      expect(materialized).toContain(`host_session_id="${childId}"`);
+      expect(materialized).toContain('relation_to_host="parent"');
+
+      // 种子重生成（如非 handover 的 replayOriginal / contextLost / undo / 文档升级 / 收缩）仍保留父子身份边界
+      const { serializeSeedWithSuffixReserve } = await import('../engine/session/sessionForkHelpers');
+      const { forkIdentityForMeta } = await import('../engine/historySeed');
+      const { buildShrunkSeed } = await import('../engine/session/sessionSeedShrink');
+      const regenerated = serializeSeedWithSuffixReserve(
+        metaChild.engine,
+        parentHistory,
+        40_000,
+        undefined,
+        forkIdentityForMeta(metaChild),
+      );
+      expect(regenerated?.text).toContain(`current_session_id=${childId}`);
+      expect(regenerated?.text).toContain(`forked_from_session_id=${parentId}`);
+      expect(regenerated?.text).not.toContain('以下是本会话此前的对话与执行历史');
+      const shrunkNonHandover = await buildShrunkSeed(
+        {
+          sessions: new Map([[childId, { meta: { ...metaChild, contextSeed: regenerated?.text, contextSeedIsHandover: undefined }, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 }]]),
+          handoverReceipts: new Map(),
+          usageSeedCache: new Map(),
+          lastUsageSnapshot: new Map(),
+          getMessages: () => parentHistory,
+          replaySeedBudgetForSync: () => 40_000,
+          persistMetas: () => {},
+          forward: () => {},
+        },
+        { meta: { ...metaChild, contextSeed: regenerated?.text, contextSeedIsHandover: undefined } },
+        new AbortController().signal,
+        (_sig, p) => p,
+        40_000,
+      );
+      expect(shrunkNonHandover).toContain(`current_session_id=${childId}`);
+      expect(shrunkNonHandover).toContain(`forked_from_session_id=${parentId}`);
+
+      const dispatchRes = await service.handleToolCall(childId, 'session_dispatch', {
+        target_session_id: parentId,
+        prompt: '请复核报告制作菜单可视化测试结果',
+      });
+      expect(dispatchRes.isError).toBeUndefined();
+      const dispatchPayload = JSON.parse(
+        dispatchRes.content[0] && 'text' in dispatchRes.content[0] ? dispatchRes.content[0].text : '{}',
+      ) as { dispatched: boolean; target_session_id: string };
+      expect(dispatchPayload.dispatched).toBe(true);
+      expect(dispatchPayload.target_session_id).toBe(parentId);
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]?.sessionId).toBe(parentId);
+      const records = store.listRecords();
+      expect(records[0]?.sourceSessionId).toBe(childId);
+      expect(records[0]?.targetSessionId).toBe(parentId);
+      expect(records[0]?.via).toBe('mcp');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

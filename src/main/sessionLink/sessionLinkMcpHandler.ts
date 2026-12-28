@@ -158,7 +158,7 @@ export async function handleSessionLinkMcpToolCall(
         const query = typeof rawArgs.query === 'string' ? rawArgs.query : undefined;
         const includeArchived = rawArgs.include_archived === true;
         const items = host.listCandidates({ hostSessionId: sessionId, query, includeArchived });
-        return mcpTextResult({ sessions: items });
+        return mcpTextResult({ hostSessionId: sessionId, sessions: items });
       }
       case 'session_outline': {
         const parsedOutline = parseMcpSessionOutlineArgs(rawArgs);

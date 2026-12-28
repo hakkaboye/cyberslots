@@ -539,4 +539,84 @@ describe('sessionLinkSlice', () => {
     );
     expect(reconciled?.[0]?.archived).toBeUndefined();
   });
+
+  it('buildSessionLinkOutline includes hostSessionId and relationToHost while respecting charBudget', () => {
+    const meta = makeMeta({ id: '7604a2cc-parent', title: 'Report Test' });
+    const msgs = [...makeTurn(1), ...makeTurn(2)];
+    const outline = buildSessionLinkOutline({
+      meta,
+      messages: msgs,
+      hostSessionId: '121228ea-child',
+      relationToHost: 'parent',
+      charBudget: 600,
+    });
+    expect(outline.hostSessionId).toBe('121228ea-child');
+    expect(outline.sessionId).toBe('7604a2cc-parent');
+    expect(outline.relationToHost).toBe('parent');
+    expect(JSON.stringify(outline).length).toBeLessThanOrEqual(600);
+
+    // 350 字极限预算 + 双 UUID + 含引号/反斜杠标题：收缩标题仍严守预算且保留完整宿主/目标/关系字段
+    const uuidParent = '7604a2cc-0000-4000-8000-000000000001';
+    const uuidChild = '121228ea-0000-4000-8000-000000000002';
+    const tightOutline = buildSessionLinkOutline({
+      meta: makeMeta({ id: uuidParent, title: '"quoted"\\slash'.repeat(10), engine: 'dsh' }),
+      messages: msgs,
+      hostSessionId: uuidChild,
+      relationToHost: 'parent',
+      charBudget: 350,
+    });
+    expect(tightOutline.hostSessionId).toBe(uuidChild);
+    expect(tightOutline.sessionId).toBe(uuidParent);
+    expect(tightOutline.relationToHost).toBe('parent');
+    expect(JSON.stringify(tightOutline).length).toBeLessThanOrEqual(350);
+
+    // 强制元数据（如双 64 字 ID 或大量转义符）连空标题也无法装入 350 字时显式抛错而非返回超限 JSON
+    expect(() =>
+      buildSessionLinkOutline({
+        meta: makeMeta({ id: 'p'.repeat(64), title: '"quoted"\\slash'.repeat(10), engine: 'dsh' }),
+        messages: msgs,
+        hostSessionId: 'c'.repeat(64),
+        relationToHost: 'parent',
+        charBudget: 350,
+      }),
+    ).toThrow(/exceeds charBudget/);
+    expect(() =>
+      buildSessionLinkOutline({
+        meta: makeMeta({ id: '"'.repeat(64), title: 'x', engine: 'dsh' }),
+        messages: msgs,
+        hostSessionId: '\\'.repeat(64),
+        relationToHost: 'same-family',
+        charBudget: 350,
+      }),
+    ).toThrow(/exceeds charBudget/);
+
+    // buildSessionLinkSlice 与 buildReferencedSessionsEnvelope 输出宿主/关系属性与父会话说明
+    const parentSlice = buildSessionLinkSlice({
+      meta,
+      messages: msgs,
+      scope: 'recent_3',
+      hostWorkspaceKey: computeWorkspaceScopeKey(meta),
+      hostSessionId: '121228ea-child',
+      relationToHost: 'parent',
+    });
+    expect(parentSlice.text).toContain('host_session_id="121228ea-child"');
+    expect(parentSlice.text).toContain('relation_to_host="parent"');
+    expect(parentSlice.text).toContain('separate from the current host session');
+
+    const env = buildReferencedSessionsEnvelope({
+      items: [
+        {
+          link: { id: 'l1', targetSessionId: meta.id, mode: 'read', readScope: 'recent_3' },
+          meta,
+          messages: msgs,
+          relationToHost: 'parent',
+        },
+      ],
+      hostWorkspaceKey: computeWorkspaceScopeKey(meta),
+      hostSessionId: '121228ea-child',
+      includeMcpReadHint: false,
+    });
+    expect(env.text).toContain('host_session_id="121228ea-child"');
+    expect(env.text).toContain('relation_to_host="parent"');
+  });
 });

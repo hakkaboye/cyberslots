@@ -344,7 +344,14 @@ export async function runPromoteSidechat(
     );
     const forkSeedSource = deps.hydrateUnfinishedSubagents(sidechatId, effectiveHistory);
     const forkSeedHistory = (await prepareHandoverDocuments(forkSeedSource, new Set())).messages;
-    const forkSeed = fitHandoverHistoryForWindow(forkSeedHistory, forkWindow, liveSrc.meta.engine).stats;
+    const forkSeed = fitHandoverHistoryForWindow(
+      forkSeedHistory,
+      forkWindow,
+      liveSrc.meta.engine,
+      id !== liveHost.meta.id
+        ? { forkIdentity: { currentSessionId: id, parentSessionId: liveHost.meta.id } }
+        : undefined,
+    ).stats;
     const validSeedText = forkSeed?.text && hasHistorySeedBody(forkSeed.text) ? forkSeed.text : undefined;
     // 二次异步准备（resolveCompactedHistory / forkWindowFor / prepareHandoverDocuments）后再次复核存活与忙态，
     // 防非 worktree 分支或慢窗口解析期间源被删、开跑、配置漂移或父对话被删，抛出后统一走 catch 清理 forkedWorktree。

@@ -32,7 +32,7 @@ import {
   type MultiSliceSourceItem,
   type SessionSliceOutput,
 } from '@shared/sessionLinkSlice';
-import { computeSameFamilyIds } from '@shared/sessionFamily';
+import { classifySessionRelationToHost, computeSameFamilyIds } from '@shared/sessionFamily';
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
 import { collectTurnOutline } from '@shared/turnOutline';
 import type { SessionLinkSessionPort, SessionLinkSettingsPort } from './ports';
@@ -138,7 +138,8 @@ export class SessionLinkReader {
       }
       const lastMessagePreview = rawPreviewText ? previewSessionText(redactErrorRaw(rawPreviewText)) : undefined;
 
-      const sameFamily = sameFamilyIds.has(meta.id);
+      const relationToHost = classifySessionRelationToHost(hostMeta, meta, sameFamilyIds);
+      const sameFamily = relationToHost !== undefined || sameFamilyIds.has(meta.id);
       rows.push({
         sameFamily,
         sameWs: !elig.crossWorkspace,
@@ -157,6 +158,7 @@ export class SessionLinkReader {
           ...(lastMessagePreview ? { lastMessagePreview } : {}),
           sameWorkspace: !elig.crossWorkspace,
           ...(sameFamily ? { sameFamily: true } : {}),
+          ...(relationToHost ? { relationToHost } : {}),
           mcpSupported: isSessionLinkMcpCapable(meta.engine),
         },
       });
@@ -182,6 +184,9 @@ export class SessionLinkReader {
     if (!cfg.enabled) throw new Error('SessionLink is disabled');
 
     const { hostMeta, targetMeta } = this.requireAllowedTarget(req.targetSessionId, req.hostSessionId, 'read');
+    const allMetas = this.sessions.list();
+    const sameFamilyIds = computeSameFamilyIds(allMetas, hostMeta.id);
+    const relationToHost = classifySessionRelationToHost(hostMeta, targetMeta, sameFamilyIds);
     const messages = await this.loadMessages(targetMeta.id);
     const summary = await this.compaction.readSummaryAsync(targetMeta, messages);
     return buildSessionLinkOutline({
@@ -190,6 +195,8 @@ export class SessionLinkReader {
       offset: req.offset,
       limit: req.limit,
       hasCompactionSummary: Boolean(summary),
+      hostSessionId: hostMeta.id,
+      ...(relationToHost ? { relationToHost } : {}),
       hostWorkspaceKey: computeWorkspaceScopeKey(hostMeta),
       charBudget: req.charBudget,
     });
@@ -208,6 +215,8 @@ export class SessionLinkReader {
     if (!cfg.enabled) throw new Error('SessionLink is disabled');
 
     const { hostMeta, targetMeta } = this.requireAllowedTarget(req.targetSessionId, req.hostSessionId, 'read');
+    const sameFamilyIds = computeSameFamilyIds(this.sessions.list(), hostMeta.id);
+    const relationToHost = classifySessionRelationToHost(hostMeta, targetMeta, sameFamilyIds);
     const messages = await this.loadMessages(targetMeta.id);
     const compactionSummary =
       req.scope === 'full_summary'
@@ -225,6 +234,8 @@ export class SessionLinkReader {
       includeTools: req.includeTools,
       charBudget: req.charBudget,
       hostWorkspaceKey: computeWorkspaceScopeKey(hostMeta),
+      hostSessionId: hostMeta.id,
+      ...(relationToHost ? { relationToHost } : {}),
       includeMcpReadHint,
     });
   }
@@ -250,6 +261,7 @@ export class SessionLinkReader {
       offset: req.offset,
       limit: req.limit,
       hasCompactionSummary: Boolean(summary),
+      hostSessionId: hostMeta.id,
       hostWorkspaceKey: computeWorkspaceScopeKey(hostMeta),
       charBudget: req.charBudget,
     });
@@ -325,6 +337,7 @@ export class SessionLinkReader {
     const hostMeta = this.sessions.metaOf(hostSessionId);
     if (!hostMeta || isSessionHiddenFromLinkCatalog(hostMeta)) return '';
     const hostWs = computeWorkspaceScopeKey(hostMeta);
+    const sameFamilyIds = computeSameFamilyIds(this.sessions.list(), hostMeta.id);
     const includeMcpReadHint = cfg.mcpToolsEnabled && isSessionLinkMcpCapable(hostMeta.engine);
 
     const validSources: MultiSliceSourceItem[] = [];
@@ -370,6 +383,7 @@ export class SessionLinkReader {
         meta: targetMeta,
         messages,
         compactionSummary,
+        relationToHost: classifySessionRelationToHost(hostMeta, targetMeta, sameFamilyIds),
       });
     }
 
@@ -377,6 +391,7 @@ export class SessionLinkReader {
     const materialized = buildReferencedSessionsEnvelope({
       items: validSources,
       hostWorkspaceKey: hostWs,
+      hostSessionId: hostMeta.id,
       includeMcpReadHint,
       totalBudget: budgetCap,
       initialUsedChars: usedBeforeSlice,

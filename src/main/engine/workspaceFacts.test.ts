@@ -13,9 +13,11 @@ import type { SessionMeta } from '@shared/types';
 import { mainLang, setMainLang } from '../i18n';
 import {
   WORKSPACE_FACTS_MAX_CHARS,
+  forkSessionIdentityFactsText,
   joinSeed,
   rebindNote,
   warningNote,
+  withForkSessionIdentityFacts,
   withWorkspaceFacts,
   workspaceChangeNote,
   workspaceFactsText,
@@ -297,5 +299,22 @@ describe('joinSeed / warningNote / rebindNote', () => {
     expect(inLang('en', () => rebindNote('/w/a'))).toBe(
       'The isolated checkout was merged back; this conversation now works in the source folder. Current working directory: /w/a',
     );
+  });
+
+  it('W16 forkSessionIdentityFactsText 按 meta 现算父子身份，幂等前置且排除 race/sidechat/derived/自指', () => {
+    const idFacts = forkSessionIdentityFactsText({ id: 'child-1212', parentId: 'parent-7604' });
+    expect(idFacts).toContain('current_session_id=child-1212');
+    expect(idFacts).toContain('forked_from_session_id=parent-7604');
+    expect(idFacts).toContain('父会话并非本会话');
+    const wrapped = withForkSessionIdentityFacts('hello', idFacts);
+    expect(withForkSessionIdentityFacts(wrapped, idFacts)).toBe(wrapped);
+    expect(inLang('en', () => forkSessionIdentityFactsText({ id: 'child-1212', parentId: 'parent-7604' }))).toContain(
+      'the parent is NOT this session',
+    );
+    expect(forkSessionIdentityFactsText({ id: 'a', parentId: undefined })).toBeUndefined();
+    expect(forkSessionIdentityFactsText({ id: 'a', parentId: 'a' })).toBeUndefined();
+    expect(forkSessionIdentityFactsText({ id: 'b', parentId: 'a', raceId: 'r1' })).toBeUndefined();
+    expect(forkSessionIdentityFactsText({ id: 'b', parentId: 'a', sidechat: true })).toBeUndefined();
+    expect(forkSessionIdentityFactsText({ id: 'b', parentId: 'a', derivedKind: 'xagent' })).toBeUndefined();
   });
 });

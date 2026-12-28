@@ -10,6 +10,7 @@
 import { MCP_TOOL_SUPPORT, type EngineId } from './domain/engine';
 import { isCustomAcpEngine } from './engines';
 import type { SessionMeta } from './domain/session';
+import type { SessionRelationToHost } from './sessionFamily';
 import { cutText, truncateOneLine } from './text';
 
 export const SESSION_LINK_MIN_PROTOCOL_VERSION = 1;
@@ -218,6 +219,8 @@ export interface SessionLinkCandidate {
   sameWorkspace?: boolean;
   /** true = 与宿主会话处于同一 fork/切引擎血统家族（含祖先、后代与兄弟分支）。 */
   sameFamily?: boolean;
+  /** 目标会话相对于宿主会话的细粒度血缘关系（仅同族会话填充；父/同族会话仍是独立会话，并非宿主自身）。 */
+  relationToHost?: SessionRelationToHost;
   mcpSupported?: boolean;
 }
 
@@ -231,6 +234,10 @@ export interface SessionLinkTurnOutlineItem {
 }
 
 export interface SessionLinkOutlineResponse {
+  /** 发起本次查询的宿主会话 ID（用于区分继承历史相同但 ID 不同的独立父/子会话）。 */
+  hostSessionId?: string;
+  /** 目标会话相对于宿主会话的细粒度血缘关系（仅目标为他会话且同族时填充）。 */
+  relationToHost?: SessionRelationToHost;
   sessionId: string;
   title: string;
   engine: EngineId;

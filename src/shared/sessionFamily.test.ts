@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   bubbleFamilyRanks,
+  classifySessionRelationToHost,
   computeFamilyTimestamps,
   computeSameFamilyIds,
   effectiveSessionRank,
@@ -133,5 +134,40 @@ describe('computeSameFamilyIds', () => {
     expect(computeSameFamilyIds(nodes, '   ').size).toBe(0);
     expect(computeSameFamilyIds(nodes, 'nonexistent').size).toBe(0);
     expect(computeSameFamilyIds([], 'host').size).toBe(0);
+  });
+});
+
+describe('classifySessionRelationToHost', () => {
+  it('区分 parent / child / sibling（含共同父节点已删除）/ same-family / 无关与自身', () => {
+    const nodes = [
+      { id: 'grand', parentId: undefined },
+      { id: 'parent', parentId: 'grand' },
+      { id: 'host', parentId: 'parent' },
+      { id: 'child', parentId: 'host' },
+      { id: 'sibling', parentId: 'parent' },
+      { id: 'uncle', parentId: 'grand' },
+      { id: 'other', parentId: undefined },
+      { id: 'orp-host', parentId: 'gone-parent' },
+      { id: 'orp-sib', parentId: 'gone-parent' },
+      { id: 'cyc-a', parentId: 'cyc-b' },
+      { id: 'cyc-b', parentId: 'cyc-a' },
+    ];
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const rel = (hostId: string, targetId: string) =>
+      classifySessionRelationToHost(
+        byId.get(hostId)!,
+        byId.get(targetId)!,
+        computeSameFamilyIds(nodes, hostId),
+      );
+
+    expect(rel('host', 'parent')).toBe('parent');
+    expect(rel('host', 'child')).toBe('child');
+    expect(rel('host', 'sibling')).toBe('sibling');
+    expect(rel('host', 'grand')).toBe('same-family');
+    expect(rel('host', 'uncle')).toBe('same-family');
+    expect(rel('host', 'other')).toBeUndefined();
+    expect(rel('host', 'host')).toBeUndefined();
+    expect(rel('orp-host', 'orp-sib')).toBe('sibling');
+    expect(rel('cyc-a', 'cyc-b')).toBe('parent');
   });
 });

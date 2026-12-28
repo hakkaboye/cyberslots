@@ -13,7 +13,7 @@ import {
 } from '../compactionHistory';
 import { removeOmpForkFile } from '../compactionReaders';
 import { prepareHandoverDocuments } from '../handoverDocuments';
-import { handoverSeedByteBudget, jsonStringPayloadBytes, type SeedStats } from '../historySeed';
+import { handoverSeedByteBudget, jsonStringPayloadBytes, type SeedForkIdentity, type SeedStats } from '../historySeed';
 
 export interface ForkFileLevelContext {
   seedOnly: boolean;
@@ -124,6 +124,7 @@ export async function commitForkOrRollback(params: {
 /** 在需要文本种子分叉时统一执行压缩切片、未终态子代理补全、文档抽取与窗口/字节预算裁剪。 */
 export async function buildForkTextSeed(params: {
   srcMeta: SessionMeta;
+  currentSessionId?: string;
   history: UnifiedMessage[];
   lookupMeta: (sid: string) => SessionMeta | undefined;
   resolveWindow: () => Promise<number | undefined>;
@@ -133,7 +134,16 @@ export async function buildForkTextSeed(params: {
   const forkWindow = await params.resolveWindow();
   const forkSeedSource = params.hydrateSubagents(effectiveHistory);
   const forkSeedHistory = (await prepareHandoverDocuments(forkSeedSource, new Set())).messages;
-  const forkSeed = fitHandoverHistoryForWindow(forkSeedHistory, forkWindow, params.srcMeta.engine).stats;
+  const forkIdentity =
+    params.currentSessionId && params.currentSessionId !== params.srcMeta.id
+      ? { currentSessionId: params.currentSessionId, parentSessionId: params.srcMeta.id }
+      : undefined;
+  const forkSeed = fitHandoverHistoryForWindow(
+    forkSeedHistory,
+    forkWindow,
+    params.srcMeta.engine,
+    forkIdentity ? { forkIdentity } : undefined,
+  ).stats;
   return { forkWindow, forkSeed };
 }
 
@@ -173,6 +183,7 @@ export function serializeSeedWithSuffixReserve(
   messages: UnifiedMessage[],
   budgetChars: number,
   extraSuffix: string | undefined,
+  forkIdentity?: SeedForkIdentity,
 ): SeedStats | undefined {
   const extraReserve = extraSuffix ? extraSuffix.length + 2 : 0;
   if (extraReserve >= budgetChars) return undefined;
@@ -181,10 +192,12 @@ export function serializeSeedWithSuffixReserve(
     ? jsonStringPayloadBytes(extraSuffix) + jsonStringPayloadBytes('\n\n')
     : 0;
   if (byteBudget !== undefined && extraJsonBytes >= byteBudget) return undefined;
-  return serializeHandoverForEngine(
-    engine,
-    messages,
-    budgetChars - extraReserve,
-    byteBudget !== undefined ? { maxJsonBytes: byteBudget - extraJsonBytes } : undefined,
-  );
+  const opts =
+    byteBudget !== undefined || forkIdentity
+      ? {
+          ...(byteBudget !== undefined ? { maxJsonBytes: byteBudget - extraJsonBytes } : {}),
+          ...(forkIdentity ? { forkIdentity } : {}),
+        }
+      : undefined;
+  return serializeHandoverForEngine(engine, messages, budgetChars - extraReserve, opts);
 }

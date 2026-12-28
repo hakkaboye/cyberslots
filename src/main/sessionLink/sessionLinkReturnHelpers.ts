@@ -307,7 +307,7 @@ const SESSIONS_MCP_MANIFEST_JSON = JSON.stringify([
   {
     name: 'session_list',
     description:
-      'List eligible other CyberSlots conversations you can read from or dispatch tasks to (same workspace sorted first).',
+      'List eligible other CyberSlots conversations you can read from or dispatch tasks to (same workspace sorted first). Returns hostSessionId for the current session; every entry is a separate session (relationToHost may be parent, child, sibling, or same-family — a parent session is NOT the current session).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -320,7 +320,7 @@ const SESSIONS_MCP_MANIFEST_JSON = JSON.stringify([
   {
     name: 'session_outline',
     description:
-      'Read the turn-by-turn outline directory and changed files of another conversation before reading full turns.',
+      'Read the turn-by-turn outline directory and changed files of another conversation before reading full turns. Returns hostSessionId and optional relationToHost (parent/child/sibling/same-family) to distinguish inherited fork history from the current session.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

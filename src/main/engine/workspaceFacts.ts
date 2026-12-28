@@ -82,6 +82,30 @@ export function withWorkspaceFacts(text: string, facts: string | undefined): str
   return `${facts}\n\n${text}`;
 }
 
+/**
+ * 派生（fork / 切引擎 / 分支）会话的每回合现算身份事实块（契约 471）：
+ * 一次性 `contextSeed` 首轮投递后会被清除，且原生/惰性 fork 首轮无文本种子，
+ * 故每次非原生斜杠派发前由 `promptInner` 按 `meta` 现算前置，保证父子 ID 边界始终可见。
+ */
+export function forkSessionIdentityFactsText(
+  meta: Pick<SessionMeta, 'id' | 'parentId' | 'raceId' | 'sidechat' | 'derivedKind'>,
+): string | undefined {
+  if (!meta.parentId || meta.raceId || meta.sidechat || meta.derivedKind) return undefined;
+  const currentSessionId = meta.id.replace(/[\r\n]+/g, ' ').trim();
+  const parentSessionId = meta.parentId.replace(/[\r\n]+/g, ' ').trim();
+  if (!currentSessionId || !parentSessionId || currentSessionId === parentSessionId) return undefined;
+  return L(
+    `【派生会话身份】current_session_id=${currentSessionId}；forked_from_session_id=${parentSessionId}。父会话与本会话是两个独立会话，父会话并非本会话，仍可作为 session link 的读取或派单目标。`,
+    `[Fork session identity] current_session_id=${currentSessionId}; forked_from_session_id=${parentSessionId}. The parent session and this current session are separate independent sessions — the parent is NOT this session and can still be targeted for session link reads or dispatches.`,
+  );
+}
+
+/** 派生会话身份事实块前置（幂等）。 */
+export function withForkSessionIdentityFacts(text: string, idFacts: string | undefined): string {
+  if (!idFacts || text.startsWith(idFacts)) return text;
+  return `${idFacts}\n\n${text}`;
+}
+
 /** contextSeed 追加：任一段为空即跳过（替代散落各处的三元 / filter(Boolean) 拼装）。 */
 export function joinSeed(existing: string | undefined, ...parts: Array<string | undefined>): string | undefined {
   const all = [existing, ...parts].filter((p): p is string => !!p);
