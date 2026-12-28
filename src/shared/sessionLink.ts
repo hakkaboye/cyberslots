@@ -108,6 +108,8 @@ export interface SessionLinkSystemNotice {
   summaryTruncated?: boolean;
   error?: string;
   reason?: string;
+  fanoutCount?: number;
+  fanoutLimit?: number;
   via?: 'ui' | 'mcp';
 }
 
@@ -882,6 +884,12 @@ export function sanitizeSessionLinkSystemNotice(raw: unknown): SessionLinkSystem
   }
   if (typeof r.reason === 'string' && r.reason.trim()) {
     out.reason = cutText(truncateOneLine(r.reason, 200), 200);
+  }
+  if (typeof r.fanoutCount === 'number' && Number.isInteger(r.fanoutCount) && r.fanoutCount >= 0) {
+    out.fanoutCount = r.fanoutCount;
+  }
+  if (typeof r.fanoutLimit === 'number' && Number.isInteger(r.fanoutLimit) && r.fanoutLimit >= 1) {
+    out.fanoutLimit = r.fanoutLimit;
   }
   if (typeof r.sourceContextScope === 'string') {
     const sc = sanitizeSessionLinkReadScope(r.sourceContextScope);

@@ -1005,6 +1005,8 @@ export class SessionLinkService implements SessionLinkServicePort {
         depth: guard.nextDepth,
         rootSessionId: guard.rootSessionId,
         lang: input.lang,
+        fanoutCount: input.fanoutCount,
+        fanoutLimit: settings.maxFanoutPerTurn,
       });
     }
 
@@ -1301,6 +1303,8 @@ export class SessionLinkService implements SessionLinkServicePort {
     depth: number;
     rootSessionId: string;
     lang: 'zh' | 'en';
+    fanoutCount?: number;
+    fanoutLimit?: number;
   }): Promise<SessionLinkDispatchAck> {
     const artifacts = buildLoopBlockedArtifacts({
       ...opts,

@@ -576,6 +576,18 @@ describe('sessionLink · 元信息与展示格式', () => {
         targetSessionId: 't1',
       })?.targetTitle,
     ).toBe('t1');
+
+    expect(
+      sanitizeSessionLinkSystemNotice({
+        type: 'sessionLink',
+        linkId: 'l-fanout',
+        action: 'loopBlocked',
+        targetSessionId: 't1',
+        reason: 'fanout',
+        fanoutCount: 3,
+        fanoutLimit: 3,
+      }),
+    ).toMatchObject({ reason: 'fanout', fanoutCount: 3, fanoutLimit: 3 });
   });
 
   it('formatSessionLinkFlagLabel / previewSessionText', () => {

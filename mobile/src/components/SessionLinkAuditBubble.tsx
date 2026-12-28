@@ -46,7 +46,12 @@ export function SessionLinkAuditBubble({
   );
   const collapsedReturnPreview = rawSummary ? rawSummary.replace(/\s+/g, ' ').trim() : '';
   const canExpand = isReturned && (rawSummary.includes('\n') || rawSummary.length > 80);
-  const preview = notice.summary || notice.error || notice.reason || fallbackText;
+  const preview =
+    notice.action === 'loopBlocked' && notice.reason === 'fanout'
+      ? notice.fanoutCount !== undefined && notice.fanoutLimit !== undefined
+        ? t('sessionLinkAuditFanoutHint', { count: notice.fanoutCount, max: notice.fanoutLimit })
+        : t('sessionLinkAuditFanoutHintLegacy')
+      : notice.summary || notice.error || notice.reason || fallbackText;
   const sourceScopeLabel =
     notice.action === 'dispatched' && notice.sourceContextScope
       ? formatSessionLinkChipScopeTag(
@@ -79,7 +84,35 @@ export function SessionLinkAuditBubble({
       title = t('sessionLinkAuditFailed', { target: targetLabel });
       break;
     case 'loopBlocked':
-      title = t('sessionLinkAuditLoopBlocked');
+      switch (notice.reason) {
+        case 'cycle':
+          title = t('sessionLinkAuditBlockedCycle');
+          break;
+        case 'depth':
+          title = t('sessionLinkAuditBlockedDepth');
+          break;
+        case 'fanout':
+          title = t('sessionLinkAuditBlockedFanout');
+          break;
+        case 'pair_rate':
+          title = t('sessionLinkAuditBlockedPairRate');
+          break;
+        case 'duplicate':
+          title = t('sessionLinkAuditBlockedDuplicate');
+          break;
+        case 'user_stopped':
+          title = t('sessionLinkAuditBlockedUserStopped');
+          break;
+        case 'error_hold':
+          title = t('sessionLinkAuditBlockedErrorHold');
+          break;
+        case 'untrusted':
+          title = t('sessionLinkAuditBlockedUntrusted');
+          break;
+        default:
+          title = t('sessionLinkAuditLoopBlocked');
+          break;
+      }
       break;
     case 'readOnly':
       title = targetLabel;

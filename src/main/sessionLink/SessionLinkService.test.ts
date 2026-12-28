@@ -281,6 +281,12 @@ describe('SessionLinkService', () => {
     expect(d1.isError).toBeUndefined();
     const d2 = await h.service.handleToolCall('A', 'session_dispatch', { target_session_id: 'B', prompt: 'two' });
     expect(d2.isError).toBe(true);
+    const fanoutNotice = h.notes.get('A')?.find(
+      (n): n is Extract<UnifiedMessage, { kind: 'system' }> =>
+        n.kind === 'system' && n.notice?.type === 'sessionLink' && n.notice.reason === 'fanout',
+    );
+    expect(fanoutNotice?.notice?.type === 'sessionLink' ? fanoutNotice.notice.fanoutCount : undefined).toBe(1);
+    expect(fanoutNotice?.notice?.type === 'sessionLink' ? fanoutNotice.notice.fanoutLimit : undefined).toBe(1);
 
     // B calling back A while A->B is running triggers cycle guard
     const backCycle = await h.service.handleToolCall('B', 'session_dispatch', { target_session_id: 'A', prompt: 'ping back' });

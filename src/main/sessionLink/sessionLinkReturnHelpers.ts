@@ -580,6 +580,8 @@ export function buildLoopBlockedArtifacts(opts: {
   depth: number;
   rootSessionId: string;
   lang: 'zh' | 'en';
+  fanoutCount?: number;
+  fanoutLimit?: number;
   ts: number;
   linkId: string;
   alertId: string;
@@ -629,6 +631,9 @@ export function buildLoopBlockedArtifacts(opts: {
       targetEngine: opts.targetMeta.engine,
       reason: opts.reason,
       error: reasonMsg,
+      ...(opts.reason === 'fanout' && opts.fanoutCount !== undefined && opts.fanoutLimit !== undefined
+        ? { fanoutCount: opts.fanoutCount, fanoutLimit: opts.fanoutLimit }
+        : {}),
       via: opts.via,
     },
     ack: {

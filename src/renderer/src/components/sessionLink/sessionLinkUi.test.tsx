@@ -449,6 +449,66 @@ describe('sessionLink desktop UI & chip primitives', () => {
     expect(settingsEl.textContent).toContain(ENGINE_LABELS.kimi);
   });
 
+  it('SessionLinkAuditCard distinguishes block reasons and preserves the fanout quota snapshot', () => {
+    const cases = [
+      ['cycle', '检测到跨对话互调环路'],
+      ['depth', '超过最大链式派发深度'],
+      ['pair_rate', '同一会话对互调频率过高'],
+      ['duplicate', '重复跨对话派发已阻断'],
+      ['user_stopped', '目标对话已手动停止'],
+      ['error_hold', '目标对话处于错误锁定状态'],
+      ['untrusted', '跨对话派发未通过来源校验'],
+    ] as const;
+    for (const [reason, title] of cases) {
+      const el = mountNode(
+        <SessionLinkAuditCard
+          notice={{
+            type: 'sessionLink',
+            linkId: `lnk_${reason}`,
+            action: 'loopBlocked',
+            targetSessionId: 's2',
+            targetTitle: 'Target Chat',
+            reason,
+          }}
+        />,
+      );
+      expect(el.textContent).toContain(title);
+    }
+
+    const fanoutEl = mountNode(
+      <SessionLinkAuditCard
+        notice={{
+          type: 'sessionLink',
+          linkId: 'lnk_fanout',
+          action: 'loopBlocked',
+          targetSessionId: 's2',
+          targetTitle: 'Target Chat',
+          reason: 'fanout',
+          fanoutCount: 3,
+          fanoutLimit: 3,
+        }}
+      />,
+    );
+    expect(fanoutEl.textContent).toContain('单轮派发数量已达上限');
+    expect(fanoutEl.textContent).toContain('（3/3）。可在设置中调高，或等待当前回合结束后重试。');
+    expect(fanoutEl.textContent).not.toContain('防环路保护');
+
+    const legacyEl = mountNode(
+      <SessionLinkAuditCard
+        notice={{
+          type: 'sessionLink',
+          linkId: 'lnk_fanout_legacy',
+          action: 'loopBlocked',
+          targetSessionId: 's2',
+          targetTitle: 'Target Chat',
+          reason: 'fanout',
+        }}
+      />,
+    );
+    expect(legacyEl.textContent).toContain('单轮派发数量已达上限。可在设置中调高，或等待当前回合结束后重试。');
+    expect(legacyEl.textContent).not.toContain('3/3');
+  });
+
   it('preserves newlines/code indent, turns scope, workspace key hash, Zoom handover, and standalone UserSessionLinkRow', () => {
     const raw = `Line 1 ${makeSessionLinkMarker('l1')}\n    indented code()\n  next`;
     const expanded = expandSessionLinkDisplayText(raw, [
