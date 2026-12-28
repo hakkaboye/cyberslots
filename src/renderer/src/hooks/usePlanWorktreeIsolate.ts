@@ -24,6 +24,7 @@ import {
   type WorktreeIsolatePrecheck,
   type WorktreeIsolatePrecheckWatchState,
 } from '@shared/worktreeIsolate';
+import { externalRefreshBus } from '../lib/externalRefreshBus';
 import { translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { clearPlanWorktreeBusyForTest, markPlanWorktreeBusy, useChatStore } from '../store/chatStore';
@@ -288,31 +289,26 @@ function triggerWatchedRecheck(bypassCooldown: boolean, targetScopeKey?: string)
   }
 }
 
-function handleWindowFocus(): void {
-  triggerWatchedRecheck(false);
-}
-
-function handleDocumentFocusOut(e: FocusEvent): void {
-  const fromXterm = e.target instanceof Element && e.target.closest('.xterm') !== null;
-  if (!fromXterm) return;
-  const toXterm = e.relatedTarget instanceof Element && e.relatedTarget.closest('.xterm') !== null;
-  // 显式离开内置终端免冷却，避免快速切回吞掉真实重试。
-  if (!toXterm) triggerWatchedRecheck(true);
-}
+let unsubscribeExternalBus: (() => void) | null = null;
 
 function retainGlobalListeners(): void {
   globalWatchRefCount += 1;
-  if (globalListenersAttached || typeof window === 'undefined') return;
-  window.addEventListener('focus', handleWindowFocus);
-  document.addEventListener('focusout', handleDocumentFocusOut);
+  if (globalListenersAttached) return;
+  unsubscribeExternalBus = externalRefreshBus.subscribe(
+    (ev) => {
+      if (ev.source === 'focus') triggerWatchedRecheck(false);
+      else if (ev.source === 'xterm-blur') triggerWatchedRecheck(true);
+    },
+    { attachDom: true },
+  );
   globalListenersAttached = true;
 }
 
 function releaseGlobalListeners(): void {
   globalWatchRefCount = Math.max(0, globalWatchRefCount - 1);
-  if (globalWatchRefCount === 0 && globalListenersAttached && typeof window !== 'undefined') {
-    window.removeEventListener('focus', handleWindowFocus);
-    document.removeEventListener('focusout', handleDocumentFocusOut);
+  if (globalWatchRefCount === 0 && globalListenersAttached) {
+    unsubscribeExternalBus?.();
+    unsubscribeExternalBus = null;
     globalListenersAttached = false;
   }
 }
@@ -333,9 +329,9 @@ export function resetPlanWorktreeIsolateCacheForTest(): void {
   inFlightPrechecks.clear();
   latestSeqByScope.clear();
   busySessions.clear();
-  if (globalListenersAttached && typeof window !== 'undefined') {
-    window.removeEventListener('focus', handleWindowFocus);
-    document.removeEventListener('focusout', handleDocumentFocusOut);
+  if (globalListenersAttached) {
+    unsubscribeExternalBus?.();
+    unsubscribeExternalBus = null;
     globalListenersAttached = false;
   }
   globalWatchRefCount = 0;

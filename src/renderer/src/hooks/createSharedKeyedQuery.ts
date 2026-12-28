@@ -37,6 +37,7 @@ export interface SharedKeyedQueryUseOptions {
 
 export interface SharedKeyedQueryRefreshOptions {
   readonly force?: boolean;
+  readonly trailing?: boolean;
   readonly revisionKey?: string;
 }
 
@@ -70,6 +71,12 @@ interface QueryEntry<T> {
   snapshot: SharedKeyedQuerySnapshot<T>;
   requestSeq: number;
   inFlight: InFlightRequest<T> | null;
+  pendingTrailing: {
+    revisionKey: string;
+    promise: Promise<T>;
+    resolve: (data: T) => void;
+    reject: (err: unknown) => void;
+  } | null;
 }
 
 const DEFAULT_MAX_ENTRIES = 8;
@@ -134,6 +141,11 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
     onEvict: (key, entry, reason) => {
       entry.requestSeq += 1;
       entry.inFlight = null;
+      if (entry.pendingTrailing) {
+        const dropped = entry.pendingTrailing;
+        entry.pendingTrailing = null;
+        dropped.reject(new Error('query evicted before trailing fetch'));
+      }
       // 显式 invalidate / resetForTest 自行控制通知，避免重复 notify。
       if (reason === 'entries' || reason === 'bytes') {
         if (pendingEvicts) {
@@ -168,12 +180,24 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
 
   const refresh = (key: string, opts?: SharedKeyedQueryRefreshOptions): Promise<T> => {
     const force = opts?.force ?? false;
+    const trailing = opts?.trailing ?? false;
     let entry = cache.get(key);
     const targetRevision =
       opts?.revisionKey ?? entry?.inFlight?.revisionKey ?? entry?.snapshot.settledRevision ?? '';
 
-    if (!force && entry?.inFlight && entry.inFlight.revisionKey === targetRevision) {
-      return entry.inFlight.promise;
+    if (!force && entry?.inFlight) {
+      if (entry.inFlight.revisionKey === targetRevision && !trailing) {
+        return entry.inFlight.promise;
+      }
+      if (trailing) {
+        if (entry.pendingTrailing) {
+          entry.pendingTrailing.revisionKey = targetRevision;
+          return entry.pendingTrailing.promise;
+        }
+        const { promise, resolve, reject } = Promise.withResolvers<T>();
+        entry.pendingTrailing = { revisionKey: targetRevision, promise, resolve, reject };
+        return promise;
+      }
     }
 
     let isNew = false;
@@ -183,10 +207,16 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
         snapshot: empty,
         requestSeq: 0,
         inFlight: null,
+        pendingTrailing: null,
       };
     }
 
     const liveEntry = entry;
+    if (force && liveEntry.pendingTrailing) {
+      const superseded = liveEntry.pendingTrailing;
+      liveEntry.pendingTrailing = null;
+      superseded.reject(new Error('query superseded by force refresh'));
+    }
     const seq = liveEntry.requestSeq + 1;
     liveEntry.requestSeq = seq;
     liveEntry.snapshot = Object.freeze({
@@ -217,6 +247,14 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
       raw = Promise.reject(err);
     }
 
+    const runTrailingIfQueued = (): void => {
+      if (cache.peek(key) !== liveEntry || liveEntry.requestSeq !== seq) return;
+      const queued = liveEntry.pendingTrailing;
+      if (!queued) return;
+      liveEntry.pendingTrailing = null;
+      refresh(key, { force: true, revisionKey: queued.revisionKey }).then(queued.resolve, queued.reject);
+    };
+
     const promise = raw.then(
       (data) => {
         if (cache.peek(key) === liveEntry && liveEntry.requestSeq === seq) {
@@ -232,6 +270,7 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
             requestSeq: seq,
           });
           notify(key);
+          runTrailingIfQueued();
         }
         return data;
       },
@@ -250,6 +289,7 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
           });
           options.onError?.(key, err);
           notify(key);
+          runTrailingIfQueued();
         }
         throw err;
       },
@@ -276,11 +316,17 @@ export function createSharedKeyedQuery<T>(options: SharedKeyedQueryOptions<T>): 
         snapshot: empty,
         requestSeq: 0,
         inFlight: null,
+        pendingTrailing: null,
       };
     }
     const seq = entry.requestSeq + 1;
     entry.requestSeq = seq;
     entry.inFlight = null;
+    if (entry.pendingTrailing) {
+      const dropped = entry.pendingTrailing;
+      entry.pendingTrailing = null;
+      dropped.reject(new Error('query superseded by seed'));
+    }
     entry.snapshot = Object.freeze({
       data,
       error: null,

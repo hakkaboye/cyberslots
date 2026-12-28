@@ -14,7 +14,9 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
 import { CHANGES_SETTLE_DELAYS_MS } from '@shared/changesVisibility';
+import { externalRefreshBus } from '../../lib/externalRefreshBus';
 import { useChatStore } from '../../store/chatStore';
+import { changesFlights, fetchChangesDeduped } from '../../store/changesFlightCoordinator';
 import { useFileToolTick } from '../../store/fileToolTick';
 import {
   clearAllCachedChangesForTest,
@@ -27,103 +29,9 @@ import {
   setCachedChanges,
 } from '../../store/rightPanelMemoryStore';
 
-/**
- * ChangesFlightCoordinator — 会话变更清单并发请求单飞去重器（脱离纯内存持久化中心，避免 store 持有 Promise）。
- * 硬约束：每会话同一时刻最多 1 个在途 IPC。
- * - 同 key 并发复用同一在途 Promise；
- * - 不同 key（如刷新代次递增）不再穿透并发发请求，而是合并为单条 trailing 补拉，
- *   待在途落地后执行一次，既保新鲜度又杜绝慢请求期间 IPC 堆积。
- */
-interface SessionFlightState {
-  activeKey: string;
-  activePromise: Promise<SessionChangeEntry[]>;
-  pending?: {
-    key: string;
-    fetcher: () => Promise<SessionChangeEntry[]>;
-    promise: Promise<SessionChangeEntry[]>;
-    resolve: (entries: SessionChangeEntry[]) => void;
-    reject: (err: unknown) => void;
-  };
-}
+export { fetchChangesDeduped };
 
-class ChangesFlightCoordinator {
-  private readonly flightsBySession = new Map<string, SessionFlightState>();
-
-  clearSession(sessionId: string): void {
-    const cur = this.flightsBySession.get(sessionId);
-    this.flightsBySession.delete(sessionId);
-    if (cur?.pending) cur.pending.resolve([]);
-  }
-
-  clearAll(): void {
-    const all = [...this.flightsBySession.values()];
-    this.flightsBySession.clear();
-    for (const cur of all) {
-      if (cur.pending) cur.pending.resolve([]);
-    }
-  }
-
-  fetchDeduped(
-    sessionId: string,
-    inflightKey: string,
-    fetcher: () => Promise<SessionChangeEntry[]>,
-  ): Promise<SessionChangeEntry[]> {
-    if (isSessionMemoryDeleted(sessionId)) {
-      return Promise.resolve([]);
-    }
-    const existing = this.flightsBySession.get(sessionId);
-    if (existing) {
-      if (existing.activeKey === inflightKey) return existing.activePromise;
-      if (existing.pending) {
-        existing.pending.key = inflightKey;
-        existing.pending.fetcher = fetcher;
-        return existing.pending.promise;
-      }
-      const { promise, resolve, reject } = Promise.withResolvers<SessionChangeEntry[]>();
-      existing.pending = { key: inflightKey, fetcher, promise, resolve, reject };
-      return promise;
-    }
-
-    let state!: SessionFlightState;
-    const run = (key: string, fn: () => Promise<SessionChangeEntry[]>): Promise<SessionChangeEntry[]> => {
-      let raw: Promise<SessionChangeEntry[]>;
-      try {
-        raw = Promise.resolve(fn());
-      } catch (err) {
-        raw = Promise.reject(err);
-      }
-      const active = raw.finally(() => {
-        if (this.flightsBySession.get(sessionId) !== state) return;
-        const next = state.pending;
-        if (next) {
-          state.pending = undefined;
-          if (isSessionMemoryDeleted(sessionId)) {
-            this.flightsBySession.delete(sessionId);
-            next.resolve([]);
-            return;
-          }
-          state.activeKey = next.key;
-          const nextPromise = run(next.key, next.fetcher);
-          state.activePromise = nextPromise;
-          nextPromise.then(next.resolve, next.reject);
-          return;
-        }
-        this.flightsBySession.delete(sessionId);
-      });
-      return active;
-    };
-
-    state = {
-      activeKey: inflightKey,
-      activePromise: Promise.resolve([]),
-    };
-    this.flightsBySession.set(sessionId, state);
-    state.activePromise = run(inflightKey, fetcher);
-    return state.activePromise;
-  }
-}
-
-const changesFlights = new ChangesFlightCoordinator();
+changesFlights.configure({ isDeleted: isSessionMemoryDeleted });
 onRightPanelSessionDisposed((sessionId) => {
   if (sessionId === null) changesFlights.clearAll();
   else changesFlights.clearSession(sessionId);
@@ -152,14 +60,6 @@ export const changesCache = {
 };
 
 const EXTERNAL_REFRESH_COOLDOWN_MS = 400;
-
-export function fetchChangesDeduped(
-  sessionId: string,
-  inflightKey: string,
-  fetcher: () => Promise<SessionChangeEntry[]>,
-): Promise<SessionChangeEntry[]> {
-  return changesFlights.fetchDeduped(sessionId, inflightKey, fetcher);
-}
 
 function fetchChangesShared(
   sessionId: string,
@@ -339,22 +239,14 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     };
   }, [sessionId, refreshTick, worktreeDirtyNonce]);
 
-  // 仅在当前会话确有变更条目时监听窗口重获焦点 / 离开内置终端，及时同步外部 git commit / reset。
+  // 仅在当前会话确有变更条目时订阅单一外部刷新总线（window focus / .xterm focusout），及时同步外部 git commit / reset。
   const hasEntries = entries.length > 0;
   useEffect(() => {
-    if (!hasEntries || typeof window === 'undefined' || typeof document === 'undefined') return;
-    const onFocus = (): void => triggerExternalRefresh(sessionId);
-    const onFocusOut = (ev: FocusEvent): void => {
-      if (ev.target instanceof Element && ev.target.closest('.xterm')) {
-        triggerExternalRefresh(sessionId);
-      }
-    };
-    window.addEventListener('focus', onFocus);
-    document.addEventListener('focusout', onFocusOut);
-    return () => {
-      window.removeEventListener('focus', onFocus);
-      document.removeEventListener('focusout', onFocusOut);
-    };
+    if (!hasEntries) return;
+    return externalRefreshBus.subscribe(
+      () => triggerExternalRefresh(sessionId),
+      { attachDom: true },
+    );
   }, [hasEntries, sessionId]);
 
   return { entries, loading, settledSeq };

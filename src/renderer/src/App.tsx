@@ -52,6 +52,7 @@ import { useWebPasswordStore } from './store/webPasswordStore';
 import { anyBlockingOverlayOpen, installGlobalShortcuts, isEditableTarget } from './shortcuts';
 import { useHostRaceSummaries } from './hooks/useSessionActivity';
 import { useAppAirspaceViewReasons } from './hooks/useAppAirspaceViewReasons';
+import { useAppExternalRefresh } from './hooks/useAppExternalRefresh';
 import { useAirspaceAudit } from './hooks/useAirspaceAudit';
 import { useAirspaceIntersection } from './hooks/useAirspaceIntersection';
 import { registerTipAirspaceHook } from './components/Tip';
@@ -200,6 +201,7 @@ export default function App(): JSX.Element {
   // App 级视图 airspace（赛马主视图）——状态住在 store / 冻结组件里，
   // 只能在 App 顶层登记；view 类 reason 不渲染「网页已隐藏」提示。
   useAppAirspaceViewReasons();
+  useAppExternalRefresh();
   // DEV 现场审计：运行期拼出来的 fixed 层若压到 dock 原生 view，静态守卫看不见，
   // 这里用 MutationObserver + 300ms throttle 兜底告警；生产构建零成本。
   useAirspaceAudit();

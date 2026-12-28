@@ -21,6 +21,7 @@ import { MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { useScrollPositionRestore } from '../../hooks/useScrollPositionRestore';
 import { probeRootCaseInsensitive } from './rootCaseProbe';
+import { externalRefreshBus } from '../../lib/externalRefreshBus';
 import { useChatStore } from '../../store/chatStore';
 import {
   ensureSessionCoordination,
@@ -669,29 +670,24 @@ export default function FileTree({ roots, activeRoot, activePath = null, dirtyPa
     };
   }, [revealRequest, rootsKey, sessionId, keyOf, setFilter, updateCollapsedRoots, updateExpanded, setSelectedAndFocused, loadDir, preemptTreeScroll]);
 
-  // 外部变更感知：窗口获得焦点 / 从后台切回时自动刷新文件树 + git 状态。
+  // 外部变更感知：订阅 App 级单一外部刷新总线（window focus / visibilitychange）。
   // 节流 2s — 快速切窗口不连发。
   const lastRefreshAt = useRef(0);
   useEffect(() => {
-    const throttledRefresh = (): void => {
-      if (hiddenRef.current) {
-        staleWhileHiddenRef.current = true;
-        return;
-      }
-      const now = Date.now();
-      if (now - lastRefreshAt.current < 2000) return;
-      lastRefreshAt.current = now;
-      void refresh();
-    };
-    const onVisChange = (): void => {
-      if (document.visibilityState === 'visible') throttledRefresh();
-    };
-    window.addEventListener('focus', throttledRefresh);
-    document.addEventListener('visibilitychange', onVisChange);
-    return () => {
-      window.removeEventListener('focus', throttledRefresh);
-      document.removeEventListener('visibilitychange', onVisChange);
-    };
+    return externalRefreshBus.subscribe(
+      (ev) => {
+        if (ev.source !== 'focus' && ev.source !== 'visibility') return;
+        if (hiddenRef.current) {
+          staleWhileHiddenRef.current = true;
+          return;
+        }
+        const now = Date.now();
+        if (now - lastRefreshAt.current < 2000) return;
+        lastRefreshAt.current = now;
+        void refresh();
+      },
+      { attachDom: true },
+    );
   }, [refresh]);
 
   const toggle = (dir: string): void => {

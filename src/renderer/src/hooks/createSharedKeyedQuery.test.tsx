@@ -333,4 +333,31 @@ describe('createSharedKeyedQuery', () => {
     expect(renderCountB - beforeInvalidate).toBe(1);
     expect(renderCountA).toBeGreaterThanOrEqual(2);
   });
+
+  it('opt-in trailing=true 在途完成后自动补拉一次且共享递增 requestSeq', async () => {
+    const req1 = deferred<string>();
+    const req2 = deferred<string>();
+    const fetcher = vi.fn()
+      .mockReturnValueOnce(req1.promise)
+      .mockReturnValueOnce(req2.promise);
+    const query = createSharedKeyedQuery<string>({ fetcher });
+
+    const p1 = query.refresh('t1', { revisionKey: 'r1' });
+    const p2 = query.refresh('t1', { revisionKey: 'r2', trailing: true });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      req1.resolve('v1');
+      await p1;
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      req2.resolve('v2');
+      await p2;
+    });
+    expect(query.peek('t1').data).toBe('v2');
+    expect(query.peek('t1').requestSeq).toBe(2);
+    expect(query.peek('t1').settledRevision).toBe('r2');
+  });
 });

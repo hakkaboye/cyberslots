@@ -43,7 +43,7 @@ export function ChangesRailShipRow({
   const worktreeKey = serializeGitWorktreeKey(meta?.worktree);
 
   const snap = useSessionGitStatus(sessionId, {
-    enabled: Boolean(meta && meta.chatMode === 'work' && !meta.archived),
+    enabled: Boolean(canShip && !collapsed),
     status: meta?.status,
     dirtyNonce,
     changesRefreshTick: changesTick,
@@ -75,7 +75,19 @@ export function ChangesRailShipRow({
     compact: true,
   });
 
-  if (!footer.visible) return null;
+  if (!footer.visible) {
+    // 收起态延迟探测期间保留惰性容器骨架，满足 DOM `inert` 契约且零无效 git:session-status IPC。
+    if (canShip && collapsed) {
+      return (
+        <div
+          data-testid="changes-rail-ship-row"
+          className="pb-1 pt-0.5"
+          {...({ inert: '' } as React.HTMLAttributes<HTMLDivElement>)}
+        />
+      );
+    }
+    return null;
+  }
 
   const label = (() => {
     switch (footer.kind) {

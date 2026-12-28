@@ -17,6 +17,7 @@ export function serializeGitWorktreeKey(worktree: SessionWorktree | undefined): 
   if (!worktree) return '';
   return `${worktree.branch}|${worktree.entries.map((e) => `${e.sourceRepo}|${e.branch}|${e.path}`).join(';')}`;
 }
+import { externalRefreshBus } from '../lib/externalRefreshBus';
 import { rlog } from '../log/logger';
 import {
   createSharedKeyedQuery,
@@ -116,16 +117,18 @@ export function useSessionGitStatus(
   useEffect(() => {
     if (!enabled || !sessionId) return;
     if (typeof window.cyberslots?.gitSessionStatus !== 'function') return;
-    const onFocus = (): void => {
-      const now = Date.now();
-      const entry = sessionEpochs.get(sessionId) ?? { lastStatus: status, epoch: 0, lastFocusAt: 0 };
-      if (now - entry.lastFocusAt < FOCUS_THROTTLE_MS) return;
-      entry.lastFocusAt = now;
-      sessionEpochs.set(sessionId, entry);
-      void sessionGitStatusQuery.refresh(sessionId).catch(() => undefined);
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
+    return externalRefreshBus.subscribe(
+      (ev) => {
+        if (ev.source !== 'focus') return;
+        const now = Date.now();
+        const entry = sessionEpochs.get(sessionId) ?? { lastStatus: status, epoch: 0, lastFocusAt: 0 };
+        if (now - entry.lastFocusAt < FOCUS_THROTTLE_MS) return;
+        entry.lastFocusAt = now;
+        sessionEpochs.set(sessionId, entry);
+        void sessionGitStatusQuery.refresh(sessionId, { trailing: true }).catch(() => undefined);
+      },
+      { attachDom: true },
+    );
   }, [sessionId, enabled, status]);
 
   return snapshot;
