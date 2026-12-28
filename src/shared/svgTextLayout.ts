@@ -128,7 +128,7 @@ function measureWidth(
   return measure ? measure(text, fontSize, fontWeight, mono) : estimateSvgTextWidth(text, fontSize, fontWeight, mono);
 }
 
-/** 按自然断行点分词（CJK 按单字、空白与英文/代码词成块，避免把英文单词生劈两半）。 */
+/** 按自然断行点分词（CJK 按单字、空白与英文/代码词成块，连字符/下划线/斜杠附于前词后作为软断行点，避免单词生劈两半）。 */
 function tokenizeForWrap(text: string): string[] {
   const tokens: string[] = [];
   let buf = '';
@@ -146,6 +146,10 @@ function tokenizeForWrap(text: string): string[] {
         buf = '';
       }
       tokens.push(ch);
+    } else if (ch === '-' || ch === '_' || ch === '/') {
+      buf += ch;
+      tokens.push(buf);
+      buf = '';
     } else {
       buf += ch;
     }

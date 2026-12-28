@@ -66,4 +66,13 @@ describe('svgTextLayout', () => {
     expect(res.lines.length).toBeLessThanOrEqual(3);
     expect(res.lines.every((l) => l.length > 0)).toBe(true);
   });
+
+  it('breaks hyphenated model identifiers at hyphen boundaries instead of mid-word', () => {
+    const model = 'gemini-2.5-pro-very-long-preview-model';
+    const res = wrapSvgText(model, 232, 19.5, { maxLines: 2, fontWeight: 600 });
+    expect(res.truncated).toBe(false);
+    expect(res.lines.length).toBe(2);
+    expect(res.lines[0]!.endsWith('-')).toBe(true);
+    expect(res.lines.join('')).toBe(model);
+  });
 });
