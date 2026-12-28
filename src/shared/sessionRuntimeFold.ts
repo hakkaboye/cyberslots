@@ -48,9 +48,14 @@ export interface SubagentsFoldState {
 /** Pure event-driven runtime state per session. */
 export interface SessionRuntimeFoldState {
   status?: SessionStatus;
-  models?: { current: string; available: string[]; catalog?: KimiCatalogModel[] };
+  models?: {
+    current: string;
+    available: string[];
+    catalog?: KimiCatalogModel[];
+    labels?: Record<string, string>;
+  };
   thinking?: { current: string; available: string[]; model?: string };
-  modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+  modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean; planSupported?: boolean };
   commands?: SlashCommandInfo[];
   swarm?: boolean;
   swarmSnapshot?: SwarmSnapshot;
@@ -131,6 +136,11 @@ export function foldSessionRuntime(
           : state.models?.catalog
             ? { catalog: state.models.catalog }
             : {}),
+        ...(event.labels && Object.keys(event.labels).length > 0
+          ? { labels: { ...(state.models?.labels ?? {}), ...event.labels } }
+          : state.models?.labels
+            ? { labels: state.models.labels }
+            : {}),
       };
       return withPatch(state, { models: nextModels });
     }
@@ -143,8 +153,14 @@ export function foldSessionRuntime(
     case 'modes.update': {
       const planMode = options?.planModeAllowed === false ? false : event.planMode;
       const available = event.available.length ? event.available : (state.modes?.available ?? []);
+      const planSupported = event.planSupported !== undefined ? event.planSupported : state.modes?.planSupported;
       return withPatch(state, {
-        modes: { current: event.current, available, planMode },
+        modes: {
+          current: event.current,
+          available,
+          planMode,
+          ...(planSupported !== undefined ? { planSupported } : {}),
+        },
       });
     }
 

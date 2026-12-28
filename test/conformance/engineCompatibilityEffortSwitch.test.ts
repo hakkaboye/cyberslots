@@ -1125,8 +1125,8 @@ const EFFORT_ADAPTER_CONFORMANCE: Record<EngineId, () => Promise<void>> = {
     });
   },
   acp: async () => {
-    // 自定义 ACP（T2）无统一思考深度控制面（effortStrategy='none'），由目标 CLI 自身配置决定。
-    expect(engineEffortStrategy('acp')).toBe('none');
+    // 自定义 ACP（T2）按 Agent 运行期声明动态提供思考深度（`configOptions[thought_level]`）。
+    expect(engineEffortStrategy('acp')).toBe('acp-runtime-or-catalog');
   },
 };
 

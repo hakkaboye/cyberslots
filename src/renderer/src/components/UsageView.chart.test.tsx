@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AppSettings, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
 import UsageView from './UsageView';
 
 const roots: Root[] = [];
@@ -431,5 +432,153 @@ describe('UsageView 折线图图例点击显隐', () => {
     );
     expect(updatedButtons).toHaveLength(3); // 全部 + codex + dsh
     expect(usageCalls[usageCalls.length - 1]).toEqual({ engine: undefined });
+  });
+
+  it('自定义 ACP Profile 筛选按钮按启用态展示、按 customAcpEngineId 查询、展示未上报回合与口径提示，并在停用后回落全部', async () => {
+    const usageCalls: Array<{ engine?: string; customAcpEngineId?: string }> = [];
+    const customStats: UsageStatsResult = {
+      ...mockStats,
+      totals: {
+        ...mockStats.totals,
+        unreportedTurns: 3,
+      },
+    };
+    window.cyberslots.usageStats = vi.fn(async (q) => {
+      usageCalls.push({
+        engine: q?.engine,
+        ...(q?.customAcpEngineId ? { customAcpEngineId: q.customAcpEngineId } : {}),
+      });
+      return customStats;
+    });
+
+    useChatStore.setState({
+      engineAvailability: {
+        codex: true,
+        claude: false,
+        kimi: false,
+        opencode: false,
+        omp: false,
+        dsh: false,
+        pi: false,
+        antigravity: false,
+        acp: true,
+      },
+    });
+    useCustomAcpStore.setState({
+      loaded: true,
+      snapshot: {
+        profiles: [
+          {
+            id: 'qoder-cli',
+            label: 'Qoder CLI',
+            enabled: true,
+            command: '/usr/bin/qoder',
+            args: ['--acp'],
+            envMeta: [],
+            status: 'session-ready',
+            icon: { kind: 'monogram', text: 'Q', colorToken: 'blue' },
+            configRevision: 1,
+          },
+          {
+            id: 'disabled-cli',
+            label: 'Disabled CLI',
+            enabled: false,
+            command: '/usr/bin/disabled',
+            args: ['--acp'],
+            envMeta: [],
+            status: 'disabled',
+            icon: { kind: 'monogram', text: 'D', colorToken: 'amber' },
+            configRevision: 1,
+          },
+        ],
+        groupAnchor: {},
+        encryptionAvailable: false,
+      },
+    });
+
+    try {
+      const { container } = await mount(<UsageView />);
+      await act(async () => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 50);
+        await promise;
+      });
+
+      const qoderBtn = container.querySelector<HTMLButtonElement>('button[data-usage-custom-acp="qoder-cli"]');
+      const disabledBtn = container.querySelector<HTMLButtonElement>('button[data-usage-custom-acp="disabled-cli"]');
+      expect(qoderBtn).not.toBeNull();
+      expect(disabledBtn).toBeNull();
+      expect(container.querySelector('[data-usage-unreported]')?.textContent).toContain('3');
+
+      await act(async () => {
+        qoderBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      expect(usageCalls[usageCalls.length - 1]).toEqual({ engine: 'acp', customAcpEngineId: 'qoder-cli' });
+      expect(container.textContent).toContain('CLI 实报');
+
+      // 停用当前选中的自定义 ACP 后自动回落「全部」
+      await act(async () => {
+        useCustomAcpStore.setState({
+          loaded: true,
+          snapshot: {
+            profiles: [],
+            groupAnchor: {},
+            encryptionAvailable: false,
+          },
+        });
+        await Promise.resolve();
+      });
+      expect(usageCalls[usageCalls.length - 1]).toEqual({ engine: undefined });
+    } finally {
+      useCustomAcpStore.setState({
+        loaded: false,
+        snapshot: { profiles: [], groupAnchor: {}, encryptionAvailable: false },
+      });
+    }
+  });
+
+  it('快速切换 Profile 时只允许最新用量查询回写，避免旧请求覆盖新筛选', async () => {
+    const pending = new Map<string, { resolve: (value: UsageStatsResult) => void }>();
+    window.cyberslots.usageStats = vi.fn(async (q) => {
+      return new Promise<UsageStatsResult>((resolve) => {
+        pending.set(q?.customAcpEngineId ?? 'all', { resolve });
+      });
+    });
+    const profile = (id: string, label: string): import('@shared/customAcp').AdminCustomAcpProfile => ({
+      id, label, enabled: true, command: '/usr/bin/mock', args: ['--acp'], envMeta: [],
+      status: 'session-ready', icon: { kind: 'monogram', text: label[0], colorToken: 'blue' }, configRevision: 1,
+    });
+    useChatStore.setState({ engineAvailability: { codex: true, claude: false, kimi: false, opencode: false, omp: false, dsh: false, pi: false, antigravity: false, acp: true } });
+    useCustomAcpStore.setState({
+      loaded: true,
+      snapshot: { profiles: [profile('qoder-cli', 'Qoder'), profile('codebuddy', 'Buddy')], groupAnchor: {}, encryptionAvailable: false },
+    });
+    try {
+      const { container } = await mount(<UsageView />);
+      await act(async () => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 30);
+        await promise;
+      });
+      const click = async (id: string) => act(async () => {
+        container.querySelector<HTMLButtonElement>(`button[data-usage-custom-acp="${id}"]`)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      await click('qoder-cli');
+      await click('codebuddy');
+      await act(async () => {
+        pending.get('codebuddy')!.resolve({ ...mockStats, totals: { ...mockStats.totals, unreportedTurns: 2 } });
+        await Promise.resolve();
+      });
+      await act(async () => {
+        pending.get('qoder-cli')!.resolve({ ...mockStats, totals: { ...mockStats.totals, unreportedTurns: 3 } });
+        await Promise.resolve();
+      });
+      expect(container.querySelector('[data-usage-unreported]')?.textContent).toContain('2');
+      expect(container.querySelector('[data-usage-unreported]')?.textContent).not.toContain('3');
+    } finally {
+      useCustomAcpStore.setState({ loaded: false, snapshot: { profiles: [], groupAnchor: {}, encryptionAvailable: false } });
+    }
   });
 });

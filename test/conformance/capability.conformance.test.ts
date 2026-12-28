@@ -315,6 +315,110 @@ function makePi(responder?: FakeResponder): {
 }
 
 
+// ================================================================ 通用自定义 ACP 协议桩 helper
+
+async function withCustomAcpAdapter(
+  opts: {
+    agentCapabilities?: Record<string, unknown>;
+    configOptions?: unknown[];
+    onRequest?: (
+      msg: { id: number; method: string; params?: Record<string, unknown> },
+      send: (payload: Record<string, unknown>) => void,
+    ) => void;
+    onResponse?: (msg: { id?: number | string; result?: unknown; error?: unknown }) => void;
+  },
+  fn: (adapter: import('../../src/main/engine/acp-custom/CustomAcpAdapter').CustomAcpAdapter, events: EngineEvent[]) => Promise<void>,
+): Promise<void> {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { PassThrough } = await import('node:stream');
+  const { CustomAcpProfileStore } = await import('../../src/main/config/customAcpProfileStore');
+  const { CustomAcpAdapter } = await import('../../src/main/engine/acp-custom/CustomAcpAdapter');
+
+  const dir = mkdtempSync(join(tmpdir(), 'cyberslots-cap-acp-'));
+  const store = new CustomAcpProfileStore({
+    dataDir: () => dir,
+    // 使用 ephemeral 指纹模式，避免测试清理 tmpdir 后异步落盘密钥报 ENOENT。
+    safeStorage: {
+      isEncryptionAvailable: () => false,
+      encryptString: (t) => Buffer.from(t, 'utf8'),
+      decryptString: (b) => b.toString('utf8'),
+    },
+  });
+  store.load();
+  await store.upsert({
+    id: 'cap-acp-test',
+    label: 'Cap ACP Test',
+    enabled: true,
+    command: process.execPath,
+    args: [],
+  });
+
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const send = (payload: Record<string, unknown>): void => {
+    stdout.write(`${JSON.stringify(payload)}\n`);
+  };
+  let buf = '';
+  stdin.on('data', (chunk: Buffer) => {
+    buf += chunk.toString('utf8');
+    const lines = buf.split('\n');
+    buf = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: unknown };
+      if (!msg.method) {
+        opts.onResponse?.(msg);
+        continue;
+      }
+      if (msg.method === 'initialize') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { protocolVersion: 1, ...(opts.agentCapabilities ? { agentCapabilities: opts.agentCapabilities } : {}) },
+        });
+      } else if (msg.method === 'session/new') {
+        send({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'cap-acp-1',
+            ...(opts.configOptions ? { configOptions: opts.configOptions } : {}),
+          },
+        });
+      } else {
+        opts.onRequest?.(msg as { id: number; method: string; params?: Record<string, unknown> }, send);
+      }
+    }
+  });
+
+  const events: EngineEvent[] = [];
+  const adapter = new CustomAcpAdapter(
+    {
+      profileId: 'cap-acp-test',
+      cwd: dir,
+      store,
+      createTransport: () => ({
+        stdin,
+        stdout,
+        dispose: async () => {
+          stdin.end();
+          stdout.end();
+        },
+      }),
+    },
+    (ev) => events.push(ev),
+  );
+  try {
+    await adapter.start();
+    await fn(adapter, events);
+  } finally {
+    await adapter.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 // ================================================================ 面 1：用量口径
 
 /**
@@ -462,18 +566,125 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
   });
 
 
+  it('acp：PromptResponse.usage → turn.ended 用量', async () => {
+    await withCustomAcpAdapter(
+      {
+        onRequest: (msg, send) => {
+          if (msg.method === 'session/prompt') {
+            send({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: {
+                stopReason: 'end_turn',
+                usage: { inputTokens: 80, outputTokens: 20, cachedReadTokens: 10 },
+              },
+            });
+          }
+        },
+      },
+      async (adapter, events) => {
+        await adapter.prompt('hi');
+        const ended = of(events, 'turn.ended').at(-1);
+        expect(ended?.usage).toMatchObject({
+          inputTokens: 90,
+          outputTokens: 20,
+          cachedInputTokens: 10,
+        });
+      },
+    );
+  });
+
+  it('acp：usage_update → usage.update（含 USD costUsd，非 USD 不谎报）', async () => {
+    await withCustomAcpAdapter(
+      {
+        onRequest: (msg, send) => {
+          if (msg.method === 'session/prompt') {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 'cap-acp-1', update: { sessionUpdate: 'usage_update', used: 1200, size: 8000, cost: { amount: 0.12, currency: 'USD' } } },
+            });
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 'cap-acp-1', update: { sessionUpdate: 'usage_update', used: 1500, size: 8000, cost: { amount: 5, currency: 'CREDITS' } } },
+            });
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        },
+      },
+      async (adapter, events) => {
+        await adapter.prompt('hi');
+        const updates = of(events, 'usage.update');
+        expect(updates.length).toBeGreaterThanOrEqual(2);
+        expect(updates[0]).toMatchObject({ used: 1200, size: 8000, costUsd: 0.12 });
+        expect(updates[1]).toMatchObject({ used: 1500, size: 8000 });
+        expect(updates[1]?.costUsd).toBeUndefined();
+      },
+    );
+  });
+
+  it('acp 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）', async () => {
+    await withCustomAcpAdapter({}, async (adapter) => {
+      expect('refreshCommands' in adapter).toBe(false);
+    });
+  });
+
+  it('acp：available_commands_update → commands.update', async () => {
+    await withCustomAcpAdapter(
+      {
+        onRequest: (msg, send) => {
+          if (msg.method === 'session/prompt') {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 'cap-acp-1', update: { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'help', description: 'Show help' }] } },
+            });
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        },
+      },
+      async (adapter, events) => {
+        await adapter.prompt('hi');
+        expect(of(events, 'commands.update').at(-1)?.commands).toEqual([{ name: 'help', description: 'Show help' }]);
+      },
+    );
+  });
+
+  it('acp：session/fork → 返回分支 sessionId 并立刻 session/close 父侧句柄', async () => {
+    const seenMethods: string[] = [];
+    await withCustomAcpAdapter(
+      {
+        agentCapabilities: { sessionCapabilities: { fork: {}, close: {} } },
+        onRequest: (msg, send) => {
+          seenMethods.push(msg.method);
+          if (msg.method === 'session/fork') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'cap-acp-fork-2' } });
+          } else if (msg.method === 'session/close') {
+            send({ jsonrpc: '2.0', id: msg.id, result: {} });
+          }
+        },
+      },
+      async (adapter) => {
+        const res = await adapter.fork();
+        expect(res).toEqual({ engineSessionId: 'cap-acp-fork-2' });
+        expect(seenMethods).toContain('session/fork');
+        expect(seenMethods).toContain('session/close');
+      },
+    );
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi', 'antigravity'];
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi', 'antigravity', 'acp'];
     assertFaceCoverage('usageMetering', covered);
-    // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。当前唯一缺口
+    // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
     expect([...new Set([...covered, ...unsupported])].sort()).toEqual([...ENGINES].sort());
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（不发 usage.update）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
-    // acp（自定义 ACP T2 Phase 1）：通用 ACP 不保证一致的上下文水位语义，显式声明 unsupported 且不发射 usage.update。
-    expect(unsupported.sort()).toEqual(['acp']);
+    expect(unsupported.sort()).toEqual([]);
   });
 
 });
@@ -885,16 +1096,63 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     });
   });
 
+  it('acp：elicitation/create → permission.request(isQuestion: true) 逐问回传', async () => {
+    let elicitResult: unknown;
+    await withCustomAcpAdapter(
+      {
+        onRequest: (msg, send) => {
+          if (msg.method === 'session/prompt') {
+            send({
+              jsonrpc: '2.0',
+              id: 501,
+              method: 'elicitation/create',
+              params: {
+                sessionId: 'cap-acp-1',
+                mode: 'form',
+                message: 'Configure run',
+                requestedSchema: {
+                  type: 'object',
+                  properties: {
+                    mode: { type: 'string', title: 'Mode', enum: ['fast', 'safe'] },
+                    note: { type: 'string', title: 'Note' },
+                  },
+                },
+              },
+            });
+            setTimeout(() => {
+              send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+            }, 30);
+          }
+        },
+        onResponse: (msg) => {
+          if (msg.id === 501) elicitResult = msg.result;
+        },
+      },
+      async (adapter, events) => {
+        const turn = adapter.prompt('hi');
+        await waitFor(() => of(events, 'permission.request').some((e) => e.isQuestion === true));
+        const req0 = of(events, 'permission.request')[0]!;
+        expect(req0.isQuestion).toBe(true);
+        adapter.answerPermission(req0.requestId, 'fast');
+        await waitFor(() => of(events, 'permission.request').length >= 2);
+        const req1 = of(events, 'permission.request')[1]!;
+        expect(req1.isQuestion).toBe(true);
+        adapter.answerPermission(req1.requestId, undefined, 'custom note');
+        await turn;
+        expect(elicitResult).toEqual({ action: 'accept', content: { mode: 'fast', note: 'custom note' } });
+      },
+    );
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity'];
+    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity', 'acp'];
     // 存量缺口（只减不增）：这三家在其它面已有探针，问表单面尚未补，逐条补上后须删除本条。
     assertFaceCoverage('askUserForm', covered, ['opencode', 'claude', 'dsh']);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无交互提问面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserForm.state === 'unsupported');
-    // acp（自定义 ACP T2 Phase 1）：仅覆盖标准 session/request_permission 审批卡，无交互提问表单面。
-    expect(unsupported.sort()).toEqual(['acp']);
+    expect(unsupported.sort()).toEqual([]);
   });
 
 });
@@ -993,8 +1251,92 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     });
   });
 
+  it('acp：configOptions.thought_level → thinking.update（含 model 归属）', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { PassThrough } = await import('node:stream');
+    const { CustomAcpProfileStore } = await import('../../src/main/config/customAcpProfileStore');
+    const { CustomAcpAdapter } = await import('../../src/main/engine/acp-custom/CustomAcpAdapter');
+
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-cap-acp-think-'));
+    const store = new CustomAcpProfileStore({
+      dataDir: () => dir,
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        encryptString: (t) => Buffer.from(t, 'utf8'),
+        decryptString: (b) => b.toString('utf8'),
+      },
+    });
+    store.load();
+    await store.upsert({
+      id: 'cap-acp-think',
+      label: 'Cap ACP Think',
+      enabled: true,
+      command: process.execPath,
+      args: [],
+    });
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let buf = '';
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id: number; method: string };
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'cap-acp-1',
+              configOptions: [
+                { id: 'model', category: 'model', currentValue: 'm-1', options: [{ value: 'm-1' }, { value: 'm-2' }] },
+                { id: 'thought_level', category: 'thought_level', currentValue: 'medium', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }] },
+              ],
+            },
+          })}\n`);
+        }
+      }
+    });
+
+    const events: EngineEvent[] = [];
+    const adapter = new CustomAcpAdapter(
+      {
+        profileId: 'cap-acp-think',
+        cwd: dir,
+        store,
+        createTransport: () => ({
+          stdin,
+          stdout,
+          dispose: async () => {
+            stdin.end();
+            stdout.end();
+          },
+        }),
+      },
+      (ev) => events.push(ev),
+    );
+    try {
+      await adapter.start();
+      expect(of(events, 'thinking.update').at(-1)).toMatchObject({
+        current: 'medium',
+        available: ['low', 'medium', 'high'],
+        model: 'm-1',
+      });
+    } finally {
+      await adapter.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['omp', 'dsh', 'pi', 'antigravity'];
+    const covered: EngineId[] = ['omp', 'dsh', 'pi', 'antigravity', 'acp'];
     assertFaceCoverage('thinkingTier', covered);
   });
 
@@ -1004,8 +1346,8 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     // 这正是「接口存在性回答不了对不对」的实例：它们都有 setModel/prompt 通道，
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['acp', 'claude', 'codex', 'kimi', 'opencode']);
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'dsh', 'pi', 'antigravity']);
+    expect(unsupported.sort()).toEqual(['claude', 'codex', 'kimi', 'opencode']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'dsh', 'pi', 'antigravity', 'acp']);
   });
 
 });
@@ -1179,19 +1521,54 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     });
   });
 
+  it('acp：plan / plan_update / plan_removed → plan.update', async () => {
+    await withCustomAcpAdapter(
+      {
+        onRequest: (msg, send) => {
+          if (msg.method === 'session/prompt') {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: 'cap-acp-1',
+                update: {
+                  sessionUpdate: 'plan',
+                  entries: [{ content: 'Step 1', status: 'in_progress', priority: 'high' }],
+                },
+              },
+            });
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId: 'cap-acp-1', update: { sessionUpdate: 'plan_removed' } },
+            });
+            send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        },
+      },
+      async (adapter, events) => {
+        await adapter.prompt('hi');
+        const plans = of(events, 'plan.update');
+        expect(plans.length).toBeGreaterThanOrEqual(2);
+        expect(plans[0]?.entries).toEqual([{ content: 'Step 1', status: 'in_progress', priority: 'high' }]);
+        expect(plans.at(-1)?.entries).toEqual([]);
+      },
+    );
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // opencode 2.2.2 接入：2.1.0+ 的 `todowrite` 成功帧 → plan.update（待办行条，
     // 无 plan.document）；先前的「v2 无待办面」结论已随上游 2.2.2 失效。
     // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
     // omp 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode', 'antigravity'];
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode', 'antigravity', 'acp'];
     assertFaceCoverage('planStream', covered);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    // pi 核心无计划模式/计划通道；acp（自定义 ACP T2 Phase 1）不发射 plan.* 事件（opencode 已随 2.2.2 转 native）。
-    expect(unsupported.sort()).toEqual(['acp', 'pi']);
+    // pi 核心无计划模式/计划通道。
+    expect(unsupported.sort()).toEqual(['pi']);
   });
 
 });

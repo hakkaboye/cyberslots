@@ -491,11 +491,18 @@ const agyRegistryFreeTextConsumed = (src: string): boolean =>
   /elicitationAnswersOf\(/.test(src) &&
   /elicitationValue\(\s*field\s*,[\s\S]*?\banswer\.custom\b/.test(src);
 
+/** 通用自定义 ACP 自由文本经 elicitation/create 无选项字段接收 cleanNote/trimmedNote 并经 coerceElicitationFieldAnswer 回传。 */
+const customAcpElicitationFreeTextConsumed = (src: string): boolean =>
+  /const\s+(?:cleanNote|trimmedNote)\s*=\s*note\?\.trim\(\)/.test(src) &&
+  /entry\.field\.options\.length\s*===\s*0/.test(src) &&
+  /coerceElicitationFieldAnswer\(\s*entry\.field\s*,\s*rawAnswer\s*\)/.test(src);
+
 const consumesFreeText = (src: string): boolean =>
   FREE_TEXT_EVIDENCE.test(src) ||
   /this\.answerQuestionFlow\([^)]*\bnote\b/.test(src) ||
   piFormFreeTextConsumed(src) ||
-  agyRegistryFreeTextConsumed(src);
+  agyRegistryFreeTextConsumed(src) ||
+  customAcpElicitationFreeTextConsumed(src);
 
 describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）', () => {
   it('★ 逐格：native 必须真读 note；unsupported 必须不读', () => {
@@ -545,11 +552,12 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     ).toBe(false);
   });
 
-  it('★ 关键格复核：全部 8 个内置引擎的 askUserFreeText 均为 native 且消费 note（acp 诚实声明 unsupported）', () => {
+  it('★ 关键格复核：全部 9 个引擎的 askUserFreeText 均为 native 且消费 note', () => {
     expect(BUILT_IN_ENGINE_IDS.every((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native')).toBe(true);
-    expect(ENGINE_CAPABILITIES.acp.askUserFreeText.state).toBe('unsupported');
+    expect(ENGINE_CAPABILITIES.acp.askUserFreeText.state).toBe('native');
     expect(consumesFreeText(readEngineNonTestCode('dsh'))).toBe(true);
     expect(consumesFreeText(readEngineNonTestCode('codex'))).toBe(true);
     expect(consumesFreeText(readEngineNonTestCode('pi'))).toBe(true);
+    expect(consumesFreeText(readEngineNonTestCode('acp'))).toBe(true);
   });
 });
