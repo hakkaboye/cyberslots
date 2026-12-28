@@ -214,7 +214,7 @@ describe('SettingsRace · Pi 目录懒加载', () => {
     expect(follows(enableCRow2, designateHeader)).toBe(true);
   });
 
-  it('默认最大修复轮次默认高亮 5 轮，切换 2/3/5/8 轮立即 commit', async () => {
+  it('默认最大修复轮次以 spinbutton 预填 5 轮，2–10 点击与键盘切换立即 commit', async () => {
     const commit = vi.fn();
     const settings = {
       language: 'zh',
@@ -237,16 +237,41 @@ describe('SettingsRace · Pi 目录懒加载', () => {
     });
     await flush();
 
-    const btn5 = container.querySelector('[data-race-repair-default="5"]') as HTMLButtonElement | null;
-    const btn8 = container.querySelector('[data-race-repair-default="8"]') as HTMLButtonElement | null;
-    expect(btn5?.getAttribute('aria-checked')).toBe('true');
-    expect(btn8?.getAttribute('aria-checked')).toBe('false');
+    const roller = container.querySelector<HTMLElement>('[role="spinbutton"][aria-label="默认最大修复轮次"]');
+    expect(roller?.getAttribute('aria-valuenow')).toBe('5');
+    expect(roller?.getAttribute('aria-valuemin')).toBe('2');
+    expect(roller?.getAttribute('aria-valuemax')).toBe('10');
+    const options = Array.from(roller?.querySelectorAll('button') ?? []);
+    expect(options.map((button) => button.textContent?.trim())).toEqual(
+      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
+    );
 
     await act(async () => {
-      btn8?.click();
+      options[2]?.click();
     });
-    expect(commit).toHaveBeenCalledWith({
-      race: expect.objectContaining({ defaultMaxRepairRounds: 8 }),
+    expect(commit).toHaveBeenLastCalledWith({
+      race: expect.objectContaining({ defaultMaxRepairRounds: 4 }),
     });
+    await act(async () => {
+      roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+    });
+    expect(commit).toHaveBeenLastCalledWith({
+      race: expect.objectContaining({ defaultMaxRepairRounds: 10 }),
+    });
+
+    useChatStore.setState({
+      settings: {
+        ...(useChatStore.getState().settings as unknown as Record<string, unknown>),
+        language: 'en',
+      } as never,
+    });
+    await act(async () => {
+      root.render(<RacePane settings={{ ...settings, language: 'en' }} commit={commit} />);
+    });
+    await flush();
+    const englishRoller = container.querySelector<HTMLElement>('[data-number-roller]')!;
+    expect(englishRoller.style.width).toBe('228px');
+    expect(englishRoller.querySelectorAll('button')[8]?.textContent?.trim()).toBe('10 rounds');
+    expect(englishRoller.getAttribute('aria-valuetext')).toBe('5 rounds');
   });
 });

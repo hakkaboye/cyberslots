@@ -234,6 +234,60 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(useRemoteStore.getState().settings?.race?.defaultPreJudgeMode).toBe('suggest');
   });
 
+  it('默认最大修复轮次用触控滚轮预填新档位，点击与键盘写入设置载荷', async () => {
+    updateSettings.mockImplementation((patch: { race?: { defaultMaxRepairRounds?: number } }) => {
+      const current = useRemoteStore.getState().settings;
+      const rounds = patch.race?.defaultMaxRepairRounds;
+      if (current?.race && rounds !== undefined) {
+        useRemoteStore.setState({
+          settings: {
+            ...current,
+            race: { ...current.race, defaultMaxRepairRounds: rounds },
+          } as never,
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    useRemoteStore.setState({
+      settings: baseSettings({ race: { ...raceDefaults(), defaultMaxRepairRounds: 6 } }),
+    });
+    await openRace();
+
+    const roller = host.querySelector<HTMLElement>('[role="spinbutton"][aria-label="默认最大修复轮次"]')!;
+    const track = roller.querySelector<HTMLElement>('[data-number-roller-track]')!;
+    expect(roller.getAttribute('aria-valuenow')).toBe('6');
+    expect(roller.getAttribute('aria-valuemin')).toBe('2');
+    expect(roller.getAttribute('aria-valuemax')).toBe('10');
+    const options = Array.from(roller.querySelectorAll('button'));
+    expect(options.map((button) => button.textContent?.trim())).toEqual(
+      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
+    );
+
+    await click(options[5]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultMaxRepairRounds: 7 } });
+    expect(roller.getAttribute('aria-valuenow')).toBe('7');
+
+    await act(async () => {
+      roller.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultMaxRepairRounds: 2 } });
+    expect(roller.getAttribute('aria-valuenow')).toBe('2');
+
+    await act(async () => {
+      roller.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultMaxRepairRounds: 10 } });
+    expect(roller.getAttribute('aria-valuenow')).toBe('10');
+    expect(track.style.transform).toBe('translateX(-364px)');
+
+    await act(async () => useI18nStore.setState({ locale: 'en' }));
+    expect(roller.style.width).toBe('252px');
+    expect(options[8]?.textContent?.trim()).toBe('10 rounds');
+    expect(roller.getAttribute('aria-valuetext')).toBe('10 rounds');
+  });
+
   it('结构顺序对齐发起赛马：各角色默认 + 启用选手 C 在上，AI 初审与预置策略 / 初审行在下', async () => {
     const follows = (a: Element | null | undefined, b: Element | null | undefined): boolean =>
       Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));

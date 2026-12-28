@@ -193,7 +193,7 @@ export interface RaceStageNote {
 
 export const RACE_ROLES: readonly RaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as const;
 
-export const RACE_MAX_REPAIR_OPTIONS = [2, 3, 5, 8] as const;
+export const RACE_MAX_REPAIR_OPTIONS = [2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 export type RaceMaxRepairRounds = (typeof RACE_MAX_REPAIR_OPTIONS)[number];
 export const DEFAULT_MAX_REPAIR_ROUNDS: RaceMaxRepairRounds = 5;
 

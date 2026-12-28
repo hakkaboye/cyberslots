@@ -3,7 +3,7 @@
  *
  * 与手机端 `RaceSettingsPanel` 读写同一份 `AppSettings.race`（契约 488）：
  * - 发起面板打开时以此预填；空模型/空档位表示跟随「引擎设置默认 → 模型目录默认 → 最高档」；
- * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时展示只读标准模式锁形附翼（契约 261）。
+ * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时在角色名 Tip 说明固定标准模式（契约 261）。
  */
 
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -34,6 +34,7 @@ import { DEFAULT_ENGINE_ORDER, useEngineOrder } from './EngineIcon';
 import { applyFollowDefaultRolePatch, useEngineRoleSelection } from '../hooks/useEngineRoleSelection';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Tip } from './Tip';
+import { NumberRollerPicker } from './NumberRollerPicker';
 import AuditRoleManagerDialog from './race/AuditRoleManagerDialog';
 import AuditRolePicker from './race/AuditRolePicker';
 import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './race/RaceRoleRows';
@@ -289,31 +290,14 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
             />
           </SettingRow>
           <SettingRow label={t('raceRepairBudgetDefaultLabel')} hint={t('raceRepairBudgetDefaultHint')}>
-            <div
-              role="radiogroup"
-              aria-label={t('raceRepairBudgetDefaultLabel')}
-              className="inline-flex items-center gap-0.5 rounded-xl border border-line bg-bg-panel p-0.5"
-            >
-              {RACE_MAX_REPAIR_OPTIONS.map((rounds) => {
-                const active =
-                  sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS) === rounds;
-                return (
-                  <button
-                    key={rounds}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    data-race-repair-default={rounds}
-                    onClick={() => commit({ race: { ...race, defaultMaxRepairRounds: rounds } })}
-                    className={`rounded-lg px-2.5 py-1 text-[12px] transition ${
-                      active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
-                    }`}
-                  >
-                    {t('raceRepairRoundOption', { n: rounds })}
-                  </button>
-                );
-              })}
-            </div>
+            <NumberRollerPicker
+              options={RACE_MAX_REPAIR_OPTIONS}
+              value={sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS)}
+              onChange={(rounds) => commit({ race: { ...race, defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(rounds) } })}
+              ariaLabel={t('raceRepairBudgetDefaultLabel')}
+              formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
+              itemWidth={lang === 'en' ? 76 : 48}
+            />
           </SettingRow>
         </SettingGroup>
       </RaceSection>

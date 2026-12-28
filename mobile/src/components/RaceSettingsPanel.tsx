@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 
-import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds, type RaceMaxRepairRounds } from '@shared/race';
+import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds } from '@shared/race';
 import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
@@ -13,6 +13,7 @@ import { RACE_RACER_ADOPT_STRATEGIES } from '@shared/raceSettings';
 import { toPersistedAuditRolePreset } from '@shared-ui/hooks/useRaceAuditRolePresetController';
 import { pickNextAuditorPresetId } from '@shared-ui/hooks/useRaceAuditorSelectionController';
 import { BrandSpinner } from './BrandSpinner';
+import { NumberRollerPicker } from './NumberRollerPicker';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { MobileAuditRoleManagerSheet } from './race/MobileAuditRoleManagerSheet';
 import { RaceRoleConfigList, type RaceAuditRolePickerConfig } from './race/RaceRoleConfigList';
@@ -332,15 +333,14 @@ export function RaceSettingsPanel({
           <div className="px-4 py-3">
             <div className="text-[13px] font-medium leading-snug text-ink">{t('raceRepairBudgetDefaultLabel')}</div>
             <div className="mt-0.5 text-[11px] leading-snug text-ink-faint">{t('raceRepairBudgetDefaultHint')}</div>
-            <Segmented
-              fullWidth
-              className="mt-2.5 w-full"
-              value={String(sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS))}
-              options={RACE_MAX_REPAIR_OPTIONS.map((rounds) => ({
-                id: String(rounds),
-                label: t('raceRepairRoundOption', { n: rounds }),
-              }))}
-              onChange={(id) => commit({ race: { defaultMaxRepairRounds: Number(id) as RaceMaxRepairRounds } })}
+            <NumberRollerPicker
+              className="mt-2.5"
+              options={RACE_MAX_REPAIR_OPTIONS}
+              value={sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS)}
+              onChange={(rounds) => commit({ race: { defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(rounds) } })}
+              ariaLabel={t('raceRepairBudgetDefaultLabel')}
+              formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
+              itemWidth={locale === 'en' ? 84 : 52}
             />
           </div>
         </SettingGroup>
