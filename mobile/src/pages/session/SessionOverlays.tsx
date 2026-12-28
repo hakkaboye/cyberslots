@@ -133,6 +133,7 @@ export interface SessionOverlaysProps {
   workspaceRefreshKey: string;
   changesRefreshTick?: number;
   sessionChanges?: RemoteSessionChangeEntry[];
+  sessionChangesReady?: boolean;
   onRequestRefreshChanges?: () => Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }>;
   appendDraftSnippet: (snippet: string) => void;
   addDraftFileRef: (ref: DraftFileRef) => void;
@@ -276,6 +277,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     workspaceRefreshKey,
     changesRefreshTick,
     sessionChanges,
+    sessionChangesReady,
     onRequestRefreshChanges,
     appendDraftSnippet,
     addDraftFileRef,
@@ -692,6 +694,12 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         onClose={() => setRaceFireOpen(false)}
         sessionId={sessionId}
         historyWindow={msgWindow}
+        hostChanges={{
+          ready: Boolean(sessionChangesReady),
+          hasChanges: Boolean(
+            sessionChanges?.some((e) => e.gitState !== 'committed' && e.confidence !== 'suspected'),
+          ),
+        }}
       />
 
       <CronSheet

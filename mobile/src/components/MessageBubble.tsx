@@ -917,13 +917,19 @@ function PlanDocCard({
   );
 }
 
-/** 解析消息文本是否为赛马结果汇报（兼容中/英文旧格式与离线/未带 raceResult 字段的历史消息）。 */
+/** 解析消息文本是否为赛马结果汇报（兼容中/英文旧格式与审修/审计结果卡）。 */
 function isRaceResultText(text: string): boolean {
+  const hasBodyHeader =
+    text.includes('【最终方案') ||
+    text.includes('【审修结果】') ||
+    text.includes('【审计结果】') ||
+    text.includes('[Final Plan') ||
+    text.includes('[Audit & Repair Summary]');
   const isZh =
-    text.includes('【最终方案') &&
+    hasBodyHeader &&
     (text.startsWith('以下是刚完成的方案赛马结果') || text.includes('【任务】') || text.includes('【执行结果】'));
   const isEn =
-    text.includes('[Final Plan') &&
+    hasBodyHeader &&
     (text.startsWith('The following is the result of a just-completed plan race') ||
       text.includes('[Task]') ||
       text.includes('[Execution Result]'));
@@ -946,7 +952,7 @@ function parseRaceResultText(text: string): {
 
   let prompt = '';
   const taskMatch = text.match(
-    /(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|【审修结果】|\[Audit & Repair Summary\]|$)/i,
+    /(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|【审修结果】|【审计结果】|\[Audit & Repair Summary\]|$)/i,
   );
   if (taskMatch && taskMatch[1]) {
     prompt = taskMatch[1].trim();
@@ -1001,6 +1007,7 @@ function RaceResultDivider({
   const parsed = useMemo(() => (!result ? parseRaceResultText(rawText) : null), [result, rawText]);
 
   const input = result ?? {
+    finalPlan: parsed?.version ? parsed.finalPlan : undefined,
     version: parsed?.version ?? 0,
     auditPassed: parsed?.auditPassed ?? true,
     overridden: parsed?.overridden ?? false,
@@ -1013,11 +1020,12 @@ function RaceResultDivider({
   const deliveryMeta = MOBILE_DELIVERY_BADGE_META[badges.deliveryBadgeKind];
   const effectiveRaceId = result?.raceId;
   const repairRound = result?.repairRound ?? 0;
-  const titleText = badges.isPlanOnly
-    ? t('raceResultPlanOnly')
-    : input.deliveryKind === 'audit'
-      ? t('raceResultAuditSummaryTitle')
-      : t('raceResultTitle');
+  const titleText =
+    badges.titleKind === 'plan_only'
+      ? t('raceResultPlanOnly')
+      : badges.titleKind === 'audit'
+        ? t('raceResultAuditSummaryTitle')
+        : t('raceResultTitle');
   const handoffLabel =
     handoffDisplayState === 'pending'
       ? t('raceResultHandoffPending')

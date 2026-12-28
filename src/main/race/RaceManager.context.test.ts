@@ -26,6 +26,8 @@ function setup(prepareDir?: (dir: string) => void, reuseDir = false, hostAlive =
   const snapshotTitles: string[] = [];
   const sessions = {
     list: () => hostAlive ? [{ id: 'host' }] : [],
+    hasSession: () => true,
+    isArchived: () => false,
     getMessages: vi.fn((): UnifiedMessage[] => [
       { kind: 'user', id: 'u1', turnId: 1, text: 'host question', createdAt: 1 },
       { kind: 'text', id: 'a1', turnId: 1, text: 'host answer', streaming: false, createdAt: 2 },

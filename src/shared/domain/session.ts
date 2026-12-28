@@ -748,7 +748,8 @@ export interface RaceArtifactSelection {
     | 'rebuttalC'
     | 'preJudge'
     | 'audit'
-    | 'contextSeed';
+    | 'contextSeed'
+    | 'stagedContext';
   /** 多路审计子报告稳定槽位标识（`auditor` / `auditor2` / `auditor3`；整份汇总时缺省）。 */
   subRole?: import('../raceAuditRoles').AuditorRole;
   /** 审计报告轮次（0 = 初次审计，1+ = 修复后重审）。 */
@@ -895,6 +896,8 @@ export interface RaceResultHandoffState {
 export interface RaceResultPayload {
   raceId: string;
   prompt: string;
+  /** `prompt` 为系统在空主框模式下派生的展示标题（非用户原话，下游参考块严禁将其当作历史用户提问回灌）。 */
+  promptDerived?: boolean;
   /** 最终方案正文（`audit_repair` 无方案时可省略）。 */
   finalPlan?: string;
   version: number;

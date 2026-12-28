@@ -14,11 +14,19 @@ import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { isCompactionNotice } from './compaction';
 import type { UnifiedMessage } from './types';
 
+export type RaceAssistantPolicy = 'default-isolated' | 'include-all' | 'exclude-all';
+
 export interface RaceContextRecipe {
   version: 1;
   mode: 'none' | 'user-only' | 'conversation';
   includedIds: string[];
   stripAssistantIds?: string[];
+  /** 分阶段模式可选：助手隔离策略。 */
+  assistantPolicy?: RaceAssistantPolicy;
+  /** 分阶段模式可选：用户显式勾选保留助手分析的轮次（优先级高于 strip/defaultStripped）。 */
+  includeAssistantIds?: string[];
+  /** 分阶段模式可选：系统按默认规则隔离的轮次（通道 A 可按 4 条件定向回填实施汇报）。 */
+  defaultStrippedIds?: string[];
   editedTexts?: Record<string, string>;
 }
 
@@ -61,43 +69,109 @@ export interface RaceSessionHandover {
 }
 
 /** 远程不可信载荷的窄解析；坏配方不猜选择，回退既有 contextSeed 口径。 */
+function isValidIdArray(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= 5_000 &&
+    value.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 160)
+  );
+}
+
+const VALID_ASSISTANT_POLICIES = new Set<RaceAssistantPolicy>(['default-isolated', 'include-all', 'exclude-all']);
+
 export function parseRaceContextRecipe(value: unknown): RaceContextRecipe | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const raw = value as Partial<RaceContextRecipe>;
-  if (raw.version !== 1 || !['none', 'user-only', 'conversation'].includes(raw.mode ?? '') || !Array.isArray(raw.includedIds)) return undefined;
-  if (raw.includedIds.length > 5_000 || raw.includedIds.some((id) => typeof id !== 'string' || !id || id.length > 160)) return undefined;
+  if (raw.version !== 1 || !['none', 'user-only', 'conversation'].includes(raw.mode ?? '') || !isValidIdArray(raw.includedIds)) return undefined;
   const strip = raw.stripAssistantIds;
-  if (strip !== undefined && (!Array.isArray(strip) || strip.length > 5_000 || strip.some((id) => typeof id !== 'string' || !id || id.length > 160))) return undefined;
+  if (strip !== undefined && !isValidIdArray(strip)) return undefined;
+  const includeAssistant = raw.includeAssistantIds;
+  if (includeAssistant !== undefined && !isValidIdArray(includeAssistant)) return undefined;
+  const defaultStripped = raw.defaultStrippedIds;
+  if (defaultStripped !== undefined && !isValidIdArray(defaultStripped)) return undefined;
+  const assistantPolicy = raw.assistantPolicy;
+  if (assistantPolicy !== undefined && (typeof assistantPolicy !== 'string' || !VALID_ASSISTANT_POLICIES.has(assistantPolicy as RaceAssistantPolicy))) {
+    return undefined;
+  }
   const edits = raw.editedTexts;
   if (edits !== undefined && (!edits || typeof edits !== 'object' || Array.isArray(edits) || Object.keys(edits).length > 5_000)) return undefined;
   if (edits && Object.entries(edits).some(([id, text]) => !id || id.length > 160 || typeof text !== 'string' || text.length > 100_000)) return undefined;
-  const totalChars = raw.includedIds.reduce((n, id) => n + id.length, 0) +
-    (strip?.reduce((n, id) => n + id.length, 0) ?? 0) +
+  const sumIds = (arr?: readonly string[]): number => arr?.reduce((n, id) => n + id.length, 0) ?? 0;
+  const totalChars =
+    sumIds(raw.includedIds) +
+    sumIds(strip) +
+    sumIds(includeAssistant) +
+    sumIds(defaultStripped) +
     (edits ? Object.values(edits).reduce((n, text) => n + text.length, 0) : 0);
   if (totalChars > 4_000_000) return undefined;
+  const includedSet = new Set(raw.includedIds);
+  const dedupe = (arr: readonly string[] | undefined, excluded?: ReadonlySet<string>): string[] | undefined => {
+    if (arr === undefined) return undefined;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const id of arr) {
+      if (!includedSet.has(id) || seen.has(id) || excluded?.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    return out;
+  };
+  const normInclude = dedupe(includeAssistant);
+  const incSet = new Set(normInclude ?? []);
+  const normStrip = dedupe(strip, incSet);
+  const takenSet = new Set([...(normInclude ?? []), ...(normStrip ?? [])]);
+  const normDefaultStrip = dedupe(defaultStripped, takenSet);
   return {
     version: 1,
     mode: raw.mode as RaceContextRecipe['mode'],
     includedIds: [...raw.includedIds],
-    ...(strip ? { stripAssistantIds: [...strip] } : {}),
+    ...(normStrip && normStrip.length ? { stripAssistantIds: normStrip } : {}),
+    ...(assistantPolicy ? { assistantPolicy } : {}),
+    ...(normInclude && normInclude.length ? { includeAssistantIds: normInclude } : {}),
+    ...(normDefaultStrip && normDefaultStrip.length ? { defaultStrippedIds: normDefaultStrip } : {}),
     ...(edits ? { editedTexts: { ...edits } } : {}),
   };
 }
 
-/** 双端共用：把编辑器当前状态转成轻量、可 JSON 序列化的发令配方。 */
-export function buildRaceContextRecipe(items: readonly RaceSeedItem[], enabled: boolean, mode: 'user-only' | 'conversation'): RaceContextRecipe {
+/** 双端共用：把编辑器当前状态转成轻量、可 JSON 序列化的发令配方。
+ *  优先级：`includeAssistantIds > stripAssistantIds > defaultStrippedIds`，均与 `includedIds` 取交集。 */
+export function buildRaceContextRecipe(
+  items: readonly RaceSeedItem[],
+  enabled: boolean,
+  mode: 'user-only' | 'conversation',
+  opts?: { assistantPolicy?: RaceAssistantPolicy },
+): RaceContextRecipe {
   if (!enabled) return { version: 1, mode: 'none', includedIds: [] };
   const editedTexts: Record<string, string> = {};
+  const includeAssistantIds: string[] = [];
   const stripAssistantIds: string[] = [];
+  const defaultStrippedIds: string[] = [];
   for (const it of items) {
-    if (it.checked && it.textEdited) editedTexts[it.id] = it.text;
-    if (it.checked && it.assistantText && it.includeAssistant === false) stripAssistantIds.push(it.id);
+    if (!it.checked) continue;
+    if (it.textEdited) editedTexts[it.id] = it.text;
+    if (!it.assistantText) continue;
+    if (it.includeAssistant === false) {
+      if (it.assistantIsolationSource === 'default') defaultStrippedIds.push(it.id);
+      else stripAssistantIds.push(it.id);
+    } else if (it.assistantIsolationSource === 'manual') {
+      includeAssistantIds.push(it.id);
+    }
   }
+  const hasExplicitPolicy = opts?.assistantPolicy !== undefined;
+  const hasNewArrays = includeAssistantIds.length > 0 || defaultStrippedIds.length > 0;
+  // 保持向后兼容：未启用分阶段默认隔离时，stripAssistantIds 仍包含全部被剥离 id；
+  // 启用 defaultStrippedIds 时则按三数组互斥分层，优先级 include > strip > defaultStripped。
+  const effectiveStrip = hasNewArrays
+    ? stripAssistantIds
+    : [...stripAssistantIds];
   return {
     version: 1,
     mode,
     includedIds: items.filter((it) => it.checked).map((it) => it.id),
-    ...(stripAssistantIds.length ? { stripAssistantIds } : {}),
+    ...(effectiveStrip.length ? { stripAssistantIds: effectiveStrip } : {}),
+    ...(hasExplicitPolicy ? { assistantPolicy: opts!.assistantPolicy } : {}),
+    ...(includeAssistantIds.length ? { includeAssistantIds } : {}),
+    ...(defaultStrippedIds.length ? { defaultStrippedIds } : {}),
     ...(Object.keys(editedTexts).length ? { editedTexts } : {}),
   };
 }
@@ -160,7 +234,12 @@ export function buildRaceContextSnapshot(
 ): RaceContextSnapshot | null {
   if (recipe.mode !== 'conversation' || !hostMessages.length) return null;
   const included = new Set(recipe.includedIds);
-  const stripped = new Set(recipe.stripAssistantIds ?? []);
+  const explicitlyIncludedAst = new Set(recipe.includeAssistantIds ?? []);
+  const stripped = new Set(
+    [...(recipe.stripAssistantIds ?? []), ...(recipe.defaultStrippedIds ?? [])].filter(
+      (id) => !explicitlyIncludedAst.has(id),
+    ),
+  );
   const messages: UnifiedMessage[] = [];
   const planIndexByRound = new Map<string, number>();
   // 预扫宿主正 turnId 上界，确保物化后的 `kind: 'race_result'`（原 turnId: -1）恒落正数 >= 1，

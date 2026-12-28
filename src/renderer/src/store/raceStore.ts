@@ -110,6 +110,11 @@ interface RaceState {
     launchExtras?: {
       mode?: RaceWorkflowMode;
       sourcePlan?: string;
+      inputRoute?: import('@shared/race').RaceInputRoute;
+      critiqueSourceMessageId?: string;
+      cloneFromBundleRef?: string;
+      inheritedAttachmentTurnIds?: string[];
+      promptDerived?: boolean;
       continuation?: RaceContinuationRef;
       continuationRequestId?: string;
       forceConcurrentWrite?: boolean;
@@ -399,6 +404,11 @@ export const useRaceStore = create<RaceState>((set, get) => ({
       ...(auditRoleBindings && Object.keys(auditRoleBindings).length > 0 ? { auditRoleBindings } : {}),
       ...(launchExtras?.mode ? { mode: launchExtras.mode } : {}),
       ...(launchExtras?.sourcePlan ? { sourcePlan: launchExtras.sourcePlan } : {}),
+      ...(launchExtras?.inputRoute ? { inputRoute: launchExtras.inputRoute } : {}),
+      ...(launchExtras?.critiqueSourceMessageId ? { critiqueSourceMessageId: launchExtras.critiqueSourceMessageId } : {}),
+      ...(launchExtras?.cloneFromBundleRef ? { cloneFromBundleRef: launchExtras.cloneFromBundleRef } : {}),
+      ...(launchExtras?.inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: launchExtras.inheritedAttachmentTurnIds } : {}),
+      ...(launchExtras?.promptDerived ? { promptDerived: true } : {}),
       ...(launchExtras?.continuation ? { continuation: launchExtras.continuation } : {}),
       ...(launchExtras?.continuationRequestId ? { continuationRequestId: launchExtras.continuationRequestId } : {}),
       ...(launchExtras?.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
@@ -408,8 +418,13 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     });
     if (parentSessionId) {
       const announceKey = roles?.racerC ? 'raceAnnounceStartedThree' : 'raceAnnounceStarted';
-      getChatRaceBridge().announceSystem(parentSessionId, translate(announceKey, { prompt: prompt.slice(0, 40) }));
-      getChatRaceBridge().autoTitleIfDefault(parentSessionId, prompt);
+      const displayPrompt = vm.prompt || prompt;
+      if (displayPrompt) {
+        getChatRaceBridge().announceSystem(parentSessionId, translate(announceKey, { prompt: displayPrompt.slice(0, 40) }));
+      }
+      if (!vm.promptDerived && prompt) {
+        getChatRaceBridge().autoTitleIfDefault(parentSessionId, prompt);
+      }
     }
     applyPulledViewModel(set, vm);
     set((s) => ({

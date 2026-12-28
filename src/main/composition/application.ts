@@ -29,7 +29,7 @@ import { WorktreeAppService, type WorktreeAppDeps } from '../app/worktreeApp';
 export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, Omit<SessionLifecycleDeps, 'sessions' | 'cron'> {
   sessions: UpdateSettingsDeps['sessions'] &
     SessionLifecycleDeps['sessions'] &
-    Pick<SessionQueryPort, 'list'> &
+    Pick<SessionQueryPort, 'list' | 'hasSession' | 'isArchived'> &
     SessionDispatchDeps['sessions'] &
     SkillProposalDeps['sessions'] &
     WorktreeAppDeps['sessions'] &
@@ -48,6 +48,8 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
   cronAttachRail?: SessionDispatchDeps['cronAttachRail'];
   cronHelpers?: CronAppDeps['cronHelpers'];
   trust?: RaceControlAppDeps['trust'];
+  /** V1 共享单例 sidecar bundle 存储端口（与 RaceManager 同实例）。 */
+  stagedStore?: RaceControlAppDeps['stagedStore'];
   sessionLink?: SessionLinkAppDeps['sessionLink'];
   prompts?: PromptAppDeps['prompts'];
 }
@@ -140,6 +142,8 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
   const raceControl = new RaceControlAppService({
     race: deps.race,
     trust: deps.trust,
+    sessions: deps.sessions,
+    stagedStore: deps.stagedStore,
     ...(canHandoff
       ? {
           handoff: {

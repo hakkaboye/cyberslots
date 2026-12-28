@@ -479,7 +479,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect((createPayload?.roles as Record<string, unknown>)?.preJudge).toBeTruthy();
   });
 
-  it('P1-3：defaults.defaultDesignateStrategy 在未启用选手 C 时自动收敛到可用策略，不落入 adoptC/preferC', async () => {
+  it('P1-3：defaults.defaultDesignateStrategy 在未启用选手 C 时提示重新选择策略并阻断发令（零静默回退）', async () => {
     useRemoteStore.setState({
       raceDefaults: {
         enableRacerC: false,
@@ -521,19 +521,16 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await new Promise((r) => setTimeout(r, 80));
     });
 
-    expect(host.textContent).toContain('采纳 A');
+    expect(host.textContent).toContain('请重新选择策略');
     expect(host.textContent).not.toContain('采纳 C');
-    type(host.querySelector('textarea')!, '测试默认值策略收敛');
+    type(host.querySelector('textarea')!, '测试默认值策略失效阻断');
     const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'))!;
-    click(submitBtn);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    expect(createPayload?.designateStrategy).toBe('adoptA');
+    expect(submitBtn.disabled).toBe(true);
+    expect(createPayload).toBeNull();
     spy.mockRestore();
   });
 
-  it('P1-3 & P2-4：克隆恢复 designateComment 且关闭选手 C 时自动收敛 preferC -> adoptA', async () => {
+  it('P1-3 & P2-4：克隆恢复 designateComment 且关闭选手 C 时提示重新选择策略（零静默回退）', async () => {
     useRemoteStore.setState({
       raceFireClone: {
         raceId: 'r-prev',
@@ -574,18 +571,33 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(strategyBtn?.className).not.toContain('border');
     expect(host.textContent).toContain('以 C 为准，结合其余');
 
-    // 取消勾选选手 C -> 策略立即收敛为 adoptA
+    // 取消勾选选手 C -> 策略失效提示重新选择，绝不静默回退 adoptA
     const racerCCheckbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(racerCCheckbox.checked).toBe(true);
     click(racerCCheckbox);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(host.textContent).toContain('采纳 A');
+    expect(host.textContent).toContain('请重新选择策略');
 
-    type(host.querySelector('textarea')!, '测试克隆关闭 C 策略收敛');
+    type(host.querySelector('textarea')!, '测试克隆关闭 C 策略需重选');
     const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'))!;
     expect(submitBtn.parentElement?.className).not.toContain('border-t');
+    expect(submitBtn.disabled).toBe(true);
+    // 手动重新选择「采纳 A」后可提交且保留 designateComment
+    click(strategyBtn!);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const adoptAOption = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.trim() === '采纳 A',
+    );
+    expect(adoptAOption).toBeDefined();
+    click(adoptAOption!);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(submitBtn.disabled).toBe(false);
     click(submitBtn);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 50));

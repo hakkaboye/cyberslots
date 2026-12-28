@@ -72,7 +72,7 @@ export default function RaceArtifactSheet({
       roleConfig?: RaceViewRoleConfig<string> | null;
     }
     const list: ArtifactTabItem[] = [];
-    if (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0) {
+    if (race.hasFinalPlan) {
       list.push({
         kind: 'finalPlan',
         label: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
@@ -108,6 +108,13 @@ export default function RaceArtifactSheet({
       list.push({
         kind: 'contextSeed',
         label: race.contextSeedCount ? t('raceSeedReadback', { n: race.contextSeedCount }) : t('raceContextSeedTab'),
+        roleConfig: null,
+      });
+    }
+    if (race.hasStagedContext) {
+      list.push({
+        kind: 'stagedContext',
+        label: t('raceStagedContextTab'),
         roleConfig: null,
       });
     }

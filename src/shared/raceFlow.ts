@@ -27,6 +27,10 @@ export interface RaceFlowLoopEdge {
   readonly to: number;
 }
 
+export type RaceContextChannel = 'planning-snapshot' | 'staged-block';
+export type RaceDefaultSeedPolicy = 'planning-user-only' | 'staged-auto';
+export type RaceEmptyPromptBasis = 'sourcePlan' | 'checkedContext' | 'hostChanges';
+
 export interface RaceFlowSpec {
   readonly mode: RaceWorkflowMode;
   readonly entryStage: Exclude<RaceStage, 'config' | 'done'>;
@@ -41,6 +45,14 @@ export interface RaceFlowSpec {
   readonly participatesInPlanning: boolean;
   readonly participatesInBuilding: boolean;
   readonly participatesInAuditing: boolean;
+  /** 需求与背景上下文运送通道（规划模式走原生快照，分阶段模式走第三人称参考数据块）。 */
+  readonly contextChannel: RaceContextChannel;
+  /** 是否接收源方案/草案输入（plan_only critique / build_audit 实施方案）。 */
+  readonly acceptsSourcePlan: boolean;
+  /** 默认历史摘录隔离策略。 */
+  readonly defaultSeedPolicy: RaceDefaultSeedPolicy;
+  /** 允许主框 prompt 留空时的合法替代需求依据。 */
+  readonly emptyPromptBasis: readonly RaceEmptyPromptBasis[];
 }
 
 /** 赛马 4 档工作流声明式真源。 */
@@ -57,6 +69,10 @@ export const RACE_FLOW_SPECS: Readonly<Record<RaceWorkflowMode, RaceFlowSpec>> =
     participatesInPlanning: true,
     participatesInBuilding: true,
     participatesInAuditing: true,
+    contextChannel: 'planning-snapshot',
+    acceptsSourcePlan: true,
+    defaultSeedPolicy: 'planning-user-only',
+    emptyPromptBasis: ['sourcePlan', 'checkedContext'],
   },
   plan_only: {
     mode: 'plan_only',
@@ -68,6 +84,10 @@ export const RACE_FLOW_SPECS: Readonly<Record<RaceWorkflowMode, RaceFlowSpec>> =
     participatesInPlanning: true,
     participatesInBuilding: false,
     participatesInAuditing: false,
+    contextChannel: 'planning-snapshot',
+    acceptsSourcePlan: true,
+    defaultSeedPolicy: 'planning-user-only',
+    emptyPromptBasis: ['sourcePlan', 'checkedContext'],
   },
   build_audit: {
     mode: 'build_audit',
@@ -81,6 +101,10 @@ export const RACE_FLOW_SPECS: Readonly<Record<RaceWorkflowMode, RaceFlowSpec>> =
     participatesInPlanning: false,
     participatesInBuilding: true,
     participatesInAuditing: true,
+    contextChannel: 'staged-block',
+    acceptsSourcePlan: true,
+    defaultSeedPolicy: 'staged-auto',
+    emptyPromptBasis: ['sourcePlan', 'checkedContext'],
   },
   audit_repair: {
     mode: 'audit_repair',
@@ -94,6 +118,10 @@ export const RACE_FLOW_SPECS: Readonly<Record<RaceWorkflowMode, RaceFlowSpec>> =
     participatesInPlanning: false,
     participatesInBuilding: true,
     participatesInAuditing: true,
+    contextChannel: 'staged-block',
+    acceptsSourcePlan: false,
+    defaultSeedPolicy: 'staged-auto',
+    emptyPromptBasis: ['checkedContext', 'hostChanges'],
   },
 };
 

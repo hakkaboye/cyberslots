@@ -10,6 +10,7 @@ import type { RaceRuntimeState, RaceTransition, RaceTransitionResult } from '@sh
 import { L } from '../i18n';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { planPrompt, rebuttalPrompt, taskWithRaceContext, withGuard } from './racePrompts';
+import { resolvePlanningAttachmentsSafe } from './raceStagedInputSupport';
 import { currentRacerRetryToken, isCurrentRacerRetryToken } from './raceRoleSupport';
 import type { RoleTurnRunner } from './RoleTurnRunner';
 
@@ -172,8 +173,9 @@ export async function runRacePlanningStage(
   ctx.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
   const myGen = ctx.generationOf(g.id);
   const racers = ctx.racersOf(g);
+  const safeAttachments = resolvePlanningAttachmentsSafe(ctx.host, g);
   const failures = await settleRaceRacerTurns(
-    racers.map((r) => runRaceRacerLane(ctx, g, r, 'planning', ctx.planKeyOf(r), continuePromptText, g.attachments, myGen)),
+    racers.map((r) => runRaceRacerLane(ctx, g, r, 'planning', ctx.planKeyOf(r), continuePromptText, safeAttachments, myGen)),
   );
   if (ctx.stale(g, myGen) || g.stage !== 'planning') return;
   if (!ctx.stageComplete(g, 'plan')) {

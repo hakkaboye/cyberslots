@@ -159,6 +159,7 @@ describe('raceResultReport · deliveryKind × auditStatus 正交徽标与汇报�
       isPlanOnly: true,
       showVersion: true,
       overridden: false,
+      titleKind: 'plan_only',
       auditBadgeKind: 'none',
       deliveryBadgeKind: 'plan_finalized',
     });
@@ -212,5 +213,73 @@ describe('raceResultReport · deliveryKind × auditStatus 正交徽标与汇报�
     expect(reportZh).toContain('全部边界已验证通过。');
     expect(reportZh).not.toContain('undefined');
     expect(reportZh).not.toContain('v0');
+  });
+
+  it('build_audit 无 finalPlan（deliveryKind=code, version=0）titleKind 为 audit；有方案时保持 final_plan，并透传 promptDerived', () => {
+    const routeB = buildRaceResultDeliveryFromGroup(
+      {
+        mode: 'build_audit',
+        promptDerived: true,
+        finalPlanVersion: 0,
+        repairRound: 0,
+        delivered: true,
+        audit: { passed: true, issues: [], body: 'ok' },
+      },
+      { delivered: true },
+    );
+    expect(routeB.deliveryKind).toBe('code');
+    expect(routeB.promptDerived).toBe(true);
+    expect(resolveRaceResultCardBadges(routeB).titleKind).toBe('audit');
+
+    const routeA = buildRaceResultDeliveryFromGroup(
+      {
+        mode: 'build_audit',
+        finalPlan: '## 方案',
+        finalPlanVersion: 1,
+        repairRound: 0,
+        delivered: true,
+        audit: { passed: true, issues: [], body: 'ok' },
+      },
+      { delivered: true },
+    );
+    expect(routeA.promptDerived).toBeUndefined();
+    expect(resolveRaceResultCardBadges(routeA).titleKind).toBe('final_plan');
+  });
+
+  it('产出方案前中止的 full / plan_only（version=1 但无 finalPlan）隐藏 v1 且 full 不显示 Final plan', () => {
+    const abortedFull = buildRaceResultDeliveryFromGroup(
+      {
+        mode: 'full',
+        finalPlanVersion: 1,
+        repairRound: 0,
+        delivered: false,
+      },
+      { delivered: false, overridden: false },
+    );
+    expect(resolveRaceResultCardBadges(abortedFull)).toMatchObject({
+      isPlanOnly: false,
+      showVersion: false,
+      titleKind: 'audit',
+      auditBadgeKind: 'none',
+      deliveryBadgeKind: 'not_delivered',
+    });
+
+    const abortedPlanOnly = buildRaceResultDeliveryFromGroup(
+      {
+        mode: 'plan_only',
+        finalPlan: '   ',
+        finalPlanVersion: 1,
+        repairRound: 0,
+        delivered: false,
+      },
+      { delivered: false, overridden: false },
+    );
+    expect(resolveRaceResultCardBadges(abortedPlanOnly)).toMatchObject({
+      isPlanOnly: true,
+      showVersion: false,
+      titleKind: 'plan_only',
+      auditBadgeKind: 'none',
+      deliveryBadgeKind: 'plan_not_finalized',
+    });
   });
 });

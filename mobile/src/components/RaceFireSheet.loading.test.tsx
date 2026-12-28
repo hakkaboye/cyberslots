@@ -156,8 +156,8 @@ describe('RaceFireSheet 加载中状态隔离', () => {
     expect(host.textContent).toContain('标准模式');
     expect(host.textContent).toContain('极简模式');
 
-    // 底部按钮恢复为可用状态「发起赛马」
-    expect(submitBtn?.disabled).toBe(false);
+    // 底部按钮加载完成后文案恢复为「发令 ▶」（空输入声明式准入仍保持禁用）
+    expect(submitBtn?.disabled).toBe(true);
     expect(submitBtn?.textContent).toContain('发令 ▶');
   });
 });

@@ -146,7 +146,7 @@ describe("赛马角色会话的宿主家族挂接", () => {
   it("快照模式任务书只带独立设计导语，不重复拼接赛事回看摘录", async () => {
     const { host, prompts } = makeHost();
     const orchestrator = new RaceOrchestrator(host);
-    await createAndSettle(orchestrator, { ...createReq("host-1"), id: "race-ctx", contextSnapshotId: "race-ctx", contextSeed: "HOST_DIGEST_MUST_NOT_REPEAT" });
+    await createAndSettle(orchestrator, { ...createReq("host-1"), id: "race-ctx", contextSnapshotId: "race-ctx", contextSeed: "HOST_DIGEST_MUST_NOT_REPEAT" } as import('@shared/race').PreparedRaceCreateRequest);
     expect(prompts.length).toBeGreaterThan(0);
     expect(prompts.every((text) => text.includes("前序对话已通过独立历史会话注入"))).toBe(true);
     expect(prompts.every((text) => !text.includes("HOST_DIGEST_MUST_NOT_REPEAT"))).toBe(true);

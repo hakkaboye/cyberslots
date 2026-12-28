@@ -31,6 +31,8 @@ import {
   parseRepairDecision,
   withGuard,
 } from './racePrompts';
+import { countPendingConfirmItems } from '@shared/raceRequirementContext';
+import { computeAuditSpecHash, resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import {
   buildRepairRollbackTransition,
   collectBuilderHandoffContext,
@@ -86,9 +88,39 @@ export interface RunSteerableTurnParams {
   initialPrompt: string;
   retryPrompt: string;
   myGen: number;
+  initialAttachments?: string[];
   echoMessageId?: string;
   onFirstDispatchBlocked?: () => void;
   onFirstDispatched?: () => void;
+}
+
+function resolveRoleManifestAttachments(
+  host: RaceSessionHost,
+  g: RaceGroup,
+  role: RaceRole,
+  sessionId: string,
+  specHash: string,
+): { attachments?: string[]; shouldAck: boolean } {
+  const manifest = g.attachmentManifest;
+  if (!manifest?.length || !host.resolveStagedAttachmentPath) {
+    return { shouldAck: false };
+  }
+  const prev = g.roleDeliveredSpecs?.[role];
+  if (prev && prev.sessionId === sessionId && prev.specHash === specHash && prev.attachmentsDelivered) {
+    return { shouldAck: false };
+  }
+  const paths: string[] = [];
+  for (const item of manifest) {
+    const resolved = host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
+    if (!resolved) {
+      throw new Error('invalid_params: race_attachment_missing');
+    }
+    paths.push(resolved);
+  }
+  return {
+    attachments: paths.length ? paths : undefined,
+    shouldAck: paths.length > 0,
+  };
 }
 
 /** 执行可介入角色（builder/auditor）回合，并在回合收笔或显式打断接管时消化 `queued_after_turn` 队列。 */
@@ -98,7 +130,9 @@ export async function executeSteerableTurn(
 ): Promise<string> {
   const { g, role, stage, sessionId, cfg, retryPrompt, myGen } = params;
   let promptText = params.initialPrompt;
-  let attachments: string[] | undefined;
+  let attachments: string[] | undefined = params.initialAttachments?.length
+    ? params.initialAttachments
+    : undefined;
   let echoId = params.echoMessageId;
   let isFirst = true;
   let activeQueued: RacePendingSteer[] | undefined;
@@ -208,7 +242,20 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
     builderId = await ctx.ensureRole(g, 'builder');
     if (ctx.stageAborted(g, myGen, 'building')) return;
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
-    const resuming = g.buildingStartedFor === builderId;
+    const cfg = g.roles.builder;
+    const bundle = ctx.host.readStagedBundle?.(g.id);
+    const reqSpec = resolveRaceRequirementSpec(g, bundle);
+    const specHash = computeAuditSpecHash(g);
+    const hasStagedOrManifest = Boolean(g.stagedBundleRef || g.attachmentManifest?.length);
+    const prevBuilderAck = g.roleDeliveredSpecs?.builder;
+    const hasManifestAttachments = Boolean(g.attachmentManifest?.length);
+    const ackMatches = Boolean(
+      prevBuilderAck &&
+        prevBuilderAck.sessionId === builderId &&
+        prevBuilderAck.specHash === specHash &&
+        (!hasManifestAttachments || prevBuilderAck.attachmentsDelivered),
+    );
+    const resuming = g.buildingStartedFor === builderId && (!hasStagedOrManifest || ackMatches);
     const handoff = resuming
       ? undefined
       : await collectBuilderHandoffContext(ctx.host, g, builderId, 'building', myGen, (grp, gen) =>
@@ -216,7 +263,20 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
         );
     if (ctx.stageAborted(g, myGen, 'building')) return;
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
-    const cfg = g.roles.builder;
+    const manifestAtt = resuming
+      ? { shouldAck: false as const }
+      : resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
+    const effectiveHandoff = resuming
+      ? undefined
+      : {
+          ...(handoff ?? {}),
+          ...(reqSpec.supplement && reqSpec.finalPlan ? { supplement: reqSpec.supplement } : {}),
+          ...(reqSpec.stagedBlock ? { stagedContextBlock: reqSpec.stagedBlock } : {}),
+          ...(countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0
+            ? { hasPendingConfirm: true }
+            : {}),
+        };
+    const buildSpecBody = reqSpec.finalPlan ?? reqSpec.supplement ?? '';
     ctx.commitTransition(g, { type: 'building.markStarted', sessionId: builderId }, { generation: myGen });
     const turnPromise = executeSteerableTurn(ctx, {
       g,
@@ -224,9 +284,31 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
       stage: 'building',
       sessionId: builderId,
       cfg,
-      initialPrompt: resuming ? continueBuildPrompt() : builderPrompt(g.finalPlan ?? '', handoff),
+      initialPrompt: resuming ? continueBuildPrompt() : builderPrompt(buildSpecBody, effectiveHandoff),
       retryPrompt: continueBuildPrompt(),
+      initialAttachments: manifestAtt.attachments,
       myGen,
+      onFirstDispatched: () => {
+        if (!resuming) {
+          const alreadyDelivered = Boolean(
+            prevBuilderAck &&
+              prevBuilderAck.sessionId === builderId &&
+              prevBuilderAck.specHash === specHash &&
+              prevBuilderAck.attachmentsDelivered,
+          );
+          ctx.commitTransition(
+            g,
+            {
+              type: 'role.ackSpecDelivered',
+              role: 'builder',
+              sessionId: builderId,
+              specHash,
+              attachmentsDelivered: Boolean(manifestAtt.shouldAck || alreadyDelivered),
+            },
+            { generation: myGen },
+          );
+        }
+      },
       onFirstDispatchBlocked: () => {
         if (!resuming) {
           ctx.commitTransition(g, { type: 'building.rollbackStarted', sessionId: builderId }, { persist: false, emit: false });
@@ -291,7 +373,15 @@ export async function executeRaceRepairTurn(
     }
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const echoId = ctx.nextId();
-    const resuming = entry.builderStartedFor === builderId && entry.decision !== 'reject_all';
+    const cfg = g.roles.builder;
+    const specHash = computeAuditSpecHash(g);
+    const hasStagedOrManifest = Boolean(g.stagedBundleRef || g.attachmentManifest?.length);
+    const prevBuilderAck = g.roleDeliveredSpecs?.builder;
+    const roundAccepted = entry.builderAcceptedFor === builderId;
+    const resuming =
+      entry.builderStartedFor === builderId &&
+      entry.decision !== 'reject_all' &&
+      (!hasStagedOrManifest || roundAccepted);
     const { stale, needsPlanHandoff, promptText } = await prepareRepairTurnPrompt(
       { host: ctx.host, stale: (grp, gen) => ctx.repairAborted(grp, gen) },
       g,
@@ -299,12 +389,15 @@ export async function executeRaceRepairTurn(
       builderId,
       resuming,
       myGen,
+      hasStagedOrManifest && !roundAccepted,
     );
     if (stale || ctx.repairAborted(g, myGen)) {
       return { rejectedAll: false, skipped: true };
     }
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
-    const cfg = g.roles.builder;
+    const manifestAtt = resuming
+      ? { shouldAck: false as const }
+      : resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
     ctx.commitTransition(
       g,
       {
@@ -324,6 +417,7 @@ export async function executeRaceRepairTurn(
       cfg,
       initialPrompt: promptText,
       retryPrompt: continueBuildPrompt(),
+      initialAttachments: manifestAtt.attachments,
       myGen,
       echoMessageId: echoId,
       onFirstDispatched: () => {
@@ -332,6 +426,25 @@ export async function executeRaceRepairTurn(
           { type: 'repair.ackReconciledPrompt', round, builderSessionId: builderId },
           { generation: myGen },
         );
+        if (!resuming) {
+          const alreadyDelivered = Boolean(
+            prevBuilderAck &&
+              prevBuilderAck.sessionId === builderId &&
+              prevBuilderAck.specHash === specHash &&
+              prevBuilderAck.attachmentsDelivered,
+          );
+          ctx.commitTransition(
+            g,
+            {
+              type: 'role.ackSpecDelivered',
+              role: 'builder',
+              sessionId: builderId,
+              specHash,
+              attachmentsDelivered: Boolean(manifestAtt.shouldAck || alreadyDelivered),
+            },
+            { generation: myGen },
+          );
+        }
       },
       onFirstDispatchBlocked: () => {
         const rollback = buildRepairRollbackTransition({

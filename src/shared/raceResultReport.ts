@@ -46,10 +46,13 @@ export type RaceResultDeliveryBadgeKind =
   | 'reopened'
   | 'not_delivered';
 
+export type RaceResultTitleKind = 'plan_only' | 'audit' | 'final_plan';
+
 export interface ResolvedRaceResultCardBadges {
   readonly isPlanOnly: boolean;
   readonly showVersion: boolean;
   readonly overridden: boolean;
+  readonly titleKind: RaceResultTitleKind;
   readonly auditBadgeKind: RaceResultAuditBadgeKind;
   readonly deliveryBadgeKind: RaceResultDeliveryBadgeKind;
 }
@@ -64,11 +67,13 @@ export interface RaceResultOverriddenLike {
 
 export interface RaceResultCardBadgesInput extends RaceResultOverriddenLike {
   version: number;
+  finalPlan?: string;
   reopened?: boolean;
 }
 
 export interface RaceResultDeliverySource {
   mode?: RaceWorkflowMode;
+  promptDerived?: boolean;
   finalPlan?: string;
   finalPlanVersion: number;
   repairRound: number;
@@ -121,6 +126,7 @@ export function buildRaceResultDeliveryFromGroup(
   const overridden = opts?.overridden ?? Boolean(g.auditOverridden);
   const reopened = opts?.reopened ?? false;
   return {
+    ...(g.promptDerived ? { promptDerived: true } : {}),
     ...(finalPlan !== undefined ? { finalPlan } : {}),
     version: g.finalPlanVersion,
     delivered,
@@ -165,7 +171,8 @@ export function isRaceResultOverridden(r: RaceResultOverriddenLike): boolean {
 /** 双端结果卡徽标与显隐的唯一真源（桌面 `RaceResultDivider` 与手机 `MessageBubble` 共用）。 */
 export function resolveRaceResultCardBadges(r: RaceResultCardBadgesInput): ResolvedRaceResultCardBadges {
   const isPlanOnly = r.deliveryKind === 'plan';
-  const showVersion = r.version > 0;
+  const hasFinalPlan = Boolean(r.finalPlan?.trim());
+  const showVersion = r.version > 0 && hasFinalPlan;
   const overridden = isRaceResultOverridden(r);
   const auditBadgeKind: RaceResultAuditBadgeKind =
     isPlanOnly || r.auditStatus === 'not_run' ? 'none' : r.auditPassed ? 'passed' : 'failed';
@@ -181,10 +188,16 @@ export function resolveRaceResultCardBadges(r: RaceResultCardBadgesInput): Resol
   } else {
     deliveryBadgeKind = 'not_delivered';
   }
+  const titleKind: RaceResultTitleKind = isPlanOnly
+    ? 'plan_only'
+    : hasFinalPlan
+      ? 'final_plan'
+      : 'audit';
   return {
     isPlanOnly,
     showVersion,
     overridden,
+    titleKind,
     auditBadgeKind,
     deliveryBadgeKind,
   };

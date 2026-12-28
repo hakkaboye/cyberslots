@@ -143,6 +143,13 @@ export function getMobileRaceArtifactEntries(
       icon: '📋',
     });
   }
+  if (race.hasStagedContext) {
+    entries.push({
+      kind: 'stagedContext',
+      title: t('raceStagedContextTab'),
+      icon: '📋',
+    });
+  }
   return entries;
 }
 
@@ -166,6 +173,7 @@ export function artifactRoleOf(kind: RemoteRaceArtifactKind): RaceRole | undefin
       return 'preJudge';
     case 'sourcePlan':
     case 'contextSeed':
+    case 'stagedContext':
       return undefined;
   }
 }

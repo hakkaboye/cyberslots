@@ -1,6 +1,6 @@
 import { raceCommandAllowed } from '@shared/raceMachine';
 import {
-  type RaceCreateRequest,
+  type PreparedRaceCreateRequest,
   type RaceGroup,
   type RacePreJudgeMode,
   type RaceReopenOptions,
@@ -16,6 +16,8 @@ import {
   strategyTargetRacer,
   validateDesignateStrategy,
 } from '@shared/race';
+import { countPendingConfirmItems, evaluateRaceLaunchReadiness } from '@shared/raceRequirementContext';
+import { resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import { raceRoleConfigOf } from '@shared/raceRoleState';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { preJudgeModeHasRole } from '@shared/raceSpec';
@@ -329,7 +331,7 @@ export function isRoleValidForReopen(role: RaceRole): boolean {
 /** 建场前置校验：同宿主活跃冲突 + 模式输入门 + 同工作区写冲突（build_audit）+ designateStrategy 合法性。 */
 export function validateRaceCreatePreconditions(
   groups: ReadonlyMap<string, RaceGroup>,
-  req: RaceCreateRequest,
+  req: PreparedRaceCreateRequest,
 ): void {
   if (req.parentSessionId) {
     for (const existing of groups.values()) {
@@ -340,14 +342,28 @@ export function validateRaceCreatePreconditions(
   }
   const mode = resolveRaceWorkflowMode(req.mode);
   const spec = raceFlowSpec(mode);
+  const trimmedSource = req.sourcePlan?.trim() || undefined;
+  const checkedContextCount =
+    req.stagedTurnCount ??
+    (req.contextRecipe && req.contextRecipe.mode !== 'none' ? req.contextRecipe.includedIds.length : 0);
+  const readiness = evaluateRaceLaunchReadiness(mode, {
+    prompt: req.prompt,
+    sourcePlan: trimmedSource,
+    checkedContextCount,
+    hostChanges:
+      req.preparedHostChanges !== undefined
+        ? { ready: true, hasChanges: req.preparedHostChanges }
+        : undefined,
+  });
   if (mode === 'build_audit') {
-    const textPlan = (req.sourcePlan ?? req.prompt ?? '').trim();
-    if (!textPlan) {
+    if (!readiness.canSubmit) {
       throw new Error('invalid_params: build_audit requires non-empty plan');
     }
-    const problems = req.continuation ? finalPlanProblems(textPlan) : directBuildPlanProblems(textPlan);
-    if (problems.length > 0) {
-      throw new Error(`invalid_params: ${problems.join('; ')}`);
+    if (trimmedSource) {
+      const problems = req.continuation ? finalPlanProblems(trimmedSource) : directBuildPlanProblems(trimmedSource);
+      if (problems.length > 0) {
+        throw new Error(`invalid_params: ${problems.join('; ')}`);
+      }
     }
     if (!req.forceConcurrentWrite && hasSameCwdWriteConflict(groups, req.id ?? '', req.cwd)) {
       throw new Error('race_cwd_write_conflict');
@@ -359,7 +375,7 @@ export function validateRaceCreatePreconditions(
       req.designateStrategy,
       {
         hasRacerC: Boolean(req.roles?.racerC),
-        hasSourcePlan: Boolean(req.sourcePlan?.trim()),
+        hasSourcePlan: Boolean(trimmedSource),
       },
     );
     if (!designateCheck.ok) {
@@ -481,10 +497,13 @@ export async function prepareRepairTurnPrompt(
   builderId: string,
   resuming: boolean,
   myGen: number,
+  forceFirstTurn = false,
 ): Promise<{ stale: boolean; needsPlanHandoff: boolean; promptText: string }> {
-  const finalPlan = g.finalPlan?.trim() ? g.finalPlan : undefined;
+  const bundle = deps.host.readStagedBundle?.(g.id);
+  const reqSpec = resolveRaceRequirementSpec(g, bundle);
+  const finalPlan = reqSpec.finalPlan;
   const cleanRedo = Boolean(g.cleanRedo);
-  const firstTurnForBuilder = !resuming && !g.builderPlanSessions?.includes(builderId);
+  const firstTurnForBuilder = !resuming && (forceFirstTurn || !g.builderPlanSessions?.includes(builderId));
   const needsPlanHandoff = firstTurnForBuilder && Boolean(finalPlan);
   const handoff =
     needsPlanHandoff || cleanRedo || firstTurnForBuilder
@@ -498,7 +517,9 @@ export async function prepareRepairTurnPrompt(
     ...(hasAuditBody(triggerAudit.body) ? { auditBody: triggerAudit.body } : {}),
     ...(triggerAudit.issuesTruncated ? { issuesTruncated: true } : {}),
   };
-  const taskPrompt = !finalPlan && firstTurnForBuilder ? g.prompt : undefined;
+  const taskPrompt = !finalPlan && firstTurnForBuilder ? reqSpec.supplement : undefined;
+  const hasPendingConfirm =
+    countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0;
   const promptText = resuming
     ? entry.triggerReconciledPending
       ? continueRepairAfterReconcilePrompt(triggerAudit.issues, auditMeta)
@@ -512,6 +533,9 @@ export async function prepareRepairTurnPrompt(
               ...(!cleanRedo && handoff?.changesDigest ? { changesDigest: handoff.changesDigest } : {}),
               ...(handoff ? { handoff } : {}),
             }),
+        ...(firstTurnForBuilder && reqSpec.supplement && finalPlan ? { supplement: reqSpec.supplement } : {}),
+        ...(firstTurnForBuilder && reqSpec.stagedBlock ? { stagedContextBlock: reqSpec.stagedBlock } : {}),
+        ...(hasPendingConfirm ? { hasPendingConfirm: true } : {}),
         ...auditMeta,
       });
   return { stale: false, needsPlanHandoff, promptText };

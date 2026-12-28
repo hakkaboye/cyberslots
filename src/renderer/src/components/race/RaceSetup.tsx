@@ -39,7 +39,6 @@ import { useRaceLaunchController } from '@shared-ui/hooks/useRaceLaunchControlle
 import {
   isRaceCwdConflictError,
   isRaceHostConflictError,
-  normalizeDesignateStrategy,
 } from '@shared/raceM3Ui';
 import { CwdWriteConflictStrip } from './RaceM3Controls';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
@@ -52,6 +51,8 @@ import {
 import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
 import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
+import { useChangedFiles } from '../workspace/useChangedFiles';
+import { RaceSourcePlanBar } from './RaceSourcePlanBar';
 import { useChatStore } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -93,6 +94,25 @@ const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
 
 /** 摘录（contextSeed）状态机与增删改收归 `@shared-ui/hooks/useRaceSeedController`。 */
 const EMPTY_SEED_MESSAGES: readonly SeedSourceMessage[] = [];
+const IDLE_HOST_CHANGES = { ready: false, hasChanges: false } as const;
+
+/** 条件挂载的只读变更探针：仅在弹窗打开且存在真实会话 id 时调用 `useChangedFiles`，避免关闭期发空 IPC。 */
+function RaceHostChangesProbe({
+  sessionId,
+  onChange,
+}: {
+  sessionId: string;
+  onChange: (next: { ready: boolean; hasChanges: boolean }) => void;
+}): null {
+  const result = useChangedFiles(sessionId);
+  useEffect(() => {
+    onChange({
+      ready: !result.loading,
+      hasChanges: result.entries.some((e) => e.gitState !== 'committed' && e.confidence !== 'suspected'),
+    });
+  }, [onChange, result.entries, result.loading]);
+  return null;
+}
 
 export default function RaceSetup(): JSX.Element | null {
   const t = useT();
@@ -120,12 +140,19 @@ export default function RaceSetup(): JSX.Element | null {
     reconcileConcreteDrafts,
   } = useEngineRoleSelection({ enabled: open, engines: watchedEngines });
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const [sourcePlanExpanded, setSourcePlanExpanded] = useState(false);
+  const [hostChanges, setHostChanges] = useState<{ ready: boolean; hasChanges: boolean }>(IDLE_HOST_CHANGES);
+  const probeSessionId = open && activeMeta?.id ? activeMeta.id : undefined;
+  useEffect(() => {
+    if (!probeSessionId) setHostChanges(IDLE_HOST_CHANGES);
+  }, [probeSessionId]);
   const {
     withContext,
     setWithContext,
     seedItems,
     seedMode,
     setSeedMode,
+    checkedTurnIds,
     onToggleSeedItem,
     onEditSeedItem,
     onToggleAllSeedItems,
@@ -135,6 +162,7 @@ export default function RaceSetup(): JSX.Element | null {
     sourceMessages: parentMessages ?? EMPTY_SEED_MESSAGES,
     lang,
     prompt,
+    workflowMode: launch.mode,
   });
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
@@ -203,22 +231,19 @@ export default function RaceSetup(): JSX.Element | null {
         ? {
             mode: cloneSource.mode,
             sourcePlan: cloneSource.sourcePlan,
+            cloneFromBundleRef: cloneSource.cloneFromBundleRef,
+            cloneHasTextBasis: cloneSource.cloneHasTextBasis,
+            promptDerived: cloneSource.promptDerived,
           }
         : null;
     launch.resetFromPrefill(mergedPrefill);
+    setSourcePlanExpanded(false);
     const nextIncludeC = cloneSource ? cloneSource.includeC : (raceDefaults?.enableRacerC ?? false);
     const nextPreJudgeMode = cloneSource ? cloneSource.preJudgeMode : (raceDefaults?.defaultPreJudgeMode ?? 'off');
     const rawStrategy = cloneSource ? cloneSource.designateStrategy : raceDefaults?.defaultDesignateStrategy;
-    const prefillHasSourcePlan = Boolean(mergedPrefill?.sourcePlan?.trim() && mergedPrefill?.mode !== 'build_audit');
-    const nextStrategy = rawStrategy || nextPreJudgeMode === 'designate'
-      ? normalizeDesignateStrategy(rawStrategy, {
-          hasRacerC: nextIncludeC,
-          hasSourcePlan: prefillHasSourcePlan,
-        })
-      : undefined;
     setIncludeC(nextIncludeC);
     setPreJudgeMode(nextPreJudgeMode);
-    setDesignateStrategy(nextStrategy);
+    setDesignateStrategy(rawStrategy);
     setDesignateComment(cloneSource?.designateComment ?? '');
     setMaxRepairRounds(
       cloneSource
@@ -352,7 +377,19 @@ export default function RaceSetup(): JSX.Element | null {
 
   const fire = async (forceConcurrentWrite = false): Promise<void> => {
     const text = prompt.trim();
-    if (!launch.canSubmit({ prompt: text, preJudgeMode, designateStrategy: convergedDesignateStrategy, busy: starting })) return;
+    if (
+      !launch.canSubmit({
+        prompt: text,
+        preJudgeMode,
+        designateStrategy: convergedDesignateStrategy,
+        checkedContextCount: checkedTurnIds.length,
+        hostChanges,
+        hasCwd: Boolean(cwd || activeMeta?.id),
+        busy: starting,
+      })
+    ) {
+      return;
+    }
     setStarting(true);
     try {
       const cfg = Object.fromEntries(
@@ -388,9 +425,16 @@ export default function RaceSetup(): JSX.Element | null {
             if (parentMessages[j]!.kind === 'user') {
               const turnUserId = parentMessages[j]!.id;
               const prevStrip = contextRecipe.stripAssistantIds ?? [];
-              if (!prevStrip.includes(turnUserId)) {
-                contextRecipe = { ...contextRecipe, stripAssistantIds: [...prevStrip, turnUserId] };
-              }
+              const nextInclude = contextRecipe.includeAssistantIds?.filter((id) => id !== turnUserId);
+              const nextDefaultStrip = contextRecipe.defaultStrippedIds?.filter((id) => id !== turnUserId);
+              contextRecipe = {
+                ...contextRecipe,
+                ...(prevStrip.includes(turnUserId) ? {} : { stripAssistantIds: [...prevStrip, turnUserId] }),
+                ...(nextInclude && nextInclude.length ? { includeAssistantIds: nextInclude } : { includeAssistantIds: undefined }),
+                ...(nextDefaultStrip && nextDefaultStrip.length ? { defaultStrippedIds: nextDefaultStrip } : { defaultStrippedIds: undefined }),
+              };
+              if (!contextRecipe.includeAssistantIds) delete contextRecipe.includeAssistantIds;
+              if (!contextRecipe.defaultStrippedIds) delete contextRecipe.defaultStrippedIds;
               break;
             }
           }
@@ -552,20 +596,44 @@ export default function RaceSetup(): JSX.Element | null {
             className="no-scrollbar mb-2 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
           />
           {launch.showSourcePlanInput && (
-            <div className="mb-2.5">
-              <div className="mb-1 text-[11.5px] font-medium text-ink-soft">
-                {launch.requiresSourcePlan ? t('raceSourcePlanRequiredLabel') : t('raceSourcePlanCritiqueLabel')}
-              </div>
-              <textarea
-                data-testid="race-setup-source-plan"
-                value={launch.sourcePlan}
-                onChange={(e) => launch.setSourcePlan(e.target.value)}
-                placeholder={
-                  launch.requiresSourcePlan ? t('raceSourcePlanBuildPlaceholder') : t('raceSourcePlanPlaceholder')
-                }
-                rows={4}
-                className="no-scrollbar w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
-              />
+            <div className="mb-2.5 space-y-1.5 px-3">
+              {launch.hasSourcePlan && (
+                <RaceSourcePlanBar
+                  label={
+                    launch.mode === 'build_audit'
+                      ? t('raceSourcePlanBuildLabel')
+                      : t('raceSourcePlanCritiqueLabel')
+                  }
+                  summary={`${launch.sourcePlan.trim().slice(0, 48)}${launch.sourcePlan.trim().length > 48 ? '…' : ''}`}
+                  expanded={sourcePlanExpanded}
+                  body={launch.sourcePlan}
+                  onToggleExpand={() => setSourcePlanExpanded((v) => !v)}
+                  onRemove={() => launch.setSourcePlan('')}
+                />
+              )}
+              {(!launch.hasSourcePlan || sourcePlanExpanded) && (
+                <div>
+                  {!launch.hasSourcePlan && (
+                    <div className="mb-1 text-[11.5px] font-medium text-ink-soft">
+                      {launch.mode === 'build_audit'
+                        ? t('raceSourcePlanBuildLabel')
+                        : t('raceSourcePlanCritiqueLabel')}
+                    </div>
+                  )}
+                  <textarea
+                    data-testid="race-setup-source-plan"
+                    value={launch.sourcePlan}
+                    onChange={(e) => launch.setSourcePlan(e.target.value)}
+                    placeholder={
+                      launch.mode === 'build_audit'
+                        ? t('raceSourcePlanBuildPlaceholder')
+                        : t('raceSourcePlanPlaceholder')
+                    }
+                    rows={4}
+                    className="no-scrollbar w-full resize-y rounded-lg bg-bg-panel/75 px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:bg-bg-panel"
+                  />
+                </div>
+              )}
             </div>
           )}
           {cloneSource && (
@@ -609,13 +677,7 @@ export default function RaceSetup(): JSX.Element | null {
               type="checkbox"
               checked={includeC}
               onChange={(e) => {
-                const checked = e.target.checked;
-                setIncludeC(checked);
-                if (!checked) {
-                  setDesignateStrategy((prev) =>
-                    prev ? normalizeDesignateStrategy(prev, { hasRacerC: false, hasSourcePlan: launch.hasSourcePlan }) : prev,
-                  );
-                }
+                setIncludeC(e.target.checked);
               }}
             />
             {t('raceEnableRacerC')}
@@ -661,15 +723,19 @@ export default function RaceSetup(): JSX.Element | null {
         </div>
         )}
 
-        {launch.participatesInPlanning && hasUserMessages && seedItems.length > 0 && (
+        {hasUserMessages && seedItems.length > 0 && (
           <ContextSeedEditor
             key={seedEditorKey}
             items={seedItems}
             enabled={withContext}
-            recipients={seedReceiverRoles({
-              racerC: includeC,
-              preJudge: launch.showPreJudgeSection && (preJudgeMode === 'suggest' || preJudgeMode === 'auto'),
-            })}
+            recipients={
+              launch.participatesInPlanning
+                ? seedReceiverRoles({
+                    racerC: includeC,
+                    preJudge: launch.showPreJudgeSection && (preJudgeMode === 'suggest' || preJudgeMode === 'auto'),
+                  })
+                : (['builder', ...activeAuditorRolesList] as RaceRole[])
+            }
             lang={lang}
             mode={seedMode}
             onToggleEnabled={setWithContext}
@@ -755,7 +821,10 @@ export default function RaceSetup(): JSX.Element | null {
                 onClick={() => {
                   setPreJudgeMode(mode);
                   if (mode === 'designate') {
-                    setDesignateStrategy((prev) => launch.convergeDesignateStrategy(prev));
+                    setDesignateStrategy((prev) => {
+                      const check = launch.convergeDesignateStrategy(prev);
+                      return check.status === 'valid' ? check.strategy : undefined;
+                    });
                   }
                 }}
                 className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12px] transition ${preJudgeMode === mode
@@ -788,7 +857,12 @@ export default function RaceSetup(): JSX.Element | null {
           )}
           {preJudgeMode === 'designate' && (
             <div className="mt-2">
-              <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
+              <div className="mb-1.5 flex items-center justify-between gap-2 text-[12px] font-medium text-ink-soft">
+                <span>{t('raceDesignateStrategyLabel')}</span>
+                {!convergedDesignateStrategy && (
+                  <span className="text-[11px] font-normal text-warn">{t('raceDesignateNeedsReselect')}</span>
+                )}
+              </div>
               <div className={`mb-2 grid gap-2 ${validDesignateStrategies.length > 4 ? 'grid-cols-3' : 'grid-cols-2'}`}>
                 {validDesignateStrategies.map((st) => (
                   <button
@@ -852,6 +926,9 @@ export default function RaceSetup(): JSX.Element | null {
                 prompt,
                 preJudgeMode,
                 designateStrategy: convergedDesignateStrategy,
+                checkedContextCount: checkedTurnIds.length,
+                hostChanges,
+                hasCwd: Boolean(cwd || activeMeta?.id),
                 busy: starting,
               })
             }
@@ -867,6 +944,7 @@ export default function RaceSetup(): JSX.Element | null {
           onIndexChange={setLightbox}
           onClose={() => setLightbox(null)}
         />
+        {probeSessionId && <RaceHostChangesProbe sessionId={probeSessionId} onChange={setHostChanges} />}
         <AuditRoleManagerDialog
           open={presetManagerOpen}
           onClose={() => setPresetManagerOpen(false)}

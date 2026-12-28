@@ -33,6 +33,7 @@ import {
   classifyChainFailure,
   isSupersededError,
 } from './raceChainError';
+import { resolvePlanningAttachmentsSafe } from './raceStagedInputSupport';
 import type { RoleTurnRunner } from './RoleTurnRunner';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { L } from '../i18n';
@@ -593,7 +594,7 @@ export function applyRaceRetryRacer(
           sessionId,
           key,
           ctx.racerStagePrompt(g, racer),
-          expectedStage === 'planning' ? g.attachments : undefined,
+          expectedStage === 'planning' ? resolvePlanningAttachmentsSafe(ctx.host, g) : undefined,
           myGen,
         );
         if (!stillOwner()) return;

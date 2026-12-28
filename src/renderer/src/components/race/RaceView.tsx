@@ -145,9 +145,17 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   });
   // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
   const [seedOpen, setSeedOpen] = useState(false);
+  const [stagedContextOpen, setStagedContextOpen] = useState(false);
+  const [stagedContextBody, setStagedContextBody] = useState<string>('');
+  const [stagedContextError, setStagedContextError] = useState<string>('');
+  const stagedFetchRaceIdRef = useRef<string>('');
   const [battleReportOpen, setBattleReportOpen] = useState(false);
   useEffect(() => {
+    stagedFetchRaceIdRef.current = raceId;
     setBattleReportOpen(false);
+    setStagedContextOpen(false);
+    setStagedContextBody('');
+    setStagedContextError('');
   }, [raceId]);
   const [resumeConflictOpen, setResumeConflictOpen] = useState(false);
   const [resuming, setResuming] = useState(false);
@@ -299,6 +307,34 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             </button>
           </Tip>
         )}
+        {!contextSeed && race.hasStagedContext && (
+          <Tip content={t('raceSeedReadbackHint')} side="bottom">
+            <button
+              aria-expanded={stagedContextOpen}
+              aria-controls="race-staged-context-panel"
+              onClick={() => {
+                const next = !stagedContextOpen;
+                setStagedContextOpen(next);
+                if (next && !stagedContextBody) {
+                  const targetRaceId = race.id;
+                  stagedFetchRaceIdRef.current = targetRaceId;
+                  setStagedContextError('');
+                  void window.cyberslots.raceArtifact({ raceId: targetRaceId, kind: 'stagedContext' }).then((res) => {
+                    if (stagedFetchRaceIdRef.current !== targetRaceId) return;
+                    setStagedContextBody(res.text ?? '');
+                  }).catch((err) => {
+                    if (stagedFetchRaceIdRef.current !== targetRaceId) return;
+                    setStagedContextError(err instanceof Error ? err.message : String(err));
+                  });
+                }
+              }}
+              className="flex shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ListChecks size={12} />
+              {t('raceStagedContextTab')}
+            </button>
+          </Tip>
+        )}
         {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节；
             与手机端顶栏同位置（中止左侧）。环节内快捷入口（角色卡 ⚙ / 泳道头 /
             停摆横幅）保留，二者不重复：总控是全集，快捷入口是聚焦单个角色。 */}
@@ -387,6 +423,18 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11.5px] leading-relaxed text-ink-soft">
             {contextSeed}
           </pre>
+        </div>
+      )}
+      {stagedContextOpen && race.hasStagedContext && (stagedContextBody || stagedContextError) && (
+        <div id="race-staged-context-panel" className="shrink-0 border-b border-line bg-bg-panel/50 px-5 py-2">
+          <div className="mb-1 text-[11px] text-ink-faint">{t('raceStagedContextTab')}</div>
+          {stagedContextError ? (
+            <div className="text-[11.5px] text-err">{stagedContextError}</div>
+          ) : (
+            <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11.5px] leading-relaxed text-ink-soft">
+              {stagedContextBody}
+            </pre>
+          )}
         </div>
       )}
 

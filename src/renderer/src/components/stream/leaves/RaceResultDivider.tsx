@@ -28,11 +28,12 @@ export function RaceResultDivider({
   const badges = resolveRaceResultCardBadges(r);
   const handoffDisplay = msg.kind === 'race_result' ? deriveRaceResultHandoffDisplayState(msg.handoff) : undefined;
 
-  const titleText = badges.isPlanOnly
-    ? t('raceResultPlanOnly')
-    : r.deliveryKind === 'audit'
-      ? t('raceResultAuditSummaryTitle')
-      : t('raceResultTitle');
+  const titleText =
+    badges.titleKind === 'plan_only'
+      ? t('raceResultPlanOnly')
+      : badges.titleKind === 'audit'
+        ? t('raceResultAuditSummaryTitle')
+        : t('raceResultTitle');
 
   const auditBadge =
     badges.auditBadgeKind === 'passed' ? (

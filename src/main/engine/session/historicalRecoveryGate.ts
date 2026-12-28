@@ -15,6 +15,101 @@ import type { HistoricalRecoveryWatermark } from '../changeTrackerTypes';
 
 export const HISTORICAL_RECOVERY_WATERMARK_VERSION = 1;
 
+/** 按宿主会话 id 跟踪在途历史补账 Promise，供 `awaitChangeRecovery` 主动调度并等待。 */
+const inflightRecoveryByHost = new Map<string, Promise<void>>();
+
+/**
+ * 主动调度并等待指定宿主会话的历史补账落定（若已在飞则直接复用同 Promise）。
+ * 彻底消除首次直发 `audit_repair` 且从未调用 `changesList` 时的空等隐患。
+ */
+export async function ensureAndAwaitHistoricalRecovery(
+  hostSessionId: string,
+  trigger: () => Promise<void>,
+): Promise<void> {
+  const existing = inflightRecoveryByHost.get(hostSessionId);
+  if (existing) {
+    await existing;
+    return;
+  }
+  const task = Promise.resolve()
+    .then(() => trigger())
+    .catch((err) => {
+      log.warn('changes', 'awaited historical recovery failed', { sessionId: hostSessionId }, err instanceof Error ? err : undefined);
+      throw err;
+    })
+    .finally(() => {
+      if (inflightRecoveryByHost.get(hostSessionId) === task) {
+        inflightRecoveryByHost.delete(hostSessionId);
+      }
+    });
+  inflightRecoveryByHost.set(hostSessionId, task);
+  await task;
+}
+
+/** 零分支协调入口：供 `SessionLifecycleOpsCoordinator` 委托，避免新增 AST 分支。
+ *  若后台 `scheduleHistoricalRecovery` 已在飞，必须真实 await 宿主及其全部同工作区 linked 子会话的在途任务与恢复标记落定。 */
+export interface LinkedRecoveryScope<TMeta extends { cwd: string }> {
+  getSession: (id: string) => { meta: TMeta } | undefined;
+  effectiveWorkspaceRoots: (meta: TMeta) => readonly string[];
+  sameWorkspacePath: (a: string, b: string) => boolean;
+}
+
+export function awaitIdleHostHistoricalRecovery<TMeta extends { cwd: string }>(
+  sessionId: string,
+  getIdle: (sessionId: string) => { meta: TMeta } | undefined,
+  runSelf: (sessionId: string, cwd: string) => Promise<boolean>,
+  runLinked: (sessionId: string, meta: TMeta) => Promise<void>,
+  getInflight?: (id: string) => Promise<boolean> | undefined,
+  getLinkedIds?: (hostId: string) => string[],
+  isRecovered?: (id: string) => boolean,
+  linkedScope?: LinkedRecoveryScope<TMeta>,
+): Promise<void> {
+  const drainInflight = async (id: string): Promise<void> => {
+    while (getInflight) {
+      const pending = getInflight(id);
+      if (!pending) break;
+      await pending;
+    }
+  };
+  const isChildInScope = (childId: string, hostMeta: TMeta | undefined): boolean => {
+    if (!linkedScope || !hostMeta) return true;
+    const childMeta = linkedScope.getSession(childId)?.meta;
+    if (!childMeta || !childMeta.cwd) return false;
+    const roots = linkedScope.effectiveWorkspaceRoots(hostMeta);
+    return roots.some((r) => linkedScope.sameWorkspacePath(r, childMeta.cwd));
+  };
+  return ensureAndAwaitHistoricalRecovery(sessionId, async () => {
+    const assertLinkedSettled = async (hostMeta: TMeta | undefined): Promise<void> => {
+      if (!getLinkedIds) return;
+      for (const childId of getLinkedIds(sessionId)) {
+        await drainInflight(childId);
+        if (!isChildInScope(childId, hostMeta)) continue;
+        if (!isRecovered?.(childId)) {
+          throw new Error('host_recovery_busy');
+        }
+      }
+    };
+    await drainInflight(sessionId);
+    const live = getIdle(sessionId);
+    if (!live) {
+      if (!isRecovered?.(sessionId)) {
+        throw new Error('host_recovery_busy');
+      }
+      await assertLinkedSettled(linkedScope?.getSession(sessionId)?.meta);
+      return;
+    }
+    await runSelf(sessionId, live.meta.cwd);
+    await drainInflight(sessionId);
+    if (getLinkedIds) {
+      for (const childId of getLinkedIds(sessionId)) {
+        await drainInflight(childId);
+      }
+    }
+    await runLinked(sessionId, live.meta);
+    await assertLinkedSettled(live.meta);
+  });
+}
+
 export interface HistoricalRecoveryStoreView {
   getHydratedAsync?(sessionId: string): Promise<UnifiedMessage[]>;
   getHydratedSync?(sessionId: string): UnifiedMessage[];

@@ -18,6 +18,7 @@ import { randomUUID } from 'node:crypto';
 import type { EngineEventEnvelope, EngineId, PermissionMode, SessionStatus, SteerCancelResult, UsageInfo } from '@shared/types';
 import type {
   AuditorRole,
+  PreparedRaceCreateRequest,
   RaceAdoptStrategy,
   RaceArtifacts,
   RaceAuditResult,
@@ -212,6 +213,12 @@ export interface RaceSessionHost {
   isHostBusyForRepair?(parentSessionId: string): boolean;
   /** 赛马退出写锁（done / interrupted）时通知宿主立刻尝试唤醒阻塞在 Outbox 中的队列。 */
   onWriteLockChanged?(parentSessionId: string): void;
+  /** 可选读取分阶段 sidecar bundle（生产期 RaceManager 必实现；测试缺省安全回落 undefined）。 */
+  readStagedBundle?(raceId: string): import('./RaceStagedContextStore').RaceStagedBundle | undefined;
+  /** 可选解析冻结附件绝对路径。 */
+  resolveStagedAttachmentPath?(raceId: string, attFile: string): string | null;
+  /** 可选采集宿主未提交且非存疑改动线索（不混入 builderChangesDigest）。 */
+  collectHostChangeClue?(parentSessionId: string): Promise<string>;
   /** Push a race-level event to the renderer. */
   emit(raceId: string, event: RaceEvent): void;
   /** Persist the current set of race groups. */
@@ -604,15 +611,20 @@ export class RaceOrchestrator {
   }
 
   /** Start a new race: create the record and kick off its mode's entry stage. */
-  create(req: RaceCreateRequest): RaceGroup {
+  create(req: PreparedRaceCreateRequest): RaceGroup {
     validateRaceCreatePreconditions(this.groups, req);
     const mode = resolveRaceWorkflowMode(req.mode);
     const spec = raceFlowSpec(mode);
     const now = this.nowMs();
     const trimmedSource = req.sourcePlan?.trim() || undefined;
-    const buildPlan = mode === 'build_audit' ? (req.sourcePlan ?? req.prompt).trim() : undefined;
+    const buildPlan = mode === 'build_audit' ? trimmedSource : undefined;
+    const finalPlanVersion = mode === 'audit_repair' || (mode === 'build_audit' && !buildPlan) ? 0 : 1;
+    const raceId = req.id ?? this.nextId();
+    if (this.groups.has(raceId)) {
+      throw new Error('race_id_conflict');
+    }
     const g: RaceGroup = {
-      id: req.id ?? this.nextId(),
+      id: raceId,
       mode,
       prompt: req.prompt,
       ...(spec.participatesInPlanning && trimmedSource ? { planSubject: trimmedSource } : {}),
@@ -625,13 +637,21 @@ export class RaceOrchestrator {
       stage: spec.entryStage,
       sessions: {},
       ...(buildPlan ? { finalPlan: buildPlan } : {}),
-      finalPlanVersion: mode === 'audit_repair' ? 0 : 1,
+      finalPlanVersion,
       annotations: [],
       repairRound: 0,
       maxRepairRounds: req.maxRepairRounds ?? DEFAULT_MAX_REPAIR,
       parentSessionId: req.parentSessionId,
       contextSeed: req.contextSeed,
       contextSnapshotId: req.contextSnapshotId,
+      ...(req.inputRoute ? { inputRoute: req.inputRoute } : {}),
+      ...(req.promptDerived ? { promptDerived: true } : {}),
+      ...(req.stagedBundleRef ? { stagedBundleRef: req.stagedBundleRef } : {}),
+      ...(req.stagedContextHash ? { stagedContextHash: req.stagedContextHash } : {}),
+      ...(req.stagedTurnCount !== undefined ? { stagedTurnCount: req.stagedTurnCount } : {}),
+      ...(req.hasLaunchSupplement ? { hasLaunchSupplement: true } : {}),
+      ...(req.launchSupplementHash ? { launchSupplementHash: req.launchSupplementHash } : {}),
+      ...(req.attachmentManifest?.length ? { attachmentManifest: req.attachmentManifest } : {}),
       preJudgeMode: spec.participatesInPlanning ? (req.preJudgeMode ?? 'off') : 'off',
       designateStrategy: spec.participatesInPlanning ? req.designateStrategy : undefined,
       designateComment: spec.participatesInPlanning ? req.designateComment : undefined,

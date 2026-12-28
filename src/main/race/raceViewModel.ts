@@ -545,6 +545,12 @@ export function buildRaceViewModel(
     artifacts: staticMeta.artifacts,
     ...(staticMeta.hasContextSeed ? { hasContextSeed: true } : {}),
     ...(staticMeta.contextSeedCount !== undefined ? { contextSeedCount: staticMeta.contextSeedCount } : {}),
+    ...(staticMeta.inputRoute ? { inputRoute: staticMeta.inputRoute } : {}),
+    ...(staticMeta.promptDerived ? { promptDerived: true } : {}),
+    ...(staticMeta.hasStagedContext ? { hasStagedContext: true } : {}),
+    ...(staticMeta.stagedTurnCount !== undefined ? { stagedTurnCount: staticMeta.stagedTurnCount } : {}),
+    ...(staticMeta.hasLaunchSupplement ? { hasLaunchSupplement: true } : {}),
+    ...(staticMeta.hasStagedBundle ? { hasStagedBundle: true } : {}),
     finalPlanVersion: g.finalPlanVersion,
     hasFinalPlan: staticMeta.hasFinalPlan,
     ...(g.audit

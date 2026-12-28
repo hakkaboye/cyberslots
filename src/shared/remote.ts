@@ -1857,6 +1857,18 @@ export interface RemoteRaceGroup {
   hasContextSeed?: boolean;
   /** 发令上下文摘录条目数（纯数字元信息）。 */
   contextSeedCount?: number;
+  /** 发令需求入口路由。 */
+  inputRoute?: import('./race').RaceInputRoute;
+  /** prompt 是否由系统自动派生展示标题。 */
+  promptDerived?: boolean;
+  /** 是否存在分阶段第三人称参考数据块（正文按需经 race.artifact kind='stagedContext' 拉取）。 */
+  hasStagedContext?: boolean;
+  /** 分阶段参考数据块收录轮次数。 */
+  stagedTurnCount?: number;
+  /** 是否存在非空用户手写补充说明。 */
+  hasLaunchSupplement?: boolean;
+  /** 是否存在不可变 sidecar bundle（含纯附件 manifest，供克隆复跑准确透传）。 */
+  hasStagedBundle?: boolean;
   finalPlanVersion: number;
   hasFinalPlan: boolean;
   /** judging 且等待用户选采纳策略（桌面 raceAwaitingDecision 同口径）。 */
@@ -1968,7 +1980,8 @@ export type RemoteRaceArtifactKind =
   | 'sourcePlan'
   | 'audit'
   | 'preJudgeDetail'
-  | 'contextSeed';
+  | 'contextSeed'
+  | 'stagedContext';
 
 /** race.artifact 响应：kind 回显 + 正文（尚未产出时 text 为空串）。 */
 export interface RemoteRaceArtifact {

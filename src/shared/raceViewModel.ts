@@ -292,6 +292,12 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   artifacts: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
   hasContextSeed?: boolean;
   contextSeedCount?: number;
+  inputRoute?: import('./race').RaceInputRoute;
+  promptDerived?: boolean;
+  hasStagedContext?: boolean;
+  stagedTurnCount?: number;
+  hasLaunchSupplement?: boolean;
+  hasStagedBundle?: boolean;
   finalPlanVersion: number;
   hasFinalPlan: boolean;
   audit?: {
@@ -845,6 +851,12 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   artifacts: RaceViewModel['artifacts'];
   hasContextSeed?: boolean;
   contextSeedCount?: number;
+  inputRoute?: import('./race').RaceInputRoute;
+  promptDerived?: boolean;
+  hasStagedContext?: boolean;
+  stagedTurnCount?: number;
+  hasLaunchSupplement?: boolean;
+  hasStagedBundle?: boolean;
   auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
   eliminatedAuditors?: AuditorRole[];
   auditSlotFaults?: Partial<Record<AuditorRole, RaceAuditSlotFault>>;
@@ -958,6 +970,12 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     },
     ...(hasContextSeed ? { hasContextSeed: true } : {}),
     ...(contextSeedCount !== undefined ? { contextSeedCount } : {}),
+    ...(g.inputRoute ? { inputRoute: g.inputRoute } : {}),
+    ...(g.promptDerived ? { promptDerived: true } : {}),
+    ...(g.stagedBundleRef && g.stagedContextHash ? { hasStagedContext: true } : {}),
+    ...(g.stagedTurnCount !== undefined ? { stagedTurnCount: g.stagedTurnCount } : {}),
+    ...(g.hasLaunchSupplement ? { hasLaunchSupplement: true } : {}),
+    ...(g.stagedBundleRef ? { hasStagedBundle: true } : {}),
     ...(g.auditRoleBindings && Object.keys(g.auditRoleBindings).length > 0
       ? { auditRoleBindings: g.auditRoleBindings }
       : {}),

@@ -61,6 +61,12 @@ export interface RaceCloneSource {
   raceId: string;
   mode?: RaceWorkflowMode;
   prompt: string;
+  /** 源赛马 prompt 是否为系统自动派生（为 true 时克隆回填主框置空）。 */
+  promptDerived?: boolean;
+  /** 源赛马不可变 sidecar bundle 引用（克隆复跑完整继承）。 */
+  cloneFromBundleRef?: string;
+  /** 源赛马 sidecar 是否含可供空框准入的文本载荷（stagedContextBlock 或 launchSupplement）。 */
+  cloneHasTextBasis?: boolean;
   /** 仅克隆 `build_audit` 时保留实施冻结方案；`plan_only` / `full` 克隆一律剥离旧审辩原稿与血缘。 */
   sourcePlan?: string;
   cwd?: string;
@@ -160,6 +166,10 @@ export function buildRaceCloneSource<TEngine extends string = string>(
     | 'auditRoleBindings'
   > & {
     mode?: RaceWorkflowMode;
+    promptDerived?: boolean;
+    hasStagedContext?: boolean;
+    hasLaunchSupplement?: boolean;
+    hasStagedBundle?: boolean;
     bodies?: Pick<RaceViewBodies, 'designateComment' | 'finalPlan' | 'sourcePlan'>;
   },
   opts?: { sourcePlan?: string },
@@ -189,10 +199,15 @@ export function buildRaceCloneSource<TEngine extends string = string>(
     mode === 'build_audit'
       ? (opts?.sourcePlan ?? race.bodies?.finalPlan ?? race.bodies?.sourcePlan)?.trim()
       : undefined;
+  const hasTextBasis = Boolean(race.hasStagedContext || race.hasLaunchSupplement);
+  const hasBundle = Boolean(race.hasStagedBundle || hasTextBasis);
   return {
     raceId: race.id,
     mode,
-    prompt: race.prompt,
+    prompt: race.promptDerived ? '' : race.prompt,
+    ...(race.promptDerived ? { promptDerived: true } : {}),
+    ...(hasBundle ? { cloneFromBundleRef: race.id } : {}),
+    ...(hasTextBasis ? { cloneHasTextBasis: true } : {}),
     ...(rawBuildPlan ? { sourcePlan: rawBuildPlan } : {}),
     cwd: race.cwd,
     ...(cwdGroupId ? { cwdGroupId } : {}),

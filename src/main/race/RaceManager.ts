@@ -19,6 +19,7 @@ import { capabilityOf } from '@shared/engineCapabilities';
 import { engineManifest, isCustomAcpEngine } from '@shared/engines';
 import type {
   AuditorRole,
+  PreparedRaceCreateRequest,
   RaceAdoptStrategy,
   RaceAuditRoleBinding,
   RaceBuilderRevertResult,
@@ -73,6 +74,11 @@ import { RaceViewModelProjector, RaceViewPushCoalescer, type ReadClaudeAliasesFn
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
 import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
 import { RaceHistoryStore } from './raceHistoryStore';
+import { RaceStagedContextStore, type RaceStagedBundle } from './RaceStagedContextStore';
+import {
+  buildAndFreezeStagedInputs,
+  collectHostChangeClue as collectHostChangeClueImpl,
+} from './raceStagedInputSupport';
 import { randomUUID } from 'node:crypto';
 
 export type { RaceClock };
@@ -83,6 +89,8 @@ export interface RaceManagerOptions extends RaceOrchestratorOptions {
   bgDrainMaxWaitMs?: number;
   readClaudeAliases?: ReadClaudeAliasesFn;
   initialEpoch?: number;
+  /** 组合根共享单例；单测缺省时由 RaceManager 自建默认实例。 */
+  stagedStore?: RaceStagedContextStore;
 }
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
@@ -201,6 +209,8 @@ export class RaceManager implements RaceSessionHost {
   private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
   /** 冻结快照进程内缓存：不可变内容无需每个角色都同步 readFileSync + JSON.parse。 */
   private readonly historyCache = new Map<string, import('@shared/raceContext').RaceContextSnapshot>();
+  /** 分阶段 sidecar bundle 存储（组合根单例注入，确保跨调用方 LRU 缓存失效同步）。 */
+  private readonly stagedStore: RaceStagedContextStore;
 
   /** races.json 唯一读写入口（版本化信封 + 载入期对账；见 RaceRepository）。 */
   private readonly repo = new RaceRepository(
@@ -222,6 +232,7 @@ export class RaceManager implements RaceSessionHost {
   ) {
     this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
     this.nextId = options.idGenerator ?? randomUUID;
+    this.stagedStore = options.stagedStore ?? new RaceStagedContextStore(join(app.getPath('userData'), 'race-staged'));
     const { groups: persisted, needsWrite, authoritative } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
     // 只有成功解析 races.json 才允许清理；文件缺失/损坏都不是「全部已删除」的授权。
     if (authoritative) {
@@ -230,6 +241,12 @@ export class RaceManager implements RaceSessionHost {
       for (const raceId of this.historyStore.retain(retained)) {
         this.historyCache.delete(raceId);
       }
+      const liveBundleRefs = new Set(
+        persisted
+          .map((g) => g.stagedBundleRef)
+          .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0),
+      );
+      this.stagedStore.retain(retained, liveBundleRefs, { maxAgeMs: RACE_SNAPSHOT_RETAIN_MS, now });
     }
     this.orchestrator = new RaceOrchestrator(this, persisted, options);
     for (const g of persisted) {
@@ -297,8 +314,50 @@ export class RaceManager implements RaceSessionHost {
     this.historyCache.set(snapshot.raceId, snapshot);
   }
 
-  create(req: RaceCreateRequest): RaceGroup {
+  /** 公开赛马 ID 预分配（与内部 `idGenerator` 同源，供 `RaceControlAppService.create` 预建 sidecar bundle）。 */
+  allocateRaceId(): string {
+    return this.nextId();
+  }
+
+  /** 读取分阶段 sidecar bundle 的完整载荷（`RaceSessionHost` 实现）。 */
+  readStagedBundle(raceId: string): RaceStagedBundle | undefined {
+    const g = this.orchestrator.get(raceId);
+    const key = g?.stagedBundleRef ?? raceId;
+    return this.stagedStore.readStagedBundle(key);
+  }
+
+  /** 读取 `stagedContext` 产物正文（`RaceControlPort` 公开入口）。 */
+  readStagedContext(raceId: string): string {
+    return this.readStagedBundle(raceId)?.stagedContextBlock ?? '';
+  }
+
+  /** 安全解析冻结附件磁盘绝对路径（`RaceSessionHost` 实现，强制非符号链接与 realpath 校验）。 */
+  resolveStagedAttachmentPath(raceId: string, attFile: string): string | null {
+    return this.stagedStore.resolveSafeAttachmentPath(raceId, attFile);
+  }
+
+  /** 采集宿主未提交且非存疑改动线索（`RaceSessionHost` 实现，绝不混入 `builderChangesDigest`）。 */
+  async collectHostChangeClue(parentSessionId: string): Promise<string> {
+    const res = await collectHostChangeClueImpl(this.sessions, parentSessionId);
+    return res.clue;
+  }
+
+  /** 异步预取并冻结分阶段输入、附件 manifest 与通道 B 第三人称参考数据块（守 D6：值逻辑留在 `src/main/race`）。 */
+  prepareStagedCreate(preparedId: string, req: RaceCreateRequest): Promise<PreparedRaceCreateRequest> {
+    return buildAndFreezeStagedInputs({
+      preparedId,
+      req,
+      sessions: this.sessions,
+      stagedStore: this.stagedStore,
+      getRaceById: (id) => this.orchestrator.get(id),
+    });
+  }
+
+  create(req: PreparedRaceCreateRequest): RaceGroup {
     if (req.parentSessionId) {
+      if (!this.sessions.hasSession(req.parentSessionId) || this.sessions.isArchived(req.parentSessionId)) {
+        throw new Error(L('宿主会话已删除或已归档，无法发起赛马。', 'Host session was deleted or archived; cannot start Race.'));
+      }
       const hostMeta =
         typeof this.sessions.metaOf === 'function'
           ? this.sessions.metaOf(req.parentSessionId)
@@ -333,7 +392,11 @@ export class RaceManager implements RaceSessionHost {
     const existingMap = new Map(this.orchestrator.list().map((g) => [g.id, g]));
     validateRaceCreatePreconditions(existingMap, req);
 
-    const id = this.nextId();
+    const id = req.id ?? this.nextId();
+    if (this.orchestrator.get(id)) {
+      throw new Error('race_id_conflict');
+    }
+    const hasManifest = req.attachmentManifest !== undefined;
     const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
     if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
     const hasSnapshotRole =
@@ -345,11 +408,13 @@ export class RaceManager implements RaceSessionHost {
       if (!req.parentSessionId) throw new Error(L('缺少宿主会话，无法构建历史快照。', 'Host session is required to build the race context snapshot.'));
       // 勾选 id 来自原始消息库；有效历史只负责内容。压缩后的合成 id 不得参与存在性校验。
       const rawMessages = this.sessions.getMessages(req.parentSessionId);
-      const selected = new Set(recipe.includedIds);
-      const inheritedCount = rawMessages.filter((m) => m.kind === 'user' && selected.has(m.id)).reduce((n, m) => n + (m.kind === 'user' ? (m.attachments?.length ?? 0) : 0), 0);
-      assertRaceImageLimit(inheritedCount + (req.attachments?.length ?? 0), req.roles, mode);
+      if (!hasManifest) {
+        const selected = new Set(recipe.includedIds);
+        const inheritedCount = rawMessages.filter((m) => m.kind === 'user' && selected.has(m.id)).reduce((n, m) => n + (m.kind === 'user' ? (m.attachments?.length ?? 0) : 0), 0);
+        assertRaceImageLimit(inheritedCount + (req.attachments?.length ?? 0), req.roles, mode);
+      }
       const available = new Set(rawMessages.filter((m) => isRaceSeedSelectableMessage(m)).map((m) => m.id));
-      const missing = recipe.includedIds.filter((id) => !available.has(id));
+      const missing = recipe.includedIds.filter((rid) => !available.has(rid));
       // 非空选择失效与「用户主动全不选」是两种语义：前者必须显式失败，不能静默无上下文。
       if (missing.length) throw new Error(L('部分所选历史已变化，请重新打开赛马面板选择。', 'Some selected history changed; reopen the race panel and select again.'));
       // 逐轮选择优先于压缩：被折叠的选中轮次按原文带入，不能用全量摘要替代
@@ -362,14 +427,23 @@ export class RaceManager implements RaceSessionHost {
       this.cacheSnapshot(snapshot);
     }
     let attachments = req.attachments;
-    if (recipe?.mode === 'user-only' && recipe.includedIds.length > 0 && req.parentSessionId) {
-      const selected = new Set(recipe.includedIds);
-      const inherited = this.sessions.getMessages(req.parentSessionId)
-        .filter((m) => m.kind === 'user' && selected.has(m.id))
-        .flatMap((m) => m.kind === 'user' ? (m.attachments ?? []) : []);
-      if (inherited.length) attachments = [...new Set([...(attachments ?? []), ...inherited])];
+    if (!hasManifest) {
+      if (recipe?.mode === 'user-only' && recipe.includedIds.length > 0 && req.parentSessionId) {
+        const selected = new Set(recipe.includedIds);
+        const inherited = this.sessions.getMessages(req.parentSessionId)
+          .filter((m) => m.kind === 'user' && selected.has(m.id))
+          .flatMap((m) => m.kind === 'user' ? (m.attachments ?? []) : []);
+        if (inherited.length) attachments = [...new Set([...(attachments ?? []), ...inherited])];
+      }
+      if (attachments?.length) assertRaceImageLimit(attachments.length, req.roles, mode);
     }
-    if (attachments?.length) assertRaceImageLimit(attachments.length, req.roles, mode);
+    const resolvedContextSeed = !hasSnapshotRole
+      ? undefined
+      : recipe?.mode === 'none'
+        ? undefined
+        : recipe?.mode === 'conversation'
+          ? (snapshot ? req.contextSeed : undefined)
+          : req.contextSeed;
     const created = this.orchestrator.create({
       ...req,
       id,
@@ -378,13 +452,7 @@ export class RaceManager implements RaceSessionHost {
       maxRepairRounds: req.maxRepairRounds ?? sanitizeRaceMaxRepairRounds(this.settings.get()?.race?.defaultMaxRepairRounds),
       attachments: attachments?.length ? attachments : undefined,
       contextRecipe: recipe,
-      // conversation 仅在快照真实生成时保留赛事级回看摘录；空选择/无效选择不得
-      // 因旧 contextSeed 字段在场而退回 Prompt 注入。none 同样是显式不携带。
-      contextSeed: recipe?.mode === 'none'
-        ? undefined
-        : recipe?.mode === 'conversation'
-          ? (hasSnapshotRole ? (snapshot ? req.contextSeed : undefined) : req.contextSeed)
-          : req.contextSeed,
+      contextSeed: resolvedContextSeed,
       contextSnapshotId: snapshot?.raceId,
     });
     if (created.continuationRequestId) {

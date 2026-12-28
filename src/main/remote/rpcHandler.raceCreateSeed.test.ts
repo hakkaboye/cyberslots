@@ -63,6 +63,8 @@ function makeHandler(): {
       list: () => [{ id: 'sess-1', title: '测试会话', cwd: '', engine: 'codex', createdAt: 1, updatedAt: 1 }],
       getMessages,
       metaOf: (id: string) => [{ id: 'sess-1', title: '测试会话', cwd: '', engine: 'codex', createdAt: 1, updatedAt: 1 }].find((m) => m.id === id),
+      hasSession: (id: string) => id === 'sess-1',
+      isArchived: () => false,
       linkChanges: () => undefined,
     },
     settings: {

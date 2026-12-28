@@ -187,10 +187,10 @@ describe('RaceOrchestrator — 多角色独立审计编排', () => {
     const round2A1 = h.prompts.filter((p) => p.sessionId === 's-a1')[1]?.text ?? '';
     const round2A2 = h.prompts.filter((p) => p.sessionId === 's-a2')[1]?.text ?? '';
     const round2A3 = h.prompts.filter((p) => p.sessionId === 's-a3')[1]?.text ?? '';
-    // 上轮 FAIL 槽位收到 builderReplySummary。
-    expect(round2A1).toContain('已完成空值校验修复');
-    expect(round2A2).toContain('已完成空值校验修复');
-    // 上轮 PASS 槽位不带 builderReplySummary，只提示聚焦回归。
+    // Final v7 §3.2.D：审计提示词移除 builderReplySummary 自辩注入，改为要求独立复核真实代码。
+    expect(round2A1).not.toContain('已完成空值校验修复');
+    expect(round2A2).not.toContain('已完成空值校验修复');
+    expect(round2A1).toContain('复审重点');
     expect(round2A3).not.toContain('已完成空值校验修复');
     expect(round2A3).toContain('上一轮审计中已给出 PASS');
   });

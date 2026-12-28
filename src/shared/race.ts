@@ -1129,6 +1129,8 @@ export interface RaceRepairRound {
    *  的回合级版本）：中断恢复据此发「从中断点继续」而不是重发整份问题清单；
    *  会话被换掉（重 spawn 空白会话）时 id 比对不上，自然退回整份清单。 */
   builderStartedFor?: string;
+  /** 本轮修复指令已获引擎受理的 builder 会话 id（仅在 `onFirstDispatched` 写入，防崩溃误续跑漏发本轮问题）。 */
+  builderAcceptedFor?: string;
   /** 旧版已向 `builderStartedFor` 发过残缺/截断审计清单后，在升级纠偏时补全了 `trigger.issues`：
    *  下一次同会话 `resume` 必须改发一次增量补遗提示词（保留已有改动并补齐遗漏项），送达后清除。 */
   triggerReconciledPending?: boolean;
@@ -1334,6 +1336,26 @@ export interface RaceArtifacts {
  * `sessions`. Persisted alongside SessionMeta so a race can resume after
  * restart from its `stage`.
  */
+export type RaceInputRoute = 'direct' | 'source-plan' | 'staged-context' | 'host-changes' | 'clone';
+
+/** 冻结附件清单项（存相对文件名 `attFile`，数据目录迁移零 pathRebase）。 */
+export interface RaceAttachmentManifestItem {
+  id: string;
+  index: number;
+  kind: 'image' | 'document';
+  source: 'inherited' | 'direct';
+  sourceTurnId?: string;
+  attFile: string;
+  sha256: string;
+}
+
+/** 角色会话需求规格与附件投递账本（至少一次语义）。 */
+export interface RaceRoleDeliveryRecord {
+  sessionId: string;
+  specHash: string;
+  attachmentsDelivered: boolean;
+}
+
 export interface RaceContinuationRef {
   fromRaceId: string;
   fromPlanVersion?: number;
@@ -1456,6 +1478,24 @@ export interface RaceGroup {
   contextSeed?: string;
   /** conversation 的冻结历史快照；只存主进程引用，消息正文由专用存储承载。 */
   contextSnapshotId?: string;
+  /** 发令需求入口路由（轻元数据，不含正文）。 */
+  inputRoute?: RaceInputRoute;
+  /** prompt 是否由系统按空框依据自动派生（为 true 时编排器硬禁读 g.prompt 作用户需求）。 */
+  promptDerived?: boolean;
+  /** 分阶段 sidecar bundle 引用（raceId 命名空间，绝不内联 24k/50k 大文本）。 */
+  stagedBundleRef?: string;
+  /** 通道 B 第三人称参考数据块短哈希。 */
+  stagedContextHash?: string;
+  /** 通道 B 收录的轮次数。 */
+  stagedTurnCount?: number;
+  /** 是否存在非空用户手写补充说明（正文存 sidecar bundle）。 */
+  hasLaunchSupplement?: boolean;
+  /** 用户手写补充说明短哈希。 */
+  launchSupplementHash?: string;
+  /** 冻结附件清单（相对路径，运行期经 RaceStagedContextStore 解析）。 */
+  attachmentManifest?: RaceAttachmentManifestItem[];
+  /** 各角色会话最近一次已确认受理的需求规格哈希与附件投递账本。 */
+  roleDeliveredSpecs?: Partial<Record<RaceRole, RaceRoleDeliveryRecord>>;
   /** AI 初审模式（发令时选定，整场不变）；省略 = off（纯人工）。 */
   preJudgeMode?: RacePreJudgeMode;
   /** AI 初审推荐结果；undefined = 尚未产出或已被忽略/降级。
@@ -1514,10 +1554,8 @@ export function toRaceGroupMeta(g: RaceGroup): RaceGroupMeta {
 
 // --------------------------------------------------------------- requests
 
-/** Create a new race from scratch (config stage). */
+/** Create a new race from scratch (external IPC/RPC request — no client-supplied `id`). */
 export interface RaceCreateRequest {
-  /** 主进程创建时预分配（与快照文件名同源）；外部客户端无需传。 */
-  id?: string;
   /** 赛马工作流模式（缺省 `'full'`）。 */
   mode?: RaceWorkflowMode;
   /** `plan_only` critique 审辩原稿或 `build_audit` 冻结实施输入方案。 */
@@ -1530,8 +1568,18 @@ export interface RaceCreateRequest {
   forceConcurrentWrite?: boolean;
   /** conversation 的快照引用，由 RaceManager 写入；消息正文在专用存储。 */
   contextSnapshotId?: string;
+  /** 发令需求入口路由（外部/预处理共用可选标）。 */
+  inputRoute?: RaceInputRoute;
+  /** prompt 是否为系统派生展示标题。 */
+  promptDerived?: boolean;
+  /** 方案审辩原稿所属宿主消息 id（服务端权威剥离自引）。 */
+  critiqueSourceMessageId?: string;
+  /** 独立于 withContext 的继承附件轮次 id 列表。 */
+  inheritedAttachmentTurnIds?: string[];
+  /** 克隆复跑完整 sidecar bundle 引用（主框手写补充仍经 `prompt` 运输）。 */
+  cloneFromBundleRef?: string;
   prompt: string;
-  /** 任务附件（绝对路径，图片为主）：注入双选手规划回合。 */
+  /** 任务附件（绝对路径，图片/文档）：注入双选手规划回合或冻结至 manifest。 */
   attachments?: string[];
   cwd: string;
   roles: RaceRoleConfigs;
@@ -1552,6 +1600,23 @@ export interface RaceCreateRequest {
   designateComment?: string;
   /** 发令时冻结的各审计槽位角色绑定（缺省时由主进程按内置综合审计初始化）。 */
   auditRoleBindings?: Partial<Record<AuditorRole, RaceAuditRoleBinding>>;
+}
+
+/**
+ * 主进程内部预处理建场请求（唯一预分配 `id` 来源，经 `race.allocateRaceId()` 分配）。
+ * 仅供 `RaceControlAppService.create` → `RaceManager.create` → `RaceOrchestrator.create`
+ * 与 `validateRaceCreatePreconditions` 之间流转，阻断外部 IPC/RPC 伪造任意 `raceId`。
+ */
+export interface PreparedRaceCreateRequest extends RaceCreateRequest {
+  /** 主进程唯一预分配赛马 ID（与 sidecar `raceId` 与 `stagedBundleRef` 同源）。 */
+  id?: string;
+  stagedBundleRef?: string;
+  stagedContextHash?: string;
+  stagedTurnCount?: number;
+  hasLaunchSupplement?: boolean;
+  launchSupplementHash?: string;
+  attachmentManifest?: RaceAttachmentManifestItem[];
+  preparedHostChanges?: boolean;
 }
 
 // ----------------------------------------------------------------- events

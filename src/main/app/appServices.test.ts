@@ -591,6 +591,8 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       race: {
         list: () => [group],
         get: (id) => (id === 'r1' ? group : null),
+        allocateRaceId: () => 'r-alloc-1',
+        readStagedContext: () => '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),
@@ -641,6 +643,8 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       race: {
         list: () => [group],
         get: (id) => (id === 'r-drift' ? group : null),
+        allocateRaceId: () => 'r-alloc-drift',
+        readStagedContext: () => '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),
@@ -749,6 +753,8 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       race: {
         list: () => [group],
         get: (id) => (id === 'r-pj-1' ? group : null),
+        allocateRaceId: () => 'r-alloc-pj',
+        readStagedContext: () => '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),

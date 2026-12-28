@@ -78,6 +78,7 @@ export function mergeRaceResultCard(
 ): RaceResultPayload {
   const next: RaceResultPayload = { ...prev };
   if (delivery.prompt !== undefined) next.prompt = delivery.prompt;
+  if (delivery.promptDerived !== undefined) next.promptDerived = delivery.promptDerived;
   if (delivery.finalPlan !== undefined) next.finalPlan = delivery.finalPlan;
   if (delivery.version !== undefined) next.version = delivery.version;
   if (delivery.delivered !== undefined) next.delivered = delivery.delivered;
@@ -104,6 +105,7 @@ export function sameDelivery(
     !!r.overridden === !!d.overridden &&
     !!r.reopened === !!d.reopened &&
     !!r.auditPassed === d.auditPassed &&
+    !!r.promptDerived === !!d.promptDerived &&
     r.repairRound === d.repairRound &&
     r.version === d.version &&
     r.deliveryKind === d.deliveryKind &&

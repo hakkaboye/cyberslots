@@ -387,6 +387,7 @@ export type RaceDesktopArtifactKind =
   | 'audit'
   | 'preJudge'
   | 'contextSeed'
+  | 'stagedContext'
   | 'sourcePlan';
 
 export type RaceArtifactPhase = 'config' | 'planning' | 'rebuttal' | 'judging' | 'auditing';
@@ -400,6 +401,7 @@ export interface RaceArtifactSpec {
 
 export const RACE_ARTIFACT_KIND_ORDER: readonly RemoteRaceArtifactKind[] = [
   'contextSeed',
+  'stagedContext',
   'sourcePlan',
   'planA',
   'planB',
@@ -415,6 +417,7 @@ export const RACE_ARTIFACT_KIND_ORDER: readonly RemoteRaceArtifactKind[] = [
 /** 赛马产物跨端元数据真源：对齐远程 RemoteRaceArtifactKind 与桌面 artifactKind。 */
 export const RACE_ARTIFACT_SPECS: Readonly<Record<RemoteRaceArtifactKind, RaceArtifactSpec>> = {
   contextSeed: { kind: 'contextSeed', desktopKind: 'contextSeed', phase: 'config', role: 'racerA' },
+  stagedContext: { kind: 'stagedContext', desktopKind: 'stagedContext', phase: 'config' },
   sourcePlan: { kind: 'sourcePlan', desktopKind: 'sourcePlan', phase: 'config' },
   planA: { kind: 'planA', desktopKind: 'planA', phase: 'planning', role: 'racerA' },
   planB: { kind: 'planB', desktopKind: 'planB', phase: 'planning', role: 'racerB' },

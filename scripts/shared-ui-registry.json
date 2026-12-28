@@ -372,6 +372,21 @@
       },
       "wrapperBudget": { "lines": 56, "statements": 10, "tokens": 340 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RaceSourcePlanBar",
+      "shared": "src/shared-ui/components/RaceSourcePlanBarView.tsx",
+      "desktop": "src/renderer/src/components/race/RaceSourcePlanBar.tsx",
+      "mobile": "mobile/src/components/RaceSourcePlanBar.tsx",
+      "exports": ["RaceSourcePlanBarView"],
+      "publicExports": { "RaceSourcePlanBar": "RaceSourcePlanBarView" },
+      "defaultExport": "RaceSourcePlanBarView",
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入展开/收起/移除文案",
+        "mobile": "memo 适配器：useT 注入展开/收起/移除文案并启用 compact 触控高度"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

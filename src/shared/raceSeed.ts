@@ -27,6 +27,7 @@ import type {
 } from './domain/session';
 import { isRaceResultOverridden } from './raceResultReport';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { commandMayWrite, isReadOnlySubagentRole } from './shellMutationRisk';
 
 export type SeedLang = 'zh' | 'en';
 
@@ -76,8 +77,18 @@ export interface RaceSeedItem {
   assistantText?: string;
   /** 本轮去重文件数（UI 胶囊显示）。 */
   fileCount?: number;
+  /** 本轮是否包含真实写盘/修改工具（仅在为 true 时写入，绝不与全工具 fileCount 混用）。 */
+  hasWriteTools?: boolean;
+  /** 本轮写盘涉及的去重文件数（仅在 > 0 时写入）。 */
+  writeFileCount?: number;
+  /** 本轮是否产出计划文档（planDoc）。 */
+  hasPlanDoc?: boolean;
+  /** 本轮是否携带历史赛马最终方案（finalPlan）。 */
+  hasRaceFinalPlan?: boolean;
   /** conversation 模式下本轮是否带助手分析；有 assistantText 时默认 true。 */
   includeAssistant?: boolean;
+  /** 助手分析隔离来源：系统默认隔离置 'default'，用户手动切换置 'manual'。 */
+  assistantIsolationSource?: 'default' | 'manual';
   /** 该条来自历史赛马交付卡（上一场赛马的最终方案）。 */
   isRaceResult?: boolean;
   /** 历史赛马卡的任务要求（conversation 模式的顶层行用它，user-only 仍用原 text）。 */
@@ -128,6 +139,30 @@ export interface SeedSourceMessage {
   toolKind?: string;
   status?: string;
   locations?: readonly string[];
+  /** 桌面嵌套工具载荷（写盘判定与子代理角色识别）。 */
+  content?: {
+    subagent?: { agentType?: string };
+    changeKind?: string;
+    patch?: string;
+    diff?: { path?: string };
+    command?: string;
+  };
+  /** 手机 RemoteMessage 顶层延迟/摘要工具字段。 */
+  title?: string;
+  command?: string;
+  changeKind?: string;
+  patch?: string;
+  diff?: { path?: string } | string;
+  patchDeferred?: boolean;
+  diffDeferred?: boolean;
+  commandDeferred?: boolean;
+  task?: { agentType?: string } | object;
+  /** `ask_user` 消息的真实字段（桌面 UnifiedMessage 与手机 RemoteMessage 同构，对齐 `PermissionOptionView`）。 */
+  question?: string;
+  options?: readonly { optionId: string; name: string; kind?: string; description?: string }[];
+  answeredOptionId?: string;
+  answeredOptionIds?: readonly string[];
+  answeredNote?: string;
 }
 
 /**
@@ -343,8 +378,67 @@ interface SeedRound {
   bodies: string[];
   /** 本轮工具文件路径（去重、保序、上限 SEED_TURN_FILES_MAX）。 */
   files: string[];
+  /** 本轮是否出现真实写盘工具调用。 */
+  hasWriteTools: boolean;
+  /** 本轮写盘涉及的去重文件集合。 */
+  writeFiles: Set<string>;
+  /** 本轮是否包含计划文档。 */
+  hasPlanDoc: boolean;
+  /** 本轮是否携带历史赛马最终方案。 */
+  hasRaceFinalPlan: boolean;
   /** 本轮的 turnId（用于手机窗口缺口时拒绝跨轮错配）。 */
   turnId?: number;
+}
+
+const TODO_WRITE_NAME_RE = /\btodo\b|todowrite|todo_write/i;
+
+/** 跨端同构写盘工具判定（兼容桌面嵌套 content 与手机顶层 deferred 字段）。 */
+export function classifySeedToolCallWrite(m: SeedSourceMessage): { writes: boolean; paths: string[] } {
+  if (m.kind !== 'tool_call') return { writes: false, paths: [] };
+  const paths: string[] = [];
+  const pushPath = (raw: string | undefined): void => {
+    const p = raw?.trim();
+    if (p && !paths.includes(p)) paths.push(p);
+  };
+  const diffPath = typeof m.diff === 'object' && m.diff ? m.diff.path : undefined;
+  const nestedDiffPath = m.content?.diff?.path;
+  if (
+    m.changeKind ||
+    m.content?.changeKind ||
+    m.patch ||
+    m.content?.patch ||
+    m.diff ||
+    m.content?.diff ||
+    m.patchDeferred === true ||
+    m.diffDeferred === true
+  ) {
+    pushPath(nestedDiffPath ?? diffPath);
+    for (const loc of m.locations ?? []) pushPath(loc);
+    return { writes: true, paths };
+  }
+  const toolKind = m.toolKind?.toLowerCase() ?? '';
+  if (toolKind === 'edit') {
+    const label = `${m.toolName ?? ''} ${m.title ?? ''}`;
+    if (TODO_WRITE_NAME_RE.test(label)) return { writes: false, paths: [] };
+    for (const loc of m.locations ?? []) pushPath(loc);
+    return { writes: true, paths };
+  }
+  if (toolKind === 'execute') {
+    const cmd = m.content?.command ?? m.command ?? m.title;
+    if (m.commandDeferred === true && !cmd?.trim()) {
+      return { writes: true, paths: [] };
+    }
+    const writes = cmd ? commandMayWrite(cmd) : false;
+    if (writes) for (const loc of m.locations ?? []) pushPath(loc);
+    return { writes, paths };
+  }
+  if (toolKind === 'task') {
+    const taskAgent = m.content?.subagent?.agentType ?? (m.task as { agentType?: string } | undefined)?.agentType;
+    if (isReadOnlySubagentRole(taskAgent)) return { writes: false, paths: [] };
+    // 非只读子代理无 diff/patch/changeKind 证据时不默认升格为写盘轮（保守只认显式写证据）
+    return { writes: false, paths: [] };
+  }
+  return { writes: false, paths: [] };
 }
 
 /** 单轮助手分析上限：作用于「文件轨迹 + 历史赛马方案 + 本轮正文」的最终合成文本；
@@ -403,6 +497,10 @@ export function buildSeedItems(
     if (!round) return;
     const cur = round;
     round = null;
+    if (cur.hasWriteTools) cur.item.hasWriteTools = true;
+    if (cur.writeFiles.size > 0) cur.item.writeFileCount = cur.writeFiles.size;
+    if (cur.hasPlanDoc) cur.item.hasPlanDoc = true;
+    if (cur.hasRaceFinalPlan) cur.item.hasRaceFinalPlan = true;
     const collected = cur.bodies.join('\n\n').trim();
     const body = [cur.base, collected].filter((s): s is string => !!s).join('\n\n');
     // 单轮上限必须作用于「文件轨迹 + 正文」的最终合成文本：历史赛马最终方案
@@ -469,9 +567,28 @@ export function buildSeedItems(
           deliveryKind: race.deliveryKind,
           hasFinalPlan: Boolean(plan),
         });
-        round = { item, base: body ? `${header}\n${body}` : header, bodies: [], files: [], turnId: m.turnId };
+        round = {
+          item,
+          base: body ? `${header}\n${body}` : header,
+          bodies: [],
+          files: [],
+          hasWriteTools: false,
+          writeFiles: new Set(),
+          hasPlanDoc: false,
+          hasRaceFinalPlan: Boolean(plan),
+          turnId: m.turnId,
+        };
       } else {
-        round = { item, bodies: [], files: [], turnId: m.turnId };
+        round = {
+          item,
+          bodies: [],
+          files: [],
+          hasWriteTools: false,
+          writeFiles: new Set(),
+          hasPlanDoc: false,
+          hasRaceFinalPlan: false,
+          turnId: m.turnId,
+        };
       }
       continue;
     }
@@ -493,6 +610,7 @@ export function buildSeedItems(
       // 不是助手对用户的回复，不能进入赛马摘录；判据与对话流/transcript 同源。
       // planDoc 是引擎声明的权威计划正文，保留既有例外。
       if (!m.planDoc && (isEngineBookkeepingText(text) || isFenceOnlyText(text))) continue;
+      if (m.planDoc) round.hasPlanDoc = true;
       round.bodies.push(text);
       continue;
     }
@@ -503,6 +621,11 @@ export function buildSeedItems(
         continue;
       }
       pushTurnFiles(round.files, m.locations);
+      const writeInfo = classifySeedToolCallWrite(m);
+      if (writeInfo.writes) {
+        round.hasWriteTools = true;
+        for (const p of writeInfo.paths) round.writeFiles.add(p);
+      }
     }
   }
   closeRound();
@@ -532,6 +655,7 @@ export function mergeSeedItems(prev: readonly RaceSeedItem[], fresh: readonly Ra
       text: p.textEdited ? p.text : f.text,
       checked: p.checked,
       ...(p.includeAssistant !== undefined ? { includeAssistant: p.includeAssistant } : {}),
+      ...(p.assistantIsolationSource !== undefined ? { assistantIsolationSource: p.assistantIsolationSource } : {}),
       ...(p.textEdited ? { textEdited: true } : {}),
     };
     const same =
@@ -540,7 +664,12 @@ export function mergeSeedItems(prev: readonly RaceSeedItem[], fresh: readonly Ra
       p.kind === merged.kind &&
       p.assistantText === merged.assistantText &&
       p.fileCount === merged.fileCount &&
+      p.hasWriteTools === merged.hasWriteTools &&
+      p.writeFileCount === merged.writeFileCount &&
+      p.hasPlanDoc === merged.hasPlanDoc &&
+      p.hasRaceFinalPlan === merged.hasRaceFinalPlan &&
       p.includeAssistant === merged.includeAssistant &&
+      p.assistantIsolationSource === merged.assistantIsolationSource &&
       p.isRaceResult === merged.isRaceResult &&
       p.raceResultPrompt === merged.raceResultPrompt &&
       p.raceResultDelivered === merged.raceResultDelivered &&
@@ -608,7 +737,12 @@ export function toggleSeedItemAssistant(items: readonly RaceSeedItem[], id: stri
   const next = items.map((it) => {
     if (it.id !== id || !it.assistantText) return it;
     changed = true;
-    return { ...it, includeAssistant: !(it.includeAssistant ?? true) };
+    const nextInclude = !(it.includeAssistant ?? true);
+    return {
+      ...it,
+      includeAssistant: nextInclude,
+      assistantIsolationSource: 'manual' as const,
+    };
   });
   return changed ? next : (items as RaceSeedItem[]);
 }

@@ -71,7 +71,7 @@ describe('useRaceLaunchController', () => {
     expect(ctrl.get().visibleNonAuditorRoles).toEqual(['builder']);
     expect(ctrl.get().showPreJudgeSection).toBe(false);
     expect(ctrl.get().showAuditorSection).toBe(true);
-    expect(ctrl.get().requiresSourcePlan).toBe(true);
+    expect(ctrl.get().requiresSourcePlan).toBe(false);
 
     act(() => ctrl.get().setMode('audit_repair'));
     expect(ctrl.get().visibleNonAuditorRoles).toEqual(['builder']);
@@ -89,16 +89,24 @@ describe('useRaceLaunchController', () => {
     expect(ctrl.get().hasSourcePlan).toBe(true);
     expect(ctrl.get().validDesignateStrategies).toContain('adoptSource');
     expect(ctrl.get().validDesignateStrategies).toContain('preferSource');
-    expect(ctrl.get().convergeDesignateStrategy('adoptSource')).toBe('adoptSource');
+    expect(ctrl.get().convergeDesignateStrategy('adoptSource')).toEqual({
+      status: 'valid',
+      strategy: 'adoptSource',
+    });
+    expect(ctrl.get().convergeDesignateStrategy('adoptC')).toEqual({
+      status: 'needs-reselect',
+    });
     expect(ctrl.get().canSubmit({ prompt: '请审辩', preJudgeMode: 'designate', designateStrategy: 'adoptSource' })).toBe(
       true,
     );
     expect(ctrl.get().canSubmit({ prompt: '请审辩', preJudgeMode: 'designate', designateStrategy: 'adoptC' })).toBe(false);
-    expect(ctrl.get().canSubmit({ prompt: '   ', preJudgeMode: 'off' })).toBe(false);
+    expect(ctrl.get().canSubmit({ prompt: '   ', preJudgeMode: 'off' })).toBe(true);
 
     act(() => ctrl.get().setMode('build_audit'));
     act(() => ctrl.get().setSourcePlan('   '));
-    expect(ctrl.get().canSubmit({ prompt: '直接实现', preJudgeMode: 'off' })).toBe(false);
+    expect(ctrl.get().canSubmit({ prompt: '   ', preJudgeMode: 'off' })).toBe(false);
+    expect(ctrl.get().canSubmit({ prompt: '   ', preJudgeMode: 'off', checkedContextCount: 1 })).toBe(true);
+    expect(ctrl.get().canSubmit({ prompt: '直接实现', preJudgeMode: 'off' })).toBe(true);
     act(() => ctrl.get().setSourcePlan('## 冻结方案\n步骤 1'));
     expect(ctrl.get().canSubmit({ prompt: '直接实现', preJudgeMode: 'off' })).toBe(true);
     expect(ctrl.get().canSubmit({ prompt: '直接实现', preJudgeMode: 'off', busy: true })).toBe(false);

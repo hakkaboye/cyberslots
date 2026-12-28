@@ -43,6 +43,10 @@ export interface RaceFireInput {
   continuation?: import('@shared/race').RaceContinuationRef;
   continuationRequestId?: string;
   forceConcurrentWrite?: boolean;
+  inputRoute?: import('@shared/race').RaceInputRoute;
+  critiqueSourceMessageId?: string;
+  cloneFromBundleRef?: string;
+  inheritedAttachmentTurnIds?: string[];
 }
 
 export type LoadRaceArtifactOptions = RaceArtifactCacheKeyOptions;

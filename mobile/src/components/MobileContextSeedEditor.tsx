@@ -17,6 +17,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
+import { projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -80,6 +81,7 @@ export default function MobileContextSeedEditor({
   const [expanded, setExpanded] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [tipOpen, setTipOpen] = useState(false);
+  const [previewOpenId, setPreviewOpenId] = useState<string | null>(null);
 
   // 每次重新打开都收起展开区 / 退出编辑 / 关闭说明浮层：摘录块迁出为叶子后
   // 这些 UI 状态归叶子所有，若不重置，关闭后 240ms 离场窗口内重开仍会保持
@@ -89,6 +91,7 @@ export default function MobileContextSeedEditor({
     setExpanded(false);
     setEditingId(null);
     setTipOpen(false);
+    setPreviewOpenId(null);
   }, [open]);
 
   // 宿主对话此前没有用户提问 → 整块不展示（与改动前一致）。
@@ -100,9 +103,11 @@ export default function MobileContextSeedEditor({
   const hasAssistantContext = hasSeedAssistantContext(items);
   /** 说明图标的收件人清单取自共享契约表（后端改分发时 UI 自动跟随）。 */
   const roleLabel = (role: string): string => t(`raceRole${role[0]!.toUpperCase()}${role.slice(1)}` as MobileMsgKey);
+  const isStaged = recipients.includes('builder');
+  const excluded = isStaged ? [] : SEED_EXCLUDED_ROLES.filter((role) => !recipients.includes(role));
   const receiverLabels = {
     to: recipients.map(roleLabel).join(' · '),
-    not: SEED_EXCLUDED_ROLES.map((role) => roleLabel(role)).join(' · '),
+    not: excluded.map((role) => roleLabel(role)).join(' · '),
   };
 
   return (
@@ -135,8 +140,12 @@ export default function MobileContextSeedEditor({
             >
               <div className="font-medium" style={{ color: 'var(--ink)' }}>{t('raceSeedTipTitle')}</div>
               <div style={{ color: 'var(--ink-soft)' }}>✓ {receiverLabels.to}</div>
-              <div style={{ color: 'var(--ink-soft)' }}>✕ {receiverLabels.not}</div>
-              <div className="leading-relaxed" style={{ color: 'var(--ink-faint)' }}>{t('raceSeedTipWhy')}</div>
+              {receiverLabels.not && (
+                <div style={{ color: 'var(--ink-soft)' }}>✕ {receiverLabels.not}</div>
+              )}
+              <div className="leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t(isStaged ? 'raceSeedTipWhyStaged' : 'raceSeedTipWhy')}
+              </div>
             </div>
           )}
         </div>
@@ -208,6 +217,7 @@ export default function MobileContextSeedEditor({
               <div key={it.id} className="flex items-start gap-2 py-1">
                 <input
                   type="checkbox"
+                  aria-label={it.text.slice(0, 60) || t('raceWithContext')}
                   className="mt-1.5 shrink-0"
                   checked={it.checked}
                   disabled={!enabled}
@@ -242,31 +252,59 @@ export default function MobileContextSeedEditor({
                       {t(SEED_KIND_KEY[it.kind as Exclude<RaceSeedItemKind, 'normal'>])}
                     </span>
                   )}
-                  {/* 单轮助手分析开关：仅 conversation 模式序列化时生效，关掉后
-                      该轮只带我的要求（用户要求永不因助手块丢失）。 */}
-                  {it.assistantText && (
-                    <button
-                      type="button"
-                      disabled={!enabled || !onToggleAssistant}
-                      onClick={() => onToggleAssistant?.(it.id)}
-                      className="mt-1 inline-flex max-w-full items-center truncate rounded-full px-2 py-0.5 text-[10.5px] transition active:scale-95 disabled:opacity-40"
-                      style={
-                        it.includeAssistant === false
-                          ? { border: '1px solid var(--line)', background: 'var(--bg-hover)', color: 'var(--ink-faint)' }
-                          : {
-                              border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
-                              background: 'var(--accent-soft)',
-                              color: 'var(--accent)',
+                  {/* 单轮助手分析开关 + 可点灰字预览（同级兄弟按钮，零嵌套与 Box-in-Box） */}
+                  {it.assistantText && (() => {
+                    const rowView = projectSeedTurnRowView(it, lang);
+                    const previewOpen = previewOpenId === it.id;
+                    const previewPanelId = `mobile-seed-preview-${it.id}`;
+                    return (
+                      <div className="mt-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            aria-pressed={it.includeAssistant !== false}
+                            aria-label={rowView.ariaLabel}
+                            disabled={!enabled || !onToggleAssistant}
+                            onClick={() => onToggleAssistant?.(it.id)}
+                            className="inline-flex min-h-[44px] max-w-full shrink-0 items-center truncate whitespace-nowrap rounded-full px-2.5 py-0.5 text-[10.5px] transition active:scale-95 disabled:opacity-40"
+                            style={
+                              it.includeAssistant === false
+                                ? { background: 'var(--bg-hover)', color: 'var(--ink-faint)' }
+                                : { background: 'var(--accent-soft)', color: 'var(--accent)' }
                             }
-                      }
-                    >
-                      {it.includeAssistant === false
-                        ? t('raceSeedAssistantOff')
-                        : it.fileCount
-                          ? t('raceSeedAssistantOnFiles', { n: it.assistantText.length, files: it.fileCount })
-                          : t('raceSeedAssistantOn', { n: it.assistantText.length })}
-                    </button>
-                  )}
+                          >
+                            {it.includeAssistant === false
+                              ? t('raceSeedAssistantOff')
+                              : it.fileCount
+                                ? t('raceSeedAssistantOnFiles', { n: it.assistantText.length, files: it.fileCount })
+                                : t('raceSeedAssistantOn', { n: it.assistantText.length })}
+                          </button>
+                          {rowView.previewSummary && (
+                            <button
+                              type="button"
+                              aria-expanded={previewOpen}
+                              aria-controls={previewPanelId}
+                              aria-label={rowView.ariaLabel}
+                              onClick={() => setPreviewOpenId((cur) => (cur === it.id ? null : it.id))}
+                              className="inline-flex min-h-[44px] min-w-0 items-center truncate rounded-md px-1.5 text-[10.5px] transition active:bg-bg-hover"
+                              style={{ color: 'var(--ink-faint)' }}
+                            >
+                              {previewOpen ? t('raceSeedPreviewClose') : rowView.previewSummary}
+                            </button>
+                          )}
+                        </div>
+                        {previewOpen && rowView.previewBody && (
+                          <pre
+                            id={previewPanelId}
+                            className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg px-2.5 py-1.5 text-[11px] leading-normal"
+                            style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
+                          >
+                            {rowView.previewBody}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ))}

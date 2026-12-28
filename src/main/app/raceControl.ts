@@ -7,6 +7,7 @@
 import type { RaceHandoffToHostRequest, RaceHandoffToHostResult, RaceResumeOptions } from '@shared/ipc';
 import type {
   AuditorRole,
+  PreparedRaceCreateRequest,
   RaceAdoptStrategy,
   RaceAuditRoleBinding,
   RaceCreateRequest,
@@ -30,6 +31,7 @@ import type { RemoteRaceArtifactKind } from '@shared/remote';
 import { normalizeEngineId, type EngineId, type SteerCancelResult } from '@shared/types';
 import { log } from '../log/logger';
 import type { RaceManager } from '../race/RaceManager';
+import type { SessionQueryPort } from './sessionPort';
 import { trustService } from '../trust/trustService';
 import { AppCodedError } from './appResult';
 import {
@@ -51,13 +53,20 @@ export const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = [
   'audit',
   'preJudgeDetail',
   'contextSeed',
+  'stagedContext',
   'sourcePlan',
 ];
+
+export interface RaceStagedContextStorePort {
+  delete(raceId: string): void;
+}
 
 export type RaceControlPort = Pick<
   RaceManager,
   | 'list'
   | 'get'
+  | 'allocateRaceId'
+  | 'readStagedContext'
   | 'create'
   | 'adopt'
   | 'revise'
@@ -90,8 +99,14 @@ export interface RaceControlTrustPort {
 }
 
 export interface RaceControlAppDeps {
-  race?: RaceControlPort;
+  race?: RaceControlPort & {
+    prepareStagedCreate?: (preparedId: string, req: RaceCreateRequest) => Promise<PreparedRaceCreateRequest>;
+  };
   trust?: RaceControlTrustPort;
+  /** V1 分阶段需求预处理与宿主存活校验端口（只读可选子集，兼容既有单测 fake）。 */
+  sessions?: Pick<SessionQueryPort, 'hasSession' | 'isArchived'>;
+  /** V1 组合根共享单例 sidecar bundle 存储端口（与 RaceManager 同实例，D6 零值边）。 */
+  stagedStore?: RaceStagedContextStorePort;
   handoff?: {
     sessions: RaceHandoffSessionPort;
     dispatch: RaceHandoffDispatchPort;
@@ -126,9 +141,10 @@ export function readRaceArtifactBody(
     | 'pendingSubAudits'
   >,
   kind: RemoteRaceArtifactKind,
-  opts?: { subRole?: AuditorRole; round?: number },
+  opts?: { subRole?: AuditorRole; round?: number; stagedContextBody?: string },
 ): string {
   if (kind === 'contextSeed') return group.contextSeed ?? '';
+  if (kind === 'stagedContext') return opts?.stagedContextBody ?? '';
   if (kind === 'finalPlan') return group.finalPlan ?? '';
   if (kind === 'audit') {
     if (opts?.subRole) {
@@ -164,6 +180,9 @@ export function readRaceArtifactBody(
 }
 
 export class RaceControlAppService {
+  /** 按宿主会话加内存单飞锁，避免并发异步预取重复冻结或抢建场。 */
+  private readonly createFlightByHost = new Map<string, Promise<RaceGroup>>();
+
   constructor(private readonly deps: RaceControlAppDeps) {}
 
   private requireRace(): RaceControlPort {
@@ -196,6 +215,27 @@ export class RaceControlAppService {
 
   async create(req: RaceCreateRequest, opts?: { autoTrustCwd?: string }): Promise<RaceGroup> {
     const race = this.requireRace();
+    const hostKey = req.parentSessionId?.trim();
+    if (hostKey && this.createFlightByHost.has(hostKey)) {
+      throw new AppCodedError('conflict', 'race_host_create_in_progress');
+    }
+    const task = this.runCreateInternal(race, req, opts);
+    if (!hostKey) return task;
+    this.createFlightByHost.set(hostKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.createFlightByHost.get(hostKey) === task) {
+        this.createFlightByHost.delete(hostKey);
+      }
+    }
+  }
+
+  private async runCreateInternal(
+    race: RaceControlPort,
+    req: RaceCreateRequest,
+    opts?: { autoTrustCwd?: string },
+  ): Promise<RaceGroup> {
     const cwd = opts?.autoTrustCwd;
     if (cwd) {
       const trust = this.deps.trust ?? trustService;
@@ -213,9 +253,64 @@ export class RaceControlAppService {
         });
       }
     }
+    const store = this.deps.stagedStore;
+    const prepareStagedCreate = this.deps.race?.prepareStagedCreate?.bind(this.deps.race);
+    // 剥离任何外部传入的 id 及 PreparedRaceCreateRequest 专用字段，防止 IPC 调用方伪造/覆盖既有赛马或绕过配额校验。
+    const {
+      id: _ignoredExternalId,
+      stagedBundleRef: _ignoredBundleRef,
+      stagedContextHash: _ignoredCtxHash,
+      stagedTurnCount: _ignoredTurnCount,
+      hasLaunchSupplement: _ignoredHasSupp,
+      launchSupplementHash: _ignoredSuppHash,
+      attachmentManifest: _ignoredManifest,
+      preparedHostChanges: _ignoredHostChanges,
+      contextSnapshotId: _ignoredSnapshotId,
+      ...cleanReq
+    } = req as PreparedRaceCreateRequest;
+    let preparedId: string | undefined;
+    let preparedReq: PreparedRaceCreateRequest = cleanReq;
+    const needsPrepare = Boolean(
+      prepareStagedCreate &&
+        (cleanReq.cloneFromBundleRef ||
+          cleanReq.inheritedAttachmentTurnIds !== undefined ||
+          cleanReq.attachments?.length ||
+          cleanReq.critiqueSourceMessageId ||
+          cleanReq.contextRecipe ||
+          !cleanReq.prompt.trim() ||
+          cleanReq.mode === 'build_audit' ||
+          cleanReq.mode === 'audit_repair'),
+    );
     try {
-      return race.create(req);
+      if (needsPrepare && prepareStagedCreate) {
+        preparedId = race.allocateRaceId();
+        preparedReq = await prepareStagedCreate(preparedId, cleanReq);
+        preparedReq = { ...preparedReq, id: preparedId };
+      }
+      // TOCTOU 二次校验：异步预取返回后再次确认宿主仍存活且未归档
+      if (cleanReq.parentSessionId && this.deps.sessions) {
+        if (!this.deps.sessions.hasSession(cleanReq.parentSessionId) || this.deps.sessions.isArchived(cleanReq.parentSessionId)) {
+          throw new Error('race_host_unavailable');
+        }
+      }
+      const created = race.create(preparedReq);
+      // 幂等 continuation 返回旧场时，立即清理本次新预建的 sidecar 避免孤儿堆积。
+      if (preparedId && created.id !== preparedId && store) {
+        try {
+          store.delete(preparedId);
+        } catch (delErr) {
+          log.warn(SCOPE, 'failed to clean unused staged bundle after idempotent create', { preparedId, existingId: created.id }, delErr instanceof Error ? delErr : undefined);
+        }
+      }
+      return created;
     } catch (err) {
+      if (preparedId && store) {
+        try {
+          store.delete(preparedId);
+        } catch (delErr) {
+          log.warn(SCOPE, 'failed to rollback staged bundle after create failure', { preparedId }, delErr instanceof Error ? delErr : undefined);
+        }
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.startsWith('invalid_params')) {
         throw new AppCodedError('invalid-params', msg);
@@ -571,11 +666,12 @@ export class RaceControlAppService {
     }
     const group = this.requireGroup(raceId);
     const k = kind as RemoteRaceArtifactKind;
+    const stagedContextBody = k === 'stagedContext' ? this.requireRace().readStagedContext(raceId) : undefined;
     return {
       kind: k,
       ...(subRole ? { subRole } : {}),
       ...(round !== undefined ? { round } : {}),
-      text: readRaceArtifactBody(group, k, { subRole, round }),
+      text: readRaceArtifactBody(group, k, { subRole, round, stagedContextBody }),
     };
   }
 

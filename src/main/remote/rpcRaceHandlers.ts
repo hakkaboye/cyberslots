@@ -98,8 +98,14 @@ export function raceDefaults(host: RpcRaceHost): RemoteRaceDefaults {
 export async function raceCreate(host: RpcRaceHost, params: Record<string, unknown>): Promise<RemoteRaceCreateResult> {
   if (!host.deps.race) throw new RemoteError(-32603, 'race_unavailable');
   const meta = requireRemoteSession(host.deps.sessions, params.parentSessionId);
-  const prompt = str(params.prompt, 'prompt', RACE_PROMPT_MAX_CHARS).trim();
-  if (!prompt) throw new RemoteError(-32602, 'invalid_params: prompt');
+  const rawPrompt = params.prompt;
+  if (rawPrompt !== undefined && typeof rawPrompt !== 'string') {
+    throw new RemoteError(-32602, 'invalid_params: prompt');
+  }
+  const prompt = (rawPrompt ?? '').trim();
+  if (prompt.length > RACE_PROMPT_MAX_CHARS) {
+    throw new RemoteError(-32602, 'invalid_params: prompt too long');
+  }
 
   const defaults = raceDefaults(host);
   const rawRoles = params.roles && typeof params.roles === 'object' ? (params.roles as Record<string, unknown>) : {};
@@ -229,6 +235,35 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
   const contextSeed = contextRecipe
     ? (contextRecipe.mode === 'none' ? undefined : (typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : undefined))
     : (typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : buildRaceContextSeed(host.deps.sessions.getMessages(meta.id))) || undefined;
+  const critiqueSourceMessageId =
+    typeof params.critiqueSourceMessageId === 'string' && params.critiqueSourceMessageId.trim()
+      ? params.critiqueSourceMessageId.trim().slice(0, 160)
+      : undefined;
+  const inheritedAttachmentTurnIds =
+    Array.isArray(params.inheritedAttachmentTurnIds)
+      ? params.inheritedAttachmentTurnIds
+          .filter((x): x is string => typeof x === 'string' && x.length > 0 && x.length <= 160)
+          .slice(0, 5_000)
+      : undefined;
+  const cloneFromBundleRef =
+    typeof params.cloneFromBundleRef === 'string' && params.cloneFromBundleRef.trim()
+      ? params.cloneFromBundleRef.trim().slice(0, 160)
+      : undefined;
+  if (cloneFromBundleRef) {
+    const srcRace = host.deps.race.get(cloneFromBundleRef);
+    if (srcRace?.parentSessionId && srcRace.parentSessionId !== meta.id) {
+      requireRemoteSession(host.deps.sessions, srcRace.parentSessionId);
+    }
+  }
+  const rawInputRoute = params.inputRoute;
+  const inputRoute =
+    rawInputRoute === 'direct' ||
+    rawInputRoute === 'source-plan' ||
+    rawInputRoute === 'staged-context' ||
+    rawInputRoute === 'host-changes' ||
+    rawInputRoute === 'clone'
+      ? rawInputRoute
+      : undefined;
 
   const group = await wrapAppRpc(() =>
     host.apps.raceControl.create(
@@ -238,6 +273,10 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
         ...(continuation ? { continuation } : {}),
         ...(continuationRequestId ? { continuationRequestId } : {}),
         ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+        ...(inputRoute ? { inputRoute } : {}),
+        ...(critiqueSourceMessageId ? { critiqueSourceMessageId } : {}),
+        ...(inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds } : {}),
+        ...(cloneFromBundleRef ? { cloneFromBundleRef } : {}),
         prompt,
         cwd: meta.cwd,
         roles: cfg,
@@ -254,9 +293,11 @@ export async function raceCreate(host: RpcRaceHost, params: Record<string, unkno
       { autoTrustCwd: meta.cwd },
     ),
   );
-  // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
+  // 首条消息即赛马：宿主会话仍是默认标题且非系统派生标题时，用赛马任务命名（桌面 raceStore
   // startRace 的 autoTitleIfDefault 同口径）。
-  host.apps.sessionDispatch.autoTitleIfDefault(meta.id, prompt);
+  if (!group.promptDerived && prompt) {
+    host.apps.sessionDispatch.autoTitleIfDefault(meta.id, prompt);
+  }
   return { raceId: group.id, race: projectRace(host, group) };
 }
 

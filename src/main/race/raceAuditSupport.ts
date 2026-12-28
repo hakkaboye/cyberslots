@@ -4,7 +4,7 @@
  * 承担从 `RaceOrchestrator.ts` 拆出的全部审计职责（避免编排器突破 400 分支预算）：
  *  - 统一 0..3 槽位并行屏障与 `pendingSubAudits` 断点续跑（绑定 diff 摘要哈希）；
  *  - 汇总前重读 `builderChangesDigest`，兜底契约 483 空交付（置 `subAudits: undefined`）；
- *  - 第 2+ 轮复审差分提示词（`builderReplySummary` 仅发给上轮 FAIL 槽位，PASS 槽位聚焦回归）；
+ *  - 第 2+ 轮复审聚焦全盘需求与上轮问题回归（不再向审计员注入 `builderReplySummary`）；
  *  - 单槽位故障重试（仅推进 `roleRetryTokens[role]`，绝不递增全局 `generation`）；
  *  - 故障槽位永久移除（方案 A，移除后立即触发 `tryFinalizeAudit()` 防屏障死锁）；
  *  - 审计前编组原子替换（`setAuditorRoster`）。
@@ -41,6 +41,8 @@ import { L, mainLang } from '../i18n';
 import type { RaceSessionHost } from './RaceOrchestrator';
 import { auditPrompt, continuePrompt, withGuard } from './racePrompts';
 import { builderChangesDigest, toPersistedAuditResult } from './raceReopenSupport';
+import { countPendingConfirmItems } from '@shared/raceRequirementContext';
+import { computeAuditSpecHash, resolveRaceRequirementSpec } from './raceStagedInputSupport';
 import { computeWorkspaceContentDigest, RACE_AUDIT_BOOT_NONCE } from './raceWorkspaceDigest';
 import { RaceControlError, isSupersededError } from './raceChainError';
 import { roleSessionLostError } from './raceRoleSupport';
@@ -74,6 +76,8 @@ export interface RaceAuditSupportHost {
     cfg: RaceRoleConfig;
     initialPrompt: string;
     retryPrompt: string;
+    initialAttachments?: string[];
+    onFirstDispatched?: () => void;
     myGen: number;
   }): Promise<string>;
   runRepair(g: RaceGroup, trigger: RaceAuditResult): Promise<void>;
@@ -119,13 +123,16 @@ export interface ComputedAuditRoundDigest {
   digestHash: string;
   wsDigest?: string;
   enforceNonEmptyDiff: boolean;
+  hostChangeClue?: string;
+  auditSpecHash?: string;
 }
 
 /**
  * `runRaceAuditing`、`tryFinalizeAudit`、`retryRaceAuditor` 共享的唯一审计证据/指纹函数：
  *  - `builder_diff`（full / build_audit）：复用 `builderChangesDigest` + 契约 483 空交付拒 PASS；
  *  - `workspace_review` 第 0 轮（audit_repair）：真实内容指纹 `ws:<sha256>`，不可得时用 `batch:${BOOT_NONCE}:${gen}`，不强制非空 diff；
- *  - `workspace_review` 第 1+ 轮（audit_repair 复审）：合成 `sha256(wsDigest + '\0' + builderDigest)`，保留修复空改动核验。
+ *  - `workspace_review` 第 1+ 轮（audit_repair 复审）：合成 `sha256(wsDigest + '\0' + builderDigest)`，保留修复空改动核验；
+ *  - `auditSpecHash` 并入 `digestHash`，规格/附件/参考数据块变化自动失效旧子审计缓存。
  */
 export async function computeAuditRoundDigest(
   ctx: Pick<RaceAuditSupportHost, 'host'>,
@@ -133,13 +140,19 @@ export async function computeAuditRoundDigest(
   myGen: number,
 ): Promise<ComputedAuditRoundDigest> {
   const evidenceKind = raceFlowSpec(g.mode).auditEvidence;
+  const hostChangeClue =
+    evidenceKind === 'workspace_review' && g.parentSessionId && ctx.host.collectHostChangeClue
+      ? await ctx.host.collectHostChangeClue(g.parentSessionId)
+      : undefined;
+  const auditSpecHash = computeAuditSpecHash(g, hostChangeClue);
   if (evidenceKind !== 'workspace_review') {
     const digest = await builderChangesDigest(ctx.host, g);
     return {
       evidence: 'builder_diff',
       digest,
-      digestHash: auditDigestHash(digest),
+      digestHash: auditDigestHash(`${digest}\0${auditSpecHash}`),
       enforceNonEmptyDiff: true,
+      auditSpecHash,
     };
   }
   if (g.repairRound === 0) {
@@ -147,29 +160,32 @@ export async function computeAuditRoundDigest(
       computeWorkspaceContentDigest(g.cwd),
       builderChangesDigest(ctx.host, g),
     ]);
+    const baseHash = wsDigest ? `ws:${wsDigest}` : `batch:${RACE_AUDIT_BOOT_NONCE}:${myGen}`;
     return {
       evidence: 'workspace_review',
       digest,
       wsDigest,
-      digestHash: wsDigest ? `ws:${wsDigest}` : `batch:${RACE_AUDIT_BOOT_NONCE}:${myGen}`,
+      digestHash: auditDigestHash(`${baseHash}\0${auditSpecHash}`),
       enforceNonEmptyDiff: false,
+      ...(hostChangeClue ? { hostChangeClue } : {}),
+      auditSpecHash,
     };
   }
   const [wsDigest, builderDigest] = await Promise.all([
     computeWorkspaceContentDigest(g.cwd),
     builderChangesDigest(ctx.host, g),
   ]);
-  const digestHash = wsDigest
-    ? auditDigestHash(`${wsDigest}\0${builderDigest}`)
-    : builderDigest
-      ? auditDigestHash(builderDigest)
-      : '';
+  const baseHash = wsDigest
+    ? `${wsDigest}\0${builderDigest}`
+    : builderDigest;
   return {
     evidence: 'workspace_review',
     digest: builderDigest,
     wsDigest,
-    digestHash,
+    digestHash: baseHash ? auditDigestHash(`${baseHash}\0${auditSpecHash}`) : '',
     enforceNonEmptyDiff: true,
+    ...(hostChangeClue ? { hostChangeClue } : {}),
+    auditSpecHash,
   };
 }
 
@@ -225,21 +241,42 @@ function buildRoundReauditOptions(
   g: RaceGroup,
   role: AuditorRole,
   multiRole: boolean,
-): { reauditMode?: 'prior_fail' | 'prior_pass'; builderReplySummary?: string } {
+): { reauditMode?: 'prior_fail' | 'prior_pass' } {
   if (g.repairRound <= 0 || !g.repairHistory?.length) return {};
   const lastRepair = g.repairHistory[g.repairHistory.length - 1];
   if (!lastRepair?.trigger) return {};
   const priorSub = lastRepair.trigger.subAudits?.find((s) => s.role === role);
   if (priorSub) {
     if (!priorSub.passed) {
-      return {
-        reauditMode: 'prior_fail',
-        ...(lastRepair.builderReplySummary ? { builderReplySummary: lastRepair.builderReplySummary } : {}),
-      };
+      return { reauditMode: 'prior_fail' };
     }
     return multiRole ? { reauditMode: 'prior_pass' } : {};
   }
   return {};
+}
+
+function resolveAuditorManifestAttachments(
+  host: RaceSessionHost,
+  g: RaceGroup,
+  role: AuditorRole,
+  sessionId: string,
+  specHash: string,
+): { attachments?: string[]; shouldAck: boolean } {
+  const manifest = g.attachmentManifest;
+  if (!manifest?.length || !host.resolveStagedAttachmentPath) return { shouldAck: false };
+  const prev = g.roleDeliveredSpecs?.[role];
+  if (prev && prev.sessionId === sessionId && prev.specHash === specHash && prev.attachmentsDelivered) {
+    return { shouldAck: false };
+  }
+  const paths: string[] = [];
+  for (const item of manifest) {
+    const resolved = host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
+    if (!resolved) {
+      throw new Error('invalid_params: race_attachment_missing');
+    }
+    paths.push(resolved);
+  }
+  return { attachments: paths.length ? paths : undefined, shouldAck: paths.length > 0 };
 }
 
 async function runSingleAuditorSlot(
@@ -247,7 +284,6 @@ async function runSingleAuditorSlot(
   g: RaceGroup,
   role: AuditorRole,
   computed: ComputedAuditRoundDigest,
-  targetSpec: string,
   myGen: number,
   retryToken: number,
   roleLabel: string,
@@ -268,15 +304,26 @@ async function runSingleAuditorSlot(
     const auditorNotes = g.stageNotes?.[role]?.map((n) => n.text).filter(Boolean);
     const reauditOpts = buildRoundReauditOptions(g, role, isMulti);
     const hasCustomRolePersona = Boolean(binding?.focusPrompt?.trim()) || Boolean(binding?.customName);
+    const bundle = ctx.host.readStagedBundle?.(g.id);
+    const reqSpec = resolveRaceRequirementSpec(g, bundle);
+    const specHash = computed.auditSpecHash ?? computeAuditSpecHash(g, computed.hostChangeClue);
+    const manifestAtt = resolveAuditorManifestAttachments(ctx.host, g, role, auditorId, specHash);
+    const hasPendingConfirm =
+      countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0;
+    const prevAuditorAck = g.roleDeliveredSpecs?.[role];
     const prompt = withGuard(
-      auditPrompt(targetSpec, computed.digest, {
+      auditPrompt(reqSpec.finalPlan ?? '', computed.digest, {
         ...(auditorNotes?.length ? { userNotes: auditorNotes } : {}),
         ...(isMulti || hasCustomRolePersona ? { roleLabel } : {}),
         ...(binding?.focusPrompt ? { roleFocusPrompt: binding.focusPrompt } : {}),
         ...reauditOpts,
         auditEvidence: computed.evidence,
         repairRound: g.repairRound,
-        taskPrompt: g.prompt,
+        taskPrompt: reqSpec.finalPlan ? reqSpec.supplement : (reqSpec.supplement ?? ''),
+        ...(reqSpec.finalPlan && reqSpec.supplement ? { supplement: reqSpec.supplement } : {}),
+        ...(reqSpec.stagedBlock ? { stagedContextBlock: reqSpec.stagedBlock } : {}),
+        ...(computed.hostChangeClue ? { hostChangeClue: computed.hostChangeClue } : {}),
+        ...(hasPendingConfirm ? { hasPendingConfirm: true } : {}),
       }),
       ctx.needsGuard(role, cfg),
     );
@@ -288,6 +335,26 @@ async function runSingleAuditorSlot(
       cfg,
       initialPrompt: prompt,
       retryPrompt: continuePrompt(),
+      initialAttachments: manifestAtt.attachments,
+      onFirstDispatched: () => {
+        const alreadyDelivered = Boolean(
+          prevAuditorAck &&
+            prevAuditorAck.sessionId === auditorId &&
+            prevAuditorAck.specHash === specHash &&
+            prevAuditorAck.attachmentsDelivered,
+        );
+        ctx.commitTransition(
+          g,
+          {
+            type: 'role.ackSpecDelivered',
+            role,
+            sessionId: auditorId,
+            specHash,
+            attachmentsDelivered: Boolean(manifestAtt.shouldAck || alreadyDelivered),
+          },
+          { generation: myGen },
+        );
+      },
       myGen,
     });
     clearPreparing();
@@ -357,7 +424,6 @@ async function runSingleAuditorSlot(
         g,
         role,
         computed,
-        targetSpec,
         myGen,
         retryToken,
         roleLabel,
@@ -495,7 +561,6 @@ async function runFinalizeAuditOnce(
         mismatched,
         isWorkspaceRound0,
       });
-      const targetSpec = g.finalPlan?.trim() || g.prompt;
       const labels = resolveAuditRoleLabels(active, g.auditRoleBindings, mainLang());
       const isMulti = active.length > 1;
       const settled = await Promise.allSettled(
@@ -507,7 +572,6 @@ async function runFinalizeAuditOnce(
             g,
             role,
             latest,
-            targetSpec,
             myGen,
             token,
             labels[role],
@@ -609,7 +673,6 @@ export async function runRaceAuditing(
     clearInitialPreparing?.();
   }
 
-  const targetSpec = g.finalPlan?.trim() || g.prompt;
   const labels = resolveAuditRoleLabels(active, g.auditRoleBindings, mainLang());
 
   // 断点续跑仅重跑缺失、故障或摘要失配的槽位；若已全部有效则直接收口。
@@ -630,7 +693,6 @@ export async function runRaceAuditing(
         g,
         role,
         computed,
-        targetSpec,
         myGen,
         token,
         labels[role],
@@ -659,7 +721,6 @@ export function retryRaceAuditor(ctx: RaceAuditSupportHost, raceId: string, role
   const active = activeAuditorRoles(g);
   const isMulti = active.length > 1;
   const labels = resolveAuditRoleLabels(active, g.auditRoleBindings, mainLang());
-  const targetSpec = g.finalPlan?.trim() || g.prompt;
 
   const runBody = async (): Promise<void> => {
     const computed = await computeAuditRoundDigest(ctx, g, myGen);
@@ -669,7 +730,6 @@ export function retryRaceAuditor(ctx: RaceAuditSupportHost, raceId: string, role
       g,
       role,
       computed,
-      targetSpec,
       myGen,
       retryToken,
       labels[role],

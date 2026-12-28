@@ -2,14 +2,15 @@
  * useRaceSeedController — 赛马「携带宿主对话摘录」的跨端无头状态机。
  *
  * 统一桌面 `RaceSetup` 与手机 `RaceFireSheet` 的：
- *  - 打开重置（`withContext = true`、`seedMode = 'user-only'`、`seedTouched` 清空）
- *  - 首开建表 vs 打开期间增量 merge（保留用户已编辑文案、勾选态与助手开关）
- *  - 任务书输入变更时重分类未手动碰过的条目
+ *  - 打开重置（尊重用户手动 touched 状态）
+ *  - 首开建表 vs 打开期间增量 merge（每次均执行纯函数 `applyDefaultTurnIsolation` 并清理过期 id）
+ *  - `reclassifySeedItems` 仅消费用户手写前缀 `userAuthoredPrompt`（不受程序化写入误触发）
  *  - 助手素材消失时把 `'conversation'` 自动退回 `'user-only'`
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { raceFlowSpec, type RaceWorkflowMode } from '@shared/raceFlow';
 import {
   buildSeedItems,
   editSeedItemText,
@@ -25,12 +26,46 @@ import {
   type SeedSourceMessage,
 } from '@shared/raceSeed';
 
+/**
+ * 纯函数：按工作流策略为每轮助手分析施加默认隔离标记（保留用户手动 `assistantTouched` 选择）。
+ * 在每次 `buildSeedItems` 与 `mergeSeedItems` 后统一执行。
+ */
+export function applyDefaultTurnIsolation(
+  items: readonly RaceSeedItem[],
+  workflowMode: RaceWorkflowMode | undefined,
+  assistantTouched: ReadonlySet<string>,
+): RaceSeedItem[] {
+  const isolateByDefault = raceFlowSpec(workflowMode).defaultSeedPolicy === 'staged-auto';
+  let changed = false;
+  const next = items.map((it) => {
+    if (!it.assistantText) return it;
+    if (assistantTouched.has(it.id)) return it;
+    if (isolateByDefault) {
+      if (it.includeAssistant === false && it.assistantIsolationSource === 'default') return it;
+      changed = true;
+      return { ...it, includeAssistant: false, assistantIsolationSource: 'default' as const };
+    }
+    // 切回规划模式时仅恢复系统默认隔离的条目，绝不覆盖用户手动隔离
+    if (it.assistantIsolationSource === 'default') {
+      changed = true;
+      const { assistantIsolationSource: _src, ...rest } = it;
+      return { ...rest, includeAssistant: true };
+    }
+    return it;
+  });
+  return changed ? next : (items as RaceSeedItem[]);
+}
+
 export interface UseRaceSeedControllerOptions {
   readonly open: boolean;
   readonly sourceMessages: readonly SeedSourceMessage[];
   readonly gapIndex?: number;
   readonly lang: SeedLang;
   readonly prompt: string;
+  /** 仅用户手写前缀（缺省回落 `prompt`，确保程序化提炼/撤销不误触发重分类）。 */
+  readonly userAuthoredPrompt?: string;
+  /** 当前赛马工作流模式（用于默认隔离策略 `planning-user-only` / `staged-auto`）。 */
+  readonly workflowMode?: RaceWorkflowMode;
 }
 
 export function useRaceSeedController({
@@ -39,24 +74,35 @@ export function useRaceSeedController({
   gapIndex,
   lang,
   prompt,
+  userAuthoredPrompt,
+  workflowMode = 'full',
 }: UseRaceSeedControllerOptions) {
-  const [withContext, setWithContext] = useState(true);
+  const [withContext, setWithContextState] = useState(true);
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
-  const [seedMode, setSeedMode] = useState<RaceSeedMode>('user-only');
+  const [seedMode, setSeedModeState] = useState<RaceSeedMode>('user-only');
   const seedTouched = useRef<Set<string>>(new Set());
+  const assistantTouched = useRef<Set<string>>(new Set());
+  const enabledTouched = useRef(false);
+  const modeTouched = useRef(false);
   const seedOpened = useRef(false);
+  const effectivePrompt = userAuthoredPrompt ?? prompt;
   const promptRef = useRef('');
-  promptRef.current = prompt;
+  promptRef.current = effectivePrompt;
+  const workflowModeRef = useRef<RaceWorkflowMode>(workflowMode);
+  workflowModeRef.current = workflowMode;
 
   // 每次打开面板重置开关与手动痕迹。
   useEffect(() => {
     if (!open) return;
-    setWithContext(true);
-    setSeedMode('user-only');
+    setWithContextState(true);
+    setSeedModeState('user-only');
     seedTouched.current = new Set();
+    assistantTouched.current = new Set();
+    enabledTouched.current = false;
+    modeTouched.current = false;
   }, [open]);
 
-  // 首次打开重建摘录；打开期间宿主对话推送更新时增量合并。
+  // 首次打开重建摘录；打开期间宿主对话推送更新时增量合并并清理过期 id。
   useEffect(() => {
     if (!open) {
       seedOpened.current = false;
@@ -64,26 +110,50 @@ export function useRaceSeedController({
     }
     const shouldMerge = seedOpened.current;
     const fresh = buildSeedItems(sourceMessages, '', lang, gapIndex);
+    const liveIds = new Set(fresh.map((it) => it.id));
+    for (const id of [...seedTouched.current]) {
+      if (!liveIds.has(id)) seedTouched.current.delete(id);
+    }
+    for (const id of [...assistantTouched.current]) {
+      if (!liveIds.has(id)) assistantTouched.current.delete(id);
+    }
     setSeedItems((prev) => {
       const merged = shouldMerge ? mergeSeedItems(prev, fresh) : fresh;
-      return reclassifySeedItems(merged, promptRef.current, seedTouched.current);
+      const isolated = applyDefaultTurnIsolation(merged, workflowModeRef.current, assistantTouched.current);
+      return reclassifySeedItems(isolated, promptRef.current, seedTouched.current);
     });
     seedOpened.current = true;
   }, [open, sourceMessages, gapIndex, lang]);
+
+  // 切换工作流模式时对未手动碰过的轮次重算默认隔离（保留 manual 选择）。
+  useEffect(() => {
+    if (!open) return;
+    setSeedItems((prev) => applyDefaultTurnIsolation(prev, workflowMode, assistantTouched.current));
+  }, [open, workflowMode]);
 
   // 助手产出消失（窗口回退）时退回仅我的要求。
   useEffect(() => {
     if (!open) return;
     if (seedMode === 'conversation' && !hasSeedAssistantContext(seedItems)) {
-      setSeedMode('user-only');
+      setSeedModeState('user-only');
     }
   }, [open, seedMode, seedItems]);
 
-  // 任务书变化时重分类尚未手动碰过的条目。
+  // 仅当用户手写前缀变化时重分类尚未手动碰过的条目。
   useEffect(() => {
     if (!open) return;
-    setSeedItems((prev) => reclassifySeedItems(prev, prompt, seedTouched.current));
-  }, [open, prompt]);
+    setSeedItems((prev) => reclassifySeedItems(prev, effectivePrompt, seedTouched.current));
+  }, [open, effectivePrompt]);
+
+  const setWithContext = useCallback((next: boolean | ((prev: boolean) => boolean)): void => {
+    enabledTouched.current = true;
+    setWithContextState(next);
+  }, []);
+
+  const setSeedMode = useCallback((next: RaceSeedMode | ((prev: RaceSeedMode) => RaceSeedMode)): void => {
+    modeTouched.current = true;
+    setSeedModeState(next);
+  }, []);
 
   const onToggleSeedItem = useCallback((id: string): void => {
     seedTouched.current.add(id);
@@ -95,16 +165,23 @@ export function useRaceSeedController({
     setSeedItems((prev) => editSeedItemText(prev, id, text));
   }, []);
 
+  const seedItemsRef = useRef<RaceSeedItem[]>([]);
+  seedItemsRef.current = seedItems;
+
   const onToggleAllSeedItems = useCallback((checked: boolean): void => {
-    setSeedItems((prev) => {
-      seedTouched.current = new Set(prev.map((it) => it.id));
-      return setAllSeedItemsChecked(prev, checked);
-    });
+    seedTouched.current = new Set(seedItemsRef.current.map((it) => it.id));
+    setSeedItems((prev) => setAllSeedItemsChecked(prev, checked));
   }, []);
 
   const onToggleSeedAssistant = useCallback((id: string): void => {
+    assistantTouched.current.add(id);
     setSeedItems((prev) => toggleSeedItemAssistant(prev, id));
   }, []);
+
+  const checkedTurnIds = useMemo(
+    () => (withContext ? seedItems.filter((it) => it.checked).map((it) => it.id) : []),
+    [seedItems, withContext],
+  );
 
   return {
     withContext,
@@ -112,6 +189,10 @@ export function useRaceSeedController({
     seedItems,
     seedMode,
     setSeedMode,
+    checkedTurnIds,
+    enabledTouchedRef: enabledTouched,
+    modeTouchedRef: modeTouched,
+    assistantTouchedRef: assistantTouched,
     onToggleSeedItem,
     onEditSeedItem,
     onToggleAllSeedItems,

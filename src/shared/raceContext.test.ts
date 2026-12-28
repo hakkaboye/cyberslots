@@ -142,4 +142,36 @@ describe('raceContext · 配方与冻结快照', () => {
       text: expect.stringContaining('Audit failed · manually approved, historical reference only'),
     });
   });
+
+  it('parseRaceContextRecipe 与 includedIds 取交集并互斥去重，buildRaceContextSnapshot 遵守 defaultStrippedIds', () => {
+    const parsed = parseRaceContextRecipe({
+      version: 1,
+      mode: 'conversation',
+      includedIds: ['u1', 'u2'],
+      includeAssistantIds: ['u1', 'ghost'],
+      stripAssistantIds: ['u1', 'u2', 'ghost'],
+      defaultStrippedIds: ['u2', 'ghost'],
+    });
+    expect(parsed).toEqual({
+      version: 1,
+      mode: 'conversation',
+      includedIds: ['u1', 'u2'],
+      includeAssistantIds: ['u1'],
+      stripAssistantIds: ['u2'],
+    });
+
+    const host: UnifiedMessage[] = [
+      user('u1', 'q1', 1),
+      text('a1', 'reply1', 1),
+      user('u2', 'q2', 2),
+      text('a2', 'reply2', 2),
+    ];
+    const snap = buildRaceContextSnapshot(
+      host,
+      { version: 1, mode: 'conversation', includedIds: ['u1', 'u2'], defaultStrippedIds: ['u1'], includeAssistantIds: ['u2'] },
+      'r-def',
+      1,
+    );
+    expect(snap?.messages.map((m) => m.id)).toEqual(['u1', 'u2', 'a2']);
+  });
 });

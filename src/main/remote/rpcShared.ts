@@ -485,7 +485,11 @@ export function ingestSelections(
       }
       if (!text) {
         const group = deps.race?.get(raceId);
-        if (group) text = readRaceArtifactBody(group, fromSelectionArtifactKind(artifactKind));
+        const mappedKind = fromSelectionArtifactKind(artifactKind);
+        if (group) {
+          const stagedContextBody = mappedKind === 'stagedContext' ? deps.race?.readStagedContext(raceId) : undefined;
+          text = readRaceArtifactBody(group, mappedKind, { stagedContextBody });
+        }
       }
       return {
         id,

@@ -572,9 +572,9 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(raceCreatePayload?.maxRepairRounds).toBe(8);
   });
 
-  it('P1-3 & P2-4：禁用选手 C 时收敛 defaultDesignateStrategy / clone / checkbox 切换，并克隆恢复 designateComment', async () => {
+  it('P1-3 & P2-4：禁用选手 C 时失效策略提示重新选择并阻断发令（零静默回退），并克隆恢复 designateComment', async () => {
     const latestPayload = (): Record<string, unknown> | undefined => raceCreatePayload;
-    // 1. 默认设置禁用选手 C 但残留 adoptC：打开即收敛到 adoptA，发令不提交 adoptC
+    // 1. 默认设置禁用选手 C 但残留 adoptC：提示重新选择且发令禁用，手动选「采纳 A」后正常提交
     useChatStore.setState({
       settings: {
         ...(useChatStore.getState().settings as unknown as Record<string, unknown>),
@@ -590,7 +590,14 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     await flush();
 
     expect(document.body.textContent).not.toContain('采纳 C');
+    expect(document.body.textContent).toContain('请重新选择策略');
     typePrompt('默认收敛测试');
+    expect(fireButton().disabled).toBe(true);
+    const adoptABtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
+    expect(adoptABtn).toBeDefined();
+    act(() => adoptABtn!.click());
+    await flush();
+    expect(fireButton().disabled).toBe(false);
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));
@@ -598,7 +605,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(latestPayload()?.preJudgeMode).toBe('designate');
     expect(latestPayload()?.designateStrategy).toBe('adoptA');
 
-    // 2. 克隆启用 C + preferC + designateComment，随后关闭选手 C 立即收敛并保留评语
+    // 2. 克隆启用 C + preferC + designateComment，随后关闭选手 C 提示重新选择并保留评语
     raceCreatePayload = undefined;
     act(() => {
       useRaceStore.getState().openSetup({
@@ -635,7 +642,12 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     await flush();
 
     expect(document.body.textContent).not.toContain('以 C 为准');
-    typePrompt('关闭 C 收敛测试');
+    expect(document.body.textContent).toContain('请重新选择策略');
+    typePrompt('关闭 C 需重选测试');
+    expect(fireButton().disabled).toBe(true);
+    const adoptABtn2 = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
+    act(() => adoptABtn2!.click());
+    await flush();
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));
@@ -643,7 +655,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(latestPayload()?.designateStrategy).toBe('adoptA');
     expect(latestPayload()?.designateComment).toBe('保留边界校验');
 
-    // 3. 克隆时若 includeC 已为 false 且携带 adoptC，打开即收敛
+    // 3. 克隆时若 includeC 已为 false 且携带 preferC，打开即提示重新选择且阻断发令
     raceCreatePayload = undefined;
     act(() => {
       useRaceStore.getState().openSetup({
@@ -665,7 +677,12 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
       });
     });
     await flush();
-    typePrompt('克隆已禁用 C 收敛测试');
+    typePrompt('克隆已禁用 C 需重选测试');
+    expect(document.body.textContent).toContain('请重新选择策略');
+    expect(fireButton().disabled).toBe(true);
+    const adoptABtn3 = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
+    act(() => adoptABtn3!.click());
+    await flush();
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));

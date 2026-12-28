@@ -887,7 +887,7 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
       const spec = RACE_ARTIFACT_SPECS[kind];
       expect(spec.kind).toBe(kind);
       expect(desktopArtifactKindToRemote(spec.desktopKind)).toBe(kind);
-      expect(readRaceArtifactBody(sampleGroup, kind).length).toBeGreaterThan(0);
+      expect(readRaceArtifactBody(sampleGroup, kind, kind === 'stagedContext' ? { stagedContextBody: 'SC' } : undefined).length).toBeGreaterThan(0);
     }
 
     // 契约 687：动作簇顺序与分组完整无重无漏

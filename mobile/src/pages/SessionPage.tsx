@@ -2549,6 +2549,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         workspaceRefreshKey={workspaceRefreshKey}
         changesRefreshTick={changesExternalTick}
         sessionChanges={sessionChangesReady ? changesState.entries : undefined}
+        sessionChangesReady={sessionChangesReady}
         onRequestRefreshChanges={requestChangesRefresh}
         appendDraftSnippet={appendDraftSnippet}
         addDraftFileRef={addDraftFileRef}

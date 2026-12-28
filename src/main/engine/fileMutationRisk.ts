@@ -117,6 +117,8 @@ export interface EditReceipt {
   created?: true;
 }
 
+import { isReadOnlySubagentRole } from '@shared/shellMutationRisk';
+
 /** 明确是「整文件写入」的工具名（小写比较）。 */
 const WRITE_TOOL_NAMES = new Set([
   'write',
@@ -132,30 +134,10 @@ const WRITE_TOOL_NAMES = new Set([
 /** 只有 toolKind 与 toolName 都缺失时才允许用标题兜底判 Write/Create。 */
 const WRITE_TITLE_RE = /^(?:writing|creating|写入|创建)/i;
 
-/** 已知只读子代理角色（Explore / Research / Plan / Scout / Reviewer）：
- *  禁止将同回合主代理的 E2 编辑误废成 `opaqueWrites`。 */
-const READ_ONLY_SUBAGENT_ROLES = new Set([
-  'research',
-  'researcher',
-  'explore',
-  'explorer',
-  'plan',
-  'planner',
-  'scout',
-  'reviewer',
-  'security-reviewer',
-  'code-reviewer',
-  'code-auditor',
-  'read-only',
-  'readonly',
-]);
-
 /** 判断子代理任务卡是否属于已知只读角色。 */
 export function isReadOnlySubagent(event: Pick<ToolUpsertEvent, 'toolKind' | 'content'>): boolean {
   if (event.toolKind?.toLowerCase() !== 'task') return false;
-  const raw = event.content?.subagent?.agentType?.trim().toLowerCase();
-  if (!raw) return false;
-  return READ_ONLY_SUBAGENT_ROLES.has(raw.slice(raw.lastIndexOf(':') + 1));
+  return isReadOnlySubagentRole(event.content?.subagent?.agentType);
 }
 
 interface ParsedHunk {

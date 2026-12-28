@@ -66,6 +66,10 @@ export async function fireRaceAction(
       ...(input.continuation ? { continuation: input.continuation } : {}),
       ...(input.continuationRequestId ? { continuationRequestId: input.continuationRequestId } : {}),
       ...(input.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+      ...(input.inputRoute ? { inputRoute: input.inputRoute } : {}),
+      ...(input.critiqueSourceMessageId ? { critiqueSourceMessageId: input.critiqueSourceMessageId } : {}),
+      ...(input.cloneFromBundleRef ? { cloneFromBundleRef: input.cloneFromBundleRef } : {}),
+      ...(input.inheritedAttachmentTurnIds !== undefined ? { inheritedAttachmentTurnIds: input.inheritedAttachmentTurnIds } : {}),
     },
     timeout,
   );

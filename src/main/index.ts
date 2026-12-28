@@ -28,6 +28,7 @@ import { actCronRail, attachCronRail } from './cron/rail';
 import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
+import { RaceStagedContextStore } from './race/RaceStagedContextStore';
 import { RaceViewPushCoalescer } from './race/raceViewModel';
 import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -1320,7 +1321,8 @@ function startApp(): void {
     const domainBus = createDomainEventBus();
     bridgeSessionDomainPort(domainBus, sessions.domainEvents);
     cron = new CronService(sessions, settings, directUsage);
-    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap });
+    const stagedStore = new RaceStagedContextStore(join(app.getPath('userData'), 'race-staged'));
+    race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap, stagedStore });
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
     // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
     const raceForUsage = race;
@@ -1404,6 +1406,7 @@ function startApp(): void {
         normalizeHandover: normalizeCronHandover,
       },
       trust: trustService,
+      stagedStore,
     });
     applicationRef = application;
     void sessionLink.init().catch((err) => log.warn('sessionLink', 'sessionLink init failed', { error: redactErrorLine(err) }));

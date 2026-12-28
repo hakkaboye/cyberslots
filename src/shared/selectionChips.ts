@@ -644,6 +644,7 @@ const SELECTION_ARTIFACT_KINDS: ReadonlySet<RaceArtifactSelection['artifactKind'
   'preJudge',
   'audit',
   'contextSeed',
+  'stagedContext',
 ]);
 
 export function toSelectionArtifactKind(kind: RemoteRaceArtifactKind): RaceArtifactSelection['artifactKind'] {

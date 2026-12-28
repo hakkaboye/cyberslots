@@ -79,6 +79,10 @@ export interface SessionQueryPort {
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
   changesDigestMany?(sessionIds: readonly string[]): Promise<string>;
+  changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<import('@shared/ipc').SessionChangeEntry[]>;
+  awaitChangeRecovery(sessionId: string): Promise<void>;
+  scratchRoot(): string;
+  scratchDirOf(sessionId: string): string;
   sessionModelOf(sessionId: string): string | undefined;
   normalizeModelName(model: string): string;
   engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined;

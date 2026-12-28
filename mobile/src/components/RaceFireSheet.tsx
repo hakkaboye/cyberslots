@@ -15,7 +15,6 @@ import { AlertTriangle, ChevronRight, CopyPlus, ImagePlus, Mic, Paperclip, Squar
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
   RACE_MAX_REPAIR_OPTIONS,
-  normalizeDesignateStrategy,
   sameCwdActiveRaces,
   sanitizeRaceMaxRepairRounds,
   type RaceCwdConflictTarget,
@@ -84,6 +83,7 @@ import { buildRaceContextRecipe } from '@shared/raceContext';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { PromptTextInsertButton } from './PromptTextInsertButton';
+import { RaceSourcePlanBar } from './RaceSourcePlanBar';
 
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
@@ -127,12 +127,15 @@ export default function RaceFireSheet({
   onClose,
   sessionId,
   historyWindow,
+  hostChanges,
 }: {
   open: boolean;
   onClose: () => void;
   sessionId: string;
   /** 宿主对话已加载消息窗口（消息 / start / gap 同源，缺口用于防止跨轮错配）。 */
   historyWindow?: MessageWindow;
+  /** 宿主会话未提交改动状态（由 SessionPage → SessionOverlays 透传，零重复 RPC）。 */
+  hostChanges?: { ready: boolean; hasChanges: boolean };
 }): JSX.Element | null {
   const t = useT();
   const [locale] = useLocale();
@@ -181,6 +184,7 @@ export default function RaceFireSheet({
   /** 非图片任务附件（PDF / Office / 文本 / 代码）：与图片同生命周期，发令后丢弃。 */
   const [docs, setDocs] = useState<DraftDocument[]>([]);
   const [sending, setSending] = useState(false);
+  const [sourcePlanExpanded, setSourcePlanExpanded] = useState(false);
   const seedHistory = useMemo(() => raceSeedHistory(historyWindow), [historyWindow]);
   const {
     withContext,
@@ -188,6 +192,7 @@ export default function RaceFireSheet({
     seedItems,
     seedMode,
     setSeedMode,
+    checkedTurnIds,
     onToggleSeedItem: handleToggleSeed,
     onEditSeedItem: handleEditSeed,
     onToggleAllSeedItems: handleToggleAllSeeds,
@@ -198,6 +203,7 @@ export default function RaceFireSheet({
     gapIndex: seedHistory.gapIndex,
     lang: locale,
     prompt,
+    workflowMode: launch.mode,
   });
   const historyIncomplete = seedHistory.incomplete;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
@@ -294,9 +300,16 @@ export default function RaceFireSheet({
     const mergedPrefill = raceFirePrefill
       ? raceFirePrefill
       : cloneSource
-        ? { mode: cloneSource.mode, sourcePlan: cloneSource.sourcePlan }
+        ? {
+            mode: cloneSource.mode,
+            sourcePlan: cloneSource.sourcePlan,
+            cloneFromBundleRef: cloneSource.cloneFromBundleRef,
+            cloneHasTextBasis: cloneSource.cloneHasTextBasis,
+            promptDerived: cloneSource.promptDerived,
+          }
         : null;
     launch.resetFromPrefill(mergedPrefill);
+    setSourcePlanExpanded(false);
     setPrompt('');
     if (cloneSource) {
       const cr = cloneSource.roles;
@@ -319,12 +332,7 @@ export default function RaceFireSheet({
       setRoles(clonedRoles);
       setRacerC(cloneSource.includeC);
       setPreJudgeMode(cloneSource.preJudgeMode);
-      setDesignateStrategy(
-        normalizeDesignateStrategy(cloneSource.designateStrategy, {
-          hasRacerC: cloneSource.includeC,
-          fallback: 'adoptA',
-        }) ?? 'adoptA',
-      );
+      setDesignateStrategy(cloneSource.designateStrategy ?? '');
       setDesignateComment(cloneSource.designateComment ?? '');
       setMaxRepairRounds(sanitizeRaceMaxRepairRounds(cloneSource.maxRepairRounds));
       const clonedSlots = AUDITOR_ROLES.filter((r) => Boolean(cr[r] || cloneSource.auditRoleBindings?.[r]));
@@ -350,12 +358,7 @@ export default function RaceFireSheet({
       setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
       setRacerC(defaults.enableRacerC);
       setPreJudgeMode(defaults.defaultPreJudgeMode);
-      setDesignateStrategy(
-        normalizeDesignateStrategy(defaults.defaultDesignateStrategy, {
-          hasRacerC: defaults.enableRacerC,
-          fallback: 'adoptA',
-        }) ?? 'adoptA',
-      );
+      setDesignateStrategy(defaults.defaultDesignateStrategy ?? '');
       setDesignateComment('');
       setMaxRepairRounds(sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds));
       const defaultIds = sanitizeAuditorPresetIds(defaults.defaultAuditorPresetIds, rawAuditPresets, {
@@ -443,12 +446,7 @@ export default function RaceFireSheet({
     setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(raceDefaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
     setRacerC(raceDefaults.enableRacerC);
     setPreJudgeMode(raceDefaults.defaultPreJudgeMode);
-    setDesignateStrategy(
-      normalizeDesignateStrategy(raceDefaults.defaultDesignateStrategy, {
-        hasRacerC: raceDefaults.enableRacerC,
-        fallback: 'adoptA',
-      }) ?? 'adoptA',
-    );
+    setDesignateStrategy(raceDefaults.defaultDesignateStrategy ?? '');
     setMaxRepairRounds(sanitizeRaceMaxRepairRounds(raceDefaults.defaultMaxRepairRounds));
     const defaultIds = sanitizeAuditorPresetIds(raceDefaults.defaultAuditorPresetIds, raceDefaults.auditRolePresets, {
       allowDuplicates: true,
@@ -498,6 +496,22 @@ export default function RaceFireSheet({
     ? [roles.racerA.engine, roles.racerB.engine, ...(racerC ? [roles.racerC.engine] : [])]
     : visibleNonAuditorRoles.map((r) => roles[r].engine);
   const raceImageLimit = raceImageLimitForEngines(raceReceivers);
+  const validDesignateStrategy =
+    designateStrategy && launch.validDesignateStrategies.includes(designateStrategy as import('@shared/race').RaceAdoptStrategy)
+      ? (designateStrategy as RemoteRaceAdoptStrategy)
+      : undefined;
+  const hasCwdTarget = Boolean(hostCwd || cloneSource?.cwdGroupId || sessionId);
+  const voiceInFlight = sttActive || isVoiceBusy();
+  const canFire = launch.canSubmit({
+    prompt: voiceInFlight ? '__voice__' : prompt,
+    preJudgeMode,
+    designateStrategy: validDesignateStrategy,
+    checkedContextCount: checkedTurnIds.length,
+    hostChanges,
+    hasCwd: hasCwdTarget,
+    busy: sending || loading || catalogLoading,
+  });
+
   const submit = async (forceConcurrentWrite = false): Promise<void> => {
     if (sending || loading || catalogLoading) return;
     let promptText = prompt.trim();
@@ -505,12 +519,24 @@ export default function RaceFireSheet({
       // 录音中（含收尾冲刷窗口）直接发令：同步结算全部识别文本后组装 payload
       promptText = completeVoiceFinish().trim();
     }
-    if (!promptText) {
-      showToast(t('raceFireNeedPrompt'));
-      return;
-    }
-    if (launch.requiresSourcePlan && !launch.sourcePlan.trim()) {
-      showToast(t('raceSourcePlanRequiredLabel'));
+    const check = launch.canSubmit({
+      prompt: promptText,
+      preJudgeMode,
+      designateStrategy: validDesignateStrategy,
+      checkedContextCount: checkedTurnIds.length,
+      hostChanges,
+      hasCwd: hasCwdTarget,
+    });
+    if (!check) {
+      if (
+        launch.showPreJudgeSection &&
+        preJudgeMode === 'designate' &&
+        !validDesignateStrategy
+      ) {
+        showToast(t('raceDesignateNeedsReselect'));
+      } else {
+        showToast(t('raceFireNeedPrompt'));
+      }
       return;
     }
     if (!imagesReady) {
@@ -563,10 +589,21 @@ export default function RaceFireSheet({
         : undefined;
       const seedMessages = raceSeedHistory(historyWindow).messages;
       const hasSeedHistory = seedMessages.length > 0;
-      const effectiveDesignateStrategy =
+      const effectiveDesignateCheck =
         launch.showPreJudgeSection && preJudgeMode === 'designate'
-          ? launch.convergeDesignateStrategy((designateStrategy || undefined) as import('@shared/race').RaceAdoptStrategy | undefined, 'adoptA')
+          ? launch.convergeDesignateStrategy(validDesignateStrategy)
           : undefined;
+      if (
+        launch.showPreJudgeSection &&
+        preJudgeMode === 'designate' &&
+        effectiveDesignateCheck?.status !== 'valid'
+      ) {
+        showToast(t('raceDesignateNeedsReselect'));
+        setSending(false);
+        return;
+      }
+      const effectiveDesignateStrategy =
+        effectiveDesignateCheck?.status === 'valid' ? effectiveDesignateCheck.strategy : undefined;
       let contextRecipe =
         hasSeedHistory || !withContext || seedMode === 'conversation'
           ? buildRaceContextRecipe(seedItems, withContext, seedMode)
@@ -578,9 +615,16 @@ export default function RaceFireSheet({
             if (seedMessages[j]!.kind === 'user') {
               const turnUserId = seedMessages[j]!.id;
               const prevStrip = contextRecipe.stripAssistantIds ?? [];
-              if (!prevStrip.includes(turnUserId)) {
-                contextRecipe = { ...contextRecipe, stripAssistantIds: [...prevStrip, turnUserId] };
-              }
+              const nextInclude = contextRecipe.includeAssistantIds?.filter((id) => id !== turnUserId);
+              const nextDefaultStrip = contextRecipe.defaultStrippedIds?.filter((id) => id !== turnUserId);
+              contextRecipe = {
+                ...contextRecipe,
+                ...(prevStrip.includes(turnUserId) ? {} : { stripAssistantIds: [...prevStrip, turnUserId] }),
+                ...(nextInclude && nextInclude.length ? { includeAssistantIds: nextInclude } : { includeAssistantIds: undefined }),
+                ...(nextDefaultStrip && nextDefaultStrip.length ? { defaultStrippedIds: nextDefaultStrip } : { defaultStrippedIds: undefined }),
+              };
+              if (!contextRecipe.includeAssistantIds) delete contextRecipe.includeAssistantIds;
+              if (!contextRecipe.defaultStrippedIds) delete contextRecipe.defaultStrippedIds;
               break;
             }
           }
@@ -800,21 +844,45 @@ export default function RaceFireSheet({
           )}
 
           {launch.showSourcePlanInput && (
-            <div className="mt-2.5">
-              <div className="mb-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {launch.requiresSourcePlan ? t('raceSourcePlanRequiredLabel') : t('raceSourcePlanCritiqueLabel')}
-              </div>
-              <textarea
-                data-testid="mobile-race-fire-source-plan"
-                value={launch.sourcePlan}
-                onChange={(e) => launch.setSourcePlan(e.target.value)}
-                rows={4}
-                placeholder={
-                  launch.requiresSourcePlan ? t('raceSourcePlanBuildPlaceholder') : t('raceSourcePlanPlaceholder')
-                }
-                className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[12.5px] outline-none"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-              />
+            <div className="mt-2.5 space-y-1.5">
+              {launch.hasSourcePlan && (
+                <RaceSourcePlanBar
+                  label={
+                    launch.mode === 'build_audit'
+                      ? t('raceSourcePlanBuildLabel')
+                      : t('raceSourcePlanCritiqueLabel')
+                  }
+                  summary={`${launch.sourcePlan.trim().slice(0, 40)}${launch.sourcePlan.trim().length > 40 ? '…' : ''}`}
+                  expanded={sourcePlanExpanded}
+                  body={launch.sourcePlan}
+                  onToggleExpand={() => setSourcePlanExpanded((v) => !v)}
+                  onRemove={() => launch.setSourcePlan('')}
+                />
+              )}
+              {(!launch.hasSourcePlan || sourcePlanExpanded) && (
+                <div>
+                  {!launch.hasSourcePlan && (
+                    <div className="mb-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+                      {launch.mode === 'build_audit'
+                        ? t('raceSourcePlanBuildLabel')
+                        : t('raceSourcePlanCritiqueLabel')}
+                    </div>
+                  )}
+                  <textarea
+                    data-testid="mobile-race-fire-source-plan"
+                    value={launch.sourcePlan}
+                    onChange={(e) => launch.setSourcePlan(e.target.value)}
+                    rows={4}
+                    placeholder={
+                      launch.mode === 'build_audit'
+                        ? t('raceSourcePlanBuildPlaceholder')
+                        : t('raceSourcePlanPlaceholder')
+                    }
+                    className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[12.5px] outline-none"
+                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -897,14 +965,17 @@ export default function RaceFireSheet({
             )}
           </div>
 
-          {/* 摘录：携带本对话上下文（仅规划参与模式展示，执行与审计不接收摘录） */}
-          {launch.participatesInPlanning && (
+          {/* 摘录：全 4 模式按需展示（有宿主消息时出现；收件人随模式动态切换） */}
           <MobileContextSeedEditor
             items={seedItems}
             enabled={withContext}
             open={open}
             mode={seedMode}
-            recipients={seedRecipients}
+            recipients={
+              launch.participatesInPlanning
+                ? seedRecipients
+                : (['builder', ...auditorCtrl.slots.map((s) => s.role)] as import('@shared/race').RaceRole[])
+            }
             lang={locale}
             historyIncomplete={historyIncomplete}
             onToggleEnabled={setWithContext}
@@ -914,7 +985,6 @@ export default function RaceFireSheet({
             onToggleAll={handleToggleAllSeeds}
             onToggleAssistant={handleToggleSeedAssistant}
           />
-          )}
 
           {/* 角色配置（仅展示当前模式参与的角色） */}
           {visibleNonAuditorRoles.length > 0 && (
@@ -927,13 +997,7 @@ export default function RaceFireSheet({
                   type="checkbox"
                   checked={racerC}
                   onChange={(e) => {
-                    const checked = e.target.checked;
-                    setRacerC(checked);
-                    if (!checked) {
-                      setDesignateStrategy((cur) =>
-                        normalizeDesignateStrategy(cur, { hasRacerC: false, hasSourcePlan: launch.hasSourcePlan, fallback: 'adoptA' }) ?? 'adoptA',
-                      );
-                    }
+                    setRacerC(e.target.checked);
                   }}
                 />
                 {t('raceFireRacerC')}
@@ -1047,9 +1111,12 @@ export default function RaceFireSheet({
                 const nextMode = mode as RemoteRacePreJudgeMode;
                 setPreJudgeMode(nextMode);
                 if (nextMode === 'designate') {
-                  setDesignateStrategy((cur) =>
-                    normalizeDesignateStrategy(cur, { hasRacerC: racerC, hasSourcePlan: launch.hasSourcePlan, fallback: 'adoptA' }) ?? 'adoptA',
-                  );
+                  setDesignateStrategy((cur) => {
+                    const check = launch.convergeDesignateStrategy(
+                      (cur || undefined) as import('@shared/race').RaceAdoptStrategy | undefined,
+                    );
+                    return check.status === 'valid' ? check.strategy : '';
+                  });
                 }
               }}
             />
@@ -1080,8 +1147,13 @@ export default function RaceFireSheet({
                   style={{ color: 'var(--ink-soft)' }}
                 >
                   <span>{t('raceFireDesignateStrategy')}</span>
-                  <span className="font-medium" style={{ color: 'var(--ink)' }}>
-                    {adoptOptions.find((o) => o.value === designateStrategy)?.label ?? designateStrategy}
+                  <span
+                    className="font-medium"
+                    style={{ color: validDesignateStrategy ? 'var(--ink)' : 'var(--warn)' }}
+                  >
+                    {validDesignateStrategy
+                      ? (adoptOptions.find((o) => o.value === validDesignateStrategy)?.label ?? validDesignateStrategy)
+                      : t('raceDesignateNeedsReselect')}
                   </span>
                 </button>
                 <textarea
@@ -1123,7 +1195,7 @@ export default function RaceFireSheet({
         >
           <button
             type="button"
-              disabled={sending || loading || catalogLoading}
+            disabled={!canFire}
             onClick={() => void submit()}
             className="flex h-9 w-full items-center justify-center rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-50"
             style={{ background: 'var(--accent)' }}
@@ -1138,7 +1210,7 @@ export default function RaceFireSheet({
         open={strategyOpen}
         onClose={() => setStrategyOpen(false)}
         title={t('raceFireDesignateStrategy')}
-        value={designateStrategy || 'adoptA'}
+        value={(validDesignateStrategy ?? '') as RemoteRaceAdoptStrategy}
         options={adoptOptions}
         onChange={(v) => setDesignateStrategy(v)}
       />

@@ -15,6 +15,7 @@ import { useState } from 'react';
 import { ChevronDown, CircleHelp } from 'lucide-react';
 
 import type { RaceRole } from '@shared/race';
+import { projectSeedTurnRowView } from '@shared/raceRequirementContext';
 import {
   SEED_EXCLUDED_ROLES,
   hasSeedAssistantContext,
@@ -43,9 +44,11 @@ export function seedRecipientLabels(
   recipients: RaceRole[],
   t: (key: MsgKey) => string,
 ): { to: string; not: string } {
+  const isStaged = recipients.includes('builder');
+  const excluded = isStaged ? [] : SEED_EXCLUDED_ROLES.filter((r) => !recipients.includes(r));
   return {
     to: recipients.map((r) => t(raceRoleKey(r))).join(' · '),
-    not: SEED_EXCLUDED_ROLES.map((r) => t(raceRoleKey(r))).join(' · '),
+    not: excluded.map((r) => t(raceRoleKey(r))).join(' · '),
   };
 }
 
@@ -84,11 +87,13 @@ export default function ContextSeedEditor({
   const t = useT();
   const [expanded, setExpanded] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [previewOpenId, setPreviewOpenId] = useState<string | null>(null);
   const checkedCount = items.filter((it) => it.checked).length;
   const chars = serializeContextSeed(items, lang, mode).length;
   // 只有宿主轮次真的带回了助手产出时才展示双模式分段；否则保持旧的单模式块头。
   const hasAssistantContext = hasSeedAssistantContext(items);
 
+  const isStaged = recipients.includes('builder');
   const labels = seedRecipientLabels(recipients, t);
   const tip = (
     <div className="flex w-[320px] flex-col gap-1.5 text-[11.5px]">
@@ -96,10 +101,14 @@ export default function ContextSeedEditor({
       <div className="text-ink-soft">
         <span className="text-ok">✓</span> {labels.to}
       </div>
-      <div className="text-ink-soft">
-        <span className="text-ink-faint">✕</span> {labels.not}
+      {labels.not && (
+        <div className="text-ink-soft">
+          <span className="text-ink-faint">✕</span> {labels.not}
+        </div>
+      )}
+      <div className="leading-relaxed text-ink-faint">
+        {t(isStaged ? 'raceSeedTipWhyStaged' : 'raceSeedTipWhy')}
       </div>
-      <div className="leading-relaxed text-ink-faint">{t('raceSeedTipWhy')}</div>
     </div>
   );
 
@@ -181,6 +190,7 @@ export default function ContextSeedEditor({
               <div key={it.id} className="flex items-start gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
                 <input
                   type="checkbox"
+                  aria-label={it.text.slice(0, 60) || t('raceWithContext')}
                   className="mt-1.5"
                   checked={it.checked}
                   disabled={!enabled}
@@ -209,29 +219,61 @@ export default function ContextSeedEditor({
                       {t(KIND_KEY[it.kind])}
                     </span>
                   )}
-                  {it.assistantText && (
-                    <Tip content={t('raceSeedAssistantHint')} maxWidth={320}>
-                      <button
-                        type="button"
-                        disabled={!enabled || !onToggleAssistant}
-                        onClick={() => onToggleAssistant?.(it.id)}
-                        className={`mt-1 inline-flex max-w-full items-center rounded-full border px-2 py-0.5 text-[10.5px] transition disabled:opacity-40 ${
-                          it.includeAssistant === false
-                            ? 'border-line bg-bg-panel text-ink-faint hover:text-ink'
-                            : 'border-accent/40 bg-accent-soft text-accent hover:opacity-80'
-                        }`}
-                      >
-                        {it.includeAssistant === false
-                          ? t('raceSeedAssistantOff')
-                          : it.fileCount
-                            ? t('raceSeedAssistantOnFiles', {
-                                n: String(it.assistantText.length),
-                                files: String(it.fileCount),
-                              })
-                            : t('raceSeedAssistantOn', { n: String(it.assistantText.length) })}
-                      </button>
-                    </Tip>
-                  )}
+                  {it.assistantText && (() => {
+                    const rowView = projectSeedTurnRowView(it, lang);
+                    const previewOpen = previewOpenId === it.id;
+                    const previewPanelId = `seed-preview-${it.id}`;
+                    return (
+                      <div className="mt-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Tip content={t('raceSeedAssistantHint')} maxWidth={320}>
+                            <button
+                              type="button"
+                              aria-pressed={it.includeAssistant !== false}
+                              aria-label={rowView.ariaLabel}
+                              data-isolation-source={rowView.assistantState}
+                              disabled={!enabled || !onToggleAssistant}
+                              onClick={() => onToggleAssistant?.(it.id)}
+                              className={`inline-flex max-w-full shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 text-[10.5px] transition disabled:opacity-40 ${
+                                it.includeAssistant === false
+                                  ? 'bg-bg-hover text-ink-faint hover:text-ink'
+                                  : 'bg-accent-soft text-accent hover:opacity-80'
+                              }`}
+                            >
+                              {it.includeAssistant === false
+                                ? t('raceSeedAssistantOff')
+                                : it.fileCount
+                                  ? t('raceSeedAssistantOnFiles', {
+                                      n: String(it.assistantText.length),
+                                      files: String(it.fileCount),
+                                    })
+                                  : t('raceSeedAssistantOn', { n: String(it.assistantText.length) })}
+                            </button>
+                          </Tip>
+                          {rowView.previewSummary && (
+                            <button
+                              type="button"
+                              aria-expanded={previewOpen}
+                              aria-controls={previewPanelId}
+                              aria-label={rowView.ariaLabel}
+                              onClick={() => setPreviewOpenId((cur) => (cur === it.id ? null : it.id))}
+                              className="min-w-0 truncate rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                            >
+                              {previewOpen ? t('raceSeedPreviewClose') : rowView.previewSummary}
+                            </button>
+                          )}
+                        </div>
+                        {previewOpen && rowView.previewBody && (
+                          <pre
+                            id={previewPanelId}
+                            className="max-h-36 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-bg-panel/80 px-2.5 py-1.5 text-[11px] leading-normal text-ink-soft"
+                          >
+                            {rowView.previewBody}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
             ))}

@@ -1294,6 +1294,7 @@ export interface MobileOnlyTranslations {
     raceSeedKindDup: string;
     raceSeedTipTitle: string;
     raceSeedTipWhy: string;
+    raceSeedTipWhyStaged: string;
     raceSeedHistoryPartial: string;
     raceContextInjectedNative: string;
     raceContextInjectedText: string;
@@ -1461,9 +1462,16 @@ export interface MobileOnlyTranslations {
     raceModeHintAuditRepair: string;
     raceSourcePlanLabel: string;
     raceSourcePlanCritiqueLabel: string;
+    raceSourcePlanBuildLabel: string;
     raceSourcePlanRequiredLabel: string;
     raceSourcePlanPlaceholder: string;
     raceSourcePlanBuildPlaceholder: string;
+    raceSourcePlanExpand: string;
+    raceSourcePlanCollapse: string;
+    raceSourcePlanRemove: string;
+    raceDesignateNeedsReselect: string;
+    raceStagedContextTab: string;
+    raceSeedPreviewClose: string;
     racePromptPlaceholderPlanOnly: string;
     racePromptPlaceholderBuildAudit: string;
     racePromptPlaceholderAuditRepair: string;

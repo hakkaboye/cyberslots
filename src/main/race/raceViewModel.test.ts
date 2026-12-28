@@ -403,4 +403,41 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     );
     expect(noComment.bodies?.designateComment).toBeUndefined();
   });
+
+  it('V1 分阶段轻量元数据（inputRoute / promptDerived / hasStagedContext / stagedTurnCount / hasLaunchSupplement / hasStagedBundle）在主进程投影完整透传', () => {
+    const g = makeGroup({
+      mode: 'build_audit',
+      inputRoute: 'staged-context',
+      promptDerived: true,
+      stagedBundleRef: 'r1',
+      stagedContextHash: 'hash123',
+      stagedTurnCount: 2,
+      hasLaunchSupplement: true,
+    });
+    const sessions: Partial<SessionQueryPort> = { getMessages: () => [] };
+    for (const includeBodies of [false, true] as const) {
+      const vm = buildRaceViewModel(g, sessions, { includeBodies });
+      expect(vm.inputRoute).toBe('staged-context');
+      expect(vm.promptDerived).toBe(true);
+      expect(vm.hasStagedContext).toBe(true);
+      expect(vm.stagedTurnCount).toBe(2);
+      expect(vm.hasLaunchSupplement).toBe(true);
+      expect(vm.hasStagedBundle).toBe(true);
+    }
+
+    // 纯附件 bundle（无 stagedContextHash / launchSupplement）也必须投影 hasStagedBundle=true
+    const attOnly = buildRaceViewModel(
+      makeGroup({
+        mode: 'audit_repair',
+        stagedBundleRef: 'r-att',
+        stagedContextHash: undefined,
+        hasLaunchSupplement: undefined,
+      }),
+      sessions,
+      { includeBodies: false },
+    );
+    expect(attOnly.hasStagedBundle).toBe(true);
+    expect(attOnly.hasStagedContext).toBeUndefined();
+    expect(attOnly.hasLaunchSupplement).toBeUndefined();
+  });
 });

@@ -171,6 +171,13 @@ export type RaceTransition =
   | { type: 'role.setPreparing'; role: RaceRole; preparing: boolean }
   | { type: 'role.recordHandoff'; handoff: RaceRoleHandoffNote }
   | { type: 'role.consumeHandoff' }
+  | {
+      type: 'role.ackSpecDelivered';
+      role: RaceRole;
+      sessionId: string;
+      specHash: string;
+      attachmentsDelivered: boolean;
+    }
   | { type: 'stageNotes.append'; role: RaceSteerableRole; id: string; text: string }
   | { type: 'racer.eliminate'; role: RacerRole; clearInterrupted?: boolean }
   | { type: 'racer.artifactStored'; key: keyof RaceArtifacts; value: string }
@@ -274,6 +281,7 @@ const GENERATION_GUARDED_TYPES: ReadonlySet<RaceTransition['type']> = new Set([
   'audit.subRecorded',
   'audit.slotFault',
   'audit.record',
+  'role.ackSpecDelivered',
 ]);
 
 export function applyRaceTransition(
@@ -1000,6 +1008,38 @@ export function applyRaceTransition(
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
+    case 'role.ackSpecDelivered': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      if (record.sessions[transition.role] !== transition.sessionId) return reject('noop');
+      const prev = record.roleDeliveredSpecs?.[transition.role];
+      const preservedDelivered = Boolean(
+        prev &&
+          prev.sessionId === transition.sessionId &&
+          prev.specHash === transition.specHash &&
+          prev.attachmentsDelivered,
+      );
+      const nextDelivered = transition.attachmentsDelivered || preservedDelivered;
+      if (
+        prev &&
+        prev.sessionId === transition.sessionId &&
+        prev.specHash === transition.specHash &&
+        prev.attachmentsDelivered === nextDelivered
+      ) {
+        return reject('noop');
+      }
+      const nextRec = nextRevision(record, ctx.now, {
+        roleDeliveredSpecs: {
+          ...record.roleDeliveredSpecs,
+          [transition.role]: {
+            sessionId: transition.sessionId,
+            specHash: transition.specHash,
+            attachmentsDelivered: nextDelivered,
+          },
+        },
+      });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+    }
+
     case 'stageNotes.append': {
       if (record.stage === 'done') return reject('terminal_stage_locked');
       const nextNotes = appendStageNotes(record.stageNotes, transition.role, [
@@ -1139,8 +1179,13 @@ export function applyRaceTransition(
       const idx = hist.findIndex((r) => r.round === transition.round);
       if (idx < 0) return reject('missing_round');
       const cur = hist[idx]!;
-      if (!cur.triggerReconciledPending || cur.builderStartedFor !== transition.builderSessionId) return reject('noop');
-      const repairHistory = hist.map((r, i) => (i === idx ? { ...r, triggerReconciledPending: undefined } : r));
+      if (cur.builderStartedFor !== transition.builderSessionId) return reject('noop');
+      if (!cur.triggerReconciledPending && cur.builderAcceptedFor === transition.builderSessionId) return reject('noop');
+      const repairHistory = hist.map((r, i) =>
+        i === idx
+          ? { ...r, triggerReconciledPending: undefined, builderAcceptedFor: transition.builderSessionId }
+          : r,
+      );
       const nextRec = nextRevision(record, ctx.now, { repairHistory });
       return {
         record: nextRec,
@@ -1155,7 +1200,15 @@ export function applyRaceTransition(
       const hist = record.repairHistory ?? [];
       const idx = hist.findIndex((r) => r.round === transition.round);
       if (idx < 0 || hist[idx]!.builderStartedFor !== transition.builderSessionId) return reject('noop');
-      const repairHistory = hist.map((r, i) => (i === idx ? { ...r, builderStartedFor: undefined } : r));
+      const repairHistory = hist.map((r, i) =>
+        i === idx
+          ? {
+              ...r,
+              builderStartedFor: undefined,
+              ...(r.builderAcceptedFor === transition.builderSessionId ? { builderAcceptedFor: undefined } : {}),
+            }
+          : r,
+      );
       const nextRec = nextRevision(record, ctx.now, {
         repairHistory,
         ...(transition.rollbackPlan
