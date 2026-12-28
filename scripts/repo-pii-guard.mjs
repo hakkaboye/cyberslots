@@ -66,7 +66,7 @@ const PLACEHOLDER_USERS = new Set([
   'user', 'testuser', 'alice', 'bob', 'u', 'x', 'me', 'me2', 'my', 'test', 'runner', 'node', 'app',
   'example', 'project', 'dev', 'your', 'username', 'name', 'foo', 'bar', 'public', 'shared', 'ci',
   'vscode', 'default', 'admin', 'end', 'someone', 'conductor', 'you', 'yourname', 'secret',
-  'other-ide', 'o',
+  'other-ide', 'o', 'linuxbrew',
 ]);
 
 /** 标准假人名（alice/bob 等 RFC 2606 式的测试惯例）：本地名即占位符，不算个人信息。 */
