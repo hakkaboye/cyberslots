@@ -9,6 +9,8 @@ import {
 } from '@shared/worktreeIsolate';
 import { KILL_TREE_GRACE_MS, killProcessTree } from '../platform/processTree';
 import { noteMainActivity } from '../system/mainActivity';
+import { recordGitCall } from '../system/gitTelemetry';
+import { perfNow } from '@shared/perfWindow';
 import { createAsyncSemaphore } from '../util/concurrency';
 import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
 import { listSharedDepLinks } from './sharedDeps';
@@ -105,18 +107,30 @@ export function gitEnv(
   return { ...env, ...extra };
 }
 
-function execGit(
+async function execGit(
   cwd: string,
   args: string[],
   options: { timeout: number; maxBuffer?: number; extraEnv?: Record<string, string>; unsetEnv?: readonly string[] },
 ): Promise<{ stdout: string; stderr: string }> {
   noteMainActivity('git');
-  return execFileAsync('git', ['-C', cwd, ...args], {
-    timeout: options.timeout,
-    windowsHide: true,
-    ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
-    env: gitEnv(options.extraEnv, options.unsetEnv),
-  });
+  const start = perfNow();
+  try {
+    const res = await execFileAsync('git', ['-C', cwd, ...args], {
+      timeout: options.timeout,
+      windowsHide: true,
+      ...(options.maxBuffer !== undefined ? { maxBuffer: options.maxBuffer } : {}),
+      env: gitEnv(options.extraEnv, options.unsetEnv),
+    });
+    recordGitCall('gitRunner', args, perfNow() - start, { ok: true });
+    return res;
+  } catch (err) {
+    const e = err as { killed?: boolean; signal?: string };
+    recordGitCall('gitRunner', args, perfNow() - start, {
+      ok: false,
+      timedOut: Boolean(e?.killed || e?.signal === 'SIGTERM'),
+    });
+    throw err;
+  }
 }
 
 export async function git(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
@@ -143,12 +157,20 @@ export function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise
 }
 
 /** 只读 git 且保留原样输出：-z 记录可能以前导空格开头（porcelain 的 ` M`）或以
- *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。 */
-export function gitReadExact(cwd: string, args: string[], timeoutMs = 15000, extraEnv: Record<string, string> = {}): Promise<string> {
+ *  空白结尾（带尾部空格的路径），trim 会破坏解析 —— 不能走 gitRead。
+ *  可选 maxBuffer 允许调用方按场景收紧内存上限（如文件树 status 用 4MB、单文件 status 用 1MB），
+ *  默认保留 256MB 以兼容大仓 diff。 */
+export function gitReadExact(
+  cwd: string,
+  args: string[],
+  timeoutMs = 15000,
+  extraEnv: Record<string, string> = {},
+  maxBuffer = 256 * 1024 * 1024,
+): Promise<string> {
   return gitReadSemaphore.run(async () => {
     const { stdout } = await execGit(cwd, args, {
       timeout: timeoutMs,
-      maxBuffer: 256 * 1024 * 1024,
+      maxBuffer,
       extraEnv: { GIT_OPTIONAL_LOCKS: '0', ...extraEnv },
     });
     return stdout;
@@ -200,6 +222,7 @@ export function gitRawWithInput(
   unsetEnv?: readonly string[],
 ): Promise<GitRawWithInputResult> {
   noteMainActivity('git');
+  const start = perfNow();
   return new Promise((resolve) => {
     const child = execFile(
       'git',
@@ -211,11 +234,12 @@ export function gitRawWithInput(
         env: gitEnv(extraEnv, unsetEnv),
       },
       (err, stdout, stderr) => {
-        const e = err as { code?: unknown; message?: unknown } | null;
+        const e = err as { code?: unknown; message?: unknown; killed?: boolean } | null;
         const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
         const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
         const fallbackErr =
           e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
+        recordGitCall('gitRunner', args, perfNow() - start, { ok: !e, timedOut: Boolean(e?.killed) });
         resolve({
           code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
           stdout: outStr,
@@ -324,6 +348,7 @@ export function gitSpawnRaw(
   opts: GitSpawnRawOptions = {},
 ): Promise<GitSpawnRawResult> {
   noteMainActivity('git');
+  const start = perfNow();
   const timeoutMs = opts.timeoutMs ?? 60_000;
   const maxBytes = opts.maxOutputBytes ?? DEFAULT_SPAWN_OUTPUT_MAX_BYTES;
   const isPosixGroup = process.platform !== 'win32';
@@ -342,6 +367,7 @@ export function gitSpawnRaw(
       settled = true;
       if (timer) clearTimeout(timer);
       if (destroyTimer) clearTimeout(destroyTimer);
+      recordGitCall('gitRunner', args, perfNow() - start, { ok: code === 0, timedOut });
       const decodeUtf8Tail = (chunks: Buffer[]): string => {
         if (chunks.length === 0) return '';
         const buf = Buffer.concat(chunks);
@@ -627,7 +653,7 @@ export async function listCheckouts(cwd: string): Promise<{ path: string; branch
  *  甚至被 quickCommit 的 add -A 收进任务分支（软链随合流写进基线的灾难口子）。 */
 export async function dirtyFilesFor(checkoutPath: string): Promise<string[]> {
   return filterDepLinks(
-    await gitReadExact(checkoutPath, ['status', '--porcelain', '-z', '--no-renames'], 30000),
+    await gitReadExact(checkoutPath, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30000),
     await listSharedDepLinks(checkoutPath),
   );
 }

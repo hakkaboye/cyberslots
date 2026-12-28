@@ -76,7 +76,7 @@ describe('gitRunner', () => {
     };
 
     const dirty = await dirtyFilesFor('/repo');
-    expect(calls).toEqual([['-C', '/repo', 'status', '--porcelain', '-z', '--no-renames']]);
+    expect(calls).toEqual([['-C', '/repo', 'status', '--porcelain', '-z', '-unormal', '--no-renames']]);
     expect(dirty).toEqual(['依赖_软链', '中文 路径 .txt', '"quoted".txt']);
   });
 

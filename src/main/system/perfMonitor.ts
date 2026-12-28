@@ -20,6 +20,7 @@ import {
   STALL_ATTRIBUTION_LAG_MS,
   takeActivitySummary,
 } from './mainActivity';
+import { drainGitTelemetryWindow } from './gitTelemetry';
 import { managedRuntimeStats, registerManagedInterval, type ManagedIntervalHandle } from './managedRuntime';
 
 export { STALL_ATTRIBUTION_LAG_MS, noteMainActivity, resetMainActivity, type MainActivitySummary } from './mainActivity';
@@ -232,6 +233,7 @@ export class MainPerfMonitor {
       const lag = this.lagP95.flush(now);
       const max = this.lagMax.flush(now);
       const lastDiag = getLatestDiagnosisSummary(this.wallNow());
+      const gitTelemetry = drainGitTelemetryWindow(now);
       this.logger.info('perf.main', 'window', {
         elapsedMs: now - this.lastWindowAt,
         eventLoop: {
@@ -246,6 +248,7 @@ export class MainPerfMonitor {
         ...(lastDiag
           ? { lastDiagChild: { count: lastDiag.childCount, memMb: lastDiag.childMemMb, at: lastDiag.at } }
           : {}),
+        ...(gitTelemetry ? { git: gitTelemetry } : {}),
         managed: managedRuntimeStats(),
       });
       this.lastWindowAt = now;
