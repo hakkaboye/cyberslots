@@ -596,6 +596,9 @@ describe('MissionControl 实况视图 / Quick Zoom / 宿主所有权 / 租约与
     expect(container.querySelectorAll('[data-composer-embedded]').length).toBe(1);
     expect(container.querySelector('[data-mc-card="s1"] [data-composer-embedded]')).toBeNull();
     expect(container.querySelector('[data-mc-card="s2"] [data-composer-embedded="mission-card"]')).not.toBeNull();
+    const s2CardEl = container.querySelector<HTMLElement>('[data-mc-card="s2"]')!;
+    expect(s2CardEl.className.split(/\s+/)).toContain('bg-bg');
+    expect(s2CardEl.className).not.toContain('bg-bg-panel');
     expect(useChatStore.getState().drafts.s1).toBe('第一张卡草稿');
     expect(container.querySelector('[data-mc-card="s1"] [data-mc-draft-dot]')).not.toBeNull();
 

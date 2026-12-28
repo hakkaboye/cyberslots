@@ -87,7 +87,7 @@ export function ComposerEmbeddedShell({
     <div
       className={
         isCard
-          ? `flex min-h-0 shrink flex-col bg-bg-panel/80 ${layout.outerGutter} pb-1.5 pt-1`
+          ? `flex min-h-0 shrink flex-col bg-bg ${layout.outerGutter} pb-1.5 pt-1`
           : `shrink-0 bg-bg ${layout.outerGutter} pb-3 pt-2`
       }
       data-composer-embedded={hostMode}

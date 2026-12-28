@@ -445,6 +445,8 @@ describe('Composer 嵌入式宿主策略、无活跃会话隔离、window scope 
     const cardShell = cardContainer.querySelector<HTMLElement>('[data-composer-embedded="mission-card"]')!;
     expect(cardShell).not.toBeNull();
     expect(cardShell.className).not.toContain('border-t');
+    expect(cardShell.className.split(/\s+/)).toContain('bg-bg');
+    expect(cardShell.className).not.toContain('bg-bg-panel');
     // 外框 LiveSessionCard 为 rounded-card(16px)，内嵌壳留 6px 对称左右/底距配 rounded-[10px](10px) 严格同心；
     // TopRails 无缩进一体并入输入盒内部顶部（data-top-rails="embedded"、rounded-t-[9px]、无外边框），
     // 行条左图标 / ChipInput px-[11px] / 底栏 pl-1 与消息流 px-[18px] 共线于 18px，收起钮移入底栏避免撞接缝
