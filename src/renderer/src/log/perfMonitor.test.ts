@@ -100,6 +100,24 @@ describe('RendererPerfMonitor', () => {
     expect(log.warn).toHaveBeenCalledTimes(1);
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     scroller.remove();
+
+    const mission = document.createElement('div');
+    mission.setAttribute('data-testid', 'mission-control-view');
+    document.body.append(mission);
+    const log2 = logger();
+    const monitor2 = new RendererPerfMonitor(log2, () => 0);
+    monitor2.recordLongTask(220);
+    expect(log2.warn).toHaveBeenCalledWith('perf.renderer', 'renderer jank', expect.objectContaining({ activeView: 'mission' }));
+    mission.remove();
+
+    const race = document.createElement('div');
+    race.setAttribute('data-testid', 'race-view');
+    document.body.append(race);
+    const log3 = logger();
+    const monitor3 = new RendererPerfMonitor(log3, () => 0);
+    monitor3.recordLongTask(220);
+    expect(log3.warn).toHaveBeenCalledWith('perf.renderer', 'renderer jank', expect.objectContaining({ activeView: 'race' }));
+    race.remove();
   });
 
   it('caps slow-switch alerts at five per window with throttling', () => {

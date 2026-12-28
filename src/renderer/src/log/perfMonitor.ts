@@ -423,5 +423,8 @@ export function startRendererPerfMonitoring(): void {
 }
 
 function currentActiveView(): string {
-  return document.querySelector('[data-chat-scroll]') ? 'session' : 'home';
+  if (document.querySelector('[data-chat-scroll]')) return 'session';
+  if (document.querySelector('[data-testid="mission-control-view"]')) return 'mission';
+  if (document.querySelector('[data-testid="race-view"]')) return 'race';
+  return 'home';
 }

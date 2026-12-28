@@ -9,9 +9,8 @@
  *
  * 只负责「行」：数据（草稿 / 脏值 / 保存）与容器（弹窗外壳 / 分组卡）仍归调用方。
  * 三面统一通过 `resolveTarget` 直接回显「引擎设置默认 → 目录默认 → 显式覆盖」，不再渲染哨兵项：
- * - `builderPresetEditable`：执行者会话未创建时可切 standard/minimal；已创建（preset
- *   已随会话固化）或非 Builder 角色则转只读锁形（`RaceRoleConfig.agentPreset`：
- *   发令后不可改）。
+ * - `builderPresetEditable`：执行者会话未创建时可切 standard/minimal；已创建则转
+ *   只读锁形；非 Builder 不展示模式附翼，固定 standard 的原因收进角色名 Tip。
  * - `variant`：`card` = 调整角色弹窗的独立卡，`plain` = 发令/设置表格行。
  */
 
@@ -138,11 +137,11 @@ export function RaceRoleRows({
               effectiveModelId,
               (value) => ({ value, label: value }),
             );
-        // DSH 模式附翼：仅 dsh 引擎出现；Builder 在会话创建前可切，创建后转只读锁形；
-        // 其余角色由主进程硬编码 standard，恒为只读。
+        // DSH 模式附翼只留给 Builder；其余角色由主进程硬编码 standard，说明收进角色名 Tip。
         const presetSupported = engineSupportsAgentPreset(d.engine);
         const showPreset = presetSupported && role === 'builder' && builderPresetEditable;
-        const showPresetReadonly = presetSupported && (role !== 'builder' || !builderPresetEditable);
+        const showPresetReadonly = presetSupported && role === 'builder' && !builderPresetEditable;
+        const showRolePresetHint = presetSupported && role !== 'builder';
         const presetLabel = d.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard');
         const phase = meta?.[role]?.phase;
         const presetSelectCls =
@@ -157,7 +156,15 @@ export function RaceRoleRows({
             <div className={`mb-1.5 grid ${RACE_ROLE_GRID} items-center gap-2`}>
               <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-ink">
                 <EngineIcon engine={d.engine} size={13} className="shrink-0" />
-                <span className="min-w-0 truncate">{roleLabels?.[role] ?? t(raceRoleKey(role))}</span>
+                {showRolePresetHint ? (
+                  <Tip content={t('raceDshPresetLockedWhy')}>
+                    <span data-dsh-preset-hint={role} className="min-w-0 cursor-help truncate">
+                      {roleLabels?.[role] ?? t(raceRoleKey(role))}
+                    </span>
+                  </Tip>
+                ) : (
+                  <span className="min-w-0 truncate">{roleLabels?.[role] ?? t(raceRoleKey(role))}</span>
+                )}
                 {phase && (
                   <span data-tune-phase={phase} className="ml-auto shrink-0 text-[10px] font-normal leading-none text-ink-faint">
                     {t(PHASE_KEY[phase])}

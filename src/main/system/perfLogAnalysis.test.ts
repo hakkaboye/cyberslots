@@ -108,6 +108,26 @@ describe('perfLogAnalysis', () => {
     expect(result.hotPaths.recurrent.every((item) => item.scenario !== 'perf-diagnostics-timeline')).toBe(true);
   });
 
+  it('maps child process bloat, mobile refreshAll, relay errors and large known subfields out of unmappedSignatures', () => {
+    const result = analyzePerfEvents([
+      event('2026-12-28T17:00:56.081+08:00', 'perf.main', 'child process bloat', { managedChildCount: 12 }),
+      event('2026-12-28T17:51:22.601+08:00', 'perf.refreshAll', 'refreshAll 触发源分布', { total: 3 }),
+      event('2026-12-28T15:59:17.818+08:00', 'perf.mobile', 'refreshAll slow', { ms: 6976.2 }),
+      event('2026-12-28T07:21:56.001+08:00', 'remote', 'relay connection error', {}),
+      event('2026-12-28T17:51:14.880+08:00', 'perf.store', 'large known subfields observed', { estimatedBytes: 67636 }),
+    ]);
+    expect(result.unmappedSignatures).toEqual([]);
+    expect(result.hotPaths.recurrent.map((item) => item.scenario)).toEqual(
+      expect.arrayContaining([
+        'managed-runtime-resources',
+        'mobile-refresh-distribution',
+        'mobile-refresh-budget',
+        'relay-connectivity',
+        'known-large-field-sidecar',
+      ]),
+    );
+  });
+
   it('parses old and new event shapes, rejects bad lines and avoids normal-window incidents', () => {
     expect(parsePerfLogLine('not-json')).toBeNull();
     expect(parsePerfLogLine('{"ts":"bad","scope":"x","msg":"y"}')).toBeNull();

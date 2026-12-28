@@ -98,6 +98,7 @@ function scenarioOf(entry: PerfLogEntry): string {
   if (entry.msg === SLOW_SNAPSHOT_MSG) return 'stream-fold-and-journal';
   if (entry.msg === RESIDENT_ELEVATED_MSG) return 'resident-cap-and-cold-load';
   if (entry.msg === 'unoffloaded large field') return 'unknown-large-field-sidecar';
+  if (entry.msg === 'large known subfields observed') return 'known-large-field-sidecar';
   if (entry.msg === 'payload bloat') return 'channel-payload-guard';
   if (entry.msg === 'push flood') return 'renderer-push-rate-guard';
   if (entry.msg === 'managed child soft quota exceeded') return 'managed-runtime-resources';
@@ -111,7 +112,10 @@ function scenarioOf(entry: PerfLogEntry): string {
   if (entry.msg === 'event loop stall') return 'main-event-loop-budget';
   if (entry.msg === 'memory pressure') return 'main-memory-budget';
   if (entry.msg === 'memory pressure relief' || entry.msg === 'memory pressure reclaimer failed') return 'main-memory-budget';
-  if (entry.msg === 'process bloat') return 'managed-runtime-resources';
+  if (entry.msg === 'process bloat' || entry.msg === 'child process bloat') return 'managed-runtime-resources';
+  if (entry.scope === 'perf.refreshAll' && entry.msg === 'refreshAll 触发源分布') return 'mobile-refresh-distribution';
+  if (entry.scope === 'perf.mobile' && entry.msg === 'refreshAll slow') return 'mobile-refresh-budget';
+  if (entry.scope === 'remote' && /^relay connection (?:error|dead)/iu.test(entry.msg)) return 'relay-connectivity';
   if (entry.scope === 'perf.ipc' && entry.msg === 'ipc slow') return 'slow-ipc-budget';
   if (entry.scope === 'remote' && /slow|backpressure|rate limit/iu.test(entry.msg)) return 'slow-rpc-budget';
   return 'unmapped';

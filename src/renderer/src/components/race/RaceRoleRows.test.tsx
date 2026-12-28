@@ -7,7 +7,7 @@
  * 决定。本组锁住核心差异，防止后续有人把逻辑散回调用方：
  * 1. 默认与覆盖解析：通过共享 `resolveTarget` 直接加载 `settings.engineDefaults` → 目录默认；
  * 2. 附翼档位：引擎支持 preset 时，Builder 在会话创建前可切、创建后转只读锁形；
- *    非 Builder 恒为静态锁；引擎不支持 preset（非 dsh）则整行附翼不出现；
+ *    非 Builder 不展示模式附翼，固定标准模式的原因收进角色名 hover Tip；
  * 3. `meta.phase`：总控档的环节归属徽标（`data-tune-phase`）由行渲染。
  */
 import React, { act } from 'react';
@@ -129,13 +129,34 @@ describe('RaceRoleRows · DSH 模式附翼档位', () => {
     expect(combos.some((b) => (b.textContent ?? '').includes('极简模式'))).toBe(true);
   });
 
-  it('发令/设置（editable）只读角色配 dsh → 静态标准模式锁，不可点', () => {
+  it('非 Builder 配 dsh → 无模式附翼，角色名 hover 展示固定标准模式原因', async () => {
+    const roles = ['racerA', 'judge', 'auditor', 'preJudge'] as const;
     const c = render({
-      roles: ['racerA'],
-      values: { racerA: { engine: 'dsh', modelId: '', effort: '' } },
+      roles,
+      values: {
+        racerA: { engine: 'dsh', modelId: '', effort: '' },
+        judge: { engine: 'dsh', modelId: '', effort: '' },
+        auditor: { engine: 'dsh', modelId: '', effort: '' },
+        preJudge: { engine: 'dsh', modelId: '', effort: '' },
+      },
     });
-    expect(hasText(c, '标准模式')).toBe(true);
-    expect([...c.querySelectorAll('button[role="combobox"]')].some((b) => (b.textContent ?? '').includes('标准模式'))).toBe(false);
+    expect(c.querySelector('[data-preset-wing="readonly"]')).toBeNull();
+    expect(hasText(c, '标准模式')).toBe(false);
+
+    for (const role of roles) {
+      const label = c.querySelector(`[data-dsh-preset-hint="${role}"]`)!;
+      expect(label).not.toBeNull();
+      await act(async () => {
+        label.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      });
+      const tooltip = [...document.body.querySelectorAll('[role="tooltip"]')].find((el) => el.textContent?.includes('固定标准模式'));
+      expect(tooltip, `${role} 应在角色名 hover 时说明固定标准模式`).toBeDefined();
+      await act(async () => {
+        label.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      });
+    }
   });
 });
 

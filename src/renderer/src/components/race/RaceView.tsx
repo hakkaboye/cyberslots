@@ -277,7 +277,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
   return (
     <LayerScopeProvider scope="window">
-    <div ref={rootRef} className="view-enter relative flex h-full min-h-0 flex-col">
+    <div ref={rootRef} data-testid="race-view" className="view-enter relative flex h-full min-h-0 flex-col">
       <StageToast raceId={raceId} />
       {/* 顶栏 */}
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-2.5">
