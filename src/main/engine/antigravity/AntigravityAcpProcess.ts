@@ -53,6 +53,8 @@ export interface AntigravityAcpProcess {
     handlers: AntigravityAcpClientHandlers,
     onExit?: AntigravityAcpProcessOptions['onExit'],
   ): void;
+  /** 1:1 温备移交/回收时原子重绑或清空帧级观测 tap，防跨会话串帧。 */
+  setTap?(tap: AntigravityAcpProcessOptions['tap']): void;
   /** 清空进程 stderr 环形尾（防止跨会话/代际污染失败归因，守契约 173）。 */
   clearStderrTail?(): void;
   dispose(): Promise<void>;
@@ -99,6 +101,9 @@ export function createAntigravityAcpProcess(options: AntigravityAcpProcessOption
     rebindHandlers(handlers, onExit) {
       activeHandlers = handlers;
       process.setOnExit?.(onExit);
+    },
+    setTap(tap) {
+      process.setTap?.(tap);
     },
     clearStderrTail() {
       process.clearStderrTail?.();

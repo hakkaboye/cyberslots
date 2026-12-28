@@ -67,6 +67,8 @@ export interface AcpProcess {
   readonly readable: ReadableStream<Uint8Array>;
   /** 运行期重绑退出回调（1:1 温备池移交/回收用）。 */
   setOnExit?(onExit: ((info: AcpProcessExitInfo) => void) | undefined): void;
+  /** 运行期重绑帧级观测 tap（1:1 温备池移交/回收时隔离跨会话帧）。 */
+  setTap?(tap: AcpFrameTap | undefined): void;
   /** 清空 stderr 环形尾（按代际/复用清零，守契约 173）。 */
   clearStderrTail?(): void;
   dispose(): Promise<void>;
@@ -105,6 +107,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   let disposePromise: Promise<void> | undefined;
   let exited = false;
   let currentOnExit = options.onExit;
+  let currentTap = options.tap;
 
   // 防止进程早退或断管时 stdin/stdout/stderr 发射未捕获 EPIPE/ERR_STREAM_DESTROYED。
   const swallowStreamError = (streamName: string) => (err: Error): void => {
@@ -139,7 +142,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
 
   const output = new WritableStream<Uint8Array>({
     write(chunk) {
-      options.tap?.onWrite?.(chunk);
+      currentTap?.onWrite?.(chunk);
       return new Promise<void>((resolve, reject) => {
         child.stdin.write(chunk, (error) => (error ? reject(error) : resolve()));
       });
@@ -155,7 +158,7 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
         async start(controller) {
           try {
             for await (const chunk of child.stdout) {
-              options.tap?.onRead?.(new Uint8Array(chunk));
+              currentTap?.onRead?.(new Uint8Array(chunk));
               controller.enqueue(new Uint8Array(chunk));
             }
             controller.close();
@@ -206,6 +209,9 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
     readable: input,
     setOnExit(onExit) {
       currentOnExit = onExit;
+    },
+    setTap(tap) {
+      currentTap = tap;
     },
     clearStderrTail() {
       stderrTail.length = 0;

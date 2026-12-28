@@ -270,6 +270,7 @@ export interface AntigravityAdapterOptions {
   probeVersion?: (explicitPath?: string) => string | undefined;
   resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
   createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
+  tap?: AntigravityAcpProcessOptions['tap'];
   standbyPool?: AntigravityAcpStandbyPool;
   protocolProfile?: ResolvedProtocolProfile;
 }
@@ -877,6 +878,7 @@ export class AntigravityAdapter
         createElicitation: async (params) => this.onElicitation(params),
       },
       onExit: (info) => this.onProcessExit(info),
+      tap: this.opts.tap,
     });
   }
 
@@ -975,6 +977,7 @@ export class AntigravityAdapter
           createElicitation: async (params) => this.onElicitation(params),
         },
         onExit: (info) => this.onProcessExit(info),
+        tap: this.opts.tap,
         isDisposed: () => this.disposed,
         spawnFresh: (spawnSpec) => this.spawnAcpProcess(spawnSpec),
       });

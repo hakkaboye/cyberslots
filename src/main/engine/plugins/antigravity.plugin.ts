@@ -228,17 +228,17 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       { mcpInjectedToolHint },
       { resolveAntigravitySessionAccount },
       { createAntigravityRuntimeTap },
+      { isRuntimeWireRecorderEnabled },
       { AntigravityAdapter },
       { AntigravityMcpSession },
-      { createAntigravityAcpProcess },
       { defaultAntigravityStandbyPool },
     ] = await Promise.all([
       import('../mcpToolHints'),
       import('../../providers/antigravity/accountPool'),
       import('../runtimeWire/antigravityTap'),
+      import('../runtimeWire/recorder'),
       import('../antigravity/AntigravityAdapter'),
       import('../antigravity/antigravityMcpSession'),
-      import('../antigravity/AntigravityAcpProcess'),
       import('../antigravity/antigravityAcpStandbyPool'),
     ]);
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
@@ -284,9 +284,14 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
     if (!readOnly && resolveLiveMcpAccess && hosts.builtinMcpGateway && hosts.sharedMcpRouter) {
       builtinMcp.prewarm('gateway');
     }
+    // FlightRecorder（dev 构建 / 新版 agy 如 1.6.4 > 1.6.3）仅需挂帧级 tap，不再关闭温备池；
+    // 仅显式开启全量 wire 录制（CS_WIRE_RUNTIME=1 / settings.engineWireRuntime）时才冷启以捕获 initialize 首字节。
+    const explicitFullWireCapture =
+      Boolean(runtimeWire) &&
+      (settings.engineWireRuntime === true || isRuntimeWireRecorderEnabled());
     const useStandbyPool =
       !readOnly &&
-      !runtimeWire &&
+      !explicitFullWireCapture &&
       extraRoots.length === 0 &&
       account.credentialIsolated !== false &&
       !harnessEnabled() &&
@@ -316,15 +321,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
       ...(useStandbyPool ? { standbyPool: defaultAntigravityStandbyPool() } : {}),
       ...(account.env ? { env: account.env } : {}),
-      ...(runtimeWire
-        ? {
-            createProcess: (processOptions: Parameters<typeof createAntigravityAcpProcess>[0]) =>
-              createAntigravityAcpProcess({
-                ...processOptions,
-                tap: createAntigravityRuntimeTap(runtimeWire),
-              }),
-          }
-        : {}),
+      ...(runtimeWire ? { tap: createAntigravityRuntimeTap(runtimeWire) } : {}),
     }, sink);
   },
 };

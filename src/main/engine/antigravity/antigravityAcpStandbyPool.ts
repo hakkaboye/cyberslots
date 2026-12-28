@@ -78,6 +78,7 @@ export interface AntigravityStandbyDescriptor {
 export interface AntigravityStandbyClaimRequest extends AntigravityStandbyDescriptor {
   readonly handlers: AntigravityAcpClientHandlers;
   readonly onExit: AntigravityAcpProcessOptions['onExit'];
+  readonly tap?: AntigravityAcpProcessOptions['tap'];
 }
 
 export interface AntigravityStandbyLease {
@@ -269,6 +270,7 @@ export class AntigravityAcpStandbyPool {
       void existing.process.dispose().catch(() => undefined);
     }
     entry.lastUsedAt = this.now();
+    entry.process.setTap?.(undefined);
     entry.process.clearStderrTail?.();
     entry.process.rebindHandlers?.(PARKED_HANDLERS, () => {
       if (this.ready.get(entry.key) === entry) {
@@ -320,6 +322,7 @@ export class AntigravityAcpStandbyPool {
       ) {
         readyEntry.process.clearStderrTail?.();
         readyEntry.process.rebindHandlers?.(req.handlers, req.onExit);
+        readyEntry.process.setTap?.(req.tap);
         return {
           key,
           process: readyEntry.process,
@@ -351,6 +354,7 @@ export class AntigravityAcpStandbyPool {
       ) {
         warmed.process.clearStderrTail?.();
         warmed.process.rebindHandlers?.(req.handlers, req.onExit);
+        warmed.process.setTap?.(req.tap);
         return {
           key,
           process: warmed.process,
@@ -373,6 +377,7 @@ export class AntigravityAcpStandbyPool {
    * 若池已满/代际作废/凭据指纹变化/超龄超次，立即销毁进程确保零泄漏。
    */
   async recycle(input: AntigravityStandbyRecycleInput): Promise<boolean> {
+    input.process.setTap?.(undefined);
     const nextReuseCount = input.reuseCount + 1;
     const currentCred = await readAntigravityCredentialFingerprint(input.env);
     const eligible =
@@ -547,7 +552,7 @@ export class AntigravityAcpStandbyPool {
         }
         return warmed;
       } catch (err) {
-        log.debug('engine.antigravity', 'ACP standby warm skipped', {
+        log.warn('engine.antigravity', 'ACP standby warm skipped', {
           slot: desc.accountSlot ?? 1,
           ms: Date.now() - t0,
           detail: err instanceof Error ? err.message : String(err),
@@ -694,6 +699,7 @@ export interface AcquireAntigravityProcessInput {
   readonly preCapturedToken?: AntigravityStandbyGenerationToken;
   readonly handlers: AntigravityAcpClientHandlers;
   readonly onExit: AntigravityAcpProcessOptions['onExit'];
+  readonly tap?: AntigravityAcpProcessOptions['tap'];
   readonly isDisposed: () => boolean;
   readonly spawnFresh: (spec: AntigravitySpawnSpec) => AntigravityAcpProcess;
 }
@@ -745,6 +751,7 @@ export async function acquireAntigravityProcess(
       credFingerprint,
       handlers: input.handlers,
       onExit: input.onExit,
+      ...(input.tap ? { tap: input.tap } : {}),
     });
     if (input.isDisposed()) {
       if (lease) await lease.process.dispose().catch(() => undefined);
@@ -794,6 +801,7 @@ export async function releaseOrRecycleAntigravityProcess(
 ): Promise<void> {
   const { process } = input;
   if (!process) return;
+  process.setTap?.(undefined);
   let closeSessionOk = false;
   if (input.nativeCloseSessions && input.sessionId && typeof process.connection.closeSession === 'function') {
     try {

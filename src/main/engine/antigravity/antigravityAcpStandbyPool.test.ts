@@ -21,6 +21,7 @@ interface FakeProcessRecord {
   stderrTail: string[];
   handlers: AntigravityAcpClientHandlers;
   onExit: AntigravityAcpProcessOptions['onExit'];
+  tap: AntigravityAcpProcessOptions['tap'];
   process?: AntigravityAcpProcess;
   triggerExit: () => void;
 }
@@ -97,6 +98,7 @@ function makeFakeProcessFactory(opts?: {
       stderrTail: ['stale stderr line'],
       handlers: options.handlers,
       onExit: options.onExit,
+      tap: options.tap,
       triggerExit() {
         rec.exited = true;
         rec.onExit?.({ code: 1, signal: null, stderrTail: [...rec.stderrTail] });
@@ -187,6 +189,9 @@ function makeFakeProcessFactory(opts?: {
       rebindHandlers(handlers, onExit) {
         rec.handlers = handlers;
         rec.onExit = onExit;
+      },
+      setTap(tap) {
+        rec.tap = tap;
       },
       clearStderrTail() {
         rec.stderrTail.length = 0;
@@ -738,5 +743,75 @@ describe('AntigravityAcpStandbyPool', () => {
     } finally {
       rmSync(tmpGemini, { recursive: true, force: true });
     }
+  });
+
+  it('温备移交与回收严格重绑/清空 tap，保证 FlightRecorder 启用时零跨会话串帧', async () => {
+    const factory = makeFakeProcessFactory();
+    const pool = new AntigravityAcpStandbyPool({ createProcess: factory.createProcess });
+    const spec = { command: 'agy', args: ['acp'], label: 'agy', installType: 'path' as const };
+    const env = { GEMINI_HOME: '/tmp/nonexistent-tap-test' };
+    const handlers = {
+      sessionUpdate: async () => undefined,
+      requestPermission: async () => ({ outcome: { outcome: 'cancelled' as const } }),
+    };
+
+    expect(await pool.warmNow({ spec, accountSlot: 1, env, cliVersion: '1.6.4' })).toBe(true);
+    const rec = factory.records[0]!;
+    expect(rec.tap).toBeUndefined();
+
+    const tapA = { onRead: vi.fn(), onWrite: vi.fn() };
+    const leaseA = await acquireAntigravityProcess({
+      spec,
+      standbyPool: pool,
+      standbyEligible: true,
+      accountSlot: 1,
+      env,
+      cliVersion: '1.6.4',
+      handlers,
+      onExit: () => undefined,
+      tap: tapA,
+      isDisposed: () => false,
+      spawnFresh: () => {
+        throw new Error('should hit standby pool');
+      },
+    });
+    expect(leaseA.standbyHit).toBe('ready');
+    expect(rec.tap).toBe(tapA);
+
+    const recycled = await pool.recycle({
+      key: leaseA.leaseMeta!.key,
+      accountSlot: 1,
+      env,
+      process: leaseA.process,
+      initializeRaw: leaseA.leaseMeta!.initializeRaw,
+      createdAt: leaseA.leaseMeta!.createdAt,
+      reuseCount: leaseA.leaseMeta!.reuseCount,
+      generation: leaseA.leaseMeta!.generation,
+      slotGeneration: leaseA.leaseMeta!.slotGeneration,
+      credFingerprint: leaseA.leaseMeta!.credFingerprint,
+    });
+    expect(recycled).toBe(true);
+    expect(rec.tap).toBeUndefined();
+
+    const tapB = { onRead: vi.fn(), onWrite: vi.fn() };
+    const leaseB = await acquireAntigravityProcess({
+      spec,
+      standbyPool: pool,
+      standbyEligible: true,
+      accountSlot: 1,
+      env,
+      cliVersion: '1.6.4',
+      handlers,
+      onExit: () => undefined,
+      tap: tapB,
+      isDisposed: () => false,
+      spawnFresh: () => {
+        throw new Error('should hit recycled standby pool');
+      },
+    });
+    expect(leaseB.standbyHit).toBe('ready');
+    expect(rec.tap).toBe(tapB);
+
+    await pool.disposeAll();
   });
 });
