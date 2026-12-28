@@ -330,13 +330,15 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
       root.render(<JudgePanel race={race} />);
     });
 
-    // 1. 点击 [A 方案] 快捷芯片直接弹出方案 A 全文
+    // 1. 点击 [A 方案] 快捷芯片直接弹出方案 A 全文，并显示 A 的引擎/模型/思考档
     const chipA = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'A 方案');
     expect(chipA).toBeTruthy();
     await act(async () => {
       chipA!.click();
     });
     expect(document.body.textContent).toContain('方案 A 全文');
+    const zoomOverlayA = document.querySelector('[data-layer-source="race.artifactZoom"]');
+    expect(zoomOverlayA?.textContent).toContain('Codex · gpt-5');
     const closeZoom = document.body.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null;
     expect(closeZoom).not.toBeNull();
     await act(async () => {
@@ -440,5 +442,57 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     } finally {
       useRaceStore.setState({ stopRole: origStopRole });
     }
+  });
+
+  it('无初审参考条：「选手方案」与芯片/对比钮共用 h-6 整数行盒，弹窗分别显示各选手引擎/模型/思考档', async () => {
+    const race = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5', effort: 'high' },
+        racerB: { engine: 'kimi', modelId: 'k3', effort: 'max' },
+        judge: { engine: 'dsh', modelId: 'minimax-cn/MiniMax-M4', effort: 'max' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'omp', modelId: 'deepseek' },
+      },
+      artifacts: {
+        planA: '# 方案 A',
+        planB: '# 方案 B',
+      },
+      adopt: { strategy: 'preferB' },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+
+    const refLabel = Array.from(container.querySelectorAll('span')).find((el) => el.textContent === '选手方案');
+    const chipA = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'A 方案');
+    const chipB = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'B 方案');
+    const compareBtn = Array.from(container.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('对比'));
+
+    expect(refLabel?.className).toContain('h-6');
+    expect(refLabel?.className).toContain('items-center');
+    expect(refLabel?.className).toContain('leading-none');
+    for (const btn of [chipA, chipB, compareBtn]) {
+      expect(btn?.className).toContain('h-6');
+      expect(btn?.className).toContain('items-center');
+      expect(btn?.className).toContain('leading-none');
+    }
+
+    await act(async () => {
+      chipA!.click();
+    });
+    let zoom = document.querySelector('[data-layer-source="race.artifactZoom"]');
+    expect(zoom?.textContent).toContain('Codex · gpt-5 · high');
+    expect(zoom?.textContent).not.toContain('Kimi · k3 · max');
+    await act(async () => {
+      (zoom?.querySelector('button[aria-label="关闭（Esc）"]') as HTMLButtonElement | null)?.click();
+    });
+
+    await act(async () => {
+      chipB!.click();
+    });
+    zoom = document.querySelector('[data-layer-source="race.artifactZoom"]');
+    expect(zoom?.textContent).toContain('Kimi Code · k3 · max');
+    expect(zoom?.textContent).not.toContain('Codex · gpt-5 · high');
   });
 });

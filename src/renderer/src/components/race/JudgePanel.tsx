@@ -18,8 +18,9 @@ import {
   preJudgeModeAutoFinalizes,
   preJudgeModeSpec,
 } from '@shared/raceSpec';
-import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
+import { resolveRaceSurfaceActions, type RaceViewModel, type RaceViewRoleConfig } from '@shared/raceViewModel';
 import { sliceInheritedHistory } from '@shared/raceContext';
+import type { EngineId } from '@shared/types';
 import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -29,7 +30,7 @@ import { CwdWriteConflictStrip } from './RaceM3Controls';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { CollapsibleGroup } from '../CollapsibleGroup';
-import ArtifactZoom from './ArtifactZoom';
+import ArtifactZoom, { formatRaceRoleSubtitle } from './ArtifactZoom';
 import ArtifactsPreview from './ArtifactsPreview';
 import { LaneZoom } from './LaneZoom';
 import RaceLane from './RaceLane';
@@ -227,7 +228,14 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
 
       {/* AI 初审意见横幅（结论一行 + 详情 / 采纳 / 忽略；详情弹窗自持）。
           auto 模式下为只读过场（AI 已自动采纳，banner 仅展示推荐 + 查看理由）。 */}
-      {preJudge && <PreJudgeBanner preJudge={preJudge} detail={race.bodies?.preJudgeDetail} actions={!isAutoMode} />}
+      {preJudge && (
+        <PreJudgeBanner
+          preJudge={preJudge}
+          detail={race.bodies?.preJudgeDetail}
+          roleConfig={race.roles.preJudge ?? race.roles.judge}
+          actions={!isAutoMode}
+        />
+      )}
 
       <div className={`mb-3 grid gap-2 ${strategies.length > 4 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {strategies.map((st) => (
@@ -298,13 +306,16 @@ function AdoptStep({ race, awaitingHighlight = false }: { race: RaceViewModel; a
 function PreJudgeBanner({
   preJudge,
   detail,
+  roleConfig,
   actions = false,
 }: {
   preJudge: NonNullable<RaceViewModel['preJudgeRecommendation']>;
   detail?: string;
+  roleConfig?: RaceViewRoleConfig;
   actions?: boolean;
 }): JSX.Element {
   const t = useT();
+  const modelLabel = useEngineModelLabel();
   const acceptPreJudge = useRaceStore((s) => s.acceptPreJudge);
   const dismissPreJudge = useRaceStore((s) => s.dismissPreJudge);
   const [zoom, setZoom] = useState(false);
@@ -347,6 +358,8 @@ function PreJudgeBanner({
       {zoom && (
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
+          engine={roleConfig?.engine}
+          subtitle={formatRaceRoleSubtitle(roleConfig, modelLabel, t('raceDefaultModel'))}
           text={detail || preJudge.summary}
           onClose={() => setZoom(false)}
         />
@@ -359,9 +372,15 @@ function PreJudgeBanner({
  *  收拢进同一条 max-w-3xl 轻质中性栏，释放下方主区给裁判泳道或最终方案。 */
 function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | null {
   const t = useT();
+  const modelLabel = useEngineModelLabel();
   const [compareOpen, setCompareOpen] = useState(false);
   const [preJudgeZoom, setPreJudgeZoom] = useState(false);
-  const [zoomRacerPlan, setZoomRacerPlan] = useState<{ title: string; text: string } | null>(null);
+  const [zoomRacerPlan, setZoomRacerPlan] = useState<{
+    title: string;
+    engine?: EngineId;
+    subtitle?: string;
+    text: string;
+  } | null>(null);
 
   const art = race.bodies?.artifacts ?? {};
   const sourcePlan = race.bodies?.sourcePlan;
@@ -376,13 +395,16 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
   const hasAnyArtifact = Boolean(sourcePlan) || racers.some((r) => Boolean(r.plan || r.rebuttal));
   const preJudge = race.preJudgeRecommendation;
   const preJudgeDetail = race.bodies?.preJudgeDetail;
+  const preJudgeRoleConfig = race.roles.preJudge ?? race.roles.judge;
   if (!hasAnyArtifact && !preJudge) return null;
 
   return (
     <>
       <div className="mb-3 flex shrink-0 items-center gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2 text-[12px]">
         {!preJudge && (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">{t('raceRacerRefLabel')}</span>
+          <span className="inline-flex h-6 shrink-0 items-center text-[11px] leading-none text-ink-faint">
+            {t('raceRacerRefLabel')}
+          </span>
         )}
         {(sourcePlan || planChips.length > 0) && (
           <div className="flex shrink-0 items-center gap-1">
@@ -391,26 +413,36 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
                 key="sourcePlan"
                 type="button"
                 onClick={() => setZoomRacerPlan({ title: t('raceArtifactSourcePlan'), text: sourcePlan })}
-                className="rounded-md border border-line bg-bg-input px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-bg-input px-2 text-[11px] font-medium leading-none text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >
                 {t('raceArtifactSourcePlan')}
               </button>
             )}
-            {planChips.map((r) => (
-              <button
-                key={r.role}
-                type="button"
-                onClick={() => setZoomRacerPlan({ title: t('raceZoomPlanTitle', { letter: r.letter }), text: r.plan })}
-                className="rounded-md border border-line bg-bg-input px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                {t('raceRacerPlanChip', { letter: r.letter })}
-              </button>
-            ))}
+            {planChips.map((r) => {
+              const cfg = race.roles[r.role];
+              return (
+                <button
+                  key={r.role}
+                  type="button"
+                  onClick={() =>
+                    setZoomRacerPlan({
+                      title: t('raceZoomPlanTitle', { letter: r.letter }),
+                      engine: cfg?.engine,
+                      subtitle: formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel')),
+                      text: r.plan,
+                    })
+                  }
+                  className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-bg-input px-2 text-[11px] font-medium leading-none text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('raceRacerPlanChip', { letter: r.letter })}
+                </button>
+              );
+            })}
           </div>
         )}
         {planChips.length > 0 && preJudge && <span className="h-3.5 w-px shrink-0 bg-line" aria-hidden />}
         {preJudge && (
-          <span className="min-w-0 flex-1 truncate text-ink-soft">
+          <span className="h-6 min-w-0 flex-1 truncate text-[12px] leading-6 text-ink-soft">
             <span className="mr-1 text-[12px]" aria-hidden>⚡</span>
             <span className="font-medium text-ink">{t('racePreJudgeRecommend')}{t('punctColon')}</span>
             {adoptStrategyLabel(t, preJudge.strategy)}
@@ -423,7 +455,7 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
               <button
                 type="button"
                 onClick={() => setPreJudgeZoom(true)}
-                className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                className="inline-flex h-6 shrink-0 items-center rounded-md border border-line bg-bg-input px-2 text-[11px] leading-none text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >
                 {t('racePreJudgeExpand')}
               </button>
@@ -434,7 +466,7 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
               type="button"
               aria-expanded={compareOpen}
               onClick={() => setCompareOpen((v) => !v)}
-              className="flex shrink-0 items-center gap-1 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-bg-input px-2 text-[11px] leading-none text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               <span>{t(compareOpen ? 'raceCompareToggleClose' : 'raceCompareToggleOpen')}</span>
               <ChevronDown size={12} className={`transition-transform ${compareOpen ? 'rotate-180' : ''}`} />
@@ -456,6 +488,8 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
       {preJudgeZoom && preJudge && (
         <ArtifactZoom
           title={t('racePreJudgeDetailTitle')}
+          engine={preJudgeRoleConfig?.engine}
+          subtitle={formatRaceRoleSubtitle(preJudgeRoleConfig, modelLabel, t('raceDefaultModel'))}
           text={preJudgeDetail || preJudge.summary}
           onClose={() => setPreJudgeZoom(false)}
         />
@@ -463,6 +497,8 @@ function JudgingContextStrip({ race }: { race: RaceViewModel }): JSX.Element | n
       {zoomRacerPlan && (
         <ArtifactZoom
           title={zoomRacerPlan.title}
+          engine={zoomRacerPlan.engine}
+          subtitle={zoomRacerPlan.subtitle}
           text={zoomRacerPlan.text}
           onClose={() => setZoomRacerPlan(null)}
         />
@@ -484,6 +520,7 @@ function ReviewStep({
   awaitingHighlight?: boolean;
 }): JSX.Element {
   const t = useT();
+  const modelLabel = useEngineModelLabel();
   const revise = useRaceStore((s) => s.revise);
   const finalize = useRaceStore((s) => s.finalize);
   const openTune = useRaceStore((s) => s.openTune);
@@ -551,6 +588,8 @@ function ReviewStep({
         {zoomed && finalPlanText && (
           <ArtifactZoom
             title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
+            engine={race.roles.judge?.engine}
+            subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'))}
             text={finalPlanText}
             onClose={() => setZoomed(false)}
           />
@@ -597,6 +636,8 @@ function ReviewStep({
       {zoomed && finalPlanText && (
         <ArtifactZoom
           title={t('raceJudgePlanTitle', { v: race.finalPlanVersion })}
+          engine={race.roles.judge?.engine}
+          subtitle={formatRaceRoleSubtitle(race.roles.judge, modelLabel, t('raceDefaultModel'))}
           text={finalPlanText}
           onClose={() => setZoomed(false)}
         />

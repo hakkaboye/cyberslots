@@ -11,10 +11,11 @@ import { useState } from 'react';
 import type { RacerRole } from '@shared/race';
 import type { RaceConfirmMode } from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
+import type { EngineId } from '@shared/types';
 import { raceRoleKey, useT } from '../../i18n';
 import { downloadMarkdown } from '../../planDoc';
 import { useRaceStore } from '../../store/raceStore';
-import ArtifactZoom from './ArtifactZoom';
+import ArtifactZoom, { formatRaceRoleSubtitle } from './ArtifactZoom';
 import EliminateButton from './EliminateButton';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
@@ -61,7 +62,8 @@ export default function ArtifactsPreview({
               letter={r.letter}
               plan={r.plan}
               rebuttal={r.rebuttal}
-              engineLabel={`${cfg.engine} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}`}
+              engine={cfg.engine}
+              engineLabel={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel')) ?? ''}
               onEliminate={
                 canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
               }
@@ -82,6 +84,7 @@ function RacerArtifact({
   letter,
   plan,
   rebuttal,
+  engine,
   engineLabel,
   onEliminate,
   eliminateLabel,
@@ -93,6 +96,7 @@ function RacerArtifact({
   letter: string;
   plan?: string;
   rebuttal?: string;
+  engine?: EngineId;
   engineLabel: string;
   onEliminate?: () => void;
   eliminateLabel?: string;
@@ -196,10 +200,22 @@ function RacerArtifact({
 
       {/* 放大查看：标题标明归属，避免多栏对比时看串 */}
       {zoom === 'plan' && plan && (
-        <ArtifactZoom title={t('raceZoomPlanTitle', { letter })} text={plan} onClose={() => setZoom(null)} />
+        <ArtifactZoom
+          title={t('raceZoomPlanTitle', { letter })}
+          engine={engine}
+          subtitle={engineLabel || undefined}
+          text={plan}
+          onClose={() => setZoom(null)}
+        />
       )}
       {zoom === 'rebuttal' && rebuttal && (
-        <ArtifactZoom title={t('raceZoomRebuttalTitle', { letter })} text={rebuttal} onClose={() => setZoom(null)} />
+        <ArtifactZoom
+          title={t('raceZoomRebuttalTitle', { letter })}
+          engine={engine}
+          subtitle={engineLabel || undefined}
+          text={rebuttal}
+          onClose={() => setZoom(null)}
+        />
       )}
     </div>
   );

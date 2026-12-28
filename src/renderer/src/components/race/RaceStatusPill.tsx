@@ -33,9 +33,11 @@ import {
   resolveRaceStageElapsedMs,
   resolveRaceSurfaceActions,
   type RaceViewModel,
+  type RaceViewRoleConfig,
 } from '@shared/raceViewModel';
 import type { RaceArtifactSelection } from '@shared/types';
 
+import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { useRailExpanded } from '../../hooks/useRailExpanded';
 import { raceDisplayStatusKey, raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -48,7 +50,7 @@ import { RaceHorse } from '../RaceHorse';
 import { RailHeaderRow, RailLeadIcon, RailRow } from '../railRow';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
-import ArtifactZoom from './ArtifactZoom';
+import ArtifactZoom, { formatRaceRoleSubtitle } from './ArtifactZoom';
 import type { RaceChipStatus } from './RacePitWall';
 export type RacePillTone = 'running' | 'attention' | 'error' | 'done';
 
@@ -367,8 +369,35 @@ function artifactSummaryPreview(text: string): string {
   return flat.length > 50 ? `${flat.slice(0, 50)}…` : flat;
 }
 
+/** 产物对应的角色配置，用于放大弹窗头部展示引擎/模型/思考档。 */
+function roleConfigForArtifactKind(
+  race: RaceViewModel,
+  kind: RaceArtifactEntry['kind'],
+): RaceViewRoleConfig | undefined {
+  switch (kind) {
+    case 'planA':
+    case 'rebuttalA':
+      return race.roles.racerA;
+    case 'planB':
+    case 'rebuttalB':
+      return race.roles.racerB;
+    case 'planC':
+    case 'rebuttalC':
+      return race.roles.racerC;
+    case 'finalPlan':
+      return race.roles.judge;
+    case 'preJudge':
+      return race.roles.preJudge ?? race.roles.judge;
+    case 'audit':
+      return race.roles.auditor;
+    default:
+      return undefined;
+  }
+}
+
 export default function RaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
+  const modelLabel = useEngineModelLabel();
   const visible = useComposerRaceRail(sessionId);
   const openRace = useRaceStore((s) => s.openRace);
   const resumeRaceById = useRaceStore((s) => s.resumeRaceById);
@@ -733,14 +762,19 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       </CollapsibleGroup>
 
       {/* 产物只读放大弹窗 */}
-      {zoomedArtifact && (
-        <ArtifactZoom
-          title={zoomedArtifact.title}
-          text={zoomedArtifact.text}
-          onQuote={() => handleQuoteArtifact(zoomedArtifact)}
-          onClose={() => setZoomedArtifact(null)}
-        />
-      )}
+      {zoomedArtifact && (() => {
+        const cfg = roleConfigForArtifactKind(race, zoomedArtifact.kind);
+        return (
+          <ArtifactZoom
+            title={zoomedArtifact.title}
+            engine={cfg?.engine}
+            subtitle={formatRaceRoleSubtitle(cfg, modelLabel, t('raceDefaultModel'))}
+            text={zoomedArtifact.text}
+            onQuote={() => handleQuoteArtifact(zoomedArtifact)}
+            onClose={() => setZoomedArtifact(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

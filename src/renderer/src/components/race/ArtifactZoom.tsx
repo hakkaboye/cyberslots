@@ -6,12 +6,27 @@
 
 import { useEffect, useState } from 'react';
 import { Download, MessageSquarePlus, X } from 'lucide-react';
+import type { RaceViewRoleConfig } from '@shared/raceViewModel';
+import type { EngineId } from '@shared/types';
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
+import { EngineIcon, engineLabel } from '../EngineIcon';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { IconButton } from '../IconButton';
 import OverlaySurface from '../OverlaySurface';
+import { Tip } from '../Tip';
+
+/** 角色元信息副标题 = 「引擎 · 模型 · 思考档」（与 RaceLane / 裁判卡头部同构）。 */
+export function formatRaceRoleSubtitle(
+  cfg: Pick<RaceViewRoleConfig, 'engine' | 'modelId' | 'effort'> | undefined,
+  modelLabel: (engine: EngineId | undefined, modelId: string | undefined) => string,
+  defaultModelLabel: string,
+): string | undefined {
+  if (!cfg) return undefined;
+  const model = modelLabel(cfg.engine, cfg.modelId) || defaultModelLabel;
+  return `${engineLabel(cfg.engine)} · ${model}${cfg.effort ? ` · ${cfg.effort}` : ''}`;
+}
 
 export interface ArtifactZoomTab {
   id: string;
@@ -22,6 +37,8 @@ export interface ArtifactZoomTab {
 
 export default function ArtifactZoom({
   title,
+  engine,
+  subtitle,
   text,
   tabs,
   initialTabId,
@@ -30,6 +47,10 @@ export default function ArtifactZoom({
   onClose,
 }: {
   title: string;
+  /** 产出该产物的引擎图标（可选；与 subtitle 搭配在标题下方显示引擎/模型/思考档）。 */
+  engine?: EngineId;
+  /** 产出者元信息副标题（如「Codex · gpt-5 · high」）。 */
+  subtitle?: string;
   text: string;
   tabs?: readonly ArtifactZoomTab[];
   initialTabId?: string;
@@ -61,8 +82,18 @@ export default function ArtifactZoom({
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
       >
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3">
-          <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+        <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-3">
+          <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+            <span className="truncate text-sm font-semibold text-ink">{title}</span>
+            {subtitle && (
+              <Tip content={subtitle} side="bottom" align="start" onlyOverflow>
+                <div className="flex w-fit max-w-full items-center gap-1.5 font-mono text-[11px] leading-4 text-ink-faint">
+                  {engine && <EngineIcon engine={engine} size={12} className="shrink-0" />}
+                  <span className="truncate">{subtitle}</span>
+                </div>
+              </Tip>
+            )}
+          </div>
           {canQuote && (
             <IconButton
               bare
