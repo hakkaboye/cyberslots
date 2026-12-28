@@ -30,6 +30,7 @@ import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, Antigrav
 import type {
   AdminCustomAcpProfileInput,
   AdminCustomAcpStoreSnapshot,
+  CustomAcpDiscoveryResult,
   CustomAcpGroupAnchor,
   CustomAcpProbeResult,
   CustomAcpTrustSummary,
@@ -184,6 +185,8 @@ export const IPC = {
   sessionMessagesTail: 'session:messages-tail',
   /** 按需读取单张子代理卡的完整转录（侧车外置或桌面 IPC 延迟下发时回取全文）。 */
   sessionMessageTranscript: 'session:message-transcript',
+  /** 按需读取单张工具卡的外置 diff / text 侧车正文（零截断）。 */
+  sessionMessageToolBlobs: 'session:message-tool-blobs',
   /** 同步桌面当前浏览焦点会话（仅用于主进程消息常驻预算保护，与已读状态解耦）。 */
   sessionSetActive: 'session:set-active',
   sessionSearch: 'session:search',
@@ -759,6 +762,8 @@ export const IPC = {
   customAcpReorder: 'custom-acp:reorder',
   customAcpSetGroupAnchor: 'custom-acp:set-group-anchor',
   customAcpProbe: 'custom-acp:probe',
+  customAcpDiscover: 'custom-acp:discover',
+  customAcpPickExecutable: 'custom-acp:pick-executable',
   customAcpGetTrustSummary: 'custom-acp:get-trust-summary',
   customAcpUpdated: 'custom-acp:updated',
 } as const;
@@ -2243,6 +2248,11 @@ export interface CyberSlotsApi {
     sessionId: string,
     messageId: string,
   ): Promise<SubagentTranscriptEntry[] | null>;
+  /** 按需读取单张工具卡的外置 `content.diff` / `content.text` 完整正文（零截断；未命中返回 null）。 */
+  sessionMessageToolBlobs(
+    sessionId: string,
+    messageId: string,
+  ): Promise<{ diff?: { path: string; oldText?: string; newText?: string }; text?: string } | null>;
   /** 同步桌面当前浏览焦点会话（null 表示切回总览/新建页或无选中，仅作常驻淘汰保护）。 */
   sessionSetActive(sessionId: string | null): Promise<void>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
@@ -3127,6 +3137,8 @@ export interface CyberSlotsApi {
   customAcpReorder(ids: string[]): Promise<AdminCustomAcpStoreSnapshot>;
   customAcpSetGroupAnchor(anchor: CustomAcpGroupAnchor): Promise<AdminCustomAcpStoreSnapshot>;
   customAcpProbe(id: string, mode: 'handshake' | 'session'): Promise<CustomAcpProbeResult>;
+  customAcpDiscover(): Promise<CustomAcpDiscoveryResult>;
+  customAcpPickExecutable(): Promise<string | null>;
   customAcpGetTrustSummary(profileId: string, cwd: string): Promise<CustomAcpTrustSummary | null>;
   onCustomAcpUpdated(listener: (snapshot: AdminCustomAcpStoreSnapshot) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */

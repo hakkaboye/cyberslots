@@ -29,6 +29,14 @@ export function useSessionCwd(): string | undefined {
   return useContext(SessionCwdContext);
 }
 
+/** 当前消息流所属会话 id 通道（供活动组/快照行内折叠的 ShellCard、ToolLine 等叶子按需懒加载侧车正文）。 */
+export const StreamSessionIdContext = createContext<string | undefined>(undefined);
+
+/** 读当前消息流所属会话 id（未注入 Provider 时返回 undefined）。 */
+export function useStreamSessionId(): string | undefined {
+  return useContext(StreamSessionIdContext);
+}
+
 /** 跨视图会话跳转通道（总控台内点击流内文件/变更/链接时先切入完整会话，避免 RightDock 不可见）。 */
 export const StreamNavigateContext = createContext<((sessionId: string) => void) | undefined>(undefined);
 

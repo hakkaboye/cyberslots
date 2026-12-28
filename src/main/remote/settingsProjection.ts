@@ -11,6 +11,7 @@ import { isCustomAcpEngine } from '@shared/engines';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import {
   deriveRaceResultHandoffDisplayState,
+  isSidecarBlobRef,
   type RaceResultHandoffState,
   type RaceResultPayload,
 } from '@shared/domain/session';
@@ -598,7 +599,8 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         // 超阈值的终态 `patch` / `diff` 同走按需取回（ACP 引擎常在 `diff` 塞入整份文件前后文，
         // 单条可达 MB 级）；折叠态所需的文件路径（`diff.path`）与 `+N/-N` 增删统计恒随帧保留。
         const taskView = toRemoteTaskView(raw);
-        const detailDeferred = shouldDeferBody(raw.content?.text, raw.status);
+        const detailDeferred =
+          isSidecarBlobRef(raw.content?.textRef) || shouldDeferBody(raw.content?.text, raw.status);
         if (detailDeferred && taskView && taskView.taskPrompt && raw.content?.text === taskView.taskPrompt) {
           taskView.detailMatchesTaskPrompt = true;
         }
@@ -607,7 +609,9 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         const rawDiff = raw.content?.diff;
         const patchDeferred = !!rawPatch && shouldDeferEditPayload(rawPatch.length, raw.status);
         const diffBodyLen = (rawDiff?.oldText?.length ?? 0) + (rawDiff?.newText?.length ?? 0);
-        const diffDeferred = !!rawDiff && shouldDeferEditPayload(diffBodyLen, raw.status);
+        const diffDeferred =
+          isSidecarBlobRef(raw.content?.diffRef) ||
+          (!!rawDiff && shouldDeferEditPayload(diffBodyLen, raw.status));
         let additions = raw.content?.additions;
         let deletions = raw.content?.deletions;
         if (additions == null && deletions == null && (patchDeferred || diffDeferred)) {

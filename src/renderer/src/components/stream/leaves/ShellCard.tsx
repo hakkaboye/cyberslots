@@ -23,8 +23,15 @@ import { Tip } from '../../Tip';
 import { BrandSpinner } from '../../brand';
 import { Collapsible } from './Collapsible';
 import { useFoldDefaults, useSessionCwd } from '../StreamFoldContext';
+import { useDeferredToolBlobs } from './useDeferredToolBlobs';
 
-export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+export function ShellCard({
+  msg,
+  sessionId,
+}: {
+  msg: Extract<UnifiedMessage, { kind: 'tool_call' }>;
+  sessionId?: string;
+}): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
   const fold = useFoldDefaults();
@@ -36,7 +43,8 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   const fallbackSettled = msg.content?.bgFallbackSettled === true;
   const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
   const active = isToolCallActive(msg);
-  const out = msg.content?.text;
+  const blobs = useDeferredToolBlobs(sessionId, msg, open);
+  const out = blobs.text;
   const exit = msg.content?.exitCode;
   const rawCmd = msg.content?.command;
   const bgState = resolveShellBackgroundState({
@@ -55,7 +63,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   );
   const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
   const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
-  const expandable = !!(cmd || realOut || showBgNotice || fallbackSettled);
+  const expandable = !!(cmd || realOut || blobs.hasDeferredText || showBgNotice || fallbackSettled);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
@@ -256,6 +264,18 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
                 {displayedCmd}
               </pre>
             </div>
+          </div>
+        )}
+        {!realOut && blobs.hasDeferredText && (blobs.loading || blobs.error) && (
+          <div className="border-t border-line bg-bg-panel px-3 py-2 text-[11px] text-ink-faint">
+            {blobs.loading ? (
+              <span className="inline-flex items-center gap-1.5">
+                <BrandSpinner size={12} />
+                <span>{t('loading')}</span>
+              </span>
+            ) : (
+              <span className="text-err">{t('readFailed')}</span>
+            )}
           </div>
         )}
         {realOut && (

@@ -28,6 +28,7 @@ import { ACTIVITY_RAIL_AXIS_CLASS, RowIconSlot } from '../../RowIconSlot';
 import { useSessionCwd } from '../StreamFoldContext';
 import { Collapsible } from './Collapsible';
 import { ToolImages } from './ToolImages';
+import { useDeferredToolBlobs } from './useDeferredToolBlobs';
 
 const EMPTY_OBJECT_INPUT_RE = /^\{\s*\}$/;
 
@@ -49,7 +50,15 @@ function formatToolInputPreview(raw: string | undefined): string | undefined {
   return trimmed;
 }
 
-export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; repeat?: number }): JSX.Element {
+export function ToolLine({
+  msg,
+  repeat,
+  sessionId,
+}: {
+  msg: Extract<UnifiedMessage, { kind: 'tool_call' }>;
+  repeat?: number;
+  sessionId?: string;
+}): JSX.Element {
   const t = useT();
   const cwd = useSessionCwd();
   const [open, setOpen] = useState(false);
@@ -59,7 +68,8 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
   const { verb, object } = toolLabel(msg, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   const rawInput = msg.content?.input;
-  const rawText = msg.content?.text;
+  const blobs = useDeferredToolBlobs(sessionId, msg, open);
+  const rawText = blobs.text;
   // 未回结果（或返回空串）前转录暂将 input 存入 content.text 供旧消费端预览：
   // 此时不得把入参 JSON 误喂给 agentMessageDetail 当作结果明细，也不重复渲染两遍。
   const textIsInputEcho = Boolean(rawInput && rawText && rawText.trim() === rawInput.trim());
@@ -68,9 +78,9 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
   // 首次展开时才做 JSON 解析与缩进格式化，收起离场动画期间保留缓存避免高度跳变。
   const inputPreview = useMemo(() => (everOpened ? formatToolInputPreview(rawInput) : undefined), [everOpened, rawInput]);
   const matches = msg.content?.matches;
-  // 展开入口 = 文本明细 / 序列化入参 / 工具输出图片（带图或带入参行即使无文本也必须能点开）。
+  // 展开入口 = 文本明细 / 延迟大文本 / 序列化入参 / 工具输出图片（带图或带入参行即使无文本也必须能点开）。
   const imageCount = msg.content?.images?.length ?? 0;
-  const expandable = !!detail || hasInputPreview || imageCount > 0 || msg.content?.bgFallbackSettled === true;
+  const expandable = !!detail || blobs.hasDeferredText || hasInputPreview || imageCount > 0 || msg.content?.bgFallbackSettled === true;
   return (
     <div className="text-ui">
       <button
@@ -144,6 +154,18 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
           <pre className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 max-h-40 overflow-auto whitespace-pre-wrap border-line font-mono text-[11px] leading-5 text-ink-faint/80`}>
             {inputPreview}
           </pre>
+        )}
+        {!detail && blobs.hasDeferredText && (blobs.loading || blobs.error) && (
+          <p className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 border-line text-[11px] leading-5 text-ink-faint`}>
+            {blobs.loading ? (
+              <span className="inline-flex items-center gap-1.5">
+                <BrandSpinner size={12} />
+                <span>{t('loading')}</span>
+              </span>
+            ) : (
+              <span className="text-err">{t('readFailed')}</span>
+            )}
+          </p>
         )}
         {detail && (
           <pre className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-line font-mono text-[11.5px] leading-5 text-ink-faint`}>

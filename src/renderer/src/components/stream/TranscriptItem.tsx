@@ -47,12 +47,12 @@ export interface TranscriptLeaves {
     scopeKey?: string;
     msgId?: string;
   }) => JSX.Element;
-  /** edit 工具卡（需传 sessionId 供相对路径归一）。 */
+  /** edit 工具卡（需传 sessionId 供相对路径归一与外置 diff 懒加载）。 */
   EditCard: (props: { msg: ToolCallMsg; sessionId: string }) => JSX.Element;
-  /** shell 工具卡。 */
-  ShellCard: (props: { msg: ToolCallMsg }) => JSX.Element;
-  /** 其余工具行。 */
-  ToolLine: (props: { msg: ToolCallMsg }) => JSX.Element;
+  /** shell 工具卡（可选 sessionId 供外置 text 懒加载）。 */
+  ShellCard: (props: { msg: ToolCallMsg; sessionId?: string }) => JSX.Element;
+  /** 其余工具行（可选 sessionId 供外置 text 懒加载）。 */
+  ToolLine: (props: { msg: ToolCallMsg; sessionId?: string }) => JSX.Element;
   /** 同签名快照 `×N` 行。 */
   SnapshotRun: (props: { entries: ToolCallMsg[]; repeat: number }) => JSX.Element;
   /** 桌面唯一折叠动画容器（宿主 `MessageItem.Collapsible`）。 */
@@ -317,5 +317,5 @@ export function EntryLine({
   const msg = asToolCall(entry);
   const pres = toolPresentationOf(msg);
   if (pres === 'edit') return <EditCard msg={msg} sessionId={sessionId ?? ''} />;
-  return pres === 'shell' ? <ShellCard msg={msg} /> : <ToolLine msg={msg} />;
+  return pres === 'shell' ? <ShellCard msg={msg} sessionId={sessionId} /> : <ToolLine msg={msg} sessionId={sessionId} />;
 }

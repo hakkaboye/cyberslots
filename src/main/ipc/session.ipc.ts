@@ -132,6 +132,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionMessageTranscript, (_e, sessionId: string, messageId: string) =>
     sessions.readMessageTranscript(sessionId, messageId),
   );
+  handle(IPC.sessionMessageToolBlobs, (_e, sessionId: string, messageId: string) =>
+    sessions.readMessageToolBlobs(sessionId, messageId),
+  );
   handle(IPC.sessionSetActive, (_e, sessionId: string | null) => {
     sessions.noteDesktopActiveSession(sessionId ?? undefined);
   });

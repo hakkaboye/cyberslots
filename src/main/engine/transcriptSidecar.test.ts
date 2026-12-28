@@ -13,6 +13,7 @@ import {
   OFFLOAD_TRANSCRIPT_MIN_BYTES,
   copyTranscriptSidecars,
   guardUnoffloadedLargeFields,
+  hasOffloadableToolBlobs,
   hasOffloadableTranscript,
   inspectLargeKnownSubfields,
   inspectUnoffloadedLargeFields,
@@ -21,8 +22,11 @@ import {
   hydrateMessagesTranscriptsSync,
   isSafeSessionId,
   isSafeSidecarRef,
+  offloadTerminalToolBlobs,
   offloadTerminalTranscripts,
   projectMessagesForDesktop,
+  readToolBlobSidecarAsync,
+  readToolBlobSidecarSync,
   readTranscriptSidecarAsync,
   readTranscriptSidecarSync,
   rehydrateToolCardForFoldSync,
@@ -245,7 +249,7 @@ describe('unoffloaded large field inspection', () => {
     expect(() => guardUnoffloadedLargeFields('s-normal', [large])).not.toThrow();
   });
 
-  it('inspectLargeKnownSubfields 仅只读采样已知终态大字段且在 CS_PERF_STRICT=1 下绝不抛错', () => {
+  it('inspectLargeKnownSubfields 对已外置契约字段 diff/text 在 CS_PERF_STRICT=1 下硬阻断，其余字段与关闭态仅告警', () => {
     const bigTool: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
       kind: 'tool_call',
       id: 'tc-big',
@@ -257,6 +261,16 @@ describe('unoffloaded large field inspection', () => {
       content: { diff: { path: 'a.ts', newText: 'a'.repeat(80 * 1024) }, text: 'small' },
       createdAt: 1,
     };
+    const bigTextTool: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...bigTool,
+      id: 'tc-big-text',
+      content: { text: 't'.repeat(80 * 1024) },
+    };
+    const bigPatchTool: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...bigTool,
+      id: 'tc-big-patch',
+      content: { patch: 'p'.repeat(80 * 1024) },
+    };
     const runningTool: UnifiedMessage = { ...bigTool, id: 'tc-run', status: 'in_progress' };
     const findings = inspectLargeKnownSubfields([bigTool, runningTool]);
     expect(findings).toHaveLength(1);
@@ -267,7 +281,84 @@ describe('unoffloaded large field inspection', () => {
 
     vi.stubEnv('CS_PERF_STRICT', '1');
     vi.stubEnv('NODE_ENV', 'development');
-    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigTool])).not.toThrow();
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigTool])).toThrow('unoffloaded known large subfield');
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigTextTool])).toThrow('unoffloaded known large subfield');
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-strict', [bigPatchTool])).not.toThrow();
+
+    vi.stubEnv('CS_PERF_STRICT', '0');
+    expect(() => logLargeKnownSubfieldsIfNeeded('s-normal', [bigTool, bigTextTool])).not.toThrow();
+  });
+  it('offloadTerminalToolBlobs 外置终态大 diff/text（保留 diff.path 与 additions/deletions），支持读写、复制与 IPC 预剥离', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-blob-sidecar-'));
+    try {
+      const oldText = Array.from({ length: 400 }, (_, i) => `old line ${i}`).join('\n');
+      const newText = Array.from({ length: 405 }, (_, i) => `new line ${i}`).join('\n');
+      const bigText = 'X'.repeat(12 * 1024);
+      const smallText = 'tiny';
+      const doneEdit: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        kind: 'tool_call',
+        id: 'e1',
+        turnId: 1,
+        toolCallId: 'call-e1',
+        title: 'edit',
+        toolKind: 'edit',
+        status: 'completed',
+        content: { diff: { path: 'src/big.ts', oldText, newText }, text: bigText },
+        createdAt: 1,
+      };
+      const activeEdit: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        ...doneEdit,
+        id: 'e-live',
+        status: 'in_progress',
+      };
+      const smallCard: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        ...doneEdit,
+        id: 'e-small',
+        content: { text: smallText },
+      };
+
+      expect(hasOffloadableToolBlobs([activeEdit, smallCard])).toBe(false);
+      expect(hasOffloadableToolBlobs([doneEdit])).toBe(true);
+
+      const projected = projectMessagesForDesktop([activeEdit, doneEdit]);
+      const pLive = projected[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+      const pDone = projected[1] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+      expect(pLive.content?.diff?.oldText).toBe(oldText);
+      expect(pDone.content?.diff?.path).toBe('src/big.ts');
+      expect(pDone.content?.diff?.oldText).toBeUndefined();
+      expect(pDone.content?.diffRef?.ref).toBe(INLINE_DEFERRED_TRANSCRIPT_REF);
+      expect(pDone.content?.text).toBeUndefined();
+      expect(pDone.content?.textRef?.ref).toBe(INLINE_DEFERRED_TRANSCRIPT_REF);
+
+      const res = await offloadTerminalToolBlobs(dir, 's-src', [activeEdit, doneEdit, smallCard]);
+      expect(res.offloadedCards).toBe(1);
+      expect(res.offloadedBytes).toBeGreaterThan(oldText.length + bigText.length);
+      const slim = res.messages[1] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+      expect(slim.content?.diff).toEqual({ path: 'src/big.ts' });
+      expect(slim.content?.diffRef?.kind).toBe('sidecar-blob');
+      expect(slim.content?.text).toBeUndefined();
+      expect(slim.content?.textRef?.kind).toBe('sidecar-blob');
+      expect(slim.content?.additions).toBeGreaterThan(0);
+      expect(slim.content?.deletions).toBeGreaterThan(0);
+      expect(hasOffloadableToolBlobs(res.messages)).toBe(false);
+      expect(inspectLargeKnownSubfields(res.messages)).toHaveLength(0);
+
+      const diffBack = await readToolBlobSidecarAsync(dir, 's-src', slim.content!.diffRef!.ref);
+      const textBack = readToolBlobSidecarSync(dir, 's-src', slim.content!.textRef!.ref);
+      expect(diffBack).toEqual({ path: 'src/big.ts', oldText, newText });
+      expect(textBack).toBe(bigText);
+      expect(await readToolBlobSidecarAsync(dir, 's-src', '../escape.json')).toBeUndefined();
+
+      await copyTranscriptSidecars(dir, 's-src', 's-fork', res.messages);
+      expect(await readToolBlobSidecarAsync(dir, 's-fork', slim.content!.diffRef!.ref)).toEqual({
+        path: 'src/big.ts',
+        oldText,
+        newText,
+      });
+      expect(readToolBlobSidecarSync(dir, 's-fork', slim.content!.textRef!.ref)).toBe(bigText);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

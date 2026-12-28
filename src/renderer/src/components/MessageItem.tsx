@@ -230,7 +230,7 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   const presentation = toolPresentationOf(msg);
   switch (presentation) {
     case 'monitor':
-      return <MonitorCard msg={msg} />;
+      return <MonitorCard msg={msg} sessionId={sessionId} />;
     case 'workflow':
       return <WorkflowCard msg={msg} sessionId={sessionId} />;
     case 'review':
@@ -244,10 +244,10 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
     case 'edit':
       return <EditCard msg={msg} sessionId={sessionId} />;
     case 'shell':
-      return <ShellCard msg={msg} />;
+      return <ShellCard msg={msg} sessionId={sessionId} />;
     case 'line':
       // line / agent 类（ListAgents、SendMessage、MCP…）：一次性查询只成行。
-      return <ToolLine msg={msg} />;
+      return <ToolLine msg={msg} sessionId={sessionId} />;
   }
   // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
   return assertNever(presentation);

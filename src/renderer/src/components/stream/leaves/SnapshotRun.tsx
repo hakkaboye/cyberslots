@@ -24,11 +24,13 @@ export function SnapshotRun({
   repeat,
   highlightId,
   highlightNonce,
+  sessionId,
 }: {
   entries: Extract<UnifiedMessage, { kind: 'tool_call' }>[];
   repeat: number;
   highlightId?: string;
   highlightNonce?: number;
+  sessionId?: string;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const containsHighlight = highlightId != null && entries.some((e) => e.id === highlightId);
@@ -73,7 +75,7 @@ export function SnapshotRun({
                 {i + 1}
               </span>
               <div className="min-w-0 flex-1">
-                <ToolLine msg={m} />
+                <ToolLine msg={m} sessionId={sessionId} />
               </div>
             </div>
           ))}

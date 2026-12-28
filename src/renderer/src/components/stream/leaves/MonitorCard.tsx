@@ -20,12 +20,18 @@ import { ToolLine } from './ToolLine';
 /** Claude Code `Monitor` 工具卡：命令 / WebSocket 长驻观察。
  *  折叠态一行（描述 + 状态 + 耗时 + 事件数 + 最后事件），展开看目标与有界事件尾部；
  *  不把每行 stdout 灌进主对话（那是 ShellCard 的职责，长驻观察会淹没正文）。 */
-export function MonitorCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+export function MonitorCard({
+  msg,
+  sessionId,
+}: {
+  msg: Extract<UnifiedMessage, { kind: 'tool_call' }>;
+  sessionId?: string;
+}): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   const { copy, isCopied } = useCopyFeedback();
   const m = msg.content?.monitor;
-  if (!m) return <ToolLine msg={msg} />;
+  if (!m) return <ToolLine msg={msg} sessionId={sessionId} />;
   // 终态用适配器定格的 elapsedMs（旧卡片无该字段才回退 durationMs）；运行中才按
   // 本机 startedAt 外推 —— 否则任务结束后耗时仍随墙钟增长（经 @shared/monitorCardViewModel 统一规则）。
   const { active, failed, statusKey, elapsed } = deriveMonitorCardViewModel({

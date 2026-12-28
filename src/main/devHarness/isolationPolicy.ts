@@ -445,6 +445,7 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.sessionMessagesGet,
   IPC.sessionMessagesTail,
   IPC.sessionMessageTranscript,
+  IPC.sessionMessageToolBlobs,
   IPC.sessionWorkflowTranscript,
   IPC.sessionBackgroundTasks,
   IPC.sessionSetActive,

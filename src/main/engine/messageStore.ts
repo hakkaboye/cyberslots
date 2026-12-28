@@ -99,6 +99,7 @@ import {
 } from './messageStoreRecovery';
 import {
   copyTranscriptSidecars,
+  hasOffloadableToolBlobs,
   hasOffloadableTranscript,
   hydrateMessagesTranscriptsAsync,
   guardUnoffloadedLargeFields,
@@ -106,12 +107,16 @@ import {
   isSafeSessionId,
   isSafeSidecarRef,
   logLargeKnownSubfieldsIfNeeded,
+  offloadTerminalToolBlobsAndMerge,
   offloadTerminalTranscripts,
   projectMessagesForDesktop,
   readTranscriptSidecarAsync,
   readTranscriptSidecarSync,
   rehydrateToolCardForFoldSync,
+  resolveToolBlobsAsync,
+  resolveToolBlobsSync,
   transcriptSidecarDir,
+  type ToolBlobPayload,
   type ToolCallMsg,
 } from './transcriptSidecar';
 
@@ -147,6 +152,8 @@ export interface MessageStoreReclaimResult {
 
 interface SessionState {
   messages: UnifiedMessage[];
+  /** 读取/恢复存在损坏证据时置位；派生用量缓存不得据此写成健康空结果。 */
+  degraded?: boolean;
   /** 修订号：每次变更 +1（缓存失效与对账的单调键）。 */
   rev: number;
   /** 内容最后变更的墙钟时间（用量聚合按时间短路等消费方用——不能把 rev 当时间用）。 */
@@ -623,6 +630,21 @@ export class MessageStore {
       return readTranscriptSidecarSync(this.dir(), sessionId, progress.transcriptRef);
     }
     return undefined;
+  }
+
+  /** 按需异步读取单张工具卡的外置 `content.diff` / `content.text`（支持内联与外置侧车，数据零截断）。 */
+  async readToolBlobsAsync(
+    sessionId: string,
+    messageId: string,
+  ): Promise<ToolBlobPayload | undefined> {
+    const st = await this.stateAsync(sessionId);
+    return resolveToolBlobsAsync(this.dir(), sessionId, st.messages, messageId);
+  }
+
+  /** 按需同步读取单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` 等同步路径）。 */
+  readToolBlobsSync(sessionId: string, messageId: string): ToolBlobPayload | undefined {
+    const st = this.state(sessionId);
+    return resolveToolBlobsSync(this.dir(), sessionId, st.messages, messageId);
   }
 
   /** 选择性同步还原外置转录（供未完成交接 / JSON 导出等同步主进程路径）。 */
@@ -1324,9 +1346,10 @@ export class MessageStore {
       if (opts.copyFrom) {
         await copyTranscriptSidecars(this.dir(), opts.copyFrom, sessionId, st.messages);
       }
-      const offloaded = await offloadTerminalTranscripts(this.dir(), sessionId, st.messages);
-      guardUnoffloadedLargeFields(sessionId, st.messages);
-      logLargeKnownSubfieldsIfNeeded(sessionId, st.messages);
+      const txOffloaded = await offloadTerminalTranscripts(this.dir(), sessionId, st.messages);
+      const offloaded = await offloadTerminalToolBlobsAndMerge(this.dir(), sessionId, txOffloaded);
+      guardUnoffloadedLargeFields(sessionId, offloaded.messages);
+      logLargeKnownSubfieldsIfNeeded(sessionId, offloaded.messages);
       // ── Phase 2（严格同步捕获快照切片）──
       this.applyOffloadReplacements(st, offloaded.replacements);
       const snapshot = st.messages.slice();
@@ -1802,15 +1825,21 @@ export class MessageStore {
     return this.buildLoadedState(sessionId, snapRaw, jrnRaw, snapReadErr, jrnReadErr, snapMtimeMs);
   }
 
+  degradedOf(sessionId: string): boolean {
+    return this.states.get(sessionId)?.degraded === true;
+  }
+
   private stateFromRecovery(
     sessionId: string,
     rec: RecoveryResult & { snapStamp?: string },
     snapMtimeMs: number,
+    degraded = rec.snapshotCorrupt || rec.badTail,
   ): SessionState {
     const rev = this.revFloor.get(sessionId) ?? 0;
     backfillMetaIndexIfClean({ metaIndex: this.metaIndex, sessionId, rec });
     return {
       messages: rec.messages,
+      ...(degraded ? { degraded: true } : {}),
       rev,
       lastMutatedAt: Date.now(),
       lastUsedAt: Date.now(),
@@ -1859,7 +1888,12 @@ export class MessageStore {
       reconcile: this.reconcile,
       retainEvidence: true,
     });
-    return this.stateFromRecovery(sessionId, rec, snapMtimeMs);
+    return this.stateFromRecovery(
+      sessionId,
+      rec,
+      snapMtimeMs,
+      snapReadErr !== undefined || jrnReadErr !== undefined || rec.snapshotCorrupt || rec.badTail,
+    );
   }
 
   private clearLegacyOffloadTimer(st: SessionState): void {
@@ -1869,14 +1903,18 @@ export class MessageStore {
     }
   }
 
-  /** 存量旧快照含终态大转录时，延迟 100ms 经串行队列触发一次性后台外置压缩，避免下次再整包读百 MB。 */
+  private hasPendingSidecarOffload(messages: readonly UnifiedMessage[]): boolean {
+    return hasOffloadableTranscript(messages) || hasOffloadableToolBlobs(messages);
+  }
+
+  /** 存量旧快照含终态大转录或大 diff/text 时，延迟 100ms 经串行队列触发一次性后台外置压缩，避免下次再整包读数十 MB。 */
   private scheduleLegacyTranscriptOffload(sessionId: string, st: SessionState): void {
-    if (this.deleting.has(sessionId) || st.legacyOffloadTimer || !hasOffloadableTranscript(st.messages)) return;
+    if (this.deleting.has(sessionId) || st.legacyOffloadTimer || !this.hasPendingSidecarOffload(st.messages)) return;
     st.legacyOffloadTimer = setTimeout(() => {
       st.legacyOffloadTimer = undefined;
       if (this.deleting.has(sessionId)) return;
       const cur = this.states.get(sessionId);
-      if (cur !== st || cur.snapInFlight || !hasOffloadableTranscript(cur.messages)) return;
+      if (cur !== st || cur.snapInFlight || !this.hasPendingSidecarOffload(cur.messages)) return;
       if (!this.legacyOffloadQueue.includes(sessionId)) {
         this.legacyOffloadQueue.push(sessionId);
       }
@@ -1893,7 +1931,7 @@ export class MessageStore {
       const nextId = this.legacyOffloadQueue.shift()!;
       if (this.deleting.has(nextId)) continue;
       const cur = this.states.get(nextId);
-      if (!cur || cur.snapInFlight || !hasOffloadableTranscript(cur.messages)) continue;
+      if (!cur || cur.snapInFlight || !this.hasPendingSidecarOffload(cur.messages)) continue;
       this.activeLegacyOffloads += 1;
       void this.snapshot(nextId, { reason: 'legacy-offload' })
         .catch(() => undefined)

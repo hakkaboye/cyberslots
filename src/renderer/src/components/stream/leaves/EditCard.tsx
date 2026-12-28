@@ -20,6 +20,7 @@ import { Tip } from '../../Tip';
 import { changesCache } from '../../workspace/useChangedFiles';
 import { Collapsible } from './Collapsible';
 import { useFoldDefaults, useStreamNavigateToSession } from '../StreamFoldContext';
+import { useDeferredToolBlobs } from './useDeferredToolBlobs';
 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating"；
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
@@ -42,7 +43,8 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const c = msg.content;
   const fullPath = msg.locations?.[0] ?? msg.title;
   const file = fullPath.split(/[\\/]/).pop() ?? fullPath;
-  const hasDetail = !active && !!(c?.patch || c?.diff || c?.text || c?.bgFallbackSettled);
+  const hasDetail = !active && !!(c?.patch || c?.diff || c?.diffRef || c?.text || c?.textRef || c?.bgFallbackSettled);
+  const blobs = useDeferredToolBlobs(sessionId, msg, open);
   const counts = useMemo(() => (active ? null : editChangeCounts(c)), [active, c]);
   const isWork = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.chatMode === 'work');
   // 变更面板打开目标：只信 locations / diff.path（title 可能是动作短语）；
@@ -129,10 +131,28 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
           {c?.bgFallbackSettled && <p className="mb-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>}
           {c?.patch ? (
             <PatchView patch={c.patch} />
-          ) : c?.diff ? (
-            <DiffView oldText={c.diff.oldText} newText={c.diff.newText} path={c.diff.path} />
+          ) : c?.diff || c?.diffRef ? (
+            blobs.diff && (blobs.diff.oldText !== undefined || blobs.diff.newText !== undefined) ? (
+              <DiffView oldText={blobs.diff.oldText} newText={blobs.diff.newText} path={blobs.diff.path} />
+            ) : blobs.loading ? (
+              <div className="flex items-center gap-1.5 py-1 text-[11px] text-ink-faint">
+                <BrandSpinner size={12} />
+                <span>{t('loading')}</span>
+              </div>
+            ) : blobs.error ? (
+              <p className="text-[11px] text-err">{t('readFailed')}</p>
+            ) : (
+              <DiffView oldText={blobs.diff?.oldText} newText={blobs.diff?.newText} path={blobs.diff?.path ?? panelPath ?? file} />
+            )
+          ) : blobs.loading ? (
+            <div className="flex items-center gap-1.5 py-1 text-[11px] text-ink-faint">
+              <BrandSpinner size={12} />
+              <span>{t('loading')}</span>
+            </div>
+          ) : blobs.error ? (
+            <p className="text-[11px] text-err">{t('readFailed')}</p>
           ) : (
-            <pre className="inline-block min-w-full whitespace-pre font-mono text-[12px] leading-5 text-ink-soft">{c?.text}</pre>
+            <pre className="inline-block min-w-full whitespace-pre font-mono text-[12px] leading-5 text-ink-soft">{blobs.text}</pre>
           )}
         </div>
       </Collapsible>

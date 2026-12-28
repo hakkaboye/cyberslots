@@ -204,6 +204,8 @@ const api: CyberSlotsApi = {
   sessionMessagesTail: (sessionId, maxTurns) => ipcRenderer.invoke(IPC.sessionMessagesTail, sessionId, maxTurns),
   sessionMessageTranscript: (sessionId, messageId) =>
     ipcRenderer.invoke(IPC.sessionMessageTranscript, sessionId, messageId),
+  sessionMessageToolBlobs: (sessionId, messageId) =>
+    ipcRenderer.invoke(IPC.sessionMessageToolBlobs, sessionId, messageId),
   sessionSetActive: (sessionId) => ipcRenderer.invoke(IPC.sessionSetActive, sessionId),
   sessionSearch: (req) => ipcRenderer.invoke(IPC.sessionSearch, req),
   sessionExport: (sessionId) => ipcRenderer.invoke(IPC.sessionExport, sessionId),
@@ -942,6 +944,8 @@ const api: CyberSlotsApi = {
   customAcpReorder: (ids) => ipcRenderer.invoke(IPC.customAcpReorder, ids),
   customAcpSetGroupAnchor: (anchor) => ipcRenderer.invoke(IPC.customAcpSetGroupAnchor, anchor),
   customAcpProbe: (id, mode) => ipcRenderer.invoke(IPC.customAcpProbe, id, mode),
+  customAcpDiscover: () => ipcRenderer.invoke(IPC.customAcpDiscover),
+  customAcpPickExecutable: () => ipcRenderer.invoke(IPC.customAcpPickExecutable),
   customAcpGetTrustSummary: (profileId, cwd) => ipcRenderer.invoke(IPC.customAcpGetTrustSummary, profileId, cwd),
   onCustomAcpUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, snapshot: AdminCustomAcpStoreSnapshot): void => listener(snapshot);

@@ -136,6 +136,8 @@ export interface SessionMeta {
   customAcpConfigRevision?: number;
   /** 会话创建/绑定时的配置指纹（变更时拒绝静默恢复到不同二进制/环境）。 */
   customAcpConfigFingerprint?: import('../customAcp').CustomAcpConfigFingerprint;
+  /** 最近一次 ACP `PromptResponse.usage` 原始会话累计水位；仅用于 resume 后按帧差分，不能直接当回合增量。 */
+  customAcpPromptUsageBaseline?: { inputTokens: number; cachedInputTokens: number; outputTokens: number };
   /** 握手实测该 ACP CLI 是否支持 `loadSession`/`session/resume`（false = 重启/进程退出后只读）。 */
   acpResumable?: boolean;
   title: string;
@@ -380,8 +382,12 @@ export interface MonitorTaskView {
 export interface ToolCallContent {
   /** Best-effort textual output/diff preview extracted from the engine. */
   text?: string;
+  /** 终态大 `text` 外置到独立 sidecar 文件时的内容寻址引用（数据层零截断，展开/远端按需回读）。 */
+  textRef?: SidecarBlobRef;
   /** Structured diff, when the tool edited a file. */
   diff?: { path: string; oldText?: string; newText?: string };
+  /** 终态大 `diff`（oldText/newText）外置到独立 sidecar 文件时的内容寻址引用（保留 `diff.path` 与预统计行数）。 */
+  diffRef?: SidecarBlobRef;
   /** Unified diff patch text (opencode edit/write metadata; omp hashline/ast_edit). */
   patch?: string;
   /** 编辑完成后的行数变更统计（+N / -N 徽章）。 */

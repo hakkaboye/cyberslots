@@ -18,13 +18,14 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
+import { copyFile, access, mkdir, readFile, rm } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 
 import { PerfBudgetViolationError, perfStrictEnabled, samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
+import { editChangeCounts } from '@shared/editChangeCounts';
 import { isSidecarBlobRef, UNIFIED_MESSAGE_KNOWN_FIELDS } from '@shared/types';
-import type { SubagentTranscriptEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
+import type { SidecarBlobRef, SubagentTranscriptEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
 
 import { log } from '../log/logger';
@@ -33,7 +34,15 @@ import { renameWithRetry, writeFileAtomic } from '../util/atomicFile';
 /** 触发侧车外置与桌面 IPC 延迟下发的转录估算体量下限（16 KiB）。
  *  小转录（几条短过程）留内联零额外文件开销；大转录（数十 KB ~ 数 MB）全部外置。 */
 export const OFFLOAD_TRANSCRIPT_MIN_BYTES = 16 * 1024;
+/** 触发终态 `content.diff` / `content.text` 外置的体量下限（8 KiB）。
+ *  2026-12-28 实测：50.45 MiB 会话快照中 80.5%（40.63 MiB）集中在 ≥8 KiB 的终态 diff 与 text。 */
+export const OFFLOAD_TOOL_BLOB_MIN_BYTES = 8 * 1024;
 export const UNOFFLOADED_LARGE_FIELD_MIN_BYTES = 64 * 1024;
+
+export interface ToolBlobPayload {
+  readonly diff?: { readonly path: string; readonly oldText?: string; readonly newText?: string };
+  readonly text?: string;
+}
 export const MESSAGE_FIELD_INSPECTION_MAX_DEPTH = 4;
 export const MESSAGE_FIELD_INSPECTION_MAX_NODES = 128;
 
@@ -108,11 +117,15 @@ const KNOWN_LARGE_TOOL_SUBFIELDS = [
   'findings',
 ] as const;
 
+const OFFLOAD_CONTRACT_LARGE_SUBFIELDS = new Set<string>(['content.diff', 'content.text']);
+
 let lastKnownSubfieldWarnAt = 0;
 
 /**
- * 独立只读已知大子字段巡检（绝不接入 `guardUnoffloadedLargeFields` / `CS_PERF_STRICT` 抛错链）：
- * 仅量化终态消息中已知大字段（content.input/diff/patch/text/taskPrompt/skillMd/findings 与顶层 text）占比。
+ * 已知大子字段巡检：
+ *  - 已纳入侧车外置契约的终态字段（`content.diff` / `content.text`）在 `CS_PERF_STRICT=1` 下抛 `PerfBudgetViolationError`；
+ *  - 其余尚未外置的已知大字段（`content.input` / `patch` / `taskPrompt` / `skillMd` / `findings` 与顶层 `text`）
+ *    仅做只读节流告警，避免误伤合法长回复。
  */
 export function inspectLargeKnownSubfields(
   messages: readonly UnifiedMessage[],
@@ -169,19 +182,35 @@ export function inspectLargeKnownSubfields(
   return findings;
 }
 
-/** 节流记录已知大子字段元数据统计（只记字段名与估算字节，不落正文、不抛 strict 错误）。 */
+/** 巡检并节流记录已知大子字段元数据；已外置契约字段（diff/text）在 `CS_PERF_STRICT=1` 下硬阻断。 */
 export function logLargeKnownSubfieldsIfNeeded(
   sessionId: string,
   messages: readonly UnifiedMessage[],
 ): void {
-  if (!perfLoggingEnabled()) return;
+  const strict = perfStrictEnabled();
+  const logEnabled = perfLoggingEnabled();
+  if (!strict && !logEnabled) return;
   const now = Date.now();
-  if (now - lastKnownSubfieldWarnAt < 60_000) return;
+  if (!strict && now - lastKnownSubfieldWarnAt < 60_000) return;
   const findings = inspectLargeKnownSubfields(messages);
   if (findings.length === 0) return;
+  if (strict) {
+    const violated = findings.find((f) =>
+      f.fields.some((field) => OFFLOAD_CONTRACT_LARGE_SUBFIELDS.has(field)),
+    );
+    if (violated) {
+      throw new PerfBudgetViolationError(
+        `messageStore:${sessionId}`,
+        violated.bytes,
+        UNOFFLOADED_LARGE_FIELD_MIN_BYTES,
+        `unoffloaded known large subfield (${violated.fields.join(', ')})`,
+      );
+    }
+  }
+  if (!logEnabled || now - lastKnownSubfieldWarnAt < 60_000) return;
   lastKnownSubfieldWarnAt = now;
   const first = findings[0]!;
-  log.info('perf.store', 'large known subfields observed', {
+  log.warn('perf.store', 'large known subfields observed', {
     sessionId,
     messageId: first.messageId,
     fields: first.fields,
@@ -389,23 +418,33 @@ export async function readTranscriptSidecarAsync(
   }
 }
 
+/** 共享同步 JSON 侧车读取（仅用于波次复醒重水合与极少数同步主进程路径）。 */
+function readSidecarJsonSync(
+  messagesDir: string,
+  sessionId: string,
+  ref: string,
+  label: string,
+): unknown {
+  if (!isSafeSessionId(sessionId) || !isSafeSidecarRef(ref)) return undefined;
+  const file = join(transcriptSidecarDir(messagesDir, sessionId), ref);
+  try {
+    if (!existsSync(file)) return undefined;
+    const raw = readFileSync(file, 'utf8');
+    return JSON.parse(raw) as unknown;
+  } catch (err) {
+    log.warn('messageStore', label, { sessionId, ref }, err);
+    return undefined;
+  }
+}
+
 /** 同步读回单张卡的外置转录（仅用于波次复醒重水合与极少数同步主进程路径）。 */
 export function readTranscriptSidecarSync(
   messagesDir: string,
   sessionId: string,
   ref: string,
 ): SubagentTranscriptEntry[] | undefined {
-  if (!isSafeSessionId(sessionId) || !isSafeSidecarRef(ref)) return undefined;
-  const file = join(transcriptSidecarDir(messagesDir, sessionId), ref);
-  try {
-    if (!existsSync(file)) return undefined;
-    const raw = readFileSync(file, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as SubagentTranscriptEntry[]) : undefined;
-  } catch (err) {
-    log.warn('messageStore', 'transcript sidecar sync read failed', { sessionId, ref }, err);
-    return undefined;
-  }
+  const parsed = readSidecarJsonSync(messagesDir, sessionId, ref, 'transcript sidecar sync read failed');
+  return Array.isArray(parsed) ? (parsed as SubagentTranscriptEntry[]) : undefined;
 }
 
 let copyTmpSeq = 0;
@@ -423,6 +462,10 @@ export async function copyTranscriptSidecars(
     if (msg.kind !== 'tool_call') continue;
     const ref = msg.content?.progress?.transcriptRef;
     if (isSafeSidecarRef(ref)) refs.add(ref);
+    const diffRef = msg.content?.diffRef?.ref;
+    if (isSafeSidecarRef(diffRef)) refs.add(diffRef);
+    const textRef = msg.content?.textRef?.ref;
+    if (isSafeSidecarRef(textRef)) refs.add(textRef);
   }
   if (refs.size === 0) return;
   const fromDir = transcriptSidecarDir(messagesDir, fromSessionId);
@@ -449,29 +492,338 @@ export async function copyTranscriptSidecars(
   }
 }
 
+function toolDiffBodyBytes(diff: ToolCallContent['diff']): number {
+  if (!diff) return 0;
+  return (diff.oldText?.length ?? 0) + (diff.newText?.length ?? 0);
+}
+
+/** 判定单条消息是否含可外置的终态大 `content.diff`（oldText/newText）。 */
+export function isOffloadableToolDiff(
+  msg: UnifiedMessage,
+  minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
+): msg is ToolCallMsg {
+  if (msg.kind !== 'tool_call') return false;
+  if (!isTerminalToolStatus(msg.status)) return false;
+  if (isSidecarBlobRef(msg.content?.diffRef)) return false;
+  return toolDiffBodyBytes(msg.content?.diff) >= minBytes;
+}
+
+/** 判定单条消息是否含可外置的终态大 `content.text`。 */
+export function isOffloadableToolText(
+  msg: UnifiedMessage,
+  minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
+): msg is ToolCallMsg {
+  if (msg.kind !== 'tool_call') return false;
+  if (!isTerminalToolStatus(msg.status)) return false;
+  if (isSidecarBlobRef(msg.content?.textRef)) return false;
+  return typeof msg.content?.text === 'string' && msg.content.text.length >= minBytes;
+}
+
+/** 消息数组是否包含可外置的终态大 `content.diff` / `content.text`。 */
+export function hasOffloadableToolBlobs(
+  messages: readonly UnifiedMessage[],
+  minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
+): boolean {
+  for (const msg of messages) {
+    if (isOffloadableToolDiff(msg, minBytes) || isOffloadableToolText(msg, minBytes)) return true;
+  }
+  return false;
+}
+
 /**
- * 桌面 IPC 轻量投影：即使旧会话尚未完成后台侧车瘦身，也绝不把数十 MB 终态转录随
+ * 将终态大 `content.diff` 与 `content.text` 原子写入会话侧车目录，并返回瘦身后的消息数组（原数组不就地修改）。
+ * 保留 `content.diff.path` 与预统计 `additions`/`deletions`，折叠态渲染零读盘、零信息丢失。
+ */
+export async function offloadTerminalToolBlobs(
+  messagesDir: string,
+  sessionId: string,
+  messages: UnifiedMessage[],
+  minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
+): Promise<OffloadTranscriptResult> {
+  if (!isSafeSessionId(sessionId)) {
+    log.warn('messageStore', 'skip tool blob sidecar offload for unsafe sessionId', { sessionId });
+    return { messages, replacements: new Map(), offloadedCards: 0, offloadedBytes: 0 };
+  }
+  if (!hasOffloadableToolBlobs(messages, minBytes)) {
+    return { messages, replacements: new Map(), offloadedCards: 0, offloadedBytes: 0 };
+  }
+  const sidecarDir = transcriptSidecarDir(messagesDir, sessionId);
+  let dirReady = false;
+  const replacements = new Map<UnifiedMessage, UnifiedMessage>();
+  let offloadedCards = 0;
+  let offloadedBytes = 0;
+  let out: UnifiedMessage[] | undefined;
+
+  const writeBlob = async (payload: string, messageId: string, field: string): Promise<string | undefined> => {
+    const ref = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
+    const file = join(sidecarDir, ref);
+    try {
+      if (!dirReady) {
+        await mkdir(sidecarDir, { recursive: true });
+        dirReady = true;
+      }
+      try {
+        await access(file);
+      } catch {
+        await writeFileAtomic(file, payload);
+      }
+      return ref;
+    } catch (err) {
+      log.warn('messageStore', 'tool blob sidecar write failed; keeping inline', { sessionId, messageId, field, ref }, err);
+      return undefined;
+    }
+  };
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    const offloadDiff = isOffloadableToolDiff(msg, minBytes);
+    const offloadText = isOffloadableToolText(msg, minBytes);
+    if (!offloadDiff && !offloadText) continue;
+    const content = msg.content;
+    if (!content) continue;
+
+    let nextContent: ToolCallContent | undefined;
+    let cardBytes = 0;
+
+    if (offloadDiff && content.diff) {
+      let payload: string | undefined;
+      try {
+        payload = JSON.stringify(content.diff);
+      } catch (err) {
+        log.warn('messageStore', 'tool diff sidecar stringify failed; keeping inline', { sessionId, messageId: msg.id }, err);
+      }
+      if (payload !== undefined) {
+        const ref = await writeBlob(payload, msg.id, 'diff');
+        if (ref) {
+          const stats =
+            content.additions == null && content.deletions == null ? editChangeCounts(content) : null;
+          const diffRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          nextContent = {
+            ...(nextContent ?? content),
+            diff: { path: content.diff.path },
+            diffRef,
+            ...(stats ? { additions: stats.adds, deletions: stats.dels } : {}),
+          };
+          cardBytes += payload.length;
+        }
+      }
+    }
+
+    if (offloadText && typeof content.text === 'string') {
+      let payload: string | undefined;
+      try {
+        payload = JSON.stringify(content.text);
+      } catch (err) {
+        log.warn('messageStore', 'tool text sidecar stringify failed; keeping inline', { sessionId, messageId: msg.id }, err);
+      }
+      if (payload !== undefined) {
+        const ref = await writeBlob(payload, msg.id, 'text');
+        if (ref) {
+          const textRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const { text: _omitted, ...rest } = nextContent ?? content;
+          nextContent = { ...rest, textRef };
+          cardBytes += payload.length;
+        }
+      }
+    }
+
+    if (!nextContent) continue;
+    const slim: ToolCallMsg = { ...msg, content: nextContent };
+    out ??= messages.slice();
+    out[i] = slim;
+    replacements.set(msg, slim);
+    offloadedCards += 1;
+    offloadedBytes += cardBytes;
+  }
+
+  return {
+    messages: out ?? messages,
+    replacements,
+    offloadedCards,
+    offloadedBytes,
+  };
+}
+
+/** 异步读回单条工具卡的外置 diff/text 侧车载荷（按需展开 / 远端 messageBody）。 */
+export async function readToolBlobSidecarAsync(
+  messagesDir: string,
+  sessionId: string,
+  ref: string,
+): Promise<unknown> {
+  if (!isSafeSessionId(sessionId) || !isSafeSidecarRef(ref)) return undefined;
+  const file = join(transcriptSidecarDir(messagesDir, sessionId), ref);
+  try {
+    const raw = await readFile(file, 'utf8');
+    return JSON.parse(raw) as unknown;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      log.warn('messageStore', 'tool blob sidecar read failed', { sessionId, ref }, err);
+    }
+    return undefined;
+  }
+}
+
+/** 同步读回单条工具卡的外置 diff/text 侧车载荷（仅用于同步主进程路径如手机 messageBody）。 */
+export function readToolBlobSidecarSync(
+  messagesDir: string,
+  sessionId: string,
+  ref: string,
+): unknown {
+  return readSidecarJsonSync(messagesDir, sessionId, ref, 'tool blob sidecar sync read failed');
+}
+
+function asValidToolDiff(raw: unknown): ToolBlobPayload['diff'] | undefined {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { path?: unknown }).path === 'string') {
+    return raw as ToolBlobPayload['diff'];
+  }
+  return undefined;
+}
+
+function finalizeToolBlobs(
+  diff: ToolBlobPayload['diff'] | undefined,
+  text: string | undefined,
+): ToolBlobPayload | undefined {
+  if (diff === undefined && text === undefined) return undefined;
+  return { ...(diff ? { diff } : {}), ...(text !== undefined ? { text } : {}) };
+}
+
+/** 从消息列表按 id 异步还原单张工具卡的外置 `content.diff` / `content.text`（支持内联与外置侧车，数据零截断）。 */
+export async function resolveToolBlobsAsync(
+  messagesDir: string,
+  sessionId: string,
+  messages: readonly UnifiedMessage[],
+  messageId: string,
+): Promise<ToolBlobPayload | undefined> {
+  const msg = messages.find((m): m is ToolCallMsg => m.kind === 'tool_call' && m.id === messageId);
+  const content = msg?.content;
+  if (!content) return undefined;
+  let diff: ToolBlobPayload['diff'] = content.diff;
+  if (
+    diff &&
+    diff.oldText === undefined &&
+    diff.newText === undefined &&
+    isSidecarBlobRef(content.diffRef) &&
+    isSafeSidecarRef(content.diffRef.ref)
+  ) {
+    diff = asValidToolDiff(await readToolBlobSidecarAsync(messagesDir, sessionId, content.diffRef.ref)) ?? diff;
+  }
+  let text = content.text;
+  if (text === undefined && isSidecarBlobRef(content.textRef) && isSafeSidecarRef(content.textRef.ref)) {
+    const raw = await readToolBlobSidecarAsync(messagesDir, sessionId, content.textRef.ref);
+    if (typeof raw === 'string') text = raw;
+  }
+  return finalizeToolBlobs(diff, text);
+}
+
+/** 从消息列表按 id 同步还原单张工具卡的外置 `content.diff` / `content.text`（供手机端 `session.messageBody` 等同步路径）。 */
+export function resolveToolBlobsSync(
+  messagesDir: string,
+  sessionId: string,
+  messages: readonly UnifiedMessage[],
+  messageId: string,
+): ToolBlobPayload | undefined {
+  const msg = messages.find((m): m is ToolCallMsg => m.kind === 'tool_call' && m.id === messageId);
+  const content = msg?.content;
+  if (!content) return undefined;
+  let diff: ToolBlobPayload['diff'] = content.diff;
+  if (
+    diff &&
+    diff.oldText === undefined &&
+    diff.newText === undefined &&
+    isSidecarBlobRef(content.diffRef) &&
+    isSafeSidecarRef(content.diffRef.ref)
+  ) {
+    diff = asValidToolDiff(readToolBlobSidecarSync(messagesDir, sessionId, content.diffRef.ref)) ?? diff;
+  }
+  let text = content.text;
+  if (text === undefined && isSidecarBlobRef(content.textRef) && isSafeSidecarRef(content.textRef.ref)) {
+    const raw = readToolBlobSidecarSync(messagesDir, sessionId, content.textRef.ref);
+    if (typeof raw === 'string') text = raw;
+  }
+  return finalizeToolBlobs(diff, text);
+}
+
+/** 串联执行终态大 `content.diff`/`content.text` 外置，并将结果合并进前置转录外置映射。 */
+export async function offloadTerminalToolBlobsAndMerge(
+  messagesDir: string,
+  sessionId: string,
+  prior: OffloadTranscriptResult,
+): Promise<OffloadTranscriptResult> {
+  const blobsOffloaded = await offloadTerminalToolBlobs(messagesDir, sessionId, prior.messages);
+  const replacements = new Map(prior.replacements);
+  for (const [origMsg, blobSlim] of blobsOffloaded.replacements) {
+    let matchedOrig = origMsg;
+    for (const [k, v] of prior.replacements) {
+      if (v === origMsg) {
+        matchedOrig = k;
+        break;
+      }
+    }
+    replacements.set(matchedOrig, blobSlim);
+  }
+  return {
+    messages: blobsOffloaded.messages,
+    replacements,
+    offloadedCards: prior.offloadedCards + blobsOffloaded.offloadedCards,
+    offloadedBytes: prior.offloadedBytes + blobsOffloaded.offloadedBytes,
+  };
+}
+
+/**
+ * 桌面 IPC 轻量投影：即使旧会话尚未完成后台侧车瘦身，也绝不把数十 MB 终态转录或大 diff/text 随
  * `sessionMessagesGet` 整包发往渲染层；未命中外置条件的会话零拷贝返回。
  */
 export function projectMessagesForDesktop(
   messages: readonly UnifiedMessage[],
   minBytes: number = OFFLOAD_TRANSCRIPT_MIN_BYTES,
+  blobMinBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
 ): UnifiedMessage[] {
   let out: UnifiedMessage[] | undefined;
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]!;
-    if (!isOffloadableToolCall(msg, minBytes)) continue;
-    const progress = msg.content?.progress;
-    const transcript = progress?.transcript;
-    if (!progress || !transcript?.length) continue;
+    const offloadTx = isOffloadableToolCall(msg, minBytes);
+    const offloadDiff = isOffloadableToolDiff(msg, blobMinBytes);
+    const offloadText = isOffloadableToolText(msg, blobMinBytes);
+    if (!offloadTx && !offloadDiff && !offloadText) continue;
+
+    let nextContent: ToolCallContent = msg.content ?? {};
+    if (offloadTx) {
+      const progress = msg.content?.progress;
+      const transcript = progress?.transcript;
+      if (progress && transcript?.length) {
+        nextContent = {
+          ...nextContent,
+          progress: slimProgressWithRef(progress, INLINE_DEFERRED_TRANSCRIPT_REF, transcript.length),
+        };
+      }
+    }
+    if (offloadDiff && msg.content?.diff) {
+      const stats =
+        nextContent.additions == null && nextContent.deletions == null ? editChangeCounts(msg.content) : null;
+      nextContent = {
+        ...nextContent,
+        diff: { path: msg.content.diff.path },
+        diffRef: {
+          kind: 'sidecar-blob',
+          ref: INLINE_DEFERRED_TRANSCRIPT_REF,
+          bytes: toolDiffBodyBytes(msg.content.diff),
+        },
+        ...(stats ? { additions: stats.adds, deletions: stats.dels } : {}),
+      };
+    }
+    if (offloadText && typeof msg.content?.text === 'string') {
+      const { text: _omitted, ...rest } = nextContent;
+      nextContent = {
+        ...rest,
+        textRef: {
+          kind: 'sidecar-blob',
+          ref: INLINE_DEFERRED_TRANSCRIPT_REF,
+          bytes: msg.content.text.length,
+        },
+      };
+    }
     out ??= messages.slice();
-    out[i] = {
-      ...msg,
-      content: {
-        ...msg.content,
-        progress: slimProgressWithRef(progress, INLINE_DEFERRED_TRANSCRIPT_REF, transcript.length),
-      },
-    };
+    out[i] = { ...msg, content: nextContent };
   }
   return out ?? messages.slice();
 }
