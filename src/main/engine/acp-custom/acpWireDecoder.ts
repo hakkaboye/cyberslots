@@ -7,6 +7,7 @@
  */
 
 import { isPlainRecord } from '@shared/jsonNarrow';
+import { stripEchoedCommand } from '@shared/shellCommand';
 import type { ToolCallContent, ToolCallStatus } from '@shared/types';
 
 import { acpSessionUpdateKind, dispatchAcpSessionUpdate } from '../acp/acpSession';
@@ -76,7 +77,7 @@ function serializeInputPreview(rawInput?: Json): string | undefined {
   try {
     const serialized = JSON.stringify(rawInput, null, 2);
     if (!serialized || serialized === '{}') return undefined;
-    return serialized.length > 8_000 ? `${serialized.slice(0, 8_000)}\n…` : serialized;
+    return serialized;
   } catch {
     return undefined;
   }
@@ -102,9 +103,9 @@ export function decodeCustomAcpToolFrame(input: DecodeCustomAcpToolInput): Canon
   const effectiveKind = includeKind ? rawKind : (input.existingKind ?? rawKind);
 
   const extractedDiff = extractAcpToolDiff(update);
-  const rawOutputText = extractAcpRawOutputText(update);
-  const mergedText = [rawOutputText, extractedDiff.extraText].filter(Boolean).join('\n\n') || undefined;
   const command = effectiveKind === 'execute' ? extractCommandString(rawInput) : undefined;
+  const rawOutputText = stripEchoedCommand(extractAcpRawOutputText(update) ?? '', command) || undefined;
+  const mergedText = [rawOutputText, extractedDiff.extraText].filter(Boolean).join('\n\n') || undefined;
   const inputPreview = !command && !extractedDiff.diff && rawInput ? serializeInputPreview(rawInput) : undefined;
 
   const content: ToolCallContent | undefined = buildToolContent({
@@ -149,6 +150,9 @@ export interface DecodeCustomAcpUpdateContext {
   readonly mergeToolArgs?: (toolCallId: string, rawInput: unknown) => Json | undefined;
   readonly hasExistingTool?: (toolCallId: string) => boolean;
   readonly existingToolKind?: (toolCallId: string) => string | undefined;
+  readonly onConfigOptions?: (options: unknown) => void;
+  readonly onCurrentMode?: (modeId: string) => void;
+  readonly onUsage?: (usage: { used: number; size: number; costUsd?: number }) => void;
 }
 
 export function decodeCustomAcpSessionUpdate(
@@ -190,14 +194,29 @@ export function decodeCustomAcpSessionUpdate(
         }),
       );
     },
-    // Phase 1：planStream / usageMetering 显式声明为 unsupported，不向会话流发射 plan/usage 帧。
-    onPlan: () => undefined,
-    onPlanUpdate: () => undefined,
-    onPlanRemoved: () => undefined,
+    onPlan: (entries) => frames.push({ kind: 'plan.update', turnId, entries }),
+    onPlanUpdate: (entries) => frames.push({ kind: 'plan.update', turnId, entries }),
+    onPlanRemoved: () => frames.push({ kind: 'plan.update', turnId, entries: [] }),
     onCommands: (commands) => frames.push({ kind: 'commands.update', commands }),
-    onCurrentMode: () => undefined,
-    onConfigOptions: () => undefined,
-    onUsage: () => undefined,
+    onCurrentMode: (modeUpdate) => {
+      const modeId = acpStr(modeUpdate.currentModeId) ?? acpStr(modeUpdate.modeId) ?? acpStr(modeUpdate.mode);
+      if (modeId) ctx.onCurrentMode?.(modeId);
+    },
+    onConfigOptions: (options) => {
+      ctx.onConfigOptions?.(options);
+    },
+    onUsage: (usage) => {
+      if (ctx.onUsage) {
+        ctx.onUsage(usage);
+      } else {
+        frames.push({
+          kind: 'usage.update',
+          used: usage.used,
+          size: usage.size,
+          ...(usage.costUsd !== undefined ? { costUsd: usage.costUsd } : {}),
+        });
+      }
+    },
     onSessionInfo: (title) => {
       if (title) frames.push({ kind: 'session.meta', patch: { title } });
     },

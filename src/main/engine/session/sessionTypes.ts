@@ -209,10 +209,14 @@ export function captureDeferredStartEvent(
   if (event.type === 'models.update') {
     const prev = live.pendingStartModelsUpdate;
     const catalog = event.catalog ?? prev?.catalog;
+    const labels = event.labels
+      ? { ...(prev?.labels ?? {}), ...event.labels }
+      : prev?.labels;
     live.pendingStartModelsUpdate = {
       ...event,
       available: event.available.length ? event.available : (prev?.available ?? []),
       ...(catalog === undefined ? {} : { catalog }),
+      ...(labels === undefined ? {} : { labels }),
     };
     return true;
   }

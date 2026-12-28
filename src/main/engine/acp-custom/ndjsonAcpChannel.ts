@@ -271,14 +271,13 @@ export class NdjsonAcpChannel implements AcpChannel {
     if (!msg) return;
     if (msg.kind === 'non-json' || msg.kind === 'invalid-json-object') {
       this.nonJsonCount += 1;
-      const safe = this.redact(msg.raw).slice(0, 400);
       if (this.nonJsonCount <= 20) {
         log.debug(this.logScope, 'Ignored non-JSON stdout line from custom ACP process', {
           count: this.nonJsonCount,
-          sample: safe,
+          bytes: Buffer.byteLength(msg.raw, 'utf8'),
         });
       }
-      this.onNonJsonLine?.(safe);
+      this.onNonJsonLine?.(this.redact(msg.raw).slice(0, 400));
       return;
     }
 

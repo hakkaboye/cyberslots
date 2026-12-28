@@ -8,6 +8,7 @@ import {
   type SessionLinkCandidate,
   type SessionLinkMode,
 } from '@shared/sessionLink';
+import { isCustomAcpEngine } from '@shared/engines';
 import { planModeSupported, type SessionMeta } from '@shared/types';
 import { resolveEffectiveEffort } from '../../effort';
 import { useT } from '../../i18n';
@@ -88,7 +89,14 @@ export function useComposerMenusAndHotkeys(input: UseComposerMenusAndHotkeysInpu
   useEffect(() => {
     const togglePlanMode = (): void => {
       const m = useChatStore.getState().sessions.find((x) => x.id === sessionId);
-      if (m?.archived || (m && !planModeSupported(m.engine, m.agentPreset))) return;
+      const uiModes = useChatStore.getState().ui[sessionId]?.modes;
+      if (
+        m?.archived ||
+        (m && !planModeSupported(m.engine, m.agentPreset)) ||
+        (m && isCustomAcpEngine(m.engine) && uiModes?.planSupported !== true)
+      ) {
+        return;
+      }
       const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
       if (next) setGoalMode(false);
       void useChatStore.getState().setPlanMode(next, sessionId);

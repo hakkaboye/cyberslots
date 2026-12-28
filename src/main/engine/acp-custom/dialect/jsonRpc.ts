@@ -58,6 +58,7 @@ export const ACP_CUSTOM_METHOD_CATALOG = defineDialectCatalog({
   handled: {
     'session/update': 'ACP session notification stream',
     'session/request_permission': 'ACP permission request from agent',
+    'elicitation/create': 'ACP structured elicitation form request from agent',
   },
   ignored: {
     '$/cancelRequest': 'LSP-style cancel hint ignored',
@@ -182,7 +183,15 @@ export interface ParsedCustomAcpInit {
   readonly agentVersion?: string;
   readonly supportsLoadSession: boolean;
   readonly supportsResumeSession: boolean;
+  readonly supportsForkSession: boolean;
+  readonly supportsCloseSession: boolean;
   readonly supportsImagePrompt: boolean;
+  readonly supportsEmbeddedContextPrompt: boolean;
+  readonly supportsAudioPrompt: boolean;
+}
+
+function isCapabilityAdvertised(value: unknown): boolean {
+  return value !== undefined && value !== false && value !== null;
 }
 
 export function parseCustomAcpInitialize(raw: unknown): ParsedCustomAcpInit {
@@ -198,12 +207,12 @@ export function parseCustomAcpInitialize(raw: unknown): ParsedCustomAcpInit {
     : undefined;
 
   const supportsLoadSession = agentCaps?.loadSession === true;
-  const supportsResumeSession =
-    sessionCaps !== undefined &&
-    sessionCaps.resume !== undefined &&
-    sessionCaps.resume !== false &&
-    sessionCaps.resume !== null;
+  const supportsResumeSession = sessionCaps !== undefined && isCapabilityAdvertised(sessionCaps.resume);
+  const supportsForkSession = sessionCaps !== undefined && isCapabilityAdvertised(sessionCaps.fork);
+  const supportsCloseSession = sessionCaps !== undefined && isCapabilityAdvertised(sessionCaps.close);
   const supportsImagePrompt = promptCaps?.image === true;
+  const supportsEmbeddedContextPrompt = promptCaps?.embeddedContext === true;
+  const supportsAudioPrompt = promptCaps?.audio === true;
 
   return {
     protocolVersion,
@@ -211,18 +220,279 @@ export function parseCustomAcpInitialize(raw: unknown): ParsedCustomAcpInit {
     ...(agentInfo && acpStr(agentInfo.version) ? { agentVersion: acpStr(agentInfo.version) } : {}),
     supportsLoadSession,
     supportsResumeSession,
+    supportsForkSession,
+    supportsCloseSession,
     supportsImagePrompt,
+    supportsEmbeddedContextPrompt,
+    supportsAudioPrompt,
   };
+}
+
+export interface ParsedCustomAcpOptionValue {
+  readonly value: string;
+  readonly label?: string;
+}
+
+export interface ParsedCustomAcpConfigOption {
+  readonly id: string;
+  readonly category?: string;
+  readonly name?: string;
+  readonly currentValue?: string;
+  readonly options: ParsedCustomAcpOptionValue[];
+}
+
+export interface ParsedCustomAcpModelEntry {
+  readonly id: string;
+  readonly name?: string;
+}
+
+export interface ParsedCustomAcpModelsState {
+  readonly currentModelId?: string;
+  readonly availableModels: ParsedCustomAcpModelEntry[];
+}
+
+export interface ParsedCustomAcpModeEntry {
+  readonly id: string;
+  readonly name?: string;
+}
+
+export interface ParsedCustomAcpModesState {
+  readonly currentModeId?: string;
+  readonly availableModes: ParsedCustomAcpModeEntry[];
 }
 
 export interface ParsedCustomAcpSessionOpen {
   readonly sessionId?: string;
+  readonly models?: ParsedCustomAcpModelsState;
+  readonly configOptions?: ParsedCustomAcpConfigOption[];
+  readonly modes?: ParsedCustomAcpModesState;
+}
+
+function collectOptionValues(rawOptions: unknown, rawValues: unknown): ParsedCustomAcpOptionValue[] {
+  const out: ParsedCustomAcpOptionValue[] = [];
+  const seen = new Set<string>();
+  const push = (value: string | undefined, label?: string): void => {
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    out.push(label ? { value, label } : { value });
+  };
+  if (Array.isArray(rawValues)) {
+    for (const item of rawValues) {
+      if (typeof item === 'string') push(item);
+    }
+  }
+  if (Array.isArray(rawOptions)) {
+    for (const item of rawOptions) {
+      if (!isAcpRecord(item)) continue;
+      // 支持 ACP 分组选项 `{ group, options: [{ value, name }] }`
+      if (Array.isArray(item.options)) {
+        for (const sub of item.options) {
+          if (!isAcpRecord(sub)) continue;
+          push(acpStr(sub.value) ?? acpStr(sub.id), acpStr(sub.name) ?? acpStr(sub.label));
+        }
+        continue;
+      }
+      push(acpStr(item.value) ?? acpStr(item.id), acpStr(item.name) ?? acpStr(item.label));
+    }
+  }
+  return out;
+}
+
+export function parseCustomAcpConfigOptions(raw: unknown): ParsedCustomAcpConfigOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ParsedCustomAcpConfigOption[] = [];
+  for (const item of raw) {
+    if (!isAcpRecord(item)) continue;
+    const id = acpStr(item.id);
+    if (!id) continue;
+    const category = acpStr(item.category);
+    const name = acpStr(item.name);
+    const currentValue = typeof item.currentValue === 'string' && item.currentValue.length > 0
+      ? item.currentValue
+      : undefined;
+    const options = collectOptionValues(item.options, item.values);
+    out.push({
+      id,
+      ...(category ? { category } : {}),
+      ...(name ? { name } : {}),
+      ...(currentValue ? { currentValue } : {}),
+      options,
+    });
+  }
+  return out;
+}
+
+export function parseCustomAcpModels(raw: unknown): ParsedCustomAcpModelsState | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const currentModelId = acpStr(raw.currentModelId);
+  const availableModels: ParsedCustomAcpModelEntry[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.availableModels)) {
+    for (const item of raw.availableModels) {
+      if (!isAcpRecord(item)) continue;
+      const id = acpStr(item.modelId) ?? acpStr(item.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = acpStr(item.name);
+      availableModels.push(name ? { id, name } : { id });
+    }
+  }
+  if (!currentModelId && availableModels.length === 0) return undefined;
+  return {
+    ...(currentModelId ? { currentModelId } : {}),
+    availableModels,
+  };
+}
+
+export function parseCustomAcpModes(raw: unknown): ParsedCustomAcpModesState | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const currentModeId = acpStr(raw.currentModeId);
+  const availableModes: ParsedCustomAcpModeEntry[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw.availableModes)) {
+    for (const item of raw.availableModes) {
+      if (!isAcpRecord(item)) continue;
+      const id = acpStr(item.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = acpStr(item.name);
+      availableModes.push(name ? { id, name } : { id });
+    }
+  }
+  if (!currentModeId && availableModes.length === 0) return undefined;
+  return {
+    ...(currentModeId ? { currentModeId } : {}),
+    availableModes,
+  };
+}
+
+const THOUGHT_OPTION_IDS = new Set([
+  'thought_level',
+  'thinking',
+  'thinking_level',
+  'reasoning_effort',
+  'reasoning',
+]);
+
+export function findCustomAcpModelConfigOption(
+  options: readonly ParsedCustomAcpConfigOption[],
+): ParsedCustomAcpConfigOption | undefined {
+  return options.find((o) => o.category === 'model') ?? options.find((o) => o.id === 'model');
+}
+
+export function findCustomAcpThoughtConfigOption(
+  options: readonly ParsedCustomAcpConfigOption[],
+): ParsedCustomAcpConfigOption | undefined {
+  return (
+    options.find((o) => o.category === 'thought_level') ??
+    options.find((o) => THOUGHT_OPTION_IDS.has(o.id))
+  );
+}
+
+export function findCustomAcpModeConfigOption(
+  options: readonly ParsedCustomAcpConfigOption[],
+): ParsedCustomAcpConfigOption | undefined {
+  return options.find((o) => o.category === 'mode') ?? options.find((o) => o.id === 'mode');
+}
+
+export interface DerivedCustomAcpModelState {
+  readonly current: string;
+  readonly available: string[];
+  readonly labels?: Record<string, string>;
+  readonly optionsMeta: Array<{ id: string; name?: string }>;
+  readonly via: 'config-option' | 'models';
+  readonly configId?: string;
+}
+
+export interface DerivedCustomAcpEffortState {
+  readonly current: string;
+  readonly available: string[];
+  readonly configId: string;
+}
+
+function buildLabelMap(entries: ReadonlyArray<{ id: string; name?: string }>): Record<string, string> | undefined {
+  const labels: Record<string, string> = {};
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.name && entry.name.trim() && entry.name.trim() !== entry.id) {
+      labels[entry.id] = entry.name.trim();
+      count += 1;
+    }
+  }
+  return count > 0 ? labels : undefined;
+}
+
+export function deriveCustomAcpModelAndEffort(state: {
+  readonly models?: ParsedCustomAcpModelsState;
+  readonly configOptions: readonly ParsedCustomAcpConfigOption[];
+}): {
+  readonly model?: DerivedCustomAcpModelState;
+  readonly effort?: DerivedCustomAcpEffortState;
+} {
+  const modelOpt = findCustomAcpModelConfigOption(state.configOptions);
+  let model: DerivedCustomAcpModelState | undefined;
+  if (modelOpt && (modelOpt.options.length > 0 || modelOpt.currentValue)) {
+    const rawList = modelOpt.options.map((o) => o.value);
+    const current = modelOpt.currentValue ?? rawList[0] ?? '';
+    const available = current && rawList.length > 0 && !rawList.includes(current)
+      ? [current, ...rawList]
+      : rawList;
+    const optionsMeta = modelOpt.options.map((o) => (o.label ? { id: o.value, name: o.label } : { id: o.value }));
+    const labels = buildLabelMap(optionsMeta);
+    model = {
+      current,
+      available,
+      ...(labels ? { labels } : {}),
+      optionsMeta,
+      via: 'config-option',
+      configId: modelOpt.id,
+    };
+  } else if (state.models && (state.models.availableModels.length > 0 || state.models.currentModelId)) {
+    const rawList = state.models.availableModels.map((m) => m.id);
+    const current = state.models.currentModelId ?? rawList[0] ?? '';
+    const available = current && rawList.length > 0 && !rawList.includes(current)
+      ? [current, ...rawList]
+      : rawList;
+    const optionsMeta = state.models.availableModels.map((m) => (m.name ? { id: m.id, name: m.name } : { id: m.id }));
+    const labels = buildLabelMap(optionsMeta);
+    model = {
+      current,
+      available,
+      ...(labels ? { labels } : {}),
+      optionsMeta,
+      via: 'models',
+    };
+  }
+
+  const thoughtOpt = findCustomAcpThoughtConfigOption(state.configOptions);
+  let effort: DerivedCustomAcpEffortState | undefined;
+  if (thoughtOpt && thoughtOpt.options.length > 0) {
+    const rawList = thoughtOpt.options.map((o) => o.value);
+    const current = thoughtOpt.currentValue ?? rawList[0]!;
+    const available = current && !rawList.includes(current) ? [current, ...rawList] : rawList;
+    effort = { current, available, configId: thoughtOpt.id };
+  }
+
+  return {
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 export function parseCustomAcpSessionOpen(raw: unknown): ParsedCustomAcpSessionOpen {
   if (!isPlainRecord(raw)) return {};
   const sessionId = acpStr(raw.sessionId);
-  return { ...(sessionId ? { sessionId } : {}) };
+  const models = parseCustomAcpModels(raw.models);
+  const configOptions = Array.isArray(raw.configOptions)
+    ? parseCustomAcpConfigOptions(raw.configOptions)
+    : undefined;
+  const modes = parseCustomAcpModes(raw.modes);
+  return {
+    ...(sessionId ? { sessionId } : {}),
+    ...(models ? { models } : {}),
+    ...(configOptions ? { configOptions } : {}),
+    ...(modes ? { modes } : {}),
+  };
 }
 
 export interface ParsedCustomAcpPromptResult {

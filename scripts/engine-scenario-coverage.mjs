@@ -394,6 +394,43 @@ export const CAPABILITY_FACE_CANARY_TESTS = Object.freeze({
       acp: 'ACP：',
     }),
   }),
+  // 仅覆盖无单一固定上游 CLI 的通用自定义 ACP（其余引擎仍必须由 recorded 场景证明）。
+  thinkingTier: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：configOptions.thought_level',
+    }),
+  }),
+  usageMetering: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：PromptResponse.usage',
+    }),
+  }),
+  planStream: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：plan / plan_update',
+    }),
+  }),
+  askUserForm: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：elicitation/create',
+    }),
+  }),
+  askUserFreeText: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：elicitation/create',
+    }),
+  }),
+  fork: Object.freeze({
+    file: 'test/conformance/capability.conformance.test.ts',
+    markers: Object.freeze({
+      acp: 'acp：session/fork',
+    }),
+  }),
 });
 
 function canaryCoverageFor(engine, canary, canaryRoot) {

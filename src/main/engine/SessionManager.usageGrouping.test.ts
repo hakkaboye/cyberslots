@@ -7,7 +7,7 @@
  * - `sessionUsageCost` 同口径（会话面板与全局面板不撕裂）。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -17,6 +17,7 @@ import type { SessionMeta } from '@shared/types';
 import type { UsageRow } from '../usage/usageLedger';
 import { setUserPricing } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
+import { SessionUsageLedgerCoordinator, extractUnreportedTurns } from './session/sessionUsageLedgerCoordinator';
 import {
   createTestLiveSession,
   createTestSessionManager,
@@ -430,5 +431,281 @@ describe('SessionManager 用量自动合并', () => {
     const merged = out.byModel.find((m) => m.model === 'shared-model');
     expect(merged?.unpriced).toBeUndefined();
     expect(merged?.costPartial).toBe(true);
+  });
+
+  it('自定义 ACP：按 customAcpEngineId 细分过滤并精确统计正常完成但未上报 token 的回合', () => {
+    const now = Date.now();
+    const { sm } = harness([]);
+    const sessions = sessionManagerSeam(sm).sessions;
+    sessions.clear();
+    const makeAcp = (id: string, profileId: string) =>
+      createTestLiveSession(
+        makeTestSessionMeta(id, 'acp', {
+          chatMode: 'chat',
+          modelId: 'shared-custom-model',
+          customAcpEngineId: profileId,
+          createdAt: 1,
+          updatedAt: 1,
+        }),
+        { adapterLastUsedAt: now },
+      );
+    sessions.set('acp-a', makeAcp('acp-a', 'qoder-cli'));
+    sessions.set('acp-b', makeAcp('acp-b', 'codebuddy'));
+    Reflect.set(sm, 'usageRows', (sid: string) => {
+      if (sid === 'acp-a') {
+        return [row({ turnId: 1, model: 'shared-custom-model', display: 'shared-custom-model', engine: 'acp', input: 120, output: 30, ts: now })];
+      }
+      if (sid === 'acp-b') {
+        return [row({ turnId: 1, model: 'shared-custom-model', display: 'shared-custom-model', engine: 'acp', input: 400, output: 80, ts: now })];
+      }
+      return [];
+    });
+    const ledger = sessionManagerSeam(sm).usageLedger;
+    vi.spyOn(ledger, 'entries').mockReturnValue([
+      {
+        sessionId: 'acp-deleted-a',
+        engine: 'acp',
+        rows: [
+          row({
+            turnId: 2,
+            model: 'shared-custom-model',
+            display: 'shared-custom-model',
+            engine: 'acp',
+            customAcpEngineId: 'qoder-cli',
+            input: 80,
+            output: 20,
+            ts: now,
+          }),
+        ],
+      },
+    ]);
+
+    // 全部口径包含两个 profile 及已删除历史
+    const allStats = sm.usageStats({ startTs: 0, endTs: now + 60_000 });
+    expect(allStats.totals.inputTokens).toBe(600);
+    expect(allStats.byEngine.find((e) => e.engine === 'acp')?.inputTokens).toBe(600);
+
+    // 按 qoder-cli 细分只含 acp-a + acp-deleted-a
+    const aStats = sm.usageStats({ startTs: 0, endTs: now + 60_000, engine: 'acp', customAcpEngineId: 'qoder-cli' });
+    expect(aStats.totals.inputTokens).toBe(200);
+    expect(aStats.totals.outputTokens).toBe(50);
+
+    // 正常完成但无 usage 的 turn_end 记入 unreportedTurns；error/cancelled/已有 usage 不记
+    const markers = extractUnreportedTurns(
+      [
+        { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', engine: 'acp', createdAt: now },
+        { kind: 'turn_end', id: 't2', turnId: 2, stopReason: 'cancelled', engine: 'acp', createdAt: now },
+        { kind: 'turn_end', id: 't3', turnId: 3, stopReason: 'error', engine: 'acp', createdAt: now },
+        {
+          kind: 'turn_end',
+          id: 't4',
+          turnId: 4,
+          stopReason: 'end_turn',
+          engine: 'acp',
+          usage: { inputTokens: 10, outputTokens: 5 },
+          createdAt: now,
+        },
+        {
+          kind: 'turn_end',
+          id: 't5',
+          turnId: 5,
+          stopReason: 'end_turn',
+          engine: 'acp',
+          usage: { inputTokens: 0, outputTokens: 0 },
+          createdAt: now,
+        },
+        { kind: 'turn_end', id: 't6', turnId: 6, stopReason: 'interrupted', engine: 'acp', createdAt: now },
+        { kind: 'turn_end', id: 't7', turnId: 7, stopReason: 'end_turn', userStopped: true, engine: 'acp', createdAt: now },
+        { kind: 'turn_end', id: 't8', turnId: 1, stopReason: 'end_turn', engine: 'acp', createdAt: now },
+      ],
+      'acp',
+      now - 10_000,
+    );
+    expect(markers).toEqual([
+      { id: 't1', ts: now, turnId: 1, engine: 'acp' },
+      { id: 't5', ts: now, turnId: 5, engine: 'acp' },
+      { id: 't8', ts: now, turnId: 1, engine: 'acp' },
+    ]);
+  });
+
+  it('用量同步冷读失败不写健康空缓存，恢复后可自愈', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-cold-recovery-'));
+    dirs.push(dir);
+    const turn = { kind: 'turn_end', id: 'ok-1', turnId: 1, stopReason: 'end_turn', engine: 'acp', modelId: 'm1', usage: { inputTokens: 10, outputTokens: 5 }, createdAt: Date.now() } as const;
+    let calls = 0;
+    const coordinator = new SessionUsageLedgerCoordinator({
+      sessions: new Map(),
+      messageStore: {
+        get: () => {
+          calls += 1;
+          if (calls === 1) throw new Error('transient read failure');
+          return [turn];
+        },
+        degradedOf: () => false,
+        evictIfIdle: () => undefined,
+        isResident: () => true,
+        stamp: () => 'r1',
+        diskStamp: () => undefined,
+        mutatedAtOfIfResident: () => 1,
+      },
+      settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false } }) },
+      userDataDir: dir,
+      usageLedger: { entries: () => [] },
+      usageRollbackLedger: { entries: () => [] },
+      usageCheckpointLedger: { entries: () => [] },
+      directUsage: { entries: () => [] },
+      messagesFile: () => join(dir, 'messages.json'),
+      diskMtimeMs: () => 1,
+      tagsUsageRepairedOnWrite: () => false,
+      usageRows: () => [],
+    });
+    expect(coordinator.usageRows('sid', 'm1', 'acp')).toEqual([]);
+    expect(coordinator.getUsageRowCache().has('sid')).toBe(false);
+    expect(coordinator.usageRows('sid', 'm1', 'acp')).toHaveLength(1);
+    expect(coordinator.getUsageRowCache().get('sid')?.rows[0]?.input).toBe(10);
+  });
+
+  it('degraded 恢复结果不覆盖良好缓存，也不生成新的中毒空条目', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-degraded-recovery-'));
+    dirs.push(dir);
+    const turn = { kind: 'turn_end', id: 'ok-2', turnId: 1, stopReason: 'end_turn', engine: 'acp', modelId: 'm1', usage: { inputTokens: 8, outputTokens: 2 }, createdAt: Date.now() } as const;
+    let degraded = true;
+    const coordinator = new SessionUsageLedgerCoordinator({
+      sessions: new Map(),
+      messageStore: {
+        get: () => degraded ? [] : [turn],
+        degradedOf: () => degraded,
+        evictIfIdle: () => undefined,
+        isResident: () => true,
+        stamp: () => 'r1',
+        diskStamp: () => undefined,
+        mutatedAtOfIfResident: () => 1,
+      },
+      settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false } }) },
+      userDataDir: dir,
+      usageLedger: { entries: () => [] },
+      usageRollbackLedger: { entries: () => [] },
+      usageCheckpointLedger: { entries: () => [] },
+      directUsage: { entries: () => [] },
+      messagesFile: () => join(dir, 'messages.json'),
+      diskMtimeMs: () => 1,
+      tagsUsageRepairedOnWrite: () => false,
+      usageRows: () => [],
+    });
+    expect(coordinator.usageRows('sid', 'm1', 'acp')).toEqual([]);
+    expect(coordinator.getUsageRowCache().has('sid')).toBe(false);
+    degraded = false;
+    expect(coordinator.usageRows('sid', 'm1', 'acp')).toHaveLength(1);
+    expect(coordinator.getUsageRowCache().get('sid')?.rows[0]?.input).toBe(8);
+  });
+
+  it('未上报标记在回退与删除台账中保留，并按消息 id 去重', () => {
+    const now = Date.now();
+    const { sm } = harness([]);
+    const sessions = sessionManagerSeam(sm).sessions;
+    sessions.clear();
+    sessions.set('acp-live', createTestLiveSession(makeTestSessionMeta('acp-live', 'acp', {
+      chatMode: 'chat', modelId: 'm1', customAcpEngineId: 'qoder-cli', createdAt: 1, updatedAt: 1,
+    }), { adapterLastUsedAt: now }));
+    Reflect.set(sm, 'usageRows', () => []);
+    const rollback = sessionManagerSeam(sm).usageRollbackLedger;
+    vi.spyOn(rollback, 'entries').mockReturnValue([{
+      sessionId: 'acp-live', engine: 'acp',
+      rows: [row({ turnId: 10, model: 'm1', display: 'm1', engine: 'acp', customAcpEngineId: 'qoder-cli', input: 0, output: 0, cached: 0, unreported: true, unreportedMessageId: 'undo-1', ts: now })],
+    }]);
+    const deleted = sessionManagerSeam(sm).usageLedger;
+    vi.spyOn(deleted, 'entries').mockReturnValue([{
+      sessionId: 'acp-deleted', engine: 'acp',
+      rows: [row({ turnId: 11, model: 'm1', display: 'm1', engine: 'acp', customAcpEngineId: 'qoder-cli', input: 0, output: 0, cached: 0, unreported: true, unreportedMessageId: 'delete-1', ts: now + 1 })],
+    }]);
+    const stats = sm.usageStats({ startTs: 0, endTs: now + 60_000, engine: 'acp', customAcpEngineId: 'qoder-cli' });
+    expect(stats.totals.unreportedTurns).toBe(2);
+  });
+
+  it('旧 v8 中毒空缓存被版本隔离并从健康消息重算', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-v8-cache-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'usage-row-cache.json'), JSON.stringify({
+      version: 8,
+      entries: { sid: { rows: [], resident: false, diskStamp: 'same', mtimeMs: 1 } },
+    }));
+    const turn = { kind: 'turn_end', id: 'fresh', turnId: 1, stopReason: 'end_turn', engine: 'acp', modelId: 'm1', usage: { inputTokens: 12, outputTokens: 3 }, createdAt: Date.now() } as const;
+    const coordinator = new SessionUsageLedgerCoordinator({
+      sessions: new Map(),
+      messageStore: {
+        get: () => [turn], degradedOf: () => false, evictIfIdle: () => undefined,
+        isResident: () => false, stamp: () => 'same', diskStamp: () => 'same', diskFullStamp: () => 'same', mutatedAtOfIfResident: () => undefined,
+      },
+      settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false } }) },
+      userDataDir: dir,
+      usageLedger: { entries: () => [] }, usageRollbackLedger: { entries: () => [] }, usageCheckpointLedger: { entries: () => [] }, directUsage: { entries: () => [] },
+      messagesFile: () => join(dir, 'messages.json'), diskMtimeMs: () => 1, tagsUsageRepairedOnWrite: () => false, usageRows: () => [],
+    });
+    coordinator.loadUsageRowCache();
+    expect(coordinator.getUsageRowCache().has('sid')).toBe(false);
+    expect(coordinator.usageRows('sid', 'm1', 'acp')).toHaveLength(1);
+    expect(coordinator.getUsageRowCache().get('sid')?.rows[0]?.input).toBe(12);
+  });
+
+  it('degraded 后 onMessagesReplaced 不写缓存，健康替换后才恢复', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-replaced-recovery-'));
+    dirs.push(dir);
+    const turn = { kind: 'turn_end', id: 'replace', turnId: 1, stopReason: 'end_turn', engine: 'acp', modelId: 'm1', usage: { inputTokens: 9, outputTokens: 4 }, createdAt: Date.now() } as const;
+    let degraded = true;
+    const coordinator = new SessionUsageLedgerCoordinator({
+      sessions: new Map(),
+      messageStore: {
+        get: () => [turn], degradedOf: () => degraded, evictIfIdle: () => undefined,
+        isResident: () => true, stamp: () => 'r1', diskStamp: () => undefined, mutatedAtOfIfResident: () => 1,
+      },
+      settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false } }) },
+      userDataDir: dir,
+      usageLedger: { entries: () => [] }, usageRollbackLedger: { entries: () => [] }, usageCheckpointLedger: { entries: () => [] }, directUsage: { entries: () => [] },
+      messagesFile: () => join(dir, 'messages.json'), diskMtimeMs: () => 1, tagsUsageRepairedOnWrite: () => false, usageRows: () => [],
+    });
+    coordinator.onMessagesReplaced('sid', [turn]);
+    expect(coordinator.getUsageRowCache().has('sid')).toBe(false);
+    degraded = false;
+    coordinator.onMessagesReplaced('sid', [turn]);
+    expect(coordinator.getUsageRowCache().get('sid')?.rows[0]?.input).toBe(9);
+  });
+
+  it('旧无 Profile 回退行不会压掉有 Profile 的删除副本，过滤后恰好计一次', () => {
+    const now = Date.now();
+    const { sm } = harness([]);
+    sessionManagerSeam(sm).sessions.clear();
+    const physical = row({ turnId: 7, model: 'm1', display: 'm1', engine: 'acp', input: 100, output: 20, ts: now });
+    const rollback = sessionManagerSeam(sm).usageRollbackLedger;
+    vi.spyOn(rollback, 'entries').mockReturnValue([{ sessionId: 'deleted-same', engine: 'acp', rows: [physical] }]);
+    const deleted = sessionManagerSeam(sm).usageLedger;
+    vi.spyOn(deleted, 'entries').mockReturnValue([{
+      sessionId: 'deleted-same', engine: 'acp',
+      rows: [{ ...physical, customAcpEngineId: 'qoder-cli' }],
+    }]);
+    const stats = sm.usageStats({ startTs: 0, endTs: now + 60_000, engine: 'acp', customAcpEngineId: 'qoder-cli' });
+    expect(stats.totals.inputTokens).toBe(100);
+    expect(stats.totals.outputTokens).toBe(20);
+  });
+
+  it('非目标 Profile 的活会话指纹不会压掉目标 Profile 的历史副本', () => {
+    const now = Date.now();
+    const { sm } = harness([]);
+    const sessions = sessionManagerSeam(sm).sessions;
+    sessions.clear();
+    sessions.set('live-other', createTestLiveSession(makeTestSessionMeta('live-other', 'acp', {
+      chatMode: 'chat', modelId: 'm1', customAcpEngineId: 'other-profile', createdAt: 1, updatedAt: 1,
+    }), { adapterLastUsedAt: now }));
+    const physical = row({ turnId: 1, model: 'm1', display: 'm1', engine: 'acp', input: 100, output: 20, ts: now });
+    Reflect.set(sm, 'usageRows', (sid: string) => sid === 'live-other' ? [physical] : []);
+    const deleted = sessionManagerSeam(sm).usageLedger;
+    vi.spyOn(deleted, 'entries').mockReturnValue([{
+      sessionId: 'deleted-target', engine: 'acp', rows: [{ ...physical, customAcpEngineId: 'qoder-cli' }],
+    }]);
+    const target = sm.usageStats({ startTs: 0, endTs: now + 60_000, engine: 'acp', customAcpEngineId: 'qoder-cli' });
+    expect(target.totals.inputTokens).toBe(100);
+    expect(target.totals.outputTokens).toBe(20);
+    const all = sm.usageStats({ startTs: 0, endTs: now + 60_000 });
+    expect(all.totals.inputTokens).toBe(100);
+    expect(all.totals.outputTokens).toBe(20);
   });
 });

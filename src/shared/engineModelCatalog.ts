@@ -514,6 +514,7 @@ export function modelDisplayLabel(
     kimiCatalog?: KimiCatalogModel[];
     kimiModels?: KimiConfigModel[];
     claudeLabels?: Record<string, string> | null;
+    customAcpModelLabels?: Record<string, string>;
     lang: 'zh' | 'en';
     short?: boolean;
   },
@@ -562,7 +563,12 @@ export function modelDisplayLabel(
         stripPrefix: false,
         lang,
       }),
-    'acp-custom': () => sharedModelDisplayLabel(id, { stripPrefix: false, lang }),
+    'acp-custom': () =>
+      sharedModelDisplayLabel(id, {
+        ...(ctx.customAcpModelLabels ? { labels: ctx.customAcpModelLabels } : {}),
+        stripPrefix: false,
+        lang,
+      }),
   };
   const source = engine ? engineManifest(engine)?.modelCatalogSource : undefined;
   return readers[source ?? 'codex-config']();

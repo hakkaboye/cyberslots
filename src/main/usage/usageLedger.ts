@@ -62,6 +62,13 @@ export interface UsageRow {
   /** 回合真实发生的引擎快照（turn_end 快照 engine，回退会话 meta.engine）。
    *  支持会话切引擎/分叉后跨引擎用量精准归属；旧数据缺省由条目级 engine 兜底。 */
   engine?: LedgerEngineId;
+  /** 自定义 ACP Profile ID（仅 `engine === 'acp'` 会话在回退/删除落账时附带，用于桌面细分筛选）。
+   *  **严禁进入 `usageRowKey` 与内容指纹**。 */
+  customAcpEngineId?: string;
+  /** 正常完成但未上报真实 token 的标记；仅统计提示用，严禁进入 `usageRowKey` 与内容指纹。 */
+  unreported?: true;
+  /** 未上报标记对应的原 `turn_end` 消息 id，用于活会话/回退/删除来源去重。 */
+  unreportedMessageId?: string;
   /** 该回合对应提问的发起时刻（ms）。无对应提问的引擎自发回合缺省。 */
   questionTs?: number;
   /** 该回合对应提问的消息 id（回退台账幂等合并用）。 */

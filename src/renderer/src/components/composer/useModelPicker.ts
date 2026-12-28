@@ -274,7 +274,7 @@ export function useModelPickerState(sessionId: string, disabled = false) {
   const activeId = current || fallbackActive || available[0] || '';
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (usesOpencodeCatalog ? ocCatalog?.models?.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string, short?: boolean): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: sessionCodexCatalog.catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, antigravityModels: antigravityLabelModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, lang, short });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: sessionCodexCatalog.catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, piModels, antigravityModels: antigravityLabelModels, kimiCatalog: uiModels?.catalog, kimiModels, claudeLabels, customAcpModelLabels: uiModels?.labels, lang, short });
 
   const showModelProvider = resolveComposerShowModelProvider(settings?.composerLayout, 'desktop');
   const modelProviderMode = resolveComposerModelProviderMode(settings?.composerLayout, 'desktop');

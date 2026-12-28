@@ -75,6 +75,8 @@ export interface UsageStatsQuery {
   endTs: number;
   /** 省略 = 全部引擎。 */
   engine?: EngineId;
+  /** 仅 `engine === 'acp'` 时生效：按自定义 ACP Profile ID 细分过滤（桌面本地口径）。 */
+  customAcpEngineId?: string;
 }
 
 /** 单个时间桶的用量聚合（跨度 ≤24h 按小时桶，否则按本地日历天）。 */
@@ -143,6 +145,8 @@ export interface UsageStatsResult {
     costUsd: number;
     /** true = 范围内有实际 token 用量但未匹配到费率的模型（费用为下限）。 */
     costPartial: boolean;
+    /** 范围内正常结束（非 error/cancelled）但引擎未上报真实 token 用量的回合数（>0 时才写）。 */
+    unreportedTurns?: number;
   };
   /** 按模型名聚合（跨引擎同名合并，按总 token 降序）。 */
   byModel: ModelUsageRow[];

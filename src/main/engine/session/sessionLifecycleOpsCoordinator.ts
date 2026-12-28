@@ -150,7 +150,7 @@ export interface LifecycleOpsHost {
         | 'turnFileDiff'
       >
     >;
-  readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
+  readonly usageRollbackLedger: Pick<UsageLedger, 'append'> & Partial<Pick<UsageLedger, 'entries'>>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'> & Partial<Pick<UsageLedger, 'append' | 'entries'>>;
   readonly usageLedger: Pick<UsageLedger, 'append'>;
   readonly closingSessions: Set<string>;
@@ -1711,6 +1711,18 @@ export class SessionLifecycleOpsCoordinator {
     this.host.dropSearchIndex(sessionId);
     if (isCustomAcpEngine(engine) && deletedMeta.customAcpEngineId) {
       const profileId = deletedMeta.customAcpEngineId;
+      const rollbackStore = this.host.usageRollbackLedger;
+      if (rollbackStore.entries) {
+        for (const entry of rollbackStore.entries()) {
+          if (entry.sessionId !== sessionId) continue;
+          const attributed = entry.rows.map((r) =>
+            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
+          );
+          if (attributed.some((r, i) => r !== entry.rows[i])) {
+            await rollbackStore.append(sessionId, entry.engine, attributed, { merge: true });
+          }
+        }
+      }
       const checkpointStore = this.host.usageCheckpointLedger;
       if (checkpointStore.entries && checkpointStore.append) {
         for (const entry of checkpointStore.entries()) {

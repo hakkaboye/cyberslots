@@ -161,10 +161,19 @@ export type EngineStreamEvent =
        *  窗口 / 退役迁移）。**加法字段**：旧 CLI 不发、消费端缺省即回落既有
        *  来源（config.toml 别名表），故可用性以「条目是否存在」为准，不设版本闸。 */
       catalog?: KimiCatalogModel[];
+      /** 模型 ID → 友好展示名映射（通用自定义 ACP 等动态模型源的加法字段）。 */
+      labels?: Record<string, string>;
     }
   /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize；reverted = 回合前撤销挂起改动。 */
   | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean; reverted?: boolean }
-  | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
+  | {
+      type: 'modes.update';
+      current: PermissionMode;
+      available: PermissionMode[];
+      planMode: boolean;
+      /** 运行时探测出的原生 Plan 模式可用性（自定义 ACP 按 Agent 真实暴露的 `plan` mode 动态显隐）。 */
+      planSupported?: boolean;
+    }
   /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。model = 该值域
    *  所属模型 —— omp 的 thinking[] 随模型变化，且切模型后引擎不保证回推
    *  config_option_update：消费方按 model 比对丢弃旧模型的陈旧值域，避免

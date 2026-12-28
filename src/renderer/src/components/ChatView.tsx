@@ -1108,14 +1108,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                         {t('settings')}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      disabled={creating}
-                      onClick={() => void useChatStore.getState().forkSession(sessionId)}
-                      className="rounded-lg bg-bg px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-50"
-                    >
-                      {t('customAcpContinueNewSession')}
-                    </button>
+                    {profile?.enabled && !profile.needsRebind && (
+                      <button
+                        type="button"
+                        disabled={creating}
+                        onClick={() => void useChatStore.getState().forkSession(sessionId)}
+                        className="rounded-lg bg-bg px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-50"
+                      >
+                        {t('customAcpContinueNewSession')}
+                      </button>
+                    )}
                   </div>
                 </div>
               );

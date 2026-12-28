@@ -42,11 +42,13 @@ import {
 import { filterAvailableEngines } from '@shared/engineAvailability';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
+import { isCustomAcpEngine } from '@shared/engines';
 import { windowToDisplay } from '@shared/offpeakWindow';
 import { useLayerEscape } from '../layers/useLayerEscape';
 import { ESCAPE_PRIORITY, Z_CLASS } from '../layers/zIndex';
 import { useLayerTransition } from '../layers/useLayerTransition';
 import { useChatStore } from '../store/chatStore';
+import { useCustomAcpStore } from '../store/customAcpStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -135,9 +137,18 @@ export default function UsageView(): JSX.Element | null {
     () => filterAvailableEngines(engines, availability),
     [engines, availability],
   );
+  const customAcpProfiles = useCustomAcpStore((s) => s.snapshot.profiles);
+  const customAcpLoaded = useCustomAcpStore((s) => s.loaded);
+  const loadCustomAcp = useCustomAcpStore((s) => s.load);
+  const enabledCustomAcpProfiles = useMemo(
+    () => customAcpProfiles.filter((p) => p.enabled),
+    [customAcpProfiles],
+  );
   const [engine, setEngine] = useState<EngineId | 'all'>('all');
+  const [customAcpEngineId, setCustomAcpEngineId] = useState<string | undefined>(undefined);
   const [range, setRange] = useState<RangeSel>({ preset: 'today' });
   const [data, setData] = useState<UsageStatsResult | null>(null);
+  const usageQuerySeq = useRef(0);
   // 已配 key 供应商的套餐余量/余额（kimi/minimax/deepseek）
   const { quotas, refreshing: quotaRefreshing, refresh: refreshQuotas } = useProviderQuotas(open);
   const {
@@ -151,20 +162,21 @@ export default function UsageView(): JSX.Element | null {
 
   const load = useCallback(async (): Promise<void> => {
     const { start, end } = resolveUsageRange(range);
+    const requestId = ++usageQuerySeq.current;
     try {
-      setData(
-        await window.cyberslots.usageStats({
-          startTs: start,
-          endTs: end,
-          engine: engine === 'all' ? undefined : engine,
-        }),
-      );
+      const next = await window.cyberslots.usageStats({
+        startTs: start,
+        endTs: end,
+        engine: engine === 'all' ? undefined : engine,
+        ...(engine !== 'all' && isCustomAcpEngine(engine) && customAcpEngineId ? { customAcpEngineId } : {}),
+      });
+      if (requestId === usageQuerySeq.current) setData(next);
     } catch {
       // 保留上一次数据，静默失败（主进程异常时不至于白屏）
     }
     // userPricing / pricingExcluded / cnyRate / usageGroupingEnabled 仅作依赖键：
     // 值变化时重新计算（主进程按当前设置分组）。
-  }, [engine, range, userPricing, pricingExcluded, cnyRate, usageGroupingEnabled]);
+  }, [engine, customAcpEngineId, range, userPricing, pricingExcluded, cnyRate, usageGroupingEnabled]);
 
   // 打开期间 30s 自动刷新（today/liveEnd 的 end 会随查询时刻推进）。
   useEffect(() => {
@@ -174,18 +186,26 @@ export default function UsageView(): JSX.Element | null {
     return () => window.clearInterval(id);
   }, [open, load]);
 
-  // 打开用量页时按需探测引擎可用性（装好/卸载引擎后自动显隐，命中主进程 10s 短缓存）。
+  // 打开用量页时按需探测引擎可用性与自定义 ACP 配置。
   useEffect(() => {
     if (!open) return;
     void refreshEngineConfigs?.()?.catch(() => undefined);
-  }, [open, refreshEngineConfigs]);
+    void loadCustomAcp?.()?.catch(() => undefined);
+  }, [open, refreshEngineConfigs, loadCustomAcp]);
 
-  // 引擎不可用时回落到「全部」，避免停留在已隐藏的筛选项上。
+  // 引擎或自定义 ACP 配置不可用时回落到「全部」，避免停留在已隐藏的筛选项上。
   useEffect(() => {
+    if (engine !== 'all' && isCustomAcpEngine(engine)) {
+      if (customAcpEngineId && customAcpLoaded && !enabledCustomAcpProfiles.some((p) => p.id === customAcpEngineId)) {
+        setEngine('all');
+        setCustomAcpEngineId(undefined);
+      }
+      return;
+    }
     if (engine !== 'all' && availability && availability[engine] !== true) {
       setEngine('all');
     }
-  }, [engine, availability]);
+  }, [engine, customAcpEngineId, customAcpLoaded, enabledCustomAcpProfiles, availability]);
 
   useLayerEscape(open, () => useChatStore.getState().closeShellView('usage'), {
     scope: 'window',
@@ -247,19 +267,47 @@ export default function UsageView(): JSX.Element | null {
           <div className="flex flex-wrap items-end justify-between gap-3 pl-24 xl:pl-0">
             <div>
               <h1 data-usage-title className="text-[20px] font-semibold leading-7 text-ink">{t('usageEntry')}</h1>
-              <p className="mt-0.5 text-ui text-ink-faint">{t('usageSubtitle')}</p>
+              <p className="mt-0.5 text-ui text-ink-faint">
+                {engine !== 'all' && isCustomAcpEngine(engine) ? t('usageCustomAcpScopeHint') : t('usageSubtitle')}
+              </p>
             </div>
             <div className="flex items-center gap-2">
               <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg p-0.5">
                 <Tip content={t('usageAllEngines')}>
-                  <button onClick={() => setEngine('all')} className={segCls(engine === 'all')}>
+                  <button
+                    onClick={() => {
+                      setEngine('all');
+                      setCustomAcpEngineId(undefined);
+                    }}
+                    className={segCls(engine === 'all')}
+                  >
                     <LayoutGrid size={14} />
                   </button>
                 </Tip>
                 {visibleEngines.map((e) => (
                   <Tip content={ENGINE_LABELS[e]} key={e}>
-                    <button onClick={() => setEngine(e)} className={segCls(engine === e)}>
+                    <button
+                      onClick={() => {
+                        setEngine(e);
+                        setCustomAcpEngineId(undefined);
+                      }}
+                      className={segCls(engine === e)}
+                    >
                       <EngineIcon engine={e} size={14} />
+                    </button>
+                  </Tip>
+                ))}
+                {enabledCustomAcpProfiles.map((p) => (
+                  <Tip content={p.label} key={p.id}>
+                    <button
+                      data-usage-custom-acp={p.id}
+                      onClick={() => {
+                        setEngine('acp');
+                        setCustomAcpEngineId(p.id);
+                      }}
+                      className={segCls(engine !== 'all' && isCustomAcpEngine(engine) && customAcpEngineId === p.id)}
+                    >
+                      <EngineIcon engine="acp" customIcon={p.icon} size={14} />
                     </button>
                   </Tip>
                 ))}
@@ -283,6 +331,13 @@ export default function UsageView(): JSX.Element | null {
                     <span className="text-ui text-ink-faint">≈ {fmtShort(totals?.totalTokens ?? 0, lang)}</span>
                   )}
                 </div>
+                {(totals?.unreportedTurns ?? 0) > 0 && (
+                  <Tip content={t('usageUnreportedTurnsHint')} side="bottom">
+                    <div data-usage-unreported className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-warn">
+                      <span>{t('usageUnreportedTurns', { n: totals!.unreportedTurns! })}</span>
+                    </div>
+                  </Tip>
+                )}
               </div>
               <div className="flex gap-3">
                 <div className="rounded-xl border border-line bg-bg px-4 py-2.5 text-right">

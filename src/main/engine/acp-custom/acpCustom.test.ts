@@ -580,4 +580,466 @@ describe('Custom ACP v1 适配栈（纯解码器 + 探针 + 真实子进程 E2E�
       await fpAdapter.dispose();
     }
   }, 60_000);
+
+  it('模型/思考深度/权限控制面：configOptions 分组解析、setModel/setEffort 热切与联动、-32601 降级、-32602 抛错、精确 mode 同步', async () => {
+    const { PassThrough } = await import('node:stream');
+    const id = await registerProfile('ControlsTest', 'standard');
+    const events: EngineEvent[] = [];
+    const sentRequests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let currentModel = 'alpha';
+    let currentEffort = 'medium';
+    let rejectInvalidModel = false;
+    let modelMethodNotFound = false;
+
+    const makeOptions = (model: string, effort: string) => [
+      {
+        id: 'model',
+        category: 'model',
+        currentValue: model,
+        options: [
+          { group: 'Flagship', options: [{ value: 'alpha', name: 'Alpha' }, { value: 'beta', name: 'Beta' }] },
+        ],
+      },
+      {
+        id: 'thought_level',
+        category: 'thought_level',
+        currentValue: effort,
+        options: model === 'beta'
+          ? [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }]
+          : [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }],
+      },
+    ];
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let buf = '';
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> };
+        sentRequests.push({ method: msg.method, params: msg.params ?? {} });
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'ctrl-sess-1',
+              configOptions: makeOptions(currentModel, currentEffort),
+              modes: {
+                currentModeId: 'default',
+                availableModes: [
+                  { id: 'default', name: 'Default' },
+                  { id: 'bypassPermissions', name: 'Bypass' },
+                ],
+              },
+            },
+          })}\n`);
+        } else if (msg.method === 'session/set_config_option') {
+          const configId = msg.params?.configId;
+          const value = String(msg.params?.value ?? '');
+          if (configId === 'model') {
+            if (modelMethodNotFound) {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } })}\n`);
+              continue;
+            }
+            if (rejectInvalidModel && value === 'bad-model') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'Unknown model' } })}\n`);
+              continue;
+            }
+            currentModel = value;
+            currentEffort = value === 'beta' ? 'high' : currentEffort;
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: makeOptions(currentModel, currentEffort) } })}\n`);
+          } else if (configId === 'thought_level') {
+            currentEffort = value;
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { configOptions: makeOptions(currentModel, currentEffort) } })}\n`);
+          }
+        } else if (msg.method === 'session/set_mode') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        }
+      }
+    });
+
+    const adapter = new CustomAcpAdapter(
+      {
+        profileId: id,
+        cwd: rootDir,
+        store,
+        initialModel: 'beta',
+        initialEffort: 'low',
+        createTransport: () => ({
+          stdin,
+          stdout,
+          dispose: async () => {
+            stdin.end();
+            stdout.end();
+          },
+        }),
+      },
+      (ev) => events.push(ev),
+    );
+
+    try {
+      await adapter.start();
+
+      // 冷启自动应用 initialModel='beta' 与 initialEffort='low'
+      const lastModelEv = [...events].reverse().find((e) => e.type === 'models.update') as Extract<EngineEvent, { type: 'models.update' }>;
+      const lastThinkEv = [...events].reverse().find((e) => e.type === 'thinking.update') as Extract<EngineEvent, { type: 'thinking.update' }>;
+      expect(lastModelEv.current).toBe('beta');
+      expect(lastModelEv.available).toEqual(['alpha', 'beta']);
+      expect(lastThinkEv.current).toBe('low');
+      expect(lastThinkEv.available).toEqual(['low', 'high']);
+      expect(lastThinkEv.model).toBe('beta');
+
+      // setModel 切回 alpha 返回 hot，且思考深度扩展到三档
+      expect(await adapter.setModel('alpha')).toBe('hot');
+      const afterAlpha = [...events].reverse().find((e) => e.type === 'thinking.update') as Extract<EngineEvent, { type: 'thinking.update' }>;
+      expect(afterAlpha.available).toEqual(['low', 'medium', 'high']);
+      expect(afterAlpha.model).toBe('alpha');
+
+      // setEffort 切换返回 hot
+      expect(await adapter.setEffort('medium')).toEqual({ effect: 'hot', effective: 'medium' });
+
+      // 清空 effort 真实下发空值复位，成功后回传 Agent 的默认档
+      expect(await adapter.setEffort(undefined)).toEqual({ effect: 'hot', effective: 'low' });
+      expect(sentRequests.filter((r) => r.method === 'session/set_config_option').at(-1)?.params).toMatchObject({
+        configId: 'thought_level',
+        value: '',
+      });
+
+      // -32602 显式拒绝必须抛错供 SessionManager 回滚
+      rejectInvalidModel = true;
+      await expect(adapter.setModel('bad-model')).rejects.toThrow('Unknown model');
+
+      // 异名 bypassPermissions 绝不盲发 session/set_mode；精确同名 default 会同步
+      const modeCallsBefore = sentRequests.filter((r) => r.method === 'session/set_mode').length;
+      await adapter.setMode('yolo');
+      expect(sentRequests.filter((r) => r.method === 'session/set_mode').length).toBe(modeCallsBefore);
+      await adapter.setMode('default');
+      expect(sentRequests.filter((r) => r.method === 'session/set_mode').length).toBe(modeCallsBefore + 1);
+      expect(sentRequests.filter((r) => r.method === 'session/set_mode').at(-1)?.params).toEqual({
+        sessionId: 'ctrl-sess-1',
+        modeId: 'default',
+      });
+
+      // config_option_update 动态推送刷新模型与思考深度
+      stdout.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'ctrl-sess-1',
+          update: { sessionUpdate: 'config_option_update', configOptions: makeOptions('beta', 'high') },
+        },
+      })}\n`);
+      await new Promise((r) => setTimeout(r, 30));
+      const pushedModel = [...events].reverse().find((e) => e.type === 'models.update') as Extract<EngineEvent, { type: 'models.update' }>;
+      expect(pushedModel.current).toBe('beta');
+
+      // -32601 Method not found 优雅降级 next-turn
+      modelMethodNotFound = true;
+      expect(await adapter.setModel('alpha')).toBe('next-turn');
+    } finally {
+      await adapter.dispose();
+    }
+  }, 60_000);
+
+  it('models.availableModels 兜底路径：session/set_model 返回 hot，-32601 降级 next-turn，probe 返回摘要', async () => {
+    const { PassThrough } = await import('node:stream');
+    const id = await registerProfile('ModelsFallback', 'standard');
+    const events: EngineEvent[] = [];
+    const seenMethods: string[] = [];
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let buf = '';
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id: number; method: string; params?: Record<string, unknown> };
+        seenMethods.push(msg.method);
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === 'session/new') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'mf-sess-1',
+              models: {
+                currentModelId: 'gem-1',
+                availableModels: [
+                  { modelId: 'gem-1', name: 'Gemini 1' },
+                  { modelId: 'gem-2', name: 'Gemini 2' },
+                ],
+              },
+            },
+          })}\n`);
+        } else if (msg.method === 'session/set_model') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        }
+      }
+    });
+
+    const adapter = new CustomAcpAdapter(
+      {
+        profileId: id,
+        cwd: rootDir,
+        store,
+        createTransport: () => ({
+          stdin,
+          stdout,
+          dispose: async () => {
+            stdin.end();
+            stdout.end();
+          },
+        }),
+      },
+      (ev) => events.push(ev),
+    );
+    try {
+      await adapter.start();
+      expect(await adapter.setModel('gem-2')).toBe('hot');
+      expect(seenMethods).toContain('session/set_model');
+      const last = [...events].reverse().find((e) => e.type === 'models.update') as Extract<EngineEvent, { type: 'models.update' }>;
+      expect(last.current).toBe('gem-2');
+      expect(last.available).toEqual(['gem-1', 'gem-2']);
+    } finally {
+      await adapter.dispose();
+    }
+
+    // probe session 模式验证返回 modelCount / effortOptions
+    const probeScript = join(rootDir, 'mock-probe-models.mjs');
+    writeFileSync(probeScript, `
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'ModelCLI' } } }) + '\\n');
+        } else if (msg.method === 'session/new') {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 'p1',
+              configOptions: [
+                { id: 'model', category: 'model', currentValue: 'm1', options: [{ value: 'm1' }, { value: 'm2' }] },
+                { id: 'thought_level', category: 'thought_level', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+              ],
+            },
+          }) + '\\n');
+        }
+      });
+    `, 'utf8');
+    const probeStore = new CustomAcpProfileStore({
+      dataDir: () => join(rootDir, 'probe-data'),
+      safeStorage: createMockSafeStorage(),
+    });
+    probeStore.load();
+    await probeStore.upsert({
+      id: 'probe-models',
+      label: 'Probe Models',
+      enabled: true,
+      command: process.execPath,
+      args: [probeScript],
+    });
+    const probeRes = await probeCustomAcpProfile('probe-models', 'session', { store: probeStore, cwd: rootDir });
+    expect(probeRes.status).toBe('session-ready');
+    expect(probeRes.modelCount).toBe(2);
+    expect(probeRes.currentModel).toBe('m1');
+    expect(probeRes.availableModels).toEqual([{ id: 'm1' }, { id: 'm2' }]);
+    expect(probeRes.effortOptions).toEqual(['low', 'high']);
+    expect(probeRes.currentEffort).toBe('high');
+  }, 60_000);
+
+  it('Tier 1+2：labels、回退轻提示、usage_update、plan、commands、elicitation、fork+close、附件、动态 planSupported', async () => {
+    const { PassThrough } = await import('node:stream');
+    const id = await registerProfile('Tier12Full', 'standard');
+    const audioPath = join(rootDir, 'clip.wav');
+    const notePath = join(rootDir, 'notes.md');
+    writeFileSync(audioPath, Buffer.from('RIFFfakewave'));
+    writeFileSync(notePath, '# Hello ACP\n', 'utf8');
+
+    const events: EngineEvent[] = [];
+    const seenMethods: string[] = [];
+    let lastPromptBlocks: Array<Record<string, unknown>> = [];
+    let elicitResult: unknown;
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let buf = '';
+    stdin.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split('\n');
+      buf = lines.pop() ?? '';
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line) as { id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
+        if (!msg.method) {
+          if (msg.id === 901) elicitResult = msg.result;
+          continue;
+        }
+        seenMethods.push(msg.method);
+        if (msg.method === 'initialize') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: {
+                sessionCapabilities: { fork: {}, close: {} },
+                promptCapabilities: { audio: true, embeddedContext: true },
+              },
+            },
+          })}\n`);
+        } else if (msg.method === 'session/new') {
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: 't12-sess-1',
+              models: {
+                currentModelId: 'm-default',
+                availableModels: [
+                  { modelId: 'm-default', name: 'Model Default' },
+                  { modelId: 'm-pro', name: 'Model Pro' },
+                ],
+              },
+              modes: {
+                currentModeId: 'default',
+                availableModes: [
+                  { id: 'default', name: 'Default' },
+                  { id: 'plan', name: 'Plan' },
+                ],
+              },
+            },
+          })}\n`);
+        } else if (msg.method === 'session/set_mode') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (msg.method === 'session/fork') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 't12-fork-2' } })}\n`);
+        } else if (msg.method === 'session/close') {
+          stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} })}\n`);
+        } else if (msg.method === 'session/prompt') {
+          lastPromptBlocks = (msg.params?.prompt as Array<Record<string, unknown>>) ?? [];
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 't12-sess-1',
+              update: { sessionUpdate: 'usage_update', used: 500, size: 4000, cost: { amount: 0.05, currency: 'USD' } },
+            },
+          })}\n`);
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 't12-sess-1',
+              update: { sessionUpdate: 'plan', entries: [{ content: 'Check logs', status: 'pending' }] },
+            },
+          })}\n`);
+          stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 901,
+            method: 'elicitation/create',
+            params: {
+              sessionId: 't12-sess-1',
+              mode: 'form',
+              message: 'Select options',
+              requestedSchema: {
+                type: 'object',
+                properties: {
+                  confirm: { type: 'boolean', title: 'Proceed?' },
+                  tags: { type: 'array', title: 'Tags', items: { enum: ['a', 'b'] } },
+                },
+              },
+            },
+          })}\n`);
+          setTimeout(() => {
+            stdout.write(`${JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } },
+            })}\n`);
+          }, 40);
+        }
+      }
+    });
+
+    const adapter = new CustomAcpAdapter(
+      {
+        profileId: id,
+        cwd: rootDir,
+        store,
+        initialModel: 'missing-model',
+        createTransport: () => ({
+          stdin,
+          stdout,
+          dispose: async () => {
+            stdin.end();
+            stdout.end();
+          },
+        }),
+      },
+      (ev) => events.push(ev),
+    );
+
+    try {
+      await adapter.start();
+
+      // 1) 回退轻提示 + 模型友好显示名 + 动态 planSupported=true
+      const modelEv = events.find((e) => e.type === 'models.update') as Extract<EngineEvent, { type: 'models.update' }>;
+      expect(modelEv.current).toBe('m-default');
+      expect(modelEv.labels).toEqual({ 'm-default': 'Model Default', 'm-pro': 'Model Pro' });
+      expect(events.some((e) => e.type === 'system.notice' && e.text.includes('missing-model'))).toBe(true);
+      const modeEv = events.find((e) => e.type === 'modes.update') as Extract<EngineEvent, { type: 'modes.update' }>;
+      expect(modeEv.planSupported).toBe(true);
+
+      // 2) 原生 plan 模式开/关
+      await adapter.setPlanMode(true);
+      expect((events.filter((e) => e.type === 'modes.update').at(-1) as Extract<EngineEvent, { type: 'modes.update' }>).planMode).toBe(true);
+      await adapter.setPlanMode(false);
+      expect((events.filter((e) => e.type === 'modes.update').at(-1) as Extract<EngineEvent, { type: 'modes.update' }>).planMode).toBe(false);
+
+      // 3) 附件（audio + embeddedContext）+ usage_update + plan + elicitation
+      const turn = adapter.prompt('review', [audioPath, notePath]);
+      for (let i = 0; i < 40; i++) {
+        if (events.some((e) => e.type === 'permission.request' && e.isQuestion)) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const q0 = events.find((e) => e.type === 'permission.request' && e.isQuestion) as Extract<EngineEvent, { type: 'permission.request' }>;
+      adapter.answerPermission(q0.requestId, 'true');
+      for (let i = 0; i < 40; i++) {
+        if (events.filter((e) => e.type === 'permission.request' && e.isQuestion).length >= 2) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const q1 = events.filter((e) => e.type === 'permission.request' && e.isQuestion)[1] as Extract<EngineEvent, { type: 'permission.request' }>;
+      adapter.answerPermission(q1.requestId, ['a', 'b']);
+      await turn;
+
+      expect(lastPromptBlocks.some((b) => b.type === 'audio' && b.mimeType === 'audio/wav')).toBe(true);
+      expect(lastPromptBlocks.some((b) => b.type === 'resource')).toBe(true);
+      expect(events.some((e) => e.type === 'usage.update' && e.used === 500 && e.size === 4000 && e.costUsd === 0.05)).toBe(true);
+      expect(events.some((e) => e.type === 'plan.update' && e.entries[0]?.content === 'Check logs')).toBe(true);
+      expect(elicitResult).toEqual({ action: 'accept', content: { confirm: true, tags: ['a', 'b'] } });
+
+      // 4) session/fork + 立刻 session/close 分支句柄
+      const forked = await adapter.fork();
+      expect(forked).toEqual({ engineSessionId: 't12-fork-2' });
+      expect(seenMethods).toContain('session/fork');
+      expect(seenMethods).toContain('session/close');
+    } finally {
+      await adapter.dispose();
+    }
+    // dispose 也应尽力发 session/close
+    expect(seenMethods.filter((m) => m === 'session/close').length).toBeGreaterThanOrEqual(2);
+  }, 60_000);
 });

@@ -109,8 +109,6 @@ export function extractAcpToolDiff(update: Record<string, unknown>): AcpExtracte
   return { diff: primary, locations, extraText: extraParts.join('\n\n') };
 }
 
-const RAW_OUTPUT_MAX_CHARS = 32_000;
-
 /**
  * 从 ACP `tool_call` / `tool_call_update` 提取可展示输出文本（`content[]` 文本块 + `rawOutput` 兜底）。
  * 严格以 `typeof v === 'string'` 判定，避免把非字符串或空对象误拼接。
@@ -154,8 +152,7 @@ export function extractAcpRawOutputText(update: Record<string, unknown>): string
     }
   }
   if (parts.length === 0) return undefined;
-  const joined = parts.join('\n');
-  return joined.length > RAW_OUTPUT_MAX_CHARS ? `${joined.slice(0, RAW_OUTPUT_MAX_CHARS)}\n…` : joined;
+  return parts.join('\n');
 }
 
 export function acpPermissionOptionsRaw(options: unknown): Array<PermissionOptionView & { rawKind?: string }> {

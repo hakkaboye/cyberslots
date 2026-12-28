@@ -17,7 +17,12 @@ import { ACP_METHOD } from '../acp/acpChannel';
 import { acpInitialize } from '../acp/acpHandshake';
 import { spawnAcpProcess, type AcpProcessExitInfo } from '../acp/acpProcess';
 import { buildCustomAcpSpawnEnv, createCustomAcpRedactor } from './acpEnv';
-import { classifyCustomAcpError, parseCustomAcpInitialize } from './dialect/jsonRpc';
+import {
+  classifyCustomAcpError,
+  deriveCustomAcpModelAndEffort,
+  parseCustomAcpInitialize,
+  parseCustomAcpSessionOpen,
+} from './dialect/jsonRpc';
 import { NdjsonAcpChannel } from './ndjsonAcpChannel';
 
 export interface ProbeCustomAcpOptions {
@@ -54,7 +59,7 @@ export async function probeCustomAcpProfile(
       checkedAt,
     };
     if (status !== 'deleted') {
-      await store.updateProbeResult(result);
+      await store.updateProbeResult(result, store.getProfile(profileId)?.configRevision, store.getProfile(profileId)?.generation);
     }
     return result;
   }
@@ -102,7 +107,7 @@ export async function probeCustomAcpProfile(
       error: 'Failed to open child stdio pipes',
       checkedAt,
     };
-    await store.updateProbeResult(result);
+    await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
     return result;
   }
 
@@ -151,12 +156,17 @@ export async function probeCustomAcpProfile(
         supportsImagePrompt: parsedInit.supportsImagePrompt,
         checkedAt,
       };
-      await store.updateProbeResult(result);
+      await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     }
 
     try {
-      await channel.request(ACP_METHOD.sessionNew, { cwd: probeCwd, mcpServers: [] }, timeoutMs);
+      const openRaw = await channel.request(ACP_METHOD.sessionNew, { cwd: probeCwd, mcpServers: [] }, timeoutMs);
+      const opened = parseCustomAcpSessionOpen(openRaw);
+      const derived = deriveCustomAcpModelAndEffort({
+        models: opened.models,
+        configOptions: opened.configOptions ?? [],
+      });
       const result: CustomAcpProbeResult = {
         profileId,
         mode,
@@ -167,9 +177,13 @@ export async function probeCustomAcpProfile(
         supportsLoadSession: parsedInit.supportsLoadSession,
         supportsResumeSession: parsedInit.supportsResumeSession,
         supportsImagePrompt: parsedInit.supportsImagePrompt,
+        ...(derived.model ? { modelCount: derived.model.available.length || (derived.model.current ? 1 : 0) } : {}),
+        ...(derived.model?.current ? { currentModel: derived.model.current } : {}),
+        ...(derived.model?.optionsMeta.length ? { availableModels: derived.model.optionsMeta.slice(0, 200) } : {}),
+        ...(derived.effort ? { effortOptions: derived.effort.available, currentEffort: derived.effort.current } : {}),
         checkedAt,
       };
-      await store.updateProbeResult(result);
+      await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     } catch (sessionErr) {
       const classified = classifyCustomAcpError(sessionErr);
@@ -188,7 +202,7 @@ export async function probeCustomAcpProfile(
         ...(stderrSummary ? { stderrSummary } : {}),
         checkedAt,
       };
-      await store.updateProbeResult(result);
+      await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     }
   } catch (err) {
@@ -206,7 +220,7 @@ export async function probeCustomAcpProfile(
       ...(stderrSummary ? { stderrSummary } : {}),
       checkedAt,
     };
-    await store.updateProbeResult(result);
+    await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
     return result;
   } finally {
     await channel.close().catch(() => undefined);

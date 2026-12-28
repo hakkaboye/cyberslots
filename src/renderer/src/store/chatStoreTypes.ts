@@ -120,8 +120,10 @@ export interface SessionUiState {
     available: string[];
     /** kimi KAP 目录元数据（展示名/档位/窗口）；非 kimi 引擎恒缺省。 */
     catalog?: KimiCatalogModel[];
+    /** 模型 ID → 友好展示名映射（自定义 ACP 等动态模型源）。 */
+    labels?: Record<string, string>;
   };
-  modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+  modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean; planSupported?: boolean };
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
   swarm?: boolean;

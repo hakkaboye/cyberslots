@@ -103,10 +103,23 @@ export type CanonicalFrame =
     }
   | { kind: 'permission.resolved'; requestId: string; optionId?: string | string[]; note?: string }
   | { kind: 'commands.update'; commands: SlashCommandInfo[] }
-  | { kind: 'models.update'; current: string; available: string[]; catalog?: KimiCatalogModel[] }
+  | {
+      kind: 'models.update';
+      current: string;
+      available: string[];
+      catalog?: KimiCatalogModel[];
+      labels?: Record<string, string>;
+    }
   | { kind: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean; reverted?: boolean }
   | { kind: 'subagents.conflict'; env?: string; active: boolean }
-  | { kind: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
+  | {
+      kind: 'modes.update';
+      current: PermissionMode;
+      available: PermissionMode[];
+      planMode: boolean;
+      /** 运行时探测出的原生 Plan 模式可用性（缺省时由静态 manifest 决定；自定义 ACP 未显式为 true 时隐藏入口）。 */
+      planSupported?: boolean;
+    }
   | { kind: 'thinking.update'; current: string; available: string[]; model?: string }
   | {
       kind: 'usage.update';

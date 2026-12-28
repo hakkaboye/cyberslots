@@ -1508,9 +1508,9 @@ export const ENGINE_CAPABILITIES = {
       '通用自定义 ACP v1 规范既无原生 steer 注入也没有可撤回消息确认帧，无法撤回在途引导',
       '不渲染引导撤回图标，排队项在发送前按普通队列管理',
     ),
-    fork: U(
-      '通用自定义 ACP Phase 1 不承诺 session/fork 协议支持，分叉统一退回会话级历史种子新建路径',
-      '不走原生分叉；需要携带历史时由新建会话历史摘要路径承接',
+    fork: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：session/fork → 返回分支 sessionId 并立刻 session/close 父侧句柄',
     ),
     compact: U(
       '通用自定义 ACP v1 规范没有统一的上下文压缩 RPC 与结果水位回流契约',
@@ -1540,9 +1540,10 @@ export const ENGINE_CAPABILITIES = {
       '通用自定义 ACP v1 规范没有独立斜杠命令执行端点，用户输入统一经 session/prompt 发送',
       '不调用 adapter.command()，输入按普通提示文本下发',
     ),
-    commandCatalog: U(
-      '通用自定义 ACP Phase 1 不消费不稳定的自定义斜杠命令目录，也不提供目录拉取端点',
-      '斜杠目录不展示自定义 ACP 专有命令项',
+    commandCatalog: E(
+      'acpWireDecoder：available_commands_update → commands.update（ACP 无目录拉取端点，随推送更新）',
+      { file: 'test/conformance/capability.conformance.test.ts', title: 'acp 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）' },
+      { file: 'test/conformance/capability.conformance.test.ts', title: 'acp：available_commands_update → commands.update' },
     ),
     nativeSkillPrompt: U(
       '通用自定义 ACP v1 规范的 prompt 内容块没有独立技能协议字段，不支持原生技能直发',
@@ -1561,28 +1562,28 @@ export const ENGINE_CAPABILITIES = {
       '所有文档附件统一按保守降级路径处理，不按模型开关放行',
     ),
     inFlightUsage: U(
-      '通用自定义 ACP CLI 对流式用量字段口径不统一（部分报累计、部分缺失），Phase 1 不上报在途用量',
-      '回合进行中不渲染实时 token 水位估算，避免误导统计',
+      '通用自定义 ACP v1 的 usage_update 仅上报上下文占用（used/size）与可选 USD 费用，无回合内累计 input/output/cache token 与 apiCalls，不伪造 snapshotInFlightUsage',
+      '实时窗口占用仍通过 usage.update 事件推送；收尾终账仅使用 PromptResponse.usage 或退回已完成回合的账（不编造在途数字）',
     ),
     contextWindowPush: U(
       '通用自定义 ACP Phase 1 不拉取模型目录也不接受无保障的窗口覆盖推送，避免虚假上限',
       '不展示上下文窗口进度环与手动窗口推送',
     ),
-    askUserForm: U(
-      '通用自定义 ACP Phase 1 明确拒收 elicitation/create（返回 -32601），不桥接结构化表单提问',
-      '仅渲染标准权限确认卡，不弹出多题表单卡',
+    askUserForm: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：elicitation/create → permission.request(isQuestion: true) 逐问回传',
     ),
-    askUserFreeText: U(
-      '通用自定义 ACP v1 的 session/request_permission 仅接受预定义 optionId，不含自由文本回答字段',
-      '审批卡隐藏自由文本自定义回复输入框',
+    askUserFreeText: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：elicitation/create → permission.request(isQuestion: true) 逐问回传',
     ),
     readOnlyAttestation: N(
       'src/main/engine/readOnlyCanary.test.ts',
       'ACP：readOnly 强制 approval-veto 断言有效，L2 秒拒全部 session/request_permission 且无审批卡/无 awaiting',
     ),
-    planStream: U(
-      '通用自定义 ACP Phase 1 不承诺 plan 模式与结构化计划文档流，避免对异构 CLI 输出误解析',
-      '双端隐藏 Plan 模式开关与计划卡片流',
+    planStream: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：plan / plan_update / plan_removed → plan.update',
     ),
     backgroundLedger: U(
       '通用自定义 ACP v1 规范没有跨回合后台子任务终态台账事件，无法保证可追踪终态',
@@ -1592,9 +1593,9 @@ export const ENGINE_CAPABILITIES = {
       '通用自定义 ACP Phase 1 仅支持用户发起的同步问答回合，不存在后台唤醒的自起回合包络',
       '不启用自起回合静默收尾，按显式 PromptResponse 结束回合',
     ),
-    usageMetering: U(
-      '异构自定义 ACP CLI 的 usage 字段存在累计与增量混报风险，Phase 1 不写入全局费用与用量台账',
-      '回合尾不展示伪造费用或错误估算 token，用量页不含自定义 ACP 分栏',
+    usageMetering: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：PromptResponse.usage → turn.ended 用量',
     ),
     goalState: U(
       '通用自定义 ACP v1 规范没有 Goal 状态推送事件源，适配器不合成 goal.update 事件',
@@ -1616,9 +1617,9 @@ export const ENGINE_CAPABILITIES = {
       '通用自定义 ACP v1 规范无统一子代理任务卡通道，不存在子代理结构化字段来源',
       '所有子代理卡片字段区域不可达',
     ),
-    thinkingTier: U(
-      '通用自定义 ACP Phase 1 不读写模型思考档 configOptions，交由目标 CLI 自身默认配置控制',
-      '输入框隐藏思考深度胶囊，不发思考档切换请求',
+    thinkingTier: N(
+      'test/conformance/capability.conformance.test.ts',
+      'acp：configOptions.thought_level → thinking.update（含 model 归属）',
     ),
     steerAck: U(
       '通用自定义 ACP v1 规范没有引导消息消费确认帧，适配器不伪造 steer.confirmed 事件',

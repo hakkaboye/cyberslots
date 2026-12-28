@@ -285,6 +285,7 @@ function Composer({
   const bg = useChatStore((s) => s.ui[sessionId]?.bgPending);
   const towerOn = useChatStore((s) => s.ui[sessionId]?.tower === true);
   const uiPlanMode = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
+  const uiPlanSupported = useChatStore((s) => s.ui[sessionId]?.modes.planSupported);
   const usage = useChatStore((s) => s.ui[sessionId]?.usage);
   // 权限面可见性：引擎声明了值域且只有一档（Pi 只有 default）→ 整条入口不渲染。
   // 未收到 modes.update 前保留既有全量兜底。
@@ -492,7 +493,9 @@ function Composer({
   // 其余档位可用（旧会话残留的 planMode 快照在 minimal 下按 Agent 呈现）。
   // 这也是底栏 / + 菜单 / PlanToggle 的统一门禁：引擎无 Plan 轴或当前 preset
   // 不支持时整条入口不渲染、不占宽（present.plan 直接取此值）。
-  const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
+  const planSupported = meta
+    ? planModeSupported(meta.engine, meta.agentPreset) && (isCustomAcp ? uiPlanSupported === true : uiPlanSupported !== false)
+    : false;
   const isPlan = planSupported && uiPlanMode;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
 

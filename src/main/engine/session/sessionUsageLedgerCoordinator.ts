@@ -48,7 +48,7 @@ import {
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 
-export const USAGE_ROW_CACHE_VERSION = 8;
+export const USAGE_ROW_CACHE_VERSION = 9;
 
 export interface UnreportedTurnMarker {
   id?: string;
@@ -642,6 +642,7 @@ export class SessionUsageLedgerCoordinator {
 
   onMessagesReplaced(sessionId: string, messages: UnifiedMessage[]): void {
     try {
+      if (this.host.messageStore.degradedOf?.(sessionId) === true) return;
       const meta = this.host.sessions.get(sessionId)?.meta;
       const suppressQuestions = meta?.derivedKind === 'xagent';
       const rows = extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt, suppressQuestions);
@@ -897,9 +898,9 @@ export class SessionUsageLedgerCoordinator {
       for (const r of this.host.usageRows(s.meta.id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind)) {
         const rowEngine = r.engine || s.meta.engine;
         const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? s.meta.customAcpEngineId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
         for (const k of rowFpVariants(r)) liveRowFp.add(k);
         for (const k of rowFpVariants(r)) seenContent.add(k);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
         accumUnique(r, rowEngine, s.meta.id);
       }
       const unreported = this.usageRowCache.get(s.meta.id)?.unreportedTurns;
@@ -922,10 +923,10 @@ export class SessionUsageLedgerCoordinator {
       const suppressQ = liveMeta?.derivedKind === 'xagent';
       for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
         if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (isDuplicate(r)) continue;
         accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
         accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
       }
@@ -934,10 +935,10 @@ export class SessionUsageLedgerCoordinator {
       if (this.host.sessions.has(e.sessionId)) continue;
       for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         const rowProfileId = r.customAcpEngineId;
         if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         accumUnique(r, rowEngine, e.sessionId);
         accumUnreported(r, rowEngine, e.sessionId);
       }
@@ -960,10 +961,10 @@ export class SessionUsageLedgerCoordinator {
       );
       for (const r of ckRows) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
         if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (isDuplicate(r)) continue;
         accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
         accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
       }

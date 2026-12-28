@@ -17,6 +17,7 @@ import { normalizeCronEngine } from '../../cron/cronRunSupport';
 import {
   assertCustomAcpForkAllowed,
   assertCustomAcpReadyForRuntime,
+  copyNativeForkUsageBaseline,
   ensureCreateSessionTrust,
   ensureSessionStartTrust,
   isLiveNonResumableCustomAcp,
@@ -200,6 +201,16 @@ describe('Custom ACP Phase 1 安全闸、远端屏蔽与跨模块门禁回归', 
     // P1-1 & P2-3：live-allow-once 升档 yolo 走 live-allow-once，降回 default 走 live-pending
     expect(permissionSwitchEffect(ACP_MANIFEST.id, 'yolo')).toBe('live-allow-once');
     expect(permissionSwitchEffect(ACP_MANIFEST.id, 'default')).toBe('live-pending');
+  });
+
+  it('原生 fork 才继承累计 usage 基线，历史种子 fallback 不继承', () => {
+    const meta = makeMeta({
+      customAcpPromptUsageBaseline: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 },
+    });
+    expect(copyNativeForkUsageBaseline(meta, { engineSessionId: 'forked' })).toEqual({
+      customAcpPromptUsageBaseline: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 },
+    });
+    expect(copyNativeForkUsageBaseline(meta, null)).toEqual({});
   });
 
   it('makeDummyExe smoke: 空测试目录清理', () => {
