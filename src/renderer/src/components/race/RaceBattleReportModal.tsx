@@ -2,6 +2,7 @@
  * RaceBattleReportModal — 赛马结果战报预览与导出模态窗（桌面端）。
  *
  * 架构分层：
+ *  - 双 Tab 分工：`分享图片`（Apple 极简风 F1 领奖台图）与 `详细报告`（全量 GFM Markdown）；
  *  - 纯数据/解析/脱敏：`@shared/raceBattleReport*`
  *  - 纯状态机：`@shared-ui/hooks/useRaceBattleReportController`（弹窗关闭时门控零开销，未来手机端同源复用）
  *  - 纯矢量渲染：`@shared/raceBattleReportSvg`（预览与 2× PNG 导出 100% 同源，所见即所得）
@@ -19,7 +20,6 @@ import {
   QrCode,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
@@ -94,7 +94,7 @@ function TogglePill({
       aria-checked={checked}
       data-testid={testId}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left transition hover:bg-bg-hover/70"
+      className="flex w-full items-center justify-between gap-3 rounded-xl px-2.5 py-1.5 text-left transition hover:bg-bg-hover/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
     >
       <div className="min-w-0 flex-1">
         <div className="text-[12px] font-medium text-ink">{label}</div>
@@ -128,7 +128,10 @@ export default function RaceBattleReportModal({
   const t = useT();
   const appLang = useI18nLang();
   const currencySetting = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
-  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
+  const cnyRate = useChatStore((s) => {
+    const r = s.settings?.cnyRate;
+    return typeof r === 'number' && Number.isFinite(r) && r > 0 ? r : 7.2;
+  });
 
   const ctrl = useRaceBattleReportController({
     race,
@@ -153,13 +156,6 @@ export default function RaceBattleReportModal({
     };
   }, []);
 
-  // 关闭弹窗、切换赛马或切换导出格式时递增代际号，使在途异步导出静默失效
-  useEffect(() => {
-    exportTokenRef.current += 1;
-    busyRef.current = false;
-    setBusyAction(null);
-  }, [open, race.id, ctrl.format]);
-
   // 惰性初始化离屏 Canvas 字体测宽器（未打开过弹窗零分配）
   const measurerRef = useRef<SvgTextMeasureFn | undefined | null>(null);
   const textMeasurer = useMemo(() => {
@@ -182,11 +178,18 @@ export default function RaceBattleReportModal({
     if (!open || isMarkdown || !ctrl.model) return null;
     return renderRaceBattleReportSvg(ctrl.model, {
       theme: ctrl.theme,
-      layout: ctrl.format === 'poster' ? 'poster' : 'card',
       measure: textMeasurer,
       qrMatrix,
     });
-  }, [open, isMarkdown, ctrl.model, ctrl.theme, ctrl.format, textMeasurer, qrMatrix]);
+  }, [open, isMarkdown, ctrl.model, ctrl.theme, textMeasurer, qrMatrix]);
+
+  // 关闭弹窗、切换赛马、切换导出格式或 SVG 内容本身变化时递增代际号（按字符串内容而非对象引用，防止后台流式刷新误杀在途导出）
+  const renderedSvgMarkup = renderedSvg?.svg ?? null;
+  useEffect(() => {
+    exportTokenRef.current += 1;
+    busyRef.current = false;
+    setBusyAction(null);
+  }, [open, race.id, ctrl.format, renderedSvgMarkup]);
 
   const svgPreviewSrc = useMemo(() => {
     if (!renderedSvg) return null;
@@ -251,7 +254,6 @@ export default function RaceBattleReportModal({
 
   const handleSaveFile = useCallback(async () => {
     if (busyRef.current || !ctrl.model) return;
-    const token = ++exportTokenRef.current;
     if (isMarkdown) {
       const blob = new Blob([ctrl.markdown], { type: 'text/markdown;charset=utf-8' });
       downloadBlob(blob, buildExportFilename(ctrl.model.title, 'md'));
@@ -259,6 +261,7 @@ export default function RaceBattleReportModal({
       return;
     }
     if (!renderedSvg) return;
+    const token = ++exportTokenRef.current;
     busyRef.current = true;
     setBusyAction('save');
     try {
@@ -280,8 +283,7 @@ export default function RaceBattleReportModal({
 
   const formatOptions = useMemo(
     () => [
-      { id: 'card', label: t('raceBattleFormatCard'), icon: <ImageIcon size={12} /> },
-      { id: 'poster', label: t('raceBattleFormatPoster'), icon: <Sparkles size={12} /> },
+      { id: 'image', label: t('raceBattleFormatImage'), icon: <ImageIcon size={12} /> },
       { id: 'markdown', label: t('raceBattleFormatMarkdown'), icon: <FileText size={12} /> },
     ],
     [t],
@@ -303,37 +305,8 @@ export default function RaceBattleReportModal({
     [],
   );
 
-  const maxDisplayedHighlights = isMarkdown
-    ? Number.POSITIVE_INFINITY
-    : ctrl.format === 'poster'
-      ? 6
-      : 3;
-
   const visibleModel = ctrl.model;
-  const posterDedupsAudit = Boolean(
-    ctrl.format === 'poster' &&
-      visibleModel?.audit.ran &&
-      !visibleModel.audit.issuesHiddenByPrivacy &&
-      visibleModel.audit.topIssues.length > 0,
-  );
-  // 与 SVG 渲染区同源计数：计算每条看点在当前形态下是否实际落画，超限项显式标注避免用户困惑
-  const highlightRenderState = useMemo(() => {
-    const map = new Map<string, 'shown' | 'overflow' | 'deduped' | 'hidden'>();
-    let shownCount = 0;
-    for (const hl of visibleModel?.highlights ?? []) {
-      if (!hl.visible) {
-        map.set(hl.id, 'hidden');
-      } else if (posterDedupsAudit && hl.kind === 'audit') {
-        map.set(hl.id, 'deduped');
-      } else if (shownCount < maxDisplayedHighlights) {
-        shownCount += 1;
-        map.set(hl.id, 'shown');
-      } else {
-        map.set(hl.id, 'overflow');
-      }
-    }
-    return { map, shownCount };
-  }, [visibleModel?.highlights, posterDedupsAudit, maxDisplayedHighlights]);
+  const hasFinalPlanBody = Boolean(race.bodies?.finalPlan?.trim());
 
   return (
     <DialogFrame
@@ -344,7 +317,7 @@ export default function RaceBattleReportModal({
       closeOnBackdrop={false}
       source="race.battleReport"
       ariaLabel={t('raceBattleReportTitle')}
-      className="flex h-[min(86vh,780px)] w-[min(1120px,94vw)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl"
+      className="flex h-[min(90vh,780px)] w-[min(1100px,94vw)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl"
     >
       <DialogHeader scrollDivider className="justify-between gap-3 px-5 py-3.5">
         <div className="flex min-w-0 items-baseline gap-2.5">
@@ -389,7 +362,7 @@ export default function RaceBattleReportModal({
               </pre>
             </div>
           ) : svgPreviewSrc && renderedSvg && visibleModel ? (
-            <div className="mx-auto flex w-full max-w-[760px] flex-col items-center">
+            <div className="mx-auto my-auto flex w-full max-w-[780px] flex-col items-center">
               <img
                 src={svgPreviewSrc}
                 alt={visibleModel.title}
@@ -400,14 +373,18 @@ export default function RaceBattleReportModal({
                 draggable={false}
               />
             </div>
+          ) : renderedSvg && !svgPreviewSrc ? (
+            <div className="mx-auto flex flex-1 items-center justify-center text-[12.5px] text-ink-faint">
+              {t('raceBattleExportFailed')}
+            </div>
           ) : null}
         </div>
 
-        {/* 右侧：克制精简参数栏（自适应宽度防 1024×728 窄屏压扁预览区） */}
-        <aside className="flex w-[292px] shrink-0 flex-col gap-3.5 overflow-y-auto border-l border-line/60 bg-bg px-4 py-3.5 scroll-quiet xl:w-[328px]">
-          {/* 1. 外观皮肤（仅图片模式） */}
+        {/* 右侧：克制精简参数栏（紧凑间距适配 1024×728 桌面窗） */}
+        <aside className="flex w-[288px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-line/60 bg-bg px-4 py-3 scroll-quiet xl:w-[316px]">
+          {/* 1. 外观风格（仅分享图片模式，色板同样无顶金条） */}
           {!isMarkdown && (
-            <section className="space-y-1.5">
+            <section className="space-y-2">
               <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
                 {t('raceBattleThemeLabel')}
               </div>
@@ -422,7 +399,7 @@ export default function RaceBattleReportModal({
                       data-testid={`battle-theme-${themeId}`}
                       aria-pressed={active}
                       onClick={() => ctrl.setTheme(themeId)}
-                      className={`group flex flex-col items-center gap-1.5 rounded-xl px-2 py-2 transition ${
+                      className={`flex flex-col items-center gap-1.5 rounded-xl px-2 py-2 transition ${
                         active
                           ? 'bg-accent-soft text-accent ring-1 ring-accent/50'
                           : 'bg-bg-panel/70 text-ink-soft hover:bg-bg-hover hover:text-ink'
@@ -430,21 +407,22 @@ export default function RaceBattleReportModal({
                     >
                       <span
                         aria-hidden="true"
-                        className="relative flex h-7 w-full items-center justify-center overflow-hidden rounded-md"
+                        className="flex h-7 w-full items-center justify-center overflow-hidden rounded-md"
                         style={{
                           background: palette.outerBg,
                           border: `1px solid ${palette.cardBorder}`,
                         }}
                       >
                         <span
-                          className="h-4 w-8 rounded-[3px] shadow-sm"
-                          style={{
-                            background: palette.cardBg,
-                            borderTop: `2px solid ${palette.topAccentStart}`,
-                          }}
-                        />
+                          className="flex h-4 w-9 items-end justify-center gap-0.5 rounded-[3px] p-0.5 shadow-sm"
+                          style={{ background: palette.cardBg }}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ background: palette.podiumPeerBorder }} />
+                          <span className="h-2.5 w-2 rounded-[1px]" style={{ background: palette.accent }} />
+                          <span className="h-1.5 w-1.5 rounded-[1px]" style={{ background: palette.podiumPeerBorder }} />
+                        </span>
                       </span>
-                      <span className="truncate text-[11px] font-medium">
+                      <span className="w-full truncate text-center text-[11px] font-medium">
                         {t(THEME_LABEL_KEYS[themeId])}
                       </span>
                     </button>
@@ -454,10 +432,10 @@ export default function RaceBattleReportModal({
             </section>
           )}
 
-          {/* 2. 战报语言与币种 */}
-          <section className="space-y-2">
+          {/* 2. 语言与币种 */}
+          <section className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
+              <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
                 {t('raceBattleLangLabel')}
               </span>
               <SlideTabs
@@ -469,7 +447,7 @@ export default function RaceBattleReportModal({
             </div>
             {!ctrl.privacy.hideCost && (
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
+                <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
                   {t('raceBattleCurrencyLabel')}
                 </span>
                 <SlideTabs
@@ -482,7 +460,7 @@ export default function RaceBattleReportModal({
             )}
           </section>
 
-          {/* 3. 公开发布标题（支持一键改写脱敏） */}
+          {/* 3. 公开发布标题 */}
           <section className="space-y-1.5">
             <div className="flex items-center justify-between px-0.5">
               <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
@@ -513,80 +491,32 @@ export default function RaceBattleReportModal({
             />
           </section>
 
-          {/* 4. 精选对抗看点勾选 */}
-          {visibleModel && visibleModel.highlights.length > 0 && (
-            <section className="space-y-1.5">
-              <div className="flex items-center justify-between px-0.5">
-                <span className="text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
-                  {t('raceBattleHighlightsLabel')}
-                </span>
-                <div className="flex items-center gap-2">
-                  {ctrl.hasHiddenHighlights && (
-                    <button
-                      type="button"
-                      data-testid="battle-report-reset-highlights"
-                      onClick={ctrl.resetHighlights}
-                      className="text-[10.5px] text-accent transition hover:underline"
-                    >
-                      {t('raceBattleHighlightsReset')}
-                    </button>
-                  )}
-                  <span
-                    data-testid="battle-report-highlights-count"
-                    className="font-mono text-[10.5px] text-ink-faint tabular-nums"
-                  >
-                    {highlightRenderState.shownCount}/{visibleModel.highlights.length}
-                  </span>
-                </div>
-              </div>
-              <div className="space-y-0.5 rounded-xl bg-bg-panel/60 p-1.5">
-                {visibleModel.highlights.map((hl) => {
-                  const state = highlightRenderState.map.get(hl.id) ?? 'hidden';
-                  const isOverflow = state === 'overflow';
-                  return (
-                    <button
-                      key={hl.id}
-                      type="button"
-                      role="checkbox"
-                      aria-checked={hl.visible}
-                      data-highlight-state={state}
-                      onClick={() => ctrl.toggleHighlight(hl.id)}
-                      className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition hover:bg-bg-hover/80 ${
-                        state === 'hidden'
-                          ? 'opacity-45'
-                          : isOverflow
-                            ? 'opacity-70'
-                            : 'opacity-100'
-                      }`}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={`mt-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] transition ${
-                          hl.visible ? 'bg-accent text-white' : 'bg-bg-active text-transparent'
-                        }`}
-                      >
-                        <Check size={10} strokeWidth={2.5} />
-                      </span>
-                      <div className="line-clamp-2 min-w-0 flex-1 pb-0.5 text-[11.5px] leading-relaxed text-ink-soft">
-                        <span className="mr-1.5 inline-block rounded bg-bg-hover px-1 py-px align-baseline text-[10px] font-semibold leading-tight text-ink-soft">
-                          {hl.tag}
-                        </span>
-                        {isOverflow && (
-                          <span className="mr-1.5 inline-block rounded bg-warn/15 px-1 py-px align-baseline text-[9.5px] font-medium leading-tight text-warn">
-                            {t('raceBattleHighlightOverflow', { max: maxDisplayedHighlights })}
-                          </span>
-                        )}
-                        <span>{hl.text}</span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
+          {/* 4. 可选一句话备注（默认关，零冗余噪音） */}
+          <section className="space-y-1.5">
+            <div className="rounded-xl bg-bg-panel/60 p-1">
+              <TogglePill
+                checked={ctrl.showNote}
+                label={t('raceBattleNoteToggle')}
+                hint={t('raceBattleNoteHint')}
+                onChange={ctrl.setShowNote}
+                testId="battle-toggle-show-note"
+              />
+            </div>
+            {ctrl.showNote && (
+              <textarea
+                data-testid="battle-report-note-input"
+                value={ctrl.noteInput}
+                onChange={(e) => ctrl.setNoteInput(e.target.value)}
+                rows={2}
+                maxLength={140}
+                placeholder={t('raceBattleNotePlaceholder')}
+                className="w-full resize-none rounded-xl bg-bg-panel px-3 py-2 text-[12px] leading-relaxed text-ink outline-none ring-1 ring-transparent transition placeholder:text-ink-faint focus:bg-bg-input focus:ring-accent/45"
+              />
+            )}
+          </section>
 
-          {/* 5. 隐私脱敏与品牌附加项 */}
-          <section className="space-y-1">
+          {/* 5. 隐私脱敏与附加项 */}
+          <section className="space-y-1.5">
             <div className="flex items-center gap-1.5 px-0.5 text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
               <ShieldCheck size={12} />
               <span>{t('raceBattlePrivacyLabel')}</span>
@@ -599,7 +529,7 @@ export default function RaceBattleReportModal({
                 onChange={(v) => ctrl.setPrivacyFlag('redactPaths', v)}
                 testId="battle-toggle-redact-paths"
               />
-              {visibleModel?.audit.ran && (
+              {isMarkdown && visibleModel?.audit.ran && (
                 <TogglePill
                   checked={ctrl.privacy.hideAuditDetails}
                   label={t('raceBattlePrivacyAudit')}
@@ -614,6 +544,15 @@ export default function RaceBattleReportModal({
                 onChange={(v) => ctrl.setPrivacyFlag('hideCost', v)}
                 testId="battle-toggle-hide-cost"
               />
+              {isMarkdown && hasFinalPlanBody && (
+                <TogglePill
+                  checked={ctrl.includeFinalPlan}
+                  label={t('raceBattleIncludeFinalPlan')}
+                  hint={t('raceBattleIncludeFinalPlanHint')}
+                  onChange={ctrl.setIncludeFinalPlan}
+                  testId="battle-toggle-include-plan"
+                />
+              )}
               {!isMarkdown && (
                 <TogglePill
                   checked={ctrl.showQr}
@@ -637,7 +576,7 @@ export default function RaceBattleReportModal({
               <span>
                 {renderedSvg.width * 2} × {renderedSvg.height * 2} px · 2× PNG
               </span>
-              {ctrl.showQr && (
+              {qrMatrix && (
                 <span className="inline-flex items-center gap-1 text-accent">
                   <QrCode size={11} />
                   <span>QR</span>

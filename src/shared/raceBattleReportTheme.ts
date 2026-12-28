@@ -1,9 +1,9 @@
 /**
- * raceBattleReportTheme — 赛马战报的三套克制出版级视觉皮肤与纯矢量 SVG 图标原语（零平台依赖）。
+ * raceBattleReportTheme — 赛马战报的三套克制现代视觉皮肤与纯矢量 SVG 图标原语（零平台依赖）。
  *
+ * 设计语言：Apple 现代极简、克制留白、无多余装饰横条与点阵底纹。
  * 对比度纪律：
- *  - 全三套皮肤主墨、次墨、弱化墨（`inkMuted`）、主色与溯源文字色（`provenanceTextColors`）
- *    在各自底色上均达到 WCAG AA ≥ 4.5:1 可读标准；
+ *  - 全三套皮肤主墨、次墨、弱化墨（`inkMuted`）与强调色在各自底色上均达到 WCAG AA ≥ 4.5:1；
  *  - 二维码在浅色与深色皮肤下**一律**采用深色码点 + 浅色静区底框，确保微信及严苛扫码器 100% 可扫；
  *  - 引擎图标复用 `@shared/engineGlyphs` 且由 `Record<EngineId, ...>` 完备映射，零字面量比较。
  */
@@ -22,7 +22,6 @@ import {
   type EngineGlyphId,
 } from './engineGlyphs';
 import type { BattleReportThemeId, BattleVerdictTone } from './raceBattleReport';
-import type { HighlightKind, ProvenanceSourceKind } from './raceBattleReportParsers';
 import { starPath } from './starGlyphs';
 import { coerceEngineId, type EngineId } from './types';
 
@@ -36,14 +35,14 @@ export interface BattleReportThemePalette {
   id: BattleReportThemeId;
   isDark: boolean;
   outerBg: string;
-  outerDot: string;
   cardBg: string;
   cardBorder: string;
   cardShadow: string;
-  topAccentStart: string;
-  topAccentEnd: string;
+  podiumP1Bg: string;
+  podiumP1Border: string;
+  podiumPeerBg: string;
+  podiumPeerBorder: string;
   surface: string;
-  surfaceStrong: string;
   border: string;
   borderSoft: string;
   ink: string;
@@ -54,200 +53,116 @@ export interface BattleReportThemePalette {
   accentBorder: string;
   claudeColor: string;
   tones: Record<BattleVerdictTone, BattleToneStyle>;
-  /** 溯源进度条色块与圆点色（偏柔和高级）。 */
-  provenanceColors: Record<ProvenanceSourceKind, string>;
-  /** 溯源清单小字文字色（在 surface 上均满足 WCAG AA ≥ 4.5:1）。 */
-  provenanceTextColors: Record<ProvenanceSourceKind, string>;
-  highlightStyles: Record<HighlightKind, BattleToneStyle>;
-  barTrack: string;
   qrFg: string;
   qrBg: string;
   qrBorder: string;
 }
 
-/** 浅色白底上的高对比度金属灰渐变（解决原亮银渐变在白底上对比度偏低问题）。 */
+/** 浅色白底上的高对比度金属灰渐变（视觉重量与 dsh/omp 图标均衡）。 */
 const LIGHT_METAL_STOPS: ReadonlyArray<[string, string]> = [
-  ['0%', '#5B6270'],
-  ['48%', '#3F4652'],
-  ['62%', '#323842'],
-  ['100%', '#535A68'],
+  ['0%', '#666E7C'],
+  ['48%', '#525967'],
+  ['62%', '#484F5C'],
+  ['100%', '#5D6573'],
 ];
 
 export const BATTLE_REPORT_THEMES: Readonly<Record<BattleReportThemeId, BattleReportThemePalette>> = {
   'editorial-light': {
     id: 'editorial-light',
     isDark: false,
-    outerBg: '#F2EFE8',
-    outerDot: '#DDD7CB',
+    outerBg: '#F4F3EF',
     cardBg: '#FFFFFF',
-    cardBorder: '#E5DFD3',
-    cardShadow: 'rgba(34, 30, 22, 0.08)',
-    topAccentStart: '#C59532',
-    topAccentEnd: '#855E12',
-    surface: '#FAF8F4',
-    surfaceStrong: '#F3EFE7',
-    border: '#E6E0D5',
-    borderSoft: '#EEEAE1',
-    ink: '#1E1D1A',
-    inkSoft: '#4E4A42',
-    inkMuted: '#666057',
-    accent: '#825B11',
-    accentSoft: '#FBF5E6',
-    accentBorder: '#E5D09D',
+    cardBorder: '#E7E5DF',
+    cardShadow: 'rgba(18, 18, 16, 0.045)',
+    podiumP1Bg: '#FAF7F1',
+    podiumP1Border: '#DECBA4',
+    podiumPeerBg: '#F7F6F3',
+    podiumPeerBorder: '#ECEAE4',
+    surface: '#F7F6F3',
+    border: '#E5E2DC',
+    borderSoft: '#ECEAE4',
+    ink: '#1D1D1F',
+    inkSoft: '#4A4A4F',
+    inkMuted: '#6E6E73',
+    accent: '#7D5E24',
+    accentSoft: '#F6F0E2',
+    accentBorder: '#DECBA4',
     claudeColor: '#C4532B',
     tones: {
-      ok: { fg: '#176B40', bg: '#ECF8F1', border: '#B9E2CA' },
-      accent: { fg: '#825B11', bg: '#FBF5E6', border: '#E5D09D' },
-      warn: { fg: '#A34A08', bg: '#FEF6E7', border: '#F2CF96' },
-      err: { fg: '#B8332D', bg: '#FDF1F0', border: '#F1C2BF' },
-      neutral: { fg: '#4E4A42', bg: '#F4F1EA', border: '#E2DCD0' },
+      ok: { fg: '#1A6B40', bg: '#EDF7F1', border: '#C7E5D3' },
+      accent: { fg: '#7D5E24', bg: '#F6F0E2', border: '#DECBA4' },
+      warn: { fg: '#9A4D09', bg: '#FDF5E9', border: '#EED2A5' },
+      err: { fg: '#B4322B', bg: '#FDF1F0', border: '#F0C7C4' },
+      neutral: { fg: '#4A4A4F', bg: '#F2F1EE', border: '#E2E0DA' },
     },
-    provenanceColors: {
-      racerA: '#4369A0',
-      racerB: '#C86747',
-      racerC: '#34836D',
-      source: '#765DA4',
-      consensus: '#2A7F54',
-      judge: '#B48424',
-      user: '#787268',
-    },
-    provenanceTextColors: {
-      racerA: '#315386',
-      racerB: '#A3462A',
-      racerC: '#1F6A56',
-      source: '#5D458A',
-      consensus: '#1B6B42',
-      judge: '#825B11',
-      user: '#5B564E',
-    },
-    highlightStyles: {
-      rebuttal: { fg: '#B3392E', bg: '#FDF2F0', border: '#F0C7C2' },
-      adopt: { fg: '#176B42', bg: '#EDF8F2', border: '#BCE2CC' },
-      preJudge: { fg: '#825B11', bg: '#FBF5E6', border: '#E5D09D' },
-      tradeoff: { fg: '#33538A', bg: '#EFF4FC', border: '#C3D5F1' },
-      audit: { fg: '#9E470A', bg: '#FEF6E8', border: '#F1D09B' },
-    },
-    barTrack: '#EAE5DC',
-    qrFg: '#1E1D1A',
+    qrFg: '#1D1D1F',
     qrBg: '#FFFFFF',
-    qrBorder: '#DDD7CB',
+    qrBorder: '#DDDAD2',
   },
   'pure-studio': {
     id: 'pure-studio',
     isDark: false,
-    outerBg: '#F1F3F7',
-    outerDot: '#D6DCE6',
+    outerBg: '#F2F2F7',
     cardBg: '#FFFFFF',
-    cardBorder: '#E2E6EE',
-    cardShadow: 'rgba(15, 23, 42, 0.07)',
-    topAccentStart: '#3B66F5',
-    topAccentEnd: '#1E40AF',
-    surface: '#F7F8FB',
-    surfaceStrong: '#EFF2F7',
-    border: '#E3E7EF',
-    borderSoft: '#ECEFF5',
-    ink: '#111827',
-    inkSoft: '#454F5E',
-    inkMuted: '#5C6574',
-    accent: '#234EC9',
-    accentSoft: '#EEF3FF',
-    accentBorder: '#C5D5FD',
+    cardBorder: '#E5E5EA',
+    cardShadow: 'rgba(0, 0, 0, 0.04)',
+    podiumP1Bg: '#F4F8FF',
+    podiumP1Border: '#BFD7F5',
+    podiumPeerBg: '#F7F7FA',
+    podiumPeerBorder: '#E8E8ED',
+    surface: '#F7F7FA',
+    border: '#E5E5EA',
+    borderSoft: '#ECECF1',
+    ink: '#1D1D1F',
+    inkSoft: '#48484A',
+    inkMuted: '#6E6E73',
+    accent: '#0066CC',
+    accentSoft: '#EDF4FC',
+    accentBorder: '#BFD7F5',
     claudeColor: '#C4552D',
     tones: {
-      ok: { fg: '#136A40', bg: '#EBF8F1', border: '#B6E1C9' },
-      accent: { fg: '#234EC9', bg: '#EEF3FF', border: '#C5D5FD' },
-      warn: { fg: '#A34A08', bg: '#FEF5E7', border: '#F4CF95' },
-      err: { fg: '#B83226', bg: '#FEF0EF', border: '#F2C0BC' },
-      neutral: { fg: '#454F5E', bg: '#F3F4F6', border: '#E0E4EA' },
+      ok: { fg: '#166A3E', bg: '#EDF8F1', border: '#C4E4D1' },
+      accent: { fg: '#0066CC', bg: '#EDF4FC', border: '#BFD7F5' },
+      warn: { fg: '#9A4D09', bg: '#FDF5E8', border: '#F0D2A2' },
+      err: { fg: '#B42E24', bg: '#FEF1F0', border: '#F0C5C2' },
+      neutral: { fg: '#48484A', bg: '#F2F2F7', border: '#DFDFE5' },
     },
-    provenanceColors: {
-      racerA: '#3B66F5',
-      racerB: '#D9643F',
-      racerC: '#168570',
-      source: '#7454F0',
-      consensus: '#1C8755',
-      judge: '#BD841A',
-      user: '#64748B',
-    },
-    provenanceTextColors: {
-      racerA: '#234EC9',
-      racerB: '#A84222',
-      racerC: '#106B5A',
-      source: '#5639C8',
-      consensus: '#146C43',
-      judge: '#875B0B',
-      user: '#4B5768',
-    },
-    highlightStyles: {
-      rebuttal: { fg: '#B83226', bg: '#FEF1F0', border: '#F2C4BF' },
-      adopt: { fg: '#136A40', bg: '#ECF8F2', border: '#B8E1CA' },
-      preJudge: { fg: '#234EC9', bg: '#EEF3FF', border: '#C5D5FD' },
-      tradeoff: { fg: '#503BB8', bg: '#F3F0FF', border: '#D1C7FA' },
-      audit: { fg: '#A34A08', bg: '#FEF5E7', border: '#F3D096' },
-    },
-    barTrack: '#E7EBF3',
-    qrFg: '#111827',
+    qrFg: '#1D1D1F',
     qrBg: '#FFFFFF',
-    qrBorder: '#DCE1EB',
+    qrBorder: '#DCDBE3',
   },
   'onyx-gold': {
     id: 'onyx-gold',
     isDark: true,
-    outerBg: '#100F0E',
-    outerDot: '#262320',
-    cardBg: '#191816',
-    cardBorder: '#312E2A',
-    cardShadow: 'rgba(0, 0, 0, 0.45)',
-    topAccentStart: '#F2DC9B',
-    topAccentEnd: '#B5892E',
-    surface: '#22201D',
-    surfaceStrong: '#2A2723',
-    border: '#34302B',
-    borderSoft: '#2B2824',
-    ink: '#ECE9E1',
-    inkSoft: '#C2BCB0',
-    inkMuted: '#9E978B',
-    accent: '#E3BA5E',
-    accentSoft: '#2E2617',
-    accentBorder: '#5B4922',
+    outerBg: '#0C0C0E',
+    cardBg: '#161618',
+    cardBorder: '#2C2C2E',
+    cardShadow: 'rgba(0, 0, 0, 0.42)',
+    podiumP1Bg: '#1F1D19',
+    podiumP1Border: '#574B36',
+    podiumPeerBg: '#1C1C1F',
+    podiumPeerBorder: '#2C2C2F',
+    surface: '#1C1C1F',
+    border: '#2E2E31',
+    borderSoft: '#252528',
+    ink: '#F5F5F7',
+    inkSoft: '#C7C7CC',
+    inkMuted: '#98989D',
+    accent: '#D2B47C',
+    accentSoft: '#27231B',
+    accentBorder: '#574B36',
     claudeColor: '#E1825E',
     tones: {
-      ok: { fg: '#7AD090', bg: '#1A2D20', border: '#2D5239' },
-      accent: { fg: '#EAC46A', bg: '#2E2617', border: '#5E4B23' },
-      warn: { fg: '#EBB154', bg: '#302515', border: '#61481F' },
-      err: { fg: '#EB7E75', bg: '#311D1B', border: '#61332E' },
-      neutral: { fg: '#C2BCB0', bg: '#262420', border: '#3B3732' },
+      ok: { fg: '#6CD08E', bg: '#18281E', border: '#2A4A35' },
+      accent: { fg: '#D2B47C', bg: '#27231B', border: '#574B36' },
+      warn: { fg: '#E6AE54', bg: '#2A2216', border: '#574321' },
+      err: { fg: '#EB7E75', bg: '#2B1B1A', border: '#58302C' },
+      neutral: { fg: '#C7C7CC', bg: '#222225', border: '#353539' },
     },
-    provenanceColors: {
-      racerA: '#70A0E6',
-      racerB: '#E28A6A',
-      racerC: '#5EB8A0',
-      source: '#AE93E6',
-      consensus: '#6DC28A',
-      judge: '#E3BA5E',
-      user: '#A49E94',
-    },
-    provenanceTextColors: {
-      racerA: '#8AB5F0',
-      racerB: '#EDA083',
-      racerC: '#77C9B4',
-      source: '#C0A9F0',
-      consensus: '#82D19C',
-      judge: '#EAC46A',
-      user: '#B8B2A8',
-    },
-    highlightStyles: {
-      rebuttal: { fg: '#EB887F', bg: '#301E1D', border: '#5A322F' },
-      adopt: { fg: '#7AD090', bg: '#1B2D21', border: '#2D5239' },
-      preJudge: { fg: '#EAC46A', bg: '#2E2617', border: '#5B4922' },
-      tradeoff: { fg: '#8DB8F2', bg: '#1B2638', border: '#2E4566' },
-      audit: { fg: '#EDB75E', bg: '#302516', border: '#5C4420' },
-    },
-    barTrack: '#2D2A26',
-    // 深色主题下 QR 始终保持「深码点 + 亮底静区」，杜绝反色二维码无法被微信/扫码器识别
-    qrFg: '#191816',
-    qrBg: '#F6F4EF',
-    qrBorder: '#47423B',
+    // 深色主题下 QR 始终保持「深码点 + 亮底静区」（#161618 on #E8E8EC ≈ 14.79:1，兼顾可扫性与柔和质感）
+    qrFg: '#161618',
+    qrBg: '#E8E8EC',
+    qrBorder: '#3A3A40',
   },
 };
 
@@ -287,7 +202,10 @@ export function renderEngineGlyphSvg(
   theme: BattleReportThemePalette,
   uid: string,
 ): { defs: string; body: string } {
-  const engine = coerceEngineId(rawEngine);
+  const rawCoerced = coerceEngineId(rawEngine);
+  const engine: EngineId = Object.prototype.hasOwnProperty.call(ENGINE_GLYPH_SPECS, rawCoerced)
+    ? rawCoerced
+    : 'acp';
   const spec = ENGINE_GLYPH_SPECS[engine];
   const inkTransform = engineGlyphInkTransform(engine);
   const wrap = (inner: string): string =>
@@ -364,7 +282,16 @@ export function renderBrandMarkSvg(x: number, y: number, size: number, color: st
   </svg>`;
 }
 
-export type BattleMiniIconKind = 'check' | 'warn' | 'fail' | 'trophy' | 'star' | 'shield' | 'sparkle' | 'arrow';
+export type BattleMiniIconKind =
+  | 'check'
+  | 'warn'
+  | 'fail'
+  | 'trophy'
+  | 'star'
+  | 'shield'
+  | 'sparkle'
+  | 'arrow'
+  | 'loop';
 
 /** 纯几何小图标（跨平台无字体差异）。 */
 export function renderMiniIconSvg(
@@ -391,6 +318,8 @@ export function renderMiniIconSvg(
       return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="0 0 16 16"><path d="${starPath(5.4)}" transform="translate(8 8)" fill="${color}"/></svg>`;
     case 'arrow':
       return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none"><path d="M3 8H12.5M9.5 4.8L12.7 8L9.5 11.2" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+    case 'loop':
+      return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="0 0 16 16" fill="none"><path d="M12.6 6.2A4.8 4.8 0 1 0 12.9 9.5" stroke="${color}" stroke-width="1.5" stroke-linecap="round"/><path d="M10.4 6.2H12.9V3.7" stroke="${color}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   }
 }
 
@@ -410,7 +339,7 @@ export function renderQrMatrixSvg(
   border: string,
 ): string {
   const n = qr.size;
-  if (n <= 0) return '';
+  if (!Number.isFinite(n) || n <= 0) return '';
   const pad = Math.max(7, Math.round((boxSize / (n + 8)) * 4));
   const inner = Math.max(12, boxSize - pad * 2);
   const cell = inner / n;

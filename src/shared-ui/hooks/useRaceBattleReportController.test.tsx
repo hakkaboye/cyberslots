@@ -53,6 +53,7 @@ function stubRace(id: string, prompt: string): RaceViewModel {
       artifacts: {
         rebuttalA: '## ⚔ 反驳\n- 选手 B 缺少异常回滚逻辑。',
       },
+      finalPlan: '# Final Plan\n- Step 1',
     },
     createdAt: 1_735_344_000_000,
     updatedAt: 1_735_344_100_000,
@@ -72,7 +73,7 @@ afterEach(() => {
 });
 
 describe('useRaceBattleReportController', () => {
-  it('skips computation when disabled, hydrates late defaults, and resets per-race overrides on race switch', () => {
+  it('skips computation when disabled, hydrates late defaults, toggles optional note & final plan, and resets per-race overrides', () => {
     let latest!: RaceBattleReportController;
     function Harness({
       race,
@@ -100,59 +101,59 @@ describe('useRaceBattleReportController', () => {
     root = createRoot(container);
 
     const race1 = stubRace('r1', '设计架构方案一');
-    // 关闭时门控零开销
     act(() => root!.render(<Harness race={race1} enabled={false} defaultCurrency="usd" />));
     expect(latest.model).toBeNull();
     expect(latest.markdown).toBe('');
 
-    // 设置晚水合为 cny + en 后打开弹窗，应自动同步
     act(() =>
       root!.render(<Harness race={race1} enabled={true} defaultLang="en" defaultCurrency="cny" />),
     );
+    expect(latest.format).toBe('image');
     expect(latest.theme).toBe('editorial-light');
     expect(latest.reportLang).toBe('en');
     expect(latest.currency).toBe('cny');
-    expect(latest.model?.highlights).toHaveLength(1);
+    expect(latest.showNote).toBe(false);
+    expect(latest.includeFinalPlan).toBe(false);
 
-    const hlId = latest.model!.highlights[0]!.id;
     act(() => {
       latest.setTheme('pure-studio');
       latest.setFormat('markdown');
       latest.setCurrency('usd');
       latest.setShowQr(true);
       latest.setTitleInput('Custom Public Title');
-      latest.toggleHighlight(hlId);
+      latest.setShowNote(true);
+      latest.setNoteInput('Clean concurrency guard.');
+      latest.setIncludeFinalPlan(true);
       latest.setPrivacyFlag('hideCost', true);
     });
 
     expect(latest.isTitleCustomized).toBe(true);
-    expect(latest.hasHiddenHighlights).toBe(true);
-    expect(latest.model?.visibleHighlights).toHaveLength(0);
+    expect(latest.model?.note).toBe('Clean concurrency guard.');
     expect(latest.showQr).toBe(true);
     expect(latest.markdown).toContain('# Custom Public Title');
+    expect(latest.markdown).toContain('Clean concurrency guard.');
+    expect(latest.markdown).toContain('Final Plan (Redacted)');
 
-    // 恢复标题与勾选
     act(() => {
       latest.resetTitle();
-      latest.resetHighlights();
     });
     expect(latest.isTitleCustomized).toBe(false);
-    expect(latest.hasHiddenHighlights).toBe(false);
-    expect(latest.model?.visibleHighlights).toHaveLength(1);
 
-    // 切回自定义后切换 race.id：单场状态重置，偏好保留
+    // 切换 race.id：单场标题、备注与附带正文选项同步归零，全局偏好保留
     act(() => {
       latest.setTitleInput('Temporary');
-      latest.toggleHighlight(hlId);
     });
     const race2 = stubRace('r2', '另一场赛马任务');
-    act(() => root!.render(<Harness race={race2} enabled={true} defaultLang="en" defaultCurrency="cny" />));
+    act(() => root!.render(<Harness race={race2} enabled={true} defaultLang="zh" defaultCurrency="cny" />));
 
     expect(latest.theme).toBe('pure-studio');
-    expect(latest.currency).toBe('usd'); // 用户手动覆盖的币种不被默认冲掉
+    expect(latest.currency).toBe('usd'); // 用户显式覆盖后不被晚到达默认冲掉
     expect(latest.privacy.hideCost).toBe(true);
     expect(latest.isTitleCustomized).toBe(false);
+    expect(latest.showNote).toBe(false);
+    expect(latest.noteInput).toBe('');
+    expect(latest.includeFinalPlan).toBe(false);
     expect(latest.model?.title).toBe('另一场赛马任务');
-    expect(latest.model?.visibleHighlights).toHaveLength(1);
+    expect(latest.model?.note).toBeUndefined();
   });
 });

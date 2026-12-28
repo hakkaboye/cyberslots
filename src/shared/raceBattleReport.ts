@@ -1,11 +1,11 @@
 /**
  * raceBattleReport — 赛马结果战报的跨端领域模型与纯构造函数（零平台依赖）。
  *
- * 架构纪律：
+ * 架构与文案纪律：
  *  - 只消费权威只读投影 `RaceViewModel`（遵守 R8），不反向依赖编排器或桌面/移动 store；
- *  - `preJudge` 存在性与流程参与度统一消费 `@shared/raceSpec` 与 `@shared/raceFlow` 单一真源（契约 693）；
- *  - 完整适配 4 档赛马模式与 4 种终局性质，终局徽标、特征标与 KPI 交付格均严守诚信红线
- *    （绝不在进行中/人工放行/未交付/中止时伪造「一次通过审计」或「修复闭环」）。
+ *  - 彻底摒弃「主框架 / 定稿版本 / 血统 / A-B-C 代号 / API provider 前缀 / 数量炫耀指标」；
+ *  - 所有参赛与协作角色一律以「Agent 载体 + 干净模型名」直呼身份（同 Agent 同模型自动以思考档位或 #1/#2 消歧）；
+ *  - 分享图保持 3 秒可读的 F1 领奖台 + 交付接力 + 纯数字指标；全量明细（来源表/反驳原文/取舍/审计/账单）下沉 Markdown。
  */
 
 import { engineRoleModelLabel } from './claudeModelLabels';
@@ -17,6 +17,7 @@ import {
   formatAuditIssueCount,
   formatRaceStatsCost,
   raceFlowSpec,
+  raceOutcome,
   resolveRaceStats,
   resolveRaceWorkflowMode,
   strategyTargetRacer,
@@ -36,11 +37,12 @@ import {
   type AuditorRole,
 } from './raceAuditRoles';
 import {
+  mapOutsideMarkdownCode,
   parseProvenanceTable,
   parseRebuttalHighlights,
   parseTradeoffHighlights,
+  sanitizePublicBlock,
   sanitizePublicText,
-  type HighlightKind,
   type ParsedProvenanceSummary,
   type ProvenanceSourceKind,
 } from './raceBattleReportParsers';
@@ -52,7 +54,6 @@ export const CYBERSLOTS_REPO_LABEL = 'github.com/seeyaSisyphus/cyberslots';
 export const CYBERSLOTS_REPO_URL = 'https://github.com/seeyaSisyphus/cyberslots';
 
 export type BattleReportThemeId = 'editorial-light' | 'pure-studio' | 'onyx-gold';
-export type BattleReportLayout = 'card' | 'poster';
 export type BattleReportLang = 'zh' | 'en';
 export type BattleReportCurrency = 'usd' | 'cny';
 
@@ -64,8 +65,8 @@ export interface BattleReportPrivacy {
 
 export interface BattleReportOverrides {
   title?: string;
-  hiddenHighlightIds?: readonly string[];
-  customHighlights?: Readonly<Record<string, string>>;
+  /** 可选的一句话公开点评/备注（默认不显示，由用户在弹窗手动开启填写）。 */
+  note?: string;
 }
 
 export interface RaceBattleReportOptions {
@@ -74,6 +75,8 @@ export interface RaceBattleReportOptions {
   cnyRate: number;
   privacy: BattleReportPrivacy;
   overrides?: BattleReportOverrides;
+  /** 是否在 Markdown 报告末尾附带脱敏后的最终方案正文（折叠块）。 */
+  includeFinalPlan?: boolean;
   /** 可选正文覆盖（手机端按需拉取后透传；桌面缺省直接读 `race.bodies`）。 */
   bodies?: RaceViewBodies;
   /** 可选覆盖日期戳（显式传入优先，缺省取 `race.updatedAt || race.createdAt`）。 */
@@ -88,20 +91,21 @@ export interface BattleVerdictBadge {
   icon: 'check' | 'warn' | 'fail' | 'trophy';
 }
 
-export interface BattleFeatureTag {
-  label: string;
-  tone: BattleVerdictTone;
-}
-
 export interface BattleRacerItem {
   role: RacerRole;
-  letter: 'A' | 'B' | 'C';
   engine: EngineId;
   engineName: string;
+  /** 剥离 API provider 前缀后的干净模型名。 */
   modelName: string;
+  /** 原始配置模型 ID（仅当存在被剥离前缀时用于 Markdown 折叠配置表）。 */
+  rawModelId?: string;
+  /** 完整可读身份（Agent · 干净模型名，含同款消歧后缀）。 */
+  displayIdentity: string;
+  /** 同 Agent 同模型撞名时的最小消歧标签（思考档位或 `#1` / `#2`）。 */
+  disambiguator?: string;
   effort?: string;
-  isPrimaryWinner: boolean;
-  winnerTag?: string;
+  isWinner: boolean;
+  statusTag: string;
   eliminated: boolean;
   durationText?: string;
   tokensText?: string;
@@ -114,31 +118,37 @@ export interface BattleSupportRoleItem {
   engine: EngineId;
   engineName: string;
   modelName: string;
+  rawModelId?: string;
+  displayIdentity: string;
   effort?: string;
-  /** 非默认审计角色名（如「安全与权限」），用于多路审计或自定义人设展示。 */
+  /** 非默认审计角色预设名（如「安全与权限」）。 */
   detail?: string;
-}
-
-export interface BattleHighlightView {
-  id: string;
-  kind: HighlightKind;
-  tag: string;
-  text: string;
-  visible: boolean;
 }
 
 export interface BattleAuditVoteView {
   role: AuditorRole;
   label: string;
   engine: EngineId;
+  engineName: string;
   modelName: string;
+  displayIdentity: string;
   status: 'pass' | 'fail' | 'fault';
   issueCountText?: string;
 }
 
-export interface BattleRepairStepView {
+export type BattleRepairLoopKind =
+  | 'clean_pass'
+  | 'fixed_pass'
+  | 'overridden'
+  | 'undelivered'
+  | 'aborted'
+  | 'in_progress';
+
+export interface BattleRepairLoopView {
+  kind: BattleRepairLoopKind;
+  rounds: number;
+  maxRounds: number;
   label: string;
-  sublabel?: string;
   tone: BattleVerdictTone;
 }
 
@@ -150,7 +160,7 @@ export interface BattleAuditSection {
   maxRepairRounds: number;
   filesChangedCount?: number;
   votes: BattleAuditVoteView[];
-  timeline: BattleRepairStepView[];
+  loop?: BattleRepairLoopView;
   topIssues: string[];
   totalCaughtIssues: number;
   totalCaughtIssuesTruncated: boolean;
@@ -162,7 +172,6 @@ export interface BattleStageLedgerRow {
   label: string;
   durationMs: number;
   durationText: string;
-  sharePct: number;
   inputTokensText: string;
   outputTokensText: string;
   costText: string;
@@ -178,10 +187,43 @@ export interface BattleTelemetrySummary {
   secondaryCostText?: string;
   costPartial: boolean;
   costHidden: boolean;
-  outcomeMetricValue: string;
-  outcomeMetricSub: string;
-  outcomeMetricIsProse: boolean;
+  filesChangedCount?: number;
   stages: BattleStageLedgerRow[];
+}
+
+export interface BattleMarkdownCritiqueItem {
+  kind: 'rebuttal' | 'adopt';
+  actorLabel: string;
+  targetLabel?: string;
+  text: string;
+}
+
+export interface BattleMarkdownRepairRound {
+  round: number;
+  decisionLabel: string;
+  triggerIssues: string[];
+  triggerIssuesTruncated: boolean;
+  outcomePassed?: boolean;
+  outcomeIssues: string[];
+  outcomeIssuesTruncated: boolean;
+}
+
+export interface BattleMarkdownRawModelEntry {
+  roleLabel: string;
+  engineName: string;
+  rawModelId: string;
+}
+
+export interface BattleMarkdownDetails {
+  provenance?: ParsedProvenanceSummary;
+  /** 将来源键（racerA/B/C 等）直接映射为真实 Agent + 干净模型名（绝不出现 A/B/C）。 */
+  provenanceLabels: Record<ProvenanceSourceKind, string>;
+  rebuttals: BattleMarkdownCritiqueItem[];
+  adopts: BattleMarkdownCritiqueItem[];
+  tradeoffs: string[];
+  repairRounds: BattleMarkdownRepairRound[];
+  finalPlanMarkdown?: string;
+  rawModelConfigs: BattleMarkdownRawModelEntry[];
 }
 
 export interface RaceBattleReportModel {
@@ -192,26 +234,42 @@ export interface RaceBattleReportModel {
   dateLabel: string;
   title: string;
   defaultTitle: string;
+  note?: string;
   hasSourcePlan: boolean;
   outcome?: RaceOutcome;
   verdict: BattleVerdictBadge;
-  featureTag?: BattleFeatureTag;
+  winner?: BattleRacerItem;
   adoptSummary?: string;
   racers: BattleRacerItem[];
   supportRoles: BattleSupportRoleItem[];
-  provenance?: ParsedProvenanceSummary;
-  highlights: BattleHighlightView[];
-  visibleHighlights: BattleHighlightView[];
   audit: BattleAuditSection;
   telemetry: BattleTelemetrySummary;
-  finalPlanVersion: number;
+  markdownDetails: BattleMarkdownDetails;
+}
+
+function safeEngineLabel(engine: EngineId): string {
+  const label = engineLabel(engine);
+  return typeof label === 'string' ? label : 'Agent';
 }
 
 function pluralEn(n: number, singular: string, plural = `${singular}s`): string {
   return `${n} ${n === 1 ? singular : plural}`;
 }
 
-/** 战报内部本地化词典（独立于界面语言，支持用户一键切换中文 / English 出图）。 */
+/** 剥离 API provider 路由前缀（含前导 `/` 的本地路径，如 `/home/x/model`、`minimax-cn/MiniMax-M4`）及尾部孤立斜杠。 */
+export function cleanModelDisplayName(raw: string): string {
+  const leadTrimmed = raw.trim();
+  let end = leadTrimmed.length;
+  while (end > 0 && (leadTrimmed[end - 1] === '/' || leadTrimmed[end - 1] === '\\')) {
+    end -= 1;
+  }
+  const trimmed = leadTrimmed.slice(0, end).trim();
+  if (!trimmed) return '';
+  const stripped = trimmed.replace(/^(?:[^\s/]*\/)+(?=\S)/, '');
+  return stripped || trimmed;
+}
+
+/** 战报内部本地化词典（独立于界面语言，支持用户一键切换中文 / English 导出）。 */
 export interface BattleReportStrings {
   mode: Record<RaceWorkflowMode, string>;
   verdictDeliveredCode: string;
@@ -221,35 +279,40 @@ export interface BattleReportStrings {
   verdictUndelivered: string;
   verdictAborted: string;
   verdictInProgress: string;
-  racerPrefix: string;
-  tagPrimaryFrame: string;
-  tagAdopted: string;
+  tagWinner: string;
+  tagPeer: string;
   tagEliminated: string;
   rolePreJudge: string;
   roleJudge: string;
   roleBuilder: string;
   roleAuditor: string;
-  adoptLabels: Record<string, string>;
-  provenanceTitle: string;
-  provenanceCount: (n: number) => string;
-  provenanceMore: (n: number) => string;
-  provenanceSource: Record<ProvenanceSourceKind, string>;
-  highlightsTitle: string;
-  highlightPreJudge: string;
-  highlightTradeoff: string;
-  highlightRebuttal: (actor: string, target?: string) => string;
-  highlightAdopt: (actor: string, target?: string) => string;
-  highlightAudit: string;
+  adoptDirect: (winner: string) => string;
+  adoptBlend: (winner: string) => string;
+  adoptSourceDirect: string;
+  adoptSourceBlend: string;
+  designSourcesTitle: string;
+  designSourcesNote: string;
+  designSourcesExpand: (n: number) => string;
+  designSourceLabel: Record<Exclude<ProvenanceSourceKind, 'racerA' | 'racerB' | 'racerC'>, string>;
+  rebuttalsTitle: string;
+  adoptsTitle: string;
+  critiqueAction: (actor: string, target?: string) => string;
+  adoptAction: (actor: string, target?: string) => string;
+  tradeoffsTitle: string;
   auditSectionTitle: string;
   auditPass: string;
   auditFailPlain: string;
   auditFailCount: (n: string | number) => string;
   auditFault: string;
   auditPrivacyMasked: (n: string | number) => string;
-  timelineBuild: (files?: number) => string;
-  timelineAuditRound: (round: number) => string;
-  timelineRepairRound: (round: number) => string;
-  timelineCollapsedRounds: (count: number) => string;
+  repairCleanPass: string;
+  repairFixedPass: (n: number) => string;
+  repairOverridden: (n: number) => string;
+  repairUndelivered: (n: number, max: number) => string;
+  repairAborted: string;
+  repairInProgress: (n: number) => string;
+  repairRoundTitle: (n: number) => string;
+  repairColLabel: string;
   timelineDecision: Record<RaceRepairDecision | 'unverified' | 'running', string>;
   kpiDuration: string;
   kpiDurationSub: string;
@@ -257,13 +320,9 @@ export interface BattleReportStrings {
   kpiCost: string;
   kpiCostHidden: string;
   kpiCostUnpricedSub: string;
-  kpiOutcome: string;
-  outcomeDeliveredCode: (files: number | undefined, rounds: number) => [string, string];
-  outcomeDeliveredPlan: (version: number, points?: number) => [string, string];
-  outcomeOverridden: (files: number | undefined, rounds: number) => [string, string];
-  outcomeUndelivered: (rounds: number, maxRounds: number) => [string, string];
-  outcomeAborted: (files: number | undefined) => [string, string];
-  outcomeInProgress: (version: number, rounds: number) => [string, string];
+  kpiFilesChanged: string;
+  kpiFilesChangedValue: (n: number) => string;
+  kpiFilesChangedSub: string;
   stageLabel: (stage: RaceWorkStage, hasRacerC: boolean) => string;
   stageTableTitle: string;
   colStage: string;
@@ -271,16 +330,11 @@ export interface BattleReportStrings {
   colInput: string;
   colOutput: string;
   colCost: string;
+  rawModelsSummary: string;
+  finalPlanSummary: string;
   footerTagline: string;
-  featureCaughtFixed: (issues: string | number, rounds: number) => string;
-  featureMultiAuditPass: (n: number) => string;
-  featureCleanPass: string;
-  featureBlended: (aLabel: string, aPct: number, bLabel: string, bPct: number) => string;
-  featureLowCostPlan: (cost: string) => string;
-  featureExhausted: string;
   defaultUntitled: string;
   cacheCompact: (pct: number) => string;
-  planVersionSub: (v: number) => string;
 }
 
 export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleReportStrings>> = {
@@ -289,63 +343,54 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
       full: '全流程对抗赛马',
       plan_only: '方案双盲赛马',
       build_audit: '执行与独立审计',
-      audit_repair: '代码审修战报',
+      audit_repair: '代码审计战报',
     },
     verdictDeliveredCode: '审计通过 · 已交付',
     verdictDeliveredPlan: '方案已定稿',
-    verdictDeliveredAudit: '审修通过 · 已交付',
+    verdictDeliveredAudit: '审计通过 · 已交付',
     verdictOverridden: '人工放行交付',
     verdictUndelivered: '修复耗尽 · 未交付',
     verdictAborted: '赛中中止快照',
     verdictInProgress: '赛程进行中',
-    racerPrefix: '选手',
-    tagPrimaryFrame: '主框架',
-    tagAdopted: '采纳',
-    tagEliminated: '已剔除',
+    tagWinner: 'P1 · 胜出',
+    tagPeer: '同场对照',
+    tagEliminated: '已淘汰',
     rolePreJudge: '初审',
     roleJudge: '裁判',
     roleBuilder: '执行',
-    roleAuditor: '审计',
-    adoptLabels: {
-      adoptA: '采纳选手 A 方案',
-      adoptB: '采纳选手 B 方案',
-      adoptC: '采纳选手 C 方案',
-      preferA: '以选手 A 为主框架，融合其余优点',
-      preferB: '以选手 B 为主框架，融合其余优点',
-      preferC: '以选手 C 为主框架，融合其余优点',
-      aOverB: '以选手 A 为主框架，融合其余优点',
-      bOverA: '以选手 B 为主框架，融合其余优点',
-      adoptSource: '保留原方案并微调澄清',
-      preferSource: '以原方案为主框架，吸纳选手改进',
-    },
-    provenanceTitle: '方案血统占比',
-    provenanceCount: (n) => `裁判溯源 · ${n} 个核心设计点`,
-    provenanceMore: (n) => `另有 ${n} 个设计点见完整最终方案`,
-    provenanceSource: {
-      racerA: '选手 A',
-      racerB: '选手 B',
-      racerC: '选手 C',
+    roleAuditor: '独立审计',
+    adoptDirect: (winner) => `胜出方案：${winner}`,
+    adoptBlend: (winner) => `胜出方案：${winner}（融合其余方案改进）`,
+    adoptSourceDirect: '保留原方案并完成澄清',
+    adoptSourceBlend: '以原方案为基础，融合改进建议',
+    designSourcesTitle: '最终方案设计来源',
+    designSourcesNote: '来源按条目计数统计，仅反映归属分布，不代表重要性权重。',
+    designSourcesExpand: (n) => `展开全部 ${n} 条设计来源明细`,
+    designSourceLabel: {
       source: '原方案',
-      consensus: '共识',
+      consensus: '多方共识',
       judge: '裁判补充',
       user: '用户批注',
     },
-    highlightsTitle: '对抗与决策看点',
-    highlightPreJudge: 'AI 初审',
-    highlightTradeoff: '裁判取舍',
-    highlightRebuttal: (actor, target) => (target ? `${actor} 驳 ${target}` : `${actor} 反驳`),
-    highlightAdopt: (actor, target) => (target ? `${actor} 吸纳 ${target}` : `${actor} 吸纳`),
-    highlightAudit: '审计拦截',
-    auditSectionTitle: '独立审计与修复闭环',
+    rebuttalsTitle: '交叉反驳全文要点',
+    adoptsTitle: '互相吸纳要点',
+    critiqueAction: (actor, target) => (target ? `${actor} → ${target}` : actor),
+    adoptAction: (actor, target) => (target ? `${actor} 吸纳 ${target}` : actor),
+    tradeoffsTitle: '裁判取舍说明',
+    auditSectionTitle: '独立审计与修复记录',
     auditPass: '通过',
     auditFailPlain: '未通过',
     auditFailCount: (n) => `${n} 项问题`,
     auditFault: '异常',
-    auditPrivacyMasked: (n) => `已隐藏具体审计细节（共拦截 ${n} 项待修复问题）`,
-    timelineBuild: (files) => (files && files > 0 ? `实施 (${files} 文件)` : '实施完成'),
-    timelineAuditRound: (r) => (r === 0 ? '首轮审计' : `第 ${r + 1} 轮复审`),
-    timelineRepairRound: (r) => `第 ${r} 轮修复`,
-    timelineCollapsedRounds: (count) => `共 ${count} 轮修复`,
+    auditPrivacyMasked: (n) => `已隐藏具体审计细节（共 ${n} 项待修复问题）`,
+    repairCleanPass: '直通冲线 · 0 轮修复',
+    repairFixedPass: (n) => `进站修复 ×${n} · 已过审`,
+    repairOverridden: (n) => (n > 0 ? `${n} 轮未过 · 人工放行` : '审计未过 · 人工放行'),
+    repairUndelivered: (n, max) => `${n}/${max} 轮 · 未交付`,
+    repairAborted: '赛程已中止',
+    repairInProgress: (n) => (n > 0 ? `修复进行中 · 第 ${n} 轮` : '审计进行中'),
+    repairRoundTitle: (n) => `第 ${n} 轮修复`,
+    repairColLabel: '修复回环',
     timelineDecision: {
       accept_all: '全盘接受',
       accept_partial: '部分接受',
@@ -356,34 +401,12 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     kpiDuration: '纯 AI 用时',
     kpiDurationSub: '不含人工等待',
     kpiTokens: '总 Token',
-    kpiCost: '估算总费用',
+    kpiCost: '估算费用',
     kpiCostHidden: '已隐藏',
     kpiCostUnpricedSub: '暂无费率数据',
-    kpiOutcome: '交付状态',
-    outcomeDeliveredCode: (files, rounds) => [
-      files && files > 0 ? `${files} 文件` : rounds > 0 ? `${rounds} 轮修复` : '零修复',
-      rounds > 0 ? `修复 ${rounds} 轮通过` : '一次通过审计',
-    ],
-    outcomeDeliveredPlan: (v, points) => [
-      v > 0 ? `方案 v${v}` : '规划完成',
-      points && points > 0 ? `${points} 个溯源设计点` : '只读定稿未改代码',
-    ],
-    outcomeOverridden: (files, rounds) => [
-      files && files > 0 ? `${files} 文件` : '人工放行',
-      rounds > 0 ? `修复 ${rounds} 轮 · 审计未过` : '审计未过 · 人工放行',
-    ],
-    outcomeUndelivered: (rounds, maxRounds) => [
-      `${rounds}/${maxRounds} 轮`,
-      '审计未通过 · 未交付',
-    ],
-    outcomeAborted: (files) => [
-      '已中止',
-      files && files > 0 ? `保留 ${files} 个改动文件` : '赛程未完成',
-    ],
-    outcomeInProgress: (v, rounds) => [
-      rounds > 0 ? `第 ${rounds} 轮修复` : v > 0 ? `方案 v${v}` : '进行中',
-      '赛程尚未收官',
-    ],
+    kpiFilesChanged: '改动文件',
+    kpiFilesChangedValue: (n) => `${n} 个`,
+    kpiFilesChangedSub: '工作区实际变更',
     stageLabel: (stage, hasRacerC) => {
       switch (stage) {
         case 'planning':
@@ -406,16 +429,11 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     colInput: '上行',
     colOutput: '下行',
     colCost: '估算费用',
+    rawModelsSummary: '原始模型配置 ID',
+    finalPlanSummary: '最终方案正文（已脱敏）',
     footerTagline: '多模型对抗赛马工作台',
-    featureCaughtFixed: (issues, rounds) => `拦截 ${issues} 坑 · ${rounds} 轮闭环`,
-    featureMultiAuditPass: (n) => `${n} 路联审 · ${n}/${n} 通过`,
-    featureCleanPass: '一发过审 · 零修复',
-    featureBlended: (a, ap, b, bp) => `深度融合 · ${a} ${ap}% / ${b} ${bp}%`,
-    featureLowCostPlan: (cost) => `轻量双盲 · ${cost}`,
-    featureExhausted: '修复耗尽 · 真实复盘',
     defaultUntitled: '多模型对抗赛马任务',
     cacheCompact: (pct) => `缓${pct}%`,
-    planVersionSub: (v) => `v${v}`,
   },
   en: {
     mode: {
@@ -428,57 +446,56 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     verdictDeliveredPlan: 'Plan Finalized',
     verdictDeliveredAudit: 'Audit Cleared · Delivered',
     verdictOverridden: 'Delivered (Override)',
-    verdictUndelivered: 'Repair Limit Reached',
+    verdictUndelivered: 'Repair Limit · Undelivered',
     verdictAborted: 'Aborted Snapshot',
     verdictInProgress: 'Race In Progress',
-    racerPrefix: 'Racer',
-    tagPrimaryFrame: 'Primary',
-    tagAdopted: 'Adopted',
+    tagWinner: 'P1 · Winner',
+    tagPeer: 'Finalist',
     tagEliminated: 'Eliminated',
     rolePreJudge: 'Pre-Judge',
     roleJudge: 'Judge',
     roleBuilder: 'Builder',
     roleAuditor: 'Audit',
-    adoptLabels: {
-      adoptA: "Adopted Racer A's plan",
-      adoptB: "Adopted Racer B's plan",
-      adoptC: "Adopted Racer C's plan",
-      preferA: 'Racer A primary, blended with peers',
-      preferB: 'Racer B primary, blended with peers',
-      preferC: 'Racer C primary, blended with peers',
-      aOverB: 'Racer A primary, blended with peers',
-      bOverA: 'Racer B primary, blended with peers',
-      adoptSource: 'Kept Source Plan with verified fixes',
-      preferSource: 'Source Plan primary, blended with critiques',
-    },
-    provenanceTitle: 'Design Provenance',
-    provenanceCount: (n) => `Judge attribution · ${pluralEn(n, 'design point')}`,
-    provenanceMore: (n) => `+${n} more in full final plan`,
-    provenanceSource: {
-      racerA: 'Racer A',
-      racerB: 'Racer B',
-      racerC: 'Racer C',
+    adoptDirect: (winner) => `Winner: ${winner}`,
+    adoptBlend: (winner) => `Winner: ${winner} (with peer refinements)`,
+    adoptSourceDirect: 'Kept source plan with clarifications',
+    adoptSourceBlend: 'Built on source plan with peer refinements',
+    designSourcesTitle: 'Final Plan Design Sources',
+    designSourcesNote: 'Percentages reflect item counts only, not importance weight.',
+    designSourcesExpand: (n) => `Expand all ${pluralEn(n, 'design source')}`,
+    designSourceLabel: {
       source: 'Source Plan',
       consensus: 'Consensus',
       judge: 'Judge Added',
       user: 'User Edit',
     },
-    highlightsTitle: 'Key Critiques & Decisions',
-    highlightPreJudge: 'Pre-Judge',
-    highlightTradeoff: 'Trade-off',
-    highlightRebuttal: (actor, target) => (target ? `${actor} vs ${target}` : `${actor} Critique`),
-    highlightAdopt: (actor, target) => (target ? `${actor} + ${target}` : `${actor} Adopt`),
-    highlightAudit: 'Audit Catch',
-    auditSectionTitle: 'Independent Audit & Repair Loop',
+    rebuttalsTitle: 'Cross-Critique Notes',
+    adoptsTitle: 'Adopted Refinements',
+    critiqueAction: (actor, target) => (target ? `${actor} → ${target}` : actor),
+    adoptAction: (actor, target) => (target ? `${actor} adopted from ${target}` : actor),
+    tradeoffsTitle: 'Judge Trade-offs',
+    auditSectionTitle: 'Independent Audit & Repair Log',
     auditPass: 'PASS',
     auditFailPlain: 'FAIL',
-    auditFailCount: (n) => (typeof n === 'number' ? pluralEn(n, 'issue') : `${n} issues`),
+    auditFailCount: (n) =>
+      n === 1 || n === '1'
+        ? '1 issue'
+        : typeof n === 'number'
+          ? pluralEn(n, 'issue')
+          : `${n} issues`,
     auditFault: 'Fault',
-    auditPrivacyMasked: (n) => `Audit details redacted (${n} blocking caught)`,
-    timelineBuild: (files) => (files && files > 0 ? `Build (${pluralEn(files, 'file')})` : 'Build Done'),
-    timelineAuditRound: (r) => (r === 0 ? 'Audit #1' : `Re-audit #${r + 1}`),
-    timelineRepairRound: (r) => `Repair #${r}`,
-    timelineCollapsedRounds: (count) => `${pluralEn(count, 'repair round')}`,
+    auditPrivacyMasked: (n) => {
+      const label = n === 1 || n === '1' ? '1 blocking issue' : `${n} blocking issues`;
+      return `Audit details redacted (${label} caught)`;
+    },
+    repairCleanPass: 'Clean Pass · 0 Repairs',
+    repairFixedPass: (n) => `${pluralEn(n, 'Repair Loop')} · Passed`,
+    repairOverridden: (n) => (n > 0 ? `Failed (${n}R) · Override` : 'Failed · Override'),
+    repairUndelivered: (n, max) => `${n}/${max} ${max === 1 ? 'Round' : 'Rounds'} · Undelivered`,
+    repairAborted: 'Aborted',
+    repairInProgress: (n) => (n > 0 ? `Repairing · Round ${n}` : 'Audit in progress'),
+    repairRoundTitle: (n) => `Repair Round #${n}`,
+    repairColLabel: 'Repair Loop',
     timelineDecision: {
       accept_all: 'Accepted all',
       accept_partial: 'Partial fix',
@@ -486,37 +503,15 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
       unverified: 'No verdict',
       running: 'Repairing',
     },
-    kpiDuration: 'Pure AI Time',
+    kpiDuration: 'Active AI Time',
     kpiDurationSub: 'Excl. human wait',
     kpiTokens: 'Total Tokens',
     kpiCost: 'Est. Cost',
     kpiCostHidden: 'Hidden',
     kpiCostUnpricedSub: 'Unpriced models',
-    kpiOutcome: 'Delivery',
-    outcomeDeliveredCode: (files, rounds) => [
-      files && files > 0 ? pluralEn(files, 'file') : rounds > 0 ? pluralEn(rounds, 'repair') : '0 repairs',
-      rounds > 0 ? `Passed after ${pluralEn(rounds, 'round')}` : 'Clean first-pass audit',
-    ],
-    outcomeDeliveredPlan: (v, points) => [
-      v > 0 ? `Plan v${v}` : 'Planned',
-      points && points > 0 ? `${pluralEn(points, 'traced point')}` : 'Read-only finalized',
-    ],
-    outcomeOverridden: (files, rounds) => [
-      files && files > 0 ? pluralEn(files, 'file') : 'Override',
-      rounds > 0 ? `Audit failed (${rounds}R)` : 'Manual override',
-    ],
-    outcomeUndelivered: (rounds, maxRounds) => [
-      `${rounds}/${maxRounds} R`,
-      'Audit failed · undelivered',
-    ],
-    outcomeAborted: (files) => [
-      'Aborted',
-      files && files > 0 ? `${pluralEn(files, 'file')} kept` : 'Stopped mid-race',
-    ],
-    outcomeInProgress: (v, rounds) => [
-      rounds > 0 ? `Repair #${rounds}` : v > 0 ? `Plan v${v}` : 'Running',
-      'Snapshot in progress',
-    ],
+    kpiFilesChanged: 'Files Changed',
+    kpiFilesChangedValue: (n) => `${n}`,
+    kpiFilesChangedSub: 'Workspace diff',
     stageLabel: (stage, hasRacerC) => {
       switch (stage) {
         case 'planning':
@@ -539,16 +534,11 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     colInput: 'Input',
     colOutput: 'Output',
     colCost: 'Est. Cost',
+    rawModelsSummary: 'Raw model config IDs',
+    finalPlanSummary: 'Final Plan (Redacted)',
     footerTagline: 'Multi-Agent Adversarial Race Workbench',
-    featureCaughtFixed: (issues, rounds) => `Caught ${issues} · Fixed in ${rounds}R`,
-    featureMultiAuditPass: (n) => `${n}-Way Audit · ${n}/${n} PASS`,
-    featureCleanPass: 'Clean Pass · Zero Repair',
-    featureBlended: (a, ap, b, bp) => `Blended · ${a} ${ap}% / ${b} ${bp}%`,
-    featureLowCostPlan: (cost) => `Low-Cost Plan · ${cost}`,
-    featureExhausted: 'Unfiltered Postmortem',
     defaultUntitled: 'Adversarial Multi-Agent Race',
     cacheCompact: (pct) => `${pct}% hit`,
-    planVersionSub: (v) => `v${v}`,
   },
 };
 
@@ -566,48 +556,63 @@ function formatDateLabel(ts: number): string {
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
 }
 
-function racerLetter(role: RacerRole): 'A' | 'B' | 'C' {
-  return role === 'racerA' ? 'A' : role === 'racerB' ? 'B' : 'C';
-}
-
-function resolveModelDisplay(
+function resolveCleanModel(
   race: RaceViewModel<string>,
   role: RaceRole,
   fallbackDefault: string,
   lang: BattleReportLang,
-): string {
+  privacy: BattleReportPrivacy,
+): { modelName: string; rawModelId?: string } {
   const cfg = race.roles[role];
   const rv = race.roleViews[role];
-  if (rv?.displayModelLabel?.trim() && rv.displayModelLabel.trim() !== cfg?.modelId?.trim()) {
-    return rv.displayModelLabel.trim();
-  }
-  if (!cfg) return rv?.displayModelLabel?.trim() || fallbackDefault;
-  const resolved = engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, lang);
-  return resolved?.trim() || rv?.displayModelLabel?.trim() || cfg.modelId?.trim() || fallbackDefault;
+  const rawId = cfg?.modelId?.trim();
+  // 优先按当前报告语言解析，防止宿主预计算的中文 displayModelLabel 泄漏进英文战报
+  const baseLabel = (() => {
+    if (cfg) {
+      // 传 { short: true } 避免 Claude 网关映射拼出全角「（Sonnet）」漏入英文战报
+      const resolved = engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, lang, {
+        short: true,
+      });
+      if (resolved?.trim()) return resolved.trim();
+    }
+    if (rv?.displayModelLabel?.trim()) return rv.displayModelLabel.trim();
+    return rawId || fallbackDefault;
+  })();
+
+  const cleanedBase = cleanModelDisplayName(baseLabel) || fallbackDefault;
+  const cleaned =
+    sanitizePublicText(cleanedBase, { redactPaths: privacy.redactPaths }) || fallbackDefault;
+  const stripped = Boolean(
+    rawId && rawId !== cleaned && /[A-Za-z0-9]/.test(rawId) && (rawId.includes('/') || rawId.includes('\\')),
+  );
+  const safeRawId = stripped
+    ? sanitizePublicText(rawId!, { redactPaths: privacy.redactPaths })
+    : undefined;
+  return {
+    modelName: cleaned,
+    rawModelId: safeRawId && safeRawId !== cleaned ? safeRawId : undefined,
+  };
 }
 
 function resolveRoleTotalDurationMs(race: RaceViewModel<string>, role: RaceRole): number {
   let sum = 0;
   for (const stage of RACE_WORK_STAGES) {
     const ms = race.stats?.[stage]?.roleDurations?.[role];
-    if (typeof ms === 'number' && ms > 0) sum += ms;
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) sum += ms;
   }
   if (sum === 0) {
     const fallback = race.roleViews[role]?.stageRoleDurationMs;
-    if (typeof fallback === 'number' && fallback > 0) return fallback;
+    if (typeof fallback === 'number' && Number.isFinite(fallback) && fallback > 0) return fallback;
   }
   return sum;
 }
 
 function resolveEffectiveOutcome(race: RaceViewModel<string>, mode: RaceWorkflowMode): RaceOutcome | undefined {
-  if (race.stage !== 'done') return undefined;
-  if (race.outcomeKind) return race.outcomeKind;
-  if (race.delivered) {
-    const legacyOverride =
-      Boolean(race.auditOverridden) || (mode !== 'plan_only' && race.audit != null && !race.audit.passed);
-    return legacyOverride ? 'overridden' : 'delivered';
+  const canonical = raceOutcome({ ...race, outcome: race.outcomeKind });
+  if (canonical === 'delivered' && mode !== 'plan_only' && race.audit != null && !race.audit.passed) {
+    return 'overridden';
   }
-  return 'aborted';
+  return canonical;
 }
 
 function resolveVerdict(
@@ -624,8 +629,7 @@ function resolveVerdict(
   }
   if (outcome === 'delivered') {
     if (mode === 'plan_only') {
-      const ver = race.finalPlanVersion > 0 ? ` ${S.planVersionSub(race.finalPlanVersion)}` : '';
-      return { label: `${S.verdictDeliveredPlan}${ver}`, tone: 'ok', icon: 'check' };
+      return { label: S.verdictDeliveredPlan, tone: 'ok', icon: 'check' };
     }
     if (mode === 'audit_repair') {
       return { label: S.verdictDeliveredAudit, tone: 'ok', icon: 'check' };
@@ -638,40 +642,67 @@ function resolveVerdict(
   return { label: S.verdictAborted, tone: 'neutral', icon: 'warn' };
 }
 
-function formatFailSublabel(
-  audit: { issues: string[]; issuesTruncated?: boolean } | undefined,
-  S: BattleReportStrings,
-): string {
-  if (!audit || audit.issues.length === 0) return S.auditFailPlain;
-  return S.auditFailCount(formatAuditIssueCount(audit));
-}
-
 function resolveAuditorVoteLabel(
   race: RaceViewModel<string>,
   role: AuditorRole,
   roleLabels: Record<AuditorRole, string>,
   sub: { presetId?: string; label?: string } | undefined,
   lang: BattleReportLang,
+  privacy: BattleReportPrivacy,
   fallback: string,
 ): string {
   const binding = race.auditRoleBindings?.[role];
-  if (binding) {
-    return roleLabels[role] || fallback;
+  const raw = (() => {
+    if (binding) return roleLabels[role] || fallback;
+    if (sub?.presetId && BUILTIN_AUDIT_ROLE_PRESET_MAP.has(sub.presetId)) {
+      return BUILTIN_AUDIT_ROLE_PRESET_MAP.get(sub.presetId)!.name[lang];
+    }
+    return sub?.label?.trim() || roleLabels[role] || fallback;
+  })();
+  return sanitizePublicText(raw, { redactPaths: privacy.redactPaths }) || fallback;
+}
+
+function resolveRepairLoopView(
+  race: RaceViewModel<string>,
+  outcome: RaceOutcome | undefined,
+  ran: boolean,
+  S: BattleReportStrings,
+): BattleRepairLoopView | undefined {
+  if (!ran) return undefined;
+  const rounds = Number.isFinite(race.repairRound) ? Math.max(0, Math.round(race.repairRound)) : 0;
+  const maxRounds = Number.isFinite(race.maxRepairRounds) ? Math.max(0, Math.round(race.maxRepairRounds)) : 0;
+  if (race.stage !== 'done') {
+    return { kind: 'in_progress', rounds, maxRounds, label: S.repairInProgress(rounds), tone: 'accent' };
   }
-  if (sub?.presetId && BUILTIN_AUDIT_ROLE_PRESET_MAP.has(sub.presetId)) {
-    return BUILTIN_AUDIT_ROLE_PRESET_MAP.get(sub.presetId)!.name[lang];
+  if (outcome === 'overridden') {
+    return { kind: 'overridden', rounds, maxRounds, label: S.repairOverridden(rounds), tone: 'warn' };
   }
-  return sub?.label?.trim() || roleLabels[role] || fallback;
+  if (outcome === 'undelivered') {
+    return {
+      kind: 'undelivered',
+      rounds,
+      maxRounds,
+      label: S.repairUndelivered(rounds, maxRounds),
+      tone: 'err',
+    };
+  }
+  if (outcome === 'aborted') {
+    return { kind: 'aborted', rounds, maxRounds, label: S.repairAborted, tone: 'neutral' };
+  }
+  if (rounds <= 0) {
+    return { kind: 'clean_pass', rounds: 0, maxRounds, label: S.repairCleanPass, tone: 'ok' };
+  }
+  return { kind: 'fixed_pass', rounds, maxRounds, label: S.repairFixedPass(rounds), tone: 'ok' };
 }
 
 function buildAuditSection(
   race: RaceViewModel<string>,
-  mode: RaceWorkflowMode,
   outcome: RaceOutcome | undefined,
+  participatesInAuditing: boolean,
   S: BattleReportStrings,
   lang: BattleReportLang,
   privacy: BattleReportPrivacy,
-): BattleAuditSection {
+): { section: BattleAuditSection; repairRounds: BattleMarkdownRepairRound[] } {
   const auditors = activeAuditorRoles({
     roles: race.roles,
     eliminatedAuditors: race.eliminatedAuditors,
@@ -681,14 +712,16 @@ function buildAuditSection(
   const subAudits = race.audit?.subAudits;
 
   const votes: BattleAuditVoteView[] = auditors.flatMap<BattleAuditVoteView>((role) => {
-    const cfg = race.roles[role] ?? race.roles.auditor;
+    const cfg = race.roles[role];
     if (!cfg) return [];
     const engine = coerceEngineId(cfg.engine);
-    const modelName = resolveModelDisplay(race, role, engineLabel(engine), lang);
+    const engName = safeEngineLabel(engine);
+    const { modelName } = resolveCleanModel(race, role, engName, lang, privacy);
+    const displayIdentity = `${engName} · ${modelName}`;
     const sub = subAudits?.find((s) => s.role === role);
-    const label = resolveAuditorVoteLabel(race, role, roleLabels, sub, lang, S.roleAuditor);
+    const label = resolveAuditorVoteLabel(race, role, roleLabels, sub, lang, privacy, S.roleAuditor);
     if (sub?.fault) {
-      return [{ role, label, engine, modelName, status: 'fault' }];
+      return [{ role, label, engine, engineName: engName, modelName, displayIdentity, status: 'fault' }];
     }
     if (sub) {
       return [
@@ -696,22 +729,30 @@ function buildAuditSection(
           role,
           label,
           engine,
+          engineName: engName,
           modelName,
+          displayIdentity,
           status: sub.passed ? 'pass' : 'fail',
           issueCountText: sub.passed || sub.issues.length === 0 ? undefined : String(formatAuditIssueCount(sub)),
         },
       ];
     }
-    const singlePassed = race.audit?.passed ?? false;
+    // 仅有单路总结果（不存在 subAudits）且 race.audit 已产出时才回退；防止部分槽位未完成时误领其他审计员的失败票
+    if ((subAudits && subAudits.length > 0) || !race.audit) {
+      return [];
+    }
+    const singlePassed = race.audit.passed;
     return [
       {
         role,
         label,
         engine,
+        engineName: engName,
         modelName,
+        displayIdentity,
         status: singlePassed ? 'pass' : 'fail',
         issueCountText:
-          !singlePassed && race.audit && race.audit.issues.length > 0
+          !singlePassed && race.audit.issues.length > 0
             ? String(formatAuditIssueCount(race.audit))
             : undefined,
       },
@@ -719,188 +760,165 @@ function buildAuditSection(
   });
 
   const history = race.repairHistory ?? [];
-  const rawTimeline: BattleRepairStepView[] = [];
-  if (mode !== 'audit_repair' && mode !== 'plan_only') {
-    rawTimeline.push({
-      label: S.timelineBuild(filesChangedCount),
-      tone: 'neutral',
-    });
-  }
-
-  let totalCaughtIssues = 0;
+  const uniqueIssueKeys = new Set<string>();
+  const topIssueKeys = new Set<string>();
   let totalCaughtIssuesTruncated = false;
   const rawCaughtIssues: string[] = [];
-
-  history.forEach((round, idx) => {
-    const isFirst = idx === 0;
-    const isLast = idx === history.length - 1;
-    if (isFirst) {
-      totalCaughtIssues = round.trigger.issues.length;
-      totalCaughtIssuesTruncated = Boolean(round.trigger.issuesTruncated);
-      rawCaughtIssues.push(...round.trigger.issues);
+  const trackIssue = (raw: string): void => {
+    const key = raw.trim().toLowerCase();
+    if (!key) return;
+    uniqueIssueKeys.add(key);
+  };
+  const pushTopIssues = (items: readonly string[]): void => {
+    for (const item of items) {
+      const key = item.trim().toLowerCase();
+      if (!key || topIssueKeys.has(key)) continue;
+      topIssueKeys.add(key);
+      rawCaughtIssues.push(item);
     }
-    rawTimeline.push({
-      label: S.timelineAuditRound(round.round - 1),
-      sublabel: formatFailSublabel(round.trigger, S),
-      tone: 'err',
-    });
+  };
+
+  const repairRounds: BattleMarkdownRepairRound[] = history.map((round) => {
+    round.trigger.issues.forEach(trackIssue);
+    (round.outcome?.issues ?? []).forEach(trackIssue);
+    if (round.trigger.issuesTruncated || round.outcome?.issuesTruncated) {
+      totalCaughtIssuesTruncated = true;
+    }
+    if (rawCaughtIssues.length === 0) {
+      pushTopIssues(round.trigger.issues);
+    }
     const decKey: RaceRepairDecision | 'unverified' | 'running' =
       round.decision ?? (round.endedAt === undefined ? 'running' : 'unverified');
-    rawTimeline.push({
-      label: S.timelineRepairRound(round.round),
-      sublabel: S.timelineDecision[decKey],
-      tone: round.decision === 'reject_all' ? 'warn' : 'accent',
-    });
-    if (round.outcome && isLast) {
-      rawTimeline.push({
-        label: S.timelineAuditRound(round.round),
-        sublabel: round.outcome.passed ? S.auditPass : formatFailSublabel(round.outcome, S),
-        tone: round.outcome.passed ? 'ok' : 'err',
-      });
-    }
+    return {
+      round: round.round,
+      decisionLabel: S.timelineDecision[decKey],
+      triggerIssues: privacy.hideAuditDetails
+        ? []
+        : round.trigger.issues
+            .map((s) => sanitizePublicText(s, { redactPaths: privacy.redactPaths }))
+            .filter(Boolean),
+      triggerIssuesTruncated: Boolean(round.trigger.issuesTruncated),
+      outcomePassed: round.outcome?.passed,
+      outcomeIssues: privacy.hideAuditDetails
+        ? []
+        : (round.outcome?.issues ?? [])
+            .map((s) => sanitizePublicText(s, { redactPaths: privacy.redactPaths }))
+            .filter(Boolean),
+      outcomeIssuesTruncated: Boolean(round.outcome?.issuesTruncated),
+    };
   });
 
-  if (history.length === 0 && race.audit) {
-    if (!race.audit.passed) {
-      totalCaughtIssues = race.audit.issues.length;
-      totalCaughtIssuesTruncated = Boolean(race.audit.issuesTruncated);
-      rawCaughtIssues.push(...race.audit.issues);
+  if (race.audit && !race.audit.passed) {
+    race.audit.issues.forEach(trackIssue);
+    if (race.audit.issuesTruncated) totalCaughtIssuesTruncated = true;
+    if (rawCaughtIssues.length === 0) {
+      pushTopIssues(race.audit.issues);
     }
-    rawTimeline.push({
-      label: S.timelineAuditRound(0),
-      sublabel: race.audit.passed ? S.auditPass : formatFailSublabel(race.audit, S),
-      tone: race.audit.passed ? 'ok' : 'err',
-    });
+    const fillSubIssues = rawCaughtIssues.length === 0;
+    for (const sub of race.audit.subAudits ?? []) {
+      if (!sub.passed) {
+        sub.issues.forEach(trackIssue);
+        if (sub.issuesTruncated) totalCaughtIssuesTruncated = true;
+        if (fillSubIssues) {
+          pushTopIssues(sub.issues);
+        }
+      }
+    }
   }
+  const totalCaughtIssues = uniqueIssueKeys.size;
 
-  // 多轮修复（>5 步）折叠中间轮次，确保「起点 + 首轮 FAIL + 最终裁决」永不被裁掉！
-  let timeline = rawTimeline;
-  if (rawTimeline.length > 5 && history.length >= 2) {
-    const first = history[0]!;
-    const last = history[history.length - 1]!;
-    const compact: BattleRepairStepView[] = [];
-    if (mode !== 'audit_repair' && mode !== 'plan_only') {
-      compact.push({ label: S.timelineBuild(filesChangedCount), tone: 'neutral' });
-    }
-    compact.push({
-      label: S.timelineAuditRound(0),
-      sublabel: formatFailSublabel(first.trigger, S),
-      tone: 'err',
-    });
-    const lastDecKey: RaceRepairDecision | 'unverified' | 'running' =
-      last.decision ?? (last.endedAt === undefined ? 'running' : 'unverified');
-    compact.push({
-      label: S.timelineCollapsedRounds(history.length),
-      sublabel: S.timelineDecision[lastDecKey],
-      tone: last.decision === 'reject_all' ? 'warn' : 'accent',
-    });
-    if (last.outcome) {
-      compact.push({
-        label: S.timelineAuditRound(last.round),
-        sublabel: last.outcome.passed ? S.auditPass : formatFailSublabel(last.outcome, S),
-        tone: last.outcome.passed ? 'ok' : 'err',
-      });
-    }
-    timeline = compact;
-  }
+  const topIssues = privacy.hideAuditDetails
+    ? []
+    : rawCaughtIssues
+        .map((issue) => sanitizePublicText(issue, { redactPaths: privacy.redactPaths }))
+        .filter(Boolean);
+  const ran = participatesInAuditing && Boolean(race.audit || history.length > 0);
 
-  const sanitizedIssues = rawCaughtIssues
-    .map((issue) => sanitizePublicText(issue, { redactPaths: privacy.redactPaths, maxChars: 96 }))
-    .filter(Boolean);
-  const topIssues = privacy.hideAuditDetails ? [] : sanitizedIssues.slice(0, 3);
-  const ran = Boolean(race.audit || history.length > 0);
-
+  const safeRounds = Number.isFinite(race.repairRound) ? Math.max(0, Math.round(race.repairRound)) : 0;
+  const safeMaxRounds = Number.isFinite(race.maxRepairRounds) ? Math.max(0, Math.round(race.maxRepairRounds)) : 0;
   return {
-    ran,
-    passed: Boolean(race.audit?.passed),
-    overridden: outcome === 'overridden',
-    repairRounds: race.repairRound,
-    maxRepairRounds: race.maxRepairRounds,
-    filesChangedCount,
-    votes: ran ? votes : [],
-    timeline,
-    topIssues,
-    totalCaughtIssues,
-    totalCaughtIssuesTruncated,
-    issuesHiddenByPrivacy: Boolean(privacy.hideAuditDetails && totalCaughtIssues > 0),
+    section: {
+      ran,
+      passed: Boolean(race.audit?.passed),
+      overridden: outcome === 'overridden',
+      repairRounds: safeRounds,
+      maxRepairRounds: safeMaxRounds,
+      filesChangedCount,
+      votes: ran ? votes : [],
+      loop: resolveRepairLoopView(race, outcome, ran, S),
+      topIssues,
+      totalCaughtIssues,
+      totalCaughtIssuesTruncated,
+      issuesHiddenByPrivacy: Boolean(
+        privacy.hideAuditDetails && (totalCaughtIssues > 0 || totalCaughtIssuesTruncated),
+      ),
+    },
+    repairRounds,
   };
 }
 
-function buildFeatureTag(
-  stage: RaceViewModel<string>['stage'],
-  mode: RaceWorkflowMode,
-  outcome: RaceOutcome | undefined,
-  audit: BattleAuditSection,
-  provenance: ParsedProvenanceSummary | undefined,
-  totalCostUsd: number | undefined,
-  costText: string,
-  privacy: BattleReportPrivacy,
-  S: BattleReportStrings,
-): BattleFeatureTag | undefined {
-  // 进行中、中止与人工放行（verdict 已表达）不堆叠误导性或重复标签
-  if (stage !== 'done' || outcome === 'aborted' || outcome === 'overridden') return undefined;
-  if (outcome === 'undelivered') return { label: S.featureExhausted, tone: 'err' };
-
-  if (audit.ran && audit.passed && audit.repairRounds > 0 && audit.totalCaughtIssues > 0) {
-    const caught = audit.totalCaughtIssuesTruncated
-      ? `${audit.totalCaughtIssues}+`
-      : audit.totalCaughtIssues;
-    return {
-      label: S.featureCaughtFixed(caught, audit.repairRounds),
-      tone: 'ok',
-    };
+/** 对同 Agent + 同模型撞名选手做最小可读消歧（优先思考档位，其次 `#1/#2`），绝不使用 A/B/C。 */
+function applyRacerDisambiguation(racers: BattleRacerItem[]): void {
+  const groups = new Map<string, BattleRacerItem[]>();
+  for (const r of racers) {
+    const key = `${r.engine}::${r.modelName.toLowerCase()}`;
+    const bucket = groups.get(key) ?? [];
+    bucket.push(r);
+    groups.set(key, bucket);
   }
-  if (audit.ran && audit.passed && audit.votes.length >= 2 && audit.votes.every((v) => v.status === 'pass')) {
-    return { label: S.featureMultiAuditPass(audit.votes.length), tone: 'ok' };
-  }
-  if (provenance && provenance.segments.length >= 2) {
-    const [first, second] = provenance.segments;
-    if (first && second && first.pct <= 65 && second.pct >= 20) {
-      return {
-        label: S.featureBlended(
-          S.provenanceSource[first.source],
-          first.pct,
-          S.provenanceSource[second.source],
-          second.pct,
-        ),
-        tone: 'accent',
-      };
+  for (const bucket of groups.values()) {
+    if (bucket.length <= 1) continue;
+    const distinctEfforts = new Set(bucket.map((r) => r.effort ?? ''));
+    if (distinctEfforts.size === bucket.length && bucket.every((r) => Boolean(r.effort))) {
+      for (const r of bucket) {
+        r.disambiguator = r.effort;
+        r.displayIdentity = `${r.engineName} · ${r.modelName} (${r.effort})`;
+      }
+    } else {
+      bucket.forEach((r, idx) => {
+        r.disambiguator = `#${idx + 1}`;
+        r.displayIdentity = `${r.engineName} · ${r.modelName} #${idx + 1}`;
+      });
     }
   }
-  if (mode === 'plan_only' && !privacy.hideCost && totalCostUsd !== undefined && totalCostUsd > 0 && totalCostUsd <= 0.35) {
-    return { label: S.featureLowCostPlan(costText), tone: 'accent' };
-  }
-  if (audit.ran && audit.passed && audit.repairRounds === 0) {
-    return { label: S.featureCleanPass, tone: 'ok' };
-  }
-  return undefined;
 }
 
-function resolveOutcomeMetric(
-  stage: RaceViewModel<string>['stage'],
-  mode: RaceWorkflowMode,
-  outcome: RaceOutcome | undefined,
-  audit: BattleAuditSection,
-  finalPlanVersion: number,
-  provenancePoints: number | undefined,
-  S: BattleReportStrings,
-): [string, string] {
-  if (stage !== 'done') {
-    return S.outcomeInProgress(finalPlanVersion, audit.repairRounds);
+/** 将正文里的 `选手/方案 A-C` / `Racer/Plan A-C` 替换为真实模型名（跳过代码块与行内代码，零代号残留）。 */
+function replaceRacerAliases(
+  text: string,
+  racers: readonly BattleRacerItem[],
+): string {
+  if (!text || racers.length === 0) return text;
+  const modelCounts = new Map<string, number>();
+  for (const r of racers) {
+    const k = r.modelName.toLowerCase();
+    modelCounts.set(k, (modelCounts.get(k) ?? 0) + 1);
   }
-  if (outcome === 'overridden') {
-    return S.outcomeOverridden(audit.filesChangedCount, audit.repairRounds);
-  }
-  if (outcome === 'undelivered') {
-    return S.outcomeUndelivered(audit.repairRounds, audit.maxRepairRounds);
-  }
-  if (outcome === 'aborted') {
-    return S.outcomeAborted(audit.filesChangedCount);
-  }
-  if (mode === 'plan_only') {
-    return S.outcomeDeliveredPlan(finalPlanVersion, provenancePoints);
-  }
-  return S.outcomeDeliveredCode(audit.filesChangedCount, audit.repairRounds);
+  const labelFor = (role: RacerRole): string | undefined => {
+    const r = racers.find((x) => x.role === role);
+    if (!r) return undefined;
+    return (modelCounts.get(r.modelName.toLowerCase()) ?? 0) > 1 ? r.displayIdentity : r.modelName;
+  };
+  const aLabel = labelFor('racerA');
+  const bLabel = labelFor('racerB');
+  const cLabel = labelFor('racerC');
+  // 单遍替换全部 A/B/C 代号（避免某模型名含 "Plan B" 时发生级联误替），英文保持严格大写
+  const aliasRe =
+    /(?:(?:选手|方案)\s*([ABC])(?![A-Za-z0-9_])|\b(?:[Rr]acer|[Pp]lan)\s+([ABC])(?![A-Za-z0-9_]))/g;
+  const rewritePlainCaseSafe = (segment: string): string =>
+    segment.replace(aliasRe, (match, zhLetter?: string, enLetter?: string, offset = 0, src = '') => {
+      const letter = zhLetter ?? enLetter;
+      const label = letter === 'A' ? aLabel : letter === 'B' ? bLabel : letter === 'C' ? cLabel : undefined;
+      if (!label) return match;
+      const prev = offset > 0 ? src[offset - 1]! : '';
+      const next = offset + match.length < src.length ? src[offset + match.length]! : '';
+      const needLead = /[\u4e00-\u9fff]/.test(prev);
+      const needTrail = /[\u4e00-\u9fff]/.test(next);
+      return `${needLead ? ' ' : ''}${label}${needTrail ? ' ' : ''}`;
+    });
+
+  // 共享 CommonMark 围栏/行内代码扫描器，防止误改 `~~~` / 4 反引号代码块与行内代码
+  return mapOutsideMarkdownCode(text, rewritePlainCaseSafe);
 }
 
 /** 构造战报跨端权威视图模型（纯函数，无副作用）。 */
@@ -908,7 +926,8 @@ export function buildRaceBattleReportModel(
   race: RaceViewModel<string>,
   options: RaceBattleReportOptions,
 ): RaceBattleReportModel {
-  const { lang, currency, cnyRate, privacy, overrides } = options;
+  const { lang, currency, privacy, overrides, includeFinalPlan } = options;
+  const cnyRate = Number.isFinite(options.cnyRate) && options.cnyRate > 0 ? options.cnyRate : 7.2;
   const S = BATTLE_REPORT_STRINGS[lang];
   const mode = resolveRaceWorkflowMode(race.mode);
   const flowSpec = raceFlowSpec(mode);
@@ -917,17 +936,24 @@ export function buildRaceBattleReportModel(
   const hasRacerC = Boolean(race.roles.racerC);
 
   const defaultTitle =
-    sanitizePublicText(race.prompt, { redactPaths: privacy.redactPaths, maxChars: 72 }) || S.defaultUntitled;
+    sanitizePublicText(race.prompt, { redactPaths: privacy.redactPaths, maxChars: 140 }) || S.defaultUntitled;
   const rawOverrideTitle = overrides?.title?.trim();
   const title = rawOverrideTitle
-    ? sanitizePublicText(rawOverrideTitle, { redactPaths: privacy.redactPaths, maxChars: 80 }) || defaultTitle
+    ? sanitizePublicText(rawOverrideTitle, { redactPaths: privacy.redactPaths, maxChars: 140 }) || defaultTitle
     : defaultTitle;
+
+  const rawNote = overrides?.note?.trim();
+  const note = rawNote
+    ? sanitizePublicText(rawNote, { redactPaths: privacy.redactPaths, maxChars: 140 }) || undefined
+    : undefined;
 
   const primaryTarget = strategyTargetRacer(race.adoptStrategy);
   const isStrictAdopt = Boolean(race.adoptStrategy?.startsWith('adopt'));
 
   const racers: BattleRacerItem[] = [];
   const activeRacers: RacerRole[] = [];
+  const rawModelConfigs: BattleMarkdownRawModelEntry[] = [];
+
   if (flowSpec.participatesInPlanning) {
     for (const role of RACER_ROLES) {
       const cfg = race.roles[role];
@@ -935,35 +961,39 @@ export function buildRaceBattleReportModel(
       const eliminated = race.eliminated.includes(role);
       if (!eliminated) activeRacers.push(role);
       const engine = coerceEngineId(cfg.engine);
+      const engName = safeEngineLabel(engine);
+      const { modelName, rawModelId } = resolveCleanModel(race, role, engName, lang, privacy);
       const rv = race.roleViews[role];
       const durMs = resolveRoleTotalDurationMs(race, role);
       const totalTok = (rv?.inputTokens ?? 0) + (rv?.outputTokens ?? 0);
-      const isPrimaryWinner = !eliminated && primaryTarget === role;
+      const isWinner = !eliminated && primaryTarget === role;
       const costStr =
-        !privacy.hideCost && rv?.costUsd && rv.costUsd > 0
+        !privacy.hideCost && rv?.costUsd && Number.isFinite(rv.costUsd) && rv.costUsd > 0
           ? formatRaceStatsCost(rv.costUsd, rv.costPartial, currency, cnyRate)
           : undefined;
 
-      racers.push({
+      const item: BattleRacerItem = {
         role,
-        letter: racerLetter(role),
         engine,
-        engineName: engineLabel(engine),
-        modelName: resolveModelDisplay(race, role, engineLabel(engine), lang),
+        engineName: engName,
+        modelName,
+        rawModelId,
+        displayIdentity: `${engName} · ${modelName}`,
         effort: cfg.effort ? effortLabel(cfg.effort) : undefined,
-        isPrimaryWinner,
-        winnerTag: eliminated
-          ? S.tagEliminated
-          : isPrimaryWinner
-            ? isStrictAdopt
-              ? S.tagAdopted
-              : S.tagPrimaryFrame
-            : undefined,
+        isWinner,
+        statusTag: eliminated ? S.tagEliminated : isWinner ? S.tagWinner : S.tagPeer,
         eliminated,
         durationText: durMs > 0 ? fmtDurationPadded(durMs) : undefined,
         tokensText: totalTok > 0 ? fmtTokens(totalTok) : undefined,
         costText: costStr && costStr !== '—' ? costStr : undefined,
-      });
+      };
+      racers.push(item);
+    }
+    applyRacerDisambiguation(racers);
+    for (const r of racers) {
+      if (r.rawModelId) {
+        rawModelConfigs.push({ roleLabel: r.statusTag, engineName: r.engineName, rawModelId: r.rawModelId });
+      }
     }
   }
 
@@ -972,41 +1002,58 @@ export function buildRaceBattleReportModel(
     const pjCfg = race.roles.preJudge ?? race.roles.judge;
     if (pjCfg) {
       const eng = coerceEngineId(pjCfg.engine);
+      const engName = safeEngineLabel(eng);
       const sourceRole: RaceRole = race.roles.preJudge ? 'preJudge' : 'judge';
+      const { modelName, rawModelId } = resolveCleanModel(race, sourceRole, engName, lang, privacy);
       supportRoles.push({
         roleKey: 'preJudge',
         roleLabel: S.rolePreJudge,
         engine: eng,
-        engineName: engineLabel(eng),
-        modelName: resolveModelDisplay(race, sourceRole, engineLabel(eng), lang),
+        engineName: engName,
+        modelName,
+        rawModelId,
+        displayIdentity: `${engName} · ${modelName}`,
         effort: pjCfg.effort ? effortLabel(pjCfg.effort) : undefined,
       });
     }
   }
   if (flowSpec.participatesInPlanning && race.roles.judge) {
     const eng = coerceEngineId(race.roles.judge.engine);
+    const engName = safeEngineLabel(eng);
+    const { modelName, rawModelId } = resolveCleanModel(race, 'judge', engName, lang, privacy);
     supportRoles.push({
       roleKey: 'judge',
       roleLabel: S.roleJudge,
       engine: eng,
-      engineName: engineLabel(eng),
-      modelName: resolveModelDisplay(race, 'judge', engineLabel(eng), lang),
+      engineName: engName,
+      modelName,
+      rawModelId,
+      displayIdentity: `${engName} · ${modelName}`,
       effort: race.roles.judge.effort ? effortLabel(race.roles.judge.effort) : undefined,
     });
   }
-  // `audit_repair` 首轮审计即通过（从未启动过 builder）时跳过未上场执行者
+  const incompleteSnapshot = race.stage !== 'done' || outcome === 'aborted';
+  const builderActuallyRan =
+    race.repairRound > 0 ||
+    Boolean(race.sessions.builder) ||
+    Boolean(race.stats?.building && race.stats.building.durationMs > 0) ||
+    Boolean(race.roleViews.builder?.builderChangeSummary?.fileCount);
   const builderRanOrExpected =
     flowSpec.participatesInBuilding &&
     Boolean(race.roles.builder) &&
-    (mode !== 'audit_repair' || race.repairRound > 0 || Boolean(race.sessions.builder));
+    (mode === 'audit_repair' || incompleteSnapshot ? builderActuallyRan : true);
   if (builderRanOrExpected && race.roles.builder) {
     const eng = coerceEngineId(race.roles.builder.engine);
+    const engName = safeEngineLabel(eng);
+    const { modelName, rawModelId } = resolveCleanModel(race, 'builder', engName, lang, privacy);
     supportRoles.push({
       roleKey: 'builder',
       roleLabel: S.roleBuilder,
       engine: eng,
-      engineName: engineLabel(eng),
-      modelName: resolveModelDisplay(race, 'builder', engineLabel(eng), lang),
+      engineName: engName,
+      modelName,
+      rawModelId,
+      displayIdentity: `${engName} · ${modelName}`,
       effort: race.roles.builder.effort ? effortLabel(race.roles.builder.effort) : undefined,
     });
   }
@@ -1015,109 +1062,119 @@ export function buildRaceBattleReportModel(
     roles: race.roles,
     eliminatedAuditors: race.eliminatedAuditors,
   });
-  if (flowSpec.participatesInAuditing && auditors.length > 0) {
+  const auditorsActuallyRan =
+    Boolean(race.audit) ||
+    Boolean(race.repairHistory && race.repairHistory.length > 0) ||
+    auditors.some((r) => Boolean(race.sessions[r])) ||
+    Boolean(race.stats?.auditing && race.stats.auditing.durationMs > 0);
+  if (
+    flowSpec.participatesInAuditing &&
+    auditors.length > 0 &&
+    (!incompleteSnapshot || auditorsActuallyRan)
+  ) {
     const labels = resolveAuditRoleLabels(auditors, race.auditRoleBindings, lang);
     for (const audRole of auditors) {
       const audCfg = race.roles[audRole];
       if (!audCfg) continue;
       const eng = coerceEngineId(audCfg.engine);
+      const engName = safeEngineLabel(eng);
       const binding = race.auditRoleBindings?.[audRole];
+      const { modelName, rawModelId } = resolveCleanModel(race, audRole, engName, lang, privacy);
       const isDefaultGeneral =
-        auditors.length === 1 &&
-        (!binding || binding.presetId === DEFAULT_BUILTIN_AUDIT_PRESET_ID);
+        auditors.length === 1 && (!binding || binding.presetId === DEFAULT_BUILTIN_AUDIT_PRESET_ID);
       supportRoles.push({
         roleKey: 'auditor',
         roleLabel: S.roleAuditor,
         engine: eng,
-        engineName: engineLabel(eng),
-        modelName: resolveModelDisplay(race, audRole, engineLabel(eng), lang),
+        engineName: engName,
+        modelName,
+        rawModelId,
+        displayIdentity: `${engName} · ${modelName}`,
         effort: audCfg.effort ? effortLabel(audCfg.effort) : undefined,
-        detail: isDefaultGeneral ? undefined : labels[audRole],
+        detail: isDefaultGeneral
+          ? undefined
+          : sanitizePublicText(labels[audRole] ?? '', { redactPaths: privacy.redactPaths }) || undefined,
       });
     }
   }
-
-  const provenance = parseProvenanceTable(bodies?.finalPlan, { redactPaths: privacy.redactPaths });
-  const audit = buildAuditSection(race, mode, outcome, S, lang, privacy);
-
-  // 汇总高光看点：AI 初审摘要 → 交叉反驳/吸纳 → 裁判取舍 → 首轮审计抓坑
-  const rawHighlights: Array<{ id: string; kind: HighlightKind; tag: string; text: string }> = [];
-  if (race.preJudgeRecommendation?.summary?.trim()) {
-    const clean = sanitizePublicText(race.preJudgeRecommendation.summary, {
-      redactPaths: privacy.redactPaths,
-      maxChars: 110,
-    });
-    if (clean) {
-      rawHighlights.push({
-        id: 'preJudge:summary',
-        kind: 'preJudge',
-        tag: S.highlightPreJudge,
-        text: clean,
-      });
+  for (const sr of supportRoles) {
+    if (sr.rawModelId) {
+      const lbl = sr.detail ? `${sr.roleLabel} · ${sr.detail}` : sr.roleLabel;
+      rawModelConfigs.push({ roleLabel: lbl, engineName: sr.engineName, rawModelId: sr.rawModelId });
     }
   }
 
-  const rebuttalItems = parseRebuttalHighlights(bodies?.artifacts as RaceArtifacts | undefined, activeRacers, {
+  const racerIdentityByRole = new Map<RacerRole, string>();
+  for (const r of racers) {
+    racerIdentityByRole.set(r.role, r.displayIdentity);
+  }
+  const fallbackMissingRacer = !flowSpec.participatesInPlanning ? S.designSourceLabel.source : '—';
+  const provenanceLabels: Record<ProvenanceSourceKind, string> = {
+    racerA: racerIdentityByRole.get('racerA') ?? fallbackMissingRacer,
+    racerB: racerIdentityByRole.get('racerB') ?? fallbackMissingRacer,
+    racerC: racerIdentityByRole.get('racerC') ?? fallbackMissingRacer,
+    source: S.designSourceLabel.source,
+    consensus: S.designSourceLabel.consensus,
+    judge: S.designSourceLabel.judge,
+    user: S.designSourceLabel.user,
+  };
+
+  // 全量解析供 Markdown 详报消费（不截断 110 字、不限制条数，并把正文内 A/B/C 替换为真实模型名）
+  const rawProvenance = parseProvenanceTable(bodies?.finalPlan, {
     redactPaths: privacy.redactPaths,
-    maxRebuttals: 4,
-    maxAdopts: 2,
+    fullText: true,
   });
-  for (const item of rebuttalItems) {
-    const actorL = item.actor ? racerLetter(item.actor) : '';
-    const targetL = item.target ? racerLetter(item.target) : undefined;
-    rawHighlights.push({
-      id: item.id,
-      kind: item.kind,
-      tag:
-        item.kind === 'rebuttal'
-          ? S.highlightRebuttal(actorL, targetL)
-          : S.highlightAdopt(actorL, targetL),
-      text: item.text,
-    });
-  }
-
-  const tradeoffItems = parseTradeoffHighlights(bodies?.finalPlan, {
+  const provenance: ParsedProvenanceSummary | undefined = rawProvenance
+    ? {
+        ...rawProvenance,
+        rows: rawProvenance.rows.map((row) => ({
+          ...row,
+          point: replaceRacerAliases(row.point, racers),
+          note: replaceRacerAliases(row.note, racers),
+        })),
+      }
+    : undefined;
+  const fullCritiques = parseRebuttalHighlights(bodies?.artifacts as RaceArtifacts | undefined, activeRacers, {
     redactPaths: privacy.redactPaths,
-    maxItems: 2,
+    fullText: true,
   });
-  for (const item of tradeoffItems) {
-    rawHighlights.push({
-      id: item.id,
-      kind: item.kind,
-      tag: S.highlightTradeoff,
-      text: item.text,
-    });
-  }
-
-  if (!privacy.hideAuditDetails && audit.topIssues.length > 0) {
-    audit.topIssues.slice(0, 2).forEach((issue, idx) => {
-      rawHighlights.push({
-        id: `audit:issue:${idx}`,
-        kind: 'audit',
-        tag: S.highlightAudit,
-        text: issue,
-      });
-    });
-  }
-
-  const hiddenSet = new Set(overrides?.hiddenHighlightIds ?? []);
-  const customMap = overrides?.customHighlights ?? {};
-  const highlights: BattleHighlightView[] = rawHighlights.map((h) => {
-    const custom = customMap[h.id]?.trim();
-    return {
-      ...h,
-      text: custom
-        ? sanitizePublicText(custom, { redactPaths: privacy.redactPaths, maxChars: 120 }) || h.text
-        : h.text,
-      visible: !hiddenSet.has(h.id),
+  const rebuttals: BattleMarkdownCritiqueItem[] = [];
+  const adopts: BattleMarkdownCritiqueItem[] = [];
+  for (const item of fullCritiques) {
+    const actorLabel = item.actor ? (racerIdentityByRole.get(item.actor) ?? '') : '';
+    if (!actorLabel) continue;
+    const targetLabel = item.target ? racerIdentityByRole.get(item.target) : undefined;
+    const entry: BattleMarkdownCritiqueItem = {
+      kind: item.kind === 'adopt' ? 'adopt' : 'rebuttal',
+      actorLabel,
+      targetLabel,
+      text: replaceRacerAliases(item.text, racers),
     };
-  });
-  const visibleHighlights = highlights.filter((h) => h.visible);
+    if (entry.kind === 'adopt') adopts.push(entry);
+    else rebuttals.push(entry);
+  }
+  const tradeoffs = parseTradeoffHighlights(bodies?.finalPlan, {
+    redactPaths: privacy.redactPaths,
+    fullText: true,
+  }).map((t) => replaceRacerAliases(t.text, racers));
+
+  const { section: audit, repairRounds } = buildAuditSection(
+    race,
+    outcome,
+    flowSpec.participatesInAuditing,
+    S,
+    lang,
+    privacy,
+  );
 
   // 统计账单（复用 @shared/race.resolveRaceStats，进行中赛马同步计入 stageClock.elapsedMs）
-  const liveElapsedMs = race.stage !== 'done' ? Math.max(0, race.stageClock.elapsedMs) : 0;
+  const liveElapsedMs =
+    race.stage !== 'done' && Number.isFinite(race.stageClock.elapsedMs)
+      ? Math.max(0, race.stageClock.elapsedMs)
+      : 0;
   const resolvedStats = resolveRaceStats(race, liveElapsedMs);
-  const totalDurMs = resolvedStats?.total.durationMs ?? 0;
+  const rawTotalDurMs = resolvedStats?.total.durationMs ?? 0;
+  const totalDurMs = Number.isFinite(rawTotalDurMs) && rawTotalDurMs > 0 ? rawTotalDurMs : 0;
   const totalIn = resolvedStats?.total.inputTokens ?? 0;
   const totalOut = resolvedStats?.total.outputTokens ?? 0;
   const totalCached = resolvedStats?.total.cachedTokens ?? 0;
@@ -1136,63 +1193,54 @@ export function buildRaceBattleReportModel(
       ? fmtCost(costUsd, altCurrency, cnyRate)
       : undefined;
   const secondaryCostText = rawAltCost
-    ? rawAltCost.startsWith('<')
-      ? `≈ ${rawAltCost}`
-      : `≈ ${costPartial ? '≥' : ''}${rawAltCost}`
-    : !privacy.hideCost
+    ? costPartial && !rawAltCost.startsWith('<')
+      ? `≈ ≥${rawAltCost}`
+      : `≈ ${rawAltCost}`
+    : !privacy.hideCost && totalTok > 0
       ? S.kpiCostUnpricedSub
       : undefined;
 
-  const stages: BattleStageLedgerRow[] = (resolvedStats?.rows ?? []).map((row) => ({
-    stage: row.stage,
-    label: S.stageLabel(row.stage, hasRacerC),
-    durationMs: row.durationMs,
-    durationText: fmtDurationPadded(row.durationMs),
-    sharePct:
-      row.durationMs > 0 && totalDurMs > 0
-        ? Math.max(4, Math.round((row.durationMs / totalDurMs) * 100))
-        : 0,
-    inputTokensText: row.settled ? fmtTokens(row.stats.inputTokens) : '—',
-    outputTokensText: row.settled ? fmtTokens(row.stats.outputTokens) : '—',
-    costText: privacy.hideCost
-      ? '—'
-      : row.settled
-        ? formatRaceStatsCost(row.stats.costUsd, row.stats.costPartial, currency, cnyRate)
-        : '—',
-    settled: row.settled,
-  }));
+  const stages: BattleStageLedgerRow[] = (resolvedStats?.rows ?? []).map((row) => {
+    const safeDur = Number.isFinite(row.durationMs) && row.durationMs > 0 ? row.durationMs : 0;
+    return {
+      stage: row.stage,
+      label: S.stageLabel(row.stage, hasRacerC),
+      durationMs: safeDur,
+      durationText: fmtDurationPadded(safeDur),
+      inputTokensText: row.settled ? fmtTokens(row.stats.inputTokens) : '—',
+      outputTokensText: row.settled ? fmtTokens(row.stats.outputTokens) : '—',
+      costText: privacy.hideCost
+        ? '—'
+        : row.settled
+          ? formatRaceStatsCost(row.stats.costUsd, row.stats.costPartial, currency, cnyRate)
+          : '—',
+      settled: row.settled,
+    };
+  });
 
-  const [outcomeMetricValue, outcomeMetricSub] = resolveOutcomeMetric(
-    race.stage,
-    mode,
-    outcome,
-    audit,
-    race.finalPlanVersion,
-    provenance?.totalPoints,
-    S,
-  );
-
-  // 紧凑 Token 明细：确保 ↑上行、↓下行 与 缓存命中率 在 4 格 KPI 卡片内永不截断
   const tokenBreakdownText =
     totalTok > 0
       ? `↑${fmtTokens(totalIn)} · ↓${fmtTokens(totalOut)}${cacheHitPct ? ` · ${S.cacheCompact(cacheHitPct)}` : ''}`
       : '—';
 
-  const adoptSummary = race.adoptStrategy ? S.adoptLabels[race.adoptStrategy] : undefined;
-  const verdict = resolveVerdict(race, mode, outcome, S);
-  const featureTag = buildFeatureTag(
-    race.stage,
-    mode,
-    outcome,
-    audit,
-    provenance,
-    costUsd,
-    primaryCostText,
-    privacy,
-    S,
-  );
+  const winner = racers.find((r) => r.isWinner);
+  const adoptSummary = (() => {
+    if (!race.adoptStrategy) return undefined;
+    if (race.adoptStrategy === 'adoptSource') return S.adoptSourceDirect;
+    if (race.adoptStrategy === 'preferSource') return S.adoptSourceBlend;
+    if (!winner) return undefined;
+    return isStrictAdopt ? S.adoptDirect(winner.displayIdentity) : S.adoptBlend(winner.displayIdentity);
+  })();
 
+  const verdict = resolveVerdict(race, mode, outcome, S);
   const dateTs = options.nowMs ?? (race.updatedAt || race.createdAt || Date.now());
+  const finalPlanMarkdown =
+    includeFinalPlan && bodies?.finalPlan?.trim()
+      ? replaceRacerAliases(
+          sanitizePublicBlock(bodies.finalPlan, { redactPaths: privacy.redactPaths }),
+          racers,
+        )
+      : undefined;
 
   return {
     raceId: race.id,
@@ -1202,16 +1250,14 @@ export function buildRaceBattleReportModel(
     dateLabel: formatDateLabel(dateTs),
     title,
     defaultTitle,
+    note,
     hasSourcePlan: Boolean(race.hasSourcePlan),
     outcome,
     verdict,
-    featureTag,
+    winner,
     adoptSummary,
     racers,
     supportRoles,
-    provenance,
-    highlights,
-    visibleHighlights,
     audit,
     telemetry: {
       totalDurationText: totalDurMs > 0 ? fmtDurationPadded(totalDurMs) : '—',
@@ -1222,11 +1268,18 @@ export function buildRaceBattleReportModel(
       secondaryCostText,
       costPartial,
       costHidden: privacy.hideCost,
-      outcomeMetricValue,
-      outcomeMetricSub,
-      outcomeMetricIsProse: true,
+      filesChangedCount: mode === 'plan_only' || !builderRanOrExpected ? undefined : audit.filesChangedCount,
       stages,
     },
-    finalPlanVersion: race.finalPlanVersion,
+    markdownDetails: {
+      provenance,
+      provenanceLabels,
+      rebuttals,
+      adopts,
+      tradeoffs,
+      repairRounds,
+      finalPlanMarkdown,
+      rawModelConfigs,
+    },
   };
 }
