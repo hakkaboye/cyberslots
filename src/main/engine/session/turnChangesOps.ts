@@ -7,6 +7,7 @@
 import {
   isValidTurnChangesMessageId,
   type TurnChangesResult,
+  type TurnChangesSummaryResult,
   type TurnFileDiffResult,
 } from '@shared/turnChanges';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
@@ -18,7 +19,7 @@ import type { LiveSession } from './sessionTypes';
 
 export interface TurnChangesOpsHost {
   readonly sessions: Map<string, LiveSession>;
-  readonly changes: Partial<Pick<ChangeTracker, 'turnChanges' | 'turnFileDiff'>>;
+  readonly changes: Partial<Pick<ChangeTracker, 'turnChanges' | 'turnChangesSummary' | 'turnFileDiff'>>;
   readonly messageStore: Partial<Pick<MessageStore, 'getHydratedSync' | 'getHydratedAsync'>>;
   effectiveWorkspaceRoots: (meta: SessionMeta) => string[];
   getMessages?: (sessionId: string) => readonly UnifiedMessage[];
@@ -83,6 +84,15 @@ export async function runSessionTurnChanges(
   return host.changes.turnChanges(sessionId, meta.cwd, messageId, () =>
     resolveMessageCreatedAt(host, sessionId, messageId),
   );
+}
+
+export async function runSessionTurnChangesSummary(
+  host: TurnChangesOpsHost,
+  sessionId: string,
+): Promise<TurnChangesSummaryResult> {
+  const meta = host.sessions.get(sessionId)?.meta;
+  if (!isTurnChangesEligible(meta) || !host.changes.turnChangesSummary) return { messageIds: [] };
+  return host.changes.turnChangesSummary(sessionId, meta.cwd);
 }
 
 export async function runSessionTurnFileDiff(

@@ -72,7 +72,7 @@ import { app } from 'electron';
 
 import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
-import type { TurnChangesResult, TurnFileDiffResult } from '@shared/turnChanges';
+import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from '@shared/turnChanges';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import * as fallback from './changeTrackerFallback';
@@ -160,6 +160,7 @@ import {
 import { applySettledOpaqueWrite, runTurnEndScan, type TurnScanHost } from './changeTrackerTurnScan';
 import {
   runTurnChangesQuery,
+  runTurnChangesSummary,
   runTurnFileDiff,
   type MessageCreatedAtResolver,
   type TurnChangesHost,
@@ -1382,6 +1383,11 @@ export class ChangeTracker {
     resolveCreatedAt?: MessageCreatedAtResolver,
   ): Promise<TurnChangesResult> {
     return runTurnChangesQuery(this.turnChangesHost(), sessionId, root, messageId, resolveCreatedAt);
+  }
+
+  /** 只读批量返回本会话内「已落账且存在非 netNoop 文件变更」的提问 messageId 列表（零 git subprocess）。 */
+  async turnChangesSummary(sessionId: string, root: string): Promise<TurnChangesSummaryResult> {
+    return runTurnChangesSummary(this.turnChangesHost(), sessionId, root);
   }
 
   /** 只读读取某次提问对应物理回合中单文件的 `before → after` 快照正文。 */

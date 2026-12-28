@@ -48,4 +48,17 @@ describe('mobileTurnChanges', () => {
     expect(activeTurnDiffFor({ sessionId: 's1', messageId: 'm1', path: '/a' }, 's2')).toBeNull();
     expect(activeTurnDiffFor(null, 's1')).toBeNull();
   });
+
+  it('filters turn prompt ids to only turns present in changedPromptIds', () => {
+    const win: MessageWindow = {
+      sessionId: 's1',
+      total: 4,
+      start: 0,
+      items: [u('u1', 1, 2000), te('te1', 1, 2500), u('u2', 2, 3000), te('te2', 2, 3500)],
+    };
+    expect(resolveMobileTurnPromptIds(baseSession, win, new Set()).size).toBe(0);
+    expect([...resolveMobileTurnPromptIds(baseSession, win, new Set(['u2'])).entries()]).toEqual([
+      ['te2', 'u2'],
+    ]);
+  });
 });

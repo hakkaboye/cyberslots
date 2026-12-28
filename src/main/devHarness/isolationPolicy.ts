@@ -739,6 +739,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.sessionUndo,
     IPC.sessionUndoPreview,
     IPC.sessionTurnChanges,
+    IPC.sessionTurnChangesSummary,
     IPC.sessionTurnFileDiff,
   ]);
   if (ownedSessionChannels.has(channel)) {
@@ -1140,6 +1141,7 @@ export function assertHarnessRpcAllowed(
     'session.enqueue',
     'session.changesList',
     'session.turnChanges',
+    'session.turnChangesSummary',
     'session.turnFileDiff',
     'screencast.activity',
   ]);

@@ -75,6 +75,7 @@ import { openMobileLinkedSession } from '../components/sessionLink/mobileSession
 import { SessionLinkLoopPill, useMobileSessionLinkLoopVisible } from '../components/SessionLinkLoopPill';
 import { useMobileSessionLinkStore } from '../store/sessionLinkStore';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import type { TurnChangesSummaryResult } from '@shared/turnChanges';
 import { buildTurnConclusions } from '@shared/turnFold';
 import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import { normalizeEngineId, planModeSupported, engineLabel, type EngineId } from '@shared/types';
@@ -1533,7 +1534,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const turnTexts = useTurnTexts(messages);
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
-  const turnPromptIds = useMobileTurnPromptIds(session, msgWindow);
+  const fetchTurnChangesSummary = useCallback(
+    (sid: string) =>
+      client.call<TurnChangesSummaryResult | null>('session.turnChangesSummary', { sessionId: sid }, 15_000),
+    [],
+  );
+  const turnPromptIds = useMobileTurnPromptIds(
+    session,
+    msgWindow,
+    changesExternalTick,
+    connState === 'ready' ? fetchTurnChangesSummary : undefined,
+  );
   const [turnDiffTarget, setTurnDiffTarget] = useState<MobileTurnDiffTarget | null>(null);
   const handleOpenTurnChangeDiff = useCallback(
     (target: { messageId: string; path: string }) => setTurnDiffTarget({ sessionId, ...target }),

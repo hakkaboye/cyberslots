@@ -38,6 +38,7 @@ import {
   isValidTurnChangesMessageId,
   TURN_FILE_DIFF_REMOTE_MAX_BYTES,
   type TurnChangesResult,
+  type TurnChangesSummaryResult,
   type TurnFileDiffResult,
 } from '@shared/turnChanges';
 import { capRemoteDiffText, DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveRemoteSessionPath, resolveSessionFs, sessionRootsOf } from './remoteFs';
@@ -434,9 +435,8 @@ export async function sessionChangesDiff(host: RpcWorktreeFsHost, params: Record
     return { path: d.path, before, after, ...(before !== d.before || after !== d.after ? { truncated: true } : {}) };
   }
 
-/** session.turnChanges：只读查询某次提问对应首个已落账物理回合的文件变更清单（支持已归档 work 会话回查）。 */
-export async function sessionTurnChanges(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<TurnChangesResult> {
-  const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
+function requireTurnChangesWorkSession(host: RpcWorktreeFsHost, sessionId: unknown) {
+  const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, sessionId);
   if (
     meta.sidechat === true ||
     meta.chatMode !== 'work' ||
@@ -445,21 +445,28 @@ export async function sessionTurnChanges(host: RpcWorktreeFsHost, params: Record
   ) {
     throw new RemoteError(4004, 'session not found');
   }
+  return meta;
+}
+
+/** session.turnChanges：只读查询某次提问对应首个已落账物理回合的文件变更清单（支持已归档 work 会话回查）。 */
+export async function sessionTurnChanges(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<TurnChangesResult> {
+  const meta = requireTurnChangesWorkSession(host, params.sessionId);
   if (!isValidTurnChangesMessageId(params.messageId)) throw new RemoteError(-32602, 'invalid_params: messageId');
   return host.deps.sessions.turnChanges(meta.id, params.messageId);
 }
 
+/** session.turnChangesSummary：只读批量返回本会话内确有非 netNoop 文件变更的提问 messageId（支持已归档 work 会话回查）。 */
+export async function sessionTurnChangesSummary(
+  host: RpcWorktreeFsHost,
+  params: Record<string, unknown>,
+): Promise<TurnChangesSummaryResult> {
+  const meta = requireTurnChangesWorkSession(host, params.sessionId);
+  return host.deps.sessions.turnChangesSummary(meta.id);
+}
+
 /** session.turnFileDiff：只读读取某次提问对应物理回合中单文件的 before → after 快照（128 KiB UTF-8/侧截断）。 */
 export async function sessionTurnFileDiff(host: RpcWorktreeFsHost, params: Record<string, unknown>): Promise<TurnFileDiffResult> {
-  const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
-  if (
-    meta.sidechat === true ||
-    meta.chatMode !== 'work' ||
-    meta.derivedKind === 'xagent' ||
-    meta.derivedKind === 'raceRole'
-  ) {
-    throw new RemoteError(4004, 'session not found');
-  }
+  const meta = requireTurnChangesWorkSession(host, params.sessionId);
   if (!isValidTurnChangesMessageId(params.messageId)) throw new RemoteError(-32602, 'invalid_params: messageId');
   const raw = str(params.path, 'path', 1024);
   const { target } = resolveSessionFs(meta, raw);

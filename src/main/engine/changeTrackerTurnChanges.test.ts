@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   resolveTurnWindow,
   runTurnChangesQuery,
+  runTurnChangesSummary,
   runTurnFileDiff,
   type TurnChangesHost,
 } from './changeTrackerTurnChanges';
@@ -272,5 +273,100 @@ describe('changeTrackerTurnChanges', () => {
       ]),
     });
     expect((await resolveTurnWindow(host, 's1', '/repo', s, 'm-qa')).status).toBe('no-record');
+  });
+
+  it('summarizes only marks with non-netNoop recorded file changes and respects destructive refusal', async () => {
+    const s = makeState({
+      marks: [
+        { messageId: 'm-qa', hash: T1, ts: 1000, turnSeq: 1 },
+        { messageId: 'm-noop', hash: T1, ts: 2000, turnSeq: 2 },
+        { messageId: 'm-edit', hash: T1, ts: 3000, turnSeq: 3 },
+        { messageId: 'm-edit', hash: T1, ts: 3001, turnSeq: 3 },
+        { messageId: 'm-mixed', hash: T1, ts: 4000, turnSeq: 4 },
+        { messageId: 'm-legacy', hash: T1, ts: 5000 },
+        { messageId: 'm-empty-stats', hash: T1, ts: 6000, turnSeq: 6 },
+      ],
+      turns: [
+        {
+          before: T1,
+          after: T2,
+          files: ['tmp.ts'],
+          turnSeq: 2,
+          ts: 2100,
+          stats: { 'tmp.ts': { adds: 5, dels: 0, status: 'added', afterHash: 'h1', tier: 'E2' } },
+        },
+        {
+          before: T2,
+          after: T1,
+          files: ['tmp.ts'],
+          turnSeq: 2,
+          ts: 2200,
+          stats: { 'tmp.ts': { adds: 0, dels: 5, status: 'deleted', afterHash: null, tier: 'E2' } },
+        },
+        {
+          before: T1,
+          after: T2,
+          files: ['a.ts'],
+          turnSeq: 3,
+          ts: 3100,
+          stats: { 'a.ts': { adds: 2, dels: 1, status: 'modified', afterHash: 'h2', tier: 'E2' } },
+        },
+        {
+          before: T1,
+          after: T2,
+          files: ['tmp2.ts', 'b.ts'],
+          turnSeq: 4,
+          ts: 4100,
+          stats: {
+            'tmp2.ts': { adds: 1, dels: 0, status: 'added', afterHash: 'h3', tier: 'E2' },
+            'b.ts': { adds: 1, dels: 0, status: 'modified', afterHash: 'h4', tier: 'E2' },
+          },
+        },
+        {
+          before: T2,
+          after: T1,
+          files: ['tmp2.ts'],
+          turnSeq: 4,
+          ts: 4200,
+          stats: { 'tmp2.ts': { adds: 0, dels: 1, status: 'deleted', afterHash: null, tier: 'E2' } },
+        },
+        {
+          before: T1,
+          after: T2,
+          files: ['legacy.ts'],
+          ts: 5200,
+        },
+        {
+          before: T1,
+          after: T2,
+          files: [],
+          turnSeq: 6,
+          ts: 6100,
+          stats: {},
+        },
+      ],
+    });
+    const host = makeHost(s);
+    expect(await runTurnChangesSummary(host, 's1', '/repo')).toEqual({
+      messageIds: ['m-edit', 'm-mixed', 'm-legacy'],
+    });
+
+    const disabledHost = makeHost(s, {
+      shadowCheckForRoot: () => ({
+        refusal: { reason: 'too-large', path: '/repo', measured: 999, limit: 100 } as never,
+        unavailable: true,
+      }),
+    });
+    expect(await runTurnChangesSummary(disabledHost, 's1', '/repo')).toEqual({ messageIds: [] });
+
+    const transientHost = makeHost(s, {
+      shadowCheckForRoot: () => ({
+        refusal: { reason: 'spawn-failed', path: '/repo' } as never,
+        unavailable: true,
+      }),
+    });
+    expect(await runTurnChangesSummary(transientHost, 's1', '/repo')).toEqual({
+      messageIds: ['m-edit', 'm-mixed', 'm-legacy'],
+    });
   });
 });

@@ -33,6 +33,7 @@ export function createWorktreeRoutes(worktreeFsHost: () => worktreeFsHandlers.Rp
     'session.changesList': (params, ctx) => worktreeFsHandlers.sessionChangesList(worktreeFsHost(), params, ctx),
     'session.changesDiff': (params) => worktreeFsHandlers.sessionChangesDiff(worktreeFsHost(), params),
     'session.turnChanges': (params) => worktreeFsHandlers.sessionTurnChanges(worktreeFsHost(), params),
+    'session.turnChangesSummary': (params) => worktreeFsHandlers.sessionTurnChangesSummary(worktreeFsHost(), params),
     'session.turnFileDiff': (params) => worktreeFsHandlers.sessionTurnFileDiff(worktreeFsHost(), params),
     'session.undoPreview': (params) => worktreeFsHandlers.sessionUndoPreview(worktreeFsHost(), params),
     'session.undo': (params) => worktreeFsHandlers.sessionUndo(worktreeFsHost(), params),

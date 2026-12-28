@@ -66,6 +66,10 @@ export interface TurnChangesResult {
   degradedReason?: TurnChangesDegradedReason;
 }
 
+export interface TurnChangesSummaryResult {
+  messageIds: string[];
+}
+
 export interface TurnFileDiffResult {
   path: string;
   before: string | null;
@@ -143,4 +147,39 @@ export function isValidTurnChangesMessageId(value: unknown): value is string {
     value.trim().length > 0 &&
     value.length <= TURN_CHANGES_MESSAGE_ID_MAX_LEN
   );
+}
+
+/** 防御式归一化 `sessionTurnChangesSummary` 载荷为有效 `messageId` 集合。 */
+export function normalizeTurnChangesSummaryResult(raw: unknown): Set<string> {
+  const out = new Set<string>();
+  if (!raw || typeof raw !== 'object') return out;
+  const ids = (raw as { messageIds?: unknown }).messageIds;
+  if (!Array.isArray(ids)) return out;
+  for (const id of ids) {
+    if (isValidTurnChangesMessageId(id)) out.add(id);
+  }
+  return out;
+}
+
+/** 仅保留在 `changedIds` 中确有文件变更记录的 `turn_end.id → promptMessageId` 映射。 */
+export function filterTurnPromptIds(
+  turnPromptIds: Map<string, string>,
+  changedIds: ReadonlySet<string>,
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (turnPromptIds.size === 0 || changedIds.size === 0) return out;
+  for (const [turnEndId, promptId] of turnPromptIds) {
+    if (changedIds.has(promptId)) out.set(turnEndId, promptId);
+  }
+  return out;
+}
+
+/** 按内容比较两个字符串集合，供双端保持引用稳定。 */
+export function stringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
 }

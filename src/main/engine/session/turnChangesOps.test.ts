@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { runSessionTurnChanges, runSessionTurnFileDiff, type TurnChangesOpsHost } from './turnChangesOps';
+import {
+  runSessionTurnChanges,
+  runSessionTurnChangesSummary,
+  runSessionTurnFileDiff,
+  type TurnChangesOpsHost,
+} from './turnChangesOps';
 import type { SessionMeta } from '@shared/types';
 import type { LiveSession } from './sessionTypes';
 
@@ -25,6 +30,7 @@ function makeMeta(partial: Partial<SessionMeta> = {}): SessionMeta {
 function makeHost(meta: SessionMeta | undefined): {
   host: TurnChangesOpsHost;
   turnChanges: ReturnType<typeof vi.fn>;
+  turnChangesSummary: ReturnType<typeof vi.fn>;
   turnFileDiff: ReturnType<typeof vi.fn>;
 } {
   const turnChanges = vi.fn(async (_sid: string, _root: string, messageId: string) => ({
@@ -34,6 +40,7 @@ function makeHost(meta: SessionMeta | undefined): {
     totalAdds: 0,
     totalDels: 0,
   }));
+  const turnChangesSummary = vi.fn(async () => ({ messageIds: ['m1'] }));
   const turnFileDiff = vi.fn(async (_sid: string, _root: string, _messageId: string, absPath: string) => ({
     path: absPath,
     before: 'a',
@@ -44,11 +51,12 @@ function makeHost(meta: SessionMeta | undefined): {
   return {
     host: {
       sessions,
-      changes: { turnChanges, turnFileDiff },
+      changes: { turnChanges, turnChangesSummary, turnFileDiff },
       messageStore: {},
       effectiveWorkspaceRoots: (m) => [m.cwd],
     },
     turnChanges,
+    turnChangesSummary,
     turnFileDiff,
   };
 }
@@ -63,10 +71,12 @@ describe('turnChangesOps', () => {
       makeMeta({ derivedKind: 'raceRole' }),
       makeMeta({ cwd: '' }),
     ]) {
-      const { host, turnChanges, turnFileDiff } = makeHost(meta);
+      const { host, turnChanges, turnChangesSummary, turnFileDiff } = makeHost(meta);
       expect((await runSessionTurnChanges(host, meta.id, 'm1')).status).toBe('no-snapshot');
+      expect(await runSessionTurnChangesSummary(host, meta.id)).toEqual({ messageIds: [] });
       expect((await runSessionTurnFileDiff(host, meta.id, 'm1', '/repo/a.ts')).missing).toBe('no-snapshot');
       expect(turnChanges).not.toHaveBeenCalled();
+      expect(turnChangesSummary).not.toHaveBeenCalled();
       expect(turnFileDiff).not.toHaveBeenCalled();
     }
   });
@@ -81,5 +91,6 @@ describe('turnChangesOps', () => {
     const ok = await runSessionTurnFileDiff(host, 's1', 'm1', '/repo/src/a.ts');
     expect(ok).toEqual({ path: '/repo/src/a.ts', before: 'a', after: 'b' });
     expect(turnFileDiff).toHaveBeenCalledTimes(1);
+    expect(await runSessionTurnChangesSummary(host, 's1')).toEqual({ messageIds: ['m1'] });
   });
 });

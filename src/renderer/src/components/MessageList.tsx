@@ -21,7 +21,7 @@ import { isPinnableQuestion } from '@shared/questionPin';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { toolGroupSummary } from '@shared/turnFold';
-import { buildTurnPromptIds } from '@shared/turnChanges';
+import { buildTurnPromptIds, filterTurnPromptIds } from '@shared/turnChanges';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import {
   resolveWorkedExpansionId,
@@ -38,6 +38,7 @@ import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { ActivityPreview, ActivityWindow } from './stream/ActivityWindow';
 import { ToolImages } from './stream/leaves/ToolImages';
 import { ToolRow } from './stream/ToolRow';
+import { useTurnChangedPromptIds } from '../hooks/useTurnChangedPromptIds';
 import { SessionCwdContext, StreamFoldContext, useFoldDefaults } from './stream/StreamFoldContext';
 import {
   EngineLabelsContext,
@@ -288,10 +289,16 @@ function MessageList({
   }, [streamResult]);
   const items = streamResult.items;
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
-  const turnPromptIds = useMemo(
+  const rawTurnPromptIds = useMemo(
     () => (allowTurnChanges ? buildTurnPromptIds(messages, sessionCreatedAt) : undefined),
     [allowTurnChanges, messages, sessionCreatedAt],
   );
+  const changedPromptIds = useTurnChangedPromptIds(sessionId, allowTurnChanges);
+  const turnPromptIds = useMemo(() => {
+    if (!rawTurnPromptIds || changedPromptIds.size === 0) return undefined;
+    const filtered = filterTurnPromptIds(rawTurnPromptIds, changedPromptIds);
+    return filtered.size > 0 ? filtered : undefined;
+  }, [rawTurnPromptIds, changedPromptIds]);
   const preSwitchErrorIds = useMemo(() => collectPreSwitchErrorIds(messages), [messages]);
   // 单回合过程指标：逐 id 值相等复用旧对象引用，ref 回写移至提交后 useLayoutEffect（契约 856）。
   const prevTurnMetricsRef = useRef<Map<string, TurnMetrics>>(new Map());

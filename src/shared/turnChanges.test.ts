@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildTurnPromptIds,
+  filterTurnPromptIds,
   isValidTurnChangesMessageId,
+  normalizeTurnChangesSummaryResult,
+  stringSetsEqual,
   summarizeTurnChangeFiles,
   TURN_CHANGES_MESSAGE_ID_MAX_LEN,
   type TurnChangeFile,
@@ -120,5 +123,22 @@ describe('turnChanges shared contract & buildTurnPromptIds', () => {
     expect(isValidTurnChangesMessageId(123)).toBe(false);
     expect(isValidTurnChangesMessageId('a'.repeat(TURN_CHANGES_MESSAGE_ID_MAX_LEN))).toBe(true);
     expect(isValidTurnChangesMessageId('a'.repeat(TURN_CHANGES_MESSAGE_ID_MAX_LEN + 1))).toBe(false);
+  });
+
+  it('normalizes summary payloads, filters prompt maps, and compares string sets', () => {
+    expect([...normalizeTurnChangesSummaryResult(null)]).toEqual([]);
+    expect([...normalizeTurnChangesSummaryResult({ messageIds: 'u1' })]).toEqual([]);
+    expect([
+      ...normalizeTurnChangesSummaryResult({ messageIds: ['u1', '   ', 42, 'u1', 'u2'] }),
+    ]).toEqual(['u1', 'u2']);
+
+    const raw = new Map([
+      ['te1', 'u1'],
+      ['te2', 'u2'],
+    ]);
+    expect([...filterTurnPromptIds(raw, new Set()).entries()]).toEqual([]);
+    expect([...filterTurnPromptIds(raw, new Set(['u2'])).entries()]).toEqual([['te2', 'u2']]);
+    expect(stringSetsEqual(new Set(['a', 'b']), new Set(['b', 'a']))).toBe(true);
+    expect(stringSetsEqual(new Set(['a']), new Set(['b']))).toBe(false);
   });
 });

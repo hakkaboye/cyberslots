@@ -18,6 +18,7 @@ import {
   type TurnChangesDegradedReason,
   type TurnChangesResult,
   type TurnChangesStatus,
+  type TurnChangesSummaryResult,
   type TurnFileDiffMissing,
   type TurnFileDiffResult,
 } from '@shared/turnChanges';
@@ -146,6 +147,33 @@ function findNextMarkTs(marks: readonly PromptMark[], idx: number): number | und
   return undefined;
 }
 
+function matchMarkTurnRecords(
+  s: SessionState,
+  mark: PromptMark,
+  markIdx: number,
+): { records: TurnRecord[]; hasUnattributedSubTurns: boolean; degradedReason?: TurnChangesDegradedReason } {
+  if (mark.turnSeq !== undefined) {
+    const nextMarkTs = findNextMarkTs(s.marks, markIdx);
+    const records = s.turns.filter((t) => t.turnSeq === mark.turnSeq);
+    const hasUnattributedSubTurns = s.turns.some(
+      (t) =>
+        t.turnSeq === undefined &&
+        t.ts >= mark.ts &&
+        (nextMarkTs === undefined || t.ts < nextMarkTs),
+    );
+    return { records, hasUnattributedSubTurns };
+  }
+  const nextMarkTs = findNextMarkTs(s.marks, markIdx);
+  const records = s.turns.filter(
+    (t) => t.ts >= mark.ts && (nextMarkTs === undefined || t.ts < nextMarkTs),
+  );
+  return { records, hasUnattributedSubTurns: false, degradedReason: 'no-turn-seq' };
+}
+
+function isBucketNetNoop(bucket: TurnFileBucket): boolean {
+  return bucket.firstStatus === 'added' && bucket.lastStatus === 'deleted';
+}
+
 export async function resolveTurnWindow(
   host: TurnChangesHost,
   sessionId: string,
@@ -188,26 +216,8 @@ export async function resolveTurnWindow(
   }
 
   const mark = s.marks[markIdx]!;
-  const nextMarkTs = findNextMarkTs(s.marks, markIdx);
   const sharedTurn = mark.sharedTurn === true;
-  let hasUnattributedSubTurns = false;
-  let records: TurnRecord[];
-  let degradedReason: TurnChangesDegradedReason | undefined;
-
-  if (mark.turnSeq !== undefined) {
-    records = s.turns.filter((t) => t.turnSeq === mark.turnSeq);
-    hasUnattributedSubTurns = s.turns.some(
-      (t) =>
-        t.turnSeq === undefined &&
-        t.ts >= mark.ts &&
-        (nextMarkTs === undefined || t.ts < nextMarkTs),
-    );
-  } else {
-    records = s.turns.filter(
-      (t) => t.ts >= mark.ts && (nextMarkTs === undefined || t.ts < nextMarkTs),
-    );
-    degradedReason = 'no-turn-seq';
-  }
+  const { records, hasUnattributedSubTurns, degradedReason } = matchMarkTurnRecords(s, mark, markIdx);
 
   const flags: Partial<ResolvedWindow> = {
     ...baseFlags,
@@ -373,7 +383,7 @@ function projectBucketToFile(host: TurnChangesHost, bucket: TurnFileBucket): Tur
     host.isShadowBinarySkippedRel(bucket.rel, bucket.turnRoot);
   let status: 'modified' | 'added' | 'deleted';
   let netNoop = false;
-  if (bucket.firstStatus === 'added' && bucket.lastStatus === 'deleted') {
+  if (isBucketNetNoop(bucket)) {
     status = 'modified';
     netNoop = true;
   } else if (bucket.lastStatus === 'deleted') {
@@ -432,6 +442,43 @@ function mapWindowStatusToMissing(status: TurnChangesStatus): TurnFileDiffMissin
 
 export function changePathInsideTurnRoot(absPath: string, turnRoot: string): boolean {
   return isPathWithinPhysical(absPath, turnRoot);
+}
+
+/**
+ * 批量返回本会话内「已落账且至少存在 1 条非 netNoop 文件变更」的提问 `messageId`（零 git subprocess、零锁竞争）。
+ *
+ * 与 `resolveTurnWindow` / `buildTurnFileBuckets` 同源：`shadow-disabled`（破坏性拒因）、
+ * `unsettled`、`expired`、`no-record`、`transient-shadow-error` 及纯 `netNoop` 回合均不返回。
+ */
+export async function runTurnChangesSummary(
+  host: TurnChangesHost,
+  sessionId: string,
+  root: string,
+): Promise<TurnChangesSummaryResult> {
+  await host.awaitRebind(sessionId);
+  if (host.deleted.has(sessionId)) return { messageIds: [] };
+  host.ensureLoaded(sessionId);
+  const s = host.sessions.get(sessionId);
+  if (!s) return { messageIds: [] };
+  host.ensureCanonicalPaths(sessionId, root);
+
+  const { refusal } = host.shadowCheckForRoot(root);
+  if (isDestructiveShadowRefusal(refusal)) return { messageIds: [] };
+
+  const messageIds: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < s.marks.length; i += 1) {
+    const mark = s.marks[i]!;
+    if (seen.has(mark.messageId)) continue;
+    seen.add(mark.messageId);
+    const { records } = matchMarkTurnRecords(s, mark, i);
+    if (records.length === 0) continue;
+    const { buckets } = buildTurnFileBuckets(host, root, records);
+    if (buckets.some((b) => !isBucketNetNoop(b))) {
+      messageIds.push(mark.messageId);
+    }
+  }
+  return { messageIds };
 }
 
 /** 查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess、零锁竞争）。 */

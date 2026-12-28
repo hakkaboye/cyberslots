@@ -202,6 +202,9 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
     if (!isValidTurnChangesMessageId(messageId)) throw new Error('invalid_params: messageId');
     return sessions.turnChanges(sessionId, messageId);
   });
+  handle(IPC.sessionTurnChangesSummary, (_e, sessionId: string) =>
+    sessions.turnChangesSummary(sessionId),
+  );
   handle(IPC.sessionTurnFileDiff, (_e, sessionId: string, messageId: string, path: string) => {
     if (!isValidTurnChangesMessageId(messageId)) throw new Error('invalid_params: messageId');
     if (typeof path !== 'string' || !path || path.includes('\0')) throw new Error('invalid_params: path');

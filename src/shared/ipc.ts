@@ -8,7 +8,7 @@ import type { DerivedSessionKind } from './sessionPolicy';
 import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
-import type { TurnChangesResult, TurnFileDiffResult } from './turnChanges';
+import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
@@ -205,6 +205,7 @@ export const IPC = {
   sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
   sessionTurnChanges: 'session:turn-changes',
+  sessionTurnChangesSummary: 'session:turn-changes-summary',
   sessionTurnFileDiff: 'session:turn-file-diff',
   sessionMessageExists: 'session:message-exists',
   sessionUndo: 'session:undo',
@@ -2298,6 +2299,8 @@ export interface CyberSlotsApi {
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
   /** 只读查询某次提问对应首个已落账物理回合的文件变更清单（零 git subprocess）。 */
   sessionTurnChanges(sessionId: string, messageId: string): Promise<TurnChangesResult>;
+  /** 只读批量返回本会话内「已落账且存在非 netNoop 文件变更」的提问 messageId 列表（零 git subprocess）。 */
+  sessionTurnChangesSummary(sessionId: string): Promise<TurnChangesSummaryResult>;
   /** 只读读取某次提问对应物理回合中单文件的 before → after 快照正文。 */
   sessionTurnFileDiff(sessionId: string, messageId: string, path: string): Promise<TurnFileDiffResult>;
   /** 查询主进程权威消息库中是否存在指定消息 ID。用于区分「真正未落库」与
