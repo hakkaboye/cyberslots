@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * RaceSetup 桌面端赛马发令测试：
- * 1. 选手 A/B/C 等只读角色放开 DSH 引擎选择，并渲染只读模式行（标准模式静态胶囊，非下拉）；
+ * 1. 选手 A/B/C 等只读角色放开 DSH 引擎选择，不展示模式行，固定标准模式收进角色名 hover Tip；
  * 2. 执行者（Builder）选择 DSH 引擎时，独立呈现模式下拉行（标准模式 / 极简模式）；
  * 3. 摘录双模式发令链路（端到端）：默认 user-only 的 contextSeed 不含助手正文；
  *    切「完整对话脉络」后 race.create 收到含助手分析与文件定位的 contextSeed；
@@ -152,7 +152,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     document.body.innerHTML = '';
   });
 
-  it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式行（非下拉）', () => {
+  it('只读角色（如选手 A）可选 DSH 引擎，模式说明收进角色名 hover Tip', async () => {
     renderSetup();
 
     // 找到所有角色行的第一列 span（RaceSetup 经 OverlaySurface portal 到 body）
@@ -187,13 +187,18 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     // 验证选手 A 引擎显示为 DeepSeek Harness
     expect(engineCombobox.textContent).toContain('DeepSeek Harness');
 
-    // 验证选手 A 所在容器渲染只读模式行（零点击即可知固定标准模式）
+    // 非 Builder 不再占用模式附翼，固定标准模式的原因只在角色名 hover 时展示。
     const racerAContainer = racerARow.parentElement as HTMLElement;
-    expect(racerAContainer.textContent).toContain('模式');
-    expect(racerAContainer.textContent).toContain('标准模式');
-    // 只读呈现：不存在展示「标准模式」的可点 combobox（区别于 Builder 行的 Select）
-    const comboboxes = Array.from(racerAContainer.querySelectorAll('button[role="combobox"]'));
-    expect(comboboxes.some((b) => b.textContent?.includes('标准模式'))).toBe(false);
+    expect(racerAContainer.querySelector('[data-preset-wing="readonly"]')).toBeNull();
+    expect(racerAContainer.textContent).not.toContain('标准模式');
+    const roleHint = racerAContainer.querySelector('[data-dsh-preset-hint="racerA"]')!;
+    expect(roleHint).not.toBeNull();
+    await act(async () => {
+      roleHint.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await new Promise((resolve) => setTimeout(resolve, 450));
+    });
+    const tooltip = [...document.body.querySelectorAll('[role="tooltip"]')].find((el) => el.textContent?.includes('固定标准模式'));
+    expect(tooltip).toBeDefined();
   });
 
   it('执行者（Builder）选 DSH 引擎时，独立展示模式下拉行', () => {
@@ -544,32 +549,97 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(offBtn.getAttribute('data-active')).toBe('false');
   });
 
-  it('从设置预填 defaultMaxRepairRounds 并在本场可覆盖（透传 maxRepairRounds 给 raceCreate）', async () => {
+  it('类别说明收进各自 hover Tip，附件与提示词入口并入任务输入卡', async () => {
+    renderSetup();
+    await flush();
+
+    expect(document.body.textContent).not.toContain('工作目录：');
+    const repairBudget = document.querySelector('[role="spinbutton"][aria-label="最大修复轮次"]')!;
+    const auditorCount = document.querySelector('[role="radiogroup"][aria-label="审计人数"]')!;
+    const secondaryControls = repairBudget.closest('[data-race-setup-secondary-controls]');
+    expect(secondaryControls).not.toBeNull();
+    expect(auditorCount.closest('[data-race-setup-secondary-controls]')).toBe(secondaryControls);
+    expect(secondaryControls?.className).toContain('ml-auto');
+    const modeHints = [
+      ['full', '多模型规划 → 互驳融合 → 执行 → 独立审计与修复'],
+      ['plan_only', '只做方案规划、交叉反驳与裁判定稿，不改动工作区文件'],
+      ['build_audit', '直接按已定方案交由执行者实施，并由独立审计把关与修复'],
+      ['audit_repair', '直接审计当前工作区改动，发现问题后由执行者定向修复'],
+    ] as const;
+    for (const [, hint] of modeHints) {
+      expect(document.body.textContent).not.toContain(hint);
+    }
+
+    for (const [mode, hint] of modeHints) {
+      const option = document.querySelector(`[data-race-mode-option="${mode}"]`)!;
+      await act(async () => {
+        option.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      });
+      const tooltip = [...document.body.querySelectorAll('[role="tooltip"]')].find((el) => el.textContent === hint);
+      expect(tooltip, `${mode} 应展示自己的类别说明`).toBeDefined();
+      await act(async () => {
+        option.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      });
+    }
+
+    const promptInput = document.querySelector('textarea[placeholder^="描述要赛马"]')!;
+    const promptCard = promptInput.closest('[data-race-prompt-card]');
+    expect(promptCard).not.toBeNull();
+    expect(promptCard!.querySelector('.lucide-paperclip')?.closest('button')).not.toBeNull();
+    expect(promptCard!.querySelector('input[type="file"]')).not.toBeNull();
+    const promptTrigger = promptCard!.querySelector<HTMLButtonElement>('[data-testid="prompt-picker-trigger"]');
+    expect(promptTrigger).not.toBeNull();
+
+    const footer = fireButton().parentElement!;
+    expect(footer.querySelector('.lucide-paperclip')).toBeNull();
+    expect(footer.querySelector('[data-testid="prompt-picker-trigger"]')).toBeNull();
+
+    click(promptTrigger!);
+    await flush();
+    expect(promptTrigger!.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('从设置预填 defaultMaxRepairRounds，2–10 滚轮支持点击、键盘与滚轮并透传 raceCreate', async () => {
     useChatStore.setState({
       settings: {
         ...(useChatStore.getState().settings as unknown as Record<string, unknown>),
         race: {
           ...((useChatStore.getState().settings as unknown as { race: Record<string, unknown> }).race),
-          defaultMaxRepairRounds: 3,
+          defaultMaxRepairRounds: 6,
         },
       } as never,
     });
     renderSetup();
     await flush();
 
-    const opt3 = document.querySelector('[data-race-repair-option="3"]') as HTMLButtonElement | null;
-    const opt8 = document.querySelector('[data-race-repair-option="8"]') as HTMLButtonElement | null;
-    expect(opt3?.getAttribute('aria-checked')).toBe('true');
-    expect(opt8?.getAttribute('aria-checked')).toBe('false');
+    const roller = document.querySelector<HTMLElement>('[role="spinbutton"][aria-label="最大修复轮次"]');
+    expect(roller?.getAttribute('aria-valuenow')).toBe('6');
+    expect(roller?.getAttribute('aria-valuemin')).toBe('2');
+    expect(roller?.getAttribute('aria-valuemax')).toBe('10');
+    const options = Array.from(roller?.querySelectorAll('button') ?? []);
+    expect(options.map((button) => button.textContent?.trim())).toEqual(
+      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
+    );
 
-    click(opt8!);
-    expect(opt8?.getAttribute('aria-checked')).toBe('true');
+    click(options[3]!);
+    expect(roller?.getAttribute('aria-valuenow')).toBe('5');
+    await act(async () => {
+      roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+    });
+    expect(roller?.getAttribute('aria-valuenow')).toBe('10');
+    await act(async () => {
+      roller?.dispatchEvent(new WheelEvent('wheel', { deltaY: 50, bubbles: true, cancelable: true }));
+    });
+    expect(roller?.getAttribute('aria-valuenow')).toBe('9');
+
     typePrompt('修复轮次测试');
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));
     });
-    expect(raceCreatePayload?.maxRepairRounds).toBe(8);
+    expect(raceCreatePayload?.maxRepairRounds).toBe(9);
   });
 
   it('P1-3 & P2-4：禁用选手 C 时失效策略提示重新选择并阻断发令（零静默回退），并克隆恢复 designateComment', async () => {

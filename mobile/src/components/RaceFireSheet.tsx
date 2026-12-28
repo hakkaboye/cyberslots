@@ -84,6 +84,7 @@ import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { PromptTextInsertButton } from './PromptTextInsertButton';
 import { RaceSourcePlanBar } from './RaceSourcePlanBar';
+import { NumberRollerPicker } from './NumberRollerPicker';
 
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
@@ -1082,15 +1083,14 @@ export default function RaceFireSheet({
           {launch.showRepairBudgetSection && (
           <div className="mt-3">
             <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceRepairBudgetLabel')}</span>
-            <Segmented
-              fullWidth
-              className="mt-1.5 w-full"
-              value={String(maxRepairRounds)}
-              options={RACE_MAX_REPAIR_OPTIONS.map((rounds) => ({
-                id: String(rounds),
-                label: t('raceRepairRoundOption', { n: rounds }),
-              }))}
-              onChange={(id) => setMaxRepairRounds(Number(id) as RaceMaxRepairRounds)}
+            <NumberRollerPicker
+              className="mt-1.5"
+              options={RACE_MAX_REPAIR_OPTIONS}
+              value={maxRepairRounds}
+              onChange={(rounds) => setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds))}
+              ariaLabel={t('raceRepairBudgetLabel')}
+              formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
+              itemWidth={locale === 'en' ? 84 : 52}
             />
           </div>
           )}

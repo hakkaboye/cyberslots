@@ -81,7 +81,7 @@ describe('PerfWindow', () => {
   it('uses explicit budgets and a global off switch', () => {
     expect(ipcBudgetFor('session:list').budgetMs).toBe(150);
     expect(ipcBudgetFor('session:create').budgetMs).toBe(2000);
-    expect(ipcBudgetFor('worktree:merge').budgetMs).toBe(2000);
+    expect(ipcBudgetFor('worktree:merge-apply').budgetMs).toBe(2000);
     expect(ipcBudgetFor('engine-cli:update').budgetMs).toBe(180_000);
     expect(ipcBudgetFor('engine-cli:rollback').budgetMs).toBe(180_000);
     expect(ipcBudgetFor('session:export-logs').budgetMs).toBe(2000);

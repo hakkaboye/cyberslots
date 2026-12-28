@@ -13,6 +13,7 @@ import { BrandSpinner } from '../brand';
 import { ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
 import { FileTypeIcon } from '../MessageItem';
 import { RaceHorse } from '../RaceHorse';
+import { NumberRollerPicker } from '../NumberRollerPicker';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
@@ -66,6 +67,7 @@ import { useEngineRoleSelection } from '../../hooks/useEngineRoleSelection';
 import { MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { useLayerTransition } from '../../layers/useLayerTransition';
 import { IconButton } from '../IconButton';
+import { Tip } from '../Tip';
 import OverlaySurface from '../OverlaySurface';
 import OnboardingTipBanner from '../onboarding/OnboardingTipBanner';
 import { PromptTextInsertButton } from '../composer/PromptTextInsertButton';
@@ -530,42 +532,44 @@ export default function RaceSetup(): JSX.Element | null {
             {launch.modes.map((m) => {
               const active = launch.mode === m;
               return (
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  data-race-mode-option={m}
-                  onClick={() => launch.setMode(m)}
-                  className={`rounded-lg px-2 py-1.5 text-[12px] transition ${
-                    active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
-                  }`}
-                >
-                  {t(`raceMode_${m}`)}
-                </button>
+                <Tip key={m} content={t(`raceModeHint_${m}`)} side="bottom" maxWidth={360}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-race-mode-option={m}
+                    onClick={() => launch.setMode(m)}
+                    className={`w-full rounded-lg px-2 py-1.5 text-[12px] transition ${
+                      active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
+                    }`}
+                  >
+                    {t(`raceMode_${m}`)}
+                  </button>
+                </Tip>
               );
             })}
           </div>
-          <p className="mt-1 px-0.5 text-[11px] text-ink-faint">{t(`raceModeHint_${launch.mode}`)}</p>
         </div>
 
         <div
+          data-race-prompt-card
           onDrop={onDrop}
           onDragOver={(e) => {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'copy';
           }}
+          className="mb-2 rounded-xl border border-line bg-bg-input transition focus-within:border-accent"
         >
           {/* 附件条：图片缩略图（点击放大，悬停 × 移除）+ 文件胶囊 */}
           {attachments.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
+            <div className="flex flex-wrap gap-2 px-3 pt-3">
               {attachments.map((a) =>
                 a.isImage ? (
                   <ImageThumb key={a.path} att={a} onOpen={() => setLightbox(imageAtts.indexOf(a))} onRemove={() => removeAttachment(a.path)} />
                 ) : (
                   <span
                     key={a.path}
-                    className="inline-flex max-w-52 items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1 text-[11.5px] text-ink-soft"
+                    className="inline-flex max-w-52 items-center gap-1.5 rounded-lg bg-bg-panel/85 px-2 py-1 text-[11.5px] text-ink-soft"
                   >
                     <FileTypeIcon name={a.name} size={12} />
                     <span className="truncate" title={a.path}>{a.name}</span>
@@ -593,8 +597,36 @@ export default function RaceSetup(): JSX.Element | null {
                 ? t('raceSetupPromptPlaceholder')
                 : t(`racePromptPlaceholder_${launch.mode}`)
             }
-            className="no-scrollbar mb-2 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+            className="no-scrollbar min-h-24 w-full resize-y bg-transparent px-3 py-2.5 text-[13px] text-ink outline-none placeholder:text-ink-faint"
           />
+          <div className="flex items-center gap-1.5 px-2 pb-2">
+            <IconButton
+              bare
+              label={t('addFiles')}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center justify-center rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <Paperclip size={14} />
+            </IconButton>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const list = Array.from(e.target.files ?? []);
+                if (list.length) addFiles(list);
+                e.target.value = '';
+              }}
+            />
+            <PromptTextInsertButton
+              value={prompt}
+              targetRef={promptInputRef}
+              onChange={setPrompt}
+              disabled={starting}
+              allowManage={false}
+            />
+          </div>
           {launch.showSourcePlanInput && (
             <div className="mb-2.5 space-y-1.5 px-3">
               {launch.hasSourcePlan && (
@@ -643,7 +675,7 @@ export default function RaceSetup(): JSX.Element | null {
                 <button
                   type="button"
                   onClick={() => setPrompt(cloneSource.prompt)}
-                  className="inline-flex items-center gap-1 rounded-full border border-line bg-bg-panel px-2.5 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  className="inline-flex items-center gap-1 rounded-full bg-bg-panel/85 px-2.5 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                 >
                   <CopyPlus size={11} />
                   <span>{t('raceCloneFillLastPrompt')}</span>
@@ -669,7 +701,7 @@ export default function RaceSetup(): JSX.Element | null {
           />
         </div>
 
-        {(launch.showRacerCToggle || launch.showAuditorSection) && (
+        {(launch.showRacerCToggle || launch.showAuditorSection || launch.showRepairBudgetSection) && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5">
           {launch.showRacerCToggle && (
           <label className="flex cursor-pointer select-none items-center gap-2 text-[12px] text-ink-soft">
@@ -683,8 +715,10 @@ export default function RaceSetup(): JSX.Element | null {
             {t('raceEnableRacerC')}
           </label>
           )}
+          {(launch.showAuditorSection || launch.showRepairBudgetSection) && (
+          <div data-race-setup-secondary-controls className="ml-auto flex shrink-0 items-center gap-3">
           {launch.showAuditorSection && (
-          <div className="ml-auto flex shrink-0 items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             <span className="text-[11.5px] font-medium text-ink-soft">{t('raceAuditorCountLabel')}</span>
             <div
               role="radiogroup"
@@ -720,6 +754,21 @@ export default function RaceSetup(): JSX.Element | null {
             </button>
           </div>
           )}
+          {launch.showRepairBudgetSection && (
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="text-[11.5px] font-medium text-ink-soft">{t('raceRepairBudgetLabel')}</span>
+            <NumberRollerPicker
+              options={RACE_MAX_REPAIR_OPTIONS}
+              value={maxRepairRounds}
+              onChange={(rounds) => setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds))}
+              ariaLabel={t('raceRepairBudgetLabel')}
+              formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
+              itemWidth={lang === 'en' ? 76 : 48}
+            />
+          </div>
+          )}
+          </div>
+          )}
         </div>
         )}
 
@@ -746,42 +795,6 @@ export default function RaceSetup(): JSX.Element | null {
             onToggleAssistant={onToggleSeedAssistant}
           />
         )}
-
-        {/* 工作目录 + 最大修复轮次 */}
-        <div className="mt-3 flex flex-wrap items-center gap-3">
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={cwd || t('raceDraftDir')}>
-            {t('raceCwdLabel')}{cwd || t('raceCwdNone')}
-          </span>
-          {launch.showRepairBudgetSection && (
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="text-[11.5px] font-medium text-ink-soft">{t('raceRepairBudgetLabel')}</span>
-            <div
-              role="radiogroup"
-              aria-label={t('raceRepairBudgetLabel')}
-              className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5"
-            >
-              {RACE_MAX_REPAIR_OPTIONS.map((rounds) => {
-                const active = maxRepairRounds === rounds;
-                return (
-                  <button
-                    key={rounds}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    data-race-repair-option={rounds}
-                    onClick={() => setMaxRepairRounds(rounds)}
-                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
-                      active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
-                    }`}
-                  >
-                    {t('raceRepairRoundOption', { n: rounds })}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-          )}
-        </div>
 
         {sameCwdRaces.length > 0 && (
           <div
@@ -840,7 +853,7 @@ export default function RaceSetup(): JSX.Element | null {
             ))}
           </div>
           {/* preJudge 角色配置行（仅 suggest/auto 显示）—— 与主角色表同一行组件，
-              dsh 引擎下自动带只读「标准模式」附翼（契约 261 含初审）。 */}
+              dsh 引擎下固定标准模式的说明收进角色名 Tip（契约 261 含初审）。 */}
           {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
             <div className="mt-2">
               <RaceRoleRows
@@ -890,36 +903,7 @@ export default function RaceSetup(): JSX.Element | null {
         )}
         </div>
 
-        <div className="mt-3 flex shrink-0 items-center justify-between">
-          {/* 附件入口：系统选文件（粘贴/拖放进输入区同链路） */}
-          <div className="flex items-center gap-1.5">
-            <IconButton
-              bare
-              label={t('addFiles')}
-              onClick={() => fileInputRef.current?.click()}
-              className="flex items-center justify-center rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <Paperclip size={14} />
-            </IconButton>
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => {
-                const list = Array.from(e.target.files ?? []);
-                if (list.length) addFiles(list);
-                e.target.value = '';
-              }}
-            />
-            <PromptTextInsertButton
-              value={prompt}
-              targetRef={promptInputRef}
-              onChange={setPrompt}
-              disabled={starting}
-              allowManage={false}
-            />
-          </div>
+        <div className="mt-3 flex shrink-0 items-center justify-end">
           <button
             disabled={
               !launch.canSubmit({

@@ -426,8 +426,8 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     const racerCCheckbox = el.querySelector('input[type="checkbox"]') as HTMLInputElement;
     expect(racerCCheckbox.checked).toBe(true);
 
-    const rounds5Btn = Array.from(el.querySelectorAll('button')).find((b) => b.textContent === '5 轮');
-    expect(rounds5Btn?.getAttribute('aria-pressed')).toBe('true');
+    const repairRounds = el.querySelector('[role="spinbutton"][aria-label="最大修复轮次"]');
+    expect(repairRounds?.getAttribute('aria-valuenow')).toBe('5');
 
     const designateBtn = Array.from(el.querySelectorAll('button')).find((b) => b.textContent === '指定选手');
     expect(designateBtn?.getAttribute('aria-pressed')).toBe('true');
@@ -518,7 +518,7 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
       includeC: true,
       preJudgeMode: 'designate',
       designateStrategy: 'preferB',
-      maxRepairRounds: 5,
+      maxRepairRounds: 4,
       roles: expect.objectContaining({
         builder: expect.objectContaining({
           engine: 'dsh',
@@ -551,8 +551,8 @@ describe('SessionPage & RacePage Mobile M3 集成验证', () => {
     ) as HTMLTextAreaElement;
     expect(promptInput.value).toBe('');
 
-    const rounds5Btn = Array.from(sessionEl.querySelectorAll('button')).find((b) => b.textContent === '5 轮');
-    expect(rounds5Btn?.getAttribute('aria-pressed')).toBe('true');
+    const repairRounds = sessionEl.querySelector('[role="spinbutton"][aria-label="最大修复轮次"]');
+    expect(repairRounds?.getAttribute('aria-valuenow')).toBe('4');
 
     const builderRow = sessionEl.querySelector('[data-race-role="builder"]')!;
     const minimalPresetBtn = Array.from(builderRow.querySelectorAll('button')).find(

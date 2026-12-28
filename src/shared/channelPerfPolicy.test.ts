@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
+import { IPC } from './ipc';
 import {
   CHANNEL_PAYLOAD_MAX_NODES,
+  CHANNEL_PERF_OVERRIDES,
   channelPerfPolicyFor,
   checkChannelPayload,
   ipcBudgetFor,
@@ -13,7 +15,7 @@ import {
 describe('channelPerfPolicy', () => {
   it('保留旧 IPC 默认与长通道预算，并为 engine-cli:update 配置分钟级升级预算', () => {
     expect(ipcBudgetFor('session:list').budgetMs).toBe(150);
-    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'worktree:merge', 'session:export-logs', 'remote:export-lan-cert']) {
+    for (const channel of ['session:create', 'session:prompt', 'session:warm-up', 'worktree:merge-apply', 'session:export-logs', 'remote:export-lan-cert']) {
       expect(ipcBudgetFor(channel).budgetMs).toBe(2000);
     }
     expect(ipcBudgetFor('engine-cli:update').budgetMs).toBe(180_000);
@@ -60,6 +62,27 @@ describe('channelPerfPolicy', () => {
     expect(production.sample.bytes).toBeGreaterThan(512 * 1024);
     expect(() => checkChannelPayload('ipc', 'session:list', value, { CS_PERF_STRICT: '1' }, true)).not.toThrow();
     expect(checkChannelPayload('ipc', 'session:messages-get', value, { CS_PERF_STRICT: '1' }).violation).toBeUndefined();
+  });
+
+  it('严禁 git:/worktree: 通配前缀豁免，全部 21 条真实 IPC 通道均精确登记', () => {
+    const forbiddenPrefixes = CHANNEL_PERF_OVERRIDES.filter(
+      (e) => e.match === 'prefix' && (e.channel === 'git:' || e.channel === 'worktree:'),
+    );
+    expect(forbiddenPrefixes).toEqual([]);
+
+    const exactChannels = new Set(
+      CHANNEL_PERF_OVERRIDES.filter((e) => e.transport === 'ipc' && e.match !== 'prefix').map((e) => e.channel),
+    );
+    const gitAndWorktreeIpc = Object.values(IPC).filter(
+      (ch) => typeof ch === 'string' && (ch.startsWith('git:') || ch.startsWith('worktree:')),
+    );
+    expect(gitAndWorktreeIpc.length).toBe(21);
+    for (const ch of gitAndWorktreeIpc) {
+      expect(exactChannels.has(ch)).toBe(true);
+    }
+    // 未登记的假通道必须回落默认 150ms 交互预算（不得被通配掩盖）。
+    expect(ipcBudgetFor('git:future-slow-probe').budgetMs).toBe(150);
+    expect(ipcBudgetFor('worktree:future-slow-probe').budgetMs).toBe(150);
   });
 
   it('严格开关只在显式开发/测试环境启用', () => {

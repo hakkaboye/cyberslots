@@ -441,11 +441,23 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
 
-    const round3Btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '3 轮');
-    const round8Btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '8 轮');
-    expect(round3Btn?.getAttribute('aria-pressed')).toBe('true');
-    expect(round8Btn?.getAttribute('aria-pressed')).toBe('false');
-    click(round8Btn!);
+    const roller = host.querySelector<HTMLElement>('[role="spinbutton"][aria-label="最大修复轮次"]');
+    expect(roller?.getAttribute('aria-valuenow')).toBe('3');
+    const roundOptions = Array.from(roller?.querySelectorAll('button') ?? []);
+    expect(roundOptions.map((button) => button.textContent?.trim())).toEqual(
+      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
+    );
+    click(roundOptions[2]!);
+    expect(roller?.getAttribute('aria-valuenow')).toBe('4');
+    await act(async () => {
+      roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+    });
+    expect(roller?.getAttribute('aria-valuenow')).toBe('10');
+    await act(async () => {
+      roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+    });
+    expect(roller?.getAttribute('aria-valuenow')).toBe('9');
+    expect(roller?.querySelector<HTMLElement>('[data-number-roller-track]')?.style.transform).toBe('translateX(-312px)');
 
     // AI 初审分段顺序与桌面同源：关闭 / 仅建议 / 指定选手 / 全自动
     const offBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '关闭')!;
@@ -474,7 +486,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
 
-    expect(createPayload?.maxRepairRounds).toBe(8);
+    expect(createPayload?.maxRepairRounds).toBe(9);
     expect(createPayload?.preJudgeMode).toBe('suggest');
     expect((createPayload?.roles as Record<string, unknown>)?.preJudge).toBeTruthy();
   });
