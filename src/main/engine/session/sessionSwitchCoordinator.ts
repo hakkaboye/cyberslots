@@ -493,6 +493,7 @@ export class SessionSwitchCoordinator {
         ? { codexProviderId: src.meta.codexProviderId.trim() }
         : {}),
       ...acpGuard.copyCustomAcpMetaFields(src.meta),
+      ...acpGuard.copyNativeForkUsageBaseline(src.meta, native),
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,

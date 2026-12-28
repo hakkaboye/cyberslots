@@ -13,10 +13,13 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  FolderOpen,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   ShieldAlert,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,8 +29,10 @@ import {
   defaultMonogramText,
   type AdminCustomAcpProfile,
   type CustomAcpColorToken,
+  type CustomAcpDiscoveryKind,
   type CustomAcpProfileIcon,
   type CustomAcpProfileStatus,
+  type DiscoveredCustomAcpCandidate,
 } from '@shared/customAcp';
 import { ACP_MANIFEST, BUILT_IN_ENGINE_IDS, type BuiltInEngineId } from '@shared/engines';
 import { useT, type MsgKey } from '../i18n';
@@ -62,12 +67,20 @@ const COLOR_SWATCH_CLS: Record<CustomAcpColorToken, string> = {
   orange: 'bg-orange-500',
 };
 
+const TIER_BADGE_MAP: Record<CustomAcpDiscoveryKind, { key: MsgKey; cls: string }> = {
+  popular: { key: 'customAcpTierPopular', cls: 'bg-accent/12 text-accent' },
+  registry: { key: 'customAcpTierRegistry', cls: 'bg-bg-active text-ink-soft' },
+  heuristic: { key: 'customAcpTierHeuristic', cls: 'bg-warn/14 text-warn' },
+};
+
 interface ProfileDraft {
   id?: string;
   label: string;
   enabled: boolean;
   command: string;
   argsText: string;
+  defaultModel: string;
+  defaultEffort: string;
   systemPrompt: string;
   iconKind: 'monogram' | 'fallback';
   iconText: string;
@@ -83,6 +96,8 @@ function emptyDraft(): ProfileDraft {
     enabled: true,
     command: '',
     argsText: '--acp',
+    defaultModel: '',
+    defaultEffort: '',
     systemPrompt: '',
     iconKind: 'monogram',
     iconText: '',
@@ -100,6 +115,8 @@ function draftFromProfile(profile: AdminCustomAcpProfile): ProfileDraft {
     enabled: profile.enabled,
     command: profile.command,
     argsText: profile.args.join('\n'),
+    defaultModel: profile.defaultModel ?? '',
+    defaultEffort: profile.defaultEffort ?? '',
     systemPrompt: profile.systemPrompt ?? '',
     iconKind: profile.icon?.kind === 'fallback' ? 'fallback' : 'monogram',
     iconText: profile.icon?.text ?? '',
@@ -114,9 +131,14 @@ export function SettingsCustomAcp(): JSX.Element {
   const t = useT();
   const snapshot = useCustomAcpStore((s) => s.snapshot);
   const loaded = useCustomAcpStore((s) => s.loaded);
+  const discovered = useCustomAcpStore((s) => s.discovered);
+  const discovering = useCustomAcpStore((s) => s.discovering);
+  const discoverScannedAt = useCustomAcpStore((s) => s.discoverScannedAt);
   const probingId = useCustomAcpStore((s) => s.probingId);
   const lastProbeById = useCustomAcpStore((s) => s.lastProbeById);
   const load = useCustomAcpStore((s) => s.load);
+  const discover = useCustomAcpStore((s) => s.discover);
+  const pickExecutable = useCustomAcpStore((s) => s.pickExecutable);
   const upsert = useCustomAcpStore((s) => s.upsert);
   const remove = useCustomAcpStore((s) => s.remove);
   const reorder = useCustomAcpStore((s) => s.reorder);
@@ -125,6 +147,7 @@ export function SettingsCustomAcp(): JSX.Element {
 
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [saving, setSaving] = useState(false);
+  const [addingCandidateId, setAddingCandidateId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [newEnvKey, setNewEnvKey] = useState('');
   const [newEnvVal, setNewEnvVal] = useState('');
@@ -133,6 +156,10 @@ export function SettingsCustomAcp(): JSX.Element {
   useEffect(() => {
     if (!loaded) void load();
   }, [loaded, load]);
+
+  useEffect(() => {
+    if (discoverScannedAt === null) void discover();
+  }, [discoverScannedAt, discover]);
 
   const openCreate = (): void => {
     setFormError(null);
@@ -146,6 +173,85 @@ export function SettingsCustomAcp(): JSX.Element {
     setNewEnvKey('');
     setNewEnvVal('');
     setDraft(draftFromProfile(profile));
+  };
+
+  const openDraftForCandidate = (candidate: DiscoveredCustomAcpCandidate): void => {
+    setFormError(null);
+    setNewEnvKey('');
+    setNewEnvVal('');
+    const envPendingSet = snapshot.encryptionAvailable && candidate.defaultEnv
+      ? Object.entries(candidate.defaultEnv).map(([key, value]) => ({ key, value }))
+      : [];
+    setDraft({
+      id: candidate.id,
+      label: candidate.label,
+      enabled: true,
+      command: candidate.runnable ? candidate.commandPath : '',
+      argsText: candidate.args.join('\n'),
+      defaultModel: '',
+      defaultEffort: '',
+      systemPrompt: '',
+      iconKind: 'monogram',
+      iconText: defaultMonogramText(candidate.label),
+      colorToken: candidate.colorToken,
+      existingEnvKeys: [],
+      envRemove: [],
+      envPendingSet,
+    });
+  };
+
+  const handleBrowseExecutable = async (): Promise<void> => {
+    try {
+      const picked = await pickExecutable();
+      if (!picked) return;
+      setDraft((prev) => (prev ? { ...prev, command: picked } : prev));
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleQuickAdd = async (candidate: DiscoveredCustomAcpCandidate): Promise<void> => {
+    if (!candidate.runnable) {
+      openDraftForCandidate(candidate);
+      return;
+    }
+    setAddingCandidateId(candidate.id);
+    try {
+      const defaultEnvKeys = candidate.defaultEnv ? Object.keys(candidate.defaultEnv) : [];
+      const applyEnv = defaultEnvKeys.length > 0 && snapshot.encryptionAvailable;
+      const nextSnap = await upsert({
+        id: candidate.id,
+        label: candidate.label,
+        enabled: true,
+        command: candidate.commandPath,
+        args: candidate.args,
+        ...(applyEnv && candidate.defaultEnv ? { envPatch: { set: { ...candidate.defaultEnv } } } : {}),
+        icon: {
+          kind: 'monogram',
+          text: defaultMonogramText(candidate.label),
+          colorToken: candidate.colorToken,
+        },
+      });
+      if (defaultEnvKeys.length > 0 && !snapshot.encryptionAvailable) {
+        showToast({
+          message: t('customAcpDefaultEnvSkipped', { keys: defaultEnvKeys.join(', ') }),
+          kind: 'warn',
+        });
+      }
+      const createdId = nextSnap.profiles.find((p) => p.id === candidate.id)?.id ?? candidate.id;
+      void discover();
+      // 添加后自动执行一次握手验证（不阻塞列表更新）。
+      const res = await probe(createdId, 'handshake');
+      const badge = STATUS_BADGE_MAP[res.status];
+      showToast({
+        message: `${candidate.label} · ${t(badge.key)}${res.agentName ? ` (${res.agentName})` : ''}`,
+        kind: res.status === 'initialized' || res.status === 'session-ready' ? 'success' : 'warn',
+      });
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    } finally {
+      setAddingCandidateId(null);
+    }
   };
 
   const handleSave = async (): Promise<void> => {
@@ -190,7 +296,9 @@ export function SettingsCustomAcp(): JSX.Element {
               },
             }
           : {}),
-        ...(draft.systemPrompt.trim() ? { systemPrompt: draft.systemPrompt.trim() } : {}),
+        systemPrompt: draft.systemPrompt.trim(),
+        defaultModel: draft.defaultModel.trim(),
+        defaultEffort: draft.defaultEffort.trim(),
         icon,
       });
       setDraft(null);
@@ -270,6 +378,9 @@ export function SettingsCustomAcp(): JSX.Element {
   };
 
   const readOnlyStore = snapshot.storeCorrupt === true;
+  const availableCandidates = discovered.filter(
+    (c) => !c.alreadyAdded && !snapshot.profiles.some((p) => p.id === c.id),
+  );
 
   return (
     <div className="space-y-5">
@@ -287,17 +398,28 @@ export function SettingsCustomAcp(): JSX.Element {
         <span>{t('customAcpRiskBanner')}</span>
       </div>
 
-      {/* 顶部操作栏：添加 + 分组锚点 */}
+      {/* 顶部操作栏：手动添加 + 重新扫描 + 分组锚点 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <button
-          type="button"
-          disabled={readOnlyStore}
-          onClick={openCreate}
-          className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
-        >
-          <Plus size={14} />
-          <span>{t('customAcpAdd')}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={readOnlyStore}
+            onClick={openCreate}
+            className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            <Plus size={14} />
+            <span>{t('customAcpAdd')}</span>
+          </button>
+          <button
+            type="button"
+            disabled={discovering}
+            onClick={() => void discover()}
+            className="inline-flex items-center gap-1.5 rounded-full bg-bg-input px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+          >
+            <RefreshCw size={13} className={discovering ? 'animate-spin' : ''} />
+            <span>{discovering ? t('customAcpScanning') : t('customAcpRescan')}</span>
+          </button>
+        </div>
 
         <div className="flex items-center gap-2 text-[12px] text-ink-soft">
           <span className="shrink-0">{t('customAcpGroupAnchor')}</span>
@@ -318,6 +440,98 @@ export function SettingsCustomAcp(): JSX.Element {
             ))}
           </Select>
         </div>
+      </div>
+
+      {/* 本机已检测到（自动发现） */}
+      <div className="space-y-2.5 rounded-2xl border border-line bg-bg-panel p-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 text-[13px] font-semibold text-ink">
+              <Sparkles size={14} className="shrink-0 text-accent" />
+              <span>{t('customAcpDiscoverTitle')}</span>
+              {availableCandidates.length > 0 && (
+                <span className="shrink-0 rounded-md bg-accent/12 px-1.5 py-0.5 text-[10.5px] font-medium text-accent tabular-nums">
+                  {availableCandidates.length}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11.5px] leading-4 text-ink-faint">{t('customAcpDiscoverSubtitle')}</p>
+          </div>
+        </div>
+
+        {discovering && availableCandidates.length === 0 ? (
+          <div className="flex items-center gap-2 py-2 text-[12px] text-ink-faint">
+            <BrandSpinner size={12} color="var(--accent)" />
+            <span>{t('customAcpScanning')}</span>
+          </div>
+        ) : availableCandidates.length === 0 ? (
+          <p className="py-1 text-[12px] text-ink-faint">{t('customAcpDiscoverEmpty')}</p>
+        ) : (
+          <div className="divide-y divide-line/40">
+            {availableCandidates.map((candidate) => {
+              const tierMeta = TIER_BADGE_MAP[candidate.kind];
+              const isAdding = addingCandidateId === candidate.id;
+              const envKeys = candidate.defaultEnv ? Object.keys(candidate.defaultEnv) : [];
+              return (
+                <div key={`${candidate.kind}:${candidate.id}:${candidate.commandPath}`} className="flex items-start gap-3 py-2.5 first:pt-1 last:pb-0.5">
+                  <div className="mt-0.5 shrink-0">
+                    <EngineIcon
+                      engine={ACP_MANIFEST.id}
+                      size={18}
+                      customIcon={{
+                        kind: 'monogram',
+                        text: defaultMonogramText(candidate.label),
+                        colorToken: candidate.colorToken,
+                      }}
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-ink">{candidate.label}</span>
+                      <span className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${tierMeta.cls}`}>
+                        {t(tierMeta.key)}
+                      </span>
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-ink-faint">
+                      {candidate.commandPath}
+                      {candidate.args.length > 0 ? ` ${candidate.args.join(' ')}` : ''}
+                    </div>
+                    {candidate.kind === 'heuristic' && (
+                      <div className="text-[11px] leading-4 text-warn">{t('customAcpHeuristicHint')}</div>
+                    )}
+                    {!candidate.runnable && (
+                      <div className="text-[11px] leading-4 text-warn">{t('customAcpShimRejectedHint')}</div>
+                    )}
+                    {envKeys.length > 0 && candidate.runnable && (
+                      <div className="text-[11px] leading-4 text-ink-faint">
+                        {t('customAcpDefaultEnvHint', { keys: envKeys.join(', ') })}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={readOnlyStore || isAdding}
+                    onClick={() => void handleQuickAdd(candidate)}
+                    className={`mt-0.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                      candidate.runnable
+                        ? 'bg-accent text-white hover:opacity-90'
+                        : 'bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+                    }`}
+                  >
+                    {isAdding && <BrandSpinner size={11} color="#ffffff" />}
+                    <span>
+                      {isAdding
+                        ? t('customAcpAdding')
+                        : candidate.runnable
+                          ? t('customAcpOneClickAdd')
+                          : t('customAcpSelectBinary')}
+                    </span>
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 新建 / 编辑表单 */}
@@ -363,15 +577,26 @@ export function SettingsCustomAcp(): JSX.Element {
               />
             </label>
 
-            <label className="space-y-1">
+            <div className="space-y-1">
               <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpCommand')}</span>
-              <input
-                value={draft.command}
-                onChange={(e) => setDraft({ ...draft, command: e.target.value })}
-                placeholder={t('customAcpCommandPlaceholder')}
-                className="w-full rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
-              />
-            </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  value={draft.command}
+                  onChange={(e) => setDraft({ ...draft, command: e.target.value })}
+                  placeholder={t('customAcpCommandPlaceholder')}
+                  className="min-w-0 flex-1 rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleBrowseExecutable()}
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-bg-active px-2.5 py-1.5 text-[12px] text-ink transition hover:bg-bg-hover"
+                >
+                  <FolderOpen size={13} />
+                  <span>{t('customAcpBrowse')}</span>
+                </button>
+              </div>
+              <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpCommandHint')}</span>
+            </div>
           </div>
 
           <label className="block space-y-1">
@@ -386,87 +611,85 @@ export function SettingsCustomAcp(): JSX.Element {
             <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpArgsHint')}</span>
           </label>
 
-          {/* 加密环境变量区（永不回显已存明文） */}
+          {/* 加密环境变量区（永不回显已存明文；安全存储不可用时仍可删除旧键） */}
           <div className="space-y-2">
             <div className="text-[11.5px] font-medium text-ink-soft">{t('customAcpEnv')}</div>
-            {!snapshot.encryptionAvailable ? (
+            {!snapshot.encryptionAvailable && (
               <div className="rounded-lg bg-warn/10 px-3 py-2 text-[11.5px] text-warn">
                 {t('customAcpEnvUnavailable')}
               </div>
-            ) : (
-              <>
-                {(draft.existingEnvKeys.length > 0 || draft.envPendingSet.length > 0) && (
-                  <div className="space-y-1.5">
-                    {draft.existingEnvKeys
-                      .filter((k) => !draft.envRemove.includes(k) && !draft.envPendingSet.some((p) => p.key === k))
-                      .map((key) => (
-                        <div key={key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
-                          <span className="min-w-0 flex-1 truncate font-mono text-ink">{key}</span>
-                          <span className="shrink-0 rounded-md bg-ok/12 px-1.5 py-0.5 text-[10.5px] text-ok">
-                            {t('customAcpEnvSetBadge')}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setDraft({ ...draft, envRemove: [...draft.envRemove, key] })}
-                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                          >
-                            {t('customAcpDelete')}
-                          </button>
-                        </div>
-                      ))}
-                    {draft.envPendingSet.map((entry) => (
-                      <div key={entry.key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
-                        <span className="min-w-0 flex-1 truncate font-mono text-ink">{entry.key}</span>
-                        <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
-                          ••••••••
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              envPendingSet: draft.envPendingSet.filter((p) => p.key !== entry.key),
-                            })
-                          }
-                          className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                        >
-                          {t('customAcpDelete')}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <input
-                    value={newEnvKey}
-                    onChange={(e) => setNewEnvKey(e.target.value)}
-                    placeholder={t('customAcpEnvKeyPlaceholder')}
-                    className="min-w-[150px] flex-1 rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
-                  />
-                  <input
-                    type="password"
-                    value={newEnvVal}
-                    onChange={(e) => setNewEnvVal(e.target.value)}
-                    placeholder={t('customAcpEnvValuePlaceholder')}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        handleAddPendingEnv();
+            )}
+            {(draft.existingEnvKeys.length > 0 || draft.envPendingSet.length > 0) && (
+              <div className="space-y-1.5">
+                {draft.existingEnvKeys
+                  .filter((k) => !draft.envRemove.includes(k) && !draft.envPendingSet.some((p) => p.key === k))
+                  .map((key) => (
+                    <div key={key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
+                      <span className="min-w-0 flex-1 truncate font-mono text-ink">{key}</span>
+                      <span className="shrink-0 rounded-md bg-ok/12 px-1.5 py-0.5 text-[10.5px] text-ok">
+                        {t('customAcpEnvSetBadge')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setDraft({ ...draft, envRemove: [...draft.envRemove, key] })}
+                        className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                      >
+                        {t('customAcpDelete')}
+                      </button>
+                    </div>
+                  ))}
+                {draft.envPendingSet.map((entry) => (
+                  <div key={entry.key} className="flex items-center justify-between gap-2 rounded-lg bg-bg-input px-3 py-1.5 text-[12px]">
+                    <span className="min-w-0 flex-1 truncate font-mono text-ink">{entry.key}</span>
+                    <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10.5px] text-accent">
+                      ••••••••
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          envPendingSet: draft.envPendingSet.filter((p) => p.key !== entry.key),
+                        })
                       }
-                    }}
-                    className="min-w-[180px] flex-[1.4] rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
-                  />
-                  <button
-                    type="button"
-                    disabled={!newEnvKey.trim()}
-                    onClick={handleAddPendingEnv}
-                    className="shrink-0 rounded-lg bg-bg-active px-3 py-1.5 text-[12px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-45"
-                  >
-                    {t('customAcpEnvAdd')}
-                  </button>
-                </div>
-              </>
+                      className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                    >
+                      {t('customAcpDelete')}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {snapshot.encryptionAvailable && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={newEnvKey}
+                  onChange={(e) => setNewEnvKey(e.target.value)}
+                  placeholder={t('customAcpEnvKeyPlaceholder')}
+                  className="min-w-[150px] flex-1 rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                />
+                <input
+                  type="password"
+                  value={newEnvVal}
+                  onChange={(e) => setNewEnvVal(e.target.value)}
+                  placeholder={t('customAcpEnvValuePlaceholder')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddPendingEnv();
+                    }
+                  }}
+                  className="min-w-[180px] flex-[1.4] rounded-lg bg-bg-input px-2.5 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                />
+                <button
+                  type="button"
+                  disabled={!newEnvKey.trim()}
+                  onClick={handleAddPendingEnv}
+                  className="shrink-0 rounded-lg bg-bg-active px-3 py-1.5 text-[12px] font-medium text-ink transition hover:bg-bg-hover disabled:opacity-45"
+                >
+                  {t('customAcpEnvAdd')}
+                </button>
+              </div>
             )}
           </div>
 
@@ -506,6 +729,54 @@ export function SettingsCustomAcp(): JSX.Element {
               </div>
             </div>
           </div>
+
+          {/* 自定义默认模型与思考深度（仅新建/切入会话生效，对话内临时切换绝不覆盖） */}
+          {(() => {
+            const draftProbe = draft.id ? lastProbeById[draft.id] : undefined;
+            const modelListId = draft.id ? `acp-default-models-${draft.id}` : 'acp-default-models-new';
+            const effortListId = draft.id ? `acp-default-efforts-${draft.id}` : 'acp-default-efforts-new';
+            return (
+              <div className="space-y-1.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpDefaultModel')}</span>
+                    <input
+                      list={draftProbe?.availableModels?.length ? modelListId : undefined}
+                      value={draft.defaultModel}
+                      onChange={(e) => setDraft({ ...draft, defaultModel: e.target.value })}
+                      placeholder={t('customAcpDefaultModelPlaceholder')}
+                      className="w-full rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                    />
+                    {draftProbe?.availableModels?.length ? (
+                      <datalist id={modelListId}>
+                        {draftProbe.availableModels.map((m) => (
+                          <option key={m.id} value={m.id}>{m.name ? `${m.name} (${m.id})` : m.id}</option>
+                        ))}
+                      </datalist>
+                    ) : null}
+                  </label>
+                  <label className="space-y-1">
+                    <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpDefaultEffort')}</span>
+                    <input
+                      list={draftProbe?.effortOptions?.length ? effortListId : undefined}
+                      value={draft.defaultEffort}
+                      onChange={(e) => setDraft({ ...draft, defaultEffort: e.target.value })}
+                      placeholder={t('customAcpDefaultEffortPlaceholder')}
+                      className="w-full rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+                    />
+                    {draftProbe?.effortOptions?.length ? (
+                      <datalist id={effortListId}>
+                        {draftProbe.effortOptions.map((eff) => (
+                          <option key={eff} value={eff} />
+                        ))}
+                      </datalist>
+                    ) : null}
+                  </label>
+                </div>
+                <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpDefaultsHint')}</span>
+              </div>
+            );
+          })()}
 
           <label className="block space-y-1">
             <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpSystemPrompt')}</span>
@@ -575,6 +846,26 @@ export function SettingsCustomAcp(): JSX.Element {
                       {resumableFlag !== undefined && (
                         <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 text-[10.5px] text-ink-soft">
                           {resumableFlag ? t('customAcpResumableYes') : t('customAcpResumableNo')}
+                        </span>
+                      )}
+                      {latestProbe?.modelCount !== undefined && latestProbe.modelCount > 0 && (
+                        <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 text-[10.5px] text-ink-soft tabular-nums">
+                          {t('customAcpProbeModelsCount', { n: latestProbe.modelCount })}
+                        </span>
+                      )}
+                      {latestProbe?.effortOptions && latestProbe.effortOptions.length > 0 && (
+                        <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 text-[10.5px] text-ink-soft tabular-nums">
+                          {t('customAcpProbeEffortCount', { n: latestProbe.effortOptions.length })}
+                        </span>
+                      )}
+                      {profile.defaultModel && (
+                        <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft">
+                          {t('customAcpDefaultModelBadge', { model: profile.defaultModel })}
+                        </span>
+                      )}
+                      {profile.defaultEffort && (
+                        <span className="shrink-0 rounded-md bg-bg-input px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft">
+                          {t('customAcpDefaultEffortBadge', { effort: profile.defaultEffort })}
                         </span>
                       )}
                     </div>

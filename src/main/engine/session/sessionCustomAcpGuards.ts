@@ -50,6 +50,14 @@ export function copyCustomAcpMetaFields(src: SessionMeta): Partial<SessionMeta> 
   };
 }
 
+export function copyNativeForkUsageBaseline(
+  src: SessionMeta,
+  native: { engineSessionId: string } | null,
+): Partial<SessionMeta> {
+  if (!native?.engineSessionId || !src.customAcpPromptUsageBaseline) return {};
+  return { customAcpPromptUsageBaseline: { ...src.customAcpPromptUsageBaseline } };
+}
+
 /** 创建会话前的自定义 ACP 守卫（禁赛马 / 禁 XAgent / 禁 Worktree / 校验配置处于 active）。 */
 export function resolveCustomAcpProfileForCreate(req: SessionCreateRequest): AdminCustomAcpProfile | undefined {
   if (!isCustomAcpEngine(req.engine)) return undefined;
@@ -186,14 +194,17 @@ export async function ensureCreateSessionTrust(params: {
   return pendingStoreConfirmRoots;
 }
 
-/** 计算创建期初始 model/effort/status（自定义 ACP 清空 model/effort 并跳过冷启置 idle）。 */
+/** 计算创建期初始 model/effort/status（已过信任闸的自定义 ACP 冷启拉取模型与档位，优先取用户显式传入 → Profile 自定义默认 → 空值由 CLI 决定）。 */
 export function resolveCreateSessionInitialState(
   engine: EngineId,
   modelId: string,
   effort: string | undefined,
+  customAcpProfile?: Pick<AdminCustomAcpProfile, 'defaultModel' | 'defaultEffort'>,
 ): { modelId: string; effort: string | undefined; status: 'idle' | 'starting'; skipColdStart: boolean } {
   if (isCustomAcpEngine(engine)) {
-    return { modelId: '', effort: undefined, status: 'idle', skipColdStart: true };
+    const resolvedModel = modelId.trim() || customAcpProfile?.defaultModel?.trim() || '';
+    const resolvedEffort = effort?.trim() || customAcpProfile?.defaultEffort?.trim() || undefined;
+    return { modelId: resolvedModel, effort: resolvedEffort, status: 'starting', skipColdStart: false };
   }
   return { modelId, effort, status: 'starting', skipColdStart: false };
 }
@@ -221,11 +232,18 @@ export function resolveSessionSwitchTarget(params: {
     ? undefined
     : opts?.agentPreset || (engineChanged ? defaults?.agentPreset || undefined : srcMeta.agentPreset) || undefined;
   const customAcp = isCustomAcpEngine(engine);
+  const targetAcpProfile = customAcp
+    ? customAcpProfileStore.getProfile(opts?.customAcpEngineId?.trim() || (isCustomAcpEngine(srcMeta.engine) ? srcMeta.customAcpEngineId : undefined))
+    : undefined;
   return {
     engineChanged,
-    targetModel: customAcp ? '' : opts?.modelId || (engineChanged ? defaultsModel : srcMeta.modelId),
+    targetModel: customAcp
+      ? (opts?.modelId?.trim() || targetAcpProfile?.defaultModel?.trim() || '')
+      : opts?.modelId || (engineChanged ? defaultsModel : srcMeta.modelId),
     targetEffort: customAcp
-      ? undefined
+      ? (opts?.effort !== undefined
+          ? opts.effort || undefined
+          : targetAcpProfile?.defaultEffort?.trim() || undefined)
       : opts?.effort !== undefined
         ? opts.effort || undefined
         : engineChanged

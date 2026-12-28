@@ -86,7 +86,13 @@ export interface AdminCustomAcpProfile {
   args: string[];
   envMeta: CustomAcpEnvMetaEntry[];
   systemPrompt?: string;
+  /** 用户自定义的默认模型 ID（仅新建/切入会话时作默认值，会话内切模绝不回写覆盖）。 */
+  defaultModel?: string;
+  /** 用户自定义的默认思考深度（仅新建/切入会话时作默认值，会话内切档绝不回写覆盖）。 */
+  defaultEffort?: string;
   icon?: CustomAcpProfileIcon;
+  /** 桌面本地 Profile 创建代次；防止同 ID 删除重建后旧探针串写。 */
+  generation?: string;
   configRevision: number;
   configFingerprint?: CustomAcpConfigFingerprint;
   status: CustomAcpProfileStatus;
@@ -106,6 +112,10 @@ export interface AdminCustomAcpProfileInput {
     set?: Record<string, string>;
     remove?: string[];
   };
+  /** 可选自定义默认模型（`undefined` = 保留原值，空串 = 清空）。 */
+  defaultModel?: string;
+  /** 可选自定义默认思考深度（`undefined` = 保留原值，空串 = 清空）。 */
+  defaultEffort?: string;
   systemPrompt?: string;
   icon?: CustomAcpProfileIcon;
 }
@@ -146,9 +156,54 @@ export interface CustomAcpProbeResult {
   supportsLoadSession?: boolean;
   supportsResumeSession?: boolean;
   supportsImagePrompt?: boolean;
+  /** session 探针解析出的可用模型数量（零敏感数据）。 */
+  modelCount?: number;
+  /** session 探针解析出的当前模型 ID。 */
+  currentModel?: string;
+  /** session 探针解析出的可用模型列表（仅作设置页下拉建议，不自动覆写用户默认模型）。 */
+  availableModels?: Array<{ id: string; name?: string }>;
+  /** session 探针解析出的可用思考深度档位列表。 */
+  effortOptions?: string[];
+  /** session 探针解析出的当前思考深度档位。 */
+  currentEffort?: string;
   error?: string;
   stderrSummary?: string;
   checkedAt: number;
+}
+
+export type CustomAcpDiscoveryKind = 'popular' | 'registry' | 'heuristic';
+
+export type CustomAcpDiscoveryIssue = 'shim-unwrapped-rejected';
+
+/** 本机只读自动发现结果项（绝不含任何凭据明文；仅用于桌面设置页展示与一键添加）。 */
+export interface DiscoveredCustomAcpCandidate {
+  id: CustomAcpProfileId;
+  label: string;
+  kind: CustomAcpDiscoveryKind;
+  /** 命中的命令名（如 `qoderclicn`、`codebuddy`）。 */
+  commandName: string;
+  /** 扫描命中的可执行路径（Windows shim 未解包时为原始脚本路径）。 */
+  commandPath: string;
+  /** 若可安全解包并直跑则为规范化真实路径。 */
+  resolvedPath?: string;
+  /** 预填启动参数。 */
+  args: string[];
+  /** 可选非敏感默认开关环境变量（仅预设静态白名单）。 */
+  defaultEnv?: Record<string, string>;
+  colorToken: CustomAcpColorToken;
+  homepageUrl?: string;
+  note?: string;
+  /** 是否可通过当前 strictShimUnwrap / rejectUnc 策略安全直接启动。 */
+  runnable: boolean;
+  issue?: CustomAcpDiscoveryIssue;
+  /** 是否已存在于当前自定义 ACP 配置列表中。 */
+  alreadyAdded: boolean;
+  existingProfileId?: CustomAcpProfileId;
+}
+
+export interface CustomAcpDiscoveryResult {
+  items: DiscoveredCustomAcpCandidate[];
+  scannedAt: number;
 }
 
 /** EngineConfigsSnapshot 中叠加的自定义 ACP 聚合摘要（不占内置 EngineProbeStore 槽位）。 */

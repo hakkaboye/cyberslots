@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -249,5 +249,92 @@ describe('CustomAcpProfileStore', () => {
     expect(reloaded.isTrustedGrant(insideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
     expect(reloaded.getTargetState(outsideId)).toBe('active');
     expect(reloaded.isTrustedGrant(outsideId, CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+  });
+
+  it('自定义 defaultModel / defaultEffort 持久化：undefined 保留、空串清空、不失效信任', async () => {
+    const exe = makeDummyExe(rootDir, 'defaults-cli.sh');
+    const store = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    const s1 = await store.upsert({
+      id: 'defaults-acp',
+      label: 'Defaults ACP',
+      command: exe,
+      args: ['--acp'],
+      enabled: true,
+      defaultModel: '  model-alpha  ',
+      defaultEffort: 'high',
+    });
+    expect(s1.profiles[0]!.defaultModel).toBe('model-alpha');
+    expect(s1.profiles[0]!.defaultEffort).toBe('high');
+    await store.addTrustedGrant('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD);
+
+    // 停用/启用时不传 defaultModel/defaultEffort 必须保留原值且信任不失效
+    const s2 = await store.upsert({
+      id: 'defaults-acp',
+      label: 'Defaults ACP',
+      command: exe,
+      args: ['--acp'],
+      enabled: false,
+    });
+    expect(s2.profiles[0]!.defaultModel).toBe('model-alpha');
+    expect(s2.profiles[0]!.defaultEffort).toBe('high');
+    // 停用态运行时拒绝授权判定，但底层信任记录未被清空
+    expect(store.isTrustedGrant('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+
+    // 重新启用并显式空串清空默认值：原信任记录依然有效
+    const s3 = await store.upsert({
+      id: 'defaults-acp',
+      label: 'Defaults ACP',
+      command: exe,
+      args: ['--acp'],
+      enabled: true,
+      defaultModel: '',
+      defaultEffort: '   ',
+    });
+    expect(s3.profiles[0]!.defaultModel).toBeUndefined();
+    expect(s3.profiles[0]!.defaultEffort).toBeUndefined();
+    expect(store.isTrustedGrant('defaults-acp', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+  });
+
+  it('写盘失败回滚内存，后续成功写入不会夹带失败操作；旧探针按 configRevision 丢弃', async () => {
+    const store = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    const created = await store.upsert({ id: 'keep-me', label: 'Keep Me', command: exeA, args: [], enabled: true });
+    const revision = created.profiles[0]!.configRevision;
+    await store.updateProbeResult({ profileId: 'keep-me', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, revision);
+
+    const filePath = join(rootDir, CUSTOM_ACP_STORE_FILENAME);
+    rmSync(filePath, { force: true });
+    mkdirSync(filePath);
+    await expect(store.delete('keep-me')).rejects.toThrow();
+    expect(store.getProfile('keep-me')).toBeDefined();
+
+    rmSync(filePath, { recursive: true, force: true });
+    await store.upsert({ id: 'second', label: 'Second', command: exeB, args: [], enabled: true });
+    const reloaded = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    reloaded.load();
+    expect(reloaded.getAdminSnapshot().profiles.map((p) => p.id).sort()).toEqual(['keep-me', 'second']);
+
+    const changed = await store.upsert({ id: 'keep-me', label: 'Keep Me', command: exeB, args: [], enabled: true });
+    const nextRevision = changed.profiles[0]!.configRevision;
+    expect(nextRevision).toBeGreaterThan(revision);
+    await store.updateProbeResult({ profileId: 'keep-me', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, revision);
+    expect(store.getAdminSnapshot().profiles.find((p) => p.id === 'keep-me')?.status).toBe('unverified');
+    await store.updateProbeResult({ profileId: 'keep-me', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, nextRevision);
+    expect(store.getAdminSnapshot().profiles.find((p) => p.id === 'keep-me')?.status).toBe('session-ready');
+  });
+
+  it('同 ID 删除重建后，旧 generation 探针不得写入新 Profile', async () => {
+    const store = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    const first = await store.upsert({ id: 'same-id', label: 'First', command: exeA, args: [], enabled: true });
+    const firstGeneration = first.profiles[0]!.generation!;
+    await store.delete('same-id');
+    const rebuilt = await store.upsert({ id: 'same-id', label: 'Rebuilt', command: exeB, args: [], enabled: true });
+    const nextGeneration = rebuilt.profiles[0]!.generation!;
+    expect(nextGeneration).not.toBe(firstGeneration);
+    expect(rebuilt.profiles[0]!.configRevision).toBe(1);
+
+    await store.updateProbeResult({ profileId: 'same-id', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, 1, firstGeneration);
+    expect(store.getAdminSnapshot().profiles[0]!.status).toBe('unverified');
+    await store.updateProbeResult({ profileId: 'same-id', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, 1, nextGeneration);
+    expect(store.getAdminSnapshot().profiles[0]!.status).toBe('session-ready');
   });
 });

@@ -58,6 +58,8 @@ const MAX_ARGS_COUNT = 64;
 const MAX_ARG_LEN = 2048;
 const MAX_ENV_ENTRIES = 64;
 const MAX_SYSTEM_PROMPT_LEN = 16_000;
+const MAX_DEFAULT_MODEL_LEN = 256;
+const MAX_DEFAULT_EFFORT_LEN = 64;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 interface PersistedProbeSummary {
@@ -80,7 +82,10 @@ interface PersistedCustomAcpProfile {
   args: string[];
   encEnv?: Record<string, string>;
   systemPrompt?: string;
+  defaultModel?: string;
+  defaultEffort?: string;
   icon?: CustomAcpProfileIcon;
+  generation?: string;
   configRevision: number;
   needsRebind?: boolean;
   lastProbe?: PersistedProbeSummary;
@@ -217,11 +222,20 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
     typeof r.systemPrompt === 'string' && r.systemPrompt.trim()
       ? r.systemPrompt.slice(0, MAX_SYSTEM_PROMPT_LEN)
       : undefined;
+  const defaultModel =
+    typeof r.defaultModel === 'string' && r.defaultModel.trim()
+      ? r.defaultModel.trim().slice(0, MAX_DEFAULT_MODEL_LEN)
+      : undefined;
+  const defaultEffort =
+    typeof r.defaultEffort === 'string' && r.defaultEffort.trim()
+      ? r.defaultEffort.trim().slice(0, MAX_DEFAULT_EFFORT_LEN)
+      : undefined;
   const icon = normalizeCustomAcpIcon(r.icon as CustomAcpProfileIcon | undefined, r.id, label);
   const configRevision =
     typeof r.configRevision === 'number' && Number.isInteger(r.configRevision) && r.configRevision >= 1
       ? r.configRevision
       : 1;
+  const generation = typeof r.generation === 'string' && r.generation.trim() ? r.generation : randomUUID();
   const needsRebind = r.needsRebind === true ? true : undefined;
   let lastProbe: PersistedProbeSummary | undefined;
   if (r.lastProbe && typeof r.lastProbe === 'object' && !Array.isArray(r.lastProbe)) {
@@ -248,7 +262,10 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
     args,
     ...(encEnv ? { encEnv } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
+    ...(defaultModel ? { defaultModel } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
     icon,
+    generation,
     configRevision,
     ...(needsRebind ? { needsRebind } : {}),
     ...(lastProbe ? { lastProbe } : {}),
@@ -280,6 +297,7 @@ export class CustomAcpProfileStore {
   private storeCorrupt = false;
   private revision = 0;
   private state: PersistedCustomAcpStoreFile = emptyStoreFile();
+  private transactionPrevious: PersistedCustomAcpStoreFile | undefined;
   private mutex: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<(snapshot: AdminCustomAcpStoreSnapshot) => void>();
 
@@ -387,6 +405,22 @@ export class CustomAcpProfileStore {
     return run;
   }
 
+  private withStateTransaction<T>(fn: () => Promise<T>): Promise<T> {
+    return this.withMutex(async () => {
+      const before = this.state;
+      this.transactionPrevious = before;
+      this.state = structuredClone(before);
+      try {
+        return await fn();
+      } catch (err) {
+        this.state = before;
+        throw err;
+      } finally {
+        this.transactionPrevious = undefined;
+      }
+    });
+  }
+
   private async persistLocked(): Promise<void> {
     if (this.storeCorrupt) {
       throw new Error('Custom ACP profile store is corrupt or from a newer version; writes are blocked to protect existing data.');
@@ -394,9 +428,14 @@ export class CustomAcpProfileStore {
     const file = this.filePath();
     assertRegularFileOrMissing(file);
     mkdirSync(dirname(file), { recursive: true });
+    const candidate = this.state;
+    const previous = this.transactionPrevious;
+    if (previous) this.state = previous;
     try {
-      await writeJsonAtomic(file, this.state, { mode: 0o600 });
+      await writeJsonAtomic(file, candidate, { mode: 0o600 });
+      if (previous) this.state = candidate;
     } catch (err) {
+      if (previous) this.state = previous;
       reportPersistError('custom-acp', file, err);
       throw err;
     }
@@ -439,7 +478,10 @@ export class CustomAcpProfileStore {
       args: [...profile.args],
       envMeta,
       ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
+      ...(profile.defaultModel ? { defaultModel: profile.defaultModel } : {}),
+      ...(profile.defaultEffort ? { defaultEffort: profile.defaultEffort } : {}),
       icon: normalizeCustomAcpIcon(profile.icon, profile.id, profile.label),
+      ...(profile.generation ? { generation: profile.generation } : {}),
       configRevision: profile.configRevision,
       status: this.effectiveStatus(profile),
       ...(profile.lastProbe?.error ? { lastError: profile.lastProbe.error } : {}),
@@ -509,7 +551,7 @@ export class CustomAcpProfileStore {
 
   async upsert(input: AdminCustomAcpProfileInput): Promise<AdminCustomAcpStoreSnapshot> {
     this.ensureLoaded();
-    return this.withMutex(async () => {
+    return this.withStateTransaction(async () => {
       if (this.storeCorrupt) {
         throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
       }
@@ -611,6 +653,21 @@ export class CustomAcpProfileStore {
       const promptChanged = !existing || (existing.systemPrompt ?? '') !== (systemPrompt ?? '');
       const execConfigChanged = commandChanged || argsChanged || envChanged || promptChanged;
 
+      // defaultModel / defaultEffort 仅在显式传入时更新（undefined 保留原值，空串清空）；
+      // 变更它们不使可执行信任或探针失效。
+      const nextDefaultModel =
+        input.defaultModel === undefined
+          ? existing?.defaultModel
+          : input.defaultModel.trim()
+            ? input.defaultModel.trim().slice(0, MAX_DEFAULT_MODEL_LEN)
+            : undefined;
+      const nextDefaultEffort =
+        input.defaultEffort === undefined
+          ? existing?.defaultEffort
+          : input.defaultEffort.trim()
+            ? input.defaultEffort.trim().slice(0, MAX_DEFAULT_EFFORT_LEN)
+            : undefined;
+
       const nextProfile: PersistedCustomAcpProfile = {
         id,
         label,
@@ -619,7 +676,10 @@ export class CustomAcpProfileStore {
         args,
         ...(Object.keys(nextEncEnv).length > 0 ? { encEnv: nextEncEnv } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
+        ...(nextDefaultModel ? { defaultModel: nextDefaultModel } : {}),
+        ...(nextDefaultEffort ? { defaultEffort: nextDefaultEffort } : {}),
         icon: normalizeCustomAcpIcon(input.icon ?? existing?.icon, id, label),
+        generation: existing?.generation ?? randomUUID(),
         configRevision: existing ? (execConfigChanged ? existing.configRevision + 1 : existing.configRevision) : 1,
         // 重新保存配置（尤其更新路径）时清除 needsRebind；若修改执行配置则清掉旧探针结果。
         ...(execConfigChanged ? {} : existing?.lastProbe ? { lastProbe: existing.lastProbe } : {}),
@@ -648,7 +708,7 @@ export class CustomAcpProfileStore {
 
   async delete(id: string): Promise<AdminCustomAcpStoreSnapshot> {
     this.ensureLoaded();
-    return this.withMutex(async () => {
+    return this.withStateTransaction(async () => {
       if (this.storeCorrupt) {
         throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
       }
@@ -665,7 +725,7 @@ export class CustomAcpProfileStore {
 
   async reorder(ids: string[]): Promise<AdminCustomAcpStoreSnapshot> {
     this.ensureLoaded();
-    return this.withMutex(async () => {
+    return this.withStateTransaction(async () => {
       if (this.storeCorrupt) {
         throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
       }
@@ -688,7 +748,7 @@ export class CustomAcpProfileStore {
 
   async setGroupAnchor(anchor: CustomAcpGroupAnchor): Promise<AdminCustomAcpStoreSnapshot> {
     this.ensureLoaded();
-    return this.withMutex(async () => {
+    return this.withStateTransaction(async () => {
       if (this.storeCorrupt) {
         throw new Error('Custom ACP store is read-only due to corruption or newer schema version.');
       }
@@ -699,12 +759,13 @@ export class CustomAcpProfileStore {
     });
   }
 
-  async updateProbeResult(result: CustomAcpProbeResult): Promise<void> {
+  async updateProbeResult(result: CustomAcpProbeResult, expectedConfigRevision?: number, expectedGeneration?: string): Promise<void> {
     this.ensureLoaded();
-    await this.withMutex(async () => {
+    await this.withStateTransaction(async () => {
       if (this.storeCorrupt) return;
       const hit = this.state.profiles.find((p) => p.id === result.profileId);
-      if (!hit) return;
+      if (!hit || (expectedConfigRevision !== undefined && hit.configRevision !== expectedConfigRevision)) return;
+      if (expectedGeneration !== undefined && hit.generation !== expectedGeneration) return;
       hit.lastProbe = {
         status: result.status,
         checkedAt: result.checkedAt,
@@ -777,8 +838,10 @@ export class CustomAcpProfileStore {
         const key = randomBytes(32);
         this.state.encFingerprintKey = this.crypto.encryptString(key.toString('base64')).toString('base64');
         this.cachedFingerprintKey = key;
-        // 异步落盘密钥（失败时仍保持当前会话内一致，下轮再试）
+        // 异步落盘密钥；若事务候选已提交，必须把本次生成的密文合并回最终 state，防重启后原生 resume 失配。
+        const encrypted = this.state.encFingerprintKey;
         void this.withMutex(async () => {
+          this.state.encFingerprintKey ??= encrypted;
           await this.persistLocked();
         }).catch(() => undefined);
         return { mode: 'keyed', key };
@@ -920,7 +983,7 @@ export class CustomAcpProfileStore {
 
   async addTrustedGrant(profileId: string, cwd: string): Promise<void> {
     this.ensureLoaded();
-    await this.withMutex(async () => {
+    await this.withStateTransaction(async () => {
       if (this.storeCorrupt) {
         throw new Error('Custom ACP store is read-only; cannot persist trust grant.');
       }

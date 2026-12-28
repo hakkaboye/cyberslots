@@ -2,7 +2,7 @@
  * Engine config/CLI update, catalog, Antigravity account pool, usage, pricing & quota IPC domain registration.
  */
 
-import { app } from 'electron';
+import { BrowserWindow, app, dialog } from 'electron';
 import { join } from 'node:path';
 import { antigravityAccountPoolSupported, isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { AdminCustomAcpProfileInput, CustomAcpGroupAnchor } from '@shared/customAcp';
@@ -42,6 +42,7 @@ import {
   setEngineCliUpdateProgressListener,
 } from '../engine/engineCliUpdate';
 import {
+  discoverPluginCustomAcp,
   fetchPluginCatalogSnapshot,
   getPluginWarmupService,
   openPluginAccountPool,
@@ -632,6 +633,35 @@ export function registerEngineIpc({
     async (_e, id: string, mode: 'handshake' | 'session') => {
       await waitForDarwinLoginShellEnv();
       return probePluginCustomAcp(id, mode === 'session' ? 'session' : 'handshake');
+    },
+    'custom-acp',
+  );
+  handle(
+    IPC.customAcpDiscover,
+    async () => {
+      await waitForDarwinLoginShellEnv();
+      return discoverPluginCustomAcp();
+    },
+    'custom-acp',
+  );
+  handle(
+    IPC.customAcpPickExecutable,
+    async (e) => {
+      const win = BrowserWindow.fromWebContents(e.sender);
+      const filters =
+        process.platform === 'win32'
+          ? [
+              { name: 'Executables', extensions: ['exe', 'cmd', 'bat', 'ps1', 'js', 'mjs', 'cjs'] },
+              { name: 'All Files', extensions: ['*'] },
+            ]
+          : undefined;
+      const opts = {
+        properties: ['openFile' as const],
+        ...(filters ? { filters } : {}),
+      };
+      const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+      if (result.canceled || !result.filePaths[0]) return null;
+      return result.filePaths[0];
     },
     'custom-acp',
   );

@@ -6,7 +6,7 @@ import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId } from '@
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import type { EngineTier } from '@shared/engineTiers';
-import type { CustomAcpProbeResult } from '@shared/customAcp';
+import type { CustomAcpDiscoveryResult, CustomAcpProbeResult } from '@shared/customAcp';
 import type {
   AntigravityCatalogSnapshot,
   ClaudeSkillProposalsProbeResult,
@@ -324,4 +324,5 @@ export interface MainEnginePlugin<Id extends EngineId = EngineId> extends Engine
     mode: 'handshake' | 'session',
     cwd?: string,
   ) => Promise<CustomAcpProbeResult>;
+  readonly discoverCustomAcp?: () => Promise<CustomAcpDiscoveryResult>;
 }

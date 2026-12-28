@@ -2,7 +2,7 @@
  * 主进程引擎插件统一索引（MainEnginePlugin 的唯一编译期穷举汇流点）。
  */
 
-import type { CustomAcpProbeResult } from '@shared/customAcp';
+import type { CustomAcpDiscoveryResult, CustomAcpProbeResult } from '@shared/customAcp';
 import type { AntigravityCatalogSnapshot, ClaudeSkillProposalsProbeResult, PiCatalogSnapshot } from '@shared/ipc';
 import type { AppSettings, EngineId, OmpCatalog } from '@shared/types';
 import { ACP_PLUGIN } from './acp.plugin';
@@ -155,4 +155,12 @@ export function probePluginCustomAcp(
     throw new Error('Custom ACP plugin does not expose probeCustomAcp');
   }
   return probe(profileId, mode, cwd);
+}
+
+export function discoverPluginCustomAcp(): Promise<CustomAcpDiscoveryResult> {
+  const discover = ACP_PLUGIN.discoverCustomAcp;
+  if (!discover) {
+    throw new Error('Custom ACP plugin does not expose discoverCustomAcp');
+  }
+  return discover();
 }

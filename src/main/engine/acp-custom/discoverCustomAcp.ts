@@ -1,0 +1,410 @@
+/**
+ * discoverCustomAcp — 本机已安装自定义 ACP CLI 的异步只读自动发现器。
+ *
+ * 设计原则：
+ *  1. 零子进程执行、零联网拉包、零静默挂载：只做有界文件系统扫描与 `resolveCliEntry` 预检；
+ *  2. 双层发现：
+ *     - 主力：匹配 `CUSTOM_ACP_CATALOG_PRESETS`（第一梯队高频 + 第二梯队官方 ACP Registry）；
+ *     - 启发：扫描命名符合 `*-acp` / `*-acp-server` 且不属内置 8 引擎/预设的疑似适配器，提示握手确认；
+ *  3. 严格复用 `cliExecutable.ts`（`strictShimUnwrap: true` / `unwrappedShimPolicy: 'reject'` / `rejectUnc: true`），
+ *     若 Windows `.cmd`/`.ps1` shim 无法安全解包则如实标注 `runnable: false, issue: 'shim-unwrapped-rejected'`。
+ */
+
+import { access, readdir, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, posix, win32 } from 'node:path';
+
+import {
+  defaultColorTokenForProfileId,
+  slugifyCustomAcpProfileId,
+  type AdminCustomAcpProfile,
+  type CustomAcpDiscoveryResult,
+  type DiscoveredCustomAcpCandidate,
+} from '@shared/customAcp';
+import {
+  BUILT_IN_ENGINE_EXCLUDED_COMMANDS,
+  CUSTOM_ACP_CATALOG_PRESETS,
+  KNOWN_CUSTOM_ACP_COMMANDS,
+  type CustomAcpCatalogPreset,
+} from '@shared/customAcpCatalog';
+import { customAcpProfileStore } from '../../config/customAcpProfileStore';
+import {
+  isBareCommand,
+  isExecutableFile,
+  isUncPath,
+  resolveCliEntry,
+  stripSurroundingQuotes,
+} from '../../platform/cliExecutable';
+import { pathEntriesFor } from '../../platform/processEnv';
+import { pathKeyOf } from '../../util/pathFlavor';
+
+const HEURISTIC_ACP_RE = /^[a-z0-9][a-z0-9._-]*-acp(?:-server)?(?:\.(?:exe|com|cmd|bat|ps1))?$/i;
+const WINDOWS_EXT_ORDER = ['.exe', '.com', '.cmd', '.bat', '.ps1'] as const;
+const MAX_DIR_ENTRIES = 1024;
+const MAX_HEURISTIC_ITEMS = 24;
+
+export interface DiscoverCustomAcpOptions {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly platform?: NodeJS.Platform;
+  readonly homeDir?: string;
+  readonly nodeRuntime?: string;
+  readonly existingProfiles?: readonly Pick<AdminCustomAcpProfile, 'id' | 'command'>[];
+  /** 测试覆盖：显式指定额外扫描目录。 */
+  readonly extraDirs?: readonly string[];
+  /** 测试覆盖：跳过系统默认安装目录枚举。 */
+  readonly skipFallbackDirs?: boolean;
+}
+
+function defaultInstallDirs(platform: NodeJS.Platform, home: string, env: NodeJS.ProcessEnv): string[] {
+  const dirs: string[] = [];
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA?.trim() || win32.join(home, 'AppData', 'Local');
+    const appData = env.APPDATA?.trim() || win32.join(home, 'AppData', 'Roaming');
+    dirs.push(
+      win32.join(appData, 'npm'),
+      win32.join(localAppData, 'pnpm'),
+      win32.join(home, '.bun', 'bin'),
+      win32.join(home, '.volta', 'bin'),
+      win32.join(home, '.asdf', 'shims'),
+      win32.join(home, '.local', 'bin'),
+      win32.join(home, 'scoop', 'shims'),
+      win32.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
+      win32.join(localAppData, 'Programs', 'qwen-code', 'bin'),
+      win32.join(localAppData, 'qwen-code', 'bin'),
+    );
+    return dirs;
+  }
+
+  dirs.push(
+    posix.join(home, '.volta', 'bin'),
+    posix.join(home, '.asdf', 'shims'),
+    posix.join(home, '.local', 'share', 'mise', 'shims'),
+    posix.join(home, '.local', 'bin'),
+    posix.join(home, '.npm-global', 'bin'),
+    platform === 'darwin' ? posix.join(home, 'Library', 'pnpm') : posix.join(home, '.local', 'share', 'pnpm'),
+    posix.join(home, '.yarn', 'bin'),
+    posix.join(home, '.bun', 'bin'),
+  );
+  if (platform === 'darwin') {
+    dirs.push('/opt/homebrew/bin');
+  }
+  dirs.push('/usr/local/bin');
+  if (platform === 'linux') {
+    dirs.push('/snap/bin', '/home/linuxbrew/.linuxbrew/bin');
+  }
+  dirs.push(
+    '/nix/var/nix/profiles/default/bin',
+    posix.join(home, '.nix-profile', 'bin'),
+    posix.join(home, '.grok', 'bin'),
+    posix.join(home, '.minimax-code', 'bin'),
+  );
+  if (platform === 'darwin') {
+    dirs.push('/opt/local/bin');
+  }
+  return dirs;
+}
+
+function uniqueSearchDirs(opts: DiscoverCustomAcpOptions, platform: NodeJS.Platform): string[] {
+  const env = opts.env ?? process.env;
+  const home = opts.homeDir ?? env.HOME?.trim() ?? env.USERPROFILE?.trim() ?? homedir();
+  const raw = [
+    ...pathEntriesFor(env, platform),
+    ...(opts.skipFallbackDirs ? [] : defaultInstallDirs(platform, home, env)),
+    ...(opts.extraDirs ?? []),
+  ];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const dir of raw) {
+    const cleaned = dir.trim();
+    if (!cleaned || isUncPath(cleaned)) continue;
+    const key = pathKeyOf(cleaned);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
+function stripWindowsExeExt(name: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return name;
+  return name.replace(/\.(?:exe|com|cmd|bat|ps1)$/i, '');
+}
+
+async function isRunnableFile(filePath: string, platform: NodeJS.Platform): Promise<boolean> {
+  try {
+    const st = await stat(filePath);
+    if (!st.isFile()) return false;
+    if (platform === 'win32') return true;
+    await access(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function canonicalPathKey(filePath: string): Promise<string> {
+  try {
+    return pathKeyOf(await realpath(filePath));
+  } catch {
+    return pathKeyOf(filePath);
+  }
+}
+
+async function listDirExecutables(dir: string): Promise<Map<string, string[]>> {
+  const byLowerName = new Map<string, string[]>();
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return byLowerName;
+  }
+  const limit = Math.min(entries.length, MAX_DIR_ENTRIES);
+  for (let i = 0; i < limit; i++) {
+    const name = entries[i]!;
+    const lower = name.toLowerCase();
+    const list = byLowerName.get(lower);
+    if (list) list.push(name);
+    else byLowerName.set(lower, [name]);
+  }
+  return byLowerName;
+}
+
+function resolveCandidateEntry(
+  candidatePath: string,
+  args: readonly string[],
+  opts: DiscoverCustomAcpOptions,
+  platform: NodeJS.Platform,
+): { runnable: boolean; resolvedPath?: string; issue?: 'shim-unwrapped-rejected' } {
+  if (isUncPath(candidatePath)) return { runnable: false, issue: 'shim-unwrapped-rejected' };
+  const spec = resolveCliEntry(candidatePath, [...args], {
+    env: opts.env ?? process.env,
+    platform,
+    nodeRuntime: opts.nodeRuntime,
+    unwrappedShimPolicy: 'reject',
+    rejectUnc: true,
+    strictShimUnwrap: true,
+  });
+  if (!spec) {
+    return { runnable: false, issue: 'shim-unwrapped-rejected' };
+  }
+  if (isUncPath(spec.realPath)) {
+    return { runnable: false, issue: 'shim-unwrapped-rejected' };
+  }
+  return { runnable: true, resolvedPath: spec.realPath };
+}
+
+function buildExistingIndex(
+  existingProfiles: readonly Pick<AdminCustomAcpProfile, 'id' | 'command'>[],
+  platform: NodeJS.Platform,
+): {
+  byId: Map<string, string>;
+  byBareName: Map<string, string>;
+  byPathKey: Map<string, string>;
+} {
+  const byId = new Map<string, string>();
+  const byBareName = new Map<string, string>();
+  const byPathKey = new Map<string, string>();
+  for (const profile of existingProfiles) {
+    byId.set(profile.id.toLowerCase(), profile.id);
+    const cleaned = stripSurroundingQuotes(profile.command);
+    if (!cleaned) continue;
+    if (isBareCommand(cleaned)) {
+      byBareName.set(stripWindowsExeExt(cleaned, platform).toLowerCase(), profile.id);
+    } else {
+      byPathKey.set(pathKeyOf(cleaned), profile.id);
+      const base = stripWindowsExeExt(basename(cleaned), platform).toLowerCase();
+      if (base) byBareName.set(base, profile.id);
+    }
+  }
+  return { byId, byBareName, byPathKey };
+}
+
+async function pickMatchInDir(
+  dir: string,
+  dirFiles: ReadonlyMap<string, string[]>,
+  commandName: string,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
+  const joinFn = platform === 'win32' && !dir.startsWith('/') ? win32.join : join;
+  if (platform === 'win32') {
+    const lowerCmd = commandName.toLowerCase();
+    for (const ext of WINDOWS_EXT_ORDER) {
+      const names = dirFiles.get(`${lowerCmd}${ext}`);
+      if (!names?.length) continue;
+      for (const name of names) {
+        const full = joinFn(dir, name);
+        if (await isRunnableFile(full, platform)) return full;
+      }
+    }
+    const bare = dirFiles.get(lowerCmd);
+    if (bare?.length) {
+      for (const name of bare) {
+        const full = joinFn(dir, name);
+        if (await isRunnableFile(full, platform)) return full;
+      }
+    }
+    return undefined;
+  }
+
+  const names = dirFiles.get(commandName.toLowerCase());
+  if (!names?.length) return undefined;
+  for (const name of names) {
+    if (name !== commandName) continue;
+    const full = joinFn(dir, name);
+    if (await isRunnableFile(full, platform)) return full;
+  }
+  return undefined;
+}
+
+function findExistingProfileId(
+  index: ReturnType<typeof buildExistingIndex>,
+  candidateId: string,
+  commandName: string,
+  commandPath: string,
+  resolvedPath: string | undefined,
+  canonicalKey: string,
+): string | undefined {
+  return (
+    index.byPathKey.get(pathKeyOf(commandPath)) ??
+    (resolvedPath ? index.byPathKey.get(pathKeyOf(resolvedPath)) : undefined) ??
+    index.byPathKey.get(canonicalKey) ??
+    index.byId.get(candidateId.toLowerCase()) ??
+    index.byBareName.get(commandName.toLowerCase())
+  );
+}
+
+function presetToCandidate(
+  preset: CustomAcpCatalogPreset,
+  commandName: string,
+  commandPath: string,
+  resolved: ReturnType<typeof resolveCandidateEntry>,
+  existingProfileId: string | undefined,
+): DiscoveredCustomAcpCandidate {
+  return {
+    id: preset.id,
+    label: preset.label,
+    kind: preset.tier,
+    commandName,
+    commandPath,
+    ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+    args: [...preset.args],
+    ...(preset.defaultEnv ? { defaultEnv: { ...preset.defaultEnv } } : {}),
+    colorToken: preset.colorToken,
+    ...(preset.homepageUrl ? { homepageUrl: preset.homepageUrl } : {}),
+    ...(preset.note ? { note: preset.note } : {}),
+    runnable: resolved.runnable,
+    ...(resolved.issue ? { issue: resolved.issue } : {}),
+    alreadyAdded: Boolean(existingProfileId),
+    ...(existingProfileId ? { existingProfileId } : {}),
+  };
+}
+
+/** 异步只读扫描本机已安装的自定义 ACP CLI（零子进程执行）。 */
+export async function discoverLocalCustomAcp(
+  opts: DiscoverCustomAcpOptions = {},
+): Promise<CustomAcpDiscoveryResult> {
+  const platform = opts.platform ?? process.platform;
+  const searchDirs = uniqueSearchDirs(opts, platform);
+  const existingProfiles = opts.existingProfiles ?? customAcpProfileStore.getAdminSnapshot().profiles;
+  const existingIndex = buildExistingIndex(existingProfiles, platform);
+
+  // 一次并发读取各目录项（跳过不存在/无权限目录），避免 N×M 串行 stat。
+  const dirListings = await Promise.all(
+    searchDirs.map(async (dir) => ({ dir, files: await listDirExecutables(dir) })),
+  );
+
+  const items: DiscoveredCustomAcpCandidate[] = [];
+  const seenPresetIds = new Set<string>();
+  const seenCanonicalPaths = new Set<string>();
+  const allocatedIds = new Set<string>(existingProfiles.map((p) => p.id));
+
+  // 1) 主力层：匹配精选目录（第一梯队优先）。
+  for (const preset of CUSTOM_ACP_CATALOG_PRESETS) {
+    if (seenPresetIds.has(preset.id)) continue;
+    let matched: { commandName: string; commandPath: string } | undefined;
+    for (const cmd of preset.commands) {
+      for (const listing of dirListings) {
+        if (listing.files.size === 0) continue;
+        const hit = await pickMatchInDir(listing.dir, listing.files, cmd, platform);
+        if (hit) {
+          matched = { commandName: cmd, commandPath: hit };
+          break;
+        }
+      }
+      if (matched) break;
+    }
+    if (!matched) continue;
+
+    seenPresetIds.add(preset.id);
+    const resolved = resolveCandidateEntry(matched.commandPath, preset.args, opts, platform);
+    const canonicalKey = await canonicalPathKey(resolved.resolvedPath ?? matched.commandPath);
+    seenCanonicalPaths.add(canonicalKey);
+    const existingProfileId = findExistingProfileId(
+      existingIndex,
+      preset.id,
+      matched.commandName,
+      matched.commandPath,
+      resolved.resolvedPath,
+      canonicalKey,
+    );
+    allocatedIds.add(preset.id);
+    items.push(presetToCandidate(preset, matched.commandName, matched.commandPath, resolved, existingProfileId));
+  }
+
+  // 2) 启发层：匹配未在内置 8 引擎和预设目录中的 `*-acp` / `*-acp-server` 文件（绝不自动运行）。
+  let heuristicCount = 0;
+  for (const listing of dirListings) {
+    if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+    const joinFn = platform === 'win32' && !listing.dir.startsWith('/') ? win32.join : join;
+    for (const names of listing.files.values()) {
+      if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+      for (const fileName of names) {
+        if (heuristicCount >= MAX_HEURISTIC_ITEMS) break;
+        if (!HEURISTIC_ACP_RE.test(fileName)) continue;
+        const baseName = stripWindowsExeExt(fileName, platform);
+        const lowerBase = baseName.toLowerCase();
+        if (BUILT_IN_ENGINE_EXCLUDED_COMMANDS.has(lowerBase)) continue;
+        if (KNOWN_CUSTOM_ACP_COMMANDS.has(lowerBase)) continue;
+
+        const fullPath = joinFn(listing.dir, fileName);
+        if (!(await isRunnableFile(fullPath, platform))) continue;
+        // 非 win32 仍需额外通过 isExecutableFile 复核常规文件
+        if (!isExecutableFile(fullPath, platform)) continue;
+
+        const resolved = resolveCandidateEntry(fullPath, [], opts, platform);
+        const canonicalKey = await canonicalPathKey(resolved.resolvedPath ?? fullPath);
+        if (seenCanonicalPaths.has(canonicalKey)) continue;
+        seenCanonicalPaths.add(canonicalKey);
+
+        const candidateId = slugifyCustomAcpProfileId(baseName, allocatedIds);
+        allocatedIds.add(candidateId);
+        const existingProfileId = findExistingProfileId(
+          existingIndex,
+          baseName,
+          baseName,
+          fullPath,
+          resolved.resolvedPath,
+          canonicalKey,
+        );
+        items.push({
+          id: candidateId,
+          label: baseName,
+          kind: 'heuristic',
+          commandName: baseName,
+          commandPath: fullPath,
+          ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+          args: [],
+          colorToken: defaultColorTokenForProfileId(baseName),
+          runnable: resolved.runnable,
+          ...(resolved.issue ? { issue: resolved.issue } : {}),
+          alreadyAdded: Boolean(existingProfileId),
+          ...(existingProfileId ? { existingProfileId } : {}),
+        });
+        heuristicCount += 1;
+      }
+    }
+  }
+
+  return { items, scannedAt: Date.now() };
+}

@@ -102,6 +102,10 @@ export const ACP_PLUGIN: MainEnginePlugin<'acp'> = {
     const { probeCustomAcpProfile } = await import('../acp-custom/probeCustomAcp');
     return probeCustomAcpProfile(profileId, mode, { cwd });
   },
+  discoverCustomAcp: async () => {
+    const { discoverLocalCustomAcp } = await import('../acp-custom/discoverCustomAcp');
+    return discoverLocalCustomAcp();
+  },
   createAdapter: async (ctx) => {
     const { meta, settings, sink, effectiveResumeSessionId, quietResumeFallback, readOnly } = ctx;
     const profileId = meta.customAcpEngineId?.trim();
@@ -116,6 +120,10 @@ export const ACP_PLUGIN: MainEnginePlugin<'acp'> = {
         profileId,
         cwd: meta.cwd,
         permissionMode: meta.permissionMode,
+        initialModel: meta.modelId || undefined,
+        initialEffort: meta.effort || undefined,
+        initialPromptUsageBaseline: meta.customAcpPromptUsageBaseline,
+        initialPlanMode: meta.planMode,
         resumeSessionId: effectiveResumeSessionId,
         expectedConfigFingerprint: meta.customAcpConfigFingerprint,
         quietResumeFallback,
