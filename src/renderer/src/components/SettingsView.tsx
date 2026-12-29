@@ -181,13 +181,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   ],
   about: [
     'settingsAbout', 'aboutTitle', 'aboutText', 'onboardingReplay',
-    'aboutEnginesTitle', 'aboutEnginesHint', 'aboutCapabilitiesTitle',
-    'aboutCapMultiEngineTitle', 'aboutCapMultiEngineDesc',
-    'aboutCapRaceTitle', 'aboutCapRaceDesc',
-    'aboutCapRemoteTitle', 'aboutCapRemoteDesc',
-    'aboutCapBrowserDesktopTitle', 'aboutCapBrowserDesktopDesc',
-    'aboutCapGitWorktreeTitle', 'aboutCapGitWorktreeDesc',
-    'aboutCapWorkspaceToolsTitle', 'aboutCapWorkspaceToolsDesc',
     'aboutInfoTitle', 'aboutVersion', 'aboutBuildTime', 'aboutRuntime',
     'aboutPlatform', 'aboutLicense', 'aboutAuthor', 'aboutRepository', 'aboutCopyInfo',
     'appUpdateRowLabel', 'appUpdateTitle', 'appUpdateCheckNow', 'appUpdateAutoCheck',

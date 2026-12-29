@@ -2,10 +2,10 @@
 /**
  * SettingsAboutPane 单测：
  *   1) 动态版本号：优先读取 appInfoGet IPC 的版本并回退到编译期 __APP_VERSION__（非硬编码 v0.1.0）；
- *   2) 全部已接入引擎由共享注册表驱动展示，不遗漏任意 EngineId；
+ *   2) 精简结构：不再展示已接入引擎卡片矩阵与核心能力卡片，保留版本与环境信息及开源协议/仓库链接；
  *   3) 构建时间经 @shared/dates#formatBuildTime 按本地时区格式化；
- *   4) 复制版本信息与重看新手引导（force 刷新引擎配置 + 打开欢迎层 + 关闭设置页）；
- *   5) 英文界面下整页不含中文字符，中文界面正常展示核心能力、开源协议与仓库链接。
+ *   4) 复制版本信息（仍动态派生 Engines 列表）与重看新手引导（force 刷新引擎配置 + 打开欢迎层 + 关闭设置页）；
+ *   5) 英文界面下整页不含中文字符。
  */
 
 import { act } from 'react';
@@ -15,7 +15,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppUpdateState } from '@shared/appUpdate';
 import { formatBuildTime } from '@shared/dates';
 import { BUILT_IN_ENGINE_IDS } from '@shared/engines';
-import { ENGINE_LABELS } from '@shared/types';
 import { setI18nLang } from '../i18nLang';
 import { useAppUpdateStore } from '../store/appUpdateStore';
 import { useChatStore } from '../store/chatStore';
@@ -72,7 +71,7 @@ afterEach(() => {
 });
 
 describe('SettingsAboutPane — 「关于」页', () => {
-  it('动态读取 appInfoGet 版本号、运行时环境、本地构建时间与全部已注册引擎', async () => {
+  it('动态读取 appInfoGet 版本号、运行时环境与本地构建时间，不再渲染引擎矩阵与核心能力', async () => {
     window.cyberslots = {
       appInfoGet: vi.fn(async () => ({
         version: '1.2.3-rc1',
@@ -92,12 +91,9 @@ describe('SettingsAboutPane — 「关于」页', () => {
     expect(text).toContain('Electron 44.5.1 · Chromium 152.0.7977.130 · Node 24.14.0');
     expect(text).toContain('Linux (x64)');
     expect(text).toContain(formatBuildTime((globalThis as { __BUILD_AT__?: string }).__BUILD_AT__ ?? ''));
-    expect(text).toContain(`已接入引擎（${BUILT_IN_ENGINE_IDS.length}）`);
-    for (const id of BUILT_IN_ENGINE_IDS) {
-      const card = container.querySelector(`[data-about-engine="${id}"]`);
-      expect(card, `缺少引擎卡片 ${id}`).not.toBeNull();
-      expect(card?.textContent).toContain(ENGINE_LABELS[id]);
-    }
+    expect(container.querySelectorAll('[data-about-engine]')).toHaveLength(0);
+    expect(text).not.toContain('已接入引擎');
+    expect(text).not.toContain('核心能力');
     expect(text).toContain('MIT');
     expect(text).toContain('seeyaSisyphus');
     const repoLink = container.querySelector('a[href="https://github.com/seeyaSisyphus/cyberslots"]');
@@ -197,7 +193,9 @@ describe('SettingsAboutPane — 「关于」页', () => {
 
     const text = container.textContent ?? '';
     expect(text).toContain('CyberSlots');
-    expect(text).toContain(`Supported Engines (${BUILT_IN_ENGINE_IDS.length})`);
+    expect(text).toContain('Version & Environment');
+    expect(text).not.toContain('Supported Engines');
+    expect(text).not.toContain('Core Capabilities');
     expect(text).toContain('macOS (arm64)');
     expect(text).not.toMatch(/[\u4e00-\u9fff]/);
   });

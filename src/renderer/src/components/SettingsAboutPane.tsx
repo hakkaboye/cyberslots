@@ -1,6 +1,6 @@
 /**
- * SettingsAboutPane — 设置页「关于」分栏：品牌标识、动态版本与运行环境、
- * 全量已接入引擎清单（派生自共享引擎注册表）、核心能力概览与新手引导重放。
+ * SettingsAboutPane — 设置页「关于」分栏：品牌标识、应用更新条、
+ * 新手引导重放与动态版本/运行环境信息。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -11,14 +11,8 @@ import {
   CircleAlert,
   Copy,
   ExternalLink,
-  Flag,
-  GitBranch,
-  Globe,
-  MessagesSquare,
   RefreshCw,
   RotateCcw,
-  Smartphone,
-  Sparkles,
 } from 'lucide-react';
 
 import { compareVersions, isAppUpdateAvailable, type AppUpdateErrorCode } from '@shared/appUpdate';
@@ -29,10 +23,9 @@ import { useT, type MsgKey } from '../i18n';
 import { useAppUpdateStore } from '../store/appUpdateStore';
 import { useChatStore } from '../store/chatStore';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
-import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
+import { ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { SettingGroup, SettingInfoTip, SettingRow, Toggle } from './SettingRow';
 import { Section } from './SettingsPrimitives';
-import { Tip } from './Tip';
 
 /** 手动检查失败的结构化原因 → 文案键（主进程只回码，不回用户可见字符串）。 */
 const UPDATE_ERROR_KEY: Record<AppUpdateErrorCode, MsgKey> = {
@@ -42,15 +35,6 @@ const UPDATE_ERROR_KEY: Record<AppUpdateErrorCode, MsgKey> = {
   invalidResponse: 'appUpdateErrorInvalidResponse',
   unknown: 'appUpdateErrorUnknown',
 };
-
-const ABOUT_CAPABILITIES: ReadonlyArray<{ icon: typeof Flag; titleKey: MsgKey; descKey: MsgKey }> = [
-  { icon: MessagesSquare, titleKey: 'aboutCapMultiEngineTitle', descKey: 'aboutCapMultiEngineDesc' },
-  { icon: Flag, titleKey: 'aboutCapRaceTitle', descKey: 'aboutCapRaceDesc' },
-  { icon: Smartphone, titleKey: 'aboutCapRemoteTitle', descKey: 'aboutCapRemoteDesc' },
-  { icon: Globe, titleKey: 'aboutCapBrowserDesktopTitle', descKey: 'aboutCapBrowserDesktopDesc' },
-  { icon: GitBranch, titleKey: 'aboutCapGitWorktreeTitle', descKey: 'aboutCapGitWorktreeDesc' },
-  { icon: Sparkles, titleKey: 'aboutCapWorkspaceToolsTitle', descKey: 'aboutCapWorkspaceToolsDesc' },
-];
 
 /** 更新操作条按钮共享样式（定高 28px 整数行盒，与同行状态指示垂直居中对齐）。 */
 const UPDATE_BTN_BASE_CLS =
@@ -83,7 +67,6 @@ function formatRuntimeSummary(info: AppRuntimeInfo | null): string {
 export function AboutPane(): JSX.Element {
   const t = useT();
   const engineOrder = useEngineOrder();
-  const availability = useChatStore((s) => s.engineAvailability);
   const [appInfo, setAppInfo] = useState<AppRuntimeInfo | null>(null);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
@@ -175,9 +158,6 @@ export function AboutPane(): JSX.Element {
                 className="rounded-full border border-line bg-bg px-2 py-0.5 font-mono text-[11px] font-medium text-ink-soft"
               >
                 v{version}
-              </span>
-              <span className="rounded-full border border-line/70 bg-bg px-2 py-0.5 font-mono text-[10.5px] text-ink-faint">
-                {appLicense}
               </span>
             </div>
             <p className="text-ui leading-5 text-ink-soft">{t('aboutText')}</p>
@@ -350,62 +330,6 @@ export function AboutPane(): JSX.Element {
           </div>
         </div>
       </div>
-
-      {/* 全量引擎支持矩阵（动态派生自注册表顺序） */}
-      <Section title={t('aboutEnginesTitle', { count: engineOrder.length })} hint={t('aboutEnginesHint')}>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-          {engineOrder.map((id) => {
-            const state = availability?.[id];
-            const statusText =
-              !availability || state === undefined
-                ? t('onboardingEngineChecking')
-                : state
-                  ? t('onboardingEngineReady')
-                  : t('onboardingEngineMissing');
-            return (
-              <div
-                key={id}
-                data-settings-row
-                data-about-engine={id}
-                className="flex items-center gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2.5"
-              >
-                <EngineIcon engine={id} size={15} className="shrink-0" />
-                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{ENGINE_LABELS[id]}</span>
-                <Tip content={statusText}>
-                  <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        state ? 'bg-accent' : 'bg-ink-faint/35'
-                      }`}
-                    />
-                  </span>
-                </Tip>
-              </div>
-            );
-          })}
-        </div>
-      </Section>
-
-      {/* 核心能力概览 */}
-      <Section title={t('aboutCapabilitiesTitle')}>
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {ABOUT_CAPABILITIES.map(({ icon: Icon, titleKey, descKey }) => (
-            <div
-              key={titleKey}
-              data-settings-row
-              className="flex items-start gap-3 rounded-xl border border-line bg-bg-panel px-3.5 py-3"
-            >
-              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
-                <Icon size={15} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-[12.5px] font-semibold text-ink">{t(titleKey)}</div>
-                <p className="mt-0.5 text-[11.5px] leading-4 text-ink-soft">{t(descKey)}</p>
-              </div>
-            </div>
-          ))}
-        </div>
-      </Section>
 
       {/* 版本与运行环境 */}
       <Section title={t('aboutInfoTitle')}>
