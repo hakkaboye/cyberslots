@@ -13,7 +13,8 @@ import { hiddenModelsChanged, isRemoteEventVisible, type EngineInfo, type Public
 import { DSH_CATALOG_BUDGET_MS, OPENCODE_CATALOG_BUDGET_MS, PI_CATALOG_BUDGET_MS, getEngineSettingsCatalog, invalidateEngineSettingsCatalog, isEngineAvailable, listAvailableEngines } from '../engine/engineCatalogFacade';
 import { isSessionArchiveBlocked, indexRacesByHost, summarizeHostRaces } from '@shared/sessionActivity';
 import { log } from '../log/logger';
-import { noteMainActivity } from '../system/mainActivity';
+import { beginMainInFlight, noteMainActivity, recordMainSyncSpan } from '../system/mainActivity';
+import { perfNow } from '@shared/perfWindow';
 import { createDomainEventBus, type DomainEventBus } from '../app/domainEventBus';
 import { assertHarnessRpcAllowed, beginHarnessIpc, endHarnessIpc, trackHarnessRpcResult } from '../devHarness/isolationPolicy';
 import { createApplicationServices, type ApplicationServices } from '../composition/application';
@@ -197,7 +198,20 @@ export class RpcHandler {
       const route = this.routes[method];
       if (!route) throw new RemoteError(-32601, 'method_not_found');
       noteMainActivity(`rpc:${method}`);
-      const result = await route(params, ctx);
+      const endInFlight = beginMainInFlight(`rpc:${method}`);
+      let result: unknown;
+      try {
+        const syncStart = perfNow();
+        let ret: unknown;
+        try {
+          ret = route(params, ctx);
+        } finally {
+          recordMainSyncSpan(`rpc-sync:${method}`, perfNow() - syncStart);
+        }
+        result = await ret;
+      } finally {
+        endInFlight();
+      }
       trackHarnessRpcResult(method, result);
       return result;
     } finally {

@@ -25,7 +25,9 @@ import { join } from 'node:path';
 
 import { redactErrorRaw } from '@shared/errorDetail';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
+import { perfNow } from '@shared/perfWindow';
 import { cutText } from '@shared/text';
+import { recordMainSyncSpan } from '../system/mainActivity';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -281,14 +283,17 @@ function serializeErr(err: unknown): { name?: string; message: string; stack?: s
 }
 
 function writeLine(file: string, line: string): boolean {
+  const t0 = perfNow();
   try {
     if (!dirReady) {
       mkdirSync(logDir(), { recursive: true });
       dirReady = true;
     }
     appendFileSync(file, line + '\n', 'utf8');
+    recordMainSyncSpan('log:append-sync', perfNow() - t0);
     return true;
   } catch (err) {
+    recordMainSyncSpan('log:append-sync', perfNow() - t0);
     // 日志写失败绝不外抛（避免反过来弄崩业务链路），console 只报一次。
     if (!writeFailureReported) {
       writeFailureReported = true;

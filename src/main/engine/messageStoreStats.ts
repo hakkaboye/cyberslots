@@ -42,9 +42,10 @@ export function recordColdLoadAndWarn(
     bytes: number;
     now: number;
     sidecarOffloaded: boolean;
+    sync?: boolean;
   },
 ): void {
-  const { sessionId, ms, bytes, now, sidecarOffloaded } = opts;
+  const { sessionId, ms, bytes, now, sidecarOffloaded, sync } = opts;
   win.totalColdLoads += 1;
   win.totalColdLoadBytes += bytes;
   win.maxColdLoadMs = Math.max(win.maxColdLoadMs, ms);
@@ -63,7 +64,8 @@ export function recordColdLoadAndWarn(
       ms: Math.round(ms * 10) / 10,
       bytes,
       sidecarOffloaded,
-      asyncOnly: true,
+      asyncOnly: !sync,
+      ...(sync ? { sync: true } : {}),
     });
   }
 }

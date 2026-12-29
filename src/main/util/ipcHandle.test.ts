@@ -33,11 +33,13 @@ describe('ipcHandle safe log field registration', () => {
   it('registers all IPC channel values under channel/kind/last once at module load', () => {
     const channels = Object.values(IPC);
     const ipcActivities = channels.map((ch) => `ipc:${ch}`);
+    const ipcSyncActivities = channels.map((ch) => `ipc-sync:${ch}`);
     expect(registerSafeLogFieldValuesMock).toHaveBeenCalledTimes(3);
     expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('channel', channels);
-    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('kind', ipcActivities);
+    expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('kind', [...ipcActivities, ...ipcSyncActivities]);
     expect(registerSafeLogFieldValuesMock).toHaveBeenCalledWith('last', ipcActivities);
     expect(registerSafeLogFieldValuesMock.mock.calls[0]?.[1]).toContain('session:changes-list');
+    expect(registerSafeLogFieldValuesMock.mock.calls[1]?.[1]).toContain('ipc-sync:session:warm-up');
   });
 });
 
