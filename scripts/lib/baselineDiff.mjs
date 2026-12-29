@@ -210,13 +210,30 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       break;
     case 'perf-hygiene': {
       const key = (v) => `${v?.path ?? ''}|${v?.rule ?? ''}|${v?.signature ?? ''}`;
-      const old = new Map((beforeObj.entries ?? []).map((v) => [key(v), v]));
-      const next = new Map((afterObj.entries ?? []).map((v) => [key(v), v]));
+      const aggregate = (list, trackDupes) => {
+        const map = new Map();
+        const dupes = new Set();
+        for (const v of list ?? []) {
+          const k = key(v);
+          const count = Number(v?.count ?? 0);
+          const prev = map.get(k);
+          if (prev) {
+            prev.count += count;
+            if (trackDupes) dupes.add(k);
+          } else {
+            map.set(k, { path: v?.path ?? '', rule: v?.rule ?? '', signature: v?.signature ?? '', count });
+          }
+        }
+        return { map, dupes };
+      };
+      const old = aggregate(beforeObj.entries, false).map;
+      const { map: next, dupes: nextDupes } = aggregate(afterObj.entries, true);
+      for (const dup of nextDupes) p.push(`性能卫生基线存在重复签名：${dup}`);
       // 仅放行同规则 + 同签名 + 同计数的 1:1 跨路径搬迁（拒绝跨规则/跨签名 +10/-10 抵消）。
       const removedBySig = new Map();
       for (const [k, v] of old.entries()) {
         if (next.has(k)) continue;
-        const sig = `${v?.rule ?? ''}|${v?.signature ?? ''}|${Number(v?.count ?? 0)}`;
+        const sig = `${v.rule}|${v.signature}|${v.count}`;
         const bucket = removedBySig.get(sig) ?? [];
         bucket.push(k);
         removedBySig.set(sig, bucket);
@@ -225,18 +242,18 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       for (const [k, v] of next.entries()) {
         if (!old.has(k)) {
           addedKeys.push([k, v]);
-        } else if (Number(v.count ?? 0) > Number(old.get(k).count ?? 0)) {
-          p.push(`性能卫生签名计数上升：${key(v)}`);
+        } else if (v.count > old.get(k).count) {
+          p.push(`性能卫生签名计数上升：${k}`);
         }
       }
-      for (const [, v] of addedKeys) {
-        const sig = `${v?.rule ?? ''}|${v?.signature ?? ''}|${Number(v?.count ?? 0)}`;
+      for (const [k, v] of addedKeys) {
+        const sig = `${v.rule}|${v.signature}|${v.count}`;
         const pair = removedBySig.get(sig);
         if (pair && pair.length > 0) {
           pair.shift();
           continue;
         }
-        p.push(`新增性能卫生基线签名：${key(v)}`);
+        p.push(`新增性能卫生基线签名：${k}`);
       }
       if (Number(afterObj.maxAllowDirectives ?? 0) > Number(beforeObj.maxAllowDirectives ?? 0)) p.push('maxAllowDirectives 上限上调');
       break;
@@ -289,9 +306,16 @@ export function validateBaselineDocument(relPath, obj) {
     requireArray('entries');
     requireArray('history');
     if (!Number.isInteger(obj.maxAllowDirectives) || obj.maxAllowDirectives < 0) p.push(`${relPath}: maxAllowDirectives 必须是非负整数`);
+    const seen = new Set();
     for (const v of obj.entries ?? []) {
       if (!nonEmptyReason(v)) p.push(`${relPath}: 性能卫生基线条目 reason 为空`);
-      if (!v?.path || !v?.rule || !v?.signature || !Number.isInteger(v?.count) || v.count <= 0) p.push(`${relPath}: 性能卫生基线条目必须含 path/rule/signature 与正整数 count`);
+      if (!v?.path || !v?.rule || !v?.signature || !Number.isInteger(v?.count) || v.count <= 0) {
+        p.push(`${relPath}: 性能卫生基线条目必须含 path/rule/signature 与正整数 count`);
+      } else {
+        const k = `${v.path}|${v.rule}|${v.signature}`;
+        if (seen.has(k)) p.push(`${relPath}: 性能卫生基线存在重复签名：${k}`);
+        seen.add(k);
+      }
     }
   }
   if (schema === 'perf-hygiene-exemptions') {

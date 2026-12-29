@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -344,12 +345,84 @@ function assertScanFiles(files) {
   if (files.length === 0) throw new Error('扫描面为空（目录缺失或读取失败），拒绝假绿');
 }
 
+function duplicateBaselineProblems(baselineEntries) {
+  const seen = new Set();
+  const problems = [];
+  for (const entry of baselineEntries ?? []) {
+    const key = keyOf(entry);
+    if (seen.has(key)) problems.push(`${key}（重复基线签名禁止合并膨胀）`);
+    seen.add(key);
+  }
+  return problems;
+}
+
+function reducibleBaselineStats(current, baselineEntries) {
+  const now = grouped(current);
+  let signatures = 0;
+  let hits = 0;
+  for (const [key, entry] of grouped(baselineEntries)) {
+    const curCount = now.get(key)?.count ?? 0;
+    if (curCount < entry.count) {
+      if (curCount === 0) signatures += 1;
+      hits += entry.count - curCount;
+    }
+  }
+  return { signatures, hits };
+}
+
+function checkDualWiring(root) {
+  const failures = [];
+  const pkgPath = path.join(root, 'package.json');
+  const gatesPath = path.join(root, 'scripts/run-gates.mjs');
+  if (!existsSync(pkgPath)) {
+    failures.push('接线不变量：缺少 package.json');
+  } else {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const typecheck = pkg?.scripts?.['typecheck:web'];
+    if (typeof typecheck !== 'string') {
+      failures.push('接线不变量：package.json 缺少 scripts["typecheck:web"]');
+    } else {
+      const segments = typecheck.split(/\s*&&\s*/u).map((s) => s.trim());
+      const guardCount = segments.filter((s) => s === 'node scripts/perf-hygiene-guard.mjs').length;
+      const selftestCount = segments.filter((s) => s === 'node scripts/perf-hygiene-guard.mjs --selftest').length;
+      if (guardCount !== 1 || selftestCount !== 1) {
+        failures.push('接线不变量：package.json typecheck:web 未精确接入 perf-hygiene-guard 与 --selftest');
+      }
+      const unexpected = segments.filter(
+        (s) =>
+          s.includes('perf-hygiene-guard.mjs') &&
+          s !== 'node scripts/perf-hygiene-guard.mjs' &&
+          s !== 'node scripts/perf-hygiene-guard.mjs --selftest',
+      );
+      if (unexpected.length > 0) {
+        failures.push(`接线不变量：package.json typecheck:web 包含异常调用：${unexpected.join('；')}`);
+      }
+    }
+  }
+  if (!existsSync(gatesPath)) {
+    failures.push('接线不变量：缺少 scripts/run-gates.mjs');
+  } else {
+    const gatesSrc = readFileSync(gatesPath, 'utf8');
+    const ciStaticMatch = gatesSrc.match(/'ci-static'\s*:\s*\[([\s\S]*?)\]/u);
+    const body = ciStaticMatch?.[1] ?? '';
+    if (!body.includes("'perf-hygiene'") || !body.includes("'perf-hygiene:selftest'")) {
+      failures.push('接线不变量：scripts/run-gates.mjs 的 ci-static 未同时接入 perf-hygiene 与 perf-hygiene:selftest');
+    }
+  }
+  return failures;
+}
+
 function repositoryProblems(scan, baseline) {
   const permanent = [
     ...scan.violations.filter((entry) => entry.rule === 'P0-invalid-allow-directive').map((entry) => `${keyOf(entry)}（非法泛注解不得豁免）`),
     ...baseline.entries.filter((entry) => entry.rule === 'P0-invalid-allow-directive').map((entry) => `${keyOf(entry)}（非法基线必须清除）`),
   ];
-  const problems = [...scan.exemptionProblems, ...baselineProblems(scan.violations, baseline.entries), ...permanent];
+  const problems = [
+    ...scan.exemptionProblems,
+    ...duplicateBaselineProblems(baseline.entries),
+    ...baselineProblems(scan.violations, baseline.entries),
+    ...permanent,
+  ];
   if (scan.allowDirectives > baseline.maxAllowDirectives) problems.push(`maxAllowDirectives 超限（${baseline.maxAllowDirectives} → ${scan.allowDirectives}）`);
   return problems;
 }
@@ -418,6 +491,26 @@ function selftest() {
   if (!repositoryProblems({ violations: [], allowDirectives: 2, exemptionProblems: [] }, { entries: [], maxAllowDirectives: 1 }).some((problem) => problem.includes('maxAllowDirectives'))) failures.push('maxAllowDirectives overflow accepted');
   if (!repositoryProblems({ violations: [], allowDirectives: 0, exemptionProblems: ['expired exemption'] }, { entries: [], maxAllowDirectives: 0 }).length) failures.push('invalid exemption accepted');
   if (!repositoryProblems({ violations: [], allowDirectives: 0, exemptionProblems: [] }, { entries: [{ path: 'a.ts', rule: 'P0-invalid-allow-directive', signature: 'x', count: 1 }], maxAllowDirectives: 0 }).length) failures.push('P0 baseline accepted');
+  if (!repositoryProblems({ violations: [], allowDirectives: 0, exemptionProblems: [] }, { entries: [{ path: 'a.ts', rule: 'P1-hot-sync-fs', signature: 'x', count: 1 }, { path: 'a.ts', rule: 'P1-hot-sync-fs', signature: 'x', count: 1 }], maxAllowDirectives: 0 }).some((problem) => problem.includes('重复基线签名'))) failures.push('duplicate baseline entries accepted');
+  failures.push(...checkDualWiring(ROOT));
+  const wireTmp = mkdtempSync(path.join(tmpdir(), 'cs-perf-hygiene-wire-'));
+  try {
+    mkdirSync(path.join(wireTmp, 'scripts'), { recursive: true });
+    writeFileSync(path.join(wireTmp, 'scripts/run-gates.mjs'), `const AGGREGATES = { 'ci-static': ['perf-hygiene', 'perf-hygiene:selftest'] };\n`);
+    writeFileSync(
+      path.join(wireTmp, 'package.json'),
+      JSON.stringify({ scripts: { 'typecheck:web': 'tsc && node scripts/perf-hygiene-guard.mjs || true && node scripts/perf-hygiene-guard.mjs --selftest' } }),
+    );
+    if (!checkDualWiring(wireTmp).length) failures.push('wiring negative (|| true) accepted');
+    writeFileSync(
+      path.join(wireTmp, 'package.json'),
+      JSON.stringify({ scripts: { 'typecheck:web': 'tsc && node scripts/perf-hygiene-guard.mjs && node scripts/perf-hygiene-guard.mjs --selftest' } }),
+    );
+    writeFileSync(path.join(wireTmp, 'scripts/run-gates.mjs'), `const AGGREGATES = { 'ci-static': ['lint'] };\n`);
+    if (!checkDualWiring(wireTmp).length) failures.push('wiring negative (missing ci-static) accepted');
+  } finally {
+    rmSync(wireTmp, { recursive: true, force: true });
+  }
   let emptyScanFailed = false;
   try { assertScanFiles([]); } catch { emptyScanFailed = true; }
   if (!emptyScanFailed) failures.push('empty scan was accepted');
@@ -425,7 +518,7 @@ function selftest() {
     for (const failure of failures) console.error(`[perf-hygiene selftest] FAIL ${failure}`);
     return 1;
   }
-  console.log(`[perf-hygiene] selftest OK（P1–P7 正反例 ${cases.length} 组 + 双态豁免 + 基线收紧/膨胀）`);
+  console.log(`[perf-hygiene] selftest OK（P1–P7 正反例 ${cases.length} 组 + 双态豁免 + 重复基线/膨胀阻断 + 双处接线）`);
   return 0;
 }
 
@@ -454,7 +547,9 @@ function main() {
   assertScanFiles(files);
   const baseline = loadBaseline(ROOT);
   const problems = repositoryProblems({ violations, allowDirectives, exemptionProblems }, baseline);
-  console.log(`[perf-hygiene] 扫描 ${files.length} 个生产文件，检出 ${violations.length} 个语法落点，基线 ${baseline.entries.length} 个签名，规则绑定注解 ${allowDirectives}/${baseline.maxAllowDirectives}，临时豁免 ${exemptionCount} 条`);
+  const reducible = reducibleBaselineStats(violations, baseline.entries);
+  const reducibleNote = reducible.hits > 0 ? `，可收紧 ${reducible.signatures} 签名/${reducible.hits} 处` : '';
+  console.log(`[perf-hygiene] 扫描 ${files.length} 个生产文件，检出 ${violations.length} 个语法落点，基线 ${baseline.entries.length} 个签名，规则绑定注解 ${allowDirectives}/${baseline.maxAllowDirectives}，临时豁免 ${exemptionCount} 条${reducibleNote}`);
   if (update || acceptExpansion) {
     if (acceptExpansion && (exemptionProblems.length > 0 || violations.some((entry) => entry.rule === 'P0-invalid-allow-directive'))) {
       console.error('[perf-hygiene] 拒绝扩面：非法泛注解、P0 基线或失效临时豁免不得被吞入基线');

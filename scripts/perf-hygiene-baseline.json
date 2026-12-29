@@ -1094,13 +1094,6 @@
       "reason": "grandfathered existing implementation"
     },
     {
-      "path": "src/main/engine/changeTrackerList.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "statSync(join(root, rel))",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
       "path": "src/main/engine/changeTrackerSemantic.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "lstatSync(abs)",
@@ -1195,20 +1188,6 @@
       "path": "src/main/engine/claude/claudeHome.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "existsSync(legacy)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/claude/claudeMcpConfig.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "mkdirSync(dir, { recursive: true })",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/claude/claudeMcpConfig.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "readFileSync(file, 'utf8')",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -2089,13 +2068,6 @@
     },
     {
       "path": "src/main/engine/dsh/resolveDsh.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "realpathSync(cli)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/dsh/resolveDsh.ts",
       "rule": "P7-top-level-unbounded-cache",
       "signature": "nodeCheckCache = new Map<string, Promise<void>>()",
       "count": 1,
@@ -2371,7 +2343,7 @@
       "path": "src/main/engine/messageStore.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "mkdirSync(this.dir(), { recursive: true })",
-      "count": 3,
+      "count": 2,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -2473,13 +2445,6 @@
       "reason": "grandfathered existing implementation"
     },
     {
-      "path": "src/main/engine/omp/ompRuntimeSync.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "readFileSync(resumePath, 'utf8')",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
       "path": "src/main/engine/omp/ompWire.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "existsSync(path)",
@@ -2560,7 +2525,7 @@
       "path": "src/main/engine/opencode/resolveOpencode.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "existsSync(p)",
-      "count": 4,
+      "count": 2,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -2767,20 +2732,6 @@
       "reason": "grandfathered existing implementation"
     },
     {
-      "path": "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "rmSync(join(this.host.userDataDir, 'claude-mcp', `claude-mcp-${sessionId}.json`), { force: true, })",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "writeFileSync( this.host.messagesFile(sessionId).replace(/\\.json$/, '.undo-bak.json'), JSON.stringify(messages), 'utf8', )",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
       "path": "src/main/engine/session/sessionPersistenceHelpers.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "rmSync(cwd, { recursive: true, force: true })",
@@ -2951,15 +2902,8 @@
     {
       "path": "src/main/engine/shadowGit.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "existsSync(file)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/shadowGit.ts",
-      "rule": "P1-hot-sync-fs",
       "signature": "existsSync(join(gitdir, 'HEAD'))",
-      "count": 5,
+      "count": 4,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -3001,7 +2945,7 @@
       "path": "src/main/engine/shadowGit.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "mkdirSync(join(gitdir, 'info'), { recursive: true })",
-      "count": 2,
+      "count": 1,
       "reason": "grandfathered existing implementation"
     },
     {
@@ -3015,13 +2959,6 @@
       "path": "src/main/engine/shadowGit.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "rmSync(dir, { recursive: true, force: true })",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/shadowGit.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "rmSync(gitdir, { recursive: true, force: true })",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -3063,13 +3000,6 @@
     {
       "path": "src/main/engine/shadowGit.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "writeFileSync(file, '', 'utf8')",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/shadowGit.ts",
-      "rule": "P1-hot-sync-fs",
       "signature": "writeFileSync(join(gitdir, 'info', 'exclude'), SHADOW_EXCLUDE.join('\\n') + '\\n', 'utf8')",
       "count": 1,
       "reason": "grandfathered existing implementation"
@@ -3085,20 +3015,6 @@
       "path": "src/main/engine/shadowGit.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "writeFileSync(this.emptyExcludesPath(gitdir), '', 'utf8')",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/shadowGitLock.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "lstatSync(lockPath)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/engine/shadowGitLock.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "unlinkSync(lockPath)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -3582,13 +3498,6 @@
       "path": "src/main/ipc/appUpdate.ipc.ts",
       "rule": "P6-unmanaged-renderer-send",
       "signature": "w.webContents.send(IPC.appUpdateState, state)",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/ipc/engine.ipc.ts",
-      "rule": "P6-unmanaged-interval",
-      "signature": "setInterval(() => { for (const engine of engineCliUpdateQueued()) { void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => { invalidateCliSnapshots(); }); } }, 30_000)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -4855,20 +4764,6 @@
     {
       "path": "src/main/slash/slashService.ts",
       "rule": "P1-hot-sync-fs",
-      "signature": "existsSync(join(cur, '.git'))",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/slash/slashService.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "existsSync(root.dir)",
-      "count": 2,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/slash/slashService.ts",
-      "rule": "P1-hot-sync-fs",
       "signature": "mkdirSync(dirname(p), { recursive: true })",
       "count": 1,
       "reason": "grandfathered existing implementation"
@@ -4877,13 +4772,6 @@
       "path": "src/main/slash/slashService.ts",
       "rule": "P1-hot-sync-fs",
       "signature": "readFileSync(claudeBuiltinCachePath(), 'utf8')",
-      "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/main/slash/slashService.ts",
-      "rule": "P1-hot-sync-fs",
-      "signature": "statSync(p)",
       "count": 1,
       "reason": "grandfathered existing implementation"
     },
@@ -5725,13 +5613,6 @@
       "rule": "P3-nonfocus-messages",
       "signature": "s.ui[sessionId]?.messages",
       "count": 1,
-      "reason": "grandfathered existing implementation"
-    },
-    {
-      "path": "src/renderer/src/components/workspace/useChangedFiles.ts",
-      "rule": "P3-nonfocus-messages",
-      "signature": "s.ui[sessionId]?.messages",
-      "count": 2,
       "reason": "grandfathered existing implementation"
     },
     {

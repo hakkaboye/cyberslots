@@ -290,6 +290,7 @@ describe('I3 · unknown payload invariants', () => {
     const store = new MessageStore(() => dir);
     stores.push(store);
     store.replaceAll('large', messages.slice(0, 1));
+    vi.stubEnv('CS_PERF_STRICT', '0');
     await store.snapshot('large', { awaitFresh: true });
     expect(log.warn).toHaveBeenCalledWith('perf.store', 'unoffloaded large field', expect.objectContaining({ sessionId: 'large', messageId: 'm-0' }));
   });

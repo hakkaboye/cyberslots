@@ -342,9 +342,12 @@
         "src/shared/shadowGitNotice.test.ts",
         "mobile/src/rpc/shadowRefusalParity.test.ts",
         "src/main/remote/remoteService.shadowRefusal.test.ts",
-        "src/main/remote/remoteService.worktreeMerge.test.ts"
+        "src/main/remote/remoteService.worktreeMerge.test.ts",
+        "test/perf/gitSpawnBoundary.test.ts"
       ],
-      "scripts": []
+      "scripts": [
+        "scripts/git-spawn-boundary-guard.mjs"
+      ]
     },
     {
       "id": "usage-pricing-rollup",
@@ -457,6 +460,15 @@
         "mobile/src/store/remoteStore*",
         "mobile/src/store/*Store*.ts",
         "mobile/src/store/volatileSessionLru*",
+        "src/main/worktree/gitRunner.ts",
+        "src/main/worktree/gitShipProbe.ts",
+        "src/main/system/gitTelemetry.ts",
+        "scripts/git-spawn-boundary-guard.mjs",
+        "scripts/perf-hygiene-guard.mjs",
+        "scripts/perf-hygiene-baseline.json",
+        "scripts/perf-hygiene-exemptions.json",
+        "scripts/baseline-ratchet-guard.mjs",
+        "scripts/lib/baselineDiff.mjs",
         "scripts/perf-envelope-baseline.json"
       ],
       "vitest": [
@@ -464,6 +476,7 @@
         "test/perf/helpers.test.ts",
         "test/perf/perfArchitectureInvariants.test.ts",
         "test/perf/envelope.test.ts",
+        "test/perf/gitSpawnBoundary.test.ts",
         "src/shared/engineEventPerfPolicy.test.ts",
         "src/shared/channelPerfPolicy.test.ts",
         "src/shared/sessionScopedRegistry.test.ts",
@@ -482,6 +495,8 @@
       ],
       "scripts": [
         "scripts/perf-hygiene-guard.mjs",
+        "scripts/git-spawn-boundary-guard.mjs",
+        "scripts/baseline-ratchet-guard.mjs",
         "scripts/arch-hub-guard.mjs",
         "scripts/check-deps.mjs"
       ]

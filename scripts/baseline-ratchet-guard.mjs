@@ -11,6 +11,7 @@ import {
   collectCommitBaselineRegressions,
   collectStagedBaselineRegressions,
   detectBaselineRegression,
+  isBaselineOrAllowlistPath,
   REGISTERED_BASELINE_SCHEMAS,
   validateBaselineDocument,
 } from './lib/baselineDiff.mjs';
@@ -59,6 +60,89 @@ function runGitChecked(cwd, args) {
   };
 }
 
+function diffFilesBetween(root, fromRef, toRef, pathFilter = null) {
+  const args = ['diff', '--name-only', '--no-renames', fromRef, toRef, '--'];
+  if (pathFilter) args.push(pathFilter);
+  const res = runGitChecked(root, args);
+  if (!res.ok) return null;
+  return new Set(res.stdout ? res.stdout.split(/\r?\n/u).filter(Boolean) : []);
+}
+
+/**
+ * 收集单次提交用于基线棘轮比对的文件清单：
+ * - 普通提交（含 root）：全部改动文件；
+ * - 合并提交（≥2 parents）：沿用 commit-msg 同源判据，仅排除「上游父提交单边干净继承」的基线文件
+ *   （`sha:f === parent:f` 且对所有 `merge-base(p1, parent)` 满足 `parent` 改过而 `p1` 未改过，
+ *   且其余合并父提交无分歧改动）；任何手工编辑、冲突解决或 `--theirs` 覆写 `p1` 收紧的基线文件仍照常拦截。
+ */
+function commitFilesForBaselineDiff(root, sha) {
+  const parentsRes = runGitChecked(root, ['rev-list', '--parents', '-n', '1', sha]);
+  if (!parentsRes.ok) {
+    return { ok: false, error: `提交 ${sha.slice(0, 8)} 读取父提交失败（fail-closed）：${parentsRes.stderr || parentsRes.status}`, files: [] };
+  }
+  const tokens = parentsRes.stdout.split(/\s+/u).filter(Boolean);
+  const parents = tokens.slice(1);
+  if (parents.length <= 1) {
+    const diffTree = runGitChecked(root, ['diff-tree', '--root', '--no-commit-id', '--name-only', '-r', sha]);
+    if (!diffTree.ok) {
+      return { ok: false, error: `提交 ${sha.slice(0, 8)} diff-tree 失败（fail-closed）：${diffTree.stderr || diffTree.status}`, files: [] };
+    }
+    return { ok: true, files: diffTree.stdout ? diffTree.stdout.split(/\r?\n/u).filter(Boolean) : [] };
+  }
+
+  const diffTree = runGitChecked(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', '--first-parent', sha]);
+  if (!diffTree.ok) {
+    return { ok: false, error: `提交 ${sha.slice(0, 8)} diff-tree 失败（fail-closed）：${diffTree.stderr || diffTree.status}`, files: [] };
+  }
+  const firstParentDiff = diffTree.stdout ? diffTree.stdout.split(/\r?\n/u).filter(Boolean) : [];
+  const baselineFiles = firstParentDiff.filter(isBaselineOrAllowlistPath);
+  if (baselineFiles.length === 0) return { ok: true, files: [] };
+
+  const [p1, ...mergeParents] = parents;
+  const parentInfos = [];
+  for (const parent of mergeParents) {
+    const diffVsSha = diffFilesBetween(root, parent, sha);
+    if (!diffVsSha) return { ok: true, files: baselineFiles };
+    const mbRes = runGitChecked(root, ['merge-base', '--all', p1, parent]);
+    if (!mbRes.ok) return { ok: true, files: baselineFiles };
+    const bases = mbRes.stdout.split(/\r?\n/u).map((s) => s.trim()).filter(Boolean);
+    if (bases.length === 0) return { ok: true, files: baselineFiles };
+    const parentDiffs = [];
+    const p1Diffs = [];
+    for (const mb of bases) {
+      const pMb = diffFilesBetween(root, mb, parent);
+      const p1Mb = diffFilesBetween(root, mb, p1);
+      if (!pMb || !p1Mb) return { ok: true, files: baselineFiles };
+      parentDiffs.push(pMb);
+      p1Diffs.push(p1Mb);
+    }
+    parentInfos.push({ diffVsSha, parentDiffs, p1Diffs });
+  }
+
+  const isCleanlyInherited = (file, info) =>
+    !info.diffVsSha.has(file) &&
+    info.parentDiffs.every((s) => s.has(file)) &&
+    info.p1Diffs.every((s) => !s.has(file));
+
+  const otherParentDiverged = (file, other) =>
+    other.diffVsSha.has(file) && other.parentDiffs.some((s) => s.has(file));
+
+  const kept = [];
+  for (const file of baselineFiles) {
+    let inherited = false;
+    for (let i = 0; i < parentInfos.length; i += 1) {
+      if (!isCleanlyInherited(file, parentInfos[i])) continue;
+      const conflict = parentInfos.some((other, j) => j !== i && otherParentDiverged(file, other));
+      if (!conflict) {
+        inherited = true;
+        break;
+      }
+    }
+    if (!inherited) kept.push(file);
+  }
+  return { ok: true, files: kept };
+}
+
 /** 仅在 GitHub Actions（GITHUB_ACTIONS === 'true'）或显式传 --base 时执行 CI 基线防膨胀逐提交 diff 校验（fail-closed）。 */
 export function runCiBaselineDiff(root, opts = {}) {
   const env = opts.env ?? process.env;
@@ -80,6 +164,7 @@ export function runCiBaselineDiff(root, opts = {}) {
   const prBase = String(env.PR_BASE_SHA ?? '').trim();
   const pushBefore = String(env.PUSH_BEFORE_SHA ?? '').trim();
   const validPushBefore = pushBefore && !/^0+$/u.test(pushBefore) ? pushBefore : '';
+  const baseSource = explicitBase ? 'explicit' : prBase ? 'pr-base' : validPushBefore ? 'push-before' : 'origin-main';
   const baseCandidate = explicitBase || prBase || validPushBefore || 'origin/main';
 
   const resolvedBase = runGitChecked(root, ['rev-parse', '--verify', `${baseCandidate}^{commit}`]);
@@ -92,6 +177,27 @@ export function runCiBaselineDiff(root, opts = {}) {
     };
   }
   const baseSha = resolvedBase.stdout;
+
+  // push 事件的 PUSH_BEFORE_SHA 必须是 HEAD 的祖先，否则属非祖先 force-push（fail-closed 阻断）。
+  if (baseSource === 'push-before') {
+    const anc = runGitChecked(root, ['merge-base', '--is-ancestor', baseSha, 'HEAD']);
+    if (anc.status === 1) {
+      return {
+        skipped: false,
+        base: baseSha,
+        problems: [`检测到非祖先 force-push（PUSH_BEFORE_SHA ${baseSha.slice(0, 8)} 不是 HEAD 的祖先，fail-closed）`],
+        commitsChecked: 0,
+      };
+    }
+    if (!anc.ok) {
+      return {
+        skipped: false,
+        base: baseSha,
+        problems: [`无法校验 PUSH_BEFORE_SHA 祖先关系（fail-closed）：${anc.stderr || anc.status}`],
+        commitsChecked: 0,
+      };
+    }
+  }
 
   // 校验证明无已过期/畸形临时性能豁免（复用 perf-hygiene-guard 权威 validateExemptions）。
   const exemptionsFile = join(root, 'scripts/perf-hygiene-exemptions.json');
@@ -116,13 +222,12 @@ export function runCiBaselineDiff(root, opts = {}) {
   }
   const commits = revList.stdout ? revList.stdout.split(/\r?\n/u).filter(Boolean) : [];
   for (const sha of commits) {
-    const diffTree = runGitChecked(root, ['diff-tree', '--no-commit-id', '--name-only', '-r', '-m', '--first-parent', sha]);
-    if (!diffTree.ok) {
-      problems.push(`提交 ${sha.slice(0, 8)} diff-tree 失败（fail-closed）：${diffTree.stderr || diffTree.status}`);
+    const changed = commitFilesForBaselineDiff(root, sha);
+    if (!changed.ok) {
+      problems.push(changed.error);
       continue;
     }
-    const files = diffTree.stdout ? diffTree.stdout.split(/\r?\n/u).filter(Boolean) : [];
-    const regressions = collectCommitBaselineRegressions(root, sha, files);
+    const regressions = collectCommitBaselineRegressions(root, sha, changed.files);
     for (const r of regressions) problems.push(`${sha.slice(0, 8)} ${r}`);
   }
   return { skipped: false, base: baseSha, commitsChecked: commits.length, problems };
@@ -325,16 +430,35 @@ function selftest() {
       const hyBefore = { entries: [{ path: 'src/a.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 10, reason: 'legacy' }], maxAllowDirectives: 0, history: [] };
       const hyCrossSwap = { entries: [{ path: 'src/b.ts', rule: 'P1-hot-sync-fs', signature: 'sigB', count: 10, reason: 'swap' }], maxAllowDirectives: 0, history: [] };
       const hyRelocate = { entries: [{ path: 'src/a-moved.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 10, reason: 'moved' }], maxAllowDirectives: 0, history: [] };
+      const hyDup = {
+        entries: [
+          { path: 'src/a.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 1, reason: 'legacy' },
+          { path: 'src/a.ts', rule: 'P1-hot-sync-fs', signature: 'sigA', count: 1, reason: 'dup' },
+        ],
+        maxAllowDirectives: 0,
+        history: [],
+      };
       if (!detectBaselineRegression('scripts/perf-hygiene-baseline.json', hyBefore, hyCrossSwap).length) {
         failures.push('perf-hygiene 跨签名 +10/-10 抵消未被阻断');
       }
       if (detectBaselineRegression('scripts/perf-hygiene-baseline.json', hyBefore, hyRelocate).length) {
         failures.push('perf-hygiene 精确 1:1 同 rule+signature+count 跨路径搬迁被误报');
       }
+      if (!validateBaselineDocument('scripts/perf-hygiene-baseline.json', hyDup).some((p) => p.includes('重复签名'))) {
+        failures.push('perf-hygiene 重复签名未被 validateBaselineDocument 拦截');
+      }
+      if (!detectBaselineRegression('scripts/perf-hygiene-baseline.json', { entries: [hyDup.entries[0]], maxAllowDirectives: 0, history: [] }, hyDup).some((p) => p.includes('重复签名'))) {
+        failures.push('perf-hygiene 重复签名伪装同 count 膨胀未被 detectBaselineRegression 拦截');
+      }
       const envBefore = { metrics: { a: 1, b: 2 }, history: [] };
       const envSwap = { metrics: { a: 2, b: 1 }, history: [] };
       if (!detectBaselineRegression('scripts/perf-envelope-baseline.json', envBefore, envSwap).length) {
         failures.push('perf-envelope 跨指标 +1/-1 抵消未被阻断');
+      }
+      // 非祖先 force-push（PUSH_BEFORE_SHA = shaC 在分叉分支上，不是 main 的祖先）必须 fail-closed
+      const nonAncestorForcePush = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PUSH_BEFORE_SHA: shaC } });
+      if (nonAncestorForcePush.skipped || !nonAncestorForcePush.problems.some((p) => p.includes('force-push'))) {
+        failures.push('--ci-diff 未阻断非祖先 force-push（PUSH_BEFORE_SHA 不是 HEAD 祖先）');
       }
       // 真 commit 区间 --ci-diff 拦截：提交一个 perf-envelope 膨胀 + 一个过期豁免
       gitRun(['reset', '--hard', shaB]);
@@ -352,6 +476,43 @@ function selftest() {
       const badCi = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: shaSeed }, now: Date.parse('2026-12-28') });
       if (!badCi.problems.some((p) => p.includes('perf-envelope-baseline.json'))) failures.push('--ci-diff 未拦截区间内 perf-envelope 膨胀');
       if (!badCi.problems.some((p) => p.includes('已过期'))) failures.push('--ci-diff 未拦截过期 perf-hygiene 临时豁免');
+
+      // 合并提交语义：
+      // 1) PR 分支合入 main（main 上已有基线提交）干净继承不得误报；
+      // 2) 合并提交借冲突解决/手工改动回退分支上的收紧必须拦截。
+      gitRun(['checkout', '-b', 'pr-merge-clean', shaSeed]);
+      writeFileSync(join(gitTmp, 'pr-only.txt'), 'ok\n');
+      gitRun(['add', 'pr-only.txt']);
+      gitRun(['commit', '-m', 'pr work']);
+      gitRun(['checkout', 'main']);
+      gitRun(['reset', '--hard', shaSeed]);
+      writeFileSync(join(gitTmp, 'scripts/perf-envelope-baseline.json'), JSON.stringify({ metrics: { a: 2 }, history: [] }, null, 2));
+      gitRun(['add', 'scripts/perf-envelope-baseline.json']);
+      gitRun(['commit', '-m', 'main accepted baseline']);
+      const shaMainAccepted = gitRun(['rev-parse', 'HEAD']);
+      gitRun(['checkout', 'pr-merge-clean']);
+      gitRun(['merge', '--no-edit', 'main']);
+      const cleanMergeCi = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: shaMainAccepted } });
+      if (cleanMergeCi.problems.length) failures.push(`PR 干净合入 main 基线被误报：${cleanMergeCi.problems.join('；')}`);
+
+      // 反例：PR 先收紧（a: 2 -> 1），再合并含旧值分支并用 --theirs 覆写回 2 → 必须拦截
+      gitRun(['checkout', '-b', 'pr-merge-clobber', shaMainAccepted]);
+      writeFileSync(join(gitTmp, 'scripts/perf-envelope-baseline.json'), JSON.stringify({ metrics: { a: 1 }, history: [] }, null, 2));
+      gitRun(['add', 'scripts/perf-envelope-baseline.json']);
+      gitRun(['commit', '-m', 'pr tighten']);
+      gitRun(['checkout', '-b', 'other-branch', shaMainAccepted]);
+      writeFileSync(join(gitTmp, 'other.txt'), 'side\n');
+      gitRun(['add', 'other.txt']);
+      gitRun(['commit', '-m', 'other side']);
+      gitRun(['checkout', 'pr-merge-clobber']);
+      gitRun(['merge', '--no-commit', '--no-ff', 'other-branch']);
+      writeFileSync(join(gitTmp, 'scripts/perf-envelope-baseline.json'), JSON.stringify({ metrics: { a: 2 }, history: [] }, null, 2));
+      gitRun(['add', 'scripts/perf-envelope-baseline.json']);
+      gitRun(['commit', '-m', 'merge with sneaky baseline regression']);
+      const sneakyMergeCi = runCiBaselineDiff(gitTmp, { env: { GITHUB_ACTIONS: 'true', PR_BASE_SHA: shaMainAccepted } });
+      if (!sneakyMergeCi.problems.some((p) => p.includes('perf-envelope-baseline.json'))) {
+        failures.push('--ci-diff 未拦截合并提交内偷塞的基线膨胀');
+      }
     } finally {
       rmSync(gitTmp, { recursive: true, force: true });
     }
