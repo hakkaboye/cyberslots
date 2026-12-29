@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 
 import type { EngineEvent } from '@shared/types';
 import { readOnlySpecOf } from '@shared/engines/readOnlySpec';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
 
 import type { FacetedEngineAdapter } from '../engine/EngineAdapter';
 import type { AdapterFactoryContext } from '../engine/session/sessionTypes';
@@ -421,7 +422,13 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
   };
 
   const runWrite = async (turnId: number, relativePath: string, content: string, replyText?: string): Promise<void> => {
-    if (ctx.meta.sidechat) throw new Error('Harness WRITE is disabled for read-only sidechat');
+    if (sessionPolicyFor(ctx.meta).accessMode === 'read-only') {
+      throw new Error(
+        ctx.meta.sidechat
+          ? 'Harness WRITE is disabled for read-only sidechat'
+          : 'Harness WRITE is disabled for read-only session',
+      );
+    }
     const target = resolve(ctx.meta.cwd, relativePath);
     if (!isPathWithinPhysical(target, ctx.meta.cwd)) throw new Error('Harness write escaped the session sandbox');
     await ctx.waitForTurnStart?.();
@@ -590,12 +597,15 @@ export function createScriptedHarnessAdapter(ctx: AdapterFactoryContext): Facete
     setModel: async () => undefined,
     setMode: async () => undefined,
     setPlanMode: async () => undefined,
-    assertReadOnlyEnforced: async () => ({
-      enforcement: readOnlySpecOf(ctx.meta.engine).enforcement,
-      active: started && !disposed && ctx.meta.sidechat === true,
-      toolMode: 'tools-disabled',
-      ...(!started || disposed ? { detail: 'not-live' } : ctx.meta.sidechat ? {} : { detail: 'not a read-only sidechat' }),
-    }),
+    assertReadOnlyEnforced: async () => {
+      const readOnly = sessionPolicyFor(ctx.meta).accessMode === 'read-only';
+      return {
+        enforcement: readOnlySpecOf(ctx.meta.engine).enforcement,
+        active: started && !disposed && readOnly,
+        toolMode: 'tools-disabled',
+        ...(!started || disposed ? { detail: 'not-live' } : readOnly ? {} : { detail: 'not a read-only session' }),
+      };
+    },
     answerPermission: async (requestId, optionId) => {
       if (replayPending?.requestId === requestId) {
         emit({ type: 'permission.resolved', requestId, optionId });
