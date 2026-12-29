@@ -1,10 +1,10 @@
 {
   "description": "omp question-multi: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "19.8.11",
+  "engineVersion": "19.8.15",
   "protocolGen": "omp.rpc.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-12-23T12:19:00.987Z",
+  "recordedAt": "2026-12-29T12:58:10.450Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "omp.rpc.frame",
   "driverType": "adapter",

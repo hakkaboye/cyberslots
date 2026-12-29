@@ -568,6 +568,72 @@ describe('默认 real-home 与隔离', () => {
 });
 
 describe('场景机与自动作答', () => {
+  it('ENGINE_RUNNERS.omp 的 resume 用 session.meta 兜底取第一段锚点并传给第二段（延迟落盘）', async () => {
+    const tempRoot = tempDir('omp-run-engine-');
+    const sessionDir = join(tempRoot, 'omp-sessions');
+    const sessionFile = join(sessionDir, '2026-01-01T00-00-00-000Z_omp.jsonl');
+    const plan = {
+      tempRoot,
+      tempHome: tempRoot,
+      electronHome: join(tempRoot, 'electron-user-data'),
+      workspace: tempDir('omp-ws-'),
+      sessionDir,
+    };
+    const resumeOptions: Array<string | undefined> = [];
+    const fakeMod = {
+      OmpTransport: class {},
+      OmpAdapter: class {
+        private readonly emit: (event: unknown) => void;
+        constructor(opts: { resumeSessionId?: string }, emit: (event: unknown) => void) {
+          this.emit = emit;
+          resumeOptions.push(opts.resumeSessionId);
+        }
+        async start() {
+          // 延迟落盘：契约 604 下 start() 不得回未落盘锚点，只能等回合内那条 session.meta。
+          return { engineSessionId: '' };
+        }
+        async prompt() {
+          this.emit({ type: 'session.meta', patch: { engineSessionId: sessionFile } });
+          this.emit({ type: 'turn.started', sessionId: 's', turnId: 't1' });
+          this.emit({ type: 'text.delta', sessionId: 's', text: 'ok' });
+          this.emit({ type: 'turn.ended', sessionId: 's', turnId: 't1', endTurn: true });
+          this.emit({ type: 'session.status', sessionId: 's', status: 'idle' });
+        }
+        async dispose() {}
+      },
+    };
+    const lines: Array<{ channel: string; direction: string; payload: unknown }> = [];
+    const fakeRecorder = {
+      lines,
+      record: (channel: string, direction: string, payload: unknown) =>
+        lines.push({ channel, direction, payload }),
+      track: () => {},
+    };
+    const report = await runEngine(
+      fakeMod,
+      'omp',
+      { scenario: 'resume', prompt: 'test', settleAfterTurnSec: 0 },
+      fakeRecorder,
+      plan,
+    );
+    expect(report.resumeSessionId).toBe(sessionFile);
+    expect(resumeOptions).toEqual([undefined, sessionFile]);
+    expect(report.phases).toHaveLength(2);
+  });
+
+  it('延迟落盘引擎（pi / omp）用 session.meta 补 resume 锚点；其余引擎不放开兜底', () => {
+    for (const engine of ['pi', 'omp'] as const) {
+      const observer = createScenarioObserver('resume', engine);
+      observer.emit({ type: 'session.meta', patch: { engineSessionId: `/tmp/${engine}-session.jsonl` } });
+      expect(observer.report.engineSessionId).toBe(`/tmp/${engine}-session.jsonl`);
+    }
+    for (const engine of ['claude', 'codex', 'kimi', 'dsh', 'antigravity', 'opencode'] as const) {
+      const observer = createScenarioObserver('resume', engine);
+      observer.emit({ type: 'session.meta', patch: { engineSessionId: `/tmp/${engine}-session.jsonl` } });
+      expect(observer.report.engineSessionId).toBeUndefined();
+    }
+  });
+
   it('permission.request 异步自动选第一项；多选传数组；question 计数', async () => {
     const observer = createScenarioObserver('question');
     const calls: Array<{ id: string; option: unknown }> = [];
