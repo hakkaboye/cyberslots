@@ -48,6 +48,10 @@
       }
     },
     "antigravity": {
+      "model": {
+        "cause": "policy-conservative",
+        "reason": "Antigravity 1.6.5 真机 model-hot-switch 在 run_command 在途时 session/set_model 成功返回并回推 config_option_update，但后续 ACP step 帧不携带模型标识，wire 分析为 rpc-sent-unconfirmed，无法证明同回合后续模型调用已热切，故保守按 next-turn 登记。"
+      },
       "effort": {
         "cause": "policy-conservative",
         "reason": "Antigravity 为闭源 CLI，尚未完成同回合内 session/set_config_option(thought_level) 是否影响后续模型调用的源码或实测核验，保守按 next-turn 登记。"

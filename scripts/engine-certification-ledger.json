@@ -4154,7 +4154,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified",
       "capabilityAudit": {
         "auditedAt": "2026-12-23T14:14:16.859Z",
@@ -4541,6 +4541,112 @@
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.5",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "948b688810f756d7c1f352fb5362a4a7d142e3bd81286a02e420161c526c2925",
+      "recordedAt": "2026-12-29T13:30:19.754Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐条审阅 basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、plan、resume、background 的 out:proc:session/close 移除：仅录制收尾不再发该 RPC，不影响入站消费；edit 的 $.params.update.rawOutput 与 $.params.update.content[].content(.type/.text) 首轮缺失来自模型未调用 read，同版本 repeat-2/edit 第 27-28 帧仍保留 rawOutput 字符串与 content 文本且 drive=ok，无解码器退化。 (basic-turn:6, edit:10, question:6, question-multi:6, cancel:6, approval:6, shell:6, shell-error:6, subagent:6, plan:6, resume:6, background:6)",
+        "accepted-review: 12 个场景均 drive=ok 且 runtimeInvariantViolations 为空；basic-turn、cancel、approval、shell、shell-error、background、plan、resume 的 commands.update/models.update/thinking.update/usage.update 顺序差异属于启动与 I/O 时序，turn.ended、usage 和终态卡完整；edit 同版本 repeat-2 仍产出 read 文本卡；question 与 question-multi 的 permission.request/resolved 和 ask_user 多问作答完整；subagent 的 tool.upsert、background.status、background.task.upsert、任务书与过程流保留。文本长度、token、事件相对位置及工具选择差异无用户可见卡片、审批或子代理外观退化。"
+      ],
+      "revision": {
+        "gitHead": "e162532d2752e1b27dc943a48204e98e6367b1f8",
+        "dirty": true,
+        "filesSha256": "8b452f4399208aebda69dd99c8ed89e08d1b76a4a541d56229e6ff014939e88f"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T13:39:16.436Z",
+        "reason": "S1b-Delta 已核查官方 1.6.4/1.6.5 Changelog 与 agy/acp help：ACP ask_question 修复及错误步骤文本过滤不构成 Goal、steer、compact、swarm、tower、subagentRoles 等原生能力解锁；S1b-Reality 确认 antigravity.subagent.brain:response_id 是 PLANNER_RESPONSE 新增响应标识，不改变 totalTokens、totalDurationMs、totalToolUseCount 的既有来源，证据无 contradiction 或 regression；1.6.5 model-hot-switch 为 rpc-sent-unconfirmed，model 与 effort 均保持 next-turn，其余 unsupported 结论维持。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "nonHotSettingSwitches": 2,
+          "actionableSettingSwitches": 2,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 1,
+          "total": 32
+        }
+      }
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.6.5",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "6fc8606a9dd2b609c5e2f6fb8de9169e59d079e4c4594efe07763ad5be26b6c6",
+      "recordedAt": "2026-12-29T14:31:36.622Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: edit 的 in:proc:session/update 新增 $.params.update.rawOutput:string 与 $.params.update.content[].content(.type/.text)，来自模型追加 read 工具读取 WIRE_EDIT.txt；现有解码器可产出 completed 读取文本卡，其余 11 个场景结构为 0，全部 drive=ok 且 runtimeInvariantViolations 为空。 (edit:4)",
+        "accepted-review: basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、plan、resume、background 均 drive=ok；edit 的 edit diff 卡与新增 read 文本卡均 completed，其余场景仅 events[*].used/usage、messages[*].text、_mergedLength 与模型文本/I/O 方差，permission.request/resolved、background.status、子代理任务书及 turn.ended 均保持完整，无用户可见外观退化。"
+      ],
+      "revision": {
+        "gitHead": "aef303afc06da40d9d4a6040dd58f78d14582726",
+        "dirty": true,
+        "filesSha256": "fd66722a498f7e9364a5f7959e2a01bb3a3163ecf9ef4ad418ec9dea8904afbd"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified",
+      "capabilityAudit": {
+        "auditedAt": "2026-12-29T14:44:45.525Z",
+        "reason": "S1b-Delta 本次为 1.6.5 同版本稳定性转正，goal、goalLiveEdit、steer、steerCancel、compact、swarm、tower、subagentRoles、builtinAgentSwitches、builtinAgentTakeovers、nativeSlashCommand、nativeSkillPrompt、nativeInject、modelDocDetection、goalState、swarmState、towerState、steerAck、contextLostSignal 均未解锁，commandCatalog 仍 emulated，subagent.name 仍 unsupported；S1b-Reality 确认 sideChannel antigravity.subagent.brain:thinking 消失仅是本次子代理记录无可选思考内容，不影响 totalTokens、totalDurationMs、totalToolUseCount 的既有来源，能力证据无 contradiction 或 regression；model 与 effort 保持 next-turn。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 19,
+          "emulatedFaces": 1,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "nonHotSettingSwitches": 2,
+          "actionableSettingSwitches": 2,
+          "unclassifiedSettingSwitches": 0,
+          "waivedParityFaces": 8,
+          "unrecordableScenarios": 1,
+          "total": 32
+        }
+      }
     }
   ]
 }

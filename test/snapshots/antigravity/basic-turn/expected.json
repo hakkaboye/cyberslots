@@ -139,6 +139,19 @@
       "type": "modes.update"
     },
     {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -174,25 +187,12 @@
       "type": "modes.update"
     },
     {
-      "count": 30,
+      "count": 33,
       "type": "commands.update"
-    },
-    {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
-      "size": 1048576,
-      "type": "usage.update",
-      "used": 0
     },
     {
       "patch": {
-        "title": "<text:length=18>"
+        "title": "<text:length=31>"
       },
       "type": "session.meta"
     },
@@ -204,12 +204,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20256
+      "used": 20400
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20256
+      "used": 20400
     },
     {
       "backgroundPending": false,
@@ -223,15 +223,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 20218,
-            "outputTokens": 38
+            "inputTokens": 20360,
+            "outputTokens": 40
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 20256,
-        "inputTokens": 20218,
-        "outputTokens": 38,
-        "totalTokens": 20256
+        "contextUsed": 20400,
+        "inputTokens": 20360,
+        "outputTokens": 40,
+        "totalTokens": 20400
       }
     },
     {
@@ -260,15 +260,15 @@
         "byModel": [
           {
             "calls": 1,
-            "inputTokens": 20218,
-            "outputTokens": 38
+            "inputTokens": 20360,
+            "outputTokens": 40
           }
         ],
         "contextMax": 1048576,
-        "contextUsed": 20256,
-        "inputTokens": 20218,
-        "outputTokens": 38,
-        "totalTokens": 20256
+        "contextUsed": 20400,
+        "inputTokens": 20360,
+        "outputTokens": 40,
+        "totalTokens": 20400
       }
     }
   ],
@@ -363,25 +363,24 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 15,
-        "proc:out": 6
+        "proc:in": 14,
+        "proc:out": 5
       },
       "in": {
-        "result": 6,
+        "result": 5,
         "session/update": 9
       },
       "out": {
         "initialize": 1,
-        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 21
+      "total": 19
     },
     "replayed": {
-      "frames": 15,
+      "frames": 14,
       "inbound": 6,
       "unmatched": []
     }

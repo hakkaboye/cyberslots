@@ -144,22 +144,26 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('antigravity：certified=[1.6.3] 时 range 含 1.6.3；观察期闸不再拦截已转正版本', () => {
-    expect(certifiedVersionList('antigravity')).toEqual(['1.6.3']);
-    expect(ENGINE_PROBATION_VERSIONS.antigravity ?? []).toEqual([]);
+  it('antigravity：已测区间由认证与观察期清单派生，已转正版本不受观察期开关影响', () => {
+    const certified = certifiedVersionList('antigravity') ?? [];
+    const probation = ENGINE_PROBATION_VERSIONS.antigravity ?? [];
+    const evidenced = [...certified, ...probation];
+    expect(evidenced.length).toBeGreaterThan(0);
     const range = testedRange('antigravity');
     expect(range).toBeDefined();
-    expect(range!.versions).toEqual(['1.6.3']);
-    expect(range!.min).toBe('1.6.3');
-    expect(range!.max).toBe('1.6.3');
-    expect(certificationStatusFor('antigravity', '1.6.3')).toBe('certified');
-    expect(isVersionCertified('antigravity', '1.6.3')).toBe(true);
-    // 已转正版本不受观察期开关影响。
-    setProbationEnabledForTest(false);
-    try {
-      expect(isVersionCertified('antigravity', '1.6.3')).toBe(true);
-    } finally {
-      setProbationEnabledForTest(undefined);
+    expect(range!.versions).toEqual(evidenced);
+    expect(range!.min).toBe(evidenced[0]);
+    expect(range!.max).toBe(evidenced[evidenced.length - 1]);
+    for (const version of certified) {
+      expect(certificationStatusFor('antigravity', version)).toBe('certified');
+      expect(isVersionCertified('antigravity', version)).toBe(true);
+      // 已转正版本不受观察期开关影响。
+      setProbationEnabledForTest(false);
+      try {
+        expect(isVersionCertified('antigravity', version)).toBe(true);
+      } finally {
+        setProbationEnabledForTest(undefined);
+      }
     }
   });
 
