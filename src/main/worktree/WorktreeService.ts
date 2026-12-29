@@ -1135,7 +1135,7 @@ class WorktreeService {
     await withWorktreeWrite(async () => {
     try {
       for (const pe of uniqueByPath(parent.entries)) {
-        if (!existsSync(pe.repoRoot) || !(await gitOk(pe.repoRoot, ['rev-parse', '--git-dir']))) {
+        if (!(await gitOk(pe.repoRoot, ['rev-parse', '--git-dir']))) {
           throw new WorktreeError('SOURCE_MISSING', `${pe.repoRoot} (${pe.branch})`);
         }
         await this.repoMutex(pe.repoRoot, async () => {
@@ -1143,7 +1143,7 @@ class WorktreeService {
           let degraded = false;
           if (!parentTip) {
             // 降级 fork（契约 369）：父分支被删不抛错；源仓库也没了 → 无基可降，必须失败。
-            if (!existsSync(pe.repoRoot) || !(await gitOk(pe.repoRoot, ['rev-parse', '--git-dir']))) {
+            if (!(await gitOk(pe.repoRoot, ['rev-parse', '--git-dir']))) {
               throw new WorktreeError('SOURCE_MISSING', `${pe.repoRoot} (${pe.branch})`);
             }
             degraded = true;
