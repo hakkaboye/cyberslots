@@ -53,11 +53,11 @@ const BUILT_IN_COPY: Record<string, DshBuiltInPresetCopy> = {
     zhDesc: '处理代码、文件和资料，适合大多数任务：检索、编辑、终端、子代理等工具按需使用。',
     enDesc: 'Work with code, files and information. Suits most tasks: search, edit, terminal and subagent tools are used as needed.',
   },
-  chat: {
-    zh: '聊天模式',
-    en: 'Chat mode',
-    zhDesc: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
-    enDesc: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+  minimal: {
+    zh: '极简模式',
+    en: 'Minimal',
+    zhDesc: '模型只能使用终端工具完成任务（无文件检索、无待办、无子代理、无上下文压缩），适合测试与对比基础表现。',
+    enDesc: 'The model gets a terminal tool only — no file search, todos, subagents or compaction. Useful for testing and comparing basic behaviour.',
   },
   ptc: {
     zh: 'PTC 模式',
@@ -65,19 +65,25 @@ const BUILT_IN_COPY: Record<string, DshBuiltInPresetCopy> = {
     zhDesc: '包含标准模式的全部能力，但模型改为「写一段程序批量调用工具」，更适合批量操作后筛选、汇总、统计的任务。',
     enDesc: 'Every Standard capability, but the model writes one program that calls tools in batches — better for bulk work you then filter, count or summarize.',
   },
-  minimal: {
-    zh: '极简模式',
-    en: 'Minimal',
-    zhDesc: '模型只能使用终端工具完成任务（无文件检索、无待办、无子代理、无上下文压缩），适合测试与对比基础表现。',
-    enDesc: 'The model gets a terminal tool only — no file search, todos, subagents or compaction. Useful for testing and comparing basic behaviour.',
-  },
   cordis: {
     zh: '创造模式',
     en: 'Creator',
     zhDesc: '在标准模式之上增加插件工具：可让模型编写插件为 dsh 添加功能或界面，也能组合工具与提示词做出自己的模式。',
     enDesc: 'Standard plus plugin tooling: let the model write plugins that add features or UI, or compose tools and prompts into your own mode.',
   },
+  chat: {
+    zh: '聊天模式',
+    en: 'Chat mode',
+    zhDesc: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
+    enDesc: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
+  },
 };
+
+/** 内置 preset 展示顺序单一真源：标准 → 极简 → PTC → 创造 → 聊天（自建 preset 排在其后并保持原序）。 */
+export const DSH_PRESET_ORDER = ['standard', 'minimal', 'ptc', 'cordis', 'chat'] as const;
+const DSH_PRESET_RANK: ReadonlyMap<string, number> = new Map(
+  DSH_PRESET_ORDER.map((id, idx) => [id, idx]),
+);
 
 /** 一个 preset 的展示面（`label` 永不为空 —— 查不到就回落 id）。 */
 export interface DshPresetDisplay {
@@ -134,6 +140,54 @@ export function dshPresetLabel(preset: DshPresetSource, lang: DshPresetLang): st
 /** 该 preset 是否是本程序认识的内置档（用于「要不要显示描述」这类判断）。 */
 export function isBuiltInDshPreset(id: string): boolean {
   return Object.prototype.hasOwnProperty.call(BUILT_IN_COPY, id);
+}
+
+/** 仅允许在 CyberSlots 纯聊天（chatMode='chat'）会话中使用的 dsh 内置 preset id。 */
+const DSH_CHAT_ONLY_PRESET_IDS: ReadonlySet<string> = new Set(['chat']);
+
+/** 该 preset 是否仅限 CyberSlots 纯聊天会话使用（禁用于项目/工作区/设置默认/XAgent 等）。 */
+export function isDshChatOnlyPreset(id: string | undefined): boolean {
+  return Boolean(id && DSH_CHAT_ONLY_PRESET_IDS.has(id.trim()));
+}
+
+/** 按内置顺序（标准 → 极简 → PTC → 创造 → 聊天）稳定排序；未知/自建 preset 排在其后并保持原序。 */
+export function sortDshPresets<T extends DshPresetChoice>(
+  presets: readonly T[] | null | undefined,
+): T[] {
+  if (!presets || presets.length === 0) return [];
+  return presets
+    .map((preset, index) => ({
+      preset,
+      index,
+      rank: DSH_PRESET_RANK.get(preset.id) ?? Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .map((item) => item.preset);
+}
+
+/** 按场景过滤并按内置顺序排序 dsh preset 清单：`allowChatPreset=false` 时剔除 chat-only preset。 */
+export function filterDshPresetsForContext<T extends DshPresetChoice>(
+  presets: readonly T[] | null | undefined,
+  allowChatPreset: boolean,
+): T[] {
+  if (!presets || presets.length === 0) return [];
+  const filtered = allowChatPreset ? presets : presets.filter((p) => !isDshChatOnlyPreset(p.id));
+  return sortDshPresets(filtered);
+}
+
+/**
+ * 按场景消毒单个 preset id：在非 chat 场景下遇到 chat-only preset（如 `'chat'`）时
+ * 剥离为 `fallback`（默认 `undefined`，交给回退链决定）。
+ */
+export function sanitizeDshPresetForContext(
+  preset: string | undefined,
+  allowChatPreset: boolean,
+  fallback?: string,
+): string | undefined {
+  const trimmed = preset?.trim();
+  if (!trimmed) return undefined;
+  if (!allowChatPreset && isDshChatOnlyPreset(trimmed)) return fallback;
+  return trimmed;
 }
 
 /** 解析生效 preset 所需的最小 roster 读取面。 */

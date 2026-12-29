@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react
 import { ChevronRight } from 'lucide-react';
 
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 import { effortLabel } from '@shared/format';
 import { formatSelectedModelLabel, summarizeModelProviders } from '@shared/modelCatalog';
 import { MAX_XAGENT_DISPATCH_TARGETS } from '@shared/xagentDispatch';
@@ -78,7 +78,10 @@ export function XAgentPopover({
     scope: 'pool',
     treatUnloadedAsLoading: true,
   });
-  const dshPresets = catalogs.dshCatalog?.presets ?? [];
+  const dshPresets = useMemo(
+    () => filterDshPresetsForContext(catalogs.dshCatalog?.presets, false),
+    [catalogs.dshCatalog?.presets],
+  );
   const resolved = activeEngineId
     ? resolveTarget(activeEngineId, activeTarget, {
         dshPresets: engineSupportsAgentPreset(activeEngineId) ? dshPresets : undefined,

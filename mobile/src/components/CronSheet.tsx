@@ -731,6 +731,7 @@ function TaskForm({
     kind,
     switchKind,
     targetEngine: effectiveEngine,
+    availableDshPresets,
     effectiveDshPreset,
     switchHeadlessEngine,
     switchBoundEngine,
@@ -751,6 +752,7 @@ function TaskForm({
     resolveEngineDefaults: resolveCronDefaults,
     workspaces,
     archivedLookup: (id) => archivedSessions.some((a) => a.id === id),
+    sessionChatModeLookup: (id) => sessions.find((s) => s.id === id)?.chatMode,
     cronParallelConcurrency: cronConc,
     saveParallelConcurrency: (next) => {
       void useRemoteStore.getState().updateSettings({ cronParallelConcurrency: next });
@@ -1127,7 +1129,7 @@ function TaskForm({
                   engineId={task.switchEngine ?? ''}
                   onSelect={(val) => switchBoundEngine(val || undefined)}
                   agentPreset={effectiveDshPreset}
-                  dshPresets={dshPresets}
+                  dshPresets={availableDshPresets}
                   onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}
                 />
                 <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>{t('cronSwitchEngineHint')}</div>
@@ -1226,7 +1228,7 @@ function TaskForm({
               engineId={task.engine}
               onSelect={(id) => switchHeadlessEngine(id)}
               agentPreset={effectiveDshPreset}
-              dshPresets={dshPresets}
+              dshPresets={availableDshPresets}
               onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}
             />
           </Field>

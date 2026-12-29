@@ -1247,6 +1247,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
     agentPresetFollowNamed: '跟随引擎默认（{name}）',
     agentPresetStandard: '标准模式',
     agentPresetMinimal: '极简模式',
+    dshChatOnlyHint: '聊天模式不读写文件、不运行命令，仅支持新建 Chat 对话',
     raceDshPresetLockedWhy: '只读角色（选手 / 裁判 / 审计）固定标准模式，极简模式仅执行者可选',
     raceDshPresetSessionLockedWhy: '执行者会话已创建，模式随会话固定，本场不可再改',
     raceFireRacerC: '启用第三选手',

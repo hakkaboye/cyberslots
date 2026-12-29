@@ -242,11 +242,18 @@ export class CronService {
           throw new Error(L(`未知引擎: ${String(task.engine)}`, `Unknown engine: ${String(task.engine)}`));
         }
         const switchEngine = normalizeCronEngine(task.switchEngine, 'switchEngine', task, 'upsert');
+        const boundIds = taskTargetIds(task);
+        const allowChatPreset = boundIds.length > 0
+          ? boundIds.every((id) => this.sessions.list().find((s) => s.id === id)?.chatMode === 'chat')
+          : !task.workspaceId?.trim() && !task.cwd?.trim();
         const agentPreset = sanitizeCronAgentPreset({
           engine,
           switchEngine,
           sessionId: task.sessionId,
           sessionIds: task.sessionIds,
+          workspaceId: task.workspaceId,
+          cwd: task.cwd,
+          allowChatPreset,
           agentPreset: task.agentPreset,
         });
         return { engine, switchEngine, agentPreset };

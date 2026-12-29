@@ -14,7 +14,16 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { dshPresetDisplay, dshPresetLabel, isBuiltInDshPreset, resolveEffectiveDshPreset } from './dshPresets';
+import {
+  dshPresetDisplay,
+  dshPresetLabel,
+  filterDshPresetsForContext,
+  isBuiltInDshPreset,
+  isDshChatOnlyPreset,
+  resolveEffectiveDshPreset,
+  sanitizeDshPresetForContext,
+  sortDshPresets,
+} from './dshPresets';
 
 describe('dshPresetDisplay · 内置五档（roster 无 name）走本字典', () => {
   it('五个内置 id 都有中文名与描述，且不是裸 id', () => {
@@ -123,5 +132,65 @@ describe('resolveEffectiveDshPreset · 显示与提交共用的生效值', () =>
 
   it('空串 configured 等同未配置', () => {
     expect(resolveEffectiveDshPreset(roster, '')).toBe('standard');
+  });
+});
+
+describe('chat-only preset 场景过滤与消毒', () => {
+  const fullRoster = [
+    { id: 'standard', isDefault: true as const },
+    { id: 'chat' },
+    { id: 'ptc' },
+    { id: 'minimal' },
+    { id: 'cordis' },
+  ];
+
+  it('isDshChatOnlyPreset 仅命中 chat（含首尾空白）', () => {
+    expect(isDshChatOnlyPreset('chat')).toBe(true);
+    expect(isDshChatOnlyPreset(' chat ')).toBe(true);
+    expect(isDshChatOnlyPreset('standard')).toBe(false);
+    expect(isDshChatOnlyPreset('minimal')).toBe(false);
+    expect(isDshChatOnlyPreset(undefined)).toBe(false);
+  });
+
+  it('sortDshPresets 与 filterDshPresetsForContext：固定顺序标准 → 极简 → PTC → 创造 → 聊天，自建项排后保序', () => {
+    const scrambled = [
+      { id: 'custom-b' },
+      { id: 'chat' },
+      { id: 'cordis' },
+      { id: 'ptc' },
+      { id: 'custom-a' },
+      { id: 'minimal' },
+      { id: 'standard', isDefault: true as const },
+    ];
+    expect(sortDshPresets(scrambled).map((p) => p.id)).toEqual([
+      'standard',
+      'minimal',
+      'ptc',
+      'cordis',
+      'chat',
+      'custom-b',
+      'custom-a',
+    ]);
+    expect(filterDshPresetsForContext(fullRoster, true).map((p) => p.id)).toEqual([
+      'standard',
+      'minimal',
+      'ptc',
+      'cordis',
+      'chat',
+    ]);
+    expect(filterDshPresetsForContext(fullRoster, false).map((p) => p.id)).toEqual([
+      'standard',
+      'minimal',
+      'ptc',
+      'cordis',
+    ]);
+  });
+
+  it('sanitizeDshPresetForContext：非 chat 场景剥离 chat，其余保留', () => {
+    expect(sanitizeDshPresetForContext('chat', true)).toBe('chat');
+    expect(sanitizeDshPresetForContext('chat', false)).toBeUndefined();
+    expect(sanitizeDshPresetForContext(' chat ', false, 'standard')).toBe('standard');
+    expect(sanitizeDshPresetForContext('minimal', false)).toBe('minimal');
+    expect(sanitizeDshPresetForContext('  ', false)).toBeUndefined();
   });
 });

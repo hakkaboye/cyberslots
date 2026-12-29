@@ -146,6 +146,7 @@ export function GroupHeader({
   addTitle,
   onAdd,
   onAddEngine,
+  allowChatPreset,
   collapsed,
   onToggle,
   onToggleAll,
@@ -155,6 +156,7 @@ export function GroupHeader({
   addTitle?: string;
   onAdd?: () => void;
   onAddEngine?: (engine: EngineId, opts?: EnginePickOpts) => void;
+  allowChatPreset?: boolean;
   collapsed?: boolean;
   onToggle?: () => void;
   /** 「全部折叠 / 全部展开」微按钮（仅 Workspaces / Projects 提供）。 */
@@ -210,6 +212,7 @@ export function GroupHeader({
           <EnginePick
             title={addTitle}
             onPick={onAddEngine}
+            allowChatPreset={allowChatPreset}
             onOpenChange={setAddOpen}
             btnClass="flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
             iconSize={13}

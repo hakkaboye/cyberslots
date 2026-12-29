@@ -609,6 +609,7 @@ function TaskForm({
     kind,
     switchKind,
     targetEngine,
+    availableDshPresets,
     effectiveDshPreset,
     switchHeadlessEngine,
     switchBoundEngine,
@@ -628,6 +629,7 @@ function TaskForm({
     resolveEngineDefaults: resolveCronDefaults,
     workspaces,
     archivedLookup: (id) => !!sessions.find((m) => m.id === id)?.archived,
+    sessionChatModeLookup: (id) => sessions.find((m) => m.id === id)?.chatMode,
     cronParallelConcurrency: cronConc,
     saveParallelConcurrency: (next) => {
       void useChatStore.getState().saveSettings({ cronParallelConcurrency: next });
@@ -844,13 +846,13 @@ function TaskForm({
                   onChange={(id) => switchBoundEngine(id as EngineId)}
                 />
                 {/* dsh 模式（仅统一切换到 dsh 时露出）：与无头表单同一套胶囊与解析口径。 */}
-                {engineSupportsAgentPreset(task.switchEngine) && dshPresets.length > 0 && (
+                {engineSupportsAgentPreset(task.switchEngine) && availableDshPresets.length > 0 && (
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
                     <SlideTabs
                       small
                       value={effectiveDshPreset ?? ''}
-                      options={dshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+                      options={availableDshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
                       onChange={(id) => onChange({ ...task, agentPreset: id })}
                     />
                   </div>
@@ -955,13 +957,13 @@ function TaskForm({
           onChange={(id) => switchHeadlessEngine(id as EngineId)}
         />
         {/* dsh 模式（无头任务；与绑定「统一切换到」表单同一套胶囊与解析口径）。 */}
-        {engineSupportsAgentPreset(task.engine) && dshPresets.length > 0 && (
+        {engineSupportsAgentPreset(task.engine) && availableDshPresets.length > 0 && (
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
             <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
             <SlideTabs
               small
               value={effectiveDshPreset ?? ''}
-              options={dshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+              options={availableDshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
               onChange={(id) => onChange({ ...task, agentPreset: id })}
             />
           </div>

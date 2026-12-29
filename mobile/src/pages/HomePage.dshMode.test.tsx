@@ -59,6 +59,7 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
             presets: [
               // 真实 roster 形态：内置档不带 label（名字走 @shared/dshPresets 字典）。
               { id: 'standard', isDefault: true },
+              { id: 'chat' },
               { id: 'minimal' },
             ],
           },
@@ -259,6 +260,33 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
 
     expect(createParams).not.toBeNull();
     expect(createParams!.agentPreset).toBe('standard');
+
+    await act(async () => root.unmount());
+  });
+
+  it('新建抽屉选中聊天模式：隐藏 worktree 开关、显示轻提示并禁用 Project/Workspace，Chat 正常创建', async () => {
+    const root = await openCreateSheet();
+
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    await click(dshBtn);
+
+    const chatPresetBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '聊天模式') ?? null;
+    expect(chatPresetBtn).not.toBeNull();
+    await click(chatPresetBtn);
+    expect(presetPressed('聊天模式')).toBe(true);
+
+    expect(host.querySelector('[data-testid="dsh-chat-only-hint"]')).not.toBeNull();
+    const projectBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Project')) as HTMLButtonElement | undefined;
+    const workspaceBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Workspace')) as HTMLButtonElement | undefined;
+    expect(projectBtn?.disabled).toBe(true);
+    expect(workspaceBtn?.disabled).toBe(true);
+
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
+    await click(chatBtn);
+
+    expect(createParams).not.toBeNull();
+    expect(createParams!.engineId).toBe('dsh');
+    expect(createParams!.agentPreset).toBe('chat');
 
     await act(async () => root.unmount());
   });

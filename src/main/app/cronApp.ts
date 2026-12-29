@@ -34,6 +34,9 @@ export interface CronHelpersPort {
     switchEngine?: unknown;
     sessionId?: unknown;
     sessionIds?: unknown;
+    workspaceId?: unknown;
+    cwd?: unknown;
+    allowChatPreset?: boolean;
     agentPreset?: unknown;
   }) => string | undefined;
   normalizeHandover: (raw: unknown) => CronHandoverNormalized;
@@ -75,19 +78,31 @@ export class CronAppService {
     if (handover.legacyRecent) {
       log.info(SCOPE, 'legacy {recent:N} cron handover normalized to auto', { taskId: task.id });
     }
+    const dedupIds = Array.isArray(task.sessionIds)
+      ? [...new Set(task.sessionIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
+      : undefined;
+    const boundIds = [
+      ...(task.sessionId ? [task.sessionId] : []),
+      ...(dedupIds ?? []),
+    ];
+    const allowChatPreset = boundIds.length > 0
+      ? (() => {
+          const allSessions = this.deps.sessions.list();
+          return boundIds.every((id) => allSessions.find((s) => s.id === id)?.chatMode === 'chat');
+        })()
+      : !task.workspaceId?.trim() && !task.cwd?.trim();
     const sanitizedPreset = this.deps.cronHelpers
       ? this.deps.cronHelpers.sanitizeAgentPreset({
           engine: task.engine,
           switchEngine: task.switchEngine,
           sessionId: task.sessionId,
           sessionIds: task.sessionIds,
+          workspaceId: task.workspaceId,
+          cwd: task.cwd,
+          allowChatPreset,
           agentPreset: task.agentPreset,
         })
       : task.agentPreset;
-
-    const dedupIds = Array.isArray(task.sessionIds)
-      ? [...new Set(task.sessionIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
-      : undefined;
 
     const normalized: CronTask = {
       ...task,

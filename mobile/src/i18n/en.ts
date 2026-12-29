@@ -1246,6 +1246,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
     agentPresetFollowNamed: 'Follow engine default ({name})',
     agentPresetStandard: 'Standard',
     agentPresetMinimal: 'Minimal',
+    dshChatOnlyHint: 'Chat mode cannot read/write files or run commands — only available for new Chat sessions',
     raceDshPresetLockedWhy: 'Read-only roles (racers / judge / auditor) always run Standard mode; Minimal is only available for the Builder',
     raceDshPresetSessionLockedWhy: 'The Builder session already exists; its mode is fixed for this race',
     raceFireRacerC: 'Enable racer C',

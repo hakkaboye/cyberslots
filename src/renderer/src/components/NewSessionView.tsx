@@ -12,7 +12,14 @@ import type { EngineId, PartialEngineMap, WorkspaceInfo } from '@shared/types';
 import { ACP_MANIFEST, isCustomAcpEngine } from '@shared/engines';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { deriveProjects } from '@shared/projects';
-import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import {
+  dshPresetDisplay,
+  dshPresetLabel,
+  filterDshPresetsForContext,
+  isDshChatOnlyPreset,
+  resolveEffectiveDshPreset,
+  sanitizeDshPresetForContext,
+} from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
 import { selectEnabledCustomAcpProfiles, useCustomAcpStore } from '../store/customAcpStore';
@@ -81,9 +88,16 @@ export default function NewSessionView(): JSX.Element {
     [enabledCustomAcpProfiles, selectedCustomAcpId],
   );
   // dsh 模式：会话级临时覆盖（'' = 跟随设置默认 → dsh 侧默认）。仅 engine==='dsh' 时呈现。
+  // 预选外部项目时属于 work 会话，剔除仅限 chat 的预设。
   const [agentPreset, setAgentPreset] = useState<string>('');
-  // 未配置时的「实际会用什么」：dsh 清单的 isDefault 项（拿不到则回落通用文案）。
-  const dshDefaultPreset = dshCatalog?.presets?.find((p) => p.isDefault) ?? dshCatalog?.presets?.[0];
+  const allowChatPreset = !externalProjectTarget;
+  const visibleDshPresets = useMemo(
+    () => filterDshPresetsForContext(dshCatalog?.presets, allowChatPreset),
+    [dshCatalog?.presets, allowChatPreset],
+  );
+  // 未配置时的「实际会用什么」：过滤后清单的 isDefault 项（拿不到则回落通用文案）。
+  const dshDefaultPreset = visibleDshPresets.find((p) => p.isDefault) ?? visibleDshPresets[0];
+  const effectiveAgentPreset = resolveEffectiveDshPreset(visibleDshPresets, agentPreset || undefined) ?? '';
   // 清单到达且用户尚未显式选过 → 落到引擎默认项（用户要求「默认选中默认的选项」）。
   // 用 ref 记住「用户是否手动选过」：手动选过就不再被清单回流覆盖。
   const presetTouched = useRef(false);
@@ -92,15 +106,20 @@ export default function NewSessionView(): JSX.Element {
     if (!dshDefaultPreset) return;
     setAgentPreset((cur) => (cur === '' ? dshDefaultPreset.id : cur));
   }, [dshDefaultPreset]);
+  useEffect(() => {
+    if (!allowChatPreset && isDshChatOnlyPreset(agentPreset)) {
+      setAgentPreset(dshDefaultPreset?.id ?? '');
+    }
+  }, [allowChatPreset, agentPreset, dshDefaultPreset]);
   // 模式段的滑动胶囊：与引擎段同机制（测量选中项位置）。
   useLayoutEffect(() => {
-    const el = presetRefs.current[agentPreset];
+    const el = presetRefs.current[effectiveAgentPreset];
     if (!el) {
       setPresetPill(null);
       return;
     }
     setPresetPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [agentPreset, dshCatalog]);
+  }, [effectiveAgentPreset, visibleDshPresets]);
   const [error, setError] = useState<string | null>(null);
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
@@ -293,11 +312,19 @@ export default function NewSessionView(): JSX.Element {
     label?: string,
   ): Promise<void> => {
     setError(null);
+    const isWorkTarget = Boolean(cwd || workspaceId);
+    if (isWorkTarget && engineSupportsAgentPreset(engine) && isDshChatOnlyPreset(effectiveAgentPreset)) {
+      setError(t('dshChatOnlyHint'));
+      return;
+    }
     const effectiveWorktree = !isCustomAcpSelected && Boolean(worktree);
     if (isCustomAcpSelected && !selectedCustomAcpProfile) {
       setError(t('customAcpEmpty'));
       return;
     }
+    const nextAgentPreset = engineSupportsAgentPreset(engine)
+      ? sanitizeDshPresetForContext(effectiveAgentPreset, !isWorkTarget)
+      : undefined;
     try {
       await createSession({
         engine,
@@ -308,7 +335,7 @@ export default function NewSessionView(): JSX.Element {
           : {}),
         // dsh 模式（会话级临时覆盖，不写回设置）：留空则由主进程按
         // engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
-        ...(engineSupportsAgentPreset(engine) && agentPreset ? { agentPreset } : {}),
+        ...(nextAgentPreset ? { agentPreset: nextAgentPreset } : {}),
         ...(effectiveWorktree ? { worktree: { mode: 'new' as const } } : {}),
       });
       setExternalProjectTarget(null);
@@ -357,7 +384,8 @@ export default function NewSessionView(): JSX.Element {
   );
   // 当前选中的 dsh 模式项：胶囊 Tip 用它显示「名字 + 一句话描述」。清单未到/选中项
   // 不在清单里 → undefined，Tip 回落通用提示（不猜、不空白）。
-  const selectedPreset = (dshCatalog?.presets ?? []).find((p) => p.id === agentPreset);
+  const selectedPreset = visibleDshPresets.find((p) => p.id === effectiveAgentPreset);
+  const chatOnlySelected = engineSupportsAgentPreset(engine) && isDshChatOnlyPreset(effectiveAgentPreset);
 
   return (
     <div className="view-enter flex h-full w-full flex-col items-center justify-start overflow-y-auto overscroll-contain scroll-quiet px-8 pt-12 pb-8">
@@ -481,7 +509,7 @@ export default function NewSessionView(): JSX.Element {
               className="flex flex-col items-center gap-1 pt-2"
               style={{ width: engineRowWidth ? `${engineRowWidth}px` : '100%' }}
             >
-              {(dshCatalog?.presets?.length ?? 0) > 0 && (
+              {visibleDshPresets.length > 0 && (
                 <div
                   className="relative w-full"
                   style={{ height: presetHeight ? `${presetHeight}px` : '34px' }}
@@ -520,17 +548,17 @@ export default function NewSessionView(): JSX.Element {
                             style={{ left: presetPill.left, top: presetPill.top, width: presetPill.width, height: presetPill.height }}
                           />
                         )}
-                        {(dshCatalog?.presets ?? []).map((p) => (
+                        {visibleDshPresets.map((p) => (
                           <button
                             key={p.id}
                             ref={(el) => { presetRefs.current[p.id] = el; }}
-                            data-active={agentPreset === p.id}
+                            data-active={effectiveAgentPreset === p.id}
                             onClick={() => {
                               presetTouched.current = true;
                               setAgentPreset(p.id);
                             }}
                             className={`relative rounded-full px-3 py-1 text-[12px] transition ${
-                              agentPreset === p.id ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
+                              effectiveAgentPreset === p.id ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
                             }`}
                           >
                             {/* 隐形加粗占位（同引擎段）：选中变粗时不挤动相邻项 */}
@@ -557,8 +585,17 @@ export default function NewSessionView(): JSX.Element {
           </div>
         </div>
       </div>
-      {/* 隔离 worktree 设置行：自定义 ACP 首期不支持 Worktree 隔离，选中时隐藏 */}
-      {!isCustomAcpSelected && (
+      {/* 隔离 worktree 设置行：自定义 ACP 首期不支持 Worktree 隔离；DSH 聊天模式不读写文件，隐藏开关并给轻提示 */}
+      {!isCustomAcpSelected && chatOnlySelected && (
+        <div
+          data-testid="dsh-chat-only-hint"
+          className="flex w-full max-w-[504px] items-center justify-center gap-1.5 rounded-xl bg-bg-panel/60 px-3 py-2 text-[11.5px] text-ink-faint"
+        >
+          <MessageCircle size={13} className="shrink-0 text-accent" />
+          <span>{t('dshChatOnlyHint')}</span>
+        </div>
+      )}
+      {!isCustomAcpSelected && !chatOnlySelected && (
       <div
         data-testid="worktree-toggle-row"
         onClick={() => handleWorktreeToggle(!worktreeOn)}
@@ -681,24 +718,28 @@ export default function NewSessionView(): JSX.Element {
               <div className="text-sm font-medium">Chat</div>
               <div className="text-center text-[11px] leading-4 text-ink-soft">{t('chatCardHint')}</div>
             </button>
-            <button
-              disabled={creating}
-              onClick={() => void pickFolder()}
-              className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
-            >
-              <FolderOpen size={20} className="text-accent" />
-              <div className="text-sm font-medium">Project</div>
-              <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workCardHint')}</div>
-            </button>
-            <button
-              disabled={creating}
-              onClick={() => void setWsDialogOpen(true)}
-              className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
-            >
-              <Layers size={20} className="text-accent" />
-              <div className="text-sm font-medium">Workspace</div>
-              <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workspaceCardHint')}</div>
-            </button>
+            <Tip content={chatOnlySelected ? t('dshChatOnlyHint') : undefined} disabled={!chatOnlySelected}>
+              <button
+                disabled={creating || chatOnlySelected}
+                onClick={() => void pickFolder()}
+                className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <FolderOpen size={20} className="text-accent" />
+                <div className="text-sm font-medium">Project</div>
+                <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workCardHint')}</div>
+              </button>
+            </Tip>
+            <Tip content={chatOnlySelected ? t('dshChatOnlyHint') : undefined} disabled={!chatOnlySelected}>
+              <button
+                disabled={creating || chatOnlySelected}
+                onClick={() => void setWsDialogOpen(true)}
+                className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Layers size={20} className="text-accent" />
+                <div className="text-sm font-medium">Workspace</div>
+                <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workspaceCardHint')}</div>
+              </button>
+            </Tip>
           </div>
 
           {/* ---- PROJECTS 九宫格紧凑小块 + WORKSPACES 合并展示 ---- */}
@@ -712,11 +753,11 @@ export default function NewSessionView(): JSX.Element {
                     style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
                   >
                     {projects.map((p) => (
-                      <Tip key={p.cwd} content={p.cwd}>
+                      <Tip key={p.cwd} content={chatOnlySelected ? t('dshChatOnlyHint') : p.cwd}>
                         <button
-                          disabled={creating}
+                          disabled={creating || chatOnlySelected}
                           onClick={() => void start(p.cwd, undefined, worktreeOn, p.name)}
-                          className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                          className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                         >
                           {p.name}
                         </button>
@@ -735,9 +776,10 @@ export default function NewSessionView(): JSX.Element {
                     {workspaces.map((w) => (
                       <button
                         key={w.id}
-                        disabled={creating}
+                        disabled={creating || chatOnlySelected}
+                        title={chatOnlySelected ? t('dshChatOnlyHint') : undefined}
                         onClick={() => void start('', w.id, worktreeOn, w.name)}
-                        className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                        className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         <FolderGit2 size={14} className="shrink-0 text-accent" />
                         <Tip content={w.name} onlyOverflow>
@@ -774,9 +816,10 @@ export default function NewSessionView(): JSX.Element {
               <div className="flex flex-col gap-1.5">
                 <button
                   type="button"
-                  disabled={creating}
+                  disabled={creating || chatOnlySelected}
+                  title={chatOnlySelected ? t('dshChatOnlyHint') : undefined}
                   onClick={() => void pickFolder()}
-                  className="flex items-center gap-3 rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50"
+                  className="flex items-center gap-3 rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <FolderOpen size={15} className="shrink-0 text-accent" />
                   <div className="min-w-0 flex-1">

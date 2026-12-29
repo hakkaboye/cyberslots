@@ -14,7 +14,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { validateCronExpr } from '@shared/cronFmt';
 import { taskTargetIds } from '@shared/cronTargets';
-import { resolveEffectiveDshPreset } from '@shared/dshPresets';
+import {
+  filterDshPresetsForContext,
+  resolveEffectiveDshPreset,
+  sanitizeDshPresetForContext,
+} from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import {
   materializeTargetOverride,
@@ -58,16 +62,21 @@ export interface CronTaskLike {
   readonly stopOnError?: boolean;
 }
 
-export interface UseCronEditorControllerOptions<TTask extends CronTaskLike> {
+export interface UseCronEditorControllerOptions<
+  TTask extends CronTaskLike,
+  TPreset extends { readonly id: string; readonly isDefault?: boolean } = { readonly id: string; readonly isDefault?: boolean },
+> {
   readonly task: TTask;
   readonly onChange: (next: TTask) => void;
-  readonly dshPresets: readonly { readonly id: string; readonly isDefault?: boolean }[];
+  readonly dshPresets: readonly TPreset[];
   readonly dshDefaultPreset?: string;
   readonly engineDefaults?: Readonly<Partial<Record<string, { readonly modelId?: string; readonly effort?: string }>>>;
   /** 可选：统一解析默认模型/思考档位/DSH 预设，使切引擎、切模型与提交时物化完整快照。 */
   readonly resolveEngineDefaults?: CronDefaultsResolver;
   readonly workspaces: readonly { readonly id: string }[];
   readonly archivedLookup: (sessionId: string) => boolean;
+  /** 可选：查询绑定会话的 chatMode，用于判定定时任务是否允许 DSH chat-only preset。 */
+  readonly sessionChatModeLookup?: (sessionId: string) => 'chat' | 'work' | undefined;
   readonly cronParallelConcurrency: number;
   readonly saveParallelConcurrency: (next: number) => void;
   readonly defaultOnceAt: () => number;
@@ -79,17 +88,36 @@ export function clampCronConcurrency(raw: string): number {
   return trimmed !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
 }
 
+export function isDshChatPresetAllowedForCron(params: {
+  readonly bound: boolean;
+  readonly targets: readonly string[];
+  readonly workspaceId?: string;
+  readonly cwd?: string;
+  readonly sessionChatModeLookup?: (sessionId: string) => 'chat' | 'work' | undefined;
+}): boolean {
+  if (params.bound) {
+    return (
+      params.targets.length > 0 &&
+      Boolean(params.sessionChatModeLookup) &&
+      params.targets.every((id) => params.sessionChatModeLookup!(id) === 'chat')
+    );
+  }
+  return !params.workspaceId?.trim() && !params.cwd?.trim();
+}
+
 export function resolveDshPresetForEngine(
   engine: string | undefined,
   configured: string | undefined,
   dshDefaultPreset: string | undefined,
   dshPresets: readonly { readonly id: string; readonly isDefault?: boolean }[],
+  allowChatPreset = true,
 ): string | undefined {
   if (!engineSupportsAgentPreset(engine)) return undefined;
-  const preferred = configured || dshDefaultPreset;
-  if (dshPresets.length === 0) return preferred;
+  const filtered = filterDshPresetsForContext(dshPresets, allowChatPreset);
+  const preferred = sanitizeDshPresetForContext(configured || dshDefaultPreset, allowChatPreset);
+  if (filtered.length === 0) return preferred;
   return resolveEffectiveDshPreset(
-    dshPresets as { id: string; label?: string; isDefault?: boolean }[],
+    filtered as { id: string; label?: string; isDefault?: boolean }[],
     preferred,
   );
 }
@@ -102,7 +130,10 @@ export function deriveCronTargetMode(
   return task.cwd ? 'custom' : 'none';
 }
 
-export function useCronEditorController<TTask extends CronTaskLike>({
+export function useCronEditorController<
+  TTask extends CronTaskLike,
+  TPreset extends { readonly id: string; readonly isDefault?: boolean } = { readonly id: string; readonly isDefault?: boolean },
+>({
   task,
   onChange,
   dshPresets,
@@ -111,10 +142,11 @@ export function useCronEditorController<TTask extends CronTaskLike>({
   resolveEngineDefaults,
   workspaces,
   archivedLookup,
+  sessionChatModeLookup,
   cronParallelConcurrency,
   saveParallelConcurrency,
   defaultOnceAt,
-}: UseCronEditorControllerOptions<TTask>) {
+}: UseCronEditorControllerOptions<TTask, TPreset>) {
   const [bindMode, setBindModeState] = useState<CronBindMode>(() =>
     task.sessionId || task.sessionIds?.length ? 'bound' : 'headless',
   );
@@ -154,7 +186,19 @@ export function useCronEditorController<TTask extends CronTaskLike>({
   };
 
   const setTargets = (ids: string[]): void => {
-    commitTask({ ...taskRef.current, sessionId: undefined, sessionIds: ids });
+    const cur = taskRef.current;
+    const nextAllowChat = isDshChatPresetAllowedForCron({
+      bound: true,
+      targets: ids,
+      sessionChatModeLookup,
+    });
+    const nextPreset = sanitizeDshPresetForContext(cur.agentPreset, nextAllowChat);
+    commitTask({
+      ...cur,
+      sessionId: undefined,
+      sessionIds: ids,
+      ...(nextPreset !== cur.agentPreset ? { agentPreset: nextPreset } : {}),
+    });
   };
   const setHandover = (m: string): void => {
     commitTask({ ...taskRef.current, handover: m === 'fail' ? 'full-or-fail' : undefined });
@@ -177,14 +221,32 @@ export function useCronEditorController<TTask extends CronTaskLike>({
       : undefined
     : task.engine;
 
-  const dshPresetFor = (engine: string | undefined, configured: string | undefined): string | undefined =>
-    resolveDshPresetForEngine(engine, configured, dshDefaultPreset, dshPresets);
+  const allowChatPreset = isDshChatPresetAllowedForCron({
+    bound,
+    targets,
+    workspaceId: task.workspaceId,
+    cwd: task.cwd,
+    sessionChatModeLookup,
+  });
 
-  const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
+  const availableDshPresets = useMemo(
+    () => filterDshPresetsForContext(dshPresets, allowChatPreset),
+    [dshPresets, allowChatPreset],
+  );
+
+  const dshPresetFor = (
+    engine: string | undefined,
+    configured: string | undefined,
+    allowChat = allowChatPreset,
+  ): string | undefined =>
+    resolveDshPresetForEngine(engine, configured, dshDefaultPreset, dshPresets, allowChat);
+
+  const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset, allowChatPreset);
 
   const snapshotFor = (
     engine: EngineId | (string & {}) | undefined,
     target?: EngineTargetSelectionLike,
+    allowChat = allowChatPreset,
   ): MaterializedTargetOverride => {
     if (!engine) return { modelId: undefined, effort: undefined, agentPreset: undefined };
     if (resolveEngineDefaults) {
@@ -192,7 +254,7 @@ export function useCronEditorController<TTask extends CronTaskLike>({
       return {
         modelId: snap.modelId,
         effort: snap.effort,
-        agentPreset: dshPresetFor(engine, snap.agentPreset ?? target?.agentPreset),
+        agentPreset: dshPresetFor(engine, snap.agentPreset ?? target?.agentPreset, allowChat),
       };
     }
     const defaults = engineDefaults?.[engine];
@@ -201,7 +263,7 @@ export function useCronEditorController<TTask extends CronTaskLike>({
     return {
       modelId,
       effort,
-      agentPreset: dshPresetFor(engine, target?.agentPreset),
+      agentPreset: dshPresetFor(engine, target?.agentPreset, allowChat),
     };
   };
 
@@ -211,7 +273,14 @@ export function useCronEditorController<TTask extends CronTaskLike>({
     const cur = taskRef.current;
     if (nextMode === 'headless') {
       // 切回无头模式时清理旧 switchEngine，避免再切回 bound/switch 时把无头引擎模型带到旧 switchEngine。
-      const snap = snapshotFor(cur.engine);
+      const nextAllowChat = isDshChatPresetAllowedForCron({
+        bound: false,
+        targets: [],
+        workspaceId: cur.workspaceId,
+        cwd: cur.cwd,
+        sessionChatModeLookup,
+      });
+      const snap = snapshotFor(cur.engine, undefined, nextAllowChat);
       commitTask({
         ...cur,
         switchEngine: undefined,
@@ -220,7 +289,12 @@ export function useCronEditorController<TTask extends CronTaskLike>({
         effort: snap.effort,
       });
     } else if (engineMode === 'switch' && cur.switchEngine) {
-      const snap = snapshotFor(cur.switchEngine);
+      const nextAllowChat = isDshChatPresetAllowedForCron({
+        bound: true,
+        targets: taskTargetIds(cur),
+        sessionChatModeLookup,
+      });
+      const snap = snapshotFor(cur.switchEngine, undefined, nextAllowChat);
       commitTask({
         ...cur,
         agentPreset: snap.agentPreset,
@@ -300,9 +374,12 @@ export function useCronEditorController<TTask extends CronTaskLike>({
   const selectTarget = (val: string): void => {
     const cur = taskRef.current;
     if (val === '__custom__') {
-      commitTask({ ...cur, workspaceId: undefined, cwd: cur.cwd || '' });
+      const nextPreset = sanitizeDshPresetForContext(cur.agentPreset, false);
+      commitTask({ ...cur, workspaceId: undefined, cwd: cur.cwd || '', ...(nextPreset !== cur.agentPreset ? { agentPreset: nextPreset } : {}) });
     } else {
-      commitTask({ ...cur, workspaceId: val || undefined, cwd: '' });
+      const nextWorkspaceId = val || undefined;
+      const nextPreset = nextWorkspaceId ? sanitizeDshPresetForContext(cur.agentPreset, false) : cur.agentPreset;
+      commitTask({ ...cur, workspaceId: nextWorkspaceId, cwd: '', ...(nextPreset !== cur.agentPreset ? { agentPreset: nextPreset } : {}) });
     }
   };
 
@@ -367,7 +444,12 @@ export function useCronEditorController<TTask extends CronTaskLike>({
             };
 
     if (bound) {
-      const snap = engineMode === 'switch' ? snapshotFor(cur.switchEngine, cur) : undefined;
+      const nextAllowChat = isDshChatPresetAllowedForCron({
+        bound: true,
+        targets,
+        sessionChatModeLookup,
+      });
+      const snap = engineMode === 'switch' ? snapshotFor(cur.switchEngine, cur, nextAllowChat) : undefined;
       return {
         ...scheduled,
         sessionId: undefined,
@@ -382,7 +464,14 @@ export function useCronEditorController<TTask extends CronTaskLike>({
       };
     }
 
-    const snap = snapshotFor(cur.engine, cur);
+    const nextAllowChat = isDshChatPresetAllowedForCron({
+      bound: false,
+      targets: [],
+      workspaceId: cur.workspaceId,
+      cwd: cur.cwd,
+      sessionChatModeLookup,
+    });
+    const snap = snapshotFor(cur.engine, cur, nextAllowChat);
     return {
       ...scheduled,
       sessionId: undefined,
@@ -416,6 +505,8 @@ export function useCronEditorController<TTask extends CronTaskLike>({
     kind,
     switchKind,
     targetEngine,
+    allowChatPreset,
+    availableDshPresets,
     dshPresetFor,
     effectiveDshPreset,
     snapshotFor,

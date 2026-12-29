@@ -1254,6 +1254,7 @@ export interface MobileOnlyTranslations {
     agentPresetFollowNamed: string;
     agentPresetStandard: string;
     agentPresetMinimal: string;
+    dshChatOnlyHint: string;
     raceDshPresetLockedWhy: string;
     raceDshPresetSessionLockedWhy: string;
     raceFireRacerC: string;

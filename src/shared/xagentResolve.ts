@@ -5,6 +5,7 @@
  * 全部经 `MCP_TOOL_SUPPORT`、`normalizeEngineId`、`inheritPermissionMode` 与引擎目录快照推导。
  */
 
+import { sanitizeDshPresetForContext } from './dshPresets';
 import {
   clampEffortToSupported,
   matchCatalogModelEntry,
@@ -112,6 +113,8 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
   }
 
   const defaults = input.engineDefaults?.[engine];
+  const sanitizedDefaultPreset = sanitizeDshPresetForContext(defaults?.agentPreset, false);
+  const sanitizedRequestedPreset = sanitizeDshPresetForContext(input.requestedAgentPreset, false);
   let modelId: string | undefined;
   let matchedEntry: XAgentCatalogModelEntry | undefined;
   if (input.requestedModel !== undefined && input.requestedModel.trim() !== '') {
@@ -131,9 +134,9 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
     target: {
       modelId,
       effort: input.requestedEffort,
-      agentPreset: input.requestedAgentPreset,
+      agentPreset: sanitizedRequestedPreset,
     },
-    engineDefaults: defaults,
+    engineDefaults: defaults ? { ...defaults, agentPreset: sanitizedDefaultPreset } : undefined,
     catalogDefaultModelId: entry.defaultModelId,
     effortsForModel: (id) => lookupModel(id)?.efforts,
     catalogDefaultEffortForModel: (id) => {

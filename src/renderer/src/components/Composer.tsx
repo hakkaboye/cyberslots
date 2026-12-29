@@ -42,7 +42,7 @@ import { useSessionLinkStore } from '../store/sessionLinkStore';
 import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_TOP_RAILS_MX, resolveChatColumnLayout } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
-import { dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetLabel, filterDshPresetsForContext } from '@shared/dshPresets';
 import { fmtTokens } from '@shared/format';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
@@ -1555,7 +1555,7 @@ export function EngineBadge({
             others,
             acpView,
             availability,
-            dshPresets: dshCatalog?.presets ?? [],
+            dshPresets: filterDshPresetsForContext(dshCatalog?.presets, meta.chatMode === 'chat'),
             formatDshPreset: (p) => dshPresetLabel(p, lang),
             multiRoot,
             notDetectedTip: t('engineNotDetectedTitle'),

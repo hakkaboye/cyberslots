@@ -27,6 +27,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { isCustomAcpEngine } from '@shared/engines';
+import { sanitizeDshPresetForContext } from '@shared/dshPresets';
 import { planModeSupported } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import type {
@@ -429,9 +430,11 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? '';
-    const agentPreset = this.host.supportsAgentPreset(req.engine)
+    const allowChatPreset = !cwd && !workspace && req.derivedKind !== 'xagent' && !req.raceId;
+    const rawAgentPreset = this.host.supportsAgentPreset(req.engine)
       ? (req.agentPreset || settings.engineDefaults?.[req.engine]?.agentPreset || undefined)
       : undefined;
+    const agentPreset = sanitizeDshPresetForContext(rawAgentPreset, allowChatPreset);
     const sessionCwd = effectiveCwd || this.host.makeScratchDir(id);
     const providerParentMeta = req.parentSessionId
       ? this.host.sessions.get(req.parentSessionId)?.meta
