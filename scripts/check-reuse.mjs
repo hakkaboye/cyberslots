@@ -79,6 +79,8 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
  * 名单随迁移梯队推进收紧 —— 加名字前先把全部副本切到共享实现。
  */
 const REPEAT_DENYLIST = [
+  'isHiddenDerivedSession',
+  'isSilentDerivedSession',
   // 会话活跃态 / 宿主赛马聚合 / 家族排序的唯一真源（契约 202：双端与主进程共用，
   // 端内只许做订阅与渲染适配，不得再造相位、签名或排序判据）。
   'resolveSessionActivity',
@@ -638,6 +640,7 @@ const PARITY_ALLOWLIST = [
   { symbol: 'ComputerActionPreview', pair: 'src/shared/types.ts', reason: '移端把 tier 从 ComputerToolTier 放宽为 string' },
   { symbol: 'UsageStatsQuery', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
   { symbol: 'EngineUsageRow', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
+  { symbol: 'UsageStatsResult', reason: '移端仅放宽 byEngine.engine 为 string；其余字段经 Omit 继承 canonical（含 unreportedTurns 与后续新增字段）' },
 ];
 
 /** R2：shared 里禁止出现的模块说明符（精确名 / 前缀）。 */

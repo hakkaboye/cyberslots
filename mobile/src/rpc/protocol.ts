@@ -23,7 +23,7 @@ import type {
   PublicEngineDefaults,
   RemoteGoalView,
 } from '@shared/remote';
-import type { ErrorRetryRateLimitPolicy, PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageBucket, ModelUsageRow, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
+import type { ErrorRetryRateLimitPolicy, PermissionMode, SessionCapabilities, SubagentRole, DeviceMonitorSettings, UsageStatsResult as SharedUsageStatsResult, ShadowRefusal as RemoteShadowRefusal } from '@shared/types';
 import type { PublicSTTSettings } from '@shared/stt';
 import type { ComposerLayout } from '@shared/composerLayout';
 import type { SessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
@@ -564,19 +564,5 @@ export interface EngineUsageRow {
   costUsd: number;
 }
 
-export interface UsageStatsResult {
-  bucketMs: number;
-  buckets: UsageBucket[];
-  totals: {
-    questions: number;
-    requests: number;
-    inputTokens: number;
-    outputTokens: number;
-    cachedTokens: number;
-    totalTokens: number;
-    costUsd: number;
-    costPartial: boolean;
-  };
-  byModel: ModelUsageRow[];
-  byEngine: EngineUsageRow[];
-}
+/** 用量统计投影：仅放宽 byEngine.engine 为 string，其余字段经 Omit 继承 canonical。 */
+export type UsageStatsResult = Omit<SharedUsageStatsResult, 'byEngine'> & { byEngine: EngineUsageRow[] };
