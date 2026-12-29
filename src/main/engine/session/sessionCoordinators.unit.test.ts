@@ -29,7 +29,12 @@ import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './session
 import { SessionEventRouter, type EventRouterHost } from './sessionEventRouter';
 import { resetTurnTextState, trackTurnTextEvent, type TurnTextTrackerHost } from './sessionEventHandlers';
 import { SessionSwitchCoordinator, type SwitchHost } from './sessionSwitchCoordinator';
-import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
+import {
+  hasActiveEngineBackgroundWork as reexportedHasActiveEngineBackgroundWork,
+  SessionPromptCoordinator,
+  type PromptHost,
+} from './sessionPromptCoordinator';
+import { hasActiveEngineBackgroundWork as activityHasActiveEngineBackgroundWork } from './sessionPromptActivity';
 import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRuntimeLifecycle';
 import { SessionSubagentCoordinator, type SubagentHost } from './sessionSubagentCoordinator';
 import { SessionWorktreeCoordinator, type WorktreeHost } from './sessionWorktreeCoordinator';
@@ -48,6 +53,7 @@ import { CommandCausalityTracker } from './commandCausality';
 import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError } from '../../worktree/WorktreeService';
+import type { UsageRow } from '../../usage/usageLedger';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -239,6 +245,13 @@ function emptyTowerSnapshot(): TowerSnapshot {
 }
 
 describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 electron）', () => {
+  it('B2 SessionPromptCoordinator activity facade keeps arity and re-export identity', () => {
+    expect(SessionPromptCoordinator.prototype.hasPendingWork.length).toBe(1);
+    expect(SessionPromptCoordinator.prototype.isSessionBusy.length).toBe(1);
+    expect(reexportedHasActiveEngineBackgroundWork.length).toBe(1);
+    expect(reexportedHasActiveEngineBackgroundWork).toBe(activityHasActiveEngineBackgroundWork);
+  });
+
   it('1. SessionPersistenceCoordinator 支持检索、单会话清理与 clearAll 全量释放', async () => {
     const dir = tmpDir('coord-persist-');
     const sessions = new Map<string, LiveSession>([['s1', makeSession()]]);
@@ -364,12 +377,13 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
           notifications: { taskComplete: false, question: false, error: false },
         }),
       },
-      usageRollbackLedger: { entries: () => [] },
+      usageRollbackLedger: { entries: () => [], append: async () => undefined },
       usageCheckpointLedger: {
         entries: () => [],
         append: async () => undefined,
         removeTurns: async () => undefined,
       },
+      usageLedger: { append: async () => undefined },
       resolveModelContextWindow: async () => 256_000,
       turnOpen: new Set(),
       turnOutputDuration: new Map(),
@@ -1029,6 +1043,20 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
 
     const sessions = new Map<string, LiveSession>();
     const calls: string[] = [];
+    const deletedRows: UsageRow[] = [{
+      ts: 100,
+      turnId: 7,
+      calls: 1,
+      input: 10,
+      output: 2,
+      cached: 0,
+      model: 'kimi-k3',
+      display: 'kimi-k3',
+      engine: 'kimi',
+    }];
+    const finalizeDeletedSessionUsage = vi.fn(async () => {
+      calls.push('usage.finalize');
+    });
     const host: LifecycleOpsHost = {
       sessions,
       settings: { get: () => makeSettings({ workspaceAutoTrust: true }) },
@@ -1083,7 +1111,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       },
       usageRollbackLedger: { append: async () => undefined },
       usageCheckpointLedger: { removeTurns: async () => undefined },
-      usageLedger: { append: async () => undefined },
+      finalizeDeletedSessionUsage,
       closingSessions: new Set(),
       closingInFlight: new Map(),
       undoingSessions: new Set(),
@@ -1118,7 +1146,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       onSessionClosed: () => { calls.push('onSessionClosed'); },
       pruneSubagentApplyPending: () => { calls.push('pruneSubagent'); },
       onSessionDeletedState: () => { calls.push('onSessionDeletedState'); },
-      usageRows: () => [],
+      usageRows: () => deletedRows,
       dropUsageRowCacheEntry: () => { calls.push('dropUsageCache'); },
       dropSearchIndex: () => { calls.push('dropSearchIndex'); },
       flushBatchNow: () => undefined,
@@ -1149,6 +1177,9 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
 
     await coord.delete(meta.id);
     expect(sessions.has(meta.id)).toBe(false);
+    expect(finalizeDeletedSessionUsage).toHaveBeenCalledWith(meta.id, meta, deletedRows);
+    expect(calls.indexOf('usage.finalize')).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf('usage.finalize')).toBeLessThan(calls.indexOf('msg.delete'));
     expect(calls).toEqual(
       expect.arrayContaining([
         'forgetCloseState',
@@ -1254,7 +1285,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       },
       usageRollbackLedger: { append: async () => undefined },
       usageCheckpointLedger: { removeTurns: async () => undefined },
-      usageLedger: { append: async () => undefined },
+      finalizeDeletedSessionUsage: async () => undefined,
       closingSessions: new Set(),
       closingInFlight: new Map(),
       undoingSessions: new Set(),

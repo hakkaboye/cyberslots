@@ -75,7 +75,7 @@ function makeLifecycleHost(
     },
     usageRollbackLedger: { append: unused('usageRollbackLedger.append') },
     usageCheckpointLedger: { removeTurns: unused('usageCheckpointLedger.removeTurns') },
-    usageLedger: { append: unused('usageLedger.append') },
+    finalizeDeletedSessionUsage: unused('finalizeDeletedSessionUsage'),
     closingSessions: new Set(),
     closingInFlight: new Map(),
     undoingSessions: new Set(),

@@ -120,12 +120,16 @@ function createUsageHarness(init: {
         notifications: { taskComplete: false, question: false, error: false },
       }),
     },
-    usageRollbackLedger: init.rollbackLedger ?? { entries: () => init.rollbackEntries },
+    usageRollbackLedger: {
+      entries: () => init.rollbackLedger?.entries() ?? init.rollbackEntries,
+      append: async () => undefined,
+    },
     usageCheckpointLedger: {
       entries: () => init.checkpointEntries,
       append: async () => undefined,
       removeTurns: async () => undefined,
     },
+    usageLedger: { append: async () => undefined },
     resolveModelContextWindow: async () => 200_000,
     turnOpen: new Set(),
     turnOutputDuration: new Map(),

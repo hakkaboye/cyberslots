@@ -148,8 +148,9 @@ function pricingWork(messageCount: number): { reads: number; iteratedMessages: n
   const host: UsageRuntimeHost = {
     sessions: new Map([[sessionMeta.id, createTestLiveSession(sessionMeta)]]),
     settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false }, notifications: { taskComplete: false, question: false, error: false } }) },
-    usageRollbackLedger: { entries: () => [] },
+    usageRollbackLedger: { entries: () => [], append: vi.fn(async () => undefined) },
     usageCheckpointLedger: { entries: () => [], append: vi.fn(async () => undefined), removeTurns: vi.fn(async () => undefined) },
+    usageLedger: { append: vi.fn(async () => undefined) },
     resolveModelContextWindow: vi.fn(async () => undefined),
     turnOpen: new Set(),
     turnOutputDuration: new Map(),

@@ -218,7 +218,7 @@ function lifecycleHost(session: LiveSession): LifecycleOpsHost {
     },
     usageRollbackLedger: { append: async () => undefined },
     usageCheckpointLedger: { removeTurns: async () => undefined },
-    usageLedger: { append: async () => undefined },
+    finalizeDeletedSessionUsage: async () => undefined,
     closingSessions: new Set(),
     closingInFlight: new Map(),
     undoingSessions: new Set(),

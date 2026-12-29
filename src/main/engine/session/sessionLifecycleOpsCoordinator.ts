@@ -142,6 +142,8 @@ export interface LifecycleOpsHost {
         | 'lifecycleGeneration'
         | 'invalidatePathIndex'
         | 'getDiffCacheEpoch'
+        | 'getDiffCacheEpochForSession'
+        | 'clearDiffCachesForSession'
         | 'getHistoricalRecoveryBaseline'
         | 'getHistoricalRecoveryWatermark'
         | 'setHistoricalRecoveryWatermark'
@@ -152,7 +154,6 @@ export interface LifecycleOpsHost {
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'> & Partial<Pick<UsageLedger, 'entries'>>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'> & Partial<Pick<UsageLedger, 'append' | 'entries'>>;
-  readonly usageLedger: Pick<UsageLedger, 'append'>;
   readonly closingSessions: Set<string>;
   readonly closingInFlight: Map<string, Promise<void>>;
   readonly undoingSessions: Set<string>;
@@ -242,6 +243,7 @@ export interface LifecycleOpsHost {
     sessionCreatedAt?: number,
     derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
+  finalizeDeletedSessionUsage: (sessionId: string, deletedMeta: SessionMeta, rows: UsageRow[]) => Promise<void>;
   dropUsageRowCacheEntry: (sessionId: string) => void;
   dropSearchIndex: (sessionId: string) => void;
   flushBatchNow: () => void;
@@ -287,7 +289,16 @@ export interface LifecycleOpsHost {
 
 /** 会话创建、状态开关、关闭/删除、变更账本与回退协调器。 */
 export class SessionLifecycleOpsCoordinator {
-  private readonly changesListGate = createChangesListFlightGate(() => this.host.changes.getDiffCacheEpoch?.());
+  private readonly changesListGate = createChangesListFlightGate((key) => {
+    const sep = key.indexOf('\0');
+    const sid = sep >= 0 ? key.slice(0, sep) : key;
+    const meta = this.host.sessions.get(sid)?.meta;
+    const scopedEpoch = this.host.changes.getDiffCacheEpochForSession;
+    if (meta && scopedEpoch) {
+      return scopedEpoch.call(this.host.changes, sid, meta.cwd);
+    }
+    return this.host.changes.getDiffCacheEpoch?.();
+  });
   /** 空闲会话首次历史补账单飞表：防并发 changesList 重入同一会话恢复。 */
   private readonly recoveringChangeSessions = new Map<string, Promise<boolean>>();
   /** 在途期间新到来的补账请求（旧任务退场后串行补跑一轮，杜绝旧代挂起时丢弃新代恢复）。 */
@@ -774,13 +785,24 @@ export class SessionLifecycleOpsCoordinator {
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
     if (opts?.fresh) {
-      this.changesListGate.invalidateSession(sessionId);
-      return this.computeChangesList(s, true);
+      const clearScoped = this.host.changes.clearDiffCachesForSession;
+      return this.changesListGate.run(
+        flightKey,
+        () => this.computeChangesList(s, true, Boolean(clearScoped)),
+        {
+          fresh: true,
+          prepareFresh: clearScoped ? () => clearScoped.call(this.host.changes, sessionId, s.meta.cwd) : undefined,
+        },
+      );
     }
-    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false));
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false, false));
   }
 
-  private async computeChangesList(s: LiveSession, fresh = false): Promise<SessionChangeEntry[]> {
+  private async computeChangesList(
+    s: LiveSession,
+    fresh = false,
+    skipListFreshClear = false,
+  ): Promise<SessionChangeEntry[]> {
     const sessionId = s.meta.id;
     this.host.changeRollup?.autoLinkAll();
     if (s.meta.status === 'idle') {
@@ -791,7 +813,7 @@ export class SessionLifecycleOpsCoordinator {
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
     const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, {
       includeSuspects,
-      ...(fresh ? { fresh: true } : {}),
+      ...(fresh && !skipListFreshClear ? { fresh: true } : {}),
     });
     if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
@@ -1444,12 +1466,12 @@ export class SessionLifecycleOpsCoordinator {
       }
       if (!this.host.policyOf(s.meta).archivable) {
         throw new Error(
-          s.meta.derivedKind === 'xagent'
-            ? L('子代理派生会话不可归档（随任务结束自动销毁）', 'Derived subagent sessions cannot be archived')
-            : L(
+          s.meta.derivedKind === 'raceRole'
+            ? L(
                 '赛马角色会话不可归档（随赛马收官自动结束）',
                 'Race role sessions cannot be archived (they end with the race)',
-              ),
+              )
+            : L('子代理或临时派生会话不可归档（随任务结束自动销毁）', 'Derived sessions cannot be archived'),
         );
       }
       if (!archiveDecision.allowed) {
@@ -1658,7 +1680,7 @@ export class SessionLifecycleOpsCoordinator {
       ![...this.host.sessions.values()].some(
         (x) => x.meta.id !== sessionId && this.host.sharesWorktree(x.meta.worktree, wt),
       );
-    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat && deletedMeta.derivedKind !== 'xagent') {
+    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat && !this.host.policyOf(deletedMeta).hidden) {
       const pre = await this.host.worktree.precheckDelete(wt);
       if (pre.dirty) {
         throw this.host.createWorktreeError(
@@ -1700,49 +1722,10 @@ export class SessionLifecycleOpsCoordinator {
       }
     }
     this.host.persistMetas();
-    const rows = this.host
-      .usageRows(sessionId, modelId, engine, deletedMeta.createdAt, deletedMeta.derivedKind)
-      .map((r) => (
-        isCustomAcpEngine(r.engine || engine) && deletedMeta.customAcpEngineId && !r.customAcpEngineId
-          ? { ...r, customAcpEngineId: deletedMeta.customAcpEngineId }
-          : r
-      ));
+    const rows = this.host.usageRows(sessionId, modelId, engine, deletedMeta.createdAt, deletedMeta.derivedKind);
     this.host.dropUsageRowCacheEntry(sessionId);
     this.host.dropSearchIndex(sessionId);
-    if (isCustomAcpEngine(engine) && deletedMeta.customAcpEngineId) {
-      const profileId = deletedMeta.customAcpEngineId;
-      const rollbackStore = this.host.usageRollbackLedger;
-      if (rollbackStore.entries) {
-        for (const entry of rollbackStore.entries()) {
-          if (entry.sessionId !== sessionId) continue;
-          const attributed = entry.rows.map((r) =>
-            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
-          );
-          if (attributed.some((r, i) => r !== entry.rows[i])) {
-            await rollbackStore.append(sessionId, entry.engine, attributed, { merge: true });
-          }
-        }
-      }
-      const checkpointStore = this.host.usageCheckpointLedger;
-      if (checkpointStore.entries && checkpointStore.append) {
-        for (const entry of checkpointStore.entries()) {
-          if (entry.sessionId !== sessionId) continue;
-          const attributed = entry.rows.map((r) =>
-            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
-          );
-          if (attributed.some((r, i) => r !== entry.rows[i])) {
-            await checkpointStore.append(sessionId, entry.engine, attributed, { merge: true });
-          }
-        }
-      }
-    }
-    if (rows.length > 0) {
-      await this.host.usageLedger.append(sessionId, engine, rows);
-      await this.host.usageCheckpointLedger.removeTurns(
-        sessionId,
-        rows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
-      );
-    }
+    await this.host.finalizeDeletedSessionUsage(sessionId, deletedMeta, rows);
     await this.host.messageStore.delete(sessionId);
     if (wt && wtLastRef) {
       await this.host.worktree

@@ -708,4 +708,49 @@ describe('SessionManager 用量自动合并', () => {
     expect(all.totals.inputTokens).toBe(100);
     expect(all.totals.outputTokens).toBe(20);
   });
+
+  it('删除经真实 assembly 复用同一 usageLedger，并在消息删除前结算 deletedMeta 对应行', async () => {
+    const sm = makeSM(() => false);
+    const seam = sessionManagerSeam(sm);
+    const deletedMeta = makeTestSessionMeta('deleted-acp', 'acp', {
+      chatMode: 'chat',
+      modelId: 'm1',
+      customAcpEngineId: 'qoder-cli',
+      createdAt: 123,
+      updatedAt: 456,
+    });
+    seam.sessions.set(deletedMeta.id, createTestLiveSession(deletedMeta));
+    const deletedRows = [row({ turnId: 7, model: 'm1', display: 'm1', engine: 'acp', input: 100, output: 20 })];
+    const readUsageRows = vi.fn(() => deletedRows);
+    Reflect.set(sm, 'usageRows', readUsageRows);
+
+    const writes: string[] = [];
+    const usageAppend = vi.spyOn(seam.usageLedger, 'append').mockImplementation(async () => {
+      writes.push('usage.append');
+    });
+    const removeTurns = vi.spyOn(seam.usageCheckpointLedger, 'removeTurns').mockImplementation(async () => {
+      writes.push('checkpoint.removeTurns');
+    });
+    const messageDelete = vi.spyOn(seam.messageStore, 'delete').mockImplementation(async () => {
+      writes.push('messages.delete');
+    });
+
+    await sm.delete(deletedMeta.id);
+
+    expect(readUsageRows).toHaveBeenCalledWith(
+      deletedMeta.id,
+      deletedMeta.modelId,
+      deletedMeta.engine,
+      deletedMeta.createdAt,
+      deletedMeta.derivedKind,
+    );
+    expect(usageAppend).toHaveBeenCalledWith(
+      deletedMeta.id,
+      'acp',
+      [{ ...deletedRows[0]!, customAcpEngineId: 'qoder-cli' }],
+    );
+    expect(removeTurns).toHaveBeenCalledWith(deletedMeta.id, [7]);
+    expect(messageDelete).toHaveBeenCalledWith(deletedMeta.id);
+    expect(writes).toEqual(['usage.append', 'checkpoint.removeTurns', 'messages.delete']);
+  });
 });

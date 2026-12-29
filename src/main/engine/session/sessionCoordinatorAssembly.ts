@@ -548,6 +548,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     resolveCodexProviderForSession: deps.resolveCodexProviderForSession,
     usageRollbackLedger,
     usageCheckpointLedger,
+    usageLedger,
     turnOpen: state.turnOpen,
     turnOutputDuration: state.turnOutputDuration,
     turnIdBase: state.turnIdBase,
@@ -1139,7 +1140,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     get changes() { return deps.getChanges(); },
     usageRollbackLedger,
     usageCheckpointLedger,
-    usageLedger,
+    finalizeDeletedSessionUsage: (sessionId, deletedMeta, rows) =>
+      usageRuntimeCoordinator.finalizeDeletedSessionUsage(sessionId, deletedMeta, rows),
     closingSessions: state.closingSessions,
     closingInFlight: state.closingInFlight,
     undoingSessions: state.undoingSessions,

@@ -80,12 +80,13 @@ function makeHarness() {
         notifications: { taskComplete: false, question: false, error: false },
       }),
     },
-    usageRollbackLedger: { entries: () => rollbackEntries },
+    usageRollbackLedger: { entries: () => rollbackEntries, append: vi.fn(async () => undefined) },
     usageCheckpointLedger: {
       entries: () => checkpointEntries,
       append: vi.fn(async () => undefined),
       removeTurns: vi.fn(async () => undefined),
     },
+    usageLedger: { append: vi.fn(async () => undefined) },
     resolveModelContextWindow: vi.fn(async () => undefined),
     turnOpen: new Set(),
     turnOutputDuration: new Map(),
@@ -568,5 +569,101 @@ describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
     h.coordinator.checkpointInFlightUsage('s1', multiSlotAdapter);
     expect(appendBatchSpy).toHaveBeenCalledTimes(1);
     expect(appendSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('SessionUsageRuntimeCoordinator.finalizeDeletedSessionUsage', () => {
+  it('uses deletedMeta attribution, merges only target ledger entries, and appends before checkpoint removal', async () => {
+    const h = makeHarness();
+    const deletedMeta = makeMeta({ engine: 'acp', modelId: 'm1', customAcpEngineId: 'qoder-cli' });
+    h.host.sessions.clear();
+    expect(h.host.sessions.has(deletedMeta.id)).toBe(false);
+
+    const sourceRow: UsageRow = {
+      ts: 100,
+      turnId: 7,
+      calls: 1,
+      input: 10,
+      output: 2,
+      cached: 0,
+      model: 'm1',
+      display: 'm1',
+      engine: 'acp',
+    };
+    const targetRollback: UsageLedgerEntry = {
+      sessionId: deletedMeta.id,
+      engine: 'acp',
+      rows: [{ ...sourceRow, turnId: 6 }],
+    };
+    const unrelatedRollback: UsageLedgerEntry = {
+      sessionId: 'other-session',
+      engine: 'acp',
+      rows: [{ ...sourceRow, turnId: 8 }],
+    };
+    const targetCheckpoint: UsageLedgerEntry = {
+      sessionId: deletedMeta.id,
+      engine: 'acp',
+      rows: [{ ...sourceRow, turnId: 5 }],
+    };
+    const unrelatedCheckpoint: UsageLedgerEntry = {
+      sessionId: 'other-session',
+      engine: 'acp',
+      rows: [{ ...sourceRow, turnId: 9 }],
+    };
+    h.setRollbackEntries([targetRollback, unrelatedRollback]);
+    h.setCheckpointEntries([targetCheckpoint, unrelatedCheckpoint]);
+
+    const writes: string[] = [];
+    const rollbackAppend = vi.mocked(h.host.usageRollbackLedger.append).mockImplementation(async () => {
+      writes.push('rollback.append');
+    });
+    const checkpointAppend = vi.mocked(h.host.usageCheckpointLedger.append).mockImplementation(async () => {
+      writes.push('checkpoint.append');
+    });
+    const usageAppend = vi.mocked(h.host.usageLedger.append).mockImplementation(async () => {
+      writes.push('usage.append');
+    });
+    const removeTurns = vi.mocked(h.host.usageCheckpointLedger.removeTurns).mockImplementation(async () => {
+      writes.push('checkpoint.removeTurns');
+    });
+
+    await h.coordinator.finalizeDeletedSessionUsage(deletedMeta.id, deletedMeta, [sourceRow]);
+
+    expect(rollbackAppend).toHaveBeenCalledTimes(1);
+    expect(rollbackAppend).toHaveBeenCalledWith(
+      deletedMeta.id,
+      'acp',
+      [{ ...sourceRow, turnId: 6, customAcpEngineId: 'qoder-cli' }],
+      { merge: true },
+    );
+    expect(checkpointAppend).toHaveBeenCalledTimes(1);
+    expect(checkpointAppend).toHaveBeenCalledWith(
+      deletedMeta.id,
+      'acp',
+      [{ ...sourceRow, turnId: 5, customAcpEngineId: 'qoder-cli' }],
+      { merge: true },
+    );
+    expect(unrelatedRollback.rows).toEqual([{ ...sourceRow, turnId: 8 }]);
+    expect(unrelatedCheckpoint.rows).toEqual([{ ...sourceRow, turnId: 9 }]);
+    expect(usageAppend).toHaveBeenCalledWith(
+      deletedMeta.id,
+      'acp',
+      [{ ...sourceRow, customAcpEngineId: 'qoder-cli' }],
+    );
+    expect(removeTurns).toHaveBeenCalledWith(deletedMeta.id, [7]);
+    expect(writes).toEqual(['rollback.append', 'checkpoint.append', 'usage.append', 'checkpoint.removeTurns']);
+  });
+
+  it('skips all ledger writes for empty rows and empty existing entries', async () => {
+    const h = makeHarness();
+    const deletedMeta = makeMeta({ engine: 'acp', customAcpEngineId: 'qoder-cli' });
+    h.host.sessions.clear();
+
+    await h.coordinator.finalizeDeletedSessionUsage(deletedMeta.id, deletedMeta, []);
+
+    expect(h.host.usageRollbackLedger.append).not.toHaveBeenCalled();
+    expect(h.host.usageCheckpointLedger.append).not.toHaveBeenCalled();
+    expect(h.host.usageLedger.append).not.toHaveBeenCalled();
+    expect(h.host.usageCheckpointLedger.removeTurns).not.toHaveBeenCalled();
   });
 });

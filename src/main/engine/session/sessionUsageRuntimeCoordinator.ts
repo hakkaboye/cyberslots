@@ -229,10 +229,11 @@ export type InFlightTurnEntry = InFlightTurnSlot;
 export interface UsageRuntimeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => Pick<AppSettings, 'cnyRate' | 'usageGrouping' | 'notifications'> };
-  readonly usageRollbackLedger: Pick<UsageLedger, 'entries'> &
+  readonly usageRollbackLedger: Pick<UsageLedger, 'entries' | 'append'> &
     Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId'>>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'entries' | 'append' | 'removeTurns'> &
     Partial<Pick<UsageLedger, 'getBySessionId' | 'getAllBySessionId' | 'appendBatch'>>;
+  readonly usageLedger: Pick<UsageLedger, 'append'>;
   resolveModelContextWindow: (engine: EngineId, modelId: string, codexProviderId?: string) => Promise<number | undefined>;
   resolveCodexProviderForSession?: (sessionProviderId?: string) => Promise<CodexProviderSessionScope | undefined>;
   readonly turnOpen: Set<string>;
@@ -879,9 +880,55 @@ export class SessionUsageRuntimeCoordinator {
     return buildCheckpointRowFromUsage({ ...args, tagsUsageRepaired });
   }
 
-  private withCustomAcpProfile(sessionId: string, engine: LedgerEngineId, row: UsageRow): UsageRow {
+  async finalizeDeletedSessionUsage(sessionId: string, deletedMeta: SessionMeta, rows: UsageRow[]): Promise<void> {
+    const engine = deletedMeta.engine;
+    const attributedRows = rows.map((r) =>
+      this.withCustomAcpProfile(sessionId, engine, r, deletedMeta.customAcpEngineId),
+    );
+    if (isCustomAcpEngine(engine) && deletedMeta.customAcpEngineId) {
+      const profileId = deletedMeta.customAcpEngineId;
+      const rollbackStore = this.host.usageRollbackLedger;
+      if (rollbackStore.entries) {
+        for (const entry of rollbackStore.entries()) {
+          if (entry.sessionId !== sessionId) continue;
+          const attributed = entry.rows.map((r) =>
+            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
+          );
+          if (attributed.some((r, i) => r !== entry.rows[i])) {
+            await rollbackStore.append(sessionId, entry.engine, attributed, { merge: true });
+          }
+        }
+      }
+      const checkpointStore = this.host.usageCheckpointLedger;
+      if (checkpointStore.entries && checkpointStore.append) {
+        for (const entry of checkpointStore.entries()) {
+          if (entry.sessionId !== sessionId) continue;
+          const attributed = entry.rows.map((r) =>
+            isCustomAcpEngine(r.engine || entry.engine) && !r.customAcpEngineId ? { ...r, customAcpEngineId: profileId } : r,
+          );
+          if (attributed.some((r, i) => r !== entry.rows[i])) {
+            await checkpointStore.append(sessionId, entry.engine, attributed, { merge: true });
+          }
+        }
+      }
+    }
+    if (attributedRows.length > 0) {
+      await this.host.usageLedger.append(sessionId, engine, attributedRows);
+      await this.host.usageCheckpointLedger.removeTurns(
+        sessionId,
+        attributedRows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
+      );
+    }
+  }
+
+  private withCustomAcpProfile(
+    sessionId: string,
+    engine: LedgerEngineId,
+    row: UsageRow,
+    explicitProfileId?: string,
+  ): UsageRow {
     if (!isCustomAcpEngine(row.engine || engine) || row.customAcpEngineId) return row;
-    const profileId = this.host.sessions.get(sessionId)?.meta.customAcpEngineId;
+    const profileId = explicitProfileId ?? this.host.sessions.get(sessionId)?.meta.customAcpEngineId;
     return profileId ? { ...row, customAcpEngineId: profileId } : row;
   }
 

@@ -237,7 +237,7 @@ describe('SessionUsageRuntimeCoordinator.snapshotSessionUsage', () => {
         ],
       ]),
       settings: { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: true }, notifications: { taskComplete: false, question: false, error: false } }) },
-      usageRollbackLedger: { entries: () => [] },
+      usageRollbackLedger: { entries: () => [], append: vi.fn(async () => undefined) },
       usageCheckpointLedger: {
         entries: () => [
           {
@@ -253,6 +253,7 @@ describe('SessionUsageRuntimeCoordinator.snapshotSessionUsage', () => {
         append: vi.fn(),
         removeTurns: vi.fn(),
       },
+      usageLedger: { append: vi.fn(async () => undefined) },
       resolveModelContextWindow: vi.fn(),
       turnOpen: new Set(),
       turnOutputDuration: new Map(),
