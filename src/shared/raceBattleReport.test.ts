@@ -587,7 +587,7 @@ describe('buildRaceBattleReportModel & Markdown', () => {
           finalPlan: [
             '<image src=x onerror=alert(1)><html onload=alert(2)><p onmouseover=alert(3)>hi</p><pre>raw</pre>',
             '<!DOCTYPE html><frameset onload=alert(4)></frameset><keygen autofocus onfocus=alert(5)>',
-            '[click](javascript:alert(6)) [data](data:text/html,hi) <https://example.com> Record<EngineId, string>',
+            '[click](javascript:alert(6)) [data](data:text/html,hi) <https://example.com> Record<ExampleId, string>',
           ].join('\n'),
         },
       }),
@@ -613,7 +613,7 @@ describe('buildRaceBattleReportModel & Markdown', () => {
     expect(r8Md).toContain('&lt;image src=x');
     expect(r8Md).toContain('&lt;p onmouseover=');
     expect(r8Md).toContain('<https://example.com>');
-    expect(r8Md).toContain('Record<EngineId, string>');
+    expect(r8Md).toContain('Record<ExampleId, string>');
 
     // Round 9 回归：CommonMark 危险链接绕过（尖括号目的地、实体编码、tab、跨行、引用式定义、危险协议 autolink）
     const r9Model = buildRaceBattleReportModel(
