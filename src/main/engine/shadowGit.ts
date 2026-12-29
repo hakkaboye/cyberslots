@@ -535,6 +535,7 @@ export class ShadowGit {
     opts?: { timeoutMs?: number; workTree?: boolean },
   ): Promise<GitResult> {
     noteMainActivity('git');
+    const start = perfNow();
     const workTree = opts?.workTree !== false;
     const argv = await this.gitArgv(gitdir, root, args, workTree);
     return new Promise((resolve) => {
@@ -550,11 +551,13 @@ export class ShadowGit {
         },
         (err, stdout, stderr) => {
           const rawCode = err && typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : undefined;
+          const timedOut = err ? isTimeoutKill(err) : false;
+          recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut });
           resolve({
             code: err ? (rawCode ?? 1) : 0,
             stdout: typeof stdout === 'string' ? stdout : String(stdout ?? ''),
             stderr: typeof stderr === 'string' ? stderr : String(stderr ?? ''),
-            timedOut: err ? isTimeoutKill(err) : false,
+            timedOut,
           });
         },
       );
@@ -575,6 +578,7 @@ export class ShadowGit {
     opts?: { timeoutMs?: number },
   ): Promise<{ code: number; stdout: Buffer; stderr: string }> {
     noteMainActivity('git');
+    const start = perfNow();
     const argv = await this.gitArgv(gitdir, root, args);
     return new Promise((resolve) => {
       execFile(
@@ -590,6 +594,7 @@ export class ShadowGit {
         },
         (err, stdout, stderr) => {
           const code = err && typeof (err as { code?: unknown }).code === 'number' ? ((err as { code: number }).code) : err ? 1 : 0;
+          recordGitCall('shadowGit', args, perfNow() - start, { ok: !err, timedOut: isTimeoutKill(err) });
           resolve({
             code,
             stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout ?? ''),
@@ -1765,6 +1770,7 @@ export class ShadowGit {
       writeFileSync(cur, current, 'utf8');
       writeFileSync(bse, base, 'utf8');
       writeFileSync(oth, other, 'utf8');
+      const start = perfNow();
       try {
         noteMainActivity('git');
         const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
@@ -1773,11 +1779,13 @@ export class ShadowGit {
           maxBuffer: 64 * 1024 * 1024,
           timeout: MERGE_TIMEOUT_MS,
         });
+        recordGitCall('shadowGit', ['merge-file'], perfNow() - start, { ok: true });
         return { content: stdout, conflicts: 0 };
       } catch (e) {
         // merge-file 退出码 = 冲突块数（>0）；负数/其他 = 真错误（git 不可用等）向上抛。
         const err = e as { code?: unknown; stdout?: string };
         const code = typeof err.code === 'number' ? err.code : -1;
+        recordGitCall('shadowGit', ['merge-file'], perfNow() - start, { ok: code > 0, timedOut: isTimeoutKill(e) });
         if (code > 0) return { content: err.stdout ?? '', conflicts: code };
         throw e;
       }
@@ -1939,6 +1947,7 @@ export class ShadowGit {
       '-z',
       '--stdin',
     ];
+    const start = perfNow();
     const res = await new Promise<{
       ok: boolean;
       matched: boolean;
@@ -1987,6 +1996,7 @@ export class ShadowGit {
       });
       child.stdin?.end(`${valid.join('\0')}\0`);
     });
+    recordGitCall('shadowGit', ['check-ignore'], perfNow() - start, { ok: res.ok, timedOut: res.timedOut });
     if (!res.ok) {
       log.warn('changes', 'shadow check-ignore failed (fail-closed unknown)', {
         root: rootForFlavor,
