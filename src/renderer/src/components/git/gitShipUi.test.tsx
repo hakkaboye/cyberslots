@@ -3,7 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionGitStatus } from '@shared/gitShip';
+import type { GitCommitPlanRepo, SessionGitStatus } from '@shared/gitShip';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { resetSessionGitStatusCacheForTest } from '../../hooks/useSessionGitStatus';
@@ -11,6 +11,7 @@ import ChangesBar from '../ChangesBar';
 import { ChangesShipFooter } from './ChangesShipFooter';
 import GitBranchChip from './GitBranchChip';
 import GitCommitDialog from './GitCommitDialog';
+import { GitCommitRepoCard } from './GitRepoCard';
 
 const makeSession = (over: Partial<SessionMeta> = {}): SessionMeta => ({
   id: 's-ui',
@@ -182,5 +183,59 @@ describe('gitShip UI 组件', () => {
     await renderEl(<GitCommitDialog />);
     expect(gitSessionStatus).toHaveBeenCalledWith('s-ui', { fresh: true });
     expect(gitCommitPlan).not.toHaveBeenCalled();
+  });
+
+  it('GitCommitRepoCard 文件行采用 items-baseline + 12/18 行高，非文本项 self-center 且 DiffStat 直挂行容器', async () => {
+    const repo: GitCommitPlanRepo = {
+      status: pushReadyStatus.repos[0]!,
+      exclusive: [],
+      sharedOrExternal: [],
+      worktreeFiles: [],
+      otherDirty: [
+        {
+          path: '.codebuddy/plans/sample.md',
+          absPath: '/repo/a/.codebuddy/plans/sample.md',
+          netAction: 'A',
+          signature: 'file:abc',
+          gitState: 'staged',
+          adds: 12,
+          dels: 0,
+          claimants: [{ sessionId: 'other-1', title: 'Other', reason: 'ledger' }],
+        },
+      ],
+      otherDirtyTotal: 1,
+      otherDirtyTruncated: false,
+      blocked: [],
+    };
+    const c = await renderEl(
+      <GitCommitRepoCard
+        repo={repo}
+        isWorktree={false}
+        selectedPaths={new Set()}
+        disabled={false}
+        messageMode="unified"
+        repoMessage=""
+        onToggleFile={() => {}}
+        onSetRepoSelection={() => {}}
+        onChangeRepoMessage={() => {}}
+      />,
+    );
+    const row = c.querySelector('button[role="checkbox"]') as HTMLButtonElement;
+    expect(row).not.toBeNull();
+    expect(row.classList.contains('items-baseline')).toBe(true);
+    expect(row.classList.contains('text-[12px]')).toBe(true);
+    expect(row.classList.contains('leading-[18px]')).toBe(true);
+
+    const children = [...row.children] as HTMLElement[];
+    expect(children[0]?.classList.contains('self-center')).toBe(true);
+    expect(children[1]?.textContent).toBe('A');
+    expect(children[1]?.classList.contains('text-center')).toBe(true);
+    expect(children[1]?.classList.contains('leading-[18px]')).toBe(true);
+    expect(children[2]?.classList.contains('items-baseline')).toBe(true);
+    const warnIcon = children[2]?.querySelector('svg.lucide-triangle-alert')?.parentElement;
+    expect(warnIcon?.classList.contains('self-center')).toBe(true);
+    const diffStat = children[3];
+    expect(diffStat?.classList.contains('inline-grid')).toBe(true);
+    expect(diffStat?.classList.contains('self-center')).toBe(true);
   });
 });

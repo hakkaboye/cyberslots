@@ -172,19 +172,19 @@ function FileCheckRow({
       aria-checked={checked}
       disabled={disabled}
       onClick={onToggle}
-      className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left transition hover:bg-bg-hover/70 disabled:opacity-50"
+      className="flex w-full items-baseline gap-2 rounded-md px-2 py-1 text-left text-[12px] leading-[18px] transition hover:bg-bg-hover/70 disabled:opacity-50"
     >
       <span
-        className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded transition ${
+        className={`flex h-3.5 w-3.5 shrink-0 self-center items-center justify-center rounded transition ${
           checked ? 'bg-accent text-white' : 'bg-bg-active text-transparent'
         }`}
       >
         <Check size={10} />
       </span>
-      <span className={`w-3 shrink-0 font-mono text-[10.5px] font-semibold ${ACTION_COLOR[entry.netAction]}`}>
+      <span className={`w-3 shrink-0 text-center font-mono text-[10.5px] font-semibold leading-[18px] ${ACTION_COLOR[entry.netAction]}`}>
         {entry.netAction}
       </span>
-      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
         <FileLabel
           path={entry.absPath}
           name={baseName(entry.path)}
@@ -206,23 +206,21 @@ function FileCheckRow({
         />
         {claimants.length > 0 && (
           <Tip content={t('gitShipCoEditTip', { titles: claimantTitles })}>
-            <span className="shrink-0 whitespace-nowrap rounded bg-warn/12 px-1 text-[10px] leading-4 text-warn">
+            <span className="shrink-0 self-center whitespace-nowrap rounded bg-warn/12 px-1 text-[10px] leading-4 text-warn">
               {t('gitShipCoEditBadge', { n: claimants.length })}
             </span>
           </Tip>
         )}
         {entry.gitState === 'staged' && (
           <Tip content={t('gitShipStagedOverwriteTip')}>
-            <span className="inline-flex shrink-0 items-center text-warn/80" aria-label={t('gitShipStagedOverwriteTip')}>
+            <span className="inline-flex shrink-0 self-center items-center text-warn/80" aria-label={t('gitShipStagedOverwriteTip')}>
               <AlertTriangle size={10} />
             </span>
           </Tip>
         )}
       </span>
       {(entry.adds !== undefined || entry.dels !== undefined) && (
-        <span className="shrink-0">
-          <DiffStat adds={entry.adds ?? 0} dels={entry.dels ?? 0} />
-        </span>
+        <DiffStat adds={entry.adds ?? 0} dels={entry.dels ?? 0} className="self-center" />
       )}
     </button>
   );
