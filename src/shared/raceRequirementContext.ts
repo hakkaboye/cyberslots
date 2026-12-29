@@ -551,6 +551,18 @@ const HEADING_VARIANT_MAP: ReadonlyArray<readonly [RegExp, string, string]> = [
 ];
 
 const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+/** 内部提示词/转录封装标签（仅匹配 ≥6 位 hex nonce 的独立封装块，避免误伤普通 HTML/JSX 标签）。 */
+const INTERNAL_NONCE_TAG_PATTERN =
+  '(?:transcript|originating_conversation|user_prefix|previous_draft|user_edits)-[0-9a-f]{6,}';
+const INTERNAL_NONCE_OPEN_LINE_RE = new RegExp(`^<(${INTERNAL_NONCE_TAG_PATTERN})(?:\\s[^>]*)?>$`, 'i');
+const INTERNAL_NONCE_CLOSE_LINE_RE = new RegExp(`^<\\/(?:${INTERNAL_NONCE_TAG_PATTERN})(?:\\s[^>]*)?>$`, 'i');
+const INTERNAL_NONCE_INLINE_BLOCK_LINE_RE = new RegExp(
+  `^<(${INTERNAL_NONCE_TAG_PATTERN})(?:\\s[^>]*)?>.*<\\/\\1(?:\\s[^>]*)?>$`,
+  'i',
+);
+/** 紧邻内部封装标签之前的提示词引导标签行（中文/英文）。 */
+const INTERNAL_BLOCK_PREAMBLE_RE =
+  /^(?:用户手写主框前缀|上一版提炼草稿|用户在草稿块内的手改内容|User-authored prompt prefix|Previous distilled draft|User inline edits inside the previous draft)[^\n]*[:：]$/;
 
 function updateFenceState(
   line: string,
@@ -632,27 +644,60 @@ export interface NormalizedDistilledSpec {
 function parseDistilledSections(
   text: string,
   lang: SeedLang,
-): Array<{ heading: string; body: string[] }> {
+): Array<{ heading: string; body: string[]; isPending: boolean }> {
   const lines = text.split('\n');
-  const sections: Array<{ heading: string; body: string[] }> = [];
-  let current: { heading: string; body: string[] } | null = null;
+  const sections: Array<{ heading: string; body: string[]; isPending: boolean }> = [];
+  let current: { heading: string; body: string[]; isPending: boolean } | null = null;
   let fence: { char: string; len: number } | null = null;
+  let skipInternalTag: string | null = null;
   for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (skipInternalTag) {
+      const closeRe = new RegExp(`^<\\/${skipInternalTag}(?:\\s[^>]*)?>$`, 'i');
+      if (closeRe.test(trimmed)) skipInternalTag = null;
+      continue;
+    }
     const nextFence = updateFenceState(rawLine, fence);
     if (nextFence !== fence) {
       fence = nextFence;
       if (current) current.body.push(rawLine);
       continue;
     }
-    if (!fence && /^##\s+/.test(rawLine.trim())) {
-      let heading = rawLine.trim();
+    if (!fence) {
+      const popPreambleIfMatched = (): void => {
+        if (!current) return;
+        while (current.body.length > 0 && current.body[current.body.length - 1]!.trim() === '') {
+          current.body.pop();
+        }
+        const last = current.body[current.body.length - 1]?.trim() ?? '';
+        if (INTERNAL_BLOCK_PREAMBLE_RE.test(last)) {
+          current.body.pop();
+        }
+      };
+      if (INTERNAL_NONCE_INLINE_BLOCK_LINE_RE.test(trimmed)) {
+        popPreambleIfMatched();
+        continue;
+      }
+      const openMatch = INTERNAL_NONCE_OPEN_LINE_RE.exec(trimmed);
+      if (openMatch) {
+        skipInternalTag = openMatch[1]!.toLowerCase();
+        popPreambleIfMatched();
+        continue;
+      }
+      if (INTERNAL_NONCE_CLOSE_LINE_RE.test(trimmed)) {
+        continue;
+      }
+    }
+    if (!fence && /^##\s+/.test(trimmed)) {
+      let heading = trimmed;
+      const isPending = PENDING_HEADING_RE.test(heading);
       for (const [re, zhH, enH] of HEADING_VARIANT_MAP) {
         if (re.test(heading)) {
           heading = lang === 'en' ? enH : zhH;
           break;
         }
       }
-      current = { heading, body: [] };
+      current = { heading, body: [], isPending };
       sections.push(current);
       continue;
     }
@@ -668,7 +713,37 @@ function parseDistilledSections(
   return sections;
 }
 
-/** 清洗提炼草稿：剥思考块/外层围栏/开场白（围栏感知）、统一二级标题、删空节、压平嵌套并复跑纯净度门槛。 */
+/** 清洗 `## 待确认项` 正文：仅保留围栏外有效列表项（过滤复述的说明段落与噪声）。 */
+function filterPendingSectionBody(body: readonly string[]): { lines: string[]; hasBullet: boolean } {
+  const lines: string[] = [];
+  let fence: { char: string; len: number } | null = null;
+  let hasBullet = false;
+  for (const rawLine of body) {
+    const nextFence = updateFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+      lines.push(rawLine);
+      continue;
+    }
+    if (fence) {
+      lines.push(rawLine);
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      lines.push(rawLine);
+      continue;
+    }
+    if (EMPTY_NONE_LINE_RE.test(trimmed)) continue;
+    if (BULLET_ITEM_RE.test(trimmed)) {
+      hasBullet = true;
+      lines.push(rawLine);
+    }
+  }
+  return { lines, hasBullet };
+}
+
+/** 清洗提炼草稿：剥思考块/外层围栏/开场白/内部封装标签块（围栏感知）、统一二级标题、删空节、压平嵌套并复跑纯净度门槛。 */
 export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): NormalizedDistilledSpec {
   let s = raw.replace(/\r\n/g, '\n');
   s = s.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
@@ -685,12 +760,18 @@ export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): Norm
     }
   }
 
-  const keptSections = sections.filter((sec) => {
-    const nonEmpty = sec.body.map((l) => l.trim()).filter(Boolean);
-    if (nonEmpty.length === 0) return false;
-    if (nonEmpty.length === 1 && EMPTY_NONE_LINE_RE.test(nonEmpty[0]!)) return false;
-    return true;
-  });
+  const keptSections = sections
+    .map((sec) => {
+      if (!sec.isPending) return sec;
+      const filtered = filterPendingSectionBody(sec.body);
+      return filtered.hasBullet ? { ...sec, body: filtered.lines } : { ...sec, body: [] };
+    })
+    .filter((sec) => {
+      const nonEmpty = sec.body.map((l) => l.trim()).filter(Boolean);
+      if (nonEmpty.length === 0) return false;
+      if (nonEmpty.length === 1 && EMPTY_NONE_LINE_RE.test(nonEmpty[0]!)) return false;
+      return true;
+    });
 
   const spec = keptSections
     .map((sec) => `${sec.heading}\n${sec.body.join('\n').trim()}`)
@@ -713,7 +794,8 @@ export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): Norm
         : `草稿引用了引擎私有虚拟路径（${vref}）。`,
     );
   }
-  const validHeading = /^##\s+\S/.test(spec);
+  const hasSubstantiveSection = keptSections.some((sec) => !sec.isPending);
+  const validHeading = /^##\s+\S/.test(spec) && hasSubstantiveSection;
   return {
     spec,
     specHash: shortStableHash(spec),

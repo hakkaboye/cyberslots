@@ -303,4 +303,63 @@ describe('raceRequirementContext', () => {
     expect(built.block).not.toContain('</transcript-12345678 attr="1">');
     expect(built.block).toContain('<\\/transcript-12345678>');
   });
+
+  it('normalizeDistilledSpec 剥离回显的内部 nonce 封装标签块与引导标签，且仅含待确认项非列表噪声时判 invalid', () => {
+    const echoed = [
+      'Harness reply: 你是独立的「需求书记员」',
+      '## 目标',
+      '## 范围与约束',
+      '## 关键要求',
+      '## 验收标准',
+      '## 待确认项',
+      '',
+      '用户手写主框前缀（最高优先级；勿原样重复，已回答的事项勿再列待确认）：',
+      '<user_prefix-abcd1234>',
+      '- 用户手写要点',
+      '</user_prefix-abcd1234>',
+      '',
+      '<transcript-2e593a1f>',
+      '[第 1 轮 · 历史用户提问]',
+      '## 围栏外也应跳过的历史标题',
+      '讨论一个快捷键设置面板方案。',
+      '</transcript-2e593a1f>',
+    ].join('\n');
+    const echoedNorm = normalizeDistilledSpec(echoed, 'zh');
+    expect(echoedNorm.validHeading).toBe(false);
+    expect(echoedNorm.spec).toBe('');
+    expect(echoedNorm.pendingCount).toBe(0);
+
+    // 未闭合（被截断）的 transcript 标签块同样整段丢弃，不污染规格
+    const truncated = '## 待确认项\n<transcript-2e593a1f>\n[第 1 轮 · 历史用户提问]\n被截断内容';
+    const truncatedNorm = normalizeDistilledSpec(truncated, 'zh');
+    expect(truncatedNorm.validHeading).toBe(false);
+    expect(truncatedNorm.spec).toBe('');
+
+    // 真实规格中夹杂非列表噪声与内部标签时，仅保留有效目标与待确认列表项，且普通 HTML/JSX 标签不受影响
+    const mixed = [
+      '## 目标',
+      '修复 <Modal /> 键盘焦点的回归',
+      '<transcript-deadbeef>单行泄露</transcript-deadbeef>',
+      '',
+      '## 待确认项',
+      '一段不该收录的复述说明',
+      '<user_prefix-11223344>',
+      '- 泄露的标签内列表项',
+      '</user_prefix-11223344>',
+      '- [ ] 是否保留旧快捷键映射？',
+    ].join('\n');
+    const mixedNorm = normalizeDistilledSpec(mixed, 'zh');
+    expect(mixedNorm.validHeading).toBe(true);
+    expect(mixedNorm.spec).toContain('<Modal />');
+    expect(mixedNorm.spec).not.toContain('transcript-deadbeef');
+    expect(mixedNorm.spec).not.toContain('单行泄露');
+    expect(mixedNorm.spec).not.toContain('一段不该收录的复述说明');
+    expect(mixedNorm.spec).not.toContain('泄露的标签内列表项');
+    expect(mixedNorm.spec).toContain('- [ ] 是否保留旧快捷键映射？');
+    expect(mixedNorm.pendingCount).toBe(1);
+
+    // 仅有 ## 待确认项（无任何实质需求节）也判为 invalid，防空白规格写回主框
+    const pendingOnly = '## 待确认项\n- [ ] 缺少目标正文的孤立项';
+    expect(normalizeDistilledSpec(pendingOnly, 'zh').validHeading).toBe(false);
+  });
 });
