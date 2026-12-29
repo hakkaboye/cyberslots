@@ -5,6 +5,7 @@
  */
 
 import React from 'react';
+import { Sparkles } from 'lucide-react';
 import type { RaceDistillStatus } from '@shared/raceDistill';
 
 export interface RaceDistillReceiptLabels {
@@ -66,7 +67,7 @@ export function RaceDistillReceiptView({
   onDismissOffer,
   onJumpPendingConfirm,
 }: RaceDistillReceiptViewProps): React.ReactElement | null {
-  const btnCls = `inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded px-2 text-[11px] font-medium transition-colors hover:bg-bg-hover hover:text-ink disabled:opacity-50 ${compact ? 'min-h-[44px]' : 'h-6'}`;
+  const btnCls = `inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-full px-2.5 text-[11px] font-medium transition-colors hover:bg-bg-hover hover:text-ink disabled:opacity-50 ${compact ? 'h-7' : 'h-6'}`;
 
   if (hasPendingOffer) {
     return (
@@ -194,17 +195,16 @@ export function RaceDistillReceiptView({
   if (!showTrigger) return null;
 
   return (
-    <div className="flex items-center">
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={onStart}
-        data-testid="race-distill-trigger"
-        className={`${btnCls} bg-bg-panel/70 text-ink-soft`}
-      >
-        {labels.trigger}
-      </button>
-    </div>
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onStart}
+      data-testid="race-distill-trigger"
+      className="inline-flex h-[26px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full bg-bg-hover/85 px-2.5 text-[11px] font-medium text-ink transition-colors hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+    >
+      <Sparkles size={11} className="shrink-0 opacity-80" />
+      <span>{labels.trigger}</span>
+    </button>
   );
 }
 

@@ -124,7 +124,7 @@ describe('ContextSeedEditor', () => {
 
   it('展开后列出条目，非正式要求带原因标签', () => {
     render();
-    click(container.querySelector('button')!); // 块头右侧唯一的展开钮
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const text = container.textContent ?? '';
     expect(text).toContain('先看 A 模块');
     expect(text).toContain('确认类，默认不带');
@@ -133,16 +133,16 @@ describe('ContextSeedEditor', () => {
 
   it('勾选条目回调 onToggle（块头开关不参与）', () => {
     render();
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const all = boxes();
-    expect(all).toHaveLength(4); // 块头 1 + 条目 3
-    click(all[2]!);
+    expect(all).toHaveLength(3); // 条目 3（块头已改用 Toggle 开关）
+    click(all[1]!);
     expect(onToggle).toHaveBeenCalledWith('u2');
   });
 
   it('点击条目文本就地编辑，改动只经 onEdit 上报', () => {
     render();
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const row = [...container.querySelectorAll('button')].find((b) => b.textContent === '继续');
     expect(row).toBeTruthy();
     click(row!);
@@ -154,7 +154,7 @@ describe('ContextSeedEditor', () => {
 
   it('全选 / 全不选回调', () => {
     render();
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const btn = (label: string) => [...container.querySelectorAll('button')].find((b) => b.textContent === label)!;
     click(btn('全选'));
     expect(onToggleAll).toHaveBeenCalledWith(true);
@@ -164,20 +164,20 @@ describe('ContextSeedEditor', () => {
 
   it('关闭携带 → 条目勾选框禁用、不再显示字符数', () => {
     render({ enabled: false });
-    click(container.querySelector('button')!);
-    expect(boxes().slice(1).every((b) => b.disabled)).toBe(true);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
+    expect(boxes().every((b) => b.disabled)).toBe(true);
     expect(container.textContent ?? '').not.toMatch(/约 \d+ 字/);
   });
 
   it('有助手分析时在块头下方渲染双模式分段，点击回调 onModeChange', () => {
     render({ items: seedItemsWithAssistant() });
     const buttons = [...container.querySelectorAll<HTMLButtonElement>('button')];
-    const expand = buttons[0]!;
+    const expand = container.querySelector<HTMLButtonElement>('button[aria-label="展开 / 收起"]')!;
     const userOnly = buttonByText(translate('raceContextModeUserOnly'));
     const conversation = buttonByText(translate('raceContextModeConversation'));
     expect(userOnly).toBeTruthy();
     expect(conversation).toBeTruthy();
-    // 分段必须在块头（第一个展开钮）之后 —— 不得插到块头第一行。
+    // 分段必须在块头（展开钮）之后 —— 不得插到块头第一行。
     expect(buttons.indexOf(expand)).toBeLessThan(buttons.indexOf(userOnly!));
     expect(buttons.indexOf(expand)).toBeLessThan(buttons.indexOf(conversation!));
     expect(userOnly!.getAttribute('aria-pressed')).toBe('true');
@@ -210,7 +210,7 @@ describe('ContextSeedEditor', () => {
     });
     // 收起态不展开条目内容，胶囊也不外露。
     expect(buttonByText(expected)).toBeUndefined();
-    click(container.querySelector('button')!); // 块头展开钮
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!); // 块头展开钮
     const chip = buttonByText(expected);
     expect(chip).toBeTruthy();
     click(chip!);
@@ -220,7 +220,7 @@ describe('ContextSeedEditor', () => {
   it('无文件锚点时助手胶囊只显示字数', () => {
     const first = seedItemsWithAssistant()[0]!;
     render({ items: [{ ...first, assistantText: '助手正文', fileCount: undefined }] });
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const chip = buttonByText(translate('raceSeedAssistantOn', { n: '4' }));
     expect(chip).toBeTruthy();
     expect(buttonByText(/个文件/)).toBeUndefined();
@@ -229,7 +229,7 @@ describe('ContextSeedEditor', () => {
   it('includeAssistant=false 时胶囊显示恢复文案，点击仍回调 onToggleAssistant', () => {
     const [first, second] = seedItemsWithAssistant();
     render({ items: [{ ...first!, includeAssistant: false }, second!] });
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const chip = buttonByText(translate('raceSeedAssistantOff'));
     expect(chip).toBeTruthy();
     click(chip!);
@@ -240,7 +240,7 @@ describe('ContextSeedEditor', () => {
     render({ items: seedItemsWithAssistant(), enabled: false });
     expect(buttonByText(translate('raceContextModeUserOnly'))!.disabled).toBe(true);
     expect(buttonByText(translate('raceContextModeConversation'))!.disabled).toBe(true);
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const chip = buttonByText(
       translate('raceSeedAssistantOnFiles', { n: String(ASSISTANT_TEXT.length), files: '2' }),
     );
@@ -251,7 +251,7 @@ describe('ContextSeedEditor', () => {
     render({ items: seedItemsWithAssistant(), onModeChange: undefined, onToggleAssistant: undefined });
     expect(buttonByText(translate('raceContextModeUserOnly'))!.disabled).toBe(true);
     expect(buttonByText(translate('raceContextModeConversation'))!.disabled).toBe(true);
-    click(container.querySelector('button')!);
+    click(container.querySelector('button[aria-label="展开 / 收起"]')!);
     const chip = buttonByText(
       translate('raceSeedAssistantOnFiles', { n: String(ASSISTANT_TEXT.length), files: '2' }),
     );

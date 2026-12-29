@@ -172,3 +172,29 @@ describe('RaceRoleRows · 总控档环节归属徽标', () => {
     expect(badge?.textContent).toBe('待执行');
   });
 });
+
+describe('RaceRoleRows · 卡片态上下内边距对称', () => {
+  it('variant=card 改用 space-y-1.5 控行间距，子行不再携带尾部 mb-1.5 / mb-2 导致内容偏上', () => {
+    const c = render({
+      roles: ['auditor'],
+      values: { auditor: { engine: 'dsh', modelId: '', effort: '' } },
+      roleExtra: { auditor: <span>角色预设</span> },
+      variant: 'card',
+      rowDataAttr: 'data-tune-role',
+    });
+    const card = c.querySelector('[data-tune-role="auditor"]') as HTMLElement;
+    expect(card.className).toContain('space-y-1.5');
+    expect(card.className).toContain('py-2.5');
+    expect(card.firstElementChild?.className).not.toContain('mb-1.5');
+    const extra = card.querySelector('[data-role-extra="auditor"]') as HTMLElement;
+    expect(extra.className).not.toContain('mb-2');
+
+    const plain = render({
+      roles: ['racerA'],
+      values: { racerA: { engine: 'codex', modelId: '', effort: '' } },
+      variant: 'plain',
+    });
+    const plainRow = plain.querySelector('[data-race-role="racerA"]')?.firstElementChild as HTMLElement;
+    expect(plainRow.className).toContain('mb-1.5');
+  });
+});

@@ -109,7 +109,7 @@ describe('RaceFireSheet 加载中状态隔离', () => {
     expect(host.querySelector('textarea')).toBeNull();
 
     // 3. 底部提交按钮为 disabled 加载态
-    const submitBtn = host.querySelector('button[type="button"].flex.h-9') as HTMLButtonElement | null;
+    const submitBtn = host.querySelector('button[type="button"].flex.h-10') as HTMLButtonElement | null;
     expect(submitBtn).not.toBeNull();
     expect(submitBtn?.disabled).toBe(true);
     expect(submitBtn?.textContent).toContain('加载中…');
@@ -156,8 +156,9 @@ describe('RaceFireSheet 加载中状态隔离', () => {
     expect(host.textContent).toContain('标准模式');
     expect(host.textContent).toContain('极简模式');
 
-    // 底部按钮加载完成后文案恢复为「发令 ▶」（空输入声明式准入仍保持禁用）
+    // 底部按钮加载完成后文案恢复为「发令」（不再重复叠加 ▶ 符号，空输入声明式准入仍保持禁用）
     expect(submitBtn?.disabled).toBe(true);
-    expect(submitBtn?.textContent).toContain('发令 ▶');
+    expect(submitBtn?.textContent).toContain('发令');
+    expect(submitBtn?.textContent).not.toContain('▶');
   });
 });

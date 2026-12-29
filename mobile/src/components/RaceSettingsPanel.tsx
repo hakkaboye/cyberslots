@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 
-import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds } from '@shared/race';
+import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, sanitizeRaceMaxRepairRounds } from '@shared/race';
 import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
@@ -12,15 +12,15 @@ import {
 import { RACE_RACER_ADOPT_STRATEGIES } from '@shared/raceSettings';
 import { toPersistedAuditRolePreset } from '@shared-ui/hooks/useRaceAuditRolePresetController';
 import { pickNextAuditorPresetId } from '@shared-ui/hooks/useRaceAuditorSelectionController';
+import { RaceRepairRoundStepper } from './RaceRepairRoundStepper';
 import { BrandSpinner } from './BrandSpinner';
-import { NumberRollerPicker } from './NumberRollerPicker';
 import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { MobileAuditRoleManagerSheet } from './race/MobileAuditRoleManagerSheet';
 import { RaceRoleConfigList, type RaceAuditRolePickerConfig } from './race/RaceRoleConfigList';
 import type { RaceRoleValue } from './race/raceRoleModel';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
-import { SettingGroup, SettingRow, Toggle } from './SettingRow';
+import { Toggle } from './SettingRow';
 import { haptics } from '../services/haptics';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
@@ -33,6 +33,7 @@ import type {
   RemoteRaceRole,
   RemoteRaceRoleDefault,
 } from '../rpc/protocol';
+
 const STRATEGY_LABEL_KEYS: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
@@ -44,12 +45,23 @@ const STRATEGY_LABEL_KEYS: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   preferSource: 'raceAdoptPreferSource',
 };
 
-const NON_AUDITOR_ROLES: readonly RemoteRaceRole[] = RACE_ROLES.filter((r) => r !== 'auditor');
+const PLANNER_ROLES: readonly RemoteRaceRole[] = ['racerA', 'racerB', 'racerC'];
 
-function Section({ title, children }: { title: string; children: ReactNode }): JSX.Element {
+function Section({
+  title,
+  extra,
+  children,
+}: {
+  title: string;
+  extra?: ReactNode;
+  children: ReactNode;
+}): JSX.Element {
   return (
-    <section className="mt-5 first:mt-1">
-      <div className="mb-2 px-1 text-[12px] font-semibold text-ink-soft">{title}</div>
+    <section className="mt-4 first:mt-1">
+      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+        <div className="text-[11px] font-semibold tracking-wide text-ink-faint">{title}</div>
+        {extra}
+      </div>
       {children}
     </section>
   );
@@ -183,7 +195,9 @@ export function RaceSettingsPanel({
 
   const currentMode = race.defaultPreJudgeMode ?? 'off';
   const catalogEngineIds = [
-    ...NON_AUDITOR_ROLES.filter((role) => role !== 'racerC' || race.enableRacerC).map((role) => race.roles[role]?.engine),
+    ...PLANNER_ROLES.filter((role) => role !== 'racerC' || race.enableRacerC).map((role) => race.roles[role]?.engine),
+    race.roles.judge?.engine,
+    race.roles.builder?.engine,
     ...activePresetIds.map((id) => resolvedPresets.find((p) => p.id === id)?.defaultEngine ?? race.roles.auditor?.engine),
     ...(currentMode === 'suggest' || currentMode === 'auto'
       ? [race.roles.preJudge?.engine ?? race.roles.judge?.engine]
@@ -237,8 +251,10 @@ export function RaceSettingsPanel({
     commit({ race: { auditRolePresets: [updated] } });
   };
 
-  const renderRoleList = (roleList: readonly RemoteRaceRole[]): JSX.Element => (
+  const renderEmbeddedRoles = (roleList: readonly RemoteRaceRole[]): JSX.Element => (
     <RaceRoleConfigList
+      embedded
+      noDividers
       roles={roleList}
       values={race.roles}
       engines={engines}
@@ -276,14 +292,74 @@ export function RaceSettingsPanel({
           </button>
         </div>
       )}
-      <Section title={t('raceRoleDefaults')}>
-        {renderRoleList(NON_AUDITOR_ROLES)}
-        <div className="mt-2.5">
-          <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
-            <span className="text-[11.5px] font-medium text-ink-soft">
-              {t('raceAuditorDefaultCountLabel')}
-            </span>
-            <div className="flex items-center gap-2">
+
+      {/* 阶段 1：规划竞速 */}
+      <Section
+        title={t('raceStagePlanGroup')}
+        extra={
+          <div className="flex items-center gap-2 text-[11.5px] text-ink-soft">
+            <span>{t('raceRacerCDefaultShortToggle')}</span>
+            <Toggle
+              checked={race.enableRacerC}
+              ariaLabel={t('raceEnableCDefault')}
+              onChange={(enableRacerC) => commit({ race: { enableRacerC } })}
+            />
+          </div>
+        }
+      >
+        <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+          {renderEmbeddedRoles(PLANNER_ROLES)}
+        </div>
+      </Section>
+
+      {/* 阶段 2：初审与定稿 */}
+      <Section title={t('raceStageJudgeGroup')}>
+        <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+          <div className="space-y-2 px-3 py-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="shrink-0 text-[12px] text-ink-soft">{t('racePreJudgeDefaultShort')}</span>
+              <Segmented
+                size="sm"
+                value={currentMode}
+                options={[
+                  { id: 'off', label: t('raceFirePreJudgeOff') },
+                  { id: 'suggest', label: t('raceFirePreJudgeSuggest') },
+                  { id: 'designate', label: t('raceFirePreJudgeDesignate') },
+                  { id: 'auto', label: t('raceFirePreJudgeAuto') },
+                ]}
+                onChange={(mode) => commit({ race: { defaultPreJudgeMode: mode as RemoteRaceDefaults['defaultPreJudgeMode'] } })}
+              />
+            </div>
+            {(currentMode === 'suggest' || currentMode === 'auto') && (
+              <div className="-mx-3">{renderEmbeddedRoles(['preJudge'])}</div>
+            )}
+            {currentMode === 'designate' && (
+              <div className="flex items-center justify-between gap-2 py-0.5">
+                <span className="shrink-0 text-[12px] text-ink-soft">{t('raceFireDesignateStrategy')}</span>
+                <MobileSelect<RemoteRaceAdoptStrategy>
+                  title={t('raceFireDesignateStrategy')}
+                  value={race.defaultDesignateStrategy ?? 'adoptA'}
+                  options={strategyOptions}
+                  onChange={(defaultDesignateStrategy) => commit({ race: { defaultDesignateStrategy } })}
+                  textOverflow="fade"
+                  className="max-w-[200px] border-0 bg-transparent px-1 py-0.5 text-[12px] font-normal text-ink"
+                />
+              </div>
+            )}
+          </div>
+          <div style={{ borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }}>
+            {renderEmbeddedRoles(['judge'])}
+          </div>
+        </div>
+      </Section>
+
+      {/* 阶段 3：执行与审计 */}
+      <Section
+        title={t('raceStageBuildAuditGroup')}
+        extra={
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-ink-faint">{t('raceAuditorDefaultShort')}</span>
               <Segmented
                 size="sm"
                 value={String(activeAuditorSlots.length)}
@@ -293,21 +369,28 @@ export function RaceSettingsPanel({
                 }))}
                 onChange={(id) => handleAuditorCountChange(Number(id) as 1 | 2 | 3)}
               />
-              <button
-                type="button"
-                data-mobile-settings-manage-audit-roles=""
-                onClick={() => {
-                  haptics.impact('light');
-                  setManagerOpen(true);
-                }}
-                className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-accent transition active:opacity-75"
-              >
-                <span>{t('raceAuditorManagePresets')}</span>
-                <ChevronRight size={13} />
-              </button>
             </div>
+            <button
+              type="button"
+              data-mobile-settings-manage-audit-roles=""
+              onClick={() => {
+                haptics.impact('light');
+                setManagerOpen(true);
+              }}
+              className="inline-flex items-center gap-0.5 text-[11px] text-ink-soft transition active:opacity-70"
+            >
+              <span>{t('raceAuditorManagePresets')}</span>
+              <ChevronRight size={12} />
+            </button>
           </div>
+        }
+      >
+        <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+          {renderEmbeddedRoles(['builder'])}
           <RaceRoleConfigList
+            embedded
+            noDividers
+            inlineAuditRole
             roles={activeAuditorSlots}
             values={auditorValues}
             engines={engines}
@@ -321,64 +404,20 @@ export function RaceSettingsPanel({
             rowDataAttr="data-race-role"
             onChangeRole={handleAuditorRoleChange}
           />
-        </div>
-        <SettingGroup className="mt-2.5">
-          <SettingRow label={t('raceEnableCDefault')}>
-            <Toggle
-              checked={race.enableRacerC}
-              ariaLabel={t('raceEnableCDefault')}
-              onChange={(enableRacerC) => commit({ race: { enableRacerC } })}
-            />
-          </SettingRow>
-          <div className="px-4 py-3">
-            <div className="text-[13px] font-medium leading-snug text-ink">{t('raceRepairBudgetDefaultLabel')}</div>
-            <div className="mt-0.5 text-[11px] leading-snug text-ink-faint">{t('raceRepairBudgetDefaultHint')}</div>
-            <NumberRollerPicker
-              className="mt-2.5"
+          <div
+            className="flex items-center justify-between gap-2 px-3 py-2"
+            style={{ borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }}
+          >
+            <span className="text-[12px] text-ink-soft">{t('raceRepairBudgetDefaultLabel')}</span>
+            <RaceRepairRoundStepper
               options={RACE_MAX_REPAIR_OPTIONS}
               value={sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS)}
               onChange={(rounds) => commit({ race: { defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(rounds) } })}
               ariaLabel={t('raceRepairBudgetDefaultLabel')}
               formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
-              itemWidth={locale === 'en' ? 84 : 52}
             />
           </div>
-        </SettingGroup>
-      </Section>
-
-      <Section title={t('raceFirePreJudgeLabel')}>
-        <SettingGroup>
-          <div className="px-4 py-3">
-            <div className="text-[13px] font-medium leading-snug text-ink">{t('racePreJudgeDefaultMode')}</div>
-            <Segmented
-              fullWidth
-              className="mt-2.5 w-full"
-              value={currentMode}
-              options={[
-                { id: 'off', label: t('raceFirePreJudgeOff') },
-                { id: 'suggest', label: t('raceFirePreJudgeSuggest') },
-                { id: 'designate', label: t('raceFirePreJudgeDesignate') },
-                { id: 'auto', label: t('raceFirePreJudgeAuto') },
-              ]}
-              onChange={(mode) => commit({ race: { defaultPreJudgeMode: mode as RemoteRaceDefaults['defaultPreJudgeMode'] } })}
-            />
-          </div>
-          {currentMode === 'designate' && (
-            <SettingRow label={t('raceFireDesignateStrategy')}>
-              <MobileSelect<RemoteRaceAdoptStrategy>
-                title={t('raceFireDesignateStrategy')}
-                value={race.defaultDesignateStrategy ?? 'adoptA'}
-                options={strategyOptions}
-                onChange={(defaultDesignateStrategy) => commit({ race: { defaultDesignateStrategy } })}
-                textOverflow="fade"
-                className="w-full min-w-[170px] max-w-[220px]"
-              />
-            </SettingRow>
-          )}
-        </SettingGroup>
-        {(currentMode === 'suggest' || currentMode === 'auto') && (
-          <div className="mt-2.5">{renderRoleList(['preJudge'])}</div>
-        )}
+        </div>
       </Section>
 
       <MobileAuditRoleManagerSheet

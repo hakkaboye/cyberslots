@@ -10,7 +10,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronRight, CopyPlus, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, CopyPlus, FileText, Flag, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
@@ -24,6 +24,7 @@ import {
 import {
   AUDITOR_ROLES,
   DEFAULT_BUILTIN_AUDIT_PRESET_ID,
+  assignAuditPresetOrdinals,
   resolveEffectiveAuditRolePresets,
   sanitizeAuditorPresetIds,
   type AuditorRole,
@@ -73,6 +74,7 @@ import { Segmented } from './Segmented';
 import { Sheet } from './Sheet';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { useVoiceInput } from '../hooks/useVoiceInput';
+import { useMobileRaceSeedCandidates } from '../hooks/useMobileRaceSeedCandidates';
 import type {
   EngineInfo,
   RemoteRaceAdoptStrategy,
@@ -88,7 +90,9 @@ import { EngineCatalogDegradedNotice } from './EngineCatalogDegradedNotice';
 import { refreshEngineSettingsCatalog, useEngineSettingsCatalogState } from '../hooks/useEngineSettingsCatalog';
 import { PromptTextInsertButton } from './PromptTextInsertButton';
 import { RaceSourcePlanBar } from './RaceSourcePlanBar';
-import { NumberRollerPicker } from './NumberRollerPicker';
+import { RaceHorse } from './RaceHorse';
+import { Toggle } from './SettingRow';
+import { RaceRepairRoundStepper } from './RaceRepairRoundStepper';
 
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
@@ -204,6 +208,18 @@ export default function RaceFireSheet({
   const [sourcePlanExpanded, setSourcePlanExpanded] = useState(false);
   const seedHistory = useMemo(() => raceSeedHistory(historyWindow), [historyWindow]);
   const {
+    prebuiltItems: remoteSeedItems,
+    historyIncomplete,
+    seedInitialLoading,
+  } = useMobileRaceSeedCandidates({
+    open,
+    sessionId,
+    incomplete: seedHistory.incomplete,
+    historyWindow,
+    lang: locale,
+    resyncToken: distillResyncToken,
+  });
+  const {
     withContext,
     setWithContext,
     seedItems,
@@ -218,6 +234,7 @@ export default function RaceFireSheet({
     open,
     sourceMessages: seedHistory.messages,
     gapIndex: seedHistory.gapIndex,
+    prebuiltItems: remoteSeedItems,
     lang: locale,
     prompt,
     userAuthoredPrompt: userPromptForSeed,
@@ -280,7 +297,6 @@ export default function RaceFireSheet({
   }, [distill.userAuthoredPrefix]);
   const distillInvalidateAnchorRef = useRef(distill.invalidateAnchor);
   distillInvalidateAnchorRef.current = distill.invalidateAnchor;
-  const historyIncomplete = seedHistory.incomplete;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [auditManagerOpen, setAuditManagerOpen] = useState(false);
   const [strategyOpen, setStrategyOpen] = useState(false);
@@ -492,13 +508,19 @@ export default function RaceFireSheet({
     });
     return out;
   }, [auditorCtrl.slots, t]);
+  const auditorOrdinals = useMemo(
+    () => assignAuditPresetOrdinals(auditorCtrl.slots.map((s) => s.presetId)),
+    [auditorCtrl.slots],
+  );
   const auditRolePickers = useMemo<Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>>>(() => {
     const out: Partial<Record<RemoteRaceRole, RaceAuditRolePickerConfig>> = {};
-    for (const slot of auditorCtrl.slots) {
+    auditorCtrl.slots.forEach((slot, idx) => {
       const preset = resolvedAuditPresets.find((p) => p.id === slot.presetId) ?? resolvedAuditPresets[0];
+      const baseName = preset?.name ?? slot.presetId;
+      const ord = auditorOrdinals[idx];
       out[slot.role] = {
         value: slot.presetId,
-        label: preset?.name ?? slot.presetId,
+        label: ord ? `${baseName} #${ord}` : baseName,
         options: resolvedAuditPresets.map((p) => ({
           value: p.id,
           label: p.name,
@@ -506,9 +528,9 @@ export default function RaceFireSheet({
         })),
         onChange: (nextPresetId) => auditorCtrl.setPreset(slot.role, nextPresetId),
       };
-    }
+    });
     return out;
-  }, [auditorCtrl, resolvedAuditPresets]);
+  }, [auditorCtrl, auditorOrdinals, resolvedAuditPresets]);
   const degradedEngineIds = useMemo(
     () => [
       ...visibleNonAuditorRoles.map((role) => roles[role]?.engine),
@@ -581,6 +603,7 @@ export default function RaceFireSheet({
       : undefined;
   const hasCwdTarget = Boolean(hostCwd || cloneSource?.cwdGroupId || sessionId);
   const voiceInFlight = sttActive || isVoiceBusy();
+  const sheetLoading = loading || catalogLoading || seedInitialLoading;
   const canFire = launch.canSubmit({
     prompt: voiceInFlight ? '__voice__' : prompt,
     preJudgeMode,
@@ -588,11 +611,11 @@ export default function RaceFireSheet({
     checkedContextCount: checkedTurnIds.length,
     hostChanges,
     hasCwd: hasCwdTarget,
-    busy: sending || loading || catalogLoading,
+    busy: sending || sheetLoading,
   });
 
   const submit = async (forceConcurrentWrite = false): Promise<void> => {
-    if (sending || loading || catalogLoading) return;
+    if (sending || sheetLoading) return;
     let promptText = prompt.trim();
     if (isVoiceBusy()) {
       // 录音中（含收尾冲刷窗口）直接发令：同步结算全部识别文本后组装 payload
@@ -667,7 +690,7 @@ export default function RaceFireSheet({
         ? buildAuditRoleBindingsMap(auditorCtrl.slots, rawAuditPresets, locale)
         : undefined;
       const seedMessages = raceSeedHistory(historyWindow).messages;
-      const hasSeedHistory = seedMessages.length > 0;
+      const hasSeedHistory = seedMessages.length > 0 || seedItems.length > 0;
       const effectiveDesignateCheck =
         launch.showPreJudgeSection && preJudgeMode === 'designate'
           ? launch.convergeDesignateStrategy(validDesignateStrategy)
@@ -760,6 +783,15 @@ export default function RaceFireSheet({
     preJudge: launch.showPreJudgeSection && (preJudgeMode === 'suggest' || preJudgeMode === 'auto'),
   });
 
+  const plannerRoles = visibleNonAuditorRoles.filter((r) => r === 'racerA' || r === 'racerB' || r === 'racerC');
+  const hasJudgeRole = visibleNonAuditorRoles.includes('judge');
+  const hasBuilderRole = visibleNonAuditorRoles.includes('builder');
+  const showPlanSection = plannerRoles.length > 0 || launch.showRacerCToggle;
+  const showReviewJudgeSection = launch.showPreJudgeSection || hasJudgeRole;
+  const showBuildAuditSection = hasBuilderRole || launch.showAuditorSection || launch.showRepairBudgetSection;
+  const sourcePlanLabel =
+    launch.mode === 'build_audit' ? t('raceSourcePlanBuildLabel') : t('raceSourcePlanCritiqueLabel');
+
   return (
     <>
       <Sheet
@@ -785,8 +817,9 @@ export default function RaceFireSheet({
             WebkitBackdropFilter: 'blur(20px)',
           }}
         >
-          <span className="text-[16px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
-            🏇 {t('raceFireTitle')}
+          <span className="inline-flex items-center gap-2 text-[16px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
+            <RaceHorse size={18} className="shrink-0 text-accent" />
+            <span>{t('raceFireTitle')}</span>
           </span>
           <button
             type="button"
@@ -798,8 +831,8 @@ export default function RaceFireSheet({
             <X size={17} />
           </button>
         </div>
-          <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
-          {loading || catalogLoading ? (
+          <div className="relative min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-1">
+          {sheetLoading ? (
             <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2">
               <div className="hero-in">
                 <BrandHero size={56} />
@@ -842,7 +875,6 @@ export default function RaceFireSheet({
               data-testid="mobile-race-fire-cwd-notice"
               className="mb-3 flex items-start gap-2 rounded-xl px-3 py-2 text-[11.5px]"
               style={{
-                border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
                 background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
                 color: 'var(--ink-soft)',
               }}
@@ -851,8 +883,12 @@ export default function RaceFireSheet({
               <span>{t('raceCwdActiveNotice', { n: sameCwdRaces.length })}</span>
             </div>
           )}
-          {/* 提示词输入区域 + 语音转写 */}
-          <div className="relative">
+
+          {/* 一体化输入卡：正文 + 底部合一工具条（图片 / 文件 / 提示词 / 提炼需求胶囊 / 语音） */}
+          <div
+            className="relative rounded-2xl"
+            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+          >
             <VoiceInputOverlay
               active={sttActive}
               ready={sttReady}
@@ -872,7 +908,7 @@ export default function RaceFireSheet({
               onSelect={(e) => recordSelection(e.currentTarget)}
               onClick={(e) => recordSelection(e.currentTarget)}
               onKeyUp={(e) => recordSelection(e.currentTarget)}
-              rows={4}
+              rows={3}
               placeholder={
                 launch.mode === 'plan_only'
                   ? t('racePromptPlaceholderPlanOnly')
@@ -882,162 +918,133 @@ export default function RaceFireSheet({
                       ? t('racePromptPlaceholderAuditRepair')
                       : t('raceFirePromptPlaceholder')
               }
-              className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 pr-10 text-[13px] outline-none"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+              className="no-scrollbar min-h-[78px] w-full resize-none bg-transparent px-3.5 pb-1.5 pt-3 text-[13.5px] leading-relaxed outline-none"
+              style={{ color: 'var(--ink)' }}
             />
-            {settings?.stt?.enabled !== false && (
-              <button
-                type="button"
-                onClick={toggleVoiceInput}
-                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                aria-pressed={sttActive}
-                className={`absolute bottom-2.5 right-2 flex h-7 w-7 items-center justify-center rounded-full transition-all duration-150 active:scale-90 ${
-                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
-                }`}
-                style={{
-                  background: sttActive ? 'var(--err)' : 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
-                  boxShadow: sttActive ? '0 0 12px rgba(220, 38, 38, 0.4)' : 'none',
-                }}
-              >
-                {sttActive ? <Square size={11} fill="currentColor" /> : <Mic size={14} />}
-              </button>
+            {/* 附件预览条（紧贴输入框内） */}
+            {(images.length > 0 || docs.length > 0) && (
+              <div className="space-y-1.5 px-3 pb-1">
+                {images.length > 0 && (
+                  <div className="flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
+                    {images.map((im) => (
+                      <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
+                        <img src={im.previewUrl} alt="" className="h-14 w-14 rounded-lg object-cover" style={{ border: '1px solid var(--line)' }} />
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (im.previewUrl.startsWith('blob:')) {
+                              try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                            }
+                            setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
+                          }}
+                          className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
+                          style={{ background: 'var(--err)' }}
+                          aria-label={t('removeImage')}
+                        >
+                          <X size={10} strokeWidth={2.5} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {docs.length > 0 && (
+                  <div className="flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
+                    {docs.map((doc) => (
+                      <AttachmentChip
+                        key={doc.key}
+                        name={doc.name}
+                        mime={doc.mime}
+                        size={doc.size}
+                        compact
+                        onRemove={() => setDocs((prev) => prev.filter((item) => item.key !== doc.key))}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
             )}
-          </div>
-          <div className="mt-1.5 flex items-center">
-            <PromptTextInsertButton
-              value={prompt}
-              targetRef={promptInputRef}
-              onChange={distill.handlePromptChange}
-              onToast={showToast}
-              disabled={sending || sttActive || isVoiceBusy()}
-            />
-          </div>
-          {sessionId && (
-            <div className="mt-2">
-              <RaceDistillReceipt
-                status={distill.status}
-                showTrigger={!launch.hasSourcePlan && checkedTurnIds.length > 0}
-                hasPendingOffer={Boolean(distill.pendingOffer)}
-                canUndo={distill.canUndo}
-                confirmRedistillPending={distill.confirmRedistillPending}
-                pendingConfirmCount={distill.pendingConfirmCount}
-                error={distill.error}
-                disabled={sending || sttActive || isVoiceBusy()}
-                onStart={() => void distill.startDistill()}
-                onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
-                onDismissConfirmRedistill={distill.dismissConfirmRedistill}
-                onCancel={() => void distill.cancelDistill()}
-                onUndo={distill.undoDistill}
-                onApplyOffer={distill.applyOffer}
-                onDismissOffer={distill.dismissOffer}
-                onJumpPendingConfirm={
-                  distill.pendingConfirmRange
-                    ? () => {
-                        const range = distill.pendingConfirmRange;
-                        const el = promptInputRef.current;
-                        if (!range || !el) return;
-                        el.focus();
-                        try {
-                          el.setSelectionRange(range.start, range.end);
-                          const ratio = range.start / Math.max(1, el.value.length);
-                          el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
-                        } catch {
-                          /* ignore */
-                        }
-                      }
-                    : undefined
-                }
-              />
-            </div>
-          )}
-          {cloneSource && (
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              <span>{t('raceClonePrefillHint')}</span>
-              {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    distill.invalidateAnchor();
-                    setPrompt(cloneSource.prompt);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition active:scale-95"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
-                >
-                  <CopyPlus size={11} />
-                  <span>{t('raceCloneFillLastPrompt')}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {launch.showSourcePlanInput && (
-            <div className="mt-2.5 space-y-1.5">
-              {launch.hasSourcePlan && (
-                <RaceSourcePlanBar
-                  label={
-                    launch.mode === 'build_audit'
-                      ? t('raceSourcePlanBuildLabel')
-                      : t('raceSourcePlanCritiqueLabel')
-                  }
-                  summary={`${launch.sourcePlan.trim().slice(0, 40)}${launch.sourcePlan.trim().length > 40 ? '…' : ''}`}
-                  expanded={sourcePlanExpanded}
-                  body={launch.sourcePlan}
-                  onToggleExpand={() => setSourcePlanExpanded((v) => !v)}
-                  onRemove={() => launch.setSourcePlan('')}
-                />
-              )}
-              {(!launch.hasSourcePlan || sourcePlanExpanded) && (
-                <div>
-                  {!launch.hasSourcePlan && (
-                    <div className="mb-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-                      {launch.mode === 'build_audit'
-                        ? t('raceSourcePlanBuildLabel')
-                        : t('raceSourcePlanCritiqueLabel')}
-                    </div>
-                  )}
-                  <textarea
-                    data-testid="mobile-race-fire-source-plan"
-                    value={launch.sourcePlan}
-                    onChange={(e) => launch.setSourcePlan(e.target.value)}
-                    rows={4}
-                    placeholder={
-                      launch.mode === 'build_audit'
-                        ? t('raceSourcePlanBuildPlaceholder')
-                        : t('raceSourcePlanPlaceholder')
-                    }
-                    className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[12.5px] outline-none"
-                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 任务附件：图片（压缩 + 收图选手额度）与非图片文档（不压缩，共享策略白名单） */}
-          <div className="mt-3">
-            <div className="mb-1.5 flex items-center justify-between text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              <span>{t('raceFireAttachments')}</span>
-              <div className="flex items-center gap-1">
+            <div className="flex items-center justify-between gap-1 px-2 pb-2 pt-1">
+              <div className="flex min-w-0 flex-wrap items-center gap-0.5">
                 <button
                   type="button"
                   onClick={() => triggerImagePicker(fileRef.current)}
-                  className="flex items-center gap-1 rounded-md px-2 py-0.5"
-                  style={{ color: 'var(--accent)' }}
+                  aria-label={t('raceFireAddImage')}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition active:scale-90 active:bg-bg-hover active:text-ink"
                 >
-                  <ImagePlus size={12} /> {t('raceFireAddImage')}
+                  <ImagePlus size={15} />
                 </button>
                 <button
                   type="button"
                   onClick={() => triggerDocumentPicker(docRef.current)}
-                  className="flex items-center gap-1 rounded-md px-2 py-0.5"
-                  style={{ color: 'var(--accent)' }}
+                  aria-label={t('raceFireAddFile')}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition active:scale-90 active:bg-bg-hover active:text-ink"
                 >
-                  <Paperclip size={12} /> {t('raceFireAddFile')}
+                  <Paperclip size={15} />
                 </button>
+                <PromptTextInsertButton
+                  value={prompt}
+                  targetRef={promptInputRef}
+                  onChange={distill.handlePromptChange}
+                  onToast={showToast}
+                  disabled={sending || sttActive || isVoiceBusy()}
+                />
+                {sessionId && (
+                  <RaceDistillReceipt
+                    status={distill.status}
+                    showTrigger={!launch.hasSourcePlan && checkedTurnIds.length > 0}
+                    hasPendingOffer={Boolean(distill.pendingOffer)}
+                    canUndo={distill.canUndo}
+                    confirmRedistillPending={distill.confirmRedistillPending}
+                    pendingConfirmCount={distill.pendingConfirmCount}
+                    error={distill.error}
+                    disabled={sending || sttActive || isVoiceBusy()}
+                    onStart={() => void distill.startDistill()}
+                    onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
+                    onDismissConfirmRedistill={distill.dismissConfirmRedistill}
+                    onCancel={() => void distill.cancelDistill()}
+                    onUndo={distill.undoDistill}
+                    onApplyOffer={distill.applyOffer}
+                    onDismissOffer={distill.dismissOffer}
+                    onJumpPendingConfirm={
+                      distill.pendingConfirmRange
+                        ? () => {
+                            const range = distill.pendingConfirmRange;
+                            const el = promptInputRef.current;
+                            if (!range || !el) return;
+                            el.focus();
+                            try {
+                              el.setSelectionRange(range.start, range.end);
+                              const ratio = range.start / Math.max(1, el.value.length);
+                              el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
+                            } catch {
+                              /* ignore */
+                            }
+                          }
+                        : undefined
+                    }
+                  />
+                )}
               </div>
+              {settings?.stt?.enabled !== false && (
+                <button
+                  type="button"
+                  onClick={toggleVoiceInput}
+                  aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                  aria-pressed={sttActive}
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-150 active:scale-90 ${
+                    sttActive ? 'voice-recording-active text-white' : 'bg-bg-hover/85 text-ink-soft'
+                  }`}
+                  style={{
+                    background: sttActive ? 'var(--err)' : undefined,
+                    boxShadow: sttActive ? '0 0 12px rgba(220, 38, 38, 0.4)' : 'none',
+                  }}
+                >
+                  {sttActive ? <Square size={11} fill="currentColor" /> : <Mic size={14} />}
+                </button>
+              )}
             </div>
-            {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
-                屏幕外 input；相册/文件两通道同一派发纪律，契约 358）。 */}
+            {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202 / 358） */}
             <HiddenAttachmentInput
               inputRef={fileRef}
               accept="image/*"
@@ -1052,47 +1059,86 @@ export default function RaceFireSheet({
                 })
               }
             />
-            {images.length > 0 && (
-              <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
-                {images.map((im) => (
-                  <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
-                    <img src={im.previewUrl} alt="" className="h-14 w-14 rounded-lg object-cover" style={{ border: '1px solid var(--line)' }} />
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (im.previewUrl.startsWith('blob:')) {
-                          try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
-                        }
-                        setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
-                      }}
-                      className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
-                      style={{ background: 'var(--err)' }}
-                      aria-label={t('removeImage')}
-                    >
-                      <X size={10} strokeWidth={2.5} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            {docs.length > 0 && (
-              <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
-                {docs.map((doc) => (
-                  <AttachmentChip
-                    key={doc.key}
-                    name={doc.name}
-                    mime={doc.mime}
-                    size={doc.size}
-                    compact
-                    onRemove={() => setDocs((prev) => prev.filter((item) => item.key !== doc.key))}
-                  />
-                ))}
-              </div>
-            )}
           </div>
 
-          {/* 摘录：全 4 模式按需展示（有宿主消息时出现；收件人随模式动态切换） */}
+          {cloneSource && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              <span>{t('raceClonePrefillHint')}</span>
+              {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    distill.invalidateAnchor();
+                    setPrompt(cloneSource.prompt);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-bg-panel/80 px-2.5 py-0.5 text-[11px] font-medium text-ink-soft transition active:scale-95"
+                >
+                  <CopyPlus size={11} />
+                  <span>{t('raceCloneFillLastPrompt')}</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 独立可选方案区（无左侧黄条，空态收成单行入口） */}
+          {launch.showSourcePlanInput && (
+            <div className="mt-2.5 space-y-1.5">
+              {launch.hasSourcePlan ? (
+                <RaceSourcePlanBar
+                  label={sourcePlanLabel}
+                  summary={`${launch.sourcePlan.trim().slice(0, 40)}${launch.sourcePlan.trim().length > 40 ? '…' : ''}`}
+                  expanded={sourcePlanExpanded}
+                  body={launch.sourcePlan}
+                  onToggleExpand={() => setSourcePlanExpanded((v) => !v)}
+                  onRemove={() => {
+                    launch.setSourcePlan('');
+                    setSourcePlanExpanded(false);
+                  }}
+                />
+              ) : !sourcePlanExpanded ? (
+                <button
+                  type="button"
+                  data-testid="mobile-race-fire-source-plan-toggle"
+                  onClick={() => setSourcePlanExpanded(true)}
+                  className="flex h-10 w-full items-center gap-2 rounded-2xl bg-bg-panel/75 px-3 text-left text-[12px] text-ink-soft transition active:bg-bg-hover"
+                >
+                  <FileText size={14} className="shrink-0 text-ink-faint" />
+                  <span className="min-w-0 flex-1 truncate">{sourcePlanLabel}</span>
+                  <span className="shrink-0 text-[11px] text-ink-faint">+ {t('raceSourcePlanPasteBtn')}</span>
+                </button>
+              ) : null}
+              {sourcePlanExpanded && (
+                <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+                  {!launch.hasSourcePlan && (
+                    <div className="flex items-center justify-between gap-2 px-3 pt-2 text-[11.5px] text-ink-soft">
+                      <span className="truncate font-medium">{sourcePlanLabel}</span>
+                      <button
+                        type="button"
+                        onClick={() => setSourcePlanExpanded(false)}
+                        className="shrink-0 text-[11px] text-ink-faint"
+                      >
+                        {t('raceSourcePlanCollapse')}
+                      </button>
+                    </div>
+                  )}
+                  <textarea
+                    data-testid="mobile-race-fire-source-plan"
+                    value={launch.sourcePlan}
+                    onChange={(e) => launch.setSourcePlan(e.target.value)}
+                    rows={4}
+                    placeholder={
+                      launch.mode === 'build_audit'
+                        ? t('raceSourcePlanBuildPlaceholder')
+                        : t('raceSourcePlanPlaceholder')
+                    }
+                    className="no-scrollbar w-full resize-none bg-transparent px-3 py-2 font-mono text-[12px] leading-relaxed text-ink outline-none placeholder:text-ink-faint"
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 摘录：全 4 模式按需展示 */}
           <MobileContextSeedEditor
             items={seedItems}
             enabled={withContext}
@@ -1113,184 +1159,256 @@ export default function RaceFireSheet({
             onToggleAssistant={handleToggleSeedAssistant}
           />
 
-          {/* 角色配置（仅展示当前模式参与的角色） */}
-          {visibleNonAuditorRoles.length > 0 && (
-          <div className="mt-3">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceFireRoles')}</span>
+          {/* 阶段 1：规划竞速（单行四列，去行间线） */}
+          {showPlanSection && (
+          <div className="mt-3.5">
+            <div className="mb-1.5 flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold tracking-wide text-ink-faint">
+                {t('raceStagePlanGroup')}
+              </span>
               {launch.showRacerCToggle && (
-              <label className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-                <input
-                  type="checkbox"
-                  checked={racerC}
-                  onChange={(e) => {
-                    setRacerC(e.target.checked);
-                  }}
-                />
-                {t('raceFireRacerC')}
-              </label>
+                <div className="flex items-center gap-2 text-[11.5px] text-ink-soft">
+                  <span>{t('raceRacerCShortToggle')}</span>
+                  <Toggle
+                    checked={racerC}
+                    ariaLabel={t('raceFireRacerC')}
+                    onChange={setRacerC}
+                  />
+                </div>
               )}
             </div>
-            <RaceRoleConfigList
-              roles={visibleNonAuditorRoles}
-              values={roles}
-              engines={engines}
-              catalog={catalog}
-              engineDefaults={settings?.engineDefaults}
-              allowEmptyDefault={false}
-              showAgentPreset
-              active={open && !auditManagerOpen}
-              onPickerOpenChange={setRolePickerOpen}
-              onChangeRole={(role, patch) =>
-                setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
-              }
-            />
-          </div>
-          )}
-
-          {/* 审计人数与多角色预设（仅参与审计的模式展示） */}
-          {launch.showAuditorSection && (
-          <div className="mt-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {t('raceAuditorCountLabel')}
-              </span>
-              <button
-                type="button"
-                data-mobile-fire-manage-audit-roles=""
-                onClick={() => setAuditManagerOpen(true)}
-                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-accent transition active:opacity-75"
-              >
-                <span>{t('raceAuditorManagePresets')}</span>
-                <ChevronRight size={12} />
-              </button>
-            </div>
-            <Segmented
-              fullWidth
-              className="mb-2 w-full"
-              value={String(auditorCtrl.count)}
-              options={[1, 2, 3].map((n) => ({
-                id: String(n),
-                label: t('raceAuditorCountOption', { n }),
-              }))}
-              onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
-            />
-            <RaceRoleConfigList
-              roles={auditorCtrl.slots.map((s) => s.role)}
-              values={auditorSlotValues}
-              engines={engines}
-              catalog={catalog}
-              engineDefaults={settings?.engineDefaults}
-              allowEmptyDefault={false}
-              showAgentPreset
-              active={open && !auditManagerOpen}
-              roleLabelOverrides={auditorLabelOverrides}
-              auditRolePicker={auditRolePickers}
-              onPickerOpenChange={setRolePickerOpen}
-              onChangeRole={(role, patch) => {
-                const slot = auditorCtrl.slots.find((s) => s.role === role);
-                if (!slot) return;
-                const nextEngine = (patch.engine ?? slot.engine) as import('@shared/types').EngineId;
-                const nextModelId =
-                  patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
-                const nextEffort =
-                  patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
-                auditorCtrl.patchConfig(role as AuditorRole, {
-                  engine: nextEngine,
-                  modelId: nextModelId,
-                  effort: nextEffort,
-                });
-              }}
-            />
-          </div>
-          )}
-
-          {/* 最大修复轮次 */}
-          {launch.showRepairBudgetSection && (
-          <div className="mt-3">
-            <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceRepairBudgetLabel')}</span>
-            <NumberRollerPicker
-              className="mt-1.5"
-              options={RACE_MAX_REPAIR_OPTIONS}
-              value={maxRepairRounds}
-              onChange={(rounds) => setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds))}
-              ariaLabel={t('raceRepairBudgetLabel')}
-              formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
-              itemWidth={locale === 'en' ? 84 : 52}
-            />
-          </div>
-          )}
-
-          {/* AI 初审 */}
-          {launch.showPreJudgeSection && (
-          <div className="mt-3">
-            <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceFirePreJudgeLabel')}</span>
-            <Segmented
-              fullWidth
-              className="mt-1.5 w-full"
-              value={preJudgeMode}
-              options={(['off', 'suggest', 'designate', 'auto'] as RemoteRacePreJudgeMode[]).map((mode) => ({
-                id: mode,
-                label: t(`raceFirePreJudge${mode[0].toUpperCase()}${mode.slice(1)}` as never),
-              }))}
-              onChange={(mode) => {
-                const nextMode = mode as RemoteRacePreJudgeMode;
-                setPreJudgeMode(nextMode);
-                if (nextMode === 'designate') {
-                  setDesignateStrategy((cur) => {
-                    const check = launch.convergeDesignateStrategy(
-                      (cur || undefined) as import('@shared/race').RaceAdoptStrategy | undefined,
-                    );
-                    return check.status === 'valid' ? check.strategy : '';
-                  });
+            {plannerRoles.length > 0 && (
+              <RaceRoleConfigList
+                noDividers
+                roles={plannerRoles}
+                values={roles}
+                engines={engines}
+                catalog={catalog}
+                engineDefaults={settings?.engineDefaults}
+                allowEmptyDefault={false}
+                showAgentPreset
+                active={open && !auditManagerOpen}
+                onPickerOpenChange={setRolePickerOpen}
+                onChangeRole={(role, patch) =>
+                  setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
                 }
-              }}
-            />
-            {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
-              <div className="mt-2">
+              />
+            )}
+          </div>
+          )}
+
+          {/* 阶段 2：初审与定稿（AI 初审与采纳策略紧邻在裁判前，一体化分组卡） */}
+          {showReviewJudgeSection && (
+          <div className="mt-3.5">
+            <div className="mb-1.5 px-1 text-[11px] font-semibold tracking-wide text-ink-faint">
+              {t('raceStageJudgeGroup')}
+            </div>
+            <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+              {launch.showPreJudgeSection && (
+                <div className="space-y-2 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[12px] text-ink-soft">{t('raceFirePreJudgeLabel')}</span>
+                    <Segmented
+                      size="sm"
+                      value={preJudgeMode}
+                      options={(['off', 'suggest', 'designate', 'auto'] as RemoteRacePreJudgeMode[]).map((mode) => ({
+                        id: mode,
+                        label: t(`raceFirePreJudge${mode[0].toUpperCase()}${mode.slice(1)}` as never),
+                      }))}
+                      onChange={(mode) => {
+                        const nextMode = mode as RemoteRacePreJudgeMode;
+                        setPreJudgeMode(nextMode);
+                        if (nextMode === 'designate') {
+                          setDesignateStrategy((cur) => {
+                            const check = launch.convergeDesignateStrategy(
+                              (cur || undefined) as import('@shared/race').RaceAdoptStrategy | undefined,
+                            );
+                            return check.status === 'valid' ? check.strategy : '';
+                          });
+                        }
+                      }}
+                    />
+                  </div>
+                  {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
+                    <div className="-mx-3">
+                      <RaceRoleConfigList
+                        embedded
+                        noDividers
+                        roles={['preJudge']}
+                        values={roles}
+                        engines={engines}
+                        catalog={catalog}
+                        engineDefaults={settings?.engineDefaults}
+                        allowEmptyDefault={false}
+                        showAgentPreset
+                        active={open}
+                        onPickerOpenChange={setRolePickerOpen}
+                        onChangeRole={(role, patch) =>
+                          setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
+                        }
+                      />
+                    </div>
+                  )}
+                  {preJudgeMode === 'designate' && (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        onClick={() => setStrategyOpen(true)}
+                        className="flex w-full items-center justify-between gap-2 py-0.5 text-[12px] transition active:opacity-70"
+                        style={{ color: 'var(--ink-soft)' }}
+                      >
+                        <span className="shrink-0">{t('raceFireDesignateStrategy')}</span>
+                        <span className="inline-flex min-w-0 items-center gap-0.5 font-normal">
+                          <span
+                            className="truncate"
+                            style={{ color: validDesignateStrategy ? 'var(--ink)' : 'var(--warn)' }}
+                          >
+                            {validDesignateStrategy
+                              ? (adoptOptions.find((o) => o.value === validDesignateStrategy)?.label ?? validDesignateStrategy)
+                              : t('raceDesignateNeedsReselect')}
+                          </span>
+                          <ChevronDown size={12} className="shrink-0 text-ink-faint" />
+                        </span>
+                      </button>
+                      <textarea
+                        value={designateComment}
+                        onChange={(e) => setDesignateComment(e.target.value)}
+                        rows={1}
+                        placeholder={t('raceFireDesignateCommentPlaceholder')}
+                        className="no-scrollbar min-h-[34px] w-full resize-none rounded-xl bg-bg-input/65 px-3 py-2 text-[12px] text-ink outline-none transition placeholder:text-ink-faint focus:ring-1 focus:ring-accent/40"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+              {hasJudgeRole && (
+                <div style={launch.showPreJudgeSection ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}>
+                  <RaceRoleConfigList
+                    embedded
+                    noDividers
+                    roles={['judge']}
+                    values={roles}
+                    engines={engines}
+                    catalog={catalog}
+                    engineDefaults={settings?.engineDefaults}
+                    allowEmptyDefault={false}
+                    showAgentPreset
+                    active={open && !auditManagerOpen}
+                    onPickerOpenChange={setRolePickerOpen}
+                    onChangeRole={(role, patch) =>
+                      setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
+                    }
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+          )}
+
+          {/* 阶段 3：执行与审计（单行四列直显职责名、无灰胶囊、无黄字、底部完整 6 字「最大修复轮次」） */}
+          {showBuildAuditSection && (
+          <div className="mt-3.5">
+            <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-semibold tracking-wide text-ink-faint">
+                {t('raceStageBuildAuditGroup')}
+              </span>
+              {launch.showAuditorSection && (
+                <div className="flex shrink-0 items-center gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[11px] text-ink-faint">{t('raceAuditorGroupShort')}</span>
+                    <Segmented
+                      size="sm"
+                      value={String(auditorCtrl.count)}
+                      options={[1, 2, 3].map((n) => ({
+                        id: String(n),
+                        label: t('raceAuditorCountOption', { n }),
+                      }))}
+                      onChange={(id) => auditorCtrl.setCount(Number(id) as 1 | 2 | 3)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    data-mobile-fire-manage-audit-roles=""
+                    onClick={() => setAuditManagerOpen(true)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-ink-soft transition active:opacity-70"
+                  >
+                    <span>{t('raceAuditorManagePresets')}</span>
+                    <ChevronRight size={12} />
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="overflow-hidden rounded-2xl bg-bg-panel/75">
+              {hasBuilderRole && (
                 <RaceRoleConfigList
-                  roles={['preJudge']}
+                  embedded
+                  noDividers
+                  roles={['builder']}
                   values={roles}
                   engines={engines}
                   catalog={catalog}
                   engineDefaults={settings?.engineDefaults}
                   allowEmptyDefault={false}
                   showAgentPreset
-                  active={open}
+                  active={open && !auditManagerOpen}
                   onPickerOpenChange={setRolePickerOpen}
                   onChangeRole={(role, patch) =>
                     setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
                   }
                 />
-              </div>
-            )}
-            {preJudgeMode === 'designate' && (
-              <div className="mt-2 space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setStrategyOpen(true)}
-                  className="flex w-full items-center justify-between rounded-xl bg-bg-panel/75 px-3 py-2 text-[12px] transition active:bg-bg-hover"
-                  style={{ color: 'var(--ink-soft)' }}
-                >
-                  <span>{t('raceFireDesignateStrategy')}</span>
-                  <span
-                    className="font-medium"
-                    style={{ color: validDesignateStrategy ? 'var(--ink)' : 'var(--warn)' }}
-                  >
-                    {validDesignateStrategy
-                      ? (adoptOptions.find((o) => o.value === validDesignateStrategy)?.label ?? validDesignateStrategy)
-                      : t('raceDesignateNeedsReselect')}
-                  </span>
-                </button>
-                <textarea
-                  value={designateComment}
-                  onChange={(e) => setDesignateComment(e.target.value)}
-                  rows={2}
-                  placeholder={t('raceFireDesignateCommentPlaceholder')}
-                  className="no-scrollbar w-full resize-none rounded-xl bg-bg-panel/75 px-3 py-2 text-[12px] text-ink outline-none transition placeholder:text-ink-faint focus:ring-1 focus:ring-accent/40"
+              )}
+              {launch.showAuditorSection && (
+                <RaceRoleConfigList
+                  embedded
+                  noDividers
+                  inlineAuditRole
+                  roles={auditorCtrl.slots.map((s) => s.role)}
+                  values={auditorSlotValues}
+                  engines={engines}
+                  catalog={catalog}
+                  engineDefaults={settings?.engineDefaults}
+                  allowEmptyDefault={false}
+                  showAgentPreset
+                  active={open && !auditManagerOpen}
+                  roleLabelOverrides={auditorLabelOverrides}
+                  auditRolePicker={auditRolePickers}
+                  onPickerOpenChange={setRolePickerOpen}
+                  onChangeRole={(role, patch) => {
+                    const slot = auditorCtrl.slots.find((s) => s.role === role);
+                    if (!slot) return;
+                    const nextEngine = (patch.engine ?? slot.engine) as import('@shared/types').EngineId;
+                    const nextModelId =
+                      patch.modelId !== undefined ? patch.modelId : nextEngine === slot.engine ? slot.modelId : '';
+                    const nextEffort =
+                      patch.effort !== undefined ? patch.effort : nextEngine === slot.engine ? slot.effort : '';
+                    auditorCtrl.patchConfig(role as AuditorRole, {
+                      engine: nextEngine,
+                      modelId: nextModelId,
+                      effort: nextEffort,
+                    });
+                  }}
                 />
-              </div>
-            )}
+              )}
+              {launch.showRepairBudgetSection && (
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-2"
+                  style={
+                    hasBuilderRole || launch.showAuditorSection
+                      ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }
+                      : undefined
+                  }
+                >
+                  <span className="text-[12px] text-ink-soft">{t('raceRepairBudgetLabel')}</span>
+                  <RaceRepairRoundStepper
+                    options={RACE_MAX_REPAIR_OPTIONS}
+                    value={maxRepairRounds}
+                    onChange={(rounds) => setMaxRepairRounds(sanitizeRaceMaxRepairRounds(rounds))}
+                    ariaLabel={t('raceRepairBudgetLabel')}
+                    formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
+                  />
+                </div>
+              )}
+            </div>
           </div>
           )}
 
@@ -1304,15 +1422,15 @@ export default function RaceFireSheet({
             </div>
           )}
 
-          <div className="mt-3 space-y-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-            <div>· {t('raceFireAutoTrust')}</div>
+          <div className="mt-3 px-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+            · {t('raceFireAutoTrust')}
           </div>
             </>
           )}
         </div>
 
         <div
-          className="shrink-0 px-4 pb-3 pt-2"
+          className="shrink-0 px-4 pb-3.5 pt-2"
           style={{
             background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
             backdropFilter: 'blur(20px)',
@@ -1323,10 +1441,12 @@ export default function RaceFireSheet({
             type="button"
             disabled={!canFire}
             onClick={() => void submit()}
-            className="flex h-9 w-full items-center justify-center rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-50"
-            style={{ background: 'var(--accent)' }}
+            className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13.5px] font-semibold transition active:scale-[0.99] ${
+              canFire ? 'bg-accent text-white shadow-sm' : 'bg-bg-panel text-ink-faint'
+            }`}
           >
-            {loading || catalogLoading ? t('loading') : sending ? t('raceFireFiring') : t('raceFireSubmit')}
+            {!sheetLoading && !sending && <Flag size={13} />}
+            <span>{sheetLoading ? t('loading') : sending ? t('raceFireFiring') : t('raceFireSubmit')}</span>
           </button>
         </div>
       </Sheet>

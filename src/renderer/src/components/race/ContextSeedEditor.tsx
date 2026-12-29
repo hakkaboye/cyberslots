@@ -26,6 +26,7 @@ import {
   type SeedLang,
 } from '@shared/raceSeed';
 import { raceRoleKey, useT, type MsgKey } from '../../i18n';
+import { Toggle } from '../SettingRow';
 import { Tip } from '../Tip';
 
 /** 非正式要求的原因标签（normal 不展示，保持列表干净）。 */
@@ -69,6 +70,8 @@ interface Props {
   onToggleAll: (checked: boolean) => void;
   /** 单独开关某一轮的助手分析（仅 conversation 模式序列化时生效）。 */
   onToggleAssistant?: (id: string) => void;
+  /** 嵌入式底座态（挂在发令台左栏底部时去外框圆角，仅留顶部分隔线）。 */
+  embedded?: boolean;
 }
 
 export default function ContextSeedEditor({
@@ -83,6 +86,7 @@ export default function ContextSeedEditor({
   onEdit,
   onToggleAll,
   onToggleAssistant,
+  embedded = false,
 }: Props): JSX.Element {
   const t = useT();
   const [expanded, setExpanded] = useState(false);
@@ -113,39 +117,56 @@ export default function ContextSeedEditor({
   );
 
   return (
-    <div className="mt-2 rounded-xl border border-line bg-bg-panel/50">
-      <div className="flex items-center gap-2 px-2.5 py-2">
-        <label className="flex cursor-pointer select-none items-center gap-2 text-[12px] text-ink-soft">
-          <input type="checkbox" checked={enabled} onChange={(e) => onToggleEnabled(e.target.checked)} />
-          {t('raceWithContext')}
-        </label>
+    <div
+      className={
+        embedded
+          ? 'border-t border-line/50 bg-bg-panel/20'
+          : 'mt-2 rounded-xl border border-line bg-bg-panel/50'
+      }
+    >
+      <div className={`flex items-center gap-2 ${embedded ? 'px-5 pt-3 pb-2' : 'px-2.5 py-2'}`}>
+        <div className="flex min-w-0 items-center gap-2 text-[12px] font-medium text-ink">
+          <Toggle
+            checked={enabled}
+            ariaLabel={t('raceWithContext')}
+            onChange={onToggleEnabled}
+          />
+          <button
+            type="button"
+            onClick={() => onToggleEnabled(!enabled)}
+            className="cursor-pointer select-none truncate text-left transition-colors hover:text-ink"
+          >
+            {t('raceWithContext')}
+          </button>
+        </div>
         <Tip content={tip} maxWidth={320}>
-          <span className="flex items-center text-ink-faint transition hover:text-ink">
+          <span className="flex shrink-0 items-center text-ink-faint transition hover:text-ink">
             <CircleHelp size={13} />
           </span>
         </Tip>
-        <span className="text-[11px] text-ink-faint">
-          {t('raceSeedCount', { n: String(checkedCount), total: String(items.length) })}
-          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: String(chars) })}` : ''}
-        </span>
         <Tip content={t('raceSeedExpand')}>
           <button
             type="button"
             aria-label={t('raceSeedExpand')}
             onClick={() => setExpanded((v) => !v)}
-            className="ml-auto flex items-center justify-center rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="ml-auto flex shrink-0 items-center justify-center rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <ChevronDown size={14} className={`transition-transform ${expanded ? 'rotate-180' : ''}`} />
           </button>
         </Tip>
       </div>
 
-      {/* 双模式分段：必须在块头下方（块头第一行保持「唯一展开钮」的既有结构），
-          且只在宿主轮次真的带回了助手产出时出现。 */}
-      {hasAssistantContext && (
-        <div className="px-2.5 pb-2">
+      <div className={`flex flex-wrap items-center justify-between gap-2 ${embedded ? 'px-5 pb-3' : 'px-2.5 pb-2'}`}>
+        <span className="text-[11px] tabular-nums text-ink-faint">
+          {t('raceSeedCount', { n: String(checkedCount), total: String(items.length) })}
+          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: String(chars) })}` : ''}
+        </span>
+        {hasAssistantContext && (
           <Tip content={t('raceContextModeHint')} maxWidth={320}>
-            <div className="seg-track flex items-center gap-1 rounded-lg border border-line bg-bg-panel p-0.5">
+            <div
+              data-surface-role="segmented"
+              className="seg-track inline-flex items-center gap-0.5 rounded-[9px] border border-line/60 p-0.5"
+            >
               {(
                 [
                   ['user-only', 'raceContextModeUserOnly'],
@@ -161,8 +182,8 @@ export default function ContextSeedEditor({
                     aria-pressed={active}
                     disabled={!enabled || !onModeChange}
                     onClick={() => onModeChange?.(id)}
-                    className={`flex-1 whitespace-nowrap rounded-md px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                      active ? 'seg-pill bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft enabled:hover:text-ink'
+                    className={`whitespace-nowrap rounded-[6.5px] px-2 py-0.5 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      active ? 'seg-pill font-semibold text-ink' : 'text-ink-soft enabled:hover:text-ink'
                     }`}
                   >
                     {t(key)}
@@ -171,11 +192,11 @@ export default function ContextSeedEditor({
               })}
             </div>
           </Tip>
-        </div>
-      )}
+        )}
+      </div>
 
       {expanded && (
-        <div className="border-t border-line px-2.5 py-2">
+        <div className={`border-t border-line/50 py-2 ${embedded ? 'px-5' : 'px-2.5'}`}>
           <div className="mb-1 flex items-center gap-3 text-[11px] text-ink-faint">
             <button onClick={() => onToggleAll(true)} className="transition hover:text-ink">
               {t('raceSeedSelectAll')}
@@ -191,7 +212,7 @@ export default function ContextSeedEditor({
                 <input
                   type="checkbox"
                   aria-label={it.text.slice(0, 60) || t('raceWithContext')}
-                  className="mt-1.5"
+                  className="mt-1 h-3.5 w-3.5 shrink-0 appearance-none rounded-[4.5px] border border-line/80 bg-bg-input transition checked:border-accent checked:bg-accent checked:bg-[url('data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%222.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20d%3D%22M3.5%208.2l3%203%206-6.2%22%2F%3E%3C%2Fsvg%3E')] checked:bg-center checked:bg-no-repeat focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 disabled:cursor-not-allowed disabled:opacity-50"
                   checked={it.checked}
                   disabled={!enabled}
                   onChange={() => onToggle(it.id)}

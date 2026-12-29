@@ -924,13 +924,18 @@ function isRaceResultText(text: string): boolean {
     text.includes('【审修结果】') ||
     text.includes('【审计结果】') ||
     text.includes('[Final Plan') ||
+    text.includes('[Audit Summary]') ||
     text.includes('[Audit & Repair Summary]');
   const isZh =
     hasBodyHeader &&
-    (text.startsWith('以下是刚完成的方案赛马结果') || text.includes('【任务】') || text.includes('【执行结果】'));
+    (text.startsWith('以下是刚完成的方案赛马结果') ||
+      text.startsWith('以下是刚完成的审计结果') ||
+      text.includes('【任务】') ||
+      text.includes('【执行结果】'));
   const isEn =
     hasBodyHeader &&
     (text.startsWith('The following is the result of a just-completed plan race') ||
+      text.startsWith('The following is the result of a just-completed audit') ||
       text.includes('[Task]') ||
       text.includes('[Execution Result]'));
   return isZh || isEn;
@@ -952,7 +957,7 @@ function parseRaceResultText(text: string): {
 
   let prompt = '';
   const taskMatch = text.match(
-    /(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|【审修结果】|【审计结果】|\[Audit & Repair Summary\]|$)/i,
+    /(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|【审修结果】|【审计结果】|\[Audit Summary\]|\[Audit & Repair Summary\]|$)/i,
   );
   if (taskMatch && taskMatch[1]) {
     prompt = taskMatch[1].trim();

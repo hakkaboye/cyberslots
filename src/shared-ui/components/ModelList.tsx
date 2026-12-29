@@ -33,6 +33,8 @@ export interface ModelListProps {
   /** 是否按 provider 分组渲染。缺省按 `items` 自身是否包含 ≥2 个非空 provider 推导；
    *  带搜索框的宿主应显式传入**过滤前**完整候选集算出的 `isMultiProvider`，避免搜剩单组时组头闪烁。 */
   showGroups?: boolean;
+  /** 是否在分组头右侧展示该组条目数（模型目录默认 true，策略分组等可传 false）。 */
+  showGroupCounts?: boolean;
   /** 是否在分组头右侧极淡展示自定义站点域名（由设置「显示自定义站点地址（Host）」控制，默认 false）。 */
   showGroupHost?: boolean;
   /** 是否在行尾极淡展示自定义站点域名（平铺/跨站混排场景使用，默认 false）。 */
@@ -56,6 +58,7 @@ export function ModelList({
   onPick,
   mode = 'single',
   showGroups,
+  showGroupCounts = true,
   showGroupHost = false,
   showRowHost = false,
   checked,
@@ -214,9 +217,11 @@ export function ModelList({
                   </span>
                 ) : null}
               </span>
-              <span className="shrink-0 text-[9.5px] font-normal tabular-nums text-ink-faint/70">
-                {g.items.length}
-              </span>
+              {showGroupCounts ? (
+                <span className="shrink-0 text-[9.5px] font-normal tabular-nums text-ink-faint/70">
+                  {g.items.length}
+                </span>
+              ) : null}
             </div>
           ) : null}
           <div className="space-y-0.5">

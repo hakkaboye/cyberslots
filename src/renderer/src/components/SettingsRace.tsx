@@ -1,12 +1,14 @@
 /**
- * SettingsRace — 桌面设置页「赛马」分类配置面板（各角色默认 + AI 初审，顺序对齐发起赛马）。
+ * SettingsRace — 桌面设置页「赛马」分类配置面板（静谧纯排版版，与发令台 100% 同构）。
  *
  * 与手机端 `RaceSettingsPanel` 读写同一份 `AppSettings.race`（契约 488）：
- * - 发起面板打开时以此预填；空模型/空档位表示跟随「引擎设置默认 → 模型目录默认 → 最高档」；
+ * - 按真实执行流水线自上而下排布：规划竞速 → 初审与定稿 → 执行与审计；
+ * - 审计槽位直接单行展示职责预设名（无冗余「审计 1/2/3」），底部统一放置「默认最大修复轮次」轻量步进器；
  * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时在角色名 Tip 说明固定标准模式（契约 261）。
  */
 
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
 
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
@@ -27,33 +29,21 @@ import {
 } from '@shared/raceAuditRoles';
 import { toPersistedAuditRolePreset } from '@shared-ui/hooks/useRaceAuditRolePresetController';
 import { pickNextAuditorPresetId } from '@shared-ui/hooks/useRaceAuditorSelectionController';
+import { RaceRepairRoundStepper } from './race/RaceRepairRoundStepper';
 import type { AppSettings, RaceRoleDefaultSetting } from '@shared/types';
-import { adoptStrategyLabel, useT } from '../i18n';
+import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { DEFAULT_ENGINE_ORDER, useEngineOrder } from './EngineIcon';
 import { applyFollowDefaultRolePatch, useEngineRoleSelection } from '../hooks/useEngineRoleSelection';
-import { SettingGroup, SettingRow, Toggle } from './SettingRow';
+import { SettingInfoTip, Toggle } from './SettingRow';
 import { Tip } from './Tip';
-import { NumberRollerPicker } from './NumberRollerPicker';
 import AuditRoleManagerDialog from './race/AuditRoleManagerDialog';
 import AuditRolePicker from './race/AuditRolePicker';
-import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './race/RaceRoleRows';
-import { ChevronRight } from 'lucide-react';
-const NON_AUDITOR_ROLES: readonly RaceRole[] = RACE_ROLES.filter((r) => r !== 'auditor');
+import { RaceAdoptStrategySelect } from './race/RaceAdoptStrategySelect';
+import { RaceRoleRows, type RaceRoleRowValue } from './race/RaceRoleRows';
 
-function RaceSection({ title, extra, children }: { title: string; extra?: ReactNode; children: ReactNode }): JSX.Element {
-  return (
-    <section data-settings-section>
-      <div className="mb-2 flex items-center justify-between gap-2">
-        <div data-settings-section-title className="text-[12px] font-semibold text-ink-soft">
-          {title}
-        </div>
-        {extra}
-      </div>
-      {children}
-    </section>
-  );
-}
+const NON_AUDITOR_ROLES: readonly RaceRole[] = RACE_ROLES.filter((r) => r !== 'auditor');
+const PLANNER_ROLES: readonly RaceRole[] = ['racerA', 'racerB', 'racerC'];
 
 export interface RacePaneProps {
   settings: AppSettings;
@@ -94,8 +84,10 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     ],
     [race.roles, effectiveAuditPresets],
   );
-  const { modelOptions, effectiveModelOptions, resolveTarget } = useEngineRoleSelection({ enabled: true, engines: watchedEngines });
-  // 与发令物化对齐：目录内明确无思考档的模型清除陈旧 effort，有档位或目录外模型保留原值。
+  const { modelOptions, effectiveModelOptions, resolveTarget } = useEngineRoleSelection({
+    enabled: true,
+    engines: watchedEngines,
+  });
   const resolveRaceSettingsTarget = useCallback<typeof resolveTarget>(
     (engine, target, options) =>
       resolveTarget(engine, target, { unknownEffortPolicy: 'clear-when-no-efforts', ...options }),
@@ -117,13 +109,11 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     effort: '',
   };
 
-  // 各角色当前值（审计槽位优先回显绑定预设的模型配置，未绑定则跟随 roles.auditor 兜底）。
   const roleValues = NON_AUDITOR_ROLES.reduce<Partial<Record<RaceRole, RaceRoleRowValue>>>((acc, role) => {
     acc[role] = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
     return acc;
   }, {});
-  const auditorRoleLabels: Partial<Record<RaceRole, string>> = {};
-  const auditorRoleExtras: Partial<Record<RaceRole, ReactNode>> = {};
+  const auditorRoleInlines: Partial<Record<RaceRole, JSX.Element>> = {};
   activeAuditorSlots.forEach((slotRole, idx) => {
     const presetId = defaultAuditorPresetIds[idx] ?? DEFAULT_BUILTIN_AUDIT_PRESET_ID;
     const preset = effectiveAuditPresets.find((p) => p.id === presetId);
@@ -135,14 +125,14 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
         preset?.defaultEffort ??
         (sameEngine && preset?.defaultModelId === undefined ? (fallbackAuditorCfg.effort ?? '') : ''),
     };
-    auditorRoleLabels[slotRole] =
-      activeAuditorSlots.length === 1 ? t('raceRoleAuditor') : t('raceAuditorSlotTitle', { n: idx + 1 });
-    auditorRoleExtras[slotRole] = (
+    const slotAria = activeAuditorSlots.length === 1 ? t('raceRoleAuditor') : t('raceAuditorSlotTitle', { n: idx + 1 });
+    auditorRoleInlines[slotRole] = (
       <AuditRolePicker
+        inlineRole
         value={presetId}
         presets={effectiveAuditPresets}
         disabledPresetIds={defaultAuditorPresetIds}
-        ariaLabel={auditorRoleLabels[slotRole]}
+        ariaLabel={slotAria}
         onChange={(nextPresetId) => {
           const next = [...defaultAuditorPresetIds];
           if (next.some((id, i) => i !== idx && id === nextPresetId)) return;
@@ -168,7 +158,6 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     commit({ race: { ...race, defaultAuditorPresetIds: next } });
   };
 
-  /** 设置面：普通角色写 `race.roles[role]`；审计槽位直接把引擎/模型/思考档绑定到所选预设。 */
   const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
     if (AUDITOR_ROLES.includes(role as AuditorRole)) {
       const idx = AUDITOR_ROLES.indexOf(role as AuditorRole);
@@ -219,161 +208,207 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     });
   };
 
-  const renderRoleRows = (roles: readonly RaceRole[], values: Partial<Record<RaceRole, RaceRoleRowValue>>): JSX.Element => (
-    <RaceRoleRows
-      roles={roles}
-      values={values}
-      modelOptions={modelOptions}
-      effectiveModelOptions={effectiveModelOptions}
-      resolveTarget={resolveRaceSettingsTarget}
-      engineOrder={engineOrder}
-      availability={raceAvailability}
-      roleLabels={auditorRoleLabels}
-      roleExtra={auditorRoleExtras}
-      onChange={onRowChange}
-    />
-  );
+  const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
+  const strategies: RaceAdoptStrategy[] = [
+    ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
+    ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
+  ];
 
   return (
-    <div className="space-y-6">
-      <RaceSection
-        title={t('raceRoleDefaults')}
-        extra={
-          <div className="flex shrink-0 items-center gap-2.5">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] text-ink-faint">{t('raceAuditorDefaultCountLabel')}</span>
+    <div className="space-y-4">
+      <p className="px-1 text-[12px] text-ink-faint">{t('raceSettingsSubhead')}</p>
+
+      {/* 单一静谧平面：与发令台右栏 100% 同构（规划竞速 → 初审与定稿 → 执行与审计） */}
+      <div className="rounded-2xl bg-bg-panel/45 px-5 py-4">
+        {/* 阶段 1：规划竞速 */}
+        <section data-settings-section className="pb-3.5">
+          <div className="mb-1.5 flex items-center justify-between gap-2 px-1.5">
+            <div data-settings-section-title className="text-[11px] font-semibold tracking-wide text-ink-faint">
+              {t('raceStagePlanGroup')}
+            </div>
+            <div data-settings-row className="flex shrink-0 items-center gap-2 text-[11.5px] text-ink-soft">
+              <span>{t('raceRacerCDefaultShortToggle')}</span>
+              <Toggle
+                checked={race.enableRacerC}
+                ariaLabel={t('raceEnableCDefault')}
+                onChange={(enableRacerC) => commit({ race: { ...race, enableRacerC } })}
+              />
+            </div>
+          </div>
+          <RaceRoleRows
+            variant="spec"
+            roles={PLANNER_ROLES}
+            values={roleValues}
+            modelOptions={modelOptions}
+            effectiveModelOptions={effectiveModelOptions}
+            resolveTarget={resolveRaceSettingsTarget}
+            engineOrder={engineOrder}
+            availability={raceAvailability}
+            onChange={onRowChange}
+          />
+        </section>
+
+        {/* 阶段 2：初审与定稿 */}
+        <section data-settings-section className="border-t border-line/50 py-3.5">
+          <div data-settings-section-title className="mb-1.5 px-1.5 text-[11px] font-semibold tracking-wide text-ink-faint">
+            {t('raceStageJudgeGroup')}
+          </div>
+          <div data-settings-row className="space-y-1.5 px-1.5 pb-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 py-0.5">
+              <span className="text-[11.5px] text-ink-soft">{t('racePreJudgeDefaultMode')}</span>
               <div
-                role="radiogroup"
-                aria-label={t('raceAuditorDefaultCountLabel')}
-                className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5"
+                data-surface-role="segmented"
+                className="seg-track relative inline-flex items-center gap-0.5 rounded-[9px] border border-line/60 p-0.5"
               >
-                {([1, 2, 3] as const).map((n) => {
-                  const active = activeAuditorSlots.length === n;
-                  return (
+                {preJudgePill && (
+                  <div
+                    className="seg-pill pointer-events-none absolute rounded-[6.5px] transition-all duration-200 ease-spring"
+                    style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
+                  />
+                )}
+                {(['off', 'suggest', 'designate', 'auto'] as const).map((mode) => (
+                  <Tip key={mode} content={t(`racePreJudgeTooltip_${mode}`)}>
                     <button
-                      key={n}
                       type="button"
-                      role="radio"
-                      aria-checked={active}
-                      data-race-auditor-default-count={n}
-                      onClick={() => handleAuditorCountChange(n)}
-                      className={`min-w-[24px] rounded-md px-2 py-0.5 text-[11px] transition ${
-                        active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
+                      ref={(el) => {
+                        preJudgeTabRefs.current[mode] = el;
+                      }}
+                      data-active={currentMode === mode}
+                      onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
+                      className={`relative rounded-[6.5px] px-3 py-1 text-[11.5px] transition ${
+                        currentMode === mode ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
                       }`}
                     >
-                      {t('raceAuditorCountOption', { n })}
+                      <span className="grid">
+                        <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">
+                          {t(`racePreJudgeMode_${mode}`)}
+                        </span>
+                        <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
+                      </span>
                     </button>
-                  );
-                })}
+                  </Tip>
+                ))}
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setManagerOpen(true)}
-              data-race-manage-audit-presets=""
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              <span>{t('raceAuditorManagePresets')}</span>
-              <ChevronRight size={12} />
-            </button>
+            {(currentMode === 'suggest' || currentMode === 'auto') && (
+              <div className="-mx-1.5">
+                <RaceRoleRows
+                  variant="spec"
+                  roles={['preJudge']}
+                  values={{
+                    preJudge: race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' },
+                  }}
+                  modelOptions={modelOptions}
+                  effectiveModelOptions={effectiveModelOptions}
+                  resolveTarget={resolveRaceSettingsTarget}
+                  engineOrder={engineOrder}
+                  availability={raceAvailability}
+                  onChange={onRowChange}
+                />
+              </div>
+            )}
+            {currentMode === 'designate' && (
+              <div className="flex items-center justify-between gap-2 py-0.5">
+                <span className="shrink-0 text-[11.5px] text-ink-soft">{t('raceDesignateStrategyLabel')}</span>
+                <RaceAdoptStrategySelect
+                  value={race.defaultDesignateStrategy}
+                  strategies={strategies}
+                  onChange={(defaultDesignateStrategy) => commit({ race: { ...race, defaultDesignateStrategy } })}
+                />
+              </div>
+            )}
           </div>
-        }
-      >
-        <RaceRoleColumns />
-        {renderRoleRows([...NON_AUDITOR_ROLES, ...activeAuditorSlots], roleValues)}
-        <SettingGroup className="mt-2">
-          <SettingRow label={t('raceEnableCDefault')}>
-            <Toggle
-              checked={race.enableRacerC}
-              ariaLabel={t('raceEnableCDefault')}
-              onChange={(enableRacerC) => commit({ race: { ...race, enableRacerC } })}
-            />
-          </SettingRow>
-          <SettingRow label={t('raceRepairBudgetDefaultLabel')} hint={t('raceRepairBudgetDefaultHint')}>
-            <NumberRollerPicker
+          <RaceRoleRows
+            variant="spec"
+            roles={['judge']}
+            values={roleValues}
+            modelOptions={modelOptions}
+            effectiveModelOptions={effectiveModelOptions}
+            resolveTarget={resolveRaceSettingsTarget}
+            engineOrder={engineOrder}
+            availability={raceAvailability}
+            onChange={onRowChange}
+          />
+        </section>
+
+        {/* 阶段 3：执行与审计 */}
+        <section data-settings-section className="border-t border-line/50 pt-3.5">
+          <div className="mb-1.5 flex items-center justify-between gap-2 px-1.5">
+            <div data-settings-section-title className="text-[11px] font-semibold tracking-wide text-ink-faint">
+              {t('raceStageBuildAuditGroup')}
+            </div>
+            <div className="flex shrink-0 items-center gap-2.5">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] text-ink-faint">{t('raceAuditorDefaultShort')}</span>
+                <div
+                  role="radiogroup"
+                  aria-label={t('raceAuditorDefaultCountLabel')}
+                  data-surface-role="segmented"
+                  className="seg-track inline-flex items-center gap-0.5 rounded-[8px] border border-line/60 p-0.5"
+                >
+                  {([1, 2, 3] as const).map((n) => {
+                    const active = activeAuditorSlots.length === n;
+                    return (
+                      <button
+                        key={n}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-active={active}
+                        data-race-auditor-default-count={n}
+                        onClick={() => handleAuditorCountChange(n)}
+                        className={`min-w-[22px] rounded-[5.5px] px-1.5 py-0.5 text-[11px] tabular-nums transition ${
+                          active ? 'seg-pill font-semibold text-ink' : 'text-ink-soft hover:text-ink'
+                        }`}
+                      >
+                        {t('raceAuditorCountOption', { n })}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManagerOpen(true)}
+                data-race-manage-audit-presets=""
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <span>{t('raceAuditorManagePresets')}</span>
+                <ChevronRight size={11} />
+              </button>
+            </div>
+          </div>
+          <RaceRoleRows
+            variant="spec"
+            roles={['builder', ...activeAuditorSlots]}
+            values={roleValues}
+            modelOptions={modelOptions}
+            effectiveModelOptions={effectiveModelOptions}
+            resolveTarget={resolveRaceSettingsTarget}
+            engineOrder={engineOrder}
+            availability={raceAvailability}
+            roleInline={auditorRoleInlines}
+            onChange={onRowChange}
+          />
+          <div
+            data-settings-row
+            data-settings-hint={t('raceRepairBudgetDefaultHint')}
+            className="group/row mt-2.5 flex items-center justify-between gap-2 border-t border-line/50 px-1.5 pt-2.5"
+          >
+            <div className="flex items-center gap-1 text-[11.5px] text-ink-soft">
+              <span>{t('raceRepairBudgetDefaultLabel')}</span>
+              <SettingInfoTip content={t('raceRepairBudgetDefaultHint')} />
+            </div>
+            <RaceRepairRoundStepper
               options={RACE_MAX_REPAIR_OPTIONS}
               value={sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS)}
               onChange={(rounds) => commit({ race: { ...race, defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(rounds) } })}
               ariaLabel={t('raceRepairBudgetDefaultLabel')}
               formatValue={(rounds) => t('raceRepairRoundOption', { n: rounds })}
-              itemWidth={lang === 'en' ? 76 : 48}
             />
-          </SettingRow>
-        </SettingGroup>
-      </RaceSection>
-
-      <RaceSection title={t('racePreJudgeLabel')}>
-        <SettingGroup>
-          <div data-settings-row className="px-4 py-3">
-            <div className="text-ui font-medium">{t('racePreJudgeDefaultMode')}</div>
-            <div className="seg-track relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
-              {preJudgePill && (
-                <div
-                  className="seg-pill pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-200 ease-spring"
-                  style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
-                />
-              )}
-              {(['off', 'suggest', 'designate', 'auto'] as const).map((mode) => (
-                <Tip key={mode} content={t(`racePreJudgeTooltip_${mode}`)}>
-                  <button
-                    ref={(el) => {
-                      preJudgeTabRefs.current[mode] = el;
-                    }}
-                    data-active={currentMode === mode}
-                    onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
-                    className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12.5px] transition ${
-                      currentMode === mode ? 'font-semibold text-ink' : 'text-ink-soft hover:text-ink'
-                    }`}
-                  >
-                    <span className="grid">
-                      <span aria-hidden className="invisible whitespace-nowrap font-semibold [grid-area:1/1]">
-                        {t(`racePreJudgeMode_${mode}`)}
-                      </span>
-                      <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
-                    </span>
-                  </button>
-                </Tip>
-              ))}
-            </div>
-            {(currentMode === 'suggest' || currentMode === 'auto') && (
-              <div className="mt-2">
-                {renderRoleRows(['preJudge'], {
-                  preJudge: race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' },
-                })}
-              </div>
-            )}
-            {currentMode === 'designate' &&
-              (() => {
-                const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
-                const strategies: RaceAdoptStrategy[] = [
-                  ...letters.map((l) => `adopt${l}` as RaceAdoptStrategy),
-                  ...letters.map((l) => `prefer${l}` as RaceAdoptStrategy),
-                ];
-                const selected = race.defaultDesignateStrategy;
-                return (
-                  <div className="mt-2">
-                    <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
-                    <div className={`grid gap-2 ${race.enableRacerC ? 'grid-cols-3' : 'grid-cols-2'}`}>
-                      {strategies.map((st) => (
-                        <button
-                          key={st}
-                          onClick={() => commit({ race: { ...race, defaultDesignateStrategy: st } })}
-                          className={`rounded-xl border px-3 py-2 text-[12px] transition ${
-                            selected === st
-                              ? 'border-accent bg-accent-soft font-semibold text-accent'
-                              : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
-                          }`}
-                        >
-                          {adoptStrategyLabel(t, st)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                );
-              })()}
           </div>
-        </SettingGroup>
-      </RaceSection>
+        </section>
+      </div>
 
       <AuditRoleManagerDialog
         open={managerOpen}

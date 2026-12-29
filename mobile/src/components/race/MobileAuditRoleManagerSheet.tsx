@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Bookmark, ChevronLeft, ChevronRight, Plus, RotateCcw, Search, Trash2, X } from 'lucide-react';
+import { Bookmark, ChevronLeft, ChevronRight, Plus, RotateCcw, Search, Shield, Trash2, X } from 'lucide-react';
 
 import {
   MAX_AUDIT_ROLE_DESC_CHARS,
@@ -182,13 +182,41 @@ export function MobileAuditRoleManagerSheet({
     }
   };
 
+  const builtinPresets = ctrl.presets.filter((p) => p.builtin);
+  const customPresets = ctrl.presets.filter((p) => !p.builtin);
+
+  const renderPresetListItem = (p: (typeof ctrl.presets)[number]): JSX.Element => (
+    <button
+      key={p.id}
+      type="button"
+      data-mobile-audit-preset={p.id}
+      onClick={() => {
+        haptics.impact('light');
+        ctrl.selectPreset(p.id);
+        setView('edit');
+      }}
+      className="flex w-full items-center gap-2.5 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
+    >
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-bg-hover/80 text-ink-faint">
+        {p.defaultEngine ? <EngineIcon engine={p.defaultEngine} size={13} /> : <Shield size={12} strokeWidth={1.7} />}
+      </span>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13px] font-medium text-ink">{p.name}</div>
+        {p.description && (
+          <p className="mt-0.5 truncate text-[11px] text-ink-faint">{p.description}</p>
+        )}
+      </div>
+      <ChevronRight size={14} className="shrink-0 text-ink-faint" />
+    </button>
+  );
+
   const headerTitle =
     view === 'prompt-picker'
       ? t('promptsTitle')
       : view === 'edit'
         ? ctrl.draft.isNew
           ? t('raceAuditRoleNewCustom')
-          : ctrl.draft.name || t('raceAuditRoleManagerTitle')
+          : t('raceAuditRolePresetListBack')
         : t('raceAuditRoleManagerTitle');
 
   return (
@@ -241,42 +269,26 @@ export function MobileAuditRoleManagerSheet({
 
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-6">
           {view === 'list' && (
-            <div className="space-y-3">
-              <div className="divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75">
-                {ctrl.presets.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    data-mobile-audit-preset={p.id}
-                    onClick={() => {
-                      haptics.impact('light');
-                      ctrl.selectPreset(p.id);
-                      setView('edit');
-                    }}
-                    className="flex w-full items-center gap-2.5 px-3.5 py-3 text-left transition active:bg-bg-hover"
-                  >
-                    <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-hover">
-                      {p.defaultEngine ? (
-                        <EngineIcon engine={p.defaultEngine} size={14} />
-                      ) : (
-                        <span className="text-[12px]">🛡</span>
-                      )}
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-ink">{p.name}</span>
-                        <span className="shrink-0 rounded bg-bg px-1.5 py-px text-[9.5px] text-ink-faint">
-                          {p.builtin ? t('raceAuditRoleBuiltinBadge') : t('raceAuditRoleCustomBadge')}
-                        </span>
-                      </div>
-                      {p.description && (
-                        <p className="mt-0.5 truncate text-[11px] text-ink-faint">{p.description}</p>
-                      )}
-                    </div>
-                    <ChevronRight size={15} className="shrink-0 text-ink-faint" />
-                  </button>
-                ))}
+            <div className="space-y-3.5">
+              <div className="space-y-1.5">
+                <div className="px-1 text-[11px] font-semibold tracking-wide text-ink-faint">
+                  {t('raceAuditRoleGroupBuiltin', { n: builtinPresets.length })}
+                </div>
+                <div className="overflow-hidden rounded-2xl bg-bg-panel/75 py-0.5">
+                  {builtinPresets.map(renderPresetListItem)}
+                </div>
               </div>
+
+              {customPresets.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="px-1 text-[11px] font-semibold tracking-wide text-ink-faint">
+                    {t('raceAuditRoleGroupCustom', { n: customPresets.length })}
+                  </div>
+                  <div className="overflow-hidden rounded-2xl bg-bg-panel/75 py-0.5">
+                    {customPresets.map(renderPresetListItem)}
+                  </div>
+                </div>
+              )}
 
               <button
                 type="button"
@@ -285,7 +297,7 @@ export function MobileAuditRoleManagerSheet({
                 onClick={() => {
                   if (ctrl.startCreate()) setView('edit');
                 }}
-                className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-line text-[13px] font-medium text-ink-soft transition active:scale-[0.99] active:bg-bg-hover disabled:opacity-40"
+                className="flex h-10 w-full items-center justify-center gap-1.5 rounded-2xl bg-bg-panel/75 text-[13px] font-medium text-ink-soft transition active:scale-[0.99] active:bg-bg-hover disabled:opacity-40"
               >
                 <Plus size={15} />
                 <span>
@@ -302,18 +314,24 @@ export function MobileAuditRoleManagerSheet({
           )}
 
           {view === 'edit' && (
-            <div className="space-y-3.5 pt-1">
-              <div className="flex items-center justify-between gap-2">
-                <span className="rounded-full bg-bg-panel px-2.5 py-0.5 text-[11px] font-medium text-ink-faint">
-                  {ctrl.draft.builtin ? t('raceAuditRoleBuiltinBadge') : t('raceAuditRoleCustomBadge')}
-                </span>
+            <div className="flex min-h-full flex-col pt-2">
+              <div className="flex items-start justify-between gap-2">
+                <input
+                  type="text"
+                  maxLength={MAX_AUDIT_ROLE_NAME_CHARS}
+                  value={ctrl.draft.name}
+                  aria-label={t('raceAuditRoleNameLabel')}
+                  onChange={(e) => ctrl.patchDraft({ name: e.target.value })}
+                  placeholder={t('raceAuditRoleNamePlaceholder')}
+                  className="min-w-0 flex-1 bg-transparent text-[21px] font-semibold tracking-tight text-ink outline-none placeholder:text-ink-faint/60"
+                />
                 {ctrl.draft.builtin && (
                   <button
                     type="button"
                     disabled={!ctrl.selectedPreset?.hasCopyOverride}
                     onClick={() => ctrl.resetCopy(ctrl.draft.id)}
                     data-mobile-audit-preset-reset=""
-                    className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] text-ink-soft transition active:bg-bg-hover disabled:opacity-40"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] text-ink-faint transition active:bg-bg-hover active:text-ink disabled:opacity-35"
                   >
                     <RotateCcw size={12} />
                     <span>{t('raceAuditRoleResetDefault')}</span>
@@ -324,7 +342,7 @@ export function MobileAuditRoleManagerSheet({
                     type="button"
                     onClick={() => deleteConfirm.trigger()}
                     data-mobile-audit-preset-delete=""
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px] font-medium transition ${
                       deleteConfirm.armed
                         ? 'bg-err text-white'
                         : 'text-err/80 active:bg-err/10'
@@ -336,63 +354,50 @@ export function MobileAuditRoleManagerSheet({
                 )}
               </div>
 
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-ink-soft">{t('raceAuditRoleNameLabel')}</span>
-                <input
-                  type="text"
-                  maxLength={MAX_AUDIT_ROLE_NAME_CHARS}
-                  value={ctrl.draft.name}
-                  onChange={(e) => ctrl.patchDraft({ name: e.target.value })}
-                  placeholder={t('raceAuditRoleNamePlaceholder')}
-                  className="w-full rounded-xl bg-bg-panel px-3 py-2 text-[13px] text-ink outline-none placeholder:text-ink-faint focus:ring-1 focus:ring-accent"
-                />
-              </label>
+              <input
+                type="text"
+                maxLength={MAX_AUDIT_ROLE_DESC_CHARS}
+                value={ctrl.draft.description}
+                aria-label={t('raceAuditRoleDescLabel')}
+                onChange={(e) => ctrl.patchDraft({ description: e.target.value })}
+                placeholder={t('raceAuditRoleDescPlaceholder')}
+                className="mt-1.5 w-full bg-transparent text-[13px] text-ink-soft outline-none placeholder:text-ink-faint/70"
+              />
 
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-ink-soft">{t('raceAuditRoleDescLabel')}</span>
-                <input
-                  type="text"
-                  maxLength={MAX_AUDIT_ROLE_DESC_CHARS}
-                  value={ctrl.draft.description}
-                  onChange={(e) => ctrl.patchDraft({ description: e.target.value })}
-                  placeholder={t('raceAuditRoleDescPlaceholder')}
-                  className="w-full rounded-xl bg-bg-panel px-3 py-2 text-[12.5px] text-ink outline-none placeholder:text-ink-faint focus:ring-1 focus:ring-accent"
-                />
-              </label>
+              <div className="my-4 h-px bg-line/50" />
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] font-medium text-ink-soft">{t('raceAuditRolePromptLabel')}</span>
+              <div className="flex flex-1 flex-col gap-2">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-ink-faint">
+                  <span>{t('raceAuditRolePromptLabel')}</span>
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={openPromptPicker}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] text-accent transition active:bg-accent/10"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition active:bg-bg-hover active:text-ink"
                     >
-                      <Bookmark size={12} />
+                      <Bookmark size={11} />
                       <span>{t('promptsTitle')}</span>
                     </button>
-                    <span className="font-mono text-[10.5px] text-ink-faint">
+                    <span className="font-mono text-[10.5px] tabular-nums">
                       {ctrl.draft.focusPrompt.length}/{MAX_AUDIT_ROLE_PROMPT_CHARS}
                     </span>
                   </div>
                 </div>
                 <textarea
                   ref={promptInputRef}
-                  rows={6}
+                  rows={8}
                   maxLength={MAX_AUDIT_ROLE_PROMPT_CHARS}
                   value={ctrl.draft.focusPrompt}
+                  aria-label={t('raceAuditRolePromptLabel')}
                   onChange={(e) => ctrl.patchDraft({ focusPrompt: e.target.value })}
                   placeholder={t('raceAuditRolePromptPlaceholder')}
-                  className="w-full resize-none rounded-xl bg-bg-panel px-3 py-2 text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-faint focus:ring-1 focus:ring-accent"
+                  className="min-h-[180px] w-full flex-1 resize-none bg-transparent text-[14px] leading-[1.8] text-ink outline-none placeholder:text-ink-faint/70"
                 />
               </div>
 
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-medium text-ink-soft">
-                    {t('raceAuditRoleModelBindingLabel')}
-                  </span>
+              <div className="mt-4 border-t border-line/50 pt-2">
+                <div className="flex items-center justify-between py-1">
+                  <span className="text-[12.5px] text-ink-soft">{t('raceAuditRoleModelBindingLabel')}</span>
                   {boundEngine && (
                     <button
                       type="button"
@@ -403,48 +408,47 @@ export function MobileAuditRoleManagerSheet({
                     </button>
                   )}
                 </div>
-                <div className="divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75">
-                  <button
-                    type="button"
-                    onClick={() => setModelPicker('engine')}
-                    className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12.5px] active:bg-bg-hover"
-                  >
-                    <span className="text-ink-soft">{t('engine')}</span>
-                    <span className="flex items-center gap-1.5 font-medium text-ink">
-                      {boundEngine && <EngineIcon engine={boundEngine} size={13} />}
-                      <span>{boundState?.engineShortText || t('raceAuditRoleModelUnset')}</span>
-                    </span>
-                  </button>
-                  {boundEngine && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => setModelPicker('model')}
-                        className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12.5px] active:bg-bg-hover"
-                      >
-                        <span className="text-ink-soft">{t('model')}</span>
-                        <span className="max-w-[60%] truncate font-mono text-[12px] text-ink">
-                          {boundState?.modelShortText || t('raceFireModelEmpty')}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={boundState?.effortDisabled}
-                        onClick={() => !boundState?.effortDisabled && setModelPicker('effort')}
-                        className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-[12.5px] active:bg-bg-hover disabled:opacity-40"
-                      >
-                        <span className="text-ink-soft">{t('thinking')}</span>
-                        <span className="text-ink">
-                          {boundState?.effectiveEffort ? effortLabel(boundState.effectiveEffort) : '—'}
-                        </span>
-                      </button>
-                    </>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setModelPicker('engine')}
+                  className="flex w-full items-center justify-between py-2 text-left text-[12.5px] active:bg-bg-hover/60"
+                >
+                  <span className="text-ink-faint">{t('engine')}</span>
+                  <span className="flex items-center gap-1.5 font-normal text-ink">
+                    {boundEngine && <EngineIcon engine={boundEngine} size={13} />}
+                    <span>{boundState?.engineShortText || t('raceAuditRoleModelUnset')}</span>
+                    <ChevronRight size={13} className="text-ink-faint" />
+                  </span>
+                </button>
+                {boundEngine && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setModelPicker('model')}
+                      className="flex w-full items-center justify-between py-2 text-left text-[12.5px] active:bg-bg-hover/60"
+                    >
+                      <span className="text-ink-faint">{t('model')}</span>
+                      <span className="max-w-[65%] truncate font-mono text-[12px] font-normal text-ink">
+                        {boundState?.modelShortText || t('raceFireModelEmpty')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={boundState?.effortDisabled}
+                      onClick={() => !boundState?.effortDisabled && setModelPicker('effort')}
+                      className="flex w-full items-center justify-between py-2 text-left text-[12.5px] active:bg-bg-hover/60 disabled:opacity-40"
+                    >
+                      <span className="text-ink-faint">{t('thinking')}</span>
+                      <span className="font-normal text-ink">
+                        {boundState?.effectiveEffort ? effortLabel(boundState.effectiveEffort) : '—'}
+                      </span>
+                    </button>
+                  </>
+                )}
               </div>
 
               {ctrl.draft.builtin && (
-                <p className="px-1 text-[11px] leading-relaxed text-ink-faint">
+                <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
                   {t('raceAuditRoleResetDefaultHint')}
                 </p>
               )}
