@@ -21,7 +21,7 @@ import { enrichAntigravityUnfinishedSubagentProgress, isUnfinishedSubagentCard }
 import { stripPriorHistorySeed } from '../sessionRehome';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import { planPromptDispatch, type SlashRoute } from '../../slash/slashService';
-import type { AntigravityRecoveryOrigin } from '../antigravity/antigravityRecovery';
+import type { AntigravityRecoveryOrigin } from '../engineAccountRecovery';
 import { serializeSeedWithSuffixReserve } from './sessionForkHelpers';
 import { raceSeedWithInitial } from './raceHandover';
 import type { EngineHandoverReceipt, LiveSession } from './sessionTypes';

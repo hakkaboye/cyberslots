@@ -51,7 +51,7 @@ export interface PromptUserMsgExtrasLike {
   handoffLeaseToken?: string;
   raceHandoffRefs?: RaceHandoffRef[];
   /** 内部派发身份标记（仅用于恢复器区分外部新任务 / 恢复续跑 / 瞬时重试，不落盘）。 */
-  dispatchKind?: import('../antigravity/antigravityRecovery').AntigravityPromptDispatchKind;
+  dispatchKind?: import('../engineAccountRecovery').AntigravityPromptDispatchKind;
 }
 
 export interface Tier2RaceHandoffHost {

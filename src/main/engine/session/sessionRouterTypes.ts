@@ -151,11 +151,11 @@ export interface EventRouterHost {
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   forward: (sessionId: string, event: EngineEvent) => EngineEventEnvelope | void;
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch?: number) => void;
-  currentSeedOrigin?: (sessionId: string) => import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin | undefined;
+  currentSeedOrigin?: (sessionId: string) => import('../engineAccountRecovery').AntigravityRecoveryOrigin | undefined;
   buildEffectiveSeedHistory?: (
     sessionId: string,
     rawMessages: readonly import('@shared/types').UnifiedMessage[],
-    opts?: { skipCompaction?: boolean; syntheticOrigin?: import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin },
+    opts?: { skipCompaction?: boolean; syntheticOrigin?: import('../engineAccountRecovery').AntigravityRecoveryOrigin },
   ) => Promise<import('@shared/types').UnifiedMessage[]>;
   prompt: (
     sessionId: string,
@@ -164,7 +164,7 @@ export interface EventRouterHost {
     effort?: string,
     systemPrompt?: string,
     origin?: PromptOrigin,
-    opts?: { displayText?: string; dispatchKind?: import('../antigravity/antigravityRecovery').AntigravityPromptDispatchKind },
+    opts?: { displayText?: string; dispatchKind?: import('../engineAccountRecovery').AntigravityPromptDispatchKind },
   ) => Promise<PromptDeliveryResult>;
   readonly commandCausality?: Pick<
     CommandCausalityTracker,

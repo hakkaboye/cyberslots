@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { projectBackgroundActivity } from '@shared/backgroundTask';
 import {
   buildSessionLinkDispatchModelEnvelope,
   type SessionLinkDraftItem,
@@ -31,7 +30,6 @@ import {
 import { assertCustomAcpReadyForRuntime } from './sessionCustomAcpGuards';
 import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
-import { goalHasPendingWork } from '../../quitGuard';
 import { isNativeSlashText, planPromptDispatch, routeSlashPrompt, skillReadInstruction, type SlashRoute } from '../../slash/slashService';
 import { throwIfAborted } from '../../util/async';
 import { isSamePath } from '../../util/pathFlavor';
@@ -106,6 +104,9 @@ import {
   mergeUnseededDocumentResult,
   shrinkContextSeedIfNeeded,
 } from './sessionSeedShrink';
+import { hasActiveEngineBackgroundWork, hasPendingWork, isSessionBusy } from './sessionPromptActivity';
+
+export { hasActiveEngineBackgroundWork } from './sessionPromptActivity';
 
 export interface PromptHost {
   readonly sessions: Map<string, LiveSession>;
@@ -125,7 +126,7 @@ export interface PromptHost {
         | 'currentSeedOrigin'
       >
     >;
-  currentSeedOrigin?: (sessionId: string) => import('../antigravity/antigravityRecovery').AntigravityRecoveryOrigin | undefined;
+  currentSeedOrigin?: (sessionId: string) => import('../engineAccountRecovery').AntigravityRecoveryOrigin | undefined;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
   readonly steerEcho: Pick<SteerLifecycleCoordinator, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
   readonly steerPolicyOf?: (sessionId: string) => SteerPolicy;
@@ -245,16 +246,6 @@ export interface PromptHost {
   isProviderHandovering?: (sessionId: string) => boolean;
 }
 
-export function hasActiveEngineBackgroundWork(s: LiveSession): boolean {
-  const tasks = s.bgTasks?.snapshot().tasks.filter((t) => t.source === 'engine');
-  const bg = projectBackgroundActivity({
-    bgAlive: s.bgAlive,
-    bgPending: s.bgPending,
-    tasks,
-  });
-  return bg.engineActive > 0 || bg.continuationPending > 0;
-}
-
 /** 回合投递、排队状态、斜杠与文档预处理、中止与 Steer / Goal 控制协调器。 */
 export class SessionPromptCoordinator {
   constructor(private readonly host: PromptHost) {}
@@ -278,43 +269,11 @@ export class SessionPromptCoordinator {
   }
 
   hasPendingWork(sessionId: string, ignoreIdleAdapter = false, ignoreStarting = false): boolean {
-    const s = this.host.sessions.get(sessionId);
-    if (!s) return false;
-    if ((s.adapter && !ignoreIdleAdapter) || (s.starting && !ignoreStarting)) return true;
-    return (
-      s.meta.status === 'running' ||
-      s.meta.status === 'awaiting' ||
-      (s.meta.status === 'starting' && !ignoreStarting) ||
-      this.host.dispatchingCount.has(sessionId) ||
-      this.host.pendingDispatchAborts.has(sessionId) ||
-      this.host.steerEcho.hasPending(sessionId) ||
-      this.host.turnOrdering.hasPendingSteer(sessionId) ||
-      this.host.undoingSessions.has(sessionId) ||
-      this.host.compactingSessions?.has(sessionId) === true ||
-      this.host.turnOpen.has(sessionId) ||
-      this.host.worktreeOpsBusy.has(sessionId) ||
-      this.host.seedInflight.has(sessionId) ||
-      this.host.turnRetryOf(sessionId) !== undefined ||
-      goalHasPendingWork(this.host.goalStatus.get(sessionId), ignoreIdleAdapter) ||
-      projectBackgroundActivity({
-        bgAlive: s.bgAlive,
-        bgPending: s.bgPending,
-        tasks: s.bgTasks?.snapshot().tasks,
-      }).anyActive
-    );
+    return hasPendingWork(this.host, sessionId, ignoreIdleAdapter, ignoreStarting);
   }
 
   isSessionBusy(sessionId: string): boolean {
-    const s = this.host.sessions.get(sessionId);
-    if (!s) return false;
-    return (
-      s.meta.status === 'running' ||
-      s.meta.status === 'awaiting' ||
-      s.meta.status === 'starting' ||
-      this.host.worktreeOpsBusy.has(sessionId) ||
-      this.host.undoingSessions.has(sessionId) ||
-      this.host.compactingSessions?.has(sessionId) === true
-    );
+    return isSessionBusy(this.host, sessionId);
   }
 
   automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null {
@@ -865,10 +824,11 @@ export class SessionPromptCoordinator {
       this.host.persistMetas();
       this.host.forward(sessionId, { type: 'session.meta', patch: { interrupted: undefined } });
     }
-    // XAgent 隐藏派生子会话跳过 markPromptBestEffort（与 turnChangesOps 排除 xagent 对齐，免白跑 shadow.snapshot）；
+    // 隐藏派生子会话（xagent / specDistill；赛马角色有 raceId 独立管理）跳过 markPromptBestEffort，
+    // 免白跑 shadow.snapshot（尤其 specDistill 在空 scratch 目录）；
     // 定时任务（Cron）保留快照以支持普通对话内「回退到此提问 / 单轮文件变更」。
     const marking =
-      userMessageId && s.meta.cwd && s.meta.derivedKind !== 'xagent'
+      userMessageId && s.meta.cwd && s.meta.derivedKind !== 'xagent' && s.meta.derivedKind !== 'specDistill'
         ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
         : undefined;
     const earlyPendingSeed = this.host.seedInflight.get(s.meta.id);
@@ -1596,7 +1556,7 @@ export class SessionPromptCoordinator {
     }
     try {
       try {
-        if (s.meta.cwd && s.meta.derivedKind !== 'xagent') {
+        if (s.meta.cwd && s.meta.derivedKind !== 'xagent' && s.meta.derivedKind !== 'specDistill') {
           await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
         }
         throwIfAborted(signal);
@@ -1616,7 +1576,7 @@ export class SessionPromptCoordinator {
       } finally {
         if (!ok) {
           this.host.onSteerRejected?.(sessionId, messageId);
-          if (s.meta.derivedKind !== 'xagent') {
+          if (s.meta.derivedKind !== 'xagent' && s.meta.derivedKind !== 'specDistill') {
             await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
           }
           if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);

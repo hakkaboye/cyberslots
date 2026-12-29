@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-12-23.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-12-28.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -14,23 +14,7 @@
     "metricVersion": "ts-ast-cf-bytes-v1",
     "parserVersion": "5.7.2"
   },
-  "grandfathered": {
-    "mobile/src/store/remoteStore.ts": {
-      "branches": 401,
-      "statements": 1176,
-      "bytes": 134289
-    },
-    "src/main/engine/session/sessionPromptCoordinator.ts": {
-      "branches": 423,
-      "statements": 984,
-      "bytes": 78074
-    },
-    "src/main/engine/session/sessionSwitchCoordinator.ts": {
-      "branches": 402,
-      "statements": 567,
-      "bytes": 68338
-    }
-  },
+  "grandfathered": {},
   "history": [
     {
       "date": "2026-10-21",
@@ -8815,6 +8799,102 @@
         "bytes": 68338
       },
       "reason": "Release 本地 verify 阻断处理：remoteStore 当前 401 分支为其他会话在途改动，仅按现状登记基线、不认领语义；sessionPromptCoordinator 423 / sessionSwitchCoordinator 402 为 HEAD 已存在但基线未登记的存量。结构性拆分留待专门重构。"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 401,
+        "statements": 1176,
+        "bytes": 134289
+      },
+      "to": {
+        "branches": 376,
+        "statements": 1140,
+        "bytes": 131645
+      },
+      "reason": "实测下降：branches 401→376, statements 1176→1140, bytes 134289→131645"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "prune",
+      "from": {
+        "branches": 376,
+        "statements": 1140,
+        "bytes": 131645
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "src/main/engine/session/sessionPromptCoordinator.ts",
+      "action": "lower",
+      "from": {
+        "branches": 423,
+        "statements": 984,
+        "bytes": 78074
+      },
+      "to": {
+        "branches": 388,
+        "statements": 951,
+        "bytes": 77366
+      },
+      "reason": "实测下降：branches 423→388, statements 984→951, bytes 78074→77366"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "src/main/engine/session/sessionPromptCoordinator.ts",
+      "action": "prune",
+      "from": {
+        "branches": 388,
+        "statements": 951,
+        "bytes": 77366
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "src/main/engine/session/sessionSwitchCoordinator.ts",
+      "action": "lower",
+      "from": {
+        "branches": 402,
+        "statements": 567,
+        "bytes": 68338
+      },
+      "to": {
+        "branches": 363,
+        "statements": 514,
+        "bytes": 66923
+      },
+      "reason": "实测下降：branches 402→363, statements 567→514, bytes 68338→66923"
+    },
+    {
+      "date": "2026-12-28",
+      "path": "src/main/engine/session/sessionSwitchCoordinator.ts",
+      "action": "prune",
+      "from": {
+        "branches": 363,
+        "statements": 514,
+        "bytes": 66923
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []
