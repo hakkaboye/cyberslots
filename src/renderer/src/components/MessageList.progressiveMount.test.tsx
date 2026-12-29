@@ -878,7 +878,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     // searchHighlight 首挂命中前缀立即全挂
     const { host: hSearch, root: rSearch } = mountHost();
     await act(async () => {
-      useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-3', nonce: 1 } });
+      useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-3', query: '', nonce: 1 } });
       rSearch.render(
         <MessageList
           sessionId={sid}
@@ -912,7 +912,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     const searchDirect = io.findLatestByMargin('0px')!;
     expect(hSearchRt.querySelectorAll('[data-msg-id]')).toHaveLength(40);
     await act(async () => {
-      useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-2', nonce: 2 } });
+      useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-2', query: '', nonce: 2 } });
     });
     expect(hSearchRt.querySelectorAll('[data-msg-id]')).toHaveLength(70);
     expect(hSearchRt.querySelector('[data-progressive-placeholder]')).toBeNull();
