@@ -10,8 +10,10 @@
  */
 
 import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstat as lstatAsync, readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 
+import { BoundedLruCache } from '@shared/boundedCache';
 import type { ChangeGitState } from '@shared/changesVisibility';
 
 import { chunkPathspecs, parsePorcelainV1Z, PathspecTooLongError } from '../util/gitPathspec';
@@ -725,19 +727,133 @@ async function readCommittedPathsSinceBaseline(
   return { kind: 'paths', paths: out };
 }
 
-/** 同请求单飞表 + 失效代次：提交/推送/合流后推进代次，阻断在途陈旧分类结果复用。 */
+/** 同请求单飞表 + 2s 短 TTL 有界 LRU 结果缓存（带 fs/git 指纹强校验）+ 失效代次：提交/推送/合流/外部 git 写入立即失效，无变更连发免重复 spawn git。 */
+const CLASSIFY_RESULT_TTL_MS = 2_000;
+const CLASSIFY_RESULT_MAX_ENTRIES = 32;
+const CLASSIFY_RESULT_MAX_BYTES = 2 * 1024 * 1024;
+const CLASSIFY_CACHE_MAX_FILES = 200;
+const MAX_SMALL_GIT_META_BYTES = 4096;
 let classifyEpoch = 0;
-const classifyInflight = new Map<string, { epoch: number; promise: Promise<ClassifySessionChangesDetailedResult> }>();
+const classifyInflight = new Map<string, { epoch: number; promise: Promise<ClassifyRunOutput> }>();
+interface ClassifyCachedEntry {
+  epoch: number;
+  at: number;
+  repoTops: readonly string[];
+  fsFingerprint: string;
+  result: ClassifySessionChangesDetailedResult;
+}
+const classifyResultCache = new BoundedLruCache<string, ClassifyCachedEntry>({
+  maxEntries: CLASSIFY_RESULT_MAX_ENTRIES,
+  maxBytes: CLASSIFY_RESULT_MAX_BYTES,
+  sizeOf: (k, v) => k.length * 2 + v.fsFingerprint.length * 2 + v.result.states.size * 128 + 256,
+});
+
+interface ClassifyRunOutput extends ClassifySessionChangesDetailedResult {
+  readonly repoTops: readonly string[];
+}
+
+async function statToken(target: string, followSymlink: boolean): Promise<string> {
+  try {
+    const st = followSymlink ? await statAsync(target) : await lstatAsync(target);
+    return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? 'ENOENT' : 'ERR';
+  }
+}
+
+async function readSmallUtf8(target: string): Promise<string | null> {
+  try {
+    const st = await statAsync(target);
+    if (!st.isFile() || st.size > MAX_SMALL_GIT_META_BYTES) return null;
+    return (await readFileAsync(target, 'utf8')).trim();
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? '' : null;
+  }
+}
+
+async function resolveGitDirs(repoTop: string): Promise<{ gitDir: string; commonDir: string } | null> {
+  const dotGit = join(repoTop, '.git');
+  try {
+    const st = await lstatAsync(dotGit);
+    if (st.isDirectory()) {
+      return { gitDir: dotGit, commonDir: dotGit };
+    }
+    if (!st.isFile() || st.size > MAX_SMALL_GIT_META_BYTES) return null;
+    const raw = (await readFileAsync(dotGit, 'utf8')).trim();
+    if (!raw.startsWith('gitdir:')) return null;
+    const gitDir = resolvePath(repoTop, raw.slice('gitdir:'.length).trim());
+    const commondirText = await readSmallUtf8(join(gitDir, 'commondir'));
+    if (commondirText === null) return null;
+    const commonDir = commondirText ? resolvePath(gitDir, commondirText) : gitDir;
+    return { gitDir, commonDir };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 轻量异步文件系统与 Git 元数据指纹（零子进程、不阻塞事件循环）：
+ * 任一 `.git/HEAD`、当前分支 ref、`packed-refs`、`index`、`config`、根/父目录 `.gitignore` 或条目文件变动即刻判失效。
+ */
+async function computeClassifyFsFingerprint(
+  repoTops: readonly string[],
+  entries: readonly SessionChangeGitInput[],
+): Promise<string | null> {
+  if (repoTops.length === 0 || entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
+  const repoParts = await Promise.all(
+    repoTops.map(async (top): Promise<string | null> => {
+      const dirs = await resolveGitDirs(top);
+      if (!dirs) return null;
+      const headText = await readSmallUtf8(join(dirs.gitDir, 'HEAD'));
+      if (headText === null) return null;
+      let refValue = '';
+      if (headText.startsWith('ref:')) {
+        const refRel = headText.slice('ref:'.length).trim();
+        if (!refRel || refRel.includes('..')) return null;
+        const val = await readSmallUtf8(join(dirs.commonDir, refRel));
+        if (val === null) return null;
+        refValue = val;
+      }
+      const [indexTok, packedTok, cfgTok, rootIgnoreTok] = await Promise.all([
+        statToken(join(dirs.gitDir, 'index'), true),
+        statToken(join(dirs.commonDir, 'packed-refs'), true),
+        statToken(join(dirs.commonDir, 'config'), true),
+        statToken(join(top, '.gitignore'), false),
+      ]);
+      return `R:${top}|H:${headText}|F:${refValue}|I:${indexTok}|P:${packedTok}|C:${cfgTok}|G:${rootIgnoreTok}`;
+    }),
+  );
+  if (repoParts.some((p) => p === null)) return null;
+
+  const seenDirs = new Set<string>();
+  const parentDirs: string[] = [];
+  for (const e of entries) {
+    const parent = dirname(e.path);
+    if (!seenDirs.has(parent)) {
+      seenDirs.add(parent);
+      parentDirs.push(parent);
+    }
+  }
+  const [entryParts, ignoreParts] = await Promise.all([
+    Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
+    Promise.all(parentDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+  ]);
+  return [...(repoParts as string[]), ...entryParts, ...ignoreParts].join('\n');
+}
 
 export function invalidateGitClassifyInflight(checkoutKey?: string): void {
   classifyEpoch += 1;
   if (!checkoutKey) {
     classifyInflight.clear();
+    classifyResultCache.clear();
     return;
   }
   const needle = checkoutKey.toLowerCase();
   for (const k of [...classifyInflight.keys()]) {
     if (k.toLowerCase().includes(needle)) classifyInflight.delete(k);
+  }
+  for (const k of classifyResultCache.keys()) {
+    if (k.toLowerCase().includes(needle)) classifyResultCache.delete(k);
   }
 }
 
@@ -788,7 +904,8 @@ export async function classifySessionChangeGitStatesDetailed(
   }
 
   if (opts?.fresh) {
-    return runClassifySessionChangeGitStates(trackable, roots, opts);
+    const { states, checkFailed } = await runClassifySessionChangeGitStates(trackable, roots, opts);
+    return { states, checkFailed };
   }
 
   const multiHeadSig = opts?.baselineGitHeads
@@ -812,6 +929,14 @@ export async function classifySessionChangeGitStatesDetailed(
   let retries = 0;
   for (;;) {
     const startEpoch = classifyEpoch;
+    const cached = classifyResultCache.get(key);
+    if (cached && cached.epoch === startEpoch && Date.now() - cached.at < CLASSIFY_RESULT_TTL_MS) {
+      const currentFp = await computeClassifyFsFingerprint(cached.repoTops, trackable);
+      if (currentFp !== null && currentFp === cached.fsFingerprint) {
+        return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
+      }
+      classifyResultCache.delete(key);
+    }
     const existing = classifyInflight.get(key);
     if (existing && existing.epoch === startEpoch) {
       const shared = await existing.promise;
@@ -831,6 +956,18 @@ export async function classifySessionChangeGitStatesDetailed(
       retries += 1;
       continue;
     }
+    if (!resolved.checkFailed && classifyEpoch === startEpoch) {
+      const fp = await computeClassifyFsFingerprint(resolved.repoTops, trackable);
+      if (fp !== null) {
+        classifyResultCache.set(key, {
+          epoch: startEpoch,
+          at: Date.now(),
+          repoTops: resolved.repoTops,
+          fsFingerprint: fp,
+          result: { states: new Map(resolved.states), checkFailed: false },
+        });
+      }
+    }
     return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
   }
 }
@@ -848,7 +985,7 @@ async function runClassifySessionChangeGitStates(
   entries: readonly SessionChangeGitInput[],
   roots: readonly string[],
   opts?: ClassifySessionChangesOptions,
-): Promise<ClassifySessionChangesDetailedResult> {
+): Promise<ClassifyRunOutput> {
   const result = new Map<string, ChangeGitState>();
   let checkFailed = false;
   // 请求作用域祖先目录 realpath 缓存：跨 ownerRootForPath 与候选路径解析复用，请求结束即随函数栈释放。
@@ -1209,5 +1346,6 @@ async function runClassifySessionChangeGitStates(
     }),
   );
 
-  return { states: result, checkFailed };
+  const repoTops = [...byRepo.values()].map((b) => b.canonicalTop).sort();
+  return { states: result, checkFailed, repoTops };
 }

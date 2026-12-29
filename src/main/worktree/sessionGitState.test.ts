@@ -32,6 +32,7 @@ import {
   classifySessionChangeGitStates,
   classifySessionChangeGitStatesDetailed,
   classifySessionPathCandidate,
+  invalidateGitClassifyInflight,
   readBaselineGitHead,
 } from './sessionGitState';
 
@@ -748,6 +749,57 @@ exit $rc
       existsSpy.mockRestore();
       exactSpy.mockRestore();
       rawSpy.mockRestore();
+    }
+  });
+
+  it('2s 短 TTL 结果缓存在仓库与文件未变时复用结果（零额外 git spawn），外部提交/文件改动/fresh/主动失效均立即穿透', async () => {
+    const repo = makeTempDir('cs-gitstate-ttlcache-');
+    initRepo(repo);
+    const file = join(repo, 'cached.ts');
+    writeFileSync(file, 'v1\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+    const baseline = await readBaselineGitHead(repo);
+
+    writeFileSync(file, 'v2-dirty\n');
+    const entries = [{ path: file, status: 'modified' as const }];
+    const opts = { baselineGitHead: baseline, baselineGitRoot: repo };
+
+    const rawSpy = vi.spyOn(gitRunner, 'gitReadRaw');
+    try {
+      const first = await classifySessionChangeGitStatesDetailed(entries, [repo], opts);
+      expect(first.checkFailed).toBe(false);
+      expect(first.states.get(file)).toBe('uncommitted');
+      const callsAfterFirst = rawSpy.mock.calls.length;
+      expect(callsAfterFirst).toBeGreaterThan(0);
+
+      // 1) 无变化连发：直接命中 2s 结果缓存（零新增 gitReadRaw 调用）
+      const second = await classifySessionChangeGitStatesDetailed(entries, [repo], opts);
+      expect(second.states.get(file)).toBe('uncommitted');
+      expect(rawSpy.mock.calls.length).toBe(callsAfterFirst);
+
+      // 2) fresh: true 必须绕过缓存现场重查
+      const freshRes = await classifySessionChangeGitStatesDetailed(entries, [repo], { ...opts, fresh: true });
+      expect(freshRes.states.get(file)).toBe('uncommitted');
+      expect(rawSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+
+      // 3) 主动 invalidateGitClassifyInflight 立即清空缓存
+      const callsBeforeInv = rawSpy.mock.calls.length;
+      invalidateGitClassifyInflight();
+      const afterInv = await classifySessionChangeGitStatesDetailed(entries, [repo], opts);
+      expect(afterInv.states.get(file)).toBe('uncommitted');
+      expect(rawSpy.mock.calls.length).toBeGreaterThan(callsBeforeInv);
+
+      // 4) 外部 git commit（未调用 invalidateGitClassifyInflight）：fs 指纹感知 .git ref/index 变动并立即穿透
+      const callsBeforeCommit = rawSpy.mock.calls.length;
+      git(repo, ['add', 'cached.ts']);
+      git(repo, ['commit', '-m', 'external commit']);
+      const afterCommit = await classifySessionChangeGitStatesDetailed(entries, [repo], opts);
+      expect(afterCommit.states.get(file)).toBe('committed');
+      expect(rawSpy.mock.calls.length).toBeGreaterThan(callsBeforeCommit);
+    } finally {
+      rawSpy.mockRestore();
+      invalidateGitClassifyInflight();
     }
   });
 });

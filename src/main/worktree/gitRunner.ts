@@ -8,7 +8,7 @@ import {
   type WorktreeCleanupResidue,
 } from '@shared/worktreeIsolate';
 import { KILL_TREE_GRACE_MS, killProcessTree } from '../platform/processTree';
-import { noteMainActivity } from '../system/mainActivity';
+import { beginMainInFlight, noteMainActivity } from '../system/mainActivity';
 import { recordGitCall } from '../system/gitTelemetry';
 import { perfNow } from '@shared/perfWindow';
 import { createAsyncSemaphore } from '../util/concurrency';
@@ -113,6 +113,7 @@ async function execGit(
   options: { timeout: number; maxBuffer?: number; extraEnv?: Record<string, string>; unsetEnv?: readonly string[] },
 ): Promise<{ stdout: string; stderr: string }> {
   noteMainActivity('git');
+  const endInFlight = beginMainInFlight('git');
   const start = perfNow();
   try {
     const res = await execFileAsync('git', ['-C', cwd, ...args], {
@@ -130,6 +131,8 @@ async function execGit(
       timedOut: Boolean(e?.killed || e?.signal === 'SIGTERM'),
     });
     throw err;
+  } finally {
+    endInFlight();
   }
 }
 
@@ -222,33 +225,40 @@ export function gitRawWithInput(
   unsetEnv?: readonly string[],
 ): Promise<GitRawWithInputResult> {
   noteMainActivity('git');
+  const endInFlight = beginMainInFlight('git');
   const start = perfNow();
-  return new Promise((resolve) => {
-    const child = execFile(
-      'git',
-      ['-C', cwd, ...args],
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 256 * 1024 * 1024,
-        env: gitEnv(extraEnv, unsetEnv),
-      },
-      (err, stdout, stderr) => {
-        const e = err as { code?: unknown; message?: unknown; killed?: boolean } | null;
-        const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
-        const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
-        const fallbackErr =
-          e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
-        recordGitCall('gitRunner', args, perfNow() - start, { ok: !e, timedOut: Boolean(e?.killed) });
-        resolve({
-          code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
-          stdout: outStr,
-          stderr: errStr || fallbackErr,
-        });
-      },
-    );
-    child.stdin?.on('error', () => undefined);
-    child.stdin?.end(input);
+  return new Promise((resolve, reject) => {
+    try {
+      const child = execFile(
+        'git',
+        ['-C', cwd, ...args],
+        {
+          timeout: timeoutMs,
+          windowsHide: true,
+          maxBuffer: 256 * 1024 * 1024,
+          env: gitEnv(extraEnv, unsetEnv),
+        },
+        (err, stdout, stderr) => {
+          endInFlight();
+          const e = err as { code?: unknown; message?: unknown; killed?: boolean } | null;
+          const outStr = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+          const errStr = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+          const fallbackErr =
+            e && !outStr && !errStr ? (err instanceof Error ? err.message : String(e.message ?? err)) : '';
+          recordGitCall('gitRunner', args, perfNow() - start, { ok: !e, timedOut: Boolean(e?.killed) });
+          resolve({
+            code: e ? (typeof e.code === 'number' ? e.code : -1) : 0,
+            stdout: outStr,
+            stderr: errStr || fallbackErr,
+          });
+        },
+      );
+      child.stdin?.on('error', () => undefined);
+      child.stdin?.end(input);
+    } catch (err) {
+      endInFlight();
+      reject(err);
+    }
   });
 }
 
@@ -348,6 +358,7 @@ export function gitSpawnRaw(
   opts: GitSpawnRawOptions = {},
 ): Promise<GitSpawnRawResult> {
   noteMainActivity('git');
+  const endInFlight = beginMainInFlight('git');
   const start = perfNow();
   const timeoutMs = opts.timeoutMs ?? 60_000;
   const maxBytes = opts.maxOutputBytes ?? DEFAULT_SPAWN_OUTPUT_MAX_BYTES;
@@ -365,6 +376,7 @@ export function gitSpawnRaw(
     const finish = (code: number, fallbackErr?: string): void => {
       if (settled) return;
       settled = true;
+      endInFlight();
       if (timer) clearTimeout(timer);
       if (destroyTimer) clearTimeout(destroyTimer);
       recordGitCall('gitRunner', args, perfNow() - start, { ok: code === 0, timedOut });

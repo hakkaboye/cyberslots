@@ -139,7 +139,20 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
   const refreshKeyRef = useRef(`${sessionId}|${refreshTick}|${worktreeDirtyNonce}`);
   refreshKeyRef.current = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
 
+  const prevMainTriggerRef = useRef<{ sessionId: string; status: typeof status; fileToolTick: number } | null>(null);
+
   useEffect(() => {
+    const prev = prevMainTriggerRef.current;
+    prevMainTriggerRef.current = { sessionId, status, fileToolTick };
+    const sameSession = prev !== null && prev.sessionId === sessionId;
+    const isBusy = status === 'running' || status === 'awaiting';
+    const wasBusy =
+      prev !== null && (prev.status === 'running' || prev.status === 'awaiting' || prev.status === 'starting');
+    // 仅在回合由忙转闲（shell 扫尾异步落账）或闲态同会话文件工具计数递增时追加 [900, 1800]ms 扫尾重试；
+    // 运行中每次 fileToolTick 变更已直发一次单飞查询，不再在活跃回合内叠加 3 倍 timer 风暴；
+    // 切入早已 idle/closed/starting 的历史会话只拉 1 次。
+    const shouldSettleRetry =
+      sameSession && !isBusy && (wasBusy || (prev !== null && prev.fileToolTick !== fileToolTick));
     let alive = true;
     // 依赖变化时仅在无缓存时标记 loading（有缓存则静默刷新，不闪屏）。
     if (!getCachedChanges(sessionId)) setLoading(true);
@@ -180,7 +193,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
         });
     };
     fetchNow();
-    const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(fetchNow, delay));
+    const timers = shouldSettleRetry ? CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(fetchNow, delay)) : [];
     return () => {
       alive = false;
       reqSeqRef.current += 1;
