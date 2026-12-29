@@ -65,4 +65,42 @@ describe('acpPermission：审批决策骨架', () => {
       title: '需要授权',
     });
   });
+
+  it('H3 strictAllowOnceOnly：仅唯一 allow_once 自动放行；多 allow_once 或缺失在 unattended 取消、交互转 ask', () => {
+    // 1 个 allow_once + 2 个 allow_always → 唯一 allow_once，自动放行
+    expect(
+      planAcpPermission(
+        input({
+          autoApprove: true,
+          strictAllowOnceOnly: true,
+          options: [
+            { optionId: 'always-sess', name: 'Always Session', kind: 'allow_always', rawKind: 'allow_always' },
+            { optionId: 'once-1', name: 'Allow Once', kind: 'allow_once', rawKind: 'allow_once' },
+            { optionId: 'always-perm', name: 'Always', kind: 'allow_always', rawKind: 'allow_always' },
+          ],
+        }),
+      ),
+    ).toEqual({ action: 'auto', optionId: 'once-1', picked: 'allow' });
+
+    // 多个 allow_once：交互 yolo 转 ask，无人值守取消（auto-no-allow）
+    const multiAllowOnce = [
+      { optionId: 'once-a', name: 'Allow A', kind: 'allow_once', rawKind: 'allow_once' },
+      { optionId: 'once-b', name: 'Allow B', kind: 'allow_once', rawKind: 'allow_once' },
+    ];
+    expect(
+      planAcpPermission(input({ autoApprove: true, strictAllowOnceOnly: true, options: multiAllowOnce })),
+    ).toMatchObject({ action: 'ask', requestId: 'req-1' });
+    expect(
+      planAcpPermission(input({ autoApprove: true, strictAllowOnceOnly: true, unattended: true, options: multiAllowOnce })),
+    ).toEqual({ action: 'cancel', reason: 'auto-no-allow' });
+
+    // 零 allow_once：交互 yolo 转 ask，无人值守取消，空选项返回 no-options
+    const onlyAlways = [{ optionId: 'always', name: 'Always', kind: 'allow_always', rawKind: 'allow_always' }];
+    expect(
+      planAcpPermission(input({ autoApprove: true, strictAllowOnceOnly: true, unattended: true, options: onlyAlways })),
+    ).toEqual({ action: 'cancel', reason: 'auto-no-allow' });
+    expect(
+      planAcpPermission(input({ autoApprove: true, strictAllowOnceOnly: true, unattended: true, options: [] })),
+    ).toEqual({ action: 'cancel', reason: 'no-options' });
+  });
 });

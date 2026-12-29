@@ -4,49 +4,47 @@
  * 复用基座：
  *  - `EngineSessionPipeline` + `AcpSessionCore` + `AcpTurnDriver` + `AcpTurnSuppression`
  *  - `acpInitialize` / `acpOpenSession` / `planAcpPermission` / `spawnAcpProcess`
- *  - `NdjsonAcpChannel` + `acpWireDecoder`
+ *  - `NdjsonAcpChannel` + `acpWireDecoder` + `CustomAcpControls` + `CustomAcpInteractions`
  *
  * 核心契约：
- *  1. 诚实两档权限 `default` / `yolo`：严格 `rawKind === 'allow_once'` 才自动放行，其余选项交用户确认；
+ *  1. 诚实两档权限 `default` / `yolo`：严格唯一 `rawKind === 'allow_once'` 才自动放行，其余选项交用户确认或无人值守取消；
  *  2. `readOnly === true` 强制 `approval-veto`（拒绝全部审批，实现 `ReadOnlyAttestable`）；
- *  3. 统一取消状态机：`cancel()` 立即开启 post-cancel 抑制、撤销待批权限、发 `session/cancel` 并武装有限宽限兜底；
+ *  3. 双定时器分离：普通用户取消走 `cancelGraceTimer`（保活 + `still settling` 防串账），看门狗超时走 `watchdogGraceTimer`（强制退役）；
  *  4. 恢复契约 653 / 587：仅在 `configFingerprint` 一致且 agent 声明 `loadSession`/`resume` 时恢复，
- *     降级前先 `cancelReplaySettlements()` 清定时器防竞态，失败透出 `session.contextLost`；
+ *     降级前先 `cancelReplaySettlements()` 与重置控制面状态，失败透出 `session.contextLost`；
  *  5. 附件契约 465：仅在 agent 声明 `promptCapabilities.image` 且属白名单安全格式时内联图片，其余退化为路径引用。
  */
 
-import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
-import type { CustomAcpConfigFingerprint } from '@shared/customAcp';
-import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
+import type { CustomAcpConfigFingerprint, CustomAcpPromptUsageMode } from '@shared/customAcp';
+import { resolveEffectivePromptUsageMode } from '@shared/customAcpCatalog';
 import type { ModelSwitchEffect } from '@shared/modelSwitchEffect';
-import { isPlainRecord } from '@shared/jsonNarrow';
 import type { PermissionMode } from '@shared/types';
 
 import { customAcpProfileStore, type CustomAcpProfileStore } from '../../config/customAcpProfileStore';
+import type { CustomAcpRuntimeSource } from '../../config/customAcpRuntime';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { ACP_METHOD } from '../acp/acpChannel';
 import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
-import { planAcpPermission } from '../acp/acpPermission';
 import { spawnAcpProcess, type AcpProcess, type AcpProcessExitInfo } from '../acp/acpProcess';
 import { AcpSessionCore } from '../acp/acpSessionCore';
 import { AcpTurnDriver } from '../acp/acpTurnDriver';
 import { AcpTurnSuppression, type AcpSuppressionTiming } from '../acp/acpTurnSuppression';
 import { acpCumulativeBreakdown } from '../acp/acpWire';
 import { isTextLikePath, readInlineImageAsync } from '../attachments';
-import type { UsageBreakdown } from '../turnUsage';
 import type {
   DialectCensusAware,
   EffortSyncResult,
   EffortSyncable,
   EngineAdapter,
   Forkable,
+  PermissionAnswerOutcome,
   ReadOnlyAttestable,
   ReadOnlyAttestation,
 } from '../EngineAdapter';
@@ -60,31 +58,20 @@ import {
   type ResolvedProtocolProfile,
 } from '../ir';
 import { DEFAULT_ACP_FALLBACK_PROFILE } from '../plugins/acp.plugin';
+import type { UsageBreakdown } from '../turnUsage';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { buildCustomAcpSpawnEnv, createCustomAcpRedactor } from './acpEnv';
 import { decodeCustomAcpSessionUpdate } from './acpWireDecoder';
-import {
-  coerceElicitationFieldAnswer,
-  parseCustomAcpElicitationParams,
-  type CustomAcpElicitationField,
-} from './dialect/elicitation';
+import { CustomAcpControls } from './customAcpControls';
+import { CustomAcpInteractions, type PendingPermission } from './customAcpInteractions';
 import {
   classifyCustomAcpError,
-  deriveCustomAcpModelAndEffort,
-  findCustomAcpModeConfigOption,
-  findCustomAcpModelConfigOption,
-  findCustomAcpThoughtConfigOption,
-  parseCustomAcpConfigOptions,
+  parseCustomAcpForkResult,
   parseCustomAcpInitialize,
-  parseCustomAcpModels,
-  parseCustomAcpModes,
-  parseCustomAcpPermissionParams,
   parseCustomAcpPromptResult,
   parseCustomAcpSessionOpen,
   parseSessionUpdateParams,
   type ParsedCustomAcpConfigOption,
-  type ParsedCustomAcpModelsState,
-  type ParsedCustomAcpModesState,
 } from './dialect/jsonRpc';
 import { NdjsonAcpChannel } from './ndjsonAcpChannel';
 
@@ -97,7 +84,8 @@ const SESSION_CLOSE_TIMEOUT_MS = 800;
 const SESSION_FORK_TIMEOUT_MS = 30_000;
 const FORK_CLOSE_TIMEOUT_MS = 1_000;
 const CONTROL_TIMEOUT_MS = 30_000;
-const CANCEL_GRACE_MS = 5_000;
+const CANCEL_GRACE_MS = 3_000;
+const UNREQUESTED_CANCEL_GRACE_MS = 800;
 const PROMPT_CANCELLED = Symbol('prompt-cancelled');
 
 const AUDIO_MIME_BY_EXT: Readonly<Record<string, string>> = {
@@ -110,22 +98,6 @@ const AUDIO_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.aac': 'audio/aac',
   '.webm': 'audio/webm',
 };
-
-type ElicitationResponse =
-  | { action: 'accept'; content: Record<string, string | string[] | boolean | number> }
-  | { action: 'decline' }
-  | { action: 'cancel' };
-
-type PendingPermission =
-  | {
-      readonly kind: 'permission';
-      readonly resolve: (response: { outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }) => void;
-    }
-  | {
-      readonly kind: 'elicitation';
-      readonly field: CustomAcpElicitationField;
-      readonly resolveAnswer: (value: { cancelled: true } | { cancelled: false; value: string | string[] | boolean | number | undefined }) => void;
-    };
 
 export interface CustomAcpInjectedTransport {
   readonly stdin: Writable;
@@ -143,6 +115,9 @@ export interface CustomAcpAdapterOptions {
   readonly initialModel?: string;
   readonly initialEffort?: string;
   readonly initialPromptUsageBaseline?: UsageBreakdown;
+  /** 会话元数据中是否仍存在持久化的旧基线或模式字段（用于 per-turn 或降级新建时清空落盘残留）。 */
+  readonly hasPersistedPromptUsageBaseline?: boolean;
+  readonly promptUsageMode?: CustomAcpPromptUsageMode;
   readonly initialPlanMode?: boolean;
   readonly controlTimeoutMs?: number;
   readonly resumeSessionId?: string;
@@ -165,6 +140,12 @@ export interface CustomAcpAdapterOptions {
     env: NodeJS.ProcessEnv;
     redact: (s: string) => string;
   }) => CustomAcpInjectedTransport;
+}
+
+interface RetireRuntimeOptions {
+  readonly reason: string;
+  readonly stopReason: 'error' | 'cancelled';
+  readonly error?: { readonly code?: string; readonly transient?: boolean };
 }
 
 export { DEFAULT_ACP_FALLBACK_PROFILE };
@@ -192,8 +173,9 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnDriver: AcpTurnDriver<PendingPermission>;
   private readonly suppression: AcpTurnSuppression;
+  private readonly controls: CustomAcpControls;
+  private readonly interactions: CustomAcpInteractions;
 
-  private permissionMode: PermissionMode;
   private engineSessionId = '';
   private proc: AcpProcess | undefined;
   private injectedTransport: CustomAcpInjectedTransport | undefined;
@@ -207,32 +189,35 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
   private supportsImagePrompt = false;
   private supportsEmbeddedContextPrompt = false;
   private supportsAudioPrompt = false;
-  private planActive = false;
-  private desiredPlanMode: boolean | undefined;
-  private prePlanModeId: string | undefined;
+  private acpResumable = false;
   private effectiveSystemPrompt: string | undefined;
   private systemPromptPending = false;
 
-  private modelsState: ParsedCustomAcpModelsState | undefined;
-  private modesState: ParsedCustomAcpModesState | undefined;
-  private currentModel = '';
-  private currentEffort: string | undefined;
-  private desiredInitialModel: string | undefined;
-  private desiredInitialEffort: string | undefined;
-  private modelControlUnsupported = false;
-  private effortControlUnsupported = false;
-  private nextTurnModelRequired = false;
-  private nextTurnEffortRequired = false;
   private promptInFlight = false;
   private unsettledPromptRpcs = 0;
   private readonly promptCancelWaiters = new Map<number, () => void>();
+  private promptUsageMode: CustomAcpPromptUsageMode = 'per-turn';
   private promptUsageBaselineSeeded = false;
+  private promptUsageBaselineCleared = false;
   private resumedNativeSession = false;
+  private lastPromptUsage: UsageBreakdown | undefined;
 
   private started = false;
+  private startCompleted = false;
   private disposed = false;
+  private teardownPromise: Promise<void> | undefined;
+  private spawnStartedAt = 0;
+  private runtimeSource: CustomAcpRuntimeSource = 'direct';
+  private channelClosed = false;
+  private channelCloseError: Error | undefined;
+  private exitLogged = false;
+  private readonly startupNonJsonStdout: string[] = [];
   private cancelRequestedForTurn = 0;
+  private watchdogTriggeredTurn = 0;
   private cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  private watchdogGraceTimer: ReturnType<typeof setTimeout> | undefined;
+  private unrequestedCancelTimer: ReturnType<typeof setTimeout> | undefined;
+  private unrequestedCancelAbort: (() => void) | undefined;
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
 
   private static nextKernelSeq = 0;
@@ -246,11 +231,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     this.unattended = opts.unattended === true;
     this.cancelGraceMs = opts.cancelGraceMs ?? CANCEL_GRACE_MS;
     this.controlTimeoutMs = opts.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
-    this.permissionMode = this.readOnly ? 'default' : (opts.permissionMode === 'yolo' ? 'yolo' : 'default');
     this.effectiveSystemPrompt = opts.systemPrompt?.trim() || undefined;
-    this.desiredInitialModel = opts.initialModel?.trim() || undefined;
-    this.desiredInitialEffort = opts.initialEffort?.trim() || undefined;
-    this.desiredPlanMode = opts.initialPlanMode;
     this.lastPromptUsage = opts.initialPromptUsageBaseline;
 
     this.suppression = new AcpTurnSuppression(
@@ -284,17 +265,71 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       usageProfile: this.pipeline.profile.usage,
     });
 
+    this.controls = new CustomAcpControls(
+      {
+        profileId: opts.profileId,
+        readOnly: this.readOnly,
+        controlTimeoutMs: this.controlTimeoutMs,
+        core: this.core,
+        getChannel: () => this.channel,
+        getEngineSessionId: () => this.engineSessionId,
+        isDisposed: () => this.disposed,
+        isStartCompleted: () => this.startCompleted,
+        isChannelClosedOrDisposed: () => this.channelClosed || this.disposed || this.proc?.exited === true,
+        redact: (text) => this.redact(text),
+        emitFrames: (frames) => this.emitFrames(frames),
+      },
+      {
+        permissionMode: opts.permissionMode,
+        initialModel: opts.initialModel,
+        initialEffort: opts.initialEffort,
+        initialPlanMode: opts.initialPlanMode,
+      },
+    );
+
+    this.interactions = new CustomAcpInteractions({
+      readOnly: this.readOnly,
+      unattended: this.unattended,
+      core: this.core,
+      getEngineSessionId: () => this.engineSessionId,
+      getPermissionMode: () => this.controls.getPermissionMode(),
+      isDisposed: () => this.disposed,
+      isTurnActive: () => this.turnDriver.turnActive,
+      getTurnId: () => this.turnDriver.turnId,
+      isTurnCancelledOrWatchdog: (turnId) =>
+        this.cancelRequestedForTurn === turnId || this.watchdogTriggeredTurn === turnId,
+      pauseWatchdog: () => this.turnWatchdog.pause(),
+      resumeWatchdog: () => this.turnWatchdog.resume(),
+      setStatus: (status, detail) => this.pipeline.setStatus(status, detail),
+      redact: (text) => this.redact(text),
+      emitFrames: (frames) => this.emitFrames(frames),
+    });
+
     const timeoutMin = Math.max(0, opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN);
     this.turnWatchdog = new TurnWatchdog(
       () => timeoutMin,
       (min) => {
-        if (!this.turnDriver.turnActive) return;
-        this.turnError = { message: `Custom ACP turn timed out after ${min}m` };
-        void this.cancel();
+        if (this.disposed || !this.turnDriver.turnActive) return;
+        const turnId = this.turnDriver.turnId;
+        if (this.cancelRequestedForTurn === turnId) return;
+        this.watchdogTriggeredTurn = turnId;
+        this.turnError = {
+          message: `Custom ACP turn timed out after ${min}m`,
+          code: 'custom-acp-watchdog-timeout',
+          transient: false,
+        };
+        this.interactions.cancelPendingPermissions('turn-cancel');
+        this.suppression.suppressPostCancel(turnId);
+        if (this.channel && this.engineSessionId) {
+          this.channel.notify(ACP_METHOD.sessionCancel, { sessionId: this.engineSessionId });
+        }
+        this.armWatchdogGraceTimer(turnId, `Custom ACP turn timed out after ${min}m`);
       },
       () => {
-        if (!this.turnDriver.turnActive) return;
-        void this.dispose();
+        if (this.disposed || !this.turnDriver.turnActive) return;
+        const turnId = this.turnDriver.turnId;
+        if (this.watchdogTriggeredTurn !== turnId) return;
+        this.retireWatchdogHungTurn(turnId, 'Custom ACP turn watchdog kill escalated');
       },
     );
 
@@ -310,7 +345,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         return err ? { error: err } : undefined;
       },
       onCancelPermissions: () => {
-        this.cancelPendingPermissions();
+        this.interactions.cancelPendingPermissions('turn-cancel');
       },
     });
   }
@@ -336,15 +371,34 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     this.pipeline.applyDecodeResult(decodeResult(frames));
   }
 
+  private assertStartAlive(): void {
+    if (this.channelClosed || this.disposed || this.proc?.exited === true) {
+      throw this.channelCloseError ?? new Error('ACP stdout stream ended');
+    }
+  }
+
   async start(): Promise<{ engineSessionId: string }> {
     if (this.disposed) throw new Error('CustomAcpAdapter has already been disposed');
-    if (this.started && this.engineSessionId) return { engineSessionId: this.engineSessionId };
+    if (this.startCompleted && this.engineSessionId) return { engineSessionId: this.engineSessionId };
 
     const resolved = this.store.resolveForSpawn(this.opts.profileId);
     if (!resolved.ok) {
+      log.warn('engine.acp-custom', 'custom ACP start resolve failed', {
+        profileId: this.opts.profileId,
+        sessionId: this.opts.sessionId,
+        code: resolved.code,
+        error: resolved.message,
+      });
       throw new Error(resolved.message);
     }
 
+    this.promptUsageMode = resolveEffectivePromptUsageMode(
+      resolved.profile,
+      this.opts.promptUsageMode,
+      this.opts.profileId,
+    );
+    this.runtimeSource = resolved.runtimeSource;
+    this.spawnStartedAt = Date.now();
     this.redact = createCustomAcpRedactor(Object.values(resolved.decryptedEnv));
     if (!this.effectiveSystemPrompt && resolved.systemPrompt) {
       this.effectiveSystemPrompt = resolved.systemPrompt;
@@ -380,6 +434,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         env,
         shell: false,
         rawStdioOnly: true,
+        destroyPipesAfterExitGraceMs: Math.max(2_000, (this.opts.eofDrainMs ?? 500) + 500),
         redactStderrLine: this.redact,
         logScope: 'engine.acp-custom',
         onExit: (info) => this.handleProcessExit(info),
@@ -394,6 +449,18 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       closeTransport = () => proc.dispose();
     }
 
+    log.info('engine.acp-custom', 'custom ACP process spawn', {
+      profileId: this.opts.profileId,
+      sessionId: this.opts.sessionId,
+      pid: this.proc?.pid,
+      command: this.redact(resolved.spawnSpec.command),
+      entry: this.redact(resolved.realPath),
+      argCount: resolved.profile.args.length,
+      runtimeSource: resolved.runtimeSource,
+      usesElectronNode: resolved.usesElectronNode,
+      unwrapped: resolved.spawnSpec.unwrapped,
+    });
+
     const channel = new NdjsonAcpChannel({
       stdin,
       stdout,
@@ -401,7 +468,16 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       eofDrainMs: this.opts.eofDrainMs,
       logScope: 'engine.acp-custom',
       redact: this.redact,
-      onClosed: (reason) => this.handleChannelClosed(reason),
+      onNonJsonLine: (line) => {
+        if (this.started || !line.trim()) return;
+        this.startupNonJsonStdout.push(line);
+        if (this.startupNonJsonStdout.length > 8) this.startupNonJsonStdout.shift();
+      },
+      onClosed: (reason) => {
+        this.channelClosed = true;
+        this.channelCloseError = reason;
+        this.handleChannelClosed(reason);
+      },
     });
     this.channel = channel;
 
@@ -409,10 +485,10 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       this.handleSessionUpdate(params);
     });
     channel.onRequest(ACP_METHOD.requestPermission, (params) => {
-      return this.handlePermissionRequest(params);
+      return this.interactions.handlePermissionRequest(params);
     });
     channel.onRequest(ACP_METHOD.elicitationCreate, (params) => {
-      return this.handleElicitationRequest(params);
+      return this.interactions.handleElicitationRequest(params);
     });
 
     try {
@@ -429,6 +505,8 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         onProtocolMismatch: (actual) =>
           new Error(`Unsupported ACP protocol version: ${String(actual)} (expected 1)`),
       });
+      this.assertStartAlive();
+
       const parsedInit = parseCustomAcpInitialize(initRes.raw);
       this.supportsLoadSession = parsedInit.supportsLoadSession;
       this.supportsResumeSession = parsedInit.supportsResumeSession;
@@ -439,6 +517,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       this.supportsAudioPrompt = parsedInit.supportsAudioPrompt;
 
       const acpResumable = this.supportsLoadSession || this.supportsResumeSession;
+      this.acpResumable = acpResumable;
       const fpOk = fingerprintsMatch(this.opts.expectedConfigFingerprint, resolved.configFingerprint);
       const canAttemptResume = Boolean(this.opts.resumeSessionId && acpResumable && fpOk);
       let resumedSuccessfully = false;
@@ -448,6 +527,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         contextLostReason = 'custom-acp-config-changed';
       }
 
+      this.controls.resetForSessionOpen();
       const openRaw = await acpOpenSession(channel, {
         params: { cwd: this.opts.cwd, mcpServers: [] },
         resumeSessionId: canAttemptResume ? this.opts.resumeSessionId : undefined,
@@ -473,9 +553,10 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
           this.suppression.endReplay({ expectReplay, aborted });
         },
         onFallback: async (err, createFresh) => {
-          // P1-4 竞态收口：先清除全部回放定时器再解除抑制，避免 1200ms 延迟回写 idleSuppressed=true
+          // P1-4 竞态收口：先清除全部回放定时器与控制态再降级，避免 1200ms 延迟回写或旧推送串台
           this.suppression.cancelReplaySettlements();
           this.suppression.setIdleSuppressed(false);
+          this.controls.resetForSessionOpen();
           contextLostReason = 'resume-fallback';
           log.warn('engine.acp-custom', 'ACP resume/load failed; falling back to session/new', {
             profileId: this.opts.profileId,
@@ -484,6 +565,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
           return createFresh();
         },
       });
+      this.assertStartAlive();
 
       const opened = parseCustomAcpSessionOpen(openRaw);
       if (canAttemptResume && !contextLostReason && opened.sessionId && opened.sessionId !== this.opts.resumeSessionId) {
@@ -498,19 +580,33 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       this.resumedNativeSession = resumedSuccessfully;
       if (!resumedSuccessfully) this.lastPromptUsage = undefined;
       this.systemPromptPending = Boolean(this.effectiveSystemPrompt && !resumedSuccessfully);
-      this.modelsState = opened.models;
-      this.modesState = opened.modes;
-      this.planActive = !this.readOnly && opened.modes?.currentModeId?.toLowerCase() === 'plan';
-      this.core.setConfigOptions(opened.configOptions ?? []);
+      this.controls.applySessionOpen(opened);
       this.started = true;
 
-      const noticeFrames = await this.applyInitialSessionSelections(resumedSuccessfully);
-      await this.syncExactAgentMode(this.permissionMode);
-      if (this.desiredPlanMode !== undefined) {
-        await this.setPlanMode(this.desiredPlanMode);
+      const noticeFrames = await this.controls.applyInitialSessionSelections(resumedSuccessfully);
+      this.assertStartAlive();
+
+      if (!this.controls.computePlanActive()) {
+        await this.controls.syncExactAgentMode(this.controls.getPermissionMode());
+        this.assertStartAlive();
       }
 
-      const controlFrames = this.buildModelAndEffortFrames();
+      const desiredPlanMode = this.controls.getDesiredPlanMode();
+      if (desiredPlanMode !== undefined && desiredPlanMode !== this.controls.computePlanActive()) {
+        await this.controls.setPlanMode(desiredPlanMode);
+        this.assertStartAlive();
+      }
+
+      const controlFrames = this.controls.buildModelAndEffortFrames();
+      const hasStaleBaseline =
+        this.opts.initialPromptUsageBaseline !== undefined || this.opts.hasPersistedPromptUsageBaseline === true;
+      const shouldClearStaleBaseline =
+        hasStaleBaseline &&
+        (this.promptUsageMode === 'per-turn' || !resumedSuccessfully || this.opts.initialPromptUsageBaseline === undefined);
+      if (shouldClearStaleBaseline) {
+        this.lastPromptUsage = undefined;
+        this.promptUsageBaselineCleared = true;
+      }
       const metaFrames: CanonicalFrame[] = [
         {
           kind: 'session.meta',
@@ -518,9 +614,12 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
             customAcpConfigFingerprint: resolved.configFingerprint,
             acpResumable,
             ...(contextLostReason ? { resumeDowngraded: true } : {}),
+            ...(shouldClearStaleBaseline
+              ? { customAcpPromptUsageBaseline: undefined, customAcpPromptUsageBaselineMode: undefined }
+              : {}),
           },
         },
-        this.buildModesFrame(),
+        this.controls.buildModesFrame(),
         ...controlFrames,
         ...noticeFrames,
         { kind: 'session.status', status: 'idle' },
@@ -532,20 +631,54 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
           transcript: '',
         });
       }
+      this.assertStartAlive();
       this.emitFrames(metaFrames);
+      this.startCompleted = true;
       return { engineSessionId: this.engineSessionId };
     } catch (err) {
       const classified = classifyCustomAcpError(err);
-      const stderrTail = (this.proc?.stderrTail ?? this.injectedTransport?.stderrTail ?? []).slice(-6);
-      const detail = stderrTail.length > 0
-        ? `${this.redact(classified.message)}\n${this.redact(stderrTail.join('\n'))}`
-        : this.redact(classified.message);
+      const drained =
+        this.proc && (this.proc.exited || this.channelClosed)
+          ? await this.proc.waitForExitAndDrain?.(1_500)
+          : undefined;
+      const stderrTail = (drained?.stderrTail ?? this.proc?.stderrTail ?? this.injectedTransport?.stderrTail ?? []).slice(-8);
+      let baseMessage = this.redact(classified.message);
+      if (baseMessage === 'ACP stdout stream ended' && drained) {
+        if (drained.error?.message) {
+          baseMessage = this.redact(drained.error.message);
+        } else if (drained.code !== null && drained.code !== undefined) {
+          baseMessage = `${baseMessage} (exit code ${drained.code})`;
+        } else if (drained.signal) {
+          baseMessage = `${baseMessage} (signal ${drained.signal})`;
+        }
+      }
+      const extraLines =
+        stderrTail.length > 0
+          ? this.redact(stderrTail.join('\n'))
+          : this.startupNonJsonStdout.length > 0
+            ? this.redact(`[stdout] ${this.startupNonJsonStdout.join('\n')}`)
+            : '';
+      const detail = extraLines ? `${baseMessage}\n${extraLines}` : baseMessage;
+      log.warn('engine.acp-custom', 'custom ACP startup failed', {
+        profileId: this.opts.profileId,
+        sessionId: this.opts.sessionId,
+        pid: this.proc?.pid,
+        runtimeSource: this.runtimeSource,
+        code: drained?.code,
+        signal: drained?.signal,
+        durationMs: this.spawnStartedAt ? Date.now() - this.spawnStartedAt : undefined,
+        error: baseMessage.slice(0, 300),
+        ...(extraLines ? { stderrTail: extraLines.slice(0, 500) } : {}),
+      });
       await this.dispose();
       throw new Error(detail);
     }
   }
 
   async prompt(text: string, attachments?: string[]): Promise<void> {
+    if (this.disposed) {
+      throw new Error('CustomAcpAdapter has already been disposed');
+    }
     if (this.promptInFlight || this.unsettledPromptRpcs > 0) {
       throw new Error('Previous ACP prompt is still settling; wait for it or dispose the adapter before starting another turn');
     }
@@ -567,18 +700,24 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     }
 
     await this.suppression.waitForReplaySettled();
-    if (this.disposed) return;
+    if (this.disposed || !this.channel || !this.engineSessionId) return;
 
     this.suppression.clearPostCancel();
     this.suppression.setIdleSuppressed(false);
     this.clearCancelGraceTimer();
+    this.clearWatchdogGraceTimer();
+    this.clearUnrequestedCancelTimer();
     this.turnError = undefined;
-    await this.applyNextTurnSelections();
+    await this.controls.applyNextTurnSelections();
+    if (this.disposed || !this.channel || !this.engineSessionId) return;
 
     const systemPromptBefore = this.systemPromptPending;
     const blocks = await this.buildPromptContentBlocks(text, attachments);
-    const turnId = this.turnDriver.startTurn();
+    if (this.disposed || !this.channel || !this.engineSessionId) return;
+
     this.cancelRequestedForTurn = 0;
+    this.watchdogTriggeredTurn = 0;
+    const turnId = this.turnDriver.startTurn();
 
     try {
       const request = this.channel.request(ACP_METHOD.sessionPrompt, {
@@ -600,18 +739,53 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         this.promptCancelWaiters.delete(turnId);
       }
       this.clearCancelGraceTimer();
-      if (rawRes === PROMPT_CANCELLED || this.turnDriver.turnId !== turnId) return;
+      this.clearWatchdogGraceTimer();
+      if (rawRes === PROMPT_CANCELLED || this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) {
+        return;
+      }
 
       const parsed = parseCustomAcpPromptResult(rawRes);
       this.recordPromptUsage(acpCumulativeBreakdown(parsed.raw));
-      const stopReason = this.cancelRequestedForTurn === turnId ? 'cancelled' : parsed.stopReason;
-      this.turnDriver.finishTurn(stopReason, { emitIdle: !this.disposed });
+      if (this.cancelRequestedForTurn === turnId) {
+        this.turnError = undefined;
+        this.turnDriver.finishTurn('cancelled', { emitIdle: !this.disposed });
+        return;
+      }
+      if (this.watchdogTriggeredTurn === turnId) {
+        this.turnDriver.finishTurn('error', { emitIdle: !this.disposed });
+        return;
+      }
+      if (parsed.stopReason === 'cancelled' && this.proc) {
+        this.turnWatchdog.disarm();
+        const crashed = await this.waitForUnrequestedCancelExit(turnId);
+        this.clearCancelGraceTimer();
+        this.clearWatchdogGraceTimer();
+        if (crashed || this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) {
+          return;
+        }
+        if (this.cancelRequestedForTurn === turnId) {
+          this.turnError = undefined;
+          this.turnDriver.finishTurn('cancelled', { emitIdle: !this.disposed });
+          return;
+        }
+        if (this.watchdogTriggeredTurn === turnId) {
+          this.turnDriver.finishTurn('error', { emitIdle: !this.disposed });
+          return;
+        }
+      }
+      this.turnDriver.finishTurn(parsed.stopReason, { emitIdle: !this.disposed });
     } catch (err) {
       this.clearCancelGraceTimer();
+      this.clearWatchdogGraceTimer();
       this.systemPromptPending ||= systemPromptBefore;
-      if (this.turnDriver.turnId !== turnId) return;
+      if (this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) return;
       if (this.cancelRequestedForTurn === turnId) {
+        this.turnError = undefined;
         this.turnDriver.finishTurn('cancelled', { emitIdle: !this.disposed });
+        return;
+      }
+      if (this.watchdogTriggeredTurn === turnId) {
+        this.turnDriver.finishTurn('error', { emitIdle: !this.disposed });
         return;
       }
       const classified = classifyCustomAcpError(err);
@@ -632,10 +806,57 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     }
   }
 
+  /** H9：未请求取消但 agent 返回 `stopReason:'cancelled'` 时，仅在真实子进程存在时短等 800ms 判定是否进程崩溃。 */
+  private async waitForUnrequestedCancelExit(turnId: number): Promise<boolean> {
+    const proc = this.proc;
+    if (!proc) return false;
+    if (proc.exited) {
+      const drained = await proc.waitForExitAndDrain?.(300);
+      await this.retireRuntime({
+        reason: drained?.error?.message ?? `Custom ACP process exited (code=${String(drained?.code)}, signal=${String(drained?.signal)})`,
+        stopReason: 'error',
+      });
+      return true;
+    }
+    const waitExit = proc.waitForExitAndDrain?.(UNREQUESTED_CANCEL_GRACE_MS);
+    if (!waitExit) return false;
+    const raceOutcome = await new Promise<{ aborted: true } | { aborted: false; info: AcpProcessExitInfo | undefined }>((resolve) => {
+      let settled = false;
+      const done = (value: { aborted: true } | { aborted: false; info: AcpProcessExitInfo | undefined }): void => {
+        if (settled) return;
+        settled = true;
+        this.clearUnrequestedCancelTimer();
+        resolve(value);
+      };
+      this.unrequestedCancelAbort = () => done({ aborted: true });
+      const timer = setTimeout(() => done({ aborted: false, info: undefined }), UNREQUESTED_CANCEL_GRACE_MS);
+      timer.unref?.();
+      this.unrequestedCancelTimer = timer;
+      void waitExit.then((info) => done({ aborted: false, info }), () => done({ aborted: false, info: undefined }));
+    });
+    if (this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) {
+      return true;
+    }
+    if (raceOutcome.aborted) {
+      return false;
+    }
+    if (raceOutcome.info || this.proc?.exited) {
+      const info = raceOutcome.info;
+      await this.retireRuntime({
+        reason: info?.error?.message ?? `Custom ACP process exited (code=${String(info?.code)}, signal=${String(info?.signal)})`,
+        stopReason: 'error',
+      });
+      return true;
+    }
+    return false;
+  }
+
   async cancel(): Promise<void> {
     if (this.disposed || !this.turnDriver.turnActive) return;
     const turnId = this.turnDriver.turnId;
     this.cancelRequestedForTurn = turnId;
+    this.turnError = undefined;
+    this.clearUnrequestedCancelTimer();
     this.suppression.suppressPostCancel(turnId);
     this.turnDriver.notifyCancel();
 
@@ -643,10 +864,20 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       this.channel.notify(ACP_METHOD.sessionCancel, { sessionId: this.engineSessionId });
     }
 
+    if (this.watchdogTriggeredTurn === turnId) {
+      // 看门狗已触发后再由用户取消：保持看门狗退役路径（不装 cancelGraceTimer、不 disarm onKill）。
+      if (!this.watchdogGraceTimer) {
+        this.armWatchdogGraceTimer(turnId, 'Custom ACP cancel timed out after watchdog timeout');
+      }
+      return;
+    }
+
+    this.turnWatchdog.disarm();
     this.clearCancelGraceTimer();
     const timer = setTimeout(() => {
       this.cancelGraceTimer = undefined;
       if (this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) return;
+      this.turnError = undefined;
       this.turnDriver.finishTurn('cancelled', { emitIdle: true });
       this.promptCancelWaiters.get(turnId)?.();
     }, this.cancelGraceMs);
@@ -655,152 +886,19 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
   }
 
   async setModel(modelId: string): Promise<ModelSwitchEffect> {
-    const target = modelId.trim();
-    this.desiredInitialModel = target || undefined;
-    this.nextTurnModelRequired = false;
-    const defer = (): ModelSwitchEffect => {
-      this.nextTurnModelRequired = true;
-      return 'next-turn';
-    };
-    if (!target || this.disposed || !this.channel || !this.engineSessionId || this.modelControlUnsupported) {
-      return defer();
-    }
-    const modelOption = findCustomAcpModelConfigOption(this.core.configOptions);
-    if (modelOption) {
-      try {
-        const res = await this.channel.request(ACP_METHOD.sessionSetConfigOption, {
-          sessionId: this.engineSessionId,
-          configId: modelOption.id,
-          value: target,
-        }, this.controlTimeoutMs);
-        this.applyControlResponse(res, { modelOptionId: modelOption.id, modelValue: target });
-        this.emitFrames(this.buildModelAndEffortFrames());
-        return this.currentModel === target ? 'hot' : defer();
-      } catch (err) {
-        if (classifyCustomAcpError(err).isMethodNotFound) {
-          this.modelControlUnsupported = true;
-          log.warn('engine.acp-custom', 'Agent does not support session/set_config_option for model', {
-            profileId: this.opts.profileId,
-          });
-          return defer();
-        }
-        throw err;
-      }
-    }
-    if (this.modelsState) {
-      try {
-        const res = await this.channel.request(ACP_METHOD.sessionSetModel, {
-          sessionId: this.engineSessionId,
-          modelId: target,
-        }, this.controlTimeoutMs);
-        this.applyControlResponse(res, { modelValue: target });
-        this.emitFrames(this.buildModelAndEffortFrames());
-        return this.currentModel === target ? 'hot' : defer();
-      } catch (err) {
-        if (classifyCustomAcpError(err).isMethodNotFound) {
-          this.modelControlUnsupported = true;
-          log.warn('engine.acp-custom', 'Agent does not support session/set_model', {
-            profileId: this.opts.profileId,
-          });
-          return defer();
-        }
-        throw err;
-      }
-    }
-    return defer();
+    return this.controls.setModel(modelId);
   }
 
   async setEffort(effort: string | undefined): Promise<EffortSyncResult> {
-    const target = effort?.trim() || undefined;
-    this.desiredInitialEffort = target;
-    this.nextTurnEffortRequired = false;
-    const defer = (effective: string | undefined): EffortSyncResult => {
-      this.nextTurnEffortRequired = true;
-      return { effect: 'next-turn', effective };
-    };
-    if (this.disposed || !this.channel || !this.engineSessionId || this.effortControlUnsupported) {
-      return defer(target);
-    }
-    const thoughtOption = findCustomAcpThoughtConfigOption(this.core.configOptions);
-    if (!thoughtOption || (!target && thoughtOption.options.length === 0)) {
-      return defer(target);
-    }
-    if (target && thoughtOption.options.length > 0 && !thoughtOption.options.some((opt) => opt.value === target)) {
-      log.debug('engine.acp-custom', 'Requested effort is not offered by current ACP model', {
-        profileId: this.opts.profileId,
-        requested: target,
-        model: this.currentModel || undefined,
-      });
-      return defer(this.currentEffort);
-    }
-    try {
-      const res = await this.channel.request(ACP_METHOD.sessionSetConfigOption, {
-        sessionId: this.engineSessionId,
-        configId: thoughtOption.id,
-        value: target ?? '',
-      }, this.controlTimeoutMs);
-      this.applyControlResponse(res, { thoughtOptionId: thoughtOption.id, thoughtValue: target ?? '' });
-      this.emitFrames(this.buildModelAndEffortFrames());
-      const effective = this.currentEffort || undefined;
-      if (!target) return { effect: 'hot', effective };
-      return effective === target ? { effect: 'hot', effective } : defer(effective);
-    } catch (err) {
-      if (classifyCustomAcpError(err).isMethodNotFound) {
-        this.effortControlUnsupported = true;
-        log.warn('engine.acp-custom', 'Agent does not support session/set_config_option for thought_level', {
-          profileId: this.opts.profileId,
-        });
-        return defer(target);
-      }
-      throw err;
-    }
+    return this.controls.setEffort(effort);
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
-    if (this.readOnly) {
-      this.permissionMode = 'default';
-      return;
-    }
-    const nextMode: PermissionMode = mode === 'yolo' ? 'yolo' : 'default';
-    await this.syncExactAgentMode(nextMode);
-    this.permissionMode = nextMode;
-    this.emitFrames([this.buildModesFrame()]);
+    return this.controls.setMode(mode);
   }
 
   async setPlanMode(active: boolean): Promise<void> {
-    if (this.readOnly) {
-      this.planActive = false;
-      return;
-    }
-    const targetPlan = Boolean(active);
-    this.desiredPlanMode = targetPlan;
-    if (this.disposed || !this.channel || !this.engineSessionId) {
-      this.planActive = targetPlan;
-      return;
-    }
-    const exactPlan = this.findExactModeTarget('plan');
-    if (!exactPlan) {
-      // 未暴露原生 plan 模式的 CLI 诚实保持 no-op，避免伪造状态。
-      this.planActive = false;
-      this.emitFrames([this.buildModesFrame()]);
-      return;
-    }
-    if (targetPlan) {
-      if (!this.planActive) {
-        this.prePlanModeId = exactPlan.current ?? this.permissionMode;
-      }
-      const ok = await this.sendExactModeTarget(exactPlan, exactPlan.value);
-      this.planActive = ok;
-    } else {
-      const restoreId = this.prePlanModeId ?? this.permissionMode;
-      this.prePlanModeId = undefined;
-      const restoreTarget = this.findExactModeTarget(restoreId);
-      if (restoreTarget) {
-        await this.sendExactModeTarget(restoreTarget, restoreTarget.value);
-      }
-      this.planActive = false;
-    }
-    this.emitFrames([this.buildModesFrame()]);
+    return this.controls.setPlanMode(active);
   }
 
   async fork(): Promise<{ engineSessionId: string } | null> {
@@ -816,8 +914,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     let forkSettled = false;
     const closeLateFork = async (raw: unknown): Promise<void> => {
       if (forkSettled) return;
-      const obj = isPlainRecord(raw) ? raw : undefined;
-      const id = typeof obj?.sessionId === 'string' ? obj.sessionId.trim() : '';
+      const id = parseCustomAcpForkResult(raw);
       if (id && id !== this.engineSessionId) await this.closeForkedHandle(id);
     };
     try {
@@ -827,8 +924,7 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         () => new Error('Custom ACP session/fork timed out'),
       );
       forkSettled = true;
-      const forkedObj = isPlainRecord(forkedRaw) ? forkedRaw : undefined;
-      const forkedId = typeof forkedObj?.sessionId === 'string' ? forkedObj.sessionId.trim() : '';
+      const forkedId = parseCustomAcpForkResult(forkedRaw) ?? '';
       if (!forkedId || forkedId === this.engineSessionId || !this.supportsCloseSession) return null;
       // 契约 763：只有父侧分支句柄确实关闭，才能把原生 fork 视为成功。
       if (!(await this.closeForkedHandle(forkedId))) return null;
@@ -861,104 +957,158 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     }
   }
 
-  answerPermission(requestId: string, optionId?: string | string[], note?: string): boolean {
-    const entry = this.core.pendingPermissions.get(requestId);
-    if (!entry) return false;
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): PermissionAnswerOutcome {
+    return this.interactions.answerPermission(requestId, optionId, note);
+  }
 
-    if (entry.kind === 'elicitation') {
-      const trimmedNote = note?.trim() ?? '';
-      const first = Array.isArray(optionId) ? optionId[0] : optionId;
-      const cancelled =
-        !trimmedNote && (!optionId || (Array.isArray(optionId) ? optionId.length === 0 : first === CANCELLED_INTERACTION_OPTION_ID));
-      let answer: { cancelled: true } | { cancelled: false; value: string | string[] | boolean | number | undefined };
-      if (cancelled) {
-        answer = { cancelled: true };
-      } else {
-        const rawAnswer = trimmedNote && entry.field.options.length === 0
-          ? note ?? ''
-          : trimmedNote && first === '__custom__'
-            ? note ?? ''
-            : (Array.isArray(optionId) ? optionId : (first ?? note ?? ''));
-        const value = coerceElicitationFieldAnswer(entry.field, rawAnswer);
-        if (entry.field.kind === 'number' && value === undefined) return false;
-        answer = { cancelled: false, value };
+  private retireRuntime(opts: RetireRuntimeOptions): Promise<void> {
+    if (this.teardownPromise) return this.teardownPromise;
+    let finishTeardown!: () => void;
+    this.teardownPromise = new Promise<void>((resolve) => {
+      finishTeardown = resolve;
+    });
+    this.disposed = true;
+    const channel = this.channel;
+    const proc = this.proc;
+    const injected = this.injectedTransport;
+    this.channel = undefined;
+    this.proc = undefined;
+    this.injectedTransport = undefined;
+
+    this.turnWatchdog.disarm();
+    this.clearCancelGraceTimer();
+    this.clearWatchdogGraceTimer();
+    this.clearUnrequestedCancelTimer();
+    this.suppression.cancelReplaySettlements();
+    this.wakePromptCancelWaiters();
+    this.interactions.cancelPendingPermissions('turn-cancel');
+
+    if (this.turnDriver.turnActive) {
+      if (opts.stopReason === 'cancelled') {
+        this.turnError = undefined;
+      } else if (opts.error || !this.turnError) {
+        const transient = this.acpResumable ? opts.error?.transient : false;
+        this.turnError = {
+          message: this.redact(opts.reason),
+          ...(opts.error?.code ? { code: opts.error.code } : {}),
+          ...(transient !== undefined ? { transient } : {}),
+        };
+      } else if (!this.acpResumable) {
+        this.turnError = { ...this.turnError, transient: false };
       }
-      this.core.pendingPermissions.delete(requestId);
-      entry.resolveAnswer(answer);
-      if (this.core.pendingPermissions.size === 0) this.turnWatchdog.resume();
-      this.emitFrames([
-        {
-          kind: 'permission.resolved',
-          requestId,
-          ...(optionId ? { optionId } : {}),
-          ...(trimmedNote ? { note: note ?? '' } : {}),
-        },
-      ]);
-      return true;
+      this.turnDriver.finishTurn(opts.stopReason, { emitIdle: false });
     }
 
-    const chosen = Array.isArray(optionId) ? optionId[0] : optionId;
-    const cancelled = !chosen || chosen === CANCELLED_INTERACTION_OPTION_ID;
-    this.core.pendingPermissions.delete(requestId);
-    entry.resolve(
-      cancelled
-        ? { outcome: { outcome: 'cancelled' } }
-        : { outcome: { outcome: 'selected', optionId: chosen } },
-    );
-    if (this.core.pendingPermissions.size === 0) this.turnWatchdog.resume();
-    this.emitFrames([
-      {
-        kind: 'permission.resolved',
-        requestId,
-        ...(chosen ? { optionId: chosen } : {}),
-      },
-    ]);
-    return true;
+    if (this.startCompleted && !this.acpResumable) {
+      this.emitFrames([
+        {
+          kind: 'system.notice',
+          turnId: 0,
+          text: L(
+            '外部 ACP 进程已退出，且该 CLI 不支持恢复会话，本对话已转为只读。',
+            'The external ACP process exited and this CLI does not support session resume; this conversation is now read-only.',
+          ),
+        },
+      ]);
+    }
+
+    this.pipeline.setStatus('closed', 'engine-exited');
+    this.pipeline.dispose({ settleOpenTurn: false });
+
+    void (async () => {
+      try {
+        if (channel) {
+          await channel.close().catch(() => undefined);
+        } else if (proc) {
+          await proc.dispose().catch(() => undefined);
+        } else if (injected) {
+          await injected.dispose().catch(() => undefined);
+        }
+      } finally {
+        finishTeardown();
+      }
+    })();
+    return this.teardownPromise;
   }
 
   async dispose(): Promise<void> {
-    if (this.disposed) return;
+    if (this.teardownPromise) return this.teardownPromise;
+    let finishTeardown!: () => void;
+    this.teardownPromise = new Promise<void>((resolve) => {
+      finishTeardown = resolve;
+    });
     this.disposed = true;
-    this.clearCancelGraceTimer();
-    this.suppression.cancelReplaySettlements();
-    this.cancelPendingPermissions();
-
     const channel = this.channel;
+    const proc = this.proc;
+    const injected = this.injectedTransport;
     const closeSessionId = this.supportsCloseSession && this.started ? this.engineSessionId : '';
+    const shouldCloseSession = Boolean(channel && closeSessionId && !this.channelClosed);
     this.channel = undefined;
-
-    if (channel && closeSessionId) {
-      try {
-        await withDeadline(
-          channel.request(ACP_METHOD.sessionClose, { sessionId: closeSessionId }),
-          SESSION_CLOSE_TIMEOUT_MS,
-          () => new Error('Custom ACP session/close timed out'),
-        );
-      } catch (err) {
-        log.debug('engine.acp-custom', 'graceful session/close skipped', {
-          profileId: this.opts.profileId,
-          error: this.redact(err instanceof Error ? err.message : String(err)),
-        });
-      }
-    }
-
-    this.turnDriver.dispose({ cancelActiveTurn: true, emitIdle: false });
-    this.pipeline.setStatus('closed');
-    this.pipeline.dispose({ settleOpenTurn: false });
-
-    if (channel) {
-      await channel.close().catch(() => undefined);
-    } else if (this.proc) {
-      await this.proc.dispose().catch(() => undefined);
-    } else if (this.injectedTransport) {
-      await this.injectedTransport.dispose().catch(() => undefined);
-    }
     this.proc = undefined;
     this.injectedTransport = undefined;
+
+    this.clearCancelGraceTimer();
+    this.clearWatchdogGraceTimer();
+    this.clearUnrequestedCancelTimer();
+    this.suppression.cancelReplaySettlements();
+    this.wakePromptCancelWaiters();
+    this.turnWatchdog.disarm();
+    this.interactions.cancelPendingPermissions('turn-cancel');
+
+    void (async () => {
+      try {
+        if (shouldCloseSession && channel) {
+          try {
+            await withDeadline(
+              channel.request(ACP_METHOD.sessionClose, { sessionId: closeSessionId }),
+              SESSION_CLOSE_TIMEOUT_MS,
+              () => new Error('Custom ACP session/close timed out'),
+            );
+          } catch (err) {
+            log.debug('engine.acp-custom', 'graceful session/close skipped', {
+              profileId: this.opts.profileId,
+              error: this.redact(err instanceof Error ? err.message : String(err)),
+            });
+          }
+        }
+
+        this.turnDriver.dispose({ cancelActiveTurn: true, emitIdle: false });
+        this.pipeline.setStatus('closed');
+        this.pipeline.dispose({ settleOpenTurn: false });
+
+        if (channel) {
+          await channel.close().catch(() => undefined);
+        } else if (proc) {
+          await proc.dispose().catch(() => undefined);
+        } else if (injected) {
+          await injected.dispose().catch(() => undefined);
+        }
+      } finally {
+        finishTeardown();
+      }
+    })();
+    return this.teardownPromise;
   }
 
   private recordPromptUsage(breakdown: UsageBreakdown | undefined): void {
     if (!breakdown || (breakdown.inputTokens === 0 && breakdown.cachedInputTokens === 0 && breakdown.outputTokens === 0)) return;
+
+    if (this.promptUsageMode === 'per-turn') {
+      this.core.turnUsage.add(breakdown, { timing: { untimed: 'n/a' }, calls: 1 });
+      if (!this.promptUsageBaselineCleared && this.lastPromptUsage !== undefined) {
+        this.promptUsageBaselineCleared = true;
+        this.lastPromptUsage = undefined;
+        this.emitFrames([{
+          kind: 'session.meta',
+          patch: {
+            customAcpPromptUsageBaseline: undefined,
+            customAcpPromptUsageBaselineMode: undefined,
+          },
+        }]);
+      }
+      return;
+    }
+
     const previous = this.lastPromptUsage;
     if (this.resumedNativeSession && !this.promptUsageBaselineSeeded) {
       this.promptUsageBaselineSeeded = true;
@@ -986,67 +1136,14 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     this.emitPromptUsageBaseline(breakdown);
   }
 
-  private lastPromptUsage: UsageBreakdown | undefined;
-
   private emitPromptUsageBaseline(breakdown: UsageBreakdown): void {
     this.emitFrames([{
       kind: 'session.meta',
-      patch: { customAcpPromptUsageBaseline: { ...breakdown } },
+      patch: {
+        customAcpPromptUsageBaseline: { ...breakdown },
+        customAcpPromptUsageBaselineMode: 'cumulative',
+      },
     }]);
-  }
-
-  private async applyNextTurnSelections(): Promise<void> {
-    if (this.nextTurnModelRequired) {
-      const target = this.desiredInitialModel;
-      let applied = false;
-      try {
-        applied = !target || (await this.setModel(target)) === 'hot';
-      } catch {
-        applied = false;
-      } finally {
-        this.nextTurnModelRequired = false;
-      }
-      if (!applied) {
-        const derived = deriveCustomAcpModelAndEffort({ models: this.modelsState, configOptions: this.core.configOptions });
-        this.emitFrames([
-          ...(derived.model ? this.buildModelAndEffortFrames() : [{ kind: 'models.update', current: '', available: [] } as CanonicalFrame]),
-          {
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `模型「${target ?? ''}」未能即时应用，已回退到 CLI 当前值「${derived.model?.current ?? 'CLI default'}」。`,
-              `Model "${target ?? ''}" could not be applied; fell back to CLI current value "${derived.model?.current ?? 'CLI default'}".`,
-            ),
-          },
-        ]);
-      }
-    }
-    if (this.nextTurnEffortRequired) {
-      const target = this.desiredInitialEffort;
-      let applied = false;
-      try {
-        applied = (await this.setEffort(target)).effect === 'hot';
-      } catch {
-        applied = false;
-      } finally {
-        this.nextTurnEffortRequired = false;
-      }
-      if (!applied) {
-        const derived = deriveCustomAcpModelAndEffort({ models: this.modelsState, configOptions: this.core.configOptions });
-        this.emitFrames([
-          ...(derived.effort ? this.buildModelAndEffortFrames() : [{ kind: 'thinking.update', current: '', available: [], model: this.currentModel } as CanonicalFrame]),
-          { kind: 'session.meta', patch: { effort: derived.effort?.current } },
-          {
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `思考深度「${target ?? ''}」未能即时应用，已回退到 CLI 当前值「${derived.effort?.current ?? 'CLI default'}」。`,
-              `Effort level "${target ?? ''}" could not be applied; fell back to CLI current value "${derived.effort?.current ?? 'CLI default'}".`,
-            ),
-          },
-        ]);
-      }
-    }
   }
 
   private async buildPromptContentBlocks(
@@ -1130,7 +1227,11 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       return;
     }
 
-    if (this.turnDriver.turnActive) {
+    if (
+      this.turnDriver.turnActive &&
+      this.watchdogTriggeredTurn !== this.turnDriver.turnId &&
+      this.cancelRequestedForTurn !== this.turnDriver.turnId
+    ) {
       this.turnWatchdog.feed();
     }
 
@@ -1140,8 +1241,8 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       mergeToolArgs: (id, rawInput) => this.core.mergeToolArgs(id, rawInput),
       hasExistingTool: (id) => Boolean(this.core.toolCards.get(id)),
       existingToolKind: (id) => this.core.toolCards.get(id)?.toolKind,
-      onConfigOptions: (rawOptions) => this.handleConfigOptionsUpdate(rawOptions),
-      onCurrentMode: (modeId) => this.handleCurrentModeUpdate(modeId),
+      onConfigOptions: (rawOptions) => this.controls.handleConfigOptionsUpdate(rawOptions),
+      onCurrentMode: (modeId) => this.controls.handleCurrentModeUpdate(modeId),
       onUsage: (usage) => {
         this.core.applyUsageUpdate(usage);
         this.emitFrames([
@@ -1162,103 +1263,12 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
         } else if (intent.status === 'completed' || intent.status === 'failed' || intent.status === 'canceled') {
           this.turnWatchdog.releaseTool(intent.toolCallId);
           this.core.toolArgs.delete(intent.toolCallId);
+          this.interactions.cancelPermissionsForToolCall(intent.toolCallId);
         }
       }
     }
 
     this.pipeline.applyDecodeResult(decoded);
-  }
-
-  private async handlePermissionRequest(
-    params: unknown,
-  ): Promise<{ outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } }> {
-    if (this.disposed || this.readOnly) {
-      return { outcome: { outcome: 'cancelled' } };
-    }
-    const parsed = parseCustomAcpPermissionParams(params);
-    if (!parsed || (parsed.sessionId && this.engineSessionId && parsed.sessionId !== this.engineSessionId)) {
-      return { outcome: { outcome: 'cancelled' } };
-    }
-
-    const requestId = parsed.toolCallId ? `${parsed.toolCallId}:${randomUUID().slice(0, 8)}` : `acp-perm-${randomUUID()}`;
-    const decision = planAcpPermission({
-      requestId,
-      options: parsed.options,
-      title: parsed.title,
-      ...(parsed.body ? { body: this.redact(parsed.body) } : {}),
-      ...(parsed.toolCallId ? { toolCallId: parsed.toolCallId } : {}),
-      turnActive: this.turnDriver.turnActive,
-      autoApprove: this.unattended || this.permissionMode === 'yolo',
-      // 诚实两档核心条款：仅当原始 wire kind === 'allow_once' 时才自动放行。
-      strictAllowOnceOnly: true,
-    });
-
-    if (decision.action === 'cancel') {
-      return { outcome: { outcome: 'cancelled' } };
-    }
-    if (decision.action === 'auto') {
-      return { outcome: { outcome: 'selected', optionId: decision.optionId } };
-    }
-
-    return new Promise((resolve) => {
-      this.core.pendingPermissions.set(decision.requestId, { kind: 'permission', resolve });
-      this.turnWatchdog.pause();
-      this.emitFrames([
-        {
-          kind: 'permission.request',
-          turnId: this.turnDriver.turnId,
-          requestId: decision.requestId,
-          isQuestion: false,
-          title: decision.title,
-          ...(decision.body ? { body: decision.body } : {}),
-          ...(decision.toolCallId ? { toolCallId: decision.toolCallId } : {}),
-          options: decision.options,
-        },
-      ]);
-    });
-  }
-
-  private async handleElicitationRequest(params: unknown): Promise<ElicitationResponse> {
-    if (this.disposed || this.readOnly || this.unattended) {
-      return { action: 'decline' };
-    }
-    const form = parseCustomAcpElicitationParams(params);
-    if (!form) {
-      return { action: 'decline' };
-    }
-    const content: Record<string, string | string[] | boolean | number> = {};
-    for (const field of form.fields) {
-      if (this.disposed) return { action: 'cancel' };
-      const requestId = `acp-elicit-${randomUUID()}`;
-      const answer = await new Promise<{ cancelled: true } | { cancelled: false; value: string | string[] | boolean | number | undefined }>((resolveAnswer) => {
-        this.core.pendingPermissions.set(requestId, {
-          kind: 'elicitation',
-          field,
-          resolveAnswer,
-        });
-        this.turnWatchdog.pause();
-        this.emitFrames([
-          {
-            kind: 'permission.request',
-            turnId: this.turnDriver.turnId,
-            requestId,
-            isQuestion: true,
-            ...(field.kind === 'multi' ? { multiSelect: true } : {}),
-            allowFreeText: field.options.length === 0,
-            title: field.title,
-            ...(field.description || form.message ? { body: field.description ?? form.message } : {}),
-            options: field.options,
-          },
-        ]);
-      });
-      if (answer.cancelled) {
-        return { action: 'decline' };
-      }
-      if (answer.value !== undefined) {
-        content[field.key] = answer.value;
-      }
-    }
-    return { action: 'accept', content };
   }
 
   private async readInlineAudio(filePath: string): Promise<{ mimeType: string; data: string } | undefined> {
@@ -1290,343 +1300,84 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
     }
   }
 
-  private findExactModeTarget(
-    targetMode: string,
-  ): { kind: 'config-option'; configId: string; value: string; current?: string } | { kind: 'modes'; value: string; current?: string } | undefined {
-    const want = targetMode.toLowerCase();
-    const modeOption = findCustomAcpModeConfigOption(this.core.configOptions);
-    if (modeOption) {
-      const exactOpt = modeOption.options.find((o) => o.value.toLowerCase() === want);
-      if (exactOpt) {
-        return { kind: 'config-option', configId: modeOption.id, value: exactOpt.value, current: modeOption.currentValue };
-      }
-      return undefined;
-    }
-    const exactMode = this.modesState?.availableModes.find((m) => m.id.toLowerCase() === want);
-    if (exactMode) {
-      return { kind: 'modes', value: exactMode.id, current: this.modesState?.currentModeId };
-    }
-    return undefined;
-  }
-
-  private async sendExactModeTarget(
-    target: { kind: 'config-option'; configId: string } | { kind: 'modes' },
-    value: string,
-  ): Promise<boolean> {
-    if (!this.channel || !this.engineSessionId) return false;
-    if (target.kind === 'config-option') {
-      const res = await this.channel.request(ACP_METHOD.sessionSetConfigOption, {
-        sessionId: this.engineSessionId,
-        configId: target.configId,
-        value,
-      }, this.controlTimeoutMs);
-      this.applyControlResponse(res, {});
-    } else {
-      await this.channel.request(ACP_METHOD.sessionSetMode, {
-        sessionId: this.engineSessionId,
-        modeId: value,
-      }, this.controlTimeoutMs);
-      this.modesState = {
-        currentModeId: value,
-        availableModes: this.modesState?.availableModes ?? [],
-      };
-    }
-    return true;
-  }
-
-  private cancelPendingPermissions(): void {
-    this.core.cancelPermissions((requestId, entry) => {
-      if (entry.kind === 'elicitation') {
-        entry.resolveAnswer({ cancelled: true });
-      } else {
-        entry.resolve({ outcome: { outcome: 'cancelled' } });
-      }
-      this.emitFrames([{ kind: 'permission.resolved', requestId }]);
-    });
-    if (this.core.pendingPermissions.size === 0) this.turnWatchdog.resume();
-  }
-
   private handleProcessExit(info: AcpProcessExitInfo): void {
+    const expected = this.disposed;
+    const pid = this.proc?.pid;
+    const logExit = (finalInfo: AcpProcessExitInfo): void => {
+      if (this.exitLogged) return;
+      this.exitLogged = true;
+      const tail = finalInfo.stderrTail.length > 0 ? this.redact(finalInfo.stderrTail.slice(-6).join('\n')).slice(0, 500) : undefined;
+      const payload = {
+        profileId: this.opts.profileId,
+        sessionId: this.opts.sessionId,
+        pid,
+        code: finalInfo.code,
+        signal: finalInfo.signal,
+        durationMs: this.spawnStartedAt ? Date.now() - this.spawnStartedAt : undefined,
+        expected,
+        ...(finalInfo.error ? { spawnError: this.redact(finalInfo.error.message).slice(0, 300) } : {}),
+        ...(!expected && tail ? { stderrTail: tail } : {}),
+      };
+      if (expected) {
+        log.info('engine.acp-custom', 'custom ACP process exited', payload);
+      } else {
+        log.warn('engine.acp-custom', 'custom ACP process exited unexpectedly', payload);
+      }
+    };
+    if (this.proc?.waitForExitAndDrain) {
+      void this.proc.waitForExitAndDrain(1_000).then((drained) => logExit(drained ?? info)).catch(() => logExit(info));
+    } else {
+      logExit(info);
+    }
     const errMsg = info.error?.message ?? `Custom ACP process exited (code=${String(info.code)}, signal=${String(info.signal)})`;
     this.channel?.notifyProcessExit(new Error(this.redact(errMsg)));
   }
 
   private handleChannelClosed(reason: Error): void {
     if (this.disposed) return;
-    this.clearCancelGraceTimer();
-    this.suppression.cancelReplaySettlements();
-    this.cancelPendingPermissions();
-    if (this.turnDriver.turnActive) {
-      if (this.cancelRequestedForTurn === this.turnDriver.turnId) {
-        this.turnDriver.finishTurn('cancelled', { emitIdle: false });
-      } else {
-        this.turnError = { message: this.redact(reason.message) };
-        this.turnDriver.finishTurn('error', { emitIdle: false });
-      }
+    if (!this.startCompleted) {
+      this.channelClosed = true;
+      this.channelCloseError = reason;
+      return;
     }
-    this.pipeline.setStatus('closed', this.redact(reason.message));
+    const stopReason = this.turnDriver.turnActive && this.cancelRequestedForTurn === this.turnDriver.turnId
+      ? 'cancelled'
+      : 'error';
+    void this.retireRuntime({ reason: reason.message, stopReason });
   }
 
-  private buildModelAndEffortFrames(): CanonicalFrame[] {
-    const derived = deriveCustomAcpModelAndEffort({
-      models: this.modelsState,
-      configOptions: this.core.configOptions,
+  private armWatchdogGraceTimer(turnId: number, timeoutReason: string): void {
+    this.clearWatchdogGraceTimer();
+    const timer = setTimeout(() => {
+      this.watchdogGraceTimer = undefined;
+      if (this.disposed || !this.turnDriver.turnActive || this.turnDriver.turnId !== turnId) return;
+      if (this.watchdogTriggeredTurn !== turnId) return;
+      this.retireWatchdogHungTurn(turnId, timeoutReason);
+    }, this.cancelGraceMs);
+    timer.unref?.();
+    this.watchdogGraceTimer = timer;
+  }
+
+  private retireWatchdogHungTurn(turnId: number, timeoutReason: string): void {
+    if (this.cancelRequestedForTurn === turnId) {
+      void this.retireRuntime({
+        reason: 'Custom ACP cancel timed out after watchdog timeout',
+        stopReason: 'cancelled',
+      });
+      return;
+    }
+    void this.retireRuntime({
+      reason: timeoutReason,
+      stopReason: 'error',
+      error: { code: 'custom-acp-watchdog-kill', transient: false },
     });
-    const frames: CanonicalFrame[] = [];
-    if (derived.model) {
-      this.currentModel = derived.model.current;
-      frames.push({
-        kind: 'models.update',
-        current: derived.model.current,
-        available: derived.model.available,
-        ...(derived.model.labels ? { labels: derived.model.labels } : {}),
-      });
-    }
-    if (derived.effort) {
-      this.currentEffort = derived.effort.current;
-      frames.push({
-        kind: 'thinking.update',
-        current: derived.effort.current,
-        available: derived.effort.available,
-        model: this.currentModel,
-      });
-    }
-    return frames;
   }
 
-  private applyControlResponse(
-    raw: unknown,
-    fallback: {
-      modelOptionId?: string;
-      modelValue?: string;
-      thoughtOptionId?: string;
-      thoughtValue?: string;
-    },
-  ): void {
-    const obj = isPlainRecord(raw) ? raw : undefined;
-    if (obj && Array.isArray(obj.configOptions)) {
-      this.core.setConfigOptions(parseCustomAcpConfigOptions(obj.configOptions));
-    } else if (fallback.modelOptionId && fallback.modelValue !== undefined) {
-      this.core.setConfigOptions(
-        this.core.configOptions.map((opt) =>
-          opt.id === fallback.modelOptionId ? { ...opt, currentValue: fallback.modelValue } : opt,
-        ),
-      );
-    } else if (fallback.thoughtOptionId && fallback.thoughtValue !== undefined) {
-      this.core.setConfigOptions(
-        this.core.configOptions.map((opt) =>
-          opt.id === fallback.thoughtOptionId ? { ...opt, currentValue: fallback.thoughtValue } : opt,
-        ),
-      );
+  private wakePromptCancelWaiters(): void {
+    for (const wake of [...this.promptCancelWaiters.values()]) {
+      wake();
     }
-
-    const parsedModels = obj ? parseCustomAcpModels(obj.models) : undefined;
-    if (parsedModels) {
-      this.modelsState = parsedModels;
-    } else if (fallback.modelValue !== undefined && this.modelsState && !fallback.modelOptionId) {
-      this.modelsState = {
-        ...this.modelsState,
-        currentModelId: fallback.modelValue,
-      };
-    }
-
-    const parsedModes = obj ? parseCustomAcpModes(obj.modes) : undefined;
-    if (parsedModes) {
-      this.modesState = parsedModes;
-    }
-  }
-
-  private buildModesFrame(): CanonicalFrame {
-    const planSupported = Boolean(this.findExactModeTarget('plan'));
-    return {
-      kind: 'modes.update',
-      current: this.permissionMode,
-      available: ['default', 'yolo'],
-      planMode: planSupported && this.planActive,
-      planSupported,
-    };
-  }
-
-  private handleConfigOptionsUpdate(rawOptions: unknown): void {
-    if (!Array.isArray(rawOptions)) return;
-    this.core.setConfigOptions(parseCustomAcpConfigOptions(rawOptions));
-    this.emitFrames([this.buildModesFrame(), ...this.buildModelAndEffortFrames()]);
-  }
-
-  private handleCurrentModeUpdate(modeId: string): void {
-    // 仅观测记录 agent 当前 mode，绝不让远端通知把宿主权限从 default 擅自提权为 yolo。
-    this.modesState = {
-      currentModeId: modeId,
-      availableModes: this.modesState?.availableModes ?? [],
-    };
-    if (modeId.toLowerCase() === 'plan' && !this.readOnly) {
-      this.planActive = true;
-    } else if (this.planActive && modeId.toLowerCase() !== 'plan') {
-      this.planActive = false;
-    }
-    this.emitFrames([this.buildModesFrame()]);
-  }
-
-  private async applyInitialSessionSelections(resumedSuccessfully: boolean): Promise<CanonicalFrame[]> {
-    const notices: CanonicalFrame[] = [];
-    const modelSourceZh = resumedSuccessfully ? '上次使用的模型' : '自定义默认模型';
-    const modelSourceEn = resumedSuccessfully ? 'Previous model' : 'Custom default model';
-    const effortSourceZh = resumedSuccessfully ? '上次使用的思考深度' : '自定义默认思考深度';
-    const effortSourceEn = resumedSuccessfully ? 'Previous effort level' : 'Custom default effort level';
-
-    if (this.desiredInitialModel) {
-      const wantModel = this.desiredInitialModel;
-      const derived = deriveCustomAcpModelAndEffort({
-        models: this.modelsState,
-        configOptions: this.core.configOptions,
-      });
-      if (!derived.model) {
-        this.currentModel = '';
-        notices.push(
-          { kind: 'models.update', current: '', available: [] },
-          {
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `${modelSourceZh}「${wantModel}」无法验证或应用，已回退到 CLI 默认。`,
-              `${modelSourceEn} "${wantModel}" could not be verified or applied; fell back to CLI default.`,
-            ),
-          },
-        );
-      } else if (derived.model.current !== wantModel) {
-        const listed = derived.model.available.length === 0 || derived.model.available.includes(wantModel);
-        if (!listed) {
-          const fallbackLabel = derived.model.current || 'CLI default';
-          log.warn('engine.acp-custom', 'Initial custom ACP model unavailable; falling back to CLI default', {
-            profileId: this.opts.profileId,
-            requested: wantModel,
-            fallback: derived.model.current,
-            resumed: resumedSuccessfully,
-          });
-          notices.push({
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `${modelSourceZh}「${wantModel}」当前不可用，已回退到 CLI 默认「${fallbackLabel}」。`,
-              `${modelSourceEn} "${wantModel}" is unavailable; fell back to CLI default "${fallbackLabel}".`,
-            ),
-          });
-        } else {
-          try {
-            const effect = await this.setModel(wantModel);
-            if (effect !== 'hot' && derived.model.current !== wantModel) {
-              const fallbackLabel = derived.model.current || 'CLI default';
-              notices.push({
-                kind: 'system.notice',
-                turnId: 0,
-                text: L(
-                  `${modelSourceZh}「${wantModel}」未能即时应用，已保留 CLI 默认「${fallbackLabel}」。`,
-                  `${modelSourceEn} "${wantModel}" could not be applied immediately; keeping CLI default "${fallbackLabel}".`,
-                ),
-              });
-            }
-          } catch (err) {
-            const fallbackLabel = derived.model.current || 'CLI default';
-            log.warn('engine.acp-custom', 'Failed to apply initial custom ACP model; keeping agent default', {
-              profileId: this.opts.profileId,
-              model: wantModel,
-              error: this.redact(err instanceof Error ? err.message : String(err)),
-            });
-            notices.push({
-              kind: 'system.notice',
-              turnId: 0,
-              text: L(
-                `${modelSourceZh}「${wantModel}」切换被拒绝，已回退到 CLI 默认「${fallbackLabel}」。`,
-                `${modelSourceEn} "${wantModel}" was rejected; fell back to CLI default "${fallbackLabel}".`,
-              ),
-            });
-          }
-        }
-      }
-    }
-
-    if (this.desiredInitialEffort) {
-      const wantEffort = this.desiredInitialEffort;
-      const derived = deriveCustomAcpModelAndEffort({
-        models: this.modelsState,
-        configOptions: this.core.configOptions,
-      });
-      if (!derived.effort) {
-        this.currentEffort = undefined;
-        notices.push(
-          { kind: 'thinking.update', current: '', available: [], model: this.currentModel },
-          {
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `${effortSourceZh}「${wantEffort}」无法验证或应用，已回退到 CLI 默认。`,
-              `${effortSourceEn} "${wantEffort}" could not be verified or applied; fell back to CLI default.`,
-            ),
-          },
-        );
-      } else if (derived.effort.current !== wantEffort) {
-        if (!derived.effort.available.includes(wantEffort)) {
-          log.warn('engine.acp-custom', 'Initial custom ACP effort unavailable; falling back to CLI default', {
-            profileId: this.opts.profileId,
-            requested: wantEffort,
-            fallback: derived.effort.current,
-            resumed: resumedSuccessfully,
-          });
-          notices.push({
-            kind: 'system.notice',
-            turnId: 0,
-            text: L(
-              `${effortSourceZh}「${wantEffort}」当前不可用，已回退到 CLI 默认「${derived.effort.current}」。`,
-              `${effortSourceEn} "${wantEffort}" is unavailable; fell back to CLI default "${derived.effort.current}".`,
-            ),
-          });
-        } else {
-          try {
-            const outcome = await this.setEffort(wantEffort);
-            if (outcome.effect !== 'hot' && derived.effort.current !== wantEffort) {
-              notices.push({
-                kind: 'system.notice',
-                turnId: 0,
-                text: L(
-                  `${effortSourceZh}「${wantEffort}」未能即时应用，已保留 CLI 默认「${derived.effort.current}」。`,
-                  `${effortSourceEn} "${wantEffort}" could not be applied immediately; keeping CLI default "${derived.effort.current}".`,
-                ),
-              });
-            }
-          } catch (err) {
-            log.warn('engine.acp-custom', 'Failed to apply initial custom ACP effort; keeping agent default', {
-              profileId: this.opts.profileId,
-              effort: wantEffort,
-              error: this.redact(err instanceof Error ? err.message : String(err)),
-            });
-            notices.push({
-              kind: 'system.notice',
-              turnId: 0,
-              text: L(
-                `${effortSourceZh}「${wantEffort}」切换被拒绝，已回退到 CLI 默认「${derived.effort.current}」。`,
-                `${effortSourceEn} "${wantEffort}" was rejected; fell back to CLI default "${derived.effort.current}".`,
-              ),
-            });
-          }
-        }
-      }
-    }
-
-    if (this.desiredInitialEffort) {
-      const actual = deriveCustomAcpModelAndEffort({ models: this.modelsState, configOptions: this.core.configOptions });
-      notices.unshift({ kind: 'session.meta', patch: { effort: actual.effort?.current } });
-    }
-    this.nextTurnModelRequired = false;
-    this.nextTurnEffortRequired = false;
-    return notices;
-  }
-
-  private async syncExactAgentMode(targetMode: PermissionMode): Promise<void> {
-    if (this.disposed || this.readOnly || !this.channel || !this.engineSessionId) return;
-    // 安全红线：仅当 Agent 精确同名暴露 `default` 或 `yolo` mode 时才同步，绝不盲猜异名模式绕过 strictAllowOnceOnly。
-    const target = this.findExactModeTarget(targetMode);
-    if (!target) return;
-    await this.sendExactModeTarget(target, target.value);
+    this.promptCancelWaiters.clear();
   }
 
   private clearCancelGraceTimer(): void {
@@ -1634,5 +1385,22 @@ export class CustomAcpAdapter implements EngineAdapter, DialectCensusAware, Read
       clearTimeout(this.cancelGraceTimer);
       this.cancelGraceTimer = undefined;
     }
+  }
+
+  private clearWatchdogGraceTimer(): void {
+    if (this.watchdogGraceTimer) {
+      clearTimeout(this.watchdogGraceTimer);
+      this.watchdogGraceTimer = undefined;
+    }
+  }
+
+  private clearUnrequestedCancelTimer(): void {
+    if (this.unrequestedCancelTimer) {
+      clearTimeout(this.unrequestedCancelTimer);
+      this.unrequestedCancelTimer = undefined;
+    }
+    const abort = this.unrequestedCancelAbort;
+    this.unrequestedCancelAbort = undefined;
+    abort?.();
   }
 }

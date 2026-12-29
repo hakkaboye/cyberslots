@@ -172,17 +172,21 @@ describe('Custom ACP Phase 1 安全闸、远端屏蔽与跨模块门禁回归', 
     expect(normalizeCronEngine(ACP_MANIFEST.id, 'engine', dummyTask, 'upsert')).toBeUndefined();
     expect(normalizeCronEngine('codex', 'engine', dummyTask, 'upsert')).toBe('codex');
 
-    // 空会话从 custom ACP 原地切回内置引擎：清理 customAcp* 与 acpResumable
+    // 空会话从 custom ACP 原地切回内置引擎：清理 customAcp*、acpResumable 与 usage baseline
     const meta = makeMeta({
       customAcpEngineId: 'qoder',
       customAcpEngineLabel: 'Qoder',
       customAcpConfigRevision: 2,
       acpResumable: true,
+      customAcpPromptUsageBaseline: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 },
+      customAcpPromptUsageBaselineMode: 'cumulative',
     });
     const patch = syncCustomAcpMetaOnInPlaceSwitch(meta, 'codex');
     expect(patch).toBeTruthy();
     expect(meta.customAcpEngineId).toBeUndefined();
     expect(meta.acpResumable).toBeUndefined();
+    expect(meta.customAcpPromptUsageBaseline).toBeUndefined();
+    expect(meta.customAcpPromptUsageBaselineMode).toBeUndefined();
   });
 
   it('P0-3 远端不可见 + deriveProjects 手机/桌面可见性分流 + P1-1/P2-3 权限切换文案轴', () => {
@@ -203,14 +207,36 @@ describe('Custom ACP Phase 1 安全闸、远端屏蔽与跨模块门禁回归', 
     expect(permissionSwitchEffect(ACP_MANIFEST.id, 'default')).toBe('live-pending');
   });
 
-  it('原生 fork 才继承累计 usage 基线，历史种子 fallback 不继承', () => {
-    const meta = makeMeta({
-      customAcpPromptUsageBaseline: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 },
+  it('H7b 原生 fork 仅 cumulative 口径（含存量无 mode 的 copilot）继承基线，per-turn 与历史种子不继承', () => {
+    const baseline = { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 };
+    // 默认 per-turn profile（qoder）原生 fork 不继承旧基线
+    const perTurnMeta = makeMeta({
+      customAcpEngineId: 'qoder-cli',
+      customAcpPromptUsageBaseline: baseline,
     });
-    expect(copyNativeForkUsageBaseline(meta, { engineSessionId: 'forked' })).toEqual({
-      customAcpPromptUsageBaseline: { inputTokens: 100, cachedInputTokens: 10, outputTokens: 50 },
+    expect(copyNativeForkUsageBaseline(perTurnMeta, { engineSessionId: 'forked' })).toEqual({});
+
+    // 存量无 baselineMode 字段的 copilot 会话按预设目录解析为 cumulative，继承基线并补打 mode
+    const legacyCopilotMeta = makeMeta({
+      customAcpEngineId: 'copilot',
+      customAcpPromptUsageBaseline: baseline,
     });
-    expect(copyNativeForkUsageBaseline(meta, null)).toEqual({});
+    expect(copyNativeForkUsageBaseline(legacyCopilotMeta, { engineSessionId: 'forked' })).toEqual({
+      customAcpPromptUsageBaseline: baseline,
+      customAcpPromptUsageBaselineMode: 'cumulative',
+    });
+
+    // 显式 cumulative mode 正常继承；非原生 fork（null）不继承
+    const explicitCopilotMeta = makeMeta({
+      customAcpEngineId: 'copilot',
+      customAcpPromptUsageBaseline: baseline,
+      customAcpPromptUsageBaselineMode: 'cumulative',
+    });
+    expect(copyNativeForkUsageBaseline(explicitCopilotMeta, { engineSessionId: 'forked' })).toEqual({
+      customAcpPromptUsageBaseline: baseline,
+      customAcpPromptUsageBaselineMode: 'cumulative',
+    });
+    expect(copyNativeForkUsageBaseline(explicitCopilotMeta, null)).toEqual({});
   });
 
   it('makeDummyExe smoke: 空测试目录清理', () => {

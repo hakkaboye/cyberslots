@@ -121,12 +121,14 @@ export function decodeCustomAcpToolFrame(input: DecodeCustomAcpToolInput): Canon
     if (!mergedLocations.includes(loc)) mergedLocations.push(loc);
   }
 
-  const rawTitle = acpStr(update.title) ?? acpStr(update.name);
-  const title = rawTitle ?? (preserveExisting ? undefined : id);
+  const explicitTitle = acpStr(update.title) ?? acpStr(update.name);
+  const metaToolName = isAcpRecord(update._meta) ? acpStr(update._meta.tool_name) : undefined;
+  const title = explicitTitle ?? (preserveExisting ? undefined : (metaToolName ?? id));
   const toolName =
     acpStr(update.name) ??
     (rawInput ? acpStr(rawInput.toolName) ?? acpStr(rawInput.name) : undefined) ??
-    rawTitle;
+    metaToolName ??
+    explicitTitle;
 
   const mode: CanonicalToolUpsertFrame['mode'] = isTerminal(status) ? 'snapshot' : 'patch';
 

@@ -12,7 +12,9 @@ import { access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 
 import type { CustomAcpProbeResult } from '@shared/customAcp';
+import { findCatalogPresetById } from '@shared/customAcpCatalog';
 import { customAcpProfileStore, type CustomAcpProfileStore } from '../../config/customAcpProfileStore';
+import { log } from '../../log/logger';
 import { ACP_METHOD } from '../acp/acpChannel';
 import { acpInitialize } from '../acp/acpHandshake';
 import { spawnAcpProcess, type AcpProcessExitInfo } from '../acp/acpProcess';
@@ -20,8 +22,11 @@ import { buildCustomAcpSpawnEnv, createCustomAcpRedactor } from './acpEnv';
 import {
   classifyCustomAcpError,
   deriveCustomAcpModelAndEffort,
+  parseCustomAcpConfigOptions,
   parseCustomAcpInitialize,
   parseCustomAcpSessionOpen,
+  parseSessionUpdateParams,
+  type ParsedCustomAcpConfigOption,
 } from './dialect/jsonRpc';
 import { NdjsonAcpChannel } from './ndjsonAcpChannel';
 
@@ -29,9 +34,45 @@ export interface ProbeCustomAcpOptions {
   readonly store?: CustomAcpProfileStore;
   readonly cwd?: string;
   readonly timeoutMs?: number;
+  readonly exitDrainTimeoutMs?: number;
+  readonly lateCatalogWait?: boolean;
+  readonly lateCatalogWaitMs?: number;
 }
 
-const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 25_000;
+const DEFAULT_EXIT_DRAIN_TIMEOUT_MS = 1_500;
+const DEFAULT_LATE_CATALOG_WAIT_MS = 3_000;
+const PROBE_SESSION_CLOSE_TIMEOUT_MS = 1_500;
+const PROBE_PIPE_DESTROY_GRACE_MS = 1_200;
+const MAX_NON_JSON_STDOUT_LINES = 8;
+const MAX_STDERR_SUMMARY_CHARS = 1_500;
+
+function mergeProbeConfigOptions(
+  base: readonly ParsedCustomAcpConfigOption[],
+  incoming: readonly ParsedCustomAcpConfigOption[] | undefined,
+): ParsedCustomAcpConfigOption[] {
+  if (!incoming || incoming.length === 0) return [...base];
+  if (base.length === 0) return [...incoming];
+  const incomingIds = new Set(incoming.map((o) => o.id));
+  return [...incoming, ...base.filter((o) => !incomingIds.has(o.id))];
+}
+
+function formatProbeErrorMessage(
+  baseMessage: string,
+  exitInfo: AcpProcessExitInfo | undefined,
+): string {
+  if (exitInfo?.error?.message && baseMessage === 'ACP stdout stream ended') {
+    return exitInfo.error.message;
+  }
+  if (baseMessage !== 'ACP stdout stream ended' || !exitInfo) return baseMessage;
+  if (exitInfo.code !== null && exitInfo.code !== undefined) {
+    return `${baseMessage} (exit code ${exitInfo.code})`;
+  }
+  if (exitInfo.signal) {
+    return `${baseMessage} (signal ${exitInfo.signal})`;
+  }
+  return baseMessage;
+}
 
 export async function probeCustomAcpProfile(
   profileId: string,
@@ -40,7 +81,9 @@ export async function probeCustomAcpProfile(
 ): Promise<CustomAcpProbeResult> {
   const store = opts.store ?? customAcpProfileStore;
   const timeoutMs = opts.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
-  const checkedAt = Date.now();
+  const exitDrainTimeoutMs = opts.exitDrainTimeoutMs ?? DEFAULT_EXIT_DRAIN_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const checkedAt = startedAt;
   const resolved = store.resolveForSpawn(profileId, { allowDisabled: true });
   if (!resolved.ok) {
     const status =
@@ -51,6 +94,13 @@ export async function probeCustomAcpProfile(
           : resolved.code === 'deleted'
             ? 'deleted'
             : 'spawn-failed';
+    log.warn('engine.acp-custom', 'custom ACP probe resolve failed', {
+      profileId,
+      mode,
+      status,
+      code: resolved.code,
+      error: resolved.message,
+    });
     const result: CustomAcpProbeResult = {
       profileId,
       mode,
@@ -78,9 +128,26 @@ export async function probeCustomAcpProfile(
     decryptedEnv: resolved.decryptedEnv,
     usesElectronNode: resolved.usesElectronNode,
   });
+  // 探针期大小写不敏感默认叠 NO_BROWSER=true，防止未登录 CLI 弹出浏览器阻塞探针。
+  if (!Object.keys(env).some((key) => key.toUpperCase() === 'NO_BROWSER')) {
+    env.NO_BROWSER = 'true';
+  }
+
+  const deadlineAt = startedAt + timeoutMs;
+  const remainingMs = (): number => deadlineAt - Date.now();
 
   let exitInfo: AcpProcessExitInfo | undefined;
   let channel: NdjsonAcpChannel | undefined;
+  let channelClosed = false;
+  let closingExpected = false;
+  let exitLogged = false;
+  const nonJsonStdoutTail: string[] = [];
+  let earlyConfigOptions: ParsedCustomAcpConfigOption[] = [];
+  let lateConfigOptions: ParsedCustomAcpConfigOption[] = [];
+  let sessionOpened = false;
+  let openedModels: ReturnType<typeof parseCustomAcpSessionOpen>['models'];
+  let openedBaseConfigOptions: ParsedCustomAcpConfigOption[] = [];
+  let lateCatalogWaiter: (() => void) | undefined;
 
   const proc = spawnAcpProcess({
     command: resolved.spawnSpec.command,
@@ -89,6 +156,7 @@ export async function probeCustomAcpProfile(
     env,
     shell: false,
     rawStdioOnly: true,
+    destroyPipesAfterExitGraceMs: PROBE_PIPE_DESTROY_GRACE_MS,
     redactStderrLine: redact,
     logScope: 'engine.acp-custom',
     onExit: (info) => {
@@ -97,6 +165,40 @@ export async function probeCustomAcpProfile(
       channel?.notifyProcessExit(new Error(redact(errMsg)));
     },
   });
+
+  log.info('engine.acp-custom', 'custom ACP probe spawn', {
+    profileId,
+    mode,
+    pid: proc.pid,
+    command: redact(resolved.spawnSpec.command),
+    entry: redact(resolved.realPath),
+    argCount: resolved.profile.args.length,
+    runtimeSource: resolved.runtimeSource,
+    usesElectronNode: resolved.usesElectronNode,
+    unwrapped: resolved.spawnSpec.unwrapped,
+  });
+
+  const logExitOnce = (info: AcpProcessExitInfo | undefined, expected: boolean): void => {
+    if (exitLogged || !info) return;
+    exitLogged = true;
+    const summaryTail = info.stderrTail.length > 0 ? redact(info.stderrTail.slice(-6).join('\n')).slice(0, 500) : undefined;
+    const payload = {
+      profileId,
+      mode,
+      pid: proc.pid,
+      code: info.code,
+      signal: info.signal,
+      durationMs: Date.now() - startedAt,
+      expected,
+      ...(info.error ? { spawnError: redact(info.error.message).slice(0, 300) } : {}),
+      ...(!expected && summaryTail ? { stderrTail: summaryTail } : {}),
+    };
+    if (expected) {
+      log.info('engine.acp-custom', 'custom ACP probe process exited', payload);
+    } else {
+      log.warn('engine.acp-custom', 'custom ACP probe process exited unexpectedly', payload);
+    }
+  };
 
   if (!proc.child) {
     await proc.dispose();
@@ -107,6 +209,14 @@ export async function probeCustomAcpProfile(
       error: 'Failed to open child stdio pipes',
       checkedAt,
     };
+    log.warn('engine.acp-custom', 'custom ACP probe failed', {
+      profileId,
+      mode,
+      status: result.status,
+      durationMs: Date.now() - startedAt,
+      runtimeSource: resolved.runtimeSource,
+      error: result.error,
+    });
     await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
     return result;
   }
@@ -117,20 +227,74 @@ export async function probeCustomAcpProfile(
     close: () => proc.dispose(),
     logScope: 'engine.acp-custom',
     redact,
+    onNonJsonLine: (line) => {
+      if (!line.trim()) return;
+      nonJsonStdoutTail.push(line);
+      if (nonJsonStdoutTail.length > MAX_NON_JSON_STDOUT_LINES) nonJsonStdoutTail.shift();
+    },
+    onClosed: () => {
+      channelClosed = true;
+      lateCatalogWaiter?.();
+    },
   });
 
-  const stderrSummaryOf = (): string | undefined => {
-    const tail = exitInfo?.stderrTail ?? proc.stderrTail;
-    if (!tail.length) return undefined;
-    return redact(tail.slice(-8).join('\n')).slice(0, 1000);
+  // 在 initialize 之前注册 session/update，区分早到（opened 优先）与晚到（晚到推送覆盖 opened）（H10）。
+  channel.onRequest(ACP_METHOD.sessionUpdate, (params) => {
+    const parsed = parseSessionUpdateParams(params);
+    if (!parsed.update || parsed.update.sessionUpdate !== 'config_option_update') return;
+    if (!Array.isArray(parsed.update.configOptions)) return;
+    const next = parseCustomAcpConfigOptions(parsed.update.configOptions);
+    if (next.length === 0) return;
+    if (!sessionOpened) {
+      earlyConfigOptions = mergeProbeConfigOptions(earlyConfigOptions, next);
+      return;
+    }
+    lateConfigOptions = mergeProbeConfigOptions(lateConfigOptions, next);
+    if (lateCatalogWaiter) {
+      const merged = mergeProbeConfigOptions(openedBaseConfigOptions, lateConfigOptions);
+      const nextDerived = deriveCustomAcpModelAndEffort({ models: openedModels, configOptions: merged });
+      if ((nextDerived.model?.available.length ?? 0) > 0) {
+        lateCatalogWaiter();
+      }
+    }
+  });
+
+  const collectFailureDiagnostics = async (
+    shouldWaitForExit: boolean,
+  ): Promise<{ exit?: AcpProcessExitInfo; stderrSummary?: string }> => {
+    const drained = shouldWaitForExit
+      ? (await proc.waitForExitAndDrain?.(exitDrainTimeoutMs)) ?? exitInfo
+      : exitInfo;
+    if (drained) {
+      exitInfo = drained;
+      logExitOnce(drained, false);
+    }
+    const tail = drained?.stderrTail?.length ? drained.stderrTail : proc.stderrTail;
+    if (tail.length > 0) {
+      return {
+        exit: drained,
+        stderrSummary: redact(tail.slice(-12).join('\n')).slice(0, MAX_STDERR_SUMMARY_CHARS),
+      };
+    }
+    if (nonJsonStdoutTail.length > 0) {
+      return {
+        exit: drained,
+        stderrSummary: redact(`[stdout] ${nonJsonStdoutTail.join('\n')}`).slice(0, MAX_STDERR_SUMMARY_CHARS),
+      };
+    }
+    return { exit: drained };
   };
 
   let protocolMismatch = false;
   try {
+    const initTimeout = remainingMs();
+    if (initTimeout <= 0) {
+      throw new Error(`ACP initialize timed out after ${timeoutMs}ms`);
+    }
     const init = await acpInitialize(channel, {
       protocolVersion: 1,
       expectedProtocolVersion: 1,
-      timeoutMs,
+      timeoutMs: initTimeout,
       clientInfo: { name: 'CyberSlots', version: '1.0.0' },
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
@@ -156,17 +320,70 @@ export async function probeCustomAcpProfile(
         supportsImagePrompt: parsedInit.supportsImagePrompt,
         checkedAt,
       };
+      log.info('engine.acp-custom', 'custom ACP probe finished', {
+        profileId,
+        mode,
+        status: result.status,
+        durationMs: Date.now() - startedAt,
+        runtimeSource: resolved.runtimeSource,
+        agentName: result.agentName,
+        agentVersion: result.agentVersion,
+      });
       await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     }
 
     try {
-      const openRaw = await channel.request(ACP_METHOD.sessionNew, { cwd: probeCwd, mcpServers: [] }, timeoutMs);
+      const openTimeout = remainingMs();
+      if (openTimeout <= 0) {
+        throw new Error(`ACP session/new timed out after ${timeoutMs}ms`);
+      }
+      const openRaw = await channel.request(ACP_METHOD.sessionNew, { cwd: probeCwd, mcpServers: [] }, openTimeout);
       const opened = parseCustomAcpSessionOpen(openRaw);
-      const derived = deriveCustomAcpModelAndEffort({
+      if (!opened.sessionId) {
+        throw new Error('ACP session/new response did not include sessionId');
+      }
+      sessionOpened = true;
+      openedModels = opened.models;
+      openedBaseConfigOptions = mergeProbeConfigOptions(earlyConfigOptions, opened.configOptions);
+      let mergedConfigOptions = mergeProbeConfigOptions(openedBaseConfigOptions, lateConfigOptions);
+      let derived = deriveCustomAcpModelAndEffort({
         models: opened.models,
-        configOptions: opened.configOptions ?? [],
+        configOptions: mergedConfigOptions,
       });
+
+      const wantLateWait = opts.lateCatalogWait ?? findCatalogPresetById(resolved.profile.id)?.lateCatalogWait === true;
+      const lateWaitBudget = remainingMs();
+      if (wantLateWait && (derived.model?.available.length ?? 0) === 0 && !channelClosed && lateWaitBudget > 0) {
+        const waitMs = Math.min(opts.lateCatalogWaitMs ?? DEFAULT_LATE_CATALOG_WAIT_MS, lateWaitBudget);
+        await new Promise<void>((resolve) => {
+          const done = (): void => {
+            clearTimeout(timer);
+            lateCatalogWaiter = undefined;
+            resolve();
+          };
+          const timer = setTimeout(done, waitMs);
+          timer.unref?.();
+          lateCatalogWaiter = done;
+        });
+        mergedConfigOptions = mergeProbeConfigOptions(openedBaseConfigOptions, lateConfigOptions);
+        derived = deriveCustomAcpModelAndEffort({
+          models: opened.models,
+          configOptions: mergedConfigOptions,
+        });
+      }
+
+      const closeBudget = remainingMs();
+      if (parsedInit.supportsCloseSession && opened.sessionId && !channelClosed && closeBudget > 0) {
+        await channel
+          .request(
+            ACP_METHOD.sessionClose,
+            { sessionId: opened.sessionId },
+            Math.min(PROBE_SESSION_CLOSE_TIMEOUT_MS, closeBudget),
+          )
+          .catch(() => undefined);
+      }
+
       const result: CustomAcpProbeResult = {
         profileId,
         mode,
@@ -183,11 +400,21 @@ export async function probeCustomAcpProfile(
         ...(derived.effort ? { effortOptions: derived.effort.available, currentEffort: derived.effort.current } : {}),
         checkedAt,
       };
+      log.info('engine.acp-custom', 'custom ACP probe finished', {
+        profileId,
+        mode,
+        status: result.status,
+        durationMs: Date.now() - startedAt,
+        runtimeSource: resolved.runtimeSource,
+        agentName: result.agentName,
+        modelCount: result.modelCount ?? 0,
+      });
       await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     } catch (sessionErr) {
       const classified = classifyCustomAcpError(sessionErr);
-      const stderrSummary = stderrSummaryOf();
+      const diag = await collectFailureDiagnostics(!classified.isAuthRequired && (channelClosed || proc.exited === true));
+      const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit));
       const result: CustomAcpProbeResult = {
         profileId,
         mode,
@@ -198,16 +425,31 @@ export async function probeCustomAcpProfile(
         supportsLoadSession: parsedInit.supportsLoadSession,
         supportsResumeSession: parsedInit.supportsResumeSession,
         supportsImagePrompt: parsedInit.supportsImagePrompt,
-        error: redact(classified.message),
-        ...(stderrSummary ? { stderrSummary } : {}),
+        error: errorMessage,
+        ...(diag.exit ? { exitCode: diag.exit.code, exitSignal: diag.exit.signal } : {}),
+        ...(diag.stderrSummary ? { stderrSummary: diag.stderrSummary } : {}),
         checkedAt,
       };
+      log.warn('engine.acp-custom', 'custom ACP probe failed', {
+        profileId,
+        mode,
+        status: result.status,
+        durationMs: Date.now() - startedAt,
+        runtimeSource: resolved.runtimeSource,
+        exitCode: diag.exit?.code,
+        exitSignal: diag.exit?.signal,
+        error: errorMessage.slice(0, 300),
+        hasStderr: Boolean(diag.stderrSummary),
+      });
       await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
       return result;
     }
   } catch (err) {
     const classified = classifyCustomAcpError(err);
-    const stderrSummary = stderrSummaryOf();
+    const diag = await collectFailureDiagnostics(
+      !protocolMismatch && !classified.isAuthRequired && (channelClosed || proc.exited === true),
+    );
+    const errorMessage = redact(formatProbeErrorMessage(classified.message, diag.exit));
     const result: CustomAcpProbeResult = {
       profileId,
       mode,
@@ -216,13 +458,28 @@ export async function probeCustomAcpProfile(
         : classified.isAuthRequired
           ? 'auth-required'
           : 'spawn-failed',
-      error: redact(classified.message),
-      ...(stderrSummary ? { stderrSummary } : {}),
+      error: errorMessage,
+      ...(diag.exit ? { exitCode: diag.exit.code, exitSignal: diag.exit.signal } : {}),
+      ...(diag.stderrSummary ? { stderrSummary: diag.stderrSummary } : {}),
       checkedAt,
     };
+    log.warn('engine.acp-custom', 'custom ACP probe failed', {
+      profileId,
+      mode,
+      status: result.status,
+      durationMs: Date.now() - startedAt,
+      runtimeSource: resolved.runtimeSource,
+      exitCode: diag.exit?.code,
+      exitSignal: diag.exit?.signal,
+      error: errorMessage.slice(0, 300),
+      hasStderr: Boolean(diag.stderrSummary),
+    });
     await store.updateProbeResult(result, resolved.profile.configRevision, resolved.profile.generation);
     return result;
   } finally {
+    closingExpected = true;
     await channel.close().catch(() => undefined);
+    const finalExit = (await proc.waitForExitAndDrain?.(300)) ?? exitInfo;
+    logExitOnce(finalExit, closingExpected);
   }
 }

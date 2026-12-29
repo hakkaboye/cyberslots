@@ -249,13 +249,13 @@ export function acpUsageUpdate(update: Record<string, unknown>): { used: number;
   return {
     used: Math.max(0, Math.round(used ?? 0)),
     size: Math.max(0, Math.round(size ?? 0)),
-    // 只把 USD 当 costUsd；credits/其他币种不冒充美元（宁可缺省，不谎报）。
-    ...(cost !== undefined && (!currency || currency === 'USD') ? { costUsd: cost } : {}),
+    // 只把 USD 当 costUsd（兼容大小写与前后空白）；credits/其他币种不冒充美元（宁可缺省，不谎报）。
+    ...(cost !== undefined && (!currency || currency.trim().toUpperCase() === 'USD') ? { costUsd: cost } : {}),
   };
 }
 
 /** ACP `PromptResponse.usage` → 分桶（input/output/cache）。两家逐字同形；
- *  `apiCalls` 口径由调用方包装（antigravity 估算 / qoder 固定 1）。 */
+ *  `apiCalls` 口径由调用方包装（antigravity 估算 / custom-acp 固定 1）。 */
 export function acpCumulativeBreakdown(
   response: Record<string, unknown> | { usage?: unknown },
 ): UsageBreakdown | undefined {
@@ -267,11 +267,33 @@ export function acpCumulativeBreakdown(
   const output = Math.max(0, Math.round(acpNum(usage.outputTokens) ?? 0));
   const cacheRead = Math.max(0, Math.round(acpNum(usage.cachedReadTokens) ?? 0));
   const cacheWrite = Math.max(0, Math.round(acpNum(usage.cachedWriteTokens) ?? 0));
+  const thought = Math.max(0, Math.round(acpNum(usage.thoughtTokens) ?? 0));
   const total = acpNum(usage.totalTokens);
   const cached = cacheRead + cacheWrite;
-  const excludesCache = total === undefined || Math.abs(total - (input + output + cached)) <= 1;
+
+  // 四态确定性匹配（按固定优先序，确保 Antigravity output 已含 thought 的 36/36 帧与既有单测零偏移）：
+  let excludesCache = false;
+  let effectiveOutput = output;
+  if (total === undefined) {
+    excludesCache = true;
+    if (thought > 0 && output < thought) effectiveOutput = output + thought;
+  } else if (
+    Math.abs(total - (input + output + cached)) <= 1 &&
+    !(thought > 0 && output < thought && input >= cached && Math.abs(total - (input + output + thought)) <= 1)
+  ) {
+    excludesCache = true;
+  } else if (cached > 0 && input >= cached && Math.abs(total - (input + output)) <= 1) {
+    excludesCache = false;
+  } else if (thought > 0 && Math.abs(total - (input + output + cached + thought)) <= 1) {
+    excludesCache = true;
+    effectiveOutput = output + thought;
+  } else if (cached > 0 && thought > 0 && input >= cached && Math.abs(total - (input + output + thought)) <= 1) {
+    excludesCache = false;
+    effectiveOutput = output + thought;
+  }
+
   const rawInput = excludesCache ? input : Math.max(0, input - cached);
-  return bucketsToBreakdown({ input: rawInput, cacheRead, cacheWrite, output });
+  return bucketsToBreakdown({ input: rawInput, cacheRead, cacheWrite, output: effectiveOutput });
 }
 
 /** config 选项的两种形状：SDK 原始（`options`，可能是分组）与 qoder 归一（`values`）。 */

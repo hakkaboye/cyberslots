@@ -16,13 +16,19 @@ import { log } from '../../log/logger';
 import type { AcpChannel, AcpRequestHandler } from '../acp/acpChannel';
 import {
   CustomAcpRpcError,
+  inspectOversizedRpcFrame,
   parseNdjsonRpcLine,
+  redactUnknownValue,
   type JsonRpcInboundMessage,
 } from './dialect/jsonRpc';
 
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const OVERSIZED_HEAD_BYTES = 2048;
+const OVERSIZED_TAIL_BYTES = 1024;
 const INBOUND_HIGH_WATER = 128;
 const INBOUND_LOW_WATER = 32;
+const INBOUND_HIGH_WATER_BYTES = 16 * 1024 * 1024;
+const INBOUND_LOW_WATER_BYTES = 4 * 1024 * 1024;
 const DEFAULT_EOF_DRAIN_MS = 500;
 
 export interface NdjsonAcpChannelOptions {
@@ -57,22 +63,88 @@ export class NdjsonAcpChannel implements AcpChannel {
 
   private readonly handlers = new Map<string, AcpRequestHandler>();
   private readonly pending = new Map<string, PendingRpc>();
-  private readonly inboundQueue: Array<Extract<JsonRpcInboundMessage, { kind: 'request' | 'notification' | 'response' }>> = [];
+  private readonly inboundQueue: Array<{
+    readonly msg: Extract<JsonRpcInboundMessage, { kind: 'request' | 'notification' | 'response' }>;
+    readonly bytes: number;
+  }> = [];
+  private inboundQueueBytes = 0;
   private readonly writeDrainWaiters = new Set<() => void>();
   private readonly pumpIdleWaiters = new Set<() => void>();
 
   private nextId = 1;
   private carryBuf: Buffer = Buffer.alloc(0);
   private droppingOversizedLine = false;
+  private oversizedHead: Buffer = Buffer.alloc(0);
+  private oversizedTail: Buffer = Buffer.alloc(0);
+  private oversizedTotalBytes = 0;
   private stdoutPaused = false;
   private pumping = false;
-  private eofSeen = false;
+  private stdoutEnded = false;
   private eofDrainTimer: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
   private closeError: Error | undefined;
   private closePromise: Promise<void> | undefined;
   private writeChain: Promise<void> = Promise.resolve();
   private nonJsonCount = 0;
+
+  private appendOversizedSlice(slice: Buffer): void {
+    if (slice.length === 0) return;
+    this.oversizedTotalBytes += slice.length;
+    if (this.oversizedHead.length < OVERSIZED_HEAD_BYTES) {
+      const need = OVERSIZED_HEAD_BYTES - this.oversizedHead.length;
+      const headPart = Buffer.from(slice.subarray(0, Math.min(need, slice.length)));
+      this.oversizedHead = this.oversizedHead.length === 0 ? headPart : Buffer.concat([this.oversizedHead, headPart]);
+    }
+    if (slice.length >= OVERSIZED_TAIL_BYTES) {
+      this.oversizedTail = Buffer.from(slice.subarray(slice.length - OVERSIZED_TAIL_BYTES));
+    } else if (this.oversizedTail.length === 0) {
+      this.oversizedTail = Buffer.from(slice);
+    } else {
+      const combined = Buffer.concat([this.oversizedTail, slice]);
+      this.oversizedTail = combined.length > OVERSIZED_TAIL_BYTES
+        ? Buffer.from(combined.subarray(combined.length - OVERSIZED_TAIL_BYTES))
+        : combined;
+    }
+  }
+
+  private settleOversizedLine(completeLine = true): void {
+    const headStr = this.oversizedHead.toString('utf8');
+    const tailStr = this.oversizedTail.toString('utf8');
+    const totalBytes = this.oversizedTotalBytes;
+    this.droppingOversizedLine = false;
+    this.oversizedHead = Buffer.alloc(0);
+    this.oversizedTail = Buffer.alloc(0);
+    this.oversizedTotalBytes = 0;
+
+    const inspected = inspectOversizedRpcFrame(headStr, tailStr, { completeLine });
+    log.warn(this.logScope, 'ACP stdout line exceeded maxLineBytes; discarding line', {
+      maxLineBytes: this.maxLineBytes,
+      totalBytes,
+      inspectedKind: inspected.kind,
+    });
+
+    if (inspected.kind === 'response' && this.pending.has(String(inspected.id))) {
+      this.enqueueInboundMessage(
+        {
+          kind: 'response',
+          id: inspected.id,
+          error: {
+            code: -32603,
+            message: `ACP response exceeded maxLineBytes (${this.maxLineBytes} bytes)`,
+          },
+        },
+        128,
+      );
+      return;
+    }
+    if (inspected.kind === 'request') {
+      this.respondError(
+        inspected.id,
+        -32603,
+        `ACP request exceeded maxLineBytes (${this.maxLineBytes} bytes)`,
+      );
+    }
+  }
 
   private readonly handleData = (chunk: Buffer | string): void => {
     if (this.closed) return;
@@ -82,66 +154,69 @@ export class NdjsonAcpChannel implements AcpChannel {
     while (offset < buf.length) {
       const nl = buf.indexOf(0x0a, offset);
       if (nl === -1) {
-        if (!this.droppingOversizedLine) {
-          const rest = buf.subarray(offset);
-          if (this.carryBuf.length + rest.length > this.maxLineBytes) {
-            this.carryBuf = Buffer.alloc(0);
-            this.droppingOversizedLine = true;
-            log.warn(this.logScope, 'ACP stdout line exceeded maxLineBytes; discarding line', {
-              maxLineBytes: this.maxLineBytes,
-            });
-          } else {
-            this.carryBuf = this.carryBuf.length === 0 ? Buffer.from(rest) : Buffer.concat([this.carryBuf, rest]);
-          }
+        const rest = buf.subarray(offset);
+        if (this.droppingOversizedLine) {
+          this.appendOversizedSlice(rest);
+        } else if (this.carryBuf.length + rest.length > this.maxLineBytes) {
+          this.droppingOversizedLine = true;
+          this.appendOversizedSlice(this.carryBuf);
+          this.carryBuf = Buffer.alloc(0);
+          this.appendOversizedSlice(rest);
+        } else {
+          this.carryBuf = this.carryBuf.length === 0 ? Buffer.from(rest) : Buffer.concat([this.carryBuf, rest]);
         }
         break;
       }
 
+      const segment = buf.subarray(offset, nl);
+      offset = nl + 1;
       if (this.droppingOversizedLine) {
-        this.droppingOversizedLine = false;
-        offset = nl + 1;
+        this.appendOversizedSlice(segment);
+        this.settleOversizedLine();
         continue;
       }
 
-      const segment = buf.subarray(offset, nl);
-      offset = nl + 1;
       let lineBuf: Buffer;
       if (this.carryBuf.length > 0) {
         if (this.carryBuf.length + segment.length > this.maxLineBytes) {
+          this.appendOversizedSlice(this.carryBuf);
           this.carryBuf = Buffer.alloc(0);
-          log.warn(this.logScope, 'ACP stdout line exceeded maxLineBytes; discarding line', {
-            maxLineBytes: this.maxLineBytes,
-          });
+          this.appendOversizedSlice(segment);
+          this.settleOversizedLine();
           continue;
         }
         lineBuf = Buffer.concat([this.carryBuf, segment]);
         this.carryBuf = Buffer.alloc(0);
       } else if (segment.length > this.maxLineBytes) {
-        log.warn(this.logScope, 'ACP stdout line exceeded maxLineBytes; discarding line', {
-          maxLineBytes: this.maxLineBytes,
-        });
+        this.appendOversizedSlice(segment);
+        this.settleOversizedLine();
         continue;
       } else {
         lineBuf = segment;
       }
 
-      this.enqueueRawLine(lineBuf.toString('utf8'));
+      this.enqueueRawLine(lineBuf.toString('utf8'), lineBuf.length);
     }
   };
 
   private readonly handleEnd = (): void => {
     if (this.closed) return;
-    if (!this.droppingOversizedLine && this.carryBuf.length > 0) {
+    this.stdoutEnded = true;
+    if (this.droppingOversizedLine) {
+      this.settleOversizedLine(false);
+    } else if (this.carryBuf.length > 0) {
+      const tailBytes = this.carryBuf.length;
       const tail = this.carryBuf.toString('utf8');
       this.carryBuf = Buffer.alloc(0);
-      this.enqueueRawLine(tail);
+      this.enqueueRawLine(tail, tailBytes);
     }
-    this.scheduleEofDrain(new Error('ACP stdout stream ended'));
+    this.scheduleEofDrain(new Error('ACP stdout stream ended'), true);
   };
 
   private readonly handleStdoutError = (err: Error): void => {
     log.debug(this.logScope, 'ACP stdout error', { code: (err as NodeJS.ErrnoException).code });
-    this.scheduleEofDrain(err);
+    this.stdoutEnded = true;
+    this.scheduleEofDrain(err, true);
   };
 
   private readonly handleStdinDrain = (): void => {
@@ -231,10 +306,10 @@ export class NdjsonAcpChannel implements AcpChannel {
     });
   }
 
-  /** 子进程退出通知：触发 500ms EOF drain（若仍有未处理入站帧则先排空）。 */
+  /** 子进程退出通知：触发 500ms EOF drain（若仍有未处理入站帧或未结束的 stdout 管道则先排空）。 */
   notifyProcessExit(reason: Error): void {
     if (this.closed) return;
-    this.scheduleEofDrain(reason);
+    this.scheduleEofDrain(reason, false);
   }
 
   async close(): Promise<void> {
@@ -266,7 +341,7 @@ export class NdjsonAcpChannel implements AcpChannel {
     return next;
   }
 
-  private enqueueRawLine(rawLine: string): void {
+  private enqueueRawLine(rawLine: string, byteLength: number): void {
     const msg = parseNdjsonRpcLine(rawLine);
     if (!msg) return;
     if (msg.kind === 'non-json' || msg.kind === 'invalid-json-object') {
@@ -284,8 +359,19 @@ export class NdjsonAcpChannel implements AcpChannel {
     // 所有 JSON-RPC 帧（notification / request / response）严格按线缆 FIFO 入队：
     // 确保 agent 在 session/prompt 或 session/load 应答前发出的全部 session/update
     // 一定先于 RPC Promise 结算送达上层（且 server->client request 异步非阻塞派发，不会队头阻塞）。
-    this.inboundQueue.push(msg);
-    if (!this.stdoutPaused && this.inboundQueue.length >= INBOUND_HIGH_WATER) {
+    this.enqueueInboundMessage(msg, Math.max(1, byteLength));
+  }
+
+  private enqueueInboundMessage(
+    msg: Extract<JsonRpcInboundMessage, { kind: 'request' | 'notification' | 'response' }>,
+    bytes: number,
+  ): void {
+    this.inboundQueue.push({ msg, bytes });
+    this.inboundQueueBytes += bytes;
+    if (
+      !this.stdoutPaused &&
+      (this.inboundQueue.length >= INBOUND_HIGH_WATER || this.inboundQueueBytes >= INBOUND_HIGH_WATER_BYTES)
+    ) {
       this.stdoutPaused = true;
       this.stdout.pause();
     }
@@ -298,18 +384,23 @@ export class NdjsonAcpChannel implements AcpChannel {
     void (async () => {
       try {
         while (!this.closed && this.inboundQueue.length > 0) {
-          const msg = this.inboundQueue.shift()!;
-          if (this.stdoutPaused && this.inboundQueue.length <= INBOUND_LOW_WATER) {
+          const item = this.inboundQueue.shift()!;
+          this.inboundQueueBytes = Math.max(0, this.inboundQueueBytes - item.bytes);
+          if (
+            this.stdoutPaused &&
+            this.inboundQueue.length <= INBOUND_LOW_WATER &&
+            this.inboundQueueBytes <= INBOUND_LOW_WATER_BYTES
+          ) {
             this.stdoutPaused = false;
             this.stdout.resume();
           }
-          await this.dispatchInbound(msg);
+          await this.dispatchInbound(item.msg);
         }
       } finally {
         this.pumping = false;
         for (const resolve of [...this.pumpIdleWaiters]) resolve();
         this.pumpIdleWaiters.clear();
-        if (this.eofSeen && !this.closed && this.inboundQueue.length === 0) {
+        if (this.stdoutEnded && !this.closed && this.inboundQueue.length === 0) {
           this.terminateAllWaiters(this.closeError ?? new Error('ACP transport EOF'));
         }
       }
@@ -326,7 +417,8 @@ export class NdjsonAcpChannel implements AcpChannel {
         this.pending.delete(key);
         if (entry.timer) clearTimeout(entry.timer);
         if (msg.error) {
-          entry.reject(new CustomAcpRpcError(msg.error.code, this.redact(msg.error.message), msg.error.data));
+          const safeData = msg.error.data !== undefined ? redactUnknownValue(msg.error.data, this.redact) : undefined;
+          entry.reject(new CustomAcpRpcError(msg.error.code, this.redact(msg.error.message), safeData));
         } else {
           entry.resolve(msg.result);
         }
@@ -363,12 +455,11 @@ export class NdjsonAcpChannel implements AcpChannel {
       );
   }
 
-  private scheduleEofDrain(reason: Error): void {
+  private scheduleEofDrain(reason: Error, streamEnded: boolean): void {
     if (this.closed) return;
     if (!this.closeError) this.closeError = reason;
-    this.eofSeen = true;
 
-    if (!this.pumping && this.inboundQueue.length === 0) {
+    if (streamEnded && !this.pumping && this.inboundQueue.length === 0) {
       this.terminateAllWaiters(this.closeError);
       return;
     }
@@ -403,6 +494,12 @@ export class NdjsonAcpChannel implements AcpChannel {
     this.stdout.off('error', this.handleStdoutError);
     this.stdin.off('drain', this.handleStdinDrain);
     this.inboundQueue.length = 0;
+    this.inboundQueueBytes = 0;
+    this.carryBuf = Buffer.alloc(0);
+    this.droppingOversizedLine = false;
+    this.oversizedHead = Buffer.alloc(0);
+    this.oversizedTail = Buffer.alloc(0);
+    this.oversizedTotalBytes = 0;
 
     // 2. 结清出站 RPC waiters + 超时定时器
     for (const entry of this.pending.values()) {

@@ -43,8 +43,10 @@ export interface AcpPermissionInput {
   turnActive: boolean;
   /** 是否进入自动放行（antigravity: unattended||yolo；qoder: unattended）。 */
   autoApprove: boolean;
-  /** 严格 `allow_once` 模式（自定义 ACP）：仅当 `rawKind === 'allow_once'` 才自动放行，否则回落人工确认。 */
+  /** 严格 `allow_once` 模式（自定义 ACP）：仅当存在唯一 `rawKind === 'allow_once'` 时才自动放行，否则回落人工确认或取消。 */
   strictAllowOnceOnly?: boolean;
+  /** 无人值守模式：严格模式下无唯一 `allow_once` 时取消而非挂起等用户（避免永久死等）。 */
+  unattended?: boolean;
 }
 
 /** 纯判定：顺序与两家既有实现逐条对齐，不做任何副作用。 */
@@ -53,16 +55,18 @@ export function planAcpPermission(input: AcpPermissionInput): AcpPermissionDecis
 
   if (input.autoApprove) {
     if (input.strictAllowOnceOnly) {
-      const strictPicked = input.options.find((option) => option.rawKind === 'allow_once');
-      if (strictPicked) {
-        return { action: 'auto', optionId: strictPicked.optionId, picked: 'allow' };
+      const allowOnce = input.options.filter((option) => option.rawKind === 'allow_once');
+      if (allowOnce.length === 1) {
+        return { action: 'auto', optionId: allowOnce[0]!.optionId, picked: 'allow' };
       }
-      // 严格模式下无明确 allow_once：不静默选 allow_always 或首个选项，直接转交人工确认（空列表才取消）。
+      // 严格模式下无唯一 allow_once（0 个或多个同为 allow_once）：
+      // 空列表 → no-options；无人值守 → auto-no-allow 取消防挂起；交互 yolo → 转交人工确认。
       if (input.options.length === 0) return { action: 'cancel', reason: 'no-options' };
+      if (input.unattended) return { action: 'cancel', reason: 'auto-no-allow' };
       return {
         action: 'ask',
         requestId: input.requestId,
-        options: input.options,
+        options: input.options.map(({ rawKind: _rk, ...rest }) => rest),
         title: input.title,
         ...(input.body !== undefined ? { body: input.body } : {}),
         ...(input.planText !== undefined ? { planText: input.planText } : {}),
@@ -80,7 +84,7 @@ export function planAcpPermission(input: AcpPermissionInput): AcpPermissionDecis
   return {
     action: 'ask',
     requestId: input.requestId,
-    options: input.options,
+    options: input.options.map(({ rawKind: _rk, ...rest }) => rest),
     title: input.title,
     ...(input.body !== undefined ? { body: input.body } : {}),
     ...(input.planText !== undefined ? { planText: input.planText } : {}),

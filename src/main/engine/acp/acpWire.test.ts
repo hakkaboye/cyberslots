@@ -84,6 +84,11 @@ describe('acpWire：纯映射的单一真源', () => {
       size: 0,
       costUsd: 0.5,
     });
+    expect(acpUsageUpdate({ used: 1, cost: { amount: 0.5, currency: ' usd ' } })).toEqual({
+      used: 1,
+      size: 0,
+      costUsd: 0.5,
+    });
     expect(acpUsageUpdate({ used: 1, cost: { amount: 0.5, currency: 'CNY' } })).toEqual({
       used: 1,
       size: 0,
@@ -110,6 +115,30 @@ describe('acpWire：纯映射的单一真源', () => {
         usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, cachedWriteTokens: 1, totalTokens: 15 },
       }),
     ).toEqual({ inputTokens: 10, cachedInputTokens: 2, outputTokens: 5 });
+    // H7a 四态：Antigravity 形态（output 已含 thought，total = I + O + C）→ 不重复加 thought。
+    expect(
+      acpCumulativeBreakdown({
+        usage: { inputTokens: 700, outputTokens: 50, cachedReadTokens: 150, thoughtTokens: 10, totalTokens: 900 },
+      }),
+    ).toEqual({ inputTokens: 850, cachedInputTokens: 150, outputTokens: 50 });
+    // H7a 四态：独立 thought 桶且 input 不含缓存（total = I + O + C + T）→ output 计入 thought、不扣缓存。
+    expect(
+      acpCumulativeBreakdown({
+        usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 30, thoughtTokens: 40, totalTokens: 190 },
+      }),
+    ).toEqual({ inputTokens: 130, cachedInputTokens: 30, outputTokens: 60 });
+    // H7a 四态：独立 thought 桶且 input 已含缓存（total = I + O + T）→ output 计入 thought、扣缓存。
+    expect(
+      acpCumulativeBreakdown({
+        usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 30, thoughtTokens: 40, totalTokens: 160 },
+      }),
+    ).toEqual({ inputTokens: 100, cachedInputTokens: 30, outputTokens: 60 });
+    // H7a 四态碰撞守卫：|cached - thought| <= 1 且 output < thought 时不得误落态 A，应准确落态 D。
+    expect(
+      acpCumulativeBreakdown({
+        usage: { inputTokens: 100, outputTokens: 10, cachedReadTokens: 50, thoughtTokens: 50, totalTokens: 160 },
+      }),
+    ).toEqual({ inputTokens: 100, cachedInputTokens: 50, outputTokens: 60 });
     expect(acpCumulativeBreakdown({})).toBeUndefined();
   });
 

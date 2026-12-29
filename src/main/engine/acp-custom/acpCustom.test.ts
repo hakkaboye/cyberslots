@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { CustomAcpProfileStore, type SafeStoragePort } from '../../config/customAcpProfileStore';
+import { log } from '../../log/logger';
 import { ACP_CUSTOM_WIRE_DECODER } from './acpWireDecoder';
 import { CustomAcpAdapter } from './CustomAcpAdapter';
 import { probeCustomAcpProfile } from './probeCustomAcp';
@@ -1041,5 +1042,213 @@ describe('Custom ACP v1 适配栈（纯解码器 + 探针 + 真实子进程 E2E�
     }
     // dispose 也应尽力发 session/close
     expect(seenMethods.filter((m) => m === 'session/close').length).toBeGreaterThanOrEqual(2);
+  }, 60_000);
+
+  it('探针早退时等待 stderr drain、捕获非 JSON stdout、持久化 exitCode/stderrSummary 并记录带 profileId 的 spawn/exit 日志', async () => {
+    const stderrCrashScript = join(rootDir, 'crash-stderr.mjs');
+    writeFileSync(
+      stderrCrashScript,
+      `
+process.stdout.end();
+setTimeout(() => {
+  process.stderr.write('current_local_runtime_v2_migration_failed: NODE_MODULE_VERSION 127 requires NODE_MODULE_VERSION 149 token=' + (process.env.SECRET_KEY || '') + '\\n', () => {
+    process.exit(1);
+  });
+}, 20);
+`,
+      'utf8',
+    );
+    const stdoutUsageScript = join(rootDir, 'crash-stdout.mjs');
+    writeFileSync(
+      stdoutUsageScript,
+      `
+process.stdout.write("error: unknown command 'agent'\\nUsage: grok [options] [command]\\n", () => {
+  process.exit(2);
+});
+`,
+      'utf8',
+    );
+
+    const infoSpy = vi.spyOn(log, 'info');
+    const warnSpy = vi.spyOn(log, 'warn');
+    try {
+      const store = new CustomAcpProfileStore({
+        dataDir: () => rootDir,
+        safeStorage: createMockSafeStorage(),
+        nodeRuntime: process.execPath,
+      });
+      await store.upsert({
+        id: 'minimax-crash',
+        label: 'MiniMax Crash',
+        command: stderrCrashScript,
+        args: ['acp'],
+        envPatch: { set: { SECRET_KEY: 'top-secret-value-998877' } },
+        enabled: true,
+      });
+      await store.upsert({
+        id: 'grok-usage',
+        label: 'Grok Usage',
+        command: stdoutUsageScript,
+        args: ['agent', 'stdio'],
+        enabled: true,
+      });
+
+      const r1 = await probeCustomAcpProfile('minimax-crash', 'handshake', { store, cwd: rootDir });
+      expect(r1.status).toBe('spawn-failed');
+      expect(r1.exitCode).toBe(1);
+      expect(r1.error).toContain('exit code 1');
+      expect(r1.stderrSummary).toContain('NODE_MODULE_VERSION 127');
+      expect(r1.stderrSummary).not.toContain('top-secret-value-998877');
+
+      const r2 = await probeCustomAcpProfile('grok-usage', 'handshake', { store, cwd: rootDir });
+      expect(r2.status).toBe('spawn-failed');
+      expect(r2.exitCode).toBe(2);
+      expect(r2.error).toContain('exit code 2');
+      expect(r2.stderrSummary).toContain("[stdout] error: unknown command 'agent'");
+
+      // 重载后仍保留持久化 exitCode 与脱敏 stderrSummary
+      const reloaded = new CustomAcpProfileStore({
+        dataDir: () => rootDir,
+        safeStorage: createMockSafeStorage(),
+        nodeRuntime: process.execPath,
+      });
+      reloaded.load();
+      const p1 = reloaded.getProfile('minimax-crash')!;
+      expect(p1.lastExitCode).toBe(1);
+      expect(p1.lastStderrSummary).toContain('NODE_MODULE_VERSION 127');
+      expect(p1.lastStderrSummary).not.toContain('top-secret-value-998877');
+      const p2 = reloaded.getProfile('grok-usage')!;
+      expect(p2.lastExitCode).toBe(2);
+      expect(p2.lastStderrSummary).toContain("unknown command 'agent'");
+
+      // spawn 与 exit 日志均带 profileId
+      expect(
+        infoSpy.mock.calls.some(
+          ([scope, msg, data]) =>
+            scope === 'engine.acp-custom' &&
+            msg === 'custom ACP probe spawn' &&
+            (data as { profileId?: string })?.profileId === 'minimax-crash',
+        ),
+      ).toBe(true);
+      expect(
+        warnSpy.mock.calls.some(
+          ([scope, msg, data]) =>
+            scope === 'engine.acp-custom' &&
+            msg === 'custom ACP probe process exited unexpectedly' &&
+            (data as { profileId?: string; code?: number | null })?.profileId === 'minimax-crash' &&
+            (data as { code?: number | null })?.code === 1,
+        ),
+      ).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
+  }, 60_000);
+
+  it('H10 探针默认注入 NO_BROWSER、支持晚到 config_option_update、支持 session/close 且缺 sessionId 禁报 session-ready', async () => {
+    const lateProbeScript = join(rootDir, 'late-probe.mjs');
+    writeFileSync(
+      lateProbeScript,
+      `
+let carry = '';
+let closedSessionId = '';
+process.stdin.on('data', (chunk) => {
+  carry += chunk.toString('utf8');
+  const lines = carry.split('\\n');
+  carry = lines.pop() || '';
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          agentInfo: { name: 'LateAgent', version: process.env.NO_BROWSER || 'unset' },
+          agentCapabilities: { sessionCapabilities: { close: {} } },
+        },
+      }) + '\\n');
+    } else if (msg.method === 'session/new') {
+      if (process.argv.includes('--no-session-id')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '   ' } }) + '\\n');
+      } else {
+        // 模拟 session/new 先返回空 options 的 model 占位项，随后先推非模型 mode，再推完整模型列表
+        process.stdout.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: {
+            sessionId: 'probe-s-1',
+            configOptions: [{ id: 'model', category: 'model', currentValue: 'auto', options: [] }],
+          },
+        }) + '\\n');
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'probe-s-1',
+              update: {
+                sessionUpdate: 'config_option_update',
+                configOptions: [{ id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default' }] }],
+              },
+            },
+          }) + '\\n');
+        }, 15);
+        setTimeout(() => {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              sessionId: 'probe-s-1',
+              update: {
+                sessionUpdate: 'config_option_update',
+                configOptions: [
+                  { id: 'model', category: 'model', currentValue: 'late-m1', options: [{ value: 'late-m1' }, { value: 'late-m2' }] },
+                ],
+              },
+            },
+          }) + '\\n');
+        }, 40);
+      }
+    } else if (msg.method === 'session/close') {
+      closedSessionId = msg.params?.sessionId || '';
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+    }
+  }
+});
+`,
+      'utf8',
+    );
+
+    const store = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(),
+      nodeRuntime: process.execPath,
+    });
+    await store.upsert({
+      id: 'qoder-cli',
+      label: 'Qoder Late',
+      command: lateProbeScript,
+      args: ['--acp'],
+      enabled: true,
+    });
+    await store.upsert({
+      id: 'missing-sid',
+      label: 'Missing Sid',
+      command: lateProbeScript,
+      args: ['--no-session-id'],
+      enabled: true,
+    });
+
+    const okRes = await probeCustomAcpProfile('qoder-cli', 'session', { store, cwd: rootDir, lateCatalogWaitMs: 500 });
+    expect(okRes.status).toBe('session-ready');
+    expect(okRes.agentVersion).toBe('true');
+    expect(okRes.currentModel).toBe('late-m1');
+    expect(okRes.availableModels?.map((m) => m.id)).toEqual(['late-m1', 'late-m2']);
+
+    const badRes = await probeCustomAcpProfile('missing-sid', 'session', { store, cwd: rootDir });
+    expect(badRes.status).toBe('spawn-failed');
+    expect(badRes.error).toContain('sessionId');
   }, 60_000);
 });

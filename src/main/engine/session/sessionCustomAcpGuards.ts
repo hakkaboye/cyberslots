@@ -11,6 +11,7 @@ import {
   customAcpDisplayLabel,
   type AdminCustomAcpProfile,
 } from '@shared/customAcp';
+import { resolveEffectivePromptUsageMode } from '@shared/customAcpCatalog';
 import { isCustomAcpEngine } from '@shared/engines';
 import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { inheritPermissionMode } from '@shared/permissionModes';
@@ -56,7 +57,22 @@ export function copyNativeForkUsageBaseline(
   native: { engineSessionId: string } | null,
 ): Partial<SessionMeta> {
   if (!native?.engineSessionId || !src.customAcpPromptUsageBaseline) return {};
-  return { customAcpPromptUsageBaseline: { ...src.customAcpPromptUsageBaseline } };
+  const profileId = src.customAcpEngineId?.trim();
+  let profile: AdminCustomAcpProfile | undefined;
+  try {
+    profile = customAcpProfileStore.getProfile(profileId);
+  } catch {
+    // 无 Electron userData 的纯单测环境回落目录预设解析
+    profile = undefined;
+  }
+  const effectiveMode = resolveEffectivePromptUsageMode(profile, undefined, profileId);
+  const baselineMode = src.customAcpPromptUsageBaselineMode;
+  if (effectiveMode !== 'cumulative') return {};
+  if (baselineMode !== 'cumulative' && baselineMode !== undefined) return {};
+  return {
+    customAcpPromptUsageBaseline: { ...src.customAcpPromptUsageBaseline },
+    customAcpPromptUsageBaselineMode: 'cumulative',
+  };
 }
 
 /** 创建会话前的自定义 ACP 守卫（禁赛马 / 禁 XAgent / 禁 Worktree / 校验配置处于 active）。 */
@@ -326,12 +342,16 @@ export function syncCustomAcpMetaOnInPlaceSwitch(
     meta.customAcpConfigRevision = profile.configRevision;
     delete meta.customAcpConfigFingerprint;
     delete meta.acpResumable;
+    delete meta.customAcpPromptUsageBaseline;
+    delete meta.customAcpPromptUsageBaselineMode;
     return {
       customAcpEngineId: profile.id,
       customAcpEngineLabel: profile.label,
       customAcpEngineIcon: profile.icon,
       customAcpConfigRevision: profile.configRevision,
       acpResumable: undefined,
+      customAcpPromptUsageBaseline: undefined,
+      customAcpPromptUsageBaselineMode: undefined,
     };
   }
   const hadCustomAcpFields =
@@ -340,7 +360,9 @@ export function syncCustomAcpMetaOnInPlaceSwitch(
     meta.customAcpEngineIcon !== undefined ||
     meta.customAcpConfigRevision !== undefined ||
     meta.customAcpConfigFingerprint !== undefined ||
-    meta.acpResumable !== undefined;
+    meta.acpResumable !== undefined ||
+    meta.customAcpPromptUsageBaseline !== undefined ||
+    meta.customAcpPromptUsageBaselineMode !== undefined;
   if (!hadCustomAcpFields) return undefined;
   delete meta.customAcpEngineId;
   delete meta.customAcpEngineLabel;
@@ -348,12 +370,16 @@ export function syncCustomAcpMetaOnInPlaceSwitch(
   delete meta.customAcpConfigRevision;
   delete meta.customAcpConfigFingerprint;
   delete meta.acpResumable;
+  delete meta.customAcpPromptUsageBaseline;
+  delete meta.customAcpPromptUsageBaselineMode;
   return {
     customAcpEngineId: undefined,
     customAcpEngineLabel: undefined,
     customAcpEngineIcon: undefined,
     customAcpConfigRevision: undefined,
     acpResumable: undefined,
+    customAcpPromptUsageBaseline: undefined,
+    customAcpPromptUsageBaselineMode: undefined,
   };
 }
 

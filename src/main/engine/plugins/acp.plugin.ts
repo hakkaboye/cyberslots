@@ -1,7 +1,10 @@
+import { resolveEffectivePromptUsageMode } from '@shared/customAcpCatalog';
 import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+
+import { customAcpProfileStore } from '../../config/customAcpProfileStore';
 
 import {
   createAuthoritativeKernelModes,
@@ -36,7 +39,7 @@ export const DEFAULT_ACP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
     keepDurationKey: true,
   },
   usage: {
-    accountingSource: 'cumulative',
+    accountingSource: 'result-only',
     rawInputIncludesCache: false,
     foldSubagentIntoParent: false,
     allowApproxFallback: false,
@@ -112,6 +115,15 @@ export const ACP_PLUGIN: MainEnginePlugin<'acp'> = {
     if (!profileId) {
       throw new Error('Custom ACP session is missing customAcpEngineId');
     }
+    const profile = customAcpProfileStore.getProfile(profileId);
+    const effectiveUsageMode = resolveEffectivePromptUsageMode(profile, undefined, profileId);
+    const baselineMode = meta.customAcpPromptUsageBaselineMode;
+    const initialPromptUsageBaseline =
+      effectiveUsageMode === 'cumulative' && (baselineMode === 'cumulative' || baselineMode === undefined)
+        ? meta.customAcpPromptUsageBaseline
+        : undefined;
+    const hasPersistedPromptUsageBaseline =
+      meta.customAcpPromptUsageBaseline !== undefined || meta.customAcpPromptUsageBaselineMode !== undefined;
     const { CustomAcpAdapter } = await import('../acp-custom/CustomAcpAdapter');
     // 安全红线：Phase 1 禁用自定义 ACP 的 runtimeWire 录制，避免泄露用户自定义 CLI 原始流量与敏感环境输出。
     return new CustomAcpAdapter(
@@ -122,7 +134,9 @@ export const ACP_PLUGIN: MainEnginePlugin<'acp'> = {
         permissionMode: meta.permissionMode,
         initialModel: meta.modelId || undefined,
         initialEffort: meta.effort || undefined,
-        initialPromptUsageBaseline: meta.customAcpPromptUsageBaseline,
+        initialPromptUsageBaseline,
+        hasPersistedPromptUsageBaseline,
+        promptUsageMode: effectiveUsageMode,
         initialPlanMode: meta.planMode,
         resumeSessionId: effectiveResumeSessionId,
         expectedConfigFingerprint: meta.customAcpConfigFingerprint,

@@ -137,8 +137,10 @@ export interface SessionMeta {
   customAcpConfigRevision?: number;
   /** 会话创建/绑定时的配置指纹（变更时拒绝静默恢复到不同二进制/环境）。 */
   customAcpConfigFingerprint?: import('../customAcp').CustomAcpConfigFingerprint;
-  /** 最近一次 ACP `PromptResponse.usage` 原始会话累计水位；仅用于 resume 后按帧差分，不能直接当回合增量。 */
+  /** 最近一次 ACP `PromptResponse.usage` 原始会话累计水位；仅用于 cumulative 模式 resume 后按帧差分，不能直接当回合增量。 */
   customAcpPromptUsageBaseline?: { inputTokens: number; cachedInputTokens: number; outputTokens: number };
+  /** 写入 `customAcpPromptUsageBaseline` 时的记账口径（缺省兼容历史 Copilot 会话）。 */
+  customAcpPromptUsageBaselineMode?: import('../customAcp').CustomAcpPromptUsageMode;
   /** 握手实测该 ACP CLI 是否支持 `loadSession`/`session/resume`（false = 重启/进程退出后只读）。 */
   acpResumable?: boolean;
   title: string;
