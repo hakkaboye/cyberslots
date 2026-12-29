@@ -77,12 +77,22 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
     // 关闭时窗口里的编辑活动是 in_progress 的同一调用：点击时刻即当前活动，
     // 首屏重放不构成新进展（与真实时序一致 —— 关闭发生在终态之前）。
     const changeCalls: number[] = [];
-    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+    const changeFreshFlags: boolean[] = [];
+    const rpcListeners: Array<(method: string, params: unknown) => void> = [];
+    vi.spyOn(client, 'onEvent').mockImplementation((listener) => {
+      rpcListeners.push(listener);
+      return () => {
+        const idx = rpcListeners.indexOf(listener);
+        if (idx >= 0) rpcListeners.splice(idx, 1);
+      };
+    });
+    vi.spyOn(client, 'call').mockImplementation((method: string, params?: unknown) => {
       if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
         return Promise.resolve({ total: messages.length, items: messages });
       }
       if (method === 'session.changesList') {
         changeCalls.push(Date.now());
+        changeFreshFlags.push(Boolean((params as { fresh?: boolean } | undefined)?.fresh));
         return Promise.resolve(entries);
       }
       if (method === 'session.getQueued') return Promise.resolve({ sessionId: SID, items: [] });
@@ -122,8 +132,20 @@ describe('SessionPage 文件变更 rail 在运行中自动重现', () => {
       await vi.advanceTimersByTimeAsync(950);
     });
     expect(changeCalls.length).toBe(settledCalls + 1);
+    expect(changeFreshFlags.every((flag) => !flag)).toBe(true);
     expect(host.textContent).toContain('2 个文件变更');
     // 关闭记忆未被新清单覆盖（解除隐藏 ≠ 重新落库），旧键在下次真进展前仍有效。
     expect(useRemoteStore.getState().changesDismissed[SID]).toBe(dismissedKeyRef.current);
+
+    // 显式外部变更失效信号（session.changesInvalidated 经 client.onEvent 推送）仍走 fresh:true 现查
+    const beforeExt = changeFreshFlags.length;
+    await act(async () => {
+      for (const listener of [...rpcListeners]) {
+        listener('session.changesInvalidated', { sessionId: SID });
+      }
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(changeFreshFlags.length).toBe(beforeExt + 1);
+    expect(changeFreshFlags[beforeExt]).toBe(true);
   });
 });

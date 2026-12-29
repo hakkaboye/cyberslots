@@ -886,6 +886,7 @@ const GATES = {
       'test/perf/perfArchitectureInvariants.test.ts',
       'test/perf/envelope.test.ts',
       'test/perf/gitSpawnBoundary.test.ts',
+      'test/perf/changesWireCeiling.test.ts',
     ],
     // 行为 lane 分片执行时只在主分片（1/N）跑一次，并在同批含 test 时排在 test 之后，
     // 避免 4 分片重复跑 4 遍及与全核 Vitest 争抢 4 核 runner 内存/CPU。

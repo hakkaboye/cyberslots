@@ -1282,7 +1282,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useEffect(() => {
     if (effectiveArchivedView) return;
     const timers: ReturnType<typeof setTimeout>[] = [];
-    void fetchSessionChangesNow(false, true);
+    // 自动挂载 / status / messagesInvalidated 刷新走普通单飞缓存口径，不再强制 fresh:true 打穿后端根缓存；
+    // 手动下拉刷新与 session.changesInvalidated / 终端关闭 / 回前台仍传 fresh:true。
+    void fetchSessionChangesNow(false, false);
     CHANGES_SETTLE_DELAYS_MS.forEach((delay) => timers.push(setTimeout(() => void fetchSessionChangesNow(false), delay)));
     return () => {
       // 同会话 workspaceRefreshKey 变更只清理 settle timers，绝不递增失效代次（否则会杀死在途 trailing 补拉）。
