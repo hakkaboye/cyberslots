@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { pathKeyOf } from './pathFlavor';
 import {
   canonicalPathKey,
+  canonicalPathKeyAsync,
   canonicalPathOf,
   createScopedDirRealpathCache,
   isPathWithinIdentity,
@@ -82,6 +83,26 @@ describe('pathIdentity realpath', () => {
 
     expect(canonicalPathKey('Z:/No/../Work')).toBe('z:/work');
     expect(pathKeyOf(canonicalPathOf('Z:/No/Such'))).toBe('z:/no/such');
+  });
+
+  it('canonicalPathKeyAsync 与符号链接目标的同步键一致', async (ctx) => {
+    const base = tempDir('cs-path-identity-async-');
+    const real = join(base, 'real');
+    const link = join(base, 'link');
+    mkdirSync(real, { recursive: true });
+    try {
+      symlinkSync(real, link, 'dir');
+    } catch {
+      ctx.skip('当前环境不允许创建 symlink（Windows 权限）');
+    }
+    expect(await canonicalPathKeyAsync(link)).toBe(canonicalPathKey(link));
+    expect(await canonicalPathKeyAsync(link)).toBe(canonicalPathKey(real));
+  });
+
+  it('canonicalPathKeyAsync 的 realpath 失败回退与同步词法 resolve 一致', async () => {
+    const missing = 'Z:/No/../Work';
+    expect(await canonicalPathKeyAsync(missing)).toBe(canonicalPathKey(missing));
+    expect(await canonicalPathKeyAsync(missing)).toBe('z:/work');
   });
 
   it('POSIX 词法键保留大小写，物理身份按卷策略处理大小写别名', () => {

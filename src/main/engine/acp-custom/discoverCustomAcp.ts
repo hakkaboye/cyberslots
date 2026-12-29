@@ -10,7 +10,7 @@
  *     若 Windows `.cmd`/`.ps1` shim 无法安全解包则如实标注 `runnable: false, issue: 'shim-unwrapped-rejected'`。
  */
 
-import { access, readdir, realpath, stat } from 'node:fs/promises';
+import { access, readdir, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, posix, win32 } from 'node:path';
@@ -38,6 +38,7 @@ import {
 } from '../../platform/cliExecutable';
 import { pathEntriesFor } from '../../platform/processEnv';
 import { pathKeyOf } from '../../util/pathFlavor';
+import { canonicalPathKeyAsync } from '../../util/pathIdentity';
 
 const HEURISTIC_ACP_RE = /^[a-z0-9][a-z0-9._-]*-acp(?:-server)?(?:\.(?:exe|com|cmd|bat|ps1))?$/i;
 const WINDOWS_EXT_ORDER = ['.exe', '.com', '.cmd', '.bat', '.ps1'] as const;
@@ -140,14 +141,6 @@ async function isRunnableFile(filePath: string, platform: NodeJS.Platform): Prom
     return true;
   } catch {
     return false;
-  }
-}
-
-async function canonicalPathKey(filePath: string): Promise<string> {
-  try {
-    return pathKeyOf(await realpath(filePath));
-  } catch {
-    return pathKeyOf(filePath);
   }
 }
 
@@ -338,7 +331,7 @@ export async function discoverLocalCustomAcp(
 
     seenPresetIds.add(preset.id);
     const resolved = resolveCandidateEntry(matched.commandPath, preset.args, opts, platform);
-    const canonicalKey = await canonicalPathKey(resolved.resolvedPath ?? matched.commandPath);
+    const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? matched.commandPath);
     seenCanonicalPaths.add(canonicalKey);
     const existingProfileId = findExistingProfileId(
       existingIndex,
@@ -373,7 +366,7 @@ export async function discoverLocalCustomAcp(
         if (!isExecutableFile(fullPath, platform)) continue;
 
         const resolved = resolveCandidateEntry(fullPath, [], opts, platform);
-        const canonicalKey = await canonicalPathKey(resolved.resolvedPath ?? fullPath);
+        const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? fullPath);
         if (seenCanonicalPaths.has(canonicalKey)) continue;
         seenCanonicalPaths.add(canonicalKey);
 

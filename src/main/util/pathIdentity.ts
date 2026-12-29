@@ -14,6 +14,7 @@
  * `resolve`，与既有调用点一致 —— 身份比较不能在悬空路径上抛错。
  */
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 
 import {
@@ -46,6 +47,16 @@ export function canonicalPathOf(p: string): string {
 /** 物理路径身份键（realpath + 词法键）。 */
 export function canonicalPathKey(p: string): string {
   return pathIdentityKey(canonicalPathOf(p));
+}
+
+/** 物理路径身份键的异步形式（realpath + 词法键）。 */
+export async function canonicalPathKeyAsync(p: string): Promise<string> {
+  const stripped = stripExtendedPathPrefix(p);
+  try {
+    return pathIdentityKey(stripExtendedPathPrefix(await realpath(stripped)));
+  } catch {
+    return pathIdentityKey(pathOps(stripped).resolve(stripped));
+  }
 }
 
 /** child 是否等于 root 或位于 root 之下（物理身份口径；realpath 由调用方按需
