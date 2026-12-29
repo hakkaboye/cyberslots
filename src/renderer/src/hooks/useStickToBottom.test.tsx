@@ -1349,12 +1349,14 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     expect(api!.atBottom).toBe(false);
     expect(scrollTop).toBe(0);
 
-    // 切回新会话复位并过完 switchGuard
+    // 切回新会话复位并过完 switchGuard（分两次独立 act：先提交 resetKey 挂载 timer，再推进 600ms 过期）
     geo(el, 6400, 900, 5500);
     curKey = 'sess-c';
     curItems = ['c'];
     await act(async () => {
       root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
       vi.advanceTimersByTime(600);
     });
     await fireScroll(el);
@@ -1472,13 +1474,15 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     });
     expect(api!.atBottom).toBe(false);
 
-    // interrupted=false 且 stickToBottom=false（via restoreRatio=0.5 过 switchGuard）的净收缩钳位：
+    // interrupted=false 且 stickToBottom=false（via restoreRatio=0.5 真正过完 500ms switchGuard）的净收缩钳位：
     curRatio2 = 0.5;
     curKey = 'sess-ratio-clamp';
     curItems = ['rc'];
     geo(el, 4500, 900, 0);
     await act(async () => {
       root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
       vi.advanceTimersByTime(600);
     });
     expect(scrollTop).toBe(1800);
@@ -1488,8 +1492,104 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     await act(async () => {
       api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
     });
-    await fireScroll(el); // 命中 clampedByShrink && !stickToBottom，绝不复挂！
+    await fireScroll(el); // 真正命中 clampedByShrink && !stickToBottom（interrupted=false），绝不复挂！
     expect(api!.atBottom).toBe(false);
+
+    // 3c. 离底态（!canFollow）非收缩批次必须同步 prevScrollHeight 与 prevClientHeight：
+    //     3c-i（prevScrollHeight 同步）：先长高 2000->3500 锚定 900->2400（!shrunkClamp），再净收缩 3500->2500
+    //          钳位到 1600（dist=0）；若前一批未同步 prevScrollHeight=3500，后一批会误算 heightDelta=+500 跳过
+    //          shrunkClamp 并覆写 prevScrollTop，导致 queued onScroll 同步误复挂 atBottom=true！
+    curRatio2 = 0.5;
+    curKey = 'sess-off-sync-h';
+    curItems = ['osh'];
+    geo(el, 2000, 900, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(scrollTop).toBe(550);
+    scrollHeight = 3500;
+    scrollTop = 2050; // Batch 1 增长 +1500（!shrunkClamp）→ 同步 prevScrollHeight=3500
+    await act(async () => {
+      api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
+    });
+    scrollHeight = 2500;
+    scrollTop = 1600; // Batch 2 净收缩 -1000（相较 3500）钳到新 maxScroll=1600（dist=0）
+    await act(async () => {
+      api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
+    });
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+
+    //     3c-ii（prevClientHeight 同步）：restoreRatio 离底态（interrupted=false, clientHeight=900）同帧视口缩至 700
+    //           并触发 acknowledgePrependScroll；随后用户上拖滚动条（step=-800）再滑入 near && !atEdge（dist=50），
+    //           若未同步 prevClientHeight=700，上拖会因 viewportResized=true 跳过置 interrupted，随后 dist=50 误复挂！
+    curRatio2 = 0.5;
+    curKey = 'sess-off-sync-vh';
+    curItems = ['osvh'];
+    geo(el, 4500, 900, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(scrollTop).toBe(1800);
+    clientHeight = 700;
+    await act(async () => {
+      api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
+    });
+    await scrollTo(el, 1000); // step=-800 < -2, dist=2800
+    await scrollTo(el, 3750); // dist = 4500 - 3750 - 700 = 50 (near && !atEdge)
+    expect(api!.atBottom).toBe(false);
+
+    // 3d. resetKey（ratio != null && maxScroll <= 0）与 3e（reapplyRestore maxScroll <= 0）双重防线：
+    //     handleObserverTick 已在 viewportResized && maxScroll <= 0 时调用 resetUnscrollable 兜底，
+    //     此处继续验证冷/短会话切入与 500ms 恢复窗内缩放的端到端恢复，确保 atBottom 正常回落 true。
+    curRatio2 = null;
+    curKey = 'sess-tall-pre-short';
+    curItems = ['tps'];
+    geo(el, 3000, 900, 2100);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    curRatio2 = 0.5;
+    curKey = 'sess-ratio-unscrollable';
+    geo(el, 500, 700, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    expect(api!.atBottom).toBe(false);
+    await act(async () => {
+      api!.interrupt();
+    });
+    await fireResize();
+    expect(api!.atBottom).toBe(true);
+
+    // 3e. reapplyRestore（maxScroll <= 0）窗内缩放 + switchGuardTimer 到期自动收口：
+    //     带 restoreRatio 的空闲不满一屏短会话（scrollHeight=500, clientHeight=700）在 500ms 恢复窗口内发生
+    //     视口缩放（clientHeight 700 -> 900，仍 maxScroll <= 0），到期后即使没有任何后续 ResizeObserver，
+    //     switchGuardTimer 也必须直接复位 atBottom=true（不再永久悬挂回到底部钮）。
+    curRatio2 = 0.5;
+    curKey = 'sess-reapply-unscrollable';
+    curItems = ['reu'];
+    geo(el, 500, 700, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    expect(api!.atBottom).toBe(false);
+    clientHeight = 900;
+    await fireResize();
+    expect(api!.atBottom).toBe(false);
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(api!.atBottom).toBe(true);
 
     // 4. scrollToBottom 与 jumpToTop 分别独立验证 prevScrollHeight 与 prevClientHeight 同步：
     //    4a-i（仅内容从 5000 缩到 2500，clientHeight 不变）：离底停在 1400 点击 scrollToBottom（异步平滑滚动期间），
@@ -1500,6 +1600,8 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     geo(el, 5000, 900, 1400);
     await act(async () => {
       root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
       vi.advanceTimersByTime(600);
     });
     await act(async () => {
@@ -1536,8 +1638,9 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     expect(api!.atBottom).toBe(false);
     expect(scrollTop).toBe(800);
 
-    //    4b. 内容从 5000 缩到 2500 后调用 jumpToTop(1598, 'auto')（dist=2），随后微拖 -4px 停在 1594（dist=6<12）：
-    //        因 jumpToTop 已同步 prevScrollHeight=2500，clampedByShrink=false，120ms 静止窗口可正常复挂。
+    //    4b-i（jumpToTop prevScrollHeight 同步）：内容从 5000 缩到 2500 后调用 jumpToTop(1598, 'auto')（dist=2），
+    //         随后微拖 -4px 停在 1594（dist=6<12）：因 jumpToTop 已同步 prevScrollHeight=2500，clampedByShrink=false，
+    //         120ms 静止窗口可正常复挂。
     geo(el, 5000, 900, 4100);
     await fireScroll(el);
     scrollHeight = 2500;
@@ -1550,6 +1653,261 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
       vi.advanceTimersByTime(150);
     });
     expect(api!.atBottom).toBe(true);
+
+    //    4b-ii（jumpToTop prevClientHeight 同步，maxScroll > 0 严格变异击杀）：
+    //          视口从 400 扩到 900（内容 3000 仍可滚）后调用 jumpToTop(1500, 'auto')；随后轻滚下轮置
+    //          downwardIntent=true，再上拖滚动条至 1000（step=-500, !near）后滑入 near && !atEdge（dist=50）：
+    //          因 jumpToTop 已同步 prevClientHeight=900，上拖时 viewportResized=false，正确清零 downwardIntent，
+    //          闸 3 拦住 dist=50 不误复挂（若删 jumpToTop 的 prevClientHeight 同步，上拖跳过清 downwardIntent，
+    //          dist=50 会被误复挂为 atBottom=true）。
+    geo(el, 3000, 400, 2600);
+    await fireScroll(el);
+    clientHeight = 900;
+    await act(async () => {
+      api!.jumpToTop(1500, 'auto');
+    });
+    expect(api!.atBottom).toBe(false);
+    await wheel(el, 40); // downwardIntent = true
+    await scrollTo(el, 1000); // step=-500 < -2, dist=1100 (!near) → 清 downwardIntent
+    await scrollTo(el, 2050); // dist=50 (near && !atEdge)
+    expect(api!.atBottom).toBe(false);
+
+    // 5. 补齐三类边界死锁与定时器竞态回归（契约 856）：
+    //    5a. scrollToBottom 在不满一屏（scrollHeight < clientHeight）时 lastWritten 必须钳位 >= 0：
+    //        否则写进负数 lastWritten=-400，后续流式增长到 1400 时闸 2 |0 - (-400)| > 1 永久拒写，
+    //        形成 scrollTop=0 且 atBottom=true（按钮隐藏）的死锁。
+    curRatio2 = 0.5;
+    curKey = 'sess-stb-unscrollable';
+    curItems = ['stbu'];
+    geo(el, 500, 900, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    expect(api!.atBottom).toBe(false);
+    await act(async () => {
+      api!.scrollToBottom();
+    });
+    expect(api!.atBottom).toBe(true);
+    scrollHeight = 1400;
+    await fireResize();
+    expect(scrollTop).toBe(500);
+    expect(api!.atBottom).toBe(true);
+
+    //    5b-i. handleObserverTick Path A（switchGuard 到期后 viewportResized && maxScroll <= 0，无 scroll 事件）：
+    //          restoreRatio=0 会话（interrupted=false, scrollTop=0）在 500ms 到期后视口扩大超过内容高度，
+    //          零 scroll 事件下单拍 RO 立即复位 atBottom=true 并同步全部基准，随后内容长高继续自动跟随到底。
+    curRatio2 = 0;
+    curKey = 'sess-ro-unscrollable-a';
+    curItems = ['roua'];
+    geo(el, 500, 400, 0);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    expect(scrollTop).toBe(0);
+    expect(api!.atBottom).toBe(false);
+    clientHeight = 900; // maxScroll = -400 <= 0，scrollTop 保持 0、零 scroll 事件
+    await fireResize();
+    expect(api!.atBottom).toBe(true);
+    scrollHeight = 1400;
+    await fireResize();
+    expect(scrollTop).toBe(500);
+
+    //    5b-ii. handleObserverTick Path B（interrupted=true 停在 scrollTop=0 后窗口最大化，单拍 RO）：
+    //           未打断分支与已打断分支均须优先命中 maxScroll <= 0 复位，避免空闲会话单拍 RO 漏清按钮。
+    curRatio2 = null;
+    curKey = 'sess-ro-unscrollable-b';
+    curItems = ['roub'];
+    geo(el, 700, 500, 200);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    await wheel(el, -120);
+    await scrollTo(el, 0);
+    expect(api!.atBottom).toBe(false);
+    clientHeight = 800; // maxScroll = -100 <= 0，零 scroll 事件
+    await fireResize();
+    expect(api!.atBottom).toBe(true);
+
+    //    5b-iii. touchActive 护栏（viewportResized 与非 viewportResized 双分支）+ touchend 兜底恢复：
+    //            手指按住且已上滑打断期间视口扩至不满一屏不得中途清 interrupted/复位，松手后立即复位 atBottom=true。
+    geo(el, 700, 500, 200);
+    await fireScroll(el);
+    await touch(el, 'touchstart', 100);
+    await touch(el, 'touchmove', 120); // frameDy=+20 > GESTURE_PX → interrupted=true, touchActive=true
+    expect(api!.atBottom).toBe(false);
+    clientHeight = 800;
+    scrollTop = 0;
+    await fireResize(); // viewportResized=true 分支守住 !touchActive（并消费 prevClientHeight=800）
+    expect(api!.atBottom).toBe(false);
+    await fireResize(); // viewportResized=false 分支同样守住 !touchActive
+    expect(api!.atBottom).toBe(false);
+    await touch(el, 'touchend');
+    expect(api!.atBottom).toBe(true);
+
+    //    5d. 零 scroll 事件路径（switchGuardTimer / handleObserverTick / onTouchEnd / scrollToBottom）
+    //        均须回写 onPersist(el, true) 清掉缓存中残留的 wasAtBottom=false；已在贴底态 touchend 不得冗余回写。
+    const persistedEvents: boolean[] = [];
+    let persistKey = 'sess-persist-idle';
+    let persistRatio: number | null = 0.5;
+    function ProbePersistUnscrollable(): JSX.Element {
+      api = useStickToBottom(['p'], persistKey, {
+        restoreRatio: () => persistRatio,
+        onPersist: (_e, atBottom) => persistedEvents.push(atBottom),
+      });
+      return (
+        <div ref={api.scrollRef} onScroll={api.onScroll}>
+          <div ref={api.contentRef} />
+        </div>
+      );
+    }
+    const subHost = document.createElement('div');
+    document.body.appendChild(subHost);
+    const subRoot = createRoot(subHost);
+    try {
+      await act(async () => {
+        subRoot.render(<ProbePersistUnscrollable />);
+      });
+      const pel = subHost.firstChild as HTMLElement;
+      pel.scrollTo = vi.fn();
+      // 1) switchGuardTimer 到期对空闲不满一屏的 restoreRatio 会话自动复位并回写 onPersist(true)
+      persistKey = 'sess-persist-timer';
+      geo(pel, 500, 900, 0);
+      await act(async () => {
+        subRoot.render(<ProbePersistUnscrollable />);
+      });
+      expect(api!.atBottom).toBe(false);
+      persistedEvents.length = 0;
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(api!.atBottom).toBe(true);
+      expect(persistedEvents).toEqual([true]);
+
+      // 2) scrollToBottom 在不满一屏时立即回写 onPersist(true)
+      persistKey = 'sess-persist-stb';
+      geo(pel, 500, 900, 0);
+      await act(async () => {
+        subRoot.render(<ProbePersistUnscrollable />);
+      });
+      expect(api!.atBottom).toBe(false);
+      persistedEvents.length = 0;
+      await act(async () => {
+        api!.scrollToBottom();
+      });
+      expect(api!.atBottom).toBe(true);
+      expect(persistedEvents).toEqual([true]);
+
+      // 3) onTouchEnd：离底态松手回写 onPersist(true)；已在贴底态松手不产生冗余 onPersist
+      persistRatio = null;
+      persistKey = 'sess-persist-touch';
+      geo(pel, 700, 500, 200);
+      await act(async () => {
+        subRoot.render(<ProbePersistUnscrollable />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      await touch(pel, 'touchstart', 100);
+      await touch(pel, 'touchmove', 120);
+      expect(api!.atBottom).toBe(false);
+      clientHeight = 900;
+      scrollTop = 0;
+      persistedEvents.length = 0;
+      await touch(pel, 'touchend');
+      expect(api!.atBottom).toBe(true);
+      expect(persistedEvents).toEqual([true]);
+      // 已在贴底态的不满一屏容器再次轻触松手：wasOffBottom=false，不触发冗余 onPersist
+      persistedEvents.length = 0;
+      await touch(pel, 'touchstart', 100);
+      await touch(pel, 'touchend');
+      expect(persistedEvents).toEqual([]);
+    } finally {
+      await act(async () => {
+        subRoot.unmount();
+      });
+      subHost.remove();
+    }
+
+    //    5c. nearSettleTimer（120ms）在 jumpToTop(smooth) / wheel-up / interrupt / scrollToBottom / unmount 均必须清零：
+    curRatio2 = null;
+    curKey = 'sess-near-settle-cancel';
+    curItems = ['nsc'];
+    geo(el, 2000, 200, 1795);
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(600);
+    });
+    // 显式桩住 el.scrollTo 为异步平滑空操作，确保 scrollTop 留在 1795（dist=5<12），杜绝平滑跳转假通过
+    el.scrollTo = vi.fn();
+
+    const armNearSettle = async (): Promise<void> => {
+      geo(el, 2000, 200, 1795);
+      await act(async () => {
+        api!.interrupt();
+      });
+      await fireScroll(el);
+      expect(api!.atBottom).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+    };
+
+    // 5c-i: jumpToTop(smooth) 取消 120ms nearSettleTimer
+    await armNearSettle();
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+      api!.jumpToTop(400, 'smooth');
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(api!.atBottom).toBe(false);
+
+    // 5c-ii: wheel-up（applyInterrupt）取消 120ms nearSettleTimer
+    await armNearSettle();
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    await wheel(el, -40);
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(api!.atBottom).toBe(false);
+
+    // 5c-iii: interrupt() 取消 120ms nearSettleTimer
+    await armNearSettle();
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+      api!.interrupt();
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    await act(async () => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(api!.atBottom).toBe(false);
+
+    // 5c-iv: scrollToBottom() 立即取消悬挂的 120ms nearSettleTimer
+    await armNearSettle();
+    await act(async () => {
+      api!.scrollToBottom();
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(api!.atBottom).toBe(true);
+
+    // 5c-v: 卸载清理取消悬挂的 120ms nearSettleTimer（零定时器泄漏）
+    await armNearSettle();
+    await act(async () => {
+      root.unmount();
+    });
+    expect(vi.getTimerCount()).toBe(0);
 
     vi.useRealTimers();
   });

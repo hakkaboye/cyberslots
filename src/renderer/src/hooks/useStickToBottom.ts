@@ -263,6 +263,9 @@ export function useStickToBottom<T>(
   // options 每次渲染都可能是新对象/新闭包：放进 ref，effect 依赖保持稳定。
   const opts = useRef(options);
   opts.current = options;
+  const hasItems = items.length > 0;
+  const hasItemsRef = useRef(hasItems);
+  hasItemsRef.current = hasItems;
   const nearLimit = (el?: HTMLDivElement): number => {
     const configured = opts.current.nearBottomPx;
     const limit = Math.max(0, configured ?? STICK_NEAR_BOTTOM_PX);
@@ -292,8 +295,33 @@ export function useStickToBottom<T>(
   const canFollow = (): boolean =>
     stickToBottom.current && !interrupted.current && !upwardGesture.current && !touchActive.current;
 
+  const clearNearSettle = (): void => {
+    if (nearSettleTimer.current) {
+      clearTimeout(nearSettleTimer.current);
+      nearSettleTimer.current = null;
+    }
+    nearSettleHeight.current = null;
+  };
+
+  /** 内容不满一屏时离底态失去意义：同步全部位置基准并复位贴底态（不写 scrollTop）。 */
+  const resetUnscrollable = (el: HTMLDivElement): void => {
+    const wasOffBottom = !stickToBottom.current || interrupted.current;
+    clearNearSettle();
+    stickToBottom.current = true;
+    interrupted.current = false;
+    downwardIntent.current = false;
+    downwardAccum.current = 0;
+    lastWritten.current = el.scrollTop;
+    prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
+    prevClientHeight.current = el.clientHeight;
+    setAtBottom(true);
+    if (wasOffBottom) opts.current.onPersist?.(el, true);
+  };
+
   /** 打断跟随（输入层立即调用）：置两级信号 + 立即解除贴底态。 */
   const applyInterrupt = (el: HTMLDivElement | null): void => {
+    clearNearSettle();
     interrupted.current = true;
     upwardGesture.current = true;
     downwardIntent.current = false;
@@ -329,6 +357,8 @@ export function useStickToBottom<T>(
     if (maxScroll <= 0) {
       lastWritten.current = el.scrollTop;
       prevScrollTop.current = el.scrollTop;
+      prevScrollHeight.current = el.scrollHeight;
+      prevClientHeight.current = el.clientHeight;
       return;
     }
     const target = targetRatio * maxScroll;
@@ -346,6 +376,7 @@ export function useStickToBottom<T>(
   /** 用户真实回到底缘：清除粘性打断、恢复跟随，并把位置基准交还给用户当前所在。 */
   const markAtBottom = (el: HTMLDivElement): void => {
     if (el.scrollHeight - el.scrollTop - el.clientHeight >= edgeLimit(el)) return;
+    clearNearSettle();
     interrupted.current = false;
     downwardIntent.current = false;
     upwardGesture.current = false;
@@ -359,7 +390,6 @@ export function useStickToBottom<T>(
   // ── 闸 1：输入层立即打断（wheel / 触摸拖动）────────────────────────────
   // 滚轮上滚必须在滚动生效前就打断，否则 ResizeObserver 会抢在中间帧钉底。
   // 方向只看输入设备自身位移，不看 scrollTop（后者会被钉底篡改）。
-  const hasItems = items.length > 0;
   useEffect(() => {
     if (options.inputInterrupt === false) return;
     const el = scrollRef.current;
@@ -455,7 +485,11 @@ export function useStickToBottom<T>(
       touchAccum = 0;
       touchActive.current = false;
       upwardGesture.current = false; // 手势结束；粘性打断保留
-      if (el.scrollHeight > touchStartHeight + 1 && canFollow()) writeBottom(el);
+      if (el.scrollHeight > touchStartHeight + 1 && canFollow()) {
+        writeBottom(el);
+      } else if (pendingRestoreRatio.current == null && el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current) {
+        resetUnscrollable(el);
+      }
     };
     el.addEventListener('scroll', onDescendantScroll, { capture: true, passive: true });
     el.addEventListener('pointerenter', onDescendantPointerEnter, { capture: true, passive: true });
@@ -487,11 +521,7 @@ export function useStickToBottom<T>(
     upwardGesture.current = false;
     downwardIntent.current = false;
     downwardAccum.current = 0;
-    if (nearSettleTimer.current) {
-      clearTimeout(nearSettleTimer.current);
-      nearSettleTimer.current = null;
-    }
-    nearSettleHeight.current = null;
+    clearNearSettle();
     switchGuard.current = true;
     restoreItemsRef.current = items;
     /** 初始置顶档（子代理转录任务书场景）：复位到顶部并保持离底 —— 不写底部、
@@ -557,12 +587,16 @@ export function useStickToBottom<T>(
         reapplyRestore(el2);
         pendingRestoreRatio.current = null;
         restoreResolved.current = false;
+        if (el2.clientHeight > 0 && el2.scrollHeight - el2.clientHeight <= 0 && !touchActive.current && hasItemsRef.current) {
+          resetUnscrollable(el2);
+        }
       } else if (stickToBottom.current) {
         // 非 force：若用户在恢复窗口内已通过滚动条/键盘挪离 lastWritten，绝不强拉回底。
         writeBottom(el2, false);
       }
     }, SWITCH_GUARD_MS);
     return () => {
+      clearNearSettle();
       if (switchGuardTimer.current) {
         clearTimeout(switchGuardTimer.current);
         switchGuardTimer.current = null;
@@ -613,6 +647,8 @@ export function useStickToBottom<T>(
       if (viewportResized) {
         if (canFollow()) {
           writeBottom(el, true);
+        } else if (el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current && !touchActive.current) {
+          resetUnscrollable(el);
         } else if (interrupted.current) {
           // 只有明确打断跟随后才消费视口缩放基准；不能用 jumpToTop 留下的
           // lastWritten 相等当作写底许可。比例恢复/初始置顶与 touchActive 都未
@@ -621,15 +657,11 @@ export function useStickToBottom<T>(
         }
       } else if (canFollow()) {
         writeBottom(el);
-      } else if (el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current) {
+      } else if (el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current && !touchActive.current) {
         // 内容不满一屏（清空 / 切换范围后历史短于视口 / 折叠收起后收缩）：离底态
         // 失去意义 —— 置 scrollTop 不产生滚动事件、atBottom 永无机会纠正，一键贴底
-        // 钮会悬在无可滚动的列表上且点了没反应；同步位置基准避免后续长高被旧 lastWritten 误拦截。
-        stickToBottom.current = true;
-        interrupted.current = false;
-        lastWritten.current = el.scrollTop;
-        prevScrollTop.current = el.scrollTop;
-        setAtBottom(true);
+        // 钮会悬在无可滚动的列表上且点了没反应；同步全部位置基准避免后续长高或视口缩放误判。
+        resetUnscrollable(el);
       }
     };
     return attachContentObservers(el, handleObserverTick, content);
@@ -700,11 +732,7 @@ export function useStickToBottom<T>(
     else if (step > 0) downwardAccum.current += step;
 
     if (!near) {
-      if (nearSettleTimer.current) {
-        clearTimeout(nearSettleTimer.current);
-        nearSettleTimer.current = null;
-      }
-      nearSettleHeight.current = null;
+      clearNearSettle();
     }
     if (!near && switchGuard.current) return;
 
@@ -742,11 +770,7 @@ export function useStickToBottom<T>(
         return;
       }
     }
-    if (nearSettleTimer.current) {
-      clearTimeout(nearSettleTimer.current);
-      nearSettleTimer.current = null;
-    }
-    nearSettleHeight.current = null;
+    clearNearSettle();
     // 收缩钳位事件：到底缘是浏览器钳制的产物，不是用户回底。**仅在非跟随态**（跳转/打断后）
     // 拒收：不得收养为贴底跟随、不得清粘性打断，也**不得把钳位位置写进 lastWritten**
     //（第 2 道闸的位置归属校验会拿它当基准，随后放行钉底 —— 这正是闸 2 拦不住本链的原因）。
@@ -789,6 +813,7 @@ export function useStickToBottom<T>(
     // scrollTop ≠ 目标值 → 位置归属校验会拒绝途中的自动写入；若滚动期间内容增高
     // 超过跟随阈值，落点会停在旧底部、跟随掉线（用户再滚一下即恢复）。要彻底消除
     // 需要引入「平滑滚动进行中」状态位，属独立改进，本次不动。
+    clearNearSettle();
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -799,10 +824,11 @@ export function useStickToBottom<T>(
     downwardAccum.current = 0;
     setAtBottom(true);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-    lastWritten.current = el.scrollHeight - el.clientHeight;
+    lastWritten.current = Math.max(0, el.scrollHeight - el.clientHeight);
     prevScrollTop.current = el.scrollTop;
     prevScrollHeight.current = el.scrollHeight;
     prevClientHeight.current = el.clientHeight;
+    opts.current.onPersist?.(el, true);
   };
 
   /**
@@ -815,6 +841,7 @@ export function useStickToBottom<T>(
    */
   const interruptFn = (): void => {
     const el = scrollRef.current;
+    clearNearSettle();
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -896,6 +923,7 @@ export function useStickToBottom<T>(
   const jumpToTop = (top: number, behavior: ScrollBehavior = 'smooth'): void => {
     const el = scrollRef.current;
     const clampedTop = Math.max(0, top);
+    clearNearSettle();
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
