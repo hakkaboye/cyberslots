@@ -110,8 +110,8 @@ function sampleRace(
   };
 }
 
-function extractTextX(svg: string, needle: string): number {
-  const m = new RegExp(`<text x="([0-9.]+)"[^>]*>${needle}</text>`).exec(svg);
+function extractTextY(svg: string, needle: string): number {
+  const m = new RegExp(`<text x="[0-9.]+" y="([0-9.]+)"[^>]*>${needle}</text>`).exec(svg);
   if (!m) throw new Error(`Missing text node: ${needle}`);
   return Number(m[1]);
 }
@@ -187,9 +187,12 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     expect(svgA.svg).not.toContain('Est. Cost');
     expect(svgA.svg).not.toContain('Primary');
 
-    // P1 居中：MiniMax-M4 在左，winner (deepseek-r1) 居中，gateway-agent-x 在右
-    expect(extractTextX(svgA.svg, 'MiniMax-M4')).toBeLessThan(extractTextX(svgA.svg, 'deepseek-r1'));
-    expect(extractTextX(svgA.svg, 'deepseek-r1')).toBeLessThan(extractTextX(svgA.svg, 'gateway-agent-x'));
+    // 竖版海报：胜出主角位于 challengers 列表上方，且右侧渲染零字样雕塑奖杯
+    expect(extractTextY(svgA.svg, 'deepseek-r1')).toBeLessThan(extractTextY(svgA.svg, 'MiniMax-M4'));
+    const trophyMatch = /<svg [^>]*viewBox="0 0 160 152"[^>]*>([\s\S]*?)<\/svg>/.exec(svgA.svg);
+    expect(trophyMatch).toBeTruthy();
+    expect(trophyMatch![1]).not.toContain('<text');
+    expect(trophyMatch![1]).not.toMatch(/\bF1\b|\bP1\b/);
 
     const buildAuditModel = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], { mode: 'build_audit' }),
@@ -254,17 +257,15 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     expect(out.svg).toContain('>+5<');
     // full 模式应保留初审归属
     expect(out.svg).toContain('Pre-Judge');
-    // 无条件校验淘汰选手柱台（按顶层 `<g><rect ` 分块以越过内部图标 `<g transform=...>`）
-    const plinthBlocks = out.svg.split('<g><rect ').slice(1).map((b) => b.split('<line ')[0]!);
-    const elimBlock = plinthBlocks.find((b) => b.includes('stroke-dasharray="4 3"'));
-    expect(elimBlock).toBeDefined();
-    const elimLine2 = /<text x="[^"]+" y="([0-9.]+)"[^>]*>[^<]*name-for-two-line[^<]*<\/text>/.exec(elimBlock!);
-    const statsLine = /<text x="[^"]+" y="([0-9.]+)"[^>]*>—<\/text>/.exec(elimBlock!);
-    expect(elimLine2).not.toBeNull();
+    // 无胜出（未交付）时不画奖杯，且淘汰选手单行截断不与右侧 `—` 遥测碰撞
+    expect(out.svg).not.toContain('viewBox="0 0 160 152"');
+    const elimLine = /<text x="([0-9.]+)" y="([0-9.]+)"[^>]*>very-long-model[^<]*<\/text>/.exec(out.svg);
+    const statsLine = /<text x="([0-9.]+)" y="[0-9.]+" text-anchor="end"[^>]*>—<\/text>/.exec(out.svg);
+    expect(elimLine).not.toBeNull();
     expect(statsLine).not.toBeNull();
-    expect(Number(elimLine2![1]) + 4).toBeLessThan(Number(statsLine![1]) - 9);
+    expect(Number(elimLine![1])).toBeLessThan(Number(statsLine![1]));
 
-    // 2 选手胜出在右侧时必须交换到左侧更高台
+    // 2 选手胜出在右侧时仍居主角位（在对手列表上方），且展示雕塑奖杯
     const twoRacer = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], { adoptStrategy: 'adoptB' }),
       {
@@ -276,7 +277,8 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     );
     const svg2 = renderRaceBattleReportSvg(twoRacer, { theme: 'pure-studio' });
     expect(svg2.svg).toContain('P1 · Winner');
-    expect(extractTextX(svg2.svg, 'MiniMax-M4')).toBeLessThan(extractTextX(svg2.svg, 'deepseek-r1'));
+    expect(svg2.svg).toContain('viewBox="0 0 160 152"');
+    expect(extractTextY(svg2.svg, 'MiniMax-M4')).toBeLessThan(extractTextY(svg2.svg, 'deepseek-r1'));
 
     // plan_only 双角色长身份对称预算不越界（right edge ≤ 808）
     const dualJudge = buildRaceBattleReportModel(
@@ -382,10 +384,10 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     expect(polishSvg).toContain('p1-sheen-');
     expect(polishSvg).toContain('>7<tspan dx="4"');
     expect(polishSvg).toContain('>个</tspan>');
-    // Inline relay status dot stays closer to the model name than to the right card edge (808)
-    const auditDotMatch = polishSvg.match(/<circle cx="([\d.]+)" cy="[\d.]+" r="3\.4" fill="#1A6B40"\/>/);
+    // Inline delivery crew status dot stays inside right column next to model name
+    const auditDotMatch = polishSvg.match(/<circle cx="([\d.]+)" cy="[\d.]+" r="3\.2" fill="#1A6B40"\/>/);
     expect(auditDotMatch).toBeTruthy();
-    expect(Number(auditDotMatch![1])).toBeLessThan(580);
+    expect(Number(auditDotMatch![1])).toBeLessThan(690);
 
     const buildAuditModel = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], {

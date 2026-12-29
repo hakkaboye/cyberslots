@@ -110,6 +110,14 @@ export interface BattleRacerItem {
   durationText?: string;
   tokensText?: string;
   costText?: string;
+  /** 仅用于海报内部差值比较（纯数值，不对外暴露）。 */
+  durationMs?: number;
+  costUsd?: number;
+  /** 相对胜出选手的真实用时差（如 `+23s`）与费用差（如 `+¥1.22`）。 */
+  deltaDurationText?: string;
+  deltaCostText?: string;
+  /** 胜出选手相对其余对手的真实优势微标（仅 ≥5% 且数据完整时生成，零编造）。 */
+  advantageBadges?: string[];
 }
 
 export interface BattleSupportRoleItem {
@@ -195,6 +203,10 @@ export interface BattleMarkdownCritiqueItem {
   kind: 'rebuttal' | 'adopt';
   actorLabel: string;
   targetLabel?: string;
+  actorEngine?: EngineId;
+  actorModelName?: string;
+  targetEngine?: EngineId;
+  targetModelName?: string;
   text: string;
 }
 
@@ -335,6 +347,18 @@ export interface BattleReportStrings {
   footerTagline: string;
   defaultUntitled: string;
   cacheCompact: (pct: number) => string;
+  posterEyebrowTask: string;
+  posterEyebrowFusion: string;
+  posterEyebrowChallengers: string;
+  posterEyebrowHighlights: string;
+  posterEyebrowCrew: string;
+  posterLabelClash: string;
+  posterLabelAuditCatch: (n: string | number) => string;
+  posterAuditFixedSub: (rounds: number) => string;
+  posterCleanPassNote: string;
+  posterFasterBadge: (pct: number) => string;
+  posterCheaperBadge: (pct: number) => string;
+  posterConsensus: string;
 }
 
 export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleReportStrings>> = {
@@ -434,6 +458,18 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     footerTagline: '多模型对抗赛马工作台',
     defaultUntitled: '多模型对抗赛马任务',
     cacheCompact: (pct) => `缓${pct}%`,
+    posterEyebrowTask: 'TASK / 竞赛任务',
+    posterEyebrowFusion: 'DESIGN SHARE · 方案融合',
+    posterEyebrowChallengers: 'CHALLENGERS · 角逐对手',
+    posterEyebrowHighlights: 'HIGHLIGHTS · 对决亮点',
+    posterEyebrowCrew: 'DELIVERY CREW · 交付流',
+    posterLabelClash: '交锋',
+    posterLabelAuditCatch: (n) => `拦截 ${n} 项`,
+    posterAuditFixedSub: (rounds) => (rounds > 0 ? `${rounds} 轮修复清零` : '审计已过审'),
+    posterCleanPassNote: '首轮零阻塞过审，直通交付',
+    posterFasterBadge: (pct) => `快 ${pct}%`,
+    posterCheaperBadge: (pct) => `省 ${pct}%`,
+    posterConsensus: '多方共识',
   },
   en: {
     mode: {
@@ -539,6 +575,18 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     footerTagline: 'Multi-Agent Adversarial Race Workbench',
     defaultUntitled: 'Adversarial Multi-Agent Race',
     cacheCompact: (pct) => `${pct}% hit`,
+    posterEyebrowTask: 'TASK',
+    posterEyebrowFusion: 'DESIGN SHARE',
+    posterEyebrowChallengers: 'CHALLENGERS',
+    posterEyebrowHighlights: 'BATTLE HIGHLIGHTS',
+    posterEyebrowCrew: 'DELIVERY CREW',
+    posterLabelClash: 'CLASH',
+    posterLabelAuditCatch: (n) => `CAUGHT ${n}`,
+    posterAuditFixedSub: (rounds) => (rounds > 0 ? `Resolved in ${pluralEn(rounds, 'repair')}` : 'Cleared'),
+    posterCleanPassNote: 'Zero blockers on first audit pass',
+    posterFasterBadge: (pct) => `${pct}% faster`,
+    posterCheaperBadge: (pct) => `${pct}% cheaper`,
+    posterConsensus: 'Consensus',
   },
 };
 
@@ -972,6 +1020,10 @@ export function buildRaceBattleReportModel(
           ? formatRaceStatsCost(rv.costUsd, rv.costPartial, currency, cnyRate)
           : undefined;
 
+      const rawCostUsd =
+        !privacy.hideCost && rv?.costUsd && Number.isFinite(rv.costUsd) && rv.costUsd > 0
+          ? rv.costUsd
+          : undefined;
       const item: BattleRacerItem = {
         role,
         engine,
@@ -986,10 +1038,60 @@ export function buildRaceBattleReportModel(
         durationText: durMs > 0 ? fmtDurationPadded(durMs) : undefined,
         tokensText: totalTok > 0 ? fmtTokens(totalTok) : undefined,
         costText: costStr && costStr !== '—' ? costStr : undefined,
+        durationMs: durMs > 0 ? durMs : undefined,
+        costUsd: rawCostUsd,
       };
       racers.push(item);
     }
     applyRacerDisambiguation(racers);
+    // 严格基于真实数据计算胜出优势标与挑战者差值（绝不编造；对比最近对手避免虚高夸大）
+    const winItem = racers.find((r) => r.isWinner);
+    const peers = racers.filter((r) => !r.isWinner);
+    if (winItem && peers.length > 0) {
+      const peerDurs = peers
+        .map((p) => p.durationMs)
+        .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0);
+      const winBadges: string[] = [];
+      if (winItem.durationMs && peerDurs.length > 0) {
+        const bestPeerDur = Math.min(...peerDurs);
+        const pct = Math.round(((bestPeerDur - winItem.durationMs) / bestPeerDur) * 100);
+        if (pct >= 5) winBadges.push(S.posterFasterBadge(pct));
+      }
+      if (!privacy.hideCost && winItem.costUsd) {
+        const peerCosts = peers
+          .map((p) => p.costUsd)
+          .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
+        if (peerCosts.length > 0) {
+          const bestPeerCost = Math.min(...peerCosts);
+          const pct = Math.round(((bestPeerCost - winItem.costUsd) / bestPeerCost) * 100);
+          if (pct >= 5) winBadges.push(S.posterCheaperBadge(pct));
+        }
+      }
+      if (winBadges.length > 0) winItem.advantageBadges = winBadges;
+
+      for (const p of peers) {
+        if (winItem.durationMs && p.durationMs) {
+          const diffMs = p.durationMs - winItem.durationMs;
+          if (Math.abs(diffMs) >= 1000) {
+            const sign = diffMs > 0 ? '+' : '−';
+            const absSec = Math.round(Math.abs(diffMs) / 1000);
+            p.deltaDurationText =
+              absSec < 60
+                ? `${sign}${absSec}s`
+                : `${sign}${Math.floor(absSec / 60)}m${absSec % 60 > 0 ? ` ${absSec % 60}s` : ''}`;
+          }
+        }
+        if (!privacy.hideCost && winItem.costUsd && p.costUsd) {
+          const diffUsd = p.costUsd - winItem.costUsd;
+          const absDisplay = Math.abs(diffUsd) * (currency === 'cny' ? cnyRate : 1);
+          if (absDisplay >= 0.01) {
+            const sign = diffUsd > 0 ? '+' : '−';
+            const formatted = fmtCost(Math.abs(diffUsd), currency, cnyRate);
+            if (!formatted.startsWith('<')) p.deltaCostText = `${sign}${formatted}`;
+          }
+        }
+      }
+    }
     for (const r of racers) {
       if (r.rawModelId) {
         rawModelConfigs.push({ roleLabel: r.statusTag, engineName: r.engineName, rawModelId: r.rawModelId });
@@ -1140,14 +1242,20 @@ export function buildRaceBattleReportModel(
   });
   const rebuttals: BattleMarkdownCritiqueItem[] = [];
   const adopts: BattleMarkdownCritiqueItem[] = [];
+  const racerByRole = new Map<RacerRole, BattleRacerItem>();
+  for (const r of racers) racerByRole.set(r.role, r);
   for (const item of fullCritiques) {
-    const actorLabel = item.actor ? (racerIdentityByRole.get(item.actor) ?? '') : '';
-    if (!actorLabel) continue;
-    const targetLabel = item.target ? racerIdentityByRole.get(item.target) : undefined;
+    const actorItem = item.actor ? racerByRole.get(item.actor) : undefined;
+    if (!actorItem) continue;
+    const targetItem = item.target ? racerByRole.get(item.target) : undefined;
     const entry: BattleMarkdownCritiqueItem = {
       kind: item.kind === 'adopt' ? 'adopt' : 'rebuttal',
-      actorLabel,
-      targetLabel,
+      actorLabel: actorItem.displayIdentity,
+      targetLabel: targetItem?.displayIdentity,
+      actorEngine: actorItem.engine,
+      actorModelName: actorItem.modelName,
+      targetEngine: targetItem?.engine,
+      targetModelName: targetItem?.modelName,
       text: replaceRacerAliases(item.text, racers),
     };
     if (entry.kind === 'adopt') adopts.push(entry);
