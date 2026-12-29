@@ -263,7 +263,10 @@ export default function GitCommitDialog(): JSX.Element {
         </button>
       </DialogHeader>
 
-      <div className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-5 py-3">
+      <div
+        data-testid="git-commit-scroll-body"
+        className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto overscroll-contain px-5 py-3"
+      >
         {ctrl.loading && !ctrl.plan && !ctrl.pushStatus && (
           <div className="flex items-center justify-center gap-2 py-8 text-ui text-ink-faint">
             <BrandSpinner size={14} color="var(--accent)" />
@@ -314,82 +317,6 @@ export default function GitCommitDialog(): JSX.Element {
                 {t('gitShipShadowUnseenNote', { n: ctrl.plan.shadowUnseenCount })}
               </div>
             )}
-
-            <div className="rounded-xl bg-bg-panel/60 px-3 py-2.5">
-              <div className="mb-1.5 flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-soft">
-                  {t('gitShipMessageLabel')}
-                </span>
-                {multiRepo && (
-                  <div className="flex shrink-0 items-center gap-1 rounded-md bg-bg-active/60 p-0.5 text-[10.5px]">
-                    <button
-                      type="button"
-                      disabled={isLocked}
-                      onClick={() => ctrl.setMessageMode('unified')}
-                      className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
-                        ctrl.messageMode === 'unified' ? 'bg-bg text-ink shadow-sm' : 'text-ink-faint'
-                      }`}
-                    >
-                      {t('gitShipMessageUnified')}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isLocked}
-                      onClick={() => ctrl.setMessageMode('per-repo')}
-                      className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
-                        ctrl.messageMode === 'per-repo' ? 'bg-bg text-ink shadow-sm' : 'text-ink-faint'
-                      }`}
-                    >
-                      {t('gitShipMessagePerRepo')}
-                    </button>
-                  </div>
-                )}
-                {ctrl.messageMode === 'unified' && chatTitleFill && (
-                  <button
-                    type="button"
-                    disabled={isLocked}
-                    onClick={() => {
-                      ctrl.setUnifiedMessage(chatTitleFill);
-                      if (textareaRef.current) {
-                        textareaRef.current.value = chatTitleFill;
-                        autoGrowTextarea(textareaRef.current);
-                      }
-                    }}
-                    className="shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                  >
-                    {t('gitShipFillChatTitle')}
-                  </button>
-                )}
-              </div>
-              {ctrl.messageMode === 'unified' && (
-                <textarea
-                  ref={textareaRef}
-                  rows={3}
-                  disabled={isLocked}
-                  value={ctrl.unifiedMessage}
-                  onKeyDown={onMessageKeyDown}
-                  onChange={(e) => {
-                    ctrl.setUnifiedMessage(e.target.value);
-                    autoGrowTextarea(e.target);
-                  }}
-                  placeholder={t('gitShipMessagePh')}
-                  className="w-full resize-none bg-transparent text-[12.5px] leading-5 text-ink outline-none placeholder:text-ink-faint"
-                />
-              )}
-              <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-ink-faint">
-                <span>{t('gitShipMessageHint')}</span>
-                <span className="shrink-0 whitespace-nowrap tabular-nums">
-                  {ctrl.totalSelectedFiles > 0
-                    ? multiRepo
-                      ? t('gitShipDialogCommitRepoSummary', {
-                          repos: ctrl.selectedReposForCommit.length,
-                          files: ctrl.totalSelectedFiles,
-                        })
-                      : t('gitShipDialogCommitCountSummary', { n: ctrl.totalSelectedFiles })
-                    : t('gitShipDialogNoFilesSelected')}
-                </span>
-              </div>
-            </div>
           </>
         )}
 
@@ -419,7 +346,94 @@ export default function GitCommitDialog(): JSX.Element {
         )}
       </div>
 
-      <DialogFooter scrollDivider className="items-center justify-between gap-2 px-5 py-3">
+      {mode === 'commit' && ctrl.plan && (
+        <div
+          data-testid="git-commit-message-pinned"
+          data-scroll-divider=""
+          className="shrink-0 border-t border-line/60 px-5 pt-3"
+        >
+          <div className="rounded-xl bg-bg-panel/60 px-3 py-2.5">
+            <div className="mb-1.5 flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink-soft">
+                {t('gitShipMessageLabel')}
+              </span>
+              {multiRepo && (
+                <div className="flex shrink-0 items-center gap-1 rounded-md bg-bg-active/60 p-0.5 text-[10.5px]">
+                  <button
+                    type="button"
+                    disabled={isLocked}
+                    onClick={() => ctrl.setMessageMode('unified')}
+                    className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
+                      ctrl.messageMode === 'unified' ? 'bg-bg text-ink shadow-sm' : 'text-ink-faint'
+                    }`}
+                  >
+                    {t('gitShipMessageUnified')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLocked}
+                    onClick={() => ctrl.setMessageMode('per-repo')}
+                    className={`whitespace-nowrap rounded px-2 py-0.5 transition ${
+                      ctrl.messageMode === 'per-repo' ? 'bg-bg text-ink shadow-sm' : 'text-ink-faint'
+                    }`}
+                  >
+                    {t('gitShipMessagePerRepo')}
+                  </button>
+                </div>
+              )}
+              {ctrl.messageMode === 'unified' && chatTitleFill && (
+                <button
+                  type="button"
+                  disabled={isLocked}
+                  onClick={() => {
+                    ctrl.setUnifiedMessage(chatTitleFill);
+                    if (textareaRef.current) {
+                      textareaRef.current.value = chatTitleFill;
+                      autoGrowTextarea(textareaRef.current);
+                    }
+                  }}
+                  className="shrink-0 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('gitShipFillChatTitle')}
+                </button>
+              )}
+            </div>
+            {ctrl.messageMode === 'unified' && (
+              <textarea
+                ref={textareaRef}
+                rows={3}
+                disabled={isLocked}
+                value={ctrl.unifiedMessage}
+                onKeyDown={onMessageKeyDown}
+                onChange={(e) => {
+                  ctrl.setUnifiedMessage(e.target.value);
+                  autoGrowTextarea(e.target);
+                }}
+                placeholder={t('gitShipMessagePh')}
+                className="w-full resize-none bg-transparent text-[12.5px] leading-5 text-ink outline-none placeholder:text-ink-faint"
+              />
+            )}
+            <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] text-ink-faint">
+              <span>{t('gitShipMessageHint')}</span>
+              <span className="shrink-0 whitespace-nowrap tabular-nums">
+                {ctrl.totalSelectedFiles > 0
+                  ? multiRepo
+                    ? t('gitShipDialogCommitRepoSummary', {
+                        repos: ctrl.selectedReposForCommit.length,
+                        files: ctrl.totalSelectedFiles,
+                      })
+                    : t('gitShipDialogCommitCountSummary', { n: ctrl.totalSelectedFiles })
+                  : t('gitShipDialogNoFilesSelected')}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <DialogFooter
+        scrollDivider={!(mode === 'commit' && ctrl.plan)}
+        className="items-center justify-between gap-2 px-5 py-3"
+      >
         <span className="min-w-0 truncate text-[11px] text-ink-faint">
           {ctrl.busy === 'commit'
             ? t('gitShipCommittingHooks')
