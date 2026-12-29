@@ -294,7 +294,7 @@ export function createSessionLinkRoutes(getHost: () => RpcSessionLinkHost): RpcR
       const attOwnerMeta = dispatchTargetMeta ?? meta;
       const allowedPathMetas = dispatchTargetMeta ? [meta, dispatchTargetMeta] : [meta];
       const fileRefPaths = deps ? ingestFileAttachments(deps, allowedPathMetas, params.fileAttachments) : [];
-      const selections = deps ? ingestSelections(deps, params.selections, allowedPathMetas) : [];
+      const selections = deps ? await ingestSelections(deps, params.selections, allowedPathMetas) : [];
       const clientNonce =
         typeof params.clientNonce === 'string' && params.clientNonce.trim()
           ? cutText(params.clientNonce.trim(), 64)

@@ -19,7 +19,10 @@
  *  - 其余普通会话：全部放行（行为与此前完全一致）。
  */
 
-export type DerivedSessionKind = 'raceRole' | 'xagent';
+export type DerivedSessionKind = 'raceRole' | 'xagent' | 'specDistill';
+
+export type SessionToolAccess = 'full' | 'read-only' | 'none';
+export type SessionReadOnlyPromptProfile = 'sidechat' | 'none';
 
 export interface SessionPolicyInput {
   raceId?: string;
@@ -30,8 +33,18 @@ export interface SessionPolicyInput {
 export type SessionAccessMode = 'read-only' | 'read-write';
 
 export interface SessionPolicy {
-  /** 访问模式：sidechat 分支固定只读，其余普通会话/赛马/派生会话保持可写。 */
+  /** 访问模式：sidechat 分支与 specDistill 均固定只读，其余普通会话/赛马/xagent 保持可写。 */
   accessMode: SessionAccessMode;
+  /** 工具面能力档：普通/赛马/xagent='full'；sidechat='read-only'；specDistill='none'（全禁工具）。 */
+  toolAccess: SessionToolAccess;
+  /** 只读系统指令注入画像：仅 sidechat 注入 READONLY_SYSTEM_INSTRUCTION，specDistill 不注入。 */
+  readOnlyPromptProfile: SessionReadOnlyPromptProfile;
+  /** 是否在路由层前置静默屏蔽审批/提问交互并交本地订阅器销毁重试（specDistill 专属）。 */
+  autoRejectInteractions: boolean;
+  /** 纯内存临时会话：跳过 sessions.json / messages journal+snapshot 落盘与 LRU 淘汰（specDistill 专属）。 */
+  ephemeral: boolean;
+  /** 静默会话：跳过桌面通知（sidechat / xagent / specDistill）。 */
+  silent: boolean;
   /** 是否允许切换权限档 / Plan 开关（只读分支不可变）。 */
   modeMutable: boolean;
   /** 是否允许注入内置 MCP 宿主工具（browser/computer/agents/sessions）。 */
@@ -67,11 +80,19 @@ export function sessionPolicyFor(input: SessionPolicyInput): SessionPolicy {
   // `raceId` 有值 = 赛马角色会话；空串按「没有」处理（与旧内联判断同口径）。
   const raceRole = !!input.raceId || input.derivedKind === 'raceRole';
   const xagent = !raceRole && input.derivedKind === 'xagent';
-  const derived = raceRole || xagent;
+  const specDistill = !raceRole && !xagent && input.derivedKind === 'specDistill';
+  const derived = raceRole || xagent || specDistill;
   const sidechat = input.sidechat === true;
-  const readOnly = sidechat;
+  const readOnly = sidechat || specDistill;
+  const toolAccess: SessionToolAccess = specDistill ? 'none' : sidechat ? 'read-only' : 'full';
+  const readOnlyPromptProfile: SessionReadOnlyPromptProfile = sidechat ? 'sidechat' : 'none';
   return {
     accessMode: readOnly ? 'read-only' : 'read-write',
+    toolAccess,
+    readOnlyPromptProfile,
+    autoRejectInteractions: specDistill,
+    ephemeral: specDistill,
+    silent: sidechat || xagent || specDistill,
     modeMutable: !readOnly,
     allowBuiltinMcp: !readOnly,
     allowExternalMcp: !readOnly,
@@ -79,15 +100,26 @@ export function sessionPolicyFor(input: SessionPolicyInput): SessionPolicy {
     allowFileRollback: !readOnly,
     hidden: derived,
     // xagent 子代理继承宿主权限档，通过 ApprovalRelay 把审批转发给宿主（非无人值守）。
-    // sidechat 只读分支永不自动放行（只读优先级高于 auto/yolo/unattended）。
-    unattended: raceRole && !sidechat,
+    // sidechat / specDistill 只读会话永不自动放行（只读优先级高于 auto/yolo/unattended）。
+    unattended: raceRole && !readOnly,
     retryable: !derived,
     // sidechat / 派生会话均不参与空闲挂起；其余普通会话放行。
-    suspendable: !derived && !input.sidechat,
+    suspendable: !derived && !sidechat,
     archivable: !derived,
     worktreeMigratable: !derived,
     usageRollupExcluded: derived,
-    familyLinked: derived,
-    changesRollupToParent: derived && !sidechat,
+    // specDistill 无家族树节点（parentId 恒 undefined），不挂接家族。
+    familyLinked: raceRole || xagent,
+    changesRollupToParent: (raceRole || xagent) && !readOnly,
   };
+}
+
+/** R1 唯一真源：隐藏派生会话判定（raceRole / xagent / specDistill）。 */
+export function isHiddenDerivedSession(input: SessionPolicyInput): boolean {
+  return sessionPolicyFor(input).hidden;
+}
+
+/** R1 唯一真源：静默会话判定（跳过桌面通知：sidechat / xagent / specDistill）。 */
+export function isSilentDerivedSession(input: SessionPolicyInput): boolean {
+  return sessionPolicyFor(input).silent;
 }

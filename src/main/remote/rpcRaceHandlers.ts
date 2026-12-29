@@ -654,7 +654,7 @@ export function raceSetPreJudgeMode(host: RpcRaceHost, params: Record<string, un
   return projectRace(host, group);
 }
 
-export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceArtifact {
+export async function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>): Promise<RemoteRaceArtifact> {
   const { group } = requireRace(host, params.raceId);
   if (typeof params.kind !== 'string') throw new RemoteError(-32602, 'invalid_params: kind');
   const subRole = params.subRole === undefined ? undefined : params.subRole;
@@ -665,7 +665,7 @@ export function raceArtifact(host: RpcRaceHost, params: Record<string, unknown>)
   if (round !== undefined && (typeof round !== 'number' || !Number.isInteger(round) || round < 0)) {
     throw new RemoteError(-32602, 'invalid_params: round');
   }
-  return wrapAppRpcSync(() =>
+  return wrapAppRpc(() =>
     host.apps.raceControl.readArtifact(group.id, params.kind as string, {
       ...(subRole !== undefined ? { subRole } : {}),
       ...(round !== undefined ? { round } : {}),

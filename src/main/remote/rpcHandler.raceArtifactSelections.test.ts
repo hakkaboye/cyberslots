@@ -36,6 +36,8 @@ import type {
 import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
 import { MAX_FILE_ATTACHMENTS } from './rpcShared';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
+import { RemoteError } from './deviceRegistry';
+import { RaceStagedContextStore } from '../race/RaceStagedContextStore';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
 
@@ -67,6 +69,25 @@ const sampleSelection: RaceArtifactSelection = {
   text: '# 方案正文\n\n采用分层架构。',
 };
 
+const stagedSelection: RaceArtifactSelection = {
+  id: 'race-staged-selection',
+  kind: 'race_artifact',
+  raceId: 'race-1',
+  artifactKind: 'stagedContext',
+  title: '背景',
+  text: '',
+};
+
+function deferredRead() {
+  let resolve!: (value: string) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<string>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function setup(
   opts: {
     status?: SessionMeta['status'];
@@ -74,6 +95,7 @@ function setup(
     messages?: UnifiedMessage[];
     outbox?: QueuedMessage[];
     hasOutboxList?: boolean;
+    readStagedContext?: () => Promise<string>;
   } = {},
 ) {
   const meta = makeMeta({ status: opts.status ?? 'idle' });
@@ -119,6 +141,7 @@ function setup(
           }
         : null,
     ),
+    readStagedContext: vi.fn(opts.readStagedContext ?? (async () => '')),
   };
   const rpc = new RpcHandler({
     settings: {
@@ -226,6 +249,29 @@ describe('rpcHandler · 赛马产物魔法贴 selections 链路', () => {
     expect(extras.selections[1]!.text).toBe('## 从主进程兜底读取的最终方案');
   });
 
+  it('stagedContext 缺 text 时绕过缓存从磁盘补齐远程 selection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-rpc-staged-'));
+    try {
+      const store = new RaceStagedContextStore(join(dir, 'staged'));
+      await store.save({ version: 1, raceId: 'race-1', stagedContextBlock: 'REMOTE-CACHE-MISS-STAGED', createdAt: 1 });
+      store.invalidate('race-1');
+      const { rpc, sessions } = setup({
+        readStagedContext: async () => (await store.readStagedBundle('race-1'))?.stagedContextBlock ?? '',
+      });
+      await rpc.handle('session.send', {
+        sessionId: 's1',
+        text: '参考背景',
+        nonce: 'n-race-staged-cold',
+        selections: [{ id: 'rs-staged', kind: 'race_artifact', raceId: 'race-1', artifactKind: 'stagedContext', title: '背景' }],
+      }, ctx);
+      const [, engineText, , , , , extras] = sessions.prompt.mock.calls[0]! as unknown[];
+      expect(engineText).toContain('REMOTE-CACHE-MISS-STAGED');
+      expect((extras as { selections: RaceArtifactSelection[] }).selections[0]!.text).toBe('REMOTE-CACHE-MISS-STAGED');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('信任边界：非法 selections 形状 / 超限 / 非法 kind 均抛 -32602', async () => {
     const { rpc, sessions } = setup();
     await expect(
@@ -314,6 +360,117 @@ describe('rpcHandler · 赛马产物魔法贴 selections 链路', () => {
     expect(steerId).toBe('local-q1');
     expect(steerDisplay).toBe('最终方案 v1 (裁判)(race:race-1:finalPlan) 插话');
     expect(steerSels).toEqual([sampleSelection]);
+  });
+  it('session.send：同 nonce 并发在选区补齐期间 join 原操作，成功后仍回放同一结果', async () => {
+    const reads: Array<ReturnType<typeof deferredRead>> = [];
+    const readStagedContext = vi.fn(() => {
+      const read = deferredRead();
+      reads.push(read);
+      return read.promise;
+    });
+    const { rpc, sessions } = setup({ readStagedContext });
+    const params = {
+      sessionId: 's1',
+      text: '参考背景',
+      nonce: 'n-send-join-0001',
+      selections: [stagedSelection],
+    };
+
+    const first = rpc.handle('session.send', params, ctx);
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    const concurrent = rpc.handle('session.send', params, ctx);
+    reads[0]!.resolve('STAGED-SEND');
+    const firstResult = await first;
+
+    // 若第二次也完成落账，它会在这里命中既有的忙态守门；正确行为是早已 join 第一次。
+    sessions.isDispatching.mockReturnValue(true);
+    reads[1]?.resolve('STAGED-SEND-DUPLICATE');
+    await expect(concurrent).resolves.toEqual(firstResult);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+    expect(readStagedContext).toHaveBeenCalledTimes(1);
+
+    sessions.isDispatching.mockReturnValue(false);
+    await expect(rpc.handle('session.send', params, ctx)).resolves.toEqual(firstResult);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+    expect(readStagedContext).toHaveBeenCalledTimes(1);
+  });
+
+  it('session.send：同 nonce join 的 ingestion 失败后撤账，后续重试可重新执行', async () => {
+    const read = deferredRead();
+    const readStagedContext = vi.fn(() => read.promise);
+    const { rpc, sessions } = setup({ readStagedContext });
+    const params = {
+      sessionId: 's1',
+      text: '参考背景',
+      nonce: 'n-send-fail-0001',
+      selections: [stagedSelection],
+    };
+
+    const first = rpc.handle('session.send', params, ctx);
+    const concurrent = rpc.handle('session.send', params, ctx);
+    read.reject(new Error('staged read failed'));
+    await expect(first).rejects.toThrow('staged read failed');
+    await expect(concurrent).rejects.toThrow('staged read failed');
+    expect(sessions.prompt).not.toHaveBeenCalled();
+
+    readStagedContext.mockResolvedValue('RECOVERED-SEND');
+    await expect(rpc.handle('session.send', params, ctx)).resolves.toMatchObject({ accepted: true });
+    expect(readStagedContext).toHaveBeenCalledTimes(2);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('session.goalSet：同 nonce 并发在选区补齐期间 join，避免第二次 busy 并回放成功', async () => {
+    const reads: Array<ReturnType<typeof deferredRead>> = [];
+    const readStagedContext = vi.fn(() => {
+      const read = deferredRead();
+      reads.push(read);
+      return read.promise;
+    });
+    const { rpc, sessions } = setup({ readStagedContext });
+    sessions.setGoal.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new RemoteError(4009, 'busy'));
+    const params = {
+      sessionId: 's1',
+      text: '参考背景完成目标',
+      nonce: 'n-goal-join-0001',
+      selections: [stagedSelection],
+    };
+
+    const first = rpc.handle('session.goalSet', params, ctx);
+    await vi.waitFor(() => expect(reads).toHaveLength(1));
+    const concurrent = rpc.handle('session.goalSet', params, ctx);
+    reads[0]!.resolve('STAGED-GOAL');
+    const firstResult = await first;
+    reads[1]?.resolve('STAGED-GOAL-DUPLICATE');
+
+    await expect(concurrent).resolves.toEqual(firstResult);
+    expect(sessions.setGoal).toHaveBeenCalledTimes(1);
+    expect(readStagedContext).toHaveBeenCalledTimes(1);
+    await expect(rpc.handle('session.goalSet', params, ctx)).resolves.toEqual(firstResult);
+    expect(sessions.setGoal).toHaveBeenCalledTimes(1);
+  });
+
+  it('session.goalSet：同 nonce join 的 ingestion 失败后撤账，后续重试可重新执行', async () => {
+    const read = deferredRead();
+    const readStagedContext = vi.fn(() => read.promise);
+    const { rpc, sessions } = setup({ readStagedContext });
+    const params = {
+      sessionId: 's1',
+      text: '参考背景完成目标',
+      nonce: 'n-goal-fail-0001',
+      selections: [stagedSelection],
+    };
+
+    const first = rpc.handle('session.goalSet', params, ctx);
+    const concurrent = rpc.handle('session.goalSet', params, ctx);
+    read.reject(new Error('staged read failed'));
+    await expect(first).rejects.toThrow('staged read failed');
+    await expect(concurrent).rejects.toThrow('staged read failed');
+    expect(sessions.setGoal).not.toHaveBeenCalled();
+
+    readStagedContext.mockResolvedValue('RECOVERED-GOAL');
+    await expect(rpc.handle('session.goalSet', params, ctx)).resolves.toMatchObject({ accepted: true });
+    expect(readStagedContext).toHaveBeenCalledTimes(2);
+    expect(sessions.setGoal).toHaveBeenCalledTimes(1);
   });
 });
 

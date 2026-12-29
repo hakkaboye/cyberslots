@@ -499,7 +499,7 @@ export async function prepareRepairTurnPrompt(
   myGen: number,
   forceFirstTurn = false,
 ): Promise<{ stale: boolean; needsPlanHandoff: boolean; promptText: string }> {
-  const bundle = deps.host.readStagedBundle?.(g.id);
+  const bundle = await deps.host.readStagedBundle?.(g.id);
   const reqSpec = resolveRaceRequirementSpec(g, bundle);
   const finalPlan = reqSpec.finalPlan;
   const cleanRedo = Boolean(g.cleanRedo);

@@ -24,7 +24,6 @@ import type {
   RaceAuditResult,
   RaceAuditRoleBinding,
   RaceBuilderRevertResult,
-  RaceCreateRequest,
   RaceEvent,
   RaceFinalizeOptions,
   RaceGroup,
@@ -214,9 +213,9 @@ export interface RaceSessionHost {
   /** 赛马退出写锁（done / interrupted）时通知宿主立刻尝试唤醒阻塞在 Outbox 中的队列。 */
   onWriteLockChanged?(parentSessionId: string): void;
   /** 可选读取分阶段 sidecar bundle（生产期 RaceManager 必实现；测试缺省安全回落 undefined）。 */
-  readStagedBundle?(raceId: string): import('./RaceStagedContextStore').RaceStagedBundle | undefined;
+  readStagedBundle?(raceId: string): Promise<import('./RaceStagedContextStore').RaceStagedBundle | undefined>;
   /** 可选解析冻结附件绝对路径。 */
-  resolveStagedAttachmentPath?(raceId: string, attFile: string): string | null;
+  resolveStagedAttachmentPath?(raceId: string, attFile: string): Promise<string | null>;
   /** 可选采集宿主未提交且非存疑改动线索（不混入 builderChangesDigest）。 */
   collectHostChangeClue?(parentSessionId: string): Promise<string>;
   /** Push a race-level event to the renderer. */

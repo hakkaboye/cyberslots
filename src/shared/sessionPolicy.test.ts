@@ -10,11 +10,21 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { sessionPolicyFor, type SessionPolicy } from './sessionPolicy';
+import {
+  isHiddenDerivedSession,
+  isSilentDerivedSession,
+  sessionPolicyFor,
+  type SessionPolicy,
+} from './sessionPolicy';
 
 /** 普通会话：全部放行。 */
 const ORDINARY: SessionPolicy = {
   accessMode: 'read-write',
+  toolAccess: 'full',
+  readOnlyPromptProfile: 'none',
+  autoRejectInteractions: false,
+  ephemeral: false,
+  silent: false,
   modeMutable: true,
   allowBuiltinMcp: true,
   allowExternalMcp: true,
@@ -64,6 +74,9 @@ describe('sessionPolicyFor', () => {
     expect(sessionPolicyFor({ sidechat: true })).toEqual({
       ...ORDINARY,
       accessMode: 'read-only',
+      toolAccess: 'read-only',
+      readOnlyPromptProfile: 'sidechat',
+      silent: true,
       modeMutable: false,
       allowBuiltinMcp: false,
       allowExternalMcp: false,
@@ -77,6 +90,9 @@ describe('sessionPolicyFor', () => {
     expect(sessionPolicyFor({ raceId: 'race-2', sidechat: true })).toEqual({
       ...RACE_ROLE,
       accessMode: 'read-only',
+      toolAccess: 'read-only',
+      readOnlyPromptProfile: 'sidechat',
+      silent: true,
       modeMutable: false,
       allowBuiltinMcp: false,
       allowExternalMcp: false,
@@ -87,11 +103,46 @@ describe('sessionPolicyFor', () => {
     });
   });
 
-  it('xagent 派生会话：隐藏/禁重试挂起归档迁移/归并排除/家族挂接，但 unattended=false（审批透传宿主）', () => {
+  it('xagent 派生会话：隐藏/静默/禁重试挂起归档迁移/归并排除/家族挂接，但 unattended=false（审批透传宿主）', () => {
     expect(sessionPolicyFor({ derivedKind: 'xagent' })).toEqual({
       ...RACE_ROLE,
+      silent: true,
       unattended: false,
     });
+  });
+
+  it('specDistill 临时提炼会话：toolAccess=none、不注 sidechat 提示词、纯内存、静默、交互短路、无家族冒泡', () => {
+    expect(sessionPolicyFor({ derivedKind: 'specDistill' })).toEqual({
+      accessMode: 'read-only',
+      toolAccess: 'none',
+      readOnlyPromptProfile: 'none',
+      autoRejectInteractions: true,
+      ephemeral: true,
+      silent: true,
+      modeMutable: false,
+      allowBuiltinMcp: false,
+      allowExternalMcp: false,
+      allowWriteControlOps: false,
+      allowFileRollback: false,
+      hidden: true,
+      unattended: false,
+      retryable: false,
+      suspendable: false,
+      archivable: false,
+      worktreeMigratable: false,
+      usageRollupExcluded: true,
+      familyLinked: false,
+      changesRollupToParent: false,
+    });
+    expect(isHiddenDerivedSession({})).toBe(false);
+    expect(isHiddenDerivedSession({ sidechat: true })).toBe(false);
+    expect(isHiddenDerivedSession({ raceId: 'r1' })).toBe(true);
+    expect(isHiddenDerivedSession({ derivedKind: 'xagent' })).toBe(true);
+    expect(isHiddenDerivedSession({ derivedKind: 'specDistill' })).toBe(true);
+    expect(isSilentDerivedSession({ raceId: 'r1' })).toBe(false);
+    expect(isSilentDerivedSession({ sidechat: true })).toBe(true);
+    expect(isSilentDerivedSession({ derivedKind: 'xagent' })).toBe(true);
+    expect(isSilentDerivedSession({ derivedKind: 'specDistill' })).toBe(true);
   });
 });
 

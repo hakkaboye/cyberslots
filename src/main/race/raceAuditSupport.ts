@@ -141,7 +141,7 @@ export async function computeAuditRoundDigest(
 ): Promise<ComputedAuditRoundDigest> {
   const evidenceKind = raceFlowSpec(g.mode).auditEvidence;
   const hostChangeClue =
-    evidenceKind === 'workspace_review' && g.parentSessionId && ctx.host.collectHostChangeClue
+    evidenceKind === 'workspace_review' && g.repairRound === 0 && g.parentSessionId && ctx.host.collectHostChangeClue
       ? await ctx.host.collectHostChangeClue(g.parentSessionId)
       : undefined;
   const auditSpecHash = computeAuditSpecHash(g, hostChangeClue);
@@ -184,7 +184,6 @@ export async function computeAuditRoundDigest(
     wsDigest,
     digestHash: baseHash ? auditDigestHash(`${baseHash}\0${auditSpecHash}`) : '',
     enforceNonEmptyDiff: true,
-    ...(hostChangeClue ? { hostChangeClue } : {}),
     auditSpecHash,
   };
 }
@@ -255,13 +254,13 @@ function buildRoundReauditOptions(
   return {};
 }
 
-function resolveAuditorManifestAttachments(
+async function resolveAuditorManifestAttachments(
   host: RaceSessionHost,
   g: RaceGroup,
   role: AuditorRole,
   sessionId: string,
   specHash: string,
-): { attachments?: string[]; shouldAck: boolean } {
+): Promise<{ attachments?: string[]; shouldAck: boolean }> {
   const manifest = g.attachmentManifest;
   if (!manifest?.length || !host.resolveStagedAttachmentPath) return { shouldAck: false };
   const prev = g.roleDeliveredSpecs?.[role];
@@ -270,7 +269,7 @@ function resolveAuditorManifestAttachments(
   }
   const paths: string[] = [];
   for (const item of manifest) {
-    const resolved = host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
+    const resolved = await host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
     if (!resolved) {
       throw new Error('invalid_params: race_attachment_missing');
     }
@@ -304,10 +303,12 @@ async function runSingleAuditorSlot(
     const auditorNotes = g.stageNotes?.[role]?.map((n) => n.text).filter(Boolean);
     const reauditOpts = buildRoundReauditOptions(g, role, isMulti);
     const hasCustomRolePersona = Boolean(binding?.focusPrompt?.trim()) || Boolean(binding?.customName);
-    const bundle = ctx.host.readStagedBundle?.(g.id);
+    const bundle = await ctx.host.readStagedBundle?.(g.id);
     const reqSpec = resolveRaceRequirementSpec(g, bundle);
     const specHash = computed.auditSpecHash ?? computeAuditSpecHash(g, computed.hostChangeClue);
-    const manifestAtt = resolveAuditorManifestAttachments(ctx.host, g, role, auditorId, specHash);
+    const manifestAtt = await resolveAuditorManifestAttachments(ctx.host, g, role, auditorId, specHash);
+    if (slotAborted(ctx, g, myGen, role, retryToken)) return;
+    if (g.sessions[role] !== auditorId) throw roleSessionLostError(role);
     const hasPendingConfirm =
       countPendingConfirmItems(`${reqSpec.finalPlan ?? ''}\n${reqSpec.supplement ?? ''}`) > 0;
     const prevAuditorAck = g.roleDeliveredSpecs?.[role];

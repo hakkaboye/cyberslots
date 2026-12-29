@@ -94,13 +94,13 @@ export interface RunSteerableTurnParams {
   onFirstDispatched?: () => void;
 }
 
-function resolveRoleManifestAttachments(
+async function resolveRoleManifestAttachments(
   host: RaceSessionHost,
   g: RaceGroup,
   role: RaceRole,
   sessionId: string,
   specHash: string,
-): { attachments?: string[]; shouldAck: boolean } {
+): Promise<{ attachments?: string[]; shouldAck: boolean }> {
   const manifest = g.attachmentManifest;
   if (!manifest?.length || !host.resolveStagedAttachmentPath) {
     return { shouldAck: false };
@@ -111,7 +111,7 @@ function resolveRoleManifestAttachments(
   }
   const paths: string[] = [];
   for (const item of manifest) {
-    const resolved = host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
+    const resolved = await host.resolveStagedAttachmentPath(g.stagedBundleRef ?? g.id, item.attFile);
     if (!resolved) {
       throw new Error('invalid_params: race_attachment_missing');
     }
@@ -243,7 +243,7 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
     if (ctx.stageAborted(g, myGen, 'building')) return;
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const cfg = g.roles.builder;
-    const bundle = ctx.host.readStagedBundle?.(g.id);
+    const bundle = await ctx.host.readStagedBundle?.(g.id);
     const reqSpec = resolveRaceRequirementSpec(g, bundle);
     const specHash = computeAuditSpecHash(g);
     const hasStagedOrManifest = Boolean(g.stagedBundleRef || g.attachmentManifest?.length);
@@ -265,7 +265,9 @@ export async function runRaceBuildingStage(ctx: RaceBuildingSupportHost, g: Race
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const manifestAtt = resuming
       ? { shouldAck: false as const }
-      : resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
+      : await resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
+    if (ctx.stageAborted(g, myGen, 'building')) return;
+    if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const effectiveHandoff = resuming
       ? undefined
       : {
@@ -397,7 +399,9 @@ export async function executeRaceRepairTurn(
     if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     const manifestAtt = resuming
       ? { shouldAck: false as const }
-      : resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
+      : await resolveRoleManifestAttachments(ctx.host, g, 'builder', builderId, specHash);
+    if (ctx.repairAborted(g, myGen)) return { rejectedAll: false, skipped: true };
+    if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     ctx.commitTransition(
       g,
       {

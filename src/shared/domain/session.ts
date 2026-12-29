@@ -10,6 +10,7 @@ import type { SessionWorktree } from './worktree';
 import type { UsageInfo } from './usage';
 import type { BrowserActionPreview, ComputerActionPreview } from './ui';
 import type { XAgentDispatchSpec } from '../xagentDispatch';
+import type { DerivedSessionKind } from '../sessionPolicy';
 import type { SessionLinkDraftItem, SessionLinkPromptMeta, SessionLinkSystemNotice } from '../sessionLink';
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
@@ -175,8 +176,8 @@ export interface SessionMeta {
   /** Sidechat 临时分支标记：不入侧栏，只活在主对话右侧 SideChatPanel；
    *  关 tab 即删（阅后即焚）。持久化到 sessions.json，重启后仍不入侧栏。 */
   sidechat?: boolean;
-  /** 派生后台会话类别（仅主进程内部派生会话使用：raceRole / xagent）。 */
-  derivedKind?: 'raceRole' | 'xagent';
+  /** 派生后台会话类别（仅主进程内部派生会话使用：raceRole / xagent / specDistill）。 */
+  derivedKind?: DerivedSessionKind;
   /** 赛马角色会话标记：所属 RaceGroup id。侧栏隐藏，仅从宿主对话的
    *  赛马菜单进入赛马视图查看（赛马寄生于发起它的对话）。 */
   raceId?: string;

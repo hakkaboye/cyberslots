@@ -71,7 +71,7 @@ export async function sessionEnqueue(host: RpcSessionControlHost, params: Record
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = ingestSelections(host.deps, params.selections, meta);
+  const selections = await ingestSelections(host.deps, params.selections, meta);
   if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
   if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
@@ -124,7 +124,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   const meta = requireRemoteSession(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = params.synced === true ? [] : ingestSelections(host.deps, params.selections, meta);
+  const selections = params.synced === true ? [] : await ingestSelections(host.deps, params.selections, meta);
   // synced 项本身已在桌面队列中携带附件，手机端 guide 时不需重传附件；
   // 因此图片-only 的排队项也允许以空文本引导。
   if (!text.trim() && !hasAttachments && !selections.length && params.synced !== true) throw new RemoteError(-32602, 'invalid_params: text');

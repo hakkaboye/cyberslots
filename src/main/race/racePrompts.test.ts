@@ -155,6 +155,18 @@ describe('parseAuditVerdict', () => {
     expect(prompt).toContain('VERDICT: PASS');
   });
 
+  it('auditPrompt 仅首轮注入 hostChangeClue，修复复审排除线索正文与标题', () => {
+    const hostChangeClue = '- [M] src/host-only.ts';
+    const opts = { auditEvidence: 'workspace_review' as const, hostChangeClue };
+    const initial = auditPrompt('审修任务', '', { ...opts, repairRound: 0 });
+    const repair = auditPrompt('审修任务', 'M src/a.ts (+1/-0)', { ...opts, repairRound: 1 });
+
+    expect(initial).toContain('【宿主未提交改动线索（仅供参考定位，不限审计范围）】');
+    expect(initial).toContain(hostChangeClue);
+    expect(repair).not.toContain('【宿主未提交改动线索（仅供参考定位，不限审计范围）】');
+    expect(repair).not.toContain(hostChangeClue);
+  });
+
   it('裁决行接受全角冒号（中文标点习惯的审计员不被误判未交卷）', () => {
     const full = parseAuditVerdict('一切符合要求。\nVERDICT：PASS');
     expect(full.hasVerdict).toBe(true);

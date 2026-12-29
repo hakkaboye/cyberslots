@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import type { RaceGroup, RaceRoleConfig, RaceRoleConfigs } from '@shared/race';
 import { raceCommandAllowed } from '@shared/raceMachine';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+import { auditDigestHash, computeAuditRoundDigest } from './raceAuditSupport';
+import { computeAuditSpecHash } from './raceStagedInputSupport';
 
 vi.mock('../i18n', () => ({
   L: (zh: string) => zh,
@@ -193,6 +195,33 @@ describe('RaceOrchestrator — 多角色独立审计编排', () => {
     expect(round2A1).toContain('复审重点');
     expect(round2A3).not.toContain('已完成空值校验修复');
     expect(round2A3).toContain('上一轮审计中已给出 PASS');
+  });
+
+  it('M9 hostChangeClue 仅首轮采集并参与哈希，修复复审完全排除', async () => {
+    const h = makeHarness();
+    const hostChangeClue = '- [M] src/host-only.ts';
+    const collectHostChangeClue = vi.fn(async () => hostChangeClue);
+    const host = { ...h.host, collectHostChangeClue };
+    const g = makeMultiAuditGroup({
+      mode: 'audit_repair',
+      parentSessionId: 'parent-1',
+      cwd: '',
+      repairRound: 1,
+    });
+
+    const repair = await computeAuditRoundDigest({ host }, g, 7);
+    expect(collectHostChangeClue).not.toHaveBeenCalled();
+    expect(repair.hostChangeClue).toBeUndefined();
+    expect(repair.auditSpecHash).toBe(computeAuditSpecHash(g));
+    expect(repair.auditSpecHash).not.toBe(computeAuditSpecHash(g, hostChangeClue));
+    expect(repair.digestHash).toBe(auditDigestHash(`${repair.digest}\0${computeAuditSpecHash(g)}`));
+
+    g.repairRound = 0;
+    const initial = await computeAuditRoundDigest({ host }, g, 7);
+    expect(collectHostChangeClue).toHaveBeenCalledOnce();
+    expect(collectHostChangeClue).toHaveBeenCalledWith('parent-1');
+    expect(initial.hostChangeClue).toBe(hostChangeClue);
+    expect(initial.auditSpecHash).toBe(computeAuditSpecHash(g, hostChangeClue));
   });
 
   it('M3 单槽位故障重试仅推进独立 roleRetryTokens，不打断兄弟槽位；方案 A 仅允许移除无有效裁决的故障槽位并立即收口', async () => {

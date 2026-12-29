@@ -59,8 +59,10 @@ import { toSessionSummary } from './settingsProjection';
 import { assertSessionWriteControlAllowed } from '../engine/session/sessionAccessGuard';
 import { dispatchXAgentRpc } from './xagentRpc';
 
+type SessionMutationResult = { accepted: true; messageId: string; queued?: true };
+
 interface SendInFlightEntry {
-  promise: Promise<{ accepted: true; messageId: string; queued?: true }>;
+  promise: Promise<SessionMutationResult>;
 }
 
 /** 同 nonce 重试去重键必须含 deviceId 与 sessionId。 */
@@ -70,6 +72,41 @@ const SEND_DEDUPE_TTL_MS = 120_000;
 
 /** goal 提交的同 nonce 去重（独立于 send：同 nonce 语义各管各的通道）。 */
 const goalInFlight = new Map<string, SendInFlightEntry>();
+
+function runWithNonceReservation(
+  ledger: Map<string, SendInFlightEntry>,
+  key: string,
+  operation: () => Promise<SessionMutationResult>,
+  beforeJoin?: () => void,
+): Promise<SessionMutationResult> {
+  const existing = ledger.get(key);
+  if (existing) {
+    beforeJoin?.();
+    return existing.promise;
+  }
+
+  let resolveOperation!: (result: SessionMutationResult) => void;
+  let rejectOperation!: (reason: unknown) => void;
+  const promise = new Promise<SessionMutationResult>((resolve, reject) => {
+    resolveOperation = resolve;
+    rejectOperation = reject;
+  });
+  const entry: SendInFlightEntry = { promise };
+  ledger.set(key, entry);
+  void promise.then(
+    () => {
+      setTimeout(() => {
+        if (ledger.get(key) === entry) ledger.delete(key);
+      }, SEND_DEDUPE_TTL_MS).unref();
+    },
+    () => {
+      // 失败结果不复用；只有当前登记项才能撤账，避免误删后续操作。
+      if (ledger.get(key) === entry) ledger.delete(key);
+    },
+  );
+  void operation().then(resolveOperation, rejectOperation);
+  return promise;
+}
 
 export interface RpcSessionRouteHost {
   readonly deps: RpcDeps;
@@ -94,117 +131,108 @@ export async function remoteSessionSend(
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
-  const selections = ingestSelections(deps, params.selections, meta);
-  if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
+  const hasSelectionPayload =
+    params.selections !== undefined && params.selections !== null && (!Array.isArray(params.selections) || params.selections.length > 0);
+  if (!text.trim() && !hasAttachments && !hasSelectionPayload) throw new RemoteError(-32602, 'invalid_params: text');
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
-  const preserveFifo = params.preserveFifo === true;
-  const bypassRaceHostLockKey =
-    typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
-      ? params.bypassRaceHostLockKey.trim().slice(0, 200)
-      : undefined;
-
   const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
-  const existing = sendInFlight.get(key);
-  if (existing) {
+
+  return runWithNonceReservation(sendInFlight, key, async () => {
+    const selections = await ingestSelections(deps, params.selections, meta);
+    if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
+    const preserveFifo = params.preserveFifo === true;
+    const bypassRaceHostLockKey =
+      typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
+        ? params.bypassRaceHostLockKey.trim().slice(0, 200)
+        : undefined;
+
+    // 附件（手机图片 + 文档）：先分类校验再落盘，失败即整个请求报错（不产生半条消息）。
+    // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
+    const fileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
+    const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, deps.settings);
+    if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
+      throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
+    }
+    const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
+    if (sessionLinks) {
+      for (const link of sessionLinks) {
+        const targetMeta = sessions.metaOf(link.targetSessionId);
+        if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
+          throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
+        }
+      }
+    }
+    const attachmentPaths = [
+      ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
+      ...fileRefPaths,
+    ];
+    // 移动端在「空闲但主进程 Outbox 已有排队项（如停止/错误闩锁扣留）」下提交时，
+    // 禁止越过既有队首裸发：按 FIFO 追加至桌面 Outbox 并带 resumeHeldQueue 推进旧队首。
+    if (preserveFifo) {
+      const outboxCount =
+        typeof sessions.outboxList === 'function'
+          ? sessions.outboxList(meta.id).length
+          : (deps.service.getQueuedSnapshot?.(meta.id)?.length ?? 0);
+      if (outboxCount > 0) {
+        assertNotUndoing(sessions, meta);
+        await wrapAppRpc(async () => {
+          await host.apps.sessionDispatch.enqueueRemote({
+            sessionId: meta.id,
+            text,
+            attachments: attachmentPaths.length ? attachmentPaths : undefined,
+            clientId: nonce,
+            selections: selections.length ? selections : undefined,
+            xagentDispatch,
+            sessionLinks,
+            ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+            raceHandoffEligible: true,
+            resumeHeldQueue: true,
+          });
+        });
+        const queuedResult = { accepted: true as const, messageId: nonce, queued: true as const };
+        log.info(SCOPE, 'session send preserved FIFO via outbox resume', {
+          sessionId: meta.id,
+          chars: text.length,
+          attachments: attachmentPaths.length,
+          outboxCount,
+        });
+        return queuedResult;
+      }
+    }
+    const effort = deps.service.promptEffort(meta);
+    const engineText = (selections.length ? serializeSelections(selections, mainLang()) : '') + text;
+    const messageId = randomUUID();
+    const delivery = await wrapAppRpc(() =>
+      host.apps.sessionDispatch.prompt({
+        sessionId: meta.id,
+        text: engineText,
+        attachments: attachmentPaths.length ? attachmentPaths : undefined,
+        effort,
+        userMessageId: messageId,
+        origin: 'user',
+        selections: selections.length ? selections : undefined,
+        displayText: text,
+        xagentDispatch,
+        sessionLinks,
+        ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
+        raceHandoffEligible: true,
+        ack: 'dispatch',
+        enforceIdleGate: true,
+        autoTitle: true,
+        fileRefPaths,
+      }),
+    );
+    if (!delivery.delivered) throw new RemoteError(-32000, 'prompt_not_delivered');
+    const result = { accepted: true as const, messageId };
+    log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
+    return result;
+  }, () => {
     // 去重仅复用同一空闲派发；忙状态下仍先守门。
     if (meta.status === 'running' || meta.status === 'awaiting' || sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) {
       throw new RemoteError(4009, 'busy');
     }
-    return existing.promise;
-  }
-
-  // 附件（手机图片 + 文档）：先分类校验再落盘，失败即整个请求报错（不产生半条消息）。
-  // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
-  const fileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
-  const xagentDispatch = ingestXAgentDispatch(params.xagentDispatch, meta, deps.settings);
-  if (params.sessionLinks !== undefined && (!Array.isArray(params.sessionLinks) || hasDispatchSessionLinkItems(params.sessionLinks))) {
-    throw new RemoteError(-32602, 'invalid_params: sessionLinks dispatch requires sessionLink.submit');
-  }
-  const sessionLinks = sanitizeSessionLinkDraftItems(params.sessionLinks);
-  if (sessionLinks) {
-    for (const link of sessionLinks) {
-      const targetMeta = sessions.metaOf(link.targetSessionId);
-      if (targetMeta && isCustomAcpEngine(targetMeta.engine)) {
-        throw new RemoteError(-32602, 'invalid_params: unsupported session link target');
-      }
-    }
-  }
-  const attachmentPaths = [
-    ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
-    ...fileRefPaths,
-  ];
-  // 移动端在「空闲但主进程 Outbox 已有排队项（如停止/错误闩锁扣留）」下提交时，
-  // 禁止越过既有队首裸发：按 FIFO 追加至桌面 Outbox 并带 resumeHeldQueue 推进旧队首。
-  if (preserveFifo) {
-    const outboxCount =
-      typeof sessions.outboxList === 'function'
-        ? sessions.outboxList(meta.id).length
-        : (deps.service.getQueuedSnapshot?.(meta.id)?.length ?? 0);
-    if (outboxCount > 0) {
-      assertNotUndoing(sessions, meta);
-      await wrapAppRpc(async () => {
-        await host.apps.sessionDispatch.enqueueRemote({
-          sessionId: meta.id,
-          text,
-          attachments: attachmentPaths.length ? attachmentPaths : undefined,
-          clientId: nonce,
-          selections: selections.length ? selections : undefined,
-          xagentDispatch,
-          sessionLinks,
-          ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
-          raceHandoffEligible: true,
-          resumeHeldQueue: true,
-        });
-      });
-      const queuedResult = { accepted: true as const, messageId: nonce, queued: true as const };
-      log.info(SCOPE, 'session send preserved FIFO via outbox resume', {
-        sessionId: meta.id,
-        chars: text.length,
-        attachments: attachmentPaths.length,
-        outboxCount,
-      });
-      const entry: SendInFlightEntry = { promise: Promise.resolve(queuedResult) };
-      sendInFlight.set(key, entry);
-      setTimeout(() => {
-        if (sendInFlight.get(key) === entry) sendInFlight.delete(key);
-      }, SEND_DEDUPE_TTL_MS).unref();
-      return queuedResult;
-    }
-  }
-  const effort = deps.service.promptEffort(meta);
-  const engineText = (selections.length ? serializeSelections(selections, mainLang()) : '') + text;
-  const messageId = randomUUID();
-  const delivery = await wrapAppRpc(() =>
-    host.apps.sessionDispatch.prompt({
-      sessionId: meta.id,
-      text: engineText,
-      attachments: attachmentPaths.length ? attachmentPaths : undefined,
-      effort,
-      userMessageId: messageId,
-      origin: 'user',
-      selections: selections.length ? selections : undefined,
-      displayText: text,
-      xagentDispatch,
-      sessionLinks,
-      ...(bypassRaceHostLockKey ? { bypassRaceHostLockKey } : {}),
-      raceHandoffEligible: true,
-      ack: 'dispatch',
-      enforceIdleGate: true,
-      autoTitle: true,
-      fileRefPaths,
-    }),
-  );
-  if (!delivery.delivered) throw new RemoteError(-32000, 'prompt_not_delivered');
-  const result = { accepted: true as const, messageId };
-  log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
-
-  const entry: SendInFlightEntry = { promise: Promise.resolve(result) };
-  sendInFlight.set(key, entry);
-  setTimeout(() => {
-    if (sendInFlight.get(key) === entry) sendInFlight.delete(key);
-  }, SEND_DEDUPE_TTL_MS).unref();
-  return result;
+  });
 }
 
 /** session.goalSet：手机端提交引擎原生 Goal（桌面 Composer 目标模式发送同语义）。 */
@@ -217,24 +245,26 @@ async function remoteSessionGoalSet(
   const sessions = deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   const objective = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
-  const goalSelections = ingestSelections(deps, params.selections, meta);
-  if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
+  const hasSelectionPayload =
+    params.selections !== undefined && params.selections !== null && (!Array.isArray(params.selections) || params.selections.length > 0);
+  if (!objective.trim() && !hasSelectionPayload) throw new RemoteError(-32602, 'invalid_params: text');
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
   const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
-  const existing = goalInFlight.get(key);
-  if (existing) return existing.promise;
-  const goalFileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
-  const attachmentPaths = [
-    ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
-    ...goalFileRefPaths,
-  ];
-  const engineObjective = (goalSelections.length ? serializeSelections(goalSelections, mainLang()) : '') + objective;
-  const bypassRaceHostLockKey =
-    typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
-      ? params.bypassRaceHostLockKey.trim().slice(0, 200)
-      : undefined;
-  const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
+
+  return runWithNonceReservation(goalInFlight, key, async () => {
+    const goalSelections = await ingestSelections(deps, params.selections, meta);
+    if (!objective.trim() && !goalSelections.length) throw new RemoteError(-32602, 'invalid_params: text');
+    const goalFileRefPaths = ingestFileAttachments(deps, meta, params.fileAttachments);
+    const attachmentPaths = [
+      ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
+      ...goalFileRefPaths,
+    ];
+    const engineObjective = (goalSelections.length ? serializeSelections(goalSelections, mainLang()) : '') + objective;
+    const bypassRaceHostLockKey =
+      typeof params.bypassRaceHostLockKey === 'string' && params.bypassRaceHostLockKey.trim()
+        ? params.bypassRaceHostLockKey.trim().slice(0, 200)
+        : undefined;
     const messageId = randomUUID();
     try {
       assertSessionWriteControlAllowed(meta, 'setGoal');
@@ -255,17 +285,7 @@ async function remoteSessionGoalSet(
     }
     log.info(SCOPE, 'session goal set via remote', { sessionId: meta.id, chars: objective.length, attachments: attachmentPaths.length });
     return { accepted: true as const, messageId };
-  })();
-  const entry: SendInFlightEntry = { promise };
-  goalInFlight.set(key, entry);
-  // 去重台账只承担「网络层重试窗口」—— 失败结果不应被后续重试复用，立即撤账。
-  promise.catch(() => {
-    if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
   });
-  setTimeout(() => {
-    if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
-  }, SEND_DEDUPE_TTL_MS).unref();
-  return promise;
 }
 
 /** 按 `(service, engine, scope)` 隔离的目录水合单调代次：防止并发慢请求倒灌覆盖新快照。 */

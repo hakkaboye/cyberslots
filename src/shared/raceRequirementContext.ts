@@ -11,6 +11,7 @@
  */
 
 import { isCompactionNotice } from './compaction';
+import { CANCELLED_INTERACTION_OPTION_ID } from './interactionPolicy';
 import { raceFlowSpec, type RaceWorkflowMode } from './raceFlow';
 import { findVirtualArtifactRef, hasReadOnlyPlanDirective } from './racePlanGuard';
 import { isRaceResultOverridden } from './raceResultReport';
@@ -70,10 +71,10 @@ export function generateStagedNonce(): string {
     .padStart(8, '0');
 }
 
-/** 转义正文里与外层随机 nonce 闭合标签同名的片段，防止提示词标签逃逸。 */
+/** 转义正文里与外层随机 nonce 闭合标签同名的片段（含带属性变体），防止提示词标签逃逸。 */
 export function escapeNonceClosingTag(text: string, tagName: string): string {
   const escapedTag = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return text.replace(new RegExp(`</\\s*${escapedTag}\\s*>`, 'gi'), `<\\/${tagName}>`);
+  return text.replace(new RegExp(`</\\s*${escapedTag}(?:\\s[^>]*)?>`, 'gi'), `<\\/${tagName}>`);
 }
 
 /** 轻量稳定 FNV-1a 64-bit 转 hex 短哈希（零 Node 依赖，供 shared 与无头 hook 通用）。 */
@@ -240,7 +241,7 @@ function formatHistoricalRaceStatus(
   return { status, hasFinalPlan: Boolean(finalPlan), finalPlan };
 }
 
-const ASK_USER_SENTINEL_IDS = new Set(['__note__', '__cancelled__', '__other__', '__back__']);
+const ASK_USER_SENTINEL_IDS = new Set(['__note__', CANCELLED_INTERACTION_OPTION_ID, '__other__', '__back__']);
 
 function extractAnsweredAskUser(m: SeedSourceMessage, lang: SeedLang): string | null {
   const q = typeof m.question === 'string' ? m.question.trim() : '';
@@ -295,7 +296,7 @@ function collectTurnBlocks(
       const isDerivedRacePrompt = Boolean(m.raceResult?.promptDerived) && !hasEdited;
       const baseText = (
         hasEdited
-          ? editedTexts![m.id]
+          ? (editedTexts?.[m.id] ?? '')
           : isDerivedRacePrompt
             ? ''
             : (m.kind === 'race_result' ? m.raceResult?.prompt : undefined) ?? m.text ?? ''
@@ -387,7 +388,23 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
   const includeSet = input.includeAssistantIds;
   const stripSet = input.stripAssistantIds;
   const defaultStripSet = input.defaultStrippedIds;
-  const lastIdx = turns.length - 1;
+  // 计算最后一个确实会被输出的后续轮次下标（排除无正文/无图/被剥离的空赛马末轮）
+  let lastEmittableIdx = -1;
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const t = turns[i]!;
+    const hasImg = (input.imageIndicesByTurn?.get(t.id)?.length ?? 0) > 0;
+    const hasUser = Boolean(t.userText || hasImg || !t.isRaceResult);
+    const hasQa = t.askUserQa.length > 0;
+    const expInc = includeSet?.has(t.id) === true;
+    const manStrip = !expInc && stripSet?.has(t.id) === true;
+    const defStrip = !expInc && !manStrip && defaultStripSet?.has(t.id) === true;
+    const hasVisibleRaceCard = t.isRaceResult && !manStrip && !defStrip && Boolean(t.raceFinalPlan);
+    const hasVisibleAssistant = !manStrip && !defStrip && t.assistantTexts.length > 0;
+    if (hasUser || hasQa || hasVisibleRaceCard || hasVisibleAssistant) {
+      lastEmittableIdx = i;
+      break;
+    }
+  }
 
   const sections: string[] = [];
   let emittedTurnCount = 0;
@@ -436,16 +453,16 @@ export function buildStagedTranscript(input: StagedTranscriptInput): StagedTrans
     } else if (
       channel === 'channel-a' &&
       defaultStripped &&
-      i < lastIdx &&
+      i < lastEmittableIdx &&
       t.assistantTexts.length > 0
     ) {
-      // 通道 A 定向回填 4 条件：defaultStripped + 非手动剥离 + 后跟 ≥1 个已勾选用户轮 + 非末轮
+      // 通道 A 定向回填 4 条件：defaultStripped + 非手动剥离 + 后跟 ≥1 个已勾选可输出轮 + 非末轮
       const lastText = t.assistantTexts[t.assistantTexts.length - 1]!;
       const clipped = clipHeadTail(lastText, STAGED_BACKFILL_REPORT_MAX, 0.25);
       const rLabel =
         lang === 'en'
-          ? `[Turn ${turnNum} · Prior Assistant Implementation Report]`
-          : `[第 ${turnNum} 轮 · 前任助手实施汇报]`;
+          ? `[Turn ${turnNum} · Prior Assistant Implementation Report (for resolving follow-up user replies only)]`
+          : `[第 ${turnNum} 轮 · 前任助手实施汇报（仅供解析后续用户回应）]`;
       parts.push(`${rLabel}\n${escapeNonceClosingTag(clipped, tagName)}`);
     }
 
@@ -526,26 +543,43 @@ const EMPTY_NONE_LINE_RE = /^[-*•]?\s*(?:无|暂无|无待确认项|none|n\/a)
 const CHECKED_ITEM_RE = /^[-*•]\s*\[[xX]\]\s*/;
 const BULLET_ITEM_RE = /^(?:[-*•]|\d+[.)、])\s+\S/;
 const HEADING_VARIANT_MAP: ReadonlyArray<readonly [RegExp, string, string]> = [
-  [/^##\s*(?:目标|需求目标|Goal|Objectives?)\s*$/i, '## 目标', '## Goal'],
-  [/^##\s*(?:范围与约束|约束与不做的事|约束条件|Scope\s*&\s*Constraints|Constraints)\s*$/i, '## 范围与约束', '## Scope & Constraints'],
-  [/^##\s*(?:关键要求|功能要求|核心需求|Key Requirements?|Requirements?)\s*$/i, '## 关键要求', '## Key Requirements'],
+  [/^##\s*(?:目标|任务目标|需求目标|Goal|Objectives?)\s*$/i, '## 目标', '## Goal'],
+  [/^##\s*(?:范围与约束|约束与明确不做项|约束与不做的事|约束条件|Scope\s*&\s*Constraints|Constraints)\s*$/i, '## 范围与约束', '## Scope & Constraints'],
+  [/^##\s*(?:关键要求|已确认的需求与方案|功能要求|核心需求|Key Requirements?|Confirmed Requirements?(?:\s*&\s*Plan)?|Requirements?)\s*$/i, '## 关键要求', '## Key Requirements'],
   [/^##\s*(?:验收标准|验收条件|Acceptance Criteria)\s*$/i, '## 验收标准', '## Acceptance Criteria'],
   [/^##\s*(?:待确认项|待确认|Open Questions?|Pending Confirmations?|To Confirm)\s*$/i, '## 待确认项', '## Open Questions'],
 ];
 
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+
+function updateFenceState(
+  line: string,
+  state: { char: string; len: number } | null,
+): { char: string; len: number } | null {
+  const m = FENCE_OPEN_RE.exec(line);
+  if (!m) return state;
+  const marker = m[1]!;
+  if (!state) return { char: marker[0]!, len: marker.length };
+  if (marker[0] === state.char && marker.length >= state.len && line.trim().slice(marker.length).trim() === '') {
+    return null;
+  }
+  return state;
+}
+
 /** 纯字符偏移定位 `## 待确认项` 章节范围（零 DOM 依赖，跳过代码围栏，保持原串 CRLF/LF 偏移）。 */
 export function findPendingConfirmRange(text: string): { start: number; end: number } | null {
   let pos = 0;
-  let inFence = false;
+  let fence: { char: string; len: number } | null = null;
   let sectionStart = -1;
   while (pos <= text.length) {
     const nl = text.indexOf('\n', pos);
     const rawLineEnd = nl === -1 ? text.length : nl;
     const lineEnd = rawLineEnd > pos && text.charCodeAt(rawLineEnd - 1) === 13 ? rawLineEnd - 1 : rawLineEnd;
     const line = text.slice(pos, lineEnd);
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-    } else if (!inFence) {
+    const nextFence = updateFenceState(line, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
+    } else if (!fence) {
       const trimmed = line.trim();
       if (sectionStart === -1 && PENDING_HEADING_RE.test(trimmed)) {
         sectionStart = pos;
@@ -566,16 +600,17 @@ export function countPendingConfirmItems(text: string): number {
   if (!range) return 0;
   const section = normalized.slice(range.start, range.end);
   const lines = section.split('\n').slice(1);
-  let inFence = false;
+  let fence: { char: string; len: number } | null = null;
   let bulletCount = 0;
   let hasParagraph = false;
   for (const raw of lines) {
-    const trimmed = raw.trim();
-    if (/^```/.test(trimmed)) {
-      inFence = !inFence;
+    const nextFence = updateFenceState(raw, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
       continue;
     }
-    if (inFence || !trimmed || EMPTY_NONE_LINE_RE.test(trimmed)) continue;
+    const trimmed = raw.trim();
+    if (fence || !trimmed || EMPTY_NONE_LINE_RE.test(trimmed)) continue;
     if (CHECKED_ITEM_RE.test(trimmed)) continue;
     if (BULLET_ITEM_RE.test(trimmed)) {
       bulletCount += 1;
@@ -594,29 +629,22 @@ export interface NormalizedDistilledSpec {
   readonly validHeading: boolean;
 }
 
-/** 清洗提炼草稿：剥思考块/外层围栏/开场白、统一二级标题、删空节、压平嵌套并复跑纯净度门槛。 */
-export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): NormalizedDistilledSpec {
-  let s = raw.replace(/\r\n/g, '\n');
-  s = s.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
-  const outerFence = /^```(?:markdown|md)?\s*\n([\s\S]*?)\n```\s*$/i.exec(s);
-  if (outerFence) s = outerFence[1]!.trim();
-
-  const firstH2 = /^##\s+/m.exec(s);
-  if (firstH2 && firstH2.index > 0) {
-    s = s.slice(firstH2.index).trim();
-  }
-
-  const lines = s.split('\n');
+function parseDistilledSections(
+  text: string,
+  lang: SeedLang,
+): Array<{ heading: string; body: string[] }> {
+  const lines = text.split('\n');
   const sections: Array<{ heading: string; body: string[] }> = [];
   let current: { heading: string; body: string[] } | null = null;
-  let inFence = false;
+  let fence: { char: string; len: number } | null = null;
   for (const rawLine of lines) {
-    if (/^\s*```/.test(rawLine)) {
-      inFence = !inFence;
+    const nextFence = updateFenceState(rawLine, fence);
+    if (nextFence !== fence) {
+      fence = nextFence;
       if (current) current.body.push(rawLine);
       continue;
     }
-    if (!inFence && /^##\s+/.test(rawLine.trim())) {
+    if (!fence && /^##\s+/.test(rawLine.trim())) {
       let heading = rawLine.trim();
       for (const [re, zhH, enH] of HEADING_VARIANT_MAP) {
         if (re.test(heading)) {
@@ -630,11 +658,30 @@ export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): Norm
     }
     if (current) {
       // 压平嵌套子项（缩进列表 -> 顶级列表说明行）
-      if (!inFence && /^\s{2,}[-*•]\s+/.test(rawLine)) {
+      if (!fence && /^\s{2,}[-*•]\s+/.test(rawLine)) {
         current.body.push(rawLine.trimStart());
       } else {
         current.body.push(rawLine);
       }
+    }
+  }
+  return sections;
+}
+
+/** 清洗提炼草稿：剥思考块/外层围栏/开场白（围栏感知）、统一二级标题、删空节、压平嵌套并复跑纯净度门槛。 */
+export function normalizeDistilledSpec(raw: string, lang: SeedLang = 'zh'): NormalizedDistilledSpec {
+  let s = raw.replace(/\r\n/g, '\n');
+  s = s.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+  const outerFence = /^(`{3,}|~{3,})(?:markdown|md)?\s*\n([\s\S]*?)\n\1\s*$/i.exec(s);
+  if (outerFence) s = outerFence[2]!.trim();
+
+  // 先做围栏感知扫描：若存在围栏外真 `## ` 标题，则自动忽略开场白与前导代码块内的伪 `## `
+  let sections = parseDistilledSections(s, lang);
+  // 若全文仅被开场白后的整块 markdown 围栏包裹（无围栏外标题），解包该围栏再解析
+  if (sections.length === 0) {
+    const wrappedAfterPreamble = /(?:^|\n)(`{3,}|~{3,})(?:markdown|md)?\s*\n([\s\S]*?)\n\1\s*$/i.exec(s);
+    if (wrappedAfterPreamble) {
+      sections = parseDistilledSections(wrappedAfterPreamble[2]!.trim(), lang);
     }
   }
 

@@ -7,24 +7,14 @@
  *
  * 缓存一致性：
  *   - 组合根创建唯一单例，同时注入 `RaceManager` 与 `RaceControlAppService`；
- *   - `save` / `cloneBundle` / `delete` / `retain` 同步失效或更新对应 `raceId` 的 LRU 条目。
+ *   - 变更经同一 I/O 链串行，删除在首个 await 前失效缓存，代次防止陈旧读写复活条目。
  */
 
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  statSync,
-} from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, extname, join, resolve } from 'node:path';
 import type { RaceAttachmentManifestItem } from '@shared/race';
-import { writeJsonAtomicSync } from '../util/atomicFile';
+import { writeJsonAtomic } from '../util/atomicFile';
 import { log } from '../log/logger';
 
 const SCOPE = 'race.stagedStore';
@@ -71,44 +61,104 @@ function isWithinRealRoot(realRoot: string, realTarget: string): boolean {
   return realTarget.startsWith(`${normRoot}/`) || realTarget.startsWith(`${normRoot}\\`);
 }
 
-function assertNotSymlinkFileWithin(realRootDir: string, filePath: string): void {
-  const lst = lstatSync(filePath);
+async function pathExists(filePath: string): Promise<boolean> {
+  try {
+    await fsp.lstat(filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function assertNotSymlinkFileWithin(realRootDir: string, filePath: string): Promise<void> {
+  const lst = await fsp.lstat(filePath);
   if (lst.isSymbolicLink() || !lst.isFile()) {
     throw new Error('invalid_params: race_attachment_unsafe_path');
   }
-  const realFile = realpathSync(filePath);
+  const realFile = await fsp.realpath(filePath);
   if (!isWithinRealRoot(realRootDir, realFile)) {
     throw new Error('invalid_params: race_attachment_unsafe_path');
   }
 }
 
-function computeFileSha256Sync(filePath: string): string {
-  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+async function computeFileSha256(filePath: string): Promise<string> {
+  return createHash('sha256').update(await fsp.readFile(filePath)).digest('hex');
 }
 
 export class RaceStagedContextStore {
   private readonly cache = new Map<string, RaceStagedBundle>();
+  private readonly cacheGenerations = new Map<string, number>();
+  private readonly generationPins = new Map<string, number>();
+  private generationSeq = 0;
+  private ioChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly dir: string) {}
 
-  private ensureSafeDir(dirPath: string): { realDir: string; created: boolean } {
-    const created = !existsSync(dirPath);
-    if (created) {
-      mkdirSync(dirPath, { recursive: true });
-    }
-    const lst = lstatSync(dirPath);
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      throw new Error('invalid_params: race_attachment_unsafe_path');
-    }
-    return { realDir: realpathSync(dirPath), created };
+  private serializeIo<T>(op: () => Promise<T>): Promise<T> {
+    const next = this.ioChain.then(op, op);
+    this.ioChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
-  private assertExistingSafeDir(dirPath: string, realRootDir?: string): string {
-    const lst = lstatSync(dirPath);
+  whenIdle(): Promise<void> {
+    return this.ioChain;
+  }
+
+  private ensureCacheGeneration(raceId: string): number {
+    const existing = this.cacheGenerations.get(raceId);
+    if (existing !== undefined) return existing;
+    const generation = ++this.generationSeq;
+    this.cacheGenerations.set(raceId, generation);
+    return generation;
+  }
+
+  private bumpCacheGeneration(raceId: string): number {
+    const generation = ++this.generationSeq;
+    this.cacheGenerations.delete(raceId);
+    this.cacheGenerations.set(raceId, generation);
+    return generation;
+  }
+
+  private pinGeneration(raceId: string): void {
+    this.generationPins.set(raceId, (this.generationPins.get(raceId) ?? 0) + 1);
+    this.reclaimCacheGenerations();
+  }
+
+  private unpinGeneration(raceId: string): void {
+    const remaining = (this.generationPins.get(raceId) ?? 1) - 1;
+    if (remaining > 0) this.generationPins.set(raceId, remaining);
+    else this.generationPins.delete(raceId);
+    this.reclaimCacheGenerations();
+  }
+
+  private reclaimCacheGenerations(): void {
+    if (this.cacheGenerations.size <= STAGED_CACHE_MAX) return;
+    for (const raceId of this.cacheGenerations.keys()) {
+      if (this.cacheGenerations.size <= STAGED_CACHE_MAX) break;
+      if (this.cache.has(raceId) || this.generationPins.has(raceId)) continue;
+      this.cacheGenerations.delete(raceId);
+    }
+  }
+
+  private async ensureSafeDir(dirPath: string): Promise<{ realDir: string; created: boolean }> {
+    const created = !(await pathExists(dirPath));
+    if (created) await fsp.mkdir(dirPath, { recursive: true });
+    const lst = await fsp.lstat(dirPath);
     if (lst.isSymbolicLink() || !lst.isDirectory()) {
       throw new Error('invalid_params: race_attachment_unsafe_path');
     }
-    const realDir = realpathSync(dirPath);
+    return { realDir: await fsp.realpath(dirPath), created };
+  }
+
+  private async assertExistingSafeDir(dirPath: string, realRootDir?: string): Promise<string> {
+    const lst = await fsp.lstat(dirPath);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new Error('invalid_params: race_attachment_unsafe_path');
+    }
+    const realDir = await fsp.realpath(dirPath);
     if (realRootDir && !isWithinRealRoot(realRootDir, realDir)) {
       throw new Error('invalid_params: race_attachment_unsafe_path');
     }
@@ -133,78 +183,87 @@ export class RaceStagedContextStore {
   }
 
   /** 投递期安全解析冻结附件路径：强制校验根目录、附件目录与文件均非符号链接且 `realpath` 严格受限。 */
-  resolveSafeAttachmentPath(raceId: string, attFile: string): string | null {
+  async resolveSafeAttachmentPath(raceId: string, attFile: string): Promise<string | null> {
     const candidate = this.resolveAttachmentPath(raceId, attFile);
-    if (!candidate || !existsSync(this.dir) || !existsSync(this.attDir(raceId)) || !existsSync(candidate)) {
+    if (!candidate || !(await pathExists(this.dir)) || !(await pathExists(this.attDir(raceId))) || !(await pathExists(candidate))) {
       return null;
     }
-    const realRoot = this.assertExistingSafeDir(this.dir);
-    const realAttDir = this.assertExistingSafeDir(this.attDir(raceId), realRoot);
-    assertNotSymlinkFileWithin(realAttDir, candidate);
+    const realRoot = await this.assertExistingSafeDir(this.dir);
+    const realAttDir = await this.assertExistingSafeDir(this.attDir(raceId), realRoot);
+    await assertNotSymlinkFileWithin(realAttDir, candidate);
     return candidate;
   }
 
-  private setCache(bundle: RaceStagedBundle): void {
+  private setCache(bundle: RaceStagedBundle, expectedGeneration?: number): void {
+    if (expectedGeneration !== undefined && this.cacheGenerations.get(bundle.raceId) !== expectedGeneration) return;
     this.cache.delete(bundle.raceId);
     if (this.cache.size >= STAGED_CACHE_MAX) {
       const oldest = this.cache.keys().next().value;
       if (oldest !== undefined) this.cache.delete(oldest);
     }
     this.cache.set(bundle.raceId, bundle);
+    this.reclaimCacheGenerations();
   }
 
   invalidate(raceId: string): void {
+    this.bumpCacheGeneration(raceId);
     this.cache.delete(raceId);
+    this.reclaimCacheGenerations();
   }
 
-  /** 将源文件拷贝冻结至 `<root>/<raceId>-att/<attFile>`，返回安全相对文件名。
-   *  写入前对 store 根目录、附件目录及目标路径执行 `lstat` + `realpath` 非符号链接校验；
-   *  注：与操作系统 `copyFileSync` 之间仍存在本机用户可写目录的极短 TOCTOU 边界。 */
-  freezeAttachmentFile(raceId: string, sourceAbsPath: string, seqIndex: number, sha256: string): string {
-    if (!isSafeStagedId(raceId)) throw new Error('invalid_params: raceId');
-    const rootInfo = this.ensureSafeDir(this.dir);
-    const dir = this.attDir(raceId);
-    const attInfo = this.ensureSafeDir(dir);
-    if (!isWithinRealRoot(rootInfo.realDir, attInfo.realDir)) {
-      if (attInfo.created) rmSync(dir, { recursive: true, force: true });
-      throw new Error('invalid_params: race_attachment_unsafe_path');
-    }
-    const ext = sanitizeExtension(sourceAbsPath);
-    const stem = basename(sourceAbsPath, extname(sourceAbsPath))
-      .replace(/[^A-Za-z0-9_-]/g, '_')
-      .slice(0, 24) || 'att';
-    const attFile = `${String(seqIndex).padStart(2, '0')}_${sha256.slice(0, 12)}_${stem}${ext}`;
-    if (!isSafeAttFileName(attFile)) throw new Error('invalid_params: attFile');
-    const dest = join(dir, attFile);
-    try {
-      if (existsSync(dest)) assertNotSymlinkFileWithin(attInfo.realDir, dest);
-      // 拷贝前紧邻复核目标目录未被替换成符号链接
-      this.assertExistingSafeDir(dir, rootInfo.realDir);
-      copyFileSync(sourceAbsPath, dest);
-      assertNotSymlinkFileWithin(attInfo.realDir, dest);
-      return attFile;
-    } catch (err) {
-      if (attInfo.created) {
-        try {
-          rmSync(dir, { recursive: true, force: true });
-        } catch {
-          // best-effort rollback
-        }
+  /** 将源文件拷贝冻结至 `<root>/<raceId>-att/<attFile>`，返回安全相对文件名。 */
+  freezeAttachmentFile(raceId: string, sourceAbsPath: string, seqIndex: number, sha256: string): Promise<string> {
+    return this.serializeIo(async () => {
+      if (!isSafeStagedId(raceId)) throw new Error('invalid_params: raceId');
+      const rootInfo = await this.ensureSafeDir(this.dir);
+      const dir = this.attDir(raceId);
+      const attInfo = await this.ensureSafeDir(dir);
+      if (!isWithinRealRoot(rootInfo.realDir, attInfo.realDir)) {
+        if (attInfo.created) await fsp.rm(dir, { recursive: true, force: true });
+        throw new Error('invalid_params: race_attachment_unsafe_path');
       }
-      throw err;
-    }
+      const ext = sanitizeExtension(sourceAbsPath);
+      const stem = basename(sourceAbsPath, extname(sourceAbsPath))
+        .replace(/[^A-Za-z0-9_-]/g, '_')
+        .slice(0, 24) || 'att';
+      const attFile = `${String(seqIndex).padStart(2, '0')}_${sha256.slice(0, 12)}_${stem}${ext}`;
+      if (!isSafeAttFileName(attFile)) throw new Error('invalid_params: attFile');
+      const dest = join(dir, attFile);
+      try {
+        if (await pathExists(dest)) await assertNotSymlinkFileWithin(attInfo.realDir, dest);
+        await this.assertExistingSafeDir(dir, rootInfo.realDir);
+        await fsp.copyFile(sourceAbsPath, dest);
+        await assertNotSymlinkFileWithin(attInfo.realDir, dest);
+        return attFile;
+      } catch (err) {
+        if (attInfo.created) {
+          try {
+            await fsp.rm(dir, { recursive: true, force: true });
+          } catch {
+            // best-effort rollback
+          }
+        }
+        throw err;
+      }
+    });
   }
 
-  save(bundle: RaceStagedBundle): void {
-    if (!isSafeStagedId(bundle.raceId)) throw new Error('invalid_params: raceId');
-    const rootInfo = this.ensureSafeDir(this.dir);
-    const jsonFile = this.jsonPath(bundle.raceId);
-    if (existsSync(jsonFile)) assertNotSymlinkFileWithin(rootInfo.realDir, jsonFile);
-    writeJsonAtomicSync(jsonFile, bundle);
-    this.setCache(bundle);
+  save(bundle: RaceStagedBundle): Promise<void> {
+    const generation = isSafeStagedId(bundle.raceId) ? this.bumpCacheGeneration(bundle.raceId) : undefined;
+    if (generation !== undefined) this.pinGeneration(bundle.raceId);
+    return this.serializeIo(async () => {
+      if (!isSafeStagedId(bundle.raceId)) throw new Error('invalid_params: raceId');
+      const rootInfo = await this.ensureSafeDir(this.dir);
+      const jsonFile = this.jsonPath(bundle.raceId);
+      if (await pathExists(jsonFile)) await assertNotSymlinkFileWithin(rootInfo.realDir, jsonFile);
+      await writeJsonAtomic(jsonFile, bundle);
+      this.setCache(bundle, generation);
+    }).finally(() => {
+      if (generation !== undefined) this.unpinGeneration(bundle.raceId);
+    });
   }
 
-  readStagedBundle(raceId: string): RaceStagedBundle | undefined {
+  async readStagedBundle(raceId: string): Promise<RaceStagedBundle | undefined> {
     if (!isSafeStagedId(raceId)) return undefined;
     const hit = this.cache.get(raceId);
     if (hit) {
@@ -212,118 +271,126 @@ export class RaceStagedContextStore {
       this.cache.set(raceId, hit);
       return hit;
     }
-    const file = this.jsonPath(raceId);
-    if (!existsSync(file)) return undefined;
+    const generation = this.ensureCacheGeneration(raceId);
+    this.pinGeneration(raceId);
     try {
-      const realRoot = this.assertExistingSafeDir(this.dir);
-      assertNotSymlinkFileWithin(realRoot, file);
-      const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<RaceStagedBundle>;
-      if (!parsed || parsed.version !== 1 || parsed.raceId !== raceId) return undefined;
-      const bundle: RaceStagedBundle = {
-        version: 1,
-        raceId,
-        ...(typeof parsed.stagedContextBlock === 'string' ? { stagedContextBlock: parsed.stagedContextBlock } : {}),
-        ...(typeof parsed.stagedContextHash === 'string' ? { stagedContextHash: parsed.stagedContextHash } : {}),
-        ...(typeof parsed.stagedTurnCount === 'number' ? { stagedTurnCount: parsed.stagedTurnCount } : {}),
-        ...(typeof parsed.launchSupplement === 'string' ? { launchSupplement: parsed.launchSupplement } : {}),
-        ...(typeof parsed.launchSupplementHash === 'string' ? { launchSupplementHash: parsed.launchSupplementHash } : {}),
-        ...(Array.isArray(parsed.attachmentManifest) ? { attachmentManifest: parsed.attachmentManifest } : {}),
-        createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
-      };
-      this.setCache(bundle);
-      return bundle;
-    } catch (err) {
-      log.warn(SCOPE, 'failed to read staged bundle', { raceId }, err instanceof Error ? err : undefined);
-      return undefined;
+      const file = this.jsonPath(raceId);
+      if (!(await pathExists(file))) return undefined;
+      try {
+        const realRoot = await this.assertExistingSafeDir(this.dir);
+        await assertNotSymlinkFileWithin(realRoot, file);
+        const parsed = JSON.parse(await fsp.readFile(file, 'utf8')) as Partial<RaceStagedBundle>;
+        if (!parsed || parsed.version !== 1 || parsed.raceId !== raceId) return undefined;
+        const bundle: RaceStagedBundle = {
+          version: 1,
+          raceId,
+          ...(typeof parsed.stagedContextBlock === 'string' ? { stagedContextBlock: parsed.stagedContextBlock } : {}),
+          ...(typeof parsed.stagedContextHash === 'string' ? { stagedContextHash: parsed.stagedContextHash } : {}),
+          ...(typeof parsed.stagedTurnCount === 'number' ? { stagedTurnCount: parsed.stagedTurnCount } : {}),
+          ...(typeof parsed.launchSupplement === 'string' ? { launchSupplement: parsed.launchSupplement } : {}),
+          ...(typeof parsed.launchSupplementHash === 'string' ? { launchSupplementHash: parsed.launchSupplementHash } : {}),
+          ...(Array.isArray(parsed.attachmentManifest) ? { attachmentManifest: parsed.attachmentManifest } : {}),
+          createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
+        };
+        this.setCache(bundle, generation);
+        return bundle;
+      } catch (err) {
+        log.warn(SCOPE, 'failed to read staged bundle', { raceId }, err instanceof Error ? err : undefined);
+        return undefined;
+      }
+    } finally {
+      this.unpinGeneration(raceId);
     }
   }
 
-  /** 深拷贝原 bundle（JSON + 附件目录）到 `newRaceId`，避免跨场次共享引用被清扫误删。
-   *  任一源附件缺失、为符号链接逃逸或 SHA 不匹配时立即回滚 `newRaceId` 并抛错（绝不静默丢件或错号）。 */
-  cloneBundle(fromBundleRef: string, newRaceId: string): RaceStagedBundle | undefined {
-    if (!isSafeStagedId(fromBundleRef) || !isSafeStagedId(newRaceId)) return undefined;
-    const src = this.readStagedBundle(fromBundleRef);
-    if (!src) return undefined;
-    const copiedManifest: RaceAttachmentManifestItem[] = [];
-    let dstCreated = false;
-    try {
-      if (src.attachmentManifest?.length) {
-        const rootInfo = this.ensureSafeDir(this.dir);
-        const srcAttDir = this.attDir(fromBundleRef);
-        if (!existsSync(srcAttDir)) {
-          throw new Error('invalid_params: race_attachment_missing');
-        }
-        const realSrcAttDir = this.assertExistingSafeDir(srcAttDir, rootInfo.realDir);
-        const dstAttDir = this.attDir(newRaceId);
-        const dstInfo = this.ensureSafeDir(dstAttDir);
-        dstCreated = dstInfo.created;
-        if (!isWithinRealRoot(rootInfo.realDir, dstInfo.realDir)) {
-          throw new Error('invalid_params: race_attachment_unsafe_path');
-        }
-        for (const item of src.attachmentManifest) {
-          const srcFile = this.resolveAttachmentPath(fromBundleRef, item.attFile);
-          const dstFile = this.resolveAttachmentPath(newRaceId, item.attFile);
-          if (!srcFile || !dstFile || !existsSync(srcFile)) {
-            throw new Error('invalid_params: race_attachment_missing');
+  /** 深拷贝原 bundle（JSON + 附件目录）到 `newRaceId`，失败时回滚目标且保留源。 */
+  cloneBundle(fromBundleRef: string, newRaceId: string): Promise<RaceStagedBundle | undefined> {
+    const generation = isSafeStagedId(newRaceId) ? this.bumpCacheGeneration(newRaceId) : undefined;
+    if (generation !== undefined) this.pinGeneration(newRaceId);
+    return this.serializeIo(async () => {
+      if (!isSafeStagedId(fromBundleRef) || !isSafeStagedId(newRaceId)) return undefined;
+      const src = await this.readStagedBundle(fromBundleRef);
+      if (!src) return undefined;
+      const copiedManifest: RaceAttachmentManifestItem[] = [];
+      let dstCreated = false;
+      try {
+        if (src.attachmentManifest?.length) {
+          const rootInfo = await this.ensureSafeDir(this.dir);
+          const srcAttDir = this.attDir(fromBundleRef);
+          if (!(await pathExists(srcAttDir))) throw new Error('invalid_params: race_attachment_missing');
+          const realSrcAttDir = await this.assertExistingSafeDir(srcAttDir, rootInfo.realDir);
+          const dstAttDir = this.attDir(newRaceId);
+          const dstInfo = await this.ensureSafeDir(dstAttDir);
+          dstCreated = dstInfo.created;
+          if (!isWithinRealRoot(rootInfo.realDir, dstInfo.realDir)) {
+            throw new Error('invalid_params: race_attachment_unsafe_path');
           }
-          assertNotSymlinkFileWithin(realSrcAttDir, srcFile);
-          if (existsSync(dstFile)) assertNotSymlinkFileWithin(dstInfo.realDir, dstFile);
-          if (item.sha256 && computeFileSha256Sync(srcFile) !== item.sha256) {
-            throw new Error('invalid_params: race_attachment_missing');
+          for (const item of src.attachmentManifest) {
+            const srcFile = this.resolveAttachmentPath(fromBundleRef, item.attFile);
+            const dstFile = this.resolveAttachmentPath(newRaceId, item.attFile);
+            if (!srcFile || !dstFile || !(await pathExists(srcFile))) {
+              throw new Error('invalid_params: race_attachment_missing');
+            }
+            await assertNotSymlinkFileWithin(realSrcAttDir, srcFile);
+            if (await pathExists(dstFile)) await assertNotSymlinkFileWithin(dstInfo.realDir, dstFile);
+            if (item.sha256 && (await computeFileSha256(srcFile)) !== item.sha256) {
+              throw new Error('invalid_params: race_attachment_missing');
+            }
+            await this.assertExistingSafeDir(srcAttDir, rootInfo.realDir);
+            await this.assertExistingSafeDir(dstAttDir, rootInfo.realDir);
+            await fsp.copyFile(srcFile, dstFile);
+            await assertNotSymlinkFileWithin(dstInfo.realDir, dstFile);
+            copiedManifest.push({ ...item });
           }
-          // 拷贝前紧邻复核源/目标目录未被替换为符号链接
-          this.assertExistingSafeDir(srcAttDir, rootInfo.realDir);
-          this.assertExistingSafeDir(dstAttDir, rootInfo.realDir);
-          copyFileSync(srcFile, dstFile);
-          assertNotSymlinkFileWithin(dstInfo.realDir, dstFile);
-          copiedManifest.push({ ...item });
         }
+        const cloned: RaceStagedBundle = {
+          ...src,
+          version: 1,
+          raceId: newRaceId,
+          ...(copiedManifest.length ? { attachmentManifest: copiedManifest } : { attachmentManifest: undefined }),
+          createdAt: Date.now(),
+        };
+        if (!cloned.attachmentManifest) delete cloned.attachmentManifest;
+        this.cache.delete(newRaceId);
+        const rootInfo = await this.ensureSafeDir(this.dir);
+        const jsonFile = this.jsonPath(newRaceId);
+        if (await pathExists(jsonFile)) await assertNotSymlinkFileWithin(rootInfo.realDir, jsonFile);
+        await writeJsonAtomic(jsonFile, cloned);
+        this.setCache(cloned, generation);
+        return cloned;
+      } catch (err) {
+        if (dstCreated || copiedManifest.length > 0) {
+          this.invalidate(newRaceId);
+          await this.deleteUnlocked(newRaceId);
+        }
+        throw err;
       }
-      const cloned: RaceStagedBundle = {
-        ...src,
-        version: 1,
-        raceId: newRaceId,
-        ...(copiedManifest.length ? { attachmentManifest: copiedManifest } : { attachmentManifest: undefined }),
-        createdAt: Date.now(),
-      };
-      if (!cloned.attachmentManifest) delete cloned.attachmentManifest;
-      this.cache.delete(newRaceId);
-      this.save(cloned);
-      return cloned;
-    } catch (err) {
-      if (dstCreated || copiedManifest.length > 0) {
-        this.delete(newRaceId);
-      }
-      throw err;
-    }
+    }).finally(() => {
+      if (generation !== undefined) this.unpinGeneration(newRaceId);
+    });
   }
 
-  /** 删除指定 `raceId` 的 bundle JSON、残留 tmp 与附件目录，并同步驱逐 LRU 缓存（单项故障隔离 + 根目录非符号链接守卫）。 */
-  delete(raceId: string): void {
-    this.cache.delete(raceId);
-    if (!isSafeStagedId(raceId) || !existsSync(this.dir)) return;
+  private async deleteUnlocked(raceId: string): Promise<void> {
+    if (!isSafeStagedId(raceId) || !(await pathExists(this.dir))) return;
     try {
-      this.assertExistingSafeDir(this.dir);
+      await this.assertExistingSafeDir(this.dir);
     } catch (err) {
       log.warn(SCOPE, 'aborted delete because staged root is unsafe', { raceId }, err instanceof Error ? err : undefined);
       return;
     }
-    const targets = [this.jsonPath(raceId), this.attDir(raceId)];
-    for (const target of targets) {
+    for (const target of [this.jsonPath(raceId), this.attDir(raceId)]) {
       try {
-        if (existsSync(target) || (() => { try { lstatSync(target); return true; } catch { return false; } })()) {
-          rmSync(target, { recursive: true, force: true });
-        }
+        if (await pathExists(target)) await fsp.rm(target, { recursive: true, force: true });
       } catch (err) {
         log.warn(SCOPE, 'failed to remove staged path during delete', { raceId, target }, err instanceof Error ? err : undefined);
       }
     }
-    if (existsSync(this.dir)) {
+    if (await pathExists(this.dir)) {
       try {
-        for (const entry of readdirSync(this.dir)) {
+        for (const entry of await fsp.readdir(this.dir)) {
           if (!entry.startsWith(`${raceId}.json.tmp-`)) continue;
           try {
-            rmSync(join(this.dir, entry), { force: true });
+            await fsp.rm(join(this.dir, entry), { force: true });
           } catch (err) {
             log.warn(SCOPE, 'failed to remove staged tmp during delete', { raceId, entry }, err instanceof Error ? err : undefined);
           }
@@ -334,103 +401,103 @@ export class RaceStagedContextStore {
     }
   }
 
-  /**
-   * 保留集为 `activeRaceIds ∪ liveBundleRefs`；按 `raceId` 聚合后整组清扫过期/孤儿 `.json` 与 `-att` 目录，
-   * 对 `.json.tmp-*` 独立按年龄清扫（含活跃 ID 的超龄残留 tmp），并同步驱逐已删除条目的 LRU 缓存。
-   */
+  /** 删除指定 bundle；缓存在进入 I/O 链之前同步失效。 */
+  delete(raceId: string): Promise<void> {
+    if (isSafeStagedId(raceId)) this.invalidate(raceId);
+    return this.serializeIo(() => this.deleteUnlocked(raceId));
+  }
+
+  /** 按保留集串行清扫过期或孤儿 bundle，后发起的 save/clone 不会被本次快照误删。 */
   retain(
     activeRaceIds: ReadonlySet<string>,
     liveBundleRefs: ReadonlySet<string>,
     opts?: { maxAgeMs?: number; now?: number },
-  ): string[] {
-    if (!existsSync(this.dir)) return [];
-    try {
-      this.assertExistingSafeDir(this.dir);
-    } catch (err) {
-      log.warn(SCOPE, 'aborted retain because staged root is unsafe', {}, err instanceof Error ? err : undefined);
-      return [];
-    }
-    const maxAgeMs = opts?.maxAgeMs;
-    const tmpKeepAgeMs = maxAgeMs ?? 3_600_000;
-    const now = opts?.now ?? Date.now();
-    const removed = new Set<string>();
+  ): Promise<string[]> {
     const keep = new Set<string>([...activeRaceIds, ...liveBundleRefs]);
-    let entries: string[];
-    try {
-      entries = readdirSync(this.dir);
-    } catch {
-      return [];
-    }
-    const grouped = new Map<string, { paths: string[]; tmps: string[] }>();
-    for (const entry of entries) {
-      let id: string | null = null;
-      let isTmp = false;
-      if (entry.endsWith('.json')) {
-        id = entry.slice(0, -'.json'.length);
-      } else if (entry.includes('.json.tmp-')) {
-        id = entry.slice(0, entry.indexOf('.json.tmp-'));
-        isTmp = true;
-      } else if (entry.endsWith('-att')) {
-        id = entry.slice(0, -'-att'.length);
+    return this.serializeIo(async () => {
+      if (!(await pathExists(this.dir))) return [];
+      try {
+        await this.assertExistingSafeDir(this.dir);
+      } catch (err) {
+        log.warn(SCOPE, 'aborted retain because staged root is unsafe', {}, err instanceof Error ? err : undefined);
+        return [];
       }
-      if (!id || !isSafeStagedId(id)) continue;
-      let g = grouped.get(id);
-      if (!g) {
-        g = { paths: [], tmps: [] };
-        grouped.set(id, g);
+      const maxAgeMs = opts?.maxAgeMs;
+      const tmpKeepAgeMs = maxAgeMs ?? 3_600_000;
+      const now = opts?.now ?? Date.now();
+      const removed = new Set<string>();
+      let entries: string[];
+      try {
+        entries = await fsp.readdir(this.dir);
+      } catch {
+        return [];
       }
-      if (isTmp) g.tmps.push(join(this.dir, entry));
-      else g.paths.push(join(this.dir, entry));
-    }
+      const grouped = new Map<string, { paths: string[]; tmps: string[] }>();
+      for (const entry of entries) {
+        let id: string | null = null;
+        let isTmp = false;
+        if (entry.endsWith('.json')) id = entry.slice(0, -'.json'.length);
+        else if (entry.includes('.json.tmp-')) {
+          id = entry.slice(0, entry.indexOf('.json.tmp-'));
+          isTmp = true;
+        } else if (entry.endsWith('-att')) id = entry.slice(0, -'-att'.length);
+        if (!id || !isSafeStagedId(id)) continue;
+        let group = grouped.get(id);
+        if (!group) {
+          group = { paths: [], tmps: [] };
+          grouped.set(id, group);
+        }
+        if (isTmp) group.tmps.push(join(this.dir, entry));
+        else group.paths.push(join(this.dir, entry));
+      }
 
-    for (const [id, g] of grouped) {
-      const kept = keep.has(id);
-      // 独立清扫残留 tmp：非保留集按 maxAgeMs（或立即）清理；保留集仅清理超龄残留。
-      for (const tmpPath of g.tmps) {
-        const ageThreshold = kept ? tmpKeepAgeMs : maxAgeMs;
-        if (ageThreshold !== undefined) {
+      for (const [id, group] of grouped) {
+        const kept = keep.has(id);
+        for (const tmpPath of group.tmps) {
+          const ageThreshold = kept ? tmpKeepAgeMs : maxAgeMs;
+          if (ageThreshold !== undefined) {
+            try {
+              if (now - (await fsp.lstat(tmpPath)).mtimeMs <= ageThreshold) continue;
+            } catch {
+              continue;
+            }
+          }
           try {
-            if (now - lstatSync(tmpPath).mtimeMs <= ageThreshold) continue;
-          } catch {
-            continue;
+            await fsp.rm(tmpPath, { force: true });
+            if (!kept) removed.add(id);
+          } catch (err) {
+            log.warn(SCOPE, 'failed to remove stale staged tmp', { raceId: id, tmpPath }, err instanceof Error ? err : undefined);
           }
         }
-        try {
-          rmSync(tmpPath, { force: true });
-          if (!kept) removed.add(id);
-        } catch (err) {
-          log.warn(SCOPE, 'failed to remove stale staged tmp', { raceId: id, tmpPath }, err instanceof Error ? err : undefined);
+        if (kept || group.paths.length === 0) continue;
+        if (maxAgeMs !== undefined) {
+          let newestMtime = 0;
+          let unreadable = false;
+          for (const target of group.paths) {
+            try {
+              const mtime = (await fsp.lstat(target)).mtimeMs;
+              if (mtime > newestMtime) newestMtime = mtime;
+            } catch {
+              unreadable = true;
+            }
+          }
+          if (unreadable || now - newestMtime <= maxAgeMs) continue;
         }
-      }
-      if (kept || g.paths.length === 0) continue;
-      // 整组判定最新 mtime，避免 JSON 与 -att 半删残缺。
-      if (maxAgeMs !== undefined) {
-        let newestMtime = 0;
-        let unreadable = false;
-        for (const p of g.paths) {
+        let anyDeleted = false;
+        for (const target of group.paths) {
           try {
-            const m = lstatSync(p).mtimeMs;
-            if (m > newestMtime) newestMtime = m;
-          } catch {
-            unreadable = true;
+            await fsp.rm(target, { recursive: true, force: true });
+            anyDeleted = true;
+          } catch (err) {
+            log.warn(SCOPE, 'failed to remove expired staged entry', { raceId: id, path: target }, err instanceof Error ? err : undefined);
           }
         }
-        if (unreadable || now - newestMtime <= maxAgeMs) continue;
-      }
-      let anyDeleted = false;
-      for (const p of g.paths) {
-        try {
-          rmSync(p, { recursive: true, force: true });
-          anyDeleted = true;
-        } catch (err) {
-          log.warn(SCOPE, 'failed to remove expired staged entry', { raceId: id, path: p }, err instanceof Error ? err : undefined);
+        if (anyDeleted) {
+          this.invalidate(id);
+          removed.add(id);
         }
       }
-      if (anyDeleted) {
-        this.cache.delete(id);
-        removed.add(id);
-      }
-    }
-    return [...removed];
+      return [...removed];
+    });
   }
 }

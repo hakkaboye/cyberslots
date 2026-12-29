@@ -588,13 +588,15 @@ export function applyRaceRetryRacer(
         if (g.sessions[racer] !== sessionId) {
           throw roleSessionLostError(racer);
         }
+        const attachments = expectedStage === 'planning' ? await resolvePlanningAttachmentsSafe(ctx.host, g) : undefined;
+        if (!stillOwner() || g.sessions[racer] !== sessionId) return;
         await ctx.runRacerTurn(
           g,
           racer,
           sessionId,
           key,
           ctx.racerStagePrompt(g, racer),
-          expectedStage === 'planning' ? resolvePlanningAttachmentsSafe(ctx.host, g) : undefined,
+          attachments,
           myGen,
         );
         if (!stillOwner()) return;

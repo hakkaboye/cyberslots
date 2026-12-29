@@ -172,6 +172,42 @@ describe('retryRacer — 主阶段链活着时补跑失败只属该选手', () =
     expect(g.error).toBeDefined();
     expect(g.interrupted).toBe(true);
   });
+
+  it.each(['stage', 'session'] as const)('附件解析在途时 %s 变化不得放行旧重试派发', async (supersededBy) => {
+    vi.useFakeTimers();
+    const { host, calls } = makeHost();
+    const attachmentGate = Promise.withResolvers<string | null>();
+    const attachmentRead = Promise.withResolvers<void>();
+    let holdAttachmentRead = false;
+    host.resolveStagedAttachmentPath = () => {
+      if (!holdAttachmentRead) return Promise.resolve('D:/repo/frozen-race-att/01_shot.png');
+      attachmentRead.resolve();
+      return attachmentGate.promise;
+    };
+    const orch = new RaceOrchestrator(host);
+    const g = orch.create({
+      prompt: 'task-with-image',
+      cwd: 'D:/repo',
+      roles: ROLES,
+      stagedBundleRef: 'frozen-race',
+      attachments: ['D:/repo/frozen-race-att/01_shot.png'],
+      attachmentManifest: [
+        { id: 'frozen-race:att:1', index: 1, kind: 'image', source: 'direct', attFile: '01_shot.png', sha256: 'sha' },
+      ],
+      preJudgeMode: 'off',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const callCount = calls.length;
+    holdAttachmentRead = true;
+    orch.retryRacer(g.id, 'racerC');
+    await attachmentRead.promise;
+
+    if (supersededBy === 'stage') g.stage = 'rebuttal';
+    else g.sessions.racerC = 'replacement-session';
+    attachmentGate.resolve('D:/repo/frozen-race-att/01_shot.png');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toHaveLength(callCount);
+  });
 });
 
 describe('eliminateRacer — 链活着时清掉旧错误横幅', () => {

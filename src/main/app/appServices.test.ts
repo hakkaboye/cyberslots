@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { SIDECHAT_GUARD } from '@shared/sidechat';
 import type { RaceGroup } from '@shared/race';
@@ -10,6 +13,7 @@ import { SkillProposalAppService } from './skillProposal';
 import { SubagentRoleAppService } from './subagentRole';
 import { WorkspaceCatalogAppService } from './workspaceCatalog';
 import { WorktreeAppService } from './worktreeApp';
+import { RaceStagedContextStore } from '../race/RaceStagedContextStore';
 
 vi.mock('electron', () => ({
   app: { getPath: () => '/tmp/cyberslots-app-test' },
@@ -574,7 +578,7 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
     ).rejects.toThrow('engine-wide');
   });
 
-  it('RaceControlAppService 集中执行 raceCommandAllowed、readArtifact 与 cancel', () => {
+  it('RaceControlAppService 集中执行 raceCommandAllowed、readArtifact 与 cancel', async () => {
     const group = {
       id: 'r1',
       stage: 'done',
@@ -587,12 +591,16 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       maxRepairRounds: 2,
     } as unknown as RaceGroup;
     const cancel = vi.fn();
+    const tempDir = mkdtempSync(join(tmpdir(), 'cs-app-staged-'));
+    const stagedStore = new RaceStagedContextStore(join(tempDir, 'staged'));
+    await stagedStore.save({ version: 1, raceId: 'r1', stagedContextBlock: 'CACHE-MISS-STAGED', createdAt: 1 });
+    stagedStore.invalidate('r1');
     const svc = new RaceControlAppService({
       race: {
         list: () => [group],
         get: (id) => (id === 'r1' ? group : null),
         allocateRaceId: () => 'r-alloc-1',
-        readStagedContext: () => '',
+        readStagedContext: async () => (await stagedStore.readStagedBundle('r1'))?.stagedContextBlock ?? '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),
@@ -621,10 +629,12 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
       },
     });
 
-    expect(svc.readArtifact('r1', 'finalPlan')).toEqual({ kind: 'finalPlan', text: 'FINAL' });
+    await expect(svc.readArtifact('r1', 'finalPlan')).resolves.toEqual({ kind: 'finalPlan', text: 'FINAL' });
+    await expect(svc.readArtifact('r1', 'stagedContext')).resolves.toEqual({ kind: 'stagedContext', text: 'CACHE-MISS-STAGED' });
     expect(() => svc.deliver('r1', 'merge' as never)).toThrow('race_invalid_state');
     svc.cancel('r1');
     expect(cancel).toHaveBeenCalledWith('r1');
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   it('RaceControlAppService.steerRole 在异步附件落盘期间 stage 漂移时拒绝投递并抛 4009', async () => {
@@ -644,7 +654,7 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
         list: () => [group],
         get: (id) => (id === 'r-drift' ? group : null),
         allocateRaceId: () => 'r-alloc-drift',
-        readStagedContext: () => '',
+        readStagedContext: async () => '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),
@@ -754,7 +764,7 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
         list: () => [group],
         get: (id) => (id === 'r-pj-1' ? group : null),
         allocateRaceId: () => 'r-alloc-pj',
-        readStagedContext: () => '',
+        readStagedContext: async () => '',
         create: vi.fn(),
         adopt: vi.fn(),
         revise: vi.fn(),

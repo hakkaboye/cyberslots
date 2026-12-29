@@ -173,7 +173,8 @@ export async function runRacePlanningStage(
   ctx.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
   const myGen = ctx.generationOf(g.id);
   const racers = ctx.racersOf(g);
-  const safeAttachments = resolvePlanningAttachmentsSafe(ctx.host, g);
+  const safeAttachments = await resolvePlanningAttachmentsSafe(ctx.host, g);
+  if (ctx.stale(g, myGen) || g.stage !== 'planning') return;
   const failures = await settleRaceRacerTurns(
     racers.map((r) => runRaceRacerLane(ctx, g, r, 'planning', ctx.planKeyOf(r), continuePromptText, safeAttachments, myGen)),
   );

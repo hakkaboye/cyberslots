@@ -9,7 +9,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { basename, dirname, extname, normalize, resolve } from 'node:path';
 import type {
   PreparedRaceCreateRequest,
@@ -95,10 +95,10 @@ export function computeAuditSpecHash(
  * 任一缺失、未登记或越界立即抛 `invalid_params: race_attachment_missing`（绝不发送残缺子集）。
  * 快照原生携带的非 sidecar 路径原样透传，避免双发或破坏旧测试。
  */
-export function resolvePlanningAttachmentsSafe(
-  host: { resolveStagedAttachmentPath?(raceId: string, attFile: string): string | null },
+export async function resolvePlanningAttachmentsSafe(
+  host: { resolveStagedAttachmentPath?(raceId: string, attFile: string): Promise<string | null> },
   g: Pick<RaceGroup, 'id' | 'stagedBundleRef' | 'attachments' | 'attachmentManifest'>,
-): string[] | undefined {
+): Promise<string[] | undefined> {
   const rawList = g.attachments;
   if (!rawList?.length) return undefined;
   const manifest = g.attachmentManifest;
@@ -121,7 +121,7 @@ export function resolvePlanningAttachmentsSafe(
     if (!item) {
       throw new Error('invalid_params: race_attachment_missing');
     }
-    const safe = host.resolveStagedAttachmentPath(bundleRef, item.attFile);
+    const safe = await host.resolveStagedAttachmentPath(bundleRef, item.attFile);
     if (!safe) {
       throw new Error('invalid_params: race_attachment_missing');
     }
@@ -139,19 +139,19 @@ function normalizePathKey(filePath: string): string {
   return normalize(resolve(filePath)).replace(/\\/g, '/').toLowerCase();
 }
 
-function computeFileSha256(absPath: string): string {
-  const buf = readFileSync(absPath);
-  return createHash('sha256').update(buf).digest('hex');
+async function computeFileSha256(absPath: string): Promise<string> {
+  return createHash('sha256').update(await fsp.readFile(absPath)).digest('hex');
 }
 
-function assertFileReadable(absPath: string): string {
-  if (!absPath || !existsSync(absPath)) {
+async function assertFileReadable(absPath: string): Promise<string> {
+  if (!absPath) throw new Error('invalid_params: race_attachment_missing');
+  let st;
+  try {
+    st = await fsp.stat(absPath);
+  } catch {
     throw new Error('invalid_params: race_attachment_missing');
   }
-  const st = statSync(absPath);
-  if (!st.isFile()) {
-    throw new Error('invalid_params: race_attachment_missing');
-  }
+  if (!st.isFile()) throw new Error('invalid_params: race_attachment_missing');
   return computeFileSha256(absPath);
 }
 
@@ -197,10 +197,10 @@ export async function collectHostChangeClue(
   return { clue: lines.join('\n'), fileCount: filtered.length, ready: !recoveryFailed };
 }
 
-function collectSnapshotAttachmentKeys(
+async function collectSnapshotAttachmentKeys(
   rawMessages: readonly UnifiedMessage[],
   recipe: RaceContextRecipe | undefined,
-): { pathKeys: Set<string>; shaKeys: Set<string>; imageShaKeys: Set<string> } {
+): Promise<{ pathKeys: Set<string>; shaKeys: Set<string>; imageShaKeys: Set<string> }> {
   const pathKeys = new Set<string>();
   const shaKeys = new Set<string>();
   const imageShaKeys = new Set<string>();
@@ -213,16 +213,14 @@ function collectSnapshotAttachmentKeys(
     for (const p of m.attachments ?? []) {
       const kind = classifyAttachmentKind(p);
       pathKeys.add(normalizePathKey(p));
-      if (existsSync(p)) {
-        try {
-          if (statSync(p).isFile()) {
-            const sha = computeFileSha256(p);
-            shaKeys.add(sha);
-            if (kind === 'image') imageShaKeys.add(sha);
-          }
-        } catch {
-          // 缺失校验在主清单构建中统一报错
+      try {
+        if ((await fsp.stat(p)).isFile()) {
+          const sha = await computeFileSha256(p);
+          shaKeys.add(sha);
+          if (kind === 'image') imageShaKeys.add(sha);
         }
+      } catch {
+        // 缺失校验在主清单构建中统一报错
       }
     }
   }
@@ -322,7 +320,7 @@ export async function buildAndFreezeStagedInputs(
         });
       }
     }
-    clonedBundle = stagedStore.cloneBundle(cloneRef, preparedId);
+    clonedBundle = await stagedStore.cloneBundle(cloneRef, preparedId);
     if (!clonedBundle) {
       throw new Error('invalid_params: clone source bundle not found');
     }
@@ -381,13 +379,13 @@ export async function buildAndFreezeStagedInputs(
     imageIndicesByTurn.set(sourceTurnId, list);
   };
 
-  const pushFrozenItem = (
+  const pushFrozenItem = async (
     absPath: string,
     source: 'inherited' | 'direct',
     sourceTurnId?: string,
-  ): void => {
+  ): Promise<void> => {
     const pk = normalizePathKey(absPath);
-    const sha256 = assertFileReadable(absPath);
+    const sha256 = await assertFileReadable(absPath);
     if (seenShaKeys.has(sha256)) {
       const existingImgIdx = shaToImageIndex.get(sha256);
       if (existingImgIdx !== undefined) {
@@ -398,7 +396,7 @@ export async function buildAndFreezeStagedInputs(
     }
     if (seenPathKeys.has(pk)) return;
     const kind = classifyAttachmentKind(absPath);
-    const attFile = stagedStore.freezeAttachmentFile(preparedId, absPath, nextSeq, sha256);
+    const attFile = await stagedStore.freezeAttachmentFile(preparedId, absPath, nextSeq, sha256);
     const index = kind === 'image' ? nextImgIndex++ : nextSeq;
     const item: RaceAttachmentManifestItem = {
       id: `${preparedId}:att:${nextSeq}`,
@@ -426,10 +424,8 @@ export async function buildAndFreezeStagedInputs(
   if (clonedBundle?.attachmentManifest?.length) {
     hasManifestWork = true;
     for (const prev of clonedBundle.attachmentManifest) {
-      const resolved = stagedStore.resolveAttachmentPath(preparedId, prev.attFile);
-      if (!resolved || !existsSync(resolved)) {
-        throw new Error('invalid_params: race_attachment_missing');
-      }
+      const resolved = await stagedStore.resolveSafeAttachmentPath(preparedId, prev.attFile);
+      if (!resolved) throw new Error('invalid_params: race_attachment_missing');
       if (seenShaKeys.has(prev.sha256)) continue;
       seenShaKeys.add(prev.sha256);
       const item: RaceAttachmentManifestItem = {
@@ -463,7 +459,7 @@ export async function buildAndFreezeStagedInputs(
       if (m.kind !== 'user' || !wanted.has(m.id)) continue;
       if (!m.attachments?.length) continue;
       for (const att of m.attachments) {
-        pushFrozenItem(att, 'inherited', m.id);
+        await pushFrozenItem(att, 'inherited', m.id);
       }
     }
   }
@@ -472,14 +468,14 @@ export async function buildAndFreezeStagedInputs(
   if (req.attachments?.length) {
     hasManifestWork = true;
     for (const att of req.attachments) {
-      pushFrozenItem(att, 'direct');
+      await pushFrozenItem(att, 'direct');
     }
   }
 
   // 规划模式 conversation 快照：按路径 + SHA-256 去重，避免重复发送，同时回填未入快照的全部类型（图+文档）附件
   const snapshotKeys =
     spec.participatesInPlanning && effectiveRecipe?.mode === 'conversation'
-      ? collectSnapshotAttachmentKeys(rawMessages, effectiveRecipe)
+      ? await collectSnapshotAttachmentKeys(rawMessages, effectiveRecipe)
       : { pathKeys: new Set<string>(), shaKeys: new Set<string>(), imageShaKeys: new Set<string>() };
 
   // 统计快照内未被 manifest 覆盖的图片数（仅计图片，确保文档不占图片配额）
@@ -626,9 +622,9 @@ export async function buildAndFreezeStagedInputs(
       ...(manifest.length > 0 ? { attachmentManifest: manifest } : {}),
       createdAt: Date.now(),
     };
-    stagedStore.save(bundle);
+    await stagedStore.save(bundle);
   } else if (clonedBundle) {
-    stagedStore.delete(preparedId);
+    await stagedStore.delete(preparedId);
   }
 
   // 11. 规划模式回填全部未随规划快照原生携带的冻结附件绝对路径（图片 + 文档均完整回填）
@@ -642,13 +638,17 @@ export async function buildAndFreezeStagedInputs(
       const inSnapshotByPath = snapshotKeys.pathKeys.has(normalizePathKey(abs));
       if (inSnapshotBySha || inSnapshotByPath) continue;
       if (item.source === 'direct' && req.attachments?.some((orig) => snapshotKeys.pathKeys.has(normalizePathKey(orig)))) {
-        const matchOrig = req.attachments.find((orig) => {
+        let matchOrig: string | undefined;
+        for (const orig of req.attachments) {
           try {
-            return existsSync(orig) && computeFileSha256(orig) === item.sha256;
+            if ((await computeFileSha256(orig)) === item.sha256) {
+              matchOrig = orig;
+              break;
+            }
           } catch {
-            return false;
+            // Try the next original attachment.
           }
-        });
+        }
         if (matchOrig && snapshotKeys.pathKeys.has(normalizePathKey(matchOrig))) continue;
       }
       backfilled.push(abs);

@@ -243,10 +243,13 @@ export class RaceManager implements RaceSessionHost {
       }
       const liveBundleRefs = new Set(
         persisted
+          .filter((g) => retained.has(g.id))
           .map((g) => g.stagedBundleRef)
           .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0),
       );
-      this.stagedStore.retain(retained, liveBundleRefs, { maxAgeMs: RACE_SNAPSHOT_RETAIN_MS, now });
+      void this.stagedStore.retain(retained, liveBundleRefs, { maxAgeMs: RACE_SNAPSHOT_RETAIN_MS, now }).catch((err) => {
+        log.warn('race.stagedStore', 'startup staged retention failed', {}, err instanceof Error ? err : undefined);
+      });
     }
     this.orchestrator = new RaceOrchestrator(this, persisted, options);
     for (const g of persisted) {
@@ -319,20 +322,24 @@ export class RaceManager implements RaceSessionHost {
     return this.nextId();
   }
 
+  whenStagedIoIdle(): Promise<void> {
+    return this.stagedStore.whenIdle();
+  }
+
   /** 读取分阶段 sidecar bundle 的完整载荷（`RaceSessionHost` 实现）。 */
-  readStagedBundle(raceId: string): RaceStagedBundle | undefined {
+  readStagedBundle(raceId: string): Promise<RaceStagedBundle | undefined> {
     const g = this.orchestrator.get(raceId);
     const key = g?.stagedBundleRef ?? raceId;
     return this.stagedStore.readStagedBundle(key);
   }
 
   /** 读取 `stagedContext` 产物正文（`RaceControlPort` 公开入口）。 */
-  readStagedContext(raceId: string): string {
-    return this.readStagedBundle(raceId)?.stagedContextBlock ?? '';
+  async readStagedContext(raceId: string): Promise<string> {
+    return (await this.readStagedBundle(raceId))?.stagedContextBlock ?? '';
   }
 
   /** 安全解析冻结附件磁盘绝对路径（`RaceSessionHost` 实现，强制非符号链接与 realpath 校验）。 */
-  resolveStagedAttachmentPath(raceId: string, attFile: string): string | null {
+  resolveStagedAttachmentPath(raceId: string, attFile: string): Promise<string | null> {
     return this.stagedStore.resolveSafeAttachmentPath(raceId, attFile);
   }
 

@@ -23,11 +23,14 @@ import type {
   RaceSteeringDelivery,
   RaceUpdateRoleOptions,
 } from '@shared/race';
-import { participatingRoles } from '@shared/race';
+import { isRaceWorkflowMode, participatingRoles } from '@shared/race';
+import { isCustomAcpEngine } from '@shared/engines';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { activeAuditorRoles, isAuditorRole, isSteerableRole } from '@shared/raceAuditRoles';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { RACE_OVERRIDE_BLOCKED_BY_REPAIR, raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import type { RemoteRaceArtifactKind } from '@shared/remote';
+import type { RaceDistillJobSnapshot, RaceDistillStartRequest } from '@shared/raceDistill';
 import { normalizeEngineId, type EngineId, type SteerCancelResult } from '@shared/types';
 import { log } from '../log/logger';
 import type { RaceManager } from '../race/RaceManager';
@@ -58,7 +61,14 @@ export const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = [
 ];
 
 export interface RaceStagedContextStorePort {
-  delete(raceId: string): void;
+  delete(raceId: string): Promise<void>;
+}
+
+/** 通道 A 异步需求提炼端口（由 SpecDistillService 实现，组合根注入）。 */
+export interface RaceDistillPort {
+  start(req: RaceDistillStartRequest): Promise<{ taskId: string }>;
+  cancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
+  get(hostSessionId: string): RaceDistillJobSnapshot | null;
 }
 
 export type RaceControlPort = Pick<
@@ -104,9 +114,11 @@ export interface RaceControlAppDeps {
   };
   trust?: RaceControlTrustPort;
   /** V1 分阶段需求预处理与宿主存活校验端口（只读可选子集，兼容既有单测 fake）。 */
-  sessions?: Pick<SessionQueryPort, 'hasSession' | 'isArchived'>;
+  sessions?: Pick<SessionQueryPort, 'hasSession' | 'isArchived'> & Partial<Pick<SessionQueryPort, 'metaOf'>>;
   /** V1 组合根共享单例 sidecar bundle 存储端口（与 RaceManager 同实例，D6 零值边）。 */
   stagedStore?: RaceStagedContextStorePort;
+  /** V2 通道 A 异步需求提炼端口（由 SpecDistillService 实现，D6 零值边）。 */
+  distill?: RaceDistillPort;
   handoff?: {
     sessions: RaceHandoffSessionPort;
     dispatch: RaceHandoffDispatchPort;
@@ -297,7 +309,7 @@ export class RaceControlAppService {
       // 幂等 continuation 返回旧场时，立即清理本次新预建的 sidecar 避免孤儿堆积。
       if (preparedId && created.id !== preparedId && store) {
         try {
-          store.delete(preparedId);
+          await store.delete(preparedId);
         } catch (delErr) {
           log.warn(SCOPE, 'failed to clean unused staged bundle after idempotent create', { preparedId, existingId: created.id }, delErr instanceof Error ? delErr : undefined);
         }
@@ -306,7 +318,7 @@ export class RaceControlAppService {
     } catch (err) {
       if (preparedId && store) {
         try {
-          store.delete(preparedId);
+          await store.delete(preparedId);
         } catch (delErr) {
           log.warn(SCOPE, 'failed to rollback staged bundle after create failure', { preparedId }, delErr instanceof Error ? delErr : undefined);
         }
@@ -642,11 +654,11 @@ export class RaceControlAppService {
     race.revokeAdopt(raceId);
   }
 
-  readArtifact(
+  async readArtifact(
     raceId: string,
     kind: string,
     opts?: { subRole?: string; round?: number },
-  ): { kind: RemoteRaceArtifactKind; subRole?: AuditorRole; round?: number; text: string } {
+  ): Promise<{ kind: RemoteRaceArtifactKind; subRole?: AuditorRole; round?: number; text: string }> {
     if (!(RACE_ARTIFACT_KINDS as readonly string[]).includes(kind)) {
       throw new AppCodedError('invalid-params', 'invalid_params: kind');
     }
@@ -666,7 +678,7 @@ export class RaceControlAppService {
     }
     const group = this.requireGroup(raceId);
     const k = kind as RemoteRaceArtifactKind;
-    const stagedContextBody = k === 'stagedContext' ? this.requireRace().readStagedContext(raceId) : undefined;
+    const stagedContextBody = k === 'stagedContext' ? await this.requireRace().readStagedContext(raceId) : undefined;
     return {
       kind: k,
       ...(subRole ? { subRole } : {}),
@@ -790,5 +802,110 @@ export class RaceControlAppService {
     const id = steerId.trim();
     if (!id) throw new AppCodedError('invalid-params', 'invalid_params: steerId');
     return race.dismissSteering(raceId, role, id);
+  }
+
+  async distillStart(req: RaceDistillStartRequest): Promise<{ taskId: string }> {
+    const distill = this.deps.distill;
+    if (!distill) throw new AppCodedError('internal', 'race_distill_unavailable');
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      throw new AppCodedError('invalid-params', 'invalid_params: request');
+    }
+    const hostId = typeof req.hostSessionId === 'string' ? req.hostSessionId.trim() : '';
+    if (!hostId || hostId.length > 200) {
+      throw new AppCodedError('invalid-params', 'invalid_params: hostSessionId');
+    }
+    if (!isRaceWorkflowMode(req.mode)) {
+      throw new AppCodedError('invalid-params', 'invalid_params: mode');
+    }
+    const launchRunId = typeof req.launchRunId === 'string' ? req.launchRunId.trim() : '';
+    if (!launchRunId || launchRunId.length > 128) {
+      throw new AppCodedError('invalid-params', 'invalid_params: launchRunId');
+    }
+    const checkOptStr = (val: unknown, name: string, maxLen: number): string | undefined => {
+      if (val === undefined) return undefined;
+      if (typeof val !== 'string' || val.length > maxLen) {
+        throw new AppCodedError('invalid-params', `invalid_params: ${name}`);
+      }
+      return val;
+    };
+    const contextRecipe = checkOptStr(req.contextRecipe, 'contextRecipe', 256_000);
+    if (contextRecipe !== undefined && contextRecipe.trim()) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(contextRecipe);
+      } catch {
+        throw new AppCodedError('invalid-params', 'invalid_params: contextRecipe');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new AppCodedError('invalid-params', 'invalid_params: contextRecipe');
+      }
+    }
+    const userPrefix = checkOptStr(req.userPrefix, 'userPrefix', 64_000);
+    const previousDraft = checkOptStr(req.previousDraft, 'previousDraft', 128_000);
+    const userEdits = checkOptStr(req.userEdits, 'userEdits', 128_000);
+    const modelId = checkOptStr(req.modelId, 'modelId', 200);
+    const effort = checkOptStr(req.effort, 'effort', 64);
+
+    let engine: EngineId | undefined;
+    if (req.engine !== undefined) {
+      const normalized = typeof req.engine === 'string' ? normalizeEngineId(req.engine) : undefined;
+      if (!normalized) throw new AppCodedError('invalid-params', 'invalid_params: engine');
+      engine = normalized;
+    }
+
+    if (this.deps.sessions) {
+      const meta = this.deps.sessions.metaOf?.(hostId);
+      if (
+        !this.deps.sessions.hasSession(hostId) ||
+        this.deps.sessions.isArchived(hostId) ||
+        (meta && (isHiddenDerivedSession(meta) || meta.sidechat))
+      ) {
+        throw new AppCodedError('not-found', 'host_session_unavailable');
+      }
+      const effectiveEngine = engine ?? meta?.engine;
+      if (effectiveEngine && isCustomAcpEngine(effectiveEngine)) {
+        throw new AppCodedError('invalid-params', 'spec_distill_unsupported_engine');
+      }
+    } else if (engine && isCustomAcpEngine(engine)) {
+      throw new AppCodedError('invalid-params', 'spec_distill_unsupported_engine');
+    }
+
+    return distill.start({
+      hostSessionId: hostId,
+      mode: req.mode,
+      launchRunId,
+      ...(contextRecipe !== undefined ? { contextRecipe } : {}),
+      ...(userPrefix !== undefined ? { userPrefix } : {}),
+      ...(previousDraft !== undefined ? { previousDraft } : {}),
+      ...(userEdits !== undefined ? { userEdits } : {}),
+      ...(engine !== undefined ? { engine } : {}),
+      ...(modelId !== undefined ? { modelId } : {}),
+      ...(effort !== undefined ? { effort } : {}),
+    });
+  }
+
+  async distillCancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }> {
+    const distill = this.deps.distill;
+    if (!distill) throw new AppCodedError('internal', 'race_distill_unavailable');
+    const hostId = typeof hostSessionId === 'string' ? hostSessionId.trim() : '';
+    if (!hostId || hostId.length > 200) {
+      throw new AppCodedError('invalid-params', 'invalid_params: hostSessionId');
+    }
+    let cleanTaskId: string | undefined;
+    if (taskId !== undefined) {
+      if (typeof taskId !== 'string' || !taskId.trim() || taskId.length > 200) {
+        throw new AppCodedError('invalid-params', 'invalid_params: taskId');
+      }
+      cleanTaskId = taskId.trim();
+    }
+    return distill.cancel(hostId, cleanTaskId);
+  }
+
+  distillGet(hostSessionId: string): RaceDistillJobSnapshot | null {
+    const distill = this.deps.distill;
+    if (!distill) return null;
+    const hostId = typeof hostSessionId === 'string' ? hostSessionId.trim() : '';
+    if (!hostId || hostId.length > 200) return null;
+    return distill.get(hostId);
   }
 }

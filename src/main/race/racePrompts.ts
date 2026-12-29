@@ -721,7 +721,7 @@ export function auditPrompt(
     lines.push('', isEn ? '[Additional Requirement Supplement]' : '【需求补充说明】', opts.supplement.trim());
   }
   appendStagedReferenceBlock(lines, opts?.stagedContextBlock, isEn);
-  if (opts?.hostChangeClue?.trim()) {
+  if ((opts?.repairRound ?? 0) === 0 && opts?.hostChangeClue?.trim()) {
     lines.push(
       '',
       isEn

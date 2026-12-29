@@ -170,8 +170,11 @@ function makeRaceRpc() {
     createdAt: 1,
     updatedAt: 1,
   };
+  const hostMeta = { ...metaOf('codex'), id: 'sess-1', title: 'Host' };
   const sessions = {
-    list: vi.fn(() => [{ ...metaOf('codex'), id: 'sess-1', title: 'Host' }]),
+    list: vi.fn(() => [hostMeta]),
+    hasSession: vi.fn((sessionId: string) => sessionId === hostMeta.id),
+    isArchived: vi.fn((sessionId: string) => sessionId === hostMeta.id && Boolean(hostMeta.archived)),
     getMessages: vi.fn(() => []),
   };
   const rpc = new RpcHandler({

@@ -19,6 +19,7 @@ import {
   toSelectionArtifactKind,
 } from '@shared/selectionChips';
 import { generateTitle } from '../titleGen';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { isRemoteVisible, type RemoteMessageBody, type RemoteRaceArtifactKind, type RemoteSyncEnvelopeMeta } from '@shared/remote';
 import type { RemoteSyncLane } from '@shared/remoteSync';
 import type { SettingsStore } from '../config/settings';
@@ -138,15 +139,19 @@ export function requireRemoteSession(sessions: SessionManager, sessionId: unknow
 export function requireRemoteSessionOrSidechat(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || m.archived || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
+  if (!m || m.archived || m.raceId || isHiddenDerivedSession(m) || isCustomAcpEngine(m.engine)) {
+    throw new RemoteError(4004, 'session not found');
+  }
   return m;
 }
 
-/** 会话守卫（sidechat + 归档放行版）：读历史/图片/运行时等只读投影用；race / custom-acp 仍拒绝。 */
+/** 会话守卫（sidechat + 归档放行版）：读历史/图片/运行时等只读投影用；race / 隐藏派生 / custom-acp 仍拒绝。 */
 export function requireRemoteSessionOrSidechatAllowArchived(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
+  if (!m || m.raceId || isHiddenDerivedSession(m) || isCustomAcpEngine(m.engine)) {
+    throw new RemoteError(4004, 'session not found');
+  }
   return m;
 }
 
@@ -154,7 +159,9 @@ export function requireRemoteSessionOrSidechatAllowArchived(sessions: SessionMan
 export function requireArchivedRemoteSession(sessions: SessionManager, sessionId: unknown): SessionMeta {
   if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
   const m = sessions.list().find((s) => s.id === sessionId);
-  if (!m || !m.archived || m.sidechat || m.raceId || isCustomAcpEngine(m.engine)) throw new RemoteError(4004, 'session not found');
+  if (!m || !m.archived || m.sidechat || m.raceId || isHiddenDerivedSession(m) || isCustomAcpEngine(m.engine)) {
+    throw new RemoteError(4004, 'session not found');
+  }
   return m;
 }
 
@@ -468,16 +475,17 @@ export function ingestXAgentDispatch(
  *  放行 race_artifact / annotation / TerminalSelection / CodeSelection，约束总数 ≤ MAX_FILE_ATTACHMENTS、
  *  正文 ≤ MAX_SEND_TEXT_CHARS；CodeSelection 强制校验工作区边界，annotation 剥离客户端传入的本地附件路径；
  *  race_artifact 缺正文时尝试从当前赛马权威群组读取兜底。 */
-export function ingestSelections(
+export async function ingestSelections(
   deps: RpcDeps,
   raw: unknown,
   meta?: SessionMeta | readonly SessionMeta[],
-): ChatSelection[] {
+): Promise<ChatSelection[]> {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: selections');
   if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many selections');
   const validKinds = RACE_ARTIFACT_KINDS as readonly string[];
-  return raw.map((item) => {
+  const selections: ChatSelection[] = [];
+  const parseSelection = async (item: unknown): Promise<ChatSelection> => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new RemoteError(-32602, 'invalid_params: selections[]');
     }
@@ -505,7 +513,7 @@ export function ingestSelections(
         const group = deps.race?.get(raceId);
         const mappedKind = fromSelectionArtifactKind(artifactKind);
         if (group) {
-          const stagedContextBody = mappedKind === 'stagedContext' ? deps.race?.readStagedContext(raceId) : undefined;
+          const stagedContextBody = mappedKind === 'stagedContext' ? await deps.race?.readStagedContext(raceId) : undefined;
           text = readRaceArtifactBody(group, mappedKind, { stagedContextBody });
         }
       }
@@ -609,5 +617,7 @@ export function ingestSelections(
       };
     }
     throw new RemoteError(-32602, 'invalid_params: selections[].kind');
-  });
+  };
+  for (const item of raw) selections.push(await parseSelection(item));
+  return selections;
 }

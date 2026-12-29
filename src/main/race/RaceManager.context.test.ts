@@ -1,21 +1,31 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, promises as fsp, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 const dirs: string[] = [];
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 vi.mock('electron', () => ({ app: { getPath: () => state.dir }, BrowserWindow: class {}, powerMonitor: { on: () => undefined }, safeStorage: { isEncryptionAvailable: () => false } }));
 vi.mock('../log/logger', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
+vi.mock('../util/atomicFile', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../util/atomicFile')>();
+  return { ...actual, writeJsonAtomic: vi.fn(actual.writeJsonAtomic) };
+});
 
 import { RaceManager } from './RaceManager';
+import { RaceStagedContextStore } from './RaceStagedContextStore';
+import { log } from '../log/logger';
+import { writeJsonAtomic } from '../util/atomicFile';
 import { RaceNotDeliveredError, shouldRetryTurnError } from './raceChainError';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { UnifiedMessage } from '@shared/types';
 
-function setup(prepareDir?: (dir: string) => void, reuseDir = false, hostAlive = false) {
+function setup(prepareDir?: (dir: string) => void, reuseDir = false, hostAlive = false, stagedStore?: RaceStagedContextStore) {
   if (!reuseDir) {
     state.dir = mkdtempSync(join(tmpdir(), 'race-manager-context-'));
     dirs.push(state.dir);
@@ -52,7 +62,7 @@ function setup(prepareDir?: (dir: string) => void, reuseDir = false, hostAlive =
     linkRaceRoleFamilies: () => undefined,
     setRaceLookup: () => undefined,
   };
-  const manager = new RaceManager(sessions as never, { get: () => ({ race: { roles: {} } }) } as never);
+  const manager = new RaceManager(sessions as never, { get: () => ({ race: { roles: {} } }) } as never, { stagedStore });
   return { manager, created, prepared, snapshotTitles, hostMessages: sessions.getMessages, rawMessages: sessions.getMessages, announceUser: sessions.announceUser, promptMock: sessions.prompt };
 }
 const roles = {
@@ -203,6 +213,100 @@ describe('RaceManager · 冻结历史接线', () => {
     writeFileSync(file, JSON.stringify(data));
     setup(undefined, true);
     expect(existsSync(join(state.dir, 'raceContext', `${group.id}.json`))).toBe(false);
+  });
+
+  it('startup staged retention waits for in-flight saves and only preserves refs used by retained races', async () => {
+    state.dir = mkdtempSync(join(tmpdir(), 'race-manager-context-'));
+    dirs.push(state.dir);
+    const stagedDir = join(state.dir, 'race-staged');
+    const stagedStore = new RaceStagedContextStore(stagedDir);
+    const { manager } = setup(undefined, true, true, stagedStore);
+    const expired = manager.create({ prompt: 'expired', cwd: '/work', roles, stagedBundleRef: 'expired-bundle' });
+    const retained = manager.create({ prompt: 'retained', cwd: '/work', roles, stagedBundleRef: 'shared-bundle' });
+    const sharedExpired = manager.create({ prompt: 'shared-expired', cwd: '/work', roles, stagedBundleRef: 'shared-bundle' });
+    for (const race of [expired, retained, sharedExpired]) manager.cancel(race.id);
+    const file = join(state.dir, 'races.json');
+    const data = JSON.parse(readFileSync(file, 'utf8')) as { races: Array<Record<string, unknown>> };
+    const oldUpdatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    data.races = data.races.map((race) => ({
+      ...race,
+      ...(race.id === retained.id ? { stage: 'planning', updatedAt: Date.now() } : { stage: 'done', updatedAt: oldUpdatedAt }),
+    }));
+    expect(sharedExpired.stagedBundleRef).toBe('shared-bundle');
+    expect(expired.stagedBundleRef).toBe('expired-bundle');
+    writeFileSync(file, JSON.stringify(data));
+
+    const writeGate = Promise.withResolvers<void>();
+    const writeStarted = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const actualWrite = vi.mocked(writeJsonAtomic).getMockImplementation()!;
+    let holdFirstWrite = true;
+    vi.mocked(writeJsonAtomic).mockImplementation(async (target, value) => {
+      events.push('write');
+      if (holdFirstWrite) {
+        holdFirstWrite = false;
+        writeStarted.resolve();
+        await writeGate.promise;
+      }
+      return actualWrite(target, value);
+    });
+    const saves = [
+      stagedStore.save({ version: 1, raceId: 'expired-bundle', stagedContextBlock: 'expired', createdAt: 1 }),
+      stagedStore.save({ version: 1, raceId: 'shared-bundle', stagedContextBlock: 'shared', createdAt: 1 }),
+    ];
+    await writeStarted.promise;
+    const actualReaddir = fsp.readdir.bind(fsp);
+    const readdirSpy = vi.spyOn(fsp, 'readdir').mockImplementation(async (target, options) => {
+      events.push('retention-scan');
+      const oldTime = new Date(oldUpdatedAt);
+      utimesSync(join(stagedDir, 'expired-bundle.json'), oldTime, oldTime);
+      utimesSync(join(stagedDir, 'shared-bundle.json'), oldTime, oldTime);
+      return actualReaddir(target, options);
+    });
+    const retainSpy = vi.spyOn(stagedStore, 'retain');
+
+    const restarted = setup(undefined, true, true, stagedStore);
+    expect(events).toEqual(['write']);
+    expect(readdirSpy).not.toHaveBeenCalled();
+    writeGate.resolve();
+    await Promise.all(saves);
+    await restarted.manager.whenStagedIoIdle();
+    expect(events).toEqual(['write', 'write', 'retention-scan']);
+    expect(retainSpy).toHaveBeenCalledTimes(1);
+    expect([...retainSpy.mock.calls[0]![0]]).toEqual([retained.id]);
+    expect([...retainSpy.mock.calls[0]![1]]).toEqual(['shared-bundle']);
+    expect(await stagedStore.readStagedBundle('expired-bundle')).toBeUndefined();
+    expect((await stagedStore.readStagedBundle('shared-bundle'))?.stagedContextBlock).toBe('shared');
+    expect(existsSync(join(stagedDir, 'expired-bundle.json'))).toBe(false);
+    expect(existsSync(join(stagedDir, 'shared-bundle.json'))).toBe(true);
+  });
+
+  it('startup staged retention rejection is caught without an unhandled promise', async () => {
+    state.dir = mkdtempSync(join(tmpdir(), 'race-manager-context-'));
+    dirs.push(state.dir);
+    const stagedStore = new RaceStagedContextStore(join(state.dir, 'race-staged'));
+    const { manager } = setup(undefined, true, true, stagedStore);
+    manager.create({ prompt: 'task', cwd: '/work', roles, parentSessionId: 'host' });
+    const file = join(state.dir, 'races.json');
+    const data = JSON.parse(readFileSync(file, 'utf8')) as { races: Array<Record<string, unknown>> };
+    data.races[0] = { ...data.races[0], stage: 'done', updatedAt: Date.now() - 31 * 24 * 60 * 60 * 1000 };
+    writeFileSync(file, JSON.stringify(data));
+    const retainSpy = vi.spyOn(stagedStore, 'retain').mockRejectedValue(new Error('retain-rejected'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const restarted = setup(undefined, true, true, stagedStore);
+      await restarted.manager.whenStagedIoIdle();
+      await vi.waitFor(() => {
+        expect(log.warn).toHaveBeenCalledWith('race.stagedStore', 'startup staged retention failed', {}, expect.any(Error));
+      });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      retainSpy.mockRestore();
+    }
   });
 
   it('races.json 缺失时同样不把空起步当成快照删除授权', () => {
