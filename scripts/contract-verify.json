@@ -6759,6 +6759,230 @@
         "src/main/engine/readOnlyPolicy.ts",
         "src/main/engine/antigravity/antigravityAdapterInteractions.ts"
       ]
+    },
+    "899": {
+      "kind": "invariant",
+      "verify": [
+        "test/xagentAntigravityFailover.test.ts",
+        "src/main/engine/session/sessionCoordinators.unit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/antigravity/antigravityRecovery.ts",
+        "src/main/engine/session/sessionRetryRouter.ts",
+        "src/main/engine/session/sessionSeedShrink.ts"
+      ]
+    },
+    "900": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTrackerTurnChanges.test.ts",
+        "src/main/engine/session/turnChangesOps.test.ts",
+        "src/shared/turnChanges.test.ts",
+        "src/renderer/src/hooks/useTurnChangedPromptIds.test.tsx",
+        "mobile/src/pages/session/mobileTurnChanges.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/changeTrackerTurnChanges.ts",
+        "src/main/engine/session/turnChangesOps.ts",
+        "src/shared/turnChanges.ts",
+        "src/renderer/src/hooks/useTurnChangedPromptIds.ts",
+        "mobile/src/pages/session/mobileTurnChanges.ts"
+      ]
+    },
+    "901": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/historySeed.test.ts",
+        "src/main/engine/workspaceFacts.test.ts",
+        "src/shared/sessionFamily.test.ts",
+        "src/shared/sessionLinkSlice.test.ts",
+        "src/main/sessionLink/sessionLinkRpc.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/historySeed.ts",
+        "src/main/engine/workspaceFacts.ts",
+        "src/shared/sessionFamily.ts",
+        "src/shared/sessionLink.ts",
+        "src/shared/sessionLinkSlice.ts",
+        "src/main/sessionLink/SessionLinkReader.ts",
+        "src/main/sessionLink/sessionLinkMcpHandler.ts"
+      ]
+    },
+    "902": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/shellCardCommand.test.ts",
+        "src/shared/shellCommand.test.ts",
+        "src/renderer/src/components/MessageItem.shellCard.test.tsx",
+        "mobile/src/components/TurnParts.shellCard.test.tsx"
+      ],
+      "owner": [
+        "src/shared/shellCommand.ts",
+        "src/shared/shellCardCommand.ts",
+        "src/shared/ompTool.ts",
+        "src/shared/turnFoldLabels.ts",
+        "src/renderer/src/components/stream/leaves/ShellCard.tsx",
+        "mobile/src/components/activityLeaves.tsx"
+      ]
+    },
+    "903": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/mcp/directMcpGateway.test.ts",
+        "src/main/engine/cliSpawnBoundary.test.ts",
+        "src/main/engine/engineAdapterFacet.test.ts"
+      ],
+      "owner": [
+        "src/main/infra/builtinMcpHttpGateway.ts",
+        "src/main/engine/mcp/SessionMcpRouter.ts",
+        "src/main/engine/mcp/directMcpLease.ts",
+        "src/main/engine/mcp/builtinMcpProjection.ts",
+        "src/main/engine/antigravity/antigravityMcpSession.ts",
+        "src/main/engine/builtinMcp.ts",
+        "src/main/engine/plugins/types.ts"
+      ]
+    },
+    "904": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/mcp/directMcpGateway.test.ts",
+        "src/main/engine/cliSpawnBoundary.test.ts"
+      ],
+      "owner": [
+        "src/main/util/loopbackProxyEnv.ts",
+        "src/main/engine/claude/resolveClaude.ts",
+        "src/main/engine/mcp/builtinMcpProjection.ts",
+        "src/main/engine/mcp/directMcpLease.ts"
+      ]
+    },
+    "905": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageStoreColdRead.test.ts",
+        "src/main/engine/messageStore.test.ts",
+        "src/main/engine/messageSnapshotPolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/messageStore.ts",
+        "src/main/engine/messageJournalBuffer.ts",
+        "src/main/engine/messageSnapshotPolicy.ts",
+        "src/main/engine/messageMetaIndex.ts",
+        "src/main/util/atomicFile.ts"
+      ]
+    },
+    "906": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageStoreColdRead.test.ts",
+        "src/main/remote/rpcHandler.turnOutline.test.ts",
+        "src/main/remote/rpcHandler.raceMessages.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/coldReadScheduler.ts",
+        "src/main/remote/remoteHeavyReadGate.ts",
+        "src/main/remote/remoteService.ts",
+        "src/main/remote/rpcSessionReadHandlers.ts",
+        "src/main/remote/rpcSessionRoutes.ts",
+        "src/main/remote/rpcRaceRoutes.ts",
+        "src/main/remote/raceMessageReads.ts"
+      ]
+    },
+    "907": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageStoreColdRead.test.ts",
+        "src/main/engine/changeTracker.historicalRecovery.test.ts",
+        "src/main/worktree/WorktreeMerge.test.ts",
+        "src/main/worktree/gitRunner.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/changeTracker.ts",
+        "src/main/engine/changeTrackerHistorical.ts",
+        "src/main/engine/changeTrackerList.ts",
+        "src/main/engine/session/historicalRecoveryGate.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/main/engine/session/sessionWorktreeCoordinator.ts",
+        "src/main/util/scopedEpochTable.ts",
+        "src/main/worktree/worktreeMerge.ts"
+      ]
+    },
+    "908": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/chatStoreProjectionTx.test.ts",
+        "src/renderer/src/components/MessageList.progressiveMount.test.tsx",
+        "test/perf/perfBudget.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/chatStoreProjectionTx.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/fileToolTick.ts",
+        "src/renderer/src/components/MessageList.tsx",
+        "src/renderer/src/components/ChatView.tsx",
+        "src/renderer/src/components/stream/StreamViewport.tsx",
+        "src/renderer/src/hooks/useStickToBottom.ts"
+      ]
+    },
+      "909": {
+        "kind": "invariant",
+        "verify": [
+          "src/shared/raceRequirementContext.test.ts",
+          "src/main/race/RaceStagedContextStore.test.ts",
+          "test/parity/raceSpecParity.test.ts"
+        ],
+        "owner": [
+          "src/shared/raceRequirementContext.ts",
+          "src/main/race/raceStagedInputSupport.ts",
+          "src/main/race/RaceStagedContextStore.ts",
+          "src/main/app/raceControl.ts",
+          "src/main/race/RaceOrchestrator.ts"
+        ]
+      },
+      "910": {
+        "kind": "invariant",
+        "verify": [
+          "src/main/race/RaceStagedContextStore.test.ts",
+          "src/main/race/RaceOrchestrator.multiAudit.test.ts",
+          "src/shared/raceContext.test.ts"
+        ],
+        "owner": [
+          "src/main/race/raceBuildingSupport.ts",
+          "src/main/race/raceAuditSupport.ts",
+          "src/shared/raceReducer.ts",
+          "src/main/race/racePrompts.ts",
+          "src/main/race/RaceStagedContextStore.ts"
+        ]
+      },
+      "911": {
+        "kind": "invariant",
+        "verify": [
+          "src/shared/raceFlow.test.ts",
+          "src/main/race/raceViewModel.test.ts"
+        ],
+        "owner": [
+          "src/shared/raceResultReport.ts",
+          "src/renderer/src/components/stream/leaves/RaceResultDivider.tsx",
+          "mobile/src/components/MessageBubble.tsx"
+        ]
+      },
+    "912": {
+      "kind": "invariant",
+      "verify": [
+        "scripts/harness/evidenceSecurity.test.ts",
+        "scripts/harness/harnessSdk.parity.test.ts",
+        "src/main/devHarness/isolationPolicy.test.ts",
+        "scripts/harness/recorder.test.ts"
+      ],
+      "owner": [
+        "scripts/harness/common.mjs",
+        "scripts/harness/evidence-freeze.mjs",
+        "scripts/harness/evidence-guard.mjs",
+        "scripts/harness/e2e-selectors-guard.mjs",
+        "scripts/harness/select-e2e.mjs",
+        "scripts/harness/e2e-sync-guard.mjs",
+        "scripts/harness/run-e2e-suite.mjs",
+        "src/main/devHarness/isolationPolicy.ts"
+      ]
     }
   }
 }

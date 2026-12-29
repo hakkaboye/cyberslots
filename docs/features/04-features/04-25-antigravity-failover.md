@@ -254,3 +254,25 @@
 **待用户实测**：重启应用，确认 `antigravityAutoSwitch` 开启且存在同通道有余量的备用槽；在接近耗尽的槽位跑一轮带工具调用的长回合，待其命中 `Individual quota reached` / `transport error (ResourceExhausted, HTTP 429)`：不再连续出现 `antigravity-upstream-terminated` 红卡、不被旧进程迟到帧打断，弹出「已坐实账号 #X 的当前模型通道额度耗尽，切换到账号 #Y，并在原会话内交接续跑」并在新槽自动续跑。
 
 **行为口诀**：**「硬额度收口只走一个出口：先停转录、再置空闲抑制、再取消旧进程；配额包装头只认单一正则源，串联尾段照样取 Resets in」**。
+
+## 2026-12-28：切号交接原始任务保真与历史种子单帧双限（XAgent 新槽不再丢原任务）
+
+**背景**：用户截图问「opus 没额度切号后说这个，是切号机制有问题吗」：agy XAgent 子任务在 Opus 通道额度耗尽自动切号后，新槽助手明确回复「接手的历史里只有上一个引擎的过程，原始任务描述没有传过来」，实际只重放了被裁过的交接种子。
+
+**判据**：功能设计遗漏补齐（`Attempt` 保活生命周期、末轮用户裁剪、种子帧上限三处各自独立设计，未按「同一原始任务贯穿多槽」收口）+ 纯边界缺陷（过期 `targetUserMessageId` 回落误删上一轮）。
+
+**落地**：
+
+1. **`Attempt.origin` 生命周期收口（`src/main/engine/antigravity/antigravityRecovery.ts`、`session/sessionRetryRouter.ts`、`session/sessionRouterTypes.ts`、`session/sessionCoordinatorAssembly.ts`）** —— 新增 `clearRetryRetainedAgyAttempt`，仅在 `user-cancel` / `closed` 终态清理保活 Attempt；`engine-resumed`（引擎自起接续）与运行期 `superseded`（配额耗尽终止重试）一律保留 `origin`（原始正文、附件、`goalObjective`、`preAnnouncedTail`），交由后续 `observeAgyRecovery` 续接。`resumeGoal` 两个分支均传 `replayAttachments`；`noteSteer` 在未落库且无工具时先剔除旧附件再按需写入，清空附件同步清 `origin.attachments`。`currentSeedOrigin` 与 `hasSyntheticOrigin` 共用同一谓词（活体重放原文时返回 `undefined`），防合成 origin 二次注入。
+2. **历史种子末轮裁剪与结构化钉住（`src/main/engine/historySeed.ts`）** —— `dropTailUser` 按最后一个真实用户行（`turnId === 0` 且非压缩摘要）整段截尾（兼容其后已入库的 `error` / `turn_end`）；`targetUserMessageId` 已过期时原样返回，不再回落误删上一轮。`preAnnouncedTail` 无工具连跳保持 `canDropTail = true` 且不注入 `syntheticOrigin`；`extrasCap` 显式预留 30%，`renderTurn` / `pickTail` 的工具输出计数统一按 `text?.trim()`，`stubLines` 跳过压缩摘要。
+3. **单帧双限复测与溢出中止（`src/main/engine/session/sessionSeedShrink.ts`、`session/sessionRuntimeLifecycle.ts`、`src/main/engine/compactionHistory.ts`）** —— `clampPromptSeedToFrameLimit` 字符与字节双路径改为按重建后真实整帧复测 `handoverSinglePromptLimit`（57,600 字符）与字节上限，最多 4 轮，末轮仍超限清空 seed；`suffix-overflow` 抛 `ANTIGRAVITY_HANDOVER_SUFFIX_OVERFLOW` 中止切号，不再静默丢历史。`mergeUnseededDocumentResult` 处理纯空白/空串正文 + 文档附件（保留 `seededEngineText` 并补 `\n\n`），非空白前缀失配返回 `seedDropped: true` 防误清 `contextSeed`；`injectSyntheticOriginForSeed` 以 `attachments !== undefined` 允许空数组清旧附件；`clipSeedToJsonBytes` 硬切兜底按 `cur.turns` / `cur.droppedTurns` 保守累计，只读诊断 `handoverFitDiagnostics.byteClipFallbacks` 仅在硬切命中时递增。
+4. **XAgent 落库副作用剔除（`src/main/xagent/sessionPortImpl.ts`、`src/main/xagent/ChildRunner.ts`、`src/main/engine/session/sessionUsageLedgerCoordinator.ts`、`src/main/cron/CronService.ts`）** —— 子代理 prompt 不再复用父侧用户消息落库路径；`ChildRunner` 仅在 `resume.mode === 'resumed'` 复用旧会话 `userMessageId`，新建空会话的 `restarted_with_handover` 写入新 UUID，恢复后消息仍可回溯；用量行缓存预热补 `suppressQuestions` 校验，切号恢复前的预热不再虚增 questions。
+
+**回归锚点**：`historySeed.test.ts`（结构化末轮、过期 id、`preAnnouncedTail` 连跳）、`antigravityRecovery.test.ts`（`pre-tool steer` 附件维护、`goalRetry` 经 `transient-retry` 后 `resumeGoal` 带回 `['spec.pdf']`、`clearRetryRetainedAttempt` 防陈旧 origin）、`compactionHistory.test.ts`（`byteClipFallbacks === 1` + 截断标记双重断言）、`xagentAntigravityFailover.test.ts`（三槽 `#1 → #2 → #3` 无工具连跳，Turn 1 留存且原始任务标记在槽 2 / 槽 3 最终帧各出现 1 次）、`sessionCoordinators.unit.test.ts`（`engine-resumed` 保留 / `user-cancel` 清理 / `suffix-overflow` 中止）、`sessionPortImpl.test.ts`（5 条 resume 路径）。
+
+**验证**：`typecheck:node` 本任务 0 错误；定向 Vitest `compactionHistory` 28/28、`antigravityRecovery` 33/33、`sessionPortImpl` 5/5、`sessionCoordinators.unit` 26/26、`SessionManager.antigravity` 35/35、`xagentAntigravityFailover` 13/13、`historySeed` 全通过；三轮双路只读 XAgent 终审收敛为 0 P0 / 0 P1。按契约 417 **未跑全量**。代码提交 `0045cd6c3`。
+
+**待用户实测**：用接近额度耗尽的 agy 槽派发 XAgent 子任务（如 Opus 深度只读审核），切号后新槽应直接基于原始任务与已有工具轨迹收尾，不再出现「原始任务描述没有传过来」。
+
+**行为口诀**：**「切号只换槽不换任务：origin 只在用户取消/关闭时清，种子按真实整帧复测双限，超限宁可中止切号也不静默丢历史」**。
+

@@ -141,3 +141,51 @@
 
 **「边框只留外层一道，标签铺轻底；在途给星芒，终态才用字」**。
 
+---
+
+## 7. 2026-12-28 追加：等价 `cd <会话 cwd>` 前缀隐藏与「查看原文」切换
+
+### 7.1 用户诉求与判据
+
+用户附桌面命令卡截图反馈：「工具调用里，cd 本项目 cwd 的是否可以隐藏掉，没用而且把后面内容都挡住了」——引擎包装的 `cd <会话 cwd>;` 前缀占满展开区 Command 首行，真正的命令被挤到下一行并截断。
+
+判据：**命令展示口径的功能设计遗漏补齐**。2026-09-18 的「命令卡标题展示标签清洗」只治理了卡面标题（`tool.upsert.title`），展开区 `Command` 段与工具行仍按原文整行渲染；而 `cd <会话 cwd>` 恰好是最长、最无信息量的前缀。更深一层是三处展示位（卡面标题 / 工具行摘要 / 展开区命令）必须给出同一个判定，否则会出现「标题已隐藏、展开区仍显示 `cd`」的分裂。
+
+### 7.2 两套路径口径（`label` / `strict`）
+
+| 口径 | 出口 | 用途 | 关键差异 |
+| --- | --- | --- | --- |
+| `label` | `shellCommandTitle`（历史行为，保持不变） | 卡面标签宽松清洗 / 公告标题回退 | 剥 `$ ` 提示符与 `pwsh -Command` / `bash -c` 包装、容忍残缺单边引号、`/d/foo` ≡ `D:\foo` |
+| `strict` | `stripExactLeadingCd`（新增） | 展开区 Command、卡面标题、工具行 | 不剥解释器包装与提示符、引号必须成对、cwd 必须绝对且不静默 trim、引号内不 trim、未加引号目标含 `\` 一律不剥 |
+
+两套口径的共同底线：目标路径必须与会话 cwd 等价才剥，最多连剥 3 段，剥完为空则不剥；**不相等就是模型自己的换目录，属命令语义，原样保留**。`strict` 下 POSIX 路径大小写敏感、不做反斜杠归一与 MSYS 盘符折叠。
+
+### 7.3 落地
+
+1. **判据层（`src/shared/shellCommand.ts`）**：新增 `ShellPathMode = 'label' | 'strict'` 与 `stripExactLeadingCd`，并在同批修掉裸盘符 `D:`、引号内空白误 trim、`///` 误折、相对 cwd、复合分隔符（`;;` / `;&` / `&&&`）与「`cd` 后接换行」等误剥 / 漏剥边界。
+2. **视图模型层（新增 `src/shared/shellCardCommand.ts`）**：零环叶模块导出 `resolveShellCardCommand(msg, cmd, cwd, showRaw)` → `{ rawCommand, hiddenCommand, canHideCd, displayedCommand, displayTitle }`；双端卡面标题、工具行、展开区共用这一份口径，**剪贴板复制恒用 `rawCommand`**，隐藏只作用于展示。
+3. **交互层（双端 `ShellCard`）**：`Command` 微标头旁新增 `查看原文` / `隐藏 cd` 微开关（`data-shell-toggle-raw-cmd` 测试锚点；桌面提示走 `Tip` + `shellCdHiddenTip`），`canHideCd` 为假时不渲染开关；移动端同构。
+4. **标题单点清洗（`src/shared/ompTool.ts` / `src/shared/turnFoldLabels.ts` / `src/main/engine/lifecycle/toolCardController.ts`）**：`resolveDirectToolLabel` 收为唯一清洗出口并新增 `singleLine` / `pathMode` 选项（`toolLabel` 统一 `singleLine: true` + `pathMode: 'strict'`）；`ToolCardController` 在同步 emit 前单点清洗标题并避免重复清洗。
+5. **各引擎收口**：OMP `bash` 无 intent 时回退命令标题并阻断 stdout 首行覆写标题；OpenCode `input.command` 改写入 `content.command` 且 execute 类标题源优先取 command（避免误洗人写的 `description`）；Antigravity 后台命令追踪器支持可选 `getCwd`。
+6. **移动端 cwd 来源**：新增 `mobile/src/hooks/useSessionCwd.ts` 并让 `raceMessages` RPC 随消息下发会话 cwd，赛马泳道 / SideChat / 主对话共用同一来源，不再因缺 cwd 而无法判定。
+
+### 7.4 关键文件
+
+- `src/shared/shellCommand.ts`（`ShellPathMode` / `stripExactLeadingCd`）
+- `src/shared/shellCardCommand.ts`（双端同源视图模型）
+- `src/shared/ompTool.ts`、`src/shared/turnFoldLabels.ts`（标题单点清洗出口与 `pathMode`）
+- `src/main/engine/lifecycle/toolCardController.ts`（主进程标题单点清洗）
+- `src/renderer/src/components/stream/leaves/ShellCard.tsx`、`mobile/src/components/activityLeaves.tsx`（双端命令卡与开关）
+- `mobile/src/hooks/useSessionCwd.ts`、`src/main/remote/rpcRaceHandlers.ts`、`src/shared/remote.ts`（移动端 cwd 透传）
+- `src/shared/shellCommand.test.ts`、`src/shared/shellCardCommand.test.ts`、`src/renderer/src/components/MessageItem.shellCard.test.tsx`、`mobile/src/components/TurnParts.shellCard.test.tsx`（契约 902 锚点）
+
+### 7.5 验证
+
+- 定向 `npx vitest run src/shared/shellCardCommand.test.ts src/shared/shellCommand.test.ts src/renderer/src/components/MessageItem.shellCard.test.tsx mobile/src/components/TurnParts.shellCard.test.tsx` → **4 文件 / 52 例全绿**（严格等价正反例、`ToolRow` ≡ `displayTitle` ≡ `displayedCommand` 一致性、双端开关显隐、复制取原文）。
+- 上游升级引起的 omp / opencode 期望快照与 `scripts/engine-certification-ledger.json` 已按契约 543 同批复核刷新；按契约 417 **未跑全量**。
+- **待用户实测**：桌面与手机各跑一次带 `cd <项目目录> && …` 的 shell 命令，卡面标题与工具行只显示核心命令、展开区 Command 首行不再被 `cd` 占满；点「查看原文」可切回全量命令行，且复制得到的始终是原文。
+
+### 7.6 行为口诀
+
+**「三步同判据：标题、工具行、展开区；隐藏只减展示，复制永远原文；`canHideCd` 为假就干脆不出现开关」**。
+

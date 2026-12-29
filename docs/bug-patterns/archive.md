@@ -1,6 +1,6 @@
 # Bug Pattern Registry（历史归档）
 
-> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 133 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
+> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 142 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
 > 活跃模式见 [index.md](index.md)；维护规则见 [README.md](README.md)。
 > 单文件预算 ≤ 256 KB（超限后按年切分 `archive-YYYY.md`）。
 
@@ -146,3 +146,9 @@
 | BP-UI-033 | 几何 Lint 只按 display/opacity 过滤可见元素，全屏壳层下的底层线条误报 D4 叠线 | 1 | ui | `elementsFromPoint` 三点采样，仅全段被不透明且层叠严格更高的覆盖层遮住才跳过；`pointer-events:none` 与伪元素须严格层叠证明 | 2026-12-26 | 原状态：✅ 契约 894 + 单测锚点（`scripts/lib/layoutLintCore.test.ts` / `scripts/layout-lint.cjs --selftest`）；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-053 | 空待办误当历史致空白分叉 | 1 | engine | 仅滤前导空 plan，复检同判据并留后续清空快照 | 2026-12-23 | 原状态：✅ engineSwitch 单测；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-059 | 延迟落盘引擎上报幽灵 sessionFile 与降级公告回流种子致无限重播 | 1 | engine | 上报与预检同源校验真实落盘文件，首条助手消息落盘后补发 session.meta；降级公告不进 `<history>` 种子并在写入/加载侧去重，遇 ⇄ 即停 | 2026-12-27 | 原状态：✅ 契约 895 + 单测锚点（`OmpAdapter.test.ts` / `SessionManager.seedDowngrade.test.ts` / `SessionManager.legacyNotes.test.ts`）；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-019 | 原生 WCV 停靠隐藏走 passive effect + 全屏视图仍等冻帧抓图，新画面先上屏才慢半拍消失 | 1 | browser | 单一路由白名单 + 唯一 IPC 写者，store 变化 t=0ms 同步归零、恢复经 rAF；整页 view 跳冻帧 | ✅ 契约 877 + 单测锚点（`dockedWebViewController.test.tsx` / `shellRoute.test.ts`） | 原状态：2026-12-24；为守活跃表 ≤30 迁入归档 |
+| BP-WORKTREE-008 | 磁盘空闲用 bfree 含 root 保留块，ENOSPC 仍判空间充足 | 1 | worktree | 空闲探测统一 `(bavail ?? bfree) * bsize`（守卫 bsize>0）且 GC 前新鲜探测，禁复用缓存 | 2026-12-28 | 原状态：✅ 单测锚点（`shadowGit.test.ts` 低磁盘预检）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |
+| BP-WORKTREE-009 | 单仓 GC 失败阻断全局节流，每次启动重写数 GB pack | 1 | worktree | 逐仓 try/catch 隔离 + 纯 `--git-dir` 批投影；部分成功推进 marker，全阻塞 24h 退避 | 2026-12-28 | 原状态：✅ 单测锚点（`shadowGit.test.ts` / `session/shadowGitGuard.test.ts`）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |
+| BP-PROC-020 | 测试夹具用公网风格 IP/示例密钥/真实路径，命中 repo-pii-guard 即 CI 红 | 3 | process | 夹具一律用保留占位：TEST-NET 203.0.113.x / example.com / [redacted-placeholder] / <user> | 2026-12-28 | 原状态：✅ repo-pii-guard 零新增基线；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
+| BP-SESSION-002 | evict 写失败仍在 finally 清空消息数组，退出即丢未落盘消息 | 1 | session | 仅持久化全成功后清内存，失败保留并归还 states；flushAll 按 rev 排空所有写链换代再抛错 | 2026-12-28 | 原状态：✅ 契约 862 + 单测锚点（`messageStore.test.ts`）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-049 | 流式重连迟到快照按内容指纹去重：误吞新 step 回答又放行旧基线二次重放 | 1 | engine | 迟到帧只按身份水位判新旧（revision 单调不减 → seq 全序 → turn/step → 同 attempt 文本兜底）；正文后思考暂存待正文后置冲刷 | 2026-12-28 | 原状态：✅ 单测锚点（`DshAdapter.liveText.test.ts` / `dshSubagentRuntime.test.ts` / `protocol.wire.test.ts`）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |

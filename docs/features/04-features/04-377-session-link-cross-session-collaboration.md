@@ -27,6 +27,7 @@
   * 只规划了「胶囊可点跳转」，**漏了「目标已删除 / 属隐藏会话（sidechat、赛马角色、衍生会话）时的可点性门禁与文案区分」**。
   * 只规划了「派发留空由主进程补兜底指令」，**漏了「空派发的前端防呆」**（桌面端只放 `⚡B` 直接回车时模型只收到上下文、没有任何指令）。
   * 只规划了「桌面的 `📖/⚡` 文本图标」，**漏了「跨端统一矢量图标 + 可点光标」**（`📖` 在 11px 下糊成白方块、`⚡` 与 Swarm 闪电撞车、`.oc-file-chip` 的 `cursor: default` 覆盖了可点胶囊的手型光标）。
+  * 只规划了「守卫按 `cycle / depth / fanout / pair_rate` 区分阻断原因」，**漏了「审计卡按原因展示标题与解决建议」及阻断时的扇出配额快照**：所有 `loopBlocked` 共用「防环路保护」标题，单轮派发数量超限被误读为已发生跨对话互调环路。
 * **纯代码 bug（不进功能列表，按 bug-patterns 记录）**
   * `PopoverSurface` / `SessionLinkPopover` 锚点首帧为 `null`、节点被重建后仍指向已拆离节点 ⇒ 编辑小窗落到右上角或整张输入卡角落。
   * 移动端发送失败回填草稿时，异步 `clearDrafts()` 与同步 `liveDraftRef` 失步 ⇒ 旧正文拼成两份。
@@ -143,3 +144,20 @@
 ## 13. 行为口诀
 
 **「读要能被看见，派要能被追溯：去程带上下文、回程只留一张卡；跨对话的胶囊只在自己有目标时才可点，源对话永远不在自己的候选里。」**
+
+---
+
+## 14. 阻断审计卡按原因分流与扇出配额快照（2026-12-28 追加，代码提交 `da58e338d`）
+
+* **判据**：`sessionLinkLoopGuard` 已独立判定 `cycle / depth / fanout / pair_rate` 等原因，但双端审计卡把所有 `loopBlocked` 统一渲染为「防环路保护」，且通知未保留阻断时的扇出次数与上限，属于**审计卡展示的功能设计遗漏补齐**（非纯代码 bug）。
+* **双端标题分流（`src/renderer/src/components/sessionLink/SessionLinkAuditCard.tsx` / `mobile/src/components/SessionLinkAuditBubble.tsx`）**：消费 `notice.reason`，`cycle` 显示「检测到跨对话互调环路」、`depth` 显示「超过最大链式派发深度」、`fanout` 显示「单轮派发数量已达上限」、`pair_rate` 显示「同一会话对互调频率过高」，并覆盖 `duplicate / user_stopped / error_hold / untrusted`；未知原因回落通用「跨对话派发已被安全保护阻断」。
+* **扇出配额快照（`src/shared/sessionLink.ts` / `src/main/sessionLink/sessionLinkReturnHelpers.ts` / `src/main/sessionLink/SessionLinkService.ts`）**：`SessionLinkSystemNotice` 新增可选 `fanoutCount` / `fanoutLimit`；`SessionLinkService` 在守卫阻断时传入当次 `input.fanoutCount` 与 `settings.maxFanoutPerTurn`，`buildLoopBlockedArtifacts` 仅在 `reason === 'fanout'` 时写入通知，清洗器仅保留非负整数次数与正整数上限。
+* **提示与兼容（`src/shared/i18n/sessionLink.ts`）**：有快照时正文显示「单轮派发数量已达上限（{count}/{max}）。可在设置中调高，或等待当前回合结束后重试。」；旧通知缺少快照时显示不带数值的同类建议，不伪造配额；历史卡片保留阻断当下快照，后续调整设置不改写旧卡。
+* **验证与待实测（按契约 417 未跑全量）**：最终定向回归 4/4，共享清洗、主进程阻断产物、桌面与移动端四套完整测试文件全绿，Linux Dev Harness 启动 / 重启 / 退净正常。**待用户实测**：Windows 打包版默认上限 3 时同回合第 4 次 MCP 派发应显示新标题与 `3/3` 提示；调为 6 后新派发放行、旧卡仍为 `3/3`。
+
+## 15. Fork 子会话身份边界与血缘可见性（2026-12-28 追加，代码提交 `8320806ca` · 契约 901）
+
+* **判据（属功能设计遗漏补齐）**：继承历史种子写「本会话此前」、`session_list` 仅给粗粒度 `sameFamily: true`、`session_outline` 无宿主/关系字段，三处叠加让 fork 子会话把父会话误判为本会话并跳过 `session_dispatch`。父子在 `sessions.json` 中已是独立 ID（`parentId` / `forkSeedCount` 完整），缺的是向模型明确暴露身份边界与血缘关系。
+* **文本种子与每回合现算身份（`src/main/engine/historySeed.ts` / `workspaceFacts.ts` / `sessionForkHelpers.ts` / `sessionSwitchCoordinator.ts` / `sidechatPromote.ts` / `worktreeBranchOut.ts` / `sessionSeedShrink.ts` / `sessionEventHandlers.ts` / `sessionLifecycleOpsCoordinator.ts` / `sessionPromptCoordinator.ts`）**：`forkIdentityForMeta` 按 `parentId !== id` 且非赛马/派生内部会话推导；有效身份在首轮 fork、重播、contextLost、undo、文档升级、帧/窗口收缩等所有种子出口输出 `current_session_id` / `forked_from_session_id` / `history_inherited_from` 与「父会话并非当前会话」说明，计入预算与字符/字节硬限；一次性 `contextSeed` 消费后每回合非原生斜杠派发前由 `forkSessionIdentityFactsText` 现算前置，首轮已含相同身份头时不重复，透传原生斜杠禁加前缀。
+* **血缘工具与信封（`src/shared/sessionFamily.ts` / `sessionLink.ts` / `sessionLinkSlice.ts` / `src/main/sessionLink/SessionLinkReader.ts` / `sessionLinkMcpHandler.ts` / `sessionLinkReturnHelpers.ts`）**：新增 `classifySessionRelationToHost`（`parent` > `child` > `sibling` > `same-family`）；`session_list` 返 `{ hostSessionId, sessions }`，`session_outline` 与 `session_read` / 读链接 `<referenced_session>` 信封同步带 `hostSessionId` 与 `relationToHost`（父会话标明独立且可作为目标）；`session_outline` 在极小 `charBudget` 下优先保留完整宿主/目标/关系字段，超预算显式失败，`isEligibleSessionLinkTarget` 的 `self` 禁令不放宽。
+* **验证与待实测（按契约 417 未跑全量）**：`historySeed` / `workspaceFacts` / `compactionHistory` / `sessionFamily` / `sessionLinkSlice` / `sessionLinkRpc` / `SessionLinkService` / `SessionManager.seedGate` 等定向回归通过；`doc-budget-guard` / `agents-md check` / `contract-verify` 绿。**待用户实测**：Windows 打包版 DSH 从 A fork B 后，B 在首轮及多轮后拖入含 A 的会话链接，`session_list` / `session_outline` / `session_read` 均明确 IDs 与 `relationToHost: "parent"`，且 B→A `session_dispatch` 正常落账。
