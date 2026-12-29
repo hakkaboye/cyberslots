@@ -88,13 +88,12 @@ export async function listGitRemotes(checkoutTop: string): Promise<string[]> {
   return res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
-/** 探测仓库正在进行的 git 状态操作（单进程 8 参 `rev-parse --git-path`，兼容 linked worktree 与 sequencer/todo，契约 365）。 */
+/** 探测仓库正在进行的 git 状态操作（单进程 7 参 `rev-parse --git-path`，兼容 linked worktree 与 sequencer/todo，契约 365；仅以 rebase-merge / rebase-apply 判定进行中 rebase，避免将完成后残留的 REBASE_HEAD 误报为进行中）。 */
 export async function detectRepoOpInProgress(checkoutTop: string): Promise<GitRepoOpKind | undefined> {
   const checks: ReadonlyArray<{ marker: string; kind: GitRepoOpKind | 'sequencer' }> = [
     { marker: 'MERGE_HEAD', kind: 'merge' },
     { marker: 'rebase-merge', kind: 'rebase' },
     { marker: 'rebase-apply', kind: 'rebase' },
-    { marker: 'REBASE_HEAD', kind: 'rebase' },
     { marker: 'CHERRY_PICK_HEAD', kind: 'cherry-pick' },
     { marker: 'REVERT_HEAD', kind: 'revert' },
     { marker: 'BISECT_LOG', kind: 'bisect' },

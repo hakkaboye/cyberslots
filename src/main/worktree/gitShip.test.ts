@@ -5,13 +5,15 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { deriveChangesFooterState } from '@shared/gitShip';
 import { gitEnv, gitReadRaw } from './gitRunner';
 import { commitCheckout, pushBranch } from './gitShipOps';
 import {
   computePathSignature,
+  detectRepoOpInProgress,
   expandPorcelainEntries,
   listGitRemotes,
   probeCheckoutGitStatus,
@@ -28,10 +30,16 @@ function makeTemp(prefix: string): string {
   return d;
 }
 
-function git(cwd: string, args: string[]): string {
+function git(cwd: string, args: string[], extraEnv?: Record<string, string>): string {
   return execFileSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
-    env: gitEnv({ GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' }),
+    env: gitEnv({
+      GIT_AUTHOR_NAME: 't',
+      GIT_AUTHOR_EMAIL: 't@t',
+      GIT_COMMITTER_NAME: 't',
+      GIT_COMMITTER_EMAIL: 't@t',
+      ...extraEnv,
+    }),
   }).trim();
 }
 
@@ -416,5 +424,112 @@ describe('gitShip 真 Git 临时仓回归', () => {
       if (prev === undefined) delete process.env.LC_ALL;
       else process.env.LC_ALL = prev;
     }
+  }, 60_000);
+
+  it('detectRepoOpInProgress 仅存在残留 REBASE_HEAD 时不误报 rebase，不遮挡 dirty 状态且不阻断提交', async () => {
+    const repo = makeTemp('cs-gs-stale-rebase-head-');
+    const wtDir = join(makeTemp('cs-gs-stale-rebase-wt-'), 'linked');
+    initRepo(repo);
+    const head = git(repo, ['rev-parse', 'HEAD']);
+
+    // 仅写入历史残留的 REBASE_HEAD（无 rebase-merge / rebase-apply）
+    writeFileSync(join(repo, '.git', 'REBASE_HEAD'), `${head}\n`);
+    writeFileSync(join(repo, 'dirty.ts'), 'export const dirty = 1;\n');
+
+    expect(await detectRepoOpInProgress(repo)).toBeUndefined();
+
+    const probed = await probeCheckoutGitStatus(repo, repo);
+    expect(probed.status.opInProgress).toBeUndefined();
+    expect(probed.status.dirtyCount).toBe(1);
+
+    const footer = deriveChangesFooterState({
+      status: {
+        repos: [probed.status],
+        nonGitRoots: [],
+        probeFailures: [],
+        activeCheckoutKey: probed.status.checkoutKey,
+        isWorktree: false,
+      },
+      changes: [],
+      canShip: true,
+      isWorktree: false,
+      dialogOpenForSession: false,
+      pushError: null,
+      compact: false,
+    });
+    expect(footer.kind).toBe('dirty');
+    expect(footer.opInProgress).toBeUndefined();
+    expect(footer.workspaceDirtyCount).toBe(1);
+
+    const sig = await computePathSignature(repo, 'dirty.ts');
+    const commitRes = await commitCheckout({
+      mode: 'selected-paths',
+      checkoutKey: probed.status.checkoutKey,
+      repoLockKey: probed.status.repoLockKey,
+      checkoutTop: repo,
+      expectedBranch: 'main',
+      expectedHead: head,
+      message: 'feat: commit despite stale REBASE_HEAD',
+      entries: [{ path: 'dirty.ts', signature: sig }],
+    });
+    expect(commitRes.status).toBe('done');
+
+    // linked worktree 内仅有残留 REBASE_HEAD 同样不误报
+    git(repo, ['worktree', 'add', '-b', 'wt/stale-rebase', wtDir]);
+    const wtRebaseHeadRaw = git(wtDir, ['rev-parse', '--git-path', 'REBASE_HEAD']);
+    const wtRebaseHead = isAbsolute(wtRebaseHeadRaw) ? wtRebaseHeadRaw : join(wtDir, wtRebaseHeadRaw);
+    writeFileSync(wtRebaseHead, `${head}\n`);
+    expect(await detectRepoOpInProgress(wtDir)).toBeUndefined();
+  }, 60_000);
+
+  it('detectRepoOpInProgress 真实 rebase-merge / rebase-apply 进行中准确识别，--continue / --quit 残留 REBASE_HEAD 后回落 undefined', async () => {
+    const repo = makeTemp('cs-gs-real-rebase-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'f.txt'), 'base\n');
+    git(repo, ['add', 'f.txt']);
+    git(repo, ['commit', '-m', 'base']);
+
+    git(repo, ['checkout', '-b', 'feat-continue']);
+    writeFileSync(join(repo, 'f.txt'), 'feat-continue\n');
+    git(repo, ['commit', '-am', 'feat continue']);
+
+    git(repo, ['checkout', '-b', 'feat-quit', 'main']);
+    writeFileSync(join(repo, 'f.txt'), 'feat-quit\n');
+    git(repo, ['commit', '-am', 'feat quit']);
+
+    git(repo, ['checkout', 'main']);
+    writeFileSync(join(repo, 'f.txt'), 'main-v2\n');
+    git(repo, ['commit', '-am', 'main v2']);
+
+    // 1. 默认 merge 后端 rebase 冲突 → rebase-merge 存在 → 识别为 rebase
+    git(repo, ['checkout', 'feat-continue']);
+    expect(() => git(repo, ['rebase', 'main'])).toThrow();
+    expect(existsSync(join(repo, '.git', 'rebase-merge'))).toBe(true);
+    expect(await detectRepoOpInProgress(repo)).toBe('rebase');
+
+    // 解决冲突并 --continue 完成 → rebase-merge 消失，即使 REBASE_HEAD 仍留在盘上也不再误报
+    writeFileSync(join(repo, 'f.txt'), 'resolved\n');
+    git(repo, ['add', 'f.txt']);
+    git(repo, ['rebase', '--continue'], { GIT_EDITOR: 'true' });
+    expect(existsSync(join(repo, '.git', 'rebase-merge'))).toBe(false);
+    expect(await detectRepoOpInProgress(repo)).toBeUndefined();
+
+    // 2. rebase --quit → rebase-merge 消失但 REBASE_HEAD 残留 → 不误报
+    git(repo, ['checkout', 'feat-quit']);
+    expect(() => git(repo, ['rebase', 'main'])).toThrow();
+    expect(await detectRepoOpInProgress(repo)).toBe('rebase');
+    git(repo, ['rebase', '--quit']);
+    expect(existsSync(join(repo, '.git', 'rebase-merge'))).toBe(false);
+    expect(existsSync(join(repo, '.git', 'REBASE_HEAD'))).toBe(true);
+    expect(await detectRepoOpInProgress(repo)).toBeUndefined();
+
+    // 3. --apply 后端 rebase 冲突 → rebase-apply 存在 → 识别为 rebase，--abort 后回落
+    git(repo, ['checkout', '-f', 'feat-quit']);
+    expect(() => git(repo, ['rebase', '--apply', 'main'])).toThrow();
+    expect(existsSync(join(repo, '.git', 'rebase-apply'))).toBe(true);
+    expect(await detectRepoOpInProgress(repo)).toBe('rebase');
+    git(repo, ['rebase', '--abort']);
+    expect(existsSync(join(repo, '.git', 'rebase-apply'))).toBe(false);
+    expect(await detectRepoOpInProgress(repo)).toBeUndefined();
   }, 60_000);
 });
