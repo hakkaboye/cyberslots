@@ -34,11 +34,22 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList('kimi')).toEqual(['2.11.0']);
     expect(ENGINE_PROBATION_VERSIONS.kimi).toBeUndefined();
     expect(certificationStatusFor('kimi', '2.11.0')).toBe('certified');
-    // omp 19.8.11 已观察期转正（certified=['19.8.11']、probation 不再含 omp）。
-    expect(certifiedVersionList('omp')).toEqual(['19.8.11']);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toBeUndefined();
-    expect(certificationStatusFor('omp', '19.8.11')).toBe('certified');
-    expect(certifiedVersionList('omp')).not.toBeUndefined();
+    // omp / opencode：清单内容随「晋级观察期 → 转正」变化，断言只钉语义（体系存在、
+    // 命中认证清单 → certified、命中观察期清单 → probation、未登记版本 → false），
+    // 不钉具体版本号，避免每次晋级/转正都要手改硬编码。
+    for (const engine of ['omp', 'opencode'] as const) {
+      expect(certifiedVersionList(engine), `${engine} 应已建立认证体系`).not.toBeUndefined();
+      const certified = certifiedVersionList(engine) ?? [];
+      const probation = ENGINE_PROBATION_VERSIONS[engine] ?? [];
+      expect([...certified, ...probation].length, `${engine} 应至少有一个有证据的版本`).toBeGreaterThan(0);
+      for (const version of certified) {
+        expect(isVersionCertified(engine, version)).toBe(true);
+        expect(certificationStatusFor(engine, version)).toBe('certified');
+      }
+      for (const version of probation) {
+        expect(certificationStatusFor(engine, version)).toBe('probation');
+      }
+    }
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
     // 所以只能用未登记的 id 走同一张查表路径 —— 这不是造数据，而是守住「查表未命中原样返回
     // undefined」这条分支（若哪天有人把未命中改成空数组，未建体系的引擎会被误判成
@@ -47,12 +58,7 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList(unregistered)).toBeUndefined();
     expect(isVersionCertified(unregistered, undefined)).toBeUndefined();
     expect(isVersionCertified(unregistered, '9.9.9')).toBeUndefined();
-    // opencode 2.6.7 已观察期转正（certified=['2.6.7']、probation 不再含 opencode）；
     // 未登记版本一律 false（与「无体系」的 undefined 区分）。
-    expect(certifiedVersionList('opencode')).toEqual(['2.6.7']);
-    expect(ENGINE_PROBATION_VERSIONS.opencode).toBeUndefined();
-    expect(isVersionCertified('opencode', '2.6.7')).toBe(true);
-    expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
     expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });
@@ -72,11 +78,15 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     expect(certificationStatusFor('dsh', '0.4.0-rc.1')).toBe('probation');
     expect(certifiedState('dsh', '0.4.0-rc.1')).toBe('uncertified');
     expect(certifiedState('dsh', '0.3.0-rc.5')).toBe('uncertified');
-    // omp 19.8.11 已观察期转正（certified=['19.8.11']、probation 不再含 omp）；上一代 19.8.8 已按归档转 superseded。
-    expect(certifiedVersionList('omp')).toEqual(['19.8.11']);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toBeUndefined();
-    expect(certificationStatusFor('omp', '19.8.11')).toBe('certified');
-    expect(certifiedState('omp', '19.8.11')).toBe('certified');
+    // omp：命中认证清单 → certified；观察期版本与已归档上一代 → uncertified（不钉具体版本号）。
+    for (const version of certifiedVersionList('omp') ?? []) {
+      expect(certificationStatusFor('omp', version)).toBe('certified');
+      expect(certifiedState('omp', version)).toBe('certified');
+    }
+    for (const version of ENGINE_PROBATION_VERSIONS.omp ?? []) {
+      expect(certificationStatusFor('omp', version)).toBe('probation');
+      expect(certifiedState('omp', version)).toBe('uncertified');
+    }
     expect(certifiedState('omp', '19.8.8')).toBe('uncertified');
     expect(certifiedState('omp', '19.8.6')).toBe('uncertified');
     // 更早的观察期版本 19.4.4 同样不在清单：未认证。
@@ -167,11 +177,21 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('opencode：2.6.7 已观察期转正（certified 语义）', () => {
-    expect(certifiedVersionList('opencode')).toEqual(['2.6.7']);
-    expect(ENGINE_PROBATION_VERSIONS.opencode).toBeUndefined();
-    expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
-    expect(isVersionCertified('opencode', '2.6.7')).toBe(true);
+  it('opencode：已测区间由认证与观察期清单派生，命中清单 → certified，上一代归档 → uncertified', () => {
+    const certified = certifiedVersionList('opencode') ?? [];
+    const probation = ENGINE_PROBATION_VERSIONS.opencode ?? [];
+    const evidenced = [...new Set([...certified, ...probation])];
+    expect(evidenced.length).toBeGreaterThan(0);
+    const range = testedRange('opencode');
+    expect(range).toBeDefined();
+    expect([...range!.versions].sort()).toEqual([...evidenced].sort());
+    for (const version of certified) {
+      expect(certificationStatusFor('opencode', version)).toBe('certified');
+      expect(isVersionCertified('opencode', version)).toBe(true);
+    }
+    for (const version of probation) {
+      expect(certificationStatusFor('opencode', version)).toBe('probation');
+    }
     // 上一代版本 2.5.1 已按归档转 superseded：不在清单即未认证。
     expect(certifiedState('opencode', '2.5.1')).toBe('uncertified');
   });
@@ -247,8 +267,14 @@ describe('观察期开关与 semver 比较边界', () => {
       expect(isProbationEnabled()).toBe(false);
       expect(probationVersions('opencode')).toEqual([]);
       expect(hasEngineProbation('opencode')).toBe(false);
-      expect(isVersionInProbation('opencode', '2.6.7')).toBe(false);
-      expect(certificationStatusFor('opencode', '2.6.7')).toBe('certified');
+      // 关闭观察期后：观察期版本视同 certified（认证清单里的版本本来就 certified）。
+      for (const version of [
+        ...(certifiedVersionList('opencode') ?? []),
+        ...(ENGINE_PROBATION_VERSIONS.opencode ?? []),
+      ]) {
+        expect(isVersionInProbation('opencode', version)).toBe(false);
+        expect(certificationStatusFor('opencode', version)).toBe('certified');
+      }
       // 未登记观察期清单的引擎同样走「无观察期」分支
       expect(isVersionInProbation('claude', '2.1.357')).toBe(false);
     } finally {
@@ -312,7 +338,10 @@ describe('观察期开关与 semver 比较边界', () => {
     expect(testedRange(unregistered)).toBeUndefined();
     expect(latestTestedVersion(unregistered)).toBeUndefined();
     expect(latestTestedVersion('dsh')).toBe('0.4.0-rc.1');
-    expect(latestTestedVersion('opencode')).toBe('2.6.7');
+    // opencode 的最近实测版本随晋级/转正变化：只断言「有体系 → 取 semver 最大且能被 isVersionTested 命中」。
+    const opencodeLatest = latestTestedVersion('opencode');
+    expect(opencodeLatest).toBeTruthy();
+    expect(isVersionTested('opencode', opencodeLatest!)).toBe(true);
     // 预发布 + build 元数据 / 前导 v 均按同版本命中
     expect(isVersionTested('dsh', '0.4.0-rc.1+build.7')).toBe(true);
     expect(isVersionTested('dsh', 'v0.4.0-rc.1')).toBe(true);
