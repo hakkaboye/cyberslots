@@ -36,16 +36,22 @@ const mockChat = vi.hoisted(() => ({
   claudeModelLabels: null,
   efforts: {} as Record<string, string | undefined>,
   undoing: {},
+  sidebarCollapsed: false,
+  activeSessionId: 's1' as string | null,
+  rightPanels: {} as Record<string, { open?: boolean }>,
+  dockFocusBySession: {} as Record<string, boolean>,
   ui: {} as Record<
     string,
     { bgPending?: { alive: number; pending: number }; backgroundTasks?: { tasks: { id: string; status: string }[] } }
   >,
 }));
 
+// 返回稳定空对象引用，避免 useLayoutWake() / PopoverSurface 的 useEffect 依赖每次渲染拿到新 `{}` 触发死循环。
+const STABLE_EMPTY_OBJ: Record<string, unknown> = Object.freeze({});
 const mockChatState = new Proxy(mockChat, {
   get(target, prop) {
     if (prop in target) return Reflect.get(target, prop);
-    return {};
+    return STABLE_EMPTY_OBJ;
   },
 });
 
@@ -93,6 +99,12 @@ afterEach(async () => {
 
 beforeEach(() => {
   vi.useFakeTimers();
+  if (!(window as unknown as { cyberslots?: unknown }).cyberslots) {
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { turnUsageCosts: async () => [] },
+    });
+  }
 });
 
 function user(id: string, turnId: number): UnifiedMessage {

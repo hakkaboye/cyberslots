@@ -27,6 +27,7 @@ import { timeAgoLong } from '@shared/format';
 import { buildSearchNavItems, isSearchGroupFoldable, type SearchNavItem } from '@shared/searchModel';
 import { useSessionSearchController } from '@shared-ui/hooks/useSessionSearchController';
 import { useChatStore } from '../store/chatStore';
+import { beginSearchNavigation } from '../log/searchNavPerf';
 import { useXAgentStore } from '../store/xagentStore';
 import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -225,6 +226,7 @@ export default function GlobalSearchDialog({
 
   // 执行直达跳转
   const handleOpenSession = (sessionId: string, messageId?: string): void => {
+    beginSearchNavigation({ sessionId, messageId, source: 'global-search' });
     preserveOnCloseRef.current = committedQuery.trim().length > 0;
     restoreScrollTopRef.current = preserveOnCloseRef.current ? listRef.current?.scrollTop ?? 0 : null;
     if (preserveOnCloseRef.current) retainSearchReturn(sessionId);

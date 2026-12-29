@@ -60,6 +60,8 @@ export interface ConversationSurfaceProfile {
   readonly questionPin: CapabilityToggle;
   readonly backToBottom: CapabilityToggle;
   readonly permissionSheet: CapabilityToggle;
+  /** 是否启用渐进挂载（按尾部 40 项起步 + 上下双占位按需补挂；避免大历史一次性全挂引发 2s+ 长任务）。 */
+  readonly progressiveMount: CapabilityToggle;
   /** 是否允许在宿主列内原地展开 subagent / 工作流明细；紧凑卡禁用后统一走窗口级 ExecTranscriptModalHost。 */
   readonly inlineSubagentDetail: CapabilityToggle;
   readonly concentricGeometry: ConcentricGeometry;
@@ -82,6 +84,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     questionPin: { enabled: true },
     backToBottom: { enabled: true },
     permissionSheet: { enabled: true },
+    progressiveMount: { enabled: true },
     inlineSubagentDetail: { enabled: true },
     concentricGeometry: {
       hostRadiusPx: null,
@@ -106,6 +109,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     questionPin: { enabled: true },
     backToBottom: { enabled: true },
     permissionSheet: { enabled: true },
+    progressiveMount: { enabled: true },
     inlineSubagentDetail: { enabled: true },
     concentricGeometry: {
       hostRadiusPx: null,
@@ -130,6 +134,7 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     questionPin: { enabled: true },
     backToBottom: { enabled: true },
     permissionSheet: { enabled: true },
+    progressiveMount: { enabled: true },
     inlineSubagentDetail: { enabled: true },
     concentricGeometry: {
       hostRadiusPx: MISSION_ZOOM_HOST_RADIUS_PX,
@@ -161,6 +166,10 @@ export const SURFACE_PROFILES: Record<UnifiedConversationSurface, ConversationSu
     },
     backToBottom: { enabled: true },
     permissionSheet: { enabled: true },
+    progressiveMount: {
+      enabled: false,
+      reason: '400px 紧凑实况网格卡默认按 maxTurns=2 切片并依赖 PrependAnchorGuard 续载更早轮次，无需叠加全量渐进占位',
+    },
     inlineSubagentDetail: {
       enabled: false,
       reason: '400px 紧凑实况网格卡高度受限且多层内滚易裁切卡头/关闭入口，subagent 与工作流明细统一走窗口级 ExecTranscriptModalHost 大窗',

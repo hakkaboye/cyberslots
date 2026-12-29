@@ -45,6 +45,7 @@ import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './d
 import { appendPendingMessage } from './pendingMessages';
 import { rlog } from '../log/logger';
 import { markSessionSwitchIpcSettled, markSessionSwitchStart } from '../log/perfMonitor';
+import { noteSelectSessionEnd, noteSelectSessionStart } from '../log/searchNavPerf';
 import { useTrustStore } from './trustStore';
 import { readUiPreference, writeUiPreference } from './uiPreferenceStore';
 
@@ -471,6 +472,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 从赛马页切走时保存，切回该会话时恢复；显式从赛马页返回对话则不恢复。
     const raceStore = useRaceStore.getState();
     const prevSessionId = get().activeSessionId;
+    const wasHydratedAtStart = get().ui[id]?.hydrated === true;
+    const selectStartAt = noteSelectSessionStart({
+      sessionId: id,
+      fromSessionId: prevSessionId,
+      wasHydrated: wasHydratedAtStart,
+    });
     const currentRaceId = raceStore.activeRaceId;
     if (currentRaceId) {
       if (prevSessionId && prevSessionId !== id) raceStore.setRaceView(prevSessionId, currentRaceId);
@@ -508,12 +515,23 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       if (get().activeSessionId === id) void window.cyberslots.sessionWarmUp(id);
     }, WARM_UP_DELAY);
     // 切回该会话时恢复它上次停留的赛马页；仅当赛马快照仍存在。
+    let openedRace = false;
     if (opts?.restoreRace !== false) {
       const after = useRaceStore.getState();
       const savedRaceId = after.raceViews[id];
-      if (savedRaceId && after.races[savedRaceId]) after.openRace(savedRaceId);
+      if (savedRaceId && after.races[savedRaceId]) {
+        after.openRace(savedRaceId);
+        openedRace = true;
+      }
     }
     syncVisibleSidechatRead(set, get);
+    noteSelectSessionEnd({
+      sessionId: id,
+      startedAt: selectStartAt,
+      wasHydrated,
+      sameSession: prevSessionId === id,
+      openedRace,
+    });
   },
 
   async activateSessionFromNotification(sessionId) {

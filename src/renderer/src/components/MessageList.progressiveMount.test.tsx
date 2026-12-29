@@ -415,7 +415,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
 
     await idle.flushOneIdle();
     expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(52);
-    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: false });
+    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: false, kind: 'prefix' });
 
     // 多条目同批投递 [true, false]：必须以最新条目 false 为准并取消挂起批次，不得被 entries.some 锁死。
     await io.emitNearEntries([{ isIntersecting: true }, { isIntersecting: false }]);
@@ -425,12 +425,12 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await io.emitNearEntries([{ isIntersecting: false }, { isIntersecting: true }]);
     await idle.flushOneIdle();
     expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(64);
-    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: false });
+    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: false, kind: 'prefix' });
 
     await idle.flushOneIdle();
     expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(70);
     expect(scroller.querySelector('[data-progressive-placeholder]')).toBeNull();
-    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: true });
+    expect(onMountedBatch).toHaveBeenLastCalledWith({ done: true, kind: 'prefix' });
     expect(nearIo.disconnected).toBe(true);
     expect(directIo.disconnected).toBe(true);
   });
@@ -440,7 +440,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     const raf = installRafStub();
     const io = installIntersectionStub();
     const sid = 'sess-prog-direct';
-    const msgs = makeMessages(120);
+    const msgs = makeMessages(150);
     seedSession(sid, msgs, true);
 
     const scroller = document.createElement('div');
@@ -509,11 +509,18 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(104);
     expect(raf.callbacks.size).toBe(1);
 
+    // 1.25x/1.5x DPI 亚像素余量边界（bottom=47 === rootTop - 1，严格落在闭区间 [rootTop-1, rootTop]）：
+    // 同时击杀 DIRECT_OVERSHOOT_EPS_PX 缩为 0/0.5 与 `<` 误写为 `<=` 两类变异，仍推进 +32 项（104 -> 136）。
+    phRect = { top: -403, bottom: 47, height: 450 };
+    await raf.flushOneRaf();
+    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(136);
+    expect(raf.callbacks.size).toBe(1);
+
     // 严格离开 scroller 上缘 >1px（bottom=40 < 48-1=47，但仍 >0 以严格证明消费了 scrollParentOf 而非 window top=0）：
     // 同帧 Step 13 rAF 先于 Step 15 directIo(false) 执行时直接让出，避免多挂一批冗余 32 项！
     phRect = { top: -410, bottom: 40, height: 450 };
     await raf.flushOneRaf();
-    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(104);
+    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(136);
     expect(raf.callbacks.size).toBe(0);
 
     // 同帧 Step 15 directIo(false) 送达后收敛；再次进入直露态并在仍相交时离开，验证 cancelAnimationFrame 立即取消。
@@ -875,7 +882,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     expect(hRestore.querySelectorAll('[data-msg-id]')).toHaveLength(70);
     await unmountRoot(rRestore);
 
-    // searchHighlight 首挂命中前缀立即全挂
+    // searchHighlight 首挂命中早期消息：仅挂锚点周边窗口（不再从 start=0 全挂）
     const { host: hSearch, root: rSearch } = mountHost();
     await act(async () => {
       useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-3', query: '', nonce: 1 } });
@@ -884,42 +891,137 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
           sessionId={sid}
           messages={msgs}
           progressiveMount={true}
+          hasRestoreRatio={true}
           fetchTurnCosts={false}
           disableTranscriptHost={true}
         />,
       );
     });
-    expect(hSearch.querySelectorAll('[data-msg-id]')).toHaveLength(70);
+    expect(hSearch.querySelectorAll('[data-msg-id]')).toHaveLength(40);
+    expect(hSearch.querySelector('[data-msg-id="m-3"]')).not.toBeNull();
+    expect(hSearch.querySelector('[data-progressive-placeholder="top"]')).toBeNull();
+    expect(hSearch.querySelector('[data-progressive-placeholder="bottom"]')).not.toBeNull();
     await unmountRoot(rSearch);
     useChatStore.setState({ searchHighlight: null });
 
-    // searchHighlight 运行时命中（已挂尾 40 项、mountState.start>0 时收到搜索定位）：立即全挂、发 done:true 并断开双 IO
+    // searchHighlight 运行时命中大历史中间位置（200 条里命中 m-80）：仅挂锚点周边窗口 [60, 101) = 41 项，
+    // 清空 searchHighlight 后维持窗口不弹回，向上/向下均按需补挂，点「回到底部」一键切回尾部 40 项。
+    const sidLong = 'sess-prog-anchor-long';
+    const longMsgs = makeMessages(200, 'lm');
+    seedSession(sidLong, longMsgs, true);
     const onSearchBatch = vi.fn();
+    const onHiddenSuffixChange = vi.fn();
+    const jumpToTailRef = createRef<(() => boolean) | null>() as { current: (() => boolean) | null };
     const { host: hSearchRt, root: rSearchRt } = mountHost();
     await act(async () => {
       rSearchRt.render(
         <MessageList
-          sessionId={sid}
-          messages={msgs}
+          sessionId={sidLong}
+          messages={longMsgs}
           progressiveMount={true}
+          atBottom={false}
+          hasRestoreRatio={true}
           fetchTurnCosts={false}
           disableTranscriptHost={true}
+          jumpToTailRef={jumpToTailRef}
           onMountedBatch={onSearchBatch}
+          onHiddenSuffixChange={onHiddenSuffixChange}
         />,
       );
     });
-    const searchNear = io.findLatestByMargin('600px 0px')!;
-    const searchDirect = io.findLatestByMargin('0px')!;
-    expect(hSearchRt.querySelectorAll('[data-msg-id]')).toHaveLength(40);
+    expect(hSearchRt.querySelectorAll('[data-msg-id]')).toHaveLength(200);
     await act(async () => {
-      useChatStore.setState({ searchHighlight: { sessionId: sid, messageId: 'm-2', query: '', nonce: 2 } });
+      useChatStore.setState({ searchHighlight: { sessionId: sidLong, messageId: 'lm-80', query: '', nonce: 2 } });
     });
-    expect(hSearchRt.querySelectorAll('[data-msg-id]')).toHaveLength(70);
-    expect(hSearchRt.querySelector('[data-progressive-placeholder]')).toBeNull();
-    expect(onSearchBatch).toHaveBeenCalledWith({ done: true });
-    expect(searchNear.disconnected).toBe(true);
-    expect(searchDirect.disconnected).toBe(true);
+    // 从全挂切到另一个冷/未全挂会话验证锚点窗口（含 hasRestoreRatio=true 仍不爆炸全挂）
+    const sidAnchor = 'sess-prog-anchor-restore';
+    seedSession(sidAnchor, longMsgs, true);
+    onSearchBatch.mockClear();
+    onHiddenSuffixChange.mockClear();
+    await act(async () => {
+      rSearchRt.render(
+        <MessageList
+          sessionId={sidAnchor}
+          messages={longMsgs}
+          progressiveMount={true}
+          atBottom={false}
+          hasRestoreRatio={true}
+          fetchTurnCosts={false}
+          disableTranscriptHost={true}
+          jumpToTailRef={jumpToTailRef}
+          onMountedBatch={onSearchBatch}
+          onHiddenSuffixChange={onHiddenSuffixChange}
+        />,
+      );
+    });
+    await act(async () => {
+      useChatStore.setState({ searchHighlight: { sessionId: sidAnchor, messageId: 'lm-80', query: '', nonce: 3 } });
+    });
+    // 注意：sidAnchor 初始因 hasRestoreRatio 挂了 200 项，换新会话带 searchHighlight 挂载验证首帧锚点窗口：
     await unmountRoot(rSearchRt);
+    const sidAnchorFresh = 'sess-prog-anchor-fresh';
+    seedSession(sidAnchorFresh, longMsgs, true);
+    onSearchBatch.mockClear();
+    onHiddenSuffixChange.mockClear();
+    useChatStore.setState({ searchHighlight: { sessionId: sidAnchorFresh, messageId: 'lm-80', query: '', nonce: 4 } });
+    const { host: hFresh, root: rFresh } = mountHost();
+    await act(async () => {
+      rFresh.render(
+        <MessageList
+          sessionId={sidAnchorFresh}
+          messages={longMsgs}
+          progressiveMount={true}
+          atBottom={false}
+          hasRestoreRatio={true}
+          fetchTurnCosts={false}
+          disableTranscriptHost={true}
+          jumpToTailRef={jumpToTailRef}
+          onMountedBatch={onSearchBatch}
+          onHiddenSuffixChange={onHiddenSuffixChange}
+        />,
+      );
+    });
+    // 窗口居中于 lm-80：[60, 101) = 41 项；同时存在上下双占位，且定位期间暂停自动扩窗
+    expect(hFresh.querySelectorAll('[data-msg-id]')).toHaveLength(41);
+    expect(hFresh.querySelector('[data-msg-id="lm-80"]')).not.toBeNull();
+    expect(hFresh.querySelector('[data-progressive-placeholder="top"]')).not.toBeNull();
+    expect(hFresh.querySelector('[data-progressive-placeholder="bottom"]')).not.toBeNull();
+    expect(onHiddenSuffixChange).toHaveBeenLastCalledWith(true);
+    // 定位期间即使触发 near/direct IO，也必须暂停扩窗
+    await io.emitNear(true);
+    await io.emitDirect(true);
+    expect(idle.callbacks.size).toBe(0);
+    expect(hFresh.querySelectorAll('[data-msg-id]')).toHaveLength(41);
+    // 消费 searchHighlight 后仍稳稳停留在锚点窗口（不回弹到尾部，也不因 hasRestoreRatio 爆炸全挂）
+    await act(async () => {
+      useChatStore.setState({ searchHighlight: null });
+    });
+    expect(hFresh.querySelectorAll('[data-msg-id]')).toHaveLength(41);
+    expect(hFresh.querySelector('[data-msg-id="lm-80"]')).not.toBeNull();
+    // 底部占位触发 nearIo 后向下按需扩展 +12 项（41 -> 53，挂出 lm-112）
+    await io.emitDirect(false);
+    await io.emitNear(true);
+    expect(idle.callbacks.size).toBeGreaterThan(0);
+    await idle.flushOneIdle();
+    expect(hFresh.querySelectorAll('[data-msg-id]')).toHaveLength(53);
+    expect(hFresh.querySelector('[data-msg-id="lm-112"]')).not.toBeNull();
+    expect(onSearchBatch).toHaveBeenCalledWith({ done: false, kind: 'suffix' });
+    // 即使仍有活跃 searchHighlight，点击「回到底部」也会清掉高亮并一键切回尾部 40 项（不受 hasRestoreRatio 影响）
+    await act(async () => {
+      useChatStore.setState({ searchHighlight: { sessionId: sidAnchorFresh, messageId: 'lm-80', query: '', nonce: 5 } });
+    });
+    let teleported = false;
+    await act(async () => {
+      teleported = jumpToTailRef.current?.() === true;
+    });
+    expect(teleported).toBe(true);
+    expect(useChatStore.getState().searchHighlight).toBeNull();
+    expect(hFresh.querySelectorAll('[data-msg-id]')).toHaveLength(40);
+    expect(hFresh.querySelector('[data-msg-id="lm-199"]')).not.toBeNull();
+    expect(hFresh.querySelector('[data-progressive-placeholder="bottom"]')).toBeNull();
+    expect(hFresh.querySelector('[data-progressive-placeholder="top"]')).not.toBeNull();
+    expect(onHiddenSuffixChange).toHaveBeenLastCalledWith(false);
+    await unmountRoot(rFresh);
     useChatStore.setState({ searchHighlight: null });
 
     // ensureMountedRef 同步全挂 + 断开双 observer
@@ -946,7 +1048,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
       ensureMountedRef.current?.();
     });
     expect(hEnsure.querySelectorAll('[data-msg-id]')).toHaveLength(70);
-    expect(onMountedBatch).toHaveBeenCalledWith({ done: true });
+    expect(onMountedBatch).toHaveBeenCalledWith({ done: true, kind: 'prefix' });
     expect(ensureNear.disconnected).toBe(true);
     expect(ensureDirect.disconnected).toBe(true);
     await unmountRoot(rEnsure);

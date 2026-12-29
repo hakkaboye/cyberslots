@@ -13,6 +13,7 @@ import {
 import { timeAgo } from '@shared/format';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useT } from '../../i18n';
+import { beginQuickZoomPerf, endQuickZoomPerf } from '../../log/quickZoomPerf';
 import { MOTION_MODAL, resolveMotionMs } from '../../lib/motionTokens';
 import { useChatStore } from '../../store/chatStore';
 import { worktreeDisplayRoot } from '../../workspaceContext';
@@ -62,7 +63,7 @@ function QuickZoomContent({
   onSentSuccess?: (sessionId: string) => void;
 }): JSX.Element {
   const t = useT();
-  const model = useSessionCardModel(meta, { viewMode: 'live' });
+  const model = useSessionCardModel(meta, { viewMode: 'live', skipCardDerivations: true });
   const timeLabel = timeAgo(
     model.column === 'done' ? (meta.completedAt ?? meta.updatedAt) : meta.updatedAt,
     model.lang,
@@ -265,9 +266,16 @@ export function MissionControlQuickZoom({
   useEffect(() => {
     if (!sessionId) return;
     const store = useChatStore.getState();
+    const ui = store.ui[sessionId];
+    beginQuickZoomPerf({
+      sessionId,
+      hydrated: ui?.hydrated === true,
+      totalMessages: ui?.messages.length ?? 0,
+    });
     store.pinHistory(sessionId);
     store.hydrateSession(sessionId);
     return () => {
+      endQuickZoomPerf(sessionId);
       useChatStore.getState().unpinHistory(sessionId);
     };
   }, [sessionId]);

@@ -1,0 +1,170 @@
+/**
+ * messageListDerivedCache — MessageList 闭合回合派生表的流式尾增快路径缓存。
+ *
+ * 背景：
+ *   10,000+ 条消息的大历史会话在流式输出（60Hz text/thinking/tool.upsert 尾更新）时，
+ *   `buildTurnConclusions`（内部重跑完整 `buildStream`）、`summarizeTurnMetrics`、
+ *   `turnCostRequests` 与 `collectPreSwitchErrorIds` 原本在每帧都会 O(n) 全表重扫。
+ *   这四项均只取决于已闭合回合（`turn_end`）与切引擎错误边界：当仅尾部进行中回合的
+ *   非 `turn_end` / 非 `error` / 非 `system` 消息就地更新或追加，且之前所有消息引用
+ *   未变时，四项派生结果数学上 100% 恒等，直接零分配复用上一帧快照。
+ */
+
+import { collectPreSwitchErrorIds } from '@shared/engineSwitch';
+import { buildTurnConclusions } from '@shared/turnFold';
+import type { TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
+import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
+
+export interface TurnCostDerivedState {
+  readonly turnEnds: UnifiedMessage[];
+  readonly requests: TurnUsageCostRequest[];
+}
+
+export const EMPTY_TURN_COST_DERIVED: TurnCostDerivedState = { turnEnds: [], requests: [] };
+const EMPTY_CONCLUSIONS = new Map<string, string>();
+const EMPTY_METRICS = new Map<string, TurnMetrics>();
+const EMPTY_ERROR_IDS: ReadonlySet<string> = new Set();
+
+export interface MessageListDerivedCache {
+  readonly prevMessages: UnifiedMessage[];
+  readonly fetchTurnCosts: boolean;
+  readonly lastTurnEndIndex: number;
+  readonly lastTurnEndTurnId: number | undefined;
+  readonly turnCostState: TurnCostDerivedState;
+  readonly turnConclusions: Map<string, string>;
+  readonly turnMetrics: Map<string, TurnMetrics>;
+  readonly preSwitchErrorIds: ReadonlySet<string>;
+}
+
+export function createEmptyMessageListDerivedCache(): MessageListDerivedCache {
+  return {
+    prevMessages: [],
+    fetchTurnCosts: false,
+    lastTurnEndIndex: -1,
+    lastTurnEndTurnId: undefined,
+    turnCostState: EMPTY_TURN_COST_DERIVED,
+    turnConclusions: EMPTY_CONCLUSIONS,
+    turnMetrics: EMPTY_METRICS,
+    preSwitchErrorIds: EMPTY_ERROR_IDS,
+  };
+}
+
+function turnMetricsEqual(a: TurnMetrics, b: TurnMetrics): boolean {
+  return (
+    a.calls === b.calls &&
+    a.estimatedCalls === b.estimatedCalls &&
+    a.llmMs === b.llmMs &&
+    a.toolCalls === b.toolCalls &&
+    a.toolMs === b.toolMs &&
+    a.wallMs === b.wallMs
+  );
+}
+
+function isBoundarySensitiveKind(kind: UnifiedMessage['kind']): boolean {
+  return kind === 'turn_end' || kind === 'error' || kind === 'system';
+}
+
+function canReuseClosedTurnDerived(
+  prev: MessageListDerivedCache,
+  messages: UnifiedMessage[],
+  fetchTurnCosts: boolean,
+): boolean {
+  if (prev.fetchTurnCosts !== fetchTurnCosts) return false;
+  if (prev.prevMessages === messages) return true;
+  const prevMsgs = prev.prevMessages;
+  const prevLen = prevMsgs.length;
+  const nextLen = messages.length;
+  if (prevLen === 0 || nextLen < prevLen || nextLen - prevLen > 4) return false;
+  // 变更起点位于上一帧尾部（prevLen - 1），且最后一条 turn_end 必须严格位于其之前。
+  const prefixEnd = prevLen - 1;
+  if (prev.lastTurnEndIndex >= prefixEnd) return false;
+  const oldTail = prevMsgs[prefixEnd]!;
+  if (isBoundarySensitiveKind(oldTail.kind)) return false;
+  if (prev.lastTurnEndTurnId !== undefined && oldTail.turnId === prev.lastTurnEndTurnId) return false;
+  for (let i = prefixEnd; i < nextLen; i += 1) {
+    const m = messages[i]!;
+    if (isBoundarySensitiveKind(m.kind)) return false;
+    if (prev.lastTurnEndTurnId !== undefined && m.turnId === prev.lastTurnEndTurnId) return false;
+  }
+  // 精确核验前缀引用全部一致（仅做指针等值比对，零对象分配，10k 条耗时 ~0.015ms）。
+  for (let i = prefixEnd - 1; i >= 0; i -= 1) {
+    if (prevMsgs[i] !== messages[i]) return false;
+  }
+  return true;
+}
+
+export function deriveMessageListClosedTurnState(
+  messages: UnifiedMessage[],
+  fetchTurnCosts: boolean,
+  prev: MessageListDerivedCache,
+): MessageListDerivedCache {
+  if (canReuseClosedTurnDerived(prev, messages, fetchTurnCosts)) {
+    if (prev.prevMessages === messages) return prev;
+    return { ...prev, prevMessages: messages };
+  }
+
+  let lastTurnEndIndex = -1;
+  let lastTurnEndTurnId: number | undefined;
+  const turnEnds: UnifiedMessage[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    const m = messages[i]!;
+    if (m.kind === 'turn_end') {
+      lastTurnEndIndex = i;
+      lastTurnEndTurnId = m.turnId;
+      if (fetchTurnCosts) turnEnds.push(m);
+    }
+  }
+
+  let turnCostState: TurnCostDerivedState = EMPTY_TURN_COST_DERIVED;
+  if (fetchTurnCosts) {
+    const prevCosts = prev.turnCostState;
+    if (
+      prevCosts.turnEnds.length === turnEnds.length &&
+      prevCosts.turnEnds.every((m, idx) => m === turnEnds[idx])
+    ) {
+      turnCostState = prevCosts;
+    } else {
+      const requests: TurnUsageCostRequest[] = turnEnds.map((m) => {
+        const te = m as Extract<UnifiedMessage, { kind: 'turn_end' }>;
+        return {
+          messageId: te.id,
+          createdAt: te.createdAt,
+          usage: te.usage,
+          modelId: te.modelId,
+          resolvedModel: te.resolvedModel,
+        };
+      });
+      turnCostState = { turnEnds, requests };
+    }
+  }
+
+  const turnConclusions = buildTurnConclusions(messages);
+  const preSwitchErrorIds = collectPreSwitchErrorIds(messages);
+
+  // 单回合过程指标：逐 id 值相等复用旧对象引用，防止 TurnStats memo 被无关变化击穿。
+  const rawMetrics = summarizeTurnMetrics(messages);
+  const prevMetrics = prev.turnMetrics;
+  const stabilized = new Map<string, TurnMetrics>();
+  let allSame = rawMetrics.size === prevMetrics.size;
+  for (const [id, metrics] of rawMetrics) {
+    const old = prevMetrics.get(id);
+    if (old && turnMetricsEqual(old, metrics)) {
+      stabilized.set(id, old);
+    } else {
+      allSame = false;
+      stabilized.set(id, metrics);
+    }
+  }
+  const turnMetrics = allSame ? prevMetrics : stabilized;
+
+  return {
+    prevMessages: messages,
+    fetchTurnCosts,
+    lastTurnEndIndex,
+    lastTurnEndTurnId,
+    turnCostState,
+    turnConclusions,
+    turnMetrics,
+    preSwitchErrorIds,
+  };
+}

@@ -119,9 +119,11 @@ export function useSessionCardModel(
     viewMode: MissionCardViewMode;
     column?: MissionCardColumn;
     isHeld?: boolean;
+    /** Quick Zoom 弹窗只展示完整流与头部状态，跳过卡片级全量消息摘要扫描（plan/stats/summary/step/pending）。 */
+    skipCardDerivations?: boolean;
   },
 ): SessionCardModel {
-  const { viewMode, isHeld = false } = opts;
+  const { viewMode, isHeld = false, skipCardDerivations = false } = opts;
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
 
@@ -187,12 +189,22 @@ export function useSessionCardModel(
   const liveTailLoadingOlder = tailReady ? Boolean(liveTail!.loadingOlder) : false;
   const liveTailLoadOlderError = tailReady ? liveTail!.loadOlderError : undefined;
   const pending = useMemo(
-    () => (hasLiveMessages ? (findPendingRequest(messages) ?? (uiHydrated ? null : uiPendingRequest)) : uiPendingRequest),
-    [hasLiveMessages, messages, uiHydrated, uiPendingRequest],
+    () =>
+      skipCardDerivations
+        ? null
+        : hasLiveMessages
+          ? (findPendingRequest(messages) ?? (uiHydrated ? null : uiPendingRequest))
+          : uiPendingRequest,
+    [skipCardDerivations, hasLiveMessages, messages, uiHydrated, uiPendingRequest],
   );
   const plan = useMemo(
-    () => (hasLiveMessages ? planProgress(messages) : (uiPlanProgress ?? uiCardSummary?.plan ?? null)),
-    [hasLiveMessages, messages, uiPlanProgress, uiCardSummary],
+    () =>
+      skipCardDerivations
+        ? null
+        : hasLiveMessages
+          ? planProgress(messages)
+          : (uiPlanProgress ?? uiCardSummary?.plan ?? null),
+    [skipCardDerivations, hasLiveMessages, messages, uiPlanProgress, uiCardSummary],
   );
   const origin = useMemo<CardOriginInfo | null>(() => {
     if (meta.chatMode !== 'work' || !meta.cwd) return null;
@@ -203,22 +215,40 @@ export function useSessionCardModel(
       : { name: pathBaseName(key), workspace: false };
   }, [meta, workspaces]);
 
-  const err = useMemo(() => (meta.status === 'error' ? lastError(messages) : null), [meta.status, messages]);
+  const err = useMemo(
+    () => (skipCardDerivations || meta.status !== 'error' ? null : lastError(messages)),
+    [skipCardDerivations, meta.status, messages],
+  );
   const unanswered = useMemo(
-    () => (meta.status === 'error' ? hasUnansweredUserTurn(messages) : false),
-    [meta.status, messages],
+    () => (skipCardDerivations || meta.status !== 'error' ? false : hasUnansweredUserTurn(messages)),
+    [skipCardDerivations, meta.status, messages],
   );
   const summary = useMemo(
-    () => (column === 'done' ? (hasLiveMessages ? finalReply(messages) : (uiCardSummary?.summary ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
+    () =>
+      skipCardDerivations || column !== 'done'
+        ? null
+        : hasLiveMessages
+          ? finalReply(messages)
+          : (uiCardSummary?.summary ?? null),
+    [skipCardDerivations, column, hasLiveMessages, messages, uiCardSummary],
   );
   const stats = useMemo(
-    () => (column === 'done' ? (hasLiveMessages ? fileStats(messages) : (uiCardSummary?.stats ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
+    () =>
+      skipCardDerivations || column !== 'done'
+        ? null
+        : hasLiveMessages
+          ? fileStats(messages)
+          : (uiCardSummary?.stats ?? null),
+    [skipCardDerivations, column, hasLiveMessages, messages, uiCardSummary],
   );
   const step = useMemo(
-    () => (column === 'interrupted' ? (hasLiveMessages ? lastStep(messages) : (uiCardSummary?.step ?? null)) : null),
-    [column, hasLiveMessages, messages, uiCardSummary],
+    () =>
+      skipCardDerivations || column !== 'interrupted'
+        ? null
+        : hasLiveMessages
+          ? lastStep(messages)
+          : (uiCardSummary?.step ?? null),
+    [skipCardDerivations, column, hasLiveMessages, messages, uiCardSummary],
   );
 
   const unreadVisible = isSessionUnreadVisible(meta, sessionActivity);
