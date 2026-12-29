@@ -191,6 +191,15 @@ function inside(child: string, root: string): boolean {
   return isAbsolute(child) && isPathWithinPhysical(child, root);
 }
 
+function requireRecordArg(channel: string, value: unknown, detail: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) deny(channel, detail);
+  return value as Record<string, unknown>;
+}
+
+function strArg(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
 function requireSandboxPath(channel: string, value: unknown, opts: { sourceOnly?: boolean } = {}): void {
   if (typeof value === 'string' && inside(value, state.sandboxDir)) return;
   const managedRoot = state.workspaceAccess ? join(state.workspaceAccess.userDataDir, 'worktrees') : undefined;
@@ -505,6 +514,12 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.promptsImport,
   IPC.promptsImportStarters,
   IPC.promptsInfo,
+  IPC.customAcpList,
+  IPC.customAcpUpsert,
+  IPC.customAcpDelete,
+  IPC.customAcpReorder,
+  IPC.customAcpSetGroupAnchor,
+  IPC.customAcpDiscover,
 ]);
 
 export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void {
@@ -676,6 +691,13 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     requireSandboxPath(channel, req?.cwd);
     return;
   }
+  if (channel === IPC.customAcpGetTrustSummary) {
+    const [profileId, cwd] = args;
+    if (typeof profileId !== 'string' || !profileId.trim()) deny(channel, 'missing custom ACP profile id');
+    if (cwd === CUSTOM_ACP_CHAT_ONLY_CWD) return;
+    requireSandboxPath(channel, cwd);
+    return;
+  }
   if (channel === IPC.sessionDelete || channel === IPC.sessionSetArchived) {
     requireOwnedSession(channel, args);
     return;
@@ -835,6 +857,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.engineCliUpdateCancel,
     IPC.engineCliRollback,
     IPC.dialogPickFolder,
+    IPC.customAcpPickExecutable,
     IPC.sessionExport,
     IPC.sessionExportLogs,
     IPC.promptsImportFile,
@@ -844,6 +867,7 @@ export function assertHarnessIpcAllowed(channel: string, args: unknown[]): void 
     IPC.htmlPreviewOpenExternal,
     IPC.logsOpenDir,
     IPC.mcpTest,
+    IPC.customAcpProbe,
     IPC.openIn,
     IPC.gitCommitPlan,
     IPC.gitCommit,

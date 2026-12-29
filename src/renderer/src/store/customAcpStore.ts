@@ -20,9 +20,11 @@ interface CustomAcpStore {
   snapshot: AdminCustomAcpStoreSnapshot;
   loaded: boolean;
   loading: boolean;
+  loadError: string | null;
   discovered: DiscoveredCustomAcpCandidate[];
   discovering: boolean;
   discoverScannedAt: number | null;
+  discoverError: string | null;
   probingId: string | null;
   lastProbeById: Record<string, CustomAcpProbeResult>;
   load(): Promise<void>;
@@ -57,14 +59,17 @@ function probesAfterSnapshot(
 }
 
 let customAcpLoadSeq = 0;
+let customAcpDiscoverSeq = 0;
 
 export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
   snapshot: EMPTY_SNAPSHOT,
   loaded: false,
   loading: false,
+  loadError: null,
   discovered: [],
   discovering: false,
   discoverScannedAt: null,
+  discoverError: null,
   probingId: null,
   lastProbeById: {},
 
@@ -72,7 +77,7 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
     if (get().loading) return;
     if (typeof window === 'undefined' || !window.cyberslots?.customAcpList) return;
     const requestId = ++customAcpLoadSeq;
-    set({ loading: true });
+    set({ loading: true, loadError: null });
     try {
       const snapshot = await window.cyberslots.customAcpList();
       if (requestId !== customAcpLoadSeq) {
@@ -83,32 +88,45 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
         snapshot,
         loaded: true,
         loading: false,
+        loadError: null,
         lastProbeById: probesAfterSnapshot(s.snapshot, s.lastProbeById, snapshot),
       }));
     } catch (err) {
-      rlog.warn('custom-acp', 'failed to load custom ACP profiles', {
-        err: err instanceof Error ? err.message : String(err),
-      });
-      set({ loading: false });
+      const message = err instanceof Error ? err.message : String(err);
+      rlog.warn('custom-acp', 'failed to load custom ACP profiles', { err: message });
+      if (requestId !== customAcpLoadSeq) {
+        set({ loading: false });
+        return;
+      }
+      set({ loading: false, loadError: message });
     }
   },
 
   async discover() {
     if (get().discovering) return;
     if (typeof window === 'undefined' || !window.cyberslots?.customAcpDiscover) return;
-    set({ discovering: true });
+    const requestId = ++customAcpDiscoverSeq;
+    set({ discovering: true, discoverError: null });
     try {
       const result = await window.cyberslots.customAcpDiscover();
+      if (requestId !== customAcpDiscoverSeq) {
+        set({ discovering: false });
+        return;
+      }
       set({
         discovered: result.items,
         discoverScannedAt: result.scannedAt,
         discovering: false,
+        discoverError: null,
       });
     } catch (err) {
-      rlog.warn('custom-acp', 'failed to discover local ACP CLIs', {
-        err: err instanceof Error ? err.message : String(err),
-      });
-      set({ discovering: false });
+      const message = err instanceof Error ? err.message : String(err);
+      rlog.warn('custom-acp', 'failed to discover local ACP CLIs', { err: message });
+      if (requestId !== customAcpDiscoverSeq) {
+        set({ discovering: false });
+        return;
+      }
+      set({ discovering: false, discoverError: message });
     }
   },
 
@@ -126,6 +144,7 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
       set((s) => ({
         snapshot,
         loaded: true,
+        loadError: null,
         lastProbeById: probesAfterSnapshot(s.snapshot, s.lastProbeById, snapshot),
       }));
     });
@@ -137,6 +156,7 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
     set((s) => ({
       snapshot,
       loaded: true,
+      loadError: null,
       lastProbeById: probesAfterSnapshot(s.snapshot, s.lastProbeById, snapshot),
     }));
     return snapshot;
@@ -148,20 +168,22 @@ export const useCustomAcpStore = create<CustomAcpStore>((set, get) => ({
     set((s) => {
       const nextProbes = { ...s.lastProbeById };
       delete nextProbes[id];
-      return { snapshot, loaded: true, lastProbeById: nextProbes };
+      return { snapshot, loaded: true, loadError: null, lastProbeById: nextProbes };
     });
     return snapshot;
   },
 
   async reorder(ids) {
     const snapshot = await window.cyberslots.customAcpReorder(ids);
-    set({ snapshot, loaded: true });
+    customAcpLoadSeq += 1;
+    set({ snapshot, loaded: true, loadError: null });
     return snapshot;
   },
 
   async setGroupAnchor(anchor) {
     const snapshot = await window.cyberslots.customAcpSetGroupAnchor(anchor);
-    set({ snapshot, loaded: true });
+    customAcpLoadSeq += 1;
+    set({ snapshot, loaded: true, loadError: null });
     return snapshot;
   },
 

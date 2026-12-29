@@ -35,6 +35,7 @@ import {
   type DiscoveredCustomAcpCandidate,
 } from '@shared/customAcp';
 import { ACP_MANIFEST, BUILT_IN_ENGINE_IDS, type BuiltInEngineId } from '@shared/engines';
+import { stripIpcError } from '@shared/ipcError';
 import { useT, type MsgKey } from '../i18n';
 import { useCustomAcpStore } from '../store/customAcpStore';
 import { showToast } from '../store/toastStore';
@@ -73,14 +74,20 @@ const TIER_BADGE_MAP: Record<CustomAcpDiscoveryKind, { key: MsgKey; cls: string 
   heuristic: { key: 'customAcpTierHeuristic', cls: 'bg-warn/14 text-warn' },
 };
 
+function isHarnessDeniedError(err: unknown): boolean {
+  return stripIpcError(err).includes('CS_HARNESS_DENIED');
+}
+
 interface ProfileDraft {
   id?: string;
   label: string;
   enabled: boolean;
   command: string;
+  nodeRuntime: string;
   argsText: string;
   defaultModel: string;
   defaultEffort: string;
+  promptUsageMode?: AdminCustomAcpProfile['promptUsageMode'];
   systemPrompt: string;
   iconKind: 'monogram' | 'fallback';
   iconText: string;
@@ -95,6 +102,7 @@ function emptyDraft(): ProfileDraft {
     label: '',
     enabled: true,
     command: '',
+    nodeRuntime: '',
     argsText: '--acp',
     defaultModel: '',
     defaultEffort: '',
@@ -114,9 +122,11 @@ function draftFromProfile(profile: AdminCustomAcpProfile): ProfileDraft {
     label: profile.label,
     enabled: profile.enabled,
     command: profile.command,
+    nodeRuntime: profile.nodeRuntime ?? '',
     argsText: profile.args.join('\n'),
     defaultModel: profile.defaultModel ?? '',
     defaultEffort: profile.defaultEffort ?? '',
+    ...(profile.promptUsageMode ? { promptUsageMode: profile.promptUsageMode } : {}),
     systemPrompt: profile.systemPrompt ?? '',
     iconKind: profile.icon?.kind === 'fallback' ? 'fallback' : 'monogram',
     iconText: profile.icon?.text ?? '',
@@ -131,9 +141,12 @@ export function SettingsCustomAcp(): JSX.Element {
   const t = useT();
   const snapshot = useCustomAcpStore((s) => s.snapshot);
   const loaded = useCustomAcpStore((s) => s.loaded);
+  const loading = useCustomAcpStore((s) => s.loading);
+  const loadError = useCustomAcpStore((s) => s.loadError);
   const discovered = useCustomAcpStore((s) => s.discovered);
   const discovering = useCustomAcpStore((s) => s.discovering);
   const discoverScannedAt = useCustomAcpStore((s) => s.discoverScannedAt);
+  const discoverError = useCustomAcpStore((s) => s.discoverError);
   const probingId = useCustomAcpStore((s) => s.probingId);
   const lastProbeById = useCustomAcpStore((s) => s.lastProbeById);
   const load = useCustomAcpStore((s) => s.load);
@@ -152,6 +165,7 @@ export function SettingsCustomAcp(): JSX.Element {
   const [newEnvKey, setNewEnvKey] = useState('');
   const [newEnvVal, setNewEnvVal] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [probeDisabledByHarness, setProbeDisabledByHarness] = useState(false);
 
   useEffect(() => {
     if (!loaded) void load();
@@ -187,9 +201,11 @@ export function SettingsCustomAcp(): JSX.Element {
       label: candidate.label,
       enabled: true,
       command: candidate.runnable ? candidate.commandPath : '',
+      nodeRuntime: '',
       argsText: candidate.args.join('\n'),
       defaultModel: '',
       defaultEffort: '',
+      ...(candidate.promptUsageMode ? { promptUsageMode: candidate.promptUsageMode } : {}),
       systemPrompt: '',
       iconKind: 'monogram',
       iconText: defaultMonogramText(candidate.label),
@@ -210,6 +226,16 @@ export function SettingsCustomAcp(): JSX.Element {
     }
   };
 
+  const handleBrowseNodeRuntime = async (): Promise<void> => {
+    try {
+      const picked = await pickExecutable();
+      if (!picked) return;
+      setDraft((prev) => (prev ? { ...prev, nodeRuntime: picked } : prev));
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
   const handleQuickAdd = async (candidate: DiscoveredCustomAcpCandidate): Promise<void> => {
     if (!candidate.runnable) {
       openDraftForCandidate(candidate);
@@ -225,6 +251,7 @@ export function SettingsCustomAcp(): JSX.Element {
         enabled: true,
         command: candidate.commandPath,
         args: candidate.args,
+        ...(candidate.promptUsageMode ? { promptUsageMode: candidate.promptUsageMode } : {}),
         ...(applyEnv && candidate.defaultEnv ? { envPatch: { set: { ...candidate.defaultEnv } } } : {}),
         icon: {
           kind: 'monogram',
@@ -240,15 +267,40 @@ export function SettingsCustomAcp(): JSX.Element {
       }
       const createdId = nextSnap.profiles.find((p) => p.id === candidate.id)?.id ?? candidate.id;
       void discover();
-      // 添加后自动执行一次握手验证（不阻塞列表更新）。
-      const res = await probe(createdId, 'handshake');
-      const badge = STATUS_BADGE_MAP[res.status];
-      showToast({
-        message: `${candidate.label} · ${t(badge.key)}${res.agentName ? ` (${res.agentName})` : ''}`,
-        kind: res.status === 'initialized' || res.status === 'session-ready' ? 'success' : 'warn',
-      });
+      if (probeDisabledByHarness) {
+        showToast({
+          message: t('customAcpAddedProbeDisabled', { name: candidate.label }),
+          kind: 'info',
+        });
+        return;
+      }
+      // 添加后自动执行一次握手验证（与写入解耦：探针失败不得误报为添加失败）。
+      try {
+        const res = await probe(createdId, 'handshake');
+        const badge = STATUS_BADGE_MAP[res.status];
+        showToast({
+          message: `${candidate.label} · ${t(badge.key)}${res.agentName ? ` (${res.agentName})` : ''}`,
+          kind: res.status === 'initialized' || res.status === 'session-ready' ? 'success' : 'warn',
+        });
+      } catch (probeErr) {
+        if (isHarnessDeniedError(probeErr)) {
+          setProbeDisabledByHarness(true);
+          showToast({
+            message: t('customAcpAddedProbeDisabled', { name: candidate.label }),
+            kind: 'info',
+          });
+        } else {
+          showToast({
+            message: t('customAcpAddedProbeFailed', {
+              name: candidate.label,
+              error: stripIpcError(probeErr),
+            }),
+            kind: 'warn',
+          });
+        }
+      }
     } catch (err) {
-      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+      showToast({ message: stripIpcError(err), kind: 'error' });
     } finally {
       setAddingCandidateId(null);
     }
@@ -288,6 +340,7 @@ export function SettingsCustomAcp(): JSX.Element {
         enabled: draft.enabled,
         command,
         args,
+        nodeRuntime: draft.nodeRuntime.trim(),
         ...(Object.keys(envSet).length > 0 || draft.envRemove.length > 0
           ? {
               envPatch: {
@@ -299,6 +352,7 @@ export function SettingsCustomAcp(): JSX.Element {
         systemPrompt: draft.systemPrompt.trim(),
         defaultModel: draft.defaultModel.trim(),
         defaultEffort: draft.defaultEffort.trim(),
+        ...(draft.promptUsageMode ? { promptUsageMode: draft.promptUsageMode } : {}),
         icon,
       });
       setDraft(null);
@@ -350,7 +404,12 @@ export function SettingsCustomAcp(): JSX.Element {
         kind: res.status === 'initialized' || res.status === 'session-ready' ? 'success' : 'warn',
       });
     } catch (err) {
-      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+      if (isHarnessDeniedError(err)) {
+        setProbeDisabledByHarness(true);
+        showToast({ message: t('customAcpProbeDisabledInHarness'), kind: 'info' });
+      } else {
+        showToast({ message: stripIpcError(err), kind: 'error' });
+      }
     }
   };
 
@@ -359,6 +418,15 @@ export function SettingsCustomAcp(): JSX.Element {
       await remove(id);
       setConfirmDeleteId(null);
       if (draft?.id === id) setDraft(null);
+    } catch (err) {
+      showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
+    }
+  };
+
+  const handleSetGroupAnchor = async (val: string): Promise<void> => {
+    const next = val as BuiltInEngineId | '';
+    try {
+      await setGroupAnchor(next ? { afterBuiltin: next } : {});
     } catch (err) {
       showToast({ message: err instanceof Error ? err.message : String(err), kind: 'error' });
     }
@@ -387,7 +455,10 @@ export function SettingsCustomAcp(): JSX.Element {
       <p className="text-ui leading-6 text-ink-soft">{t('customAcpSubtitle')}</p>
 
       {readOnlyStore && (
-        <div className="flex items-start gap-2.5 rounded-xl bg-err/10 px-4 py-3 text-ui leading-5 text-err">
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl bg-err/10 px-4 py-3 text-ui leading-5 text-err"
+        >
           <AlertTriangle size={15} className="mt-0.5 shrink-0" />
           <span>{t('customAcpStoreCorruptBanner')}</span>
         </div>
@@ -426,10 +497,7 @@ export function SettingsCustomAcp(): JSX.Element {
           <Select
             disabled={readOnlyStore}
             value={snapshot.groupAnchor.afterBuiltin ?? ''}
-            onChange={(val) => {
-              const next = val as BuiltInEngineId | '';
-              void setGroupAnchor(next ? { afterBuiltin: next } : {});
-            }}
+            onChange={(val) => void handleSetGroupAnchor(val)}
             className="rounded-lg bg-bg-input px-2.5 py-1 text-[12px] text-ink outline-none"
           >
             <option value="">{t('customAcpGroupAnchorEnd')}</option>
@@ -459,13 +527,38 @@ export function SettingsCustomAcp(): JSX.Element {
           </div>
         </div>
 
+        {discoverError && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 rounded-lg bg-err/10 px-3 py-2 text-[12px] leading-5 text-err"
+          >
+            <div className="flex min-w-0 flex-1 items-start gap-2">
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-medium">{t('customAcpDiscoverFailed')}</div>
+                <div className="font-mono text-[11px] leading-4 break-all opacity-90">{discoverError}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={discovering}
+              onClick={() => void discover()}
+              className="shrink-0 whitespace-nowrap rounded-md bg-err/15 px-2.5 py-1 text-[11.5px] font-medium text-err transition hover:bg-err/25 disabled:opacity-50"
+            >
+              {t('retry')}
+            </button>
+          </div>
+        )}
+
         {discovering && availableCandidates.length === 0 ? (
           <div className="flex items-center gap-2 py-2 text-[12px] text-ink-faint">
             <BrandSpinner size={12} color="var(--accent)" />
             <span>{t('customAcpScanning')}</span>
           </div>
         ) : availableCandidates.length === 0 ? (
-          <p className="py-1 text-[12px] text-ink-faint">{t('customAcpDiscoverEmpty')}</p>
+          !discoverError ? (
+            <p className="py-1 text-[12px] text-ink-faint">{t('customAcpDiscoverEmpty')}</p>
+          ) : null
         ) : (
           <div className="divide-y divide-line/40">
             {availableCandidates.map((candidate) => {
@@ -502,6 +595,11 @@ export function SettingsCustomAcp(): JSX.Element {
                     {!candidate.runnable && (
                       <div className="text-[11px] leading-4 text-warn">{t('customAcpShimRejectedHint')}</div>
                     )}
+                    {candidate.detectedNodeRuntime && candidate.runnable && (
+                      <div className="truncate font-mono text-[11px] leading-4 text-ink-faint">
+                        {t('customAcpDetectedNodeRuntime', { path: candidate.detectedNodeRuntime })}
+                      </div>
+                    )}
                     {envKeys.length > 0 && candidate.runnable && (
                       <div className="text-[11px] leading-4 text-ink-faint">
                         {t('customAcpDefaultEnvHint', { keys: envKeys.join(', ') })}
@@ -512,7 +610,7 @@ export function SettingsCustomAcp(): JSX.Element {
                     type="button"
                     disabled={readOnlyStore || isAdding}
                     onClick={() => void handleQuickAdd(candidate)}
-                    className={`mt-0.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-[11.5px] font-medium transition disabled:opacity-50 ${
+                    className={`mt-0.5 inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-[11.5px] font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
                       candidate.runnable
                         ? 'bg-accent text-white hover:opacity-90'
                         : 'bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
@@ -597,6 +695,27 @@ export function SettingsCustomAcp(): JSX.Element {
               </div>
               <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpCommandHint')}</span>
             </div>
+          </div>
+
+          <div className="space-y-1">
+            <span className="block text-[11.5px] font-medium text-ink-soft">{t('customAcpNodeRuntime')}</span>
+            <div className="flex items-center gap-1.5">
+              <input
+                value={draft.nodeRuntime}
+                onChange={(e) => setDraft({ ...draft, nodeRuntime: e.target.value })}
+                placeholder={t('customAcpNodeRuntimePlaceholder')}
+                className="min-w-0 flex-1 rounded-lg bg-bg-input px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint"
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseNodeRuntime()}
+                className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg bg-bg-active px-2.5 py-1.5 text-[12px] text-ink transition hover:bg-bg-hover"
+              >
+                <FolderOpen size={13} />
+                <span>{t('customAcpBrowse')}</span>
+              </button>
+            </div>
+            <span className="block text-[11px] leading-4 text-ink-faint">{t('customAcpNodeRuntimeHint')}</span>
           </div>
 
           <label className="block space-y-1">
@@ -815,10 +934,40 @@ export function SettingsCustomAcp(): JSX.Element {
       )}
 
       {/* 已配置 Profile 列表 */}
-      {snapshot.profiles.length === 0 ? (
-        <div className="rounded-2xl border border-line bg-bg-panel px-4 py-6 text-center text-ui text-ink-faint">
-          {t('customAcpEmpty')}
+      {loadError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-3 rounded-xl bg-err/10 px-4 py-3 text-ui leading-5 text-err"
+        >
+          <div className="flex min-w-0 flex-1 items-start gap-2.5">
+            <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-medium">{t('customAcpLoadFailed')}</div>
+              <div className="font-mono text-[11.5px] leading-4 break-all opacity-90">{loadError}</div>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void load()}
+            className="shrink-0 whitespace-nowrap rounded-md bg-err/15 px-2.5 py-1 text-[11.5px] font-medium text-err transition hover:bg-err/25 disabled:opacity-50"
+          >
+            {t('retry')}
+          </button>
         </div>
+      )}
+
+      {snapshot.profiles.length === 0 ? (
+        loadError ? null : loading && !loaded ? (
+          <div className="flex items-center justify-center gap-2 rounded-2xl border border-line bg-bg-panel px-4 py-6 text-ui text-ink-faint">
+            <BrandSpinner size={13} color="var(--accent)" />
+            <span>{t('customAcpLoading')}</span>
+          </div>
+        ) : (
+          <div className="rounded-2xl border border-line bg-bg-panel px-4 py-6 text-center text-ui text-ink-faint">
+            {readOnlyStore ? t('customAcpStoreCorruptEmpty') : t('customAcpEmpty')}
+          </div>
+        )
       ) : (
         <div className="space-y-3">
           {snapshot.profiles.map((profile, idx) => {
@@ -873,6 +1022,11 @@ export function SettingsCustomAcp(): JSX.Element {
                       {profile.command}
                       {profile.args.length > 0 ? ` ${profile.args.join(' ')}` : ''}
                     </div>
+                    {profile.nodeRuntime && (
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-ink-faint">
+                        {t('customAcpNodeRuntimeBadge', { path: profile.nodeRuntime })}
+                      </div>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <Toggle
@@ -883,35 +1037,75 @@ export function SettingsCustomAcp(): JSX.Element {
                   </div>
                 </div>
 
-                {/* 错误 / 探测摘要 */}
-                {(latestProbe?.error || profile.lastError) && (
-                  <div className="rounded-lg bg-err/8 px-3 py-2 font-mono text-[11px] leading-4 text-err break-all">
-                    {latestProbe?.error ?? profile.lastError}
-                    {latestProbe?.stderrSummary ? `\n${latestProbe.stderrSummary}` : ''}
-                  </div>
-                )}
+                {/* 错误 / 探测摘要（含持久化退出码与 stderr 摘要） */}
+                {(() => {
+                  const errorText = latestProbe?.error ?? profile.lastError;
+                  const stderrSummary = latestProbe?.stderrSummary ?? profile.lastStderrSummary;
+                  const exitCode = latestProbe ? latestProbe.exitCode : profile.lastExitCode;
+                  const exitSignal = latestProbe ? latestProbe.exitSignal : profile.lastExitSignal;
+                  if (!errorText && !stderrSummary) return null;
+                  const showExitCode =
+                    exitCode !== undefined &&
+                    exitCode !== null &&
+                    !(errorText && /\bexit code\b/i.test(errorText));
+                  const showExitSignal =
+                    Boolean(exitSignal) && !(errorText && /\bsignal\b/i.test(errorText));
+                  const hasAbiMismatch = /NODE_MODULE_VERSION\s+\d+/i.test(
+                    `${errorText ?? ''}\n${stderrSummary ?? ''}`,
+                  );
+                  return (
+                    <div className="space-y-1.5 rounded-lg bg-err/8 px-3 py-2 text-[11px] leading-4 text-err">
+                      {(errorText || showExitCode || showExitSignal) && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono break-all">
+                          {errorText && <span>{errorText}</span>}
+                          {showExitCode && (
+                            <span className="shrink-0 rounded bg-err/12 px-1.5 py-0.5 text-[10.5px] tabular-nums">
+                              {t('customAcpExitCode', { code: String(exitCode) })}
+                            </span>
+                          )}
+                          {showExitSignal && (
+                            <span className="shrink-0 rounded bg-err/12 px-1.5 py-0.5 text-[10.5px]">
+                              {t('customAcpExitSignal', { signal: String(exitSignal) })}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      {stderrSummary && (
+                        <div className="whitespace-pre-wrap font-mono text-[11px] leading-4 break-all opacity-90">
+                          {stderrSummary}
+                        </div>
+                      )}
+                      {hasAbiMismatch && (
+                        <div className="text-[11px] leading-4 text-warn">{t('customAcpAbiMismatchHint')}</div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* 操作按钮行 */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={probing}
+                      disabled={probing || probeDisabledByHarness}
                       onClick={() => void handleProbe(profile.id, 'handshake')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {probing ? <BrandSpinner size={11} color="var(--accent)" /> : <Play size={11} />}
                       <span>{probing ? t('customAcpProbing') : t('customAcpProbeHandshake')}</span>
                     </button>
                     <button
                       type="button"
-                      disabled={probing}
+                      disabled={probing || probeDisabledByHarness}
                       onClick={() => void handleProbe(profile.id, 'session')}
-                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                      className="inline-flex items-center gap-1 rounded-lg bg-bg-input px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <CheckCircle2 size={11} />
                       <span>{t('customAcpProbeSession')}</span>
                     </button>
+                    {probeDisabledByHarness && (
+                      <span className="text-[11px] leading-4 text-ink-faint">{t('customAcpProbeDisabledHint')}</span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-1">

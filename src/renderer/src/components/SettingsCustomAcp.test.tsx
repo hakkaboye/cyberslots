@@ -9,6 +9,7 @@ import type {
   CustomAcpProbeResult,
 } from '@shared/customAcp';
 import { useCustomAcpStore } from '../store/customAcpStore';
+import { useToastStore } from '../store/toastStore';
 import { SettingsCustomAcp } from './SettingsCustomAcp';
 
 describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
@@ -29,12 +30,15 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
       snapshot: emptySnap,
       loaded: true,
       loading: false,
+      loadError: null,
       discovered: [],
       discovering: false,
       discoverScannedAt: null,
+      discoverError: null,
       probingId: null,
       lastProbeById: {},
     });
+    useToastStore.setState({ active: null });
   });
 
   afterEach(async () => {
@@ -441,5 +445,432 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
     await loading;
     expect(useCustomAcpStore.getState().snapshot.profiles[0]?.generation).toBe('generation-new');
     expect(useCustomAcpStore.getState().snapshot.profiles[0]?.status).toBe('session-ready');
+  });
+
+  it('无内存探针缓存时仍展示持久化退出码、stderr 摘要、ABI 失配提示与 detectedNodeRuntime，且编辑表单可保存 nodeRuntime', async () => {
+    const updatedSnap: AdminCustomAcpStoreSnapshot = {
+      ...emptySnap,
+      profiles: [
+        {
+          id: 'mcode',
+          label: 'MiniMax Code',
+          enabled: true,
+          command: 'C:\\Users\\me\\.minimax-code\\mcode.cmd',
+          nodeRuntime: 'C:\\Users\\me\\.minimax-code\\runtime\\node.exe',
+          args: ['acp'],
+          envMeta: [],
+          icon: { kind: 'monogram', text: 'MC', colorToken: 'rose' },
+          configRevision: 2,
+          status: 'unverified',
+        },
+      ],
+    };
+    const customAcpUpsert = vi.fn().mockResolvedValue(updatedSnap);
+    const customAcpPickExecutable = vi.fn().mockResolvedValue('C:\\Users\\me\\.minimax-code\\runtime\\node.exe');
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        customAcpList: vi.fn().mockResolvedValue(emptySnap),
+        customAcpUpsert,
+        customAcpPickExecutable,
+      },
+    });
+    useCustomAcpStore.setState({
+      snapshot: {
+        ...emptySnap,
+        profiles: [
+          {
+            id: 'mcode',
+            label: 'MiniMax Code',
+            enabled: true,
+            command: 'C:\\Users\\me\\.minimax-code\\mcode.cmd',
+            args: ['acp'],
+            envMeta: [],
+            icon: { kind: 'monogram', text: 'MC', colorToken: 'rose' },
+            configRevision: 1,
+            status: 'spawn-failed',
+            lastError: 'ACP stdout stream ended',
+            lastExitCode: 1,
+            lastStderrSummary: 'NODE_MODULE_VERSION 127 requires NODE_MODULE_VERSION 149',
+          },
+        ],
+      },
+      loaded: true,
+      discoverScannedAt: Date.now(),
+      discovered: [
+        {
+          id: 'mcode-new',
+          label: 'MiniMax New',
+          kind: 'popular',
+          commandName: 'mcode',
+          commandPath: 'C:\\Users\\me\\.minimax-code\\mcode.cmd',
+          resolvedPath: 'C:\\Users\\me\\.minimax-code\\node_modules\\@minimax-ai\\code\\cli.js',
+          detectedNodeRuntime: 'C:\\Users\\me\\.minimax-code\\runtime\\node.exe',
+          args: ['acp'],
+          colorToken: 'rose',
+          runnable: true,
+          alreadyAdded: false,
+        },
+      ],
+      lastProbeById: {},
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+
+    expect(container.textContent).toContain('退出码：1');
+    expect(container.textContent).toContain('NODE_MODULE_VERSION 127');
+    expect(container.textContent).toContain('检测到原生模块 Node ABI 不匹配');
+    expect(container.textContent).toContain('检测到随附运行时：C:\\Users\\me\\.minimax-code\\runtime\\node.exe');
+
+    // 点编辑并通过 Node.js 运行时旁的浏览按钮填入路径后保存
+    const editBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '编辑');
+    expect(editBtn).toBeDefined();
+    await act(async () => {
+      editBtn!.click();
+    });
+    const browseBtns = [...container.querySelectorAll('button')].filter((b) => b.textContent?.trim() === '浏览…');
+    expect(browseBtns.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      browseBtns[1]!.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.click();
+    });
+    expect(customAcpUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'mcode',
+        nodeRuntime: 'C:\\Users\\me\\.minimax-code\\runtime\\node.exe',
+      }),
+    );
+  });
+
+  it('load 与 discover 失败时展示明确告警与重试按钮而非假空态，重试成功后恢复正常', async () => {
+    const customAcpList = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('list ipc failed'))
+      .mockResolvedValueOnce(emptySnap);
+    const customAcpDiscover = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('discover ipc failed'))
+      .mockResolvedValueOnce({ items: [], scannedAt: Date.now() });
+
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { customAcpList, customAcpDiscover },
+    });
+
+    useCustomAcpStore.setState({
+      snapshot: emptySnap,
+      loaded: false,
+      loading: false,
+      loadError: null,
+      discovered: [],
+      discovering: false,
+      discoverScannedAt: null,
+      discoverError: null,
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain('无法加载自定义 ACP 配置');
+    expect(container.textContent).toContain('list ipc failed');
+    expect(container.textContent).not.toContain('尚未配置任何自定义 ACP 引擎。');
+    expect(container.textContent).toContain('自动检测本机 ACP CLI 失败');
+    expect(container.textContent).toContain('discover ipc failed');
+    expect(container.textContent).not.toContain('未在本机检测到新的预设 ACP CLI');
+
+    // 点击两个告警条中的重试按钮，均应清错并恢复到真实空态
+    const retryBtns = [...container.querySelectorAll('button')].filter((b) => b.textContent?.trim() === '重试');
+    expect(retryBtns).toHaveLength(2);
+    for (const btn of retryBtns) {
+      await act(async () => {
+        btn.click();
+      });
+    }
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).not.toContain('无法加载自定义 ACP 配置');
+    expect(container.textContent).not.toContain('自动检测本机 ACP CLI 失败');
+    expect(container.textContent).toContain('尚未配置任何自定义 ACP 引擎。');
+    expect(container.textContent).toContain('未在本机检测到新的预设 ACP CLI');
+  });
+
+  it('storeCorrupt 为 true 时顶部显示只读告警且列表区不显示矛盾的「尚未配置」文案', async () => {
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        customAcpList: vi.fn().mockResolvedValue({ ...emptySnap, storeCorrupt: true }),
+        customAcpDiscover: vi.fn().mockResolvedValue({ items: [], scannedAt: Date.now() }),
+      },
+    });
+    useCustomAcpStore.setState({
+      snapshot: { ...emptySnap, storeCorrupt: true },
+      loaded: true,
+      discoverScannedAt: Date.now(),
+      discovered: [],
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+
+    expect(container.textContent).toContain('custom-acp-profiles.json 解析失败或来自更新版本');
+    expect(container.textContent).toContain('配置文件当前处于只读保护状态');
+    expect(container.textContent).not.toContain('尚未配置任何自定义 ACP 引擎。');
+    const addBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('添加自定义 ACP 引擎'));
+    expect(addBtn?.disabled).toBe(true);
+  });
+
+  it('慢 load 失败不会覆盖主进程已推送的最新快照或注入过期错误', async () => {
+    const deferred = Promise.withResolvers<AdminCustomAcpStoreSnapshot>();
+    let pushed: ((snapshot: AdminCustomAcpStoreSnapshot) => void) | undefined;
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        customAcpList: vi.fn().mockReturnValue(deferred.promise),
+        onCustomAcpUpdated: vi.fn().mockImplementation((cb) => {
+          pushed = cb;
+          return () => undefined;
+        }),
+      },
+    });
+
+    const loading = useCustomAcpStore.getState().load();
+    useCustomAcpStore.getState().subscribe();
+    pushed!(emptySnap);
+    deferred.reject(new Error('stale list timeout'));
+    await loading;
+
+    expect(useCustomAcpStore.getState().loaded).toBe(true);
+    expect(useCustomAcpStore.getState().loadError).toBeNull();
+  });
+
+  it('一键添加遇 Harness 禁用探针时提示已添加（非错误），禁用探针按钮且后续添加跳过重复探针', async () => {
+    const first = {
+      id: 'cline',
+      label: 'Cline',
+      kind: 'popular' as const,
+      commandName: 'cline',
+      commandPath: '/usr/local/bin/cline',
+      args: ['--acp'],
+      colorToken: 'cyan' as const,
+      runnable: true,
+      alreadyAdded: false,
+    };
+    const second = {
+      id: 'grok',
+      label: 'Grok Build',
+      kind: 'popular' as const,
+      commandName: 'grok',
+      commandPath: '/usr/local/bin/grok',
+      args: ['agent', 'stdio'],
+      colorToken: 'slate' as const,
+      runnable: true,
+      alreadyAdded: false,
+    };
+    const profileFor = (c: typeof first | typeof second) => ({
+      id: c.id,
+      label: c.label,
+      enabled: true,
+      command: c.commandPath,
+      args: c.args,
+      envMeta: [],
+      icon: { kind: 'monogram' as const, text: 'CL', colorToken: c.colorToken },
+      configRevision: 1,
+      status: 'unverified' as const,
+    });
+    const customAcpUpsert = vi
+      .fn()
+      .mockResolvedValueOnce({ ...emptySnap, profiles: [profileFor(first)] })
+      .mockResolvedValueOnce({ ...emptySnap, profiles: [profileFor(first), profileFor(second)] });
+    const customAcpProbe = vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "Error invoking remote method 'custom-acp:probe': HarnessIsolationError: [CS_HARNESS_DENIED] Harness blocked custom-acp:probe: operation is disabled in Harness mode",
+        ),
+      );
+    const customAcpDiscover = vi.fn().mockResolvedValue({ items: [first, second], scannedAt: Date.now() });
+
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { customAcpList: vi.fn().mockResolvedValue(emptySnap), customAcpDiscover, customAcpUpsert, customAcpProbe },
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const addFirst = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '一键添加')!;
+    await act(async () => {
+      addFirst.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(customAcpProbe).toHaveBeenCalledTimes(1);
+    const firstToast = useToastStore.getState().active;
+    expect(firstToast?.kind).toBe('info');
+    expect(firstToast?.message).toBe('已添加「Cline」（离线隔离测试模式不执行自动握手探测）');
+    expect(container.textContent).toContain('离线测试模式已禁用外部探针');
+
+    const handshakeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '握手测试')!;
+    const sessionBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '验证会话')!;
+    expect(handshakeBtn.disabled).toBe(true);
+    expect(sessionBtn.disabled).toBe(true);
+
+    // 第二个候选再次一键添加时不再重复调用已被拒的 custom-acp:probe
+    const addSecond = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '一键添加')!;
+    await act(async () => {
+      addSecond.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(customAcpProbe).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().active?.kind).toBe('info');
+    expect(useToastStore.getState().active?.message).toBe('已添加「Grok Build」（离线隔离测试模式不执行自动握手探测）');
+  });
+
+  it('一键添加后遇非 Harness 探针异常时以 warn 明确说明已添加，并剥离 IPC 前缀', async () => {
+    const candidate = {
+      id: 'cline',
+      label: 'Cline',
+      kind: 'popular' as const,
+      commandName: 'cline',
+      commandPath: '/usr/local/bin/cline',
+      args: ['--acp'],
+      colorToken: 'cyan' as const,
+      runnable: true,
+      alreadyAdded: false,
+    };
+    const customAcpUpsert = vi.fn().mockResolvedValue({
+      ...emptySnap,
+      profiles: [{
+        id: 'cline', label: 'Cline', enabled: true, command: '/usr/local/bin/cline', args: ['--acp'],
+        envMeta: [], icon: { kind: 'monogram' as const, text: 'CL', colorToken: 'cyan' as const },
+        configRevision: 1, status: 'unverified' as const,
+      }],
+    });
+    const customAcpProbe = vi
+      .fn()
+      .mockRejectedValue(new Error("Error invoking remote method 'custom-acp:probe': Error: probe channel crashed"));
+
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        customAcpList: vi.fn().mockResolvedValue(emptySnap),
+        customAcpDiscover: vi.fn().mockResolvedValue({ items: [candidate], scannedAt: Date.now() }),
+        customAcpUpsert,
+        customAcpProbe,
+      },
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const addBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '一键添加')!;
+    await act(async () => {
+      addBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const toast = useToastStore.getState().active;
+    expect(toast?.kind).toBe('warn');
+    expect(toast?.message).toBe('已添加「Cline」，但自动握手探测失败：probe channel crashed');
+    const handshakeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '握手测试')!;
+    expect(handshakeBtn.disabled).toBe(false);
+  });
+
+  it('手动点击握手测试遇 Harness 拒绝时给出 info 模式提示并禁用探针按钮，且只读态一键添加禁用样式对齐', async () => {
+    const customAcpProbe = vi
+      .fn()
+      .mockRejectedValue(
+        new Error(
+          "Error invoking remote method 'custom-acp:probe': HarnessIsolationError: [CS_HARNESS_DENIED] Harness blocked custom-acp:probe: operation is disabled in Harness mode",
+        ),
+      );
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { customAcpProbe },
+    });
+    useCustomAcpStore.setState({
+      snapshot: {
+        ...emptySnap,
+        profiles: [{
+          id: 'codebuddy', label: 'CodeBuddy Code', enabled: true, command: 'codebuddy', args: ['--acp'],
+          envMeta: [], icon: { kind: 'monogram' as const, text: 'CC', colorToken: 'blue' as const },
+          configRevision: 1, status: 'unverified' as const,
+        }],
+      },
+      loaded: true,
+      discoverScannedAt: Date.now(),
+      discovered: [],
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    const handshakeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '握手测试')!;
+    await act(async () => {
+      handshakeBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(useToastStore.getState().active?.kind).toBe('info');
+    expect(useToastStore.getState().active?.message).toBe('当前离线隔离测试模式不支持启动外部 CLI 探针');
+    expect(handshakeBtn.disabled).toBe(true);
+    expect(container.textContent).toContain('离线测试模式已禁用外部探针');
+
+    // 只读态一键添加按钮的禁用态样式与顶部添加按钮保持一致（cursor-not-allowed + opacity-45）
+    useCustomAcpStore.setState({
+      snapshot: { ...emptySnap, storeCorrupt: true },
+      loaded: true,
+      discoverScannedAt: Date.now(),
+      discovered: [{
+        id: 'cline', label: 'Cline', kind: 'popular', commandName: 'cline', commandPath: '/usr/local/bin/cline',
+        args: ['--acp'], colorToken: 'cyan', runnable: true, alreadyAdded: false,
+      }],
+    });
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    const quickAddBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '一键添加')!;
+    expect(quickAddBtn.disabled).toBe(true);
+    expect(quickAddBtn.className).toContain('disabled:cursor-not-allowed');
+    expect(quickAddBtn.className).toContain('disabled:opacity-45');
   });
 });

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { CUSTOM_ACP_CHAT_ONLY_CWD } from '@shared/customAcp';
 import { IPC } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 
@@ -378,6 +379,23 @@ describe('HarnessIsolationPolicy', () => {
     expect(() => assertHarnessIpcAllowed(IPC.promptsRevealFile, [])).toThrow(HarnessIsolationError);
     vi.stubEnv('CS_HARNESS_WITH_REMOTE', '1');
     expect(() => assertHarnessRpcAllowed('prompts.recordUse', { id: 'p1' })).not.toThrow();
+  });
+
+  it('自定义 ACP 配置与只读扫描走隔离 userData IPC，原生文件框与外部进程探针保持硬拒', () => {
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpList, [])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpUpsert, [{ label: 'Demo', enabled: true, command: 'node', args: [] }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpDelete, ['demo'])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpReorder, [['demo']])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpSetGroupAnchor, [{ afterBuiltin: 'codex' }])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpDiscover, [])).not.toThrow();
+
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpGetTrustSummary, ['demo', CUSTOM_ACP_CHAT_ONLY_CWD])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpGetTrustSummary, ['demo', join(sandbox, 'repo')])).not.toThrow();
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpGetTrustSummary, ['', CUSTOM_ACP_CHAT_ONLY_CWD])).toThrow('missing custom ACP profile id');
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpGetTrustSummary, ['demo', '/etc'])).toThrow('outside the Harness sandbox');
+
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpProbe, ['demo', 'handshake'])).toThrow(HarnessIsolationError);
+    expect(() => assertHarnessIpcAllowed(IPC.customAcpPickExecutable, [])).toThrow(HarnessIsolationError);
   });
 
   it('派生会话与父会话同属当前 run，允许继续驱动和清理', () => {
