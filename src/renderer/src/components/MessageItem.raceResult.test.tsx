@@ -90,4 +90,46 @@ describe('MessageItem · 赛马完成结果卡（桌面端）', () => {
       });
     }
   });
+
+  it('赛马图标、标题、版本、状态徽标、交接标签与查看按钮共用 h-5 整数行盒且无 emoji/py-0.5 漂移', async () => {
+    const host = await render({
+      kind: 'race_result',
+      id: 'm-race-align-1',
+      turnId: 2,
+      text: '仅出方案',
+      createdAt: 2000,
+      handoff: {
+        handoffId: 'handoff:race-align-1',
+        status: 'pending',
+        revision: 1,
+        lastConsumedRevision: 0,
+      },
+      raceResult: {
+        raceId: 'race-align-1',
+        prompt: '排查问题',
+        finalPlan: '# 方案',
+        version: 1,
+        delivered: true,
+        auditPassed: false,
+        auditStatus: 'not_run',
+        deliveryKind: 'plan',
+        repairRound: 0,
+      },
+    });
+    const card = host.querySelector('[data-race-result-card]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.textContent).not.toContain('🏇');
+    expect(card.querySelector('svg')).not.toBeNull();
+    const children = [...card.children] as HTMLElement[];
+    expect(children).toHaveLength(6);
+    for (const el of children) {
+      expect(el.classList.contains('h-5')).toBe(true);
+      expect(el.classList.contains('items-center')).toBe(true);
+      expect(el.classList.contains('py-0.5')).toBe(false);
+    }
+    // 版本徽标去边框轻底衬（UI 公理 D2），状态徽标与交接标签统一 10.5px。
+    expect(children[2]?.classList.contains('border')).toBe(false);
+    expect(children[3]?.classList.contains('text-[10.5px]')).toBe(true);
+    expect(children[4]?.classList.contains('text-[10.5px]')).toBe(true);
+  });
 });

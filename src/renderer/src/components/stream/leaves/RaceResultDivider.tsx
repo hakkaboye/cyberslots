@@ -16,6 +16,9 @@ import { resolveRaceResultCardBadges } from '@shared/raceResultReport';
 import type { UnifiedMessage } from '@shared/types';
 import { useT } from '../../../i18n';
 import { useRaceStore } from '../../../store/raceStore';
+import { RaceHorse } from '../../RaceHorse';
+
+const PILL_BASE = 'inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md px-1.5 text-[10.5px] leading-none';
 
 export function RaceResultDivider({
   msg,
@@ -37,11 +40,11 @@ export function RaceResultDivider({
 
   const auditBadge =
     badges.auditBadgeKind === 'passed' ? (
-      <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">
+      <span className={`${PILL_BASE} bg-ok/10 font-medium text-ok`}>
         {t('raceResultAuditPassed')}
       </span>
     ) : badges.auditBadgeKind === 'failed' ? (
-      <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+      <span className={`${PILL_BASE} bg-warn/10 font-medium text-warn`}>
         {t('raceResultAuditFailed')}
       </span>
     ) : null;
@@ -50,38 +53,38 @@ export function RaceResultDivider({
     switch (badges.deliveryBadgeKind) {
       case 'plan_finalized':
         return (
-          <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">
+          <span className={`${PILL_BASE} bg-ok/10 font-medium text-ok`}>
             {t('raceResultPlanFinalized')}
           </span>
         );
       case 'plan_not_finalized':
         return (
-          <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+          <span className={`${PILL_BASE} bg-err/10 font-medium text-err`}>
             {t('raceResultPlanNotFinalized')}
           </span>
         );
       case 'overridden':
         return (
-          <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+          <span className={`${PILL_BASE} bg-warn/10 font-medium text-warn`}>
             {t('raceResultDeliveredOverride')}
           </span>
         );
       case 'delivered':
         return (
-          <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">
+          <span className={`${PILL_BASE} bg-ok/10 font-medium text-ok`}>
             {t('raceResultDelivered')}
           </span>
         );
       case 'reopened':
         return (
-          <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+          <span className={`${PILL_BASE} bg-warn/10 font-medium text-warn`}>
             {t('raceResultReopened')}
           </span>
         );
       case 'not_delivered':
       default:
         return (
-          <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+          <span className={`${PILL_BASE} bg-err/10 font-medium text-err`}>
             {t('raceResultNotDelivered')}
           </span>
         );
@@ -103,32 +106,34 @@ export function RaceResultDivider({
       data-race-handoff-state={handoffDisplay}
       className="my-2 flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3.5 py-2 text-[11.5px] text-ink-faint select-none"
     >
-      <span className="text-[13px] leading-none select-none">🏇</span>
-      <span className="font-medium text-ink">{titleText}</span>
+      <span className="inline-flex h-5 shrink-0 items-center text-ink">
+        <RaceHorse size={16} />
+      </span>
+      <span className="inline-flex h-5 shrink-0 items-center font-medium leading-none text-ink">{titleText}</span>
       {badges.showVersion && (
-        <span className="rounded-md border border-line/70 px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">
+        <span className="inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-md bg-bg-active/70 px-1.5 font-mono text-[10px] leading-none text-ink-faint">
           v{r.version}
         </span>
       )}
       {auditBadge}
       {deliveryBadge}
       {r.repairRound > 0 && (
-        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+        <span className={`${PILL_BASE} bg-bg-input text-ink-faint`}>
           {t('raceResultRepairRound', { n: r.repairRound })}
         </span>
       )}
       {handoffLabel && (
-        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+        <span className={`${PILL_BASE} bg-bg-input text-ink-faint`}>
           {handoffLabel}
         </span>
       )}
       <button
         type="button"
         onClick={() => openRace(r.raceId)}
-        className="ml-1 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-active/50 hover:text-accent"
+        className="ml-1 inline-flex h-5 shrink-0 items-center gap-0.5 whitespace-nowrap rounded-md px-1.5 text-[11px] leading-none text-ink-soft transition hover:bg-bg-active/50 hover:text-accent"
       >
         <span>{t('raceResultViewFull')}</span>
-        <ArrowUpRight size={11} />
+        <ArrowUpRight size={11} className="shrink-0" />
       </button>
     </div>
   );
