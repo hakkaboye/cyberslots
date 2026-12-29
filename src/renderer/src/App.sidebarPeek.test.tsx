@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppSettings, EngineMap, SessionMeta, WorkspaceInfo } from '@shared/types';
 import App from './App';
 import { useChatStore } from './store/chatStore';
+import { useCustomAcpStore } from './store/customAcpStore';
 import { useRaceStore } from './store/raceStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 
@@ -103,6 +104,7 @@ function installWindowMocks(): void {
         trend: [],
       }),
       engineConfigsSnapshot: vi.fn().mockResolvedValue({ engines: {} }),
+      customAcpList: vi.fn().mockResolvedValue({ profiles: [], groupAnchor: {}, encryptionAvailable: false }),
       loginItemGet: vi.fn().mockResolvedValue({ openAtLogin: false }),
       contextMenuStatus: vi.fn().mockResolvedValue({ installed: false, supported: false }),
       deviceMetricsGet: vi.fn().mockResolvedValue(null),
@@ -178,6 +180,12 @@ describe('App 折叠侧栏悬停浮出与设置按钮交互', () => {
     vi.useFakeTimers();
     installWindowMocks();
     useSidebarLayoutStore.setState({ sidebarWidth: 256, collapsedBranches: new Set(), groupVisibleLimits: {} });
+    useCustomAcpStore.setState({
+      snapshot: { profiles: [], groupAnchor: {}, encryptionAvailable: false },
+      loaded: false,
+      loading: false,
+      lastProbeById: {},
+    });
     useRaceStore.setState({ activeRaceId: null, races: {}, setupOpen: false, tuneOpen: false });
     useChatStore.setState({
       init: vi.fn().mockResolvedValue(undefined),
