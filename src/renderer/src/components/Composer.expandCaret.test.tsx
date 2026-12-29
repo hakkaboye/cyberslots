@@ -389,6 +389,8 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
           expect(backdrop.style.opacity).toBe('0');
           expect(backdrop.className, '桌面背景遮罩必须为 z-20').toContain('z-20');
           expect(slot.className, '桌面输入框卡片必须为 z-30 严格浮于遮罩之上').toContain('z-30');
+          expect(slot.className, '放大输入框保持四角完整圆角 rounded-modal').toContain('rounded-modal');
+          expect(slot.className, '放大输入框不再切平顶部圆角').not.toContain('rounded-b-modal');
           expect(frame.firstElementChild, '展开期间 TopRails 严禁从 DOM 卸载').toBe(railBefore);
 
       flushDoubleRaf();
