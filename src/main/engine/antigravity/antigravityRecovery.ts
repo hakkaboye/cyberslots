@@ -154,12 +154,19 @@ export interface AntigravityRecoveryHost {
   onRecoveryAborted?: (sessionId: string, reason: 'error' | 'cancelled', commandId?: string) => void;
 }
 
+interface InFlightRecovery {
+  attempt: Attempt;
+  resumeStarted: boolean;
+  resumedAttempt?: Attempt;
+}
+
 export class AntigravityRecovery {
   private readonly attempts = new Map<string, Attempt>();
   private readonly lastContext = new Map<string, { effort?: string; unattendedAuto?: boolean }>();
   private readonly failures = new Map<string, Failure>();
   private readonly queuedFailures = new Map<string, { failure: Failure; attempt?: Attempt }>();
   private readonly inFlight = new Map<string, Promise<void>>();
+  private readonly inFlightState = new Map<string, InFlightRecovery>();
   private readonly manualInFlight = new Map<string, Promise<unknown>>();
   private readonly inFlightOutcomes = new Map<string, Promise<AntigravityRecoveryOutcome>>();
   private readonly handovering = new Set<string>();
@@ -184,19 +191,59 @@ export class AntigravityRecovery {
   ): void {
     const kind = input.dispatchKind ?? 'external';
     const prev = this.attempts.get(sessionId);
-    if (kind === 'recovery-resume' && prev && this.inFlight.has(sessionId)) {
-      // 恢复器自己的 resume() 不得更换 Attempt 对象身份（保持 canContinue() 有效），也不得抹掉 origin / toolSeen。
-      if (input.effort !== undefined) prev.effort = input.effort;
-      if (input.commandId && !prev.commandId) prev.commandId = input.commandId;
-      prev.turnId = undefined;
-      prev.failedTurnId = undefined;
-      prev.isFirstHop = false;
+    const flight = this.inFlightState.get(sessionId);
+    if (kind === 'recovery-resume') {
+      // 恢复已被取消且仍在收尾时，严禁借迟到的 recovery-resume 复活 Attempt 或清除 cancelled。
+      if (flight && this.cancelled.has(sessionId)) return;
+      const origin: AntigravityRecoveryOrigin = prev?.origin ?? {
+        engineText: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(input.extras !== undefined ? { extras: input.extras } : {}),
+      };
+      const effectiveEffort = input.effort !== undefined ? input.effort : prev?.effort;
+      const effectiveCommandId = input.commandId ?? prev?.commandId;
+      const effectiveExtras = input.extras !== undefined ? input.extras : prev?.extras;
+      // 必须换代新 Attempt 对象（保留不可变 origin / toolSeen / goalObjective / commandId）：
+      // `host.resume()` 在 `ack:'dispatch'` 立即返回，第一跳 `.finally()` 会在第二跳运行中执行；
+      // 若沿用同一对象引用，`.finally()` 会以 `attempts.get(sid) === attempt` 误删运行中第二跳的 Attempt，
+      // 导致第二跳后续异步命中额度耗尽时静默退出、无法再次切号。
+      const nextAttempt: Attempt = {
+        origin,
+        text: input.text,
+        ...(input.attachments ? { attachments: input.attachments } : {}),
+        ...(effectiveEffort !== undefined ? { effort: effectiveEffort } : {}),
+        ...(input.unattendedAuto || prev?.unattendedAuto ? { unattendedAuto: true } : {}),
+        ...(effectiveCommandId ? { commandId: effectiveCommandId } : {}),
+        ...(effectiveExtras !== undefined ? { extras: effectiveExtras } : {}),
+        toolSeen: prev?.toolSeen ?? false,
+        isFirstHop: false,
+        ...(prev?.goalObjective !== undefined ? { goalObjective: prev.goalObjective } : {}),
+      };
+      this.attempts.set(sessionId, nextAttempt);
+      if (flight?.resumeStarted) {
+        flight.resumedAttempt = nextAttempt;
+      }
+      if (effectiveEffort !== undefined || input.unattendedAuto) {
+        const prevCtx = this.lastContext.get(sessionId);
+        this.lastContext.set(sessionId, {
+          ...(effectiveEffort !== undefined
+            ? { effort: effectiveEffort }
+            : prevCtx?.effort !== undefined
+              ? { effort: prevCtx.effort }
+              : {}),
+          ...(input.unattendedAuto
+            ? { unattendedAuto: true }
+            : prevCtx?.unattendedAuto
+              ? { unattendedAuto: true }
+              : {}),
+        });
+      }
       this.failures.delete(sessionId);
       this.queuedFailures.delete(sessionId);
       this.cancelled.delete(sessionId);
       return;
     }
-    if (kind === 'transient-retry' || kind === 'recovery-resume') {
+    if (kind === 'transient-retry') {
       const origin: AntigravityRecoveryOrigin = prev?.origin ?? {
         engineText: input.text,
         ...(input.attachments ? { attachments: input.attachments } : {}),
@@ -320,12 +367,14 @@ export class AntigravityRecovery {
     attachments?: string[],
     options?: { unattendedAuto?: boolean; commandId?: string },
   ): void {
+    const flight = this.inFlightState.get(sessionId);
+    if (flight?.resumeStarted && this.cancelled.has(sessionId)) return;
     const prev = this.lastContext.get(sessionId);
     this.lastContext.set(sessionId, {
       ...(prev?.effort !== undefined ? { effort: prev.effort } : {}),
       ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
     });
-    this.attempts.set(sessionId, {
+    const nextAttempt: Attempt = {
       origin: {
         engineText: `/goal ${objective}`,
         ...(attachments ? { attachments } : {}),
@@ -333,11 +382,15 @@ export class AntigravityRecovery {
       text: `/goal ${objective}`,
       attachments,
       toolSeen: false,
-      isFirstHop: true,
+      isFirstHop: !flight?.resumeStarted,
       goalObjective: objective,
       ...(options?.unattendedAuto ? { unattendedAuto: true } : {}),
       ...(options?.commandId ? { commandId: options.commandId } : {}),
-    });
+    };
+    this.attempts.set(sessionId, nextAttempt);
+    if (flight?.resumeStarted) {
+      flight.resumedAttempt = nextAttempt;
+    }
     this.failures.delete(sessionId);
     this.queuedFailures.delete(sessionId);
     this.cancelled.delete(sessionId);
@@ -357,7 +410,12 @@ export class AntigravityRecovery {
   observe(sessionId: string, event: EngineEvent): void {
     let attempt = this.attempts.get(sessionId);
     if (event.type === 'turn.started') {
-      if (event.origin === 'continuation' && this.inFlight.has(sessionId) && !this.cancelled.has(sessionId)) {
+      if (
+        event.origin === 'continuation' &&
+        this.inFlight.has(sessionId) &&
+        !this.inFlightState.get(sessionId)?.resumeStarted &&
+        !this.cancelled.has(sessionId)
+      ) {
         const current = this.host.session(sessionId);
         if (current) {
           const prev = this.lastContext.get(sessionId);
@@ -454,8 +512,13 @@ export class AntigravityRecovery {
       const hadFailureForThisTurn =
         prevFailure !== undefined &&
         (prevFailure.turnId === undefined || event.turnId === undefined || prevFailure.turnId === event.turnId);
+      const flight = this.inFlightState.get(sessionId);
+      const protectsCurrentAttempt =
+        flight !== undefined &&
+        attempt !== undefined &&
+        (flight.attempt === attempt || (flight.resumedAttempt === attempt && attempt.turnId === undefined));
       if (
-        !this.inFlight.has(sessionId) &&
+        !protectsCurrentAttempt &&
         (attempt?.turnId === undefined || event.turnId === undefined || attempt.turnId === event.turnId)
       ) {
         this.attempts.delete(sessionId);
@@ -933,6 +996,7 @@ export class AntigravityRecovery {
     const reason: 'quota' | 'model-unavailable' = modelUnavailableFailure ? 'model-unavailable' : 'quota';
     const slot = current.slot ?? 1;
     const modelId = failure.modelId || current.modelId;
+    const flight: InFlightRecovery = { attempt, resumeStarted: false };
     let outcome: AntigravityRecoveryOutcome = 'failed';
     let resumeStarted = false;
     let resumeAborted = false;
@@ -1000,6 +1064,7 @@ export class AntigravityRecovery {
         return;
       }
       resumeStarted = true;
+      flight.resumeStarted = true;
       const clampedResumeEffort = this.clampEffortForSlot(decision.slot, modelId, attempt.effort);
       const replayText = attempt.isFirstHop ? attempt.text : attempt.origin.engineText;
       const replayAttachments = attempt.isFirstHop ? attempt.attachments : attempt.origin.attachments;
@@ -1061,6 +1126,7 @@ export class AntigravityRecovery {
       log.warn('engine.antigravity', 'automatic account failover failed', { sessionId, error: error instanceof Error ? error.message : String(error) });
     }).finally(() => {
       this.inFlight.delete(sessionId);
+      this.inFlightState.delete(sessionId);
       this.inFlightOutcomes.delete(sessionId);
       const wasCancelled = this.cancelled.has(sessionId);
       const superseded = !resumeStarted && this.attempts.get(sessionId) !== attempt;
@@ -1076,7 +1142,11 @@ export class AntigravityRecovery {
         this.failures.delete(sessionId);
       } else if (resumeStarted && outcome !== 'resumed') {
         const liveAttempt = this.attempts.get(sessionId);
-        if (liveAttempt && liveAttempt.commandId === attempt.commandId) {
+        if (
+          liveAttempt &&
+          (liveAttempt === flight.resumedAttempt ||
+            (attempt.commandId !== undefined && liveAttempt.commandId === attempt.commandId))
+        ) {
           this.attempts.delete(sessionId);
           this.failures.delete(sessionId);
         }
@@ -1091,6 +1161,7 @@ export class AntigravityRecovery {
       resolveOutcome(outcome);
     });
     this.inFlight.set(sessionId, task);
+    this.inFlightState.set(sessionId, flight);
     this.inFlightOutcomes.set(sessionId, outcomePromise);
     await task;
   }
@@ -1107,6 +1178,7 @@ export class AntigravityRecovery {
       log.warn('engine.antigravity', 'recovery dispose deadline', { error: error instanceof Error ? error.message : String(error) });
     });
     this.attempts.clear();
+    this.inFlightState.clear();
     this.lastContext.clear();
     this.failures.clear();
     this.cancelled.clear();

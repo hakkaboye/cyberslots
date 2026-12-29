@@ -1313,4 +1313,169 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     await goalRetry.recovery.pending('s-goal-r');
     expect(goalRetry.host.resumeGoal).toHaveBeenCalledWith('s-goal-r', 'ship goal', ['spec.pdf']);
   });
+
+  it('第一跳按 ack:dispatch 提前结束 recover() 后，第二跳异步命中额度耗尽仍可继续切号并保真 origin 与 commandId', async () => {
+    let slot: 1 | 2 | 3 = 1;
+    let recoveryRef!: AntigravityRecovery;
+    const { host, recovery } = harness(undefined, {
+      session: vi.fn(() => ({ slot, modelId: 'claude-opus-5-5', effort: 'high' })),
+      findFailover: vi.fn(async (current): Promise<AntigravityFailoverResult> => ({
+        kind: 'switch',
+        slot: current === 1 ? 2 : 3,
+      })),
+      handover: vi.fn(async (_sid, next) => {
+        slot = next as 1 | 2 | 3;
+      }),
+      resume: vi.fn(async (sessionId, text, attachments, effort, commandId) => {
+        // 模拟真实 SessionManager.prompt(..., 'dispatch')：仅同步登记 recovery-resume 并起跑新回合，随后立刻返回
+        recoveryRef.notePrompt(sessionId, {
+          text,
+          attachments,
+          effort,
+          commandId,
+          dispatchKind: 'recovery-resume',
+        });
+        const nextTurnId = slot === 2 ? 2 : 3;
+        recoveryRef.observe(sessionId, { type: 'turn.started', turnId: nextTurnId, origin: 'user' });
+      }),
+    });
+    recoveryRef = recovery;
+
+    recovery.notePrompt('s-async-hop', {
+      text: '只读架构审核任务',
+      effort: 'high',
+      commandId: 'cmd-xa-1',
+      userMessageId: 'u-xa-1',
+    });
+    recovery.noteUserPersisted('s-async-hop', 'u-xa-1');
+    recovery.observe('s-async-hop', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s-async-hop', { ...tool, turnId: 1 });
+    recovery.observe('s-async-hop', {
+      ...quotaError,
+      turnId: 1,
+      message: '5-hour third-party usage limit reached. Resets in 4h58m13s.',
+    });
+    recovery.observe('s-async-hop', { ...quotaEnded, turnId: 1 });
+
+    // 第一跳完整收尾（包含 announce 与 .finally()），此时第二跳仍在 2 号槽异步运行
+    await expect(recovery.pendingOutcome('s-async-hop')).resolves.toBe('resumed');
+    expect(recovery.pending('s-async-hop')).toBeUndefined();
+    expect(slot).toBe(2);
+
+    // 模拟第二跳在 2 号槽执行若干工具后异步命中 Third-party quota reached
+    recovery.observe('s-async-hop', { ...tool, turnId: 2, toolCallId: 'tool-slot2' });
+    recovery.observe('s-async-hop', {
+      ...quotaError,
+      turnId: 2,
+      message: 'Third-party quota reached. Resets in 33h49m26s.',
+    });
+    recovery.observe('s-async-hop', { ...quotaEnded, turnId: 2 });
+
+    const secondOutcome = recovery.pendingOutcome('s-async-hop');
+    expect(secondOutcome).toBeDefined();
+    await expect(secondOutcome).resolves.toBe('resumed');
+    expect(slot).toBe(3);
+    expect(host.findFailover).toHaveBeenCalledTimes(2);
+    expect(host.findFailover).toHaveBeenNthCalledWith(2, 2, 'claude-opus-5-5', {
+      sessionId: 's-async-hop',
+      quotaResetMs: (33 * 3600 + 49 * 60 + 26) * 1000,
+    });
+    expect(host.handover).toHaveBeenNthCalledWith(2, 's-async-hop', 3, false, {
+      seedOpts: {
+        targetUserMessageId: 'u-xa-1',
+        failedTurnId: 2,
+        syntheticOrigin: expect.objectContaining({
+          messageId: 'u-xa-1',
+          persisted: true,
+          engineText: '只读架构审核任务',
+          turnId: 1,
+        }),
+      },
+    });
+    expect(host.resume).toHaveBeenNthCalledWith(2, 's-async-hop', '继续', undefined, 'high', 'cmd-xa-1');
+    expect(host.announce).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovery-resume 换代 Attempt 边界：announce 期间正常结束清理不泄漏、未起跑前迟到 cancel 不误删、resume 抛错清残留', async () => {
+    // 1) 第二跳在第一跳 announce 期间即正常 end_turn：必须清理新 Attempt，后续不再误触发切号，且第一跳 outcome 保持 resumed
+    let releaseAnnounce!: () => void;
+    let endDuringAnnounceRef!: AntigravityRecovery;
+    const endDuringAnnounce = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        resume: vi.fn(async (sid, text, atts, effort, commandId) => {
+          endDuringAnnounceRef.notePrompt(sid, { text, attachments: atts, effort, commandId, dispatchKind: 'recovery-resume' });
+          endDuringAnnounceRef.observe(sid, { type: 'turn.started', turnId: 2, origin: 'user' });
+        }),
+        announce: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseAnnounce = resolve;
+            }),
+        ),
+      },
+    );
+    endDuringAnnounceRef = endDuringAnnounce.recovery;
+    endDuringAnnounce.recovery.notePrompt('s-fast-end', { text: 'quick task', commandId: 'cmd-fast' });
+    endDuringAnnounce.recovery.observe('s-fast-end', { type: 'turn.started', turnId: 1 });
+    endDuringAnnounce.recovery.observe('s-fast-end', quotaError);
+    endDuringAnnounce.recovery.observe('s-fast-end', quotaEnded);
+    const fastOutcome = endDuringAnnounce.recovery.pendingOutcome('s-fast-end');
+    await vi.waitFor(() => expect(endDuringAnnounce.host.announce).toHaveBeenCalledTimes(1));
+    endDuringAnnounce.recovery.observe('s-fast-end', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    releaseAnnounce();
+    await expect(fastOutcome).resolves.toBe('resumed');
+    endDuringAnnounce.recovery.observe('s-fast-end', { ...quotaError, turnId: 2 });
+    endDuringAnnounce.recovery.observe('s-fast-end', { ...quotaEnded, turnId: 2 });
+    expect(endDuringAnnounce.recovery.pending('s-fast-end')).toBeUndefined();
+
+    // 2) recovery-resume 刚登记但新回合 turn.started 尚未到达时，旧槽迟到 cancelled 不得误删新 Attempt
+    let straySlot: 1 | 2 | 3 = 1;
+    let strayRef!: AntigravityRecovery;
+    const stray = harness(undefined, {
+      session: vi.fn(() => ({ slot: straySlot, modelId: 'claude-opus-5-5' })),
+      findFailover: vi.fn(async (cur): Promise<AntigravityFailoverResult> => ({ kind: 'switch', slot: cur === 1 ? 2 : 3 })),
+      handover: vi.fn(async (_sid, next) => { straySlot = next as 1 | 2 | 3; }),
+      resume: vi.fn(async (sid, text, atts, effort, commandId) => {
+        strayRef.notePrompt(sid, { text, attachments: atts, effort, commandId, dispatchKind: 'recovery-resume' });
+        if (straySlot === 2) {
+          // 模拟旧槽在 turn.started(2) 前迟到一条 cancelled
+          strayRef.observe(sid, { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' });
+          strayRef.observe(sid, { type: 'turn.started', turnId: 2, origin: 'user' });
+        }
+      }),
+    });
+    strayRef = stray.recovery;
+    stray.recovery.notePrompt('s-stray', { text: 'task', userMessageId: 'u-stray' });
+    stray.recovery.noteUserPersisted('s-stray', 'u-stray');
+    stray.recovery.observe('s-stray', { type: 'turn.started', turnId: 1 });
+    stray.recovery.observe('s-stray', quotaError);
+    stray.recovery.observe('s-stray', quotaEnded);
+    await expect(stray.recovery.pendingOutcome('s-stray')).resolves.toBe('resumed');
+    stray.recovery.observe('s-stray', { ...quotaError, turnId: 2 });
+    stray.recovery.observe('s-stray', { ...quotaEnded, turnId: 2 });
+    await expect(stray.recovery.pendingOutcome('s-stray')).resolves.toBe('resumed');
+    expect(straySlot).toBe(3);
+
+    // 3) 无 commandId 时 resume 内部先 notePrompt('recovery-resume') 再抛错，必须靠 resumedAttempt 清理残留
+    let failNoCmdRef!: AntigravityRecovery;
+    const failNoCmd = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        resume: vi.fn(async (sid, text) => {
+          failNoCmdRef.notePrompt(sid, { text, dispatchKind: 'recovery-resume' });
+          throw new Error('slot 2 boom');
+        }),
+      },
+    );
+    failNoCmdRef = failNoCmd.recovery;
+    failNoCmd.recovery.notePrompt('s-no-cmd-fail', { text: 'task' });
+    failNoCmd.recovery.observe('s-no-cmd-fail', quotaError);
+    failNoCmd.recovery.observe('s-no-cmd-fail', quotaEnded);
+    await expect(failNoCmd.recovery.pendingOutcome('s-no-cmd-fail')).resolves.toBe('failed');
+    // 清理后即使再来一条错误也不应误触发切号
+    failNoCmd.recovery.observe('s-no-cmd-fail', { ...quotaError, turnId: 2 });
+    failNoCmd.recovery.observe('s-no-cmd-fail', { ...quotaEnded, turnId: 2 });
+    expect(failNoCmd.host.findFailover).toHaveBeenCalledTimes(1);
+  });
 });
