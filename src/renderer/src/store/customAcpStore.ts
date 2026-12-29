@@ -51,7 +51,7 @@ function probesAfterSnapshot(
   for (const [id, probe] of Object.entries(probes)) {
     const before = previous.profiles.find((p) => p.id === id);
     const after = next.profiles.find((p) => p.id === id);
-    if (after && before?.generation === after.generation && before.configRevision === after.configRevision) out[id] = probe;
+    if (after && before?.generation === after.generation && before?.configRevision === after.configRevision) out[id] = probe;
   }
   return out;
 }
