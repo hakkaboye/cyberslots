@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
 import { spawnProbe } from './spawnProbe';
+import { perfNow } from '@shared/perfWindow';
+import { noteMainActivity, recordMainSyncSpan } from '../system/mainActivity';
 
 import { darwinManagedNodeBinDirs, resolveNpmConfigPrefix } from '../platform/loginShellPath';
 import { pathEntriesFor } from '../platform/processEnv';
@@ -60,15 +62,21 @@ function defaultIsExecutableFile(candidate: string, platform: NodeJS.Platform): 
 }
 
 function defaultProbeNodeVersion(candidate: string, timeoutMs = NODE_PROBE_TIMEOUT_MS): boolean {
-  const proc = spawnSync(candidate, ['-p', 'process.versions.node'], {
-    encoding: 'utf8',
-    timeout: Math.max(1, Math.min(NODE_PROBE_TIMEOUT_MS, timeoutMs)),
-    killSignal: 'SIGKILL',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    windowsHide: true,
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-  });
-  return proc.status === 0 && NODE_VERSION_RE.test((proc.stdout ?? '').trim());
+  noteMainActivity('spawnSync:systemNode');
+  const t0 = perfNow();
+  try {
+    const proc = spawnSync(candidate, ['-p', 'process.versions.node'], {
+      encoding: 'utf8',
+      timeout: Math.max(1, Math.min(NODE_PROBE_TIMEOUT_MS, timeoutMs)),
+      killSignal: 'SIGKILL',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    return proc.status === 0 && NODE_VERSION_RE.test((proc.stdout ?? '').trim());
+  } finally {
+    recordMainSyncSpan('spawnSync:systemNode', perfNow() - t0);
+  }
 }
 
 /**

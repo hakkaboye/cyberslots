@@ -63,8 +63,8 @@ import { isAntigravityConfirmedQuotaDetail } from './antigravityTurnError';
 import {
   antigravityCliMissingMessage,
   antigravitySpawnEnv,
-  probeAntigravityVersion,
-  resolveAntigravityCli,
+  probeAntigravityVersionAsync,
+  resolveAntigravityCliAsync,
   type AntigravitySpawnSpec,
 } from './resolveAntigravity';
 
@@ -431,7 +431,9 @@ export async function runAntigravityWarmupBatch(
   };
 
   try {
-    const spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account.acpArgs, options.cliPath);
+    const spec = options.resolveSpawn
+      ? options.resolveSpawn(options.account.acpArgs, options.cliPath)
+      : await resolveAntigravityCliAsync(options.account.acpArgs, options.cliPath);
     // 未安装：不得 spawn（Windows 上 .cmd 是同步 EINVAL），直接落成带可读文案的失败结论。
     if (spec.missing) throw new Error(antigravityCliMissingMessage(options.cliPath));
     acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
@@ -471,7 +473,7 @@ export async function runAntigravityWarmupBatch(
     );
     const initVersion =
       str(initResult?.agentInfo?.version) ??
-      (options.resolveSpawn ? undefined : probeAntigravityVersion(options.cliPath));
+      (options.resolveSpawn ? undefined : await probeAntigravityVersionAsync(options.cliPath));
     let session = await deadline(
       acpProcess.connection.newSession({ cwd: options.cwd, mcpServers: [] }),
       'session/new',

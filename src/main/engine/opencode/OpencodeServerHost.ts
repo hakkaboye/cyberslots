@@ -45,10 +45,9 @@ import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { harnessEngineEnv } from '../../devHarness';
 import { findFreePort } from '../../util/net';
 import { pathKeyOf } from '../../util/pathFlavor';
+import * as resolveOpencodeModule from './resolveOpencode';
 import {
-  probeOpencodeVersion,
   rejectNonV2,
-  resolveOpencodeCli,
   resolveOpencodeConfigPath,
 } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
@@ -309,15 +308,17 @@ export class OpencodeServerHost {
       // 首个真实会话目录补一次判定。**必须有目录** —— server cwd（userData）的
       // effective 不含项目级 `todo:false`，拿它判定会把用户显式关闭覆盖成开启。
       if (this.todoDecided || this.bootstrapDirectory === undefined) return Promise.resolve(this.baseUrl);
-      this.starting = this.decideTodoOnRunning().finally(() => {
-        this.starting = undefined;
+      const req = this.decideTodoOnRunning().finally(() => {
+        if (this.starting === req) this.starting = undefined;
       });
-      return this.starting;
+      this.starting = req;
+      return req;
     }
-    this.starting = this.start().finally(() => {
-      this.starting = undefined;
+    const req = this.start().finally(() => {
+      if (this.starting === req) this.starting = undefined;
     });
-    return this.starting;
+    this.starting = req;
+    return req;
   }
 
   /** 已在运行、待办尚未判定时补一次判定（§2.2.2「按会话目录读回」的补齐路径）。 */
@@ -325,8 +326,12 @@ export class OpencodeServerHost {
     // 每代 server 只尝试一次：`/api/config` 读失败时 `todoDecided` 会保持 false，
     // 若每 prompt 的 `ensureLive()` 都重试，会把 8s 预算摊到每一次发送上。
     if (this.todoBootstrapTried) return this.baseUrl;
+    const startGen = this.lifecycleGen;
     this.todoBootstrapTried = true;
-    const version = probeCliVersion();
+    const version = await probeCliVersionAsync();
+    if (startGen !== this.lifecycleGen || !this.child || !this.baseUrl) {
+      throw new Error('opencode server start cancelled');
+    }
     if (!isOpencodeTodoCapableVersion(version)) {
       this.todoDecided = true;
       log.info('host.opencode', 'todo bootstrap skipped (CLI < 2.1)', { version });
@@ -349,7 +354,8 @@ export class OpencodeServerHost {
       this.parentContentInvalid = false;
       this.parentInvalidLogged = false;
     }
-    const version = probeCliVersion();
+    const version = await probeCliVersionAsync();
+    assertCurrent();
     // v1 CLI 会被 v2 路径静默喂成「零事件」——启动前显式拒绝，给出可行动文案。
     const bad = rejectNonV2(version);
     if (bad) {
@@ -370,7 +376,8 @@ export class OpencodeServerHost {
     this.password = randomBytes(16).toString('hex');
     // 显式传自选空闲端口 —— 不用 `--port 0`（其语义是「优先抢 4096」，
     // 会与用户自跑的 opencode 抢默认端口）。
-    const spec = resolveOpencodeCli(['serve', '--hostname', '127.0.0.1', '--port', String(port)]);
+    const spec = await resolveCliSpecAsync(['serve', '--hostname', '127.0.0.1', '--port', String(port)]);
+    assertCurrent();
     // Windows 环境变量名大小写不敏感：父环境可能已有 `OpenCode_Password` 等变体，
     // 与显式大写键形成重复项（子进程环境块重复名解析未定义）。先按大写比较清掉
     // 三个名字的所有变体，再写入本次生成的凭据。
@@ -583,7 +590,9 @@ export class OpencodeServerHost {
    * 只做判定与记账，不换届。
    */
   private async bootstrapTodo(allowRestart: boolean): Promise<string | undefined> {
+    const startGen = this.lifecycleGen;
     const read = await this.readExperimental();
+    if (startGen !== this.lifecycleGen) return undefined;
     if (!read.ok) {
       // 只记 status/HTML/parse 三类摘要；**绝不**记 body（含 API key）。
       log.warn('host.opencode', 'todo config read failed — todo left undecided', {
@@ -1163,6 +1172,7 @@ export class OpencodeServerHost {
 
   stop(): void {
     this.lifecycleGen++;
+    this.starting = undefined;
     const child = this.child;
     const retiredGen = this.generation;
     // 先停自有 server，再放走看门狗（顺序不可交换，见 disposeChild）。
@@ -1334,10 +1344,27 @@ function boolOr(v: unknown): boolean | undefined {
   return typeof v === 'boolean' ? v : undefined;
 }
 
-/** CLI 版本（惰性；失败不抛，返回 undefined 让版本门放行）。 */
-function probeCliVersion(): string | undefined {
+/** 异步解析 CLI spawn 规格（优先走 `resolveOpencodeCliAsync`，兼容仅桩同步入口的单测）。 */
+async function resolveCliSpecAsync(extraArgs: string[]): Promise<ReturnType<typeof resolveOpencodeModule.resolveOpencodeCli>> {
+  if (
+    Object.prototype.hasOwnProperty.call(resolveOpencodeModule, 'resolveOpencodeCliAsync') &&
+    typeof resolveOpencodeModule.resolveOpencodeCliAsync === 'function'
+  ) {
+    return resolveOpencodeModule.resolveOpencodeCliAsync(extraArgs);
+  }
+  return resolveOpencodeModule.resolveOpencodeCli(extraArgs);
+}
+
+/** CLI 版本（惰性异步；失败不抛，返回 undefined 让版本门放行，避免 spawnSync 阻塞主进程）。 */
+async function probeCliVersionAsync(): Promise<string | undefined> {
   try {
-    return probeOpencodeVersion();
+    if (
+      Object.prototype.hasOwnProperty.call(resolveOpencodeModule, 'probeOpencodeVersionAsync') &&
+      typeof resolveOpencodeModule.probeOpencodeVersionAsync === 'function'
+    ) {
+      return await resolveOpencodeModule.probeOpencodeVersionAsync();
+    }
+    return resolveOpencodeModule.probeOpencodeVersion();
   } catch {
     return undefined;
   }

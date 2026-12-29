@@ -21,7 +21,8 @@ import {
   invalidateDefaultAntigravityStandbySlot,
 } from '../antigravity/antigravityAcpStandbyPool';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
-import { cachedAntigravityVersion, probeAntigravityVersion, resolveAntigravityCli } from '../antigravity/resolveAntigravity';
+import * as resolveAntigravityModule from '../antigravity/resolveAntigravity';
+import { cachedAntigravityVersion, resolveAntigravityCli } from '../antigravity/resolveAntigravity';
 import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
 import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
@@ -72,7 +73,10 @@ export async function fetchAntigravityAccountCatalogSnapshot(options: {
     return typeof pool.pickUsableSlot === 'function' ? (pool.pickUsableSlot() ?? pool.activeSlot) : pool.activeSlot;
   };
 
-  const expectedCliVersion = probeAntigravityVersion(cliPath);
+  const expectedCliVersion = Object.prototype.hasOwnProperty.call(resolveAntigravityModule, 'probeAntigravityVersionAsync') &&
+    typeof resolveAntigravityModule.probeAntigravityVersionAsync === 'function'
+    ? await resolveAntigravityModule.probeAntigravityVersionAsync(cliPath)
+    : resolveAntigravityModule.probeAntigravityVersion(cliPath);
   if (options.slot !== undefined) {
     const target = options.slot === 'active' ? resolvePrimarySlot() : options.slot;
     // 不可用槽（未登录/受限/凭据未隔离）严禁启动 ACP 探针或吐出残留缓存目录

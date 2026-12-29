@@ -34,6 +34,7 @@ import {
 } from '../../platform/processOwnership';
 import { isolateLinuxChildProcess } from '../../platform/linuxChildIsolation';
 import { newestNpmPackage } from '../npmGlobal';
+import { resolveSystemNodeAsync } from '../systemNode';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
 import { kapRecord, parseKapJsonRecord } from './dialect/wireParse';
@@ -658,6 +659,9 @@ export class KapServerHost {
     // 2) spawn `kimi web`：--no-open 免弹浏览器；--log-level error 让就绪
     //    输出退化为单行 "Kimi server: <url>#token=..."（比多行 banner 好解析）。
     //    端口不显式指定 — kap-server 自己从默认端口起找空闲位并写实例注册表。
+    //    先异步预热系统 Node 缓存，避免 resolveKimiCli 回退 spawnSync 阻塞主进程。
+    await resolveSystemNodeAsync('KIMI_NODE');
+    assertCurrent();
     const spec = resolveKimiCli(['web', '--no-open', '--log-level', 'error']);
     const child = spawn(spec.command, spec.args, {
       cwd: home,

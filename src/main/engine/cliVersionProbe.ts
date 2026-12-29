@@ -24,11 +24,13 @@
  *   · 版本**比较**与能力门（`>=` 语义、探测失败保守放行/保守保留）→ 留各引擎。
  */
 
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { delimiter, isAbsolute, join } from 'node:path';
 
 import type { MetadataProbeScheduler } from '../infra/metadataProbeScheduler';
+import { perfNow } from '@shared/perfWindow';
+import { noteMainActivity, recordMainSyncSpan } from '../system/mainActivity';
 import { prepareCliSpawnSpec, withNoAsarForPath } from '../platform/cliExecutable';
 import type { SpawnSpec } from './cliSpawnSpec';
 import { spawnProbe } from './spawnProbe';
@@ -360,14 +362,21 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     }
     const fp = fingerprintOf(arg, s);
     const spawnSpec = prepareCliSpawnSpec(s);
-    const res = spawnSync(spawnSpec.command, spawnSpec.args, {
-      shell: spawnSpec.shell ?? false,
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: spec.timeoutMs,
-      // 有 env 才建键：其余引擎继承进程 env（与迁移前逐字一致）。
-      ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
-    });
+    noteMainActivity('spawnSync:cliVersion');
+    const t0 = perfNow();
+    let res: SpawnSyncReturns<string>;
+    try {
+      res = spawnSync(spawnSpec.command, spawnSpec.args, {
+        shell: spawnSpec.shell ?? false,
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: spec.timeoutMs,
+        // 有 env 才建键：其余引擎继承进程 env（与迁移前逐字一致）。
+        ...(spawnSpec.env ? { env: spawnSpec.env } : {}),
+      });
+    } finally {
+      recordMainSyncSpan('spawnSync:cliVersion', perfNow() - t0);
+    }
     const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
     if (errCode === 'ETIMEDOUT' || res.signal === 'SIGTERM' || res.signal === 'SIGKILL') {
       return { inconclusive: true, fp, matchesKey, resolved: s };

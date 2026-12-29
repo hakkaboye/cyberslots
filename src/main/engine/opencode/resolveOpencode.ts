@@ -34,7 +34,7 @@ import {
 import { classifyEntry } from '../cliInstallType';
 import type { SpawnSpec } from '../cliSpawnSpec';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from '../npmGlobal';
-import { resolveSystemNode } from '../systemNode';
+import { resolveSystemNode, resolveSystemNodeAsync } from '../systemNode';
 import { isOpencodeV2 } from './opencodeProtocol';
 
 export interface OpencodeSpawnSpec extends SpawnSpec {
@@ -447,18 +447,30 @@ const cliProbe = createCliVersionProbe<void>({
     }
   },
   resolve: () => resolveOpencodeCli(['--version']),
+  resolveAsync: () => resolveOpencodeCliAsync(['--version']),
   timeoutMs: 5_000,
   parse: parseOpencodeVersion,
 });
 
-/** 同步探测（启动 / 会话路径）。 */
+/** 异步解析 CLI spawn 规格（先异步预热系统 Node 缓存，避免冷启动路径触发 `spawnSync`）。 */
+export async function resolveOpencodeCliAsync(extraArgs: string[]): Promise<OpencodeSpawnSpec> {
+  await resolveSystemNodeAsync('OPENCODE_NODE');
+  return resolveOpencodeCli(extraArgs);
+}
+
+/** 同步探测（保留兼容入口；异步启动路径请使用 `probeOpencodeVersionAsync`）。 */
 export function probeOpencodeVersion(): string | undefined {
   return cliProbe.version(undefined);
 }
 
-/** 异步探测（UI 快照路径；spawn 不阻塞主进程事件循环）。 */
-function probeVersionAsync(): Promise<string | undefined> {
+/** 异步探测（UI 快照与 ServerHost 冷启动共用；预热系统 Node 缓存 + 异步 spawn，零 `spawnSync` 阻塞）。 */
+export async function probeOpencodeVersionAsync(): Promise<string | undefined> {
+  await resolveSystemNodeAsync('OPENCODE_NODE');
   return cliProbe.versionAsync(undefined);
+}
+
+function probeVersionAsync(): Promise<string | undefined> {
+  return probeOpencodeVersionAsync();
 }
 
 /**

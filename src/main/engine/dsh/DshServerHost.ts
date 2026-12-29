@@ -85,6 +85,7 @@ import {
   warmDshProbe,
   type DshResolveInput,
 } from './resolveDsh';
+import { resolveSystemNodeAsync } from '../systemNode';
 
 // 源码树形态冷启动 = tsx 全量编译依赖树，首跑实测可超 30s（缓存热后 ~10-20s）；
 // 适配器外层 DSH_START_DEADLINE_MS 相应放宽，二者保持 ready < start deadline。
@@ -640,6 +641,10 @@ export class DshServerHost {
       } catch (err) {
         throw new DshFatalStartError(err);
       }
+      if (this.stopEpoch !== attemptStopEpoch) {
+        throw new DshHostSupersededError('dsh host stopped before spawn');
+      }
+      await resolveSystemNodeAsync('DSH_NODE');
       if (this.stopEpoch !== attemptStopEpoch) {
         throw new DshHostSupersededError('dsh host stopped before spawn');
       }

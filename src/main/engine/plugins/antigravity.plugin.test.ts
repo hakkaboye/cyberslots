@@ -84,6 +84,7 @@ vi.mock('../antigravity/resolveAntigravity', async (importOriginal) => {
   return {
     ...actual,
     probeAntigravityVersion: vi.fn(() => mocks.cliVersion),
+    probeAntigravityVersionAsync: vi.fn(async () => mocks.cliVersion),
   };
 });
 
