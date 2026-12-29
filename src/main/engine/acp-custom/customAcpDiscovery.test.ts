@@ -168,4 +168,88 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(cb!.runnable).toBe(false);
     expect(cb!.issue).toBe('shim-unwrapped-rejected');
   });
+
+  it('Grok Build 排除同名不兼容包 @vibe-kit/grok-cli，命中官方 @xai-official/grok 或官方原生 grok 二进制', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const npmDir = join(rootDir, 'npm');
+    const vibePkgDir = join(npmDir, 'node_modules', '@vibe-kit', 'grok-cli');
+    mkdirSync(join(vibePkgDir, 'dist'), { recursive: true });
+    writeFileSync(join(vibePkgDir, 'package.json'), JSON.stringify({ name: '@vibe-kit/grok-cli', version: '0.0.34' }), 'utf8');
+    writeFileSync(join(vibePkgDir, 'dist', 'index.js'), '// no acp\n', 'utf8');
+    writeFileSync(
+      join(npmDir, 'grok.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@vibe-kit\\grok-cli\\dist\\index.js" %*\r\n',
+      'utf8',
+    );
+
+    // 仅有 @vibe-kit/grok-cli 时不得误识别为 Grok Build
+    const onlyVibe = await discoverLocalCustomAcp({
+      env: { PATH: npmDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(onlyVibe.items.find((item) => item.id === 'grok')).toBeUndefined();
+
+    // 后续 PATH 中存在官方原生 grok.exe 时应跳过 @vibe-kit/grok-cli 并命中官方二进制
+    const officialBin = join(rootDir, 'official-grok');
+    mkdirSync(officialBin, { recursive: true });
+    const nativeGrok = makeExe(officialBin, 'grok.exe', 'MZ');
+    const withOfficial = await discoverLocalCustomAcp({
+      env: { PATH: `${npmDir};${officialBin}`, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    const grokNative = withOfficial.items.find((item) => item.id === 'grok');
+    expect(grokNative).toBeDefined();
+    expect(grokNative!.commandPath).toBe(nativeGrok);
+
+    // 官方 npm 包 @xai-official/grok 应正常匹配
+    const xaiNpmDir = join(rootDir, 'xai-npm');
+    const xaiPkgDir = join(xaiNpmDir, 'node_modules', '@xai-official', 'grok');
+    mkdirSync(join(xaiPkgDir, 'dist'), { recursive: true });
+    writeFileSync(join(xaiPkgDir, 'package.json'), JSON.stringify({ name: '@xai-official/grok', version: '1.0.0' }), 'utf8');
+    writeFileSync(join(xaiPkgDir, 'dist', 'cli.js'), '// acp\n', 'utf8');
+    writeFileSync(
+      join(xaiNpmDir, 'grok.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@xai-official\\grok\\dist\\cli.js" %*\r\n',
+      'utf8',
+    );
+    const withXaiNpm = await discoverLocalCustomAcp({
+      env: { PATH: xaiNpmDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(withXaiNpm.items.find((item) => item.id === 'grok')?.runnable).toBe(true);
+  });
+
+  it('MiniMax Code 存在随附 Node 运行时时在发现结果透出 detectedNodeRuntime', async () => {
+    const { mkdirSync } = await import('node:fs');
+    const minimaxRoot = join(rootDir, '.minimax-code');
+    const pkgDir = join(minimaxRoot, 'node_modules', '@minimax-ai', 'code', 'dist');
+    const runtimeDir = join(minimaxRoot, 'runtime', 'node-v22.19.0-win-x64');
+    mkdirSync(pkgDir, { recursive: true });
+    mkdirSync(runtimeDir, { recursive: true });
+    writeFileSync(join(pkgDir, 'cli.js'), '// minimax\n', 'utf8');
+    const bundledNode = makeExe(runtimeDir, 'node.exe', 'MZ');
+    writeFileSync(
+      join(minimaxRoot, 'mcode.cmd'),
+      '@ECHO off\r\nnode "%~dp0\\node_modules\\@minimax-ai\\code\\dist\\cli.js" %*\r\n',
+      'utf8',
+    );
+
+    const res = await discoverLocalCustomAcp({
+      env: { PATH: minimaxRoot, PATHEXT: '.EXE;.CMD' },
+      homeDir: rootDir,
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    const mcode = res.items.find((item) => item.id === 'mcode');
+    expect(mcode).toBeDefined();
+    expect(mcode!.runnable).toBe(true);
+    expect(mcode!.detectedNodeRuntime).toBe(bundledNode);
+  });
 });

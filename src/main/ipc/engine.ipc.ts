@@ -185,9 +185,19 @@ function summarizeCustomAcpUpsertArgs(args: unknown[]): unknown {
       id: typeof input.id === 'string' ? input.id : undefined,
       enabled: typeof input.enabled === 'boolean' ? input.enabled : undefined,
       argsCount: Array.isArray(input.args) ? input.args.length : 0,
+      hasNodeRuntime: typeof input.nodeRuntime === 'string' && input.nodeRuntime.trim().length > 0,
       envSetKeys: setKeys,
       envRemoveCount: removeKeys,
       hasSystemPrompt: typeof input.systemPrompt === 'string' && input.systemPrompt.trim().length > 0,
+    },
+  ];
+}
+
+function summarizeCustomAcpProbeArgs(args: unknown[]): unknown {
+  return [
+    {
+      profileId: typeof args[0] === 'string' ? args[0].slice(0, 64) : undefined,
+      mode: args[1] === 'session' ? 'session' : 'handshake',
     },
   ];
 }
@@ -635,6 +645,7 @@ export function registerEngineIpc({
       return probePluginCustomAcp(id, mode === 'session' ? 'session' : 'handshake');
     },
     'custom-acp',
+    summarizeCustomAcpProbeArgs,
   );
   handle(
     IPC.customAcpDiscover,

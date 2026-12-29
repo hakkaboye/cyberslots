@@ -337,4 +337,186 @@ describe('CustomAcpProfileStore', () => {
     await store.updateProbeResult({ profileId: 'same-id', mode: 'session', status: 'session-ready', checkedAt: Date.now() }, 1, nextGeneration);
     expect(store.getAdminSnapshot().profiles[0]!.status).toBe('session-ready');
   });
+
+  it('显式 nodeRuntime 持久化/信任吊销/fail-closed 与随附 Node 自动解析，且永不泄露至 Public 投影', async () => {
+    const minimaxDir = join(rootDir, '.minimax-code');
+    const cliDir = join(minimaxDir, 'node_modules', '@minimax-ai', 'code', 'dist');
+    const runtimeDir =
+      process.platform === 'win32'
+        ? join(minimaxDir, 'runtime', 'node-v22.19.0-win-x64')
+        : join(minimaxDir, 'runtime', 'node-v22.19.0-linux-x64', 'bin');
+    mkdirSync(cliDir, { recursive: true });
+    mkdirSync(runtimeDir, { recursive: true });
+    const cliJs = makeDummyExe(cliDir, 'cli.js');
+    const bundledNode = makeDummyExe(runtimeDir, process.platform === 'win32' ? 'node.exe' : 'node');
+    const customNode = makeDummyExe(rootDir, process.platform === 'win32' ? 'custom-node.exe' : 'custom-node');
+
+    const store = new CustomAcpProfileStore({
+      dataDir: () => rootDir,
+      safeStorage: createMockSafeStorage(true),
+      env: { ...process.env, HOME: rootDir, USERPROFILE: rootDir },
+    });
+    const created = await store.upsert({
+      id: 'mcode',
+      label: 'MiniMax Code',
+      command: cliJs,
+      args: ['acp'],
+      enabled: true,
+    });
+    expect(created.profiles[0]!.nodeRuntime).toBeUndefined();
+
+    // 未显式指定时自动命中私有安装根内的随附 Node，绝不回落 Electron
+    const autoResolved = store.resolveForSpawn('mcode');
+    expect(autoResolved.ok).toBe(true);
+    if (autoResolved.ok) {
+      expect(autoResolved.runtimeSource).toBe('bundled');
+      expect(autoResolved.usesElectronNode).toBe(false);
+      expect(autoResolved.spawnSpec.command).toBe(bundledNode);
+    }
+
+    await store.addTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD);
+    expect(store.isTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(true);
+
+    // 显式设置 nodeRuntime：切换运行时吊销旧信任、递增 configRevision 并进入信任披露
+    const withRuntime = await store.upsert({
+      id: 'mcode',
+      label: 'MiniMax Code',
+      command: cliJs,
+      args: ['acp'],
+      nodeRuntime: customNode,
+      enabled: true,
+    });
+    expect(withRuntime.profiles[0]!.nodeRuntime).toBe(customNode);
+    expect(withRuntime.profiles[0]!.configRevision).toBe(2);
+    expect(store.isTrustedGrant('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)).toBe(false);
+    expect(store.getTrustSummary('mcode', CUSTOM_ACP_CHAT_ONLY_CWD)?.commandDisplay).toContain(customNode);
+
+    const explicitResolved = store.resolveForSpawn('mcode');
+    expect(explicitResolved.ok).toBe(true);
+    if (explicitResolved.ok) {
+      expect(explicitResolved.runtimeSource).toBe('explicit');
+      expect(explicitResolved.spawnSpec.command).toBe(customNode);
+      expect(autoResolved.ok && explicitResolved.configFingerprint.hash).not.toBe(
+        autoResolved.ok ? autoResolved.configFingerprint.hash : '',
+      );
+    }
+
+    // 停用时不传 nodeRuntime 必须保留原值
+    const toggled = await store.upsert({
+      id: 'mcode',
+      label: 'MiniMax Code',
+      command: cliJs,
+      args: ['acp'],
+      enabled: false,
+    });
+    expect(toggled.profiles[0]!.nodeRuntime).toBe(customNode);
+
+    // Public 投影绝不暴露 nodeRuntime
+    expect('nodeRuntime' in store.getPublicProfiles()[0]!).toBe(false);
+
+    // 显式 nodeRuntime 指向不存在路径时 fail-closed，绝不静默回落 Electron
+    await store.upsert({
+      id: 'mcode',
+      label: 'MiniMax Code',
+      command: cliJs,
+      args: ['acp'],
+      nodeRuntime: join(rootDir, 'missing-node-binary'),
+      enabled: true,
+    });
+    const failed = store.resolveForSpawn('mcode');
+    expect(failed.ok).toBe(false);
+    if (!failed.ok) {
+      expect(failed.code).toBe('spawn-failed');
+      expect(failed.message).toContain('Node.js runtime');
+    }
+  });
+
+  it('持久化探针 exitCode / exitSignal / 脱敏 stderrSummary，跨重启保留且绝不泄露至 Public 投影', async () => {
+    const store = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    const created = await store.upsert({
+      id: 'mcode-diag',
+      label: 'MiniMax Diag',
+      command: exeA,
+      args: ['acp'],
+      enabled: true,
+    });
+    const rev = created.profiles[0]!.configRevision;
+    const gen = created.profiles[0]!.generation;
+
+    await store.updateProbeResult(
+      {
+        profileId: 'mcode-diag',
+        mode: 'handshake',
+        status: 'spawn-failed',
+        error: 'ACP stdout stream ended (exit code 1)',
+        exitCode: 1,
+        exitSignal: null,
+        stderrSummary: 'NODE_MODULE_VERSION 127 requires NODE_MODULE_VERSION 149\nAuthorization: Bearer sk-secret-99999999999999999999',
+        checkedAt: 123456,
+      },
+      rev,
+      gen,
+    );
+
+    const reloaded = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    reloaded.load();
+    const admin = reloaded.getProfile('mcode-diag')!;
+    expect(admin.lastError).toBe('ACP stdout stream ended (exit code 1)');
+    expect(admin.lastExitCode).toBe(1);
+    expect(admin.lastExitSignal).toBeNull();
+    expect(admin.lastStderrSummary).toContain('NODE_MODULE_VERSION 127');
+    expect(admin.lastStderrSummary).not.toContain('sk-secret-99999999999999999999');
+
+    const pub = reloaded.getPublicProfiles()[0]!;
+    expect('lastError' in pub).toBe(false);
+    expect('lastExitCode' in pub).toBe(false);
+    expect('lastStderrSummary' in pub).toBe(false);
+  });
+
+  it('H7b promptUsageMode 持久化、省略保留原值且不影响 configRevision / configFingerprint', async () => {
+    const store = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    await store.upsert({
+      id: 'copilot-custom',
+      label: 'Copilot Custom',
+      command: exeA,
+      args: ['--acp'],
+      promptUsageMode: 'cumulative',
+      enabled: true,
+    });
+    const before = store.resolveForSpawn('copilot-custom');
+    expect(before.ok).toBe(true);
+    if (!before.ok) return;
+    expect(before.profile.promptUsageMode).toBe('cumulative');
+
+    // 省略 promptUsageMode（如启用开关切换）保留原值，且不增加 configRevision
+    await store.upsert({
+      id: 'copilot-custom',
+      label: 'Copilot Custom',
+      command: exeA,
+      args: ['--acp'],
+      enabled: false,
+    });
+    expect(store.getProfile('copilot-custom')?.promptUsageMode).toBe('cumulative');
+    expect(store.getProfile('copilot-custom')?.configRevision).toBe(before.profile.configRevision);
+
+    // 显式切到 per-turn：持久化生效但不改变 configRevision 与 configFingerprint
+    await store.upsert({
+      id: 'copilot-custom',
+      label: 'Copilot Custom',
+      command: exeA,
+      args: ['--acp'],
+      promptUsageMode: 'per-turn',
+      enabled: true,
+    });
+    const after = store.resolveForSpawn('copilot-custom');
+    expect(after.ok).toBe(true);
+    if (!after.ok) return;
+    expect(after.profile.promptUsageMode).toBe('per-turn');
+    expect(after.profile.configRevision).toBe(before.profile.configRevision);
+    expect(after.configFingerprint.hash).toBe(before.configFingerprint.hash);
+
+    const reloaded = new CustomAcpProfileStore({ dataDir: () => rootDir, safeStorage: createMockSafeStorage(true) });
+    reloaded.load();
+    expect(reloaded.getProfile('copilot-custom')?.promptUsageMode).toBe('per-turn');
+  });
 });

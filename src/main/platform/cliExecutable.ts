@@ -502,7 +502,10 @@ function isJsInterpreterToken(value: string): boolean {
   );
 }
 
-function extractPurePassthroughTarget(line: string, scriptKind: ShimScriptKind): string | undefined {
+function extractPurePassthroughInvocation(
+  line: string,
+  scriptKind: ShimScriptKind,
+): { target: string; interpreter?: string } | undefined {
   let body = scriptKind === 'ps1' ? line : line.replace(/^@\s*/, '');
   if (scriptKind !== 'ps1') {
     body = body.replace(/^endLocal\s*&\s*goto\s+#_undefined_#\s*2>NUL\s*\|\|\s*title\s+%COMSPEC%\s*&\s*/i, '');
@@ -520,11 +523,15 @@ function extractPurePassthroughTarget(line: string, scriptKind: ShimScriptKind):
 
   if (tokens.length === 2) {
     const target = tokens[0]!.value;
-    return target && !target.startsWith('-') ? target : undefined;
+    return target && !target.startsWith('-') ? { target } : undefined;
   }
   const [interp, target] = [tokens[0]!, tokens[1]!];
   if (!isJsInterpreterToken(interp.value) || !isJsEntry(target.value)) return undefined;
-  return target.value;
+  return { target: target.value, interpreter: interp.value };
+}
+
+function extractPurePassthroughTarget(line: string, scriptKind: ShimScriptKind): string | undefined {
+  return extractPurePassthroughInvocation(line, scriptKind)?.target;
 }
 
 function hasDisallowedCall(line: string): boolean {
@@ -681,6 +688,76 @@ export function unwrapPackageShim(shimPath: string, opts: CliResolveOptions = {}
   const rawTargets = inspectShimPassthrough(text, shimPath);
   if (rawTargets.length === 0) return undefined;
   return unwrapPackageShimFromTargets(rawTargets, shimPath, platform, fileSystem);
+}
+
+const SHIM_PROG_SET_RE = /(?:^|[(\s&|])@?set\s+"?_prog=([^"\r\n&|]+)"?/i;
+const SHIM_IF_EXIST_RE = /\b(?:if\s+exist|test-path)\s+(?:\(\s*)?["']([^"'\r\n]+)["']/i;
+const SHIM_NODE_MODULES_PKG_RE = /node_modules[\\/](@[a-z0-9._-]+[\\/][a-z0-9._-]+|[a-z0-9._-]+)/i;
+
+/**
+ * 从纯包管理器 `.cmd`/`.bat`/`.ps1` shim 文本中提取锚定于 shim 目录的随附 JS 解释器路径
+ * （例如 npm shim 的 `SET "_prog=%dp0%\node.exe"` 或 pnpm/PowerShell 的 `"$basedir/node$exe"`）。
+ * 仅返回磁盘上实际存在、非 UNC、非 `.asar` 且非套娃脚本的本地可执行文件。
+ */
+export function extractShimBundledInterpreters(
+  shimPath: string,
+  opts: CliResolveOptions & { rejectUnc?: boolean } = {},
+): string[] {
+  if (!isShimScript(shimPath)) return [];
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  const text = readShimText(shimPath, fileSystem);
+  if (!text) return [];
+  const platform = opts.platform ?? process.platform;
+  const scriptKind = scriptKindOf(shimPath);
+  const rawCandidates: string[] = [];
+
+  for (const rawLine of activeShimLines(text)) {
+    const line = scriptKind === 'ps1' ? stripPsInlineComment(rawLine) : rawLine;
+    if (!line) continue;
+    const inv = extractPurePassthroughInvocation(line, scriptKind);
+    if (inv?.interpreter && !/^%_prog%$/i.test(inv.interpreter)) {
+      rawCandidates.push(inv.interpreter);
+    }
+    const progMatch = line.match(SHIM_PROG_SET_RE);
+    if (progMatch?.[1]) rawCandidates.push(progMatch[1].trim());
+    const existMatch = line.match(SHIM_IF_EXIST_RE);
+    if (existMatch?.[1]) rawCandidates.push(existMatch[1].trim());
+  }
+
+  const seen = new Set<string>();
+  const resolved: string[] = [];
+  const ops = pathOpsFor(shimPath, platform);
+  const exeSuffix = platform === 'win32' ? '.exe' : '';
+
+  for (const raw of rawCandidates) {
+    const expanded = raw.replace(/\$exe\b/gi, exeSuffix).trim();
+    if (!expanded || !isJsInterpreterToken(expanded)) continue;
+    if (!BASE_VAR_PREFIX_RE.test(expanded) && !isWindowsPath(expanded) && !posix.isAbsolute(expanded)) continue;
+    const target = resolveAnchoredPath(expanded, shimPath, platform);
+    if (!target) continue;
+    if (opts.rejectUnc && isUncPath(target)) continue;
+    if (/\.asar(?:[\\/]|$)/i.test(target) || isShimScript(target)) continue;
+    const key = ops === win32 ? target.toLowerCase() : target;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isExecutableFile(target, platform, fileSystem)) {
+      resolved.push(target);
+    }
+  }
+  return resolved;
+}
+
+/**
+ * 仅用于只读包身份识别：在 shim 无法解包时，从脚本文本里的 `node_modules/<pkg>` 路径段提取包名提示。
+ */
+export function extractShimNpmPackageHint(shimPath: string, opts: CliResolveOptions = {}): string | undefined {
+  if (!isShimScript(shimPath)) return undefined;
+  const fileSystem = opts.fileSystem ?? nodeFileSystem;
+  const text = readShimText(shimPath, fileSystem);
+  if (!text) return undefined;
+  const match = text.match(SHIM_NODE_MODULES_PKG_RE);
+  if (!match?.[1]) return undefined;
+  return match[1].replace(/\\/g, '/').toLowerCase();
 }
 
 function resolvePs1SiblingFallback(

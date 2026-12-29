@@ -6,6 +6,8 @@ import { join, win32 } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  extractShimBundledInterpreters,
+  extractShimNpmPackageHint,
   findCommandOnPath,
   hasCustomShimEnvironment,
   isRegularFile,
@@ -816,5 +818,47 @@ describe('readCliFileBounded 与 withNoAsarForPath', () => {
       if (hadOwn) ep.noAsar = prev;
       else delete ep.noAsar;
     }
+  });
+});
+
+describe('extractShimBundledInterpreters / extractShimNpmPackageHint', () => {
+  it('提取 npm cmd-shim 与 PowerShell shim 锚定的本地随附 node 解释器并拒绝 UNC', () => {
+    const shimCmd = 'C:\\Users\\me\\.minimax-code\\mcode.cmd';
+    const bundledNode = 'C:\\Users\\me\\.minimax-code\\node.exe';
+    const opts = windowsOptions({
+      [shimCmd]: {
+        text: [
+          '@ECHO off',
+          'SET dp0=%~dp0',
+          'IF EXIST "%dp0%\\node.exe" (',
+          '  SET "_prog=%dp0%\\node.exe"',
+          ') ELSE (',
+          '  SET "_prog=node"',
+          ')',
+          '"%_prog%" "%dp0%\\node_modules\\@minimax-ai\\code\\cli.js" %*',
+        ].join('\r\n'),
+      },
+      [bundledNode]: {},
+    });
+    expect(extractShimBundledInterpreters(shimCmd, { ...opts, rejectUnc: true })).toEqual([bundledNode]);
+    expect(extractShimNpmPackageHint(shimCmd, opts)).toBe('@minimax-ai/code');
+
+    const shimPs1 = 'C:\\pnpm\\agent.ps1';
+    const psNode = 'C:\\pnpm\\node.exe';
+    const psOpts = windowsOptions({
+      [shimPs1]: {
+        text: 'if (Test-Path "$basedir/node$exe") {\n  & "$basedir/node$exe" "$basedir/node_modules/@vibe-kit/grok-cli/dist/index.js" $args\n}\n',
+      },
+      [psNode]: {},
+    });
+    expect(extractShimBundledInterpreters(shimPs1, { ...psOpts, rejectUnc: true })).toEqual([psNode]);
+    expect(extractShimNpmPackageHint(shimPs1, psOpts)).toBe('@vibe-kit/grok-cli');
+
+    const uncShim = 'C:\\evil\\bad.cmd';
+    const uncOpts = windowsOptions({
+      [uncShim]: { text: 'SET "_prog=\\\\evil\\share\\node.exe"\r\n' },
+      '\\\\evil\\share\\node.exe': {},
+    });
+    expect(extractShimBundledInterpreters(uncShim, { ...uncOpts, rejectUnc: true })).toEqual([]);
   });
 });

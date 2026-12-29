@@ -32,6 +32,7 @@ import {
   type CustomAcpProfileIcon,
   type CustomAcpProfileId,
   type CustomAcpProfileStatus,
+  type CustomAcpPromptUsageMode,
   type CustomAcpTrustSummary,
   type PublicCustomAcpProfile,
 } from '@shared/customAcp';
@@ -41,12 +42,22 @@ import { log } from '../log/logger';
 import {
   isBareCommand,
   isExecutableFile,
+  isJsEntry,
+  isRegularFile,
+  isShimScript,
   isUncPath,
   resolveCliEntry,
   resolveCommandOnPath,
   stripSurroundingQuotes,
   type ResolvedCliEntry,
 } from '../platform/cliExecutable';
+import {
+  findBundledNodeRuntimeSync,
+  findSystemNodeOnPathSync,
+  resolveExplicitNodeRuntime,
+  sameExecutablePath,
+  type CustomAcpRuntimeSource,
+} from './customAcpRuntime';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomic, writeJsonAtomicSync } from '../util/atomicFile';
 import { isPathWithin, pathKeyOf } from '../util/pathFlavor';
 
@@ -60,12 +71,17 @@ const MAX_ENV_ENTRIES = 64;
 const MAX_SYSTEM_PROMPT_LEN = 16_000;
 const MAX_DEFAULT_MODEL_LEN = 256;
 const MAX_DEFAULT_EFFORT_LEN = 64;
+const MAX_PROBE_ERROR_LEN = 600;
+const MAX_PROBE_STDERR_LEN = 1500;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
 interface PersistedProbeSummary {
   status: CustomAcpProfileStatus;
   checkedAt: number;
   error?: string;
+  exitCode?: number | null;
+  exitSignal?: string | null;
+  stderrSummary?: string;
   protocolVersion?: number;
   agentName?: string;
   agentVersion?: string;
@@ -80,10 +96,12 @@ interface PersistedCustomAcpProfile {
   enabled: boolean;
   command: string;
   args: string[];
+  nodeRuntime?: string;
   encEnv?: Record<string, string>;
   systemPrompt?: string;
   defaultModel?: string;
   defaultEffort?: string;
+  promptUsageMode?: CustomAcpPromptUsageMode;
   icon?: CustomAcpProfileIcon;
   generation?: string;
   configRevision: number;
@@ -130,6 +148,7 @@ export interface ResolvedCustomAcpSpawn {
   systemPrompt?: string;
   configFingerprint: CustomAcpConfigFingerprint;
   usesElectronNode: boolean;
+  runtimeSource: CustomAcpRuntimeSource;
 }
 
 export interface FailedCustomAcpSpawn {
@@ -208,6 +227,11 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
   const args = Array.isArray(r.args)
     ? r.args.filter((a): a is string => typeof a === 'string').slice(0, MAX_ARGS_COUNT)
     : [];
+  const rawNodeRuntime = typeof r.nodeRuntime === 'string' ? stripSurroundingQuotes(r.nodeRuntime) : '';
+  const nodeRuntime =
+    rawNodeRuntime && !rawNodeRuntime.includes('\0') && !isUncPath(rawNodeRuntime)
+      ? rawNodeRuntime
+      : undefined;
   let encEnv: Record<string, string> | undefined;
   if (r.encEnv && typeof r.encEnv === 'object' && !Array.isArray(r.encEnv)) {
     const out: Record<string, string> = {};
@@ -230,6 +254,10 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
     typeof r.defaultEffort === 'string' && r.defaultEffort.trim()
       ? r.defaultEffort.trim().slice(0, MAX_DEFAULT_EFFORT_LEN)
       : undefined;
+  const promptUsageMode: CustomAcpPromptUsageMode | undefined =
+    r.promptUsageMode === 'per-turn' || r.promptUsageMode === 'cumulative'
+      ? r.promptUsageMode
+      : undefined;
   const icon = normalizeCustomAcpIcon(r.icon as CustomAcpProfileIcon | undefined, r.id, label);
   const configRevision =
     typeof r.configRevision === 'number' && Number.isInteger(r.configRevision) && r.configRevision >= 1
@@ -241,10 +269,29 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
   if (r.lastProbe && typeof r.lastProbe === 'object' && !Array.isArray(r.lastProbe)) {
     const lp = r.lastProbe as Record<string, unknown>;
     if (typeof lp.status === 'string' && typeof lp.checkedAt === 'number' && Number.isFinite(lp.checkedAt)) {
+      const exitCode =
+        typeof lp.exitCode === 'number' && Number.isInteger(lp.exitCode)
+          ? lp.exitCode
+          : lp.exitCode === null
+            ? null
+            : undefined;
+      const exitSignal =
+        typeof lp.exitSignal === 'string' && lp.exitSignal.trim()
+          ? lp.exitSignal.trim().slice(0, 32)
+          : lp.exitSignal === null
+            ? null
+            : undefined;
+      const stderrSummary =
+        typeof lp.stderrSummary === 'string' && lp.stderrSummary.trim()
+          ? scrubDisplayText(lp.stderrSummary).slice(0, MAX_PROBE_STDERR_LEN)
+          : undefined;
       lastProbe = {
         status: lp.status as CustomAcpProfileStatus,
         checkedAt: lp.checkedAt,
-        ...(typeof lp.error === 'string' ? { error: lp.error } : {}),
+        ...(typeof lp.error === 'string' ? { error: scrubDisplayText(lp.error).slice(0, MAX_PROBE_ERROR_LEN) } : {}),
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        ...(exitSignal !== undefined ? { exitSignal } : {}),
+        ...(stderrSummary ? { stderrSummary } : {}),
         ...(typeof lp.protocolVersion === 'number' ? { protocolVersion: lp.protocolVersion } : {}),
         ...(typeof lp.agentName === 'string' ? { agentName: lp.agentName } : {}),
         ...(typeof lp.agentVersion === 'string' ? { agentVersion: lp.agentVersion } : {}),
@@ -260,10 +307,12 @@ function sanitizePersistedProfile(raw: unknown): PersistedCustomAcpProfile | und
     enabled: typeof r.enabled === 'boolean' ? r.enabled : true,
     command,
     args,
+    ...(nodeRuntime ? { nodeRuntime } : {}),
     ...(encEnv ? { encEnv } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
     ...(defaultModel ? { defaultModel } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
+    ...(promptUsageMode ? { promptUsageMode } : {}),
     icon,
     generation,
     configRevision,
@@ -476,15 +525,20 @@ export class CustomAcpProfileStore {
       enabled: profile.enabled,
       command: profile.command,
       args: [...profile.args],
+      ...(profile.nodeRuntime ? { nodeRuntime: profile.nodeRuntime } : {}),
       envMeta,
       ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
       ...(profile.defaultModel ? { defaultModel: profile.defaultModel } : {}),
       ...(profile.defaultEffort ? { defaultEffort: profile.defaultEffort } : {}),
+      ...(profile.promptUsageMode ? { promptUsageMode: profile.promptUsageMode } : {}),
       icon: normalizeCustomAcpIcon(profile.icon, profile.id, profile.label),
       ...(profile.generation ? { generation: profile.generation } : {}),
       configRevision: profile.configRevision,
       status: this.effectiveStatus(profile),
       ...(profile.lastProbe?.error ? { lastError: profile.lastProbe.error } : {}),
+      ...(profile.lastProbe?.exitCode !== undefined ? { lastExitCode: profile.lastProbe.exitCode } : {}),
+      ...(profile.lastProbe?.exitSignal !== undefined ? { lastExitSignal: profile.lastProbe.exitSignal } : {}),
+      ...(profile.lastProbe?.stderrSummary ? { lastStderrSummary: profile.lastProbe.stderrSummary } : {}),
       ...(profile.lastProbe?.checkedAt ? { lastCheckedAt: profile.lastProbe.checkedAt } : {}),
       ...(profile.needsRebind ? { needsRebind: true } : {}),
     };
@@ -565,6 +619,22 @@ export class CustomAcpProfileStore {
       }
       if (isUncPath(command)) {
         throw new Error('Network UNC executable paths are not allowed for custom ACP engines.');
+      }
+      let nextNodeRuntimeInput: string | undefined;
+      if (input.nodeRuntime !== undefined) {
+        if (typeof input.nodeRuntime !== 'string' || input.nodeRuntime.includes('\0')) {
+          throw new Error('Node.js runtime path must be a valid string without NUL characters.');
+        }
+        const cleanedRuntime = stripSurroundingQuotes(input.nodeRuntime);
+        if (cleanedRuntime) {
+          if (isUncPath(cleanedRuntime)) {
+            throw new Error('Network UNC paths are not allowed for Node.js runtime.');
+          }
+          if (isShimScript(cleanedRuntime)) {
+            throw new Error('Node.js runtime must be a direct binary (e.g. node / node.exe), not a wrapper script.');
+          }
+          nextNodeRuntimeInput = cleanedRuntime;
+        }
       }
       const rawArgs = Array.isArray(input.args) ? input.args : [];
       if (rawArgs.length > MAX_ARGS_COUNT) {
@@ -647,11 +717,13 @@ export class CustomAcpProfileStore {
         throw new Error(`At most ${MAX_ENV_ENTRIES} environment variables are allowed per profile.`);
       }
 
+      const nextNodeRuntime = input.nodeRuntime === undefined ? existing?.nodeRuntime : nextNodeRuntimeInput;
       const commandChanged = !existing || existing.command !== command;
+      const nodeRuntimeChanged = !existing || (existing.nodeRuntime ?? '') !== (nextNodeRuntime ?? '');
       const argsChanged =
         !existing || existing.args.length !== args.length || existing.args.some((a, i) => a !== args[i]);
       const promptChanged = !existing || (existing.systemPrompt ?? '') !== (systemPrompt ?? '');
-      const execConfigChanged = commandChanged || argsChanged || envChanged || promptChanged;
+      const execConfigChanged = commandChanged || nodeRuntimeChanged || argsChanged || envChanged || promptChanged;
 
       // defaultModel / defaultEffort 仅在显式传入时更新（undefined 保留原值，空串清空）；
       // 变更它们不使可执行信任或探针失效。
@@ -667,6 +739,12 @@ export class CustomAcpProfileStore {
           : input.defaultEffort.trim()
             ? input.defaultEffort.trim().slice(0, MAX_DEFAULT_EFFORT_LEN)
             : undefined;
+      const nextPromptUsageMode: CustomAcpPromptUsageMode | undefined =
+        input.promptUsageMode === undefined
+          ? existing?.promptUsageMode
+          : input.promptUsageMode === 'per-turn' || input.promptUsageMode === 'cumulative'
+            ? input.promptUsageMode
+            : existing?.promptUsageMode;
 
       const nextProfile: PersistedCustomAcpProfile = {
         id,
@@ -674,10 +752,12 @@ export class CustomAcpProfileStore {
         enabled: Boolean(input.enabled),
         command,
         args,
+        ...(nextNodeRuntime ? { nodeRuntime: nextNodeRuntime } : {}),
         ...(Object.keys(nextEncEnv).length > 0 ? { encEnv: nextEncEnv } : {}),
         ...(systemPrompt ? { systemPrompt } : {}),
         ...(nextDefaultModel ? { defaultModel: nextDefaultModel } : {}),
         ...(nextDefaultEffort ? { defaultEffort: nextDefaultEffort } : {}),
+        ...(nextPromptUsageMode ? { promptUsageMode: nextPromptUsageMode } : {}),
         icon: normalizeCustomAcpIcon(input.icon ?? existing?.icon, id, label),
         generation: existing?.generation ?? randomUUID(),
         configRevision: existing ? (execConfigChanged ? existing.configRevision + 1 : existing.configRevision) : 1,
@@ -691,10 +771,10 @@ export class CustomAcpProfileStore {
         this.state.profiles.push(nextProfile);
       }
 
-      // 若 command 变更，清掉旧路径关联的信任（保留不同 profile 的记录）。
-      if (existing && commandChanged) {
-        const nextReal = this.resolveExecutablePathOnly(command);
-        const nextRealKey = nextReal ? pathKeyOf(nextReal.realPath) : undefined;
+      // 若 command 或 nodeRuntime 变更，清掉旧路径/旧运行时关联的信任（保留不同 profile 的记录）。
+      if (existing && (commandChanged || nodeRuntimeChanged)) {
+        const nextReal = !nodeRuntimeChanged ? this.resolveExecutablePathOnly(command, args, nextNodeRuntime) : undefined;
+        const nextRealKey = nextReal?.ok ? pathKeyOf(nextReal.realPath) : undefined;
         this.state.trustedGrants = this.state.trustedGrants.filter(
           (g) => g.profileId !== id || (nextRealKey !== undefined && pathKeyOf(g.realPath) === nextRealKey),
         );
@@ -766,10 +846,23 @@ export class CustomAcpProfileStore {
       const hit = this.state.profiles.find((p) => p.id === result.profileId);
       if (!hit || (expectedConfigRevision !== undefined && hit.configRevision !== expectedConfigRevision)) return;
       if (expectedGeneration !== undefined && hit.generation !== expectedGeneration) return;
+      const cleanStderr =
+        typeof result.stderrSummary === 'string' && result.stderrSummary.trim()
+          ? scrubDisplayText(result.stderrSummary).slice(0, MAX_PROBE_STDERR_LEN)
+          : undefined;
+      const cleanSignal =
+        typeof result.exitSignal === 'string' && result.exitSignal.trim()
+          ? result.exitSignal.trim().slice(0, 32)
+          : result.exitSignal === null
+            ? null
+            : undefined;
       hit.lastProbe = {
         status: result.status,
         checkedAt: result.checkedAt,
-        ...(result.error ? { error: scrubDisplayText(result.error).slice(0, 600) } : {}),
+        ...(result.error ? { error: scrubDisplayText(result.error).slice(0, MAX_PROBE_ERROR_LEN) } : {}),
+        ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+        ...(cleanSignal !== undefined ? { exitSignal: cleanSignal } : {}),
+        ...(cleanStderr ? { stderrSummary: cleanStderr } : {}),
         ...(result.protocolVersion !== undefined ? { protocolVersion: result.protocolVersion } : {}),
         ...(result.agentName ? { agentName: result.agentName.slice(0, 120) } : {}),
         ...(result.agentVersion ? { agentVersion: result.agentVersion.slice(0, 64) } : {}),
@@ -782,39 +875,111 @@ export class CustomAcpProfileStore {
     });
   }
 
-  /** 解析可执行文件但不解密 env（供信任校验与状态展示使用）。 */
+  /** 解析可执行文件与 JS 运行时但不解密 env（供信任校验、启动解析与状态展示共用）。 */
   private resolveExecutablePathOnly(
     rawCommand: string,
     args: string[] = [],
-  ): { spawnSpec: ResolvedCliEntry; realPath: string; usesElectronNode: boolean } | undefined {
+    explicitNodeRuntime?: string,
+  ):
+    | {
+        ok: true;
+        spawnSpec: ResolvedCliEntry;
+        realPath: string;
+        usesElectronNode: boolean;
+        runtimeSource: CustomAcpRuntimeSource;
+      }
+    | { ok: false; code: 'not-found' | 'spawn-failed'; message: string } {
     const trimmed = stripSurroundingQuotes(rawCommand);
-    if (!trimmed || isUncPath(trimmed)) return undefined;
+    if (!trimmed || isUncPath(trimmed)) {
+      return { ok: false, code: 'spawn-failed', message: 'Executable path is invalid or uses a forbidden UNC path.' };
+    }
+    const env = this.baseEnv();
     let candidate = trimmed;
     if (isBareCommand(trimmed)) {
       const onPath = resolveCommandOnPath(trimmed, {
-        env: this.baseEnv(),
+        env,
         platform: this.platform,
       });
-      if (!onPath || isUncPath(onPath)) return undefined;
+      if (!onPath || isUncPath(onPath)) {
+        return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
+      }
       candidate = onPath;
     } else if (!isAbsolute(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
-      return undefined;
-    } else if (!isExecutableFile(trimmed, this.platform)) {
-      return undefined;
+      return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
+    } else if (!(isJsEntry(trimmed) ? isRegularFile(trimmed) : isExecutableFile(trimmed, this.platform))) {
+      return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
     }
+
+    let resolvedExplicitRuntime: string | undefined;
+    if (explicitNodeRuntime?.trim()) {
+      const check = resolveExplicitNodeRuntime(explicitNodeRuntime, { env, platform: this.platform });
+      if (!check.ok) {
+        return { ok: false, code: 'spawn-failed', message: check.message };
+      }
+      resolvedExplicitRuntime = check.path;
+    }
+
+    let runtimeSource: CustomAcpRuntimeSource = 'direct';
+    let usesElectronNode = false;
+    const shimPath = isShimScript(candidate) ? candidate : undefined;
     const spec = resolveCliEntry(candidate, args, {
-      env: this.baseEnv(),
+      env,
       platform: this.platform,
-      nodeRuntime: this.nodeRuntime,
       unwrappedShimPolicy: 'reject',
       rejectUnc: true,
       strictShimUnwrap: true,
+      buildJsSpec: (targetPath, extraArgs) => {
+        let chosenRuntime: string;
+        if (resolvedExplicitRuntime) {
+          chosenRuntime = resolvedExplicitRuntime;
+          runtimeSource = 'explicit';
+        } else if (this.nodeRuntime) {
+          chosenRuntime = this.nodeRuntime;
+          runtimeSource = 'explicit';
+        } else {
+          const bundled = findBundledNodeRuntimeSync({
+            entryPath: targetPath,
+            shimPath,
+            platform: this.platform,
+            env,
+          });
+          if (bundled) {
+            chosenRuntime = bundled;
+            runtimeSource = 'bundled';
+          } else {
+            const systemNode = findSystemNodeOnPathSync({ platform: this.platform, env });
+            if (systemNode) {
+              chosenRuntime = systemNode;
+              runtimeSource = 'system';
+            } else {
+              chosenRuntime = process.execPath;
+              runtimeSource = 'electron';
+            }
+          }
+        }
+        usesElectronNode =
+          runtimeSource === 'electron' ||
+          (Boolean(process.versions.electron) && sameExecutablePath(chosenRuntime, process.execPath, this.platform));
+        return {
+          command: chosenRuntime,
+          args: [targetPath, ...extraArgs],
+          label: `node ${targetPath}`,
+          shell: false,
+        };
+      },
     });
-    if (!spec) return undefined;
+    if (!spec) {
+      return {
+        ok: false,
+        code: 'spawn-failed',
+        message: `Executable "${rawCommand}" is not a supported direct binary or pure Node.js package shim.`,
+      };
+    }
     const realPath = canonicalNativeRealpath(spec.realPath);
-    if (isUncPath(realPath) || !existsSync(realPath)) return undefined;
-    const usesElectronNode = !this.nodeRuntime && spec.command === process.execPath;
-    return { spawnSpec: { ...spec, realPath }, realPath, usesElectronNode };
+    if (isUncPath(realPath) || !existsSync(realPath)) {
+      return { ok: false, code: 'not-found', message: `Executable not found: ${rawCommand}` };
+    }
+    return { ok: true, spawnSpec: { ...spec, realPath }, realPath, usesElectronNode, runtimeSource };
   }
 
   private getOrCreateFingerprintKey(): { mode: 'keyed' | 'ephemeral'; key: Buffer; bootId?: string } {
@@ -856,6 +1021,7 @@ export class CustomAcpProfileStore {
     profile: PersistedCustomAcpProfile,
     realPath: string,
     spawnKind: string,
+    runtimePath: string | undefined,
     decryptedEnv: Record<string, string>,
   ): CustomAcpConfigFingerprint {
     let statToken = 'stat-unknown';
@@ -874,6 +1040,7 @@ export class CustomAcpProfileStore {
       realPath: pathKeyOf(realPath),
       stat: statToken,
       spawnKind,
+      ...(runtimePath ? { runtimePath: pathKeyOf(runtimePath) } : {}),
       args: profile.args,
       systemPromptHash: profile.systemPrompt
         ? createHash('sha256').update(profile.systemPrompt).digest('hex')
@@ -912,17 +1079,9 @@ export class CustomAcpProfileStore {
     if (!trimmedCmd || isUncPath(trimmedCmd)) {
       return { ok: false, code: 'spawn-failed', message: 'Executable path is invalid or uses a forbidden UNC path.' };
     }
-    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
-    if (!resolved) {
-      const bare = isBareCommand(trimmedCmd);
-      const exists = !bare && (isAbsolute(trimmedCmd) || /^[A-Za-z]:[\\/]/.test(trimmedCmd)) && existsSync(trimmedCmd);
-      return {
-        ok: false,
-        code: exists ? 'spawn-failed' : 'not-found',
-        message: exists
-          ? `Executable "${profile.command}" is not a supported direct binary or pure Node.js package shim.`
-          : `Executable not found: ${profile.command}`,
-      };
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
+    if (!resolved.ok) {
+      return resolved;
     }
 
     const decryptedEnv: Record<string, string> = {};
@@ -951,10 +1110,19 @@ export class CustomAcpProfileStore {
 
     const spawnKind = resolved.usesElectronNode
       ? 'electron-node'
-      : resolved.spawnSpec.unwrapped
-        ? 'unwrapped'
-        : 'direct';
-    const configFingerprint = this.computeConfigFingerprint(profile, resolved.realPath, spawnKind, decryptedEnv);
+      : resolved.runtimeSource !== 'direct'
+        ? `node-${resolved.runtimeSource}`
+        : resolved.spawnSpec.unwrapped
+          ? 'unwrapped'
+          : 'direct';
+    const runtimePath = resolved.runtimeSource !== 'direct' ? resolved.spawnSpec.command : undefined;
+    const configFingerprint = this.computeConfigFingerprint(
+      profile,
+      resolved.realPath,
+      spawnKind,
+      runtimePath,
+      decryptedEnv,
+    );
     return {
       ok: true,
       profile: this.toAdminProfile(profile),
@@ -964,6 +1132,7 @@ export class CustomAcpProfileStore {
       ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
       configFingerprint,
       usesElectronNode: resolved.usesElectronNode,
+      runtimeSource: resolved.runtimeSource,
     };
   }
 
@@ -972,8 +1141,8 @@ export class CustomAcpProfileStore {
     this.ensureLoaded();
     const profile = this.state.profiles.find((p) => p.id === profileId);
     if (!profile || !profile.enabled || profile.needsRebind) return false;
-    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
-    if (!resolved) return false;
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
+    if (!resolved.ok) return false;
     const realKey = pathKeyOf(resolved.realPath);
     const cwdKey = normalizeTrustCwdKey(cwd);
     return this.state.trustedGrants.some(
@@ -991,9 +1160,9 @@ export class CustomAcpProfileStore {
       if (!profile) {
         throw new Error(`Custom ACP profile "${profileId}" does not exist.`);
       }
-      const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
-      if (!resolved) {
-        throw new Error(`Custom ACP executable cannot be resolved for trust grant: ${profile.command}`);
+      const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
+      if (!resolved.ok) {
+        throw new Error(`Custom ACP executable cannot be resolved for trust grant: ${resolved.message}`);
       }
       const realKey = pathKeyOf(resolved.realPath);
       const cwdKey = normalizeTrustCwdKey(cwd);
@@ -1016,10 +1185,14 @@ export class CustomAcpProfileStore {
     this.ensureLoaded();
     const profile = this.state.profiles.find((p) => p.id === profileId);
     if (!profile) return null;
-    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args);
-    const cmdPath = resolved?.realPath ?? profile.command;
+    const resolved = this.resolveExecutablePathOnly(profile.command, profile.args, profile.nodeRuntime);
+    const cmdPath = resolved.ok ? resolved.realPath : profile.command;
     const argsDisplay = profile.args.map((a) => scrubDisplayText(a)).join(' ');
-    const commandDisplay = argsDisplay ? `${cmdPath} ${argsDisplay}` : cmdPath;
+    const baseDisplay = argsDisplay ? `${cmdPath} ${argsDisplay}` : cmdPath;
+    const commandDisplay =
+      resolved.ok && (resolved.runtimeSource === 'explicit' || resolved.runtimeSource === 'bundled')
+        ? `${resolved.spawnSpec.command} ${baseDisplay}`
+        : baseDisplay;
     const isChatOnly = !cwd.trim() || cwd.trim() === CUSTOM_ACP_CHAT_ONLY_CWD;
     return {
       profileId: profile.id,
@@ -1058,7 +1231,8 @@ export function rebaseCustomAcpProfilesFile(
     for (const profile of parsed.profiles) {
       if (!profile || typeof profile.command !== 'string') continue;
       const cmd = stripSurroundingQuotes(profile.command);
-      if (cmd && isPathWithin(cmd, oldRoot)) {
+      const runtime = typeof profile.nodeRuntime === 'string' ? stripSurroundingQuotes(profile.nodeRuntime) : '';
+      if ((cmd && isPathWithin(cmd, oldRoot)) || (runtime && isPathWithin(runtime, oldRoot))) {
         profile.needsRebind = true;
         delete profile.lastProbe;
         reboundIds.add(profile.id);

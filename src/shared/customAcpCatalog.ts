@@ -11,7 +11,7 @@
  *  4. `defaultEnv` 只允许非敏感安全开关（禁密钥、禁黑名单加载链变量）。
  */
 
-import type { CustomAcpColorToken } from './customAcp';
+import type { CustomAcpColorToken, CustomAcpPromptUsageMode } from './customAcp';
 
 export interface CustomAcpCatalogPreset {
   readonly id: string;
@@ -23,10 +23,21 @@ export interface CustomAcpCatalogPreset {
   readonly args: readonly string[];
   /** 非敏感默认环境变量（如禁用自动更新或固定本地模式）。 */
   readonly defaultEnv?: Readonly<Record<string, string>>;
+  /** `PromptResponse.usage` 记账口径（仅已知累计型 CLI 如 Copilot 标 `'cumulative'`）。 */
+  readonly promptUsageMode?: CustomAcpPromptUsageMode;
+  /** 探针在 `session/new` 返回空模型目录时是否短暂等待晚到的 `config_option_update`。 */
+  readonly lateCatalogWait?: boolean;
   readonly colorToken: CustomAcpColorToken;
   readonly homepageUrl?: string;
   /** 核对到的简短提示（例如版本/别名差异）。 */
   readonly note?: string;
+  /**
+   * 当候选入口位于 npm `node_modules` 包内时，限制合法包名白名单（小写精确匹配）；
+   * 非 npm 原生二进制安装不受此限制，避免误杀官方独立二进制。
+   */
+  readonly expectedNpmPackages?: readonly string[];
+  /** 已知同名但不支持当前预设 ACP 协议的冲突 npm 包名黑名单（命中时跳过该候选继续扫描）。 */
+  readonly rejectedNpmPackages?: readonly string[];
 }
 
 /** 启发式扫描（`*-acp` / `*-acp-server`）必须排除的内置引擎相关命令名。 */
@@ -61,6 +72,7 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     tier: 'popular',
     commands: ['qoderclicn', 'qodercli'],
     args: ['--acp'],
+    lateCatalogWait: true,
     colorToken: 'violet',
     homepageUrl: 'https://qoder.com',
   },
@@ -138,6 +150,7 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     tier: 'popular',
     commands: ['copilot'],
     args: ['--acp'],
+    promptUsageMode: 'cumulative',
     colorToken: 'slate',
     homepageUrl: 'https://github.com/features/copilot/cli',
   },
@@ -178,8 +191,11 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     tier: 'popular',
     commands: ['grok'],
     args: ['agent', 'stdio'],
+    expectedNpmPackages: ['@xai-official/grok'],
+    rejectedNpmPackages: ['@vibe-kit/grok-cli'],
     colorToken: 'slate',
     homepageUrl: 'https://docs.x.ai/build/overview',
+    note: 'Requires official xAI Grok Build (@xai-official/grok or native grok binary); third-party @vibe-kit/grok-cli does not implement agent stdio.',
   },
   {
     id: 'hermes',
@@ -206,8 +222,11 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     tier: 'popular',
     commands: ['kiro-cli'],
     args: ['acp'],
+    defaultEnv: { KIRO_NO_AUTO_UPDATE: '1' },
+    lateCatalogWait: true,
     colorToken: 'violet',
     homepageUrl: 'https://kiro.dev/docs/cli/acp/',
+    note: 'Sets KIRO_NO_AUTO_UPDATE=1 to prevent background update noise over ACP stdio.',
   },
   {
     id: 'junie',
@@ -463,3 +482,23 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
 export const KNOWN_CUSTOM_ACP_COMMANDS: ReadonlySet<string> = new Set<string>(
   CUSTOM_ACP_CATALOG_PRESETS.flatMap((preset) => preset.commands.map((cmd) => cmd.toLowerCase())),
 );
+
+export function findCatalogPresetById(id: string | undefined): CustomAcpCatalogPreset | undefined {
+  if (!id) return undefined;
+  return CUSTOM_ACP_CATALOG_PRESETS.find((preset) => preset.id === id);
+}
+
+/** 统一空安全解析 Custom ACP 的 `PromptResponse.usage` 记账口径。 */
+export function resolveEffectivePromptUsageMode(
+  profile: { readonly id?: string; readonly promptUsageMode?: CustomAcpPromptUsageMode } | undefined,
+  explicitOverride?: CustomAcpPromptUsageMode,
+  fallbackProfileId?: string,
+): CustomAcpPromptUsageMode {
+  const pid = profile?.id ?? fallbackProfileId;
+  return (
+    explicitOverride ??
+    profile?.promptUsageMode ??
+    (pid ? findCatalogPresetById(pid)?.promptUsageMode : undefined) ??
+    'per-turn'
+  );
+}

@@ -11,6 +11,8 @@ import { ENGINE_LABELS, type EngineId } from './domain/engine';
 
 export type CustomAcpProfileId = string;
 
+export type CustomAcpPromptUsageMode = 'per-turn' | 'cumulative';
+
 export const CUSTOM_ACP_PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 /** 纯聊天自定义 ACP 信任授权的虚拟目录 sentinel（不暴露内部 scratch-chat 路径）。 */
@@ -84,12 +86,16 @@ export interface AdminCustomAcpProfile {
   enabled: boolean;
   command: string;
   args: string[];
+  /** 可选显式指定的 Node.js 运行时路径/命令（仅 JS 入口/解包 shim 生效；留空自动按随附→系统→内置解析）。 */
+  nodeRuntime?: string;
   envMeta: CustomAcpEnvMetaEntry[];
   systemPrompt?: string;
   /** 用户自定义的默认模型 ID（仅新建/切入会话时作默认值，会话内切模绝不回写覆盖）。 */
   defaultModel?: string;
   /** 用户自定义的默认思考深度（仅新建/切入会话时作默认值，会话内切档绝不回写覆盖）。 */
   defaultEffort?: string;
+  /** `PromptResponse.usage` 记账口径（缺省按预设目录或 `'per-turn'` 解析，仅 Copilot 等累计型 CLI 标 `'cumulative'`）。 */
+  promptUsageMode?: CustomAcpPromptUsageMode;
   icon?: CustomAcpProfileIcon;
   /** 桌面本地 Profile 创建代次；防止同 ID 删除重建后旧探针串写。 */
   generation?: string;
@@ -97,6 +103,9 @@ export interface AdminCustomAcpProfile {
   configFingerprint?: CustomAcpConfigFingerprint;
   status: CustomAcpProfileStatus;
   lastError?: string;
+  lastExitCode?: number | null;
+  lastExitSignal?: string | null;
+  lastStderrSummary?: string;
   lastCheckedAt?: number;
   needsRebind?: boolean;
 }
@@ -107,6 +116,8 @@ export interface AdminCustomAcpProfileInput {
   enabled: boolean;
   command: string;
   args: string[];
+  /** 可选显式 Node.js 运行时路径（`undefined` = 保留原值，空串 = 清空并恢复自动解析）。 */
+  nodeRuntime?: string;
   /** 写专用 env 补丁：只增改/删除，永不回显已存密钥值。 */
   envPatch?: {
     set?: Record<string, string>;
@@ -116,6 +127,8 @@ export interface AdminCustomAcpProfileInput {
   defaultModel?: string;
   /** 可选自定义默认思考深度（`undefined` = 保留原值，空串 = 清空）。 */
   defaultEffort?: string;
+  /** 可选 `PromptResponse.usage` 记账口径（`undefined` = 保留原值）。 */
+  promptUsageMode?: CustomAcpPromptUsageMode;
   systemPrompt?: string;
   icon?: CustomAcpProfileIcon;
 }
@@ -167,6 +180,8 @@ export interface CustomAcpProbeResult {
   /** session 探针解析出的当前思考深度档位。 */
   currentEffort?: string;
   error?: string;
+  exitCode?: number | null;
+  exitSignal?: string | null;
   stderrSummary?: string;
   checkedAt: number;
 }
@@ -186,10 +201,14 @@ export interface DiscoveredCustomAcpCandidate {
   commandPath: string;
   /** 若可安全解包并直跑则为规范化真实路径。 */
   resolvedPath?: string;
+  /** 若在安装目录旁探测到随附/同目录 Node.js 运行时，则展示该路径（只读信息）。 */
+  detectedNodeRuntime?: string;
   /** 预填启动参数。 */
   args: string[];
   /** 可选非敏感默认开关环境变量（仅预设静态白名单）。 */
   defaultEnv?: Record<string, string>;
+  /** 预设已知的 `PromptResponse.usage` 记账口径（如 Copilot 为 `'cumulative'`）。 */
+  promptUsageMode?: CustomAcpPromptUsageMode;
   colorToken: CustomAcpColorToken;
   homepageUrl?: string;
   note?: string;

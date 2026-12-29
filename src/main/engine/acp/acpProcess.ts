@@ -50,6 +50,8 @@ export interface AcpProcessSpawnOptions {
   redactStderrLine?: (line: string) => string;
   /** 跳过内部 WHATWG ReadableStream 消费（交由调用方直接监听 `child.stdout` 施加真背压）。 */
   rawStdioOnly?: boolean;
+  /** 可选：主进程 `exit` 后若 `close` 迟迟未到（如遗留子孙进程继承 stdio 句柄），超过此宽限毫秒后先冲刷 stderr 再强毁管道并结算 drain（默认关闭）。 */
+  destroyPipesAfterExitGraceMs?: number;
   onExit?: (info: AcpProcessExitInfo) => void;
   /** 进程级告警的日志 scope（如 `engine.antigravity`）。 */
   logScope?: string;
@@ -71,6 +73,11 @@ export interface AcpProcess {
   setTap?(tap: AcpFrameTap | undefined): void;
   /** 清空 stderr 环形尾（按代际/复用清零，守契约 173）。 */
   clearStderrTail?(): void;
+  /**
+   * 等待子进程退出且 stdio（尤其 stderr）排空完成（`close` / `error`），在有界超时内返回完整退出信息。
+   * 若超时前进程仍未退出则返回 `undefined`；若已 `exit` 但 `close` 未到则返回已观测的退出码与当前 stderr 尾。
+   */
+  waitForExitAndDrain?(timeoutMs?: number): Promise<AcpProcessExitInfo | undefined>;
   dispose(): Promise<void>;
 }
 
@@ -106,8 +113,36 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   const maxStderrBytes = options.stderrTailMaxBytes ?? DEFAULT_STDERR_TAIL_MAX_BYTES;
   let disposePromise: Promise<void> | undefined;
   let exited = false;
+  let closed = false;
+  let lastExitCode: number | null = null;
+  let lastExitSignal: NodeJS.Signals | null = null;
+  let spawnError: Error | undefined;
+  let settledExitInfo: AcpProcessExitInfo | undefined;
+  const drainWaiters = new Set<(info: AcpProcessExitInfo) => void>();
+  let pipeDestroyTimer: ReturnType<typeof setTimeout> | undefined;
   let currentOnExit = options.onExit;
   let currentTap = options.tap;
+
+  const clearPipeDestroyTimer = (): void => {
+    if (pipeDestroyTimer) {
+      clearTimeout(pipeDestroyTimer);
+      pipeDestroyTimer = undefined;
+    }
+  };
+
+  const destroyPipesAndSettle = (): void => {
+    if (closed) return;
+    flushStderrCarry();
+    try { child.stdin.destroy(); } catch { /* ignore */ }
+    try { child.stdout.destroy(); } catch { /* ignore */ }
+    try { child.stderr.destroy(); } catch { /* ignore */ }
+    settleDrain({
+      code: lastExitCode,
+      signal: lastExitSignal,
+      stderrTail: [...stderrTail],
+      ...(spawnError ? { error: spawnError } : {}),
+    });
+  };
 
   // 防止进程早退或断管时 stdin/stdout/stderr 发射未捕获 EPIPE/ERR_STREAM_DESTROYED。
   const swallowStreamError = (streamName: string) => (err: Error): void => {
@@ -168,7 +203,20 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
         },
       });
 
+  const settleDrain = (info: AcpProcessExitInfo): void => {
+    clearPipeDestroyTimer();
+    if (closed) return;
+    closed = true;
+    flushStderrCarry();
+    settledExitInfo = { ...info, stderrTail: [...stderrTail] };
+    for (const resolve of [...drainWaiters]) resolve(settledExitInfo);
+    drainWaiters.clear();
+  };
+
   const notifyExit = (info: AcpProcessExitInfo): void => {
+    lastExitCode = info.code ?? lastExitCode;
+    lastExitSignal = info.signal ?? lastExitSignal;
+    if (info.error && !spawnError) spawnError = info.error;
     if (exited) return;
     exited = true;
     flushStderrCarry();
@@ -192,10 +240,34 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
   });
   child.on('error', (error) => {
     log.warn(options.logScope ?? 'engine.acp', 'ACP process error', { pid: child.pid }, error);
-    notifyExit({ code: null, signal: null, stderrTail: [...stderrTail], error });
+    const info: AcpProcessExitInfo = { code: null, signal: null, stderrTail: [...stderrTail], error };
+    notifyExit(info);
+    settleDrain(info);
   });
   child.on('exit', (code, signal) => {
     notifyExit({ code, signal, stderrTail: [...stderrTail] });
+    const destroyGraceMs = options.destroyPipesAfterExitGraceMs;
+    if (!closed && !disposePromise && destroyGraceMs !== undefined && destroyGraceMs > 0 && !pipeDestroyTimer) {
+      pipeDestroyTimer = setTimeout(() => {
+        pipeDestroyTimer = undefined;
+        destroyPipesAndSettle();
+      }, destroyGraceMs);
+      pipeDestroyTimer.unref?.();
+    }
+  });
+  child.on('close', (code, signal) => {
+    clearPipeDestroyTimer();
+    const effectiveCode = code ?? lastExitCode;
+    const effectiveSignal = signal ?? lastExitSignal;
+    if (!exited) {
+      notifyExit({ code: effectiveCode, signal: effectiveSignal, stderrTail: [...stderrTail], ...(spawnError ? { error: spawnError } : {}) });
+    }
+    settleDrain({
+      code: effectiveCode,
+      signal: effectiveSignal,
+      stderrTail: [...stderrTail],
+      ...(spawnError ? { error: spawnError } : {}),
+    });
   });
 
   return {
@@ -218,7 +290,38 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
       stderrBytes = 0;
       stderrCarry = '';
     },
+    waitForExitAndDrain(timeoutMs = 1_500) {
+      if (settledExitInfo) return Promise.resolve(settledExitInfo);
+      return new Promise<AcpProcessExitInfo | undefined>((resolve) => {
+        const onSettled = (info: AcpProcessExitInfo): void => {
+          clearTimeout(timer);
+          drainWaiters.delete(onSettled);
+          resolve(info);
+        };
+        const timer = setTimeout(() => {
+          drainWaiters.delete(onSettled);
+          if (settledExitInfo) {
+            resolve(settledExitInfo);
+            return;
+          }
+          if (exited) {
+            flushStderrCarry();
+            resolve({
+              code: lastExitCode,
+              signal: lastExitSignal,
+              stderrTail: [...stderrTail],
+              ...(spawnError ? { error: spawnError } : {}),
+            });
+            return;
+          }
+          resolve(undefined);
+        }, Math.max(0, timeoutMs));
+        timer.unref?.();
+        drainWaiters.add(onSettled);
+      });
+    },
     dispose() {
+      clearPipeDestroyTimer();
       if (disposePromise) return disposePromise;
       disposePromise = (async () => {
         try {
@@ -228,6 +331,13 @@ export function spawnAcpProcess(options: AcpProcessSpawnOptions): AcpProcess {
         }
         killEngineTree(child, { group: options.treeKillGroup ?? detached });
         await awaitEngineTreeExit(child);
+        if (
+          !closed &&
+          options.destroyPipesAfterExitGraceMs !== undefined &&
+          options.destroyPipesAfterExitGraceMs > 0
+        ) {
+          destroyPipesAndSettle();
+        }
       })();
       return disposePromise;
     },

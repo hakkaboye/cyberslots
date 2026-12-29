@@ -29,9 +29,12 @@ import {
   type CustomAcpCatalogPreset,
 } from '@shared/customAcpCatalog';
 import { customAcpProfileStore } from '../../config/customAcpProfileStore';
+import { findBundledNodeRuntimeAsync, inspectNpmPackageNameAsync } from '../../config/customAcpRuntime';
 import {
   isBareCommand,
   isExecutableFile,
+  isJsEntry,
+  isShimScript,
   isUncPath,
   resolveCliEntry,
   stripSurroundingQuotes,
@@ -73,6 +76,9 @@ function defaultInstallDirs(platform: NodeJS.Platform, home: string, env: NodeJS
       win32.join(localAppData, 'Microsoft', 'WinGet', 'Links'),
       win32.join(localAppData, 'Programs', 'qwen-code', 'bin'),
       win32.join(localAppData, 'qwen-code', 'bin'),
+      win32.join(home, '.grok', 'bin'),
+      win32.join(home, '.minimax-code'),
+      win32.join(home, '.minimax-code', 'bin'),
     );
     return dirs;
   }
@@ -163,6 +169,17 @@ async function listDirExecutables(dir: string): Promise<Map<string, string[]>> {
   return byLowerName;
 }
 
+function matchesPresetPackageConstraints(preset: CustomAcpCatalogPreset, npmPackage: string | undefined): boolean {
+  if (!npmPackage) return true;
+  if (preset.rejectedNpmPackages?.some((pkg) => pkg.toLowerCase() === npmPackage)) {
+    return false;
+  }
+  if (preset.expectedNpmPackages && preset.expectedNpmPackages.length > 0) {
+    return preset.expectedNpmPackages.some((pkg) => pkg.toLowerCase() === npmPackage);
+  }
+  return true;
+}
+
 function resolveCandidateEntry(
   candidatePath: string,
   args: readonly string[],
@@ -185,6 +202,24 @@ function resolveCandidateEntry(
     return { runnable: false, issue: 'shim-unwrapped-rejected' };
   }
   return { runnable: true, resolvedPath: spec.realPath };
+}
+
+async function detectCandidateNodeRuntime(
+  candidatePath: string,
+  resolved: { runnable: boolean; resolvedPath?: string },
+  opts: DiscoverCustomAcpOptions,
+  platform: NodeJS.Platform,
+): Promise<string | undefined> {
+  if (!resolved.runnable || !resolved.resolvedPath || !isJsEntry(resolved.resolvedPath)) {
+    return undefined;
+  }
+  return findBundledNodeRuntimeAsync({
+    entryPath: resolved.resolvedPath,
+    shimPath: isShimScript(candidatePath) ? candidatePath : undefined,
+    platform,
+    env: opts.env ?? process.env,
+    homeDir: opts.homeDir,
+  });
 }
 
 function buildExistingIndex(
@@ -272,6 +307,7 @@ function presetToCandidate(
   commandName: string,
   commandPath: string,
   resolved: ReturnType<typeof resolveCandidateEntry>,
+  detectedNodeRuntime: string | undefined,
   existingProfileId: string | undefined,
 ): DiscoveredCustomAcpCandidate {
   return {
@@ -281,8 +317,10 @@ function presetToCandidate(
     commandName,
     commandPath,
     ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+    ...(detectedNodeRuntime ? { detectedNodeRuntime } : {}),
     args: [...preset.args],
     ...(preset.defaultEnv ? { defaultEnv: { ...preset.defaultEnv } } : {}),
+    ...(preset.promptUsageMode ? { promptUsageMode: preset.promptUsageMode } : {}),
     colorToken: preset.colorToken,
     ...(preset.homepageUrl ? { homepageUrl: preset.homepageUrl } : {}),
     ...(preset.note ? { note: preset.note } : {}),
@@ -315,22 +353,38 @@ export async function discoverLocalCustomAcp(
   // 1) 主力层：匹配精选目录（第一梯队优先）。
   for (const preset of CUSTOM_ACP_CATALOG_PRESETS) {
     if (seenPresetIds.has(preset.id)) continue;
-    let matched: { commandName: string; commandPath: string } | undefined;
+    let matched:
+      | {
+          commandName: string;
+          commandPath: string;
+          resolved: ReturnType<typeof resolveCandidateEntry>;
+        }
+      | undefined;
     for (const cmd of preset.commands) {
       for (const listing of dirListings) {
         if (listing.files.size === 0) continue;
         const hit = await pickMatchInDir(listing.dir, listing.files, cmd, platform);
-        if (hit) {
-          matched = { commandName: cmd, commandPath: hit };
-          break;
+        if (!hit) continue;
+        const resolved = resolveCandidateEntry(hit, preset.args, opts, platform);
+        if (preset.expectedNpmPackages?.length || preset.rejectedNpmPackages?.length) {
+          const npmPkg = await inspectNpmPackageNameAsync(hit, resolved.resolvedPath, {
+            env: opts.env ?? process.env,
+            platform,
+          });
+          if (!matchesPresetPackageConstraints(preset, npmPkg)) {
+            continue;
+          }
         }
+        matched = { commandName: cmd, commandPath: hit, resolved };
+        break;
       }
       if (matched) break;
     }
     if (!matched) continue;
 
     seenPresetIds.add(preset.id);
-    const resolved = resolveCandidateEntry(matched.commandPath, preset.args, opts, platform);
+    const { resolved } = matched;
+    const detectedNodeRuntime = await detectCandidateNodeRuntime(matched.commandPath, resolved, opts, platform);
     const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? matched.commandPath);
     seenCanonicalPaths.add(canonicalKey);
     const existingProfileId = findExistingProfileId(
@@ -342,7 +396,16 @@ export async function discoverLocalCustomAcp(
       canonicalKey,
     );
     allocatedIds.add(preset.id);
-    items.push(presetToCandidate(preset, matched.commandName, matched.commandPath, resolved, existingProfileId));
+    items.push(
+      presetToCandidate(
+        preset,
+        matched.commandName,
+        matched.commandPath,
+        resolved,
+        detectedNodeRuntime,
+        existingProfileId,
+      ),
+    );
   }
 
   // 2) 启发层：匹配未在内置 8 引擎和预设目录中的 `*-acp` / `*-acp-server` 文件（绝不自动运行）。
@@ -366,6 +429,7 @@ export async function discoverLocalCustomAcp(
         if (!isExecutableFile(fullPath, platform)) continue;
 
         const resolved = resolveCandidateEntry(fullPath, [], opts, platform);
+        const detectedNodeRuntime = await detectCandidateNodeRuntime(fullPath, resolved, opts, platform);
         const canonicalKey = await canonicalPathKeyAsync(resolved.resolvedPath ?? fullPath);
         if (seenCanonicalPaths.has(canonicalKey)) continue;
         seenCanonicalPaths.add(canonicalKey);
@@ -387,6 +451,7 @@ export async function discoverLocalCustomAcp(
           commandName: baseName,
           commandPath: fullPath,
           ...(resolved.resolvedPath ? { resolvedPath: resolved.resolvedPath } : {}),
+          ...(detectedNodeRuntime ? { detectedNodeRuntime } : {}),
           args: [],
           colorToken: defaultColorTokenForProfileId(baseName),
           runnable: resolved.runnable,
