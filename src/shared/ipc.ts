@@ -10,6 +10,7 @@ import type { ModelSwitchEffect } from './modelSwitchEffect';
 import type { ChangeGitState } from './changesVisibility';
 import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
+import type { StarPromptState } from './starPrompt';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type {
   PromptChangedNotice,
@@ -296,6 +297,15 @@ export const IPC = {
   appUpdateOpenDownload: 'app-update:open-download',
   appUpdateOpenRelease: 'app-update:open-release',
   appUpdateState: 'app-update:state',
+  /** 克制 GitHub Star 引导（纯本地判定，零网络）：状态拉取 / 打开仓库 / 冷却 / 永久静默 / 收起；`starPromptState` 为状态推送。 */
+  starPromptGet: 'star-prompt:get',
+  starPromptClaimReveal: 'star-prompt:claim-reveal',
+  starPromptConfirmReveal: 'star-prompt:confirm-reveal',
+  starPromptOpen: 'star-prompt:open',
+  starPromptSnooze: 'star-prompt:snooze',
+  starPromptDismiss: 'star-prompt:dismiss',
+  starPromptHideCard: 'star-prompt:hide-card',
+  starPromptState: 'star-prompt:state',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
   appNewChat: 'app:new-chat',
   /** 开机自启状态（打包版 Windows/macOS/Linux 才支持）。 */
@@ -2431,6 +2441,22 @@ export interface CyberSlotsApi {
   appUpdateOpenRelease(): Promise<boolean>;
   /** 订阅应用更新状态变更（主进程 → 渲染层单向推送）。 */
   onAppUpdateState(listener: (state: AppUpdateState) => void): () => void;
+  /** 克制 Star 引导状态快照（首帧拉取，纯本地零网络）。 */
+  starPromptGet(): Promise<StarPromptState>;
+  /** 渲染层取得顶部槽位且可见无模态后向主进程申请临时展示令牌（仍不扣次）。 */
+  starPromptClaimReveal(): Promise<StarPromptState>;
+  /** 渲染层真实绘制卡片后回传展示令牌，主进程复核后正式递增展示次数并落盘。 */
+  starPromptConfirmReveal(token: string): Promise<StarPromptState>;
+  /** 用系统浏览器打开纯裸 GitHub 仓库页并标记 starred 终态（浮卡与关于页共用）。 */
+  starPromptOpen(): Promise<{ ok: boolean; state: StarPromptState }>;
+  /** 稍后再说：进入 30 天 + 20 轮冷却（达到 2 次硬上限时转永久静默）。 */
+  starPromptSnooze(): Promise<StarPromptState>;
+  /** 不再提示：进入永久静默终态。 */
+  starPromptDismiss(): Promise<StarPromptState>;
+  /** 收起卡片（20 秒自动收起 / 点击关闭）：按冷却或硬上限收敛。 */
+  starPromptHideCard(): Promise<StarPromptState>;
+  /** 订阅 Star 引导状态变更（主进程 → 渲染层单向推送）。 */
+  onStarPromptState(listener: (state: StarPromptState) => void): () => void;
   /** 订阅托盘「新建会话」动作。 */
   onAppNewChat(listener: () => void): () => void;
   /** 开机自启状态查询（打包版 Windows/macOS/Linux 才支持）。 */

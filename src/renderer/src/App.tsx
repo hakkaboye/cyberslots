@@ -10,6 +10,7 @@ import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLay
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import { useAppUpdateStore } from './store/appUpdateStore';
+import { useStarPromptStore } from './store/starPromptStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
 import { useLang, useT } from './i18n';
 import Sidebar from './components/Sidebar';
@@ -44,6 +45,7 @@ import SettingEffectToast from './components/SettingEffectToast';
 import WebNotifyStack from './components/WebNotifyStack';
 import Toast from './components/Toast';
 import AppUpdateBanner from './components/AppUpdateBanner';
+import StarPromptBanner from './components/StarPromptBanner';
 import { AppUpdateBadge } from './components/AppUpdateBadge';
 import AppUpdateDialog from './components/AppUpdateDialog';
 import ControlGlow from './components/ControlGlow';
@@ -393,6 +395,8 @@ export default function App(): JSX.Element {
     void useNotificationStore.getState().init();
     // 应用更新：拉首帧状态（主进程据此启动自动检查计时）并订阅后续推送。
     void useAppUpdateStore.getState().init();
+    // 克制 Star 引导：拉本地状态并订阅推送（纯本地判定，零网络）。
+    void useStarPromptStore.getState().init();
   }, []);
 
   // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层
@@ -791,6 +795,8 @@ export default function App(): JSX.Element {
       <Toast />
       {/* 应用更新公告卡：启动蒙层期间不弹（suppressed），蒙层淡出后才允许上屏。 */}
       <AppUpdateBanner suppressed={bootPhase !== 'done'} />
+      {/* 克制 Star 引导轻浮卡：最低顶部槽位，不抢任何通知或更新卡。 */}
+      <StarPromptBanner suppressed={bootPhase !== 'done'} />
       <AppUpdateDialog />
       <WelcomeOverlay />
 

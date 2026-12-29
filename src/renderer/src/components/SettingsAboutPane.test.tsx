@@ -398,4 +398,32 @@ describe('SettingsAboutPane \u2014 \u5e94\u7528\u66f4\u65b0\u533a\u5757', () => 
     });
     expect(api.appUpdateSetAutoCheck).toHaveBeenCalledWith(false);
   });
+
+  it('点击头部「去 GitHub 点 Star」触发 starPromptOpen IPC 以打开仓库并记终态', async () => {
+    const starPromptOpen = vi.fn(async () => ({
+      ok: true,
+      state: {
+        candidateReady: false,
+        cardVisible: false,
+        status: 'starred',
+        repoUrl: 'https://github.com/seeyaSisyphus/cyberslots',
+      },
+    }));
+    window.cyberslots = {
+      ...(window.cyberslots ?? {}),
+      starPromptOpen,
+    } as unknown as typeof window.cyberslots;
+
+    renderAbout();
+    await flushEffects();
+
+    const btn = container.querySelector('[data-about-star-github]') as HTMLButtonElement | null;
+    expect(btn).not.toBeNull();
+    expect(btn?.textContent).toContain('去 GitHub 点 Star');
+    await act(async () => {
+      btn!.click();
+      await Promise.resolve();
+    });
+    expect(starPromptOpen).toHaveBeenCalledTimes(1);
+  });
 });

@@ -458,6 +458,8 @@ const HARNESS_ALLOWED_IPC = new Set<string>([
   IPC.appZoomGet,
   IPC.appUpdateGet,
   IPC.appUpdateState,
+  IPC.starPromptGet,
+  IPC.starPromptState,
   IPC.appLoginItemGet,
   IPC.appContextMenuGet,
   IPC.compatAuditGet,

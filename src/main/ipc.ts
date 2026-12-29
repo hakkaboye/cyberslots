@@ -5,6 +5,7 @@
 import { app } from 'electron';
 import { join } from 'node:path';
 import type { EngineCliUpdateProgress, EngineCliUpdateResult } from '@shared/types';
+import type { DomainEventBus } from './app/domainEventBus';
 import { createApplicationServices, type ApplicationServices } from './composition/application';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
@@ -15,7 +16,7 @@ import { actCronRail, attachCronRail } from './cron/rail';
 import type { DshCatalogHostPort, OpencodeCatalogHostPort } from './engine/plugins';
 import type { SessionManager } from './engine/SessionManager';
 import type { SkillService } from './extension/skillService';
-import { registerAppUpdateIpc } from './ipc/appUpdate.ipc';
+import { registerAppUpdateIpc, registerStarPromptIpc } from './ipc/appUpdate.ipc';
 import { registerCronIpc } from './ipc/cron.ipc';
 import { registerEngineIpc } from './ipc/engine.ipc';
 import { registerExtensionIpc } from './ipc/extension.ipc';
@@ -47,6 +48,7 @@ const DOMAIN_IPC_REGISTRARS: readonly IpcRegistrar[] = [
   registerPromptsIpc,
   registerEngineIpc,
   registerAppUpdateIpc,
+  registerStarPromptIpc,
   registerRaceIpc,
   registerCronIpc,
   registerWorktreeIpc,
@@ -83,6 +85,8 @@ export function registerIpc(
   application?: ApplicationServices,
   relaunchApp?: () => void,
   xagent?: XAgentService,
+  domainBus?: DomainEventBus,
+  registerQuitFlush?: (fn: () => Promise<void>) => void,
 ): void {
   // 唯一装配点：缺省时**懒建**。注册期不调用工厂 —— 生产入口恒显式注入，
   // 测试/容错构造则等真正读取某个服务时才落一次，避免注册阶段提前求值副作用。
@@ -170,6 +174,8 @@ export function registerIpc(
     apps,
     relaunchApp,
     xagent,
+    domainBus,
+    registerQuitFlush,
   };
   for (const register of DOMAIN_IPC_REGISTRARS) register(ctx);
 }

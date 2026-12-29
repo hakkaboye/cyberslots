@@ -4,6 +4,7 @@
 
 import { app } from 'electron';
 import type { AppSettings, EngineCliUpdateProgress, EngineCliUpdateResult } from '@shared/types';
+import type { DomainEventBus } from '../app/domainEventBus';
 import type { ApplicationServices } from '../composition/application';
 import type { SettingsStore } from '../config/settings';
 import type { CronService } from '../cron/CronService';
@@ -37,6 +38,9 @@ export interface IpcRegisterContext {
   apps: ApplicationServices;
   relaunchApp?: () => void;
   xagent?: XAgentService;
+  domainBus?: DomainEventBus;
+  /** 注册优雅退出前需异步排空的收尾任务（在 QuitFlow cleanup 阶段 await）。 */
+  registerQuitFlush?: (fn: () => Promise<void>) => void;
 }
 
 export type IpcRegistrar = (ctx: IpcRegisterContext) => void;

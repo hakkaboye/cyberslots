@@ -104,7 +104,15 @@ beforeEach(() => {
   useAppUpdateStore.setState({ state: null, dialogOpen: false });
   useToastStore.setState({ active: null });
   useTopOverlayStore.setState({
-    active: { toast: false, undo: false, settingEffect: false, banner: false, webNotify: false, appUpdate: false },
+    active: {
+      toast: false,
+      undo: false,
+      settingEffect: false,
+      banner: false,
+      webNotify: false,
+      appUpdate: false,
+      starPrompt: false,
+    },
   });
 });
 

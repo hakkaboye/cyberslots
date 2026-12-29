@@ -326,6 +326,7 @@ let quitFlow: QuitFlow | undefined;
 let mainPerfMonitor: MainPerfMonitor | undefined;
 let devHarness: DevHarnessServer | undefined;
 let disposeMetadataInvalidators: Array<() => void> = [];
+let quitFlushers: Array<() => Promise<void>> = [];
 let posixSignals: PosixTerminationSignalsHandle | undefined;
 let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
 
@@ -2114,6 +2115,10 @@ function startApp(): void {
       application,
       relaunchApp,
       xagent,
+      domainBus,
+      (fn) => {
+        quitFlushers.push(fn);
+      },
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
@@ -2282,6 +2287,7 @@ function startApp(): void {
       mainPerfMonitor = undefined;
       for (const dispose of disposeMetadataInvalidators) dispose();
       disposeMetadataInvalidators = [];
+      const flushTasks = quitFlushers.splice(0).map((fn) => fn());
       setCliVersionProbeScheduler(null);
       getDeviceMonitor().dispose();
       disposeManagedRuntime();
@@ -2293,7 +2299,7 @@ function startApp(): void {
       };
       return {
         detached: () =>
-          Promise.allSettled([markInterrupted, sessions!.disposeAll()]).then(() =>
+          Promise.allSettled([markInterrupted, sessions!.disposeAll(), ...flushTasks]).then(() =>
             Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]),
           ),
         awaited: async () => {
@@ -2313,6 +2319,7 @@ function startApp(): void {
               sessions!.disposeAll(),
               browser?.stop(),
               computer?.stop(),
+              ...flushTasks,
             ],
             [flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()],
           ]) {
