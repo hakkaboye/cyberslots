@@ -191,9 +191,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     expect(container.querySelector('[data-rail-header] .lucide-arrow-up-right')).toBeNull();
     expect(container.querySelector('[data-rail-trail-toggle]')).toBeNull();
 
-    // 方向箭头紧跟标题/角标，位于主行按钮内
+    // 未完赛/需处理态不显示左侧方向箭头（仅右侧芯片组保留折叠箭头），主行仍整行可点直达赛马视图
     const button = container.querySelector('button');
-    expect(button?.querySelector('[data-rail-chevron]')).not.toBeNull();
+    expect(button?.querySelector('[data-rail-chevron]')).toBeNull();
     // 行内 CTA / 导航按钮在指标列左侧的动作簇里
     expect(container.querySelector('[data-rail-trail-actions]')).not.toBeNull();
     expect(button?.firstElementChild?.hasAttribute('data-rail-lead')).toBe(true);
@@ -203,6 +203,12 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     // 点击成员芯片组（[A][B][C ▾]）原地展开成员态势网格，不触发跳转
     const membersToggle = container.querySelector('[data-race-members-toggle]') as HTMLButtonElement;
     expect(membersToggle).not.toBeNull();
+    // 右侧折叠箭头使用偶数方盒（8×8），避免 5px 奇数高在 h-5(20px) 容器内产生半像素下偏
+    const membersChevron = membersToggle.lastElementChild;
+    expect(membersChevron?.tagName.toLowerCase()).toBe('svg');
+    expect(membersChevron?.getAttribute('width')).toBe('8');
+    expect(membersChevron?.getAttribute('height')).toBe('8');
+    expect(membersChevron?.getAttribute('viewBox')).toBe('0 0 8 8');
     expect(membersToggle.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       membersToggle.click();
@@ -253,6 +259,8 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     });
     const doneMainBtn = container.querySelector('button');
     expect(doneMainBtn?.getAttribute('aria-expanded')).toBe('false');
+    // 完赛可展开产物态保留标题后的方向箭头（此时右侧成员芯片组已隐藏）
+    expect(doneMainBtn?.querySelector('[data-rail-chevron]')).not.toBeNull();
   });
 
   it('只有两个选手时，标题呈现「双规划」', async () => {

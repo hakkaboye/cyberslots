@@ -125,8 +125,8 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     interactive: true,
     subRows: true,
     dismissible: true,
-    trail: 'chevron',
-    note: '赛马：单 16px 类别槽（状态字形贴标题 + 内联箭头）；CTA 在 actions、耗时在 metrics 贴 R-12',
+    trail: 'mixed',
+    note: '赛马：单 16px 类别槽（状态字形贴标题）；未完赛/需处理态 trail="none" 直达赛马页，完赛可展开产物态保留内联箭头；CTA 在 actions、耗时在 metrics 贴 R-12',
   },
   {
     file: 'QueuePanel.tsx',

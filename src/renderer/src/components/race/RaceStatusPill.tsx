@@ -2,9 +2,9 @@
  * RaceStatusPill — 输入框上方的赛马状态横条（TopRails 同款，比输入框小一点）。
  *
  * 交互分流（桌面端兼顾大热区进入与成员态原地预览）：
- * - 未完赛 / 需处理态：主行（含尾标 >）点击直接进入赛马视图（不再用 20px ↗ 小图标）；
+ * - 未完赛 / 需处理态：主行点击直接进入赛马视图（不显示左侧 > 箭头，也不再用 20px ↗ 小图标）；
  *   右侧 `[A][B][C]` 成员芯片组本身是可点按钮，点击原地展开/折叠成员态势网格；
- * - 正常完赛且有最终方案：主行（含尾标 >）点击原地展开产物清单，并在展开区底部
+ * - 正常完赛且有最终方案：主行（含标题后 > 箭头）点击原地展开产物清单，并在展开区底部
  *   提供通栏「打开赛马视图」入口。
  *
  * 与 RaceToggle 的关系：RaceToggle 仍是工具栏里的常驻入口；本组件只在
@@ -569,6 +569,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         }
         onClick={canExpandInline ? toggle : goRace}
         expanded={canExpandInline ? open : undefined}
+        trail={canExpandInline ? 'chevron' : 'none'}
         actions={
           hasActions ? (
             /* 行内动作簇（恒在指标列左侧）：可点击成员芯片组（原地展开成员态势）+ 短操作 CTA。 */
@@ -611,14 +612,14 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                     ))}
                     <svg
                       width="8"
-                      height="5"
-                      viewBox="0 0 8 5"
+                      height="8"
+                      viewBox="0 0 8 8"
                       fill="none"
                       aria-hidden="true"
                       className={`ml-0.5 shrink-0 text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
                     >
                       <path
-                        d="M1 1L4 4L7 1"
+                        d="M1 2.5L4 5.5L7 2.5"
                         stroke="currentColor"
                         strokeWidth="1.25"
                         strokeLinecap="round"
