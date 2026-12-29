@@ -10,8 +10,15 @@
  */
 import type { SessionChangeEntry } from '@shared/ipc';
 
+export interface ChangesListFlightRunOptions {
+  /** 强制取代普通在飞计算并启动新一轮 fresh 计算；同代次并发 fresh 自动合并防踩踏。 */
+  readonly fresh?: boolean;
+  /** 在登记 fresh 飞行、快照 externalEpoch 前同步执行（如仅清理当前会话关联根缓存）。 */
+  readonly prepareFresh?: () => void;
+}
+
 export interface ChangesListFlightGate<T = SessionChangeEntry[]> {
-  run(key: string, compute: () => Promise<T>): Promise<T>;
+  run(key: string, compute: () => Promise<T>, opts?: ChangesListFlightRunOptions): Promise<T>;
   invalidate(key?: string): void;
   invalidateSession(sessionId?: string): void;
 }
@@ -19,7 +26,8 @@ export interface ChangesListFlightGate<T = SessionChangeEntry[]> {
 interface FlightEntry<T> {
   readonly promise: Promise<T>;
   readonly localEpoch: number;
-  readonly externalEpoch: number;
+  readonly externalEpoch: number | string;
+  readonly fresh: boolean;
   invalidated: boolean;
 }
 
@@ -33,28 +41,50 @@ function matchesSessionKey(key: string, sessionId: string): boolean {
 }
 
 export function createChangesListFlightGate<T = SessionChangeEntry[]>(
-  getExternalEpoch?: () => number | undefined,
+  getExternalEpoch?: (key: string) => number | string | undefined,
 ): ChangesListFlightGate<T> {
   const flights = new Map<string, FlightEntry<T>>();
   const starting = new Set<StartingFrame>();
   let localEpoch = 0;
   let globalInvalidationEpoch = 0;
 
-  const readExternalEpoch = (): number => getExternalEpoch?.() ?? 0;
+  const readExternalEpoch = (key: string): number | string => getExternalEpoch?.(key) ?? 0;
+
+  const invalidateKeyInternal = (key: string): void => {
+    localEpoch += 1;
+    const existing = flights.get(key);
+    if (existing) {
+      existing.invalidated = true;
+      flights.delete(key);
+    }
+    for (const frame of starting) {
+      if (frame.key === key) frame.invalidated = true;
+    }
+  };
 
   return {
-    run(key: string, compute: () => Promise<T>): Promise<T> {
-      const externalEpoch = readExternalEpoch();
+    run(key: string, compute: () => Promise<T>, opts?: ChangesListFlightRunOptions): Promise<T> {
+      const wantFresh = opts?.fresh === true;
+      const preExternalEpoch = readExternalEpoch(key);
       const existing = flights.get(key);
       if (
         existing &&
         !existing.invalidated &&
         existing.localEpoch >= globalInvalidationEpoch &&
-        existing.externalEpoch === externalEpoch
+        existing.externalEpoch === preExternalEpoch &&
+        (!wantFresh || existing.fresh)
       ) {
         return existing.promise;
       }
 
+      if (wantFresh) {
+        invalidateKeyInternal(key);
+        opts?.prepareFresh?.();
+      }
+
+      // 在 prepareFresh 清理目标根缓存并推进 diffCacheEpoch 之后再捕获代次，
+      // 确保随后的并发 fresh / normal 调用都能命中同一在飞 fresh Promise。
+      const externalEpoch = readExternalEpoch(key);
       const startLocalEpoch = localEpoch;
       const frame: StartingFrame = { key, invalidated: false };
       starting.add(frame);
@@ -82,31 +112,25 @@ export function createChangesListFlightGate<T = SessionChangeEntry[]>(
         promise: tracked,
         localEpoch: startLocalEpoch,
         externalEpoch,
+        fresh: wantFresh,
         invalidated: frame.invalidated || startLocalEpoch < globalInvalidationEpoch,
       };
-      if (!entry.invalidated && readExternalEpoch() === externalEpoch) {
+      if (!entry.invalidated && readExternalEpoch(key) === externalEpoch) {
         flights.set(key, entry);
       }
       return tracked;
     },
 
     invalidate(key?: string): void {
-      localEpoch += 1;
       if (key === undefined) {
+        localEpoch += 1;
         globalInvalidationEpoch = localEpoch;
         for (const entry of flights.values()) entry.invalidated = true;
         flights.clear();
         for (const frame of starting) frame.invalidated = true;
         return;
       }
-      const existing = flights.get(key);
-      if (existing) {
-        existing.invalidated = true;
-        flights.delete(key);
-      }
-      for (const frame of starting) {
-        if (frame.key === key) frame.invalidated = true;
-      }
+      invalidateKeyInternal(key);
     },
 
     invalidateSession(sessionId?: string): void {

@@ -152,4 +152,43 @@ describe('changesListFlightGate', () => {
     d4.resolve([entry('fresh-after-drift.ts')]);
     expect(await p4).toEqual([entry('fresh-after-drift.ts')]);
   });
+
+  it('三态单飞：fresh 取代 normal、并发 fresh 合并防踩踏、trailing normal 复用 fresh，且 prepareFresh 先清缓存再登记', async () => {
+    let externalEpoch = 1;
+    const gate = createChangesListFlightGate(() => externalEpoch);
+
+    const normalD = deferred<SessionChangeEntry[]>();
+    const freshD = deferred<SessionChangeEntry[]>();
+    const normalFn = vi.fn(() => normalD.promise);
+    const freshFn = vi.fn(() => freshD.promise);
+    const fresh2Fn = vi.fn(async () => [entry('should-coalesce.ts')]);
+    const normal2Fn = vi.fn(async () => [entry('should-coalesce-normal.ts')]);
+    const prepareFresh = vi.fn(() => {
+      externalEpoch += 1;
+    });
+
+    const pNormal = gate.run('s1\0/repo', normalFn);
+    const pFresh1 = gate.run('s1\0/repo', freshFn, { fresh: true, prepareFresh });
+    const pFresh2 = gate.run('s1\0/repo', fresh2Fn, { fresh: true, prepareFresh });
+    const pNormal2 = gate.run('s1\0/repo', normal2Fn);
+
+    expect(pFresh1).not.toBe(pNormal);
+    expect(pFresh2).toBe(pFresh1);
+    expect(pNormal2).toBe(pFresh1);
+    expect(prepareFresh).toHaveBeenCalledTimes(1);
+    expect(normalFn).toHaveBeenCalledTimes(1);
+    expect(freshFn).toHaveBeenCalledTimes(1);
+    expect(fresh2Fn).toHaveBeenCalledTimes(0);
+    expect(normal2Fn).toHaveBeenCalledTimes(0);
+
+    // 旧 normal 迟到结算不得清掉新 fresh 槽位
+    normalD.resolve([entry('stale.ts')]);
+    expect(await pNormal).toEqual([entry('stale.ts')]);
+    expect(gate.run('s1\0/repo', async () => [])).toBe(pFresh1);
+
+    freshD.resolve([entry('fresh.ts')]);
+    expect(await pFresh1).toEqual([entry('fresh.ts')]);
+    expect(await pFresh2).toEqual([entry('fresh.ts')]);
+    expect(await pNormal2).toEqual([entry('fresh.ts')]);
+  });
 });

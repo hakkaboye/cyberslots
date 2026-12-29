@@ -353,7 +353,7 @@ describe('changeTrackerTurnChanges', () => {
 
     const disabledHost = makeHost(s, {
       shadowCheckForRoot: () => ({
-        refusal: { reason: 'too-large', path: '/repo', measured: 999, limit: 100 } as never,
+        refusal: { reason: 'too-large' },
         unavailable: true,
       }),
     });
@@ -361,7 +361,7 @@ describe('changeTrackerTurnChanges', () => {
 
     const transientHost = makeHost(s, {
       shadowCheckForRoot: () => ({
-        refusal: { reason: 'spawn-failed', path: '/repo' } as never,
+        refusal: { reason: 'snapshot-failed' },
         unavailable: true,
       }),
     });

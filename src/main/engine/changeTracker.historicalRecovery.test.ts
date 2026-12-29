@@ -4,7 +4,7 @@
  * 对应真实故障（共享工作区下空闲会话 A 经历史 shell 补账把 B/C 已认领文件写成 E3，
  * 且误落盘后 `isForeignPath` 对 E3 直接放行导致长期残留与误报「2 sessions」）。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -1622,5 +1622,67 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     const auditD = await new ChangeTracker().auditList('host-d2', rootD);
     expect(auditD.widened).toBe(2);
     expect(auditD.entries.map((e) => e.path).sort()).toEqual([suspectD, sameNameD].sort());
+  }, 60000);
+
+  it('B2 pathClaimants facade keeps its public arity', () => {
+    expect(ChangeTracker.prototype.pathClaimants.length).toBe(4);
+  });
+
+  it.skipIf(process.platform === 'win32')('B2 pathClaimants production resolves canonical paths and filters claimant reasons', async () => {
+    const root = mkRoot('path-claimants-production');
+    const realDir = join(root, 'real');
+    const aliasDir = join(root, 'alias');
+    mkdirSync(realDir, { recursive: true });
+    symlinkSync(realDir, aliasDir, 'dir');
+
+    const sharedFile = join(realDir, 'shared.ts');
+    const aliasSharedFile = join(aliasDir, 'shared.ts');
+    const acceptedFile = join(realDir, 'accepted.ts');
+    const selfFile = join(realDir, 'self.ts');
+    const familyFile = join(realDir, 'family.ts');
+    const archivedFile = join(realDir, 'archived.ts');
+    for (const file of [sharedFile, acceptedFile, selfFile, familyFile, archivedFile]) writeFileDeep(file, 'base\n');
+
+    const tracker = new ChangeTracker();
+    tracker.changeFamilyRootFor = (id) => (id === 'self' || id === 'family' ? 'self-family' : id);
+    tracker.isSessionArchived = (id) => id === 'archived';
+
+    await tracker.onTurnStart('self', root);
+    tracker.noteEdit('self', selfFile, root, { toolCallId: 'self-edit', status: 'completed' });
+
+    await tracker.onTurnStart('other', root);
+    writeFileDeep(sharedFile, 'other\n');
+    tracker.noteEdit('other', sharedFile, root, { toolCallId: 'other-edit', status: 'completed' });
+
+    await tracker.onTurnStart('accepted', root);
+    writeFileDeep(acceptedFile, 'accepted\n');
+    tracker.noteEdit('accepted', acceptedFile, root, { toolCallId: 'accepted-edit', status: 'completed' });
+    await tracker.scanTurnEnd('accepted', root);
+    await tracker.accept('accepted', root, acceptedFile);
+
+    await tracker.onTurnStart('family', root);
+    tracker.noteEdit('family', familyFile, root, { toolCallId: 'family-edit', status: 'completed' });
+    await tracker.onTurnStart('archived', root);
+    tracker.noteEdit('archived', archivedFile, root, { toolCallId: 'archived-edit', status: 'completed' });
+
+    const claims = tracker.pathClaimants(
+      'self',
+      root,
+      [aliasSharedFile, acceptedFile, selfFile, familyFile, archivedFile],
+      {
+        titleOf: (id) =>
+          id === 'other' ? 'Other session' : id === 'accepted' ? 'Accepted session' : undefined,
+      },
+    );
+
+    expect(claims.get(aliasSharedFile)).toEqual([
+      { sessionId: 'other', title: 'Other session', reason: 'pending' },
+    ]);
+    expect(claims.get(acceptedFile)).toEqual([
+      { sessionId: 'accepted', title: 'Accepted session', reason: 'accepted' },
+    ]);
+    expect(claims.has(selfFile)).toBe(false);
+    expect(claims.has(familyFile)).toBe(false);
+    expect(claims.has(archivedFile)).toBe(false);
   }, 60000);
 });

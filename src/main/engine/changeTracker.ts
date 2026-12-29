@@ -94,11 +94,11 @@ import { readBaselineGitHead } from '../worktree/sessionGitState';
 import { mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
 import {
   buildPathIndex,
+  collectPathClaimants,
   collectSessionKeepHashes,
   dropTurnFilesForRoot,
   executeNoteShellEvidence,
   hasByPathKey,
-  listOtherClaimantsInBuffers,
   loadSiblingLedgersForRoot,
   pruneForeignHistoricalE3Entries,
   relKeyOf,
@@ -110,7 +110,7 @@ import { sweepShadowRepos } from './shadowGitGc';
 import { collectGcKeepHashesInLock, EphemeralHashPinStore } from './shadowGitStaging';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
-import { collectLinkedDescendants, isOtherChangeSession } from './changeTrackerClaimArbiter';
+import { collectLinkedDescendants } from './changeTrackerClaimArbiter';
 import { ownerKeyOfToolId } from './changeTrackerSemantic';
 import {
   buildPendingFromInFlight,
@@ -656,7 +656,7 @@ export class ChangeTracker {
       status,
     );
     if (mutated) {
-      this.clearDiffCaches();
+      this.clearDiffCachesForSession(sessionId);
       this.notifyChangesVisible(sessionId);
     }
   }
@@ -678,7 +678,7 @@ export class ChangeTracker {
     opts?: { toolCallId?: string; status?: ToolCallStatus; receipt?: EditReceipt; created?: boolean },
   ): void {
     recordEdit(this.attributionHost(), sessionId, rawPath, root, opts);
-    this.clearDiffCaches();
+    this.clearDiffCachesForSession(sessionId, root);
     this.notifyChangesVisible(sessionId);
   }
 
@@ -777,7 +777,7 @@ export class ChangeTracker {
     try {
       await runTurnEndScan(this.scanHost(), sessionId, root);
     } finally {
-      this.clearDiffCaches();
+      this.clearDiffCachesForSession(sessionId, root);
     }
     this.notifyChangesVisible(sessionId);
   }
@@ -795,6 +795,26 @@ export class ChangeTracker {
   /** 只读暴露当前 diff 缓存代次，供协调层在飞单飞闸判定跨写失效（契约 116）。 */
   getDiffCacheEpoch(): number {
     return this.diffEpochs.getAnyMutationEpoch();
+  }
+
+  /** 按会话与其关联根（含嵌套 `linked` 子会话与多工作区根）返回作用域代次签名，
+   *  避免无关工作区的缓存清理连带打穿其他仓库的在飞 `changesList`。 */
+  getDiffCacheEpochForSession(sessionId: string, root?: string): string {
+    const roots = this.collectSessionRoots(sessionId, root);
+    if (roots.length === 0) return `g:${this.diffEpochs.getAnyMutationEpoch()}`;
+    const keys = [...new Set(roots.map((r) => canonicalPathKey(r)))].sort();
+    return keys.map((k) => `${k}=${this.diffEpochs.getScopeEpoch(k)}`).join('|');
+  }
+
+  private collectSessionRoots(sessionId: string, root?: string): string[] {
+    const roots = new Set<string>();
+    const primary = root ?? this.sessionRoots.get(sessionId) ?? this.sessionCwdFor?.(sessionId);
+    if (primary) roots.add(primary);
+    for (const r of this.sessionWorkspaceRootsFor?.(sessionId) ?? []) if (r) roots.add(r);
+    for (const [, linkedRoot] of this.linkedEntries(sessionId)) {
+      if (linkedRoot) roots.add(linkedRoot);
+    }
+    return [...roots];
   }
 
   /** 读取/写入历史补账完成水位（宽松字段，供空闲会话跨重启短路冷扫）。 */
@@ -815,6 +835,17 @@ export class ChangeTracker {
     const s = this.state(sessionId);
     s.historicalRecoveryWatermark = watermark;
     this.persist(sessionId, { keepHistoricalWatermark: true });
+  }
+
+  /** 仅作废指定会话及其关联根（含嵌套 `linked` 子会话与多工作区根）的 diff 缓存；
+   *  解析不到任何根时保守回退全局失效，避免陈旧缓存残留。 */
+  clearDiffCachesForSession(sessionId: string, root?: string): void {
+    const roots = this.collectSessionRoots(sessionId, root);
+    if (roots.length === 0) {
+      this.clearDiffCaches();
+      return;
+    }
+    this.clearDiffCaches(roots);
   }
 
   /** 变更已落盘或手动强刷：传入 roots 仅作废对应根（按 canonicalPathKey 规范化），省略则全局失效。 */
@@ -971,13 +1002,7 @@ export class ChangeTracker {
     opts?: { includeSuspects?: boolean; fresh?: boolean },
   ): Promise<SessionChangeEntry[]> {
     if (opts?.fresh) {
-      const freshRoots = new Set<string>([root]);
-      for (const r of this.sessionWorkspaceRootsFor?.(sessionId) ?? []) if (r) freshRoots.add(r);
-      this.ensureLoaded(sessionId);
-      for (const [, linkedRoot] of this.sessions.get(sessionId)?.linked ?? []) {
-        if (linkedRoot) freshRoots.add(linkedRoot);
-      }
-      this.clearDiffCaches([...freshRoots]);
+      this.clearDiffCachesForSession(sessionId, root);
     }
     // auditList 已内部执行 runListChanges；复用其前缀作为 own，消除 includeSuspects 时的双跑。
     const auditResult = opts?.includeSuspects ? await this.auditList(sessionId, root) : undefined;
@@ -1083,84 +1108,28 @@ export class ChangeTracker {
       titleOf?: (id: string) => string | undefined;
     },
   ): Map<string, GitShipClaimant[]> {
-    const out = new Map<string, GitShipClaimant[]>();
-    if (absPaths.length === 0) return out;
-    const candidates = new Set<string>(opts?.candidateSessionIds ?? []);
-    for (const id of this.sessions.keys()) candidates.add(id);
-    for (const id of this.pendingTurns.keys()) candidates.add(id);
-    for (const id of this.closedPendings.keys()) candidates.add(id);
-    for (const id of this.scanningPendings.keys()) candidates.add(id);
-    for (const id of this.inFlightTurnStarts.keys()) candidates.add(id);
-    for (const id of this.closedInFlightStarts.keys()) candidates.add(id);
-    const otherIds = [...candidates].filter((id) =>
-      isOtherChangeSession(sessionId, id, (sid) => this.changeFamilyRootFor?.(sid), this.isSessionArchived),
+    return collectPathClaimants(
+      {
+        sessions: this.sessions,
+        pendingTurns: this.pendingTurns,
+        closedPendings: this.closedPendings,
+        scanningPendings: this.scanningPendings,
+        inFlightTurnStarts: this.inFlightTurnStarts,
+        closedInFlightStarts: this.closedInFlightStarts,
+        sessionRoots: this.sessionRoots,
+        sessionCwdFor: this.sessionCwdFor,
+        sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
+        isSessionArchived: this.isSessionArchived,
+        changeFamilyRootFor: (sid) => this.changeFamilyRootFor?.(sid),
+        ensureLoaded: (id) => this.ensureLoaded(id),
+        ensureCanonicalPaths: (id, root) => this.ensureCanonicalPaths(id, root),
+        relOf: (root, abs) => this.relOf(root, abs),
+      },
+      sessionId,
+      checkoutTop,
+      absPaths,
+      opts,
     );
-    for (const id of otherIds) this.ensureLoaded(id);
-
-    const bufferHost = {
-      closedPendings: this.closedPendings,
-      scanningPendings: this.scanningPendings,
-      inFlightTurnStarts: this.inFlightTurnStarts,
-      closedInFlightStarts: this.closedInFlightStarts,
-      sessionRoots: this.sessionRoots,
-      sessionCwdFor: this.sessionCwdFor,
-      sessionWorkspaceRootsFor: this.sessionWorkspaceRootsFor,
-      isSessionArchived: this.isSessionArchived,
-      changeFamilyRootFor: (sid: string) => this.changeFamilyRootFor?.(sid),
-    };
-
-    const dirCache = createScopedDirRealpathCache();
-    const canonKey = (p: string): string => {
-      try {
-        return pathKeyOf(dirCache.canonicalizeAncestorDir(p));
-      } catch {
-        return pathKeyOf(p);
-      }
-    };
-    const touchedBySession = new Map<string, Set<string>>();
-    const acceptedBySession = new Map<string, Set<string>>();
-    for (const id of otherIds) {
-      const st = this.sessions.get(id);
-      if (!st) continue;
-      const otherRoot = this.sessionRoots.get(id) ?? this.sessionCwdFor?.(id);
-      if (otherRoot && (st.touched.size > 0 || st.accepted.size > 0)) {
-        this.ensureCanonicalPaths(id, otherRoot);
-      }
-      if (st.touched.size > 0) {
-        const keys = new Set<string>();
-        for (const p of st.touched.keys()) keys.add(canonKey(p));
-        touchedBySession.set(id, keys);
-      }
-      if (st.accepted.size > 0) {
-        const keys = new Set<string>();
-        for (const p of st.accepted.keys()) keys.add(canonKey(p));
-        acceptedBySession.set(id, keys);
-      }
-    }
-
-    for (const abs of absPaths) {
-      const absKey = canonKey(abs);
-      const rel = this.relOf(checkoutTop, abs);
-      const found = new Map<string, GitShipClaimant>();
-      const push = (sid: string, reason: GitShipClaimant['reason']): void => {
-        if (found.has(sid)) return;
-        const title = opts?.titleOf?.(sid);
-        found.set(sid, { sessionId: sid, ...(title ? { title } : {}), reason });
-      };
-
-      const bufClaims = listOtherClaimantsInBuffers(sessionId, checkoutTop, rel, this.pendingTurns, bufferHost, abs);
-      for (const [sid, reason] of bufClaims) push(sid, reason);
-
-      for (const [sid, keys] of touchedBySession) {
-        if (keys.has(absKey)) push(sid, 'ledger');
-      }
-      for (const [sid, keys] of acceptedBySession) {
-        if (keys.has(absKey)) push(sid, 'accepted');
-      }
-
-      if (found.size > 0) out.set(abs, [...found.values()]);
-    }
-    return out;
   }
 
   /** 按文件路径解析归属会话（含同仓挂接子会话如赛马 Builder）并读取对应根目录的基线 Git HEAD。 */

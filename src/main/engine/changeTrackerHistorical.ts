@@ -8,6 +8,7 @@
 import { lstat } from 'node:fs/promises';
 import { win32 } from 'node:path';
 
+import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionChangeEntry } from '@shared/ipc';
 import type { UnifiedMessage } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -76,6 +77,14 @@ export interface BufferClaimHost {
   sessionWorkspaceRootsFor?: (sessionId: string) => readonly string[] | undefined;
   isSessionArchived?: (sessionId: string) => boolean;
   changeFamilyRootFor?: ChangeFamilyRootResolver;
+}
+
+export interface PathClaimantHost extends BufferClaimHost {
+  readonly sessions: ReadonlyMap<string, Pick<SessionState, 'touched' | 'accepted'>>;
+  readonly pendingTurns: Map<string, PendingTurn>;
+  ensureLoaded(sessionId: string): void;
+  ensureCanonicalPaths(sessionId: string, root: string): void;
+  relOf(root: string, abs: string): string;
 }
 
 export interface ForeignHistoricalHost extends BufferClaimHost {
@@ -761,6 +770,85 @@ export function listOtherClaimantsInBuffers(
   }
   return out;
 }
+
+export function collectPathClaimants(
+  host: PathClaimantHost,
+  sessionId: string,
+  checkoutTop: string,
+  absPaths: readonly string[],
+  opts?: {
+    candidateSessionIds?: readonly string[];
+    titleOf?: (id: string) => string | undefined;
+  },
+): Map<string, GitShipClaimant[]> {
+  const out = new Map<string, GitShipClaimant[]>();
+  if (absPaths.length === 0) return out;
+  const candidates = new Set<string>(opts?.candidateSessionIds ?? []);
+  for (const id of host.sessions.keys()) candidates.add(id);
+  for (const id of host.pendingTurns.keys()) candidates.add(id);
+  for (const id of host.closedPendings?.keys() ?? []) candidates.add(id);
+  for (const id of host.scanningPendings?.keys() ?? []) candidates.add(id);
+  for (const id of host.inFlightTurnStarts?.keys() ?? []) candidates.add(id);
+  for (const id of host.closedInFlightStarts?.keys() ?? []) candidates.add(id);
+  const otherIds = [...candidates].filter((id) =>
+    isOtherChangeSession(sessionId, id, host.changeFamilyRootFor, host.isSessionArchived),
+  );
+  for (const id of otherIds) host.ensureLoaded(id);
+
+  const dirCache = createScopedDirRealpathCache();
+  const canonKey = (p: string): string => {
+    try {
+      return pathKeyOf(dirCache.canonicalizeAncestorDir(p));
+    } catch {
+      return pathKeyOf(p);
+    }
+  };
+  const touchedBySession = new Map<string, Set<string>>();
+  const acceptedBySession = new Map<string, Set<string>>();
+  for (const id of otherIds) {
+    const st = host.sessions.get(id);
+    if (!st) continue;
+    const otherRoot = host.sessionRoots?.get(id) ?? host.sessionCwdFor?.(id);
+    if (otherRoot && (st.touched.size > 0 || st.accepted.size > 0)) {
+      host.ensureCanonicalPaths(id, otherRoot);
+    }
+    if (st.touched.size > 0) {
+      const keys = new Set<string>();
+      for (const p of st.touched.keys()) keys.add(canonKey(p));
+      touchedBySession.set(id, keys);
+    }
+    if (st.accepted.size > 0) {
+      const keys = new Set<string>();
+      for (const p of st.accepted.keys()) keys.add(canonKey(p));
+      acceptedBySession.set(id, keys);
+    }
+  }
+
+  for (const abs of absPaths) {
+    const absKey = canonKey(abs);
+    const rel = host.relOf(checkoutTop, abs);
+    const found = new Map<string, GitShipClaimant>();
+    const push = (sid: string, reason: GitShipClaimant['reason']): void => {
+      if (found.has(sid)) return;
+      const title = opts?.titleOf?.(sid);
+      found.set(sid, { sessionId: sid, ...(title ? { title } : {}), reason });
+    };
+
+    const bufClaims = listOtherClaimantsInBuffers(sessionId, checkoutTop, rel, host.pendingTurns, host, abs);
+    for (const [sid, reason] of bufClaims) push(sid, reason);
+
+    for (const [sid, keys] of touchedBySession) {
+      if (keys.has(absKey)) push(sid, 'ledger');
+    }
+    for (const [sid, keys] of acceptedBySession) {
+      if (keys.has(absKey)) push(sid, 'accepted');
+    }
+
+    if (found.size > 0) out.set(abs, [...found.values()]);
+  }
+  return out;
+}
+
 /** 判定某路径在当前会话中是否属于「无回合记录且无结算归属摘要的历史 E3，但已被其他活跃会话以回合/在途/E1/E2/lastWriteHash/settledPaths/accepted 持有」的存量错挂条目。 */
 export function isForeignHistoricalE3Path(
   host: ForeignHistoricalHost,
