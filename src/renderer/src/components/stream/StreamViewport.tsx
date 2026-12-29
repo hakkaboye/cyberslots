@@ -10,7 +10,7 @@
  *  - 列内浮层（`TurnRail` / `QuestionPin` / `BackToBottom` / `PermissionSheet`）。
  */
 
-import { useCallback, useRef, useState, type CSSProperties, type ReactNode, type UIEventHandler } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode, type UIEventHandler } from 'react';
 
 import type { UnifiedMessage } from '@shared/types';
 import type { StickToBottomApi } from '../../hooks/useStickToBottom';
@@ -90,15 +90,48 @@ export function StreamViewport({
     ensureMountedRef.current?.();
   }, []);
   const lastBatchVersionAtRef = useRef(Number.NEGATIVE_INFINITY);
+  const trailingBatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    lastBatchVersionAtRef.current = Number.NEGATIVE_INFINITY;
+    if (trailingBatchTimerRef.current !== null) {
+      clearTimeout(trailingBatchTimerRef.current);
+      trailingBatchTimerRef.current = null;
+    }
+    return () => {
+      if (trailingBatchTimerRef.current !== null) {
+        clearTimeout(trailingBatchTimerRef.current);
+        trailingBatchTimerRef.current = null;
+      }
+    };
+  }, [sessionId]);
   const handleMountedBatch = useCallback((meta?: { done: boolean }) => {
     const done = meta?.done === true;
     const now = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
     if (done) {
+      if (trailingBatchTimerRef.current !== null) {
+        clearTimeout(trailingBatchTimerRef.current);
+        trailingBatchTimerRef.current = null;
+      }
       lastBatchVersionAtRef.current = Number.NEGATIVE_INFINITY;
       setMountedBatchVersion((v) => v + 1);
-    } else if (now - lastBatchVersionAtRef.current >= MOUNTED_BATCH_VERSION_THROTTLE_MS) {
-      lastBatchVersionAtRef.current = now;
-      setMountedBatchVersion((v) => v + 1);
+    } else {
+      const elapsed = now - lastBatchVersionAtRef.current;
+      if (elapsed >= MOUNTED_BATCH_VERSION_THROTTLE_MS) {
+        if (trailingBatchTimerRef.current !== null) {
+          clearTimeout(trailingBatchTimerRef.current);
+          trailingBatchTimerRef.current = null;
+        }
+        lastBatchVersionAtRef.current = now;
+        setMountedBatchVersion((v) => v + 1);
+      } else if (trailingBatchTimerRef.current === null) {
+        // 尾沿补发：按需挂载中途停在 done:false 时，确保被节流的最近一批也能更新 TurnRail / QuestionPin 偏移。
+        trailingBatchTimerRef.current = setTimeout(() => {
+          trailingBatchTimerRef.current = null;
+          lastBatchVersionAtRef.current =
+            typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+          setMountedBatchVersion((v) => v + 1);
+        }, Math.max(0, MOUNTED_BATCH_VERSION_THROTTLE_MS - elapsed));
+      }
     }
     stickAckRef.current?.({ snapToBottomIfFollowing: true });
   }, []);
@@ -150,6 +183,7 @@ export function StreamViewport({
       fetchTurnCosts={fetchTurnCosts}
       disableTranscriptHost={disableTranscriptHost}
       progressiveMount={surface === 'main'}
+      atBottom={stick.atBottom}
       hasRestoreRatio={hasRestoreRatio}
       ensureMountedRef={ensureMountedRef}
       onMountedBatch={handleMountedBatch}

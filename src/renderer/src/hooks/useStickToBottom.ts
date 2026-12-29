@@ -283,6 +283,7 @@ export function useStickToBottom<T>(
     el.scrollTop = el.scrollHeight;
     lastWritten.current = el.scrollTop;
     prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
     prevClientHeight.current = el.clientHeight;
     notifyAncestorScrollBaselines(el, el.scrollTop);
   };
@@ -517,6 +518,8 @@ export function useStickToBottom<T>(
         } else {
           lastWritten.current = el.scrollTop;
           prevScrollTop.current = el.scrollTop;
+          prevScrollHeight.current = el.scrollHeight;
+          prevClientHeight.current = el.clientHeight;
         }
       }
     } else if (initialTop) {
@@ -568,12 +571,21 @@ export function useStickToBottom<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
 
-  // ── 数据变化时贴底跟随（items 为 store 推送的稳定引用，仅在真有新记录时变化）──
-  useEffect(() => {
+  // ── 数据变化时同拍贴底/恢复（items 为 store 推送的稳定引用，仅在真有新记录时变化）──
+  // 必须用 useLayoutEffect 而非 useEffect：冷启动或淘汰后历史水合（hydrated: false → true）
+  // 时 resetKey 不变；若推迟到绘制后的 useEffect，首帧会在 scrollTop=0 露出顶部占位，
+  // 且可能误触渐进挂载的 IntersectionObserver，随后再瞬跳到底部形成闪烁。
+  useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (pendingRestoreRatio.current != null && restoreResolved.current && items !== restoreItemsRef.current) {
-      pendingRestoreRatio.current = null;
-      restoreResolved.current = false;
+    if (pendingRestoreRatio.current != null) {
+      if (restoreResolved.current && items !== restoreItemsRef.current) {
+        pendingRestoreRatio.current = null;
+        restoreResolved.current = false;
+      } else if (!restoreResolved.current && el) {
+        reapplyRestore(el);
+        if (restoreResolved.current) restoreItemsRef.current = items;
+        return;
+      }
     }
     if (el && canFollow()) writeBottom(el);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -789,6 +801,8 @@ export function useStickToBottom<T>(
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
     lastWritten.current = el.scrollHeight - el.clientHeight;
     prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
+    prevClientHeight.current = el.clientHeight;
   };
 
   /**
@@ -822,10 +836,41 @@ export function useStickToBottom<T>(
     const el = scrollRef.current;
     if (!el) return;
     if (ackOpts?.snapToBottomIfFollowing) {
-      // 渐进挂载批次提交：跟随态走 writeBottom(el, false) 尊重闸 2；离底态严禁无补偿覆写滚动基线。
+      const prevH = prevScrollHeight.current;
+      const heightDelta = prevH == null ? 0 : el.scrollHeight - prevH;
       if (canFollow()) {
-        writeBottom(el, false);
+        // 跟随态渐进前插：Chromium scroll-anchoring 或占位回缩钳位可能已在布局阶段同步挪动 scrollTop。
+        // 只要当前位置仍与「上次写入基准 / 上次写入+本次高度差 / 贴底边缘」一致（非用户主动挪离），
+        // 即放行强写到底并同步全部基准，防止 Gate 2 误拒写及 prevScrollHeight 覆写后触发假打断。
+        const w = lastWritten.current;
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        const anchoredOrNearBottom =
+          w == null ||
+          Math.abs(el.scrollTop - w) <= 1.5 ||
+          (prevH != null && Math.abs(el.scrollTop - Math.max(0, Math.min(maxScroll, w + heightDelta))) <= 2) ||
+          maxScroll - el.scrollTop <= edgeLimit(el);
+        if (anchoredOrNearBottom) {
+          writeBottom(el, true);
+        }
+        // 非 anchoredOrNearBottom（如用户在同帧把滚动条拖离底区）：不得覆写 prevScrollTop，
+        // 保留真实负向 step 让待投递的 onScroll 正常识别上滑并打断跟随（含 switchGuard 窗口）。
         prevScrollHeight.current = el.scrollHeight;
+        prevClientHeight.current = el.clientHeight;
+        downwardAccum.current = 0;
+        downwardIntent.current = false;
+      } else {
+        // 离底态渐进前插：同步 scrollTop/scrollHeight 基准并清零向下累计，防止 Chromium
+        // scroll-anchoring 的正向偏移被 onScroll 误计入用户 downwardAccum 触发伪复挂（契约 802），
+        // 同时严禁修改 lastWritten 或强行复挂 stickToBottom。
+        // 例外：若本次变更同时净收缩并把 scrollTop 向下钳位（heightDelta < -1 && scrollTop < prevScrollTop - 1），
+        // 保留 prevScrollTop/prevScrollHeight，让待投递的钳位 scroll 事件仍能命中 clampedByShrink 护栏，
+        // 避免误挂 120ms 复挂定时器或同步复挂（负向 step 本身不会污染 downwardAccum）。
+        const prevT = prevScrollTop.current;
+        const shrunkClamp = heightDelta < -1 && prevT != null && el.scrollTop < prevT - 1;
+        if (!shrunkClamp) {
+          prevScrollTop.current = el.scrollTop;
+          prevScrollHeight.current = el.scrollHeight;
+        }
         prevClientHeight.current = el.clientHeight;
         downwardAccum.current = 0;
         downwardIntent.current = false;
@@ -870,6 +915,8 @@ export function useStickToBottom<T>(
       notifyAncestorScrollBaselines(el, el.scrollTop);
     }
     prevScrollTop.current = el.scrollTop;
+    prevScrollHeight.current = el.scrollHeight;
+    prevClientHeight.current = el.clientHeight;
     opts.current.onPersist?.(el, false);
   };
 

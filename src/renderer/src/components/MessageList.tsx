@@ -30,7 +30,7 @@ import {
 } from '@shared-ui/hooks/useStreamExpansion';
 import { useChatStore } from '../store/chatStore';
 import { antigravityModelsForSession } from '../store/antigravityCatalogLoader';
-import { useLatchedNearViewport } from '../hooks/useLatchedNearViewport';
+import { scrollParentOf, useLatchedNearViewport } from '../hooks/useLatchedNearViewport';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ACTIVITY_RAIL_AXIS_CLASS } from './RowIconSlot';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
@@ -113,21 +113,26 @@ function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): st
 
 const PROGRESSIVE_INITIAL_TAIL = 40;
 const PROGRESSIVE_BATCH_SIZE = 12;
-/** 首屏入场淡入（--motion-fade: 160ms）结束后再启动后台前缀挂载，避免动画期抢占主线程。 */
-const PROGRESSIVE_FIRST_BATCH_DELAY_MS = 200;
-/** 放宽 idle 强制截止窗口，减少高负载交互期的同步抢占长任务。 */
-const PROGRESSIVE_IDLE_TIMEOUT_MS = 500;
+/** 占位已直接露出在可视区内（如拖滚动条到顶 / 按 Home / 超短尾批不够一屏）时的加速批大小。 */
+const PROGRESSIVE_FAST_BATCH_SIZE = 32;
+/** 仅在离底上滑接近顶部占位时才按需前插：静止停在底部时不空跑后台批次，彻底消除分数高度
+ *  前插引发的 scrollTop 整像素取整 ±0.5px/1px 持续抖动（实测 DPR=1.0/1.25）。 */
+const PROGRESSIVE_PRELOAD_MARGIN = '600px 0px';
+/** 仅在用户主动逼近占位触发懒加载时使用的 idle 截止窗口（ms），兼顾响应性与分帧让出。 */
+const PROGRESSIVE_IDLE_TIMEOUT_MS = 180;
 
-function computeInitialStart(items: readonly RenderItem[]): number {
-  if (items.length <= PROGRESSIVE_INITIAL_TAIL) return 0;
-  let lastPinnable = -1;
+function findLastPinnableIndex(items: readonly RenderItem[]): number {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const it = items[i]!;
     if (it.type === 'msg' && it.msg.kind === 'user' && isPinnableQuestion(it.msg)) {
-      lastPinnable = i;
-      break;
+      return i;
     }
   }
+  return -1;
+}
+
+function computeInitialStart(items: readonly RenderItem[], lastPinnable: number): number {
+  if (items.length <= PROGRESSIVE_INITIAL_TAIL) return 0;
   return lastPinnable >= 0
     ? Math.min(items.length - PROGRESSIVE_INITIAL_TAIL, lastPinnable)
     : items.length - PROGRESSIVE_INITIAL_TAIL;
@@ -139,6 +144,7 @@ function MessageList({
   fetchTurnCosts = true,
   disableTranscriptHost = false,
   progressiveMount = false,
+  atBottom = false,
   hasRestoreRatio = false,
   ensureMountedRef,
   onMountedBatch,
@@ -149,6 +155,9 @@ function MessageList({
   fetchTurnCosts?: boolean;
   disableTranscriptHost?: boolean;
   progressiveMount?: boolean;
+  /** 宿主当前是否贴底跟随：贴底态屏蔽离屏预载区触发（防止超短尾批在 1080p/1440p 首屏即落入预载区引发抖动）；
+   *  仅当占位直接露出视口内或用户离底上滑时才启动前插。 */
+  atBottom?: boolean;
   hasRestoreRatio?: boolean;
   ensureMountedRef?: MutableRefObject<(() => void) | null>;
   onMountedBatch?: (meta?: { done: boolean }) => void;
@@ -389,20 +398,30 @@ function MessageList({
       items.some((it) => renderItemIds(it).includes(highlightId)),
     [highlightId, items],
   );
-  const targetStart = useMemo(
-    () => (progressiveMount ? computeInitialStart(items) : 0),
+  const lastPinnable = useMemo(
+    () => (progressiveMount ? findLastPinnableIndex(items) : -1),
     [progressiveMount, items],
+  );
+  const targetStart = useMemo(
+    () => (progressiveMount ? computeInitialStart(items, lastPinnable) : 0),
+    [progressiveMount, items, lastPinnable],
   );
   const [mountState, setMountState] = useState<{
     sessionId: string;
     hydrated: boolean;
+    seeded: boolean;
     start: number;
   }>(() => ({
     sessionId,
     hydrated,
+    seeded: items.length > 0,
     start: !progressiveMount || hasRestoreRatio || highlightHit ? 0 : targetStart,
   }));
-  const isMountReset = mountState.sessionId !== sessionId || (!mountState.hydrated && hydrated);
+  const seeded = mountState.sessionId === sessionId ? mountState.seeded || items.length > 0 : items.length > 0;
+  const isMountReset =
+    mountState.sessionId !== sessionId ||
+    (!mountState.hydrated && hydrated) ||
+    (!mountState.seeded && hydrated && items.length > PROGRESSIVE_INITIAL_TAIL);
   const effectiveStart = !progressiveMount
     ? 0
     : isMountReset
@@ -411,21 +430,34 @@ function MessageList({
         : targetStart
       : hasRestoreRatio || (highlightHit && mountState.start > 0)
         ? 0
-        : Math.min(mountState.start, targetStart);
+        : mountState.start <= 0 || items.length <= PROGRESSIVE_INITIAL_TAIL
+          ? 0
+          : mountState.start >= items.length
+            ? targetStart
+            : lastPinnable >= 0
+              ? Math.min(mountState.start, lastPinnable)
+              : Math.min(mountState.start, items.length - 1);
 
   useLayoutEffect(() => {
     setMountState((prev) => {
-      const reset = prev.sessionId !== sessionId || (!prev.hydrated && hydrated);
+      const nextSeeded = prev.sessionId === sessionId ? prev.seeded || items.length > 0 : items.length > 0;
+      const reset =
+        prev.sessionId !== sessionId ||
+        (!prev.hydrated && hydrated) ||
+        (!prev.seeded && hydrated && items.length > PROGRESSIVE_INITIAL_TAIL);
       if (reset) {
-        return prev.sessionId === sessionId && prev.hydrated === hydrated && prev.start === effectiveStart
+        return prev.sessionId === sessionId &&
+          prev.hydrated === hydrated &&
+          prev.seeded === nextSeeded &&
+          prev.start === effectiveStart
           ? prev
-          : { sessionId, hydrated, start: effectiveStart };
+          : { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart };
       }
       const nextStart = Math.min(prev.start, effectiveStart);
-      if (prev.hydrated === hydrated && prev.start === nextStart) return prev;
-      return { sessionId, hydrated, start: nextStart };
+      if (prev.hydrated === hydrated && prev.seeded === nextSeeded && prev.start === nextStart) return prev;
+      return { sessionId, hydrated, seeded: nextSeeded, start: nextStart };
     });
-  }, [sessionId, hydrated, effectiveStart]);
+  }, [sessionId, hydrated, seeded, items.length, effectiveStart]);
 
   const onMountedBatchRef = useRef(onMountedBatch);
   onMountedBatchRef.current = onMountedBatch;
@@ -443,7 +475,11 @@ function MessageList({
     if (!ensureMountedRef) return;
     const ensure = (): void => {
       flushSync(() => {
-        setMountState((prev) => (prev.start === 0 && prev.sessionId === sessionId && prev.hydrated === hydrated ? prev : { sessionId, hydrated, start: 0 }));
+        setMountState((prev) =>
+          prev.start === 0 && prev.sessionId === sessionId && prev.hydrated === hydrated && prev.seeded
+            ? prev
+            : { sessionId, hydrated, seeded: true, start: 0 },
+        );
       });
     };
     ensureMountedRef.current = ensure;
@@ -452,50 +488,133 @@ function MessageList({
     };
   }, [ensureMountedRef, sessionId, hydrated]);
 
-  const progressiveDelayDoneRef = useRef<{ sessionId: string; hydrated: boolean } | null>(null);
+  const placeholderRef = useRef<HTMLDivElement | null>(null);
+  const hasIO = typeof IntersectionObserver !== 'undefined';
+  const [placeholderVisibility, setPlaceholderVisibility] = useState<{
+    sessionId: string;
+    hydrated: boolean;
+    near: boolean;
+    direct: boolean;
+  }>({ sessionId, hydrated, near: false, direct: false });
+  const placeholderNear = !hasIO
+    ? true
+    : placeholderVisibility.sessionId === sessionId &&
+      placeholderVisibility.hydrated === hydrated &&
+      placeholderVisibility.near;
+  const placeholderDirect =
+    hasIO &&
+    placeholderVisibility.sessionId === sessionId &&
+    placeholderVisibility.hydrated === hydrated &&
+    placeholderVisibility.direct;
+  const shouldLoadPrefix = !hasIO ? true : placeholderDirect || (placeholderNear && !atBottom);
+  const hasHiddenPrefix = effectiveStart > 0;
 
   useEffect(() => {
-    if (!progressiveMount || effectiveStart <= 0) return;
+    // 切换会话 / 水合状态 / 前缀显隐变化时无条件清零旧可见性，防快速 A→B→A 切回时旧 direct:true 残留误触发首帧 rAF 补挂。
+    setPlaceholderVisibility((prev) =>
+      !prev.near && !prev.direct && prev.sessionId === sessionId && prev.hydrated === hydrated
+        ? prev
+        : { sessionId, hydrated, near: false, direct: false },
+    );
+    if (!progressiveMount || !hasHiddenPrefix || !hasIO) return;
+    const el = placeholderRef.current;
+    if (!el) return;
+    const root = scrollParentOf(el);
+    // 拆成两个独立 IntersectionObserver（600px 离屏预载边界 + 0px 真实视口边界）：
+    // 单 observer 在 [-600px, 0) 与 [0, rootHeight] 之间穿越真实视口边沿时不跨越任何 threshold，不会重发回调。
+    const nearIo = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const nextNear = latest.isIntersecting;
+        setPlaceholderVisibility((prev) => {
+          const base =
+            prev.sessionId === sessionId && prev.hydrated === hydrated
+              ? prev
+              : { sessionId, hydrated, near: false, direct: false };
+          return base.near === nextNear ? prev : { ...base, near: nextNear };
+        });
+      },
+      { root, rootMargin: PROGRESSIVE_PRELOAD_MARGIN },
+    );
+    const directIo = new IntersectionObserver(
+      (entries) => {
+        const latest = entries[entries.length - 1];
+        if (!latest) return;
+        const nextDirect = latest.isIntersecting && (latest.boundingClientRect?.height ?? 0) > 0;
+        setPlaceholderVisibility((prev) => {
+          const base =
+            prev.sessionId === sessionId && prev.hydrated === hydrated
+              ? prev
+              : { sessionId, hydrated, near: false, direct: false };
+          return base.direct === nextDirect ? prev : { ...base, direct: nextDirect };
+        });
+      },
+      { root, rootMargin: '0px' },
+    );
+    nearIo.observe(el);
+    directIo.observe(el);
+    return () => {
+      nearIo.disconnect();
+      directIo.disconnect();
+    };
+  }, [progressiveMount, sessionId, hydrated, hasHiddenPrefix, hasIO]);
+
+  useEffect(() => {
+    if (!progressiveMount || effectiveStart <= 0 || !shouldLoadPrefix) return;
     let idleHandle: number | undefined;
+    let rafHandle: number | undefined;
     let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    let delayTimer: ReturnType<typeof setTimeout> | undefined;
     const hasIdle = typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function';
+    const hasRaf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function';
+    const batchSize = placeholderDirect ? PROGRESSIVE_FAST_BATCH_SIZE : PROGRESSIVE_BATCH_SIZE;
 
     const step = (): void => {
+      if (placeholderDirect) {
+        const el = placeholderRef.current;
+        if (el) {
+          const elRect = el.getBoundingClientRect();
+          if (elRect.height > 0) {
+            const root = scrollParentOf(el);
+            const rootRect = root ? root.getBoundingClientRect() : null;
+            const rootTop = rootRect ? rootRect.top : 0;
+            const rootBottom = rootRect ? rootRect.bottom : window.innerHeight;
+            const hasRootLayout = rootRect ? rootRect.height > 0 : rootBottom > 0;
+            if (hasRootLayout && (elRect.bottom <= rootTop || elRect.top >= rootBottom)) {
+              // 同帧 rAF 早于 IntersectionObserver 派发：上一批 32 项已将占位推出 0px 真实视口，
+              // 本帧让出等待同帧 directIo(false) 收敛，避免多挂一批冗余 32 项。
+              return;
+            }
+          }
+        }
+      }
       startTransition(() => {
         setMountState((prev) => {
           if (prev.sessionId !== sessionId || prev.hydrated !== hydrated) return prev;
-          const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - PROGRESSIVE_BATCH_SIZE);
+          const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - batchSize);
           return nextStart === prev.start ? prev : { ...prev, start: nextStart };
         });
       });
     };
 
-    const schedule = (): void => {
-      if (hasIdle) {
-        idleHandle = window.requestIdleCallback(step, { timeout: PROGRESSIVE_IDLE_TIMEOUT_MS });
-      } else {
-        fallbackTimer = setTimeout(step, 16);
-      }
-    };
-
-    const delayKey = progressiveDelayDoneRef.current;
-    if (!delayKey || delayKey.sessionId !== sessionId || delayKey.hydrated !== hydrated) {
-      delayTimer = setTimeout(() => {
-        delayTimer = undefined;
-        progressiveDelayDoneRef.current = { sessionId, hydrated };
-        schedule();
-      }, PROGRESSIVE_FIRST_BATCH_DELAY_MS);
+    if (placeholderDirect && hasRaf) {
+      rafHandle = window.requestAnimationFrame(step);
+    } else if (hasIdle) {
+      idleHandle = window.requestIdleCallback(step, { timeout: PROGRESSIVE_IDLE_TIMEOUT_MS });
     } else {
-      schedule();
+      fallbackTimer = setTimeout(step, 16);
     }
 
     return () => {
-      if (delayTimer !== undefined) clearTimeout(delayTimer);
-      if (idleHandle !== undefined) window.cancelIdleCallback(idleHandle);
+      if (rafHandle !== undefined && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafHandle);
+      }
+      if (idleHandle !== undefined && typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(idleHandle);
+      }
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
     };
-  }, [progressiveMount, sessionId, hydrated, effectiveStart]);
+  }, [progressiveMount, sessionId, hydrated, effectiveStart, shouldLoadPrefix, placeholderDirect]);
 
   const visibleItems = effectiveStart > 0 ? items.slice(effectiveStart) : items;
 
@@ -510,9 +629,10 @@ function MessageList({
             <StreamFoldContext.Provider value={fold}>
               {effectiveStart > 0 && (
                 <div
+                  ref={placeholderRef}
                   data-progressive-placeholder=""
                   aria-hidden="true"
-                  style={{ height: Math.min(effectiveStart * 64, 4800) }}
+                  style={{ height: Math.min(effectiveStart * 64, 4800), overflowAnchor: 'none' }}
                 />
               )}
               {visibleItems.map((it) =>

@@ -17,7 +17,7 @@ import { useCallback, useEffect, useState } from 'react';
 /** 预挂载边距：可视区上下各 1200px 内即挂载，滚动到达前已就绪。 */
 export const NEAR_VIEWPORT_MARGIN = '1200px 0px';
 
-function scrollParentOf(el: HTMLElement): HTMLElement | null {
+export function scrollParentOf(el: HTMLElement): HTMLElement | null {
   for (let p = el.parentElement; p; p = p.parentElement) {
     const oy = getComputedStyle(p).overflowY;
     if (oy === 'auto' || oy === 'scroll' || oy === 'overlay') return p;
