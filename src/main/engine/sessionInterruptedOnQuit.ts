@@ -11,13 +11,14 @@
  * 会按「已读不保留打断标记」把它清掉。赛马角色 / sidechat 是内部会话，由各自
  * 编排器恢复，不进总控台会话泳道，故不盖章。
  */
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import type { SessionManager } from './SessionManager';
 
 export async function markInterruptedOnQuit(manager: SessionManager): Promise<number> {
   const at = Date.now();
   const targets = manager
     .list()
-    .filter((m) => !m.archived && !m.raceId && !m.sidechat && m.derivedKind !== 'xagent' && manager.hasPendingWork(m.id, true));
+    .filter((m) => !m.archived && !m.sidechat && !isHiddenDerivedSession(m) && manager.hasPendingWork(m.id, true));
   for (const meta of targets) {
     meta.interrupted = { at };
     meta.unread = true;

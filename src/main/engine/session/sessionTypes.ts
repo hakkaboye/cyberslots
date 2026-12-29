@@ -180,7 +180,7 @@ export function projectMetaForBroadcast(meta: SessionMeta): SessionMeta {
 /** 会话 meta 的**广播**投影：剥掉 contextSeed 与协议级交接待注入标记，并过滤内部 XAgent 子会话。 */
 export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
   return metas
-    .filter((m) => m.derivedKind !== 'xagent')
+    .filter((m) => m.derivedKind !== 'xagent' && m.derivedKind !== 'specDistill')
     .map(projectMetaForBroadcast);
 }
 

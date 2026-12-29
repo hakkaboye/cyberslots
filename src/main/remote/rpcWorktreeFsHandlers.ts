@@ -5,6 +5,7 @@ import { relative, resolve } from 'node:path';
 import { stat } from 'node:fs/promises';
 import type { WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import {
   isRemoteVisible,
   type RemoteFsListing,
@@ -440,8 +441,7 @@ function requireTurnChangesWorkSession(host: RpcWorktreeFsHost, sessionId: unkno
   if (
     meta.sidechat === true ||
     meta.chatMode !== 'work' ||
-    meta.derivedKind === 'xagent' ||
-    meta.derivedKind === 'raceRole'
+    isHiddenDerivedSession(meta)
   ) {
     throw new RemoteError(4004, 'session not found');
   }

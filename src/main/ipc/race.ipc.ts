@@ -32,6 +32,7 @@ import type {
   RaceSteerableRole,
   RaceUpdateRoleOptions,
 } from '@shared/race';
+import type { RaceDistillStartRequest } from '@shared/raceDistill';
 import { activeAuditorRoles } from '@shared/raceAuditRoles';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
@@ -187,4 +188,9 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
   handle(IPC.raceDismissSteering, (_e, raceId: string, role: RaceSteerableRole, steerId: string) =>
     apps.raceControl.dismissSteering(raceId, role, steerId),
   );
+  handle(IPC.raceDistillStart, (_e, req: RaceDistillStartRequest) => apps.raceControl.distillStart(req));
+  handle(IPC.raceDistillCancel, (_e, hostSessionId: string, taskId?: string) =>
+    apps.raceControl.distillCancel(hostSessionId, taskId),
+  );
+  handle(IPC.raceDistillGet, (_e, hostSessionId: string) => apps.raceControl.distillGet(hostSessionId));
 }

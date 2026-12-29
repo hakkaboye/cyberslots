@@ -630,9 +630,15 @@ export class SessionManager implements SessionPort {
     // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
     // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）；
     // 同时保护当前桌面焦点会话（最多 1 条），避免后台扫描或定时 sweep 误驱逐。
-    (sessionId) => sessionId === this.desktopActiveSessionId || this.hasPendingWork(sessionId),
+    (sessionId) => sessionId === this.desktopActiveSessionId || this.hasPendingWork(sessionId) || this.isEphemeralSession(sessionId),
     this.messageMetaIndex,
+    (sessionId) => this.isEphemeralSession(sessionId),
   );
+
+  private isEphemeralSession(sessionId: string): boolean {
+    const meta = this.sessions.get(sessionId)?.meta;
+    return meta ? this.policyOf(meta).ephemeral : false;
+  }
 
   /** 会话在途工作判据（消息常驻淘汰 + 退出闸门共用）；已删会话不算，
    *  `ignoreIdleAdapter` 排除空闲进程，`ignoreStarting` 排除「裸启动/warmup」
@@ -3635,7 +3641,7 @@ export class SessionManager implements SessionPort {
     options?: {
       activateSlot?: boolean;
       skipSeed?: boolean;
-      seedOpts?: import('./antigravity/antigravityRecovery').AntigravityHandoverSeedOptions;
+      seedOpts?: import('./engineAccountRecovery').AntigravityHandoverSeedOptions;
     },
   ): Promise<void> {
     return this.runtimeLifecycle.handoverAntigravityAccount(
@@ -3711,6 +3717,8 @@ export class SessionManager implements SessionPort {
       startupFacts,
       extraRoots,
       readOnly: adapterAccess.readOnly,
+      toolAccess: adapterAccess.toolAccess,
+      readOnlyPromptProfile: adapterAccess.readOnlyPromptProfile,
       builtinMcp,
       mcpEntries,
       runtimeWire,

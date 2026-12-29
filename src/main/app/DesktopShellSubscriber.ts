@@ -133,6 +133,9 @@ export function attachDesktopShellSubscriber(
     bus.on('antigravity.warmupUpdated', ({ status }) => {
       port.send(IPC.antigravityWarmupUpdated, status);
     }),
+    bus.on('race.distill', ({ event }) => {
+      port.send(IPC.raceDistillEvent, event);
+    }),
     bus.on('settings.changed', ({ next, before }) => {
       const safeNext = redactAppSettingsForRenderer(next);
       if (!before) {

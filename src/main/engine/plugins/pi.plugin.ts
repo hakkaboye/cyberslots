@@ -156,6 +156,8 @@ export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
           mcpLease,
           unattended: sessionPolicyFor(meta).unattended,
           readOnly,
+          toolAccess: ctx.toolAccess,
+          readOnlyPromptProfile: ctx.readOnlyPromptProfile,
           turnTimeoutMin: settings.engineTurnTimeoutMin,
           protocolProfile: resolveProtocolProfile(PI_PLUGIN.protocolProfile),
           ...(runtimeWire ? { createChannel: createPiRuntimeTap(runtimeWire) } : {}),

@@ -133,6 +133,7 @@ export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {
         quietResumeFallback,
         unattended: sessionPolicyFor(meta).unattended,
         readOnly,
+        toolAccess: ctx.toolAccess,
         ...(runtimeWire ? createOpencodeRuntimeTap(runtimeWire) : {}),
         turnTimeoutMin: settings.engineTurnTimeoutMin,
         extraDirs: extraRoots,

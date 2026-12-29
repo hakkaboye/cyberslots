@@ -58,6 +58,8 @@ export interface SnapshotScheduleFacts {
   reason: SnapshotWriteReason;
   awaitFresh: boolean;
   shuttingDown: boolean;
+  /** 纯内存临时会话（specDistill）：永远跳过快照写盘。 */
+  isEphemeral?: boolean;
 }
 
 export type SnapshotScheduleDecision =
@@ -126,6 +128,14 @@ export function mergeEarliestDeadline(
  *   其余大历史请求在冷却窗内且 `journalBytes <= 2 * bytesLimit` 时先冲 journal 并置 `deferredCompactPending: true`。
  */
 export function decideSnapshotSchedule(facts: SnapshotScheduleFacts): SnapshotScheduleDecision {
+  if (facts.isEphemeral) {
+    return {
+      action: 'skip',
+      flushJournal: false,
+      clearTimer: false,
+      deferredCompactPending: false,
+    };
+  }
   if (facts.mode === 'auto') {
     if (facts.shuttingDown || facts.snapInFlight) {
       return {

@@ -1005,4 +1005,47 @@ describe('G-RACE-1 · raceSpec 全链路规格真源对齐门禁', () => {
     const compactionReaders = readFileSync(path.join(ROOT, 'src/main/engine/compactionReaders.ts'), 'utf8');
     expect(compactionReaders).toContain('RACE_HANDOVER_NOTE_PREFIXES');
   });
+
+  it('V2 raceDistill 全链路齐步（IPC ↔ preload ↔ race.ipc ↔ DesktopShell ↔ RPC ↔ RemoteProjection ↔ REMOTE_EVENT_CONTRACTS ↔ 双端面板）', () => {
+    const raceIpcSrc = readFileSync(path.join(ROOT, 'src/main/ipc/race.ipc.ts'), 'utf8');
+    const preloadSrc = readFileSync(path.join(ROOT, 'src/preload/index.ts'), 'utf8');
+    const desktopSubSrc = readFileSync(path.join(ROOT, 'src/main/app/DesktopShellSubscriber.ts'), 'utf8');
+    const domainBusSrc = readFileSync(path.join(ROOT, 'src/main/app/domainEventBus.ts'), 'utf8');
+    const routesSrc = readFileSync(path.join(ROOT, 'src/main/remote/rpcRaceRoutes.ts'), 'utf8');
+    const rpcHandlerSrc = readFileSync(path.join(ROOT, 'src/main/remote/rpcHandler.ts'), 'utf8');
+    const rpcDistillSrc = readFileSync(path.join(ROOT, 'src/main/remote/rpcRaceDistillHandlers.ts'), 'utf8');
+    const remoteSubSrc = readFileSync(path.join(ROOT, 'src/main/remote/RemoteProjectionSubscriber.ts'), 'utf8');
+    const contractsSrc = readFileSync(path.join(ROOT, 'src/shared/remoteEventContracts.ts'), 'utf8');
+    const distillTypesSrc = readFileSync(path.join(ROOT, 'src/shared/raceDistill.ts'), 'utf8');
+    const mobileEventsSrc = readFileSync(path.join(ROOT, 'mobile/src/store/remoteStoreEvents.ts'), 'utf8');
+    const desktopSetupSrc = readFileSync(path.join(ROOT, 'src/renderer/src/components/race/RaceSetup.tsx'), 'utf8');
+    const mobileSheetSrc = readFileSync(path.join(ROOT, 'mobile/src/components/RaceFireSheet.tsx'), 'utf8');
+
+    for (const ch of ['raceDistillStart', 'raceDistillCancel', 'raceDistillGet'] as const) {
+      expect(raceIpcSrc).toContain(`IPC.${ch}`);
+      expect(preloadSrc).toContain(`IPC.${ch}`);
+      expect(desktopSetupSrc).toContain(ch);
+    }
+    expect(preloadSrc).toContain('IPC.raceDistillEvent');
+    expect(domainBusSrc).toContain("type: 'race.distill'");
+    expect(desktopSubSrc).toContain("bus.on('race.distill'");
+    expect(desktopSubSrc).toContain('IPC.raceDistillEvent');
+    expect(rpcHandlerSrc).toContain('createRaceRoutes');
+    for (const m of ['race.distillStart', 'race.distillCancel', 'race.distillGet'] as const) {
+      expect(routesSrc).toContain(`'${m}'`);
+      expect(mobileSheetSrc).toContain(`'${m}'`);
+    }
+    expect(rpcDistillSrc).toContain('requireRemoteSession');
+    expect(rpcDistillSrc).toContain('host.apps.raceControl.distillStart');
+    expect(rpcDistillSrc).toContain('host.apps.raceControl.distillCancel');
+    expect(rpcDistillSrc).toContain('host.apps.raceControl.distillGet');
+    expect(remoteSubSrc).toContain("bus.on('race.distill'");
+    expect(remoteSubSrc).toContain('isRemoteVisible(meta)');
+    expect(remoteSubSrc).toContain("remote.push('race.distill'");
+    expect(contractsSrc).toContain("'race.distill': RaceDistillEvent");
+    expect(contractsSrc).toContain("keyFields: ['hostSessionId', 'taskId']");
+    expect(distillTypesSrc).toMatch(/export interface RaceDistillEvent\s*\{[\s\S]*hostSessionId:\s*string;[\s\S]*taskId:\s*string;/);
+    expect(mobileEventsSrc).toContain("case 'race.distill':");
+    expect(mobileEventsSrc).toContain('emitRaceDistillEvent');
+  });
 });

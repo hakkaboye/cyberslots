@@ -317,4 +317,9 @@ describe('Round 1 regression tests — storage, cold read, meta index, digestTex
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('B2 MessageStore cold digest facade keeps constructor and method arity', () => {
+    expect(MessageStore.length).toBe(4);
+    expect(MessageStore.prototype.scanColdDigestTailAsync.length).toBe(2);
+  });
 });

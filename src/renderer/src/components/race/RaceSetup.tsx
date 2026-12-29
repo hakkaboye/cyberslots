@@ -50,10 +50,12 @@ import {
   type SeedSourceMessage,
 } from '@shared/raceSeed';
 import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
+import { useRaceDistillController, type RaceDistillTransport } from '@shared-ui/hooks/useRaceDistillController';
 import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChangedFiles } from '../workspace/useChangedFiles';
 import { RaceSourcePlanBar } from './RaceSourcePlanBar';
+import { RaceDistillReceipt } from './RaceDistillReceipt';
 import { useChatStore } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -130,6 +132,8 @@ export default function RaceSetup(): JSX.Element | null {
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
   const [prompt, setPrompt] = useState('');
+  const [userPromptForSeed, setUserPromptForSeed] = useState('');
+  const [distillProbeReady, setDistillProbeReady] = useState(false);
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
   const launch = useRaceLaunchController({ includeC });
@@ -164,8 +168,57 @@ export default function RaceSetup(): JSX.Element | null {
     sourceMessages: parentMessages ?? EMPTY_SEED_MESSAGES,
     lang,
     prompt,
+    userAuthoredPrompt: userPromptForSeed,
     workflowMode: launch.mode,
   });
+  const distillTransport = useMemo<RaceDistillTransport>(
+    () => ({
+      start: (req) =>
+        typeof window.cyberslots?.raceDistillStart === 'function'
+          ? window.cyberslots.raceDistillStart(req)
+          : Promise.reject(new Error('race_distill_unavailable')),
+      cancel: (hostSessionId, taskId) =>
+        typeof window.cyberslots?.raceDistillCancel === 'function'
+          ? window.cyberslots.raceDistillCancel(hostSessionId, taskId)
+          : Promise.resolve({ cancelled: false }),
+      get: (hostSessionId) =>
+        typeof window.cyberslots?.raceDistillGet === 'function'
+          ? window.cyberslots.raceDistillGet(hostSessionId)
+          : Promise.resolve(null),
+      subscribe: (listener) =>
+        typeof window.cyberslots?.onRaceDistillEvent === 'function'
+          ? window.cyberslots.onRaceDistillEvent(listener)
+          : () => {},
+    }),
+    [],
+  );
+  const distill = useRaceDistillController({
+    open,
+    probeReady: distillProbeReady,
+    hostSessionId: activeMeta?.id,
+    mode: launch.mode,
+    launchRunId: launch.launchRunId,
+    hasSourcePlan: launch.hasSourcePlan,
+    hasCloneSource: Boolean(cloneSource),
+    prompt,
+    onPromptChange: setPrompt,
+    onProgrammaticPromptWrite: setPrompt,
+    getContextRecipe: () => {
+      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode);
+      return recipe ? JSON.stringify(recipe) : undefined;
+    },
+    getWithContext: () => withContext,
+    getSeedMode: () => seedMode,
+    getCheckedTurnIds: () => checkedTurnIds,
+    setContextState: ({ withContext: wc, seedMode: sm }) => {
+      setWithContext(wc);
+      setSeedMode(sm);
+    },
+    transport: distillTransport,
+  });
+  useEffect(() => {
+    setUserPromptForSeed(distill.userAuthoredPrefix);
+  }, [distill.userAuthoredPrefix]);
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
   const [designateComment, setDesignateComment] = useState('');
@@ -225,7 +278,10 @@ export default function RaceSetup(): JSX.Element | null {
   // 打开时从「设置 → 赛马」预填各角色默认（空模型/空档位由下方
   // 补默认 effect 接管 → 引擎设置默认 → 目录默认 → 可选最高档），C 开关也跟设置。
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setDistillProbeReady(false);
+      return;
+    }
     setSeedEditorKey((k) => k + 1);
     const mergedPrefill = setupPrefill
       ? setupPrefill
@@ -239,6 +295,7 @@ export default function RaceSetup(): JSX.Element | null {
           }
         : null;
     launch.resetFromPrefill(mergedPrefill);
+    setDistillProbeReady(true);
     setSourcePlanExpanded(false);
     const nextIncludeC = cloneSource ? cloneSource.includeC : (raceDefaults?.enableRacerC ?? false);
     const nextPreJudgeMode = cloneSource ? cloneSource.preJudgeMode : (raceDefaults?.defaultPreJudgeMode ?? 'off');
@@ -252,7 +309,10 @@ export default function RaceSetup(): JSX.Element | null {
         ? sanitizeRaceMaxRepairRounds(cloneSource.maxRepairRounds)
         : sanitizeRaceMaxRepairRounds(raceDefaults?.defaultMaxRepairRounds),
     );
-    if (cloneSource) setPrompt('');
+    if (cloneSource) {
+      setPrompt('');
+      setUserPromptForSeed('');
+    }
     // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
     clearAttachments();
     const rs = cloneSource ? cloneSource.roles : (raceDefaults?.roles ?? {});
@@ -455,6 +515,11 @@ export default function RaceSetup(): JSX.Element | null {
             lang,
           )
         : undefined;
+      const baseExtras = launch.buildCreateExtras({ forceConcurrentWrite });
+      const createExtras =
+        distill.inheritedAttachmentTurnIds !== undefined
+          ? { ...baseExtras, inheritedAttachmentTurnIds: [...distill.inheritedAttachmentTurnIds] }
+          : baseExtras;
       await startRace(
         text,
         cwd,
@@ -468,10 +533,11 @@ export default function RaceSetup(): JSX.Element | null {
         contextRecipe,
         launch.showRepairBudgetSection ? maxRepairRounds : 0,
         auditRoleBindings,
-        launch.buildCreateExtras({ forceConcurrentWrite }),
+        createExtras,
       );
       launch.setCwdConflictOpen(false);
       setPrompt('');
+      setUserPromptForSeed('');
       clearAttachments();
     } catch (err) {
       if (isRaceCwdConflictError(err)) {
@@ -590,7 +656,9 @@ export default function RaceSetup(): JSX.Element | null {
             ref={promptInputRef}
             autoFocus
             value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => distill.handlePromptChange(e.target.value)}
+            onCompositionStart={distill.onCompositionStart}
+            onCompositionEnd={(e) => distill.onCompositionEnd(e.currentTarget.value)}
             onPaste={onPaste}
             placeholder={
               launch.mode === 'full'
@@ -622,11 +690,49 @@ export default function RaceSetup(): JSX.Element | null {
             <PromptTextInsertButton
               value={prompt}
               targetRef={promptInputRef}
-              onChange={setPrompt}
+              onChange={distill.handlePromptChange}
               disabled={starting}
               allowManage={false}
             />
           </div>
+          {activeMeta?.id && (
+            <div className="px-3 pb-2">
+              <RaceDistillReceipt
+                status={distill.status}
+                showTrigger={!launch.hasSourcePlan && checkedTurnIds.length > 0}
+                hasPendingOffer={Boolean(distill.pendingOffer)}
+                canUndo={distill.canUndo}
+                confirmRedistillPending={distill.confirmRedistillPending}
+                pendingConfirmCount={distill.pendingConfirmCount}
+                error={distill.error}
+                disabled={starting}
+                onStart={() => void distill.startDistill()}
+                onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
+                onDismissConfirmRedistill={distill.dismissConfirmRedistill}
+                onCancel={() => void distill.cancelDistill()}
+                onUndo={distill.undoDistill}
+                onApplyOffer={distill.applyOffer}
+                onDismissOffer={distill.dismissOffer}
+                onJumpPendingConfirm={
+                  distill.pendingConfirmRange
+                    ? () => {
+                        const range = distill.pendingConfirmRange;
+                        const el = promptInputRef.current;
+                        if (!range || !el) return;
+                        el.focus();
+                        try {
+                          el.setSelectionRange(range.start, range.end);
+                          const ratio = range.start / Math.max(1, el.value.length);
+                          el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
+                        } catch {
+                          /* ignore */
+                        }
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          )}
           {launch.showSourcePlanInput && (
             <div className="mb-2.5 space-y-1.5 px-3">
               {launch.hasSourcePlan && (
@@ -674,7 +780,10 @@ export default function RaceSetup(): JSX.Element | null {
               {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
                 <button
                   type="button"
-                  onClick={() => setPrompt(cloneSource.prompt)}
+                  onClick={() => {
+                    distill.invalidateAnchor();
+                    setPrompt(cloneSource.prompt);
+                  }}
                   className="inline-flex items-center gap-1 rounded-full bg-bg-panel/85 px-2.5 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                 >
                   <CopyPlus size={11} />

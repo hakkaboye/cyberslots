@@ -23,6 +23,7 @@ import {
   type ArchiveDeleteFlowSnapshot,
   type ArchiveDeleteFlowStatus,
 } from '@shared/archiveDeleteFlow';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import type { SessionMeta } from '@shared/types';
 import { AppCodedError } from './appResult';
 import type { SessionQueryPort } from './sessionPort';
@@ -53,7 +54,7 @@ export interface ArchiveDeleteFlowStartInput {
 type FlowListener = (status: ArchiveDeleteFlowStatus) => void;
 
 function isDeletableArchived(meta: SessionMeta | undefined): meta is SessionMeta {
-  return !!meta && meta.archived === true && !meta.sidechat && !meta.raceId;
+  return !!meta && meta.archived === true && !meta.sidechat && !meta.raceId && !isHiddenDerivedSession(meta);
 }
 
 export class ArchiveDeleteFlowService {

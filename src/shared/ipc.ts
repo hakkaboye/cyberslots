@@ -494,6 +494,9 @@ export const IPC = {
   raceSendSteering: 'race:send-steering',
   raceCancelSteering: 'race:cancel-steering',
   raceDismissSteering: 'race:dismiss-steering',
+  raceDistillStart: 'race:distill-start',
+  raceDistillCancel: 'race:distill-cancel',
+  raceDistillGet: 'race:distill-get',
   // 受管浏览器（browser use 工具服务层；settings.browserUse 开关控制）
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
@@ -645,6 +648,7 @@ export const IPC = {
   sessionRaceResultPatched: 'session:race-result-patched',
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
+  raceDistillEvent: 'race:distill-event',
   compatAudit: 'compat:audit',
   // 主进程 → 渲染层单向推送（渲染层不回调）
   notificationCenterPush: 'notification:center-push',
@@ -3020,6 +3024,14 @@ export interface CyberSlotsApi {
   raceDismissSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<boolean>;
   /** 订阅赛马阶段/角色/融合方案/审计等编排事件（main → renderer）。 */
   onRaceEvent(listener: (e: RaceEventEnvelope) => void): () => void;
+  /** 通道 A：发起异步需求提炼（同宿主单飞）。 */
+  raceDistillStart(req: import('./raceDistill').RaceDistillStartRequest): Promise<{ taskId: string }>;
+  /** 通道 A：取消在途需求提炼。 */
+  raceDistillCancel(hostSessionId: string, taskId?: string): Promise<{ cancelled: boolean }>;
+  /** 通道 A：查询宿主会话当前/最近一次需求提炼快照。 */
+  raceDistillGet(hostSessionId: string): Promise<import('./raceDistill').RaceDistillJobSnapshot | null>;
+  /** 订阅通道 A 需求提炼状态事件（main → renderer）。 */
+  onRaceDistillEvent(listener: (e: import('./raceDistill').RaceDistillEvent) => void): () => void;
   /** 渲染进程日志批量上报（fire-and-forget；主进程落 renderer-*.jsonl）。 */
   logWrite(entries: RendererLogPayload[]): void;
   /** 日志目录绝对路径（设置页展示）。 */

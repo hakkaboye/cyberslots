@@ -11,6 +11,7 @@ import {
   type TurnFileDiffResult,
 } from '@shared/turnChanges';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { isAbsolutePath } from '../../util/pathFlavor';
 import { isPathWithinPhysical } from '../../util/pathIdentity';
 import type { ChangeTracker } from '../changeTracker';
@@ -30,9 +31,7 @@ function isTurnChangesEligible(meta: SessionMeta | undefined): meta is SessionMe
     meta &&
       meta.chatMode === 'work' &&
       !meta.sidechat &&
-      !meta.raceId &&
-      meta.derivedKind !== 'xagent' &&
-      meta.derivedKind !== 'raceRole' &&
+      !isHiddenDerivedSession(meta) &&
       meta.cwd,
   );
 }

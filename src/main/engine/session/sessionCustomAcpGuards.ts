@@ -12,6 +12,7 @@ import {
   type AdminCustomAcpProfile,
 } from '@shared/customAcp';
 import { isCustomAcpEngine } from '@shared/engines';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { inheritPermissionMode } from '@shared/permissionModes';
 import type { SessionCreateRequest } from '@shared/ipc';
 import {
@@ -61,7 +62,7 @@ export function copyNativeForkUsageBaseline(
 /** 创建会话前的自定义 ACP 守卫（禁赛马 / 禁 XAgent / 禁 Worktree / 校验配置处于 active）。 */
 export function resolveCustomAcpProfileForCreate(req: SessionCreateRequest): AdminCustomAcpProfile | undefined {
   if (!isCustomAcpEngine(req.engine)) return undefined;
-  if (req.raceId || req.derivedKind === 'xagent') {
+  if (isHiddenDerivedSession(req)) {
     throw new Error(
       L(
         '自定义 ACP 引擎暂不支持赛马或跨引擎子代理。',

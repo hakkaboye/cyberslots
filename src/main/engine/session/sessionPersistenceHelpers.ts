@@ -694,7 +694,7 @@ export class SessionPersistenceCoordinator {
     const sorted = (
       scope
         ? allMetas.filter((meta) => scope.has(meta.id))
-        : allMetas.filter((meta) => meta.derivedKind !== 'xagent')
+        : allMetas.filter((meta) => meta.derivedKind !== 'xagent' && meta.derivedKind !== 'specDistill')
     ).sort(
       (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
     );

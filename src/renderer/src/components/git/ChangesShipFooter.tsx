@@ -7,6 +7,7 @@ import { AlertTriangle, GitCommitHorizontal, RefreshCw, Upload, X } from 'lucide
 
 import { deriveChangesFooterState } from '@shared/gitShip';
 import type { SessionChangeEntry } from '@shared/ipc';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import {
   refreshSessionGitStatus,
   serializeGitWorktreeKey,
@@ -37,8 +38,7 @@ export function ChangesShipFooter({
       !archived &&
       !meta.archived &&
       !meta.sidechat &&
-      !meta.raceId &&
-      meta.derivedKind !== 'xagent',
+      !isHiddenDerivedSession(meta),
   );
   const worktreeKey = serializeGitWorktreeKey(meta?.worktree);
 

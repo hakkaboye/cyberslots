@@ -10,6 +10,7 @@ import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, OpencodeCatalog, OpencodeIntegrationsSnapshot, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotation, WebAnnotationEvent, WebBookmarkSnapshot, WebDebugEvent, WebDownloadEvent, WebPasswordSaveAsk, WebPermissionAsk, WebPopupBookmarkAction, WebPopupZoomState, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
+import type { RaceDistillEvent } from '@shared/raceDistill';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AdminCustomAcpStoreSnapshot } from '@shared/customAcp';
 import type { AppUpdateState } from '@shared/appUpdate';
@@ -803,6 +804,14 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, envelope: RaceEventEnvelope): void => listener(envelope);
     ipcRenderer.on(IPC.raceEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.raceEvent, wrapped);
+  },
+  raceDistillStart: (req) => ipcRenderer.invoke(IPC.raceDistillStart, req),
+  raceDistillCancel: (hostSessionId, taskId) => ipcRenderer.invoke(IPC.raceDistillCancel, hostSessionId, taskId),
+  raceDistillGet: (hostSessionId) => ipcRenderer.invoke(IPC.raceDistillGet, hostSessionId),
+  onRaceDistillEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, ev: RaceDistillEvent): void => listener(ev);
+    ipcRenderer.on(IPC.raceDistillEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.raceDistillEvent, wrapped);
   },
   // --- 应用内通知中心 ---
   notificationList: () => ipcRenderer.invoke(IPC.notificationList),

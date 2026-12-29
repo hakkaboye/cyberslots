@@ -9,6 +9,7 @@ import type { ArchiveDeleteFlowStatus } from './archiveDeleteFlow';
 import type { AntigravityAccountPoolSnapshot } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
+import type { RaceDistillEvent } from './raceDistill';
 import type { CronRun } from './domain/session';
 import type {
   PendingApproval,
@@ -56,6 +57,7 @@ export interface RemoteEventMap {
   'device.revoked': Record<string, never>;
   'notification.updated': { items: RemoteNotificationItem[] };
   'race.updated': RemoteRaceUpdatedEvent;
+  'race.distill': RaceDistillEvent;
   'screencast.frame': RemoteScreencastFrame;
   'screencast.state': RemoteScreencastState;
   'session.changesInvalidated': { sessionId: string };
@@ -262,6 +264,15 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     backpressure: 'reliable-ordered',
     maxPayloadTier: 'standard',
     replay: { kind: 'entity-latest', keyFields: ['raceId'] },
+  },
+  'race.distill': {
+    method: 'race.distill',
+    delivery: 'broadcast',
+    payloadKind: 'entity',
+    consumer: 'store',
+    backpressure: 'reliable-ordered',
+    maxPayloadTier: 'standard',
+    replay: { kind: 'entity-latest', keyFields: ['hostSessionId', 'taskId'] },
   },
   'screencast.frame': {
     method: 'screencast.frame',

@@ -320,23 +320,44 @@ export async function executeJournalFlushTask(deps: {
   }
 }
 
-export function canFlushJournalNow(st: FlushJournalRunnerState): boolean {
+export function canFlushJournalNow(st: FlushJournalRunnerState, isEphemeral = false): boolean {
+  if (isEphemeral) return false;
   return (st.pendingOps.length > 0 || st.journalResetPending) && !st.snapInFlight;
 }
 
-export function canEvictCleanly(st: {
-  dirty: boolean;
-  snapInFlight: boolean;
-  journalFlushInFlight: boolean;
-  activeWrites: number;
-}): boolean {
+export function canEvictCleanly(
+  st: {
+    dirty: boolean;
+    snapInFlight: boolean;
+    journalFlushInFlight: boolean;
+    activeWrites: number;
+  },
+  isEphemeral = false,
+): boolean {
+  if (isEphemeral) return true;
   return !st.dirty && !st.snapInFlight && !st.journalFlushInFlight && st.activeWrites === 0;
 }
 
-export function shouldArmJournalFlushTimer(st: {
-  flushTimer?: ReturnType<typeof setTimeout> | undefined;
-  journalResetPending: boolean;
-}): boolean {
+export function shouldQueueJournalOps(ops: readonly unknown[], isEphemeral = false): boolean {
+  return !isEphemeral && ops.length > 0;
+}
+
+export function invalidateMetaIndexIfPersistent(
+  metaIndex: MessageMetaIndexStore | undefined,
+  sessionId: string,
+  isEphemeral = false,
+): void {
+  if (!isEphemeral && metaIndex) metaIndex.invalidate(sessionId);
+}
+
+export function shouldArmJournalFlushTimer(
+  st: {
+    flushTimer?: ReturnType<typeof setTimeout> | undefined;
+    journalResetPending: boolean;
+  },
+  isEphemeral = false,
+): boolean {
+  if (isEphemeral) return false;
   return !st.flushTimer && !st.journalResetPending;
 }
 

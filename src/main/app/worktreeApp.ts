@@ -31,6 +31,7 @@ import type {
   WorktreeQuickCommitResult,
 } from '@shared/ipc';
 import { isRemoteVisible } from '@shared/remote';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { AppSettings, SessionMeta } from '@shared/types';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import { log } from '../log/logger';
@@ -104,9 +105,9 @@ export class WorktreeAppService {
     return meta;
   }
 
-  /** 远端只读 sidechat 的 worktree 写控制面统一拒绝（4030 / sidechat-guard）。 */
+  /** 远端只读 sidechat / 只读派生会话的 worktree 写控制面统一拒绝（4030 / sidechat-guard）。 */
   private assertSidechatWritable(meta: SessionMeta | undefined, action = 'worktree'): void {
-    if (meta?.sidechat) {
+    if (meta && !sessionPolicyFor(meta).allowWriteControlOps) {
       throw new AppCodedError('sidechat-guard', 'Read-only Sidechat does not allow worktree operations', { action });
     }
   }

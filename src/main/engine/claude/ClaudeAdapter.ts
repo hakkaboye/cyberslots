@@ -785,7 +785,7 @@ export class ClaudeAdapter
     if (model) args.push('--model', model);
     if (this.readOnly) {
       args.push('--permission-mode', 'default');
-      args.push('--tools', CLAUDE_READONLY_ALLOWED_TOOLS.join(','));
+      args.push('--tools', this.opts.toolAccess === 'none' ? '' : CLAUDE_READONLY_ALLOWED_TOOLS.join(','));
       args.push('--disallowedTools', ...CLAUDE_READONLY_DISALLOWED_TOOLS);
       args.push('--strict-mcp-config');
     } else {
@@ -795,9 +795,10 @@ export class ClaudeAdapter
     const spawnEffort = claudeSpawnEffortLevel(this.goalRuntime.effort);
     if (spawnEffort) args.push('--effort', spawnEffort);
     if (this.opts.mcpConfigPath && !this.readOnly) args.push('--mcp-config', this.opts.mcpConfigPath);
-    const systemPrompt = this.readOnly
-      ? [readOnlySystemInstruction(), this.opts.systemPrompt?.trim()].filter(Boolean).join('\n\n')
-      : this.opts.systemPrompt;
+    const systemPrompt =
+      this.readOnly && (this.opts.readOnlyPromptProfile ?? 'sidechat') === 'sidechat'
+        ? [readOnlySystemInstruction(), this.opts.systemPrompt?.trim()].filter(Boolean).join('\n\n')
+        : this.opts.systemPrompt;
     if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
     if (this.opts.forkFromSessionId) {
       args.push('--resume', this.opts.forkFromSessionId, '--fork-session');
@@ -1130,14 +1131,19 @@ export class ClaudeAdapter
     this.readOnlyInitMode = init.permissionMode;
     const disallowed = new Set<string>(CLAUDE_READONLY_DISALLOWED_TOOLS);
     const allowed = new Set<string>(CLAUDE_READONLY_ALLOWED_TOOLS);
+    const toolsDisabled = this.opts.toolAccess === 'none';
     const tools = Array.isArray(init.tools) ? init.tools : undefined;
     const leaked = (tools ?? []).filter((tool) => disallowed.has(tool));
     const mcpLeaked = (tools ?? []).filter((tool) => /^mcp__/i.test(tool));
-    const notAllowed = (tools ?? []).filter((tool) => !allowed.has(tool) && !disallowed.has(tool) && !/^mcp__/i.test(tool));
+    const notAllowed = toolsDisabled
+      ? (tools ?? []).filter((tool) => !disallowed.has(tool) && !/^mcp__/i.test(tool))
+      : (tools ?? []).filter((tool) => !allowed.has(tool) && !disallowed.has(tool) && !/^mcp__/i.test(tool));
     if (tools === undefined) this.readOnlyInitViolation = 'init-tools-missing';
     else if (mcpLeaked.length > 0) this.readOnlyInitViolation = 'mcp-tools-present';
     else if (leaked.length > 0) this.readOnlyInitViolation = 'disallowed-tools-present';
-    else if (notAllowed.length > 0) this.readOnlyInitViolation = 'tools-outside-allowlist';
+    else if (notAllowed.length > 0) {
+      this.readOnlyInitViolation = toolsDisabled ? 'tools-present-when-disabled' : 'tools-outside-allowlist';
+    }
     if (init.permissionMode === undefined) {
       this.readOnlyInitViolation = this.readOnlyInitViolation ?? 'init-permission-mode-missing';
     }
@@ -1163,7 +1169,7 @@ export class ClaudeAdapter
     });
   }
 
-  async assertReadOnlyEnforced(): Promise<{ enforcement: 'native-tool-fence'; active: boolean; toolMode?: 'read-only-tools'; detail?: string }> {
+  async assertReadOnlyEnforced(): Promise<{ enforcement: 'native-tool-fence'; active: boolean; toolMode?: 'read-only-tools' | 'tools-disabled'; detail?: string }> {
     if (!this.readOnly) {
       return { enforcement: 'native-tool-fence', active: false, detail: 'not-read-only' };
     }
@@ -1174,9 +1180,11 @@ export class ClaudeAdapter
     const hasDisallow = args.includes('--disallowedTools');
     const toolsIdx = args.indexOf('--tools');
     const toolsArg = toolsIdx >= 0 ? (args[toolsIdx + 1] ?? '') : '';
-    const toolsAllowlisted =
-      toolsArg.length > 0 &&
-      toolsArg.split(',').every((name) => (CLAUDE_READONLY_ALLOWED_TOOLS as readonly string[]).includes(name.trim()));
+    const toolsDisabled = this.opts.toolAccess === 'none';
+    const toolsAllowlisted = toolsDisabled
+      ? toolsIdx >= 0 && toolsArg === ''
+      : toolsArg.length > 0 &&
+        toolsArg.split(',').every((name) => (CLAUDE_READONLY_ALLOWED_TOOLS as readonly string[]).includes(name.trim()));
     const defaultMode = args.some((a, i) => a === '--permission-mode' && args[i + 1] === 'default');
     const noSkip = !args.includes('--allow-dangerously-skip-permissions');
     const mcpFree = !args.includes('--mcp-config') && args.includes('--strict-mcp-config');
@@ -1185,7 +1193,7 @@ export class ClaudeAdapter
     return {
       enforcement: 'native-tool-fence',
       active,
-      toolMode: 'read-only-tools',
+      toolMode: toolsDisabled ? 'tools-disabled' : 'read-only-tools',
       ...(active
         ? {}
         : {

@@ -763,24 +763,26 @@ export class OmpAdapter
     await this.runtimeSync.setPlanMode(active);
   }
 
-  async assertReadOnlyEnforced(): Promise<{ enforcement: 'native-tool-fence'; active: boolean; toolMode?: 'read-only-tools'; detail?: string }> {
+  async assertReadOnlyEnforced(): Promise<{ enforcement: 'native-tool-fence'; active: boolean; toolMode?: 'read-only-tools' | 'tools-disabled'; detail?: string }> {
     if (!this.readOnly) return { enforcement: 'native-tool-fence', active: false, detail: 'not-read-only' };
+    const toolsDisabled = this.opts.toolAccess === 'none';
+    const toolMode = toolsDisabled ? 'tools-disabled' : 'read-only-tools';
     if (!this.transport || this.disposed) return { enforcement: 'native-tool-fence', active: false, detail: 'not-live' };
     if (this.readOnlySettlementFailed) {
-      return { enforcement: 'native-tool-fence', active: false, toolMode: 'read-only-tools', detail: 'interaction-settlement-failed' };
+      return { enforcement: 'native-tool-fence', active: false, toolMode, detail: 'interaction-settlement-failed' };
     }
     if (this.readOnlyDriftSeen) {
       return {
         enforcement: 'native-tool-fence',
         active: false,
-        toolMode: 'read-only-tools',
+        toolMode,
         detail: this.readOnlyDriftReason ?? 'tools-drift',
       };
     }
     // 每次断言前重新读取权威工具面（get_state.dumpTools），不得复用启动缓存。
     const tools = await this.runtimeSync.refreshReadOnlyToolFace();
-    if (!tools) return { enforcement: 'native-tool-fence', active: false, toolMode: 'read-only-tools', detail: 'tools-unverified' };
-    const denied = tools.filter((name) => !isReadOnlyToolName(name));
+    if (!tools) return { enforcement: 'native-tool-fence', active: false, toolMode, detail: 'tools-unverified' };
+    const denied = toolsDisabled ? tools : tools.filter((name) => !isReadOnlyToolName(name));
     const args = buildOmpArgs(this.spawnOptions());
     const hasNoTools = args.includes('--no-tools');
     const hasAlwaysAsk = args.some((a, i) => a === '--approval-mode' && args[i + 1] === 'always-ask');
@@ -798,10 +800,10 @@ export class OmpAdapter
         });
         void this.cancel().catch(() => undefined);
       }
-      return { enforcement: 'native-tool-fence', active: false, toolMode: 'read-only-tools', detail };
+      return { enforcement: 'native-tool-fence', active: false, toolMode, detail };
     }
     this.readOnlyArmed = true;
-    return { enforcement: 'native-tool-fence', active: true, toolMode: 'read-only-tools' };
+    return { enforcement: 'native-tool-fence', active: true, toolMode };
   }
 
   private failReadOnlyInteractionSettlement(): void {

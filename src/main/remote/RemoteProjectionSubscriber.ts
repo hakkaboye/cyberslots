@@ -7,7 +7,7 @@
  *  - WebSocket 增量补丁清空字段一律写显式 `null`（防 BP-REMOTE-002 吞键）。
  */
 import { projectQueuedAttachments } from '@shared/mobileAttachmentPolicy';
-import { isRemoteEventVisible, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteRaceUpdatedEvent } from '@shared/remote';
+import { isRemoteEventVisible, isRemoteVisible, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteRaceUpdatedEvent } from '@shared/remote';
 import { toRemoteSelectionRefs } from '@shared/selectionChips';
 import type { AppSettings, QueuedMessage, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from '../app/domainEventBus';
@@ -195,6 +195,14 @@ export function attachRemoteProjectionSubscriber(
         ? { ...(wirePayload as Partial<RemoteRaceUpdatedEvent>), raceId }
         : { raceId, event };
       remote.push('race.updated', payload);
+    }),
+    bus.on('race.distill', ({ event }) => {
+      const remote = deps.getRemote();
+      if (!remote) return;
+      const meta = deps.sessions.metaOf(event.hostSessionId);
+      if (meta && isRemoteVisible(meta)) {
+        remote.push('race.distill', event);
+      }
     }),
     bus.on('xagent.changed', ({ parentSessionId, tasks }) => {
       const remote = deps.getRemote();

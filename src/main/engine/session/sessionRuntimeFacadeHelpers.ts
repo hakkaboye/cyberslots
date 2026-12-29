@@ -1,5 +1,6 @@
 import { existsSync, statSync } from 'node:fs';
 import { capabilityOf } from '@shared/engineCapabilities';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { IPC } from '@shared/ipc';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { AppSettings, EngineEvent, EngineId, QueuedMessage, SessionMeta } from '@shared/types';
@@ -258,14 +259,15 @@ export async function writeSessionsAtomicallyStrict(
   metas: SessionMeta[],
   contextSeeds?: ContextSeedStore,
 ): Promise<void> {
+  const persistedMetas = metas.filter((m) => !sessionPolicyFor(m).ephemeral);
   try {
     if (contextSeeds) {
-      await contextSeeds.persistSessions(metaFile, metas);
+      await contextSeeds.persistSessions(metaFile, persistedMetas);
     } else {
-      await writeJsonAtomic(metaFile, metas);
+      await writeJsonAtomic(metaFile, persistedMetas);
     }
   } catch (err) {
-    log.error('session', 'persist sessions.json failed', { count: metas.length }, err);
+    log.error('session', 'persist sessions.json failed', { count: persistedMetas.length }, err);
     throw err;
   }
 }

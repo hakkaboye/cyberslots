@@ -22,6 +22,7 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { timeAgoLong } from '@shared/format';
 import { buildSearchNavItems, isSearchGroupFoldable, type SearchNavItem } from '@shared/searchModel';
 import { useSessionSearchController } from '@shared-ui/hooks/useSessionSearchController';
@@ -152,7 +153,7 @@ export default function GlobalSearchDialog({
   //（候选里已滤掉 sidechat/赛马角色，但它们作为不可见子孙仍参与冒泡，
   // 与侧栏/总控台同口径）；展示只取前 5 条普通会话。
   const recentSessions = useMemo(() => {
-    const candidates = sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat && s.derivedKind !== 'xagent');
+    const candidates = sessions.filter((s) => !s.archived && !s.sidechat && !isHiddenDerivedSession(s));
     const familyTimes = computeFamilyTimestamps(
       withDerivedFamilyNodes(sessions, xagentSignals, '__xagent__'),
     );

@@ -198,6 +198,8 @@ export const CLAUDE_PLUGIN: MainEnginePlugin<'claude'> = {
         extraDirs: extraRoots,
         unattended: sessionPolicyFor(meta).unattended,
         readOnly,
+        toolAccess: ctx.toolAccess,
+        readOnlyPromptProfile: ctx.readOnlyPromptProfile,
         subagentRoles: readOnly ? [] : subagentDefs,
         builtinAgentSwitches: settings.builtinAgentSwitches,
         builtinAgentTakeovers: settings.builtinAgentTakeovers,

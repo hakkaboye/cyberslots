@@ -27,6 +27,7 @@
 
 import { existsSync, mkdirSync } from 'node:fs';
 
+import type { SessionReadOnlyPromptProfile, SessionToolAccess } from '@shared/sessionPolicy';
 import type { PermissionMode } from '@shared/types';
 import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
@@ -158,6 +159,8 @@ export interface PiAdapterOptions {
   unattended?: boolean;
   /** 只读 sidechat：读白名单 / 版本不足回落全关工具。 */
   readOnly?: boolean;
+  toolAccess?: SessionToolAccess;
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   /** 只读实际工具面握手超时（测试注入；缺省 4000ms）。 */
   readOnlyToolFaceTimeoutMs?: number;
   turnTimeoutMin: number;
@@ -334,7 +337,12 @@ export class PiAdapter
     const cliVersion = probe(this.opts.cliPath);
     assertPiProtocolVersion(cliVersion);
     if (this.readOnly) {
-      this.readOnlyToolMode = supportsPiReadOnlyToolAllowlist(cliVersion) ? 'read-only-tools' : 'tools-disabled';
+      this.readOnlyToolMode =
+        this.opts.toolAccess === 'none'
+          ? 'tools-disabled'
+          : supportsPiReadOnlyToolAllowlist(cliVersion)
+            ? 'read-only-tools'
+            : 'tools-disabled';
     }
 
     const resumePath = this.opts.resumeSessionId?.trim();
@@ -1362,7 +1370,13 @@ export class PiAdapter
       ...(this.opts.systemPrompt === undefined ? {} : { systemPrompt: this.opts.systemPrompt }),
       ...(resumePath === undefined ? {} : { resumePath }),
       ...(forkFrom === undefined ? {} : { forkFrom }),
-      ...(this.readOnly ? { readOnly: true, readOnlyToolMode: this.readOnlyToolMode } : {}),
+      ...(this.readOnly
+        ? {
+            readOnly: true,
+            readOnlyToolMode: this.readOnlyToolMode,
+            ...(this.opts.readOnlyPromptProfile !== undefined ? { readOnlyPromptProfile: this.opts.readOnlyPromptProfile } : {}),
+          }
+        : {}),
     });
   }
 

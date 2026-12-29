@@ -10,6 +10,7 @@
  *   · `piToolStartContent`：开卡正文。execute 只认 `command`；edit 优先 diff 三件套，
  *     其次「写入内容 + path」；两者不全时**宁可不给正文**，不拼半截。
  */
+import type { SessionReadOnlyPromptProfile } from '@shared/sessionPolicy';
 import type { buildToolCard } from '../toolCard';
 import { PI_READONLY_TOOLS, readOnlySystemInstruction } from '../readOnlyPolicy';
 import { piToolDiff, piToolWriteContent } from './piProtocol';
@@ -26,6 +27,7 @@ export interface PiLaunchArgsInput {
   /** 只读 sidechat：本机 CLI 已实证支持读白名单时用 read-only-tools，否则回落全关工具。 */
   readOnly?: boolean;
   readOnlyToolMode?: 'read-only-tools' | 'tools-disabled';
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
 }
 
 /** 经实机探针核验支持 `--tools` 读白名单的最低 Pi CLI 版本（1.10.0 已实证）。 */
@@ -61,9 +63,10 @@ export function buildPiLaunchArgs(input: PiLaunchArgsInput): string[] {
     }
     args.push('--no-mcp', '--no-extensions', '--no-skills');
   }
-  const systemPrompt = input.readOnly
-    ? [readOnlySystemInstruction(), input.systemPrompt?.trim()].filter(Boolean).join('\n\n')
-    : input.systemPrompt;
+  const systemPrompt =
+    input.readOnly && (input.readOnlyPromptProfile ?? 'sidechat') === 'sidechat'
+      ? [readOnlySystemInstruction(), input.systemPrompt?.trim()].filter(Boolean).join('\n\n')
+      : input.systemPrompt;
   if (systemPrompt?.trim()) args.push('--append-system-prompt', systemPrompt);
   return args;
 }

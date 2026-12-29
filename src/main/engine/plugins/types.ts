@@ -2,6 +2,7 @@
  * MainEnginePlugin — 主进程引擎插件的统一接口契约（仅 type，零运行时依赖）。
  */
 
+import type { SessionReadOnlyPromptProfile, SessionToolAccess } from '@shared/sessionPolicy';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId } from '@shared/antigravity';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
@@ -66,8 +67,12 @@ export interface EngineAdapterBuildContext {
   quietResumeFallback?: boolean;
   startupFacts?: MessageStartupFacts;
   extraRoots: string[];
-  /** 只读 sidechat 构造期冻结（策略真源 sessionPolicyFor，运行期不可放宽）。 */
+  /** 只读 sidechat / specDistill 构造期冻结（策略真源 sessionPolicyFor，运行期不可放宽）。 */
   readonly readOnly: boolean;
+  /** 工具面能力档（缺省由 readOnly 推导：readOnly ? 'read-only' : 'full'）。 */
+  readonly toolAccess?: SessionToolAccess;
+  /** 只读系统提示注入画像（仅 'sidechat' 注入 READONLY_SYSTEM_INSTRUCTION）。 */
+  readonly readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   builtinMcp: CollectedBuiltinMcp;
   mcpEntries: McpServerEntry[];
   runtimeWire?: RuntimeWireRecorder;

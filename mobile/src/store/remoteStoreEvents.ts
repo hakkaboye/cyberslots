@@ -14,6 +14,8 @@ import { sanitizeSessionLinkDraftItems, type SessionLinkDraftItem } from '@share
 import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { handleSessionLinkPushEvent, reconcileMobileSessionLinkSettings } from './sessionLinkEvents';
+import { emitRaceDistillEvent } from './distillEventBus';
+import type { RaceDistillEvent } from '@shared/raceDistill';
 import { useMobilePromptsStore } from './promptsStore';
 
 import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
@@ -456,6 +458,10 @@ export function applyRemoteStoreEvent(
       } else if (res.refetchAll) {
         void get().refreshRaces();
       }
+      break;
+    }
+    case 'race.distill': {
+      emitRaceDistillEvent(p as unknown as RaceDistillEvent);
       break;
     }
     case 'archive.deleteFlow': {

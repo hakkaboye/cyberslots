@@ -9,6 +9,7 @@
  *  - 子代理卡去重签名（`subagentCardSig`）。
  */
 
+import type { SessionReadOnlyPromptProfile, SessionToolAccess } from '@shared/sessionPolicy';
 import { OMP_READONLY_TOOLS, readOnlySystemInstruction } from '../readOnlyPolicy';
 import { existsSync } from 'node:fs';
 
@@ -235,6 +236,10 @@ export interface OmpAdapterOptions {
   unattended?: boolean;
   /** 只读 sidechat：构造期冻结 `--no-tools --tools=... --approval-mode always-ask`。 */
   readOnly?: boolean;
+  /** 工具面能力档（'none' 仅传 --no-tools 省略 --tools 白名单，供 specDistill 隔离）。 */
+  toolAccess?: SessionToolAccess;
+  /** 只读系统指令注入画像（默认 'sidechat'；'none' 不注入 READONLY_SYSTEM_INSTRUCTION）。 */
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   /** 宿主工具（MCP server）清单。 */
   hostMcpServers?: HostMcpServerSpec[];
   createTransport?: OmpTransportFactory;
@@ -268,7 +273,7 @@ export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
     args.push(
       '--mode', 'rpc-ui',
       '--no-tools',
-      `--tools=${OMP_READONLY_TOOLS.join(',')}`,
+      ...(opts.toolAccess === 'none' ? [] : [`--tools=${OMP_READONLY_TOOLS.join(',')}`]),
       '--approval-mode', 'always-ask',
       '--no-extensions',
     );
@@ -280,9 +285,10 @@ export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
   if (opts.sessionDir) args.push('--session-dir', opts.sessionDir);
   if (resumeSessionFileExists(opts.resumeSessionId)) args.push('--session', opts.resumeSessionId!);
   for (const dir of opts.extraDirs ?? []) args.push('--add-dir', dir);
-  const systemPrompt = opts.readOnly
-    ? [readOnlySystemInstruction(), opts.systemPrompt?.trim()].filter(Boolean).join('\n\n')
-    : opts.systemPrompt;
+  const systemPrompt =
+    opts.readOnly && (opts.readOnlyPromptProfile ?? 'sidechat') === 'sidechat'
+      ? [readOnlySystemInstruction(), opts.systemPrompt?.trim()].filter(Boolean).join('\n\n')
+      : opts.systemPrompt;
   if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
   return args;
 }

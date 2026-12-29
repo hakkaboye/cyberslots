@@ -28,6 +28,7 @@
  *     内可执行任意 JS（含 fetch）——这是「白名单包含 MCP 工具」的必要取舍。
  */
 
+import type { SessionToolAccess } from '@shared/sessionPolicy';
 import type { SubagentRole } from '@shared/types';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { log } from '../../log/logger';
@@ -300,10 +301,18 @@ export function buildOpencodeSubagentConfig(roles: readonly SubagentRole[]): Ope
  * 只读 sidechat 的会话级 v2 permissions 规则集（deny * 打底 + 仅纯读动作 allow）。
  * 保留 `.env` 读守卫（ask）与额外根/引擎内部目录的只读 external_directory 放行。
  */
+export function opencodeReadOnlyToolMode(toolAccess?: SessionToolAccess): 'read-only-tools' | 'tools-disabled' {
+  return toolAccess === 'none' ? 'tools-disabled' : 'read-only-tools';
+}
+
 export function buildOpencodeReadOnlyRules(
   extraDirs: readonly string[] = [],
   internalDirRules: readonly OpencodePermissionRule[] = [],
+  toolAccess?: SessionToolAccess,
 ): OpencodePermissionRule[] {
+  if (toolAccess === 'none') {
+    return [{ action: '*', resource: '*', effect: 'deny' }];
+  }
   const rules: OpencodePermissionRule[] = [
     { action: '*', resource: '*', effect: 'deny' },
     { action: 'read', resource: '*', effect: 'allow' },

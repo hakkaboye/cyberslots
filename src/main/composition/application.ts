@@ -50,6 +50,8 @@ export interface ApplicationDeps extends Omit<UpdateSettingsDeps, 'sessions'>, O
   trust?: RaceControlAppDeps['trust'];
   /** V1 共享单例 sidecar bundle 存储端口（与 RaceManager 同实例）。 */
   stagedStore?: RaceControlAppDeps['stagedStore'];
+  /** V2 通道 A 异步需求提炼端口（与 SpecDistillService 同实例）。 */
+  distill?: RaceControlAppDeps['distill'];
   sessionLink?: SessionLinkAppDeps['sessionLink'];
   prompts?: PromptAppDeps['prompts'];
 }
@@ -144,6 +146,7 @@ export function createApplicationServices(deps: ApplicationDeps): ApplicationSer
     trust: deps.trust,
     sessions: deps.sessions,
     stagedStore: deps.stagedStore,
+    distill: deps.distill,
     ...(canHandoff
       ? {
           handoff: {

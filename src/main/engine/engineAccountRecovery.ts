@@ -14,6 +14,11 @@ import { createAntigravitySessionRecovery } from './antigravity/antigravitySessi
 
 export type SessionAccountRecovery = AntigravityRecovery;
 export type { AntigravityActiveSessionHint };
+export type {
+  AntigravityHandoverSeedOptions,
+  AntigravityPromptDispatchKind,
+  AntigravityRecoveryOrigin,
+} from './antigravity/antigravityRecovery';
 export { isAntigravityModelUnavailableError } from './antigravity/antigravityTurnError';
 
 export interface SessionAccountRecoveryDeps {

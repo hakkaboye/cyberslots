@@ -256,6 +256,10 @@ export class SessionEventRouter {
     return true;
   }
 
+  private isDesktopHiddenSession(meta: SessionMeta | undefined): boolean {
+    return meta?.derivedKind === 'xagent' || meta?.derivedKind === 'specDistill';
+  }
+
   onEngineEvent(
     sessionId: string,
     event: EngineEvent,
@@ -268,6 +272,18 @@ export class SessionEventRouter {
 
     event = this.host.withSessionTurnId(sessionId, event);
     if (this.host.turnOrdering.dropRetiredEvent(sessionId, event)?.action === 'drop') return;
+    const preLive = this.host.sessions.get(sessionId);
+    if (
+      preLive &&
+      sessionPolicyFor(preLive.meta).autoRejectInteractions &&
+      (event.type === 'permission.request' || event.type === 'permission.resolved')
+    ) {
+      // 严禁同步调 answerPermission（防重入死锁 / OpenCode+Kimi void 吞错盲区）：
+      // 同步屏蔽通知/外发/写盘与 turnInvariants，仅保留 emitLocal 交 SpecDistillService 异步销毁重试。
+      markEventProducerEpoch(event, adapterEpoch ?? preLive.adapterEpoch ?? 0);
+      this.host.emitLocal(sessionId, event);
+      return;
+    }
     if (
       event.type === 'turn.ended' &&
       this.host.sessions.has(sessionId) &&
@@ -474,8 +490,10 @@ export class SessionEventRouter {
     }
     if (event.type === 'turn.ended') {
       this.host.turnOrdering.afterEngineEvent?.(sessionId, event);
-      this.host.messageStore.flush(sessionId);
-      void this.host.messageStore.snapshot(sessionId, { reason: 'turn-end' });
+      if (!s || !sessionPolicyFor(s.meta).ephemeral) {
+        this.host.messageStore.flush(sessionId);
+        void this.host.messageStore.snapshot(sessionId, { reason: 'turn-end' });
+      }
       if (envelope && envelope.resync !== true) {
         const digest =
           typeof this.host.messageStore.digestOfIfResident === 'function'
@@ -910,7 +928,7 @@ export class SessionEventRouter {
       ...(!foldFailed && runtimePatch ? { runtimePatch } : {}),
     };
     const queue = this.host.getBatchQueue();
-    if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+    if (this.isDesktopHiddenSession(this.host.sessions.get(sessionId)?.meta)) {
       this.desktopHiddenEnvelopes.add(envelope);
     }
     queue.push(envelope);
@@ -926,7 +944,7 @@ export class SessionEventRouter {
           ts: Date.now(),
           ...this.sequencer.next(sessionId, 'session'),
         };
-        if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+        if (this.isDesktopHiddenSession(this.host.sessions.get(sessionId)?.meta)) {
           this.desktopHiddenEnvelopes.add(goalEnv);
         }
         queue.push(goalEnv);
@@ -947,7 +965,7 @@ export class SessionEventRouter {
       ...this.sequencer.next(sessionId, 'session'),
       ops: [{ op: 'put', id: message.id, afterId, msg: message }],
     };
-    if (this.host.sessions.get(sessionId)?.meta.derivedKind === 'xagent') {
+    if (this.isDesktopHiddenSession(this.host.sessions.get(sessionId)?.meta)) {
       this.desktopHiddenEnvelopes.add(env);
     }
     this.host.getBatchQueue().push(env);
@@ -995,7 +1013,7 @@ export class SessionEventRouter {
       ...(!resync && rawDigest ? { digest: rawDigest } : {}),
     };
     this.domainEvents.emitEnvelopeBatch([envelope]);
-    const hideFromDesktop = live?.meta.derivedKind === 'xagent';
+    const hideFromDesktop = this.isDesktopHiddenSession(live?.meta);
     const target = this.host.getTarget();
     if (!hideFromDesktop && target && !target.isDestroyed()) {
       try {
@@ -1043,7 +1061,7 @@ export class SessionEventRouter {
     if (batch.length === 0) return;
     // 出口过滤隐藏 XAgent 子会话信封（domainEvents 已收全量）；防桌面端为未入列表的子会话建孤儿 state.ui。
     const visibleBatch = batch.filter(
-      (env) => !this.desktopHiddenEnvelopes.has(env) && this.host.sessions.get(env.sessionId)?.meta.derivedKind !== 'xagent',
+      (env) => !this.desktopHiddenEnvelopes.has(env) && !this.isDesktopHiddenSession(this.host.sessions.get(env.sessionId)?.meta),
     );
     if (visibleBatch.length === 0) return;
     try {

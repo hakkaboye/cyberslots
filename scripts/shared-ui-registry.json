@@ -399,6 +399,21 @@
       },
       "wrapperBudget": { "lines": 24, "statements": 3, "tokens": 120 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "RaceDistillReceipt",
+      "shared": "src/shared-ui/components/RaceDistillReceiptView.tsx",
+      "desktop": "src/renderer/src/components/race/RaceDistillReceipt.tsx",
+      "mobile": "mobile/src/components/MobileRaceDistillReceipt.tsx",
+      "exports": ["RaceDistillReceiptView"],
+      "publicExports": { "RaceDistillReceipt": "RaceDistillReceiptView" },
+      "defaultExport": "RaceDistillReceiptView",
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 15 条 labels",
+        "mobile": "memo 适配器：useT 注入 15 条 labels 并启用 compact 触控高度"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

@@ -3,6 +3,7 @@
  * best-effort：禁免审 + --sandbox + ACP mode:'plan' 底层围栏 + 权限秒拒 + systemPrompt 注入。
  */
 import type { SessionConfigOption } from '@agentclientprotocol/sdk';
+import type { SessionReadOnlyPromptProfile } from '@shared/sessionPolicy';
 import type { PermissionMode } from '@shared/types';
 
 import { L } from '../../i18n';
@@ -50,11 +51,13 @@ export function buildAntigravitySessionParamsFor(input: {
   extraDirs?: string[];
   systemPrompt?: string;
   readOnly: boolean;
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   initializeSystemPrompt: boolean;
 }): AntigravitySessionParams {
-  const systemPrompt = input.readOnly
-    ? [readOnlySystemInstruction(), input.systemPrompt?.trim()].filter(Boolean).join('\n\n')
-    : input.systemPrompt;
+  const systemPrompt =
+    input.readOnly && (input.readOnlyPromptProfile ?? 'sidechat') === 'sidechat'
+      ? [readOnlySystemInstruction(), input.systemPrompt?.trim()].filter(Boolean).join('\n\n')
+      : input.systemPrompt;
   return buildSessionParams(
     {
       cwd: input.cwd,

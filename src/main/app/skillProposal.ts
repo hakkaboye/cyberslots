@@ -18,6 +18,7 @@ import type {
   SlashListRequest,
 } from '@shared/ipc';
 import { isRemoteVisible, type RemoteSlashItem } from '@shared/remote';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AppSettings, SessionMeta, SkillTargetId, SlashCommandInfo, UnifiedMessage } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
@@ -82,7 +83,7 @@ export class SkillProposalAppService {
     }
 
     const meta = this.findMeta(req.sessionId);
-    if (opts?.enforceRemoteVisible && (!meta || meta.archived || meta.derivedKind === 'xagent')) {
+    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
       return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
     if (meta?.raceId) {
@@ -168,7 +169,7 @@ export class SkillProposalAppService {
     }
 
     const meta = this.findMeta(req.sessionId);
-    if (opts?.enforceRemoteVisible && (!meta || meta.archived || meta.derivedKind === 'xagent')) {
+    if (opts?.enforceRemoteVisible && (!meta || meta.archived || isHiddenDerivedSession(meta))) {
       return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
     if (meta?.raceId) {

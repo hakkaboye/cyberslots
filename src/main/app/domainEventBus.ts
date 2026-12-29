@@ -11,6 +11,7 @@
  */
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { RaceEvent } from '@shared/race';
+import type { RaceDistillEvent } from '@shared/raceDistill';
 import type {
   AppSettings,
   EngineEventEnvelope,
@@ -41,6 +42,7 @@ export type MainDomainEvent =
   | { type: 'cron.changed' }
   | { type: 'cron.runsChanged' }
   | { type: 'race.updated'; raceId: string; event: RaceEvent; wirePayload?: Record<string, unknown> }
+  | { type: 'race.distill'; event: RaceDistillEvent }
   | { type: 'xagent.changed'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
   | { type: 'xagent.askReady'; parentSessionId: string; tasks: XAgentTaskPublicView[] }
   | { type: 'sessionLink.changed'; snapshot: SessionLinkUiStateSnapshot }

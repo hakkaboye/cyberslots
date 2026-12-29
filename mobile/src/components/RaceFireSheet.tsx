@@ -40,11 +40,15 @@ import {
   serializeContextSeed,
 } from '@shared/raceSeed';
 import { useRaceSeedController } from '@shared-ui/hooks/useRaceSeedController';
+import { useRaceDistillController, type RaceDistillTransport } from '@shared-ui/hooks/useRaceDistillController';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { useLocale, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
+import { onRaceDistillEvent } from '../store/distillEventBus';
+import { RaceDistillReceipt } from './MobileRaceDistillReceipt';
+import type { RaceDistillJobSnapshot } from '@shared/raceDistill';
 import { addImageFiles, triggerImagePicker } from '../services/images';
 import {
   addDocumentFiles,
@@ -153,6 +157,7 @@ export default function RaceFireSheet({
   const fireRace = useRemoteStore((s) => s.fireRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
+  const connState = useRemoteStore((s) => s.connState);
   const hostCwd = sessions?.find((s) => s.id === sessionId)?.cwd ?? cloneSource?.cwd ?? '';
   const cwdTarget = hostCwd || (cloneSource?.cwdGroupId ? { cwdGroupId: cloneSource.cwdGroupId } : '');
   const raceCandidates: readonly RaceCwdConflictTarget[] =
@@ -172,6 +177,17 @@ export default function RaceFireSheet({
   }, [open, cloneSource, raceFirePrefill, setRaceFireClone, setRaceFirePrefill]);
 
   const [prompt, setPrompt] = useState('');
+  const [userPromptForSeed, setUserPromptForSeed] = useState('');
+  const [distillProbeReady, setDistillProbeReady] = useState(false);
+  const [distillResyncToken, setDistillResyncToken] = useState(0);
+  const prevConnStateRef = useRef(connState);
+  useEffect(() => {
+    const prev = prevConnStateRef.current;
+    prevConnStateRef.current = connState;
+    if (open && prev !== 'ready' && connState === 'ready') {
+      setDistillResyncToken((n) => n + 1);
+    }
+  }, [connState, open]);
   const [roles, setRoles] = useState<Record<RemoteRaceRole, RemoteRaceRoleConfig>>(
       () => Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(FALLBACK_DEFAULTS, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>,
   );
@@ -204,8 +220,66 @@ export default function RaceFireSheet({
     gapIndex: seedHistory.gapIndex,
     lang: locale,
     prompt,
+    userAuthoredPrompt: userPromptForSeed,
     workflowMode: launch.mode,
   });
+  const distillTransport = useMemo<RaceDistillTransport>(
+    () => ({
+      start: (req) =>
+        client.call<{ taskId: string }>(
+          'race.distillStart',
+          {
+            hostSessionId: req.hostSessionId,
+            mode: req.mode,
+            launchRunId: req.launchRunId,
+            ...(req.contextRecipe !== undefined ? { contextRecipe: req.contextRecipe } : {}),
+            ...(req.userPrefix !== undefined ? { userPrefix: req.userPrefix } : {}),
+            ...(req.previousDraft !== undefined ? { previousDraft: req.previousDraft } : {}),
+            ...(req.userEdits !== undefined ? { userEdits: req.userEdits } : {}),
+            ...(req.engine !== undefined ? { engine: req.engine } : {}),
+            ...(req.modelId !== undefined ? { modelId: req.modelId } : {}),
+            ...(req.effort !== undefined ? { effort: req.effort } : {}),
+          },
+          30_000,
+        ),
+      cancel: (hostSessionId, taskId) =>
+        client.call<{ cancelled: boolean }>('race.distillCancel', { hostSessionId, ...(taskId ? { taskId } : {}) }, 15_000),
+      get: (hostSessionId) =>
+        client.call<RaceDistillJobSnapshot | null>('race.distillGet', { hostSessionId }, 15_000),
+      subscribe: onRaceDistillEvent,
+    }),
+    [],
+  );
+  const distill = useRaceDistillController({
+    open,
+    probeReady: distillProbeReady,
+    resyncToken: distillResyncToken,
+    hostSessionId: sessionId || undefined,
+    mode: launch.mode,
+    launchRunId: launch.launchRunId,
+    hasSourcePlan: launch.hasSourcePlan,
+    hasCloneSource: Boolean(cloneSource),
+    prompt,
+    onPromptChange: setPrompt,
+    onProgrammaticPromptWrite: setPrompt,
+    getContextRecipe: () => {
+      const recipe = buildRaceContextRecipe(seedItems, withContext, seedMode);
+      return recipe ? JSON.stringify(recipe) : undefined;
+    },
+    getWithContext: () => withContext,
+    getSeedMode: () => seedMode,
+    getCheckedTurnIds: () => checkedTurnIds,
+    setContextState: ({ withContext: wc, seedMode: sm }) => {
+      setWithContext(wc);
+      setSeedMode(sm);
+    },
+    transport: distillTransport,
+  });
+  useEffect(() => {
+    setUserPromptForSeed(distill.userAuthoredPrefix);
+  }, [distill.userAuthoredPrefix]);
+  const distillInvalidateAnchorRef = useRef(distill.invalidateAnchor);
+  distillInvalidateAnchorRef.current = distill.invalidateAnchor;
   const historyIncomplete = seedHistory.incomplete;
   const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [auditManagerOpen, setAuditManagerOpen] = useState(false);
@@ -263,6 +337,7 @@ export default function RaceFireSheet({
     // 发令输入框是本地 state：长驻回调读最新渲染值，结算写回 setPrompt。
     getBaseText: () => prompt,
     commitText: (_ownerSessionId, next, cursor) => {
+      distillInvalidateAnchorRef.current();
       setPrompt(next);
       const targetEl = promptInputRef.current;
       if (targetEl) {
@@ -295,6 +370,7 @@ export default function RaceFireSheet({
     if (!open) {
       // 关闭抽屉前先把在途识别（含收尾冲刷窗口）同步结算并中止客户端，杜绝整段丢弃
       resetVoiceInput();
+      setDistillProbeReady(false);
       return;
     }
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
@@ -310,8 +386,10 @@ export default function RaceFireSheet({
           }
         : null;
     launch.resetFromPrefill(mergedPrefill);
+    setDistillProbeReady(true);
     setSourcePlanExpanded(false);
     setPrompt('');
+    setUserPromptForSeed('');
     if (cloneSource) {
       const cr = cloneSource.roles;
       const clonedRoles = Object.fromEntries(
@@ -631,6 +709,11 @@ export default function RaceFireSheet({
           }
         }
       }
+      const baseExtras = launch.buildCreateExtras({ forceConcurrentWrite });
+      const createExtras =
+        distill.inheritedAttachmentTurnIds !== undefined
+          ? { ...baseExtras, inheritedAttachmentTurnIds: [...distill.inheritedAttachmentTurnIds] }
+          : baseExtras;
       const result = await fireRace({
         parentSessionId: sessionId,
         prompt: promptText,
@@ -648,7 +731,7 @@ export default function RaceFireSheet({
         // 为准，不回落自动生成）；手里没有消息时才缺席，交服务端按同口径兜底。
         contextSeed: hasSeedHistory ? (withContext ? serializeContextSeed(seedItems, locale, seedMode) : '') : undefined,
         contextRecipe,
-        ...launch.buildCreateExtras({ forceConcurrentWrite }),
+        ...createExtras,
       });
       launch.setCwdConflictOpen(false);
       onClose();
@@ -781,9 +864,11 @@ export default function RaceFireSheet({
               ref={promptInputRef}
               value={prompt}
               onChange={(e) => {
-                setPrompt(e.target.value);
+                distill.handlePromptChange(e.target.value);
                 recordSelection(e.currentTarget);
               }}
+              onCompositionStart={distill.onCompositionStart}
+              onCompositionEnd={(e) => distill.onCompositionEnd(e.currentTarget.value)}
               onSelect={(e) => recordSelection(e.currentTarget)}
               onClick={(e) => recordSelection(e.currentTarget)}
               onKeyUp={(e) => recordSelection(e.currentTarget)}
@@ -822,18 +907,59 @@ export default function RaceFireSheet({
             <PromptTextInsertButton
               value={prompt}
               targetRef={promptInputRef}
-              onChange={setPrompt}
+              onChange={distill.handlePromptChange}
               onToast={showToast}
               disabled={sending || sttActive || isVoiceBusy()}
             />
           </div>
+          {sessionId && (
+            <div className="mt-2">
+              <RaceDistillReceipt
+                status={distill.status}
+                showTrigger={!launch.hasSourcePlan && checkedTurnIds.length > 0}
+                hasPendingOffer={Boolean(distill.pendingOffer)}
+                canUndo={distill.canUndo}
+                confirmRedistillPending={distill.confirmRedistillPending}
+                pendingConfirmCount={distill.pendingConfirmCount}
+                error={distill.error}
+                disabled={sending || sttActive || isVoiceBusy()}
+                onStart={() => void distill.startDistill()}
+                onConfirmRedistill={() => void distill.startDistill({ confirmOverwrite: true })}
+                onDismissConfirmRedistill={distill.dismissConfirmRedistill}
+                onCancel={() => void distill.cancelDistill()}
+                onUndo={distill.undoDistill}
+                onApplyOffer={distill.applyOffer}
+                onDismissOffer={distill.dismissOffer}
+                onJumpPendingConfirm={
+                  distill.pendingConfirmRange
+                    ? () => {
+                        const range = distill.pendingConfirmRange;
+                        const el = promptInputRef.current;
+                        if (!range || !el) return;
+                        el.focus();
+                        try {
+                          el.setSelectionRange(range.start, range.end);
+                          const ratio = range.start / Math.max(1, el.value.length);
+                          el.scrollTop = Math.max(0, Math.floor(el.scrollHeight * ratio - el.clientHeight * 0.25));
+                        } catch {
+                          /* ignore */
+                        }
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          )}
           {cloneSource && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               <span>{t('raceClonePrefillHint')}</span>
               {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
                 <button
                   type="button"
-                  onClick={() => setPrompt(cloneSource.prompt)}
+                  onClick={() => {
+                    distill.invalidateAnchor();
+                    setPrompt(cloneSource.prompt);
+                  }}
                   className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition active:scale-95"
                   style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
                 >

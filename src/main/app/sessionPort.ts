@@ -223,3 +223,41 @@ export interface SessionCommandPort {
 
 /** 组合端口（供同时读写会话的宿主协调器使用）。 */
 export type SessionPort = SessionCommandPort & SessionQueryPort;
+
+/** 通道 A 需求提炼临时会话窄端口（供 `src/main/race/SpecDistillService.ts` 消费，守 D4 零反向依赖）。 */
+export interface SpecDistillSessionPort {
+  list(): SessionMeta[];
+  metaOf(sessionId: string): SessionMeta | undefined;
+  hasSession(sessionId: string): boolean;
+  isArchived(sessionId: string): boolean;
+  getMessages(sessionId: string): UnifiedMessage[];
+  scratchRoot(): string;
+  scratchDirOf(sessionId: string): string;
+  create(req: SessionCreateRequest): Promise<SessionMeta>;
+  prompt(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    effort?: string,
+  ): Promise<PromptDeliveryResult>;
+  cancel(sessionId: string): Promise<CancelSessionResult>;
+  delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void>;
+  subscribe(sessionId: string, cb: (event: EngineEvent) => void): () => void;
+  snapshotSessionUsage(sessionId: string): {
+    usage: import('@shared/types').UsageInfo;
+    costUsd?: number;
+    resolvedModel?: string;
+    genMs?: number;
+    rateMs?: number;
+    rateOutput?: number;
+  } | undefined;
+  registerDerivedSessionsResolver(kind: string, resolver: (parentSessionId: string) => string[]): () => void;
+  registerDerivedUsageResolver(
+    kind: string,
+    resolver: (parentSessionId: string) => import('../usage/derivedCostRollup').DerivedUsageSnapshot[],
+  ): () => void;
+  readonly domainEvents: Pick<
+    SessionDomainEventPort,
+    'onSessionDeleted' | 'onSessionArchived' | 'onSessionClosed'
+  >;
+}

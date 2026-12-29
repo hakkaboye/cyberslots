@@ -20,6 +20,7 @@ import type {
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
 import type { ChangeGitState } from './changesVisibility';
+import { isHiddenDerivedSession } from './sessionPolicy';
 export type {
   TurnChangeFile,
   TurnChangesDegradedReason,
@@ -467,21 +468,21 @@ export interface RemotePushDeviceView {
 export function isDesktopSessionVisible(
   m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'>,
 ): boolean {
-  return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent';
+  return !m.archived && !m.sidechat && !isHiddenDerivedSession(m);
 }
 
 /** 手机可见会话 = 桌面侧栏普通内置引擎会话，不含归档/赛马角色/sidechat/隐藏派生子会话与 Phase 1 custom-acp。 */
 export function isRemoteVisible(
   m: Pick<SessionMeta, 'archived' | 'sidechat' | 'raceId' | 'derivedKind'> & { engine?: EngineId | string },
 ): boolean {
-  return !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent' && !isCustomAcpEngine(m.engine);
+  return !m.archived && !m.sidechat && !isHiddenDerivedSession(m) && !isCustomAcpEngine(m.engine);
 }
 
 /** 事件推送可见性 = 非归档、非赛马、非隐藏派生子会话且非 Phase 1 custom-acp（**放行 sidechat 分支**）。 */
 export function isRemoteEventVisible(
   m: Pick<SessionMeta, 'archived' | 'raceId' | 'derivedKind'> & { engine?: EngineId | string },
 ): boolean {
-  return !m.archived && !m.raceId && m.derivedKind !== 'xagent' && !isCustomAcpEngine(m.engine);
+  return !m.archived && !isHiddenDerivedSession(m) && !isCustomAcpEngine(m.engine);
 }
 
 /** 模型展示黑名单是否真的变了。集合顺序不参与比较，避免无意义地重推全部会话 runtime。 */

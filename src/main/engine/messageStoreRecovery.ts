@@ -1292,6 +1292,50 @@ export async function readRecentTurnsWithJournalAsync(
   }
 }
 
+export interface ColdDigestScanHost {
+  readonly states: ReadonlyMap<string, unknown>;
+  readonly pendingEvict: ReadonlyMap<string, unknown>;
+  readonly deleting: ReadonlySet<string>;
+  readonly deleteGen: ReadonlyMap<string, number>;
+  readonly stateGen: ReadonlyMap<string, number>;
+  snapshotFile(sessionId: string): string;
+  journalFile(sessionId: string): string;
+}
+
+export async function scanColdDigestTail(
+  host: ColdDigestScanHost,
+  sessionId: string,
+  isSatisfied: (reversed: readonly UnifiedMessage[], sawUser: boolean) => boolean,
+): Promise<{ messages: UnifiedMessage[]; stamp: string } | null> {
+  if (host.states.has(sessionId) || host.pendingEvict.has(sessionId) || host.deleting.has(sessionId)) return null;
+  const delGenAtStart = host.deleteGen.get(sessionId) ?? 0;
+  const stateGenAtStart = host.stateGen.get(sessionId) ?? 0;
+  const [snapMeta, jrnMeta] = await Promise.all([
+    computeFileStampAsync(host.snapshotFile(sessionId)),
+    computeFileStampAsync(host.journalFile(sessionId), { emptyAsZero: true }),
+  ]);
+  if (jrnMeta.stamp !== '0' || snapMeta.stamp === undefined) return null;
+  if (snapMeta.stamp === '0') return { messages: [], stamp: '0' };
+  const scan = await scanSnapshotTailSatisfying(host.snapshotFile(sessionId), isSatisfied);
+  if (!scan) return null;
+  const [postSnap, postJrn] = await Promise.all([
+    computeFileStampAsync(host.snapshotFile(sessionId)),
+    computeFileStampAsync(host.journalFile(sessionId), { emptyAsZero: true }),
+  ]);
+  if (
+    host.deleting.has(sessionId) ||
+    (host.deleteGen.get(sessionId) ?? 0) !== delGenAtStart ||
+    host.states.has(sessionId) ||
+    host.pendingEvict.has(sessionId) ||
+    (host.stateGen.get(sessionId) ?? 0) !== stateGenAtStart ||
+    postSnap.stamp !== snapMeta.stamp ||
+    postJrn.stamp !== '0'
+  ) {
+    return null;
+  }
+  return { messages: scan.messages, stamp: snapMeta.stamp };
+}
+
 /**
  * 反向有界扫描无 journal 大快照的尾部消息（供 `session.digests` 等冷投影使用）。
  * 只有当 `isSatisfied(reversedNewestFirst)` 返回 true 或完整抵达数组开头 `[` 时才返回正序消息切片；

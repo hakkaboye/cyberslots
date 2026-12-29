@@ -165,16 +165,28 @@ const EMPTY_BUILTIN_MCP: CollectedBuiltinMcp = {
   prewarm() {},
 };
 
-/** buildAdapter 单点 MCP 切断与只读冻结注入真源（sidechat 不收集内置 MCP、不挂外部 MCP）。 */
+/** buildAdapter 单点 MCP 切断与只读冻结注入真源（sidechat / specDistill 不收集内置 MCP、不挂外部 MCP）。 */
 export function resolveAdapterMcpAccess(
   meta: Pick<SessionMeta, 'id' | 'engine' | 'sidechat' | 'raceId' | 'derivedKind'>,
   settings: Pick<AppSettings, 'mcpManager' | 'mcpServers'>,
   collectBuiltin: () => CollectedBuiltinMcp,
-): { readOnly: boolean; builtinMcp: CollectedBuiltinMcp; mcpEntries: McpServerEntry[] } {
+): {
+  readOnly: boolean;
+  toolAccess: ReturnType<typeof sessionPolicyFor>['toolAccess'];
+  readOnlyPromptProfile: ReturnType<typeof sessionPolicyFor>['readOnlyPromptProfile'];
+  builtinMcp: CollectedBuiltinMcp;
+  mcpEntries: McpServerEntry[];
+} {
   const policy = sessionPolicyFor(meta);
   const builtinMcp = policy.allowBuiltinMcp ? collectBuiltin() : EMPTY_BUILTIN_MCP;
   const mcpEntries = policy.allowExternalMcp && settings.mcpManager ? settings.mcpServers : [];
-  return { readOnly: policy.accessMode === 'read-only', builtinMcp, mcpEntries };
+  return {
+    readOnly: policy.accessMode === 'read-only',
+    toolAccess: policy.toolAccess,
+    readOnlyPromptProfile: policy.readOnlyPromptProfile,
+    builtinMcp,
+    mcpEntries,
+  };
 }
 
 /** 只读 sidechat 禁止原生/路由斜杠命令（防 /permission、/goal 等控制面绕过总闸）。 */

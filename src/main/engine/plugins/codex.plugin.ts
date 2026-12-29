@@ -85,6 +85,7 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
       runtimeWire,
       subagentDefs,
       readOnly,
+      readOnlyPromptProfile,
     } = ctx;
     const [
       { spawn },
@@ -182,7 +183,8 @@ export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
           builtinMcp.prewarm('stdio');
         }
       }
-      const readOnlySystemPrompt = readOnly ? readOnlySystemInstruction() : '';
+      const readOnlySystemPrompt =
+        readOnly && (readOnlyPromptProfile ?? 'sidechat') === 'sidechat' ? readOnlySystemInstruction() : '';
       const providerPinArgs = pinProvider
         ? [
             '-c',

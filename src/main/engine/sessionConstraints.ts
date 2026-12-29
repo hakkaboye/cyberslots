@@ -12,7 +12,8 @@ import { readOnlySystemInstruction } from './readOnlyPolicy';
 export function readOnlyTurnConstraintFor(
   input: SessionPolicyInput & { engine?: string | undefined },
 ): string | undefined {
-  if (sessionPolicyFor(input).accessMode !== 'read-only') return undefined;
+  const policy = sessionPolicyFor(input);
+  if (policy.readOnlyPromptProfile !== 'sidechat') return undefined;
   if (!readOnlySpecOf(input.engine).requiresTurnGuard) return undefined;
   return readOnlySystemInstruction();
 }

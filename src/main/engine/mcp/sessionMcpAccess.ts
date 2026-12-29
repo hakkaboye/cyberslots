@@ -14,8 +14,8 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import type { AppSettings, McpEngineId, McpServerEntry, SessionMeta } from '@shared/types';
 import type { BuiltinMcpProvider } from '../builtinMcp';
 
-/** 显式五态会话角色：引擎内部子代理与派生/只读会话严格分流。 */
-export type SessionMcpRole = 'root' | 'sidechat' | 'xagent' | 'raceRole' | 'engine-child';
+/** 显式六态会话角色：引擎内部子代理与派生/只读/提炼会话严格分流。 */
+export type SessionMcpRole = 'root' | 'sidechat' | 'xagent' | 'raceRole' | 'specDistill' | 'engine-child';
 
 export interface SessionMcpAccessSnapshot {
   readonly role: SessionMcpRole;
@@ -34,9 +34,21 @@ export function sessionMcpRoleOf(
   meta: Pick<SessionMeta, 'sidechat' | 'raceId' | 'derivedKind'>,
 ): Exclude<SessionMcpRole, 'engine-child'> {
   if (meta.sidechat) return 'sidechat';
-  if (meta.derivedKind === 'xagent') return 'xagent';
-  if (meta.raceId || meta.derivedKind === 'raceRole') return 'raceRole';
-  return 'root';
+  if (meta.raceId) return 'raceRole';
+  switch (meta.derivedKind) {
+    case 'xagent':
+      return 'xagent';
+    case 'raceRole':
+      return 'raceRole';
+    case 'specDistill':
+      return 'specDistill';
+    case undefined:
+      return 'root';
+    default: {
+      const _exhaustive: never = meta.derivedKind;
+      return _exhaustive;
+    }
+  }
 }
 
 export function serverNameOfBuiltinProvider(provider: BuiltinMcpProvider): string | undefined {

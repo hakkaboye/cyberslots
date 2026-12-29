@@ -4,6 +4,7 @@
  */
 import { cleanGoalObjective } from '@shared/goal';
 import { isDuplicateInteractionSurface } from '@shared/interactionPolicy';
+import { isSilentDerivedSession } from '@shared/sessionPolicy';
 import type { AppSettings, EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
 import { L } from '../../i18n';
 import type { EventRouterHost } from './sessionRouterTypes';
@@ -11,10 +12,6 @@ import type { EventRouterHost } from './sessionRouterTypes';
 type SessionNotifierHost = Pick<EventRouterHost, 'notify' | 'getMessages' | 'deferredCompletion'> & {
   settings: { get: () => Pick<AppSettings, 'notifications'> };
 };
-
-function isSilentDerivedSession(meta: SessionMeta): boolean {
-  return Boolean(meta.sidechat || meta.derivedKind === 'xagent');
-}
 
 export function notifyGoalComplete(host: SessionNotifierHost, meta: SessionMeta, objective: string): void {
   if (isSilentDerivedSession(meta)) return;

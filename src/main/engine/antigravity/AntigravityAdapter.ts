@@ -15,6 +15,7 @@ import type {
   McpServer,
 } from '@agentclientprotocol/sdk';
 
+import type { SessionReadOnlyPromptProfile } from '@shared/sessionPolicy';
 import {
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
@@ -256,6 +257,7 @@ export interface AntigravityAdapterOptions {
   quota?: AntigravityQuotaClassifier;
   unattended?: boolean;
   readOnly?: boolean;
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   turnTimeoutMin?: number;
   selfResumedQuietMs?: number;
   backgroundPendingTimeoutMs?: number;
@@ -1101,6 +1103,7 @@ export class AntigravityAdapter
       ...(this.opts.extraDirs === undefined ? {} : { extraDirs: this.opts.extraDirs }),
       ...(this.opts.systemPrompt === undefined ? {} : { systemPrompt: this.opts.systemPrompt }),
       readOnly: this.readOnly,
+      readOnlyPromptProfile: this.opts.readOnlyPromptProfile,
       initializeSystemPrompt: this.initializeSystemPrompt,
     });
   }

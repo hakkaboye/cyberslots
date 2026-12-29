@@ -139,6 +139,8 @@ export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
         extraDirs: extraRoots,
         unattended: sessionPolicyFor(meta).unattended,
         readOnly,
+        toolAccess: ctx.toolAccess,
+        readOnlyPromptProfile: ctx.readOnlyPromptProfile,
         configFiles: readOnly ? [] : ompConfigFilesFor(userDataDir, subagentDefs, OMP_GOAL_OVERLAY_YAML),
         hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
         turnTimeoutMin: settings.engineTurnTimeoutMin,

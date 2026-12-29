@@ -2,6 +2,7 @@
  * Multi-model race RPC route definitions.
  */
 
+import * as raceDistillHandlers from './rpcRaceDistillHandlers';
 import * as raceHandlers from './rpcRaceHandlers';
 import { defineRpcRoutes, type RpcRouteTable } from './rpcRoutes';
 
@@ -41,5 +42,8 @@ export function createRaceRoutes(raceHost: () => raceHandlers.RpcRaceHost): RpcR
     'race.restartPlanning': (params) => raceHandlers.raceRestartPlanning(raceHost(), params),
     'race.rerunJudge': (params) => raceHandlers.raceRerunJudge(raceHost(), params),
     'race.revokeAdopt': (params) => raceHandlers.raceRevokeAdopt(raceHost(), params),
+    'race.distillStart': (params) => raceDistillHandlers.raceDistillStart(raceHost(), params),
+    'race.distillCancel': (params) => raceDistillHandlers.raceDistillCancel(raceHost(), params),
+    'race.distillGet': (params) => raceDistillHandlers.raceDistillGet(raceHost(), params),
   });
 }

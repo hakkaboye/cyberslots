@@ -46,6 +46,7 @@ import {
   clearStateForDelete,
   clearTimerHandle,
   executeJournalFlushTask,
+  invalidateMetaIndexIfPersistent,
   isSessionUnsettled,
   pushPendingJournalOps,
   resetJournalFileWithRetry,
@@ -53,6 +54,7 @@ import {
   sealPendingJournalEntries,
   serializePendingJournalBatch,
   shouldArmJournalFlushTimer,
+  shouldQueueJournalOps,
   SNAPSHOT_QUIET_COMPACT_DELAY_MS,
   sweepStaleUndoBackups,
   updateMetaIndexAfterSnapshotExact,
@@ -90,9 +92,9 @@ import {
   recoverSnapshotAndJournalAsync,
   readRecentTurnsWithJournalAsync,
   replaySnapshotAndJournal,
+  scanColdDigestTail,
   scanJournalFacts,
   scanSnapshotFacts,
-  scanSnapshotTailSatisfying,
   type MessageLoadReconcile,
   type MessageStartupFacts,
   type RecoveryResult,
@@ -231,6 +233,8 @@ export class MessageStore {
      *  宁可暂时超预算，也不许淘汰正在写的会话 —— 那是数据丢失，不是内存问题。 */
     private readonly protectedFromEvict?: (sessionId: string) => boolean,
     private readonly metaIndex?: MessageMetaIndexStore,
+    /** 纯内存临时会话判定：跳过 journal/snapshot 落盘与磁盘读取（默认 false，零新增分支）。 */
+    private readonly isEphemeral: (sessionId: string) => boolean = () => false,
   ) {}
 
   private readonly states = new Map<string, SessionState>();
@@ -570,33 +574,19 @@ export class MessageStore {
     sessionId: string,
     isSatisfied: (reversed: readonly UnifiedMessage[], sawUser: boolean) => boolean,
   ): Promise<{ messages: UnifiedMessage[]; stamp: string } | null> {
-    if (this.states.has(sessionId) || this.pendingEvict.has(sessionId) || this.deleting.has(sessionId)) return null;
-    const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
-    const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
-    const [snapMeta, jrnMeta] = await Promise.all([
-      computeFileStampAsync(this.snapshotFile(sessionId)),
-      computeFileStampAsync(this.journalFile(sessionId), { emptyAsZero: true }),
-    ]);
-    if (jrnMeta.stamp !== '0' || snapMeta.stamp === undefined) return null;
-    if (snapMeta.stamp === '0') return { messages: [], stamp: '0' };
-    const scan = await scanSnapshotTailSatisfying(this.snapshotFile(sessionId), isSatisfied);
-    if (!scan) return null;
-    const [postSnap, postJrn] = await Promise.all([
-      computeFileStampAsync(this.snapshotFile(sessionId)),
-      computeFileStampAsync(this.journalFile(sessionId), { emptyAsZero: true }),
-    ]);
-    if (
-      this.deleting.has(sessionId) ||
-      (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart ||
-      this.states.has(sessionId) ||
-      this.pendingEvict.has(sessionId) ||
-      (this.stateGen.get(sessionId) ?? 0) !== stateGenAtStart ||
-      postSnap.stamp !== snapMeta.stamp ||
-      postJrn.stamp !== '0'
-    ) {
-      return null;
-    }
-    return { messages: scan.messages, stamp: snapMeta.stamp };
+    return scanColdDigestTail(
+      {
+        states: this.states,
+        pendingEvict: this.pendingEvict,
+        deleting: this.deleting,
+        deleteGen: this.deleteGen,
+        stateGen: this.stateGen,
+        snapshotFile: (id) => this.snapshotFile(id),
+        journalFile: (id) => this.journalFile(id),
+      },
+      sessionId,
+      isSatisfied,
+    );
   }
 
   /** 按需异步读取单张工具卡的完整子代理转录（支持内联与外置侧车，数据零截断）。 */
@@ -829,7 +819,7 @@ export class MessageStore {
       st.messages = fast.next;
       st.rev += 1;
       st.lastMutatedAt = Date.now();
-      this.metaIndex?.invalidate(sessionId);
+      invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
       if (st.digestAcc && fast.ops.length === 1 && fast.ops[0]!.op === 'appendText') {
         st.digestAcc.applyAppendTextDelta(
           fast.ops[0]!.id,
@@ -870,7 +860,7 @@ export class MessageStore {
     st.messages = next;
     st.rev += 1;
     st.lastMutatedAt = Date.now();
-    this.metaIndex?.invalidate(sessionId);
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
     st.digestAcc?.applyOps(ops, st.messages);
     const touchedIds: string[] = [];
     let needFullUnsettled = false;
@@ -898,7 +888,7 @@ export class MessageStore {
       st.messages = arr;
       st.rev += 1;
       st.lastMutatedAt = Date.now();
-      this.metaIndex?.invalidate(sessionId);
+      invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
       st.digestAcc?.applyUpsert(msg, st.messages);
       syncUnsettledMessage(st.unsettledIds, msg);
       this.queueJournal(sessionId, st, [{ op: 'put', id: msg.id, afterId: null, msg }]);
@@ -909,7 +899,7 @@ export class MessageStore {
     st.messages = [...st.messages, msg];
     st.rev += 1;
     st.lastMutatedAt = Date.now();
-    this.metaIndex?.invalidate(sessionId);
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
     st.digestAcc?.applyUpsert(msg, st.messages);
     syncUnsettledMessage(st.unsettledIds, msg);
     this.queueJournal(sessionId, st, [op]);
@@ -924,7 +914,7 @@ export class MessageStore {
     st.messages = st.messages.filter((m) => m.id !== id);
     st.rev += 1;
     st.lastMutatedAt = Date.now();
-    this.metaIndex?.invalidate(sessionId);
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
     st.digestAcc?.applyRemove(removed, st.messages);
     st.unsettledIds.delete(id);
     this.queueJournal(sessionId, st, [{ op: 'remove', id }]);
@@ -943,7 +933,7 @@ export class MessageStore {
     st.messages = arr;
     st.rev += 1;
     st.lastMutatedAt = Date.now();
-    this.metaIndex?.invalidate(sessionId);
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
     st.digestAcc?.applyUpsert(next, st.messages);
     syncUnsettledMessage(st.unsettledIds, next);
     this.queueJournal(sessionId, st, [{ op: 'put', id, afterId: null, msg: next }]);
@@ -959,7 +949,7 @@ export class MessageStore {
     st.messages = st.messages.slice(0, idx + 1);
     st.rev += 1;
     st.lastMutatedAt = Date.now();
-    this.metaIndex?.invalidate(sessionId);
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, this.isEphemeral(sessionId));
     st.digestAcc?.reset(st.messages);
     removeUnsettledIds(st.unsettledIds, removed);
     this.queueJournal(sessionId, st, [{ op: 'truncate', afterId }]);
@@ -975,10 +965,11 @@ export class MessageStore {
     st.rev += 1;
     st.replaceAllRev = st.rev;
     st.lastMutatedAt = Date.now();
-    st.dirty = true;
-    this.metaIndex?.invalidate(sessionId);
     st.digestAcc?.reset(st.messages);
     st.unsettledIds = buildUnsettledIndex(st.messages);
+    if (this.isEphemeral(sessionId)) return;
+    st.dirty = true;
+    invalidateMetaIndexIfPersistent(this.metaIndex, sessionId, false);
     st.snapInFlight = true;
     const copyFrom = opts?.copyTranscriptsFrom;
     this.enqueue(sessionId, st, () =>
@@ -1091,6 +1082,7 @@ export class MessageStore {
       reason,
       awaitFresh: Boolean(opts?.awaitFresh),
       shuttingDown: this.shuttingDown,
+      isEphemeral: this.isEphemeral(sessionId),
     });
     if (decision.action === 'skip') return;
     if (decision.action === 'defer-quiet') {
@@ -1152,8 +1144,8 @@ export class MessageStore {
     // rev 单调下限：`load()` 会从 0 起算，内容戳因此回退（缓存误命中/签名倒退）。
     const floor = this.revFloor.get(sessionId) ?? 0;
     if (st.rev > floor) this.revFloor.set(sessionId, st.rev);
-    // **干净且无在飞快照、journal 冲刷或排队写任务的会话**：无需快照，同步释放即可。
-    if (canEvictCleanly(st)) {
+    // **干净或纯内存 ephemeral 会话**：无需快照，同步释放即可。
+    if (canEvictCleanly(st, this.isEphemeral(sessionId))) {
       this.states.delete(sessionId);
       st.messages = [];
       st.pendingOps = [];
@@ -1990,6 +1982,7 @@ export class MessageStore {
       reason: 'auto',
       awaitFresh: false,
       shuttingDown: this.shuttingDown,
+      isEphemeral: this.isEphemeral(sessionId),
     });
     if (decision.action === 'skip') return;
     if (decision.action === 'defer') {
@@ -2048,13 +2041,13 @@ export class MessageStore {
 
   /** ops 入队：水位后连续同 ID `appendText` 合并（仅增字节），过自适应阈值调度快照压缩。 */
   private queueJournal(sessionId: string, st: SessionState, ops: MessageOp[]): void {
-    if (ops.length === 0) return;
+    if (!shouldQueueJournalOps(ops, this.isEphemeral(sessionId))) return;
     const { addedOps, addedBytes } = pushPendingJournalOps(st.pendingOps, ops, st.snapshotWatermark);
     st.dirty = true;
     st.journalOps += addedOps;
     st.journalBytes += addedBytes;
     if (st.quietCompactTimer) this.armQuietCompactTimer(sessionId, st, SNAPSHOT_QUIET_COMPACT_DELAY_MS);
-    if (shouldArmJournalFlushTimer(st)) {
+    if (shouldArmJournalFlushTimer(st, this.isEphemeral(sessionId))) {
       st.flushTimer = setTimeout(() => this.flushJournalNow(sessionId, st), JOURNAL_FLUSH_MS);
       st.flushTimer.unref?.();
     }
@@ -2085,7 +2078,7 @@ export class MessageStore {
   private flushJournalNow(sessionId: string, st: SessionState): void {
     st.flushTimer = clearTimerHandle(st.flushTimer);
     st.resetJournalRetryTimer = clearTimerHandle(st.resetJournalRetryTimer);
-    if (!canFlushJournalNow(st)) return;
+    if (!canFlushJournalNow(st, this.isEphemeral(sessionId))) return;
     if (st.journalFlushInFlight) {
       st.flushRequestedWhileInFlight = true;
       return;

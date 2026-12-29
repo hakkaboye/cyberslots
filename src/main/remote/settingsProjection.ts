@@ -8,6 +8,7 @@
  */
 
 import { isCustomAcpEngine } from '@shared/engines';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { sessionReadOnlyPolicyView } from '@shared/engines/readOnlySpec';
 import {
   deriveRaceResultHandoffDisplayState,
@@ -1113,7 +1114,7 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
   if (bound.length > 0) {
     const anyReachable = bound.some((id) => {
       const meta = metas.find((m) => m.id === id);
-      return !meta || (!meta.sidechat && !meta.raceId);
+      return !meta || (!meta.sidechat && !meta.raceId && !isHiddenDerivedSession(meta));
     });
     if (!anyReachable) return undefined;
   }

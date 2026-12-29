@@ -14,6 +14,7 @@ import { ENGINE_MANIFESTS, isCustomAcpEngine } from '@shared/engines';
 import { isAnnotationSelection } from '@shared/selectionChips';
 import { isUsageSeedScanCandidate, usageSeedFromMessages } from '@shared/usageSeed';
 import { xagentDigestFields } from './xagentRpc';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type RemoteStreamSnapshot, type SafeSessionMeta, type SessionDigest, type SessionLocateResult, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import * as engineCatalogFacade from '../engine/engineCatalogFacade';
@@ -56,7 +57,7 @@ export function sessionList(host: RpcSessionReadHost, ctx?: RpcCtx): SessionSumm
 export function sessionListArchived(host: RpcSessionReadHost): SessionSummary[] {
   return host.deps.sessions
     .list()
-    .filter((m) => m.archived && !m.sidechat && !m.raceId && !isCustomAcpEngine(m.engine))
+    .filter((m) => m.archived && !m.sidechat && !m.raceId && !isHiddenDerivedSession(m) && !isCustomAcpEngine(m.engine))
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map((m) => toSessionSummary(m));
 }
@@ -84,7 +85,7 @@ export async function sessionSearch(host: RpcSessionReadHost, params: Record<str
   const sessionMap = new Map(host.deps.sessions.list().map((s) => [s.id, s]));
   return hits.filter((h) => {
     const meta = sessionMap.get(h.sessionId);
-    if (!meta || meta.sidechat || meta.raceId || isCustomAcpEngine(meta.engine)) return false;
+    if (!meta || meta.sidechat || meta.raceId || isHiddenDerivedSession(meta) || isCustomAcpEngine(meta.engine)) return false;
     if (scope) return scope.has(meta.id) && (isRemoteVisible(meta) || meta.archived);
     return isRemoteVisible(meta);
   });
@@ -371,7 +372,9 @@ export function sessionLocate(host: RpcSessionReadHost, params: Record<string, u
   if (!m) return { found: false };
   if (isRemoteVisible(m)) return { found: true };
   if (isCustomAcpEngine(m.engine)) return { found: true, reason: 'unsupported-engine' };
-  return { found: true, reason: m.archived ? 'archived' : m.raceId ? 'race' : 'sidechat' };
+  if (m.raceId) return { found: true, reason: 'race' };
+  if (isHiddenDerivedSession(m)) return { found: false };
+  return { found: true, reason: m.archived ? 'archived' : 'sidechat' };
 }
 
 /** session.getMessages — 手机端分页读取消息历史（带戳有界重试防跨拍错位）。 */

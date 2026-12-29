@@ -1,4 +1,5 @@
 import type { SessionMeta } from './types';
+import { isHiddenDerivedSession } from './sessionPolicy';
 import type { BackgroundTaskStatus } from './backgroundTask';
 import { hasActiveBackgroundWork } from './toolPresentation';
 
@@ -88,9 +89,9 @@ export function collapseChainedAncestors(
   return sessions.filter((s) => visible.has(s.id));
 }
 
-/** 看板候选会话谓词：排除归档、赛马角色、临时分支与 xagent 派生子会话。 */
+/** 看板候选会话谓词：排除归档、赛马角色、临时分支与派生子会话。 */
 export function isBoardCandidateSession(session: SessionMeta): boolean {
-  return !session.archived && !session.raceId && !session.sidechat && session.derivedKind !== 'xagent';
+  return !session.archived && !session.sidechat && !isHiddenDerivedSession(session);
 }
 
 /**

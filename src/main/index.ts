@@ -17,6 +17,8 @@ import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 
 import { SettingsStore } from './config/settings';
 import { clampChatContentWidth } from '@shared/chatWidth';
+import { engineDefaultEfforts } from '@shared/engineModelCatalog';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { L, setMainLang } from './i18n';
 import { SessionManager } from './engine/SessionManager';
 import { markInterruptedOnQuit } from './engine/sessionInterruptedOnQuit';
@@ -29,6 +31,7 @@ import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
 import { RaceStagedContextStore } from './race/RaceStagedContextStore';
+import { SpecDistillService } from './race/SpecDistillService';
 import { RaceViewPushCoalescer } from './race/raceViewModel';
 import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -298,6 +301,7 @@ let terminal: TerminalService | undefined;
 let terminalRead: TerminalReadService | undefined;
 let terminalProvider: TerminalMcpProvider | undefined;
 let race: RaceManager | undefined;
+let specDistill: SpecDistillService | undefined;
 let remoteRacePushCoalescer: RaceViewPushCoalescer | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
@@ -778,7 +782,7 @@ function listTrayRunningSessions(): ReturnType<SessionManager['list']> {
   const all = sessions?.list() ?? [];
   return all.filter(
     (m) =>
-      m.derivedKind !== 'xagent' &&
+      !isHiddenDerivedSession(m) &&
       (m.status === 'running' ||
         m.status === 'starting' ||
         m.status === 'awaiting' ||
@@ -829,7 +833,7 @@ function refreshTrayMenu(): void {
   const familyTimes = sessions?.derivedFamilyTimestamps(all) ?? computeFamilyTimestamps(all);
   const t = (m: (typeof all)[number]): number => familyTimes.get(m.id) ?? m.updatedAt;
   const recent = all
-    .filter((m) => !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
+    .filter((m) => !m.archived && !m.sidechat && !isHiddenDerivedSession(m))
     .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
   const running = listTrayRunningSessions();
@@ -1323,6 +1327,25 @@ function startApp(): void {
     cron = new CronService(sessions, settings, directUsage);
     const stagedStore = new RaceStagedContextStore(join(app.getPath('userData'), 'race-staged'));
     race = new RaceManager(sessions, settings, { readClaudeAliases: readClaudeAliasModelMap, stagedStore });
+    const sessionsForDistill = sessions;
+    specDistill = new SpecDistillService({
+      sessions: sessionsForDistill,
+      userDataDir: () => app.getPath('userData'),
+      onEvent: (event) => domainBus.emit({ type: 'race.distill', event }),
+      getSupportedEfforts: async (engine, modelId) => {
+        try {
+          const info = modelId ? await sessionsForDistill.engineEffortsFor(engine, modelId) : undefined;
+          if (info?.efforts?.length) return info.efforts;
+        } catch {
+          /* fall back to static engine efforts */
+        }
+        const fallback = engineDefaultEfforts(engine);
+        return fallback.length > 0 ? fallback : undefined;
+      },
+    });
+    void specDistill.sweepStranded().catch((err) => {
+      log.warn('race.distill', 'sweepStranded failed on startup', undefined, err);
+    });
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
     // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
     const raceForUsage = race;
@@ -1407,6 +1430,7 @@ function startApp(): void {
       },
       trust: trustService,
       stagedStore,
+      distill: specDistill,
     });
     applicationRef = application;
     void sessionLink.init().catch((err) => log.warn('sessionLink', 'sessionLink init failed', { error: redactErrorLine(err) }));
@@ -2230,6 +2254,7 @@ function startApp(): void {
         .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       const remoteDispose = remote?.disposeAsync() ?? Promise.resolve();
       remoteRacePushCoalescer?.dispose();
+      specDistill?.dispose();
       race?.dispose();
       cron?.stop();
       disposeAntigravityWarmupService();

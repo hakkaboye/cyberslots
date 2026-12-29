@@ -7,6 +7,7 @@
 
 import { planModeSupported, type AppSettings, type EngineEventEnvelope, type SessionMeta } from '@shared/types';
 import { formatXAgentHostLabel } from '@shared/xagent';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { isDuplicateInteractionSurface } from '@shared/interactionPolicy';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -644,7 +645,7 @@ export function reconcileAndPushListChangedImpl(remote: RemoteListChangedHost): 
     .sort()
     .join(',');
   const visible = metas
-    .filter((m) => !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
+    .filter((m) => !m.sidechat && !isHiddenDerivedSession(m))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const signature = `${sidechatIds}#${visible
     .map((m) => `${m.id}\x01${m.title}\x01${m.archived ? 1 : 0}\x01${m.archivedAt ?? 0}\x01${m.pinned ? 1 : 0}\x01${m.locked ? 1 : 0}`)

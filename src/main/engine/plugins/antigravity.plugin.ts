@@ -311,6 +311,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       contextWindow: meta.contextWindow,
       unattended: sessionPolicyFor(meta).unattended,
       readOnly,
+      readOnlyPromptProfile: ctx.readOnlyPromptProfile,
       turnTimeoutMin: settings.engineTurnTimeoutMin,
       cliPath,
       acpArgs: account.acpArgs,

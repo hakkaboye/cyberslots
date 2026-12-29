@@ -113,7 +113,8 @@ import { OpencodeSteerController } from './opencodeSteer';
 import { OpencodeSubagents } from './opencodeSubagents';
 import { OpencodeToolEvents } from './opencodeToolEvents';
 import { splitOpencodeAttachments } from './opencodeAttachments';
-import { buildOpencodeReadOnlyRules, type OpencodePermissionRule } from './subagentConfig';
+import type { SessionToolAccess } from '@shared/sessionPolicy';
+import { buildOpencodeReadOnlyRules, opencodeReadOnlyToolMode, type OpencodePermissionRule } from './subagentConfig';
 import { OpencodeMcpSessionController, type OpencodeMcpSessionBridge } from './opencodeMcpSession';
 import { readOnlyDenyMessage } from '../readOnlyPolicy';
 import { buildPermissionAskedFrameFromDecoded } from './opencodePermissionCard';
@@ -173,6 +174,8 @@ export interface OpencodeAdapterOptions {
   unattended?: boolean;
   /** 只读 sidechat：构造期冻结会话级 permissions 只读规则集。 */
   readOnly?: boolean;
+  /** 工具面能力档（'none' 下发全拒绝规则集，零新增 OpencodeAdapter 分支）。 */
+  toolAccess?: SessionToolAccess;
   /** 回合活性看门狗（分钟）：连续无 SSE 事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
   turnTimeoutMin?: number;
   /** 多根工作区的其余根目录（走会话级 permission ruleset 预放行）。 */
@@ -1297,15 +1300,16 @@ export class OpencodeAdapter
     void this.cancel().catch(() => undefined);
   }
 
-  async assertReadOnlyEnforced(): Promise<{ enforcement: 'permission-ruleset'; active: boolean; toolMode?: 'read-only-tools'; detail?: string }> {
+  async assertReadOnlyEnforced(): Promise<{ enforcement: 'permission-ruleset'; active: boolean; toolMode?: 'read-only-tools' | 'tools-disabled'; detail?: string }> {
     if (!this.readOnly) return { enforcement: 'permission-ruleset', active: false, detail: 'not-read-only' };
+    const toolMode = opencodeReadOnlyToolMode(this.opts.toolAccess);
     if (!this.sessionID || this.disposed) return { enforcement: 'permission-ruleset', active: false, detail: 'not-live' };
     if (this.readOnlySettlementFailed) return { enforcement: 'permission-ruleset', active: false, detail: 'interaction-settlement-failed' };
     if (this.readOnlyDriftSeen) {
       return {
         enforcement: 'permission-ruleset',
         active: false,
-        toolMode: 'read-only-tools',
+        toolMode,
         detail: this.readOnlyDriftReason ?? 'rules-drift',
       };
     }
@@ -1313,17 +1317,18 @@ export class OpencodeAdapter
     try {
       await this.host.ensure(undefined, this.currentDirectory);
     } catch {
-      return { enforcement: 'permission-ruleset', active: false, toolMode: 'read-only-tools', detail: 'rules-unverified' };
+      return { enforcement: 'permission-ruleset', active: false, toolMode, detail: 'rules-unverified' };
     }
     const res = await this.api(ocV2SessionRoute(this.sessionID));
     if (!res.ok) {
       this.readOnlyRulesApplied = false;
-      return { enforcement: 'permission-ruleset', active: false, toolMode: 'read-only-tools', detail: 'rules-unverified' };
+      return { enforcement: 'permission-ruleset', active: false, toolMode, detail: 'rules-unverified' };
     }
     const data = (res.json as Json | undefined)?.data as Json | undefined;
     const expected = buildOpencodeReadOnlyRules(
       this.opts.extraDirs,
       internalDirRules() as unknown as Parameters<typeof buildOpencodeReadOnlyRules>[1],
+      this.opts.toolAccess,
     );
     const expectedFingerprint = readOnlyRuleFingerprint(expected);
     const actualFingerprint = readOnlyRuleFingerprint(data?.permissions);
@@ -1341,11 +1346,11 @@ export class OpencodeAdapter
         });
         void this.cancel().catch(() => undefined);
       }
-      return { enforcement: 'permission-ruleset', active: false, toolMode: 'read-only-tools', detail };
+      return { enforcement: 'permission-ruleset', active: false, toolMode, detail };
     }
     this.readOnlyRulesApplied = true;
     this.readOnlyArmed = true;
-    return { enforcement: 'permission-ruleset', active: true, toolMode: 'read-only-tools' };
+    return { enforcement: 'permission-ruleset', active: true, toolMode };
   }
 
   /** Native fork（服务端复制历史）— sidechat 直接续接。
@@ -1945,7 +1950,7 @@ export class OpencodeAdapter
    */
   private async createSession(): Promise<string> {
     const rules = this.readOnly
-      ? buildOpencodeReadOnlyRules(this.opts.extraDirs, internalDirRules() as unknown as Parameters<typeof buildOpencodeReadOnlyRules>[1])
+      ? buildOpencodeReadOnlyRules(this.opts.extraDirs, internalDirRules() as unknown as Parameters<typeof buildOpencodeReadOnlyRules>[1], this.opts.toolAccess)
       : this.mcpSession
         ? this.mcpSession.buildCreateRules(this.extraDirRules() as unknown as OpencodePermissionRule[])
         : this.extraDirRules();
@@ -1978,7 +1983,7 @@ export class OpencodeAdapter
 
   /** 只读规则 PATCH（fail-closed：失败/拒收原样抛错）。 */
   private async applyReadOnlyRules(sid: string, current?: unknown): Promise<void> {
-    const rules = buildOpencodeReadOnlyRules(this.opts.extraDirs, internalDirRules() as unknown as Parameters<typeof buildOpencodeReadOnlyRules>[1]);
+    const rules = buildOpencodeReadOnlyRules(this.opts.extraDirs, internalDirRules() as unknown as Parameters<typeof buildOpencodeReadOnlyRules>[1], this.opts.toolAccess);
     if (Array.isArray(current) && JSON.stringify(current) === JSON.stringify(rules)) {
       this.readOnlyRulesApplied = true;
       return;

@@ -22,6 +22,7 @@ import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import type { DirectMcpSessionLease } from '../mcp/directMcpLease';
+import type { SessionReadOnlyPromptProfile, SessionToolAccess } from '@shared/sessionPolicy';
 import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -174,6 +175,10 @@ export interface ClaudeAdapterOptions {
   unattended?: boolean;
   /** 只读 sidechat：构造期冻结原生只读围栏（--disallowedTools + 锁 default + L2 白名单）。 */
   readOnly?: boolean;
+  /** 工具面能力档（'none' 传 --tools "" 全禁工具，供 specDistill 隔离）。 */
+  toolAccess?: SessionToolAccess;
+  /** 只读系统指令注入画像（默认 'sidechat'；'none' 不注入 READONLY_SYSTEM_INSTRUCTION）。 */
+  readOnlyPromptProfile?: SessionReadOnlyPromptProfile;
   /** 只读首帧握手超时（测试注入；缺省 4000ms）。 */
   readOnlyInitTimeoutMs?: number;
   /** 原生分叉：从此父会话 id 以 --fork-session 分叉（首个 prompt 处生新 id）。 */

@@ -5,6 +5,7 @@
  */
 
 import type { SessionMeta, SessionWorktree, WorkspaceInfo } from '@shared/types';
+import { isHiddenDerivedSession } from '@shared/sessionPolicy';
 import { pathBaseName, pathKey, sessionProjectKey } from '@shared/remote';
 export { pathBaseName, pathKey, sessionProjectKey };
 
@@ -20,7 +21,7 @@ export { pathBaseName, pathKey, sessionProjectKey };
  * 叶子模块才能既单一真源、又不产生 store → components 的反向依赖。
  */
 export function isSidebarMember(meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>): boolean {
-  return !meta.raceId && !meta.sidechat && meta.derivedKind !== 'xagent';
+  return !meta.sidechat && !isHiddenDerivedSession(meta);
 }
 
 /** 会话 slot 顺序的根目录列表（不去重排序，保持加入顺序）。 */
