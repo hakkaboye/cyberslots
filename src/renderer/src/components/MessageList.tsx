@@ -580,9 +580,14 @@ function MessageList({
             const rootTop = rootRect ? rootRect.top : 0;
             const rootBottom = rootRect ? rootRect.bottom : window.innerHeight;
             const hasRootLayout = rootRect ? rootRect.height > 0 : rootBottom > 0;
-            if (hasRootLayout && (elRect.bottom <= rootTop || elRect.top >= rootBottom)) {
-              // 同帧 rAF 早于 IntersectionObserver 派发：上一批 32 项已将占位推出 0px 真实视口，
-              // 本帧让出等待同帧 directIo(false) 收敛，避免多挂一批冗余 32 项。
+            // 严格分离 + 1px 亚像素余量：Blink IntersectionObserver（threshold:[0]）按 InclusiveIntersect 判定，
+            // 边沿相切（elRect.bottom === rootTop）及 1.25x/1.5x DPI 亚像素取整仍报 isIntersecting:true；
+            // 仅当占位严格远离 root 外框 >1px（数学上保证同帧 Step 15 directIo 必送达 false）才让出防多挂一批 32 项。
+            const DIRECT_OVERSHOOT_EPS_PX = 1;
+            if (
+              hasRootLayout &&
+              (elRect.bottom < rootTop - DIRECT_OVERSHOOT_EPS_PX || elRect.top > rootBottom + DIRECT_OVERSHOOT_EPS_PX)
+            ) {
               return;
             }
           }

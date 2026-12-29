@@ -1315,6 +1315,40 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     await fireScroll(el); // 仍在 500ms switchGuard 内：因未覆写 prevScrollTop，step=-2100 立即打断！
     expect(api!.atBottom).toBe(false);
 
+    // 0b. 同帧拖滚动条离底（!anchoredOrNearBottom）且本次前插净收缩（3000 -> 2500，如偏高占位换成较矮真消息）
+    //     与视口缩放（clientHeight 900 -> 700）：acknowledgePrependScroll 必须同步 prevScrollHeight 与 prevClientHeight
+    //     且保留 prevScrollTop，否则待投递的 onScroll 会误判 contentShrunk=true 或 viewportResized=true 而跳过打断/强拉回底！
+    geo(el, 3000, 900, 0);
+    curKey = 'sess-b-shrink';
+    curItems = ['bs'];
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    expect(scrollTop).toBe(2100);
+    scrollHeight = 2500; // 净收缩（仅改 scrollHeight 隔离 prevScrollHeight 同步）
+    scrollTop = 0;
+    await act(async () => {
+      api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
+    });
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+    // 再单独隔离 !anchoredOrNearBottom 的 prevClientHeight 同步：仅改 clientHeight（900 -> 700）
+    geo(el, 3000, 900, 0);
+    curKey = 'sess-b-vh';
+    curItems = ['bvh'];
+    await act(async () => {
+      root.render(<ProbeSwitch />);
+    });
+    expect(scrollTop).toBe(2100);
+    clientHeight = 700;
+    scrollTop = 0;
+    await act(async () => {
+      api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
+    });
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(false);
+    expect(scrollTop).toBe(0);
+
     // 切回新会话复位并过完 switchGuard
     geo(el, 6400, 900, 5500);
     curKey = 'sess-c';
@@ -1400,8 +1434,9 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     expect(scrollTop).toBe(1995);
     expect(api!.atBottom).toBe(false);
 
-    //     3a-ii（仅预置 downwardIntent=true，downwardAccum=0）：离底发 wheel(+120)，前插锚定到 dist=5，
-    //           若未清零 downwardIntent，queued onScroll 会在闸 3 放行并立刻同步复挂。
+    //     3a-ii（精准隔离 downwardIntent 清零，与 downwardAccum 彻底解耦）：
+    //           离底发 wheel(+120) 后前插落到 dist=50（near && !atEdge，闸 3 中 downwardAccum 分支需 atEdge 才可触发），
+    //           因此唯有 downwardIntent 未清零才会穿透闸 3 立刻同步复挂。
     geo(el, 2000, 900, 900);
     await act(async () => {
       api!.interrupt();
@@ -1410,7 +1445,7 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     await wheel(el, 120); // 预置 downwardIntent=true
     expect(api!.atBottom).toBe(false);
     scrollHeight = 2900;
-    scrollTop = 1995; // dist=5 < edgeLimit 12
+    scrollTop = 1950; // dist=50（near && !atEdge，完全脱离 downwardAccum 路径）
     await act(async () => {
       api!.acknowledgePrependScroll({ snapToBottomIfFollowing: true });
     });
@@ -1480,6 +1515,10 @@ describe('useStickToBottom · 契约 220 比例恢复与 createScrollPositionCac
     await scrollTo(el, 800); // step=-600 < -2, dist=800
     expect(api!.atBottom).toBe(false);
     expect(scrollTop).toBe(800);
+    // 关键二次验证：若 scrollToBottom 未同步 prevScrollHeight，上一步因 contentShrunk=true 跳过打断导致
+    // interrupted 仍为 false；此时无向下手势滑入 near 带（dist=50, !atEdge）会被误复挂为 atBottom=true！
+    await scrollTo(el, 1550);
+    expect(api!.atBottom).toBe(false);
 
     //    4a-ii（仅视口 clientHeight 从 900 缩到 700，scrollHeight 不变）：点击 scrollToBottom 后上拖滚动条
     //          不得被误判为 viewportResized 强拉回底（精准隔离 scrollToBottom 同步 prevClientHeight）。

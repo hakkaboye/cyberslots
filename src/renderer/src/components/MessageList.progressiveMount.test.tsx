@@ -468,10 +468,12 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     expect(idle.callbacks.size).toBe(0);
 
     // 穿越 0px 真实视口边沿进入直露态：独立 directIo 触发，无视 atBottom 改走 requestAnimationFrame + 32 项加速。
+    // 给 scroller 设非零 top=48 隔离 scrollParentOf(el) 滚动根读取（防回落到 window 0 掩盖 bug）；
+    // 所有 spy 挂入 cleanups 保证中途断言失败也能完整恢复。
     const placeholder = scroller.querySelector<HTMLDivElement>('[data-progressive-placeholder]')!;
-    let phRect = { top: -100, bottom: 350, height: 450 };
+    let phRect = { top: -52, bottom: 398, height: 450 };
     const scrollerRectSpy = vi.spyOn(scroller, 'getBoundingClientRect').mockImplementation(
-      () => ({ top: 0, bottom: 900, left: 0, right: 768, width: 768, height: 900, x: 0, y: 0, toJSON: () => ({}) }),
+      () => ({ top: 48, bottom: 948, left: 0, right: 768, width: 768, height: 900, x: 0, y: 48, toJSON: () => ({}) }),
     );
     const phRectSpy = vi.spyOn(placeholder, 'getBoundingClientRect').mockImplementation(
       () => ({
@@ -486,26 +488,37 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
         toJSON: () => ({}),
       }),
     );
+    cleanups.push(() => {
+      scrollerRectSpy.mockRestore();
+      phRectSpy.mockRestore();
+    });
 
     await io.emitDirect(true, 450);
     expect(raf.callbacks.size).toBe(1);
     expect(idle.callbacks.size).toBe(0);
 
-    // 仍在 0px 视口内（bottom=350 > rootTop=0）：rAF 正常推进 +32 项（40 -> 72）并续排下一帧 rAF。
+    // 仍在 0px 视口内（bottom=398 > rootTop=48）：rAF 正常推进 +32 项（40 -> 72）并续排下一帧 rAF。
     await raf.flushOneRaf();
     expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(72);
     expect(raf.callbacks.size).toBe(1);
 
-    // 模拟真实 Chromium 帧流水线：上一批 32 项已把占位推出 0px 视口上方（bottom=-200 <= rootTop=0），
-    // 同帧 Step 13 rAF 先于 Step 15 directIo(false) 执行时必须直接让出，避免多挂一批冗余 32 项！
-    phRect = { top: -650, bottom: -200, height: 450 };
+    // 边沿相切（bottom=48 === rootTop=48，Blink InclusiveIntersect 仍报 isIntersecting:true）：
+    // 不得提前让出造成永久死锁，必须继续推进 +32 项（72 -> 104）！
+    phRect = { top: -402, bottom: 48, height: 450 };
     await raf.flushOneRaf();
-    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(72);
+    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(104);
+    expect(raf.callbacks.size).toBe(1);
+
+    // 严格离开 scroller 上缘 >1px（bottom=40 < 48-1=47，但仍 >0 以严格证明消费了 scrollParentOf 而非 window top=0）：
+    // 同帧 Step 13 rAF 先于 Step 15 directIo(false) 执行时直接让出，避免多挂一批冗余 32 项！
+    phRect = { top: -410, bottom: 40, height: 450 };
+    await raf.flushOneRaf();
+    expect(scroller.querySelectorAll('[data-msg-id]')).toHaveLength(104);
     expect(raf.callbacks.size).toBe(0);
 
     // 同帧 Step 15 directIo(false) 送达后收敛；再次进入直露态并在仍相交时离开，验证 cancelAnimationFrame 立即取消。
     await io.emitDirect(false, 450);
-    phRect = { top: -100, bottom: 350, height: 450 };
+    phRect = { top: -52, bottom: 398, height: 450 };
     await io.emitDirect(true, 450);
     expect(raf.callbacks.size).toBe(1);
     const cancelsBefore = raf.cancelCalls.length;
@@ -517,9 +530,6 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     // 再次进入直露态但 height=0（隐藏容器）：不得误触发加速。
     await io.emitDirect(true, 0);
     expect(raf.callbacks.size).toBe(0);
-
-    scrollerRectSpy.mockRestore();
-    phRectSpy.mockRestore();
   });
 
   it('falls back to setTimeout(16) when IntersectionObserver and requestIdleCallback are both unavailable and cleans up on unmount', async () => {
@@ -619,7 +629,8 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     expect(onBatch).not.toHaveBeenCalled();
 
     // 2. 回合折叠（70 -> 66）：start 保持 30 不变，不误前插隐藏前缀；
-    //    若继续缩减至 <=40（66 -> 25），effectiveStart 必须归零全挂并移除占位节点。
+    //    继续缩减至 35（严格满足 0 < mountState.start(30) < items.length(35) <= 40，精准隔离 items.length <= PROGRESSIVE_INITIAL_TAIL，
+    //    不落入 mountState.start >= items.length 掩盖分支）：effectiveStart 必须归零全挂 35 项并移除占位节点。
     await act(async () => {
       rSeed.render(
         <MessageList
@@ -640,7 +651,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
       rSeed.render(
         <MessageList
           sessionId={sidSeed}
-          messages={msgsSeed.slice(0, 25)}
+          messages={msgsSeed.slice(0, 35)}
           progressiveMount={true}
           atBottom={true}
           fetchTurnCosts={false}
@@ -649,7 +660,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
         />,
       );
     });
-    expect(hSeed.querySelectorAll('[data-msg-id]')).toHaveLength(25);
+    expect(hSeed.querySelectorAll('[data-msg-id]')).toHaveLength(35);
     expect(hSeed.querySelector('[data-progressive-placeholder]')).toBeNull();
     await unmountRoot(rSeed);
 
@@ -1025,6 +1036,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
 
     const scroller = host.querySelector<HTMLDivElement>('[data-chat-scroll]')!;
     const qsSpy = vi.spyOn(scroller, 'querySelector');
+    cleanups.push(() => qsSpy.mockRestore());
 
     // Batch 1 (82 -> 70, done=false, t=20): 首沿放行
     await idle.flushOneIdle();
@@ -1217,5 +1229,11 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
       await vi.advanceTimersByTimeAsync(20);
     });
     expect(qsSpy.mock.calls.length).toBe(callsBeforeSid3B1 + perTick);
+
+    // 3. 卸载时必须清理仍在挂起的尾沿定时器（精准覆盖 StreamViewport effect cleanup）：
+    await idle.flushOneIdle(); // sid3 B2 挂起尾沿定时器
+    expect(vi.getTimerCount()).toBe(1);
+    await unmountRoot(root);
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
