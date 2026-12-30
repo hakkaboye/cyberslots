@@ -121,3 +121,12 @@ export function optionalEnumArg(
   const text = label ?? list.join("/");
   return L(`${prefix} 的 ${field} 仅支持 ${text}`, `${prefix} ${field} only supports ${text}`);
 }
+
+export const ASCII_WS_CLASS_SRC = "[ \\t\\r\\n\\f\\v]+";
+const ASCII_WS_RUN_RE = new RegExp(ASCII_WS_CLASS_SRC, "g");
+const ASCII_WS_EDGE_RE = new RegExp(`^${ASCII_WS_CLASS_SRC}|${ASCII_WS_CLASS_SRC}$`, "g");
+
+/** 仅折叠 ASCII 空白（保留 NBSP `\u00a0` 等非 ASCII 字符语义，避免 `.trim()` / `\s` 误伤）。 */
+export function normalizeAsciiWhitespace(text: string): string {
+  return text.replace(ASCII_WS_RUN_RE, " ").replace(ASCII_WS_EDGE_RE, "");
+}

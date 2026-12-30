@@ -15,7 +15,7 @@ import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
 import { invokePageFn } from "./pageEval";
-import { BUDGET } from "./policy";
+import { BUDGET } from "./budget";
 import { textResult, type PageToolResult } from "./toolResult";
 
 export type NavWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";

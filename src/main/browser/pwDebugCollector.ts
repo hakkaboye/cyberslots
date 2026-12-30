@@ -37,7 +37,8 @@ import type {
   NetworkBufferSnapshot,
   NetworkRequestTiming,
 } from "./dataTools";
-import { BUDGET, redactPostDataLike } from "./policy";
+import { BUDGET } from "./budget";
+import { redactPostDataLike } from "./policyRedaction";
 import { maskExtraSensitivePostKeys } from "./policyRedaction";
 import { L } from "../i18n";
 

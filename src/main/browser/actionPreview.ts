@@ -12,7 +12,8 @@ import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
 import { BUDGET } from "./budget";
 import { redactUrlForTool } from "../util/urlRedact";
-import type { BrowserToolDef } from "./policy";
+import type { BrowserToolDef } from "./toolDefs";
+import { effectiveTier } from "./toolSpec";
 import { clampInt, originKeyOfUrl } from "./snapshotWire";
 import { parseStorageType } from "./storageArgs";
 
@@ -57,9 +58,10 @@ export async function buildActionPreview(
   summary: string,
   sessionId: string,
 ): Promise<BrowserActionPreview> {
+  const tier = effectiveTier(def, args);
   const preview: BrowserActionPreview = {
     tool: def.name,
-    tier: def.tier,
+    tier,
     summary,
   };
   if (typeof args.selector === "string") preview.selector = args.selector;
@@ -109,7 +111,7 @@ export async function buildActionPreview(
         def.name === "get_network" ||
         def.name === "get_network_errors" ||
         def.name === "get_storage";
-      if (def.tier === "inspect" && isDataAccessTool) {
+      if (tier === "inspect" && isDataAccessTool) {
         const wb = host.builtinWebBrowser();
         const tabId = wb
           ? await host.builtinTabIdForPage(sessionId, ref, page)
@@ -226,8 +228,13 @@ export async function buildActionPreview(
           : "localStorage";
   preview.outbound = {
     captures:
-      def.tier === "inspect"
-        ? def.name === "memory_snapshot"
+      tier === "inspect"
+        ? def.name === "downloads"
+          ? L(
+              "读取已下载文件内容（downloads read；逐次审批）",
+              "Read downloaded file contents (downloads read; per-call approval)",
+            )
+          : def.name === "memory_snapshot"
           ? args.mode === "heap"
             ? L(
                 "目标页完整 V8 堆快照文件（.heapsnapshot，仅写盘路径回执，不回传原始堆数据；恒逐次审批）",

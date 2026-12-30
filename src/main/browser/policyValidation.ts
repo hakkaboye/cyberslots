@@ -6,6 +6,7 @@
 
 import {
   firstValidationError,
+  normalizeAsciiWhitespace,
   optionalBooleanArg,
   optionalEnumArg,
   optionalFiniteNumberArg,
@@ -13,25 +14,32 @@ import {
   optionalIntRangeArg,
   optionalNonEmptyStringArg,
 } from "./argValidation";
-import { validateAuditArgs } from "./auditTool";
 import { BUDGET } from "./budget";
 import { SOURCE_FILTER_VALUES } from "./consoleSourceKind";
-import { validateCoverageArgs } from "./coverageTool";
-import { validateDownloadsArgs } from "./downloadTool";
-import { validateCssStylesArgs } from "./cssStylesTool";
-import { validateGetIssuesArgs, validateMemorySnapshotArgs } from "./diagnosticsTool";
-import { validateEmulateArgs } from "./emulateTool";
 import { validateClickButtonArg } from "./inputClickOptions";
-import { validateDragArgs, validateHandleDialogArgs, validateUploadFileArgs } from "./inputTools";
-import { normalizeAsciiWhitespace } from "./pageEval";
 import { validateMockClearArgs, validateMockEnabledArgs, validateMockListArgs, validateMockRouteArgs } from "./mockRouteSpec";
 import { validateHistoryNavArgs, validateNavigatePageArgs, validateNewPageArgs, validateReloadArgs } from "./navArgs";
-import { validatePerfAnalyzeArgs, validatePerfStartArgs, validatePerfStopArgs } from "./performanceTool";
-import { validateScreencastStartArgs, validateScreencastStopArgs } from "./screencastTool";
-import { validateTakeScreenshotArgs } from "./screenshotTool";
 import { validateStorageArgs } from "./storageArgs";
-import { validateVerifyPageArgs } from "./verifyTool";
-import { validateVisualCompareArgs } from "./visualCompareTool";
+import {
+  validateAuditArgs,
+  validateCoverageArgs,
+  validateCssStylesArgs,
+  validateDownloadsArgs,
+  validateDragArgs,
+  validateEmulateArgs,
+  validateGetIssuesArgs,
+  validateHandleDialogArgs,
+  validateMemorySnapshotArgs,
+  validatePerfAnalyzeArgs,
+  validatePerfStartArgs,
+  validatePerfStopArgs,
+  validateScreencastStartArgs,
+  validateScreencastStopArgs,
+  validateTakeScreenshotArgs,
+  validateUploadFileArgs,
+  validateVerifyPageArgs,
+  validateVisualCompareArgs,
+} from "./toolArgSpecs";
 import { L } from "../i18n";
 
 const DELEGATED_VALIDATORS: Readonly<

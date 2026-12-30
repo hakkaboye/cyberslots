@@ -20,17 +20,28 @@ import { basename, delimiter, dirname, extname, join } from "node:path";
 
 import type { Page } from "playwright-core";
 
-import { pathBaseName } from "@shared/remote";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
 import { L } from "../i18n";
 import { killProcessTree } from "../platform/processTree";
-
-export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames" | "png";
+import {
+  inferRecordingFormat,
+  isRecordingFormat,
+  summarizeScreencastArgs,
+  validateScreencastStartArgs,
+  validateScreencastStopArgs,
+  type RecordingFormat,
+} from "./toolArgSpecs/mediaPerfArgs";
+export { SCREENCAST_START_TOOL_DEF, SCREENCAST_STOP_TOOL_DEF } from "./toolDefs";
+export {
+  inferRecordingFormat,
+  summarizeScreencastArgs,
+  validateScreencastStartArgs,
+  validateScreencastStopArgs,
+  type RecordingFormat,
+};
 
 const MAX_RECORDING_FRAMES = 600;
 const MAX_RECORDING_BYTES = 64 * 1024 * 1024;
@@ -91,44 +102,6 @@ export interface ScreencastToolHost {
   visualCodec?: ScreencastVisualCodec;
 }
 
-export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
-  name: "screencast_start",
-  tier: "write",
-  description: "Start recording page frames.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      format: {
-        type: "string",
-        enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-      },
-      filePath: { type: "string" },
-      maxWidth: { type: "integer", minimum: 160, maximum: 3840 },
-      maxHeight: { type: "integer", minimum: 120, maximum: 2160 },
-      quality: { type: "integer", minimum: 10, maximum: 100 },
-      intervalMs: { type: "integer", minimum: 50, maximum: 5000 },
-      showOverlay: { type: "boolean" },
-    },
-  },
-};
-
-export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
-  name: "screencast_stop",
-  tier: "write",
-  description: "Stop recording and export replay/video/frames.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      filePath: { type: "string" },
-      format: {
-        type: "string",
-        enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-      },
-    },
-  },
-};
-
 function isPngBuffer(buf: Buffer): boolean {
   return buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
 }
@@ -138,90 +111,6 @@ function pngOrJpegSize(buf: Buffer): { width: number; height: number } | undefin
     return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
   }
   return jpegSize(buf);
-}
-
-function isRecordingFormat(raw: unknown): raw is RecordingFormat {
-  return (
-    raw === "html" ||
-    raw === "mjpeg" ||
-    raw === "mp4" ||
-    raw === "webm" ||
-    raw === "frames" ||
-    raw === "png"
-  );
-}
-
-export function inferRecordingFormat(filePath: string | undefined, explicitFormat: unknown): RecordingFormat {
-  if (isRecordingFormat(explicitFormat)) return explicitFormat;
-  if (filePath) {
-    const ext = extname(filePath).toLowerCase();
-    if (ext === ".mp4") return "mp4";
-    if (ext === ".webm") return "webm";
-    if (ext === ".png") return "png";
-    if (ext === ".mjpeg" || ext === ".mjpg") return "mjpeg";
-    if (ext === ".html" || ext === ".htm") return "html";
-    if (!ext) return "frames";
-  }
-  return "html";
-}
-
-export function validateScreencastStartArgs(args: Record<string, unknown>): string | undefined {
-  if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return L("screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames/png", "screencast_start format must be html/mjpeg/mp4/webm/frames/png");
-  }
-  if (
-    args.filePath !== undefined &&
-    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
-  ) {
-    return L("screencast_start 的 filePath 需为非空合法路径", "screencast_start filePath must be a valid non-empty path");
-  }
-  const intRange = (val: unknown, name: string, min: number, max: number): string | undefined => {
-    if (val === undefined) return undefined;
-    if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
-      return L(`screencast_start 的 ${name} 需为 ${min}-${max} 的整数`, `screencast_start ${name} must be an integer between ${min} and ${max}`);
-    }
-    return undefined;
-  };
-  return (
-    intRange(args.maxWidth, "maxWidth", 160, 3840) ??
-    intRange(args.maxHeight, "maxHeight", 120, 2160) ??
-    intRange(args.quality, "quality", 10, 100) ??
-    intRange(args.intervalMs, "intervalMs", 50, 5000) ??
-    (args.showOverlay !== undefined && typeof args.showOverlay !== "boolean"
-      ? L("screencast_start 的 showOverlay 需要布尔值", "screencast_start showOverlay must be a boolean")
-      : undefined)
-  );
-}
-
-export function validateScreencastStopArgs(args: Record<string, unknown>): string | undefined {
-  if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return L("screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames/png", "screencast_stop format must be html/mjpeg/mp4/webm/frames/png");
-  }
-  if (
-    args.filePath !== undefined &&
-    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
-  ) {
-    return L("screencast_stop 的 filePath 需为非空合法路径", "screencast_stop filePath must be a valid non-empty path");
-  }
-  return undefined;
-}
-
-export function summarizeScreencastArgs(toolName: string, args: Record<string, unknown>): string {
-  const fmt = typeof args.format === "string" ? args.format : undefined;
-  const path = typeof args.filePath === "string" && args.filePath.trim() ? args.filePath.trim() : undefined;
-  const extra = [
-    fmt,
-    path ? `file=${pathBaseName(path)}` : undefined,
-    fmt === "frames" ? undefined : L("+首末帧", "+first/last frames"),
-  ].filter(Boolean).join(" ");
-  if (toolName === "screencast_start") {
-    return extra
-      ? L(`开始录制页面视频（${extra}）`, `Start page screencast (${extra})`)
-      : L("开始录制页面视频", "Start page screencast");
-  }
-  return extra
-    ? L(`停止录制并导出视频（${extra}）`, `Stop screencast & export (${extra})`)
-    : L("停止录制并导出视频", "Stop screencast & export");
 }
 
 function uniqueSampleFramePath(candidate: string): string {

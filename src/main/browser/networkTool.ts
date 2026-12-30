@@ -21,7 +21,9 @@ import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
-import { BUDGET, hostMatchesWhitelist, redactErrorEntry } from "./policy";
+import { hostMatchesWhitelist } from "../infra/approvalGate";
+import { BUDGET } from "./budget";
+import { redactErrorEntry } from "./policyRedaction";
 import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
 
 export interface NetworkToolHost {

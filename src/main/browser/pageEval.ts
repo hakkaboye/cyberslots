@@ -59,14 +59,8 @@ export function isTransientWaitError(err: unknown): boolean {
   return TRANSIENT_WAIT_ERR_RE.test(msg);
 }
 
-export const ASCII_WS_CLASS_SRC = "[ \\t\\r\\n\\f\\v]+";
-const ASCII_WS_RUN_RE = new RegExp(ASCII_WS_CLASS_SRC, "g");
-const ASCII_WS_EDGE_RE = new RegExp(`^${ASCII_WS_CLASS_SRC}|${ASCII_WS_CLASS_SRC}$`, "g");
-
-/** 仅折叠 ASCII 空白（保留 NBSP `\u00a0` 等非 ASCII 字符语义，避免 `.trim()` / `\s` 误伤）。 */
-export function normalizeAsciiWhitespace(text: string): string {
-  return text.replace(ASCII_WS_RUN_RE, " ").replace(ASCII_WS_EDGE_RE, "");
-}
+import { ASCII_WS_CLASS_SRC, normalizeAsciiWhitespace } from "./argValidation";
+export { ASCII_WS_CLASS_SRC, normalizeAsciiWhitespace };
 
 class PredicateWaitTimeoutError extends Error {
   constructor(message: string) {

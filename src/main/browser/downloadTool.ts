@@ -5,44 +5,13 @@
 import { L } from "../i18n";
 import { sleep } from "../util/async";
 import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from "../webbrowser/downloadAgent";
-import type { BrowserToolDef } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
-
-export const DOWNLOADS_TOOL_DEF: BrowserToolDef = {
-  name: "downloads",
-  tier: "read",
-  description: "List/wait/verify owned downloads (size + SHA-256, no paths).",
-  inputSchema: {
-    type: "object",
-    properties: {
-      action: { type: "string", enum: ["list", "wait", "verify"] },
-      id: { type: "string" },
-      timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
-    },
-    required: ["action"],
-  },
-};
+export { DOWNLOADS_TOOL_DEF } from "./toolDefs";
+export { validateDownloadsArgs } from "./toolArgSpecs/inspectArgs";
 
 export interface DownloadsToolHost {
   agentDownloadSnapshot?: (sessionId: string) => Promise<AgentDownloadSnapshotItem[]>;
   agentDownloadVerify?: (sessionId: string, id: string) => Promise<AgentDownloadVerifyResult>;
-}
-
-export function validateDownloadsArgs(args: Record<string, unknown>): string | undefined {
-  const action = args.action;
-  if (action !== "list" && action !== "wait" && action !== "verify") {
-    return L("downloads 的 action 需为 list/wait/verify", "downloads action must be list, wait, or verify");
-  }
-  if (action !== "list" && (typeof args.id !== "string" || !args.id.trim())) {
-    return L(`downloads ${action} 需要非空 id`, `downloads ${action} requires a non-empty id`);
-  }
-  if (
-    args.timeoutMs !== undefined &&
-    (typeof args.timeoutMs !== "number" || !Number.isInteger(args.timeoutMs) || args.timeoutMs < 1000 || args.timeoutMs > 120_000)
-  ) {
-    return L("downloads 的 timeoutMs 需为 1000-120000 整数", "downloads timeoutMs must be an integer between 1000 and 120000");
-  }
-  return undefined;
 }
 
 function json(value: unknown, isError = false): PageToolResult {

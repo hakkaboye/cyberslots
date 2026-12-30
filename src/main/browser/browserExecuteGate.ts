@@ -36,6 +36,7 @@ import type { PageRef } from "./pageRef";
 import {
   GrantMemory,
   decideGate,
+  effectiveTier,
   grantKey,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
@@ -44,7 +45,10 @@ import {
   toolDef,
   validateArgs,
   type BrowserToolDef,
+  type SaveTargetLike,
 } from "./policy";
+import { buildSaveTarget, refreshSaveTarget } from "./saveTarget";
+import { SAVE_PATH_TOOL_NAMES } from "./toolSpec";
 import {
   SensitiveWriteApprovalRequired,
   type InspectContextSnapshot,
@@ -134,6 +138,7 @@ export interface BrowserExecuteHost {
     args: Record<string, unknown>,
     reason: string,
     memKey?: string,
+    saveTarget?: SaveTargetLike,
   ) => Promise<BrowserApprovalResult>;
   deniedByApproval: (
     summary: string,
@@ -156,6 +161,7 @@ export interface BrowserExecuteHost {
     error: string | undefined,
     sessionId: string,
     turnStale?: boolean,
+    args?: Record<string, unknown>,
   ) => void;
   trackStagedUpload?: (sessionId: string, stagingDir: string) => void;
   clearStagedUploads?: (sessionId: string) => void;
@@ -171,15 +177,6 @@ export interface BrowserExecuteHost {
     expectedPage?: Page,
   ) => Promise<PageToolResult>;
 }
-
-const SAVE_PATH_TOOLS: ReadonlySet<string> = new Set([
-  "take_screenshot",
-  "visual_compare",
-  "screencast_start",
-  "screencast_stop",
-  "performance_stop_trace",
-  "memory_snapshot",
-]);
 
 function precheckCapability(
   h: BrowserExecuteHost,
@@ -240,13 +237,15 @@ export async function executeBrowserToolImpl(
   if (!h.settings.get().browserUse.enabled)
     return textResult(L("browser use 未开启", "browser use is disabled"), true);
   const browserUse = h.settings.get().browserUse;
-  if (def.tier === "inspect" && browserUse.devtoolsReadPolicy === "off")
+  const tier = effectiveTier(def, args);
+  if (tier === "inspect" && browserUse.devtoolsReadPolicy === "off")
     return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
 
   const argError = validateArgs(def, args);
   if (argError) return textResult(argError, true);
 
   let uploadRealPath: string | undefined;
+  let saveTarget: SaveTargetLike | undefined;
   let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
   let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
   let stagedUploadDir: string | undefined;
@@ -317,12 +316,13 @@ export async function executeBrowserToolImpl(
     if (!pre.ok) return textResult(pre.error, true);
     pendingScriptRead = { kind: "eval", rawPath: args.scriptPath };
   }
-  if (SAVE_PATH_TOOLS.has(def.name) && typeof args.filePath === "string") {
+  if (SAVE_PATH_TOOL_NAMES.has(def.name) && typeof args.filePath === "string") {
     const isFramesDir =
       (def.name === "screencast_start" || def.name === "screencast_stop") &&
       inferRecordingFormat(args.filePath, args.format) === "frames";
+    const sessionPayloadDir = h.payloadDir(sessionId);
     const verdict = admitSavePath(args.filePath, {
-      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
       guardRules: h.settings.get().fsGuard,
       allowDirectory: isFramesDir,
       requireDirectory: isFramesDir,
@@ -334,13 +334,15 @@ export async function executeBrowserToolImpl(
         reason: verdict.reason,
         pathChars: args.filePath.length,
       });
-      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId);
+      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId, false, args);
       return textResult(saveDeniedText(verdict.reason), true);
     }
     uploadRealPath = verdict.realPath;
+    saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
   } else if (def.name === "get_network" && typeof args.responseFilePath === "string" && args.responseFilePath.trim()) {
+    const sessionPayloadDir = h.payloadDir(sessionId);
     const verdict = admitSavePath(args.responseFilePath, {
-      roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+      roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
       guardRules: h.settings.get().fsGuard,
     });
     if (!verdict.ok) {
@@ -350,10 +352,11 @@ export async function executeBrowserToolImpl(
         reason: verdict.reason,
         pathChars: args.responseFilePath.length,
       });
-      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId);
+      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId, false, args);
       return textResult(saveDeniedText(verdict.reason), true);
     }
     uploadRealPath = verdict.realPath;
+    saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
   }
 
   const startedAt = Date.now();
@@ -451,9 +454,10 @@ export async function executeBrowserToolImpl(
       browserUse.navWhitelist,
       sessInfo?.permissionMode,
       sessInfo?.planMode,
+      saveTarget,
     );
     if (gate.decision === "approve") {
-      if (def.tier === "inspect") {
+      if (tier === "inspect") {
         inspectSnap = h.inspectContextSnapshot
           ? await h.inspectContextSnapshot(sessionId, def.name, args)
           : { host: await h.inspectContextHost(sessionId), origin: "", hadPage: false };
@@ -465,14 +469,17 @@ export async function executeBrowserToolImpl(
         def,
         contextHost ?? "",
         browserUse.devtoolsWhitelist ?? [],
+        args,
+        saveTarget,
       );
-      const memKey = grantKey(sessionId, def, args, contextHost);
+      const memKey = grantKey(sessionId, def, args, contextHost, saveTarget);
       const remembered = !!memKey && h.grants.has(memKey);
       const forcedApproval = requiresPerCallApproval(
         def,
         args,
         sessInfo?.permissionMode,
         sessInfo?.planMode,
+        saveTarget,
       );
       const networkBody =
         def.name === "get_network" &&
@@ -495,7 +502,7 @@ export async function executeBrowserToolImpl(
         if (autoMode || devtoolsBypass) {
           log.info("browser", "免审批直通：跳过审批直接执行", {
             tool: def.name,
-            tier: def.tier,
+            tier,
             mode: sessInfo?.permissionMode,
             devtoolsBypass,
             sessionId,
@@ -516,7 +523,8 @@ export async function executeBrowserToolImpl(
           def,
           args,
           gate.reason,
-          memKey,
+          sensitive ? undefined : memKey,
+          saveTarget,
         );
         if (!approval.approved) {
           const denied = h.deniedByApproval(
@@ -538,7 +546,7 @@ export async function executeBrowserToolImpl(
         }
         sensitiveApproved = sensitive;
       }
-    } else if (def.tier === "write" && autoMode) {
+    } else if (tier === "write" && autoMode) {
       if (await h.probeActionSensitive(sessionId, def, args)) {
         const probe = await h.resolveProbePage(sessionId, def.name, args);
         retryTarget = probe ? await captureRetryTarget(probe) : undefined;
@@ -547,7 +555,8 @@ export async function executeBrowserToolImpl(
           def,
           args,
           L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
-          grantKey(sessionId, def, args),
+          undefined,
+          saveTarget,
         );
         if (!approval.approved) {
           const denied = h.deniedByApproval(summary, undefined, {
@@ -586,7 +595,7 @@ export async function executeBrowserToolImpl(
     };
 
     while (true) {
-      h.sessionGate.assertWriteAllowed(sessionId, def.name);
+      h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
       try {
         const result = await h.sessionGate.withLock(
           sessionId,
@@ -594,8 +603,12 @@ export async function executeBrowserToolImpl(
             if (isSessionStale()) return staleSessionResult();
             if (isCallAborted()) return textResult(callCancelledText(), true);
             if (retryTarget && !(await retryPageCurrent(retryTarget.page)))
-              return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
-            if (def.tier === "inspect" && inspectSnap) {
+              return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
+            const liveSaveTarget = saveTarget ? await refreshSaveTarget(saveTarget) : undefined;
+            if (saveTarget && liveSaveTarget && !saveTarget.exists && liveSaveTarget.exists && saveTarget.isolated) {
+              return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
+            }
+            if (tier === "inspect" && inspectSnap) {
               const liveSnap = h.inspectContextSnapshot
                 ? await h.inspectContextSnapshot(sessionId, def.name, args)
                 : undefined;
@@ -617,7 +630,7 @@ export async function executeBrowserToolImpl(
                   builtinMismatch ||
                   originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
                 ) {
-                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
                 }
               } else if (inspectSnap.hadPage && liveSnap) {
                 const targetMismatch = inspectSnap.builtinTarget
@@ -628,14 +641,14 @@ export async function executeBrowserToolImpl(
                       liveSnap.builtinTargetId &&
                       liveSnap.builtinTargetId !== inspectSnap.builtinTargetId);
                 if (targetMismatch) {
-                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
                 }
               } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
                 if (
                   /^https?:/.test(liveSnap.origin) ||
                   (inspectSnap.expectCreateAgent && liveSnap.builtinTarget?.owner === "user")
                 ) {
-                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
                 }
                 execution.expectedInspectOrigin = liveSnap.origin;
                 if (liveSnap.builtinTarget) {
@@ -657,9 +670,11 @@ export async function executeBrowserToolImpl(
                     def,
                     currentHost,
                     currentWhitelist,
+                    args,
+                    liveSaveTarget,
                   )
                 ) {
-                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+                  return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
                 }
                 if (execution.networkOriginFilter) {
                   execution.networkOriginFilter = {
@@ -669,7 +684,7 @@ export async function executeBrowserToolImpl(
                 }
               }
             }
-            h.sessionGate.assertWriteAllowed(sessionId, def.name);
+            h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
             if (sessionId) h.setFocusSessionId(sessionId);
             if (pendingInlineUpload && !uploadRealPath) {
               const staged = stageInlineUpload(
@@ -820,7 +835,8 @@ export async function executeBrowserToolImpl(
           def,
           args,
           L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
-          grantKey(sessionId, def, args),
+          undefined,
+          saveTarget,
         );
         if (!approval.approved) {
           const denied = h.deniedByApproval(summary, undefined, {
@@ -915,6 +931,7 @@ export async function executeBrowserToolImpl(
       error,
       sessionId,
       turnStale,
+      args,
     );
   }
 }

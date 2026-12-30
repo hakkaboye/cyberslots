@@ -1,0 +1,152 @@
+/**
+ * policyGate —— 浏览器审批策略闸口（L1-Gate：消费 L0 ToolSpec，向 D17 infra/approvalGate 反向注入）。
+ *
+ * 绝不被 L3 业务工具反向 import；集中持有 decideGate / grantKey / requiresPerCallApproval /
+ * isDevtoolsWhitelisted / buildBrowserApprovalPolicy，消除审批卡与执行闸门双口径漂移。
+ */
+
+import type { BrowserToolTier, PermissionMode } from "@shared/types";
+
+import { L } from "../i18n";
+import {
+  createBrowserDecideGate,
+  createBrowserGrantKey,
+  hostMatchesWhitelist,
+  type BrowserGateDecision,
+  type SaveTargetLike,
+} from "../infra/approvalGate";
+import { mockRouteGateReason } from "./mockRouteSpec";
+import { parseStorageType, storageLabel } from "./storageArgs";
+import type { BrowserToolDef } from "./toolDefs";
+import {
+  effectiveTier,
+  hasSavePathArg,
+  navigateApprovalReasonSpec,
+  perCallApprovalReasonSpec,
+  requiresPerCallApprovalSpec,
+  saveApprovalRequiredSpec,
+} from "./toolSpec";
+
+export type { SaveTargetLike };
+export type GateDecision = BrowserGateDecision;
+
+export function requiresPerCallApproval(
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  mode?: PermissionMode,
+  planMode?: boolean,
+  saveTarget?: SaveTargetLike,
+): boolean {
+  return requiresPerCallApprovalSpec(def, args, mode, planMode, saveTarget);
+}
+
+/**
+ * 数据采集白名单命中判定（向后兼容 3/4/5 参调用）：
+ * - 仅 `get_network` / `get_storage` 参与（`get_console` 不按域预授权）；
+ * - `get_storage(values=true)` 恒 fail-closed 返回 `false`（任何白名单均不绕过真实键值逐次审批）；
+ * - `get_network({ responseFilePath })` 缺 `saveTarget` 或非隔离/覆写文件恒 fail-closed 返回 `false`
+ *   （隔离目录非覆写写盘仍允许命中该域白名单）。
+ */
+export function isDevtoolsWhitelisted(
+  def: BrowserToolDef,
+  host: string,
+  whitelist: string[],
+  args?: Record<string, unknown>,
+  saveTarget?: SaveTargetLike,
+): boolean {
+  if (effectiveTier(def, args) !== "inspect") return false;
+  if (def.name !== "get_network" && def.name !== "get_storage") return false;
+  if (args) {
+    if (def.name === "get_storage" && args.values === true) return false;
+    if (def.name === "get_network" && typeof args.responseFilePath === "string" && args.responseFilePath.trim()) {
+      if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return false;
+    }
+  }
+  return !!host && hostMatchesWhitelist(host, whitelist);
+}
+
+export const decideGate = createBrowserDecideGate<BrowserToolDef>({
+  effectiveTier,
+  requiresPerCallApproval,
+  saveApprovalRequired: saveApprovalRequiredSpec,
+  perCallApprovalReason: perCallApprovalReasonSpec,
+  navigateApprovalReason: navigateApprovalReasonSpec,
+  mockRouteGateReason,
+  storageLabel,
+  parseStorageType,
+});
+
+export const grantKey = createBrowserGrantKey<BrowserToolDef>({
+  effectiveTier,
+  requiresPerCallApproval,
+  hasSavePathArg,
+});
+
+export interface BrowserApprovalOption {
+  optionId: string;
+  name: string;
+  kind: "allow_once" | "allow_always" | "reject_once";
+}
+
+export interface BrowserApprovalPolicy {
+  readonly tier: BrowserToolTier;
+  readonly forcedApproval: boolean;
+  readonly hideSessionOption: boolean;
+  readonly grantOnAllow: boolean;
+  readonly options: readonly BrowserApprovalOption[];
+}
+
+/**
+ * 审批卡选项与 `grantOnAllow` 单一策略真源（供 BrowserService.requestApproval 消费）：
+ * - 双锁：`hideSessionOption = forcedApproval || memKey === undefined`（绝不移除 forcedApproval）；
+ * - 强制逐次审批、敏感字段（memKey=undefined）与非隔离/覆写落盘一律仅显示 `['allow', 'reject']`；
+ * - 隔离目录非覆写写盘显示明确隔离文案；`grantOnAllow` 严禁对落盘调用生效。
+ */
+export function buildBrowserApprovalPolicy(
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  memKey: string | undefined,
+  devtoolsReadPolicy: "off" | "ask" | "session" | undefined,
+  saveTarget?: SaveTargetLike,
+): BrowserApprovalPolicy {
+  const tier = effectiveTier(def, args);
+  const forcedApproval = requiresPerCallApproval(def, args, undefined, undefined, saveTarget);
+  const hideSessionOption = forcedApproval || memKey === undefined;
+  const sessionOptionName =
+    memKey?.includes("|save:")
+      ? L("本会话允许写入隔离目录", "Allow writing to isolated directory for session")
+      : def.name === "get_network" && memKey?.endsWith(":isolated")
+        ? L(
+            "本会话允许该域 network 正文写入隔离目录",
+            "Allow writing network bodies for this domain to isolated directory",
+          )
+        : def.name === "get_network" && (args.includeBody === true || typeof args.responseFilePath === "string")
+          ? L("本会话允许该域 network 正文", "Allow network bodies for this domain")
+          : L("本会话允许该域", "Allow this domain for session");
+
+  const options: BrowserApprovalOption[] = hideSessionOption
+    ? [
+        { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
+        { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
+      ]
+    : [
+        { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
+        { optionId: "allow_session", name: sessionOptionName, kind: "allow_always" },
+        { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
+      ];
+
+  const grantOnAllow =
+    tier === "inspect" &&
+    !forcedApproval &&
+    memKey !== undefined &&
+    !hasSavePathArg(def, args) &&
+    devtoolsReadPolicy === "session";
+
+  return {
+    tier,
+    forcedApproval,
+    hideSessionOption,
+    grantOnAllow,
+    options,
+  };
+}

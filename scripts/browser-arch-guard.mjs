@@ -1,0 +1,473 @@
+#!/usr/bin/env node
+/**
+ * browser-arch-guard — 内置浏览器 MCP 架构层级与纯度静态 AST 门禁（契约 205）。
+ *
+ * 强制守卫规则：
+ *   B1 no-scattered-tool-defs  禁止在 src/main/browser/toolDefs/** 之外以字面量声明 *_TOOL_DEF
+ *   B2 l0-pure                 L0 纯叶子（toolDefs/**、toolArgSpecs/**、toolSpec.ts、inlineUploadArgs.ts、
+ *                              screenshotArgs.ts、emulateArgs.ts、argValidation.ts、toolResult.ts、budget.ts、
+ *                              policyRedaction.ts）零非 type-only 的 electron/playwright-core 依赖（含传递边），
+ *                              且严禁向 L1/L3 产生 value import 或 export ... from 边（物理断 D7 环）
+ *   B3 policy-no-l3            policy.ts / policyValidation.ts / policyGate.ts 对 L3 工具实现零 value import / export from
+ *   B4 l3-no-policy            非门禁文件对 ./policy / ./policyValidation / ./policyGate / ./toolPipeline 零 value import
+ *   (Step 1.2 将启用 B5 全族写盘原语/tmpdir 扫描；Step 2.5b 将启用 B6 业务层零 isBuiltinHost 扫描)
+ *
+ * 用法：
+ *   node scripts/browser-arch-guard.mjs            # 校验仓库（0 通过 / 1 违规）
+ *   node scripts/browser-arch-guard.mjs --selftest # 合成正反例自检（契约 205）
+ */
+
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
+
+const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const BROWSER_DIR = 'src/main/browser';
+
+const L0_FILES = new Set([
+  'src/main/browser/toolSpec.ts',
+  'src/main/browser/inlineUploadArgs.ts',
+  'src/main/browser/screenshotArgs.ts',
+  'src/main/browser/emulateArgs.ts',
+  'src/main/browser/argValidation.ts',
+  'src/main/browser/toolResult.ts',
+  'src/main/browser/budget.ts',
+  'src/main/browser/policyRedaction.ts',
+]);
+
+const L1_FILES = new Set([
+  'src/main/browser/artifactBroker.ts',
+  'src/main/browser/toolResponse.ts',
+  'src/main/browser/policy.ts',
+  'src/main/browser/policyValidation.ts',
+  'src/main/browser/policyGate.ts',
+  'src/main/browser/toolPipeline.ts',
+]);
+
+const POLICY_GATE_FILES = new Set([
+  'src/main/browser/policy.ts',
+  'src/main/browser/policyValidation.ts',
+  'src/main/browser/policyGate.ts',
+]);
+
+const POLICY_ALLOWED_CONSUMERS = new Set([
+  'src/main/browser/policy.ts',
+  'src/main/browser/policyValidation.ts',
+  'src/main/browser/policyGate.ts',
+  'src/main/browser/browserExecuteGate.ts',
+  'src/main/browser/toolPipeline.ts',
+  'src/main/browser/BrowserService.ts',
+]);
+
+const POLICY_TARGET_FILES = new Set([
+  'src/main/browser/policy.ts',
+  'src/main/browser/policyValidation.ts',
+  'src/main/browser/policyGate.ts',
+  'src/main/browser/toolPipeline.ts',
+]);
+
+const L3_FILES = new Set([
+  'src/main/browser/auditTool.ts',
+  'src/main/browser/browserDomTools.ts',
+  'src/main/browser/BrowserService.ts',
+  'src/main/browser/browserToolRunner.ts',
+  'src/main/browser/capabilitiesTool.ts',
+  'src/main/browser/consoleTool.ts',
+  'src/main/browser/coverageTool.ts',
+  'src/main/browser/cssStylesTool.ts',
+  'src/main/browser/dataTools.ts',
+  'src/main/browser/diagnosticsTool.ts',
+  'src/main/browser/downloadTool.ts',
+  'src/main/browser/emulateTool.ts',
+  'src/main/browser/frameTools.ts',
+  'src/main/browser/inlineUpload.ts',
+  'src/main/browser/inputTools.ts',
+  'src/main/browser/mockTools.ts',
+  'src/main/browser/navProbe.ts',
+  'src/main/browser/networkTool.ts',
+  'src/main/browser/pageEval.ts',
+  'src/main/browser/pageTools.ts',
+  'src/main/browser/performanceTool.ts',
+  'src/main/browser/probePage.ts',
+  'src/main/browser/pwDebugCollector.ts',
+  'src/main/browser/screencastTool.ts',
+  'src/main/browser/screenshotTool.ts',
+  'src/main/browser/storageTool.ts',
+  'src/main/browser/verifyTool.ts',
+  'src/main/browser/visualCompareTool.ts',
+]);
+
+function isL0File(rel) {
+  return (
+    L0_FILES.has(rel) ||
+    rel.startsWith('src/main/browser/toolDefs/') ||
+    rel.startsWith('src/main/browser/toolArgSpecs/')
+  );
+}
+
+function toPosix(p) {
+  return p.split(path.sep).join('/');
+}
+
+function isProductTs(rel) {
+  if (!/\.(ts|tsx|mts|cts)$/.test(rel)) return false;
+  if (/\.d\.(ts|mts|cts)$/.test(rel)) return false;
+  if (/\.(test|spec)\./.test(rel)) return false;
+  if (/(^|\/)(__fixtures__|fixtures|node_modules)\//.test(rel)) return false;
+  return true;
+}
+
+function isTestTs(rel) {
+  return /\.(ts|tsx|mts|cts)$/.test(rel) && /\.(test|spec)\./.test(rel);
+}
+
+function walkFiles(root, dirRel) {
+  const product = [];
+  let skippedTests = 0;
+  function visit(rel) {
+    const abs = path.join(root, rel);
+    let entries;
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      const child = rel ? `${rel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (ent.name === 'node_modules') continue;
+        visit(child);
+      } else if (ent.isFile()) {
+        if (isTestTs(child)) skippedTests++;
+        else if (isProductTs(child)) product.push(child);
+      }
+    }
+  }
+  visit(dirRel);
+  product.sort();
+  return { product, skippedTests };
+}
+
+function resolveImportTarget(root, fromRel, spec) {
+  if (!spec) return { kind: 'unknown', target: spec };
+  if (spec === 'electron' || spec.startsWith('electron/')) return { kind: 'pkg', target: 'electron' };
+  if (spec === 'playwright-core' || spec.startsWith('playwright-core/')) return { kind: 'pkg', target: 'playwright-core' };
+  if (spec.startsWith('@shared/')) {
+    return resolveLocalPath(root, `src/shared/${spec.slice('@shared/'.length)}`);
+  }
+  if (!spec.startsWith('.')) return { kind: 'pkg', target: spec };
+  const fromDir = path.posix.dirname(fromRel);
+  const joined = path.posix.normalize(path.posix.join(fromDir, spec));
+  return resolveLocalPath(root, joined);
+}
+
+function resolveLocalPath(root, relNoExt) {
+  const candidates = [
+    relNoExt,
+    `${relNoExt}.ts`,
+    `${relNoExt}.tsx`,
+    `${relNoExt}.mts`,
+    `${relNoExt}.cts`,
+    `${relNoExt}/index.ts`,
+    `${relNoExt}/index.tsx`,
+  ];
+  for (const cand of candidates) {
+    if (existsSync(path.join(root, cand)) && !cand.endsWith('/')) {
+      return { kind: 'file', target: toPosix(cand) };
+    }
+  }
+  return { kind: 'file', target: `${relNoExt}.ts` };
+}
+
+function analyzeFile(root, rel) {
+  const abs = path.join(root, rel);
+  const src = readFileSync(abs, 'utf8');
+  const sf = ts.createSourceFile(abs, src, ts.ScriptTarget.Latest, true);
+  const valueEdges = [];
+  const toolDefDecls = [];
+
+  function lineOf(node) {
+    return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+  }
+
+  function visit(node) {
+    // 1. Static import declarations
+    if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+      const clause = node.importClause;
+      let isTypeOnly = false;
+      if (clause) {
+        if (clause.isTypeOnly) {
+          isTypeOnly = true;
+        } else if (
+          !clause.name &&
+          clause.namedBindings &&
+          ts.isNamedImports(clause.namedBindings) &&
+          clause.namedBindings.elements.length > 0 &&
+          clause.namedBindings.elements.every((el) => el.isTypeOnly)
+        ) {
+          isTypeOnly = true;
+        }
+      }
+      if (!isTypeOnly) {
+        valueEdges.push({
+          spec: node.moduleSpecifier.text,
+          resolved: resolveImportTarget(root, rel, node.moduleSpecifier.text),
+          line: lineOf(node),
+          kind: 'import',
+        });
+      }
+    }
+
+    // 2. Re-export declarations (`export ... from "..."`) — counted as value edge unless `export type`
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+      let isTypeOnly = node.isTypeOnly;
+      if (
+        !isTypeOnly &&
+        node.exportClause &&
+        ts.isNamedExports(node.exportClause) &&
+        node.exportClause.elements.length > 0 &&
+        node.exportClause.elements.every((el) => el.isTypeOnly)
+      ) {
+        isTypeOnly = true;
+      }
+      if (!isTypeOnly) {
+        valueEdges.push({
+          spec: node.moduleSpecifier.text,
+          resolved: resolveImportTarget(root, rel, node.moduleSpecifier.text),
+          line: lineOf(node),
+          kind: 'reexport',
+        });
+      }
+    }
+
+    // 3. Dynamic import() / require()
+    if (ts.isCallExpression(node)) {
+      const isDynImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === 'require';
+      if ((isDynImport || isRequire) && node.arguments.length >= 1 && ts.isStringLiteral(node.arguments[0])) {
+        valueEdges.push({
+          spec: node.arguments[0].text,
+          resolved: resolveImportTarget(root, rel, node.arguments[0].text),
+          line: lineOf(node),
+          kind: isDynImport ? 'dynamic' : 'require',
+        });
+      }
+    }
+
+    // 4. Scattered *_TOOL_DEF literal declarations (B1)
+    if (ts.isVariableStatement(node)) {
+      for (const decl of node.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && /_TOOL_DEF$/.test(decl.name.text) && decl.initializer) {
+          toolDefDecls.push({ name: decl.name.text, line: lineOf(decl) });
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sf);
+  return { rel, valueEdges, toolDefDecls };
+}
+
+export function scanBrowserArch(root = ROOT) {
+  const { product, skippedTests } = walkFiles(root, BROWSER_DIR);
+  const analysis = new Map();
+  for (const rel of product) {
+    analysis.set(rel, analyzeFile(root, rel));
+  }
+
+  // Also load any local files outside src/main/browser referenced transitively from L0 (e.g., src/main/i18n.ts)
+  const extraCache = new Map();
+  function getEdges(rel) {
+    if (analysis.has(rel)) return analysis.get(rel).valueEdges;
+    if (extraCache.has(rel)) return extraCache.get(rel);
+    const abs = path.join(root, rel);
+    if (!existsSync(abs) || !isProductTs(rel)) {
+      extraCache.set(rel, []);
+      return [];
+    }
+    const edges = analyzeFile(root, rel).valueEdges;
+    extraCache.set(rel, edges);
+    return edges;
+  }
+
+  const violations = [];
+
+  for (const rel of product) {
+    const info = analysis.get(rel);
+
+    // B1: No scattered *_TOOL_DEF literal declarations outside toolDefs/
+    if (!rel.startsWith('src/main/browser/toolDefs/')) {
+      for (const decl of info.toolDefDecls) {
+        violations.push({
+          rule: 'B1',
+          file: rel,
+          line: decl.line,
+          detail: `禁止在 toolDefs/ 外字面量声明 ${decl.name}（请迁入 src/main/browser/toolDefs/ 并在原处仅留 re-export）`,
+        });
+      }
+    }
+
+    // B2: L0 purity (direct L1/L3 edge forbidden + transitive electron/playwright-core forbidden)
+    if (isL0File(rel)) {
+      for (const edge of info.valueEdges) {
+        if (edge.resolved.kind === 'file') {
+          if (L1_FILES.has(edge.resolved.target) || L3_FILES.has(edge.resolved.target)) {
+            violations.push({
+              rule: 'B2',
+              file: rel,
+              line: edge.line,
+              detail: `L0 纯叶子禁止 ${edge.kind} 上层模块 ${edge.resolved.target}`,
+            });
+          }
+        }
+      }
+
+      // BFS transitive check for electron / playwright-core
+      const visited = new Set([rel]);
+      const queue = [{ node: rel, trail: [rel], firstLine: 0 }];
+      while (queue.length > 0) {
+        const { node, trail, firstLine } = queue.shift();
+        for (const edge of getEdges(node)) {
+          const line = firstLine || edge.line;
+          if (edge.resolved.kind === 'pkg' && (edge.resolved.target === 'electron' || edge.resolved.target === 'playwright-core')) {
+            violations.push({
+              rule: 'B2',
+              file: rel,
+              line,
+              detail: `L0 纯叶子存在非 type-only 的 ${edge.resolved.target} 依赖链：${[...trail, edge.resolved.target].join(' -> ')}`,
+            });
+            continue;
+          }
+          if (edge.resolved.kind === 'file' && !visited.has(edge.resolved.target)) {
+            visited.add(edge.resolved.target);
+            queue.push({ node: edge.resolved.target, trail: [...trail, edge.resolved.target], firstLine: line });
+          }
+        }
+      }
+    }
+
+    // B3: policy.ts / policyValidation.ts / policyGate.ts must not value-import L3
+    if (POLICY_GATE_FILES.has(rel)) {
+      for (const edge of info.valueEdges) {
+        if (edge.resolved.kind === 'file' && L3_FILES.has(edge.resolved.target)) {
+          violations.push({
+            rule: 'B3',
+            file: rel,
+            line: edge.line,
+            detail: `策略层禁止 ${edge.kind} L3 工具实现 ${edge.resolved.target}`,
+          });
+        }
+      }
+    }
+
+    // B4: Non-gate browser files must not value-import ./policy / ./policyValidation / ./policyGate / ./toolPipeline
+    if (!POLICY_ALLOWED_CONSUMERS.has(rel)) {
+      for (const edge of info.valueEdges) {
+        if (edge.resolved.kind === 'file' && POLICY_TARGET_FILES.has(edge.resolved.target)) {
+          violations.push({
+            rule: 'B4',
+            file: rel,
+            line: edge.line,
+            detail: `非门禁模块禁止 ${edge.kind} ${edge.resolved.target}（请直接依赖 L0 叶子）`,
+          });
+        }
+      }
+    }
+  }
+
+  return { scanned: product.length, skippedTests, violations };
+}
+
+function runSelftest() {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'cs-browser-arch-guard-'));
+  try {
+    const write = (rel, content) => {
+      const abs = path.join(tmp, rel);
+      mkdirSync(path.dirname(abs), { recursive: true });
+      writeFileSync(abs, content, 'utf8');
+    };
+
+    // 1. Clean positive fixture
+    write('src/main/browser/toolDefs/index.ts', 'export const FOO_TOOL_DEF = { name: "foo", tier: "read" };\n');
+    write('src/main/browser/toolSpec.ts', 'export { FOO_TOOL_DEF } from "./toolDefs/index";\n');
+    write('src/main/browser/toolResult.ts', 'export interface PageToolResult { text: string }\n');
+    write('src/main/browser/artifactBroker.ts', 'import type { PageToolResult } from "./toolResult";\nexport const writeArt = (r: PageToolResult) => r;\n');
+    write('src/main/browser/policy.ts', 'import { FOO_TOOL_DEF } from "./toolSpec";\nexport const TOOLS = [FOO_TOOL_DEF];\n');
+    write('src/main/browser/consoleTool.ts', 'import type { PageToolResult } from "./toolResult";\nexport const run = (r: PageToolResult) => r;\n');
+    write('src/main/browser/consoleTool.test.ts', 'import { TOOLS } from "./policy";\nexport const t = TOOLS;\n');
+
+    const clean = scanBrowserArch(tmp);
+    if (clean.violations.length !== 0 || clean.skippedTests !== 1) {
+      throw new Error(`selftest positive case failed: ${JSON.stringify(clean)}`);
+    }
+
+    // 2. Negative B1: scattered *_TOOL_DEF literal outside toolDefs/
+    write('src/main/browser/consoleTool.ts', 'export const BAD_TOOL_DEF = { name: "bad" };\n');
+    const b1 = scanBrowserArch(tmp);
+    if (!b1.violations.some((v) => v.rule === 'B1')) {
+      throw new Error(`selftest B1 counterexample not caught: ${JSON.stringify(b1)}`);
+    }
+    write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
+
+    // 3. Negative B2a: L0 re-exporting L1 (D7 cycle trap)
+    write('src/main/browser/toolResult.ts', 'export { writeArt } from "./artifactBroker";\n');
+    const b2a = scanBrowserArch(tmp);
+    if (!b2a.violations.some((v) => v.rule === 'B2' && v.detail.includes('artifactBroker'))) {
+      throw new Error(`selftest B2 L0->L1 re-export not caught: ${JSON.stringify(b2a)}`);
+    }
+
+    // 4. Negative B2b: L0 transitive electron dependency
+    write('src/main/browser/helperTransit.ts', 'import { app } from "electron";\nexport const p = app.getPath("userData");\n');
+    write('src/main/browser/toolResult.ts', 'import { p } from "./helperTransit";\nexport const x = p;\n');
+    const b2b = scanBrowserArch(tmp);
+    if (!b2b.violations.some((v) => v.rule === 'B2' && v.detail.includes('electron'))) {
+      throw new Error(`selftest B2 transitive electron not caught: ${JSON.stringify(b2b)}`);
+    }
+    write('src/main/browser/toolResult.ts', 'export const ok = 1;\n');
+    rmSync(path.join(tmp, 'src/main/browser/helperTransit.ts'), { force: true });
+
+    // 5. Negative B3: policy.ts value-importing L3
+    write('src/main/browser/auditTool.ts', 'export const validateAudit = () => undefined;\n');
+    write('src/main/browser/policy.ts', 'import { validateAudit } from "./auditTool";\nexport const v = validateAudit;\n');
+    const b3 = scanBrowserArch(tmp);
+    if (!b3.violations.some((v) => v.rule === 'B3')) {
+      throw new Error(`selftest B3 counterexample not caught: ${JSON.stringify(b3)}`);
+    }
+    write('src/main/browser/policy.ts', 'export const TOOLS = [];\n');
+
+    // 6. Negative B4: L3 value-importing ./policy
+    write('src/main/browser/consoleTool.ts', 'import { TOOLS } from "./policy";\nexport const x = TOOLS;\n');
+    const b4 = scanBrowserArch(tmp);
+    if (!b4.violations.some((v) => v.rule === 'B4')) {
+      throw new Error(`selftest B4 counterexample not caught: ${JSON.stringify(b4)}`);
+    }
+
+    console.log('[browser-arch-guard] selftest OK (positive + B1/B2-reexport/B2-transitive-electron/B3/B4 counterexamples verified)');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+function main() {
+  if (process.argv.includes('--selftest')) {
+    runSelftest();
+    return;
+  }
+  const { scanned, skippedTests, violations } = scanBrowserArch(ROOT);
+  if (violations.length > 0) {
+    console.error(`[browser-arch-guard] FAIL: ${violations.length} 条架构违规（扫描 ${scanned} 个生产文件，跳过测试 ${skippedTests} 个）：`);
+    for (const v of violations) {
+      console.error(`  [${v.rule}] ${v.file}:${v.line} — ${v.detail}`);
+    }
+    process.exit(1);
+  }
+  console.log(`[browser-arch-guard] OK：扫描 ${scanned} 个生产文件（跳过测试 ${skippedTests} 个）；B1/B2/B3/B4 违规 0 条`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}

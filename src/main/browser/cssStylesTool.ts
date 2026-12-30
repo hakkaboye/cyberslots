@@ -12,58 +12,17 @@ import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
 import { parseUidKey, resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
 import type { PageRef } from "./pageRef";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
+import {
+  MAX_CSS_PAGE_SIZE,
+  summarizeCssStylesArgs,
+  validateCssStylesArgs,
+} from "./toolArgSpecs/inspectArgs";
+export { GET_CSS_STYLES_TOOL_DEF } from "./toolDefs";
+export { MAX_CSS_PAGE_SIZE, summarizeCssStylesArgs, validateCssStylesArgs };
 
 export const DEFAULT_CSS_PAGE_SIZE = 150;
-export const MAX_CSS_PAGE_SIZE = 500;
 const MAX_CSS_VALUE_CHARS = 240;
-
-export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
-  name: "get_css_styles",
-  tier: "read",
-  description: "Inspect CSS cascade rules and computed summary for uid.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      uid: { type: "number" },
-      pageSize: { type: "number" },
-      pageIdx: { type: "number" },
-    },
-    required: ["uid"],
-    additionalProperties: false,
-  },
-};
-
-export function validateCssStylesArgs(args: Record<string, unknown>): string | undefined {
-  if (typeof args.uid !== "number" || !Number.isInteger(args.uid) || args.uid < 1) {
-    return L("get_css_styles 需要有效的正整数 uid 参数", "get_css_styles requires a valid positive integer uid");
-  }
-  if (
-    args.pageSize !== undefined &&
-    (typeof args.pageSize !== "number" ||
-      !Number.isInteger(args.pageSize) ||
-      args.pageSize < 1 ||
-      args.pageSize > MAX_CSS_PAGE_SIZE)
-  ) {
-    return L(`pageSize 需为 1-${MAX_CSS_PAGE_SIZE} 的整数`, `pageSize must be an integer between 1 and ${MAX_CSS_PAGE_SIZE}`);
-  }
-  if (
-    args.pageIdx !== undefined &&
-    (typeof args.pageIdx !== "number" || !Number.isInteger(args.pageIdx) || args.pageIdx < 0)
-  ) {
-    return L("pageIdx 需为非负整数", "pageIdx must be a non-negative integer");
-  }
-  return undefined;
-}
-
-export function summarizeCssStylesArgs(args: Record<string, unknown>): string {
-  const uid = typeof args.uid === "number" ? `uid=${args.uid}` : "";
-  const pageIdx = typeof args.pageIdx === "number" && args.pageIdx > 0 ? ` page=${args.pageIdx}` : "";
-  return `${uid}${pageIdx}`.trim();
-}
 
 const INHERITED_CSS_PREFIXES = [
   "font",

@@ -12,16 +12,19 @@ import { dirname, join } from "node:path";
 
 import type { CDPSession, Page } from "playwright-core";
 
-import { pathBaseName } from "@shared/remote";
 import { cutText } from "@shared/text";
 import { L } from "../i18n";
 import { redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import { sleep, withTimeout } from "../util/async";
 import type { WebConsoleEntry } from "@shared/webBrowser";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { PageRef } from "./pageRef";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
+export { GET_ISSUES_TOOL_DEF, MEMORY_SNAPSHOT_TOOL_DEF } from "./toolDefs";
+export {
+  summarizeMemoryArgs,
+  validateGetIssuesArgs,
+  validateMemorySnapshotArgs,
+} from "./toolArgSpecs/inspectArgs";
 
 const MAX_HEAP_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_HEAP_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -67,100 +70,6 @@ export interface CdpIssueCollectorState {
   cdp: CDPSession;
   entries: CdpIssueEntry[];
   off: () => void;
-}
-
-export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
-  name: "get_issues",
-  tier: "read",
-  description: "Read DevTools Audits issues (redacted).",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      limit: { type: "integer", minimum: 1, maximum: 200 },
-      code: { type: "string" },
-      clear: { type: "boolean" },
-    },
-  },
-};
-
-export const MEMORY_SNAPSHOT_TOOL_DEF: BrowserToolDef = {
-  name: "memory_snapshot",
-  tier: "inspect",
-  description: "Memory/DOM metrics, GC, sampling, or .heapsnapshot export.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      mode: {
-        type: "string",
-        enum: ["metrics", "gc", "sampling", "heap"],
-      },
-      durationMs: {
-        type: "integer",
-        minimum: 0,
-        maximum: 5000,
-      },
-      filePath: { type: "string" },
-    },
-  },
-};
-
-export function validateGetIssuesArgs(args: Record<string, unknown>): string | undefined {
-  if (
-    args.limit !== undefined &&
-    (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200)
-  ) {
-    return L("get_issues 的 limit 需为 1-200 的整数", "get_issues limit must be an integer between 1 and 200");
-  }
-  if (args.code !== undefined && typeof args.code !== "string") {
-    return L("get_issues 的 code 需要字符串", "get_issues code must be a string");
-  }
-  if (args.clear !== undefined && typeof args.clear !== "boolean") {
-    return L("get_issues 的 clear 需要布尔值", "get_issues clear must be a boolean");
-  }
-  return undefined;
-}
-
-export function validateMemorySnapshotArgs(args: Record<string, unknown>): string | undefined {
-  if (
-    args.mode !== undefined &&
-    args.mode !== "metrics" &&
-    args.mode !== "gc" &&
-    args.mode !== "sampling" &&
-    args.mode !== "heap"
-  ) {
-    return L(
-      "memory_snapshot 的 mode 仅支持 metrics/gc/sampling/heap",
-      "memory_snapshot mode only supports metrics/gc/sampling/heap",
-    );
-  }
-  if (
-    args.durationMs !== undefined &&
-    (typeof args.durationMs !== "number" || !Number.isInteger(args.durationMs) || args.durationMs < 0 || args.durationMs > 5000)
-  ) {
-    return L("memory_snapshot 的 durationMs 需为 0-5000 的整数", "memory_snapshot durationMs must be an integer between 0 and 5000");
-  }
-  if (args.mode !== "heap" && args.filePath !== undefined) {
-    return L("memory_snapshot 仅 mode='heap' 支持指定 filePath", "memory_snapshot only supports filePath when mode='heap'");
-  }
-  if (
-    args.filePath !== undefined &&
-    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
-  ) {
-    return L("memory_snapshot 的 filePath 需为非空合法路径", "memory_snapshot filePath must be a non-empty valid path");
-  }
-  return undefined;
-}
-
-export function summarizeMemoryArgs(args: Record<string, unknown>): string {
-  const mode = typeof args.mode === "string" ? args.mode : "metrics";
-  if (mode === "heap") {
-    return typeof args.filePath === "string" && args.filePath.trim()
-      ? L(`导出 V8 堆快照（file=${pathBaseName(args.filePath.trim())}）`, `Export V8 heap snapshot (file=${pathBaseName(args.filePath.trim())})`)
-      : L("导出 V8 堆快照（heap）", "Export V8 heap snapshot (heap)");
-  }
-  return L(`检查页面内存与 DOM 指标（${mode}）`, `Inspect page memory & DOM metrics (${mode})`);
 }
 
 // ------------------------------------------------------------ Audits Issues

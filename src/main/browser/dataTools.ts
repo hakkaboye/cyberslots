@@ -29,16 +29,14 @@ import {
 } from "./consoleSourceKind";
 import type { MockRequestHit } from "./mockRouteSpec";
 
+import { maskSensitiveInlineText } from "@shared/sensitiveText";
+import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
+import { BUDGET } from "./budget";
 import {
-  BUDGET,
-  maskSensitiveInlineText,
   redactErrorEntry,
   redactHeaders,
   redactPostDataLike,
-  redactTextUrls,
-  redactUrlForTool,
-  stripUrlSensitive,
-} from "./policy";
+} from "./policyRedaction";
 
 /** 整形结果：`text` = 交给 agent 的 JSON 正文（可能再进落盘），`count` = 日志摘要用条目数。 */
 export interface DataToolOutput {

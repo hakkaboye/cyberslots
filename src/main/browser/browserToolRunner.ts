@@ -71,7 +71,10 @@ import type { PageRef } from "./pageRef";
 import { clearSnapshotBoxes, clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import type { PageExecutionGuard } from "./pageTools";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
-import { BUDGET, toolDef, truncate, type BrowserToolDef } from "./policy";
+import { truncate } from "@shared/text";
+import { BUDGET } from "./budget";
+import type { BrowserToolDef } from "./toolDefs";
+import { effectiveTier, toolDefFromSpec } from "./toolSpec";
 import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePage";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
@@ -153,13 +156,17 @@ async function appendCertificateEvidence(
 }
 
 /** 审批后页面身份失配的统一文案。 */
-export function approvalPageChangedText(tool: string): string {
+export function approvalPageChangedText(
+  tool: string,
+  args?: Record<string, unknown>,
+): string {
   if (tool === "mock_route")
     return L(
       "审批后页面已变化，未注册 Mock 规则；请重新核对后再试",
       "Page changed after approval; mock route was not registered. Please re-verify and retry",
     );
-  if (toolDef(tool)?.tier === "inspect") {
+  const def = toolDefFromSpec(tool);
+  if (def && effectiveTier(def, args) === "inspect") {
     return inspectOriginChangedText();
   }
   return L(
@@ -456,7 +463,7 @@ async function runBrowserToolBodyDispatch(
     signal?.aborted === true ||
     (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
   if (stale()) return staleSessionResult();
-  h.sessionGate.assertWriteAllowed(sessionId, def.name);
+  h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
 
   const guard = h.pageGuard(sessionId, sessionEpoch, signal, execution);
   if (def.name === "list_pages") return h.runListPages(sessionId, args);
@@ -471,26 +478,27 @@ async function runBrowserToolBodyDispatch(
   if (def.name === "get_capabilities") return h.runGetCapabilities(sessionId);
   if (def.name === "downloads") return h.runDownloads(sessionId, args, signal);
 
+  const tier = effectiveTier(def, args);
   const ref = h.refFor(sessionId);
   const inspectGuardError = (targetPage: Page | undefined): string | undefined => {
     if (stale() || h.pages.get(sessionId) !== ref) {
       return staleSessionText();
     }
     if (!targetPage || targetPage.isClosed()) {
-      return approvalPageChangedText(def.name);
+      return approvalPageChangedText(def.name, args);
     }
     if (
       expectedPage &&
       (targetPage !== expectedPage || h.pages.get(sessionId)?.page !== expectedPage)
     ) {
-      return approvalPageChangedText(def.name);
+      return approvalPageChangedText(def.name, args);
     }
     if (
-      def.tier === "inspect" &&
+      tier === "inspect" &&
       execution.expectedInspectOrigin !== undefined &&
       originKeyOfUrl(targetPage.url()) !== execution.expectedInspectOrigin
     ) {
-      return approvalPageChangedText(def.name);
+      return approvalPageChangedText(def.name, args);
     }
     return undefined;
   };
@@ -618,24 +626,24 @@ async function runBrowserToolBodyDispatch(
         }
       : undefined;
     if (!sameBuiltinTargetIdentity(liveIdentity, execution.expectedBuiltinTarget)) {
-      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+      return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
     }
   }
   if (
-    def.tier === "inspect" &&
+    tier === "inspect" &&
     execution.expectedInspectOrigin !== undefined &&
     originKeyOfUrl(page.url()) !== execution.expectedInspectOrigin
   ) {
-    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name), true));
+    return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
   }
-  if (def.tier === "inspect" && execution.expectedInspectOrigin === undefined) {
+  if (tier === "inspect" && execution.expectedInspectOrigin === undefined) {
     execution.expectedInspectOrigin = originKeyOfUrl(page.url());
   }
   const pageMismatch = await checkPageIdGuard(args.pageId, page, h.ledger.idOf(page), ref.pageTitle);
   if (pageMismatch) return textResult(pageMismatch, true);
   const targetTagOf = (p: Page): string => formatPageTargetTag(p, h.ledger.idOf(p), ref.pageTitle);
   h.applyBuiltinBackgroundViewport(sessionId, ref, page);
-  if (def.tier === "write" || def.name === "hover") {
+  if (tier === "write" || def.name === "hover") {
     await h.awaitBuiltinFocusEmulation?.(sessionId, ref, page);
   }
 

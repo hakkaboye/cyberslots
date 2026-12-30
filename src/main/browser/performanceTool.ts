@@ -16,14 +16,33 @@ import { dirname, join } from "node:path";
 
 import type { CDPSession, Page } from "playwright-core";
 
-import { pathBaseName } from "@shared/remote";
 import { withTimeout } from "../util/async";
 import { settleDomQuiet } from "./domQuiet";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
+import {
+  PERF_ANALYZE_SECTIONS,
+  PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
+  PERFORMANCE_START_TRACE_TOOL_DEF,
+  PERFORMANCE_STOP_TRACE_TOOL_DEF,
+} from "./toolDefs";
+import {
+  summarizePerfArgs,
+  validatePerfAnalyzeArgs,
+  validatePerfStartArgs,
+  validatePerfStopArgs,
+} from "./toolArgSpecs/mediaPerfArgs";
+export {
+  PERF_ANALYZE_SECTIONS,
+  PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
+  PERFORMANCE_START_TRACE_TOOL_DEF,
+  PERFORMANCE_STOP_TRACE_TOOL_DEF,
+  summarizePerfArgs,
+  validatePerfAnalyzeArgs,
+  validatePerfStartArgs,
+  validatePerfStopArgs,
+};
 import type {
   PerfCriticalChain,
   PerfInsightFinding,
@@ -78,78 +97,6 @@ export interface PerformanceToolHost {
   spill?: (tool: string, text: string) => string;
   builtinTracing?: BuiltinTracingHooks;
 }
-
-export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
-  name: "performance_start_trace",
-  tier: "write",
-  description: "Start perf trace + CWV.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      reload: { type: "boolean" },
-      autoStop: { type: "boolean" },
-      ignoreCache: { type: "boolean" },
-      waitMs: {
-        type: "integer",
-        minimum: 0,
-        maximum: 15000,
-      },
-      categories: {
-        type: "array",
-        items: { type: "string" },
-      },
-    },
-  },
-};
-
-export const PERFORMANCE_STOP_TRACE_TOOL_DEF: BrowserToolDef = {
-  name: "performance_stop_trace",
-  tier: "write",
-  description: "Stop trace and parse CWV/bottlenecks.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      filePath: { type: "string" },
-      saveRawTrace: {
-        type: "boolean",
-      },
-    },
-  },
-};
-
-export const PERF_ANALYZE_SECTIONS = [
-  "all",
-  "cwv",
-  "lcp-breakdown",
-  "long-tasks",
-  "layout-shifts",
-  "breakdown",
-  "network",
-  "critical-chain",
-  "insights",
-  "custom-track",
-] as const;
-
-export const PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF: BrowserToolDef = {
-  name: "performance_analyze_insight",
-  tier: "read",
-  description:
-    "Inspect metrics and bottleneck insights from the latest stopped performance trace.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      section: {
-        type: "string",
-        enum: [...PERF_ANALYZE_SECTIONS],
-      },
-      limit: { type: "integer", minimum: 1, maximum: 50 },
-      offset: { type: "integer", minimum: 0 },
-      trackName: { type: "string" },
-      trackGroup: { type: "string" },
-    },
-  },
-};
 
 export const VITALS_INIT_SCRIPT = `(() => {
   const prevObservers = Array.isArray(window.__csVitalsObservers) ? window.__csVitalsObservers : [];
@@ -306,109 +253,6 @@ const LIVE_VITALS_PROBE_EXPR = `(() => {
   } catch {}
   return out;
 })()`;
-
-export function validatePerfStartArgs(args: Record<string, unknown>): string | undefined {
-  for (const key of ["reload", "autoStop", "ignoreCache"] as const) {
-    if (args[key] !== undefined && typeof args[key] !== "boolean") {
-      return L(
-        `performance_start_trace 的 ${key} 需要布尔值`,
-        `performance_start_trace ${key} must be a boolean`,
-      );
-    }
-  }
-  if (
-    args.waitMs !== undefined &&
-    (typeof args.waitMs !== "number" || !Number.isInteger(args.waitMs) || args.waitMs < 0 || args.waitMs > 15000)
-  ) {
-    return L(
-      "performance_start_trace 的 waitMs 需为 0-15000 的整数",
-      "performance_start_trace waitMs must be an integer between 0 and 15000",
-    );
-  }
-  if (args.categories !== undefined) {
-    if (!Array.isArray(args.categories) || args.categories.some((c) => typeof c !== "string" || !c.trim())) {
-      return L(
-        "performance_start_trace 的 categories 需为非空字符串数组",
-        "performance_start_trace categories must be a non-empty string array",
-      );
-    }
-  }
-  return undefined;
-}
-
-export function validatePerfStopArgs(args: Record<string, unknown>): string | undefined {
-  if (
-    args.filePath !== undefined &&
-    (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
-  ) {
-    return L(
-      "performance_stop_trace 的 filePath 需为非空合法路径",
-      "performance_stop_trace filePath must be a valid non-empty path",
-    );
-  }
-  if (args.saveRawTrace !== undefined && typeof args.saveRawTrace !== "boolean") {
-    return L(
-      "performance_stop_trace 的 saveRawTrace 需要布尔值",
-      "performance_stop_trace saveRawTrace must be a boolean",
-    );
-  }
-  return undefined;
-}
-
-export function validatePerfAnalyzeArgs(args: Record<string, unknown>): string | undefined {
-  if (args.section !== undefined && !(PERF_ANALYZE_SECTIONS as readonly string[]).includes(String(args.section))) {
-    return L(
-      `performance_analyze_insight 的 section 仅支持 ${PERF_ANALYZE_SECTIONS.join("/")}`,
-      `performance_analyze_insight section only supports ${PERF_ANALYZE_SECTIONS.join("/")}`,
-    );
-  }
-  if (
-    args.limit !== undefined &&
-    (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50)
-  ) {
-    return L(
-      "performance_analyze_insight 的 limit 需为 1-50 的整数",
-      "performance_analyze_insight limit must be an integer between 1 and 50",
-    );
-  }
-  if (
-    args.offset !== undefined &&
-    (typeof args.offset !== "number" || !Number.isInteger(args.offset) || args.offset < 0)
-  ) {
-    return L(
-      "performance_analyze_insight 的 offset 需为非负整数",
-      "performance_analyze_insight offset must be a non-negative integer",
-    );
-  }
-  for (const key of ["trackName", "trackGroup"] as const) {
-    if (args[key] !== undefined && (typeof args[key] !== "string" || !args[key].trim() || args[key].length > 200)) {
-      return L(
-        `performance_analyze_insight 的 ${key} 需为 1-200 字符的非空字符串`,
-        `performance_analyze_insight ${key} must be a non-empty string of at most 200 characters`,
-      );
-    }
-  }
-  return undefined;
-}
-
-export function summarizePerfArgs(toolName: string, args: Record<string, unknown>): string {
-  if (toolName === "performance_start_trace") {
-    const bits = [args.reload === true ? "reload" : undefined, args.autoStop === true ? "autoStop" : undefined].filter(Boolean);
-    return bits.length
-      ? L(`启动性能 Trace（${bits.join(", ")}）`, `Start performance trace (${bits.join(", ")})`)
-      : L("启动性能 Trace", "Start performance trace");
-  }
-  if (toolName === "performance_stop_trace") {
-    return typeof args.filePath === "string" && args.filePath.trim()
-      ? L(
-          `停止性能 Trace 并保存（file=${pathBaseName(args.filePath.trim())}）`,
-          `Stop performance trace & save (file=${pathBaseName(args.filePath.trim())})`,
-        )
-      : L("停止性能 Trace 并分析 CWV", "Stop performance trace & analyze CWV");
-  }
-  const section = typeof args.section === "string" ? args.section : "all";
-  return L(`查看性能 Trace 洞察（${section}）`, `Analyze performance trace insights (${section})`);
-}
 
 function assertTargetNotSymlink(targetPath: string): void {
   try {

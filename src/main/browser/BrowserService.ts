@@ -191,10 +191,12 @@ import {
   BUDGET,
   BROWSER_TOOLS,
   GrantMemory,
-  requiresPerCallApproval,
   approvalSummary,
+  buildBrowserApprovalPolicy,
   type BrowserToolDef,
+  type SaveTargetLike,
 } from "./policy";
+import { isDevtoolsHiddenWhenOff } from "./toolSpec";
 import { filterBrowserToolsByProfile } from "./schemaProfiles";
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
 import { ScreencastRegistry } from "./screencastRegistry";
@@ -1829,12 +1831,12 @@ export class BrowserService {
     );
   }
 
-  /** 全宿主开放调试数据采集工具；devtoolsReadPolicy='off' 时仅隐藏 inspect 档与 clear_console。 */
+  /** 全宿主开放调试数据采集工具；devtoolsReadPolicy='off' 时仅隐藏 inspect 档与 clear_console（单一真源：toolSpec）。 */
   private visibleTools(): BrowserToolDef[] {
     const bu = this.settings.get().browserUse;
     let tools = BROWSER_TOOLS;
     if (bu.devtoolsReadPolicy === "off")
-      tools = tools.filter((t) => t.tier !== "inspect" && t.name !== "clear_console");
+      tools = tools.filter((t) => !isDevtoolsHiddenWhenOff(t));
     return filterBrowserToolsByProfile(tools, bu.toolProfile);
   }
 
@@ -1916,13 +1918,13 @@ export class BrowserService {
         this.probeActionSensitive(sessionId, def, args),
       resolveProbePage: (sessionId, toolName, args) =>
         this.resolveProbePage(sessionId, toolName, args),
-      requestApproval: (sessionId, def, args, reason, memKey) =>
-        this.requestApproval(sessionId, def, args, reason, memKey),
+      requestApproval: (sessionId, def, args, reason, memKey, saveTarget) =>
+        this.requestApproval(sessionId, def, args, reason, memKey, saveTarget),
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
       preparePageTarget: (sid, def, args, execution, signal) =>
         this.prepareExplicitPageTarget(sid, def, args, execution, signal),
-      recordAction: (def, summary, ms, ok, error, sessionId, turnStale) =>
-        this.recordAction(def, summary, ms, ok, error, sessionId, turnStale),
+      recordAction: (def, summary, ms, ok, error, sessionId, turnStale, args) =>
+        this.recordAction(def, summary, ms, ok, error, sessionId, turnStale, args),
       trackStagedUpload: (sessionId, stagingDir) => {
         const ref = this.refFor(sessionId);
         if (!ref.stagedUploadDirs) ref.stagedUploadDirs = new Set();
@@ -2890,6 +2892,7 @@ export class BrowserService {
     args: Record<string, unknown>,
     reason: string,
     memKey?: string,
+    saveTarget?: SaveTargetLike,
   ): Promise<BrowserApprovalResult> {
     const startedAt = Date.now();
     const startEpoch = this.sessionGate.epochOf(sessionId);
@@ -2912,32 +2915,13 @@ export class BrowserService {
       });
       return { approved: false, denialReason: "unavailable" };
     }
-    // 卡片选项恒按「无会话记忆」口径取（省略 mode）：能走到这里的 mock_route 要么是
-    // 默认档、要么是免审批档下的 fetchReal / Set-Cookie 凭据级规则，两者 memKey 均为
-    // undefined（grantKey 不给 mock 归键），给「本会话允许」只会是说了不记的假按钮。
-    const forcedApproval =
-      requiresPerCallApproval(def, args);
-    const approvalOptions: Array<{
-      optionId: string;
-      name: string;
-      kind: "allow_once" | "allow_always" | "reject_once";
-    }> = forcedApproval
-      ? ([
-          { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
-          { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
-        ] as const)
-      : ([
-          { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
-          {
-            optionId: "allow_session",
-            name:
-              def.name === "get_network" && (args.includeBody === true || typeof args.responseFilePath === "string")
-                ? L("本会话允许该域 network 正文", "Allow network bodies for this domain")
-                : L("本会话允许该域", "Allow this domain for session"),
-            kind: "allow_always",
-          },
-          { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
-        ] as const);
+    const approvalPolicy = buildBrowserApprovalPolicy(
+      def,
+      args,
+      memKey,
+      this.settings.get().browserUse.devtoolsReadPolicy,
+      saveTarget,
+    );
     const requestId = `browser:${randomUUID()}`;
     const envelope: EngineEventEnvelope = {
       sessionId,
@@ -2949,28 +2933,24 @@ export class BrowserService {
         isQuestion: false,
         title: `${L('[浏览器]', '[Browser]')} ${approvalText}`,
         body: reason,
-        options: approvalOptions,
+        options: [...approvalPolicy.options],
         origin: "browser",
         browserAction: preview,
       },
     };
-    const grantOnAllow =
-      def.tier === "inspect" &&
-      !forcedApproval &&
-      this.settings.get().browserUse.devtoolsReadPolicy === "session";
     // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
     const approved = await this.broker.request({
       sessionId,
       envelope,
       summary: approvalText,
       memKey,
-      grantOnAllow,
+      grantOnAllow: approvalPolicy.grantOnAllow,
     });
     log.info("browser", "approval requested", {
       requestId,
       sessionId,
       tool: def.name,
-      tier: def.tier,
+      tier: approvalPolicy.tier,
     });
     if (approved) return { approved: true };
     const cancelled = this.sessionGate.epochOf(sessionId) !== startEpoch || !this.pwBrowser?.isConnected();
@@ -3151,8 +3131,9 @@ export class BrowserService {
     error?: string,
     sessionId?: string,
     turnStale = false,
+    args?: Record<string, unknown>,
   ): void {
     this.activityTracker.noteRecordedOutcome(sessionId, ok, turnStale);
-    return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId);
+    return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId, args);
   }
 }

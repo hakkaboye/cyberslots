@@ -17,7 +17,10 @@ import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
-import { BUDGET, maskSensitiveInlineText, redactTextUrls, truncate } from "./policy";
+import { maskSensitiveInlineText } from "@shared/sensitiveText";
+import { truncate } from "@shared/text";
+import { redactTextUrls } from "../util/urlRedact";
+import { BUDGET } from "./budget";
 import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
 
 export interface ConsoleToolHost {

@@ -3,15 +3,8 @@
  */
 import type { PermissionMode } from "@shared/types";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
-import type { BrowserToolDef } from "./policyCoreSchemas";
 import { textResult, type PageToolResult } from "./toolResult";
-
-export const GET_CAPABILITIES_TOOL_DEF: BrowserToolDef = {
-  name: "get_capabilities",
-  tier: "read",
-  description: "Preflight host, quota, permissions, and gated actions.",
-  inputSchema: { type: "object", properties: {} },
-};
+export { GET_CAPABILITIES_TOOL_DEF } from "./toolDefs";
 
 export interface CapabilitiesToolInput {
   sessionId: string;

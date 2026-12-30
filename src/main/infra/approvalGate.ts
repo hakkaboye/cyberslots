@@ -1,11 +1,9 @@
 /**
- * approvalGate — browser / computer 两套工具服务共用的审批闸口原语。
+ * approvalGate — browser / computer 两套工具服务共用的审批闸口原语（D17 严格零领域/零 electron 依赖）。
  *
- * 为什么集中：browser/policy.ts 与 computer/policy.ts 各持一份逐字相同的
- * `GRANT_MEMORY_MAX` / `GrantMemory` / `isAutoApproveMode`（复制粘贴后各自演化，
- * 已经出过一次「英文界面弹中文」的漂移）。这里是**纯状态**部分 ——
- * 授权记忆 Map、免审批档判定；审批弹窗的事件编组与预览构建仍留在各服务内
- * （两者的 preview / 工具分级本就不同，强行合并会得到一个满是分支的巨型函数）。
+ * 为什么集中：browser/policyGate.ts 与 computer/policy.ts 共用同一套 `GRANT_MEMORY_MAX` /
+ * `GrantMemory` / `isAutoApproveMode` / `hostMatchesWhitelist` / `createBrowserDecideGate` /
+ * `createBrowserGrantKey` 审批真源，避免跨服务演化漂移。
  */
 
 import type { BrowserToolTier, ComputerToolTier, PermissionMode } from '@shared/types';
@@ -69,6 +67,14 @@ export function isAutoApproveMode(mode: PermissionMode | undefined, planMode?: b
 export type BrowserGateDecision = { decision: 'allow' } | { decision: 'approve'; reason: string };
 export type ComputerGateDecision = BrowserGateDecision | { decision: 'deny'; reason: string };
 
+/** 落盘目标安全快照（纯结构类型，守 D17 不反向依赖 browser/*）。 */
+export interface SaveTargetLike {
+  canonicalRealPath: string;
+  isolated: boolean;
+  exists: boolean;
+  parentDevIno?: string;
+}
+
 export interface BrowserGateToolLike {
   name: string;
   tier: BrowserToolTier;
@@ -80,12 +86,87 @@ export interface ComputerGateToolLike {
 }
 
 export interface BrowserDecideGateHooks<TDef extends BrowserGateToolLike = BrowserGateToolLike> {
-  requiresPerCallApproval(def: TDef, args: Record<string, unknown>, mode?: PermissionMode, planMode?: boolean): boolean;
+  effectiveTier?(def: TDef, args: Record<string, unknown>): BrowserToolTier;
+  requiresPerCallApproval(
+    def: TDef,
+    args: Record<string, unknown>,
+    mode?: PermissionMode,
+    planMode?: boolean,
+    saveTarget?: SaveTargetLike,
+  ): boolean;
+  saveApprovalRequired?(def: TDef, args: Record<string, unknown>, saveTarget?: SaveTargetLike): boolean;
+  perCallApprovalReason?(
+    def: TDef,
+    args: Record<string, unknown>,
+    saveTarget?: SaveTargetLike,
+  ): string | undefined;
   /** 特定导航参数的强制审批理由；返回 undefined 走通用域名白名单逻辑。 */
   navigateApprovalReason?(def: TDef, args: Record<string, unknown>): string | undefined;
   mockRouteGateReason(args: Record<string, unknown>): string;
   storageLabel(storageType: string): string;
   parseStorageType(raw: unknown): string;
+}
+
+export interface BrowserGrantKeyHooks<TDef extends BrowserGateToolLike = BrowserGateToolLike> {
+  effectiveTier?(def: TDef, args: Record<string, unknown>): BrowserToolTier;
+  requiresPerCallApproval(
+    def: TDef,
+    args: Record<string, unknown>,
+    mode?: PermissionMode,
+    planMode?: boolean,
+    saveTarget?: SaveTargetLike,
+  ): boolean;
+  hasSavePathArg(def: TDef, args: Record<string, unknown>): boolean;
+}
+
+const STANDALONE_SAVE_FILE_TOOLS = new Set([
+  'take_screenshot',
+  'visual_compare',
+  'screencast_start',
+  'screencast_stop',
+  'performance_stop_trace',
+  'memory_snapshot',
+]);
+
+function standaloneHasSavePathArg(def: BrowserGateToolLike, args: Record<string, unknown>): boolean {
+  if (STANDALONE_SAVE_FILE_TOOLS.has(def.name) && typeof args.filePath === 'string' && args.filePath.trim().length > 0) {
+    return true;
+  }
+  if (def.name === 'get_network' && typeof args.responseFilePath === 'string' && args.responseFilePath.trim().length > 0) {
+    return true;
+  }
+  if (def.name === 'evaluate_script' && typeof args.saveToFile === 'string' && args.saveToFile.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function standaloneEffectiveTier(def: BrowserGateToolLike, args: Record<string, unknown>): BrowserToolTier {
+  if (def.name === 'downloads' && args.action === 'read') return 'inspect';
+  if (def.name === 'take_screenshot' && args.dismissOverlays === true) return 'write';
+  return def.tier;
+}
+
+function standaloneRequiresPerCallInYolo(
+  def: BrowserGateToolLike,
+  args: Record<string, unknown>,
+  saveTarget?: SaveTargetLike,
+): boolean {
+  if (
+    (def.name === 'navigate_page' || def.name === 'new_page') &&
+    typeof args.certificateFingerprint === 'string' &&
+    args.certificateFingerprint.trim()
+  ) {
+    return true;
+  }
+  if (def.name === 'get_storage' && args.values === true) return true;
+  if (def.name === 'memory_snapshot' && args.mode === 'heap') return true;
+  if (def.name === 'downloads' && args.action === 'read') return true;
+  if (def.name === 'click' && typeof args.repeat === 'number' && args.repeat > 1) return true;
+  if (standaloneHasSavePathArg(def, args)) {
+    if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return true;
+  }
+  return false;
 }
 
 /** navigate / devtools 域名白名单匹配：`*.example.com` 匹配根域与其任意子域。 */
@@ -121,7 +202,7 @@ export function decideGate(def: ComputerGateToolLike, locked: boolean): Computer
   };
 }
 
-/** 构造浏览器工具出口闸口函数（复用 approvalGate 免审批档与白名单口径，注入 browser 专属谓词）。 */
+/** 构造浏览器工具出口闸口函数（6 参兼容既有 3/4/5 参调用；省略 saveTarget 时落盘恒 fail-closed）。 */
 export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
   hooks: BrowserDecideGateHooks<TDef>,
 ): (
@@ -130,9 +211,37 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
   navWhitelist: string[],
   mode?: PermissionMode,
   planMode?: boolean,
+  saveTarget?: SaveTargetLike,
 ) => BrowserGateDecision {
-  return (def, args, navWhitelist, mode, planMode) => {
+  return (def, args, navWhitelist, mode, planMode, saveTarget) => {
     const autoMode = isAutoApproveMode(mode, planMode);
+    const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
+    const hasSave = hooks.saveApprovalRequired
+      ? hooks.saveApprovalRequired(def, args, saveTarget)
+      : standaloneHasSavePathArg(def, args);
+
+    // 1. 落盘分支必须先于 visual_compare / autoMode 早退（闭合 visual_compare + filePath 在 auto/yolo 旁路）。
+    if (hasSave && tier !== 'inspect') {
+      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
+        return {
+          decision: 'approve',
+          reason:
+            hooks.perCallApprovalReason?.(def, args, saveTarget) ??
+            L(
+              '保存文件到本地路径必须经用户逐次审批',
+              'Saving a file to a local path requires per-call user approval',
+            ),
+        };
+      }
+      if (autoMode) return { decision: 'allow' };
+      return {
+        decision: 'approve',
+        reason:
+          hooks.perCallApprovalReason?.(def, args, saveTarget) ??
+          L('保存文件需要用户审批', 'Saving a file requires user approval'),
+      };
+    }
+
     if (def.name === 'visual_compare') {
       if (autoMode) return { decision: 'allow' };
       return {
@@ -143,20 +252,22 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
         ),
       };
     }
-    if (def.tier === 'read' && !((def.name === 'take_screenshot' || def.name === 'visual_compare') && typeof args.filePath === 'string')) {
+
+    if (tier === 'read') {
       return { decision: 'allow' };
     }
 
-    if (def.tier === 'inspect') {
+    if (tier === 'inspect') {
       const storageName = def.name === 'get_storage' ? hooks.storageLabel(hooks.parseStorageType(args.storageType)) : '';
-      if (
-        hooks.requiresPerCallApproval(def, args) ||
-        (def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string'))
-      ) {
+      const isNetworkBody =
+        def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string');
+      if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget) || isNetworkBody) {
+        const customReason = hooks.perCallApprovalReason?.(def, args, saveTarget);
         return {
           decision: 'approve',
           reason:
-            def.name === 'get_storage'
+            customReason ??
+            (def.name === 'get_storage'
               ? L(`${storageName} 值读取必须经用户逐次审批`, `Reading ${storageName} values requires per-call user approval`)
               : def.name === 'memory_snapshot'
                 ? L(
@@ -166,7 +277,7 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
                 : L(
                     '读取该域 network 响应正文需要用户审批（可按本会话该域授权）',
                     'Reading network response bodies for this domain requires user approval (can be granted per domain for this session)',
-                  ),
+                  )),
         };
       }
       if (autoMode) return { decision: 'allow' };
@@ -186,7 +297,7 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       };
     }
 
-    if (def.tier === 'navigate') {
+    if (tier === 'navigate') {
       const customReason = hooks.navigateApprovalReason?.(def, args);
       if (customReason) return { decision: 'approve', reason: customReason };
       const url = typeof args.url === 'string' ? args.url : '';
@@ -206,13 +317,14 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       };
     }
 
-    if (hooks.requiresPerCallApproval(def, args, mode, planMode)) {
+    if (hooks.requiresPerCallApproval(def, args, mode, planMode, saveTarget)) {
       return {
         decision: 'approve',
         reason:
-          def.name === 'mock_route'
+          hooks.perCallApprovalReason?.(def, args, saveTarget) ??
+          (def.name === 'mock_route'
             ? hooks.mockRouteGateReason(args)
-            : L('写动作必须经用户审批', 'Write actions require user approval'),
+            : L('写动作必须经用户审批', 'Write actions require user approval')),
       };
     }
     if (autoMode) return { decision: 'allow' };
@@ -223,27 +335,31 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
   };
 }
 
-/** 「本会话允许」统一授权记忆键（browser 与 computer 共用同一键格式真源）。 */
-export function grantKey(sessionId: string, def: ComputerGateToolLike): string | undefined;
-export function grantKey(
+function computeBrowserGrantKey<TDef extends BrowserGateToolLike>(
+  hooks: BrowserGrantKeyHooks<TDef>,
   sessionId: string,
-  def: BrowserGateToolLike,
+  def: TDef,
   args: Record<string, unknown>,
   contextHost?: string,
-): string | undefined;
-export function grantKey(
-  sessionId: string,
-  def: { name: string; tier: BrowserToolTier | ComputerToolTier },
-  args?: Record<string, unknown>,
-  contextHost?: string,
+  saveTarget?: SaveTargetLike,
 ): string | undefined {
-  if (args === undefined) {
-    if (def.tier !== 'write') return undefined;
-    return `${sessionId}|tool:${def.name}`;
-  }
   if (def.name === 'mock_route') return undefined;
-  if (def.tier === 'write') return `${sessionId}|tool:${def.name}`;
-  if (def.tier === 'navigate') {
+  // 全局安全不变量：任何在 yolo 档仍强制逐次审批的调用，绝对禁止归键（grantKey === undefined）。
+  if (hooks.requiresPerCallApproval(def, args, 'yolo', false, saveTarget)) return undefined;
+
+  if (hooks.hasSavePathArg(def, args)) {
+    // 只有明确隔离目录且非覆写文件才可归键；缺 saveTarget 已被上面 requiresPerCallApproval 拦截。
+    if (!saveTarget || !saveTarget.isolated || saveTarget.exists) return undefined;
+    if (def.name === 'get_network') {
+      const host = (contextHost ?? '').trim().toLowerCase();
+      return host ? `${sessionId}|inspect:get_network_body:${host}:isolated` : undefined;
+    }
+    return `${sessionId}|save:${def.name}:isolated`;
+  }
+
+  const tier = hooks.effectiveTier ? hooks.effectiveTier(def, args) : def.tier;
+  if (tier === 'write') return `${sessionId}|tool:${def.name}`;
+  if (tier === 'navigate') {
     const url = typeof args.url === 'string' ? args.url : '';
     try {
       const host = new URL(url).hostname.toLowerCase();
@@ -252,15 +368,63 @@ export function grantKey(
       return undefined;
     }
   }
-  if (def.tier === 'inspect') {
-    if (def.name === 'get_storage' && args.values === true) return undefined;
-    if (def.name === 'memory_snapshot' && args.mode === 'heap') return undefined;
+  if (tier === 'inspect') {
     const host = (contextHost ?? '').trim().toLowerCase();
     if (!host) return undefined;
-    if (def.name === 'get_network' && (args.includeBody === true || typeof args.responseFilePath === 'string')) {
+    if (def.name === 'get_network' && args.includeBody === true) {
       return `${sessionId}|inspect:get_network_body:${host}`;
     }
     return `${sessionId}|inspect:${def.name}:${host}`;
   }
   return undefined;
+}
+
+/** 构造绑定 ToolSpec 谓词的浏览器 grantKey 工厂（守 D17 反向注入）。 */
+export function createBrowserGrantKey<TDef extends BrowserGateToolLike>(
+  hooks: BrowserGrantKeyHooks<TDef>,
+): (
+  sessionId: string,
+  def: TDef,
+  args: Record<string, unknown>,
+  contextHost?: string,
+  saveTarget?: SaveTargetLike,
+) => string | undefined {
+  return (sessionId, def, args, contextHost, saveTarget) =>
+    computeBrowserGrantKey(hooks, sessionId, def, args, contextHost, saveTarget);
+}
+
+const STANDALONE_BROWSER_GRANT_KEY = createBrowserGrantKey<BrowserGateToolLike>({
+  effectiveTier: standaloneEffectiveTier,
+  requiresPerCallApproval: (def, args, _mode, _planMode, saveTarget) =>
+    standaloneRequiresPerCallInYolo(def, args, saveTarget),
+  hasSavePathArg: standaloneHasSavePathArg,
+});
+
+/** 「本会话允许」统一授权记忆键（兼容 2 参 computer 与 4/5 参 browser 签名）。 */
+export function grantKey(sessionId: string, def: ComputerGateToolLike): string | undefined;
+export function grantKey(
+  sessionId: string,
+  def: BrowserGateToolLike,
+  args: Record<string, unknown>,
+  contextHost?: string,
+  saveTarget?: SaveTargetLike,
+): string | undefined;
+export function grantKey(
+  sessionId: string,
+  def: { name: string; tier: BrowserToolTier | ComputerToolTier },
+  args?: Record<string, unknown>,
+  contextHost?: string,
+  saveTarget?: SaveTargetLike,
+): string | undefined {
+  if (args === undefined) {
+    if (def.tier !== 'write') return undefined;
+    return `${sessionId}|tool:${def.name}`;
+  }
+  return STANDALONE_BROWSER_GRANT_KEY(
+    sessionId,
+    def as BrowserGateToolLike,
+    args,
+    contextHost,
+    saveTarget,
+  );
 }

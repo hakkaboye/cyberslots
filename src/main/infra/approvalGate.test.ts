@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   GrantMemory,
   createBrowserDecideGate,
+  createBrowserGrantKey,
   decideGate,
   grantKey,
   hostMatchesWhitelist,
   isAutoApproveMode,
+  type SaveTargetLike,
 } from './approvalGate';
 
 describe('approvalGate', () => {
@@ -53,5 +55,25 @@ describe('approvalGate', () => {
       decision: 'allow',
     });
     expect(browserGate({ name: 'get_storage', tier: 'inspect' }, { values: true }, [], 'yolo').decision).toBe('approve');
+
+    // Step 1.1: 6-arg saveTarget & createBrowserGrantKey zero-bypass invariants
+    const wsTarget: SaveTargetLike = { canonicalRealPath: '/ws/out.png', isolated: false, exists: false };
+    const isoTarget: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: false };
+    const isoExists: SaveTargetLike = { canonicalRealPath: '/iso/out.png', isolated: true, exists: true };
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' }, undefined, wsTarget)).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/ws/out.png' })).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoExists)).toBeUndefined();
+    expect(grantKey('s1', { name: 'take_screenshot', tier: 'read' }, { filePath: '/iso/out.png' }, undefined, isoTarget)).toBe('s1|save:take_screenshot:isolated');
+    expect(grantKey('s1', { name: 'get_network', tier: 'inspect' }, { responseFilePath: '/iso/b.json' }, 'Api.Example.COM', isoTarget)).toBe(
+      's1|inspect:get_network_body:api.example.com:isolated',
+    );
+    expect(grantKey('s1', { name: 'navigate_page', tier: 'navigate' }, { url: 'https://a.example', certificateFingerprint: 'AA:BB' })).toBeUndefined();
+
+    const customGrant = createBrowserGrantKey({
+      requiresPerCallApproval: (_def, _args, _m, _p, st) => !st || !st.isolated || st.exists,
+      hasSavePathArg: (_def, args) => typeof args.filePath === 'string',
+    });
+    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/ws/d.png' }, undefined, wsTarget)).toBeUndefined();
+    expect(customGrant('s1', { name: 'visual_compare', tier: 'read' }, { filePath: '/iso/d.png' }, undefined, isoTarget)).toBe('s1|save:visual_compare:isolated');
   });
 });

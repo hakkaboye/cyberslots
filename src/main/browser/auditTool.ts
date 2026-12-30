@@ -18,50 +18,20 @@ import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { sanitizeTargetTitle } from "./actionTargetEcho";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
-import { firstValidationError, optionalBooleanArg, optionalIntRangeArg } from "./argValidation";
 import type { PageRef } from "./pageRef";
 import type { PayloadSpiller } from "./payloadSpill";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
+import {
+  ALL_AUDIT_CATEGORIES,
+  summarizeAuditArgs,
+  validateAuditArgs,
+  type AuditCategory,
+} from "./toolArgSpecs/inspectArgs";
+export { AUDIT_PAGE_TOOL_DEF } from "./toolDefs";
+export { summarizeAuditArgs, validateAuditArgs, type AuditCategory };
 
-export type AuditCategory = "accessibility" | "contrast" | "best-practices" | "seo" | "performance";
-
-const ALL_CATEGORIES: readonly AuditCategory[] = [
-  "accessibility",
-  "contrast",
-  "best-practices",
-  "seo",
-  "performance",
-];
-
-export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
-  name: "audit_page",
-  tier: "read",
-  description: "Audit a11y/contrast/best-practices/SEO/DOM metrics.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      categories: {
-        type: "array",
-        items: {
-          type: "string",
-          enum: ["accessibility", "contrast", "best-practices", "seo", "performance"],
-        },
-      },
-      maxNodes: {
-        type: "integer",
-        minimum: 1,
-        maximum: 20,
-      },
-      includePasses: {
-        type: "boolean",
-      },
-    },
-  },
-};
+const ALL_CATEGORIES = ALL_AUDIT_CATEGORIES;
 
 export interface RawContrastSample {
   selector: string;
@@ -162,30 +132,6 @@ export interface AuditToolHost {
   readonly headMaxChars?: number;
   builtinWebBrowser(): WebBrowserService | undefined;
   builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
-}
-
-export function validateAuditArgs(args: Record<string, unknown>): string | undefined {
-  if (args.categories !== undefined) {
-    if (
-      !Array.isArray(args.categories) ||
-      args.categories.length === 0 ||
-      args.categories.some((c) => !ALL_CATEGORIES.includes(String(c) as AuditCategory))
-    ) {
-      return L(
-        `audit_page 的 categories 需为非空子集：${ALL_CATEGORIES.join("/")}`,
-        `audit_page categories must be a non-empty subset of: ${ALL_CATEGORIES.join("/")}`,
-      );
-    }
-  }
-  return firstValidationError(
-    optionalIntRangeArg("audit_page", "maxNodes", args.maxNodes, 1, 20),
-    optionalBooleanArg("audit_page", "includePasses", args.includePasses),
-  );
-}
-
-export function summarizeAuditArgs(args: Record<string, unknown>): string {
-  const cats = Array.isArray(args.categories) ? args.categories.join(",") : "all";
-  return L(`审计页面质量（${cats}）`, `Audit page quality (${cats})`);
 }
 
 export interface RgbaColor {

@@ -22,9 +22,9 @@ import { buildTargetIdentity, sanitizeTargetTitle, sanitizeTargetUrl } from "./a
 import { settleDomQuiet } from "./domQuiet";
 import { inspectOriginChangedText } from "./approvalText";
 import { invalidatePageCaches } from "./pageRuntime";
-import type { BrowserToolDef } from "./policy";
-import { PAGE_ID_GUARD_PROP } from "./policyCoreSchemas";
 import type { CoverageCarryoverSegment } from "./coverageMigration";
+export { CODE_COVERAGE_TOOL_DEF } from "./toolDefs";
+export { summarizeCoverageArgs, validateCoverageArgs } from "./toolArgSpecs/inspectArgs";
 import type { PageRef } from "./pageRef";
 import { originKeyOfUrl } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -123,67 +123,6 @@ export interface CoverageToolHost {
   cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
   refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
   spill?: (tool: string, text: string) => string;
-}
-
-export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
-  name: "code_coverage",
-  tier: "inspect",
-  description: "JS/CSS byte coverage via CDP (snapshot/start/stop).",
-  inputSchema: {
-    type: "object",
-    properties: {
-      pageId: PAGE_ID_GUARD_PROP,
-      action: {
-        type: "string",
-        enum: ["snapshot", "start", "stop"],
-      },
-      js: { type: "boolean" },
-      css: { type: "boolean" },
-      reload: { type: "boolean" },
-      callCount: { type: "boolean" },
-      limit: { type: "integer", minimum: 1, maximum: 100 },
-      exclude: {
-        type: "array",
-        maxItems: 20,
-        items: { type: "string", maxLength: 200 },
-      },
-    },
-  },
-};
-
-export function validateCoverageArgs(args: Record<string, unknown>): string | undefined {
-  if (args.action !== undefined && args.action !== "snapshot" && args.action !== "start" && args.action !== "stop") {
-    return L("code_coverage 的 action 仅支持 snapshot/start/stop", "code_coverage action only supports snapshot/start/stop");
-  }
-  for (const k of ["js", "css", "reload", "callCount"] as const) {
-    if (args[k] !== undefined && typeof args[k] !== "boolean") {
-      return L(`code_coverage 的 ${k} 需要布尔值`, `code_coverage ${k} must be a boolean`);
-    }
-  }
-  if (
-    args.limit !== undefined &&
-    (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)
-  ) {
-    return L("code_coverage 的 limit 需为 1-100 的整数", "code_coverage limit must be an integer between 1 and 100");
-  }
-  if (args.exclude !== undefined) {
-    if (!Array.isArray(args.exclude) || args.exclude.length > 20 || args.exclude.some((item) => typeof item !== "string" || !item.trim() || item.length > 200)) {
-      return L("code_coverage 的 exclude 需为最多 20 个非空 URL 子串（每个不超过 200 字符）", "code_coverage exclude must contain at most 20 non-empty URL substrings of at most 200 characters each");
-    }
-  }
-  if (args.js === false && args.css === false) {
-    return L("code_coverage 的 js 与 css 不能同时为 false", "code_coverage js and css cannot both be false");
-  }
-  return undefined;
-}
-
-export function summarizeCoverageArgs(args: Record<string, unknown>): string {
-  const action = typeof args.action === "string" ? args.action : "snapshot";
-  const targets = [args.js !== false ? "JS" : undefined, args.css !== false ? "CSS" : undefined]
-    .filter(Boolean)
-    .join("+");
-  const reload = args.reload === true ? L("，含 reload", ", with reload") : "";
-  return L(`采集代码覆盖率（${action} ${targets}${reload}）`, `Collect code coverage (${action} ${targets}${reload})`);
 }
 
 function buildUtf16ToUtf8Map(src: string, sortedPts: readonly number[]): { map: Map<number, number>; totalUtf8: number } {

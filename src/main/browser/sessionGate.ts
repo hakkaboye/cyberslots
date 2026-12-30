@@ -11,8 +11,13 @@ import { L } from "../i18n";
 import type { ActionEvidenceDiff } from "./actionEvidence";
 import type { ActionScope, ActionScopeOutcome } from "./actionScope";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
-import type { BrowserToolDef } from "./policy";
+import type { BrowserToolDef } from "./toolDefs";
 import { actionAbortedError } from "./toolResult";
+import {
+  isMetadataReadExemptTool,
+  isNonScopeWriteToolSpec,
+  isWriteLikeToolSpec,
+} from "./toolSpec";
 
 /** 写屏障阻断错误哨兵：调用方据此跳过实时页面环境探针（避免向仍在收口的繁忙页注入脚本）。 */
 export class WriteBarrierBlockedError extends Error {
@@ -44,76 +49,20 @@ export interface ActionPhase {
 
 export type ExecutionContext = ActionPhase;
 
-const PURE_METADATA_READ_TOOLS = new Set([
-  "list_pages",
-  "get_capabilities",
-  "list_mocks",
-  "downloads",
-]);
-
-const DIRECT_WRITE_PSEUDO_READ_TOOLS = new Set([
-  "hover",
-  "set_viewport",
-  "clear_console",
-  "handle_dialog",
-  "set_mock_enabled",
-  "clear_mocks",
-  "mock_route",
-  "emulate",
-  "select_page",
-  "show_page",
-]);
-
-const NON_SCOPE_WRITE_TOOLS = new Set([
-  "set_viewport",
-  "emulate",
-  "clear_console",
-  "handle_dialog",
-  "mock_route",
-  "set_mock_enabled",
-  "clear_mocks",
-  "screencast_start",
-  "screencast_stop",
-  "performance_start_trace",
-  "performance_stop_trace",
-  "code_coverage",
-  "verify_page",
-  "memory_snapshot",
-  "take_screenshot",
-  "visual_compare",
-  "get_network",
-  "get_console",
-  "get_console_errors",
-  "get_network_errors",
-  "get_issues",
-]);
-
-/** 判定工具调用是否可能改变页面/缓冲/视口/mock 状态（含伪 read 工具与带副作用参数）。 */
+/** 判定工具调用是否可能改变页面/缓冲/视口/mock 状态（唯一真源：toolSpec.ts）。 */
 export function isWriteLikeBrowserTool(
   def: Pick<BrowserToolDef, "name" | "tier">,
   args: Record<string, unknown>,
 ): boolean {
-  if (def.tier === "write" || def.tier === "navigate") return true;
-  if (DIRECT_WRITE_PSEUDO_READ_TOOLS.has(def.name)) return true;
-  if (def.name === "code_coverage") {
-    return args.action === "start" || args.action === "stop" || args.reload === true;
-  }
-  if (def.name === "verify_page" && args.matrix !== undefined) return true;
-  if (def.name === "memory_snapshot") {
-    return args.mode === "gc" || args.mode === "sampling" || args.mode === "heap";
-  }
-  if (args.clear === true || args.stabilize === true) return true;
-  if (typeof args.filePath === "string" && args.filePath.length > 0) return true;
-  if (typeof args.responseFilePath === "string" && args.responseFilePath.length > 0) return true;
-  return false;
+  return isWriteLikeToolSpec(def, args);
 }
 
-/** 判定需由外层托管写屏障的无 ActionScope 写/副作用工具。 */
+/** 判定需由外层托管写屏障的无 ActionScope 写/副作用工具（唯一真源：toolSpec.ts）。 */
 export function isNonScopeWriteTool(
   def: Pick<BrowserToolDef, "name" | "tier">,
   args: Record<string, unknown>,
 ): boolean {
-  return NON_SCOPE_WRITE_TOOLS.has(def.name) && isWriteLikeBrowserTool(def, args);
+  return isNonScopeWriteToolSpec(def, args);
 }
 
 export interface WriteBarrierHandle {
@@ -407,9 +356,16 @@ export class SessionGate {
     return () => handle.settle();
   }
 
-  /** 已 abort 但底层未终态时，同会话写调用必须明确失败；纯元信息只读工具与 handle_dialog 放行以免死锁。 */
-  assertWriteAllowed(sessionId: string, toolName?: string): void {
-    if (toolName && (PURE_METADATA_READ_TOOLS.has(toolName) || toolName === "handle_dialog")) return;
+  /** 已 abort 但底层未终态时，同会话写调用必须明确失败；纯元信息只读工具与 handle_dialog 放行以免死锁。
+   *  向后兼容签名：支持旧 1/2 参调用，新参 args / pageId 后置。 */
+  assertWriteAllowed(
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+    _pageId?: string,
+  ): void {
+    const isDownloadsRead = toolName === "downloads" && args?.action === "read";
+    if (toolName && ((isMetadataReadExemptTool(toolName) && !isDownloadsRead) || toolName === "handle_dialog")) return;
     for (const barrier of this.writes) {
       if (
         barrier.sessionId === sessionId &&

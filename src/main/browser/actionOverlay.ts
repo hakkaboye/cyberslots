@@ -118,65 +118,13 @@ export const OVERLAY_HOST_RESET_STYLES: ReadonlyArray<readonly [string, string]>
   ["opacity", "1"],
 ];
 
-/** 正集：动作会落到单一空间锚点，值得画。新增工具未登记由测试穷举 BROWSER_TOOLS 判红。 */
-export const OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "click",
-  "fill",
-  "hover",
-  "click_at",
-  "upload_file",
-]);
+import { NO_OVERLAY_SPEC_TOOL_NAMES, OVERLAY_SPEC_TOOL_NAMES } from "./toolSpec";
 
-/** 负集：无单一锚点 / 文档会销毁 / 高频只读噪声。 */
-export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
-  "navigate_page",
-  "snapshot",
-  "extract_content",
-  "find",
-  "fill_form",
-  "scroll_page",
-  "go_back",
-  "go_forward",
-  "reload",
-  "new_page",
-  "close_page",
-  "wait_for",
-  "press_key",
-  "scroll_to_text",
-  "take_screenshot",
-  "visual_compare",
-  "evaluate_script",
-  "get_console_errors",
-  "get_network_errors",
-  "clear_console",
-  "get_console",
-  "get_network",
-  "get_storage",
-  "mock_route",
-  "list_mocks",
-  "clear_mocks",
-  "set_mock_enabled",
-  "list_pages",
-  "select_page",
-  "show_page",
-  "set_viewport",
-  "get_css_styles",
-  "emulate",
-  "drag",
-  "handle_dialog",
-  "screencast_start",
-  "screencast_stop",
-  "performance_start_trace",
-  "performance_stop_trace",
-  "performance_analyze_insight",
-  "audit_page",
-  "verify_page",
-  "get_issues",
-  "memory_snapshot",
-  "code_coverage",
-  "get_capabilities",
-  "downloads",
-]);
+/** 正集：动作会落到单一空间锚点，值得画。唯一真源在 toolSpec.ts。 */
+export const OVERLAY_TOOL_NAMES: ReadonlySet<string> = OVERLAY_SPEC_TOOL_NAMES;
+
+/** 负集：无单一锚点 / 文档会销毁 / 高频只读噪声。唯一真源在 toolSpec.ts。 */
+export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = NO_OVERLAY_SPEC_TOOL_NAMES;
 
 function jsonLiteral(value: unknown): string {
   const json = JSON.stringify(value) ?? "null";

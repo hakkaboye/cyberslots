@@ -9,7 +9,9 @@
 
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
-import { BUDGET, redactUrlForTool, truncate } from "./policy";
+import { truncate } from "@shared/text";
+import { redactUrlForTool } from "../util/urlRedact";
+import { BUDGET } from "./budget";
 import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { formatPageTargetTag } from "./actionTargetEcho";
 import {

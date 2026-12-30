@@ -4,7 +4,8 @@ import type { BrowserActionRecord, BrowserToolTier } from "@shared/types";
 
 import { truncateMain } from "../i18n";
 import { log } from "../log/logger";
-import type { BrowserToolDef } from "./policy";
+import type { BrowserToolDef } from "./toolDefs";
+import { effectiveTier } from "./toolSpec";
 
 const ACTION_HISTORY_MAX = 100;
 
@@ -27,12 +28,14 @@ export class BrowserActionHistory {
     ok: boolean,
     error?: string,
     sessionId?: string,
+    args?: Record<string, unknown>,
   ): void {
+    const tier = effectiveTier(def, args);
     const record: BrowserActionRecord = {
       sessionId,
       id: `ba-${++this.seq}`,
       tool: def.name,
-      tier: def.tier as BrowserToolTier,
+      tier: tier as BrowserToolTier,
       summary,
       at: Date.now(),
       durationMs,
@@ -44,7 +47,7 @@ export class BrowserActionHistory {
       this.actions.splice(0, this.actions.length - ACTION_HISTORY_MAX);
     log.info("browser", "tool executed", {
       tool: def.name,
-      tier: def.tier,
+      tier,
       summary,
       durationMs,
       ok,

@@ -36,11 +36,13 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { app } from 'electron';
 import { log } from '../log/logger';
 import { bodyFailureText } from '../webbrowser/netBodyFetch';
 import { BrowserService } from './BrowserService';
 import { BrowserExecutableNotFoundError } from './chromePaths';
 import { networkBodyUnavailableText } from './dataTools';
+import { payloadDirOf } from './payloadSpill';
 // 共享 Page 替身（契约 204）：原手抄 fakeStatePage/fakeWritePage 与内联写动作页已收敛。
 import { FakePage } from './__fixtures__/fakePage';
 // 共享 Route 替身（契约 204）：删除本文件手抄的 routeForMock，锁住真实 Playwright
@@ -170,18 +172,21 @@ describe('本会话允许（allow_session）', () => {
 });
 
 describe('敏感目标豁免（password/支付字段不吃记忆与直通）', () => {
-  it('fill 记忆命中但目标敏感 → 仍逐次审批（审批卡 sensitive 高亮）', async () => {
+  it('fill 敏感目标不提供 allow_session 且不写入记忆，第二次仍逐次审批（审批卡 sensitive 高亮）', async () => {
     const { svc, send } = harness();
     (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => true);
     const p1 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'x' });
     await waitRequests(send, 1);
     expect(requests(send)[0]!.browserAction?.sensitive).toBe(true);
-    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     await p1;
+    expect((svc as unknown as { grants: { has: (k: string) => boolean } }).grants.has('s1|tool:fill')).toBe(false);
 
-    // 记忆已写入，但敏感目标第二次仍弹卡
+    // 敏感目标第二次仍弹卡
     const p2 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'y' });
     await waitRequests(send, 2);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
@@ -192,6 +197,7 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
     (svc as unknown as { probeActionSensitive: unknown }).probeActionSensitive = vi.fn(async () => true);
     const p1 = svc.execute('s1', 'fill', { selector: '#pwd', value: 'x' });
     await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
     svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     await p1;
 
@@ -202,7 +208,7 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
 });
 
 describe('uid 敏感目标（password/支付字段）', () => {
-  it('uid 命中最近快照的敏感集合 → yolo 也不直通，仍逐次审批', async () => {
+  it('uid 命中最近快照的敏感集合 → yolo 也不直通，无 allow_session 且仍逐次审批', async () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
     (svc as unknown as { refFor: (id: string) => { sensitiveUids: Set<number> } }).refFor('s1').sensitiveUids.add(7);
@@ -210,12 +216,15 @@ describe('uid 敏感目标（password/支付字段）', () => {
     const p1 = svc.execute('s1', 'fill', { uid: 7, value: 'x' });
     await waitRequests(send, 1);
     expect(requests(send)[0]!.browserAction?.sensitive).toBe(true);
-    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
     expect((await p1).isError).toBeUndefined();
+    expect((svc as unknown as { grants: { has: (k: string) => boolean } }).grants.has('s1|tool:fill')).toBe(false);
 
-    // 已写入 allow_session 记忆，但敏感 uid 仍不吃记忆
+    // 第二次仍逐次审批
     const p2 = svc.execute('s1', 'fill', { uid: 7, value: 'y' });
     await waitRequests(send, 2);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
@@ -526,12 +535,19 @@ describe('数据采集域名白名单（devtoolsWhitelist）豁免', () => {
     return { svc, send };
   }
 
-  it('白名单命中：get_network / get_storage（含 values/includeBody 深读档）免审批直通', async () => {
+  it('白名单命中：get_network（含 includeBody）与 get_storage 键清单免审批直通，但 get_storage(values=true) 仍恒逐次审批', async () => {
     const { svc, send } = devtoolsHarness(['example.com']);
     expect((await svc.execute('s1', 'get_network', { limit: 5 })).isError).toBeUndefined();
     expect((await svc.execute('s1', 'get_network', { limit: 5, includeBody: true })).isError).toBeUndefined();
-    expect((await svc.execute('s1', 'get_storage', { values: true, keys: ['token'] })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'get_storage', { keys: ['token'] })).isError).toBeUndefined();
     expect(requests(send).length).toBe(0);
+
+    // get_storage(values=true) 即使命中 devtoolsWhitelist 仍恒逐次审批且无 allow_session
+    const pVal = svc.execute('s1', 'get_storage', { values: true, keys: ['token'] });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await pVal).isError).toBeUndefined();
   });
 
   it('白名单命中不豁免 get_console：仍逐次审批', async () => {
@@ -2442,7 +2458,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
 
   it('Batch 3 全链路执行：screencast、performance、audit_page、get_issues、memory_snapshot 与 SourceMap', async () => {
     const ws = realpathSync(mkdtempSync(join(tmpdir(), 'cs-b3-e2e-')));
-    const { svc } = harness({
+    const { svc, send } = harness({
       browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: ['b3.example'], agentTabs: true, devtoolsReadPolicy: 'ask' },
     });
     useRealRun(svc);
@@ -2538,12 +2554,35 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     (svc as unknown as { watchPage: (sid: string, r: unknown, p: FakePage) => void }).watchPage('s1', ref, page);
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
 
-    // 1) screencast_start / stop
+    // 1) screencast_start / stop（工作区落盘即使 yolo 也恒逐次审批且无 allow_session）
     const recPath = join(ws, 'replay.html');
-    expect((await svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath })).isError).toBeUndefined();
-    const recStop = await svc.execute('s1', 'screencast_stop', { filePath: recPath });
+    const startP = svc.execute('s1', 'screencast_start', { format: 'html', filePath: recPath });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await startP).isError).toBeUndefined();
+
+    const stopP = svc.execute('s1', 'screencast_stop', { filePath: recPath });
+    await waitRequests(send, 2);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    const recStop = await stopP;
     expect(recStop.isError).toBeUndefined();
     expect(existsSync(recPath)).toBe(true);
+
+    // 1b) 隔离目录 <payloadDir> 非覆写 screencast 在 yolo 下免审批直通
+    const stableUserData = mkdtempSync(join(tmpdir(), 'cs-browser-iso-ud-'));
+    const getPathSpy = vi.spyOn(app, 'getPath').mockReturnValue(stableUserData);
+    try {
+      const isoRecPath = join(payloadDirOf('s1'), 'iso-replay.html');
+      expect((await svc.execute('s1', 'screencast_start', { format: 'html', filePath: isoRecPath })).isError).toBeUndefined();
+      const isoStop = await svc.execute('s1', 'screencast_stop', { filePath: isoRecPath });
+      expect(isoStop.isError).toBeUndefined();
+      expect(existsSync(isoRecPath)).toBe(true);
+      expect(requests(send).length).toBe(2);
+    } finally {
+      getPathSpy.mockRestore();
+    }
 
     // 2) performance_start_trace / stop_trace / analyze_insight
     expect((await svc.execute('s1', 'performance_start_trace', {})).isError).toBeUndefined();

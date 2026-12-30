@@ -1032,14 +1032,14 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
     const reqId = parsedShape.entries[0]!.id;
     const outFile = join(wsRoot, "net-body.json");
 
-    // 2) responseFilePath 必须触发网络正文审批并带 per-host 「本会话允许该域 network 正文」选项
+    // 2) 工作区 responseFilePath 恒 per_call（无 allow_session 选项，allow 放行，第二次仍需审批）
     const pendingExec = svc.execute("s1", "get_network", {
       requestId: reqId,
       responseFilePath: outFile,
     });
     await vi.waitFor(() => expect(permRequests).toHaveLength(1));
-    expect(permRequests[0]!.options.some((o) => o.name.includes("本会话允许该域 network 正文"))).toBe(true);
-    svc.answerPermission(permRequests[0]!.requestId, "allow_session");
+    expect(permRequests[0]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    svc.answerPermission(permRequests[0]!.requestId, "allow");
 
     const bodyFileRes = await pendingExec;
     expect(bodyFileRes.isError).toBeUndefined();
@@ -1056,6 +1056,55 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
     const writtenBody = readFileSync(outFile, "utf8");
     expect(writtenBody).toContain('"ok":true');
     expect(writtenBody).not.toContain("SECRET_BODY_XYZ");
+
+    // 2b) 第二次写工作区仍需审批（绝不吃记忆）
+    const outFile2 = join(wsRoot, "net-body-2.json");
+    const pendingWs2 = svc.execute("s1", "get_network", {
+      requestId: reqId,
+      responseFilePath: outFile2,
+    });
+    await vi.waitFor(() => expect(permRequests).toHaveLength(2));
+    expect(permRequests[1]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    svc.answerPermission(permRequests[1]!.requestId, "allow");
+    expect((await pendingWs2).isError).toBeUndefined();
+
+    // 3) 隔离目录 <payloadDir> 非覆写 responseFilePath 首次提供 allow_session，第二次免审批
+    const isoFile1 = join(payloadDirOf("s1"), "iso-net-body-1.json");
+    const isoFile2 = join(payloadDirOf("s1"), "iso-net-body-2.json");
+    const pendingIso1 = svc.execute("s1", "get_network", {
+      requestId: reqId,
+      responseFilePath: isoFile1,
+    });
+    await vi.waitFor(() => expect(permRequests).toHaveLength(3));
+    expect(permRequests[2]!.options.some((o) => o.optionId === "allow_session")).toBe(true);
+    svc.answerPermission(permRequests[2]!.requestId, "allow_session");
+    expect((await pendingIso1).isError).toBeUndefined();
+    expect(existsSync(isoFile1)).toBe(true);
+
+    const iso2Res = await svc.execute("s1", "get_network", {
+      requestId: reqId,
+      responseFilePath: isoFile2,
+    });
+    expect(iso2Res.isError).toBeUndefined();
+    expect(permRequests).toHaveLength(3);
+    expect(existsSync(isoFile2)).toBe(true);
+
+    // 4) 纯 includeBody: true 仍保留「本会话允许该域 network 正文」域级记忆
+    const pendingBody = svc.execute("s1", "get_network", {
+      requestId: reqId,
+      includeBody: true,
+    });
+    await vi.waitFor(() => expect(permRequests).toHaveLength(4));
+    expect(permRequests[3]!.options.some((o) => o.name.includes("本会话允许该域 network 正文"))).toBe(true);
+    svc.answerPermission(permRequests[3]!.requestId, "allow_session");
+    expect((await pendingBody).isError).toBeUndefined();
+
+    const body2 = await svc.execute("s1", "get_network", {
+      requestId: reqId,
+      includeBody: true,
+    });
+    expect(body2.isError).toBeUndefined();
+    expect(permRequests).toHaveLength(4);
   });
 
   it("B-16：code_coverage 同源导航跨页面重建保留并合并分段，跨源导航 fail-closed 报 COVERAGE_LOST", async () => {

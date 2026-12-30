@@ -24,7 +24,8 @@ import {
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
-import { isSensitiveTarget, type BrowserToolDef } from "./policy";
+import { isSensitiveTarget } from "./policyRedaction";
+import type { BrowserToolDef } from "./toolDefs";
 import { isBlankPage, originKeyOfUrl } from "./snapshotWire";
 export { originKeyOfUrl };
 
