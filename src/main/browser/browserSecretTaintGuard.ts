@@ -353,7 +353,9 @@ export function resolvePageSecretContextId(
   return undefined;
 }
 
-/** 预解析某次工具调用目标的 `SecretContextId`（优先显式 `page` / `args.pageId`，回落会话活动页）。 */
+/** 预解析某次工具调用目标的 `SecretContextId`（优先显式 `page` / `args.pageId`，回落会话活动页；
+ *  `new_page` 优先解析具名 `args.isolatedContext` 且不受伪造 `args.pageId` 干扰；
+ *  `handle_dialog` 省略 `pageId` 时优先解析当前挂起弹窗实际目标页）。 */
 export function resolveToolSecretContextId(
   host: BrowserHostLike,
   pages: ReadonlyMap<string, SessionBucket>,
@@ -361,51 +363,70 @@ export function resolveToolSecretContextId(
   sessionId: string,
   args: Record<string, unknown>,
   resolvedPage?: Page,
+  toolName?: string,
 ): SecretContextId | undefined {
   const driver = resolvePageDriver(host);
   const bucket = pages.get(sessionId);
-  const explicitPageId =
-    typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined;
-  if (resolvedPage) {
-    // 显式已解析页面以该页自身隔离归属为准（普通页返回 undefined，绝不回落至活动页的 tainted 上下文！）
-    return resolvePageSecretContextId(bucket, resolvedPage, driver, sessionId);
-  }
-  if (explicitPageId) {
-    const rec = ledger.get(explicitPageId);
-    if (rec && (rec.owner === undefined || rec.owner === sessionId)) {
-      const p = rec.page as Page;
-      const fromRec = resolvePageSecretContextId(bucket, p, driver, sessionId);
-      if (fromRec) return fromRec;
-      if (rec.builtin && driver.isBuiltin) {
-        const t = driver
-          .listTabs(sessionId, { includeFrozen: true })
-          .find((tab) => tab.epoch === rec.builtin!.epoch && tab.tabId === rec.builtin!.tabId);
-        if (t?.secretContextId) return t.secretContextId;
-      }
-      return undefined;
-    }
-    const dormant = ledger.builtinKeyOf(explicitPageId);
-    if (dormant && driver.isBuiltin) {
-      const t = driver
-        .listTabs(sessionId, { includeFrozen: true })
-        .find((tab) => tab.epoch === dormant.epoch && tab.tabId === dormant.tabId);
-      return t?.secretContextId;
-    }
-    // 显式传入 pageId 但该页不属于本会话隔离上下文：绝不借用活动页污点身份
-    return undefined;
-  }
-  // 具名 `args.isolatedContext`（如 `new_page({ isolatedContext: 'secret-e2e', initScript })`）：
-  // 即使当前活动页切回了普通页，也必须按具名隔离上下文精确推导 SecretContextId，阻断对已 tainted 上下文的脚本注入或新建页签。
   const namedIsolated =
     typeof args.isolatedContext === "string" && args.isolatedContext.trim()
       ? args.isolatedContext.trim()
       : undefined;
-  if (namedIsolated) {
-    return driver.isBuiltin
+  const resolveNamedIsolated = (name: string): SecretContextId =>
+    driver.isBuiltin
       ? formatBuiltinSecretContextId(
-          formatBuiltinIsolatedPartition(sessionId, { kind: "named", name: namedIsolated }),
+          formatBuiltinIsolatedPartition(sessionId, { kind: "named", name }),
         )
-      : formatManagedSecretContextId(sessionId, `name:${namedIsolated}`);
+      : formatManagedSecretContextId(sessionId, `name:${name}`);
+  if (resolvedPage) {
+    // 显式已解析页面以该页自身隔离归属为准（普通页返回 undefined，绝不回落至活动页的 tainted 上下文！）
+    return resolvePageSecretContextId(bucket, resolvedPage, driver, sessionId);
+  }
+  // `new_page` 不消费 `args.pageId`：先按具名 `isolatedContext` 推导规范上下文，且绝不允许附带伪造 `pageId` 绕过预检/审批脱敏。
+  if (toolName === "new_page") {
+    if (namedIsolated) return resolveNamedIsolated(namedIsolated);
+    if (args.isolatedContext === true) return undefined;
+  } else {
+    const explicitPageId =
+      typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined;
+    if (explicitPageId) {
+      const rec = ledger.get(explicitPageId);
+      if (rec && (rec.owner === undefined || rec.owner === sessionId)) {
+        const p = rec.page as Page;
+        const fromRec = resolvePageSecretContextId(bucket, p, driver, sessionId);
+        if (fromRec) return fromRec;
+        if (rec.builtin && driver.isBuiltin) {
+          const t = driver
+            .listTabs(sessionId, { includeFrozen: true })
+            .find((tab) => tab.epoch === rec.builtin!.epoch && tab.tabId === rec.builtin!.tabId);
+          if (t?.secretContextId) return t.secretContextId;
+        }
+        return undefined;
+      }
+      const dormant = ledger.builtinKeyOf(explicitPageId);
+      if (dormant && driver.isBuiltin) {
+        const t = driver
+          .listTabs(sessionId, { includeFrozen: true })
+          .find((tab) => tab.epoch === dormant.epoch && tab.tabId === dormant.tabId);
+        return t?.secretContextId;
+      }
+      // 显式传入 pageId 但该页不属于本会话隔离上下文：绝不借用活动页污点身份
+      return undefined;
+    }
+    if (namedIsolated) return resolveNamedIsolated(namedIsolated);
+    // `handle_dialog` 省略 `pageId` 时以当前挂起弹窗实际目标页为准（与锁内路由同源），
+    // 防普通活动页 + 后台 tainted 页弹窗时审批卡未脱敏、未绑定 `rejectContext` 或跨页越权放行。
+    if (toolName === "handle_dialog" && bucket) {
+      const liveDialogs = bucket.livePendingDialogs();
+      if (liveDialogs.length === 1) {
+        return resolvePageSecretContextId(bucket, liveDialogs[0]!.page, driver, sessionId);
+      }
+      if (liveDialogs.length > 1) {
+        for (const d of liveDialogs) {
+          const c = resolvePageSecretContextId(bucket, d.page, driver, sessionId);
+          if (c) return c;
+        }
+      }
+    }
   }
   const active = bucket?.activePage();
   if (active) {
@@ -1153,6 +1174,13 @@ export class ManagedIsolatedContextTracker {
       if (pendingClose) {
         await pendingClose.catch(() => undefined);
         if (!opts.isBucketCurrent()) throw opts.staleSessionError();
+        if (this.secretRegistry?.isContextTainted(secretContextId)) {
+          throw new SecretGuardError(
+            "TAINTED_CONTEXT_BLOCKED",
+            "tainted-isolated-context",
+            L("目标隔离上下文已进入受保护盲态，禁止复用新建页签", "Target isolated context is tainted; creating new tabs in it is blocked"),
+          );
+        }
       }
       const existing = ref.isolatedContexts?.get(key);
       if (existing) {
@@ -1169,6 +1197,14 @@ export class ManagedIsolatedContextTracker {
     if (!opts.isBucketCurrent()) {
       await ctx.close().catch(() => undefined);
       throw opts.staleSessionError();
+    }
+    if (!ephemeral && this.secretRegistry?.isContextTainted(secretContextId)) {
+      await ctx.close().catch(() => undefined);
+      throw new SecretGuardError(
+        "TAINTED_CONTEXT_BLOCKED",
+        "tainted-isolated-context",
+        L("目标隔离上下文已进入受保护盲态，禁止复用新建页签", "Target isolated context is tainted; creating new tabs in it is blocked"),
+      );
     }
     (ref.isolatedContexts ??= new Map()).set(key, ctx);
     const meta: IsolatedContextPageMeta = { context: ctx, key, ephemeral, secretContextId };
@@ -1355,7 +1391,15 @@ export async function buildApprovalPayloadWithTaintGuard(opts: {
   buildNormalPreview: (summary: string) => Promise<BrowserActionPreview>;
 }): Promise<TaintedApprovalPayload> {
   const { sessionId, def, args, secretRegistry } = opts;
-  const ctxId = resolveToolSecretContextId(opts.host, opts.pages, opts.ledger, sessionId, args);
+  const ctxId = resolveToolSecretContextId(
+    opts.host,
+    opts.pages,
+    opts.ledger,
+    sessionId,
+    args,
+    undefined,
+    def.name,
+  );
   const genBefore = secretRegistry?.taintedGeneration() ?? 0;
   const isSecretFill = def.name === "fill" && parseSecretLeaseRef(args.value).kind === "valid";
   const taintedBefore = isSecretFill || Boolean(ctxId && secretRegistry?.isContextTainted(ctxId));
@@ -1373,7 +1417,16 @@ export async function buildApprovalPayloadWithTaintGuard(opts: {
 
   const preview = await opts.buildNormalPreview(opts.defaultApprovalText);
   const ctxAfter =
-    ctxId ?? resolveToolSecretContextId(opts.host, opts.pages, opts.ledger, sessionId, args);
+    ctxId ??
+    resolveToolSecretContextId(
+      opts.host,
+      opts.pages,
+      opts.ledger,
+      sessionId,
+      args,
+      undefined,
+      def.name,
+    );
   const taintedAfter =
     Boolean(ctxAfter && secretRegistry?.isContextTainted(ctxAfter)) ||
     (Boolean(ctxAfter) && (secretRegistry?.taintedGeneration() ?? 0) !== genBefore);
@@ -1653,18 +1706,20 @@ export function evaluateInLockTaintTransition(opts: {
           opts.sessionId,
           args,
           resolvedPageForCtx,
+          toolName,
         );
   const pageIdForErr = explicitPageId ?? (opts.targetPage ? opts.ledger.idOf(opts.targetPage) : undefined);
 
-  // 锁内目标漂移到未持 secretContext 读锁的隔离/tainted 上下文（排除 session 级列表/能力/新建与已 prepareSecretFill 的秘密填充）
+  // 锁内目标漂移到未持 secretContext 读锁或未走 tainted 审批的新隔离/tainted 上下文
+  // （排除 session 级列表/能力/新建与已 prepareSecretFill 的秘密填充；handle_dialog 若审批期按干净页构卡、
+  // 锁内漂移至后台 tainted 弹窗页，同样必须 fail-closed 阻断，防拿普通页审批跨页放行受保护页弹窗）。
   const driftedToUnheldIsolated =
     Boolean(lockSecretCtx) &&
     lockSecretCtx !== preLockSecretCtx &&
     !opts.hasPreparedSecretFill &&
     toolName !== "list_pages" &&
     toolName !== "get_capabilities" &&
-    toolName !== "new_page" &&
-    toolName !== "handle_dialog";
+    toolName !== "new_page";
   if (driftedToUnheldIsolated) {
     return {
       secretCtxId: lockSecretCtx,
@@ -1691,4 +1746,50 @@ export function evaluateInLockTaintTransition(opts: {
     return { secretCtxId: effectiveCtx, tainted: true };
   }
   return { secretCtxId: effectiveCtx, tainted: opts.hasPreparedSecretFill };
+}
+
+/**
+ * 管线收口目标页解析（避免 `close_page`/`select_page`/`show_page` 传显式 `pageId` 或无 `pageId` 的 `handle_dialog`
+ * 回落至不相关的活动页，防止正常关页被活动 tainted 页误脱敏或 `handle_dialog` 错报 `pageId`）。
+ */
+export function resolveToolResultContext(opts: {
+  explicitTargetPage?: Page;
+  explicitTargetPageId?: string;
+  executedTargetPage?: Page;
+  toolName: string;
+  args: Record<string, unknown>;
+  bucket?: SessionBucket;
+  ledger: PageLedger;
+  retryTargetPage?: Page;
+  inspectSnapPage?: Page;
+}): { page: Page | undefined; pageId: string | undefined } {
+  if (opts.explicitTargetPage) {
+    return {
+      page: opts.explicitTargetPage,
+      pageId: opts.explicitTargetPageId ?? opts.ledger.idOf(opts.explicitTargetPage),
+    };
+  }
+  if (opts.toolName === "handle_dialog" && opts.executedTargetPage) {
+    return {
+      page: opts.executedTargetPage,
+      pageId: opts.ledger.idOf(opts.executedTargetPage),
+    };
+  }
+  const explicitArgsPageId =
+    typeof opts.args.pageId === "string" && opts.args.pageId.trim() ? opts.args.pageId.trim() : undefined;
+  if (
+    explicitArgsPageId &&
+    (opts.toolName === "close_page" || opts.toolName === "select_page" || opts.toolName === "show_page")
+  ) {
+    const rec = opts.ledger.get(explicitArgsPageId);
+    return {
+      page: rec?.page as Page | undefined,
+      pageId: explicitArgsPageId,
+    };
+  }
+  const fallbackPage = opts.bucket?.activePage() ?? opts.retryTargetPage ?? opts.inspectSnapPage;
+  return {
+    page: fallbackPage,
+    pageId: fallbackPage ? opts.ledger.idOf(fallbackPage) : undefined,
+  };
 }

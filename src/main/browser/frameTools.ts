@@ -181,10 +181,15 @@ export async function resolveChainFrame(page: Page, chain: readonly string[]): P
   return current;
 }
 
-const pendingFrameProbes = new WeakMap<
-  Frame,
-  Map<string, Promise<boolean | { hit?: boolean; syntaxError?: boolean }>>
->();
+const FRAME_PROBE_COOLDOWN_MS = 10_000;
+const FRAME_PROBE_MAX_INFLIGHT = 4;
+
+interface PendingFrameProbeEntry {
+  promise: Promise<boolean | { hit?: boolean; syntaxError?: boolean }>;
+  startedAt: number;
+}
+
+const pendingFrameProbes = new WeakMap<Frame, Map<string, PendingFrameProbeEntry>>();
 
 async function findMatchingFrame(
   frames: readonly Frame[],
@@ -193,25 +198,36 @@ async function findMatchingFrame(
 ): Promise<{ found: boolean; frame?: Frame; invalidCss?: boolean }> {
   const probeFrame = async (f: Frame): Promise<{ hit: boolean; invalidCss?: boolean }> => {
     try {
-      // 单飞去重 + 限时 2s：若某异常/挂起子帧的上次 frame.evaluate 仍在途，直接复用原 Promise，
-      // 防止 wait_for / 重复动作轮询持续叠加未取消的底层 CDP 求值请求。
+      // 单飞去重 + 冷却失效 + 单帧并发上限：
+      // 1) 若某挂起子帧的同选择器求值仍在冷却窗内（10s），复用原 Promise 防轮询风暴叠压；
+      // 2) 若旧 Promise 永不 settle，过冷却窗后自动淘汰并允许恢复重试，绝不永久锁死子帧探测；
+      // 3) 单帧不同选择器活跃在途探测超过上限时快速退避，防挂起子帧被不同选择器无限叠压。
       let bySel = pendingFrameProbes.get(f);
       if (!bySel) {
         bySel = new Map();
         pendingFrameProbes.set(f, bySel);
       }
-      let inflight = bySel.get(selector);
+      const now = Date.now();
+      for (const [k, entry] of bySel) {
+        if (now - entry.startedAt >= FRAME_PROBE_COOLDOWN_MS) {
+          bySel.delete(k);
+        }
+      }
+      let inflight = bySel.get(selector)?.promise;
       if (!inflight) {
+        if (bySel.size >= FRAME_PROBE_MAX_INFLIGHT) {
+          return { hit: false };
+        }
         inflight = invokePageFn<boolean | { hit?: boolean; syntaxError?: boolean }>(
           f,
           "(s) => { try { return { hit: !!document.querySelector(s) }; } catch (e) { return { hit: false, syntaxError: e?.name === 'SyntaxError' }; } }",
           selector,
         );
         const tracked = inflight;
-        bySel.set(selector, tracked);
+        bySel.set(selector, { promise: tracked, startedAt: now });
         const clearTracked = (): void => {
           const cur = pendingFrameProbes.get(f);
-          if (cur?.get(selector) === tracked) {
+          if (cur?.get(selector)?.promise === tracked) {
             cur.delete(selector);
             if (cur.size === 0) pendingFrameProbes.delete(f);
           }

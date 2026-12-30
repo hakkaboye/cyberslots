@@ -36,6 +36,7 @@ import {
   prepareSecretFill,
   recheckTaintBeforeDispatch,
   resolveEndedTaintState,
+  resolveToolResultContext,
   resolveToolSecretContextId,
   sanitizeTaintedToolResult,
   taintedActionSummary,
@@ -730,8 +731,17 @@ export class ToolPipeline {
     let actingGeneration: number | undefined;
     let inFlightToken: number | undefined;
     let releaseSecretWrite: (() => void) | undefined;
+    let executedTargetPage: Page | undefined;
     const isSecretFillCall = def.name === "fill" && parseSecretLeaseRef(args.value).kind === "valid";
-    let secretCtxId = resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args);
+    let secretCtxId = resolveToolSecretContextId(
+      h.host,
+      h.pages,
+      h.ledger,
+      sessionId,
+      args,
+      undefined,
+      def.name,
+    );
     let taintedCall = isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
     const syncTaintToExecution = (): void => {
       execution.secretContextId = secretCtxId;
@@ -850,6 +860,7 @@ export class ToolPipeline {
         sessionId,
         args,
         execution.explicitTarget?.page,
+        def.name,
       );
       taintedCall =
         isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
@@ -859,7 +870,15 @@ export class ToolPipeline {
           (await h.resolveProbePage(sessionId, def.name, args)) ??
           h.pages.get(sessionId)?.activePage();
         const writerCtxId =
-          resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args, secretTargetPage) ??
+          resolveToolSecretContextId(
+            h.host,
+            h.pages,
+            h.ledger,
+            sessionId,
+            args,
+            secretTargetPage,
+            def.name,
+          ) ??
           secretCtxId;
         if (writerCtxId && h.sessionGate.acquireSecretContextWrite) {
           // 写者优先排他锁：严格先于 prepareSecretFill(markTainted) 排空同上下文全部在途跨页动作；
@@ -1378,6 +1397,7 @@ export class ToolPipeline {
                 : targetPage
                   ? sessionBucket?.sessionFor(targetPage)
                   : activePs;
+              executedTargetPage = targetPage;
 
               // 统一 pendingDialog 守卫（豁免 dialogSafe、非 DOM 停采/新建与内联 dialogAction）
               const dialogBlocked = evaluatePendingDialogGuard(targetPs, targetPage, def.name, args);
@@ -1507,11 +1527,19 @@ export class ToolPipeline {
             ? await outcome.resume()
             : outcome.result;
           const actionOutcome = execution.outcome;
-          const resultPage =
-            execution.explicitTarget?.page ??
-            h.pages.get(sessionId)?.activePage() ??
-            (retryTarget?.kind === "pinned" ? retryTarget.page : undefined) ??
-            inspectSnap?.page;
+          const resultCtx = resolveToolResultContext({
+            explicitTargetPage: execution.explicitTarget?.page,
+            explicitTargetPageId: execution.explicitTarget?.pageId,
+            executedTargetPage,
+            toolName: def.name,
+            args,
+            bucket: h.pages.get(sessionId),
+            ledger: h.ledger,
+            retryTargetPage: retryTarget?.kind === "pinned" ? retryTarget.page : undefined,
+            inspectSnapPage: inspectSnap?.page,
+          });
+          const resultPage = resultCtx.page;
+          const resultPageId = resultCtx.pageId;
           const receiptDecision = resolveActionReceiptDecision({
             result,
             pageClosed: Boolean(actionOutcome?.pageClosed),
@@ -1522,7 +1550,7 @@ export class ToolPipeline {
             succeeded: !result.isError,
             timedOut: Boolean(actionOutcome?.timedOut),
             builtinHost: resolvePageDriver(h.host).isBuiltin,
-            pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+            pageId: resultPageId,
             action: def.name,
           });
           if (receiptDecision.kind === "outcome-unknown") {
@@ -1539,10 +1567,7 @@ export class ToolPipeline {
             if (endedTaint.tainted) {
               taintedCall = true;
               secretCtxId = endedTaint.secretContextId;
-              const sanitized = sanitizeTaintedToolResult(
-                receiptDecision.result,
-                resultPage ? h.ledger.idOf(resultPage) : undefined,
-              );
+              const sanitized = sanitizeTaintedToolResult(receiptDecision.result, resultPageId);
               error = sanitized.errorCode;
               return sanitized.result;
             }
@@ -1570,10 +1595,7 @@ export class ToolPipeline {
               h.trackStagedUpload?.(sessionId, stagedUploadDir);
               stagedUploadDir = undefined;
             }
-            const sanitized = sanitizeTaintedToolResult(
-              receiptDecision.result,
-              resultPage ? h.ledger.idOf(resultPage) : undefined,
-            );
+            const sanitized = sanitizeTaintedToolResult(receiptDecision.result, resultPageId);
             error = sanitized.errorCode;
             return sanitized.result;
           }

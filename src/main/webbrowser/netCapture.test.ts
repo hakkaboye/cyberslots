@@ -665,7 +665,7 @@ describe('onAttachedToTarget · 子 target 登记', () => {
     // 变异点：`if (!dbg) return;`（静默）→ 第二处断言红。
   });
 
-  it('Round-2 K-P1-5：Runtime.runIfWaitingForDebugger 超时时不触发 onResumed 且返回 false，防与 Playwright 并发 resume 竞争', async () => {
+  it('Round-2 K-P1-5 / Round-3 P3-4：Runtime.runIfWaitingForDebugger 超时不触发 onResumed、返回 false、清理 netSessions 并回调 onRejected', async () => {
     vi.useFakeTimers();
     const t = tab();
     const d = fakeDbg((method) => {
@@ -674,18 +674,22 @@ describe('onAttachedToTarget · 子 target 登记', () => {
     });
     attach(t, d);
     const onResumed = vi.fn();
+    const onRejected = vi.fn();
     const pending = onAttachedToTarget(
       t,
-      { sessionId: 'O1', targetInfo: { type: 'iframe', url: 'https://sub.example/' } },
-      { onResumed },
+      { sessionId: 'O1', targetInfo: { type: 'iframe', url: 'https://sub.example/' }, waitingForDebugger: true },
+      { onResumed, onRejected },
     );
     await vi.advanceTimersByTimeAsync(SUBTARGET_ENABLE_TIMEOUT_MS);
     const ok = await pending;
     expect(ok).toBe(false);
     expect(onResumed).not.toHaveBeenCalled();
+    expect(onRejected).toHaveBeenCalledWith('O1');
+    expect(t.netSessions.has('O1')).toBe(false);
+    expect(t.netDisabledSessions.has('O1')).toBe(true);
   });
 
-  it('Round-2 A-P2-3/A-P2-4：beforeIframeResume 失败时（含预 taint 态）一律 fail-closed 跳过所有域启用/放行、回收 netSessions 并调 onRejected', async () => {
+  it('Round-2 A-P2-3/A-P2-4 / Round-3 P2-1：透传 waitingForDebugger，beforeIframeResume 失败时（含预 taint 态）一律 fail-closed 跳过所有域启用/放行、回收 netSessions 并调 onRejected', async () => {
     const t = tab();
     const methods: string[] = [];
     const d = fakeDbg((method) => {
@@ -693,16 +697,16 @@ describe('onAttachedToTarget · 子 target 登记', () => {
       return undefined;
     });
     attach(t, d);
-    const seenArgs: Array<[string, string | undefined]> = [];
+    const seenArgs: Array<[string, string | undefined, boolean | undefined]> = [];
     const onResumed = vi.fn();
     const onRejected = vi.fn();
     const ok = await onAttachedToTarget(
       t,
-      { sessionId: 'O2', targetInfo: { type: 'iframe', url: 'https://cross.example/frame' } },
+      { sessionId: 'O2', targetInfo: { type: 'iframe', url: 'https://cross.example/frame' }, waitingForDebugger: true },
       {
         isTainted: () => false,
-        beforeIframeResume: async (sid, url) => {
-          seenArgs.push([sid, url]);
+        beforeIframeResume: async (sid, url, waiting) => {
+          seenArgs.push([sid, url, waiting]);
           return false;
         },
         onResumed,
@@ -710,7 +714,7 @@ describe('onAttachedToTarget · 子 target 登记', () => {
       },
     );
     expect(ok).toBe(false);
-    expect(seenArgs).toEqual([['O2', 'https://cross.example/frame']]);
+    expect(seenArgs).toEqual([['O2', 'https://cross.example/frame', true]]);
     expect(methods).toEqual([]);
     expect(t.netSessions.has('O2')).toBe(false);
     expect(t.netDisabledSessions.has('O2')).toBe(true);

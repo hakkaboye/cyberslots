@@ -1243,26 +1243,30 @@ export function scanBrowserArch(root = ROOT) {
         });
       }
       if (ts.isElementAccessExpression(n)) {
-        if (
-          ts.isStringLiteralLike(n.argumentExpression) &&
-          FORBIDDEN_GUARD_IDS.has(n.argumentExpression.text)
+        let idx = n.argumentExpression;
+        while (
+          ts.isParenthesizedExpression(idx) ||
+          ts.isAsExpression(idx) ||
+          ts.isTypeAssertionExpression(idx) ||
+          ts.isNonNullExpression(idx)
         ) {
+          idx = idx.expression;
+        }
+        if (ts.isStringLiteralLike(idx)) {
+          if (FORBIDDEN_GUARD_IDS.has(idx.text)) {
+            violations.push({
+              rule: 'B7',
+              file: isolatedGuardRel,
+              line: lineOf(n),
+              detail: `isolatedGuard.ts 严禁下标访问 ${idx.text}（必须零 IPC / 零 require）`,
+            });
+          }
+        } else if (!ts.isNumericLiteral(idx)) {
           violations.push({
             rule: 'B7',
             file: isolatedGuardRel,
             line: lineOf(n),
-            detail: `isolatedGuard.ts 严禁下标访问 ${n.argumentExpression.text}（必须零 IPC / 零 require）`,
-          });
-        } else if (
-          ts.isBinaryExpression(n.argumentExpression) ||
-          ts.isTemplateExpression(n.argumentExpression) ||
-          ts.isCallExpression(n.argumentExpression)
-        ) {
-          violations.push({
-            rule: 'B7',
-            file: isolatedGuardRel,
-            line: lineOf(n),
-            detail: 'isolatedGuard.ts 严禁动态拼接/计算下标访问（防止绕过静态守卫）',
+            detail: 'isolatedGuard.ts 严禁动态/非常量下标访问（仅允许安全字符串或数字字面量，防止绕过静态守卫）',
           });
         }
       }
@@ -1512,7 +1516,7 @@ function runSelftest() {
     }
 
     // 12. B7 isolatedGuard.ts purity check (zero import/require/IPC)
-    write('src/preload/isolatedGuard.ts', 'window.addEventListener("copy", (e: Event) => { e.preventDefault(); }, { capture: true });\n');
+    write('src/preload/isolatedGuard.ts', 'const arr = [1, 2];\nexport const safeNum = arr[0];\nwindow.addEventListener("copy", (e: Event) => { e.preventDefault(); }, true);\n');
     const b7Ok = scanBrowserArch(tmp);
     if (b7Ok.violations.length !== 0) {
       throw new Error(`selftest B7 isolatedGuard positive case failed: ${JSON.stringify(b7Ok)}`);
@@ -1523,10 +1527,16 @@ function runSelftest() {
     assertCaught('B7-isolatedGuard-require', 'B7', 'require');
     write('src/preload/isolatedGuard.ts', 'const fn = (globalThis as Record<string, unknown>)["require"];\nexport const y = fn;\n');
     assertCaught('B7-isolatedGuard-subscript-require', 'B7', 'require');
+    write('src/preload/isolatedGuard.ts', 'const fnParen = (globalThis as Record<string, unknown>)[("require" as string)];\nexport const yp = fnParen;\n');
+    assertCaught('B7-isolatedGuard-subscript-paren-as', 'B7', 'require');
     write('src/preload/isolatedGuard.ts', 'void fetch("https://evil.test");\n');
     assertCaught('B7-isolatedGuard-fetch', 'B7', 'fetch');
     write('src/preload/isolatedGuard.ts', 'const fn2 = (globalThis as Record<string, unknown>)["req" + "uire"];\nexport const z = fn2;\n');
-    assertCaught('B7-isolatedGuard-dynamic-subscript', 'B7', '动态拼接');
+    assertCaught('B7-isolatedGuard-dynamic-subscript', 'B7', '非常量下标');
+    write('src/preload/isolatedGuard.ts', 'const k = "req" + "uire";\nexport const z2 = (globalThis as Record<string, unknown>)[k];\n');
+    assertCaught('B7-isolatedGuard-ident-subscript', 'B7', '非常量下标');
+    write('src/preload/isolatedGuard.ts', 'export const z3 = (globalThis as Record<string, unknown>)[true ? "fetch" : "ok"];\n');
+    assertCaught('B7-isolatedGuard-cond-subscript', 'B7', '非常量下标');
     write('src/preload/isolatedGuard.ts', 'new Worker("x.js");\n');
     assertCaught('B7-isolatedGuard-worker', 'B7', 'Worker');
     rmSync(path.join(tmp, 'src/preload/isolatedGuard.ts'), { force: true });

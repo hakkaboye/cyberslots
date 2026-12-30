@@ -26,6 +26,7 @@ import {
   buildPopupGuestWebPreferences,
   canTrustCertOnTab,
   cleanupAnnotationTempFiles,
+  evictRejectedOopifSession,
   findTabOrGuestByWc,
   handleSelectClientCertificate,
   handleWebContextTainted,
@@ -37,6 +38,7 @@ import {
   isTabDebuggerReadyForSecretFill,
   isTabGuardReadyForCapture,
   isTabIsolatedOrTainted,
+  isTargetExposedForBridge,
   IsolatedPartitionLifecycleTracker,
   registerIsolatedSession,
   resolveAllowedPasswordSender,
@@ -998,5 +1000,54 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
     await cleanupAnnotationTempFiles([pasteFile], cropFile);
     expect(existsSync(pasteFile)).toBe(false);
     expect(existsSync(cropDir)).toBe(false);
+
+    // 6. Round-3 P2-1: waitingForDebugger === true 即使预填非空 URL 也跳过 Runtime.evaluate；
+    //    waitingForDebugger === false 即使 about:blank 也补跑 Runtime.evaluate
+    const pausedCalls: string[] = [];
+    const pausedDbg = {
+      sendCommand: vi.fn(async (m: string) => { pausedCalls.push(m); return {}; }),
+    } as unknown as Electron.Debugger;
+    expect(await armIsolatedSubtargetClipboardGuard(tabSub, pausedDbg, 'oopif-paused', reg2, 'https://cross.example/frame', true)).toBe(true);
+    expect(pausedCalls).not.toContain('Runtime.evaluate');
+
+    const reattachBlankCalls: string[] = [];
+    const reattachBlankDbg = {
+      sendCommand: vi.fn(async (m: string) => { reattachBlankCalls.push(m); return {}; }),
+    } as unknown as Electron.Debugger;
+    expect(await armIsolatedSubtargetClipboardGuard(tabSub, reattachBlankDbg, 'oopif-reblank', reg2, 'about:blank', false)).toBe(true);
+    expect(reattachBlankCalls).toContain('Runtime.evaluate');
+
+    // 7. Round-3 P3-1 / P3-4: isTargetExposedForBridge 与 evictRejectedOopifSession
+    expect(isTargetExposedForBridge(makeTab({ partitionOverride: part, secretContextId: ctxId, clipboardGuardReady: false }), true)).toBe(false);
+    expect(isTargetExposedForBridge(makeTab({ partitionOverride: part, secretContextId: ctxId, clipboardGuardReady: true }), true)).toBe(true);
+    expect(isTargetExposedForBridge(makeTab({ partitionOverride: undefined, secretContextId: undefined, clipboardGuardReady: false }), true)).toBe(true);
+
+    const clearedCache: Array<[number, string | undefined]> = [];
+    const emittedDetach: Array<[number, unknown]> = [];
+    evictRejectedOopifSession(
+      99,
+      'sid-rej',
+      { clear: (wc, s) => clearedCache.push([wc, s]) },
+      { onDetached: (_wc, p) => ({ sessionId: String(p.sessionId) }) },
+      (wc, ev) => emittedDetach.push([wc, ev]),
+    );
+    expect(clearedCache).toEqual([[99, 'sid-rej']]);
+    expect(emittedDetach).toEqual([[99, { kind: 'detached', target: { sessionId: 'sid-rej' } }]]);
+
+    // 8. Round-3 P2-2: destroyViewImpl 同步清零 tab.clipboardGuardReady
+    const { destroyViewImpl } = await import('./webTabLifecycle');
+    const destroyedIsoTab = makeTab({ partitionOverride: part, secretContextId: ctxId, clipboardGuardReady: true });
+    destroyViewImpl(
+      {
+        getWin: () => null,
+        clearCdpSub: vi.fn(),
+        settlePermPendingIfGroup: vi.fn(),
+        sweepRecordCrops: vi.fn(),
+        evictPasswordPrompt: vi.fn(),
+      } as never,
+      makeGroup([destroyedIsoTab]),
+      destroyedIsoTab,
+    );
+    expect(destroyedIsoTab.clipboardGuardReady).toBe(false);
   });
 });

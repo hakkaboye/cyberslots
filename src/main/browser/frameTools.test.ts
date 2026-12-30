@@ -413,4 +413,59 @@ describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（D
       vi.useRealTimers();
     }
   });
+
+  it("Round-3 回归（Kimi-P2 / R3-P3-4）：永不 settle 的探测过 10s 冷却窗后可自动恢复重试，且单帧不同选择器并发受上限保护", async () => {
+    vi.useFakeTimers();
+    try {
+      const mainPage = new FakePage("cooldown-main", {
+        evaluate: () => ({ hit: false }),
+      });
+      let slowCalls = 0;
+      const childEval = vi.fn((expr: unknown) => {
+        if (String(expr).includes("#never-settle")) {
+          slowCalls++;
+          if (slowCalls === 1) return new Promise<{ hit: boolean }>(() => {});
+          return Promise.resolve({ hit: true });
+        }
+        return new Promise<{ hit: boolean }>(() => {});
+      });
+      const childFrame = {
+        url: () => "https://recovered.example/child",
+        evaluate: childEval,
+      } as unknown as Frame;
+      mainPage.frames = () => [mainPage as unknown as Frame, childFrame];
+
+      // 首次探测永久挂起并 2s 超时
+      const p1 = probeFrameForSelector(mainPage as unknown as Page, "#never-settle");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await p1).toEqual({ frame: undefined, leafSelector: "#never-settle" });
+      expect(slowCalls).toBe(1);
+
+      // 仍在 10s 冷却窗内：单飞去重不重发
+      const p2 = probeFrameForSelector(mainPage as unknown as Page, "#never-settle");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await p2).toEqual({ frame: undefined, leafSelector: "#never-settle" });
+      expect(slowCalls).toBe(1);
+
+      // 跨过 10s 冷却窗（旧 Promise 仍未 settle）：淘汰陈旧槽位并恢复探测命中
+      await vi.advanceTimersByTimeAsync(7_000);
+      const p3 = await probeFrameForSelector(mainPage as unknown as Page, "#never-settle");
+      expect(p3).toEqual({ frame: childFrame, leafSelector: "#never-settle" });
+      expect(slowCalls).toBe(2);
+
+      // 单帧不同选择器活跃上限（4 个）：第 5 个不同选择器立即退避，不叠加底层 evaluate
+      childEval.mockClear();
+      for (const s of ["#s1", "#s2", "#s3", "#s4"]) {
+        const p = probeFrameForSelector(mainPage as unknown as Page, s);
+        await vi.advanceTimersByTimeAsync(2_000);
+        await p;
+      }
+      expect(childEval).toHaveBeenCalledTimes(4);
+      const p5 = await probeFrameForSelector(mainPage as unknown as Page, "#s5");
+      expect(p5).toEqual({ frame: undefined, leafSelector: "#s5" });
+      expect(childEval).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

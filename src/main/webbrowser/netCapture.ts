@@ -571,17 +571,26 @@ export async function onAttachedToTarget(
   tab: NetCaptureTab,
   params: Record<string, unknown>,
   opts?: {
-    beforeIframeResume?: (sessionId: string, targetUrl?: string) => Promise<boolean>;
+    beforeIframeResume?: (
+      sessionId: string,
+      targetUrl?: string,
+      waitingForDebugger?: boolean,
+    ) => Promise<boolean>;
     isTainted?: () => boolean;
     onResumed?: (sessionId: string) => void;
     onRejected?: (sessionId: string) => void;
   },
 ): Promise<boolean> {
-  const p = params as { sessionId?: string; targetInfo?: { type?: string; url?: string } };
+  const p = params as {
+    sessionId?: string;
+    targetInfo?: { type?: string; url?: string };
+    waitingForDebugger?: boolean;
+  };
   if (!p.sessionId) return false;
   const sid = p.sessionId;
   const targetType = p.targetInfo?.type ?? 'unknown';
   const targetUrl = typeof p.targetInfo?.url === 'string' ? p.targetInfo.url : undefined;
+  const waitingForDebugger = typeof p.waitingForDebugger === 'boolean' ? p.waitingForDebugger : undefined;
   tab.netSessions.set(sid, targetType);
   const dbg = tab.dbg;
   if (!dbg) {
@@ -603,7 +612,7 @@ export async function onAttachedToTarget(
   let resumedOk = false;
   try {
     if (targetType === 'iframe' && opts?.beforeIframeResume) {
-      const guardOk = await opts.beforeIframeResume(sid, targetUrl).catch(() => false);
+      const guardOk = await opts.beforeIframeResume(sid, targetUrl, waitingForDebugger).catch(() => false);
       if (!guardOk) {
         // 隔离页签跨站 OOPIF 无论预 taint 还是已 tainted，只要剪贴板守卫安装失败一律 fail-closed：
         // 不启用 Runtime/Network、不放行脚本、清除 netSessions 与上下文缓存，绝不暴露给 Playwright。
@@ -647,8 +656,14 @@ export async function onAttachedToTarget(
         resumedOk = true;
       } catch {
         // 非超时错误（未暂停 / 不支持）视为已放行；若真实超时（底层 CDP 命令仍在途），
-        // 绝不触发 onResumed 暴露给 Playwright，防止 Playwright 并发发出第二次 resume 导致错序/冻结。
-        if (!resumeTimedOut) resumedOk = true;
+        // 绝不触发 onResumed 暴露给 Playwright，并立即清理 netSessions/缓存防陈旧会话残留。
+        if (!resumeTimedOut) {
+          resumedOk = true;
+        } else {
+          tab.netSessions.delete(sid);
+          tab.netDisabledSessions.add(sid);
+          opts?.onRejected?.(sid);
+        }
       }
       if (resumedOk && tab.netSessions.has(sid)) {
         opts?.onResumed?.(sid);

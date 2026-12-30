@@ -36,6 +36,7 @@ import {
   prepareSecretFill,
   recheckTaintBeforeDispatch,
   resetSecretGuardLatchesForTest,
+  resolveToolResultContext,
   resolveToolSecretContextId,
   sanitizeTaintedToolResult,
   wrapScreencastCallbacksForTaint,
@@ -1112,6 +1113,123 @@ describe("browserSecretTaintGuard (Wave 4 Step 4.1c)", () => {
           probe: cleanProbe({ execArgv: () => ["--debug-port=9229"] }),
         }),
       ).toEqual({ available: false, reason: "main-process-inspector-active" });
+    });
+
+    it("Round-3 回归（R3-P1-1 / R3-P2-3 / R3-P3-2）：无 pageId 的 handle_dialog 解析后台 tainted 弹窗页、锁内跨页漂移阻断、new_page 伪造 pageId 不可绕过、close_page/handle_dialog 正确收口 resultPage", async () => {
+      const registry = new SecretContextRegistry();
+      const ctxId = formatBuiltinSecretContextId("iso-agent-n:s1:r3-auth");
+      registry.markTainted(ctxId, { sessionId: "s1", origin: "https://secret.example", reason: "secret-fill" });
+
+      const host = makeBuiltinHostStub();
+      const ledger = newPageLedger();
+      const bucket = createSessionBucket();
+      const normalPage = makeFakePage("https://normal.example/");
+      const taintedPage = makeFakePage("https://secret.example/login");
+      const recNormal = ledger.bind(normalPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      const recTainted = ledger.bind(taintedPage, { origin: "builtin", owner: "s1", ownsPage: true });
+      bucket.setActivePage(normalPage, recNormal.id);
+      const taintedPs = bucket.ensurePageSession(taintedPage);
+      taintedPs.secretContextId = ctxId;
+      // 后台 tainted 页挂起一个弹窗，活动页为干净普通页 normalPage
+      bucket.registerPendingDialog(
+        taintedPage,
+        { accept: vi.fn(), dismiss: vi.fn(), message: () => "secret?", type: () => "confirm" } as never,
+        { pageId: recTainted.id },
+      );
+      const pages = new Map([["s1", bucket]]);
+
+      // 1. R3-P1-1: handle_dialog 省略 pageId 时，resolveToolSecretContextId 必须指向后台 tainted 弹窗页而非干净活动页
+      expect(
+        resolveToolSecretContextId(host, pages, ledger, "s1", { action: "accept" }, undefined, "handle_dialog"),
+      ).toBe(ctxId);
+
+      // 1b. buildApprovalPayloadWithTaintGuard 必须走 tainted 脱敏分支并绑定 secretContextId=ctxId
+      const buildNormalPreview = vi.fn(async () => ({
+        tool: "handle_dialog",
+        tier: "write" as const,
+        summary: "should-not-run",
+      }));
+      const approval = await buildApprovalPayloadWithTaintGuard({
+        sessionId: "s1",
+        def: toolDef("handle_dialog")!,
+        args: { action: "accept", promptText: "yes" },
+        defaultApprovalText: "raw",
+        reason: "raw-reason",
+        host,
+        pages,
+        ledger,
+        secretRegistry: registry,
+        buildNormalPreview,
+      });
+      expect(approval.tainted).toBe(true);
+      expect(approval.secretContextId).toBe(ctxId);
+      expect(buildNormalPreview).not.toHaveBeenCalled();
+
+      // 1c. 若审批期按干净页构卡（preLockSecretCtx=undefined），入锁后漂移至后台 tainted 弹窗页必须 fail-closed 阻断
+      const driftedDialog = evaluateInLockTaintTransition({
+        host,
+        pages,
+        ledger,
+        sessionId: "s1",
+        toolName: "handle_dialog",
+        args: { action: "accept" },
+        targetPage: taintedPage,
+        preLockSecretCtx: undefined,
+        hasPreparedSecretFill: false,
+        secretRegistry: registry,
+      });
+      expect(driftedDialog.blockedResult?.isError).toBe(true);
+
+      // 1d. 若审批期已绑定 ctxId（preLockSecretCtx=ctxId），锁内允许盲态放行 handle_dialog
+      const alignedDialog = evaluateInLockTaintTransition({
+        host,
+        pages,
+        ledger,
+        sessionId: "s1",
+        toolName: "handle_dialog",
+        args: { action: "accept" },
+        targetPage: taintedPage,
+        preLockSecretCtx: ctxId,
+        hasPreparedSecretFill: false,
+        secretRegistry: registry,
+      });
+      expect(alignedDialog.blockedResult).toBeUndefined();
+      expect(alignedDialog.tainted).toBe(true);
+
+      // 2. R3-P2-3: new_page 附带伪造普通 pageId 时，仍必须解析具名 isolatedContext 为 ctxId（不得被 pageId 绕过）
+      expect(
+        resolveToolSecretContextId(
+          host,
+          pages,
+          ledger,
+          "s1",
+          { url: "https://secret.example/", isolatedContext: "r3-auth", initScript: "window.__X=1", pageId: recNormal.id },
+          undefined,
+          "new_page",
+        ),
+      ).toBe(ctxId);
+
+      // 3. R3-P3-2: resolveToolResultContext 对 handle_dialog 返回实际弹窗页 taintedPage，
+      //    对 close_page({ pageId: recNormal.id }) 在活动页为 taintedPage 时绝不回落至 taintedPage
+      const dialogResCtx = resolveToolResultContext({
+        executedTargetPage: taintedPage,
+        toolName: "handle_dialog",
+        args: { action: "accept" },
+        bucket,
+        ledger,
+      });
+      expect(dialogResCtx).toEqual({ page: taintedPage, pageId: recTainted.id });
+
+      bucket.setActivePage(taintedPage, recTainted.id);
+      ledger.release(normalPage);
+      const closeNormalResCtx = resolveToolResultContext({
+        executedTargetPage: taintedPage,
+        toolName: "close_page",
+        args: { pageId: recNormal.id },
+        bucket,
+        ledger,
+      });
+      expect(closeNormalResCtx).toEqual({ page: undefined, pageId: recNormal.id });
     });
   });
 });

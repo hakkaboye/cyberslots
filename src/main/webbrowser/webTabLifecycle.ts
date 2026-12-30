@@ -380,6 +380,7 @@ export function destroyViewImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab
   const wcId = tab.view?.webContents.id;
   try { if (tab.dbg?.isAttached()) tab.dbg.detach(); } catch { /* noop */ }
   tab.dbg = null; tab.isoContextId = null;
+  tab.clipboardGuardReady = false;
   tab.screencastActive = false;
   tab.screencastFallbackInFlight = false;
   tab.captureEpoch++;

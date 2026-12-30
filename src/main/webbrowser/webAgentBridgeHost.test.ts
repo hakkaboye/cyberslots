@@ -1015,7 +1015,10 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
         void g;
         return fake.view!;
       },
-      ensureDebugger: vi.fn(async () => ({ isAttached: () => true, sendCommand: async () => ({}) })),
+      ensureDebugger: vi.fn(async (_g: WebGroup, tab: WebTab) => {
+        tab.clipboardGuardReady = true;
+        return { isAttached: () => true, sendCommand: async () => ({}) };
+      }),
       captureFlags: (tab: WebTab) => ({
         captureReady: tab.captureReady,
         frameReady: tab.frameReady,

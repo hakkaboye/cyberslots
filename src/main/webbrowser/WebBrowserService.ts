@@ -2369,7 +2369,7 @@ export class WebBrowserService {
         if (tab.dbg !== dbg || tab.captureEpoch !== epoch) return;
         // 立刻落 tab：桥的 diff 下一拍就读 tab 字段，晚一拍目标要等下一次 pushState。
         Object.assign(tab, { mainFrameId, frameReady: true });
-        this.agentTargetsNotify?.();
+        if (isTabGuardReadyForCapture(tab)) this.agentTargetsNotify?.();
       },
       onStageError: (stage, err) => log.warn('web.debug', 'capture stage failed', { sessionId: g.sessionId, tabId: tab.id, stage }, err),
       stageTimeoutMs: CAPTURE_STAGE_TIMEOUT_MS,
@@ -2379,7 +2379,11 @@ export class WebBrowserService {
     }, (flags) => {
       if (flags.captureReady) tab.debuggerDeferred = false;
     }, () => tab.captureEpoch === epoch);
-    await armIsolatedClipboardGuard(tab, dbg, this.secretRegistry, () => tab.captureEpoch === epoch);
+    try {
+      await armIsolatedClipboardGuard(tab, dbg, this.secretRegistry, () => tab.captureEpoch === epoch);
+    } finally {
+      this.agentTargetsNotify?.();
+    }
   }
 
   /** message / detach 监听绑定（同一 debugger 只绑一次）。 */

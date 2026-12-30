@@ -35,6 +35,7 @@ import {
   armIsolatedSubtargetClipboardGuard,
   buildAgentNewTabResult,
   buildTabIsolationFields,
+  evictRejectedOopifSession,
   isIsolatedSpecTainted,
   isTabDebuggerReadyForSecretFill,
   isTabEligibleForAgentStorage,
@@ -42,6 +43,7 @@ import {
   isTabReadStillClean,
   isTabTainted,
   isTabWebContentsLive,
+  isTargetExposedForBridge,
   noteDialogSignalIfClean,
   resolveIsolatedPartitionSpec,
   secretContextIdOfTab,
@@ -418,7 +420,8 @@ export class WebAgentBridgeHost {
       // 触发 Chromium OOPIF 导航永久冻结，且会竞态绕过未完成的剪贴板守卫或 skipResume fail-closed。
       void onAttachedToTarget(tab, params, {
         beforeIframeResume: isTabIsolated(tab)
-          ? (sid, targetUrl) => armIsolatedSubtargetClipboardGuard(tab, tab.dbg, sid, reg, targetUrl)
+          ? (sid, targetUrl, waitingForDebugger) =>
+              armIsolatedSubtargetClipboardGuard(tab, tab.dbg, sid, reg, targetUrl, waitingForDebugger)
           : undefined,
         isTainted: () => isTabTainted(tab, reg),
         onResumed: () => {
@@ -426,9 +429,8 @@ export class WebAgentBridgeHost {
           const oopif = this.oopifs.onAttached(wcId, params);
           if (oopif) this.emitOopif(wcId, { kind: 'attached', target: oopif });
         },
-        onRejected: (sid) => {
-          if (wcId !== undefined) this.execCtxCache.clear(wcId, sid);
-        },
+        onRejected: (sid) =>
+          evictRejectedOopifSession(wcId, sid, this.execCtxCache, this.oopifs, (id, ev) => this.emitOopif(id, ev)),
       });
       return;
     }
@@ -526,7 +528,7 @@ export class WebAgentBridgeHost {
       for (const tab of g.tabs) {
         if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
         const wc = tab.view?.webContents;
-        if (!wc || wc.isDestroyed() || !isTargetExposed(captureFlagsOf(tab))) continue;
+        if (!wc || wc.isDestroyed() || !isTargetExposedForBridge(tab, isTargetExposed(captureFlagsOf(tab)))) continue;
         out.push({
           targetId: tab.mainFrameId!,
           sessionId: g.sessionId,
@@ -751,6 +753,7 @@ export class WebAgentBridgeHost {
     const iso = resolveIsolatedPartitionSpec(sessionId, opts?.isolatedContext, () => ++this.isoSeq);
     if (isIsolatedSpecTainted(iso, this.registry())) return null;
     await this.env.awaitBeforePartitionReuse?.(iso.partitionOverride);
+    if (isIsolatedSpecTainted(iso, this.registry())) return null;
     let g = this.env.groups.get(groupSessionId);
     const createdNewGroup = !g;
     if (!g) g = this.env.createGroup(groupSessionId, '', groupRoot, { skipInitialTab: true });
@@ -774,7 +777,7 @@ export class WebAgentBridgeHost {
     const groupAlive = this.env.groups.get(groupSessionId) === g && g.tabs.includes(tab);
     if (!groupAlive) return null;
     const wc = tab.view?.webContents;
-    if (!wc || wc.isDestroyed() || !isTargetExposed(this.env.captureFlags(tab))) {
+    if (!wc || wc.isDestroyed() || !isTargetExposedForBridge(tab, isTargetExposed(this.env.captureFlags(tab)))) {
       const reason = !wc || wc.isDestroyed() ? 'view-unavailable' : 'init-failed';
       if (this.newTabSeqBySession.get(groupSessionId) === seq) {
         noteAgentTabFailure(this.lastNewTabFailure, groupSessionId, g, this.env.tabLimit(), reason);

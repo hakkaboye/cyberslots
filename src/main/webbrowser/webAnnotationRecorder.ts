@@ -971,9 +971,9 @@ export class WebAnnotationRecorder {
       createdAt: Date.now(),
     };
     if (!isTabReadStillClean(tab, genBefore, this.registry())) return;
+    const pastedPaths: string[] = [];
     try {
       const rawImages = Array.isArray(data.images) ? (data.images as unknown[]) : [];
-      const pastedPaths: string[] = [];
       for (const item of rawImages.slice(0, 4)) {
         const dataUrl = item && typeof item === 'object' && typeof (item as { dataUrl?: unknown }).dataUrl === 'string'
           ? (item as { dataUrl: string }).dataUrl
@@ -985,8 +985,8 @@ export class WebAnnotationRecorder {
         const ext = m[1] === 'jpeg' ? 'jpg' : m[1]!;
         pastedPaths.push(saveTempAttachment(bytes, ext));
       }
-      if (pastedPaths.length) ann.pastedPaths = pastedPaths;
     } catch { /* 粘贴图落盘失败不阻断批注 */ }
+    if (pastedPaths.length) ann.pastedPaths = pastedPaths;
     try {
       const crop = await this.cropElement(tab, ann.box, ann.region === true ? 0 : 16);
       if (crop) { ann.attachmentPath = crop.path; ann.thumbDataUrl = crop.dataUrl; }
@@ -1060,7 +1060,7 @@ export class WebAnnotationRecorder {
 
   private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string; image?: Electron.NativeImage } | null> {
     const out = await this.captureElementCrop(tab, box, pad);
-    if (!out) return null;
+    if (!out || isTabTainted(tab, this.registry())) return null;
     const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
     const p = join(dir, `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     writeFileSync(p, out.toPNG());

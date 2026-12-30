@@ -406,7 +406,7 @@ export function buildPopupGuestWebPreferences(
  *    （抗有状态 `{ toString }` TOCTOU），以 `writable:false, configurable:false` 锁死
  *    `Document.prototype.execCommand` 拦截 `copy`/`cut`（其余编辑命令零回归）；
  * 2. 以 `writable:false, configurable:false` 包装 `Document.prototype.open`/`write`/`writeln`，
- *    每次调用后立即在目标文档 `defaultView` 补挂 `{ capture: true }` `copy`/`cut` 监听；
+ *    每次调用后立即在目标文档 `defaultView` 补挂原始布尔 `true`（捕获阶段）`copy`/`cut` 监听；
  * 3. 全程 `'use strict'` 且通过 `configurable !== false` 判定保持幂等，不向全局暴露任何可探测标志。
  */
 export const ISOLATED_CLIPBOARD_GUARD_SCRIPT = `(() => {
@@ -555,6 +555,7 @@ export async function armIsolatedSubtargetClipboardGuard(
   sessionId: string,
   registry?: SecretContextRegistry,
   targetUrl?: string,
+  waitingForDebugger?: boolean,
 ): Promise<boolean> {
   if (!isTabIsolated(tab)) return true;
   if (!dbg || !sessionId) {
@@ -587,9 +588,13 @@ export async function armIsolatedSubtargetClipboardGuard(
       ISOLATED_GUARD_CDP_TIMEOUT_MS,
       'ISOLATED_OOPIF_AUTOATTACH_TIMEOUT',
     );
-    // 若属 detach->reattach 至已提交的非空 OOPIF 文档，立即补跑 Runtime.evaluate 补防；
-    // 首次新建暂停中的 OOPIF（url 为空或 about:blank）则跳过，避免在暂停态阻塞等待。
-    if (targetUrl && targetUrl !== 'about:blank') {
+    // 仅在非暂停态 reattach（`waitingForDebugger === false`，含已提交的 `about:blank` 帧）或旧调用省略
+    // `waitingForDebugger` 且带非空 URL 时补跑 `Runtime.evaluate`；新建暂停态 OOPIF（`waitingForDebugger === true`）
+    // 严格跳过，防即使 Chromium 预填 `targetInfo.url` 时在暂停态求值超时误锁死 `preloadError`。
+    const shouldEvalExistingDoc =
+      waitingForDebugger === false ||
+      (waitingForDebugger === undefined && Boolean(targetUrl && targetUrl !== 'about:blank'));
+    if (shouldEvalExistingDoc) {
       await withTimeout(
         dbg.sendCommand(
           'Runtime.evaluate',
@@ -614,6 +619,28 @@ export function isTabGuardReadyForCapture(
   tab: Pick<WebTab, 'secretContextId' | 'partitionOverride' | 'clipboardGuardReady'>,
 ): boolean {
   return !isTabIsolated(tab) || tab.clipboardGuardReady === true;
+}
+
+/** 桥侧目标暴露统一门控：除常规 `isTargetExposed` 外，隔离页签必须已布防 `clipboardGuardReady` 才对外暴露。 */
+export function isTargetExposedForBridge(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride' | 'clipboardGuardReady'>,
+  exposed: boolean,
+): boolean {
+  return exposed && isTabGuardReadyForCapture(tab);
+}
+
+/** 清理被拒/超时 OOPIF 子会话的 `execCtxCache` 与可能残留的 `oopifs` 登记（零新增 `webAgentBridgeHost` 分支）。 */
+export function evictRejectedOopifSession<T>(
+  wcId: number | undefined,
+  sid: string,
+  execCtxCache: { clear(wcId: number, sessionId?: string): void },
+  oopifs: { onDetached(wcId: number, params: Record<string, unknown>): T | undefined },
+  emitOopif: (wcId: number, ev: { kind: 'detached'; target: T }) => void,
+): void {
+  if (wcId === undefined) return;
+  execCtxCache.clear(wcId, sid);
+  const removed = oopifs.onDetached(wcId, { sessionId: sid });
+  if (removed) emitOopif(wcId, { kind: 'detached', target: removed });
 }
 
 /** 秘密填充前复核原生 debugger 已附着且隔离页签剪贴板守卫已布防。 */

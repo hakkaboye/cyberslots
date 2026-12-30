@@ -951,6 +951,19 @@ async function main() {
       textOf(postTaintNewPageFromNormal).includes('TAINTED_CONTEXT_BLOCKED'),
     `selErr=${isErr(selNormalWhileTainted)} newPage=${textOf(postTaintNewPageFromNormal).slice(0, 80)}`,
   );
+  const postTaintSpoofedPageId = await browser.execute(SID, 'new_page', {
+    url: testbed.urls.secretLogin,
+    isolatedContext: 'secret-e2e',
+    initScript: 'window.__SPOOFED_PAGEID_NEVER_RUN = 1;',
+    pageId: pageIdA,
+    width: 800,
+    height: 600,
+  });
+  check(
+    'C15g-r3 new_page({ isolatedContext: tainted, pageId: normalPageId }) cannot bypass pre-lock TAINTED_CONTEXT_BLOCKED',
+    isErr(postTaintSpoofedPageId) && textOf(postTaintSpoofedPageId).includes('TAINTED_CONTEXT_BLOCKED'),
+    textOf(postTaintSpoofedPageId).slice(0, 80),
+  );
 
   await writeClip(CANARY);
   const mainDocOpenClickRes = await browser.execute(SID, 'click', { pageId: isoDocOpenPageId, selector: '#btn-copy-doc-open-main' });
