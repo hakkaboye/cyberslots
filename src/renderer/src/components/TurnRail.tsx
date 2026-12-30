@@ -9,7 +9,15 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { collectTurnOutline, escapeCssAttrValue, MIN_TURNS, type TurnOutlineItem } from '@shared/turnOutline';
+import {
+  collectTurnOutline,
+  escapeCssAttrValue,
+  extractTurnPreviewSummary,
+  findActiveTurnIndex,
+  MIN_TURNS,
+  type MeasuredTurnOffset,
+  type TurnOutlineItem,
+} from '@shared/turnOutline';
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
@@ -75,15 +83,20 @@ function TurnRail({
   const previewCardRef = useRef<HTMLDivElement>(null);
   const leaveTimer = useRef<ReturnType<typeof setTimeout>>();
 
-  // 快速探测提问轮次列表（O(N) 只扫 user 消息 id，无正则）：
-  // 提问增删或用户悬停浮卡时立即刷新目录；纯助手流式正文增量走 300ms 节流。
-  const userTurnKey = useMemo(() => {
-    if (!messages?.length) return '';
+  // 快速探测提问轮次列表（无正则）：
+  // 仅在提问增删（或含待对账乐观提问）时刷新刻度结构；纯助手流式增量在非悬停态完全跳过 `collectTurnOutline`。
+  const { userTurnKey, hasOptimisticUser } = useMemo(() => {
+    if (!messages?.length) return { userTurnKey: '', hasOptimisticUser: false };
     let key = '';
-    for (const m of messages) {
-      if (m.kind === 'user') key += `${m.id}|`;
+    let hasOptimistic = false;
+    for (let i = 0; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (m.kind === 'user') {
+        key += `${m.id}:${m.turnId}|`;
+        if (m.turnId === -1) hasOptimistic = true;
+      }
     }
-    return key;
+    return { userTurnKey: key, hasOptimisticUser: hasOptimistic };
   }, [messages]);
   const [outlinedMessages, setOutlinedMessages] = useState(messages);
   const latestMessagesRef = useRef(messages);
@@ -94,7 +107,7 @@ function TurnRail({
   useEffect(() => {
     const structureChanged = lastUserTurnKeyRef.current !== userTurnKey;
     lastUserTurnKeyRef.current = userTurnKey;
-    if (structureChanged || hoveredTurnId !== null) {
+    if (structureChanged) {
       if (outlineTimerRef.current !== undefined) {
         clearTimeout(outlineTimerRef.current);
         outlineTimerRef.current = undefined;
@@ -102,12 +115,14 @@ function TurnRail({
       setOutlinedMessages(messages);
       return;
     }
+    // 非悬停且无待对账乐观提问时，助手流式正文增量不会影响刻度结构，零节流调度、零重算。
+    if (!hasOptimisticUser && hoveredTurnId === null) return;
     if (messages === outlinedMessages || outlineTimerRef.current !== undefined) return;
     outlineTimerRef.current = setTimeout(() => {
       outlineTimerRef.current = undefined;
       setOutlinedMessages(latestMessagesRef.current);
     }, OUTLINE_THROTTLE_MS);
-  }, [messages, userTurnKey, hoveredTurnId, outlinedMessages]);
+  }, [messages, userTurnKey, hasOptimisticUser, hoveredTurnId, outlinedMessages]);
 
   useEffect(
     () => () => {
@@ -116,9 +131,12 @@ function TurnRail({
     [],
   );
 
-  const effectiveMessages =
-    lastUserTurnKeyRef.current !== userTurnKey || hoveredTurnId !== null ? messages : outlinedMessages;
-  const turns = useMemo(() => collectTurnOutline(effectiveMessages ?? []), [effectiveMessages]);
+  const effectiveMessages = lastUserTurnKeyRef.current !== userTurnKey ? messages : outlinedMessages;
+  // 非悬停只建刻度结构（`includeSummary: false` 跳过全部回答摘要正则）；悬停时仅按需计算当前单轮摘要。
+  const turns = useMemo(
+    () => collectTurnOutline(effectiveMessages ?? [], { includeSummary: false }),
+    [effectiveMessages],
+  );
   const turnKey = turns.map((x) => x.id).join('|');
 
   // 轮数过多时均匀抽稀成 MAX_TICKS 根刻度，保证刻度簇紧凑居中
@@ -136,14 +154,30 @@ function TurnRail({
     return idx >= 0 ? idx : undefined;
   }, [ticks, hoveredTurnId]);
 
-  // 记录每轮锚点在全文中的 offsetTop（滚动联动 + 点击跳转会用到）
+  const hoveredSummary = useMemo(() => {
+    if (hoverTick == null) return undefined;
+    const entry = ticks[hoverTick];
+    if (!entry) return undefined;
+    return extractTurnPreviewSummary(messages ?? [], turns, entry.turnIndex);
+  }, [hoverTick, ticks, messages, turns]);
+
+  // 单次 querySelectorAll('[data-msg-id]') 按文档序 first-write-wins 建表（O(DOM) 替代 O(T) 逐轮选择器），
+  // 严格保持与原 querySelector 首个命中同语义（防 Worked 组与子节点共享 data-msg-id 时被后写覆盖）。
   const measure = useCallback(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
+    const firstNodeById = new Map<string, HTMLElement>();
+    const nodes = scroller.querySelectorAll('[data-msg-id]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (!(node instanceof HTMLElement)) continue;
+      const id = node.getAttribute('data-msg-id');
+      if (id && !firstNodeById.has(id)) firstNodeById.set(id, node);
+    }
     const next: Record<string, number> = {};
     for (const turn of turns) {
-      const node = scroller.querySelector(`[data-msg-id="${escapeCssAttrValue(turn.id)}"]`);
-      if (node instanceof HTMLElement) next[turn.id] = node.offsetTop;
+      const node = firstNodeById.get(turn.id);
+      if (node) next[turn.id] = node.offsetTop;
     }
     setOffsets((prev) => {
       const keys = Object.keys(next);
@@ -182,20 +216,22 @@ function TurnRail({
     return () => cancelAnimationFrame(raf);
   }, [mountedBatchVersion]);
 
-  // 滚动联动：视口 35% 高度线之下最后一轮为「当前轮」，映射到最近的刻度
+  const measuredTurns = useMemo<MeasuredTurnOffset[]>(() => {
+    const list: MeasuredTurnOffset[] = [];
+    for (let i = 0; i < turns.length; i += 1) {
+      const turn = turns[i]!;
+      const off = offsets[turn.id];
+      if (off != null) list.push({ turnIndex: i, offset: off });
+    }
+    return list;
+  }, [turns, offsets]);
+
+  // 滚动联动：对完整有序偏移表二分查找视口 35% 高度线之上最后一轮为「当前轮」，映射到最近的刻度
   const updateActive = useCallback(() => {
     const scroller = scrollRef.current;
     if (!scroller || ticks.length === 0) return;
     const line = scroller.scrollTop + scroller.clientHeight * 0.35;
-    let turnIdx = 0;
-    for (let i = 0; i < turns.length; i++) {
-      const turn = turns[i];
-      if (!turn) break;
-      const off = offsets[turn.id];
-      if (off == null) continue;
-      if (off <= line) turnIdx = i;
-      else break;
-    }
+    const turnIdx = findActiveTurnIndex(measuredTurns, line);
     let best = 0;
     for (let i = 1; i < ticks.length; i++) {
       const cur = ticks[i];
@@ -203,7 +239,7 @@ function TurnRail({
       if (cur && prev && Math.abs(cur.turnIndex - turnIdx) < Math.abs(prev.turnIndex - turnIdx)) best = i;
     }
     setActiveTick(best);
-  }, [turns, ticks, offsets, scrollRef]);
+  }, [measuredTurns, ticks, scrollRef]);
 
   const updateActiveRef = useRef(updateActive);
   updateActiveRef.current = updateActive;
@@ -248,7 +284,7 @@ function TurnRail({
     if (h && h > 0 && h !== previewHeight) {
       setPreviewHeight(h);
     }
-  }, [hoverTick, previewHeight, turns]);
+  }, [hoverTick, previewHeight, hoveredSummary]);
 
   if (turns.length < MIN_TURNS || ticks.length === 0) return null;
 
@@ -353,13 +389,13 @@ function TurnRail({
               <div className="line-clamp-2 text-[12px] leading-[18px] text-ink-faint">{hoveredTurn.question || t('pinnedQuestionImage')}</div>
               {/* Question / answer 之间的虚线分隔 —— dashed 让边线有呼吸感而非硬切割，1px 不抢外边框 */}
               <div className="my-2 border-t border-dashed border-line" />
-              {hoveredTurn.heading && (
-                <div className="line-clamp-1 text-[13px] font-semibold leading-5 text-ink">{hoveredTurn.heading}</div>
+              {hoveredSummary?.heading && (
+                <div className="line-clamp-1 text-[13px] font-semibold leading-5 text-ink">{hoveredSummary.heading}</div>
               )}
-              {hoveredTurn.snippet ? (
-                <div className="mt-0.5 line-clamp-3 text-[12px] leading-[18px] text-ink-soft">{hoveredTurn.snippet}</div>
+              {hoveredSummary?.snippet ? (
+                <div className="mt-0.5 line-clamp-3 text-[12px] leading-[18px] text-ink-soft">{hoveredSummary.snippet}</div>
               ) : (
-                !hoveredTurn.heading && <div className="text-[12px] text-ink-faint">{t('turnRailPending')}</div>
+                !hoveredSummary?.heading && <div className="text-[12px] text-ink-faint">{t('turnRailPending')}</div>
               )}
             </div>
           </div>

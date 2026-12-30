@@ -6,30 +6,24 @@
 
 import { Circle, CircleCheck, ListTodo } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { selectPlanCurrentTurnId, selectVisiblePlan } from '../store/chatStorePlanVisibility';
 import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
+import { planDismissKey } from '@shared/planVisibility';
 import { RailHeaderRow, RailLeadIcon, RailRow } from './railRow';
-
-const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
 export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const plan = useChatStore((s) => {
-    const meta = s.sessions.find((m) => m.id === sessionId);
-    const running = meta?.status === 'running' || meta?.status === 'awaiting';
-    return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]);
-  });
+  const plan = useChatStore((s) => selectVisiblePlan(s, sessionId));
   const running = useChatStore((s) => {
     const meta = s.sessions.find((m) => m.id === sessionId);
     return meta?.status === 'running' || meta?.status === 'awaiting';
   });
-  // 关闭键的回合分量：与 resolveVisiblePlan 尾扫同一口径（最新真实回合号）。
-  const currentTurnId = useChatStore((s) => latestTurnId(s.ui[sessionId]?.messages ?? EMPTY_MESSAGES));
+  // 关闭键的回合分量：与轻量投影同源（最新真实回合号），O(1) 零全史扫描。
+  const currentTurnId = useChatStore((s) => selectPlanCurrentTurnId(s, sessionId));
   const { open, toggle } = useRailExpanded({ sessionId, railId: 'plan' });
 
   if (!plan) return null;

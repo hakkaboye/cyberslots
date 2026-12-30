@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useLayoutEffect, useMemo, useRef } from 'react';
 
 import { boardSessionLane } from '@shared/boardSessions';
 import { cleanGoalObjective } from '@shared/goal';
@@ -121,9 +121,15 @@ export function useSessionCardModel(
     isHeld?: boolean;
     /** Quick Zoom 弹窗只展示完整流与头部状态，跳过卡片级全量消息摘要扫描（plan/stats/summary/step/pending）。 */
     skipCardDerivations?: boolean;
+    /** Quick Zoom 打开期间冻结底层实况卡消息引用与实时订阅，关闭立即恢复实时流（保活原 DOM 与滚动位置）。 */
+    freezeMessages?: boolean;
   },
 ): SessionCardModel {
-  const { viewMode, isHeld = false, skipCardDerivations = false } = opts;
+  const { viewMode, isHeld = false, skipCardDerivations = false, freezeMessages = false } = opts;
+  const frozenSessionIdRef = useRef(meta.id);
+  const frozenMessagesRef = useRef<UnifiedMessage[] | undefined>(undefined);
+  const hasFrozenSnapshot =
+    freezeMessages && frozenSessionIdRef.current === meta.id && frozenMessagesRef.current !== undefined;
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
 
@@ -145,13 +151,13 @@ export function useSessionCardModel(
 
   const { inFlight, conversationRunning, bgRunning, isInterrupted } = sessionActivity;
   const column: MissionCardColumn = opts.column ?? boardSessionLane(meta, inFlight, bgRunning) ?? 'done';
-  const subscribeMessages = viewMode === 'live' || column !== 'running' || isHeld;
+  const subscribeMessages = !hasFrozenSnapshot && (viewMode === 'live' || column !== 'running' || isHeld);
 
   const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
   const hydrateError = useChatStore((s) => s.ui[meta.id]?.hydrateError);
   const uiMessages = useChatStore((s) => (subscribeMessages ? s.ui[meta.id]?.messages : undefined));
   const pendingMessages = useChatStore((s) => (subscribeMessages ? s.pendingMessages?.[meta.id] : undefined));
-  const liveTail = useLiveTailStore((s) => (viewMode === 'live' ? s.entries[meta.id] : undefined));
+  const liveTail = useLiveTailStore((s) => (viewMode === 'live' && !hasFrozenSnapshot ? s.entries[meta.id] : undefined));
   const uiPlanProgress = useChatStore((s) => s.ui[meta.id]?.planProgress);
   const uiPendingRequest = useChatStore((s) => s.ui[meta.id]?.pendingRequest ?? null);
   const uiCardSummary = useChatStore((s) =>
@@ -176,11 +182,21 @@ export function useSessionCardModel(
   const tailReady =
     viewMode === 'live' && !uiHasAuthoritativeMessages && Boolean(liveTail && !liveTail.loading && !liveTail.error);
   const baseMessages = uiHasAuthoritativeMessages ? uiMessages : tailReady ? liveTail!.messages : uiMessages;
-  const messages = useMemo(
+  const liveMessages = useMemo(
     () => appendUnseenPending(baseMessages, pendingMessages),
     [baseMessages, pendingMessages],
   );
-  const hasLiveMessages = uiHasAuthoritativeMessages || tailReady || uiHasOptimisticMessages || hasPendingMessages;
+  const messages = hasFrozenSnapshot ? frozenMessagesRef.current : liveMessages;
+  useLayoutEffect(() => {
+    if (frozenSessionIdRef.current !== meta.id) {
+      frozenSessionIdRef.current = meta.id;
+      frozenMessagesRef.current = liveMessages;
+    } else if (!freezeMessages || frozenMessagesRef.current === undefined) {
+      frozenMessagesRef.current = liveMessages;
+    }
+  }, [meta.id, freezeMessages, liveMessages]);
+  const hasLiveMessages =
+    hasFrozenSnapshot || uiHasAuthoritativeMessages || tailReady || uiHasOptimisticMessages || hasPendingMessages;
   const liveStreamReady = hasLiveMessages;
   const liveLoadError =
     hydrateError ?? (viewMode === 'live' && !uiHasAuthoritativeMessages && !tailReady ? liveTail?.error : undefined);

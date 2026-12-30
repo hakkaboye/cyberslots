@@ -42,6 +42,7 @@ import { useRaceStore } from './raceStore';
 import { makeShellView } from './shellRoute';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
+import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
 import { captureInteractionRequestTime } from './interactionStateStore';
 import { inheritDerivedSessionMemory } from './sessionMemoryLifecycle';
 import { markSessionMemoryLive } from './rightPanelMemoryStore';
@@ -410,23 +411,34 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
                 overflowSeed = seed;
               }
             }
-            set((s) => ({
-              ...confirmPendingMessages(s, id, persistedIds),
-              ui: {
-                ...s.ui,
-                [id]: {
-                  ...seedMetaMode(s.ui[id], meta),
-                  messages: merged,
-                  hydrated: true,
-                  hydrateError: undefined,
-                  planProgress: cardSummary.plan,
-                  pendingRequest,
-                  cardSummary,
-                  ...(nextUsage ? { usage: nextUsage } : {}),
+            set((s) => {
+              const nextPlanVisibility = syncPlanVisibilityMap(
+                s.planVisibilityBySession,
+                id,
+                s.ui[id]?.messages,
+                merged,
+              );
+              return {
+                ...confirmPendingMessages(s, id, persistedIds),
+                ui: {
+                  ...s.ui,
+                  [id]: {
+                    ...seedMetaMode(s.ui[id], meta),
+                    messages: merged,
+                    hydrated: true,
+                    hydrateError: undefined,
+                    planProgress: cardSummary.plan,
+                    pendingRequest,
+                    cardSummary,
+                    ...(nextUsage ? { usage: nextUsage } : {}),
+                  },
                 },
-              },
-              efforts: seedEffortsFromMetas(s.efforts, s.sessions),
-            }));
+                ...(nextPlanVisibility !== s.planVisibilityBySession
+                  ? { planVisibilityBySession: nextPlanVisibility }
+                  : {}),
+                efforts: seedEffortsFromMetas(s.efforts, s.sessions),
+              };
+            });
             bumpFileToolTick(id);
             return { dropped, overflowSeed };
           };

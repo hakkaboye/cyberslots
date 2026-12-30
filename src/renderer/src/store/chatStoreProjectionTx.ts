@@ -28,6 +28,7 @@ import { rlog } from '../log/logger';
 import { projectorPerfTracker } from '../log/perfMonitor';
 import type { DesktopGetFn, DesktopProjectorHost, DesktopSetFn } from './desktopEventProjector';
 import type { SessionUiState } from './chatStoreTypes';
+import { syncPlanVisibilityMap, type SessionPlanVisibilityProjection } from './chatStorePlanVisibility';
 import { applyOpsWithFileToolTick, bumpFileToolTick } from './fileToolTick';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -83,6 +84,7 @@ export function isTxEligibleEnvelope(envelope: EngineEventEnvelope): boolean {
 export interface DesktopProjectionTx {
   sessions?: SessionMeta[];
   ui: Record<string, SessionUiState>;
+  planVisibilityBySession?: Record<string, SessionPlanVisibilityProjection | undefined>;
   pendingMessages?: Record<string, UnifiedMessage[]>;
   dispatching?: Record<string, boolean>;
   dispatchAcked?: Record<string, boolean>;
@@ -111,6 +113,7 @@ export function commitDesktopProjectionTx(
     set(() => ({
       ...(tx.sessions !== undefined ? { sessions: tx.sessions } : {}),
       ...(tx.ui !== baseUi ? { ui: tx.ui } : {}),
+      ...(tx.planVisibilityBySession !== undefined ? { planVisibilityBySession: tx.planVisibilityBySession } : {}),
       ...(tx.pendingMessages !== undefined ? { pendingMessages: tx.pendingMessages } : {}),
       ...(tx.dispatching !== undefined ? { dispatching: tx.dispatching } : {}),
       ...(tx.dispatchAcked !== undefined ? { dispatchAcked: tx.dispatchAcked } : {}),
@@ -216,13 +219,28 @@ export function processProjectionTxBatch(
     tx.ui[sid] = next;
     tx.dirty = true;
   };
+  const basePlanVisibility = initialState.planVisibilityBySession;
+  const syncTxPlanVisibility = (
+    sid: string,
+    prevMsgs: readonly UnifiedMessage[],
+    nextMsgs: readonly UnifiedMessage[],
+    ops: readonly MessageOp[],
+  ): void => {
+    const curMap = tx.planVisibilityBySession ?? basePlanVisibility;
+    const nextMap = syncPlanVisibilityMap(curMap, sid, prevMsgs, nextMsgs, { ops });
+    if (nextMap !== curMap) {
+      tx.planVisibilityBySession = nextMap;
+      tx.dirty = true;
+    }
+  };
   const flushSessionStream = (sid: string): void => {
     const run = pendingStreamBySession.get(sid);
     if (!run) return;
     pendingStreamBySession.delete(sid);
     let nextUi = ensureUi(sid);
     if (run.ops.length > 0) {
-      const applied = applyOpsWithFileToolTick(nextUi.messages, run.ops, (op) => {
+      const prevMsgs = nextUi.messages;
+      const applied = applyOpsWithFileToolTick(prevMsgs, run.ops, (op) => {
         if (nextUi.hydrated) {
           tx.postCommitEffects.push(() => {
             projectorPerfTracker.noteRehydrate('missingAnchor');
@@ -231,6 +249,7 @@ export function processProjectionTxBatch(
         }
       });
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sid);
+      syncTxPlanVisibility(sid, prevMsgs, applied.messages, run.ops);
       nextUi = { ...nextUi, messages: applied.messages };
       writeUi(sid, nextUi);
       const opsCopy = run.ops;
@@ -335,7 +354,8 @@ export function processProjectionTxBatch(
 
     let nextUi = deps.touchActivity(ensureUi(sessionId), now);
     if (hasOps) {
-      const applied = applyOpsWithFileToolTick(nextUi.messages, ops!, (op) => {
+      const prevMsgs = nextUi.messages;
+      const applied = applyOpsWithFileToolTick(prevMsgs, ops!, (op) => {
         if (nextUi.hydrated) {
           tx.postCommitEffects.push(() => {
             projectorPerfTracker.noteRehydrate('missingAnchor');
@@ -344,6 +364,7 @@ export function processProjectionTxBatch(
         }
       });
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sessionId);
+      syncTxPlanVisibility(sessionId, prevMsgs, applied.messages, ops!);
       nextUi = { ...nextUi, messages: applied.messages };
       const hydratedAtOps = Boolean(nextUi.hydrated);
       const opsCopy = ops!;

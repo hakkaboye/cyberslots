@@ -73,6 +73,7 @@ import { kimiCatalogFromRuntimeUpdate, mergeKimiCatalogFromRuntimePatch, syncKim
 import { captureInteractionRequestTime, reconcileInteractionSessions } from './interactionStateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
+import type { SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
 export type DesktopSetFn = ChatSetFn;
@@ -83,7 +84,12 @@ export type DesktopGetFn = ChatGetFn;
  * 保持单向依赖，杜绝 `check-deps` 环。
  */
 export interface DesktopProjectorHost {
-  mutateUi: (set: DesktopSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState) => void;
+  mutateUi: (
+    set: DesktopSetFn,
+    sessionId: string,
+    fn: (ui: SessionUiState) => SessionUiState,
+    planOpts?: SyncPlanVisibilityOptions,
+  ) => void;
   mutateUiBatch?: (
     set: DesktopSetFn,
     updates: ReadonlyMap<string, (ui: SessionUiState) => SessionUiState>,
@@ -950,7 +956,7 @@ function processDesktopEnvelope(
       }
     }
     return next;
-  });
+  }, ops?.length ? { ops } : undefined);
 
   syncKimiRuntimeCatalog(set, latestKimiCatalog);
   if (fileToolChanged) bumpFileToolTick(sessionId);

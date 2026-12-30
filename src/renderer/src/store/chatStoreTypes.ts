@@ -1,6 +1,7 @@
 import type { AntigravityAccountSlotId, AntigravityCatalogModelView } from '@shared/antigravity';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { GitPushRepoResult } from '@shared/gitShip';
+import type { PlanVisibilitySnapshot } from '@shared/planVisibility';
 import type {
   AntigravityCatalogSnapshot,
   CronRailActResult,
@@ -367,6 +368,8 @@ export interface ChatState {
   snoozedDecisions: Record<string, string[]>;
   /** 会话 → 被手动关闭的待办签名（仅条目内容快照）；内容真正更新后自动恢复显示。localStorage 持久。 */
   planDismissed: Record<string, string | undefined>;
+  /** 会话 → 轻量待办投影（`{ latestPlan, currentTurnId }`），避免 TopRails / PlanWidget 每帧倒扫全史。 */
+  planVisibilityBySession: Record<string, PlanVisibilitySnapshot<UnifiedMessage> | undefined>;
   /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
   dismissedChanges: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的影子 git 判拒行条签名（判拒快照）；判拒真变化后自动恢复显示。localStorage 持久。 */

@@ -1,6 +1,7 @@
 import type { EngineEvent, EngineEventEnvelope, PromptOrigin, UnifiedMessage } from '@shared/types';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import type { ChatState } from './chatStoreTypes';
+import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
 import { rlog } from '../log/logger';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
@@ -161,12 +162,25 @@ export function applySessionDispatchAborted(
   if (messageId) {
     set((s) => removePendingMessage(s, sessionId, messageId));
     if (ui) {
-      set((s) => ({
-        ui: {
-          ...s.ui,
-          [sessionId]: { ...ui, messages: ui.messages.filter((m) => m.id !== messageId) },
-        },
-      }));
+      set((s) => {
+        const curUi = s.ui[sessionId] ?? ui;
+        const filtered = curUi.messages.filter((m) => m.id !== messageId);
+        const nextPlanVisibility = syncPlanVisibilityMap(
+          s.planVisibilityBySession,
+          sessionId,
+          curUi.messages,
+          filtered,
+        );
+        return {
+          ui: {
+            ...s.ui,
+            [sessionId]: { ...curUi, messages: filtered },
+          },
+          ...(nextPlanVisibility !== s.planVisibilityBySession
+            ? { planVisibilityBySession: nextPlanVisibility }
+            : {}),
+        };
+      });
     }
   }
   if (!target || target.kind !== 'user') return;

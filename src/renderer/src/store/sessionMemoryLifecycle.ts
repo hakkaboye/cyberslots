@@ -143,6 +143,7 @@ export function buildStorePatchForRemovedSessions(
   const nextDockFocusBySession = omitKeys(state.dockFocusBySession, removedSet);
   const patch: Partial<ChatState> = {
     ui: omitKeys(state.ui, removedSet),
+    planVisibilityBySession: omitKeysOptional(state.planVisibilityBySession, removedSet),
     pendingMessages: omitKeys(state.pendingMessages, removedSet),
     goals: omitKeysOptional(state.goals, removedSet),
     efforts: omitKeys(state.efforts, removedSet),

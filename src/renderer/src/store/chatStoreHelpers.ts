@@ -18,6 +18,7 @@ import { removePendingMessage as removePendingMessageFromState } from './pending
 import { persistDismissMap } from './dismissMap';
 import { bumpFileToolTick, messageMatchesFileTool } from './fileToolTick';
 import { findPendingRequest, planProgress } from './sessionCardSummary';
+import { syncPlanVisibilityMap, type SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
 import { showToast } from './toastStore';
 import type {
   ChatGetFn,
@@ -470,12 +471,23 @@ export function touchActivity(ui: SessionUiState, now: number): SessionUiState {
   return { ...ui, lastActivityAt: now };
 }
 
-export function mutateUi(set: ChatSetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
+export function mutateUi(
+  set: ChatSetFn,
+  sessionId: string,
+  fn: (ui: SessionUiState) => SessionUiState,
+  planOpts?: SyncPlanVisibilityOptions,
+): void {
   set((s) => {
     const prev = s.ui[sessionId];
     const updated = fn(prev ?? emptyUi());
     if (updated === prev) return s;
-    return { ui: { ...s.ui, [sessionId]: updated } };
+    const nextPlanVisibility =
+      updated.messages !== prev?.messages
+        ? syncPlanVisibilityMap(s.planVisibilityBySession, sessionId, prev?.messages, updated.messages, planOpts)
+        : s.planVisibilityBySession;
+    return nextPlanVisibility !== s.planVisibilityBySession
+      ? { ui: { ...s.ui, [sessionId]: updated }, planVisibilityBySession: nextPlanVisibility }
+      : { ui: { ...s.ui, [sessionId]: updated } };
   });
 }
 
@@ -487,6 +499,7 @@ export function mutateUiBatch(
   if (updates.size === 0) return;
   set((s) => {
     let nextUi: Record<string, SessionUiState> | undefined;
+    let nextPlanVisibility = s.planVisibilityBySession;
     for (const [sessionId, fn] of updates) {
       const prev = s.ui[sessionId];
       const base = prev ?? emptyUi();
@@ -494,8 +507,14 @@ export function mutateUiBatch(
       if (updated === prev) continue;
       if (!nextUi) nextUi = { ...s.ui };
       nextUi[sessionId] = updated;
+      if (updated.messages !== prev?.messages) {
+        nextPlanVisibility = syncPlanVisibilityMap(nextPlanVisibility, sessionId, prev?.messages, updated.messages);
+      }
     }
-    return nextUi ? { ui: nextUi } : s;
+    if (!nextUi) return s;
+    return nextPlanVisibility !== s.planVisibilityBySession
+      ? { ui: nextUi, planVisibilityBySession: nextPlanVisibility }
+      : { ui: nextUi };
   });
 }
 

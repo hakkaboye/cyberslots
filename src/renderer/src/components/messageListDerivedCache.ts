@@ -168,3 +168,48 @@ export function deriveMessageListClosedTurnState(
     preSwitchErrorIds,
   };
 }
+
+/** 构造单条 `turn_end` 计价请求的内容签名（含 `byModel` 分段与汇率无关字段），用于增量差量请求。 */
+export function turnCostRequestSignature(req: TurnUsageCostRequest): string {
+  const u = req.usage;
+  let usagePart = '';
+  if (u) {
+    usagePart = `${u.inputTokens ?? 0}:${u.outputTokens ?? 0}:${u.cachedInputTokens ?? 0}:${u.totalTokens ?? 0}:${u.apiCalls ?? 0}`;
+    if (u.byModel && u.byModel.length > 0) {
+      usagePart += '|';
+      for (let i = 0; i < u.byModel.length; i += 1) {
+        const seg = u.byModel[i]!;
+        usagePart += `${seg.model}=${seg.inputTokens},${seg.outputTokens},${seg.cachedInputTokens ?? 0},${seg.calls ?? 0};`;
+      }
+    }
+  }
+  return `${req.createdAt}|${req.modelId ?? ''}|${req.resolvedModel ?? ''}|${usagePart}`;
+}
+
+/** 计算需要增量请求的新增/变更 `turn_end` 与需要清理的已删 id，避免每闭合一轮重发全史计价。 */
+export function diffTurnCostRequests(
+  requests: readonly TurnUsageCostRequest[],
+  cachedSigs: ReadonlyMap<string, string>,
+): {
+  readonly pending: TurnUsageCostRequest[];
+  readonly pendingSigs: Array<readonly [string, string]>;
+  readonly removedIds: string[];
+} {
+  const presentIds = new Set<string>();
+  const pending: TurnUsageCostRequest[] = [];
+  const pendingSigs: Array<readonly [string, string]> = [];
+  for (let i = 0; i < requests.length; i += 1) {
+    const req = requests[i]!;
+    presentIds.add(req.messageId);
+    const sig = turnCostRequestSignature(req);
+    if (cachedSigs.get(req.messageId) !== sig) {
+      pending.push(req);
+      pendingSigs.push([req.messageId, sig]);
+    }
+  }
+  const removedIds: string[] = [];
+  for (const id of cachedSigs.keys()) {
+    if (!presentIds.has(id)) removedIds.push(id);
+  }
+  return { pending, pendingSigs, removedIds };
+}

@@ -105,7 +105,12 @@ function LiveSessionCardInner({
   disambiguation,
 }: LiveSessionCardProps): JSX.Element {
   const t = useT();
-  const model = useSessionCardModel(meta, { viewMode: 'live', column });
+  const model = useSessionCardModel(meta, {
+    viewMode: 'live',
+    column,
+    skipCardDerivations: quickZoomActive,
+    freezeMessages: quickZoomActive,
+  });
   const turnLimit = useLiveTailStore((s) => s.turnLimits[meta.id] ?? LIVE_CARD_INITIAL_TURNS);
   const [retrying, setRetrying] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -522,6 +527,7 @@ function LiveSessionCardInner({
           fetchTurnCosts={false}
           disableTranscriptHost={true}
           suppressPermissionSheet={quickZoomActive}
+          frozen={quickZoomActive}
           omittedTurnsOverride={model.liveTailOmittedTurns}
           hasEarlierOverride={model.liveTailHasEarlier}
           onLoadEarlier={handleLoadEarlier}

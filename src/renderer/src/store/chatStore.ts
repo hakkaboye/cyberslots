@@ -279,6 +279,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   planPreview: {},
   snoozedDecisions: {},
   planDismissed: readDismissMap(PLAN_DISMISS_KEY),
+  planVisibilityBySession: {},
   dismissedChanges: readDismissMap(CHANGES_DISMISS_KEY),
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
@@ -1559,10 +1560,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   markPlanImplemented(sessionId, messageId) {
     // 乐观更新视图；主进程落库 + plan-implemented 广播回声（幂等，双端对账）。
-    mutateUi(set, sessionId, (ui) => ({
-      ...ui,
-      messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
-    }));
+    mutateUi(
+      set,
+      sessionId,
+      (ui) => ({
+        ...ui,
+        messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
+      }),
+      { preserveProjection: true },
+    );
     void window.cyberslots.sessionMarkPlanImplemented(sessionId, messageId).catch(() => undefined);
   },
 

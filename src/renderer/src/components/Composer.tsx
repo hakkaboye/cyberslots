@@ -101,7 +101,7 @@ import {
 } from '../utils/sessionDrag';
 import { activeFirstRoots } from '../workspaceContext';
 import PlanWidget from './PlanWidget';
-import { resolveVisiblePlan } from '@shared/planVisibility';
+import { selectHasVisiblePlan } from '../store/chatStorePlanVisibility';
 import ChangesBar from './ChangesBar';
 import { useChangesRailState } from './useChangesRailState';
 import ShadowGitRail from './ShadowGitRail';
@@ -1402,18 +1402,7 @@ export default memo(Composer);
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 worktree合流 → 定时任务去向 → 等待发送 → 待办 → 赛马 → 变更 → Goal
- *  均无内容时整体不渲染，避免空卡片残边。worktree 的 rail 永远在最顶上。 */
-export function TopRails({
-  sessionId,
-  filter = 'all',
-  embedded = false,
-  radiusClass = 'rounded-t-xl',
-  mxClass = COMPOSER_TOP_RAILS_MX,
-  onEditGoal,
-  onEditItem,
-  onViewSelection,
-}: {
+interface TopRailsProps {
   sessionId: string;
   filter?: 'all' | 'card-compact';
   embedded?: boolean;
@@ -1422,16 +1411,52 @@ export function TopRails({
   onEditGoal: (initial: string) => void;
   onEditItem: (item: QueuedMessage) => void;
   onViewSelection: (sels: ChatSelection[]) => void;
-}): JSX.Element | null {
+}
+
+/** 实况卡精简版 TopRails：仅订阅 queue / goal，零变更清单 / worktree / cron / workflow / plan / background 重 hooks。 */
+function CompactTopRails({
+  sessionId,
+  embedded = false,
+  radiusClass = 'rounded-t-xl',
+  mxClass = COMPOSER_TOP_RAILS_MX,
+  onEditGoal,
+  onEditItem,
+  onViewSelection,
+}: Omit<TopRailsProps, 'filter'>): JSX.Element | null {
   const hasQueue = useChatStore((s) => (s.queues[sessionId]?.length ?? 0) > 0);
   const hasGoal = useChatStore((s) => !!s.goals[sessionId]);
-  // 与 PlanWidget 共用同一可见性判定 — 待办条被手动关闭/旧回合清单收起时，
-  // 外层容器也一并消失，不留空壳边框。
-  const hasPlan = useChatStore((s) => {
-    const meta = s.sessions.find((x) => x.id === sessionId);
-    const running = meta?.status === 'running' || meta?.status === 'awaiting';
-    return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]) !== null;
-  });
+  const queueNode = hasQueue ? (
+    <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} compact />
+  ) : null;
+  const goalNode = hasGoal ? <GoalBar sessionId={sessionId} onEdit={onEditGoal} compact /> : null;
+  const compactRailSlots: RailSlot[] = [
+    { id: 'queue', active: Boolean(queueNode), render: () => queueNode },
+    { id: 'goal', active: Boolean(goalNode), render: () => goalNode },
+  ];
+  if (!anyRailSlotActive(compactRailSlots)) return null;
+  const container = resolveTopRailsContainer({ embedded, compact: true, mxClass, radiusClass });
+  return (
+    <div data-top-rails={container.mode} className={container.className}>
+      <RailStack slots={compactRailSlots} />
+    </div>
+  );
+}
+
+/** 完整版 TopRails（独占 `railSlots` 注册表以严格满足 `rails.conformance.test.ts` 顺序与绑定校验）。 */
+function FullTopRails({
+  sessionId,
+  embedded = false,
+  radiusClass = 'rounded-t-xl',
+  mxClass = COMPOSER_TOP_RAILS_MX,
+  onEditGoal,
+  onEditItem,
+  onViewSelection,
+}: Omit<TopRailsProps, 'filter'>): JSX.Element | null {
+  const hasQueue = useChatStore((s) => (s.queues[sessionId]?.length ?? 0) > 0);
+  const hasGoal = useChatStore((s) => !!s.goals[sessionId]);
+  // 与 PlanWidget 共用同一 O(1) 轻量投影选择器 — 待办条被手动关闭/旧回合清单收起时，
+  // 外层容器也一并消失，不留空壳边框，且无 plan 大历史零倒扫。
+  const hasPlan = useChatStore((s) => selectHasVisiblePlan(s, sessionId));
   // 与 ChangesBar 共用同一状态 hook（数据同右侧面板的 useChangedFiles，
   // 编辑/回合结束自动重取；接受/回退的手动刷新走 chatStore nonce，全实例同步）。
   const changesRail = useChangesRailState(sessionId);
@@ -1464,32 +1489,36 @@ export function TopRails({
   // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
   // 注册表必须是**单个对象字面量**：`rails.conformance` 靠 AST 反查「槽位 → 行条文件」，
   // 外面套条件表达式会让整张表解析不到（顺序冻结 / 挂载集合 / 槽位绑定三道判据全瞎）。
-  // 总控台卡内嵌（card-compact）只留队列与目标条，其余槽位按 compact 短路。
-  const compact = filter === 'card-compact';
   const railSlots: RailSlot[] = buildDesktopRailSlots({
-    merge: !compact && mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
-    cron: !compact && cronRail && <CronRail sessionId={sessionId} />,
-    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} compact={compact} />,
-    plan: !compact && hasPlan && <PlanWidget sessionId={sessionId} />,
-    race: !compact && hasRace && <RaceStatusPill sessionId={sessionId} />,
-    workflow: !compact && workflowRail && <WorkflowRail sessionId={sessionId} />,
-    background: !compact && backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
-    tower: !compact && tower && <TowerRail sessionId={sessionId} />,
-    swarm: !compact && swarm && <SwarmRail sessionId={sessionId} />,
-    sessionLink: !compact && sessionLinkLoopVisible && <SessionLinkLoopRail sessionId={sessionId} />,
-    shadow: !compact && shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
-    ctx: !compact && ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
-    changes: !compact && visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
-    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} compact={compact} />,
+    merge: mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />,
+    cron: cronRail && <CronRail sessionId={sessionId} />,
+    queue: hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} compact={false} />,
+    plan: hasPlan && <PlanWidget sessionId={sessionId} />,
+    race: hasRace && <RaceStatusPill sessionId={sessionId} />,
+    workflow: workflowRail && <WorkflowRail sessionId={sessionId} />,
+    background: backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />,
+    tower: tower && <TowerRail sessionId={sessionId} />,
+    swarm: swarm && <SwarmRail sessionId={sessionId} />,
+    sessionLink: sessionLinkLoopVisible && <SessionLinkLoopRail sessionId={sessionId} />,
+    shadow: shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />,
+    ctx: ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />,
+    changes: visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />,
+    goal: hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} compact={false} />,
   });
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
-  const container = resolveTopRailsContainer({ embedded, compact, mxClass, radiusClass });
+  const container = resolveTopRailsContainer({ embedded, compact: false, mxClass, radiusClass });
   return (
     <div data-top-rails={container.mode} className={container.className}>
       <RailStack slots={railSlots} />
     </div>
   );
+}
+
+/** 输入框上方的叠层行条卡（codex 风格）：无 hooks 轻量分发壳，card-compact 直走 CompactTopRails 避免总控台多卡放大订阅。 */
+export function TopRails({ filter = 'all', ...rest }: TopRailsProps): JSX.Element | null {
+  if (filter === 'card-compact') return <CompactTopRails {...rest} />;
+  return <FullTopRails {...rest} />;
 }
 
 // ------------------------------------------------------------ mode/engine

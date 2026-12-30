@@ -478,12 +478,22 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
   }
   set((s) => {
     let ui = s.ui;
+    let planVisibilityBySession = s.planVisibilityBySession;
     for (const id of evictIds) {
       const cur = ui[id];
       if (!cur || cur.messages.length === 0) continue;
       ui = { ...ui, [id]: { ...cur, messages: [], hydrated: false } };
+      if (planVisibilityBySession && id in planVisibilityBySession) {
+        if (planVisibilityBySession === s.planVisibilityBySession) {
+          planVisibilityBySession = { ...planVisibilityBySession };
+        }
+        delete planVisibilityBySession[id];
+      }
     }
-    return ui === s.ui ? s : { ui };
+    if (ui === s.ui) return s;
+    return planVisibilityBySession !== s.planVisibilityBySession
+      ? { ui, planVisibilityBySession }
+      : { ui };
   });
   onHistoriesEvicted(evictedSnapshots);
 }

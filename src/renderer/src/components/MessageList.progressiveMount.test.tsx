@@ -1088,7 +1088,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     const msgs1 = makeTurnMessages(61, 's1');
     const msgs2 = makeTurnMessages(61, 's2');
     const msgs3 = makeTurnMessages(61, 's3');
-    const perTick = 122; // QuestionPin(61) + TurnRail(61)
+    const perTick = 61; // QuestionPin(61); TurnRail 改为单次 querySelectorAll('[data-msg-id]')（1 次/tick）
     seedSession(sid1, msgs1, true);
     const acknowledgePrependScroll = vi.fn();
     const baseStick = {
@@ -1138,7 +1138,11 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
 
     const scroller = host.querySelector<HTMLDivElement>('[data-chat-scroll]')!;
     const qsSpy = vi.spyOn(scroller, 'querySelector');
-    cleanups.push(() => qsSpy.mockRestore());
+    const qsaSpy = vi.spyOn(scroller, 'querySelectorAll');
+    cleanups.push(() => {
+      qsSpy.mockRestore();
+      qsaSpy.mockRestore();
+    });
 
     // Batch 1 (82 -> 70, done=false, t=20): 首沿放行
     await idle.flushOneIdle();
@@ -1147,6 +1151,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     });
     const callsAfterB1 = qsSpy.mock.calls.length;
     expect(callsAfterB1).toBe(perTick);
+    expect(qsaSpy).toHaveBeenCalledTimes(1);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(1);
     expect(acknowledgePrependScroll).toHaveBeenLastCalledWith({ snapToBottomIfFollowing: true });
 
@@ -1171,6 +1176,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     });
     const callsAfterTrailingB2 = qsSpy.mock.calls.length;
     expect(callsAfterTrailingB2).toBe(perTick * 2);
+    expect(qsaSpy).toHaveBeenCalledTimes(2);
 
     // t=290 推 Batch 3 (58 -> 46)：距首沿 270ms>=250，但距尾沿仅 20ms<250，
     // 必须重新被节流（在假时钟下严格证明尾沿刷新了 lastBatchVersionAtRef），且仍调用 acknowledgePrependScroll！

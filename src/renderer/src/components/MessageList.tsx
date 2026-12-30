@@ -37,6 +37,7 @@ import { perfNow } from '@shared/perfWindow';
 import {
   createEmptyMessageListDerivedCache,
   deriveMessageListClosedTurnState,
+  diffTurnCostRequests,
   type MessageListDerivedCache,
 } from './messageListDerivedCache';
 import {
@@ -226,30 +227,96 @@ function MessageList({
     closedTurnCacheRef.current = closedTurnDerived;
   }, [closedTurnDerived]);
   const turnCostRequests = closedTurnDerived.turnCostState.requests;
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const userPricing = useChatStore((s) => s.settings?.userPricing);
   const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
   const [turnCosts, setTurnCosts] = useState<Record<string, TurnUsageCost>>(EMPTY_TURN_COSTS);
+  const turnCostSigsRef = useRef<Map<string, string>>(new Map());
+  const turnCostGenRef = useRef<{
+    sessionId: string;
+    cnyRate: number;
+    userPricing: typeof userPricing;
+    pricingExcluded: typeof pricingExcluded;
+  } | null>(null);
+  const turnCostReqSeqRef = useRef(0);
   useEffect(() => {
     let alive = true;
+    const prevGen = turnCostGenRef.current;
+    const pricingChanged =
+      !prevGen ||
+      prevGen.sessionId !== sessionId ||
+      prevGen.cnyRate !== cnyRate ||
+      prevGen.userPricing !== userPricing ||
+      prevGen.pricingExcluded !== pricingExcluded;
+    if (pricingChanged) {
+      turnCostGenRef.current = { sessionId, cnyRate, userPricing, pricingExcluded };
+      turnCostSigsRef.current.clear();
+    }
     if (!fetchTurnCosts || turnCostRequests.length === 0) {
+      turnCostReqSeqRef.current += 1;
+      turnCostSigsRef.current.clear();
       setTurnCosts((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_TURN_COSTS));
       return () => {
         alive = false;
       };
     }
-    void window.cyberslots
-      .turnUsageCosts(sessionId, turnCostRequests)
-      .then((list) => {
-        if (!alive) return;
+    const { pending, pendingSigs, removedIds } = diffTurnCostRequests(turnCostRequests, turnCostSigsRef.current);
+    if (removedIds.length > 0) {
+      for (const id of removedIds) turnCostSigsRef.current.delete(id);
+      setTurnCosts((prev) => {
+        let changed = false;
         const next: Record<string, TurnUsageCost> = {};
-        for (const item of list) next[item.messageId] = item;
-        setTurnCosts(next);
+        for (const [k, v] of Object.entries(prev)) {
+          if (removedIds.includes(k)) {
+            changed = true;
+          } else {
+            next[k] = v;
+          }
+        }
+        return changed ? (Object.keys(next).length === 0 ? EMPTY_TURN_COSTS : next) : prev;
+      });
+    }
+    if (pending.length === 0) {
+      return () => {
+        alive = false;
+      };
+    }
+    const seq = (turnCostReqSeqRef.current += 1);
+    const replaceAll = pricingChanged;
+    void window.cyberslots
+      .turnUsageCosts(sessionId, pending)
+      .then((list) => {
+        if (!alive || seq !== turnCostReqSeqRef.current) return;
+        const curGen = turnCostGenRef.current;
+        if (
+          !curGen ||
+          curGen.sessionId !== sessionId ||
+          curGen.cnyRate !== cnyRate ||
+          curGen.userPricing !== userPricing ||
+          curGen.pricingExcluded !== pricingExcluded
+        ) {
+          return;
+        }
+        const byId = new Map<string, TurnUsageCost>();
+        for (const item of list) byId.set(item.messageId, item);
+        for (const [msgId, sig] of pendingSigs) {
+          turnCostSigsRef.current.set(msgId, sig);
+        }
+        setTurnCosts((prev) => {
+          const next: Record<string, TurnUsageCost> = replaceAll ? {} : { ...prev };
+          for (const [msgId] of pendingSigs) {
+            const item = byId.get(msgId);
+            if (item) next[msgId] = item;
+            else delete next[msgId];
+          }
+          return Object.keys(next).length === 0 ? EMPTY_TURN_COSTS : next;
+        });
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [sessionId, turnCostRequests, userPricing, pricingExcluded, fetchTurnCosts]);
+  }, [sessionId, turnCostRequests, cnyRate, userPricing, pricingExcluded, fetchTurnCosts]);
 
   // 流式热路径：buildStream 增量构树只在 messages 引用变化（尾替换/边界折叠）时重算。
   const taskRunSettled =

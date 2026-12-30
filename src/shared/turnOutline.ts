@@ -111,9 +111,103 @@ export function isTurnProgressMessage(m: TurnOutlineSourceMessage): boolean {
   return true;
 }
 
+/** `collectTurnOutline` 选项。 */
+export interface CollectTurnOutlineOptions {
+  /** 是否提取每轮回答的 Markdown 标题与纯文本摘要（默认 true；TurnRail 非悬停态传 false 跳过全史正则扫描）。 */
+  readonly includeSummary?: boolean;
+}
+
+/** 回合刻度已测量偏移条目（按轮次有序）。 */
+export interface MeasuredTurnOffset {
+  readonly turnIndex: number;
+  readonly offset: number;
+}
+
+/** 二分定位视口参考线 `line` 之上（含相等）的最后一轮下标；无已测项或全部在参考线下方时返回 0。 */
+export function findActiveTurnIndex(measuredTurns: readonly MeasuredTurnOffset[], line: number): number {
+  const n = measuredTurns.length;
+  if (n === 0 || measuredTurns[0]!.offset > line) return 0;
+  let lo = 0;
+  let hi = n - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const entry = measuredTurns[mid]!;
+    if (entry.offset <= line) {
+      best = entry.turnIndex;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function summarizeAnswerText(answer: string): { heading?: string; snippet?: string } {
+  const heading = firstHeading(answer);
+  let snippet = plainText(answer);
+  if (heading && snippet.startsWith(heading)) {
+    snippet = snippet.slice(heading.length).trim();
+  }
+  return {
+    ...(heading ? { heading } : {}),
+    ...(snippet ? { snippet: snippet.slice(0, SNIPPET_MAX_CHARS) } : {}),
+  };
+}
+
+/** 仅对单轮计算悬停预览所需的回答标题与摘要（与 `collectTurnOutline` 配对逻辑 100% 同源，避免非悬停态全史跑正则）。 */
+export function extractTurnPreviewSummary(
+  messages: readonly TurnOutlineSourceMessage[],
+  turns: readonly TurnOutlineItem[],
+  turnIndex: number,
+): { heading?: string; snippet?: string } {
+  const target = turns[turnIndex];
+  if (!target) return {};
+  const msg = messages[target.msgIndex];
+  if (!msg) return {};
+
+  let answer: string | undefined;
+  if (msg.turnId > 0) {
+    // 兼容同 turnId 多条提问（steer）：从最早共享该 turnId 的提问之后找首条同 turnId 的 text。
+    let startIdx = 0;
+    let earliestTurn = turnIndex;
+    while (earliestTurn > 0) {
+      const prev = turns[earliestTurn - 1]!;
+      const prevMsg = messages[prev.msgIndex];
+      if (!prevMsg || prevMsg.turnId !== msg.turnId) break;
+      earliestTurn -= 1;
+    }
+    startIdx = earliestTurn > 0 ? turns[earliestTurn - 1]!.msgIndex + 1 : 0;
+    for (let i = startIdx; i < messages.length; i += 1) {
+      const m = messages[i]!;
+      if (m.kind === 'text' && m.turnId === msg.turnId && typeof m.text === 'string' && m.text.length > 0) {
+        answer = m.text;
+        break;
+      }
+      // 一旦越过当前 turnId 进入更大真实回合且已过目标位置，无需继续扫至数组末尾。
+      if (i > target.msgIndex && m.turnId > msg.turnId) break;
+    }
+  }
+  if (!answer) {
+    const end = turnIndex + 1 < turns.length ? turns[turnIndex + 1]!.msgIndex : messages.length;
+    for (let i = target.msgIndex + 1; i < end; i += 1) {
+      const x = messages[i]!;
+      if (x.kind === 'text' && typeof x.text === 'string' && x.text.length > 0) {
+        answer = x.text;
+        break;
+      }
+    }
+  }
+  return answer ? summarizeAnswerText(answer) : {};
+}
+
 /** 从有序消息序列提炼回合目录列表（oldest → newest）。 */
-export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]): TurnOutlineItem[] {
-  const firstText = new Map<number, string>();
+export function collectTurnOutline(
+  messages: readonly TurnOutlineSourceMessage[],
+  opts?: CollectTurnOutlineOptions,
+): TurnOutlineItem[] {
+  const includeSummary = opts?.includeSummary !== false;
+  const firstText = includeSummary ? new Map<number, string>() : null;
   const turnsWithOutput = new Set<number>();
   const entries: { msg: TurnOutlineSourceMessage; pos: number }[] = [];
 
@@ -132,7 +226,7 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
       turnsWithOutput.add(m.turnId);
     }
     if (m.kind === 'text') {
-      if (typeof m.text === 'string' && m.text.length > 0 && !firstText.has(m.turnId)) {
+      if (firstText && typeof m.text === 'string' && m.text.length > 0 && !firstText.has(m.turnId)) {
         firstText.set(m.turnId, m.text);
       }
     } else if (isTurnQuestionMessage(m)) {
@@ -227,24 +321,6 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
   for (let k = 0; k < keptEntries.length; k++) {
     const { msg, pos, question } = keptEntries[k]!;
 
-    let answer = msg.turnId > 0 ? firstText.get(msg.turnId) : undefined;
-    if (!answer) {
-      const end = k + 1 < keptEntries.length ? keptEntries[k + 1]!.pos : messages.length;
-      for (let i = pos + 1; i < end; i++) {
-        const x = messages[i]!;
-        if (x.kind === 'text' && typeof x.text === 'string' && x.text.length > 0) {
-          answer = x.text;
-          break;
-        }
-      }
-    }
-
-    const heading = answer ? firstHeading(answer) : undefined;
-    let snippet = answer ? plainText(answer) : '';
-    if (heading && snippet.startsWith(heading)) {
-      snippet = snippet.slice(heading.length).trim();
-    }
-
     const item: TurnOutlineItem = {
       id: msg.id,
       turnIndex: turns.length,
@@ -257,8 +333,24 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
       if (docs.documentCount !== undefined) item.documentCount = docs.documentCount;
       if (docs.documentNames !== undefined) item.documentNames = docs.documentNames;
     }
-    if (heading) item.heading = heading;
-    if (snippet) item.snippet = snippet.slice(0, SNIPPET_MAX_CHARS);
+    if (includeSummary) {
+      let answer = msg.turnId > 0 ? firstText?.get(msg.turnId) : undefined;
+      if (!answer) {
+        const end = k + 1 < keptEntries.length ? keptEntries[k + 1]!.pos : messages.length;
+        for (let i = pos + 1; i < end; i++) {
+          const x = messages[i]!;
+          if (x.kind === 'text' && typeof x.text === 'string' && x.text.length > 0) {
+            answer = x.text;
+            break;
+          }
+        }
+      }
+      if (answer) {
+        const { heading, snippet } = summarizeAnswerText(answer);
+        if (heading) item.heading = heading;
+        if (snippet) item.snippet = snippet;
+      }
+    }
     turns.push(item);
   }
 
