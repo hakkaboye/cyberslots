@@ -116,8 +116,10 @@ import {
   evictLruImpl,
   mountTabImpl,
   setTabFrozenImpl,
+  setTabKeepAliveImpl,
   tabCloseImpl,
   thawTabForNavigationImpl,
+  thawTabInBackgroundImpl,
   warmUpCaptureImpl,
   type WebTabLifecycleHost,
 } from './webTabLifecycle';
@@ -2332,6 +2334,24 @@ export class WebBrowserService {
   agentActivateTab(sessionId: string, tabId: string, opts?: { focus?: boolean }): ReturnType<WebAgentBridgeHost['agentActivateTab']> {
     return this.bridge.agentActivateTab(sessionId, tabId, opts);
   }
+  agentThawTab(sessionId: string, tabId: string): boolean {
+    return thawTabInBackgroundImpl(
+      this.tabLifecycleHost(),
+      this.bridge.resolveGroupSessionId(sessionId),
+      tabId,
+      sessionId,
+      (sid, tid) => this.bridge.agentMountZeroBounds(sid, tid),
+    );
+  }
+  agentSetTabKeepAlive(sessionId: string, tabId: string, keepAlive: boolean): boolean {
+    return setTabKeepAliveImpl(
+      this.tabLifecycleHost(),
+      this.bridge.resolveGroupSessionId(sessionId),
+      tabId,
+      keepAlive,
+      sessionId,
+    );
+  }
   agentClearDebug(sessionId: string, tabId: string, target?: 'console' | 'network' | 'all', upToTs?: number): boolean { return this.bridge.agentClearDebug(sessionId, tabId, target, upToTs); }
   agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): ReturnType<WebAgentBridgeHost['agentEvidenceProjection']> { return this.bridge.agentEvidenceProjection(sessionId, epoch, tabId); }
   agentDebugSnapshot(sessionId: string, tabId: string): ReturnType<WebAgentBridgeHost['agentDebugSnapshot']> { return this.bridge.agentDebugSnapshot(sessionId, tabId); }
@@ -2355,11 +2375,11 @@ export class WebBrowserService {
   // ---------- 下载（委托 WebDownloadHost） ----------
 
   downloadSnapshot(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadSnapshot(sessionId); }
-  agentDownloadSnapshot(sessionId: string): Promise<AgentDownloadSnapshotItem[]> {
-    return this.downloadHost.agentDownloadSnapshot(sessionId);
+  agentDownloadSnapshot(sessionId: string, originTabKey?: string): Promise<AgentDownloadSnapshotItem[]> {
+    return this.downloadHost.agentDownloadSnapshot(sessionId, originTabKey);
   }
-  agentDownloadVerify(sessionId: string, id: string): Promise<AgentDownloadVerifyResult> {
-    return this.downloadHost.agentDownloadVerify(sessionId, id);
+  agentDownloadVerify(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult> {
+    return this.downloadHost.agentDownloadVerify(sessionId, id, originTabKey);
   }
   downloadMarkRead(sessionId: string): void { this.downloadHost.downloadMarkRead(sessionId); }
   downloadClear(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadClear(sessionId); }

@@ -30,7 +30,7 @@ export const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
   type: "boolean",
 } as const;
 
-/** pageId 守卫可选参数（非切页工具共用：传入则与当前活动页比对，防跨页串台）。 */
+/** pageId 可选参数（页级工具共用：显式传 pageId 非粘性直达目标页，不改默认活动页）。 */
 export const PAGE_ID_GUARD_PROP = {
   type: "string",
 } as const;

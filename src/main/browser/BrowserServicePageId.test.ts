@@ -303,7 +303,7 @@ describe("close 策略分档（managed / everyday）", () => {
     expect(page.listenerCount("close")).toBe(1);
   });
 
-  it("pageid.action-auto-target：显式 pageId 在审批/执行前后台绑定目标，不要求额外 select_page（变异点：仍在 sessionPage 后才校验 mismatch → 红）", async () => {
+  it("pageid.action-auto-target：显式 pageId 非粘性直达目标页，不要求额外 select_page 且不修改默认活动页（变异点：写 selectedPageId 覆盖活动页 → 红）", async () => {
     const first = new FakePage("first");
     const second = new FakePage("second");
     const { svc, newPage } = harness([first, second]);
@@ -321,8 +321,19 @@ describe("close 策略分档（managed / everyday）", () => {
     expect(textOf(result)).not.toContain("PAGE_TARGET_MISMATCH");
     expect(first.gotoCalls).toContain("https://a.example/target");
     expect(second.gotoCalls).not.toContain("https://a.example/target");
-    expect(bucket(svc, "s1")!.page).toBe(first);
+    // Step 2.2 非粘性语义：默认活动页仍保持 second，后续省略 pageId 的调用仍作用在 second 上
+    expect(bucket(svc, "s1")!.page).toBe(second);
+    expect(
+      (svc as unknown as { pages: Map<string, { selectedPageId?: string }> }).pages.get("s1")?.selectedPageId,
+    ).toBe(secondId);
     expect(newPage).not.toHaveBeenCalled();
+
+    const followUp = await svc.execute("s1", "navigate_page", {
+      url: "https://b.example/stay-on-second",
+    });
+    expect(followUp.isError).toBeUndefined();
+    expect(second.gotoCalls).toContain("https://b.example/stay-on-second");
+    expect(first.gotoCalls).not.toContain("https://b.example/stay-on-second");
   });
 
   it("pageid.implicit-preserve-owned：只读绑定与审批拒绝均不得关闭旧自建页（变异点：复用显式 select 的 oldOwns 清理 → closeCalls>0）", async () => {

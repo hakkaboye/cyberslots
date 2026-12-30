@@ -102,4 +102,28 @@ describe("downloads MCP 只读工具", () => {
     expect(verified.isError).toBeUndefined();
     expect(JSON.parse(textOf(verified))).toMatchObject({ ok: true, id: "d-class", verification: { sha256: "deadbeef" } });
   });
+
+  it("显式传 originTabKey 时透传至 snapshot/verify（变异点：吞掉 originTabKey → 红）", async () => {
+    const snapshot = vi.fn(async (_sid: string, originTabKey?: string) =>
+      originTabKey === "2:tab-a" ? [item({ id: "d-a" })] : [],
+    );
+    const verify = vi.fn(async (_sid: string, id: string, originTabKey?: string) =>
+      originTabKey === "2:tab-a"
+        ? { ok: true as const, id, sizeBytes: 3, sha256: "aaa", sizeMatch: true }
+        : { ok: false as const, id, reason: "not-found" as const },
+    );
+    const host: DownloadsToolHost = { agentDownloadSnapshot: snapshot, agentDownloadVerify: verify };
+
+    const okList = await runDownloadsTool(host, "s1", { action: "list" }, undefined, "2:tab-a");
+    expect(snapshot).toHaveBeenCalledWith("s1", "2:tab-a");
+    expect(JSON.parse(textOf(okList))).toMatchObject({ ok: true, count: 1 });
+
+    const missList = await runDownloadsTool(host, "s1", { action: "list" }, undefined, "2:tab-b");
+    expect(JSON.parse(textOf(missList))).toMatchObject({ ok: true, count: 0 });
+
+    const missVerify = await runDownloadsTool(host, "s1", { action: "verify", id: "d-a" }, undefined, "2:tab-b");
+    expect(verify).toHaveBeenCalledWith("s1", "d-a", "2:tab-b");
+    expect(missVerify.isError).toBe(true);
+    expect(JSON.parse(textOf(missVerify))).toMatchObject({ errorCode: "DOWNLOAD_VERIFY_FAILED", reason: "not-found" });
+  });
 });

@@ -78,6 +78,12 @@ import { markSkipErrorEnvProbe, probePageEnvironment } from "./pageEnvironment";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
 import { clearSnapshotBoxes, clearSnapshotCaches, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
+import {
+  buildMockToolTargetOpts,
+  isExpectedPageDrifted,
+  resolveRunnerDialogTarget,
+  resolveRunnerPageSessionOrMismatch,
+} from "./pageTargetRouter";
 import type { PageExecutionGuard } from "./pageTools";
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { payloadDirOf, type createPayloadSpiller } from "./payloadSpill";
@@ -191,6 +197,7 @@ export interface BrowserToolRunHost {
     sessionId: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    originTabKey?: string,
   ) => Promise<PageToolResult>;
   runSelectPage: (
     sessionId: string,
@@ -470,7 +477,8 @@ async function runBrowserToolBodyDispatch(
   if (def.name === "new_page")
     return h.runNewPageScoped(sessionId, args, execution, guard);
   if (def.name === "get_capabilities") return h.runGetCapabilities(sessionId);
-  if (def.name === "downloads") return h.runDownloads(sessionId, args, signal);
+  if (def.name === "downloads")
+    return h.runDownloads(sessionId, args, signal, execution.explicitDownloadOriginTabKey);
 
   const tier = effectiveTier(def, args);
   const ref = h.refFor(sessionId);
@@ -481,10 +489,7 @@ async function runBrowserToolBodyDispatch(
     if (!targetPage || targetPage.isClosed()) {
       return approvalPageChangedText(def.name, args);
     }
-    if (
-      expectedPage &&
-      (targetPage !== expectedPage || h.pages.get(sessionId)?.activePage() !== expectedPage)
-    ) {
+    if (isExpectedPageDrifted(h.pages, sessionId, targetPage, expectedPage, execution)) {
       return approvalPageChangedText(def.name, args);
     }
     if (
@@ -515,11 +520,7 @@ async function runBrowserToolBodyDispatch(
   };
 
   if (def.name === "handle_dialog") {
-    const dialogEntry = ref.pendingDialogForPage(ref.activePage()) ?? ref.livePendingDialogs()[0];
-    const dialogTargetPage = dialogEntry?.page ?? ref.activePage();
-    const dialogPs = dialogTargetPage
-      ? ref.ensurePageSession(dialogTargetPage, h.ledger.idOf(dialogTargetPage))
-      : undefined;
+    const { page: dialogTargetPage, ps: dialogPs } = resolveRunnerDialogTarget(ref, h.ledger, execution);
     const dialogMismatch = await checkPageIdGuard(
       args.pageId,
       dialogTargetPage,
@@ -530,15 +531,22 @@ async function runBrowserToolBodyDispatch(
     return runHandleDialogTool(inputHost, sessionId, dialogPs, args);
   }
   if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {
-    return runMockTool(sessionId, ref, ref.activePage(), def.name, args, () =>
-      !stale() && h.pages.get(sessionId) === ref,
+    const mockTargetPage = execution.explicitTarget?.page ?? ref.activePage();
+    return runMockTool(
+      sessionId,
+      ref,
+      mockTargetPage,
+      def.name,
+      args,
+      () => !stale() && h.pages.get(sessionId) === ref,
+      undefined,
+      buildMockToolTargetOpts(execution, h.ledger, mockTargetPage),
     );
   }
   if (def.name === "performance_analyze_insight") {
-    const res = runPerformanceAnalyzeInsight(
-      ref.findPageSession((s) => Boolean(s.lastPerfReport)),
-      args,
-    );
+    const target = resolveRunnerPageSessionOrMismatch(ref, h.ledger, execution, (s) => Boolean(s.lastPerfReport));
+    if ("mismatchError" in target) return target.mismatchError;
+    const res = runPerformanceAnalyzeInsight(target.ps, args);
     const first = res.content[0];
     if (!res.isError && first?.type === "text") {
       return textResult(await sessionSpill(h, sessionId)("performance_analyze_insight", first.text));
@@ -546,12 +554,14 @@ async function runBrowserToolBodyDispatch(
     return res;
   }
   if (def.name === "screencast_stop") {
+    const target = resolveRunnerPageSessionOrMismatch(ref, h.ledger, execution, (s) => Boolean(s.recording));
+    if ("mismatchError" in target) return target.mismatchError;
     const admitFinalSave: SavePathAdmitter | undefined = h.admitSavePath
       ? (candidate, allowDir, requireDir) => h.admitSavePath!(sessionId, candidate, allowDir, requireDir)
       : undefined;
     return runScreencastStop(
       sessionId,
-      ref.findPageSession((s) => Boolean(s.recording)),
+      target.ps,
       args,
       uploadRealPath,
       payloadDirOf(sessionId),
@@ -562,9 +572,11 @@ async function runBrowserToolBodyDispatch(
     );
   }
   if (def.name === "performance_stop_trace") {
+    const target = resolveRunnerPageSessionOrMismatch(ref, h.ledger, execution, (s) => Boolean(s.perfTrace));
+    if ("mismatchError" in target) return target.mismatchError;
     return runPerformanceStopTrace(
       sessionId,
-      ref.findPageSession((s) => Boolean(s.perfTrace)),
+      target.ps,
       args,
       uploadRealPath,
       payloadDirOf(sessionId),
@@ -576,7 +588,11 @@ async function runBrowserToolBodyDispatch(
     );
   }
   if (def.name === "code_coverage" && args.action === "stop") {
-    const covPs = ref.findPageSession((s) => Boolean(s.coverage || s.lastCoverageLost));
+    const target = resolveRunnerPageSessionOrMismatch(ref, h.ledger, execution, (s) =>
+      Boolean(s.coverage || s.lastCoverageLost),
+    );
+    if ("mismatchError" in target) return target.mismatchError;
+    const covPs = target.ps;
     const covPage = (covPs?.coverage?.page ?? covPs?.page ?? ref.activePage()) as Page | undefined;
     const covMismatch = await checkPageIdGuard(
       args.pageId,
@@ -586,11 +602,7 @@ async function runBrowserToolBodyDispatch(
     );
     if (covMismatch) return textResult(covMismatch, true);
     if (
-      (expectedPage &&
-        (!covPage ||
-          covPage !== expectedPage ||
-          covPage.isClosed() ||
-          h.pages.get(sessionId)?.activePage() !== expectedPage)) ||
+      isExpectedPageDrifted(h.pages, sessionId, covPage, expectedPage, execution) ||
       (execution.expectedInspectOrigin !== undefined &&
         covPage &&
         originKeyOfUrl(covPage.url()) !== execution.expectedInspectOrigin)
@@ -620,7 +632,9 @@ async function runBrowserToolBodyDispatch(
   }
   const dialogOpts: InlineDialogOptions | undefined = extractInlineDialogOpts(def.name, args);
   const preDialogEntry = dialogOpts
-    ? (ref.pendingDialogForPage(ref.activePage()) ?? ref.livePendingDialogs()[0])
+    ? execution.explicitTarget
+      ? ref.pendingDialogForPage(execution.explicitTarget.page)
+      : (ref.pendingDialogForPage(ref.activePage()) ?? ref.livePendingDialogs()[0])
     : undefined;
   if (dialogOpts && preDialogEntry) {
     const pendingPageId = h.ledger.idOf(preDialogEntry.page);
@@ -635,13 +649,13 @@ async function runBrowserToolBodyDispatch(
       if (preDialogErr) return preDialogErr;
     }
   }
-  const page = await h.sessionPage(sessionId, ref, { toolName: def.name, args });
+  const page = execution.explicitTarget
+    ? execution.explicitTarget.page
+    : await h.sessionPage(sessionId, ref, { toolName: def.name, args });
   if (stale()) return staleSessionResult();
   if (
-    expectedPage &&
-    (page !== expectedPage ||
-      expectedPage.isClosed() ||
-      h.pages.get(sessionId)?.activePage() !== expectedPage)
+    (execution.explicitTarget && page.isClosed()) ||
+    isExpectedPageDrifted(h.pages, sessionId, page, expectedPage, execution)
   )
     return markSkipErrorEnvProbe(textResult(approvalPageChangedText(def.name, args), true));
   const ps = ref.ensurePageSession(page, h.ledger.idOf(page));
@@ -1767,6 +1781,7 @@ async function runBrowserToolBodyDispatch(
         args,
         () => !stale() && h.pages.get(sessionId) === ref,
         createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
+        buildMockToolTargetOpts(execution, h.ledger, page),
       );
     case "screencast_start":
       return runScreencastStart(

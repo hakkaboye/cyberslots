@@ -18,6 +18,7 @@ import {
 } from './captureDebugger';
 import { clearNetBuffers } from './netCapture';
 import { sweepNetFiles } from './recordArtifacts';
+import { canCallerAccessTab } from './webAgentGroupScope';
 import { CAPTURE_WARMUP_MAX_MS, OFF, type WebGroup, type WebTab } from './webBrowserTypes';
 import { bumpFreezeSeq } from './webFreezeFrame';
 import { pickLruVictim, shouldEvictGroup } from './webLru';
@@ -174,6 +175,54 @@ export function thawTabForNavigationImpl(h: WebTabLifecycleHost, g: WebGroup, ta
   if (tab.id === g.activeTabId) mountTabImpl(h, g, tab);
   enforceTabLruImpl(h, g);
   h.pushState(g);
+}
+
+/** 后台无抢焦解冻冻结 tab（供显式 pageId 非粘性路由调用：绝不改变 g.activeTabId / UI 活动页签）。 */
+export function thawTabInBackgroundImpl(
+  h: WebTabLifecycleHost,
+  groupSessionId: string,
+  tabId: string,
+  callerSessionId: string,
+  mountZeroBounds: (sessionId: string, tabId: string) => void,
+): boolean {
+  const g = h.groups.get(groupSessionId);
+  const tab = g?.tabs.find((t) => t.id === tabId);
+  if (!g || !tab || tab.dead || !canCallerAccessTab(g, tab, callerSessionId)) return false;
+  if (!tab.frozen) return true;
+  tab.frozen = false;
+  tab.keepAlive = true;
+  tab.status = 'ready';
+  tab.lastActiveAt = Date.now();
+  tab.view = h.buildView(g, tab, !!tab.url);
+  if (tab.id === g.activeTabId) {
+    mountTabImpl(h, g, tab);
+  } else {
+    mountZeroBounds(g.sessionId, tab.id);
+  }
+  if (tab.url) h.loadTabUrl(g, tab, tab.url);
+  enforceTabLruImpl(h, g);
+  h.pushState(g);
+  log.info('web.tab', 'tab thawed in background', { sessionId: g.sessionId, tabId: tab.id });
+  return true;
+}
+
+/** 同步设置内置页签 keepAlive 标志（供 select_page({ keepAlive }) 同步 LRU 防冻结态）。 */
+export function setTabKeepAliveImpl(
+  h: WebTabLifecycleHost,
+  groupSessionId: string,
+  tabId: string,
+  keepAlive: boolean,
+  callerSessionId: string,
+): boolean {
+  const g = h.groups.get(groupSessionId);
+  const tab = g?.tabs.find((t) => t.id === tabId);
+  if (!g || !tab || !canCallerAccessTab(g, tab, callerSessionId)) return false;
+  tab.keepAlive = keepAlive;
+  if (tab.view && !tab.view.webContents.isDestroyed()) {
+    tab.view.webContents.setBackgroundThrottling(!(tab.keepAlive || tab.owner === 'agent'));
+  }
+  h.pushState(g);
+  return true;
 }
 
 /** 切到相邻 tab（冻结/关闭活动 tab 前用）：优先右侧，其次左侧。 */

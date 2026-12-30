@@ -172,11 +172,13 @@ import {
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import {
   clearMockRoutes,
-  earlyMockToolResult,
+  listMockRoutes,
   rebindMockStateOnPageChange,
   resetMockState,
   syncSessionMockRoutesToPage,
 } from "./mockTools";
+import { routeEarlyMockTool } from "./mockEarlyRouter";
+import { prepareExplicitPageTargetImpl } from "./pageTargetRouter";
 import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
 import { PwDebugCollector } from "./pwDebugCollector";
@@ -1558,12 +1560,14 @@ export class BrowserService {
     sessionId: string,
     ref: SessionBucket,
     targetId: string,
+    opts?: { bindActiveIfEmpty?: boolean },
   ): Promise<Page | undefined> {
     return syncBuiltinPageImpl(
       this.builtinPagesHost(),
       sessionId,
       ref,
       targetId,
+      opts,
     );
   }
 
@@ -2030,7 +2034,15 @@ export class BrowserService {
             page,
           );
         },
-        earlyMockResult: earlyMockToolResult,
+        earlyMockResult: (sid, tool, ref, args) =>
+          routeEarlyMockTool(
+            { host: this.host, ledger: this.ledger, pages: this.pages },
+            sid,
+            tool,
+            ref,
+            args,
+            listMockRoutes,
+          ),
         attachErrorEnvironment: appendEnvironmentToErrorResult,
       },
     );
@@ -2051,44 +2063,40 @@ export class BrowserService {
   }
 
   /**
-   * 显式 pageId 是动作目标本身，不是“执行后再核对”的提示：在敏感探测/审批预览前
-   * 复用 select_page 的归属、stale、解冻与零抢焦绑定链。这样审批与执行看到的必是同一页。
+   * 显式 pageId 是非粘性动作目标：在敏感探测/审批预览前经 pageTargetRouter 直达目标
+   * PageRuntimeSession（支持归属、stale 墓碑、后台无抢焦解冻与下载 originTabKey 解析），
+   * 绝不修改 selectedPageId 或用户 UI 活动页签。
    */
-  private async prepareExplicitPageTarget(
+  private prepareExplicitPageTarget(
     sessionId: string,
     def: BrowserToolDef,
     args: Record<string, unknown>,
     execution: ExecutionContext,
     signal: AbortSignal,
   ): Promise<ToolResult | undefined> {
-    if (def.name === "list_pages" || def.name === "select_page" || def.name === "show_page" || def.name === "close_page" || def.name === "new_page") return undefined;
-    const schema = def.inputSchema as { properties?: Record<string, unknown> };
-    if (!schema.properties?.pageId || typeof args.pageId !== "string") return undefined;
-    const pageId = args.pageId.trim();
-    if (!pageId) return undefined;
-    const bound = this.pages.get(sessionId)?.activePage();
-    if (bound && this.ledger.idOf(bound) === pageId) return undefined;
-    return this.sessionGate.withLock(
-      sessionId,
-      async () => {
-        const ref = this.refFor(sessionId);
-        const cur = ref.activePage();
-        if (cur && this.ledger.idOf(cur) === pageId) return undefined;
-        const guard = this.pageGuard(sessionId, this.sessionGate.epochOf(sessionId), signal, execution);
-        try {
-          const selected = await this.runSelectPage(
-            sessionId,
-            { pageId },
-            guard,
-            { preserveOwnedPage: true },
-          );
-          return selected.isError ? selected : undefined;
-        } finally {
-          guard.finish?.();
-        }
+    return prepareExplicitPageTargetImpl(
+      {
+        host: this.host,
+        ledger: this.ledger,
+        pages: this.pages,
+        refFor: (sid) => this.refFor(sid),
+        watchPage: (sid, ref, page) => this.watchPage(sid, ref, page),
+        syncBuiltinPage: (sid, ref, targetId, opts) =>
+          this.syncBuiltinPage(sid, ref, targetId, opts),
+        syncSessionMocksToPage: (ref, page) => syncSessionMockRoutesToPage(ref, page),
+        settleDomQuiet: (page) => this.settleDomQuiet(page),
+        pageActionPending: (page, exceptSid) => this.pageActionPending(page, exceptSid),
+        getPageCdp: (ps, page) => this.getPageCdp(ps, page),
+        withSessionLock: (sid, fn, sig, ex) =>
+          this.sessionGate.withLock(sid, fn, sig, ex as ExecutionContext),
+        pageGuard: (sid, sig, ex) =>
+          this.pageGuard(sid, this.sessionGate.epochOf(sid), sig, ex as ExecutionContext),
       },
-      signal,
+      sessionId,
+      def,
+      args,
       execution,
+      signal,
     );
   }
 
@@ -2125,8 +2133,8 @@ export class BrowserService {
         appTakeover: this.pages.get(sessionId)?.origin === "app",
         approvalChannelAvailable: Boolean(this.target && !this.target.isDestroyed()),
       }),
-      runDownloads: (sessionId, args, signal) =>
-        runDownloadsTool(this.host as DownloadsToolHost, sessionId, args, signal),
+      runDownloads: (sessionId, args, signal, originTabKey) =>
+        runDownloadsTool(this.host as DownloadsToolHost, sessionId, args, signal, originTabKey),
       runSelectPage: (sessionId, args, guard) =>
         this.runSelectPage(sessionId, args, guard),
       runShowPage: (sessionId, args, guard) =>

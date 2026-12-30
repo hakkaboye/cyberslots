@@ -136,6 +136,7 @@ export interface MockPageRuntime {
 
 export interface ParsedMockRoute {
   ruleId?: string;
+  pageId?: string;
   scope: "page" | "session";
   waitForHit: boolean;
   timeoutMs?: number;
@@ -402,6 +403,7 @@ function parseHeaders(raw: unknown, label: string): HeaderResult {
 
 const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail"]);
 const MOCK_ROUTE_ARG_KEYS = new Set([
+  "pageId",
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
   "statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
   "scope", "waitForHit", "timeoutMs", "batch", "priority", "unmatchedPolicy",
@@ -506,10 +508,23 @@ function parseRuleId(raw: unknown, required: boolean): ParseResult<string | unde
   return { ok: true, value: raw };
 }
 
+function parseOptionalPageId(raw: unknown, toolName: string): ParseResult<string | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw !== "string" || !raw.trim()) {
+    return {
+      ok: false,
+      error: L(`${toolName} 的 pageId 需为非空字符串`, `${toolName} pageId must be a non-empty string`),
+    };
+  }
+  return { ok: true, value: raw.trim() };
+}
+
 export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<ParsedMockRoute> {
   const unknown = unknownKey(args, MOCK_ROUTE_ARG_KEYS);
   if (unknown) return { ok: false, error: L(`未知 mock_route 参数：${unknown}`, `Unknown mock_route parameter: ${unknown}`) };
   if (args.batch !== undefined) return { ok: false, error: L("batch 必须由 mock_route 批量入口解析", "batch must be parsed via mock_route batch entry") };
+  const parsedPageId = parseOptionalPageId(args.pageId, "mock_route");
+  if (!parsedPageId.ok) return parsedPageId;
   let unmatchedPolicy: MockUnmatchedPolicy | undefined;
   if (args.unmatchedPolicy !== undefined) {
     if (
@@ -530,12 +545,13 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
   if (!urlPattern) {
     if (
       unmatchedPolicy !== undefined &&
-      Object.entries(args).every(([k, v]) => k === "unmatchedPolicy" || v === undefined)
+      Object.entries(args).every(([k, v]) => k === "unmatchedPolicy" || k === "pageId" || v === undefined)
     ) {
       return {
         ok: true,
         value: {
-          scope: "session",
+          ...(parsedPageId.value ? { pageId: parsedPageId.value } : {}),
+          scope: parsedPageId.value ? "page" : "session",
           waitForHit: false,
           unmatchedPolicy,
           policyOnly: true,
@@ -630,6 +646,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
     ok: true,
     value: {
       ...(parsedRuleId.value ? { ruleId: parsedRuleId.value } : {}),
+      ...(parsedPageId.value ? { pageId: parsedPageId.value } : {}),
       scope,
       waitForHit: args.waitForHit === true,
       ...(typeof args.timeoutMs === "number" ? { timeoutMs: Math.round(args.timeoutMs) } : {}),
@@ -655,13 +672,15 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
 
 export function validateMockRouteArgs(args: Record<string, unknown>): string | undefined {
   if (args.batch !== undefined) {
-    const topLevelRuleField = Object.entries(args).find(([key, v]) => key !== "batch" && v !== undefined)?.[0];
+    const topLevelRuleField = Object.entries(args).find(([key, v]) => key !== "batch" && key !== "pageId" && v !== undefined)?.[0];
     if (topLevelRuleField) {
       return L(
         `batch 不能与顶层规则字段同时提供：${topLevelRuleField}（请将 scope / times / priority 等字段写入 batch 数组的每条规则对象内）`,
         `batch cannot be combined with top-level rule field: ${topLevelRuleField} (move scope/times/priority inside each batch rule item)`,
       );
     }
+    const topPageId = parseOptionalPageId(args.pageId, "mock_route");
+    if (!topPageId.ok) return topPageId.error;
     if (!Array.isArray(args.batch) || args.batch.length === 0 || args.batch.length > MOCK_ROUTE_LIMITS.batchMaxLength) {
       return L(`batch 必须是 1-${MOCK_ROUTE_LIMITS.batchMaxLength} 个 Mock 配置`, `batch must contain 1-${MOCK_ROUTE_LIMITS.batchMaxLength} mock configs`);
     }
@@ -671,6 +690,12 @@ export function validateMockRouteArgs(args: Record<string, unknown>): string | u
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) return L(`batch[${i}] 必须是对象`, `batch[${i}] must be an object`);
       const raw = entry as Record<string, unknown>;
       if (raw.batch !== undefined) return L(`batch[${i}] 不能嵌套 batch`, `batch[${i}] cannot nest batch`);
+      if (raw.pageId !== undefined) {
+        return L(
+          `batch[${i}] 不能单独指定 pageId（请在顶层传入 pageId）`,
+          `batch[${i}] cannot specify pageId (pass pageId at the top level)`,
+        );
+      }
       if (raw.waitForHit === true) {
         return L(
           `batch[${i}] 不支持 waitForHit（会持会话锁，请注册后单独操作）`,
@@ -700,8 +725,10 @@ export function validateMockRouteArgs(args: Record<string, unknown>): string | u
 }
 
 export function validateMockEnabledArgs(args: Record<string, unknown>): string | undefined {
-  const unknown = unknownKey(args, new Set(["ruleId", "enabled", "releasePending"]));
+  const unknown = unknownKey(args, new Set(["pageId", "ruleId", "enabled", "releasePending"]));
   if (unknown) return L(`未知 set_mock_enabled 参数：${unknown}`, `Unknown set_mock_enabled parameter: ${unknown}`);
+  const pid = parseOptionalPageId(args.pageId, "set_mock_enabled");
+  if (!pid.ok) return pid.error;
   const id = parseRuleId(args.ruleId, true);
   if (!id.ok) return id.error;
   if (args.enabled === undefined && args.releasePending !== true) return L("需要 enabled（布尔）或 releasePending=true", "Requires enabled (boolean) or releasePending=true");
@@ -712,13 +739,17 @@ export function validateMockEnabledArgs(args: Record<string, unknown>): string |
 }
 
 export function validateMockListArgs(args: Record<string, unknown>): string | undefined {
-  const unknown = unknownKey(args, new Set<string>());
-  return unknown ? L(`未知 list_mocks 参数：${unknown}`, `Unknown list_mocks parameter: ${unknown}`) : undefined;
+  const unknown = unknownKey(args, new Set(["pageId"]));
+  if (unknown) return L(`未知 list_mocks 参数：${unknown}`, `Unknown list_mocks parameter: ${unknown}`);
+  const pid = parseOptionalPageId(args.pageId, "list_mocks");
+  return pid.ok ? undefined : pid.error;
 }
 
 export function validateMockClearArgs(args: Record<string, unknown>): string | undefined {
-  const unknown = unknownKey(args, new Set(["ruleId"]));
+  const unknown = unknownKey(args, new Set(["pageId", "ruleId"]));
   if (unknown) return L(`未知 clear_mocks 参数：${unknown}`, `Unknown clear_mocks parameter: ${unknown}`);
+  const pid = parseOptionalPageId(args.pageId, "clear_mocks");
+  if (!pid.ok) return pid.error;
   const id = parseRuleId(args.ruleId, false);
   return id.ok ? undefined : id.error;
 }
@@ -806,11 +837,25 @@ function implicitMockGuardSummary(args: Record<string, unknown>): string {
     : "";
 }
 
+function formatMockScopeLabel(scope: "page" | "session", pageId?: string): string {
+  if (scope === "session") {
+    return L("（会话级 scope=session）", " (session scope)");
+  }
+  return pageId
+    ? L(`（页级 pageId=${pageId}）`, ` (page scope pageId=${pageId})`)
+    : L("（页级 scope=page）", " (page scope)");
+}
+
 export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
+  const targetPageId = typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined;
   if (Array.isArray(args.batch)) {
     const perPatternMax = args.batch.length > 5 ? 40 : 80;
+    let hasSession = false;
+    let hasPage = false;
     const details = args.batch.map((raw, index) => {
       const entry = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+      if (entry.scope === "session") hasSession = true;
+      else hasPage = true;
       if (typeof entry.unmatchedPolicy === "string" && typeof entry.urlPattern !== "string") {
         return `#${index + 1} unmatchedPolicy=${entry.unmatchedPolicy}`;
       }
@@ -818,23 +863,36 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
       const pattern = formatMockPattern(typeof entry.urlPattern === "string" ? entry.urlPattern : L("(无效规则)", "(invalid rule)"), perPatternMax);
       const hasSeqHold = Array.isArray(entry.sequence) && entry.sequence.some((s) => !!s && typeof s === "object" && (s as Record<string, unknown>).hold === true);
       const flags = [
+        entry.scope === "session" ? "session" : targetPageId ? `page:${targetPageId}` : "",
         entry.fetchReal === true ? "fetchReal" : "",
         mockRouteSetsCookieHeader(entry) ? "Set-Cookie" : "",
         entry.hold === true || hasSeqHold ? "hold" : "",
       ].filter(Boolean).join("/");
       return `#${index + 1} ${method}${pattern}${flags ? L(`（${flags}）`, ` (${flags})`) : ""}`;
     }).join(L("；", "; "));
+    const batchScopeLabel =
+      hasSession && hasPage
+        ? targetPageId
+          ? L(`（混合页级 pageId=${targetPageId}+会话级）`, ` (mixed pageId=${targetPageId}+session)`)
+          : L("（混合页级+会话级）", " (mixed page+session)")
+        : hasSession
+          ? formatMockScopeLabel("session")
+          : formatMockScopeLabel("page", targetPageId);
     return L(
-      `批量注册 ${args.batch.length} 个 Mock 规则（一次审批）：${details}${implicitMockGuardSummary(args)}`,
-      `Batch register ${args.batch.length} mock rules (single approval): ${details}${implicitMockGuardSummary(args)}`,
+      `批量注册 ${args.batch.length} 个 Mock 规则${batchScopeLabel}（一次审批）：${details}${implicitMockGuardSummary(args)}`,
+      `Batch register ${args.batch.length} mock rules${batchScopeLabel} (single approval): ${details}${implicitMockGuardSummary(args)}`,
     );
   }
   if (typeof args.unmatchedPolicy === "string" && typeof args.urlPattern !== "string") {
+    const policyScope = targetPageId
+      ? formatMockScopeLabel("page", targetPageId)
+      : formatMockScopeLabel("session");
     return L(
-      `设置 Mock 未命中防护策略：unmatchedPolicy=${args.unmatchedPolicy}`,
-      `Set mock unmatched guard: unmatchedPolicy=${args.unmatchedPolicy}`,
+      `设置 Mock 未命中防护策略${policyScope}：unmatchedPolicy=${args.unmatchedPolicy}`,
+      `Set mock unmatched guard${policyScope}: unmatchedPolicy=${args.unmatchedPolicy}`,
     );
   }
+  const singleScope = formatMockScopeLabel(args.scope === "session" ? "session" : "page", targetPageId);
   const raw = typeof args.urlPattern === "string" ? args.urlPattern : L("(无效规则)", "(invalid rule)");
   const pattern = formatMockPattern(raw);
   const method = typeof args.method === "string" ? `${args.method.toUpperCase()} ` : "";
@@ -845,14 +903,14 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
     const fails = args.sequence.filter((step) => !!step && typeof step === "object" && "fail" in step).length;
     const failText = fails > 0 ? L(`，其中 ${fails} 步为失败`, `, ${fails} fail step(s)`) : "";
     return L(
-      `拦截 ${method}${pattern} → ${args.sequence.length} 步响应${failText}${real}${implicitMockGuardSummary(args)}`,
-      `Mock ${method}${pattern} -> ${args.sequence.length} sequence steps${failText}${real}${implicitMockGuardSummary(args)}`,
+      `拦截 ${method}${pattern}${singleScope} → ${args.sequence.length} 步响应${failText}${real}${implicitMockGuardSummary(args)}`,
+      `Mock ${method}${pattern}${singleScope} -> ${args.sequence.length} sequence steps${failText}${real}${implicitMockGuardSummary(args)}`,
     );
   }
   if (typeof args.fail === "string") {
     return L(
-      `拦截 ${method}${pattern} → 失败 ${args.fail}${implicitMockGuardSummary(args)}`,
-      `Mock ${method}${pattern} -> fail ${args.fail}${implicitMockGuardSummary(args)}`,
+      `拦截 ${method}${pattern}${singleScope} → 失败 ${args.fail}${implicitMockGuardSummary(args)}`,
+      `Mock ${method}${pattern}${singleScope} -> fail ${args.fail}${implicitMockGuardSummary(args)}`,
     );
   }
   const headerEntries = args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
@@ -885,8 +943,8 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
     ? L(`，延迟 ${args.delayMs}ms`, `, delay ${args.delayMs}ms`)
     : "";
   return L(
-    `拦截 ${method}${pattern} → ${status}（body ${bodyChars}${scriptable}${headers}${delay}${real}）${implicitMockGuardSummary(args)}`,
-    `Mock ${method}${pattern} -> ${status} (body ${bodyChars}${scriptable}${headers}${delay}${real})${implicitMockGuardSummary(args)}`,
+    `拦截 ${method}${pattern}${singleScope} → ${status}（body ${bodyChars}${scriptable}${headers}${delay}${real}）${implicitMockGuardSummary(args)}`,
+    `Mock ${method}${pattern}${singleScope} -> ${status} (body ${bodyChars}${scriptable}${headers}${delay}${real})${implicitMockGuardSummary(args)}`,
   );
 }
 

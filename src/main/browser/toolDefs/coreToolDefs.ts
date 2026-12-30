@@ -573,6 +573,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     inputSchema: {
       type: "object",
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         target: { type: "string", enum: ["console", "network", "all"] },
       },
     },
@@ -658,6 +659,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
       type: "object",
       properties: {
         pageId: { type: "string" },
+        keepAlive: { type: "boolean" },
       },
       required: ["pageId"],
     },
@@ -670,6 +672,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
       type: "object",
       additionalProperties: false,
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         ruleId: { type: "string", maxLength: MOCK_ROUTE_LIMITS.ruleIdMaxChars },
         urlPattern: {
           type: "string",
@@ -722,7 +725,13 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "list_mocks",
     tier: "read",
     description: "List active mock rules.",
-    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        pageId: PAGE_ID_GUARD_PROP,
+      },
+    },
   },
   {
     name: "set_mock_enabled",
@@ -732,6 +741,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
       type: "object",
       additionalProperties: false,
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         ruleId: { type: "string" },
         enabled: { type: "boolean" },
         releasePending: { type: "boolean" },
@@ -747,6 +757,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
       type: "object",
       additionalProperties: false,
       properties: {
+        pageId: PAGE_ID_GUARD_PROP,
         ruleId: { type: "string" },
       },
     },

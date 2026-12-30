@@ -88,6 +88,41 @@ export function hasInlineDialogAction(args: Record<string, unknown>): boolean {
   return args.dialogAction === "accept" || args.dialogAction === "dismiss";
 }
 
+function attachThawNoticeToResult(
+  result: PageToolResult,
+  thaw: { wasThawed: boolean; initScriptReplayed?: boolean; replayPartialNote?: string },
+): PageToolResult {
+  if (!thaw.wasThawed || result.isError) return result;
+  const firstIdx = result.content.findIndex((item) => item.type === "text");
+  if (firstIdx < 0) return result;
+  const first = result.content[firstIdx]!;
+  if (first.type !== "text") return result;
+  const trimmed = first.text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const nextObj: Record<string, unknown> = {
+          ...(parsed as Record<string, unknown>),
+          thawed: true,
+          statePreserved: false,
+          ...(thaw.initScriptReplayed ? { initScriptReplayed: true } : {}),
+          ...(thaw.replayPartialNote ? { replayPartialNote: thaw.replayPartialNote.trim() } : {}),
+        };
+        const content = result.content.slice();
+        content[firstIdx] = { ...first, text: JSON.stringify(nextObj) };
+        return { ...result, content };
+      }
+    } catch {
+      /* fallback to plain text suffix */
+    }
+  }
+  const suffix = ` [thawed=true, statePreserved=false${thaw.initScriptReplayed ? ", initScriptReplayed=true" : ""}]${thaw.replayPartialNote ?? ""}`;
+  const content = result.content.slice();
+  content[firstIdx] = { ...first, text: `${first.text}${suffix}` };
+  return { ...result, content };
+}
+
 /**
  * 浏览器工具统一响应累加器：
  * - `appendText` / `setImage` 组装内容段；
@@ -101,6 +136,7 @@ export class BrowserToolResponse {
   private evidenceDiff?: ActionEvidenceDiff;
   private isWrite = false;
   private diagnostics?: ErrorEnvelopeDiagnostics;
+  private thawNotice?: { wasThawed: boolean; initScriptReplayed?: boolean; replayPartialNote?: string };
   private skipEnvProbeFlag = false;
 
   private constructor(
@@ -177,6 +213,13 @@ export class BrowserToolResponse {
     return this;
   }
 
+  withThawNotice(
+    thaw: { wasThawed: boolean; initScriptReplayed?: boolean; replayPartialNote?: string } | undefined,
+  ): this {
+    if (thaw?.wasThawed) this.thawNotice = thaw;
+    return this;
+  }
+
   skipEnvProbe(skip = true): this {
     this.skipEnvProbeFlag = skip;
     return this;
@@ -189,6 +232,9 @@ export class BrowserToolResponse {
 
     if (this.isError && this.diagnostics) {
       result = attachDiagnosticsToErrorEnvelope(result, this.diagnostics);
+    }
+    if (!this.isError && this.thawNotice) {
+      result = attachThawNoticeToResult(result, this.thawNotice);
     }
     if (!this.isError) {
       result = appendEvidenceDeltaToResult(result, this.evidenceDiff, this.isWrite);

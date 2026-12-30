@@ -212,6 +212,7 @@ export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       filePath: { type: "string" },
       format: {
         type: "string",
@@ -252,6 +253,7 @@ export const PERFORMANCE_STOP_TRACE_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       filePath: { type: "string" },
       saveRawTrace: {
         type: "boolean",
@@ -268,6 +270,7 @@ export const PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       section: {
         type: "string",
         enum: [...PERF_ANALYZE_SECTIONS],
@@ -450,6 +453,7 @@ export const DOWNLOADS_TOOL_DEF: BrowserToolDef = {
   inputSchema: {
     type: "object",
     properties: {
+      pageId: PAGE_ID_GUARD_PROP,
       action: { type: "string", enum: ["list", "wait", "verify"] },
       id: { type: "string" },
       timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },

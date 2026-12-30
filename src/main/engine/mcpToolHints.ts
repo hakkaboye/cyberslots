@@ -60,8 +60,8 @@ function formatToolAnchor(server: string, tool: string, style: McpHintNamingStyl
 
 function browserViewportHint(): string {
   return L(
-    `【内置浏览器视口说明】内置浏览器模式默认在 1920×1080 后台 agent 标签页执行网页打开、可视化检查与响应式测试（受管独立 Chrome 模式默认 1280×800）；首次未绑定后台页时可直接调用 snapshot 读取用户当前在侧栏打开的页面，已绑定 agent 标签页后各工具粘滞当前目标页，需切换页面时请先用 list_pages 查看再用 select_page 显式切换。`,
-    `[Built-in browser viewport] In built-in browser mode, web navigation, visual checks, and responsive tests run in a 1920×1080 background agent tab by default (managed standalone Chrome defaults to 1280×800); before an agent tab is bound you can call snapshot directly to inspect the page currently open in the user's sidebar tab, whereas once bound tools stick to the current target tab — use list_pages followed by select_page to switch explicitly.`,
+    `【内置浏览器视口说明】内置浏览器模式默认在 1920×1080 后台 agent 标签页执行网页打开、可视化检查与响应式测试（受管独立 Chrome 模式默认 1280×800）；首次未绑定后台页时可直接调用 snapshot 读取用户当前在侧栏打开的页面，已绑定 agent 标签页后省略 pageId 默认操作当前选中页，传显式 pageId 直达目标页（非粘性，无需先 select_page）；需更改默认活动页时可用 list_pages 后调用 select_page。`,
+    `[Built-in browser viewport] In built-in browser mode, web navigation, visual checks, and responsive tests run in a 1920×1080 background agent tab by default (managed standalone Chrome defaults to 1280×800); before an agent tab is bound you can call snapshot directly to inspect the page currently open in the user's sidebar tab; once bound, omitting pageId targets the selected tab while passing an explicit pageId routes directly to that tab without calling select_page first (non-sticky); use list_pages and select_page only when changing the default selected tab.`,
   );
 }
 

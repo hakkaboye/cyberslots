@@ -45,6 +45,8 @@ export interface DownloadRecord {
   wcId: number;
   /** 仅 agent 页签下载持有：创建者会话 id（派生会话与宿主组 sessionId 不同）。 */
   agentOwnerSessionId?: string;
+  /** 仅 agent 页签下载持有：发起页签稳定身份键 `${epoch}:${tabId}`（主进程私有不可变，投影与回执永不外泄）。 */
+  originTabKey?: string;
 }
 
 /** 已结束（不再变化，可回收 / 可移除）。 */
@@ -91,6 +93,7 @@ export class WebDownloadStore {
     wcId: number;
     startedAt: number;
     agentOwnerSessionId?: string;
+    originTabKey?: string;
   }): DownloadRecord {
     const rec: DownloadRecord = {
       id: `dl-${(++this.seq).toString(36)}-${input.startedAt.toString(36)}`,
@@ -107,6 +110,7 @@ export class WebDownloadStore {
       unread: false,
       wcId: input.wcId,
       ...(input.agentOwnerSessionId ? { agentOwnerSessionId: input.agentOwnerSessionId } : {}),
+      ...(input.originTabKey ? { originTabKey: input.originTabKey } : {}),
     };
     this.items.push(rec);
     this.trim();
@@ -123,7 +127,7 @@ export class WebDownloadStore {
   }
 
   /** 增量更新（进度 / 状态流转 / 可续传标记）。返回更新后的记录。 */
-  patch(id: string, patch: Partial<Omit<DownloadRecord, 'id' | 'sessionId' | 'agentOwnerSessionId'>>): DownloadRecord | undefined {
+  patch(id: string, patch: Partial<Omit<DownloadRecord, 'id' | 'sessionId' | 'agentOwnerSessionId' | 'originTabKey'>>): DownloadRecord | undefined {
     const rec = this.get(id);
     if (!rec) return undefined;
     Object.assign(rec, patch);

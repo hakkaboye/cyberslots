@@ -86,7 +86,10 @@ export class WebDownloadHost {
       wcId: wc && !wc.isDestroyed() ? wc.id : 0,
       startedAt: Date.now(),
       ...(dlHit?.tab.owner === 'agent'
-        ? { agentOwnerSessionId: tabOwnerSessionId(dlHit.g, dlHit.tab) }
+        ? {
+            agentOwnerSessionId: tabOwnerSessionId(dlHit.g, dlHit.tab),
+            originTabKey: `${dlHit.g.epoch}:${dlHit.tab.id}`,
+          }
         : {}),
     });
     this.liveDownloads.set(rec.id, item);
@@ -180,14 +183,14 @@ export class WebDownloadHost {
     return this.downloads.list(sessionId).map((r) => this.downloads.toView(r));
   }
 
-  /** Agent 专用：只读调用方自己 agent 页签产生的下载，不带绝对路径/wcId。 */
-  agentDownloadSnapshot(sessionId: string): Promise<AgentDownloadSnapshotItem[]> {
-    return this.agentDownloads.snapshot(sessionId);
+  /** Agent 专用：只读调用方自己 agent 页签产生的下载，不带绝对路径/wcId/originTabKey。 */
+  agentDownloadSnapshot(sessionId: string, originTabKey?: string): Promise<AgentDownloadSnapshotItem[]> {
+    return this.agentDownloads.snapshot(sessionId, originTabKey);
   }
 
   /** Agent 专用：仅 completed 且安全落盘时流式计算 SHA-256。 */
-  agentDownloadVerify(sessionId: string, id: string): Promise<AgentDownloadVerifyResult> {
-    return this.agentDownloads.verify(sessionId, id);
+  agentDownloadVerify(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult> {
+    return this.agentDownloads.verify(sessionId, id, originTabKey);
   }
 
   /** 打开下载抽屉 = 已读（清零工具条徽标未读计数）。 */

@@ -6,6 +6,7 @@ import { log } from "../log/logger";
 import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
+import { buildPageMismatchError, buildTargetIdentity } from "./actionTargetEcho";
 import { hostOf } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
 import {
@@ -1015,6 +1016,15 @@ export async function runMockTool(
         true,
       );
     }
+    if (opts?.explicitPageTarget && page && hit.ownerScope === "page" && hit.entry.page !== page) {
+      return textResult(
+        buildPageMismatchError(
+          opts.targetPageId ?? String(args.pageId ?? ""),
+          buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+        ),
+        true,
+      );
+    }
     const { entry } = hit;
     if (typeof args.enabled === "boolean") entry.enabled = args.enabled;
     const releasedPending =
@@ -1036,6 +1046,18 @@ export async function runMockTool(
     );
   }
   if (tool === "clear_mocks") {
+    if (typeof args.ruleId === "string" && opts?.explicitPageTarget && page) {
+      const hit = bucket.findMockEntry(args.ruleId);
+      if (hit && hit.ownerScope === "page" && hit.entry.page !== page) {
+        return textResult(
+          buildPageMismatchError(
+            opts.targetPageId ?? String(args.pageId ?? ""),
+            buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+          ),
+          true,
+        );
+      }
+    }
     const clearPage = !args.ruleId && opts?.explicitPageTarget ? page : undefined;
     const targetSessions = clearPage
       ? [bucket.sessionFor(clearPage)].filter((s): s is PageRuntimeSession => Boolean(s))
@@ -1463,6 +1485,7 @@ async function runMockBatchTool(
         completed,
         failed: 0,
         unattempted: 0,
+        ...(opts?.explicitPageTarget && ps.pageId ? { pageId: ps.pageId } : {}),
         unmatchedPolicy: policyReceipt.policy,
         unmatchedPolicySource: policyReceipt.source,
         ruleIds: registeredRuleIds,

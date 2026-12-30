@@ -55,6 +55,21 @@ function hostnameOfUrl(rawUrl: string): string {
   }
 }
 
+/** 显式 pageId 的纯只读页解析（直查 PageLedger，绝不回退 activePage）。 */
+function resolveExplicitProbePage(
+  host: ProbePageHost,
+  sessionId: string,
+  args?: Record<string, unknown>,
+): { explicit: false } | { explicit: true; page: Page | undefined } {
+  const raw = typeof args?.pageId === "string" ? args.pageId.trim() : "";
+  if (!raw) return { explicit: false };
+  const rec = host.ledger.get(raw);
+  if (!rec) return { explicit: true, page: undefined };
+  if (rec.owner !== undefined && rec.owner !== sessionId) return { explicit: true, page: undefined };
+  if (host.ledger.staleReason(raw)) return { explicit: true, page: undefined };
+  return { explicit: true, page: livePageOf(rec.page as Page) };
+}
+
 function planProbeBuiltin(
   host: ProbePageHost,
   sessionId: string,
@@ -108,6 +123,8 @@ export async function resolveProbePage(
   toolName?: string,
   args?: Record<string, unknown>,
 ): Promise<Page | undefined> {
+  const explicit = resolveExplicitProbePage(host, sessionId, args);
+  if (explicit.explicit) return explicit.page;
   const builtin = planProbeBuiltin(host, sessionId, toolName, args);
   if (builtin) {
     const { ref, live, legacyUnboundLive, plan } = builtin;
@@ -159,6 +176,30 @@ export async function probeInspectContext(
 ): Promise<InspectContextSnapshot> {
   try {
     const ref = host.pages.get(sessionId);
+    const explicit = resolveExplicitProbePage(host, sessionId, args);
+    if (explicit.explicit) {
+      const page = explicit.page;
+      if (!page) return { host: "", origin: "", hadPage: false };
+      const url = page.url();
+      const meta = ref?.builtinPageMeta.get(page);
+      const target: BuiltinTargetIdentity | undefined = meta
+        ? {
+            epoch: meta.epoch,
+            tabId: meta.tabId,
+            targetId: meta.targetId,
+            owner: meta.owner,
+            url,
+            origin: originKeyOfUrl(url),
+          }
+        : undefined;
+      return {
+        page,
+        host: hostnameOfUrl(url),
+        origin: originKeyOfUrl(url),
+        hadPage: true,
+        ...(target ? { builtinTargetId: target.targetId, builtinTarget: target } : {}),
+      };
+    }
     if (toolName === "code_coverage" && args?.action === "stop") {
       const covPage = livePageOf(ref?.activePageSession()?.coverage?.page ?? ref?.activePage());
       if (!covPage) return { host: "", origin: "", hadPage: false };
@@ -281,9 +322,12 @@ export async function probeActionSensitive(
   args: Record<string, unknown>,
 ): Promise<boolean> {
   const ref = host.pages.get(sessionId);
-  const activePs = ref?.activePageSession();
+  const explicit = resolveExplicitProbePage(host, sessionId, args);
+  const targetPs = explicit.explicit
+    ? (explicit.page ? ref?.sessionFor(explicit.page) : undefined)
+    : ref?.activePageSession();
   if (def.name === "fill") {
-    if (typeof args.uid === "number" && activePs?.sensitiveUids.has(args.uid))
+    if (typeof args.uid === "number" && targetPs?.sensitiveUids.has(args.uid))
       return true;
     if (
       typeof args.selector === "string" &&
@@ -296,7 +340,7 @@ export async function probeActionSensitive(
     for (const field of args.fields as Array<Record<string, unknown>>) {
       if (
         typeof field?.uid === "number" &&
-        activePs?.sensitiveUids.has(field.uid)
+        targetPs?.sensitiveUids.has(field.uid)
       )
         return true;
       if (

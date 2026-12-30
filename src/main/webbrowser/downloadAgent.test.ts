@@ -118,6 +118,7 @@ function downloadHostFixture(): {
   } as unknown as WebTab;
   const group = {
     sessionId: 'host',
+    epoch: 7,
     tabs: [tab],
     popupGuests: new Set(),
     popup: null,
@@ -168,9 +169,23 @@ describe('WebDownloadHost Agent 归属接线', () => {
     expect(projected.redactedUrl).not.toContain('supersecret');
     expect(projected.redactedUrl).not.toContain('alice');
     expect(projected.redactedUrl).not.toContain('private');
-    for (const key of ['savePath', 'wcId', 'agentOwnerSessionId']) {
+    for (const key of ['savePath', 'wcId', 'agentOwnerSessionId', 'originTabKey']) {
       expect(projected).not.toHaveProperty(key);
     }
+
+    // originTabKey 页身份精准过滤：匹配放行，失配 fail-closed 返回空/not-found
+    await expect(host.agentDownloadSnapshot('child-a', '7:tab-child-a')).resolves.toHaveLength(1);
+    await expect(host.agentDownloadSnapshot('child-a', '7:tab-other')).resolves.toEqual([]);
+    await expect(host.agentDownloadVerify('child-a', projected.id, '7:tab-child-a')).resolves.toMatchObject({
+      ok: true,
+      id: projected.id,
+      sizeMatch: true,
+    });
+    await expect(host.agentDownloadVerify('child-a', projected.id, '7:tab-other')).resolves.toEqual({
+      ok: false,
+      id: projected.id,
+      reason: 'not-found',
+    });
 
     await expect(host.agentDownloadVerify('child-a', projected.id)).resolves.toEqual({
       ok: true,

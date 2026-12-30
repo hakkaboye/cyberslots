@@ -515,9 +515,11 @@ export async function syncBuiltinPageImpl(
   sessionId: string,
   ref: SessionBucket,
   targetId: string,
+  opts?: { bindActiveIfEmpty?: boolean },
 ): Promise<Page | undefined> {
   const host = h.host;
   if (!isBuiltinHost(host)) return undefined;
+  const bindActiveIfEmpty = opts?.bindActiveIfEmpty !== false;
   await syncBuiltinPagesImpl(h, sessionId, ref);
   const byId = new Map(
     [...ref.builtinPageMeta.entries()].map(([p, m]) => [m.targetId, p]),
@@ -525,7 +527,7 @@ export async function syncBuiltinPageImpl(
   const existing = byId.get(targetId);
   if (existing && !existing.isClosed()) {
     const curActive = ref.activePage();
-    if (!curActive || curActive.isClosed())
+    if (bindActiveIfEmpty && (!curActive || curActive.isClosed()))
       h.setBuiltinActionPage(sessionId, ref, existing);
     await syncSessionMockRoutesToPage(ref, existing);
     await replayPersistedInitScriptForPage(h, ref, existing);
@@ -555,7 +557,7 @@ export async function syncBuiltinPageImpl(
     if (page) {
       adoptBuiltinPageImpl(h, sessionId, ref, page, targetId);
       const curActive = ref.activePage();
-      if (!curActive || curActive.isClosed())
+      if (bindActiveIfEmpty && (!curActive || curActive.isClosed()))
         h.setBuiltinActionPage(sessionId, ref, page);
       await syncSessionMockRoutesToPage(ref, page);
       await replayPersistedInitScriptForPage(h, ref, page);

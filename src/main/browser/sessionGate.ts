@@ -12,6 +12,7 @@ import type { ActionEvidenceDiff } from "./actionDeltaHeader";
 import type { ActionScope, ActionScopeOutcome } from "./actionScope";
 import type { SavePathDeps } from "./artifactBroker";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
+import type { ExplicitPageTarget } from "./pageTargetRouter";
 import type { BrowserToolDef } from "./toolDefs";
 import { actionAbortedError } from "./toolResult";
 import {
@@ -48,6 +49,9 @@ export interface ActionPhase {
   networkOriginFilter?: { expectedOrigin: string; whitelist?: readonly string[] };
   saveAdmitDeps?: SavePathDeps;
   saveIsolatedRoot?: string;
+  explicitTarget?: ExplicitPageTarget;
+  explicitDownloadOriginTabKey?: string;
+  explicitPageId?: string;
 }
 
 export type ExecutionContext = ActionPhase;

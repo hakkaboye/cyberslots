@@ -87,6 +87,7 @@ describe('mcpToolHints 文案组装', () => {
     const ocBrowser = renderMcpServerInstructions('browser', 'opencode_single_underscore');
     expect(ocBrowser).toContain('cyberslots-browser_navigate_page');
     expect(ocBrowser).toContain('【内置浏览器视口说明】');
+    expect(ocBrowser).toContain('显式 pageId 直达目标页');
     expect(ocBrowser).not.toContain('mcp__cyberslots-browser__navigate_page');
 
     const ocAgents = renderMcpServerInstructions('agents', 'opencode_single_underscore');

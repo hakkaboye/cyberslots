@@ -97,22 +97,34 @@ function sameIdentity(a: Stats, b: Stats): boolean {
 export class WebAgentDownloadReader {
   constructor(private readonly env: AgentDownloadReaderEnv) {}
 
-  private ownedRecord(ownerSessionId: string, id: string): DownloadRecord | undefined {
+  private ownedRecord(
+    ownerSessionId: string,
+    id: string,
+    originTabKey?: string,
+  ): DownloadRecord | undefined {
     const rec = this.env.store.get(id);
     if (!rec || rec.agentOwnerSessionId !== ownerSessionId) return undefined;
     if (rec.sessionId !== this.env.resolveGroupSessionId(ownerSessionId)) return undefined;
+    if (originTabKey !== undefined && rec.originTabKey !== originTabKey) return undefined;
     return rec;
   }
 
-  private ownedRecords(ownerSessionId: string): DownloadRecord[] {
+  private ownedRecords(ownerSessionId: string, originTabKey?: string): DownloadRecord[] {
     const groupSessionId = this.env.resolveGroupSessionId(ownerSessionId);
     return this.env.store
       .list(groupSessionId)
-      .filter((rec) => rec.agentOwnerSessionId === ownerSessionId);
+      .filter(
+        (rec) =>
+          rec.agentOwnerSessionId === ownerSessionId &&
+          (originTabKey === undefined || rec.originTabKey === originTabKey),
+      );
   }
 
-  async snapshot(ownerSessionId: string): Promise<AgentDownloadSnapshotItem[]> {
-    return Promise.all(this.ownedRecords(ownerSessionId).map(async (rec): Promise<AgentDownloadSnapshotItem> => {
+  async snapshot(
+    ownerSessionId: string,
+    originTabKey?: string,
+  ): Promise<AgentDownloadSnapshotItem[]> {
+    return Promise.all(this.ownedRecords(ownerSessionId, originTabKey).map(async (rec): Promise<AgentDownloadSnapshotItem> => {
       const base = {
         id: rec.id,
         name: rec.filename,
@@ -137,8 +149,12 @@ export class WebAgentDownloadReader {
     }));
   }
 
-  async verify(ownerSessionId: string, id: string): Promise<AgentDownloadVerifyResult> {
-    const rec = this.ownedRecord(ownerSessionId, id);
+  async verify(
+    ownerSessionId: string,
+    id: string,
+    originTabKey?: string,
+  ): Promise<AgentDownloadVerifyResult> {
+    const rec = this.ownedRecord(ownerSessionId, id, originTabKey);
     // 未知 id 与其他会话/用户页签的 id 同形拒绝，避免把下载记录存在性变成跨会话探针。
     if (!rec) return { ok: false, id, reason: 'not-found' };
     if (rec.state !== 'completed') {

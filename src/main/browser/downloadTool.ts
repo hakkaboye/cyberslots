@@ -11,8 +11,15 @@ export { DOWNLOADS_TOOL_DEF } from "./toolDefs";
 export { validateDownloadsArgs } from "./toolArgSpecs/inspectArgs";
 
 export interface DownloadsToolHost {
-  agentDownloadSnapshot?: (sessionId: string) => Promise<AgentDownloadSnapshotItem[]>;
-  agentDownloadVerify?: (sessionId: string, id: string) => Promise<AgentDownloadVerifyResult>;
+  agentDownloadSnapshot?: (
+    sessionId: string,
+    originTabKey?: string,
+  ) => Promise<AgentDownloadSnapshotItem[]>;
+  agentDownloadVerify?: (
+    sessionId: string,
+    id: string,
+    originTabKey?: string,
+  ) => Promise<AgentDownloadVerifyResult>;
 }
 
 function json(value: unknown, isError = false): PageToolResult {
@@ -43,12 +50,16 @@ export async function runDownloadsTool(
   sessionId: string,
   args: Record<string, unknown>,
   signal?: AbortSignal,
+  originTabKey?: string,
 ): Promise<PageToolResult> {
   const action = args.action;
   if (action === "verify") {
     if (!host.agentDownloadVerify) return unsupported();
     const id = String(args.id ?? "").trim();
-    const verification = await host.agentDownloadVerify(sessionId, id);
+    const verification =
+      originTabKey !== undefined
+        ? await host.agentDownloadVerify(sessionId, id, originTabKey)
+        : await host.agentDownloadVerify(sessionId, id);
     if (!verification.ok) {
       return errorEnvelopeResult({
         errorCode: "DOWNLOAD_VERIFY_FAILED",
@@ -72,7 +83,10 @@ export async function runDownloadsTool(
   if (!host.agentDownloadSnapshot) return unsupported();
   if (action === "list") {
     // 必须保留 host 作为接收者（BuiltinBrowserHost 为 class 实例，拆方法会丢 this）
-    const downloads = await host.agentDownloadSnapshot(sessionId);
+    const downloads =
+      originTabKey !== undefined
+        ? await host.agentDownloadSnapshot(sessionId, originTabKey)
+        : await host.agentDownloadSnapshot(sessionId);
     return json({ ok: true, count: downloads.length, downloads });
   }
   const id = String(args.id ?? "").trim();
@@ -89,7 +103,10 @@ export async function runDownloadsTool(
         extra: { id },
       });
     }
-    const downloads = await host.agentDownloadSnapshot(sessionId);
+    const downloads =
+      originTabKey !== undefined
+        ? await host.agentDownloadSnapshot(sessionId, originTabKey)
+        : await host.agentDownloadSnapshot(sessionId);
     const item = downloads.find((entry) => entry.id === id);
     if (!item) {
       return errorEnvelopeResult({

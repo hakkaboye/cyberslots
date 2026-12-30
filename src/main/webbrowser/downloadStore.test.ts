@@ -145,12 +145,26 @@ describe('环形回收', () => {
 });
 
 describe('投影（隐私红线）', () => {
-  it('toView 不含落盘路径与发起方 webContents', () => {
+  it('toView 不含落盘路径、发起方 webContents 与 originTabKey', () => {
     const store = new WebDownloadStore();
-    const id = seed(store);
-    const view = store.toView(store.get(id)!);
+    const rec = store.add({
+      sessionId: SID,
+      filename: 'a.zip',
+      host: 'example.com',
+      url: 'https://example.com/a.zip',
+      savePath: join(DIR, 'a.zip'),
+      totalBytes: 100,
+      wcId: 7,
+      startedAt: 1000,
+      agentOwnerSessionId: 'child-1',
+      originTabKey: '3:tab-9',
+    });
+    expect(rec.originTabKey).toBe('3:tab-9');
+    const view = store.toView(rec);
     expect(Object.keys(view)).not.toContain('savePath');
     expect(Object.keys(view)).not.toContain('wcId');
-    expect(view).toMatchObject({ id, filename: 'a.zip', host: 'example.com', state: 'progressing' });
+    expect(Object.keys(view)).not.toContain('originTabKey');
+    expect(Object.keys(view)).not.toContain('agentOwnerSessionId');
+    expect(view).toMatchObject({ id: rec.id, filename: 'a.zip', host: 'example.com', state: 'progressing' });
   });
 });

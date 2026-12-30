@@ -46,6 +46,7 @@ import {
 } from "./pageListTool";
 import { clearSnapshotCaches, setPinnedPageViewport } from "./pageRuntime";
 import { replayPageRuntimeOnRebuild } from "./pageReplay";
+import { pageBusyText, pageStaleText, pageUnavailableText } from "./pageTargetRouter";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
 import { staleSessionResult as staleResult, textResult, type PageToolResult } from "./toolResult";
@@ -105,6 +106,7 @@ export interface PageToolHost {
     sessionId: string,
     ref: SessionBucket,
     targetId: string,
+    opts?: { bindActiveIfEmpty?: boolean },
   ): Promise<Page | undefined>;
   settleDomQuiet(page: Page): Promise<void>;
   pageActionPending(page: Page, exceptSessionId?: string): boolean;
@@ -179,50 +181,6 @@ async function cleanupIsolatedPage(ref: SessionBucket, page: Page): Promise<void
   }
 }
 
-/** 页面不可用统一文案（不存在 / 他人页同一出口，不泄漏对方 sessionId，I7）。 */
-function pageUnavailableText(pageId: string): string {
-  return JSON.stringify({
-    ok: false,
-    errorCode: "PAGE_UNAVAILABLE",
-    pageId,
-    lifecycleState: "unavailable",
-    statePreserved: false,
-    error: L(
-      `pageId=${pageId} 不可用（不存在或不属于本会话），请重新 list_pages`,
-      `pageId=${pageId} is unavailable (does not exist or does not belong to this session); call list_pages again`,
-    ),
-  });
-}
-
-/** 本会话已失效页文案（stale 原因与墓碑时间戳来自账本；跨会话 stale 在 resolvePage 已归入不可用）。 */
-function pageStaleText(
-  pageId: string,
-  reason: string,
-  tombstone?: { freezeReason?: string; recycledAt?: number },
-): string {
-  return JSON.stringify({
-    ok: false,
-    errorCode: "PAGE_STALE",
-    pageId,
-    lifecycleState: "closed-or-recycled",
-    statePreserved: false,
-    reason,
-    ...(tombstone?.freezeReason ? { freezeReason: tombstone.freezeReason } : {}),
-    ...(tombstone?.recycledAt ? { recycledAt: tombstone.recycledAt } : {}),
-    error: L(
-      `pageId=${pageId} 已失效（${reason}），请重新 list_pages`,
-      `pageId=${pageId} is stale (${reason}); call list_pages again`,
-    ),
-  });
-}
-
-function pageBusyText(pageId: string): string {
-  return L(
-    `pageId=${pageId} 的上一动作仍未终态，暂不可认领或切换`,
-    `Previous action on pageId=${pageId} is still in flight; cannot claim or switch yet`,
-  );
-}
-
 /**
  * select_page：把某会话的活动页切换到 list_pages 给出的 pageId（接续用户半截
  * 任务）。切换后该页保持账本里的 ownsPage —— releaseSession 只关本会话自建页。
@@ -261,6 +219,20 @@ export async function runSelectPage(
     if (selectedOwner === "user") {
       ref.userTabExplicit = true;
     }
+    let keepAliveNote = "";
+    if (typeof args.keepAlive === "boolean" && rec.builtin) {
+      const tabKey = `${rec.builtin.epoch}:${rec.builtin.tabId}`;
+      if (args.keepAlive) {
+        (ref.keepAliveTabs ??= new Set()).add(tabKey);
+        keepAliveNote = " [keepAlive=true]";
+      } else {
+        ref.keepAliveTabs?.delete(tabKey);
+        keepAliveNote = " [keepAlive=false]";
+      }
+      if (isBuiltinHost(host.host)) {
+        host.host.agentSetTabKeepAlive?.(sessionId, rec.builtin.tabId, args.keepAlive);
+      }
+    }
     let initScriptReplayed = false;
     let replayPartialNote = "";
     if (wasThawed && rec.builtin) {
@@ -297,6 +269,7 @@ export async function runSelectPage(
         BUDGET.confirmMaxChars,
         mainLang(),
       ) +
+        keepAliveNote +
         thawNote +
         replayPartialNote +
         mockNote +
@@ -1136,8 +1109,8 @@ function revalidateOwnedPage(
   if (!rec || rec.owner !== sessionId || rec.page !== page)
     return pageUnavailableText(pageId);
   const stale = host.ledger.staleReason(pageId);
-  if (stale) return pageStaleText(pageId, stale);
-  if (page.isClosed()) return pageStaleText(pageId, L("页面已关闭", "Page closed"));
+  if (stale) return pageStaleText(pageId, stale, host.ledger.staleMeta(pageId));
+  if (page.isClosed()) return pageStaleText(pageId, L("页面已关闭", "Page closed"), host.ledger.staleMeta(pageId));
   return undefined;
 }
 

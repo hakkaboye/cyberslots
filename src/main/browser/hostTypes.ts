@@ -106,6 +106,10 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   agentLastKnownViewport?(sessionId: string): { width: number; height: number } | null;
   /** 激活并切至指定 tab（builtin 前台切页；agent 调用传 focus:false 避免抢占窗口焦点）。 */
   agentActivateTab?(sessionId: string, tabId: string, opts?: { focus?: boolean }): { ok: boolean; visible: boolean; popped: boolean };
+  /** 后台静默解冻冻结 tab（供非粘性显式 pageId 路由使用，绝不改变 UI 活动页签）。 */
+  agentThawTab?(sessionId: string, tabId: string): boolean;
+  /** 同步设置内置标签页 keepAlive（供 select_page({ keepAlive }) 同步 LRU 防冻结态）。 */
+  agentSetTabKeepAlive?(sessionId: string, tabId: string, keepAlive: boolean): boolean;
   /** 读取该标签页最近一次内置浏览器截图的结构化诊断摘要（无 URL/DOM/密文）。 */
   agentCaptureDiagnostics?(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
   /** 读取当前会话标签页配额及最近一次新建失败原因（tab-limit / view-unavailable / init-failed）。 */
@@ -113,8 +117,8 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 同步读取指定 `(epoch, tabId)` 的归一化证据投影（供 actionEvidence 基线/后置比对，D8）。 */
   agentEvidenceProjection?(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined;
   /** 当前调用方 agent 页签的下载只读投影与完整性校验；非 builtin 或无可查记录时不提供。 */
-  agentDownloadSnapshot?(sessionId: string): Promise<AgentDownloadSnapshotItem[]>;
-  agentDownloadVerify?(sessionId: string, id: string): Promise<AgentDownloadVerifyResult>;
+  agentDownloadSnapshot?(sessionId: string, originTabKey?: string): Promise<AgentDownloadSnapshotItem[]>;
+  agentDownloadVerify?(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult>;
   /** 该会话活动 tab 的物理 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  宿主 surface 可能不可用：会话页解析据此选可见页或带虚拟视口的后台 agent 页。 */
   agentViewReady(sessionId: string): boolean;

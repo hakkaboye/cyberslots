@@ -181,12 +181,12 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   }
 
   /** 当前调用方 agent 页签的下载只读投影（绝对路径不出主进程）。 */
-  agentDownloadSnapshot(sessionId: string) {
-    return this.webBrowser?.agentDownloadSnapshot(sessionId) ?? Promise.resolve([]);
+  agentDownloadSnapshot(sessionId: string, originTabKey?: string) {
+    return this.webBrowser?.agentDownloadSnapshot(sessionId, originTabKey) ?? Promise.resolve([]);
   }
 
-  agentDownloadVerify(sessionId: string, id: string) {
-    return this.webBrowser?.agentDownloadVerify(sessionId, id) ?? Promise.resolve({ ok: false as const, id, reason: 'not-found' as const });
+  agentDownloadVerify(sessionId: string, id: string, originTabKey?: string) {
+    return this.webBrowser?.agentDownloadVerify(sessionId, id, originTabKey) ?? Promise.resolve({ ok: false as const, id, reason: 'not-found' as const });
   }
 
   /** 后台 agent tab 保活降级：未挂载 WCV 挂到零 bounds 视口区。 */
@@ -213,6 +213,18 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   /** 激活内置浏览器中的指定标签页。 */
   agentActivateTab(sessionId: string, tabId: string, opts?: { focus?: boolean }): { ok: boolean; visible: boolean; popped: boolean } {
     return this.webBrowser?.agentActivateTab(sessionId, tabId, opts) ?? { ok: false, visible: false, popped: false };
+  }
+
+  /** 后台静默解冻冻结标签页（不改用户 UI 活动页签）。 */
+  agentThawTab(sessionId: string, tabId: string): boolean {
+    const ok = this.webBrowser?.agentThawTab(sessionId, tabId) ?? false;
+    if (ok) this.bridge?.notifyTargetsChanged();
+    return ok;
+  }
+
+  /** 同步设置内置标签页 keepAlive。 */
+  agentSetTabKeepAlive(sessionId: string, tabId: string, keepAlive: boolean): boolean {
+    return this.webBrowser?.agentSetTabKeepAlive(sessionId, tabId, keepAlive) ?? false;
   }
 
   /** 读取该标签页最近一次截图的结构化诊断摘要。 */

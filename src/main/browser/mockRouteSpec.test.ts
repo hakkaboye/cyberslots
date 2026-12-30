@@ -556,4 +556,54 @@ describe("隐式未命中写保护的审批披露", () => {
     expect(mockRouteGateReason(args)).toContain("最终 unmatchedPolicy=block-api");
     expect(mockRouteGateReason(args)).not.toContain("隐式 block-writes");
   });
+
+  it("Step 2.2: 4 个 Mock 校验器支持非空 pageId，policyOnly+pageId 落页级，batch 顶层允 pageId 但禁 batch[i].pageId", () => {
+    // 1. policyOnly + pageId => scope:"page" 且保留 pageId
+    const policyOnlyPage = parseMockRouteArgs({ pageId: "p1-1", unmatchedPolicy: "block-api" });
+    expect(policyOnlyPage.ok).toBe(true);
+    if (policyOnlyPage.ok) {
+      expect(policyOnlyPage.value.policyOnly).toBe(true);
+      expect(policyOnlyPage.value.scope).toBe("page");
+      expect(policyOnlyPage.value.pageId).toBe("p1-1");
+    }
+    const policyOnlySession = parseMockRouteArgs({ unmatchedPolicy: "block-api" });
+    expect(policyOnlySession.ok).toBe(true);
+    if (policyOnlySession.ok) {
+      expect(policyOnlySession.value.policyOnly).toBe(true);
+      expect(policyOnlySession.value.scope).toBe("session");
+      expect(policyOnlySession.value.pageId).toBeUndefined();
+    }
+
+    // 2. batch 顶层允 pageId，但 batch[i].pageId 拒绝，其他顶层字段仍拒绝
+    expect(
+      validateMockRouteArgs({ pageId: "p1-2", batch: [{ urlPattern: "/api/a" }, { urlPattern: "/api/b", scope: "session" }] }),
+    ).toBeUndefined();
+    expect(
+      validateMockRouteArgs({ pageId: "  ", batch: [{ urlPattern: "/api/a" }] }),
+    ).toContain("pageId");
+    expect(
+      validateMockRouteArgs({ batch: [{ urlPattern: "/api/a", pageId: "p1-2" }] }),
+    ).toContain("pageId");
+    expect(
+      validateMockRouteArgs({ pageId: "p1-2", scope: "page", batch: [{ urlPattern: "/api/a" }] }),
+    ).toContain("scope");
+
+    // 3. list_mocks / set_mock_enabled / clear_mocks 均允许并校验非空 pageId
+    expect(validateMockListArgs({ pageId: "p1-1" })).toBeUndefined();
+    expect(validateMockListArgs({ pageId: "" })).toContain("pageId");
+    expect(validateMockEnabledArgs({ pageId: "p1-1", ruleId: "r1", enabled: false })).toBeUndefined();
+    expect(validateMockEnabledArgs({ pageId: 123, ruleId: "r1", enabled: false })).toContain("pageId");
+    expect(validateMockClearArgs({ pageId: "p1-1" })).toBeUndefined();
+    expect(validateMockClearArgs({ pageId: "p1-1", ruleId: "r1" })).toBeUndefined();
+    expect(validateMockClearArgs({ pageId: "   " })).toContain("pageId");
+
+    // 4. summarizeMockRouteArgs 明示页级（含 pageId）与会话级归属
+    expect(summarizeMockRouteArgs({ pageId: "p1-9", urlPattern: "/api/x" })).toContain("p1-9");
+    expect(summarizeMockRouteArgs({ urlPattern: "/api/x", scope: "session" })).toContain("scope=session");
+    expect(summarizeMockRouteArgs({ pageId: "p1-9", unmatchedPolicy: "passthrough" })).toContain("p1-9");
+    expect(summarizeMockRouteArgs({ unmatchedPolicy: "passthrough" })).toContain("scope=session");
+    expect(
+      summarizeMockRouteArgs({ pageId: "p1-9", batch: [{ urlPattern: "/a" }, { urlPattern: "/b", scope: "session" }] }),
+    ).toContain("p1-9");
+  });
 });
