@@ -78,6 +78,14 @@ interface SelectBase {
   searchPlaceholder?: string;
   /** items 模式：空结果文案（调用方注入，桌面用 `t('ocNoMatch')`）。 */
   emptyText?: string;
+  /** items 模式：分组头右侧是否展示条目计数（默认 true）。 */
+  showGroupCounts?: boolean;
+  /** 静谧触发态：静止态隐藏右侧下拉箭头，hover/focus/展开时浮现（不占布局跳动）。 */
+  quiet?: boolean;
+  /** 自定义触发区主内容（如 ModelPillLabel / 分组采纳策略占位），不传则沿用 triggerText。 */
+  triggerContent?: ReactNode;
+  /** 触发文本右对齐（如思考深度列）。 */
+  alignRight?: boolean;
 }
 
 /** 两种互斥模式：`children`（<option> 子节点，既有全部调用）或 `items`
@@ -139,6 +147,10 @@ export function Select(props: SelectProps): JSX.Element {
     searchable,
     searchPlaceholder,
     emptyText,
+    showGroupCounts = true,
+    quiet = false,
+    triggerContent,
+    alignRight = false,
   } = props;
   const items = props.items;
   const children = props.children;
@@ -429,16 +441,33 @@ export function Select(props: SelectProps): JSX.Element {
           else openMenu();
         }}
         onKeyDown={onKeyDown}
-        className={`flex items-center gap-1.5 text-left ${className}`}
+        className={`group/sel flex items-center gap-1 ${alignRight ? 'justify-end text-right' : 'text-left'} ${className}`}
       >
-        {itemsMode ? (
+        {triggerContent !== undefined ? (
+          itemsMode ? (
+            <Tip content={triggerText} onlyOverflow>
+              <span className={`min-w-0 ${alignRight ? '' : 'flex-1'} truncate`}>{triggerContent}</span>
+            </Tip>
+          ) : (
+            <span className={`min-w-0 ${alignRight ? '' : 'flex-1'} truncate`}>{triggerContent}</span>
+          )
+        ) : itemsMode ? (
           <Tip content={triggerText} onlyOverflow>
-            <span className="min-w-0 flex-1 truncate">{triggerText}</span>
+            <span className={`min-w-0 ${alignRight ? '' : 'flex-1'} truncate`}>{triggerText}</span>
           </Tip>
         ) : (
-          <span className="min-w-0 flex-1 truncate">{triggerText}</span>
+          <span className={`min-w-0 ${alignRight ? '' : 'flex-1'} truncate`}>{triggerText}</span>
         )}
-        <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+        <ChevronDown
+          size={11}
+          className={`shrink-0 self-center text-ink-faint transition-opacity ${
+            quiet
+              ? open
+                ? 'opacity-80'
+                : 'opacity-0 group-hover/sel:opacity-75 group-hover/row:opacity-45 group-focus-visible/sel:opacity-80'
+              : ''
+          }`}
+        />
       </button>
       {menuOpen && portalTarget &&
         createPortal(
@@ -515,6 +544,7 @@ export function Select(props: SelectProps): JSX.Element {
                       <ModelList
                         items={filtered}
                         showGroups={itemsMultiProvider}
+                        showGroupCounts={showGroupCounts}
                         current={value}
                         onPick={commit}
                         emptyText={emptyText}

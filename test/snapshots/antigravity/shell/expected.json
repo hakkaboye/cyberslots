@@ -142,10 +142,6 @@
       "type": "modes.update"
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -181,28 +177,40 @@
       "type": "modes.update"
     },
     {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
       "size": 1048576,
       "type": "usage.update",
       "used": 0
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
-      "count": 30,
+      "count": 33,
       "type": "commands.update"
     },
     {
       "patch": {
-        "title": "<text:length=36>"
+        "title": "<text:length=22>"
       },
       "type": "session.meta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20371
+      "used": 20514
+    },
+    {
+      "command": "<text:length=18>",
+      "status": "in_progress",
+      "toolKind": "execute",
+      "toolName": "<text:length=18>",
+      "turnId": 1,
+      "type": "tool.upsert"
     },
     {
       "command": "<text:length=18>",
@@ -260,19 +268,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=7><text:length=30>",
+      "text": "<text:length=37>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20439
+      "used": 20584
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 20439
+      "used": 20584
     },
     {
       "backgroundPending": false,
@@ -285,18 +293,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 36260,
+            "cachedInputTokens": 36649,
             "calls": 2,
-            "inputTokens": 40645,
-            "outputTokens": 165
+            "inputTokens": 40928,
+            "outputTokens": 170
           }
         ],
-        "cachedInputTokens": 36260,
+        "cachedInputTokens": 36649,
         "contextMax": 1048576,
-        "contextUsed": 20439,
-        "inputTokens": 40645,
-        "outputTokens": 165,
-        "totalTokens": 40810
+        "contextUsed": 20584,
+        "inputTokens": 40928,
+        "outputTokens": 170,
+        "totalTokens": 41098
       }
     },
     {
@@ -327,7 +335,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=7><text:length=30>",
+      "text": "<text:length=37>",
       "turnId": 1
     },
     {
@@ -343,18 +351,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 36260,
+            "cachedInputTokens": 36649,
             "calls": 2,
-            "inputTokens": 40645,
-            "outputTokens": 165
+            "inputTokens": 40928,
+            "outputTokens": 170
           }
         ],
-        "cachedInputTokens": 36260,
+        "cachedInputTokens": 36649,
         "contextMax": 1048576,
-        "contextUsed": 20439,
-        "inputTokens": 40645,
-        "outputTokens": 165,
-        "totalTokens": 40810
+        "contextUsed": 20584,
+        "inputTokens": 40928,
+        "outputTokens": 170,
+        "totalTokens": 41098
       }
     }
   ],
@@ -381,7 +389,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=7><text:length=30>",
+      "text": "<text:length=37>",
       "turnId": 1
     },
     {
@@ -478,27 +486,26 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 21,
-        "proc:out": 7
+        "proc:in": 20,
+        "proc:out": 6
       },
       "in": {
-        "result": 6,
+        "result": 5,
         "session/request_permission": 1,
         "session/update": 14
       },
       "out": {
         "initialize": 1,
         "result": 1,
-        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 28
+      "total": 26
     },
     "replayed": {
-      "frames": 21,
+      "frames": 20,
       "inbound": 7,
       "unmatched": []
     }

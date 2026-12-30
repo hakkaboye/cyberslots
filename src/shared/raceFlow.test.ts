@@ -209,7 +209,8 @@ describe('raceResultReport · deliveryKind × auditStatus 正交徽标与汇报�
     expect(badges.deliveryBadgeKind).toBe('delivered');
 
     const reportZh = buildRaceResultReport({ prompt: '审计当前改动', ...delivery }, 'zh');
-    expect(reportZh).toContain('【审修结果】');
+    expect(reportZh.startsWith('以下是刚完成的审计结果，请阅读了解：')).toBe(true);
+    expect(reportZh).toContain('【审计结果】');
     expect(reportZh).toContain('全部边界已验证通过。');
     expect(reportZh).not.toContain('undefined');
     expect(reportZh).not.toContain('v0');

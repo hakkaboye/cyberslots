@@ -383,8 +383,8 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     renderSetup();
     await flush();
     clickButtonByText('完整对话脉络');
-    const label = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('携带本对话上下文'))!;
-    const editor = label.closest('div.rounded-xl') as HTMLElement;
+    const toggleBtn = document.querySelector('button[aria-label="携带本对话上下文"]')!;
+    const editor = toggleBtn.closest('.border-t') as HTMLElement;
     click(editor.querySelector('button[aria-label="展开 / 收起"]')!);
     click([...editor.querySelectorAll('button')].find((b) => b.textContent === '不要动 X 模块')!);
     typeInto(editor.querySelectorAll('textarea')[0]!, '上一场编辑');
@@ -393,8 +393,8 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     act(() => useRaceStore.getState().closeSetup());
     act(() => useRaceStore.setState({ setupOpen: true }));
     await flush();
-    const label2 = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('携带本对话上下文'))!;
-    const editor2 = label2.closest('div.rounded-xl') as HTMLElement;
+    const toggleBtn2 = document.querySelector('button[aria-label="携带本对话上下文"]')!;
+    const editor2 = toggleBtn2.closest('.border-t') as HTMLElement;
     click(editor2.querySelector('button[aria-label="展开 / 收起"]')!);
     expect(editor2.textContent).toContain('不要动 X 模块');
     expect(editor2.textContent).not.toContain('上一场编辑');
@@ -405,9 +405,8 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     useRichMessages();
     renderSetup();
     await flush();
-    const label = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('携带本对话上下文'))!;
-    expect(label).toBeTruthy();
-    const cb = label.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    const cb = document.querySelector('button[aria-label="携带本对话上下文"]') as HTMLButtonElement;
+    expect(cb).toBeTruthy();
     act(() => cb.click());
     typePrompt('把 X 改成 Y');
     await act(async () => {
@@ -462,13 +461,13 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     renderSetup();
     await flush();
     clickButtonByText('完整对话脉络');
-    const label = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('携带本对话上下文'))!;
-    const editor = label.closest('div.rounded-xl') as HTMLElement;
+    const toggleBtn = document.querySelector('button[aria-label="携带本对话上下文"]')!;
+    const editor = toggleBtn.closest('.border-t') as HTMLElement;
     expect(editor).toBeTruthy();
     click(editor.querySelector('button[aria-label="展开 / 收起"]')!);
     click([...editor.querySelectorAll('button')].find((b) => b.textContent === '不要动 X 模块')!);
     typeInto(editor.querySelectorAll('textarea')[0]!, '用户改过的要求');
-    click(editor.querySelectorAll('input[type="checkbox"]')[1]!);
+    click(editor.querySelectorAll('input[type="checkbox"]')[0]!);
     click([...editor.querySelectorAll('button')].find((b) => b.textContent?.includes('含助手分析'))!);
     expect(editor.textContent).toContain('不带本轮助手分析（点按恢复）');
     act(() =>
@@ -484,13 +483,13 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
       }),
     );
     await flush();
-    const label2 = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('携带本对话上下文'))!;
-    const editor2 = label2.closest('div.rounded-xl') as HTMLElement;
+    const toggleBtn2 = document.querySelector('button[aria-label="携带本对话上下文"]')!;
+    const editor2 = toggleBtn2.closest('.border-t') as HTMLElement;
     expect(editor2.textContent).toContain('用户改过的要求');
-    expect(editor2.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[1]!.checked).toBe(false);
+    expect(editor2.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')[0]!.checked).toBe(false);
     expect(editor2.textContent).toContain('不带本轮助手分析（点按恢复）');
     // 恢复勾选与助手开关后发令：载荷必须使用合并后的编辑文本与最新助手素材。
-    click(editor2.querySelectorAll('input[type="checkbox"]')[1]!);
+    click(editor2.querySelectorAll('input[type="checkbox"]')[0]!);
     click([...editor2.querySelectorAll('button')].find((b) => b.textContent?.includes('不带本轮助手分析'))!);
     typePrompt('把 X 改成 Y');
     await act(async () => {
@@ -556,17 +555,19 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(document.body.textContent).not.toContain('工作目录：');
     const repairBudget = document.querySelector('[role="spinbutton"][aria-label="最大修复轮次"]')!;
     const auditorCount = document.querySelector('[role="radiogroup"][aria-label="审计人数"]')!;
-    const secondaryControls = repairBudget.closest('[data-race-setup-secondary-controls]');
-    expect(secondaryControls).not.toBeNull();
-    expect(auditorCount.closest('[data-race-setup-secondary-controls]')).toBe(secondaryControls);
-    expect(secondaryControls?.className).toContain('ml-auto');
+    const buildAuditSection = repairBudget.closest('section')!;
+    expect(buildAuditSection).not.toBeNull();
+    expect(auditorCount.closest('[data-race-setup-secondary-controls]')).not.toBeNull();
+    expect(buildAuditSection.contains(auditorCount)).toBe(true);
     const modeHints = [
       ['full', '多模型规划 → 互驳融合 → 执行 → 独立审计与修复'],
       ['plan_only', '只做方案规划、交叉反驳与裁判定稿，不改动工作区文件'],
       ['build_audit', '直接按已定方案交由执行者实施，并由独立审计把关与修复'],
       ['audit_repair', '直接审计当前工作区改动，发现问题后由执行者定向修复'],
     ] as const;
-    for (const [, hint] of modeHints) {
+    // 左栏只展示当前激活模式的一行副标，其余模式仅存于各自 hover Tip。
+    expect(document.body.textContent).toContain(modeHints[0][1]);
+    for (const [, hint] of modeHints.slice(1)) {
       expect(document.body.textContent).not.toContain(hint);
     }
 
@@ -595,6 +596,11 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     const footer = fireButton().parentElement!;
     expect(footer.querySelector('.lucide-paperclip')).toBeNull();
     expect(footer.querySelector('[data-testid="prompt-picker-trigger"]')).toBeNull();
+    // 发令按钮不再渲染 Ctrl↵ / ⌘↵ 快捷键文字徽标
+    expect(fireButton().textContent).not.toMatch(/Ctrl|⌘|↵/);
+    // 输入框具备清晰边界且单列布局
+    expect(promptInput.parentElement?.className).toContain('border-line');
+    expect(promptInput.parentElement?.className).toContain('bg-bg-input');
 
     click(promptTrigger!);
     await flush();
@@ -618,20 +624,14 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(roller?.getAttribute('aria-valuenow')).toBe('6');
     expect(roller?.getAttribute('aria-valuemin')).toBe('2');
     expect(roller?.getAttribute('aria-valuemax')).toBe('10');
-    const options = Array.from(roller?.querySelectorAll('button') ?? []);
-    expect(options.map((button) => button.textContent?.trim())).toEqual(
-      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
-    );
-
-    click(options[3]!);
+    expect(roller?.querySelector('[data-stepper-value]')?.textContent).toBe('6 轮');
+    click(roller?.querySelector('[data-stepper-dec]') as HTMLElement);
     expect(roller?.getAttribute('aria-valuenow')).toBe('5');
     await act(async () => {
       roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
     });
     expect(roller?.getAttribute('aria-valuenow')).toBe('10');
-    await act(async () => {
-      roller?.dispatchEvent(new WheelEvent('wheel', { deltaY: 50, bubbles: true, cancelable: true }));
-    });
+    click(roller?.querySelector('[data-stepper-dec]') as HTMLElement);
     expect(roller?.getAttribute('aria-valuenow')).toBe('9');
 
     typePrompt('修复轮次测试');
@@ -644,6 +644,24 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
 
   it('P1-3 & P2-4：禁用选手 C 时失效策略提示重新选择并阻断发令（零静默回退），并克隆恢复 designateComment', async () => {
     const latestPayload = (): Record<string, unknown> | undefined => raceCreatePayload;
+    const pickStrategy = async (label: string): Promise<void> => {
+      const trigger = document.querySelector('button[aria-label="预置采纳策略"]') as HTMLButtonElement;
+      expect(trigger).toBeTruthy();
+      act(() => trigger.click());
+      await flush();
+      const opt = [...document.body.querySelectorAll('[role="option"]')].find((el) => el.textContent?.trim() === label) as HTMLElement | undefined;
+      expect(opt, `策略选项 ${label} 应存在`).toBeDefined();
+      act(() => opt!.click());
+      await flush();
+    };
+    const assertNoStrategyOption = async (label: string): Promise<void> => {
+      const trigger = document.querySelector('button[aria-label="预置采纳策略"]') as HTMLButtonElement;
+      act(() => trigger.click());
+      await flush();
+      expect([...document.body.querySelectorAll('[role="option"]')].some((el) => el.textContent?.trim() === label)).toBe(false);
+      act(() => trigger.click());
+      await flush();
+    };
     // 1. 默认设置禁用选手 C 但残留 adoptC：提示重新选择且发令禁用，手动选「采纳 A」后正常提交
     useChatStore.setState({
       settings: {
@@ -659,14 +677,11 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     renderSetup();
     await flush();
 
-    expect(document.body.textContent).not.toContain('采纳 C');
+    await assertNoStrategyOption('采纳 C');
     expect(document.body.textContent).toContain('请重新选择策略');
     typePrompt('默认收敛测试');
     expect(fireButton().disabled).toBe(true);
-    const adoptABtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
-    expect(adoptABtn).toBeDefined();
-    act(() => adoptABtn!.click());
-    await flush();
+    await pickStrategy('采纳 A');
     expect(fireButton().disabled).toBe(false);
     await act(async () => {
       fireButton().click();
@@ -705,19 +720,18 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(commentBox?.value).toBe('保留边界校验');
     expect(document.body.textContent).toContain('以 C 为准');
 
-    const racerCLabel = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('选手 C'));
-    const racerCCheckbox = racerCLabel?.querySelector('input[type="checkbox"]') as HTMLInputElement | undefined;
-    expect(racerCCheckbox?.checked).toBe(true);
-    act(() => racerCCheckbox!.click());
+    const racerCToggle = [...document.querySelectorAll('button')].find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('启用第三选手'),
+    ) as HTMLButtonElement | undefined;
+    expect(racerCToggle).toBeTruthy();
+    act(() => racerCToggle!.click());
     await flush();
 
-    expect(document.body.textContent).not.toContain('以 C 为准');
+    await assertNoStrategyOption('以 C 为准，结合其余');
     expect(document.body.textContent).toContain('请重新选择策略');
     typePrompt('关闭 C 需重选测试');
     expect(fireButton().disabled).toBe(true);
-    const adoptABtn2 = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
-    act(() => adoptABtn2!.click());
-    await flush();
+    await pickStrategy('采纳 A');
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));
@@ -750,9 +764,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     typePrompt('克隆已禁用 C 需重选测试');
     expect(document.body.textContent).toContain('请重新选择策略');
     expect(fireButton().disabled).toBe(true);
-    const adoptABtn3 = [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === '采纳 A');
-    act(() => adoptABtn3!.click());
-    await flush();
+    await pickStrategy('采纳 A');
     await act(async () => {
       fireButton().click();
       await new Promise((r) => setTimeout(r, 30));

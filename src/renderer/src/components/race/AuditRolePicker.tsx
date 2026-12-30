@@ -14,6 +14,10 @@ export interface AuditRolePickerProps {
   presets: readonly ResolvedAuditRolePreset[];
   disabledPresetIds?: readonly string[];
   disabled?: boolean;
+  /** 单行角色列直显态（无冗余「审计 1/2/3」标签，中性主墨色 + 静止态淡出箭头）。 */
+  inlineRole?: boolean;
+  /** 当同时选了同名预设时附加区分序号（如 `综合审计 #1`）。 */
+  displayName?: string;
   onChange: (presetId: string) => void;
   ariaLabel?: string;
 }
@@ -23,19 +27,29 @@ export default function AuditRolePicker({
   presets,
   disabledPresetIds,
   disabled = false,
+  inlineRole = false,
+  displayName,
   onChange,
   ariaLabel,
 }: AuditRolePickerProps): JSX.Element {
   const t = useT();
   const disabledSet = disabledPresetIds?.length ? new Set(disabledPresetIds) : null;
+  const currentPreset = presets.find((p) => p.id === value);
+  const shownText = displayName ?? currentPreset?.name ?? value;
 
   return (
     <Select
       value={value}
       disabled={disabled}
+      quiet={inlineRole}
       aria-label={ariaLabel ?? t('raceAuditRolePickerTitle')}
+      triggerContent={inlineRole ? <span className="truncate">{shownText}</span> : undefined}
       onChange={onChange}
-      className="max-w-full rounded px-0.5 py-0.5 text-[11px] leading-tight text-ink-faint outline-none transition hover:bg-bg-hover/70 hover:text-ink focus:text-ink disabled:opacity-50"
+      className={
+        inlineRole
+          ? 'min-w-0 max-w-full rounded-md px-1 py-0.5 text-[12px] font-medium leading-tight text-ink outline-none transition-colors hover:bg-bg-hover focus-visible:ring-1 focus-visible:ring-accent/40 disabled:opacity-50'
+          : 'max-w-full rounded px-0.5 py-0.5 text-[11px] leading-tight text-ink-faint outline-none transition hover:bg-bg-hover/70 hover:text-ink focus:text-ink disabled:opacity-50'
+      }
     >
       {presets.map((preset) => {
         const isDupDisabled = Boolean(disabledSet?.has(preset.id) && preset.id !== value);

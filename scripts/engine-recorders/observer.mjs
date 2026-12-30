@@ -68,6 +68,12 @@ function resolveAnswerTiming(scenario, options) {
 }
 
 /**
+ * 延迟落盘引擎白名单：`start()` 按契约 604 只回已落盘的会话锚点，未落盘时由适配器
+ * 在会话文件真正建好那一刻补发 `session.meta`；录制器据此兜底取 resume 锚点。
+ */
+const DELAYED_PERSISTENCE_ENGINES = new Set(['pi', 'omp']);
+
+/**
  * 场景观察器：三引擎共用的事件断言台账 + 自动作答。
  * 只消费公开 EngineEvent；自动作答只调公开 `answerPermission`，不碰适配器私有态。
  */
@@ -78,11 +84,15 @@ export function createScenarioObserver(scenario, engine, options = {}) {
   /**
    * 是否接受 `session.meta.patch.engineSessionId` 作为会话锚点兜底。
    *
-   * 只有**延迟落盘**引擎需要：pi 的 CLI 到首条消息才创建 `.jsonl`，`start()` 按纪律
-   * 不暴露未落盘的 id，锚点只能从随后那条 `session.meta` 补丁取。无差别放开会让
-   * 其它引擎「`start()` 该回 id 却回归成空串」的故障被这条兜底掩盖，故按引擎白名单。
+   * 只有**延迟落盘**引擎需要：CLI 到首条助手消息才真正写出 `.jsonl`，`start()` 按契约 604
+   * 不得暴露未落盘的 id，锚点只能从随后那条 `session.meta` 补丁取。
+   *   · `pi`：CLI 到首条消息才创建 `.jsonl`；
+   *   · `omp`：19.x 的 `#shouldHaveSessionFile` 同样延后到首条助手消息落盘（19.8.11 与
+   *     19.8.15 真机探针一致：`start()` 回空串、回合内补发 `session.meta`）。
+   * 无差别放开会让其它引擎「`start()` 该回 id 却回归成空串」的故障被这条兜底掩盖，
+   * 故按引擎白名单。
    */
-  const allowMetaSessionId = engine === 'pi';
+  const allowMetaSessionId = typeof engine === 'string' && DELAYED_PERSISTENCE_ENGINES.has(engine);
   const report = {
     scenario,
     started: 0,
@@ -342,7 +352,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       typeof event.patch?.engineSessionId === 'string' &&
       event.patch.engineSessionId
     ) {
-      // 延迟落盘引擎（pi）在 `.jsonl` 真正建好那一刻只发 `session.meta` 补丁；
+      // 延迟落盘引擎（pi / omp）在 `.jsonl` 真正建好那一刻只发 `session.meta` 补丁；
       // 没有这条，resume 录制永远拿不到可续接的 id，白烧一轮 token 才报错。
       report.engineSessionId = event.patch.engineSessionId;
     }

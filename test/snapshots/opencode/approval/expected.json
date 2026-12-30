@@ -5,14 +5,19 @@
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=113>",
+    "text": "<text:length=81>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=1>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
+    "toolCallId": "call_6e1d5db418744ce98d994ab5",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -24,7 +29,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=21>",
-    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
+    "toolCallId": "call_6e1d5db418744ce98d994ab5",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -50,7 +55,7 @@
         "optionId": "reject"
       }
     ],
-    "requestId": "per_2a2db823a001whC62cl2YCONaH",
+    "requestId": "per_2c1f815f0001VcsLnea6uJu5CY",
     "title": "shell",
     "turnId": 1,
     "type": "permission.request"
@@ -66,7 +71,7 @@
     },
     "status": "completed",
     "title": "<text:length=21>",
-    "toolCallId": "call_a9e4c18caa6c4ef8b48cac40",
+    "toolCallId": "call_6e1d5db418744ce98d994ab5",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -75,22 +80,17 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 15089
+    "used": 15092
   },
   {
-    "text": "<text:length=22>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=4>",
+    "text": "<text:length=26>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 15121
+    "used": 15124
   },
   {
     "backgroundPending": false,
@@ -100,11 +100,11 @@
     "usage": {
       "apiCalls": 2,
       "cachedInputTokens": 17152,
-      "contextUsed": 15121,
-      "inputTokens": 30120,
-      "outputTokens": 90,
-      "totalTokens": 30210,
-      "untimedOutputTokens": 90
+      "contextUsed": 15124,
+      "inputTokens": 30132,
+      "outputTokens": 84,
+      "totalTokens": 30216,
+      "untimedOutputTokens": 84
     }
   }
 ]

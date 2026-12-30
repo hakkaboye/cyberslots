@@ -140,19 +140,22 @@ export function buildRaceResultDeliveryFromGroup(
   };
 }
 
-/** 首行固定语（中英各一）—— 既是汇报开头，也是**语言自识别**的判据。 */
+/** 首行固定语（中英各一，含审计专用版）—— 既是汇报开头，也是**语言自识别**的判据。 */
 const REPORT_HEAD_ZH = '以下是刚完成的方案赛马结果，请阅读了解，后续我会就方案提问：';
 const REPORT_HEAD_EN =
   'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.';
+const REPORT_HEAD_AUDIT_ZH = '以下是刚完成的审计结果，请阅读了解：';
+const REPORT_HEAD_AUDIT_EN =
+  'The following is the result of a just-completed audit. Please read and understand it:';
 
 /** 交付段起始标签（中英各自独立，rewrite 同时兼容历史遗留标签）。 */
 const DELIVERY_MARK_ZH = '【执行结果】';
 const DELIVERY_MARK_EN = '[Execution Result] ';
 
-/** 从正文自识别语言（首行固定语判定）；非本模块产出的文本返回 undefined。 */
+/** 从正文自识别语言（首行固定语判定，兼容历史前缀）；非本模块产出的文本返回 undefined。 */
 export function detectRaceResultReportLang(text: string): RaceResultReportLang | undefined {
-  if (text.startsWith(REPORT_HEAD_ZH)) return 'zh';
-  if (text.startsWith(REPORT_HEAD_EN)) return 'en';
+  if (text.startsWith(REPORT_HEAD_ZH) || text.startsWith(REPORT_HEAD_AUDIT_ZH)) return 'zh';
+  if (text.startsWith(REPORT_HEAD_EN) || text.startsWith(REPORT_HEAD_AUDIT_EN)) return 'en';
   return undefined;
 }
 
@@ -256,15 +259,23 @@ export function buildRaceResultReport(r: RaceResultReportInput, lang: RaceResult
   const isEn = lang === 'en';
   const planBody = r.finalPlan?.trim();
   const auditBody = !planBody ? r.auditSummary?.trim() : undefined;
+  const isAuditReport = r.deliveryKind === 'audit' || (!planBody && Boolean(auditBody));
+  const head = isAuditReport
+    ? isEn
+      ? REPORT_HEAD_AUDIT_EN
+      : REPORT_HEAD_AUDIT_ZH
+    : isEn
+      ? REPORT_HEAD_EN
+      : REPORT_HEAD_ZH;
   const parts: string[] = [
-    isEn ? REPORT_HEAD_EN : REPORT_HEAD_ZH,
+    head,
     '',
     `${isEn ? '[Task]' : '【任务】'}\n${r.prompt}`,
   ];
   if (planBody) {
     parts.push('', `${isEn ? `[Final Plan v${r.version}]` : `【最终方案 v${r.version}】`}\n${r.finalPlan}`);
   } else if (auditBody) {
-    parts.push('', `${isEn ? '[Audit & Repair Summary]' : '【审修结果】'}\n${auditBody}`);
+    parts.push('', `${isEn ? '[Audit Summary]' : '【审计结果】'}\n${auditBody}`);
   }
   parts.push('', `${isEn ? DELIVERY_MARK_EN : DELIVERY_MARK_ZH}${raceResultDeliveryLine(r, lang)}`);
   if (isRaceResultOverridden(r)) {

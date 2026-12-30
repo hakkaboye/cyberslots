@@ -30,6 +30,7 @@ import {
 import { useT, type MobileMsgKey } from '../i18n';
 import { MOBILE_Z_CLASS } from '../layers/zIndex';
 import { Segmented } from './Segmented';
+import { Toggle } from './SettingRow';
 
 /** 非正式要求的原因标签（normal 不展示）。 */
 const SEED_KIND_KEY: Record<Exclude<RaceSeedItemKind, 'normal'>, MobileMsgKey> = {
@@ -111,12 +112,20 @@ export default function MobileContextSeedEditor({
   };
 
   return (
-    <div className="mt-3 rounded-xl" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
-      <div className="flex items-center gap-2 px-3 py-2">
-        <label className="flex items-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-          <input type="checkbox" checked={enabled} onChange={(e) => onToggleEnabled(e.target.checked)} />
+    <div className="mt-3 rounded-2xl bg-bg-panel/75">
+      <div className="flex items-center gap-2.5 px-3 py-2.5">
+        <Toggle
+          checked={enabled}
+          ariaLabel={t('raceWithContext')}
+          onChange={onToggleEnabled}
+        />
+        <button
+          type="button"
+          onClick={() => onToggleEnabled(!enabled)}
+          className="min-w-0 truncate text-left text-[12.5px] font-medium text-ink"
+        >
           {t('raceWithContext')}
-        </label>
+        </button>
         {/* 说明图标：纯 CSS 上下文锚定 + 显式锚定角（契约 175），零运行时测量 */}
         <div className="relative shrink-0">
           <button
@@ -149,15 +158,11 @@ export default function MobileContextSeedEditor({
             </div>
           )}
         </div>
-        <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-          {t('raceSeedCount', { n: checkedCount, total: items.length })}
-          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: chars })}` : ''}
-        </span>
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           aria-label={t('raceSeedExpand')}
-          className="ml-auto flex items-center transition active:scale-90"
+          className="ml-auto flex shrink-0 items-center transition active:scale-90"
           style={{ color: 'var(--ink-faint)' }}
         >
           <ChevronDown
@@ -167,28 +172,35 @@ export default function MobileContextSeedEditor({
         </button>
       </div>
 
-      {/* 双模式分段：块头下方（保持「块头唯一展开钮」结构），只在宿主轮次
-          真的带回了助手产出时出现；手机无 hover，说明以常驻小字承载。 */}
-      {hasAssistantContext && (
-        <div
-          className={`px-3 pb-2 ${enabled ? '' : 'pointer-events-none opacity-50'}`}
-          aria-disabled={!enabled}
-        >
-          <Segmented
-            size="sm"
-            value={mode}
-            options={[
-              { id: 'user-only', label: t('raceContextModeUserOnly') },
-              { id: 'conversation', label: t('raceContextModeConversation') },
-            ]}
-            onChange={(id) => {
-              if (!enabled) return;
-              onModeChange?.(id as RaceSeedMode);
-            }}
-          />
-          <div className="mt-1 text-[10.5px] leading-snug" style={{ color: 'var(--ink-faint)' }}>
-            {t('raceContextModeHint')}
+      {/* 计数 + 双模式分段 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 pb-2.5 pl-[58px]">
+        <span className="text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+          {t('raceSeedCount', { n: checkedCount, total: items.length })}
+          {enabled && checkedCount > 0 ? ` · ${t('raceSeedChars', { n: chars })}` : ''}
+        </span>
+        {hasAssistantContext && (
+          <div
+            className={enabled ? '' : 'pointer-events-none opacity-50'}
+            aria-disabled={!enabled}
+          >
+            <Segmented
+              size="sm"
+              value={mode}
+              options={[
+                { id: 'user-only', label: t('raceContextModeUserOnly') },
+                { id: 'conversation', label: t('raceContextModeConversation') },
+              ]}
+              onChange={(id) => {
+                if (!enabled) return;
+                onModeChange?.(id as RaceSeedMode);
+              }}
+            />
           </div>
+        )}
+      </div>
+      {hasAssistantContext && (
+        <div className="px-3 pb-2 pl-[58px] text-[10.5px] leading-snug" style={{ color: 'var(--ink-faint)' }}>
+          {t('raceContextModeHint')}
         </div>
       )}
 

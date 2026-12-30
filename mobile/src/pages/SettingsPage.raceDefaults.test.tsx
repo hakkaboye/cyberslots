@@ -254,16 +254,12 @@ describe('SettingsPage 赛马默认设置', () => {
     await openRace();
 
     const roller = host.querySelector<HTMLElement>('[role="spinbutton"][aria-label="默认最大修复轮次"]')!;
-    const track = roller.querySelector<HTMLElement>('[data-number-roller-track]')!;
     expect(roller.getAttribute('aria-valuenow')).toBe('6');
     expect(roller.getAttribute('aria-valuemin')).toBe('2');
     expect(roller.getAttribute('aria-valuemax')).toBe('10');
-    const options = Array.from(roller.querySelectorAll('button'));
-    expect(options.map((button) => button.textContent?.trim())).toEqual(
-      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
-    );
+    expect(roller.querySelector('[data-stepper-value]')?.textContent).toBe('6 轮');
 
-    await click(options[5]);
+    await click(roller.querySelector('[data-stepper-inc]') as HTMLElement);
     expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultMaxRepairRounds: 7 } });
     expect(roller.getAttribute('aria-valuenow')).toBe('7');
 
@@ -280,39 +276,43 @@ describe('SettingsPage 赛马默认设置', () => {
     await flush();
     expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultMaxRepairRounds: 10 } });
     expect(roller.getAttribute('aria-valuenow')).toBe('10');
-    expect(track.style.transform).toBe('translateX(-364px)');
 
     await act(async () => useI18nStore.setState({ locale: 'en' }));
-    expect(roller.style.width).toBe('252px');
-    expect(options[8]?.textContent?.trim()).toBe('10 rounds');
+    expect(roller.querySelector('[data-stepper-value]')?.textContent?.trim()).toBe('10 rounds');
     expect(roller.getAttribute('aria-valuetext')).toBe('10 rounds');
   });
 
-  it('结构顺序对齐发起赛马：各角色默认 + 启用选手 C 在上，AI 初审与预置策略 / 初审行在下', async () => {
+  it('结构顺序对齐执行流水线：规划竞速 → 初审与定稿 → 执行与审计', async () => {
     const follows = (a: Element | null | undefined, b: Element | null | undefined): boolean =>
       Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
 
     await openRace();
     const sections = Array.from(host.querySelectorAll('section'));
-    expect(sections.map((s) => s.firstElementChild?.textContent?.trim())).toEqual([
-      '各角色默认（引擎 / 模型 / 思考深度）',
-      'AI 初审',
+    expect(sections.map((s) => s.querySelector('div > div')?.textContent?.trim())).toEqual([
+      '规划竞速',
+      '初审与定稿',
+      '执行与审计',
     ]);
 
-    const auditorRow = roleRow('auditor');
     const toggle = host.querySelector('button[aria-label="默认启用第三选手（选手 C）"]') as HTMLButtonElement;
-    const preJudgeHeading = sections[1]?.firstElementChild;
-    expect(follows(auditorRow, toggle)).toBe(true);
-    expect(follows(toggle, preJudgeHeading)).toBe(true);
+    const racerARow = roleRow('racerA');
+    const judgeSection = sections[1]!;
+    const judgeRow = roleRow('judge');
+    const builderRow = roleRow('builder');
+    const auditorRow = roleRow('auditor');
+    expect(follows(toggle, racerARow)).toBe(true);
+    expect(follows(racerARow, judgeSection)).toBe(true);
+    expect(follows(judgeSection, builderRow)).toBe(true);
+    expect(follows(builderRow, auditorRow)).toBe(true);
 
     await click(buttonsIn(host, '指定选手')[0]);
     const designateBtn = buttonsIn(host, '采纳 A')[0];
-    expect(follows(preJudgeHeading, designateBtn)).toBe(true);
+    expect(follows(designateBtn, judgeRow)).toBe(true);
 
     await click(buttonsIn(host, '仅建议')[0]);
     const preJudgeRoleRow = roleRow('preJudge');
-    expect(follows(preJudgeHeading, preJudgeRoleRow)).toBe(true);
-    expect(sections[1]?.contains(preJudgeRoleRow)).toBe(true);
+    expect(follows(preJudgeRoleRow, judgeRow)).toBe(true);
+    expect(judgeSection.contains(preJudgeRoleRow)).toBe(true);
   });
 
   it('单角色编辑只发最小 patch，不展示「跟随引擎默认 / 默认（最大档）」，选回默认自动归一且直接加载 engineDefaults', async () => {

@@ -40,12 +40,13 @@ export function applyDefaultTurnIsolation(
   const next = items.map((it) => {
     if (!it.assistantText) return it;
     if (assistantTouched.has(it.id)) return it;
-    if (isolateByDefault) {
+    // 分阶段模式仅默认隔离带真实写盘/修改工具的实施汇报轮；纯讨论轮默认保留协商正文防指代悬空。
+    if (isolateByDefault && it.hasWriteTools) {
       if (it.includeAssistant === false && it.assistantIsolationSource === 'default') return it;
       changed = true;
       return { ...it, includeAssistant: false, assistantIsolationSource: 'default' as const };
     }
-    // 切回规划模式时仅恢复系统默认隔离的条目，绝不覆盖用户手动隔离
+    // 切回规划模式或非写盘讨论轮时仅恢复系统默认隔离的条目，绝不覆盖用户手动隔离
     if (it.assistantIsolationSource === 'default') {
       changed = true;
       const { assistantIsolationSource: _src, ...rest } = it;
@@ -60,6 +61,9 @@ export interface UseRaceSeedControllerOptions {
   readonly open: boolean;
   readonly sourceMessages: readonly SeedSourceMessage[];
   readonly gapIndex?: number;
+  /** 可选：由服务端权威提取的全会话预构建候选条目（如手机端经 `race.seedCandidates` 拉取）；
+   *  存在时直接作为新鲜条目来源，绕开局部消息窗口分页裁剪。 */
+  readonly prebuiltItems?: readonly RaceSeedItem[];
   readonly lang: SeedLang;
   readonly prompt: string;
   /** 仅用户手写前缀（缺省回落 `prompt`，确保程序化提炼/撤销不误触发重分类）。 */
@@ -72,6 +76,7 @@ export function useRaceSeedController({
   open,
   sourceMessages,
   gapIndex,
+  prebuiltItems,
   lang,
   prompt,
   userAuthoredPrompt,
@@ -109,7 +114,7 @@ export function useRaceSeedController({
       return;
     }
     const shouldMerge = seedOpened.current;
-    const fresh = buildSeedItems(sourceMessages, '', lang, gapIndex);
+    const fresh = prebuiltItems ?? buildSeedItems(sourceMessages, '', lang, gapIndex);
     const liveIds = new Set(fresh.map((it) => it.id));
     for (const id of [...seedTouched.current]) {
       if (!liveIds.has(id)) seedTouched.current.delete(id);
@@ -123,7 +128,7 @@ export function useRaceSeedController({
       return reclassifySeedItems(isolated, promptRef.current, seedTouched.current);
     });
     seedOpened.current = true;
-  }, [open, sourceMessages, gapIndex, lang]);
+  }, [open, prebuiltItems, sourceMessages, gapIndex, lang]);
 
   // 切换工作流模式时对未手动碰过的轮次重算默认隔离（保留 manual 选择）。
   useEffect(() => {

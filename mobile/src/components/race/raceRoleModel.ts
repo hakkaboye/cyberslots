@@ -68,6 +68,8 @@ export interface DerivedRaceRoleFieldState {
   defaultEffort?: string;
   effectiveEffort?: string;
   presetWing: 'editable' | 'readonly' | 'none';
+  /** 非执行者角色配支持 preset 的引擎（如 DSH）时，不渲染附翼行，原因收进角色名提示。 */
+  showRolePresetHint: boolean;
   effectivePreset: RaceBuilderAgentPreset;
 }
 
@@ -115,14 +117,15 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
 
   const engineShortText = getEngineLabel(value.engine as SharedEngineId, { short: true });
   const effortText = resolved.effectiveEffort ? effortLabel(resolved.effectiveEffort) : '';
-  // 执行者的 preset 只在建会话前可改；会话建好后转只读（与桌面 RoleTuneDialog 同口径）。
+  // 执行者 preset 在建会话前可改、建好后转只读；非执行者不展示模式附翼，说明收进角色提示。
   const presetWing: 'editable' | 'readonly' | 'none' = !supportsPreset
     ? 'none'
     : role === 'builder'
       ? builderPresetEditable
         ? 'editable'
         : 'readonly'
-      : 'readonly';
+      : 'none';
+  const showRolePresetHint = supportsPreset && role !== 'builder';
   const effectivePreset: RaceBuilderAgentPreset =
     role === 'builder' && value.agentPreset === 'minimal' ? 'minimal' : 'standard';
 
@@ -141,6 +144,7 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
     ...(resolved.defaultEffort ? { defaultEffort: resolved.defaultEffort } : {}),
     ...(resolved.effectiveEffort ? { effectiveEffort: resolved.effectiveEffort } : {}),
     presetWing,
+    showRolePresetHint,
     effectivePreset,
   };
 }

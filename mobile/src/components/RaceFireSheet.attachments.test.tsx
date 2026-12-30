@@ -137,12 +137,10 @@ describe('RaceFireSheet 任务附件（文档）', () => {
     });
   }
 
-  it('区块标题为「任务附件」，图片与文件两个入口并存', async () => {
+  it('输入卡底栏图片与文件两个入口并存', async () => {
     await render();
-    expect(host.textContent).toContain('任务附件');
-    const buttons = [...host.querySelectorAll('button')].map((b) => b.textContent ?? '');
-    expect(buttons.some((text) => text.includes('添加图片'))).toBe(true);
-    expect(buttons.some((text) => text.includes('添加文件'))).toBe(true);
+    expect(host.querySelector('button[aria-label="添加图片"]')).not.toBeNull();
+    expect(host.querySelector('button[aria-label="添加文件"]')).not.toBeNull();
     // 图片选择器仍只收图片（accept="image/*"），文档选择器走共享白名单。
     expect(host.querySelector('input[type="file"][accept="image/*"]')).not.toBeNull();
     expect(docInput(host)).not.toBeNull();

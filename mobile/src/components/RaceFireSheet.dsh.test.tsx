@@ -6,7 +6,7 @@
  * 2. 同时下方渲染模式附属行（展示「模式」及「标准模式 / 极简模式」，点击可切 preset）；
  * 3. 发令时，payloadRoles.builder 同时带上选中的 effort 与 agentPreset；
  * 4. 切换为非 DSH 引擎时，模式附属行消失；切回 DSH 引擎时模式附属行恢复；
- * 5. 只读角色（选手等）选 DSH 时渲染只读模式附翼（静态「标准模式」胶囊 + ⓘ 原因说明，无可点档位）。
+ * 5. 只读角色（选手等）选 DSH 时不展示模式附翼，固定标准模式说明收进角色名提示（title hover + 点击浮层）。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -302,7 +302,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
   });
 
-  it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式附翼（标准模式胶囊，无可点档位）', async () => {
+  it('只读角色（如选手 A）可选 DSH 引擎，不渲染模式附翼并把原因收进角色提示', async () => {
     await act(async () => {
       root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
     });
@@ -343,34 +343,30 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     // 选手 A 引擎已切换为 DSH（主行空间敏感位展示短名）
     expect(racerACard!.textContent).toContain('DSH');
-    // 只读附翼：展示模式标签与静态「标准模式」胶囊（零点击即可知该角色固定标准模式）
-    expect(racerACard!.textContent).toContain('模式');
-    expect(racerACard!.textContent).toContain('标准模式');
-    // 附属行无重复次级鲸鱼图标，带 w-3.5 占位避让首行图标
-    expect(racerACard!.querySelector('.text-accent')).toBeNull();
-    expect(racerACard!.querySelector('.w-3\\.5')).not.toBeNull();
-    const racerAButtons = Array.from(racerACard!.querySelectorAll('button'));
-    expect(racerAButtons.some((b) => b.textContent?.includes('极简模式'))).toBe(false);
+    // 非执行者不再渲染模式附翼，保持单行等高
+    expect(racerACard!.querySelector('[data-preset-wing]')).toBeNull();
+    expect(racerACard!.textContent).not.toContain('模式');
+    expect(racerACard!.textContent).not.toContain('标准模式');
     expect(racerACard!.textContent).not.toContain('只读角色');
-    // 主行 3 个字段按钮（引擎/模型/思考深度）+ ⓘ 原因说明按钮 = 4
-    expect(racerAButtons.length).toBe(4);
 
-    // 点 ⓘ 就地展开原因说明，再点收起
-    const whyBtn = racerAButtons[3]!;
-    click(whyBtn);
+    // 角色名承载 hover title 提示与触屏点击浮层
+    const hintBtn = racerACard!.querySelector<HTMLButtonElement>('[data-dsh-preset-hint="racerA"]');
+    expect(hintBtn).not.toBeNull();
+    expect(hintBtn?.getAttribute('title')).toContain('只读角色');
+    click(hintBtn!);
     await act(async () => {
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 20);
       await promise;
     });
-    expect(racerACard!.textContent).toContain('只读角色');
-    click(whyBtn);
+    expect(racerACard!.querySelector('[role="tooltip"]')?.textContent).toContain('只读角色');
+    click(hintBtn!);
     await act(async () => {
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, 20);
       await promise;
     });
-    expect(racerACard!.textContent).not.toContain('只读角色');
+    expect(racerACard!.querySelector('[role="tooltip"]')).toBeNull();
   });
 
   it('从设置默认预填 Builder 的 DSH 极简模式（agentPreset: minimal），发令保真上送', async () => {
@@ -443,11 +439,8 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     const roller = host.querySelector<HTMLElement>('[role="spinbutton"][aria-label="最大修复轮次"]');
     expect(roller?.getAttribute('aria-valuenow')).toBe('3');
-    const roundOptions = Array.from(roller?.querySelectorAll('button') ?? []);
-    expect(roundOptions.map((button) => button.textContent?.trim())).toEqual(
-      [2, 3, 4, 5, 6, 7, 8, 9, 10].map((rounds) => `${rounds} 轮`),
-    );
-    click(roundOptions[2]!);
+    expect(roller?.querySelector('[data-stepper-value]')?.textContent).toBe('3 轮');
+    click(roller?.querySelector('[data-stepper-inc]') as HTMLElement);
     expect(roller?.getAttribute('aria-valuenow')).toBe('4');
     await act(async () => {
       roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
@@ -457,7 +450,6 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       roller?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
     });
     expect(roller?.getAttribute('aria-valuenow')).toBe('9');
-    expect(roller?.querySelector<HTMLElement>('[data-number-roller-track]')?.style.transform).toBe('translateX(-312px)');
 
     // AI 初审分段顺序与桌面同源：关闭 / 仅建议 / 指定选手 / 全自动
     const offBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '关闭')!;
@@ -583,10 +575,10 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(strategyBtn?.className).not.toContain('border');
     expect(host.textContent).toContain('以 C 为准，结合其余');
 
-    // 取消勾选选手 C -> 策略失效提示重新选择，绝不静默回退 adoptA
-    const racerCCheckbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement;
-    expect(racerCCheckbox.checked).toBe(true);
-    click(racerCCheckbox);
+    // 关闭选手 C -> 策略失效提示重新选择，绝不静默回退 adoptA
+    const racerCToggle = host.querySelector('button[aria-label="启用第三选手"]') as HTMLButtonElement;
+    expect(racerCToggle.getAttribute('aria-pressed')).toBe('true');
+    click(racerCToggle);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });

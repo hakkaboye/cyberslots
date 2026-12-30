@@ -150,10 +150,6 @@
       "type": "modes.update"
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
       "available": [
         "gemini-4-neon",
         "gemini-4-carbon",
@@ -187,6 +183,18 @@
       "current": "default",
       "planMode": true,
       "type": "modes.update"
+    },
+    {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
+      "count": 33,
+      "type": "commands.update"
+    },
+    {
+      "count": 33,
+      "type": "commands.update"
     },
     {
       "size": 1048576,
@@ -194,14 +202,6 @@
       "used": 0
     },
     {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
-      "count": 30,
-      "type": "commands.update"
-    },
-    {
       "available": [
         "default",
         "auto",
@@ -247,34 +247,34 @@
       "type": "modes.update"
     },
     {
-      "count": 30,
+      "count": 33,
       "type": "commands.update"
     },
     {
       "patch": {
-        "title": "<text:length=26>"
+        "title": "<text:length=23>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=319>",
+      "text": "<text:length=188>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=1><text:length=157><text:length=123><text:length=145><text:length=22>",
+      "text": "<text:length=102><text:length=118><text:length=154><text:length=123>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 21391
+      "used": 21735
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 21391
+      "used": 21735
     },
     {
       "backgroundPending": false,
@@ -287,18 +287,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 18872,
+            "cachedInputTokens": 18519,
             "calls": 1,
-            "inputTokens": 21036,
-            "outputTokens": 355
+            "inputTokens": 21183,
+            "outputTokens": 552
           }
         ],
-        "cachedInputTokens": 18872,
+        "cachedInputTokens": 18519,
         "contextMax": 1048576,
-        "contextUsed": 21391,
-        "inputTokens": 21036,
-        "outputTokens": 355,
-        "totalTokens": 21391
+        "contextUsed": 21735,
+        "inputTokens": 21183,
+        "outputTokens": 552,
+        "totalTokens": 21735
       }
     },
     {
@@ -310,13 +310,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=319>",
+      "text": "<text:length=188>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1><text:length=157><text:length=123><text:length=145><text:length=22>",
+      "text": "<text:length=102><text:length=118><text:length=154><text:length=123>",
       "turnId": 1
     },
     {
@@ -332,18 +332,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 18872,
+            "cachedInputTokens": 18519,
             "calls": 1,
-            "inputTokens": 21036,
-            "outputTokens": 355
+            "inputTokens": 21183,
+            "outputTokens": 552
           }
         ],
-        "cachedInputTokens": 18872,
+        "cachedInputTokens": 18519,
         "contextMax": 1048576,
-        "contextUsed": 21391,
-        "inputTokens": 21036,
-        "outputTokens": 355,
-        "totalTokens": 21391
+        "contextUsed": 21735,
+        "inputTokens": 21183,
+        "outputTokens": 552,
+        "totalTokens": 21735
       }
     }
   ],
@@ -351,13 +351,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=319>",
+      "text": "<text:length=188>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=1><text:length=157><text:length=123><text:length=145><text:length=22>",
+      "text": "<text:length=102><text:length=118><text:length=154><text:length=123>",
       "turnId": 1
     },
     {
@@ -454,25 +454,24 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 24,
-        "proc:out": 7
+        "proc:in": 22,
+        "proc:out": 6
       },
       "in": {
-        "result": 7,
-        "session/update": 17
+        "result": 6,
+        "session/update": 16
       },
       "out": {
         "initialize": 1,
-        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 2,
         "session/set_model": 1
       },
-      "total": 31
+      "total": 28
     },
     "replayed": {
-      "frames": 24,
+      "frames": 22,
       "inbound": 7,
       "unmatched": []
     }
