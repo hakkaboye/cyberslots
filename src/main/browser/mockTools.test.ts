@@ -1644,15 +1644,63 @@ describe("Step 3.3：conflictPolicy / JSON 校验 / continueHeaders 逐次审批
     expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Dup": "1", "x-dup": "2" } })).toBeTruthy();
     expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Ctrl": "a\r\nb" } })).toBeTruthy();
 
-    // bodyBase64 + application/json 非法 JSON 拒绝
+    // bodyBase64 + application/json 非法 JSON 与非法 UTF-8 字节序列均拒绝，合法 JSON 放行并逐字节投递
     const badB64 = Buffer.from("{not-json", "utf8").toString("base64");
+    const badJsonErr = validateMockRouteArgs({
+      urlPattern: "/api/b64",
+      headers: { "content-type": "application/json" },
+      bodyBase64: badB64,
+    });
+    expect(badJsonErr).toMatch(/JSON/i);
+
+    const invalidUtf8Json = Buffer.concat([
+      Buffer.from('{"x":"', "utf8"),
+      Buffer.from([0xff]),
+      Buffer.from('"}', "utf8"),
+    ]).toString("base64");
     expect(
       validateMockRouteArgs({
-        urlPattern: "/api/b64",
+        urlPattern: "/api/b64-utf8",
         headers: { "content-type": "application/json" },
-        bodyBase64: badB64,
+        bodyBase64: invalidUtf8Json,
       }),
-    ).toBeTruthy();
+    ).toMatch(/UTF-8/i);
+
+    const validJsonBytes = Buffer.from('{"ok":true,"n":7}', "utf8");
+    const validB64 = validJsonBytes.toString("base64");
+    expect(
+      validateMockRouteArgs({
+        urlPattern: "/api/b64-ok",
+        headers: { "content-type": "application/json" },
+        bodyBase64: validB64,
+      }),
+    ).toBeUndefined();
+    const b64H = harness("valid-b64-json");
+    const b64Reg = await register(b64H.page, b64H.ref, {
+      ruleId: "b64-ok",
+      urlPattern: "/api/b64-ok",
+      headers: { "content-type": "application/json" },
+      bodyBase64: validB64,
+    });
+    expect(b64Reg.isError).toBeUndefined();
+    const b64Hit = await dispatch(b64H.fake, { url: "https://example.com/api/b64-ok" });
+    expect(b64Hit.calls.fulfill).toHaveLength(1);
+    const fulfilledBody = b64Hit.calls.fulfill[0]!.body as Buffer;
+    expect(Buffer.compare(fulfilledBody, validJsonBytes)).toBe(0);
+
+    // continueHeaders 总长度硬边界（4096 通过，4097 拒绝）
+    const exact4096: Record<string, string> = {
+      "X-A": "a".repeat(1021),
+      "X-B": "b".repeat(1021),
+      "X-C": "c".repeat(1021),
+      "X-D": "d".repeat(1021),
+    }; // 4 * (3 + 1021) = 4096
+    const over4097: Record<string, string> = {
+      ...exact4096,
+      "X-E": "", // +3 = 4099 > 4096
+    };
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: exact4096 })).toBeUndefined();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: over4097 })).toMatch(/4096/);
 
     // 双通配符 conflictPolicy='error' 精准检测同前缀冲突、放行互斥 host/前缀
     const { page, ref } = harness("wildcard-conflict");

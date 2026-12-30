@@ -12,12 +12,12 @@
  * 7. P1：`new_page(certificateFingerprint)` 信任抛错/非证书错误均关新建 tab 并恢复旧活动页。
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { CDPSession, Page } from "playwright-core";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 const envTmp = vi.hoisted(() => ({ root: "" }));
 
@@ -66,6 +66,13 @@ afterEach(() => {
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+afterAll(() => {
+  if (envTmp.root) {
+    rmSync(envTmp.root, { recursive: true, force: true });
+    envTmp.root = "";
   }
 });
 
@@ -236,7 +243,7 @@ describe("Wave 3 Remediation E2E 回归", () => {
     const filesAfterAbort = existsSync(isoDir) ? readdirSync(isoDir) : [];
     expect(filesAfterAbort).toEqual(filesBefore);
 
-    // 3) auto 模式下写工作区已有文件 → 恒逐次审批（无 allow_session）
+    // 3) auto 模式下写工作区已有文件 → 恒逐次审批（无 allow_session），拒绝后原文件内容保持不变
     const existingFile = join(wsDir, "out.txt");
     mkdirSync(wsDir, { recursive: true });
     writeFileSync(existingFile, "old", "utf8");
@@ -246,20 +253,134 @@ describe("Wave 3 Remediation E2E 回归", () => {
     expect(requests(send)[2]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
     svc.answerPermission(requests(send)[2]!.requestId, "reject");
     expect((await wsOverwrite).isError).toBe(true);
+    expect(readFileSync(existingFile, "utf8")).toBe("old");
+
+    // 4) yolo 模式下 saveToFile: true（隔离目录）直通落盘；执行失败时不留新文件
+    svc.bindSessionResolver(() => ({ permissionMode: "yolo", planMode: false, root: wsDir, engine: "codex" }));
+    const isoOk = await svc.execute("s1", "evaluate_script", { script: "return 'yolo-ok'", saveToFile: true });
+    expect(isoOk.isError).toBeUndefined();
+    const filesAfterYoloOk = existsSync(isoDir) ? readdirSync(isoDir) : [];
+    expect(filesAfterYoloOk.length).toBe(filesBefore.length + 1);
+
+    page.evaluate = (async () => {
+      throw new Error("eval-boom");
+    }) as typeof page.evaluate;
+    const isoFail = await svc.execute("s1", "evaluate_script", { script: "return 'boom'", saveToFile: true });
+    expect(isoFail.isError).toBe(true);
+    const filesAfterFail = existsSync(isoDir) ? readdirSync(isoDir) : [];
+    expect(filesAfterFail).toEqual(filesAfterYoloOk);
+
+    // 5) yolo 模式下写工作区已有文件仍必须逐次审批（绝不吃 yolo 直通）
+    const yoloWsOverwrite = svc.execute("s1", "evaluate_script", { script: "return 'new'", saveToFile: existingFile });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(4));
+    expect(requests(send)[3]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    svc.answerPermission(requests(send)[3]!.requestId, "reject");
+    expect((await yoloWsOverwrite).isError).toBe(true);
+    expect(readFileSync(existingFile, "utf8")).toBe("old");
   });
 
-  it("P1：审批等待期间跨源导航，click(repeat>1) fail-closed 拦截且零点击执行", async () => {
-    const { svc, send, page } = makeService({ permissionMode: "default" });
+  it("P0/P1：普通 evaluate_script、take_screenshot(dismissOverlays) 与 click(repeat>1) 在审批等待期间跨源或换页均 fail-closed 零执行", async () => {
+    const { svc, send, page, ref } = makeService({ permissionMode: "default" });
+    const ledger = (svc as unknown as { ledger: PageLedger }).ledger;
+    const evalSpy = vi.fn(async () => "should-not-run");
+    page.evaluate = evalSpy as typeof page.evaluate;
+    const captureSpy = vi.fn(async () => Buffer.from("png").toString("base64"));
+    (svc as unknown as { captureJpeg: unknown }).captureJpeg = captureSpy;
     const clickSpy = vi.fn(async () => undefined);
     (svc as unknown as { clickByUid: unknown }).clickByUid = clickSpy;
 
-    const p = svc.execute("s1", "click", { uid: 1, repeat: 2, intervalMs: 0 });
+    // 1) 普通 evaluate_script（无 saveToFile）审批等待期间同页跨源导航 → 拦截且 0 evaluate
+    const pEval = svc.execute("s1", "evaluate_script", { script: "document.title" });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
-    page.currentUrl = "https://evil.example/phish";
+    page.currentUrl = "https://evil.example/steal";
     svc.answerPermission(requests(send)[0]!.requestId, "allow");
-    const res = await p;
-    expect(res.isError).toBe(true);
+    const evalRes = await pEval;
+    expect(evalRes.isError).toBe(true);
+    expect(evalSpy).not.toHaveBeenCalled();
+
+    // 恢复原页 URL，测 take_screenshot({ dismissOverlays: true }) 审批中跨源导航 → 审批后 0 applyDismissOverlays & 0 capture
+    page.currentUrl = "https://app.example/home";
+    const pShotCross = svc.execute("s1", "take_screenshot", { dismissOverlays: true, format: "png" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
+    captureSpy.mockClear(); // 清除审批卡生成阶段的预采截图，仅断言审批放行后的真实执行期零捕获
+    page.currentUrl = "https://other.example/bank";
+    svc.answerPermission(requests(send)[1]!.requestId, "allow");
+    const shotCrossRes = await pShotCross;
+    expect(shotCrossRes.isError).toBe(true);
+    expect(evalSpy).not.toHaveBeenCalled();
+    expect(captureSpy).not.toHaveBeenCalled();
+
+    // 测 take_screenshot({ dismissOverlays: true }) 审批中切到 B 页签 → 审批后 0 applyDismissOverlays & 0 capture
+    page.currentUrl = "https://app.example/home";
+    const pageB = new FakePage("p2", { url: "https://app.example/other", title: "Other" });
+    const pageBId = ledger.bind(pageB as unknown as Page, { origin: "browser", ownsPage: true, owner: "s1" }).id;
+    ref.ensurePageSession(pageB as unknown as Page, pageBId);
+    const evalBSpy = vi.fn(async () => "b-eval");
+    pageB.evaluate = evalBSpy as typeof pageB.evaluate;
+
+    const pShotSwitch = svc.execute("s1", "take_screenshot", { dismissOverlays: true, format: "png" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(3));
+    captureSpy.mockClear();
+    ref.setActivePage(pageB as unknown as Page, pageBId);
+    svc.answerPermission(requests(send)[2]!.requestId, "allow");
+    const shotSwitchRes = await pShotSwitch;
+    expect(shotSwitchRes.isError).toBe(true);
+    expect(evalSpy).not.toHaveBeenCalled();
+    expect(evalBSpy).not.toHaveBeenCalled();
+    expect(captureSpy).not.toHaveBeenCalled();
+
+    // 测 click(repeat>1) 审批中切页签 → fail-closed 零点击
+    ref.setActivePage(page as unknown as Page, ledger.idOf(page as unknown as Page)!);
+    const pClickSwitch = svc.execute("s1", "click", { uid: 1, repeat: 2, intervalMs: 0 });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(4));
+    ref.setActivePage(pageB as unknown as Page, pageBId);
+    svc.answerPermission(requests(send)[3]!.requestId, "allow");
+    const clickSwitchRes = await pClickSwitch;
+    expect(clickSwitchRes.isError).toBe(true);
     expect(clickSpy).not.toHaveBeenCalled();
+  });
+
+  it("P1：mock_route({ bodyPath }) 在 single/sequence/batch 及 auto/yolo 下均恒逐次审批并披露本地文件外发", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "cs-ws-mock-bp-"));
+    cleanupDirs.push(wsDir);
+    const fixtureFile = join(wsDir, "fixture.json");
+    writeFileSync(fixtureFile, '{"ok":true}', "utf8");
+    const { svc, send } = makeService({ permissionMode: "yolo", root: wsDir });
+
+    // 单条 bodyPath 在 yolo 下仍强制逐次审批（无 allow_session），且披露 basename
+    const pSingle = svc.execute("s1", "mock_route", {
+      urlPattern: "/api/local",
+      bodyPath: fixtureFile,
+    });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+    const singleEvt = requests(send)[0]!;
+    expect(singleEvt.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(JSON.stringify(singleEvt)).toContain("fixture.json");
+    svc.answerPermission(singleEvt.requestId, "reject");
+    expect((await pSingle).isError).toBe(true);
+
+    // sequence 内嵌 bodyPath 在 auto 下仍强制逐次审批
+    svc.bindSessionResolver(() => ({ permissionMode: "auto", planMode: false, root: wsDir, engine: "codex" }));
+    const pSeq = svc.execute("s1", "mock_route", {
+      urlPattern: "/api/seq",
+      sequence: [{ statusCode: 200, bodyPath: fixtureFile }],
+    });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(JSON.stringify(requests(send)[1]!)).toContain("fixture.json");
+    svc.answerPermission(requests(send)[1]!.requestId, "reject");
+    expect((await pSeq).isError).toBe(true);
+
+    // batch 内嵌 bodyPath 在 yolo 下仍强制逐次审批
+    svc.bindSessionResolver(() => ({ permissionMode: "yolo", planMode: false, root: wsDir, engine: "codex" }));
+    const pBatch = svc.execute("s1", "mock_route", {
+      batch: [{ urlPattern: "/api/b", bodyPath: fixtureFile }],
+    });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(3));
+    expect(requests(send)[2]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    expect(JSON.stringify(requests(send)[2]!)).toContain("fixture.json");
+    svc.answerPermission(requests(send)[2]!.requestId, "reject");
+    expect((await pBatch).isError).toBe(true);
   });
 
   it("P1：initScriptAction='remove' 走 session-exclusive；dropPageCdp 后 session initScript 可重新安装", async () => {

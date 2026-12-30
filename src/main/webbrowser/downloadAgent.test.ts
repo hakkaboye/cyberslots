@@ -457,7 +457,7 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
     const store = new WebDownloadStore();
     const reader = readerFor(store);
 
-    // 1) data: URL 含秘密与超长负载必须脱敏为固定占位
+    // 1) data: 与 blob: URL 含秘密与超长负载均必须脱敏为固定占位，且超长 http URL 截断不得切碎代理对（emoji）
     const dataFile = join(downloadRoot, 'from-data.txt');
     await writeFile(dataFile, 'safe-body', 'utf8');
     const dataRec = seed(store, {
@@ -472,6 +472,36 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
     if (dataRead.ok) {
       expect(dataRead.redactedUrl).toBe('<data-url-omitted>');
       expect(JSON.stringify(dataRead)).not.toContain('DATA_URL_SECRET_999');
+    }
+
+    const blobRec = seed(store, {
+      name: 'from-blob.txt',
+      savePath: dataFile,
+      receivedBytes: 9,
+      agentOwnerSessionId: 'child-a',
+      url: `blob:https://app.example/secret-blob-token-888-${'y'.repeat(5_000)}`,
+    });
+    const blobRead = await reader.read('child-a', blobRec.id);
+    expect(blobRead.ok).toBe(true);
+    if (blobRead.ok) {
+      expect(blobRead.redactedUrl).toBe('<blob-url-omitted>');
+      expect(JSON.stringify(blobRead)).not.toContain('secret-blob-token-888');
+    }
+
+    // 超长 URL 在索引 2047 处放置代理对 emoji（2 个 UTF-16 码元），断言截断后无孤立高/低代理项
+    const emojiPrefix = 'https://app.example/' + 'a'.repeat(2047 - 'https://app.example/'.length);
+    const emojiRec = seed(store, {
+      name: 'from-emoji.txt',
+      savePath: dataFile,
+      receivedBytes: 9,
+      agentOwnerSessionId: 'child-a',
+      url: `${emojiPrefix}🚀tail`,
+    });
+    const emojiRead = await reader.read('child-a', emojiRec.id);
+    expect(emojiRead.ok).toBe(true);
+    if (emojiRead.ok) {
+      expect(emojiRead.redactedUrl.endsWith('…')).toBe(true);
+      expect(/[\uD800-\uDFFF]/.test(emojiRead.redactedUrl)).toBe(false);
     }
 
     // 2) 脱敏把短敏感值扩张为 *** 后，最终 content UTF-8 字节数仍硬 <= 8192

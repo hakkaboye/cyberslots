@@ -10,16 +10,30 @@
  * 5. `mock_route(continueHeaders)` 在 yolo 下单条与 batch 均强制逐次审批，审批摘要/原因绝不回显头值。
  */
 
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Page } from "playwright-core";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
+
+const dlTmp = vi.hoisted(() => ({ root: "" }));
 
 vi.mock("electron", () => ({
-  app: { getPath: () => mkdtempSync(join(tmpdir(), "cyberslots-dl-read-e2e-")) },
+  app: {
+    getPath: () => {
+      if (!dlTmp.root) dlTmp.root = mkdtempSync(join(tmpdir(), "cyberslots-dl-read-e2e-"));
+      return dlTmp.root;
+    },
+  },
 }));
+
+afterAll(() => {
+  if (dlTmp.root) {
+    rmSync(dlTmp.root, { recursive: true, force: true });
+    dlTmp.root = "";
+  }
+});
 
 vi.mock("playwright-core", () => ({ chromium: { connectOverCDP: vi.fn() } }));
 

@@ -2,15 +2,15 @@
  * evalWrap —— 编译期顶层 `return` 自动包裹独立叶子（Step 3.2，L0）。
  *
  * 严格约束（契约 766 + `pageEval.test.ts` AST 守卫）：
- * - 纯词法扫描编译期包裹，绝不在页面内调用 `eval()` 或 `new Function()`；
- * - 精准追踪字符串、模板字面量（含 `${...}` 嵌套）、注释、正则字面量（含 `if (a) /re/` 控制语句后正则）、
- *   函数体（含 `function`、箭头函数、对象/类方法简写、getter/setter/computed/generator/async 方法）与括号层级，
- *   区分顶层 `return` 与函数体内 `return`、`.return` 属性访问或 `{ return: 1 }` 对象键；
- * - 仅对含顶层 `return` 的脚本（且非未调用函数字面量）包裹为 `(async () => { ... })()`，
- *   并复用不可序列化返回值哨兵包装。
+ * - 纯词法/上下文扫描编译期包裹，绝不在页面内调用 `eval()` 或 `new Function()`；
+ * - 精准追踪字符串、注释、模板字面量（`${...}` 复用主扫描栈，完整支持插值内注释/正则/嵌套模板）、
+ *   正则字面量（区分表达式 `}` 如 `{}`/`function(){}`/`class{}` 后的除号与语句块 `}` 后的正则）、
+ *   函数体（`function`/箭头函数/对象与类方法简写含字符串/数字/计算属性/私有/getter/setter/async/generator），
+ *   严格区分顶层 `return` 与函数体内 `return`、`.return` 属性访问及对象/类成员名 `return:`/`return()`；
+ * - 仅对含顶层 `return` 的脚本包裹为 `(async () => { ... })()`，并复用不可序列化返回值哨兵包装。
  */
 
-const REGEX_AFTER_WORDS = new Set([
+const EXPR_PREFIX_WORDS = new Set([
   "return",
   "throw",
   "case",
@@ -21,15 +21,31 @@ const REGEX_AFTER_WORDS = new Set([
   "instanceof",
   "await",
   "yield",
-  "else",
-  "do",
   "new",
   "of",
 ]);
 
+const STMT_REGEX_WORDS = new Set(["else", "do"]);
 const CONTROL_PAREN_WORDS = new Set(["if", "while", "for", "with", "switch", "catch"]);
 
-function skipQuoted(src: string, start: number): number {
+type BraceKind = "block" | "object" | "class" | "fn-decl" | "fn-expr" | "template";
+
+interface BraceFrame {
+  kind: BraceKind;
+  startsFn: boolean;
+  isExpr: boolean;
+  parenDepth: number;
+  bracketDepth: number;
+  expectingObjKey?: boolean;
+  inClassFieldInit?: boolean;
+}
+
+interface ParenFrame {
+  kind: "control" | "fn" | "method" | "other";
+  fnIsExpr: boolean;
+}
+
+function skipSimpleQuoted(src: string, start: number): number {
   const quote = src[start]!;
   let i = start + 1;
   while (i < src.length) {
@@ -38,25 +54,25 @@ function skipQuoted(src: string, start: number): number {
       i += 2;
       continue;
     }
-    if (quote === "`" && ch === "$" && src[i + 1] === "{") {
-      let depth = 1;
-      i += 2;
-      while (i < src.length && depth > 0) {
-        const c = src[i]!;
-        if (c === "'" || c === '"' || c === "`") {
-          i = skipQuoted(src, i);
-          continue;
-        }
-        if (c === "{") depth++;
-        else if (c === "}") depth--;
-        i++;
-      }
-      continue;
-    }
     if (ch === quote) return i + 1;
     i++;
   }
   return src.length;
+}
+
+function scanTemplateChunk(src: string, start: number): { next: number; ended: boolean } {
+  let i = start;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return { next: i + 1, ended: true };
+    if (ch === "$" && src[i + 1] === "{") return { next: i + 2, ended: false };
+    i++;
+  }
+  return { next: src.length, ended: true };
 }
 
 function skipRegex(src: string, start: number): number {
@@ -89,35 +105,98 @@ function skipRegex(src: string, start: number): number {
   return src.length;
 }
 
-function peekNextNonWs(src: string, pos: number): string {
+function skipWsAndComments(src: string, pos: number): number {
   let k = pos;
-  while (k < src.length && /\s/.test(src[k]!)) k++;
+  while (k < src.length) {
+    const c = src[k]!;
+    if (/\s/.test(c)) {
+      k++;
+      continue;
+    }
+    if (c === "/" && src[k + 1] === "/") {
+      const nl = src.indexOf("\n", k + 2);
+      k = nl < 0 ? src.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && src[k + 1] === "*") {
+      const end = src.indexOf("*/", k + 2);
+      k = end < 0 ? src.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return k;
+}
+
+function peekNextTokenChar(src: string, pos: number): string {
+  const k = skipWsAndComments(src, pos);
   return src[k] ?? "";
 }
 
-type ParenKind = "control" | "fn" | "method" | "other";
-
 /**
  * 判断脚本是否存在「顶层 `return` 语句」（不落在任何 `function` / 箭头函数 / 对象或类方法体内、
- * 字符串、模板字面量、注释或正则内，且不是 `.return` 属性名或对象键 `return:`）。
+ * 字符串、模板字面量、注释或正则内，且不是 `.return` 属性名或对象/类成员名）。
  */
 export function hasTopLevelReturn(script: string): boolean {
   let i = 0;
   let parenDepth = 0;
   let bracketDepth = 0;
+  let ternaryDepth = 0;
   let canRegex = true;
+  let exprExpected = false;
   let afterDot = false;
   let expectingFnBody = false;
+  let fnIsExpr = false;
   let expectingMethodBody = false;
+  let expectingClassBody = false;
+  let classIsExpr = false;
+  let classParenDepth = 0;
+  let classBracketDepth = 0;
   let afterArrow = false;
-  let prevTokenKind: "none" | "ident" | "control" | "rbracket" | "other" = "none";
+  let prevTokenKind: "none" | "control" | "propName" | "other" = "none";
   let fnDepth = 0;
-  const braceStartsFunction: boolean[] = [];
-  const parenKindStack: ParenKind[] = [];
+  const braceStack: BraceFrame[] = [];
+  const parenStack: ParenFrame[] = [];
+
+  const topBrace = (): BraceFrame | undefined => braceStack[braceStack.length - 1];
+  const atObjKeyPos = (): boolean => {
+    const top = topBrace();
+    return Boolean(
+      top &&
+        top.kind === "object" &&
+        top.expectingObjKey === true &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth,
+    );
+  };
+  const atClassMemberPos = (): boolean => {
+    const top = topBrace();
+    return Boolean(
+      top &&
+        top.kind === "class" &&
+        top.inClassFieldInit !== true &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth,
+    );
+  };
+  const atMethodNamePos = (): boolean => atObjKeyPos() || atClassMemberPos();
 
   while (i < script.length) {
     const ch = script[i]!;
     if (/\s/.test(ch)) {
+      if (ch === "\n" || ch === "\r") {
+        const top = topBrace();
+        if (
+          top &&
+          top.kind === "class" &&
+          top.inClassFieldInit === true &&
+          parenDepth === top.parenDepth &&
+          bracketDepth === top.bracketDepth &&
+          !exprExpected
+        ) {
+          top.inClassFieldInit = false;
+        }
+      }
       i++;
       continue;
     }
@@ -131,23 +210,51 @@ export function hasTopLevelReturn(script: string): boolean {
       i = end < 0 ? script.length : end + 2;
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      i = skipQuoted(script, i);
+    if (ch === "'" || ch === '"') {
+      const isMethodName = atMethodNamePos();
+      i = skipSimpleQuoted(script, i);
       canRegex = false;
+      exprExpected = false;
+      afterDot = false;
+      afterArrow = false;
+      expectingFnBody = false;
+      expectingMethodBody = false;
+      prevTokenKind = isMethodName ? "propName" : "other";
+      continue;
+    }
+    if (ch === "`") {
+      const chunk = scanTemplateChunk(script, i + 1);
+      i = chunk.next;
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
       expectingMethodBody = false;
       prevTokenKind = "other";
+      if (!chunk.ended) {
+        braceStack.push({
+          kind: "template",
+          startsFn: false,
+          isExpr: true,
+          parenDepth,
+          bracketDepth,
+        });
+        canRegex = true;
+        exprExpected = true;
+      } else {
+        canRegex = false;
+        exprExpected = false;
+      }
       continue;
     }
     if (ch === "/") {
       if (canRegex) {
         i = skipRegex(script, i);
         canRegex = false;
+        exprExpected = false;
       } else {
         i++;
         canRegex = true;
+        exprExpected = true;
       }
       afterDot = false;
       afterArrow = false;
@@ -159,6 +266,7 @@ export function hasTopLevelReturn(script: string): boolean {
     if (ch === "=" && script[i + 1] === ">") {
       afterArrow = true;
       canRegex = true;
+      exprExpected = true;
       afterDot = false;
       expectingFnBody = false;
       expectingMethodBody = false;
@@ -169,6 +277,7 @@ export function hasTopLevelReturn(script: string): boolean {
     if (ch === ".") {
       afterDot = true;
       canRegex = false;
+      exprExpected = false;
       afterArrow = false;
       expectingFnBody = false;
       expectingMethodBody = false;
@@ -177,21 +286,19 @@ export function hasTopLevelReturn(script: string): boolean {
       continue;
     }
     if (ch === "(") {
-      let kind: ParenKind = "other";
+      let kind: ParenFrame["kind"] = "other";
+      const savedFnIsExpr = fnIsExpr;
       if (expectingFnBody) {
         kind = "fn";
       } else if (prevTokenKind === "control") {
         kind = "control";
-      } else if (
-        braceStartsFunction.length > 0 &&
-        (prevTokenKind === "ident" || prevTokenKind === "rbracket")
-      ) {
-        // 对象/类体内的 `foo(...) {`、`get x() {`、`[k]() {`、`*g() {`、`async f() {`
+      } else if (prevTokenKind === "propName" && atMethodNamePos()) {
         kind = "method";
       }
-      parenKindStack.push(kind);
+      parenStack.push({ kind, fnIsExpr: savedFnIsExpr });
       parenDepth++;
       canRegex = true;
+      exprExpected = true;
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
@@ -201,20 +308,21 @@ export function hasTopLevelReturn(script: string): boolean {
       continue;
     }
     if (ch === ")") {
-      const closedKind = parenKindStack.pop() ?? "other";
+      const closed = parenStack.pop() ?? { kind: "other", fnIsExpr: false };
       parenDepth = Math.max(0, parenDepth - 1);
-      if (closedKind === "fn") {
+      if (closed.kind === "fn") {
         expectingFnBody = true;
+        fnIsExpr = closed.fnIsExpr;
         expectingMethodBody = false;
-      } else if (closedKind === "method") {
+      } else if (closed.kind === "method") {
         expectingMethodBody = true;
         expectingFnBody = false;
       } else {
         expectingFnBody = false;
         expectingMethodBody = false;
       }
-      // `if (a) /re/.test(b)` 等控制语句条件括号结束后，`/` 必须是正则字面量而非除号
-      canRegex = closedKind === "control";
+      canRegex = closed.kind === "control";
+      exprExpected = false;
       afterDot = false;
       prevTokenKind = "other";
       i++;
@@ -223,6 +331,7 @@ export function hasTopLevelReturn(script: string): boolean {
     if (ch === "[") {
       bracketDepth++;
       canRegex = true;
+      exprExpected = true;
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
@@ -233,38 +342,128 @@ export function hasTopLevelReturn(script: string): boolean {
     }
     if (ch === "]") {
       bracketDepth = Math.max(0, bracketDepth - 1);
+      const isMethodName = atMethodNamePos();
       canRegex = false;
+      exprExpected = false;
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
       expectingMethodBody = false;
-      prevTokenKind = "rbracket";
+      prevTokenKind = isMethodName ? "propName" : "other";
       i++;
       continue;
     }
     if (ch === "{") {
-      const startsFn = expectingFnBody || expectingMethodBody || afterArrow;
-      braceStartsFunction.push(startsFn);
-      if (startsFn) fnDepth++;
+      let frame: BraceFrame;
+      if (
+        expectingClassBody &&
+        parenDepth === classParenDepth &&
+        bracketDepth === classBracketDepth
+      ) {
+        frame = {
+          kind: "class",
+          startsFn: false,
+          isExpr: classIsExpr,
+          parenDepth,
+          bracketDepth,
+          inClassFieldInit: false,
+        };
+        expectingClassBody = false;
+      } else if (expectingFnBody) {
+        frame = {
+          kind: fnIsExpr ? "fn-expr" : "fn-decl",
+          startsFn: true,
+          isExpr: fnIsExpr,
+          parenDepth,
+          bracketDepth,
+        };
+        fnDepth++;
+      } else if (expectingMethodBody || afterArrow) {
+        frame = {
+          kind: "fn-expr",
+          startsFn: true,
+          isExpr: true,
+          parenDepth,
+          bracketDepth,
+        };
+        fnDepth++;
+      } else if (exprExpected) {
+        frame = {
+          kind: "object",
+          startsFn: false,
+          isExpr: true,
+          parenDepth,
+          bracketDepth,
+          expectingObjKey: true,
+        };
+      } else {
+        frame = {
+          kind: "block",
+          startsFn: false,
+          isExpr: false,
+          parenDepth,
+          bracketDepth,
+        };
+      }
+      braceStack.push(frame);
       expectingFnBody = false;
       expectingMethodBody = false;
       afterArrow = false;
       canRegex = true;
+      exprExpected = false;
       afterDot = false;
       prevTokenKind = "other";
       i++;
       continue;
     }
     if (ch === "}") {
-      const endedFn = braceStartsFunction.pop() ?? false;
-      if (endedFn) fnDepth = Math.max(0, fnDepth - 1);
-      canRegex = true;
+      const closed = braceStack.pop();
+      if (closed?.startsFn) fnDepth = Math.max(0, fnDepth - 1);
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
       expectingMethodBody = false;
       prevTokenKind = "other";
+      if (closed?.kind === "template") {
+        const chunk = scanTemplateChunk(script, i + 1);
+        i = chunk.next;
+        if (!chunk.ended) {
+          braceStack.push({
+            kind: "template",
+            startsFn: false,
+            isExpr: true,
+            parenDepth,
+            bracketDepth,
+          });
+          canRegex = true;
+          exprExpected = true;
+        } else {
+          canRegex = false;
+          exprExpected = false;
+        }
+        continue;
+      }
+      const isExprClose =
+        closed?.kind === "object" ||
+        closed?.kind === "fn-expr" ||
+        (closed?.kind === "class" && closed.isExpr);
+      canRegex = !isExprClose;
+      exprExpected = false;
       i++;
+      continue;
+    }
+    if (ch === "#" && /[A-Za-z_$]/.test(script[i + 1] ?? "")) {
+      let j = i + 2;
+      while (j < script.length && /[\w$]/.test(script[j]!)) j++;
+      const isMethodName = atClassMemberPos();
+      canRegex = false;
+      exprExpected = false;
+      afterDot = false;
+      afterArrow = false;
+      expectingFnBody = false;
+      expectingMethodBody = false;
+      prevTokenKind = isMethodName ? "propName" : "other";
+      i = j;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
@@ -272,32 +471,75 @@ export function hasTopLevelReturn(script: string): boolean {
       while (j < script.length && /[\w$]/.test(script[j]!)) j++;
       const word = script.slice(i, j);
       const isProp = afterDot;
-      const nextNonWs = peekNextNonWs(script, j);
+      const nextTok = peekNextTokenChar(script, j);
+      const methodKeySpot = !isProp && atMethodNamePos();
       afterDot = false;
       afterArrow = false;
       expectingMethodBody = false;
       if (!isProp) {
+        if (methodKeySpot && (nextTok === ":" || nextTok === "(")) {
+          expectingFnBody = false;
+          canRegex = false;
+          exprExpected = false;
+          prevTokenKind = "propName";
+          i = j;
+          continue;
+        }
         if (word === "function") {
-          // 排除 `{ function: 1 }` 对象属性键，防止 expectingFnBody 泄漏到后续代码块
-          expectingFnBody = nextNonWs !== ":";
+          expectingFnBody = nextTok !== ":";
+          fnIsExpr = exprExpected;
+          canRegex = false;
+          exprExpected = false;
+          prevTokenKind = "other";
+        } else if (word === "class") {
+          expectingClassBody = nextTok !== ":";
+          classIsExpr = exprExpected;
+          classParenDepth = parenDepth;
+          classBracketDepth = bracketDepth;
+          expectingFnBody = false;
+          canRegex = false;
+          exprExpected = false;
           prevTokenKind = "other";
         } else {
-          // `function foo(...)` 中函数名保留 expectingFnBody；其余标识符清除
-          if (expectingFnBody && nextNonWs !== "(") {
+          if (expectingFnBody && nextTok !== "(") {
             expectingFnBody = false;
           }
-          if (word === "return" && fnDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
-            if (nextNonWs !== ":") {
-              return true;
-            }
+          if (
+            word === "return" &&
+            fnDepth === 0 &&
+            parenDepth === 0 &&
+            bracketDepth === 0 &&
+            nextTok !== ":"
+          ) {
+            return true;
           }
-          prevTokenKind = CONTROL_PAREN_WORDS.has(word) ? "control" : "ident";
+          if (CONTROL_PAREN_WORDS.has(word)) {
+            prevTokenKind = "control";
+            canRegex = false;
+            exprExpected = false;
+          } else if (word === "async" && exprExpected) {
+            prevTokenKind = methodKeySpot ? "propName" : "other";
+            canRegex = false;
+            // `const f = async function() {} / 2;` 保持表达式上下文供后续 function/class 继承
+          } else if (EXPR_PREFIX_WORDS.has(word)) {
+            prevTokenKind = methodKeySpot ? "propName" : "other";
+            canRegex = true;
+            exprExpected = true;
+          } else if (STMT_REGEX_WORDS.has(word)) {
+            prevTokenKind = methodKeySpot ? "propName" : "other";
+            canRegex = true;
+            exprExpected = false;
+          } else {
+            prevTokenKind = methodKeySpot ? "propName" : "other";
+            canRegex = false;
+            exprExpected = false;
+          }
         }
-        canRegex = REGEX_AFTER_WORDS.has(word);
       } else {
         expectingFnBody = false;
         canRegex = false;
-        prevTokenKind = "ident";
+        exprExpected = false;
+        prevTokenKind = "other";
       }
       i = j;
       continue;
@@ -305,24 +547,124 @@ export function hasTopLevelReturn(script: string): boolean {
     if (/[0-9]/.test(ch)) {
       let j = i + 1;
       while (j < script.length && /[\w.]/.test(script[j]!)) j++;
+      const isMethodName = atMethodNamePos();
       canRegex = false;
+      exprExpected = false;
       afterDot = false;
       afterArrow = false;
       expectingFnBody = false;
       expectingMethodBody = false;
-      prevTokenKind = "other";
+      prevTokenKind = isMethodName ? "propName" : "other";
       i = j;
       continue;
     }
-    // `function* foo()` 中的 `*` 保留 expectingFnBody；其余标点一律清掉防泄漏
+    // 标点符号处理
     if (!(ch === "*" && expectingFnBody)) {
       expectingFnBody = false;
     }
     expectingMethodBody = false;
-    canRegex = true;
     afterDot = false;
     afterArrow = false;
     prevTokenKind = "other";
+
+    const top = topBrace();
+    if (ch === ";") {
+      if (expectingClassBody && parenDepth === classParenDepth && bracketDepth === classBracketDepth) {
+        expectingClassBody = false;
+      }
+      if (
+        top &&
+        top.kind === "class" &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth
+      ) {
+        top.inClassFieldInit = false;
+      }
+      canRegex = true;
+      exprExpected = false;
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      if (
+        top &&
+        top.kind === "object" &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth
+      ) {
+        top.expectingObjKey = true;
+      }
+      canRegex = true;
+      exprExpected = true;
+      i++;
+      continue;
+    }
+    if (ch === "?") {
+      if (script[i + 1] === "." && !/[0-9]/.test(script[i + 2] ?? "")) {
+        // 可选链 `?.`
+        afterDot = true;
+        canRegex = false;
+        exprExpected = false;
+        i += 2;
+        continue;
+      }
+      if (script[i + 1] === "?") {
+        // 空值合并 `??` / `??=`
+        canRegex = true;
+        exprExpected = true;
+        i += script[i + 2] === "=" ? 3 : 2;
+        continue;
+      }
+      ternaryDepth++;
+      canRegex = true;
+      exprExpected = true;
+      i++;
+      continue;
+    }
+    if (ch === ":") {
+      if (
+        top &&
+        top.kind === "object" &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth &&
+        top.expectingObjKey === true
+      ) {
+        top.expectingObjKey = false;
+        canRegex = true;
+        exprExpected = true;
+      } else if (ternaryDepth > 0) {
+        ternaryDepth--;
+        canRegex = true;
+        exprExpected = true;
+      } else {
+        canRegex = true;
+        exprExpected = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "=" && script[i + 1] !== "=") {
+      if (
+        top &&
+        top.kind === "class" &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth
+      ) {
+        top.inClassFieldInit = true;
+      }
+      canRegex = true;
+      exprExpected = true;
+      i++;
+      continue;
+    }
+    if ((ch === "+" && script[i + 1] === "+") || (ch === "-" && script[i + 1] === "-")) {
+      canRegex = false;
+      exprExpected = false;
+      i += 2;
+      continue;
+    }
+    canRegex = true;
+    exprExpected = true;
     i++;
   }
   return false;

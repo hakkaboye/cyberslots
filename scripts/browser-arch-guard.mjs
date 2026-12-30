@@ -840,22 +840,16 @@ function analyzeFile(root, rel) {
                   ? 'dynamic import'
                   : 'require',
           );
-          if (resolved.kind === 'file' && resolved.target.startsWith('src/main/browser/toolDefs/') && clause?.namedBindings) {
-          if (ts.isNamedImports(clause.namedBindings)) {
-            for (const el of clause.namedBindings.elements) {
-              if (!el.isTypeOnly) toolDefImportedLocals.add(el.name.text);
-            }
-          }
-        }
-        if (resolved.kind === 'file' && resolved.target === 'src/main/browser/hostTypes.ts' && clause?.namedBindings) {
-          if (ts.isNamespaceImport(clause.namedBindings)) {
-            hostTypesNamespaces.add(clause.namedBindings.name.text);
-          }
-        }
-        if (resolved.kind === 'file' && FORBIDDEN_UTIL_WRITE_FILES.has(resolved.target)) {
+          if (resolved.kind === 'file' && FORBIDDEN_UTIL_WRITE_FILES.has(resolved.target)) {
             writeViolations.push({
               line: lineOf(node),
               detail: `禁止在 artifactBroker.ts 之外动态加载 ${resolved.target}`,
+            });
+          }
+          if (resolved.kind === 'file' && resolved.target === 'src/main/browser/hostTypes.ts' && !IS_BUILTIN_HOST_ALLOWED_FILES.has(rel)) {
+            builtinHostViolations.push({
+              line: lineOf(node),
+              detail: `禁止在业务层动态加载 ${resolved.target}（可能绕过 B6 isBuiltinHost 静态检查）`,
             });
           }
         }
@@ -1382,7 +1376,44 @@ function runSelftest() {
     rmSync(path.join(tmp, 'src/main/browser/bridgeIndirect.ts'), { force: true });
     rmSync(path.join(tmp, 'src/main/browser/builtinBridgeModel.ts'), { force: true });
 
-    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6/BridgeModel-purity verified)');
+    // 11. Wave 3 L0 leaves (evalWrap.ts & mockContinueHeaders.ts) positive + violation + dynamic import regression
+    write('src/main/browser/evalWrap.ts', 'export const hasTopLevelReturn = (s: string) => s.includes("return");\n');
+    write('src/main/browser/mockContinueHeaders.ts', 'export const checkHdr = (k: string) => k.length > 0;\n');
+    write('src/main/browser/policy.ts', 'import { hasTopLevelReturn } from "./evalWrap";\nimport { checkHdr } from "./mockContinueHeaders";\nexport const TOOLS = [hasTopLevelReturn, checkHdr];\n');
+    const l0LeavesOk = scanBrowserArch(tmp);
+    if (l0LeavesOk.violations.length !== 0) {
+      throw new Error(`selftest Wave 3 L0 leaves positive case failed: ${JSON.stringify(l0LeavesOk)}`);
+    }
+    write('src/main/browser/evalWrap.ts', 'import { app } from "electron";\nexport const x = app;\n');
+    assertCaught('B2-evalWrap-electron', 'B2', 'electron');
+    write('src/main/browser/evalWrap.ts', 'export const hasTopLevelReturn = () => false;\n');
+    write('src/main/browser/mockContinueHeaders.ts', 'import { chromium } from "playwright-core";\nexport const x = chromium;\n');
+    assertCaught('B2-mockContinueHeaders-pw', 'B2', 'playwright-core');
+    write('src/main/browser/mockContinueHeaders.ts', 'export const checkHdr = () => true;\n');
+    write('src/main/browser/policy.ts', 'export const TOOLS = [];\n');
+
+    // Dynamic literal import/require on toolDefs & hostTypes must not throw ReferenceError
+    write('src/main/browser/consoleTool.ts', 'export const loadDefs = () => import("./toolDefs/index");\n');
+    const dynDefsRes = scanBrowserArch(tmp);
+    if (dynDefsRes.violations.length !== 0) {
+      throw new Error(`selftest dynamic toolDefs import false positive: ${JSON.stringify(dynDefsRes)}`);
+    }
+    write('src/main/browser/consoleTool.ts', 'export const loadHost = () => require("./hostTypes");\n');
+    assertCaught('B6-dynamic-require-hostTypes', 'B6', 'hostTypes');
+    write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
+
+    // Missing browser directory must fail-closed (0 files scanned)
+    const emptyTmp = mkdtempSync(path.join(os.tmpdir(), 'cs-browser-arch-empty-'));
+    try {
+      const emptyScan = scanBrowserArch(emptyTmp);
+      if (emptyScan.scanned !== 0) {
+        throw new Error(`selftest empty dir expected 0 scanned files: ${JSON.stringify(emptyScan)}`);
+      }
+    } finally {
+      rmSync(emptyTmp, { recursive: true, force: true });
+    }
+
+    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6/BridgeModel-purity/Wave3-L0-dyn verified)');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1394,6 +1425,10 @@ function main() {
     return;
   }
   const { scanned, skippedTests, violations } = scanBrowserArch(ROOT);
+  if (scanned === 0) {
+    console.error('[browser-arch-guard] FAIL: 扫描到 0 个生产文件（src/main/browser 目录可能缺失或不可读），拒绝假绿通过');
+    process.exit(1);
+  }
   if (violations.length > 0) {
     console.error(`[browser-arch-guard] FAIL: ${violations.length} 条架构违规（扫描 ${scanned} 个生产文件，跳过测试 ${skippedTests} 个）：`);
     for (const v of violations) {

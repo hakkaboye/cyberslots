@@ -62,7 +62,6 @@ import {
   decideGate,
   effectiveTier,
   grantKey,
-  hasSavePathArg,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
   requiresPerCallApproval,
@@ -805,17 +804,21 @@ export class ToolPipeline {
       const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
       const isYoloMode = sessInfo?.permissionMode === "yolo" && !sessInfo?.planMode;
       let retryTarget:
-        | { page: Page; url: string; builtinTarget?: BuiltinTargetIdentity }
+        | { page: Page; url: string; origin: string; builtinTarget?: BuiltinTargetIdentity }
         | undefined;
       let inspectSnap: InspectContextSnapshot | undefined;
       let usedDevtoolsBypass = false;
       const captureRetryTarget = async (page: Page) => {
         const url = page.url();
-        if (!resolvePageDriver(h.host).isBuiltin || !h.inspectContextSnapshot) return { page, url };
+        const origin = originKeyOfUrl(url);
+        if (!resolvePageDriver(h.host).isBuiltin || !h.inspectContextSnapshot) {
+          return { page, url, origin };
+        }
         const snap = await h.inspectContextSnapshot(sessionId, def.name, args).catch(() => undefined);
         return {
           page,
           url,
+          origin,
           ...(snap?.builtinTarget ? { builtinTarget: snap.builtinTarget } : {}),
         };
       };
@@ -885,12 +888,13 @@ export class ToolPipeline {
             });
           }
         } else {
+          // 所有需既有页面的非 inspect 审批动作统一在审批前固定目标身份（page + URL + origin + builtinTarget），
+          // 防止审批等待期间切页签或同页跨源导航绕过用户授权（inspect 档由 inspectSnap 承担同类复核）。
           const needsPreApprovalTargetPin =
-            def.name === "mock_route" ||
-            (sensitive && (def.name === "fill" || def.name === "fill_form")) ||
-            (def.name === "take_screenshot" && args.dismissOverlays === true) ||
-            (def.name === "evaluate_script" && hasSavePathArg(def, args)) ||
-            (def.name === "click" && typeof args.repeat === "number" && args.repeat > 1);
+            tier !== "inspect" &&
+            def.name !== "new_page" &&
+            def.name !== "list_pages" &&
+            def.name !== "get_capabilities";
           if (needsPreApprovalTargetPin) {
             const probe = await h.resolveProbePage(sessionId, def.name, args);
             retryTarget = probe ? await captureRetryTarget(probe) : undefined;
@@ -966,12 +970,16 @@ export class ToolPipeline {
       let sensitiveRetried = false;
       const retryPageCurrent = async (page: Page): Promise<boolean> => {
         const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+        const expectedOrigin =
+          retryTarget?.origin ??
+          (typeof expectedUrl === "string" ? originKeyOfUrl(expectedUrl) : undefined);
         if (
           isSessionStale() ||
           isCallAborted() ||
           page.isClosed() ||
           expectedUrl === undefined ||
-          page.url() !== expectedUrl
+          page.url() !== expectedUrl ||
+          (expectedOrigin !== undefined && originKeyOfUrl(page.url()) !== expectedOrigin)
         ) {
           return false;
         }

@@ -22,6 +22,7 @@ import {
   MOCK_CONFLICT_POLICIES,
   parseContinueHeaders,
   validateJsonBodyIfApplicable,
+  validateJsonBufferIfApplicable,
   type MockConflictPolicy,
 } from "./mockContinueHeaders";
 
@@ -240,6 +241,36 @@ export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolea
   });
 }
 
+/** 递归提取单条、sequence 或 batch 中的全部 `bodyPath` 文件 basename（绝不回显完整绝对路径）。 */
+export function extractMockBodyPathBasenames(args: Record<string, unknown>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const collect = (node: unknown): void => {
+    if (!node || typeof node !== "object" || Array.isArray(node)) return;
+    const obj = node as Record<string, unknown>;
+    if (typeof obj.bodyPath === "string" && obj.bodyPath.trim()) {
+      const base = pathBaseName(obj.bodyPath.trim()) || "(file)";
+      if (!seen.has(base)) {
+        seen.add(base);
+        out.push(base);
+      }
+    }
+    if (Array.isArray(obj.sequence)) {
+      for (const step of obj.sequence) collect(step);
+    }
+    if (Array.isArray(obj.batch)) {
+      for (const entry of obj.batch) collect(entry);
+    }
+  };
+  collect(args);
+  return out;
+}
+
+/** 规则是否在顶层、sequence 或 batch 任意步骤中包含 `bodyPath`（本地文件内容外发给页面）。 */
+export function mockRouteHasBodyPath(args: Record<string, unknown>): boolean {
+  return extractMockBodyPathBasenames(args).length > 0;
+}
+
 /**
  * `mock_route` 中**任何档位都必须逐次审批**的子能力（默认档本就审批，此判定
  * 只影响免审批档 auto/yolo 是否直通）：
@@ -252,13 +283,19 @@ export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolea
  *   数据外带路径（含 HttpOnly / SameSite=Strict 凭据）。
  * - `set-cookie` 响应头：`fulfill` 可直接写入 HttpOnly 与同站兄弟域 Cookie，
  *   `document.cookie` 做不到（会话污染 / session fixation）。
- *
- * 静态响应、序列、延迟、abort、二进制正文不在此列：它们只写假数据，yolo 下
- * `evaluate_script` 本就能等价改写，单独加闸不构成额外防线。
+ * - `continueHeaders`：向真实后端转发请求并注入请求头。
+ * - `bodyPath`（顶层 / `sequence` / `batch`）：读取本地文件并作为响应正文交给页面，
+ *   在 `auto`/`yolo` 下同样必须逐次审批，防止免审批将工作区/下载文件内容外发给页面。
  */
 export function mockRouteRequiresApprovalAnyTier(args: Record<string, unknown>): boolean {
   const batchFetchReal = Array.isArray(args.batch) && args.batch.some((entry) => !!entry && typeof entry === "object" && !Array.isArray(entry) && (entry as Record<string, unknown>).fetchReal === true);
-  return args.fetchReal === true || batchFetchReal || mockRouteSetsCookieHeader(args) || hasContinueHeadersArg(args);
+  return (
+    args.fetchReal === true ||
+    batchFetchReal ||
+    mockRouteSetsCookieHeader(args) ||
+    hasContinueHeadersArg(args) ||
+    mockRouteHasBodyPath(args)
+  );
 }
 
 type MatchTarget = "pathname" | "pathQuery" | "href" | "originPath";
@@ -480,13 +517,12 @@ function parseResponseStep(raw: unknown): StepResult {
   }
   const parsedHeaders = parseHeaders(args.headers, "headers");
   if (!parsedHeaders.ok) return parsedHeaders;
-  const effectiveTextBody =
+  const jsonBodyErr =
     typeof body === "string"
-      ? body
+      ? validateJsonBodyIfApplicable(parsedHeaders.value, body)
       : bodyBase64 !== undefined
-        ? Buffer.from(bodyBase64, "base64").toString("utf8")
+        ? validateJsonBufferIfApplicable(parsedHeaders.value, Buffer.from(bodyBase64, "base64"))
         : undefined;
-  const jsonBodyErr = validateJsonBodyIfApplicable(parsedHeaders.value, effectiveTextBody);
   if (jsonBodyErr) return { ok: false, error: jsonBodyErr };
   let fail: MockAbortReason | undefined;
   if (args.fail !== undefined) {
@@ -1018,6 +1054,7 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
     const realItems: string[] = [];
     const cookieNums: string[] = [];
     const continueItems: string[] = [];
+    const bodyPathItems: string[] = [];
     entries.forEach((entry, idx) => {
       if (entry.fetchReal === true) {
         const method = typeof entry.method === "string" ? entry.method.toUpperCase() : L("(任意方法)", "(any method)");
@@ -1033,6 +1070,15 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
           L(
             `第 ${idx + 1} 条([${names.join(", ")}])`,
             `#${idx + 1}([${names.join(", ")}])`,
+          ),
+        );
+      }
+      const entryFiles = extractMockBodyPathBasenames(entry);
+      if (entryFiles.length > 0) {
+        bodyPathItems.push(
+          L(
+            `第 ${idx + 1} 条(${entryFiles.join(", ")})`,
+            `#${idx + 1}(${entryFiles.join(", ")})`,
           ),
         );
       }
@@ -1059,6 +1105,14 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
         L(
           `${continueItems.join("、")} 使用 continueHeaders 向真实后端转发请求并注入请求头（仅显示头名，不回显值）`,
           `${continueItems.join(", ")} use continueHeaders to forward requests to real backend with injected headers (header names only, values hidden)`,
+        ),
+      );
+    }
+    if (bodyPathItems.length > 0) {
+      clauses.push(
+        L(
+          `${bodyPathItems.join("、")} 使用 bodyPath 读取本地文件并作为页面响应外发`,
+          `${bodyPathItems.join(", ")} use bodyPath to read local files and deliver them as page responses`,
         ),
       );
     }
@@ -1092,6 +1146,13 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
     return L(
       `拦截并改写网络响应必须经用户逐次审批；响应头会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）${implicitMockGuardSummary(args)}`,
       `Intercepting and modifying network responses requires per-call approval; response headers write Set-Cookie (can overwrite real site cookies including HttpOnly)${implicitMockGuardSummary(args)}`,
+    );
+  }
+  const bodyPathFiles = extractMockBodyPathBasenames(args);
+  if (bodyPathFiles.length > 0) {
+    return L(
+      `拦截并改写网络响应必须经用户逐次审批；bodyPath 将读取本地文件（${bodyPathFiles.join(", ")}）并作为页面响应外发${implicitMockGuardSummary(args)}`,
+      `Intercepting and modifying network responses requires per-call approval; bodyPath reads local file(s) (${bodyPathFiles.join(", ")}) and delivers them as page responses${implicitMockGuardSummary(args)}`,
     );
   }
   return L(

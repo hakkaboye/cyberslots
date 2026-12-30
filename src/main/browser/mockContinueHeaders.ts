@@ -185,15 +185,18 @@ export function formatContinueHeadersDisclosure(names: readonly string[]): strin
   );
 }
 
+function isJsonContentTypeHeader(headers: Record<string, string>): boolean {
+  const ctEntry = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type");
+  return Boolean(ctEntry && /\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/i.test(ctEntry[1]));
+}
+
 /** 当响应头声明 JSON（application/json 或 +json）且提供非空字符串 body 时校验合法 JSON。 */
 export function validateJsonBodyIfApplicable(
   headers: Record<string, string>,
   body: string | undefined,
 ): string | undefined {
   if (typeof body !== "string" || body.length === 0) return undefined;
-  const ctEntry = Object.entries(headers).find(([k]) => k.toLowerCase() === "content-type");
-  if (!ctEntry) return undefined;
-  if (!/\bapplication\/(?:[a-z0-9.+-]+\+)?json\b/i.test(ctEntry[1])) return undefined;
+  if (!isJsonContentTypeHeader(headers)) return undefined;
   try {
     JSON.parse(body);
     return undefined;
@@ -204,6 +207,28 @@ export function validateJsonBodyIfApplicable(
       `content-type is JSON, but body is not valid JSON: ${detail}`,
     );
   }
+}
+
+/**
+ * 当响应头声明 JSON 且正文以二进制字节（`bodyBase64` / `bodyPath`）提供时，
+ * 先经严格 UTF-8（`fatal: true`）解码拒绝非法字节序列，再校验合法 JSON。
+ */
+export function validateJsonBufferIfApplicable(
+  headers: Record<string, string>,
+  bytes: Uint8Array | undefined,
+): string | undefined {
+  if (!bytes || bytes.byteLength === 0) return undefined;
+  if (!isJsonContentTypeHeader(headers)) return undefined;
+  let decoded: string;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return L(
+      "content-type 为 JSON，但二进制正文包含非法 UTF-8 字节序列",
+      "content-type is JSON, but binary body contains invalid UTF-8 byte sequences",
+    );
+  }
+  return validateJsonBodyIfApplicable(headers, decoded);
 }
 
 export interface MockConflictDetail {

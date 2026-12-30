@@ -17,7 +17,13 @@ import {
   runHtml5CdpDrag,
   type DragDiffSummary,
 } from "./dragHtml5";
-import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
+import { clickInFrames, resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
+import {
+  clickButtonBadge,
+  formatClickActionVerb,
+  normalizeClickOptions,
+  runRepeatedClick,
+} from "./inputClickOptions";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
@@ -604,4 +610,133 @@ export async function runPressKeyTool(
       mainLang(),
     ) + targetTag,
   );
+}
+
+export interface ClickToolHost {
+  beginActionScope(
+    sessionId: string,
+    ref: SessionBucket,
+    page: Page,
+    kind: ActionKind,
+    includeSnapshot: boolean,
+  ): ActionScope;
+  scoped<T>(
+    sessionId: string,
+    ref: SessionBucket,
+    scope: ActionScope,
+    execution: ExecutionContext,
+    fn: () => Promise<T>,
+  ): Promise<T>;
+  isBackgroundAgentPage(sessionId: string, ref: SessionBucket, page: Page): boolean;
+  clickByUid(
+    ps: PageRuntimeSession,
+    page: Page,
+    uid: number,
+    opts?: { button?: "left" | "right" | "middle"; dblClick?: boolean; force?: boolean },
+  ): Promise<string | undefined>;
+  outcomeSuffix(scope: ActionScope): string;
+  targetTagOf(page: Page): string;
+  psOf(page: Page): PageRuntimeSession;
+  maybeAppendSnapshot(
+    ps: PageRuntimeSession,
+    page: Page,
+    base: string,
+    args: Record<string, unknown>,
+  ): Promise<string>;
+}
+
+/**
+ * `click` 统一执行入口：
+ * - 单击（`repeat <= 1`）零额外 async 包装直通 `h.scoped`，保持 `Target closed` 与 `onGone` 同 tick 竞争优先级；
+ * - 连续点击（`repeat > 1`）用单个 `ActionScope` 覆盖整段 `runRepeatedClick`，杜绝第 2 轮撞已 dispose scope 的 AbortError，
+ *   并在中途导航/弹窗/关页/超时/中止时立即早退。
+ */
+export async function runClickTool(
+  h: ClickToolHost,
+  sessionId: string,
+  ref: SessionBucket,
+  ps: PageRuntimeSession,
+  page: Page,
+  args: Record<string, unknown>,
+  execution: ExecutionContext,
+  signal?: AbortSignal,
+): Promise<PageToolResult> {
+  const uid = typeof args.uid === "number" ? args.uid : undefined;
+  const selector = String(args.selector ?? "");
+  const clickOpts = normalizeClickOptions(args);
+  if (uid === undefined && !selector) {
+    return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
+  }
+  const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
+  const clickForce = clickOpts.force || (uid === undefined && h.isBackgroundAgentPage(sessionId, ref, page));
+  let clickRun: { completed: number; error?: string; stoppedByTimeCap?: boolean };
+  if (clickOpts.repeat <= 1) {
+    let singleErr: string | undefined;
+    if (uid !== undefined) {
+      singleErr = await h.scoped(sessionId, ref, scope, execution, () =>
+        h.clickByUid(ps, page, uid, {
+          button: clickOpts.button,
+          dblClick: clickOpts.dblClick,
+          force: clickOpts.force,
+        }),
+      );
+    } else {
+      await h.scoped(sessionId, ref, scope, execution, () =>
+        clickInFrames(page, selector, {
+          button: clickOpts.button,
+          dblClick: clickOpts.dblClick,
+          timeout: 10_000,
+          force: clickForce,
+        }),
+      );
+    }
+    clickRun = singleErr ? { completed: 0, error: singleErr } : { completed: 1 };
+  } else {
+    clickRun = { completed: 0 };
+    await h.scoped(sessionId, ref, scope, execution, async () => {
+      clickRun = await runRepeatedClick(
+        clickOpts.repeat,
+        clickOpts.intervalMs,
+        async (_idx, remainingMs) => {
+          if (uid !== undefined) {
+            return h.clickByUid(ps, page, uid, {
+              button: clickOpts.button,
+              dblClick: clickOpts.dblClick,
+              force: clickOpts.force,
+            });
+          }
+          await clickInFrames(page, selector, {
+            button: clickOpts.button,
+            dblClick: clickOpts.dblClick,
+            timeout: Math.min(10_000, remainingMs),
+            force: clickForce,
+          });
+          return undefined;
+        },
+        () =>
+          Boolean(
+            scope.outcome.dialogOpen ||
+              scope.outcome.pageClosed ||
+              scope.outcome.navigated ||
+              scope.outcome.popups.length > 0 ||
+              signal?.aborted,
+          ),
+      );
+    });
+  }
+  if (clickRun.error && !scope.outcome.dialogOpen) {
+    const partial = clickOpts.repeat > 1 ? ` [completed=${clickRun.completed}/${clickOpts.repeat}]` : "";
+    return textResult(
+      clickRun.error.startsWith("{") ? clickRun.error : `${clickRun.error}${partial}${h.outcomeSuffix(scope)}`,
+      true,
+    );
+  }
+  const verb = formatClickActionVerb(clickOpts);
+  const badge = clickButtonBadge({ ...clickOpts, repeat: clickRun.completed });
+  const base =
+    (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) +
+    badge +
+    h.outcomeSuffix(scope) +
+    h.targetTagOf(scope.activePage);
+  return textResult(await h.maybeAppendSnapshot(h.psOf(scope.activePage), scope.activePage, base, args));
 }

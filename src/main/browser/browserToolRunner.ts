@@ -30,7 +30,6 @@ import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
 import { settleDomQuiet } from "./domQuiet";
 import { runEmulateTool } from "./emulateTool";
 import {
-  clickInFrames,
   evaluateInFrame,
   evaluateWithArgs,
   extractContentInFrames,
@@ -40,12 +39,6 @@ import {
   waitForTextInFrames,
   withNavEnhancements,
 } from "./frameTools";
-import {
-  clickButtonBadge,
-  formatClickActionVerb,
-  normalizeClickOptions,
-  runRepeatedClick,
-} from "./inputClickOptions";
 import { runInitScriptCrudAction } from "./initScriptManager";
 import { runSpaSoftNavigation } from "./spaRouteNav";
 import { runClickAtTool } from "./hitTestProbe";
@@ -53,6 +46,7 @@ import { runHoverAction } from "./hoverAction";
 import type { BrowserHostLike } from "./hostTypes";
 import { resolvePageDriver } from "./pageDriver";
 import {
+  runClickTool,
   runDragTool,
   runHandleDialogToolOutcome,
   runPressKeyTool,
@@ -945,55 +939,25 @@ async function runBrowserToolBodyDispatch(
       return textResult(found.text);
     }
     case "click": {
-      const uid = typeof args.uid === "number" ? args.uid : undefined;
-      const selector = String(args.selector ?? "");
-      const clickOpts = normalizeClickOptions(args);
-      if (uid === undefined && !selector)
-        return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
-      const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
-      const clickForce = clickOpts.force || (uid === undefined && h.isBackgroundAgentPage(sessionId, ref, page));
-      let clickRun: { completed: number; error?: string; stoppedByTimeCap?: boolean } = { completed: 0 };
-      await h.scoped(sessionId, ref, scope, execution, async () => {
-        clickRun = await runRepeatedClick(
-          clickOpts.repeat,
-          clickOpts.intervalMs,
-          async (_idx, remainingMs) => {
-            if (uid !== undefined) {
-              return h.clickByUid(ps, page, uid, { button: clickOpts.button, dblClick: clickOpts.dblClick, force: clickOpts.force });
-            }
-            await clickInFrames(page, selector, {
-              button: clickOpts.button,
-              dblClick: clickOpts.dblClick,
-              timeout: clickOpts.repeat > 1 ? Math.min(10_000, remainingMs) : 10_000,
-              force: clickForce,
-            });
-            return undefined;
-          },
-          () =>
-            Boolean(
-              scope.outcome.dialogOpen ||
-                scope.outcome.pageClosed ||
-                scope.outcome.navigated ||
-                scope.outcome.popups.length > 0 ||
-                signal?.aborted,
-            ),
-        );
-      });
-      if (clickRun.error && !scope.outcome.dialogOpen) {
-        const partial = clickOpts.repeat > 1 ? ` [completed=${clickRun.completed}/${clickOpts.repeat}]` : "";
-        return textResult(
-          clickRun.error.startsWith("{") ? clickRun.error : `${clickRun.error}${partial}${outcomeSuffix(scope)}`,
-          true,
-        );
-      }
-      const verb = formatClickActionVerb(clickOpts);
-      const badge = clickButtonBadge({ ...clickOpts, repeat: clickRun.completed });
-      const base =
-        (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) +
-        badge +
-        outcomeSuffix(scope) +
-        targetTagOf(scope.activePage);
-      return textResult(await h.maybeAppendSnapshot(psOf(scope.activePage), scope.activePage, base, args));
+      return runClickTool(
+        {
+          beginActionScope: (sid, r, p, k, inc) => h.beginActionScope(sid, r, p, k, inc),
+          scoped: (sid, r, s, ex, fn) => h.scoped(sid, r, s, ex, fn),
+          isBackgroundAgentPage: (sid, r, p) => h.isBackgroundAgentPage(sid, r, p),
+          clickByUid: (pSession, p, u, o) => h.clickByUid(pSession, p, u, o),
+          outcomeSuffix: (s) => outcomeSuffix(s),
+          targetTagOf,
+          psOf,
+          maybeAppendSnapshot: (pSession, p, b, a) => h.maybeAppendSnapshot(pSession, p, b, a),
+        },
+        sessionId,
+        ref,
+        ps,
+        page,
+        args,
+        execution,
+        signal,
+      );
     }
     case "fill": {
       const uid = typeof args.uid === "number" ? args.uid : undefined;

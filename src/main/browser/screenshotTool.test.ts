@@ -953,6 +953,9 @@ describe("screenshotTool — execution", () => {
     expect(ev.dismissedOverlays).toBe(1);
     const dismissCalls = evalScripts.filter((s) => s.includes("__csOverlayDismissStash"));
     expect(dismissCalls).toHaveLength(2); // 1 apply + 1 finally restore
+    expect(dismissCalls[0]).toContain("tryHide");
+    expect(dismissCalls[1]).toContain("delete stash[token]");
+    expect(dismissCalls[1]).not.toContain("tryHide");
 
     // 3. captureImage 抛错时 finally 仍必须恢复浮层；scaleMode='device' 与显式 scale 冲突被校验器拒绝
     const { validateTakeScreenshotArgs } = await import("./screenshotArgs");
@@ -975,5 +978,8 @@ describe("screenshotTool — execution", () => {
     expect(failRes.isError).toBe(true);
     const afterDismissCalls = evalScripts.slice(beforeLen).filter((s) => s.includes("__csOverlayDismissStash"));
     expect(afterDismissCalls).toHaveLength(2); // 1 apply + 1 finally restore even on throw
+    expect(afterDismissCalls[0]).toContain("tryHide");
+    expect(afterDismissCalls[1]).toContain("delete stash[token]");
+    expect(afterDismissCalls[1]).not.toContain("tryHide");
   });
 });

@@ -316,3 +316,72 @@ export function readAuthorizedScriptFile(
     }
   }
 }
+
+export type SafeRegularFileReadResult =
+  | { ok: true; buffer: Buffer }
+  | { ok: false; reason: "not-file" | "too-large" | "file-changed" | "read-failed"; size?: number; detail?: string };
+
+/**
+ * 已通过路径准入（含 `admitUploadPath` 的 `lstatSync` 非 symlink 复核）的普通文件安全二进制读取：
+ * `openSync(O_RDONLY | O_NOFOLLOW)` → 前置 `fstatSync` 核对类型/体积 →
+ * 有界 `readSync` 循环（上限 `maxBytes`，绝不先整文件分配内存）→ 后置 `fstatSync` 复核身份与未并发改写。
+ */
+export function readSafeRegularFileBytes(
+  realPath: string,
+  maxBytes: number,
+): SafeRegularFileReadResult {
+  let fd: number | undefined;
+  try {
+    fd = openSync(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const stBefore = fstatSync(fd);
+    if (!stBefore.isFile()) {
+      return { ok: false, reason: "not-file" };
+    }
+    if (stBefore.size > maxBytes) {
+      return { ok: false, reason: "too-large", size: stBefore.size };
+    }
+    const maxTotal = maxBytes + 1;
+    const chunkBuf = Buffer.allocUnsafe(Math.min(65_536, maxTotal));
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+    for (;;) {
+      const remaining = maxTotal - totalRead;
+      if (remaining <= 0) break;
+      const toRead = Math.min(chunkBuf.length, remaining);
+      const n = readSync(fd, chunkBuf, 0, toRead, null);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)));
+      totalRead += n;
+      if (totalRead > maxBytes) {
+        return { ok: false, reason: "too-large", size: totalRead };
+      }
+    }
+    const stAfter = fstatSync(fd);
+    if (
+      !stAfter.isFile() ||
+      stAfter.dev !== stBefore.dev ||
+      stAfter.ino !== stBefore.ino ||
+      stAfter.size !== stBefore.size ||
+      stAfter.mtimeMs !== stBefore.mtimeMs ||
+      stAfter.ctimeMs !== stBefore.ctimeMs ||
+      totalRead !== stAfter.size
+    ) {
+      return { ok: false, reason: "file-changed" };
+    }
+    return { ok: true, buffer: Buffer.concat(chunks, totalRead) };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "read-failed",
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}

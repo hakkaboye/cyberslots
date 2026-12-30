@@ -10,7 +10,7 @@
 import type { Route } from "playwright-core";
 
 import { L } from "../i18n";
-import { mergeHeaders, validateJsonBodyIfApplicable } from "./mockContinueHeaders";
+import { mergeHeaders, validateJsonBufferIfApplicable } from "./mockContinueHeaders";
 
 export function realResponseRejection(
   headers: Record<string, string>,
@@ -35,7 +35,7 @@ export function validateLoadedMockBody(
       `bodyPath file size (${buffer.byteLength} bytes) exceeds limit ${maxBytes} bytes`,
     );
   }
-  return validateJsonBodyIfApplicable(headers, buffer.toString("utf8"));
+  return validateJsonBufferIfApplicable(headers, buffer);
 }
 
 /**

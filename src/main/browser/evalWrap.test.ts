@@ -60,4 +60,31 @@ describe("evalWrap — compile-time top-level return detection & wrapping", () =
     // 对象键 { function: 1 } 不得让 expectingFnBody 泄漏到后续 if 块
     expect(hasTopLevelReturn("const o = { function: 1 }; if (x) { return 1; }")).toBe(true);
   });
+
+  it("Wave 3 R2 Remediation：字符串/数字/私有方法名、注释插空、ASI 块、表达式 } 后除号与模板插值注释内反引号均精确执行", async () => {
+    // 1) 字符串/数字/私有方法名与 return 成员名：绝不误包，真实执行保持原完成值
+    for (const [src, expected] of [
+      ['const o = { "foo"() { return 1; } }; o.foo();', 1],
+      ['const o = { 1() { return 2; } }; o[1]();', 2],
+      ['class A { "bar"() { return 3; } 2() { return 4; } #p() { return 5; } run() { return this.#p(); } }; new A()["bar"]() + new A().run();', 8],
+      ['const o = { return() { return 9; } }; o.return();', 9],
+      ['function foo /*c*/ () { return 42; }; foo();', 42],
+    ] as const) {
+      expect(hasTopLevelReturn(src), src).toBe(false);
+      expect(await (0, eval)(buildUserEvalExpression(src)), `exec ${src}`).toBe(expected);
+    }
+
+    // 2) ASI 分隔语句块、表达式 } 后除号、async function 表达式 } 后除号、模板插值注释含反引号：必须包裹并正确返回
+    for (const [src, expected] of [
+      ['const foo = () => 0; if (true) { foo()\n{ return 42; } }', 42],
+      ['const x = {} / 2; return 42;', 42],
+      ['const f = function() {} / 2; return 42;', 42],
+      ['const g = async function() {} / 2; return 42;', 42],
+      ['const C = class {} / 2; return 42;', 42],
+      ['const s = `${/* ` */ 1}`; return 42;', 42],
+    ] as const) {
+      expect(hasTopLevelReturn(src), src).toBe(true);
+      expect(await (0, eval)(buildUserEvalExpression(src)), `exec ${src}`).toBe(expected);
+    }
+  });
 });

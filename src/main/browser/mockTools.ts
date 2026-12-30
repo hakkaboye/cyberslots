@@ -1,5 +1,3 @@
-import { lstatSync, readFileSync } from "node:fs";
-
 import type { Page, Route } from "playwright-core";
 
 import { log } from "../log/logger";
@@ -33,6 +31,7 @@ import {
   realResponseRejection,
   validateLoadedMockBody,
 } from "./mockRouteDelivery";
+import { readSafeRegularFileBytes } from "./uploadPath";
 import { earlyMockToolResult as earlyMockToolResultImpl, mockPolicyReceipt } from "./mockEarly";
 import {
   formatMockPattern,
@@ -988,30 +987,33 @@ export function createMockBodyPathReader(
         ),
       };
     }
-    try {
-      const st = lstatSync(verdict.realPath);
-      if (st.isSymbolicLink() || !st.isFile()) {
-        return {
-          ok: false,
-          error: L("读取 Mock 本地文件失败：目标不是普通文件", "Failed to read mock local file: target is not a regular file"),
-        };
-      }
-      if (st.size > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
-        return {
-          ok: false,
-          error: L(
-            `读取 Mock 本地文件失败：文件大小（${st.size} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
-            `Failed to read mock local file: size (${st.size} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
-          ),
-        };
-      }
-      return { ok: true, buffer: readFileSync(verdict.realPath) };
-    } catch (err) {
+    const loaded = readSafeRegularFileBytes(verdict.realPath, MOCK_ROUTE_LIMITS.bodyMaxBytes);
+    if (loaded.ok) return loaded;
+    if (loaded.reason === "not-file") {
       return {
         ok: false,
-        error: L(`读取 Mock 本地文件失败：${errorText(err)}`, `Failed to read mock local file: ${errorText(err)}`),
+        error: L("读取 Mock 本地文件失败：目标不是普通文件", "Failed to read mock local file: target is not a regular file"),
       };
     }
+    if (loaded.reason === "too-large") {
+      return {
+        ok: false,
+        error: L(
+          `读取 Mock 本地文件失败：文件大小（${loaded.size ?? `>${MOCK_ROUTE_LIMITS.bodyMaxBytes}`} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+          `Failed to read mock local file: size (${loaded.size ?? `>${MOCK_ROUTE_LIMITS.bodyMaxBytes}`} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+        ),
+      };
+    }
+    if (loaded.reason === "file-changed") {
+      return {
+        ok: false,
+        error: L("读取 Mock 本地文件失败：文件在读取期间发生替换或并发改写", "Failed to read mock local file: file changed or was replaced during read"),
+      };
+    }
+    return {
+      ok: false,
+      error: L(`读取 Mock 本地文件失败：${loaded.detail ?? "read-failed"}`, `Failed to read mock local file: ${loaded.detail ?? "read-failed"}`),
+    };
   };
 }
 

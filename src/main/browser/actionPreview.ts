@@ -16,6 +16,7 @@ import { redactUrlForTool } from "../util/urlRedact";
 import type { BrowserToolDef } from "./toolDefs";
 import { effectiveTier } from "./toolSpec";
 import { clampInt, originKeyOfUrl } from "./snapshotWire";
+import { extractMockBodyPathBasenames } from "./mockRouteSpec";
 import { parseStorageType } from "./storageArgs";
 
 /** 连续写动作复用最近截图的窗口。 */
@@ -228,6 +229,7 @@ export async function buildActionPreview(
         : args.storageType === "indexeddb"
           ? "IndexedDB"
           : "localStorage";
+  const mockBodyFiles = def.name === "mock_route" ? extractMockBodyPathBasenames(args) : [];
   preview.outbound = {
     captures:
       tier === "inspect"
@@ -275,10 +277,15 @@ export async function buildActionPreview(
                     `${hostLabel} console 日志缓冲摘要（URL 与行内敏感信息经脱敏）`,
                     `${hostLabel} console log buffer summary (URLs and inline secrets redacted)`,
                   )
-        : L(
-            "当前页面截图与动作结果（回执文本/截图）",
-            "Current page screenshot and action result (receipt text/screenshot)",
-          ),
+        : mockBodyFiles.length > 0
+          ? L(
+              `读取本地文件（${mockBodyFiles.join(", ")}）并作为页面响应外发，以及当前页面截图与动作结果（恒逐次审批）`,
+              `Read local file(s) (${mockBodyFiles.join(", ")}) and deliver as page response, plus current page screenshot and action result (per-call approval)`,
+            )
+          : L(
+              "当前页面截图与动作结果（回执文本/截图）",
+              "Current page screenshot and action result (receipt text/screenshot)",
+            ),
     endpoint: engine
       ? L(`${engine} 引擎的模型端点`, `Model endpoint of ${engine} engine`)
       : L("当前会话引擎的模型端点", "Model endpoint of current session engine"),

@@ -9,6 +9,7 @@ import { constants, type Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { cutText } from '@shared/text';
 import type { WebDownloadState } from '@shared/webBrowser';
 import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import type { DownloadRecord, WebDownloadStore } from './downloadStore';
@@ -163,7 +164,7 @@ function safeDownloadRedactedUrl(raw: string): string {
   }
   const redacted = redactUrlForTool(trimmed);
   return redacted.length > MAX_DOWNLOAD_URL_CHARS
-    ? `${redacted.slice(0, MAX_DOWNLOAD_URL_CHARS)}…`
+    ? `${cutText(redacted, MAX_DOWNLOAD_URL_CHARS)}…`
     : redacted;
 }
 
