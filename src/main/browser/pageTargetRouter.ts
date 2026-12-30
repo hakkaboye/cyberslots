@@ -393,6 +393,13 @@ export async function prepareExplicitPageTargetImpl(
           if (owner !== undefined && owner !== sessionId) {
             return textResult(pageUnavailableText(pageId), true);
           }
+          if (def.name === "downloads" && args.action === "read") {
+            const reason = L(
+              "目标标签页已冻结，downloads read 不会自动解冻或重载页面",
+              "Target tab is frozen; downloads read will not automatically thaw or reload the tab",
+            );
+            return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
+          }
           let target = driver
             .listTabs(sessionId, { includeFrozen: true })
             .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
@@ -491,6 +498,13 @@ export async function prepareExplicitPageTargetImpl(
             return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
           }
           if (target.frozen) {
+            if (def.name === "downloads" && args.action === "read") {
+              const reason = L(
+                "目标标签页已冻结，downloads read 不会自动解冻或重载页面",
+                "Target tab is frozen; downloads read will not automatically thaw or reload the tab",
+              );
+              return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
+            }
             const thawed = driver.thawTab(sessionId, target.tabId);
             if (!thawed) {
               return textResult(

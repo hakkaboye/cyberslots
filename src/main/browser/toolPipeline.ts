@@ -24,6 +24,7 @@ import type {
 
 import type { SettingsStore } from "../config/settings";
 import { L } from "../i18n";
+import type { ApprovalRequest } from "../infra/approvalBroker";
 import { log } from "../log/logger";
 import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
 import {
@@ -61,6 +62,7 @@ import {
   decideGate,
   effectiveTier,
   grantKey,
+  hasSavePathArg,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
   requiresPerCallApproval,
@@ -123,6 +125,48 @@ export interface BrowserApprovalResult {
   approved: boolean;
   denialReason?: ApprovalDenialReason;
 }
+
+/** 审批挂起与单调用 AbortSignal 联调：abort 时立即撤单并结算，避免 120s 僵尸审批卡与资源占坑。 */
+export async function awaitBrokerApprovalWithSignal(
+  broker: {
+    request(o: ApprovalRequest): Promise<boolean>;
+    answer(requestId: string, optionId?: string): boolean;
+  },
+  request: ApprovalRequest,
+  requestId: string,
+  meta: {
+    signal?: AbortSignal;
+    startedAt: number;
+    timeoutMs: number;
+    isCancelled: () => boolean;
+    onSettled?: () => void;
+  },
+): Promise<BrowserApprovalResult> {
+  if (meta.signal?.aborted) {
+    return { approved: false, denialReason: "cancelled" };
+  }
+  const onAbort = (): void => {
+    broker.answer(requestId, undefined);
+  };
+  meta.signal?.addEventListener("abort", onAbort, { once: true });
+  let approved = false;
+  try {
+    approved = await broker.request(request);
+  } finally {
+    meta.signal?.removeEventListener("abort", onAbort);
+  }
+  meta.onSettled?.();
+  if (approved) return { approved: true };
+  const cancelled = Boolean(meta.signal?.aborted) || meta.isCancelled();
+  return {
+    approved: false,
+    denialReason: cancelled
+      ? "cancelled"
+      : Date.now() - meta.startedAt >= meta.timeoutMs
+        ? "timeout"
+        : "denied",
+  };
+}
 export interface ApprovalDenialDetails {
   action: string;
   denialReason?: ApprovalDenialReason;
@@ -174,6 +218,7 @@ export interface BrowserExecuteHost {
     reason: string,
     memKey?: string,
     saveTarget?: SaveTargetLike,
+    signal?: AbortSignal,
   ) => Promise<BrowserApprovalResult>;
   deniedByApproval: (
     summary: string,
@@ -622,18 +667,28 @@ export class ToolPipeline {
       h.sessionGate.markCallAborted(execution);
       abortCtl.abort();
     };
-    sessionAbortCtl.signal.addEventListener("abort", onSessionAbort, { once: true });
-    externalSignal?.addEventListener("abort", onCallAbort, { once: true });
-    h.sessionGate.trackAbort(sessionId, sessionAbortCtl);
-    const execution = h.sessionGate.beginPhase(
-      sessionId,
-      isWriteLikeBrowserTool(def, args),
-    );
-    if (pendingSaveAdmit) {
-      execution.saveAdmitDeps = pendingSaveAdmit.deps;
-      execution.saveIsolatedRoot = pendingSaveAdmit.isolatedRoot;
+    let execution!: ExecutionContext;
+    try {
+      sessionAbortCtl.signal.addEventListener("abort", onSessionAbort, { once: true });
+      externalSignal?.addEventListener("abort", onCallAbort, { once: true });
+      h.sessionGate.trackAbort(sessionId, sessionAbortCtl);
+      execution = h.sessionGate.beginPhase(
+        sessionId,
+        isWriteLikeBrowserTool(def, args),
+      );
+      if (pendingSaveAdmit) {
+        execution.saveAdmitDeps = pendingSaveAdmit.deps;
+        execution.saveIsolatedRoot = pendingSaveAdmit.isolatedRoot;
+      }
+      if (externalSignal?.aborted) abortCtl.abort();
+    } catch (initErr) {
+      saveReservation?.release();
+      saveReservation = undefined;
+      sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);
+      externalSignal?.removeEventListener("abort", onCallAbort);
+      h.sessionGate.untrackAbort(sessionId, sessionAbortCtl);
+      throw initErr;
     }
-    if (externalSignal?.aborted) abortCtl.abort();
     const isSessionStale = (): boolean =>
       sessionAbortCtl.signal.aborted || h.sessionGate.epochOf(sessionId) !== sessionEpoch;
     const isCallAborted = (): boolean => externalSignal?.aborted === true;
@@ -830,10 +885,13 @@ export class ToolPipeline {
             });
           }
         } else {
-          if (
+          const needsPreApprovalTargetPin =
             def.name === "mock_route" ||
-            (sensitive && (def.name === "fill" || def.name === "fill_form"))
-          ) {
+            (sensitive && (def.name === "fill" || def.name === "fill_form")) ||
+            (def.name === "take_screenshot" && args.dismissOverlays === true) ||
+            (def.name === "evaluate_script" && hasSavePathArg(def, args)) ||
+            (def.name === "click" && typeof args.repeat === "number" && args.repeat > 1);
+          if (needsPreApprovalTargetPin) {
             const probe = await h.resolveProbePage(sessionId, def.name, args);
             retryTarget = probe ? await captureRetryTarget(probe) : undefined;
           }
@@ -844,8 +902,13 @@ export class ToolPipeline {
             gate.reason,
             sensitive ? undefined : memKey,
             saveTarget,
+            abortCtl.signal,
           );
           if (!approval.approved) {
+            if (isSessionStale()) {
+              error = staleSessionText();
+              return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+            }
             const denied = h.deniedByApproval(
               summary,
               networkBody
@@ -877,8 +940,13 @@ export class ToolPipeline {
             L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
             undefined,
             saveTarget,
+            abortCtl.signal,
           );
           if (!approval.approved) {
+            if (isSessionStale()) {
+              error = staleSessionText();
+              return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+            }
             const denied = h.deniedByApproval(summary, undefined, {
               action: "fillSensitiveField",
               denialReason: approval.denialReason,
@@ -1318,8 +1386,13 @@ export class ToolPipeline {
             L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
             undefined,
             saveTarget,
+            abortCtl.signal,
           );
           if (!approval.approved) {
+            if (isSessionStale()) {
+              error = staleSessionText();
+              return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+            }
             const denied = h.deniedByApproval(summary, undefined, {
               action: "fillSensitiveField",
               denialReason: approval.denialReason,

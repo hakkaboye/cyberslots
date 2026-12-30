@@ -566,7 +566,10 @@ export async function captureAgentTabImpl(
         clip = geometry.clip;
         validateCaptureClip(clip);
       } else if (clip && deviceScale > 1) {
-        clip = { ...clip, scale: (clip.scale ?? 1) * deviceScale };
+        const baseScale = clip.scale ?? 1;
+        const maxAllowedScale = Math.sqrt(MAX_CAPTURE_PIXELS / Math.max(1, clip.width * clip.height));
+        const clampedScale = Math.max(baseScale, Math.min(baseScale * deviceScale, Math.floor(maxAllowedScale * 100) / 100));
+        clip = { ...clip, scale: clampedScale };
         validateCaptureClip(clip);
       }
       const cdpParams: Record<string, unknown> = {

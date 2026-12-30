@@ -747,6 +747,25 @@ async function runBrowserToolBodyDispatch(
       const pageId = h.ledger.idOf(page);
       const builtinMeta = ref.builtinPageMeta.get(page);
       const pinnedVp = getPinnedPageViewport(ref, page);
+      if (!isReload && args.routeMode === "spa") {
+        let spaScope: ActionScope | undefined;
+        return runSpaSoftNavigation(
+          {
+            pageId,
+            scopedRun: (fn) => {
+              spaScope = h.beginActionScope(sessionId, ref, page, "navigate", false, false, true, dialogOpts);
+              return h.scoped(sessionId, ref, spaScope, execution, fn, { skipWait: () => true });
+            },
+            settleDomQuiet,
+            refreshPageInfo: () => h.refreshPageInfo(ps, page),
+            getPageTitle: () => ps.pageTitle,
+            outcomeSuffix: () => (spaScope ? outcomeSuffix(spaScope, { skipNav: true }) : ""),
+            clearSnapshotCaches: () => clearSnapshotCaches(ps),
+          },
+          page,
+          String(args.url ?? ""),
+        );
+      }
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -757,21 +776,6 @@ async function runBrowserToolBodyDispatch(
         true,
         dialogOpts,
       );
-      if (!isReload && args.routeMode === "spa") {
-        return runSpaSoftNavigation(
-          {
-            pageId,
-            scopedRun: (fn) => h.scoped(sessionId, ref, scope, execution, fn, { skipWait: () => true }),
-            settleDomQuiet,
-            refreshPageInfo: () => h.refreshPageInfo(ps, page),
-            getPageTitle: () => ps.pageTitle,
-            outcomeSuffix: () => outcomeSuffix(scope, { skipNav: true }),
-            clearSnapshotCaches: () => clearSnapshotCaches(ps),
-          },
-          page,
-          String(args.url ?? ""),
-        );
-      }
       const shouldMigrateCoverage =
         isReload ||
         (typeof args.html === "string" && args.html.trim().length > 0) ||
@@ -840,6 +844,7 @@ async function runBrowserToolBodyDispatch(
               initScript,
               waitUntil,
               timeoutMs: timeout,
+              signal,
             },
           ),
         shouldMigrateCoverage,
@@ -947,24 +952,39 @@ async function runBrowserToolBodyDispatch(
         return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
       const clickForce = clickOpts.force || (uid === undefined && h.isBackgroundAgentPage(sessionId, ref, page));
-      const clickRun = await runRepeatedClick(
-        clickOpts.repeat,
-        clickOpts.intervalMs,
-        async () => {
-          if (uid !== undefined) {
-            return h.scoped(sessionId, ref, scope, execution, () =>
-              h.clickByUid(ps, page, uid, { button: clickOpts.button, dblClick: clickOpts.dblClick, force: clickOpts.force }),
-            );
-          }
-          await h.scoped(sessionId, ref, scope, execution, () =>
-            clickInFrames(page, selector, { button: clickOpts.button, dblClick: clickOpts.dblClick, timeout: 10_000, force: clickForce }),
-          );
-          return undefined;
-        },
-        () => Boolean(scope.outcome.dialogOpen || scope.outcome.pageClosed || signal?.aborted),
-      );
+      let clickRun: { completed: number; error?: string; stoppedByTimeCap?: boolean } = { completed: 0 };
+      await h.scoped(sessionId, ref, scope, execution, async () => {
+        clickRun = await runRepeatedClick(
+          clickOpts.repeat,
+          clickOpts.intervalMs,
+          async (_idx, remainingMs) => {
+            if (uid !== undefined) {
+              return h.clickByUid(ps, page, uid, { button: clickOpts.button, dblClick: clickOpts.dblClick, force: clickOpts.force });
+            }
+            await clickInFrames(page, selector, {
+              button: clickOpts.button,
+              dblClick: clickOpts.dblClick,
+              timeout: clickOpts.repeat > 1 ? Math.min(10_000, remainingMs) : 10_000,
+              force: clickForce,
+            });
+            return undefined;
+          },
+          () =>
+            Boolean(
+              scope.outcome.dialogOpen ||
+                scope.outcome.pageClosed ||
+                scope.outcome.navigated ||
+                scope.outcome.popups.length > 0 ||
+                signal?.aborted,
+            ),
+        );
+      });
       if (clickRun.error && !scope.outcome.dialogOpen) {
-        return textResult(clickRun.error.startsWith("{") ? clickRun.error : `${clickRun.error}${outcomeSuffix(scope)}`, true);
+        const partial = clickOpts.repeat > 1 ? ` [completed=${clickRun.completed}/${clickOpts.repeat}]` : "";
+        return textResult(
+          clickRun.error.startsWith("{") ? clickRun.error : `${clickRun.error}${partial}${outcomeSuffix(scope)}`,
+          true,
+        );
       }
       const verb = formatClickActionVerb(clickOpts);
       const badge = clickButtonBadge({ ...clickOpts, repeat: clickRun.completed });
@@ -1150,6 +1170,7 @@ async function runBrowserToolBodyDispatch(
                   },
                   () =>
                     historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout, waitUntil, {
+                      signal,
                       onNetworkQuiet: (r) => {
                         historyQuietResult = r;
                       },
@@ -1899,6 +1920,15 @@ async function runBrowserToolBodyDispatch(
           : builtinMeta
             ? `${builtinMeta.epoch}:${builtinMeta.tabId}`
             : undefined);
+      if (driver.isBuiltin && originTabKey === undefined) {
+        return textResult(
+          L(
+            "内置浏览器页签缺少归属键，拒绝执行 downloads read",
+            "Built-in browser tab is missing its tab identity key; refusing downloads read",
+          ),
+          true,
+        );
+      }
       return h.runDownloads(sessionId, args, signal, originTabKey);
     }
     case "code_coverage":

@@ -90,6 +90,7 @@ export async function syncManagedSessionInitScriptsToPage(
   page: Page,
   getCdp: (ps: PageRuntimeSession, page: Page) => Promise<CDPSession>,
   pageId?: string,
+  opts?: { strict?: boolean },
 ): Promise<void> {
   const store = ref.managedInitScripts;
   if (!store || store.size === 0 || page.isClosed()) return;
@@ -97,7 +98,30 @@ export async function syncManagedSessionInitScriptsToPage(
   for (const entry of store.values()) {
     if (entry.scope !== "session") continue;
     if (ps.managedInitScriptCdpIds?.has(entry.id)) continue;
-    await installOnPage(getCdp, ps, page, entry).catch(() => undefined);
+    if (opts?.strict) {
+      await installOnPage(getCdp, ps, page, entry);
+    } else {
+      await installOnPage(getCdp, ps, page, entry).catch(() => undefined);
+    }
+  }
+}
+
+/** 页面跨进程重建或解冻时，清掉绑定在失效页实例上的 page 级 initScript 账本条目。 */
+export function pruneStalePageManagedInitScripts(
+  ref: SessionBucket,
+  rebuiltPage: Page,
+  rebuiltPageId?: string,
+): void {
+  const store = ref.managedInitScripts;
+  if (!store || store.size === 0) return;
+  for (const [id, entry] of [...store.entries()]) {
+    if (entry.scope !== "page") continue;
+    if (
+      (entry.page && entry.page.isClosed()) ||
+      (rebuiltPageId && entry.pageId === rebuiltPageId && entry.page !== rebuiltPage)
+    ) {
+      store.delete(id);
+    }
   }
 }
 

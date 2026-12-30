@@ -14,7 +14,7 @@
  *   以及后台页剪贴板失焦挂起提供可行动结构化诊断。
  */
 
-import type { Frame, Page } from "playwright-core";
+import type { CDPSession, Frame, Page } from "playwright-core";
 
 import { L } from "../i18n";
 import { sleep, withDeadline, withTimeout } from "../util/async";
@@ -47,6 +47,58 @@ export function invokePageFn<T = unknown>(
 ): Promise<T> {
   const serialized = serializePageFnArgs(args);
   return target.evaluate<T>(`(${fnSource}\n)(${serialized})`);
+}
+
+/**
+ * 契约 766 统一 CDP 对象句柄求值原语：将受控函数源码编译为 IIFE 并经 `Runtime.evaluate`
+ * 以 `returnByValue: false` 返回远端 `objectId`（调用方必须在 `finally` 释放）。
+ */
+export async function evaluateCdpObjectHandle(
+  cdp: Pick<CDPSession, "send">,
+  fnSource: string,
+  ...args: unknown[]
+): Promise<string | undefined> {
+  const serialized = serializePageFnArgs(args);
+  const res = (await cdp
+    .send("Runtime.evaluate", {
+      expression: `(${fnSource}\n)(${serialized})`,
+      returnByValue: false,
+    })
+    .catch(() => undefined)) as { result?: { objectId?: string } } | undefined;
+  return res?.result?.objectId;
+}
+
+/**
+ * 契约 766 统一 CDP 对象方法调用原语（零源码拼接，参数一律走 CDP `arguments` 数组）：
+ * 用于安全传递敏感/动态参数并可选返回远端对象句柄（`returnByValue: false`）或值。
+ */
+export async function callObjectFn<T = unknown>(
+  cdp: Pick<CDPSession, "send">,
+  objectId: string,
+  functionDeclaration: string,
+  args: readonly unknown[] = [],
+  opts?: { returnByValue?: boolean; awaitPromise?: boolean },
+): Promise<{ objectId?: string; value?: T; exceptionText?: string }> {
+  const res = (await cdp.send("Runtime.callFunctionOn", {
+    objectId,
+    functionDeclaration,
+    arguments: args.map((value) => ({ value })),
+    returnByValue: opts?.returnByValue ?? false,
+    ...(opts?.awaitPromise ? { awaitPromise: true } : {}),
+  })) as {
+    result?: { objectId?: string; value?: T };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  };
+  if (res?.exceptionDetails) {
+    return {
+      exceptionText:
+        res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "exception",
+    };
+  }
+  return {
+    ...(res?.result?.objectId ? { objectId: res.result.objectId } : {}),
+    ...(res?.result && "value" in res.result ? { value: res.result.value } : {}),
+  };
 }
 
 export const WAIT_POLL_FAST_MS = 50;

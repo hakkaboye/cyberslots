@@ -89,13 +89,30 @@ export async function runSpaSoftNavigation(
   }
 
   const hashOnly = cur.pathname === tgt.pathname && cur.search === tgt.search && cur.hash !== tgt.hash;
+  if (cur.href === tgt.href) {
+    const safeUrl = sanitizeTargetUrl(cur.href);
+    const pageIdNote = h.pageId ? ` pageId=${h.pageId}` : "";
+    const spaMeta = JSON.stringify({
+      routeMode: "spa",
+      bestEffort: true,
+      channel: "noop",
+      domMutated: false,
+      alreadyAtTarget: true,
+    });
+    return textResult(
+      L(
+        `已在目标 SPA 路由 ${safeUrl}${pageIdNote}，未重复压入历史记录 [spa=${spaMeta}]`,
+        `Already at target SPA route ${safeUrl}${pageIdNote}; skipped duplicate pushState [spa=${spaMeta}]`,
+      ),
+    );
+  }
   const relPath = `${tgt.pathname}${tgt.search}${tgt.hash}`;
   let pushRes: SpaPushOutcome | undefined;
 
   await h.scopedRun(async () => {
     pushRes = await invokePageFn<SpaPushOutcome>(
       page,
-      `({ relPath, targetHash, hashOnly }) => {
+      `({ relPath, hashOnly }) => {
         const snapSig = () => {
           const body = document.body;
           const text = body ? (body.innerText || body.textContent || "").slice(0, 400) : "";
@@ -105,25 +122,30 @@ export async function runSpaSoftNavigation(
         const beforeHref = location.href;
         const beforeSig = snapSig();
         try {
+          // 统一使用 history.pushState(history.state, ...) 保留现有路由状态并避免
+          // location.hash 与手工 dispatchEvent 双重派发 hashchange/popstate。
+          const prevState = history.state;
+          history.pushState(prevState, "", relPath);
           if (hashOnly) {
-            const prev = location.href;
-            location.hash = targetHash;
             try {
-              window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: prev, newURL: location.href }));
+              window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: beforeHref, newURL: location.href }));
             } catch {
               window.dispatchEvent(new Event("hashchange"));
             }
-            window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
-            return { ok: true, mode: "hash", beforeHref, afterHref: location.href, beforeSig };
           }
-          history.pushState(null, "", relPath);
-          window.dispatchEvent(new PopStateEvent("popstate", { state: null }));
-          return { ok: true, mode: "history", beforeHref, afterHref: location.href, beforeSig };
+          window.dispatchEvent(new PopStateEvent("popstate", { state: prevState }));
+          return {
+            ok: true,
+            mode: hashOnly ? "hash" : "history",
+            beforeHref,
+            afterHref: location.href,
+            beforeSig,
+          };
         } catch (err) {
           return { ok: false, reason: String(err && err.message ? err.message : err) };
         }
       }`,
-      { relPath, targetHash: tgt.hash, hashOnly },
+      { relPath, hashOnly },
     );
   });
 

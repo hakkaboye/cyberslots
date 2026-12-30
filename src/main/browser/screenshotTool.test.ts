@@ -953,5 +953,27 @@ describe("screenshotTool — execution", () => {
     expect(ev.dismissedOverlays).toBe(1);
     const dismissCalls = evalScripts.filter((s) => s.includes("__csOverlayDismissStash"));
     expect(dismissCalls).toHaveLength(2); // 1 apply + 1 finally restore
+
+    // 3. captureImage 抛错时 finally 仍必须恢复浮层；scaleMode='device' 与显式 scale 冲突被校验器拒绝
+    const { validateTakeScreenshotArgs } = await import("./screenshotArgs");
+    expect(validateTakeScreenshotArgs({ scaleMode: "device", scale: 0.5 })).toContain("SCALE_MODE_CONFLICT");
+    expect(
+      validateTakeScreenshotArgs({ scaleMode: "device", clip: { x: 0, y: 0, width: 10, height: 10, scale: 0.5 } }),
+    ).toContain("SCALE_MODE_CONFLICT");
+
+    const beforeLen = evalScripts.length;
+    const throwingHost: TakeScreenshotHost = {
+      ...host,
+      captureImage: vi.fn(async () => {
+        throw new Error("CAPTURE_TIMEOUT: simulated failure");
+      }),
+    };
+    const failRes = await runTakeScreenshotTool(throwingHost, ref, page, {
+      dismissOverlays: true,
+      format: "png",
+    });
+    expect(failRes.isError).toBe(true);
+    const afterDismissCalls = evalScripts.slice(beforeLen).filter((s) => s.includes("__csOverlayDismissStash"));
+    expect(afterDismissCalls).toHaveLength(2); // 1 apply + 1 finally restore even on throw
   });
 });

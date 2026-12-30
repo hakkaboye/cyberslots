@@ -126,6 +126,18 @@ export function validateTakeScreenshotArgs(args: Record<string, unknown>): strin
   if (args.scaleMode !== undefined && args.scaleMode !== "css" && args.scaleMode !== "device") {
     return L("scaleMode 需为 css 或 device", "scaleMode must be 'css' or 'device'");
   }
+  const hasExplicitClipScale =
+    args.clip !== undefined &&
+    typeof args.clip === "object" &&
+    args.clip !== null &&
+    !Array.isArray(args.clip) &&
+    (args.clip as Record<string, unknown>).scale !== undefined;
+  if (args.scaleMode === "device" && (args.scale !== undefined || hasExplicitClipScale)) {
+    return L(
+      "SCALE_MODE_CONFLICT: scaleMode='device' 不能与显式 scale 或 clip.scale 同时提供",
+      "SCALE_MODE_CONFLICT: scaleMode='device' cannot be combined with explicit scale or clip.scale",
+    );
+  }
   if (args.dismissOverlays !== undefined && typeof args.dismissOverlays !== "boolean") {
     return L("dismissOverlays 需为布尔值", "dismissOverlays must be a boolean");
   }

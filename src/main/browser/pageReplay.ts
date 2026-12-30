@@ -13,7 +13,10 @@ import type { CDPSession, Page } from "playwright-core";
 
 import type { EmulationState } from "./emulateTool";
 import { L } from "../i18n";
-import { syncManagedSessionInitScriptsToPage } from "./initScriptManager";
+import {
+  pruneStalePageManagedInitScripts,
+  syncManagedSessionInitScriptsToPage,
+} from "./initScriptManager";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { resolveEffectiveUnmatchedPolicy, type SessionBucket } from "./sessionBucket";
 
@@ -157,7 +160,21 @@ export async function replayPageRuntimeOnRebuild(
   }
 
   if (opts.getPageCdp && bucket.managedInitScripts && bucket.managedInitScripts.size > 0) {
-    await syncManagedSessionInitScriptsToPage(bucket, page, opts.getPageCdp, ps.pageId).catch(() => undefined);
+    if (!isCurrent() || page.isClosed()) {
+      return partialFail("casCommit", L("托管 initScript 重放前页面失效", "Page invalidated before managed initScript replay"));
+    }
+    pruneStalePageManagedInitScripts(bucket, page, ps.pageId);
+    try {
+      await syncManagedSessionInitScriptsToPage(bucket, page, opts.getPageCdp, ps.pageId, { strict: true });
+      if (!isCurrent() || page.isClosed()) {
+        return partialFail("casCommit", L("托管 initScript 重放后页面失效", "Page invalidated after managed initScript replay"));
+      }
+    } catch (err) {
+      return partialFail(
+        "initScripts",
+        L(`重放托管 initScript 失败：${errMsg(err)}`, `Failed to replay managed initScripts: ${errMsg(err)}`),
+      );
+    }
   }
 
   // ---- Stage 2: mocks（Prepare → installRuntime → CAS 校验 → Commit，零失败前提前变更） ----

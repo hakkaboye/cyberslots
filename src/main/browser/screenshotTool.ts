@@ -617,118 +617,11 @@ export async function runTakeScreenshotTool(
     }
   }
 
-  if (typeof args.uid === "number") {
-    const cdp = await h.cdpSession(ref, page);
-    const probe = await resolveUidElementClip(cdp, ref, args.uid);
-    if (!probe.ok || !probe.clip) {
-      return textResult(
-        JSON.stringify({
-          errorCode: "INVALID_CLIP",
-          ...(beforePageId ? { pageId: beforePageId } : {}),
-          error: L(
-            `元素截图失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
-            `Element screenshot failed (uid=${args.uid}): ${probe.reason ?? "element not visible or detached"}`,
-          ),
-        }),
-        true,
-      );
-    }
-    clip = probe.clip;
-    if (probe.beyondViewport && captureBeyondViewport === undefined) {
-      captureBeyondViewport = true;
-    }
-  } else if (selector) {
-    const probe = await resolveSelectorElementClip(page, selector);
-    if (!probe.ok || !probe.clip) {
-      return textResult(
-        JSON.stringify({
-          errorCode: "INVALID_CLIP",
-          ...(beforePageId ? { pageId: beforePageId } : {}),
-          error: L(
-            `元素截图失败（selector=${selector}）：${probe.reason ?? "元素不可见或已卸载"}`,
-            `Element screenshot failed (selector=${selector}): ${probe.reason ?? "element not visible or detached"}`,
-          ),
-        }),
-        true,
-      );
-    }
-    clip = probe.clip;
-    if (probe.beyondViewport && captureBeyondViewport === undefined) {
-      captureBeyondViewport = true;
-    }
-  }
-
-  let appliedScaleInCapture = false;
-  if (requestedScale !== undefined && requestedScale < 1 && clip && clip.scale === undefined) {
-    clip = { ...clip, scale: requestedScale };
-    appliedScaleInCapture = true;
-  }
-
-  let captured: CapturedImageResult | undefined;
-  const captureOpts: ScreenshotCaptureOptions = {
-    format,
-    ...(quality !== undefined ? { quality } : {}),
-    ...(fullPage ? { fullPage: true } : {}),
-    ...(clip ? { clip } : {}),
-    ...(captureBeyondViewport !== undefined ? { captureBeyondViewport } : {}),
-    ...(fromSurface !== undefined ? { fromSurface } : {}),
-    ...(scaleMode ? { scaleMode } : {}),
-  };
-  const useLegacyJpegPath =
-    format === "jpeg" &&
-    !approvedSavePath &&
-    !fullPage &&
-    quality === undefined &&
-    scaleMode !== "device" &&
-    !selector;
-  const onceOpts = {
-    useLegacyJpegPath,
-    captureOpts,
-    clip,
-    captureBeyondViewport,
-    fromSurface,
-    recoverDroppedLegacy: Boolean(sessionId),
-  };
-  let attemptStartedAt = Date.now();
-  const buildCaptureFailureResult = async (
-    err: unknown,
-    startedAt: number,
-  ): Promise<PageToolResult> => {
-    let { code, message } = classifyScreenshotError(err);
-    const diagnostics = freshCaptureDiag(h.captureDiagnostics?.(ref, page), startedAt);
-    const envProbe = await probePageEnvironment(page, {
-      pageId: beforePageId,
-      tabVisible: diagnostics?.tabVisible,
-    });
-    if (code === "SCREENSHOT_FAILED" && envProbe?.zeroViewport) {
-      code = "ZERO_VIEWPORT";
-    }
-    return markSkipErrorEnvProbe(
-      textResult(
-        JSON.stringify(
-          buildScreenshotErrorPayload({
-            code,
-            message,
-            pageId: beforePageId,
-            targetId: builtinTargetId,
-            url: beforeUrl,
-            screenshotMode: classifyScreenshotMode(args, diagnostics),
-            fromSurface,
-            env: envProbe,
-            diag: diagnostics,
-          }),
-        ),
-        true,
-      ),
-    );
-  };
-
   let animWaitResult: FiniteAnimationWaitResult | undefined;
-  if (waitAnimations) {
-    animWaitResult = await waitForFiniteAnimations(page).catch(() => undefined);
-  }
   let stabilizedApplied = false;
   let overlayHandle: OverlayDismissHandle | undefined;
+  let overlaysRestoreFailed = false;
+  let captured: CapturedImageResult | undefined;
   let diag: BuiltinCaptureDiagnostics | undefined;
   let screenshotMode!: ReturnType<typeof classifyScreenshotMode>;
   let env: Awaited<ReturnType<typeof probePageEnvironment>>;
@@ -739,13 +632,123 @@ export async function runTakeScreenshotTool(
   let blankFrameCheck: ScreenshotFrameCheck = { status: "skipped", reason: "not-evaluated" };
   let staleFrameCheck: ScreenshotFrameCheck = { status: "skipped", reason: "not-evaluated" };
   let retryAttempted = false;
-  const shouldCheckBlank = !clip && typeof args.uid !== "number" && !selector;
+  let appliedScaleInCapture = false;
   const targetKey = builtinTargetId ?? beforePageId ?? "page";
 
   try {
     if (dismissOverlays) {
       overlayHandle = await applyDismissOverlays(page);
     }
+
+    if (typeof args.uid === "number") {
+      const cdp = await h.cdpSession(ref, page);
+      const probe = await resolveUidElementClip(cdp, ref, args.uid);
+      if (!probe.ok || !probe.clip) {
+        return textResult(
+          JSON.stringify({
+            errorCode: "INVALID_CLIP",
+            ...(beforePageId ? { pageId: beforePageId } : {}),
+            error: L(
+              `元素截图失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
+              `Element screenshot failed (uid=${args.uid}): ${probe.reason ?? "element not visible or detached"}`,
+            ),
+          }),
+          true,
+        );
+      }
+      clip = probe.clip;
+      if (probe.beyondViewport && captureBeyondViewport === undefined) {
+        captureBeyondViewport = true;
+      }
+    } else if (selector) {
+      const probe = await resolveSelectorElementClip(page, selector);
+      if (!probe.ok || !probe.clip) {
+        return textResult(
+          JSON.stringify({
+            errorCode: "INVALID_CLIP",
+            ...(beforePageId ? { pageId: beforePageId } : {}),
+            error: L(
+              `元素截图失败（selector=${selector}）：${probe.reason ?? "元素不可见或已卸载"}`,
+              `Element screenshot failed (selector=${selector}): ${probe.reason ?? "element not visible or detached"}`,
+            ),
+          }),
+          true,
+        );
+      }
+      clip = probe.clip;
+      if (probe.beyondViewport && captureBeyondViewport === undefined) {
+        captureBeyondViewport = true;
+      }
+    }
+
+    if (requestedScale !== undefined && requestedScale < 1 && clip && clip.scale === undefined) {
+      clip = { ...clip, scale: requestedScale };
+      appliedScaleInCapture = true;
+    }
+
+    const captureOpts: ScreenshotCaptureOptions = {
+      format,
+      ...(quality !== undefined ? { quality } : {}),
+      ...(fullPage ? { fullPage: true } : {}),
+      ...(clip ? { clip } : {}),
+      ...(captureBeyondViewport !== undefined ? { captureBeyondViewport } : {}),
+      ...(fromSurface !== undefined ? { fromSurface } : {}),
+      ...(scaleMode ? { scaleMode } : {}),
+    };
+    const useLegacyJpegPath =
+      format === "jpeg" &&
+      !approvedSavePath &&
+      !fullPage &&
+      quality === undefined &&
+      scaleMode !== "device" &&
+      !selector;
+    const onceOpts = {
+      useLegacyJpegPath,
+      captureOpts,
+      clip,
+      captureBeyondViewport,
+      fromSurface,
+      recoverDroppedLegacy: Boolean(sessionId),
+    };
+    let attemptStartedAt = Date.now();
+    const buildCaptureFailureResult = async (
+      err: unknown,
+      startedAt: number,
+    ): Promise<PageToolResult> => {
+      let { code, message } = classifyScreenshotError(err);
+      const diagnostics = freshCaptureDiag(h.captureDiagnostics?.(ref, page), startedAt);
+      const envProbe = await probePageEnvironment(page, {
+        pageId: beforePageId,
+        tabVisible: diagnostics?.tabVisible,
+      });
+      if (code === "SCREENSHOT_FAILED" && envProbe?.zeroViewport) {
+        code = "ZERO_VIEWPORT";
+      }
+      return markSkipErrorEnvProbe(
+        textResult(
+          JSON.stringify(
+            buildScreenshotErrorPayload({
+              code,
+              message,
+              pageId: beforePageId,
+              targetId: builtinTargetId,
+              url: beforeUrl,
+              screenshotMode: classifyScreenshotMode(args, diagnostics),
+              fromSurface,
+              env: envProbe,
+              diag: diagnostics,
+            }),
+          ),
+          true,
+        ),
+      );
+    };
+
+    if (waitAnimations) {
+      animWaitResult = await waitForFiniteAnimations(page).catch(() => undefined);
+    }
+    const shouldCheckBlank = !clip && typeof args.uid !== "number" && !selector;
+
     if (stabilize) {
       stabilizedApplied = await applyStabilizeStyle(page);
       await settleDomQuiet(page, 400);
@@ -817,7 +820,8 @@ export async function runTakeScreenshotTool(
       await removeStabilizeStyle(page);
     }
     if (overlayHandle) {
-      await restoreDismissedOverlays(page, overlayHandle);
+      const restoreRes = await restoreDismissedOverlays(page, overlayHandle);
+      if (!restoreRes.ok) overlaysRestoreFailed = true;
     }
   }
 
@@ -1044,7 +1048,12 @@ export async function runTakeScreenshotTool(
     imageSize: deliveredDimensions ?? null,
     scale: deliveredScale ?? null,
     scaleMode: scaleMode ?? "css",
-    ...(dismissOverlays ? { dismissedOverlays: overlayHandle?.dismissedCount ?? 0 } : {}),
+    ...(dismissOverlays
+      ? {
+          dismissedOverlays: overlayHandle?.dismissedCount ?? 0,
+          ...(overlaysRestoreFailed ? { overlaysRestoreFailed: true } : {}),
+        }
+      : {}),
     inlineScale: evidenceInlineScale,
     dpr: evidenceDpr,
     md5: params.md5,
@@ -1091,6 +1100,7 @@ export async function runTakeScreenshotTool(
       ...(deliveredScale ? [`scale=${deliveredScale.x},${deliveredScale.y}`] : []),
       ...(scaleMode ? [`scaleMode=${scaleMode}`] : []),
       ...(dismissOverlays ? [`dismissedOverlays=${overlayHandle?.dismissedCount ?? 0}`] : []),
+      ...(overlaysRestoreFailed ? ["overlaysRestoreFailed=true"] : []),
       ...(checkSkipped.length ? [`checkSkipped=${checkSkipped.join("|")}`] : []),
       ...(inlineResized && nativeWidth && nativeHeight
         ? [`nativeDimensions=${nativeWidth}x${nativeHeight}`, `inlineScale=${(finalWidth! / nativeWidth).toFixed(4)}`]

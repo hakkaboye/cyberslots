@@ -72,6 +72,8 @@ export { runListPages };
 export interface PageExecutionGuard {
   /** 当前执行是否仍属于同一会话代次与同一个页面桶。 */
   alive(ref: SessionBucket): boolean;
+  /** 可选调用级中止信号（供 network-quiet 等有界等待及时中断）。 */
+  readonly signal?: AbortSignal;
   /** 迟到页安全丢弃（已归他人绝不关；缺省 = 什么都不做）。 */
   discard(page: Page): Promise<void> | void;
   /** 新页绑定后进入真实写屏障，防止旧回合未终态时被新回合接管。 */
@@ -537,7 +539,11 @@ export async function runNewPage(
         htmlQuiet?.dispose();
         throw err;
       }
-      if (htmlQuiet) networkQuietResult = await htmlQuiet.waitQuiet();
+      if (htmlQuiet) {
+        networkQuietResult = await htmlQuiet.waitQuiet(
+          guard.signal ? { signal: guard.signal } : undefined,
+        );
+      }
       if (!skipSettle) await host.settleDomQuiet(np);
       if (!guard.alive(ref)) return staleResult();
     } else if (url) {
@@ -561,7 +567,11 @@ export async function runNewPage(
         }
         throw navErr;
       }
-      if (quietTracker) networkQuietResult = await quietTracker.waitQuiet();
+      if (quietTracker) {
+        networkQuietResult = await quietTracker.waitQuiet(
+          guard.signal ? { signal: guard.signal } : undefined,
+        );
+      }
       if (!skipSettle) await host.settleDomQuiet(np);
       if (!guard.alive(ref)) return staleResult();
       if (np.url().toLowerCase().startsWith("chrome-error://")) {
@@ -663,8 +673,8 @@ async function runBuiltinNewPage(
   );
   if (!created)
     return textResult(formatBuiltinNewPageError(driver.tabQuota(sessionId)), true);
-  const closeCreated = async (): Promise<void> => {
-    await driver.closeTab(sessionId, created.tabId).catch(() => false);
+  const closeCreated = async (): Promise<boolean> => {
+    return driver.closeTab(sessionId, created.tabId).catch(() => false);
   };
   if (!guard.alive(ref)) {
     await closeCreated();
@@ -685,6 +695,8 @@ async function runBuiltinNewPage(
       true,
     );
   }
+  const prevActivePage = ref.activePage();
+  const prevActivePageId = ref.selectedPageId;
   host.setBuiltinActionPage(sessionId, ref, page);
   await host.syncSessionMocksToPage?.(ref, page);
   await host.syncSessionInitScriptsToPage?.(ref, page);
@@ -730,7 +742,11 @@ async function runBuiltinNewPage(
         htmlQuiet?.dispose();
         throw err;
       }
-      if (htmlQuiet) networkQuietResult = await htmlQuiet.waitQuiet();
+      if (htmlQuiet) {
+        networkQuietResult = await htmlQuiet.waitQuiet(
+          guard.signal ? { signal: guard.signal } : undefined,
+        );
+      }
       if (!skipSettle) await host.settleDomQuiet(page);
       if (!guard.alive(ref)) {
         await closeCreated();
@@ -752,7 +768,10 @@ async function runBuiltinNewPage(
           timeout,
           waitUntil,
           waitUntil === "network-quiet"
-            ? { onNetworkQuiet: (r) => { networkQuietResult = r; } }
+            ? {
+                ...(guard.signal ? { signal: guard.signal } : {}),
+                onNetworkQuiet: (r) => { networkQuietResult = r; },
+              }
             : undefined,
         );
       } catch (navErr) {
@@ -788,9 +807,17 @@ async function runBuiltinNewPage(
       : undefined;
   const certOrigin = url ? httpsOriginOf(url) : "";
   const abortCreatedOnCertFailure = async (): Promise<void> => {
-    host.clearBuiltinActionBinding(ref);
-    ref.deletePageSession(page);
-    await closeCreated();
+    const closed = await closeCreated();
+    if (closed) {
+      host.clearBuiltinActionBinding(ref);
+      ref.deletePageSession(page);
+      if (prevActivePage && prevActivePage !== page && !prevActivePage.isClosed()) {
+        ref.setActivePage(prevActivePage, prevActivePageId ?? host.ledger.idOf(prevActivePage));
+      }
+    } else {
+      const createdId = host.ledger.idOf(page);
+      if (createdId) host.ledger.markStale(createdId, "new_page failed");
+    }
   };
   const runNavWithOptionalInit = () =>
     initScript && host.getPageCdp
@@ -806,6 +833,7 @@ async function runBuiltinNewPage(
   let builtinNavErr: PageToolResult | undefined;
   if (certFp && url) {
     let firstFailed = false;
+    let firstThrowErr: unknown;
     try {
       builtinNavErr = await runNavWithOptionalInit();
       firstFailed = Boolean(builtinNavErr?.isError);
@@ -815,18 +843,28 @@ async function runBuiltinNewPage(
         throw firstErr;
       }
       firstFailed = true;
+      firstThrowErr = firstErr;
     }
     if (firstFailed) {
       const liveMeta = ref.builtinPageMeta.get(page);
       const identity: AgentTabIdentity | undefined = liveMeta
         ? { epoch: liveMeta.epoch, tabId: liveMeta.tabId }
         : undefined;
-      const trusted =
-        host.trustCertificate && identity && certOrigin
-          ? await host.trustCertificate(sessionId, certOrigin, certFp, identity)
-          : { ok: false as const, reason: "not-found" as const };
+      let trusted: AgentCertificateTrustResult;
+      try {
+        trusted =
+          host.trustCertificate && identity && certOrigin
+            ? await host.trustCertificate(sessionId, certOrigin, certFp, identity)
+            : { ok: false as const, reason: "not-found" as const };
+      } catch (trustErr) {
+        await abortCreatedOnCertFailure();
+        throw trustErr;
+      }
       if (!trusted.ok) {
         await abortCreatedOnCertFailure();
+        if (trusted.reason === "not-found" && firstThrowErr !== undefined) {
+          throw firstThrowErr;
+        }
         return textResult(
           JSON.stringify({
             ok: false,
@@ -855,7 +893,12 @@ async function runBuiltinNewPage(
       }
     }
   } else {
-    builtinNavErr = await runNavWithOptionalInit();
+    try {
+      builtinNavErr = await runNavWithOptionalInit();
+    } catch (navErr) {
+      await abortCreatedOnCertFailure();
+      throw navErr;
+    }
   }
   if (builtinNavErr) {
     if (!certFp && certOrigin && host.certificateError && builtinNavErr.isError) {

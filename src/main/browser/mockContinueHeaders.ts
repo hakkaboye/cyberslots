@@ -8,7 +8,7 @@
  * - 审批与摘要文案绝不回显任何请求头值（只显头名与风险说明）。
  */
 
-import type { Page, Route } from "playwright-core";
+import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
 import type { MockRouteEntry } from "./mockRouteSpec";
@@ -39,6 +39,11 @@ export const FORBIDDEN_CONTINUE_HEADERS: ReadonlySet<string> = new Set([
   "x-forwarded-for",
   "x-forwarded-host",
   "x-forwarded-proto",
+  "forwarded",
+  "x-real-ip",
+  "true-client-ip",
+  "client-ip",
+  "cf-connecting-ip",
 ]);
 
 export function isForbiddenContinueHeader(name: string): boolean {
@@ -46,7 +51,8 @@ export function isForbiddenContinueHeader(name: string): boolean {
   return (
     FORBIDDEN_CONTINUE_HEADERS.has(lower) ||
     lower.startsWith("sec-") ||
-    lower.startsWith("proxy-")
+    lower.startsWith("proxy-") ||
+    lower.startsWith("x-forwarded-")
   );
 }
 
@@ -211,6 +217,25 @@ export type MockConflictCheckResult =
   | { ok: true; warnings: MockConflictDetail[] }
   | { ok: false; error: string; conflicts: MockConflictDetail[] };
 
+function staticPrefixBeforeStar(pattern: string): string {
+  const idx = pattern.indexOf("*");
+  return idx < 0 ? pattern : pattern.slice(0, idx);
+}
+
+function originOfAbsolutePattern(pattern: string): string | undefined {
+  if (!/^https?:\/\//i.test(pattern)) return undefined;
+  const prefix = staticPrefixBeforeStar(pattern);
+  const schemeEnd = prefix.indexOf("://");
+  if (schemeEnd < 0) return undefined;
+  const slashAfterHost = prefix.indexOf("/", schemeEnd + 3);
+  if (slashAfterHost < 0) return undefined; // host 本身包含通配符
+  try {
+    return new URL(prefix.slice(0, slashAfterHost)).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function patternsPotentiallyOverlap(
   existing: MockRouteEntry,
   candidatePattern: string,
@@ -234,6 +259,23 @@ function patternsPotentiallyOverlap(
   if (cpProbe && existing.matcher(cpProbe)) return true;
   const epProbe = probeOf(ep);
   if (epProbe && candidateMatcher(epProbe)) return true;
+  // 双通配符重叠判定：同属具体不同 origin 或互不兼容的静态前缀则不重叠，其余保守判重叠
+  if (ep.includes("*") && cp.includes("*")) {
+    const eOrigin = originOfAbsolutePattern(ep);
+    const cOrigin = originOfAbsolutePattern(cp);
+    if (eOrigin && cOrigin && eOrigin !== cOrigin) return false;
+    const ePref = staticPrefixBeforeStar(ep);
+    const cPref = staticPrefixBeforeStar(cp);
+    if (ePref.startsWith("/") && cPref.startsWith("/")) {
+      if (!ePref.startsWith(cPref) && !cPref.startsWith(ePref)) return false;
+    }
+    if (eOrigin && cOrigin && eOrigin === cOrigin) {
+      const eRest = ePref.slice(eOrigin.length);
+      const cRest = cPref.slice(cOrigin.length);
+      if (!eRest.startsWith(cRest) && !cRest.startsWith(eRest)) return false;
+    }
+    return true;
+  }
   return false;
 }
 
@@ -319,29 +361,4 @@ export function stripLengthHeaders(headers: Record<string, string>): void {
   delete headers["content-length"];
   delete headers["content-encoding"];
   delete headers["transfer-encoding"];
-}
-
-export function realResponseRejection(
-  headers: Record<string, string>,
-  maxBytes: number,
-): string | undefined {
-  const type = (headers["content-type"] ?? "").toLowerCase();
-  if (type.includes("text/event-stream")) return "event-stream";
-  const length = Number(headers["content-length"]);
-  if (Number.isFinite(length) && length > maxBytes) return "too-large";
-  return undefined;
-}
-
-/** 放行真实请求并合并注入 `continueHeaders`（不触碰禁止头，保持大小写归一化无重复）。 */
-export async function deliverContinueHeadersRoute(
-  route: Route,
-  continueHeaders: Record<string, string>,
-): Promise<void> {
-  const req = route.request();
-  const baseHeaders =
-    typeof req.allHeaders === "function"
-      ? await req.allHeaders().catch(() => req.headers())
-      : req.headers();
-  const merged = mergeHeaders(baseHeaders, continueHeaders);
-  await route.continue({ headers: merged });
 }

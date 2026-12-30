@@ -291,7 +291,76 @@ describe("Step 3.3 E2E：downloads(read) 权限闸、早分发退出、跨源复
 
     const res = await pending;
     expect(res.isError).toBe(true);
+    expect(textOf(res)).toMatch(/变化|changed|导航/i);
     expect(readSpy).not.toHaveBeenCalled();
+  });
+
+  it("Wave 3 Remediation：auto + devtoolsWhitelist 连续两次均逐次审批；off 下 verify 可用；冻结页签绝不自动解冻或重载", async () => {
+    // 1) auto + devtoolsWhitelist
+    const hAuto = createBuiltinHarness({
+      devtoolsReadPolicy: "session",
+      devtoolsWhitelist: ["app.example"],
+      permissionMode: "auto",
+    });
+    const p1 = hAuto.svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
+    await vi.waitFor(() => expect(requests(hAuto.send)).toHaveLength(1));
+    expect(requests(hAuto.send)[0]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
+    hAuto.svc.answerPermission(requests(hAuto.send)[0]!.requestId, "allow");
+    expect((await p1).isError).toBeUndefined();
+
+    const p2 = hAuto.svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
+    await vi.waitFor(() => expect(requests(hAuto.send)).toHaveLength(2));
+    hAuto.svc.answerPermission(requests(hAuto.send)[1]!.requestId, "reject");
+    expect((await p2).isError).toBe(true);
+
+    // 2) devtoolsReadPolicy='off' 下 verify 仍可用，read 报未知工具拒绝
+    const hOff = createBuiltinHarness({ devtoolsReadPolicy: "off" });
+    const ver = await hOff.svc.execute("s1", "downloads", { action: "verify", id: "dl-1" });
+    expect(ver.isError).toBeUndefined();
+    const offRead = await hOff.svc.execute("s1", "downloads", { action: "read", id: "dl-1" });
+    expect(offRead.isError).toBe(true);
+    expect(textOf(offRead)).toMatch(/未知工具|Unknown tool/);
+
+    // 3) 冻结页签调用 downloads(read, pageId) 绝不调用 agentThawTab，直接 fail-closed
+    const hFrozen = createBuiltinHarness({ permissionMode: "default" });
+    const thawSpy = vi.fn(() => true);
+    const host = (hFrozen.svc as unknown as { host: BuiltinBrowserHostLike }).host;
+    host.agentThawTab = thawSpy;
+    host.agentListTabs = () => [
+      {
+        targetId: "t-a",
+        tabId: "tab-a",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 101,
+        url: hFrozen.tabA.url(),
+        title: "Tab A",
+        owner: "agent",
+        active: true,
+        visible: true,
+      },
+      {
+        targetId: "t-b",
+        tabId: "tab-b",
+        epoch: 1,
+        sessionId: "s1",
+        webContentsId: 102,
+        url: hFrozen.tabB.url(),
+        title: "Tab B",
+        owner: "agent",
+        active: false,
+        visible: false,
+        frozen: true,
+      },
+    ];
+    const frozenRes = await hFrozen.svc.execute("s1", "downloads", {
+      action: "read",
+      id: "dl-1",
+      pageId: hFrozen.pageIdB,
+    });
+    expect(frozenRes.isError).toBe(true);
+    expect(thawSpy).not.toHaveBeenCalled();
+    expect(hFrozen.readSpy).not.toHaveBeenCalled();
   });
 
   it("显式 pageId 直达目标页透传其 originTabKey，绝不改 selectedPageId", async () => {

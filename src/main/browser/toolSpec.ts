@@ -167,7 +167,11 @@ function defaultConcurrencyPlan(name: string): (args: Record<string, unknown>) =
     return (args) => (typeof args.ruleId === "string" || typeof args.pageId !== "string" ? "session-exclusive" : "page-scoped");
   }
   if (name === "evaluate_script") {
-    return (args) => (args.initScriptAction !== undefined && args.initScriptScope === "session" ? "session-exclusive" : "page-scoped");
+    return (args) =>
+      args.initScriptAction === "remove" ||
+      (args.initScriptAction !== undefined && args.initScriptScope === "session")
+        ? "session-exclusive"
+        : "page-scoped";
   }
   if (name === "upload_file") {
     return (args) => (args.clear === true ? "session-exclusive" : "page-scoped");

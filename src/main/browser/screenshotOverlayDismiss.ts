@@ -155,11 +155,20 @@ export async function applyDismissOverlays(page: Page): Promise<OverlayDismissHa
 export async function restoreDismissedOverlays(
   page: Page,
   handle: OverlayDismissHandle | undefined,
-): Promise<void> {
-  if (!handle || handle.dismissedCount === 0 || page.isClosed()) return;
-  try {
-    await invokePageFn<number>(page, RESTORE_OVERLAYS_FN, handle.token);
-  } catch {
-    /* 页面已关闭或导航切换时不阻断 */
+): Promise<{ ok: boolean; restoredCount: number }> {
+  if (!handle || handle.dismissedCount === 0 || page.isClosed()) {
+    return { ok: true, restoredCount: 0 };
   }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (page.isClosed()) return { ok: true, restoredCount: 0 };
+    try {
+      const restoredCount = await invokePageFn<number>(page, RESTORE_OVERLAYS_FN, handle.token);
+      return { ok: true, restoredCount: typeof restoredCount === "number" ? restoredCount : 0 };
+    } catch {
+      if (attempt === 0 && !page.isClosed()) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  }
+  return { ok: false, restoredCount: 0 };
 }

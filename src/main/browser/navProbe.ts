@@ -704,6 +704,7 @@ export async function runNavOrReloadAction(
     initScript?: string;
     waitUntil?: NavWaitUntil;
     timeoutMs: number;
+    signal?: AbortSignal;
   },
 ): Promise<PageToolResult> {
   const url = params.url ?? "";
@@ -741,6 +742,7 @@ export async function runNavOrReloadAction(
   let networkQuietResult: NetworkQuietResult | undefined;
   let mainDocHeaders: Record<string, string> | undefined;
   const lifecycleOpts: NavLifecycleOptions = {
+    ...(params.signal ? { signal: params.signal } : {}),
     ...(effectiveWaitUntil === "network-quiet"
       ? { onNetworkQuiet: (r) => { networkQuietResult = r; } }
       : {}),
@@ -776,7 +778,9 @@ export async function runNavOrReloadAction(
             throw err;
           }
           if (htmlQuiet) {
-            networkQuietResult = await htmlQuiet.waitQuiet();
+            networkQuietResult = await htmlQuiet.waitQuiet(
+              params.signal ? { signal: params.signal } : undefined,
+            );
           }
           return;
         }

@@ -81,25 +81,28 @@ export function normalizeClickOptions(opts?: {
   };
 }
 
-/** 连续重复点击执行循环（受总时间硬上限与早退条件约束，失败或弹窗/导航时立即收口）。 */
+/** 连续重复点击执行循环（受单一 deadline 总时间硬上限与早退条件约束，失败或弹窗/导航时立即收口）。 */
 export async function runRepeatedClick(
   repeat: number,
   intervalMs: number,
-  runOnce: (attemptIndex: number) => Promise<string | undefined>,
+  runOnce: (attemptIndex: number, remainingMs: number) => Promise<string | undefined>,
   shouldStop?: () => boolean,
-): Promise<{ completed: number; error?: string }> {
-  const startedAt = Date.now();
+  totalBudgetMs: number = MAX_CLICK_REPEAT_TOTAL_MS,
+): Promise<{ completed: number; error?: string; stoppedByTimeCap?: boolean }> {
+  const deadline = Date.now() + Math.max(1, totalBudgetMs);
   let completed = 0;
   for (let i = 0; i < repeat; i++) {
     if (i > 0) {
       if (shouldStop?.()) break;
-      const elapsed = Date.now() - startedAt;
-      if (elapsed >= MAX_CLICK_REPEAT_TOTAL_MS) break;
-      const waitMs = Math.min(intervalMs, MAX_CLICK_REPEAT_TOTAL_MS - elapsed);
+      const beforeSleepRem = deadline - Date.now();
+      if (beforeSleepRem <= 0) return { completed, stoppedByTimeCap: true };
+      const waitMs = Math.min(intervalMs, beforeSleepRem);
       if (waitMs > 0) await sleep(waitMs);
       if (shouldStop?.()) break;
+      if (deadline - Date.now() <= 0) return { completed, stoppedByTimeCap: true };
     }
-    const err = await runOnce(i);
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const err = await runOnce(i, remainingMs);
     if (err) return { completed, error: err };
     completed++;
   }

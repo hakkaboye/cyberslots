@@ -205,6 +205,8 @@ export function dropPageCdp(
   const oldPage = ps.cdpForPage;
   ps.cdp = undefined;
   ps.cdpForPage = undefined;
+  // CDP 会话级 addScriptToEvaluateOnNewDocument 随 detach 失效，必须清空以便下次重装
+  ps.managedInitScriptCdpIds = undefined;
   const disposePromises = startDispose ? startDispose() : [];
   const prevEntry = cdpDropping.get(ps);
   const next =

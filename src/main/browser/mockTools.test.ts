@@ -1608,4 +1608,80 @@ describe("Step 3.3：conflictPolicy / JSON 校验 / continueHeaders 逐次审批
     expect(textOf(listed)).toContain("X-Debug-Mode");
     expect(textOf(listed)).not.toContain(secretVal);
   });
+
+  it("Wave 3 Remediation：Forwarded/X-Forwarded-*/X-Real-IP 禁头、条数/长度/重复头边界、bodyBase64 非法 JSON 与双通配冲突检测", async () => {
+    const { validateMockRouteArgs } = await import("./mockRouteSpec");
+
+    for (const forbidden of [
+      "Forwarded",
+      "forwarded",
+      "X-Forwarded-Port",
+      "X-Forwarded-Server",
+      "X-Real-IP",
+      "True-Client-IP",
+      "Client-IP",
+      "CF-Connecting-IP",
+    ]) {
+      expect(
+        validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { [forbidden]: "1.2.3.4" } }),
+        `reject ${forbidden}`,
+      ).toBeTruthy();
+      expect(
+        validateMockRouteArgs({
+          batch: [{ urlPattern: "/api/x", continueHeaders: { [forbidden]: "1.2.3.4" } }],
+        }),
+        `reject batch ${forbidden}`,
+      ).toBeTruthy();
+    }
+
+    // 条数上限（10 通过，11 拒）、单值长度上限（1024 通过，1025 拒）、大小写重复与控制字符拒
+    const tenHeaders = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`X-H-${i}`, "v"]));
+    const elevenHeaders = Object.fromEntries(Array.from({ length: 11 }, (_, i) => [`X-H-${i}`, "v"]));
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: tenHeaders })).toBeUndefined();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: elevenHeaders })).toBeTruthy();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Long": "a".repeat(1024) } })).toBeUndefined();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Long": "a".repeat(1025) } })).toBeTruthy();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Dup": "1", "x-dup": "2" } })).toBeTruthy();
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: { "X-Ctrl": "a\r\nb" } })).toBeTruthy();
+
+    // bodyBase64 + application/json 非法 JSON 拒绝
+    const badB64 = Buffer.from("{not-json", "utf8").toString("base64");
+    expect(
+      validateMockRouteArgs({
+        urlPattern: "/api/b64",
+        headers: { "content-type": "application/json" },
+        bodyBase64: badB64,
+      }),
+    ).toBeTruthy();
+
+    // 双通配符 conflictPolicy='error' 精准检测同前缀冲突、放行互斥 host/前缀
+    const { page, ref } = harness("wildcard-conflict");
+    await register(page, ref, { ruleId: "wc-1", urlPattern: "/api/*", body: "a" });
+    const overlap = await register(page, ref, {
+      ruleId: "wc-2",
+      urlPattern: "/api/v1/*",
+      conflictPolicy: "error",
+      body: "b",
+    });
+    expect(overlap.isError).toBe(true);
+    expect(textOf(overlap)).toContain("MOCK_RULE_CONFLICT");
+
+    const disjoint = await register(page, ref, {
+      ruleId: "wc-3",
+      urlPattern: "/static/*",
+      conflictPolicy: "error",
+      body: "c",
+    });
+    expect(disjoint.isError).toBeUndefined();
+
+    const hostH = harness("wildcard-host-disjoint");
+    await register(hostH.page, hostH.ref, { ruleId: "host-a", urlPattern: "https://a.example/*", body: "a" });
+    const hostB = await register(hostH.page, hostH.ref, {
+      ruleId: "host-b",
+      urlPattern: "https://b.example/*",
+      conflictPolicy: "error",
+      body: "b",
+    });
+    expect(hostB.isError).toBeUndefined();
+  });
 });

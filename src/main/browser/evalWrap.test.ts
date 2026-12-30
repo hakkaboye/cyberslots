@@ -42,4 +42,22 @@ describe("evalWrap — compile-time top-level return detection & wrapping", () =
     // 无顶层 return 时返回 undefined
     expect(wrapTopLevelReturnScript("1 + 2", wrapUnserializableReturnJs)).toBeUndefined();
   });
+
+  it("Wave 3 Remediation：对象/类方法简写、getter/setter/computed/generator/async、if 后正则与 { function: 1 } 不误判", () => {
+    // 方法简写/类方法/getter/setter/computed/generator/async 内 return 绝不是顶层 return
+    expect(hasTopLevelReturn("const o = { foo() { return 1; } }; o.foo();")).toBe(false);
+    expect(hasTopLevelReturn("class A { bar() { return 2; } } new A().bar();")).toBe(false);
+    expect(hasTopLevelReturn("const o = { get x() { return 3; }, set x(v) { return; } }; o.x;")).toBe(false);
+    expect(hasTopLevelReturn("const k = 'm'; const o = { [k]() { return 4; } }; o[k]();")).toBe(false);
+    expect(hasTopLevelReturn("const o = { *g() { return 5; } }; o.g();")).toBe(false);
+    expect(hasTopLevelReturn("const o = { async f() { return 6; } }; o.f();")).toBe(false);
+    expect(hasTopLevelReturn("class B { static async run() { return 7; } }; B")).toBe(false);
+
+    // 控制语句括号后的正则含引号不得吞掉后续顶层 return
+    expect(hasTopLevelReturn("if (a) /'/.test(b);\nreturn 1;")).toBe(true);
+    expect(hasTopLevelReturn("while (ok) /\"/.test(s);\nreturn 2;")).toBe(true);
+
+    // 对象键 { function: 1 } 不得让 expectingFnBody 泄漏到后续 if 块
+    expect(hasTopLevelReturn("const o = { function: 1 }; if (x) { return 1; }")).toBe(true);
+  });
 });

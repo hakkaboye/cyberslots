@@ -452,4 +452,62 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
       reason: 'not-regular-file',
     });
   });
+
+  it('Wave 3 Remediation：data:/blob: URL 绝不回显载荷或秘密；脱敏膨胀后仍硬守 <=8KB 字节上限；非 completed/根外/缺失/目录全拒', async () => {
+    const store = new WebDownloadStore();
+    const reader = readerFor(store);
+
+    // 1) data: URL 含秘密与超长负载必须脱敏为固定占位
+    const dataFile = join(downloadRoot, 'from-data.txt');
+    await writeFile(dataFile, 'safe-body', 'utf8');
+    const dataRec = seed(store, {
+      name: 'from-data.txt',
+      savePath: dataFile,
+      receivedBytes: 9,
+      agentOwnerSessionId: 'child-a',
+      url: `data:text/plain,token=DATA_URL_SECRET_999&pad=${'x'.repeat(10_000)}`,
+    });
+    const dataRead = await reader.read('child-a', dataRec.id);
+    expect(dataRead.ok).toBe(true);
+    if (dataRead.ok) {
+      expect(dataRead.redactedUrl).toBe('<data-url-omitted>');
+      expect(JSON.stringify(dataRead)).not.toContain('DATA_URL_SECRET_999');
+    }
+
+    // 2) 脱敏把短敏感值扩张为 *** 后，最终 content UTF-8 字节数仍硬 <= 8192
+    const expandFile = join(downloadRoot, 'expand.txt');
+    const expandPayload = 'https://a.example/x?token=a '.repeat(400);
+    await writeFile(expandFile, expandPayload, 'utf8');
+    const expandRec = seed(store, {
+      name: 'expand.txt',
+      savePath: expandFile,
+      receivedBytes: Buffer.byteLength(expandPayload, 'utf8'),
+      agentOwnerSessionId: 'child-a',
+    });
+    const expandRead = await reader.read('child-a', expandRec.id);
+    expect(expandRead.ok).toBe(true);
+    if (expandRead.ok) {
+      expect(Buffer.byteLength(expandRead.content, 'utf8')).toBeLessThanOrEqual(8192);
+      expect(expandRead.readBytes).toBe(Buffer.byteLength(expandRead.content, 'utf8'));
+      expect(expandRead.truncated).toBe(true);
+    }
+
+    // 3) 非 completed 状态 + 根外路径 + 缺失文件 + 目录均拒绝 read
+    for (const st of ['progressing', 'paused', 'cancelled', 'interrupted'] as const) {
+      const f = join(downloadRoot, `st-${st}.txt`);
+      await writeFile(f, 'partial', 'utf8');
+      const r = seed(store, { name: `st-${st}.txt`, savePath: f, receivedBytes: 7, agentOwnerSessionId: 'child-a', state: st });
+      await expect(reader.read('child-a', r.id)).resolves.toMatchObject({ ok: false, reason: 'not-completed', state: st });
+    }
+    const outside = join(workspace, 'outside-read.txt');
+    await writeFile(outside, 'secret', 'utf8');
+    const outsideRec = seed(store, { name: 'outside-read.txt', savePath: outside, receivedBytes: 6, agentOwnerSessionId: 'child-a' });
+    await expect(reader.read('child-a', outsideRec.id)).resolves.toMatchObject({ ok: false, reason: 'outside-download-root' });
+
+    const missingRec = seed(store, { name: 'gone.txt', savePath: join(downloadRoot, 'gone.txt'), receivedBytes: 1, agentOwnerSessionId: 'child-a' });
+    await expect(reader.read('child-a', missingRec.id)).resolves.toMatchObject({ ok: false, reason: 'missing-file' });
+
+    const dirRec = seed(store, { name: 'dir', savePath: downloadRoot, receivedBytes: 0, agentOwnerSessionId: 'child-a' });
+    await expect(reader.read('child-a', dirRec.id)).resolves.toMatchObject({ ok: false, reason: 'not-regular-file' });
+  });
 });

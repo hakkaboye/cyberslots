@@ -135,11 +135,19 @@ function formatAvailableFramesSummary(page: Page): string {
   for (let i = 0; i < frames.length && items.length < 15; i++) {
     const f = frames[i]!;
     const role = f === main ? "main" : `child#${i}`;
-    const name = typeof f.name === "function" && f.name() ? ` name=${JSON.stringify(f.name())}` : "";
-    const url = typeof f.url === "function" ? redactUrlForTool(f.url()) : "";
+    const rawName = typeof f.name === "function" ? f.name() : "";
+    const name = rawName ? ` name=${JSON.stringify(rawName.slice(0, 64))}` : "";
+    const rawUrl = typeof f.url === "function" ? f.url() : "";
+    const lower = rawUrl.trim().toLowerCase();
+    const safeUrl =
+      lower.startsWith("data:") || lower.startsWith("blob:")
+        ? "<opaque-frame-url>"
+        : redactUrlForTool(rawUrl);
+    const url = safeUrl.length > 200 ? `${safeUrl.slice(0, 200)}…` : safeUrl;
     items.push(`[${i}] ${role}${name} url=${url}`);
   }
-  return items.length > 0 ? items.join("; ") : "(none)";
+  const extra = frames.length > 15 ? ` (+${frames.length - 15} more)` : "";
+  return items.length > 0 ? `${items.join("; ")}${extra}` : "(none)";
 }
 
 /** 沿显式 iframe 选择器链逐层定位目标子帧。 */

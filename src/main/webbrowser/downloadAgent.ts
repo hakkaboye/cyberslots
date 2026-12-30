@@ -150,6 +150,37 @@ function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
   return buf;
 }
 
+const MAX_DOWNLOAD_URL_CHARS = 2_048;
+
+/** 仅允许 http(s) URL 经常规脱敏返回；data:/blob: 等内联/不透明协议一律替换为固定占位，绝不回传载荷或秘密。 */
+function safeDownloadRedactedUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('data:')) return '<data-url-omitted>';
+  if (lower.startsWith('blob:')) return '<blob-url-omitted>';
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    return '<opaque-url-omitted>';
+  }
+  const redacted = redactUrlForTool(trimmed);
+  return redacted.length > MAX_DOWNLOAD_URL_CHARS
+    ? `${redacted.slice(0, MAX_DOWNLOAD_URL_CHARS)}…`
+    : redacted;
+}
+
+/** 按 UTF-8 字节硬上限安全截断字符串（不切碎多字节字符）。 */
+function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; bytes: number; truncated: boolean } {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) {
+    return { text, bytes: buf.length, truncated: false };
+  }
+  const safeSlice = trimTrailingIncompleteUtf8(buf.subarray(0, maxBytes));
+  return {
+    text: safeSlice.toString('utf8'),
+    bytes: safeSlice.length,
+    truncated: true,
+  };
+}
+
 interface AgentDownloadReaderEnv {
   store: WebDownloadStore;
   resolveGroupSessionId: (sessionId: string) => string;
@@ -230,7 +261,7 @@ export class WebAgentDownloadReader {
         totalBytes: rec.totalBytes,
         startedAt: rec.startedAt,
         ...(rec.endedAt !== undefined ? { endedAt: rec.endedAt } : {}),
-        redactedUrl: redactUrlForTool(rec.url),
+        redactedUrl: safeDownloadRedactedUrl(rec.url),
         host: rec.host,
       };
       // 在途、取消与中断都不可视为已落盘；即使留有部分文件也不采大小、不暗示可校验。
@@ -352,16 +383,17 @@ export class WebAgentDownloadReader {
       } catch {
         return { ok: false, id, reason: 'binary-file', detectedType: 'invalid-utf8' };
       }
-      const content = redactTextUrls(maskSensitiveInlineText(decoded), 'full');
+      const redacted = redactTextUrls(maskSensitiveInlineText(decoded), 'full');
+      const bounded = truncateUtf8Bytes(redacted, AGENT_DOWNLOAD_READ_MAX_BYTES);
       return {
         ok: true,
         id,
         name: rec.filename,
         sizeBytes: before.size,
-        readBytes: slice.length,
-        truncated,
-        content,
-        redactedUrl: redactUrlForTool(rec.url),
+        readBytes: bounded.bytes,
+        truncated: truncated || bounded.truncated,
+        content: bounded.text,
+        redactedUrl: safeDownloadRedactedUrl(rec.url),
         host: rec.host,
       };
     } catch {

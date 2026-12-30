@@ -76,6 +76,7 @@ import {
 import type { FillOptions } from "./fillTrusted";
 import {
   ToolPipeline,
+  awaitBrokerApprovalWithSignal,
   type ApprovalDenialDetails,
   type BrowserApprovalResult,
   type BrowserExecuteHost,
@@ -1972,8 +1973,8 @@ export class BrowserService {
         this.probeActionSensitive(sessionId, def, args),
       resolveProbePage: (sessionId, toolName, args) =>
         this.resolveProbePage(sessionId, toolName, args),
-      requestApproval: (sessionId, def, args, reason, memKey, saveTarget) =>
-        this.requestApproval(sessionId, def, args, reason, memKey, saveTarget),
+      requestApproval: (sessionId, def, args, reason, memKey, saveTarget, signal) =>
+        this.requestApproval(sessionId, def, args, reason, memKey, saveTarget, signal),
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
       preparePageTarget: (sid, def, args, execution, signal) =>
         this.prepareExplicitPageTarget(sid, def, args, execution, signal),
@@ -2552,6 +2553,7 @@ export class BrowserService {
     const life = this.lifecycle;
     const finishers: Array<() => void> = [];
     return {
+      signal,
       alive: (ref) =>
         signal?.aborted !== true &&
         (epoch === undefined ||
@@ -3094,6 +3096,7 @@ export class BrowserService {
     reason: string,
     memKey?: string,
     saveTarget?: SaveTargetLike,
+    signal?: AbortSignal,
   ): Promise<BrowserApprovalResult> {
     const startedAt = Date.now();
     const startEpoch = this.sessionGate.epochOf(sessionId);
@@ -3140,29 +3143,31 @@ export class BrowserService {
       },
     };
     // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
-    const approved = await this.broker.request({
-      sessionId,
-      envelope,
-      summary: approvalText,
-      memKey: approvalPolicy.effectiveMemKey,
-      grantOnAllow: approvalPolicy.grantOnAllow,
-    });
-    log.info("browser", "approval requested", {
+    return awaitBrokerApprovalWithSignal(
+      this.broker,
+      {
+        sessionId,
+        envelope,
+        summary: approvalText,
+        memKey: approvalPolicy.effectiveMemKey,
+        grantOnAllow: approvalPolicy.grantOnAllow,
+      },
       requestId,
-      sessionId,
-      tool: def.name,
-      tier: approvalPolicy.tier,
-    });
-    if (approved) return { approved: true };
-    const cancelled = this.sessionGate.epochOf(sessionId) !== startEpoch || !this.pwBrowser?.isConnected();
-    return {
-      approved: false,
-      denialReason: cancelled
-        ? "cancelled"
-        : Date.now() - startedAt >= APPROVAL_TIMEOUT_MS
-          ? "timeout"
-          : "denied",
-    };
+      {
+        signal,
+        startedAt,
+        timeoutMs: APPROVAL_TIMEOUT_MS,
+        isCancelled: () =>
+          this.sessionGate.epochOf(sessionId) !== startEpoch || !this.pwBrowser?.isConnected(),
+        onSettled: () =>
+          log.info("browser", "approval requested", {
+            requestId,
+            sessionId,
+            tool: def.name,
+            tier: approvalPolicy.tier,
+          }),
+      },
+    );
   }
   /** 审批未通过出口（断连/拒绝文案见 approvalText.ts）。 */
   private deniedByApproval(

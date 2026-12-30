@@ -480,7 +480,13 @@ function parseResponseStep(raw: unknown): StepResult {
   }
   const parsedHeaders = parseHeaders(args.headers, "headers");
   if (!parsedHeaders.ok) return parsedHeaders;
-  const jsonBodyErr = validateJsonBodyIfApplicable(parsedHeaders.value, typeof body === "string" ? body : undefined);
+  const effectiveTextBody =
+    typeof body === "string"
+      ? body
+      : bodyBase64 !== undefined
+        ? Buffer.from(bodyBase64, "base64").toString("utf8")
+        : undefined;
+  const jsonBodyErr = validateJsonBodyIfApplicable(parsedHeaders.value, effectiveTextBody);
   if (jsonBodyErr) return { ok: false, error: jsonBodyErr };
   let fail: MockAbortReason | undefined;
   if (args.fail !== undefined) {

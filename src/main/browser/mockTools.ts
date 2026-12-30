@@ -25,11 +25,14 @@ import {
 } from "./mockSafety";
 import {
   checkMockConflictPolicy,
-  deliverContinueHeadersRoute,
   mergeHeaders,
-  realResponseRejection,
   stripLengthHeaders,
 } from "./mockContinueHeaders";
+import {
+  deliverContinueHeadersRoute,
+  realResponseRejection,
+  validateLoadedMockBody,
+} from "./mockRouteDelivery";
 import { earlyMockToolResult as earlyMockToolResultImpl, mockPolicyReceipt } from "./mockEarly";
 import {
   formatMockPattern,
@@ -1259,16 +1262,9 @@ export async function runMockToolOutcome(
     }
     const loaded = readBodyPath(step.bodyPath);
     if (!loaded.ok) return completeOutcome(textResult(loaded.error, true));
-    if (loaded.buffer.byteLength > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
-      return completeOutcome(
-        textResult(
-          L(
-            `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
-            `bodyPath file size (${loaded.buffer.byteLength} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
-          ),
-          true,
-        ),
-      );
+    const bodyErr = validateLoadedMockBody(step.headers, loaded.buffer, MOCK_ROUTE_LIMITS.bodyMaxBytes);
+    if (bodyErr) {
+      return completeOutcome(textResult(bodyErr, true));
     }
     step.bodyBase64 = loaded.buffer.toString("base64");
     delete step.bodyPath;

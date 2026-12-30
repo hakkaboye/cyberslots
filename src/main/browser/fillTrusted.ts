@@ -763,7 +763,10 @@ async function maybeSelectEditableComboboxOption(
     isDetached?: () => boolean;
   };
   if (typeof waitTarget.evaluate !== "function") return;
-  const waitMs = Math.min(clampDropdownWaitMs(dropdownWaitMs), 4_000);
+  const waitMs =
+    typeof dropdownWaitMs === "number"
+      ? Math.min(clampDropdownWaitMs(dropdownWaitMs), 4_000)
+      : 600;
   const ready = await waitForPagePredicate(
     waitTarget,
     PREDICATE_OPTION_READY,

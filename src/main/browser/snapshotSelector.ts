@@ -6,12 +6,16 @@
 
 import type { CDPSession } from "playwright-core";
 
+import { evaluateCdpObjectHandle } from "./pageEval";
 import type { SnapNode } from "./snapshot";
 import { parseUidKey, type FrameTreeWire } from "./snapshotWire";
 
+const SAFE_FRAME_NAME_RE = /^[A-Za-z0-9_.-]{1,48}$/;
+
 /**
  * 为 `FrameTreeWire` 中的每个非主帧生成可读且可用于定位的 `framePath`
- * （如 `iframe[0]`、`iframe#checkout` 或 `iframe[0] > iframe[1]`）。
+ * （如 `iframe[0]`、`iframe[name="checkout"]` 或 `iframe[0] > iframe[1]`）。
+ * 页面可控的 `frame.name` 严格白名单过滤，杜绝换行或 `]` 伪造快照行。
  */
 export function buildFramePathMap(tree: FrameTreeWire): Map<string, string> {
   const out = new Map<string, string>();
@@ -19,8 +23,10 @@ export function buildFramePathMap(tree: FrameTreeWire): Map<string, string> {
     const kids = node.childFrames ?? [];
     for (let i = 0; i < kids.length; i++) {
       const child = kids[i]!;
-      const name = child.frame.name?.trim();
-      const seg = name ? `iframe[name="${name.replace(/"/g, '\\"')}"]` : `iframe[${i}]`;
+      const rawName = child.frame.name?.trim();
+      const seg = rawName && SAFE_FRAME_NAME_RE.test(rawName)
+        ? `iframe[name="${rawName}"]`
+        : `iframe[${i}]`;
       const path = prefix ? `${prefix} > ${seg}` : seg;
       out.set(child.frame.id, path);
       walk(child, path);
@@ -76,38 +82,36 @@ export async function resolveSelectorToBackendNodeId(
         }
       }
     }
-    // 兜底：穿透 shadowRoot 查找首个匹配元素并经 DOM.requestNode 获取 backendNodeId
-    const evalRes = (await cdp
-      .send("Runtime.evaluate", {
-        expression: `((sel) => {
-          const findDeep = (root) => {
-            try {
-              const hit = root.querySelector(sel);
-              if (hit) return hit;
-            } catch {
-              return null;
-            }
-            const q = Array.from(root.children || []);
-            let visited = 0;
-            while (q.length > 0 && visited < 400) {
-              const cur = q.shift();
-              visited++;
-              if (cur && cur.shadowRoot) {
-                const sub = findDeep(cur.shadowRoot);
-                if (sub) return sub;
-              }
-              if (cur && cur.children) {
-                for (let i = 0; i < cur.children.length; i++) q.push(cur.children[i]);
-              }
-            }
+    // 兜底：经契约 766 统一原语穿透 shadowRoot 查找首个匹配元素并经 DOM.requestNode 获取 backendNodeId
+    const objectId = await evaluateCdpObjectHandle(
+      cdp,
+      `(sel) => {
+        const findDeep = (root) => {
+          try {
+            const hit = root.querySelector(sel);
+            if (hit) return hit;
+          } catch {
             return null;
-          };
-          return findDeep(document);
-        })(${JSON.stringify(selector)})`,
-        returnByValue: false,
-      })
-      .catch(() => undefined)) as { result?: { objectId?: string; subtype?: string } } | undefined;
-    const objectId = evalRes?.result?.objectId;
+          }
+          const q = Array.from(root.children || []);
+          let visited = 0;
+          while (q.length > 0 && visited < 400) {
+            const cur = q.shift();
+            visited++;
+            if (cur && cur.shadowRoot) {
+              const sub = findDeep(cur.shadowRoot);
+              if (sub) return sub;
+            }
+            if (cur && cur.children) {
+              for (let i = 0; i < cur.children.length; i++) q.push(cur.children[i]);
+            }
+          }
+          return null;
+        };
+        return findDeep(document);
+      }`,
+      selector,
+    );
     if (!objectId) return {};
     try {
       const reqNode = (await cdp
