@@ -301,13 +301,16 @@ export interface HandleDialogOutcomeOptions {
   isCurrent?: () => boolean;
   dialogEpoch?: number;
   owningBarrierId?: string;
+  /** Phase 2 屏障收敛后用于串行化 refreshPageInfo + snapshot 的页级锁回调（绝不在 awaitDialogSettle 期间持锁）。 */
+  runOnPage?: <T>(pageId: string, fn: () => Promise<T>) => Promise<T>;
 }
 
 /**
  * `handle_dialog` 两段延续协议（供 ToolPipeline / browserToolRunner 调用，绝不提前展平）：
  * - Phase 1（救援读锁内）：摘除 pendingDialog 并执行 accept/dismiss，随后立即返回 `deferred` 释放救援锁；
- * - Phase 2（锁外 `resume()`）：有界等待 `owningBarrierId` + 目标页屏障收敛，复核 `dialogEpoch` /
- *   `!page.isClosed()` / `isCurrent()` 后刷新页面信息并（在二次复核通过后）追加快照。
+ * - Phase 2（锁外 `resume()`）：有界等待 `owningBarrierId` + 目标页屏障收敛，再按需经 `runOnPage` 串行化
+ *   并双检 `sessionFor(targetPage) === ref` / `ref.page === targetPage` / `dialogEpoch` / `!page.isClosed()` / `isCurrent()`
+ *   后刷新页面信息并追加快照。
  */
 export async function runHandleDialogToolOutcome(
   h: InputToolsHost,
@@ -342,11 +345,17 @@ export async function runHandleDialogToolOutcome(
       await pending.dialog.dismiss();
     }
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const alreadyGone = /already handled|no dialog is showing/i.test(msg);
+    if (!alreadyGone && !pending.page.isClosed() && !ref.pendingDialog) {
+      ref.pendingDialog = pending;
+      if (regEntry) ref.bucket.restorePendingDialog(regEntry);
+    }
     return completeOutcome(
       textResult(
         L(
-          `处理对话框失败（dialog:${pending.type}）：${err instanceof Error ? err.message : String(err)}`,
-          `Failed to handle dialog (dialog:${pending.type}): ${err instanceof Error ? err.message : String(err)}`,
+          `处理对话框失败（dialog:${pending.type}）：${msg}`,
+          `Failed to handle dialog (dialog:${pending.type}): ${msg}`,
         ),
         true,
       ),
@@ -369,6 +378,7 @@ export async function runHandleDialogToolOutcome(
     const stillSafeToRefresh = (): boolean => {
       if (opts?.isCurrent && !opts.isCurrent()) return false;
       if (!targetPage || targetPage.isClosed()) return false;
+      if (ref.page !== targetPage || ref.bucket.sessionFor(targetPage) !== ref) return false;
       if (expectedEpoch !== undefined) {
         const latest = ref.bucket.pendingDialogForPage(targetPage);
         if (latest && latest.dialogEpoch !== expectedEpoch) return false;
@@ -376,35 +386,46 @@ export async function runHandleDialogToolOutcome(
       return true;
     };
 
-    if (stillSafeToRefresh()) {
-      await h.refreshPageInfo?.(ref, targetPage);
+    const finishRefreshAndSnapshot = async (): Promise<PageToolResult> => {
+      if (stillSafeToRefresh()) {
+        await h.refreshPageInfo?.(ref, targetPage);
+      }
+      const actionLabel =
+        action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
+      const promptNote =
+        action === "accept" && promptText !== undefined
+          ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
+          : "";
+      const targetTag =
+        targetPage && !targetPage.isClosed()
+          ? formatTargetTag(
+              buildTargetIdentity(
+                targetPage,
+                h.pageIdOf?.(targetPage),
+                h.getPageTitle?.(ref, targetPage) ?? ref.pageTitle,
+              ),
+            )
+          : "";
+      const base =
+        L(
+          `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
+          `${actionLabel} dialog:${pending.type}${promptNote}`,
+        ) + targetTag;
+      // 写入 uidRegistry / lastSnapshotText 前再次复核 sessionFor / dialogEpoch / !page.isClosed() 与 isCurrent()
+      if (stillSafeToRefresh()) {
+        return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
+      }
+      return textResult(base);
+    };
+
+    if (opts?.runOnPage && targetPageId && stillSafeToRefresh()) {
+      try {
+        return await opts.runOnPage(targetPageId, finishRefreshAndSnapshot);
+      } catch {
+        // 锁竞争期间会话/调用取消或页已失效：降级返回无副作用基础回执
+      }
     }
-    const actionLabel =
-      action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
-    const promptNote =
-      action === "accept" && promptText !== undefined
-        ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
-        : "";
-    const targetTag =
-      targetPage && !targetPage.isClosed()
-        ? formatTargetTag(
-            buildTargetIdentity(
-              targetPage,
-              h.pageIdOf?.(targetPage),
-              h.getPageTitle?.(ref, targetPage) ?? ref.pageTitle,
-            ),
-          )
-        : "";
-    const base =
-      L(
-        `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
-        `${actionLabel} dialog:${pending.type}${promptNote}`,
-      ) + targetTag;
-    // 写入 uidRegistry / lastSnapshotText 前再次复核 dialogEpoch、!page.isClosed() 与 isCurrent()
-    if (stillSafeToRefresh()) {
-      return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
-    }
-    return textResult(base);
+    return finishRefreshAndSnapshot();
   });
 }
 

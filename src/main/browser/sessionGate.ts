@@ -196,6 +196,15 @@ export class SessionGate {
     };
   }
 
+  /** 宿主级排他锁（用于宿主模式切换 syncHost，与全部会话任务互斥）。 */
+  runHostExclusive<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    return this.runner.runHostExclusive(fn, signal, this.runnerHook(execution));
+  }
+
   /** 会话级排他锁（兼容旧 `withLock` 调用，委托至 `TaskRunner.runSessionExclusive`）。 */
   withLock<T>(
     sessionId: string,
@@ -276,6 +285,11 @@ export class SessionGate {
   /** 公开只读查询：指定会话当前是否持锁或排队。 */
   hasSessionLock(sessionId: string): boolean {
     return this.runner.hasSessionLock(sessionId);
+  }
+
+  /** 公开只读查询：指定会话当前是否存在排队的会话级写者（如挂起的 `select_page`）。 */
+  hasPendingSessionWriter(sessionId: string): boolean {
+    return this.runner.hasPendingSessionWriter(sessionId);
   }
 
   /** 公开只读查询：当前持锁或排队的会话数。 */
@@ -429,8 +443,14 @@ export class SessionGate {
     return handle;
   }
 
-  /** popup 同步归属（契约 879）：已知 barrierId 精准挂载，歧义时同步挂入该会话全部未 settle 写屏障。 */
-  trackPage(sessionId: string, page: Page, pageId?: string, barrierId?: string): void {
+  /** popup 同步归属（契约 879）：已知 barrierId 精准挂载；歧义时仅在 `broadcastIfUnknown !== false` 时广播。 */
+  trackPage(
+    sessionId: string,
+    page: Page,
+    pageId?: string,
+    barrierId?: string,
+    opts?: { broadcastIfUnknown?: boolean },
+  ): void {
     if (barrierId) {
       const target = this.writeById.get(barrierId);
       if (target && target.sessionId === sessionId && !target.settled) {
@@ -439,6 +459,7 @@ export class SessionGate {
         return;
       }
     }
+    if (opts?.broadcastIfUnknown === false) return;
     for (const barrier of this.writes) {
       if (barrier.sessionId === sessionId && !barrier.settled) {
         barrier.pages.add(page);
@@ -447,14 +468,21 @@ export class SessionGate {
     }
   }
 
-  /** 查询指定页面当前归属的未 settle 写屏障 ID（同步，供 dialog 登记 owningBarrierId）。 */
+  /** 查询指定 `ActionScope` 绑定的写屏障 ID。 */
+  barrierIdForScope(scope: ActionScope | undefined): string | undefined {
+    return scope ? this.writeByScope.get(scope)?.id : undefined;
+  }
+
+  /** 查询指定页面当前归属的未 settle 写屏障 ID（优先最新未 abort 屏障，供 dialog 登记 owningBarrierId）。 */
   barrierIdForPage(sessionId: string, page: Page): string | undefined {
+    let fallback: string | undefined;
+    let best: string | undefined;
     for (const barrier of this.writes) {
-      if (barrier.sessionId === sessionId && !barrier.settled && barrier.pages.has(page)) {
-        return barrier.id;
-      }
+      if (barrier.sessionId !== sessionId || barrier.settled || !barrier.pages.has(page)) continue;
+      fallback = barrier.id;
+      if (!barrier.aborted) best = barrier.id;
     }
-    return undefined;
+    return best ?? fallback;
   }
 
   /** 无 ActionScope 的页面级写屏障（new_page 无旧页时）：finish 在真实页面操作收尾后调用。 */

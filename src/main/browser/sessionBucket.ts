@@ -392,9 +392,8 @@ export class SessionBucket {
   tabInitScripts?: Map<string, string>;
   stagedUploadDirs?: Set<string>;
 
-  // ---- 会话级 Mock 真源（4 + mockRegistry） ----
+  // ---- 会话级 Mock 真源（3 + mockRegistry） ----
   sessionMocks: MockRouteEntry[] = [];
-  nextMockRouteId = 0;
   sessionMockResetEpoch = 0;
   sessionUnmatchedPolicy?: MockUnmatchedPolicy;
   sessionUnmatchedPolicyExplicit?: boolean;
@@ -448,6 +447,24 @@ export class SessionBucket {
   deletePageSession(page: Page): PageRuntimeSession | undefined {
     const ps = this.pageSessions.get(page);
     if (!ps) return undefined;
+    if (ps.pageMocks.length > 0) {
+      for (const entry of ps.pageMocks) {
+        entry.active = false;
+        if (entry.hitWaiters?.size) {
+          for (const wake of [...entry.hitWaiters]) wake("closed");
+          entry.hitWaiters.clear();
+        }
+        this.mockRegistry.release(entry.id);
+      }
+      ps.pageMocks = [];
+    }
+    if (ps.mockRuntime) {
+      const rt = ps.mockRuntime;
+      ps.mockRuntime = undefined;
+      if (!ps.page.isClosed()) {
+        void ps.page.unroute(rt.target, rt.handler).catch(() => undefined);
+      }
+    }
     this.pageSessions.delete(page);
     this.pendingDialogRegistry.delete(page);
     if (this._activePage === page) {
@@ -579,6 +596,22 @@ export class SessionBucket {
       cleared = true;
     }
     return cleared;
+  }
+
+  /** 失败回滚：按原 dialogEpoch 与 owningBarrierId 恢复挂起弹窗登记（不覆盖更新代次弹窗）。 */
+  restorePendingDialog(entry: PendingDialogRegistryEntry | undefined): void {
+    if (!entry || entry.page.isClosed()) return;
+    const existing = this.pendingDialogRegistry.get(entry.page);
+    if (existing && existing.dialogEpoch > entry.dialogEpoch) return;
+    const ps = this.pageSessions.get(entry.page);
+    if (!ps) return;
+    ps.pendingDialog = {
+      page: entry.page,
+      dialog: entry.dialog,
+      type: entry.type,
+      openedAt: entry.openedAt,
+    };
+    this.pendingDialogRegistry.set(entry.page, entry);
   }
 
   pendingDialogForPage(page: Page | undefined): PendingDialogRegistryEntry | undefined {

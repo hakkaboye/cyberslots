@@ -12,10 +12,6 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-vi.mock('../log/logger', () => ({
-  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-}));
-
 import {
   BuiltinBridgeModel,
   BuiltinBridgeSharedState,
@@ -211,5 +207,45 @@ describe('BuiltinBridgeModel 纯状态机（Step 2.5a）', () => {
     h.setFailMethod({ method: 'Runtime.evaluate', error: new Error('Execution context was destroyed. url=https://secret/?t=1') });
     await h.model.dispatchCommand(4, 'Runtime.evaluate', { expression: '1' }, pageSes);
     expect(h.responses.find((r) => r.id === 4)?.error?.message).toBe(ERR_CONTEXT_DESTROYED);
+
+    // 重复 Runtime.enable 去重：已发过的 ExecutionContext 不得重复发射
+    await h.model.dispatchCommand(5, 'Runtime.enable', {}, pageSes);
+    expect(h.sentFrames.filter((f) => f.method === 'Runtime.executionContextCreated')).toHaveLength(1);
+  });
+
+  it('Wave 2 回归：目标跨进程替换先 settle 旧在途再发 detach/attach；dispose 触发全账本回滚（含 Focus/CPU/Fetch）；模型源码零 Electron 传递依赖', async () => {
+    const tOld = makeTarget(50);
+    const h = makeHarness([tOld]);
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const oldSes = h.model.autoAttachedSessionId(tOld.targetId)!;
+
+    // 1) target swap：旧目标移除 + 新目标加入，必须先结算旧会话在途命令再发 detached/attached
+    const tNew = makeTarget(51);
+    h.setTargets([tNew]);
+    const diff = h.shared.diffTargets([tNew]);
+    h.model.onTargets(diff.added, diff.removed, diff.infoChanged);
+    expect(h.settled.some((s) => s.sessionId === oldSes && s.message === ERR_TARGET_CLOSED)).toBe(true);
+    const newSes = h.model.autoAttachedSessionId(tNew.targetId);
+    expect(newSes).toBeTruthy();
+
+    // 2) 直接 dispose：对活跃会话登记的 Fetch / CPU / Focus 全部回滚
+    await h.model.dispatchCommand(10, 'Fetch.enable', {}, newSes!);
+    await h.model.dispatchCommand(11, 'Emulation.setCPUThrottlingRate', { rate: 3 }, newSes!);
+    await h.model.dispatchCommand(12, 'Emulation.setFocusEmulationEnabled', { enabled: true }, newSes!);
+    h.forwarded.length = 0;
+    h.model.dispose();
+    await vi.waitFor(() => {
+      const methods = h.forwarded.map((f) => f.method);
+      expect(methods).toContain('Fetch.disable');
+      expect(methods).toContain('Emulation.setCPUThrottlingRate');
+      expect(methods).toContain('Emulation.setFocusEmulationEnabled');
+    });
+    expect(h.model.sessionCount()).toBe(0);
+
+    // 3) 纯度静态检查：builtinBridgeModel.ts 零静态导入 log/logger 或 electron
+    const { readFileSync } = await import('node:fs');
+    const src = readFileSync(new URL('./builtinBridgeModel.ts', import.meta.url), 'utf8');
+    expect(src).not.toMatch(/from\s+['"]\.\.\/log\/logger['"]/);
+    expect(src).not.toMatch(/from\s+['"]electron['"]/);
   });
 });

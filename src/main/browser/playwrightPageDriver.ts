@@ -5,7 +5,7 @@
 import type { BrowserUseMode } from '@shared/types';
 
 import {
-  BUILTIN_WCV_CAPTURE_TIMEOUT_MS,
+  planBuiltinWcvCapture,
   type BuiltinCaptureDiagnostics,
   type BuiltinWcvCapturePlan,
 } from '../util/captureSurfacePolicy';
@@ -119,15 +119,10 @@ export class PlaywrightPageDriver implements PageDriver {
     tabVisible: boolean;
     requestedFromSurface?: boolean;
   }): BuiltinWcvCapturePlan {
-    return {
-      ok: true,
-      attempts: [
-        {
-          fromSurface: opts.requestedFromSurface !== false,
-          timeoutMs: BUILTIN_WCV_CAPTURE_TIMEOUT_MS,
-        },
-      ],
-    };
+    return planBuiltinWcvCapture({
+      tabVisible: true,
+      requestedFromSurface: opts.requestedFromSurface,
+    });
   }
 
   planTarget(input: BuiltinTargetPlanInput): BuiltinTargetPlan {

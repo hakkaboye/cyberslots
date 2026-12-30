@@ -389,6 +389,32 @@ export async function installRuntimeForPage(
   return task;
 }
 
+/** 会话级规则/策略需覆盖当前会话全部未关闭页签，任一失败返回 ok=false 供调用方全量回滚。 */
+async function installRuntimeForAllLivePages(
+  bucket: SessionBucket,
+  primaryPs: PageRuntimeSession,
+): Promise<{ ok: boolean; sessions: PageRuntimeSession[] }> {
+  const targets: PageRuntimeSession[] = [];
+  const seen = new Set<Page>();
+  if (!primaryPs.page.isClosed()) {
+    targets.push(primaryPs);
+    seen.add(primaryPs.page);
+  }
+  for (const s of bucket.allPageSessions()) {
+    if (!seen.has(s.page) && !s.page.isClosed()) {
+      targets.push(s);
+      seen.add(s.page);
+    }
+  }
+  const sessions: PageRuntimeSession[] = [];
+  for (const s of targets) {
+    const rt = await installRuntimeForPage(bucket, s);
+    if (!rt) return { ok: false, sessions };
+    sessions.push(s);
+  }
+  return { ok: true, sessions };
+}
+
 async function dropRuntimeIfUnusedForPage(
   bucket: SessionBucket,
   ps: PageRuntimeSession,
@@ -475,6 +501,7 @@ export async function clearMockRoutes(
     ps.pageMockResetEpoch += 1;
     ps.pageUnmatchedPolicyOverride = undefined;
     ps.pageUnmatchedPolicyExplicit = undefined;
+    ps.mockHits = undefined;
     ps.mockMethodMismatches = undefined;
     ps.mockBlockedRequests = undefined;
     ps.droppedPageMockIds = undefined;
@@ -521,6 +548,7 @@ export async function clearMockRoutes(
     ps.pageMockResetEpoch += 1;
     ps.pageUnmatchedPolicyOverride = undefined;
     ps.pageUnmatchedPolicyExplicit = undefined;
+    ps.mockHits = undefined;
     ps.mockMethodMismatches = undefined;
     ps.mockBlockedRequests = undefined;
     ps.droppedPageMockIds = undefined;
@@ -603,7 +631,7 @@ export function listMockRoutes(
       ruleId: entry.id,
       scope: entry.scope ?? "page",
       ...(entry.scope !== "session" && entry.pageId ? { pageId: entry.pageId } : {}),
-      scopeExpiresOn: entry.scope === "session" ? "session" : "page-close-or-cross-origin-or-reset",
+      scopeExpiresOn: entry.scope === "session" ? "session" : "active-page-switch-or-page-close-or-cross-origin-or-reset",
       priority: entry.config.priority ?? 0,
       urlPattern: formatMockPattern(entry.urlPattern),
       method: entry.config.match.method,
@@ -1090,15 +1118,6 @@ export async function runMockToolOutcome(
         targetSessions.some(
           (ps) => ps.pageUnmatchedPolicyOverride !== undefined || ps.pageUnmatchedPolicyExplicit === true,
         );
-    const hadDiagnostics = targetSessions.some((ps) =>
-      Boolean(
-        ps.droppedPageMockIds?.length ||
-          ps.expiredPageMocks?.length ||
-          ps.mockBlockedRequests?.length ||
-          ps.mockMethodMismatches?.length ||
-          ps.mockUnmatchedPassthroughCount,
-      ),
-    );
     const result = await clearMockRoutes(bucket, {
       ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
       ...(clearPage ? { page: clearPage } : {}),
@@ -1118,7 +1137,7 @@ export async function runMockToolOutcome(
           ),
         );
       }
-      if (!args.ruleId && hadDiagnostics) {
+      if (!args.ruleId) {
         return completeOutcome(textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules")));
       }
       return completeOutcome(
@@ -1171,16 +1190,26 @@ export async function runMockToolOutcome(
     const nextPolicy = parsed.value.unmatchedPolicy;
     const isPagePolicy = opts?.explicitPageTarget === true || parsed.value.scope === "page";
     if (nextPolicy !== "passthrough") {
+      const sessionEpochBefore = bucket.sessionMockResetEpoch;
       const epochBefore = combinedEpoch(bucket, ps);
-      const rt = await installRuntimeForPage(bucket, ps);
+      const installed = isPagePolicy
+        ? await (async () => {
+            const rt = await installRuntimeForPage(bucket, ps);
+            return rt ? { ok: true as const, sessions: [ps], primaryRt: rt } : { ok: false as const, sessions: [] as PageRuntimeSession[] };
+          })()
+        : await installRuntimeForAllLivePages(bucket, ps);
       if (
-        !rt ||
+        !installed.ok ||
+        bucket.sessionMockResetEpoch !== sessionEpochBefore ||
         combinedEpoch(bucket, ps) !== epochBefore ||
-        ps.mockRuntime !== rt ||
+        !ps.mockRuntime ||
         (!opts?.explicitPageTarget && bucket.activePage() && bucket.activePage() !== page) ||
         page.isClosed() ||
         !isCurrent()
       ) {
+        for (const s of installed.sessions) {
+          await dropRuntimeIfUnusedForPage(bucket, s);
+        }
         await dropRuntimeIfUnusedForPage(bucket, ps);
         return completeOutcome(
           textResult(
@@ -1279,10 +1308,20 @@ export async function runMockToolOutcome(
   const { reservation } = reserved;
   const reservedItem = reservation.items[0]!;
 
+  const sessionEpochBefore = bucket.sessionMockResetEpoch;
   const epochBefore = combinedEpoch(bucket, ps);
-  const runtime = await installRuntimeForPage(bucket, ps);
-  if (!runtime) {
+  const installed =
+    scope === "session"
+      ? await installRuntimeForAllLivePages(bucket, ps)
+      : await (async () => {
+          const rt = await installRuntimeForPage(bucket, ps);
+          return rt ? { ok: true as const, sessions: [ps] } : { ok: false as const, sessions: [] as PageRuntimeSession[] };
+        })();
+  if (!installed.ok) {
     reservation.rollback();
+    for (const s of installed.sessions) {
+      await dropRuntimeIfUnusedForPage(bucket, s);
+    }
     return completeOutcome(
       textResult(
         L(
@@ -1294,13 +1333,17 @@ export async function runMockToolOutcome(
     );
   }
   if (
+    bucket.sessionMockResetEpoch !== sessionEpochBefore ||
     combinedEpoch(bucket, ps) !== epochBefore ||
-    ps.mockRuntime !== runtime ||
+    !ps.mockRuntime ||
     (!opts?.explicitPageTarget && bucket.activePage() && bucket.activePage() !== page) ||
     page.isClosed() ||
     !isCurrent()
   ) {
     reservation.rollback();
+    for (const s of installed.sessions) {
+      await dropRuntimeIfUnusedForPage(bucket, s);
+    }
     await dropRuntimeIfUnusedForPage(bucket, ps);
     return completeOutcome(
       textResult(
@@ -1389,7 +1432,7 @@ export async function runMockToolOutcome(
         urlPattern: formatMockPattern(urlPattern),
         scope,
         ...(scope === "page" && ps.pageId ? { pageId: ps.pageId } : {}),
-        scopeExpiresOn: scope === "session" ? "session" : "page-close-or-cross-origin-or-reset",
+        scopeExpiresOn: scope === "session" ? "session" : "active-page-switch-or-page-close-or-cross-origin-or-reset",
         priority: config.priority ?? 0,
         unmatchedPolicy: policyReceipt.policy,
         unmatchedPolicySource: policyReceipt.source,
@@ -1403,8 +1446,8 @@ export async function runMockToolOutcome(
         ...(scope === "page"
           ? {
               scopeNote: L(
-                "默认 scope='page' 绑定当前标签页（关页、跨源导航或重置时失效，同源跨进程重建自动保留）；跨标签页拦截请传 scope:'session'",
-                "Default scope='page' is bound to the current tab (expires on page close, cross-origin navigation, or reset; preserved across same-origin process swaps); pass scope:'session' for cross-tab mocking",
+                "默认 scope='page' 绑定当前标签页（切活动页 select_page/new_page、关页、跨源导航或重置时失效，显式 pageId 并行操作与同源跨进程重建自动保留）；跨标签页拦截请传 scope:'session'",
+                "Default scope='page' is bound to the current tab (expires on active-page switch via select_page/new_page, page close, cross-origin navigation, or reset; preserved across explicit pageId parallel calls and same-origin process swaps); pass scope:'session' for cross-tab mocking",
               ),
             }
           : {}),
@@ -1527,7 +1570,7 @@ async function runMockBatchTool(
       );
       break;
     }
-    const result = await runMockTool(
+    const outcome = await runMockToolOutcome(
       sessionId,
       bucket,
       page,
@@ -1537,6 +1580,7 @@ async function runMockBatchTool(
       readBodyPath,
       opts,
     );
+    const result = outcome.kind === "complete" ? outcome.result : await outcome.resume();
     const first = result.content.find((item) => item.type === "text");
     const text = first?.type === "text" ? first.text : L("执行失败", "Execution failed");
     let payload: Record<string, unknown>;

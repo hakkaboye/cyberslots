@@ -102,7 +102,7 @@ export async function replayPageRuntimeOnRebuild(
     );
   }
 
-  // ---- Stage 1: initScripts ----
+  // ---- Stage 1: initScripts（Prepare 新脚本 → CAS 校验 → Commit 并清旧脚本） ----
   const persistedScript =
     (tabKey ? bucket.tabInitScripts?.get(tabKey) : undefined) ??
     bucket.tabInitScripts?.get("page");
@@ -113,11 +113,7 @@ export async function replayPageRuntimeOnRebuild(
         return partialFail("casCommit", L("initScript 准备阶段页面失效", "Page invalidated during initScript prepare"));
       }
       await cdp.send("Page.enable");
-      if (sameRenderer && ps.initScriptCdpIds?.size) {
-        for (const oldId of ps.initScriptCdpIds.values()) {
-          await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: oldId });
-        }
-      }
+      const oldIds = sameRenderer && ps.initScriptCdpIds?.size ? [...ps.initScriptCdpIds.values()] : [];
       const added = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
         source: `${persistedScript}\n//# sourceURL=cyberslots-init.js`,
       })) as { identifier?: string } | undefined;
@@ -134,8 +130,18 @@ export async function replayPageRuntimeOnRebuild(
         nextIds.set(tabKey ?? "page", added.identifier);
       }
       ps.initScriptCdpIds = nextIds;
+      for (const oldId of oldIds) {
+        if (oldId !== added?.identifier) {
+          await cdp
+            .send("Page.removeScriptToEvaluateOnNewDocument", { identifier: oldId })
+            .catch(() => undefined);
+        }
+      }
       if (opts.reloadAfterInitScript) {
         await page.reload({ waitUntil: "domcontentloaded" });
+        if (!isCurrent() || page.isClosed()) {
+          return partialFail("casCommit", L("initScript 重载后页面失效", "Page invalidated after initScript reload"));
+        }
       }
       initScriptReplayed = true;
       completedStages.push("initScripts");
@@ -147,8 +153,41 @@ export async function replayPageRuntimeOnRebuild(
     }
   }
 
-  // ---- Stage 2: mocks ----
+  // ---- Stage 2: mocks（Prepare → installRuntime → CAS 校验 → Commit，零失败前提前变更） ----
   try {
+    if (!isCurrent() || page.isClosed()) {
+      return partialFail("casCommit", L("Mock 阶段开始前页面失效", "Page invalidated before mock stage"));
+    }
+    const effectivePolicy = sameOrigin
+      ? resolveEffectiveUnmatchedPolicy(bucket, ps)
+      : bucket.sessionUnmatchedPolicyExplicit
+        ? (bucket.sessionUnmatchedPolicy ?? "passthrough")
+        : bucket.sessionMocks.some((e) => e.active)
+          ? "block-writes"
+          : "passthrough";
+    const needsRuntime = sameOrigin
+      ? ps.pageMocks.some((e) => e.active) ||
+        bucket.sessionMocks.some((e) => e.active) ||
+        effectivePolicy !== "passthrough"
+      : bucket.sessionMocks.some((e) => e.active) || effectivePolicy !== "passthrough";
+
+    if (needsRuntime && opts.installMockRuntime) {
+      const ok = await opts.installMockRuntime(bucket, ps, page);
+      if (!isCurrent() || page.isClosed()) {
+        return partialFail("casCommit", L("Mock 路由提交前页面失效", "Page invalidated before mock commit"));
+      }
+      if (!ok) {
+        return partialFail(
+          "mocks",
+          L("重装页面 Mock 路由失败", "Failed to reinstall page mock runtime"),
+        );
+      }
+      mocksReplayed = true;
+    }
+    if (!isCurrent() || page.isClosed()) {
+      return partialFail("casCommit", L("Mock 路由提交前页面失效", "Page invalidated before mock commit"));
+    }
+    // CAS 通过后再原子提交状态变更：跨源淘汰旧页级规则，同源重绑 entry.page
     if (!sameOrigin && ps.pageMocks.length > 0) {
       if (opts.dropPageMocks) {
         droppedMockIds = opts.dropPageMocks(bucket, ps, "cross-origin");
@@ -165,26 +204,6 @@ export async function replayPageRuntimeOnRebuild(
         if (entry.active) entry.page = page;
       }
     }
-
-    const effectivePolicy = resolveEffectiveUnmatchedPolicy(bucket, ps);
-    const needsRuntime =
-      ps.pageMocks.some((e) => e.active) ||
-      bucket.sessionMocks.some((e) => e.active) ||
-      effectivePolicy !== "passthrough";
-
-    if (needsRuntime && opts.installMockRuntime) {
-      const ok = await opts.installMockRuntime(bucket, ps, page);
-      if (!isCurrent() || page.isClosed()) {
-        return partialFail("casCommit", L("Mock 路由提交前页面失效", "Page invalidated before mock commit"));
-      }
-      if (!ok) {
-        return partialFail(
-          "mocks",
-          L("重装页面 Mock 路由失败", "Failed to reinstall page mock runtime"),
-        );
-      }
-      mocksReplayed = true;
-    }
     completedStages.push("mocks");
   } catch (err) {
     return partialFail(
@@ -198,6 +217,9 @@ export async function replayPageRuntimeOnRebuild(
     (tabKey ? bucket.builtinTabViewports?.get(tabKey) : undefined) ??
     ps.emulation?.viewport;
   if (pinnedVp && opts.applyViewport) {
+    if (!isCurrent() || page.isClosed()) {
+      return partialFail("casCommit", L("视口阶段开始前页面失效", "Page invalidated before viewport stage"));
+    }
     try {
       await opts.applyViewport(page, pinnedVp);
       if (!isCurrent() || page.isClosed()) {

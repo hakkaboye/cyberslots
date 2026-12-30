@@ -299,7 +299,13 @@ export function extractInlineDialogOpts(
  * 随后等待上一轮 `dialogHeld` 屏障真实收口，并检测是否连续触发第二个未处理对话框。
  */
 export async function resolvePreexistingPendingDialog(
-  ref: Pick<PageRuntimeSession, "pendingDialog"> & { bucket?: { clearPendingDialog(p: Page, d?: unknown): boolean } },
+  ref: Pick<PageRuntimeSession, "pendingDialog"> & {
+    bucket?: {
+      pendingDialogForPage?(p: Page): unknown;
+      clearPendingDialog(p: Page, d?: unknown): boolean;
+      restorePendingDialog?(entry: unknown): void;
+    };
+  },
   page: Page | undefined,
   dialogOpts: { action: "accept" | "dismiss"; promptText?: string } | undefined,
   awaitSettle?: () => Promise<void> | undefined,
@@ -309,6 +315,7 @@ export async function resolvePreexistingPendingDialog(
   if (!pending) return undefined;
   if (page && pending.page !== page) return undefined;
   const targetPage = pending.page;
+  const regEntry = ref.bucket?.pendingDialogForPage?.(targetPage);
   ref.pendingDialog = undefined;
   ref.bucket?.clearPendingDialog(targetPage, pending.dialog);
   try {
@@ -322,6 +329,7 @@ export async function resolvePreexistingPendingDialog(
     const alreadyGone = /already handled|no dialog is showing/i.test(msg);
     if (!alreadyGone && !targetPage.isClosed() && !ref.pendingDialog) {
       ref.pendingDialog = pending;
+      if (regEntry) ref.bucket?.restorePendingDialog?.(regEntry);
     }
     return BrowserToolResponse.error({
       errorCode: "PENDING_DIALOG",

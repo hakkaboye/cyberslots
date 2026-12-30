@@ -35,6 +35,7 @@ interface Waiter {
 interface SessionScheduler {
   activeReaders: number;
   writerActive: boolean;
+  cleared: boolean;
   pendingRescue: Waiter[];
   pendingWriters: Waiter[];
   pendingReaders: Waiter[];
@@ -46,6 +47,7 @@ function createScheduler(): SessionScheduler {
   return {
     activeReaders: 0,
     writerActive: false,
+    cleared: false,
     pendingRescue: [],
     pendingWriters: [],
     pendingReaders: [],
@@ -67,12 +69,23 @@ function isSchedulerIdle(s: SessionScheduler): boolean {
 
 export class TaskRunner {
   private readonly sessions = new Map<string, SessionScheduler>();
+  // 宿主级读写锁（固定锁序：先取 host 锁，再取 session 锁，绝不反向）：
+  // - 所有会话任务持 host 读锁，跨会话并发；
+  // - `runHostExclusive`（如 syncHost 宿主切换）持 host 排他写锁（写者优先），与所有会话任务互斥；
+  // - `runDialogRescue` 在 `!hostWriterActive` 时可绕过 `hostPendingWriters` 立即救援，防宿主切换排队引发弹窗死锁。
+  private hostActiveReaders = 0;
+  private hostWriterActive = false;
+  private readonly hostPendingRescue: Waiter[] = [];
+  private readonly hostPendingWriters: Waiter[] = [];
+  private readonly hostPendingReaders: Waiter[] = [];
 
   private getOrCreate(sessionId: string): SessionScheduler {
     let s = this.sessions.get(sessionId);
     if (!s) {
       s = createScheduler();
       this.sessions.set(sessionId, s);
+    } else if (s.cleared) {
+      s.cleared = false;
     }
     return s;
   }
@@ -246,6 +259,108 @@ export class TaskRunner {
     });
   }
 
+  private enqueueHostWaiter(queue: Waiter[], signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(actionAbortedError());
+    return new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = {
+        resolve: () => {
+          if (signal && waiter.onAbort) signal.removeEventListener("abort", waiter.onAbort);
+          resolve();
+        },
+        reject: (err) => {
+          if (signal && waiter.onAbort) signal.removeEventListener("abort", waiter.onAbort);
+          reject(err);
+        },
+        signal,
+      };
+      if (signal) {
+        waiter.onAbort = () => {
+          this.detachWaiter(queue, waiter);
+          this.pumpHost();
+          reject(actionAbortedError());
+        };
+        signal.addEventListener("abort", waiter.onAbort, { once: true });
+      }
+      queue.push(waiter);
+    });
+  }
+
+  private pumpHost(): void {
+    while (!this.hostWriterActive && this.hostPendingRescue.length > 0) {
+      const next = this.hostPendingRescue.shift()!;
+      this.hostActiveReaders += 1;
+      next.resolve();
+    }
+    if (!this.hostWriterActive && this.hostActiveReaders === 0 && this.hostPendingWriters.length > 0) {
+      const next = this.hostPendingWriters.shift()!;
+      this.hostWriterActive = true;
+      next.resolve();
+      return;
+    }
+    if (!this.hostWriterActive && this.hostPendingWriters.length === 0) {
+      while (this.hostPendingReaders.length > 0) {
+        const next = this.hostPendingReaders.shift()!;
+        this.hostActiveReaders += 1;
+        next.resolve();
+      }
+    }
+  }
+
+  private async acquireHostExclusive(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (
+      !this.hostWriterActive &&
+      this.hostActiveReaders === 0 &&
+      this.hostPendingWriters.length === 0 &&
+      this.hostPendingRescue.length === 0
+    ) {
+      this.hostWriterActive = true;
+      return;
+    }
+    await this.enqueueHostWaiter(this.hostPendingWriters, signal);
+  }
+
+  private releaseHostExclusive(): void {
+    this.hostWriterActive = false;
+    this.pumpHost();
+  }
+
+  private tryAcquireHostReadSync(rescue: boolean): boolean {
+    if (rescue) {
+      if (!this.hostWriterActive) {
+        this.hostActiveReaders += 1;
+        return true;
+      }
+      return false;
+    }
+    if (!this.hostWriterActive && this.hostPendingWriters.length === 0) {
+      this.hostActiveReaders += 1;
+      return true;
+    }
+    return false;
+  }
+
+  private async acquireHostRead(signal?: AbortSignal, rescue = false): Promise<void> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (this.tryAcquireHostReadSync(rescue)) return;
+    await this.enqueueHostWaiter(rescue ? this.hostPendingRescue : this.hostPendingReaders, signal);
+  }
+
+  private releaseHostRead(): void {
+    this.hostActiveReaders = Math.max(0, this.hostActiveReaders - 1);
+    this.pumpHost();
+  }
+
+  /** 宿主级排他锁（用于宿主模式切换 syncHost 等全局操作，与全部会话任务互斥）。 */
+  async runHostExclusive<T>(
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: TaskRunnerExecutionHook,
+  ): Promise<T> {
+    await this.acquireHostExclusive(signal);
+    return this.runHeld(fn, () => this.releaseHostExclusive(), signal, execution);
+  }
+
   /** 会话级排他写锁（写者优先）。 */
   async runSessionExclusive<T>(
     sessionId: string,
@@ -253,9 +368,26 @@ export class TaskRunner {
     signal?: AbortSignal,
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (!this.tryAcquireHostReadSync(false)) {
+      await this.acquireHostRead(signal, false);
+    }
     const s = this.getOrCreate(sessionId);
-    await this.acquireExclusive(sessionId, s, signal);
-    return this.runHeld(fn, () => this.releaseExclusive(sessionId, s), signal, execution);
+    try {
+      await this.acquireExclusive(sessionId, s, signal);
+    } catch (err) {
+      this.releaseHostRead();
+      throw err;
+    }
+    return this.runHeld(
+      fn,
+      () => {
+        this.releaseExclusive(sessionId, s);
+        this.releaseHostRead();
+      },
+      signal,
+      execution,
+    );
   }
 
   /** 会话级只读锁（多读者并发，与写排他互斥）。 */
@@ -265,9 +397,26 @@ export class TaskRunner {
     signal?: AbortSignal,
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (!this.tryAcquireHostReadSync(false)) {
+      await this.acquireHostRead(signal, false);
+    }
     const s = this.getOrCreate(sessionId);
-    await this.acquireRead(sessionId, s, signal, false);
-    return this.runHeld(fn, () => this.releaseRead(sessionId, s), signal, execution);
+    try {
+      await this.acquireRead(sessionId, s, signal, false);
+    } catch (err) {
+      this.releaseHostRead();
+      throw err;
+    }
+    return this.runHeld(
+      fn,
+      () => {
+        this.releaseRead(sessionId, s);
+        this.releaseHostRead();
+      },
+      signal,
+      execution,
+    );
   }
 
   /**
@@ -280,9 +429,26 @@ export class TaskRunner {
     signal?: AbortSignal,
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (!this.tryAcquireHostReadSync(true)) {
+      await this.acquireHostRead(signal, true);
+    }
     const s = this.getOrCreate(sessionId);
-    await this.acquireRead(sessionId, s, signal, true);
-    return this.runHeld(fn, () => this.releaseRead(sessionId, s), signal, execution);
+    try {
+      await this.acquireRead(sessionId, s, signal, true);
+    } catch (err) {
+      this.releaseHostRead();
+      throw err;
+    }
+    return this.runHeld(
+      fn,
+      () => {
+        this.releaseRead(sessionId, s);
+        this.releaseHostRead();
+      },
+      signal,
+      execution,
+    );
   }
 
   /**
@@ -298,13 +464,30 @@ export class TaskRunner {
     signal?: AbortSignal,
     execution?: TaskRunnerExecutionHook,
   ): Promise<T> {
+    if (signal?.aborted) throw actionAbortedError();
+    if (!this.tryAcquireHostReadSync(false)) {
+      await this.acquireHostRead(signal, false);
+    }
     const s = this.getOrCreate(sessionId);
-    await this.acquireRead(sessionId, s, signal, false);
+    try {
+      await this.acquireRead(sessionId, s, signal, false);
+    } catch (err) {
+      this.releaseHostRead();
+      throw err;
+    }
     if (signal?.aborted) {
       this.releaseRead(sessionId, s);
+      this.releaseHostRead();
       throw actionAbortedError();
     }
-    const pageKey = resolvePageKey() || "__default__";
+    let pageKey: string;
+    try {
+      pageKey = resolvePageKey() || "__default__";
+    } catch (err) {
+      this.releaseRead(sessionId, s);
+      this.releaseHostRead();
+      throw err;
+    }
     const prev = s.pageQueues.get(pageKey) ?? Promise.resolve();
     let started = false;
     let workFinished = false;
@@ -327,6 +510,7 @@ export class TaskRunner {
         s.pageQueues.delete(pageKey);
       }
       this.releaseRead(sessionId, s);
+      this.releaseHostRead();
     });
 
     if (!signal) return work;
@@ -352,7 +536,7 @@ export class TaskRunner {
   activeSessionIds(): string[] {
     const ids: string[] = [];
     for (const [sid, s] of this.sessions) {
-      if (!isSchedulerIdle(s)) ids.push(sid);
+      if (!s.cleared && !isSchedulerIdle(s)) ids.push(sid);
     }
     return ids;
   }
@@ -360,14 +544,20 @@ export class TaskRunner {
   /** 公开只读查询：指定会话是否存在活跃或排队锁（替代 `.locks.has(sid)`）。 */
   hasSessionLock(sessionId: string): boolean {
     const s = this.sessions.get(sessionId);
-    return s !== undefined && !isSchedulerIdle(s);
+    return s !== undefined && !s.cleared && !isSchedulerIdle(s);
+  }
+
+  /** 公开只读查询：指定会话当前是否存在排队的会话级写者（如挂起的 `select_page`）。 */
+  hasPendingSessionWriter(sessionId: string): boolean {
+    const s = this.sessions.get(sessionId);
+    return s !== undefined && s.pendingWriters.length > 0;
   }
 
   /** 公开只读查询：当前持锁或排队的会话数量（替代 `.locks.size`）。 */
   sessionLockCount(): number {
     let count = 0;
     for (const s of this.sessions.values()) {
-      if (!isSchedulerIdle(s)) count += 1;
+      if (!s.cleared && !isSchedulerIdle(s)) count += 1;
     }
     return count;
   }
@@ -381,24 +571,30 @@ export class TaskRunner {
     });
   }
 
-  /** 清理会话锁表登记（不伪造仍在运行的 fn 已取消）。 */
+  private abortPendingWaiters(s: SessionScheduler): void {
+    const queues = [s.pendingRescue, s.pendingWriters, s.pendingReaders];
+    for (const q of queues) {
+      for (const waiter of q.splice(0)) {
+        waiter.reject(actionAbortedError());
+      }
+    }
+  }
+
+  /** 清理会话锁表登记：中止全部排队等待者并标记 cleared，同时保留仍在运行的槽位直至真实归零，防止复用 sessionId 撞并行。 */
   clearSession(sessionId: string): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
-    this.sessions.delete(sessionId);
-    const waiters = [...s.idleWaiters];
-    s.idleWaiters.clear();
-    for (const wake of waiters) wake();
+    s.cleared = true;
+    this.abortPendingWaiters(s);
+    this.maybeCleanup(sessionId, s);
   }
 
-  /** 清理全部会话锁表登记。 */
+  /** 清理全部会话锁表登记（同样保留仍在运行的槽位直到真实归零）。 */
   clearAll(): void {
-    const all = [...this.sessions.values()];
-    this.sessions.clear();
-    for (const s of all) {
-      const waiters = [...s.idleWaiters];
-      s.idleWaiters.clear();
-      for (const wake of waiters) wake();
+    for (const [sid, s] of [...this.sessions]) {
+      s.cleared = true;
+      this.abortPendingWaiters(s);
+      this.maybeCleanup(sid, s);
     }
   }
 }

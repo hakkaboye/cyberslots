@@ -119,6 +119,8 @@ export interface PwDebugCollectorLike {
   networkSnapshot(page: Page): Promise<PwNetworkSnapshot | null>;
   networkBodies(page: Page, ids: readonly string[]): Promise<Map<string, NetworkBodyOutcome>>;
   clear(page: Page, target: "console" | "network" | "all", upToTs?: number): boolean;
+  /** 同步读取当前已提交主帧文档代次（供异步取体 / SourceMap 等待后的同源跨导航复核）。 */
+  currentNavigationId?(page: Page): number | undefined;
 }
 
 interface PwWsFrameRecord {
@@ -818,6 +820,10 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       netErrorEntries: [...b.netErrorEntries],
       ...(Object.keys(timings).length > 0 ? { timings } : {}),
     };
+  }
+
+  currentNavigationId(page: Page): number | undefined {
+    return this.buckets.get(page)?.documentSeq;
   }
 
   async networkBodies(page: Page, ids: readonly string[]): Promise<Map<string, NetworkBodyOutcome>> {

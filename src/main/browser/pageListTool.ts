@@ -120,6 +120,7 @@ async function runBuiltinSinglePage(
   const alias = pageShortAlias(singlePageId);
   const isVisible = tab?.visible ?? driver.viewReady(sessionId);
   const isActive = Boolean(!tab?.frozen && bound !== undefined);
+  const singlePending = Boolean(bound && host.pageActionPending(bound, sessionId));
   const list = [
     {
       ...(singlePageId ? { pageId: singlePageId } : {}),
@@ -130,7 +131,7 @@ async function runBuiltinSinglePage(
         bound ? (await bound.title().catch(() => "")) || tab?.title || "" : tab!.title,
       ),
       active: isActive,
-      canOperate: Boolean(!tab?.frozen && (bound !== undefined || tab !== undefined)),
+      canOperate: Boolean(!tab?.frozen && !singlePending),
       visible: isVisible,
       owner,
       origin: "builtin",
@@ -270,8 +271,9 @@ async function runBuiltinListPages(
     ordered.map(async (t) => {
       const rec = byTab.get(`${t.epoch}:${t.tabId}`);
       const page = rec?.page as Page | undefined;
+      const pagePending = Boolean(page && !page.isClosed() && host.pageActionPending(page, sessionId));
       const live =
-        page && !page.isClosed() && !host.pageActionPending(page, sessionId)
+        page && !page.isClosed() && !pagePending
           ? page
           : undefined;
       const pageId =
@@ -298,7 +300,7 @@ async function runBuiltinListPages(
           live ? (await live.title().catch(() => "")) || t.title : t.title,
         ),
         active: Boolean(!t.frozen && live !== undefined && (live === current || (pageId !== undefined && pageId === ref?.selectedPageId))),
-        canOperate: Boolean(t.frozen || live !== undefined || t.owner === "agent" || t.owner === "user"),
+        canOperate: Boolean(!pagePending && (t.frozen || live !== undefined || !page)),
         visible: isVisible,
         owner: t.owner,
         origin: "builtin",

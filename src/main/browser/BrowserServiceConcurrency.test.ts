@@ -657,4 +657,287 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
     expect(toggleRes.isError).toBeUndefined();
     expect(events).toEqual(["nav:start", "nav:end", "toggle:done"]);
   });
+
+  it("Wave 2 回归：upload_file(clear:true) 走 session-exclusive；显式非活动 pageId 触发 popup 不抢活动页不丢 pageMocks；handle_dialog 失败回滚 pendingDialogRegistry", async () => {
+    expect(toolSpec("upload_file")!.concurrencyPlan({ clear: true, selector: "input[type=file]" })).toBe("session-exclusive");
+    expect(toolSpec("upload_file")!.concurrencyPlan({ filePath: "a.txt", selector: "input[type=file]" })).toBe("page-scoped");
+
+    const pA = new FakeManagedPage("https://a.example/", "A");
+    const pB = new FakeManagedPage("https://b.example/", "B");
+    const popupFromB = new FakeManagedPage("https://b.example/popup", "PopupB");
+    const { svc, bucketOf } = makeHarness([pA, pB]);
+    const [rA, rB] = await listIds(svc, "s1");
+
+    // 1) A 为活动页并挂页级 Mock；显式对非活动页 B 执行 click 触发 popup
+    await svc.execute("s1", "select_page", { pageId: rA!.pageId });
+    await svc.execute("s1", "mock_route", { pageId: rA!.pageId, ruleId: "a-keep", urlPattern: "/api/a", body: "ok" });
+    pB.clickImpl = async () => {
+      pB.emit("popup", popupFromB as unknown as Page);
+    };
+    const clickB = await svc.execute("s1", "click", { pageId: rB!.pageId, selector: "#open" });
+    expect(clickB.isError).toBeUndefined();
+    const bucket = bucketOf("s1")!;
+    // A 必须仍是活动页且 A 的 pageMocks 完好无损
+    expect(bucket.activePage()).toBe(pA as unknown as Page);
+    expect(bucket.selectedPageId).toBe(rA!.pageId);
+    expect(bucket.sessionFor(pA as unknown as Page)?.pageMocks.map((e) => e.id)).toEqual(["a-keep"]);
+
+    // 2) handle_dialog 首次 accept 抛非 already-handled 错：必须同时恢复 ps.pendingDialog 与 bucket.pendingDialogRegistry，重试可成功
+    let failOnce = true;
+    const flakyDialog = {
+      type: () => "confirm",
+      message: () => "sure?",
+      accepted: false,
+      dismissed: false,
+      accept: async () => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient cdp error");
+        }
+        flakyDialog.accepted = true;
+      },
+      dismiss: async () => {
+        flakyDialog.dismissed = true;
+      },
+    };
+    pA.emit("dialog", flakyDialog as unknown as Dialog);
+    const epochBefore = bucket.pendingDialogForPage(pA as unknown as Page)?.dialogEpoch;
+    expect(epochBefore).toBeDefined();
+
+    const firstAttempt = await svc.execute("s1", "handle_dialog", { pageId: rA!.pageId, action: "accept" });
+    expect(firstAttempt.isError).toBe(true);
+    // 失败后必须按原 dialogEpoch 恢复登记，而不是永久丢失弹窗
+    expect(bucket.pendingDialogForPage(pA as unknown as Page)?.dialogEpoch).toBe(epochBefore);
+    expect(bucket.sessionFor(pA as unknown as Page)?.pendingDialog?.dialog).toBe(flakyDialog);
+
+    const retry = await svc.execute("s1", "handle_dialog", { pageId: rA!.pageId, action: "accept" });
+    expect(retry.isError).toBeUndefined();
+    expect(flakyDialog.accepted).toBe(true);
+    expect(bucket.pendingDialogForPage(pA as unknown as Page)).toBeUndefined();
+  });
+
+  it("Wave 2 回归：$host 换宿主 runHostExclusive 与在途会话动作严格互斥，且换宿主后工具通过晚绑定 host 使用新宿主", async () => {
+    const pA = new FakeManagedPage("https://a.example/", "A");
+    const { svc, gate } = makeHarness([pA]);
+    const [rA] = await listIds(svc, "s1");
+
+    const order: string[] = [];
+    let releaseClick!: () => void;
+    pA.clickImpl = async () => {
+      order.push("click:start");
+      await new Promise<void>((r) => { releaseClick = r; });
+      order.push("click:end");
+    };
+
+    const clickP = svc.execute("s1", "click", { pageId: rA!.pageId, selector: "#btn" });
+    await vi.waitFor(() => expect(order).toEqual(["click:start"]));
+
+    // 换宿主走 runHostExclusive，必须等待在途 click 结束
+    let swapped = false;
+    const hostSwapP = gate.runHostExclusive(async () => {
+      order.push("host:swap");
+      (svc as unknown as { host: { mode: string; running: boolean; ensure: () => Promise<number>; stop: () => void; setExitHook: () => void } }).host = {
+        mode: "everyday",
+        running: true,
+        ensure: async () => 9333,
+        stop: () => undefined,
+        setExitHook: () => undefined,
+      };
+      swapped = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(swapped).toBe(false);
+    expect(order).toEqual(["click:start"]);
+
+    releaseClick();
+    await Promise.all([clickP, hostSwapP]);
+    expect(order).toEqual(["click:start", "click:end", "host:swap"]);
+    expect(swapped).toBe(true);
+
+    // 换宿主后 executeHost().host 晚绑定读取新宿主
+    const caps = await svc.execute("s1", "get_capabilities", {});
+    expect(caps.isError).toBeUndefined();
+    expect(JSON.parse(textOf(caps))).toMatchObject({ hostMode: "everyday" });
+  });
+
+  it("Wave 2 回归：跨页 scope:'session' waitForHit 生产管线释锁、由 B 页并发动作唤醒且不改 selectedPageId", async () => {
+    const pA = new FakeManagedPage("https://a.example/", "A");
+    const pB = new FakeManagedPage("https://b.example/", "B");
+    const { svc, gate, bucketOf } = makeHarness([pA, pB]);
+    const [rA, rB] = await listIds(svc, "s1");
+    await svc.execute("s1", "select_page", { pageId: rB!.pageId });
+    await svc.execute("s1", "select_page", { pageId: rA!.pageId });
+
+    // A 页注册 session 级规则并等待命中（已入会话桶的存活页 B 也必须同步安装 runtime）
+    const waitP = svc.execute("s1", "mock_route", {
+      pageId: rA!.pageId,
+      ruleId: "sess-wait-1",
+      scope: "session",
+      urlPattern: "/api/shared",
+      body: '{"ok":true}',
+      waitForHit: true,
+      timeoutMs: 10_000,
+    });
+    await vi.waitFor(() => {
+      const found = bucketOf("s1")?.findMockEntry("sess-wait-1")?.entry;
+      expect(found?.hitWaiters?.size).toBe(1);
+    });
+    await vi.waitFor(() => expect(gate.hasSessionLock("s1")).toBe(false));
+    // B 页在注册时同步安装了 runtime，并发 click B 页触发 B 上请求命中该 session 规则
+    expect(pB.routeHandler).toBeDefined();
+    pB.clickImpl = async () => {
+      const route = {
+        request: () => ({
+          url: () => "https://b.example/api/shared",
+          method: () => "GET",
+          headers: () => ({}),
+          postData: () => null,
+          resourceType: () => "fetch",
+        }),
+        fulfill: vi.fn(async () => undefined),
+        fallback: vi.fn(async () => undefined),
+        abort: vi.fn(async () => undefined),
+      } as unknown as Route;
+      await pB.routeHandler?.(route);
+    };
+    const clickB = await svc.execute("s1", "click", { pageId: rB!.pageId, selector: "#trigger" });
+    expect(clickB.isError).toBeUndefined();
+
+    const waitRes = await waitP;
+    expect(waitRes.isError).toBeUndefined();
+    expect(JSON.parse(textOf(waitRes))).toMatchObject({
+      ruleId: "sess-wait-1",
+      scope: "session",
+      matched: true,
+      timedOut: false,
+    });
+    // selectedPageId 仍为 A（未漂移到 B）
+    expect(bucketOf("s1")?.selectedPageId).toBe(rA!.pageId);
+  });
+
+  it("Wave 2 回归：A 页在途 click + show_page(B) 排他等待；click→alert + 排队 resetRef + handle_dialog 释锁后不崩；含 session 项 batch 走排他", async () => {
+    const pA = new FakeManagedPage("https://a.example/", "A");
+    const pB = new FakeManagedPage("https://b.example/", "B");
+    const { svc, gate, bucketOf } = makeHarness([pA, pB]);
+    const [rA, rB] = await listIds(svc, "s1");
+    await svc.execute("s1", "select_page", { pageId: rA!.pageId });
+
+    // 1) A 页真实 click 在途 + show_page(B) 排他等待
+    const order: string[] = [];
+    let releaseClick!: () => void;
+    pA.clickImpl = async () => {
+      order.push("clickA:start");
+      await new Promise<void>((r) => { releaseClick = r; });
+      order.push("clickA:end");
+    };
+    const clickA = svc.execute("s1", "click", { pageId: rA!.pageId, selector: "#a" });
+    await vi.waitFor(() => expect(order).toEqual(["clickA:start"]));
+    const showB = svc.execute("s1", "show_page", { pageId: rB!.pageId }).then((res) => {
+      order.push("showB:done");
+      return res;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(order).toEqual(["clickA:start"]);
+    releaseClick();
+    const [cRes, sRes] = await Promise.all([clickA, showB]);
+    expect(cRes.isError).toBeUndefined();
+    expect(sRes.isError).toBeUndefined();
+    expect(order).toEqual(["clickA:start", "clickA:end", "showB:done"]);
+
+    // 2) click → alert + 排队 session-exclusive resetRef + handle_dialog 救援释放后页面失效不崩
+    let unlockDialogClick!: () => void;
+    let notifyDialogFired!: () => void;
+    const dialogFired = new Promise<void>((r) => { notifyDialogFired = r; });
+    pB.clickImpl = async () => {
+      const dlg = new FakeDialog("alert", pB, () => unlockDialogClick());
+      pB.emit("dialog", dlg as unknown as Dialog);
+      notifyDialogFired();
+      await new Promise<void>((r) => { unlockDialogClick = r; });
+    };
+    const clickAlert = svc.execute("s1", "click", { pageId: rB!.pageId, selector: "#alert" });
+    await dialogFired;
+    expect(bucketOf("s1")?.pendingDialogForPage(pB as unknown as Page)).toBeDefined();
+
+    let resetRan = false;
+    const queuedReset = gate.runSessionExclusive("s1", async () => {
+      const b = bucketOf("s1");
+      if (b) (svc as unknown as { resetRef: (ref: SessionBucket) => void }).resetRef(b);
+      resetRan = true;
+    });
+    const rescueRes = await svc.execute("s1", "handle_dialog", { pageId: rB!.pageId, action: "accept" });
+    await Promise.all([clickAlert, queuedReset]);
+    expect(rescueRes.isError).toBeUndefined();
+    expect(resetRan).toBe(true);
+
+    // 3) 含 session 项的混合 batch 必须走 session-exclusive 完整管线
+    const [rA2] = await listIds(svc, "s1");
+    expect(
+      toolSpec("mock_route")!.concurrencyPlan({
+        pageId: rA2!.pageId,
+        batch: [
+          { ruleId: "b-page", urlPattern: "/api/p", body: "1" },
+          { ruleId: "b-sess", scope: "session", urlPattern: "/api/s", body: "2" },
+        ],
+      }),
+    ).toBe("session-exclusive");
+    const batchRes = await svc.execute("s1", "mock_route", {
+      pageId: rA2!.pageId,
+      batch: [
+        { ruleId: "b-page", urlPattern: "/api/p", body: "1" },
+        { ruleId: "b-sess", scope: "session", urlPattern: "/api/s", body: "2" },
+      ],
+    });
+    expect(batchRes.isError).toBeUndefined();
+    expect(JSON.parse(textOf(batchRes))).toMatchObject({ batchCount: 2, completed: 2 });
+  });
+
+  it("Wave 2 回归：并发双 popup 同步归属（分别验证有/无 opener 写屏障与 clear_mocks({ pageId }) 并发隔离）", async () => {
+    const pA = new FakeManagedPage("https://a.example/", "A");
+    const pB = new FakeManagedPage("https://b.example/", "B");
+    const pop1 = new FakeManagedPage("https://a.example/p1", "Pop1");
+    const pop2 = new FakeManagedPage("https://b.example/p2", "Pop2");
+    const { svc, gate, bucketOf } = makeHarness([pA, pB]);
+    const [rA, rB] = await listIds(svc, "s1");
+
+    // 1) A、B 并行 click 各自触发 popup，验证两页各自精准挂入自身屏障（无跨页污染）
+    let relA!: () => void;
+    let relB!: () => void;
+    pA.clickImpl = async () => {
+      pA.emit("popup", pop1 as unknown as Page);
+      await new Promise<void>((r) => { relA = r; });
+    };
+    pB.clickImpl = async () => {
+      pB.emit("popup", pop2 as unknown as Page);
+      await new Promise<void>((r) => { relB = r; });
+    };
+    const actA = svc.execute("s1", "click", { pageId: rA!.pageId, selector: "#p1" });
+    const actB = svc.execute("s1", "click", { pageId: rB!.pageId, selector: "#p2" });
+    await vi.waitFor(() => {
+      expect(relA).toBeDefined();
+      expect(relB).toBeDefined();
+    });
+    const bA = gate.barrierIdForPage("s1", pA as unknown as Page);
+    const bB = gate.barrierIdForPage("s1", pB as unknown as Page);
+    expect(bA).toBeTruthy();
+    expect(bB).toBeTruthy();
+    expect(bA).not.toBe(bB);
+    expect(gate.barrierIdForPage("s1", pop1 as unknown as Page)).toBe(bA);
+    expect(gate.barrierIdForPage("s1", pop2 as unknown as Page)).toBe(bB);
+    relA();
+    relB();
+    await Promise.all([actA, actB]);
+
+    // 2) clear_mocks({ pageId: A }) 与 B 页 mock_route 可并发互不干扰，且 A 清空后 B 规则完好
+    await svc.execute("s1", "mock_route", { pageId: rA!.pageId, ruleId: "clr-a", urlPattern: "/api/a", body: "a" });
+    const [clrA, regB] = await Promise.all([
+      svc.execute("s1", "clear_mocks", { pageId: rA!.pageId }),
+      svc.execute("s1", "mock_route", { pageId: rB!.pageId, ruleId: "keep-b", urlPattern: "/api/b", body: "b" }),
+    ]);
+    expect(clrA.isError).toBeUndefined();
+    expect(regB.isError).toBeUndefined();
+    expect(bucketOf("s1")?.findMockEntry("clr-a")).toBeUndefined();
+    expect(bucketOf("s1")?.findMockEntry("keep-b")?.entry.scope).toBe("page");
+  });
 });

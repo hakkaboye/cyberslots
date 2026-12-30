@@ -93,5 +93,27 @@ describe('PageDriver 端口分派（Step 2.5b）', () => {
 
     const allowed = driver.planCaptureSurface({ tabVisible: false });
     expect(allowed.ok).toBe(true);
+
+    // planTarget 直接委托 planBuiltinTarget（内置与受管均保留单一真源委托）
+    const builtPlan = driver.planTarget({
+      agentTabs: true,
+      toolName: 'snapshot',
+      args: {},
+      viewReady: false,
+      targets: [],
+    });
+    expect(builtPlan).toBeDefined();
+
+    const pwDriver = resolvePageDriver(makeManagedHost());
+    const pwCapture = pwDriver.planCaptureSurface({ tabVisible: false });
+    expect(pwCapture.ok).toBe(true);
+    const pwPlan = pwDriver.planTarget({
+      agentTabs: true,
+      toolName: 'snapshot',
+      args: {},
+      viewReady: false,
+      targets: [],
+    });
+    expect(pwPlan.kind).toBe('createAgent');
   });
 });

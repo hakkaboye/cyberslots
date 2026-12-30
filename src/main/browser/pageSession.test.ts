@@ -508,4 +508,137 @@ describe("Step 2.1 SessionBucket / PageRuntimeSession / MockRegistry / pageRepla
       recycledAt: 5678,
     });
   });
+
+  it("Wave 2 回归：deletePageSession 释放非活动页 Mock 配额并唤醒 waiter；restorePendingDialog 守住 epoch；pageReplay 满足 add-before-remove 与 CAS 回滚", async () => {
+    const bucket = createTestSessionBucket({ origin: "builtin" });
+    const fakeA = new FakePage("pA", { url: "https://app.example/a" });
+    const fakeB = new FakePage("pB", { url: "https://app.example/b" });
+    const pageA = fakeA as unknown as Page;
+    const pageB = fakeB as unknown as Page;
+    bucket.setActivePage(pageA, "p-a");
+    const psB = bucket.ensurePageSession(pageB, "p-b");
+
+    // 1) 非活动页 B 注册页级规则并挂 waiter，deletePageSession(B) 必须唤醒 waiter 并释放 mockRegistry 配额
+    const regB = await runMockTool(
+      "s1",
+      bucket,
+      pageB,
+      "mock_route",
+      { ruleId: "b-inactive", urlPattern: "/api/b", body: "ok" },
+      () => true,
+      undefined,
+      { targetPageId: "p-b", explicitPageTarget: true },
+    );
+    expect(regB.isError).toBeUndefined();
+    const reasons: string[] = [];
+    psB.pageMocks[0]!.hitWaiters = new Set([(r) => reasons.push(r)]);
+    bucket.deletePageSession(pageB);
+    expect(reasons).toEqual(["closed"]);
+    expect(bucket.mockRegistry.ownerOf("b-inactive")).toBeUndefined();
+    expect(psB.pageMocks).toHaveLength(0);
+
+    // 2) restorePendingDialog 保留原 epoch / owningBarrierId，不覆盖更新 epoch 弹窗
+    const fakeDlg1 = { type: () => "alert" } as unknown as import("playwright-core").Dialog;
+    const fakeDlg2 = { type: () => "confirm" } as unknown as import("playwright-core").Dialog;
+    const reg1 = bucket.registerPendingDialog(pageA, fakeDlg1, { pageId: "p-a", owningBarrierId: "b-1" });
+    bucket.clearPendingDialog(pageA, fakeDlg1);
+    expect(bucket.pendingDialogForPage(pageA)).toBeUndefined();
+    bucket.restorePendingDialog(reg1);
+    expect(bucket.pendingDialogForPage(pageA)).toMatchObject({
+      dialogEpoch: reg1.dialogEpoch,
+      owningBarrierId: "b-1",
+    });
+    const reg2 = bucket.registerPendingDialog(pageA, fakeDlg2, { pageId: "p-a", owningBarrierId: "b-2" });
+    bucket.restorePendingDialog(reg1); // 旧代不得覆写新代
+    expect(bucket.pendingDialogForPage(pageA)?.dialogEpoch).toBe(reg2.dialogEpoch);
+
+    // 3) pageReplay：sameRenderer 先 add 后 remove，且 reload 后 isCurrent()=false 必报 casCommit；mocks 失败必回滚 entry.page
+    const psA = bucket.ensurePageSession(pageA, "p-a");
+    psA.initScriptCdpIds = new Map([["1:tab-a", "old-id"]]);
+    bucket.tabInitScripts = new Map([["1:tab-a", "window.__R=1;"]]);
+    const cdpOrder: string[] = [];
+    const cdp = {
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        cdpOrder.push(`${method}:${String(params?.identifier ?? "")}`);
+        if (method === "Page.addScriptToEvaluateOnNewDocument") return { identifier: "new-id" };
+        return {};
+      }),
+    } as unknown as CDPSession;
+    let current = true;
+    const reloadFake = new FakePage("pA-reload", { url: "https://app.example/a" });
+    (reloadFake as unknown as { reload: () => Promise<void> }).reload = async () => {
+      current = false;
+    };
+    const resReloadStale = await replayPageRuntimeOnRebuild({
+      bucket,
+      ps: psA,
+      page: reloadFake as unknown as Page,
+      tabKey: "1:tab-a",
+      sameOrigin: true,
+      sameRenderer: true,
+      reloadAfterInitScript: true,
+      isCurrent: () => current,
+      getPageCdp: async () => cdp,
+    });
+    expect(resReloadStale).toMatchObject({ ok: false, contextReset: "partial", failedStage: "casCommit" });
+    const addIdx = cdpOrder.findIndex((s) => s.startsWith("Page.addScriptToEvaluateOnNewDocument:"));
+    const rmIdx = cdpOrder.findIndex((s) => s === "Page.removeScriptToEvaluateOnNewDocument:old-id");
+    expect(addIdx).toBeGreaterThan(-1);
+    expect(rmIdx).toBeGreaterThan(addIdx);
+
+    // mocks 阶段 installMockRuntime 失败时，entry.page 必须回滚回旧 page
+    await runMockTool("s1", bucket, pageA, "mock_route", { ruleId: "a-rollback", urlPattern: "/api/rb", body: "ok" }, () => true);
+    const nextPage = new FakePage("pA-next", { url: "https://app.example/a2" }) as unknown as Page;
+    const mockFail = await replayPageRuntimeOnRebuild({
+      bucket,
+      ps: psA,
+      page: nextPage,
+      sameOrigin: true,
+      isCurrent: () => true,
+      installMockRuntime: async () => false,
+    });
+    expect(mockFail).toMatchObject({ ok: false, contextReset: "partial", failedStage: "mocks" });
+    expect(psA.pageMocks[0]?.page).toBe(pageA);
+
+    // 4) pageReplay 分支矩阵：!sameOrigin 在 installMockRuntime 失败时不得提前销毁 ps.pageMocks；viewport 失败保留 completedStages；page+session 一起重放
+    await runMockTool(
+      "s1",
+      bucket,
+      pageA,
+      "mock_route",
+      { ruleId: "s-together", scope: "session", urlPattern: "/api/s", body: "ok" },
+      () => true,
+    );
+    const crossFail = await replayPageRuntimeOnRebuild({
+      bucket,
+      ps: psA,
+      page: nextPage,
+      sameOrigin: false,
+      isCurrent: () => true,
+      installMockRuntime: async () => false,
+    });
+    expect(crossFail).toMatchObject({ ok: false, contextReset: "partial", failedStage: "mocks" });
+    expect(psA.pageMocks.map((e) => e.id)).toEqual(["a-rollback"]);
+
+    psA.emulation = { viewport: { width: 1280, height: 720 } };
+    const vpFail = await replayPageRuntimeOnRebuild({
+      bucket,
+      ps: psA,
+      page: nextPage,
+      sameOrigin: true,
+      isCurrent: () => true,
+      installMockRuntime: async () => true,
+      applyViewport: async () => {
+        throw new Error("vp failed");
+      },
+    });
+    expect(vpFail).toMatchObject({
+      ok: false,
+      contextReset: "partial",
+      failedStage: "viewport",
+      mocksReplayed: true,
+    });
+    expect(vpFail.ok ? [] : vpFail.completedStages).toContain("mocks");
+    expect(psA.pageMocks[0]?.page).toBe(nextPage);
+  });
 });

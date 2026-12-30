@@ -492,4 +492,39 @@ describe("console 默认窗口与文档隔离", () => {
       reason: "cursor-context-mismatch",
     });
   });
+
+  it("Wave 2 回归：SourceMap 解析期间发生同源导航（navigationId 递增）时必须拒绝输出并跳过 clear", async () => {
+    const { page, ref } = pageAndRef();
+    let curNavId = 1;
+    (page as unknown as { evaluate: (...a: unknown[]) => Promise<unknown> }).evaluate = async () => {
+      curNavId = 2;
+      return { ok: false };
+    };
+    const clearSpy = vi.fn(() => true);
+    const host: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+      pwDebug: {
+        ensureAttached: () => undefined,
+        detach: () => undefined,
+        consoleSnapshot: async () => ({
+          url: "https://a.example/p1",
+          title: "P1",
+          navigationId: 1,
+          console: [{ id: 1, level: "error", text: "boom", source: "https://a.example/app.js:1:1", ts: 1, navigationId: 1 }],
+          consoleErrors: ["boom"],
+          consoleErrorEntries: [{ text: "boom", ts: 1, navigationId: 1 }],
+        }),
+        networkSnapshot: async () => null,
+        networkBodies: async () => new Map(),
+        currentNavigationId: () => curNavId,
+        clear: clearSpy,
+      },
+    };
+    const res = await runConsoleTool(host, "s1", ref, page, { resolveSourceMaps: true, clear: true });
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as { text: string }).text).toMatch(/新文档导航|new document/i);
+    expect(clearSpy).not.toHaveBeenCalled();
+  });
 });

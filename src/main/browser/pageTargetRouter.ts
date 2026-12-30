@@ -250,7 +250,11 @@ function resolveDownloadsPageTarget(
       return textResult(pageStaleText(pageId, stale, host.ledger.staleMeta(pageId)), true);
     }
     const driver = resolvePageDriver(host.host);
-    if (rec.builtin && driver.isBuiltin) {
+    if (driver.isBuiltin) {
+      if (!rec.builtin) {
+        const reason = L("内置浏览器页签缺少归属键", "Built-in browser tab is missing its tab identity key");
+        return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
+      }
       const target = driver
         .listTabs(sessionId, { includeFrozen: true })
         .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId);
@@ -392,8 +396,17 @@ export async function prepareExplicitPageTargetImpl(
             return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
           }
           if (target.frozen && driver.isBuiltin) {
+            const thawed = driver.thawTab(sessionId, target.tabId);
+            if (!thawed) {
+              return textResult(
+                L(
+                  `解冻标签页失败（pageId=${pageId}）`,
+                  `Failed to thaw frozen tab (pageId=${pageId})`,
+                ),
+                true,
+              );
+            }
             wasThawed = true;
-            driver.thawTab(sessionId, target.tabId);
             target =
               driver
                 .listTabs(sessionId)
@@ -472,8 +485,17 @@ export async function prepareExplicitPageTargetImpl(
             return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
           }
           if (target.frozen) {
+            const thawed = driver.thawTab(sessionId, target.tabId);
+            if (!thawed) {
+              return textResult(
+                L(
+                  `解冻标签页失败（pageId=${pageId}）`,
+                  `Failed to thaw frozen tab (pageId=${pageId})`,
+                ),
+                true,
+              );
+            }
             wasThawed = true;
-            driver.thawTab(sessionId, target.tabId);
             target =
               driver
                 .listTabs(sessionId)
@@ -527,6 +549,9 @@ export async function prepareExplicitPageTargetImpl(
             reloadAfterInitScript: true,
             isCurrent: () => guard.alive(ref) && !page.isClosed(),
             getPageCdp: host.getPageCdp ? (s, p) => host.getPageCdp!(s, p) : undefined,
+            applyViewport: async (p, vp) => {
+              await p.setViewportSize({ width: vp.width, height: vp.height });
+            },
           });
           initScriptReplayed = replayRes.initScriptReplayed;
           if (!replayRes.ok) {
@@ -711,4 +736,3 @@ export function buildMockToolTargetOpts(
   const pageId = page ? ledger.idOf(page) : undefined;
   return pageId ? { targetPageId: pageId } : {};
 }
-

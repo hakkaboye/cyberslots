@@ -212,4 +212,87 @@ describe("TaskRunner 树形并发调度器", () => {
     await runner.waitForSessionIdle("s1");
     expect(runner.sessionLockCount()).toBe(0);
   });
+
+  it("runHostExclusive 与多会话任务互斥，且 runDialogRescue 可绕过排队的宿主写锁防死锁", async () => {
+    const runner = new TaskRunner();
+    const events: string[] = [];
+    let releaseS1!: () => void;
+    let releaseS2!: () => void;
+
+    const t1 = runner.runOnPage("s1", () => "pA", async () => {
+      events.push("s1:start");
+      await new Promise<void>((r) => { releaseS1 = r; });
+      events.push("s1:end");
+    });
+    const t2 = runner.runOnPage("s2", () => "pB", async () => {
+      events.push("s2:start");
+      await new Promise<void>((r) => { releaseS2 = r; });
+      events.push("s2:end");
+    });
+    await vi.waitFor(() => expect(events).toEqual(["s1:start", "s2:start"]));
+
+    let hostEntered = false;
+    const hostSwitch = runner.runHostExclusive(async () => {
+      hostEntered = true;
+      events.push("host:run");
+    });
+    const t3 = runner.runOnPage("s3", () => "pC", async () => {
+      events.push("s3:run");
+    });
+    await Promise.resolve();
+    expect(hostEntered).toBe(false);
+
+    // 宿主写锁排队期间，dialog rescue 仍必须立即绕过并放行
+    const rescue = runner.runDialogRescue("s1", async () => {
+      events.push("rescue:run");
+      releaseS1();
+    });
+    await rescue;
+    expect(events).toContain("rescue:run");
+    expect(hostEntered).toBe(false);
+
+    releaseS2();
+    await Promise.all([t1, t2, hostSwitch, t3]);
+    expect(events.indexOf("s1:end")).toBeLessThan(events.indexOf("host:run"));
+    expect(events.indexOf("s2:end")).toBeLessThan(events.indexOf("host:run"));
+    expect(events.indexOf("host:run")).toBeLessThan(events.indexOf("s3:run"));
+  });
+
+  it("runOnPage 的 resolvePageKey 抛错必须同时释放会话读锁与宿主读锁；clearSession 保留在途槽位直至归零", async () => {
+    const runner = new TaskRunner();
+    await expect(
+      runner.runOnPage("s1", () => {
+        throw new Error("boom");
+      }, async () => "never"),
+    ).rejects.toThrow("boom");
+    expect(runner.sessionLockCount()).toBe(0);
+    await expect(runner.runHostExclusive(async () => "host-ok")).resolves.toBe("host-ok");
+
+    // clearSession 在任务在途时：立即拒绝排队等待者，但复用同 sessionId 的新任务必须串行等待旧任务结束
+    const order: string[] = [];
+    let releaseOld!: () => void;
+    const oldTask = runner.runSessionExclusive("s-reuse", async () => {
+      order.push("old:start");
+      await new Promise<void>((r) => { releaseOld = r; });
+      order.push("old:end");
+    });
+    await vi.waitFor(() => expect(order).toEqual(["old:start"]));
+
+    const queuedTask = runner.runSessionExclusive("s-reuse", async () => {
+      order.push("queued:should-not-run");
+    });
+    runner.clearSession("s-reuse");
+    await expect(queuedTask).rejects.toMatchObject({ name: "AbortError" });
+
+    const newTask = runner.runSessionExclusive("s-reuse", async () => {
+      order.push("new:run");
+    });
+    await Promise.resolve();
+    expect(order).toEqual(["old:start"]);
+
+    releaseOld();
+    await Promise.all([oldTask, newTask]);
+    expect(order).toEqual(["old:start", "old:end", "new:run"]);
+    expect(runner.sessionLockCount()).toBe(0);
+  });
 });

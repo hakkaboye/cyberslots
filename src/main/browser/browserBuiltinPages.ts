@@ -521,6 +521,7 @@ export async function replayPersistedInitScriptForPage(
     }
     return true;
   } catch {
+    replayedInitScriptPages.delete(page);
     return false;
   }
 }
@@ -665,9 +666,15 @@ function adoptBuiltinPageImpl(
       }
       const nextOrigin = originKeyOfUrl(nextUrl || meta.url);
       ps = ref.rebindPageSession(staleSameId.page, page, rec.id);
+      let droppedMocks: string[] | undefined;
       if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin && ps.pageMocks.length > 0) {
-        dropPageScopedMocks(ref, ps, "cross-origin");
+        droppedMocks = dropPageScopedMocks(ref, ps, "cross-origin");
       }
+      ref.lastReconnectNotice = {
+        at: Date.now(),
+        reason: prevOrigin && nextOrigin && prevOrigin !== nextOrigin ? "renderer-rebound-cross-origin" : "renderer-rebound",
+        ...(droppedMocks?.length ? { droppedMocks } : {}),
+      };
     } else {
       ps = ref.ensurePageSession(page, rec.id);
     }

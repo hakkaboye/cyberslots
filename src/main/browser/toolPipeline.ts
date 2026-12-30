@@ -593,11 +593,20 @@ export class ToolPipeline {
       }
       return h.sessionGate.runOnPage(
         sessionId,
-        () =>
-          execution.explicitTarget?.pageId ??
-          (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined) ??
-          h.pages.get(sessionId)?.selectedPageId ??
-          "__default__",
+        () => {
+          const pageKey =
+            execution.explicitTarget?.pageId ??
+            (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined) ??
+            h.pages.get(sessionId)?.selectedPageId ??
+            "__default__";
+          h.sessionGate.assertWriteAllowed(
+            sessionId,
+            def.name,
+            args,
+            pageKey === "__default__" ? undefined : pageKey,
+          );
+          return pageKey;
+        },
         fn,
         abortCtl.signal,
         execution,
@@ -846,8 +855,17 @@ export class ToolPipeline {
         return bound === page || (bound === undefined && def.name === "mock_route");
       };
 
+      const hasExplicitPageId =
+        Boolean(execution.explicitTarget?.pageId) ||
+        (typeof args.pageId === "string" && args.pageId.trim().length > 0);
       while (true) {
-        assertWriteForPlan();
+        if (
+          concurrencyClass !== "page-scoped" ||
+          hasExplicitPageId ||
+          !h.sessionGate.hasPendingSessionWriter?.(sessionId)
+        ) {
+          assertWriteForPlan();
+        }
         try {
           const outcome = await runScheduled(concurrencyClass, async (): Promise<ToolRunOutcome> => {
               if (isSessionStale()) return normalizeToolRunOutcome(staleSessionResult());

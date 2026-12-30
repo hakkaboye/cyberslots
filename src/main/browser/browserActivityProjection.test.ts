@@ -328,7 +328,15 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     anySvc.mcp = { ensure: async () => undefined, close: async () => undefined, forgetSession: vi.fn() };
 
     // 绑定 agent 页为当前动作页；同时把无关 user 页放入账本（验证过滤规则与 reveal 不篡改绑定）
-    const ref = (svc as unknown as { refFor: (sid: string) => { page?: unknown; origin?: string; appPages: Set<unknown>; builtinPageMeta: Map<unknown, unknown> } }).refFor('s1');
+    const ref = (svc as unknown as {
+      refFor: (sid: string) => {
+        activePage: () => unknown;
+        setActivePage: (p: unknown, id?: string) => unknown;
+        origin?: string;
+        appPages: Set<unknown>;
+        builtinPageMeta: Map<unknown, unknown>;
+      };
+    }).refFor('s1');
     ref.origin = 'builtin';
     ref.appPages.add(userPage);
     ref.appPages.add(agentPage);
@@ -336,7 +344,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     ref.builtinPageMeta.set(agentPage, { ...tabs[1]!, epoch: 1 });
     const userRec = anySvc.ledger.bind(userPage, { origin: 'builtin', ownsPage: false, owner: 's1', builtin: { epoch: 1, tabId: 'tab-u' } });
     const agentRec = anySvc.ledger.bind(agentPage, { origin: 'builtin', ownsPage: true, owner: 's1', builtin: { epoch: 1, tabId: 'tab-a' } });
-    ref.page = agentPage;
+    ref.setActivePage(agentPage, agentRec.id);
 
     // 1. 投影中只含 Agent 页（当前绑定页），不含无关 user 页
     const s1 = svc.getState().sessions?.find((s) => s.sessionId === 's1');
@@ -385,35 +393,35 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
       pageId: extraRec.id,
     });
     expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-a2');
-    expect(ref.page).toBe(agentPage);
+    expect(ref.activePage()).toBe(agentPage);
     const removedTab = tabs.pop()!;
     agentActivateTab.mockClear();
     expect(svc.revealSessionPage('s1', extraRec.id)).toEqual({ ok: false, reason: 'stale' });
     expect(agentActivateTab).not.toHaveBeenCalled();
     tabs.push(removedTab);
 
-    // 2. dock 模式只读激活：调 agentActivateTab('s1', 'tab-a') 且 ref.page 不变
+    // 2. dock 模式只读激活：调 agentActivateTab('s1', 'tab-a') 且 ref.activePage() 不变
     const dockRes = svc.revealSessionPage('s1', agentRec.id);
     expect(dockRes).toEqual({ ok: true, mode: 'dock', tabId: 'tab-a', pageId: agentRec.id });
     expect(agentActivateTab).toHaveBeenCalledWith('s1', 'tab-a');
-    expect(ref.page).toBe(agentPage);
+    expect(ref.activePage()).toBe(agentPage);
 
-    // 3. popup 模式回传 mode: 'popup'，且传入显式 userRec.id 时精确返回并仍不改 ref.page
+    // 3. popup 模式回传 mode: 'popup'，且传入显式 userRec.id 时精确返回并仍不改 ref.activePage()
     popped = true;
     expect(svc.revealSessionPage('s1', agentRec.id)).toEqual({ ok: true, mode: 'popup', tabId: 'tab-a', pageId: agentRec.id });
     expect(svc.revealSessionPage('s1', userRec.id)).toEqual({ ok: true, mode: 'popup', tabId: 'tab-u', pageId: userRec.id });
-    expect(ref.page).toBe(agentPage);
+    expect(ref.activePage()).toBe(agentPage);
 
-    // 4. 跨会话 / 未入账 ref.page / 换代（epoch 变）/ 找不到均 fail-closed 返回 stale 且绝不调用 agentActivateTab
+    // 4. 跨会话 / 未入账 activePage / 换代（epoch 变）/ 找不到均 fail-closed 返回 stale 且绝不调用 agentActivateTab
     agentActivateTab.mockClear();
     expect(svc.revealSessionPage('s-other', agentRec.id)).toEqual({ ok: false, reason: 'stale' });
     const unboundPage = new FakePage('unbound', { url: 'https://unbound.test/' });
-    ref.page = unboundPage as never;
+    ref.setActivePage(unboundPage);
     expect(svc.revealSessionPage('s1')).toEqual({ ok: false, reason: 'stale' });
     // 未入账 activePage 也不得伪造 pageId: "" 混入 tabs 投影
     const unboundTabs = svc.getState().sessions?.find((s) => s.sessionId === 's1')?.tabs ?? [];
     expect(unboundTabs.some((t) => t.pageId === '')).toBe(false);
-    ref.page = agentPage;
+    ref.setActivePage(agentPage, agentRec.id);
     tabs[1]!.epoch = 2; // 组重建换代，旧 epoch=1 的 agentRec.id 必须失效
     expect(svc.revealSessionPage('s1', agentRec.id)).toEqual({ ok: false, reason: 'stale' });
     agentPage.emitClose();

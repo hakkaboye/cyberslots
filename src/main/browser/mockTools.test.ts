@@ -26,6 +26,7 @@ import {
   rebindMockStateOnPageChange,
   resetMockState,
   runMockTool,
+  runMockToolOutcome,
 } from "./mockTools";
 import {
   MOCK_ROUTE_LIMITS,
@@ -1280,5 +1281,126 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     expect(reason).toContain("第 1 条");
     expect(reason).toContain("第 6 条");
     expect(reason).toContain("Set-Cookie");
+  });
+
+  it("Wave 2 回归：scope:'session' 与会话级 unmatchedPolicy 自动覆盖全部存活页签，失败全量回滚；clear_mocks({ pageId }) 空页不误报 rule not found", async () => {
+    const fake1 = new FakePage("sess-p1");
+    const fake2 = new FakePage("sess-p2");
+    const page1 = fake1 as unknown as Page;
+    const page2 = fake2 as unknown as Page;
+    const ref = createTestSessionBucket();
+    ref.setActivePage(page1, "p-1");
+    const ps1 = ref.ensurePageSession(page1, "p-1");
+    const ps2 = ref.ensurePageSession(page2, "p-2");
+
+    // 1) 在 p1 上注册 scope:'session' 规则，已存在的 p2 必须同步安装 dispatcher 并立即命中
+    const reg = await register(page1, ref, {
+      ruleId: "sess-all",
+      scope: "session",
+      urlPattern: "/api/shared",
+      body: "shared-ok",
+    });
+    expect(reg.isError).toBeUndefined();
+    expect(ps1.mockRuntime).toBeDefined();
+    expect(ps2.mockRuntime).toBeDefined();
+    const hitOnP2 = await dispatch(fake2, { url: "https://example.com/api/shared" });
+    expect(hitOnP2.calls.fulfill[0]?.body).toBe("shared-ok");
+    expect(ps2.mockHits?.length).toBe(1);
+
+    // 2) clear_mocks({ pageId: 'p-2' }) 在仅存在 session 规则时必须返回成功（0 条页级规则），绝不误报 "Mock rule not found: "，且清掉 mockHits
+    const clearP2 = await runMockTool(
+      "s1",
+      ref,
+      page2,
+      "clear_mocks",
+      {},
+      () => true,
+      undefined,
+      { targetPageId: "p-2", explicitPageTarget: true },
+    );
+    expect(clearP2.isError).toBeUndefined();
+    expect(textOf(clearP2)).not.toContain("未找到");
+    expect(textOf(clearP2)).not.toContain("not found");
+    expect(ps2.mockHits).toBeUndefined();
+    // session 规则仍保留
+    expect(ref.sessionMocks.map((e) => e.id)).toEqual(["sess-all"]);
+
+    // 3) 多页中有一页 route() 失败时，会话级注册必须 fail-closed 回滚预留（绝不半装放行）
+    const badFake = new FakePage("sess-bad");
+    badFake.route = (async () => {
+      throw new Error("route rejected");
+    }) as typeof badFake.route;
+    const badPage = badFake as unknown as Page;
+    ref.ensurePageSession(badPage, "p-bad");
+    const failReg = await register(page1, ref, {
+      ruleId: "sess-fail",
+      scope: "session",
+      urlPattern: "/api/fail",
+      body: "no",
+    });
+    expect(failReg.isError).toBe(true);
+    expect(ref.mockRegistry.ownerOf("sess-fail")).toBeUndefined();
+    expect(ref.sessionMocks.some((e) => e.id === "sess-fail")).toBe(false);
+  });
+
+  it("Wave 2 回归：waitForHit 两段间隙内预先 abort / disable / clear 绝不创建定时器且零 waiter 残留", async () => {
+    vi.useFakeTimers();
+    try {
+      const baseTimers = vi.getTimerCount();
+      // 1) Phase 1 已提交、resume() 尚未调用前已 abort
+      const { page: p1, ref: ref1 } = harness("gap-abort");
+      const ctl = new AbortController();
+      const outAbort = await runMockToolOutcome(
+        "s1",
+        ref1,
+        p1,
+        "mock_route",
+        { ruleId: "gap-1", urlPattern: "/api/gap1", body: "1", waitForHit: true, timeoutMs: 10_000 },
+        () => true,
+        undefined,
+        { signal: ctl.signal },
+      );
+      expect(outAbort.kind).toBe("deferred");
+      ctl.abort();
+      const resAbort = outAbort.kind === "deferred" ? await outAbort.resume() : outAbort.result;
+      expect(JSON.parse(textOf(resAbort))).toMatchObject({ ruleId: "gap-1", matched: false, cancelledReason: "aborted" });
+      expect(ref1.findMockEntry("gap-1")?.entry.hitWaiters?.size ?? 0).toBe(0);
+      expect(vi.getTimerCount()).toBe(baseTimers);
+
+      // 2) Phase 1 已提交、resume() 尚未调用前已 set_mock_enabled(false)
+      const { page: p2, ref: ref2 } = harness("gap-disable");
+      const outDisable = await runMockToolOutcome(
+        "s1",
+        ref2,
+        p2,
+        "mock_route",
+        { ruleId: "gap-2", urlPattern: "/api/gap2", body: "2", waitForHit: true, timeoutMs: 10_000 },
+        () => true,
+      );
+      expect(outDisable.kind).toBe("deferred");
+      await runMockTool("s1", ref2, p2, "set_mock_enabled", { ruleId: "gap-2", enabled: false }, () => true);
+      const resDisable = outDisable.kind === "deferred" ? await outDisable.resume() : outDisable.result;
+      expect(JSON.parse(textOf(resDisable))).toMatchObject({ ruleId: "gap-2", matched: false, cancelledReason: "disabled" });
+      expect(ref2.findMockEntry("gap-2")?.entry.hitWaiters?.size ?? 0).toBe(0);
+      expect(vi.getTimerCount()).toBe(baseTimers);
+
+      // 3) Phase 1 已提交、resume() 尚未调用前已 clear_mocks
+      const { page: p3, ref: ref3 } = harness("gap-clear");
+      const outClear = await runMockToolOutcome(
+        "s1",
+        ref3,
+        p3,
+        "mock_route",
+        { ruleId: "gap-3", urlPattern: "/api/gap3", body: "3", waitForHit: true, timeoutMs: 10_000 },
+        () => true,
+      );
+      expect(outClear.kind).toBe("deferred");
+      await clearMockRoutes(ref3);
+      const resClear = outClear.kind === "deferred" ? await outClear.resume() : outClear.result;
+      expect(JSON.parse(textOf(resClear))).toMatchObject({ ruleId: "gap-3", matched: false, cancelledReason: "closed" });
+      expect(vi.getTimerCount()).toBe(baseTimers);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

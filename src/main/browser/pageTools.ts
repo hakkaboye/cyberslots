@@ -219,14 +219,18 @@ export async function runSelectPage(
     let keepAliveNote = "";
     if (typeof args.keepAlive === "boolean" && rec.builtin) {
       const tabKey = `${rec.builtin.epoch}:${rec.builtin.tabId}`;
-      if (args.keepAlive) {
-        (ref.keepAliveTabs ??= new Set()).add(tabKey);
-        keepAliveNote = " [keepAlive=true]";
+      const keepOk = resolvePageDriver(host.host).setTabKeepAlive(sessionId, rec.builtin.tabId, args.keepAlive);
+      if (keepOk) {
+        if (args.keepAlive) {
+          (ref.keepAliveTabs ??= new Set()).add(tabKey);
+          keepAliveNote = " [keepAlive=true]";
+        } else {
+          ref.keepAliveTabs?.delete(tabKey);
+          keepAliveNote = " [keepAlive=false]";
+        }
       } else {
-        ref.keepAliveTabs?.delete(tabKey);
-        keepAliveNote = " [keepAlive=false]";
+        keepAliveNote = L(" [keepAlive=未生效]", " [keepAlive=failed]");
       }
-      resolvePageDriver(host.host).setTabKeepAlive(sessionId, rec.builtin.tabId, args.keepAlive);
     }
     let initScriptReplayed = false;
     let replayPartialNote = "";
@@ -241,6 +245,9 @@ export async function runSelectPage(
         reloadAfterInitScript: true,
         isCurrent: () => guard.alive(ref) && !page.isClosed(),
         getPageCdp: host.getPageCdp ? (ps, p) => host.getPageCdp!(ps, p) : undefined,
+        applyViewport: async (p, vp) => {
+          await p.setViewportSize({ width: vp.width, height: vp.height });
+        },
       });
       initScriptReplayed = replayRes.initScriptReplayed;
       if (!replayRes.ok) {
@@ -1151,8 +1158,16 @@ export async function resolvePage(
       return { error: pageStaleText(pageId, reason) };
     }
     if (target.frozen && op === "select" && driver.isBuiltin) {
+      const thawed = driver.thawTab(sessionId, target.tabId);
+      if (!thawed) {
+        return {
+          error: L(
+            `解冻标签页失败（pageId=${pageId}）`,
+            `Failed to thaw frozen tab (pageId=${pageId})`,
+          ),
+        };
+      }
       wasThawed = true;
-      driver.activateTab(sessionId, target.tabId, { focus: false });
       target =
         driver
           .listTabs(sessionId)
@@ -1218,14 +1233,22 @@ export async function resolvePage(
       return { error: pageStaleText(pageId, reason) };
     }
     if (target.frozen && op === "select" && driver.isBuiltin) {
+      const thawed = driver.thawTab(sessionId, target.tabId);
+      if (!thawed) {
+        return {
+          error: L(
+            `解冻标签页失败（pageId=${pageId}）`,
+            `Failed to thaw frozen tab (pageId=${pageId})`,
+          ),
+        };
+      }
       wasThawed = true;
-      driver.activateTab(sessionId, target.tabId, { focus: false });
       target =
         driver
           .listTabs(sessionId)
-          .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId) ?? target;
+          .find((t) => t.epoch === rec!.builtin!.epoch && t.tabId === rec!.builtin!.tabId) ?? target;
     }
-    if (page.isClosed()) {
+    if (page.isClosed() || wasThawed) {
       const rebound = await host.syncBuiltinPage(
         sessionId,
         ref,

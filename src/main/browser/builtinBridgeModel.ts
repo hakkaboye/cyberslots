@@ -11,7 +11,6 @@
  */
 
 import { L } from '../i18n';
-import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import { SAFE_CAPTURE_ERROR_CODES, STRUCTURED_CAPTURE_ERROR_RE } from '../util/captureSurfacePolicy';
 import { CdpSessionLedger, rollbackCommandsForSingle } from './cdpSessionLedger';
@@ -346,6 +345,10 @@ export interface BuiltinBridgeModelHost {
   hasActiveScreencast(webContentsId: number): boolean;
   clearScreencastsForWc(webContentsId: number): void;
   clearScreencastKey(sessionKey: string): void;
+  log?: {
+    debug(scope: string, msg: string, data?: Record<string, unknown>): void;
+    warn(scope: string, msg: string, data?: Record<string, unknown>): void;
+  };
 }
 
 /** 传输层向状态机提供的帧回包与在途 RPC 结算接口。 */
@@ -658,7 +661,7 @@ export class BuiltinBridgeModel {
     try {
       await this.forwardTrackedCommand(ses, target, id, method, params, ses.oopifTargetSessionId);
     } catch {
-      log.warn('browser.host', 'cdp oopif command failed', { method });
+      this.host.log?.warn('browser.host', 'cdp oopif command failed', { method });
       this.transport.respond(
         id,
         undefined,
@@ -744,7 +747,7 @@ export class BuiltinBridgeModel {
             : await this.host.capture(target.webContentsId, quality);
         this.transport.respond(id, { data }, undefined, ses.id);
       } catch (err) {
-        log.warn('browser.host', 'cdp command failed', { method: 'Page.captureScreenshot' });
+        this.host.log?.warn('browser.host', 'cdp command failed', { method: 'Page.captureScreenshot' });
         const code = captureErrorCode(err);
         this.transport.respond(
           id,
@@ -917,11 +920,11 @@ export class BuiltinBridgeModel {
   ): void {
     const benign = benignNavigationCdpError(err);
     if (benign) {
-      log.debug('browser.host', 'cdp context gone during navigation', { method });
+      this.host.log?.debug('browser.host', 'cdp context gone during navigation', { method });
       this.transport.respond(id, undefined, { code: -32000, message: benign }, sessionId);
       return;
     }
-    log.warn('browser.host', 'cdp command failed', { method });
+    this.host.log?.warn('browser.host', 'cdp command failed', { method });
     this.transport.respond(
       id,
       undefined,

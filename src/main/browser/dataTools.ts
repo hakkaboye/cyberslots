@@ -697,20 +697,41 @@ export function formatNetworkResult(
         // 脱敏必须**先于**截断（防密钥/URL query 落在截断点之后漏出），
         // 同时对超大全文先做有界预截断（防 40MB 正文正则阻塞主线程，P1-5）；
         // bodyTruncated 仍按原文真实长度。
-        const preCap = Math.max(BUDGET.networkBodyMaxChars * 2, BUDGET.networkBodyMaxChars + 65_536);
+        const requestedMaxBytes =
+          typeof meta?.maxBodyBytes === "number" && Number.isFinite(meta.maxBodyBytes) && meta.maxBodyBytes >= 0
+            ? Math.floor(meta.maxBodyBytes)
+            : undefined;
+        const preCap = Math.max(
+          BUDGET.networkBodyMaxChars * 2,
+          BUDGET.networkBodyMaxChars + 65_536,
+          requestedMaxBytes ? requestedMaxBytes + 65_536 : 0,
+        );
         const preTruncated = text.length > preCap;
         const preInput = preTruncated ? cutText(text, preCap) : text;
         const redacted = redactTextUrls(maskSensitiveInlineText(preInput), "full");
         let byteTruncated = false;
-        if (typeof meta?.maxBodyBytes === "number" && Number.isFinite(meta.maxBodyBytes)) {
-          const utf8Out = truncateUtf8BytesDetached(redacted, meta.maxBodyBytes);
-          byteTruncated = utf8Out.truncated || preTruncated;
+        if (requestedMaxBytes !== undefined) {
+          const origBytes = Buffer.byteLength(text, "utf8");
+          const probeOut = truncateUtf8BytesDetached(redacted, requestedMaxBytes);
+          byteTruncated = probeOut.truncated || preTruncated;
           if (byteTruncated) {
-            const origBytes = Buffer.byteLength(text, "utf8");
-            const removedBytes = Math.max(0, origBytes - utf8Out.keptBytes);
-            entry.body = `${utf8Out.text}…${L(`[已截断 ${removedBytes} 字节]`, `[truncated ${removedBytes} bytes]`)}`;
+            const removedBytes = Math.max(0, origBytes - probeOut.keptBytes);
+            const suffix = `…${L(`[已截断 ${removedBytes} 字节]`, `[truncated ${removedBytes} bytes]`)}`;
+            const suffixBytes = Buffer.byteLength(suffix, "utf8");
+            if (requestedMaxBytes > suffixBytes) {
+              const bodyHead = truncateUtf8BytesDetached(redacted, requestedMaxBytes - suffixBytes);
+              const exactRemoved = Math.max(0, origBytes - bodyHead.keptBytes);
+              const exactSuffix = `…${L(`[已截断 ${exactRemoved} 字节]`, `[truncated ${exactRemoved} bytes]`)}`;
+              const combined = `${bodyHead.text}${exactSuffix}`;
+              entry.body =
+                Buffer.byteLength(combined, "utf8") <= requestedMaxBytes
+                  ? combined
+                  : truncateUtf8BytesDetached(combined, requestedMaxBytes).text;
+            } else {
+              entry.body = probeOut.text;
+            }
           } else {
-            entry.body = utf8Out.text;
+            entry.body = probeOut.text;
           }
         } else if (preTruncated) {
           const head = cutDetachedText(redacted, BUDGET.networkBodyMaxChars);

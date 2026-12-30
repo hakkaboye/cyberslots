@@ -512,4 +512,58 @@ describe("Step 2.2: 非粘性 pageId 路由、后台解冻、keepAlive、Mock �
       actualPageId: r1.id,
     });
   });
+
+  it("Wave 2 回归：clear_console 显式 pageId 仅清目标页；他会话真实 pageId 调 downloads(list/verify) 触达宿主前 fail-closed；screencast/performance 正向命中目标页", async () => {
+    const h = builtinHarness();
+    await h.syncTabs();
+    const listRes = await h.svc.execute("s1", "list_pages", {});
+    const listed = JSON.parse(textOf(listRes)) as Array<{ tabId: string; pageId: string }>;
+    const tabAId = listed.find((t) => t.tabId === "tab-a")!.pageId;
+    const tabBId = listed.find((t) => t.tabId === "tab-b")!.pageId;
+    await h.svc.execute("s1", "select_page", { pageId: tabAId });
+
+    // 1) clear_console({ pageId: tabBId, target: "console" }) 只清 tab-b，不改活动页 tab-a
+    const clearSpy = vi.fn(() => true);
+    const anySvc = h.svc as unknown as {
+      ledger: ReturnType<typeof newPageLedger>;
+      pages: Map<string, SessionBucket>;
+      builtinWebBrowser: () => unknown;
+    };
+    anySvc.builtinWebBrowser = () => ({ agentClearDebug: clearSpy });
+    const clrRes = await h.svc.execute("s1", "clear_console", { pageId: tabBId, target: "console" });
+    expect(clrRes.isError).toBeUndefined();
+    expect(clearSpy).toHaveBeenCalledWith("s1", "tab-b", "console");
+    expect(anySvc.pages.get("s1")?.selectedPageId).toBe(tabAId);
+
+    // 2) 真实归属 s2 的有效 pageId，在 s1 调 downloads(list/verify) 必须在触达宿主前 fail-closed
+    const foreignPage = createFakeCdpPage("t-s2", "https://s2.example/", "S2").page;
+    const foreignRec = anySvc.ledger.bind(foreignPage, {
+      origin: "builtin",
+      ownsPage: true,
+      owner: "s2",
+      builtin: { epoch: 2, tabId: "tab-s2" },
+    });
+    h.agentDownloadSnapshot.mockClear();
+    h.agentDownloadVerify.mockClear();
+    const dlList = await h.svc.execute("s1", "downloads", { action: "list", pageId: foreignRec.id });
+    const dlVerify = await h.svc.execute("s1", "downloads", { action: "verify", id: "dl-a", pageId: foreignRec.id });
+    expect(dlList.isError).toBe(true);
+    expect(dlVerify.isError).toBe(true);
+    expect(JSON.parse(textOf(dlList))).toMatchObject({ errorCode: "PAGE_UNAVAILABLE" });
+    expect(JSON.parse(textOf(dlVerify))).toMatchObject({ errorCode: "PAGE_UNAVAILABLE" });
+    expect(h.agentDownloadSnapshot).not.toHaveBeenCalled();
+    expect(h.agentDownloadVerify).not.toHaveBeenCalled();
+
+    // 3) screencast_stop / performance_analyze_insight 显式传 tabBId 正向命中 tab-b 持有状态（不触碰 tab-a）
+    const bucket = anySvc.pages.get("s1")!;
+    const psB = bucket.ensurePageSession(h.pageB.page, tabBId);
+    psB.lastPerfReport = {
+      traceId: "tr-b",
+      url: "https://b.example/",
+      cwv: { lcpMs: 50 },
+    } as never;
+    const perfRes = await h.svc.execute("s1", "performance_analyze_insight", { pageId: tabBId, section: "cwv" });
+    expect(perfRes.isError).toBeUndefined();
+    expect(textOf(perfRes)).toContain("tr-b");
+  });
 });

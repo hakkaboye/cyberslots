@@ -10,6 +10,7 @@ import type { Socket } from 'node:net';
 
 import { WebSocket, WebSocketServer } from 'ws';
 
+import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import {
   BuiltinBridgeModel,
@@ -192,6 +193,7 @@ class BridgeConn {
 }
 
 export class BuiltinCdpBridge {
+  readonly log = log;
   private http: Server | undefined;
   private wss: WebSocketServer | undefined;
   private readonly conns = new Set<BridgeConn>();

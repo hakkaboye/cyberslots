@@ -271,7 +271,9 @@ export function createActionScope(
       if (popup === active) onGone();
     };
     popupListeners.set(popup, { dialog: onPopupDialog, gone: onPopupGone });
-    popup.on("dialog", onPopupDialog);
+    const prependPopup = (popup as { prependListener?: (ev: "dialog", fn: (d: Dialog) => void) => void }).prependListener;
+    if (typeof prependPopup === "function") prependPopup.call(popup, "dialog", onPopupDialog);
+    else popup.on("dialog", onPopupDialog);
     popup.on("close", onPopupGone);
     popup.on("crash", onPopupGone);
   };
@@ -287,7 +289,9 @@ export function createActionScope(
 
   page.on("framenavigated", onNav);
   if (popups) page.on("popup", onPopup);
-  page.on("dialog", onDialog);
+  const prependDialog = (page as { prependListener?: (ev: "dialog", fn: (d: Dialog) => void) => void }).prependListener;
+  if (typeof prependDialog === "function") prependDialog.call(page, "dialog", onDialog);
+  else page.on("dialog", onDialog);
   if (pageLifecycle) {
     page.on("close", onGone);
     page.on("crash", onGone);

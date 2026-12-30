@@ -94,6 +94,12 @@ const IS_BUILTIN_HOST_ALLOWED_FILES = new Set([
   'src/main/browser/builtinPageDriver.ts',
 ]);
 
+/** B6 允许直接比对 `*.mode === 'builtin'` 的唯一边界（定义 + 工厂 + Driver 实现）。 */
+const BUILTIN_MODE_CHECK_ALLOWED_FILES = new Set([
+  ...IS_BUILTIN_HOST_ALLOWED_FILES,
+  'src/main/browser/hostFactory.ts',
+]);
+
 const POLICY_ALLOWED_CONSUMERS = new Set([
   ...POLICY_GATE_FILES,
   'src/main/browser/BrowserService.ts',
@@ -262,9 +268,15 @@ function resolveLocalPath(root, relRaw) {
 }
 
 function staticStringValue(node) {
-  if (!node) return undefined;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return node.text;
+  const n = unwrapParens(node);
+  if (!n) return undefined;
+  if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+    return n.text;
+  }
+  if (ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = staticStringValue(n.left);
+    const right = staticStringValue(n.right);
+    if (left !== undefined && right !== undefined) return left + right;
   }
   return undefined;
 }
@@ -317,8 +329,11 @@ function analyzeFile(root, rel) {
   const tmpdirLocals = new Set();
   const createRequireLocals = new Set();
   const customRequireFns = new Set();
+  const hostTypesNamespaces = new Set();
+  const toolDefImportedLocals = new Set();
   const dynamicEdgeViolations = [];
   const builtinHostViolations = [];
+  const builtinModeViolations = [];
 
   function lineOf(node) {
     return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
@@ -413,6 +428,18 @@ function analyzeFile(root, rel) {
           kind: 'import',
         });
 
+        if (resolved.kind === 'file' && resolved.target.startsWith('src/main/browser/toolDefs/') && clause?.namedBindings) {
+          if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              if (!el.isTypeOnly) toolDefImportedLocals.add(el.name.text);
+            }
+          }
+        }
+        if (resolved.kind === 'file' && resolved.target === 'src/main/browser/hostTypes.ts' && clause?.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) {
+            hostTypesNamespaces.add(clause.namedBindings.name.text);
+          }
+        }
         if (resolved.kind === 'file' && FORBIDDEN_UTIL_WRITE_FILES.has(resolved.target)) {
           writeViolations.push({
             line: lineOf(node),
@@ -554,6 +581,18 @@ function analyzeFile(root, rel) {
     }
 
     // 2. Re-export declarations (`export ... from "..."`) — counted as value edge unless `export type`
+    if (ts.isExportDeclaration(node)) {
+      if (!node.moduleSpecifier && !node.isTypeOnly && node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const el of node.exportClause.elements) {
+          if (!el.isTypeOnly && /_TOOL_DEF$/.test(el.name.text)) {
+            const localName = el.propertyName ? el.propertyName.text : el.name.text;
+            if (!toolDefImportedLocals.has(localName)) {
+              toolDefDecls.push({ name: el.name.text, line: lineOf(el) });
+            }
+          }
+        }
+      }
+    }
     if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
       let isTypeOnly = node.isTypeOnly;
       if (
@@ -785,7 +824,19 @@ function analyzeFile(root, rel) {
                   ? 'dynamic import'
                   : 'require',
           );
-          if (resolved.kind === 'file' && FORBIDDEN_UTIL_WRITE_FILES.has(resolved.target)) {
+          if (resolved.kind === 'file' && resolved.target.startsWith('src/main/browser/toolDefs/') && clause?.namedBindings) {
+          if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              if (!el.isTypeOnly) toolDefImportedLocals.add(el.name.text);
+            }
+          }
+        }
+        if (resolved.kind === 'file' && resolved.target === 'src/main/browser/hostTypes.ts' && clause?.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) {
+            hostTypesNamespaces.add(clause.namedBindings.name.text);
+          }
+        }
+        if (resolved.kind === 'file' && FORBIDDEN_UTIL_WRITE_FILES.has(resolved.target)) {
             writeViolations.push({
               line: lineOf(node),
               detail: `禁止在 artifactBroker.ts 之外动态加载 ${resolved.target}`,
@@ -825,28 +876,80 @@ function analyzeFile(root, rel) {
       });
     }
 
-    // B6: capture any reference/import/member/string-bracket use of `isBuiltinHost`
+    // B6: capture any reference/import/member/string-bracket (incl. concat) use of `isBuiltinHost`
+    // and direct `*.mode === 'builtin'` checks outside the allowed factory/driver boundary
     if (ts.isIdentifier(node) && node.text === 'isBuiltinHost') {
       builtinHostViolations.push({
         line: lineOf(node),
         detail: '业务层禁止引用 isBuiltinHost（请通过 resolvePageDriver(host) 消费 PageDriver 多态端口）',
       });
-    } else if (
-      ts.isElementAccessExpression(node) &&
-      ts.isStringLiteralLike(node.argumentExpression) &&
-      node.argumentExpression.text === 'isBuiltinHost'
-    ) {
-      builtinHostViolations.push({
-        line: lineOf(node),
-        detail: '业务层禁止通过下标访问 isBuiltinHost（请通过 resolvePageDriver(host) 消费 PageDriver 多态端口）',
-      });
+    } else if (ts.isElementAccessExpression(node)) {
+      const staticProp = staticStringValue(node.argumentExpression);
+      if (staticProp === 'isBuiltinHost') {
+        builtinHostViolations.push({
+          line: lineOf(node),
+          detail: '业务层禁止通过下标访问 isBuiltinHost（请通过 resolvePageDriver(host) 消费 PageDriver 多态端口）',
+        });
+      } else if (
+        !staticProp &&
+        ts.isIdentifier(unwrapParens(node.expression)) &&
+        hostTypesNamespaces.has(unwrapParens(node.expression).text)
+      ) {
+        builtinHostViolations.push({
+          line: lineOf(node),
+          detail: `禁止对 hostTypes 命名空间使用动态下标访问 ${node.getText(sf)}（防绕过 B6）`,
+        });
+      }
+    }
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      const isEqCmp =
+        op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        op === ts.SyntaxKind.EqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        op === ts.SyntaxKind.ExclamationEqualsToken;
+      if (isEqCmp) {
+        const isModeProp = (expr) => {
+          const e = unwrapParens(expr);
+          return Boolean(e && ts.isPropertyAccessExpression(e) && e.name.text === 'mode');
+        };
+        const leftIsBuiltin = staticStringValue(node.left) === 'builtin';
+        const rightIsBuiltin = staticStringValue(node.right) === 'builtin';
+        if ((isModeProp(node.left) && rightIsBuiltin) || (isModeProp(node.right) && leftIsBuiltin)) {
+          builtinModeViolations.push({
+            line: lineOf(node),
+            detail: `业务层禁止直接比对 ${node.getText(sf)}（请通过 resolvePageDriver(host).isBuiltin 分流）`,
+          });
+        }
+      }
+    }
+    if (ts.isSwitchStatement(node)) {
+      const sw = unwrapParens(node.expression);
+      if (sw && ts.isPropertyAccessExpression(sw) && sw.name.text === 'mode') {
+        for (const cl of node.caseBlock.clauses) {
+          if (ts.isCaseClause(cl) && staticStringValue(cl.expression) === 'builtin') {
+            builtinModeViolations.push({
+              line: lineOf(cl),
+              detail: "业务层禁止 switch (*.mode) case 'builtin'（请通过 resolvePageDriver(host).isBuiltin 分流）",
+            });
+          }
+        }
+      }
     }
 
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
-  return { rel, valueEdges, toolDefDecls, writeViolations, dynamicEdgeViolations, builtinHostViolations };
+  return {
+    rel,
+    valueEdges,
+    toolDefDecls,
+    writeViolations,
+    dynamicEdgeViolations,
+    builtinHostViolations,
+    builtinModeViolations,
+  };
 }
 
 export function scanBrowserArch(root = ROOT) {
@@ -995,7 +1098,7 @@ export function scanBrowserArch(root = ROOT) {
       }
     }
 
-    // B6: Business layer must have zero `isBuiltinHost` usage (only hostTypes.ts + pageDriver/builtinPageDriver allowed)
+    // B6: Business layer must have zero `isBuiltinHost` usage or `*.mode === 'builtin'` branching
     if (!IS_BUILTIN_HOST_ALLOWED_FILES.has(rel)) {
       for (const bv of info.builtinHostViolations) {
         violations.push({
@@ -1003,6 +1106,16 @@ export function scanBrowserArch(root = ROOT) {
           file: rel,
           line: bv.line,
           detail: bv.detail,
+        });
+      }
+    }
+    if (!BUILTIN_MODE_CHECK_ALLOWED_FILES.has(rel)) {
+      for (const mv of info.builtinModeViolations) {
+        violations.push({
+          rule: 'B6',
+          file: rel,
+          line: mv.line,
+          detail: mv.detail,
         });
       }
     }
@@ -1058,6 +1171,8 @@ function runSelftest() {
     assertCaught('B1', 'B1');
     write('src/main/browser/consoleTool.ts', 'export let LAZY_TOOL_DEF: unknown;\nLAZY_TOOL_DEF = { name: "lazy" };\n');
     assertCaught('B1-uninit-let', 'B1');
+    write('src/main/browser/consoleTool.ts', 'const def = { name: "aliased" };\nexport { def as ALIASED_TOOL_DEF };\n');
+    assertCaught('B1-export-alias', 'B1');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
     // 3. B2a: L0 re-exporting L1 (D7 cycle trap) + unlisted L3 (scrollPageTool.ts)
@@ -1184,6 +1299,12 @@ function runSelftest() {
     assertCaught('B6-aliased-import', 'B6', 'isBuiltinHost');
     write('src/main/browser/consoleTool.ts', 'import * as ht from "./hostTypes";\nexport const f = (h: { mode: string }) => ht["isBuiltinHost"](h);\n');
     assertCaught('B6-bracket-access', 'B6', 'isBuiltinHost');
+    write('src/main/browser/consoleTool.ts', 'import * as ht from "./hostTypes";\nexport const f = (h: { mode: string }) => ht["is" + "BuiltinHost"](h);\n');
+    assertCaught('B6-concat-bracket', 'B6', 'isBuiltinHost');
+    write('src/main/browser/consoleTool.ts', 'export const f = (h: { mode: string }) => h.mode === "builtin";\n');
+    assertCaught('B6-mode-eq-builtin', 'B6', 'builtin');
+    write('src/main/browser/consoleTool.ts', 'export const f = (h: { mode: string }) => { switch (h.mode) { case "builtin": return true; default: return false; } };\n');
+    assertCaught('B6-switch-mode-builtin', 'B6', 'builtin');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
     console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6 verified)');

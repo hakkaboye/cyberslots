@@ -197,6 +197,28 @@ export async function runNetworkTool(
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
     return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
+  if (fetchBodies && snap.navigationId !== undefined) {
+    let curNavId: number | undefined;
+    if (wb && tabId) {
+      const meta = ref.bucket.builtinPageMeta.get(page);
+      if (meta && typeof wb.agentEvidenceProjection === "function") {
+        curNavId = wb.agentEvidenceProjection(sessionId, meta.epoch, tabId)?.documentSeq;
+      }
+    } else if (pwDebug?.currentNavigationId) {
+      curNavId = pwDebug.currentNavigationId(page);
+    }
+    if (curNavId !== undefined && curNavId !== snap.navigationId) {
+      return markSkipErrorEnvProbe(
+        textResult(
+          L(
+            "网络正文读取期间页面已发生新文档导航，请重新调用 get_network 获取最新文档快照",
+            "Page navigated to a new document while fetching network bodies; re-call get_network for the current document",
+          ),
+          true,
+        ),
+      );
+    }
+  }
   if (opts?.approvedResponseFilePath) {
     if (targetEntries.length === 0) {
       return textResult(

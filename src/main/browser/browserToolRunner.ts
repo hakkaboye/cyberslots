@@ -547,6 +547,7 @@ async function runBrowserToolBodyDispatch(
       isCurrent: () => !stale() && h.pages.get(sessionId) === ref,
       dialogEpoch: dialogRegEntry?.dialogEpoch,
       owningBarrierId: dialogRegEntry?.owningBarrierId,
+      runOnPage: (pid, fn) => h.sessionGate.runOnPage(sessionId, () => pid, fn, signal, execution),
     });
   }
   if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {

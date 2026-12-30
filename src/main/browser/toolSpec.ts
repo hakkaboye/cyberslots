@@ -169,6 +169,9 @@ function defaultConcurrencyPlan(name: string): (args: Record<string, unknown>) =
   if (name === "evaluate_script") {
     return (args) => (args.initScriptAction !== undefined && args.initScriptScope === "session" ? "session-exclusive" : "page-scoped");
   }
+  if (name === "upload_file") {
+    return (args) => (args.clear === true ? "session-exclusive" : "page-scoped");
+  }
   return () => "page-scoped";
 }
 

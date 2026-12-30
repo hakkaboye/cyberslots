@@ -587,11 +587,11 @@ describe("页面归属 TOCTOU（I6）", () => {
     expect(anySvc.ledger.ownerOf(foreign)).toBe("s2"); // 归属不变
   });
 
-  it("bindRefPage：Page 已被其他会话认领时拒绝绑定（先写 ref.page 再判 owner 即红）", () => {
+  it("bindRefPage：Page 已被其他会话认领时拒绝绑定（先写 activePage 再判 owner 即红）", () => {
     const { svc } = harness();
     const anySvc = svc as unknown as {
       ledger: { bind: (page: FakePage, meta: Record<string, unknown>) => unknown };
-      refFor: (sessionId: string) => { page?: FakePage };
+      refFor: (sessionId: string) => { activePage: () => FakePage | undefined };
       bindRefPage: (
         sessionId: string,
         ref: unknown,
@@ -609,7 +609,7 @@ describe("页面归属 TOCTOU（I6）", () => {
     expect(() =>
       anySvc.bindRefPage("s1", ref, foreign, true),
     ).toThrow("已被其他会话认领");
-    expect(ref.page).toBeUndefined();
+    expect(ref.activePage()).toBeUndefined();
   });
 });
 

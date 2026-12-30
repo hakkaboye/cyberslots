@@ -132,6 +132,28 @@ export async function runConsoleTool(
     if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
       return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
     }
+    if (snap.navigationId !== undefined) {
+      let curNavId: number | undefined;
+      if (wb && tabId) {
+        const meta = ref.bucket.builtinPageMeta.get(page);
+        if (meta && typeof wb.agentEvidenceProjection === "function") {
+          curNavId = wb.agentEvidenceProjection(sessionId, meta.epoch, tabId)?.documentSeq;
+        }
+      } else if (pwDebug?.currentNavigationId) {
+        curNavId = pwDebug.currentNavigationId(page);
+      }
+      if (curNavId !== undefined && curNavId !== snap.navigationId) {
+        return markSkipErrorEnvProbe(
+          textResult(
+            L(
+              "SourceMap 解析期间页面已发生新文档导航，请重新调用 get_console 获取最新文档快照",
+              "Page navigated to a new document while resolving source maps; re-call get_console for the current document",
+            ),
+            true,
+          ),
+        );
+      }
+    }
     // 只解析候选，但把结果合并回原快照：若直接用 resolved 替换 console，total 会被预先 slice 的 limit 截小。
     const resolvedById = new Map(resolved.map((entry) => [entry.id, entry]));
     targetSnap = { ...snap, console: snap.console.map((entry) => resolvedById.get(entry.id) ?? entry) };

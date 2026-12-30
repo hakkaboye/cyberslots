@@ -692,7 +692,7 @@ export class BrowserService {
 
   /** 宿主换血（spec §5.4）：清场复用 scheduleTeardown，换实现后重装 exitHook。 */
   private async syncHost(): Promise<void> {
-    return this.sessionGate.runSessionExclusive("$host", async () => {
+    return this.sessionGate.runHostExclusive(async () => {
       const mode = this.settings.get().browserUse.mode ?? "managed";
       if ((this.host.mode ?? "managed") === mode) return;
       await this.scheduleTeardown(L("宿主模式已切换", "Host mode switched"));
@@ -1927,13 +1927,16 @@ export class BrowserService {
   // ------------------------------------------------------------ 工具执行（出口统一钩子）
 
   private executeHost(): BrowserExecuteHost {
+    const svc = this;
     return {
       settings: this.settings,
       sessionGate: this.sessionGate,
       pages: this.pages,
       uploadExecErrors: this.uploadExecErrors,
       failedScopes: this.failedScopes,
-      host: this.host,
+      get host() {
+        return svc.host;
+      },
       ledger: this.ledger,
       grants: this.grants,
       getStatus: () => this.status,
@@ -2121,8 +2124,11 @@ export class BrowserService {
   }
 
   private toolRunHost(): BrowserToolRunHost {
+    const svc = this;
     return {
-      host: this.host,
+      get host() {
+        return svc.host;
+      },
       pages: this.pages,
       ledger: this.ledger,
       sessionGate: this.sessionGate,
@@ -2505,8 +2511,17 @@ export class BrowserService {
       discard: (page) =>
         this.discardLatePage(sessionId, page, life !== this.lifecycle),
       track: (page) => {
-        if (execution?.actionScope) this.sessionGate.trackPage(sessionId, page);
-        else finishers.push(this.sessionGate.trackPageBarrier(sessionId, page, execution));
+        const pid = this.ledger.idOf(page);
+        if (execution?.actionScope) {
+          this.sessionGate.trackPage(
+            sessionId,
+            page,
+            pid,
+            this.sessionGate.barrierIdForScope(execution.actionScope),
+          );
+        } else {
+          finishers.push(this.sessionGate.trackPageBarrier(sessionId, page, execution, pid));
+        }
       },
       finish: () => {
         for (const finish of finishers.splice(0)) finish();
@@ -2656,9 +2671,9 @@ export class BrowserService {
           toOrigin || undefined,
         );
       }
-      void rebindMockStateOnPageChange(ref, page);
+      void rebindMockStateOnPageChange(ref, page, { previousPage: prevPage });
     } else if (prevPage !== page) {
-      void rebindMockStateOnPageChange(ref, page);
+      void rebindMockStateOnPageChange(ref, page, { previousPage: prevPage });
     }
     void this.dropPageCdp(prevPs);
     const ps = ref.setActivePage(page, rec.id)!;
@@ -2847,7 +2862,9 @@ export class BrowserService {
     if (this.pages.get(sessionId) !== ref) return;
     const openerId = this.ledger.idOf(sourcePage);
     const openerBarrierId = this.sessionGate.barrierIdForPage(sessionId, sourcePage);
-    if (activate) {
+    // 显式非活动 pageId 动作触发的 popup 绝不抢占 selectedPageId 或清掉活动页 pageMocks
+    const effectiveActivate = activate && sourcePage === ref.activePage();
+    if (effectiveActivate) {
       this.bindRefPage(
         sessionId,
         ref,
@@ -2856,7 +2873,7 @@ export class BrowserService {
         openerId,
       );
     } else {
-      // 后续 popup：只入账 + 挂周期监听，不抢活动页；关闭或导航时释放账本并刷新面板。
+      // 后续 popup / 显式非活动页 popup：只入账 + 挂周期监听，不抢活动页；关闭或导航时释放账本并刷新面板。
       const rec = this.ledger.bind(popup, {
         origin: "browser",
         ownsPage: this.host.mode === "managed",
@@ -2869,7 +2886,9 @@ export class BrowserService {
       this.ensurePageLifecycleWatch(sessionId, ref, popup);
       this.pwDebug.ensureAttached(popup);
     }
-    this.sessionGate.trackPage(sessionId, popup, this.ledger.idOf(popup), openerBarrierId);
+    this.sessionGate.trackPage(sessionId, popup, this.ledger.idOf(popup), openerBarrierId, {
+      broadcastIfUnknown: false,
+    });
     void syncSessionMockRoutesToPage(ref, popup);
     void this.refreshPageInfo(ref.ensurePageSession(popup, this.ledger.idOf(popup)), popup);
     log.info("browser", "popup claimed during action", {

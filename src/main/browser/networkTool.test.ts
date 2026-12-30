@@ -585,6 +585,7 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     expect(p2.entries[0]!.id).toBe("r1");
     expect(p2.entries[0]!.bodyTruncated).toBe(true);
     expect(p2.entries[0]!.body).not.toContain("\uFFFD");
+    expect(Buffer.byteLength(p2.entries[0]!.body, "utf8")).toBeLessThanOrEqual(64);
   });
 
   it("Step 2.4：get_network(clear: true) 仅清理目标 PageRuntimeSession 的 Mock 计数，绝不误清同会话他页计数", async () => {
@@ -605,5 +606,40 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     // 他页 B 的 Mock 计数必须丝毫不受影响
     expect(psB.mockHits).toHaveLength(1);
     expect(psB.mockUnmatchedPassthroughCount).toBe(5);
+  });
+
+  it("Wave 2 回归：同源导航发生在异步取体期间时，navigationId 变化必须拒绝输出旧文档条目且不清理新文档", async () => {
+    const { page, ref } = pageAndRef();
+    let curNavId = 1;
+    const clearSpy = vi.fn(() => true);
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+      pwDebug: {
+        ensureAttached: () => undefined,
+        detach: () => undefined,
+        consoleSnapshot: async () => null,
+        networkSnapshot: async () => ({
+          url: "https://a.example/page1",
+          title: "P1",
+          navigationId: 1,
+          network: [{ id: "n1", method: "GET", url: "https://a.example/api", type: "XHR", status: 200, reqHeaders: {}, ts: 1, navigationId: 1 }],
+          netErrors: [],
+          netErrorEntries: [],
+        }),
+        networkBodies: async () => {
+          // 模拟取体期间发生同源导航（origin 不变，但 documentSeq 递增）
+          curNavId = 2;
+          return new Map([["n1", { body: '{"old":true}', base64Encoded: false }]]);
+        },
+        currentNavigationId: () => curNavId,
+        clear: clearSpy,
+      },
+    };
+    const res = await runNetworkTool(host, "s1", ref, page, { includeBody: true, clear: true });
+    expect(res.isError).toBe(true);
+    expect((res.content[0] as { text: string }).text).toMatch(/新文档导航|new document/i);
+    expect(clearSpy).not.toHaveBeenCalled();
   });
 });
