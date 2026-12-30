@@ -620,7 +620,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
         liveError: Map<string, boolean>;
         noteRecordedOutcome: (sid: string | undefined, ok: boolean, stale?: boolean) => void;
       };
-      claimActionPopup: (sid: string, ref: unknown, popup: FakePage, activate: boolean) => void;
+      claimActionPopup: (sid: string, ref: unknown, sourcePage: FakePage, popup: FakePage, activate: boolean) => void;
     };
 
     // 1. 从未使用浏览器的会话调用 turnEnded 不得污染 liveError Map
@@ -664,7 +664,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     const bgPopup = new FakePage('BGPopup', { url: 'https://popup.test/', goto: 'navigate' });
     bgPopup.ctx = pages[1]!.ctx;
     send.mockClear();
-    anySvc.claimActionPopup('s1', ref, bgPopup, false);
+    anySvc.claimActionPopup('s1', ref, pages[1]!, bgPopup, false);
     await vi.waitFor(() => {
       expect(svc.getState().sessions?.find((s) => s.sessionId === 's1')?.tabCount).toBe(2);
     });
@@ -697,13 +697,13 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     const { svc, send, pages } = createManagedHarness();
     const anySvc = svc as unknown as {
       pages: Map<string, { activePage: () => FakePage | undefined }>;
-      claimActionPopup: (sid: string, ref: unknown, popup: FakePage, activate: boolean) => void;
+      claimActionPopup: (sid: string, ref: unknown, sourcePage: FakePage, popup: FakePage, activate: boolean) => void;
     };
     await svc.execute('s1', 'navigate_page', { url: 'https://main.test/' });
     const ref = anySvc.pages.get('s1')!;
     const bgPopup = new FakePage('BGAlive', { url: 'https://bg.test/', goto: 'navigate' });
     bgPopup.ctx = pages[0]!.ctx;
-    anySvc.claimActionPopup('s1', ref, bgPopup, false);
+    anySvc.claimActionPopup('s1', ref, pages[0]!, bgPopup, false);
     expect(svc.getState().sessions?.find((s) => s.sessionId === 's1')?.tabCount).toBe(2);
 
     // 关闭活动页触发 resetRef(..., true)：主活动页清空，后台 popup 仍存活（tabCount=1）且保持监听

@@ -47,7 +47,8 @@ import {
   type BuiltinTargetIdentity,
 } from "./builtinTargetPlan";
 import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import { prevalidateInlineUpload } from "./inlineUploadArgs";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import { isMockToolName } from "./mockRouteSpec";
@@ -283,7 +284,8 @@ function precheckCapability(
       .skipEnvProbe()
       .finalize();
   }
-  if (!isBuiltinHost(h.host)) return undefined;
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return undefined;
   if (!h.settings.get().browserUse.agentTabs) {
     const reason = L(
       "内置浏览器单页模式不支持 new_page",
@@ -299,7 +301,7 @@ function precheckCapability(
       .skipEnvProbe()
       .finalize();
   }
-  const quota = h.host.agentTabQuota?.(sessionId);
+  const quota = driver.tabQuota(sessionId);
   if (quota && quota.remaining <= 0) {
     const message = formatBuiltinNewPageError({
       ...quota,
@@ -678,7 +680,7 @@ export class ToolPipeline {
       let usedDevtoolsBypass = false;
       const captureRetryTarget = async (page: Page) => {
         const url = page.url();
-        if (!isBuiltinHost(h.host) || !h.inspectContextSnapshot) return { page, url };
+        if (!resolvePageDriver(h.host).isBuiltin || !h.inspectContextSnapshot) return { page, url };
         const snap = await h.inspectContextSnapshot(sessionId, def.name, args).catch(() => undefined);
         return {
           page,
@@ -1128,7 +1130,7 @@ export class ToolPipeline {
             settled: execution.actionSettled !== false && (!execution.barrier || execution.barrier.isSettled),
             succeeded: !result.isError,
             timedOut: Boolean(actionOutcome?.timedOut),
-            builtinHost: isBuiltinHost(h.host),
+            builtinHost: resolvePageDriver(h.host).isBuiltin,
             pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
             action: def.name,
           });
@@ -1267,8 +1269,8 @@ export class ToolPipeline {
         error: rawError,
         uploadPathChars: uploadExecFailed ? String(args.path).length : undefined,
         suffix: (scope) =>
-          actionOutcomeSuffix(scope.outcome, isBuiltinHost(h.host), (p) => h.ledger.idOf(p)),
-        builtinHost: isBuiltinHost(h.host),
+          actionOutcomeSuffix(scope.outcome, resolvePageDriver(h.host).isBuiltin, (p) => h.ledger.idOf(p)),
+        builtinHost: resolvePageDriver(h.host).isBuiltin,
       });
       error = receipt.error;
       if (receipt.ok) ok = true;

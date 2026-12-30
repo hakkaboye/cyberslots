@@ -17,11 +17,11 @@ import {
   filterUnclaimedBuiltinTargets,
   isAgentTabClosed,
   isBuiltinTabClaimedByOther,
-  planBuiltinTarget,
   type BuiltinTargetIdentity,
   type BuiltinTargetPlan,
 } from "./builtinTargetPlan";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import type { PageLedger } from "./pageIdentity";
 import type { SessionBucket } from "./sessionBucket";
 import { isSensitiveTarget } from "./policyRedaction";
@@ -81,20 +81,21 @@ function planProbeBuiltin(
   legacyUnboundLive: boolean;
   plan: BuiltinTargetPlan;
 } | undefined {
-  if (!isBuiltinHost(host.host)) return undefined;
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin) return undefined;
   const ref = host.pages.get(sessionId);
   const live = livePageOf(ref?.activePage());
   const boundMeta = live ? ref?.builtinPageMeta.get(live) : undefined;
   const agentTabs = host.settings?.get().browserUse.agentTabs ?? true;
-  const rawTargets = host.host.agentListTabs(sessionId);
+  const rawTargets = driver.listTabs(sessionId);
   const { targets } = filterUnclaimedBuiltinTargets(rawTargets, (t) =>
     isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
   );
-  const plan = planBuiltinTarget({
+  const plan = driver.planTarget({
     agentTabs,
     toolName,
     args,
-    viewReady: host.host.agentViewReady(sessionId),
+    viewReady: driver.viewReady(sessionId),
     targets,
     boundMeta,
     boundUrl: live ? live.url() : undefined,

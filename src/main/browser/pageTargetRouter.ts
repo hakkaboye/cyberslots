@@ -17,7 +17,8 @@ import { L } from "../i18n";
 import { buildPageMismatchError, buildTargetIdentity, sanitizeTargetUrl } from "./actionTargetEcho";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
 import { errorEnvelopeResult } from "./errorEnvelope";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import type { PageLedger, PageRecord, StaleTombstone } from "./pageIdentity";
 import { replayPageRuntimeOnRebuild } from "./pageReplay";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
@@ -171,11 +172,9 @@ export function lookupExistingPageTarget(
       if (owner !== undefined && owner !== sessionId) {
         return { kind: "error", result: textResult(pageUnavailableText(pageId), true) };
       }
-      const target = isBuiltinHost(host.host)
-        ? host.host
-            .agentListTabs(sessionId, { includeFrozen: true })
-            .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId)
-        : undefined;
+      const target = resolvePageDriver(host.host)
+        .listTabs(sessionId, { includeFrozen: true })
+        .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
       if (target) return { kind: "needs-prepare" };
       const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
       host.ledger.markStale(pageId, reason);
@@ -207,9 +206,10 @@ export function lookupExistingPageTarget(
     };
   }
   const page = rec.page as Page;
-  if (rec.builtin && isBuiltinHost(host.host)) {
-    const target = host.host
-      .agentListTabs(sessionId, { includeFrozen: true })
+  const driver = resolvePageDriver(host.host);
+  if (rec.builtin && driver.isBuiltin) {
+    const target = driver
+      .listTabs(sessionId, { includeFrozen: true })
       .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId);
     if (!target) {
       const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
@@ -249,9 +249,10 @@ function resolveDownloadsPageTarget(
     if (stale) {
       return textResult(pageStaleText(pageId, stale, host.ledger.staleMeta(pageId)), true);
     }
-    if (rec.builtin && isBuiltinHost(host.host)) {
-      const target = host.host
-        .agentListTabs(sessionId, { includeFrozen: true })
+    const driver = resolvePageDriver(host.host);
+    if (rec.builtin && driver.isBuiltin) {
+      const target = driver
+        .listTabs(sessionId, { includeFrozen: true })
         .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId);
       if (!target) {
         const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
@@ -277,11 +278,9 @@ function resolveDownloadsPageTarget(
     if (owner !== undefined && owner !== sessionId) {
       return textResult(pageUnavailableText(pageId), true);
     }
-    const target = isBuiltinHost(host.host)
-      ? host.host
-          .agentListTabs(sessionId, { includeFrozen: true })
-          .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId)
-      : undefined;
+    const target = resolvePageDriver(host.host)
+      .listTabs(sessionId, { includeFrozen: true })
+      .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
     if (!target) {
       const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
       host.ledger.markStale(pageId, reason);
@@ -374,6 +373,7 @@ export async function prepareExplicitPageTargetImpl(
           );
         }
 
+        const driver = resolvePageDriver(host.host);
         let wasThawed = false;
         let rec = host.ledger.get(pageId);
         const dormantKey = rec ? undefined : host.ledger.builtinKeyOf(pageId);
@@ -383,26 +383,20 @@ export async function prepareExplicitPageTargetImpl(
           if (owner !== undefined && owner !== sessionId) {
             return textResult(pageUnavailableText(pageId), true);
           }
-          let target = isBuiltinHost(host.host)
-            ? host.host
-                .agentListTabs(sessionId, { includeFrozen: true })
-                .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId)
-            : undefined;
+          let target = driver
+            .listTabs(sessionId, { includeFrozen: true })
+            .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
           if (!target) {
             const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
             host.ledger.markStale(pageId, reason);
             return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
           }
-          if (target.frozen && isBuiltinHost(host.host)) {
+          if (target.frozen && driver.isBuiltin) {
             wasThawed = true;
-            if (host.host.agentThawTab) {
-              host.host.agentThawTab(sessionId, target.tabId);
-            } else {
-              host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
-            }
+            driver.thawTab(sessionId, target.tabId);
             target =
-              host.host
-                .agentListTabs(sessionId)
+              driver
+                .listTabs(sessionId)
                 .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId) ??
               target;
           }
@@ -468,9 +462,9 @@ export async function prepareExplicitPageTargetImpl(
           host.watchPage(sessionId, ref, page);
         }
 
-        if (rec.builtin && isBuiltinHost(host.host)) {
-          let target = host.host
-            .agentListTabs(sessionId, { includeFrozen: true })
+        if (rec.builtin && driver.isBuiltin) {
+          let target = driver
+            .listTabs(sessionId, { includeFrozen: true })
             .find((t) => t.epoch === rec!.builtin!.epoch && t.tabId === rec!.builtin!.tabId);
           if (!target) {
             const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
@@ -479,14 +473,10 @@ export async function prepareExplicitPageTargetImpl(
           }
           if (target.frozen) {
             wasThawed = true;
-            if (host.host.agentThawTab) {
-              host.host.agentThawTab(sessionId, target.tabId);
-            } else {
-              host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
-            }
+            driver.thawTab(sessionId, target.tabId);
             target =
-              host.host
-                .agentListTabs(sessionId)
+              driver
+                .listTabs(sessionId)
                 .find((t) => t.epoch === rec!.builtin!.epoch && t.tabId === rec!.builtin!.tabId) ??
               target;
           }

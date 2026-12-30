@@ -20,14 +20,10 @@ import {
   isAgentTabClosed,
   isBuiltinTabClaimedByOther,
   isHistoryNavTool,
-  planBuiltinTarget,
   prefersAgentTabOnFirstBind,
 } from "./builtinTargetPlan";
-import {
-  agentNewTabWithCleanup,
-  isBuiltinHost,
-  type BrowserHostLike,
-} from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import { recordCoverageLost, resumePendingCoverageIfSameOrigin } from "./coverageMigration";
 import { dropPageScopedMocks, rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
@@ -119,12 +115,12 @@ export function builtinSessionPageImpl(
   if (!ref.creatingInitialPage) {
     const epoch = h.sessionGate.epochOf(sessionId);
     ref.creatingInitialPage = (async () => {
-      const host = h.host;
-      if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
+      const driver = resolvePageDriver(h.host);
+      if (!driver.isBuiltin) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
       const curActive = ref.activePage();
       const live = curActive && !curActive.isClosed() ? curActive : undefined;
       const boundMeta = live ? ref.builtinPageMeta.get(live) : undefined;
-      const rawTargets = host.agentListTabs(sessionId);
+      const rawTargets = driver.listTabs(sessionId);
       // 宿主未暴露任何目标集（CDP 桥未就绪 / 单页模式）且桶内已有活页、无 meta 时沿用该页：
       // 此时没有任何 (epoch, tabId, targetId) 身份可复核，任何规划（含 createAgent）都会
       // 丢掉「面板可见时复用当前活动页」的既有语义 → 保持旧单页兼容路径。
@@ -133,8 +129,8 @@ export function builtinSessionPageImpl(
       const { targets, claimedOtherUser } = filterUnclaimedBuiltinTargets(rawTargets, (t) =>
         isBuiltinTabClaimedByOther(h.ledger, h.pages, sessionId, t),
       );
-      const viewReady = host.agentViewReady(sessionId);
-      const plan = planBuiltinTarget({
+      const viewReady = driver.viewReady(sessionId);
+      const plan = driver.planTarget({
         agentTabs: h.agentTabs,
         toolName: intent?.toolName,
         args: intent?.args,
@@ -191,7 +187,7 @@ export function builtinSessionPageImpl(
       if (plan.kind === "existing") {
         if (plan.reuseBound && live) {
           if (!viewReady && boundMeta?.owner === "user" && ref.userTabExplicit && !getPinnedPageViewport(ref, live)) {
-            const lastVp = host.agentLastKnownViewport?.(sessionId);
+            const lastVp = driver.lastKnownViewport(sessionId);
             applyBuiltinBackgroundViewportImpl(h, sessionId, ref, live, {
               width: lastVp?.width ?? WEB_AGENT_DEFAULT_VIEWPORT.width,
               height: lastVp?.height ?? WEB_AGENT_DEFAULT_VIEWPORT.height,
@@ -239,8 +235,7 @@ export function builtinSessionPageImpl(
       }
 
       if (!page) {
-        const created = await agentNewTabWithCleanup(
-          host,
+        const created = await driver.newTabWithCleanup(
           sessionId,
           root,
           h.builtinTabEnsureTimeoutMs,
@@ -250,12 +245,12 @@ export function builtinSessionPageImpl(
           ),
         );
         if (!created) {
-          throw new Error(formatBuiltinNewPageError(host.agentTabQuota?.(sessionId)));
+          throw new Error(formatBuiltinNewPageError(driver.tabQuota(sessionId)));
         }
         createdTabId = created.tabId;
         page = await h.syncBuiltinPage(sessionId, ref, created.targetId);
         if (!page) {
-          await host.agentCloseTab(sessionId, created.tabId);
+          await driver.closeTab(sessionId, created.tabId);
           throw new Error(
             L(
               "内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）",
@@ -274,7 +269,7 @@ export function builtinSessionPageImpl(
 
       if (!h.sessionCurrent(sessionId, ref, epoch)) {
         // 只回收本 attempt 新建的 tab，绝不清掉新回合已经接管的 tab。
-        if (createdTabId) await host.agentCloseTab(sessionId, createdTabId);
+        if (createdTabId) await driver.closeTab(sessionId, createdTabId);
         throw h.staleSessionError();
       }
       return page;
@@ -292,10 +287,10 @@ async function ensureBuiltinVisiblePageImpl(
   ref: SessionBucket,
   root: string,
 ): Promise<Page> {
-  const host = h.host;
-  if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
   const ensured = await withTimeout(
-    host.ensureAgentTab(sessionId, root),
+    driver.ensureAgentTab(sessionId, root),
     h.builtinTabEnsureTimeoutMs,
     L(
       "内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）",
@@ -320,15 +315,15 @@ export function isBackgroundAgentPageImpl(
   ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): boolean {
-  const host = h.host;
-  if (!isBuiltinHost(host)) return false;
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return false;
   const bucket = "pageSessions" in ref ? ref : ref.bucket;
   const meta = bucket.builtinPageMeta.get(page);
   if (!meta || meta.owner !== "agent") return false;
-  const live = host
-    .agentListTabs(sessionId)
+  const live = driver
+    .listTabs(sessionId)
     .find((t) => t.targetId === meta.targetId);
-  const isVisible = live ? (live.visible ?? (live.active && host.agentViewReady(sessionId))) : false;
+  const isVisible = live ? (live.visible ?? (live.active && driver.viewReady(sessionId))) : false;
   return !isVisible;
 }
 
@@ -337,9 +332,10 @@ function isHiddenBuiltinTab(
   sessionId: string,
   meta: BuiltinPageMeta,
 ): boolean {
-  if (!isBuiltinHost(h.host)) return false;
-  const live = h.host.agentListTabs(sessionId).find((t) => t.targetId === meta.targetId);
-  const isVisible = live ? (live.visible ?? (live.active && h.host.agentViewReady(sessionId))) : false;
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return false;
+  const live = driver.listTabs(sessionId).find((t) => t.targetId === meta.targetId);
+  const isVisible = live ? (live.visible ?? (live.active && driver.viewReady(sessionId))) : false;
   return !isVisible;
 }
 
@@ -350,7 +346,7 @@ export async function awaitBuiltinFocusEmulationImpl(
   ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): Promise<void> {
-  if (!isBuiltinHost(h.host)) return;
+  if (!resolvePageDriver(h.host).isBuiltin) return;
   const bucket = "pageSessions" in ref ? ref : ref.bucket;
   const ps = "pageSessions" in ref ? ref.ensurePageSession(page) : ref;
   const meta = bucket.builtinPageMeta.get(page);
@@ -380,8 +376,8 @@ export function applyBuiltinBackgroundViewportImpl(
     pinned?: boolean;
   },
 ): void {
-  const host = h.host;
-  if (!isBuiltinHost(host)) return;
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return;
   const bucket = "pageSessions" in ref ? ref : ref.bucket;
   const ps = "pageSessions" in ref ? ref.ensurePageSession(page) : ref;
   const meta = bucket.builtinPageMeta.get(page);
@@ -393,13 +389,13 @@ export function applyBuiltinBackgroundViewportImpl(
     opts?.mobile !== undefined ||
     opts?.pinned !== undefined;
   if (hasExtra) {
-    host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height, {
+    driver.setBackgroundViewport(sessionId, meta.tabId, width, height, {
       ...(opts?.deviceScaleFactor !== undefined ? { deviceScaleFactor: opts.deviceScaleFactor } : {}),
       ...(opts?.mobile !== undefined ? { mobile: opts.mobile } : {}),
       ...(opts?.pinned !== undefined ? { pinned: opts.pinned } : {}),
     });
   } else {
-    host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height);
+    driver.setBackgroundViewport(sessionId, meta.tabId, width, height);
   }
   if (
     (meta.owner === "agent" || (bucket.userTabExplicit && isHiddenBuiltinTab(h, sessionId, meta))) &&
@@ -436,7 +432,7 @@ export async function setPageViewportImpl(
   ps.screenshotAt = 0;
   clearSnapshotBoxes(ps);
   let applied = false;
-  if (isBuiltinHost(h.host) && bucket.builtinPageMeta.get(page)) {
+  if (resolvePageDriver(h.host).isBuiltin && bucket.builtinPageMeta.get(page)) {
     applyBuiltinBackgroundViewportImpl(h, sessionId, ps, page, {
       width,
       height,
@@ -549,8 +545,8 @@ async function syncBuiltinPageUnlocked(
   targetId: string,
   opts?: { bindActiveIfEmpty?: boolean },
 ): Promise<Page | undefined> {
-  const host = h.host;
-  if (!isBuiltinHost(host)) return undefined;
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return undefined;
   const bindActiveIfEmpty = opts?.bindActiveIfEmpty !== false;
   await syncBuiltinPagesImpl(h, sessionId, ref);
   const byId = new Map(
@@ -577,11 +573,11 @@ async function syncBuiltinPageUnlocked(
   for (;;) {
     let page = await findBuiltinPageImpl(h, targetId, ref);
     if (!page) {
-      const target = host
-        .agentListTabs(sessionId)
+      const target = driver
+        .listTabs(sessionId)
         .find((t) => t.targetId === targetId);
       if (target) {
-        host.agentMountZeroBounds(sessionId, target.tabId);
+        driver.mountZeroBounds(sessionId, target.tabId);
         await sleep(APP_ATTACH_POLL_MS);
         page = await findBuiltinPageImpl(h, targetId, ref);
       }
@@ -614,9 +610,9 @@ async function syncBuiltinPagesImpl(
   sessionId: string,
   ref: SessionBucket,
 ): Promise<void> {
-  const host = h.host;
-  if (!isBuiltinHost(host)) return;
-  for (const target of host.agentListTabs(sessionId)) {
+  const driver = resolvePageDriver(h.host);
+  if (!driver.isBuiltin) return;
+  for (const target of driver.listTabs(sessionId)) {
     const existing = [...ref.builtinPageMeta.entries()].find(
       ([, m]) => m.targetId === target.targetId,
     )?.[0];
@@ -625,7 +621,7 @@ async function syncBuiltinPagesImpl(
         ? existing
         : await findBuiltinPageImpl(h, target.targetId, ref);
     if (!page) {
-      host.agentMountZeroBounds(sessionId, target.tabId);
+      driver.mountZeroBounds(sessionId, target.tabId);
       await sleep(APP_ATTACH_POLL_MS);
       page = await findBuiltinPageImpl(h, target.targetId, ref);
     }
@@ -712,9 +708,10 @@ export function builtinMetaForTargetImpl(
   sessionId: string,
   targetId: string,
 ): BuiltinPageMeta | undefined {
-  if (!isBuiltinHost(host)) return undefined;
-  const t = host
-    .agentListTabs(sessionId)
+  const driver = resolvePageDriver(host);
+  if (!driver.isBuiltin) return undefined;
+  const t = driver
+    .listTabs(sessionId)
     .find((x) => x.targetId === targetId);
   return t
     ? {

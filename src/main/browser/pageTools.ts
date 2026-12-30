@@ -30,11 +30,8 @@ import {
   markAgentTabClosed,
   userTabSelectWarning,
 } from "./builtinTargetPlan";
-import {
-  agentNewTabWithCleanup,
-  isBuiltinHost,
-  type BrowserHostLike,
-} from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import { withNavEnhancements } from "./frameTools";
 import { dismissPendingDialog } from "./inputTools";
 import { extractInlineDialogOpts, resolvePreexistingPendingDialog } from "./toolResponse";
@@ -192,7 +189,7 @@ export async function runSelectPage(
   guard: PageExecutionGuard = NO_GUARD,
   options?: { preserveOwnedPage?: boolean },
 ): Promise<PageToolResult> {
-  if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
+  if (resolvePageDriver(host.host).isBuiltin && !host.settings.get().browserUse.agentTabs)
     return textResult(
       L(
         "内置浏览器单页模式不支持 select_page：工具固定操作本会话后台页",
@@ -229,9 +226,7 @@ export async function runSelectPage(
         ref.keepAliveTabs?.delete(tabKey);
         keepAliveNote = " [keepAlive=false]";
       }
-      if (isBuiltinHost(host.host)) {
-        host.host.agentSetTabKeepAlive?.(sessionId, rec.builtin.tabId, args.keepAlive);
-      }
+      resolvePageDriver(host.host).setTabKeepAlive(sessionId, rec.builtin.tabId, args.keepAlive);
     }
     let initScriptReplayed = false;
     let replayPartialNote = "";
@@ -352,7 +347,7 @@ export async function runNewPage(
     return textResult(L("new_page 的 url 与 html 参数不能同时提供", "new_page url and html cannot both be provided"), true);
   if (url && !isAllowedNavUrl(url))
     return textResult(L("new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html", "new_page url only allows http(s), about:blank, or data:text/html"), true);
-  if (isBuiltinHost(host.host)) {
+  if (resolvePageDriver(host.host).isBuiltin) {
     if (!host.settings.get().browserUse.agentTabs) {
       return textResult(
         L(
@@ -581,7 +576,8 @@ async function runBuiltinNewPage(
   tabEnsureTimeoutMs: number,
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
-  if (!isBuiltinHost(host.host))
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin)
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const droppedMockIds = ref.activePage() ? droppedPageScopedMockIds(ref) : [];
   const mockNote = pageScopedMockDropSuffix(droppedMockIds);
@@ -591,8 +587,7 @@ async function runBuiltinNewPage(
     ...(isolatedSpec !== undefined ? { isolatedContext: isolatedSpec } : {}),
     ...(args.keepAlive === true ? { keepAlive: true } : {}),
   };
-  const created = await agentNewTabWithCleanup(
-    host.host,
+  const created = await driver.newTabWithCleanup(
     sessionId,
     root,
     tabEnsureTimeoutMs,
@@ -600,10 +595,9 @@ async function runBuiltinNewPage(
     Object.keys(newTabOpts).length > 0 ? newTabOpts : undefined,
   );
   if (!created)
-    return textResult(formatBuiltinNewPageError(host.host.agentTabQuota?.(sessionId)), true);
+    return textResult(formatBuiltinNewPageError(driver.tabQuota(sessionId)), true);
   const closeCreated = async (): Promise<void> => {
-    if (isBuiltinHost(host.host))
-      await host.host.agentCloseTab(sessionId, created.tabId).catch(() => false);
+    await driver.closeTab(sessionId, created.tabId).catch(() => false);
   };
   if (!guard.alive(ref)) {
     await closeCreated();
@@ -645,7 +639,7 @@ async function runBuiltinNewPage(
   let fgVisible = false;
   let fgPopped = false;
   if (args.foreground === true) {
-    const fgRes = host.host.agentActivateTab?.(sessionId, created.tabId, { focus: false });
+    const fgRes = driver.activateTab(sessionId, created.tabId, { focus: false });
     fgActivated = fgRes?.ok === true;
     fgVisible = fgRes?.visible === true;
     fgPopped = fgRes?.popped === true;
@@ -767,7 +761,7 @@ export async function runShowPage(
   args: Record<string, unknown>,
   guard: PageExecutionGuard = NO_GUARD,
 ): Promise<PageToolResult> {
-  if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
+  if (resolvePageDriver(host.host).isBuiltin && !host.settings.get().browserUse.agentTabs)
     return textResult(
       L(
         "内置浏览器单页模式不支持 show_page：工具固定操作本会话活动页",
@@ -787,9 +781,9 @@ export async function runShowPage(
     const droppedMockIds =
       showActive && showActive !== page ? droppedPageScopedMockIds(ref) : [];
     host.setBuiltinActionPage(sessionId, ref, page);
-    const activated = isBuiltinHost(host.host)
-      ? host.host.agentActivateTab?.(sessionId, rec.builtin.tabId, { focus: false })
-      : undefined;
+    const activated = resolvePageDriver(host.host).activateTab(sessionId, rec.builtin.tabId, {
+      focus: false,
+    });
     await host.settleDomQuiet(page);
     if (!guard.alive(ref)) return staleResult();
     const title = safePageTitleOrUrl(await page.title().catch(() => ""), page.url());
@@ -842,7 +836,7 @@ export async function runClosePage(
   args: Record<string, unknown>,
   guard: PageExecutionGuard = NO_GUARD,
 ): Promise<PageToolResult> {
-  if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
+  if (resolvePageDriver(host.host).isBuiltin && !host.settings.get().browserUse.agentTabs)
     return textResult(
       L(
         "内置浏览器单页模式不支持 close_page：后台页由回合结束统一回收",
@@ -1005,10 +999,11 @@ async function closeBuiltinPage(
   args: Record<string, unknown>,
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
-  if (!isBuiltinHost(host.host) || !rec.builtin)
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin || !rec.builtin)
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
-  const target = host.host
-    .agentListTabs(sessionId)
+  const target = driver
+    .listTabs(sessionId)
     .find(
       (t) =>
         t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId,
@@ -1038,7 +1033,7 @@ async function closeBuiltinPage(
   } else {
     await dismissPendingDialog(ref, page);
   }
-  const ok = await host.host.agentCloseTab(sessionId, target.tabId);
+  const ok = await driver.closeTab(sessionId, target.tabId);
   if (!ok) {
     return textResult(
       L(`关闭 agent 标签页失败：${target.tabId}`, `Failed to close agent tab: ${target.tabId}`),
@@ -1072,7 +1067,7 @@ async function closeBuiltinPage(
   }
   host.ledger.markStale(rec.id, L("标签页已关闭", "Tab closed"));
   host.ledger.release(page);
-  const quotaSuffix = formatCloseQuotaSuffix(host.host.agentTabQuota?.(sessionId));
+  const quotaSuffix = formatCloseQuotaSuffix(driver.tabQuota(sessionId));
   const closedLabel = safePageTitleOrUrl(target.title, target.url);
   return textResult(
     truncate(
@@ -1138,30 +1133,29 @@ export async function resolvePage(
   let rec = host.ledger.get(pageId);
   // builtin 休眠 id：Page 已随跨进程导航销毁，但 tab 还在 → 先按 (epoch,tabId)
   // 重解析并复用 pageId；归属他人的休眠 id 绝不转让。
+  const driver = resolvePageDriver(host.host);
   const dormantKey = rec ? undefined : host.ledger.builtinKeyOf(pageId);
   if (!rec && dormantKey) {
     const owner = host.ledger.ownerOfId(pageId);
     if (owner !== undefined && owner !== sessionId)
       return { error: pageUnavailableText(pageId) };
-    let target = isBuiltinHost(host.host)
-      ? host.host
-          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
-          .find(
-            (t) =>
-              t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId,
-          )
-      : undefined;
+    let target = driver
+      .listTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
+      .find(
+        (t) =>
+          t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId,
+      );
     if (!target) {
       const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
       host.ledger.markStale(pageId, reason);
       return { error: pageStaleText(pageId, reason) };
     }
-    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+    if (target.frozen && op === "select" && driver.isBuiltin) {
       wasThawed = true;
-      host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
+      driver.activateTab(sessionId, target.tabId, { focus: false });
       target =
-        host.host
-          .agentListTabs(sessionId)
+        driver
+          .listTabs(sessionId)
           .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId) ?? target;
     }
     const rebound = await host.syncBuiltinPage(
@@ -1211,26 +1205,24 @@ export async function resolvePage(
   }
   let page = rec.page as Page;
   if (rec.builtin) {
-    let target = isBuiltinHost(host.host)
-      ? host.host
-          .agentListTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
-          .find(
-            (t) =>
-              t.epoch === rec.builtin!.epoch &&
-              t.tabId === rec.builtin!.tabId,
-          )
-      : undefined;
+    let target = driver
+      .listTabs(sessionId, op === "select" ? { includeFrozen: true } : undefined)
+      .find(
+        (t) =>
+          t.epoch === rec.builtin!.epoch &&
+          t.tabId === rec.builtin!.tabId,
+      );
     if (!target) {
       const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
       host.ledger.markStale(pageId, reason);
       return { error: pageStaleText(pageId, reason) };
     }
-    if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
+    if (target.frozen && op === "select" && driver.isBuiltin) {
       wasThawed = true;
-      host.host.agentActivateTab?.(sessionId, target.tabId, { focus: false });
+      driver.activateTab(sessionId, target.tabId, { focus: false });
       target =
-        host.host
-          .agentListTabs(sessionId)
+        driver
+          .listTabs(sessionId)
           .find((t) => t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId) ?? target;
     }
     if (page.isClosed()) {

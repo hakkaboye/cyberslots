@@ -116,7 +116,8 @@ import { dismissPendingDialog } from "./inputTools";
 import { approvalDenial } from "./approvalText";
 import { isBrowserExecutableNotFoundError } from "./chromePaths";
 import { createBrowserHost } from "./hostFactory";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import {
   BrowserActivityTracker,
   revealBuiltinSessionPage,
@@ -367,11 +368,12 @@ export class BrowserService {
         ps.bucket.activePage() === page &&
         !page.isClosed(),
       captureDiagnostics: (ps, page) => {
-        if (!isBuiltinHost(this.host)) return undefined;
+        const driver = resolvePageDriver(this.host);
+        if (!driver.isBuiltin) return undefined;
         const tabId = ps.bucket.builtinPageMeta.get(page)?.tabId;
         if (!tabId) return undefined;
         for (const [sid, r] of this.pages.entries()) {
-          if (r === ps.bucket) return this.host.agentCaptureDiagnostics?.(sid, tabId);
+          if (r === ps.bucket) return driver.captureDiagnostics(sid, tabId);
         }
         return undefined;
       },
@@ -522,11 +524,12 @@ export class BrowserService {
     this.activityTracker.noteTurnEnded(sessionId);
     this.acting.reset(sessionId);
     // 回合结束回收该会话的 agent tab（用户手动打开的 tab 及 keepAlive:true 保活页不触碰；releaseSession 全量回收）。
-    if (isBuiltinHost(this.host)) {
+    const turnDriver = resolvePageDriver(this.host);
+    if (turnDriver.isBuiltin) {
       const ref = this.pages.get(sessionId);
       const preserveTabIds = new Set<string>();
       if (source !== "sessionReleased" && ref?.keepAliveTabs?.size) {
-        const tabs = this.host.agentListTabs(sessionId, { includeFrozen: true });
+        const tabs = turnDriver.listTabs(sessionId, { includeFrozen: true });
         for (const t of tabs) {
           if (t.owner === "agent" && ref.keepAliveTabs.has(`${t.epoch}:${t.tabId}`)) {
             preserveTabIds.add(t.tabId);
@@ -562,13 +565,13 @@ export class BrowserService {
       }
       if (preserveTabIds.size === 0) {
         this.ledger.clearDormantBuiltin(sessionId, turnEndReason, { onlyOwned: true });
-        this.host.closeAgentTabs(sessionId);
+        turnDriver.closeAgentTabs(sessionId);
       } else {
         this.ledger.clearDormantBuiltin(sessionId, turnEndReason, {
           onlyOwned: true,
           preserveTabIds,
         });
-        this.host.closeAgentTabs(sessionId, { preserveTabIds });
+        turnDriver.closeAgentTabs(sessionId, { preserveTabIds });
       }
     }
     // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
@@ -661,7 +664,7 @@ export class BrowserService {
     try {
       page = await this.sessionPage(sessionId, ref, "reuse");
     } catch (err) {
-      if (!isBuiltinHost(this.host) && err instanceof ReuseNoPageError) return undefined;
+      if (!resolvePageDriver(this.host).isBuiltin && err instanceof ReuseNoPageError) return undefined;
       throw err;
     }
     const b64 = await this.captureJpeg(ref.ensurePageSession(page, this.ledger.idOf(page)), page);
@@ -1001,7 +1004,7 @@ export class BrowserService {
         await page.close().catch(() => undefined);
     }
     // creating 已等待结束：首轮 turnEnded 之后才落地的 agent tab 也必须再清一次。
-    if (isBuiltinHost(this.host)) this.host.closeAgentTabs(sessionId);
+    resolvePageDriver(this.host).closeAgentTabs(sessionId);
     // 先清桶再捕获其余 owned 页（popup/历史页；await 期间新建的页也已入账）。
     const owned = this.ledger
       .liveRecords()
@@ -1318,7 +1321,7 @@ export class BrowserService {
           ),
         );
     }
-    if (isBuiltinHost(this.host)) {
+    if (resolvePageDriver(this.host).isBuiltin) {
       return this.builtinSessionPage(sessionId, ref, builtinBackground, intent);
     }
     if (activePage && !activePage.isClosed()) {
@@ -1509,11 +1512,9 @@ export class BrowserService {
     ref: SessionBucket | PageRuntimeSession,
     page: Page,
   ): void {
-    const host = this.host;
-    if (!isBuiltinHost(host)) return;
     const meta = toSessionBucket(ref).builtinPageMeta.get(page);
     if (!meta) return;
-    host.agentClearBackgroundViewport?.(sessionId, meta.tabId);
+    resolvePageDriver(this.host).clearBackgroundViewport(sessionId, meta.tabId);
   }
 
   /** 显式设置当前页逻辑视口：实现在 browserBuiltinPages.ts。 */
@@ -1547,7 +1548,7 @@ export class BrowserService {
     ps.screenshot = undefined;
     ps.screenshotUrl = undefined;
     ps.screenshotAt = 0;
-    if (!isBuiltinHost(this.host)) return false;
+    if (!resolvePageDriver(this.host).isBuiltin) return false;
     const cdp = await this.getPageCdp(ps, page).catch(() => undefined);
     if (cdp) {
       await cdp.send("Emulation.clearDeviceMetricsOverride").catch(() => undefined);
@@ -1606,8 +1607,9 @@ export class BrowserService {
    *  调用回落受管标签页）。焦点桶变动时推送面板。 */
   private onPageGone(sessionId: string, ref: SessionBucket, page: Page): void {
     this.targetCache.deletePage(page);
+    const driver = resolvePageDriver(this.host);
     this.actionEvidence.onPageClosing(page, this.pwDebug, {
-      markClosed: !isBuiltinHost(this.host),
+      markClosed: driver.marksClosingOnGone,
     });
     this.pwDebug.detach(page);
     const ps = ref.sessionFor(page);
@@ -1633,17 +1635,16 @@ export class BrowserService {
         this.ledger.release(page);
       }
     }
-    if (ref.origin === "builtin" || isBuiltinHost(this.host)) {
+    if (ref.origin === "builtin" || driver.isBuiltin) {
       const wasActive = ref.activePage() === page;
       const closedMeta = ref.builtinPageMeta.get(page);
       const inAppPages = ref.appPages.delete(page);
       ref.builtinPageMeta.delete(page);
-      const stillLiveTab =
-        closedMeta && isBuiltinHost(this.host)
-          ? this.host
-              .agentListTabs(sessionId)
-              .some((t) => t.epoch === closedMeta.epoch && t.tabId === closedMeta.tabId)
-          : false;
+      const stillLiveTab = closedMeta
+        ? driver
+            .listTabs(sessionId)
+            .some((t) => t.epoch === closedMeta.epoch && t.tabId === closedMeta.tabId)
+        : false;
       this.actionEvidence.markPageClosedIfGone(page, stillLiveTab);
       if (!inAppPages && !wasActive) return;
       if (!stillLiveTab && closedMeta) {
@@ -2442,7 +2443,7 @@ export class BrowserService {
         { skipWait: () => true },
       );
       // 动作后事件（dialog 等）与其余工具同一出口；无事件时原样返回（文案零变化）。
-      const suffix = actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
+      const suffix = actionOutcomeSuffix(scope.outcome, resolvePageDriver(this.host).isBuiltin, (p) => this.ledger.idOf(p));
       const first = result.content[0];
       if (!suffix || first?.type !== "text") return result;
       return {
@@ -2534,7 +2535,7 @@ export class BrowserService {
   // ------------------------------------------------------------ 数据采集工具（只读出口接入既有采集缓冲）
 
   private builtinWebBrowser(): WebBrowserService | undefined {
-    if (!isBuiltinHost(this.host) || !this.webBrowser) return undefined;
+    if (!resolvePageDriver(this.host).isBuiltin || !this.webBrowser) return undefined;
     return this.webBrowser;
   }
 
@@ -2785,7 +2786,7 @@ export class BrowserService {
         this.handleActionDialog(sessionId, bucket, targetPage, dialog, dialogOpts),
       // builtin 桥无 openerId（静态不可能有 Playwright popup）；app 页由 context 纳管；
       // 导航/新建页档按 spec §5.2 不装 popup（只负责 dialog）。
-      popups: shouldWatchPopups(allowPopups, bucket.origin, isBuiltinHost(this.host)),
+      popups: shouldWatchPopups(allowPopups, bucket.origin, resolvePageDriver(this.host).isBuiltin),
       pageLifecycle,
     });
     // 登记本会话在途作用域：turnEnded/releaseSession/断连可立即 abort（spec Δ7）。
@@ -2887,7 +2888,7 @@ export class BrowserService {
     capMs: number,
     signal: AbortSignal,
   ): Promise<void> {
-    if (!isBuiltinHost(this.host)) {
+    if (!resolvePageDriver(this.host).isBuiltin) {
       await page.waitForLoadState("domcontentloaded", {
         signal,
         timeout: capMs,

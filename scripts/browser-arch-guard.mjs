@@ -15,7 +15,8 @@
  *   B5 single-write-broker     除 artifactBroker.ts（与严格 O_RDONLY 的 uploadPath.ts）外，src/main/browser/**
  *                              严禁出现任何全族写/删/改权限原语（含解构/别名/方括号/default/export/createRequire/
  *                              getBuiltinModule/atomicFile）、tmpdir()/os.tmpdir() 与 writeAtomicBinary
- *   (Step 2.5b 将启用 B6 业务层零 isBuiltinHost 扫描)
+ *   B6 no-business-is-builtin-host 除 hostTypes.ts（定义）与 pageDriver.ts/builtinPageDriver.ts（Driver 工厂/实现）外，
+ *                              src/main/browser/** 生产文件严禁导入或引用 isBuiltinHost（须统一经 PageDriver 端口）
  *
  * 用法：
  *   node scripts/browser-arch-guard.mjs            # 校验仓库（0 通过 / 1 违规）
@@ -82,7 +83,15 @@ const PIPELINE_ALLOWED_L2_FILES = new Set([
   'src/main/browser/actionScope.ts',
   'src/main/browser/builtinTargetPlan.ts',
   'src/main/browser/hostTypes.ts',
+  'src/main/browser/pageDriver.ts',
   'src/main/browser/uploadPath.ts',
+]);
+
+/** B6 允许直接引用/定义 `isBuiltinHost` 的唯一边界（定义 + Driver 工厂/实现）。 */
+const IS_BUILTIN_HOST_ALLOWED_FILES = new Set([
+  'src/main/browser/hostTypes.ts',
+  'src/main/browser/pageDriver.ts',
+  'src/main/browser/builtinPageDriver.ts',
 ]);
 
 const POLICY_ALLOWED_CONSUMERS = new Set([
@@ -309,6 +318,7 @@ function analyzeFile(root, rel) {
   const createRequireLocals = new Set();
   const customRequireFns = new Set();
   const dynamicEdgeViolations = [];
+  const builtinHostViolations = [];
 
   function lineOf(node) {
     return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
@@ -815,11 +825,28 @@ function analyzeFile(root, rel) {
       });
     }
 
+    // B6: capture any reference/import/member/string-bracket use of `isBuiltinHost`
+    if (ts.isIdentifier(node) && node.text === 'isBuiltinHost') {
+      builtinHostViolations.push({
+        line: lineOf(node),
+        detail: '业务层禁止引用 isBuiltinHost（请通过 resolvePageDriver(host) 消费 PageDriver 多态端口）',
+      });
+    } else if (
+      ts.isElementAccessExpression(node) &&
+      ts.isStringLiteralLike(node.argumentExpression) &&
+      node.argumentExpression.text === 'isBuiltinHost'
+    ) {
+      builtinHostViolations.push({
+        line: lineOf(node),
+        detail: '业务层禁止通过下标访问 isBuiltinHost（请通过 resolvePageDriver(host) 消费 PageDriver 多态端口）',
+      });
+    }
+
     ts.forEachChild(node, visit);
   }
 
   visit(sf);
-  return { rel, valueEdges, toolDefDecls, writeViolations, dynamicEdgeViolations };
+  return { rel, valueEdges, toolDefDecls, writeViolations, dynamicEdgeViolations, builtinHostViolations };
 }
 
 export function scanBrowserArch(root = ROOT) {
@@ -964,6 +991,18 @@ export function scanBrowserArch(root = ROOT) {
           file: rel,
           line: wv.line,
           detail: wv.detail,
+        });
+      }
+    }
+
+    // B6: Business layer must have zero `isBuiltinHost` usage (only hostTypes.ts + pageDriver/builtinPageDriver allowed)
+    if (!IS_BUILTIN_HOST_ALLOWED_FILES.has(rel)) {
+      for (const bv of info.builtinHostViolations) {
+        violations.push({
+          rule: 'B6',
+          file: rel,
+          line: bv.line,
+          detail: bv.detail,
         });
       }
     }
@@ -1132,7 +1171,22 @@ function runSelftest() {
     assertCaught('B5-module-namespace', 'B5', 'node:module');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
-    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors verified)');
+    // 9. B6: business layer must not import, call, alias, or bracket-access isBuiltinHost; pageDriver.ts allowed
+    write('src/main/browser/hostTypes.ts', 'export const isBuiltinHost = (h: { mode: string }) => h.mode === "builtin";\n');
+    write('src/main/browser/pageDriver.ts', 'import { isBuiltinHost } from "./hostTypes";\nexport const resolvePageDriver = (h: { mode: string }) => ({ isBuiltin: isBuiltinHost(h) });\n');
+    const b6Ok = scanBrowserArch(tmp);
+    if (b6Ok.violations.length !== 0) {
+      throw new Error(`selftest B6 pageDriver allowlist false positive: ${JSON.stringify(b6Ok)}`);
+    }
+    write('src/main/browser/consoleTool.ts', 'import { isBuiltinHost } from "./hostTypes";\nexport const f = (h: { mode: string }) => isBuiltinHost(h);\n');
+    assertCaught('B6-direct-call', 'B6', 'isBuiltinHost');
+    write('src/main/browser/consoleTool.ts', 'import { isBuiltinHost as checkBuiltin } from "./hostTypes";\nexport const f = (h: { mode: string }) => checkBuiltin(h);\n');
+    assertCaught('B6-aliased-import', 'B6', 'isBuiltinHost');
+    write('src/main/browser/consoleTool.ts', 'import * as ht from "./hostTypes";\nexport const f = (h: { mode: string }) => ht["isBuiltinHost"](h);\n');
+    assertCaught('B6-bracket-access', 'B6', 'isBuiltinHost');
+    write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
+
+    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6 verified)');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1151,7 +1205,7 @@ function main() {
     }
     process.exit(1);
   }
-  console.log(`[browser-arch-guard] OK：扫描 ${scanned} 个生产文件（跳过测试 ${skippedTests} 个）；B1/B2/B2b/B3/B4/B5 违规 0 条`);
+  console.log(`[browser-arch-guard] OK：扫描 ${scanned} 个生产文件（跳过测试 ${skippedTests} 个）；B1/B2/B2b/B3/B4/B5/B6 违规 0 条`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

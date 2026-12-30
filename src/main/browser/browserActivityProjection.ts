@@ -23,9 +23,8 @@ import type { PendingApprovalSnapshot } from "../infra/approvalBroker";
 import type {
   BrowserHostLike,
   BuiltinAgentTabTarget,
-  BuiltinBrowserHostLike,
 } from "./hostTypes";
-import { isBuiltinHost } from "./hostTypes";
+import { resolvePageDriver, type PageDriver } from "./pageDriver";
 import { pageIdSeq, type PageLedger, type PageRecord } from "./pageIdentity";
 import type { SessionBucket } from "./sessionBucket";
 
@@ -199,8 +198,8 @@ export class BrowserActivityTracker {
       ...liveBySession.keys(),
     ]);
 
-    const builtinHost = isBuiltinHost(ctx.host) ? ctx.host : undefined;
-    if (builtinHost) {
+    const driver = resolvePageDriver(ctx.host);
+    if (driver.isBuiltin) {
       for (const dormant of ctx.ledger.dormantRecords()) {
         if (dormant.owner) candidates.add(dormant.owner);
       }
@@ -214,7 +213,7 @@ export class BrowserActivityTracker {
       const actingCount = ctx.acting.activeByKey.get(sessionId) ?? 0;
       const inFlight = actingCount > 0 ? this.latestInFlight(sessionId) : undefined;
       const liveRecords = liveBySession.get(sessionId) ?? [];
-      const tabs = this.buildSessionTabs(sessionId, ref, liveRecords, builtinHost, ctx.ledger);
+      const tabs = this.buildSessionTabs(sessionId, ref, liveRecords, driver, ctx.ledger);
 
       // 排除空 PageRef 桶：只有持有活页、在途执行或挂起审批的会话才进入投影。
       if (tabs.length === 0 && actingCount === 0 && !pending) continue;
@@ -284,12 +283,10 @@ export class BrowserActivityTracker {
     sessionId: string,
     ref: SessionBucket | undefined,
     liveRecords: ReadonlyArray<PageRecord>,
-    builtinHost: BuiltinBrowserHostLike | undefined,
+    driver: PageDriver,
     ledger: PageLedger,
   ): BrowserSessionTabSummary[] {
-    const builtinTargets = builtinHost
-      ? builtinHost.agentListTabs(sessionId, { includeFrozen: true })
-      : [];
+    const builtinTargets = driver.listTabs(sessionId, { includeFrozen: true });
     const targetByKey = new Map<string, BuiltinAgentTabTarget>();
     for (const target of builtinTargets) {
       targetByKey.set(`${target.epoch}:${target.tabId}`, target);
@@ -311,7 +308,7 @@ export class BrowserActivityTracker {
 
       // builtin 下过滤掉用户自己打开且 Agent 未占用的旁观页签，只保留 Agent 页或当前动作绑定页。
       if (
-        builtinHost &&
+        driver.isBuiltin &&
         rec.origin === "builtin" &&
         !isActive &&
         !rec.ownsPage &&
@@ -334,7 +331,7 @@ export class BrowserActivityTracker {
         targetMeta?.owner ??
         (rec.origin === "builtin" ? (rec.ownsPage ? "agent" : "user") : undefined);
       const canRevealMatch =
-        Boolean(builtinHost) &&
+        driver.isBuiltin &&
         rec.origin === "builtin" &&
         (Boolean(targetMeta) || (rec.owner === sessionId && isActive && builtinTargets.length > 0));
 
@@ -373,13 +370,13 @@ export class BrowserActivityTracker {
           ...(url ? { url } : {}),
           active: true,
           ...(tabOwner ? { tabOwner } : {}),
-          canReveal: Boolean(builtinHost && targetMeta),
+          canReveal: Boolean(driver.isBuiltin && targetMeta),
         });
       }
     }
 
     // builtin 跨进程导航或冻结期间，活页可能短暂 release 成 dormant；保留未重复且宿主仍暴露的页签。
-    if (builtinHost) {
+    if (driver.isBuiltin) {
       for (const dormant of ledger.dormantRecords()) {
         if (dormant.owner !== sessionId) continue;
         const bKey = `${dormant.key.epoch}:${dormant.key.tabId}`;
@@ -455,10 +452,11 @@ export function revealBuiltinSessionPage(
   hostSessionId?: string,
 ): BrowserRevealResult {
   if (!sessionId) return { ok: false, reason: "unavailable" };
-  if (!isBuiltinHost(host)) return { ok: false, reason: "unsupported" };
+  const driver = resolvePageDriver(host);
+  if (!driver.isBuiltin) return { ok: false, reason: "unsupported" };
 
   const ref = pages.get(sessionId);
-  const targets = host.agentListTabs(sessionId, { includeFrozen: true });
+  const targets = driver.listTabs(sessionId, { includeFrozen: true });
   let targetPageId = expectedPageId?.trim() || undefined;
 
   if (!targetPageId) {
@@ -495,7 +493,7 @@ export function revealBuiltinSessionPage(
   }
 
   if (!matchedTab) return { ok: false, reason: "stale" };
-  const activated = host.agentActivateTab?.(sessionId, matchedTab.tabId);
+  const activated = driver.activateTab(sessionId, matchedTab.tabId);
   if (!activated?.ok) return { ok: false, reason: "unavailable" };
 
   return {

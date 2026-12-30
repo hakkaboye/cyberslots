@@ -2,7 +2,8 @@
  * get_capabilities —— 在执行前暴露当前宿主、配额与审批策略，避免到调用时才发现硬阻断。
  */
 import type { PermissionMode } from "@shared/types";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import { textResult, type PageToolResult } from "./toolResult";
 export { GET_CAPABILITIES_TOOL_DEF } from "./toolDefs";
 
@@ -23,12 +24,13 @@ export interface CapabilitiesToolInput {
 
 export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolResult {
   const { host, browserUse } = input;
-  const builtin = isBuiltinHost(host);
+  const driver = resolvePageDriver(host);
+  const builtin = driver.isBuiltin;
   const devtoolsEnabled = browserUse.devtoolsReadPolicy !== "off";
-  const downloadsAvailable = builtin && typeof host.agentDownloadSnapshot === "function" && typeof host.agentDownloadVerify === "function";
+  const downloadsAvailable = driver.hasDownloadsCapability();
   return textResult(JSON.stringify({
     ok: true,
-    hostMode: host.mode,
+    hostMode: driver.mode,
     multiTab: builtin ? browserUse.agentTabs === true : input.appTakeover !== true,
     permissionMode: input.permissionMode ?? "default",
     planMode: input.planMode === true,
@@ -36,7 +38,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
     devtoolsReadPolicy: browserUse.devtoolsReadPolicy ?? "ask",
     devtoolsWhitelist: browserUse.devtoolsWhitelist ?? [],
     navWhitelist: browserUse.navWhitelist ?? [],
-    tabQuota: builtin ? (host.agentTabQuota?.(input.sessionId) ?? null) : null,
+    tabQuota: driver.tabQuota(input.sessionId) ?? null,
     capabilities: {
       networkMetadata: devtoolsEnabled,
       networkResponseShape: devtoolsEnabled,
@@ -44,7 +46,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
       downloads: downloadsAvailable,
       historyInitScript: true,
       pageIdDirectTarget: true,
-      sessionCertificateTrust: builtin,
+      sessionCertificateTrust: driver.supportsSessionCertTrust,
     },
     actions: [
       {

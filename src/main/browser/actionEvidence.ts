@@ -18,7 +18,7 @@ import {
   type EvidenceGapReason,
 } from "./actionDeltaHeader";
 import type { BrowserHostLike } from "./hostTypes";
-import { isBuiltinHost } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import type { SessionBucket } from "./sessionBucket";
 import type { PwDebugCollector } from "./pwDebugCollector";
 
@@ -196,11 +196,13 @@ export class ActionEvidenceTracker {
   ): ActiveEvidenceHandle | undefined {
     let proj: WebEvidenceProjection | undefined;
     let builtinKey: BuiltinEvidenceKey | undefined;
-    if (isBuiltinHost(host)) {
+    const driver = resolvePageDriver(host);
+    if (driver.isBuiltin) {
       const meta = ref.builtinPageMeta.get(page);
-      if (!meta || !host.agentEvidenceProjection) return undefined;
+      if (!meta) return undefined;
+      proj = driver.evidenceProjection(sessionId, meta.epoch, meta.tabId);
+      if (!proj) return undefined;
       builtinKey = { epoch: meta.epoch, tabId: meta.tabId };
-      proj = host.agentEvidenceProjection(sessionId, meta.epoch, meta.tabId);
     } else {
       proj = pwDebug.evidenceProjection(page);
     }
@@ -259,8 +261,9 @@ export class ActionEvidenceTracker {
     }
     let post: WebEvidenceProjection | undefined = handle.terminalProjection;
     if (!post) {
-      if (isBuiltinHost(host) && handle.baseline.builtinKey) {
-        post = host.agentEvidenceProjection?.(
+      const driver = resolvePageDriver(host);
+      if (driver.isBuiltin && handle.baseline.builtinKey) {
+        post = driver.evidenceProjection(
           handle.sessionId,
           handle.baseline.builtinKey.epoch,
           handle.baseline.builtinKey.tabId,

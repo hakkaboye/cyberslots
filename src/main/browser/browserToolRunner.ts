@@ -47,7 +47,8 @@ import {
 } from "./inputClickOptions";
 import { runClickAtTool } from "./hitTestProbe";
 import { runHoverAction } from "./hoverAction";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import type { BrowserHostLike } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import {
   runDragTool,
   runHandleDialogToolOutcome,
@@ -512,8 +513,9 @@ async function runBrowserToolBodyDispatch(
     }
     return undefined;
   };
+  const driver = resolvePageDriver(h.host);
   const outcomeSuffix = (scope: ActionScope, opts?: { skipNav?: boolean }): string =>
-    actionOutcomeSuffix(scope.outcome, isBuiltinHost(h.host), (p) => h.ledger.idOf(p), opts);
+    actionOutcomeSuffix(scope.outcome, driver.isBuiltin, (p) => h.ledger.idOf(p), opts);
   const inputHost: InputToolsHost = {
     beginActionScope: (sid, r, p, k, snap) => h.beginActionScope(sid, r, p, k, snap),
     scoped: (sid, r, s, ex, act, opts) => h.scoped(sid, r, s, ex, act, opts),
@@ -1173,7 +1175,7 @@ async function runBrowserToolBodyDispatch(
     }
     case "set_viewport": {
       const pageId = h.ledger.idOf(page);
-      const builtinMeta = isBuiltinHost(h.host) ? ref.builtinPageMeta.get(page) : undefined;
+      const builtinMeta = driver.isBuiltin ? ref.builtinPageMeta.get(page) : undefined;
       const appliedTo = builtinMeta ? (builtinMeta.owner === "agent" ? "agent" : "pinned") : "browser";
       const width = Math.max(1, Math.min(4096, Math.round(Number(args.width))));
       const height = Math.max(1, Math.min(4096, Math.round(Number(args.height))));
@@ -1252,11 +1254,9 @@ async function runBrowserToolBodyDispatch(
           ...(builtinMeta
             ? {
                 visible:
-                  (isBuiltinHost(h.host)
-                    ? h.host.agentListTabs?.(sessionId)?.find((t) => t.tabId === builtinMeta.tabId)?.visible
-                    : undefined) ??
+                  driver.listTabs(sessionId).find((t) => t.tabId === builtinMeta.tabId)?.visible ??
                   builtinMeta.visible ??
-                  (builtinMeta.active && isBuiltinHost(h.host) && h.host.agentViewReady(sessionId)),
+                  (builtinMeta.active && driver.viewReady(sessionId)),
               }
             : {}),
           ...(probed
@@ -1505,9 +1505,8 @@ async function runBrowserToolBodyDispatch(
           maxInlineChars: BUDGET.screenshotDataUrlMaxChars,
           pageIdOf: (p) => h.ledger.idOf(p),
           captureDiagnostics: (r, p) => {
-            if (!isBuiltinHost(h.host)) return undefined;
             const tabId = r.bucket.builtinPageMeta.get(p)?.tabId;
-            return tabId ? h.host.agentCaptureDiagnostics?.(sessionId, tabId) : undefined;
+            return tabId ? driver.captureDiagnostics(sessionId, tabId) : undefined;
           },
         },
         sessionId,
@@ -1534,12 +1533,11 @@ async function runBrowserToolBodyDispatch(
           encodePng: h.visualCodec?.encodePng,
           resizeImage: h.visualCodec?.resizeImage,
           captureDiagnostics: (r, p) => {
-            if (!isBuiltinHost(h.host)) return undefined;
             const tabId = r.bucket.builtinPageMeta.get(p)?.tabId;
-            return tabId ? h.host.agentCaptureDiagnostics?.(sessionId, tabId) : undefined;
+            return tabId ? driver.captureDiagnostics(sessionId, tabId) : undefined;
           },
           refreshCompositor: (r, p) => {
-            if (!isBuiltinHost(h.host)) return;
+            if (!driver.isBuiltin) return;
             const tabId = r.bucket.builtinPageMeta.get(p)?.tabId;
             if (tabId) h.invalidateBuiltinTab?.(sessionId, tabId);
           },
@@ -1641,11 +1639,10 @@ async function runBrowserToolBodyDispatch(
         );
       } catch (err) {
         if (actionTimedOut) {
-          const builtinMeta = isBuiltinHost(h.host) ? ref.builtinPageMeta.get(scope.activePage) : undefined;
-          const tabVisible =
-            builtinMeta && isBuiltinHost(h.host)
-              ? (h.host.agentListTabs?.(sessionId)?.find((t) => t.tabId === builtinMeta.tabId)?.visible ?? builtinMeta.visible)
-              : builtinMeta?.visible;
+          const builtinMeta = driver.isBuiltin ? ref.builtinPageMeta.get(scope.activePage) : undefined;
+          const tabVisible = builtinMeta
+            ? (driver.listTabs(sessionId).find((t) => t.tabId === builtinMeta.tabId)?.visible ?? builtinMeta.visible)
+            : undefined;
           const recentConsole = await h.recentConsoleSummary?.(sessionId, psOf(scope.activePage), scope.activePage, 5).catch(() => undefined);
           return textResult(
             await buildEvalTimeoutResult({
@@ -1813,16 +1810,7 @@ async function runBrowserToolBodyDispatch(
         execution.saveIsolatedRoot,
       );
     case "performance_start_trace": {
-      const host = h.host;
-      const builtinTracing =
-        isBuiltinHost(host) && host.startBuiltinTrace && host.stopBuiltinTrace && host.cancelBuiltinTrace
-          ? {
-              start: (sid: string, cats: readonly string[]) => host.startBuiltinTrace!(sid, cats),
-              stop: (sid: string, opts?: { maxEvents?: number; keepRawJson?: boolean }) =>
-                host.stopBuiltinTrace!(sid, opts),
-              cancel: (sid: string) => host.cancelBuiltinTrace!(sid),
-            }
-          : undefined;
+      const builtinTracing = driver.tracingOps();
       return runPerformanceStartTrace(
         {
           cdpSession: (r, p) => h.cdpSession(r, p),

@@ -14,7 +14,7 @@ import {
   matchesBuiltinOwnerFilter,
   parseListOwnerFilter,
 } from "./builtinTargetPlan";
-import { isBuiltinHost } from "./hostTypes";
+import { resolvePageDriver } from "./pageDriver";
 import {
   pageIdSeq,
   type PageBuiltinKey,
@@ -67,7 +67,7 @@ export async function runListPages(
 ): Promise<PageToolResult> {
   const ref = host.pages.get(sessionId);
   const ownerFilter = parseListOwnerFilter(args);
-  if (isBuiltinHost(host.host)) {
+  if (resolvePageDriver(host.host).isBuiltin) {
     // 单页模式（agentTabs=false）：恢复旧语义 —— 只列本会话活动 tab 一行，
     // 不 mount/不建页/不列出其他 tab（spec §5.3 list 纯读）。
     if (!host.settings.get().browserUse.agentTabs)
@@ -85,7 +85,8 @@ async function runBuiltinSinglePage(
   ref: SessionBucket | undefined,
   ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
-  if (!isBuiltinHost(host.host))
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin)
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const rawActive = ref?.activePage();
   const bound =
@@ -95,7 +96,7 @@ async function runBuiltinSinglePage(
       ? rawActive
       : undefined;
   const { targets: raw } = filterUnclaimedBuiltinTargets(
-    host.host.agentListTabs(sessionId, { includeFrozen: true }),
+    driver.listTabs(sessionId, { includeFrozen: true }),
     (t) => isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
   );
   const rec = bound ? host.ledger.recordOf(bound) : undefined;
@@ -117,7 +118,7 @@ async function runBuiltinSinglePage(
       ? host.ledger.ensureDormantBuiltin(sessionId, { epoch: tab.epoch, tabId: tab.tabId }, owner === "agent")
       : undefined);
   const alias = pageShortAlias(singlePageId);
-  const isVisible = tab?.visible ?? host.host.agentViewReady(sessionId);
+  const isVisible = tab?.visible ?? driver.viewReady(sessionId);
   const isActive = Boolean(!tab?.frozen && bound !== undefined);
   const list = [
     {
@@ -235,7 +236,8 @@ async function runBuiltinListPages(
   sessionId: string,
   ownerFilter: "agent" | "user" | "all",
 ): Promise<PageToolResult> {
-  if (!isBuiltinHost(host.host))
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin)
     return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const current = host.pages.get(sessionId)?.activePage();
   const byTab = new Map<
@@ -256,7 +258,7 @@ async function runBuiltinListPages(
       byTab.set(key, { id: rec.id, builtin: rec.key });
   }
   const { targets: raw } = filterUnclaimedBuiltinTargets(
-    host.host.agentListTabs(sessionId, { includeFrozen: true }),
+    driver.listTabs(sessionId, { includeFrozen: true }),
     (t) => isBuiltinTabClaimedByOther(host.ledger, host.pages, sessionId, t),
   );
   const ordered = [
@@ -264,7 +266,6 @@ async function runBuiltinListPages(
     ...raw.filter((t) => t.owner === "user"),
   ].filter((t) => matchesBuiltinOwnerFilter(t.owner, ownerFilter));
   const ref = host.pages.get(sessionId);
-  const builtinHost = host.host;
   const list = await Promise.all(
     ordered.map(async (t) => {
       const rec = byTab.get(`${t.epoch}:${t.tabId}`);
@@ -284,7 +285,7 @@ async function runBuiltinListPages(
           : undefined);
       const alias = pageShortAlias(pageId);
       const isVisible =
-        t.visible ?? (t.active && builtinHost.agentViewReady(sessionId));
+        t.visible ?? (t.active && driver.viewReady(sessionId));
       const rawUrl = live ? live.url() : t.url;
       const keepAlive = Boolean(ref?.keepAliveTabs?.has(`${t.epoch}:${t.tabId}`));
       return {
