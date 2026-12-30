@@ -29,6 +29,7 @@ import type {
 import { WEB_NARROW_VIEWPORT_PX, WEB_TAB_LIMIT_DEFAULT, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 import { sendToRenderer } from '../util/ipcSend';
 import { L } from '../i18n';
@@ -106,7 +107,34 @@ import {
   dispatchWindowOpen, displaySnapshot, ensurePartitionSession, executeWindowOpen, existingPopupRects,
   handleBeforeInputEvent, handleCertificateError, handleConsoleMessage, handleDidFailNavigation, handleDidNavigate, handleDidStartNavigation,
   isClipboardPermission, partitionFor, projectPartition, reloadActiveWebContents, syncTabNavigation, trackGuestPopup,
+  type IsolatedNewTabOptions,
 } from './webSessionPartition';
+import {
+  buildGuardedPopupTitle,
+  buildGuardedWebViewState,
+  buildIsolatedViewWebPreferences,
+  buildTabIsolationFields,
+  findTabOrGuestByWc,
+  handleWebContextTainted,
+  isActiveTabIsolatedOrTainted,
+  isPasswordPendingEntryBlocked,
+  isTabActionAllowed,
+  isTabAnnotateAllowed,
+  isTabIsolated,
+  isTabTainted,
+  isTabViewOpAllowed,
+  IsolatedPartitionLifecycleTracker,
+  markTabPreloadError,
+  redactFailLoadDescForTab,
+  redactLogUrlForTab,
+  resolveAllowedPasswordSender,
+  resolveOpenerIsolatedMeta,
+  secretContextIdForPermissionHit,
+  shouldDenyGatePermission,
+  trustableCertOfTab,
+  type WebContentsOwnerHit,
+} from './webSecretTaintGuard';
+import { type IsolatedGuestMeta } from './webBrowserTypes';
 import {
   activateTabImpl,
   destroyGroupImpl,
@@ -162,6 +190,8 @@ export class WebBrowserService {
     pushState: (g) => this.pushState(g),
     findTabByWc: (wcId) => this.bridge.findTabByWc(wcId),
     resolveGroupSessionId: (sessionId) => this.bridge.resolveGroupSessionId(sessionId),
+    sessionFor: (partition) => this.sessionFor(partition),
+    getSecretRegistry: () => this.secretRegistry,
     focusMainWindow: () => this.focusMainWindow(),
     sendPopupShortcut: (popup, evt) => sendToRenderer(popup, IPC.webShortcut, evt, { mode: 'ordered-stream' }),
   });
@@ -180,6 +210,7 @@ export class WebBrowserService {
     sendPopupChanged: (popup, snap) => sendToRenderer(popup, IPC.webBookmarksChanged, snap, { mode: 'ordered-stream' }),
     sendPopupAction: (popup, action) => sendToRenderer(popup, IPC.webPopupBookmarkAction, action, { mode: 'ordered-stream' }),
     sendPopupShortcut: (popup, evt) => sendToRenderer(popup, IPC.webShortcut, evt, { mode: 'ordered-stream' }),
+    isTabTainted: (tab) => isTabTainted(tab, this.secretRegistry),
   });
   private readonly bridge = new WebAgentBridgeHost({
     groups: this.groups,
@@ -201,14 +232,13 @@ export class WebBrowserService {
     pushState: (g) => this.pushState(g),
     send: (channel, payload) => this.sendDebugAware(channel, payload),
     sendPopupShortcut: (popup, evt) => sendToRenderer(popup, IPC.webShortcut, evt, { mode: 'ordered-stream' }),
+    getSecretRegistry: () => this.secretRegistry,
+    awaitBeforePartitionReuse: (partition) => this.partitionLifecycle.awaitBeforePartitionReuse(partition),
   });
   private readonly annotator = new WebAnnotationRecorder({
     groups: this.groups,
     activeTab: (g) => this.activeTab(g),
-    annotateSupported: (g) => {
-      const tab = this.activeTab(g);
-      return /^https?:/.test(tab.url) && !tab.dead && !tab.frozen;
-    },
+    annotateSupported: (g) => isTabAnnotateAllowed(this.activeTab(g), this.secretRegistry),
     lang: () => (this.settings.get().language === 'en' ? 'en' : 'zh'),
     theme: () => resolveMode(this.settings.get().themeMode),
     cfg: () => this.cfg(),
@@ -219,6 +249,7 @@ export class WebBrowserService {
     pushState: (g) => this.pushState(g),
     send: (channel, payload) => this.sendRecordingAware(channel, payload),
     sendPopupShortcut: (popup, evt) => sendToRenderer(popup, IPC.webShortcut, evt, { mode: 'ordered-stream' }),
+    getSecretRegistry: () => this.secretRegistry,
   });
 
   private get agentTargetsNotify(): (() => void) | null {
@@ -242,10 +273,44 @@ export class WebBrowserService {
   private settingsUnsub?: () => void;
   private screenLocked = false;
   private screenLockUnsub?: () => void;
+  private secretTaintUnsub?: () => void;
+  private readonly partitionLifecycle = new IsolatedPartitionLifecycleTracker();
   private readonly agentCertTrust = new AgentCertificateTrust();
 
-  constructor(private settings: SettingsStore, tabRestoreDir?: string | null) {
+  constructor(
+    private settings: SettingsStore,
+    tabRestoreDir?: string | null,
+    private readonly secretRegistry?: SecretContextRegistry,
+  ) {
     this.tabRestore = new WebTabRestoreStore(tabRestoreDir);
+    this.secretTaintUnsub = this.secretRegistry?.onTainted((ctxId) => {
+      handleWebContextTainted(
+        {
+          groups: this.groups,
+          activeTab: (g) => this.activeTab(g),
+          unmountOffscreen: (g, tab) => {
+            if (!tab.view) return;
+            try { tab.view.setBounds(OFF); } catch { /* ignore */ }
+            detachChildView(this.win, tab.view);
+            detachChildView(g.popup, tab.view);
+            tab.zeroMounted = false;
+          },
+          activateTab: (sid, tid) => { this.activateTab(sid, tid); },
+          settlePermPendingForContext: (cid) => {
+            if (this.permPending?.secretContextId === cid) this.settlePermPending(null, 'deny');
+          },
+          dropPendingPasswordForContext: (cid) => this.passwords.dropPendingForContext(cid),
+          purgeDownloadsForContext: (cid) => this.downloadHost.purgeContext(cid),
+          sweepRecordCrops: (tab) => this.sweepRecordCrops(tab),
+          pushState: (g) => this.pushState(g),
+          send: (ch, pl) => this.send(ch, pl),
+          sendDebugAware: (ch, pl) => this.sendDebugAware(ch, pl),
+          bumpFreezeSeq: (g) => bumpFreezeSeq(g),
+          registry: this.secretRegistry!,
+        },
+        ctxId,
+      );
+    });
     this.settingsUnsub = this.settings.onChanged?.((next, before) => {
       const prevOn = before.browser?.restoreTabs !== false;
       const nextOn = next.browser?.restoreTabs !== false;
@@ -396,7 +461,7 @@ export class WebBrowserService {
       cfg: () => this.cfg(),
       userAgent: () => this.browserUserAgent(),
       gatePermission: (wc, perm, cb, details) => this.gatePermission(wc, perm, cb, details),
-      trackDownload: (item, wc) => this.downloadHost.trackDownload(item, wc),
+      trackDownload: (item, wc, part) => this.downloadHost.trackDownload(item, wc, part),
       pushState: (g) => this.pushState(g),
       isWebContentsVisible: (wc) => this.isHitVisibleForPermission(this.groupForWebContents(wc)),
       lookupPermissionDecision: (wc, perm) => {
@@ -404,6 +469,7 @@ export class WebBrowserService {
         if (!hit || perm === 'openExternal') return undefined;
         return hit.g.permDecisions.get(`perm:${perm}`);
       },
+      secretRegistry: this.secretRegistry,
     });
   }
 
@@ -431,29 +497,26 @@ export class WebBrowserService {
     memKey: string;
     cb: (ok: boolean) => void;
     ask?: WebPermissionAsk;
+    secretContextId?: string;
     timer: NodeJS.Timeout;
   } | null = null;
 
-  /** 发起 webContents → 组路由：tab view 命中 = 普通页；popupGuests 命中 = SSO 客窗。 */
-  private groupForWebContents(wc: Electron.WebContents): { g: WebGroup; guest: boolean; tab?: WebTab; guestWin?: BrowserWindow } | null {
-    for (const g of this.groups.values()) {
-      for (const t of g.tabs) {
-        if (t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === wc.id) return { g, guest: false, tab: t };
-      }
-      for (const win of g.popupGuests) {
-        if (!win.isDestroyed() && win.webContents.id === wc.id) return { g, guest: true, guestWin: win };
-      }
-    }
-    return null;
+  /** 发起 webContents → 组路由：tab view 命中 = 普通页；popupGuests 命中 = 客窗（含隔离分区 fail-closed 兜底）。 */
+  findTabOrGuestByWc(webContentsId: number): WebContentsOwnerHit | null {
+    return findTabOrGuestByWc(this.groups.values(), webContentsId, (p) => this.sessionFor(p));
   }
 
-  /** 统一权限闸口（全权限类型）：全局策略 allow/deny 先行；后台剪贴板先于组记忆立即拦截；
-   *  组记忆（本对话×权限类型，openExternal 为本对话×协议）命中秒回；否则推送自绘确认。 */
+  private groupForWebContents(wc: Electron.WebContents): WebContentsOwnerHit | null {
+    return this.findTabOrGuestByWc(wc.id);
+  }
+
+  /** 统一权限闸口（全权限类型）：taint/隔离剪贴板最高优先（早于全局 allow）；其余按全局策略/后台剪贴板/组记忆/自绘确认分流。 */
   private async gatePermission(wc: Electron.WebContents, perm: string, cb: (ok: boolean) => void, details: unknown): Promise<void> {
+    const hit = this.groupForWebContents(wc);
+    if (shouldDenyGatePermission(wc, perm, hit, this.secretRegistry)) { cb(false); return; }
     const policy = this.cfg().permissions[perm as WebPermission] ?? 'ask';
     if (policy === 'allow') { cb(true); return; }
     if (policy === 'deny') { cb(false); return; }
-    const hit = this.groupForWebContents(wc);
     if (isClipboardPermission(perm) && !this.isHitVisibleForPermission(hit)) {
       log.info('web.perm', 'background clipboard permission denied immediately', {
         sessionId: hit?.g.sessionId,
@@ -486,9 +549,10 @@ export class WebBrowserService {
     this.settlePermPending(null, 'deny');
     const requestId = `perm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const timer = setTimeout(() => this.settlePermPending(requestId, 'deny'), 60_000);
-    this.permPending = { requestId, g, memKey, cb, timer };
+    const secretContextId = secretContextIdForPermissionHit(wc, hit);
+    this.permPending = { requestId, g, memKey, cb, secretContextId, timer };
     const appName = scheme ? await lookupProtocolName(scheme) : null;
-    // await 期间被顶替 / destroyGroup 了结：pending 已易主，不再推送。
+    // await 期间被顶替 / destroyGroup / onTainted 了结：pending 已易主，不再推送。
     if (this.permPending?.requestId !== requestId) return;
     let origin = '';
     try { origin = new URL(wc.getURL()).origin; } catch { /* 保持空串 */ }
@@ -554,42 +618,46 @@ export class WebBrowserService {
     return tab;
   }
 
-  /** 全量状态 = 活动 tab 的同名状态 + 组内 tab 摘要列表（rail 数据源）。 */
+  /** 全量状态 = 活动 tab 的同名状态 + 组内 tab 摘要列表（经污点守卫按判别联合净化）。 */
   private buildState(g: WebGroup): WebViewState {
     const tab = this.activeTab(g);
     const nav = tab.view?.webContents.navigationHistory;
     const dc = this.downloadHost.counts(g.sessionId);
-    return {
-      sessionId: g.sessionId,
-      epoch: g.epoch,
-      status: tab.status,
-      url: tab.url,
-      title: tab.title,
-      canBack: nav?.canGoBack() ?? false,
-      canForward: nav?.canGoForward() ?? false,
-      errorCode: tab.errorCode,
-      errorText: tab.errorText,
-      certError: tab.certError,
-      annotating: tab.annotating,
-      annotationCount: g.annotations?.length ?? 0,
-      recording: this.annotator.recordingState(tab),
-      consoleErrorCount: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length,
-      netErrorCount: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length,
-      downloadActive: dc.active,
-      downloadUnread: dc.unread,
-      downloadFailed: dc.failed,
-      narrowViewport: g.narrowViewport,
-      viewportPreset: g.viewportPreset,
-      visible: g.visible,
-      popped: g.popped,
-      ownership: tab.ownership,
-      annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
-      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, keepAlive: t.keepAlive, owner: t.owner, sessionId: t.sessionId })),
-      activeTabId: g.activeTabId,
-      tabLimit: this.tabLimit(),
-      devtoolsOpen: tab.devtoolsOpen,
-      devtoolsMode: this.cfg().devtoolsMode,
-    };
+    return buildGuardedWebViewState(
+      g,
+      tab,
+      {
+        sessionId: g.sessionId,
+        epoch: g.epoch,
+        status: tab.status,
+        url: tab.url,
+        title: tab.title,
+        canBack: nav?.canGoBack() ?? false,
+        canForward: nav?.canGoForward() ?? false,
+        errorCode: tab.errorCode,
+        errorText: tab.errorText,
+        certError: tab.certError,
+        annotating: tab.annotating,
+        annotationCount: g.annotations?.length ?? 0,
+        recording: this.annotator.recordingState(tab),
+        consoleErrorCount: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length,
+        netErrorCount: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length,
+        downloadActive: dc.active,
+        downloadUnread: dc.unread,
+        downloadFailed: dc.failed,
+        narrowViewport: g.narrowViewport,
+        viewportPreset: g.viewportPreset,
+        visible: g.visible,
+        popped: g.popped,
+        ownership: tab.ownership,
+        annotateSupported: isTabAnnotateAllowed(tab, this.secretRegistry),
+        activeTabId: g.activeTabId,
+        tabLimit: this.tabLimit(),
+        devtoolsOpen: tab.devtoolsOpen,
+        devtoolsMode: this.cfg().devtoolsMode,
+      },
+      this.secretRegistry,
+    );
   }
 
   private pushState(g: WebGroup): void {
@@ -634,15 +702,7 @@ export class WebBrowserService {
    * 无论如何都不会再出现「两个窗口同名」的裸品牌串。
    */
   private popupTitle(g: WebGroup, tab: WebTab): string {
-    const parts: string[] = [];
-    const session = (g.sessionTitle ?? '').split(' · ')[0]?.trim() ?? '';
-    if (session) parts.push(session);
-    const page = tab.title.trim();
-    if (page && page !== session) parts.push(page);
-    else if (!page && tab.url) {
-      try { parts.push(new URL(tab.url).host); } catch { /* about:blank 等非 URL：跳过 */ }
-    }
-    return parts.join(' · ') || 'CyberSlots Browser';
+    return buildGuardedPopupTitle(g, tab, this.secretRegistry);
   }
 
   private pushOff(sessionId: string): void {
@@ -698,22 +758,11 @@ export class WebBrowserService {
    *  Electron debugger 命令队列。 */
   private buildView(g: WebGroup, tab: WebTab, initDebugger = true): WebContentsView {
     const view = new WebContentsView({
-      webPreferences: {
-        session: this.sessionFor(tab.partitionOverride ?? g.partition),
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-        spellcheck: false,
-        backgroundThrottling: true,
-        // 禁止导航/重定向/预热 loadURL 自动把 OS/输入框焦点抢进子视图（打断用户打字）；
-        // 已获焦页签自身（含跨域）导航仍保留焦点与 autofocus，window.open('new-tab') 由 openerActive 显式接力。
-        focusOnNavigation: false,
-        // 密码管理器（V2）独立 preload 通道：只做表单字段捕获/填充，不读页面内容。
-        // external 站点同样生效（企业 SSO 多在 external）——与批注的「external
-        // 收紧」（仅框选截图）不冲突：那是内容采集，本通道只碰 input 值。
-        // 沙箱渲染进程不支持 ESM preload，故用 CJS 产物（electron.vite.config 双格式输出）。
-        preload: join(import.meta.dirname, '../preload/webview.cjs'),
-      },
+      webPreferences: buildIsolatedViewWebPreferences(
+        this.sessionFor(tab.partitionOverride ?? g.partition),
+        import.meta.dirname,
+        isTabIsolated(tab),
+      ),
     });
     // 每次 buildView 都是全新 WebContentsView（全新 webContents）：旧滚动条样式 key
     // 的宿主已不存在（removeInsertedCSS 只会白失败），先清字段防重建后误用。
@@ -768,7 +817,19 @@ export class WebBrowserService {
       settlePermPendingIfGroup: (g) => {
         if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
       },
+      secretRegistry: this.secretRegistry,
+      tryClearAndReleasePartition: (part) => this.tryClearAndReleasePartition(part),
+      collectGroupIsolatedPartitions: (g) => this.partitionLifecycle.collectGroupIsolatedPartitions(g),
     };
+  }
+
+  private tryClearAndReleasePartition(partition: string): Promise<boolean> {
+    return this.partitionLifecycle.tryClearAndReleasePartition({
+      partition,
+      groups: this.groups.values(),
+      clearData: (p) => clearPartitionData(this.sessionFor(p), false),
+      registry: this.secretRegistry,
+    });
   }
 
   private warmUpCapture(g: WebGroup, tab: WebTab): Promise<void> {
@@ -794,7 +855,7 @@ export class WebBrowserService {
     tab.pendingUrl = target;
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
-    log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target: redactUrlForTool(target) });
+    log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target: redactLogUrlForTab(tab, target, this.secretRegistry) });
     const seq = ++tab.navSeq;
     void (async () => {
       // 采集闸门：view 刚建 / 冻结重建后 Network 域尚未 enable，先预热再导航。
@@ -815,7 +876,7 @@ export class WebBrowserService {
           void this.ensureDebugger(g, tab).catch(() => undefined);
         })
         .catch((err: unknown) => {
-          log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target: redactUrlForTool(target) }, err);
+          log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target: redactLogUrlForTab(tab, target, this.secretRegistry) }, err);
         });
     })();
   }
@@ -827,13 +888,17 @@ export class WebBrowserService {
   }
 
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
-  private newTab(g: WebGroup, url: string, manualInput = false): WebTab | null {
+  private newTab(g: WebGroup, url: string, manualInput = false, isolatedOpts?: IsolatedNewTabOptions): WebTab | null {
     if (g.tabs.length >= this.tabLimit()) {
       log.warn('web.tab', 'tab limit reached', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
       return null;
     }
+    this.partitionLifecycle.bumpPartitionGen(isolatedOpts?.partitionOverride);
     const tab: WebTab = {
-        id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, keepAlive: true, zeroMounted: false,
+      id: `tab-${++g.tabSeq}`,
+      owner: isolatedOpts ? isolatedOpts.owner : 'user',
+      sessionId: isolatedOpts ? isolatedOpts.callerSessionId : g.sessionId,
+      view: null, frozen: false, keepAlive: true, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
       recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
@@ -848,12 +913,19 @@ export class WebBrowserService {
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: false, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),
+      ...(isolatedOpts ? buildTabIsolationFields(isolatedOpts) : {}),
     };
     g.tabs.push(tab);
     tab.view = this.buildView(g, tab, !!url);
-    log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url: redactUrlForTool(url) });
-    this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
-    if (url) this.loadTabUrl(g, tab, url, manualInput);
+    log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url: redactLogUrlForTab(tab, url, this.secretRegistry) });
+    if (isolatedOpts?.activate === false) {
+      this.bridge.agentMountZeroBounds(g.sessionId, tab.id);
+      if (url) this.loadTabUrl(g, tab, url, manualInput);
+      else this.pushState(g);
+    } else {
+      this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
+      if (url) this.loadTabUrl(g, tab, url, manualInput);
+    }
     return tab;
   }
 
@@ -910,7 +982,7 @@ export class WebBrowserService {
     }
     if (url) this.loadTabUrl(g, tab, url);
     this.pushState(g);
-    log.info('web.view', 'tab recreated after crash', { sessionId: g.sessionId, tabId: tab.id, url: redactUrlForTool(url) });
+    log.info('web.view', 'tab recreated after crash', { sessionId: g.sessionId, tabId: tab.id, url: redactLogUrlForTab(tab, url, this.secretRegistry) });
   }
 
   private wireWebContents(g: WebGroup, tab: WebTab, view: WebContentsView): void {
@@ -967,13 +1039,13 @@ export class WebBrowserService {
     wc.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
       handleDidFailNavigation(tab, isMainFrame);
       if (!isMainFrame || code === -3) return;
-      log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc });
+      log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc: redactFailLoadDescForTab(tab, desc, this.secretRegistry) });
       tab.status = 'error';
       tab.errorCode = code;
       tab.errorText = desc;
       this.pushState(g);
     });
-    wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: redactUrlForTool(wc.getURL()) }));
+    wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: redactLogUrlForTab(tab, wc.getURL(), this.secretRegistry) }));
     wc.on('dom-ready', () => {
       void this.applyLocalFileScrollbar(g, tab, wc);
       void this.annotator.ensureNotifyInjected(g, tab).catch(() => undefined);
@@ -1004,6 +1076,7 @@ export class WebBrowserService {
     });
 
     wc.on('preload-error', (_e, preloadPath, error) => {
+      markTabPreloadError(tab, this.secretRegistry);
       log.error('web.preload', 'preload failed', { sessionId: id, preloadPath }, error);
     });
 
@@ -1025,7 +1098,7 @@ export class WebBrowserService {
         blockFileNavigation: (grp, url, t) => this.blockNavigation(grp, url, t),
         executeWindowOpen: (grp, d, t, gw) => this.executeWindowOpen(grp, d, t, gw),
       }));
-    wc.on('did-create-window', (win) => this.trackGuestPopup(g, win));
+    wc.on('did-create-window', (win) => this.trackGuestPopup(g, win, resolveOpenerIsolatedMeta(g, tab)));
 
     wc.on('before-input-event', (event, input) => {
       handleBeforeInputEvent({
@@ -1035,6 +1108,7 @@ export class WebBrowserService {
         annotate: (sid, active) => this.annotate(sid, active),
         setRecord: (sid, active) => this.setRecord(sid, active),
         reload: (sid, hard) => this.reload(sid, hard),
+        secretRegistry: this.secretRegistry,
       });
     });
 
@@ -1096,13 +1170,14 @@ export class WebBrowserService {
     return executeWindowOpen({
       g, d, tab, guestWin,
       loadTabUrl: (grp, t, target) => this.loadTabUrl(grp, t, target),
-      newTab: (grp, target) => this.newTab(grp, target),
+      newTab: (grp, target, isolatedOpts) => this.newTab(grp, target, false, isolatedOpts),
       focusOpenedTab: (grp, t) => this.focusNewTabWhenCommitted(grp, t),
       sessionFor: (partition) => this.sessionFor(partition),
+      secretRegistry: this.secretRegistry,
     });
   }
 
-  private trackGuestPopup(g: WebGroup, win: BrowserWindow): void {
+  private trackGuestPopup(g: WebGroup, win: BrowserWindow, openerIso?: IsolatedGuestMeta): void {
     trackGuestPopup({
       g, win,
       activeTab: (grp) => this.activeTab(grp),
@@ -1110,6 +1185,9 @@ export class WebBrowserService {
       tabLimit: () => this.tabLimit(),
       blockFileNavigation: (grp, url) => this.blockNavigation(grp, url),
       executeWindowOpen: (grp, d, gw) => this.executeWindowOpen(grp, d, undefined, gw),
+      openerIso,
+      secretRegistry: this.secretRegistry,
+      onIsolatedGuestClosed: (part) => { void this.tryClearAndReleasePartition(part); },
     });
   }
 
@@ -1125,7 +1203,10 @@ export class WebBrowserService {
     };
   }
 
-  noteUrl(root: string, url: string, sessionId?: string): void { poolNoteUrl(root, url, sessionId); }
+  noteUrl(root: string, url: string, sessionId?: string): void {
+    if (isActiveTabIsolatedOrTainted(sessionId ? this.groups.get(sessionId) : undefined, (g) => this.activeTab(g), this.secretRegistry)) return;
+    poolNoteUrl(root, url, sessionId);
+  }
 
   async open(sessionId: string, url: string, root: string): Promise<WebTabOpenResult> {
     const existing = this.groups.get(sessionId);
@@ -1200,7 +1281,7 @@ export class WebBrowserService {
       return { ok: true, sessionId, epoch: createdGroup.epoch, tabId: createdGroup.activeTabId };
     }
     const tab = this.activeTab(g);
-    if (tab.dead) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
+    if (!isTabActionAllowed(tab, this.secretRegistry)) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
     if (tab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), g, tab);
     this.loadTabUrl(g, tab, url, true);
     if (g.popped && (!g.popup || g.popup.isDestroyed() || g.popup.isMinimized() || !g.popup.isVisible() || !g.popup.isFocused())) {
@@ -1213,7 +1294,7 @@ export class WebBrowserService {
     const g = this.groups.get(sessionId);
     if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
-    const nav = tab.view?.webContents.navigationHistory;
+    const nav = isTabActionAllowed(tab, this.secretRegistry) ? tab.view?.webContents.navigationHistory : undefined;
     if (nav?.canGoBack()) {
       tab.pendingUrl = undefined;
       nav.goBack();
@@ -1226,7 +1307,7 @@ export class WebBrowserService {
     const g = this.groups.get(sessionId);
     if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
-    const nav = tab.view?.webContents.navigationHistory;
+    const nav = isTabActionAllowed(tab, this.secretRegistry) ? tab.view?.webContents.navigationHistory : undefined;
     if (nav?.canGoForward()) {
       tab.pendingUrl = undefined;
       nav.goForward();
@@ -1239,6 +1320,7 @@ export class WebBrowserService {
     const g = this.groups.get(sessionId);
     if (!g) return { ok: false, sessionId, reason: 'missing' };
     const tab = this.activeTab(g);
+    if (isTabTainted(tab, this.secretRegistry)) return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
     if (tab.dead) {
       this.recreateTab(g, tab);
       return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
@@ -1268,6 +1350,24 @@ export class WebBrowserService {
   /** 依据页面/客窗 sender webContents 反查归属会话 id（防密码/权限请求伪造跨会话身份）。 */
   sessionIdForWebContents(wc: WebContents): string | undefined {
     return this.groupForWebContents(wc)?.g.sessionId;
+  }
+
+  /** 密码 IPC 发送方统一纵深鉴权：放行普通用户页/普通 SSO 客窗，硬拒隔离/tainted/未知 sender。 */
+  resolvePasswordSender(sender: WebContents): { sessionId: string; tabId?: string; secretContextId?: string } | null {
+    return resolveAllowedPasswordSender(
+      this.groups.values(),
+      sender,
+      (p) => this.sessionFor(p),
+      this.secretRegistry,
+    );
+  }
+
+  isPasswordPendingBlocked(requestId?: string): boolean {
+    return isPasswordPendingEntryBlocked(
+      this.passwords.pendingContextInfo(requestId),
+      this.groups,
+      this.secretRegistry,
+    );
   }
 
   private destroyGroup(g: WebGroup, opts?: { preserveLastFailure?: boolean }): void {
@@ -1323,7 +1423,7 @@ export class WebBrowserService {
     if (g.popped) return; // 弹出中：view 挂在 popup 窗口，dock 布局同步不适用
     const tab = this.activeTab(g);
     const r = resolveLiveDockDipRect(this.win, rect, this.mainZoom());
-    if (!rect || !r) {
+    if (!rect || !r || isTabTainted(tab, this.secretRegistry)) {
       this.clearAndHideDocked(g, true);
       return;
     }
@@ -1380,7 +1480,7 @@ export class WebBrowserService {
   popToggle(sessionId: string, title?: string, root = ''): void {
     const g = this.ensureGroup(sessionId, root);
     const tab = this.activeTab(g);
-    if (tab.dead) return;
+    if (!isTabActionAllowed(tab, this.secretRegistry)) return;
     if (!g.popped && tab.frozen) this.activateTab(sessionId, tab.id);
     if (g.popped) this.popIn(g);
     else this.popOut(g, title);
@@ -1592,13 +1692,14 @@ export class WebBrowserService {
       win: this.win,
       activeTab: (g) => this.activeTab(g),
       hideView: () => this.setBounds(sessionId, null),
+      secretRegistry: this.secretRegistry,
     });
   }
 
   private popOut(g: WebGroup, title?: string): void {
     const tab = this.activeTab(g);
+    if (g.popped || !isTabViewOpAllowed(tab, this.secretRegistry) || !this.win || this.win.isDestroyed()) return;
     const view = tab.view;
-    if (g.popped || !view || !this.win || this.win.isDestroyed()) return;
     bumpFreezeSeq(g);
     // 新弹出的窗口不得继承上一次弹出期间的权限浮层隐藏态与停靠让位。
     g.popupOverlayReasons?.clear();
@@ -1868,7 +1969,8 @@ export class WebBrowserService {
   findInPage(sessionId: string, text: string, findNext = false): void {
     const g = this.groups.get(sessionId);
     if (!g) return;
-    const wc = this.activeTab(g).view?.webContents;
+    const tab = this.activeTab(g);
+    const wc = isTabViewOpAllowed(tab, this.secretRegistry) ? tab.view?.webContents : undefined;
     if (!wc) return;
     if (!text.trim()) {
       wc.stopFindInPage('clearSelection');
@@ -1886,7 +1988,7 @@ export class WebBrowserService {
   toggleDevtools(sessionId: string, root = ''): void {
     const g = this.ensureGroup(sessionId, root);
     const tab = this.activeTab(g);
-    const wc = tab.view?.webContents;
+    const wc = isTabViewOpAllowed(tab, this.secretRegistry) ? tab.view?.webContents : undefined;
     if (!wc) return;
     if (wc.isDevToolsOpened()) { wc.closeDevTools(); tab.devtoolsOpen = false; }
     else {
@@ -1906,7 +2008,7 @@ export class WebBrowserService {
       this.settings.set({ browser: { ...this.cfg(), devtoolsMode: mode } });
     }
     const tab = this.activeTab(g);
-    const wc = tab.view?.webContents;
+    const wc = isTabViewOpAllowed(tab, this.secretRegistry) ? tab.view?.webContents : undefined;
     if (wc?.isDevToolsOpened()) {
       wc.closeDevTools();
       wc.openDevTools({ mode });
@@ -1935,6 +2037,7 @@ export class WebBrowserService {
    * 嵌入 = 主窗，弹出 = popup）。
    */
   private showWebContextMenu(g: WebGroup, tab: WebTab, wc: WebContents, params: ContextMenuParams): void {
+    if (isTabTainted(tab, this.secretRegistry)) return;
     const entries = buildWebContextMenuEntries({
       linkURL: params.linkURL,
       mediaType: params.mediaType === 'image' || params.mediaType === 'audio' || params.mediaType === 'video'
@@ -1985,7 +2088,7 @@ export class WebBrowserService {
     // uncaughtException 吞成一条日志 = 用户侧「点了没反应」），或在已注销的组上
     // newTab 建出无人挂载、永不回收的孤儿 view。只判 wc.isDestroyed() 不够：
     // 组已注销时 wc 往往还活着，故必须同时比对注册表与 tab 当前 view。
-    if (wc.isDestroyed() || this.groups.get(g.sessionId) !== g || !g.tabs.includes(tab)) return;
+    if (wc.isDestroyed() || this.groups.get(g.sessionId) !== g || !g.tabs.includes(tab) || isTabTainted(tab, this.secretRegistry)) return;
     if (tab.view?.webContents !== wc) return;
     executeWebContextMenuAction(action, wc, params, {
       openNewTab: (url) => { this.newTab(g, url); },
@@ -2009,13 +2112,14 @@ export class WebBrowserService {
     return this.agentCertTrust.trust(this.groups.get(this.bridge.resolveGroupSessionId(sessionId)), sessionId, origin, fingerprint, identity);
   }
 
-  /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载 */
+  /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载（隔离/tainted 页签出生即硬拒写全局信任库）。 */
   trustCert(sessionId: string): void {
     const g = this.groups.get(sessionId);
     if (!g) return;
     const tab = this.activeTab(g);
-    if (!tab.certError) return;
-    const list = [...(this.cfg().trustedCerts ?? []), tab.certError];
+    const cert = trustableCertOfTab(tab, this.secretRegistry);
+    if (!cert) return;
+    const list = [...(this.cfg().trustedCerts ?? []), cert];
     this.settings.set({ browser: { ...this.cfg(), trustedCerts: list } });
     tab.certError = undefined;
     tab.status = 'loading';
@@ -2197,15 +2301,15 @@ export class WebBrowserService {
     const g = this.groups.get(sessionId);
     if (!g) return null;
     const tab = resolveTargetRecordTab(g.tabs, this.activeTab(g), tabId, g.epoch, epoch);
-    if (!tab || tab.dead || !tab.view) return null;
-    const b = tab.view.getBounds();
+    if (!isTabViewOpAllowed(tab, this.secretRegistry)) return null;
+    const b = tab!.view!.getBounds();
     return {
-      url: tab.url,
-      title: tab.title,
-      ownership: tab.ownership,
+      url: tab!.url,
+      title: tab!.title,
+      ownership: tab!.ownership,
       viewport: { width: b.width, height: b.height },
-      consoleErrors: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq),
-      netErrors: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq),
+      consoleErrors: currentDocumentErrorTexts(tab!.consoleErrorEntries, tab!.consoleErrors, tab!.debugDocumentSeq),
+      netErrors: currentDocumentErrorTexts(tab!.netErrorEntries, tab!.netErrors, tab!.debugDocumentSeq),
     };
   }
 
@@ -2300,6 +2404,7 @@ export class WebBrowserService {
   agentLastKnownViewport(sessionId: string): ReturnType<WebAgentBridgeHost['agentLastKnownViewport']> { return this.bridge.agentLastKnownViewport(sessionId); }
   agentEnsureActiveTab(sessionId: string, root: string): ReturnType<WebAgentBridgeHost['agentEnsureActiveTab']> { return this.bridge.agentEnsureActiveTab(sessionId, root); }
   agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>, targetSessionId?: string): Promise<unknown> { return this.bridge.agentCdpSend(webContentsId, method, params, targetSessionId); }
+  agentIsDebuggerAttached(webContentsId: number): boolean { return this.bridge.agentIsDebuggerAttached(webContentsId); }
   agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void { return this.bridge.agentCdpOn(webContentsId, cb); }
   agentGetExecutionContexts(webContentsId: number, targetSessionId?: string): ReturnType<WebAgentBridgeHost['agentGetExecutionContexts']> { return this.bridge.agentGetExecutionContexts(webContentsId, targetSessionId); }
   agentListOopifTargets(webContentsId: number): ReturnType<WebAgentBridgeHost['agentListOopifTargets']> { return this.bridge.agentListOopifTargets(webContentsId); }
@@ -2439,6 +2544,8 @@ export class WebBrowserService {
     this.relay.dispose();
     this.settingsUnsub?.();
     this.settingsUnsub = undefined;
+    this.secretTaintUnsub?.();
+    this.secretTaintUnsub = undefined;
     try { this.screenLockUnsub?.(); } catch { /* noop */ }
     this.screenLockUnsub = undefined;
     this.passwords.dispose();

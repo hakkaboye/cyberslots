@@ -1,0 +1,914 @@
+/**
+ * webSecretTaintGuard —— Wave 4 Step 4.1d 内置浏览器宿主层（WebBrowserService /
+ * webSessionPartition / webDownloadHost / webAgentBridgeHost / webAnnotationRecorder /
+ * webTabLifecycle / webBookmarkHost / webBrowserIpc）的独立污点守卫与出生期硬隔离叶子模块。
+ *
+ * 架构红线（守 check-deps D7/D8/D17 与 arch-budget-guard 400 分支上限）：
+ * - 零循环依赖：不导入 `webSessionPartition.ts` / `WebBrowserService.ts` / `src/main/browser/*`，
+ *   跨层状态唯一经 D17 叶子 `src/main/infra/secretContextRegistry.ts` 共享；
+ * - 承接 `WebBrowserService.ts`（396/400）与 `webAgentBridgeHost.ts`（392/400）全部新增污点判定与
+ *   部分既有辅助函数，保证上述热文件净分支零增长甚至下降。
+ */
+
+import type { BrowserWindow } from 'electron';
+import { join } from 'node:path';
+
+import { IPC } from '@shared/ipc';
+import type {
+  WebTabInfo,
+  WebTabInfoNormal,
+  WebViewState,
+  WebViewStateNormal,
+  WebViewStateTainted,
+} from '@shared/webBrowser';
+
+import {
+  formatBuiltinIsolatedPartition,
+  formatBuiltinSecretContextId,
+  isIsolatedAgentPartition,
+  type SecretContextRegistry,
+} from '../infra/secretContextRegistry';
+import { log } from '../log/logger';
+import { redactUrlForTool } from '../util/urlRedact';
+import { clearNetBuffers } from './netCapture';
+import { resetRecordState } from './recordArtifacts';
+import { noteRecordSignal } from './recordEvidence';
+import { OFF, type IsolatedGuestMeta, type WebGroup, type WebTab } from './webBrowserTypes';
+
+// ---------------------------------------------------------------------------
+// 1. 隔离分区会话索引 & 上下文身份推导
+// ---------------------------------------------------------------------------
+
+/** Electron.Session -> 隔离 partition 名（仅登记 `iso-agent-*` 非持久分区，O(1) 反查防未知 wc 绕过）。 */
+const isolatedSessionPartitions = new WeakMap<Electron.Session, string>();
+
+export function registerIsolatedSession(ses: Electron.Session, partition: string): void {
+  if (isIsolatedAgentPartition(partition)) {
+    isolatedSessionPartitions.set(ses, partition);
+  }
+}
+
+export function partitionOfIsolatedSession(ses: Electron.Session | undefined | null): string | undefined {
+  if (!ses) return undefined;
+  return isolatedSessionPartitions.get(ses);
+}
+
+export function isClipboardPermissionName(perm: string): boolean {
+  return (
+    perm === 'clipboard-read' ||
+    perm === 'clipboard-sanitized-write' ||
+    perm === 'deprecated-sync-clipboard-read'
+  );
+}
+
+export function secretContextIdOfTab(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride'> | undefined | null,
+): string | undefined {
+  if (!tab) return undefined;
+  if (tab.secretContextId) return tab.secretContextId;
+  if (tab.partitionOverride && isIsolatedAgentPartition(tab.partitionOverride)) {
+    return formatBuiltinSecretContextId(tab.partitionOverride);
+  }
+  return undefined;
+}
+
+export function isTabIsolated(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride'> | undefined | null,
+): boolean {
+  return Boolean(tab && (tab.partitionOverride || tab.secretContextId));
+}
+
+export function isTabTainted(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride'> | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  const ctxId = secretContextIdOfTab(tab);
+  return Boolean(ctxId && registry?.isContextTainted(ctxId));
+}
+
+export function isPartitionTainted(
+  partition: string | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (!partition || !isIsolatedAgentPartition(partition) || !registry) return false;
+  return registry.isContextTainted(formatBuiltinSecretContextId(partition));
+}
+
+export function isTabReadStillClean(
+  tab: Pick<WebTab, 'secretContextId' | 'partitionOverride'> | undefined | null,
+  genBefore: number,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (isTabTainted(tab, registry)) return false;
+  if (registry && registry.taintedGeneration() !== genBefore) return false;
+  return true;
+}
+
+export function resolveIsolatedPartitionSpec(
+  sessionId: string,
+  isolatedContext: boolean | string | undefined,
+  nextSeq: () => number,
+): { partitionOverride?: string; ephemeralPartition: boolean; secretContextId?: string } {
+  if (typeof isolatedContext === 'string' && isolatedContext.trim()) {
+    const partitionOverride = formatBuiltinIsolatedPartition(sessionId, { kind: 'named', name: isolatedContext.trim() });
+    return {
+      partitionOverride,
+      ephemeralPartition: false,
+      secretContextId: formatBuiltinSecretContextId(partitionOverride),
+    };
+  }
+  if (isolatedContext === true) {
+    const partitionOverride = formatBuiltinIsolatedPartition(sessionId, { kind: 'ephemeral', seq: nextSeq() });
+    return {
+      partitionOverride,
+      ephemeralPartition: true,
+      secretContextId: formatBuiltinSecretContextId(partitionOverride),
+    };
+  }
+  return { ephemeralPartition: false };
+}
+
+export function resolveOpenerIsolatedMeta(
+  _g: WebGroup,
+  tab?: WebTab,
+  guestWin?: BrowserWindow,
+): IsolatedGuestMeta | undefined {
+  if (tab) {
+    if (!tab.partitionOverride && !tab.secretContextId) return undefined;
+    const partitionOverride = tab.partitionOverride ?? '';
+    const secretContextId =
+      secretContextIdOfTab(tab) ?? (partitionOverride ? formatBuiltinSecretContextId(partitionOverride) : '');
+    if (!partitionOverride || !secretContextId) return undefined;
+    return {
+      secretContextId,
+      partitionOverride,
+      ephemeralPartition: tab.ephemeralPartition === true,
+      callerSessionId: tab.sessionId,
+    };
+  }
+  if (guestWin) {
+    return _g.popupGuestMeta?.get(guestWin);
+  }
+  return undefined;
+}
+
+// ---------------------------------------------------------------------------
+// 2. 统一 WebContents 归属解析器（覆盖 tab + popupGuest + 缺表会话比对 fail-closed）
+// ---------------------------------------------------------------------------
+
+export interface WebContentsOwnerHit {
+  g: WebGroup;
+  guest: boolean;
+  tab?: WebTab;
+  guestWin?: BrowserWindow;
+  guestMeta?: IsolatedGuestMeta;
+  isolated: boolean;
+  secretContextId?: string;
+}
+
+export function findTabOrGuestByWc(
+  groups: Iterable<WebGroup>,
+  webContentsId: number,
+  sessionFor?: (partition: string) => Electron.Session,
+): WebContentsOwnerHit | null {
+  for (const g of groups) {
+    for (const t of g.tabs) {
+      if (t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId) {
+        return {
+          g,
+          guest: false,
+          tab: t,
+          isolated: isTabIsolated(t),
+          secretContextId: secretContextIdOfTab(t),
+        };
+      }
+    }
+    for (const win of g.popupGuests) {
+      if (!win.isDestroyed() && win.webContents.id === webContentsId) {
+        const guestMeta = g.popupGuestMeta?.get(win);
+        if (guestMeta) {
+          return {
+            g,
+            guest: true,
+            guestWin: win,
+            guestMeta,
+            isolated: true,
+            secretContextId: guestMeta.secretContextId,
+          };
+        }
+        // 纵深兜底：命中 popupGuests 但缺 popupGuestMeta 时比对 session 是否偏离组默认分区
+        let isolated = false;
+        let secretContextId: string | undefined;
+        try {
+          const ses = win.webContents.session;
+          const isoPart = partitionOfIsolatedSession(ses);
+          if (isoPart) {
+            isolated = true;
+            secretContextId = formatBuiltinSecretContextId(isoPart);
+          } else if (sessionFor && ses && ses !== sessionFor(g.partition)) {
+            isolated = true;
+          }
+        } catch {
+          isolated = true;
+        }
+        return { g, guest: true, guestWin: win, isolated, secretContextId };
+      }
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// 3. 全局跨组隔离分区清理与 releaseContext 生命周期追踪器
+// ---------------------------------------------------------------------------
+
+export class IsolatedPartitionLifecycleTracker {
+  private readonly clearingPartitions = new Map<string, Promise<boolean>>();
+  private readonly partitionGen = new Map<string, number>();
+
+  /** 复用具名隔离分区前等待在途清理并递增代次，阻断旧清理误调 releaseContext。 */
+  async awaitBeforePartitionReuse(partition: string | undefined): Promise<void> {
+    if (!partition || partition.startsWith('persist:')) return;
+    while (this.clearingPartitions.has(partition)) {
+      const pending = this.clearingPartitions.get(partition);
+      if (!pending) break;
+      await pending.catch(() => undefined);
+    }
+    this.partitionGen.set(partition, (this.partitionGen.get(partition) ?? 0) + 1);
+  }
+
+  /** 同步递增代次（供同步建页/新客窗路径防在途清理误释放）。 */
+  bumpPartitionGen(partition: string | undefined): void {
+    if (!partition || partition.startsWith('persist:')) return;
+    this.partitionGen.set(partition, (this.partitionGen.get(partition) ?? 0) + 1);
+  }
+
+  /** 全局扫描所有存活 WebGroup，确认没有任何页签或客窗仍引用该分区。 */
+  hasAnyLiveReference(groups: Iterable<WebGroup>, partition: string): boolean {
+    for (const g of groups) {
+      if (g.tabs.some((t) => t.partitionOverride === partition)) return true;
+      if (g.popupGuestMeta) {
+        for (const meta of g.popupGuestMeta.values()) {
+          if (meta.partitionOverride === partition) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /** 收集单个 WebGroup 中全部非持久隔离分区（页签与客窗元数据并集）。 */
+  collectGroupIsolatedPartitions(g: WebGroup): Set<string> {
+    const out = new Set<string>();
+    for (const tab of g.tabs) {
+      if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) {
+        out.add(tab.partitionOverride);
+      }
+    }
+    if (g.popupGuestMeta) {
+      for (const meta of g.popupGuestMeta.values()) {
+        if (meta.partitionOverride && !meta.partitionOverride.startsWith('persist:')) {
+          out.add(meta.partitionOverride);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 尝试清空并释放隔离分区上下文：
+   * 1. 全局确认零存活引用；
+   * 2. 记录 `genBefore` 并 `await clearData(partition)`（reject 时绝不调用 `releaseContext`！）；
+   * 3. 清理 resolve 后全局二次复核零引用且代次未变，方调用 `registry.releaseContext(...)`。
+   */
+  tryClearAndReleasePartition(opts: {
+    partition: string;
+    groups: Iterable<WebGroup>;
+    clearData: (partition: string) => Promise<void>;
+    registry?: SecretContextRegistry;
+  }): Promise<boolean> {
+    const { partition, groups, clearData, registry } = opts;
+    if (!partition || partition.startsWith('persist:')) return Promise.resolve(false);
+    if (this.hasAnyLiveReference(groups, partition)) return Promise.resolve(false);
+    const existing = this.clearingPartitions.get(partition);
+    if (existing) return existing;
+
+    const genBefore = this.partitionGen.get(partition) ?? 0;
+    const job = (async (): Promise<boolean> => {
+      try {
+        await clearData(partition);
+      } catch (err) {
+        log.warn('web.secret', 'isolated partition clear failed; keeping secret context tainted', {
+          partitionPrefix: partition.slice(0, 12),
+        }, err);
+        return false;
+      }
+      if (this.hasAnyLiveReference(groups, partition)) return false;
+      if ((this.partitionGen.get(partition) ?? 0) !== genBefore) return false;
+      if (registry && isIsolatedAgentPartition(partition)) {
+        registry.releaseContext(formatBuiltinSecretContextId(partition));
+      }
+      return true;
+    })();
+    this.clearingPartitions.set(partition, job);
+    void job.finally(() => {
+      if (this.clearingPartitions.get(partition) === job) {
+        this.clearingPartitions.delete(partition);
+      }
+    });
+    return job;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. WebPreferences、剪贴板/快捷键拦截、权限与密码 IPC 闸门
+// ---------------------------------------------------------------------------
+
+export function buildIsolatedViewWebPreferences(
+  ses: Electron.Session,
+  preloadDir: string,
+  isolated: boolean,
+): Electron.WebPreferences {
+  return {
+    session: ses,
+    sandbox: true,
+    contextIsolation: true,
+    nodeIntegration: false,
+    ...(isolated ? { nodeIntegrationInSubFrames: true } : {}),
+    spellcheck: false,
+    backgroundThrottling: true,
+    focusOnNavigation: false,
+    preload: join(preloadDir, isolated ? '../preload/isolatedGuard.cjs' : '../preload/webview.cjs'),
+  };
+}
+
+export function buildPopupGuestWebPreferences(
+  ses: Electron.Session,
+  preloadDir: string,
+  isolated: boolean,
+): Electron.WebPreferences {
+  return {
+    session: ses,
+    sandbox: true,
+    contextIsolation: true,
+    nodeIntegration: false,
+    ...(isolated ? { nodeIntegrationInSubFrames: true } : {}),
+    focusOnNavigation: false,
+    preload: join(preloadDir, isolated ? '../preload/isolatedGuard.cjs' : '../preload/webview.cjs'),
+  };
+}
+
+/**
+ * 隔离/tainted 页签及客窗的 `before-input-event` 拦截判定：
+ * - 出生期隔离即拦截全部 OS 剪贴板复制/剪切快捷键（含非拉丁键盘物理键码 `KeyC`/`KeyX`）；
+ * - tainted 态额外抑制 DevTools / 批注 / 录制 / 书签 / 查找 / 地址栏 / 重载快捷键。
+ */
+export function isBlockedIsolatedOrTaintedInput(
+  input: Electron.Input,
+  isolated: boolean,
+  tainted: boolean,
+): boolean {
+  if (input.type !== 'keyDown') return false;
+  if (!isolated && !tainted) return false;
+  const mod = Boolean(input.control || input.meta);
+  const key = (input.key ?? '').toLowerCase();
+  const code = input.code ?? '';
+  // 剪贴板快捷键：全隔离与 tainted 一律阻断
+  if (mod && !input.alt && (key === 'c' || key === 'x' || code === 'KeyC' || code === 'KeyX')) return true;
+  if (input.control && key === 'insert') return true;
+  if (input.shift && key === 'delete') return true;
+  if (key === 'copy' || key === 'cut') return true;
+  if (!tainted) return false;
+  // tainted 态额外抑制观测/导航/工具条快捷键
+  if (key === 'f5' || key === 'f12') return true;
+  if (mod && (key === 'r' || code === 'KeyR')) return true;
+  if (mod && input.shift && (key === 'i' || key === 'a' || key === 'e' || code === 'KeyI' || code === 'KeyA' || code === 'KeyE')) {
+    return true;
+  }
+  if (mod && !input.alt && (key === 'd' || key === 'f' || key === 'l' || code === 'KeyD' || code === 'KeyF' || code === 'KeyL')) {
+    return true;
+  }
+  return false;
+}
+
+export function shouldDenyPermissionCheck(
+  partition: string,
+  perm: string,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (isPartitionTainted(partition, registry)) return true;
+  if (isIsolatedAgentPartition(partition) && isClipboardPermissionName(perm)) return true;
+  return false;
+}
+
+export function shouldDenyDevicePermission(
+  partition: string,
+  registry?: SecretContextRegistry,
+): boolean {
+  return isPartitionTainted(partition, registry);
+}
+
+/**
+ * `gatePermission` 最顶部拦截（早于全局 `policy === 'allow'`、`confirmFallbackPermission` 与日志）：
+ * - 命中 tainted 上下文一律拒绝；
+ * - 命中隔离分区剪贴板权限自出生即拒绝；
+ * - 未知 `wc` 但其 `session` 属隔离分区时 fail-closed 拒绝。
+ */
+export function shouldDenyGatePermission(
+  wc: Electron.WebContents,
+  perm: string,
+  hit: WebContentsOwnerHit | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (hit?.secretContextId && registry?.isContextTainted(hit.secretContextId)) return true;
+  if (hit?.isolated && isClipboardPermissionName(perm)) return true;
+  let ses: Electron.Session | undefined;
+  try {
+    ses = wc && !wc.isDestroyed() ? wc.session : undefined;
+  } catch {
+    ses = undefined;
+  }
+  const isoPart = partitionOfIsolatedSession(ses);
+  if (isoPart) {
+    if (isPartitionTainted(isoPart, registry)) return true;
+    if (isClipboardPermissionName(perm)) return true;
+    if (!hit) return true;
+  }
+  return false;
+}
+
+export function secretContextIdForPermissionHit(
+  wc: Electron.WebContents,
+  hit: WebContentsOwnerHit | null,
+): string | undefined {
+  if (hit?.secretContextId) return hit.secretContextId;
+  try {
+    const isoPart = wc && !wc.isDestroyed() ? partitionOfIsolatedSession(wc.session) : undefined;
+    if (isoPart) return formatBuiltinSecretContextId(isoPart);
+  } catch {
+    /* ignore */
+  }
+  return undefined;
+}
+
+/** 密码 IPC（webPasswordCapture / webPasswordFill）统一纵深鉴权：放行普通用户页与普通 SSO 客窗，硬拒隔离/tainted/未知 sender。 */
+export function resolveAllowedPasswordSender(
+  groups: Iterable<WebGroup>,
+  sender: Electron.WebContents,
+  sessionFor: (partition: string) => Electron.Session,
+  registry?: SecretContextRegistry,
+): { sessionId: string; tabId?: string; secretContextId?: string } | null {
+  if (!sender || sender.isDestroyed()) return null;
+  try {
+    if (partitionOfIsolatedSession(sender.session)) return null;
+  } catch {
+    return null;
+  }
+  const hit = findTabOrGuestByWc(groups, sender.id, sessionFor);
+  if (!hit) return null;
+  if (hit.isolated) return null;
+  if (hit.secretContextId && registry?.isContextTainted(hit.secretContextId)) return null;
+  return { sessionId: hit.g.sessionId, tabId: hit.tab?.id, secretContextId: hit.secretContextId };
+}
+
+/** 下载 `will-download` 的 `(partition, wc)` 双路 fail-closed 判定。 */
+export function resolveDownloadTaintDecision(params: {
+  wc: Electron.WebContents | undefined;
+  partition?: string;
+  groups: Iterable<WebGroup>;
+  sessionFor?: (partition: string) => Electron.Session;
+  registry?: SecretContextRegistry;
+}):
+  | { allow: false }
+  | { allow: true; hit: WebContentsOwnerHit | null; isIsolated: boolean; secretContextId?: string } {
+  const { wc, partition, groups, sessionFor, registry } = params;
+  const wcAlive = Boolean(wc && !wc.isDestroyed());
+  let sesIsoPart: string | undefined;
+  if (wcAlive) {
+    try {
+      sesIsoPart = partitionOfIsolatedSession(wc!.session);
+    } catch {
+      sesIsoPart = undefined;
+    }
+  }
+  const effectivePart = partition || sesIsoPart;
+  const hit = wcAlive ? findTabOrGuestByWc(groups, wc!.id, sessionFor) : null;
+  const isIso = Boolean(
+    hit?.isolated || (effectivePart && isIsolatedAgentPartition(effectivePart)),
+  );
+  const secretContextId =
+    hit?.secretContextId ??
+    (effectivePart && isIsolatedAgentPartition(effectivePart)
+      ? formatBuiltinSecretContextId(effectivePart)
+      : undefined);
+
+  if (secretContextId && registry?.isContextTainted(secretContextId)) {
+    return { allow: false };
+  }
+  if (isIso && (!wcAlive || !hit)) {
+    return { allow: false };
+  }
+  return { allow: true, hit, isIsolated: isIso, secretContextId };
+}
+
+// ---------------------------------------------------------------------------
+// 5. 状态投影、弹出窗标题、操作守卫与日志脱敏
+// ---------------------------------------------------------------------------
+
+export function buildGuardedWebViewState(
+  g: WebGroup,
+  tab: WebTab,
+  raw: Omit<WebViewStateNormal, 'tainted' | 'tabs'>,
+  registry?: SecretContextRegistry,
+): WebViewState {
+  const tabs: WebTabInfo[] = g.tabs.map((t): WebTabInfo => {
+    if (isTabTainted(t, registry)) {
+      return {
+        id: t.id,
+        tainted: true,
+        frozen: t.frozen,
+        keepAlive: t.keepAlive,
+        owner: t.owner,
+        sessionId: t.sessionId,
+      };
+    }
+    const normal: WebTabInfoNormal = {
+      id: t.id,
+      tainted: false,
+      title: t.title,
+      url: t.url,
+      frozen: t.frozen,
+      keepAlive: t.keepAlive,
+      owner: t.owner,
+      sessionId: t.sessionId,
+    };
+    return normal;
+  });
+
+  if (isTabTainted(tab, registry)) {
+    const taintedState: WebViewStateTainted = {
+      sessionId: raw.sessionId,
+      epoch: raw.epoch,
+      status: raw.status,
+      tainted: true,
+      canBack: false,
+      canForward: false,
+      annotating: false,
+      annotationCount: 0,
+      recording: { active: false, paused: false, stepCount: 0 },
+      consoleErrorCount: 0,
+      netErrorCount: 0,
+      downloadActive: raw.downloadActive,
+      downloadUnread: raw.downloadUnread,
+      downloadFailed: raw.downloadFailed,
+      narrowViewport: raw.narrowViewport,
+      viewportPreset: raw.viewportPreset,
+      visible: false,
+      popped: raw.popped,
+      ownership: raw.ownership,
+      annotateSupported: false,
+      tabs,
+      activeTabId: raw.activeTabId,
+      tabLimit: raw.tabLimit,
+      devtoolsOpen: false,
+      devtoolsMode: raw.devtoolsMode,
+    };
+    return taintedState;
+  }
+
+  return {
+    ...raw,
+    tainted: false,
+    tabs,
+  };
+}
+
+export function buildGuardedPopupTitle(
+  g: WebGroup,
+  tab: WebTab,
+  registry?: SecretContextRegistry,
+): string {
+  const session = (g.sessionTitle ?? '').split(' · ')[0]?.trim() ?? '';
+  if (isTabTainted(tab, registry)) {
+    return session ? `${session} · Protected tab` : 'CyberSlots Browser · Protected tab';
+  }
+  const parts: string[] = [];
+  if (session) parts.push(session);
+  const page = tab.title.trim();
+  if (page && page !== session) parts.push(page);
+  else if (!page && tab.url) {
+    try {
+      parts.push(new URL(tab.url).host);
+    } catch {
+      /* about:blank 等非 URL：跳过 */
+    }
+  }
+  return parts.join(' · ') || 'CyberSlots Browser';
+}
+
+export function canTrustCertOnTab(tab: WebTab, registry?: SecretContextRegistry): boolean {
+  return Boolean(tab.certError && !isTabIsolated(tab) && !isTabTainted(tab, registry));
+}
+
+export function trustableCertOfTab(
+  tab: WebTab,
+  registry?: SecretContextRegistry,
+): WebTab['certError'] {
+  return canTrustCertOnTab(tab, registry) ? tab.certError : undefined;
+}
+
+export function isTabActionAllowed(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return Boolean(tab && !tab.dead && !isTabTainted(tab, registry));
+}
+
+export function isTabViewOpAllowed(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): tab is WebTab & { view: NonNullable<WebTab['view']> } {
+  return Boolean(tab && !tab.dead && tab.view && !isTabTainted(tab, registry));
+}
+
+export function isTabAnnotateAllowed(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return Boolean(tab && /^https?:/.test(tab.url) && !tab.dead && !tab.frozen && !isTabTainted(tab, registry));
+}
+
+export function isActiveTabIsolatedOrTainted(
+  g: WebGroup | undefined,
+  activeTab: (g: WebGroup) => WebTab,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (!g || g.tabs.length === 0) return false;
+  const tab = activeTab(g);
+  return isTabIsolated(tab) || isTabTainted(tab, registry);
+}
+
+export function redactLogUrlForTab(
+  tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'> | undefined | null,
+  url: string,
+  registry?: SecretContextRegistry,
+): string | undefined {
+  if (isTabIsolated(tab) || isTabTainted(tab, registry)) return undefined;
+  return redactUrlForTool(url);
+}
+
+export function redactFailLoadDescForTab(
+  tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'> | undefined | null,
+  desc: string,
+  registry?: SecretContextRegistry,
+): string | undefined {
+  if (isTabIsolated(tab) || isTabTainted(tab, registry)) return undefined;
+  return desc;
+}
+
+export function markTabPreloadError(
+  tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'> | undefined | null,
+  registry?: SecretContextRegistry,
+): void {
+  const ctxId = secretContextIdOfTab(tab);
+  if (ctxId) registry?.markPreloadError(ctxId);
+}
+
+export function isRecorderTabBlocked(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return !tab || tab.dead || isTabTainted(tab, registry);
+}
+
+export function isRecorderTabViewBlocked(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return !tab || tab.dead || !tab.view || isTabTainted(tab, registry);
+}
+
+export function isNotifyTabBlocked(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): boolean {
+  return (
+    !tab ||
+    tab.dead ||
+    !tab.view ||
+    tab.view.webContents.isDestroyed() ||
+    isTabIsolated(tab) ||
+    isTabTainted(tab, registry)
+  );
+}
+
+export function isPasswordPendingEntryBlocked(
+  pending: { sessionId?: string; tabId?: string; secretContextId?: string } | undefined,
+  groups: Map<string, WebGroup>,
+  registry?: SecretContextRegistry,
+): boolean {
+  if (!pending) return false;
+  if (pending.secretContextId) return true;
+  if (pending.sessionId && pending.tabId) {
+    const tab = groups.get(pending.sessionId)?.tabs.find((t) => t.id === pending.tabId);
+    if (tab && (isTabIsolated(tab) || isTabTainted(tab, registry))) return true;
+  }
+  return false;
+}
+
+export function buildTabIsolationFields(iso: {
+  partitionOverride?: string;
+  ephemeralPartition?: boolean;
+  secretContextId?: string;
+}): Pick<WebTab, 'partitionOverride' | 'ephemeralPartition' | 'secretContextId'> {
+  return {
+    ...(iso.partitionOverride ? { partitionOverride: iso.partitionOverride } : {}),
+    ...(iso.ephemeralPartition ? { ephemeralPartition: true } : {}),
+    ...(iso.secretContextId ? { secretContextId: iso.secretContextId } : {}),
+  };
+}
+
+export function buildAgentNewTabResult(
+  targetId: string,
+  tabId: string,
+  iso: { partitionOverride?: string; secretContextId?: string },
+): { targetId: string; tabId: string; partitionOverride?: string; secretContextId?: string } {
+  return {
+    targetId,
+    tabId,
+    ...(iso.partitionOverride ? { partitionOverride: iso.partitionOverride } : {}),
+    ...(iso.secretContextId ? { secretContextId: iso.secretContextId } : {}),
+  };
+}
+
+export function noteDialogSignalIfClean(
+  tab: WebTab,
+  d: { type?: string; message?: string },
+  registry?: SecretContextRegistry,
+): void {
+  if (isTabIsolated(tab) || isTabTainted(tab, registry)) return;
+  noteRecordSignal(
+    tab,
+    'dialog',
+    String(d.type || 'dialog') + (d.message ? ' "' + String(d.message).slice(0, 60) + '"' : ''),
+  );
+}
+
+export function isTabEligibleForAgentStorage(
+  tab: WebTab | undefined | null,
+  registry?: SecretContextRegistry,
+): tab is WebTab {
+  return Boolean(tab && !tab.dead && tab.view && /^https?:/.test(tab.url) && !isTabTainted(tab, registry));
+}
+
+export function filterTabDebugSnapshot(tab: WebTab): {
+  console: WebTab['consoleLog'];
+  network: WebTab['netLog'];
+} {
+  const current = tab.debugDocumentSeq;
+  if (tab.debugPreserve) {
+    return { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) };
+  }
+  return {
+    console: tab.consoleLog.filter((entry) => entry.navigationId === current || entry.navigationId === undefined),
+    network: tab.netLog
+      .filter((entry) => entry.navigationId === current || entry.navigationId === undefined)
+      .map((e) => ({ ...e })),
+  };
+}
+
+export function canKeepRecordedStep(params: {
+  groups: Map<string, WebGroup>;
+  g: WebGroup;
+  tab: WebTab;
+  startEpoch: number;
+  startTabId: string;
+  startRecGen: number;
+  genBefore: number;
+  registry?: SecretContextRegistry;
+}): boolean {
+  const { groups, g, tab, startEpoch, startTabId, startRecGen, genBefore, registry } = params;
+  return (
+    isTabReadStillClean(tab, genBefore, registry) &&
+    groups.get(g.sessionId) === g &&
+    g.epoch === startEpoch &&
+    tab.id === startTabId &&
+    (tab.recordGeneration ?? 0) === startRecGen &&
+    g.tabs.includes(tab)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 6. `onTainted(secretContextId)` 同步清场
+// ---------------------------------------------------------------------------
+
+export interface WebTaintCleanupHost {
+  groups: Map<string, WebGroup>;
+  activeTab: (g: WebGroup) => WebTab;
+  unmountOffscreen: (g: WebGroup, tab: WebTab) => void;
+  activateTab: (sessionId: string, tabId: string) => void;
+  settlePermPendingForContext: (secretContextId: string) => void;
+  dropPendingPasswordForContext: (secretContextId: string) => void;
+  purgeDownloadsForContext: (secretContextId: string) => void;
+  sweepRecordCrops: (tab: WebTab) => void;
+  pushState: (g: WebGroup) => void;
+  send: (channel: string, payload: unknown) => void;
+  sendDebugAware: (channel: string, payload: unknown) => void;
+  bumpFreezeSeq: (g: WebGroup) => void;
+  registry: SecretContextRegistry;
+}
+
+export function handleWebContextTainted(host: WebTaintCleanupHost, secretContextId: string): void {
+  host.settlePermPendingForContext(secretContextId);
+  host.dropPendingPasswordForContext(secretContextId);
+  host.purgeDownloadsForContext(secretContextId);
+
+  for (const g of host.groups.values()) {
+    let groupTouched = false;
+    let activeTainted = false;
+
+    // 1. 销毁归属该 secretContextId 的全部隔离客窗
+    if (g.popupGuestMeta) {
+      for (const [guestWin, meta] of [...g.popupGuestMeta.entries()]) {
+        if (meta.secretContextId !== secretContextId) continue;
+        groupTouched = true;
+        g.popupGuestMeta.delete(guestWin);
+        g.popupGuests.delete(guestWin);
+        try {
+          if (!guestWin.isDestroyed()) guestWin.destroy();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    // 2. 强制离屏、关 DevTools、停录/停批注并清空全部缓冲
+    for (const tab of g.tabs) {
+      if (secretContextIdOfTab(tab) !== secretContextId) continue;
+      groupTouched = true;
+      if (tab.id === g.activeTabId) activeTainted = true;
+
+      try {
+        const wc = tab.view?.webContents;
+        if (wc && !wc.isDestroyed() && wc.isDevToolsOpened()) wc.closeDevTools();
+      } catch {
+        /* ignore */
+      }
+      tab.devtoolsOpen = false;
+      tab.annotating = false;
+      tab.recording = false;
+      tab.recordPaused = false;
+      host.sweepRecordCrops(tab);
+      resetRecordState(tab);
+
+      tab.consoleLog = [];
+      tab.consoleErrors = [];
+      tab.consoleErrorEntries = [];
+      tab.netErrors = [];
+      tab.netErrorEntries = [];
+      tab.recentConsoleFingerprints?.clear();
+      clearNetBuffers(tab);
+      tab.debugPending = { console: [], network: [] };
+      if (tab.debugFlushTimer) {
+        clearTimeout(tab.debugFlushTimer);
+        tab.debugFlushTimer = null;
+      }
+      tab.debugWatch = false;
+      tab.errorCode = undefined;
+      tab.errorText = undefined;
+      tab.certError = undefined;
+
+      host.unmountOffscreen(g, tab);
+    }
+
+    if (!groupTouched) continue;
+    host.bumpFreezeSeq(g);
+
+    if (activeTainted) {
+      g.annotations = [];
+      host.send(IPC.webAnnotationsSync, { sessionId: g.sessionId, items: [] });
+      host.sendDebugAware(IPC.webDebugEvent, {
+        sessionId: g.sessionId,
+        epoch: g.epoch,
+        tabId: g.activeTabId,
+        console: [],
+        network: [],
+      });
+      const safeTab = g.tabs.find((t) => !isTabTainted(t, host.registry));
+      if (safeTab) {
+        host.activateTab(g.sessionId, safeTab.id);
+        continue;
+      }
+      g.visible = false;
+      const active = host.activeTab(g);
+      if (active.view && !active.view.webContents.isDestroyed()) {
+        try {
+          active.view.setBounds(OFF);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    host.pushState(g);
+  }
+}

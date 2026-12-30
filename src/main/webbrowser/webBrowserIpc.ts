@@ -402,7 +402,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
       ? service.localStorageEntries(a.sessionId)
       : Promise.resolve(null));
   // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame
-  // 的 origin 与声明一致——防页面脚本伪造他站捕获、或套取他站凭据（fill 回传明文）。
+  // 的 origin 与声明一致，并经统一 findTabOrGuestByWc 拒绝任何隔离分区、tainted 或未知 sender。
   ipcMain.on(IPC.webPasswordCapture, (e, a: WebPasswordCapture) => {
     try {
       assertHarnessIpcAllowed(IPC.webPasswordCapture, [a]);
@@ -410,18 +410,29 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
       return;
     }
     if (!a || frameOriginOf(e) !== a.origin) return;
-    const sid = service.sessionIdForWebContents(e.sender);
-    if (!sid) return;
-    service.passwords.capture(a, sid);
+    const senderInfo = service.resolvePasswordSender(e.sender);
+    if (!senderInfo) return;
+    if (senderInfo.tabId || senderInfo.secretContextId) {
+      service.passwords.capture(a, senderInfo.sessionId, {
+        tabId: senderInfo.tabId,
+        secretContextId: senderInfo.secretContextId,
+      });
+    } else {
+      service.passwords.capture(a, senderInfo.sessionId);
+    }
   });
   handle(IPC.webPasswordFill, (e, a: { origin: string }) => {
     if (!a || frameOriginOf(e) !== a.origin) return null;
+    if (!service.resolvePasswordSender(e.sender)) return null;
     return service.passwords.fill(a.origin);
   });
-  // 设置页管理与确认框答复（校验发送方归属；渲染层只见 origin/username，不见密码）。
+  // 设置页管理与确认框答复（校验发送方归属 + 复核 pending 非隔离/tainted；渲染层只见 origin/username，不见密码）。
   handle(IPC.webPasswordSaveAnswer, (e, a: { requestId: string; decision: WebPasswordSaveDecision }): WebPasswordSaveResult => {
     const sid = service.passwords.pendingSessionId(a?.requestId);
     if (!assertPasswordAnswerSender(auth(), e.sender, sid, IPC.webPasswordSaveAnswer)) {
+      return { ok: false, error: 'unauthorized' };
+    }
+    if (service.isPasswordPendingBlocked(a?.requestId)) {
       return { ok: false, error: 'unauthorized' };
     }
     return service.passwords.answer(a.requestId, a.decision);

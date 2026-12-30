@@ -186,6 +186,8 @@ interface AgentDownloadReaderEnv {
   store: WebDownloadStore;
   resolveGroupSessionId: (sessionId: string) => string;
   downloadDir: () => string;
+  isContextTainted?: (secretContextId: string) => boolean;
+  taintedGeneration?: () => number;
 }
 
 type FileInspection =
@@ -226,6 +228,10 @@ function sameIdentity(a: Stats, b: Stats): boolean {
 export class WebAgentDownloadReader {
   constructor(private readonly env: AgentDownloadReaderEnv) {}
 
+  private isRecordTainted(rec: DownloadRecord): boolean {
+    return Boolean(rec.secretContextId && this.env.isContextTainted?.(rec.secretContextId));
+  }
+
   private ownedRecord(
     ownerSessionId: string,
     id: string,
@@ -235,6 +241,7 @@ export class WebAgentDownloadReader {
     if (!rec || rec.agentOwnerSessionId !== ownerSessionId) return undefined;
     if (rec.sessionId !== this.env.resolveGroupSessionId(ownerSessionId)) return undefined;
     if (originTabKey !== undefined && rec.originTabKey !== originTabKey) return undefined;
+    if (this.isRecordTainted(rec)) return undefined;
     return rec;
   }
 
@@ -245,6 +252,7 @@ export class WebAgentDownloadReader {
       .filter(
         (rec) =>
           rec.agentOwnerSessionId === ownerSessionId &&
+          !this.isRecordTainted(rec) &&
           (originTabKey === undefined || rec.originTabKey === originTabKey),
       );
   }
@@ -253,7 +261,8 @@ export class WebAgentDownloadReader {
     ownerSessionId: string,
     originTabKey?: string,
   ): Promise<AgentDownloadSnapshotItem[]> {
-    return Promise.all(this.ownedRecords(ownerSessionId, originTabKey).map(async (rec): Promise<AgentDownloadSnapshotItem> => {
+    const genBefore = this.env.taintedGeneration?.() ?? 0;
+    const rows = await Promise.all(this.ownedRecords(ownerSessionId, originTabKey).map(async (rec): Promise<AgentDownloadSnapshotItem | null> => {
       const base = {
         id: rec.id,
         name: rec.filename,
@@ -266,8 +275,11 @@ export class WebAgentDownloadReader {
         host: rec.host,
       };
       // 在途、取消与中断都不可视为已落盘；即使留有部分文件也不采大小、不暗示可校验。
-      if (rec.state !== 'completed') return { ...base, landed: false };
+      if (rec.state !== 'completed') return this.isRecordTainted(rec) ? null : { ...base, landed: false };
       const inspected = await inspectRegularFile(rec.savePath, this.env.downloadDir());
+      if (this.isRecordTainted(rec) || (this.env.taintedGeneration && this.env.taintedGeneration() !== genBefore)) {
+        return null;
+      }
       if (!inspected.ok) return { ...base, landed: false };
       return {
         ...base,
@@ -276,6 +288,7 @@ export class WebAgentDownloadReader {
         sizeMatch: inspected.stat.size === rec.receivedBytes,
       };
     }));
+    return rows.filter((row): row is AgentDownloadSnapshotItem => row !== null);
   }
 
   async verify(
@@ -283,6 +296,7 @@ export class WebAgentDownloadReader {
     id: string,
     originTabKey?: string,
   ): Promise<AgentDownloadVerifyResult> {
+    const genBefore = this.env.taintedGeneration?.() ?? 0;
     const rec = this.ownedRecord(ownerSessionId, id, originTabKey);
     // 未知 id 与其他会话/用户页签的 id 同形拒绝，避免把下载记录存在性变成跨会话探针。
     if (!rec) return { ok: false, id, reason: 'not-found' };
@@ -290,6 +304,9 @@ export class WebAgentDownloadReader {
       return { ok: false, id, reason: 'not-completed', state: rec.state };
     }
     const inspected = await inspectRegularFile(rec.savePath, this.env.downloadDir());
+    if (this.isRecordTainted(rec) || (this.env.taintedGeneration && this.env.taintedGeneration() !== genBefore)) {
+      return { ok: false, id, reason: 'not-found' };
+    }
     if (!inspected.ok) return { ok: false, id, reason: inspected.reason };
 
     let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -309,6 +326,9 @@ export class WebAgentDownloadReader {
         hash.update(bytes);
       }
       const after = await handle.stat();
+      if (this.isRecordTainted(rec) || (this.env.taintedGeneration && this.env.taintedGeneration() !== genBefore)) {
+        return { ok: false, id, reason: 'not-found' };
+      }
       if (
         sizeBytes !== before.size
         || after.size !== before.size
@@ -336,12 +356,16 @@ export class WebAgentDownloadReader {
     id: string,
     originTabKey?: string,
   ): Promise<AgentDownloadReadResult> {
+    const genBefore = this.env.taintedGeneration?.() ?? 0;
     const rec = this.ownedRecord(ownerSessionId, id, originTabKey);
     if (!rec) return { ok: false, id, reason: 'not-found' };
     if (rec.state !== 'completed') {
       return { ok: false, id, reason: 'not-completed', state: rec.state };
     }
     const inspected = await inspectRegularFile(rec.savePath, this.env.downloadDir());
+    if (this.isRecordTainted(rec) || (this.env.taintedGeneration && this.env.taintedGeneration() !== genBefore)) {
+      return { ok: false, id, reason: 'not-found' };
+    }
     if (!inspected.ok) return { ok: false, id, reason: inspected.reason };
 
     let handle: Awaited<ReturnType<typeof open>> | undefined;
@@ -360,6 +384,9 @@ export class WebAgentDownloadReader {
         totalRead += bytesRead;
       }
       const after = await handle.stat();
+      if (this.isRecordTainted(rec) || (this.env.taintedGeneration && this.env.taintedGeneration() !== genBefore)) {
+        return { ok: false, id, reason: 'not-found' };
+      }
       if (
         after.size !== before.size ||
         after.mtimeMs !== before.mtimeMs ||

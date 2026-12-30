@@ -40,6 +40,14 @@ export interface NetAgentStreamState {
   truncated?: boolean;
 }
 
+/** 隔离客窗（window.open allow-popup）归属元数据：出生即登记，关闭时驱动分区清空与释放。 */
+export interface IsolatedGuestMeta {
+  secretContextId: string;
+  partitionOverride: string;
+  ephemeralPartition: boolean;
+  callerSessionId: string;
+}
+
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
 export interface WebTab {
@@ -231,6 +239,8 @@ export interface WebTab {
   partitionOverride?: string;
   /** 一次性或关闭即清空的隔离分区标记。 */
   ephemeralPartition?: boolean;
+  /** 跨层统一秘密上下文 ID（`builtin:${partitionOverride}`，出生即绑定，永不外泄至渲染层）。 */
+  secretContextId?: string;
 }
 
 /** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */
@@ -278,6 +288,8 @@ export interface WebGroup {
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
    *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
   popupGuests: Set<BrowserWindow>;
+  /** 隔离分区客窗元数据表（含嵌套 window.open 递归继承）：供权限/下载/密码/mTLS/taint 清场统一判定。 */
+  popupGuestMeta?: Map<BrowserWindow, IsolatedGuestMeta>;
   /** 网页权限记忆决策（键：`perm:<name>`；openExternal 为 `ext:<scheme>`）：纯内存，组销毁即失效 = 「本对话内」。 */
   permDecisions: Map<string, 'allow' | 'deny'>;
   /** 会话级待发送批注清单（SSOT；切 tab / 导航 / 按 Esc 退出批注模式均保留）。 */

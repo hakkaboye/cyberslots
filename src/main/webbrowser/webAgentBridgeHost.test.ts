@@ -1041,7 +1041,7 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     expect(createGroupCalls).toEqual([{ sessionId: "parent-1", root: "/repo/parent" }]);
     const parentGroup = groups.get("parent-1")!;
     expect(parentGroup.tabs[0]!.sessionId).toBe("child-1");
-    expect(parentGroup.tabs[0]!.partitionOverride).toContain("iso-agent-child-1-");
+    expect(parentGroup.tabs[0]!.partitionOverride).toBe("iso-agent-n:child-1:auth");
 
     // 2. 向父组加入 user 页、父自身 agent 页、child-2 agent 页（含冻结页），校验各方 agentListTabs 互不串台
     const userTab = makeFakeTab("tab-user", "user", "parent-1", { wcId: 701, frameId: "f-u" });

@@ -18,8 +18,19 @@ import type {
   WebRecordingSnapshot, WebRecordingState, WebRecordingStep, WebRecordStopReason, WebShortcutEvent,
 } from '../../shared/webBrowser';
 import { saveTempAttachment } from '../fs/fsService';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { currentDocumentErrorTexts } from '../util/documentEvidence';
 import { log } from '../log/logger';
+import {
+  canKeepRecordedStep,
+  filterTabDebugSnapshot,
+  isNotifyTabBlocked,
+  isRecorderTabBlocked,
+  isRecorderTabViewBlocked,
+  isTabIsolated,
+  isTabReadStillClean,
+  isTabTainted,
+} from './webSecretTaintGuard';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { CDP_NET_ENABLE_PARAMS } from './captureDebugger';
 import {
@@ -65,12 +76,22 @@ export interface WebAnnotationEnv {
   pushState: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
   sendPopupShortcut?: (popup: BrowserWindow, evt: WebShortcutEvent) => void;
+  secretRegistry?: SecretContextRegistry;
+  getSecretRegistry?: () => SecretContextRegistry | undefined;
 }
 
 export class WebAnnotationRecorder {
   private readonly watchRegistry = new WebDebugWatchRegistry();
 
   constructor(private readonly env: WebAnnotationEnv) {}
+
+  private registry(): SecretContextRegistry | undefined {
+    return this.env.secretRegistry ?? this.env.getSecretRegistry?.();
+  }
+
+  private taintGen(): number {
+    return this.registry()?.taintedGeneration() ?? 0;
+  }
 
   clearDebugWatchers(sessionId: string): void {
     this.watchRegistry.clearSession(sessionId);
@@ -105,9 +126,9 @@ export class WebAnnotationRecorder {
   errorReportSend(sessionId: string): void {
     const g = this.env.groups.get(sessionId);
     const tab = g ? this.env.activeTab(g) : undefined;
-    if (!tab || (
-      currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length === 0 &&
-      currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length === 0
+    if (isRecorderTabBlocked(tab, this.registry()) || (
+      currentDocumentErrorTexts(tab!.consoleErrorEntries, tab!.consoleErrors, tab!.debugDocumentSeq).length === 0 &&
+      currentDocumentErrorTexts(tab!.netErrorEntries, tab!.netErrors, tab!.debugDocumentSeq).length === 0
     )) return;
     const evt: WebShortcutEvent = { sessionId, key: 'weberrorreport' };
     if (g?.popped && g.popup && !g.popup.isDestroyed() && this.env.sendPopupShortcut) {
@@ -123,18 +144,15 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return { console: [], network: [] };
     const tab = this.env.activeTab(g);
+    const genBefore = this.taintGen();
+    if (isTabTainted(tab, this.registry())) return { console: [], network: [] };
     try {
       if (tab.view && !tab.dead) await this.env.ensureCapture(g, tab);
     } catch {
       /* debugger 不可用：返回已捕获缓冲（可能为空） */
     }
-    const current = tab.debugDocumentSeq;
-    return tab.debugPreserve
-      ? { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) }
-      : {
-          console: tab.consoleLog.filter((entry) => entry.navigationId === current || entry.navigationId === undefined),
-          network: tab.netLog.filter((entry) => entry.navigationId === current || entry.navigationId === undefined).map((e) => ({ ...e })),
-        };
+    if (!isTabReadStillClean(tab, genBefore, this.registry())) return { console: [], network: [] };
+    return filterTabDebugSnapshot(tab);
   }
 
   /** 调试增量推送开关（按 watcherId 引用计数；仅全部观察者退订或销毁后才停采并清待发）。 */
@@ -147,6 +165,9 @@ export class WebAnnotationRecorder {
   ): Promise<void> {
     const g = this.env.groups.get(sessionId);
     if (!g) return;
+    const tab = this.env.activeTab(g);
+    if (isTabTainted(tab, this.registry())) return;
+    const genBefore = this.taintGen();
     const wanted = this.watchRegistry.update(sessionId, on, watcherId, sender, (sid) => {
       const grp = this.env.groups.get(sid);
       if (!grp) return;
@@ -157,13 +178,16 @@ export class WebAnnotationRecorder {
       if (active.debugFlushTimer) { clearTimeout(active.debugFlushTimer); active.debugFlushTimer = null; }
     });
     g.debugWatchWanted = wanted;
-    const tab = this.env.activeTab(g);
     if (typeof preserve === 'boolean') tab.debugPreserve = preserve;
     tab.debugWatch = wanted;
     if (wanted) {
       try {
         if (tab.view && !tab.dead) {
           await this.env.ensureCapture(g, tab);
+          if (!isTabReadStillClean(tab, genBefore, this.registry())) {
+            tab.debugWatch = false;
+            return;
+          }
           await tab.dbg?.sendCommand('Network.enable', CDP_NET_ENABLE_PARAMS);
         }
       } catch { /* 采集保持 best-effort，失败不阻塞 UI */ }
@@ -179,9 +203,11 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return null;
     const tab = this.env.activeTab(g);
-    if (tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
+    if (isRecorderTabViewBlocked(tab, this.registry()) || !/^https?:/.test(tab.url)) return null;
+    const genBefore = this.taintGen();
     try {
-      const raw = await tab.view.webContents.executeJavaScript('JSON.stringify(Object.entries(localStorage))', true);
+      const raw = await tab.view!.webContents.executeJavaScript('JSON.stringify(Object.entries(localStorage))', true);
+      if (!isTabReadStillClean(tab, genBefore, this.registry())) return null;
       if (typeof raw !== 'string') return null;
       const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return null;
@@ -231,9 +257,9 @@ export class WebAnnotationRecorder {
     await dbg.sendCommand('Runtime.evaluate', { expression: ANNOTATION_LAYER_SRC, contextId: executionContextId });
   }
 
-  /** 为当前文档补注入网页通知层（主世界）。 */
+  /** 为当前文档补注入网页通知层（主世界；隔离/tainted 页签出生即跳过）。 */
   async ensureNotifyInjected(g: WebGroup, tab: WebTab): Promise<void> {
-    if (tab.dead || !tab.view || tab.view.webContents.isDestroyed()) return;
+    if (isNotifyTabBlocked(tab, this.registry())) return;
     if (!tab.captureReady) return;
     const dbg = await this.env.ensureDebugger(g, tab);
     await dbg.sendCommand('Runtime.evaluate', { expression: WEB_NOTIFY_LAYER_SRC });
@@ -244,16 +270,18 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return;
     const tab = this.env.activeTab(g);
-    if (tab.dead || !this.env.annotateSupported(g)) return;
+    if (isRecorderTabBlocked(tab, this.registry()) || !this.env.annotateSupported(g)) return;
     if (active === tab.annotating) return;
+    const genBefore = this.taintGen();
     if (active && tab.recording) await this.setRecord(sessionId, false, undefined, 'other');
     try {
       await this.ensureLayerWorld(g, tab);
+      if (!isTabReadStillClean(tab, genBefore, this.registry())) return;
       const ok = await this.evalInLayer(
         g, tab,
         `window.__cyberAnnotate ? window.__cyberAnnotate.setActive(${active}, ${JSON.stringify(this.annotateOpts(tab))}) : false`,
       );
-      if (ok !== true) {
+      if (ok !== true || !isTabReadStillClean(tab, genBefore, this.registry())) {
         log.warn('web.annotate', 'layer activation rejected', { sessionId, active });
         return;
       }
@@ -270,7 +298,8 @@ export class WebAnnotationRecorder {
 
   annotationsSnapshot(sessionId: string): WebAnnotation[] {
     const g = this.env.groups.get(sessionId);
-    return g ? [...this.annotationsOf(g)] : [];
+    if (!g || isTabTainted(this.env.activeTab(g), this.registry())) return [];
+    return [...this.annotationsOf(g)];
   }
 
   annotationUpdate(sessionId: string, annotationId: string, instruction: string): void {
@@ -508,7 +537,8 @@ export class WebAnnotationRecorder {
 
   recordSnapshot(sessionId: string, tabId?: string, epoch?: number): WebRecordingSnapshot {
     const g = this.env.groups.get(sessionId);
-    const tab = g ? this.resolveRecordTab(g, tabId, epoch) : null;
+    const rawTab = g ? this.resolveRecordTab(g, tabId, epoch) : null;
+    const tab = rawTab && !isTabTainted(rawTab, this.registry()) ? rawTab : null;
     return {
       sessionId,
       epoch: g?.epoch,
@@ -595,7 +625,7 @@ export class WebAnnotationRecorder {
   }
 
   markAgentInput(tab: WebTab, method: string): void {
-    if (!tab.recording || tab.recordPaused) return;
+    if (!tab.recording || tab.recordPaused || isTabIsolated(tab) || isTabTainted(tab, this.registry())) return;
     if (method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchKeyEvent' || method === 'Input.insertText') {
       tab.agentInputUntil = Date.now() + AGENT_INPUT_WINDOW_MS;
     }
@@ -612,6 +642,8 @@ export class WebAnnotationRecorder {
   private async handleRecordStep(
     g: WebGroup, tab: WebTab, raw: Record<string, unknown>, executionContextId?: number,
   ): Promise<void> {
+    if (isTabTainted(tab, this.registry())) return;
+    const genBefore = this.taintGen();
     const draining = Date.now() <= tab.recordDrainUntil;
     if (!draining && (!tab.recording || tab.recordPaused)) return;
     const action = raw.action as WebRecordingStep['action'];
@@ -645,13 +677,9 @@ export class WebAnnotationRecorder {
       }
     }
     if (step.box) step.thumbDataUrl = await this.recordThumb(tab, step.box).catch(() => undefined);
-    if (
-      this.env.groups.get(g.sessionId) !== g ||
-      g.epoch !== startEpoch ||
-      tab.id !== startTabId ||
-      (tab.recordGeneration ?? 0) !== startRecGen ||
-      !g.tabs.includes(tab)
-    ) {
+    if (!canKeepRecordedStep({
+      groups: this.env.groups, g, tab, startEpoch, startTabId, startRecGen, genBefore, registry: this.registry(),
+    })) {
       return;
     }
     const index = tab.recordSteps.indexOf(step);
@@ -678,17 +706,20 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return { steps: [] };
     const tab = this.resolveRecordTab(g, tabId, epoch);
-    if (!tab) return { steps: [] };
+    if (!tab || isTabTainted(tab, this.registry())) return { steps: [] };
+    const genBefore = this.taintGen();
     return withTabRecordSerial(tab, async () => {
       const latestGroup = this.env.groups.get(sessionId);
       const latest = latestGroup === g ? this.resolveRecordTab(g, tabId, epoch) : null;
-      if (!latest) return { steps: [] };
+      if (!latest || !isTabReadStillClean(latest, genBefore, this.registry())) return { steps: [] };
       await this.evalInLayer(
         g, latest,
         'window.__cyberAnnotate && window.__cyberAnnotate.flushPending ? window.__cyberAnnotate.flushPending() : false',
       ).catch(() => undefined);
       await drainTabRecordSteps(latest);
+      if (!isTabReadStillClean(latest, genBefore, this.registry())) return { steps: [] };
       await ensureStepCrops(latest.recordSteps, new Set(stepIds), (s) => this.cropRecordingStep(latest, s.box!, s));
+      if (!isTabReadStillClean(latest, genBefore, this.registry())) return { steps: [] };
       return { steps: [...latest.recordSteps], evidence: attachEvidence(latest, latest.recordSteps, includeNetwork) };
     });
   }
@@ -812,6 +843,7 @@ export class WebAnnotationRecorder {
   }
 
   onNotifyMessage(g: WebGroup, tab: WebTab, payload: string): void {
+    if (isTabIsolated(tab) || isTabTainted(tab, this.registry())) return;
     const parsed = parseWebNotifyPayload(payload);
     if (!parsed) return;
     if (parsed.type === 'badge') {
@@ -834,6 +866,8 @@ export class WebAnnotationRecorder {
   }
 
   async onLayerMessage(g: WebGroup, tab: WebTab, payload: string, executionContextId?: number): Promise<void> {
+    if (isTabTainted(tab, this.registry())) return;
+    const genBefore = this.taintGen();
     let data: Record<string, unknown>;
     try { data = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
     log.info('web.annotate', 'layer message', { sessionId: g.sessionId, type: String(data.type ?? '?') });
@@ -956,6 +990,7 @@ export class WebAnnotationRecorder {
         'window.__cyberAnnotate && window.__cyberAnnotate.restoreOverlay && window.__cyberAnnotate.restoreOverlay()',
       ).catch(() => undefined);
     }
+    if (!isTabReadStillClean(tab, genBefore, this.registry())) return;
     const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
     if (action === 'collect') {
       this.annotationsOf(g).push(ann);
@@ -1116,12 +1151,13 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return false;
     const tab = this.env.activeTab(g);
-    if (tab.dead) return false;
+    if (isRecorderTabBlocked(tab, this.registry())) return false;
+    const genBefore = this.taintGen();
     try {
-      if (framePath?.length || shadowPath?.length) {
-        return (await this.evalDeepRect(tab, framePath, shadowPath, selector)) !== null;
-      }
-      return (await this.evalInLayer(g, tab, `!!document.querySelector(${JSON.stringify(selector)})`)) === true;
+      const ok = framePath?.length || shadowPath?.length
+        ? (await this.evalDeepRect(tab, framePath, shadowPath, selector)) !== null
+        : (await this.evalInLayer(g, tab, `!!document.querySelector(${JSON.stringify(selector)})`)) === true;
+      return ok && isTabReadStillClean(tab, genBefore, this.registry());
     } catch { return false; }
   }
 
@@ -1129,9 +1165,10 @@ export class WebAnnotationRecorder {
     const g = this.env.groups.get(sessionId);
     if (!g) return { ok: false, reason: 'no-view' };
     const tab = this.env.activeTab(g);
-    if (tab.dead || !tab.view) return { ok: false, reason: 'no-view' };
+    if (isRecorderTabViewBlocked(tab, this.registry())) return { ok: false, reason: 'no-view' };
+    const genBefore = this.taintGen();
     const done = (crop: { path: string; dataUrl: string; image?: Electron.NativeImage } | null): WebRecaptureResult => {
-      if (!crop) return { ok: false, reason: 'error' };
+      if (!crop || !isTabReadStillClean(tab, genBefore, this.registry())) return { ok: false, reason: 'error' };
       const diffFields = this.computeRecaptureDiff(req.baselineDataUrl, crop.image);
       return {
         ok: true,
@@ -1142,9 +1179,9 @@ export class WebAnnotationRecorder {
     };
     try {
       if (req.full) {
-        const b = this.env.effectiveViewportSize?.(g, tab) ?? tab.view.getBounds();
+        const b = this.env.effectiveViewportSize?.(g, tab) ?? tab.view!.getBounds();
         if (!b || b.width === 0 || b.height === 0) return { ok: false, reason: 'no-view' };
-        const zoom = typeof tab.view.webContents.getZoomFactor === 'function' ? (tab.view.webContents.getZoomFactor() || 1) : 1;
+        const zoom = typeof tab.view!.webContents.getZoomFactor === 'function' ? (tab.view!.webContents.getZoomFactor() || 1) : 1;
         return done(await this.cropElement(tab, { x: 0, y: 0, width: b.width / zoom, height: b.height / zoom }, 0));
       }
       if (!req.box) return { ok: false, reason: 'error' };

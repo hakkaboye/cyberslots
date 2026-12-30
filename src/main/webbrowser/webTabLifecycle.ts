@@ -8,7 +8,9 @@
 import type { BrowserWindow, WebContentsView } from 'electron';
 
 import type { WebBrowserSettings, WebWriteAck } from '../../shared/webBrowser';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
+import { isTabTainted } from './webSecretTaintGuard';
 import { sleep } from '../util/async';
 import {
   clearedCaptureState,
@@ -56,6 +58,9 @@ export interface WebTabLifecycleHost {
   closeSession: (sessionId: string) => void;
   destroyGroup?: (g: WebGroup) => void;
   settlePermPendingIfGroup: (g: WebGroup) => void;
+  secretRegistry?: SecretContextRegistry;
+  tryClearAndReleasePartition?: (partition: string) => Promise<boolean>;
+  collectGroupIsolatedPartitions?: (g: WebGroup) => Set<string>;
 }
 
 /**
@@ -118,6 +123,9 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
   const g = h.groups.get(sessionId);
   const tab = g?.tabs.find((t) => t.id === tabId);
   if (!g || !tab) return { ok: false, sessionId, ...(tabId ? { tabId } : {}), reason: 'missing' };
+  if (isTabTainted(tab, h.secretRegistry)) {
+    return { ok: false, sessionId, epoch: g.epoch, tabId: tab.id, reason: 'unavailable' };
+  }
   if (tab.id === g.activeTabId && !tab.frozen) {
     return { ok: true, sessionId, epoch: g.epoch, tabId: tab.id };
   }
@@ -246,12 +254,15 @@ export function tabCloseImpl(h: WebTabLifecycleHost, sessionId: string, tabId: s
   h.sweepRecordCrops(tab);
   destroyViewImpl(h, g, tab);
   g.tabs = g.tabs.filter((t) => t.id !== tabId);
-  if (
-    tab.ephemeralPartition &&
-    tab.partitionOverride &&
-    !g.tabs.some((t) => t.partitionOverride === tab.partitionOverride)
-  ) {
-    void clearPartitionData(h.sessionFor(tab.partitionOverride), false).catch(() => undefined);
+  if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) {
+    if (h.tryClearAndReleasePartition) {
+      void h.tryClearAndReleasePartition(tab.partitionOverride);
+    } else if (
+      tab.ephemeralPartition &&
+      !g.tabs.some((t) => t.partitionOverride === tab.partitionOverride)
+    ) {
+      void clearPartitionData(h.sessionFor(tab.partitionOverride), false).catch(() => undefined);
+    }
   }
   h.pushState(g);
   log.info('web.tab', 'tab closed', { sessionId, tabId });
@@ -302,6 +313,13 @@ export function mountTabImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): 
   const view = tab.view;
   if (!view) return;
   const mainWin = h.getWin();
+  if (isTabTainted(tab, h.secretRegistry)) {
+    try { view.setBounds(OFF); } catch { /* ignore */ }
+    detachExceptHost(null, mainWin, g.popup, view);
+    tab.zeroMounted = false;
+    g.visible = false;
+    return;
+  }
   const popupHost = g.popped && g.popup && !g.popup.isDestroyed() ? g.popup : null;
   const mainHost = !g.popped && mainWin && !mainWin.isDestroyed() ? mainWin : null;
   const targetHost = popupHost ?? mainHost;
@@ -383,22 +401,37 @@ export function destroyGroupImpl(h: WebTabLifecycleHost, g: WebGroup): void {
   for (const tab of g.tabs) h.sweepRecordCrops(tab);
   sweepNetFiles();
   try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
+  const isoPartitions = h.collectGroupIsolatedPartitions
+    ? h.collectGroupIsolatedPartitions(g)
+    : (() => {
+        const set = new Set<string>();
+        for (const tab of g.tabs) {
+          if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) set.add(tab.partitionOverride);
+        }
+        if (g.popupGuestMeta) {
+          for (const meta of g.popupGuestMeta.values()) {
+            if (meta.partitionOverride && !meta.partitionOverride.startsWith('persist:')) set.add(meta.partitionOverride);
+          }
+        }
+        return set;
+      })();
   for (const p of g.popupGuests) { try { if (!p.isDestroyed()) p.destroy(); } catch { /* noop */ } }
   g.popupGuests.clear();
-  const isoPartitions = new Set<string>();
+  g.popupGuestMeta?.clear();
   for (const tab of g.tabs) {
-    if (tab.partitionOverride && !tab.partitionOverride.startsWith('persist:')) {
-      isoPartitions.add(tab.partitionOverride);
-    }
     destroyViewImpl(h, g, tab);
   }
   g.tabs = [];
-  for (const part of isoPartitions) {
-    void clearPartitionData(h.sessionFor(part), false).catch(() => undefined);
-  }
   h.clearViewReadySubs(g.sessionId);
   h.clearDownloadCountsCache(g.sessionId);
   h.groups.delete(g.sessionId);
+  for (const part of isoPartitions) {
+    if (h.tryClearAndReleasePartition) {
+      void h.tryClearAndReleasePartition(part);
+    } else {
+      void clearPartitionData(h.sessionFor(part), false).catch(() => undefined);
+    }
+  }
 }
 
 /** LRU：常驻组数超限销毁最久未用的（全冻结占位组零视图不计入存活，含保活 tab 的组受保护）。 */

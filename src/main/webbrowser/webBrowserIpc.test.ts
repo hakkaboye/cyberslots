@@ -80,6 +80,8 @@ describe('registerWebBrowserIpc · 发送方归属鉴权与拒绝返回契约', 
       touch: vi.fn(),
       syncTheme: vi.fn(),
       sessionIdForWebContents: vi.fn((wc: unknown) => (wc === popupS1Wc ? 's1' : undefined)),
+      resolvePasswordSender: vi.fn((wc: unknown) => (wc === popupS1Wc ? { sessionId: 's1' } : null)),
+      isPasswordPendingBlocked: vi.fn(() => false),
       passwords: {
         pendingSessionId: vi.fn((rid?: string) => (rid === 'pw-1' ? 's1' : undefined)),
         answer: vi.fn(),

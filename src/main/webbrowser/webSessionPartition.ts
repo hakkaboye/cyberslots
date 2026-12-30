@@ -5,7 +5,6 @@
 import { BrowserWindow, dialog, screen, session, shell } from 'electron';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import {
   matchWebReloadShortcut,
@@ -13,6 +12,7 @@ import {
 } from '../../shared/webBrowser';
 import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbarInk } from '@shared/appScrollbar';
 import { cutDetachedText, detachDisplayText } from '@shared/text';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { redactAndCutDetached, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
@@ -26,7 +26,26 @@ import { FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlocke
 import { noteRecordSignal } from './recordEvidence';
 import { schemeOfExternalUrl } from './protocolName';
 import { noteUrl as poolNoteUrl } from './urlPool';
-import type { WebGroup, WebTab } from './webBrowserTypes';
+import type { IsolatedGuestMeta, WebGroup, WebTab } from './webBrowserTypes';
+import {
+  buildPopupGuestWebPreferences,
+  isBlockedIsolatedOrTaintedInput,
+  isTabIsolated,
+  isTabTainted,
+  registerIsolatedSession,
+  resolveOpenerIsolatedMeta,
+  shouldDenyDevicePermission,
+  shouldDenyPermissionCheck,
+} from './webSecretTaintGuard';
+
+export interface IsolatedNewTabOptions {
+  owner: 'agent';
+  partitionOverride: string;
+  ephemeralPartition: boolean;
+  secretContextId: string;
+  callerSessionId: string;
+  activate: boolean;
+}
 
 export interface PartitionSessionEnv {
   groups: Map<string, WebGroup>;
@@ -38,10 +57,11 @@ export interface PartitionSessionEnv {
     cb: (ok: boolean) => void,
     details: unknown,
   ) => Promise<void>;
-  trackDownload: (item: Electron.DownloadItem, wc: Electron.WebContents | undefined) => void;
+  trackDownload: (item: Electron.DownloadItem, wc: Electron.WebContents | undefined, partition?: string) => void;
   pushState: (g: WebGroup) => void;
   isWebContentsVisible?: (wc: Electron.WebContents) => boolean;
   lookupPermissionDecision?: (wc: Electron.WebContents, perm: string) => 'allow' | 'deny' | undefined;
+  secretRegistry?: SecretContextRegistry;
 }
 
 export function isClipboardPermission(perm: string): boolean {
@@ -70,6 +90,7 @@ export function partitionFor(sessionId: string, root: string, scope: WebBrowserS
 /** 取或初始化 Electron partition session（UA + 权限闸 + 下载 + 网络错误捕获）。 */
 export function ensurePartitionSession(partition: string, env: PartitionSessionEnv): Electron.Session {
   const ses = session.fromPartition(partition);
+  registerIsolatedSession(ses, partition);
   const ua = env.userAgent();
   if (ses.getUserAgent() !== ua) ses.setUserAgent(ua);
   const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean; __csDownloadBound?: boolean };
@@ -81,6 +102,7 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
       void env.gatePermission(wc, perm, cb, details);
     });
     ses.setPermissionCheckHandler((wc, perm) => {
+      if (shouldDenyPermissionCheck(partition, perm, env.secretRegistry)) return false;
       const policy = policyOf(perm);
       if (policy === 'deny') return false;
       if (wc && env.lookupPermissionDecision?.(wc, perm) === 'deny') return false;
@@ -93,11 +115,14 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
       }
       return true;
     });
-    ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
+    ses.setDevicePermissionHandler(() => {
+      if (shouldDenyDevicePermission(partition, env.secretRegistry)) return false;
+      return policyOf('media') !== 'deny';
+    });
   }
   if (!anyS.__csDownloadBound) {
     anyS.__csDownloadBound = true;
-    ses.on('will-download', (_event, item, wc) => env.trackDownload(item, wc));
+    ses.on('will-download', (_event, item, wc) => env.trackDownload(item, wc, partition));
   }
   if (!anyS.__csNetBound) {
     anyS.__csNetBound = true;
@@ -111,6 +136,7 @@ export function ensurePartitionSession(partition: string, env: PartitionSessionE
       for (const g of env.groups.values()) {
         const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
         if (!tab) continue;
+        if (isTabTainted(tab, env.secretRegistry)) return;
         const tsList = (tab.netErrorEntries ??= []);
         const netEntry = requestId ? tab.netLog.find((n) => n.id === requestId) : undefined;
         tsList.push({
@@ -267,7 +293,7 @@ export function popupWindowOptions(
   _g: WebGroup,
   d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>,
   ses: Electron.Session,
-  optsOverride?: { show?: boolean },
+  optsOverride?: { show?: boolean; isolated?: boolean },
 ): Electron.BrowserWindowConstructorOptions {
   const wa = screen.getDisplayNearestPoint({ x: d.x ?? 0, y: d.y ?? 0 }).workArea;
   const width = Math.min(d.width, wa.width);
@@ -277,13 +303,7 @@ export function popupWindowOptions(
     height,
     autoHideMenuBar: true,
     ...(optsOverride?.show === false ? { show: false } : {}),
-    webPreferences: {
-      session: ses,
-      sandbox: true,
-      contextIsolation: true,
-      focusOnNavigation: false,
-      preload: join(import.meta.dirname, '../preload/webview.cjs'),
-    },
+    webPreferences: buildPopupGuestWebPreferences(ses, import.meta.dirname, optsOverride?.isolated === true),
   };
   if (d.x !== undefined && d.y !== undefined) {
     opts.x = Math.min(Math.max(d.x, wa.x), wa.x + wa.width - width);
@@ -298,11 +318,16 @@ export function executeWindowOpen(params: {
   tab?: WebTab;
   guestWin?: BrowserWindow;
   loadTabUrl: (g: WebGroup, tab: WebTab, target: string) => void;
-  newTab: (g: WebGroup, target: string) => WebTab | null;
+  newTab: (g: WebGroup, target: string, isolatedOpts?: IsolatedNewTabOptions) => WebTab | null;
   focusOpenedTab?: (g: WebGroup, tab: WebTab) => void;
   sessionFor: (partition: string) => Electron.Session;
+  secretRegistry?: SecretContextRegistry;
 }): Electron.WindowOpenHandlerResponse {
   const { g, d, tab, guestWin } = params;
+  const openerIso = resolveOpenerIsolatedMeta(g, tab, guestWin);
+  if (openerIso && params.secretRegistry?.isContextTainted(openerIso.secretContextId)) {
+    return { action: 'deny' };
+  }
   const openerWc = tab?.view?.webContents;
   const openerActive = tab
     ? Boolean(openerWc && !openerWc.isDestroyed() && typeof openerWc.isFocused === 'function' && openerWc.isFocused())
@@ -314,21 +339,35 @@ export function executeWindowOpen(params: {
   switch (d.kind) {
     case 'allow-popup': {
       const backgroundPopup = !openerActive;
-      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height, background: backgroundPopup });
+      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height, background: backgroundPopup, ...(openerIso ? { isolated: true } : {}) });
       return {
         action: 'allow',
         outlivesOpener: true,
         overrideBrowserWindowOptions: popupWindowOptions(
           g,
           d,
-          params.sessionFor(g.partition),
-          backgroundPopup ? { show: false } : undefined,
+          params.sessionFor(openerIso ? openerIso.partitionOverride : g.partition),
+          backgroundPopup || openerIso
+            ? { ...(backgroundPopup ? { show: false } : {}), ...(openerIso ? { isolated: true } : {}) }
+            : undefined,
         ),
       };
     }
     case 'new-tab': {
-      log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
-      const opened = params.newTab(g, d.target);
+      log.info('web.pop', 'window.open → new tab', {
+        sessionId: g.sessionId,
+        ...(openerIso ? { isolated: true } : { target: redactUrlForTool(d.target) }),
+      });
+      const opened = openerIso
+        ? params.newTab(g, d.target, {
+            owner: 'agent',
+            partitionOverride: openerIso.partitionOverride,
+            ephemeralPartition: openerIso.ephemeralPartition,
+            secretContextId: openerIso.secretContextId,
+            callerSessionId: openerIso.callerSessionId,
+            activate: openerActive,
+          })
+        : params.newTab(g, d.target);
       if (!opened) navCurrent(d.target);
       else if (openerActive) {
         if (params.focusOpenedTab) params.focusOpenedTab(g, opened);
@@ -337,14 +376,17 @@ export function executeWindowOpen(params: {
       return { action: 'deny' };
     }
     case 'navigate-current':
-      log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: redactUrlForTool(d.target) });
+      log.info('web.pop', 'window.open → current tab', {
+        sessionId: g.sessionId,
+        ...(openerIso ? { isolated: true } : { target: redactUrlForTool(d.target) }),
+      });
       navCurrent(d.target);
       return { action: 'deny' };
     case 'open-external': {
       if (harnessEnabled() && harnessOffline()) {
         log.warn('harness', 'window.open external denied by isolation policy', {
           sessionId: g.sessionId,
-          url: redactUrlForTool(d.url),
+          ...(openerIso ? { isolated: true } : { url: redactUrlForTool(d.url) }),
         });
         return { action: 'deny' };
       }
@@ -353,7 +395,10 @@ export function executeWindowOpen(params: {
         log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
         return { action: 'deny' };
       }
-      log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: redactUrlForTool(d.url) });
+      log.info('web.pop', 'window.open → external', {
+        sessionId: g.sessionId,
+        ...(openerIso ? { isolated: true } : { url: redactUrlForTool(d.url) }),
+      });
       void shell.openExternal(d.url);
       return { action: 'deny' };
     }
@@ -450,9 +495,19 @@ export function trackGuestPopup(params: {
   tabLimit: () => number;
   blockFileNavigation: (g: WebGroup, url: string) => boolean;
   executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, guestWin: BrowserWindow) => Electron.WindowOpenHandlerResponse;
+  openerIso?: IsolatedGuestMeta;
+  secretRegistry?: SecretContextRegistry;
+  onIsolatedGuestClosed?: (partitionOverride: string) => void;
 }): void {
-  const { g, win } = params;
-  noteRecordSignal(params.activeTab(g), 'popup', 'window.open');
+  const { g, win, openerIso } = params;
+  if (openerIso && params.secretRegistry?.isContextTainted(openerIso.secretContextId)) {
+    try { if (!win.isDestroyed()) win.destroy(); } catch { /* ignore */ }
+    return;
+  }
+  const active = params.activeTab(g);
+  if (!openerIso && !isTabIsolated(active) && !isTabTainted(active, params.secretRegistry)) {
+    noteRecordSignal(active, 'popup', 'window.open');
+  }
   if (win.isDestroyed()) return;
   // 后台弹窗为防抢焦以 show:false 建窗；纳入管理后改用 showInactive() 显窗且不夺焦，
   // 确保用户可见且可自行关闭（避免黑洞窗长期占用并泄漏 POPUP_LIMIT 配额）。
@@ -464,8 +519,23 @@ export function trackGuestPopup(params: {
     }
   }
   g.popupGuests.add(win);
+  if (openerIso) {
+    (g.popupGuestMeta ??= new Map()).set(win, openerIso);
+  }
   const gwc = win.webContents;
-  log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });
+  log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size, ...(openerIso ? { isolated: true } : {}) });
+  if (openerIso) {
+    gwc.on('preload-error', (_e, preloadPath, error) => {
+      params.secretRegistry?.markPreloadError(openerIso.secretContextId);
+      log.error('web.preload', 'isolated guest preload failed', { sessionId: g.sessionId, preloadPath }, error);
+    });
+    gwc.on('before-input-event', (event, input) => {
+      const tainted = Boolean(params.secretRegistry?.isContextTainted(openerIso.secretContextId));
+      if (isBlockedIsolatedOrTaintedInput(input, true, tainted)) {
+        event.preventDefault();
+      }
+    });
+  }
   gwc.setWindowOpenHandler((details) =>
     dispatchWindowOpen({
       g,
@@ -484,10 +554,14 @@ export function trackGuestPopup(params: {
     if (params.blockFileNavigation(g, details.url)) details.preventDefault();
   });
   attachHarnessFrameGuard(gwc, g.sessionId);
-  gwc.on('did-create-window', (child) => trackGuestPopup({ ...params, win: child }));
+  gwc.on('did-create-window', (child) => trackGuestPopup({ ...params, win: child, openerIso }));
   win.on('closed', () => {
     g.popupGuests.delete(win);
+    g.popupGuestMeta?.delete(win);
     log.info('web.pop', 'guest popup closed', { sessionId: g.sessionId, count: g.popupGuests.size });
+    if (openerIso) {
+      params.onIsolatedGuestClosed?.(openerIso.partitionOverride);
+    }
   });
   gwc.on('render-process-gone', (_e, details) => {
     log.warn('web.pop', 'guest popup render gone', { sessionId: g.sessionId, reason: details.reason });
@@ -518,8 +592,8 @@ export function syncTabNavigation(
   tab.ownership = classifyWebUrl(tab.url, g.root, rules);
   hooks.pushState(g);
   if (tab.annotating && tab.ownership !== prevOwnership) hooks.pushAnnotateMode(g, tab);
-  if (tab.url) poolNoteUrl(g.root, tab.url, g.sessionId);
-  if (tab.id === g.activeTabId && tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
+  if (tab.url && !isTabIsolated(tab)) poolNoteUrl(g.root, tab.url, g.sessionId);
+  if (tab.id === g.activeTabId && tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl && !isTabIsolated(tab)) {
     void hooks.onRecordNavigate(g, tab, tab.url);
   }
 }
@@ -854,9 +928,14 @@ export function handleBeforeInputEvent(params: {
   annotate: (id: string, active: boolean) => Promise<void>;
   setRecord: (id: string, active: boolean) => Promise<void>;
   reload?: (id: string, hard: boolean) => void;
+  secretRegistry?: SecretContextRegistry;
 }): void {
   const { id, tab, event, input } = params;
   if (input.type !== 'keyDown') return;
+  if (isBlockedIsolatedOrTaintedInput(input, isTabIsolated(tab), isTabTainted(tab, params.secretRegistry))) {
+    event.preventDefault();
+    return;
+  }
   const reloadHit = matchWebReloadShortcut({
     key: input.key,
     ctrlKey: input.control,

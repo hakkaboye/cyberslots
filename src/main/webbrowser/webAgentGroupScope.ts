@@ -6,6 +6,7 @@
  */
 import type { WebTabOwner } from '../../shared/webBrowser';
 import type { WebGroup, WebTab } from './webBrowserTypes';
+import { secretContextIdOfTab } from './webSecretTaintGuard';
 
 export type AgentSessionGroupResolver = (
   sessionId: string,
@@ -76,6 +77,8 @@ export function buildFrozenAgentTabTargets(
   visible: boolean;
   frozen: true;
   ready: false;
+  partitionOverride?: string;
+  secretContextId?: string;
 }> {
   if (!g) return [];
   return g.tabs
@@ -99,6 +102,8 @@ export function buildFrozenAgentTabTargets(
       visible: false,
       frozen: true as const,
       ready: false as const,
+      ...(tab.partitionOverride ? { partitionOverride: tab.partitionOverride } : {}),
+      ...(secretContextIdOfTab(tab) ? { secretContextId: secretContextIdOfTab(tab) } : {}),
     }));
 }
 

@@ -8,6 +8,7 @@ import type { BrowserWindow, WebContentsView } from 'electron';
 import { IPC } from '../../shared/ipc';
 import { cutText } from '../../shared/text';
 import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry, type WebShortcutEvent, type WebTabOwner, type WebWriteAck } from '../../shared/webBrowser';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
@@ -29,8 +30,17 @@ import {
   recordPartialClearCutoff,
   type WebEvidenceProjection,
 } from './webEvidenceProjection';
-import { noteRecordSignal } from './recordEvidence';
 import { OFF, type WebGroup, type WebTab } from './webBrowserTypes';
+import {
+  buildAgentNewTabResult,
+  buildTabIsolationFields,
+  isTabEligibleForAgentStorage,
+  isTabReadStillClean,
+  isTabTainted,
+  noteDialogSignalIfClean,
+  resolveIsolatedPartitionSpec,
+  secretContextIdOfTab,
+} from './webSecretTaintGuard';
 import { isPopupReady } from './popupWindowSecurity';
 import { ensureOffscreenTabView } from './webViewMount';
 import { ExecutionContextCache } from './executionContextCache';
@@ -77,6 +87,9 @@ export interface WebAgentBridgeEnv {
   pushState: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
   sendPopupShortcut?: (popup: BrowserWindow, evt: WebShortcutEvent) => void;
+  secretRegistry?: SecretContextRegistry;
+  getSecretRegistry?: () => SecretContextRegistry | undefined;
+  awaitBeforePartitionReuse?: (partition: string | undefined) => Promise<void>;
 }
 
 export interface AgentViewportOptions {
@@ -106,6 +119,14 @@ export class WebAgentBridgeHost {
   private groupResolver: AgentSessionGroupResolver | null = null;
 
   constructor(private readonly env: WebAgentBridgeEnv) {}
+
+  private registry(): SecretContextRegistry | undefined {
+    return this.env.secretRegistry ?? this.env.getSecretRegistry?.();
+  }
+
+  private taintGen(): number {
+    return this.registry()?.taintedGeneration() ?? 0;
+  }
 
   setGroupResolver(fn: AgentSessionGroupResolver | null): void {
     this.groupResolver = fn;
@@ -344,8 +365,7 @@ export class WebAgentBridgeHost {
     }
     if (method === 'Page.javascriptDialogOpening') {
       if (sessionId) return;
-      const d = params as { type?: string; message?: string };
-      noteRecordSignal(tab, 'dialog', String(d.type || 'dialog') + (d.message ? ' "' + String(d.message).slice(0, 60) + '"' : ''));
+      noteDialogSignalIfClean(tab, params as { type?: string; message?: string }, this.registry());
       return;
     }
     if (method === 'Runtime.executionContextCreated') {
@@ -481,8 +501,8 @@ export class WebAgentBridgeHost {
   }
 
   /** 当前暴露给 agent 的 CDP 目标集。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; pendingUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; pendingUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean }> = [];
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; pendingUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean; partitionOverride?: string; secretContextId?: string }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; lastValidUrl?: string; pendingUrl?: string; title: string; tabId: string; epoch: number; owner: WebTabOwner; ownerSessionId?: string; active: boolean; visible: boolean; partitionOverride?: string; secretContextId?: string }> = [];
     for (const g of this.env.groups.values()) {
       for (const tab of g.tabs) {
         if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
@@ -502,6 +522,8 @@ export class WebAgentBridgeHost {
           ownerSessionId: tabOwnerSessionId(g, tab),
           active: tab.id === g.activeTabId,
           visible: this.isTabVisible(g, tab),
+          partitionOverride: tab.partitionOverride,
+          secretContextId: secretContextIdOfTab(tab),
         });
       }
     }
@@ -527,6 +549,8 @@ export class WebAgentBridgeHost {
     visible: boolean;
     frozen?: boolean;
     ready?: boolean;
+    partitionOverride?: string;
+    secretContextId?: string;
   }> {
     const groupSessionId = this.resolveGroupSessionId(sessionId);
     const live = filterAgentLiveTabs(this.agentListTargets(), groupSessionId, sessionId);
@@ -637,6 +661,10 @@ export class WebAgentBridgeHost {
     }
   }
 
+  agentIsDebuggerAttached(webContentsId: number): boolean {
+    return Boolean(this.findTabByWc(webContentsId)?.tab.dbg?.isAttached());
+  }
+
   agentGetExecutionContexts(webContentsId: number, targetSessionId?: string) {
     return this.execCtxCache.list(webContentsId, targetSessionId);
   }
@@ -685,6 +713,7 @@ export class WebAgentBridgeHost {
         isHostLocked: () => this.env.isHostLocked?.() ?? false,
         isScreencastActive: (tab) =>
           Boolean(tab.screencastActive || (this.pendingScreencastStarts.get(tab) ?? 0) > 0),
+        secretRegistry: this.registry(),
       },
       webContentsId,
       qualityOrOpts,
@@ -695,23 +724,17 @@ export class WebAgentBridgeHost {
     sessionId: string,
     root: string,
     opts?: { isolatedContext?: boolean | string; keepAlive?: boolean },
-  ): Promise<{ targetId: string; tabId: string } | null> {
+  ): Promise<{ targetId: string; tabId: string; partitionOverride?: string; secretContextId?: string } | null> {
     const { groupSessionId, root: groupRoot } = resolveAgentGroupTarget(this.groupResolver, sessionId, root);
     const seq = ++this.newTabSeq;
     this.newTabSeqBySession.set(groupSessionId, seq);
     this.lastNewTabFailure.delete(groupSessionId);
+    const iso = resolveIsolatedPartitionSpec(sessionId, opts?.isolatedContext, () => ++this.isoSeq);
+    await this.env.awaitBeforePartitionReuse?.(iso.partitionOverride);
     let g = this.env.groups.get(groupSessionId);
     const createdNewGroup = !g;
     if (!g) g = this.env.createGroup(groupSessionId, '', groupRoot, { skipInitialTab: true });
-    let partitionOverride: string | undefined;
-    let ephemeralPartition = false;
-    if (typeof opts?.isolatedContext === 'string' && opts.isolatedContext.trim()) {
-      partitionOverride = `iso-agent-${sessionId}-${encodeURIComponent(opts.isolatedContext.trim())}`;
-    } else if (opts?.isolatedContext === true) {
-      partitionOverride = `iso-agent-${sessionId}-e-${++this.isoSeq}`;
-      ephemeralPartition = true;
-    }
-    const tab = this.createAgentTab(g, sessionId, partitionOverride, ephemeralPartition, opts?.keepAlive === true);
+    const tab = this.createAgentTab(g, sessionId, iso, opts?.keepAlive === true);
     if (!tab) {
       if (createdNewGroup && g.tabs.length === 0 && this.env.closeTransientGroup) {
         this.env.closeTransientGroup(g, { preserveLastFailure: true });
@@ -748,14 +771,13 @@ export class WebAgentBridgeHost {
       this.lastNewTabFailure.delete(groupSessionId);
     }
     this.env.pushState(g);
-    return { targetId: tab.mainFrameId!, tabId: tab.id };
+    return buildAgentNewTabResult(tab.mainFrameId!, tab.id, iso);
   }
 
   private createAgentTab(
     g: WebGroup,
     callerSessionId: string,
-    partitionOverride?: string,
-    ephemeralPartition = false,
+    iso: { partitionOverride?: string; ephemeralPartition?: boolean; secretContextId?: string },
     keepAlive = false,
   ): WebTab | null {
     if (g.tabs.length >= this.env.tabLimit()) {
@@ -779,8 +801,7 @@ export class WebAgentBridgeHost {
       dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),
       agentViewport: { ...DEFAULT_AGENT_VIEWPORT },
-      ...(partitionOverride ? { partitionOverride } : {}),
-      ...(ephemeralPartition ? { ephemeralPartition: true } : {}),
+      ...buildTabIsolationFields(iso),
     };
     g.tabs.push(tab);
     tab.view = this.env.buildView(g, tab, false);
@@ -985,7 +1006,9 @@ export class WebAgentBridgeHost {
     const groupSessionId = this.resolveGroupSessionId(sessionId);
     const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab || !canCallerAccessTab(g, tab, sessionId)) return { ok: false, visible: false, popped: false };
+    if (!g || !tab || !canCallerAccessTab(g, tab, sessionId) || isTabTainted(tab, this.registry())) {
+      return { ok: false, visible: false, popped: false };
+    }
     this.env.activateTab(groupSessionId, tabId);
     // Agent 工具触发的切页/解冻（focus=false）只切换目标 tab，不唤起或聚焦独立弹出窗，避免打断用户输入；
     // 用户在面板点击查看（默认 focus=true）仍恢复/置前/聚焦弹出窗。
@@ -1090,12 +1113,14 @@ export class WebAgentBridgeHost {
   } | null> {
     const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab) return null;
+    if (!g || !tab || isTabTainted(tab, this.registry())) return null;
+    const genBefore = this.taintGen();
     try {
       if (tab.view && !tab.dead) await this.env.ensureDebugger(g, tab);
     } catch {
       /* 返回已捕获缓冲 */
     }
+    if (!isTabReadStillClean(tab, genBefore, this.registry())) return null;
     const timings: Record<string, {
       dnsMs?: number;
       tcpMs?: number;
@@ -1145,7 +1170,10 @@ export class WebAgentBridgeHost {
     opts?: NetBodyFetchOptions,
   ): Promise<Map<string, NetBodyOutcome>> {
     const tab = this.env.groups.get(this.resolveGroupSessionId(sessionId))?.tabs.find((t) => t.id === tabId);
-    return collectNetworkBodies(tab, ids, opts);
+    if (!tab || isTabTainted(tab, this.registry())) return new Map();
+    const genBefore = this.taintGen();
+    const res = await collectNetworkBodies(tab, ids, opts);
+    return isTabReadStillClean(tab, genBefore, this.registry()) ? res : new Map();
   }
 
   async agentStorageSnapshot(
@@ -1162,9 +1190,11 @@ export class WebAgentBridgeHost {
     const groupSessionId = this.resolveGroupSessionId(sessionId);
     const g = this.env.groups.get(groupSessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
-    if (!g || !tab || tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
+    if (!g || !isTabEligibleForAgentStorage(tab, this.registry())) return null;
+    const genBefore = this.taintGen();
     try {
       const dbg = await this.env.ensureDebugger(g, tab);
+      if (!isTabReadStillClean(tab, genBefore, this.registry())) return null;
       const origin = new URL(tab.url).origin;
       let rawEntries: Array<[string, string]> = [];
       if (storageType === 'cookies') {
@@ -1182,6 +1212,7 @@ export class WebAgentBridgeHost {
         }) as { entries?: Array<[string, string]> } | undefined;
         rawEntries = res?.entries ?? [];
       }
+      if (!isTabReadStillClean(tab, genBefore, this.registry())) return null;
       const wanted = keys && keys.length > 0 ? new Set(keys) : undefined;
       const keyPrefix = typeof prefix === 'string' && prefix ? prefix : undefined;
       const entries = rawEntries
@@ -1234,7 +1265,7 @@ export class WebAgentBridgeHost {
   }
 
   debugPush(g: WebGroup, tab: WebTab, kind: 'console' | 'network', entry: WebConsoleEntry | WebNetworkEntry): void {
-    if (!tab.debugWatch) return;
+    if (!tab.debugWatch || isTabTainted(tab, this.registry())) return;
     if (kind === 'network') {
       const buf = tab.debugPending.network;
       const i = buf.findIndex((e) => e.id === (entry as WebNetworkEntry).id);
@@ -1255,7 +1286,7 @@ export class WebAgentBridgeHost {
     const pending = tab.debugPending;
     if (!pending.console.length && !pending.network.length) return;
     tab.debugPending = { console: [], network: [] };
-    if (this.env.groups.get(g.sessionId) !== g || tab.id !== g.activeTabId) return;
+    if (this.env.groups.get(g.sessionId) !== g || tab.id !== g.activeTabId || isTabTainted(tab, this.registry())) return;
     this.env.send(IPC.webDebugEvent, {
       sessionId: g.sessionId,
       epoch: g.epoch,
@@ -1265,11 +1296,11 @@ export class WebAgentBridgeHost {
     });
   }
 
-  /** 同步构造指定 `(epoch, tabId)` 的归一化证据投影（epoch 失配或 tab 消失返回 undefined）。 */
+  /** 同步构造指定 `(epoch, tabId)` 的归一化证据投影（epoch 失配、tab 消失或 tainted 返回 undefined）。 */
   agentEvidenceProjection(sessionId: string, epoch: number, tabId: string): WebEvidenceProjection | undefined {
     const g = this.env.groups.get(this.resolveGroupSessionId(sessionId));
     const tab = g?.epoch === epoch ? g.tabs.find((t) => t.id === tabId) : undefined;
-    return tab ? buildBuiltinEvidenceProjection(tab) : undefined;
+    return tab && !isTabTainted(tab, this.registry()) ? buildBuiltinEvidenceProjection(tab) : undefined;
   }
 
   debugClear(sessionId: string): WebWriteAck {

@@ -51,6 +51,8 @@ interface PendingSave {
   username: string;
   password: string;
   sessionId?: string;
+  tabId?: string;
+  secretContextId?: string;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -163,6 +165,18 @@ export class WebPasswordStore {
     return p.sessionId;
   }
 
+  /** 查询待决保存请求绑定的秘密上下文信息（供 IPC 答复复核隔离/tainted 态）。 */
+  pendingContextInfo(requestId?: string): { sessionId?: string; tabId?: string; secretContextId?: string } | undefined {
+    const p = this.pending;
+    if (!p || !requestId || p.requestId !== requestId) return undefined;
+    return { sessionId: p.sessionId, tabId: p.tabId, secretContextId: p.secretContextId };
+  }
+
+  /** 上下文进入 tainted 态时立即丢弃关联的挂起明文保存请求并清屏。 */
+  dropPendingForContext(secretContextId: string): void {
+    if (this.pending?.secretContextId === secretContextId) this.dropPending(true);
+  }
+
   /** 会话组销毁或关闭时清理该会话挂起的明文保存请求并清屏。 */
   cancelForSession(sessionId: string): void {
     if (this.pending?.sessionId === sessionId) this.dropPending(true);
@@ -187,8 +201,9 @@ export class WebPasswordStore {
    * 页面登录行为捕获。同 origin+username 且密码相同 = 静默刷新 lastUsed 不打扰；
    * 黑名单站点 / 开关关闭 / safeStorage 不可用 = 直接丢弃；其余挂起确认框。
    */
-  capture(raw: WebPasswordCapture, sessionId?: string): void {
+  capture(raw: WebPasswordCapture, sessionId?: string, ctxMeta?: { tabId?: string; secretContextId?: string }): void {
     if (!this.opts.enabled() || !this.available()) return;
+    if (ctxMeta?.secretContextId) return;
     const origin = String(raw?.origin ?? '');
     const username = String(raw?.username ?? '');
     const password = String(raw?.password ?? '');
@@ -208,6 +223,8 @@ export class WebPasswordStore {
     const requestId = `pw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     this.pending = {
       requestId, origin, username, password, sessionId,
+      ...(ctxMeta?.tabId ? { tabId: ctxMeta.tabId } : {}),
+      ...(ctxMeta?.secretContextId ? { secretContextId: ctxMeta.secretContextId } : {}),
       timer: setTimeout(() => this.dropPending(true), PENDING_TTL_MS),
     };
     const ask: WebPasswordSaveAsk = {

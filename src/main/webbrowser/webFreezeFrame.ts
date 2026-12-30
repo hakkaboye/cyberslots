@@ -16,8 +16,10 @@
 
 import type { BrowserWindow } from 'electron';
 
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { withTimeout } from '../util/async';
 import type { WebGroup, WebTab } from './webBrowserTypes';
+import { isTabReadStillClean, isTabTainted } from './webSecretTaintGuard';
 
 export const FREEZE_CAPTURE_TIMEOUT_MS = 120;
 export const FREEZE_JPEG_QUALITY = 80;
@@ -35,6 +37,7 @@ export interface FreezeFrameCaptureDeps {
   activeTab: (g: WebGroup) => WebTab;
   hideView: () => void;
   timeoutMs?: number;
+  secretRegistry?: SecretContextRegistry;
 }
 
 function encodeFreezeImage(img: Electron.NativeImage): string | null {
@@ -73,11 +76,12 @@ export async function captureFreezeFrameAndHide(deps: FreezeFrameCaptureDeps): P
   }
   const tab = activeTab(g);
   const view = tab?.view;
-  if (!tab || tab.dead || tab.frozen || !view || (tab.status !== 'ready' && tab.status !== 'loading')) {
+  if (!tab || tab.dead || tab.frozen || !view || (tab.status !== 'ready' && tab.status !== 'loading') || isTabTainted(tab, deps.secretRegistry)) {
     bumpFreezeSeq(g);
     hideView();
     return null;
   }
+  const genBefore = deps.secretRegistry?.taintedGeneration() ?? 0;
   const bounds = typeof view.getBounds === 'function' ? view.getBounds() : null;
   if (!bounds || bounds.width <= 0 || bounds.height <= 0) {
     bumpFreezeSeq(g);
@@ -102,7 +106,13 @@ export async function captureFreezeFrameAndHide(deps: FreezeFrameCaptureDeps): P
       timeoutMs,
       'FREEZE_CAPTURE_TIMEOUT',
     );
-    if (g.freezeSeq !== seq || g.popped || g.epoch !== captureEpoch || activeTab(g)?.id !== captureTabId) {
+    if (
+      g.freezeSeq !== seq ||
+      g.popped ||
+      g.epoch !== captureEpoch ||
+      activeTab(g)?.id !== captureTabId ||
+      !isTabReadStillClean(tab, genBefore, deps.secretRegistry)
+    ) {
       return null;
     }
     hideView();

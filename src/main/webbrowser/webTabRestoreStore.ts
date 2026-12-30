@@ -140,7 +140,7 @@ export function extractPersistableGroup(g: WebGroup): PersistedWebGroup | null {
   for (let i = 0; i < g.tabs.length && tabs.length < MAX_PERSISTED_TABS; i++) {
     const tab = g.tabs[i]!;
     if (tab.id === g.activeTabId) origActiveIdx = i;
-    if (tab.owner !== 'user' || tab.ephemeralPartition || tab.partitionOverride) continue;
+    if (tab.owner !== 'user' || tab.ephemeralPartition || tab.partitionOverride || tab.secretContextId) continue;
     const url = sanitizeRestorableUrl(tab.url);
     if (!url) continue;
     if (tab.id === g.activeTabId) activeIndex = tabs.length;

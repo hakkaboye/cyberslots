@@ -652,7 +652,7 @@ describe('接线层守卫（静态源 AST）', () => {
     expect(earlyIfs).toHaveLength(2);
     const conditions = earlyIfs.map((s) => s.expression.getText(SERVICE_SF).replace(/\s+/g, ''));
     expect(conditions).toEqual([
-      'wc.isDestroyed()||this.groups.get(g.sessionId)!==g||!g.tabs.includes(tab)',
+      'wc.isDestroyed()||this.groups.get(g.sessionId)!==g||!g.tabs.includes(tab)||isTabTainted(tab,this.secretRegistry)',
       'tab.view?.webContents!==wc',
     ]);
     // 顺序：两条守卫在前，执行调用在后（且方法体内没有第三类语句）。
@@ -832,7 +832,8 @@ function scanNavLogRedaction(sf: ts.SourceFile): { violations: string[]; seen: s
             if (name !== 'url' && name !== 'target') continue;
             seen.push(name);
             const init = prop.initializer;
-            const wrapped = ts.isCallExpression(init) && init.expression.getText(sf) === 'redactUrlForTool';
+            const calleeName = ts.isCallExpression(init) ? init.expression.getText(sf) : '';
+            const wrapped = calleeName === 'redactUrlForTool' || calleeName === 'redactLogUrlForTab';
             if (!wrapped) violations.push(`${name}: ${init.getText(sf)} @${lineOf(prop)}`);
           }
         }
@@ -872,7 +873,16 @@ describe('契约 415 端到端：导航日志地址脱敏（静态源）', () =>
     const good = ts.createSourceFile('good.ts', [
       "log.info('s', 'm', { 'target': redactUrlForTool(target), ['url']: redactUrlForTool(wc.getURL()) });",
       "log['warn']('s', 'm', { target: redactUrlForTool(d.target) });",
+      "log.info('s', 'm', { url: redactLogUrlForTab(tab, url, this.secretRegistry) });",
     ].join('\n'), ts.ScriptTarget.Latest, true);
     expect(scanNavLogRedaction(good).violations).toEqual([]);
+  });
+
+  it('redactLogUrlForTab 严格收紧 redactUrlForTool：普通页脱敏 query/hash，隔离页完全省略', async () => {
+    const { redactLogUrlForTab } = await import('./webSecretTaintGuard');
+    expect(redactLogUrlForTab({ partitionOverride: undefined, secretContextId: undefined }, 'https://a.test/p?token=secret&ok=1#frag'))
+      .toBe('https://a.test/p?token=***&ok=1');
+    expect(redactLogUrlForTab({ partitionOverride: 'iso-agent-n:s1:auth', secretContextId: 'builtin:iso-agent-n:s1:auth' }, 'https://a.test/secret'))
+      .toBeUndefined();
   });
 });

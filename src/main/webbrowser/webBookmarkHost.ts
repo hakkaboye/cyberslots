@@ -69,6 +69,7 @@ export interface WebBookmarkHostDeps {
   sendPopupChanged: (popup: BrowserWindow, snapshot: WebBookmarkSnapshot) => void;
   sendPopupAction: (popup: BrowserWindow, action: WebPopupBookmarkAction) => void;
   sendPopupShortcut: (popup: BrowserWindow, evt: WebShortcutEvent) => void;
+  isTabTainted?: (tab: WebTab) => boolean;
 }
 
 const MAX_HTML_IMPORT_BYTES = 16 * 1024 * 1024;
@@ -307,6 +308,7 @@ export class WebBookmarkHost {
     const popup = g?.popup;
     if (!g || !g.popped || !popup || popup.isDestroyed()) return;
     const tab = this.deps.activeTab(g);
+    if (this.deps.isTabTainted?.(tab)) return;
     const snap = getBookmarkSnapshot();
     const spec = buildPopupBookmarkMenuSpec({
       request: req,
@@ -343,6 +345,7 @@ export class WebBookmarkHost {
   ): void {
     const sessionId = g.sessionId;
     if (!this.isLivePopupGroup(g, popup)) return;
+    if (this.deps.isTabTainted?.(this.deps.activeTab(g))) return;
     switch (action.kind) {
       case 'open-url':
         if (action.inNewTab) this.deps.tabNew(sessionId, action.url);

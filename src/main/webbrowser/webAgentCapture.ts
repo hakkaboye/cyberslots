@@ -12,6 +12,7 @@ import type { BrowserWindow } from 'electron';
 
 import { WEB_AGENT_DEFAULT_VIEWPORT } from '../../shared/webBrowser';
 import { L } from '../i18n';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { fullPageCaptureGeometry } from '../util/captureSurfacePolicy';
 import { withTimeout } from '../util/async';
 import {
@@ -26,6 +27,7 @@ import {
   type BuiltinCaptureDiagnostics,
 } from '../util/captureSurfacePolicy';
 import type { WebGroup, WebTab } from './webBrowserTypes';
+import { isTabReadStillClean, isTabTainted } from './webSecretTaintGuard';
 
 export interface AgentCaptureOptions {
   format?: 'png' | 'jpeg' | 'webp';
@@ -49,6 +51,7 @@ export interface AgentCaptureHost {
   isHostLocked?: () => boolean;
   reencodeJpegToPng?: (jpegBase64: string) => string | undefined;
   isScreencastActive?: (tab: WebTab) => boolean;
+  secretRegistry?: SecretContextRegistry;
 }
 
 const DEFAULT_AGENT_VIEWPORT = WEB_AGENT_DEFAULT_VIEWPORT;
@@ -377,6 +380,11 @@ export async function captureAgentTabImpl(
     recordDiag(false, plan.code);
     throw new Error(plan.message);
   }
+  const taintGenBefore = host.secretRegistry?.taintedGeneration() ?? 0;
+  if (isTabTainted(hit.tab, host.secretRegistry)) {
+    recordDiag(false, 'SECRET_CONTEXT_TAINTED');
+    throw new Error('SECRET_CONTEXT_TAINTED: Screenshot blocked on protected credential context');
+  }
   if (!tabVisible) {
     host.ensureTabMountedForOffscreen(hit.g, hit.tab);
   }
@@ -508,6 +516,10 @@ export async function captureAgentTabImpl(
     fmt: 'png' | 'jpeg' | 'webp',
     crop: AgentCaptureOptions['clip'],
   ): string => {
+    if (!isTabReadStillClean(hit.tab, taintGenBefore, host.secretRegistry)) {
+      recordDiag(false, 'SECRET_CONTEXT_TAINTED');
+      throw new Error('SECRET_CONTEXT_TAINTED: Screenshot discarded after credential context taint');
+    }
     try {
       const encoded = encodeCaptureWithClip(raw, fmt, q, crop);
       recordDiag(true);

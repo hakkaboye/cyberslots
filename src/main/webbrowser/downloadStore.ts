@@ -47,6 +47,8 @@ export interface DownloadRecord {
   agentOwnerSessionId?: string;
   /** 仅 agent 页签下载持有：发起页签稳定身份键 `${epoch}:${tabId}`（主进程私有不可变，投影与回执永不外泄）。 */
   originTabKey?: string;
+  /** 仅隔离上下文下载持有：秘密上下文 ID（主进程私有不可变，投影与回执永不外泄）。 */
+  secretContextId?: string;
 }
 
 /** 已结束（不再变化，可回收 / 可移除）。 */
@@ -94,6 +96,7 @@ export class WebDownloadStore {
     startedAt: number;
     agentOwnerSessionId?: string;
     originTabKey?: string;
+    secretContextId?: string;
   }): DownloadRecord {
     const rec: DownloadRecord = {
       id: `dl-${(++this.seq).toString(36)}-${input.startedAt.toString(36)}`,
@@ -111,6 +114,7 @@ export class WebDownloadStore {
       wcId: input.wcId,
       ...(input.agentOwnerSessionId ? { agentOwnerSessionId: input.agentOwnerSessionId } : {}),
       ...(input.originTabKey ? { originTabKey: input.originTabKey } : {}),
+      ...(input.secretContextId ? { secretContextId: input.secretContextId } : {}),
     };
     this.items.push(rec);
     this.trim();
@@ -127,7 +131,7 @@ export class WebDownloadStore {
   }
 
   /** 增量更新（进度 / 状态流转 / 可续传标记）。返回更新后的记录。 */
-  patch(id: string, patch: Partial<Omit<DownloadRecord, 'id' | 'sessionId' | 'agentOwnerSessionId' | 'originTabKey'>>): DownloadRecord | undefined {
+  patch(id: string, patch: Partial<Omit<DownloadRecord, 'id' | 'sessionId' | 'agentOwnerSessionId' | 'originTabKey' | 'secretContextId'>>): DownloadRecord | undefined {
     const rec = this.get(id);
     if (!rec) return undefined;
     Object.assign(rec, patch);
@@ -137,6 +141,19 @@ export class WebDownloadStore {
   /** 置终态（完成 / 中断置未读；取消不置 —— 用户自己点的）。 */
   finish(id: string, state: Exclude<WebDownloadState, 'progressing' | 'paused'>, endedAt: number): DownloadRecord | undefined {
     return this.patch(id, { state, endedAt, unread: state !== 'cancelled' });
+  }
+
+  /** 按 secretContextId 全表扫描记录（不依赖 sessionId 非空，供 tainted 同步清理）。 */
+  listBySecretContext(secretContextId: string): DownloadRecord[] {
+    return this.items.filter((r) => r.secretContextId === secretContextId);
+  }
+
+  /** 强制移除记录（含在途记录，仅用于 secretContextId tainted 紧急清场）。 */
+  forceRemove(id: string): boolean {
+    const i = this.items.findIndex((r) => r.id === id);
+    if (i < 0) return false;
+    this.items.splice(i, 1);
+    return true;
   }
 
   /** 移除单条（只允许终态：在途记录必须走取消，否则用户会看着它消失却仍在写盘）。 */
