@@ -215,6 +215,7 @@ export function processProjectionTxBatch(
     ops: MessageOp[];
     hydratedAtOps: boolean;
     lastTextDeltaTurnId?: number;
+    lastTailId?: string;
     lastActivityEvent?: EngineEvent;
   }
   const pendingStreamBySession = new Map<string, PendingStreamRun>();
@@ -249,13 +250,25 @@ export function processProjectionTxBatch(
     let nextUi = ensureUi(sid);
     if (run.ops.length > 0) {
       const prevMsgs = nextUi.messages;
+      const prevTailId = prevMsgs[prevMsgs.length - 1]?.id;
+      const pagedTailDrifted = Boolean(run.lastTailId && run.lastTailId !== prevTailId);
+      let pagedTailRecoveryQueued = false;
       const applied = applyOpsWithFileToolTick(prevMsgs, run.ops, (op) => {
-        if (nextUi.hydrated && !isPagedSessionWindow(sid)) {
-          tx.postCommitEffects.push(() => {
-            projectorPerfTracker.noteRehydrate('missingAnchor');
-            deps.scheduleMissingAnchorHydration(get, sid, op.afterId ?? '');
-          });
+        if (!nextUi.hydrated || isHistoricalPagedSessionWindow(sid)) return;
+        if (isPagedSessionWindow(sid)) {
+          if (!pagedTailRecoveryQueued && (pagedTailDrifted || op.id === run.lastTailId)) {
+            pagedTailRecoveryQueued = true;
+            tx.postCommitEffects.push(() => {
+              projectorPerfTracker.noteRehydrate('missingAnchor');
+              void get().hydrateSessionPage(sid, { direction: 'tail' }).catch(() => undefined);
+            });
+          }
+          return;
         }
+        tx.postCommitEffects.push(() => {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
+          deps.scheduleMissingAnchorHydration(get, sid, op.afterId ?? '');
+        });
       });
       if (applied.hitDeferredAppendText && nextUi.hydrated && !isHistoricalPagedSessionWindow(sid)) {
         tx.postCommitEffects.push(() => scheduleDeferredTailRefresh(get, sid));
@@ -352,6 +365,7 @@ export function processProjectionTxBatch(
       if (hasOps) {
         for (const op of ops!) run.ops.push(op);
       }
+      if (typeof tailId === 'string') run.lastTailId = tailId;
       if (event.type === 'text.delta') run.lastTextDeltaTurnId = event.turnId;
       if (deps.isActivitySideEffectEvent(event) && !(event.type === 'text.delta' && !event.text)) {
         run.lastActivityEvent = event;

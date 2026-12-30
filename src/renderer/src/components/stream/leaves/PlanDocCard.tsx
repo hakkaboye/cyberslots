@@ -245,16 +245,18 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
             <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
               <Tip content={t('planDownload')}>
               <button
-                onClick={() => downloadMarkdown(title, msg.text)}
-                className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                disabled={isDeferredPlan}
+                onClick={() => !isDeferredPlan && downloadMarkdown(title, msg.text)}
+                className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Download size={13} />
               </button>
               </Tip>
               <Tip content={isCopied() ? t('copied') : t('planCopy')}>
               <button
+                disabled={isDeferredPlan}
                 onClick={copy}
-                className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isCopied() ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
               </button>
@@ -318,8 +320,9 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
               <div className="flex shrink-0 items-center gap-1">
                 <Tip content={t('planDownload')}>
                 <button
-                  onClick={() => downloadMarkdown(title, msg.text)}
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  disabled={isDeferredPlan}
+                  onClick={() => !isDeferredPlan && downloadMarkdown(title, msg.text)}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <Download size={14} />
                 </button>

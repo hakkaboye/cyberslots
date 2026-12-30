@@ -1204,4 +1204,188 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
     expect(bodyGet).toHaveBeenCalledTimes(2);
     expect(latest?.command).toBe('CMD_REV_TWO');
   });
+
+  it('Round-6 P1/P2 回归：patchTool 显式替换/清空 transcript 或 contentUnset 剥离旧投影 *Ref + 批流尾缺锚点补拉尾页 + UserBubble 延迟选区水合失败中止复制', async () => {
+    // 1) Neon R6 P1 #1/#2 & P2 #2：显式 transcript: [] 与 contentUnset 必须剥离陈旧投影引用，bodyRef + contentUnset/unsetProgress/locations 触发重拉
+    const projectedTool: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      id: 'tc-r6-unset',
+      kind: 'tool_call',
+      turnId: 1,
+      createdAt: 100,
+      toolCallId: 'call-r6-unset',
+      toolName: 'edit',
+      toolKind: 'edit',
+      title: 'Edit',
+      status: 'completed',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
+      content: {
+        textRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 10_000 },
+        diffRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 10_000 },
+        additions: 8,
+        deletions: 3,
+        progress: {
+          transcriptRef: '__inline__',
+          transcriptCount: 12,
+        },
+      },
+    };
+    const r6Report = applyOpsTolerantWithReport([projectedTool], [
+      {
+        op: 'patchTool',
+        id: 'tc-r6-unset',
+        patch: {
+          contentUnset: ['text', 'diff'],
+          progress: { transcript: [] },
+        },
+      },
+    ]);
+    expect(r6Report.deferredAppendTextIds).toEqual(['tc-r6-unset']);
+    const afterUnset = r6Report.messages[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(afterUnset.content?.textRef).toBeUndefined();
+    expect(afterUnset.content?.diffRef).toBeUndefined();
+    expect(afterUnset.content?.additions).toBeUndefined();
+    expect(afterUnset.content?.deletions).toBeUndefined();
+    expect(afterUnset.content?.progress?.transcript).toEqual([]);
+    expect(afterUnset.content?.progress?.transcriptRef).toBeUndefined();
+    expect(afterUnset.content?.progress?.transcriptCount).toBeUndefined();
+
+    // locations-only 更新命中 bodyRef 也必须触发重拉
+    const locOnlyReport = applyOpsTolerantWithReport(
+      [{ ...projectedTool, id: 'tc-r6-loc', content: {} }],
+      [{ op: 'patchTool', id: 'tc-r6-loc', patch: { locations: ['src/a.ts'] } }],
+    );
+    expect(locOnlyReport.deferredAppendTextIds).toEqual(['tc-r6-loc']);
+
+    // 2) Kimi R6 P1 #3：分页尾窗口收到批量纯 text.delta 缺锚点且 tailId 已漂移 → 补调 hydrateSessionPage(tail)
+    const sid = 's-r6-paged-batch-anchor';
+    useSessionPageStore.getState().setPage(sid, {
+      sessionId: sid,
+      storeRev: 30,
+      totalCount: 100,
+      startIndex: 98,
+      endIndex: 100,
+      hasBefore: true,
+      hasAfter: false,
+      messages: [msg('m99', 9), msg('m100', 10)],
+      approxBytes: 256,
+    });
+    const hydrateSessionPage = vi.fn(async () => undefined);
+    const scheduleMissingAnchorHydration = vi.fn();
+    let state: Record<string, unknown> = {
+      sessions: [],
+      ui: {
+        [sid]: {
+          messages: [msg('m99', 9), msg('m100', 10)],
+          hydrated: true,
+          models: { current: '', available: [] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        } as SessionUiState,
+      },
+      planVisibilityBySession: {},
+      pendingMessages: {},
+      dispatching: {},
+      dispatchAcked: {},
+      sending: {},
+      efforts: {},
+      goals: {},
+      turnRetry: {},
+      planPreview: {},
+      hydrateSession: vi.fn(),
+      hydrateSessionPage,
+      setPlanPreview: vi.fn(),
+      refreshWorktreePending: vi.fn(async () => undefined),
+    };
+    const set = ((updater: unknown) => {
+      const patch = typeof updater === 'function' ? (updater as (s: ChatState) => Partial<ChatState>)(state as unknown as ChatState) : updater;
+      if (patch && typeof patch === 'object') state = { ...state, ...(patch as Record<string, unknown>) };
+    }) as Parameters<typeof processProjectionTxBatch>[0];
+    const get = (() => state as unknown as ChatState) as Parameters<typeof processProjectionTxBatch>[1];
+    const host = {
+      isBusyStatus: () => false,
+      noteActivity: vi.fn(),
+      touchHistory: vi.fn(),
+      clearPromptDispatchEpoch: vi.fn(),
+    } as unknown as DesktopProjectorHost;
+    const deps: ProjectionTxDeps = {
+      emptyUi: () => ({
+        messages: [],
+        models: { current: '', available: [] },
+        modes: { current: 'default', available: ['default'], planMode: false },
+        commands: [],
+      }),
+      touchActivity: (u) => u,
+      isMainOwnedQueueEvent: () => false,
+      isActivitySideEffectEvent: () => false,
+      resolveSessionPlanContext: () => ({ planModeAllowed: true, fallbackPermissionMode: 'default' }),
+      resolveRuntimePatch: () => undefined,
+      applyRuntimePatchToUi: (u) => u,
+      mergeKimiCatalogFromRuntimePatch: () => undefined,
+      kimiCatalogFromRuntimeUpdate: () => undefined,
+      syncKimiRuntimeCatalog: vi.fn(),
+      applyLightweightProjections: (u) => u,
+      findPendingRequest: () => null,
+      extractSessionCardSummary: () => ({ plan: null, summary: null, stats: null, step: null }),
+      scheduleMissingAnchorHydration,
+      syncUsageContextWindow: vi.fn(),
+      resolveActiveSessionViewMode: () => 'chat',
+      markActiveSessionRead: vi.fn(),
+      clearOverflowDismissIfResolved: vi.fn(),
+      clearDispatchAckRecord: (m) => m,
+      clearPromptDispatchEpoch: vi.fn(),
+      applyLiveTailOps: vi.fn(),
+      hasPendingOrInFlightTail: () => false,
+      invalidateLiveTail: vi.fn(),
+      invalidateLiveTailIfActive: vi.fn(),
+    };
+    processProjectionTxBatch(
+      set,
+      get,
+      host,
+      [
+        {
+          sessionId: sid,
+          ts: 3000,
+          event: { type: 'text.delta', turnId: 11, text: 'hello' },
+          ops: [{ op: 'put', id: 'm102', afterId: 'm101', msg: msg('m102', 11) }],
+          storeRev: 35,
+          totalCount: 102,
+          tailId: 'm102',
+        },
+      ],
+      deps,
+    );
+    expect(hydrateSessionPage).toHaveBeenCalledWith(sid, { direction: 'tail' });
+    expect(scheduleMissingAnchorHydration).not.toHaveBeenCalled();
+
+    // 3) Kimi R6 P1 #4：UserBubble 含内联文本 + 外置 selectionsRef，水合失败时中止复制（不写残缺文本进剪贴板）
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText, write: vi.fn(async () => undefined) },
+    });
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessageBodyGet: vi.fn(async () => null),
+    };
+    const userWithDeferredSel: UnifiedMessage = {
+      id: 'u-r6-copy-fail',
+      kind: 'user',
+      turnId: 1,
+      createdAt: 10,
+      text: 'See selection',
+      selectionsRef: { kind: 'sidecar-blob', ref: 'sel-missing.json', bytes: 12_000, count: 1 },
+    };
+    const { host: uHost } = mountNode(createElement(MessageItem, { msg: userWithDeferredSel, sessionId: sid }));
+    const copyBtn = Array.from(uHost.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label')?.includes('复制') || b.getAttribute('aria-label')?.toLowerCase().includes('copy'),
+    ) as HTMLButtonElement | undefined;
+    if (copyBtn) {
+      await act(async () => {
+        copyBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(writeText).not.toHaveBeenCalled();
+    }
+  });
 });

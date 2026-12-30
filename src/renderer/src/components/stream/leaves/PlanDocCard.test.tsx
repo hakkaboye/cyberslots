@@ -1041,5 +1041,10 @@ describe('PlanDocCard 1A 并排按钮', () => {
       window.cyberslots = prevCs;
       useChatStore.setState(prevState);
     }
+
+    // Round-6 P1 回归：PlanDocCard 处于延迟 bodyRef 占位态时，下载/复制按钮全部禁用，不得导出空文件
+    const cardHost = await mountNode(<PlanDocCard msg={deferredDoc} sessionId={sid} />);
+    const disabledBtns = Array.from(cardHost.querySelectorAll('button')).filter((b) => b.disabled);
+    expect(disabledBtns.length).toBeGreaterThanOrEqual(2);
   });
 });

@@ -1069,6 +1069,15 @@ export async function classifySessionChangeGitStatesDetailed(
           forceSnapshotFresh = true;
           continue;
         }
+        if (classifyResultCache.get(key) !== cached) {
+          // 并发刷新已更新或淘汰旧缓存槽位：重查最新槽位，严禁返回已被替换的旧缓存。
+          if (retries < 2) {
+            retries += 1;
+            continue;
+          }
+          forceSnapshotFresh = true;
+          continue;
+        }
         if (currentFp !== null && currentFp.fullFp === cached.fsFingerprint) {
           return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
         }
@@ -1139,6 +1148,7 @@ export async function classifySessionChangeGitStatesDetailed(
         });
       if (
         postFp !== null &&
+        compositeEpochForRoots(roots) === startEpoch &&
         postFp.entryFp === preFp.entryFp &&
         ignoreDirsMatch &&
         postFp.ignoreFp === preFp.ignoreFp &&

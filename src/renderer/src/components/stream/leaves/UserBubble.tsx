@@ -27,6 +27,7 @@ import { webDebugCardKindI18nKey } from '@shared/webDebugCard';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT, type MsgKey } from '../../../i18n';
 import { useChatStore } from '../../../store/chatStore';
+import { showToast } from '../../../store/toastStore';
 import { useUserBubbleStatusContext } from '../MessageContexts';
 import { useRaceStore } from '../../../store/raceStore';
 import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../../../chipMarkers';
@@ -640,13 +641,23 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     const initialMsg = { ...msg, text: effectiveText, selections: effectiveSelections };
     const initialPlain = buildQuestionCopyPlainText(initialMsg, lang);
     if (!initialPlain && !images.length && !hasDeferredSelections && !hasDeferredText) return;
+    const needHydrateSelections = hasDeferredSelections && !effectiveSelections?.length;
+    const needHydrateText = hasDeferredText && matchedBody?.text === undefined;
     void (async () => {
       let copyTextValue = effectiveText;
       let copySelectionsValue = effectiveSelections;
-      if ((hasDeferredSelections && !copySelectionsValue?.length) || (hasDeferredText && matchedBody?.text === undefined)) {
+      if (needHydrateSelections || needHydrateText) {
         const fetched = await loadDeferredBody();
-        if (fetched?.text !== undefined) copyTextValue = fetched.text;
-        if (fetched?.selections) copySelectionsValue = fetched.selections;
+        if (
+          !fetched ||
+          (needHydrateText && typeof fetched.text !== 'string') ||
+          (needHydrateSelections && !fetched.selections?.length)
+        ) {
+          showToast({ message: t('readFailed'), kind: 'warn' });
+          return;
+        }
+        if (fetched.text !== undefined) copyTextValue = fetched.text;
+        if (fetched.selections) copySelectionsValue = fetched.selections;
       }
       const plainFallback = buildQuestionCopyPlainText(
         { ...msg, text: copyTextValue, selections: copySelectionsValue },
@@ -666,8 +677,11 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           : undefined;
       await copyRich({ text: plainFallback, html, imageDataUrl: imageDataUrl || undefined });
     })().catch(() => {
-      // 最后一道网：前置步骤（如上一步的 buildQuestionCopyHtml）抛了也不能静默 ——
-      // 退回纯文本复制并照常给反馈（旧实现的 .catch 覆盖到这里）。
+      // 最后一道网：仅非延迟缺失态才退回纯文本复制；延迟字段未水合成功绝不悄悄复制残缺提问。
+      if (needHydrateSelections || needHydrateText) {
+        showToast({ message: t('readFailed'), kind: 'warn' });
+        return;
+      }
       if (initialPlain) void copyRich({ text: initialPlain });
     });
   };

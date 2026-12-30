@@ -58,17 +58,27 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const isLegacyBatch = (c?.subagent?.transcriptIds?.length ?? 0) > 1;
   const needsDeferredFetch = Boolean(!isLegacyBatch && transcriptRef && (!inlineTranscript || inlineTranscript.length === 0));
   const deferredIdentity = `${sessionId}|${msg.id}|e${c?.subagent?.runEpoch ?? 1}|w${c?.subagent?.wave ?? 1}|n${c?.progress?.transcriptCount ?? 0}`;
+  const isTerminalCard = !active;
   const [deferredState, setDeferredState] = useState<{
     identity: string;
     ref: string;
+    msgRef: UnifiedMessage;
+    terminal: boolean;
     status: 'loading' | 'loaded' | 'error';
     entries: readonly SubagentTranscriptEntry[];
   } | null>(null);
-  const loadedMetaRef = useRef<{ identity: string; ref: string; retryNonce: number } | null>(null);
+  const loadedMetaRef = useRef<{
+    identity: string;
+    ref: string;
+    msgRef: UnifiedMessage;
+    terminal: boolean;
+    retryNonce: number;
+  } | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
 
   // 展开终态外置转录卡时按需经 IPC 取回全文（零截断）；收起完成动画后释放引用避免常驻堆膨胀。
-  // 后台一次性瘦身把哨兵 '__inline__' 换成真实侧车 hash 时（同 identity），承接已加载结果，避免闪烁重拉。
+  // 哨兵 '__inline__' 严格绑定 msg 对象引用（防同 transcriptCount 下 transcriptAppend 复用旧缓存）；
+  // 仅当已终态卡由后台瘦身将 '__inline__' 晋升为内容寻址 hash 时承接既有结果，避免闪烁重拉。
   useEffect(() => {
     if (!needsDeferredFetch || !transcriptRef) {
       loadedMetaRef.current = null;
@@ -77,42 +87,87 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     }
     if (!open) return;
     const prevMeta = loadedMetaRef.current;
-    if (
-      prevMeta &&
+    const sameLoaded =
+      prevMeta !== null &&
       prevMeta.retryNonce === retryNonce &&
       prevMeta.identity === deferredIdentity &&
-      (prevMeta.ref === transcriptRef || prevMeta.ref === '__inline__')
-    ) {
+      (transcriptRef === '__inline__'
+        ? prevMeta.ref === '__inline__' && prevMeta.msgRef === msg
+        : prevMeta.ref === transcriptRef ||
+          (prevMeta.ref === '__inline__' && prevMeta.terminal && isTerminalCard));
+    if (sameLoaded) {
       return;
     }
     const fetchFn = window.cyberslots?.sessionMessageTranscript;
+    const targetMsg = msg;
     if (!fetchFn) {
       loadedMetaRef.current = null;
-      setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+      setDeferredState({
+        identity: deferredIdentity,
+        ref: transcriptRef,
+        msgRef: targetMsg,
+        terminal: isTerminalCard,
+        status: 'error',
+        entries: [],
+      });
       return;
     }
     let cancelled = false;
-    setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'loading', entries: [] });
+    setDeferredState({
+      identity: deferredIdentity,
+      ref: transcriptRef,
+      msgRef: targetMsg,
+      terminal: isTerminalCard,
+      status: 'loading',
+      entries: [],
+    });
     void fetchFn(sessionId, msg.id)
       .then((entries) => {
         if (cancelled) return;
         if (entries && entries.length > 0) {
-          loadedMetaRef.current = { identity: deferredIdentity, ref: transcriptRef, retryNonce };
-          setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'loaded', entries });
+          loadedMetaRef.current = {
+            identity: deferredIdentity,
+            ref: transcriptRef,
+            msgRef: targetMsg,
+            terminal: isTerminalCard,
+            retryNonce,
+          };
+          setDeferredState({
+            identity: deferredIdentity,
+            ref: transcriptRef,
+            msgRef: targetMsg,
+            terminal: isTerminalCard,
+            status: 'loaded',
+            entries,
+          });
         } else {
           loadedMetaRef.current = null;
-          setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+          setDeferredState({
+            identity: deferredIdentity,
+            ref: transcriptRef,
+            msgRef: targetMsg,
+            terminal: isTerminalCard,
+            status: 'error',
+            entries: [],
+          });
         }
       })
       .catch(() => {
         if (cancelled) return;
         loadedMetaRef.current = null;
-        setDeferredState({ identity: deferredIdentity, ref: transcriptRef, status: 'error', entries: [] });
+        setDeferredState({
+          identity: deferredIdentity,
+          ref: transcriptRef,
+          msgRef: targetMsg,
+          terminal: isTerminalCard,
+          status: 'error',
+          entries: [],
+        });
       });
     return () => {
       cancelled = true;
     };
-  }, [open, needsDeferredFetch, deferredIdentity, transcriptRef, sessionId, msg.id, retryNonce]);
+  }, [open, needsDeferredFetch, deferredIdentity, transcriptRef, sessionId, msg, isTerminalCard, retryNonce]);
 
   useEffect(() => {
     if (open || !deferredState) return;
@@ -128,7 +183,10 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     deferredState &&
       transcriptRef &&
       deferredState.identity === deferredIdentity &&
-      (deferredState.ref === transcriptRef || deferredState.ref === '__inline__'),
+      (transcriptRef === '__inline__'
+        ? deferredState.ref === '__inline__' && deferredState.msgRef === msg
+        : deferredState.ref === transcriptRef ||
+          (deferredState.ref === '__inline__' && deferredState.terminal && isTerminalCard)),
   );
   const loadedDeferred =
     deferredMatches && deferredState?.status === 'loaded' ? deferredState.entries : undefined;

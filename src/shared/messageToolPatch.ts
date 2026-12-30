@@ -566,8 +566,16 @@ function applyProgressPatch(
 
   if (patch.unsetTranscript) {
     delete out.transcript;
+    if (!strict) {
+      if (patch.transcriptRef === undefined) delete out.transcriptRef;
+      if (patch.transcriptCount === undefined) delete out.transcriptCount;
+    }
   } else if (patch.transcript !== undefined) {
     out.transcript = patch.transcript;
+    if (!strict) {
+      if (patch.transcriptRef === undefined) delete out.transcriptRef;
+      if (patch.transcriptCount === undefined) delete out.transcriptCount;
+    }
   } else if (
     patch.transcriptDrop ||
     patch.transcriptUpsert?.length ||
@@ -642,8 +650,11 @@ export function isDeferredToolPatchTarget(msg: ToolCallMessage, patch: ToolCallP
   if (
     hasBodyRef &&
     (patch.contentSet !== undefined ||
+      (patch.contentUnset !== undefined && patch.contentUnset.length > 0) ||
       patch.progress !== undefined ||
-      patch.replaceProgress !== undefined)
+      patch.replaceProgress !== undefined ||
+      patch.unsetProgress === true ||
+      patch.locations !== undefined)
   ) {
     return true;
   }
@@ -676,8 +687,8 @@ export function applyToolCallPatch(
 
   if (contentChanged) {
     const content: ToolCallContent = { ...(old.content ?? {}) };
+    const hadOffloadedDiff = !strict && (content.diffRef !== undefined || content.patchRef !== undefined);
     if (patch.contentSet) {
-      const hadOffloadedDiff = !strict && (content.diffRef !== undefined || content.patchRef !== undefined);
       Object.assign(content, patch.contentSet);
       if (!strict) {
         if (patch.contentSet.text !== undefined && patch.contentSet.textRef === undefined) delete content.textRef;
@@ -706,7 +717,27 @@ export function applyToolCallPatch(
     }
     if (patch.contentUnset?.length) {
       const rec = content as Record<string, unknown>;
-      for (const k of patch.contentUnset) delete rec[k];
+      for (const k of patch.contentUnset) {
+        delete rec[k];
+        if (!strict) {
+          if (k === 'text' && patch.contentSet?.textRef === undefined) delete content.textRef;
+          else if (k === 'diff' && patch.contentSet?.diffRef === undefined) {
+            delete content.diffRef;
+            if (hadOffloadedDiff) {
+              if (patch.contentSet?.additions === undefined) delete content.additions;
+              if (patch.contentSet?.deletions === undefined) delete content.deletions;
+            }
+          } else if (k === 'patch' && patch.contentSet?.patchRef === undefined) {
+            delete content.patchRef;
+            if (hadOffloadedDiff) {
+              if (patch.contentSet?.additions === undefined) delete content.additions;
+              if (patch.contentSet?.deletions === undefined) delete content.deletions;
+            }
+          } else if (k === 'input' && patch.contentSet?.inputRef === undefined) delete content.inputRef;
+          else if (k === 'taskPrompt' && patch.contentSet?.taskPromptRef === undefined) delete content.taskPromptRef;
+          else if (k === 'command' && patch.contentSet?.commandRef === undefined) delete content.commandRef;
+        }
+      }
     }
     if (patch.unsetProgress) {
       delete content.progress;
