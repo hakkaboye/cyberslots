@@ -31,6 +31,7 @@ export interface DeferredToolBlobsResult {
 
 interface HydratedBlobState {
   identity: string;
+  msgRef: ToolCallMsg | null;
   status: 'idle' | 'loading' | 'loaded' | 'error';
   diff?: DeferredDiff;
   text?: string;
@@ -67,22 +68,34 @@ export function useDeferredToolBlobs(
     resolvedSessionId &&
       (hasDeferredDiff || hasDeferredText || hasDeferredCommand || hasDeferredPatch || hasDeferredInput || hasDeferredTaskPrompt),
   );
-  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${diffRef ?? ''}\0${textRef ?? ''}\0${commandRef ?? ''}\0${patchRef ?? ''}\0${inputRef ?? ''}\0${taskPromptRef ?? ''}`;
+  const hasInlineSentinel =
+    diffRef === '__inline__' ||
+    textRef === '__inline__' ||
+    commandRef === '__inline__' ||
+    patchRef === '__inline__' ||
+    inputRef === '__inline__' ||
+    taskPromptRef === '__inline__';
+  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${c?.subagent?.runEpoch ?? 0}\0${c?.subagent?.wave ?? 0}\0${diffRef ?? ''}\0${textRef ?? ''}\0${commandRef ?? ''}\0${patchRef ?? ''}\0${inputRef ?? ''}\0${taskPromptRef ?? ''}`;
 
-  const [state, setState] = useState<HydratedBlobState>({ identity: '', status: 'idle' });
-  const loadedIdentityRef = useRef('');
+  const [state, setState] = useState<HydratedBlobState>({ identity: '', msgRef: null, status: 'idle' });
+  const loadedRef = useRef<{ identity: string; msgRef: ToolCallMsg | null } | null>(null);
 
   useEffect(() => {
     if (!open || !needsFetch || !resolvedSessionId) return;
-    if (loadedIdentityRef.current === identity) return;
+    const alreadyLoaded =
+      loadedRef.current !== null &&
+      loadedRef.current.identity === identity &&
+      (!hasInlineSentinel || loadedRef.current.msgRef === msg);
+    if (alreadyLoaded) return;
     const bodyGetFn = window.cyberslots?.sessionMessageBodyGet;
     const toolBlobsFn = window.cyberslots?.sessionMessageToolBlobs;
+    const targetMsg = msg;
     if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') {
-      setState({ identity, status: 'error' });
+      setState({ identity, msgRef: targetMsg, status: 'error' });
       return;
     }
     let alive = true;
-    setState({ identity, status: 'loading' });
+    setState({ identity, msgRef: targetMsg, status: 'loading' });
     const req =
       typeof bodyGetFn === 'function'
         ? bodyGetFn(resolvedSessionId, msg.id).then((res) =>
@@ -102,12 +115,13 @@ export function useDeferredToolBlobs(
       .then((res) => {
         if (!alive) return;
         if (!res) {
-          setState({ identity, status: 'error' });
+          setState({ identity, msgRef: targetMsg, status: 'error' });
           return;
         }
-        loadedIdentityRef.current = identity;
+        loadedRef.current = { identity, msgRef: targetMsg };
         setState({
           identity,
+          msgRef: targetMsg,
           status: 'loaded',
           diff: res.diff,
           text: res.text,
@@ -119,14 +133,17 @@ export function useDeferredToolBlobs(
       })
       .catch(() => {
         if (!alive) return;
-        setState({ identity, status: 'error' });
+        setState({ identity, msgRef: targetMsg, status: 'error' });
       });
     return () => {
       alive = false;
     };
-  }, [open, needsFetch, resolvedSessionId, msg.id, identity]);
+  }, [open, needsFetch, resolvedSessionId, msg, identity, hasInlineSentinel]);
 
-  const matched = state.identity === identity ? state : undefined;
+  const matched =
+    state.identity === identity && (!hasInlineSentinel || state.msgRef === msg)
+      ? state
+      : undefined;
   const resolvedDiff =
     c?.diff && (c.diff.oldText !== undefined || c.diff.newText !== undefined)
       ? c.diff

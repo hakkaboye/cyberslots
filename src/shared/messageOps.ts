@@ -26,7 +26,12 @@ import {
   recordMessageArrayTransition,
   type MessageArrayTransition,
 } from './messageArrayTransition';
-import { applyToolCallPatch, diffToolCall, type ToolCallPatch } from './messageToolPatch';
+import {
+  applyToolCallPatch,
+  diffToolCall,
+  isDeferredToolPatchTarget,
+  type ToolCallPatch,
+} from './messageToolPatch';
 
 export type { MessageArrayTransition };
 export { getMessageArrayTransition };
@@ -485,6 +490,9 @@ export function applyOpsTolerantWithReport(
         if (idx < 0) continue;
         const m = arr[idx]!;
         if (m.kind !== 'tool_call') continue;
+        if (isDeferredToolPatchTarget(m, op.patch)) {
+          deferredAppendTextIds.push(op.id);
+        }
         touchedKinds.add(m.kind);
         const updated = applyToolCallPatch(m, op.patch, false);
         arr[idx] = updated;

@@ -20,6 +20,7 @@ import { useT } from '../../../i18n';
 import { antigravityModelsForSession } from '../../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../../store/chatStore';
 import { useSessionPageStore } from '../../../store/chatStorePageState';
+import { showToast } from '../../../store/toastStore';
 import { useEngineConfigsSnapshot } from '../../../store/engineConfigsSnapshot';
 import { useBootstrapDisplayLabel } from '../../../store/bootstrapDisplayClient';
 import {
@@ -378,27 +379,36 @@ export function TurnStats({
   const hydrateTurnTexts = async (
     msgs: readonly UnifiedMessage[],
     onlyDelivery: boolean,
-  ): Promise<string> => {
+  ): Promise<{ ok: boolean; text: string }> => {
     const fetchBody = window.cyberslots?.sessionMessageBodyGet;
     const targetTexts = msgs.filter(
       (m): m is Extract<UnifiedMessage, { kind: 'text' }> =>
         m.kind === 'text' && m.turnId === msg.turnId && (!onlyDelivery || !m.planDoc),
     );
-    if (targetTexts.length === 0) return '';
+    if (targetTexts.length === 0) return { ok: true, text: '' };
+    let failed = false;
     const resolved = await Promise.all(
       targetTexts.map(async (m) => {
-        if (m.bodyRef?.kind !== 'sidecar-blob' || typeof fetchBody !== 'function') {
+        if (m.bodyRef?.kind !== 'sidecar-blob') {
           return m.text;
+        }
+        if (typeof fetchBody !== 'function') {
+          failed = true;
+          return '';
         }
         try {
           const res = await fetchBody(sessionId, m.id);
-          return typeof res?.body.text === 'string' ? res.body.text : m.text;
+          if (typeof res?.body.text === 'string') return res.body.text;
+          failed = true;
+          return '';
         } catch {
-          return m.text;
+          failed = true;
+          return '';
         }
       }),
     );
-    return resolved.filter((t) => t.trim().length > 0).join('\n\n');
+    if (failed) return { ok: false, text: '' };
+    return { ok: true, text: resolved.filter((t) => t.trim().length > 0).join('\n\n') };
   };
 
   const copyAnswer = (): void => {
@@ -415,8 +425,12 @@ export function TurnStats({
       void copyText(text, 'answer');
       return;
     }
-    void hydrateTurnTexts(msgs, false).then((text) => {
-      if (text) void copyText(text, 'answer');
+    void hydrateTurnTexts(msgs, false).then((res) => {
+      if (!res.ok) {
+        showToast({ message: t('readFailed'), kind: 'warn' });
+        return;
+      }
+      if (res.text) void copyText(res.text, 'answer');
     });
   };
 
@@ -435,10 +449,15 @@ export function TurnStats({
     }
     const fetchBody = window.cyberslots?.sessionMessageBodyGet;
     if (typeof fetchBody !== 'function') {
+      if (hasDeferredInTurn) {
+        showToast({ message: t('readFailed'), kind: 'warn' });
+        return;
+      }
       if (conclusionText) void copyText(conclusionText, 'conclusion');
       return;
     }
     void (async () => {
+      let failed = false;
       const hydrated = await Promise.all(
         msgs.map(async (m) => {
           if (
@@ -449,16 +468,23 @@ export function TurnStats({
           ) {
             try {
               const res = await fetchBody(sessionId, m.id);
-              if (typeof res?.body.text === 'string' && res.body.text.trim()) {
-                return { ...m, text: res.body.text };
+              if (typeof res?.body.text === 'string') {
+                return { ...m, text: res.body.text, bodyRef: undefined };
               }
+              failed = true;
+              return m;
             } catch {
-              /* ignore */
+              failed = true;
+              return m;
             }
           }
           return m;
         }),
       );
+      if (failed) {
+        showToast({ message: t('readFailed'), kind: 'warn' });
+        return;
+      }
       const text = getTurnConclusion(hydrated, msg) || conclusionText;
       if (text) void copyText(text, 'conclusion');
     })();

@@ -498,6 +498,11 @@ export class CheckoutGitSnapshotService {
             // 指纹采样期间发生 invalidate：刷新最新代次重查，严禁拿旧 startEpoch 覆写新代次的 checkoutLatestSeq/snapshotInflight。
             continue;
           }
+          const postFpLatestSeq = this.checkoutLatestSeq.get(checkoutKey) ?? 0;
+          if (this.snapshotCache.get(checkoutKey) !== cached || cached.startedSeq < postFpLatestSeq) {
+            // 指纹采样期间已有并发 bypassSnapshotCache 淘汰/更新了缓存：重查最新槽位，严禁返回已作废的旧干净快照。
+            continue;
+          }
           if (currentFp !== null && currentFp.metaSig === cached.snapshot.metaSig) {
             return { kind: 'ok', snapshot: cached.snapshot, fromCache: true, startedSeq: cached.startedSeq };
           }

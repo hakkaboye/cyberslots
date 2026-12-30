@@ -835,8 +835,9 @@ export async function probeCheckoutGitStatus(
   ]);
   const fullPorcelain = opts?.includePorcelain ? (porcelainResult as ExpandedPorcelainResult) : undefined;
 
+  const wtKey = opts?.worktreeEntry ? `1:${opts.worktreeEntry.baseCommit}` : '0';
   const extraKey = snapshot.refsSig
-    ? `${headSha ?? 'unborn'}\0${branch}\0${opts?.worktreeEntry?.baseCommit ?? ''}\0${snapshot.refsSig}`
+    ? `${headSha ?? 'unborn'}\0${branch}\0${wtKey}\0${snapshot.refsSig}`
     : null;
   let cachedExtra =
     !opts?.fresh && extraKey

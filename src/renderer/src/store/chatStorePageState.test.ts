@@ -1099,4 +1099,109 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
     });
     expect(userHost.textContent).toContain('USER_REV_TWO');
   });
+
+  it('Round-5 P0/P1 回归：patchTool 命中 deferred tool_call 不得物化残缺 transcript/tail 并触发重拉 + 清除覆盖后的旧 *Ref + useDeferredToolBlobs 同 id 换代重拉', async () => {
+    // 1) patchTool 命中带 transcriptRef/bodyRef/commandRef 的延迟占位 tool_call（Neon R5 P0）
+    const deferredTool: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      id: 'tc-def-patch-1',
+      kind: 'tool_call',
+      turnId: 1,
+      createdAt: 100,
+      toolCallId: 'call-def-patch-1',
+      toolName: 'Agent',
+      toolKind: 'task',
+      title: 'Subagent',
+      status: 'in_progress',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 600_000 },
+      content: {
+        commandRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 20_000 },
+        progress: {
+          line: 'step 19',
+          transcriptRef: '__inline__',
+          transcriptCount: 19,
+        },
+      },
+    };
+    const patchReport = applyOpsTolerantWithReport([deferredTool], [
+      {
+        op: 'patchTool',
+        id: 'tc-def-patch-1',
+        patch: {
+          contentSet: { command: 'echo fresh' },
+          progress: {
+            line: 'step 20',
+            transcriptUpsert: [{ seq: 20, kind: 'text', text: 'only delta 20', ts: 200 }],
+            tailAppend: ['partial tail line'],
+          },
+        },
+      },
+    ]);
+    expect(patchReport.deferredAppendTextIds).toEqual(['tc-def-patch-1']);
+    const patched = patchReport.messages[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    // 绝不物化 1 条残缺 transcript 导致 TaskCard/ExecTranscriptModalHost 关停侧车拉取
+    expect(patched.content?.progress?.transcript).toBeUndefined();
+    expect(patched.content?.progress?.transcriptRef).toBe('__inline__');
+    expect(patched.content?.progress?.tail).toBeUndefined();
+    expect(patched.content?.progress?.line).toBe('step 20');
+    // contentSet 供应新内联 command 时必须剥离陈旧 commandRef
+    expect(patched.content?.command).toBe('echo fresh');
+    expect(patched.content?.commandRef).toBeUndefined();
+
+    // 2) useDeferredToolBlobs 对同 id + 同 __inline__ 哨兵的新对象引用自动失效并重拉（Kimi R5 P1 #2）
+    const sid = 's-r5-tool-blob-rev';
+    const bodyGet = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'tc-blob-rev',
+        kind: 'tool_call',
+        storeRev: 1,
+        body: { command: 'CMD_REV_ONE' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'tc-blob-rev',
+        kind: 'tool_call',
+        storeRev: 2,
+        body: { command: 'CMD_REV_TWO' },
+      });
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessageBodyGet: bodyGet,
+    };
+
+    let latest: ReturnType<typeof useDeferredToolBlobs> | undefined;
+    function Probe({ m }: { m: Extract<UnifiedMessage, { kind: 'tool_call' }> }) {
+      latest = useDeferredToolBlobs(sid, m, true);
+      return null;
+    }
+    const rev1: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      id: 'tc-blob-rev',
+      kind: 'tool_call',
+      turnId: 1,
+      createdAt: 1,
+      toolCallId: 'call-blob-rev',
+      toolKind: 'execute',
+      title: 'Shell',
+      status: 'completed',
+      content: { commandRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 12_000 } },
+    };
+    const { root } = mountNode(createElement(Probe, { m: rev1 }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest?.command).toBe('CMD_REV_ONE');
+
+    const rev2: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...rev1,
+      content: { commandRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 14_000 } },
+    };
+    await act(async () => {
+      root.render(createElement(Probe, { m: rev2 }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(bodyGet).toHaveBeenCalledTimes(2);
+    expect(latest?.command).toBe('CMD_REV_TWO');
+  });
 });

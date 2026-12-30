@@ -1065,6 +1065,10 @@ export async function classifySessionChangeGitStatesDetailed(
       const cached = classifyResultCache.get(key);
       if (cached && cached.epoch === startEpoch && Date.now() - cached.at < CLASSIFY_RESULT_TTL_MS) {
         const currentFp = await computeClassifyFsFingerprint(cached.repoTops, trackable);
+        if (compositeEpochForRoots(roots) !== startEpoch) {
+          forceSnapshotFresh = true;
+          continue;
+        }
         if (currentFp !== null && currentFp.fullFp === cached.fsFingerprint) {
           return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
         }

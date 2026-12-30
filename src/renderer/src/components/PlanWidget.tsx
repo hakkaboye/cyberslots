@@ -37,6 +37,8 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
       ? historyLatestPlan.entries
       : undefined;
   const [hydrated, setHydrated] = useState<{ planRef: typeof plan; entries: PlanEntry[] } | null>(null);
+  const [hydrateErrorRef, setHydrateErrorRef] = useState<typeof deferredPlan>(undefined);
+  const [hydrateAttempt, setHydrateAttempt] = useState(0);
 
   useEffect(() => {
     if (!deferredPlan) return;
@@ -71,20 +73,29 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
       return;
     }
     const fetchFn = window.cyberslots?.sessionMessageBodyGet;
-    if (typeof fetchFn !== 'function') return;
+    if (typeof fetchFn !== 'function') {
+      setHydrateErrorRef(deferredPlan);
+      return;
+    }
     let alive = true;
+    setHydrateErrorRef(undefined);
     void fetchFn(sessionId, deferredPlan.id)
       .then((res) => {
         if (!alive) return;
         if (Array.isArray(res?.body.planEntries)) {
           commitEntries(res.body.planEntries);
+        } else {
+          setHydrateErrorRef(deferredPlan);
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!alive) return;
+        setHydrateErrorRef(deferredPlan);
+      });
     return () => {
       alive = false;
     };
-  }, [deferredPlan, indexEntries, sessionId]);
+  }, [deferredPlan, hydrateAttempt, indexEntries, sessionId]);
 
   if (!plan) return null;
   const effectiveEntries =
@@ -92,6 +103,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
       ? plan.entries
       : indexEntries ?? (hydrated?.planRef === plan ? hydrated.entries : []);
   if (effectiveEntries.length === 0 && !deferredPlan) return null;
+  const hydrateFailed = Boolean(deferredPlan && effectiveEntries.length === 0 && hydrateErrorRef === deferredPlan);
   const effectivePlan = effectiveEntries === plan.entries ? plan : { ...plan, entries: effectiveEntries };
   const done = effectiveEntries.filter((e) => e.status === 'completed').length;
   if (effectiveEntries.length > 0 && done === effectiveEntries.length && (!running || effectivePlan.turnId < currentTurnId)) {
@@ -106,11 +118,27 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
         title={t('todoLabel')}
         onClick={toggle}
         expanded={open}
+        actions={
+          hydrateFailed ? (
+            <button
+              type="button"
+              data-plan-hydrate-retry=""
+              onClick={() => setHydrateAttempt((n) => n + 1)}
+              className="rounded border border-line px-1.5 py-px text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('mcRetry')}
+            </button>
+          ) : undefined
+        }
         metrics={
           /* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */
-          <span className="text-ink-faint">
-            {effectiveEntries.length > 0 ? `${done}/${effectiveEntries.length}` : t('loading')}
-          </span>
+          effectiveEntries.length > 0 ? (
+            <span className="text-ink-faint">{`${done}/${effectiveEntries.length}`}</span>
+          ) : hydrateFailed ? (
+            <span className="text-err" data-plan-hydrate-error="">{t('readFailed')}</span>
+          ) : (
+            <span className="text-ink-faint">{t('loading')}</span>
+          )
         }
         dismiss={{
           label: t('todoDismissHint'),
