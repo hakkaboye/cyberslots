@@ -113,7 +113,7 @@ function isLoadedPageUrl(url: string | undefined): boolean {
  */
 export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
   if (!state) return false;
-  return (state.tabs ?? []).some((tb) => isLoadedPageUrl(tb.url)) || isLoadedPageUrl(state.url);
+  return (state.tabs ?? []).some((tb) => !tb.tainted && isLoadedPageUrl(tb.url)) || (!state.tainted && isLoadedPageUrl(state.url));
 }
 
 // 切会话滚动位置复用共享 chatViewScrollCache（由 sessionMemoryLifecycle 在会话删除/对账时同步清理）。
@@ -159,7 +159,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     // webLoaded 是函数结果（非别名条件），TS 收不到收窄 —— 显式判 webView 拿窄类型。
     if (!webView || !webLoaded) return t('railWeb');
     const tabsCount = webView.tabs?.length ?? 1;
-    const pageTitle = webView.title || webView.url;
+    const pageTitle = webView.tainted ? '' : (webView.title || webView.url);
     return (
       <div className="flex max-w-[240px] flex-col gap-0.5 text-left">
         <div className="flex items-center gap-1.5 font-medium">

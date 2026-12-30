@@ -100,6 +100,16 @@ export interface PageDriver {
   ): WebEvidenceProjection | undefined;
   captureDiagnostics(sessionId: string, tabId: string): BuiltinCaptureDiagnostics | undefined;
 
+  /** 物理绕过 Playwright CRConnection 的原生 `tab.dbg.sendCommand` 直发通道（仅限 `executeSecretFill`）。 */
+  directCdpSend?(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown>;
+  /** 检查指定页签原生 Electron `tab.dbg` 是否已附着（解密前硬检）。 */
+  isDebuggerAttached?(webContentsId: number): boolean;
+
   /** 复用 `captureSurfacePolicy.planBuiltinWcvCapture`（契约 605/768，零第二实现）。 */
   planCaptureSurface(opts: {
     tabVisible: boolean;

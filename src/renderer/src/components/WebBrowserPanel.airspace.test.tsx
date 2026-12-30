@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, SessionMeta } from '@shared/types';
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
@@ -47,7 +47,7 @@ const meta: SessionMeta = {
   pinned: false,
 };
 
-function view(overrides: Partial<WebViewState> = {}): WebViewState {
+function view(overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: SID,
     status: 'ready',
@@ -82,7 +82,7 @@ const setBounds = vi.fn(async (_sessionId: string, _rect: unknown): Promise<void
 const popToggle = vi.fn(async (): Promise<void> => undefined);
 let prevCyberslots: unknown;
 
-async function mount(overrides: Partial<WebViewState> = {}, width = 420): Promise<void> {
+async function mount(overrides: Partial<WebViewStateNormal> = {}, width = 420): Promise<void> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,

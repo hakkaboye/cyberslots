@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import {
   useAirspaceHidden,
   useAirspaceLayer,
@@ -28,7 +28,7 @@ import type { ShellView } from './shellRoute';
 
 const SID = 's-airspace';
 
-function readyView(overrides: Partial<WebViewState> = {}): WebViewState {
+function readyView(overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: SID,
     status: 'ready',
@@ -221,7 +221,7 @@ describe('useNativeDockPresent', () => {
     shellView?: ShellView | null;
     activeRaceId?: string | null;
     panel?: { open: boolean; activeTab: string } | null;
-    view?: Partial<WebViewState> | null;
+    view?: Partial<WebViewStateNormal> | null;
   }): Promise<string> {
     act(() => {
       useRaceStore.setState({ activeRaceId: overrides.activeRaceId ?? null });

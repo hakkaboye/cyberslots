@@ -156,6 +156,22 @@ export class BuiltinPageDriver implements PageDriver {
     return this.host.agentCaptureDiagnostics?.(sessionId, tabId);
   }
 
+  directCdpSend(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown> {
+    if (!this.host.agentDirectCdpSend) {
+      return Promise.reject(new Error('Native direct CDP send unavailable'));
+    }
+    return this.host.agentDirectCdpSend(webContentsId, method, params, targetSessionId);
+  }
+
+  isDebuggerAttached(webContentsId: number): boolean {
+    return this.host.agentIsDebuggerAttached?.(webContentsId) ?? false;
+  }
+
   planCaptureSurface(opts: {
     tabVisible: boolean;
     requestedFromSurface?: boolean;

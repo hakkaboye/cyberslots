@@ -16,7 +16,7 @@ import { act, StrictMode, useRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import { DockReveal } from '../components/ChatView';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
@@ -25,7 +25,7 @@ import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { dockedWebViewController, formatDockedWebResetKey, resolveDesiredDockMode } from './dockedWebViewController';
 import { useDockedWebView } from './useDockedWebView';
 
-function readyView(sessionId: string, overrides: Partial<WebViewState> = {}): WebViewState {
+function readyView(sessionId: string, overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId,
     status: 'ready',

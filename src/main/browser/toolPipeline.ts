@@ -25,7 +25,27 @@ import type {
 import type { SettingsStore } from "../config/settings";
 import { L } from "../i18n";
 import type { ApprovalRequest } from "../infra/approvalBroker";
+import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import { log } from "../log/logger";
+import type { RecordActionTaintOptions } from "./actionHistory";
+import {
+  checkSecretPlaceholderUsage,
+  evaluateTaintedToolPolicy,
+  extractSanitizedErrorCode,
+  prepareSecretFill,
+  resolveEndedTaintState,
+  resolvePageSecretContextId,
+  resolveToolSecretContextId,
+  sanitizeTaintedToolResult,
+  taintedActionSummary,
+  taintedApprovalReason,
+  type SecretGuardEnvProbe,
+} from "./browserSecretTaintGuard";
+import {
+  parseSecretLeaseRef,
+  type ScopedTestLeaseManager,
+  type SecretCredentialStore,
+} from "./secretCredentialStore";
 import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
 import {
   buildOutcomeUnknownResult,
@@ -181,6 +201,10 @@ export interface BrowserExecuteHost {
   readonly host: BrowserHostLike;
   readonly ledger: PageLedger;
   readonly grants: GrantMemory;
+  readonly secretRegistry?: SecretContextRegistry;
+  readonly secretStore?: SecretCredentialStore;
+  readonly secretLeaseManager?: ScopedTestLeaseManager;
+  readonly secretGuardProbe?: SecretGuardEnvProbe;
   getStatus: () => BrowserServiceStatus;
   getError: () => string | undefined;
   isConnected: () => boolean;
@@ -193,6 +217,7 @@ export interface BrowserExecuteHost {
   beginActing: (sessionId: string) => number;
   endActing: (sessionId: string, generation: number) => void;
   beginInFlightAction?: (sessionId: string, tool: string, summary: string) => number;
+  updateInFlightSummary?: (sessionId: string, token: number, summary: string) => void;
   endInFlightAction?: (sessionId: string, token: number) => void;
   inspectContextHost: (sessionId: string) => Promise<string>;
   inspectContextSnapshot?: (
@@ -241,6 +266,7 @@ export interface BrowserExecuteHost {
     sessionId: string,
     turnStale?: boolean,
     args?: Record<string, unknown>,
+    taintOpts?: RecordActionTaintOptions,
   ) => void;
   trackStagedUpload?: (sessionId: string, stagingDir: string) => void;
   clearStagedUploads?: (sessionId: string) => void | Promise<void>;
@@ -417,6 +443,10 @@ export class ToolPipeline {
           .skipEnvProbe()
           .finalize();
       }
+    }
+    const placeholderErr = checkSecretPlaceholderUsage(def.name, args);
+    if (placeholderErr) {
+      return BrowserToolResponse.fromResult(placeholderErr).skipEnvProbe().finalize();
     }
 
     let uploadRealPath: string | undefined;
@@ -697,6 +727,14 @@ export class ToolPipeline {
     let error: string | undefined;
     let actingGeneration: number | undefined;
     let inFlightToken: number | undefined;
+    const isSecretFillCall = def.name === "fill" && parseSecretLeaseRef(args.value).kind === "valid";
+    let secretCtxId = resolveToolSecretContextId(h.host, h.pages, h.ledger, sessionId, args);
+    let taintedCall = isSecretFillCall || Boolean(secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId));
+    const syncTaintToExecution = (): void => {
+      if (secretCtxId) execution.secretContextId = secretCtxId;
+      if (taintedCall) execution.taintedContext = true;
+    };
+    syncTaintToExecution();
     const concurrencyClass: ToolConcurrencyClass =
       toolSpec(def.name)?.concurrencyPlan(args) ?? "page-scoped";
     const runScheduled = <T>(
@@ -780,7 +818,11 @@ export class ToolPipeline {
             : "capability unsupported";
         return capabilityError;
       }
-      inFlightToken = h.beginInFlightAction?.(sessionId, def.name, summary);
+      inFlightToken = h.beginInFlightAction?.(
+        sessionId,
+        def.name,
+        taintedCall ? taintedActionSummary(def.name) : summary,
+      );
       actingGeneration = h.beginActing(sessionId);
       if (h.preparePageTarget) {
         const targetError = await h.preparePageTarget(
@@ -796,6 +838,58 @@ export class ToolPipeline {
               ? targetError.content[0].text
               : "target page unavailable";
           return BrowserToolResponse.fromResult(targetError).finalize();
+        }
+      }
+      secretCtxId =
+        resolveToolSecretContextId(
+          h.host,
+          h.pages,
+          h.ledger,
+          sessionId,
+          args,
+          execution.explicitTarget?.page,
+        ) ?? secretCtxId;
+      if (secretCtxId && h.secretRegistry?.isContextTainted(secretCtxId)) {
+        taintedCall = true;
+      }
+      if (isSecretFillCall) {
+        const secretTargetPage =
+          execution.explicitTarget?.page ??
+          (await h.resolveProbePage(sessionId, def.name, args)) ??
+          h.pages.get(sessionId)?.activePage();
+        const prep = prepareSecretFill({
+          sessionId,
+          args,
+          host: h.host,
+          pages: h.pages,
+          page: secretTargetPage,
+          secretRegistry: h.secretRegistry,
+          store: h.secretStore,
+          leaseManager: h.secretLeaseManager,
+          probe: h.secretGuardProbe,
+        });
+        if (!prep.ok) {
+          error = prep.errorCode;
+          return prep.result;
+        }
+        execution.preparedSecretFill = prep.prepared;
+        secretCtxId = prep.prepared.secretContextId;
+        taintedCall = true;
+      }
+      syncTaintToExecution();
+      if (taintedCall) {
+        if (inFlightToken !== undefined) {
+          h.updateInFlightSummary?.(sessionId, inFlightToken, taintedActionSummary(def.name));
+        }
+        const preTaintVerdict = evaluateTaintedToolPolicy(
+          def.name,
+          args,
+          execution.explicitTarget?.pageId ??
+            (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined),
+        );
+        if (!preTaintVerdict.allowed) {
+          error = preTaintVerdict.errorCode;
+          return preTaintVerdict.result;
         }
       }
       let sensitiveApproved = false;
@@ -837,14 +931,16 @@ export class ToolPipeline {
           ...(snap?.builtinTarget ? { builtinTarget: snap.builtinTarget } : {}),
         };
       };
-      const gate = decideGate(
-        def,
-        args,
-        browserUse.navWhitelist,
-        sessInfo?.permissionMode,
-        sessInfo?.planMode,
-        saveTarget,
-      );
+      const gate = execution.preparedSecretFill
+        ? { decision: "approve" as const, reason: taintedApprovalReason(def.name) }
+        : decideGate(
+            def,
+            args,
+            browserUse.navWhitelist,
+            sessInfo?.permissionMode,
+            sessInfo?.planMode,
+            saveTarget,
+          );
       if (gate.decision === "approve") {
         if (tier === "inspect") {
           inspectSnap = h.inspectContextSnapshot
@@ -854,26 +950,34 @@ export class ToolPipeline {
           if (inspectSnap.builtinTarget) execution.expectedBuiltinTarget = inspectSnap.builtinTarget;
         }
         const contextHost = inspectSnap?.host;
-        const devtoolsBypass = isDevtoolsWhitelisted(
-          def,
-          contextHost ?? "",
-          browserUse.devtoolsWhitelist ?? [],
-          args,
-          saveTarget,
-        );
-        const memKey = grantKey(sessionId, def, args, contextHost, saveTarget);
+        const devtoolsBypass =
+          !taintedCall &&
+          isDevtoolsWhitelisted(
+            def,
+            contextHost ?? "",
+            browserUse.devtoolsWhitelist ?? [],
+            args,
+            saveTarget,
+          );
+        const memKey = taintedCall
+          ? undefined
+          : grantKey(sessionId, def, args, contextHost, saveTarget);
         const remembered = !!memKey && h.grants.has(memKey);
-        const forcedApproval = requiresPerCallApproval(
-          def,
-          args,
-          sessInfo?.permissionMode,
-          sessInfo?.planMode,
-          saveTarget,
-        );
+        const forcedApproval =
+          Boolean(execution.preparedSecretFill) ||
+          requiresPerCallApproval(
+            def,
+            args,
+            sessInfo?.permissionMode,
+            sessInfo?.planMode,
+            saveTarget,
+          );
         const networkBody =
           def.name === "get_network" &&
           (args.includeBody === true || typeof args.responseFilePath === "string");
-        const sensitive = await h.probeActionSensitive(sessionId, def, args);
+        const sensitive =
+          Boolean(execution.preparedSecretFill) ||
+          (!taintedCall && (await h.probeActionSensitive(sessionId, def, args)));
         if (
           (devtoolsBypass ||
             (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
@@ -1261,6 +1365,27 @@ export class ToolPipeline {
               const dialogBlocked = evaluatePendingDialogGuard(targetPs, targetPage, def.name, args);
               if (dialogBlocked) return normalizeToolRunOutcome(dialogBlocked);
 
+              const lockSecretCtx =
+                resolvePageSecretContextId(
+                  sessionBucket,
+                  targetPage,
+                  resolvePageDriver(h.host),
+                  sessionId,
+                ) ?? secretCtxId;
+              if (lockSecretCtx && h.secretRegistry?.isContextTainted(lockSecretCtx)) {
+                secretCtxId = lockSecretCtx;
+                taintedCall = true;
+                syncTaintToExecution();
+                const lockTaintVerdict = evaluateTaintedToolPolicy(
+                  def.name,
+                  args,
+                  targetPage ? h.ledger.idOf(targetPage) : undefined,
+                );
+                if (!lockTaintVerdict.allowed) {
+                  return normalizeToolRunOutcome(lockTaintVerdict.result);
+                }
+              }
+
               if (pendingInlineUpload && !uploadRealPath) {
                 const staged = await stageUploadFile(
                   sessionId,
@@ -1298,7 +1423,8 @@ export class ToolPipeline {
                     ? { initScript: loaded.text }
                     : { script: loaded.text };
               }
-              const runArgs = scriptOverride ? { ...args, ...scriptOverride } : args;
+              const baseRunArgs = scriptOverride ? { ...args, ...scriptOverride } : args;
+              const runArgs = taintedCall ? { ...baseRunArgs, includeSnapshot: false } : baseRunArgs;
               const call: ToolHandlerCall = {
                 sessionId,
                 def,
@@ -1369,10 +1495,53 @@ export class ToolPipeline {
           });
           if (receiptDecision.kind === "outcome-unknown") {
             await cleanupPendingStagedUpload();
+            const endedTaint = resolveEndedTaintState({
+              host: h.host,
+              pages: h.pages,
+              secretRegistry: h.secretRegistry,
+              sessionId,
+              initialSecretCtx: secretCtxId,
+              startedTainted: taintedCall,
+              resultPage,
+            });
+            if (endedTaint.tainted) {
+              taintedCall = true;
+              secretCtxId = endedTaint.secretContextId;
+              const sanitized = sanitizeTaintedToolResult(
+                receiptDecision.result,
+                resultPage ? h.ledger.idOf(resultPage) : undefined,
+              );
+              error = sanitized.errorCode;
+              return sanitized.result;
+            }
             error = receiptDecision.error;
             return BrowserToolResponse.fromResult(receiptDecision.result).skipEnvProbe().finalize();
           }
           ok = receiptDecision.ok;
+          const endedTaint = resolveEndedTaintState({
+            host: h.host,
+            pages: h.pages,
+            secretRegistry: h.secretRegistry,
+            sessionId,
+            initialSecretCtx: secretCtxId,
+            startedTainted: taintedCall,
+            resultPage,
+          });
+          if (endedTaint.tainted) {
+            taintedCall = true;
+            secretCtxId = endedTaint.secretContextId;
+            if (!ok) await cleanupPendingStagedUpload();
+            else if (stagedUploadDir) {
+              h.trackStagedUpload?.(sessionId, stagedUploadDir);
+              stagedUploadDir = undefined;
+            }
+            const sanitized = sanitizeTaintedToolResult(
+              receiptDecision.result,
+              resultPage ? h.ledger.idOf(resultPage) : undefined,
+            );
+            error = sanitized.errorCode;
+            return sanitized.result;
+          }
           if (!ok) {
             await cleanupPendingStagedUpload();
             const skipEnv =
@@ -1537,6 +1706,22 @@ export class ToolPipeline {
               .skipEnvProbe()
               .finalize()
           : BrowserToolResponse.text(receipt.text, receipt.isError).finalize();
+      const catchTaint = resolveEndedTaintState({
+        host: h.host,
+        pages: h.pages,
+        secretRegistry: h.secretRegistry,
+        sessionId,
+        initialSecretCtx: secretCtxId,
+        startedTainted: taintedCall,
+        resultPage: errPage,
+      });
+      if (catchTaint.tainted) {
+        taintedCall = true;
+        secretCtxId = catchTaint.secretContextId;
+        const sanitized = sanitizeTaintedToolResult(result, errPageId);
+        error = sanitized.errorCode;
+        return sanitized.result;
+      }
       return this.opts?.attachErrorEnvironment
         ? this.opts.attachErrorEnvironment(result, errPage, {
             skip: skipEnvProbe,
@@ -1564,6 +1749,13 @@ export class ToolPipeline {
         sessionId,
         turnStale,
         args,
+        secretCtxId || taintedCall
+          ? {
+              ...(secretCtxId ? { secretContextId: secretCtxId } : {}),
+              tainted: taintedCall,
+              ...(taintedCall && !ok ? { errorCode: extractSanitizedErrorCode(error) } : {}),
+            }
+          : undefined,
       );
     }
   }

@@ -458,7 +458,7 @@ function applyTabs(s: WebViewState): void {
   const tabs = s.tabs ?? [];
   const limit = s.tabLimit || WEB_TAB_LIMIT_DEFAULT;
   const sig = `${lang}|${sessionTitle}|${limit}|${s.activeTabId}|` +
-    tabs.map((tab) => `${tab.id}\0${tab.title}\0${tab.url}\0${tab.frozen ? 1 : 0}\0${tab.owner}`).join('\x01');
+    tabs.map((tab) => `${tab.id}\0${tab.tainted ? 'T' : 'N'}\0${tab.tainted ? '' : tab.title}\0${tab.tainted ? '' : tab.url}\0${tab.frozen ? 1 : 0}\0${tab.owner}`).join('\x01');
   if (sig === lastTabSig) return;
   lastTabSig = sig;
   const frag = document.createDocumentFragment();
@@ -491,7 +491,9 @@ function applyTabs(s: WebViewState): void {
     item.className = `tab${active ? ' active' : ''}${tab.frozen ? ' frozen' : ''}`;
     item.setAttribute('role', 'tab');
     item.setAttribute('aria-selected', active ? 'true' : 'false');
-    const title = tab.title || tab.url || t.tabUntitled;
+    const isTainted = tab.tainted === true;
+    const protectedLabel = lang === 'zh' ? '受保护页签' : 'Protected tab';
+    const title = isTainted ? protectedLabel : (tab.title || tab.url || t.tabUntitled);
     // 冻结 / agent 徽标：与 dock 面板 rail 同语义（雪花 = 冻结，机器人 = AI 页签）
     item.innerHTML = (tab.frozen ? TAB_SNOWFLAKE_SVG : '') + (tab.owner === 'agent' ? TAB_BOT_SVG : '');
     const label = document.createElement('span');
@@ -509,13 +511,15 @@ function applyTabs(s: WebViewState): void {
       void window.cyberslots.webTabClose(sessionId, tab.id);
     });
     item.appendChild(close);
-    const status = tab.frozen ? t.tabFrozen : tab.owner === 'agent' ? t.tabAgent : '';
+    const status = isTainted ? protectedLabel : tab.frozen ? t.tabFrozen : tab.owner === 'agent' ? t.tabAgent : '';
     setPopupTip(
       label,
-      status ? popupTipLines(title, status) : title,
-      { onlyOverflow: !status, ariaLabel: status ? `${title} ${status}` : title },
+      status && status !== title ? popupTipLines(title, status) : title,
+      { onlyOverflow: !status || status === title, ariaLabel: status && status !== title ? `${title} ${status}` : title },
     );
-    item.addEventListener('click', () => void window.cyberslots.webTabActivate(sessionId, tab.id));
+    if (!isTainted) {
+      item.addEventListener('click', () => void window.cyberslots.webTabActivate(sessionId, tab.id));
+    }
     frag.appendChild(item);
   }
   const plus = document.createElement('button');
@@ -576,9 +580,18 @@ function applyState(s: WebViewState): void {
       ? t.recordReview.replace('{n}', String(recSteps))
       : t.record);
   applyDevtoolsMode(s.devtoolsMode);
+  const safeUrl = s.tainted ? '' : s.url;
+  const safeTitle = s.tainted ? '' : s.title;
+  btnDevtools.disabled = s.tainted === true;
+  btnDevtoolsMode.disabled = s.tainted === true;
+  addr.disabled = s.tainted === true;
   // 地址栏聚焦输入时不回写，避免覆盖用户正在敲的内容
-  if (document.activeElement !== addr && addr.value !== s.url) addr.value = s.url;
-  bookmarksCtl.updatePage(s.url, s.title);
+  if (s.tainted) {
+    addr.value = '';
+  } else if (document.activeElement !== addr && addr.value !== safeUrl) {
+    addr.value = safeUrl;
+  }
+  bookmarksCtl.updatePage(safeUrl, safeTitle);
   applyTabs(s);
 }
 

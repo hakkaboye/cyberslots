@@ -8,7 +8,13 @@ import type { CDPSession, Page } from "playwright-core";
 import type { AgentCertificateError, AgentCertificateTrustResult, AgentTabIdentity } from "../util/certificateTrust";
 import { httpsOriginOf } from "../util/certificateTrust";
 import { L, mainLang } from "../i18n";
+import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import { withTimeout } from "../util/async";
+import {
+  isCollectorTaintInterrupted,
+  resolvePageSecretContextId,
+  type PreparedSecretFill,
+} from "./browserSecretTaintGuard";
 import { approvalPageChangedText } from "./approvalText";
 export { approvalPageChangedText };
 import type { SavePathDeps } from "./artifactBroker";
@@ -189,6 +195,7 @@ export interface BrowserToolRunHost {
   readonly ledger: PageLedger;
   readonly sessionGate: SessionGate;
   readonly screencasts: Map<string, BrowserScreencast>;
+  readonly secretRegistry?: SecretContextRegistry;
   readonly payloadSpill: ReturnType<typeof createPayloadSpiller>;
   readonly uploadExecErrors: WeakSet<object>;
   refFor: (sessionId: string) => SessionBucket;
@@ -397,6 +404,13 @@ export interface BrowserToolRunHost {
     page: Page,
     limit?: number,
   ) => Promise<ReadonlyArray<{ level: string; text: string; ts: number }> | undefined>;
+  runSecretFill?: (
+    sessionId: string,
+    prepared: PreparedSecretFill,
+    ps: PageRuntimeSession,
+    args: Record<string, unknown>,
+    pageId?: string,
+  ) => Promise<PageToolResult>;
   admitSavePath?: (
     sessionId: string,
     candidatePath: string,
@@ -433,6 +447,8 @@ async function annotateRecordingAndRemote(
   args: Record<string, unknown>,
   phase?: "committed",
 ): Promise<void> {
+  const ctxId = resolvePageSecretContextId(ref.bucket, page, resolvePageDriver(h.host), sessionId);
+  if (ctxId && h.secretRegistry?.isContextTainted(ctxId)) return;
   const sc = h.screencasts.get(sessionId);
   const rc = ref.recording?.cast;
   await Promise.all(
@@ -440,6 +456,26 @@ async function annotateRecordingAndRemote(
       ? [sc?.annotate(page, toolName, args, phase), rc?.annotate(page, toolName, args, phase)]
       : [sc?.annotate(page, toolName, args), rc?.annotate(page, toolName, args)],
   );
+}
+
+async function runCollectorStopGuarded(
+  h: BrowserToolRunHost,
+  sessionId: string,
+  ps: PageRuntimeSession | undefined,
+  fn: () => Promise<PageToolResult>,
+): Promise<PageToolResult> {
+  const ctxId = ps
+    ? resolvePageSecretContextId(ps.bucket, ps.page, resolvePageDriver(h.host), sessionId)
+    : undefined;
+  const genBefore = h.secretRegistry?.taintedGeneration() ?? 0;
+  if (isCollectorTaintInterrupted(h.secretRegistry, ctxId, genBefore)) {
+    return textResult(JSON.stringify({ ok: false, errorCode: "TAINTED_CONTEXT_BLOCKED" }), true);
+  }
+  const res = await fn();
+  if (isCollectorTaintInterrupted(h.secretRegistry, ctxId, genBefore)) {
+    return textResult(JSON.stringify({ ok: false, errorCode: "TAINTED_CONTEXT_BLOCKED" }), true);
+  }
+  return res;
 }
 
 async function hideRecordingAndRemoteOverlays(
@@ -578,32 +614,36 @@ async function runBrowserToolBodyDispatch(
     const admitFinalSave: SavePathAdmitter | undefined = h.admitSavePath
       ? (candidate, allowDir, requireDir) => h.admitSavePath!(sessionId, candidate, allowDir, requireDir)
       : undefined;
-    return runScreencastStop(
-      sessionId,
-      target.ps,
-      args,
-      uploadRealPath,
-      payloadDirOf(sessionId),
-      admitFinalSave,
-      saveTarget,
-      execution.saveAdmitDeps,
-      execution.saveIsolatedRoot,
+    return runCollectorStopGuarded(h, sessionId, target.ps, () =>
+      runScreencastStop(
+        sessionId,
+        target.ps,
+        args,
+        uploadRealPath,
+        payloadDirOf(sessionId),
+        admitFinalSave,
+        saveTarget,
+        execution.saveAdmitDeps,
+        execution.saveIsolatedRoot,
+      ),
     );
   }
   if (def.name === "performance_stop_trace") {
     const target = resolveRunnerPageSessionOrMismatch(ref, h.ledger, execution, (s) => Boolean(s.perfTrace));
     if ("mismatchError" in target) return target.mismatchError;
-    return runPerformanceStopTrace(
-      sessionId,
-      target.ps,
-      args,
-      uploadRealPath,
-      payloadDirOf(sessionId),
-      sessionSpill(h, sessionId),
-      saveTarget,
-      execution.saveAdmitDeps,
-      execution.saveIsolatedRoot,
-      signal,
+    return runCollectorStopGuarded(h, sessionId, target.ps, () =>
+      runPerformanceStopTrace(
+        sessionId,
+        target.ps,
+        args,
+        uploadRealPath,
+        payloadDirOf(sessionId),
+        sessionSpill(h, sessionId),
+        saveTarget,
+        execution.saveAdmitDeps,
+        execution.saveIsolatedRoot,
+        signal,
+      ),
     );
   }
   if (def.name === "code_coverage" && args.action === "stop") {
@@ -960,6 +1000,15 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "fill": {
+      if (execution.preparedSecretFill && h.runSecretFill) {
+        return h.runSecretFill(
+          sessionId,
+          execution.preparedSecretFill as PreparedSecretFill,
+          ps,
+          args,
+          h.ledger.idOf(page),
+        );
+      }
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = String(args.selector ?? "");
       const value = String(args.value ?? "");
@@ -1896,22 +1945,24 @@ async function runBrowserToolBodyDispatch(
       return h.runDownloads(sessionId, args, signal, originTabKey);
     }
     case "code_coverage":
-      return runCodeCoverageTool(
-        {
-          cdpSession: (r, p) => h.cdpSession(r, p),
-          refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
-          spill: sessionSpill(h, sessionId),
-        },
-        ps,
-        page,
-        args,
-        TOOL_TIMEOUT_MS,
-        signal,
-        {
-          expectedOrigin: execution.expectedInspectOrigin,
-          assertContext: () => inspectGuardError(page),
-          pageId: h.ledger.idOf(page),
-        },
+      return runCollectorStopGuarded(h, sessionId, ps, () =>
+        runCodeCoverageTool(
+          {
+            cdpSession: (r, p) => h.cdpSession(r, p),
+            refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
+            spill: sessionSpill(h, sessionId),
+          },
+          ps,
+          page,
+          args,
+          TOOL_TIMEOUT_MS,
+          signal,
+          {
+            expectedOrigin: execution.expectedInspectOrigin,
+            assertContext: () => inspectGuardError(page),
+            pageId: h.ledger.idOf(page),
+          },
+        ),
       );
     default:
       return textResult(L(`未实现的工具：${def.name}`, `Unimplemented tool: ${def.name}`), true);

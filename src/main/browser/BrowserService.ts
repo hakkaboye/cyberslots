@@ -70,6 +70,7 @@ import {
   maybeAppendBrowserSnapshot,
   pointerCoordsImpl,
   rectBrowserByUid,
+  resolveUidObjectId,
   snapshotResilientImpl,
   type BrowserDomHost,
   type ClickUidOptions,
@@ -104,7 +105,7 @@ import {
 import { ActionScopeRegistry } from "./actionScopeRegistry";
 import { clearAgentTabClosed, markAgentTabClosed } from "./builtinTargetPlan";
 import { ActionEvidenceTracker } from "./actionEvidence";
-import { BrowserActionHistory } from "./actionHistory";
+import { BrowserActionHistory, type RecordActionTaintOptions } from "./actionHistory";
 import { SessionGate, type ExecutionContext } from "./sessionGate";
 import { settleDomQuiet } from "./domQuiet";
 import {
@@ -225,7 +226,29 @@ import {
 } from "./policy";
 import { isDevtoolsHiddenWhenOff } from "./toolSpec";
 import { filterBrowserToolsByProfile } from "./schemaProfiles";
-import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
+import {
+  assertSecretHostEligible,
+  buildApprovalPayloadWithTaintGuard,
+  buildSanitizedFocusPanelFields,
+  captureNowWithTaintGuard,
+  executeSecretFill,
+  getSecretCredentialsCapability,
+  handleBrowserContextTainted,
+  ManagedIsolatedContextTracker,
+  resolvePageSecretContextId,
+  resolveToolSecretContextId,
+  taintedActionSummary,
+  wrapScreencastCallbacksForTaint,
+  type SecretCredentialsCapability,
+  type SecretGuardEnvProbe,
+} from "./browserSecretTaintGuard";
+import {
+  ScopedTestLeaseManager,
+  SecretCredentialStore,
+  type IssueLeaseRequest,
+  type SecretCryptoAdapter,
+} from "./secretCredentialStore";
+import { BrowserScreencast, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
 import { ScreencastRegistry } from "./screencastRegistry";
 
 const APPROVAL_TIMEOUT_MS = 120_000;
@@ -386,6 +409,10 @@ export class BrowserService {
   );
 
   private readonly envelopeRouter = new ApprovalEnvelopeRouter();
+  private readonly secretStore: SecretCredentialStore;
+  private readonly secretLeaseManager: ScopedTestLeaseManager;
+  private readonly secretGuardProbe?: SecretGuardEnvProbe;
+  private readonly isolatedTracker: ManagedIsolatedContextTracker;
 
   /** 注册远程控制旁路回调（RemoteService；undefined = 取消）。 */
   setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
@@ -403,10 +430,87 @@ export class BrowserService {
     private readonly webBrowser?: WebBrowserService,
     /** 跨模块污点注册表（D17 叶子，装配层单实例注入，可选以兼容单测）。 */
     private readonly secretRegistry?: SecretContextRegistry,
+    /** 测试/装配层可选注入秘密凭据存储与运行环境探针。 */
+    secretOpts?: {
+      store?: SecretCredentialStore;
+      storeFilePath?: string;
+      crypto?: SecretCryptoAdapter;
+      nowFn?: () => number;
+      probe?: SecretGuardEnvProbe;
+    },
   ) {
     this.host = createBrowserHost(settings, webBrowser, secretRegistry);
+    this.secretGuardProbe = secretOpts?.probe;
+    this.secretStore =
+      secretOpts?.store ??
+      new SecretCredentialStore({
+        ...(secretOpts?.storeFilePath ? { filePath: secretOpts.storeFilePath } : {}),
+        ...(secretOpts?.crypto ? { crypto: secretOpts.crypto } : {}),
+      });
+    this.secretLeaseManager = new ScopedTestLeaseManager(
+      this.secretStore,
+      secretOpts?.nowFn,
+      () =>
+        assertSecretHostEligible({
+          host: this.host,
+          secretRegistry: this.secretRegistry,
+          store: this.secretStore,
+          probe: this.secretGuardProbe,
+        }),
+    );
+    this.isolatedTracker = new ManagedIsolatedContextTracker(secretRegistry);
+    this.secretRegistry?.onTainted((ctxId) =>
+      handleBrowserContextTainted(
+        {
+          pages: this.pages,
+          host: this.host,
+          rejectBrokerContext: (id) => this.broker.rejectContext(id),
+          purgeActionHistoryContext: (id) => {
+            this.actionHistory.purgeContext(id);
+          },
+          sanitizeInFlightForSession: (sid) =>
+            this.activityTracker.sanitizeInFlightForSession(sid, taintedActionSummary),
+          stopScreencastForSession: (sid) => this.castRegistry.stop(sid),
+          disposeCollectorsForPage: (ps) => {
+            void disposeAgentRecording(ps);
+            void disposePerfTrace(ps);
+            void disposeCodeCoverage(ps);
+          },
+          pushState: () => this.pushState(),
+        },
+        ctxId,
+      ),
+    );
     // 退出钩子绑定宿主身份：换宿主后旧宿主的迟到退出不得清新连接。
     this.installExitHook(this.host);
+  }
+
+  /** 查询当前宿主与运行环境是否满足秘密凭据能力前置。 */
+  secretCredentialsCapability(secretContextId?: string): SecretCredentialsCapability {
+    return getSecretCredentialsCapability({
+      host: this.host,
+      secretRegistry: this.secretRegistry,
+      secretContextId,
+      store: this.secretStore,
+      probe: this.secretGuardProbe,
+    });
+  }
+
+  /** 签发纯内存短 TTL 测试凭据租约（签发前强制五重准入硬检）。 */
+  issueSecretLease(req: IssueLeaseRequest & Record<string, unknown>) {
+    return this.secretLeaseManager.issueLease(req);
+  }
+
+  listSecretCredentials() {
+    return this.secretStore.list();
+  }
+
+  saveSecretCredential(input: { id?: string; label: string; origin: string; secret: string }) {
+    return this.secretStore.saveCredential(input);
+  }
+
+  deleteSecretCredential(id: string) {
+    return this.secretStore.deleteCredential(id);
   }
 
   /** 装退出钩子与 builtin 目标变动同步钩子（捕获宿主做身份判定）。 */
@@ -442,6 +546,7 @@ export class BrowserService {
       acting: this.acting,
       pendingApprovals: this.broker.pendingSnapshot(),
       actions,
+      secretRegistry: this.secretRegistry,
       sessionInfo: this.sessionInfo,
     });
   }
@@ -464,9 +569,14 @@ export class BrowserService {
       ...(focus && this.focusSessionId !== undefined
         ? { focusSessionId: this.focusSessionId }
         : {}),
-      pageTitle: focusPs?.pageTitle,
-      pageUrl: focusPs?.pageUrl,
-      screenshot: focusPs?.screenshot,
+      ...buildSanitizedFocusPanelFields(
+        focus,
+        focusPs,
+        this.ledger,
+        this.secretRegistry,
+        this.host,
+        this.focusSessionId,
+      ),
       actions,
       acting: this.acting.active,
       ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
@@ -484,6 +594,7 @@ export class BrowserService {
       sessionId,
       expectedPageId,
       this.sessionInfo?.(sessionId)?.hostSessionId,
+      this.secretRegistry,
     );
   }
 
@@ -623,14 +734,26 @@ export class BrowserService {
       await this.castRegistry.stopCurrent(sessionId);
       await this.ensure();
       const ref = this.refFor(sessionId);
-      await this.sessionPage(sessionId, ref, "reuse");
+      let castRef: BrowserScreencast | undefined;
+      const guarded = wrapScreencastCallbacksForTaint({
+        sessionId,
+        ref,
+        host: this.host,
+        secretRegistry: this.secretRegistry,
+        onFrame: cbs.onFrame,
+        stopCast: () => (castRef ? this.castRegistry.stop(sessionId, castRef) : this.castRegistry.stop(sessionId)),
+      });
+      guarded.assertNotTainted();
+      const initialPage = await this.sessionPage(sessionId, ref, "reuse");
+      guarded.assertNotTainted(initialPage);
       const cast = new BrowserScreencast(
         {
-          resolvePage: async () => this.sessionPage(sessionId, ref, "reuse"),
-          getMeta: () => {
-            const activePs = ref.activePageSession();
-            return { title: activePs?.pageTitle, url: redactUrlForMeta(activePs?.pageUrl) };
+          resolvePage: async () => {
+            const p = await this.sessionPage(sessionId, ref, "reuse");
+            guarded.assertNotTainted(p);
+            return p;
           },
+          getMeta: guarded.getMeta,
           origin: ref.origin,
           overlay: {
             origin: ref.origin,
@@ -642,9 +765,10 @@ export class BrowserService {
           },
         },
         profile,
-        cbs.onFrame,
+        guarded.onFrame,
         cbs.onState,
       );
+      castRef = cast;
       this.screencasts.set(sessionId, cast);
       const stop = async (): Promise<void> =>
         this.castRegistry.stop(sessionId, cast);
@@ -662,26 +786,29 @@ export class BrowserService {
     await this.castRegistry.stop(sessionId);
   }
 
-  /** 手动高质量单帧（手机端下拉刷新兜底）：复用工具链截图路径（含离屏回退）。 */
+  /** 手动高质量单帧（手机端下拉刷新兜底）：复用工具链截图路径（含离屏回退与污点三重复核）。 */
   async captureNow(sessionId: string): Promise<{ data: string; width: number; height: number } | undefined> {
-    await this.ensure();
-    const ref = this.refFor(sessionId);
-    let page: Page;
-    try {
-      page = await this.sessionPage(sessionId, ref, "reuse");
-    } catch (err) {
-      if (!resolvePageDriver(this.host).isBuiltin && err instanceof ReuseNoPageError) return undefined;
-      throw err;
-    }
-    const b64 = await this.captureJpeg(ref.ensurePageSession(page, this.ledger.idOf(page)), page);
-    if (!b64) return undefined;
-    const size = jpegSize(Buffer.from(b64, "base64"));
-    return { data: b64, width: size?.width ?? 0, height: size?.height ?? 0 };
+    return captureNowWithTaintGuard({
+      sessionId,
+      host: this.host,
+      secretRegistry: this.secretRegistry,
+      ensure: () => this.ensure(),
+      refFor: (sid) => this.refFor(sid),
+      sessionPage: (sid, ref) => this.sessionPage(sid, ref, "reuse"),
+      isReuseNoPageError: (err) => err instanceof ReuseNoPageError,
+      pageIdOf: (page) => this.ledger.idOf(page),
+      captureJpeg: (ps, page) => this.captureJpeg(ps, page),
+    });
   }
 
   /** 远程用户触控注入：实现在 remoteInput.ts 叶子，公共签名不变。 */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
     return runRemoteInput(this as unknown as RemoteInputHost, sessionId, action);
+  }
+
+  private isPageTainted(sessionId: string, ref: SessionBucket, page?: Page): boolean {
+    const ctxId = resolvePageSecretContextId(ref, page, resolvePageDriver(this.host), sessionId);
+    return Boolean(ctxId && this.secretRegistry?.isContextTainted(ctxId));
   }
 
   /** 触控输入或前台恢复时提示观测流立即补帧。 */
@@ -978,6 +1105,7 @@ export class BrowserService {
     this.broker.rejectSession(sessionId);
     // 2) 「本会话允许」记忆按 sessionId 前缀清键。
     this.grants.deletePrefix(`${sessionId}|`);
+    this.secretLeaseManager.revokeSession(sessionId);
     // 3) 关标签页 + 清桶（先关页让在途执行段快速失败，再清桶；在途 newPage 也兜底关掉）。
     //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉；
     //    日常模式接管的用户原有标签同样不关（只摘监听，见 ownsPage）。
@@ -1086,42 +1214,29 @@ export class BrowserService {
   }
 
   private closeIsolatedContexts(ref: SessionBucket): Promise<void> {
-    const ctxs = [...(ref.isolatedContexts?.values() ?? [])];
-    ref.isolatedContexts?.clear();
-    ref.isolatedContextOfPage?.clear();
-    if (!ctxs.length) return Promise.resolve();
-    return Promise.all(ctxs.map((c) => c.close().catch(() => undefined))).then(() => undefined);
+    return this.isolatedTracker.closeAllInBucket(ref);
   }
 
-  private async createIsolatedContext(
+  private closeIsolatedContext(
+    ref: SessionBucket,
+    meta: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string },
+  ): Promise<void> {
+    return this.isolatedTracker.closeContextAndRelease(ref, meta);
+  }
+
+  private createIsolatedContext(
     sessionId: string,
     ref: SessionBucket,
     isolatedSpec: boolean | string,
-  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }> {
-    const browser = this.pwBrowser;
-    if (!browser || typeof browser.newContext !== "function") {
-      throw new Error(
-        L(
-          "当前宿主不支持 isolatedContext（Browser.newContext 不可用）",
-          "Current host does not support isolatedContext (Browser.newContext unavailable)",
-        ),
-      );
-    }
-    const ephemeral = isolatedSpec === true;
-    const key = ephemeral
-      ? `ephemeral:${(ref.isolatedSeq = (ref.isolatedSeq ?? 0) + 1)}`
-      : `name:${String(isolatedSpec)}`;
-    if (!ephemeral) {
-      const existing = ref.isolatedContexts?.get(key);
-      if (existing) return { context: existing, key, ephemeral };
-    }
-    const ctx = await browser.newContext();
-    if (this.pages.get(sessionId) !== ref) {
-      await ctx.close().catch(() => undefined);
-      throw this.staleSessionError();
-    }
-    (ref.isolatedContexts ??= new Map()).set(key, ctx);
-    return { context: ctx, key, ephemeral };
+  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string }> {
+    return this.isolatedTracker.createOrReuse({
+      sessionId,
+      ref,
+      isolatedSpec,
+      browser: this.pwBrowser,
+      isBucketCurrent: () => this.pages.get(sessionId) === ref,
+      staleSessionError: () => this.staleSessionError(),
+    });
   }
 
   /** 摘账本活记录：ref 当前持有的页（活动页 + app/builtin 多页）全部标 stale（后台托管页交 releaseSession/clearWhere 闭页后再摘）。 */
@@ -1951,6 +2066,10 @@ export class BrowserService {
       },
       ledger: this.ledger,
       grants: this.grants,
+      secretRegistry: this.secretRegistry,
+      secretStore: this.secretStore,
+      secretLeaseManager: this.secretLeaseManager,
+      secretGuardProbe: this.secretGuardProbe,
       getStatus: () => this.status,
       getError: () => this.error,
       isConnected: () => !!this.pwBrowser?.isConnected(),
@@ -1970,6 +2089,10 @@ export class BrowserService {
         if (hadActive) this.pushState();
         return token;
       },
+      updateInFlightSummary: (sessionId, token, summary) => {
+        this.activityTracker.updateInFlightSummary(sessionId, token, summary);
+        this.pushState();
+      },
       endInFlightAction: (sessionId, token) => this.activityTracker.endInFlight(sessionId, token),
       inspectContextHost: (sessionId) => this.inspectContextHost(sessionId),
       inspectContextSnapshot: (sessionId, toolName, args) =>
@@ -1983,8 +2106,8 @@ export class BrowserService {
       deniedByApproval: (summary, hint, details) => this.deniedByApproval(summary, hint, details),
       preparePageTarget: (sid, def, args, execution, signal) =>
         this.prepareExplicitPageTarget(sid, def, args, execution, signal),
-      recordAction: (def, summary, ms, ok, error, sessionId, turnStale, args) =>
-        this.recordAction(def, summary, ms, ok, error, sessionId, turnStale, args),
+      recordAction: (def, summary, ms, ok, error, sessionId, turnStale, args, taintOpts) =>
+        this.recordAction(def, summary, ms, ok, error, sessionId, turnStale, args, taintOpts),
       trackStagedUpload: (sessionId, stagingDir) => {
         const ref = this.refFor(sessionId);
         if (!ref.stagedUploadDirs) ref.stagedUploadDirs = new Set();
@@ -2157,6 +2280,7 @@ export class BrowserService {
       ledger: this.ledger,
       sessionGate: this.sessionGate,
       screencasts: this.screencasts,
+      secretRegistry: this.secretRegistry,
       payloadSpill: this.payloadSpill,
       uploadExecErrors: this.uploadExecErrors,
       refFor: (sessionId) => this.refFor(sessionId),
@@ -2171,7 +2295,23 @@ export class BrowserService {
         planMode: this.sessionInfo?.(sessionId)?.planMode,
         appTakeover: this.pages.get(sessionId)?.origin === "app",
         approvalChannelAvailable: Boolean(this.target && !this.target.isDestroyed()),
+        secretCredentials: this.secretCredentialsCapability(),
       }),
+      runSecretFill: (sessionId, prepared, ps, args, pageId) =>
+        executeSecretFill({
+          sessionId,
+          prepared,
+          args,
+          ps,
+          pageId,
+          host: svc.host,
+          secretRegistry: this.secretRegistry!,
+          store: this.secretStore,
+          leaseManager: this.secretLeaseManager,
+          getPageCdp: (r, p) => this.getPageCdp(r, p),
+          resolveUidObjectId: (r, cdp, uid) => resolveUidObjectId(r, cdp, uid),
+          probe: this.secretGuardProbe,
+        }),
       runDownloads: (sessionId, args, signal, originTabKey) =>
         runDownloadsTool(svc.host as DownloadsToolHost, sessionId, args, signal, originTabKey),
       runSelectPage: (sessionId, args, guard) =>
@@ -2840,6 +2980,7 @@ export class BrowserService {
   ): ActionScope {
     const bucket = toSessionBucket(ref);
     const ps = toPageRuntimeSession(ref, page, this.ledger.idOf(page));
+    const openerIsoMeta = bucket.isolatedContextOfPage?.get(page);
     const startedAt = Date.now();
     const timings = {
       navGraceMs: ACT_GRACE_KINDS.has(kind) ? ACT_NAV_GRACE_MS : 0,
@@ -2853,7 +2994,8 @@ export class BrowserService {
       waitNavigated: (p, signal) =>
         this.waitActionNavigated(p, startedAt, timings.navLoadCapMs, signal),
       settle: (p, capMs, signal) => settleDomQuiet(p, capMs, signal),
-      claimPopup: (popup, activate) => this.claimActionPopup(sessionId, bucket, page, popup, activate),
+      claimPopup: (popup, activate) =>
+        this.claimActionPopup(sessionId, bucket, page, popup, activate, openerIsoMeta),
       onDialog: (dialog, targetPage) =>
         this.handleActionDialog(sessionId, bucket, targetPage, dialog, dialogOpts),
       // builtin 桥无 openerId（静态不可能有 Playwright popup）；app 页由 context 纳管；
@@ -2914,9 +3056,11 @@ export class BrowserService {
     sourcePage: Page,
     popup: Page,
     activate: boolean,
+    openerIsoMeta?: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string },
   ): void {
     // 会话桶已被回收/换代：迟到 popup 绝不入账（更不得写回已释放会话）。
     if (this.pages.get(sessionId) !== ref) return;
+    if (this.isolatedTracker.applyToClaimedPopup(ref, popup, openerIsoMeta)) return;
     const openerId = this.ledger.idOf(sourcePage);
     const openerBarrierId =
       this.sessionGate.barrierIdForPage(sessionId, sourcePage) ??
@@ -3114,9 +3258,20 @@ export class BrowserService {
       return { approved: false, denialReason: "unavailable" };
     }
     // 审批面摘要（title + preview.summary）与审计面分离：upload 只给 basename，
-    // 完整路径不出主进程（手机端 ActionPreview 渲染 summary，spec §5.8）。
-    const approvalText = approvalSummary(def.name, args);
-    const preview = await this.buildPreview(def, args, approvalText, sessionId);
+    // 完整路径不出主进程；受保护上下文经通道 B 三重锁净化并携带 secretContextId 支持并发撤卡。
+    const payload = await buildApprovalPayloadWithTaintGuard({
+      sessionId,
+      def,
+      args,
+      defaultApprovalText: approvalSummary(def.name, args),
+      reason,
+      host: this.host,
+      pages: this.pages,
+      ledger: this.ledger,
+      secretRegistry: this.secretRegistry,
+      engine: this.sessionInfo?.(sessionId)?.engine,
+      buildNormalPreview: (text) => this.buildPreview(def, args, text, sessionId),
+    });
     if (!this.target || this.target.isDestroyed()) {
       log.warn("browser", "write action denied: approval target destroyed during preview", {
         tool: def.name,
@@ -3127,7 +3282,7 @@ export class BrowserService {
     const approvalPolicy = buildBrowserApprovalPolicy(
       def,
       args,
-      memKey,
+      payload.tainted ? undefined : memKey,
       this.settings.get().browserUse.devtoolsReadPolicy,
       saveTarget,
     );
@@ -3140,11 +3295,11 @@ export class BrowserService {
         turnId: 0,
         requestId,
         isQuestion: false,
-        title: `${L('[浏览器]', '[Browser]')} ${approvalText}`,
-        body: reason,
+        title: `${L('[浏览器]', '[Browser]')} ${payload.approvalText}`,
+        body: payload.reason,
         options: [...approvalPolicy.options],
         origin: "browser",
-        browserAction: preview,
+        browserAction: payload.preview,
       },
     };
     // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
@@ -3153,9 +3308,10 @@ export class BrowserService {
       {
         sessionId,
         envelope,
-        summary: approvalText,
+        summary: payload.approvalText,
         memKey: approvalPolicy.effectiveMemKey,
         grantOnAllow: approvalPolicy.grantOnAllow,
+        secretContextId: payload.secretContextId,
       },
       requestId,
       {
@@ -3200,6 +3356,11 @@ export class BrowserService {
    *  允许」记忆（有 memKey 可归键时）。 */
   answerPermission(requestId: string, optionId?: string): void {
     this.broker.answer(requestId, optionId);
+  }
+
+  private isActionContextTainted(sessionId: string, args: Record<string, unknown>): boolean {
+    const ctxId = resolveToolSecretContextId(this.host, this.pages, this.ledger, sessionId, args);
+    return Boolean(ctxId && this.secretRegistry?.isContextTainted(ctxId));
   }
 
   /** 审批卡动作回放素材：实现在 actionPreview.ts 叶子，门面签名不变。 */
@@ -3345,8 +3506,9 @@ export class BrowserService {
     sessionId?: string,
     turnStale = false,
     args?: Record<string, unknown>,
+    taintOpts?: RecordActionTaintOptions,
   ): void {
     this.activityTracker.noteRecordedOutcome(sessionId, ok, turnStale);
-    return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId, args);
+    return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId, args, taintOpts);
   }
 }

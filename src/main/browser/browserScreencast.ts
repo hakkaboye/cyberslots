@@ -68,6 +68,8 @@ export interface ScreencastFrameOut {
   url?: string;
   /** 帧采集来源：cast 推送 vs poll 主动抓取。 */
   captureSource?: "cast" | "poll";
+  /** 主进程内部污点上下文标识（外发序列化前由 ScreencastHub 强制剥离，严禁出主机）。 */
+  secretContextId?: string;
 }
 
 export interface ScreencastStateOut {

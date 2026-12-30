@@ -148,9 +148,10 @@ export interface PetBubblePayload {
 /** 单会话浏览器活动状态（按优先级收敛：待确认 > 操作中 > 最近出错 > 空闲活页）。 */
 export type BrowserSessionActivityState = 'awaiting' | 'acting' | 'error' | 'idle';
 
-/** 单会话所持有的页签摘要（用于多页签展开详情与逐页查看）。 */
-export interface BrowserSessionTabSummary {
+/** 单会话所持有的页签摘要（用于多页签展开详情与逐页查看；含 Wave 4.1 污点判别联合）。 */
+export interface BrowserSessionTabSummaryNormal {
   pageId: string;
+  tainted?: false;
   title?: string;
   url?: string;
   /** 是否为该会话当前绑定的动作页（ref.page）。 */
@@ -160,6 +161,20 @@ export interface BrowserSessionTabSummary {
   /** 是否支持在内置浏览器中查看。 */
   canReveal: boolean;
 }
+
+export interface BrowserSessionTabSummaryTainted {
+  pageId: string;
+  tainted: true;
+  title?: undefined;
+  url?: undefined;
+  active: boolean;
+  tabOwner?: 'user' | 'agent';
+  canReveal: false;
+}
+
+export type BrowserSessionTabSummary =
+  | BrowserSessionTabSummaryNormal
+  | BrowserSessionTabSummaryTainted;
 
 /** 渲染层「浏览器活动中心」单会话活动投影。 */
 export interface BrowserSessionActivity {
@@ -219,6 +234,9 @@ export interface BrowserPanelState {
    *  面板 actions 按会话过滤，页面信息可能来自其他会话 —— 渲染层据此打标签）。 */
   focusSessionId?: string;
   status: BrowserServiceStatus;
+  /** 焦点页处于秘密凭据污点态时置 true，且严格省略 pageTitle / pageUrl / screenshot。 */
+  tainted?: true;
+  pageId?: string;
   pageTitle?: string;
   pageUrl?: string;
   /** 最近一张截图（压缩 jpeg data URL）；无 = 尚未截图。 */

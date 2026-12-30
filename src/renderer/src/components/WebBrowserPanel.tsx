@@ -955,6 +955,8 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             >
               {tabs.map((tab) => {
                 const active = tab.id === activeTabId;
+                const isTainted = tab.tainted === true;
+                const tabTitle = isTainted ? 'Protected' : (tab.title || tab.url || t('webTabUntitled'));
                 return (
                   <div
                     key={tab.id}
@@ -966,12 +968,16 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   } ${tab.frozen ? 'opacity-55' : ''}`}
                 >
                   <Tip
-                    content={`${tab.title || tab.url || t('webTabUntitled')}${tab.owner === 'agent' ? ` (${t('webTabAgent')})` : ''}`}
+                    content={`${tabTitle}${tab.owner === 'agent' ? ` (${t('webTabAgent')})` : ''}`}
                     side="bottom"
                   >
                     <button
                       className="flex min-w-0 items-center gap-1.5"
-                      onClick={() => runWebTabWrite(tabEpoch, tab.id, () => window.cyberslots.webTabActivate(sessionId, tab.id))}
+                      disabled={isTainted}
+                      onClick={() => {
+                        if (isTainted) return;
+                        runWebTabWrite(tabEpoch, tab.id, () => window.cyberslots.webTabActivate(sessionId, tab.id));
+                      }}
                     >
                       {tab.frozen && <Snowflake size={11} className="shrink-0 text-ink-faint" />}
                       {tab.owner === 'agent' && (
@@ -979,7 +985,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                           <Bot size={11} strokeWidth={2.2} />
                         </span>
                       )}
-                      <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
+                      <span className="truncate">{tabTitle}</span>
                     </button>
                   </Tip>
                   {!tab.frozen && tab.owner !== 'agent' && (
@@ -1053,8 +1059,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webBack')} side="bottom">
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
-              disabled={!view?.canBack}
-              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoBack(sessionId))}
+              disabled={view?.tainted === true || !view?.canBack}
+              onClick={() => {
+                if (view?.tainted) return;
+                runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoBack(sessionId));
+              }}
             >
               <ArrowLeft size={13} />
             </button>
@@ -1062,8 +1071,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webForward')} side="bottom">
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
-              disabled={!view?.canForward}
-              onClick={() => runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoForward(sessionId))}
+              disabled={view?.tainted === true || !view?.canForward}
+              onClick={() => {
+                if (view?.tainted) return;
+                runWebTabWrite(tabEpoch, memTabId, () => window.cyberslots.webGoForward(sessionId));
+              }}
             >
               <ArrowRight size={13} />
             </button>
@@ -1071,7 +1083,11 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
           <Tip content={t('webReload')} side="bottom">
             <button
               className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
-              onClick={reloadCtl.onReloadClick}
+              disabled={view?.tainted === true}
+              onClick={() => {
+                if (view?.tainted) return;
+                reloadCtl.onReloadClick();
+              }}
               onAnimationEnd={reloadCtl.onAnimationEnd}
             >
               {reloadCtl.showSpinner ? (
@@ -1091,6 +1107,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             <div
               className="group/addr flex w-full items-center rounded-lg bg-bg/50 px-2.5 py-1 text-[12px] text-ink transition-all duration-150 hover:bg-bg/80 focus-within:bg-bg focus-within:shadow-[0_1px_2px_rgba(0,0,0,0.05)] focus-within:ring-1 focus-within:ring-accent/40"
               onClick={(e) => {
+                if (view?.tainted) return;
                 if (e.target === e.currentTarget) {
                   addrRef.current?.focus();
                   clearAddrBlurTimer();
@@ -1104,12 +1121,17 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   已提供裁切，故不写 truncate（契约 270 禁止与显式 overflow-* 混用）。 */}
               <input
                 ref={addrRef}
-                value={address}
+                value={view?.tainted ? '' : address}
+                disabled={view?.tainted === true}
                 placeholder={t('webAddressPlaceholder')}
                 spellCheck={false}
-                className="w-full bg-transparent text-[12px] text-ink text-ellipsis placeholder:text-ink-faint outline-none"
-                onChange={(e) => setAddress(e.target.value, true)}
+                className="w-full bg-transparent text-[12px] text-ink text-ellipsis placeholder:text-ink-faint outline-none disabled:opacity-50"
+                onChange={(e) => {
+                  if (view?.tainted) return;
+                  setAddress(e.target.value, true);
+                }}
                 onFocus={() => {
+                  if (view?.tainted) return;
                   clearAddrBlurTimer();
                   setAddrFocused(true);
                   if (suppressAddrDropOnFocusRef.current) {
@@ -1119,6 +1141,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   openAddrDropdown();
                 }}
                 onClick={() => {
+                  if (view?.tainted) return;
                   clearAddrBlurTimer();
                   setAddrFocused(true);
                   openAddrDropdown();
@@ -1132,6 +1155,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   }, 150);
                 }}
                 onKeyDown={(e) => {
+                  if (view?.tainted) return;
                   if (e.key === 'Enter') openUrl(address);
                   if (e.key === 'Escape') {
                     clearAddrBlurTimer();
@@ -1141,7 +1165,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
                   }
                 }}
               />
-              {hasView && !popped && /^https?:/i.test(view?.url ?? '') && (
+              {hasView && !popped && !view?.tainted && /^https?:/i.test(view?.url ?? '') && (
                 <Tip content={bm.isBookmarked ? t('webBookmarkEditCurrent') : t('webBookmarkCurrent')}>
                   <button
                     type="button"
@@ -1475,7 +1499,7 @@ export default function WebBrowserPanel({ sessionId, meta, width, resizing = fal
             <span className="min-w-0 flex-1 truncate text-[11.5px] leading-4 text-warn">{t('webOauthFallback')}</span>
             <button
               className="shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[11px] text-warn transition hover:bg-warn/20"
-              onClick={() => { if (view?.url) window.open(view.url, '_blank', 'noopener'); }}
+              onClick={() => { if (!view?.tainted && view?.url) window.open(view.url, '_blank', 'noopener'); }}
             >
               {t('webOpenExternal')}
             </button>

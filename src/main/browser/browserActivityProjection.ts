@@ -20,6 +20,8 @@ import type {
 } from "@shared/types";
 import type { ActingLedger } from "../actingLedger";
 import type { PendingApprovalSnapshot } from "../infra/approvalBroker";
+import type { SecretContextRegistry } from "../infra/secretContextRegistry";
+import { resolvePageSecretContextId } from "./browserSecretTaintGuard";
 import type {
   BrowserHostLike,
   BuiltinAgentTabTarget,
@@ -37,6 +39,7 @@ export interface BrowserProjectionContext {
   readonly acting: ActingLedger;
   readonly pendingApprovals: ReadonlyArray<PendingApprovalSnapshot>;
   readonly actions: ReadonlyArray<BrowserActionRecord>;
+  readonly secretRegistry?: SecretContextRegistry;
   readonly sessionInfo?: (
     sessionId: string,
   ) => { hostSessionId?: string; hostLabel?: string } | undefined;
@@ -109,6 +112,21 @@ export class BrowserActivityTracker {
 
   clearInFlight(sessionId: string): void {
     this.inFlight.delete(sessionId);
+  }
+
+  /** 更新在途摘要（用于 preparePageTarget 后发现目标页已 tainted 或 onTainted 同步净化）。 */
+  updateInFlightSummary(sessionId: string, token: number, summary: string): void {
+    const entry = this.inFlight.get(sessionId)?.get(token);
+    if (entry) entry.summary = summary;
+  }
+
+  /** 同步净化该会话全部在途摘要为固定枚举（onTainted 瞬时抹除原始摘要）。 */
+  sanitizeInFlightForSession(sessionId: string, formatSummary: (tool: string) => string): void {
+    const bucket = this.inFlight.get(sessionId);
+    if (!bucket) return;
+    for (const entry of bucket.values()) {
+      entry.summary = formatSummary(entry.tool);
+    }
   }
 
   noteTurnEnded(sessionId: string): void {
@@ -213,7 +231,7 @@ export class BrowserActivityTracker {
       const actingCount = ctx.acting.activeByKey.get(sessionId) ?? 0;
       const inFlight = actingCount > 0 ? this.latestInFlight(sessionId) : undefined;
       const liveRecords = liveBySession.get(sessionId) ?? [];
-      const tabs = this.buildSessionTabs(sessionId, ref, liveRecords, driver, ctx.ledger);
+      const tabs = this.buildSessionTabs(sessionId, ref, liveRecords, driver, ctx.ledger, ctx.secretRegistry);
 
       // 排除空 PageRef 桶：只有持有活页、在途执行或挂起审批的会话才进入投影。
       if (tabs.length === 0 && actingCount === 0 && !pending) continue;
@@ -232,6 +250,7 @@ export class BrowserActivityTracker {
             : "idle";
 
       const activeTab = tabs.find((tab) => tab.active) ?? tabs[0];
+      const activeTabTainted = activeTab?.tainted === true;
       const order = this.touchOrder(sessionId);
       const info = ctx.sessionInfo?.(sessionId);
       const hostSessionId =
@@ -247,8 +266,8 @@ export class BrowserActivityTracker {
         order,
         state,
         ...(activeTab?.pageId ? { pageId: activeTab.pageId } : {}),
-        ...(activeTab?.title ? { pageTitle: activeTab.title } : {}),
-        ...(activeTab?.url ? { pageUrl: activeTab.url } : {}),
+        ...(!activeTabTainted && activeTab?.title ? { pageTitle: activeTab.title } : {}),
+        ...(!activeTabTainted && activeTab?.url ? { pageUrl: activeTab.url } : {}),
         tabCount: tabs.length,
         tabs,
         ...(inFlight
@@ -271,7 +290,7 @@ export class BrowserActivityTracker {
           : {}),
         ...(lastAction ? { lastAction } : {}),
         recentActions,
-        canReveal: Boolean(activeTab?.canReveal),
+        canReveal: !activeTabTainted && Boolean(activeTab?.canReveal),
       });
     }
 
@@ -285,6 +304,7 @@ export class BrowserActivityTracker {
     liveRecords: ReadonlyArray<PageRecord>,
     driver: PageDriver,
     ledger: PageLedger,
+    secretRegistry?: SecretContextRegistry,
   ): BrowserSessionTabSummary[] {
     const builtinTargets = driver.listTabs(sessionId, { includeFrozen: true });
     const targetByKey = new Map<string, BuiltinAgentTabTarget>();
@@ -319,6 +339,21 @@ export class BrowserActivityTracker {
 
       seenPages.add(page);
       if (rec.builtin) seenBuiltinKeys.add(`${rec.builtin.epoch}:${rec.builtin.tabId}`);
+      const tabOwner =
+        targetMeta?.owner ??
+        (rec.origin === "builtin" ? (rec.ownsPage ? "agent" : "user") : undefined);
+      const pageSecretCtx =
+        targetMeta?.secretContextId ?? resolvePageSecretContextId(ref, page, driver, sessionId);
+      if (pageSecretCtx && secretRegistry?.isContextTainted(pageSecretCtx)) {
+        tabs.push({
+          pageId: rec.id,
+          tainted: true,
+          active: isActive,
+          ...(tabOwner ? { tabOwner } : {}),
+          canReveal: false,
+        });
+        continue;
+      }
       const url =
         safePageUrl(page) ??
         targetMeta?.url ??
@@ -327,9 +362,6 @@ export class BrowserActivityTracker {
         nonEmptyTitle(targetMeta?.title) ??
         nonEmptyTitle(ps?.pageTitle) ??
         this.pageTitles.get(page);
-      const tabOwner =
-        targetMeta?.owner ??
-        (rec.origin === "builtin" ? (rec.ownsPage ? "agent" : "user") : undefined);
       const canRevealMatch =
         driver.isBuiltin &&
         rec.origin === "builtin" &&
@@ -354,24 +386,37 @@ export class BrowserActivityTracker {
           : builtinTargets.find((t) => t.active);
         if (fallbackMeta) seenBuiltinKeys.add(`${fallbackMeta.epoch}:${fallbackMeta.tabId}`);
         const activePs = ref?.sessionFor(activePage);
-        const url =
-          safePageUrl(activePage) ??
-          targetMeta?.url ??
-          activePs?.pageUrl;
-        const title =
-          nonEmptyTitle(targetMeta?.title) ??
-          nonEmptyTitle(activePs?.pageTitle) ??
-          this.pageTitles.get(activePage);
         const tabOwner = fallbackMeta?.owner ?? targetMeta?.owner;
+        const activeSecretCtx =
+          targetMeta?.secretContextId ??
+          resolvePageSecretContextId(ref, activePage, driver, sessionId);
+        if (activeSecretCtx && secretRegistry?.isContextTainted(activeSecretCtx)) {
+          tabs.push({
+            pageId: recId,
+            tainted: true,
+            active: true,
+            ...(tabOwner ? { tabOwner } : {}),
+            canReveal: false,
+          });
+        } else {
+          const url =
+            safePageUrl(activePage) ??
+            targetMeta?.url ??
+            activePs?.pageUrl;
+          const title =
+            nonEmptyTitle(targetMeta?.title) ??
+            nonEmptyTitle(activePs?.pageTitle) ??
+            this.pageTitles.get(activePage);
 
-        tabs.push({
-          pageId: recId,
-          ...(title ? { title } : {}),
-          ...(url ? { url } : {}),
-          active: true,
-          ...(tabOwner ? { tabOwner } : {}),
-          canReveal: Boolean(driver.isBuiltin && targetMeta),
-        });
+          tabs.push({
+            pageId: recId,
+            ...(title ? { title } : {}),
+            ...(url ? { url } : {}),
+            active: true,
+            ...(tabOwner ? { tabOwner } : {}),
+            canReveal: Boolean(driver.isBuiltin && targetMeta),
+          });
+        }
       }
     }
 
@@ -385,6 +430,16 @@ export class BrowserActivityTracker {
         if (!targetMeta) continue;
         if (targetMeta.owner !== "agent") continue;
         seenBuiltinKeys.add(bKey);
+        if (targetMeta.secretContextId && secretRegistry?.isContextTainted(targetMeta.secretContextId)) {
+          tabs.push({
+            pageId: dormant.id,
+            tainted: true,
+            active: false,
+            tabOwner: targetMeta.owner,
+            canReveal: false,
+          });
+          continue;
+        }
         const title = nonEmptyTitle(targetMeta.title);
         tabs.push({
           pageId: dormant.id,
@@ -428,6 +483,7 @@ export function sessionActivitiesSignature(list: ReadonlyArray<BrowserSessionAct
       s.lastAction?.error ?? "",
       s.tabs.map((t) => [
         t.pageId,
+        t.tainted === true,
         t.title ?? "",
         t.url ?? "",
         t.active,
@@ -450,6 +506,7 @@ export function revealBuiltinSessionPage(
   sessionId: string,
   expectedPageId?: string,
   hostSessionId?: string,
+  secretRegistry?: SecretContextRegistry,
 ): BrowserRevealResult {
   if (!sessionId) return { ok: false, reason: "unavailable" };
   const driver = resolvePageDriver(host);
@@ -493,6 +550,9 @@ export function revealBuiltinSessionPage(
   }
 
   if (!matchedTab) return { ok: false, reason: "stale" };
+  if (matchedTab.secretContextId && secretRegistry?.isContextTainted(matchedTab.secretContextId)) {
+    return { ok: false, reason: "unavailable" };
+  }
   const activated = driver.activateTab(sessionId, matchedTab.tabId);
   if (!activated?.ok) return { ok: false, reason: "unavailable" };
 

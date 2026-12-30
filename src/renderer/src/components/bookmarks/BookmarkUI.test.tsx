@@ -10,6 +10,7 @@ import type {
   WebBookmarkSnapshot,
   WebBookmarkUpdateInput,
   WebViewState,
+  WebViewStateNormal,
 } from '@shared/webBrowser';
 import { translate } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -44,7 +45,7 @@ const meta: SessionMeta = {
   pinned: false,
 };
 
-function makeView(overrides: Partial<WebViewState> = {}): WebViewState {
+function makeView(overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: SID,
     status: 'ready',
@@ -162,7 +163,7 @@ const mockImportHtml = vi.fn(async () => ({ ok: true, added: 2, snapshot: mockSn
 const mockExportHtml = vi.fn(async () => ({ ok: true, count: mockSnapshot.entries.length }));
 const mockOpenAll = vi.fn(async () => ({ opened: 1, total: 1 }));
 
-async function mountPanel(viewOverrides: Partial<WebViewState> = {}): Promise<HTMLElement> {
+async function mountPanel(viewOverrides: Partial<WebViewStateNormal> = {}): Promise<HTMLElement> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,

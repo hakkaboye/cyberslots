@@ -687,7 +687,7 @@ export function collectDeletedSidechatUniqueRoots(
 /** 关闭宿主 webViews 中仅归属已删除分支的本地 `file://` 页签（严格根匹配，保留其它网页与受管产物）。 */
 export function closeBranchFileWebTabs(
   hostSessionId: string,
-  tabs: readonly { id: string; url: string }[] | undefined,
+  tabs: readonly { id: string; url?: string }[] | undefined,
   deletedRoots: readonly string[],
   keptRoots: readonly string[] = [],
 ): void {
@@ -695,6 +695,7 @@ export function closeBranchFileWebTabs(
   const webTabClose = typeof window !== 'undefined' ? window.cyberslots?.webTabClose : undefined;
   if (typeof webTabClose !== 'function') return;
   for (const tab of tabs) {
+    if (!tab.url) continue;
     const localPath = filePathFromFileUrl(tab.url);
     if (localPath && isPathOwnedOnlyByDeleted(localPath, deletedRoots, keptRoots)) {
       void webTabClose(hostSessionId, tab.id);

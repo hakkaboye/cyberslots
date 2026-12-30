@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 
 vi.mock('./PopupWorkbench', () => ({
   mountPopupWorkbench: vi.fn(() => () => undefined),
@@ -16,7 +16,7 @@ function extractPopupBodyHtml(): string {
   return match[1]!.replace(/<script[\s\S]*?<\/script>/gi, '');
 }
 
-function makeState(overrides: Partial<WebViewState> = {}): WebViewState {
+function makeState(overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: 's-pop',
     status: 'ready',

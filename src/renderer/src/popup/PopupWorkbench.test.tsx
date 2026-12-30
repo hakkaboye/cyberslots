@@ -5,7 +5,7 @@ import postcss from 'postcss';
 import tailwindcss from 'tailwindcss';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PopupLayoutInsets, WebRecordingStep, WebViewState } from '@shared/webBrowser';
+import type { PopupLayoutInsets, WebRecordingStep, WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import { mountPopupWorkbench } from './PopupWorkbench';
 import { PopupWorkbenchController } from './popupWorkbenchState';
 
@@ -278,7 +278,7 @@ describe('PopupWorkbench Esc stack and dirty draft locale deferral', () => {
   });
 });
 
-function makeWebView(over: Partial<WebViewState> = {}): WebViewState {
+function makeWebView(over: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: 's-popup',
     epoch: 1,

@@ -54,6 +54,10 @@ export interface ActionPhase {
   explicitDownloadOriginTabKey?: string;
   explicitPageId?: string;
   explicitlyApproved?: boolean;
+  /** Wave 4 Step 4.1：关联的跨层秘密上下文 ID 与污点态标志（供管线/执行器共享，零改函数签名）。 */
+  secretContextId?: string;
+  taintedContext?: boolean;
+  preparedSecretFill?: unknown;
 }
 
 export type ExecutionContext = ActionPhase;

@@ -10,6 +10,7 @@
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 
 import { truncate } from "@shared/text";
+import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import {
   httpsOriginOf,
   type AgentCertificateError,
@@ -93,6 +94,7 @@ export interface PageToolHost {
   readonly ledger: PageLedger;
   readonly host: BrowserHostLike;
   readonly pages: Map<string, SessionBucket>;
+  readonly secretRegistry?: SecretContextRegistry;
   readonly settings: {
     get(): { browserUse: { agentTabs?: boolean } };
   };
@@ -161,7 +163,11 @@ export interface PageToolHost {
     sessionId: string,
     ref: SessionBucket,
     isolatedSpec: boolean | string,
-  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }>;
+  ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string }>;
+  closeIsolatedContext?(
+    ref: SessionBucket,
+    meta: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string },
+  ): Promise<void>;
   getPageCdp?(ps: PageRuntimeSession, page: Page): Promise<CDPSession>;
   gotoResolvingLostLifecycle(
     page: Page,
@@ -196,10 +202,18 @@ function parseIsolatedContextArg(raw: unknown): boolean | string | undefined {
   return undefined;
 }
 
-async function cleanupIsolatedPage(ref: SessionBucket, page: Page): Promise<void> {
+async function cleanupIsolatedPage(
+  host: PageToolHost,
+  ref: SessionBucket,
+  page: Page,
+): Promise<void> {
   const meta = ref.isolatedContextOfPage?.get(page);
   if (!meta) return;
   ref.isolatedContextOfPage?.delete(page);
+  if (host.closeIsolatedContext) {
+    await host.closeIsolatedContext(ref, meta);
+    return;
+  }
   if (meta.ephemeral && meta.context.pages().filter((p) => !p.isClosed()).length === 0) {
     ref.isolatedContexts?.delete(meta.key);
     await meta.context.close().catch(() => undefined);
@@ -446,7 +460,7 @@ export async function runNewPage(
   if (isolatedSpec === undefined && curActive && !curActive.isClosed() && curOwns && !ref.isolatedContextOfPage?.has(curActive))
     await curActive.close().catch(() => undefined);
   if (!guard.alive(ref)) return staleResult();
-  let isoInfo: { context: BrowserContext; key: string; ephemeral: boolean } | undefined;
+  let isoInfo: { context: BrowserContext; key: string; ephemeral: boolean; secretContextId?: string } | undefined;
   let np: Page;
   if (isolatedSpec !== undefined) {
     if (!host.createIsolatedContext) {
@@ -475,6 +489,9 @@ export async function runNewPage(
     guard.track?.(np);
     if (isoInfo) {
       (ref.isolatedContextOfPage ??= new Map()).set(np, isoInfo);
+      if (isoInfo.secretContextId) {
+        ref.ensurePageSession(np, rec.id).secretContextId = isoInfo.secretContextId;
+      }
     }
   } catch (err) {
     const owner = host.ledger.ownerOf(np);
@@ -701,6 +718,17 @@ async function runBuiltinNewPage(
   await host.syncSessionMocksToPage?.(ref, page);
   await host.syncSessionInitScriptsToPage?.(ref, page);
   const createdMeta = ref.builtinPageMeta.get(page);
+  if (createdMeta) {
+    if (created.secretContextId && !createdMeta.secretContextId) {
+      createdMeta.secretContextId = created.secretContextId;
+    }
+    if (created.partitionOverride && !createdMeta.partitionOverride) {
+      createdMeta.partitionOverride = created.partitionOverride;
+    }
+  }
+  if (created.secretContextId) {
+    ref.ensurePageSession(page, host.ledger.idOf(page)).secretContextId = created.secretContextId;
+  }
   if (args.keepAlive === true && createdMeta) {
     (ref.keepAliveTabs ??= new Set()).add(`${createdMeta.epoch}:${createdMeta.tabId}`);
   }
@@ -1194,7 +1222,7 @@ export async function runClosePage(
   host.ledger.release(page);
   const closedActive = ref.activePage() === page;
   ref.deletePageSession(page);
-  await cleanupIsolatedPage(ref, page);
+  await cleanupIsolatedPage(host, ref, page);
   if (closedActive) {
     const nextPages = sessionBrowserPages(host, sessionId);
     if (nextPages.length > 0) {

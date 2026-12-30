@@ -130,11 +130,9 @@ export interface WebWriteAck {
   reason?: 'missing' | 'tab-limit' | 'invalid-url' | 'unavailable';
 }
 
-/** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab）。 */
-export interface WebTabInfo {
+/** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab；含 Wave 4.1 污点判别联合）。 */
+export interface WebTabInfoBase {
   id: string;
-  title: string;
-  url: string;
   /** 已冻结（view 已销毁释放内存，激活时惰性重建并加载 url）。 */
   frozen: boolean;
   /** 保活（**默认 true**）：该 tab 不被组内 LRU 自动冻结、后台不节流，切走后仍
@@ -145,6 +143,20 @@ export interface WebTabInfo {
   /** 创建/归属会话 id。 */
   sessionId: string;
 }
+
+export interface WebTabInfoNormal extends WebTabInfoBase {
+  tainted?: false;
+  title: string;
+  url: string;
+}
+
+export interface WebTabInfoTainted extends WebTabInfoBase {
+  tainted: true;
+  title?: undefined;
+  url?: undefined;
+}
+
+export type WebTabInfo = WebTabInfoNormal | WebTabInfoTainted;
 
 /** 下载状态机（对齐 Chromium DownloadItem；paused 是 progressing 的用户暂停态）。 */
 export type WebDownloadState = 'progressing' | 'paused' | 'completed' | 'cancelled' | 'interrupted';
@@ -190,19 +202,14 @@ export interface WebDownloadEvent {
   removed?: string[];
 }
 
-/** 内置浏览器视图状态（main → renderer 全量推送，按 sessionId 分桶）。 */
-export interface WebViewState {
+/** 内置浏览器视图状态公共字段（main → renderer 全量推送，按 sessionId 分桶）。 */
+export interface WebViewStateBase {
   sessionId: string;
   status: 'off' | 'loading' | 'ready' | 'error' | 'crashed' | 'unresponsive';
-  url: string;
-  title: string;
   canBack: boolean;
   canForward: boolean;
   /** did-fail-load 错误（status==='error' 时有值）。 */
   errorCode?: number;
-  errorText?: string;
-  /** 证书错误（ERR_CERT_*）：信任按钮的 host + fingerprint 来源。 */
-  certError?: WebTrustedCert;
   /** 批注模式激活中。 */
   annotating: boolean;
   /** 待发送批注计数（SSOT 在主进程；内嵌与弹出态工具条同源展示）。 */
@@ -244,7 +251,26 @@ export interface WebViewState {
   readonly epoch?: number;
 }
 
-export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
+export interface WebViewStateNormal extends WebViewStateBase {
+  tainted?: false;
+  url: string;
+  title: string;
+  errorText?: string;
+  /** 证书错误（ERR_CERT_*）：信任按钮的 host + fingerprint 来源。 */
+  certError?: WebTrustedCert;
+}
+
+export interface WebViewStateTainted extends WebViewStateBase {
+  tainted: true;
+  url?: undefined;
+  title?: undefined;
+  errorText?: undefined;
+  certError?: undefined;
+}
+
+export type WebViewState = WebViewStateNormal | WebViewStateTainted;
+
+export const WEB_VIEW_OFF: Omit<WebViewStateNormal, 'sessionId'> = {
   epoch: 0,
   status: 'off',
   url: '',

@@ -36,6 +36,7 @@ export interface RemoteInputHost {
   beginActing(sessionId: string): number;
   endActing(sessionId: string, generation: number): void;
   nudgeScreencast?(sessionId: string): void;
+  isPageTainted?(sessionId: string, ref: SessionBucket, page?: Page): boolean;
 }
 
 /** 用户亲自操作通道：坐标为 CSS 视口像素；审计只记摘要与文本长度。 */
@@ -55,6 +56,10 @@ export async function runRemoteInput(
     if (stale()) throw host.sessionGate.abortError();
   };
   try {
+    const preBucket = host.refFor(sessionId);
+    if (host.isPageTainted?.(sessionId, preBucket, preBucket.activePage())) {
+      throw new Error("TAINTED_CONTEXT_BLOCKED");
+    }
     await host.ensure();
     assertCurrent();
     host.sessionGate.assertWriteAllowed(sessionId);
@@ -65,6 +70,9 @@ export async function runRemoteInput(
       const ref = host.refFor(sessionId);
       const page = await host.sessionPage(sessionId, ref, "reuse");
       assertCurrent();
+      if (host.isPageTainted?.(sessionId, ref, page)) {
+        throw new Error("TAINTED_CONTEXT_BLOCKED");
+      }
       const kind: ActionKind =
         action.kind === "wheel"
           ? "scroll"

@@ -683,6 +683,7 @@ function adoptBuiltinPageImpl(
   }
   if (ref.appPages.has(page)) {
     ref.builtinPageMeta.set(page, { ...meta });
+    if (meta.secretContextId) ps.secretContextId = meta.secretContextId;
     const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
     if (persistedVp && !ps.emulation?.viewport) {
       setPinnedPageViewport(ps, page, persistedVp);
@@ -692,6 +693,7 @@ function adoptBuiltinPageImpl(
   }
   ref.appPages.add(page);
   ref.builtinPageMeta.set(page, { ...meta });
+  if (meta.secretContextId) ps.secretContextId = meta.secretContextId;
   const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
   if (persistedVp && !ps.emulation?.viewport) {
     setPinnedPageViewport(ps, page, persistedVp);
@@ -732,6 +734,8 @@ export function builtinMetaForTargetImpl(
         title: t.title,
         ...(t.lastValidUrl ? { lastValidUrl: t.lastValidUrl } : {}),
         ...(t.pendingUrl ? { pendingUrl: t.pendingUrl } : {}),
+        ...(t.secretContextId ? { secretContextId: t.secretContextId } : {}),
+        ...(t.partitionOverride ? { partitionOverride: t.partitionOverride } : {}),
       }
     : undefined;
 }

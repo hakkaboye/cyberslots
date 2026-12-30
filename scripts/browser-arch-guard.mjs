@@ -87,6 +87,8 @@ const PIPELINE_ALLOWED_L2_FILES = new Set([
   'src/main/browser/hostTypes.ts',
   'src/main/browser/pageDriver.ts',
   'src/main/browser/uploadPath.ts',
+  'src/main/browser/browserSecretTaintGuard.ts',
+  'src/main/browser/secretCredentialStore.ts',
 ]);
 
 /** B6 允许直接引用/定义 `isBuiltinHost` 的唯一边界（定义 + Driver 工厂/实现）。 */

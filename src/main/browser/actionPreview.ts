@@ -9,6 +9,7 @@ import type { BrowserActionPreview, EngineId } from "@shared/types";
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { L } from "../i18n";
+import { buildTaintedApprovalPreview, taintedActionSummary } from "./browserSecretTaintGuard";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
 import { BUDGET } from "./budget";
@@ -50,6 +51,10 @@ export interface ActionPreviewHost {
     ref: PageRuntimeSession,
     page: Page,
   ): Promise<string | undefined>;
+  isActionContextTainted?(
+    sessionId: string,
+    args: Record<string, unknown>,
+  ): boolean;
 }
 
 /** 审批卡动作回放素材：截图 + 敏感字段探测 + inspect 数据访问 + 外发知悉。 */
@@ -59,7 +64,16 @@ export async function buildActionPreview(
   args: Record<string, unknown>,
   summary: string,
   sessionId: string,
+  taintedOverride?: boolean,
 ): Promise<BrowserActionPreview> {
+  if (taintedOverride === true || host.isActionContextTainted?.(sessionId, args)) {
+    return buildTaintedApprovalPreview(
+      def,
+      args,
+      taintedActionSummary(def.name),
+      host.sessionInfo?.(sessionId)?.engine,
+    );
+  }
   const tier = effectiveTier(def, args);
   const preview: BrowserActionPreview = {
     tool: def.name,

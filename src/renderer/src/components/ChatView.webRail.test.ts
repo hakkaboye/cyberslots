@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, SessionMeta } from '@shared/types';
 import { WEB_VIEW_OFF } from '@shared/webBrowser';
-import type { WebTabInfo, WebViewState } from '@shared/webBrowser';
+import type { WebTabInfo, WebTabInfoNormal, WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import { setI18nLang } from '../i18nLang';
 import { useChatStore, type SessionUiState } from '../store/chatStore';
 import ChatView, { hasLoadedWebPage } from './ChatView';
@@ -31,7 +31,7 @@ class FakeResizeObserver {
 }
 globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
 
-const tab = (url: string, over: Partial<WebTabInfo> = {}): WebTabInfo => ({
+const tab = (url: string, over: Partial<WebTabInfoNormal> = {}): WebTabInfo => ({
   id: 'tab-1',
   title: '',
   url,
@@ -42,7 +42,7 @@ const tab = (url: string, over: Partial<WebTabInfo> = {}): WebTabInfo => ({
   ...over,
 });
 
-const state = (over: Partial<WebViewState>): WebViewState => ({ ...WEB_VIEW_OFF, sessionId: 's1', ...over });
+const state = (over: Partial<WebViewStateNormal>): WebViewState => ({ ...WEB_VIEW_OFF, sessionId: 's1', ...over });
 
 describe('内置浏览器 rail 图标高亮源 hasLoadedWebPage', () => {
   it('未建组（state undefined）→ 不亮', () => {

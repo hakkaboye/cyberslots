@@ -11,7 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, SessionMeta } from '@shared/types';
-import type { WebTabInfo, WebUrlPoolEntry, WebViewState } from '@shared/webBrowser';
+import type { WebTabInfo, WebUrlPoolEntry, WebViewState, WebViewStateNormal } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
@@ -45,7 +45,7 @@ function makeTab(id: string, title: string, url: string): WebTabInfo {
   return { id, title, url, frozen: false, keepAlive: true, owner: 'user', sessionId: SID };
 }
 
-function makeView(overrides: Partial<WebViewState> = {}): WebViewState {
+function makeView(overrides: Partial<WebViewStateNormal> = {}): WebViewState {
   return {
     sessionId: SID,
     status: 'ready',
@@ -278,6 +278,7 @@ describe('WebBrowserPanel 标签栏滚轮横向滑动', () => {
         webViews: {
           [SID]: {
             ...prev,
+            tainted: false,
             url: '',
             title: '',
             activeTabId: 't-new',
@@ -336,6 +337,7 @@ describe('WebBrowserPanel 新建页签地址栏聚焦与联想下拉时序（Chr
         webViews: {
           [SID]: {
             ...prev,
+            tainted: false,
             url: '',
             title: '',
             activeTabId: 'tab-new',

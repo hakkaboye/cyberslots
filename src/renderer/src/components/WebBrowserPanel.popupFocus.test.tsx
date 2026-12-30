@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, SessionMeta } from '@shared/types';
-import type { WebViewState, WebUrlPoolEntry } from '@shared/webBrowser';
+import type { WebViewStateNormal, WebUrlPoolEntry } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useAirspaceStore } from '../store/airspaceStore';
 import { useChatStore } from '../store/chatStore';
@@ -47,7 +47,7 @@ const meta: SessionMeta = {
 };
 
 /** 弹出态视图快照（主进程 webEvent 的渲染层投影）。 */
-const POPPED_VIEW: WebViewState = {
+const POPPED_VIEW: WebViewStateNormal = {
   sessionId: SID,
   status: 'ready',
   url: 'http://127.0.0.1:5173/',
@@ -82,7 +82,7 @@ function buttonByText(text: string): HTMLButtonElement | undefined {
   return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
 }
 
-async function mount(popped: boolean, overrides: Partial<WebViewState> = {}): Promise<void> {
+async function mount(popped: boolean, overrides: Partial<WebViewStateNormal> = {}): Promise<void> {
   await act(async () => {
     useChatStore.setState({
       settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
@@ -307,6 +307,7 @@ describe('WebBrowserPanel 地址栏跟随活动 tab', () => {
         webViews: {
           [SID]: {
             ...prev,
+            tainted: false,
             url: '',
             title: '',
             activeTabId: 'tab-2',

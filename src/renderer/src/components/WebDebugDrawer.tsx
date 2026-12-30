@@ -544,7 +544,8 @@ function netRowLabel(raw: string, pageUrl: string): { host: string; name: string
 
 /** 当前页面归属（title/url）；发送时刻现取，避免拾取期间导航后用到旧值。 */
 function currentPage(v: WebViewState | undefined): { title: string; url: string } {
-  return { title: v?.title ?? '', url: v?.url ?? '' };
+  if (!v || v.tainted) return { title: '', url: '' };
+  return { title: v.title ?? '', url: v.url ?? '' };
 }
 
 export default function WebDebugDrawer({

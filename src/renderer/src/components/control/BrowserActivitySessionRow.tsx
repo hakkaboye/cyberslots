@@ -281,13 +281,18 @@ export function BrowserActivitySessionRow({
               </div>
               <div className="space-y-1">
                 {item.tabs.map((tab, idx) => {
-                  const tabHost = formatUrlHost(tab.url, {
-                    blankPage: t('browserActivityBlankPage'),
-                    localFile: t('browserActivityLocalFile'),
-                  });
-                  const tabLabel = [tab.title, tabHost && tabHost !== tab.title ? tabHost : undefined]
-                    .filter(Boolean)
-                    .join(' · ') || t('browserActivityBlankPage');
+                  const isTainted = tab.tainted === true;
+                  const tabHost = isTainted
+                    ? undefined
+                    : formatUrlHost(tab.url, {
+                        blankPage: t('browserActivityBlankPage'),
+                        localFile: t('browserActivityLocalFile'),
+                      });
+                  const tabLabel = isTainted
+                    ? 'Protected'
+                    : [tab.title, tabHost && tabHost !== tab.title ? tabHost : undefined]
+                        .filter(Boolean)
+                        .join(' · ') || t('browserActivityBlankPage');
                   return (
                     <div
                       key={tab.pageId || `${idx}`}
@@ -306,7 +311,7 @@ export function BrowserActivitySessionRow({
                               : t('browserActivityTabUser')}
                           </span>
                         )}
-                        <Tip content={tab.url || tabLabel} onlyOverflow delay={500} maxWidth={320}>
+                        <Tip content={isTainted ? tabLabel : (tab.url || tabLabel)} onlyOverflow delay={500} maxWidth={320}>
                           <span className="min-w-0 truncate text-ink-soft">{tabLabel}</span>
                         </Tip>
                         {tab.active && (
@@ -315,7 +320,7 @@ export function BrowserActivitySessionRow({
                           </span>
                         )}
                       </div>
-                      {canRevealSession && tab.canReveal && hasSessionId && tab.pageId && (
+                      {!isTainted && canRevealSession && tab.canReveal && hasSessionId && tab.pageId && (
                         <button
                           type="button"
                           disabled={busy}

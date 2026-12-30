@@ -2,6 +2,10 @@
  * get_capabilities —— 在执行前暴露当前宿主、配额与审批策略，避免到调用时才发现硬阻断。
  */
 import type { PermissionMode } from "@shared/types";
+import {
+  getSecretCredentialsCapability,
+  type SecretCredentialsCapability,
+} from "./browserSecretTaintGuard";
 import type { BrowserHostLike } from "./hostTypes";
 import { resolvePageDriver } from "./pageDriver";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -20,6 +24,7 @@ export interface CapabilitiesToolInput {
   planMode?: boolean;
   appTakeover?: boolean;
   approvalChannelAvailable: boolean;
+  secretCredentials?: SecretCredentialsCapability;
 }
 
 export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolResult {
@@ -29,6 +34,8 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
   const devtoolsEnabled = browserUse.devtoolsReadPolicy !== "off";
   const downloadsAvailable = driver.hasDownloadsCapability();
   const downloadReadAvailable = driver.hasDownloadReadCapability() && devtoolsEnabled;
+  const secretCredentials =
+    input.secretCredentials ?? getSecretCredentialsCapability({ host });
   return textResult(JSON.stringify({
     ok: true,
     hostMode: driver.mode,
@@ -40,6 +47,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
     devtoolsWhitelist: browserUse.devtoolsWhitelist ?? [],
     navWhitelist: browserUse.navWhitelist ?? [],
     tabQuota: driver.tabQuota(input.sessionId) ?? null,
+    secretCredentials,
     capabilities: {
       networkMetadata: devtoolsEnabled,
       networkResponseShape: devtoolsEnabled,

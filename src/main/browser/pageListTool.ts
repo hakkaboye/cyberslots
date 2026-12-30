@@ -117,6 +117,14 @@ async function runBuiltinSinglePage(
     (tab?.frozen
       ? host.ledger.ensureDormantBuiltin(sessionId, { epoch: tab.epoch, tabId: tab.tabId }, owner === "agent")
       : undefined);
+  const singleSecretCtx =
+    tab?.secretContextId ??
+    (bound ? ref?.sessionFor(bound)?.secretContextId ?? ref?.builtinPageMeta.get(bound)?.secretContextId : undefined);
+  if (singleSecretCtx && host.secretRegistry?.isContextTainted(singleSecretCtx)) {
+    return textResult(
+      JSON.stringify([{ ...(singlePageId ? { pageId: singlePageId } : {}), tainted: true }], null, 2),
+    );
+  }
   const alias = pageShortAlias(singlePageId);
   const isVisible = tab?.visible ?? driver.viewReady(sessionId);
   const isActive = Boolean(!tab?.frozen && bound !== undefined);
@@ -180,6 +188,10 @@ async function listBrowserPages(
     selected.map(async (rec) => {
       const p = rec.page as Page;
       const isoMeta = ref?.isolatedContextOfPage?.get(p);
+      const pageSecretCtx = isoMeta?.secretContextId ?? ref?.sessionFor(p)?.secretContextId;
+      if (pageSecretCtx && host.secretRegistry?.isContextTainted(pageSecretCtx)) {
+        return { pageId: rec.id, tainted: true };
+      }
       const alias = pageShortAlias(rec.id);
       return {
         pageId: rec.id,
@@ -285,6 +297,15 @@ async function runBuiltinListPages(
               t.owner === "agent",
             )
           : undefined);
+      const tabSecretCtx =
+        t.secretContextId ??
+        (live ? ref?.sessionFor(live)?.secretContextId ?? ref?.builtinPageMeta.get(live)?.secretContextId : undefined);
+      if (tabSecretCtx && host.secretRegistry?.isContextTainted(tabSecretCtx)) {
+        return {
+          ...(pageId ? { pageId } : {}),
+          tainted: true,
+        };
+      }
       const alias = pageShortAlias(pageId);
       const isVisible =
         t.visible ?? (t.active && driver.viewReady(sessionId));
