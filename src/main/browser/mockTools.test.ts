@@ -1688,19 +1688,23 @@ describe("Step 3.3：conflictPolicy / JSON 校验 / continueHeaders 逐次审批
     const fulfilledBody = b64Hit.calls.fulfill[0]!.body as Buffer;
     expect(Buffer.compare(fulfilledBody, validJsonBytes)).toBe(0);
 
-    // continueHeaders 总长度硬边界（4096 通过，4097 拒绝）
+    // continueHeaders 总长度精确硬边界（4096 通过，4097 拒绝）
     const exact4096: Record<string, string> = {
       "X-A": "a".repeat(1021),
       "X-B": "b".repeat(1021),
       "X-C": "c".repeat(1021),
       "X-D": "d".repeat(1021),
-    }; // 4 * (3 + 1021) = 4096
-    const over4097: Record<string, string> = {
-      ...exact4096,
-      "X-E": "", // +3 = 4099 > 4096
     };
+    const exact4097: Record<string, string> = {
+      ...exact4096,
+      E: "",
+    };
+    const sumLen = (obj: Record<string, string>) =>
+      Object.entries(obj).reduce((s, [k, v]) => s + k.length + v.length, 0);
+    expect(sumLen(exact4096)).toBe(4096);
+    expect(sumLen(exact4097)).toBe(4097);
     expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: exact4096 })).toBeUndefined();
-    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: over4097 })).toMatch(/4096/);
+    expect(validateMockRouteArgs({ urlPattern: "/api/x", continueHeaders: exact4097 })).toMatch(/4096/);
 
     // 双通配符 conflictPolicy='error' 精准检测同前缀冲突、放行互斥 host/前缀
     const { page, ref } = harness("wildcard-conflict");

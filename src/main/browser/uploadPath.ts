@@ -329,10 +329,14 @@ export type SafeRegularFileReadResult =
 export function readSafeRegularFileBytes(
   realPath: string,
   maxBytes: number,
+  verifyAfterOpen?: () => boolean,
 ): SafeRegularFileReadResult {
   let fd: number | undefined;
   try {
     fd = openSync(realPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    if (verifyAfterOpen && !verifyAfterOpen()) {
+      return { ok: false, reason: "file-changed" };
+    }
     const stBefore = fstatSync(fd);
     if (!stBefore.isFile()) {
       return { ok: false, reason: "not-file" };
@@ -364,7 +368,8 @@ export function readSafeRegularFileBytes(
       stAfter.size !== stBefore.size ||
       stAfter.mtimeMs !== stBefore.mtimeMs ||
       stAfter.ctimeMs !== stBefore.ctimeMs ||
-      totalRead !== stAfter.size
+      totalRead !== stAfter.size ||
+      (verifyAfterOpen && !verifyAfterOpen())
     ) {
       return { ok: false, reason: "file-changed" };
     }

@@ -82,8 +82,24 @@ describe("evalWrap — compile-time top-level return detection & wrapping", () =
       ['const g = async function() {} / 2; return 42;', 42],
       ['const C = class {} / 2; return 42;', 42],
       ['const s = `${/* ` */ 1}`; return 42;', 42],
+      ['const 总数 = 84; const 结果 = 总数 / 2; return 结果;', 42],
+      ['let of = 84; const y = of / 2; return y;', 42],
+      ['let of = 1;\nof\n{ if (true) { return 42; } }', 42],
     ] as const) {
       expect(hasTopLevelReturn(src), src).toBe(true);
+      expect(await (0, eval)(buildUserEvalExpression(src)), `exec ${src}`).toBe(expected);
+    }
+
+    // 3) 嵌套 class heritage、类字段名 class、类字段 ASI 换行、对象展开 ...{}、Unicode 标识符均不误包
+    for (const [src, expected] of [
+      ['const B = class extends (class {}) { m() { return 1; } }; new B().m();', 1],
+      ['class A { class = () => { return 2; }; }; new A().class();', 2],
+      ['const async = 1; class A { x = async\n m() { return 3; } }; new A().m();', 3],
+      ['const o = { ...{ f() { return 4; } } }; o.f();', 4],
+      ['function 你好() { return 5; } 你好();', 5],
+      ['const o = { café() { return 6; } }; o.café();', 6],
+    ] as const) {
+      expect(hasTopLevelReturn(src), src).toBe(false);
       expect(await (0, eval)(buildUserEvalExpression(src)), `exec ${src}`).toBe(expected);
     }
   });

@@ -11,6 +11,69 @@ import type { Route } from "playwright-core";
 
 import { L } from "../i18n";
 import { mergeHeaders, validateJsonBufferIfApplicable } from "./mockContinueHeaders";
+import { MOCK_ROUTE_LIMITS } from "./mockRouteSpec";
+import { readSafeRegularFileBytes } from "./uploadPath";
+
+export type MockBodyPathReader = (
+  rawPath: string,
+) => { ok: true; buffer: Buffer } | { ok: false; error: string };
+
+/**
+ * 构造受路径准入保护的 `bodyPath` 安全读取器：
+ * 准入前校验 + `open(O_RDONLY|O_NOFOLLOW)` + 打开后/读完后重跑 `admitPath`（复核祖先 symlink 与授权根未漂移）
+ * + 前后 `fstat` 身份/体积比对 + 有界读取，且将分支独立于 `mockTools.ts` 之外。
+ */
+export function createMockBodyPathReader(
+  admitPath?: (rawPath: string) => { ok: true; realPath: string } | { ok: false; reason: string },
+): MockBodyPathReader | undefined {
+  if (!admitPath) return undefined;
+  return (rawPath: string) => {
+    const verdict = admitPath(rawPath);
+    if (!verdict.ok) {
+      return {
+        ok: false,
+        error: L(
+          `读取 Mock 本地文件被拒绝（${verdict.reason}）：仅允许会话工作区、下载或浏览器载荷目录内的普通文件`,
+          `Mock local file read denied (${verdict.reason}): only regular files inside the session workspace, downloads, or browser payloads dir are allowed`,
+        ),
+      };
+    }
+    const loaded = readSafeRegularFileBytes(
+      verdict.realPath,
+      MOCK_ROUTE_LIMITS.bodyMaxBytes,
+      () => {
+        const reVerdict = admitPath(rawPath);
+        return reVerdict.ok && reVerdict.realPath === verdict.realPath;
+      },
+    );
+    if (loaded.ok) return loaded;
+    if (loaded.reason === "not-file") {
+      return {
+        ok: false,
+        error: L("读取 Mock 本地文件失败：目标不是普通文件", "Failed to read mock local file: target is not a regular file"),
+      };
+    }
+    if (loaded.reason === "too-large") {
+      return {
+        ok: false,
+        error: L(
+          `读取 Mock 本地文件失败：文件大小（${loaded.size ?? `>${MOCK_ROUTE_LIMITS.bodyMaxBytes}`} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+          `Failed to read mock local file: size (${loaded.size ?? `>${MOCK_ROUTE_LIMITS.bodyMaxBytes}`} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+        ),
+      };
+    }
+    if (loaded.reason === "file-changed") {
+      return {
+        ok: false,
+        error: L("读取 Mock 本地文件失败：文件或祖先路径在读取期间发生替换或并发改写", "Failed to read mock local file: file or ancestor path changed during read"),
+      };
+    }
+    return {
+      ok: false,
+      error: L(`读取 Mock 本地文件失败：${loaded.detail ?? "read-failed"}`, `Failed to read mock local file: ${loaded.detail ?? "read-failed"}`),
+    };
+  };
+}
 
 export function realResponseRejection(
   headers: Record<string, string>,

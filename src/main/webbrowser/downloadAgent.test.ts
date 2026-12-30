@@ -488,8 +488,9 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
       expect(JSON.stringify(blobRead)).not.toContain('secret-blob-token-888');
     }
 
-    // 超长 URL 在索引 2047 处放置代理对 emoji（2 个 UTF-16 码元），断言截断后无孤立高/低代理项
-    const emojiPrefix = 'https://app.example/' + 'a'.repeat(2047 - 'https://app.example/'.length);
+    // 畸形超长 http URL（保留原始 emoji 不被百分号编码）在索引 2047 处放置代理对 emoji（2 个 UTF-16 码元），
+    // 断言精确保留合法前缀且无孤立高/低代理项
+    const emojiPrefix = 'http://[bad/' + 'a'.repeat(2047 - 'http://[bad/'.length);
     const emojiRec = seed(store, {
       name: 'from-emoji.txt',
       savePath: dataFile,
@@ -500,8 +501,8 @@ describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二�
     const emojiRead = await reader.read('child-a', emojiRec.id);
     expect(emojiRead.ok).toBe(true);
     if (emojiRead.ok) {
-      expect(emojiRead.redactedUrl.endsWith('…')).toBe(true);
-      expect(/[\uD800-\uDFFF]/.test(emojiRead.redactedUrl)).toBe(false);
+      expect(emojiRead.redactedUrl).toBe(`${emojiPrefix}…`);
+      expect(emojiRead.redactedUrl.isWellFormed()).toBe(true);
     }
 
     // 2) 脱敏把短敏感值扩张为 *** 后，最终 content UTF-8 字节数仍硬 <= 8192

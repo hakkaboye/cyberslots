@@ -209,8 +209,9 @@ function walkFiles(root, dirRel) {
     let entries;
     try {
       entries = readdirSync(abs, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      const code = err && typeof err === 'object' && 'code' in err ? err.code : 'ERR';
+      throw new Error(`无法读取扫描目录 ${rel} (${code})，拒绝静默跳过`);
     }
     for (const ent of entries) {
       const child = rel ? `${rel}/${ent.name}` : ent.name;
@@ -1392,7 +1393,14 @@ function runSelftest() {
     write('src/main/browser/mockContinueHeaders.ts', 'export const checkHdr = () => true;\n');
     write('src/main/browser/policy.ts', 'export const TOOLS = [];\n');
 
-    // Dynamic literal import/require on toolDefs & hostTypes must not throw ReferenceError
+    // Dynamic literal import() B2 & B6 counterexamples (and toolDefs positive case must not throw ReferenceError)
+    write('src/main/browser/evalWrap.ts', 'export const dynBad = () => import("./scrollPageTool");\n');
+    assertCaught('B2-evalWrap-dyn-import-l3', 'B2', 'scrollPageTool');
+    write('src/main/browser/evalWrap.ts', 'export const hasTopLevelReturn = () => false;\n');
+    write('src/main/browser/mockContinueHeaders.ts', 'export const dynBad = () => import("./toolPipeline");\n');
+    assertCaught('B2-mockContinueHeaders-dyn-import-l1', 'B2', 'toolPipeline');
+    write('src/main/browser/mockContinueHeaders.ts', 'export const checkHdr = () => true;\n');
+
     write('src/main/browser/consoleTool.ts', 'export const loadDefs = () => import("./toolDefs/index");\n');
     const dynDefsRes = scanBrowserArch(tmp);
     if (dynDefsRes.violations.length !== 0) {
@@ -1402,12 +1410,17 @@ function runSelftest() {
     assertCaught('B6-dynamic-require-hostTypes', 'B6', 'hostTypes');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
-    // Missing browser directory must fail-closed (0 files scanned)
+    // Missing root directory must throw (fail-closed, never silently return 0 files)
     const emptyTmp = mkdtempSync(path.join(os.tmpdir(), 'cs-browser-arch-empty-'));
     try {
-      const emptyScan = scanBrowserArch(emptyTmp);
-      if (emptyScan.scanned !== 0) {
-        throw new Error(`selftest empty dir expected 0 scanned files: ${JSON.stringify(emptyScan)}`);
+      let threw = false;
+      try {
+        scanBrowserArch(emptyTmp);
+      } catch (err) {
+        threw = String(err).includes('无法读取扫描目录');
+      }
+      if (!threw) {
+        throw new Error('selftest missing root directory did not fail-closed with fatal error');
       }
     } finally {
       rmSync(emptyTmp, { recursive: true, force: true });

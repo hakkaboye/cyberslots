@@ -347,7 +347,7 @@ describe("Wave 3 Remediation E2E 回归", () => {
     writeFileSync(fixtureFile, '{"ok":true}', "utf8");
     const { svc, send } = makeService({ permissionMode: "yolo", root: wsDir });
 
-    // 单条 bodyPath 在 yolo 下仍强制逐次审批（无 allow_session），且披露 basename
+    // 单条 bodyPath 在 yolo 下仍强制逐次审批（无 allow_session），且只披露 basename 不泄露绝对路径
     const pSingle = svc.execute("s1", "mock_route", {
       urlPattern: "/api/local",
       bodyPath: fixtureFile,
@@ -355,11 +355,13 @@ describe("Wave 3 Remediation E2E 回归", () => {
     await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
     const singleEvt = requests(send)[0]!;
     expect(singleEvt.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
-    expect(JSON.stringify(singleEvt)).toContain("fixture.json");
+    const singleJson = JSON.stringify(singleEvt);
+    expect(singleJson).toContain("fixture.json");
+    expect(singleJson).not.toContain(wsDir);
     svc.answerPermission(singleEvt.requestId, "reject");
     expect((await pSingle).isError).toBe(true);
 
-    // sequence 内嵌 bodyPath 在 auto 下仍强制逐次审批
+    // sequence 内嵌 bodyPath 在 auto 下仍强制逐次审批（只披露 basename）
     svc.bindSessionResolver(() => ({ permissionMode: "auto", planMode: false, root: wsDir, engine: "codex" }));
     const pSeq = svc.execute("s1", "mock_route", {
       urlPattern: "/api/seq",
@@ -367,20 +369,67 @@ describe("Wave 3 Remediation E2E 回归", () => {
     });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
     expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
-    expect(JSON.stringify(requests(send)[1]!)).toContain("fixture.json");
+    const seqJson = JSON.stringify(requests(send)[1]!);
+    expect(seqJson).toContain("fixture.json");
+    expect(seqJson).not.toContain(wsDir);
     svc.answerPermission(requests(send)[1]!.requestId, "reject");
     expect((await pSeq).isError).toBe(true);
 
-    // batch 内嵌 bodyPath 在 yolo 下仍强制逐次审批
+    // batch 内嵌 bodyPath 在 yolo 下仍强制逐次审批（只披露 basename）
     svc.bindSessionResolver(() => ({ permissionMode: "yolo", planMode: false, root: wsDir, engine: "codex" }));
     const pBatch = svc.execute("s1", "mock_route", {
       batch: [{ urlPattern: "/api/b", bodyPath: fixtureFile }],
     });
     await vi.waitFor(() => expect(requests(send)).toHaveLength(3));
     expect(requests(send)[2]!.options.map((o) => o.optionId)).toEqual(["allow", "reject"]);
-    expect(JSON.stringify(requests(send)[2]!)).toContain("fixture.json");
+    const batchJson = JSON.stringify(requests(send)[2]!);
+    expect(batchJson).toContain("fixture.json");
+    expect(batchJson).not.toContain(wsDir);
     svc.answerPermission(requests(send)[2]!.requestId, "reject");
     expect((await pBatch).isError).toBe(true);
+  });
+
+  it("P1：managed 新会话未认领 about:blank 首跳审批放行，且双页签关闭非活动后台页 close_page({pageId}) 审批后正常关闭", async () => {
+    // 1) 新会话尚无 activePage，但 context().pages() 含初始 about:blank → 审批放行后不被 retryPageCurrent 误杀
+    const { svc, send, ref } = makeService({ permissionMode: "default" });
+    const blankPage = new FakePage("blank-init", { url: "about:blank", title: "" });
+    blankPage.goto = async (u: string) => {
+      blankPage.currentUrl = u;
+    };
+    ref.setActivePage(undefined);
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [{ pages: () => [blankPage], newPage: async () => blankPage }],
+    };
+
+    const pNav = svc.execute("s1", "navigate_page", { url: "https://first-hop.example/" });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(1));
+    svc.answerPermission(requests(send)[0]!.requestId, "allow");
+    const navRes = await pNav;
+    expect(navRes.isError).toBeUndefined();
+    expect(blankPage.currentUrl).toBe("https://first-hop.example/");
+
+    // 2) 双页签（活动页 A + 后台页 B）：默认档 close_page({ pageId: B }) 审批放行后真实关闭 B
+    const ledger = (svc as unknown as { ledger: PageLedger }).ledger;
+    const pageA = new FakePage("tab-a", { url: "https://a.example/", title: "A" });
+    const pageB = new FakePage("tab-b", { url: "https://b.example/", title: "B" });
+    const idA = ledger.bind(pageA as unknown as Page, { origin: "browser", ownsPage: true, owner: "s1" }).id;
+    const idB = ledger.bind(pageB as unknown as Page, { origin: "browser", ownsPage: true, owner: "s1" }).id;
+    ref.setActivePage(pageA as unknown as Page, idA);
+    ref.ensurePageSession(pageA as unknown as Page, idA);
+    ref.ensurePageSession(pageB as unknown as Page, idB);
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [{ pages: () => [pageA, pageB], newPage: async () => pageB }],
+    };
+
+    const pClose = svc.execute("s1", "close_page", { pageId: idB });
+    await vi.waitFor(() => expect(requests(send)).toHaveLength(2));
+    svc.answerPermission(requests(send)[1]!.requestId, "allow");
+    const closeRes = await pClose;
+    expect(closeRes.isError).toBeUndefined();
+    expect(pageB.closeCalls).toBe(1);
+    expect(pageA.closeCalls).toBe(0);
   });
 
   it("P1：initScriptAction='remove' 走 session-exclusive；dropPageCdp 后 session initScript 可重新安装", async () => {

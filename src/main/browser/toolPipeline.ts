@@ -803,22 +803,37 @@ export class ToolPipeline {
       const sessInfo = h.getSessionInfo(sessionId);
       const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
       const isYoloMode = sessInfo?.permissionMode === "yolo" && !sessInfo?.planMode;
-      let retryTarget:
-        | { page: Page; url: string; origin: string; builtinTarget?: BuiltinTargetIdentity }
-        | undefined;
+      type PinnedRetryTarget =
+        | {
+            kind: "pinned";
+            page: Page;
+            url: string;
+            origin: string;
+            explicitPageId?: string;
+            wasUnbound: boolean;
+            builtinTarget?: BuiltinTargetIdentity;
+          }
+        | { kind: "none" };
+      let retryTarget: PinnedRetryTarget | undefined;
       let inspectSnap: InspectContextSnapshot | undefined;
       let usedDevtoolsBypass = false;
-      const captureRetryTarget = async (page: Page) => {
+      const captureRetryTarget = async (page: Page): Promise<PinnedRetryTarget> => {
         const url = page.url();
         const origin = originKeyOfUrl(url);
+        const explicitPageId =
+          typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined;
+        const wasUnbound = !execution.explicitTarget && h.pages.get(sessionId)?.activePage() === undefined;
         if (!resolvePageDriver(h.host).isBuiltin || !h.inspectContextSnapshot) {
-          return { page, url, origin };
+          return { kind: "pinned", page, url, origin, explicitPageId, wasUnbound };
         }
         const snap = await h.inspectContextSnapshot(sessionId, def.name, args).catch(() => undefined);
         return {
+          kind: "pinned",
           page,
           url,
           origin,
+          explicitPageId,
+          wasUnbound,
           ...(snap?.builtinTarget ? { builtinTarget: snap.builtinTarget } : {}),
         };
       };
@@ -888,16 +903,18 @@ export class ToolPipeline {
             });
           }
         } else {
-          // 所有需既有页面的非 inspect 审批动作统一在审批前固定目标身份（page + URL + origin + builtinTarget），
-          // 防止审批等待期间切页签或同页跨源导航绕过用户授权（inspect 档由 inspectSnap 承担同类复核）。
+          // 所有需既有页面的非 inspect 审批动作统一在审批前固定目标身份（含“无既有页”显式状态），
+          // 防止审批等待期间切页签、同页跨源导航或突然冒出非空白用户页绕过用户授权。
           const needsPreApprovalTargetPin =
             tier !== "inspect" &&
             def.name !== "new_page" &&
             def.name !== "list_pages" &&
-            def.name !== "get_capabilities";
+            def.name !== "get_capabilities" &&
+            def.name !== "set_mock_enabled" &&
+            def.name !== "clear_mocks";
           if (needsPreApprovalTargetPin) {
             const probe = await h.resolveProbePage(sessionId, def.name, args);
-            retryTarget = probe ? await captureRetryTarget(probe) : undefined;
+            retryTarget = probe ? await captureRetryTarget(probe) : { kind: "none" };
           }
           const approval = await h.requestApproval(
             sessionId,
@@ -969,9 +986,10 @@ export class ToolPipeline {
 
       let sensitiveRetried = false;
       const retryPageCurrent = async (page: Page): Promise<boolean> => {
-        const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+        const pinned = retryTarget?.kind === "pinned" ? retryTarget : undefined;
+        const expectedUrl = pinned?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
         const expectedOrigin =
-          retryTarget?.origin ??
+          pinned?.origin ??
           (typeof expectedUrl === "string" ? originKeyOfUrl(expectedUrl) : undefined);
         if (
           isSessionStale() ||
@@ -983,7 +1001,7 @@ export class ToolPipeline {
         ) {
           return false;
         }
-        const targetIdentity = retryTarget?.builtinTarget;
+        const targetIdentity = pinned?.builtinTarget;
         if (targetIdentity && h.inspectContextSnapshot) {
           const liveSnap = await h
             .inspectContextSnapshot(sessionId, def.name, args)
@@ -996,8 +1014,41 @@ export class ToolPipeline {
             h.ledger.idOf(page) === execution.explicitTarget.pageId
           );
         }
+        if (pinned?.explicitPageId) {
+          // `close_page`/`select_page`/`show_page` 等显式 `pageId` 工具不经过 `execution.explicitTarget`，
+          // 允许作用于非活动后台页：按 ledger 身份与归属复核目标页，而非要求等于 `activePage()`。
+          const liveId = h.ledger.idOf(page);
+          const rec = liveId ? h.ledger.get(liveId) : undefined;
+          return (
+            liveId === pinned.explicitPageId &&
+            rec !== undefined &&
+            (rec.owner === undefined || rec.owner === sessionId)
+          );
+        }
         const bound = h.pages.get(sessionId)?.activePage();
+        if (
+          pinned?.wasUnbound &&
+          (def.name === "navigate_page" || pinned.url === "" || pinned.url === "about:blank")
+        ) {
+          return bound === undefined || bound === page;
+        }
         return bound === page || (bound === undefined && def.name === "mock_route");
+      };
+      const retryNoneStillClean = async (): Promise<boolean> => {
+        if (isSessionStale() || isCallAborted()) return false;
+        const bound = h.pages.get(sessionId)?.activePage();
+        if (bound && !bound.isClosed() && /^https?:/i.test(bound.url())) {
+          return false;
+        }
+        if (resolvePageDriver(h.host).isBuiltin && h.inspectContextSnapshot) {
+          const liveSnap = await h
+            .inspectContextSnapshot(sessionId, def.name, args)
+            .catch(() => undefined);
+          if (liveSnap?.hadPage && (/^https?:/i.test(liveSnap.origin) || liveSnap.builtinTarget?.owner === "user")) {
+            return false;
+          }
+        }
+        return true;
       };
 
       const hasExplicitPageId =
@@ -1019,7 +1070,12 @@ export class ToolPipeline {
                   BrowserToolResponse.text(callCancelledText(), true).skipEnvProbe().finalize(),
                 );
               }
-              if (retryTarget && !(await retryPageCurrent(retryTarget.page))) {
+              if (
+                retryTarget &&
+                (retryTarget.kind === "pinned"
+                  ? !(await retryPageCurrent(retryTarget.page))
+                  : !(await retryNoneStillClean()))
+              ) {
                 return normalizeToolRunOutcome(
                   BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
                     .skipEnvProbe()
@@ -1194,7 +1250,7 @@ export class ToolPipeline {
                       : activePage
                   : def.name === "code_coverage" && args.action === "stop"
                     ? (activePs?.coverage?.page ?? activePage)
-                    : (retryTarget?.page ?? inspectSnap?.page ?? activePage);
+                    : ((retryTarget?.kind === "pinned" ? retryTarget.page : undefined) ?? inspectSnap?.page ?? activePage);
               const targetPs = execution.explicitTarget
                 ? execution.explicitTarget.ps
                 : targetPage
@@ -1252,7 +1308,9 @@ export class ToolPipeline {
                 sessionEpoch,
                 signal: abortCtl.signal,
                 execution,
-                expectedPage: retryTarget?.page ?? inspectSnap?.page,
+                expectedPage:
+                  (retryTarget?.kind === "pinned" ? retryTarget.page : undefined) ??
+                  inspectSnap?.page,
                 // 严禁传 liveSaveTarget 覆写审批期不可变快照，否则下游 ArtifactBroker 的漂移/非覆写防线将被洗白。
                 saveTarget,
               };
@@ -1294,7 +1352,7 @@ export class ToolPipeline {
           const resultPage =
             execution.explicitTarget?.page ??
             h.pages.get(sessionId)?.activePage() ??
-            retryTarget?.page ??
+            (retryTarget?.kind === "pinned" ? retryTarget.page : undefined) ??
             inspectSnap?.page;
           const receiptDecision = resolveActionReceiptDecision({
             result,

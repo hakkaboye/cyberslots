@@ -20,10 +20,24 @@ const EXPR_PREFIX_WORDS = new Set([
   "in",
   "instanceof",
   "await",
-  "yield",
   "new",
-  "of",
 ]);
+
+const ID_START_RE = /^[\p{ID_Start}$_]/u;
+const ID_CONT_RE = /^[\p{ID_Continue}$\u200C\u200D]/u;
+
+function readIdentEnd(src: string, start: number): number {
+  let j = start;
+  let first = true;
+  while (j < src.length) {
+    const cp = src.codePointAt(j)!;
+    const s = String.fromCodePoint(cp);
+    if (first ? !ID_START_RE.test(s) : !ID_CONT_RE.test(s)) break;
+    first = false;
+    j += s.length;
+  }
+  return j;
+}
 
 const STMT_REGEX_WORDS = new Set(["else", "do"]);
 const CONTROL_PAREN_WORDS = new Set(["if", "while", "for", "with", "switch", "catch"]);
@@ -148,10 +162,7 @@ export function hasTopLevelReturn(script: string): boolean {
   let expectingFnBody = false;
   let fnIsExpr = false;
   let expectingMethodBody = false;
-  let expectingClassBody = false;
-  let classIsExpr = false;
-  let classParenDepth = 0;
-  let classBracketDepth = 0;
+  const pendingClasses: Array<{ parenDepth: number; bracketDepth: number; isExpr: boolean }> = [];
   let afterArrow = false;
   let prevTokenKind: "none" | "control" | "propName" | "other" = "none";
   let fnDepth = 0;
@@ -274,6 +285,26 @@ export function hasTopLevelReturn(script: string): boolean {
       i += 2;
       continue;
     }
+    if (ch === "." && script[i + 1] === "." && script[i + 2] === ".") {
+      const top = topBrace();
+      if (
+        top &&
+        top.kind === "object" &&
+        parenDepth === top.parenDepth &&
+        bracketDepth === top.bracketDepth
+      ) {
+        top.expectingObjKey = false;
+      }
+      afterDot = false;
+      canRegex = true;
+      exprExpected = true;
+      afterArrow = false;
+      expectingFnBody = false;
+      expectingMethodBody = false;
+      prevTokenKind = "other";
+      i += 3;
+      continue;
+    }
     if (ch === ".") {
       afterDot = true;
       canRegex = false;
@@ -355,20 +386,21 @@ export function hasTopLevelReturn(script: string): boolean {
     }
     if (ch === "{") {
       let frame: BraceFrame;
+      const topPendingClass = pendingClasses[pendingClasses.length - 1];
       if (
-        expectingClassBody &&
-        parenDepth === classParenDepth &&
-        bracketDepth === classBracketDepth
+        topPendingClass &&
+        parenDepth === topPendingClass.parenDepth &&
+        bracketDepth === topPendingClass.bracketDepth
       ) {
+        pendingClasses.pop();
         frame = {
           kind: "class",
           startsFn: false,
-          isExpr: classIsExpr,
+          isExpr: topPendingClass.isExpr,
           parenDepth,
           bracketDepth,
           inClassFieldInit: false,
         };
-        expectingClassBody = false;
       } else if (expectingFnBody) {
         frame = {
           kind: fnIsExpr ? "fn-expr" : "fn-decl",
@@ -417,6 +449,13 @@ export function hasTopLevelReturn(script: string): boolean {
       continue;
     }
     if (ch === "}") {
+      while (
+        pendingClasses.length > 0 &&
+        pendingClasses[pendingClasses.length - 1]!.parenDepth === parenDepth &&
+        pendingClasses[pendingClasses.length - 1]!.bracketDepth === bracketDepth
+      ) {
+        pendingClasses.pop();
+      }
       const closed = braceStack.pop();
       if (closed?.startsFn) fnDepth = Math.max(0, fnDepth - 1);
       afterDot = false;
@@ -452,23 +491,24 @@ export function hasTopLevelReturn(script: string): boolean {
       i++;
       continue;
     }
-    if (ch === "#" && /[A-Za-z_$]/.test(script[i + 1] ?? "")) {
-      let j = i + 2;
-      while (j < script.length && /[\w$]/.test(script[j]!)) j++;
-      const isMethodName = atClassMemberPos();
-      canRegex = false;
-      exprExpected = false;
-      afterDot = false;
-      afterArrow = false;
-      expectingFnBody = false;
-      expectingMethodBody = false;
-      prevTokenKind = isMethodName ? "propName" : "other";
-      i = j;
-      continue;
+    if (ch === "#") {
+      const identEnd = readIdentEnd(script, i + 1);
+      if (identEnd > i + 1) {
+        const isMethodName = atClassMemberPos();
+        canRegex = false;
+        exprExpected = false;
+        afterDot = false;
+        afterArrow = false;
+        expectingFnBody = false;
+        expectingMethodBody = false;
+        prevTokenKind = isMethodName ? "propName" : "other";
+        i = identEnd;
+        continue;
+      }
     }
-    if (/[A-Za-z_$]/.test(ch)) {
-      let j = i + 1;
-      while (j < script.length && /[\w$]/.test(script[j]!)) j++;
+    const identEnd = readIdentEnd(script, i);
+    if (identEnd > i) {
+      const j = identEnd;
       const word = script.slice(i, j);
       const isProp = afterDot;
       const nextTok = peekNextTokenChar(script, j);
@@ -477,7 +517,7 @@ export function hasTopLevelReturn(script: string): boolean {
       afterArrow = false;
       expectingMethodBody = false;
       if (!isProp) {
-        if (methodKeySpot && (nextTok === ":" || nextTok === "(")) {
+        if (methodKeySpot && (nextTok === ":" || nextTok === "(" || nextTok === "=" || nextTok === ";" || nextTok === "}")) {
           expectingFnBody = false;
           canRegex = false;
           exprExpected = false;
@@ -485,17 +525,16 @@ export function hasTopLevelReturn(script: string): boolean {
           i = j;
           continue;
         }
-        if (word === "function") {
+        if (word === "function" && !methodKeySpot) {
           expectingFnBody = nextTok !== ":";
           fnIsExpr = exprExpected;
           canRegex = false;
           exprExpected = false;
           prevTokenKind = "other";
-        } else if (word === "class") {
-          expectingClassBody = nextTok !== ":";
-          classIsExpr = exprExpected;
-          classParenDepth = parenDepth;
-          classBracketDepth = bracketDepth;
+        } else if (word === "class" && !methodKeySpot) {
+          if (nextTok !== ":") {
+            pendingClasses.push({ parenDepth, bracketDepth, isExpr: exprExpected });
+          }
           expectingFnBody = false;
           canRegex = false;
           exprExpected = false;
@@ -513,14 +552,22 @@ export function hasTopLevelReturn(script: string): boolean {
           ) {
             return true;
           }
+          const topParen = parenStack[parenStack.length - 1];
           if (CONTROL_PAREN_WORDS.has(word)) {
             prevTokenKind = "control";
             canRegex = false;
             exprExpected = false;
-          } else if (word === "async" && exprExpected) {
+          } else if (word === "async" && exprExpected && (nextTok === "(" || ID_START_RE.test(nextTok))) {
+            // 仅 `async function` / `async (...) =>` / `async x =>`（同表达式位置后接非换行标识符/括号）保留表达式上下文
+            const wsBetween = script.slice(j, skipWsAndComments(script, j));
+            const hasNewline = /[\r\n]/.test(wsBetween);
             prevTokenKind = methodKeySpot ? "propName" : "other";
             canRegex = false;
-            // `const f = async function() {} / 2;` 保持表达式上下文供后续 function/class 继承
+            if (hasNewline) exprExpected = false;
+          } else if (word === "of" && topParen?.kind === "control") {
+            prevTokenKind = "other";
+            canRegex = true;
+            exprExpected = true;
           } else if (EXPR_PREFIX_WORDS.has(word)) {
             prevTokenKind = methodKeySpot ? "propName" : "other";
             canRegex = true;
@@ -569,8 +616,12 @@ export function hasTopLevelReturn(script: string): boolean {
 
     const top = topBrace();
     if (ch === ";") {
-      if (expectingClassBody && parenDepth === classParenDepth && bracketDepth === classBracketDepth) {
-        expectingClassBody = false;
+      while (
+        pendingClasses.length > 0 &&
+        pendingClasses[pendingClasses.length - 1]!.parenDepth === parenDepth &&
+        pendingClasses[pendingClasses.length - 1]!.bracketDepth === bracketDepth
+      ) {
+        pendingClasses.pop();
       }
       if (
         top &&
