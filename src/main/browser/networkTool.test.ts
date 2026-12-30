@@ -517,4 +517,93 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     const result = await runNetworkErrorsTool(host, "s1", ref, page, { includePreviousDocument: true });
     expect(JSON.parse((result.content[0] as { text: string }).text)).toMatchObject({ count: 0, entries: [] });
   });
+
+  it("Step 2.4：get_network 支持 cursor 按页取体、fields 与 includeBody/includeHeaders 审批求交、maxBodyBytes UTF-8 截断", async () => {
+    const { page, ref } = pageAndRef();
+    const bodyCalls: string[][] = [];
+    const entries = [
+      { id: "r1", method: "GET", url: "https://a.example/1", type: "XHR", status: 200, reqHeaders: { x: "1" }, resHeaders: { y: "1" }, ts: 1, navigationId: 1 },
+      { id: "r2", method: "GET", url: "https://a.example/2", type: "XHR", status: 200, reqHeaders: { x: "2" }, resHeaders: { y: "2" }, ts: 2, navigationId: 1 },
+      { id: "r3", method: "GET", url: "https://a.example/3", type: "XHR", status: 200, reqHeaders: { x: "3" }, resHeaders: { y: "3" }, ts: 3, navigationId: 1 },
+    ];
+    const wb = {
+      agentDebugSnapshot: vi.fn(async () => ({
+        url: "https://a.example/",
+        title: "t",
+        navigationId: 1,
+        network: entries,
+        netErrors: [],
+      })),
+      agentNetworkBodies: vi.fn(async (_sid: string, _tab: string, ids: string[]) => {
+        bodyCalls.push(ids);
+        return new Map(ids.map((id) => [id, { body: `正文😀-${id}-`.repeat(20), base64Encoded: false }]));
+      }),
+    } as unknown as WebBrowserService;
+    const host: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: vi.fn(() => undefined) } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: vi.fn(async () => "tab-1"),
+    };
+
+    // 未开启 includeBody/includeHeaders 时，即便 fields 请求 body/reqHeaders 也必须被剔除
+    const p1Res = await runNetworkTool(
+      host,
+      "s1",
+      ref,
+      page,
+      { limit: 2, fields: ["id", "url", "body", "reqHeaders"] },
+      { pageId: "p-1" },
+    );
+    expect(p1Res.isError).toBeUndefined();
+    const p1 = JSON.parse((p1Res.content[0] as { text: string }).text) as {
+      nextCursor?: string;
+      evidenceWarnings?: string[];
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(p1.entries).toEqual([
+      { id: "r2", url: "https://a.example/2" },
+      { id: "r3", url: "https://a.example/3" },
+    ]);
+    expect(p1.evidenceWarnings?.some((w) => w.includes("body"))).toBe(true);
+    expect(p1.nextCursor).toBeTruthy();
+
+    // 使用 nextCursor 翻页并开启 includeBody + maxBodyBytes，仅拉取 r1 的 body 且按字节安全截断
+    const p2Res = await runNetworkTool(
+      host,
+      "s1",
+      ref,
+      page,
+      { limit: 2, cursor: p1.nextCursor, includeBody: true, maxBodyBytes: 64, fields: ["id", "body", "bodyTruncated"] },
+      { pageId: "p-1" },
+    );
+    expect(p2Res.isError).toBeUndefined();
+    expect(bodyCalls).toEqual([["r1"]]);
+    const p2 = JSON.parse((p2Res.content[0] as { text: string }).text) as {
+      entries: Array<{ id: string; body: string; bodyTruncated: boolean }>;
+    };
+    expect(p2.entries).toHaveLength(1);
+    expect(p2.entries[0]!.id).toBe("r1");
+    expect(p2.entries[0]!.bodyTruncated).toBe(true);
+    expect(p2.entries[0]!.body).not.toContain("\uFFFD");
+  });
+
+  it("Step 2.4：get_network(clear: true) 仅清理目标 PageRuntimeSession 的 Mock 计数，绝不误清同会话他页计数", async () => {
+    const pA = new FakePage("a") as unknown as Page;
+    const pB = new FakePage("b") as unknown as Page;
+    const { bucket, session: psA } = createTestPageSession(pA, { pageId: "p-a" });
+    const psB = bucket.ensurePageSession(pB, "p-b");
+    psA.mockHits = [{ ruleId: "rA", method: "GET", url: "https://a.example/api", ts: 1, hitCount: 1, stepIndex: 0 }];
+    psA.mockUnmatchedPassthroughCount = 2;
+    psB.mockHits = [{ ruleId: "rB", method: "GET", url: "https://b.example/api", ts: 2, hitCount: 1, stepIndex: 0 }];
+    psB.mockUnmatchedPassthroughCount = 5;
+
+    const { host } = makeHost();
+    const res = await runNetworkTool(host, "s1", psA, pA, { clear: true }, { pageId: "p-a" });
+    expect(res.isError).toBeUndefined();
+    expect(psA.mockHits).toBeUndefined();
+    expect(psA.mockUnmatchedPassthroughCount).toBeUndefined();
+    // 他页 B 的 Mock 计数必须丝毫不受影响
+    expect(psB.mockHits).toHaveLength(1);
+    expect(psB.mockUnmatchedPassthroughCount).toBe(5);
+  });
 });

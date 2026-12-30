@@ -8,6 +8,7 @@ import { shapeOf } from "@shared/webBrowser";
 import { inspectOriginChangedText } from "./approvalText";
 import { SOURCE_FILTER_VALUES, type SourceFilter } from "./consoleSourceKind";
 import {
+  buildNetworkCursorBinding,
   countNetworkBodyFailures,
   filterNetworkEntries,
   formatErrorEntriesResult,
@@ -15,6 +16,7 @@ import {
   networkBodyUnavailableText,
   type NetworkFilter,
 } from "./dataTools";
+import { sliceDebugWindow } from "../util/debugWindowProjection";
 import { filterActiveMethodMismatches, isMockRuleActiveOnCurrentPage } from "./mockSafety";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
@@ -102,6 +104,14 @@ export async function runNetworkTool(
   const includeBody = args.includeBody === true;
   const includeShape = args.includeShape === true;
   const includeHeaders = args.includeHeaders === true;
+  const fields = Array.isArray(args.fields)
+    ? (args.fields as unknown[]).filter((f): f is string => typeof f === "string" && !!f.trim()).map((f) => f.trim())
+    : undefined;
+  const maxBodyBytes =
+    typeof args.maxBodyBytes === "number" && Number.isInteger(args.maxBodyBytes)
+      ? args.maxBodyBytes
+      : undefined;
+  const cursor = typeof args.cursor === "string" && args.cursor.trim() ? args.cursor.trim() : undefined;
   const requestId = typeof args.requestId === "string" && args.requestId.trim() ? args.requestId.trim() : undefined;
   const source = parseSourceFilterArg(args.source);
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
@@ -160,7 +170,21 @@ export async function runNetworkTool(
     crossOriginFilteredHosts = [...filteredHosts].slice(0, 10);
   }
   const scopedSnap = crossOriginFilteredCount > 0 ? { ...snap, network: scopedNetwork } : snap;
-  const targetEntries = (filter ? filterNetworkEntries(scopedNetwork, filter) : scopedNetwork).slice(-limit);
+  const filteredEntries = filter ? filterNetworkEntries(scopedNetwork, filter) : scopedNetwork;
+  const preSlice = sliceDebugWindow(filteredEntries, {
+    limit,
+    cursor,
+    binding: buildNetworkCursorBinding(scopedSnap, filter, { sessionId, pageId: opts?.pageId }),
+  });
+  if (!preSlice.ok) {
+    const errOut = formatNetworkResult(scopedSnap, limit, false, undefined, undefined, filter, {
+      sessionId,
+      ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+      cursor,
+    });
+    return textResult(errOut.text, true);
+  }
+  const targetEntries = preSlice.items;
   const targetIds = targetEntries.map((entry) => entry.id);
   const fetchBodies = includeBody || includeShape || Boolean(opts?.approvedResponseFilePath);
   const bodies = fetchBodies
@@ -277,13 +301,6 @@ export async function runNetworkTool(
       ? effectivePolicy
       : ref.mockBlockedRequests?.at(-1)?.policy;
   const mocksLost = ref.droppedPageMockIds;
-  const hasMockDiagnostics =
-    activeOnCurrent ||
-    Boolean(blockedPolicy) ||
-    passthroughCount > 0 ||
-    methodMismatches.length > 0 ||
-    blockedCount > 0 ||
-    Boolean(mocksLost?.length);
   const out = formatNetworkResult(
     scopedSnap,
     limit,
@@ -291,22 +308,27 @@ export async function runNetworkTool(
     bodies,
     ref.mockHits,
     filter,
-    includeShape || includeHeaders || crossOriginFilteredCount > 0 || inactivePageMockCount > 0 || hasMockDiagnostics || opts?.pageId
-      ? {
-          ...(opts?.pageId ? { pageId: opts.pageId } : {}),
-          ...(includeShape ? { includeShape: true } : {}),
-          ...(includeHeaders ? { includeHeaders: true } : {}),
-          ...(crossOriginFilteredCount > 0 ? { crossOriginFilteredCount, crossOriginFilteredHosts } : {}),
-          ...(inactivePageMockCount > 0 ? { inactivePageMockCount } : {}),
-          ...(activeOnCurrent ? { hasActiveMocks: true } : {}),
-          ...(blockedPolicy ? { mockUnmatchedPolicy: blockedPolicy } : {}),
-          ...(methodMismatches.length > 0 ? { mockMethodMismatches: methodMismatches } : {}),
-          ...(blockedCount > 0 ? { mockBlockedCount: blockedCount, mockBlockedRequests: ref.mockBlockedRequests } : {}),
-          ...(passthroughCount > 0 ? { mockUnmatchedPassthroughCount: passthroughCount } : {}),
-          ...(mocksLost?.length ? { mocksLost } : {}),
-        }
-      : undefined,
+    {
+      sessionId,
+      ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+      ...(fields?.length ? { fields } : {}),
+      ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
+      ...(cursor ? { cursor } : {}),
+      ...(includeShape ? { includeShape: true } : {}),
+      ...(includeHeaders ? { includeHeaders: true } : {}),
+      ...(crossOriginFilteredCount > 0 ? { crossOriginFilteredCount, crossOriginFilteredHosts } : {}),
+      ...(inactivePageMockCount > 0 ? { inactivePageMockCount } : {}),
+      ...(activeOnCurrent ? { hasActiveMocks: true } : {}),
+      ...(blockedPolicy ? { mockUnmatchedPolicy: blockedPolicy } : {}),
+      ...(methodMismatches.length > 0 ? { mockMethodMismatches: methodMismatches } : {}),
+      ...(blockedCount > 0 ? { mockBlockedCount: blockedCount, mockBlockedRequests: ref.mockBlockedRequests } : {}),
+      ...(passthroughCount > 0 ? { mockUnmatchedPassthroughCount: passthroughCount } : {}),
+      ...(mocksLost?.length ? { mocksLost } : {}),
+    },
   );
+  if (out.cursorError) {
+    return textResult(out.text, true);
+  }
   if (args.clear === true) {
     const upToTs = includeBody || includeShape ? (maxSnapTs > 0 ? maxSnapTs : readStartedAt) : undefined;
     if (wb && tabId) wb.agentClearDebug?.(sessionId, tabId, "network", upToTs);

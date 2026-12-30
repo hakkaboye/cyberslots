@@ -419,4 +419,77 @@ describe("console 默认窗口与文档隔离", () => {
     const diag = await sampleBrowserDiagnostics(host, "s1", ref, page, 3);
     expect(diag?.recentConsoleErrors?.map((entry) => entry.text)).toEqual(["real error 1", "real error 2"]);
   });
+
+  it("Step 2.4：get_console 支持 cursor 翻页、fields 白名单投影，且跨 navigationId/pageId 游标被拒", async () => {
+    const { page, ref } = pageAndRef();
+    let navId = 1;
+    const { host } = makeHost({
+      snapshot: async () => ({
+        url: "https://a.example/app",
+        title: "t",
+        navigationId: navId,
+        console: [
+          { id: 1, level: "log", text: "m1", ts: 1, navigationId: 1 },
+          { id: 2, level: "warn", text: "m2", ts: 2, navigationId: 1 },
+          { id: 3, level: "error", text: "m3", ts: 3, navigationId: 1 },
+          { id: 4, level: "info", text: "m4", ts: 4, navigationId: 1 },
+        ],
+        consoleErrors: [],
+      }),
+    });
+
+    const p1Res = await runConsoleTool(
+      host,
+      "s1",
+      ref,
+      page,
+      { limit: 2, fields: ["id", "text"] },
+      { pageId: "p-1" },
+    );
+    expect(p1Res.isError).toBeUndefined();
+    const p1 = JSON.parse((p1Res.content[0] as { text: string }).text) as {
+      nextCursor?: string;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(p1.entries).toEqual([
+      { id: 3, text: "m3" },
+      { id: 4, text: "m4" },
+    ]);
+    expect(p1.nextCursor).toBeTruthy();
+
+    const p2Res = await runConsoleTool(
+      host,
+      "s1",
+      ref,
+      page,
+      { limit: 2, cursor: p1.nextCursor, fields: ["id", "level"] },
+      { pageId: "p-1" },
+    );
+    expect(p2Res.isError).toBeUndefined();
+    const p2 = JSON.parse((p2Res.content[0] as { text: string }).text) as {
+      nextCursor?: string;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(p2.entries).toEqual([
+      { id: 1, level: "log" },
+      { id: 2, level: "warn" },
+    ]);
+    expect(p2.nextCursor).toBeUndefined();
+
+    // 跨 navigationId 复投旧 cursor 必须报错 INVALID_CURSOR
+    navId = 2;
+    const staleRes = await runConsoleTool(
+      host,
+      "s1",
+      ref,
+      page,
+      { limit: 2, cursor: p1.nextCursor },
+      { pageId: "p-1" },
+    );
+    expect(staleRes.isError).toBe(true);
+    expect(JSON.parse((staleRes.content[0] as { text: string }).text)).toMatchObject({
+      errorCode: "INVALID_CURSOR",
+      reason: "cursor-context-mismatch",
+    });
+  });
 });

@@ -15,8 +15,20 @@
  */
 
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
-import { cutDetachedText, cutText } from "@shared/text";
+import { cutDetachedText, cutText, detachDisplayText } from "@shared/text";
 import { L, truncateMain } from "../i18n";
+import {
+  computeDebugFilterHash,
+  CONSOLE_PROJECTABLE_FIELD_SET,
+  NETWORK_PROJECTABLE_FIELD_SET,
+  normalizeProjectionOrigin,
+  projectRecordFields,
+  resolveAllowedProjectionFields,
+  sliceDebugWindow,
+  truncateUtf8BytesDetached,
+  type DebugCursorErrorReason,
+  type DebugWindowCursorBinding,
+} from "../util/debugWindowProjection";
 import { isPreviousDocument } from "../util/documentEvidence";
 import { shapeOf } from "@shared/webBrowser";
 import {
@@ -42,6 +54,7 @@ import {
 export interface DataToolOutput {
   text: string;
   count: number;
+  cursorError?: DebugCursorErrorReason;
 }
 
 /** includeBody 现取不到正文时的兜底文案（S4 换成分类码文案时同出口）。 */
@@ -153,6 +166,9 @@ export interface ConsoleFilter {
   source?: SourceFilter;
   includePreviousDocument?: boolean;
   pageId?: string;
+  sessionId?: string;
+  fields?: readonly string[];
+  cursor?: string;
 }
 
 export interface NetworkFilter {
@@ -164,6 +180,48 @@ export interface NetworkFilter {
   resourceTypes?: readonly string[];
   includePreviousDocument?: boolean;
   currentNavigationId?: number;
+}
+
+export function buildConsoleCursorBinding(
+  snap: { url: string; navigationId?: number },
+  filter?: ConsoleFilter,
+): DebugWindowCursorBinding {
+  return {
+    sessionId: filter?.sessionId ?? "",
+    pageId: filter?.pageId ?? "",
+    navigationId: snap.navigationId ?? 0,
+    origin: normalizeProjectionOrigin(snap.url),
+    filterHash: computeDebugFilterHash({
+      kind: "console",
+      since: filter?.since,
+      level: typeof filter?.level === "string" ? filter.level.trim().toLowerCase() : undefined,
+      source: filter?.source,
+      includePreviousDocument: filter?.includePreviousDocument === true,
+    }),
+  };
+}
+
+export function buildNetworkCursorBinding(
+  snap: { url: string; navigationId?: number },
+  filter?: NetworkFilter,
+  ctx?: { sessionId?: string; pageId?: string },
+): DebugWindowCursorBinding {
+  return {
+    sessionId: ctx?.sessionId ?? "",
+    pageId: ctx?.pageId ?? "",
+    navigationId: snap.navigationId ?? 0,
+    origin: normalizeProjectionOrigin(snap.url),
+    filterHash: computeDebugFilterHash({
+      kind: "network",
+      since: filter?.since,
+      method: typeof filter?.method === "string" ? filter.method.trim().toUpperCase() : undefined,
+      urlPattern: filter?.urlPattern?.trim(),
+      requestId: filter?.requestId?.trim(),
+      source: filter?.source,
+      resourceTypes: filter?.resourceTypes?.map((t) => t.trim().toLowerCase()).sort(),
+      includePreviousDocument: filter?.includePreviousDocument === true,
+    }),
+  };
 }
 
 function navigationFields(entry: { navigationId?: number }, currentNavigationId: number | undefined): Record<string, unknown> {
@@ -355,35 +413,64 @@ export function formatConsoleResult(
     }
     return true;
   });
+  const binding = buildConsoleCursorBinding(snap, filter);
+  const windowSlice = sliceDebugWindow(filtered, {
+    limit,
+    cursor: filter?.cursor,
+    binding,
+  });
+  if (!windowSlice.ok) {
+    return {
+      count: 0,
+      cursorError: windowSlice.reason,
+      text: JSON.stringify({
+        ok: false,
+        errorCode: "INVALID_CURSOR",
+        reason: windowSlice.reason,
+        error:
+          windowSlice.reason === "cursor-context-mismatch"
+            ? L(
+                "cursor 与当前会话/页面/导航文档/源站或过滤条件不匹配，请不带 cursor 重新查询",
+                "cursor does not match current session/page/navigation/origin/filter; re-query without cursor",
+              )
+            : L("cursor 格式无效，请不带 cursor 重新查询", "Malformed cursor; re-query without cursor"),
+      }),
+    };
+  }
+  const { fields: allowedFields } = resolveAllowedProjectionFields(
+    filter?.fields,
+    CONSOLE_PROJECTABLE_FIELD_SET,
+  );
   const kinds: SourceKind[] = [];
-  const total = filtered.length;
-  const entries = filtered.slice(-limit).map((e) => {
+  const total = windowSlice.total;
+  const maxTs = windowSlice.items.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
+  const entries = windowSlice.items.map((e) => {
     const ext = e as typeof e & { mappedSource?: string; mappedStack?: string[]; navigationId?: number };
     const sourceKind = classifyConsoleEntrySource(
       { source: e.source, mappedSource: ext.mappedSource, text: e.text },
       snap.url,
     );
     kinds.push(sourceKind);
-    return {
+    const fullEntry: Record<string, unknown> = {
       id: e.id,
       ...navigationFields(ext, snap.navigationId),
       level: e.level,
-      text: maskSensitiveInlineText(redactTextUrls(e.text, "full")),
+      text: detachDisplayText(maskSensitiveInlineText(redactTextUrls(e.text, "full"))),
       source:
         typeof e.source === "string" ? redactConsoleSource(e.source) : undefined,
       sourceKind,
       ...(ext.mappedSource
-        ? { mappedSource: maskSensitiveInlineText(redactTextUrls(ext.mappedSource, "full")) }
+        ? { mappedSource: detachDisplayText(maskSensitiveInlineText(redactTextUrls(ext.mappedSource, "full"))) }
         : {}),
       ...(ext.mappedStack?.length
-        ? { mappedStack: ext.mappedStack.map((s) => maskSensitiveInlineText(redactTextUrls(s, "full"))) }
+        ? { mappedStack: ext.mappedStack.map((s) => detachDisplayText(maskSensitiveInlineText(redactTextUrls(s, "full")))) }
         : {}),
       ts: e.ts,
     };
+    return projectRecordFields(fullEntry, allowedFields);
   });
   const sourceSummary = summarizeSourceKinds(kinds);
-  const maxTs = entries.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
-  const omitted = total - entries.length;
+  const omitted = windowSlice.omitted;
   return {
     count: entries.length,
     text: JSON.stringify(
@@ -408,6 +495,7 @@ export function formatConsoleResult(
         returned: entries.length,
         omitted,
         truncated: omitted > 0,
+        ...(windowSlice.nextCursor ? { nextCursor: windowSlice.nextCursor } : {}),
         ...(Object.keys(sourceSummary).length > 0 ? { sourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         entries,
@@ -471,6 +559,10 @@ export function filterNetworkEntries(
 
 export interface NetworkResultMeta {
   pageId?: string;
+  sessionId?: string;
+  fields?: readonly string[];
+  maxBodyBytes?: number;
+  cursor?: string;
   includeShape?: boolean;
   includeHeaders?: boolean;
   crossOriginFilteredCount?: number;
@@ -508,8 +600,40 @@ export function formatNetworkResult(
   const filtered = effectiveFilter?.includePreviousDocument === false
     ? candidates.filter((e) => !isPreviousDocument(e as typeof e & { navigationId?: number }, snap.navigationId))
     : candidates;
-  const total = filtered.length;
-  const sliced = filtered.slice(-limit);
+  const binding = buildNetworkCursorBinding(snap, effectiveFilter, {
+    sessionId: meta?.sessionId,
+    pageId: meta?.pageId,
+  });
+  const windowSlice = sliceDebugWindow(filtered, {
+    limit,
+    cursor: meta?.cursor,
+    binding,
+  });
+  if (!windowSlice.ok) {
+    return {
+      count: 0,
+      cursorError: windowSlice.reason,
+      text: JSON.stringify({
+        ok: false,
+        errorCode: "INVALID_CURSOR",
+        reason: windowSlice.reason,
+        error:
+          windowSlice.reason === "cursor-context-mismatch"
+            ? L(
+                "cursor 与当前会话/页面/导航文档/源站或过滤条件不匹配，请不带 cursor 重新查询",
+                "cursor does not match current session/page/navigation/origin/filter; re-query without cursor",
+              )
+            : L("cursor 格式无效，请不带 cursor 重新查询", "Malformed cursor; re-query without cursor"),
+      }),
+    };
+  }
+  const { fields: allowedFields, strippedForApproval } = resolveAllowedProjectionFields(
+    meta?.fields,
+    NETWORK_PROJECTABLE_FIELD_SET,
+    { allowBody: includeBody, allowHeaders: meta?.includeHeaders === true },
+  );
+  const total = windowSlice.total;
+  const sliced = windowSlice.items;
   const netKinds: SourceKind[] = [];
   for (const e of sliced) {
     const timing = snap.timings?.[e.id];
@@ -577,14 +701,26 @@ export function formatNetworkResult(
         const preTruncated = text.length > preCap;
         const preInput = preTruncated ? cutText(text, preCap) : text;
         const redacted = redactTextUrls(maskSensitiveInlineText(preInput), "full");
-        if (preTruncated) {
+        let byteTruncated = false;
+        if (typeof meta?.maxBodyBytes === "number" && Number.isFinite(meta.maxBodyBytes)) {
+          const utf8Out = truncateUtf8BytesDetached(redacted, meta.maxBodyBytes);
+          byteTruncated = utf8Out.truncated || preTruncated;
+          if (byteTruncated) {
+            const origBytes = Buffer.byteLength(text, "utf8");
+            const removedBytes = Math.max(0, origBytes - utf8Out.keptBytes);
+            entry.body = `${utf8Out.text}…${L(`[已截断 ${removedBytes} 字节]`, `[truncated ${removedBytes} bytes]`)}`;
+          } else {
+            entry.body = utf8Out.text;
+          }
+        } else if (preTruncated) {
           const head = cutDetachedText(redacted, BUDGET.networkBodyMaxChars);
           const removed = Math.max(0, text.length - head.length);
           entry.body = `${head}…${L(`[已截断 ${removed} 字符]`, `[truncated ${removed} chars]`)}`;
         } else {
-          entry.body = truncateMain(redacted, BUDGET.networkBodyMaxChars);
+          entry.body = detachDisplayText(truncateMain(redacted, BUDGET.networkBodyMaxChars));
         }
         entry.bodyTruncated =
+          byteTruncated ||
           text.length > BUDGET.networkBodyMaxChars ||
           e.bodyTruncated === true ||
           outcome.wsTruncated === true;
@@ -629,12 +765,20 @@ export function formatNetworkResult(
         entry.resShapeUnavailable = redactErrorEntry(outcome.unavailable);
       }
     }
-    entries.push(entry);
+    entries.push(projectRecordFields(entry, allowedFields));
   }
   const netSourceSummary = summarizeSourceKinds(netKinds);
   const maxTs = sliced.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
-  const omitted = total - entries.length;
+  const omitted = windowSlice.omitted;
   const evidenceWarnings: string[] = [];
+  if (strippedForApproval.length > 0) {
+    evidenceWarnings.push(
+      L(
+        `字段 ${strippedForApproval.join(", ")} 因未启用对应审批开关（includeBody/includeHeaders）已被自动剔除。`,
+        `Field(s) ${strippedForApproval.join(", ")} omitted because corresponding approval flag (includeBody/includeHeaders) was not enabled.`,
+      ),
+    );
+  }
   if (previousDocumentOmittedCount > 0) {
     evidenceWarnings.push(
       L(
@@ -697,6 +841,7 @@ export function formatNetworkResult(
         returned: entries.length,
         omitted,
         truncated: omitted > 0,
+        ...(windowSlice.nextCursor ? { nextCursor: windowSlice.nextCursor } : {}),
         ...(Object.keys(netSourceSummary).length > 0 ? { sourceSummary: netSourceSummary } : {}),
         ...(maxTs > 0 ? { nextSince: maxTs } : {}),
         ...(meta?.crossOriginFilteredCount

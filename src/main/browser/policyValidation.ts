@@ -42,6 +42,14 @@ import {
   validateVisualCompareArgs,
 } from "./toolArgSpecs";
 import { L } from "../i18n";
+import {
+  CONSOLE_PROJECTABLE_FIELD_SET,
+  DEBUG_MAX_BODY_BYTES,
+  DEBUG_MAX_CURSOR_CHARS,
+  DEBUG_MAX_FIELDS,
+  DEBUG_MIN_BODY_BYTES,
+  NETWORK_PROJECTABLE_FIELD_SET,
+} from "../util/debugWindowProjection";
 
 const DELEGATED_VALIDATORS: Readonly<
   Record<string, (args: Record<string, unknown>) => string | undefined>
@@ -315,8 +323,41 @@ export function validateArgs(
           : undefined,
         optionalEnumArg(def.name, "source", args.source, SOURCE_FILTER_VALUES),
         optionalBooleanArg(def.name, "includePreviousDocument", args.includePreviousDocument),
+        optionalNonEmptyStringArg(def.name, "cursor", args.cursor),
+        def.name === "get_network"
+          ? optionalIntRangeArg(
+              "get_network",
+              "maxBodyBytes",
+              args.maxBodyBytes,
+              DEBUG_MIN_BODY_BYTES,
+              DEBUG_MAX_BODY_BYTES,
+            )
+          : undefined,
       );
       if (baseErr) return baseErr;
+      if (typeof args.cursor === "string" && args.cursor.length > DEBUG_MAX_CURSOR_CHARS) {
+        return L(
+          `${def.name} 的 cursor 长度不能超过 ${DEBUG_MAX_CURSOR_CHARS}`,
+          `${def.name} cursor length must not exceed ${DEBUG_MAX_CURSOR_CHARS}`,
+        );
+      }
+      if (args.fields !== undefined) {
+        const whitelist =
+          def.name === "get_console"
+            ? CONSOLE_PROJECTABLE_FIELD_SET
+            : NETWORK_PROJECTABLE_FIELD_SET;
+        if (
+          !Array.isArray(args.fields) ||
+          args.fields.length === 0 ||
+          args.fields.length > DEBUG_MAX_FIELDS ||
+          args.fields.some((f) => typeof f !== "string" || !whitelist.has(f.trim()))
+        ) {
+          return L(
+            `${def.name} 的 fields 需为非空白名单字段名数组（最多 ${DEBUG_MAX_FIELDS} 项）`,
+            `${def.name} fields must be a non-empty array of whitelisted field names (max ${DEBUG_MAX_FIELDS})`,
+          );
+        }
+      }
       if (def.name === "get_network" && args.responseFilePath !== undefined) {
         if (typeof args.responseFilePath !== "string" || !args.responseFilePath.trim() || args.responseFilePath.includes("\0")) {
           return L("get_network 的 responseFilePath 需为合法非空路径字符串", "get_network responseFilePath must be a valid non-empty string");

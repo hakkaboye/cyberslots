@@ -10,7 +10,13 @@ import {
   SOURCE_FILTER_VALUES,
   type SourceFilter,
 } from "./consoleSourceKind";
-import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
+import {
+  buildConsoleCursorBinding,
+  formatConsoleResult,
+  formatErrorEntriesResult,
+  type ConsoleFilter,
+} from "./dataTools";
+import { sliceDebugWindow } from "../util/debugWindowProjection";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
 import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
@@ -70,6 +76,10 @@ export async function runConsoleTool(
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const level = typeof args.level === "string" && args.level.trim() ? args.level.trim() : undefined;
   const source = parseSourceArg(args.source);
+  const fields = Array.isArray(args.fields)
+    ? (args.fields as unknown[]).filter((f): f is string => typeof f === "string" && !!f.trim()).map((f) => f.trim())
+    : undefined;
+  const cursor = typeof args.cursor === "string" && args.cursor.trim() ? args.cursor.trim() : undefined;
   const snap = wb && tabId
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
@@ -79,25 +89,43 @@ export async function runConsoleTool(
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
     return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
+  const consoleFilter: ConsoleFilter = {
+    since,
+    level,
+    ...(source ? { source } : {}),
+    includePreviousDocument: args.includePreviousDocument === true,
+    ...(opts?.pageId ? { pageId: opts.pageId } : {}),
+    sessionId,
+    ...(fields?.length ? { fields } : {}),
+    ...(cursor ? { cursor } : {}),
+  };
   let targetSnap = snap;
   if (args.resolveSourceMaps === true) {
     const levelFilter = level?.toLowerCase();
-    const candidates = snap.console
-      .filter((e) => {
-        const navEntry = e as typeof e & { navigationId?: number };
-        if (args.includePreviousDocument !== true && navEntry.navigationId !== undefined && snap.navigationId !== undefined && navEntry.navigationId !== snap.navigationId) return false;
-        if (since !== undefined && e.ts < since) return false;
-        if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
-        if (
-          source &&
-          source !== "all" &&
-          !matchesSourceFilter(classifyConsoleEntrySource({ source: e.source, text: e.text }, snap.url), source)
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .slice(-limit);
+    const filteredForMaps = snap.console.filter((e) => {
+      const navEntry = e as typeof e & { navigationId?: number };
+      if (args.includePreviousDocument !== true && navEntry.navigationId !== undefined && snap.navigationId !== undefined && navEntry.navigationId !== snap.navigationId) return false;
+      if (since !== undefined && e.ts < since) return false;
+      if (levelFilter && e.level.toLowerCase() !== levelFilter) return false;
+      if (
+        source &&
+        source !== "all" &&
+        !matchesSourceFilter(classifyConsoleEntrySource({ source: e.source, text: e.text }, snap.url), source)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    const mapSlice = sliceDebugWindow(filteredForMaps, {
+      limit,
+      cursor,
+      binding: buildConsoleCursorBinding(snap, consoleFilter),
+    });
+    if (!mapSlice.ok) {
+      const earlyErr = formatConsoleResult(snap, limit, consoleFilter);
+      return textResult(earlyErr.text, true);
+    }
+    const candidates = mapSlice.items;
     const resolved = await resolveConsoleSourceMaps(page, candidates, opts?.signal);
     const postErr = ctxErr();
     if (postErr) return markSkipErrorEnvProbe(textResult(postErr, true));
@@ -108,19 +136,10 @@ export async function runConsoleTool(
     const resolvedById = new Map(resolved.map((entry) => [entry.id, entry]));
     targetSnap = { ...snap, console: snap.console.map((entry) => resolvedById.get(entry.id) ?? entry) };
   }
-  const out = formatConsoleResult(
-    targetSnap,
-    limit,
-    since !== undefined || level !== undefined || source !== undefined || args.includePreviousDocument !== true || opts?.pageId
-      ? {
-          since,
-          level,
-          ...(source ? { source } : {}),
-          includePreviousDocument: args.includePreviousDocument === true,
-          ...(opts?.pageId ? { pageId: opts.pageId } : {}),
-        }
-      : undefined,
-  );
+  const out = formatConsoleResult(targetSnap, limit, consoleFilter);
+  if (out.cursorError) {
+    return textResult(out.text, true);
+  }
   if (args.clear === true) {
     let upToTs = 0;
     for (const e of snap.console) if (e.ts > upToTs) upToTs = e.ts;
