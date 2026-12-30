@@ -26,7 +26,7 @@ import {
   type SpecialFillProbe,
 } from "./fillTrusted";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import {
   canUseSnapshotAsDiffBaseline,
   captureSnapshotSeq,
@@ -75,10 +75,10 @@ export const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
 export const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
 
 export interface BrowserDomHost {
-  getPageCdp: (ref: PageRef, page: Page) => Promise<CDPSession>;
-  refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  getPageCdp: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
+  refreshPageInfo: (ref: PageRuntimeSession, page: Page) => Promise<void>;
   resolvePageMarkers?: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
   ) => Promise<{ pickedKeys?: Set<string>; annotatedKeys?: Set<string> } | undefined>;
   pageIdOf?: (page: Page) => string | undefined;
@@ -233,7 +233,7 @@ function syntheticHiddenControlRole(tagName: string, inputType?: string): string
  */
 export async function buildBrowserSnapshot(
   host: BrowserDomHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
 ): Promise<string> {
@@ -556,9 +556,9 @@ export async function buildBrowserSnapshot(
  * snapshot 降级链：CDP 采集失败或超时时依次回退到最近一次成功快照或轻量页面探针。
  */
 export async function snapshotResilientImpl(
-  buildSnap: (ref: PageRef, page: Page, args: Record<string, unknown>) => Promise<string>,
+  buildSnap: (ref: PageRuntimeSession, page: Page, args: Record<string, unknown>) => Promise<string>,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
 ): Promise<string> {
@@ -695,7 +695,7 @@ export function axToSnapNodes(
 
 /** 将快照 uid 解析为当前 CDP 文档的 Runtime objectId（含 loaderId 与节点指纹防陈旧校验）。 */
 export async function resolveUidObjectId(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   cdp: CDPSession,
   uid: number,
 ): Promise<string> {
@@ -785,7 +785,7 @@ export async function resolveUidObjectId(
 
 /** 页面坐标归一：默认把最近截图像素坐标（整页视口或局部裁剪图）换算回 CSS 视口，space='css' 原样返回。 */
 export function pointerCoordsImpl(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   args: Record<string, unknown>,
 ): { x: number; y: number } {
   const x = numArg(args.x, 0);
@@ -971,7 +971,7 @@ const SAME_ORIGIN_FRAME_OFFSET_FN = `function scrollAndFrameOffset(el) {
 
 async function addCrossOriginFrameOffsetIfNeeded(
   cdp: CDPSession,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   uid: number,
   x: number,
   y: number,
@@ -1030,7 +1030,7 @@ function cdpFrameEvalTarget(cdp: CDPSession, objectId: string): Page {
 /** 通过 uid 获取元素视口中心矩形（hover 用；支持同源+跨源 iframe 视口偏移累加）。 */
 export async function rectBrowserByUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   uid: number,
 ): Promise<{ x: number; y: number; width: number; height: number } | undefined> {
@@ -1079,7 +1079,7 @@ export interface ClickUidOptions {
 /** 通过 uid 点击元素（命中测试 + 真实鼠标事件 / force 回退 / <option> 选中）；失效或被遮挡时返回引导文案。 */
 export async function clickBrowserUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   uid: number,
   opts?: ClickUidOptions,
@@ -1317,7 +1317,7 @@ function fillFailureReasonText(reason: string | undefined): string {
 /** 通过 uid 向控件填值（原生 setter + input/change 事件；支持 trusted 与自定义下拉框）；失效或控件不支持时返回引导文案。 */
 export async function fillBrowserUid(
   host: Pick<BrowserDomHost, "getPageCdp">,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   uid: number,
   value: string,
@@ -1773,8 +1773,8 @@ export async function fillBrowserSelector(
 
 /** includeSnapshot=true 时追加全量快照；includeSnapshot='diff' 时追加紧凑 diff 摘要；采集失败则回退原回执。 */
 export async function maybeAppendBrowserSnapshot(
-  buildSnap: (ref: PageRef, page: Page, args: Record<string, unknown>) => Promise<string>,
-  ref: PageRef,
+  buildSnap: (ref: PageRuntimeSession, page: Page, args: Record<string, unknown>) => Promise<string>,
+  ref: PageRuntimeSession,
   page: Page,
   base: string,
   args: Record<string, unknown>,

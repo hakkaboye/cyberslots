@@ -8,16 +8,16 @@ import { sleep } from "../util/async";
 import { SnapshotTargetStaleError } from "./browserDomTools";
 import { hoverInFrames, resolveSelectorPointInFrames } from "./frameTools";
 import { formatClickHitEcho, probePointHit, probeTopLevelCssViewport } from "./hitTestProbe";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 
 export interface HoverActionHost {
   rectByUid: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     uid: number,
   ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
-  pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
-  isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
+  pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
+  isBackgroundAgentPage: (sessionId: string, ref: PageRuntimeSession, page: Page) => boolean;
 }
 
 export interface HoverActionResult {
@@ -27,7 +27,7 @@ export interface HoverActionResult {
 
 export async function runHoverAction(
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   h: HoverActionHost,

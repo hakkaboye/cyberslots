@@ -40,6 +40,9 @@ import { app } from 'electron';
 import { log } from '../log/logger';
 import { bodyFailureText } from '../webbrowser/netBodyFetch';
 import { BrowserService } from './BrowserService';
+import type { Page } from 'playwright-core';
+import { createTestPageSession } from './pageSessionTestHelpers';
+import type { SessionBucket } from './sessionBucket';
 import { BrowserExecutableNotFoundError } from './chromePaths';
 import { networkBodyUnavailableText } from './dataTools';
 import { payloadDirOf } from './payloadSpill';
@@ -72,7 +75,7 @@ function harness(settings?: Record<string, unknown>): { svc: BrowserService; sen
 
 /** 审批路径只读现有页（spec C6）：把活动页放进会话桶，不再 stub sessionPage。 */
 function seedPage(svc: BrowserService, page: FakePage, sessionId = 's1'): FakePage {
-  (svc as unknown as { refFor: (id: string) => { page: unknown } }).refFor(sessionId).page = page;
+  (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor(sessionId).setActivePage(page as unknown as Page);
   return page;
 }
 
@@ -211,7 +214,8 @@ describe('uid 敏感目标（password/支付字段）', () => {
   it('uid 命中最近快照的敏感集合 → yolo 也不直通，无 allow_session 且仍逐次审批', async () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
-    (svc as unknown as { refFor: (id: string) => { sensitiveUids: Set<number> } }).refFor('s1').sensitiveUids.add(7);
+    seedPage(svc, new FakePage('sens'));
+    (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s1').activePageSession()!.sensitiveUids.add(7);
 
     const p1 = svc.execute('s1', 'fill', { uid: 7, value: 'x' });
     await waitRequests(send, 1);
@@ -872,7 +876,8 @@ describe('get_network includeBody 批量取体（S4：委托宿主 agentNetworkB
   }
 
   function run(svc: BrowserService, args: Record<string, unknown>): Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }> {
-    return (svc as unknown as { runGetNetwork: RunGetNetwork }).runGetNetwork('s1', {}, {}, args);
+    const { session, page } = createTestPageSession();
+    return (svc as unknown as { runGetNetwork: RunGetNetwork }).runGetNetwork('s1', session, page, args);
   }
 
   function lastNetworkLog(): Record<string, unknown> | undefined {
@@ -1000,9 +1005,9 @@ describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
     anySvc.sessionPage = vi.fn(async () => page);
     anySvc.getPageCdp = vi.fn(async () => { throw new Error('cdp down'); });
     // 同页二次快照（换页会清缓存，走不到 stale 分支）
-    const ref = (svc as unknown as { refFor: (id: string) => { snapPage: unknown; lastSnapshotText: string | undefined } }).refFor('s1');
-    ref.snapPage = page;
-    ref.lastSnapshotText = '# url: https://a.example/\nuid=1 button "旧按钮"';
+    const ps = (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s1').setActivePage(page as unknown as Page)!;
+    ps.snapPage = page as unknown as Page;
+    ps.lastSnapshotText = '# url: https://a.example/\nuid=1 button "旧按钮"';
 
     const r = await svc.execute('s1', 'snapshot', {});
     expect(r.isError).toBeUndefined();
@@ -1413,21 +1418,7 @@ describe('Agent 网络 Mock 生产路径', () => {
     handler: (route: Route) => Promise<void>;
     inFlight: number;
   };
-  type MockEntryView = {
-    id: string;
-    page: FakePage;
-    active: boolean;
-    enabled: boolean;
-    hitCount: number;
-    sequenceIndex: number;
-    remainingTimes?: number;
-  };
-  type MockRefView = {
-    page?: FakePage;
-    mockRoutes?: MockEntryView[];
-    mockHits?: Array<{ ruleId: string }>;
-    mockRuntimes?: Map<FakePage, MockRuntimeView>;
-  };
+  type MockRefView = SessionBucket;
 
   function mockHarness(
     mode: 'managed' | 'builtin' = 'managed',
@@ -1554,7 +1545,7 @@ describe('Agent 网络 Mock 生产路径', () => {
     });
     expect(listed.mocks[0]).not.toHaveProperty('remainingTimes');
 
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const runtime = ref.sessionFor(page as unknown as Page)!.mockRuntime!;
     const dispatcher = page.liveRoutes[0]!;
     const cleared = await svc.execute('s1', 'clear_mocks', {});
     expect(cleared.isError).toBeUndefined();
@@ -1564,8 +1555,8 @@ describe('Agent 网络 Mock 生产路径', () => {
       url: dispatcher.url,
       handler: dispatcher.handler,
     });
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(ref.sessionFor(page as unknown as Page)?.mockRuntime).toBeUndefined();
 
     // 旧 handler 可能仍在 Playwright 内部（unroute 异步/超时）：规则已摘除，必须放行。
     await expectOldHandlerFallsBack(runtime);
@@ -1583,7 +1574,7 @@ describe('Agent 网络 Mock 生产路径', () => {
         body: 'FREE',
       });
       expect(requests(free.send)).toHaveLength(0);
-      expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual([`free-${mode}`]);
+      expect(ref.allMockEntries().map((entry) => entry.id)).toEqual([`free-${mode}`]);
       expect(free.page.routeCalls).toHaveLength(1);
     }
 
@@ -1598,7 +1589,7 @@ describe('Agent 网络 Mock 生产路径', () => {
     // 默认档卡片只有「本次允许 / 拒绝」两态：改写响应不提供会话记忆
     expect(card.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
     expect(card.browserAction?.summary).toContain('201');
-    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(['paid']);
+    expect(ref.allMockEntries().map((entry) => entry.id)).toEqual(['paid']);
     expect(strict.page.routeCalls).toHaveLength(1);
   });
 
@@ -1623,7 +1614,7 @@ describe('Agent 网络 Mock 生产路径', () => {
     expect(result.isError).toBeUndefined();
     // 规则必须落在审批时探测到的那一页
     expect(live.routeCalls).toHaveLength(1);
-    expect(refOf(svc).mockRoutes?.map((entry) => entry.id)).toEqual(['first']);
+    expect(refOf(svc).allMockEntries().map((entry) => entry.id)).toEqual(['first']);
   });
 
   it('默认档没有会话记忆：连续两次注册都要逐次审批', async () => {
@@ -1697,15 +1688,15 @@ describe('Agent 网络 Mock 生产路径', () => {
   });
 
   it('换页入口 bindRefPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
-    // 变异点：bindRefPage 去掉 ref.page !== page 时的 resetMockState → unroute/清空断言红；
-    // resetMockState 若把 mockHits/mockRuntimes 留下 → 对应断言红。
+    // 变异点：bindRefPage 去掉 ref.activePage() !== page 时的 rebindMockStateOnPageChange → unroute/清空断言红；
     const { svc, send, page } = mockHarness();
     const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
+    const runtime = oldPs.mockRuntime!;
     const hit = fakeRoute({ url: 'https://a.example/api' });
     await page.dispatchRoute(hit.route);
     expect(hit.calls.fulfill).toHaveLength(1);
-    expect(ref.mockHits).toHaveLength(1);
+    expect(oldPs.mockHits).toHaveLength(1);
 
     const next = new FakePage('next');
     (svc as unknown as {
@@ -1716,23 +1707,24 @@ describe('Agent 网络 Mock 生产路径', () => {
     expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
     expect(next.routeCalls).toHaveLength(0); // 新页不会继承旧 dispatcher
     expect(next.liveRoutes).toHaveLength(0);
-    expect(ref.page).toBe(next);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.activePage()).toBe(next);
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
     await expectOldHandlerFallsBack(runtime);
   });
 
   it('换页入口 setBuiltinActionPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
-    // 变异点：setBuiltinActionPage 换页不 resetMockState → 旧 dispatcher 仍拦截、
+    // 变异点：setBuiltinActionPage 换页不 rebindMockStateOnPageChange → 旧 dispatcher 仍拦截、
     // 命中历史串到新页；本用例的 unroute/mockHits/new-page 断言会红。
     const { svc, send, page } = mockHarness('builtin');
     const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
+    const runtime = oldPs.mockRuntime!;
     const hit = fakeRoute({ url: 'https://a.example/api' });
     await page.dispatchRoute(hit.route);
-    expect(ref.mockHits).toHaveLength(1);
-    (ref as unknown as { origin: string }).origin = 'builtin';
+    expect(oldPs.mockHits).toHaveLength(1);
+    ref.origin = 'builtin';
 
     const next = new FakePage('builtin-next');
     (svc as unknown as {
@@ -1743,34 +1735,30 @@ describe('Agent 网络 Mock 生产路径', () => {
     expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
     expect(next.routeCalls).toHaveLength(0);
     expect(next.liveRoutes).toHaveLength(0);
-    expect(ref.page).toBe(next);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.activePage()).toBe(next);
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
     await expectOldHandlerFallsBack(runtime);
   });
 
   it('换页入口 repointAppPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
-    // 变异点：repointAppPage 换活动页不 resetMockState → 旧 app 页规则继续生效；
+    // 变异点：repointAppPage 换活动页不 rebindMockStateOnPageChange → 旧 app 页规则继续生效；
     // 本用例直接驱动 repointAppPage（不是只测 bindRefPage）。
     const { svc, send, page } = mockHarness();
     const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
+    const runtime = oldPs.mockRuntime!;
     const hit = fakeRoute({ url: 'https://a.example/api' });
     await page.dispatchRoute(hit.route);
-    expect(ref.mockHits).toHaveLength(1);
+    expect(oldPs.mockHits).toHaveLength(1);
 
     const next = new FakePage('app-next');
-    const actual = ref as unknown as {
-      origin: string;
-      appPages: Set<unknown>;
-      page: FakePage | undefined;
-    };
-    actual.origin = 'app';
-    actual.appPages.add(next);
+    ref.origin = 'app';
+    ref.appPages.add(next as unknown as Page);
     // app 桶活动页暂时缺失时，repointAppPage 落位到剩余活页 —— 与活动页关闭后的
     // 落位路径同一条代码，但不把旧页标 closed（否则 resetMockState 按设计跳过 unroute）。
-    actual.page = undefined;
+    ref.setActivePage(undefined);
 
     const repointed = (svc as unknown as {
       repointAppPage: (id: string, ref: unknown) => unknown;
@@ -1781,10 +1769,10 @@ describe('Agent 网络 Mock 生产路径', () => {
     expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
     expect(next.routeCalls).toHaveLength(0);
     expect(next.liveRoutes).toHaveLength(0);
-    expect(ref.page).toBe(next);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.activePage()).toBe(next);
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
     await expectOldHandlerFallsBack(runtime);
   });
 
@@ -1794,7 +1782,7 @@ describe('Agent 网络 Mock 生产路径', () => {
     (svc as unknown as {
       bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
     }).bindRefPage('s1', ref, page, false);
-    expect(ref.mockRoutes).toHaveLength(1);
+    expect(ref.allMockEntries()).toHaveLength(1);
     expect(page.liveRoutes).toHaveLength(1);
     expect(page.unrouteCalls).toHaveLength(0);
   });
@@ -1831,7 +1819,7 @@ describe('Agent 网络 Mock 生产路径', () => {
           page: unknown,
           args: Record<string, unknown>,
         ) => Promise<Awaited<ReturnType<BrowserService['execute']>>>;
-      }).runGetNetwork('s1', ref, target, args);
+      }).runGetNetwork('s1', ref.ensurePageSession(target as unknown as Page), target, args);
 
     const marked = JSON.parse(toolText(await runGetNetwork(page, { limit: 10 }))) as {
       entries: Array<{ mocked?: boolean; mockRuleId?: string }>;
@@ -1843,7 +1831,7 @@ describe('Agent 网络 Mock 生产路径', () => {
       setBuiltinActionPage: (id: string, ref: unknown, page: unknown) => void;
     }).setBuiltinActionPage('s1', ref, next);
     await waitUnrouted(page);
-    expect(ref.mockHits).toBeUndefined();
+    expect(ref.sessionFor(page as unknown as Page)?.mockHits).toBeUndefined();
     const unmarked = JSON.parse(toolText(await runGetNetwork(next, { limit: 10 }))) as {
       entries: Array<{ mocked?: boolean }>;
     };
@@ -1853,6 +1841,7 @@ describe('Agent 网络 Mock 生产路径', () => {
   it('releaseSession 等待真实 unroute settle，且不关闭用户页面', async () => {
     const { svc, send, page } = mockHarness();
     const ref = await registerMock(svc, send, { urlPattern: '*', fail: 'failed' });
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
 
     let finish!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -1871,14 +1860,15 @@ describe('Agent 网络 Mock 生产路径', () => {
     finish();
     await releasing;
     expect(page.closeCalls).toBe(0);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
   });
 
   it('stop 在断开浏览器前完成 Mock 注销', async () => {
     const { svc, send, page } = mockHarness();
     const ref = await registerMock(svc, send, { urlPattern: '*' });
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
     const order: string[] = [];
     page.unroute = vi.fn(async (url, handler) => {
       order.push('unroute');
@@ -1891,29 +1881,30 @@ describe('Agent 网络 Mock 生产路径', () => {
 
     await svc.stop();
     expect(order).toEqual(['unroute', 'close']);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
   });
 
   it('页面关闭 onPageGone：同步摘除规则与命中历史，残留 handler 只放行', async () => {
     // 变异点：onPageGone/resetRef 漏 resetMockState → 规则/命中残留，本用例红。
     const { svc, send, page } = mockHarness();
     const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
+    const runtime = oldPs.mockRuntime!;
     (svc as unknown as {
       bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
     }).bindRefPage('s1', ref, page, false); // 挂 close 监听（同一页不触发换页清理）
     const hit = fakeRoute({ url: 'https://a.example/api' });
     await page.dispatchRoute(hit.route);
-    expect(ref.mockHits).toHaveLength(1);
+    expect(oldPs.mockHits).toHaveLength(1);
 
     page.emitClose();
 
-    expect(ref.page).toBeUndefined();
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.activePage()).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(oldPs.mockHits).toBeUndefined();
+    expect(oldPs.mockRuntime).toBeUndefined();
     expect(page.listenerCount('close')).toBe(0);
     await expectOldHandlerFallsBack(runtime);
   });
@@ -1930,19 +1921,14 @@ describe('Agent 网络 Mock 生产路径', () => {
     }).bindRefPage("s1", ref, page, true);
 
     // 1) page 关闭（模拟 new_page 前关闭旧页或页崩溃）→ session 规则与 block-writes 必须保留
+    const oldPs = ref.sessionFor(page as unknown as Page)!;
     page.emitClose();
-    const refView = ref as unknown as {
-      page?: unknown;
-      mockUnmatchedPolicy?: string;
-      mockRoutes?: Array<{ id?: string }>;
-      droppedPageMockIds?: string[];
-    };
-    expect(refView.page).toBeUndefined();
-    expect(refView.mockUnmatchedPolicy).toBe("block-writes");
-    expect(refView.mockRoutes?.map((r) => r.id)).toEqual(["sess-keep"]);
-    expect(refView.droppedPageMockIds).toEqual(["page-drop"]);
+    expect(ref.activePage()).toBeUndefined();
+    expect(ref.sessionUnmatchedPolicy).toBe("block-writes");
+    expect(ref.allMockEntries().map((r) => r.id)).toEqual(["sess-keep"]);
+    expect(oldPs.droppedPageMockIds).toEqual(["page-drop"]);
 
-    // 2) 新页关闭通过 close_page（至少保留 1 个其他页时允许关闭）也保留 scope:session 与 mockUnmatchedPolicy
+    // 2) 新页关闭通过 close_page（至少保留 1 个其他页时允许关闭）也保留 scope:session 与 sessionUnmatchedPolicy
     const nextPage = new FakePage("managed-next", { url: "https://a.example/" });
     const otherPage = new FakePage("managed-other", { url: "https://a.example/other" });
     (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
@@ -1963,8 +1949,8 @@ describe('Agent 网络 Mock 生产路径', () => {
 
     const closeRes = await svc.execute("s1", "close_page", { pageId: nextId });
     expect(closeRes.isError).toBeUndefined();
-    expect(refView.mockUnmatchedPolicy).toBe("block-writes");
-    expect(refView.mockRoutes?.map((r) => r.id)).toEqual(["sess-keep"]);
+    expect(ref.sessionUnmatchedPolicy).toBe("block-writes");
+    expect(ref.allMockEntries().map((r) => r.id)).toEqual(["sess-keep"]);
   });
 
   it('默认档审批等待期间活动页变化：批准后仍拒绝在新旧页面注册', async () => {
@@ -2187,10 +2173,9 @@ describe('自动化诊断与可视化能力增强（P0/P1/P2）', () => {
       url: 'https://a.example/',
       evaluate: async () => ({ error: '目标元素不可见（display:none / visibility:hidden）' }),
     });
-    const ref = (svc as unknown as { refFor: (id: string) => { page: unknown; shotScale?: unknown; screenshot?: string } }).refFor('s1');
-    ref.page = page;
-    ref.shotScale = { shotW: 100, shotH: 100, cssW: 50, cssH: 50 };
-    ref.screenshot = 'data:image/jpeg;base64,abc';
+    const ps = (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s1').setActivePage(page as unknown as Page)!;
+    ps.shotScale = { shotW: 100, shotH: 100, cssW: 50, cssH: 50 };
+    ps.screenshot = 'data:image/jpeg;base64,abc';
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
 
     const hiddenClick = await svc.execute('s1', 'click_at', { selector: '#hidden-btn' });
@@ -2202,8 +2187,8 @@ describe('自动化诊断与可视化能力增强（P0/P1/P2）', () => {
     expect(toolText(badClip)).toContain('width/height');
 
     await svc.execute('s1', 'set_viewport', { width: 800, height: 600 });
-    expect(ref.shotScale).toBeUndefined();
-    expect(ref.screenshot).toBeUndefined();
+    expect(ps.shotScale).toBeUndefined();
+    expect(ps.screenshot).toBeUndefined();
   });
 
   it('take_screenshot 失败透传 NO_SURFACE 结构化错误码（P0-2）', async () => {
@@ -2352,7 +2337,7 @@ describe('Batch 2 — managed 数据工具暴露 / 导航增强 / evaluate_scrip
     expect(sentCdp.some((c) => c.method === 'Network.setCacheDisabled' && c.params?.cacheDisabled === false)).toBe(true);
 
     // evaluate_script(args: [{ uid }])
-    const uid = ref.uidRegistry.getOrAssign('L1_101');
+    const uid = (ref as unknown as SessionBucket).activePageSession()!.uidRegistry.getOrAssign('L1_101');
     const ev = await svc.execute('s1', 'evaluate_script', {
       script: '(el, suffix) => `${el.tagName}:${suffix}`',
       args: [{ uid }, 'tail'],
@@ -2654,21 +2639,14 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     };
     seedPage(svc, page1);
     const ref = (svc as unknown as {
-      refFor: (id: string) => {
-        page: unknown;
-        recording?: unknown;
-        perfTrace?: unknown;
-        cdpIssues?: unknown;
-        lastPerfReport?: unknown;
-        pendingDialog?: unknown;
-      };
-      bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void;
+      refFor: (id: string) => SessionBucket;
     }).refFor('s1');
+    const ps1 = ref.sessionFor(page1 as unknown as Page)!;
 
     expect((await svc.execute('s1', 'screencast_start', { format: 'html' })).isError).toBeUndefined();
     expect((await svc.execute('s1', 'performance_start_trace', {})).isError).toBeUndefined();
     expect((await svc.execute('s1', 'get_issues', {})).isError).toBeUndefined();
-    ref.lastPerfReport = {
+    ps1.lastPerfReport = {
       traceId: 't-1',
       url: 'https://b3.example/1',
       capturedAt: Date.now(),
@@ -2681,12 +2659,12 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
       networkSummary: { totalRequests: 0, totalTransferBytes: 0, slowestRequests: [] },
       insights: [],
     };
-    expect(ref.recording).toBeDefined();
-    expect(ref.perfTrace).toBeDefined();
-    expect(ref.cdpIssues).toBeDefined();
+    expect(ps1.recording).toBeDefined();
+    expect(ps1.perfTrace).toBeDefined();
+    expect(ps1.cdpIssues).toBeDefined();
 
     // 3) 打开 pendingDialog 时，performance_analyze_insight 仍可正常执行
-    ref.pendingDialog = { page: page1, dialog: {}, type: 'alert', openedAt: Date.now() };
+    ref.registerPendingDialog(page1 as unknown as Page, { type: () => 'alert' } as never);
     const insightWhileDialog = await svc.execute('s1', 'performance_analyze_insight', { section: 'cwv' });
     expect(insightWhileDialog.isError).toBeUndefined();
 
@@ -2698,10 +2676,10 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
       true,
     );
     await new Promise((r) => setTimeout(r, 10));
-    expect(ref.recording).toBeUndefined();
-    expect(ref.perfTrace).toBeUndefined();
-    expect(ref.cdpIssues).toBeUndefined();
-    expect(ref.lastPerfReport).toBeUndefined();
+    expect(ps1.recording).toBeUndefined();
+    expect(ps1.perfTrace).toBeUndefined();
+    expect(ps1.cdpIssues).toBeUndefined();
+    expect(ps1.lastPerfReport).toBeUndefined();
     expect(cdpCalls).toContain('Tracing.end');
   });
 
@@ -2744,9 +2722,9 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     };
     seedPage(svc, page1);
     const ref = (svc as unknown as {
-      refFor: (id: string) => { coverage?: unknown };
-      bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void;
+      refFor: (id: string) => SessionBucket;
     }).refFor('s1');
+    const psCov = ref.sessionFor(page1 as unknown as Page)!;
 
     // IndexedDB 结构探测 yolo 直通，values=true 即使 yolo 也必须逐次审批
     const idbMeta = await svc.execute('s1', 'get_storage', { storageType: 'indexeddb' });
@@ -2769,7 +2747,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     // code_coverage start -> 换页自动停域清理
     const covStart = await svc.execute('s1', 'code_coverage', { action: 'start' });
     expect(covStart.isError).toBeUndefined();
-    expect(ref.coverage).toBeDefined();
+    expect(psCov.coverage).toBeDefined();
 
     (svc as unknown as { bindRefPage: (sid: string, r: unknown, p: FakePage, owns: boolean) => void }).bindRefPage(
       's1',
@@ -2778,7 +2756,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
       true,
     );
     await new Promise((r) => setTimeout(r, 10));
-    expect(ref.coverage).toBeUndefined();
+    expect(psCov.coverage).toBeUndefined();
     expect(methods).toContain('Profiler.stopPreciseCoverage');
     expect(methods).toContain('CSS.stopRuleUsageTracking');
   });
@@ -2859,14 +2837,15 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     // 3) code_coverage(start) → releaseSession 必须先等 disposeCodeCoverage 完成再 close 页面
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo', root: ws })) as never);
     page1.currentUrl = 'https://b3.example/app';
-    const ref = (svc as unknown as {
-      refFor: (id: string) => { origin: string; ownsPage: boolean; coverage?: unknown };
-    }).refFor('s1');
+    const ref = (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s1');
     ref.origin = 'browser';
-    ref.ownsPage = true;
+    (svc as unknown as {
+      ledger: { bind: (p: unknown, opts: { origin: 'browser'; ownsPage: boolean; owner: string }) => unknown };
+    }).ledger.bind(page1, { origin: 'browser', ownsPage: true, owner: 's1' });
+    const psCovRel = ref.sessionFor(page1 as unknown as Page)!;
     const covStart = await svc.execute('s1', 'code_coverage', { action: 'start' });
     expect(covStart.isError).toBeUndefined();
-    expect(ref.coverage).toBeDefined();
+    expect(psCovRel.coverage).toBeDefined();
 
     const releasePromise = (svc as unknown as {
       releaseSession: (id: string) => Promise<void>;
@@ -2876,7 +2855,7 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     stopGateResolve?.();
     await releasePromise;
     expect(page1.closeCalls).toBe(1);
-    expect(ref.coverage).toBeUndefined();
+    expect(psCovRel.coverage).toBeUndefined();
   });
 
   it('A-M1/A-M2/A-M3 无初始页跳源拦截、非 yolo 放行按同源+白名单滤除、yolo 免审全量通过与 dropPageCdp 并发隔离', async () => {
@@ -2980,15 +2959,13 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     ]);
 
     // 2) A-M1: 无初始页时从 about:blank 执行 inspect 期间跨源跳转到 evil.example 被拦截
-    const refBlank = (svc as unknown as {
-      refFor: (id: string) => { page?: unknown; cdp?: unknown; cdpForPage?: unknown; perfTrace?: unknown };
-    }).refFor('s2');
+    const refBlank = (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s2');
     let blankUrl = 'about:blank';
     const blankPage = new FakePage('p-blank', { url: blankUrl });
     Object.defineProperty(blankPage, 'url', { value: () => blankUrl, configurable: true });
     (svc as unknown as { sessionPage: (id: string) => Promise<FakePage> }).sessionPage = async (id: string) => {
       if (id === 's2') {
-        refBlank.page = blankPage;
+        refBlank.setActivePage(blankPage as unknown as Page);
         return blankPage;
       }
       return page1;
@@ -3020,34 +2997,32 @@ describe('Batch 3 — 录制 / 性能 Trace / 页面审计 / 高级诊断端到�
     pA.ctx = { newCDPSession: async () => cdp1 };
     const pB = new FakePage('pB', { url: 'https://b.example/' });
     pB.ctx = { newCDPSession: async () => cdp2 };
-    const refCdp = (svc as unknown as {
-      refFor: (id: string) => { page?: unknown; cdp?: unknown; cdpForPage?: unknown; perfTrace?: unknown };
-    }).refFor('s-cdp');
-    refCdp.page = pA;
-    refCdp.cdp = cdp1;
-    refCdp.cdpForPage = pA;
-    refCdp.perfTrace = {
-      cdp: cdp1,
-      page: pA,
+    const refCdp = (svc as unknown as { refFor: (id: string) => SessionBucket }).refFor('s-cdp');
+    const psA = refCdp.setActivePage(pA as unknown as Page)!;
+    psA.cdp = cdp1 as never;
+    psA.cdpForPage = pA as unknown as Page;
+    psA.perfTrace = {
+      cdp: cdp1 as never,
+      page: pA as unknown as Page,
       startedAt: 1,
       categories: [],
       events: [],
       offCollected: vi.fn(),
     };
-    const dropPending = (svc as unknown as { dropPageCdp: (r: unknown) => Promise<void> }).dropPageCdp(refCdp);
+    const dropPending = (svc as unknown as { dropPageCdp: (r: unknown) => Promise<void> }).dropPageCdp(psA);
     // pB 立刻绑定并拿新 CDP：不阻塞、不被旧 drop 抹掉
-    refCdp.page = pB;
+    const psB = refCdp.setActivePage(pB as unknown as Page)!;
     const got2 = await (svc as unknown as {
       getPageCdp: (r: unknown, p: FakePage) => Promise<unknown>;
-    }).getPageCdp(refCdp, pB);
+    }).getPageCdp(psB, pB);
     expect(got2).toBe(cdp2);
-    expect(refCdp.cdp).toBe(cdp2);
+    expect(psB.cdp).toBe(cdp2);
 
     endResolve();
     await dropPending;
     expect(detach1).toHaveBeenCalledTimes(1);
     expect(detach2).not.toHaveBeenCalled();
-    expect(refCdp.cdp).toBe(cdp2);
+    expect(psB.cdp).toBe(cdp2);
   });
 });
 

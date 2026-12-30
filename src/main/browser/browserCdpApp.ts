@@ -15,8 +15,10 @@ import type { ActionScopeRegistry } from "./actionScopeRegistry";
 import { recordCoverageLost } from "./coverageMigration";
 import { rebindMockStateOnPageChange } from "./mockTools";
 import type { PageLedger } from "./pageIdentity";
-import type { AttachCdpRequest, AttachCdpResult, CdpAppRef, PageRef } from "./pageRef";
+import type { AttachCdpRequest, AttachCdpResult, CdpAppRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { clearSnapshotCaches, syncEmulationViewportForPage } from "./pageRuntime";
+import type { SessionBucket } from "./sessionBucket";
 import { originKeyOfUrl } from "./snapshotWire";
 import type { SessionGate } from "./sessionGate";
 
@@ -30,7 +32,7 @@ export interface BrowserCdpAppHost {
     number,
     { life: number; sessionId: string; task: Promise<AttachCdpResult> }
   >;
-  readonly pages: Map<string, PageRef>;
+  readonly pages: Map<string, SessionBucket>;
   readonly ledger: PageLedger;
   readonly broker: ApprovalBroker;
   readonly actionScopes: ActionScopeRegistry;
@@ -40,12 +42,12 @@ export interface BrowserCdpAppHost {
   getAppAttachWaitMs: () => number;
   getFocusSessionId: () => string | undefined;
   setFocusSessionId: (sessionId: string) => void;
-  refFor: (sessionId: string) => PageRef;
-  resetRef: (ref: PageRef, reason?: string) => void;
-  dropPageCdp: (ref: PageRef) => Promise<void>;
-  refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  refFor: (sessionId: string) => SessionBucket;
+  resetRef: (ref: SessionBucket, reason?: string) => void;
+  dropPageCdp: (ps: PageRuntimeSession | undefined) => Promise<void>;
+  refreshPageInfo: (ps: PageRuntimeSession, page: Page) => Promise<void>;
   pushState: () => void;
-  onPageGone: (sessionId: string, ref: PageRef, page: Page) => void;
+  onPageGone: (sessionId: string, ref: SessionBucket, page: Page) => void;
   onAdoptPage?: (page: Page) => void;
   closeQuietly: (browser: Browser | undefined, what: string) => Promise<void>;
 }
@@ -169,8 +171,8 @@ async function doAttachCdpAppImpl(
   }
 
   const pendingRef = h.pages.get(req.sessionId);
-  if (pendingRef?.creating)
-    await pendingRef.creating.catch(() => undefined);
+  if (pendingRef?.creatingInitialPage)
+    await pendingRef.creatingInitialPage.catch(() => undefined);
   if (!connected()) return cancelled(appBrowser, "wait-creating");
   const main = bucketPages[0]!;
   const title = (await main.title().catch(() => "")) || req.label;
@@ -196,14 +198,14 @@ async function doAttachCdpAppImpl(
   const connId = h.nextConnSeq();
   const ref = h.refFor(req.sessionId);
   h.resetRef(ref);
-  ref.page = committedMain;
   ref.origin = "app";
   ref.appLabel = req.label;
   ref.appConnId = connId;
-  ref.pageUrl = committedMain.url();
-  ref.pageTitle = committedMain === main ? title : committedMain.url();
   for (const p of bucketPages)
     adoptAppPageImpl(h, req.sessionId, ref, p, connId);
+  const mainPs = ref.setActivePage(committedMain, h.ledger.idOf(committedMain))!;
+  mainPs.pageUrl = committedMain.url();
+  mainPs.pageTitle = committedMain === main ? title : committedMain.url();
   const onCtxPage = (p: Page) => {
     if (adoptAppPageImpl(h, req.sessionId, ref, p, connId)) {
       log.info("browser", "cdp app new page adopted", {
@@ -239,7 +241,7 @@ async function doAttachCdpAppImpl(
 export function adoptAppPageImpl(
   h: Pick<BrowserCdpAppHost, "pages" | "ledger" | "onPageGone" | "onAdoptPage">,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   page: Page,
   connId: number,
 ): boolean {
@@ -274,22 +276,27 @@ export function adoptAppPageImpl(
 export function repointAppPageImpl(
   h: Pick<
     BrowserCdpAppHost,
-    "dropPageCdp" | "refreshPageInfo" | "pages" | "getFocusSessionId" | "pushState"
+    "dropPageCdp" | "refreshPageInfo" | "pages" | "ledger" | "getFocusSessionId" | "pushState"
   >,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
 ): Page | undefined {
   for (const p of [...ref.appPages]) {
     if (!p.isClosed()) continue;
     ref.appPages.delete(p);
     ref.builtinPageMeta.delete(p);
   }
-  if (ref.page && !ref.page.isClosed() && ref.appPages.has(ref.page))
-    return ref.page;
+  const curPage = ref.activePage();
+  if (curPage && !curPage.isClosed() && ref.appPages.has(curPage))
+    return curPage;
   const next = [...ref.appPages].find((p) => !p.isClosed());
   if (!next) return undefined;
-  if (ref.page !== next) {
-    if (ref.page && ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+  const prevPs =
+    (curPage ? ref.sessionFor(curPage) : undefined) ??
+    ref.allPageSessions().find((s) => s.page !== next && (s.mockRuntime || s.pageMocks.length > 0 || s.cdp));
+  const prevPage = curPage ?? prevPs?.page;
+  if (prevPage !== next) {
+    if (prevPage && prevPs?.coverage && !prevPs.coverage.stopping && !prevPs.pendingCoverageMigration && !prevPs.lastCoverageLost) {
       let toOrigin = "";
       try {
         toOrigin = originKeyOfUrl(next.url());
@@ -297,30 +304,30 @@ export function repointAppPageImpl(
         toOrigin = "";
       }
       recordCoverageLost(
-        ref,
-        ref.page.isClosed() ? "page-closed" : "page-switched",
-        ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+        prevPs,
+        prevPage.isClosed() ? "page-closed" : "page-switched",
+        prevPs.coverage.expectedOrigin ?? originKeyOfUrl(prevPs.pageUrl ?? ""),
         toOrigin || undefined,
       );
     }
-    void rebindMockStateOnPageChange(ref, next);
+    void rebindMockStateOnPageChange(ref, next, prevPage ? { previousPage: prevPage } : undefined);
   }
-  void h.dropPageCdp(ref);
-  ref.page = next;
-  ref.screenshot = undefined;
-  ref.screenshotUrl = undefined;
-  ref.screenshotAt = 0;
-  ref.shotScale = undefined;
-  ref.shotClipMap = undefined;
-  ref.lastScreenshotProvenanceRecord = undefined;
-  clearSnapshotCaches(ref);
-  syncEmulationViewportForPage(ref, next);
-  ref.pageUrl = next.url();
-  ref.pageTitle = undefined;
-  void h.refreshPageInfo(ref, next).then(() => {
+  void h.dropPageCdp(prevPs);
+  const nextPs = ref.setActivePage(next, h.ledger.idOf(next))!;
+  nextPs.screenshot = undefined;
+  nextPs.screenshotUrl = undefined;
+  nextPs.screenshotAt = 0;
+  nextPs.shotScale = undefined;
+  nextPs.shotClipMap = undefined;
+  nextPs.lastScreenshotProvenanceRecord = undefined;
+  clearSnapshotCaches(nextPs);
+  syncEmulationViewportForPage(nextPs, next);
+  nextPs.pageUrl = next.url();
+  nextPs.pageTitle = undefined;
+  void h.refreshPageInfo(nextPs, next).then(() => {
     if (
       h.pages.get(sessionId) === ref &&
-      ref.page === next &&
+      ref.activePage() === next &&
       h.getFocusSessionId() === sessionId
     )
       h.pushState();

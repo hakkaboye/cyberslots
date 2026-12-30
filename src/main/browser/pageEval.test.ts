@@ -20,6 +20,7 @@ import {
   wrapUnserializableReturnJs,
 } from "./pageEval";
 import { runBrowserToolBody, type BrowserToolRunHost } from "./browserToolRunner";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { toolDef } from "./policy";
 
 /** 静态 AST 扫描：查找 `*.evaluate(arg0, ...rest)` 或 `*.waitForFunction(arg0, ...)` 中以字符串当函数的 Playwright 陷阱。 */
@@ -319,7 +320,7 @@ describe("pageEval — Playwright 字符串函数陷阱防护与静态 AST 守�
       evaluate: evalReal,
     });
     vi.spyOn(cspPage, "waitForFunction").mockImplementation(waitFnSpy);
-    const cspRef = { page: cspPage, builtinPageMeta: new Map() };
+    const { bucket: cspRef } = createTestPageSession(cspPage as unknown as Page, { pageId: "p-csp" });
     const cspHost = {
       host: { mode: "managed" },
       pages: new Map([["s1", cspRef]]),
@@ -645,7 +646,7 @@ describe("pageEval — Playwright 字符串函数陷阱防护与静态 AST 守�
         return typeof val === "function" ? undefined : val; // 精确复刻 Playwright 对裸字符串箭头函数不调用的语义！
       },
     });
-    const ref = { page, builtinPageMeta: new Map() };
+    const { bucket: ref } = createTestPageSession(page as unknown as Page, { pageId: "p-1" });
     const host = {
       host: { mode: "managed" },
       pages: new Map([["s1", ref]]),
@@ -810,7 +811,7 @@ describe("pageEval — Playwright 字符串函数陷阱防护与静态 AST 守�
       url: "https://app.example/next?token=TOP_SECRET#hash",
       evaluate: () => undefined,
     });
-    const navRef = { page: navPage, builtinPageMeta: new Map() };
+    const { bucket: navRef } = createTestPageSession(navPage as unknown as Page, { pageId: "p-nav" });
     const navHost = {
       host: { mode: "managed" },
       pages: new Map([["s1", navRef]]),

@@ -9,7 +9,7 @@ import { isPlainRecord } from "@shared/jsonNarrow";
 import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
 import { L } from "../i18n";
 import { formatPageTargetTag } from "./actionTargetEcho";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { clearSnapshotBoxes, getPinnedPageViewport, setPinnedPageViewport } from "./pageRuntime";
 import { textResult, type PageToolResult } from "./toolResult";
 import {
@@ -41,16 +41,16 @@ export {
 };
 
 export interface EmulateToolHost {
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   setPageViewport: (
     sessionId: string,
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
   ) => Promise<void>;
-  isBackgroundAgentPage: (sessionId: string, ref: PageRef, page: Page) => boolean;
-  applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRef, page: Page) => void;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
+  isBackgroundAgentPage: (sessionId: string, ref: PageRuntimeSession, page: Page) => boolean;
+  applyBuiltinBackgroundViewport: (sessionId: string, ref: PageRuntimeSession, page: Page) => void;
+  clearViewportOverride?: (sessionId: string, ref: PageRuntimeSession, page: Page) => boolean | void | Promise<boolean | void>;
   pageId?: string;
   pageTitle?: string;
 }
@@ -69,7 +69,7 @@ function buildMediaFeatures(state: EmulationState): Array<{ name: string; value:
 export async function runEmulateTool(
   h: EmulateToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
 ): Promise<PageToolResult> {

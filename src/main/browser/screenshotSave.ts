@@ -14,7 +14,7 @@ import type { SaveTargetLike } from "../infra/approvalGate";
 import type { BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { writeAtomic, type SavePathDeps } from "./artifactBroker";
 import { markSkipErrorEnvProbe, type PageEnvironment } from "./pageEnvironment";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { CapturedImageResult, ScreenshotFormat } from "./screenshot";
 import {
   buildScreenshotErrorPayload,
@@ -26,12 +26,12 @@ import { textResult, type PageToolResult } from "./toolResult";
 export interface ScreenshotSaveCodec {
   decodeImage?: (buf: Buffer) => { width: number; height: number; bitmap?: Uint8Array; data?: Uint8Array };
   encodePng?: (img: { width: number; height: number; bitmap: Buffer }) => Buffer;
-  isCurrent: (ref: PageRef, page: Page) => boolean;
+  isCurrent: (ref: PageRuntimeSession, page: Page) => boolean;
 }
 
 export interface SaveScreenshotToFileParams {
   h: ScreenshotSaveCodec;
-  ref: PageRef;
+  ref: PageRuntimeSession;
   page: Page;
   args: Record<string, unknown>;
   approvedSavePath: string;

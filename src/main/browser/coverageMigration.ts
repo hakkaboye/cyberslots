@@ -17,7 +17,7 @@ import {
   type CoverageResourceReport,
   type CoverageToolHost,
 } from "./coverageTool";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { originKeyOfUrl } from "./snapshotWire";
 
 export interface CoverageLostRecord {
@@ -59,14 +59,14 @@ export { mergeCarryoverResourcesIntoReport as mergeCarryoverIntoCoverageReport }
 
 const PRE_SWAP_HARVEST_TIMEOUT_MS = 2_000;
 
-function tabKeyOfPage(ref: PageRef, page: Page): string | undefined {
-  const meta = ref.builtinPageMeta?.get(page);
+function tabKeyOfPage(ref: PageRuntimeSession, page: Page): string | undefined {
+  const meta = ref.bucket.builtinPageMeta?.get(page);
   return meta ? `${meta.epoch}:${meta.tabId}` : undefined;
 }
 
 /** 构造并记录 `COVERAGE_LOST` 失活凭证（跨源/关页/续接失败时 fail-closed，绝不采集新源数据）。 */
 export function recordCoverageLost(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   reason: CoverageLostRecord["reason"],
   fromOrigin: string,
   toOrigin?: string,
@@ -88,7 +88,7 @@ export function recordCoverageLost(
 
 /** `onPageGone` 时同步保存迁移状态（旧 Page 已开始关闭无法发 CDP，保留已有前置段与开关配置）。 */
 export function stashCoverageMigrationBeforeGone(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   tabKey?: string,
 ): void {
@@ -117,7 +117,7 @@ function safeUrl(page: Page): string {
 
 /** 显式导航/重载前夕收割当前段覆盖率并暂停追踪，防止 Chromium 跨进程/重载丢失字节范围。 */
 export async function harvestCoverageBeforeSwap(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   opts?: { tabKey?: string },
 ): Promise<boolean> {
   const session = ref.coverage;
@@ -188,7 +188,7 @@ export async function harvestCoverageBeforeSwap(
 /** 导航或 target 重建落位后按源站决定续接或 fail-closed 报 `COVERAGE_LOST`。 */
 export async function resumePendingCoverageIfSameOrigin(
   host: CoverageToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   nextPage: Page,
   opts?: { tabKey?: string; timeoutMs?: number },
 ): Promise<{ resumed: boolean; lost?: CoverageLostRecord }> {
@@ -249,7 +249,7 @@ export async function resumePendingCoverageIfSameOrigin(
 /** 统一包裹导航/重载/历史跳转的覆盖率迁移：启停前后无条件收割与同源续接/跨源失活收敛。 */
 export async function withNavCoverageMigration<T>(
   covHost: CoverageToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   activePageOf: () => Page | undefined,
   runAction: () => Promise<T>,

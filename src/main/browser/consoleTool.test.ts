@@ -15,7 +15,8 @@ vi.mock("../log/logger", () => ({
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { FakePage } from "./__fixtures__/fakePage";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { readRecentConsoleSummary, runClearConsoleTool, runConsoleErrorsTool, runConsoleTool, sampleBrowserDiagnostics, type ConsoleToolHost } from "./consoleTool";
 
 function baseSnapshot(): Record<string, unknown> {
@@ -62,9 +63,9 @@ function makeHost(options: HostOptions = {}): {
   return { host, snapshotSpy, tabIdSpy, spillSpy };
 }
 
-function pageAndRef(): { page: Page; ref: PageRef } {
+function pageAndRef(): { page: Page; ref: PageRuntimeSession } {
   const page = new FakePage("console") as unknown as Page;
-  return { page, ref: {} as PageRef };
+  return { page, ref: createTestPageSession(page).session };
 }
 
 describe("runConsoleTool 四态出口", () => {

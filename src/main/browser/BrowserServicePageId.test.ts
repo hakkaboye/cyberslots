@@ -121,9 +121,10 @@ function bucket(
   svc: BrowserService,
   sessionId: string,
 ): { page?: FakePage } | undefined {
-  return (
-    svc as unknown as { pages: Map<string, { page?: FakePage }> }
+  const b = (
+    svc as unknown as { pages: Map<string, { activePage: () => FakePage | undefined }> }
   ).pages.get(sessionId);
+  return b ? { page: b.activePage() } : undefined;
 }
 
 describe("policy pageId schema（S1-WA）", () => {

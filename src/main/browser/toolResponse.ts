@@ -20,7 +20,7 @@ import {
   type BrowserErrorEnvelopeInput,
   type ErrorEnvelopeDiagnostics,
 } from "./errorEnvelope";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import {
   hasSkipErrorEnvProbe,
   markSkipErrorEnvProbe,
@@ -208,7 +208,7 @@ export class BrowserToolResponse {
  * - 命中时返回结构化 `PENDING_DIALOG` ErrorEnvelope 且标记跳过 `[env]`（防暂停页挂起）。
  */
 export function evaluatePendingDialogGuard(
-  ref: Pick<PageRef, "pendingDialog"> | undefined,
+  ref: Pick<PageRuntimeSession, "pendingDialog"> | undefined,
   page: Page | undefined,
   toolName: string,
   args: Record<string, unknown>,
@@ -253,7 +253,7 @@ export function extractInlineDialogOpts(
  * 随后等待上一轮 `dialogHeld` 屏障真实收口，并检测是否连续触发第二个未处理对话框。
  */
 export async function resolvePreexistingPendingDialog(
-  ref: Pick<PageRef, "pendingDialog">,
+  ref: Pick<PageRuntimeSession, "pendingDialog"> & { bucket?: { clearPendingDialog(p: Page, d?: unknown): boolean } },
   page: Page | undefined,
   dialogOpts: { action: "accept" | "dismiss"; promptText?: string } | undefined,
   awaitSettle?: () => Promise<void> | undefined,
@@ -264,6 +264,7 @@ export async function resolvePreexistingPendingDialog(
   if (page && pending.page !== page) return undefined;
   const targetPage = pending.page;
   ref.pendingDialog = undefined;
+  ref.bucket?.clearPendingDialog(targetPage, pending.dialog);
   try {
     if (dialogOpts.action === "accept") {
       await pending.dialog.accept(dialogOpts.promptText);
@@ -290,7 +291,7 @@ export async function resolvePreexistingPendingDialog(
       .finalize();
   }
   await awaitSettle?.();
-  const chained = (ref as { pendingDialog?: PageRef["pendingDialog"] }).pendingDialog;
+  const chained = (ref as { pendingDialog?: PageRuntimeSession["pendingDialog"] }).pendingDialog;
   if (chained && chained.page === targetPage) {
     return BrowserToolResponse.error({
       errorCode: "PENDING_DIALOG",

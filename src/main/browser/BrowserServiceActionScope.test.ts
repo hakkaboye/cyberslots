@@ -649,10 +649,10 @@ describe('BrowserService 动作作用域接线', () => {
     const { svc, anySvc } = harness();
     const page = new FakePage('a', { url: 'https://a.example/' });
     let dialog: ReturnType<FakePage['emitDialog']> | undefined;
-    (anySvc.refFor as (sid: string) => { page: unknown }).call(
+    (anySvc.refFor as (sid: string) => { setActivePage: (p: unknown) => void }).call(
       svc,
       's1',
-    ).page = page;
+    ).setActivePage(page);
     anySvc.runNewPage = vi.fn(async () => {
       dialog = page.emitDialog('confirm');
       return { content: [{ type: 'text', text: '已新建标签页 pageId=p1' }] };
@@ -862,9 +862,9 @@ describe('BrowserService 动作作用域接线', () => {
       }),
     };
     const ref = (anySvc.refFor as (sid: string) => {
-      uidRegistry: { getOrAssign: (k: string) => number };
+      setActivePage: (p: unknown) => { uidRegistry: { getOrAssign: (k: string) => number } };
     }).call(svc, 's1');
-    const uid = ref.uidRegistry.getOrAssign('f1_12');
+    const uid = ref.setActivePage(page).uidRegistry.getOrAssign('f1_12');
     anySvc.sessionPage = vi.fn(async () => page);
     anySvc.getPageCdp = vi.fn(async () => cdp);
     anySvc.rectByUid = vi.fn(async (_r: unknown, _p: unknown, id: number) =>
@@ -950,13 +950,17 @@ describe('BrowserService 动作作用域接线', () => {
     };
     const rec1 = ledger.bind(page1, { origin: 'browser', ownsPage: true, owner: 's1' });
     ledger.bind(page2, { origin: 'browser', ownsPage: true, owner: 's1' });
-    const ref = (anySvc.refFor as (sid: string) => Record<string, unknown>)('s1');
-    ref.page = page1;
+    const ref = (anySvc.refFor as (sid: string) => {
+      origin?: string;
+      activePage: () => unknown;
+      setActivePage: (p: unknown, id?: string) => void;
+      pendingDialogForPage: (p: unknown) => unknown;
+    })('s1');
+    ref.setActivePage(page1, rec1.id);
     ref.origin = 'browser';
-    ref.ownsPage = true;
     (anySvc.watchPage as (sid: string, r: unknown, p: unknown) => void)('s1', ref, page1);
 
-    // 1) click 触发 confirm() 对话框，使旧写入屏障处于 dialogHeld=true 且 ref.pendingDialog 挂起
+    // 1) click 触发 confirm() 对话框，使旧写入屏障处于 dialogHeld=true 且 pendingDialog 挂起
     let confirmDlg: ReturnType<FakePage['emitDialog']> | undefined;
     page1.click = vi.fn(async () => {
       await new Promise<void>((resolve) => {
@@ -971,7 +975,7 @@ describe('BrowserService 动作作用域接线', () => {
 
     const clickRes = await svc.execute('s1', 'click', { selector: '#trigger-confirm' });
     expect(clickRes.isError).toBeUndefined();
-    expect(ref.pendingDialog).toBeDefined();
+    expect(ref.pendingDialogForPage(page1)).toBeDefined();
 
     // 紧接着调用 navigate_page({ dialogAction: 'accept' })：必须在 sessionPage isPageBlocked 之前先解挂 dialog 并 settle 屏障
     const navRes = await svc.execute('s1', 'navigate_page', {
@@ -980,7 +984,7 @@ describe('BrowserService 动作作用域接线', () => {
     });
     expect(navRes.isError).toBeUndefined();
     expect(confirmDlg?.acceptCalls).toBe(1);
-    expect(ref.pendingDialog).toBeUndefined();
+    expect(ref.pendingDialogForPage(page1)).toBeUndefined();
     expect(page1.url()).toBe('https://a.example/next');
 
     // 2) close_page({ dialogAction: 'dismiss' }) 遇到 beforeunload 取消时页面未关闭：账本与 ref 必须保留，不 markStale
@@ -1006,7 +1010,7 @@ describe('BrowserService 动作作用域接线', () => {
     });
     expect(page1.isClosed()).toBe(false);
     expect(ledger.idOf(page1)).toBe(rec1.id);
-    expect(ref.page).toBe(page1);
-    expect(ref.pendingDialog).toBeUndefined();
+    expect(ref.activePage()).toBe(page1);
+    expect(ref.pendingDialogForPage(page1)).toBeUndefined();
   });
 });

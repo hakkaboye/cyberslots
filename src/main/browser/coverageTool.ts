@@ -25,7 +25,7 @@ import { invalidatePageCaches } from "./pageRuntime";
 import type { CoverageCarryoverSegment } from "./coverageMigration";
 export { CODE_COVERAGE_TOOL_DEF } from "./toolDefs";
 export { summarizeCoverageArgs, validateCoverageArgs } from "./toolArgSpecs/inspectArgs";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { originKeyOfUrl } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
 
@@ -120,8 +120,8 @@ const COVERAGE_SOURCE_TIMEOUT_MS = 1_500;
 const COVERAGE_SOURCE_TOTAL_BUDGET_MS = 5_000;
 
 export interface CoverageToolHost {
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
-  refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
+  refreshPageInfo: (ref: PageRuntimeSession, page: Page) => Promise<void>;
   spill?: (tool: string, text: string) => string | Promise<string>;
 }
 
@@ -482,7 +482,7 @@ function insertTopCoverageResource(
 
 export async function beginCoverageSession(
   host: CoverageToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   opts: { js: boolean; css: boolean; callCount: boolean; reload: boolean; exclude?: readonly string[] },
   timeout: number,
@@ -790,7 +790,7 @@ export function mergeCarryoverResourcesIntoReport(
 }
 
 export async function finalizeCoverageSession(
-  ref: PageRef,
+  ref: PageRuntimeSession,
   session: CodeCoverageSession,
   limit: number,
   signal?: AbortSignal,
@@ -1022,8 +1022,8 @@ export async function finalizeCoverageSession(
 
 export async function runCodeCoverageTool(
   host: CoverageToolHost,
-  ref: PageRef,
-  page: Page,
+  ref: PageRuntimeSession | undefined,
+  page: Page | undefined,
   args: Record<string, unknown>,
   timeout: number,
   signal?: AbortSignal,
@@ -1041,9 +1041,9 @@ export async function runCodeCoverageTool(
 
   try {
     if (action === "stop") {
-      const active = ref.coverage;
-      if (!active) {
-        if (ref.lastCoverageLost) {
+      const active = ref?.coverage;
+      if (!ref || !active) {
+        if (ref?.lastCoverageLost) {
           const lost = ref.lastCoverageLost;
           ref.lastCoverageLost = undefined;
           ref.lastCoverageLostReason = undefined;
@@ -1076,7 +1076,7 @@ export async function runCodeCoverageTool(
         );
       }
       try {
-        assertCoverageContext(page, active.expectedOrigin, guardOpts, signal);
+        assertCoverageContext(page ?? active.page, active.expectedOrigin, guardOpts, signal);
       } catch (err) {
         await disposeCodeCoverage(ref);
         throw err;
@@ -1090,6 +1090,13 @@ export async function runCodeCoverageTool(
       };
       const text = JSON.stringify(outReport, null, 2);
       return textResult(host.spill ? await host.spill("code_coverage", text) : text);
+    }
+
+    if (!ref || !page) {
+      return textResult(
+        L("当前没有可用页面可执行代码覆盖率采集", "No active page available for code coverage"),
+        true,
+      );
     }
 
     if (ref.coverage) {
@@ -1106,6 +1113,7 @@ export async function runCodeCoverageTool(
     ref.pendingCoverageMigration = undefined;
 
     const session = await beginCoverageSession(host, ref, page, { js, css, callCount, reload, exclude }, timeout, signal, guardOpts);
+
     if (action === "start") {
       const target = buildTargetIdentity(page, guardOpts?.pageId, ref.pageTitle);
       return textResult(
@@ -1139,7 +1147,7 @@ export async function runCodeCoverageTool(
   }
 }
 
-export async function disposeCodeCoverage(ref: PageRef): Promise<void> {
+export async function disposeCodeCoverage(ref: PageRuntimeSession): Promise<void> {
   const active = ref.coverage;
   if (!active) return;
   ref.coverage = undefined;

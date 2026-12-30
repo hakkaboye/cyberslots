@@ -35,7 +35,7 @@ import {
 import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastProfile } from "./browserScreencast";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { textResult, type PageToolResult } from "./toolResult";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { L } from "../i18n";
 import { killProcessTree } from "../platform/processTree";
 import {
@@ -104,13 +104,13 @@ export type SavePathAdmitter = (
 
 export interface ScreencastToolHost {
   rectByUid: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     uid: number,
   ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
-  pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
+  pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
   captureImage?: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ) => Promise<CapturedImageResult>;
@@ -429,7 +429,7 @@ async function defaultOutputPath(sessionId: string, format: RecordingFormat, def
 export async function runScreencastStart(
   host: ScreencastToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   approvedSavePath?: string,
@@ -478,12 +478,12 @@ export async function runScreencastStart(
     {
       resolvePage: async () => page,
       getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(page.url()) }),
-      origin: ref.origin,
+      origin: ref.bucket.origin,
       ...(args.showOverlay === false
         ? {}
         : {
             overlay: {
-              origin: ref.origin,
+              origin: ref.bucket.origin,
               uidBox: (p, uid) => host.rectByUid(ref, p, uid).catch(() => undefined),
               point: (a) => host.pointerCoords(ref, a),
             },
@@ -550,7 +550,7 @@ function abortedScreencastResult(): PageToolResult {
 
 export async function runScreencastStop(
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession | undefined,
   args: Record<string, unknown>,
   approvedSavePath?: string,
   defaultSaveDir?: string,
@@ -559,8 +559,8 @@ export async function runScreencastStop(
   stopSaveAdmitDeps?: SavePathDeps,
   stopSaveIsolatedRoot?: string,
 ): Promise<PageToolResult> {
-  const session = ref.recording;
-  if (!session) {
+  const session = ref?.recording;
+  if (!ref || !session) {
     return textResult(
       L("当前没有进行中的录制，请先调用 screencast_start", "No active recording; call screencast_start first"),
       true,
@@ -618,7 +618,7 @@ export async function runScreencastStop(
             /* 非 builtin 环境允许回落 page.screenshot 兜底 */
           }
         }
-        if (!buf && ref.origin !== "builtin") {
+        if (!buf && ref.bucket.origin !== "builtin") {
           buf = await (
             session.page as unknown as {
               screenshot?: (opts: { type: "jpeg" | "png"; quality?: number }) => Promise<Buffer>;
@@ -783,7 +783,7 @@ export async function runScreencastStop(
           if (session.captureImage) {
             const cap = await session.captureImage(ref, session.page, { format: "png" });
             if (cap?.buffer && cap.buffer.byteLength > 0) pngBuf = cap.buffer;
-          } else if (ref.origin !== "builtin") {
+          } else if (ref.bucket.origin !== "builtin") {
             const shot = await (
               session.page as unknown as { screenshot?: (opts: { type: "png" }) => Promise<Buffer> }
             ).screenshot?.({ type: "png" });
@@ -998,7 +998,7 @@ export async function runScreencastStop(
   }
 }
 
-export async function disposeAgentRecording(ref: PageRef): Promise<void> {
+export async function disposeAgentRecording(ref: PageRuntimeSession): Promise<void> {
   const rec = ref.recording;
   if (!rec) return;
   rec.disposed = true;

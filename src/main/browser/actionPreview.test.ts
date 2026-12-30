@@ -7,32 +7,18 @@ import { describe, expect, it, vi } from "vitest";
 import { buildActionPreview, type ActionPreviewHost } from "./actionPreview";
 import { FakePage } from "./__fixtures__/fakePage";
 import { newPageLedger } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { getPageCdp as getRuntimePageCdp, type PageRuntimeHost } from "./pageRuntime";
 import { BROWSER_TOOLS } from "./policy";
 import { BrowserScreenshot } from "./screenshot";
+import type { SessionBucket } from "./sessionBucket";
 import { SessionGate } from "./sessionGate";
-import { UidRegistry } from "./snapshot";
 
-function ref(page: Page): PageRef {
-  return {
-    page,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: "data:image/jpeg;base64,old",
-    screenshotAt: Date.now(),
-    origin: "builtin",
-    ownsPage: false,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function makePair(page: Page) {
+  const pair = createTestPageSession(page, { origin: "builtin" });
+  pair.session.screenshot = "data:image/jpeg;base64,old";
+  pair.session.screenshotAt = Date.now();
+  return pair;
 }
 
 describe("buildActionPreview", () => {
@@ -49,7 +35,7 @@ describe("buildActionPreview", () => {
         detach: detachSpy,
       }),
     };
-    const bucket = ref(userPage as unknown as Page);
+    const { bucket, session: userSession } = makePair(userPage as unknown as Page);
     bucket.appPages.add(userPage as unknown as Page);
     bucket.appPages.add(agentPage as unknown as Page);
     bucket.builtinPageMeta.set(agentPage as unknown as Page, {
@@ -63,7 +49,7 @@ describe("buildActionPreview", () => {
       title: "Agent",
     });
 
-    const pages = new Map<string, PageRef>([["s1", bucket]]);
+    const pages = new Map<string, SessionBucket>([["s1", bucket]]);
     const ledger = newPageLedger("test");
     ledger.bind(userPage as unknown as Page, { origin: "builtin", ownsPage: false, owner: "s1" });
     ledger.bind(agentPage as unknown as Page, { origin: "builtin", ownsPage: true, owner: "s1" });
@@ -78,7 +64,7 @@ describe("buildActionPreview", () => {
     const realShot = new BrowserScreenshot({
       getPageCdp: (r, p) => getRuntimePageCdp(runtimeHost, r, p),
       readImageSize: () => ({ width: 1920, height: 1080 }),
-      isCurrent: (r, p) => [...pages.values()].includes(r) && r.page === p && !p.isClosed(),
+      isCurrent: (r, p) => [...pages.values()].includes(r.bucket) && r.bucket.activePage() === p && !p.isClosed(),
     });
     const resolveProbePage = vi.fn(async () => agentPage as unknown as Page);
     const host: ActionPreviewHost = {
@@ -96,7 +82,7 @@ describe("buildActionPreview", () => {
     const preview = await buildActionPreview(host, def, { uid: 1 }, "summary", "s1");
     expect(resolveProbePage).toHaveBeenCalledWith("s1", "click", { uid: 1 });
     expect(preview.previewImage).toBe(`data:image/jpeg;base64,${Buffer.from("agent-preview-jpeg").toString("base64")}`);
-    expect(bucket.screenshot).toBe("data:image/jpeg;base64,old");
+    expect(userSession.screenshot).toBe("data:image/jpeg;base64,old");
     expect(detachSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -122,7 +108,7 @@ describe("buildActionPreview", () => {
   it("页面 title 为空时 dataAccess.title 回退为脱敏后的 url；Playwright 宿主准确声明 DOM/URL 采集口径", async () => {
     const emptyTitlePage = new FakePage("t", { url: "https://app.example/cb?token=TOPSECRET", title: "" }) as unknown as Page;
     const host: ActionPreviewHost = {
-      pages: new Map([["s1", ref(emptyTitlePage)]]),
+      pages: new Map([["s1", makePair(emptyTitlePage).bucket]]),
       screencasts: new Map(),
       sessionInfo: undefined,
       resolveProbePage: async () => emptyTitlePage,
@@ -170,9 +156,9 @@ describe("buildActionPreview", () => {
       url: () => curUrl,
       title: async () => "P1",
     } as unknown as Page;
-    const bucket = ref(navPage);
-    bucket.screenshot = undefined;
-    bucket.screenshotAt = 0;
+    const { bucket, session: navSession } = makePair(navPage);
+    navSession.screenshot = undefined;
+    navSession.screenshotAt = 0;
     let shotSeq = 0;
     const captureJpeg = vi.fn(async () => `shot-${++shotSeq}`);
     const wb = {
@@ -203,7 +189,7 @@ describe("buildActionPreview", () => {
     const clickDef = BROWSER_TOOLS.find((tool) => tool.name === "click")!;
     const p1 = await buildActionPreview(host, clickDef, { uid: 1 }, "c1", "s1");
     expect(p1.previewImage).toBe("data:image/jpeg;base64,shot-1");
-    expect(bucket.screenshotUrl).toBe("https://a.example/page1");
+    expect(navSession.screenshotUrl).toBe("https://a.example/page1");
 
     // 同一 URL 2.5s 内命中复用
     const p1Reuse = await buildActionPreview(host, clickDef, { uid: 1 }, "c1b", "s1");
@@ -214,7 +200,7 @@ describe("buildActionPreview", () => {
     curUrl = "https://b.example/page2";
     const p2 = await buildActionPreview(host, clickDef, { uid: 2 }, "c2", "s1");
     expect(p2.previewImage).toBe("data:image/jpeg;base64,shot-2");
-    expect(bucket.screenshotUrl).toBe("https://b.example/page2");
+    expect(navSession.screenshotUrl).toBe("https://b.example/page2");
     expect(captureJpeg).toHaveBeenCalledTimes(2);
 
     // A-m7: session / cookies / indexeddb 准确落进 dataAccess.category

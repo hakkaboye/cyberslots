@@ -7,7 +7,8 @@ vi.mock("../log/logger", () => ({
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { FakePage } from "./__fixtures__/fakePage";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { BOUNDED_KEY_FN, BOUNDED_SERIALIZE_FN, runStorageTool, type StorageToolHost } from "./storageTool";
 
 function hostWith(wb: WebBrowserService | undefined): StorageToolHost {
@@ -17,9 +18,9 @@ function hostWith(wb: WebBrowserService | undefined): StorageToolHost {
   };
 }
 
-function pageAndRef(): { page: Page; ref: PageRef } {
+function pageAndRef(): { page: Page; ref: PageRuntimeSession } {
   const page = new FakePage("storage") as unknown as Page;
-  return { page, ref: { page } as PageRef };
+  return { page, ref: createTestPageSession(page).session };
 }
 
 describe("runStorageTool 生产出口", () => {
@@ -262,7 +263,7 @@ describe("runStorageTool 生产出口", () => {
 
   it("C-B1/C-M6/C-M7/C-M8: IDB 数值与字符串键不冲突、局部库错误上浮、跨源中止及代理对安全截断", async () => {
     const pwPage = new FakePage("idb-sec", { url: "https://a.example/app" });
-    const ref = { page: pwPage as unknown as Page } as PageRef;
+    const { session: ref } = createTestPageSession(pwPage as unknown as Page);
     let idbFullPageMode = false;
     const cdp = {
       send: vi.fn(async (method: string, params?: Record<string, unknown>) => {

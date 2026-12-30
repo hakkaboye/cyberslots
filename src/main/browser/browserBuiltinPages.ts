@@ -29,9 +29,11 @@ import {
   type BrowserHostLike,
 } from "./hostTypes";
 import { recordCoverageLost, resumePendingCoverageIfSameOrigin } from "./coverageMigration";
-import { rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
+import { dropPageScopedMocks, rebindMockStateOnPageChange, syncSessionMockRoutesToPage } from "./mockTools";
 import type { PageLedger, PageTargetCache } from "./pageIdentity";
-import type { BuiltinPageMeta, PageRef } from "./pageRef";
+import type { BuiltinPageMeta } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import type { SessionBucket } from "./sessionBucket";
 import { clearSnapshotBoxes, clearSnapshotCaches } from "./pageRuntime";
 import { originKeyOfUrl } from "./snapshotWire";
 import {
@@ -56,7 +58,7 @@ export interface BuiltinSessionIntent {
 
 export interface BrowserBuiltinPagesHost {
   readonly host: BrowserHostLike;
-  readonly pages: Map<string, PageRef>;
+  readonly pages: Map<string, SessionBucket>;
   readonly ledger: PageLedger;
   readonly targetCache: PageTargetCache;
   readonly sessionGate: SessionGate;
@@ -65,24 +67,24 @@ export interface BrowserBuiltinPagesHost {
   readonly toolTimeoutMs: number;
   getSessionRoot: (sessionId: string) => string;
   context: () => BrowserContext;
-  sessionCurrent: (sessionId: string, ref: PageRef, epoch: number) => boolean;
+  sessionCurrent: (sessionId: string, ref: SessionBucket, epoch: number) => boolean;
   staleSessionError: () => Error;
   syncBuiltinPage: (
     sessionId: string,
-    ref: PageRef,
+    ref: SessionBucket,
     targetId: string,
   ) => Promise<Page | undefined>;
-  setBuiltinActionPage: (sessionId: string, ref: PageRef, page: Page) => void;
-  dropPageCdp: (ref: PageRef) => Promise<void>;
-  getPageCdp: (ref: PageRef, page: Page) => Promise<CDPSession>;
-  refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  setBuiltinActionPage: (sessionId: string, ref: SessionBucket, page: Page) => void;
+  dropPageCdp: (ps: PageRuntimeSession | undefined) => Promise<void>;
+  getPageCdp: (ps: PageRuntimeSession, page: Page) => Promise<CDPSession>;
+  refreshPageInfo: (ps: PageRuntimeSession, page: Page) => Promise<void>;
   gotoResolvingLostLifecycle: (
     page: Page,
     url: string,
     timeout: number,
   ) => Promise<void>;
   settleDomQuiet: (page: Page) => Promise<void>;
-  onPageGone: (sessionId: string, ref: PageRef, page: Page) => void;
+  onPageGone: (sessionId: string, ref: SessionBucket, page: Page) => void;
 }
 
 /** builtin 目标解析与绑定：统一消费 planBuiltinTarget，支持后台 1080p agent tab 与可见用户 tab 分流。
@@ -90,16 +92,17 @@ export interface BrowserBuiltinPagesHost {
 export function builtinSessionPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   backgroundMode: BuiltinBackgroundMode,
   intent?: BuiltinSessionIntent,
 ): Promise<Page> {
-  if (!ref.creating) {
+  if (!ref.creatingInitialPage) {
     const epoch = h.sessionGate.epochOf(sessionId);
-    ref.creating = (async () => {
+    ref.creatingInitialPage = (async () => {
       const host = h.host;
       if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
-      const live = ref.page && !ref.page.isClosed() ? ref.page : undefined;
+      const curActive = ref.activePage();
+      const live = curActive && !curActive.isClosed() ? curActive : undefined;
       const boundMeta = live ? ref.builtinPageMeta.get(live) : undefined;
       const rawTargets = host.agentListTabs(sessionId);
       // 宿主未暴露任何目标集（CDP 桥未就绪 / 单页模式）且桶内已有活页、无 meta 时沿用该页：
@@ -193,7 +196,7 @@ export function builtinSessionPageImpl(
               );
             }
           } else {
-            if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+            if (ref.activePage() !== page) h.setBuiltinActionPage(sessionId, ref, page);
             await syncSessionMockRoutesToPage(ref, page);
             const meta = ref.builtinPageMeta.get(page);
             if (meta?.owner === "agent") {
@@ -211,7 +214,7 @@ export function builtinSessionPageImpl(
         }
       } else if (plan.kind === "legacyVisible") {
         page = await ensureBuiltinVisiblePageImpl(h, sessionId, ref, root);
-        if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+        if (ref.activePage() !== page) h.setBuiltinActionPage(sessionId, ref, page);
         await syncSessionMockRoutesToPage(ref, page);
       }
 
@@ -240,7 +243,7 @@ export function builtinSessionPageImpl(
             ),
           );
         }
-        if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
+        if (ref.activePage() !== page) h.setBuiltinActionPage(sessionId, ref, page);
         await syncSessionMockRoutesToPage(ref, page);
         applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
         await carryBuiltinBackgroundUrlImpl(h, sessionId, ref, page, carryUrl);
@@ -256,17 +259,17 @@ export function builtinSessionPageImpl(
       }
       return page;
     })().finally(() => {
-      ref.creating = undefined;
+      ref.creatingInitialPage = undefined;
     });
   }
-  return ref.creating;
+  return ref.creatingInitialPage;
 }
 
 /** 面板可见路径：确保该会话的活动（用户正在看的）tab 就位后接入。 */
 async function ensureBuiltinVisiblePageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   root: string,
 ): Promise<Page> {
   const host = h.host;
@@ -294,12 +297,13 @@ async function ensureBuiltinVisiblePageImpl(
 export function isBackgroundAgentPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): boolean {
   const host = h.host;
   if (!isBuiltinHost(host)) return false;
-  const meta = ref.builtinPageMeta.get(page);
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  const meta = bucket.builtinPageMeta.get(page);
   if (!meta || meta.owner !== "agent") return false;
   const live = host
     .agentListTabs(sessionId)
@@ -323,17 +327,19 @@ function isHiddenBuiltinTab(
 export async function awaitBuiltinFocusEmulationImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): Promise<void> {
   if (!isBuiltinHost(h.host)) return;
-  const meta = ref.builtinPageMeta.get(page);
-  if (!meta || ref.emulation?.emulateFocus === false) return;
-  if (meta.owner !== "agent" && !ref.userTabExplicit) return;
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  const ps = "pageSessions" in ref ? ref.ensurePageSession(page) : ref;
+  const meta = bucket.builtinPageMeta.get(page);
+  if (!meta || ps.emulation?.emulateFocus === false) return;
+  if (meta.owner !== "agent" && !bucket.userTabExplicit) return;
   if (!isHiddenBuiltinTab(h, sessionId, meta)) return;
   await withTimeout(
     h
-      .getPageCdp(ref, page)
+      .getPageCdp(ps, page)
       .then((cdp) => cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true })),
     500,
     "",
@@ -344,7 +350,7 @@ export async function awaitBuiltinFocusEmulationImpl(
 export function applyBuiltinBackgroundViewportImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
   opts?: {
     width?: number;
@@ -356,7 +362,9 @@ export function applyBuiltinBackgroundViewportImpl(
 ): void {
   const host = h.host;
   if (!isBuiltinHost(host)) return;
-  const meta = ref.builtinPageMeta.get(page);
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  const ps = "pageSessions" in ref ? ref.ensurePageSession(page) : ref;
+  const meta = bucket.builtinPageMeta.get(page);
   if (!meta) return;
   const width = opts?.width ?? WEB_AGENT_DEFAULT_VIEWPORT.width;
   const height = opts?.height ?? WEB_AGENT_DEFAULT_VIEWPORT.height;
@@ -374,10 +382,10 @@ export function applyBuiltinBackgroundViewportImpl(
     host.agentSetBackgroundViewport(sessionId, meta.tabId, width, height);
   }
   if (
-    (meta.owner === "agent" || (ref.userTabExplicit && isHiddenBuiltinTab(h, sessionId, meta))) &&
-    ref.emulation?.emulateFocus !== false
+    (meta.owner === "agent" || (bucket.userTabExplicit && isHiddenBuiltinTab(h, sessionId, meta))) &&
+    ps.emulation?.emulateFocus !== false
   ) {
-    void h.getPageCdp(ref, page)
+    void h.getPageCdp(ps, page)
       .then((cdp) =>
         withTimeout(cdp.send("Emulation.setFocusEmulationEnabled", { enabled: true }), 500, ""),
       )
@@ -389,25 +397,27 @@ export function applyBuiltinBackgroundViewportImpl(
 export async function setPageViewportImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
   opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
 ): Promise<void> {
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  const ps = "pageSessions" in ref ? ref.ensurePageSession(page) : ref;
   const width = Math.max(1, Math.min(4096, Math.round(opts.width)));
   const height = Math.max(1, Math.min(4096, Math.round(opts.height)));
   const dsf = opts.deviceScaleFactor ?? 1;
   const mobile = opts.mobile ?? false;
   // 视口/DPR 改变使既有截图像素→CSS 缩放基准失效；清空以防后续 space:"shot" 错算。
-  ref.shotScale = undefined;
-  ref.shotClipMap = undefined;
-  ref.lastScreenshotProvenanceRecord = undefined;
-  ref.screenshot = undefined;
-  ref.screenshotUrl = undefined;
-  ref.screenshotAt = 0;
-  clearSnapshotBoxes(ref);
+  ps.shotScale = undefined;
+  ps.shotClipMap = undefined;
+  ps.lastScreenshotProvenanceRecord = undefined;
+  ps.screenshot = undefined;
+  ps.screenshotUrl = undefined;
+  ps.screenshotAt = 0;
+  clearSnapshotBoxes(ps);
   let applied = false;
-  if (isBuiltinHost(h.host) && ref.builtinPageMeta.get(page)) {
-    applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page, {
+  if (isBuiltinHost(h.host) && bucket.builtinPageMeta.get(page)) {
+    applyBuiltinBackgroundViewportImpl(h, sessionId, ps, page, {
       width,
       height,
       deviceScaleFactor: dsf,
@@ -423,7 +433,7 @@ export async function setPageViewportImpl(
       /* 继续尝试 CDP 覆盖 */
     }
   }
-  const cdp = await h.getPageCdp(ref, page).catch(() => undefined);
+  const cdp = await h.getPageCdp(ps, page).catch(() => undefined);
   if (cdp) {
     const cdpOk = await cdp
       .send("Emulation.setDeviceMetricsOverride", {
@@ -452,7 +462,7 @@ export async function setPageViewportImpl(
 async function carryBuiltinBackgroundUrlImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   page: Page,
   carryUrl: string | undefined,
 ): Promise<void> {
@@ -462,7 +472,7 @@ async function carryBuiltinBackgroundUrlImpl(
   try {
     await h.gotoResolvingLostLifecycle(page, carryUrl, h.toolTimeoutMs);
     await h.settleDomQuiet(page);
-    await h.refreshPageInfo(ref, page);
+    await h.refreshPageInfo(ref.ensurePageSession(page), page);
   } catch {
     log.warn("browser", "builtin background handoff navigation failed", {
       sessionId,
@@ -475,7 +485,7 @@ const replayedInitScriptPages = new WeakSet<Page>();
 /** 若该 builtin 标签页登记了持久化 initScript，则在跨进程重建的全新 Page 上自动重装。 */
 export async function replayPersistedInitScriptForPage(
   h: Pick<BrowserBuiltinPagesHost, "getPageCdp">,
-  ref: PageRef,
+  ref: SessionBucket,
   page: Page,
 ): Promise<boolean> {
   const meta = ref.builtinPageMeta.get(page);
@@ -484,11 +494,15 @@ export async function replayPersistedInitScriptForPage(
   if (!script || replayedInitScriptPages.has(page)) return false;
   replayedInitScriptPages.add(page);
   try {
-    const cdp = await h.getPageCdp(ref, page);
+    const ps = ref.ensurePageSession(page);
+    const cdp = await h.getPageCdp(ps, page);
     await cdp.send("Page.enable").catch(() => undefined);
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+    const added = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
       source: `${script}\n//# sourceURL=cyberslots-init.js`,
-    });
+    })) as { identifier?: string } | undefined;
+    if (added?.identifier) {
+      (ps.initScriptCdpIds ??= new Map()).set(key, added.identifier);
+    }
     return true;
   } catch {
     return false;
@@ -499,7 +513,7 @@ export async function replayPersistedInitScriptForPage(
 export async function syncBuiltinPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   targetId: string,
 ): Promise<Page | undefined> {
   const host = h.host;
@@ -509,15 +523,17 @@ export async function syncBuiltinPageImpl(
     [...ref.builtinPageMeta.entries()].map(([p, m]) => [m.targetId, p]),
   );
   const existing = byId.get(targetId);
-      if (existing && !existing.isClosed()) {
-    if (!ref.page || ref.page.isClosed())
+  if (existing && !existing.isClosed()) {
+    const curActive = ref.activePage();
+    if (!curActive || curActive.isClosed())
       h.setBuiltinActionPage(sessionId, ref, existing);
     await syncSessionMockRoutesToPage(ref, existing);
     await replayPersistedInitScriptForPage(h, ref, existing);
-    if (ref.pendingCoverageMigration && ref.page === existing) {
+    const ps = ref.ensurePageSession(existing);
+    if (ps.pendingCoverageMigration && ref.activePage() === existing) {
       await resumePendingCoverageIfSameOrigin(
         { cdpSession: h.getPageCdp, refreshPageInfo: h.refreshPageInfo },
-        ref,
+        ps,
         existing,
       );
     }
@@ -538,14 +554,16 @@ export async function syncBuiltinPageImpl(
     }
     if (page) {
       adoptBuiltinPageImpl(h, sessionId, ref, page, targetId);
-      if (!ref.page || ref.page.isClosed())
+      const curActive = ref.activePage();
+      if (!curActive || curActive.isClosed())
         h.setBuiltinActionPage(sessionId, ref, page);
       await syncSessionMockRoutesToPage(ref, page);
       await replayPersistedInitScriptForPage(h, ref, page);
-      if (ref.pendingCoverageMigration && ref.page === page) {
+      const ps = ref.ensurePageSession(page);
+      if (ps.pendingCoverageMigration && ref.activePage() === page) {
         await resumePendingCoverageIfSameOrigin(
           { cdpSession: h.getPageCdp, refreshPageInfo: h.refreshPageInfo },
-          ref,
+          ps,
           page,
         );
       }
@@ -560,7 +578,7 @@ export async function syncBuiltinPageImpl(
 async function syncBuiltinPagesImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
 ): Promise<void> {
   const host = h.host;
   if (!isBuiltinHost(host)) return;
@@ -586,7 +604,7 @@ async function syncBuiltinPagesImpl(
 function adoptBuiltinPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket,
   page: Page,
   targetId: string,
   target?: BuiltinPageMeta,
@@ -602,11 +620,35 @@ function adoptBuiltinPageImpl(
   });
   if (rec.owner !== undefined && rec.owner !== sessionId) return;
   if (rec.owner === undefined) h.ledger.claim(rec.id, sessionId);
+  let ps = ref.sessionFor(page);
+  if (!ps) {
+    const staleSameId = ref
+      .allPageSessions()
+      .find((candidate) => candidate.page !== page && candidate.pageId === rec.id && candidate.page.isClosed());
+    if (staleSameId) {
+      const prevOrigin = originKeyOfUrl(staleSameId.pageUrl ?? "");
+      let nextUrl = "";
+      try {
+        nextUrl = page.url();
+      } catch {
+        nextUrl = meta.url;
+      }
+      const nextOrigin = originKeyOfUrl(nextUrl || meta.url);
+      ps = ref.rebindPageSession(staleSameId.page, page, rec.id);
+      if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin && ps.pageMocks.length > 0) {
+        dropPageScopedMocks(ref, ps, "cross-origin");
+      }
+    } else {
+      ps = ref.ensurePageSession(page, rec.id);
+    }
+  } else if (ps.pageId !== rec.id) {
+    ps.pageId = rec.id;
+  }
   if (ref.appPages.has(page)) {
     ref.builtinPageMeta.set(page, { ...meta });
     const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
-    if (persistedVp && !ref.pageViewports?.has(page)) {
-      setPinnedPageViewport(ref, page, persistedVp);
+    if (persistedVp && !ps.emulation?.viewport) {
+      setPinnedPageViewport(ps, page, persistedVp);
     }
     void syncSessionMockRoutesToPage(ref, page);
     return;
@@ -614,8 +656,8 @@ function adoptBuiltinPageImpl(
   ref.appPages.add(page);
   ref.builtinPageMeta.set(page, { ...meta });
   const persistedVp = ref.builtinTabViewports?.get(`${meta.epoch}:${meta.tabId}`);
-  if (persistedVp && !ref.pageViewports?.has(page)) {
-    setPinnedPageViewport(ref, page, persistedVp);
+  if (persistedVp && !ps.emulation?.viewport) {
+    setPinnedPageViewport(ps, page, persistedVp);
   }
   if (!ref.origin || ref.origin !== "builtin") ref.origin = "builtin";
   void syncSessionMockRoutesToPage(ref, page);
@@ -659,43 +701,44 @@ export function builtinMetaForTargetImpl(
 /** 清 builtin 动作页绑定与页级缓存（不关任何 tab；换页/转后台页共用）。 */
 export function clearBuiltinActionBindingImpl(
   h: BrowserBuiltinPagesHost,
-  ref: PageRef,
+  ref: SessionBucket,
   opts?: { preserveUserTabExplicit?: boolean },
 ): void {
-  if (ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+  const curPs = ref.activePageSession();
+  if (curPs?.coverage && !curPs.coverage.stopping && !curPs.pendingCoverageMigration && !curPs.lastCoverageLost) {
     recordCoverageLost(
-      ref,
+      curPs,
       "page-switched",
-      ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+      curPs.coverage.expectedOrigin ?? originKeyOfUrl(curPs.pageUrl ?? ""),
     );
   }
-  void h.dropPageCdp(ref);
-  ref.page = undefined;
+  void h.dropPageCdp(curPs);
+  if (curPs) {
+    curPs.screenshot = undefined;
+    curPs.screenshotUrl = undefined;
+    curPs.screenshotAt = 0;
+    curPs.shotScale = undefined;
+    curPs.shotClipMap = undefined;
+    curPs.lastScreenshotProvenanceRecord = undefined;
+    clearSnapshotCaches(curPs);
+  }
+  ref.setActivePage(undefined);
   ref.origin = "builtin";
-  ref.ownsPage = false;
-  ref.screenshot = undefined;
-  ref.screenshotUrl = undefined;
-  ref.screenshotAt = 0;
-  ref.shotScale = undefined;
-  ref.shotClipMap = undefined;
-  ref.lastScreenshotProvenanceRecord = undefined;
-  clearSnapshotCaches(ref);
   if (!opts?.preserveUserTabExplicit) {
     ref.userTabExplicit = undefined;
   }
-  if (ref.emulation?.viewport) delete ref.emulation.viewport;
-  ref.pageUrl = undefined;
-  ref.pageTitle = undefined;
 }
 
-/** 切换 builtin 动作目标页：只换 ref.page + 清 uid/domInfo/快照缓存，并同步该页自身固定视口，绝不切用户可视 tab。 */
+/** 切换 builtin 动作目标页：只换活动页指针 + 清 uid/domInfo/快照缓存，并同步该页自身固定视口，绝不切用户可视 tab。 */
 export function setBuiltinActionPageImpl(
   h: BrowserBuiltinPagesHost,
-  ref: PageRef,
+  ref: SessionBucket,
   page: Page,
 ): void {
-  if (ref.page !== page) {
-    if (ref.page && ref.coverage && !ref.coverage.stopping && !ref.pendingCoverageMigration && !ref.lastCoverageLost) {
+  const prevPage = ref.activePage();
+  if (prevPage !== page) {
+    const prevPs = prevPage ? ref.sessionFor(prevPage) : undefined;
+    if (prevPage && prevPs?.coverage && !prevPs.coverage.stopping && !prevPs.pendingCoverageMigration && !prevPs.lastCoverageLost) {
       let toOrigin = "";
       try {
         toOrigin = originKeyOfUrl(page.url());
@@ -703,9 +746,9 @@ export function setBuiltinActionPageImpl(
         toOrigin = "";
       }
       recordCoverageLost(
-        ref,
+        prevPs,
         "page-switched",
-        ref.coverage.expectedOrigin ?? originKeyOfUrl(ref.pageUrl ?? ""),
+        prevPs.coverage.expectedOrigin ?? originKeyOfUrl(prevPs.pageUrl ?? ""),
         toOrigin || undefined,
       );
     }
@@ -713,20 +756,24 @@ export function setBuiltinActionPageImpl(
   }
   clearBuiltinActionBindingImpl(h, ref);
   clearAgentTabClosed(ref);
-  ref.page = page;
-  syncEmulationViewportForPage(ref, page);
-  ref.pageUrl = page.url();
-  void h.refreshPageInfo(ref, page);
+  const ps = ref.setActivePage(page, h.ledger.idOf(page))!;
+  syncEmulationViewportForPage(ps, page);
+  ps.pageUrl = page.url();
+  void h.refreshPageInfo(ps, page);
 }
 
 /** 在 playwright 默认上下文中找桥 targetId 对应的 Page。 */
 async function findBuiltinPageImpl(
   h: BrowserBuiltinPagesHost,
   targetId: string,
-  excludeRef?: PageRef,
+  excludeRef?: SessionBucket,
 ): Promise<Page | undefined> {
   const claimed = new Set<Page>();
-  for (const r of h.pages.values()) if (r !== excludeRef && r.page) claimed.add(r.page);
+  for (const r of h.pages.values()) {
+    if (r === excludeRef) continue;
+    const active = r.activePage();
+    if (active) claimed.add(active);
+  }
   const cached = h.targetCache.get(targetId) as Page | undefined;
   if (cached) {
     if (!cached.isClosed() && !claimed.has(cached) && (await isPageOperationalImpl(cached))) {
@@ -789,26 +836,28 @@ async function isPageOperationalImpl(page: Page): Promise<boolean> {
 export async function builtinTabIdForPageImpl(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): Promise<string | undefined> {
-  const cached = ref.builtinPageMeta.get(page);
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  const cached = bucket.builtinPageMeta.get(page);
   if (cached) return cached.tabId;
-  const targetId = await builtinTargetIdForPageImpl(h, ref, page);
+  const targetId = await builtinTargetIdForPageImpl(h, bucket, page);
   if (!targetId) return undefined;
   return builtinMetaForTargetImpl(h.host, sessionId, targetId)?.tabId;
 }
 
 export async function builtinTargetIdForPageImpl(
   h: BrowserBuiltinPagesHost,
-  ref: PageRef,
+  ref: SessionBucket | PageRuntimeSession,
   page: Page,
 ): Promise<string | undefined> {
-  for (const [p, meta] of ref.builtinPageMeta) {
+  const bucket = "pageSessions" in ref ? ref : ref.bucket;
+  for (const [p, meta] of bucket.builtinPageMeta) {
     if (p === page) return meta.targetId;
   }
   try {
-    const cdp = await h.getPageCdp(ref, page);
+    const cdp = await h.getPageCdp(bucket.ensurePageSession(page), page);
     const info = (await cdp.send("Target.getTargetInfo")) as {
       targetInfo?: { targetId?: string };
     };

@@ -6,7 +6,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { redactUrlForTool } from "../util/urlRedact";
 import { markSkipErrorEnvProbe, probePageEnvironment } from "./pageEnvironment";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import {
   classifyScreenshotError,
   type CapturedImageResult,
@@ -59,14 +59,14 @@ interface MaskArgItem {
 }
 
 export interface VisualCompareHost {
-  captureImage(ref: PageRef, page: Page, opts?: ScreenshotCaptureOptions): Promise<CapturedImageResult>;
+  captureImage(ref: PageRuntimeSession, page: Page, opts?: ScreenshotCaptureOptions): Promise<CapturedImageResult>;
   decodeImage(buffer: Buffer): BitmapImage;
   encodePng(image: BitmapImage): Buffer;
   admitReadPath(sessionId: string, candidate: string): { ok: true; realPath: string } | { ok: false; reason: string };
-  cdpSession?: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  cdpSession?: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   maxInlineChars: number;
   pageIdOf?: (page: Page) => string | undefined;
-  captureDiagnostics?: (ref: PageRef, page: Page) => BuiltinCaptureDiagnostics | undefined;
+  captureDiagnostics?: (ref: PageRuntimeSession, page: Page) => BuiltinCaptureDiagnostics | undefined;
 }
 
 function validateBitmapBuffer(buffer: Buffer, label: string): void {
@@ -104,7 +104,7 @@ interface ResolvedClipInfo {
 
 async function resolveCssMaskRects(
   h: VisualCompareHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   masks: readonly MaskArgItem[],
   fullPage: boolean,
@@ -192,7 +192,7 @@ async function resolveCssMaskRects(
 export async function runVisualCompareTool(
   h: VisualCompareHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   approvedDiffPath?: string,
@@ -319,7 +319,7 @@ export async function runVisualCompareTool(
   };
 
   const pageId = h.pageIdOf?.(page);
-  const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
+  const builtinTargetId = ref.bucket.builtinPageMeta?.get(page)?.targetId;
   let baseline: BitmapImage;
   try {
     baseline = h.decodeImage(baselineBuffer);

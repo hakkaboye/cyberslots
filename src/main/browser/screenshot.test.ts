@@ -6,32 +6,15 @@ import { describe, expect, it, vi } from "vitest";
 
 import { FakePage } from "./__fixtures__/fakePage";
 import { BUDGET } from "./budget";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { BrowserScreenshot, classifyScreenshotError, type ScreenshotHost } from "./screenshot";
-import { UidRegistry } from "./snapshot";
 
-function ref(page: Page): PageRef {
-  return {
-    page,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function ref(page: Page): PageRuntimeSession {
+  return createTestPageSession(page).session;
 }
 
-function setup(current: () => boolean): { host: ScreenshotHost; page: Page; ref: PageRef } {
+function setup(current: () => boolean): { host: ScreenshotHost; page: Page; ref: PageRuntimeSession } {
   const page = new FakePage("a", { url: "https://a.example/" }) as unknown as Page;
   (page as unknown as { screenshot: unknown }).screenshot = async () => Buffer.from("jpeg");
   (page as unknown as { viewportSize: unknown }).viewportSize = () => ({ width: 50, height: 40 });
@@ -202,8 +185,8 @@ describe("BrowserScreenshot", () => {
       return { data: Buffer.from("target-surface").toString("base64") };
     });
     const bucket = ref(page);
-    bucket.origin = "builtin";
-    bucket.builtinPageMeta.set(page, {
+    bucket.bucket.origin = "builtin";
+    bucket.bucket.builtinPageMeta.set(page, {
       targetId: "builtin-bg",
       tabId: "tab-agent",
       epoch: 1,

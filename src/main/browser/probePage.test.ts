@@ -7,7 +7,8 @@ import { describe, expect, it, vi } from "vitest";
 import { FakePage } from "./__fixtures__/fakePage";
 import type { BuiltinAgentTabTarget, BuiltinBrowserHostLike } from "./hostTypes";
 import { newPageLedger } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import { createTestSessionBucket } from "./pageSessionTestHelpers";
+import type { SessionBucket } from "./sessionBucket";
 import {
   probeContextHost,
   probeInspectContext,
@@ -15,7 +16,6 @@ import {
   resolveProbePage,
   type ProbePageHost,
 } from "./probePage";
-import { UidRegistry } from "./snapshot";
 
 function target(tabId: string, owner: "user" | "agent", active: boolean, url: string): BuiltinAgentTabTarget {
   return {
@@ -31,25 +31,8 @@ function target(tabId: string, owner: "user" | "agent", active: boolean, url: st
   };
 }
 
-function ref(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "builtin",
-    ownsPage: false,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function ref(): SessionBucket {
+  return createTestSessionBucket({ origin: "builtin" });
 }
 
 function builtinHost(targets: BuiltinAgentTabTarget[], ready: boolean): BuiltinBrowserHostLike {
@@ -105,7 +88,7 @@ describe("probePage 审批目标与基线", () => {
     const host = hostWith(builtinHost(targets, false));
     const bucket = ref();
     const userPage = new FakePage("user", { url: "https://user.example/" }) as unknown as Page;
-    bucket.page = userPage;
+    bucket.setActivePage(userPage);
     bucket.builtinPageMeta.set(userPage, {
       targetId: "target-user",
       tabId: "user",
@@ -179,7 +162,7 @@ describe("probePage 审批目标与基线", () => {
     const bucket = ref();
     bucket.userTabExplicit = true;
     const userPage = new FakePage("user", { url: "https://user.example/" }) as unknown as Page;
-    bucket.page = userPage;
+    bucket.setActivePage(userPage);
     bucket.builtinPageMeta.set(userPage, {
       targetId: "target-user",
       tabId: "user",
@@ -206,7 +189,7 @@ describe("probePage 审批目标与基线", () => {
     const host = hostWith(builtinHost(targets, false));
     const bucket = ref();
     const unverifiedPage = new FakePage("unverified", { url: "https://stale.example/" }) as unknown as Page;
-    bucket.page = unverifiedPage;
+    bucket.setActivePage(unverifiedPage);
     // 未登记 builtinPageMeta：禁止短路返回 unverifiedPage
     host.pages.set("s1", bucket);
 

@@ -9,7 +9,8 @@ import type { BrowserActionPreview, EngineId } from "@shared/types";
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { L } from "../i18n";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import type { SessionBucket } from "./sessionBucket";
 import { BUDGET } from "./budget";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { BrowserToolDef } from "./toolDefs";
@@ -26,7 +27,7 @@ interface PreviewCast {
 
 /** BrowserService 的结构注入面（只列预览真正消费的成员）。 */
 export interface ActionPreviewHost {
-  readonly pages: Map<string, PageRef>;
+  readonly pages: Map<string, SessionBucket>;
   readonly screencasts: Map<string, PreviewCast>;
   readonly sessionInfo?: (
     sessionId: string,
@@ -41,11 +42,11 @@ export interface ActionPreviewHost {
     def: BrowserToolDef,
     args: Record<string, unknown>,
   ): Promise<boolean>;
-  captureJpeg(ref: PageRef, page: Page): Promise<string | undefined>;
+  captureJpeg(ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
   builtinWebBrowser(): WebBrowserService | undefined;
   builtinTabIdForPage(
     sessionId: string,
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
   ): Promise<string | undefined>;
 }
@@ -73,15 +74,16 @@ export async function buildActionPreview(
 
   // 审批路径不建页：只读解析实际动作页；失败时只降级为无截图，不阻断审批。
   const page = await host.resolveProbePage(sessionId, def.name, args).catch(() => undefined);
-  const ref = page ? host.pages.get(sessionId) : undefined;
-  if (ref && page) {
+  const bucket = page ? host.pages.get(sessionId) : undefined;
+  const ref = bucket && page ? bucket.ensurePageSession(page) : undefined;
+  if (bucket && ref && page) {
     // 探测窗口内可能有并行 annotate；hide 必须紧贴截图/复用，不能把标注拍进审批卡。
     await Promise.all([
       host.screencasts.get(sessionId)?.hideOverlay(),
       ref.recording?.cast.hideOverlay(),
     ]);
     try {
-      const cacheCurrent = ref.page === page;
+      const cacheCurrent = bucket.activePage() === page;
       const currentUrl = page.url();
       if (
         cacheCurrent &&

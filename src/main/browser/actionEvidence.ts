@@ -19,7 +19,7 @@ import {
 } from "./actionDeltaHeader";
 import type { BrowserHostLike } from "./hostTypes";
 import { isBuiltinHost } from "./hostTypes";
-import type { PageRef } from "./pageRef";
+import type { SessionBucket } from "./sessionBucket";
 import type { PwDebugCollector } from "./pwDebugCollector";
 
 export {
@@ -190,7 +190,7 @@ export class ActionEvidenceTracker {
   begin(
     sessionId: string,
     page: Page,
-    ref: PageRef,
+    ref: SessionBucket,
     host: BrowserHostLike,
     pwDebug: PwDebugCollector,
   ): ActiveEvidenceHandle | undefined {

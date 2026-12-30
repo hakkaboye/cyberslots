@@ -18,7 +18,7 @@ import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { sanitizeTargetTitle } from "./actionTargetEcho";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -131,7 +131,7 @@ export interface AuditToolHost {
   readonly pwDebug?: PwDebugCollectorLike;
   readonly headMaxChars?: number;
   builtinWebBrowser(): WebBrowserService | undefined;
-  builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
+  builtinTabIdForPage(sessionId: string, ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
 }
 
 export interface RgbaColor {
@@ -714,7 +714,7 @@ export function evaluateAuditFacts(
 export async function runAuditPageTool(
   host: AuditToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   opts?: { pageId?: string },

@@ -24,7 +24,7 @@ export { saveDeniedText, type SaveDenyReason, type SavePathDeps, type SaveVerdic
 import { resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
 import { markSkipErrorEnvProbe, pageEnvironmentNote, probePageEnvironment } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { createPayloadSpiller, type BinaryPayloadWriter } from "./payloadSpill";
 import {
   applyStabilizeStyle,
@@ -112,20 +112,20 @@ export function admitSavePath(rawPath: string, deps: SavePathDeps): SaveVerdict 
 }
 
 export interface TakeScreenshotHost {
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   captureJpeg: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ) => Promise<string | undefined>;
   captureImage: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ) => Promise<CapturedImageResult>;
-  isCurrent: (ref: PageRef, page: Page) => boolean;
+  isCurrent: (ref: PageRuntimeSession, page: Page) => boolean;
   maxInlineChars: number;
-  captureDiagnostics?: (ref: PageRef, page: Page) => BuiltinCaptureDiagnostics | undefined;
+  captureDiagnostics?: (ref: PageRuntimeSession, page: Page) => BuiltinCaptureDiagnostics | undefined;
   decodeImage?: (buf: Buffer) => { width: number; height: number; data?: Uint8Array; bitmap?: Uint8Array };
   encodePng?: (image: { width: number; height: number; bitmap: Buffer }) => Buffer;
   resizeImage?: (
@@ -136,7 +136,7 @@ export interface TakeScreenshotHost {
   /** 测试/宿主可注入二进制 writer；缺省走既有安全 payload 目录。 */
   writeBinaryPayload?: BinaryPayloadWriter;
   /** 非侵入合成器刷新（内置宿主接 webContents.invalidate）；不可用时仍保留既有捕获内 nudge。 */
-  refreshCompositor?: (ref: PageRef, page: Page) => void | Promise<void>;
+  refreshCompositor?: (ref: PageRuntimeSession, page: Page) => void | Promise<void>;
 }
 
 export interface ElementClipProbe {
@@ -148,7 +148,7 @@ export interface ElementClipProbe {
 
 export async function resolveUidElementClip(
   cdp: CDPSession,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   uid: number,
   opts?: { scrollIntoView?: boolean },
 ): Promise<ElementClipProbe> {
@@ -498,7 +498,7 @@ async function assessBlankFrame(
 
 async function captureOnceForTool(
   h: TakeScreenshotHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   opts: {
     useLegacyJpegPath: boolean;
@@ -511,7 +511,7 @@ async function captureOnceForTool(
   },
 ): Promise<CapturedImageResult | undefined> {
   const beforePageId = h.pageIdOf?.(page);
-  const beforeRefPage = ref.page;
+  const beforeRefPage = ref.bucket.activePage();
   let result: CapturedImageResult | undefined;
   if (opts.useLegacyJpegPath) {
     const legacyOpts: ScreenshotCaptureOptions | undefined =
@@ -541,7 +541,7 @@ async function captureOnceForTool(
   const afterPageId = h.pageIdOf?.(page);
   if (
     (beforePageId !== undefined && afterPageId !== beforePageId) ||
-    (beforeRefPage === page && ref.page !== page)
+    (beforeRefPage === page && ref.bucket.activePage() !== page)
   ) {
     throw new Error(
       L(
@@ -555,7 +555,7 @@ async function captureOnceForTool(
 
 export async function runTakeScreenshotTool(
   h: TakeScreenshotHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   approvedSavePath?: string,
@@ -585,7 +585,7 @@ export async function runTakeScreenshotTool(
     : undefined;
   const beforePageId = h.pageIdOf?.(page);
   const beforeUrl = typeof page.url === "function" ? page.url() : "";
-  const builtinTargetId = ref.builtinPageMeta?.get(page)?.targetId;
+  const builtinTargetId = ref.bucket.builtinPageMeta?.get(page)?.targetId;
 
   if (typeof args.uid === "number") {
     const cdp = await h.cdpSession(ref, page);

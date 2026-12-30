@@ -33,14 +33,17 @@ import {
   parseMockRouteArgs,
   summarizeMockRouteArgs,
   validateMockRouteArgs,
-  type MockRouteBucket,
 } from "./mockRouteSpec";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession, createTestSessionBucket } from "./pageSessionTestHelpers";
+import { resolveEffectiveUnmatchedPolicy, type SessionBucket } from "./sessionBucket";
 import type { PageToolResult } from "./toolResult";
 
-function harness(tag = "mock"): { fake: FakePage; page: Page; ref: MockRouteBucket } {
+function harness(tag = "mock"): { fake: FakePage; page: Page; ref: SessionBucket; ps: PageRuntimeSession } {
   const fake = new FakePage(tag);
   const page = fake as unknown as Page;
-  return { fake, page, ref: { page } };
+  const { bucket, session } = createTestPageSession(page);
+  return { fake, page, ref: bucket, ps: session };
 }
 
 function textOf(result: PageToolResult | undefined): string {
@@ -50,7 +53,7 @@ function textOf(result: PageToolResult | undefined): string {
 
 async function register(
   page: Page,
-  ref: MockRouteBucket,
+  ref: SessionBucket,
   args: Record<string, unknown>,
   isCurrent: () => boolean = () => true,
 ): Promise<PageToolResult> {
@@ -201,7 +204,7 @@ describe("B. dispatcher 派发与优先级", () => {
     const overflow = await register(page, ref, { urlPattern: "/overflow" });
     expect(overflow.isError).toBe(true);
     expect(textOf(overflow)).toContain("50");
-    expect(ref.mockRoutes).toHaveLength(50);
+    expect(ref.allMockEntries()).toHaveLength(50);
   });
 
   it("同页多条规则后注册优先", async () => {
@@ -212,20 +215,20 @@ describe("B. dispatcher 派发与优先级", () => {
     const hit = await dispatch(fake, { url: "https://example.com/api" });
     expect(hit.calls.fulfill).toHaveLength(1);
     expect(hit.calls.fulfill[0]?.body).toBe("second");
-    expect(ref.mockRoutes?.find((entry) => entry.id === "first")?.hitCount).toBe(0);
-    expect(ref.mockRoutes?.find((entry) => entry.id === "second")?.hitCount).toBe(1);
+    expect(ref.allMockEntries().find((entry) => entry.id === "first")?.hitCount).toBe(0);
+    expect(ref.allMockEntries().find((entry) => entry.id === "second")?.hitCount).toBe(1);
   });
 
   it("不匹配任何规则时 fallback，不产生 fulfill/abort/命中", async () => {
     // dispatchRoute 末尾把 fallback 删掉（或误 fulfill 200）→ 计数断言红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/api", body: "ok" });
     const miss = await dispatch(fake, { url: "https://example.com/other" });
     expect(miss.calls.fallback).toBe(1);
     expect(miss.calls.fulfill).toHaveLength(0);
     expect(miss.calls.abort).toHaveLength(0);
-    expect(ref.mockRoutes?.[0]?.hitCount).toBe(0);
-    expect(ref.mockHits).toBeUndefined();
+    expect(ps.pageMocks[0]?.hitCount).toBe(0);
+    expect(ps.mockHits).toBeUndefined();
   });
 
   it("paused（enabled=false）规则被跳过并 fallthrough 到上一条", async () => {
@@ -236,16 +239,16 @@ describe("B. dispatcher 派发与优先级", () => {
     await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "second", enabled: false }, () => true);
     const hit = await dispatch(fake, { url: "https://example.com/api" });
     expect(hit.calls.fulfill[0]?.body).toBe("first");
-    expect(ref.mockRoutes?.find((entry) => entry.id === "second")?.hitCount).toBe(0);
+    expect(ref.allMockEntries().find((entry) => entry.id === "second")?.hitCount).toBe(0);
   });
 
   it("times 用尽后不再拦截，落到 fallback", async () => {
     // 去掉 `remainingTimes === 0` 判定（或耗尽后不置 enabled=false）→ 第二次会 fulfill，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/api", times: 1, body: "once" });
     const first = await dispatch(fake, { url: "https://example.com/api" });
     expect(first.calls.fulfill).toHaveLength(1);
-    expect(ref.mockRoutes?.[0]).toMatchObject({ enabled: false, remainingTimes: 0 });
+    expect(ps.pageMocks[0]).toMatchObject({ enabled: false, remainingTimes: 0 });
     const second = await dispatch(fake, { url: "https://example.com/api" });
     expect(second.calls.fallback).toBe(1);
     expect(second.calls.fulfill).toHaveLength(0);
@@ -255,7 +258,7 @@ describe("B. dispatcher 派发与优先级", () => {
 describe("C. 响应动作与序列", () => {
   it("静态步骤 fulfill 使用 statusCode/headers/body", async () => {
     // fulfill 参数丢掉 status/headers/body 任一 → 对捕获参数的 toEqual 红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, {
       urlPattern: "/api",
       statusCode: 201,
@@ -268,18 +271,18 @@ describe("C. 响应动作与序列", () => {
       headers: { "content-type": "application/json" },
       body: '{"ok":true}',
     });
-    expect(ref.mockHits?.[0]).toMatchObject({ ruleId: "mock-1", stepIndex: 0, hitCount: 1 });
+    expect(ps.mockHits?.[0]).toMatchObject({ ruleId: "mock-1", stepIndex: 0, hitCount: 1 });
   });
 
   it("fail 步骤走 abort，成功 abort 后才记账", async () => {
     // fail 分支误 fulfill / 把 recordMockHit 放在 abort 之前但在 fail 分支 return 之后 → 红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/api", fail: "timedout" });
     const hit = await dispatch(fake, { url: "https://example.com/api" });
     expect(hit.calls.abort).toEqual(["timedout"]);
     expect(hit.calls.fulfill).toHaveLength(0);
-    expect(ref.mockHits).toHaveLength(1);
-    expect(ref.mockHits?.[0]?.ruleId).toBe("mock-1");
+    expect(ps.mockHits).toHaveLength(1);
+    expect(ps.mockHits?.[0]?.ruleId).toBe("mock-1");
   });
 
   it("delayMs 到期后才 fulfill（24ms 不兑现、25ms 兑现）", async () => {
@@ -300,18 +303,18 @@ describe("C. 响应动作与序列", () => {
 
   it("times:1 + delayMs:50 必须真的 fulfill 一次（回归「预算先扣成 0 再自废」）", async () => {
     // 把 enabled/remainingTimes 放进 fulfillMockStep 的在途判据 → 这次请求 fallback，fulfill 为 0，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/api", times: 1, delayMs: 50, body: "only-once" });
     const hit = await dispatch(fake, { url: "https://example.com/api" });
     expect(hit.calls.fulfill).toHaveLength(1);
     expect(hit.calls.fulfill[0]?.body).toBe("only-once");
     expect(hit.calls.abort).toHaveLength(0);
-    expect(ref.mockRoutes?.[0]).toMatchObject({ enabled: false, remainingTimes: 0, hitCount: 1 });
+    expect(ps.pageMocks[0]).toMatchObject({ enabled: false, remainingTimes: 0, hitCount: 1 });
   });
 
   it("sequence 逐步推进，最后一步重复", async () => {
     // sequenceIndex 不推进（恒 0）→ 后三次 body 全为 "one"；推进后不夹到末步 → 第四次越界/undefined，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, {
       urlPattern: "/seq",
       sequence: [{ body: "one" }, { body: "two" }, { body: "three" }],
@@ -322,13 +325,13 @@ describe("C. 响应动作与序列", () => {
       bodies.push(hit.calls.fulfill[0]?.body);
     }
     expect(bodies).toEqual(["one", "two", "three", "three"]);
-    expect(ref.mockRoutes?.[0]?.sequenceIndex).toBe(2);
-    expect(ref.mockRoutes?.[0]?.hitCount).toBe(4);
+    expect(ps.pageMocks[0]?.sequenceIndex).toBe(2);
+    expect(ps.pageMocks[0]?.hitCount).toBe(4);
   });
 
   it("times:2 耗尽自动禁用；resume 后 sequence 从头开始", async () => {
     // set_mock_enabled(true) 不重置 sequenceIndex（或 remainingTimes 只加 1）→ 恢复后 body 变 "b"，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, {
       ruleId: "resume",
       urlPattern: "/seq",
@@ -337,10 +340,10 @@ describe("C. 响应动作与序列", () => {
     });
     expect((await dispatch(fake, { url: "https://example.com/seq" })).calls.fulfill[0]?.body).toBe("a");
     expect((await dispatch(fake, { url: "https://example.com/seq" })).calls.fulfill[0]?.body).toBe("b");
-    expect(ref.mockRoutes?.[0]).toMatchObject({ enabled: false, remainingTimes: 0, sequenceIndex: 1 });
+    expect(ps.pageMocks[0]).toMatchObject({ enabled: false, remainingTimes: 0, sequenceIndex: 1 });
 
     await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "resume", enabled: true }, () => true);
-    expect(ref.mockRoutes?.[0]).toMatchObject({ enabled: true, remainingTimes: 2, sequenceIndex: 0 });
+    expect(ps.pageMocks[0]).toMatchObject({ enabled: true, remainingTimes: 2, sequenceIndex: 0 });
     const resumed = await dispatch(fake, { url: "https://example.com/seq" });
     expect(resumed.calls.fulfill[0]?.body).toBe("a");
   });
@@ -437,7 +440,7 @@ describe("D. fetchReal", () => {
 
   it("fetch 抛错 → abort failed，且不记录命中历史", async () => {
     // 把 recordMockHit 移回 try 之前（或失败分支也记账）→ mockHits 不再是 undefined，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/api", fetchReal: true, headers: { "x-mock": "1" } });
     const hit = await dispatch(fake, {
       url: "https://example.com/api",
@@ -446,7 +449,7 @@ describe("D. fetchReal", () => {
     expect(hit.calls.fetch).toBe(1);
     expect(hit.calls.abort).toEqual(["failed"]);
     expect(hit.calls.fulfill).toHaveLength(0);
-    expect(ref.mockHits).toBeUndefined();
+    expect(ps.mockHits).toBeUndefined();
   });
 
   it("body 覆盖时 fulfill 带 body，不覆盖时 fulfillment 不带 body 字段", async () => {
@@ -481,27 +484,27 @@ describe("D. fetchReal", () => {
 describe("E. 生命周期与清理", () => {
   it("clear_mocks 按 ruleId 清、未知 ruleId 报错、全清后 liveRoutes 为空且 dispatcher 惰性放行", async () => {
     // 清理后 dispatcher 仍读旧数组（或 clear 不 unroute）→ liveRoutes/fallback 断言红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { ruleId: "one", urlPattern: "/one" });
     await register(page, ref, { ruleId: "two", urlPattern: "/two" });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const runtime = ps.mockRuntime!;
 
     const one = await runMockTool("s1", ref, page, "clear_mocks", { ruleId: "one" }, () => true);
     expect(one.isError).toBeUndefined();
     expect(textOf(one)).toBe("已清除 1 个 Mock 规则");
-    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(["two"]);
+    expect(ref.allMockEntries().map((entry) => entry.id)).toEqual(["two"]);
     // "two" 仍需要 dispatcher，故不能反注册。
     expect(fake.liveRoutes).toHaveLength(1);
 
     const unknown = await runMockTool("s1", ref, page, "clear_mocks", { ruleId: "nope" }, () => true);
     expect(unknown.isError).toBe(true);
     expect(textOf(unknown)).toBe("未找到 Mock 规则：nope");
-    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(["two"]);
+    expect(ref.allMockEntries().map((entry) => entry.id)).toEqual(["two"]);
 
     const all = await runMockTool("s1", ref, page, "clear_mocks", {}, () => true);
     expect(all.isError).toBeUndefined();
     expect(textOf(all)).toBe("已清除 1 个 Mock 规则");
-    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
     expect(fake.liveRoutes).toHaveLength(0);
     expect(fake.unrouteCalls).toHaveLength(1);
 
@@ -514,7 +517,7 @@ describe("E. 生命周期与清理", () => {
 
   it("隐式 block-writes 明示且随最后规则复位；显式策略保留到全量 clear", async () => {
     // 变异点：注册 message 不披露来源 → receipt 断言红；按 ruleId 清最后规则仍保留隐式策略
-    // → implicitRef.mockUnmatchedPolicy 红；误清显式策略 → explicitRef.mockUnmatchedPolicy 红。
+    // → implicitRef.pageUnmatchedPolicyOverride 红；误清显式策略 → explicitRef 红。
     const implicit = harness("implicit-policy");
     const registered = await register(implicit.page, implicit.ref, { ruleId: "only", urlPattern: "/mocked", body: "ok" });
     const receipt = JSON.parse(textOf(registered)) as { unmatchedPolicy: string; unmatchedPolicySource: string; message: string };
@@ -526,8 +529,8 @@ describe("E. 生命周期与清理", () => {
     expect(listed.blockedRequests?.[0]?.method).toBe("POST");
 
     await runMockTool("s1", implicit.ref, implicit.page, "clear_mocks", { ruleId: "only" }, () => true);
-    expect(implicit.ref.mockUnmatchedPolicy).toBeUndefined();
-    expect(implicit.ref.mockRuntimes).toBeUndefined();
+    expect(resolveEffectiveUnmatchedPolicy(implicit.ref, implicit.ps)).toBe("passthrough");
+    expect(implicit.ps.mockRuntime).toBeUndefined();
 
     const explicit = harness("explicit-policy");
     await register(explicit.page, explicit.ref, {
@@ -537,11 +540,11 @@ describe("E. 生命周期与清理", () => {
       body: "ok",
     });
     await runMockTool("s1", explicit.ref, explicit.page, "clear_mocks", { ruleId: "only" }, () => true);
-    expect(explicit.ref.mockUnmatchedPolicy).toBe("block-writes");
-    expect(explicit.ref.mockUnmatchedPolicyExplicit).toBe(true);
-    expect(explicit.ref.mockRuntimes?.has(explicit.page)).toBe(true);
+    expect(explicit.ps.pageUnmatchedPolicyOverride).toBe("block-writes");
+    expect(explicit.ps.pageUnmatchedPolicyExplicit).toBe(true);
+    expect(explicit.ps.mockRuntime).toBeDefined();
     await runMockTool("s1", explicit.ref, explicit.page, "clear_mocks", {}, () => true);
-    expect(explicit.ref.mockUnmatchedPolicy).toBeUndefined();
+    expect(explicit.ps.pageUnmatchedPolicyOverride).toBeUndefined();
 
     const passthrough = harness("explicit-passthrough-policy");
     await register(passthrough.page, passthrough.ref, {
@@ -551,19 +554,19 @@ describe("E. 生命周期与清理", () => {
       body: "ok",
     });
     await runMockTool("s1", passthrough.ref, passthrough.page, "clear_mocks", { ruleId: "only" }, () => true);
-    expect(passthrough.ref.mockUnmatchedPolicyExplicit).toBe(true);
+    expect(passthrough.ps.pageUnmatchedPolicyExplicit).toBe(true);
     expect(earlyMockToolResult("clear_mocks", passthrough.ref, {})).toBeUndefined();
     const reset = await runMockTool("s1", passthrough.ref, passthrough.page, "clear_mocks", {}, () => true);
     expect(reset.isError).toBeUndefined();
-    expect(passthrough.ref.mockUnmatchedPolicyExplicit).toBeUndefined();
+    expect(passthrough.ps.pageUnmatchedPolicyExplicit).toBeUndefined();
   });
 
   it("清空前 drain 在途 handler，unroute 发生在 handler 结束之后", async () => {
     // 删掉 drainRuntime（直接 unroute）→ 59ms 处 unrouteCalls 已变 1，红；同时证明在途请求走 fallback 不双发。
     vi.useFakeTimers();
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/slow", body: "late", delayMs: 60 });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const runtime = ps.mockRuntime!;
 
     const pending = dispatch(fake, { url: "https://example.com/slow" });
     await vi.advanceTimersByTimeAsync(0);
@@ -592,15 +595,15 @@ describe("E. 生命周期与清理", () => {
 
   it("resetMockState 同步清空：reset 后立刻 dispatch 就是 fallback", async () => {
     // resetMockState 改成 async/await 后再摘数组（或保留 mockRoutes）→ 同步断言与 fallback 红。
-    const { page, ref } = harness();
+    const { page, ref, ps } = harness();
     await register(page, ref, { ruleId: "reset-me", urlPattern: "*", body: "ok" });
-    const runtime = ref.mockRuntimes!.get(page)!;
-    const entry = ref.mockRoutes![0]!;
+    const runtime = ps.mockRuntime!;
+    const entry = ps.pageMocks[0]!;
 
     resetMockState(ref);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockHits).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(ps.mockHits).toBeUndefined();
+    expect(ps.mockRuntime).toBeUndefined();
     expect(entry.active).toBe(false);
 
     const hit = fakeRoute();
@@ -617,14 +620,14 @@ describe("E. 生命周期与清理", () => {
     await register(first.page, ref, { ruleId: "old", urlPattern: "*", body: "old" });
     expect(first.fake.liveRoutes).toHaveLength(1);
 
-    ref.page = second.page;
+    ref.setActivePage(second.page);
     resetMockState(ref);
     await Promise.resolve();
 
     expect(first.fake.liveRoutes).toHaveLength(0);
     expect(first.fake.unrouteCalls).toHaveLength(1);
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(first.ps.mockRuntime).toBeUndefined();
 
     // 新页仍能正常安装与派发。
     await register(second.page, ref, { ruleId: "new", urlPattern: "*", body: "new" });
@@ -638,23 +641,23 @@ describe("E. 生命周期与清理", () => {
     const second = harness("p2");
     const ref = first.ref;
     await register(first.page, ref, { ruleId: "a", urlPattern: "/a" });
-    const entryA = ref.mockRoutes![0]!;
-    ref.page = second.page;
+    const entryA = first.ps.pageMocks[0]!;
+    ref.setActivePage(second.page);
     await register(second.page, ref, { ruleId: "b", urlPattern: "/b" });
-    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(["a", "b"]);
+    expect(ref.allMockEntries().map((entry) => entry.id)).toEqual(["a", "b"]);
 
     first.fake.closed = true;
     const result = await register(second.page, ref, { ruleId: "c", urlPattern: "/c" });
     expect(result.isError).toBeUndefined();
     expect(entryA.active).toBe(false);
-    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(["b", "c"]);
-    expect(ref.mockRuntimes?.has(first.page)).toBe(false);
-    expect(ref.mockRuntimes?.has(second.page)).toBe(true);
+    expect(ref.allMockEntries().map((entry) => entry.id)).toEqual(["b", "c"]);
+    expect(first.ps.mockRuntime).toBeUndefined();
+    expect(ref.sessionFor(second.page)?.mockRuntime).toBeDefined();
   });
 
   it("FakePage.route 抛错 → 返回错误且不留规则/不留 liveRoutes", async () => {
-    // installRuntime 失败后不回滚数组 → ref.mockRoutes 非空，红；不回滚 handler → liveRoutes 非空，红。
-    const { fake, page, ref } = harness();
+    // installRuntime 失败后不回滚数组 → ref.allMockEntries 非空，红；不回滚 handler → liveRoutes 非空，红。
+    const { fake, page, ref, ps } = harness();
     fake.route = (async () => {
       throw new Error("route failed");
     }) as unknown as Page["route"];
@@ -662,22 +665,22 @@ describe("E. 生命周期与清理", () => {
     const result = await register(page, ref, { urlPattern: "*" });
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("注册 Mock 路由失败");
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(ps.mockRuntime).toBeUndefined();
     expect(fake.liveRoutes).toHaveLength(0);
   });
 
   it("安装后 isCurrent=false → 回滚新规则并 unroute", async () => {
     // 删掉 runMockTool 的 isCurrent 检查 → 规则被保留，isError 为 undefined，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     let current = true;
     const pending = register(page, ref, { urlPattern: "*" }, () => current);
     current = false;
     const result = await pending;
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("会话或页面已变化");
-    expect(ref.mockRoutes).toBeUndefined();
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
+    expect(ps.mockRuntime).toBeUndefined();
     expect(fake.liveRoutes).toHaveLength(0);
     expect(fake.unrouteCalls).toHaveLength(1);
   });
@@ -730,14 +733,14 @@ describe("F. list_mocks 清单", () => {
 
   it("命中历史上限 200：滑窗保留最新计数", async () => {
     // 删掉 hitHistoryMax 的 splice（或改成保留最旧）→ 长度 201 / 首个 hitCount 变 1，红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "*" });
     for (let index = 0; index < 201; index++) {
       await dispatch(fake);
     }
-    expect(ref.mockHits).toHaveLength(200);
-    expect(ref.mockHits?.[0]?.hitCount).toBe(2);
-    expect(ref.mockHits?.at(-1)?.hitCount).toBe(201);
+    expect(ps.mockHits).toHaveLength(200);
+    expect(ps.mockHits?.[0]?.hitCount).toBe(2);
+    expect(ps.mockHits?.at(-1)?.hitCount).toBe(201);
   });
 });
 
@@ -793,7 +796,7 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
   it("times:1 + requestHeaders 并发：只兑现一次、预算不为负、resume 归零", async () => {
     // 把预算判定/扣减排在 await matchEntry 之后会重新引入竞态；扣减改回
     // `remainingTimes--`（允许负数）或去掉 resume 的归零，都会红。
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, {
       urlPattern: "/race",
       times: 1,
@@ -807,7 +810,7 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     const passed = first.calls.fallback + second.calls.fallback;
     expect(delivered).toBe(1);
     expect(passed).toBe(1);
-    const entry = ref.mockRoutes![0]!;
+    const entry = ps.pageMocks[0]!;
     expect(entry.remainingTimes).toBe(0);
     expect(entry.hitCount).toBe(1);
 
@@ -820,15 +823,15 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
   it("resetMockState 也 drain 在途 handler 后才 unroute（否则 fetchReal 会双发真实请求）", async () => {
     // 把 unrouteRuntimes 改回「直接 unroute，不 drain」→ 59ms 处就会见到 unrouteCalls=1，红。
     vi.useFakeTimers();
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/slow", body: "late", delayMs: 60 });
-    const runtime = ref.mockRuntimes!.get(page)!;
+    const runtime = ps.mockRuntime!;
     const pending = dispatch(fake, { url: "https://example.com/slow" });
     await vi.advanceTimersByTimeAsync(0);
     expect(runtime.inFlight).toBe(1);
 
     resetMockState(ref);
-    expect(ref.mockRuntimes).toBeUndefined();
+    expect(ps.mockRuntime).toBeUndefined();
     await vi.advanceTimersByTimeAsync(59);
     expect(fake.unrouteCalls).toHaveLength(0);
 
@@ -840,9 +843,9 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
   });
 
   it("清理期间 fallback 的请求不写命中历史（get_network 不会误标 mocked）", async () => {
-    // 命中记账移回「投递之前」或删掉 outcome 判定 → ref.mockHits 会多出一条，红。
+    // 命中记账移回「投递之前」或删掉 outcome 判定 → ps.mockHits 会多出一条，红。
     vi.useFakeTimers();
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { urlPattern: "/x", body: "late", delayMs: 40 });
     const pending = dispatch(fake, { url: "https://example.com/x" });
     await vi.advanceTimersByTimeAsync(0);
@@ -852,16 +855,16 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     const hit = await pending;
     expect(hit.calls.fallback).toBe(1);
     expect(hit.calls.fulfill).toHaveLength(0);
-    expect(ref.mockHits).toBeUndefined();
+    expect(ps.mockHits).toBeUndefined();
   });
 
   it("同 ruleId 再注册 = 原地替换：仍只有一条 dispatcher，只看到新配置", async () => {
-    const { fake, page, ref } = harness();
+    const { fake, page, ref, ps } = harness();
     await register(page, ref, { ruleId: "r1", urlPattern: "/u", body: "one" });
-    const oldEntry = ref.mockRoutes![0]!;
+    const oldEntry = ps.pageMocks[0]!;
     await register(page, ref, { ruleId: "r1", urlPattern: "/u", body: "two" });
     expect(fake.routeCalls).toHaveLength(1);
-    expect(ref.mockRoutes).toHaveLength(1);
+    expect(ps.pageMocks).toHaveLength(1);
     expect(oldEntry.active).toBe(false);
     const hit = await dispatch(fake, { url: "https://h/u" });
     expect(String(hit.calls.fulfill[0]!.body)).toBe("two");
@@ -876,11 +879,11 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     const cleared = await runMockTool("s1", ref, page, "clear_mocks", {}, () => true);
     expect(cleared.isError).toBe(true);
     expect(textOf(cleared)).toContain("反注册失败");
-    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.allMockEntries()).toHaveLength(0);
   });
 
   it("mock_route 无活动页时直接报错", async () => {
-    const result = await runMockTool("s1", { page: undefined }, undefined, "mock_route", { urlPattern: "*" }, () => true);
+    const result = await runMockTool("s1", createTestSessionBucket(), undefined, "mock_route", { urlPattern: "*" }, () => true);
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain("需要活动页面");
   });
@@ -940,9 +943,9 @@ describe("H. 红队回归项（并发预算 / reset drain / 命中记账 / upser
     await register(page, ref, { ruleId: "page-only", urlPattern: "/only", body: "x" });
     const fake2 = new FakePage("mock-2");
     const page2 = fake2 as unknown as Page;
-    (ref as { page: Page }).page = page2;
     await rebindMockStateOnPageChange(ref, page2);
-    expect(ref.mockRoutes?.map((e) => e.id)).toEqual(["sess-1"]);
+    ref.setActivePage(page2);
+    expect(ref.allMockEntries().map((e) => e.id)).toEqual(["sess-1"]);
     const hitOnPage2 = await dispatch(fake2, { url: "https://example.com/api/orders" });
     expect(String(hitOnPage2.calls.fulfill[0]!.body)).toBe("ok");
 
@@ -971,12 +974,12 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
   });
 
   it("hold:true 在路由层等待而不持工具锁，releasePending 后才 fulfill", async () => {
-    const { fake, page, ref } = harness("hold");
+    const { fake, page, ref, ps } = harness("hold");
     await register(page, ref, { ruleId: "loading", urlPattern: "/api/loading", hold: true, body: "done" });
     const pending = dispatch(fake, { url: "https://example.com/api/loading" });
     let settled = false;
     void pending.then(() => { settled = true; });
-    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    await vi.waitFor(() => expect(ps.pageMocks[0]?.pendingHolds?.size).toBe(1));
     expect(settled).toBe(false);
     const released = await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "loading", releasePending: true }, () => true);
     expect(JSON.parse(textOf(released))).toMatchObject({ releasedPending: 1, enabled: true });
@@ -995,11 +998,11 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     });
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(textOf(result))).toMatchObject({ completed: 2, failed: 0, ruleIds: ["a", "b"] });
-    expect(ref.mockRoutes).toHaveLength(2);
+    expect(ref.allMockEntries()).toHaveLength(2);
     expect((await dispatch(fake, { url: "https://example.com/api/a" })).calls.fulfill[0]?.body).toBe("A");
     expect((await dispatch(fake, { url: "https://example.com/api/b" })).calls.fulfill[0]?.body).toBe("B");
 
-    const before = ref.mockRoutes?.length;
+    const before = ref.allMockEntries().length;
     const invalid = await register(page, ref, {
       batch: [
         { ruleId: "valid", urlPattern: "/api/valid", body: "ok" },
@@ -1007,8 +1010,8 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       ],
     });
     expect(invalid.isError).toBe(true);
-    expect(ref.mockRoutes).toHaveLength(before!);
-    expect(ref.mockRoutes?.some((entry) => entry.id === "valid")).toBe(false);
+    expect(ref.allMockEntries()).toHaveLength(before);
+    expect(ref.allMockEntries().some((entry) => entry.id === "valid")).toBe(false);
   });
 
   it("混合 batch 的最终策略与未命中真实行为一致（变异点：文案/策略状态与实际 dispatcher 分叉 → 红）", async () => {
@@ -1020,7 +1023,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       ],
     });
     expect(passRegistration.isError).toBeUndefined();
-    expect(pass.ref.mockUnmatchedPolicy).toBeUndefined();
+    expect(resolveEffectiveUnmatchedPolicy(pass.ref, pass.ps)).toBe("passthrough");
     const passthrough = await dispatch(pass.fake, { url: "https://example.com/unmatched", method: "POST" });
     expect(passthrough.calls.fallback).toBe(1);
     expect(passthrough.calls.abort).toHaveLength(0);
@@ -1033,7 +1036,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
         ],
     });
     expect(blockRegistration.isError).toBeUndefined();
-    expect(block.ref.mockUnmatchedPolicy).toBe("block-api");
+    expect(resolveEffectiveUnmatchedPolicy(block.ref, block.ps)).toBe("block-api");
     const blocked = await dispatch(block.fake, { url: "https://example.com/unmatched", method: "POST", resourceType: "xhr" });
     expect(blocked.calls.fulfill[0]?.status).toBe(499);
     expect(blocked.calls.abort).toHaveLength(0);
@@ -1041,10 +1044,10 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
   });
 
   it("hold + times=1 放行仍兑现 Mock，绝不因预算耗尽放回真实网络", async () => {
-    const { fake, page, ref } = harness("hold-times");
+    const { fake, page, ref, ps } = harness("hold-times");
     await register(page, ref, { ruleId: "once", urlPattern: "/api/once", hold: true, body: "mock-once", times: 1 });
     const pending = dispatch(fake, { url: "https://example.com/api/once", method: "POST" });
-    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    await vi.waitFor(() => expect(ps.pageMocks[0]?.pendingHolds?.size).toBe(1));
     const released = await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "once", releasePending: true }, () => true);
     expect(JSON.parse(textOf(released))).toMatchObject({ releasedPending: 1, releasedPendingTo: "mock", remainingTimes: 0 });
     const hit = await pending;
@@ -1053,17 +1056,17 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
   });
 
   it("sequence 的正常后续命中不提前释放其他 hold；releasePending 才放行", async () => {
-    const { fake, page, ref } = harness("hold-sequence");
+    const { fake, page, ref, ps } = harness("hold-sequence");
     await register(page, ref, {
       ruleId: "seq",
       urlPattern: "/api/seq",
       sequence: [{ hold: true, body: "loading" }, { body: "done" }],
     });
     const first = dispatch(fake, { url: "https://example.com/api/seq" });
-    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    await vi.waitFor(() => expect(ps.pageMocks[0]?.pendingHolds?.size).toBe(1));
     const second = await dispatch(fake, { url: "https://example.com/api/seq" });
     expect(second.calls.fulfill[0]?.body).toBe("done");
-    expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1);
+    expect(ps.pageMocks[0]?.pendingHolds?.size).toBe(1);
     await runMockTool("s1", ref, page, "set_mock_enabled", { ruleId: "seq", releasePending: true }, () => true);
     expect((await first).calls.fulfill[0]?.body).toBe("loading");
   });
@@ -1072,15 +1075,15 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     const { fake, page, ref } = harness("hold-close");
     await register(page, ref, { ruleId: "session-hold", scope: "session", urlPattern: "/api/session", hold: true, body: "held" });
     const pending = dispatch(fake, { url: "https://example.com/api/session" });
-    await vi.waitFor(() => expect(ref.mockRoutes?.[0]?.pendingHolds?.size).toBe(1));
+    await vi.waitFor(() => expect(ref.sessionMocks[0]?.pendingHolds?.size).toBe(1));
     await page.close();
     expect((await pending).calls.fallback).toBe(1);
-    expect(ref.mockRoutes?.[0]?.pendingHolds?.size ?? 0).toBe(0);
+    expect(ref.sessionMocks[0]?.pendingHolds?.size ?? 0).toBe(0);
 
-    const { fake: busyFake, page: busyPage, ref: busyRef } = harness("hold-cap");
+    const { fake: busyFake, page: busyPage, ref: busyRef, ps: busyPs } = harness("hold-cap");
     await register(busyPage, busyRef, { ruleId: "cap", urlPattern: "/api/cap", hold: true, body: "held" });
     const waits = Array.from({ length: MOCK_ROUTE_LIMITS.holdMaxPending }, (_, index) => dispatch(busyFake, { url: `https://example.com/api/cap?i=${index}` }));
-    await vi.waitFor(() => expect(busyRef.mockRoutes?.[0]?.pendingHolds?.size).toBe(MOCK_ROUTE_LIMITS.holdMaxPending));
+    await vi.waitFor(() => expect(busyPs.pageMocks[0]?.pendingHolds?.size).toBe(MOCK_ROUTE_LIMITS.holdMaxPending));
     const overflow = await dispatch(busyFake, { url: "https://example.com/api/cap?i=overflow" });
     expect(overflow.calls.abort).toEqual(["failed"]);
     expect(overflow.calls.fallback).toBe(0);
@@ -1098,7 +1101,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     const rejected = await register(page, ref, { ruleId: "overflow", urlPattern: "/large/overflow", body: "x" });
     expect(rejected.isError).toBe(true);
     expect(textOf(rejected)).toContain("正文总量");
-    expect(ref.mockRoutes?.some((entry) => entry.id === "overflow")).toBe(false);
+    expect(ref.allMockEntries().some((entry) => entry.id === "overflow")).toBe(false);
   });
 
   it("batch 拒绝顶层规则字段，并准确报告第 0/1 条运行期失败", async () => {
@@ -1176,7 +1179,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
   });
 
   it("Windows 反馈 #3：同 URL 下带 requestBodyContains 的具体规则恒优先于通用规则（含 batch 顺序与覆盖重注册），且 batch 中 times 生效并回显", async () => {
-    const { fake, page, ref } = harness("specificity-and-batch-times");
+    const { fake, page, ref, ps } = harness("specificity-and-batch-times");
 
     // 1) batch 中先放具体规则（times:1 + requestBodyContains），后放同 URL 通用规则：
     //    具体规则必须优先命中 1 次并扣减 remainingTimes→0，第二次同请求再落回通用规则！
@@ -1212,7 +1215,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       postData: '{"action":"getDetail","id":42}',
     });
     expect(firstDetail.calls.fulfill[0]?.body).toBe('{"kind":"detail-once"}');
-    expect(ref.mockHits?.at(-1)?.ruleId).toBe("detail-once");
+    expect(ps.mockHits?.at(-1)?.ruleId).toBe("detail-once");
 
     // 统计请求：不满足 detail-once 的 bodyContains → 命中 calendar-generic
     const stats = await dispatch(fake, {
@@ -1221,7 +1224,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       postData: '{"action":"getStats"}',
     });
     expect(stats.calls.fulfill[0]?.body).toBe('{"kind":"calendar-stats"}');
-    expect(ref.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
+    expect(ps.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
 
     // 第二次详情请求：detail-once 的 times:1 已用尽并自动禁用 → 落回 calendar-generic
     const secondDetail = await dispatch(fake, {
@@ -1230,7 +1233,7 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
       postData: '{"action":"getDetail","id":42}',
     });
     expect(secondDetail.calls.fulfill[0]?.body).toBe('{"kind":"calendar-stats"}');
-    expect(ref.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
+    expect(ps.mockHits?.at(-1)?.ruleId).toBe("calendar-generic");
 
     // 2) 先注册具体规则再覆盖重注册通用规则（或单独后注册通用规则）：具体规则依然胜出
     await register(page, ref, {

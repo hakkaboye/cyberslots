@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import { buildBrowserSnapshot } from "./browserDomTools";
 import { BUDGET } from "./budget";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { clearSnapshotCaches, dropSnapshotFullTextOnly } from "./pageRuntime";
 import { UidRegistry } from "./snapshot";
 import {
@@ -14,27 +15,8 @@ import {
   isDefaultFullSnapshotShape,
 } from "./snapshotJournal";
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: "https://a.example/",
-    pageTitle: "Test",
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-    mockRoutes: [],
-    mockSeq: 0,
-  } as unknown as PageRef;
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { pageUrl: "https://a.example/", pageTitle: "Test" }).session;
 }
 
 describe("snapshotJournal & atomic commit", () => {

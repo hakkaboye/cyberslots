@@ -394,7 +394,7 @@ export function isBuiltinTabClaimedByOther<TPage extends object>(
   pages: ReadonlyMap<
     string,
     {
-      page?: TPage;
+      activePage(): TPage | undefined;
       builtinPageMeta: ReadonlyMap<TPage, { epoch: number; tabId: string }>;
     }
   >,
@@ -413,8 +413,9 @@ export function isBuiltinTabClaimedByOther<TPage extends object>(
     }
   }
   for (const [sid, ref] of pages) {
-    if (sid === sessionId || !ref.page) continue;
-    const meta = ref.builtinPageMeta.get(ref.page);
+    const active = ref.activePage();
+    if (sid === sessionId || !active) continue;
+    const meta = ref.builtinPageMeta.get(active);
     if (meta && meta.epoch === target.epoch && meta.tabId === target.tabId) {
       return true;
     }

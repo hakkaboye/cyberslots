@@ -13,7 +13,8 @@ vi.mock("../log/logger", () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import {
   analyzeTraceEvents,
   disposePerfTrace,
@@ -27,25 +28,8 @@ import {
 } from "./performanceTool";
 import { computeCriticalChain, computeLcpBreakdown, computeSessionWindowCls } from "./perfInsights";
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: "https://perf.example/",
-    pageTitle: "Perf",
-    screenshot: undefined,
-    screenshotAt: 0,
-    sensitiveUids: new Set(),
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: { clear: vi.fn() } as unknown as PageRef["uidRegistry"],
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { pageUrl: "https://perf.example/", pageTitle: "Perf" }).session;
 }
 
 const tempDirs: string[] = [];

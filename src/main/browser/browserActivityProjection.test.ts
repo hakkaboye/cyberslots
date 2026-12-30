@@ -143,10 +143,10 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     // s2: 先建页，后续 click 触发审批挂起
     await svc.execute('s2', 'snapshot', {});
     // s3: 执行失败操作进入 error
-    const pagesMap = (svc as unknown as { pages: Map<string, { page: FakePage }> }).pages;
+    const pagesMap = (svc as unknown as { pages: Map<string, { activePage: () => FakePage | undefined }> }).pages;
     const s3Nav = await svc.execute('s3', 'navigate_page', { url: 'https://err.test/' });
     expect(s3Nav.isError).toBeUndefined();
-    const s3Page = pagesMap.get('s3')!.page;
+    const s3Page = pagesMap.get('s3')!.activePage()!;
     s3Page.goto = async () => {
       throw new Error('net::ERR_FAILED');
     };
@@ -189,14 +189,14 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
 
   it('并发执行：s1 执行期间 s2 启动与结束均实时触发 pushState', async () => {
     const { svc, send } = createManagedHarness();
-    const pagesMap = (svc as unknown as { pages: Map<string, { page: FakePage }> }).pages;
+    const pagesMap = (svc as unknown as { pages: Map<string, { activePage: () => FakePage | undefined }> }).pages;
     await svc.execute('s1', 'navigate_page', { url: 'https://s1.test/' });
     await svc.execute('s2', 'navigate_page', { url: 'https://s2.test/' });
 
     let releaseS1!: () => void;
     let releaseS2!: () => void;
-    pagesMap.get('s1')!.page.goto = () => new Promise<void>((res) => { releaseS1 = res; });
-    pagesMap.get('s2')!.page.goto = () => new Promise<void>((res) => { releaseS2 = res; });
+    pagesMap.get('s1')!.activePage()!.goto = () => new Promise<void>((res) => { releaseS1 = res; });
+    pagesMap.get('s2')!.activePage()!.goto = () => new Promise<void>((res) => { releaseS2 = res; });
 
     const p1 = svc.execute('s1', 'navigate_page', { url: 'https://s1.test/next' });
     await vi.waitFor(() => expect(releaseS1).toBeTypeOf('function'));
@@ -423,10 +423,10 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
 
   it('teardownMain 清掉 inFlight 不留幽灵 acting；notePageTitle 空标题清除旧缓存；签名包含 tabs 细节', async () => {
     const { svc, send } = createManagedHarness();
-    const pagesMap = (svc as unknown as { pages: Map<string, { page: FakePage }> }).pages;
+    const pagesMap = (svc as unknown as { pages: Map<string, { activePage: () => FakePage | undefined }> }).pages;
     await svc.execute('s1', 'navigate_page', { url: 'https://s1.test/' });
     let release!: () => void;
-    pagesMap.get('s1')!.page.goto = () => new Promise<void>((res) => { release = res; });
+    pagesMap.get('s1')!.activePage()!.goto = () => new Promise<void>((res) => { release = res; });
     const pending = svc.execute('s1', 'navigate_page', { url: 'https://s1.test/slow' });
     await vi.waitFor(() => expect(release).toBeTypeOf('function'));
     expect(svc.getState().sessions?.find((s) => s.sessionId === 's1')?.state).toBe('acting');
@@ -544,7 +544,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
       host: BuiltinBrowserHostLike;
       mcp: unknown;
       installExitHook: (h: BuiltinBrowserHostLike) => void;
-      refFor: (sid: string) => { page?: unknown; origin?: string; appPages: Set<unknown>; builtinPageMeta: Map<unknown, unknown> };
+      refFor: (sid: string) => { setActivePage: (p: unknown) => void; origin?: string; appPages: Set<unknown>; builtinPageMeta: Map<unknown, unknown> };
       ledger: { bind: (p: object, m: Record<string, unknown>) => { id: string } };
     };
     anySvc.host = builtinHost;
@@ -562,7 +562,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     const page = new FakePage('p1', { url: 'https://a.test/' });
     const ref = anySvc.refFor('s1');
     ref.origin = 'builtin';
-    ref.page = page;
+    ref.setActivePage(page);
     ref.appPages.add(page);
     ref.builtinPageMeta.set(page, tabs[0]!);
     anySvc.ledger.bind(page, { origin: 'builtin', ownsPage: true, owner: 's1', builtin: { epoch: 1, tabId: 'tab-1' } });
@@ -576,11 +576,11 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
 
   it('turnEnded 使旧回合失败态回落 idle，且被 turnEnded 中止的在途收口不把新状态染红', async () => {
     const { svc } = createManagedHarness();
-    const pagesMap = (svc as unknown as { pages: Map<string, { page: FakePage }> }).pages;
+    const pagesMap = (svc as unknown as { pages: Map<string, { activePage: () => FakePage | undefined }> }).pages;
     await svc.execute('s1', 'navigate_page', { url: 'https://ok.test/' });
 
     // 1. 回合内动作失败 -> error；turnEnded 后回落 idle（保留 lastAction 轨迹）
-    pagesMap.get('s1')!.page.goto = async () => {
+    pagesMap.get('s1')!.activePage()!.goto = async () => {
       throw new Error('net::ERR_FAILED');
     };
     const failRes = await svc.execute('s1', 'navigate_page', { url: 'https://fail.test/' });
@@ -594,7 +594,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
 
     // 2. 在途动作被 turnEnded 中止后才落账 -> 绝不复活为 error
     let releaseSlow!: () => void;
-    pagesMap.get('s1')!.page.goto = () => new Promise<void>((res) => { releaseSlow = res; });
+    pagesMap.get('s1')!.activePage()!.goto = () => new Promise<void>((res) => { releaseSlow = res; });
     const inFlight = svc.execute('s1', 'navigate_page', { url: 'https://abort.test/' });
     await vi.waitFor(() => expect(releaseSlow).toBeTypeOf('function'));
     expect(svc.getState().sessions?.find((s) => s.sessionId === 's1')?.state).toBe('acting');
@@ -605,7 +605,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     expect(svc.getState().sessions?.find((s) => s.sessionId === 's1')?.state).toBe('idle');
 
     // 3. 新回合发生真实错误 -> 正常进入 error
-    pagesMap.get('s1')!.page.goto = async () => {
+    pagesMap.get('s1')!.activePage()!.goto = async () => {
       throw new Error('new turn error');
     };
     await svc.execute('s1', 'navigate_page', { url: 'https://new-fail.test/' });
@@ -696,7 +696,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
   it('活动页关闭触发 resetRef 时，仍存活的后台 popup 继续同步导航/关闭并零监听泄漏', async () => {
     const { svc, send, pages } = createManagedHarness();
     const anySvc = svc as unknown as {
-      pages: Map<string, { page?: FakePage }>;
+      pages: Map<string, { activePage: () => FakePage | undefined }>;
       claimActionPopup: (sid: string, ref: unknown, popup: FakePage, activate: boolean) => void;
     };
     await svc.execute('s1', 'navigate_page', { url: 'https://main.test/' });
@@ -709,7 +709,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     // 关闭活动页触发 resetRef(..., true)：主活动页清空，后台 popup 仍存活（tabCount=1）且保持监听
     send.mockClear();
     pages[0]!.emitClose();
-    expect(ref.page).toBeUndefined();
+    expect(ref.activePage()).toBeUndefined();
     expect(pages[0]!.listenerCount('close')).toBe(0);
     expect(pushedStates(send).at(-1)?.sessions?.find((s) => s.sessionId === 's1')?.tabCount).toBe(1);
     expect(bgPopup.listenerCount('close')).toBe(1);
@@ -811,7 +811,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
       status: string;
       pwBrowser: unknown;
       mcp: unknown;
-      pages: Map<string, { page?: unknown }>;
+      pages: Map<string, { activePage: () => unknown }>;
     };
     anySvc.host = builtinHost;
     anySvc.status = 'running';
@@ -820,12 +820,12 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
 
     // 1) 父会话先读取/占坑 userPage；随后子代理 snapshot 必须零超时转建独立 agent tab 并带入 user.test URL
     await svc.execute('parent-1', 'snapshot', {});
-    expect(anySvc.pages.get('parent-1')?.page).toBe(userPage);
+    expect(anySvc.pages.get('parent-1')?.activePage()).toBe(userPage);
 
     const childSnap = await svc.execute('child-1', 'snapshot', {});
     expect(childSnap.isError).toBeUndefined();
     expect(agentNewTab).toHaveBeenCalledTimes(1);
-    expect(anySvc.pages.get('child-1')?.page).toBe(childAgentPage);
+    expect(anySvc.pages.get('child-1')?.activePage()).toBe(childAgentPage);
     expect(childAgentPage.url()).toBe('https://user.test/');
 
     // 2) 活动投影必须包含 hostSessionId / hostLabel，revealSessionPage 返回 hostSessionId 且不篡改绑定
@@ -843,7 +843,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
       tabId: 'tab-ca',
       hostSessionId: 'parent-1',
     });
-    expect(anySvc.pages.get('child-1')?.page).toBe(childAgentPage);
+    expect(anySvc.pages.get('child-1')?.activePage()).toBe(childAgentPage);
 
     // 3) 若子代理独立认领并绑定共享 userPage 后释放会话，必须通过 appPageOff 摘净 close/crash 监听
     await svc.releaseSession('parent-1');
@@ -852,7 +852,7 @@ describe('browserActivityProjection & BrowserService 多会话投影', () => {
     expect(userPage.listenerCount('crash')).toBe(0);
 
     await svc.execute('child-1', 'snapshot', {});
-    expect(anySvc.pages.get('child-1')?.page).toBe(userPage);
+    expect(anySvc.pages.get('child-1')?.activePage()).toBe(userPage);
     expect(userPage.listenerCount('close')).toBeGreaterThan(0);
     await svc.releaseSession('child-1');
     expect(userPage.listenerCount('close')).toBe(0);

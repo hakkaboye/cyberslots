@@ -52,7 +52,7 @@ import { prevalidateInlineUpload } from "./inlineUploadArgs";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import { isMockToolName } from "./mockRouteSpec";
 import type { PageLedger } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import type { SessionBucket } from "./sessionBucket";
 import {
   GrantMemory,
   decideGate,
@@ -126,7 +126,7 @@ export interface ApprovalDenialDetails {
 export interface BrowserExecuteHost {
   readonly settings: SettingsStore;
   readonly sessionGate: SessionGate;
-  readonly pages: Map<string, PageRef>;
+  readonly pages: Map<string, SessionBucket>;
   readonly uploadExecErrors: WeakSet<object>;
   readonly failedScopes: WeakMap<object, ActionScope>;
   readonly host: BrowserHostLike;
@@ -234,7 +234,7 @@ export type DiagnosticSampler = (
 /** 非 `mock_route` 只读/空控 mock 早退分发回调（由组合根注入，保持 L1-Gate 零 L3 依赖）。 */
 export type EarlyMockDispatcher = (
   tool: string,
-  ref: PageRef | undefined,
+  ref: SessionBucket | undefined,
   args: Record<string, unknown>,
 ) => PageToolResult | undefined;
 
@@ -797,7 +797,7 @@ export class ToolPipeline {
             .catch(() => undefined);
           return sameBuiltinTargetIdentity(liveSnap?.builtinTarget, targetIdentity);
         }
-        const bound = h.pages.get(sessionId)?.page;
+        const bound = h.pages.get(sessionId)?.activePage();
         return bound === page || (bound === undefined && def.name === "mock_route");
       };
 
@@ -872,10 +872,11 @@ export class ToolPipeline {
                   ? await h.inspectContextSnapshot(sessionId, def.name, args)
                   : undefined;
                 if (inspectSnap.page) {
+                  const bucket = h.pages.get(sessionId);
                   const bound =
                     def.name === "code_coverage" && args.action === "stop"
-                      ? (h.pages.get(sessionId)?.coverage?.page ?? h.pages.get(sessionId)?.page)
-                      : h.pages.get(sessionId)?.page;
+                      ? (bucket?.activePageSession()?.coverage?.page ?? bucket?.activePage())
+                      : bucket?.activePage();
                   const builtinMismatch =
                     inspectSnap.builtinTarget !== undefined &&
                     !sameBuiltinTargetIdentity(liveSnap?.builtinTarget, inspectSnap.builtinTarget);
@@ -954,16 +955,20 @@ export class ToolPipeline {
               h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
               if (sessionId) h.setFocusSessionId(sessionId);
 
-              const sessionRef = h.pages.get(sessionId);
+              const sessionBucket = h.pages.get(sessionId);
+              const activePage = sessionBucket?.activePage();
+              const activePs = sessionBucket?.activePageSession();
+              const firstPending = sessionBucket?.livePendingDialogs()[0];
               const targetPage =
                 def.name === "handle_dialog"
-                  ? (sessionRef?.pendingDialog?.page ?? sessionRef?.page)
+                  ? (firstPending?.page ?? activePage)
                   : def.name === "code_coverage" && args.action === "stop"
-                    ? (sessionRef?.coverage?.page ?? sessionRef?.page)
-                    : (retryTarget?.page ?? inspectSnap?.page ?? sessionRef?.page);
+                    ? (activePs?.coverage?.page ?? activePage)
+                    : (retryTarget?.page ?? inspectSnap?.page ?? activePage);
+              const targetPs = targetPage ? sessionBucket?.sessionFor(targetPage) : activePs;
 
               // 统一 pendingDialog 守卫（豁免 dialogSafe、非 DOM 停采/新建与内联 dialogAction）
-              const dialogBlocked = evaluatePendingDialogGuard(sessionRef, targetPage, def.name, args);
+              const dialogBlocked = evaluatePendingDialogGuard(targetPs, targetPage, def.name, args);
               if (dialogBlocked) return dialogBlocked;
 
               if (pendingInlineUpload && !uploadRealPath) {
@@ -1027,7 +1032,7 @@ export class ToolPipeline {
             execution,
           );
           const actionOutcome = execution.outcome;
-          const resultPage = h.pages.get(sessionId)?.page ?? retryTarget?.page ?? inspectSnap?.page;
+          const resultPage = h.pages.get(sessionId)?.activePage() ?? retryTarget?.page ?? inspectSnap?.page;
           const receiptDecision = resolveActionReceiptDecision({
             result,
             pageClosed: Boolean(actionOutcome?.pageClosed),
@@ -1181,7 +1186,7 @@ export class ToolPipeline {
       error = receipt.error;
       if (receipt.ok) ok = true;
       const failedScope = err && typeof err === "object" ? h.failedScopes.get(err as object) : undefined;
-      const errPage = failedScope?.activePage ?? h.pages.get(sessionId)?.page;
+      const errPage = failedScope?.activePage ?? h.pages.get(sessionId)?.activePage();
       const errPageId = errPage ? h.ledger.idOf(errPage) : undefined;
       const dispatchedUnsettled = Boolean(
         execution.barrier &&

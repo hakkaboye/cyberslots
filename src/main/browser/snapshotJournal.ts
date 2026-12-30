@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import type { Page } from "playwright-core";
 
 import { BUDGET } from "./budget";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { UidRegistry } from "./snapshot";
 import type { DomInfoEntry } from "./snapshotWire";
 
@@ -44,9 +44,9 @@ interface JournalSlot {
   revision: number;
 }
 
-const journalByRef = new WeakMap<PageRef, JournalSlot>();
+const journalByRef = new WeakMap<PageRuntimeSession, JournalSlot>();
 
-function ensureSlot(ref: PageRef): JournalSlot {
+function ensureSlot(ref: PageRuntimeSession): JournalSlot {
   let slot = journalByRef.get(ref);
   if (!slot) {
     slot = { captureSeq: 0, revision: 0 };
@@ -55,23 +55,23 @@ function ensureSlot(ref: PageRef): JournalSlot {
   return slot;
 }
 
-export function captureSnapshotSeq(ref: PageRef): number {
+export function captureSnapshotSeq(ref: PageRuntimeSession): number {
   return ensureSlot(ref).captureSeq;
 }
 
 /** 清理快照缓存时递增代次并清除元数据，使任何在途旧快照放弃写回。 */
-export function invalidateSnapshotJournal(ref: PageRef): number {
+export function invalidateSnapshotJournal(ref: PageRuntimeSession): number {
   const slot = ensureSlot(ref);
   slot.captureSeq += 1;
   slot.meta = undefined;
   return slot.captureSeq;
 }
 
-export function getSnapshotMeta(ref: PageRef): SnapshotMeta | undefined {
+export function getSnapshotMeta(ref: PageRuntimeSession): SnapshotMeta | undefined {
   return journalByRef.get(ref)?.meta;
 }
 
-export function getSnapshotOffset(ref: PageRef): number {
+export function getSnapshotOffset(ref: PageRuntimeSession): number {
   return journalByRef.get(ref)?.meta?.offset ?? 0;
 }
 
@@ -98,7 +98,7 @@ export function isDefaultFullSnapshotShape(
 /** 判断先前快照是否允许作为当前 `page`（及可选 `nextLoaderId`）的默认 diff 基线；禁止空 `loaderId` 判同文档。 */
 export function canUseSnapshotAsDiffBaseline(
   meta: SnapshotMeta | undefined,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   nextLoaderId?: string,
 ): boolean {
@@ -152,7 +152,7 @@ export interface StagedSnapshotCommit {
  * 同步原子提交快照：若 `await` 期间发生过缓存失效或另一次提交（`captureSeq !== expectedSeq`），
  * 拒绝覆盖并返回 `false`。
  */
-export function commitSnapshotIfCurrent(ref: PageRef, staged: StagedSnapshotCommit): boolean {
+export function commitSnapshotIfCurrent(ref: PageRuntimeSession, staged: StagedSnapshotCommit): boolean {
   const slot = ensureSlot(ref);
   if (slot.captureSeq !== staged.expectedSeq) {
     return false;

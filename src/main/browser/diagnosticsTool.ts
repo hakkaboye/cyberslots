@@ -18,7 +18,7 @@ import {
   createSafeWriteStream,
   type SavePathDeps,
 } from "./artifactBroker";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 export { GET_ISSUES_TOOL_DEF, MEMORY_SNAPSHOT_TOOL_DEF } from "./toolDefs";
 export {
@@ -134,8 +134,8 @@ export function normalizeInspectorIssue(raw: unknown): CdpIssueEntry {
 }
 
 export async function runGetIssuesTool(
-  getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
-  ref: PageRef,
+  getCdp: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   spillResult?: (tool: string, text: string) => string | Promise<string>,
@@ -202,7 +202,7 @@ export async function runGetIssuesTool(
   return textResult(spillResult ? await spillResult("get_issues", text) : text);
 }
 
-export function disposeIssuesCollector(ref: PageRef): void {
+export function disposeIssuesCollector(ref: PageRuntimeSession): void {
   if (!ref.cdpIssues) return;
   ref.cdpIssues.off();
   ref.cdpIssues = undefined;
@@ -316,9 +316,9 @@ export interface MemorySnapshotOptions {
 }
 
 export async function runMemorySnapshotTool(
-  getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
+  getCdp: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   approvedSavePath?: string,

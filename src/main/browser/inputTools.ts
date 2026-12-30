@@ -19,7 +19,8 @@ import {
 } from "./dragHtml5";
 import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
 import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import type { SessionBucket } from "./sessionBucket";
 import type { ExecutionContext } from "./sessionGate";
 import { textResult, type PageToolResult } from "./toolResult";
 import { isDialogBlockedToolSpec } from "./toolSpec";
@@ -50,29 +51,38 @@ export function isDialogBlockedTool(toolName: string): boolean {
   return isDialogBlockedToolSpec(toolName);
 }
 
-/** 清理桶内残留未处理对话框（关闭页/切换页/会话回收时防止 Chrome 永久挂起）。 */
+/** 清理会话桶或单页会话中残留的未处理对话框（关闭页/切换页/会话回收时防止 Chrome 永久挂起）。 */
 export async function dismissPendingDialog(
-  ref: PageRef,
+  target: SessionBucket | PageRuntimeSession,
   onlyForPage?: Page,
 ): Promise<void> {
-  const pending = ref.pendingDialog;
+  if ("pendingDialogRegistry" in target) {
+    for (const entry of target.livePendingDialogs()) {
+      if (onlyForPage && entry.page !== onlyForPage) continue;
+      target.clearPendingDialog(entry.page, entry.dialog);
+      await entry.dialog.dismiss().catch(() => undefined);
+    }
+    return;
+  }
+  const pending = target.pendingDialog;
   if (!pending) return;
   if (onlyForPage && pending.page !== onlyForPage) return;
-  ref.pendingDialog = undefined;
+  target.pendingDialog = undefined;
+  target.bucket.clearPendingDialog(pending.page, pending.dialog);
   await pending.dialog.dismiss().catch(() => undefined);
 }
 
 export interface InputToolsHost {
   beginActionScope: (
     sessionId: string,
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     kind: ActionKind,
     includeSnapshot: boolean,
   ) => ActionScope;
   scoped: <T>(
     sessionId: string,
-    ref: PageRef,
+    ref: PageRuntimeSession,
     scope: ActionScope,
     execution: ExecutionContext,
     action: () => Promise<T>,
@@ -80,34 +90,34 @@ export interface InputToolsHost {
   ) => Promise<T>;
   outcomeSuffix: (scope: ActionScope) => string;
   maybeAppendSnapshot: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     base: string,
     args: Record<string, unknown>,
   ) => Promise<string>;
   rectByUid: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     uid: number,
   ) => Promise<{ x: number; y: number; width: number; height: number } | undefined>;
-  pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
+  pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
   clickByUid: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     uid: number,
     opts?: { dblClick?: boolean; force?: boolean },
   ) => Promise<string | undefined>;
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   uploadExecErrors: WeakSet<object>;
   awaitDialogSettle?: (sessionId: string) => Promise<void>;
-  refreshPageInfo?: (ref: PageRef, page: Page) => Promise<void>;
+  refreshPageInfo?: (ref: PageRuntimeSession, page: Page) => Promise<void>;
   pageIdOf?: (page: Page) => string | undefined;
-  getPageTitle?: (ref: PageRef, page: Page) => string | undefined;
+  getPageTitle?: (ref: PageRuntimeSession, page: Page) => string | undefined;
 }
 
 async function resolveDragAnchor(
   h: InputToolsHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   opts: { uid?: number; selector?: string; x?: number; y?: number; space?: unknown },
   roleLabel: string,
@@ -160,7 +170,7 @@ async function resolveDragAnchor(
 export async function runDragTool(
   h: InputToolsHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   execution: ExecutionContext,
@@ -281,11 +291,11 @@ export async function runDragTool(
 export async function runHandleDialogTool(
   h: InputToolsHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession | undefined,
   args: Record<string, unknown>,
 ): Promise<PageToolResult> {
-  const pending = ref.pendingDialog;
-  if (!pending) {
+  const pending = ref?.pendingDialog;
+  if (!ref || !pending) {
     return textResult(
       L(
         "当前页面没有待处理的 JavaScript 对话框（alert/confirm/prompt/beforeunload）",
@@ -297,6 +307,7 @@ export async function runHandleDialogTool(
   const action = args.action as "accept" | "dismiss";
   const promptText = typeof args.promptText === "string" ? args.promptText : undefined;
   ref.pendingDialog = undefined;
+  ref.bucket.clearPendingDialog(pending.page, pending.dialog);
   try {
     if (action === "accept") {
       await pending.dialog.accept(promptText);
@@ -350,7 +361,7 @@ function isNonFileInputError(err: unknown): boolean {
 export async function runUploadFileTool(
   h: InputToolsHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   uploadRealPath: string | undefined,
@@ -445,7 +456,7 @@ export async function runUploadFileTool(
 export async function runPressKeyTool(
   h: InputToolsHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   execution: ExecutionContext,

@@ -14,7 +14,8 @@ vi.mock("../log/logger", () => ({
 }));
 
 import { admitSavePath } from "./screenshotTool";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import {
   buildMjpegBuffer,
   disposeAgentRecording,
@@ -37,25 +38,8 @@ class FakeCdp extends EventEmitter {
   detach = vi.fn(async () => {});
 }
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: "https://app.example/demo",
-    pageTitle: "Demo",
-    screenshot: undefined,
-    screenshotAt: 0,
-    sensitiveUids: new Set(),
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: { clear: vi.fn(), getOrAssign: vi.fn(), get: vi.fn(), entries: vi.fn() } as unknown as PageRef["uidRegistry"],
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { pageUrl: "https://app.example/demo", pageTitle: "Demo" }).session;
 }
 
 function makeHost(): ScreencastToolHost {
@@ -454,7 +438,7 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     });
     const page = makePage(cdp);
     const ref = makeRef();
-    ref.origin = "builtin";
+    ref.bucket.origin = "builtin";
     const fakePng = Buffer.from(
       "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DAwMAAAggB/5X+2AAAAABJRU5ErkJggg==",
       "base64",

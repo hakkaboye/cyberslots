@@ -9,7 +9,7 @@
 
 import type { CDPSession } from "playwright-core";
 
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SnapNode, UidFingerprint } from "./snapshot";
 import { parseUidKey, type DomInfoEntry } from "./snapshotWire";
 
@@ -224,7 +224,7 @@ const LIVE_FORM_STATE_FN = `function(){
 
 export async function enrichLiveFormStates(
   cdp: CDPSession,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   roots: readonly SnapNode[],
   includeEmptyValues: boolean,
   budgetMs = DEFAULT_LIVE_STATE_BUDGET_MS,

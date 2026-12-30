@@ -5,31 +5,12 @@ import { clickBrowserUid } from "./browserDomTools";
 import { waitForTextInFrames } from "./frameTools";
 import { isPlainLeftSingleClick, normalizeClickOptions, validateClickButtonArg } from "./inputClickOptions";
 import { normalizeAsciiWhitespace } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { toolDef, validateArgs } from "./policy";
-import { UidRegistry } from "./snapshot";
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-    mockRoutes: [],
-    mockSeq: 0,
-  } as unknown as PageRef;
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession().session;
 }
 
 describe("inputClickOptions & clickBrowserUid guards & waitForTextInFrames", () => {

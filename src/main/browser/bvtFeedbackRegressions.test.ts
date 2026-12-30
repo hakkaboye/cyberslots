@@ -802,20 +802,20 @@ describe("BVT 实测问题单端到端回归（#3 / #4 / #5 / #6 / #7 / #9 / #10
     agentNewTab.mockResolvedValueOnce({ targetId: "target-agent-2", tabId: "tab-agent-2" });
     const createdSecond = await svc.execute("s1", "new_page", { url: "http://localhost:5173/second" });
     expect(createdSecond.isError, textOf(createdSecond)).toBeUndefined();
-    const refS1 = (svc as unknown as { pages: Map<string, { emulation?: { viewport?: unknown } }> }).pages.get("s1")!;
+    const refS1 = (svc as unknown as { pages: Map<string, { activePageSession: () => { emulation?: { viewport?: unknown } } | undefined }> }).pages.get("s1")!;
     const tabsListed = JSON.parse(textOf(await svc.execute("s1", "list_pages", {}))) as Array<{ pageId?: string; tabId: string }>;
     const pAgentId = tabsListed.find((t) => t.tabId === "tab-agent")!.pageId!;
     const pSecondId = tabsListed.find((t) => t.tabId === "tab-agent-2")!.pageId!;
     const sel1 = await svc.execute("s1", "select_page", { pageId: pAgentId });
     expect(sel1.isError).toBeUndefined();
     await svc.execute("s1", "set_viewport", { width: 390, height: 844 });
-    expect(refS1.emulation?.viewport).toEqual({ width: 390, height: 844 });
+    expect(refS1.activePageSession()?.emulation?.viewport).toEqual({ width: 390, height: 844 });
     const sel2 = await svc.execute("s1", "select_page", { pageId: pSecondId });
     expect(sel2.isError).toBeUndefined();
-    expect(refS1.emulation?.viewport).toBeUndefined();
+    expect(refS1.activePageSession()?.emulation?.viewport).toBeUndefined();
     const selBack = await svc.execute("s1", "select_page", { pageId: pAgentId });
     expect(selBack.isError).toBeUndefined();
-    expect(refS1.emulation?.viewport).toEqual({ width: 390, height: 844 });
+    expect(refS1.activePageSession()?.emulation?.viewport).toEqual({ width: 390, height: 844 });
 
     // 6) navigate_page goto 因 did-fail-load 落入 chrome-error:// 时转报结构化 DEGRADED_PAGE；initScript 未置标报 initScriptExecuted=false
     initMarkerSet = false;

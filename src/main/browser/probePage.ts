@@ -23,7 +23,7 @@ import {
 } from "./builtinTargetPlan";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import type { PageLedger } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import type { SessionBucket } from "./sessionBucket";
 import { isSensitiveTarget } from "./policyRedaction";
 import type { BrowserToolDef } from "./toolDefs";
 import { isBlankPage, originKeyOfUrl } from "./snapshotWire";
@@ -33,14 +33,14 @@ export { originKeyOfUrl, SensitiveWriteApprovalRequired };
 /** `BrowserService` 的结构注入面（只列本模块用到的成员）。 */
 export interface ProbePageHost {
   readonly host: BrowserHostLike;
-  readonly pages: Map<string, PageRef>;
+  readonly pages: Map<string, SessionBucket>;
   readonly ledger: PageLedger;
   readonly settings?: { get(): { browserUse: { agentTabs?: boolean } } };
-  refFor(sessionId: string): PageRef;
+  refFor(sessionId: string): SessionBucket;
   context(): { pages(): Page[] };
   syncBuiltinPage(
     sessionId: string,
-    ref: PageRef,
+    ref: SessionBucket,
     targetId: string,
   ): Promise<Page | undefined>;
   /** 可选写屏障：审批探测不得选中仍在旧动作收口的页面。 */
@@ -61,14 +61,14 @@ function planProbeBuiltin(
   toolName?: string,
   args?: Record<string, unknown>,
 ): {
-  ref: PageRef | undefined;
+  ref: SessionBucket | undefined;
   live: Page | undefined;
   legacyUnboundLive: boolean;
   plan: BuiltinTargetPlan;
 } | undefined {
   if (!isBuiltinHost(host.host)) return undefined;
   const ref = host.pages.get(sessionId);
-  const live = livePageOf(ref?.page);
+  const live = livePageOf(ref?.activePage());
   const boundMeta = live ? ref?.builtinPageMeta.get(live) : undefined;
   const agentTabs = host.settings?.get().browserUse.agentTabs ?? true;
   const rawTargets = host.host.agentListTabs(sessionId);
@@ -124,7 +124,7 @@ export async function resolveProbePage(
     return undefined;
   }
   const ref = host.pages.get(sessionId);
-  const live = livePageOf(ref?.page);
+  const live = livePageOf(ref?.activePage());
   if (live) return live;
   try {
     for (const p of host.context().pages()) {
@@ -160,7 +160,7 @@ export async function probeInspectContext(
   try {
     const ref = host.pages.get(sessionId);
     if (toolName === "code_coverage" && args?.action === "stop") {
-      const covPage = livePageOf(ref?.coverage?.page ?? ref?.page);
+      const covPage = livePageOf(ref?.activePageSession()?.coverage?.page ?? ref?.activePage());
       if (!covPage) return { host: "", origin: "", hadPage: false };
       const url = covPage.url();
       let h = "";
@@ -198,7 +198,7 @@ export async function probeInspectContext(
       }
       return { host: "", origin: "", hadPage: false };
     }
-    const page = livePageOf(ref?.page);
+    const page = livePageOf(ref?.activePage());
     if (page) {
       const url = page.url();
       let h = "";
@@ -281,8 +281,9 @@ export async function probeActionSensitive(
   args: Record<string, unknown>,
 ): Promise<boolean> {
   const ref = host.pages.get(sessionId);
+  const activePs = ref?.activePageSession();
   if (def.name === "fill") {
-    if (typeof args.uid === "number" && ref?.sensitiveUids.has(args.uid))
+    if (typeof args.uid === "number" && activePs?.sensitiveUids.has(args.uid))
       return true;
     if (
       typeof args.selector === "string" &&
@@ -295,7 +296,7 @@ export async function probeActionSensitive(
     for (const field of args.fields as Array<Record<string, unknown>>) {
       if (
         typeof field?.uid === "number" &&
-        ref?.sensitiveUids.has(field.uid)
+        activePs?.sensitiveUids.has(field.uid)
       )
         return true;
       if (

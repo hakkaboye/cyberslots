@@ -9,8 +9,10 @@ import { buildOutcomeUnknownResult } from "./actionReceipt";
 import { executeBrowserToolImpl } from "./browserExecuteGate";
 import { errorEnvelopeResult } from "./errorEnvelope";
 import { PageLedger } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { GrantMemory } from "./policy";
+import type { SessionBucket } from "./sessionBucket";
 import { SessionGate } from "./sessionGate";
 import {
   ToolPipeline,
@@ -46,17 +48,13 @@ function fakePage(url = "https://app.example/"): Page {
 
 function makeHost(overrides: Partial<BrowserExecuteHost> = {}): {
   host: BrowserExecuteHost;
-  pages: Map<string, PageRef>;
+  pages: Map<string, SessionBucket>;
   page: Page;
   recordAction: ReturnType<typeof vi.fn>;
 } {
   const page = fakePage();
-  const pages = new Map<string, PageRef>();
-  pages.set("s1", {
-    page,
-    origin: "agent",
-    builtinPageMeta: new Map(),
-  } as unknown as PageRef);
+  const { bucket } = createTestPageSession(page, { origin: "browser" });
+  const pages = new Map<string, SessionBucket>([["s1", bucket]]);
   const ledger = new PageLedger();
   ledger.bind(page, { owner: "s1", origin: "browser", ownsPage: true });
   const recordAction = vi.fn();
@@ -240,7 +238,7 @@ describe("evaluatePendingDialogGuard", () => {
     const page1 = fakePage("https://a.example/");
     const accept = vi.fn(async () => undefined);
     const dismiss = vi.fn(async () => undefined);
-    const ref: { pendingDialog?: PageRef["pendingDialog"] } = {
+    const ref: { pendingDialog?: PageRuntimeSession["pendingDialog"] } = {
       pendingDialog: {
         page: page1,
         dialog: { accept, dismiss } as unknown as Dialog,
@@ -274,12 +272,7 @@ describe("ToolPipeline", () => {
 
   it("串行锁内统一拦截 pendingDialog，豁免内联 dialogAction 透传给 HandlerRegistry", async () => {
     const { host, pages, page } = makeHost();
-    pages.get("s1")!.pendingDialog = {
-      page,
-      dialog: {} as Dialog,
-      type: "beforeunload",
-      openedAt: Date.now(),
-    };
+    pages.get("s1")!.registerPendingDialog(page, { type: () => "beforeunload" } as unknown as Dialog);
     const dispatch = vi.fn(async () => textResult("navigated ok"));
     const pipeline = new ToolPipeline(host, { dispatch });
 
@@ -551,12 +544,11 @@ describe("ToolPipeline", () => {
       const acceptSpy = vi.fn(async () => undefined);
       const dispatchSpy = vi.fn(async () => textResult("should-not-run"));
       const { host: hFind, pages, page } = makeHost();
-      pages.get("s1")!.pendingDialog = {
-        page,
-        dialog: { accept: acceptSpy, dismiss: vi.fn(async () => undefined), type: () => "confirm" } as unknown as Dialog,
-        type: "confirm",
-        openedAt: Date.now(),
-      };
+      pages.get("s1")!.registerPendingDialog(page, {
+        accept: acceptSpy,
+        dismiss: vi.fn(async () => undefined),
+        type: () => "confirm",
+      } as unknown as Dialog);
       const findRes = await new ToolPipeline(hFind, { dispatch: dispatchSpy }).execute("s1", "find", {
         query: "x",
         dialogAction: "accept",

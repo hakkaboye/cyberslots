@@ -55,6 +55,14 @@ export interface PageBindMeta {
   builtin?: PageBuiltinKey;
 }
 
+export interface StaleTombstone {
+  readonly id: string;
+  readonly reason: string;
+  readonly owner?: string;
+  readonly freezeReason?: string;
+  readonly recycledAt: number;
+}
+
 /** stale 文案记录上限：超出丢最旧（只影响错误文案，不影响 id 唯一性）。 */
 const STALE_CAP = 256;
 
@@ -71,7 +79,10 @@ export class PageLedger {
     string,
     { key: PageBuiltinKey; owner?: string; ownsPage: boolean }
   >();
-  private readonly stale = new Map<string, { reason: string; owner?: string }>();
+  private readonly stale = new Map<
+    string,
+    { reason: string; owner?: string; freezeReason?: string; recycledAt: number }
+  >();
 
   /** boot 仅供测试注入；生产走 newPageLedger() 的随机 128-bit（32 hex）。 */
   constructor(boot?: string) {
@@ -245,8 +256,18 @@ export class PageLedger {
     }
   }
 
-  private recordStale(id: string, reason: string, owner?: string): void {
-    this.stale.set(id, { reason, ...(owner !== undefined ? { owner } : {}) });
+  private recordStale(
+    id: string,
+    reason: string,
+    owner?: string,
+    meta?: { freezeReason?: string; recycledAt?: number },
+  ): void {
+    this.stale.set(id, {
+      reason,
+      ...(owner !== undefined ? { owner } : {}),
+      ...(meta?.freezeReason ? { freezeReason: meta.freezeReason } : {}),
+      recycledAt: meta?.recycledAt ?? Date.now(),
+    });
     while (this.stale.size > STALE_CAP) {
       const oldest = this.stale.keys().next().value as string | undefined;
       if (oldest === undefined) break;
@@ -258,7 +279,11 @@ export class PageLedger {
 
   /** 标记失效：保留 byId（归属文案用），摘活页，删 builtin 键（tab 消失后不可再出现）。
    *  dormant 记录也要能最终退休：Page 已销毁时 byId 可能已不存在，不能因此漏清。 */
-  markStale(id: string, reason: string): void {
+  markStale(
+    id: string,
+    reason: string,
+    meta?: { freezeReason?: string; recycledAt?: number },
+  ): void {
     const rec = this.byId.get(id);
     const dormant = this.dormantBuiltin.get(id);
     if (!rec && !dormant) return;
@@ -269,11 +294,40 @@ export class PageLedger {
       const key = PageLedger.builtinKey(builtin);
       if (this.byBuiltin.get(key) === id) this.byBuiltin.delete(key);
     }
-    this.recordStale(id, reason, rec?.owner ?? dormant?.owner);
+    this.recordStale(id, reason, rec?.owner ?? dormant?.owner, meta);
   }
 
   staleReason(id: string): string | undefined {
     return this.stale.get(id)?.reason;
+  }
+
+  /** 读取完整回收墓碑元数据（供 pageStaleText 与 list_pages 暴露 freezeReason / recycledAt）。 */
+  staleMeta(id: string): StaleTombstone | undefined {
+    const entry = this.stale.get(id);
+    if (!entry) return undefined;
+    return {
+      id,
+      reason: entry.reason,
+      ...(entry.owner !== undefined ? { owner: entry.owner } : {}),
+      ...(entry.freezeReason ? { freezeReason: entry.freezeReason } : {}),
+      recycledAt: entry.recycledAt,
+    };
+  }
+
+  /** 列出归属指定会话的最近失效/回收页墓碑（倒序取最新 limit 条）。 */
+  recentTombstonesForOwner(owner: string, limit = 5): StaleTombstone[] {
+    const matched: StaleTombstone[] = [];
+    for (const [id, entry] of this.stale) {
+      if (entry.owner !== owner) continue;
+      matched.push({
+        id,
+        reason: entry.reason,
+        owner: entry.owner,
+        ...(entry.freezeReason ? { freezeReason: entry.freezeReason } : {}),
+        recycledAt: entry.recycledAt,
+      });
+    }
+    return matched.slice(-Math.max(1, limit)).reverse();
   }
 
   /** 失效记录的原归属（含曾休眠 builtin id：只向原会话展示 stale 原因，跨会话仍返 unavailable）。 */

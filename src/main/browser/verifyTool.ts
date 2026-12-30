@@ -16,7 +16,7 @@ import { BUDGET } from "./budget";
 import { resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
 import { probePageEnvironment } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { getPinnedPageViewport } from "./pageRuntime";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
@@ -80,20 +80,20 @@ export interface VerifySourceAttribution {
 
 export interface VerifyToolHost {
   readonly payloadSpill?: PayloadSpiller;
-  cdpSession(ref: PageRef, page: Page): Promise<CDPSession>;
+  cdpSession(ref: PageRuntimeSession, page: Page): Promise<CDPSession>;
   builtinWebBrowser(): WebBrowserService | undefined;
-  builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
+  builtinTabIdForPage(sessionId: string, ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
   readonly pwDebug?: PwDebugCollectorLike;
   setPageViewport(
     sessionId: string,
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
   ): Promise<void>;
-  clearViewportOverride?: (sessionId: string, ref: PageRef, page: Page) => boolean | void | Promise<boolean | void>;
-  isBackgroundAgentPage?: (sessionId: string, ref: PageRef, page: Page) => boolean;
-  applyBuiltinBackgroundViewport?: (sessionId: string, ref: PageRef, page: Page) => void;
-  isUserTab?: (ref: PageRef, page: Page) => boolean;
+  clearViewportOverride?: (sessionId: string, ref: PageRuntimeSession, page: Page) => boolean | void | Promise<boolean | void>;
+  isBackgroundAgentPage?: (sessionId: string, ref: PageRuntimeSession, page: Page) => boolean;
+  applyBuiltinBackgroundViewport?: (sessionId: string, ref: PageRuntimeSession, page: Page) => void;
+  isUserTab?: (ref: PageRuntimeSession, page: Page) => boolean;
   resolveSourceAttribution?: (
     page: Page,
     selector?: string,
@@ -127,7 +127,7 @@ function matchUrlPattern(rawUrl: string, pattern: string): boolean {
 async function readRuntimeErrorsCount(
   host: VerifyToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
 ): Promise<{ consoleErrors: number; networkErrors: number }> {
   try {
@@ -167,7 +167,7 @@ interface DomCheckEvalResult {
 
 async function evaluateUidCheck(
   cdp: CDPSession,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   spec: VerifyCheckSpec,
 ): Promise<DomCheckEvalResult> {
   const uid = spec.uid!;
@@ -425,7 +425,7 @@ async function evaluateSelectorCheckBatch(
 async function runSingleAssertionPass(
   host: VerifyToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   checks: readonly VerifyCheckSpec[],
 ): Promise<VerifyCheckOutcome[]> {
@@ -539,7 +539,7 @@ async function runSingleAssertionPass(
 async function runWithPolling(
   host: VerifyToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   checks: readonly VerifyCheckSpec[],
   timeoutMs: number,
@@ -574,15 +574,15 @@ async function enrichFailedAttribution(
   }
 }
 
-function isUserInteractiveTab(host: VerifyToolHost, ref: PageRef, page: Page): boolean {
+function isUserInteractiveTab(host: VerifyToolHost, ref: PageRuntimeSession, page: Page): boolean {
   if (host.isUserTab?.(ref, page)) return true;
-  if (ref.origin === "builtin" && ref.builtinPageMeta.get(page)?.owner === "user") return true;
+  if (ref.bucket.origin === "builtin" && ref.bucket.builtinPageMeta.get(page)?.owner === "user") return true;
   return false;
 }
 
 async function readVerifyViewportEvidence(
   page: Page,
-  ref: PageRef,
+  ref: PageRuntimeSession,
 ): Promise<{ width: number; height: number; deviceScaleFactor?: number; mobile?: boolean } | undefined> {
   const env = await probePageEnvironment(page);
   const vp = page.viewportSize?.();
@@ -605,7 +605,7 @@ async function readVerifyViewportEvidence(
 export async function runVerifyPageTool(
   host: VerifyToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   opts?: { pageId?: string },
@@ -702,7 +702,7 @@ export async function runVerifyPageTool(
     try {
       if (prevEmulationViewport) {
         await host.setPageViewport(sessionId, ref, page, prevEmulationViewport);
-      } else if (ref.origin === "builtin") {
+      } else if (ref.bucket.origin === "builtin") {
         const handled = await host.clearViewportOverride?.(sessionId, ref, page);
         if (host.isBackgroundAgentPage?.(sessionId, ref, page)) {
           host.applyBuiltinBackgroundViewport?.(sessionId, ref, page);

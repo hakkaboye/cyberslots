@@ -12,7 +12,7 @@ import type { PayloadSpiller } from "./payloadSpill";
 import { BUDGET } from "./budget";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { originKeyOfUrl } from "./snapshotWire";
 import { staleSessionResult, textResult, type PageToolResult } from "./toolResult";
 import { parseStorageType, storageLabel, type BrowserStorageType } from "./storageArgs";
@@ -23,8 +23,8 @@ export { parseStorageType, summarizeStorageArgs, validateStorageArgs } from "./s
 export interface StorageToolHost {
   readonly payloadSpill?: PayloadSpiller;
   builtinWebBrowser(): WebBrowserService | undefined;
-  builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
-  getPageCdp?(ref: PageRef, page: Page): Promise<CDPSession>;
+  builtinTabIdForPage(sessionId: string, ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
+  getPageCdp?(ref: PageRuntimeSession, page: Page): Promise<CDPSession>;
 }
 
 const MAX_IDB_DBS = 20;
@@ -397,7 +397,7 @@ function formatKeyPath(kp: { type?: string; string?: string; array?: string[] } 
 
 async function readIndexedDbViaCdp(
   host: StorageToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   opts: {
     values: boolean;
@@ -618,7 +618,7 @@ async function readIndexedDbViaCdp(
 
 async function readPlaywrightStorage(
   host: StorageToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   storageType: BrowserStorageType,
   values: boolean,
@@ -699,7 +699,7 @@ async function readPlaywrightStorage(
 export async function runStorageTool(
   host: StorageToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   opts?: { expectedOrigin?: string; signal?: AbortSignal; pageId?: string },

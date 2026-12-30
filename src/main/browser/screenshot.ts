@@ -15,7 +15,7 @@ import {
   type CaptureProvenance,
   type CaptureSurfaceLabel,
 } from "../util/captureSurfacePolicy";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { fullPageCaptureGeometry } from "./screenshotProvenance";
 import { BUDGET } from "./budget";
 import { L } from "../i18n";
@@ -144,11 +144,11 @@ function preferShotError(a: unknown, b: unknown): unknown {
 
 /** BrowserService 的截图宿主面。 */
 export interface ScreenshotHost {
-  getPageCdp(ref: PageRef, page: Page): Promise<CDPSession>;
+  getPageCdp(ref: PageRuntimeSession, page: Page): Promise<CDPSession>;
   readImageSize(buffer: Buffer): ImageSize;
   /** 截图/视口等待后，页面是否仍是该桶当前页。 */
-  isCurrent(ref: PageRef, page: Page): boolean;
-  captureDiagnostics?: (ref: PageRef, page: Page) => BuiltinCaptureDiagnostics | undefined;
+  isCurrent(ref: PageRuntimeSession, page: Page): boolean;
+  captureDiagnostics?: (ref: PageRuntimeSession, page: Page) => BuiltinCaptureDiagnostics | undefined;
 }
 
 /** 固定视口 JPEG + 最小化/遮挡时的 fromSurface:false 离屏兜底。 */
@@ -162,7 +162,7 @@ export class BrowserScreenshot {
   ) {}
 
   async captureJpeg(
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ): Promise<string | undefined> {
@@ -186,7 +186,7 @@ export class BrowserScreenshot {
       for (const quality of JPEG_BUDGET_FALLBACK_QUALITIES) {
         if (page.isClosed()) return undefined;
         if (wasCurrent && !this.host.isCurrent(ref, page)) return undefined;
-        if (!wasCurrent && ref.page !== undefined && !ref.appPages.has(page)) return undefined;
+        if (!wasCurrent && ref.bucket.activePage() !== undefined && !ref.bucket.appPages.has(page)) return undefined;
         if (page.url() !== initialUrl) {
           throw new Error(
             L(
@@ -221,7 +221,7 @@ export class BrowserScreenshot {
   }
 
   async captureImage(
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts?: ScreenshotCaptureOptions,
   ): Promise<CapturedImageResult> {
@@ -238,13 +238,14 @@ export class BrowserScreenshot {
       : undefined;
     let resolvedScale = opts?.clip?.scale;
     let resolvedCssSize: ImageSize | undefined;
+    const origin = ref.bucket.origin;
     const cdpPlan = planBrowserCdpCapture({
-      origin: ref.origin,
+      origin,
       requestedFromSurface: opts?.fromSurface,
       preferOffscreen: this.preferOffscreen,
     });
     const forceCdp =
-      ref.origin === "builtin" ||
+      origin === "builtin" ||
       opts?.fullPage === true ||
       opts?.captureBeyondViewport === true ||
       opts?.clip?.scale !== undefined ||
@@ -276,8 +277,8 @@ export class BrowserScreenshot {
       }
     };
     const attemptStartedAt = Date.now();
-    if ((ref.origin !== "builtin" && this.preferOffscreen) || forceCdp) await tryCdp();
-    if (!buf && ref.origin !== "builtin" && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
+    if ((origin !== "builtin" && this.preferOffscreen) || forceCdp) await tryCdp();
+    if (!buf && origin !== "builtin" && !opts?.captureBeyondViewport && opts?.fromSurface === undefined) {
       try {
         buf = await page.screenshot({
           type: format,
@@ -296,7 +297,7 @@ export class BrowserScreenshot {
         bestErr = preferShotError(bestErr, err);
       }
     }
-    if (!buf && (ref.origin === "builtin" || !this.preferOffscreen) && !forceCdp) await tryCdp();
+    if (!buf && (origin === "builtin" || !this.preferOffscreen) && !forceCdp) await tryCdp();
     if (!buf || buf.byteLength === 0) {
       throw bestErr ?? new Error(L("CAPTURE_EMPTY: 截图失败或返回空帧", "CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame"));
     }
@@ -359,8 +360,8 @@ export class BrowserScreenshot {
     };
   }
 
-  private async refreshShotScale(ref: PageRef, page: Page, buf: Buffer): Promise<void> {
-    let nextScale: PageRef["shotScale"];
+  private async refreshShotScale(ref: PageRuntimeSession, page: Page, buf: Buffer): Promise<void> {
+    let nextScale: PageRuntimeSession["shotScale"];
     try {
       const shot = this.host.readImageSize(buf);
       if (shot.width > 0 && shot.height > 0) {
@@ -391,7 +392,7 @@ export class BrowserScreenshot {
   }
 
   private async refreshShotClipMap(
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     shot: ImageSize,
     clip: { x: number; y: number; width: number; height: number } | undefined,
@@ -444,7 +445,7 @@ export class BrowserScreenshot {
 
   /** CDP send 本身无超时参数：离屏截图 6s 自超时。 */
   private async captureOffscreen(
-    ref: PageRef,
+    ref: PageRuntimeSession,
     page: Page,
     opts: ScreenshotCaptureOptions | undefined,
     format: ScreenshotFormat,
@@ -457,8 +458,8 @@ export class BrowserScreenshot {
     scale?: number;
   } | undefined> {
     const useEphemeralCdp =
-      ref.page !== undefined &&
-      ref.page !== page &&
+      ref.bucket.activePage() !== undefined &&
+      ref.bucket.activePage() !== page &&
       typeof (page as { context?: () => { newCDPSession?: (p: Page) => Promise<CDPSession> } }).context === "function" &&
       typeof page.context().newCDPSession === "function";
     const session = useEphemeralCdp
@@ -488,7 +489,7 @@ export class BrowserScreenshot {
         fullPageCssSize = geometry.cssSize;
         beyond = true;
       }
-      const timeoutMs = ref.origin === "builtin" ? 18_000 : 6_000;
+      const timeoutMs = ref.bucket.origin === "builtin" ? 18_000 : 6_000;
       const res = await Promise.race([
         session.send("Page.captureScreenshot", {
           format,
@@ -496,7 +497,7 @@ export class BrowserScreenshot {
           fromSurface,
           ...(clip ? { clip } : {}),
           ...(beyond ? { captureBeyondViewport: true } : {}),
-          ...(opts?.fullPage && ref.origin === "builtin" ? { __csFullPage: true } : {}),
+          ...(opts?.fullPage && ref.bucket.origin === "builtin" ? { __csFullPage: true } : {}),
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(

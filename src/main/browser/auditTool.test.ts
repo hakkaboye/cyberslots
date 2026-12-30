@@ -14,7 +14,7 @@ import {
   type AuditToolHost,
   type RawPageAuditFacts,
 } from "./auditTool";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
 function healthyFacts(overrides?: Partial<RawPageAuditFacts>): RawPageAuditFacts {
   return {
@@ -160,7 +160,7 @@ describe("evaluateAuditFacts 规则引擎", () => {
 
 describe("runAuditPageTool 集成", () => {
   it("拉取页内事实并融合 builtin console/network 运行时错误计数", async () => {
-    const ref = { page: undefined } as unknown as PageRef;
+    const { session: ref } = createTestPageSession();
     const page = {
       evaluate: vi.fn(async () => healthyFacts()),
     } as unknown as Page;
@@ -207,7 +207,7 @@ describe("runAuditPageTool 集成", () => {
     expect(contrastReport.categories.contrast?.violations).toHaveLength(0);
 
     const runWithViewport = async (vpContent: string): Promise<boolean> => {
-      const ref = { page: undefined } as unknown as PageRef;
+      const { session: ref } = createTestPageSession();
       const stubPage = {
         evaluate: vi.fn(async (script: string) => {
           const fakeDoc = {
@@ -328,7 +328,7 @@ describe("runAuditPageTool 集成", () => {
       getAttribute: (k: string) => (k === "id" ? `img-${i}` : null),
     }));
     let capturedFacts: RawPageAuditFacts | undefined;
-    const ref = { page: undefined } as unknown as PageRef;
+    const { session: ref } = createTestPageSession();
     const bigPage = {
       evaluate: vi.fn(async (script: string) => {
         const fakeDoc = {

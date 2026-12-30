@@ -27,13 +27,13 @@ import type {
 } from "./hostTypes";
 import { isBuiltinHost } from "./hostTypes";
 import { pageIdSeq, type PageLedger, type PageRecord } from "./pageIdentity";
-import type { PageRef } from "./pageRef";
+import type { SessionBucket } from "./sessionBucket";
 
 const RECENT_ACTIONS_LIMIT = 5;
 
 export interface BrowserProjectionContext {
   readonly host: BrowserHostLike;
-  readonly pages: ReadonlyMap<string, PageRef>;
+  readonly pages: ReadonlyMap<string, SessionBucket>;
   readonly ledger: PageLedger;
   readonly acting: ActingLedger;
   readonly pendingApprovals: ReadonlyArray<PendingApprovalSnapshot>;
@@ -282,7 +282,7 @@ export class BrowserActivityTracker {
 
   private buildSessionTabs(
     sessionId: string,
-    ref: PageRef | undefined,
+    ref: SessionBucket | undefined,
     liveRecords: ReadonlyArray<PageRecord>,
     builtinHost: BuiltinBrowserHostLike | undefined,
     ledger: PageLedger,
@@ -298,10 +298,12 @@ export class BrowserActivityTracker {
     const tabs: BrowserSessionTabSummary[] = [];
     const seenPages = new Set<object>();
     const seenBuiltinKeys = new Set<string>();
-    const activePage = ref?.page && !safePageClosed(ref.page) ? ref.page : undefined;
+    const rawActive = ref?.activePage();
+    const activePage = rawActive && !safePageClosed(rawActive) ? rawActive : undefined;
 
     for (const rec of liveRecords) {
       const page = rec.page as Page;
+      const ps = ref?.sessionFor(page);
       const isActive = page === activePage;
       const targetMeta = rec.builtin
         ? targetByKey.get(`${rec.builtin.epoch}:${rec.builtin.tabId}`)
@@ -323,10 +325,10 @@ export class BrowserActivityTracker {
       const url =
         safePageUrl(page) ??
         targetMeta?.url ??
-        (isActive ? ref?.pageUrl : undefined);
+        ps?.pageUrl;
       const title =
         nonEmptyTitle(targetMeta?.title) ??
-        (isActive ? nonEmptyTitle(ref?.pageTitle) : undefined) ??
+        nonEmptyTitle(ps?.pageTitle) ??
         this.pageTitles.get(page);
       const tabOwner =
         targetMeta?.owner ??
@@ -354,13 +356,14 @@ export class BrowserActivityTracker {
           ? targetByKey.get(`${fallbackMeta.epoch}:${fallbackMeta.tabId}`)
           : builtinTargets.find((t) => t.active);
         if (fallbackMeta) seenBuiltinKeys.add(`${fallbackMeta.epoch}:${fallbackMeta.tabId}`);
+        const activePs = ref?.sessionFor(activePage);
         const url =
           safePageUrl(activePage) ??
           targetMeta?.url ??
-          ref?.pageUrl;
+          activePs?.pageUrl;
         const title =
           nonEmptyTitle(targetMeta?.title) ??
-          nonEmptyTitle(ref?.pageTitle) ??
+          nonEmptyTitle(activePs?.pageTitle) ??
           this.pageTitles.get(activePage);
         const tabOwner = fallbackMeta?.owner ?? targetMeta?.owner;
 
@@ -445,7 +448,7 @@ export function sessionActivitiesSignature(list: ReadonlyArray<BrowserSessionAct
  */
 export function revealBuiltinSessionPage(
   host: BrowserHostLike,
-  pages: ReadonlyMap<string, PageRef>,
+  pages: ReadonlyMap<string, SessionBucket>,
   ledger: PageLedger,
   sessionId: string,
   expectedPageId?: string,
@@ -459,7 +462,8 @@ export function revealBuiltinSessionPage(
   let targetPageId = expectedPageId?.trim() || undefined;
 
   if (!targetPageId) {
-    const live = ref?.page && !safePageClosed(ref.page) ? ref.page : undefined;
+    const rawLive = ref?.activePage();
+    const live = rawLive && !safePageClosed(rawLive) ? rawLive : undefined;
     if (!live) return { ok: false, reason: "stale" };
     targetPageId = ledger.idOf(live);
   }
@@ -482,7 +486,7 @@ export function revealBuiltinSessionPage(
     rec &&
     rec.origin === "builtin" &&
     rec.owner === sessionId &&
-    rec.page === ref?.page &&
+    rec.page === ref?.activePage() &&
     !safePageClosed(rec.page as Page)
   ) {
     matchedTab = targets.find((t) => t.active) ?? targets[0];

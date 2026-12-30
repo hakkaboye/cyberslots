@@ -8,7 +8,8 @@ import { PwDebugCollector } from "./pwDebugCollector";
 import { isWriteLikeBrowserTool, SessionGate } from "./sessionGate";
 import { textResult } from "./toolResult";
 import type { WebEvidenceProjection } from "../util/evidenceProjection";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
+import type { SessionBucket } from "./sessionBucket";
 import type { BrowserHostLike } from "./hostTypes";
 
 function proj(overrides: Partial<WebEvidenceProjection> = {}): WebEvidenceProjection {
@@ -97,7 +98,7 @@ describe("actionEvidence, actionReceipt & SessionGate", () => {
     const pwDebug = new PwDebugCollector();
     pwDebug.ensureAttached(page);
     const tracker = new ActionEvidenceTracker();
-    const ref = { builtinPageMeta: new Map() } as unknown as PageRef;
+    const { bucket: ref } = createTestPageSession(page);
     const host = { mode: "managed" } as BrowserHostLike;
 
     const handle = tracker.begin("s1", page, ref, host, pwDebug);
@@ -304,7 +305,8 @@ describe("actionEvidence, actionReceipt & SessionGate", () => {
 
     const tracker = new ActionEvidenceTracker();
     const page = { url: () => "https://a.example/" } as unknown as Page;
-    const ref = { builtinPageMeta: new Map([[page, { epoch: 2, tabId: "tab-1" }]]) } as unknown as PageRef;
+    const { bucket: ref } = createTestPageSession(page, { origin: "builtin" });
+    ref.builtinPageMeta.set(page, { epoch: 2, tabId: "tab-1" } as never);
     const hostLike = {
       mode: "builtin",
       agentEvidenceProjection: () => sampleProj,
@@ -381,7 +383,8 @@ describe("actionEvidence, actionReceipt & SessionGate", () => {
     } as unknown as Page;
     const gate = new SessionGate();
     const ledger = new PageLedger();
-    const pages = new Map<string, PageRef>([["s-u", { page, origin: "browser", builtinPageMeta: new Map() } as unknown as PageRef]]);
+    const { bucket: suBucket } = createTestPageSession(page, { origin: "browser" });
+    const pages = new Map<string, SessionBucket>([["s-u", suBucket]]);
     const ac = new AbortController();
     let releaseAction!: () => void;
 

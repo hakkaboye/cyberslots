@@ -187,8 +187,8 @@ describe("BrowserService × ActionOverlay 接线", () => {
     // 删 W3 → 批准后 0 次。W2 的未提交调用由叶子阶段门挡下（actionOverlay.test I16b）。
     const { svc, anySvc, page, cast } = harness();
     installCast(anySvc, cast);
-    const ref = (anySvc.refFor as (sid: string) => Record<string, unknown>).call(svc, "s1");
-    ref.page = page;
+    const ref = (anySvc.refFor as (sid: string) => { origin?: string; setActivePage: (p: unknown) => void }).call(svc, "s1");
+    ref.setActivePage(page);
     ref.origin = "browser";
     anySvc.probeActionSensitive = vi.fn(async () => false);
     (page as unknown as { $eval: unknown }).$eval = async () => ({ type: "password", name: "pwd" });
@@ -263,11 +263,14 @@ describe("BrowserService × ActionOverlay 接线", () => {
     // 可无界挂住（本用例两处断言红）。
     const { svc, anySvc, page } = harness();
     castCtor.calls.length = 0;
-    const ref = (anySvc.refFor as (sid: string) => Record<string, any>).call(svc, "s1");
+    const ref = (anySvc.refFor as (sid: string) => {
+      origin?: string;
+      setActivePage: (p: unknown) => { pageUrl?: string; pageTitle?: string };
+    }).call(svc, "s1");
     ref.origin = "browser";
-    ref.page = page;
-    ref.pageUrl = page.url();
-    ref.pageTitle = "t";
+    const ps = ref.setActivePage(page);
+    ps.pageUrl = page.url();
+    ps.pageTitle = "t";
     anySvc.ensure = vi.fn(async () => undefined);
     const stopCasts = vi.fn(async () => undefined);
     anySvc.stopCasts = stopCasts;
@@ -293,9 +296,9 @@ describe("BrowserService × ActionOverlay 接线", () => {
     };
     expect(deps.overlay.origin).toBe("browser");
     await expect(deps.overlay.uidBox(page, 7)).resolves.toEqual({ x: 1, y: 2, width: 3, height: 4 });
-    expect(rectByUid).toHaveBeenCalledWith(ref, page, 7);
+    expect(rectByUid).toHaveBeenCalledWith(ps, page, 7);
     expect(deps.overlay.point({ x: 1, y: 2 })).toEqual({ x: 5, y: 6 });
-    expect(pointerCoords).toHaveBeenCalledWith(ref, { x: 1, y: 2 });
+    expect(pointerCoords).toHaveBeenCalledWith(ps, { x: 1, y: 2 });
     await handle.stop();
   });
 
@@ -303,8 +306,11 @@ describe("BrowserService × ActionOverlay 接线", () => {
     // 变异点：删 W5 或把 hide 改成 void → 本用例在 hide 未完成时看到 capture/复用，红。
     const { svc, anySvc, page, cast } = harness();
     installCast(anySvc, cast);
-    const ref = (anySvc.refFor as (sid: string) => Record<string, unknown>).call(svc, "s1");
-    ref.page = page;
+    const ref = (anySvc.refFor as (sid: string) => {
+      origin?: string;
+      setActivePage: (p: unknown) => { screenshot?: string; screenshotAt?: number };
+    }).call(svc, "s1");
+    const ps = ref.setActivePage(page);
     ref.origin = "browser";
     anySvc.probeActionSensitive = vi.fn(async () => false);
     const order: string[] = [];
@@ -341,8 +347,8 @@ describe("BrowserService × ActionOverlay 接线", () => {
     expect(fresh.previewImage).toBe("data:image/jpeg;base64,fresh-jpeg");
 
     // 2.5s 复用分支：仍然必须先等 hide 完成（capture 不再调用）。
-    (ref as { screenshot?: string; screenshotAt?: number }).screenshot = "data:image/jpeg;base64,cached";
-    (ref as { screenshotAt?: number }).screenshotAt = Date.now();
+    ps.screenshot = "data:image/jpeg;base64,cached";
+    ps.screenshotAt = Date.now();
     order.length = 0;
     release = deferHide();
     const reusedPending = build();

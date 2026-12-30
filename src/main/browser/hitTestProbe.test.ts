@@ -10,8 +10,8 @@ import {
   runClickAtTool,
   type ClickAtToolHost,
 } from "./hitTestProbe";
-import type { PageRef } from "./pageRef";
-import { UidRegistry } from "./snapshot";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
 describe("hitTestProbe (B-08)", () => {
   it("probePointHit 穿透 Shadow DOM 检查目标选择器并识别遮挡弹窗层", async () => {
@@ -153,24 +153,8 @@ describe("hitTestProbe (B-08)", () => {
       },
     });
     const unreachClick = vi.spyOn(unreachPage.mouse, "click");
-    const makeRef = (p: Page): PageRef => ({
-      page: p,
-      creating: undefined,
-      pageUrl: p.url(),
-      pageTitle: "Form",
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    });
+    const makeRef = (p: Page): PageRuntimeSession =>
+      createTestPageSession(p, { pageUrl: p.url(), pageTitle: "Form" }).session;
     const makeHost = (): ClickAtToolHost => ({
       pageIdOf: () => "tab-hit",
       pointerCoords: (_r, args) => ({ x: Number(args.x ?? 0), y: Number(args.y ?? 0) }),

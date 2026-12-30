@@ -5,8 +5,8 @@ import { join } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { PageRef } from "./pageRef";
-import { UidRegistry } from "./snapshot";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import {
   compareVisualImages,
   runVisualCompareTool,
@@ -34,25 +34,8 @@ function decoded(buffer: Buffer): BitmapImage {
   return { width: raw.width, height: raw.height, bitmap: Buffer.from(raw.bitmap, "base64") };
 }
 
-function ref(page: Page): PageRef {
-  return {
-    page,
-    creating: undefined,
-    pageUrl: page.url(),
-    pageTitle: "visual",
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function ref(page: Page): PageRuntimeSession {
+  return createTestPageSession(page, { pageUrl: page.url(), pageTitle: "visual" }).session;
 }
 
 describe("compareVisualImages", () => {

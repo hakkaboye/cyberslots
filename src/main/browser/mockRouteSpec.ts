@@ -13,9 +13,6 @@ import {
 } from "./argValidation";
 import {
   MOCK_UNMATCHED_POLICIES,
-  type ExpiredPageMockRecord,
-  type MockBlockedRequestRecord,
-  type MockMethodMismatchRecord,
   type MockUnmatchedPolicy,
 } from "./mockSafety";
 
@@ -101,7 +98,10 @@ export interface MockRouteConfig {
 export interface MockRouteEntry {
   id: string;
   page: Page;
+  pageId?: string;
   scope?: "page" | "session";
+  /** 全会话共享单调递增注册序号（来自 SessionBucket.mockRegistry，守确定性 LIFO 排序）。 */
+  createdSeq?: number;
   urlPattern: string;
   /** URL 判定（唯一真源：Playwright 侧 dispatcher 只做「全匹配」谓词，判定都在这里）。 */
   matcher: (url: URL) => boolean;
@@ -119,6 +119,7 @@ export interface MockRouteEntry {
 
 export interface MockRequestHit {
   ruleId: string;
+  pageId?: string;
   method: string;
   url: string;
   ts: number;
@@ -131,23 +132,6 @@ export interface MockPageRuntime {
   target: (url: URL) => boolean;
   handler: (route: Route) => Promise<void>;
   inFlight: number;
-}
-
-export interface MockRouteBucket {
-  page: Page | undefined;
-  mockRoutes?: MockRouteEntry[];
-  mockHits?: MockRequestHit[];
-  nextMockRouteId?: number;
-  mockRuntimes?: Map<Page, MockPageRuntime>;
-  mockResetEpoch?: number;
-  droppedPageMockCount?: number;
-  droppedPageMockIds?: string[];
-  expiredPageMocks?: ExpiredPageMockRecord[];
-  mockUnmatchedPolicy?: MockUnmatchedPolicy;
-  mockUnmatchedPolicyExplicit?: boolean;
-  mockMethodMismatches?: MockMethodMismatchRecord[];
-  mockBlockedRequests?: MockBlockedRequestRecord[];
-  mockUnmatchedPassthroughCount?: number;
 }
 
 export interface ParsedMockRoute {

@@ -17,7 +17,8 @@ import {
 } from "./dataTools";
 import { filterActiveMethodMismatches, isMockRuleActiveOnCurrentPage } from "./mockSafety";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { resolveEffectiveUnmatchedPolicy } from "./sessionBucket";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import type { SaveTargetLike } from "../infra/approvalGate";
 import { writeAtomic, type SavePathDeps } from "./artifactBroker";
@@ -32,7 +33,7 @@ export interface NetworkToolHost {
   readonly payloadSpill: PayloadSpiller;
   readonly pwDebug?: PwDebugCollectorLike;
   builtinWebBrowser(): WebBrowserService | undefined;
-  builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
+  builtinTabIdForPage(sessionId: string, ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
 }
 
 export interface NetworkOriginFilter {
@@ -78,7 +79,7 @@ function parseSourceFilterArg(raw: unknown): SourceFilter | undefined {
 export async function runNetworkTool(
   host: NetworkToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   opts?: NetworkToolOptions,
@@ -254,20 +255,27 @@ export async function runNetworkTool(
       ),
     );
   }
-  const activeOnCurrent = (ref.mockRoutes ?? []).some(
-    (m) => isMockRuleActiveOnCurrentPage(ref, m, page),
+  const bucket = ref.bucket;
+  const allEntries = bucket.allMockEntries();
+  const activeOnCurrent = allEntries.some(
+    (m) => isMockRuleActiveOnCurrentPage(bucket, m, page),
   );
-  const inactiveFromEntries = (ref.mockRoutes ?? []).filter(
+  const inactiveFromEntries = allEntries.filter(
     (m) => m.active === true && m.enabled === true && m.scope !== "session" && m.page !== page,
   ).length;
   const inactivePageMockCount = activeOnCurrent
     ? 0
     : Math.max(inactiveFromEntries, ref.droppedPageMockCount ?? 0);
-  const liveRoutes = (ref.mockRoutes ?? []).filter((m) => m.scope === "session" || !m.page.isClosed());
-  const methodMismatches = filterActiveMethodMismatches(ref.mockMethodMismatches, liveRoutes, ref, page);
+  const liveRoutes = bucket.allMockEntries(page);
+  const methodMismatches = filterActiveMethodMismatches(ref.mockMethodMismatches, liveRoutes, bucket, page);
   const blockedCount = ref.mockBlockedRequests?.length ?? 0;
   const passthroughCount = ref.mockUnmatchedPassthroughCount ?? 0;
-  const blockedPolicy = ref.mockUnmatchedPolicy ?? ref.mockBlockedRequests?.at(-1)?.policy;
+  const runtimeAttached = Boolean(!page.isClosed() && ref.mockRuntime);
+  const effectivePolicy = resolveEffectiveUnmatchedPolicy(bucket, ref);
+  const blockedPolicy =
+    runtimeAttached && effectivePolicy !== "passthrough"
+      ? effectivePolicy
+      : ref.mockBlockedRequests?.at(-1)?.policy;
   const mocksLost = ref.droppedPageMockIds;
   const hasMockDiagnostics =
     activeOnCurrent ||
@@ -325,7 +333,7 @@ export async function runNetworkTool(
 export async function runNetworkErrorsTool(
   host: NetworkToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown> = {},
   opts?: { pageId?: string },

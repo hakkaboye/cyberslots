@@ -14,7 +14,8 @@ vi.mock("../log/logger", () => ({
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { FakePage } from "./__fixtures__/fakePage";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
 
 function baseSnapshot(): Record<string, unknown> {
@@ -69,9 +70,9 @@ function makeHost(options: HostOptions = {}): {
   return { host, snapshotSpy, tabIdSpy, spillSpy };
 }
 
-function pageAndRef(): { page: Page; ref: PageRef } {
+function pageAndRef(): { page: Page; ref: PageRuntimeSession } {
   const page = new FakePage("network") as unknown as Page;
-  return { page, ref: {} as PageRef };
+  return { page, ref: createTestPageSession(page).session };
 }
 
 describe("runNetworkTool 四态出口", () => {
@@ -398,7 +399,8 @@ describe("runNetworkErrorsTool 四态出口", () => {
   it("BVT #4/#13：get_network 默认仅返回当前主帧文档请求（防跨导航伪重复），且当其他页存在失效 scope='page' Mock 时在 evidenceWarnings 告警", async () => {
     const { page, ref } = pageAndRef();
     const otherPage = { isClosed: () => false, url: () => "https://a.example/old-tab" } as unknown as Page;
-    ref.mockRoutes = [
+    const otherPs = ref.bucket.ensurePageSession(otherPage);
+    otherPs.pageMocks = [
       {
         id: "old-tab-mock",
         page: otherPage,

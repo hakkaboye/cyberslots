@@ -23,7 +23,7 @@ import {
 import { settleDomQuiet } from "./domQuiet";
 import { textResult, type PageToolResult } from "./toolResult";
 import { L } from "../i18n";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import {
   PERF_ANALYZE_SECTIONS,
   PERFORMANCE_ANALYZE_INSIGHT_TOOL_DEF,
@@ -95,8 +95,8 @@ export const DEFAULT_TRACE_CATEGORIES = [
 ] as const;
 
 export interface PerformanceToolHost {
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
-  refreshPageInfo: (ref: PageRef, page: Page) => Promise<void>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
+  refreshPageInfo: (ref: PageRuntimeSession, page: Page) => Promise<void>;
   spill?: (tool: string, text: string) => string | Promise<string>;
   builtinTracing?: BuiltinTracingHooks;
 }
@@ -400,7 +400,7 @@ async function writeRawTraceAtomic(
 
 async function stopActiveTraceAndAnalyze(
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   active: ActivePerfTrace,
   opts: {
     approvedSavePath?: string;
@@ -608,7 +608,7 @@ function waitAbortableMs(ms: number, active: ActivePerfTrace): Promise<void> {
 export async function runPerformanceStartTrace(
   host: PerformanceToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   timeout: number,
@@ -671,7 +671,7 @@ export async function runPerformanceStartTrace(
         traceConfig: { includedCategories: categories },
       });
     } catch (cdpErr) {
-      if (ref.origin === "builtin" && host.builtinTracing) {
+      if (ref.bucket.origin === "builtin" && host.builtinTracing) {
         await host.builtinTracing.start(sessionId, categories);
         usedBuiltinTracing = true;
       } else {
@@ -794,7 +794,7 @@ export async function runPerformanceStartTrace(
 
 export async function runPerformanceStopTrace(
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession | undefined,
   args: Record<string, unknown>,
   approvedSavePath?: string,
   defaultSaveDir?: string,
@@ -804,8 +804,8 @@ export async function runPerformanceStopTrace(
   saveIsolatedRoot?: string,
   signal?: AbortSignal,
 ): Promise<PageToolResult> {
-  const active = ref.perfTrace;
-  if (!active) {
+  const active = ref?.perfTrace;
+  if (!ref || !active) {
     return textResult(
       L(
         "当前没有进行中的性能 Trace，请先调用 performance_start_trace",
@@ -849,11 +849,11 @@ export async function runPerformanceStopTrace(
 }
 
 export function runPerformanceAnalyzeInsight(
-  ref: PageRef,
+  ref: PageRuntimeSession | undefined,
   args: Record<string, unknown>,
   spillResult?: (tool: string, text: string) => string,
 ): PageToolResult {
-  const report = ref.lastPerfReport;
+  const report = ref?.lastPerfReport;
   if (!report) {
     return textResult(
       L(
@@ -921,7 +921,7 @@ export function runPerformanceAnalyzeInsight(
   return textResult(spillPerfText("performance_analyze_insight", outText, spillResult));
 }
 
-export async function disposePerfTrace(ref: PageRef): Promise<void> {
+export async function disposePerfTrace(ref: PageRuntimeSession): Promise<void> {
   const active = ref.perfTrace;
   if (!active) return;
   ref.perfTrace = undefined;

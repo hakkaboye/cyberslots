@@ -103,10 +103,9 @@ import { runTrustedTextFill, trySelectCustomDropdown } from "./fillTrusted";
 import { shouldBlockUnmatchedRequest } from "./mockSafety";
 import { runNavOrReloadAction } from "./navProbe";
 import { runNetworkTool, type NetworkToolHost } from "./networkTool";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { payloadDirOf } from "./payloadSpill";
 import { PwDebugCollector } from "./pwDebugCollector";
-import { UidRegistry } from "./snapshot";
 
 function textOf(res: { content: Array<{ type: string; text?: string }> }): string {
   const first = res.content.find((c) => c.type === "text");
@@ -1133,32 +1132,18 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
       cdpSession: async () => cdp as unknown as CDPSession,
       refreshPageInfo: vi.fn(async () => {}),
     };
-    const ref: PageRef = {
-      page: page1,
-      creating: undefined,
+    const { bucket: refBucket, session: ref } = createTestPageSession(page1, {
+      origin: "builtin",
       pageUrl: "https://cov.example/page1",
       pageTitle: "P1",
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "builtin",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-      mockRoutes: [],
-    };
+    });
 
     const startRes = await runCodeCoverageTool(host, ref, page1, { action: "start", css: false }, 5000);
     expect(startRes.isError).toBeUndefined();
 
     expect(await harvestCoverageBeforeSwap(ref, { tabKey: "1:t1" })).toBe(true);
     navPhase = 2;
-    ref.page = page2;
+    refBucket.rebindPageSession(page1, page2);
     const resumed = await resumePendingCoverageIfSameOrigin(host, ref, page2, { tabKey: "1:t1" });
     expect(resumed).toEqual({ resumed: true });
 
@@ -1241,25 +1226,11 @@ describe("BVT Round 3 端到端回归（B-01 ~ B-19）", () => {
     };
     page.emitTestEvent("request", reqPage);
 
-    const ref: PageRef = {
-      page: page as unknown as Page,
-      creating: undefined,
+    const { session: ref } = createTestPageSession(page as unknown as Page, {
+      origin: "browser",
       pageUrl: page.url(),
       pageTitle: "App",
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-      mockRoutes: [],
-    };
+    });
     const toolHost: ConsoleToolHost & NetworkToolHost = {
       payloadSpill: { spillPayloadResult: () => null } as never,
       pwDebug: collector,

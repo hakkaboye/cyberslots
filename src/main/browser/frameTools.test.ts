@@ -14,29 +14,11 @@ import {
   waitForSelectorInFrames,
   withNavEnhancements,
 } from "./frameTools";
-import type { PageRef } from "./pageRef";
-import { UidRegistry } from "./snapshot";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
-function makeRef(page: Page): PageRef {
-  return {
-    page,
-    creating: undefined,
-    pageUrl: page.url(),
-    pageTitle: "Test",
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-    mockRoutes: [],
-  };
+function makeRef(page: Page): PageRuntimeSession {
+  return createTestPageSession(page, { pageUrl: page.url(), pageTitle: "Test" }).session;
 }
 
 describe("frameTools — iframe 穿透 / evaluate_script args / 导航增强（Deliverable 6）", () => {

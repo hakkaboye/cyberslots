@@ -9,25 +9,25 @@ import type { RemoteInputAction } from "@shared/types";
 
 import { log } from "../log/logger";
 import type { ActionKind, ActionScope } from "./actionScope";
-import type { PageRef } from "./pageRef";
+import type { SessionBucket } from "./sessionBucket";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 
 /** BrowserService 的远程输入宿主面。 */
 export interface RemoteInputHost {
   readonly sessionGate: SessionGate;
   ensure(): Promise<unknown>;
-  refFor(sessionId: string): PageRef;
-  sessionPage(sessionId: string, ref: PageRef, mode: "reuse"): Promise<Page>;
+  refFor(sessionId: string): SessionBucket;
+  sessionPage(sessionId: string, ref: SessionBucket, mode: "reuse"): Promise<Page>;
   beginActionScope(
     sessionId: string,
-    ref: PageRef,
+    ref: SessionBucket,
     page: Page,
     kind: ActionKind,
     includeSnapshot: boolean,
   ): ActionScope;
   scoped<T>(
     sessionId: string,
-    ref: PageRef,
+    ref: SessionBucket,
     scope: ActionScope,
     execution: ExecutionContext,
     action: () => Promise<T>,

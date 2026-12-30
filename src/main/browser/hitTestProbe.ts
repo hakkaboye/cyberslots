@@ -24,7 +24,7 @@ import {
   normalizeClickOptions,
 } from "./inputClickOptions";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { ExecutionContext } from "./sessionGate";
 import { textResult, type PageToolResult } from "./toolResult";
 
@@ -253,23 +253,23 @@ function buildClickViewportError(
 
 export interface ClickAtToolHost {
   pageIdOf: (page: Page) => string | undefined;
-  pointerCoords: (ref: PageRef, args: Record<string, unknown>) => { x: number; y: number };
-  beginScope: (ref: PageRef, page: Page, includeSnapshot: boolean) => ActionScope;
+  pointerCoords: (ref: PageRuntimeSession, args: Record<string, unknown>) => { x: number; y: number };
+  beginScope: (ref: PageRuntimeSession, page: Page, includeSnapshot: boolean) => ActionScope;
   scoped: (
-    ref: PageRef,
+    ref: PageRuntimeSession,
     scope: ActionScope,
     execution: ExecutionContext,
     action: () => Promise<string | undefined>,
   ) => Promise<string | undefined>;
   outcomeSuffix: (scope: ActionScope) => string;
   targetTagOf: (page: Page) => string;
-  maybeAppendSnapshot: (ref: PageRef, page: Page, base: string, args: Record<string, unknown>) => Promise<string>;
+  maybeAppendSnapshot: (ref: PageRuntimeSession, page: Page, base: string, args: Record<string, unknown>) => Promise<string>;
 }
 
 /** `click_at` 统一执行：坐标/锚点解析 → 点击前 Shadow-DOM `elementFromPoint` 命中验证 → 点击 → `[hit=...]` 回显。 */
 export async function runClickAtTool(
   h: ClickAtToolHost,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   execution: ExecutionContext,

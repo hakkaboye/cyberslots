@@ -19,27 +19,11 @@ import {
   type CoverageResourceReport,
   type CoverageToolHost,
 } from "./coverageTool";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: "https://cov.example/",
-    pageTitle: "Cov",
-    screenshot: undefined,
-    screenshotAt: 0,
-    sensitiveUids: new Set(),
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: { clear: vi.fn() } as unknown as PageRef["uidRegistry"],
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { pageUrl: "https://cov.example/", pageTitle: "Cov" }).session;
 }
 
 describe("coverageTool 纯函数区间精确归并", () => {
@@ -356,6 +340,7 @@ describe("runCodeCoverageTool CDP 全链路", () => {
       refreshPageInfo: vi.fn(async () => {}),
     };
     const ref = makeRef();
+    const clearSpy = vi.spyOn(ref.uidRegistry, "clear");
     ref.lastSnapshotText = "stale-snap";
     ref.snapPage = page;
     ref.sensitiveUids.add(7);
@@ -367,7 +352,7 @@ describe("runCodeCoverageTool CDP 全链路", () => {
     expect(ref.lastSnapshotText).toBeUndefined();
     expect(ref.snapPage).toBeUndefined();
     expect(ref.sensitiveUids.size).toBe(0);
-    expect(ref.uidRegistry.clear).toHaveBeenCalledTimes(1);
+    expect(clearSpy).toHaveBeenCalledTimes(1);
     for (const forbidden of ["DOM.disable", "CSS.disable", "Debugger.disable", "Profiler.disable"]) {
       expect(sent).not.toContain(forbidden);
     }

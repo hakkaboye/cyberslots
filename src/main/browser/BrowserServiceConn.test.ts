@@ -207,7 +207,7 @@ function setup(
 function internals(svc: BrowserService): {
   pwBrowser?: FakeBrowser;
   connectedPort: number;
-  pages: Map<string, { page?: FakePage; origin?: string }>;
+  pages: Map<string, { activePage: () => FakePage | undefined; origin?: string }>;
   ledger: {
     idOf: (page: object) => string | undefined;
     staleReason: (id: string) => string | undefined;
@@ -466,7 +466,7 @@ describe('断连清场（spec §5.4 teardownMain / 全出口）', () => {
 
     expect(r.isError).toBe(true);
     expect(internals(svc).pwBrowser).toBe(browserBefore);
-    expect(internals(svc).pages.get('s1')?.page).toBe(pages[0]);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(pages[0]);
     expect(internals(svc).ledger.idOf(pages[0]!)).toBe(pageId);
     await svc.stop();
   });
@@ -536,7 +536,7 @@ describe('断连清场（spec §5.4 teardownMain / 全出口）', () => {
 
     expect(svc.getState().status).toBe('off');
     expect(internals(svc).pages.get('s1')?.origin).toBe('app');
-    expect(internals(svc).pages.get('s1')?.page).toBe(appPage);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(appPage);
     expect(internals(svc).cdpApps.size).toBe(1);
     expect(appBrowser.closeCalls).toBe(0);
     expect(internals(svc).broker.pendingCount).toBe(1); // app 审批未被误结算

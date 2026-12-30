@@ -26,7 +26,8 @@ import {
   validateMemorySnapshotArgs,
   type SourceMapV3,
 } from "./diagnosticsTool";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import type { PageToolResult } from "./toolResult";
 
 function jsonOf(res: PageToolResult): Record<string, unknown> {
@@ -34,25 +35,8 @@ function jsonOf(res: PageToolResult): Record<string, unknown> {
   return JSON.parse(first?.type === "text" ? first.text : "{}") as Record<string, unknown>;
 }
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: "https://diag.example/",
-    pageTitle: "Diag",
-    screenshot: undefined,
-    screenshotAt: 0,
-    sensitiveUids: new Set(),
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: { clear: vi.fn() } as unknown as PageRef["uidRegistry"],
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { pageUrl: "https://diag.example/", pageTitle: "Diag" }).session;
 }
 
 const tempDirs: string[] = [];

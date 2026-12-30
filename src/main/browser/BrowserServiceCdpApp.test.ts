@@ -43,6 +43,7 @@ vi.mock('../log/logger', () => ({
 import { chromium } from 'playwright-core';
 
 import { BrowserService } from './BrowserService';
+import type { SessionBucket } from './sessionBucket';
 import { FakePage, fakeCdpSession } from './__fixtures__/fakePage';
 import type { FakeCdp } from './__fixtures__/fakePage';
 
@@ -57,25 +58,7 @@ interface ToolResultWire {
 
 /** 服务内部态（测试探针：会话桶 / CDP 接管连接桶）。 */
 function internals(svc: BrowserService): {
-  pages: Map<
-    string,
-    {
-      page: unknown;
-      origin: string | undefined;
-      appLabel: string | undefined;
-      appPages: Set<unknown>;
-      pageUrl: string | undefined;
-      screenshot: string | undefined;
-      screenshotAt: number;
-      snapPage: unknown;
-      lastSnapshotText: string | undefined;
-      domInfo: unknown;
-      domInfoLoaders: string | undefined;
-      sensitiveUids: Set<number>;
-      builtinPageMeta: Map<unknown, unknown>;
-      uidRegistry: { size: number };
-    }
-  >;
+  pages: Map<string, SessionBucket>;
   cdpApps: Map<
     number,
     {
@@ -243,7 +226,7 @@ describe('attachCdpApp 接管', () => {
     const ref = internals(svc).pages.get('s1');
     expect(ref?.origin).toBe('app');
     expect(ref?.appLabel).toBe('MyApp.exe');
-    expect(ref?.page).toBe(appPage);
+    expect(ref?.activePage()).toBe(appPage);
     expect([...(ref?.appPages ?? [])]).toEqual([appPage]); // 单页应用：桶内仅此一页
     expect(internals(svc).cdpApps.get(9922)).toMatchObject({ sessionId: 's1', pid: 4242 });
     expect(svc.getState().focusSessionId).toBe('s1');
@@ -269,7 +252,7 @@ describe('attachCdpApp 接管', () => {
 
     const ref = internals(svc).pages.get('s1');
     expect(ref?.origin).toBe('app');
-    expect(ref?.page).toBe(main); // 首个 page 保持主 page（活动页）语义
+    expect(ref?.activePage()).toBe(main); // 首个 page 保持主 page（活动页）语义
     expect([...(ref?.appPages ?? [])]).toEqual([main, aux]); // 其余 page 同桶同 origin
 
     const list = await listPages(svc, 's1');
@@ -289,7 +272,7 @@ describe('attachCdpApp 接管', () => {
 
     const ref = internals(svc).pages.get('s1');
     expect([...(ref?.appPages ?? [])]).toEqual([appPage, popup]);
-    expect(ref?.page).toBe(appPage); // 新页不抢活动页
+    expect(ref?.activePage()).toBe(appPage); // 新页不抢活动页
 
     const list = await listPages(svc, 's1');
     const appEntries = list.filter((e) => e.origin === 'app');
@@ -299,7 +282,7 @@ describe('attachCdpApp 接管', () => {
     // 后开的 popup 同样挂了 close 出桶监听
     popup.emitClose();
     expect([...(internals(svc).pages.get('s1')?.appPages ?? [])]).toEqual([appPage]);
-    expect(internals(svc).pages.get('s1')?.page).toBe(appPage);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(appPage);
   });
 
   it('幂等：同端口重复 attach 直接 ok、不重复建连；异端口可并存', async () => {
@@ -407,28 +390,30 @@ describe('attachCdpApp 接管', () => {
     const uid = Number(/uid=(\d+)/.exec(snap)?.[1]);
     expect(uid).toBeGreaterThan(0);
     let ref = internals(svc).pages.get('s1')!;
-    expect(ref.uidRegistry.size).toBeGreaterThan(0);
-    expect(ref.lastSnapshotText).toBeDefined();
-    ref.screenshot = 'data:image/jpeg;base64,OLD';
-    ref.screenshotAt = Date.now();
-    ref.sensitiveUids.add(uid);
+    const oldPs = ref.activePageSession()!;
+    expect(oldPs.uidRegistry.size).toBeGreaterThan(0);
+    expect(oldPs.lastSnapshotText).toBeDefined();
+    oldPs.screenshot = 'data:image/jpeg;base64,OLD';
+    oldPs.screenshotAt = Date.now();
+    oldPs.sensitiveUids.add(uid);
 
     const newAppPage = fakePage('NEWAPP', 'file:///new/index.html');
     connectOverCDP.mockResolvedValueOnce(new FakeAppBrowser(() => [newAppPage]).own(newAppPage));
     expect(await svc.attachCdpApp({ port: 9922, label: 'NewApp', sessionId: 's1' })).toEqual({ ok: true });
 
     ref = internals(svc).pages.get('s1')!;
+    const newPs = ref.activePageSession()!;
     expect(ref.origin).toBe('app');
     expect(oldAppPage.listenerCount('close')).toBe(0); // 换 app 必须摘旧页监听，反复 attach 不累积
     expect([...ref.appPages]).toEqual([newAppPage]); // 旧 appPages 不混入
-    expect(ref.uidRegistry.size).toBe(0);
-    expect(ref.snapPage).toBeUndefined();
-    expect(ref.lastSnapshotText).toBeUndefined();
-    expect(ref.domInfo).toBeUndefined();
-    expect(ref.domInfoLoaders).toBeUndefined();
-    expect(ref.sensitiveUids.size).toBe(0);
-    expect(ref.screenshot).toBeUndefined();
-    expect(ref.screenshotAt).toBe(0);
+    expect(newPs.uidRegistry.size).toBe(0);
+    expect(newPs.snapPage).toBeUndefined();
+    expect(newPs.lastSnapshotText).toBeUndefined();
+    expect(newPs.domInfo).toBeUndefined();
+    expect(newPs.domInfoLoaders).toBeUndefined();
+    expect(newPs.sensitiveUids.size).toBe(0);
+    expect(newPs.screenshot).toBeUndefined();
+    expect(newPs.screenshotAt).toBe(0);
 
     // 旧 uid 不得在 app 页上误解析（backendNodeId 空间按文档独立）。
     const click = await svc.execute('s1', 'click', { uid });
@@ -454,7 +439,7 @@ describe('attachCdpApp 接管', () => {
     expect(res.isError).toBe(true);
     expect(textOf(res)).toContain('不支持 new_page');
     expect(internals(svc).pages.get('s1')?.origin).toBe('app');
-    expect(internals(svc).pages.get('s1')?.page).toBeTruthy();
+    expect(internals(svc).pages.get('s1')?.activePage()).toBeTruthy();
   });
 
   it('app.select-close-reject：app 接管会话 select_page/close_page 明确拒绝，不关应用窗口', async () => {
@@ -487,7 +472,7 @@ describe('CDP 接管生命周期', () => {
     expect(internals(svc).cdpApps.size).toBe(0);
     expect(appBrowser.pageListenerCount()).toBe(0); // context 'page' 监听摘除，不泄漏
     const ref = internals(svc).pages.get('s1');
-    expect(ref?.page).toBeUndefined();
+    expect(ref?.activePage()).toBeUndefined();
     expect(ref?.origin).toBeUndefined();
     expect(ref?.appPages.size).toBe(0); // 全部 app 页清场
     expect(appPage.closeCalls).toBe(0); // 应用窗口不被关闭
@@ -517,7 +502,7 @@ describe('CDP 接管生命周期', () => {
 
     // 新桶产生 UID 后，旧连接的迟到 disconnected 不得清场。
     await svc.execute('s1', 'snapshot', {});
-    const uidSize = internals(svc).pages.get('s1')!.uidRegistry.size;
+    const uidSize = internals(svc).pages.get('s1')!.activePageSession()!.uidRegistry.size;
     expect(uidSize).toBeGreaterThan(0);
 
     oldBrowser.emitDisconnected();
@@ -525,9 +510,9 @@ describe('CDP 接管生命周期', () => {
     expect(internals(svc).cdpApps.get(9922)?.browser).toBe(newBrowser);
     const ref = internals(svc).pages.get('s1')!;
     expect(ref.origin).toBe('app');
-    expect(ref.page).toBe(newPage);
+    expect(ref.activePage()).toBe(newPage);
     expect([...ref.appPages]).toEqual([newPage]);
-    expect(ref.uidRegistry.size).toBe(uidSize);
+    expect(ref.activePageSession()!.uidRegistry.size).toBe(uidSize);
   });
 
   it('app.attach-late-stop：stop 后迟到 attach 不得建桶/注册连接/返回 ok，迟到连接只清理自身', async () => {
@@ -625,7 +610,7 @@ describe('CDP 接管生命周期', () => {
     expect(internals(svc).cdpApps.get(9933)?.browser).toBe(newBrowser);
 
     await svc.execute('s1', 'snapshot', {});
-    const uidSize = internals(svc).pages.get('s1')!.uidRegistry.size;
+    const uidSize = internals(svc).pages.get('s1')!.activePageSession()!.uidRegistry.size;
     expect(uidSize).toBeGreaterThan(0);
 
     oldBrowser.emitDisconnected();
@@ -633,9 +618,9 @@ describe('CDP 接管生命周期', () => {
     expect(internals(svc).cdpApps.get(9933)?.browser).toBe(newBrowser);
     const ref = internals(svc).pages.get('s1')!;
     expect(ref.origin).toBe('app');
-    expect(ref.page).toBe(newPage);
+    expect(ref.activePage()).toBe(newPage);
     expect([...ref.appPages]).toEqual([newPage]);
-    expect(ref.uidRegistry.size).toBe(uidSize); // 新桶的 uid 不被旧连接清掉
+    expect(ref.activePageSession()!.uidRegistry.size).toBe(uidSize); // 新桶的 uid 不被旧连接清掉
   });
 
   it('app.old-popup-after-replace：旧连接迟到 popup 绝不入同会话新桶', async () => {
@@ -660,7 +645,7 @@ describe('CDP 接管生命周期', () => {
     oldBrowser.emitPage(stalePopup);
 
     const ref = internals(svc).pages.get('s1')!;
-    expect(ref.page).toBe(newPage);
+    expect(ref.activePage()).toBe(newPage);
     expect([...ref.appPages]).toEqual([newPage]); // 旧连接 popup 不入新桶
     expect(stalePopup.closeCalls).toBe(0);
   });
@@ -676,25 +661,25 @@ describe('CDP 接管生命周期', () => {
     // 活动页（main）快照 → uid 注册表有内容
     const snap = textOf(await svc.execute('s1', 'snapshot', {}));
     expect(snap).toContain('MAIN-btn');
-    expect(internals(svc).pages.get('s1')?.uidRegistry.size).toBeGreaterThan(0);
+    expect(internals(svc).pages.get('s1')?.activePageSession()?.uidRegistry.size).toBeGreaterThan(0);
 
     // 非活动页关闭：只出桶，活动页/uid/快照底稿不动
     aux.emitClose();
     let ref = internals(svc).pages.get('s1');
     expect([...(ref?.appPages ?? [])]).toEqual([main, pop]);
-    expect(ref?.page).toBe(main);
-    expect(ref?.uidRegistry.size).toBeGreaterThan(0);
+    expect(ref?.activePage()).toBe(main);
+    expect(ref?.activePageSession()?.uidRegistry.size).toBeGreaterThan(0);
     expect(textOf(await svc.execute('s1', 'find', { query: 'MAIN-btn' }))).toContain('MAIN-btn');
 
-    const oldCdp = (ref as unknown as { cdp?: { detachCalls: number } }).cdp;
+    const oldCdp = (ref?.activePageSession() as unknown as { cdp?: { detachCalls: number } } | undefined)?.cdp;
     expect(oldCdp).toBeDefined();
     // 活动页被关：落位桶内剩余页，uid/快照底稿随换页清空，旧 CDP 必须 detach。
     main.emitClose();
     expect(oldCdp!.detachCalls).toBe(1);
     ref = internals(svc).pages.get('s1');
     expect([...(ref?.appPages ?? [])]).toEqual([pop]);
-    expect(ref?.page).toBe(pop);
-    expect(ref?.uidRegistry.size).toBe(0);
+    expect(ref?.activePage()).toBe(pop);
+    expect(ref?.activePageSession()?.uidRegistry.size).toBe(0);
     expect(svc.getState().pageUrl).toBe('file:///myapp/pop.html'); // s1 为焦点桶
     await vi.waitFor(() => expect(svc.getState().pageTitle).toBe('POP-title'));
     const list = await listPages(svc, 's1');
@@ -704,7 +689,7 @@ describe('CDP 接管生命周期', () => {
     // 最后一页被关：整桶重置（语义同单页 —— 下次调用回落受管标签页）
     pop.emitClose();
     ref = internals(svc).pages.get('s1');
-    expect(ref?.page).toBeUndefined();
+    expect(ref?.activePage()).toBeUndefined();
     expect(ref?.origin).toBeUndefined();
     expect(ref?.appPages.size).toBe(0);
   });
@@ -718,7 +703,7 @@ describe('CDP 接管生命周期', () => {
     (svc as unknown as { host: { exitHook?: () => void } }).host.exitHook?.();
     expect(internals(svc).pages.has('s2')).toBe(false); // 受管桶清掉
     expect(internals(svc).pages.get('s1')?.origin).toBe('app'); // app 桶保留
-    expect(internals(svc).pages.get('s1')?.page).toBe(appPage);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(appPage);
     expect(internals(svc).cdpApps.size).toBe(1);
   });
 
@@ -793,7 +778,7 @@ describe('CDP 接管生命周期', () => {
     (main as unknown as { __resolveTitle?: (title: string) => void }).__resolveTitle?.('main-title');
     expect(await pending).toEqual({ ok: true });
     const ref = internals(svc).pages.get('s1');
-    expect(ref?.page).toBe(main);
+    expect(ref?.activePage()).toBe(main);
     expect([...(ref?.appPages ?? [])]).toEqual([main, late]);
   });
 
@@ -839,7 +824,7 @@ describe('CDP 接管生命周期', () => {
     expect((svc as unknown as { sessionGate: { epochOf: (id: string) => number } }).sessionGate.epochOf('s1')).toBe(epoch);
     resolveTitle('new-title');
     expect(await pending).toEqual({ ok: true });
-    expect(internals(svc).pages.get('s1')?.page).toBe(newPage);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(newPage);
     expect(internals(svc).cdpApps.get(9922)).toBeDefined();
   });
 });

@@ -12,7 +12,7 @@ import {
 import type { BrowserActionRecord } from "@shared/types";
 import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { invokePageFn } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { VerifySourceAttribution } from "./verifyTool";
 
 function normalizeAttributionResult(
@@ -47,8 +47,8 @@ export async function resolveDomSourceAttribution(opts: {
   page: Page;
   selector?: string;
   uid?: number;
-  ref?: PageRef;
-  cdpSession?: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  ref?: PageRuntimeSession;
+  cdpSession?: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   root?: string;
 }): Promise<VerifySourceAttribution | undefined> {
   const { page, selector, uid, ref, cdpSession, root } = opts;

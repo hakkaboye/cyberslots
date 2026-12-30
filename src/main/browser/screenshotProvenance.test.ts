@@ -38,7 +38,8 @@ vi.mock("../log/logger", () => ({
 import type { BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { captureAgentTabImpl, type AgentCaptureHost } from "../webbrowser/webAgentCapture";
 import type { WebGroup, WebTab } from "../webbrowser/webBrowserTypes";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { BrowserScreenshot, detectImageFormatFromBuffer } from "./screenshot";
 import { runTakeScreenshotTool, type TakeScreenshotHost } from "./screenshotTool";
 import {
@@ -49,7 +50,6 @@ import {
   isDegradedScreenshotUrl,
   isUniformColorBitmap,
 } from "./screenshotProvenance";
-import { UidRegistry } from "./snapshot";
 import { runVisualCompareTool, type VisualCompareHost } from "./visualCompareTool";
 
 const tmpDirs: string[] = [];
@@ -68,25 +68,8 @@ afterEach(() => {
   }
 });
 
-function makePageRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "builtin",
-    ownsPage: false,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function makePageRef(): PageRuntimeSession {
+  return createTestPageSession(undefined, { origin: "builtin" }).session;
 }
 
 function makeFakeDebugger(
@@ -531,7 +514,7 @@ describe("screenshotTool 与 visualCompareTool 溯源与白帧自动重拍", () 
     const jpegHeader = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
     expect(detectImageFormatFromBuffer(jpegHeader, "png")).toBe("jpeg");
     const ref = makePageRef();
-    ref.origin = "builtin";
+    ref.bucket.origin = "builtin";
     const shotPage = {
       url: () => "https://a.example/",
       isClosed: () => false,

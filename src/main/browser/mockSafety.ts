@@ -7,7 +7,7 @@ import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
-import type { MockRouteBucket, MockRouteEntry } from "./mockRouteSpec";
+import type { MockPageRuntime, MockRouteEntry } from "./mockRouteSpec";
 
 export const MOCK_UNMATCHED_POLICIES = ["passthrough", "block-writes", "block-api"] as const;
 export type MockUnmatchedPolicy = (typeof MOCK_UNMATCHED_POLICIES)[number];
@@ -15,8 +15,23 @@ export type MockUnmatchedPolicy = (typeof MOCK_UNMATCHED_POLICIES)[number];
 export const MOCK_WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 export const MOCK_API_RESOURCE_TYPES = new Set(["xhr", "fetch"]);
 
+/** L0 结构化运行时查表接口（解耦 L0 mockSafety 与 L2 SessionBucket/PageRuntimeSession）。 */
+export interface MockRuntimeLookup {
+  readonly mockRuntime?: MockPageRuntime;
+  readonly page?: Page;
+  readonly pageSessions?: ReadonlyMap<Page, { readonly mockRuntime?: MockPageRuntime }>;
+  hasRuntime?(page: Page): boolean;
+}
+
+function hasRuntimeAttached(lookup: MockRuntimeLookup, page: Page): boolean {
+  if (typeof lookup.hasRuntime === "function") return lookup.hasRuntime(page);
+  if (lookup.pageSessions) return Boolean(lookup.pageSessions.get(page)?.mockRuntime);
+  return Boolean(lookup.mockRuntime && (!lookup.page || lookup.page === page));
+}
+
 export interface MockMethodMismatchRecord {
   ruleId: string;
+  pageId?: string;
   expectedMethod: string;
   actualMethod: string;
   url: string;
@@ -24,6 +39,7 @@ export interface MockMethodMismatchRecord {
 }
 
 export interface MockBlockedRequestRecord {
+  pageId?: string;
   method: string;
   url: string;
   resourceType: string;
@@ -150,7 +166,7 @@ function patternSubsumes(winner: MockRouteEntry, lp: string): boolean {
 
 /** 当前页真实生效判定：登记态、启用态、dispatcher 与页面归属缺一不可。 */
 export function isMockRuleActiveOnCurrentPage(
-  ref: Pick<MockRouteBucket, "mockRuntimes">,
+  lookup: MockRuntimeLookup,
   entry: MockRouteEntry,
   page: Page | undefined,
 ): boolean {
@@ -158,20 +174,20 @@ export function isMockRuleActiveOnCurrentPage(
   const currentPage = entry.scope === "session" || entry.page === page;
   if (!currentPage) return false;
   const runtimePage = entry.scope === "session" ? page : entry.page;
-  return !runtimePage.isClosed() && ref.mockRuntimes?.has(runtimePage) === true;
+  return !runtimePage.isClosed() && hasRuntimeAttached(lookup, runtimePage);
 }
 
 /** 仅保留当前仍活跃（启用且 expectedMethod 未变更、尚未成功命中）的规则对应 method 不符告警。 */
 export function filterActiveMethodMismatches(
   mismatches: readonly MockMethodMismatchRecord[] | undefined,
   entries: readonly MockRouteEntry[] | undefined,
-  ref: Pick<MockRouteBucket, "mockRuntimes">,
+  lookup: MockRuntimeLookup,
   page: Page | undefined,
 ): MockMethodMismatchRecord[] {
   if (!mismatches?.length || !entries?.length) return [];
   const expectedByRule = new Map<string, string | undefined>();
   for (const e of entries) {
-    if (isMockRuleActiveOnCurrentPage(ref, e, page) && e.hitCount === 0) {
+    if (isMockRuleActiveOnCurrentPage(lookup, e, page) && e.hitCount === 0) {
       expectedByRule.set(e.id, e.config.match.method);
     }
   }
@@ -206,7 +222,7 @@ function ruleSubsumes(winner: MockRouteEntry, loser: MockRouteEntry): boolean {
 export function detectShadowedMockRules(
   entries: readonly MockRouteEntry[],
   specificityOf: (entry: MockRouteEntry) => number,
-  ref: Pick<MockRouteBucket, "mockRuntimes">,
+  lookup: MockRuntimeLookup,
   page: Page | undefined,
 ): Map<string, MockShadowWarning> {
   const ordered = entries
@@ -214,10 +230,10 @@ export function detectShadowedMockRules(
       entry,
       priority: entry.config.priority ?? 0,
       specificity: specificityOf(entry),
-      order,
+      order: entry.createdSeq ?? order,
     }))
     .filter((item) =>
-      isMockRuleActiveOnCurrentPage(ref, item.entry, page) &&
+      isMockRuleActiveOnCurrentPage(lookup, item.entry, page) &&
       item.entry.remainingTimes !== 0
     )
     .sort((a, b) => b.priority - a.priority || b.specificity - a.specificity || b.order - a.order);

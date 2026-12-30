@@ -3,28 +3,11 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { runGetCssStylesTool, summarizeCssStylesArgs, validateCssStylesArgs } from "./cssStylesTool";
 import { formatCssStylesOutput } from "./cssStylesTool";
-import type { PageRef } from "./pageRef";
-import { UidRegistry } from "./snapshot";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession().session;
 }
 
 describe("cssStylesTool — validate & summarize", () => {

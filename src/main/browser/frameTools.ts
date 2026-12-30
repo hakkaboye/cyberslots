@@ -45,7 +45,7 @@ import {
   stripTrailingTriviaAndSemis,
   wrapUnserializableReturnJs,
 } from "./pageEval";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 
 export type WaitState = "attached" | "visible" | "hidden" | "detached" | "stable";
 
@@ -947,8 +947,8 @@ function isUidArg(item: unknown): item is { uid: number } {
 
 /** 带参数脚本求值：支持原始值与 `{ uid }` DOM 节点句柄注入，并在 finally 释放所有 objectId。 */
 export async function evaluateWithArgs(
-  getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
-  ref: PageRef,
+  getCdp: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>,
+  ref: PageRuntimeSession,
   page: Page,
   script: string,
   args: readonly unknown[],
@@ -1087,8 +1087,8 @@ export async function evaluateInFrame(
 
 /** `navigate_page` / `reload` 缓存绕过与一次性 initScript 作用域包裹（finally 全量还原）。 */
 export async function withNavEnhancements<T>(
-  getCdp: (ref: PageRef, page: Page) => Promise<CDPSession>,
-  ref: PageRef,
+  getCdp: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>,
+  ref: PageRuntimeSession,
   page: Page,
   opts: {
     ignoreCache?: boolean;
@@ -1140,9 +1140,9 @@ export async function withNavEnhancements<T>(
       })) as { identifier?: string } | undefined;
       scriptId = typeof reg?.identifier === "string" ? reg.identifier : undefined;
       if (persistInitScript) {
-        const meta = ref.builtinPageMeta?.get(page);
+        const meta = ref.bucket.builtinPageMeta?.get(page);
         const key = meta ? `${meta.epoch}:${meta.tabId}` : "page";
-        (ref.tabInitScripts ??= new Map()).set(key, initScript);
+        (ref.bucket.tabInitScripts ??= new Map()).set(key, initScript);
       }
     }
     return await runNav();

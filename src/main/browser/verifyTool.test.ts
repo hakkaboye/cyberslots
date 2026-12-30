@@ -5,8 +5,8 @@ import type { CDPSession, Page } from "playwright-core";
 import { setMainLang } from "../i18n";
 
 import type { BrowserActionRecord } from "@shared/types";
-import { UidRegistry } from "./snapshot";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import {
   runVerifyPageTool,
   summarizeVerifyPageArgs,
@@ -16,25 +16,21 @@ import {
 import { recentVerifyFailureContext, resolveDomSourceAttribution } from "./sourceAttribution";
 import { normalizeSourcePath } from "@shared/domSourceAttribution";
 
-function makeRef(page: Page, owner?: "user" | "agent"): PageRef {
-  const builtinPageMeta = new Map<Page, { tabId: string; targetId: string; owner: "user" | "agent" }>();
+function makeRef(page: Page, owner?: "user" | "agent"): PageRuntimeSession {
+  const { bucket, session } = createTestPageSession(page, { origin: owner ? "builtin" : "browser" });
+  bucket.appPages.add(page);
   if (owner) {
-    builtinPageMeta.set(page, { tabId: "tab-1", targetId: "tgt-1", owner });
+    bucket.builtinPageMeta.set(page, {
+      tabId: "tab-1",
+      targetId: "tgt-1",
+      epoch: 1,
+      owner,
+      active: true,
+      url: page.url(),
+      title: "",
+    });
   }
-  return {
-    origin: owner ? "builtin" : "browser",
-    epoch: 1,
-    page,
-    appPages: new Set([page]),
-    builtinPageMeta,
-    uidRegistry: new UidRegistry(),
-    closing: false,
-    screenshotUrl: undefined,
-    screenshotAt: 0,
-    lastSnapshotText: undefined,
-    snapPage: undefined,
-    isolatedContextOfPage: new Map(),
-  } as unknown as PageRef;
+  return session;
 }
 
 function makeDomBackedPage(html: string, url = "https://example.com/checkout?token=secret"): {

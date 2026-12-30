@@ -55,7 +55,7 @@ interface PermRequest {
 
 /** 服务内部态（测试探针：桶表/锁表/授权记忆）。 */
 function internals(svc: BrowserService): {
-  pages: Map<string, { page: unknown; uidRegistry: { size: number } }>;
+  pages: Map<string, { activePage: () => unknown; setActivePage: (p: unknown) => void }>;
   locks: Map<string, Promise<void>>;
   grants: GrantMemory;
 } {
@@ -213,8 +213,8 @@ describe('每会话独立标签页（PageRef 分桶）', () => {
     await svc.execute('s2', 'navigate_page', { url: 'https://b.example/' });
 
     pages[0]!.emitClose();
-    expect(internals(svc).pages.get('s1')?.page).toBeUndefined();
-    expect(internals(svc).pages.get('s2')?.page).toBe(pages[1]);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBeUndefined();
+    expect(internals(svc).pages.get('s2')?.activePage()).toBe(pages[1]);
 
     // A 的旧 uid 已失效；调用惰性重建新标签页后按引导报错
     const r = await svc.execute('s1', 'click', { uid: uidA });
@@ -222,7 +222,7 @@ describe('每会话独立标签页（PageRef 分桶）', () => {
     expect(textOf(r)).toContain('请先调用 snapshot');
     expect(newPage).toHaveBeenCalledTimes(3);
     // B 的桶完好
-    expect(internals(svc).pages.get('s2')?.page).toBe(pages[1]);
+    expect(internals(svc).pages.get('s2')?.activePage()).toBe(pages[1]);
     expect(pages[1]!.closed).toBe(false);
   });
 
@@ -368,7 +368,7 @@ describe('releaseSession 会话回收', () => {
 
     const clicked = await svc.execute('s1', 'click', { selector: '#open' });
     expect(clicked.isError).toBeUndefined();
-    expect(internals(svc).pages.get('s1')?.page).toBe(popup);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(popup);
 
     await svc.releaseSession('s1');
 
@@ -459,7 +459,7 @@ describe('迟到页面与执行守卫（release/stop 在 await 窗口内发生�
     await vi.waitFor(() => expect(newPage).toHaveBeenCalledTimes(1));
     // bindRefPage 已把迟到页写进桶（viewport 前完成）—— 证明复核点在 viewport 之后。
     await vi.waitFor(() =>
-      expect(internals(svc).pages.get('s1')?.page).toBe(pages[0]),
+      expect(internals(svc).pages.get('s1')?.activePage()).toBe(pages[0]),
     );
     const late = pages[0]!;
 
@@ -518,7 +518,7 @@ describe('迟到页面与执行守卫（release/stop 在 await 窗口内发生�
     const second = await svc.execute('s1', 'new_page', {});
     expect(first.isError).toBeUndefined();
     expect(second.isError).toBeUndefined();
-    expect(internals(svc).pages.get('s1')?.page).toBe(pages[2]);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(pages[2]);
   });
 });
 
@@ -624,18 +624,18 @@ describe('BrowserService.sessionPage("reuse") in managed mode', () => {
       ),
     ).rejects.toThrow(/没有可观测的浏览器页面|No active browser page/);
     await expect(svc.captureNow('s1')).resolves.toBeUndefined();
-    expect(internals(svc).pages.get('s1')?.page).toBeUndefined();
+    expect(internals(svc).pages.get('s1')?.activePage()).toBeUndefined();
     expect(pages).toHaveLength(countBefore);
 
-    // s1 自己建页后即使桶上 ref.page 被临时清空，只要 ledger.liveRecords() 仍有 s1 活页，reuse 应成功复原绑定且不新建页
+    // s1 自己建页后即使桶上活动页指针被临时清空，只要 ledger.liveRecords() 仍有 s1 活页，reuse 应成功复原绑定且不新建页
     await svc.execute('s1', 'navigate_page', { url: 'https://s1.example/' });
-    const s1Page = internals(svc).pages.get('s1')!.page;
+    const s1Page = internals(svc).pages.get('s1')!.activePage();
     expect(s1Page).toBeDefined();
-    (internals(svc).pages.get('s1') as { page?: unknown }).page = undefined;
+    internals(svc).pages.get('s1')!.setActivePage(undefined);
     const callsAfterS1 = newPage.mock.calls.length;
 
     await svc.captureNow('s1');
-    expect(internals(svc).pages.get('s1')?.page).toBe(s1Page);
+    expect(internals(svc).pages.get('s1')?.activePage()).toBe(s1Page);
     expect(newPage).toHaveBeenCalledTimes(callsAfterS1);
   });
 });

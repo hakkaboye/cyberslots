@@ -14,7 +14,7 @@ import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
 import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
@@ -28,7 +28,7 @@ export interface ConsoleToolHost {
   readonly payloadSpill: PayloadSpiller;
   readonly pwDebug?: PwDebugCollectorLike;
   builtinWebBrowser(): WebBrowserService | undefined;
-  builtinTabIdForPage(sessionId: string, ref: PageRef, page: Page): Promise<string | undefined>;
+  builtinTabIdForPage(sessionId: string, ref: PageRuntimeSession, page: Page): Promise<string | undefined>;
 }
 
 export interface ConsoleToolOptions {
@@ -47,7 +47,7 @@ function parseSourceArg(raw: unknown): SourceFilter | undefined {
 export async function runConsoleTool(
   host: ConsoleToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
   opts?: ConsoleToolOptions,
@@ -141,7 +141,7 @@ export async function runConsoleTool(
 export async function runConsoleErrorsTool(
   host: ConsoleToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown> = {},
   opts?: ConsoleToolOptions,
@@ -198,7 +198,7 @@ export async function runConsoleErrorsTool(
 export async function runClearConsoleTool(
   host: ConsoleToolHost,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown> = {},
 ): Promise<PageToolResult> {
@@ -225,7 +225,7 @@ export async function runClearConsoleTool(
 export async function readRecentConsoleSummary(
   host: Pick<ConsoleToolHost, "builtinWebBrowser" | "builtinTabIdForPage" | "pwDebug">,
   sessionId: string,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   limit = 5,
   levelFilter?: "error",
@@ -262,7 +262,7 @@ export async function readRecentConsoleSummary(
 export async function sampleBrowserDiagnostics(
   host: Pick<ConsoleToolHost, "builtinWebBrowser" | "builtinTabIdForPage" | "pwDebug">,
   sessionId: string,
-  ref: PageRef | undefined,
+  ref: PageRuntimeSession | undefined,
   page: Page | undefined,
   limit = 5,
 ): Promise<ErrorEnvelopeDiagnostics | undefined> {

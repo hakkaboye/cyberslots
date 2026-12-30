@@ -11,7 +11,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
 import { parseUidKey, resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { textResult, type PageToolResult } from "./toolResult";
 import {
   MAX_CSS_PAGE_SIZE,
@@ -610,7 +610,7 @@ export function formatCssStylesOutput(args: {
 }
 
 export interface CssStylesToolDeps {
-  cdpSession: (ref: PageRef, page: Page) => Promise<CDPSession>;
+  cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   spillText?: (text: string) => string | Promise<string>;
 }
 
@@ -639,7 +639,7 @@ function formatNodeLabel(desc: {
 
 export async function runGetCssStylesTool(
   deps: CssStylesToolDeps,
-  ref: PageRef,
+  ref: PageRuntimeSession,
   page: Page,
   args: Record<string, unknown>,
 ): Promise<PageToolResult> {

@@ -8,7 +8,8 @@ import type { FsGuardRule } from "@shared/types";
 
 import { setMainLang } from "../i18n";
 
-import type { PageRef } from "./pageRef";
+import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { computeBufferMd5 } from "./screenshotProvenance";
 import {
   admitSavePath,
@@ -18,27 +19,8 @@ import {
   validateTakeScreenshotArgs,
   type TakeScreenshotHost,
 } from "./screenshotTool";
-import { UidRegistry } from "./snapshot";
-
-function makeRef(): PageRef {
-  return {
-    page: undefined,
-    creating: undefined,
-    pageUrl: undefined,
-    pageTitle: undefined,
-    screenshot: undefined,
-    screenshotAt: 0,
-    origin: "browser",
-    ownsPage: true,
-    appLabel: undefined,
-    appConnId: undefined,
-    appPages: new Set(),
-    builtinPageMeta: new Map(),
-    uidRegistry: new UidRegistry(),
-    snapPage: undefined,
-    lastSnapshotText: undefined,
-    sensitiveUids: new Set(),
-  };
+function makeRef(): PageRuntimeSession {
+  return createTestPageSession().session;
 }
 
 const dirs: string[] = [];
@@ -241,7 +223,7 @@ describe("screenshotTool — execution", () => {
       url: () => "https://spa.example/ui/",
       evaluate: async () => ({ pageVisible: false, readyState: "complete", innerWidth: 0, innerHeight: 0, devicePixelRatio: 1 }),
     } as unknown as Page;
-    ref.builtinPageMeta.set(page, {
+    ref.bucket.builtinPageMeta.set(page, {
       tabId: "tab-agent",
       targetId: "target-vue-spa",
       epoch: 1,

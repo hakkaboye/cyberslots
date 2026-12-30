@@ -15,8 +15,8 @@ import {
   SnapshotTargetStaleError,
   type BrowserDomHost,
 } from "./browserDomTools";
-import type { PageRef } from "./pageRef";
-import { UidRegistry, type SnapNode } from "./snapshot";
+import { createTestPageSession } from "./pageSessionTestHelpers";
+import type { SnapNode } from "./snapshot";
 import { enrichLiveFormStates, verifyResolvedNodeFingerprint } from "./snapshotStateEnrich";
 
 const STUBBED_GLOBALS = ["HTMLInputElement", "HTMLTextAreaElement", "InputEvent", "Event"] as const;
@@ -175,28 +175,11 @@ describe("Snapshot v2 & includeSnapshot='diff'", () => {
         ref.pageTitle = "App";
       },
     };
-    const ref: PageRef = {
-      page: undefined,
-      creating: undefined,
-      pageUrl: undefined,
-      pageTitle: undefined,
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    };
     const page = {
       url: () => "https://a.example/",
       evaluate: async () => ({ w: 800, h: 600 }),
     } as unknown as Page;
+    const { session: ref } = createTestPageSession(page);
 
     const snap1 = await buildBrowserSnapshot(host, ref, page, { boxes: true });
     expect(cdpMethods).not.toContain("DOM.getDocument");
@@ -264,25 +247,8 @@ describe("Snapshot v2 & includeSnapshot='diff'", () => {
         r.pageTitle = "新增日程";
       },
     };
-    const ref: PageRef = {
-      page: undefined,
-      creating: undefined,
-      pageUrl: undefined,
-      pageTitle: undefined,
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    };
     const page = { url: () => "https://cal.example/new" } as unknown as Page;
+    const { session: ref } = createTestPageSession(page);
 
     // 1) 默认 40KB 预算截断：输出带 # lines: 0-N/651 (nextOffset=N)，且 lastSnapshotFullText 包含第 649 项
     const defaultSnap = await buildBrowserSnapshot(host, ref, page, {});
@@ -345,24 +311,7 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
     ).toEqual({ ok: true });
 
     // 3) FrameTree 缺少 loaderId 时，resolveUidObjectId 必须抛 SNAPSHOT_STALE 且不调用 DOM.resolveNode
-    const ref: PageRef = {
-      page: undefined,
-      creating: undefined,
-      pageUrl: undefined,
-      pageTitle: undefined,
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    };
+    const { session: ref } = createTestPageSession();
     const uid = ref.uidRegistry.getOrAssign("L1_99");
     let resolveCalled = false;
     const brokenTreeCdp = {
@@ -377,24 +326,7 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
   });
 
   it("Minor #3：enrichLiveFormStates 超时后禁止迟到 CDP 回调发起 callFunctionOn 或修改节点值，且仍释放 objectId", async () => {
-    const ref: PageRef = {
-      page: undefined,
-      creating: undefined,
-      pageUrl: undefined,
-      pageTitle: undefined,
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    };
+    const { session: ref } = createTestPageSession();
     const key1 = "L1_10";
     const key2 = "L1_11";
     ref.uidRegistry.getOrAssign(key1);
@@ -448,24 +380,8 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
   });
 
   it("rectBrowserByUid 向上抛出 SnapshotTargetStaleError 而不再静默吞成 undefined", async () => {
-    const ref: PageRef = {
-      page: undefined,
-      creating: undefined,
-      pageUrl: "https://a.example/",
-      pageTitle: "A",
-      screenshot: undefined,
-      screenshotAt: 0,
-      origin: "browser",
-      ownsPage: true,
-      appLabel: undefined,
-      appConnId: undefined,
-      appPages: new Set(),
-      builtinPageMeta: new Map(),
-      uidRegistry: new UidRegistry(),
-      snapPage: undefined,
-      lastSnapshotText: undefined,
-      sensitiveUids: new Set(),
-    };
+    const page = { url: () => "https://a.example/" } as unknown as Page;
+    const { session: ref } = createTestPageSession(page, { pageUrl: "https://a.example/", pageTitle: "A" });
     const uid = ref.uidRegistry.getOrAssign("L-old_77");
     const cdp = {
       send: vi.fn(async (method: string) => {
@@ -475,7 +391,6 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
         return {};
       }),
     } as unknown as CDPSession;
-    const page = { url: () => "https://a.example/" } as unknown as Page;
 
     await expect(
       rectBrowserByUid({ getPageCdp: async () => cdp }, ref, page, uid),

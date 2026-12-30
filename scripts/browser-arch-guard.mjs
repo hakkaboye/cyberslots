@@ -77,6 +77,8 @@ const POLICY_GATE_FILES = new Set([...PURE_POLICY_FILES, ...PIPELINE_GATE_FILES]
 /** ToolPipeline 允许依赖的 L2 会话/锁/身份/只读上传准入基础设施（其余所有 browser 文件默认视作 L3 禁止依赖）。 */
 const PIPELINE_ALLOWED_L2_FILES = new Set([
   'src/main/browser/sessionGate.ts',
+  'src/main/browser/sessionBucket.ts',
+  'src/main/browser/pageRuntimeSession.ts',
   'src/main/browser/actionScope.ts',
   'src/main/browser/builtinTargetPlan.ts',
   'src/main/browser/hostTypes.ts',

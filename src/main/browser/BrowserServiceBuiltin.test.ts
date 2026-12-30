@@ -1172,8 +1172,8 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     (agent as unknown as { evaluate: unknown }).evaluate = () => ({ title: 'Preview', url: 'https://preview.example/', tree: [] });
     const snap = await svc.execute('s1', 'snapshot', {});
     expect(snap.isError).toBeUndefined();
-    const activeRef = (svc as unknown as { pages: Map<string, { page?: unknown }> }).pages.get('s1');
-    expect(activeRef?.page).toBe(agent);
+    const activeRef = (svc as unknown as { pages: Map<string, { activePage: () => unknown }> }).pages.get('s1');
+    expect(activeRef?.activePage()).toBe(agent);
   });
 
   it('侧栏展开时 snapshot 自动绑定活动 user tab；用户手动切到另一 tab 后重新规划不操作后台旧页', async () => {
@@ -1190,13 +1190,13 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
 
     const s1 = await svc.execute('s1', 'snapshot', {});
     expect(s1.isError).toBeUndefined();
-    expect((svc as unknown as { pages: Map<string, { page?: unknown }> }).pages.get('s1')?.page).toBe(u1);
+    expect((svc as unknown as { pages: Map<string, { activePage: () => unknown }> }).pages.get('s1')?.activePage()).toBe(u1);
 
     // 用户切到 tab-u2：tab-u1 被移出活动用户 tab，自动绑定应重规划到 u2
     activeUser = 'u2';
     const s2 = await svc.execute('s1', 'snapshot', {});
     expect(s2.isError).toBeUndefined();
-    expect((svc as unknown as { pages: Map<string, { page?: unknown }> }).pages.get('s1')?.page).toBe(u2);
+    expect((svc as unknown as { pages: Map<string, { activePage: () => unknown }> }).pages.get('s1')?.activePage()).toBe(u2);
   });
 
   it('verify_page(matrix) 从用户非空白页分流到 1920x1080 agent tab，单次 verify 返回 viewport 证据', async () => {
@@ -1226,7 +1226,7 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
       matrix: [{ width: 390, height: 844 }],
     });
     expect(matrixRes.isError).toBeUndefined();
-    expect((svc as unknown as { pages: Map<string, { page?: unknown }> }).pages.get('s1')?.page).toBe(agent);
+    expect((svc as unknown as { pages: Map<string, { activePage: () => unknown }> }).pages.get('s1')?.activePage()).toBe(agent);
 
     const singleRes = await svc.execute('s1', 'verify_page', {
       timeoutMs: 0,
@@ -1345,24 +1345,24 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
 
     const closed = await svc.execute('s1', 'close_page', { pageId: agentPid });
     expect(closed.isError).toBeUndefined();
-    const refAfter = (svc as unknown as { pages: Map<string, { page?: unknown }> }).pages.get('s1');
-    expect(refAfter?.page).toBeUndefined();
+    const refAfter = (svc as unknown as { pages: Map<string, { activePage: () => unknown }> }).pages.get('s1');
+    expect(refAfter?.activePage()).toBeUndefined();
 
     // 1) close_page 后立即调 click：必须新建 agent2，绝不点击旁观的 user tab
     const clickAfterClose = await svc.execute('s1', 'click', { selector: '#submit' });
     expect(clickAfterClose.isError).toBeUndefined();
     expect(user.clickCalls).toHaveLength(0);
     expect(agent2.clickCalls).toHaveLength(1);
-    expect(refAfter?.page).toBe(agent2);
+    expect(refAfter?.activePage()).toBe(agent2);
 
     // 2) turnEnded 回收全部 agent tabs 后，下一回合直接调 click：同样必须新建 agent3，绝不误点 user tab
     svc.turnEnded('s1');
-    expect(refAfter?.page).toBeUndefined();
+    expect(refAfter?.activePage()).toBeUndefined();
     const clickAfterTurn = await svc.execute('s1', 'click', { selector: '#after-turn' });
     expect(clickAfterTurn.isError).toBeUndefined();
     expect(user.clickCalls).toHaveLength(0);
     expect(agent3.clickCalls).toHaveLength(1);
-    expect(refAfter?.page).toBe(agent3);
+    expect(refAfter?.activePage()).toBe(agent3);
   });
 
   it('Windows 反馈 #1：close_page/单页 close 保留 scope:"session" Mock；休眠 pageId 经 turnEnded 报明确 stale 原因（跨会话仍不可用）；无活动页 reload 不再静默开 about:blank', async () => {
@@ -1525,10 +1525,10 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     await svc.execute('s1', 'navigate_page', { url: 'https://app.example/one' });
     await svc.execute('s1', 'set_viewport', { width: 390, height: 844 });
     const ref = (svc as unknown as { refFor: (id: string) => {
-      page?: FakePage;
+      activePage: () => FakePage | undefined;
+      activePageSession: () => { emulation?: unknown } | undefined;
       builtinTabViewports?: Map<string, unknown>;
       userTabExplicit?: boolean;
-      emulation?: unknown;
       pageTitle?: string;
     } }).refFor('s1');
     expect(ref.builtinTabViewports?.has('1:tab-a1')).toBe(true);
@@ -1541,7 +1541,7 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     // 新 Page agent2 接替同一 tab-a1 → 必须重放保留的 390x844 钉住视口
     tabs[0] = { ...tabs[0]!, targetId: agent2.targetId, url: agent2.currentUrl };
     await svc.execute('s1', 'snapshot', {});
-    expect(ref.page).toBe(agent2);
+    expect(ref.activePage()).toBe(agent2);
     expect(agentSetBackgroundViewport).toHaveBeenCalledWith(
       's1',
       'tab-a1',
@@ -1559,10 +1559,11 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     expect(clrMetricCalls).toHaveLength(1);
     agentClearBackgroundViewport.mockReset();
 
-    // 3) turnEnded 清 ref.page 后 closeAgentTabs 关闭唯一 agent tab：onPageGone 必须清理 builtinTabViewports 桶与 emulation 状态
+    // 3) turnEnded 清活动页指针后 closeAgentTabs 关闭唯一 agent tab：onPageGone 必须清理 builtinTabViewports 桶与 emulation 状态
     await svc.execute('s1', 'set_viewport', { width: 412, height: 915 });
     await svc.execute('s1', 'emulate', { colorScheme: 'dark' });
-    expect(ref.emulation).toBeDefined();
+    const agent2Ps = ref.activePageSession()!;
+    expect(agent2Ps.emulation).toBeDefined();
     tabs.splice(0, 1); // 移除 tab-a1
     closeAgentTabs.mockImplementationOnce(() => {
       void agent2.close();
@@ -1570,7 +1571,7 @@ describe('内置浏览器 1920x1080 默认视口与目标分流（B1/B2/B3）', 
     svc.turnEnded('s1');
     await Promise.resolve();
     expect(ref.builtinTabViewports?.has('1:tab-a1')).toBe(false);
-    expect(ref.emulation).toBeUndefined();
+    expect(agent2Ps.emulation).toBeUndefined();
 
     // 4) 显式 select_page 选中 user tab 后跨进程换代：userTabExplicit 保持 true
     const listedUser = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ pageId: string; owner: string }>;

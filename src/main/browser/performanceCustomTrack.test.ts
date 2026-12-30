@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { parseCustomTracks, resolveMainThreadForTrace, sliceCustomTrackReport } from "./performanceCustomTrack";
 import { analyzeTraceEvents, type TraceEventRaw } from "./performanceTraceParse";
 import { PERF_ANALYZE_SECTIONS, runPerformanceAnalyzeInsight, validatePerfAnalyzeArgs } from "./performanceTool";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 
 describe("performanceCustomTrack & TracingStartedInBrowser disambiguation", () => {
   it("disambiguates duplicate frame records in TracingStartedInBrowser matching CrRendererMain", () => {
@@ -129,8 +129,10 @@ describe("performanceCustomTrack & TracingStartedInBrowser disambiguation", () =
     const report = analyzeTraceEvents(events, {}, "https://app.example/", 50);
     expect(PERF_ANALYZE_SECTIONS).toContain("custom-track");
     expect(validatePerfAnalyzeArgs({ section: "custom-track", trackName: "Data", offset: 0 })).toBeUndefined();
+    const { session: perfRef } = createTestPageSession();
+    perfRef.lastPerfReport = report;
     const res = runPerformanceAnalyzeInsight(
-      { lastPerfReport: report } as PageRef,
+      perfRef,
       { section: "custom-track", trackName: "Data", limit: 10 },
     );
     const firstItem = res.content[0];

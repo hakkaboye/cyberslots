@@ -3,7 +3,7 @@ import type { CDPSession, Frame, Page } from "playwright-core";
 
 import { fillBrowserSelector, fillBrowserUid } from "./browserDomTools";
 import { FakePage } from "./__fixtures__/fakePage";
-import type { PageRef } from "./pageRef";
+import { createTestPageSession } from "./pageSessionTestHelpers";
 import { trySelectCustomDropdown } from "./fillTrusted";
 
 type FakeEl = Record<string, any>;
@@ -265,28 +265,7 @@ describe("fillTrusted LOC-04/07", () => {
   it("UID 特殊填值探针后子帧消失或几何缺失，必须失败关闭且零点击", async () => {
     for (const mode of ["missing-frame", "missing-owner", "missing-box"] as const) {
       const key = "child@child_1";
-      const ref = {
-        page: undefined,
-        creating: undefined,
-        pageUrl: "https://main.example/",
-        pageTitle: "Main",
-        screenshot: undefined,
-        screenshotAt: 0,
-        sensitiveUids: new Set(),
-        origin: "browser",
-        ownsPage: true,
-        appLabel: undefined,
-        appConnId: undefined,
-        appPages: new Set(),
-        builtinPageMeta: new Map(),
-        uidRegistry: {
-          getOrAssign: () => 1,
-          resolve: () => key,
-          fingerprintOf: () => undefined,
-        },
-        snapPage: undefined,
-        lastSnapshotText: undefined,
-      } as unknown as PageRef;
+      const { session: ref } = createTestPageSession(undefined, { pageUrl: "https://main.example/", pageTitle: "Main" });
       const uid = ref.uidRegistry.getOrAssign(key);
       let frameCalls = 0;
       const cdp = {
