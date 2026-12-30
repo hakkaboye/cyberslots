@@ -94,7 +94,7 @@ export interface ScreencastToolHost {
 export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
   name: "screencast_start",
   tier: "write",
-  description: "Start recording buffered page frames until screencast_stop.",
+  description: "Start recording page frames.",
   inputSchema: {
     type: "object",
     properties: {
@@ -102,7 +102,6 @@ export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
       format: {
         type: "string",
         enum: ["html", "mjpeg", "mp4", "webm", "frames", "png"],
-        description: "Default 'html'.",
       },
       filePath: { type: "string" },
       maxWidth: { type: "integer", minimum: 160, maximum: 3840 },
@@ -117,8 +116,7 @@ export const SCREENCAST_START_TOOL_DEF: BrowserToolDef = {
 export const SCREENCAST_STOP_TOOL_DEF: BrowserToolDef = {
   name: "screencast_stop",
   tier: "write",
-  description:
-    "Stop recording and export frames/video/replay (returns firstFramePath, lastFramePath, sampleFramePath).",
+  description: "Stop recording and export replay/video/frames.",
   inputSchema: {
     type: "object",
     properties: {

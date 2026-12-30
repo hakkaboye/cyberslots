@@ -128,8 +128,7 @@ export interface CoverageToolHost {
 export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
   name: "code_coverage",
   tier: "inspect",
-  description:
-    "JS/CSS byte coverage (not line/branch coverage) via CDP; snapshot/start/stop.",
+  description: "JS/CSS byte coverage via CDP (snapshot/start/stop).",
   inputSchema: {
     type: "object",
     properties: {
@@ -138,24 +137,15 @@ export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
         type: "string",
         enum: ["snapshot", "start", "stop"],
       },
-      js: { type: "boolean", description: "Track JS (default true)." },
-      css: { type: "boolean", description: "Track CSS (default true)." },
+      js: { type: "boolean" },
+      css: { type: "boolean" },
       reload: { type: "boolean" },
-      callCount: {
-        type: "boolean",
-        description: "Include JS call counts (default false).",
-      },
-      limit: {
-        type: "integer",
-        minimum: 1,
-        maximum: 100,
-        description: "Max entries sorted by unusedBytes desc (default 30).",
-      },
+      callCount: { type: "boolean" },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
       exclude: {
         type: "array",
         maxItems: 20,
         items: { type: "string", maxLength: 200 },
-        description: "Exclude URL substrings.",
       },
     },
   },

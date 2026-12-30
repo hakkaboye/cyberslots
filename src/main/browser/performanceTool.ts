@@ -82,8 +82,7 @@ export interface PerformanceToolHost {
 export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
   name: "performance_start_trace",
   tier: "write",
-  description:
-    "Start performance tracing + Core Web Vitals; reload=cold load, autoStop=auto-finish.",
+  description: "Start perf trace + CWV.",
   inputSchema: {
     type: "object",
     properties: {
@@ -107,15 +106,11 @@ export const PERFORMANCE_START_TRACE_TOOL_DEF: BrowserToolDef = {
 export const PERFORMANCE_STOP_TRACE_TOOL_DEF: BrowserToolDef = {
   name: "performance_stop_trace",
   tier: "write",
-  description:
-    "Stop trace and parse CWV/Long Tasks/Layout Shifts/Main Thread; optional raw JSON.",
+  description: "Stop trace and parse CWV/bottlenecks.",
   inputSchema: {
     type: "object",
     properties: {
-      filePath: {
-        type: "string",
-        description: "Authorized raw trace JSON path.",
-      },
+      filePath: { type: "string" },
       saveRawTrace: {
         type: "boolean",
       },

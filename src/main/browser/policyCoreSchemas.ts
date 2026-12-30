@@ -31,12 +31,10 @@ export const INCLUDE_SNAPSHOT_PROP = {
     { type: "boolean" },
     { type: "string", enum: ["diff"] },
   ],
-  description: "Snapshot: true|'diff'|false.",
 } as const;
 
 export const INCLUDE_PREVIOUS_DOCUMENT_PROP = {
   type: "boolean",
-  description: "Include prior doc.",
 } as const;
 
 /** pageId 守卫可选参数（非切页工具共用：传入则与当前活动页比对，防跨页串台）。 */
@@ -47,7 +45,6 @@ export const PAGE_ID_GUARD_PROP = {
 /** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
 export const UID_PROP = {
   type: "number",
-  description: "Element uid.",
 } as const;
 
 const HEADER_MAP_SCHEMA = {
@@ -65,6 +62,18 @@ const MOCK_SEQUENCE_STEP_PROPERTIES = {
   fail: { type: "string", enum: [...MOCK_ABORT_REASONS] },
 } as const;
 
+/** sequence 项精简结构（去重 14 项 fail 枚举与重复数值上下界；运行时校验与顶层共用同一验证器）。 */
+const MOCK_SEQUENCE_ITEM_PROPERTIES = {
+  statusCode: { type: "integer" },
+  headers: HEADER_MAP_SCHEMA,
+  body: { type: "string" },
+  bodyBase64: { type: "string" },
+  bodyPath: { type: "string" },
+  delayMs: { type: "integer" },
+  hold: { type: "boolean" },
+  fail: { type: "string" },
+} as const;
+
 export const DIALOG_ACTION_PROPS = {
   dialogAction: {
     type: "string",
@@ -78,14 +87,13 @@ export const DIALOG_ACTION_PROPS = {
 const SOURCE_FILTER_PROP = {
   type: "string",
   enum: [...SOURCE_FILTER_VALUES],
-  description: "Source filter.",
 };
 
 export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "navigate_page",
     tier: "navigate",
-    description: "Navigate CURRENT tab in place (use new_page to keep existing), or inject static HTML.",
+    description: "Navigate current tab in place, or inject static HTML.",
     inputSchema: {
       type: "object",
       properties: {
@@ -99,7 +107,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         persistInitScript: { type: "boolean" },
         certificateFingerprint: {
           type: "string",
-          description: "Trust reported fingerprint for this https origin/tab (approval; session only).",
+          description: "Trust https cert fingerprint for tab/origin (approval; session).",
         },
         ...DIALOG_ACTION_PROPS,
       },
@@ -109,8 +117,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "snapshot",
     tier: "read",
-    description:
-      'AX snapshot (`uid=N role "name"`), 40k chars (max 120k); find searches full tree.',
+    description: 'AX snapshot (`uid=N role "name"`), 40k chars (max 120k).',
     inputSchema: {
       type: "object",
       properties: {
@@ -119,8 +126,8 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         target: { type: "number" },
         offset: { type: "integer", minimum: 0 },
         maxChars: { type: "integer", minimum: 1000, maximum: 120000 },
-        interestingOnly: { type: "boolean", description: "Omit empty containers (default true)." },
-        boxes: { type: "boolean", description: "Include [box=x,y,w,h]." },
+        interestingOnly: { type: "boolean" },
+        boxes: { type: "boolean" },
         includeValues: { type: "boolean" },
       },
     },
@@ -141,8 +148,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "find",
     tier: "read",
-    description:
-      "Search latest snapshot with ±3 lines context and breadcrumbs. Auto-snapshots if needed; pageId selects the tab.",
+    description: "Search snapshot with ±3 lines context (auto-snapshots if needed).",
     inputSchema: {
       type: "object",
       properties: {
@@ -156,7 +162,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "click",
     tier: "write",
-    description: "Click element by uid (preferred) or CSS selector.",
+    description: "Click element by uid or selector.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,7 +179,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "fill",
     tier: "write",
-    description: "Fill input/textarea by uid (preferred) or selector (replaces value).",
+    description: "Fill input/textarea by uid or selector.",
     inputSchema: {
       type: "object",
       properties: {
@@ -190,14 +196,13 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "fill_form",
     tier: "write",
-    description: "Fill multiple form fields in one call (prefer over repeated fill calls).",
+    description: "Fill multiple form fields in one call.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
         fields: {
           type: "array",
-          description: "Ordered fields.",
           items: {
             type: "object",
             properties: {
@@ -218,7 +223,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "scroll_page",
     tier: "write",
-    description: "Scroll document or auto-detected SPA container; returns offsets and moved/atEdge.",
+    description: "Scroll document or SPA container; returns offsets/moved/atEdge.",
     inputSchema: {
       type: "object",
       properties: {
@@ -226,7 +231,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         direction: { type: "string", enum: ["up", "down", "left", "right"] },
         amount: { type: "number" },
         selector: { type: "string" },
-        trusted: { type: "boolean", description: "Use trusted mouse wheel on selector." },
+        trusted: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["direction"],
@@ -235,7 +240,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "go_back",
     tier: "write",
-    description: "Back in history; supports initScript.",
+    description: "History back.",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,7 +256,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "go_forward",
     tier: "write",
-    description: "Forward in history; supports initScript.",
+    description: "History forward.",
     inputSchema: {
       type: "object",
       properties: {
@@ -267,7 +272,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "reload",
     tier: "write",
-    description: "Reload page (default waitUntil='domcontentloaded').",
+    description: "Reload page.",
     inputSchema: {
       type: "object",
       properties: {
@@ -284,8 +289,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "new_page",
     tier: "write",
-    description:
-      "Open new tab (builtin background unless foreground=true). Supports html, waitUntil, viewport, isolatedContext.",
+    description: "Open new tab (background unless foreground=true).",
     inputSchema: {
       type: "object",
       properties: {
@@ -293,13 +297,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         html: STATIC_HTML_PROP,
         waitUntil: NAV_WAIT_UNTIL_PROP,
         foreground: { type: "boolean" },
-        keepAlive: { type: "boolean", description: "Preserve across turns/LRU; release/restart reclaim." },
+        keepAlive: { type: "boolean" },
         initScript: { type: "string" },
         initScriptPath: { type: "string" },
         persistInitScript: { type: "boolean" },
         isolatedContext: {
           oneOf: [{ type: "boolean" }, { type: "string" }],
-          description: "Isolated context (true or name).",
         },
         width: { type: "integer", minimum: 1, maximum: 4096 },
         height: { type: "integer", minimum: 1, maximum: 4096 },
@@ -311,11 +314,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "show_page",
     tier: "read",
-    description: "Bring page by pageId to foreground.",
+    description: "Focus tab by pageId.",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: { type: "string", description: "pageId from list_pages." },
+        pageId: { type: "string" },
       },
       required: ["pageId"],
     },
@@ -323,13 +326,13 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "set_viewport",
     tier: "read",
-    description: "Set layout viewport (width, height, deviceScaleFactor, mobile), incl. 0x0 builtin tabs.",
+    description: "Set viewport size/scale/mobile.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        width: { type: "integer", minimum: 1, maximum: 4096, description: "CSS width." },
-        height: { type: "integer", minimum: 1, maximum: 4096, description: "CSS height." },
+        width: { type: "integer", minimum: 1, maximum: 4096 },
+        height: { type: "integer", minimum: 1, maximum: 4096 },
         deviceScaleFactor: { type: "number", minimum: 0.25, maximum: 4 },
         mobile: { type: "boolean" },
       },
@@ -339,11 +342,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "close_page",
     tier: "write",
-    description: "Close agent/owned page by pageId (user tabs protected).",
+    description: "Close agent/owned tab by pageId.",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: { type: "string", description: "pageId from list_pages." },
+        pageId: { type: "string" },
         ...DIALOG_ACTION_PROPS,
       },
       required: ["pageId"],
@@ -362,7 +365,6 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         state: {
           type: "string",
           enum: ["attached", "visible", "hidden", "detached", "stable"],
-          description: "Target state (default 'visible').",
         },
         timeoutMs: { type: "number" },
       },
@@ -371,7 +373,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "click_at",
     tier: "write",
-    description: "Click at coordinates (x/y) or selector + offsetX/offsetY.",
+    description: "Click at (x,y) or selector + offset.",
     inputSchema: {
       type: "object",
       properties: {
@@ -381,7 +383,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         selector: { type: "string" },
         offsetX: { type: "number" },
         offsetY: { type: "number" },
-        space: { type: "string", enum: ["shot", "css"], description: "'shot' (default) or 'css'." },
+        space: { type: "string", enum: ["shot", "css"] },
         expectSelector: { type: "string" },
         button: { type: "string", enum: ["left", "right", "middle"] },
         dblClick: { type: "boolean" },
@@ -392,7 +394,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "hover",
     tier: "read",
-    description: "Hover element (uid/selector) or coordinates.",
+    description: "Hover element or coordinates.",
     inputSchema: {
       type: "object",
       properties: {
@@ -413,17 +415,17 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
     name: "upload_file",
     tier: "write",
     description:
-      "Upload local regular file (no symbolic links) inside session workspace or downloads dir, inline base64 (<=5MiB), or clear=true on uid/selector.",
+      "Upload regular file (no symbolic links) in workspace/downloads, inline base64 (<=5MiB), or clear.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
         uid: UID_PROP,
-        selector: { type: "string", description: "File input/button CSS selector." },
-        path: { type: "string", description: "Absolute path inside session workspace or downloads." },
-        contentBase64: { type: "string", description: "Inline base64 content (<=5MiB; pair with fileName)." },
-        fileName: { type: "string", description: "Safe basename [A-Za-z0-9._-]+ for contentBase64." },
-        clear: { type: "boolean", description: "Clear selected files on file input." },
+        selector: { type: "string" },
+        path: { type: "string", description: "Absolute path in workspace or downloads." },
+        contentBase64: { type: "string", description: "Inline base64 (<=5MiB; with fileName)." },
+        fileName: { type: "string" },
+        clear: { type: "boolean" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       anyOf: [
@@ -436,12 +438,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "press_key",
     tier: "write",
-    description: "Press key or combo (e.g. Enter, Control+A, F5).",
+    description: "Press key or combo (e.g. Enter, Control+A).",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        keys: { type: "string", description: "Key or combo." },
+        keys: { type: "string" },
       },
       required: ["keys"],
     },
@@ -449,12 +451,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "scroll_to_text",
     tier: "write",
-    description: "Scroll first element containing text into view.",
+    description: "Scroll element containing text into view.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        text: { type: "string", description: "Text to scroll to." },
+        text: { type: "string" },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ["text"],
@@ -463,20 +465,18 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "take_screenshot",
     tier: "read",
-    description:
-      "Capture screenshot; returns surface/provenance/md5, blank/stale flags, dimensions and CSS/image scale.",
+    description: "Capture screenshot with provenance/md5/scale.",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Format (default jpeg)." },
-        quality: { type: "number", description: "Quality 0-100 (jpeg/webp)." },
+        format: { type: "string", enum: ["png", "jpeg", "webp"] },
+        quality: { type: "number" },
         fullPage: { type: "boolean" },
         uid: UID_PROP,
-        filePath: { type: "string", description: "Authorized save path." },
+        filePath: { type: "string" },
         clip: {
           type: "object",
-          description: "Clip rect (CSS px).",
           properties: {
             x: { type: "number" },
             y: { type: "number" },
@@ -487,7 +487,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           required: ["x", "y", "width", "height"],
         },
         captureBeyondViewport: { type: "boolean" },
-        fromSurface: { type: "boolean", description: "Default true; hidden tabs forbid false." },
+        fromSurface: { type: "boolean" },
         scale: { type: "number" },
         waitForAnimations: { type: "boolean" },
         stabilize: { type: "boolean" },
@@ -508,15 +508,15 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "visual_compare",
     tier: "read",
-    description: "Pixel diff vs baseline (YIQ, AA filter, masks, Top-5 diff regions).",
+    description: "Pixel diff vs baseline (YIQ, AA filter, masks, top-5 regions).",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        baselinePath: { type: "string", description: "Baseline image path." },
+        baselinePath: { type: "string" },
         filePath: { type: "string" },
-        threshold: { type: "number", minimum: 0, maximum: 1, description: "YIQ 0..1 (default 0.1)." },
-        maxDiffRatio: { type: "number", minimum: 0, maximum: 1, description: "Max diff 0..1 (default 0)." },
+        threshold: { type: "number", minimum: 0, maximum: 1 },
+        maxDiffRatio: { type: "number", minimum: 0, maximum: 1 },
         uid: { type: "integer", minimum: 1 },
         selector: { type: "string" },
         ignoreAntialiasing: { type: "boolean" },
@@ -544,7 +544,6 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         fullPage: { type: "boolean" },
         clip: {
           type: "object",
-          description: "Clip rect matching baseline.",
           properties: {
             x: { type: "number" },
             y: { type: "number" },
@@ -555,7 +554,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           required: ["x", "y", "width", "height"],
         },
         captureBeyondViewport: { type: "boolean" },
-        fromSurface: { type: "boolean", description: "Default true; hidden tabs forbid false." },
+        fromSurface: { type: "boolean" },
       },
       required: ["baselinePath"],
     },
@@ -563,8 +562,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "evaluate_script",
     tier: "write",
-    description:
-      "Evaluate JS, or mode:'dom-probe' for DOM/layout diagnostic (>4k spills to file).",
+    description: "Run JS or mode:'dom-probe' (>4k spills).",
     inputSchema: {
       type: "object",
       properties: {
@@ -572,22 +570,20 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         mode: {
           type: "string",
           enum: ["dom-probe"],
-          description: "DOM/layout probe.",
         },
         selector: { type: "string" },
         maxElements: { type: "integer", minimum: 1, maximum: 200 },
         maxTextChars: { type: "integer", minimum: 40, maximum: 2000 },
         script: { type: "string" },
-        scriptPath: { type: "string", description: "Authorized JS file path." },
-        frameSelector: { type: "string", description: "Target iframe selector." },
-        afterNavigate: { type: "string", enum: ["return", "wait"], description: "Post-nav handling." },
+        scriptPath: { type: "string" },
+        frameSelector: { type: "string" },
+        afterNavigate: { type: "string", enum: ["return", "wait"] },
         resultOffset: { type: "integer", minimum: 0 },
         resultLimit: { type: "integer", minimum: 1, maximum: 16000 },
         allowNavigation: { type: "boolean" },
         timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
         args: {
           type: "array",
-          description: "Args (primitives or { uid }).",
           items: {
             oneOf: [
               { type: "string" },
@@ -612,50 +608,50 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_console_errors",
     tier: "read",
-    description: "Read console error summary (no approval).",
+    description: "Console error summary (no approval).",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        since: { type: "number", description: "Epoch ms filter." },
+        since: { type: "number" },
         source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
+        clear: { type: "boolean" },
       },
     },
   },
   {
     name: "get_network_errors",
     tier: "read",
-    description: "Read 4xx/5xx/network error summary (no approval).",
+    description: "4xx/5xx/network error summary (no approval).",
     inputSchema: {
       type: "object",
       properties: {
         pageId: PAGE_ID_GUARD_PROP,
-        since: { type: "number", description: "Epoch ms filter." },
-        methodExclude: { type: "array", items: { type: "string" }, description: "Methods to exclude." },
-        urlPattern: { type: "string", description: "URL substring/*-wildcard." },
+        since: { type: "number" },
+        methodExclude: { type: "array", items: { type: "string" } },
+        urlPattern: { type: "string" },
         source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        clear: { type: "boolean", description: "Clear buffer after reading (default false)." },
+        clear: { type: "boolean" },
       },
     },
   },
   {
     name: "clear_console",
     tier: "read",
-    description: "Clear console/network capture buffers.",
+    description: "Clear console/network buffers.",
     inputSchema: {
       type: "object",
       properties: {
-        target: { type: "string", enum: ["console", "network", "all"], description: "Buffer to clear (default 'all')." },
+        target: { type: "string", enum: ["console", "network", "all"] },
       },
     },
   },
   {
     name: "get_console",
     tier: "inspect",
-    description: "Read console logs (inspect-tier; masks secrets).",
+    description: "Read console logs (inspect; masked).",
     inputSchema: {
       type: "object",
       properties: {
@@ -673,7 +669,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_network",
     tier: "inspect",
-    description: "Read network log; request postData is redacted, response bodies need approval/whitelist; headers opt-in.",
+    description: "Read network log; bodies need approval/whitelist.",
     inputSchema: {
       type: "object",
       properties: {
@@ -685,17 +681,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         resourceTypes: { type: "array", items: { type: "string" } },
         source: SOURCE_FILTER_PROP,
         includePreviousDocument: INCLUDE_PREVIOUS_DOCUMENT_PROP,
-        includeBody: {
-          type: "boolean",
-          description: "Include bodies (approval/whitelist).",
-        },
-        includeShape: {
-          type: "boolean",
-          description: "Key/type shapes only (no raw values; inspect-tier).",
-        },
+        includeBody: { type: "boolean" },
+        includeShape: { type: "boolean" },
         includeHeaders: { type: "boolean" },
-        requestId: { type: "string", description: "Filter single request id." },
-        responseFilePath: { type: "string", description: "Authorized path to write response body." },
+        requestId: { type: "string" },
+        responseFilePath: { type: "string" },
         clear: { type: "boolean" },
       },
     },
@@ -703,8 +693,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "get_storage",
     tier: "inspect",
-    description:
-      "Read storage keys/sizes; values=true needs keys[] or prefix (+dbName+storeName for indexeddb).",
+    description: "Read storage keys/sizes (values=true requires keys/prefix).",
     inputSchema: {
       type: "object",
       properties: {
@@ -712,20 +701,19 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         storageType: {
           type: "string",
           enum: ["local", "session", "cookies", "indexeddb"],
-          description: "Backend (default 'local').",
         },
-        dbName: { type: "string", description: "IndexedDB database." },
-        storeName: { type: "string", description: "IndexedDB object store." },
-        keys: { type: "array", items: { type: "string" }, description: "Explicit key names." },
-        prefix: { type: "string", description: "Key prefix filter." },
-        values: { type: "boolean", description: "Return values (approval unless whitelisted)." },
+        dbName: { type: "string" },
+        storeName: { type: "string" },
+        keys: { type: "array", items: { type: "string" } },
+        prefix: { type: "string" },
+        values: { type: "boolean" },
       },
     },
   },
   {
     name: "list_pages",
     tier: "read",
-    description: "List session pages by pageId (url, title, active, owned, origin, owner). No global index.",
+    description: "List pages by pageId. No global index.",
     inputSchema: {
       type: "object",
       properties: {
@@ -736,11 +724,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "select_page",
     tier: "read",
-    description: "Select target page by pageId from list_pages.",
+    description: "Select tab by pageId.",
     inputSchema: {
       type: "object",
       properties: {
-        pageId: { type: "string", description: "pageId from list_pages." },
+        pageId: { type: "string" },
       },
       required: ["pageId"],
     },
@@ -748,8 +736,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "mock_route",
     tier: "write",
-    description:
-      "Intercept HTTP (priority/specificity/LIFO; static/seq/hold/fetchReal; 1MiB/step, 8MiB/session).",
+    description: "Intercept HTTP (priority/specificity/LIFO; static/seq/hold/fetchReal).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -766,21 +753,21 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         requestBodyContains: { type: "string", maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars },
         resourceType: { type: "string", maxLength: 32 },
         statusCode: MOCK_SEQUENCE_STEP_PROPERTIES.statusCode,
-        headers: { ...MOCK_SEQUENCE_STEP_PROPERTIES.headers, description: "Headers." },
+        headers: MOCK_SEQUENCE_STEP_PROPERTIES.headers,
         body: MOCK_SEQUENCE_STEP_PROPERTIES.body,
         bodyBase64: MOCK_SEQUENCE_STEP_PROPERTIES.bodyBase64,
-        bodyPath: { type: "string", description: "Local fixture path." },
+        bodyPath: { type: "string", description: "Fixture file." },
         delayMs: MOCK_SEQUENCE_STEP_PROPERTIES.delayMs,
         hold: MOCK_SEQUENCE_STEP_PROPERTIES.hold,
         fail: MOCK_SEQUENCE_STEP_PROPERTIES.fail,
-        fetchReal: { type: "boolean", description: "Replay real request + cookies (<=8MB)." },
+        fetchReal: { type: "boolean", description: "Replay real req+cookies (<=8MB)." },
         times: { type: "integer", minimum: 1, maximum: MOCK_ROUTE_LIMITS.timesMax },
         priority: { type: "integer", minimum: -100, maximum: 100 },
         sequence: {
           type: "array",
           minItems: 1,
           maxItems: MOCK_ROUTE_LIMITS.sequenceMaxLength,
-          items: { type: "object", additionalProperties: false, properties: MOCK_SEQUENCE_STEP_PROPERTIES },
+          items: { type: "object", additionalProperties: false, properties: MOCK_SEQUENCE_ITEM_PROPERTIES },
         },
         batch: {
           type: "array",
@@ -790,11 +777,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
             oneOf: [{ type: "object", properties: { urlPattern: { type: "string" } }, required: ["urlPattern"] }],
           },
         },
-        scope: { type: "string", enum: ["page", "session"], description: "page=current tab only; session=cross-tab." },
+        scope: { type: "string", enum: ["page", "session"], description: "page|session." },
         unmatchedPolicy: {
           type: "string",
           enum: ["passthrough", "block-writes", "block-api"],
-          description: "Unmatched guard (default 'block-writes' with mocks).",
+          description: "Default 'block-writes'.",
         },
         waitForHit: { type: "boolean" },
         timeoutMs: { type: "integer", minimum: 1, maximum: 60000 },
@@ -805,20 +792,20 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "list_mocks",
     tier: "read",
-    description: "List active session mock rules and hit counts.",
+    description: "List active mock rules.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
   },
   {
     name: "set_mock_enabled",
     tier: "write",
-    description: "Pause/resume mock rule or releasePending held responses.",
+    description: "Pause/resume mock rule or releasePending.",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         ruleId: { type: "string" },
-        enabled: { type: "boolean", description: "Resume (true) or pause (false)." },
-        releasePending: { type: "boolean", description: "Release held responses." },
+        enabled: { type: "boolean" },
+        releasePending: { type: "boolean" },
       },
       required: ["ruleId"],
     },
@@ -826,12 +813,12 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   {
     name: "clear_mocks",
     tier: "write",
-    description: "Remove mock rule(s) registered by this session.",
+    description: "Clear mock rule(s).",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
-        ruleId: { type: "string", description: "Rule id (omit to clear all)." },
+        ruleId: { type: "string" },
       },
     },
   },

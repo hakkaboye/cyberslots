@@ -72,8 +72,7 @@ export interface CdpIssueCollectorState {
 export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
   name: "get_issues",
   tier: "read",
-  description:
-    "Read DevTools Audits issues (Cookie, MixedContent, CORS, CSP, deprecations; URLs redacted).",
+  description: "Read DevTools Audits issues (redacted).",
   inputSchema: {
     type: "object",
     properties: {
@@ -88,8 +87,7 @@ export const GET_ISSUES_TOOL_DEF: BrowserToolDef = {
 export const MEMORY_SNAPSHOT_TOOL_DEF: BrowserToolDef = {
   name: "memory_snapshot",
   tier: "inspect",
-  description:
-    "Memory/DOM metrics, GC, V8 allocation sampling, or .heapsnapshot export (heap needs per-call approval).",
+  description: "Memory/DOM metrics, GC, sampling, or .heapsnapshot export.",
   inputSchema: {
     type: "object",
     properties: {
@@ -103,10 +101,7 @@ export const MEMORY_SNAPSHOT_TOOL_DEF: BrowserToolDef = {
         minimum: 0,
         maximum: 5000,
       },
-      filePath: {
-        type: "string",
-        description: ".heapsnapshot output path (workspace/downloads/browser-payloads).",
-      },
+      filePath: { type: "string" },
     },
   },
 };

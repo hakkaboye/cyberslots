@@ -158,8 +158,7 @@ const MAX_POLL_MS = 1_000;
 export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
   name: "verify_page",
   tier: "read",
-  description:
-    "Batch declarative assertions (visible/text/url/value/attr/count/CSS/viewport/overflow/console/network) with settle polling and optional viewport matrix (agent tabs only).",
+  description: "Batch declarative assertions with settle polling and optional viewport matrix.",
   inputSchema: {
     type: "object",
     properties: {
@@ -168,7 +167,6 @@ export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
         type: "array",
         minItems: 1,
         maxItems: MAX_CHECKS,
-        description: "Assertions (all must pass).",
         items: {
           type: "object",
           properties: {
@@ -197,19 +195,16 @@ export const VERIFY_PAGE_TOOL_DEF: BrowserToolDef = {
         type: "integer",
         minimum: 0,
         maximum: MAX_TIMEOUT_MS,
-        description: `Settle timeout ms (default ${DEFAULT_TIMEOUT_MS}, max ${MAX_TIMEOUT_MS}).`,
       },
       pollMs: {
         type: "integer",
         minimum: MIN_POLL_MS,
         maximum: MAX_POLL_MS,
-        description: `Poll interval ms (default ${DEFAULT_POLL_MS}).`,
       },
       matrix: {
         type: "array",
         minItems: 1,
         maxItems: MAX_MATRIX_VIEWPORTS,
-        description: "Viewport matrix (agent tabs only).",
         items: {
           type: "object",
           properties: {

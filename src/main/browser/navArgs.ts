@@ -17,13 +17,11 @@ const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "network
 export const NAV_WAIT_UNTIL_PROP = {
   type: "string",
   enum: ["commit", "domcontentloaded", "load", "networkidle"],
-  description: "Load stage (default domcontentloaded).",
 } as const;
 
 export const STATIC_HTML_PROP = {
   type: "string",
   maxLength: MAX_STATIC_HTML_CHARS,
-  description: "Static HTML via setDocumentContent.",
 } as const;
 
 export function isAllowedPolicyNavUrl(url: string): boolean {

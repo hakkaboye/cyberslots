@@ -23,24 +23,14 @@ const MAX_CSS_VALUE_CHARS = 240;
 export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
   name: "get_css_styles",
   tier: "read",
-  description:
-    "Inspect matched/overloaded CSS cascade rules, @media/@layer/@container, inline/inherited/pseudo styles, and computed summary for a snapshot uid.",
+  description: "Inspect CSS cascade rules and computed summary for uid.",
   inputSchema: {
     type: "object",
     properties: {
       pageId: PAGE_ID_GUARD_PROP,
-      uid: {
-        type: "number",
-        description: "Snapshot element uid.",
-      },
-      pageSize: {
-        type: "number",
-        description: "Lines per page (1-500, default 150).",
-      },
-      pageIdx: {
-        type: "number",
-        description: "0-based page index (default 0).",
-      },
+      uid: { type: "number" },
+      pageSize: { type: "number" },
+      pageIdx: { type: "number" },
     },
     required: ["uid"],
     additionalProperties: false,

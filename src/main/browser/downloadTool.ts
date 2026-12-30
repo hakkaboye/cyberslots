@@ -11,13 +11,13 @@ import { textResult, type PageToolResult } from "./toolResult";
 export const DOWNLOADS_TOOL_DEF: BrowserToolDef = {
   name: "downloads",
   tier: "read",
-  description: "List/wait/verify owned downloads; verify size + SHA-256, never paths.",
+  description: "List/wait/verify owned downloads (size + SHA-256, no paths).",
   inputSchema: {
     type: "object",
     properties: {
       action: { type: "string", enum: ["list", "wait", "verify"] },
       id: { type: "string" },
-      timeoutMs: { type: "integer", minimum: 1000, maximum: 120000, description: "wait timeout (default 30000)." },
+      timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
     },
     required: ["action"],
   },

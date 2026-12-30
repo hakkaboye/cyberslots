@@ -39,8 +39,7 @@ const ALL_CATEGORIES: readonly AuditCategory[] = [
 export const AUDIT_PAGE_TOOL_DEF: BrowserToolDef = {
   name: "audit_page",
   tier: "read",
-  description:
-    "Audit accessibility/WCAG contrast, best practices, SEO and DOM metrics (0-100 scores + violations). Pair with visual_compare and get_issues.",
+  description: "Audit a11y/contrast/best-practices/SEO/DOM metrics.",
   inputSchema: {
     type: "object",
     properties: {
