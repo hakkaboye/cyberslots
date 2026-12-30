@@ -20,7 +20,7 @@ import { writeFileAtomic } from '../util/atomicFile';
 import { deriveUserPinLabel } from './messageBodySidecar';
 import type { MessageLoadReconcile } from './messageStoreRecovery';
 
-export const COLD_INDEX_VERSION = 1;
+export const COLD_INDEX_VERSION = 2;
 /** 单次冷切片字节读硬上限（128 MiB），防损坏 `.idx.json` 伪造超大 byteEnd 触发 RangeError/OOM。 */
 const MAX_COLD_SLICE_BYTES = 128 * 1024 * 1024;
 
@@ -45,10 +45,12 @@ export interface ColdMessageIndexItem {
 }
 
 export interface ColdMessageIndexFile {
-  readonly version: typeof COLD_INDEX_VERSION;
+  readonly version: 1 | typeof COLD_INDEX_VERSION;
   readonly reconciledClean: true;
   readonly snapMtimeMs: number;
   readonly snapSize: number;
+  readonly snapIno?: string;
+  readonly snapMtimeNs?: string;
   readonly totalCount: number;
   readonly items: readonly ColdMessageIndexItem[];
 }
@@ -136,12 +138,14 @@ export async function writeColdIndexAfterSnapshotAsync(opts: {
     return;
   }
   try {
-    const snapStat = await stat(opts.snapFile);
+    const snapStat = await stat(opts.snapFile, { bigint: true });
     const payload: ColdMessageIndexFile = {
       version: COLD_INDEX_VERSION,
       reconciledClean: true,
       snapMtimeMs: Number(snapStat.mtimeMs),
       snapSize: Number(snapStat.size),
+      snapIno: String(snapStat.ino),
+      snapMtimeNs: String(snapStat.mtimeNs),
       totalCount: opts.messages.length,
       items: buildColdIndexItems(opts.messages, opts.offsets),
     };
@@ -164,45 +168,86 @@ export async function readValidColdIndexAsync(
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
   }
-  let snapStat: { mtimeMs: number; size: number };
+  let snapStat: { mtimeMs: number; size: number; ino: string; mtimeNs: string };
   try {
-    const s = await stat(snapFile);
-    snapStat = { mtimeMs: Number(s.mtimeMs), size: Number(s.size) };
+    const s = await stat(snapFile, { bigint: true });
+    snapStat = {
+      mtimeMs: Number(s.mtimeMs),
+      size: Number(s.size),
+      ino: String(s.ino),
+      mtimeNs: String(s.mtimeNs),
+    };
   } catch {
     return null;
   }
+  let idxStat: { ino: string; mtimeNs: string } | undefined;
   let parsed: unknown;
   try {
+    const s = await stat(idxFile, { bigint: true });
+    idxStat = { ino: String(s.ino), mtimeNs: String(s.mtimeNs) };
     parsed = JSON.parse(await readFile(idxFile, 'utf8'));
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const removeIfUnchanged = async (): Promise<void> => {
+    if (!idxStat) return;
+    try {
+      const cur = await stat(idxFile, { bigint: true });
+      if (String(cur.ino) === idxStat.ino && String(cur.mtimeNs) === idxStat.mtimeNs) {
+        await rm(idxFile, { force: true });
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    void removeIfUnchanged();
+    return null;
+  }
   const idx = parsed as Partial<ColdMessageIndexFile>;
   if (
-    idx.version !== COLD_INDEX_VERSION ||
+    (idx.version !== 1 && idx.version !== COLD_INDEX_VERSION) ||
     idx.reconciledClean !== true ||
     typeof idx.snapSize !== 'number' ||
     typeof idx.snapMtimeMs !== 'number' ||
     !Array.isArray(idx.items) ||
     idx.totalCount !== idx.items.length
   ) {
+    // 删前复核 ino/mtimeNs，避免竞态删掉并发写入的新鲜 v2 索引（Round-9 P2）。
+    void removeIfUnchanged();
+    return null;
+  }
+  // v2 索引强制校验 ino + mtimeNs 抗亚毫秒同字节原子替换；存量只读 v1 索引兼容沿用（Round-8 P1）。
+  if (
+    idx.version === COLD_INDEX_VERSION &&
+    (typeof idx.snapIno !== 'string' ||
+      typeof idx.snapMtimeNs !== 'string' ||
+      idx.snapIno !== snapStat.ino ||
+      idx.snapMtimeNs !== snapStat.mtimeNs)
+  ) {
+    void removeIfUnchanged();
     return null;
   }
   if (idx.snapSize !== snapStat.size || Math.abs(idx.snapMtimeMs - snapStat.mtimeMs) >= 1) {
+    void removeIfUnchanged();
     return null;
   }
   return idx as ColdMessageIndexFile;
 }
 
 /** 按 `[startIndex, endIndex)` 字节区间异步读取并解析连续消息切片，绝不读整份快照。
- *  打开句柄后复核 `fh.stat()` 的 size/mtimeMs 与 `expectedMeta` 一致，防止并发快照替换导致错位切片。 */
+ *  打开句柄后复核 `fh.stat({ bigint: true })` 的 size/mtimeMs/ino/mtimeNs 与 `expectedMeta` 一致，防止并发快照替换导致错位切片。 */
 export async function readColdSliceByOffsetsAsync(
   snapFile: string,
   items: readonly ColdMessageIndexItem[],
   startIndex: number,
   endIndex: number,
-  expectedMeta?: { readonly snapSize: number; readonly snapMtimeMs: number },
+  expectedMeta?: {
+    readonly snapSize: number;
+    readonly snapMtimeMs: number;
+    readonly snapIno?: string;
+    readonly snapMtimeNs?: string;
+  },
 ): Promise<UnifiedMessage[] | null> {
   if (startIndex < 0 || endIndex > items.length || startIndex > endIndex) return null;
   if (startIndex === endIndex) return [];
@@ -225,12 +270,15 @@ export async function readColdSliceByOffsetsAsync(
   let buf: Buffer;
   try {
     fh = await open(snapFile, 'r');
-    const st = await fh.stat();
+    const st = await fh.stat({ bigint: true });
     const curSize = Number(st.size);
     if (rangeEnd > curSize) return null;
     if (
       expectedMeta &&
-      (curSize !== expectedMeta.snapSize || Math.abs(Number(st.mtimeMs) - expectedMeta.snapMtimeMs) >= 1)
+      (curSize !== expectedMeta.snapSize ||
+        Math.abs(Number(st.mtimeMs) - expectedMeta.snapMtimeMs) >= 1 ||
+        (expectedMeta.snapIno !== undefined && String(st.ino) !== expectedMeta.snapIno) ||
+        (expectedMeta.snapMtimeNs !== undefined && String(st.mtimeNs) !== expectedMeta.snapMtimeNs))
     ) {
       return null;
     }

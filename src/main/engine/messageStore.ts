@@ -71,6 +71,7 @@ import {
   noteStoreColdLoad,
   readLatestMtimeMsAsync,
   selectDirtyReclaimCandidates,
+  snapshotStoreMessagesAsync,
   type ResidentStatsWindow,
 } from './messageStoreStats';
 import type { MessageMetaIndexStore } from './messageMetaIndex';
@@ -93,6 +94,7 @@ import {
   computeFileStampAsync,
   diskFullStampFromStats,
   factsFromMessages,
+  formatFileStamp,
   isAnyStateBusyForFlush,
   latestMtimeFromStats,
   recoverSnapshotAndJournalAsync,
@@ -375,16 +377,27 @@ export class MessageStore {
     return this.states.get(sessionId)?.messages.slice();
   }
 
+  private snapshotStateMessagesAsync(sessionId: string): Promise<UnifiedMessage[]> {
+    return snapshotStoreMessagesAsync(
+      {
+        deleting: this.deleting,
+        deleteGen: this.deleteGen,
+        states: this.states,
+        stateAsync: (id) => this.stateAsync(id),
+      },
+      sessionId,
+    );
+  }
+
   /** 会话消息（异步冷加载，避免主进程主线程在首次读大快照时同步阻塞磁盘 IO）。 */
-  async getAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const state = await this.stateAsync(sessionId);
-    return state.messages.slice();
+  getAsync(sessionId: string): Promise<UnifiedMessage[]> {
+    return this.snapshotStateMessagesAsync(sessionId);
   }
 
   /** 桌面渲染层水合专用读取：异步冷加载 + 终态大转录按需剥离（首次打开未瘦身旧会话同样秒传）。 */
   async getForDesktopAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const st = await this.stateAsync(sessionId);
-    return projectMessagesForDesktop(st.messages);
+    const msgs = await this.snapshotStateMessagesAsync(sessionId);
+    return projectMessagesForDesktop(msgs);
   }
 
   /** 热冷统一消息分页读取（严格 ≤512 KiB，冷态不污染常驻缓存）。 */
@@ -464,7 +477,7 @@ export class MessageStore {
     const sliceResident = (messages: readonly UnifiedMessage[]): SessionMessagesTailResult => {
       const sliced = sliceRecentTurns(messages, keepTurns);
       return {
-        messages: projectMessagesForDesktop(sliced.messages),
+        messages: projectMessagesForDesktop(sliced.messages.slice()),
         omittedTurns: sliced.omittedTurns,
         hasEarlier: sliced.omittedTurns > 0,
         complete: sliced.omittedCount === 0,
@@ -593,11 +606,37 @@ export class MessageStore {
    * 四态分派（resident / pendingEvict / loadingStates / cold），并发期间复核 deleteGen / stateGen / pendingEvictRev / 磁盘戳。
    */
   async readMessagesColdAsync(sessionId: string): Promise<ColdReadMessagesResult> {
+    const coldToken = this.coldReadTokens.begin(sessionId, this.deleting.has(sessionId), () => {
+      this.pruneDeletedGenIfIdle(sessionId);
+    });
+    try {
+      return await this.readMessagesColdInnerAsync(sessionId, coldToken);
+    } finally {
+      coldToken.done();
+    }
+  }
+
+  private isColdReadStopped(
+    sessionId: string,
+    coldToken: { abortedByDelete: boolean },
+    delGenAtStart: number,
+  ): boolean {
+    return (
+      coldToken.abortedByDelete ||
+      this.deleting.has(sessionId) ||
+      (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart
+    );
+  }
+
+  private async readMessagesColdInnerAsync(
+    sessionId: string,
+    coldToken: { abortedByDelete: boolean },
+  ): Promise<ColdReadMessagesResult> {
+    const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
     for (let attempt = 0; attempt < 4; attempt += 1) {
-      if (this.deleting.has(sessionId)) {
+      if (this.isColdReadStopped(sessionId, coldToken, delGenAtStart)) {
         return { messages: [], stamp: '0', resident: false };
       }
-      const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
       const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
 
       const resident = this.states.get(sessionId);
@@ -610,7 +649,7 @@ export class MessageStore {
       const inflight = this.loadingStates.get(sessionId);
       if (inflight) {
         const st = await inflight;
-        if (this.deleting.has(sessionId) || (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart) {
+        if (this.isColdReadStopped(sessionId, coldToken, delGenAtStart)) {
           return { messages: [], stamp: '0', resident: false };
         }
         if (this.states.get(sessionId) !== st) continue;
@@ -624,7 +663,7 @@ export class MessageStore {
         reconcile: this.reconcile,
         retainEvidence: false,
       });
-      if (this.deleting.has(sessionId) || (this.deleteGen.get(sessionId) ?? 0) !== delGenAtStart) {
+      if (this.isColdReadStopped(sessionId, coldToken, delGenAtStart)) {
         return { messages: [], stamp: '0', resident: false };
       }
       const lateResident = this.states.get(sessionId);
@@ -649,6 +688,9 @@ export class MessageStore {
       ) {
         continue;
       }
+      if (this.isColdReadStopped(sessionId, coldToken, delGenAtStart)) {
+        return { messages: [], stamp: '0', resident: false };
+      }
 
       const stamp = `c:${cold.snapStamp ?? 'u'}|${cold.jrnStamp ?? 'u'}`;
       return {
@@ -660,6 +702,9 @@ export class MessageStore {
       };
     }
 
+    if (this.isColdReadStopped(sessionId, coldToken, delGenAtStart)) {
+      return { messages: [], stamp: '0', resident: false };
+    }
     const fallbackResident = this.states.get(sessionId);
     if (fallbackResident) return this.toResidentColdRead(fallbackResident);
     return { messages: [], stamp: '0', resident: false, degraded: true };
@@ -853,10 +898,16 @@ export class MessageStore {
    *  用途：驻留期算出的结果也记一份磁盘戳，**冷态查询即可直接命中** ——
    *  否则冷会话每次都判 miss 并重新加载，而加载又挤掉别人，形成「每次查询
    *  全量重解析」的抖动（用量面板跨多会话聚合时尤甚）。 */
-  private statSnapshotSync(f: string): { mtimeMs: number; size: number } | null | undefined {
+  private statSnapshotSync(
+    f: string,
+  ): { mtimeMs: number; size: number; ino: string } | null | undefined {
     try {
       const s = statSync(f);
-      return { mtimeMs: Number(s.mtimeMs), size: Number(s.size) };
+      return {
+        mtimeMs: Number(s.mtimeMs),
+        size: Number(s.size),
+        ino: String(s.ino),
+      };
     } catch (err) {
       return (err as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
     }
@@ -866,7 +917,7 @@ export class MessageStore {
     const s = this.statSnapshotSync(this.snapshotFile(sessionId));
     if (s === null) return '0';
     if (s === undefined) return undefined;
-    return `m${Math.floor(s.mtimeMs)}:${s.size}`;
+    return formatFileStamp(s);
   }
 
   /** 冷态完整磁盘内容戳（与 `readMessagesStampAsync` 严格同口径：无/空 journal 返回快照戳，非空 journal 追加 `|jrnStamp`）。 */

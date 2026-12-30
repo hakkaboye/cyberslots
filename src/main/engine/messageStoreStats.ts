@@ -128,6 +128,33 @@ export async function readLatestMtimeMsAsync(
   return latestMtimeFromStats(snap, jrn);
 }
 
+/** 异步读取并快照会话消息：驻留态零让出拷贝，冷载后复核删除态与槽位身份防并发淘汰返回空/已删数据。 */
+export async function snapshotStoreMessagesAsync<TState extends { lastUsedAt: number; messages: UnifiedMessage[] }>(
+  host: {
+    readonly deleting: ReadonlySet<string>;
+    readonly deleteGen: ReadonlyMap<string, number>;
+    readonly states: ReadonlyMap<string, TState>;
+    stateAsync(sessionId: string): Promise<TState>;
+  },
+  sessionId: string,
+): Promise<UnifiedMessage[]> {
+  const delGenAtStart = host.deleteGen.get(sessionId) ?? 0;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (host.deleting.has(sessionId)) return [];
+    const hit = host.states.get(sessionId);
+    if (hit) {
+      hit.lastUsedAt = Date.now();
+      return hit.messages.slice();
+    }
+    const st = await host.stateAsync(sessionId);
+    if (host.deleting.has(sessionId) || (host.deleteGen.get(sessionId) ?? 0) !== delGenAtStart) {
+      return [];
+    }
+    if (host.states.get(sessionId) === st) return st.messages.slice();
+  }
+  return [];
+}
+
 export function maybeFlushResidentStatsLog(
   win: ResidentStatsWindow,
   stats: {
