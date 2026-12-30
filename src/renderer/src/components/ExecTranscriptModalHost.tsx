@@ -249,6 +249,7 @@ export default function ExecTranscriptModalHost({
       : '';
   const [deferredBlobs, setDeferredBlobs] = useState<{
     identity: string;
+    status: 'loading' | 'loaded' | 'error';
     taskPrompt?: string;
     text?: string;
   } | null>(null);
@@ -260,8 +261,12 @@ export default function ExecTranscriptModalHost({
     }
     const bodyGetFn = window.cyberslots?.sessionMessageBodyGet;
     const toolBlobsFn = window.cyberslots?.sessionMessageToolBlobs;
-    if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') return;
+    if (typeof bodyGetFn !== 'function' && typeof toolBlobsFn !== 'function') {
+      setDeferredBlobs({ identity: taskBlobIdentity, status: 'error' });
+      return;
+    }
     let cancelled = false;
+    setDeferredBlobs({ identity: taskBlobIdentity, status: 'loading' });
     const req =
       typeof bodyGetFn === 'function'
         ? bodyGetFn(sessionId, msgId).then((res) =>
@@ -272,10 +277,22 @@ export default function ExecTranscriptModalHost({
           );
     void req
       .then((res) => {
-        if (cancelled || !res) return;
-        setDeferredBlobs({ identity: taskBlobIdentity, taskPrompt: res.taskPrompt, text: res.text });
+        if (cancelled) return;
+        if (!res) {
+          setDeferredBlobs({ identity: taskBlobIdentity, status: 'error' });
+          return;
+        }
+        setDeferredBlobs({
+          identity: taskBlobIdentity,
+          status: 'loaded',
+          taskPrompt: res.taskPrompt,
+          text: res.text,
+        });
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (cancelled) return;
+        setDeferredBlobs({ identity: taskBlobIdentity, status: 'error' });
+      });
     return () => {
       cancelled = true;
     };
@@ -446,6 +463,7 @@ export default function ExecTranscriptModalHost({
       };
     }
     const matchedBlobs = deferredBlobs && deferredBlobs.identity === taskBlobIdentity ? deferredBlobs : undefined;
+    const taskBlobsWaiting = Boolean(taskBlobIdentity && (!matchedBlobs || matchedBlobs.status === 'loading'));
     const summary = matchedBlobs?.text ?? msg.content?.text;
     if (kind === 'task') {
       const deferredMatches = Boolean(
@@ -456,9 +474,12 @@ export default function ExecTranscriptModalHost({
       );
       const deferredEntries =
         deferredMatches && deferredLive?.status === 'loaded' ? deferredLive.entries : undefined;
-      const deferredWaiting = Boolean(
+      const transcriptDeferredWaiting = Boolean(
         shouldFetchDeferred && (!deferredMatches || deferredLive?.status === 'loading'),
       );
+      // 同时计入外置 taskPromptRef / taskTextRef 加载窗口：防未回读前 structured_output 误闪（契约 870）
+      // 以及 SubagentTranscript 先以 taskPrompt=undefined 挂成 initialPosition='bottom'（契约 189）。
+      const deferredWaiting = transcriptDeferredWaiting || taskBlobsWaiting;
       const deferredFailed = Boolean(
         shouldFetchDeferred && deferredMatches && deferredLive?.status === 'error',
       );
@@ -577,7 +598,12 @@ export default function ExecTranscriptModalHost({
           </button>
         </div>
       ) : null;
-      const bodyOverride: ReactNode | undefined = hasFallbackContent ? (
+      const awaitingTaskPromptTop = Boolean(taskPromptRef && taskBlobsWaiting && !taskPrompt);
+      const bodyOverride: ReactNode | undefined = awaitingTaskPromptTop ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center text-[12px] text-ink-faint">
+          {t('loading')}
+        </div>
+      ) : hasFallbackContent ? (
         <div className="min-h-0 flex-1 space-y-2 overflow-y-auto scroll-quiet">
           {retryBanner ?? (notice && <div className="text-[11px] text-ink-faint">{notice}</div>)}
           <TaskCardNotices

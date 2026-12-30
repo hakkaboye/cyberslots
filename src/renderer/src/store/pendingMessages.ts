@@ -105,12 +105,18 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
       const seq = nextSeq;
       const seqStart = prevSeq !== undefined && seq !== undefined ? (prev.seqStart ?? prevSeq) : undefined;
       const runtimePatch = envelope.runtimePatch ?? prev.runtimePatch;
+      const storeRev = envelope.storeRev ?? prev.storeRev;
+      const totalCount = envelope.totalCount ?? prev.totalCount;
+      const tailId = envelope.tailId !== undefined ? envelope.tailId : prev.tailId;
       const carry = {
         ...(lane !== undefined ? { lane } : {}),
         ...(producerEpoch !== undefined ? { producerEpoch } : {}),
         ...(seqStart !== undefined && seqStart !== seq ? { seqStart } : {}),
         ...(seq !== undefined ? { seq } : {}),
         ...(runtimePatch !== undefined ? { runtimePatch } : {}),
+        ...(storeRev !== undefined ? { storeRev } : {}),
+        ...(totalCount !== undefined ? { totalCount } : {}),
+        ...(tailId !== undefined ? { tailId } : {}),
         ...(ops.length ? { ops } : {}),
         ...(digest ? { digest } : {}),
         ...(resync ? { resync: true as const } : {}),

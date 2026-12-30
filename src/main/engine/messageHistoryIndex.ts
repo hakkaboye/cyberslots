@@ -8,18 +8,22 @@
 import { BoundedLruCache } from '@shared/boundedCache';
 import { collectPreSwitchErrorIds } from '@shared/engineSwitch';
 import type {
+  HistoryTurnOutlineItem,
   MessageHistoryIndex,
   PendingPlanAnchor,
   RaceAnchorItem,
-  TurnOutlineItem,
 } from '@shared/messagePage';
 import { computePlanVisibilitySnapshot } from '@shared/planVisibility';
+import { isTurnQuestionMessage } from '@shared/turnOutline';
 import { isRaceResultMessage, type UnifiedMessage } from '@shared/types';
 
 import { deriveUserPinLabel } from './messageBodySidecar';
 
 export interface MessageHistoryIndexHost {
   readonly isDeleting: (sessionId: string) => boolean;
+  readonly deleteGenOf?: (sessionId: string) => number;
+  readonly revFloorOf?: (sessionId: string) => number;
+  readonly awaitPendingEvict?: (sessionId: string) => Promise<void>;
   readonly peekResident: (sessionId: string) => { messages: readonly UnifiedMessage[]; rev: number } | undefined;
   readonly readMessagesStampAsync: (sessionId: string) => Promise<string | undefined>;
   readonly readMessagesColdAsync: (
@@ -46,13 +50,13 @@ function estimateHistoryIndexBytes(entry: CachedHistoryIndexEntry): number {
   );
 }
 
-/** 纯函数：由权威消息数组单次 O(N) 扫描构建全史轻索引。 */
+/** 纯函数：由权威消息数组单次 O(N) 扫描构建全史轻索引（复用 `@shared/turnOutline` 提问判据，契约 202）。 */
 export function buildMessageHistoryIndex(
   sessionId: string,
   messages: readonly UnifiedMessage[],
   storeRev: number,
 ): MessageHistoryIndex {
-  const turns: TurnOutlineItem[] = [];
+  const turns: HistoryTurnOutlineItem[] = [];
   const raceAnchors: RaceAnchorItem[] = [];
   let latestTurnId = 0;
 
@@ -93,18 +97,19 @@ export function buildMessageHistoryIndex(
       });
     }
 
+    const isQuestion = isTurnQuestionMessage(m);
     const startsNewTurn =
       !curTurn ||
-      m.kind === 'user' ||
+      isQuestion ||
       (m.turnId > 0 && curTurn.turnId > 0 && m.turnId !== curTurn.turnId);
 
     if (startsNewTurn) {
       flushTurn();
-      const pinLabel = m.kind === 'user' ? deriveUserPinLabel(m) : undefined;
-      const selectionCount = m.kind === 'user' ? (m.selectionCount ?? m.selections?.length) : undefined;
+      const pinLabel = isQuestion && m.kind === 'user' ? deriveUserPinLabel(m) : undefined;
+      const selectionCount = isQuestion && m.kind === 'user' ? (m.selectionCount ?? m.selections?.length) : undefined;
       curTurn = {
         turnId: m.turnId,
-        ...(m.kind === 'user' ? { userMsgId: m.id } : {}),
+        ...(isQuestion ? { userMsgId: m.id } : {}),
         firstMsgId: m.id,
         lastMsgId: m.id,
         msgStartIndex: i,
@@ -128,15 +133,20 @@ export function buildMessageHistoryIndex(
   flushTurn();
 
   const planSnap = computePlanVisibilitySnapshot(messages);
+  let latestPlan: PendingPlanAnchor | undefined;
   let pendingPlan: PendingPlanAnchor | undefined;
-  if (planSnap.latestPlan && planSnap.latestPlan.entries.some((e) => e.status !== 'completed')) {
+  if (planSnap.latestPlan) {
     const msgIndex = messages.lastIndexOf(planSnap.latestPlan);
-    pendingPlan = {
+    latestPlan = {
       id: planSnap.latestPlan.id,
       turnId: planSnap.latestPlan.turnId,
       msgIndex: msgIndex >= 0 ? msgIndex : messages.length - 1,
       entries: planSnap.latestPlan.entries,
+      ...(planSnap.latestPlan.sessionLevel ? { sessionLevel: true } : {}),
     };
+    if (planSnap.latestPlan.entries.some((e) => e.status !== 'completed')) {
+      pendingPlan = latestPlan;
+    }
   }
 
   const preSwitchErrorIds = [...collectPreSwitchErrorIds(messages)];
@@ -149,6 +159,8 @@ export function buildMessageHistoryIndex(
     latestTurnId,
     turns,
     ...(pendingPlan ? { pendingPlan } : {}),
+    ...(latestPlan ? { latestPlan } : {}),
+    planCurrentTurnId: planSnap.currentTurnId,
     preSwitchErrorIds,
     raceAnchors,
   };
@@ -174,8 +186,13 @@ export class MessageHistoryIndexService {
   }
 
   async readAsync(host: MessageHistoryIndexHost, sessionId: string): Promise<MessageHistoryIndex> {
+    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+    const coldRev = (): number => host.revFloorOf?.(sessionId) ?? 0;
+    const deletedSince = (): boolean =>
+      host.isDeleting(sessionId) || (host.deleteGenOf?.(sessionId) ?? 0) !== delGen;
+
     if (host.isDeleting(sessionId)) {
-      return buildMessageHistoryIndex(sessionId, [], 0);
+      return buildMessageHistoryIndex(sessionId, [], coldRev());
     }
 
     const resident = host.peekResident(sessionId);
@@ -188,19 +205,34 @@ export class MessageHistoryIndexService {
       return index;
     }
 
+    if (host.awaitPendingEvict) {
+      await host.awaitPendingEvict(sessionId);
+      if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
+      const postEvictResident = host.peekResident(sessionId);
+      if (postEvictResident) {
+        const stamp = `r${postEvictResident.rev}`;
+        const hit = this.cache.get(sessionId);
+        if (hit && hit.stamp === stamp) return hit.index;
+        const index = buildMessageHistoryIndex(sessionId, postEvictResident.messages, postEvictResident.rev);
+        this.cache.set(sessionId, { stamp, index });
+        return index;
+      }
+    }
+
     const diskStamp = await host.readMessagesStampAsync(sessionId);
+    if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
     if (diskStamp) {
       const coldStamp = normalizeColdStamp(`c:${diskStamp}`);
       const hit = this.cache.get(sessionId);
-      if (hit && hit.stamp === coldStamp) return hit.index;
+      if (hit && hit.stamp === coldStamp && hit.index.storeRev >= coldRev()) return hit.index;
     }
 
     const cold = await host.readMessagesColdAsync(sessionId);
-    if (host.isDeleting(sessionId)) {
-      return buildMessageHistoryIndex(sessionId, [], 0);
+    if (deletedSince()) {
+      return buildMessageHistoryIndex(sessionId, [], coldRev());
     }
     const postResident = host.peekResident(sessionId);
-    const storeRev = postResident ? postResident.rev : 0;
+    const storeRev = postResident ? postResident.rev : coldRev();
     const stamp = postResident ? `r${postResident.rev}` : normalizeColdStamp(cold.stamp);
     const index = buildMessageHistoryIndex(sessionId, postResident ? postResident.messages : cold.messages, storeRev);
     if (!cold.degraded) {

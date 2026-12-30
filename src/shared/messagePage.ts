@@ -65,6 +65,7 @@ export class MessagePageError extends Error {
 
 export interface MessageBodyPayload {
   text?: string;
+  command?: string;
   diff?: { path: string; oldText?: string; newText?: string };
   patch?: string;
   input?: string;
@@ -81,7 +82,7 @@ export interface MessageBodyResult {
   body: MessageBodyPayload;
 }
 
-export interface TurnOutlineItem {
+export interface HistoryTurnOutlineItem {
   turnId: number;
   userMsgId?: string;
   firstMsgId: string;
@@ -102,6 +103,7 @@ export interface PendingPlanAnchor {
   turnId: number;
   msgIndex: number;
   entries: PlanEntry[];
+  sessionLevel?: boolean;
 }
 
 export interface RaceAnchorItem {
@@ -118,8 +120,12 @@ export interface MessageHistoryIndex {
   totalCount: number;
   tailId: string | null;
   latestTurnId: number;
-  turns: TurnOutlineItem[];
+  turns: HistoryTurnOutlineItem[];
+  /** 最新未完成计划锚点（向后兼容旧消费方）。 */
   pendingPlan?: PendingPlanAnchor;
+  /** 全量 `PlanVisibilitySnapshot` 对应数据（含本回合已完成计划，供 `resolveVisiblePlanFromSnapshot` 运行态复用）。 */
+  latestPlan?: PendingPlanAnchor;
+  planCurrentTurnId?: number;
   /** 最后一个系统引擎切换分割线之前的错误消息 id 集合（与 `engineSwitch` 口径一致）。 */
   preSwitchErrorIds: string[];
   raceAnchors: RaceAnchorItem[];

@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 /**
- * chatStorePageState.test.ts — Phase 2 分页窗口状态与 `storeRev` / `tailId` 对账回归单测。
+ * chatStorePageState.test.ts — Phase 2 分页窗口状态、`storeRev`/`tailId` 对账、
+ * WindowAnchorGuard、MeasuredHeightIndex/选区保护、useDeferredToolBlobs 与 MessageItem bodyRef 回归单测。
  */
 
+import { act, createElement, createRef, type ReactElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { MessageHistoryIndex, MessagePageResult } from '@shared/messagePage';
 import type { UnifiedMessage } from '@shared/types';
 import {
   isPagedSessionWindow,
@@ -14,12 +18,43 @@ import {
 import { processProjectionTxBatch, type ProjectionTxDeps } from './chatStoreProjectionTx';
 import type { DesktopProjectorHost } from './desktopEventProjector';
 import type { ChatState, SessionUiState } from './chatStoreTypes';
+import { coalesceEngineEventEnvelopes } from './pendingMessages';
+import { useChatStore } from './chatStore';
+import { WindowAnchorGuard } from '../components/WindowAnchorGuard';
+import {
+  getSelectionProtectedItemRange,
+  MeasuredHeightIndex,
+} from '../components/messageListHeightMap';
+import { useDeferredToolBlobs } from '../components/stream/leaves/useDeferredToolBlobs';
+import MessageItem from '../components/MessageItem';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const mountedRoots: Array<{ root: Root; host: HTMLElement }> = [];
+
+function mountNode(node: ReactElement): { root: Root; host: HTMLElement } {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(node);
+  });
+  const handle = { root, host };
+  mountedRoots.push(handle);
+  return handle;
+}
 
 function msg(id: string, turnId = 1): UnifiedMessage {
   return { id, kind: 'text', turnId, text: `msg-${id}`, streaming: false, createdAt: 1000 + turnId };
 }
 
 afterEach(() => {
+  while (mountedRoots.length > 0) {
+    const item = mountedRoots.pop()!;
+    act(() => {
+      item.root.unmount();
+    });
+    item.host.remove();
+  }
   useSessionPageStore.getState().reset();
   vi.restoreAllMocks();
 });
@@ -235,5 +270,459 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
 
     expect(hydrateSession).not.toHaveBeenCalled();
     expect(hydrateSessionPage).toHaveBeenCalledWith(sid, { direction: 'tail' });
+  });
+
+  it('reconcilePagedTurnEnd 覆盖 storeRev 回退与 totalCount 错位均触发 refresh-tail，且 coalesceEngineEventEnvelopes 保留分页元数据', () => {
+    const sid = 's-rev-check';
+    const pageMsgs = [msg('m99', 10), msg('m100', 10)];
+    useSessionPageStore.getState().setPage(sid, {
+      sessionId: sid,
+      storeRev: 20,
+      totalCount: 100,
+      startIndex: 98,
+      endIndex: 100,
+      hasBefore: true,
+      hasAfter: false,
+      messages: pageMsgs,
+      approxBytes: 200,
+    });
+
+    // storeRev 回退（例如主进程热重建/撤销）→ 即使 tailId 相同也必返回 refresh-tail
+    expect(reconcilePagedTurnEnd(sid, pageMsgs, { storeRev: 15, totalCount: 100, tailId: 'm100' })).toBe('refresh-tail');
+
+    // totalCount 与 startIndex + localMessages.length 错位 → 即使 tailId 相同也必返回 refresh-tail
+    useSessionPageStore.getState().setPage(sid, {
+      sessionId: sid,
+      storeRev: 20,
+      totalCount: 100,
+      startIndex: 98,
+      endIndex: 100,
+      hasBefore: true,
+      hasAfter: false,
+      messages: pageMsgs,
+      approxBytes: 200,
+    });
+    expect(reconcilePagedTurnEnd(sid, pageMsgs, { storeRev: 21, totalCount: 102, tailId: 'm100' })).toBe('refresh-tail');
+
+    // coalesceEngineEventEnvelopes 合并多条相邻 text.delta 时不得丢失最新 storeRev / totalCount / tailId
+    const coalesced = coalesceEngineEventEnvelopes([
+      {
+        sessionId: sid,
+        ts: 1,
+        event: { type: 'text.delta', turnId: 10, text: 'a', messageId: 'm100' },
+        ops: [{ op: 'appendText', id: 'm100', text: 'a' }],
+        storeRev: 21,
+        totalCount: 100,
+        tailId: 'm100',
+      },
+      {
+        sessionId: sid,
+        ts: 2,
+        event: { type: 'text.delta', turnId: 10, text: 'b', messageId: 'm100' },
+        ops: [{ op: 'appendText', id: 'm100', text: 'b' }],
+        storeRev: 22,
+        totalCount: 101,
+        tailId: 'm100',
+      },
+    ]);
+    expect(coalesced).toHaveLength(1);
+    expect(coalesced[0]!.storeRev).toBe(22);
+    expect(coalesced[0]!.totalCount).toBe(101);
+    expect(coalesced[0]!.tailId).toBe('m100');
+  });
+
+  it('hydrateSessionPage（tail / before / after / 乱序丢弃）、loadHistoryIndex（storeRev 序守卫）与 clearSession 完整协作', async () => {
+    const sid = 's-hydrate-page';
+    const d1 = Promise.withResolvers<MessagePageResult>();
+    const d2 = Promise.withResolvers<MessagePageResult>();
+    const pageCalls: Array<{ direction?: string; cursorId?: string }> = [];
+    const sessionMessagesPage = vi.fn((_id: string, req?: { direction?: string; cursorId?: string }) => {
+      pageCalls.push({ direction: req?.direction, cursorId: req?.cursorId });
+      if (pageCalls.length === 1) return d1.promise;
+      if (pageCalls.length === 2) return d2.promise;
+      if (req?.direction === 'before') {
+        return Promise.resolve<MessagePageResult>({
+          sessionId: sid,
+          storeRev: 10,
+          totalCount: 6,
+          startIndex: 2,
+          endIndex: 4,
+          hasBefore: true,
+          hasAfter: true,
+          messages: [msg('m3', 2), msg('m4', 2)],
+          approxBytes: 120,
+        });
+      }
+      return Promise.resolve<MessagePageResult>({
+        sessionId: sid,
+        storeRev: 11,
+        totalCount: 7,
+        startIndex: 6,
+        endIndex: 7,
+        hasBefore: true,
+        hasAfter: false,
+        messages: [msg('m7', 4)],
+        approxBytes: 80,
+      });
+    });
+
+    const idxSlow = Promise.withResolvers<MessageHistoryIndex>();
+    const idxFast = Promise.withResolvers<MessageHistoryIndex>();
+    let idxCall = 0;
+    const sessionHistoryIndex = vi.fn(() => {
+      idxCall += 1;
+      return idxCall === 1 ? idxSlow.promise : idxFast.promise;
+    });
+
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessagesPage,
+      sessionHistoryIndex,
+    };
+
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sid,
+          engine: 'claude',
+          title: sid,
+          cwd: '/tmp/ws',
+          chatMode: 'work',
+          modelId: 'claude-sonnet-4-5',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'idle',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+      ui: {},
+      planVisibilityBySession: {},
+    } as never);
+
+    // 乱序竞态：先发旧 tail 请求（d1），再发新 tail 请求（d2）；d2 先返回、d1 后返回，d1 必须被丢弃！
+    const pOld = useChatStore.getState().hydrateSessionPage(sid, { direction: 'tail' });
+    const pNew = useChatStore.getState().hydrateSessionPage(sid, { direction: 'tail' });
+    d2.resolve({
+      sessionId: sid,
+      storeRev: 10,
+      totalCount: 6,
+      startIndex: 4,
+      endIndex: 6,
+      hasBefore: true,
+      hasAfter: false,
+      messages: [msg('m5', 3), msg('m6', 3)],
+      approxBytes: 120,
+    });
+    expect((await pNew)?.storeRev).toBe(10);
+    d1.resolve({
+      sessionId: sid,
+      storeRev: 1,
+      totalCount: 2,
+      startIndex: 0,
+      endIndex: 2,
+      hasBefore: false,
+      hasAfter: false,
+      messages: [msg('stale-1', 1)],
+      approxBytes: 60,
+    });
+    expect(await pOld).toBeNull();
+    expect(useChatStore.getState().ui[sid]?.messages.map((m) => m.id)).toEqual(['m5', 'm6']);
+
+    // before 向上拼接去重
+    await useChatStore.getState().hydrateSessionPage(sid, { direction: 'before', cursorId: 'm5' });
+    expect(useChatStore.getState().ui[sid]?.messages.map((m) => m.id)).toEqual(['m3', 'm4', 'm5', 'm6']);
+    expect(useSessionPageStore.getState().pages[sid]?.startIndex).toBe(2);
+
+    // after 向下拼接
+    await useChatStore.getState().hydrateSessionPage(sid, { direction: 'after', cursorId: 'm6' });
+    expect(useChatStore.getState().ui[sid]?.messages.map((m) => m.id)).toEqual(['m3', 'm4', 'm5', 'm6', 'm7']);
+    expect(useSessionPageStore.getState().pages[sid]?.hasAfter).toBe(false);
+
+    // loadHistoryIndex 乱序守卫：后发新 rev 先落，早发旧 rev 晚到绝不回滚
+    const hiOld = useChatStore.getState().loadHistoryIndex(sid);
+    const hiNew = useChatStore.getState().loadHistoryIndex(sid);
+    idxFast.resolve({
+      sessionId: sid,
+      storeRev: 11,
+      totalCount: 7,
+      tailId: 'm7',
+      latestTurnId: 4,
+      turns: [],
+      preSwitchErrorIds: [],
+      raceAnchors: [],
+    });
+    await hiNew;
+    idxSlow.resolve({
+      sessionId: sid,
+      storeRev: 2,
+      totalCount: 2,
+      tailId: 'm2',
+      latestTurnId: 1,
+      turns: [],
+      preSwitchErrorIds: [],
+      raceAnchors: [],
+    });
+    await hiOld;
+    expect(useSessionPageStore.getState().historyIndexes[sid]?.storeRev).toBe(11);
+
+    // clearSession 同时清掉 page 与 historyIndex
+    useSessionPageStore.getState().clearSession(sid);
+    expect(useSessionPageStore.getState().pages[sid]).toBeUndefined();
+    expect(useSessionPageStore.getState().historyIndexes[sid]).toBeUndefined();
+  });
+
+  it('WindowAnchorGuard：前插补偿 scrollTop（>=0.5px 通知 onAfterShift），skipCompensation / atBottom / 切会话均正确抑制', () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const contentRef = createRef<HTMLDivElement>();
+    const onAfterShift = vi.fn();
+
+    let anchorTop = 100;
+    const makeTree = (props: {
+      sessionId: string;
+      windowStart: number;
+      skipCompensation?: boolean;
+      atBottom?: boolean;
+    }): ReactElement =>
+      createElement(
+        'div',
+        { ref: scrollRef },
+        createElement(WindowAnchorGuard, {
+          enabled: true,
+          sessionId: props.sessionId,
+          windowStart: props.windowStart,
+          skipCompensation: props.skipCompensation ?? false,
+          atBottom: props.atBottom ?? false,
+          scrollRef,
+          contentRef,
+          onAfterShift,
+          children: createElement(
+            'div',
+            { ref: contentRef },
+            createElement('div', { 'data-msg-id': 'anchor-row' }, 'row'),
+          ),
+        }),
+      );
+
+    const { root } = mountNode(makeTree({ sessionId: 's1', windowStart: 10 }));
+    const scroller = scrollRef.current!;
+    const anchorRow = contentRef.current!.querySelector('[data-msg-id="anchor-row"]') as HTMLElement;
+    Object.defineProperty(scroller, 'clientHeight', { value: 400, configurable: true });
+    Object.defineProperty(scroller, 'scrollHeight', { value: 1200, configurable: true });
+    scroller.getBoundingClientRect = () => ({ top: 0, bottom: 400, left: 0, right: 400, width: 400, height: 400, x: 0, y: 0, toJSON: () => ({}) });
+    anchorRow.getBoundingClientRect = () => ({
+      top: anchorTop,
+      bottom: anchorTop + 40,
+      left: 0,
+      right: 400,
+      width: 400,
+      height: 40,
+      x: 0,
+      y: anchorTop,
+      toJSON: () => ({}),
+    });
+
+    // 1) windowStart 变化（前插导致 anchorRow 下移 120px）：scrollTop 自动补偿 +120 且回调 onAfterShift
+    // capturePrependSnapshot 会调用 2 次 getBoundingClientRect（可见性判定 + 捕获 top），applyPrependSnapshot 调用第 3 次
+    scroller.scrollTop = 300;
+    anchorTop = 100;
+    let readCount = 0;
+    anchorRow.getBoundingClientRect = () => {
+      readCount += 1;
+      const top = readCount <= 2 ? 100 : 220;
+      return { top, bottom: top + 40, left: 0, right: 400, width: 400, height: 40, x: 0, y: top, toJSON: () => ({}) };
+    };
+    act(() => {
+      root.render(makeTree({ sessionId: 's1', windowStart: 5 }));
+    });
+    expect(scroller.scrollTop).toBe(420);
+    expect(onAfterShift).toHaveBeenCalledTimes(1);
+
+    // 2) skipCompensation=true / atBottom=true / 切会话：均不改 scrollTop、不调 onAfterShift
+    onAfterShift.mockClear();
+    scroller.scrollTop = 300;
+    readCount = 0;
+    act(() => {
+      root.render(makeTree({ sessionId: 's1', windowStart: 2, skipCompensation: true }));
+    });
+    expect(scroller.scrollTop).toBe(300);
+    expect(onAfterShift).not.toHaveBeenCalled();
+
+    readCount = 0;
+    act(() => {
+      root.render(makeTree({ sessionId: 's1', windowStart: 1, atBottom: true }));
+    });
+    expect(scroller.scrollTop).toBe(300);
+    expect(onAfterShift).not.toHaveBeenCalled();
+
+    readCount = 0;
+    act(() => {
+      root.render(makeTree({ sessionId: 's2', windowStart: 0 }));
+    });
+    expect(scroller.scrollTop).toBe(300);
+    expect(onAfterShift).not.toHaveBeenCalled();
+
+    // 3) 位移 < 0.5px 不触发 onAfterShift
+    readCount = 0;
+    anchorRow.getBoundingClientRect = () => {
+      readCount += 1;
+      const top = readCount <= 2 ? 100 : 100.2;
+      return { top, bottom: top + 40, left: 0, right: 400, width: 400, height: 40, x: 0, y: top, toJSON: () => ({}) };
+    };
+    act(() => {
+      root.render(makeTree({ sessionId: 's2', windowStart: 4 }));
+    });
+    expect(onAfterShift).not.toHaveBeenCalled();
+  });
+
+  it('MeasuredHeightIndex（滞回 / 均高限幅 / LRU 2048）与 getSelectionProtectedItemRange 选区保护区间', () => {
+    const idx = new MeasuredHeightIndex();
+    const items = [
+      { type: 'msg' as const, msg: msg('a', 1) },
+      { type: 'msg' as const, msg: msg('b', 1) },
+      { type: 'msg' as const, msg: msg('c', 1) },
+    ];
+    // 冷态回落 placeholderHeightPx
+    expect(idx.estimateRangePx(items, 0, 3)).toBeGreaterThan(0);
+
+    // 滞回 < 2px 忽略抖动
+    expect(idx.record('m:a', 100)).toBe(true);
+    expect(idx.record('m:a', 101)).toBe(false);
+    expect(idx.record('m:a', 120)).toBe(true);
+    // 均高下限 32px / 上限 240px 夹持
+    const smallIdx = new MeasuredHeightIndex();
+    smallIdx.record('k1', 10);
+    expect(smallIdx.averageHeight()).toBe(32);
+    const tallIdx = new MeasuredHeightIndex();
+    tallIdx.record('k1', 900);
+    expect(tallIdx.averageHeight()).toBe(240);
+
+    // LRU 上限 2048
+    for (let i = 0; i < 2100; i += 1) idx.record(`k:${i}`, 80);
+    expect(idx.size).toBe(2048);
+
+    // getSelectionProtectedItemRange：跨节点选区准确返回 [effectiveStart + offsetMin, effectiveStart + offsetMax]
+    const scroller = document.createElement('div');
+    const content = document.createElement('div');
+    const spacer = document.createElement('div');
+    const row0 = document.createElement('div');
+    row0.setAttribute('data-msg-id', 'm0');
+    row0.textContent = 'first';
+    const row1 = document.createElement('div');
+    row1.setAttribute('data-msg-id', 'm1');
+    row1.textContent = 'second';
+    const row2 = document.createElement('div');
+    row2.setAttribute('data-msg-id', 'm2');
+    row2.textContent = 'third';
+    content.append(spacer, row0, row1, row2);
+    scroller.appendChild(content);
+    document.body.appendChild(scroller);
+    try {
+      const range = document.createRange();
+      range.setStart(row1.firstChild!, 0);
+      range.setEnd(row2.firstChild!, 3);
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      // jsdom Range.intersectsNode 兜底：显式提供标准 intersectsNode
+      if (typeof range.intersectsNode !== 'function') {
+        (range as unknown as { intersectsNode: (n: Node) => boolean }).intersectsNode = (n) =>
+          n === row1 || n === row2;
+      }
+      expect(getSelectionProtectedItemRange(scroller, 10, 3)).toEqual({ min: 11, max: 12 });
+      sel.removeAllRanges();
+      expect(getSelectionProtectedItemRange(scroller, 10, 3)).toBeNull();
+    } finally {
+      scroller.remove();
+    }
+  });
+
+  it('useDeferredToolBlobs 扩展侧车加载与瞬时 null 后重试 + MessageItem bodyRef 按需正文水合', async () => {
+    const sid = 's-deferred-ui';
+    const bodyGet = vi
+      .fn()
+      // 第一次返回 null（模拟瞬时失败/未就绪）→ 第二次打开应允许重试并成功返回全部扩展字段
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'tc-1',
+        storeRev: 1,
+        body: { patch: '@@ patch @@', input: '{"k":1}', taskPrompt: 'Do task' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'giant-text-1',
+        storeRev: 1,
+        body: { text: 'HYDRATED_GIANT_REPLY_BODY' },
+      });
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessageBodyGet: bodyGet,
+    };
+
+    const toolMsg: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      id: 'tc-1',
+      kind: 'tool_call',
+      turnId: 1,
+      toolCallId: 'call-1',
+      title: 'Heavy Tool',
+      toolKind: 'edit',
+      status: 'completed',
+      createdAt: 100,
+      content: {
+        patchRef: { kind: 'sidecar-blob', ref: 'a'.repeat(32) + '.json', bytes: 20_000 },
+        inputRef: { kind: 'sidecar-blob', ref: 'b'.repeat(32) + '.json', bytes: 20_000 },
+        taskPromptRef: { kind: 'sidecar-blob', ref: 'c'.repeat(32) + '.json', bytes: 20_000 },
+      },
+    };
+
+    let latest: ReturnType<typeof useDeferredToolBlobs> | undefined;
+    function Probe({ open }: { open: boolean }): null {
+      latest = useDeferredToolBlobs(sid, toolMsg, open);
+      return null;
+    }
+
+    const { root } = mountNode(createElement(Probe, { open: true }));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest?.error).toBe(true);
+    expect(latest?.patch).toBeUndefined();
+
+    // 关闭再重开：因为 null 未锁死 loadedIdentityRef，必须允许重试并成功拿到 patch/input/taskPrompt
+    act(() => {
+      root.render(createElement(Probe, { open: false }));
+    });
+    act(() => {
+      root.render(createElement(Probe, { open: true }));
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(latest?.error).toBe(false);
+    expect(latest?.patch).toBe('@@ patch @@');
+    expect(latest?.input).toBe('{"k":1}');
+    expect(latest?.taskPrompt).toBe('Do task');
+
+    // MessageItem：含 bodyRef 且 text='' 的超大文本消息默认显示按需展开入口，点击后通过 sessionMessageBodyGet 水合全文
+    const deferredTextMsg: UnifiedMessage = {
+      id: 'giant-text-1',
+      kind: 'text',
+      turnId: 2,
+      createdAt: 200,
+      streaming: false,
+      text: '',
+      bodyRef: { kind: 'sidecar-blob', ref: 'inline', bytes: 700_000 },
+    };
+    const { host } = mountNode(createElement(MessageItem, { msg: deferredTextMsg, sessionId: sid }));
+    const expandBtn = host.querySelector('button');
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('HYDRATED_GIANT_REPLY_BODY');
   });
 });

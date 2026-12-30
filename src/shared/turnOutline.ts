@@ -36,6 +36,10 @@ export interface TurnOutlineSourceMessage {
   documentNames?: readonly string[];
   attachments?: readonly unknown[];
   selections?: readonly unknown[];
+  selectionSummaries?: readonly unknown[];
+  selectionCount?: number;
+  selectionsRef?: unknown;
+  pinLabel?: string;
   sessionLinks?: readonly SessionLinkDraftItem[];
   raceResult?: unknown;
   sessionLevel?: boolean;
@@ -155,7 +159,8 @@ function summarizeAnswerText(answer: string): { heading?: string; snippet?: stri
   };
 }
 
-/** 仅对单轮计算悬停预览所需的回答标题与摘要（与 `collectTurnOutline` 配对逻辑 100% 同源，避免非悬停态全史跑正则）。 */
+/** 仅对单轮计算悬停预览所需的回答标题与摘要（与 `collectTurnOutline` 配对逻辑 100% 同源，避免非悬停态全史跑正则）。
+ *  若 `messages` 在 `turns` 构建后发生了非用户消息增删导致 `msgIndex` 偏移，按 `id` 回退对齐防错位预览。 */
 export function extractTurnPreviewSummary(
   messages: readonly TurnOutlineSourceMessage[],
   turns: readonly TurnOutlineItem[],
@@ -163,8 +168,14 @@ export function extractTurnPreviewSummary(
 ): { heading?: string; snippet?: string } {
   const target = turns[turnIndex];
   if (!target) return {};
-  const msg = messages[target.msgIndex];
-  if (!msg) return {};
+  const resolveMsgIndex = (item: TurnOutlineItem): number => {
+    const direct = messages[item.msgIndex];
+    if (direct && direct.id === item.id) return item.msgIndex;
+    return messages.findIndex((m) => m.id === item.id);
+  };
+  const targetIdx = resolveMsgIndex(target);
+  if (targetIdx < 0) return {};
+  const msg = messages[targetIdx]!;
 
   let answer: string | undefined;
   if (msg.turnId > 0) {
@@ -173,11 +184,15 @@ export function extractTurnPreviewSummary(
     let earliestTurn = turnIndex;
     while (earliestTurn > 0) {
       const prev = turns[earliestTurn - 1]!;
-      const prevMsg = messages[prev.msgIndex];
+      const prevIdx = resolveMsgIndex(prev);
+      const prevMsg = prevIdx >= 0 ? messages[prevIdx] : undefined;
       if (!prevMsg || prevMsg.turnId !== msg.turnId) break;
       earliestTurn -= 1;
     }
-    startIdx = earliestTurn > 0 ? turns[earliestTurn - 1]!.msgIndex + 1 : 0;
+    if (earliestTurn > 0) {
+      const beforeIdx = resolveMsgIndex(turns[earliestTurn - 1]!);
+      startIdx = beforeIdx >= 0 ? beforeIdx + 1 : 0;
+    }
     for (let i = startIdx; i < messages.length; i += 1) {
       const m = messages[i]!;
       if (m.kind === 'text' && m.turnId === msg.turnId && typeof m.text === 'string' && m.text.length > 0) {
@@ -185,12 +200,16 @@ export function extractTurnPreviewSummary(
         break;
       }
       // 一旦越过当前 turnId 进入更大真实回合且已过目标位置，无需继续扫至数组末尾。
-      if (i > target.msgIndex && m.turnId > msg.turnId) break;
+      if (i > targetIdx && m.turnId > msg.turnId) break;
     }
   }
   if (!answer) {
-    const end = turnIndex + 1 < turns.length ? turns[turnIndex + 1]!.msgIndex : messages.length;
-    for (let i = target.msgIndex + 1; i < end; i += 1) {
+    let end = messages.length;
+    if (turnIndex + 1 < turns.length) {
+      const nextIdx = resolveMsgIndex(turns[turnIndex + 1]!);
+      if (nextIdx >= 0) end = nextIdx;
+    }
+    for (let i = targetIdx + 1; i < end; i += 1) {
       const x = messages[i]!;
       if (x.kind === 'text' && typeof x.text === 'string' && x.text.length > 0) {
         answer = x.text;
@@ -256,7 +275,11 @@ export function collectTurnOutline(
     const { msg, pos } = entries[e]!;
     const rawText = typeof msg.text === 'string' ? msg.text : '';
     const expandedText = formatSessionLinkPlainText(rawText, msg.sessionLinks);
-    const question = expandedText.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(msg.selections);
+    const question =
+      expandedText.replace(/\s+/g, ' ').trim() ||
+      formatPinnedQuestionSelections(msg.selections) ||
+      formatPinnedQuestionSelections(msg.selectionSummaries) ||
+      (typeof msg.pinLabel === 'string' ? msg.pinLabel.replace(/\s+/g, ' ').trim() : '');
 
     let isOptimisticDuplicate = false;
     if (msg.turnId === -1) {
@@ -275,7 +298,11 @@ export function collectTurnOutline(
           const xRaw = typeof x.text === 'string' ? x.text : '';
           const xExpanded = formatSessionLinkPlainText(xRaw, x.sessionLinks);
           if (rawText.trim().length > 0 && (xRaw === rawText || xExpanded === expandedText)) return true;
-          const xQ = xExpanded.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(x.selections);
+          const xQ =
+            xExpanded.replace(/\s+/g, ' ').trim() ||
+            formatPinnedQuestionSelections(x.selections) ||
+            formatPinnedQuestionSelections(x.selectionSummaries) ||
+            (typeof x.pinLabel === 'string' ? x.pinLabel.replace(/\s+/g, ' ').trim() : '');
           return question.length > 0 && xQ === question;
         };
 

@@ -63,10 +63,16 @@ function sha256File(filePath: string): string {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
+function isCiEnvTruthy(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const v = raw.trim().toLowerCase();
+  return v.length > 0 && v !== '0' && v !== 'false';
+}
+
 function acceptRegression(metrics: Metrics): Metric | undefined {
   const metric = process.env.CS_ENVELOPE_ACCEPT_METRIC as Metric | undefined;
   if (!metric) return undefined;
-  if (process.env.GITHUB_ACTIONS === 'true' || process.env.CI === 'true') {
+  if (isCiEnvTruthy(process.env.GITHUB_ACTIONS) || isCiEnvTruthy(process.env.CI)) {
     throw new Error('accept-regression is forbidden in CI / GITHUB_ACTIONS');
   }
   if (!METRICS.includes(metric)) throw new Error(`unknown envelope metric ${metric}`);

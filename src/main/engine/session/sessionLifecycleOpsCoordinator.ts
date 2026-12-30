@@ -57,7 +57,7 @@ import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverForEngine } from '../compactionHistory';
 import { forkIdentityForMeta } from '../historySeed';
 import type { MessageStore } from '../messageStore';
-import { hydrateUserSelectionsAsync } from '../messageBodySidecar';
+import { hydrateUserSelectionsFromStore } from '../messageBodySidecar';
 import { isUnfinishedSubagentCard } from '../subagentHandoverProgress';
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
@@ -110,6 +110,7 @@ export interface LifecycleOpsHost {
         | 'getHydratedSync'
         | 'getHydratedAsync'
         | 'hydrateMessagesSync'
+        | 'hydrateUserSelectionsAsync'
         | 'isResident'
         | 'hasUnsettledDiskWrites'
         | 'diskFullStamp'
@@ -803,6 +804,7 @@ export class SessionLifecycleOpsCoordinator {
         () => this.computeChangesList(s, spec, Boolean(clearScoped)),
         {
           fresh: true,
+          safetyGate: spec.classifyFresh,
           prepareFresh: clearScoped ? () => clearScoped.call(this.host.changes, sessionId, s.meta.cwd) : undefined,
         },
       );
@@ -841,7 +843,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
-        ...(spec.classifyFresh ? { fresh: true } : {}),
+        ...(spec.classifyFresh ? { fresh: true } : { snapshotFresh: spec.gateFresh }),
       });
       if (states.size === 0) return entries;
       return entries.map((entry) => {
@@ -1320,7 +1322,8 @@ export class SessionLifecycleOpsCoordinator {
       });
 
       completed = true;
-      const hydratedSelections = await hydrateUserSelectionsAsync(
+      const hydratedSelections = await hydrateUserSelectionsFromStore(
+        this.host.messageStore,
         join(this.host.userDataDir, 'messages'),
         sessionId,
         target,

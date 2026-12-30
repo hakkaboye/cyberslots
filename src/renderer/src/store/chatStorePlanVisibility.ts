@@ -91,11 +91,12 @@ function tryDeriveFromOps(
       }
       continue;
     }
-    // 非尾部原位替换：只要既不是 plan 也不覆盖当前 latestPlan，且尾部真实 turnId 未被破坏，即可 O(1) 放行。
+    // 非尾部原位替换：只要既不是 plan 也不覆盖当前 latestPlan，且尾部真实 turnId 与当前项 turnId 均未改变归属，即可 O(1) 放行。
     if (op.afterId === null) {
       if (msg.kind === 'plan' || (latestPlan && latestPlan.id === msg.id)) return null;
+      if (msg.turnId > 0 && msg.turnId !== currentTurnId) return null;
       const tail = nextMessages[nextMessages.length - 1];
-      if (!tail || (tail.turnId > 0 && tail.turnId !== currentTurnId)) return null;
+      if (!tail || tail.turnId <= 0 || tail.turnId !== currentTurnId) return null;
       continue;
     }
     // 非尾部插入（afterId != tailId）：可能插在 latestPlan 之后或改变尾序，保守回算。

@@ -211,6 +211,8 @@ export class ChangeTracker {
   private readonly discardGen = new Map<string, number>();
   /** 历史补账生命周期代次：onTurnStart / clear / clearState / prepareRebind / discard / undoRevert 时递增，拦截迟到异步写回。 */
   private readonly lifecycleGen = new Map<string, number>();
+  /** 磁盘台账清零/删除代次：仅 clear() 与 clearState() 递增，专用于 ChangeTrackerLedgerQueue 防删后复活（绝不随 onTurnStart/revert 误递增）。 */
+  private readonly ledgerResetGen = new Map<string, number>();
   /** onTurnStart / rebindRoot 异步 awaitRebind/snapshot 窗口内的写信号暂存（完成后折叠进 PendingTurn）。 */
   private readonly inFlightTurnStarts = new Map<string, InFlightTurnStart>();
   /** 已收到 turn.ended、但对应 onTurnStart/rebindRoot 快照仍在途的回合（FIFO）：
@@ -1437,6 +1439,7 @@ export class ChangeTracker {
     this.deleted.add(sessionId);
     this.backgroundAttributions.delete(sessionId);
     this.bumpLifecycleGen(sessionId);
+    this.bumpLedgerResetGen(sessionId);
     this.bumpDiscardGen(sessionId);
     this.inFlightTurnStarts.delete(sessionId);
     this.closedInFlightStarts.delete(sessionId);
@@ -1449,6 +1452,14 @@ export class ChangeTracker {
 
   private bumpLifecycleGen(sessionId: string): void {
     this.lifecycleGen.set(sessionId, (this.lifecycleGen.get(sessionId) ?? 0) + 1);
+  }
+
+  private ledgerResetGeneration(sessionId: string): number {
+    return this.ledgerResetGen.get(sessionId) ?? 0;
+  }
+
+  private bumpLedgerResetGen(sessionId: string): void {
+    this.ledgerResetGen.set(sessionId, (this.ledgerResetGen.get(sessionId) ?? 0) + 1);
   }
 
   private bumpPendingTurnGen(sessionId: string): void {
@@ -1482,6 +1493,7 @@ export class ChangeTracker {
     preserveClosedInFlights?: InFlightTurnStart[],
   ): void {
     this.bumpLifecycleGen(sessionId);
+    this.bumpLedgerResetGen(sessionId);
     this.bumpPendingTurnGen(sessionId);
     this.sessions.delete(sessionId);
     // 置位 loaded 而非删除：异步 enqueueDelete 尚未 unlink 完之前，禁止同进程 ensureLoaded 把旧盘台账复活。
@@ -1508,8 +1520,8 @@ export class ChangeTracker {
     this.ledgerQueue.enqueueDelete(
       this.ledgerHost(),
       sessionId,
-      this.lifecycleGeneration(sessionId),
-      (id) => this.lifecycleGeneration(id),
+      this.ledgerResetGeneration(sessionId),
+      (id) => this.ledgerResetGeneration(id),
     );
   }
 
@@ -2451,8 +2463,8 @@ export class ChangeTracker {
     this.ledgerQueue.enqueuePersist(
       this.ledgerHost(),
       sessionId,
-      this.lifecycleGeneration(sessionId),
-      (id) => this.lifecycleGeneration(id),
+      this.ledgerResetGeneration(sessionId),
+      (id) => this.ledgerResetGeneration(id),
     );
   }
 }

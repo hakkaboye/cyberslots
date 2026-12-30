@@ -1,8 +1,9 @@
 import { mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tempDir = vi.hoisted(() => {
+  process.env.CS_LOG_LEVEL = 'debug';
   const sep = process.platform === 'win32' ? '\\' : '/';
   const raw = process.env.TEMP || process.env.TMP || (process.platform === 'win32' ? process.cwd() : '/tmp');
   return `${raw}${sep}cs-logger-async-${process.pid}-${Date.now()}`;
@@ -38,32 +39,69 @@ afterEach(async () => {
   mkdirSync(logDir(), { recursive: true });
 });
 
+afterAll(async () => {
+  await flushLogsAsync();
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
 describe('logger 主进程选择性异步微批与顺序保障', () => {
-  it('log.info 异步微批落盘并在 flushLogsAsync 后完整可读', async () => {
+  it('log.info / log.debug 真正进入异步缓冲（同步调用瞬间零落盘），经 setImmediate 自动排空后完整可读', async () => {
     log.info('perf.test', 'msg-1');
-    log.info('perf.test', 'msg-2');
-    await flushLogsAsync();
+    log.debug('perf.test', 'msg-2-debug');
+    // 反假绿：未到下轮事件循环前不得同步落盘（退化回同步 writeLine 此断言必红）
+    expect(readMainLogLines()).toHaveLength(0);
+
+    // 不显式调 flushLogsAsync，等待 setImmediate 自主排空
+    await new Promise<void>((resolve) => setTimeout(resolve, 40));
     const lines = readMainLogLines();
-    expect(lines.map((l) => l.msg)).toEqual(['msg-1', 'msg-2']);
+    expect(lines.map((l) => `${l.level}:${l.msg}`)).toEqual(['info:msg-1', 'debug:msg-2-debug']);
   });
 
-  it('log.warn 同步落盘前先刷空待写 info 缓冲，严保磁盘时间序且不丢日志', () => {
+  it('log.warn / log.error 同步落盘前先刷空待写 info 缓冲，且在途 drainAsync 期间也严保磁盘 FIFO 时间序', async () => {
     log.info('app.test', 'before-warn-1');
     log.info('app.test', 'before-warn-2');
     log.warn('app.test', 'critical-warn');
+    log.info('app.test', 'before-error-3');
+    log.error('app.test', 'critical-error');
     const lines = readMainLogLines();
     expect(lines.map((l) => `${l.level}:${l.msg}`)).toEqual([
       'info:before-warn-1',
       'info:before-warn-2',
       'warn:critical-warn',
+      'info:before-error-3',
+      'error:critical-error',
+    ]);
+
+    // 触发异步 drainAsync 在途时追加 info + error：必须严格 FIFO 不乱序
+    log.info('app.race', 'step-1');
+    const drainingPromise = flushLogsAsync();
+    log.info('app.race', 'step-2');
+    log.error('app.race', 'step-3');
+    await drainingPromise;
+    await flushLogsAsync();
+    const afterRace = readMainLogLines().filter((l) => l.scope === 'app.race');
+    expect(afterRace.map((l) => `${l.level}:${l.msg}`)).toEqual([
+      'info:step-1',
+      'info:step-2',
+      'error:step-3',
     ]);
   });
 
-  it('flushLogsSync 同步排空待写 info 缓冲（退出路径零丢失）', () => {
+  it('高水位（≥256 行）自动同步泄洪防无界积压，flushLogsSync 退出路径零丢失', () => {
+    for (let i = 0; i < 260; i += 1) {
+      log.info('app.burst', `burst-${i}`);
+    }
+    // 256 行触发高水位立即同步刷盘，磁盘已可见前 256 条
+    expect(readMainLogLines().length).toBeGreaterThanOrEqual(256);
+
     log.info('app.shutdown', 'closing-step-1');
     log.info('app.shutdown', 'closing-step-2');
     flushLogsSync();
-    const lines = readMainLogLines();
-    expect(lines.map((l) => l.msg)).toEqual(['closing-step-1', 'closing-step-2']);
+    const all = readMainLogLines();
+    expect(all.filter((l) => l.scope === 'app.burst')).toHaveLength(260);
+    expect(all.filter((l) => l.scope === 'app.shutdown').map((l) => l.msg)).toEqual([
+      'closing-step-1',
+      'closing-step-2',
+    ]);
   });
 });

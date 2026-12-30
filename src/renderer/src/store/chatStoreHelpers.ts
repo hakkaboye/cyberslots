@@ -18,6 +18,7 @@ import { removePendingMessage as removePendingMessageFromState } from './pending
 import { persistDismissMap } from './dismissMap';
 import { bumpFileToolTick, messageMatchesFileTool } from './fileToolTick';
 import { findPendingRequest, planProgress } from './sessionCardSummary';
+import { isPagedSessionWindow, useSessionPageStore } from './chatStorePageState';
 import { syncPlanVisibilityMap, type SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
 import { showToast } from './toastStore';
 import type {
@@ -219,6 +220,8 @@ export function applySessionMessagesTruncated(
   const ui = get().ui[payload.sessionId];
   bumpSwarmRefreshSeq(payload.sessionId);
   clearSessionSwarmDismiss(set, get, payload.sessionId);
+  const wasPaged = isPagedSessionWindow(payload.sessionId);
+  useSessionPageStore.getState().clearSession(payload.sessionId);
   if (!ui) return;
   const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
   // 回退 = 引擎会话被换新（主进程 close → 台账 reset）。即使本端视图里已找不到
@@ -244,10 +247,15 @@ export function applySessionMessagesTruncated(
     };
   });
   if (removedFileTool) bumpFileToolTick(payload.sessionId);
+  // 若当前视图处于分页局部窗口且回退锚点位于已加载起始页之前（idx < 0），立刻重拉新尾页清理幽灵消息。
+  if (idx < 0 && wasPaged && ui.hydrated) {
+    void get().hydrateSessionPage(payload.sessionId, { direction: 'tail' }).catch(() => undefined);
+  }
 }
 
 /** 本地回退后同步截断视图消息并按需推进 `fileToolTick`。 */
 export function applyLocalUndoUi(set: ChatSetFn, sessionId: string, messageId: string): void {
+  useSessionPageStore.getState().clearSession(sessionId);
   let removedFileTool = false;
   mutateUi(set, sessionId, (ui) => {
     const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);

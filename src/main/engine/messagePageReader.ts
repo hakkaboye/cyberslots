@@ -19,9 +19,12 @@ import {
   type MessagePageRequest,
   type MessagePageResult,
 } from '@shared/messagePage';
+import { toSelectionSummaries } from '@shared/selectionChips';
+import { cutText } from '@shared/text';
 import type { SidecarBlobRef, ToolCallContent, UnifiedMessage } from '@shared/types';
 
 import {
+  deriveUserPinLabel,
   INLINE_DEFERRED_BODY_REF,
   resolveMessageBodyAsync,
 } from './messageBodySidecar';
@@ -41,6 +44,9 @@ export interface MessagePageHost {
   readonly snapshotFile: (sessionId: string) => string;
   readonly journalFile: (sessionId: string) => string;
   readonly isDeleting: (sessionId: string) => boolean;
+  readonly deleteGenOf?: (sessionId: string) => number;
+  readonly revFloorOf?: (sessionId: string) => number;
+  readonly awaitPendingEvict?: (sessionId: string) => Promise<void>;
   readonly peekResident: (sessionId: string) => { messages: readonly UnifiedMessage[]; rev: number } | undefined;
   readonly readMessagesColdAsync: (
     sessionId: string,
@@ -138,8 +144,9 @@ function resolveRangeFromMeta(
   }
 
   // 对齐回合边界（不越界、最多温和扩展 24 条避免超巨型单回合读穿）。
+  // `direction === 'after'` 绝不向 cursor 左侧回扩，否则会与已加载页重叠并在超预算裁尾时陷入原地死循环。
   const maxTurnExpand = 24;
-  if (startIndex > 0 && startIndex < endIndex) {
+  if (req.direction !== 'after' && startIndex > 0 && startIndex < endIndex) {
     const startTurn = items[startIndex]!.turnId;
     if (startTurn > 0) {
       let expanded = 0;
@@ -182,10 +189,14 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
     let next = msg;
     if (next.selections && next.selections.length > 0) {
       const { selections, ...rest } = next;
+      const pinLabel = deriveUserPinLabel(next);
+      const selectionSummaries = toSelectionSummaries(selections);
       next = {
         ...rest,
         selectionsRef: makeInlineRef(Buffer.byteLength(JSON.stringify(selections), 'utf8'), selections.length),
+        ...(selectionSummaries ? { selectionSummaries } : {}),
         selectionCount: selections.length,
+        ...(pinLabel ? { pinLabel } : {}),
       };
       changed = true;
     }
@@ -267,7 +278,12 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
       changed = true;
     }
     if (typeof nextContent.command === 'string' && nextContent.command.length > 1024) {
-      nextContent = { ...nextContent, command: nextContent.command.slice(0, 1024) };
+      const bytes = Buffer.byteLength(nextContent.command, 'utf8');
+      nextContent = {
+        ...nextContent,
+        command: cutText(nextContent.command, 1024),
+        commandRef: makeInlineRef(bytes),
+      };
       changed = true;
     }
     if (changed) return { next: { ...msg, content: nextContent }, changed: true };
@@ -275,19 +291,31 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
   }
   if ((msg.kind === 'permission' || msg.kind === 'ask_user') && typeof msg.body === 'string' && msg.body.length > 0) {
     return {
-      next: { ...msg, body: '' },
+      next: {
+        ...msg,
+        body: '',
+        bodyRef: makeInlineRef(Buffer.byteLength(msg.body, 'utf8')),
+      },
       changed: true,
     };
   }
   if (msg.kind === 'error' && msg.message.length > 2048) {
     return {
-      next: { ...msg, message: msg.message.slice(0, 2048) },
+      next: {
+        ...msg,
+        message: cutText(msg.message, 2048),
+        bodyRef: makeInlineRef(Buffer.byteLength(msg.message, 'utf8')),
+      },
       changed: true,
     };
   }
   if (msg.kind === 'system' && msg.text.length > 2048) {
     return {
-      next: { ...msg, text: msg.text.slice(0, 2048) },
+      next: {
+        ...msg,
+        text: cutText(msg.text, 2048),
+        bodyRef: makeInlineRef(Buffer.byteLength(msg.text, 'utf8')),
+      },
       changed: true,
     };
   }
@@ -317,6 +345,7 @@ function buildBudgetedPageResult(opts: {
   const omittedSet = new Set<string>();
   const localFocus = () => Math.max(0, Math.min(messages.length - 1, opts.focusIndex - startIndex));
 
+  // 计量阶段以 `opts.maxBytes` 占位（最坏位数宽度），确保回填实际 approxBytes 后字节数绝不超界。
   const assemble = (): MessagePageResult => ({
     sessionId: opts.sessionId,
     storeRev: opts.storeRev,
@@ -327,7 +356,7 @@ function buildBudgetedPageResult(opts: {
     hasAfter: endIndex < opts.totalCount,
     messages,
     ...(omittedSet.size > 0 ? { omittedMessageIds: [...omittedSet] } : {}),
-    approxBytes: 0,
+    approxBytes: opts.maxBytes,
   });
 
   // Step 1: 估算并按远离焦点侧收窄消息窗口（永不丢弃 anchor/focus 消息）。
@@ -338,8 +367,12 @@ function buildBudgetedPageResult(opts: {
   while (exceeds() && messages.length > 1) {
     const focus = localFocus();
     if (opts.direction === 'after') {
-      messages.pop();
-      endIndex -= 1;
+      if (focus < messages.length - 1) {
+        messages.pop();
+        endIndex -= 1;
+      } else {
+        break;
+      }
     } else if (opts.direction === 'anchor') {
       const leftDist = focus;
       const rightDist = messages.length - 1 - focus;
@@ -383,10 +416,13 @@ function buildBudgetedPageResult(opts: {
     }
   }
 
-  const finalApproxBytes = Math.max(sizes.utf8Bytes, 0);
+  const finalApproxBytes = Buffer.byteLength(
+    JSON.stringify({ ...candidate, approxBytes: sizes.utf8Bytes }),
+    'utf8',
+  );
   return {
     ...candidate,
-    approxBytes: finalApproxBytes,
+    approxBytes: Math.min(finalApproxBytes, opts.maxBytes),
   };
 }
 
@@ -412,35 +448,64 @@ export function sliceMessagesForPage(
   });
 }
 
-/** 热冷统一消息分页入口（热态零 IO，冷态优先 `.idx.json` 局部字节读，绝不污染常驻缓存）。 */
+function isDeletedSince(host: MessagePageHost, sessionId: string, delGenAtStart: number): boolean {
+  return host.isDeleting(sessionId) || (host.deleteGenOf?.(sessionId) ?? 0) !== delGenAtStart;
+}
+
+function coldRevOf(host: MessagePageHost, sessionId: string): number {
+  return host.revFloorOf?.(sessionId) ?? 0;
+}
+
+/** 热冷统一消息分页入口（热态零 IO，冷态等在途淘汰落盘后优先 `.idx.json` 局部字节读，绝不污染常驻缓存）。 */
 export async function readMessagePageAsync(
   host: MessagePageHost,
   sessionId: string,
   req?: MessagePageRequest,
 ): Promise<MessagePageResult> {
+  const delGen = host.deleteGenOf?.(sessionId) ?? 0;
   if (host.isDeleting(sessionId)) {
-    return sliceMessagesForPage([], req, sessionId, 0);
+    return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
   }
   const resident = host.peekResident(sessionId);
   if (resident) {
     return sliceMessagesForPage(resident.messages, req, sessionId, resident.rev);
   }
 
+  if (host.awaitPendingEvict) {
+    await host.awaitPendingEvict(sessionId);
+    if (isDeletedSince(host, sessionId, delGen)) {
+      return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+    }
+    const postEvictResident = host.peekResident(sessionId);
+    if (postEvictResident) {
+      return sliceMessagesForPage(postEvictResident.messages, req, sessionId, postEvictResident.rev);
+    }
+  }
+
   const norm = normalizePageRequest(req);
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, coldIndexFileForSnapshot(snapFile));
+  if (isDeletedSince(host, sessionId, delGen)) {
+    return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+  }
   if (coldIdx) {
     const { startIndex, endIndex, focusIndex } = resolveRangeFromMeta(coldIdx.items, norm);
-    const slice = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, startIndex, endIndex);
-    if (slice !== null && !host.isDeleting(sessionId)) {
+    const slice = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, startIndex, endIndex, {
+      snapSize: coldIdx.snapSize,
+      snapMtimeMs: coldIdx.snapMtimeMs,
+    });
+    if (isDeletedSince(host, sessionId, delGen)) {
+      return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+    }
+    if (slice !== null) {
       const racedResident = host.peekResident(sessionId);
       if (racedResident) {
         return sliceMessagesForPage(racedResident.messages, req, sessionId, racedResident.rev);
       }
       return buildBudgetedPageResult({
         sessionId,
-        storeRev: 0,
+        storeRev: coldRevOf(host, sessionId),
         totalCount: coldIdx.totalCount,
         startIndex,
         endIndex,
@@ -453,47 +518,74 @@ export async function readMessagePageAsync(
   }
 
   const cold = await host.readMessagesColdAsync(sessionId);
-  if (host.isDeleting(sessionId)) {
-    return sliceMessagesForPage([], req, sessionId, 0);
+  if (isDeletedSince(host, sessionId, delGen)) {
+    return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
   }
   const postResident = host.peekResident(sessionId);
-  const storeRev = postResident ? postResident.rev : 0;
+  const storeRev = postResident ? postResident.rev : coldRevOf(host, sessionId);
   return sliceMessagesForPage(postResident ? postResident.messages : cold.messages, req, sessionId, storeRev);
 }
 
-/** 热冷统一单条消息正文按需回读（冷态优先 `.idx.json` 单条字节读取，零常驻污染、零同步 FS）。 */
+/** 热冷统一单条消息正文按需回读（冷态等在途淘汰后优先 `.idx.json` 单条字节读取，零常驻污染、零同步 FS）。 */
 export async function readMessageBodyColdAwareAsync(
   host: MessagePageHost,
   sessionId: string,
   messageId: string,
 ): Promise<MessageBodyResult | undefined> {
+  const delGen = host.deleteGenOf?.(sessionId) ?? 0;
   if (host.isDeleting(sessionId)) return undefined;
   const resident = host.peekResident(sessionId);
   if (resident) {
     return resolveMessageBodyAsync(host.messagesDir(), sessionId, resident.messages, messageId, resident.rev);
   }
 
+  if (host.awaitPendingEvict) {
+    await host.awaitPendingEvict(sessionId);
+    if (isDeletedSince(host, sessionId, delGen)) return undefined;
+    const postEvictResident = host.peekResident(sessionId);
+    if (postEvictResident) {
+      return resolveMessageBodyAsync(
+        host.messagesDir(),
+        sessionId,
+        postEvictResident.messages,
+        messageId,
+        postEvictResident.rev,
+      );
+    }
+  }
+
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, coldIndexFileForSnapshot(snapFile));
+  if (isDeletedSince(host, sessionId, delGen)) return undefined;
   if (coldIdx) {
     const targetIdx = coldIdx.items.findIndex((item: ColdMessageIndexItem) => item.id === messageId);
     if (targetIdx < 0) return undefined;
-    const single = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, targetIdx, targetIdx + 1);
+    const single = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, targetIdx, targetIdx + 1, {
+      snapSize: coldIdx.snapSize,
+      snapMtimeMs: coldIdx.snapMtimeMs,
+    });
+    if (isDeletedSince(host, sessionId, delGen)) return undefined;
     if (single && single.length === 1) {
-      return resolveMessageBodyAsync(host.messagesDir(), sessionId, single, messageId, 0);
+      return resolveMessageBodyAsync(
+        host.messagesDir(),
+        sessionId,
+        single,
+        messageId,
+        coldRevOf(host, sessionId),
+      );
     }
   }
 
   const cold = await host.readMessagesColdAsync(sessionId);
-  if (host.isDeleting(sessionId)) return undefined;
+  if (isDeletedSince(host, sessionId, delGen)) return undefined;
   const postResident = host.peekResident(sessionId);
   return resolveMessageBodyAsync(
     host.messagesDir(),
     sessionId,
     postResident ? postResident.messages : cold.messages,
     messageId,
-    postResident ? postResident.rev : 0,
+    postResident ? postResident.rev : coldRevOf(host, sessionId),
   );
 }
 
@@ -503,18 +595,29 @@ export async function messageExistsColdAwareAsync(
   sessionId: string,
   messageId: string,
 ): Promise<boolean> {
+  const delGen = host.deleteGenOf?.(sessionId) ?? 0;
   if (host.isDeleting(sessionId)) return false;
   const resident = host.peekResident(sessionId);
   if (resident) {
     return resident.messages.some((m) => m.kind === 'user' && m.id === messageId);
   }
+  if (host.awaitPendingEvict) {
+    await host.awaitPendingEvict(sessionId);
+    if (isDeletedSince(host, sessionId, delGen)) return false;
+    const postEvictResident = host.peekResident(sessionId);
+    if (postEvictResident) {
+      return postEvictResident.messages.some((m) => m.kind === 'user' && m.id === messageId);
+    }
+  }
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, coldIndexFileForSnapshot(snapFile));
+  if (isDeletedSince(host, sessionId, delGen)) return false;
   if (coldIdx) {
     return coldIdx.items.some((item) => item.kind === 'user' && item.id === messageId);
   }
   const cold = await host.readMessagesColdAsync(sessionId);
+  if (isDeletedSince(host, sessionId, delGen)) return false;
   return cold.messages.some((m) => m.kind === 'user' && m.id === messageId);
 }
 
@@ -523,14 +626,23 @@ export async function hasMessagesColdAwareAsync(
   host: MessagePageHost,
   sessionId: string,
 ): Promise<boolean> {
+  const delGen = host.deleteGenOf?.(sessionId) ?? 0;
   if (host.isDeleting(sessionId)) return false;
   const resident = host.peekResident(sessionId);
   if (resident) return resident.messages.length > 0;
+  if (host.awaitPendingEvict) {
+    await host.awaitPendingEvict(sessionId);
+    if (isDeletedSince(host, sessionId, delGen)) return false;
+    const postEvictResident = host.peekResident(sessionId);
+    if (postEvictResident) return postEvictResident.messages.length > 0;
+  }
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, coldIndexFileForSnapshot(snapFile));
+  if (isDeletedSince(host, sessionId, delGen)) return false;
   if (coldIdx) return coldIdx.totalCount > 0;
   const cold = await host.readMessagesColdAsync(sessionId);
+  if (isDeletedSince(host, sessionId, delGen)) return false;
   return cold.messages.length > 0;
 }
 
@@ -539,18 +651,34 @@ export async function lastMessageColdAwareAsync(
   host: MessagePageHost,
   sessionId: string,
 ): Promise<UnifiedMessage | undefined> {
+  const delGen = host.deleteGenOf?.(sessionId) ?? 0;
   if (host.isDeleting(sessionId)) return undefined;
   const resident = host.peekResident(sessionId);
   if (resident) return resident.messages[resident.messages.length - 1];
+  if (host.awaitPendingEvict) {
+    await host.awaitPendingEvict(sessionId);
+    if (isDeletedSince(host, sessionId, delGen)) return undefined;
+    const postEvictResident = host.peekResident(sessionId);
+    if (postEvictResident) return postEvictResident.messages[postEvictResident.messages.length - 1];
+  }
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, coldIndexFileForSnapshot(snapFile));
+  if (isDeletedSince(host, sessionId, delGen)) return undefined;
   if (coldIdx) {
     if (coldIdx.totalCount === 0) return undefined;
-    const last = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, coldIdx.totalCount - 1, coldIdx.totalCount);
+    const last = await readColdSliceByOffsetsAsync(
+      snapFile,
+      coldIdx.items,
+      coldIdx.totalCount - 1,
+      coldIdx.totalCount,
+      { snapSize: coldIdx.snapSize, snapMtimeMs: coldIdx.snapMtimeMs },
+    );
+    if (isDeletedSince(host, sessionId, delGen)) return undefined;
     if (last && last.length === 1) return last[0];
   }
   const cold = await host.readMessagesColdAsync(sessionId);
+  if (isDeletedSince(host, sessionId, delGen)) return undefined;
   return cold.messages[cold.messages.length - 1];
 }
 

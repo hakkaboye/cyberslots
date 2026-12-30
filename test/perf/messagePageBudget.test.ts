@@ -9,10 +9,34 @@
  *     均做到 `readFileSyncCalls === 0` 且 `isResident === false`，并覆盖含 700 KiB 单条超大文本的硬上限兜底与无损回读。
  */
 
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const fsTelemetry = vi.hoisted(() => ({ readFileSyncCalls: 0 }));
+const fsTelemetry = vi.hoisted(() => ({
+  readFileSyncCalls: 0,
+  statSyncCalls: 0,
+  existsSyncCalls: 0,
+  lstatSyncCalls: 0,
+  readdirSyncCalls: 0,
+}));
+
+function resetFsTelemetry(): void {
+  fsTelemetry.readFileSyncCalls = 0;
+  fsTelemetry.statSyncCalls = 0;
+  fsTelemetry.existsSyncCalls = 0;
+  fsTelemetry.lstatSyncCalls = 0;
+  fsTelemetry.readdirSyncCalls = 0;
+}
+
+function expectZeroSyncFs(): void {
+  expect(fsTelemetry).toEqual({
+    readFileSyncCalls: 0,
+    statSyncCalls: 0,
+    existsSyncCalls: 0,
+    lstatSyncCalls: 0,
+    readdirSyncCalls: 0,
+  });
+}
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -21,6 +45,22 @@ vi.mock('node:fs', async (importOriginal) => {
     readFileSync: vi.fn((...args: Parameters<typeof actual.readFileSync>) => {
       fsTelemetry.readFileSyncCalls += 1;
       return actual.readFileSync(...args);
+    }),
+    statSync: vi.fn((...args: Parameters<typeof actual.statSync>) => {
+      fsTelemetry.statSyncCalls += 1;
+      return actual.statSync(...args);
+    }),
+    existsSync: vi.fn((...args: Parameters<typeof actual.existsSync>) => {
+      fsTelemetry.existsSyncCalls += 1;
+      return actual.existsSync(...args);
+    }),
+    lstatSync: vi.fn((...args: Parameters<typeof actual.lstatSync>) => {
+      fsTelemetry.lstatSyncCalls += 1;
+      return actual.lstatSync(...args);
+    }),
+    readdirSync: vi.fn((...args: Parameters<typeof actual.readdirSync>) => {
+      fsTelemetry.readdirSyncCalls += 1;
+      return actual.readdirSync(...args);
     }),
   };
 });
@@ -38,7 +78,13 @@ import {
 import { MESSAGE_PAGE_MAX_BYTES, MessagePageError } from '@shared/messagePage';
 import type { ChatSelection, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { MessageStore } from '../../src/main/engine/messageStore';
-import { coldIndexFileForSnapshot } from '../../src/main/engine/messageColdIndex';
+import {
+  coldIndexFileForSnapshot,
+  readColdSliceByOffsetsAsync,
+  readValidColdIndexAsync,
+} from '../../src/main/engine/messageColdIndex';
+import { hydrateExtendedSidecarsAsync } from '../../src/main/engine/messageBodySidecar';
+import { hydrateMessagesTranscriptsSync } from '../../src/main/engine/transcriptSidecar';
 import { makePerfTempDir } from './helpers';
 
 const tempDirs: string[] = [];
@@ -258,11 +304,12 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
     const idxPath = coldIndexFileForSnapshot(join(dir, `${sid}.json`));
     expect(existsSync(idxPath)).toBe(true);
 
-    // 使用全新冷 reader 验证零 readFileSync、零常驻污染
+    // 使用全新冷 reader 验证零 sync FS、零常驻污染，且冷态分页/正文/存在性全部走 .idx.json 快路径（0 次全快照读）
     const reader = new MessageStore(() => dir);
     activeStores.push(reader);
     expect(reader.isResident(sid)).toBe(false);
-    fsTelemetry.readFileSyncCalls = 0;
+    const fullColdReadSpy = vi.spyOn(reader, 'readMessagesColdAsync');
+    resetFsTelemetry();
 
     // 1) tail 分页
     const tailPage = await reader.getMessagePageAsync(sid, { direction: 'tail', limit: 20 });
@@ -287,13 +334,15 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
       checkChannelPayload('ipc', 'session:messages-page', beforePage, { CS_PERF_STRICT: '1' }, false),
     ).not.toThrow();
 
-    // 3) after 向下翻页
+    // 3) after 向下翻页（cursor 位于回合中间时绝不回扩重读 cursor 左侧）
+    const midTurnCursorId = 'tool-5' === beforePage.messages[0]!.id ? beforePage.messages[0]!.id : 'txt-6';
     const afterPage = await reader.getMessagePageAsync(sid, {
       direction: 'after',
-      cursorId: beforePage.messages[0]!.id,
-      limit: 20,
+      cursorId: midTurnCursorId,
+      limit: 10,
     });
-    expect(afterPage.startIndex).toBeGreaterThan(beforePage.startIndex);
+    const midTurnIdx = fixture.messages.findIndex((m) => m.id === midTurnCursorId);
+    expect(afterPage.startIndex).toBe(midTurnIdx + 1);
     expect(Buffer.byteLength(JSON.stringify(afterPage), 'utf8')).toBeLessThanOrEqual(MESSAGE_PAGE_MAX_BYTES);
     expect(() =>
       checkChannelPayload('ipc', 'session:messages-page', afterPage, { CS_PERF_STRICT: '1' }, false),
@@ -317,13 +366,19 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
     const giantBody = await reader.readMessageBodyAsync(sid, 'msg-giant-700k');
     expect(giantBody?.body.text).toBe(fixture.giantText);
 
-    // 5) 缺锚点必须显式抛 ANCHOR_NOT_FOUND（严禁静默回退尾部）
+    // 5) 缺锚点与缺游标必须显式抛 MessagePageError（严禁静默回退尾部）
     await expect(
       reader.getMessagePageAsync(sid, { direction: 'anchor', anchorId: 'non-existent-anchor' }),
     ).rejects.toMatchObject({ name: 'MessagePageError', code: 'ANCHOR_NOT_FOUND' });
     await expect(
       reader.getMessagePageAsync(sid, { direction: 'anchor', anchorId: 'non-existent-anchor' }),
     ).rejects.toBeInstanceOf(MessagePageError);
+    await expect(
+      reader.getMessagePageAsync(sid, { direction: 'before', cursorId: 'missing-cursor' }),
+    ).rejects.toMatchObject({ name: 'MessagePageError', code: 'CURSOR_NOT_FOUND' });
+    await expect(
+      reader.getMessagePageAsync(sid, { direction: 'after', cursorId: 'missing-cursor' }),
+    ).rejects.toMatchObject({ name: 'MessagePageError', code: 'CURSOR_NOT_FOUND' });
 
     // 6) 扩展侧车全部字段无损回读（patch / input / taskPrompt / diff / text / transcript / user.selections）
     const extToolBody = await reader.readMessageBodyAsync(sid, 'tool-extended-blobs');
@@ -338,7 +393,14 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
     const userSelBody = await reader.readMessageBodyAsync(sid, 'u-4');
     expect(userSelBody?.body.selections).toEqual(fixture.bigSelections);
 
-    // 7) 全史轻索引 + 冷态存在性检查
+    // 7) 冷态存在性/末条查询 + .idx.json 快路径校验（上述所有操作 0 次退化为全快照 readMessagesColdAsync！）
+    expect(await reader.messageExistsAsync(sid, 'u-4')).toBe(true);
+    expect(await reader.messageExistsAsync(sid, 'missing-u')).toBe(false);
+    expect(await reader.hasMessagesAsync(sid)).toBe(true);
+    expect((await reader.lastMessageAsync(sid))?.id).toBe('te-15');
+    expect(fullColdReadSpy).toHaveBeenCalledTimes(0);
+
+    // 8) 全史轻索引（含最新 plan / pendingPlan / raceAnchors / preSwitchErrorIds）
     const historyIndex = await reader.getHistoryIndexAsync(sid);
     expect(historyIndex.totalCount).toBe(fixture.messages.length);
     expect(historyIndex.tailId).toBe('te-15');
@@ -348,20 +410,181 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
       expect.objectContaining({ id: 'race_result:race-8', raceId: 'race-8', delivered: true }),
     ]);
     expect(historyIndex.pendingPlan?.id).toBe('plan-pending-14');
+    expect(historyIndex.latestPlan?.id).toBe('plan-pending-14');
     expect(historyIndex.turns.length).toBeGreaterThanOrEqual(15);
 
     // 二次读全史索引命中冷缓存
     const historyIndex2 = await reader.getHistoryIndexAsync(sid);
     expect(historyIndex2).toBe(historyIndex);
 
-    expect(await reader.messageExistsAsync(sid, 'u-4')).toBe(true);
-    expect(await reader.messageExistsAsync(sid, 'missing-u')).toBe(false);
-    expect(await reader.hasMessagesAsync(sid)).toBe(true);
-    expect((await reader.lastMessageAsync(sid))?.id).toBe('te-15');
-
-    // 全程零同步 readFileSync 且零常驻污染！
-    expect(fsTelemetry.readFileSyncCalls).toBe(0);
+    // 全程零同步 FS 且零常驻污染！
+    expectZeroSyncFs();
     expect(reader.isResident(sid)).toBe(false);
+
+    // 9) 驻留态 vs 冷态分页结果等价性校验（tail / before / after / anchor）
+    const residentReader = new MessageStore(() => dir);
+    activeStores.push(residentReader);
+    await residentReader.getAsync(sid);
+    expect(residentReader.isResident(sid)).toBe(true);
+    const resTail = await residentReader.getMessagePageAsync(sid, { direction: 'tail', limit: 20 });
+    expect(resTail.messages.map((m) => m.id)).toEqual(tailPage.messages.map((m) => m.id));
+    expect(resTail.startIndex).toBe(tailPage.startIndex);
+    expect(resTail.endIndex).toBe(tailPage.endIndex);
+    expect(resTail.hasBefore).toBe(tailPage.hasBefore);
+    expect(resTail.hasAfter).toBe(tailPage.hasAfter);
+
+    const resAnchor = await residentReader.getMessagePageAsync(sid, {
+      direction: 'anchor',
+      anchorId: 'msg-giant-700k',
+      limit: 12,
+    });
+    expect(resAnchor.messages.map((m) => m.id)).toEqual(giantPage.messages.map((m) => m.id));
+    expect(resAnchor.omittedMessageIds).toEqual(giantPage.omittedMessageIds);
+
+    // 10) 扩展侧车导出（hydrateExtendedSidecarsAsync）与带 predicate=false 的同步水合（handover/fork/undo）均无损还原
+    const rawCold = await reader.readMessagesColdAsync(sid);
+    const hydratedExport = await hydrateExtendedSidecarsAsync(dir, sid, rawCold.messages);
+    const expTool = hydratedExport.find((m) => m.id === 'tool-extended-blobs');
+    expect(expTool?.kind === 'tool_call' ? expTool.content?.patch : undefined).toBe(fixture.bigPatch);
+    expect(expTool?.kind === 'tool_call' ? expTool.content?.input : undefined).toBe(fixture.bigInput);
+    expect(expTool?.kind === 'tool_call' ? expTool.content?.taskPrompt : undefined).toBe(fixture.bigTaskPrompt);
+    const expUser = hydratedExport.find((m) => m.id === 'u-4');
+    expect(expUser?.kind === 'user' ? expUser.selections : undefined).toEqual(fixture.bigSelections);
+
+    const hydratedSyncNoTranscript = hydrateMessagesTranscriptsSync(dir, sid, rawCold.messages, () => false);
+    const syncTool = hydratedSyncNoTranscript.find((m) => m.id === 'tool-extended-blobs');
+    expect(syncTool?.kind === 'tool_call' ? syncTool.content?.patch : undefined).toBe(fixture.bigPatch);
+    expect(syncTool?.kind === 'tool_call' ? syncTool.content?.taskPrompt : undefined).toBe(fixture.bigTaskPrompt);
+    const syncUser = hydratedSyncNoTranscript.find((m) => m.id === 'u-4');
+    expect(syncUser?.kind === 'user' ? syncUser.selections : undefined).toEqual(fixture.bigSelections);
+  }, 60_000);
+
+  it('冷索引四道 fail-closed 失效门控（活跃 journal / mtime+size 漂移与越界 byteEnd / reconcile 改写 / 损坏版本）全部安全回退', async () => {
+    const dir = makePerfTempDir('cs-cold-idx-gates-');
+    tempDirs.push(dir);
+    const sid = 'sess-idx-gates';
+    const baseMsgs: UnifiedMessage[] = [
+      { id: 'u-1', kind: 'user', turnId: 1, createdAt: 1000, text: 'hello' },
+      { id: 'txt-1', kind: 'text', turnId: 1, createdAt: 1001, text: 'world' },
+    ];
+    const snapFile = join(dir, `${sid}.json`);
+    const jrnFile = join(dir, `${sid}.journal.jsonl`);
+    const idxFile = coldIndexFileForSnapshot(snapFile);
+
+    // 门控 3：reconcile 修改了数组 → reconciledClean=false，绝不落盘 .idx.json
+    const mutatingStore = new MessageStore(
+      () => dir,
+      (msgs) => [...msgs],
+    );
+    activeStores.push(mutatingStore);
+    mutatingStore.replaceAll(sid, baseMsgs);
+    await mutatingStore.snapshot(sid, { awaitFresh: true });
+    expect(existsSync(idxFile)).toBe(false);
+
+    // 正常 clean reconcile 落盘合法 .idx.json
+    const cleanStore = new MessageStore(() => dir);
+    activeStores.push(cleanStore);
+    cleanStore.replaceAll(sid, baseMsgs);
+    await cleanStore.snapshot(sid, { awaitFresh: true });
+    await cleanStore.evict(sid);
+    expect(existsSync(idxFile)).toBe(true);
+    const validIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+    expect(validIdx).not.toBeNull();
+
+    // 越界 byteEnd 防御（即使本地 .idx.json 被篡改为极大 byteEnd，绝不抛 RangeError，返回 null 回退）
+    const bogusSlice = await readColdSliceByOffsetsAsync(
+      snapFile,
+      [{ ...validIdx!.items[0]!, byteStart: 0, byteEnd: 999_999_999_999 }],
+      0,
+      1,
+      { snapSize: validIdx!.snapSize, snapMtimeMs: validIdx!.snapMtimeMs },
+    );
+    expect(bogusSlice).toBeNull();
+
+    // 门控 1：活跃非空 journal 存在 → readValidColdIndexAsync 必须返回 null，reader 自动回退全读并含 journal 新消息
+    const appendMsg: UnifiedMessage = { id: 'txt-jrn', kind: 'text', turnId: 2, createdAt: 2000, text: 'from journal' };
+    writeFileSync(jrnFile, `${JSON.stringify({ op: 'put', id: appendMsg.id, afterId: 'txt-1', msg: appendMsg })}\n`);
+    expect(await readValidColdIndexAsync(snapFile, jrnFile, idxFile)).toBeNull();
+    const readerAfterJrn = new MessageStore(() => dir);
+    activeStores.push(readerAfterJrn);
+    const spyJrn = vi.spyOn(readerAfterJrn, 'readMessagesColdAsync');
+    const jrnPage = await readerAfterJrn.getMessagePageAsync(sid, { direction: 'tail', limit: 10 });
+    expect(spyJrn).toHaveBeenCalledTimes(1);
+    expect(jrnPage.messages.map((m) => m.id)).toContain('txt-jrn');
+    rmSync(jrnFile, { force: true });
+
+    // 门控 4：错误版本或损坏 JSON 的 .idx.json → 返回 null 并安全回退
+    writeFileSync(idxFile, JSON.stringify({ ...validIdx!, version: 999 }));
+    expect(await readValidColdIndexAsync(snapFile, jrnFile, idxFile)).toBeNull();
+    writeFileSync(idxFile, '{corrupt json');
+    expect(await readValidColdIndexAsync(snapFile, jrnFile, idxFile)).toBeNull();
+
+    // 门控 2：snapSize 漂移 → 返回 null 并安全回退
+    writeFileSync(idxFile, JSON.stringify({ ...validIdx!, snapSize: validIdx!.snapSize + 1 }));
+    expect(await readValidColdIndexAsync(snapFile, jrnFile, idxFile)).toBeNull();
+    const readerAfterDrift = new MessageStore(() => dir);
+    activeStores.push(readerAfterDrift);
+    const driftPage = await readerAfterDrift.getMessagePageAsync(sid, { direction: 'tail', limit: 10 });
+    expect(driftPage.messages.map((m) => m.id)).toEqual(['u-1', 'txt-1']);
+  }, 60_000);
+
+  it('紧预算（8 KiB）多类型消息延迟降级（user/tool_call.command/permission/ask_user/error/system）全部 ≤maxBytes 且无损回读', async () => {
+    const dir = makePerfTempDir('cs-page-multi-kind-');
+    tempDirs.push(dir);
+    const sid = 'sess-multi-kind';
+    const bigUserText = `USER_HEAD_${'u'.repeat(18_000)}_USER_TAIL`;
+    const bigCmd = `echo "${'c'.repeat(16_000)}"`;
+    const bigPermBody = `PERM_HEAD_${'p'.repeat(16_000)}_PERM_TAIL`;
+    const bigAskBody = `ASK_HEAD_${'a'.repeat(16_000)}_ASK_TAIL`;
+    const bigErr = `ERR_HEAD_${'e'.repeat(16_000)}_ERR_TAIL`;
+    const bigSys = `SYS_HEAD_${'s'.repeat(16_000)}_SYS_TAIL`;
+
+    const msgs: UnifiedMessage[] = [
+      { id: 'mk-user', kind: 'user', turnId: 1, createdAt: 1, text: bigUserText },
+      {
+        id: 'mk-cmd',
+        kind: 'tool_call',
+        turnId: 1,
+        createdAt: 2,
+        toolCallId: 'tc-cmd',
+        title: 'Run huge command',
+        toolKind: 'execute',
+        status: 'completed',
+        content: { command: bigCmd },
+      },
+      { id: 'mk-perm', kind: 'permission', turnId: 1, createdAt: 3, requestId: 'p1', title: 'Approve', body: bigPermBody, status: 'approved' },
+      { id: 'mk-ask', kind: 'ask_user', turnId: 1, createdAt: 4, requestId: 'a1', title: 'Question', body: bigAskBody, status: 'answered' },
+      { id: 'mk-err', kind: 'error', turnId: 1, createdAt: 5, message: bigErr },
+      { id: 'mk-sys', kind: 'system', turnId: 1, createdAt: 6, text: bigSys },
+    ];
+
+    const store = new MessageStore(() => dir);
+    activeStores.push(store);
+    store.replaceAll(sid, msgs);
+    await store.snapshot(sid, { awaitFresh: true });
+    await store.evict(sid);
+
+    const tightCap = 8 * 1024;
+    for (const m of msgs) {
+      const page = await store.getMessagePageAsync(sid, {
+        direction: 'anchor',
+        anchorId: m.id,
+        limit: 1,
+        maxBytes: tightCap,
+      });
+      expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(tightCap);
+      const entry = page.messages.find((x) => x.id === m.id);
+      expect(entry).toBeDefined();
+      expect(page.omittedMessageIds).toContain(m.id);
+
+      const full = await store.readMessageBodyAsync(sid, m.id);
+      if (m.kind === 'user') expect(full?.body.text).toBe(bigUserText);
+      else if (m.kind === 'tool_call') expect(full?.body.command).toBe(bigCmd);
+      else if (m.kind === 'permission') expect(full?.body.text).toBe(bigPermBody);
+      else if (m.kind === 'ask_user') expect(full?.body.text).toBe(bigAskBody);
+      else if (m.kind === 'error') expect(full?.body.text).toBe(bigErr);
+      else if (m.kind === 'system') expect(full?.body.text).toBe(bigSys);
+    }
   }, 60_000);
 
   it('fork 复制扩展侧车（patchRef/inputRef/taskPromptRef/selectionsRef）后删除源会话，子会话仍可无损回读', async () => {

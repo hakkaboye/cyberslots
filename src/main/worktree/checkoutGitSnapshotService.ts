@@ -24,7 +24,9 @@ import { gitReadExact, gitReadRaw, NOT_GIT_REPO_RE, probeRepoHead } from './gitR
 
 const SNAPSHOT_TTL_MS = 2_000;
 const IDENTITY_TTL_MS = 10_000;
+const DERIVED_CACHE_TTL_MS = 5_000;
 const MAX_SMALL_GIT_META_BYTES = 4096;
+const SAFE_GIT_REF_RE = /^refs\/[^\0\\]+$/;
 
 export interface CheckoutIdentity {
   readonly rawTop: string;
@@ -68,8 +70,10 @@ export type GetCheckoutSnapshotResult =
   | { kind: 'error'; reason: string };
 
 export interface GetCheckoutSnapshotOptions {
-  /** 跳过短缓存与在飞共享，强制现场原子采样（回退/接受安全闸必传）。 */
+  /** 跳过短缓存与在飞共享，强制现场原子双检采样（回退/接受安全闸必传）。 */
   readonly fresh?: boolean;
+  /** 跳过 2s 工作树快照缓存与既有在飞（保留 identity 缓存与单次 HEAD 指纹验证），用于文件 mtime 变化/revalidate 刷新并回写热缓存。 */
+  readonly bypassSnapshotCache?: boolean;
   /** 已知基线 HEAD sha（传递给 `probeRepoHead` 区分空仓与坏库）。 */
   readonly knownHeadForProbe?: string;
 }
@@ -103,7 +107,7 @@ function normalizeDirKey(dir: string): string {
   }
 }
 
-async function statToken(target: string, followSymlink: boolean): Promise<string> {
+export async function statToken(target: string, followSymlink: boolean): Promise<string> {
   try {
     const st = followSymlink ? await statAsync(target) : await lstatAsync(target);
     return `${st.mtimeMs}:${st.ctimeMs}:${st.size}:${st.ino}`;
@@ -112,7 +116,7 @@ async function statToken(target: string, followSymlink: boolean): Promise<string
   }
 }
 
-async function readSmallUtf8(target: string): Promise<string | null> {
+export async function readSmallUtf8(target: string): Promise<string | null> {
   try {
     const st = await statAsync(target);
     if (!st.isFile() || st.size > MAX_SMALL_GIT_META_BYTES) return null;
@@ -131,7 +135,7 @@ export async function computeCheckoutMetaFingerprint(
   let refValue = '';
   if (headText.startsWith('ref:')) {
     const refRel = headText.slice('ref:'.length).trim();
-    if (!refRel || refRel.includes('..')) return null;
+    if (!refRel || refRel.includes('..') || !SAFE_GIT_REF_RE.test(refRel)) return null;
     const commonVal = await readSmallUtf8(join(identity.commonDir, refRel));
     if (commonVal === null) return null;
     if (commonVal) {
@@ -202,7 +206,7 @@ export class CheckoutGitSnapshotService {
 
   private readonly pathIgnoreCache = new BoundedLruCache<
     string,
-    { checkoutKey: string; ignoreSig: string; rawOut: string }
+    { checkoutKey: string; ignoreSig: string; rawOut: string; at: number }
   >({
     maxEntries: 64,
     maxBytes: 4 * 1024 * 1024,
@@ -211,7 +215,7 @@ export class CheckoutGitSnapshotService {
 
   private readonly fsIgnoredCache = new BoundedLruCache<
     string,
-    { checkoutKey: string; ignoreSig: string; ignored: readonly string[] }
+    { checkoutKey: string; ignoreSig: string; ignored: readonly string[]; at: number }
   >({
     maxEntries: 64,
     maxBytes: 4 * 1024 * 1024,
@@ -220,16 +224,20 @@ export class CheckoutGitSnapshotService {
 
   private readonly gitShipExtraCache = new BoundedLruCache<
     string,
-    { checkoutKey: string; value: unknown }
+    { checkoutKey: string; value: unknown; at: number }
   >({
     maxEntries: 64,
     maxBytes: 1 * 1024 * 1024,
     sizeOf: (k) => k.length * 2 + 1024,
   });
 
-  /** 当前检出代次（供下游按 checkoutKey 隔离校验，杜绝全局 epoch 跨仓误伤）。 */
+  /** 当前检出代次（供下游按 checkoutKey 隔离校验，支持子目录键经 dirToCheckoutKey 解析）。 */
   epochOf(checkoutKey: string): string {
-    return `${this.globalEpoch}:${this.checkoutEpochs.get(checkoutKey) ?? 0}`;
+    const resolved =
+      this.dirToCheckoutKey.get(checkoutKey) ??
+      this.dirToCheckoutKey.get(normalizeDirKey(checkoutKey)) ??
+      checkoutKey;
+    return `${this.globalEpoch}:${this.checkoutEpochs.get(resolved) ?? 0}`;
   }
 
   private bumpCheckoutEpoch(checkoutKey: string): void {
@@ -437,29 +445,33 @@ export class CheckoutGitSnapshotService {
 
     const startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
     const startGlobal = this.globalEpoch;
-    const cached = this.snapshotCache.get(checkoutKey);
-    if (
-      cached &&
-      cached.epoch === startEpoch &&
-      this.globalEpoch === startGlobal &&
-      Date.now() - cached.at < SNAPSHOT_TTL_MS &&
-      cached.snapshot.metaSig !== null
-    ) {
-      const currentFp = await computeCheckoutMetaFingerprint(identity);
+    if (!opts?.bypassSnapshotCache) {
+      const cached = this.snapshotCache.get(checkoutKey);
       if (
-        currentFp !== null &&
-        currentFp.metaSig === cached.snapshot.metaSig &&
-        (this.checkoutEpochs.get(checkoutKey) ?? 0) === startEpoch &&
-        this.globalEpoch === startGlobal
+        cached &&
+        cached.epoch === startEpoch &&
+        this.globalEpoch === startGlobal &&
+        Date.now() - cached.at < SNAPSHOT_TTL_MS &&
+        cached.snapshot.metaSig !== null
       ) {
-        return { kind: 'ok', snapshot: cached.snapshot, fromCache: true };
+        const currentFp = await computeCheckoutMetaFingerprint(identity);
+        if (
+          currentFp !== null &&
+          currentFp.metaSig === cached.snapshot.metaSig &&
+          (this.checkoutEpochs.get(checkoutKey) ?? 0) === startEpoch &&
+          this.globalEpoch === startGlobal
+        ) {
+          return { kind: 'ok', snapshot: cached.snapshot, fromCache: true };
+        }
+        this.snapshotCache.delete(checkoutKey);
       }
-      this.snapshotCache.delete(checkoutKey);
-    }
 
-    const existing = this.snapshotInflight.get(checkoutKey);
-    if (existing && existing.epoch === startEpoch && this.globalEpoch === startGlobal) {
-      return existing.promise;
+      const existing = this.snapshotInflight.get(checkoutKey);
+      if (existing && existing.epoch === startEpoch && this.globalEpoch === startGlobal) {
+        return existing.promise;
+      }
+    } else {
+      this.snapshotCache.delete(checkoutKey);
     }
 
     const run = this.materializeSnapshot(identity, opts?.knownHeadForProbe, false)
@@ -604,30 +616,43 @@ export class CheckoutGitSnapshotService {
   getCachedPathIgnore(checkoutKey: string, ignoreSig: string, relsKey: string): string | undefined {
     const key = `${checkoutKey}\0${ignoreSig}\0${relsKey}`;
     const hit = this.pathIgnoreCache.get(key);
-    return hit && hit.ignoreSig === ignoreSig ? hit.rawOut : undefined;
+    if (!hit || hit.ignoreSig !== ignoreSig || Date.now() - hit.at >= DERIVED_CACHE_TTL_MS) {
+      if (hit) this.pathIgnoreCache.delete(key);
+      return undefined;
+    }
+    return hit.rawOut;
   }
 
   setCachedPathIgnore(checkoutKey: string, ignoreSig: string, relsKey: string, rawOut: string): void {
     const key = `${checkoutKey}\0${ignoreSig}\0${relsKey}`;
-    this.pathIgnoreCache.set(key, { checkoutKey, ignoreSig, rawOut });
+    this.pathIgnoreCache.set(key, { checkoutKey, ignoreSig, rawOut, at: Date.now() });
   }
 
   getCachedFsIgnored(checkoutKey: string, ignoreSig: string): readonly string[] | undefined {
     const hit = this.fsIgnoredCache.get(checkoutKey);
-    return hit && hit.ignoreSig === ignoreSig ? hit.ignored : undefined;
+    if (!hit || hit.ignoreSig !== ignoreSig || Date.now() - hit.at >= DERIVED_CACHE_TTL_MS) {
+      if (hit) this.fsIgnoredCache.delete(checkoutKey);
+      return undefined;
+    }
+    return hit.ignored;
   }
 
   setCachedFsIgnored(checkoutKey: string, ignoreSig: string, ignored: readonly string[]): void {
-    this.fsIgnoredCache.set(checkoutKey, { checkoutKey, ignoreSig, ignored });
+    this.fsIgnoredCache.set(checkoutKey, { checkoutKey, ignoreSig, ignored, at: Date.now() });
   }
 
   getCachedGitShipExtra<T>(checkoutKey: string, keySuffix: string): T | undefined {
-    const hit = this.gitShipExtraCache.get(`${checkoutKey}\0${keySuffix}`);
-    return hit ? (hit.value as T) : undefined;
+    const fullKey = `${checkoutKey}\0${keySuffix}`;
+    const hit = this.gitShipExtraCache.get(fullKey);
+    if (!hit || Date.now() - hit.at >= DERIVED_CACHE_TTL_MS) {
+      if (hit) this.gitShipExtraCache.delete(fullKey);
+      return undefined;
+    }
+    return hit.value as T;
   }
 
   setCachedGitShipExtra<T>(checkoutKey: string, keySuffix: string, value: T): void {
-    this.gitShipExtraCache.set(`${checkoutKey}\0${keySuffix}`, { checkoutKey, value });
+    this.gitShipExtraCache.set(`${checkoutKey}\0${keySuffix}`, { checkoutKey, value, at: Date.now() });
   }
 }
 

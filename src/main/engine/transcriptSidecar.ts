@@ -19,7 +19,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { copyFile, access, mkdir, readFile, rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 
 import { PerfBudgetViolationError, perfStrictEnabled, samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
@@ -31,9 +31,19 @@ import { isTerminalToolStatus } from '@shared/workflowSettle';
 import { log } from '../log/logger';
 import { renameWithRetry, writeFileAtomic } from '../util/atomicFile';
 import {
+  asValidToolDiff,
+  INLINE_DEFERRED_SIDECAR_REF,
+  isSafeSessionId,
+  isSafeSidecarRef,
+  OFFLOAD_TOOL_BLOB_MIN_BYTES,
+  readSidecarJsonAsync,
+  transcriptSidecarDir,
+} from './sidecarCommon';
+import {
   collectExtendedSidecarRefs,
   hasOffloadableExtendedBlobs,
   hydrateExtendedSidecarsAsync,
+  hydrateExtendedSidecarsSync,
   offloadExtendedMessageBlobs,
   projectExtendedBlobsForDesktop,
   resolveExtendedToolBlobsAsync,
@@ -43,9 +53,7 @@ import {
 /** 触发侧车外置与桌面 IPC 延迟下发的转录估算体量下限（16 KiB）。
  *  小转录（几条短过程）留内联零额外文件开销；大转录（数十 KB ~ 数 MB）全部外置。 */
 export const OFFLOAD_TRANSCRIPT_MIN_BYTES = 16 * 1024;
-/** 触发终态 `content.diff` / `content.text` 外置的体量下限（8 KiB）。
- *  2026-12-28 实测：50.45 MiB 会话快照中 80.5%（40.63 MiB）集中在 ≥8 KiB 的终态 diff 与 text。 */
-export const OFFLOAD_TOOL_BLOB_MIN_BYTES = 8 * 1024;
+export { OFFLOAD_TOOL_BLOB_MIN_BYTES, isSafeSessionId, isSafeSidecarRef, transcriptSidecarDir };
 export const UNOFFLOADED_LARGE_FIELD_MIN_BYTES = 64 * 1024;
 
 export interface ToolBlobPayload {
@@ -242,41 +250,9 @@ export function logLargeKnownSubfieldsIfNeeded(
 /** 桌面 IPC 投影哨兵：主进程尚未完成后台侧车外置（如首次打开旧版 100 MB 会话）时，
  *  IPC 先剥离大转录并标此哨兵；用户点击展开时 `readTranscriptAsync` 直接从内存内联返回。
  *  本哨兵绝不写入磁盘快照。 */
-export const INLINE_DEFERRED_TRANSCRIPT_REF = '__inline__';
-
-const SIDECAR_REF_RE = /^[0-9a-f]{32}\.json$/;
+export const INLINE_DEFERRED_TRANSCRIPT_REF = INLINE_DEFERRED_SIDECAR_REF;
 
 export type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
-
-/** 校验 sessionId 单段文件名安全性，防路径穿越（`/` `\` `..` `\0`）。 */
-export function isSafeSessionId(sessionId: unknown): sessionId is string {
-  return (
-    typeof sessionId === 'string' &&
-    sessionId.length > 0 &&
-    sessionId !== '.' &&
-    !sessionId.includes('/') &&
-    !sessionId.includes('\\') &&
-    !sessionId.includes('..') &&
-    !sessionId.includes('\0')
-  );
-}
-
-/** 会话级侧车目录（与 `<sessionId>.json` 平级，不以 `.json` 结尾，不干扰 pathRebase/搜索扫描）。 */
-export function transcriptSidecarDir(messagesDir: string, sessionId: string): string {
-  if (!isSafeSessionId(sessionId)) {
-    throw new Error(`Invalid sessionId for transcript sidecar: ${String(sessionId)}`);
-  }
-  const dir = join(messagesDir, `${sessionId}.transcripts`);
-  if (dirname(resolve(dir)) !== resolve(messagesDir)) {
-    throw new Error(`Unsafe transcript sidecar directory for sessionId: ${sessionId}`);
-  }
-  return dir;
-}
-
-/** 校验侧车引用文件名（32 位小写十六进制 + `.json`，天然防路径穿越与 Windows 非法字符）。 */
-export function isSafeSidecarRef(ref: unknown): ref is string {
-  return typeof ref === 'string' && SIDECAR_REF_RE.test(ref);
-}
 
 /** 轻量估算转录体量（字符/近似字节下界，零 JSON.stringify 分配）。 */
 export function estimateTranscriptBytes(entries: readonly SubagentTranscriptEntry[] | undefined): number {
@@ -671,17 +647,7 @@ export async function readToolBlobSidecarAsync(
   sessionId: string,
   ref: string,
 ): Promise<unknown> {
-  if (!isSafeSessionId(sessionId) || !isSafeSidecarRef(ref)) return undefined;
-  const file = join(transcriptSidecarDir(messagesDir, sessionId), ref);
-  try {
-    const raw = await readFile(file, 'utf8');
-    return JSON.parse(raw) as unknown;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      log.warn('messageStore', 'tool blob sidecar read failed', { sessionId, ref }, err);
-    }
-    return undefined;
-  }
+  return readSidecarJsonAsync(messagesDir, sessionId, ref, 'tool blob sidecar read failed');
 }
 
 /** 同步读回单条工具卡的外置 diff/text 侧车载荷（仅用于同步主进程路径如手机 messageBody）。 */
@@ -691,13 +657,6 @@ export function readToolBlobSidecarSync(
   ref: string,
 ): unknown {
   return readSidecarJsonSync(messagesDir, sessionId, ref, 'tool blob sidecar sync read failed');
-}
-
-function asValidToolDiff(raw: unknown): ToolBlobPayload['diff'] | undefined {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { path?: unknown }).path === 'string') {
-    return raw as ToolBlobPayload['diff'];
-  }
-  return undefined;
 }
 
 function finalizeToolBlobs(
@@ -943,7 +902,7 @@ export async function hydrateMessagesTranscriptsAsync(
     targets.push({ index: i, msg, progress, ref });
   }
   if (targets.length === 0) {
-    return predicate ? (messages as UnifiedMessage[]) : hydrateExtendedSidecarsAsync(messagesDir, sessionId, messages);
+    return hydrateExtendedSidecarsAsync(messagesDir, sessionId, messages);
   }
   const loaded = await Promise.all(
     targets.map((t) => readTranscriptSidecarAsync(messagesDir, sessionId, t.ref)),
@@ -964,10 +923,10 @@ export async function hydrateMessagesTranscriptsAsync(
     };
   }
   const result = out ?? (messages as UnifiedMessage[]);
-  return predicate ? result : hydrateExtendedSidecarsAsync(messagesDir, sessionId, result);
+  return hydrateExtendedSidecarsAsync(messagesDir, sessionId, result);
 }
 
-/** 选择性还原指定外置卡片的转录（供 Antigravity hydrateSubagents / 历史变更补采 / 未完成交接等少数主进程路径使用）。 */
+/** 选择性还原指定外置卡片的转录并无损还原扩展工具/选区侧车（供交接、fork、撤销重放与导出路径复用）。 */
 export function hydrateMessagesTranscriptsSync(
   messagesDir: string,
   sessionId: string,
@@ -994,5 +953,7 @@ export function hydrateMessagesTranscriptsSync(
       },
     };
   }
-  return out ?? (messages as UnifiedMessage[]);
+  return hydrateExtendedSidecarsSync(sessionId, out ?? (messages as UnifiedMessage[]), (ref) =>
+    readSidecarJsonSync(messagesDir, sessionId, ref, 'extended body sidecar sync read failed'),
+  );
 }

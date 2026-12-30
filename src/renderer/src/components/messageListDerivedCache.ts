@@ -202,7 +202,7 @@ export function turnCostRequestSignature(req: TurnUsageCostRequest): string {
   const u = req.usage;
   let usagePart = '';
   if (u) {
-    usagePart = `${u.inputTokens ?? 0}:${u.outputTokens ?? 0}:${u.cachedInputTokens ?? 0}:${u.totalTokens ?? 0}:${u.apiCalls ?? 0}`;
+    usagePart = `${u.inputTokens ?? 0}:${u.outputTokens ?? 0}:${u.cachedInputTokens ?? 0}:${u.totalTokens ?? 0}:${u.apiCalls ?? 0}:${u.contextUsed ?? 0}`;
     if (u.byModel && u.byModel.length > 0) {
       usagePart += '|';
       for (let i = 0; i < u.byModel.length; i += 1) {

@@ -3,15 +3,27 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+const userDataDir = vi.hoisted(() => {
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const raw = process.env.TEMP || process.env.TMP || (process.platform === 'win32' ? process.cwd() : '/tmp');
+  return `${raw}${sep}cs-ledger-ct-ud-${process.pid}-${Date.now()}`;
+});
+
+vi.mock('electron', () => ({
+  app: { getPath: () => userDataDir },
+}));
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { ChangeTracker } from './changeTracker';
 import type { LedgerCodecHost } from './changeTrackerLedgerCodec';
 import { ChangeTrackerLedgerQueue } from './changeTrackerLedgerQueue';
 import type { SessionState } from './changeTrackerTypes';
+import { createChangesListFlightGate } from './session/changesListFlightGate';
 
 const dirs: string[] = [];
+const activeTrackers: ChangeTracker[] = [];
 
 function makeEmptyState(baselineHash: string | null = 'a'.repeat(40)): SessionState {
   return {
@@ -50,8 +62,12 @@ function createHost(baseDir: string): { host: LedgerCodecHost; gens: Map<string,
   return { host, gens, deleted };
 }
 
-afterEach(() => {
+afterEach(async () => {
+  for (const tracker of activeTrackers.splice(0)) {
+    await tracker.flushLedgers().catch(() => undefined);
+  }
   while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+  rmSync(userDataDir, { recursive: true, force: true });
 });
 
 describe('ChangeTrackerLedgerQueue', () => {
@@ -130,5 +146,82 @@ describe('ChangeTrackerLedgerQueue', () => {
     expect(host.loaded.has('sib-missing')).toBe(true);
     expect(host.sessions.get('sib-1')?.touched.get('/repo/a.ts')).toBe(42);
     expect(host.sessions.get('sib-2')?.touched.get('/repo/b.ts')).toBe(99);
+  });
+
+  it('P0 回归：ChangeTracker.onTurnStart 递增 lifecycleGen 时绝不把在途台账异步落盘当成删会话抹除', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'cs-ct-on-turn-'));
+    dirs.push(repo);
+    const fileA = join(repo, 'a.ts');
+    writeFileSync(fileA, 'export const v = 1;\n');
+
+    const tracker = new ChangeTracker();
+    activeTrackers.push(tracker);
+    const sid = 's-turn-gen';
+
+    // 第一轮开始 + 记录编辑 + 触发异步 persist；紧接着不等落盘立即开启下一轮（触发 lifecycleGen++）
+    await tracker.onTurnStart(sid, repo);
+    writeFileSync(fileA, 'export const v = 2;\n');
+    tracker.noteEdit(sid, fileA, repo);
+    await tracker.scanTurnEnd(sid, repo);
+    // 关键竞态：异步写盘在途时立刻开启下一轮（若误复用 lifecycleGen，写盘会删掉磁盘台账）
+    await tracker.onTurnStart(sid, repo);
+    await tracker.flushLedgers(sid);
+
+    const ledgerFile = join(userDataDir, 'changes', `${sid}.json`);
+    expect(existsSync(ledgerFile)).toBe(true);
+    const parsed = JSON.parse(readFileSync(ledgerFile, 'utf8')) as { touched?: Record<string, number> };
+    expect(Object.keys(parsed.touched ?? {}).length).toBeGreaterThanOrEqual(1);
+
+    // 对照：显式 clear(sid) 递增 ledgerResetGen 后，磁盘台账被正常删除
+    tracker.clear(sid);
+    await tracker.flushLedgers(sid);
+    expect(existsSync(ledgerFile)).toBe(false);
+  }, 60_000);
+
+  it('P0 回归：ChangesListFlightGate 的 safetyGate 绝不并入在飞 revalidate 飞行，必作废旧飞行并独立重算', async () => {
+    const gate = createChangesListFlightGate<string[]>();
+    const key = 'sess-1\0/repo';
+    const revalidateDeferred = Promise.withResolvers<string[]>();
+    const safetyDeferred = Promise.withResolvers<string[]>();
+    let calls = 0;
+
+    // 1) 启动一个 revalidate（fresh: true, safetyGate: false）在飞计算
+    const pRevalidate = gate.run(
+      key,
+      () => {
+        calls += 1;
+        return revalidateDeferred.promise;
+      },
+      { fresh: true },
+    );
+
+    // 2) 同键并发普通 revalidate 合并到同一飞行（防踩踏）
+    const pRevalidate2 = gate.run(
+      key,
+      () => {
+        calls += 1;
+        return Promise.resolve(['should-not-run']);
+      },
+      { fresh: true },
+    );
+    expect(pRevalidate2).toBe(pRevalidate);
+    expect(calls).toBe(1);
+
+    // 3) 同一时刻 safetyGate 到来：绝不能复用 pRevalidate，必须作废旧飞行并独立触发新 compute
+    const pSafety = gate.run(
+      key,
+      () => {
+        calls += 1;
+        return safetyDeferred.promise;
+      },
+      { fresh: true, safetyGate: true },
+    );
+    expect(pSafety).not.toBe(pRevalidate);
+    expect(calls).toBe(2);
+
+    revalidateDeferred.resolve(['stale-from-revalidate']);
+    safetyDeferred.resolve(['fresh-from-safety-gate']);
+    expect(await pRevalidate).toEqual(['stale-from-revalidate']);
+    expect(await pSafety).toEqual(['fresh-from-safety-gate']);
   });
 });

@@ -833,7 +833,10 @@ export function raceRevokeAdopt(host: RpcRaceHost, params: Record<string, unknow
  *  一律按 4004 拒（赛马会话不进 session 面，是既有防线）；但 `race.messages` 的投影同样带
  *  `*Deferred` 标记，泳道里不提供取回通道就等于把大正文变成不可达。
  *  信任边界与 `race.messages` 完全一致：`requireRace` + 该角色会话 id。 */
-export function raceMessageBody(host: RpcRaceHost, params: Record<string, unknown>): RemoteMessageBody {
+export function raceMessageBody(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): RemoteMessageBody | Promise<RemoteMessageBody> {
   const sessionId = raceRoleSessionId(host, params);
   const messageId = str(params.messageId, 'messageId', 64);
   assertRaceMessageVisible(host.deps.sessions, sessionId, messageId);

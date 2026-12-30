@@ -269,6 +269,12 @@ export class MessageStore {
     snapshotFile: (sessionId) => this.snapshotFile(sessionId),
     journalFile: (sessionId) => this.journalFile(sessionId),
     isDeleting: (sessionId) => this.deleting.has(sessionId),
+    deleteGenOf: (sessionId) => this.deleteGen.get(sessionId) ?? 0,
+    revFloorOf: (sessionId) => this.revFloor.get(sessionId) ?? 0,
+    awaitPendingEvict: async (sessionId) => {
+      const p = this.pendingEvict.get(sessionId);
+      if (p) await p.chain.catch(() => undefined);
+    },
     peekResident: (sessionId) => this.states.get(sessionId),
     readMessagesStampAsync: (sessionId) => this.readMessagesStampAsync(sessionId),
     readMessagesColdAsync: (sessionId) => this.readMessagesColdAsync(sessionId),

@@ -4,7 +4,7 @@
  * 解决主线程同步磁盘 I/O 阻塞（Phase 1B）：
  *  1. 按会话串行异步写/删队列：入队瞬间同步定格 JSON 快照（防后续并发改写撕裂），
  *     同会话高频 `noteEdit`/`persist` 自动合并为最新一次 `writeFileAtomic`，
- *     并在写前/写后双检 `lifecycleGen` 与 `deleted` 墓碑彻底杜绝删后/换根复活；
+ *     并在写前/写后双检专用 `resetGen`（仅 clear/clearState 递增）与 `deleted` 墓碑彻底杜绝删后/换根复活；
  *  2. 关键生命周期边界（`onTurnStart`/`scanTurnEnd`/`revert`/`undoRevert`/`accept`/`rebindRoot`/`disposeAll`）
  *     通过 `flush(sessionId?)` 保证落盘落定；
  *  3. 按规范化根单飞异步预加载同根兄弟会话台账（`ensureSiblingsLoadedForRoot`），

@@ -113,11 +113,20 @@ function readLedgerJson(sessionId: string): {
   };
 }
 
-afterAll(() => {
+const activeTrackers: ChangeTracker[] = [];
+function makeTracker(): ChangeTracker {
+  const t = new ChangeTracker();
+  activeTrackers.push(t);
+  return t;
+}
+
+afterAll(async () => {
+  await Promise.all(activeTrackers.splice(0).map((t) => t.flushLedgers().catch(() => undefined)));
   rmSync(userData, { recursive: true, force: true });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await Promise.all(activeTrackers.splice(0).map((t) => t.flushLedgers().catch(() => undefined)));
   vi.restoreAllMocks();
 });
 
@@ -308,7 +317,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(acceptedFile, 'acc0\n');
     writeFileDeep(revertedFile, 'rev0\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('idem-s', root);
     writeFileDeep(e2File, 'd1\n');
     tracker.noteEdit('idem-s', e2File, root, { toolCallId: 'e2-1', status: 'completed' });
@@ -463,7 +472,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(touchedByA, 'base-touched\n');
     writeFileDeep(acceptedByA, 'base-accepted\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('safe-b', root);
     await tracker.markPrompt('safe-b', root, 'mark-b1');
     await tracker.scanTurnEnd('safe-b', root);
@@ -485,7 +494,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
       ledgerB.evidence = { [touchedByA]: 'E3', [acceptedByA]: 'E3' };
       ledgerB.turns = [];
       writeFileSync(join(userData, 'changes', 'safe-b.json'), JSON.stringify(ledgerB));
-      const fresh = new ChangeTracker();
+      const fresh = makeTracker();
       fresh.siblingSessionsForRoot = () => ['safe-a', 'safe-b'];
       return fresh;
     };
@@ -587,7 +596,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(file1, 'r1-v0\n');
     writeFileDeep(file2, 'r2-v0\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('r1-s', root1);
     writeFileDeep(file1, 'r1-v1\n');
     tracker.noteEdit('r1-s', file1, root1, { toolCallId: 'e1', status: 'completed' });
@@ -598,7 +607,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(file2, 'r2-v1\n');
 
     // 8a. 重载到新实例（sessionRoots 为空，只能靠路径与 root 归属隔离）。
-    const reloaded = new ChangeTracker();
+    const reloaded = makeTracker();
     reloaded.siblingSessionsForRoot = () => ['r1-s', 'r2-s'];
     await recoverHistoricalChangeEvidence(reloaded, 'r2-s', root2, [executeMessage('r2-sh', 'touch index.html')]);
 
@@ -623,7 +632,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(truncE3File, 'trunc0\n');
     writeFileDeep(revertedE2File, 'rev0\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('victim-a', root);
     await tracker.scanTurnEnd('victim-a', root);
 
@@ -655,7 +664,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileSync(join(userData, 'changes', 'victim-a.json'), JSON.stringify(ledgerA));
 
     // 9a. 单文件 force=true 必须拒动且保留 B 内容。
-    const reloadedForce = new ChangeTracker();
+    const reloadedForce = makeTracker();
     reloadedForce.siblingSessionsForRoot = () => ['victim-a', 'owner-b'];
     const rAcc = await reloadedForce.revert('victim-a', root, accE3File, true);
     const rTrunc = await reloadedForce.revert('victim-a', root, truncE3File, true);
@@ -666,7 +675,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
 
     // 9b. A 再跑历史补账：revertedE2File 已由 B 回退且外部再次修改，不得被 B 幽灵阻断；accE3File/truncE3File 不得重挂。
     writeFileDeep(revertedE2File, 'edited-later-for-a\n');
-    const reloadedList = new ChangeTracker();
+    const reloadedList = makeTracker();
     reloadedList.siblingSessionsForRoot = () => ['victim-a', 'owner-b'];
     await recoverHistoricalChangeEvidence(reloadedList, 'victim-a', root, [
       executeMessage('a-rec', 'touch accepted-e3.ts truncated-e3.ts reverted-by-b.ts'),
@@ -779,7 +788,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(cAmb, 'ca0\n');
     writeFileDeep(dAmb, 'da0\n');
 
-    const absTracker = new ChangeTracker();
+    const absTracker = makeTracker();
     absTracker.siblingSessionsForRoot = () => ['host-multi', 'active-on-c'];
     await absTracker.onTurnStart('host-multi', rootC);
     await absTracker.scanTurnEnd('host-multi', rootC);
@@ -805,7 +814,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     changeTrackerSeam(absTracker).persist('host-multi');
     await absTracker.flushLedgers('host-multi');
 
-    const reloadedAbs = new ChangeTracker();
+    const reloadedAbs = makeTracker();
     reloadedAbs.sessionCwdFor = (id) => (id === 'host-multi' ? rootC : id === 'active-on-c' ? rootC : undefined);
     reloadedAbs.sessionWorkspaceRootsFor = (id) => (id === 'host-multi' ? [rootC, rootD] : [rootC]);
     reloadedAbs.siblingSessionsForRoot = () => ['host-multi', 'active-on-c'];
@@ -1228,7 +1237,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(unrelated, '0\n');
     writeFileDeep(otherDotFile, '0\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('victim-a', root);
     await tracker.scanTurnEnd('victim-a', root);
 
@@ -1389,7 +1398,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     const oldHash = gitBlobHashHex(Buffer.from(oldText, 'utf8'), 'sha1');
     const newHash = gitBlobHashHex(Buffer.from(newText, 'utf8'), 'sha1');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     const shadow = changeTrackerSeam(tracker).shadow;
     let snapSeq = 0;
     vi.spyOn(shadow, 'snapshot').mockImplementation(async () => (++snapSeq === 1 ? 'a'.repeat(40) : 'b'.repeat(40)));
@@ -1451,7 +1460,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     const lowerPosix = join(posixRoot, 'src', 'app.ts');
     writeFileDeep(upperPosix, oldText);
     writeFileDeep(lowerPosix, oldText);
-    const posixTracker = new ChangeTracker();
+    const posixTracker = makeTracker();
     await posixTracker.onTurnStart('px-1', posixRoot);
     writeFileDeep(upperPosix, newText);
     writeFileDeep(lowerPosix, 'lower\n');
@@ -1527,7 +1536,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     writeFileDeep(sameNameD, 'd0\n');
     writeFileDeep(suspectD, 's0\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     await tracker.onTurnStart('owner-p2', rootC);
     tracker.noteFileCapable('owner-p2', 'op-1', 'in_progress', 'shell');
     tracker.noteShellPaths('owner-p2', [deletedE3], rootC, { toolCallId: 'op-1' });
@@ -1572,7 +1581,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     changeTrackerSeam(tracker).persist('victim-p2');
     await tracker.flushLedgers('victim-p2');
 
-    const reloadedP2 = new ChangeTracker();
+    const reloadedP2 = makeTracker();
     reloadedP2.siblingSessionsForRoot = () => ['owner-p2', 'victim-p2'];
     const rVictim = await reloadedP2.revert('victim-p2', rootC, deletedE3, true);
     expect(rVictim.reverted).toEqual([]);
@@ -1581,7 +1590,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
 
     // P2-2: peer-d 持有 rootD/shared-name.ts；sub-d 在 rootD 产生 auditTurns(shared-name.ts) 与 suspectTurns(opaque-d.ts)，
     // absorb 到 host-p2(cwd=rootC) 后，rootC 的 auditList 不得将 sameNameC 或 opaque-d 错拼接进 rootC。
-    const absAudit = new ChangeTracker();
+    const absAudit = makeTracker();
     await absAudit.onTurnStart('host-p2', rootC);
     await absAudit.scanTurnEnd('host-p2', rootC);
     writeFileDeep(sameNameC, 'c-external-dirty\n');
@@ -1604,13 +1613,13 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     expect(ledgerAuditHost.auditTurns?.some((t) => t.root === rootD && t.files.includes('shared-name.ts'))).toBe(true);
     expect(ledgerAuditHost.suspectTurns?.some((t) => t.root === rootD && t.files.includes('opaque-d.ts'))).toBe(true);
 
-    const reloadedAudit = new ChangeTracker();
+    const reloadedAudit = makeTracker();
     const auditC = await reloadedAudit.auditList('host-p2', rootC);
     expect(auditC.widened).toBe(0);
     expect(auditC.entries.some((e) => e.path === sameNameC || e.path === join(rootC, 'opaque-d.ts'))).toBe(false);
 
     // 同步核验当宿主持有 rootD 基线时，rootD 自己的 auditList 仍正常宽召回 suspectD 与 auditSameNameD。
-    const auditTrackerD = new ChangeTracker();
+    const auditTrackerD = makeTracker();
     await auditTrackerD.onTurnStart('host-d2', rootD);
     await auditTrackerD.scanTurnEnd('host-d2', rootD);
     await auditTrackerD.onTurnStart('peer-d2', rootD);
@@ -1625,7 +1634,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     await auditTrackerD.scanTurnEnd('sub-d2', rootD);
     await auditTrackerD.absorb('host-d2', 'sub-d2', rootD);
     await auditTrackerD.flushLedgers('host-d2');
-    const auditD = await new ChangeTracker().auditList('host-d2', rootD);
+    const auditD = await makeTracker().auditList('host-d2', rootD);
     expect(auditD.widened).toBe(2);
     expect(auditD.entries.map((e) => e.path).sort()).toEqual([suspectD, sameNameD].sort());
   }, 60000);
@@ -1649,7 +1658,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     const archivedFile = join(realDir, 'archived.ts');
     for (const file of [sharedFile, acceptedFile, selfFile, familyFile, archivedFile]) writeFileDeep(file, 'base\n');
 
-    const tracker = new ChangeTracker();
+    const tracker = makeTracker();
     tracker.changeFamilyRootFor = (id) => (id === 'self' || id === 'family' ? 'self-family' : id);
     tracker.isSessionArchived = (id) => id === 'archived';
 

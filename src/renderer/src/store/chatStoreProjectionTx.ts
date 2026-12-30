@@ -29,7 +29,12 @@ import { projectorPerfTracker } from '../log/perfMonitor';
 import type { DesktopGetFn, DesktopProjectorHost, DesktopSetFn } from './desktopEventProjector';
 import type { SessionUiState } from './chatStoreTypes';
 import { syncPlanVisibilityMap, type SessionPlanVisibilityProjection } from './chatStorePlanVisibility';
-import { isPagedSessionWindow, reconcilePagedTurnEnd, useSessionPageStore } from './chatStorePageState';
+import {
+  isHistoricalPagedSessionWindow,
+  isPagedSessionWindow,
+  reconcilePagedTurnEnd,
+  useSessionPageStore,
+} from './chatStorePageState';
 import { applyOpsWithFileToolTick, bumpFileToolTick } from './fileToolTick';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -308,7 +313,10 @@ export function processProjectionTxBatch(
 
   for (const envelope of envelopes) {
     const { sessionId, event, ops, digest, runtimePatch, storeRev, totalCount, tailId } = envelope;
-    if (storeRev !== undefined || totalCount !== undefined || tailId !== undefined) {
+    if (
+      event.type !== 'turn.ended' &&
+      (storeRev !== undefined || totalCount !== undefined || tailId !== undefined)
+    ) {
       const revMeta = { storeRev, totalCount, tailId };
       tx.postCommitEffects.push(() => useSessionPageStore.getState().noteEnvelopeMeta(sessionId, revMeta));
     }
@@ -361,12 +369,15 @@ export function processProjectionTxBatch(
     if (hasOps) {
       const prevMsgs = nextUi.messages;
       const applied = applyOpsWithFileToolTick(prevMsgs, ops!, (op) => {
-        if (nextUi.hydrated && !isPagedSessionWindow(sessionId)) {
-          tx.postCommitEffects.push(() => {
-            projectorPerfTracker.noteRehydrate('missingAnchor');
+        if (!nextUi.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+        tx.postCommitEffects.push(() => {
+          projectorPerfTracker.noteRehydrate('missingAnchor');
+          if (isPagedSessionWindow(sessionId)) {
+            void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+          } else {
             deps.scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
-          });
-        }
+          }
+        });
       });
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sessionId);
       syncTxPlanVisibility(sessionId, prevMsgs, applied.messages, ops!);

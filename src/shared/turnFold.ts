@@ -260,9 +260,9 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（sessionLevel / turnId<=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
     if (isTransparentPlanMsg(m)) continue;
-    // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；它不切断分组，
-    // 见 trailingActivityGroup）。
-    if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
+    // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；带 bodyRef 延迟占位的超大回复绝不跳过）。
+    const hasDeferredBody = (m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob';
+    if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim() && !hasDeferredBody) continue;
     // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
     if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text ?? '')) continue;
     // 引擎内部记账（omp 自动压缩的 <analysis>/<summary> 摘要器信封）：不是助手

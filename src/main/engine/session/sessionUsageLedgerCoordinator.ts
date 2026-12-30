@@ -2,34 +2,20 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { isCustomAcpEngine } from '@shared/engines';
 import {
   type AppSettings,
-  type EngineId,
-  type EngineUsageRow,
-  type ModelUsageRow,
-  type PricingEntry,
   type SessionMeta,
   type UnifiedMessage,
-  type UsageBucket,
   type UsageStatsQuery,
   type UsageStatsResult,
 } from '@shared/types';
 import { isInheritedTurnEnd, normalizeTurnUsage, resolveTurnTiming, summarizeTurnMetrics } from '@shared/usageSummary';
 import { log } from '../../log/logger';
 import { writeFileAtomic } from '../../util/atomicFile';
-import {
-  computePricedRowSegments,
-  computeRowSegments,
-  normalizeUsageModelKey,
-  type PricedRowSegment,
-  type UsageRowSegment,
-} from '../../usage/effectiveUsageCore';
 import { pricingTable } from '../../usage/pricing';
 import {
   getLedgerEntriesForSession,
   UsageLedger,
-  usageRowFpVariants,
   type LedgerEngineId,
   type UsageRow,
 } from '../../usage/usageLedger';
@@ -37,25 +23,25 @@ import {
   dropPhantomCheckpointRows,
   type AuthoritativeRow,
 } from '../../usage/phantomCheckpointRows';
-import { UsageGroupBuckets } from '../../usage/usageGrouping';
 import type { DirectUsageRecorder } from '../../usage/directUsage';
 import {
   baselineSnapshots,
   cumulativeRowView,
   diffLedgerRows,
-  resolveClaudeActualModelId,
 } from '../engineHostBridges';
 import type { MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
+import {
+  createUsageStatsAccumulator,
+  normalizeModelName,
+  priceRowSegments,
+  rowSegments,
+  type UnreportedTurnMarker,
+} from './sessionUsageShared';
+
+export { normalizeModelName, priceRowSegments, rowSegments, type UnreportedTurnMarker };
 
 export const USAGE_ROW_CACHE_VERSION = 9;
-
-export interface UnreportedTurnMarker {
-  id?: string;
-  ts: number;
-  turnId?: number;
-  engine?: LedgerEngineId;
-}
 
 export interface UsageRowCacheEntry {
   mtimeMs: number;
@@ -106,25 +92,6 @@ export interface UsageLedgerHost {
     sessionCreatedAt?: number,
     derivedKind?: SessionMeta['derivedKind'],
   ) => UsageRow[];
-}
-
-/** 计费归一化纯函数：解析别名、剥网关段与 `[1M]` 变体后缀并转小写（委托 effectiveUsageCore）。 */
-export function normalizeModelName(model: string): string {
-  return normalizeUsageModelKey(model, resolveClaudeActualModelId);
-}
-
-/** 行 → 按模型分账的归集段（usageStats / ownUsageCost / snapshotSessionUsage / turnUsageCosts 共用唯一实现）。 */
-export function rowSegments(row: UsageRow): UsageRowSegment[] {
-  return computeRowSegments(row, resolveClaudeActualModelId);
-}
-
-/** 段级计费（USD 口径，委托 effectiveUsageCore）。 */
-export function priceRowSegments(
-  row: UsageRow,
-  cnyRate: number,
-  table: readonly PricingEntry[],
-): PricedRowSegment[] {
-  return computePricedRowSegments(row, cnyRate, table, resolveClaudeActualModelId);
 }
 
 /** 从消息数组抽取 turn_end 用量行（含提问时刻与回合号）；`suppressQuestions` 为真时（如 XAgent 子会话）强制 `questions: 0`。 */
@@ -730,149 +697,14 @@ export class SessionUsageLedgerCoordinator {
   }
 
   usageStats(query: UsageStatsQuery): UsageStatsResult {
-    const HOUR = 3_600_000;
-    const DAY = 24 * HOUR;
-    const endTs = query.endTs;
-    const startTs = Math.min(query.startTs, endTs);
-    const hourly = endTs - startTs <= DAY;
-
-    const bucketStarts: number[] = [];
-    if (hourly) {
-      const count = Math.max(1, Math.ceil((endTs - startTs) / HOUR));
-      for (let i = 0; i < count; i++) bucketStarts.push(startTs + i * HOUR);
-    } else {
-      const first = new Date(startTs);
-      first.setHours(0, 0, 0, 0);
-      for (const d = new Date(first); d.getTime() <= endTs; d.setDate(d.getDate() + 1)) {
-        bucketStarts.push(d.getTime());
-      }
-    }
-    const buckets: UsageBucket[] = bucketStarts.map((ts) => ({
-      ts,
-      questions: 0,
-      requests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      costUsd: 0,
-    }));
-    const dayIndex = new Map<number, number>();
-    if (!hourly) bucketStarts.forEach((ts, i) => dayIndex.set(ts, i));
-
-    const totals: UsageStatsResult['totals'] = {
-      questions: 0,
-      requests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      cachedTokens: 0,
-      totalTokens: 0,
-      costUsd: 0,
-      costPartial: false,
-    };
-    let unreportedTurnsCount = 0;
-    const seenUnreported = new Set<string>();
-    const matchesFilter = (rowEngine: LedgerEngineId, rowProfileId: string | undefined): boolean => {
-      if (query.engine && rowEngine !== query.engine) return false;
-      if (query.customAcpEngineId && rowProfileId !== query.customAcpEngineId) return false;
-      return true;
-    };
-    const cnyRate = this.host.settings.get().cnyRate;
-    const pricingTbl = pricingTable();
-    const bucketsForModel = new UsageGroupBuckets(
-      this.host.settings.get().usageGrouping?.enabled === true,
-    );
-    const byEngineMap = new Map<EngineId, EngineUsageRow>();
-    const seenRows = new Set<string>();
-    const liveRowFp = new Set<string>();
-    const rowFpVariants = usageRowFpVariants;
-    const seenContent = new Set<string>();
-    const isDuplicate = (r: {
-      ts: number;
-      turnId?: number;
-      input: number;
-      output: number;
-      cached: number;
-    }): boolean => {
-      const keys = rowFpVariants(r);
-      if (keys.some((k) => seenContent.has(k))) return true;
-      for (const k of keys) seenContent.add(k);
-      return false;
-    };
-
-    const bucketIndex = (ts: number): number | undefined => {
-      if (hourly) {
-        const idx = Math.floor((ts - startTs) / HOUR);
-        return idx >= 0 && idx < buckets.length ? idx : undefined;
-      }
-      const d = new Date(ts);
-      d.setHours(0, 0, 0, 0);
-      return dayIndex.get(d.getTime());
-    };
-
-    const accum = (r: UsageRow, engine: LedgerEngineId): void => {
-      const rowInRange = r.ts >= startTs && r.ts <= endTs;
-      const questionCount = r.questions ?? 1;
-      const questionTs = r.questionTs ?? r.ts;
-      const questionInRange = questionCount > 0 && questionTs >= startTs && questionTs <= endTs;
-      if (!rowInRange && !questionInRange) return;
-
-      if (questionInRange) {
-        totals.questions += questionCount;
-        const qIdx = bucketIndex(questionTs);
-        const qb = qIdx !== undefined ? buckets[qIdx] : undefined;
-        if (qb) qb.questions += questionCount;
-      }
-      if (!rowInRange) return;
-
-      const idx = bucketIndex(r.ts);
-      const b = idx !== undefined ? buckets[idx] : undefined;
-      if (!b) return;
-      let cost = 0;
-      const pricedSegs = priceRowSegments(r, cnyRate, pricingTbl);
-      for (const s of pricedSegs) {
-        cost += s.costUsd;
-        if (s.input + s.output + s.cached > 0 && !s.pricing) totals.costPartial = true;
-        bucketsForModel.add(s);
-      }
-      b.requests += r.calls;
-      b.inputTokens += r.input;
-      b.outputTokens += r.output;
-      b.cachedTokens += r.cached;
-      b.costUsd += cost;
-      totals.requests += r.calls;
-      totals.inputTokens += r.input;
-      totals.outputTokens += r.output;
-      totals.cachedTokens += r.cached;
-      totals.costUsd += cost;
-      if (engine !== 'vision' && engine !== 'titlegen' && engine !== 'qoder') {
-        let eb = byEngineMap.get(engine);
-        if (!eb) {
-          eb = { engine, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
-          byEngineMap.set(engine, eb);
-        }
-        eb.requests += r.calls;
-        eb.inputTokens += r.input;
-        eb.outputTokens += r.output;
-        eb.cachedTokens += r.cached;
-        eb.costUsd += cost;
-      }
-    };
-    const accumUnique = (r: UsageRow, engine: LedgerEngineId, sessionId: string): void => {
-      if (r.turnId !== undefined) {
-        const dedupeKey = `${sessionId}:turn:${r.turnId}`;
-        if (seenRows.has(dedupeKey)) return;
-        seenRows.add(dedupeKey);
-      }
-      accum(r, engine);
-    };
-    const accumUnreported = (r: UsageRow, engine: LedgerEngineId, sessionId: string, profileId?: string): void => {
-      if (!r.unreported || r.ts < startTs || r.ts > endTs) return;
-      if (!matchesFilter(engine, r.customAcpEngineId ?? profileId)) return;
-      const key = `${sessionId}:${r.unreportedMessageId ?? r.turnId ?? r.ts}`;
-      if (seenUnreported.has(key)) return;
-      seenUnreported.add(key);
-      unreportedTurnsCount += 1;
-    };
+    const settings = this.host.settings.get();
+    const acc = createUsageStatsAccumulator({
+      query,
+      cnyRate: settings.cnyRate,
+      usageGroupingEnabled: settings.usageGrouping?.enabled === true,
+      pricingTbl: pricingTable(),
+    });
+    const { startTs } = acc;
 
     for (const s of this.host.sessions.values()) {
       if (startTs > 0) {
@@ -895,99 +727,45 @@ export class SessionUsageLedgerCoordinator {
         if (mtimeMs < startTs) continue;
       }
 
-      for (const r of this.host.usageRows(s.meta.id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind)) {
-        const rowEngine = r.engine || s.meta.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? s.meta.customAcpEngineId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        for (const k of rowFpVariants(r)) liveRowFp.add(k);
-        for (const k of rowFpVariants(r)) seenContent.add(k);
-        accumUnique(r, rowEngine, s.meta.id);
-      }
-      const unreported = this.usageRowCache.get(s.meta.id)?.unreportedTurns;
-      if (unreported?.length) {
-        for (const u of unreported) {
-          if (u.ts < startTs || u.ts > endTs) continue;
-          const uEngine = u.engine || s.meta.engine;
-          const uProfileId = isCustomAcpEngine(uEngine) ? s.meta.customAcpEngineId : undefined;
-          if (!matchesFilter(uEngine, uProfileId)) continue;
-          const key = `${s.meta.id}:${u.id ?? u.turnId ?? u.ts}`;
-          if (seenUnreported.has(key)) continue;
-          seenUnreported.add(key);
-          unreportedTurnsCount += 1;
-        }
-      }
+      const rows = this.host.usageRows(
+        s.meta.id,
+        s.meta.modelId,
+        s.meta.engine,
+        s.meta.createdAt,
+        s.meta.derivedKind,
+      );
+      acc.addLiveSession(s.meta.id, s.meta, rows, this.usageRowCache.get(s.meta.id)?.unreportedTurns);
     }
     for (const e of this.host.usageRollbackLedger.entries()) {
       const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const liveProfileId = liveMeta?.customAcpEngineId;
-      const suppressQ = liveMeta?.derivedKind === 'xagent';
-      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (isDuplicate(r)) continue;
-        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
-      }
+      acc.addRollbackOrCheckpointRows(
+        e.sessionId,
+        e.engine,
+        this.repairLedgerRows(e.sessionId, e.engine, e.rows),
+        {
+          liveProfileId: liveMeta?.customAcpEngineId,
+          suppressQuestions: liveMeta?.derivedKind === 'xagent',
+        },
+      );
     }
     for (const e of this.host.usageLedger.entries()) {
       if (this.host.sessions.has(e.sessionId)) continue;
-      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId;
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
-        accumUnique(r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId);
-      }
+      acc.addDeletedLedgerRows(e.sessionId, e.engine, this.repairLedgerRows(e.sessionId, e.engine, e.rows));
     }
-    if (!query.engine && !query.customAcpEngineId) {
-      for (const e of this.host.directUsage.entries()) {
-        for (const r of e.rows) {
-          if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-          accumUnique(r, e.engine, e.sessionId);
-        }
-      }
+    for (const e of this.host.directUsage.entries()) {
+      acc.addDirectRows(e.sessionId, e.engine, e.rows);
     }
     for (const e of this.host.usageCheckpointLedger.entries()) {
       const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const liveProfileId = liveMeta?.customAcpEngineId;
-      const suppressQ = liveMeta?.derivedKind === 'xagent';
       const ckRows = dropPhantomCheckpointRows(
         this.repairLedgerRows(e.sessionId, e.engine, e.rows),
         this.authoritativeRowsFor(e.sessionId),
       );
-      for (const r of ckRows) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (isDuplicate(r)) continue;
-        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
-      }
+      acc.addRollbackOrCheckpointRows(e.sessionId, e.engine, ckRows, {
+        liveProfileId: liveMeta?.customAcpEngineId,
+        suppressQuestions: liveMeta?.derivedKind === 'xagent',
+      });
     }
-    totals.totalTokens = totals.inputTokens + totals.outputTokens;
-    if (unreportedTurnsCount > 0) totals.unreportedTurns = unreportedTurnsCount;
-    const byModel: ModelUsageRow[] = bucketsForModel
-      .rows()
-      .map((r) => ({
-        model: r.model,
-        requests: r.requests,
-        inputTokens: r.inputTokens,
-        outputTokens: r.outputTokens,
-        cachedTokens: r.cachedTokens,
-        costUsd: r.costUsd,
-        ...(r.pricing ? { pricing: r.pricing } : {}),
-        ...(r.unpriced !== undefined ? { unpriced: r.unpriced } : {}),
-        ...(r.costPartial !== undefined ? { costPartial: r.costPartial } : {}),
-      }))
-      .sort((a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens));
-    const byEngine = [...byEngineMap.values()].sort(
-      (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
-    );
-    return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel, byEngine };
+    return acc.finalize();
   }
 }

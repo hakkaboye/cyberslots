@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * MdBlockBudget.test.tsx — Phase 2 巨型代码块折叠切片 + 契约 277 完整复制 + 巨型 Markdown 块级预算单测。
+ * MdBlockBudget.test.tsx — Phase 2 巨型代码块契约 64 零结构切片延迟高亮 + 契约 277 完整复制 + 巨型 Markdown 块级预算单测。
  */
 
 import { act } from 'react';
@@ -35,18 +35,62 @@ afterEach(() => {
 });
 
 describe('splitMarkdownAtSafeBlockBoundary', () => {
-  it('不在开放代码围栏或表格内部切分，只在安全空行边界切分', () => {
+  it('不在开放代码围栏（``` / ~~~ / 4-backtick / 列表与引用缩进）、$$ 数学块或表格内部切分，且识别单行行内反引号', () => {
     const intro = 'Paragraph intro.\n\n';
     const bigFence = `\`\`\`ts\n${'const a = 1;\n\n'.repeat(400)}\`\`\`\n\n`;
     const outro = 'Trailing paragraph after fence.\n\nFinal line.';
     const source = intro + bigFence + outro;
 
-    // targetChars 恰好落在围栏内部，切分点必须越过整个围栏到围栏后的空行
     const cut = splitMarkdownAtSafeBlockBoundary(source, intro.length + 1000);
     expect(cut).toBeGreaterThanOrEqual(intro.length + bigFence.length);
     const prefix = source.slice(0, cut);
     const fenceTicks = prefix.match(/```/g) ?? [];
     expect(fenceTicks.length % 2).toBe(0);
+
+    // ~~~ 波浪围栏与 4-backtick 嵌套围栏
+    const tildeSrc = `Intro\n\n~~~\n${'line\n\n'.repeat(200)}~~~\n\nAfter tilde.`;
+    const tildeCut = splitMarkdownAtSafeBlockBoundary(tildeSrc, 400);
+    expect(tildeSrc.slice(0, tildeCut)).toContain('~~~\n\n');
+
+    const fourTickSrc = `Intro\n\n\`\`\`\`md\n\`\`\`js\n${'x\n\n'.repeat(200)}\`\`\`\n\`\`\`\`\n\nAfter 4-tick.`;
+    const fourCut = splitMarkdownAtSafeBlockBoundary(fourTickSrc, 400);
+    expect(fourTickSrc.slice(0, fourCut)).toContain('````\n\n');
+
+    // 引用/列表缩进围栏与 $$ 数学块
+    const quotedFence = `Top\n\n> \`\`\`ts\n${'> const q = 1;\n>\n'.repeat(200)}> \`\`\`\n\nAfter quoted.`;
+    const quotedCut = splitMarkdownAtSafeBlockBoundary(quotedFence, 500);
+    expect(quotedFence.slice(0, quotedCut)).toContain('> ```\n\n');
+
+    const mathSrc = `Top\n\n$$\n${'a + b = c\n\n'.repeat(200)}$$\n\nAfter math.`;
+    const mathCut = splitMarkdownAtSafeBlockBoundary(mathSrc, 400);
+    expect(mathSrc.slice(0, mathCut)).toContain('$$\n\n');
+
+    // 单行行内反引号跨度 ```js``` 不得错误置位 inFenceChar 导致跳过切分
+    const inlineTicks = `\`\`\`js\`\`\` is inline.\n\n${'Normal paragraph text here.\n\n'.repeat(120)}`;
+    const inlineCut = splitMarkdownAtSafeBlockBoundary(inlineTicks, 600);
+    expect(inlineCut).toBeLessThan(inlineTicks.length);
+  });
+
+  it('巨型表格支持 [0.4x, 1.0x] 回落与 minCutoff 严格推进（点击展开不原地踏步），文末引用/脚注定义整篇保护', () => {
+    const pre = `${'Prefix paragraph content.\n\n'.repeat(30)}`; // ~810 chars
+    const giantTable = `| col1 | col2 |\n| --- | --- |\n${'| val1 | val2 |\n'.repeat(200)}\n\nAfter table.\n\nEnd.`;
+    const src = pre + giantTable;
+
+    // 首次切分落在表格前的安全回落空行
+    const cut1 = splitMarkdownAtSafeBlockBoundary(src, 1200, 0);
+    expect(cut1).toBeLessThan(src.length);
+    expect(src.slice(0, cut1)).not.toContain('| val1 |');
+
+    // 传入 minCutoff = cut1 再次展开：必须严格推进（绝不原地返回 cut1）
+    const cut2 = splitMarkdownAtSafeBlockBoundary(src, cut1 + 1200, cut1);
+    expect(cut2).toBeGreaterThan(cut1);
+
+    // 尾部含引用链接定义 [ref]: url 或脚注 [^1]: 时保守整篇不切
+    const refSrc = `${'Paragraph with [link][r1].\n\n'.repeat(120)}[r1]: https://example.com\n`;
+    expect(splitMarkdownAtSafeBlockBoundary(refSrc, 600)).toBe(refSrc.length);
+
+    const footnoteSrc = `${'Paragraph with note[^1].\n\n'.repeat(120)}[^1]: footnote body\n`;
+    expect(splitMarkdownAtSafeBlockBoundary(footnoteSrc, 600)).toBe(footnoteSrc.length);
   });
 
   it('单块巨型围栏无外部边界时保持整块不破语法', () => {
@@ -56,15 +100,15 @@ describe('splitMarkdownAtSafeBlockBoundary', () => {
   });
 });
 
-describe('MdCodeBlock 折叠态切片与契约 277 完整复制', () => {
-  it('超过 200 行的折叠态代码块只渲染切片预览，点击复制仍完整复制全部 450 行，点击展开恢复全量', async () => {
+describe('MdCodeBlock 契约 64 零结构切片延迟高亮与契约 277 完整复制', () => {
+  it('超过 1000 行的折叠态代码块与 >200 行 diff 保留全量 DOM 行（支持 Ctrl+A）且延迟着色，复制得全文，展开后恢复高亮', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText },
     });
 
-    const totalLines = 450;
+    const totalLines = 1200;
     const lines = Array.from({ length: totalLines }, (_, i) => `const line_${i + 1} = ${i + 1};`);
     const fullCode = `${lines.join('\n')}\n`;
 
@@ -78,11 +122,12 @@ describe('MdCodeBlock 折叠态切片与契约 277 完整复制', () => {
 
     const pre = container!.querySelector('pre');
     expect(pre).not.toBeNull();
-    // 折叠态仅渲染预览切片，不包含末尾第 450 行
+    // 契约 64：严禁结构切片，折叠态 DOM 保留全部 1200 行，且跳过 hljs 高亮 DOM 节点开销
     expect(pre!.textContent).toContain('line_1');
-    expect(pre!.textContent).not.toContain('line_450');
+    expect(pre!.textContent).toContain('line_1200');
+    expect(pre!.querySelector('.hljs')).toBeNull();
 
-    // 点击复制按钮（即使处于折叠切片态，契约 277 要求完整复制全部 450 行）
+    // 契约 277：一键复制完整复制全部 1200 行
     const buttons = [...container!.querySelectorAll('button')];
     const copyBtn = buttons.find((b) => /copy|复制/i.test(b.getAttribute('aria-label') ?? b.getAttribute('title') ?? ''));
     expect(copyBtn).toBeDefined();
@@ -93,17 +138,35 @@ describe('MdCodeBlock 折叠态切片与契约 277 完整复制', () => {
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText).toHaveBeenCalledWith(fullCode);
 
-    // 点击底部展开按钮后完整渲染全部 450 行
+    // 点击底部展开按钮后挂载完整 hljs 语法高亮节点
     const expandBtn = buttons[buttons.length - 1]!;
     act(() => {
       expandBtn.click();
     });
-    expect(container!.querySelector('pre')!.textContent).toContain('line_450');
+    expect(container!.querySelector('pre')!.textContent).toContain('line_1200');
+    expect(container!.querySelector('pre .hljs')).not.toBeNull();
+
+    // >200 行折叠态 diff 块同样保留全量 DOM 行、延迟逐行 span 拆节点，展开后恢复 .md-diff-add
+    const diffCode = `${Array.from({ length: 260 }, (_, i) => `+added line ${i}`).join('\n')}\n`;
+    act(() => {
+      root!.render(
+        <MdPre key="diff-giant">
+          <code className="language-diff">{diffCode}</code>
+        </MdPre>,
+      );
+    });
+    expect(container!.querySelector('pre')!.textContent).toContain('+added line 259');
+    expect(container!.querySelector('pre .md-diff-add')).toBeNull();
+    const diffBtns = [...container!.querySelectorAll('button')];
+    act(() => {
+      diffBtns[diffBtns.length - 1]!.click();
+    });
+    expect(container!.querySelector('pre .md-diff-add')).not.toBeNull();
   });
 });
 
 describe('MdRender 巨型 Markdown 块级渲染预算', () => {
-  it('超过 48 KiB 的多段落 Markdown 仅先挂载首块并展示展开按钮，点击展开后逐步呈现后续块', () => {
+  it('超过 48 KiB 的多段落 Markdown 仅先挂载首块，点击展开逐步呈现，切消息重置，streaming/allowRawHtml 跳过预算，as="span" 不嵌套 div', () => {
     const paragraphs = Array.from(
       { length: 400 },
       (_, i) => `Section ${i + 1}: ${'detailed markdown analysis paragraph content '.repeat(6)}`,
@@ -112,16 +175,24 @@ describe('MdRender 巨型 Markdown 块级渲染预算', () => {
     expect(giantMd.length).toBeGreaterThan(MD_GIANT_BUDGET_CHARS * 2);
 
     act(() => {
-      root!.render(<MdRender text={giantMd} sessionId="s-md" messageId="m-md" />);
+      root!.render(<MdRender text={giantMd} sessionId="s-md" messageId="m-md-1" />);
     });
 
     expect(container!.textContent).toContain('Section 1:');
     expect(container!.textContent).not.toContain('Section 400:');
-    const expandBtn = container!.querySelector('[data-md-block-expand]') as HTMLButtonElement | null;
-    expect(expandBtn).not.toBeNull();
+    expect(container!.querySelector('[data-md-block-expand]')).not.toBeNull();
+
+    // 展开一次后切换到另一条消息：预算必须重置回首块
+    act(() => {
+      (container!.querySelector('[data-md-block-expand]') as HTMLButtonElement).click();
+    });
+    act(() => {
+      root!.render(<MdRender text={giantMd} sessionId="s-md" messageId="m-md-2" />);
+    });
+    expect(container!.textContent).not.toContain('Section 400:');
 
     // 多次点击展开直至全文可见
-    for (let step = 0; step < 5; step += 1) {
+    for (let step = 0; step < 6; step += 1) {
       const btn = container!.querySelector('[data-md-block-expand]') as HTMLButtonElement | null;
       if (!btn) break;
       act(() => {
@@ -129,6 +200,25 @@ describe('MdRender 巨型 Markdown 块级渲染预算', () => {
       });
     }
     expect(container!.textContent).toContain('Section 400:');
+    expect(container!.querySelector('[data-md-block-expand]')).toBeNull();
+
+    // as="span" 时展开包装器为 span（不在 span 内嵌套 div）
+    act(() => {
+      root!.render(<MdRender text={giantMd} as="span" sessionId="s-md" messageId="m-md-span" />);
+    });
+    const spanHost = container!.firstElementChild;
+    expect(spanHost?.tagName).toBe('SPAN');
+    expect(spanHost?.querySelector('div')).toBeNull();
+    expect(spanHost?.querySelector('[data-md-block-expand]')).not.toBeNull();
+
+    // streaming / allowRawHtml 跳过块级预算
+    act(() => {
+      root!.render(<MdRender text={giantMd} streaming sessionId="s-md" messageId="m-md-stream" />);
+    });
+    expect(container!.querySelector('[data-md-block-expand]')).toBeNull();
+    act(() => {
+      root!.render(<MdRender text={giantMd} allowRawHtml sessionId="s-md" messageId="m-md-raw" />);
+    });
     expect(container!.querySelector('[data-md-block-expand]')).toBeNull();
   });
 });

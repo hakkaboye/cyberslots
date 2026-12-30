@@ -409,6 +409,8 @@ export interface ToolCallContent {
    *  份原文 —— 包装层被剥掉不等于信息丢失，需要看「到底怎么执行的」时以它为准。
    *  仅命令类卡（toolKind execute）产出。 */
   command?: string;
+  /** 超大命令行在分页传输中临时延迟外置时的按需引用（经 `session:message-body-get` 无损回读）。 */
+  commandRef?: SidecarBlobRef;
   /** 命令回显已由加载期整理剥离过一次（幂等自证，防止输出首行与命令同名时重复裁剪）。 */
   commandEchoHealed?: true;
   /** 该工具**当前已执行**的时长（引擎自报，claude `tool_progress.elapsed_time_seconds`
@@ -967,9 +969,45 @@ export function isRaceResultMessage<T extends { kind: string }>(
   );
 }
 
+/** 外置 `user.selections` 时随消息保留的轻量胶囊头元数据（不含 text/html/recording 大正文），
+ *  保证双端离线/分页/手机投影无需同步读侧车即可原位渲染全部魔法贴胶囊，点击时再按需水合完整快照。 */
+export type SelectionSummary =
+  | {
+      kind: 'code';
+      id: string;
+      fileName: string;
+      path: string;
+      startLine: number;
+      endLine: number;
+      truncated?: boolean;
+    }
+  | {
+      kind: 'terminal';
+      id: string;
+      fileName: string;
+      cwd: string;
+      lineCount: number;
+      truncated?: boolean;
+    }
+  | {
+      kind: 'annotation';
+      id: string;
+      url: string;
+      instruction: string;
+      selector?: string;
+    }
+  | {
+      kind: 'race_artifact';
+      id: string;
+      title: string;
+      raceId: string;
+      artifactKind: RaceArtifactSelection['artifactKind'];
+      roleLabel?: string;
+    };
+
 /** 已纳入既有消息 schema 的顶层字段；新增字段不在此表时才会进入有界未知载荷巡检。 */
 export const UNIFIED_MESSAGE_KNOWN_FIELDS: ReadonlySet<string> = new Set([
-  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'selectionsRef', 'selectionCount', 'pinLabel', 'bodyRef', 'steer', 'sentAsGoal',
+  'id', 'kind', 'turnId', 'createdAt', 'text', 'attachments', 'selections', 'selectionsRef', 'selectionSummaries', 'selectionCount', 'pinLabel', 'bodyRef', 'steer', 'sentAsGoal',
   'xagentDispatch', 'sessionLinks', 'sessionLink', 'webDebugCard', 'raceResult', 'handoff', 'streaming', 'messageId', 'planDoc', 'planImplemented',
   'planExitRequestId', 'continuedAfterStop', 'durationMs', 'toolCallId', 'title', 'toolKind', 'toolName',
   'status', 'content', 'locations', 'reopenedAt', 'entries', 'sessionLevel', 'requestId', 'body',
@@ -994,6 +1032,8 @@ export type UnifiedMessage =
       selections?: ChatSelection[];
       /** 超大 `selections` 外置到独立 sidecar 文件时的内容寻址引用（undo/详情点击时无损回读）。 */
       selectionsRef?: SidecarBlobRef;
+      /** 外置 `selections` 时保留的轻量胶囊头列表（零大文本，供双端即时切分魔法贴并按需点击拉取完整快照）。 */
+      selectionSummaries?: SelectionSummary[];
       /** 外置 `selections` 的条目计数（不读正文即可渲染魔法贴数量）。 */
       selectionCount?: number;
       /** 轻量气泡/目录摘要标签（≤120 字，选区或正文外置时供快速回显）。 */
@@ -1101,6 +1141,8 @@ export type UnifiedMessage =
       /** 富确认正文（plan_review 计划全文 / goal_start objective / 长命令），
        *  卡内滚动展示；缺省 = 纯标题卡。 */
       body?: string;
+      /** 超大正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       toolCallId?: string;
       planReview?: boolean;
       /** 后台非阻塞请求：不把会话切为 awaiting，回合结束后仍保持未答。
@@ -1133,6 +1175,8 @@ export type UnifiedMessage =
       question: string;
       /** 问题补充正文（KAP question 的 header/body）。 */
       body?: string;
+      /** 超大正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       /** 扩展 UI `input` 的占位提示（Pi）；缺省 = 客户端默认文案。 */
       placeholder?: string;
       /** 扩展 UI `editor` 的预填正文（Pi）；缺省 = 空。 */
@@ -1172,6 +1216,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       message: string;
+      /** 超大错误正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）。旧消息与无诊断信息的
        *  错误缺省 —— 卡面据此决定是否渲染徽标、meta 行与「查看原文」入口。
@@ -1195,6 +1241,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       text: string;
+      /** 超大系统正文在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 结构化系统提示（可选）：`text` 是**合成时那一刻**的定型文案，用于旧端/旧
        *  记录的兼容回退；`notice` 承载机器可读的语义，让每个客户端按**自己的 locale**

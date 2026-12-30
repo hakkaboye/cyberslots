@@ -25,6 +25,7 @@ import { rlog } from '../log/logger';
 import { getActiveFile, getOpenFiles } from '../components/workspace/workspaceTabs';
 import { cleanupDeletedSidechatHostArtifacts, resolveDockFocusSidebarPatch } from './chatStoreHelpers';
 import { cleanupSessionRuntime } from './chatStoreRuntime';
+import { useSessionPageStore } from './chatStorePageState';
 import { clearFileToolTicks } from './fileToolTick';
 import {
   captureInteractionRequestTime,
@@ -279,6 +280,7 @@ export function disposeRemovedSessionsEffects(
     invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
+    useSessionPageStore.getState().clearSession(id);
   }
   clearFileToolTicks(actualRemoved);
 }
@@ -328,6 +330,7 @@ export function reconcileLiveSessionMemories(liveMetas: readonly SessionMeta[], 
     invalidateSessionGitStatus(id);
     chatViewScrollCache.delete(id);
     cleanupSessionRuntime(id);
+    useSessionPageStore.getState().clearSession(id);
   }
   reconcileInteractionSessions(validIds, requestTime);
 }

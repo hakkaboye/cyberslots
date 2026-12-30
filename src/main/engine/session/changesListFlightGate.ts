@@ -39,6 +39,8 @@ export function resolveChangesListFlightSpec(opts?: ChangesListOptions): Changes
 export interface ChangesListFlightRunOptions {
   /** 强制取代普通在飞计算并启动新一轮 fresh 计算；同代次并发 fresh 自动合并防踩踏。 */
   readonly fresh?: boolean;
+  /** 安全闸模式（fail-closed）：绝不复用任何既有在飞 Promise（含 revalidate），强制失效旧飞行并开启全新探测。 */
+  readonly safetyGate?: boolean;
   /** 在登记 fresh 飞行、快照 externalEpoch 前同步执行（如仅清理当前会话关联根缓存）。 */
   readonly prepareFresh?: () => void;
 }
@@ -54,6 +56,7 @@ interface FlightEntry<T> {
   readonly localEpoch: number;
   readonly externalEpoch: number | string;
   readonly fresh: boolean;
+  readonly safetyGate: boolean;
   invalidated: boolean;
 }
 
@@ -90,7 +93,8 @@ export function createChangesListFlightGate<T = SessionChangeEntry[]>(
 
   return {
     run(key: string, compute: () => Promise<T>, opts?: ChangesListFlightRunOptions): Promise<T> {
-      const wantFresh = opts?.fresh === true;
+      const wantSafetyGate = opts?.safetyGate === true;
+      const wantFresh = opts?.fresh === true || wantSafetyGate;
       const preExternalEpoch = readExternalEpoch(key);
       const existing = flights.get(key);
       if (
@@ -98,7 +102,8 @@ export function createChangesListFlightGate<T = SessionChangeEntry[]>(
         !existing.invalidated &&
         existing.localEpoch >= globalInvalidationEpoch &&
         existing.externalEpoch === preExternalEpoch &&
-        (!wantFresh || existing.fresh)
+        (!wantFresh || existing.fresh) &&
+        (!wantSafetyGate || existing.safetyGate)
       ) {
         return existing.promise;
       }
@@ -139,6 +144,7 @@ export function createChangesListFlightGate<T = SessionChangeEntry[]>(
         localEpoch: startLocalEpoch,
         externalEpoch,
         fresh: wantFresh,
+        safetyGate: wantSafetyGate,
         invalidated: frame.invalidated || startLocalEpoch < globalInvalidationEpoch,
       };
       if (!entry.invalidated && readExternalEpoch(key) === externalEpoch) {

@@ -341,6 +341,7 @@ export async function applySessionSubagentSwitch(
 }
 
 export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSessionActions {
+  const historyIndexSeqBySession = new Map<string, number>();
   return {
     hydrateSession(id, opts) {
       const force = !!opts?.force;
@@ -483,31 +484,124 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         get().hydrateSession(id, { force: true });
         return null;
       }
+      const seq = beginHydrateRequest(id, pageFn, true);
+      if (seq === null) return null;
       const meta = get().sessions.find((m) => m.id === id);
+      const direction = req?.direction ?? 'tail';
       try {
         const page = await pageFn(id, req);
+        finishHydrateRequest(id, seq);
+        if (!isLatestHydrateRequest(id, seq)) return null;
         if (!get().sessions.some((m) => m.id === id)) return null;
-        const cardSummary = extractSessionCardSummary(page.messages);
-        const pendingRequest = findPendingRequest(page.messages);
+
+        const prevUi = get().ui[id];
+        const prevMsgs = prevUi?.messages ?? [];
+        const prevPage = useSessionPageStore.getState().pages[id];
+
+        let nextMessages: UnifiedMessage[];
+        let nextPageWindow: {
+          startIndex: number;
+          endIndex: number;
+          totalCount: number;
+          storeRev: number;
+          hasBefore: boolean;
+          hasAfter: boolean;
+          tailId: string | null;
+          omittedMessageIds?: readonly string[];
+        };
+        let preserveTailMetadata = false;
+
+        if (direction === 'before' && prevPage && prevMsgs.length > 0) {
+          const existingIds = new Set(prevMsgs.map((m) => m.id));
+          const prefix = page.messages.filter((m) => !existingIds.has(m.id));
+          nextMessages = [...prefix, ...prevMsgs];
+          preserveTailMetadata = !prevPage.hasAfter;
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          const mergedOmitted = [
+            ...new Set([...(page.omittedMessageIds ?? []), ...(prevPage.omittedMessageIds ?? [])]),
+          ];
+          nextPageWindow = {
+            startIndex: Math.min(page.startIndex, prevPage.startIndex),
+            endIndex: Math.max(page.endIndex, prevPage.endIndex),
+            totalCount: Math.max(page.totalCount, prevPage.totalCount),
+            storeRev: Math.max(page.storeRev, prevPage.storeRev),
+            hasBefore: page.hasBefore,
+            hasAfter: prevPage.hasAfter,
+            tailId: prevPage.hasAfter ? prevPage.tailId : (tailMsg?.id ?? null),
+            ...(mergedOmitted.length > 0 ? { omittedMessageIds: mergedOmitted } : {}),
+          };
+        } else if (direction === 'after' && prevPage && prevMsgs.length > 0) {
+          const existingIds = new Set(prevMsgs.map((m) => m.id));
+          const suffix = page.messages.filter((m) => !existingIds.has(m.id));
+          nextMessages = [...prevMsgs, ...suffix];
+          preserveTailMetadata = page.hasAfter;
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          const mergedOmitted = [
+            ...new Set([...(prevPage.omittedMessageIds ?? []), ...(page.omittedMessageIds ?? [])]),
+          ];
+          nextPageWindow = {
+            startIndex: Math.min(prevPage.startIndex, page.startIndex),
+            endIndex: Math.max(prevPage.endIndex, page.endIndex),
+            totalCount: Math.max(prevPage.totalCount, page.totalCount),
+            storeRev: Math.max(prevPage.storeRev, page.storeRev),
+            hasBefore: prevPage.hasBefore,
+            hasAfter: page.hasAfter,
+            tailId: page.hasAfter ? null : (tailMsg?.id ?? null),
+            ...(mergedOmitted.length > 0 ? { omittedMessageIds: mergedOmitted } : {}),
+          };
+        } else if (direction === 'tail' && prevMsgs.length > 0 && !page.hasAfter) {
+          const { messages: merged } = mergeHydratedMessages(page.messages, prevMsgs);
+          nextMessages = merged;
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          nextPageWindow = {
+            startIndex: page.startIndex,
+            endIndex: page.startIndex + nextMessages.length,
+            totalCount: Math.max(page.totalCount, page.startIndex + nextMessages.length),
+            storeRev: page.storeRev,
+            hasBefore: page.hasBefore,
+            hasAfter: false,
+            tailId: tailMsg?.id ?? null,
+            ...(page.omittedMessageIds?.length ? { omittedMessageIds: page.omittedMessageIds } : {}),
+          };
+        } else {
+          nextMessages = page.messages;
+          preserveTailMetadata = page.hasAfter && Boolean(prevUi?.hydrated);
+          const tailMsg = nextMessages[nextMessages.length - 1];
+          nextPageWindow = {
+            startIndex: page.startIndex,
+            endIndex: page.endIndex,
+            totalCount: page.totalCount,
+            storeRev: page.storeRev,
+            hasBefore: page.hasBefore,
+            hasAfter: page.hasAfter,
+            tailId: page.hasAfter ? null : (tailMsg?.id ?? null),
+            ...(page.omittedMessageIds?.length ? { omittedMessageIds: page.omittedMessageIds } : {}),
+          };
+        }
+
+        const cardSummary = preserveTailMetadata ? prevUi?.cardSummary : extractSessionCardSummary(nextMessages);
+        const pendingRequest = preserveTailMetadata ? prevUi?.pendingRequest : findPendingRequest(nextMessages);
         const persistedIds = new Set(page.messages.map((m) => m.id));
-        useSessionPageStore.getState().setPage(id, page);
+        useSessionPageStore.getState().setPageWindow(id, nextPageWindow);
         set((s) => {
-          const nextPlanVisibility = syncPlanVisibilityMap(
-            s.planVisibilityBySession,
-            id,
-            s.ui[id]?.messages,
-            page.messages,
-          );
+          const nextPlanVisibility = preserveTailMetadata
+            ? s.planVisibilityBySession
+            : syncPlanVisibilityMap(
+                s.planVisibilityBySession,
+                id,
+                s.ui[id]?.messages,
+                nextMessages,
+              );
           return {
             ...confirmPendingMessages(s, id, persistedIds),
             ui: {
               ...s.ui,
               [id]: {
                 ...seedMetaMode(s.ui[id], meta),
-                messages: page.messages,
+                messages: nextMessages,
                 hydrated: true,
                 hydrateError: undefined,
-                planProgress: cardSummary.plan,
+                planProgress: preserveTailMetadata ? prevUi?.planProgress : cardSummary?.plan,
                 pendingRequest,
                 cardSummary,
               },
@@ -522,6 +616,8 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         scheduleEvictSessionHistories(set, get);
         return page;
       } catch (err) {
+        finishHydrateRequest(id, seq);
+        if (!isLatestHydrateRequest(id, seq)) return null;
         rlog.warn('chat', 'sessionMessagesPage ipc failed', { sessionId: id, err: stripIpcError(err) });
         throw err;
       }
@@ -530,9 +626,16 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
     async loadHistoryIndex(id: string): Promise<MessageHistoryIndex | null> {
       const idxFn = window.cyberslots?.sessionHistoryIndex;
       if (typeof idxFn !== 'function') return null;
+      const reqSeq = (historyIndexSeqBySession.get(id) ?? 0) + 1;
+      historyIndexSeqBySession.set(id, reqSeq);
       try {
         const index = await idxFn(id);
+        if (historyIndexSeqBySession.get(id) !== reqSeq) return null;
         if (!get().sessions.some((m) => m.id === id)) return null;
+        const existing = useSessionPageStore.getState().historyIndexes[id];
+        if (existing && existing.storeRev > 0 && index.storeRev > 0 && index.storeRev < existing.storeRev) {
+          return existing;
+        }
         useSessionPageStore.getState().setHistoryIndex(id, index);
         return index;
       } catch (err) {

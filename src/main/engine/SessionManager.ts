@@ -954,23 +954,7 @@ export class SessionManager implements SessionPort {
     this.persistenceCoordinator = assembled.persistenceCoordinator;
     this.usageLedgerCoordinator = assembled.usageLedgerCoordinator;
     this.usageRuntimeCoordinator = assembled.usageRuntimeCoordinator;
-    this.usageAsyncCoordinator = new SessionUsageAsyncCoordinator({
-      sessions: this.sessions,
-      settings: this.settings,
-      messageStore: this.messageStore,
-      usageLedgerCoordinator: this.usageLedgerCoordinator,
-      usageLedger: this.usageLedger,
-      usageRollbackLedger: this.usageRollbackLedger,
-      usageCheckpointLedger: this.usageCheckpointLedger,
-      directUsage: this.directUsage,
-      messagesFile: (sessionId) => this.messagesFile(sessionId),
-      policyOf: (meta) => this.policyOf(meta),
-      raceRoleSessionsOf: (sessionId) => this.raceRoleSessionsOf(sessionId),
-      derivedSessionSources: (sessionId) => this.derivedRegistry.derivedSessionSources(sessionId),
-      derivedClosedSnapshots: (sessionId) => this.derivedRegistry.derivedClosedSnapshots(sessionId),
-      tagsUsageRepairedOnWrite: (engine) => registry.tagsUsageRepairedOnWrite(engine),
-      turnUsageCosts: (sessionId, turns) => this.turnUsageCosts(sessionId, turns),
-    });
+    this.usageAsyncCoordinator = assembled.usageAsyncCoordinator;
     this.eventRouter = assembled.eventRouter;
     this.switchCoordinator = assembled.switchCoordinator;
     this.promptCoordinator = assembled.promptCoordinator;
@@ -3635,11 +3619,11 @@ export class SessionManager implements SessionPort {
     return this.usageAsyncCoordinator.sessionUsageCostAsync(sessionId);
   }
 
-  /** 手机端单回合预估费用异步入口：冷读定位目标 `turn_end`，零 `MessageStore.get()`。 */
+  /** 单回合预估费用异步入口：冷读定位目标 `turn_end`，零 `MessageStore.get()`。 */
   sessionTurnUsageCostsAsync(
     sessionId: string,
     messageIds: ReadonlySet<string>,
-  ): Promise<import('@shared/remote').RemoteTurnUsageCost[]> {
+  ): Promise<TurnUsageCost[]> {
     return this.usageAsyncCoordinator.sessionTurnUsageCostsAsync(sessionId, messageIds);
   }
 
@@ -3734,7 +3718,6 @@ export class SessionManager implements SessionPort {
     await this.messageMetaIndex.dispose();
     this.turnInvariants.dispose();
     this.towerOps.clearAll();
-    this.usageAsyncCoordinator.clearAll();
     disposeAllManagerState(this.lifecycleResetHost);
     this.runtimeWireRecorders.clear();
   }
@@ -4161,6 +4144,7 @@ export class SessionManager implements SessionPort {
       discardOpenPendingTurn: (sessionId: string) => sm.changes.discardOpenPendingTurn(sessionId),
       persistenceCoordinator: sm.persistenceCoordinator,
       usageLedgerCoordinator: sm.usageLedgerCoordinator,
+      usageAsyncCoordinator: sm.usageAsyncCoordinator,
       steerEcho: sm.steerEcho,
       queueCoordinator: sm.queueCoordinator,
       outbox: sm.outbox,

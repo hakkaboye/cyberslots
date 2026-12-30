@@ -17,6 +17,7 @@ import {
 import { useRaceStore } from './raceStore';
 import { forgetInteractionSession } from './interactionStateStore';
 import { forgetLiveTail, onHistoriesEvicted } from './chatStoreLiveTail';
+import { useSessionPageStore } from './chatStorePageState';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
@@ -495,6 +496,9 @@ export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
       ? { ui, planVisibilityBySession }
       : { ui };
   });
+  for (const id of evictIds) {
+    useSessionPageStore.getState().clearSession(id);
+  }
   onHistoriesEvicted(evictedSnapshots);
 }
 

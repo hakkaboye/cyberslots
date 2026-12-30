@@ -416,6 +416,7 @@ export function applyOpsTolerantWithReport(
         if (idx >= 0) {
           const prev = arr[idx]!;
           touchedKinds.add(prev.kind);
+          if (isSessionLinkReturnNotice(prev)) hasSessionLinkReturnNotice = true;
           arr[idx] = op.msg;
           markDirty(idx);
           noteChange(op.id, prev, op.msg);
@@ -484,6 +485,7 @@ export function applyOpsTolerantWithReport(
           for (let i = 0; i < arr.length; i += 1) {
             const m = arr[i]!;
             touchedKinds.add(m.kind);
+            if (isSessionLinkReturnNotice(m)) hasSessionLinkReturnNotice = true;
             removedMessages.push(m);
             noteChange(m.id, m, undefined);
           }
@@ -497,6 +499,7 @@ export function applyOpsTolerantWithReport(
           for (let i = idx + 1; i < arr.length; i += 1) {
             const m = arr[i]!;
             touchedKinds.add(m.kind);
+            if (isSessionLinkReturnNotice(m)) hasSessionLinkReturnNotice = true;
             removedMessages.push(m);
             noteChange(m.id, m, undefined);
           }
@@ -511,6 +514,7 @@ export function applyOpsTolerantWithReport(
         if (idx >= 0) {
           const prev = arr[idx]!;
           touchedKinds.add(prev.kind);
+          if (isSessionLinkReturnNotice(prev)) hasSessionLinkReturnNotice = true;
           removedMessages.push(prev);
           arr.splice(idx, 1);
           indexById = null;
@@ -564,7 +568,12 @@ export function messageDigestContribution(m: UnifiedMessage): MessageDigestContr
   const t = (m as { text?: string }).text ?? (m as { message?: string }).message;
   if (typeof t === 'string') chars = t.length;
   const sels = (m as { selections?: readonly unknown[] }).selections;
-  if (Array.isArray(sels)) metaCount += sels.length;
+  if (Array.isArray(sels)) {
+    metaCount += sels.length;
+  } else {
+    const selCount = (m as { selectionCount?: unknown }).selectionCount;
+    if (typeof selCount === 'number' && selCount > 0) metaCount += selCount;
+  }
   if ((m as { webDebugCard?: unknown }).webDebugCard) metaCount += 1;
   return { chars, metaCount };
 }

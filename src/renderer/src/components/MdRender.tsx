@@ -103,11 +103,13 @@ export function MdRender({
   const [renderedText, setRenderedText] = useState(text);
   const [prevStreaming, setPrevStreaming] = useState(streaming);
   const [visibleBudget, setVisibleBudget] = useState(MD_GIANT_BUDGET_CHARS);
+  const [minCutoff, setMinCutoff] = useState(0);
   const budgetScopeKey = `${sessionId ?? ''}\0${messageId ?? ''}`;
   const [prevBudgetScopeKey, setPrevBudgetScopeKey] = useState(budgetScopeKey);
   if (budgetScopeKey !== prevBudgetScopeKey) {
     setPrevBudgetScopeKey(budgetScopeKey);
     setVisibleBudget(MD_GIANT_BUDGET_CHARS);
+    setMinCutoff(0);
   }
   const latestTextRef = useRef(text);
   latestTextRef.current = text;
@@ -177,8 +179,8 @@ export function MdRender({
   // 仍经唯一 ReactMarkdown 渲染壳（守 check-reuse R4），避免一次性解析数十 KB 阻塞主线程。
   const blockBudgetCutoff = useMemo(() => {
     if (allowRawHtml || streaming || source.length <= visibleBudget) return source.length;
-    return splitMarkdownAtSafeBlockBoundary(source, visibleBudget);
-  }, [allowRawHtml, streaming, source, visibleBudget]);
+    return splitMarkdownAtSafeBlockBoundary(source, visibleBudget, minCutoff);
+  }, [allowRawHtml, streaming, source, visibleBudget, minCutoff]);
   const displaySource = blockBudgetCutoff < source.length ? source.slice(0, blockBudgetCutoff) : source;
   const remainingChars = source.length - displaySource.length;
 
@@ -213,18 +215,24 @@ export function MdRender({
     [displaySource, streaming, components, allowRawHtml],
   );
 
+  const RevealWrap = as === 'span' ? 'span' : 'div';
   const revealMore =
     remainingChars > 0 ? (
-      <div className="mt-2 flex items-center gap-2">
+      <RevealWrap className={as === 'span' ? 'mt-2 inline-flex items-center gap-2' : 'mt-2 flex items-center gap-2'}>
         <button
           type="button"
           data-md-block-expand=""
-          onClick={() => setVisibleBudget((prev) => prev + MD_GIANT_CHUNK_STEP_CHARS)}
+          onClick={() => {
+            setMinCutoff(blockBudgetCutoff);
+            setVisibleBudget((prev) =>
+              Math.max(prev + MD_GIANT_CHUNK_STEP_CHARS, blockBudgetCutoff + MD_GIANT_CHUNK_STEP_CHARS),
+            );
+          }}
           className="rounded-md bg-bg-panel px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
         >
           {t('expand')} (+{Math.max(1, Math.ceil(remainingChars / 1024))} KB)
         </button>
-      </div>
+      </RevealWrap>
     ) : null;
 
   if (as === null) return <>{body}{revealMore}</>;

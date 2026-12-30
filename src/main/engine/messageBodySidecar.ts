@@ -10,11 +10,13 @@
  */
 
 import { createHash } from 'node:crypto';
-import { access, mkdir, readFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { access, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { editChangeCounts } from '@shared/editChangeCounts';
 import type { MessageBodyPayload, MessageBodyResult } from '@shared/messagePage';
+import { toSelectionSummaries } from '@shared/selectionChips';
+import { cutText } from '@shared/text';
 import { isSidecarBlobRef } from '@shared/types';
 import type {
   ChatSelection,
@@ -27,11 +29,19 @@ import { isTerminalToolStatus } from '@shared/workflowSettle';
 
 import { log } from '../log/logger';
 import { writeFileAtomic } from '../util/atomicFile';
+import {
+  asValidToolDiff,
+  INLINE_DEFERRED_SIDECAR_REF,
+  isSafeSessionId,
+  isSafeSidecarRef,
+  OFFLOAD_TOOL_BLOB_MIN_BYTES,
+  readSidecarJsonAsync,
+  transcriptSidecarDir,
+} from './sidecarCommon';
 
-export const OFFLOAD_EXTENDED_BLOB_MIN_BYTES = 8 * 1024;
-export const INLINE_DEFERRED_BODY_REF = '__inline__';
+export const OFFLOAD_EXTENDED_BLOB_MIN_BYTES = OFFLOAD_TOOL_BLOB_MIN_BYTES;
+export const INLINE_DEFERRED_BODY_REF = INLINE_DEFERRED_SIDECAR_REF;
 
-const SIDECAR_REF_RE = /^[0-9a-f]{32}\.json$/;
 const PIN_LABEL_MAX_CHARS = 120;
 
 export type UserMsg = Extract<UnifiedMessage, { kind: 'user' }>;
@@ -48,33 +58,6 @@ export interface ExtendedOffloadResult {
   replacements: Map<UnifiedMessage, UnifiedMessage>;
   offloadedCards: number;
   offloadedBytes: number;
-}
-
-function isSafeSession(sessionId: unknown): sessionId is string {
-  return (
-    typeof sessionId === 'string' &&
-    sessionId.length > 0 &&
-    sessionId !== '.' &&
-    !sessionId.includes('/') &&
-    !sessionId.includes('\\') &&
-    !sessionId.includes('..') &&
-    !sessionId.includes('\0')
-  );
-}
-
-function isSafeRef(ref: unknown): ref is string {
-  return typeof ref === 'string' && SIDECAR_REF_RE.test(ref);
-}
-
-function sidecarDirFor(messagesDir: string, sessionId: string): string {
-  if (!isSafeSession(sessionId)) {
-    throw new Error(`Invalid sessionId for message body sidecar: ${String(sessionId)}`);
-  }
-  const dir = join(messagesDir, `${sessionId}.transcripts`);
-  if (dirname(resolve(dir)) !== resolve(messagesDir)) {
-    throw new Error(`Unsafe message body sidecar directory for sessionId: ${sessionId}`);
-  }
-  return dir;
 }
 
 export function estimateSelectionsBytes(selections: readonly ChatSelection[] | undefined): number {
@@ -96,27 +79,39 @@ export function estimateSelectionsBytes(selections: readonly ChatSelection[] | u
   return total;
 }
 
-export function deriveUserPinLabel(msg: Pick<UserMsg, 'text' | 'selections' | 'pinLabel'>): string | undefined {
+export function deriveUserPinLabel(msg: Pick<UserMsg, 'text' | 'selections' | 'selectionSummaries' | 'pinLabel'>): string | undefined {
   if (typeof msg.pinLabel === 'string' && msg.pinLabel.trim()) {
-    return msg.pinLabel.trim().slice(0, PIN_LABEL_MAX_CHARS);
+    return cutText(msg.pinLabel.trim(), PIN_LABEL_MAX_CHARS);
   }
   const rawText = typeof msg.text === 'string' ? msg.text : '';
   const firstLine = rawText
     .split(/\r?\n/)
     .map((line) => line.trim())
     .find((line) => line.length > 0);
-  if (firstLine) return firstLine.slice(0, PIN_LABEL_MAX_CHARS);
+  if (firstLine) return cutText(firstLine, PIN_LABEL_MAX_CHARS);
   const firstSel = msg.selections?.[0];
-  if (!firstSel) return undefined;
-  if ('kind' in firstSel && firstSel.kind === 'annotation') {
-    const label = firstSel.instruction || firstSel.title || firstSel.url;
-    return label ? label.trim().slice(0, PIN_LABEL_MAX_CHARS) : undefined;
+  if (firstSel) {
+    if ('kind' in firstSel && firstSel.kind === 'annotation') {
+      const label = firstSel.instruction || firstSel.title || firstSel.url;
+      return label ? cutText(label.trim(), PIN_LABEL_MAX_CHARS) : undefined;
+    }
+    if ('kind' in firstSel && firstSel.kind === 'race_artifact') {
+      return firstSel.title ? cutText(firstSel.title.trim(), PIN_LABEL_MAX_CHARS) : undefined;
+    }
+    if ('fileName' in firstSel && firstSel.fileName) {
+      return cutText(firstSel.fileName.trim(), PIN_LABEL_MAX_CHARS);
+    }
   }
-  if ('kind' in firstSel && firstSel.kind === 'race_artifact') {
-    return firstSel.title ? firstSel.title.trim().slice(0, PIN_LABEL_MAX_CHARS) : undefined;
-  }
-  if ('fileName' in firstSel && firstSel.fileName) {
-    return firstSel.fileName.trim().slice(0, PIN_LABEL_MAX_CHARS);
+  const firstSum = msg.selectionSummaries?.[0];
+  if (firstSum) {
+    if (firstSum.kind === 'annotation') {
+      const label = firstSum.instruction || firstSum.url;
+      return label ? cutText(label.trim(), PIN_LABEL_MAX_CHARS) : undefined;
+    }
+    if (firstSum.kind === 'race_artifact') {
+      return firstSum.title ? cutText(firstSum.title.trim(), PIN_LABEL_MAX_CHARS) : undefined;
+    }
+    return firstSum.fileName ? cutText(firstSum.fileName.trim(), PIN_LABEL_MAX_CHARS) : undefined;
   }
   return undefined;
 }
@@ -184,38 +179,27 @@ export function collectExtendedSidecarRefs(messages: readonly UnifiedMessage[]):
   for (const msg of messages) {
     if (msg.kind === 'tool_call') {
       const c = msg.content;
-      if (isSafeRef(c?.patchRef?.ref)) refs.push(c.patchRef.ref);
-      if (isSafeRef(c?.inputRef?.ref)) refs.push(c.inputRef.ref);
-      if (isSafeRef(c?.taskPromptRef?.ref)) refs.push(c.taskPromptRef.ref);
+      if (isSafeSidecarRef(c?.patchRef?.ref)) refs.push(c.patchRef.ref);
+      if (isSafeSidecarRef(c?.inputRef?.ref)) refs.push(c.inputRef.ref);
+      if (isSafeSidecarRef(c?.taskPromptRef?.ref)) refs.push(c.taskPromptRef.ref);
+      if (isSafeSidecarRef(c?.commandRef?.ref)) refs.push(c.commandRef.ref);
     } else if (msg.kind === 'user') {
-      if (isSafeRef(msg.selectionsRef?.ref)) refs.push(msg.selectionsRef.ref);
-      if (isSafeRef(msg.bodyRef?.ref)) refs.push(msg.bodyRef.ref);
+      if (isSafeSidecarRef(msg.selectionsRef?.ref)) refs.push(msg.selectionsRef.ref);
+      if (isSafeSidecarRef(msg.bodyRef?.ref)) refs.push(msg.bodyRef.ref);
     } else if (
-      (msg.kind === 'text' || msg.kind === 'thinking' || msg.kind === 'race_result') &&
-      isSafeRef(msg.bodyRef?.ref)
+      (msg.kind === 'text' ||
+        msg.kind === 'thinking' ||
+        msg.kind === 'race_result' ||
+        msg.kind === 'error' ||
+        msg.kind === 'system' ||
+        msg.kind === 'permission' ||
+        msg.kind === 'ask_user') &&
+      isSafeSidecarRef(msg.bodyRef?.ref)
     ) {
       refs.push(msg.bodyRef.ref);
     }
   }
   return refs;
-}
-
-async function readSidecarJsonAsync(
-  messagesDir: string,
-  sessionId: string,
-  ref: string,
-): Promise<unknown> {
-  if (!isSafeSession(sessionId) || !isSafeRef(ref)) return undefined;
-  const file = join(sidecarDirFor(messagesDir, sessionId), ref);
-  try {
-    const raw = await readFile(file, 'utf8');
-    return JSON.parse(raw) as unknown;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-      log.warn('messageStore', 'extended body sidecar read failed', { sessionId, ref }, err);
-    }
-    return undefined;
-  }
 }
 
 /** 将终态大 `patch`/`input`/`taskPrompt` 与用户超大 `selections` 原子外置到会话侧车目录（零同步 FS）。 */
@@ -225,13 +209,13 @@ export async function offloadExtendedMessageBlobs(
   messages: UnifiedMessage[],
   minBytes: number = OFFLOAD_EXTENDED_BLOB_MIN_BYTES,
 ): Promise<ExtendedOffloadResult> {
-  if (!isSafeSession(sessionId)) {
+  if (!isSafeSessionId(sessionId)) {
     return { messages, replacements: new Map(), offloadedCards: 0, offloadedBytes: 0 };
   }
   if (!hasOffloadableExtendedBlobs(messages, minBytes)) {
     return { messages, replacements: new Map(), offloadedCards: 0, offloadedBytes: 0 };
   }
-  const sidecarDir = sidecarDirFor(messagesDir, sessionId);
+  const sidecarDir = transcriptSidecarDir(messagesDir, sessionId);
   let dirReady = false;
   const replacements = new Map<UnifiedMessage, UnifiedMessage>();
   let offloadedCards = 0;
@@ -328,6 +312,7 @@ export async function offloadExtendedMessageBlobs(
       if (!ref) continue;
       const { selections: _omitted, ...rest } = msg;
       const pinLabel = deriveUserPinLabel(msg);
+      const selectionSummaries = toSelectionSummaries(msg.selections);
       const selectionsRef: SidecarBlobRef = {
         kind: 'sidecar-blob',
         ref,
@@ -337,6 +322,7 @@ export async function offloadExtendedMessageBlobs(
       const slim: UserMsg = {
         ...rest,
         selectionsRef,
+        ...(selectionSummaries ? { selectionSummaries } : {}),
         selectionCount: msg.selections.length,
         ...(pinLabel ? { pinLabel } : {}),
       };
@@ -411,6 +397,7 @@ export function projectExtendedBlobsForDesktop(
     } else if (isOffloadableUserSelections(msg, minBytes) && msg.selections) {
       const { selections: _omitted, ...rest } = msg;
       const pinLabel = deriveUserPinLabel(msg);
+      const selectionSummaries = toSelectionSummaries(msg.selections);
       out ??= messages.slice();
       out[i] = {
         ...rest,
@@ -420,6 +407,7 @@ export function projectExtendedBlobsForDesktop(
           bytes: estimateSelectionsBytes(msg.selections),
           count: msg.selections.length,
         },
+        ...(selectionSummaries ? { selectionSummaries } : {}),
         selectionCount: msg.selections.length,
         ...(pinLabel ? { pinLabel } : {}),
       };
@@ -434,18 +422,18 @@ export async function resolveExtendedToolBlobsAsync(
   content: ToolCallContent,
 ): Promise<ExtendedToolBlobs> {
   let patch = content.patch;
-  if (patch === undefined && isSidecarBlobRef(content.patchRef) && isSafeRef(content.patchRef.ref)) {
-    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.patchRef.ref);
+  if (patch === undefined && isSidecarBlobRef(content.patchRef) && isSafeSidecarRef(content.patchRef.ref)) {
+    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.patchRef.ref, 'extended body sidecar read failed');
     if (typeof raw === 'string') patch = raw;
   }
   let input = content.input;
-  if (input === undefined && isSidecarBlobRef(content.inputRef) && isSafeRef(content.inputRef.ref)) {
-    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.inputRef.ref);
+  if (input === undefined && isSidecarBlobRef(content.inputRef) && isSafeSidecarRef(content.inputRef.ref)) {
+    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.inputRef.ref, 'extended body sidecar read failed');
     if (typeof raw === 'string') input = raw;
   }
   let taskPrompt = content.taskPrompt;
-  if (taskPrompt === undefined && isSidecarBlobRef(content.taskPromptRef) && isSafeRef(content.taskPromptRef.ref)) {
-    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.taskPromptRef.ref);
+  if (taskPrompt === undefined && isSidecarBlobRef(content.taskPromptRef) && isSafeSidecarRef(content.taskPromptRef.ref)) {
+    const raw = await readSidecarJsonAsync(messagesDir, sessionId, content.taskPromptRef.ref, 'extended body sidecar read failed');
     if (typeof raw === 'string') taskPrompt = raw;
   }
   return {
@@ -460,17 +448,17 @@ export function resolveExtendedToolBlobsWithReaderSync(
   content: ToolCallContent,
 ): ExtendedToolBlobs {
   let patch = content.patch;
-  if (patch === undefined && isSidecarBlobRef(content.patchRef) && isSafeRef(content.patchRef.ref)) {
+  if (patch === undefined && isSidecarBlobRef(content.patchRef) && isSafeSidecarRef(content.patchRef.ref)) {
     const raw = readJsonSync(content.patchRef.ref);
     if (typeof raw === 'string') patch = raw;
   }
   let input = content.input;
-  if (input === undefined && isSidecarBlobRef(content.inputRef) && isSafeRef(content.inputRef.ref)) {
+  if (input === undefined && isSidecarBlobRef(content.inputRef) && isSafeSidecarRef(content.inputRef.ref)) {
     const raw = readJsonSync(content.inputRef.ref);
     if (typeof raw === 'string') input = raw;
   }
   let taskPrompt = content.taskPrompt;
-  if (taskPrompt === undefined && isSidecarBlobRef(content.taskPromptRef) && isSafeRef(content.taskPromptRef.ref)) {
+  if (taskPrompt === undefined && isSidecarBlobRef(content.taskPromptRef) && isSafeSidecarRef(content.taskPromptRef.ref)) {
     const raw = readJsonSync(content.taskPromptRef.ref);
     if (typeof raw === 'string') taskPrompt = raw;
   }
@@ -488,11 +476,24 @@ export async function hydrateUserSelectionsAsync(
   msg: UserMsg,
 ): Promise<ChatSelection[] | undefined> {
   if (msg.selections && msg.selections.length > 0) return msg.selections;
-  if (isSidecarBlobRef(msg.selectionsRef) && isSafeRef(msg.selectionsRef.ref)) {
-    const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.selectionsRef.ref);
+  if (isSidecarBlobRef(msg.selectionsRef) && isSafeSidecarRef(msg.selectionsRef.ref)) {
+    const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.selectionsRef.ref, 'extended body sidecar read failed');
     if (Array.isArray(raw)) return raw as ChatSelection[];
   }
   return undefined;
+}
+
+/** 优先经 MessageStore 水合单条用户选区（供分支预算吃紧的协调器零分支委托）。 */
+export function hydrateUserSelectionsFromStore(
+  store: { hydrateUserSelectionsAsync?: (sessionId: string, msg: UserMsg) => Promise<ChatSelection[] | undefined> },
+  messagesDir: string,
+  sessionId: string,
+  msg: UserMsg,
+): Promise<ChatSelection[] | undefined> {
+  if (typeof store.hydrateUserSelectionsAsync === 'function') {
+    return store.hydrateUserSelectionsAsync(sessionId, msg);
+  }
+  return hydrateUserSelectionsAsync(messagesDir, sessionId, msg);
 }
 
 /** 同步还原单条用户消息的外置 `selections`（复用调用方已登记的同步 reader）。 */
@@ -501,16 +502,9 @@ export function hydrateUserSelectionsWithReaderSync(
   msg: UserMsg,
 ): ChatSelection[] | undefined {
   if (msg.selections && msg.selections.length > 0) return msg.selections;
-  if (isSidecarBlobRef(msg.selectionsRef) && isSafeRef(msg.selectionsRef.ref)) {
+  if (isSidecarBlobRef(msg.selectionsRef) && isSafeSidecarRef(msg.selectionsRef.ref)) {
     const raw = readJsonSync(msg.selectionsRef.ref);
     if (Array.isArray(raw)) return raw as ChatSelection[];
-  }
-  return undefined;
-}
-
-function asValidToolDiff(raw: unknown): ToolCallContent['diff'] | undefined {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw) && typeof (raw as { path?: unknown }).path === 'string') {
-    return raw as ToolCallContent['diff'];
   }
   return undefined;
 }
@@ -535,18 +529,20 @@ export async function resolveMessageBodyAsync(
         diff.oldText === undefined &&
         diff.newText === undefined &&
         isSidecarBlobRef(c.diffRef) &&
-        isSafeRef(c.diffRef.ref)
+        isSafeSidecarRef(c.diffRef.ref)
       ) {
-        diff = asValidToolDiff(await readSidecarJsonAsync(messagesDir, sessionId, c.diffRef.ref)) ?? diff;
+        diff = asValidToolDiff(await readSidecarJsonAsync(messagesDir, sessionId, c.diffRef.ref, 'extended body sidecar read failed')) ?? diff;
       }
       if (diff) body.diff = diff;
 
       let text = c.text;
-      if (text === undefined && isSidecarBlobRef(c.textRef) && isSafeRef(c.textRef.ref)) {
-        const raw = await readSidecarJsonAsync(messagesDir, sessionId, c.textRef.ref);
+      if (text === undefined && isSidecarBlobRef(c.textRef) && isSafeSidecarRef(c.textRef.ref)) {
+        const raw = await readSidecarJsonAsync(messagesDir, sessionId, c.textRef.ref, 'extended body sidecar read failed');
         if (typeof raw === 'string') text = raw;
       }
       if (text !== undefined) body.text = text;
+
+      if (c.command !== undefined) body.command = c.command;
 
       const ext = await resolveExtendedToolBlobsAsync(messagesDir, sessionId, c);
       if (ext.patch !== undefined) body.patch = ext.patch;
@@ -554,8 +550,8 @@ export async function resolveMessageBodyAsync(
       if (ext.taskPrompt !== undefined) body.taskPrompt = ext.taskPrompt;
 
       let transcript = c.progress?.transcript;
-      if ((!transcript || transcript.length === 0) && isSafeRef(c.progress?.transcriptRef)) {
-        const raw = await readSidecarJsonAsync(messagesDir, sessionId, c.progress.transcriptRef);
+      if ((!transcript || transcript.length === 0) && isSafeSidecarRef(c.progress?.transcriptRef)) {
+        const raw = await readSidecarJsonAsync(messagesDir, sessionId, c.progress.transcriptRef, 'extended body sidecar read failed');
         if (Array.isArray(raw)) transcript = raw as SubagentTranscriptEntry[];
       }
       if (transcript && transcript.length > 0) body.transcript = transcript;
@@ -565,8 +561,8 @@ export async function resolveMessageBodyAsync(
   if (msg.kind === 'user') {
     const selections = await hydrateUserSelectionsAsync(messagesDir, sessionId, msg);
     let text = msg.text;
-    if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeRef(msg.bodyRef.ref)) {
-      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref);
+    if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
       if (typeof raw === 'string') text = raw;
     }
     return {
@@ -582,8 +578,8 @@ export async function resolveMessageBodyAsync(
   }
   if (msg.kind === 'text' || msg.kind === 'thinking' || msg.kind === 'race_result') {
     let text = msg.text;
-    if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeRef(msg.bodyRef.ref)) {
-      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref);
+    if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
       if (typeof raw === 'string') text = raw;
     }
     return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
@@ -612,7 +608,7 @@ export async function hydrateExtendedSidecarsAsync(
   sessionId: string,
   messages: readonly UnifiedMessage[],
 ): Promise<UnifiedMessage[]> {
-  if (!isSafeSession(sessionId)) return messages as UnifiedMessage[];
+  if (!isSafeSessionId(sessionId)) return messages as UnifiedMessage[];
   let out: UnifiedMessage[] | undefined;
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i]!;
@@ -621,18 +617,18 @@ export async function hydrateExtendedSidecarsAsync(
       const needDiff =
         Boolean(c.diff && c.diff.oldText === undefined && c.diff.newText === undefined) &&
         isSidecarBlobRef(c.diffRef) &&
-        isSafeRef(c.diffRef.ref);
-      const needText = c.text === undefined && isSidecarBlobRef(c.textRef) && isSafeRef(c.textRef.ref);
-      const needPatch = c.patch === undefined && isSidecarBlobRef(c.patchRef) && isSafeRef(c.patchRef.ref);
-      const needInput = c.input === undefined && isSidecarBlobRef(c.inputRef) && isSafeRef(c.inputRef.ref);
+        isSafeSidecarRef(c.diffRef.ref);
+      const needText = c.text === undefined && isSidecarBlobRef(c.textRef) && isSafeSidecarRef(c.textRef.ref);
+      const needPatch = c.patch === undefined && isSidecarBlobRef(c.patchRef) && isSafeSidecarRef(c.patchRef.ref);
+      const needInput = c.input === undefined && isSidecarBlobRef(c.inputRef) && isSafeSidecarRef(c.inputRef.ref);
       const needPrompt =
-        c.taskPrompt === undefined && isSidecarBlobRef(c.taskPromptRef) && isSafeRef(c.taskPromptRef.ref);
+        c.taskPrompt === undefined && isSidecarBlobRef(c.taskPromptRef) && isSafeSidecarRef(c.taskPromptRef.ref);
       if (!needDiff && !needText && !needPatch && !needInput && !needPrompt) continue;
 
       let nextContent: ToolCallContent = { ...c };
       let changed = false;
       if (needDiff && c.diffRef) {
-        const diff = asValidToolDiff(await readSidecarJsonAsync(messagesDir, sessionId, c.diffRef.ref));
+        const diff = asValidToolDiff(await readSidecarJsonAsync(messagesDir, sessionId, c.diffRef.ref, 'extended body sidecar read failed'));
         if (diff) {
           const { diffRef: _d, ...rest } = nextContent;
           nextContent = { ...rest, diff };
@@ -640,7 +636,7 @@ export async function hydrateExtendedSidecarsAsync(
         }
       }
       if (needText && c.textRef) {
-        const text = await readSidecarJsonAsync(messagesDir, sessionId, c.textRef.ref);
+        const text = await readSidecarJsonAsync(messagesDir, sessionId, c.textRef.ref, 'extended body sidecar read failed');
         if (typeof text === 'string') {
           const { textRef: _t, ...rest } = nextContent;
           nextContent = { ...rest, text };
@@ -648,7 +644,7 @@ export async function hydrateExtendedSidecarsAsync(
         }
       }
       if (needPatch && c.patchRef) {
-        const patch = await readSidecarJsonAsync(messagesDir, sessionId, c.patchRef.ref);
+        const patch = await readSidecarJsonAsync(messagesDir, sessionId, c.patchRef.ref, 'extended body sidecar read failed');
         if (typeof patch === 'string') {
           const { patchRef: _p, ...rest } = nextContent;
           nextContent = { ...rest, patch };
@@ -656,7 +652,7 @@ export async function hydrateExtendedSidecarsAsync(
         }
       }
       if (needInput && c.inputRef) {
-        const input = await readSidecarJsonAsync(messagesDir, sessionId, c.inputRef.ref);
+        const input = await readSidecarJsonAsync(messagesDir, sessionId, c.inputRef.ref, 'extended body sidecar read failed');
         if (typeof input === 'string') {
           const { inputRef: _i, ...rest } = nextContent;
           nextContent = { ...rest, input };
@@ -664,7 +660,7 @@ export async function hydrateExtendedSidecarsAsync(
         }
       }
       if (needPrompt && c.taskPromptRef) {
-        const taskPrompt = await readSidecarJsonAsync(messagesDir, sessionId, c.taskPromptRef.ref);
+        const taskPrompt = await readSidecarJsonAsync(messagesDir, sessionId, c.taskPromptRef.ref, 'extended body sidecar read failed');
         if (typeof taskPrompt === 'string') {
           const { taskPromptRef: _tp, ...rest } = nextContent;
           nextContent = { ...rest, taskPrompt };
@@ -679,9 +675,95 @@ export async function hydrateExtendedSidecarsAsync(
       msg.kind === 'user' &&
       !msg.selections?.length &&
       isSidecarBlobRef(msg.selectionsRef) &&
-      isSafeRef(msg.selectionsRef.ref)
+      isSafeSidecarRef(msg.selectionsRef.ref)
     ) {
       const selections = await hydrateUserSelectionsAsync(messagesDir, sessionId, msg);
+      if (selections && selections.length > 0) {
+        const { selectionsRef: _sr, ...rest } = msg;
+        out ??= messages.slice();
+        out[i] = { ...rest, selections };
+      }
+    }
+  }
+  return out ?? (messages as UnifiedMessage[]);
+}
+
+/** 同步全量还原外置的 tool blobs（diff/text/patch/input/taskPrompt）与 user.selections（供交接/fork/撤销重放/同步导出）。 */
+export function hydrateExtendedSidecarsSync(
+  sessionId: string,
+  messages: readonly UnifiedMessage[],
+  readSync: (ref: string) => unknown,
+): UnifiedMessage[] {
+  if (!isSafeSessionId(sessionId)) return messages as UnifiedMessage[];
+  let out: UnifiedMessage[] | undefined;
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i]!;
+    if (msg.kind === 'tool_call' && msg.content) {
+      const c = msg.content;
+      const needDiff =
+        Boolean(c.diff && c.diff.oldText === undefined && c.diff.newText === undefined) &&
+        isSidecarBlobRef(c.diffRef) &&
+        isSafeSidecarRef(c.diffRef.ref);
+      const needText = c.text === undefined && isSidecarBlobRef(c.textRef) && isSafeSidecarRef(c.textRef.ref);
+      const needPatch = c.patch === undefined && isSidecarBlobRef(c.patchRef) && isSafeSidecarRef(c.patchRef.ref);
+      const needInput = c.input === undefined && isSidecarBlobRef(c.inputRef) && isSafeSidecarRef(c.inputRef.ref);
+      const needPrompt =
+        c.taskPrompt === undefined && isSidecarBlobRef(c.taskPromptRef) && isSafeSidecarRef(c.taskPromptRef.ref);
+      if (!needDiff && !needText && !needPatch && !needInput && !needPrompt) continue;
+
+      let nextContent: ToolCallContent = { ...c };
+      let changed = false;
+      if (needDiff && c.diffRef) {
+        const diff = asValidToolDiff(readSync(c.diffRef.ref));
+        if (diff) {
+          const { diffRef: _d, ...rest } = nextContent;
+          nextContent = { ...rest, diff };
+          changed = true;
+        }
+      }
+      if (needText && c.textRef) {
+        const text = readSync(c.textRef.ref);
+        if (typeof text === 'string') {
+          const { textRef: _t, ...rest } = nextContent;
+          nextContent = { ...rest, text };
+          changed = true;
+        }
+      }
+      if (needPatch && c.patchRef) {
+        const patch = readSync(c.patchRef.ref);
+        if (typeof patch === 'string') {
+          const { patchRef: _p, ...rest } = nextContent;
+          nextContent = { ...rest, patch };
+          changed = true;
+        }
+      }
+      if (needInput && c.inputRef) {
+        const input = readSync(c.inputRef.ref);
+        if (typeof input === 'string') {
+          const { inputRef: _i, ...rest } = nextContent;
+          nextContent = { ...rest, input };
+          changed = true;
+        }
+      }
+      if (needPrompt && c.taskPromptRef) {
+        const taskPrompt = readSync(c.taskPromptRef.ref);
+        if (typeof taskPrompt === 'string') {
+          const { taskPromptRef: _tp, ...rest } = nextContent;
+          nextContent = { ...rest, taskPrompt };
+          changed = true;
+        }
+      }
+      if (changed) {
+        out ??= messages.slice();
+        out[i] = { ...msg, content: nextContent };
+      }
+    } else if (
+      msg.kind === 'user' &&
+      !msg.selections?.length &&
+      isSidecarBlobRef(msg.selectionsRef) &&
+      isSafeSidecarRef(msg.selectionsRef.ref)
+    ) {
+      const selections = hydrateUserSelectionsWithReaderSync(readSync, msg);
       if (selections && selections.length > 0) {
         const { selectionsRef: _sr, ...rest } = msg;
         out ??= messages.slice();

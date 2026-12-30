@@ -408,12 +408,19 @@ class MainAsyncLogBuffer {
   private queuedLines = 0;
   private scheduled: ReturnType<typeof setImmediate> | null = null;
   private draining: Promise<void> | null = null;
+  /** 正在 libuv 异步写盘的当前批次及未完成游标（仅 `emergencyExit` 进程退出时同步补写防丢）。 */
+  private inFlightBatch: Array<[string, string]> | null = null;
+  private inFlightIndex = 0;
 
   hasPending(): boolean {
     return this.pending.size > 0;
   }
 
-  enqueue(file: string, line: string): void {
+  isDraining(): boolean {
+    return this.draining !== null;
+  }
+
+  enqueue(file: string, line: string, opts?: { allowSyncHighWater?: boolean }): void {
     let list = this.pending.get(file);
     if (!list) {
       list = [];
@@ -422,7 +429,12 @@ class MainAsyncLogBuffer {
     list.push(line);
     this.queuedLines += 1;
     this.queuedBytes += line.length + 1;
-    if (this.queuedBytes >= MAIN_ASYNC_FLUSH_BYTES || this.queuedLines >= MAIN_ASYNC_FLUSH_LINES) {
+    // 在途异步写未结束时严禁抢先 appendFileSync，否则会与 libuv 交错乱序；drainAsync 的 while 循环会立即顺序吃掉新批。
+    if (
+      opts?.allowSyncHighWater !== false &&
+      !this.draining &&
+      (this.queuedBytes >= MAIN_ASYNC_FLUSH_BYTES || this.queuedLines >= MAIN_ASYNC_FLUSH_LINES)
+    ) {
       this.flushSync();
       return;
     }
@@ -457,13 +469,18 @@ class MainAsyncLogBuffer {
         while (this.pending.size > 0) {
           const batch = this.takeBatch();
           if (batch.length === 0) break;
+          this.inFlightBatch = batch;
+          this.inFlightIndex = 0;
           try {
             if (!dirReady) {
               await mkdir(logDir(), { recursive: true });
               dirReady = true;
             }
-            for (const [file, chunk] of batch) {
+            for (let i = 0; i < batch.length; i += 1) {
+              this.inFlightIndex = i;
+              const [file, chunk] = batch[i]!;
               await appendFile(file, chunk + '\n', 'utf8');
+              this.inFlightIndex = i + 1;
             }
           } catch (err) {
             if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') dirReady = false;
@@ -471,6 +488,9 @@ class MainAsyncLogBuffer {
               writeFailureReported = true;
               safeConsole('error', '[log] async write failed (further failures muted):', err);
             }
+          } finally {
+            this.inFlightBatch = null;
+            this.inFlightIndex = 0;
           }
         }
       } finally {
@@ -482,10 +502,18 @@ class MainAsyncLogBuffer {
     return run;
   }
 
-  flushSync(): void {
+  flushSync(opts?: { emergencyExit?: boolean }): void {
     if (this.scheduled) {
       clearImmediate(this.scheduled);
       this.scheduled = null;
+    }
+    if (opts?.emergencyExit && this.inFlightBatch) {
+      const remaining = this.inFlightBatch.slice(this.inFlightIndex);
+      this.inFlightBatch = null;
+      this.inFlightIndex = 0;
+      for (const [file, chunk] of remaining) {
+        writeLine(file, chunk);
+      }
     }
     const batch = this.takeBatch();
     for (const [file, chunk] of batch) {
@@ -517,7 +545,7 @@ function watchProcessExitFlush(): void {
   const prev = registry[EXIT_FLUSH_KEY];
   if (prev && typeof process.off === 'function') process.off('exit', prev);
   const handler = (): void => {
-    mainAsyncBuffer.flushSync();
+    mainAsyncBuffer.flushSync({ emergencyExit: true });
   };
   if (typeof process.on === 'function') {
     process.on('exit', handler);
@@ -566,8 +594,16 @@ function record(
       counts.written = 1;
       return counts;
     }
-    if (stream === 'main' && mainAsyncBuffer.hasPending()) {
-      mainAsyncBuffer.flushSync();
+    if (stream === 'main') {
+      // 若此时有 libuv 异步批正在写盘，按 FIFO 尾随入队避免与在途 info/debug 乱序交错（退出仍由 emergencyExit 同步兜底）。
+      if (mainAsyncBuffer.isDraining()) {
+        mainAsyncBuffer.enqueue(file, built.line, { allowSyncHighWater: false });
+        counts.written = 1;
+        return counts;
+      }
+      if (mainAsyncBuffer.hasPending()) {
+        mainAsyncBuffer.flushSync();
+      }
     }
     if (writeLine(file, built.line)) counts.written = 1;
     else counts.failedWrite = 1;

@@ -108,6 +108,7 @@ import type { RemoteFsListing } from './remote';
 import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
 import type {
+  HistoryTurnOutlineItem,
   MessageBodyPayload,
   MessageBodyResult,
   MessageHistoryIndex,
@@ -117,9 +118,9 @@ import type {
   MessagePageResult,
   PendingPlanAnchor,
   RaceAnchorItem,
-  TurnOutlineItem,
 } from './messagePage';
 export type {
+  HistoryTurnOutlineItem,
   MessageBodyPayload,
   MessageBodyResult,
   MessageHistoryIndex,
@@ -129,7 +130,6 @@ export type {
   MessagePageResult,
   PendingPlanAnchor,
   RaceAnchorItem,
-  TurnOutlineItem,
 };
 import type {
   GitCommitRequest,

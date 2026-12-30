@@ -95,11 +95,11 @@ export function useDeferredToolBlobs(
     void req
       .then((res) => {
         if (!alive) return;
-        loadedIdentityRef.current = identity;
         if (!res) {
           setState({ identity, status: 'error' });
           return;
         }
+        loadedIdentityRef.current = identity;
         setState({
           identity,
           status: 'loaded',

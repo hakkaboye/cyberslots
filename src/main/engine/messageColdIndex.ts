@@ -21,6 +21,8 @@ import { deriveUserPinLabel } from './messageBodySidecar';
 import type { MessageLoadReconcile } from './messageStoreRecovery';
 
 export const COLD_INDEX_VERSION = 1;
+/** 单次冷切片字节读硬上限（128 MiB），防损坏 `.idx.json` 伪造超大 byteEnd 触发 RangeError/OOM。 */
+const MAX_COLD_SLICE_BYTES = 128 * 1024 * 1024;
 
 export interface MessageByteOffset {
   readonly byteStart: number;
@@ -187,12 +189,14 @@ export async function readValidColdIndexAsync(
   return idx as ColdMessageIndexFile;
 }
 
-/** 按 `[startIndex, endIndex)` 字节区间异步读取并解析连续消息切片，绝不读整份快照。 */
+/** 按 `[startIndex, endIndex)` 字节区间异步读取并解析连续消息切片，绝不读整份快照。
+ *  打开句柄后复核 `fh.stat()` 的 size/mtimeMs 与 `expectedMeta` 一致，防止并发快照替换导致错位切片。 */
 export async function readColdSliceByOffsetsAsync(
   snapFile: string,
   items: readonly ColdMessageIndexItem[],
   startIndex: number,
   endIndex: number,
+  expectedMeta?: { readonly snapSize: number; readonly snapMtimeMs: number },
 ): Promise<UnifiedMessage[] | null> {
   if (startIndex < 0 || endIndex > items.length || startIndex > endIndex) return null;
   if (startIndex === endIndex) return [];
@@ -209,10 +213,22 @@ export async function readColdSliceByOffsetsAsync(
     return null;
   }
   const len = rangeEnd - rangeStart;
-  const buf = Buffer.allocUnsafe(len);
+  if (len > MAX_COLD_SLICE_BYTES) return null;
+  if (expectedMeta && rangeEnd > expectedMeta.snapSize) return null;
   let fh: Awaited<ReturnType<typeof open>> | undefined;
+  let buf: Buffer;
   try {
     fh = await open(snapFile, 'r');
+    const st = await fh.stat();
+    const curSize = Number(st.size);
+    if (rangeEnd > curSize) return null;
+    if (
+      expectedMeta &&
+      (curSize !== expectedMeta.snapSize || Math.abs(Number(st.mtimeMs) - expectedMeta.snapMtimeMs) >= 1)
+    ) {
+      return null;
+    }
+    buf = Buffer.allocUnsafe(len);
     let readTotal = 0;
     while (readTotal < len) {
       const { bytesRead } = await fh.read(buf, readTotal, len - readTotal, rangeStart + readTotal);

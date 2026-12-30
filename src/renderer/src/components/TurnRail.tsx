@@ -295,6 +295,11 @@ function TurnRail({
 
   const enter = (turnId: string) => (): void => {
     clearTimeout(leaveTimer.current);
+    if (outlineTimerRef.current !== undefined) {
+      clearTimeout(outlineTimerRef.current);
+      outlineTimerRef.current = undefined;
+    }
+    setOutlinedMessages(latestMessagesRef.current);
     setHoveredTurnId(turnId);
   };
   const leave = (): void => {

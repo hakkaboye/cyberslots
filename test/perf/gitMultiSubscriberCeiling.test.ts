@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -31,7 +31,7 @@ vi.mock('../../src/main/log/logger', () => ({
 import { ShadowGit } from '../../src/main/engine/shadowGit';
 import { gitStatusWithIgnored, resetGitStatusCacheForTest } from '../../src/main/fs/fsService';
 import { drainGitTelemetryWindow, resetGitTelemetry } from '../../src/main/system/gitTelemetry';
-import { probeCheckoutGitStatus } from '../../src/main/worktree/gitShipProbe';
+import { probeCheckoutGitStatus, probeSessionGitStatusWithPorcelain } from '../../src/main/worktree/gitShipProbe';
 import {
   classifySessionChangeGitStates,
   invalidateGitClassifyInflight,
@@ -71,7 +71,7 @@ afterEach(() => {
 });
 
 describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门禁', () => {
-  it('同仓 N=1 vs N=4 单飞去重 + 跨订阅 Phase 0 棘轮上限 + 双仓对照 + 真实 commit 失效真值一致', async () => {
+  it('同仓 N=1 vs N=4 单飞去重 + Phase 1B 跨订阅收紧上限 + 双仓对照 + 真实 commit 失效真值一致', async () => {
     const repoA = createTempGitRepo('cs-git-multi-a-');
     const repoB = createTempGitRepo('cs-git-multi-b-');
 
@@ -119,7 +119,7 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     invalidateGitClassifyInflight();
     resetGitStatusCacheForTest();
     resetGitTelemetry();
-    await Promise.all([
+    const [burstCls, burstFs, burstProbe, burstShadow] = await Promise.all([
       classifySessionChangeGitStates(entriesA, [repoA.repo], {
         baselineGitHead: repoA.baselineHead,
         baselineGitRoot: repoA.repo,
@@ -128,6 +128,12 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
       probeCheckoutGitStatus(repoA.repo, repoA.repo),
       sg.diffStat(repoA.repo, shadowTree!, ['a.ts']),
     ]);
+    expect(burstCls.get(repoA.fileA)).toBe('uncommitted');
+    expect(burstFs.status[repoA.fileA]).toBe('M');
+    expect(burstFs.ignored.includes(join(repoA.repo, 'ignored.log'))).toBe(true);
+    expect(burstProbe.status.branch).toBe('main');
+    expect(burstProbe.status.dirtyCount).toBeGreaterThan(0);
+    expect(burstShadow).toBeDefined();
     const burst = drainGitTelemetryWindow();
     const burstCalls = burst?.calls ?? 0;
     const burstGitRunnerCalls = burst?.bySource?.gitRunner.calls ?? 0;
@@ -136,9 +142,10 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     expect(burstCalls).toBeLessThanOrEqual(14);
     expect(burstGitRunnerCalls).toBeLessThanOrEqual(10);
 
-    // Phase 1B 热重访：三订阅复用同一快照，二次并发全命中 0 spawn
+    // Phase 1B 热重访：紧贴热快照复查三订阅，避免高负载 CI 上前序 ShadowGit 耗时跨过 2s TTL
+    await checkoutGitSnapshotService.getCheckoutSnapshot(repoA.repo);
     resetGitTelemetry();
-    await Promise.all([
+    const [warmCls, warmFs, warmProbe] = await Promise.all([
       classifySessionChangeGitStates(entriesA, [repoA.repo], {
         baselineGitHead: repoA.baselineHead,
         baselineGitRoot: repoA.repo,
@@ -146,6 +153,9 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
       gitStatusWithIgnored(repoA.repo),
       probeCheckoutGitStatus(repoA.repo, repoA.repo),
     ]);
+    expect(warmCls.get(repoA.fileA)).toBe('uncommitted');
+    expect(warmFs.status[repoA.fileA]).toBe('M');
+    expect(warmProbe.status.branch).toBe('main');
     expect(drainGitTelemetryWindow()?.calls ?? 0).toBe(0);
 
     // 对照 2（反假绿）：两个独立仓库并发必须各自真实 spawn，总量严格大于单仓 N=1
@@ -221,7 +231,8 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     expect(mainProbe.status.branch).toBe('main');
     expect(wtProbe.status.branch).toBe('wt-isolated');
 
-    // scope='checkout' 仅作废 repoA：重探 wtDir 仍命中热缓存（0 spawn）
+    // scope='checkout' 仅作废 repoA：重探 wtDir 仍命中热缓存（先确保 wtDir 处于新鲜热态，防慢 CI 跨 2s TTL）
+    await probeCheckoutGitStatus(wtDir, wtDir);
     checkoutGitSnapshotService.invalidate(repoA.repo, 'checkout');
     resetGitTelemetry();
     const wtWarmProbe = await probeCheckoutGitStatus(wtDir, wtDir);
@@ -234,5 +245,88 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     const wtColdProbe = await probeCheckoutGitStatus(wtDir, wtDir);
     expect(wtColdProbe.status.branch).toBe('wt-isolated');
     expect(drainGitTelemetryWindow()?.calls ?? 0).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('fresh:true 击穿热缓存 + 2s 内落盘手改立即可见 + 外部 commit 自动失效 + 子目录工作区不双拼路径 + 特殊仓态', async () => {
+    const repoA = createTempGitRepo('cs-git-edge-');
+    const subDir = join(repoA.repo, 'packages', 'app');
+    mkdirSync(subDir, { recursive: true });
+    const subFile = join(subDir, 'index.ts');
+    const subIgnored = join(subDir, 'ignored.log');
+    const subUntracked = join(subDir, 'new.ts');
+    writeFileSync(subFile, 'export const v = 1;\n');
+    execFileSync('git', ['add', 'a.ts', 'packages/app/index.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add subdir file'], { cwd: repoA.repo, stdio: 'ignore' });
+
+    const entriesSub = [{ path: subFile, status: 'modified' as const, tracked: true }];
+    checkoutGitSnapshotService.invalidate();
+    resetGitStatusCacheForTest();
+
+    // 1) 刚 commit 后分类为 committed；紧接着（<2s，不调 invalidate）手改磁盘，classify 与 fresh:true 都必须立即看到 dirty/uncommitted
+    const committedCls = await classifySessionChangeGitStates(entriesSub, [repoA.repo], {
+      baselineGitHead: repoA.baselineHead,
+      baselineGitRoot: repoA.repo,
+    });
+    expect(committedCls.get(subFile)).toBe('committed');
+
+    writeFileSync(subFile, 'export const v = 2;\nexport const extra = true;\n');
+    const dirtyCls = await classifySessionChangeGitStates(entriesSub, [repoA.repo], {
+      baselineGitHead: repoA.baselineHead,
+      baselineGitRoot: repoA.repo,
+    });
+    // 基线后先提交又继续手改工作树：立即从 committed 翻转为 partial（严禁沿用陈旧 committed 缓存）
+    expect(dirtyCls.get(subFile)).toBe('partial');
+
+    // fresh:true 在不调用 invalidate() 的情况下必须击穿热缓存实时探测工作树
+    await probeCheckoutGitStatus(repoA.repo, repoA.repo);
+    resetGitTelemetry();
+    const freshProbe = await probeSessionGitStatusWithPorcelain([repoA.repo], repoA.repo, undefined, { fresh: true });
+    expect(freshProbe.status.repos[0]?.dirtyCount).toBeGreaterThan(0);
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBeGreaterThan(0);
+
+    // 2) 子目录工作区 gitStatusWithIgnored 不得双拼 packages/app/packages/app，且 epochOf(subDir) 跟随 checkout 失效
+    writeFileSync(subIgnored, 'ignored\n');
+    writeFileSync(subUntracked, 'export const n = 1;\n');
+    const subStatus = await gitStatusWithIgnored(subDir, { fresh: true });
+    expect(subStatus.status[subFile]).toBe('M');
+    expect(subStatus.status[subUntracked]).toBe('U');
+    expect(subStatus.ignored.includes(subIgnored)).toBe(true);
+    const epochBefore = checkoutGitSnapshotService.epochOf(subDir);
+    checkoutGitSnapshotService.invalidate(repoA.repo, 'checkout');
+    expect(checkoutGitSnapshotService.epochOf(subDir)).not.toBe(epochBefore);
+
+    // 3) 外部直接 git commit（不调用 invalidate）：.git 元数据指纹自动失效并识别新提交
+    await probeCheckoutGitStatus(repoA.repo, repoA.repo);
+    execFileSync('git', ['add', 'packages/app/index.ts', 'packages/app/new.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'external commit'], { cwd: repoA.repo, stdio: 'ignore' });
+    resetGitTelemetry();
+    const afterExternalCommit = await probeCheckoutGitStatus(repoA.repo, repoA.repo);
+    expect(afterExternalCommit.status.dirtyCount).toBe(0);
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBeGreaterThan(0);
+
+    // 4) 特殊仓态：unborn repo / detached HEAD / 非 git 目录
+    const unbornDir = mkdtempSync(join(tmpdir(), 'cs-git-unborn-'));
+    tempRepos.push(unbornDir);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unbornDir, stdio: 'ignore' });
+    const unbornRes = await checkoutGitSnapshotService.getCheckoutSnapshot(unbornDir);
+    expect(unbornRes.kind).toBe('ok');
+    if (unbornRes.kind === 'ok') {
+      expect(unbornRes.snapshot.unborn).toBe(true);
+      expect(unbornRes.snapshot.head.kind).toBe('unborn');
+      expect(unbornRes.snapshot.branch).toBe('main');
+    }
+
+    const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA.repo, encoding: 'utf8' }).trim();
+    execFileSync('git', ['checkout', '--detach', headSha], { cwd: repoA.repo, stdio: 'ignore' });
+    const detachedRes = await checkoutGitSnapshotService.getCheckoutSnapshot(repoA.repo, { fresh: true });
+    expect(detachedRes.kind).toBe('ok');
+    if (detachedRes.kind === 'ok') {
+      expect(detachedRes.snapshot.detached).toBe(true);
+      expect(detachedRes.snapshot.head).toEqual({ kind: 'sha', sha: headSha });
+    }
+
+    const plainDir = mkdtempSync(join(tmpdir(), 'cs-non-git-'));
+    tempRepos.push(plainDir);
+    expect(await checkoutGitSnapshotService.getCheckoutSnapshot(plainDir)).toEqual({ kind: 'non-git' });
   }, 60_000);
 });

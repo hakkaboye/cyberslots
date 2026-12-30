@@ -74,7 +74,12 @@ import { captureInteractionRequestTime, reconcileInteractionSessions } from './i
 import { useWebAcceptStore } from './webAcceptStore';
 import { extractSessionCardSummary, findPendingRequest, summarizePlanEntries, type SessionPlanProgress } from './sessionCardSummary';
 import type { SyncPlanVisibilityOptions } from './chatStorePlanVisibility';
-import { isPagedSessionWindow, reconcilePagedTurnEnd, useSessionPageStore } from './chatStorePageState';
+import {
+  isHistoricalPagedSessionWindow,
+  isPagedSessionWindow,
+  reconcilePagedTurnEnd,
+  useSessionPageStore,
+} from './chatStorePageState';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
 export type DesktopSetFn = ChatSetFn;
@@ -904,7 +909,11 @@ function processDesktopEnvelope(
   envelope: EngineEventEnvelope,
 ): void {
   const { sessionId, event, ops, digest, resync, runtimePatch, storeRev, totalCount, tailId } = envelope;
-  if (storeRev !== undefined || totalCount !== undefined || tailId !== undefined) {
+  // turn.ended 由 reconcilePagedTurnEnd 先比对旧 storeRev/totalCount/tailId 再更新元信息；其余事件直接推进。
+  if (
+    event.type !== 'turn.ended' &&
+    (storeRev !== undefined || totalCount !== undefined || tailId !== undefined)
+  ) {
     useSessionPageStore.getState().noteEnvelopeMeta(sessionId, { storeRev, totalCount, tailId });
   }
 
@@ -941,8 +950,11 @@ function processDesktopEnvelope(
     let next: SessionUiState = touchActivity(ui, now);
     if (ops?.length) {
       const applied = applyOpsWithFileToolTick(next.messages, ops, (op) => {
-        if (next.hydrated && !isPagedSessionWindow(sessionId)) {
-          projectorPerfTracker.noteRehydrate('missingAnchor');
+        if (!next.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+        projectorPerfTracker.noteRehydrate('missingAnchor');
+        if (isPagedSessionWindow(sessionId)) {
+          void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+        } else {
           scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
         }
       });
@@ -1076,9 +1088,12 @@ function processDesktopEnvelope(
     case 'tower.members':
       return;
     case 'session.noteAppended':
-      host.mutateUi(set, sessionId, (ui) =>
-        ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
-      );
+      // 查看更早历史页（hasAfter === true）时严禁把尾部新 note 直接拼到旧窗口，防止制造中间空洞。
+      if (!isHistoricalPagedSessionWindow(sessionId)) {
+        host.mutateUi(set, sessionId, (ui) =>
+          ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
+        );
+      }
       appendLiveTailNote(sessionId, event.message);
       return;
     case 'session.dispatchAborted':

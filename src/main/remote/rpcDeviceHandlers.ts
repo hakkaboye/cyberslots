@@ -100,7 +100,12 @@ export async function sessionTurnUsageCosts(host: RpcDeviceHost, params: Record<
     ids.add(id);
   }
   if (typeof host.deps.sessions.sessionTurnUsageCostsAsync === 'function') {
-    return host.deps.sessions.sessionTurnUsageCostsAsync(meta.id, ids);
+    const costs = await host.deps.sessions.sessionTurnUsageCostsAsync(meta.id, ids);
+    return costs.map((c) => ({
+      messageId: c.messageId,
+      cost: c.cost,
+      currency: c.currency,
+    }));
   }
   const all = host.deps.sessions.getMessages(meta.id);
   const requests: TurnUsageCostRequest[] = [];

@@ -40,6 +40,8 @@ export interface StreamItemsIncrementalCache<T extends StreamMsg> {
   readonly boundaries: readonly StreamSegmentBoundary[];
   readonly prefixTurnIds: ReadonlySet<number>;
   readonly returnedLinkIds: ReadonlySet<string>;
+  /** 末段边界之前是否存在未收进 `worked` 的顶层 `tools` 组（用于 `turnActive=true` + 后缀 `turn_end` 安全回退）。 */
+  readonly prefixHasOpenTools: boolean;
   /** 诊断/门禁可观测：最近一次构建模式（'hit' | 'suffix' | 'full'）及实际送入 `buildRenderItems` 的切片长度。 */
   readonly lastBuildMode: 'hit' | 'suffix' | 'full';
   readonly lastBuiltSliceLength: number;
@@ -78,6 +80,7 @@ export function createStreamItemsIncrementalCache<T extends StreamMsg>(): Stream
     boundaries: [],
     prefixTurnIds: new Set(),
     returnedLinkIds: new Set(),
+    prefixHasOpenTools: false,
     lastBuildMode: 'full',
     lastBuiltSliceLength: 0,
   };
@@ -91,6 +94,7 @@ function buildSegmentIndex<T extends StreamMsg>(
   boundaries: StreamSegmentBoundary[];
   prefixTurnIds: Set<number>;
   returnedLinkIds: Set<string>;
+  prefixHasOpenTools: boolean;
 } {
   const boundaries: StreamSegmentBoundary[] = [];
   const returnedLinkIds = new Set<string>();
@@ -110,13 +114,22 @@ function buildSegmentIndex<T extends StreamMsg>(
       }
     }
   }
-  const lastCutMsg = boundaries.length > 0 ? boundaries[boundaries.length - 1]!.msgStart : 0;
+  const lastBoundary = boundaries.length > 0 ? boundaries[boundaries.length - 1]! : undefined;
+  const lastCutMsg = lastBoundary ? lastBoundary.msgStart : 0;
+  const lastCutItem = lastBoundary ? lastBoundary.itemStart : 0;
   const prefixTurnIds = new Set<number>();
   for (let i = 0; i < lastCutMsg; i += 1) {
     const tid = messages[i]!.turnId;
-    if (tid > 0) prefixTurnIds.add(tid);
+    if (tid >= 0) prefixTurnIds.add(tid);
   }
-  return { boundaries, prefixTurnIds, returnedLinkIds };
+  let prefixHasOpenTools = false;
+  for (let i = 0; i < lastCutItem; i += 1) {
+    if (items[i]!.type === 'tools') {
+      prefixHasOpenTools = true;
+      break;
+    }
+  }
+  return { boundaries, prefixTurnIds, returnedLinkIds, prefixHasOpenTools };
 }
 
 /** 从有序边界表中二分定位 `msgStart <= dirtyFromIndex` 的最靠后用户段边界。 */
@@ -165,17 +178,33 @@ function trySuffixIncrementalBuild<T extends StreamMsg>(
   if (messages[msgStart] !== cache.prevMessages[msgStart]) return null;
 
   const suffixMsgs = messages.slice(msgStart);
-  // O(suffix) 检验跨段隔离四道红线：
+  // O(suffix) 检验跨段隔离五道红线：
   // 1) 后缀不得引入前缀未知的 `sessionLink returned` 通知（可能反向隐藏前缀 `<session_link_return>` user 气泡）；
-  // 2) 后缀任一消息（含迟到 plan）的 `turnId > 0` 不得与前缀 `prefixTurnIds` 撞号（防回合代次/折叠归属错位）；
-  // 3) 若存在旧 `returnedLinkIds`，后缀新增的 `<session_link_return>` user 气泡需同步感知（故若 `returnedLinkIds` 非空且后缀新增了 user 气泡，保守回退全量）。
+  // 2) 若前缀存在 `returnedLinkIds` 且旧后缀含有的 `returned` 通知被移除/缩减，必须回退全量还原前缀气泡；
+  // 3) 后缀任一消息（含迟到 plan 与 `turnId === 0` 子代理/历史消息）的 `turnId >= 0` 不得与前缀 `prefixTurnIds` 撞号（防 `worked-0#0` 重复键）；
+  // 4) 若 `returnedLinkIds` 非空且后缀新增了 user 气泡，保守回退全量；
+  // 5) 若 `turnActive === true` 且前缀存在未折叠 `tools` 组同时后缀含 `turn_end`，回退全量保 `holdOpen` 语义一致。
   const newUserInSuffix = suffixMsgs.length > 1;
+  let suffixHasTurnEnd = false;
+  let suffixReturnedCount = 0;
   for (let i = 0; i < suffixMsgs.length; i += 1) {
     const m = suffixMsgs[i]!;
-    if (m.turnId > 0 && cache.prefixTurnIds.has(m.turnId)) return null;
+    if (m.turnId >= 0 && cache.prefixTurnIds.has(m.turnId)) return null;
+    if (m.kind === 'turn_end') suffixHasTurnEnd = true;
     const linkId = isReturnedSessionLinkMsg(m);
-    if (linkId && !cache.returnedLinkIds.has(linkId)) return null;
+    if (linkId) {
+      if (!cache.returnedLinkIds.has(linkId)) return null;
+      suffixReturnedCount += 1;
+    }
     if (i > 0 && m.kind === 'user' && cache.returnedLinkIds.size > 0 && newUserInSuffix) return null;
+  }
+  if (opts?.turnActive && cache.prefixHasOpenTools && suffixHasTurnEnd) return null;
+  if (cache.returnedLinkIds.size > 0) {
+    let prevSuffixReturnedCount = 0;
+    for (let i = msgStart; i < cache.prevMessages.length; i += 1) {
+      if (isReturnedSessionLinkMsg(cache.prevMessages[i]!)) prevSuffixReturnedCount += 1;
+    }
+    if (suffixReturnedCount < prevSuffixReturnedCount) return null;
   }
 
   const suffixRaw = buildRenderItems(suffixMsgs, opts);
@@ -219,15 +248,25 @@ function trySuffixIncrementalBuild<T extends StreamMsg>(
       }
     }
   }
+  let nextPrefixHasOpenTools = cache.prefixHasOpenTools;
   if (addedBoundaries.length > 0) {
     nextBoundaries = [...cache.boundaries, ...addedBoundaries];
-    const newLastCut = addedBoundaries[addedBoundaries.length - 1]!.msgStart;
+    const newLastBoundary = addedBoundaries[addedBoundaries.length - 1]!;
+    const newLastCut = newLastBoundary.msgStart;
     const expandedTurnIds = new Set(cache.prefixTurnIds);
     for (let k = msgStart; k < newLastCut; k += 1) {
       const tid = messages[k]!.turnId;
-      if (tid > 0) expandedTurnIds.add(tid);
+      if (tid >= 0) expandedTurnIds.add(tid);
     }
     nextPrefixTurnIds = expandedTurnIds;
+    if (!nextPrefixHasOpenTools) {
+      for (let j = itemStart; j < newLastBoundary.itemStart; j += 1) {
+        if (finalItems[j]?.type === 'tools') {
+          nextPrefixHasOpenTools = true;
+          break;
+        }
+      }
+    }
   }
 
   return {
@@ -239,6 +278,7 @@ function trySuffixIncrementalBuild<T extends StreamMsg>(
       boundaries: nextBoundaries,
       prefixTurnIds: nextPrefixTurnIds,
       returnedLinkIds: cache.returnedLinkIds,
+      prefixHasOpenTools: nextPrefixHasOpenTools,
       lastBuildMode: 'suffix',
       lastBuiltSliceLength: suffixMsgs.length,
     },
@@ -325,6 +365,7 @@ export function buildRenderItemsIncremental<T extends StreamMsg>(
       boundaries: index.boundaries,
       prefixTurnIds: index.prefixTurnIds,
       returnedLinkIds: index.returnedLinkIds,
+      prefixHasOpenTools: index.prefixHasOpenTools,
       lastBuildMode: 'full',
       lastBuiltSliceLength: messages.length,
     },

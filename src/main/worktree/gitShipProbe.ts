@@ -44,7 +44,7 @@ import { isSafeShortBranchInput, isUrlLikeRemote } from '@shared/gitShip';
 import type { SessionWorktree } from '@shared/types';
 import { parsePorcelainV1Z, type PorcelainV1ZRecord } from '../util/gitPathspec';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
-import { checkoutGitSnapshotService } from './checkoutGitSnapshotService';
+import { checkoutGitSnapshotService, statToken } from './checkoutGitSnapshotService';
 import { gitReadRaw, LIT, probeRepoHead } from './gitRunner';
 import { isSharedDepLinkCandidate, isUnderSharedDepLinks, listSharedDepLinks } from './sharedDeps';
 import { probeRepoInfo } from './worktreeIsolateProbe';
@@ -800,6 +800,9 @@ interface CachedGitShipExtra {
   pushAhead?: number;
   pushBehind?: number;
   mergeAhead?: number;
+  /** 远端追踪松散 ref 路径与 stat 指纹，外部 fetch/push 改动远端 ref 时 0-spawn 瞬时判失效。 */
+  remoteRefPath?: string;
+  remoteRefTok?: string;
 }
 
 export async function probeCheckoutGitStatus(
@@ -835,10 +838,16 @@ export async function probeCheckoutGitStatus(
   const extraKey = snapshot.refsSig
     ? `${headSha ?? 'unborn'}\0${branch}\0${opts?.worktreeEntry?.baseCommit ?? ''}\0${snapshot.refsSig}`
     : null;
-  const cachedExtra =
+  let cachedExtra =
     !opts?.fresh && extraKey
       ? checkoutGitSnapshotService.getCachedGitShipExtra<CachedGitShipExtra>(checkoutKey, extraKey)
       : undefined;
+  if (cachedExtra?.remoteRefPath) {
+    const curTok = await statToken(cachedExtra.remoteRefPath, true);
+    if (curTok !== cachedExtra.remoteRefTok) {
+      cachedExtra = undefined;
+    }
+  }
 
   let extra: CachedGitShipExtra;
   if (cachedExtra) {
@@ -871,12 +880,16 @@ export async function probeCheckoutGitStatus(
 
     let pushAhead: number | undefined;
     let pushBehind: number | undefined;
+    let targetRemote: string | undefined;
+    let targetRemoteBranch: string | undefined;
     if (
       hasLocalCommit &&
       pushResolution.kind === 'resolved' &&
       pushResolution.remote &&
       pushResolution.remoteBranch
     ) {
+      targetRemote = pushResolution.remote;
+      targetRemoteBranch = pushResolution.remoteBranch;
       const counts = await revListLeftRight(
         checkoutTop,
         `refs/remotes/${pushResolution.remote}/${pushResolution.remoteBranch}`,
@@ -891,6 +904,8 @@ export async function probeCheckoutGitStatus(
       pushResolution.upstreamRemote &&
       pushResolution.upstreamBranch
     ) {
+      targetRemote = pushResolution.upstreamRemote;
+      targetRemoteBranch = pushResolution.upstreamBranch;
       const counts = await revListLeftRight(
         checkoutTop,
         `refs/remotes/${pushResolution.upstreamRemote}/${pushResolution.upstreamBranch}`,
@@ -902,6 +917,18 @@ export async function probeCheckoutGitStatus(
       }
     }
 
+    let remoteRefPath: string | undefined;
+    let remoteRefTok: string | undefined;
+    if (
+      targetRemote &&
+      targetRemoteBranch &&
+      !targetRemote.includes('..') &&
+      !targetRemoteBranch.includes('..')
+    ) {
+      remoteRefPath = join(snapshot.identity.commonDir, 'refs', 'remotes', targetRemote, targetRemoteBranch);
+      remoteRefTok = await statToken(remoteRefPath, true);
+    }
+
     let mergeAhead: number | undefined;
     if (opts?.worktreeEntry && hasLocalCommit) {
       const range = opts.worktreeEntry.baseCommit ? `${opts.worktreeEntry.baseCommit}..HEAD` : 'HEAD';
@@ -910,7 +937,15 @@ export async function probeCheckoutGitStatus(
       if (countRes.code === 0 && Number.isFinite(n)) mergeAhead = n;
     }
 
-    extra = { remotes, lastCommit, pushResolution, pushAhead, pushBehind, mergeAhead };
+    extra = {
+      remotes,
+      lastCommit,
+      pushResolution,
+      pushAhead,
+      pushBehind,
+      mergeAhead,
+      ...(remoteRefPath ? { remoteRefPath, remoteRefTok } : {}),
+    };
     if (extraKey) {
       checkoutGitSnapshotService.setCachedGitShipExtra(checkoutKey, extraKey, extra);
     }
@@ -953,6 +988,7 @@ export async function probeSessionGitStatusWithPorcelain(
   roots: readonly string[],
   activeCwd: string,
   worktree?: SessionWorktree,
+  opts?: { fresh?: boolean },
 ): Promise<{ status: SessionGitStatus; porcelainByCheckout: Map<string, ExpandedPorcelainResult> }> {
   const seenCheckouts = new Map<string, { checkoutTop: string; repoRoot: string; folder: string }>();
   const nonGitRoots: string[] = [];
@@ -996,6 +1032,7 @@ export async function probeSessionGitStatusWithPorcelain(
         const probed = await probeCheckoutGitStatus(entry.checkoutTop, entry.repoRoot, {
           ...(wtEntry ? { worktreeEntry: { branch: wtEntry.branch, baseCommit: wtEntry.baseCommit } } : {}),
           includePorcelain: true,
+          ...(opts?.fresh ? { fresh: true } : {}),
         });
         return { ok: true as const, checkoutKey, probed };
       } catch (err) {

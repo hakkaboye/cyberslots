@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, type ComponentProps } from 'react';
+import { memo, useEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 
 import { isCompactionNotice } from '@shared/compaction';
 import {
@@ -13,8 +13,9 @@ import {
   parseSessionLinkReturnEnvelope,
 } from '@shared/sessionLinkReturn';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
-import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type SidecarBlobRef, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
 import type { TurnMetrics } from '@shared/usageSummary';
+import { useT } from '../i18n';
 import { CompactionCard } from './CompactionCard';
 import { FileTypeIcon } from './FileTypeIcon';
 import MdLink from './MdLink';
@@ -150,6 +151,29 @@ function MessageItem({
     }
 
     case 'text': {
+      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
+            {(fullText) => {
+              const hydratedMsg = { ...msg, text: fullText, bodyRef: undefined };
+              if (hydratedMsg.planDoc) return <PlanDocCard msg={hydratedMsg} sessionId={sessionId} />;
+              if (isCompactionNotice(fullText)) return <CompactionCard text={fullText} />;
+              const mdOverrides = getSessionMdOverrides(sessionId);
+              return (
+                <MdRender
+                  text={fullText}
+                  streaming={false}
+                  className="md-body max-w-none"
+                  sessionId={sessionId}
+                  messageId={msg.id}
+                  code={mdOverrides.code}
+                  a={mdOverrides.a}
+                />
+              );
+            }}
+          </DeferredMessageBodySlot>
+        );
+      }
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
       // 严格判定（isCompactionNotice）：只有**整条消息本身就是**压缩提示才收成卡片；
       // 正文里提到「压缩上下文」四个字（说明文档、示意图）必须走正文 markdown 渲染。
@@ -172,6 +196,22 @@ function MessageItem({
     }
 
     case 'thinking':
+      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
+            {(fullText) => (
+              <ThinkingBlock
+                scopeKey={sessionId}
+                msgId={msg.id}
+                text={fullText}
+                streaming={msg.streaming}
+                createdAt={msg.createdAt}
+                durationMs={msg.durationMs}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return (
         <ThinkingBlock
           scopeKey={sessionId}
@@ -192,12 +232,54 @@ function MessageItem({
       return <TodoCard entries={msg.entries} />;
 
     case 'permission':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={<DecisionRecord msg={msg} />}
+          >
+            {(fullBody) => <DecisionRecord msg={{ ...msg, body: fullBody, bodyRef: undefined }} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <DecisionRecord msg={msg} />;
 
     case 'ask_user':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={<QuestionRecord msg={msg} />}
+          >
+            {(fullBody) => <QuestionRecord msg={{ ...msg, body: fullBody, bodyRef: undefined }} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <QuestionRecord msg={msg} />;
 
     case 'error':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={<ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />}
+          >
+            {(fullMessage) => (
+              <ErrorCard
+                msg={{ ...msg, message: fullMessage, bodyRef: undefined }}
+                sessionId={sessionId}
+                historicalPreSwitch={historicalPreSwitch}
+              />
+            )}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />;
 
     case 'turn_end':
@@ -213,9 +295,28 @@ function MessageItem({
       );
 
     case 'race_result':
+      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
+            {(fullText) => <RaceResultDivider msg={{ ...msg, text: fullText, bodyRef: undefined }} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <RaceResultDivider msg={msg} />;
 
     case 'system':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={<SystemMessageItem msg={msg} sessionId={sessionId} />}
+          >
+            {(fullText) => <SystemMessageItem msg={{ ...msg, text: fullText, bodyRef: undefined }} sessionId={sessionId} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <SystemMessageItem msg={msg} sessionId={sessionId} />;
 
     default:
@@ -251,6 +352,81 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   }
   // 穷尽性守卫：新增 presentation 而这里漏接线 → typecheck 报错（不静默降级）。
   return assertNever(presentation);
+}
+
+/** 单条超大消息在分页传输中由 `bodyRef` 延迟占位时的按需无损水合壳（点击经 `session:message-body-get` 回读全文）。 */
+function DeferredMessageBodySlot({
+  sessionId,
+  messageId,
+  bodyRef,
+  preview,
+  children,
+}: {
+  sessionId: string;
+  messageId: string;
+  bodyRef: SidecarBlobRef;
+  preview?: ReactNode;
+  children: (fullText: string) => ReactNode;
+}): JSX.Element {
+  const t = useT();
+  const scopeKey = `${sessionId}\0${messageId}\0${bodyRef.ref}`;
+  const [loaded, setLoaded] = useState<{ scopeKey: string; text: string } | null>(null);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
+  const activeScopeRef = useRef(scopeKey);
+  activeScopeRef.current = scopeKey;
+  useEffect(() => {
+    return () => {
+      activeScopeRef.current = '';
+    };
+  }, []);
+
+  if (loaded && loaded.scopeKey === scopeKey) {
+    return <>{children(loaded.text)}</>;
+  }
+
+  const kb = Math.max(1, Math.ceil(bodyRef.bytes / 1024));
+  const load = (): void => {
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    if (typeof fetchFn !== 'function') {
+      setStatus('error');
+      return;
+    }
+    const targetScope = scopeKey;
+    setStatus('loading');
+    void fetchFn(sessionId, messageId)
+      .then((res) => {
+        if (activeScopeRef.current !== targetScope) return;
+        const fullText = res?.body.text;
+        if (typeof fullText !== 'string') {
+          setStatus('error');
+          return;
+        }
+        setLoaded({ scopeKey: targetScope, text: fullText });
+        setStatus('idle');
+      })
+      .catch(() => {
+        if (activeScopeRef.current !== targetScope) return;
+        setStatus('error');
+      });
+  };
+
+  return (
+    <div data-deferred-message-body="" className="space-y-1.5">
+      {preview}
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          data-deferred-body-expand=""
+          disabled={status === 'loading'}
+          onClick={load}
+          className="rounded-md bg-bg-panel px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-60"
+        >
+          {status === 'loading' ? t('loading') : `${t('expand')} (${kb} KB)`}
+        </button>
+        {status === 'error' && <span className="text-[11px] text-err">{t('readFailed')}</span>}
+      </div>
+    </div>
+  );
 }
 
 /** React.memo + 引用比较：流式更新时只有尾部消息对象引用变化，其余

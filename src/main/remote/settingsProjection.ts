@@ -527,7 +527,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         const imgN = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
         const uploadedDocs = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && isRemoteUploadPath(p));
         const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p) && !isRemoteUploadPath(p));
-        const selRefs = toRemoteSelectionRefs(raw.selections, lang);
+        const selRefs = toRemoteSelectionRefs(raw.selections, lang, raw.selectionSummaries);
         out.push({
           kind: 'user',
           id: raw.id,

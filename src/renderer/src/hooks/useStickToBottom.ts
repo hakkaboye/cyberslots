@@ -561,7 +561,12 @@ export function useStickToBottom<T>(
       upwardGesture.current = false; // 手势结束；粘性打断保留
       if (el.scrollHeight > touchStartHeight + 1 && canFollow()) {
         writeBottom(el);
-      } else if (pendingRestoreRatio.current == null && el.scrollHeight - el.clientHeight <= 0 && !switchGuard.current) {
+      } else if (
+        pendingRestoreAnchor.current == null &&
+        pendingRestoreRatio.current == null &&
+        el.scrollHeight - el.clientHeight <= 0 &&
+        !switchGuard.current
+      ) {
         resetUnscrollable(el);
       }
     };
@@ -723,7 +728,7 @@ export function useStickToBottom<T>(
     const content = contentRef.current;
     if (!el || !content) return;
     const handleObserverTick = (): void => {
-      if (pendingRestoreRatio.current != null) {
+      if (pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) {
         reapplyRestore(el);
         return;
       }
@@ -761,7 +766,7 @@ export function useStickToBottom<T>(
   const onScroll = (): void => {
     const el = scrollRef.current;
     if (!el) return;
-    if (pendingRestoreRatio.current != null) {
+    if (pendingRestoreAnchor.current != null || pendingRestoreRatio.current != null) {
       if (isProgrammaticScrollReconciled(el.scrollTop, lastWritten.current, 1)) {
         // 这一拍是程序化回贴触发的异步 scroll：同步游标、跳过记账且不撤消待定窗口。
         prevScrollTop.current = el.scrollTop;
@@ -770,6 +775,7 @@ export function useStickToBottom<T>(
         return;
       }
       // 值对账不等：用户在恢复窗内自己滚了（滚动条/键盘/代码），立即撤销待定恢复并按新位置记账。
+      pendingRestoreAnchor.current = null;
       pendingRestoreRatio.current = null;
       restoreResolved.current = false;
       switchGuard.current = false;
@@ -904,6 +910,7 @@ export function useStickToBottom<T>(
     // 超过跟随阈值，落点会停在旧底部、跟随掉线（用户再滚一下即恢复）。要彻底消除
     // 需要引入「平滑滚动进行中」状态位，属独立改进，本次不动。
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -932,6 +939,7 @@ export function useStickToBottom<T>(
   const interruptFn = (): void => {
     const el = scrollRef.current;
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;
@@ -1014,6 +1022,7 @@ export function useStickToBottom<T>(
     const el = scrollRef.current;
     const clampedTop = Math.max(0, top);
     clearNearSettle();
+    pendingRestoreAnchor.current = null;
     pendingRestoreRatio.current = null;
     restoreResolved.current = false;
     switchGuard.current = false;

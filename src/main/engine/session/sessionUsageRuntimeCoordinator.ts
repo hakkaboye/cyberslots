@@ -2,7 +2,6 @@ import { isActiveBackgroundTask, projectBackgroundActivity, type BackgroundTaskS
 import { engineSupportsSessionProviderSwitch } from '@shared/codexProvider';
 import { isCustomAcpEngine } from '@shared/engines';
 import type { CodexProviderSessionScope } from '../modelContextWindow';
-import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import {
   type AppSettings,
   type EngineEvent,
@@ -45,7 +44,6 @@ import type { AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
 import type { FacetedEngineAdapter, InFlightUsageSnapshot } from '../EngineAdapter';
 import { asContextWindowAware, asTelemetryReadable } from '../EngineAdapter';
-import { readClaudeAliasModelMap } from '../engineHostBridges';
 import type { MessageStartupFacts } from '../messageStore';
 import { TurnOutputDurationTracker } from '../outputDuration';
 import {
@@ -64,7 +62,14 @@ import {
 import { maxTurnIdWithFallback } from './usageSeedStart';
 import type { LiveSession } from './sessionTypes';
 import { normalizeModelName, priceRowSegments, rowSegments } from './sessionUsageLedgerCoordinator';
-import { computeOwnUsageCostFromInputs } from './sessionUsageCostAsync';
+import {
+  claudeAliasFingerprint,
+  cloneOwnUsageCostResult,
+  computeOwnUsageCostFromInputs,
+  mayUseClaudeAlias,
+  sameSessionLedgerEntries,
+  type OwnUsageCostResult,
+} from './sessionUsageShared';
 import {
   deleteTurnSlot,
   getTurnSlot,
@@ -79,14 +84,6 @@ import {
 export const DEFERRED_REALIZE_QUIET_MS = 1_500;
 
 const USAGE_COST_CACHE_MAX = 512;
-
-type OwnUsageCostResult = {
-  cost: SessionUsageCost;
-  rows: { calls: number; input: number; output: number; cached: number };
-  genMs: number;
-  rateMs: number;
-  rateOutput: number;
-};
 
 interface MessageTimingSummaryCacheEntry {
   stampA: string;
@@ -108,110 +105,6 @@ interface OwnUsageCostCacheEntry {
   liveRows: readonly UsageRow[];
   sessionRollbackEntries: readonly Readonly<UsageLedgerEntry>[];
   result: OwnUsageCostResult;
-}
-
-const CLAUDE_ALIAS_SET = new Set(['default', 'custom', 'sonnet', 'opus', 'haiku', 'fable']);
-
-function mayUseClaudeAlias(
-  engine: EngineId,
-  liveRows: readonly UsageRow[],
-  rollbacks: readonly Readonly<UsageLedgerEntry>[],
-): boolean {
-  if (usesClaudeModelLabels(engine)) return true;
-  const checkRows = (rows: readonly UsageRow[]): boolean =>
-    rows.some(
-      (r) =>
-        usesClaudeModelLabels(r.engine) ||
-        CLAUDE_ALIAS_SET.has(r.model) ||
-        (r.display !== undefined && CLAUDE_ALIAS_SET.has(r.display)) ||
-        (r.byModel?.some((s) => CLAUDE_ALIAS_SET.has(s.model)) ?? false),
-    );
-  return (
-    checkRows(liveRows) ||
-    rollbacks.some((rollback) => usesClaudeModelLabels(rollback.engine) || checkRows(rollback.rows))
-  );
-}
-
-function claudeAliasFingerprint(): string {
-  const map = readClaudeAliasModelMap();
-  return Object.keys(map)
-    .sort()
-    .map((k) => `${k}=${map[k]!.actualId}:${map[k]!.label ?? ''}`)
-    .join('\0');
-}
-
-function sameUsageRow(a: UsageRow, b: UsageRow): boolean {
-  if (a === b) return true;
-  return (
-    a.ts === b.ts &&
-    a.turnId === b.turnId &&
-    a.calls === b.calls &&
-    a.input === b.input &&
-    a.output === b.output &&
-    a.cached === b.cached &&
-    a.contextUsed === b.contextUsed &&
-    a.model === b.model &&
-    a.display === b.display &&
-    a.engine === b.engine &&
-    a.genMs === b.genMs &&
-    a.untimedOutput === b.untimedOutput &&
-    a.wallMs === b.wallMs &&
-    a.toolCalls === b.toolCalls &&
-    a.usageRepaired === b.usageRepaired &&
-    (a.byModel?.length ?? 0) === (b.byModel?.length ?? 0) &&
-    (a.byModel === b.byModel ||
-      (a.byModel !== undefined &&
-        b.byModel !== undefined &&
-        a.byModel.every(
-          (sa, i) =>
-            sa.model === b.byModel![i]!.model &&
-            sa.inputTokens === b.byModel![i]!.inputTokens &&
-            sa.outputTokens === b.byModel![i]!.outputTokens &&
-            sa.cachedInputTokens === b.byModel![i]!.cachedInputTokens &&
-            sa.calls === b.byModel![i]!.calls,
-        )))
-  );
-}
-
-function sameSessionLedgerEntry(
-  a: Readonly<UsageLedgerEntry> | undefined,
-  b: Readonly<UsageLedgerEntry> | undefined,
-): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  if (a.engine !== b.engine || a.rows.length !== b.rows.length) return false;
-  for (let i = 0; i < a.rows.length; i += 1) {
-    if (!sameUsageRow(a.rows[i]!, b.rows[i]!)) return false;
-  }
-  return true;
-}
-
-function sameSessionLedgerEntries(
-  a: readonly Readonly<UsageLedgerEntry>[],
-  b: readonly Readonly<UsageLedgerEntry>[],
-): boolean {
-  if (a === b) return true;
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (!sameSessionLedgerEntry(a[i], b[i])) return false;
-  }
-  return true;
-}
-
-function cloneOwnUsageCostResult(res: OwnUsageCostResult): OwnUsageCostResult {
-  return {
-    cost: {
-      costUsd: res.cost.costUsd,
-      costPartial: res.cost.costPartial,
-      byModel: res.cost.byModel.map((m) => ({ ...m })),
-      ledger: { ...res.cost.ledger },
-      race: { ...res.cost.race },
-    },
-    rows: { ...res.rows },
-    genMs: res.genMs,
-    rateMs: res.rateMs,
-    rateOutput: res.rateOutput,
-  };
 }
 
 function touchLru<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {

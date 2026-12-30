@@ -313,6 +313,20 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
     for (const [name, spy] of Object.entries(heavyRailHookSpies)) {
       expect(spy, `compact TopRails must not call ${name} hook`).not.toHaveBeenCalled();
     }
+
+    // 正对照（反假绿）：filter="all" 必须真实绑定并触发全部 10 个重 rail hook
+    mountJsx(
+      <TopRails
+        sessionId={sid}
+        filter="all"
+        onEditGoal={() => undefined}
+        onEditItem={() => undefined}
+        onViewSelection={() => undefined}
+      />,
+    );
+    for (const [name, spy] of Object.entries(heavyRailHookSpies)) {
+      expect(spy.mock.calls.length, `all TopRails positive control must invoke ${name} hook`).toBeGreaterThanOrEqual(1);
+    }
   });
 
   it('PlanVisibilityProjection：10k vs 20k 无 plan 会话 100 帧 delta 零全扫、markPlanImplemented 引用稳定、undo 恢复旧 plan 且删会话即清', () => {
@@ -343,10 +357,12 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
         planVisibilityBySession: {},
       } as never);
 
-      // 首读一次建立基线缓存（兼容 raw setState）
-      expect(selectHasVisiblePlan(useChatStore.getState(), sid)).toBe(false);
-
+      // 正对照（反假绿）：首读前挂 spy，验证冷基线确实走过 1 次全扫，随后清零再测 100 帧 delta 零全扫
       const scanSpy = vi.spyOn(planVisibilityShared, 'computePlanVisibilitySnapshot');
+      expect(selectHasVisiblePlan(useChatStore.getState(), sid)).toBe(false);
+      expect(scanSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+      scanSpy.mockClear();
+
       for (let f = 0; f < 100; f += 1) {
         applyEnvelopeBatch(useChatStore.setState, useChatStore.getState, [
           {
@@ -429,8 +445,11 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
     useChatStore.getState().markPlanImplemented(sid, docIdOr('doc-1'));
     expect(useChatStore.getState().planVisibilityBySession[sid]).toBe(projBeforeMark);
 
-    // undo 删掉 turn 2（含 plan B）→ 立即恢复 plan A
+    // undo 删掉 turn 2（含 plan B）→ 触发重扫并立即恢复 plan A
+    const undoScanSpy = vi.spyOn(planVisibilityShared, 'computePlanVisibilitySnapshot');
     applyLocalUndoUi(useChatStore.setState, sid, user2.id);
+    expect(undoScanSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
+    undoScanSpy.mockRestore();
     expect(useChatStore.getState().planVisibilityBySession[sid]?.latestPlan?.id).toBe('p-a');
     expect(selectVisiblePlan(useChatStore.getState(), sid)?.id).toBe('p-a');
 
@@ -483,11 +502,13 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
     // 3) measure 仅调用 1 次 querySelectorAll('[data-msg-id]')、0 次 querySelector，且对重复 data-msg-id 走 first-write-wins
     const scroller = document.createElement('div');
     const content = document.createElement('div');
+    Object.defineProperty(scroller, 'clientHeight', { value: 0, configurable: true });
+    scroller.scrollTop = 500;
     scroller.appendChild(content);
     document.body.appendChild(scroller);
     try {
       const turnMsgs: UnifiedMessage[] = [];
-      for (let t = 1; t <= 40; t += 1) {
+      for (let t = 1; t <= 12; t += 1) {
         turnMsgs.push({ id: `tr-u-${t}`, kind: 'user', turnId: t, createdAt: t, text: `Q ${t}` });
         const outer = document.createElement('div');
         outer.setAttribute('data-msg-id', `tr-u-${t}`);
@@ -510,13 +531,22 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
       });
       const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => undefined);
 
-      mountJsx(<TurnRail sessionId="tr-s" scrollRef={{ current: scroller }} messages={turnMsgs} />);
+      const { host: railHost } = mountJsx(<TurnRail sessionId="tr-s" scrollRef={{ current: scroller }} messages={turnMsgs} />);
       act(() => {
         for (const cb of rafCallbacks.splice(0)) cb(16);
+      });
+      // 触发 scroll 事件验证 scrollTop=500 精确激活第 5 轮（index 4，offset 500），而非被 9999 覆盖后落到第 4 轮
+      act(() => {
+        scroller.dispatchEvent(new Event('scroll'));
+        for (const cb of rafCallbacks.splice(0)) cb(32);
       });
 
       expect(qsSpy).toHaveBeenCalledTimes(0);
       expect(qsaSpy).toHaveBeenCalledTimes(1);
+      const tickBars = railHost.querySelectorAll('[data-turn-rail] button > span');
+      expect(tickBars).toHaveLength(12);
+      expect((tickBars[4] as HTMLElement).style.width).toBe('14px');
+      expect((tickBars[3] as HTMLElement).style.width).toBe('12px');
       rafSpy.mockRestore();
       cancelRafSpy.mockRestore();
     } finally {
@@ -805,8 +835,19 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
     assertWorkWithinBudget('ensureMounted(targetId) bounded DOM nodes', mountedAfterJump, PROGRESSIVE_INITIAL_TAIL + 24);
   });
 
-  it('反例自检（契约 203）：结构计数越界断言在超预算时必然判红', () => {
-    expect(() => assertWorkWithinBudget('counter-example', 101, 0)).toThrow(/Structure budget exceeded/);
+  it('反例自检（契约 203）：真实探针在头部退化全量重建时必然越界判红', () => {
+    const base = buildRealisticHistoryFixture(200, { includeGiantMarkdown: false });
+    const init = buildRenderItemsIncremental(base, { turnActive: false }, createStreamItemsIncrementalCache<UnifiedMessage>());
+    // 故意替换头部首条消息，强制退化为 full rebuild
+    const mutatedHead: UnifiedMessage[] = [
+      { ...base[0]!, id: 'u-head-replaced' } as UnifiedMessage,
+      ...base.slice(1),
+    ];
+    const regressed = buildRenderItemsIncremental(mutatedHead, { turnActive: false }, init.nextCache);
+    expect(regressed.nextCache.lastBuildMode).toBe('full');
+    expect(() =>
+      assertWorkWithinBudget('real-probe-head-regression', regressed.nextCache.lastBuiltSliceLength, 4),
+    ).toThrow(/Structure budget exceeded/);
   });
 });
 

@@ -273,7 +273,13 @@ function QuestionPin({
       );
       table.push({
         id: m.id,
-        text: label || formatPinnedQuestionSelections(m.selections) || docLabel || imageFallbackLabel,
+        text:
+          label ||
+          formatPinnedQuestionSelections(m.selections) ||
+          formatPinnedQuestionSelections(m.selectionSummaries) ||
+          (typeof m.pinLabel === 'string' ? m.pinLabel.replace(/\s+/g, ' ').trim() : '') ||
+          docLabel ||
+          imageFallbackLabel,
         msgNode: node,
         bubbleEl,
         offsetTop: top,

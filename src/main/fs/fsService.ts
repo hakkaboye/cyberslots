@@ -24,6 +24,7 @@ import { log } from '../log/logger';
 import { parsePorcelainV1Z } from '../util/gitPathspec';
 import { checkoutGitSnapshotService } from '../worktree/checkoutGitSnapshotService';
 import { gitReadExact, LIT } from '../worktree/gitRunner';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { isPathWithin } from '../util/pathFlavor';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
@@ -703,54 +704,106 @@ async function gitStatusInRepo(
   }
   const { snapshot } = snapRes;
   const top = snapshot.identity.canonicalTop;
-  // 若入参 root 本身即仓库根（含 macOS /var → /private/var 软链别名），保留调用方 root 拼键以对齐 FileTree 节点路径。
+  // 若入参 root 本身即仓库根（含 macOS /var → /private/var 软链别名），保留调用方 root 拼键以对齐 FileTree 节点路径；
+  // 若 root 为仓库内子目录，则仅映射该子目录前缀内的路径并剥离 relPrefix，防止子目录路径双拼。
   const baseRoot = resolve(root);
+  const rootCanon = canonicalWorkspaceRoot(root);
+  const isSubdirWorkspace = workspacePathKey(rootCanon) !== snapshot.identity.checkoutKey;
+  const relPrefixRaw = isSubdirWorkspace ? relative(top, rootCanon).replace(/\\/g, '/') : '';
+  const relPrefix =
+    isSubdirWorkspace &&
+    relPrefixRaw &&
+    relPrefixRaw !== '.' &&
+    !relPrefixRaw.startsWith('..')
+      ? relPrefixRaw.replace(/\/+$/, '')
+      : '';
+  const relPrefixSlash = relPrefix ? `${relPrefix}/` : '';
+
+  const mapRepoRelToAbs = (repoRel: string): string | null => {
+    const clean = repoRel.replace(/\/+$/, '');
+    if (!relPrefix) return resolve(baseRoot, clean);
+    if (clean === relPrefix) return baseRoot;
+    if (clean.startsWith(relPrefixSlash)) {
+      return resolve(baseRoot, clean.slice(relPrefixSlash.length));
+    }
+    return null;
+  };
+
   const status: Record<string, string> = {};
-  const untrackedDirs: string[] = [];
+  const untrackedDirs: Array<{ gitPathspec: string; absDir: string; isRootAncestor: boolean }> = [];
   for (const rec of snapshot.records) {
     const code = rec.xy.trim();
     if (!code) continue;
     if (rec.xy === '??' && rec.path.endsWith('/')) {
       const dirRel = rec.path.slice(0, -1);
-      const absDir = resolve(baseRoot, dirRel);
+      if (relPrefix && (relPrefix === dirRel || relPrefix.startsWith(`${dirRel}/`))) {
+        untrackedDirs.push({ gitPathspec: relPrefix, absDir: baseRoot, isRootAncestor: true });
+        continue;
+      }
+      const absDir = mapRepoRelToAbs(dirRel);
+      if (!absDir) continue;
       if (opts?.nestedDirs?.has(absDir)) continue;
-      untrackedDirs.push(dirRel);
+      untrackedDirs.push({ gitPathspec: dirRel, absDir, isRootAncestor: false });
       continue;
     }
+    const absPath = mapRepoRelToAbs(rec.path);
+    if (!absPath) continue;
     const short = code[0] === ' ' ? code[1]! : code[0]!;
-    status[resolve(baseRoot, rec.path)] = short === '?' ? 'U' : short;
+    status[absPath] = short === '?' ? 'U' : short;
   }
 
   const expandPromise =
     untrackedDirs.length === 0
       ? Promise.resolve()
       : Promise.all(
-          untrackedDirs.map(async (dirRel) => {
-            const absDir = resolve(baseRoot, dirRel);
-            // 嵌套仓库跳过展开（由外层 nested 发现逻辑独立扫描，避免双算）。
-            const hasNestedGit = await stat(join(absDir, '.git')).then(() => true, () => false);
-            if (hasNestedGit) return;
+          untrackedDirs.map(async ({ gitPathspec, absDir, isRootAncestor }) => {
+            if (!isRootAncestor) {
+              // 嵌套仓库跳过展开（由外层 nested 发现逻辑独立扫描，避免双算）。
+              const hasNestedGit = await stat(join(absDir, '.git')).then(() => true, () => false);
+              if (hasNestedGit) return;
+            }
             try {
               const subOut = await gitReadExact(
                 top,
-                ['status', '--porcelain', '-z', '-uall', '--no-renames', '--', dirRel],
+                ['status', '--porcelain', '-z', '-uall', '--no-renames', '--', gitPathspec],
                 GIT_STATUS_TIMEOUT_MS,
                 LIT,
                 4 * 1024 * 1024,
               );
-              Object.assign(status, parsePorcelainStatus(baseRoot, subOut));
+              for (const subRec of parsePorcelainV1Z(subOut)) {
+                const subCode = subRec.xy.trim();
+                if (!subCode) continue;
+                const subAbs = mapRepoRelToAbs(subRec.path);
+                if (!subAbs) continue;
+                const short = subCode[0] === ' ' ? subCode[1]! : subCode[0]!;
+                status[subAbs] = short === '?' ? 'U' : short;
+              }
             } catch {
               status[absDir] = 'U';
             }
           }),
         ).then(() => undefined);
 
+  const mapIgnoredList = (relIgnored: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (const rel of relIgnored) {
+      const clean = rel.replace(/\/+$/, '');
+      if (relPrefix && (relPrefix === clean || relPrefix.startsWith(`${clean}/`))) {
+        out.push(baseRoot);
+        continue;
+      }
+      const abs = mapRepoRelToAbs(rel);
+      if (abs) out.push(abs);
+    }
+    return out;
+  };
+
   const ignoredPromise = (async (): Promise<string[]> => {
     const { checkoutKey } = snapshot.identity;
     if (!opts?.fresh && snapshot.ignoreSig) {
       const cached = checkoutGitSnapshotService.getCachedFsIgnored(checkoutKey, snapshot.ignoreSig);
       if (cached !== undefined) {
-        return cached.map((rel) => resolve(baseRoot, rel));
+        return mapIgnoredList(cached);
       }
     }
     try {
@@ -768,7 +821,7 @@ async function gitStatusInRepo(
       if (snapshot.ignoreSig) {
         checkoutGitSnapshotService.setCachedFsIgnored(checkoutKey, snapshot.ignoreSig, relIgnored);
       }
-      return relIgnored.map((rel) => resolve(baseRoot, rel));
+      return mapIgnoredList(relIgnored);
     } catch {
       return [];
     }

@@ -264,6 +264,7 @@ function MessageList({
     pricingExcluded: typeof pricingExcluded;
   } | null>(null);
   const turnCostReqSeqRef = useRef(0);
+  const pendingReplaceAllTurnCostsRef = useRef(false);
   useEffect(() => {
     let alive = true;
     const prevGen = turnCostGenRef.current;
@@ -276,10 +277,14 @@ function MessageList({
     if (pricingChanged) {
       turnCostGenRef.current = { sessionId, cnyRate, userPricing, pricingExcluded };
       turnCostSigsRef.current.clear();
+      pendingReplaceAllTurnCostsRef.current = true;
+      // 同步清空旧会话/旧汇率价格，防 IPC 被抢占或失败时旧价残留在新会话/新汇率下。
+      setTurnCosts((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_TURN_COSTS));
     }
     if (!fetchTurnCosts || turnCostRequests.length === 0) {
       turnCostReqSeqRef.current += 1;
       turnCostSigsRef.current.clear();
+      pendingReplaceAllTurnCostsRef.current = false;
       setTurnCosts((prev) => (Object.keys(prev).length === 0 ? prev : EMPTY_TURN_COSTS));
       return () => {
         alive = false;
@@ -307,7 +312,7 @@ function MessageList({
       };
     }
     const seq = (turnCostReqSeqRef.current += 1);
-    const replaceAll = pricingChanged;
+    const replaceAll = pricingChanged || pendingReplaceAllTurnCostsRef.current;
     void window.cyberslots
       .turnUsageCosts(sessionId, pending)
       .then((list) => {
@@ -322,6 +327,7 @@ function MessageList({
         ) {
           return;
         }
+        pendingReplaceAllTurnCostsRef.current = false;
         const byId = new Map<string, TurnUsageCost>();
         for (const item of list) byId.set(item.messageId, item);
         for (const [msgId, sig] of pendingSigs) {
@@ -608,9 +614,41 @@ function MessageList({
 
   const itemsRef = useRef(items);
   itemsRef.current = items;
+  // 程序化跳转（TurnRail / QuestionPin / jumpToTail）重锚定窗口时：
+  // 1) 同帧跳过 WindowAnchorGuard 反向滚动补偿；
+  // 2) 短暂暂停首尾占位自动扩/回收（~600ms），避免平滑滚动途中 bottomDirect 触发顶部回收把目标回合卸载。
+  const manualRecenterRef = useRef(false);
+  const jumpSettlingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [jumpSettling, setJumpSettling] = useState(false);
+  const beginProgrammaticJumpSettle = useCallback(() => {
+    if (jumpSettlingTimerRef.current) clearTimeout(jumpSettlingTimerRef.current);
+    setJumpSettling(true);
+    jumpSettlingTimerRef.current = setTimeout(() => {
+      jumpSettlingTimerRef.current = null;
+      setJumpSettling(false);
+    }, 600);
+  }, []);
+  useEffect(() => {
+    setJumpSettling(false);
+    if (jumpSettlingTimerRef.current) {
+      clearTimeout(jumpSettlingTimerRef.current);
+      jumpSettlingTimerRef.current = null;
+    }
+    return () => {
+      if (jumpSettlingTimerRef.current) {
+        clearTimeout(jumpSettlingTimerRef.current);
+        jumpSettlingTimerRef.current = null;
+      }
+    };
+  }, [sessionId]);
+  useLayoutEffect(() => {
+    manualRecenterRef.current = false;
+  });
   useEffect(() => {
     if (!ensureMountedRef) return;
     const ensure = (targetMessageId?: string): void => {
+      manualRecenterRef.current = true;
+      let windowChanged = false;
       flushSync(() => {
         if (targetMessageId) {
           const curItems = itemsRef.current;
@@ -622,28 +660,38 @@ function MessageList({
               if (prev.sessionId === sessionId && prev.hydrated === hydrated && idx >= prev.start && idx < curEnd) {
                 return prev;
               }
+              windowChanged = true;
               return { sessionId, hydrated, seeded: true, start: win.start, end: win.end };
             });
             setWindowEpoch((e) => e + 1);
+            if (windowChanged) {
+              setPlaceholderVisibility({ sessionId, hydrated, near: false, direct: false });
+              setBottomVisibility({ sessionId, hydrated, near: false, direct: false });
+            }
             return;
           }
         }
-        setMountState((prev) =>
-          prev.start === 0 &&
-          prev.end === null &&
-          prev.sessionId === sessionId &&
-          prev.hydrated === hydrated &&
-          prev.seeded
-            ? prev
-            : { sessionId, hydrated, seeded: true, start: 0, end: null },
-        );
+        setMountState((prev) => {
+          if (
+            prev.start === 0 &&
+            prev.end === null &&
+            prev.sessionId === sessionId &&
+            prev.hydrated === hydrated &&
+            prev.seeded
+          ) {
+            return prev;
+          }
+          windowChanged = true;
+          return { sessionId, hydrated, seeded: true, start: 0, end: null };
+        });
       });
+      if (windowChanged) beginProgrammaticJumpSettle();
     };
     ensureMountedRef.current = ensure;
     return () => {
       if (ensureMountedRef.current === ensure) ensureMountedRef.current = null;
     };
-  }, [ensureMountedRef, sessionId, hydrated]);
+  }, [ensureMountedRef, sessionId, hydrated, beginProgrammaticJumpSettle]);
 
   const targetStartRef = useRef(targetStart);
   targetStartRef.current = targetStart;
@@ -655,6 +703,7 @@ function MessageList({
         useChatStore.setState({ searchHighlight: null });
       }
       let teleported = false;
+      manualRecenterRef.current = true;
       flushSync(() => {
         setMountState((prev) => {
           if (prev.sessionId !== sessionId || prev.end === null) return prev;
@@ -673,13 +722,14 @@ function MessageList({
           setBottomVisibility({ sessionId, hydrated, near: false, direct: false });
         }
       });
+      if (teleported) beginProgrammaticJumpSettle();
       return teleported;
     };
     jumpToTailRef.current = jumpToTail;
     return () => {
       if (jumpToTailRef.current === jumpToTail) jumpToTailRef.current = null;
     };
-  }, [jumpToTailRef, sessionId, hydrated]);
+  }, [jumpToTailRef, sessionId, hydrated, beginProgrammaticJumpSettle]);
 
   const placeholderRef = useRef<HTMLDivElement | null>(null);
   const bottomPlaceholderRef = useRef<HTMLDivElement | null>(null);
@@ -714,8 +764,9 @@ function MessageList({
   useLayoutEffect(() => {
     onHiddenSuffixChangeRef.current?.(hasHiddenSuffix);
   }, [hasHiddenSuffix]);
+  const pausePlaceholders = highlightLocating || jumpSettling;
   const shouldLoadPrefix =
-    !highlightLocating && (!hasIO ? true : placeholderDirect || (placeholderNear && (!atBottom || hasHiddenSuffix)));
+    !pausePlaceholders && (!hasIO ? true : placeholderDirect || (placeholderNear && (!atBottom || hasHiddenSuffix)));
   const bottomNear = !hasIO
     ? true
     : bottomVisibility.sessionId === sessionId &&
@@ -726,7 +777,7 @@ function MessageList({
     bottomVisibility.sessionId === sessionId &&
     bottomVisibility.hydrated === hydrated &&
     bottomVisibility.direct;
-  const shouldLoadSuffix = !highlightLocating && hasHiddenSuffix && (!hasIO ? true : bottomDirect || bottomNear);
+  const shouldLoadSuffix = !pausePlaceholders && hasHiddenSuffix && (!hasIO ? true : bottomDirect || bottomNear);
 
   useEffect(() => {
     // 切换会话 / 水合状态 / 前缀显隐变化时无条件清零旧可见性，防快速 A→B→A 切回时旧 direct:true 残留误触发首帧 rAF 补挂。
@@ -1056,7 +1107,7 @@ function MessageList({
                   enabled={progressiveMount}
                   sessionId={sessionId}
                   windowStart={effectiveStart}
-                  skipCompensation={effectiveWindow.isMountReset || effectiveWindow.recentered}
+                  skipCompensation={effectiveWindow.isMountReset || effectiveWindow.recentered || manualRecenterRef.current}
                   atBottom={atBottom}
                   scrollRef={scrollRef}
                   contentRef={contentRef}

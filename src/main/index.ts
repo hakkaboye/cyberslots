@@ -148,7 +148,7 @@ import {
   createSessionLinkSettingsPort,
 } from './sessionLink/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import { flushLogsSync, initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { flushLogsAsync, flushLogsSync, initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
   decideLockFailureAction,
@@ -2331,6 +2331,7 @@ function startApp(): void {
               failures.push(error);
             }
           }
+          await flushLogsAsync();
           flushLogsSync();
           if (failures.length > 0) throw new AggregateError(failures, 'Harness cleanup failed');
         },

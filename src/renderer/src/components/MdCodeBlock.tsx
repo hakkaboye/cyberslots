@@ -38,8 +38,10 @@ import { MdDiskFileContext, MdFenceUnclosedContext, MdStreamingContext } from '.
  *  不会出现在 pre 内。MessageItem 的 MdCode 消费。 */
 export const MdInPreContext = createContext(false);
 
-/** 折叠态巨型代码块按需预览的行数阈值（避免折叠态把数千行 highlight/diff DOM 一次性挂载进主线程）。 */
-const GIANT_CODE_COLLAPSED_LINE_LIMIT = 200;
+/** 折叠态巨型 diff / 普通代码块延迟重度着色的阈值（守住契约 64 零结构切片与 18KB/900 行常规流式收尾着色契约）。 */
+const GIANT_DIFF_COLLAPSED_LINE_LIMIT = 200;
+const GIANT_CODE_COLLAPSED_LINE_LIMIT = 1_000;
+const GIANT_CODE_COLLAPSED_CHAR_LIMIT = 32_768;
 
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'md-diff-hunk';
@@ -100,20 +102,17 @@ export default function MdPre({
   // 消息级流式标志（MdStreamingContext）优先，其次看源文本围栏是否闭合；
   // HTML 预览据此区分「流式半截（脚本必禁）」与「收尾（可交互）」。
   const streaming = streamingCtx || sourceUnclosed;
-  // 折叠态巨型代码块（>200 行，非流式）：仅对可见预览行切片高亮与渲染，点击展开还原全量，
-  // 且一键复制始终复制完整源码（契约 277），绝不因 DOM 切片而截断剪贴板。
-  const collapsedPreviewLineCount =
-    !streaming && canCollapse && !expanded && lines.length > GIANT_CODE_COLLAPSED_LINE_LIMIT
-      ? Math.min(lines.length, Math.max(threshold + 20, 60))
-      : null;
-  const visibleLines = useMemo(
-    () => (collapsedPreviewLineCount !== null ? lines.slice(0, collapsedPreviewLineCount) : lines),
-    [lines, collapsedPreviewLineCount],
-  );
-  const visibleSourceText = useMemo(
-    () => (collapsedPreviewLineCount !== null ? visibleLines.join('\n') : sourceText),
-    [collapsedPreviewLineCount, visibleLines, sourceText],
-  );
+  // 折叠态巨型代码块（diff >200 行 或 普通代码 >1000 行 / >32 KiB，非流式）：
+  // 严守契约 64「严禁结构切片，折叠态 DOM 保留全部行以支持 Ctrl+A/框选」，
+  // 通过跳过折叠态 hljs 词法高亮与逐行 diff <span> 拆节点（退化为单 Text 节点 + maxHeight 视觉裁剪）消除大 DOM 与高亮 CPU 开销；
+  // 展开后按需恢复完整语法高亮与 diff 着色，且一键复制始终复制全文（契约 277）。
+  const deferHeavyColoring =
+    !streaming &&
+    canCollapse &&
+    !expanded &&
+    (isDiff
+      ? lines.length > GIANT_DIFF_COLLAPSED_LINE_LIMIT
+      : lines.length > GIANT_CODE_COLLAPSED_LINE_LIMIT || rawText.length > GIANT_CODE_COLLAPSED_CHAR_LIMIT);
   const info = useMemo(() => classifyHtmlFence(rawText, lang, streaming), [rawText, lang, streaming]);
   const previewable = previewEnabled && info.kind !== 'none' && !isDiff;
   const defaultView = info.kind === 'document' ? 'preview' : 'code';
@@ -129,16 +128,22 @@ export default function MdPre({
   );
   const isMermaid = lang.toLowerCase() === 'mermaid' && Boolean(rawText);
   const shouldHighlight =
-    isFenceCodeBlock && Boolean(rawText.trim()) && !proseFallback && !isMermaid && !showingPreview && !isDiff;
+    isFenceCodeBlock &&
+    Boolean(rawText.trim()) &&
+    !proseFallback &&
+    !isMermaid &&
+    !showingPreview &&
+    !isDiff &&
+    !deferHeavyColoring;
 
   const highlightedHtml = useMemo(() => {
     if (!shouldHighlight) return null;
     // 仅消息级实时流式态（streamingCtx）限制高亮熔断；已完成消息或磁盘 `.md` 即使含未闭合围栏也照常着色其它已闭合代码块。
-    return highlightMdCode(visibleSourceText, lang, hljs, {
+    return highlightMdCode(sourceText, lang, hljs, {
       streaming: streamingCtx,
       limits: DESKTOP_MD_HL_LIMITS,
     }).html;
-  }, [shouldHighlight, visibleSourceText, lang, streamingCtx]);
+  }, [shouldHighlight, sourceText, lang, streamingCtx]);
 
   // 非围栏代码块（磁盘 .md 内的原始 HTML <pre>）透传渲染，保留行内路径禁转 chip 语义。
   if (!isFenceCodeBlock) {
@@ -194,21 +199,21 @@ export default function MdPre({
 
   const codeBody: ReactNode =
     isDiff && rawText
-      ? visibleLines.map((line, index) => (
-          <Fragment key={index}>
-            <span className={diffLineClass(line)}>{line}</span>
-            {index < visibleLines.length - 1 ? '\n' : ''}
-          </Fragment>
-        ))
+      ? deferHeavyColoring
+        ? rawText
+        : lines.map((line, index) => (
+            <Fragment key={index}>
+              <span className={diffLineClass(line)}>{line}</span>
+              {index < lines.length - 1 ? '\n' : ''}
+            </Fragment>
+          ))
       : highlightedHtml !== null && codeChild
         ? cloneElement(
             codeChild,
             undefined,
             <span className="hljs" dangerouslySetInnerHTML={{ __html: highlightedHtml }} />,
           )
-        : collapsedPreviewLineCount !== null && codeChild
-          ? cloneElement(codeChild, undefined, visibleSourceText)
-          : children;
+        : children;
 
   return (
     <div className={`md-code-block${canCollapse ? ' can-collapse' : ''}`}>

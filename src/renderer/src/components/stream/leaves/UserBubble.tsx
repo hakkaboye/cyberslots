@@ -11,7 +11,7 @@
  * `test/streamKernel.imports.test.ts` 的宿主叶子窄判据守门：叶子可依赖宿主，
  * 但禁止 import 壳模块）。
  */
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, TerminalSquare } from 'lucide-react';
 
@@ -441,38 +441,116 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // 排成全文高度（动辄上千 px），下一帧才回缩 —— 离底时这一缩会把 scrollTop 顶过
   // 新的 maxScroll，被钳到会话末尾（手机端实拍复现，见探针 probes/_mobile-scroll）。
   const [viewing, setViewing] = useState<{ list: ChatSelection[]; index: number } | null>(null);
+  const bodyScopeKey = `${sessionId}\0${msg.id}`;
   const [hydratedBody, setHydratedBody] = useState<{
-    msgId: string;
+    scopeKey: string;
     text?: string;
     selections?: ChatSelection[];
   } | null>(null);
   const [loadingBody, setLoadingBody] = useState(false);
+  const [bodyLoadError, setBodyLoadError] = useState(false);
+  const activeBodyScopeRef = useRef(bodyScopeKey);
+  activeBodyScopeRef.current = bodyScopeKey;
+  useEffect(() => {
+    setBodyLoadError(false);
+    return () => {
+      activeBodyScopeRef.current = '';
+    };
+  }, [bodyScopeKey]);
   const hasDeferredSelections = Boolean(
     !msg.selections?.length && isSidecarBlobRef(msg.selectionsRef),
   );
   const hasDeferredText = Boolean(!msg.text && isSidecarBlobRef(msg.bodyRef));
-  const matchedBody = hydratedBody?.msgId === msg.id ? hydratedBody : undefined;
+  const matchedBody = hydratedBody?.scopeKey === bodyScopeKey ? hydratedBody : undefined;
   const effectiveText = msg.text || matchedBody?.text || '';
   const effectiveSelections = msg.selections?.length ? msg.selections : matchedBody?.selections;
+  // 若 selections 已外置但带有轻量 selectionSummaries，构造切分用轻量桩以即时原位渲染行内魔法贴胶囊；
+  // 点击时经 loadDeferredBody 按需无损水合完整 ChatSelection 快照再打开详情弹窗。
+  const chipMarkerSelections = useMemo<ChatSelection[] | undefined>(() => {
+    if (effectiveSelections?.length) return effectiveSelections;
+    if (!msg.selectionSummaries?.length) return undefined;
+    return msg.selectionSummaries.map((sum): ChatSelection => {
+      if (sum.kind === 'annotation') {
+        return {
+          kind: 'annotation',
+          id: sum.id,
+          url: sum.url,
+          instruction: sum.instruction,
+          ...(sum.selector ? { selector: sum.selector } : {}),
+        };
+      }
+      if (sum.kind === 'terminal') {
+        return {
+          id: sum.id,
+          termId: '',
+          cwd: sum.cwd,
+          fileName: sum.fileName,
+          text: sum.lineCount > 1 ? '\n'.repeat(sum.lineCount - 1) : '',
+        };
+      }
+      if (sum.kind === 'race_artifact') {
+        return {
+          kind: 'race_artifact',
+          id: sum.id,
+          raceId: sum.raceId,
+          artifactKind: sum.artifactKind,
+          title: sum.title,
+          ...(sum.roleLabel ? { roleLabel: sum.roleLabel } : {}),
+          text: '',
+        };
+      }
+      const dot = sum.fileName.lastIndexOf('.');
+      return {
+        id: sum.id,
+        path: sum.path,
+        fileName: sum.fileName,
+        ext: dot > 0 ? sum.fileName.slice(dot + 1) : '',
+        startLine: sum.startLine,
+        endLine: sum.endLine,
+        text: '',
+      };
+    });
+  }, [effectiveSelections, msg.selectionSummaries]);
   const loadDeferredBody = async (): Promise<{ text?: string; selections?: ChatSelection[] } | null> => {
     const fetchFn = window.cyberslots?.sessionMessageBodyGet;
-    if (typeof fetchFn !== 'function') return null;
+    if (typeof fetchFn !== 'function') {
+      setBodyLoadError(true);
+      return null;
+    }
+    const targetScope = bodyScopeKey;
     setLoadingBody(true);
+    setBodyLoadError(false);
     try {
       const res = await fetchFn(sessionId, msg.id);
-      if (!res) return null;
+      if (activeBodyScopeRef.current !== targetScope) return null;
+      if (!res) {
+        setBodyLoadError(true);
+        return null;
+      }
       const next = {
-        msgId: msg.id,
+        scopeKey: targetScope,
         ...(res.body.text !== undefined ? { text: res.body.text } : {}),
         ...(res.body.selections ? { selections: res.body.selections } : {}),
       };
       setHydratedBody(next);
       return next;
     } catch {
+      if (activeBodyScopeRef.current === targetScope) setBodyLoadError(true);
       return null;
     } finally {
-      setLoadingBody(false);
+      if (activeBodyScopeRef.current === targetScope) setLoadingBody(false);
     }
+  };
+  const openInlineSelection = (sel: ChatSelection): void => {
+    if (effectiveSelections?.length || !hasDeferredSelections) {
+      setViewing({ list: [sel], index: 0 });
+      return;
+    }
+    void loadDeferredBody().then((res) => {
+      if (!res?.selections?.length) return;
+      const idx = res.selections.findIndex((item) => item.id === sel.id);
+      setViewing({ list: res.selections, index: idx >= 0 ? idx : 0 });
+    });
   };
   const [textExpanded, setTextExpanded] = useState(false);
   const [textFit, setTextFit] = useState<'unknown' | 'overflow' | 'fit'>('unknown');
@@ -625,8 +703,8 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
             text={effectiveText}
             bottomMarginClass={!msg.webDebugCard && !!effectiveText.trim() ? 'mb-1.5' : ''}
           />
-          {/* 外置大选区轻量占位胶囊：点击按需无损拉取完整 selections 并打开详情弹窗 */}
-          {hasDeferredSelections && !effectiveSelections?.length && (
+          {/* 外置大选区轻量占位胶囊（无 selectionSummaries 或纯选区无正文时展示）：点击按需无损拉取完整 selections */}
+          {hasDeferredSelections && !effectiveSelections?.length && (!chipMarkerSelections?.length || !effectiveText.trim()) && (
             <div className={effectiveText.trim() ? 'mb-1.5' : ''}>
               <button
                 type="button"
@@ -656,6 +734,9 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
               <span>{loadingBody ? t('loading') : (msg.pinLabel ? `${msg.pinLabel} · ${t('expand')}` : t('expand'))}</span>
             </button>
           )}
+          {bodyLoadError && (
+            <div className="mb-1 text-[11px] text-err">{t('readFailed')}</div>
+          )}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览）；纯卡片提问不占空行 */}
           {!msg.webDebugCard && !!effectiveText && (
             <>
@@ -665,7 +746,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
               className="overflow-hidden"
               style={textExpanded || !clamped ? undefined : { maxHeight: clampPx }}
             >
-              {renderUserTextWithChips(effectiveText, msg.attachments, effectiveSelections, msg.sessionLinks, sessionId, t, (sel) => setViewing({ list: [sel], index: 0 }))}
+              {renderUserTextWithChips(effectiveText, msg.attachments, chipMarkerSelections, msg.sessionLinks, sessionId, t, openInlineSelection)}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />

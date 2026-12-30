@@ -27,6 +27,7 @@ export interface SessionPageStoreState {
   readonly pages: Record<string, SessionPageWindowState | undefined>;
   readonly historyIndexes: Record<string, MessageHistoryIndex | undefined>;
   setPage(sessionId: string, page: MessagePageResult): void;
+  setPageWindow(sessionId: string, pageWindow: SessionPageWindowState): void;
   noteEnvelopeMeta(
     sessionId: string,
     meta: { storeRev?: number; totalCount?: number; tailId?: string | null },
@@ -54,6 +55,12 @@ export const useSessionPageStore = create<SessionPageStoreState>((set) => ({
     };
     set((s) => ({
       pages: { ...s.pages, [sessionId]: nextPage },
+    }));
+  },
+
+  setPageWindow(sessionId, pageWindow) {
+    set((s) => ({
+      pages: { ...s.pages, [sessionId]: pageWindow },
     }));
   },
 
@@ -119,11 +126,17 @@ export function isPagedSessionWindow(sessionId: string): boolean {
   return Boolean(page && (page.startIndex > 0 || page.hasBefore || page.hasAfter));
 }
 
+/** 该会话当前是否正在查看历史页（`hasAfter === true`，非最新尾页）。 */
+export function isHistoricalPagedSessionWindow(sessionId: string): boolean {
+  return useSessionPageStore.getState().pages[sessionId]?.hasAfter === true;
+}
+
 /**
  * 分页窗口下的 `turn.ended` 对账判定：
  *  - 当会话处于非尾页（`hasAfter === true`，用户在回看更早锚点）时，严禁被新回合强拉回尾部；
- *  - 当会话处于尾页且 `envelope.tailId` 与当前尾消息 id 不一致（或 `storeRev` 回退/跃迁）时，
- *    返回 `'refresh-tail'` 刷新尾页而非全量水合；其余返回 `'ok'`。
+ *  - 当会话处于尾页且 `envelope.tailId` 与当前尾消息 id 不一致、或 `storeRev` 回退、或 `totalCount`
+ *    与局部窗口尾端（`startIndex + localMessages.length`）错位时，返回 `'refresh-tail'` 刷新尾页；
+ *  - 比较必须在 `noteEnvelopeMeta` 覆写 `pages[sessionId]` 之前完成。
  */
 export function reconcilePagedTurnEnd(
   sessionId: string,
@@ -135,10 +148,18 @@ export function reconcilePagedTurnEnd(
     return 'not-paged';
   }
   const viewingTail = !page.hasAfter;
+  const prevStoreRev = page.storeRev;
+  const prevStartIndex = page.startIndex;
   useSessionPageStore.getState().noteEnvelopeMeta(sessionId, meta);
   if (!viewingTail) return 'ok';
   const localTailId = localMessages.length > 0 ? localMessages[localMessages.length - 1]!.id : null;
   if (meta.tailId !== undefined && meta.tailId !== localTailId) {
+    return 'refresh-tail';
+  }
+  if (meta.storeRev !== undefined && prevStoreRev > 0 && meta.storeRev < prevStoreRev) {
+    return 'refresh-tail';
+  }
+  if (meta.totalCount !== undefined && prevStartIndex + localMessages.length !== meta.totalCount) {
     return 'refresh-tail';
   }
   return 'ok';

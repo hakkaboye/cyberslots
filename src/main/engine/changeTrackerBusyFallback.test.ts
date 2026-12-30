@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { LastGoodDiffCache } from './changeTrackerBusyFallback';
 import type { DetailedDiffEntry, DiffEntry } from './changeTrackerTypes';
-import { ShadowGit } from './shadowGit';
 
 function makeShadowStub(initiallyLocked: boolean) {
   let locked = initiallyLocked;
@@ -40,21 +39,21 @@ describe('LastGoodDiffCache', () => {
     cache.recordDetailed(root, hash, ['a.ts'], detailed);
 
     // 未持锁：不得返回陈旧缓存
-    expect(cache.getPlainIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])).toBeUndefined();
-    expect(cache.getDetailedIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])).toBeUndefined();
+    expect(cache.getPlainIfBusy(shadow, root, hash, ['a.ts'])).toBeUndefined();
+    expect(cache.getDetailedIfBusy(shadow, root, hash, ['a.ts'])).toBeUndefined();
 
     // 持锁忙态：立即命中最近好值
     shadow.setLocked(true);
-    expect(cache.getPlainIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])?.get('a.ts')?.adds).toBe(3);
-    expect(cache.getDetailedIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])?.get('a.ts')?.newHash).toBe(
+    expect(cache.getPlainIfBusy(shadow, root, hash, ['a.ts'])?.get('a.ts')?.adds).toBe(3);
+    expect(cache.getDetailedIfBusy(shadow, root, hash, ['a.ts'])?.get('a.ts')?.newHash).toBe(
       '2'.repeat(40),
     );
 
     // 局部清理仅作废指定根
     cache.clearForRoots(['/tmp/other-repo']);
-    expect(cache.getPlainIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])).toBeDefined();
+    expect(cache.getPlainIfBusy(shadow, root, hash, ['a.ts'])).toBeDefined();
     cache.clearForRoots([root]);
-    expect(cache.getPlainIfBusy(shadow as unknown as ShadowGit, root, hash, ['a.ts'])).toBeUndefined();
+    expect(cache.getPlainIfBusy(shadow, root, hash, ['a.ts'])).toBeUndefined();
   });
 
   it('scheduleUnlockConvergence 按 (repo, session) 单飞挂接并在解锁后触发一次收敛推送', async () => {
@@ -62,8 +61,8 @@ describe('LastGoodDiffCache', () => {
     const shadow = makeShadowStub(true);
     const notify = vi.fn();
 
-    cache.scheduleUnlockConvergence(shadow as unknown as ShadowGit, '/tmp/repo-conv', 's1', notify);
-    cache.scheduleUnlockConvergence(shadow as unknown as ShadowGit, '/tmp/repo-conv', 's1', notify);
+    cache.scheduleUnlockConvergence(shadow, '/tmp/repo-conv', 's1', notify);
+    cache.scheduleUnlockConvergence(shadow, '/tmp/repo-conv', 's1', notify);
     expect(shadow.whenRepoUnlocked).toHaveBeenCalledTimes(1);
     expect(notify).not.toHaveBeenCalled();
 
