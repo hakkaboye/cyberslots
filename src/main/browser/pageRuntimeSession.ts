@@ -101,6 +101,8 @@ export class PageRuntimeSession {
   lastSnapshotBoxes?: Map<number, SnapshotBoxEntry>;
   /** 本 renderer 活会话已安装的 CDP initScript 标识映射（scriptKey -> CDP identifier）。 */
   initScriptCdpIds?: Map<string, string>;
+  /** 本页通过 `evaluate_script({ initScriptAction })` 登记的托管脚本 id → CDP identifier。 */
+  managedInitScriptCdpIds?: Map<string, string>;
 
   // ---- 交互与仿真（2；原 pageViewports 退场并入 emulation.viewport） ----
   pendingDialog?: PendingDialogEntry;

@@ -19,6 +19,7 @@ import type { Frame, Page } from "playwright-core";
 import { L } from "../i18n";
 import { sleep, withDeadline, withTimeout } from "../util/async";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+import { wrapTopLevelReturnScript } from "./evalWrap";
 
 export interface UnserializableEvalSentinel {
   __csEvalErr: "unserializable";
@@ -688,6 +689,8 @@ export function appendEvalSourceUrl(expr: string): string {
 export function buildUserEvalExpression(script: string): string {
   const trimmed = stripTrailingTriviaAndSemis(script);
   if (!looksLikeUninvokedFunctionLiteral(script)) {
+    const wrappedReturn = wrapTopLevelReturnScript(trimmed, wrapUnserializableReturnJs);
+    if (wrappedReturn) return wrappedReturn;
     // 直接返回 document.body / window 等属性链的普通表达式也必须经过哨兵；
     // 其他表达式与既有 IIFE 原样透传，避免扩大求值语义重写。
     if (!/^(?:window|document)(?:\.[A-Za-z_$][\w$]*)*$/.test(trimmed)) return script;

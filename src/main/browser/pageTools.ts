@@ -10,7 +10,13 @@
 import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 
 import { truncate } from "@shared/text";
-import { redactUrlForTool } from "../util/urlRedact";
+import {
+  httpsOriginOf,
+  type AgentCertificateError,
+  type AgentCertificateTrustResult,
+  type AgentTabIdentity,
+} from "../util/certificateTrust";
+import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import { BUDGET } from "./budget";
 import { formatPageTargetTag } from "./actionTargetEcho";
 import {
@@ -131,6 +137,18 @@ export interface PageToolHost {
     },
   ): void;
   syncSessionMocksToPage?(ref: SessionBucket, page: Page): Promise<void> | void;
+  syncSessionInitScriptsToPage?(ref: SessionBucket, page: Page): Promise<void> | void;
+  certificateError?(
+    sessionId: string,
+    origin: string,
+    identity: AgentTabIdentity,
+  ): Promise<AgentCertificateError | undefined> | AgentCertificateError | undefined;
+  trustCertificate?(
+    sessionId: string,
+    origin: string,
+    fingerprint: string,
+    identity: AgentTabIdentity,
+  ): Promise<AgentCertificateTrustResult> | AgentCertificateTrustResult;
   setPageViewport?(
     sessionId: string,
     ref: SessionBucket,
@@ -402,6 +420,19 @@ export async function runNewPage(
       true,
     );
   }
+  if (typeof args.certificateFingerprint === "string" && args.certificateFingerprint.trim()) {
+    return textResult(
+      JSON.stringify({
+        ok: false,
+        errorCode: "CAPABILITY_UNSUPPORTED",
+        error: L(
+          "new_page 的 certificateFingerprint 仅内置浏览器模式支持单页签临时信任",
+          "new_page certificateFingerprint per-tab trust is only supported in built-in browser mode",
+        ),
+      }),
+      true,
+    );
+  }
   if (ref.creatingInitialPage) await ref.creatingInitialPage.catch(() => undefined);
   // 等建页期间会话可能已被回收：副作用（关旧页/建新页/导航）前一律复核。
   if (!guard.alive(ref)) return staleResult();
@@ -487,6 +518,7 @@ export async function runNewPage(
     await np.bringToFront().catch(() => undefined);
   }
   await host.syncSessionMocksToPage?.(ref, np);
+  await host.syncSessionInitScriptsToPage?.(ref, np);
   const initScript =
     typeof args.initScript === "string" && args.initScript.trim() ? args.initScript : undefined;
   const persistInitScript = args.persistInitScript === true;
@@ -655,6 +687,7 @@ async function runBuiltinNewPage(
   }
   host.setBuiltinActionPage(sessionId, ref, page);
   await host.syncSessionMocksToPage?.(ref, page);
+  await host.syncSessionInitScriptsToPage?.(ref, page);
   const createdMeta = ref.builtinPageMeta.get(page);
   if (args.keepAlive === true && createdMeta) {
     (ref.keepAliveTabs ??= new Set()).add(`${createdMeta.epoch}:${createdMeta.tabId}`);
@@ -749,16 +782,118 @@ async function runBuiltinNewPage(
     }
     return undefined;
   };
-  const builtinNavErr = initScript && host.getPageCdp
-    ? await withNavEnhancements(
-        (r, p) => host.getPageCdp!(r, p),
-        pagePs,
-        page,
-        { initScript, persistInitScript, tagSourceUrl: true },
-        runBuiltinInitNav,
-      )
-    : await runBuiltinInitNav();
-  if (builtinNavErr) return builtinNavErr;
+  const certFp =
+    typeof args.certificateFingerprint === "string" && args.certificateFingerprint.trim()
+      ? args.certificateFingerprint.trim()
+      : undefined;
+  const certOrigin = url ? httpsOriginOf(url) : "";
+  const abortCreatedOnCertFailure = async (): Promise<void> => {
+    host.clearBuiltinActionBinding(ref);
+    ref.deletePageSession(page);
+    await closeCreated();
+  };
+  const runNavWithOptionalInit = () =>
+    initScript && host.getPageCdp
+      ? withNavEnhancements(
+          (r, p) => host.getPageCdp!(r, p),
+          pagePs,
+          page,
+          { initScript, persistInitScript, tagSourceUrl: true },
+          runBuiltinInitNav,
+        )
+      : runBuiltinInitNav();
+
+  let builtinNavErr: PageToolResult | undefined;
+  if (certFp && url) {
+    let firstFailed = false;
+    try {
+      builtinNavErr = await runNavWithOptionalInit();
+      firstFailed = Boolean(builtinNavErr?.isError);
+    } catch (firstErr) {
+      if (firstErr instanceof Error && firstErr.name === "AbortError") {
+        await abortCreatedOnCertFailure();
+        throw firstErr;
+      }
+      firstFailed = true;
+    }
+    if (firstFailed) {
+      const liveMeta = ref.builtinPageMeta.get(page);
+      const identity: AgentTabIdentity | undefined = liveMeta
+        ? { epoch: liveMeta.epoch, tabId: liveMeta.tabId }
+        : undefined;
+      const trusted =
+        host.trustCertificate && identity && certOrigin
+          ? await host.trustCertificate(sessionId, certOrigin, certFp, identity)
+          : { ok: false as const, reason: "not-found" as const };
+      if (!trusted.ok) {
+        await abortCreatedOnCertFailure();
+        return textResult(
+          JSON.stringify({
+            ok: false,
+            errorCode:
+              trusted.reason === "fingerprint-mismatch"
+                ? "CERTIFICATE_FINGERPRINT_MISMATCH"
+                : "CERTIFICATE_ERROR_NOT_FOUND",
+            origin: certOrigin,
+            hint: L(
+              "目标自签站点证书指纹与传入 certificateFingerprint 不一致或未产生证书错误，已自动关闭新建标签页",
+              "Target self-signed certificate fingerprint did not match or no certificate error occurred; newly created tab was closed",
+            ),
+          }),
+          true,
+        );
+      }
+      try {
+        builtinNavErr = await runNavWithOptionalInit();
+      } catch (retryErr) {
+        await abortCreatedOnCertFailure();
+        throw retryErr;
+      }
+      if (builtinNavErr?.isError) {
+        await abortCreatedOnCertFailure();
+        return builtinNavErr;
+      }
+    }
+  } else {
+    builtinNavErr = await runNavWithOptionalInit();
+  }
+  if (builtinNavErr) {
+    if (!certFp && certOrigin && host.certificateError && builtinNavErr.isError) {
+      const liveMeta = ref.builtinPageMeta.get(page);
+      const identity: AgentTabIdentity | undefined = liveMeta
+        ? { epoch: liveMeta.epoch, tabId: liveMeta.tabId }
+        : undefined;
+      const cert = identity ? await host.certificateError(sessionId, certOrigin, identity) : undefined;
+      const first = builtinNavErr.content[0];
+      if (cert && first?.type === "text") {
+        try {
+          const parsed = JSON.parse(first.text) as Record<string, unknown>;
+          if (parsed && parsed.errorCode === "DEGRADED_PAGE") {
+            return textResult(
+              JSON.stringify({
+                ...parsed,
+                certificate: {
+                  origin: cert.origin,
+                  host: cert.host,
+                  fingerprint: cert.fingerprint,
+                  error: maskSensitiveInlineText(redactTextUrls(cert.error, "full")),
+                  retryUrl: redactUrlForTool(cert.retryUrl),
+                },
+                trustCertificateHint: L(
+                  "如确认这是你的自签开发站点，可传 certificateFingerprint=certificate.fingerprint 重试 new_page 或 navigate_page（逐次审批、仅当前页签生效）",
+                  "If this is your self-signed dev site, retry new_page or navigate_page with certificateFingerprint=certificate.fingerprint (per-call approval, tab-scoped)",
+                ),
+              }),
+              true,
+            );
+          }
+        } catch {
+          /* ignore non-JSON */
+        }
+      }
+    }
+    return builtinNavErr;
+  }
   await host.refreshPageInfo(pagePs, page);
   if (!guard.alive(ref)) {
     await closeCreated();

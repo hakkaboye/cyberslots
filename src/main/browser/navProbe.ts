@@ -6,6 +6,8 @@
  * BrowserService.ts 的字节棘轮不涨（P0-5 上传接线的预算来源）。
  */
 
+import { createHash } from "node:crypto";
+
 import type { CDPSession, Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
@@ -61,9 +63,50 @@ export function toPlaywrightWaitUntil(waitUntil: NavWaitUntil | undefined): Play
 
 export interface NavLifecycleOptions {
   onNetworkQuiet?: (res: NetworkQuietResult) => void;
+  onMainResponseHeaders?: (headers: Record<string, string>) => void;
   signal?: AbortSignal;
   networkQuietMs?: number;
   networkQuietTimeoutMs?: number;
+}
+
+const MAIN_DOC_HEADER_WHITELIST = ["content-type", "cache-control", "last-modified"] as const;
+
+/** 主文档响应头严格白名单提取（绝不透出 Set-Cookie/Authorization/自定义头；etag 仅输出 12 位短哈希）。 */
+export function extractSafeMainDocHeaders(
+  rawHeaders: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!rawHeaders || typeof rawHeaders !== "object") return undefined;
+  const lowerMap = new Map<string, string>();
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v === "string") lowerMap.set(k.toLowerCase(), v);
+  }
+  const out: Record<string, string> = {};
+  for (const name of MAIN_DOC_HEADER_WHITELIST) {
+    const val = lowerMap.get(name);
+    if (val && val.trim()) {
+      out[name] = val.replace(/[\r\n]+/g, " ").trim().slice(0, 120);
+    }
+  }
+  const rawEtag = lowerMap.get("etag");
+  if (rawEtag && rawEtag.trim()) {
+    out.etagHash = createHash("sha256").update(rawEtag.trim()).digest("hex").slice(0, 12);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function captureResponseHeaders(
+  response: unknown,
+  cb: ((headers: Record<string, string>) => void) | undefined,
+): void {
+  if (!cb || !response || typeof response !== "object") return;
+  const getter = (response as { headers?: () => Record<string, string> }).headers;
+  if (typeof getter !== "function") return;
+  try {
+    const safe = extractSafeMainDocHeaders(getter.call(response));
+    if (safe) cb(safe);
+  } catch {
+    /* ignore */
+  }
 }
 
 /** 允许 http(s)、about:blank 与不透明源 data:text/html（拒绝 file:/javascript: 等高危协议）。 */
@@ -219,7 +262,10 @@ export async function gotoResolvingLostLifecycle(
         break;
       }
     }
-    if (!earlyArrived) await gotoPromise;
+    if (!earlyArrived) {
+      const response = await gotoPromise;
+      captureResponseHeaders(response, opts?.onMainResponseHeaders);
+    }
   } catch (err) {
     quietTracker?.dispose();
     throw err;
@@ -290,7 +336,10 @@ export async function reloadResolvingLostLifecycle(
         break;
       }
     }
-    if (!earlyArrived) await reloadPromise;
+    if (!earlyArrived) {
+      const response = await reloadPromise;
+      captureResponseHeaders(response, opts?.onMainResponseHeaders);
+    }
   } catch (err) {
     quietTracker?.dispose();
     throw err;
@@ -690,10 +739,15 @@ export async function runNavOrReloadAction(
   const marker = params.initScript ? nextNavInitMarker() : undefined;
   let recoveredFromErrorPage = false;
   let networkQuietResult: NetworkQuietResult | undefined;
-  const lifecycleOpts: NavLifecycleOptions | undefined =
-    effectiveWaitUntil === "network-quiet"
+  let mainDocHeaders: Record<string, string> | undefined;
+  const lifecycleOpts: NavLifecycleOptions = {
+    ...(effectiveWaitUntil === "network-quiet"
       ? { onNetworkQuiet: (r) => { networkQuietResult = r; } }
-      : undefined;
+      : {}),
+    onMainResponseHeaders: (hdrs) => {
+      mainDocHeaders = hdrs;
+    },
+  };
   try {
     await h.scopedRun(() =>
       h.withEnhancements(marker, async () => {
@@ -832,15 +886,16 @@ export async function runNavOrReloadAction(
       ? L(` [replacedPrevious=${cutText(previousUrl, 80)}]`, ` [replacedPrevious=${cutText(previousUrl, 80)}]`)
       : "";
   const quietNote = formatNetworkQuietNotice(networkQuietResult);
+  const headersNote = mainDocHeaders ? ` [headers=${JSON.stringify(mainDocHeaders)}]` : "";
   const confirmBody =
     params.kind === "reload"
       ? L(
-          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${quietNote}`,
-          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${quietNote}`,
+          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${headersNote}${quietNote}`,
+          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${headersNote}${quietNote}`,
         )
       : L(
-          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${quietNote}`,
-          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${quietNote}`,
+          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
+          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${headersNote}${quietNote}`,
         );
   return textResult(
     actionConfirmationText(confirmBody, h.outcomeSuffix(), BUDGET.confirmMaxChars),

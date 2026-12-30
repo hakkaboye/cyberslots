@@ -36,8 +36,10 @@ import {
   admitSavePathAsync,
   cleanupSessionUploads,
   cleanupStagedUpload,
+  reserveIsolatedOutputPath,
   saveDeniedText,
   stageUploadFile,
+  type ReservedIsolatedPath,
   type SavePathDeps,
 } from "./artifactBroker";
 import { INIT_SCRIPT_MAX_BYTES } from "./budget";
@@ -378,6 +380,7 @@ export class ToolPipeline {
     let pendingSaveAdmit:
       | { rawPath: string; deps: SavePathDeps; isolatedRoot: string }
       | undefined;
+    let saveReservation: ReservedIsolatedPath | undefined;
     let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
     let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
     let stagedUploadDir: string | undefined;
@@ -540,6 +543,70 @@ export class ToolPipeline {
       saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
       pendingSaveAdmit = {
         rawPath: args.responseFilePath,
+        deps: admitDeps,
+        isolatedRoot: sessionPayloadDir,
+      };
+    } else if (def.name === "evaluate_script" && args.saveToFile === true) {
+      const sessionPayloadDir = h.payloadDir(sessionId);
+      const admitDeps: SavePathDeps = {
+        roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
+        guardRules: h.settings.get().fsGuard,
+      };
+      saveReservation = reserveIsolatedOutputPath(
+        sessionId,
+        "eval-result",
+        "txt",
+        sessionPayloadDir,
+      );
+      try {
+        uploadRealPath = saveReservation.path;
+        saveTarget = await buildSaveTarget(saveReservation.path, sessionPayloadDir);
+        pendingSaveAdmit = {
+          rawPath: saveReservation.path,
+          deps: admitDeps,
+          isolatedRoot: sessionPayloadDir,
+        };
+      } catch (err) {
+        saveReservation.release();
+        saveReservation = undefined;
+        throw err;
+      }
+    } else if (
+      def.name === "evaluate_script" &&
+      typeof args.saveToFile === "string" &&
+      args.saveToFile.trim()
+    ) {
+      const sessionPayloadDir = h.payloadDir(sessionId);
+      const admitDeps: SavePathDeps = {
+        roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
+        guardRules: h.settings.get().fsGuard,
+      };
+      const verdict = await admitSavePathAsync(args.saveToFile, admitDeps);
+      if (!verdict.ok) {
+        log.warn("browser", "save path denied", {
+          tool: def.name,
+          sessionId,
+          reason: verdict.reason,
+          pathChars: args.saveToFile.length,
+        });
+        h.recordAction(
+          def,
+          L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`),
+          0,
+          false,
+          undefined,
+          sessionId,
+          false,
+          args,
+        );
+        return BrowserToolResponse.text(saveDeniedText(verdict.reason), true)
+          .skipEnvProbe()
+          .finalize();
+      }
+      uploadRealPath = verdict.realPath;
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+      pendingSaveAdmit = {
+        rawPath: args.saveToFile,
         deps: admitDeps,
         isolatedRoot: sessionPayloadDir,
       };
@@ -1338,6 +1405,7 @@ export class ToolPipeline {
           })
         : result;
     } finally {
+      saveReservation?.release();
       await cleanupPendingStagedUpload();
       sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);
       externalSignal?.removeEventListener("abort", onCallAbort);

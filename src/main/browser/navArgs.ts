@@ -97,6 +97,13 @@ export function validateNavigatePageArgs(args: Record<string, unknown>): string 
   }
   return firstValidationError(
     validateWaitUntil("navigate_page", args.waitUntil),
+    optionalEnumArg("navigate_page", "routeMode", args.routeMode, ["document", "spa"]),
+    args.routeMode === "spa" && hasHtml
+      ? L("routeMode='spa' 不能与 html 同时使用", "routeMode='spa' cannot be combined with html")
+      : undefined,
+    args.routeMode === "spa" && (args.ignoreCache === true || args.certificateFingerprint !== undefined)
+      ? L("routeMode='spa' 不支持 ignoreCache 或 certificateFingerprint", "routeMode='spa' does not support ignoreCache or certificateFingerprint")
+      : undefined,
     optionalBooleanArg("navigate_page", "ignoreCache", args.ignoreCache),
     validateInitScriptCombo("navigate_page", args),
   );
@@ -131,6 +138,24 @@ export function validateNewPageArgs(args: Record<string, unknown>): string | und
       "new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html",
       "new_page url only allows http(s), about:blank, or data:text/html",
     );
+  }
+  if (args.certificateFingerprint !== undefined) {
+    if (
+      typeof args.certificateFingerprint !== "string" ||
+      !args.certificateFingerprint.trim() ||
+      args.certificateFingerprint.length > 512
+    ) {
+      return L(
+        "certificateFingerprint 需为非空且不超过 512 字符的字符串",
+        "certificateFingerprint must be a non-empty string of at most 512 characters",
+      );
+    }
+    if (!/^https:\/\//i.test(url)) {
+      return L(
+        "certificateFingerprint 仅可用于 https 导航",
+        "certificateFingerprint is only allowed for https navigation",
+      );
+    }
   }
   const err = firstValidationError(
     validateStaticHtml("new_page", args.html),

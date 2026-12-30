@@ -20,6 +20,7 @@ import type { CDPSession, ElementHandle, Frame, Page } from "playwright-core";
 
 import { L, truncateMain } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
+import { redactUrlForTool } from "../util/urlRedact";
 import {
   SELECTOR_POINT_PROBE_FN,
   fillBrowserSelector,
@@ -29,6 +30,7 @@ import {
 } from "./browserDomTools";
 import { BUDGET, INIT_SCRIPT_MAX_BYTES } from "./budget";
 export { INIT_SCRIPT_MAX_BYTES };
+import type { FillOptions } from "./fillTrusted";
 import {
   dispatchTargetClick,
   type MouseButton,
@@ -126,6 +128,20 @@ function matchFrameFallback(current: Frame, allFrames: Frame[], token: string): 
   return candidates.find((f) => f.name?.() === token || f.url().includes(token));
 }
 
+function formatAvailableFramesSummary(page: Page): string {
+  const frames = pageFrames(page);
+  const main = typeof page.mainFrame === "function" ? page.mainFrame() : undefined;
+  const items: string[] = [];
+  for (let i = 0; i < frames.length && items.length < 15; i++) {
+    const f = frames[i]!;
+    const role = f === main ? "main" : `child#${i}`;
+    const name = typeof f.name === "function" && f.name() ? ` name=${JSON.stringify(f.name())}` : "";
+    const url = typeof f.url === "function" ? redactUrlForTool(f.url()) : "";
+    items.push(`[${i}] ${role}${name} url=${url}`);
+  }
+  return items.length > 0 ? items.join("; ") : "(none)";
+}
+
 /** 沿显式 iframe 选择器链逐层定位目标子帧。 */
 export async function resolveChainFrame(page: Page, chain: readonly string[]): Promise<Frame> {
   let current: Frame = page.mainFrame();
@@ -144,7 +160,13 @@ export async function resolveChainFrame(page: Page, chain: readonly string[]): P
     }
     if (!next) next = matchFrameFallback(current, allFrames, frameSel) ?? null;
     if (!next) {
-      throw new Error(L(`未找到匹配的 iframe：${frameSel}`, `Matching iframe not found: ${frameSel}`));
+      const available = formatAvailableFramesSummary(page);
+      throw new Error(
+        L(
+          `未找到匹配的 iframe：${frameSel}；当前可用 frames：${available}`,
+          `Matching iframe not found: ${frameSel}; available frames: ${available}`,
+        ),
+      );
     }
     current = next;
   }
@@ -267,13 +289,13 @@ export function fillInFrames(
   page: Page,
   selector: string,
   value: string,
-  mainFill: (page: Page, sel: string, val: string, opts?: { trusted?: boolean }) => Promise<string | undefined> = (
+  mainFill: (page: Page, sel: string, val: string, opts?: FillOptions) => Promise<string | undefined> = (
     p,
     s,
     v,
     o,
   ) => fillBrowserSelector(p, s, v, o),
-  opts?: { trusted?: boolean },
+  opts?: FillOptions,
 ): Promise<string | undefined> {
   const parts = splitFrameSelector(selector);
   if (parts.length === 1 && pageFrames(page).length <= 1) {
@@ -286,8 +308,8 @@ async function fillInFramesMulti(
   page: Page,
   selector: string,
   value: string,
-  mainFill: (page: Page, sel: string, val: string, opts?: { trusted?: boolean }) => Promise<string | undefined>,
-  opts?: { trusted?: boolean },
+  mainFill: (page: Page, sel: string, val: string, opts?: FillOptions) => Promise<string | undefined>,
+  opts?: FillOptions,
 ): Promise<string | undefined> {
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
   if (!frame) return mainFill(page, leafSelector, value, opts);

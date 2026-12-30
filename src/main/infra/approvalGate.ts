@@ -138,7 +138,10 @@ function standaloneHasSavePathArg(def: BrowserGateToolLike, args: Record<string,
   if (def.name === 'get_network' && typeof args.responseFilePath === 'string' && args.responseFilePath.trim().length > 0) {
     return true;
   }
-  if (def.name === 'evaluate_script' && typeof args.saveToFile === 'string' && args.saveToFile.trim().length > 0) {
+  if (
+    def.name === 'evaluate_script' &&
+    (args.saveToFile === true || (typeof args.saveToFile === 'string' && args.saveToFile.trim().length > 0))
+  ) {
     return true;
   }
   return false;

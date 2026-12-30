@@ -15,6 +15,50 @@ import { invokePageFn, waitForPagePredicate } from "./pageEval";
 
 export interface FillOptions {
   trusted?: boolean;
+  dropdownWaitMs?: number;
+}
+
+export const DEFAULT_DROPDOWN_WAIT_MS = 1_500;
+export const MIN_DROPDOWN_WAIT_MS = 100;
+export const MAX_DROPDOWN_WAIT_MS = 15_000;
+
+export function clampDropdownWaitMs(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_DROPDOWN_WAIT_MS;
+  return Math.max(MIN_DROPDOWN_WAIT_MS, Math.min(MAX_DROPDOWN_WAIT_MS, Math.round(raw)));
+}
+
+/** 统一从 `fill` / `fill_form` 入参提取 `FillOptions`（保持 runner 零分支膨胀）。 */
+export function extractFillOptions(
+  args: Record<string, unknown>,
+  field?: Record<string, unknown>,
+): FillOptions | undefined {
+  const trusted =
+    typeof field?.trusted === "boolean"
+      ? field.trusted
+      : typeof args.trusted === "boolean"
+        ? args.trusted
+        : undefined;
+  const dropdownWaitMs =
+    typeof field?.dropdownWaitMs === "number"
+      ? field.dropdownWaitMs
+      : typeof args.dropdownWaitMs === "number"
+        ? args.dropdownWaitMs
+        : undefined;
+  if (trusted === undefined && dropdownWaitMs === undefined) return undefined;
+  return {
+    ...(trusted !== undefined ? { trusted } : {}),
+    ...(dropdownWaitMs !== undefined ? { dropdownWaitMs } : {}),
+  };
+}
+
+/** 判定页面对象是否支持真实键鼠输入通道（缺 `mouse.click` 或 `keyboard.insertText/press` 的轻量桩返回 false）。 */
+export function hasRealInputChannel(page: Page | undefined): boolean {
+  return Boolean(
+    page &&
+      typeof page.mouse?.click === "function" &&
+      typeof page.keyboard?.press === "function" &&
+      typeof page.keyboard?.insertText === "function",
+  );
 }
 
 export interface SpecialFillProbe {
@@ -27,10 +71,17 @@ export interface SpecialFillProbe {
   crossOriginFrame?: boolean;
   wantChecked?: boolean;
   currentChecked?: boolean;
+  /** 目标是否为可编辑 combobox（如 `<input role="combobox">` / `contenteditable` combobox）。 */
+  combobox?: boolean;
+  /** 目标是否为 `contenteditable` 元素。 */
+  contentEditable?: boolean;
 }
 
 export interface SpecialFillExecutionOptions {
   localPoint?: { x: number; y: number };
+  dropdownWaitMs?: number;
+  /** `true` = 显式 `trusted: true`（失败即报错）；`false` = 默认真实通道（未验证时允许调用方安全回退原生 setter）。 */
+  strictTrusted?: boolean;
 }
 
 const CUSTOM_OPTION_SELECTOR =
@@ -391,11 +442,14 @@ const VERIFY_POINT_CONTROL_FN = `function(pt, kind, expectedValue, wantChecked){
     return { kind: 'cs-fill-verify', applied: false, reason: 'not-focused' };
   }
   const focused = Boolean(active && (target === active || (target.contains && target.contains(active))));
-  const actualVal =
-    target.tagName === 'INPUT' || target.tagName === 'TEXTAREA'
-      ? String(target.value ?? '')
-      : String(target.textContent ?? '');
-  const exactMatch = actualVal === expectedValue;
+  const isTextInput = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA';
+  const normCe = (s) => String(s ?? '').replace(/\\u00a0/g, ' ').replace(/\\r?\\n$/, '');
+  const actualVal = isTextInput
+    ? String(target.value ?? '')
+    : String(typeof target.innerText === 'string' && target.innerText.length > 0 ? target.innerText : (target.textContent ?? ''));
+  const exactMatch = isTextInput
+    ? actualVal === expectedValue
+    : actualVal === expectedValue || normCe(actualVal) === normCe(expectedValue);
   return {
     kind: 'cs-fill-verify',
     applied: Boolean(focused && exactMatch),
@@ -428,6 +482,7 @@ export async function trySelectCustomDropdown(
   };
   let filterRefreshTimedOut = false;
   let filterApplied = false;
+  const waitBudgetMs = clampDropdownWaitMs(options.dropdownWaitMs);
   if (typeof waitTarget.evaluate === "function") {
     const filter = (await invokePageFn<{
       kind?: string;
@@ -460,7 +515,7 @@ export async function trySelectCustomDropdown(
         waitTarget,
         PREDICATE_CANDIDATES_REFRESHED,
         [CUSTOM_OPTION_SELECTOR, localTriggerPoint, filter.candidateSignature ?? ""],
-        { timeout: 1_500 },
+        { timeout: waitBudgetMs },
       ).catch(() => {
         filterRefreshTimedOut = true;
       });
@@ -469,7 +524,7 @@ export async function trySelectCustomDropdown(
         waitTarget,
         PREDICATE_OPTION_READY,
         [CUSTOM_OPTION_SELECTOR, value, localTriggerPoint],
-        { timeout: 1_500 },
+        { timeout: waitBudgetMs },
       ).catch(() => undefined);
     }
   }
@@ -694,13 +749,58 @@ export async function runTrustedTextFill(
   return { ok: true };
 }
 
+/** 可编辑 combobox 输入后若受控 listbox 中出现精确匹配项，在 `dropdownWaitMs` 内自动点击确认。 */
+async function maybeSelectEditableComboboxOption(
+  page: Page,
+  topPoint: { x: number; y: number },
+  localPoint: { x: number; y: number },
+  value: string,
+  evalTarget: Page | Frame,
+  dropdownWaitMs?: number,
+): Promise<void> {
+  const waitTarget = evalTarget as unknown as Pick<Page, "evaluate"> & {
+    isClosed?: () => boolean;
+    isDetached?: () => boolean;
+  };
+  if (typeof waitTarget.evaluate !== "function") return;
+  const waitMs = Math.min(clampDropdownWaitMs(dropdownWaitMs), 4_000);
+  const ready = await waitForPagePredicate(
+    waitTarget,
+    PREDICATE_OPTION_READY,
+    [CUSTOM_OPTION_SELECTOR, value, localPoint],
+    { timeout: waitMs },
+  ).catch(() => false);
+  if (!ready) return;
+  const frameOffset = { x: topPoint.x - localPoint.x, y: topPoint.y - localPoint.y };
+  const probe = (await invokePageFn<{
+    kind?: string;
+    found?: boolean;
+    x?: number;
+    y?: number;
+    occluded?: boolean;
+  } | null>(
+    evalTarget,
+    PROBE_DROPDOWN_OPTION_FN,
+    CUSTOM_OPTION_SELECTOR,
+    value,
+    localPoint,
+    "",
+  ).catch(() => null));
+  if (probe?.kind === "cs-custom-select" && probe.found && !probe.occluded && typeof probe.x === "number" && typeof probe.y === "number") {
+    const ox = probe.x + frameOffset.x;
+    const oy = probe.y + frameOffset.y;
+    if (typeof page.mouse?.move === "function") await page.mouse.move(ox, oy);
+    await page.mouse.click(ox, oy);
+  }
+}
+
 export async function executeSpecialFillOutcome(
   page: Page,
   value: string,
   outcome: SpecialFillProbe,
   evalTarget: Page | Frame = page,
   options: SpecialFillExecutionOptions = {},
-): Promise<{ handled: boolean; error?: string }> {
+): Promise<{ handled: boolean; error?: string; fallbackSynthetic?: boolean }> {
   const reason = outcome.reason;
   if (reason !== "custom-select" && reason !== "trusted-text" && reason !== "trusted-toggle") {
     return { handled: false };
@@ -712,6 +812,7 @@ export async function executeSpecialFillOutcome(
     };
   }
   const pt = { x: outcome.x, y: outcome.y };
+  const strictTrusted = options.strictTrusted !== false;
   if (reason === "custom-select") {
     const res = await trySelectCustomDropdown(page, pt, value, evalTarget, options);
     if (!res.ok) return { handled: true, error: res.error };
@@ -728,8 +829,22 @@ export async function executeSpecialFillOutcome(
       evalTarget,
       options,
     );
-    return res.ok ? { handled: true } : { handled: true, error: res.error };
+    if (res.ok) return { handled: true };
+    return strictTrusted ? { handled: true, error: res.error } : { handled: false, fallbackSynthetic: true };
   }
   const res = await runTrustedTextFill(page, pt, value, "text", undefined, undefined, evalTarget, options);
-  return res.ok ? { handled: true } : { handled: true, error: res.error };
+  if (res.ok) {
+    if (outcome.combobox) {
+      await maybeSelectEditableComboboxOption(
+        page,
+        pt,
+        options.localPoint ?? pt,
+        value,
+        evalTarget,
+        options.dropdownWaitMs,
+      ).catch(() => undefined);
+    }
+    return { handled: true };
+  }
+  return strictTrusted ? { handled: true, error: res.error } : { handled: false, fallbackSynthetic: true };
 }

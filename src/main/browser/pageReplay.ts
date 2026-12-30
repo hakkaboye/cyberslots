@@ -13,6 +13,7 @@ import type { CDPSession, Page } from "playwright-core";
 
 import type { EmulationState } from "./emulateTool";
 import { L } from "../i18n";
+import { syncManagedSessionInitScriptsToPage } from "./initScriptManager";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { resolveEffectiveUnmatchedPolicy, type SessionBucket } from "./sessionBucket";
 
@@ -153,6 +154,10 @@ export async function replayPageRuntimeOnRebuild(
         L(`重放 initScript 失败：${errMsg(err)}`, `Failed to replay initScript: ${errMsg(err)}`),
       );
     }
+  }
+
+  if (opts.getPageCdp && bucket.managedInitScripts && bucket.managedInitScripts.size > 0) {
+    await syncManagedSessionInitScriptsToPage(bucket, page, opts.getPageCdp, ps.pageId).catch(() => undefined);
   }
 
   // ---- Stage 2: mocks（Prepare → installRuntime → CAS 校验 → Commit，零失败前提前变更） ----

@@ -1275,6 +1275,55 @@ export async function cleanupSameDirTempFile(handle: AllocatedSameDirTempFile): 
   await retryFsOp(() => rm(handle.tmpPath, { force: true })).catch(() => undefined);
 }
 
+export interface ReservedIsolatedPath {
+  readonly path: string;
+  readonly isolatedRoot: string;
+  release(): void;
+}
+
+const reservedIsolatedPaths = new Set<string>();
+
+/**
+ * 纯内存隔离落盘路径预留（Step 3.2 `evaluate_script({ saveToFile: true })`）：
+ * - 在审批前**绝不在磁盘创建 0 字节占位文件或目录**，确保锁内 `admitSavePathAsync` 与
+ *   `buildSaveTarget` 恒见 `exists === false`；
+ * - 调用方必须在 `finally` 调用 `release()`；仅在 `writeAtomic` 独占创建并原子发布成功后释放预留。
+ */
+export function reserveIsolatedOutputPath(
+  sessionId: string,
+  prefix: string,
+  ext: string,
+  baseDir?: string,
+): ReservedIsolatedPath {
+  const rawRoot = baseDir && baseDir.trim() ? baseDir : payloadDirOf(sessionId);
+  const isolatedRoot = realpathResolved(rawRoot);
+  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "_") || "artifact";
+  const safeExt = ext.replace(/[^A-Za-z0-9]/g, "") || "txt";
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let candidate = "";
+  for (let i = 0; i < 16; i++) {
+    const next = join(isolatedRoot, `${safePrefix}-${stamp}-${randomBytes(8).toString("hex")}.${safeExt}`);
+    if (!reservedIsolatedPaths.has(next)) {
+      candidate = next;
+      break;
+    }
+  }
+  if (!candidate) {
+    candidate = join(isolatedRoot, `${safePrefix}-${Date.now()}-${randomBytes(12).toString("hex")}.${safeExt}`);
+  }
+  reservedIsolatedPaths.add(candidate);
+  let released = false;
+  return {
+    path: candidate,
+    isolatedRoot,
+    release: () => {
+      if (released) return;
+      released = true;
+      reservedIsolatedPaths.delete(candidate);
+    },
+  };
+}
+
 /** 生成隔离目录内唯一的默认产物路径（替代全部 os.tmpdir() 兜底）。 */
 export async function allocateIsolatedOutputPath(
   sessionId: string,

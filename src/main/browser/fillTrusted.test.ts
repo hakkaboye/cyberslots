@@ -4,7 +4,13 @@ import type { CDPSession, Frame, Page } from "playwright-core";
 import { fillBrowserSelector, fillBrowserUid } from "./browserDomTools";
 import { FakePage } from "./__fixtures__/fakePage";
 import { createTestPageSession } from "./pageSessionTestHelpers";
-import { trySelectCustomDropdown } from "./fillTrusted";
+import {
+  clampDropdownWaitMs,
+  executeSpecialFillOutcome,
+  hasRealInputChannel,
+  runTrustedTextFill,
+  trySelectCustomDropdown,
+} from "./fillTrusted";
 
 type FakeEl = Record<string, any>;
 
@@ -305,5 +311,72 @@ describe("fillTrusted LOC-04/07", () => {
       expect(error, mode).toContain("CROSS_ORIGIN_FRAME_COORDINATES_UNAVAILABLE");
       expect(clickSpy, mode).not.toHaveBeenCalled();
     }
+  });
+
+  it("Step 3.2：支持 dropdownWaitMs 夹取、contenteditable 空白归一、editable combobox 自动选定与默认真实通道安全回退", async () => {
+    expect(clampDropdownWaitMs(undefined)).toBe(1_500);
+    expect(clampDropdownWaitMs(20)).toBe(100);
+    expect(clampDropdownWaitMs(99_999)).toBe(15_000);
+    expect(clampDropdownWaitMs(3_200)).toBe(3_200);
+
+    // contenteditable 末尾换行与 NBSP 归一验证通过
+    const ceEl = makeEl({
+      tagName: "DIV",
+      textContent: "Hello\u00a0World\n",
+      rect: { left: 10, top: 10, width: 120, height: 30 },
+      attrs: { contenteditable: "true" },
+    });
+    ceEl.isContentEditable = true;
+    ceEl.innerText = "Hello\u00a0World\n";
+    const doc: FakeEl = {
+      activeElement: null,
+      elementFromPoint: () => ceEl,
+    };
+    const mouse = {
+      move: vi.fn(async () => undefined),
+      click: vi.fn(async () => {
+        doc.activeElement = ceEl;
+      }),
+    };
+    const keyboard = {
+      press: vi.fn(async () => undefined),
+      insertText: vi.fn(async () => undefined),
+    };
+    const page = {
+      mouse,
+      keyboard,
+      evaluate: async (src: unknown) =>
+        new Function("document", "getComputedStyle", `return (${String(src)});`)(doc, () => ({
+          display: "block",
+          visibility: "visible",
+        })),
+    } as unknown as Page;
+    expect(hasRealInputChannel(page)).toBe(true);
+
+    const ceRes = await runTrustedTextFill(page, { x: 40, y: 20 }, "Hello World", "text");
+    expect(ceRes).toEqual({ ok: true });
+
+    // strictTrusted=false（默认真实通道）验证失败时标记 fallbackSynthetic；strictTrusted=true 仍 fail-closed
+    doc.activeElement = null;
+    mouse.click.mockImplementationOnce(async () => undefined);
+    const autoFallback = await executeSpecialFillOutcome(
+      page,
+      "Hello World",
+      { reason: "trusted-text", x: 40, y: 20 },
+      page,
+      { strictTrusted: false },
+    );
+    expect(autoFallback).toEqual({ handled: false, fallbackSynthetic: true });
+
+    mouse.click.mockImplementationOnce(async () => undefined);
+    const strictFail = await executeSpecialFillOutcome(
+      page,
+      "Hello World",
+      { reason: "trusted-text", x: 40, y: 20 },
+      page,
+      { strictTrusted: true },
+    );
+    expect(strictFail.handled).toBe(true);
+    expect(strictFail.error).toBeTruthy();
   });
 });

@@ -7,43 +7,103 @@
 
 import type { Page } from "playwright-core";
 
-import { optionalEnumArg } from "./argValidation";
+import { sleep } from "../util/async";
+import { optionalEnumArg, optionalIntRangeArg } from "./argValidation";
 import { L } from "../i18n";
 
 export type MouseButton = "left" | "right" | "middle";
 
 export const VALID_MOUSE_BUTTONS: readonly MouseButton[] = ["left", "right", "middle"];
+export const MAX_CLICK_REPEAT = 20;
+export const MAX_CLICK_INTERVAL_MS = 2_000;
+export const DEFAULT_CLICK_INTERVAL_MS = 50;
+export const MAX_CLICK_REPEAT_TOTAL_MS = 10_000;
 
 export interface NormalizedClickOptions {
   button: MouseButton;
   dblClick: boolean;
   clickCount: 1 | 2;
   force: boolean;
+  repeat: number;
+  intervalMs: number;
 }
 
 export function validateClickButtonArg(
   toolName: "click" | "click_at",
   args: Record<string, unknown>,
 ): string | undefined {
-  return optionalEnumArg(toolName, "button", args.button, VALID_MOUSE_BUTTONS);
+  const btnErr = optionalEnumArg(toolName, "button", args.button, VALID_MOUSE_BUTTONS);
+  if (btnErr) return btnErr;
+  if (toolName === "click") {
+    const repErr = optionalIntRangeArg("click", "repeat", args.repeat, 1, MAX_CLICK_REPEAT);
+    if (repErr) return repErr;
+    const intErr = optionalIntRangeArg("click", "intervalMs", args.intervalMs, 0, MAX_CLICK_INTERVAL_MS);
+    if (intErr) return intErr;
+    const rep = typeof args.repeat === "number" ? args.repeat : 1;
+    const iv = typeof args.intervalMs === "number" ? args.intervalMs : DEFAULT_CLICK_INTERVAL_MS;
+    if (rep > 1 && (rep - 1) * iv > MAX_CLICK_REPEAT_TOTAL_MS) {
+      return L(
+        `click 连续点击总等待时间不能超过 ${MAX_CLICK_REPEAT_TOTAL_MS}ms（(repeat-1)*intervalMs）`,
+        `click total repeat delay ((repeat-1)*intervalMs) must not exceed ${MAX_CLICK_REPEAT_TOTAL_MS}ms`,
+      );
+    }
+  }
+  return undefined;
 }
 
 export function normalizeClickOptions(opts?: {
   button?: unknown;
   dblClick?: unknown;
   force?: unknown;
+  repeat?: unknown;
+  intervalMs?: unknown;
 }): NormalizedClickOptions {
   const rawBtn = opts?.button;
   const button: MouseButton =
     rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left";
   const dblClick = opts?.dblClick === true;
   const force = opts?.force === true;
+  const repeat =
+    typeof opts?.repeat === "number" && Number.isInteger(opts.repeat) && opts.repeat >= 1
+      ? Math.min(MAX_CLICK_REPEAT, opts.repeat)
+      : 1;
+  const intervalMs =
+    typeof opts?.intervalMs === "number" && Number.isInteger(opts.intervalMs) && opts.intervalMs >= 0
+      ? Math.min(MAX_CLICK_INTERVAL_MS, opts.intervalMs)
+      : DEFAULT_CLICK_INTERVAL_MS;
   return {
     button,
     dblClick,
     clickCount: dblClick ? 2 : 1,
     force,
+    repeat,
+    intervalMs,
   };
+}
+
+/** 连续重复点击执行循环（受总时间硬上限与早退条件约束，失败或弹窗/导航时立即收口）。 */
+export async function runRepeatedClick(
+  repeat: number,
+  intervalMs: number,
+  runOnce: (attemptIndex: number) => Promise<string | undefined>,
+  shouldStop?: () => boolean,
+): Promise<{ completed: number; error?: string }> {
+  const startedAt = Date.now();
+  let completed = 0;
+  for (let i = 0; i < repeat; i++) {
+    if (i > 0) {
+      if (shouldStop?.()) break;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= MAX_CLICK_REPEAT_TOTAL_MS) break;
+      const waitMs = Math.min(intervalMs, MAX_CLICK_REPEAT_TOTAL_MS - elapsed);
+      if (waitMs > 0) await sleep(waitMs);
+      if (shouldStop?.()) break;
+    }
+    const err = await runOnce(i);
+    if (err) return { completed, error: err };
+    completed++;
+  }
+  return { completed };
 }
 
 export function isPlainLeftSingleClick(
@@ -129,9 +189,12 @@ export function dispatchMouseClick(
   });
 }
 
-export function clickButtonBadge(opts: Pick<NormalizedClickOptions, "button" | "dblClick">): string {
+export function clickButtonBadge(
+  opts: Pick<NormalizedClickOptions, "button" | "dblClick"> & { repeat?: number },
+): string {
   const parts: string[] = [];
   if (opts.button !== "left") parts.push(`button=${opts.button}`);
   if (opts.dblClick) parts.push("dblClick");
+  if (typeof opts.repeat === "number" && opts.repeat > 1) parts.push(`repeat=${opts.repeat}`);
   return parts.length ? ` [${parts.join(" ")}]` : "";
 }

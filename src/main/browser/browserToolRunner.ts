@@ -23,7 +23,7 @@ import { checkPageIdGuard, formatPageTargetTag, sanitizeTargetUrl } from "./acti
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import { SnapshotTargetStaleError, type ClickUidOptions } from "./browserDomTools";
-import type { FillOptions } from "./fillTrusted";
+import { extractFillOptions, type FillOptions } from "./fillTrusted";
 import { sameBuiltinTargetIdentity } from "./builtinTargetPlan";
 import { runGetCssStylesTool } from "./cssStylesTool";
 import { buildDomProbeScript, redactDomProbeResult } from "./domProbe";
@@ -44,7 +44,10 @@ import {
   clickButtonBadge,
   formatClickActionVerb,
   normalizeClickOptions,
+  runRepeatedClick,
 } from "./inputClickOptions";
+import { runInitScriptCrudAction } from "./initScriptManager";
+import { runSpaSoftNavigation } from "./spaRouteNav";
 import { runClickAtTool } from "./hitTestProbe";
 import { runHoverAction } from "./hoverAction";
 import type { BrowserHostLike } from "./hostTypes";
@@ -98,7 +101,7 @@ import { SensitiveWriteApprovalRequired, sensitiveWriteBlocked } from "./probePa
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { runTakeScreenshotTool } from "./screenshotTool";
 import {
-  formatEvalResultTextAsync,
+  deliverEvalResultText,
   runScrollPageTool,
   waitForLateEvalNavigation,
 } from "./scrollPageTool";
@@ -754,6 +757,21 @@ async function runBrowserToolBodyDispatch(
         true,
         dialogOpts,
       );
+      if (!isReload && args.routeMode === "spa") {
+        return runSpaSoftNavigation(
+          {
+            pageId,
+            scopedRun: (fn) => h.scoped(sessionId, ref, scope, execution, fn, { skipWait: () => true }),
+            settleDomQuiet,
+            refreshPageInfo: () => h.refreshPageInfo(ps, page),
+            getPageTitle: () => ps.pageTitle,
+            outcomeSuffix: () => outcomeSuffix(scope, { skipNav: true }),
+            clearSnapshotCaches: () => clearSnapshotCaches(ps),
+          },
+          page,
+          String(args.url ?? ""),
+        );
+      }
       const shouldMigrateCoverage =
         isReload ||
         (typeof args.html === "string" && args.html.trim().length > 0) ||
@@ -928,23 +946,28 @@ async function runBrowserToolBodyDispatch(
       if (uid === undefined && !selector)
         return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
-      const uidErr =
-        uid !== undefined
-          ? await h.scoped(sessionId, ref, scope, execution, () =>
+      const clickForce = clickOpts.force || (uid === undefined && h.isBackgroundAgentPage(sessionId, ref, page));
+      const clickRun = await runRepeatedClick(
+        clickOpts.repeat,
+        clickOpts.intervalMs,
+        async () => {
+          if (uid !== undefined) {
+            return h.scoped(sessionId, ref, scope, execution, () =>
               h.clickByUid(ps, page, uid, { button: clickOpts.button, dblClick: clickOpts.dblClick, force: clickOpts.force }),
-            )
-          : undefined;
-      if (uid === undefined) {
-        const clickForce = clickOpts.force || h.isBackgroundAgentPage(sessionId, ref, page);
-        await h.scoped(sessionId, ref, scope, execution, () =>
-          clickInFrames(page, selector, { button: clickOpts.button, dblClick: clickOpts.dblClick, timeout: 10_000, force: clickForce }),
-        );
-      }
-      if (uidErr && !scope.outcome.dialogOpen) {
-        return textResult(uidErr.startsWith("{") ? uidErr : `${uidErr}${outcomeSuffix(scope)}`, true);
+            );
+          }
+          await h.scoped(sessionId, ref, scope, execution, () =>
+            clickInFrames(page, selector, { button: clickOpts.button, dblClick: clickOpts.dblClick, timeout: 10_000, force: clickForce }),
+          );
+          return undefined;
+        },
+        () => Boolean(scope.outcome.dialogOpen || scope.outcome.pageClosed || signal?.aborted),
+      );
+      if (clickRun.error && !scope.outcome.dialogOpen) {
+        return textResult(clickRun.error.startsWith("{") ? clickRun.error : `${clickRun.error}${outcomeSuffix(scope)}`, true);
       }
       const verb = formatClickActionVerb(clickOpts);
-      const badge = clickButtonBadge(clickOpts);
+      const badge = clickButtonBadge({ ...clickOpts, repeat: clickRun.completed });
       const base =
         (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) +
         badge +
@@ -956,7 +979,7 @@ async function runBrowserToolBodyDispatch(
       const uid = typeof args.uid === "number" ? args.uid : undefined;
       const selector = String(args.selector ?? "");
       const value = String(args.value ?? "");
-      const fillOpts: FillOptions | undefined = args.trusted === true ? { trusted: true } : undefined;
+      const fillOpts = extractFillOptions(args);
       if (uid === undefined && !selector)
         return textResult(L("fill 需要 uid 或 selector 参数", "fill requires uid or selector parameter"), true);
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
@@ -1004,8 +1027,7 @@ async function runBrowserToolBodyDispatch(
           const value = String(field?.value ?? "");
           const uid = typeof field?.uid === "number" ? field.uid : undefined;
           const selector = typeof field?.selector === "string" ? field.selector : "";
-          const fieldTrusted = typeof field?.trusted === "boolean" ? field.trusted : args.trusted === true;
-          const fieldOpts: FillOptions | undefined = fieldTrusted ? { trusted: true } : undefined;
+          const fieldOpts = extractFillOptions(args, field);
           if (uid !== undefined) {
             const err = await h.fillByUid(ps, page, uid, value, fieldOpts);
             if (err) {
@@ -1563,6 +1585,17 @@ async function runBrowserToolBodyDispatch(
       );
     }
     case "evaluate_script": {
+      if (args.initScriptAction !== undefined) {
+        return runInitScriptCrudAction({
+          ref,
+          ps,
+          page,
+          pageId: h.ledger.idOf(page),
+          args,
+          getCdp: (r, p) => h.cdpSession(r, p),
+          pageIdOf: (p) => h.ledger.idOf(p),
+        });
+      }
       const script = args.mode === "dom-probe" ? buildDomProbeScript(args) : String(args.script ?? "");
       const evalTimeoutMs =
         typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs)
@@ -1593,14 +1626,6 @@ async function runBrowserToolBodyDispatch(
           : undefined;
       const afterNavigate =
         args.afterNavigate === "return" || args.afterNavigate === "wait" ? args.afterNavigate : undefined;
-      const resultOffset =
-        typeof args.resultOffset === "number" && Number.isFinite(args.resultOffset)
-          ? args.resultOffset
-          : undefined;
-      const resultLimit =
-        typeof args.resultLimit === "number" && Number.isFinite(args.resultLimit)
-          ? args.resultLimit
-          : undefined;
       const pageId = h.ledger.idOf(page);
       const evalStartedAt = Date.now();
       const runEval = async (): Promise<unknown> => {
@@ -1743,19 +1768,19 @@ async function runBrowserToolBodyDispatch(
       if (unserializable) return textResult(unserializable.json, true);
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : stringifyEvalResult(normalized, activePageId);
-      const sliceOpts =
-        resultOffset !== undefined || resultLimit !== undefined
-          ? { resultOffset, resultLimit }
-          : undefined;
-      const formatted = await formatEvalResultTextAsync(
+      const formatted = await deliverEvalResultText({
         sessionId,
         text,
-        args.mode === "dom-probe",
-        outcomeSuffix(scope),
-        undefined,
-        activePageId,
-        sliceOpts,
-      );
+        isDomProbe: args.mode === "dom-probe",
+        outcomeSuffix: outcomeSuffix(scope),
+        pageId: activePageId,
+        uploadRealPath,
+        saveTarget,
+        admitDeps: execution.saveAdmitDeps,
+        isolatedRoot: execution.saveIsolatedRoot,
+        resultOffset: args.resultOffset,
+        resultLimit: args.resultLimit,
+      });
       return textResult(
         await h.maybeAppendSnapshot(
           psOf(scope.activePage),

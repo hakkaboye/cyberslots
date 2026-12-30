@@ -184,6 +184,7 @@ import {
   resetMockState,
   syncSessionMockRoutesToPage,
 } from "./mockTools";
+import { syncManagedSessionInitScriptsToPage } from "./initScriptManager";
 import { routeEarlyMockTool } from "./mockEarlyRouter";
 import { prepareExplicitPageTargetImpl } from "./pageTargetRouter";
 import { appendEnvironmentToErrorResult } from "./pageEnvironment";
@@ -2435,6 +2436,37 @@ export class BrowserService {
 
   private syncSessionMocksToPage(ref: SessionBucket, page: Page): Promise<void> {
     return syncSessionMockRoutesToPage(ref, page);
+  }
+
+  private syncSessionInitScriptsToPage(ref: SessionBucket, page: Page): Promise<void> {
+    return syncManagedSessionInitScriptsToPage(
+      ref,
+      page,
+      (ps, p) => this.getPageCdp(ps, p),
+      this.ledger.idOf(page),
+    );
+  }
+
+  private certificateError(
+    sessionId: string,
+    origin: string,
+    identity: { epoch: number; tabId: string },
+  ) {
+    return this.builtinWebBrowser()?.agentCertificateError(sessionId, origin, identity);
+  }
+
+  private trustCertificate(
+    sessionId: string,
+    origin: string,
+    fingerprint: string,
+    identity: { epoch: number; tabId: string },
+  ) {
+    return (
+      this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity) ?? {
+        ok: false as const,
+        reason: "not-found" as const,
+      }
+    );
   }
 
   /** new_page 只观察旧页 dialog；旧页由动作主动关闭，close/crash 不得 abort 自己。 */

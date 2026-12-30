@@ -274,6 +274,7 @@ export function hasSavePathArg(
   def: Pick<BrowserToolDef, "name">,
   args: Record<string, unknown>,
 ): boolean {
+  if (def.name === "evaluate_script" && args.saveToFile === true) return true;
   return extractSavePathArg(def, args) !== undefined;
 }
 
@@ -385,6 +386,13 @@ export function perCallApprovalReasonSpec(
   args: Record<string, unknown>,
   saveTarget?: ToolSaveTargetLike,
 ): string | undefined {
+  if (
+    (def.name === "navigate_page" || def.name === "new_page") &&
+    typeof args.certificateFingerprint === "string" &&
+    args.certificateFingerprint.trim()
+  ) {
+    return navigateApprovalReasonSpec(def, args);
+  }
   if (def.name === "memory_snapshot" && args.mode === "heap") {
     return L(
       "完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批",

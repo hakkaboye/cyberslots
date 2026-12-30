@@ -12,7 +12,13 @@ import { buildTargetIdentity, formatTargetTag, sanitizeTargetTitle } from "./act
 import { BUDGET } from "./budget";
 import { computeFrameViewportOffset, probeFrameForSelector } from "./frameTools";
 import { invokePageFn } from "./pageEval";
-import { writePayloadFile, type PayloadWriteOptions } from "./artifactBroker";
+import {
+  writeAtomic,
+  writePayloadFile,
+  type PayloadWriteOptions,
+  type SavePathDeps,
+} from "./artifactBroker";
+import type { SaveTargetLike } from "../infra/approvalGate";
 import { textResult, type PageToolResult } from "./toolResult";
 
 let scrollProbeSeq = 0;
@@ -791,4 +797,116 @@ export async function formatEvalResultTextAsync(
       : undefined;
   const filePath = await writer(sessionId, "evaluate_script", spilledText, spillOpts);
   return formatEvalSpilledEnvelope(text, spilledText, prettyJson, filePath, outcomeSuffix, cleanNote, pageId);
+}
+
+/**
+ * `evaluate_script({ saveToFile })` 显式落盘：
+ * - 绝不因 `resultLimit`/`resultOffset` 跳过完整落盘；
+ * - 统一走 `ArtifactBroker.writeAtomic`（含锁内 `saveTarget`/`admitDeps`/`isolatedRoot` 校验），
+ *   仅在原子发布成功后向调用方返回落盘路径与元数据。
+ */
+export async function saveEvalResultToFile(params: {
+  targetPath: string;
+  text: string;
+  outcomeSuffix?: string;
+  pageId?: string;
+  saveTarget?: SaveTargetLike;
+  admitDeps?: SavePathDeps;
+  isolatedRoot?: string;
+  sliceOpts?: { resultOffset?: number; resultLimit?: number };
+}): Promise<string> {
+  const { targetPath, text, outcomeSuffix = "", pageId, saveTarget, admitDeps, isolatedRoot, sliceOpts } = params;
+  const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
+  const prettyJson = tryPrettyJson(text);
+  const fullContent = prettyJson ?? text;
+  const format: "json" | "text" = prettyJson !== undefined ? "json" : "text";
+  const writtenPath = await writeAtomic(targetPath, fullContent, {
+    saveTarget,
+    admitDeps,
+    isolatedRoot,
+    tmpPrefix: ".cs-eval",
+  });
+  const previewLimit = Math.max(0, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
+  const preview = cutText(fullContent, previewLimit);
+  let sliceFields: Record<string, unknown> = {};
+  if (sliceOpts && (sliceOpts.resultOffset !== undefined || sliceOpts.resultLimit !== undefined)) {
+    const rawOffset = sliceOpts.resultOffset ?? 0;
+    const rawLimit = sliceOpts.resultLimit ?? BUDGET.evalResultMaxChars;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.round(rawOffset)) : 0;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(EVAL_RESULT_SLICE_MAX_CHARS, Math.round(rawLimit)))
+      : BUDGET.evalResultMaxChars;
+    const sliced = sliceEvalResultSafely(fullContent, offset, limit);
+    const hasMore = sliced.nextOffset < fullContent.length;
+    sliceFields = {
+      sliced: true,
+      offset,
+      limit,
+      hasMore,
+      ...(hasMore ? { nextOffset: sliced.nextOffset } : {}),
+      slice: sliced.text,
+    };
+  }
+  return JSON.stringify({
+    savedToFile: true,
+    filePath: writtenPath,
+    artifactId: pathBaseName(writtenPath),
+    totalChars: fullContent.length,
+    ...evalResultMetadata(fullContent, format),
+    previewLimit,
+    previewChars: preview.length,
+    preview,
+    ...sliceFields,
+    ...(pageId ? { pageId } : {}),
+    ...(cleanNote ? { outcomeNote: cleanNote } : {}),
+  });
+}
+
+/** 统一 `evaluate_script` 终态交付：`saveToFile` 优先完整落盘（不因 `resultLimit` 跳过），否则走内联/分片/spill。 */
+export async function deliverEvalResultText(params: {
+  sessionId: string;
+  text: string;
+  isDomProbe: boolean;
+  outcomeSuffix: string;
+  pageId?: string;
+  uploadRealPath?: string;
+  saveTarget?: SaveTargetLike;
+  admitDeps?: SavePathDeps;
+  isolatedRoot?: string;
+  resultOffset?: unknown;
+  resultLimit?: unknown;
+}): Promise<string> {
+  const resultOffset =
+    typeof params.resultOffset === "number" && Number.isFinite(params.resultOffset)
+      ? params.resultOffset
+      : undefined;
+  const resultLimit =
+    typeof params.resultLimit === "number" && Number.isFinite(params.resultLimit)
+      ? params.resultLimit
+      : undefined;
+  const sliceOpts =
+    resultOffset !== undefined || resultLimit !== undefined
+      ? { resultOffset, resultLimit }
+      : undefined;
+  if (params.uploadRealPath) {
+    return saveEvalResultToFile({
+      targetPath: params.uploadRealPath,
+      text: params.text,
+      outcomeSuffix: params.outcomeSuffix,
+      pageId: params.pageId,
+      saveTarget: params.saveTarget,
+      admitDeps: params.admitDeps,
+      isolatedRoot: params.isolatedRoot,
+      sliceOpts,
+    });
+  }
+  return formatEvalResultTextAsync(
+    params.sessionId,
+    params.text,
+    params.isDomProbe,
+    params.outcomeSuffix,
+    undefined,
+    params.pageId,
+    sliceOpts,
+  );
 }

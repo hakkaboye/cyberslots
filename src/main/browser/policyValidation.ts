@@ -151,13 +151,21 @@ export function validateArgs(
       if (!hasUid && !hasSelector) {
         return L(`${def.name} 需要 uid 或 selector 参数`, `${def.name} requires uid or selector`);
       }
-      if (def.name === "fill") return optionalBooleanArg("fill", "trusted", args.trusted);
+      if (def.name === "fill") {
+        return firstValidationError(
+          optionalBooleanArg("fill", "trusted", args.trusted),
+          optionalIntRangeArg("fill", "dropdownWaitMs", args.dropdownWaitMs, 100, 15_000),
+        );
+      }
       return validateClickButtonArg("click", args);
     }
     case "fill_form": {
       const fields = Array.isArray(args.fields) ? args.fields : [];
       if (!fields.length) return L("fill_form 需要非空 fields 数组", "fill_form requires a non-empty fields array");
-      const topErr = optionalBooleanArg("fill_form", "trusted", args.trusted);
+      const topErr = firstValidationError(
+        optionalBooleanArg("fill_form", "trusted", args.trusted),
+        optionalIntRangeArg("fill_form", "dropdownWaitMs", args.dropdownWaitMs, 100, 15_000),
+      );
       if (topErr) return topErr;
       for (const f of fields) {
         if (f && typeof f === "object" && (f as Record<string, unknown>).trusted !== undefined) {
@@ -383,6 +391,38 @@ export function validateArgs(
     }
     case "evaluate_script": {
       if (args.mode !== undefined && args.mode !== "dom-probe") return L("evaluate_script 的 mode 仅支持 dom-probe", "evaluate_script mode only supports 'dom-probe'");
+      const hasInitAction = args.initScriptAction !== undefined;
+      if (hasInitAction) {
+        const initErr = firstValidationError(
+          optionalEnumArg("evaluate_script", "initScriptAction", args.initScriptAction, ["add", "remove", "list"]),
+          optionalEnumArg("evaluate_script", "initScriptScope", args.initScriptScope, ["page", "session"]),
+          optionalNonEmptyStringArg("evaluate_script", "initScriptId", args.initScriptId),
+          optionalNonEmptyStringArg("evaluate_script", "initScriptSource", args.initScriptSource),
+        );
+        if (initErr) return initErr;
+        if (args.initScriptAction === "add" && (typeof args.initScriptSource !== "string" || !args.initScriptSource.trim())) {
+          return L("evaluate_script 的 initScriptAction='add' 需要非空 initScriptSource", "evaluate_script initScriptAction='add' requires non-empty initScriptSource");
+        }
+        if (args.initScriptAction === "remove" && (typeof args.initScriptId !== "string" || !args.initScriptId.trim())) {
+          return L("evaluate_script 的 initScriptAction='remove' 需要非空 initScriptId", "evaluate_script initScriptAction='remove' requires non-empty initScriptId");
+        }
+        return undefined;
+      }
+      if (args.saveToFile !== undefined) {
+        if (typeof args.saveToFile === "string") {
+          if (!args.saveToFile.trim() || args.saveToFile.includes("\0")) {
+            return L(
+              "evaluate_script 的 saveToFile 路径需为非空合法字符串",
+              "evaluate_script saveToFile path must be a valid non-empty string",
+            );
+          }
+        } else if (typeof args.saveToFile !== "boolean") {
+          return L(
+            "evaluate_script 的 saveToFile 需为布尔值或非空路径字符串",
+            "evaluate_script saveToFile must be a boolean or a non-empty path string",
+          );
+        }
+      }
       const hasScript = typeof args.script === "string" && args.script.trim().length > 0;
       const hasScriptPath = typeof args.scriptPath === "string" && args.scriptPath.trim().length > 0;
       if (args.mode === undefined && !hasScript && !hasScriptPath) {

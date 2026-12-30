@@ -335,6 +335,16 @@ export interface ReconnectNotice {
   droppedMocks?: string[];
 }
 
+export interface ManagedInitScriptEntry {
+  readonly id: string;
+  readonly scope: "page" | "session";
+  readonly source: string;
+  readonly bytes: number;
+  readonly createdAt: number;
+  readonly page?: Page;
+  readonly pageId?: string;
+}
+
 /**
  * 逐页有效 unmatchedPolicy 唯一公式（Plan v16 §5.3，闭合契约 767 降级旁路）：
  * `P.pageUnmatchedPolicyExplicit ? P : SB.sessionUnmatchedPolicyExplicit ? SB : (anyActiveMocks ? "block-writes" : "passthrough")`
@@ -388,6 +398,8 @@ export class SessionBucket {
   isolatedSeq?: number;
   userTabExplicit?: boolean;
   keepAliveTabs?: Set<string>;
+  /** `evaluate_script({ initScriptAction })` 托管的页面/会话级 initScript 账本。 */
+  managedInitScripts?: Map<string, ManagedInitScriptEntry>;
   builtinTabViewports?: Map<string, NonNullable<EmulationState["viewport"]>>;
   tabInitScripts?: Map<string, string>;
   stagedUploadDirs?: Set<string>;

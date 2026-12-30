@@ -21,6 +21,7 @@ import {
 } from "./inputClickOptions";
 import {
   executeSpecialFillOutcome,
+  hasRealInputChannel,
   ownerPageOf,
   type FillOptions,
   type SpecialFillProbe,
@@ -1107,6 +1108,7 @@ export async function clickBrowserUid(
         ok?: boolean;
         reason?: string;
         blocker?: string;
+        labelHint?: string;
         mode?: "mouse" | "option" | "dom-click";
         x?: number;
         y?: number;
@@ -1137,9 +1139,22 @@ export async function clickBrowserUid(
         const { ox, oy, needsCdp, sameOriginHops } = scrollAndFrameOffset(el);
         const doc = el.ownerDocument || document;
         const win = doc.defaultView || window;
+        const findLabelHint = () => {
+          if (tag !== 'input') return undefined;
+          let lbl = (el.labels && el.labels[0]) || (el.closest ? el.closest('label') : null);
+          if (!lbl && el.id && typeof doc.querySelector === 'function') {
+            try { lbl = doc.querySelector('label[for="' + String(el.id).replace(/"/g, '\\"') + '"]'); } catch {}
+          }
+          if (!lbl || !lbl.getBoundingClientRect) return undefined;
+          const lr = lbl.getBoundingClientRect();
+          if (lr.width <= 0 || lr.height <= 0) return undefined;
+          const txt = String(lbl.innerText || lbl.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
+          return txt ? '<label> "' + txt + '"' : '<label>';
+        };
         const st = typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
         if (!forceClick && st && (st.display === 'none' || st.visibility === 'hidden')) {
-          return { ok: false, reason: 'hidden' };
+          const labelHint = findLabelHint();
+          return { ok: false, reason: 'hidden', ...(labelHint ? { labelHint } : {}) };
         }
         const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
         if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
@@ -1148,7 +1163,8 @@ export async function clickBrowserUid(
             el.click();
             return { ok: true, mode: 'dom-click' };
           }
-          return { ok: false, reason: 'zero-size' };
+          const labelHint = findLabelHint();
+          return { ok: false, reason: 'zero-size', ...(labelHint ? { labelHint } : {}) };
         }
         const vw = win.innerWidth || 0;
         const vh = win.innerHeight || 0;
@@ -1240,9 +1256,15 @@ export async function clickBrowserUid(
       );
     }
     if (probe.reason === "hidden" || probe.reason === "zero-size") {
+      const labelSuffix = probe.labelHint
+        ? L(
+            `；检测到关联可见标签 ${probe.labelHint}，建议改为点击该 <label> 元素`,
+            `; found associated visible ${probe.labelHint} — consider clicking that <label> instead`,
+          )
+        : "";
       return L(
-        `uid=${uid} 当前不可见或尺寸为 0（${probe.reason}），无法点击；如确认需强制触发可传 force: true`,
-        `Element uid=${uid} is hidden or zero-sized (${probe.reason}); pass force: true to trigger anyway`,
+        `uid=${uid} 当前不可见或尺寸为 0（${probe.reason}），无法点击${labelSuffix}；如确认需强制触发可传 force: true`,
+        `Element uid=${uid} is hidden or zero-sized (${probe.reason})${labelSuffix}; pass force: true to trigger anyway`,
       );
     }
     if (probe.reason === "zero-viewport") {
@@ -1343,12 +1365,13 @@ export async function fillBrowserUid(
     | undefined;
   let scriptException = false;
   let retainObjectForSpecial = false;
+  const wantTrustedChannel = opts?.trusted === true || (opts?.trusted !== false && hasRealInputChannel(page));
   try {
     objectId = await resolveUidObjectId(ref, cdp, uid);
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
       returnByValue: true,
-      arguments: [{ value }, { value: opts?.trusted === true }],
+      arguments: [{ value }, { value: wantTrustedChannel }],
       functionDeclaration: `function(v, trusted){
           const el = this;
           if (!el || !el.isConnected) return { ok: false, reason: 'detached' };
@@ -1463,7 +1486,7 @@ export async function fillBrowserUid(
           if (trusted) {
             const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
             if (r && r.width > 0 && r.height > 0) {
-              return { ok: false, reason: 'trusted-text', x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, localX: r.left + r.width / 2, localY: r.top + r.height / 2, crossOriginFrame: needsCdp, needsCdp, sameOriginHops };
+              return { ok: false, reason: 'trusted-text', combobox: role === 'combobox', contentEditable: Boolean(el.isContentEditable || (el.getAttribute && el.getAttribute('contenteditable') === 'true')), x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, localX: r.left + r.width / 2, localY: r.top + r.height / 2, crossOriginFrame: needsCdp, needsCdp, sameOriginHops };
             }
           }
           setTextLike();
@@ -1524,9 +1547,12 @@ export async function fillBrowserUid(
         value,
         { ...fillOut, x: adj.x, y: adj.y },
         cdpFrameEvalTarget(cdp, objectId),
-        { localPoint },
+        { localPoint, dropdownWaitMs: opts?.dropdownWaitMs, strictTrusted: opts?.trusted === true },
       );
       if (special.handled) return special.error;
+      if (special.fallbackSynthetic) {
+        return fillBrowserUid(host, ref, page, uid, value, { ...opts, trusted: false });
+      }
     } finally {
       if (objectId) {
         await cdp.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
@@ -1555,7 +1581,10 @@ export async function fillBrowserSelector(
   opts?: FillOptions,
 ): Promise<string | undefined> {
   try {
-    const evalArg = opts?.trusted ? { v: value, trusted: true } : value;
+    const ownerPage = ownerPageOf(page);
+    const wantTrustedChannel =
+      opts?.trusted === true || (opts?.trusted !== false && hasRealInputChannel(ownerPage));
+    const evalArg = wantTrustedChannel ? { v: value, trusted: true } : value;
     const outcome = (await page.$eval(
       selector,
       (rawEl, arg: string | { v: string; trusted: boolean }) => {
@@ -1746,7 +1775,7 @@ export async function fillBrowserSelector(
           const r = el.getBoundingClientRect?.();
           if (r && r.width > 0 && r.height > 0) {
             const { ox, oy, crossOrigin } = frameOffset();
-            return { ok: false, reason: "trusted-text", x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, localX: r.left + r.width / 2, localY: r.top + r.height / 2, crossOriginFrame: crossOrigin };
+            return { ok: false, reason: "trusted-text", combobox: role === "combobox", contentEditable: Boolean(el.isContentEditable || el.getAttribute?.("contenteditable") === "true"), x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy, localX: r.left + r.width / 2, localY: r.top + r.height / 2, crossOriginFrame: crossOrigin };
           }
         }
         setTextLike();
@@ -1765,8 +1794,15 @@ export async function fillBrowserSelector(
       const localPoint = typeof outcome.localX === "number" && typeof outcome.localY === "number"
         ? { x: outcome.localX, y: outcome.localY }
         : undefined;
-      const special = await executeSpecialFillOutcome(ownerPage, value, outcome, page, { localPoint });
+      const special = await executeSpecialFillOutcome(ownerPage, value, outcome, page, {
+        localPoint,
+        dropdownWaitMs: opts?.dropdownWaitMs,
+        strictTrusted: opts?.trusted === true,
+      });
       if (special.handled) return special.error ? `${selector}: ${special.error}` : undefined;
+      if (special.fallbackSynthetic) {
+        return fillBrowserSelector(page, selector, value, { ...opts, trusted: false });
+      }
       return `${selector}: ${fillFailureReasonText(outcome.reason ? String(outcome.reason) : undefined)}`;
     }
     return undefined;
