@@ -14,6 +14,7 @@ import type {
 } from '../webbrowser/downloadAgent';
 import type { WebEvidenceProjection } from '../util/evidenceProjection';
 
+import type { ConnectOverCDPTransport } from './connection/devtoolsAuth';
 import type { BuiltinTraceOutput, ContentTracingDriver } from './builtinTracing';
 
 export interface BrowserHostLike {
@@ -56,6 +57,10 @@ export interface BuiltinAgentTabTarget {
   lastValidUrl?: string;
   /** 失败导航的原始目标；reload 在 chrome-error 页优先重试它。 */
   pendingUrl?: string;
+  /** 隔离秘密上下文 ID（来自 `WebTab.secretContextId`；Wave 4 Step 4.1）。 */
+  secretContextId?: string;
+  /** 隔离分区名（来自 `WebTab.partitionOverride`；Wave 4 Step 4.1）。 */
+  partitionOverride?: string;
 }
 
 export interface BuiltinAgentTabQuota {
@@ -89,7 +94,18 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
     sessionId: string,
     root: string,
     opts?: BuiltinAgentNewTabOptions,
-  ): Promise<{ targetId: string; tabId: string } | null>;
+  ): Promise<{ targetId: string; tabId: string; partitionOverride?: string; secretContextId?: string } | null>;
+  /** 零 TCP 进程内 CDP 传输工厂（生产 builtin 宿主唯一连接通道，Wave 4 Step 4.1 Channel F）。 */
+  createInProcessTransport?(): ConnectOverCDPTransport & { isClosed(): boolean };
+  /** 物理绕过 Playwright CRConnection 的原生 `tab.dbg.sendCommand` 直发通道（仅限 `executeSecretFill` 原子写入）。 */
+  agentDirectCdpSend?(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown>;
+  /** 检查指定页签的原生 Electron `tab.dbg` 是否已附着（`executeSecretFill` 解密前硬检）。 */
+  agentIsDebuggerAttached?(webContentsId: number): boolean;
   /** 关闭指定 agent tab（只允许 owner='agent'）。 */
   agentCloseTab(sessionId: string, tabId: string): Promise<boolean>;
   /** 关闭该会话全部 agent tab（releaseSession / 回合结束调用；keepAliveTabs 可在 turnEnded 时豁免）。 */
@@ -142,6 +158,8 @@ export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHost
 export interface BuiltinNewTab {
   targetId: string;
   tabId: string;
+  partitionOverride?: string;
+  secretContextId?: string;
 }
 
 /** agentNewTab 超时只放弃等待时，迟到结果也必须由 closer 回收，不能留孤儿 tab。 */

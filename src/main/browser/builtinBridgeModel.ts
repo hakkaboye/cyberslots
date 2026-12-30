@@ -11,6 +11,7 @@
  */
 
 import { L } from '../i18n';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { withTimeout } from '../util/async';
 import { SAFE_CAPTURE_ERROR_CODES, STRUCTURED_CAPTURE_ERROR_RE } from '../util/captureSurfacePolicy';
 import { CdpSessionLedger, rollbackCommandsForSingle } from './cdpSessionLedger';
@@ -25,6 +26,10 @@ export interface BuiltinBridgeTarget {
   tabId: string;
   owner: 'user' | 'agent';
   active: boolean;
+  /** 隔离秘密上下文 ID（来自 `WebTab.secretContextId`；Wave 4 Step 4.1 污点闸单源依据）。 */
+  secretContextId?: string;
+  /** 隔离分区名（仅诊断/路由感知，不出协议线）。 */
+  partitionOverride?: string;
 }
 
 export interface BuiltinExecutionContext {
@@ -42,6 +47,8 @@ export interface BuiltinOopifTargetInfo {
   url: string;
   title: string;
   browserContextId?: string;
+  /** 继承父目标的隔离秘密上下文 ID。 */
+  secretContextId?: string;
 }
 
 export type BuiltinOopifBridgeEvent =
@@ -91,8 +98,82 @@ export const ERR_TARGET_CLOSED = 'Target closed';
 export const ERR_SESSION_DETACHED = 'Session detached';
 export const ERR_DISPOSED = 'Bridge disposed';
 export const ERR_COMMAND_FAILED = 'Command failed';
+export const ERR_TAINTED_BLOCKED = 'Target blocked: secret context tainted';
 export const ERR_CONTEXT_DESTROYED = 'Execution context was destroyed.';
 export const ERR_CANNOT_FIND_CONTEXT = 'Cannot find context with specified id';
+
+/** 进程内传输在目标 tainted 后硬拒的全部非盲态观测/搜索/外带 CDP 命令。 */
+const TAINTED_BLOCKED_CDP_EXACT: ReadonlySet<string> = new Set([
+  'Page.captureScreenshot',
+  'Page.startScreencast',
+  'Page.printToPDF',
+  'Page.captureSnapshot',
+  'Page.getResourceContent',
+  'Page.searchInResource',
+  'Page.getNavigationHistory',
+  'Network.getResponseBody',
+  'Network.getResponseBodyForInterception',
+  'Network.getRequestPostData',
+  'Network.searchInResponseBody',
+  'Network.getCookies',
+  'Network.getAllCookies',
+  'IO.read',
+  'DOM.getOuterHTML',
+  'DOM.performSearch',
+  'DOM.getSearchResults',
+]);
+
+const TAINTED_BLOCKED_CDP_PREFIXES: readonly string[] = [
+  'Storage.',
+  'DOMStorage.',
+  'IndexedDB.',
+  'CacheStorage.',
+  'Accessibility.',
+  'CSS.',
+  'Fetch.',
+  'Debugger.',
+  'Tracing.',
+  'Profiler.',
+  'HeapProfiler.',
+];
+
+export function isTaintedBlockedCdpMethod(method: string): boolean {
+  if (TAINTED_BLOCKED_CDP_EXACT.has(method)) return true;
+  for (const prefix of TAINTED_BLOCKED_CDP_PREFIXES) {
+    if (method.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+/** 进程内传输对 tainted 目标的事件脱敏/抑制判定。 */
+export function filterTaintedCdpEvent(
+  method: string,
+  params: unknown,
+): { drop: true } | { drop: false; params: unknown } {
+  if (
+    method === 'Page.screencastFrame' ||
+    method.startsWith('Console.') ||
+    method === 'Runtime.consoleAPICalled' ||
+    method === 'Runtime.exceptionThrown' ||
+    method === 'Log.entryAdded' ||
+    method === 'Network.requestWillBeSentExtraInfo' ||
+    method === 'Network.responseReceivedExtraInfo'
+  ) {
+    return { drop: true };
+  }
+  if (method === 'Page.javascriptDialogOpening' && params && typeof params === 'object') {
+    return {
+      drop: false,
+      params: {
+        ...(params as Record<string, unknown>),
+        message: '',
+        defaultPrompt: '',
+        url: '',
+      },
+    };
+  }
+  return { drop: false, params };
+}
 
 /** 导航期上下文销毁错误分级（只返回固定协议常量，绝不透传 err.message / URL / token）。 */
 export function benignNavigationCdpError(err: unknown): string | undefined {
@@ -142,25 +223,25 @@ export function isFocusOnlyCdpCommand(method: string): boolean {
   return method === 'Page.bringToFront';
 }
 
-/** targetInfo 线型：browserContextId 必须存在（playwright _onAttachedToTarget 有断言）。 */
-export function targetInfoOf(t: BuiltinBridgeTarget): Record<string, unknown> {
+/** targetInfo 线型：browserContextId 必须存在（playwright _onAttachedToTarget 有断言）；tainted 目标统一清空 title/url。 */
+export function targetInfoOf(t: BuiltinBridgeTarget, redacted = false): Record<string, unknown> {
   return {
     targetId: t.targetId,
     type: 'page',
-    title: t.title,
-    url: t.url,
+    title: redacted ? '' : t.title,
+    url: redacted ? '' : t.url,
     attached: true,
     canAccessOpener: false,
     browserContextId: 'builtin',
   };
 }
 
-export function oopifTargetInfoOf(t: BuiltinOopifTargetInfo): Record<string, unknown> {
+export function oopifTargetInfoOf(t: BuiltinOopifTargetInfo, redacted = false): Record<string, unknown> {
   return {
     targetId: t.targetId,
     type: 'iframe',
-    title: t.title,
-    url: t.url,
+    title: redacted ? '' : t.title,
+    url: redacted ? '' : t.url,
     attached: true,
     canAccessOpener: false,
     browserContextId: t.browserContextId || 'builtin',
@@ -366,19 +447,85 @@ export interface BridgeConnectionTransport {
   settleSession(sessionId: string, message: string): void;
 }
 
+export interface BuiltinBridgeModelOptions {
+  secretRegistry?: SecretContextRegistry;
+  /** true = 诊断/测试用 TCP 模式，对所有 tainted 目标与 OOPIF 子目标一律 fail-closed（隐身 + 拒一切命令 + taint 即 detach）。 */
+  diagnosticTcp?: boolean;
+}
+
 /** 单条客户端连接的纯 CDP 协议 / Target / Session / OOPIF / 回滚状态机。 */
 export class BuiltinBridgeModel {
   private readonly sessions = new Map<string, BridgeSession>();
   private autoAttach = false;
   private readonly autoAttached = new Map<string, string>();
   private readonly stateLedger = new CdpSessionLedger();
+  private readonly secretRegistry?: SecretContextRegistry;
+  private readonly diagnosticTcp: boolean;
   private seq = 0;
 
   constructor(
     private readonly connId: number,
     private readonly host: BuiltinBridgeModelHost,
     private readonly transport: BridgeConnectionTransport,
-  ) {}
+    opts?: BuiltinBridgeModelOptions,
+  ) {
+    this.secretRegistry = opts?.secretRegistry;
+    this.diagnosticTcp = opts?.diagnosticTcp === true;
+  }
+
+  private isTargetTainted(target: BuiltinBridgeTarget | undefined): boolean {
+    return Boolean(
+      target?.secretContextId && this.secretRegistry?.isContextTainted(target.secretContextId),
+    );
+  }
+
+  private isOopifTainted(oopif: BuiltinOopifTargetInfo, parent?: BuiltinBridgeTarget): boolean {
+    const ctxId = oopif.secretContextId ?? parent?.secretContextId;
+    return Boolean(ctxId && this.secretRegistry?.isContextTainted(ctxId));
+  }
+
+  /**
+   * 上下文切换为 tainted 时由桥广播：
+   * - 诊断 TCP 连接：立即 detach 所有命中 `secretContextId` 的 page/OOPIF 会话并结算在途 RPC；
+   * - 进程内连接：立即通知目标元数据已脱敏（清空 title/url），保留盲态操作会话。
+   */
+  onContextTainted(secretContextId: string): void {
+    if (!this.transport.isSendable()) return;
+    const targets = this.host.currentTargets().filter((t) => t.secretContextId === secretContextId);
+    if (targets.length === 0) return;
+    const targetIds = new Set(targets.map((t) => t.targetId));
+    if (this.diagnosticTcp) {
+      for (const t of targets) {
+        const autoSesId = this.autoAttached.get(t.targetId);
+        if (autoSesId !== undefined) {
+          this.autoAttached.delete(t.targetId);
+          this.dropSession(autoSesId, ERR_TAINTED_BLOCKED);
+          this.transport.send({
+            method: 'Target.detachedFromTarget',
+            params: { sessionId: autoSesId, targetId: t.targetId },
+          });
+        }
+      }
+      for (const ses of [...this.sessions.values()]) {
+        if (!ses.targetId || !targetIds.has(ses.targetId)) continue;
+        this.dropSession(ses.id, ERR_TAINTED_BLOCKED);
+        this.transport.send({
+          method: 'Target.detachedFromTarget',
+          params: { sessionId: ses.id, targetId: ses.oopifTargetId ?? ses.targetId },
+          ...(ses.parentId ? { sessionId: ses.parentId } : {}),
+        });
+      }
+      return;
+    }
+    for (const t of targets) {
+      if (this.autoAttached.has(t.targetId)) {
+        this.transport.send({
+          method: 'Target.targetInfoChanged',
+          params: { targetInfo: targetInfoOf(t, true) },
+        });
+      }
+    }
+  }
 
   /** 供单测断言的只读状态视图。 */
   sessionCount(): number {
@@ -437,6 +584,15 @@ export class BuiltinBridgeModel {
       if (!liveWcs.has(t.webContentsId)) {
         this.host.clearScreencastsForWc(t.webContentsId);
       }
+      if (this.diagnosticTcp && this.isTargetTainted(t)) {
+        // 诊断 TCP 对 tainted 目标彻底隐身（不向连接广播 removed）
+        const autoSesId = this.autoAttached.get(t.targetId);
+        if (autoSesId !== undefined) {
+          this.autoAttached.delete(t.targetId);
+          this.dropSession(autoSesId, ERR_TAINTED_BLOCKED);
+        }
+        continue;
+      }
       const autoSesId = this.autoAttached.get(t.targetId);
       if (autoSesId !== undefined) {
         this.autoAttached.delete(t.targetId);
@@ -456,12 +612,18 @@ export class BuiltinBridgeModel {
         });
       }
     }
-    if (this.autoAttach) for (const t of added) this.attachTarget(t, undefined);
+    if (this.autoAttach) {
+      for (const t of added) {
+        if (this.diagnosticTcp && this.isTargetTainted(t)) continue;
+        this.attachTarget(t, undefined);
+      }
+    }
     for (const t of infoChanged) {
+      if (this.diagnosticTcp && this.isTargetTainted(t)) continue;
       if (this.autoAttached.has(t.targetId)) {
         this.transport.send({
           method: 'Target.targetInfoChanged',
-          params: { targetInfo: targetInfoOf(t) },
+          params: { targetInfo: targetInfoOf(t, this.isTargetTainted(t)) },
         });
       }
     }
@@ -540,8 +702,19 @@ export class BuiltinBridgeModel {
         this.autoAttach = true;
         this.transport.respond(id, {}, undefined, selfId);
         const current = this.host.currentTargets();
-        for (const t of current) this.attachTarget(t, selfId);
+        for (const t of current) {
+          if (this.diagnosticTcp && this.isTargetTainted(t)) continue;
+          this.attachTarget(t, selfId);
+        }
         this.host.markTargetsKnown(current);
+        return;
+      }
+      case 'Target.getTargets': {
+        const current = this.host.currentTargets();
+        const targetInfos = current
+          .filter((t) => !(this.diagnosticTcp && this.isTargetTainted(t)))
+          .map((t) => targetInfoOf(t, this.isTargetTainted(t)));
+        this.transport.respond(id, { targetInfos }, undefined, selfId);
         return;
       }
       case 'Target.setDiscoverTargets':
@@ -571,11 +744,11 @@ export class BuiltinBridgeModel {
       case 'Target.attachToTarget': {
         const targetId = typeof params.targetId === 'string' ? params.targetId : '';
         const target = this.host.currentTargets().find((t) => t.targetId === targetId);
-        if (!target) {
+        if (!target || (this.diagnosticTcp && this.isTargetTainted(target))) {
           this.transport.respond(
             id,
             undefined,
-            { code: -32000, message: 'No target with given id' },
+            { code: -32000, message: this.diagnosticTcp && target ? ERR_TAINTED_BLOCKED : 'No target with given id' },
             selfId,
           );
           return;
@@ -630,17 +803,29 @@ export class BuiltinBridgeModel {
     method: string,
     params: Record<string, unknown>,
   ): Promise<void> {
+    const tainted = this.isTargetTainted(target);
+    if (this.diagnosticTcp && tainted) {
+      this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+      return;
+    }
+    if (!this.diagnosticTcp && tainted && isTaintedBlockedCdpMethod(method)) {
+      this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+      return;
+    }
     if (method === 'Target.getTargetInfo') {
       this.transport.respond(
         id,
         {
-          targetInfo: oopifTargetInfoOf({
-            sessionId: ses.oopifTargetSessionId ?? ses.id,
-            targetId: ses.oopifTargetId ?? ses.id,
-            type: 'iframe',
-            url: ses.oopifUrl ?? '',
-            title: ses.oopifTitle ?? '',
-          }),
+          targetInfo: oopifTargetInfoOf(
+            {
+              sessionId: ses.oopifTargetSessionId ?? ses.id,
+              targetId: ses.oopifTargetId ?? ses.id,
+              type: 'iframe',
+              url: ses.oopifUrl ?? '',
+              title: ses.oopifTitle ?? '',
+            },
+            tainted,
+          ),
         },
         undefined,
         ses.id,
@@ -692,8 +877,17 @@ export class BuiltinBridgeModel {
     if (ses.kind === 'oopif') {
       return this.handleOopifSession(ses, target, id, method, params);
     }
+    const tainted = this.isTargetTainted(target);
+    if (this.diagnosticTcp && tainted) {
+      this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+      return;
+    }
+    if (!this.diagnosticTcp && tainted && isTaintedBlockedCdpMethod(method)) {
+      this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+      return;
+    }
     if (method === 'Target.getTargetInfo') {
-      this.transport.respond(id, { targetInfo: targetInfoOf(target) }, undefined, ses.id);
+      this.transport.respond(id, { targetInfo: targetInfoOf(target, tainted) }, undefined, ses.id);
       return;
     }
     if (method === 'Target.setAutoAttach') {
@@ -721,6 +915,7 @@ export class BuiltinBridgeModel {
       return this.forwardRuntimeEnable(ses, target, id, params);
     }
     if (method === 'Page.captureScreenshot') {
+      const genBefore = this.secretRegistry?.taintedGeneration() ?? 0;
       try {
         const format =
           params.format === 'png' || params.format === 'webp' ? params.format : undefined;
@@ -748,6 +943,15 @@ export class BuiltinBridgeModel {
                 ...(fromSurface !== undefined ? { fromSurface } : {}),
               })
             : await this.host.capture(target.webContentsId, quality);
+        if (
+          this.isTargetTainted(target) ||
+          (this.secretRegistry !== undefined &&
+            Boolean(target.secretContextId) &&
+            genBefore !== this.secretRegistry.taintedGeneration())
+        ) {
+          this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+          return;
+        }
         this.transport.respond(id, { data }, undefined, ses.id);
       } catch (err) {
         this.host.log?.warn('browser.host', 'cdp command failed', { method: 'Page.captureScreenshot' });
@@ -780,6 +984,7 @@ export class BuiltinBridgeModel {
     params: Record<string, unknown>,
     targetSessionId?: string,
   ): Promise<void> {
+    const genBefore = this.secretRegistry?.taintedGeneration() ?? 0;
     const key = this.screencastKey(ses.id);
     if (!targetSessionId && method === 'Page.stopScreencast') {
       const stillHeld = this.host.releaseScreencastAndCheckHeld(target.webContentsId, key);
@@ -795,6 +1000,23 @@ export class BuiltinBridgeModel {
       params,
       targetSessionId,
     );
+    const lateTaint =
+      Boolean(target.secretContextId) &&
+      (this.isTargetTainted(target) ||
+        (this.secretRegistry !== undefined && genBefore !== this.secretRegistry.taintedGeneration()));
+    if (lateTaint && (this.diagnosticTcp || isTaintedBlockedCdpMethod(method))) {
+      // 跨 taint（含期间 taint→release）迟到响应绝不透出且绝不记入 stateLedger
+      const lateCmds = rollbackCommandsForSingle(method, params);
+      for (const cmd of lateCmds) {
+        void withTimeout(
+          this.host.forward(target.webContentsId, cmd.method, cmd.params, targetSessionId),
+          1_500,
+          `${cmd.method} late taint rollback timeout`,
+        ).catch(() => undefined);
+      }
+      this.transport.respond(id, undefined, { code: -32000, message: ERR_TAINTED_BLOCKED }, ses.id);
+      return;
+    }
     if (!this.transport.isAccepting() || !this.sessions.has(ses.id)) {
       const lateCmds = rollbackCommandsForSingle(method, params);
       for (const cmd of lateCmds) {
@@ -849,19 +1071,29 @@ export class BuiltinBridgeModel {
 
   private emitSessionEvent(ses: BridgeSession, method: string, params: unknown): void {
     if (!this.transport.isSendable() || !this.sessions.has(ses.id)) return;
+    let outParams = params;
+    if (ses.targetId && this.secretRegistry) {
+      const target = this.host.currentTargets().find((t) => t.targetId === ses.targetId);
+      if (this.isTargetTainted(target)) {
+        if (this.diagnosticTcp) return;
+        const filtered = filterTaintedCdpEvent(method, params);
+        if (filtered.drop) return;
+        outParams = filtered.params;
+      }
+    }
     if (method === 'Runtime.executionContextCreated') {
-      const ctxId = (params as { context?: { id?: unknown } } | undefined)?.context?.id;
+      const ctxId = (outParams as { context?: { id?: unknown } } | undefined)?.context?.id;
       if (typeof ctxId === 'number') {
         if (ses.emittedCtxIds?.has(ctxId)) return;
         (ses.emittedCtxIds ??= new Set()).add(ctxId);
       }
     } else if (method === 'Runtime.executionContextDestroyed') {
-      const ctxId = (params as { executionContextId?: unknown } | undefined)?.executionContextId;
+      const ctxId = (outParams as { executionContextId?: unknown } | undefined)?.executionContextId;
       if (typeof ctxId === 'number') ses.emittedCtxIds?.delete(ctxId);
     } else if (method === 'Runtime.executionContextsCleared') {
       ses.emittedCtxIds?.clear();
     }
-    this.transport.send({ method, params, sessionId: ses.id });
+    this.transport.send({ method, params: outParams, sessionId: ses.id });
   }
 
   private async forwardRuntimeEnable(
@@ -965,7 +1197,7 @@ export class BuiltinBridgeModel {
       this.transport.send({
         method: 'Target.attachedToTarget',
         params: {
-          targetInfo: targetInfoOf(target),
+          targetInfo: targetInfoOf(target, this.isTargetTainted(target)),
           sessionId: ses.id,
           waitingForDebugger: false,
         },
@@ -976,6 +1208,11 @@ export class BuiltinBridgeModel {
 
   private attachOopifChild(parent: BridgeSession, oopif: BuiltinOopifTargetInfo): void {
     if (!parent.autoAttachChildren || !this.transport.isSendable()) return;
+    const parentTarget = parent.targetId
+      ? this.host.currentTargets().find((t) => t.targetId === parent.targetId)
+      : undefined;
+    const tainted = this.isOopifTainted(oopif, parentTarget);
+    if (this.diagnosticTcp && tainted) return;
     for (const existing of this.sessions.values()) {
       if (
         existing.kind === 'oopif' &&
@@ -993,7 +1230,7 @@ export class BuiltinBridgeModel {
     this.transport.send({
       method: 'Target.attachedToTarget',
       params: {
-        targetInfo: oopifTargetInfoOf(oopif),
+        targetInfo: oopifTargetInfoOf(oopif, tainted),
         sessionId: child.id,
         waitingForDebugger: false,
       },

@@ -14,6 +14,7 @@ import {
   createManagedCdpTransport,
   DevToolsAuthTokenStore,
   extractAuthTokenFromRawHeaders,
+  serviceReadyLogData,
   validateDevToolsWsPath,
   type EverydayCdpHostLike,
 } from "./devtoolsAuth";
@@ -263,5 +264,37 @@ describe("devtoolsAuth", () => {
     ).rejects.toThrow();
     expect(dialCount).toBe(1);
     expect(store.peek(9222, "/devtools/browser/stop")).toBe("CACHED_TOK");
+  });
+
+  it("routes port=0 builtin host to zero-TCP in-process ConnectOverCDPTransport and formats serviceReadyLogData without port", async () => {
+    expect(serviceReadyLogData(0, 12345)).toEqual({ transport: "in-process", httpPort: 12345 });
+    expect(serviceReadyLogData(9222, 12345)).toEqual({ debugPort: 9222, httpPort: 12345 });
+
+    const transport = {
+      send: vi.fn(),
+      close: vi.fn(),
+      isClosed: () => false,
+    };
+    const builtinHost = {
+      mode: "builtin" as const,
+      running: true,
+      setExitHook: vi.fn(),
+      ensure: async () => 0,
+      stop: vi.fn(),
+      createInProcessTransport: vi.fn(() => transport),
+    };
+    const connectSpy = vi.mocked(chromium.connectOverCDP);
+    connectSpy.mockClear();
+    connectSpy.mockResolvedValue({ isConnected: () => true } as never);
+
+    await connectOverCdpForHost(builtinHost, 0, 10_000);
+    expect(builtinHost.createInProcessTransport).toHaveBeenCalledTimes(1);
+    expect(connectSpy).toHaveBeenCalledWith(transport, { timeout: 10_000 });
+
+    // 交接前已关闭的 transport 必须 fail-closed 且调用 close()
+    const closedTransport = { send: vi.fn(), close: vi.fn(), isClosed: () => true };
+    builtinHost.createInProcessTransport.mockReturnValueOnce(closedTransport);
+    await expect(connectOverCdpForHost(builtinHost, 0, 10_000)).rejects.toThrow(/已关闭|closed/i);
+    expect(closedTransport.close).toHaveBeenCalledTimes(1);
   });
 });

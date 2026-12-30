@@ -10,7 +10,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { app, safeStorage } from "electron";
@@ -120,6 +120,7 @@ export class SecretCredentialStore {
   private readonly filePath: string;
   private readonly crypto: SecretCryptoAdapter;
   private loaded = false;
+  private loadPromise: Promise<void> | undefined;
   private corruptReadOnly = false;
   private records = new Map<string, PersistedSecretCredential>();
   private writeQueue: Promise<void> = Promise.resolve();
@@ -135,15 +136,23 @@ export class SecretCredentialStore {
   }
 
   /**
-   * 惰性加载密文索引：绝不调用 `safeStorage.decryptString()`；
+   * 异步单飞加载密文索引（零同步 fs 阻塞主事件循环，绝不调用 `safeStorage.decryptString()`）：
    * 拒绝 symlink / 非普通文件；损坏或来自未来版本的文件进入只读留证态，绝不静默覆写。
    */
-  load(): void {
-    if (this.loaded) return;
-    this.loaded = true;
+  load(): Promise<void> {
+    if (this.loaded) return Promise.resolve();
+    if (!this.loadPromise) {
+      this.loadPromise = this.doLoad().finally(() => {
+        this.loaded = true;
+      });
+    }
+    return this.loadPromise;
+  }
+
+  private async doLoad(): Promise<void> {
     let st;
     try {
-      st = lstatSync(this.filePath);
+      st = await lstat(this.filePath);
     } catch {
       return;
     }
@@ -153,7 +162,7 @@ export class SecretCredentialStore {
       return;
     }
     try {
-      const raw = readFileSync(this.filePath, "utf8");
+      const raw = await readFile(this.filePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<PersistedSecretStoreFile>;
       if (!parsed || parsed.version !== STORE_VERSION || !Array.isArray(parsed.credentials)) {
         this.corruptReadOnly = true;
@@ -188,8 +197,8 @@ export class SecretCredentialStore {
   }
 
   /** 只读脱敏摘要列表（绝不含密文或明文）。 */
-  list(): PublicSecretCredentialSummary[] {
-    this.load();
+  async list(): Promise<PublicSecretCredentialSummary[]> {
+    await this.load();
     return [...this.records.values()].map(({ id, label, origin, oneShot, createdAt, updatedAt }) => ({
       id,
       label,
@@ -200,8 +209,8 @@ export class SecretCredentialStore {
     }));
   }
 
-  getSummary(id: string): PublicSecretCredentialSummary | undefined {
-    this.load();
+  async getSummary(id: string): Promise<PublicSecretCredentialSummary | undefined> {
+    await this.load();
     const rec = this.records.get(id);
     if (!rec) return undefined;
     return {
@@ -221,7 +230,7 @@ export class SecretCredentialStore {
     origin: string;
     secret: string;
   }): Promise<PublicSecretCredentialSummary> {
-    this.load();
+    await this.load();
     if (this.corruptReadOnly) {
       throw new Error(
         L(
@@ -290,7 +299,7 @@ export class SecretCredentialStore {
   }
 
   async deleteCredential(id: string): Promise<boolean> {
-    this.load();
+    await this.load();
     if (this.corruptReadOnly) return false;
     if (!this.records.delete(id)) return false;
     await this.enqueuePersist();
@@ -299,10 +308,10 @@ export class SecretCredentialStore {
 
   /**
    * 同步惰性解密（严格限定在 `assertSecretHostEligible` 紧邻之后、零 `await` 间隔调用）：
-   * 复核精确 origin 匹配且 `safeStorage.isEncryptionAvailable()` 为真；失败即 fail-closed 抛错。
+   * 复核已加载、精确 origin 匹配且 `safeStorage.isEncryptionAvailable()` 为真；失败即 fail-closed 抛错。
    */
   decryptSecretSync(id: string, expectedOrigin: string): string {
-    this.load();
+    if (!this.loaded) throw new Error("SECRET_STORE_NOT_LOADED");
     if (!this.crypto.isEncryptionAvailable()) {
       throw new Error("SECRET_STORAGE_UNAVAILABLE");
     }
@@ -358,14 +367,16 @@ export class ScopedTestLeaseManager {
   constructor(
     private readonly store: SecretCredentialStore,
     private readonly nowFn: () => number = () => Date.now(),
+    private readonly assertHostEligible?: () => void,
   ) {}
 
-  issueLease(req: IssueLeaseRequest & Record<string, unknown>): {
+  async issueLease(req: IssueLeaseRequest & Record<string, unknown>): Promise<{
     leaseId: string;
     placeholder: string;
     origin: string;
     expiresAt: number;
-  } {
+  }> {
+    this.assertHostEligible?.();
     if (!req.confirmedByUser) {
       throw new Error(
         L(
@@ -390,7 +401,7 @@ export class ScopedTestLeaseManager {
         ),
       );
     }
-    const summary = this.store.getSummary(req.credentialId);
+    const summary = await this.store.getSummary(req.credentialId);
     if (!summary) {
       throw new Error(L("未找到指定的测试凭据", "Requested test credential not found"));
     }

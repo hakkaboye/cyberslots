@@ -20,6 +20,7 @@
 import type { BrowserUseMode } from '@shared/types';
 
 import { L } from '../i18n';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 import type { AgentCaptureOptions, AgentViewportOptions } from '../webbrowser/webAgentBridgeHost';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
@@ -36,6 +37,7 @@ import {
   type ContentTracingDriver,
   type NativeTraceTempAllocator,
 } from './builtinTracing';
+import type { ConnectOverCDPTransport } from './connection/devtoolsAuth';
 import type { BuiltinAgentNewTabOptions, BuiltinAgentTabTarget, BuiltinBrowserHostLike } from './hostTypes';
 
 async function resolveElectronContentTracing(): Promise<ContentTracingDriver | undefined> {
@@ -65,10 +67,38 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   constructor(
     private readonly webBrowser: WebBrowserService | undefined,
     private readonly tracingDriver?: ContentTracingDriver,
+    private readonly secretRegistry?: SecretContextRegistry,
   ) {}
 
   get running(): boolean {
     return this.bridge !== undefined;
+  }
+
+  /** 生产零 TCP 进程内 CDP 传输（供 `connectOverCdpForHost` 直连 Playwright，不暴露任何回环端口）。 */
+  createInProcessTransport(): ConnectOverCDPTransport & { isClosed(): boolean } {
+    if (!this.bridge) {
+      throw new Error(L('内置浏览器桥尚未就绪', 'Built-in browser bridge is not ready'));
+    }
+    return this.bridge.createInProcessTransport();
+  }
+
+  /** 物理绕过 Playwright `CRConnection` 的原生 `tab.dbg.sendCommand` 直发通道（仅供 `executeSecretFill`）。 */
+  agentDirectCdpSend(
+    webContentsId: number,
+    method: string,
+    params: Record<string, unknown>,
+    targetSessionId?: string,
+  ): Promise<unknown> {
+    if (!this.webBrowser) {
+      return Promise.reject(new Error('WebBrowserService missing'));
+    }
+    return this.webBrowser.agentCdpSend(webContentsId, method, params, targetSessionId);
+  }
+
+  /** 检查指定页签原生 `tab.dbg` 是否已附着（`executeSecretFill` 解密前硬检）。 */
+  agentIsDebuggerAttached(webContentsId: number): boolean {
+    const wb = this.webBrowser as unknown as { agentIsDebuggerAttached?: (wcId: number) => boolean } | undefined;
+    return wb?.agentIsDebuggerAttached?.(webContentsId) ?? false;
   }
 
   setTargetsChangedHook(fn: (() => void) | null): void {
@@ -79,9 +109,9 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     // 无进程可退出：钩子不注册（接口契约要求提供，语义上空实现）。
   }
 
-  /** 懒启动 + 并发去重：桥监听 127.0.0.1 随机端口并订阅内置浏览器目标集变化。 */
+  /** 懒启动 + 并发去重：生产模式采用零 TCP 进程内 `ConnectOverCDPTransport`（返回端口 0，零回环端口暴露）。 */
   ensure(): Promise<number> {
-    if (this.bridge) return Promise.resolve(this.bridge.listeningPort);
+    if (this.bridge) return Promise.resolve(0);
     if (!this.ensuring) {
       const gen = this.lifecycle;
       const ensuring = (async () => {
@@ -93,10 +123,12 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
               'Built-in browser host is not wired (WebBrowserService missing); builtin mode is unavailable',
             ),
           );
-        const bridge = new BuiltinCdpBridge(new WebBridgeBackend(webBrowser));
-        const port = await bridge.start();
+        const bridge = new BuiltinCdpBridge(new WebBridgeBackend(webBrowser), {
+          secretRegistry: this.secretRegistry,
+        });
+        // 让出一个微任务槽位，使 `const p = host.ensure(); host.stop();` 在途叫停语义保持可取消（零 TCP，不调用 bridge.start()）。
+        await Promise.resolve();
         if (gen !== this.lifecycle) {
-          // stop() 在 await 期间发生：桥不能留、监听不能装、this.bridge 不能写。
           await bridge.stop().catch(() => undefined);
           throw new Error(L('内置浏览器宿主已停止（启动期间收到 stop）', 'Built-in browser host stopped (stop called during startup)'));
         }
@@ -109,11 +141,9 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
           }
         });
         this.bridge = bridge;
-        log.info('browser', 'builtin cdp bridge ready', { port });
-        return port;
+        log.info('browser', 'builtin cdp bridge ready', { transport: 'in-process' });
+        return 0;
       })().finally(() => {
-        // 身份比较：stop() 会作废 ensuring 并允许新一代立刻 ensure —— 旧 finally
-        // 不得把新代的 ensuring 清掉（否则会重复建桥、留下孤儿监听）。
         if (this.ensuring === ensuring) this.ensuring = undefined;
       });
       this.ensuring = ensuring;

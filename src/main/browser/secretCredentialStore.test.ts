@@ -86,7 +86,7 @@ describe("SecretCredentialStore & ScopedTestLeaseManager", () => {
 
     // 重新实例化 load() 与 list() 绝不触发 decryptString
     const store2 = new SecretCredentialStore({ filePath: storeFile, crypto: adapter });
-    const listed = store2.list();
+    const listed = await store2.list();
     expect(listed).toHaveLength(1);
     expect(listed[0]!.id).toBe(saved.id);
     expect(decryptSpy).not.toHaveBeenCalled();
@@ -128,21 +128,21 @@ describe("SecretCredentialStore & ScopedTestLeaseManager", () => {
     let now = 1_000_000;
     const mgr = new ScopedTestLeaseManager(store, () => now);
 
-    expect(() =>
+    await expect(
       mgr.issueLease({ sessionId: "s1", credentialId: cred.id, confirmedByUser: false }),
-    ).toThrow(/人工|manual/i);
+    ).rejects.toThrow(/人工|manual/i);
 
-    expect(() =>
+    await expect(
       mgr.issueLease({
         sessionId: "s1",
         credentialId: cred.id,
         confirmedByUser: true,
         certificateFingerprint: "AA:BB" as never,
       }),
-    ).toThrow(/866|指纹|fingerprint/i);
+    ).rejects.toThrow(/866|指纹|fingerprint/i);
 
     // TTL 超过 1h 自动钳位到 MAX_SECRET_LEASE_TTL_MS
-    const issued = mgr.issueLease({
+    const issued = await mgr.issueLease({
       sessionId: "s1",
       credentialId: cred.id,
       confirmedByUser: true,
@@ -190,7 +190,7 @@ describe("SecretCredentialStore & ScopedTestLeaseManager", () => {
     });
 
     // 过期租约被拒
-    const issued2 = mgr.issueLease({
+    const issued2 = await mgr.issueLease({
       sessionId: "s1",
       credentialId: cred.id,
       confirmedByUser: true,

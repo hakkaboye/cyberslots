@@ -5,15 +5,20 @@
  */
 
 import type { SettingsStore } from '../config/settings';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
 import { BrowserHost } from './BrowserHost';
 import { BuiltinBrowserHost } from './BuiltinBrowserHost';
 import { EverydayBrowserHost } from './EverydayBrowserHost';
 import type { BrowserHostLike } from './hostTypes';
 
-export function createBrowserHost(settings: SettingsStore, webBrowser?: WebBrowserService): BrowserHostLike {
+export function createBrowserHost(
+  settings: SettingsStore,
+  webBrowser?: WebBrowserService,
+  secretRegistry?: SecretContextRegistry,
+): BrowserHostLike {
   const mode = settings.get().browserUse.mode;
   if (mode === 'everyday') return new EverydayBrowserHost();
-  if (mode === 'builtin') return new BuiltinBrowserHost(webBrowser);
+  if (mode === 'builtin') return new BuiltinBrowserHost(webBrowser, undefined, secretRegistry);
   return new BrowserHost();
 }

@@ -14,34 +14,39 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../log/logger', () => ({
-  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+const logMock = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
 }));
 
-/** 桥替身：ensure 测试要能卡住 `bridge.start()`，观察 stop 期间在途启动的收口。 */
+vi.mock('../log/logger', () => ({
+  log: logMock,
+}));
+
+/** 桥替身：校验生产零 TCP 进程内通道不调用 `bridge.start()`，且支持 `createInProcessTransport()` 与 stop 收口。 */
 const bridgeMock = vi.hoisted(() => ({
-  starts: [] as Array<Promise<number>>,
   instances: [] as Array<{
     listeningPort: number;
     start: ReturnType<typeof vi.fn>;
     stop: ReturnType<typeof vi.fn>;
     notifyTargetsChanged: ReturnType<typeof vi.fn>;
+    createInProcessTransport: ReturnType<typeof vi.fn>;
   }>,
 }));
 
 vi.mock('./builtinCdpBridge', () => ({
   BuiltinCdpBridge: class {
     listeningPort = 0;
-    start = vi.fn(() => {
-      const next = bridgeMock.starts.shift();
-      if (!next) return Promise.resolve(this.listeningPort);
-      return next.then((port) => {
-        this.listeningPort = port;
-        return port;
-      });
-    });
+    start = vi.fn(async () => 50001);
     stop = vi.fn(async () => undefined);
     notifyTargetsChanged = vi.fn();
+    createInProcessTransport = vi.fn(() => ({
+      send: vi.fn(),
+      close: vi.fn(),
+      isClosed: () => false,
+    }));
     constructor() {
       bridgeMock.instances.push(this);
     }
@@ -50,16 +55,6 @@ vi.mock('./builtinCdpBridge', () => ({
 
 import { BuiltinBrowserHost } from './BuiltinBrowserHost';
 import type { BuiltinAgentTabTarget } from './hostTypes';
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 /** 取第 n 个桥替身（noUncheckedIndexedAccess 下显式收窄，避免 `!` 掩盖真实缺失）。 */
 function bridgeAt(index: number) {
@@ -114,15 +109,32 @@ describe('BuiltinBrowserHost · builtin 稳定身份与桥关停', () => {
   });
 });
 
-describe('BuiltinBrowserHost · ensure/stop 代次', () => {
+describe('BuiltinBrowserHost · 零 TCP 进程内 ensure/stop 代次（Channel F）', () => {
   beforeEach(() => {
-    bridgeMock.starts.length = 0;
     bridgeMock.instances.length = 0;
+    logMock.info.mockClear();
+  });
+
+  it('ensure() 采用零 TCP 进程内传输（返回 0、永不调 bridge.start()、日志不含数值端口）并暴露 createInProcessTransport()', async () => {
+    const webBrowser = fakeWebBrowser([]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    expect(() => host.createInProcessTransport()).toThrow(/尚未就绪|not ready/i);
+
+    await expect(host.ensure()).resolves.toBe(0);
+    expect(host.running).toBe(true);
+    expect(bridgeAt(0).start).not.toHaveBeenCalled();
+    expect(bridgeAt(0).listeningPort).toBe(0);
+    expect(logMock.info).toHaveBeenCalledWith('browser', 'builtin cdp bridge ready', {
+      transport: 'in-process',
+    });
+
+    const transport = host.createInProcessTransport();
+    expect(bridgeAt(0).createInProcessTransport).toHaveBeenCalledTimes(1);
+    expect(transport.isClosed()).toBe(false);
   });
 
   it('ensure 期间 stop：桥被关停、不写 bridge、不注册目标监听', async () => {
-    const start = deferred<number>();
-    bridgeMock.starts.push(start.promise);
     const webBrowser = fakeWebBrowser([]);
     const host = new BuiltinBrowserHost(webBrowser as never);
 
@@ -131,9 +143,9 @@ describe('BuiltinBrowserHost · ensure/stop 代次', () => {
     expect(bridgeMock.instances).toHaveLength(1);
 
     host.stop();
-    start.resolve(50001);
 
     await assertion;
+    expect(bridgeAt(0).start).not.toHaveBeenCalled();
     expect(bridgeAt(0).stop).toHaveBeenCalledTimes(1);
     expect(host.running).toBe(false);
     // 只有 stop 自己摘监听（null）；在途 ensure 不得把新一代 listener 挂回去。
@@ -142,9 +154,6 @@ describe('BuiltinBrowserHost · ensure/stop 代次', () => {
   });
 
   it('stop 后立即 ensure 建立新代，不复用已作废 promise，旧 finally 不清新代', async () => {
-    const first = deferred<number>();
-    const second = deferred<number>();
-    bridgeMock.starts.push(first.promise, second.promise);
     const webBrowser = fakeWebBrowser([]);
     const host = new BuiltinBrowserHost(webBrowser as never);
 
@@ -156,16 +165,13 @@ describe('BuiltinBrowserHost · ensure/stop 代次', () => {
     expect(p2).not.toBe(p1);
     // 新代确实新建了桥，而不是复用已作废的启动。
     expect(bridgeMock.instances).toHaveLength(2);
-
-    first.resolve(50002);
-    await p1Assertion;
-
-    // 旧代 finally 已执行：新代 ensuring 必须仍在，否则再 ensure 会重复建桥。
+    // 旧代尚未落定时，重复 ensure 必须命中新代单飞 promise。
     expect(host.ensure()).toBe(p2);
 
-    second.resolve(50003);
-    await expect(p2).resolves.toBe(50003);
+    await p1Assertion;
+    await expect(p2).resolves.toBe(0);
     expect(host.running).toBe(true);
+    expect(bridgeAt(1).start).not.toHaveBeenCalled();
     // stop 摘监听（null）+ 新代注册一次 listener 函数；旧代不得注册。
     expect(webBrowser.setAgentTargetsListener).toHaveBeenCalledTimes(2);
     const calls = webBrowser.setAgentTargetsListener.mock.calls;

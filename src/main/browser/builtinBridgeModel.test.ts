@@ -12,12 +12,15 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { SecretContextRegistry } from '../infra/secretContextRegistry';
 import {
   BuiltinBridgeModel,
   BuiltinBridgeSharedState,
   ERR_COMMAND_FAILED,
   ERR_CONTEXT_DESTROYED,
+  ERR_TAINTED_BLOCKED,
   ERR_TARGET_CLOSED,
+  isTaintedBlockedCdpMethod,
   type BuiltinBridgeModelHost,
   type BuiltinBridgeTarget,
   type BuiltinOopifBridgeEvent,
@@ -282,5 +285,258 @@ describe('BuiltinBridgeModel 纯状态机（Step 2.5a）', () => {
     const src = readFileSync(new URL('./builtinBridgeModel.ts', import.meta.url), 'utf8');
     expect(src).not.toMatch(/from\s+['"]\.\.\/log\/logger['"]/);
     expect(src).not.toMatch(/from\s+['"]electron['"]/);
+  });
+});
+
+describe('BuiltinBridgeModel · Wave 4 Step 4.1b Channel F 污点门控', () => {
+  function makeTaintHarness(
+    initial: BuiltinBridgeTarget[],
+    opts: { diagnosticTcp?: boolean } = {},
+  ) {
+    const registry = new SecretContextRegistry();
+    const shared = new BuiltinBridgeSharedState();
+    let targets = [...initial];
+    const forwarded: Array<{ wc: number; method: string; params: Record<string, unknown>; targetSessionId?: string }> = [];
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const responses: Array<{ id: number; result?: Record<string, unknown>; error?: CdpError; sessionId?: string }> = [];
+    const settled: Array<{ sessionId: string; message: string }> = [];
+    const cdpListeners = new Map<number, Set<(method: string, params: unknown) => void>>();
+    const oopifListeners = new Map<number, Set<(ev: BuiltinOopifBridgeEvent) => void>>();
+    let oopifs: BuiltinOopifTargetInfo[] = [];
+    let holdMethod: string | undefined;
+    let releaseHeld: ((v: unknown) => void) | undefined;
+
+    const host: BuiltinBridgeModelHost = {
+      currentTargets: () => targets,
+      markTargetsKnown: (list) => shared.markTargetsKnown(list),
+      forward: vi.fn(async (wc, method, params, targetSessionId) => {
+        forwarded.push({ wc, method, params, targetSessionId });
+        if (holdMethod === method) {
+          return new Promise((resolve) => {
+            releaseHeld = resolve;
+          });
+        }
+        return { ok: true };
+      }),
+      subscribe: vi.fn((wc, cb) => {
+        let set = cdpListeners.get(wc);
+        if (!set) cdpListeners.set(wc, (set = new Set()));
+        set.add(cb);
+        return () => { set?.delete(cb); };
+      }),
+      executionContexts: () => [],
+      listOopifTargets: () => oopifs,
+      subscribeOopif: vi.fn((wc, cb) => {
+        let set = oopifListeners.get(wc);
+        if (!set) oopifListeners.set(wc, (set = new Set()));
+        set.add(cb);
+        return () => { set?.delete(cb); };
+      }),
+      capture: vi.fn(async () => 'YWJj'),
+      userAgent: () => 'TestUA/1.0',
+      markScreencastActive: (wc, k) => shared.markScreencastActive(wc, k),
+      releaseScreencastAndCheckHeld: (wc, k) => shared.releaseScreencastAndCheckHeld(wc, k),
+      hasActiveScreencast: (wc) => shared.hasActiveScreencast(wc),
+      clearScreencastsForWc: (wc) => shared.clearScreencastsForWc(wc),
+      clearScreencastKey: (k) => shared.clearScreencastKey(k),
+    };
+
+    const transport = {
+      isAccepting: () => true,
+      isSendable: () => true,
+      send: (payload: Record<string, unknown>) => { sentFrames.push(payload); },
+      respond: (id: number, result?: Record<string, unknown>, error?: CdpError, sessionId?: string) => {
+        responses.push({ id, result, error, sessionId });
+      },
+      settleSession: (sessionId: string, message: string) => {
+        settled.push({ sessionId, message });
+      },
+    };
+
+    const model = new BuiltinBridgeModel(2, host, transport, {
+      secretRegistry: registry,
+      diagnosticTcp: opts.diagnosticTcp,
+    });
+    return {
+      registry,
+      model,
+      host,
+      forwarded,
+      sentFrames,
+      responses,
+      settled,
+      setTargets: (next: BuiltinBridgeTarget[]) => { targets = next; },
+      setOopifs: (next: BuiltinOopifTargetInfo[]) => { oopifs = next; },
+      setHoldMethod: (m?: string) => { holdMethod = m; releaseHeld = undefined; },
+      releaseHeld: (v: unknown) => releaseHeld?.(v),
+      emitCdp: (wc: number, method: string, params: unknown) => {
+        for (const cb of cdpListeners.get(wc) ?? []) cb(method, params);
+      },
+    };
+  }
+
+  it('in-process 污点目标阻断全量观测/查询 CDP 命令（不写状态账本）、脱敏 targetInfo 并压制出站事件与弹窗正文', async () => {
+    const t: BuiltinBridgeTarget = {
+      ...makeTarget(60, 'https://secret.example/login?tok=1', 'Secret Title'),
+      secretContextId: 'builtin:iso-agent-e:s1:1',
+    };
+    const h = makeTaintHarness([t]);
+    h.setOopifs([
+      {
+        sessionId: 'child-60',
+        targetId: 'iframe-60',
+        type: 'iframe',
+        url: 'https://iframe.secret.example/',
+        title: 'Secret Iframe',
+        secretContextId: 'builtin:iso-agent-e:s1:1',
+      },
+    ]);
+
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+    h.registry.markTainted('builtin:iso-agent-e:s1:1', { sessionId: 's1', origin: 'https://secret.example', reason: 'secret-fill' });
+
+    // 被阻断的方法矩阵覆盖关键观测/截图/搜索/跟踪/存储/网络/无障碍原语（盲态所需的 Input.*/Page.navigate/Runtime.* 在进程内由上层盲态闸门控制，诊断 TCP 全拒）
+    for (const m of [
+      'DOM.getOuterHTML',
+      'DOM.performSearch',
+      'DOM.getSearchResults',
+      'Page.captureScreenshot',
+      'Page.getResourceContent',
+      'Page.startScreencast',
+      'Page.printToPDF',
+      'Accessibility.getFullAXTree',
+      'Network.getResponseBody',
+      'Network.getCookies',
+      'Storage.getCookies',
+      'Fetch.enable',
+      'Fetch.getResponseBody',
+      'Tracing.start',
+      'Debugger.enable',
+      'Debugger.getScriptSource',
+      'Profiler.start',
+      'HeapProfiler.takeHeapSnapshot',
+    ]) {
+      expect(isTaintedBlockedCdpMethod(m)).toBe(true);
+    }
+
+    h.forwarded.length = 0;
+    await h.model.dispatchCommand(2, 'DOM.getOuterHTML', { nodeId: 1 }, pageSes);
+    await h.model.dispatchCommand(3, 'DOM.performSearch', { query: 'secret' }, pageSes);
+    await h.model.dispatchCommand(4, 'Page.captureScreenshot', {}, pageSes);
+    await h.model.dispatchCommand(5, 'Fetch.enable', {}, pageSes);
+    expect(h.forwarded).toHaveLength(0);
+    expect(h.host.capture).not.toHaveBeenCalled();
+    for (const id of [2, 3, 4, 5]) {
+      expect(h.responses.find((r) => r.id === id)?.error?.message).toBe(ERR_TAINTED_BLOCKED);
+    }
+
+    // Fetch.enable 被阻断后不得写入 stateLedger：dispose 不得发 Fetch.disable
+    // 先检查 Target.getTargetInfo 脱敏（url/title 均置空）
+    await h.model.dispatchCommand(6, 'Target.getTargetInfo', {}, pageSes);
+    const infoResp = h.responses.find((r) => r.id === 6)?.result as { targetInfo?: { url: string; title: string } };
+    expect(infoResp?.targetInfo?.url).toBe('');
+    expect(infoResp?.targetInfo?.title).toBe('');
+
+    // 出站观测事件全部压制；弹窗事件保留结构但清空 message/defaultPrompt/url
+    h.sentFrames.length = 0;
+    h.emitCdp(60, 'Runtime.consoleAPICalled', { args: [{ value: 'SUPERSECRET' }] });
+    h.emitCdp(60, 'Network.responseReceivedExtraInfo', { headers: { 'set-cookie': 'sid=SECRET' } });
+    h.emitCdp(60, 'Page.screencastFrame', { data: 'base64' });
+    h.emitCdp(60, 'Page.javascriptDialogOpening', {
+      type: 'prompt',
+      message: 'Enter secret token',
+      defaultPrompt: 'SUPERSECRET',
+      url: 'https://secret.example',
+    });
+    expect(h.sentFrames).toHaveLength(1);
+    expect(h.sentFrames[0]?.method).toBe('Page.javascriptDialogOpening');
+    expect(h.sentFrames[0]?.params).toMatchObject({
+      type: 'prompt',
+      message: '',
+      defaultPrompt: '',
+      url: '',
+    });
+
+    h.model.dispose();
+    expect(h.forwarded.some((f) => f.method === 'Fetch.disable')).toBe(false);
+  });
+
+  it('在途 CDP 命令遭遇并发 taint→releaseContext 仍被 taintedGeneration 双检拦截（in-process 观测命令 + diagnosticTcp Runtime.evaluate），绝不吐回明文', async () => {
+    // 1) in-process：在途 Network.getResponseBody 遭遇 taint→releaseContext
+    const t: BuiltinBridgeTarget = {
+      ...makeTarget(61),
+      secretContextId: 'builtin:iso-agent-e:s1:2',
+    };
+    const h = makeTaintHarness([t]);
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+
+    h.setHoldMethod('Network.getResponseBody');
+    const pending = h.model.dispatchCommand(2, 'Network.getResponseBody', { requestId: 'r1' }, pageSes);
+    await vi.waitFor(() => expect(h.forwarded.some((f) => f.method === 'Network.getResponseBody')).toBe(true));
+
+    h.registry.markTainted('builtin:iso-agent-e:s1:2', { sessionId: 's1', origin: 'https://a.example', reason: 'secret-fill' });
+    h.registry.releaseContext('builtin:iso-agent-e:s1:2');
+
+    h.releaseHeld({ body: 'LEAKED_SECRET', base64Encoded: false });
+    await pending;
+
+    const resp = h.responses.find((r) => r.id === 2);
+    expect(resp?.result).toBeUndefined();
+    expect(resp?.error?.message).toBe(ERR_TAINTED_BLOCKED);
+
+    // 2) diagnosticTcp：在途 Runtime.evaluate 遭遇 taint→releaseContext
+    const tDiag: BuiltinBridgeTarget = {
+      ...makeTarget(63),
+      secretContextId: 'builtin:iso-agent-e:s1:4',
+    };
+    const hd = makeTaintHarness([tDiag], { diagnosticTcp: true });
+    await hd.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const diagSes = hd.model.autoAttachedSessionId(tDiag.targetId)!;
+
+    hd.setHoldMethod('Runtime.evaluate');
+    const pendingDiag = hd.model.dispatchCommand(2, 'Runtime.evaluate', { expression: 'document.cookie' }, diagSes);
+    await vi.waitFor(() => expect(hd.forwarded.some((f) => f.method === 'Runtime.evaluate')).toBe(true));
+
+    hd.registry.markTainted('builtin:iso-agent-e:s1:4', { sessionId: 's1', origin: 'https://a.example', reason: 'secret-fill' });
+    hd.registry.releaseContext('builtin:iso-agent-e:s1:4');
+
+    hd.releaseHeld({ result: { value: 'LEAKED_DIAG_SECRET' } });
+    await pendingDiag;
+
+    const respDiag = hd.responses.find((r) => r.id === 2);
+    expect(respDiag?.result).toBeUndefined();
+    expect(respDiag?.error?.message).toBe(ERR_TAINTED_BLOCKED);
+  });
+
+  it('diagnosticTcp 模式下对 tainted 目标与 OOPIF 严格 fail-closed（隐藏目标、拒绝全部命令、taint 即刻 detach）', async () => {
+    const t: BuiltinBridgeTarget = {
+      ...makeTarget(62),
+      secretContextId: 'builtin:iso-agent-e:s1:3',
+    };
+    const h = makeTaintHarness([t], { diagnosticTcp: true });
+    await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
+    const pageSes = h.model.autoAttachedSessionId(t.targetId)!;
+    expect(pageSes).toBeTruthy();
+
+    // 标污后立即可见：旧会话立即 settle + detachedFromTarget，且 getTargets 不再暴露
+    h.registry.markTainted('builtin:iso-agent-e:s1:3', { sessionId: 's1', origin: 'https://a.example', reason: 'secret-fill' });
+    h.model.onContextTainted('builtin:iso-agent-e:s1:3');
+
+    expect(h.settled.some((s) => s.sessionId === pageSes && s.message === ERR_TAINTED_BLOCKED)).toBe(true);
+    expect(
+      h.sentFrames.some(
+        (f) => f.method === 'Target.detachedFromTarget' && (f.params as { sessionId?: string }).sessionId === pageSes,
+      ),
+    ).toBe(true);
+
+    await h.model.dispatchCommand(2, 'Target.getTargets', {});
+    const targetsResp = h.responses.find((r) => r.id === 2)?.result as { targetInfos?: unknown[] };
+    expect(targetsResp?.targetInfos).toEqual([]);
+
+    // 尝试手动 attach 已被标污的目标亦必须拒绝
+    await h.model.dispatchCommand(3, 'Target.attachToTarget', { targetId: t.targetId, flatten: true });
+    expect(h.responses.find((r) => r.id === 3)?.error?.message).toBe(ERR_TAINTED_BLOCKED);
   });
 });

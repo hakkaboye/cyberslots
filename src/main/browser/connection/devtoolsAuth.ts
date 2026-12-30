@@ -15,6 +15,7 @@
  */
 
 import { chromium, type Browser, type ConnectOverCDPTransport } from "playwright-core";
+export type { ConnectOverCDPTransport };
 import WebSocket from "ws";
 
 import { L } from "../../i18n";
@@ -607,10 +608,21 @@ async function openAuthenticatedTransport(
   }
 }
 
+/** 构造 `service ready` 结构化日志摘要（零端口 builtin 进程内连接不输出 numeric debugPort）。 */
+export function serviceReadyLogData(
+  port: number,
+  httpPort: number,
+): Record<string, unknown> {
+  return port > 0
+    ? { debugPort: port, httpPort }
+    : { transport: "in-process", httpPort };
+}
+
 /**
  * 统一 `BrowserService.ensurePw` 的连接入口（保持 `BrowserService.ts` 零额外分支）：
+ * - Builtin 零 TCP 进程内传输（port === 0 且支持 `createInProcessTransport`）：直连进程内 `ConnectOverCDPTransport`；
  * - Everyday 且带合法 `wsPath`：直连回环认证 WS 并通过 `ConnectOverCDPTransport` 接管；
- * - 其余宿主（managed / builtin / 无 wsPath 的 legacy everyday）：沿用 `http://127.0.0.1:${port}`。
+ * - 其余宿主（managed / legacy 测试 stub）：沿用 `http://127.0.0.1:${port}`。
  */
 export async function connectOverCdpForHost(
   host: BrowserHostLike,
@@ -618,6 +630,21 @@ export async function connectOverCdpForHost(
   fallbackTimeoutMs: number,
   deps?: OpenAuthWsDeps,
 ): Promise<Browser> {
+  const inProcessHost = host as {
+    createInProcessTransport?: () => ConnectOverCDPTransport & { isClosed(): boolean };
+  };
+  if (port === 0 && typeof inProcessHost.createInProcessTransport === "function") {
+    const transport = inProcessHost.createInProcessTransport();
+    try {
+      if (transport.isClosed()) {
+        throw new Error(L("内置进程内 CDP 传输在移交 Playwright 前已关闭", "In-process builtin CDP transport closed before Playwright handoff"));
+      }
+      return await chromium.connectOverCDP(transport, { timeout: fallbackTimeoutMs });
+    } catch (err) {
+      transport.close();
+      throw err;
+    }
+  }
   if (isEverydayCdpHost(host)) {
     const candidate = host.getAttachCandidate();
     if (candidate?.wsPath && candidate.port === port) {

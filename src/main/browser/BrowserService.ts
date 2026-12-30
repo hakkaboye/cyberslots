@@ -36,6 +36,7 @@ import { log } from "../log/logger";
 import { sleep, withTimeout } from "../util/async";
 import { ActingLedger } from "../actingLedger";
 import { ApprovalBroker, ApprovalEnvelopeRouter } from "../infra/approvalBroker";
+import type { SecretContextRegistry } from "../infra/secretContextRegistry";
 import { MCP_CALL_BODY_MAX, McpLoopback, type BuiltinMcpGatewayServer } from "../infra/mcpLoopback";
 import { BROWSER_MCP as MCP_SERVER, MCP_SCRIPT_TIMEOUT_MS } from "../infra/mcpServerScript";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
@@ -140,7 +141,7 @@ import {
   toSessionBucket,
   type SessionBucket,
 } from "./sessionBucket";
-import { cancelEverydayPendingAttach, connectOverCdpForHost } from "./connection/devtoolsAuth";
+import { cancelEverydayPendingAttach, connectOverCdpForHost, serviceReadyLogData } from "./connection/devtoolsAuth";
 import {
   dropPageCdp as dropRuntimePageCdp,
   clearSnapshotBoxes,
@@ -400,8 +401,10 @@ export class BrowserService {
     private readonly settings: SettingsStore,
     /** builtin 模式的宿主依赖（内置浏览器内核）；装配层注入，缺省时 builtin 不可用。 */
     private readonly webBrowser?: WebBrowserService,
+    /** 跨模块污点注册表（D17 叶子，装配层单实例注入，可选以兼容单测）。 */
+    private readonly secretRegistry?: SecretContextRegistry,
   ) {
-    this.host = createBrowserHost(settings, webBrowser);
+    this.host = createBrowserHost(settings, webBrowser, secretRegistry);
     // 退出钩子绑定宿主身份：换宿主后旧宿主的迟到退出不得清新连接。
     this.installExitHook(this.host);
   }
@@ -701,7 +704,7 @@ export class BrowserService {
       await this.scheduleTeardown(L("宿主模式已切换", "Host mode switched"));
       this.host.setTargetsChangedHook?.(null);
       this.host.stop();
-      this.host = createBrowserHost(this.settings, this.webBrowser);
+      this.host = createBrowserHost(this.settings, this.webBrowser, this.secretRegistry);
       this.missingExecutableMode = undefined;
       this.installExitHook(this.host);
       log.info("browser", "host mode switched", { mode });
@@ -767,7 +770,7 @@ export class BrowserService {
       this.assertCurrent(epoch, host, life);
       this.status = "running";
       this.missingExecutableMode = undefined;
-      log.info("browser", "service ready", { debugPort: port, httpPort: this.mcp.port });
+      log.info("browser", "service ready", serviceReadyLogData(port, this.mcp.port));
     } catch (err) {
       if (epoch === this.connEpoch && host === this.host && life === this.lifecycle) {
         this.status = "error";
@@ -1056,6 +1059,8 @@ export class BrowserService {
     host: BrowserHostLike,
     life: number,
   ): Promise<void> {
+    // 含 builtin 零 TCP 进程内连接（port === 0）：先校验 `pwBrowser.isConnected()` 再复用，
+    // 切宿主/stop 会先置 `pwBrowser = undefined` 并清场，因此不会把旧连接误复用到新宿主。
     if (this.pwBrowser?.isConnected() && this.connectedPort === port) return;
     const old = this.pwBrowser;
     this.pwBrowser = undefined;

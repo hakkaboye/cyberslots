@@ -35,7 +35,8 @@ import net, { type Socket } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
-import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
+import { SecretContextRegistry } from '../infra/secretContextRegistry';
+import { BuiltinCdpBridge, ERR_TAINTED_BLOCKED, rpcTimeoutMs, type BuiltinBridgeTarget, type BuiltinOopifBridgeEvent } from './builtinCdpBridge';
 import { BuiltinBrowserHost } from './BuiltinBrowserHost';
 import { log } from '../log/logger';
 
@@ -147,8 +148,11 @@ class CdpClient {
     });
   }
 
-  static async connect(url: string): Promise<CdpClient> {
-    const ws = new WebSocket(url);
+  static async connect(url: string, authToken?: string): Promise<CdpClient> {
+    const ws = new WebSocket(
+      url,
+      authToken ? { headers: { Authorization: `Bearer ${authToken}` } } : undefined,
+    );
     await new Promise<void>((resolve, reject) => {
       ws.once('open', () => resolve());
       ws.once('error', reject);
@@ -188,9 +192,11 @@ async function connectBridge(initial: BuiltinBridgeTarget[]) {
   const fb = fakeBackend(initial);
   const bridge = new BuiltinCdpBridge(fb.backend);
   const port = await bridge.start();
-  const res = await fetch(`http://127.0.0.1:${port}/json/version`);
+  const res = await fetch(`http://127.0.0.1:${port}/json/version`, {
+    headers: { Authorization: `Bearer ${bridge.authToken}` },
+  });
   const meta = (await res.json()) as { webSocketDebuggerUrl?: string };
-  const client = await CdpClient.connect(meta.webSocketDebuggerUrl!);
+  const client = await CdpClient.connect(meta.webSocketDebuggerUrl!, bridge.authToken);
   return { fb, bridge, client };
 }
 
@@ -439,7 +445,7 @@ async function waitFor(pred: () => boolean, ms = 1_000): Promise<void> {
  *  2) 造「关停窗口内新来的升级请求」—— 断言它永远看不到 101，且 stop 返回时已关闭。
  * `state` 是可变快照（事件异步到达），断言前用 waitFor 收敛。
  */
-function rawConnect(port: number): {
+function rawConnect(port: number, authToken: string): {
   socket: Socket;
   state: { connected: boolean; saw101: boolean; closed: boolean };
   connectedP: Promise<void>;
@@ -459,6 +465,7 @@ function rawConnect(port: number): {
       socket.write(
         'GET /cdp HTTP/1.1\r\n' +
           `Host: 127.0.0.1:${port}\r\n` +
+          `Authorization: Bearer ${authToken}\r\n` +
           'Upgrade: websocket\r\n' +
           'Connection: Upgrade\r\n' +
           'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
@@ -844,14 +851,14 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     // 已纳管连接：裸客户端完成升级后**不回 close 帧** → stop 的 close 握手落到 250ms
     // terminate 兜底。这段窗口里 http 仍在监听，下面的「新 WS」才真的落在 stop 窗口内
     // （否则测到的只是「端口已关」，对未纳管残留毫无判别力）。
-    const managed = rawConnect(port);
+    const managed = rawConnect(port, bridge.authToken);
     await managed.connectedP;
     await waitFor(() => managed.state.saw101);
     expect(managed.state.saw101).toBe(true);
 
     const stopping = bridge.stop();
     // stop 入口已同步进入 stopping：此刻发起的升级请求必须被拒。
-    const late = rawConnect(port);
+    const late = rawConnect(port, bridge.authToken);
     await late.connectedP;
     expect(late.state.connected).toBe(true); // TCP 确实连到了仍在监听的 server
 
@@ -867,7 +874,7 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     managed.socket.destroy();
 
     // stop 之后：旧端口不再接纳任何新连接（连接直接被拒，绝无 101）。
-    const after = rawConnect(port);
+    const after = rawConnect(port, bridge.authToken);
     const outcome = await after.connectedP.then(
       () => 'connected' as const,
       () => 'refused' as const,
@@ -882,7 +889,7 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     const bridge = new BuiltinCdpBridge(fb.backend);
     const oldPort = await bridge.start();
     // 撑开关停窗口（同上：不回 close 帧 → 250ms 兜底）。
-    const managed = rawConnect(oldPort);
+    const managed = rawConnect(oldPort, bridge.authToken);
     await managed.connectedP;
     await waitFor(() => managed.state.saw101);
 
@@ -900,7 +907,7 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     expect(bridge.listeningPort).toBe(newPort);
 
     // 新端点真的可用：握手 + 命令往返都通（拿将死端口的话这里必然连不上）。
-    const client = await CdpClient.connect(`ws://127.0.0.1:${newPort}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${newPort}/cdp`, bridge.authToken);
     const version = (await client.send('Browser.getVersion')) as { protocolVersion: string };
     expect(version.protocolVersion).toBe('1.3');
 
@@ -914,7 +921,7 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     const fb = fakeBackend([target(42)]);
     const bridge = new BuiltinCdpBridge(fb.backend);
     const p1 = await bridge.start();
-    const c1 = await CdpClient.connect(`ws://127.0.0.1:${p1}/cdp`);
+    const c1 = await CdpClient.connect(`ws://127.0.0.1:${p1}/cdp`, bridge.authToken);
 
     await bridge.stop();
     await expect(c1.closeCode).resolves.toBe(1001);
@@ -923,7 +930,7 @@ describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () =
     const p2 = await bridge.start();
     expect(p2).toBeGreaterThan(0);
     expect(bridge.listeningPort).toBe(p2);
-    const c2 = await CdpClient.connect(`ws://127.0.0.1:${p2}/cdp`);
+    const c2 = await CdpClient.connect(`ws://127.0.0.1:${p2}/cdp`, bridge.authToken);
     const version = (await c2.send('Browser.getVersion')) as { protocolVersion: string };
     expect(version.protocolVersion).toBe('1.3');
     // 新连接按新代走完整握手面（目标重放），桥状态没有跨代残留。
@@ -985,7 +992,7 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       userAgent: () => 'UA',
     });
     const port = await bridge.start();
-    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
     try {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -1024,7 +1031,7 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       userAgent: () => 'UA',
     });
     const port = await bridge.start();
-    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
     try {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -1064,7 +1071,7 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
     const { backend } = fakeBackend([target(77)]);
     const bridge = new BuiltinCdpBridge(backend);
     const port = await bridge.start();
-    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
     try {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -1113,7 +1120,7 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       userAgent: () => 'UA',
     });
     const port = await bridge.start();
-    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
     try {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -1162,7 +1169,7 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       userAgent: () => 'UA',
     });
     const port = await bridge.start();
-    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`);
+    const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
     try {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
@@ -1184,6 +1191,176 @@ describe('BuiltinCdpBridge Phase 1 — 状态回滚 / ExecutionContext 缓存 / 
       expect(sent.some((m) => m.method === 'Page.reload' && !m.targetSessionId)).toBe(true);
     } finally {
       await client.close().catch(() => undefined);
+      await bridge.stop();
+    }
+  });
+});
+
+describe('BuiltinCdpBridge · Wave 4 Step 4.1b Channel F（零 TCP 进程内传输 + 诊断 TCP 鉴权与污点隔离）', () => {
+  it('createInProcessTransport 零 TCP 直传 JS 对象，全量 onmessage/onclose 经单一 FIFO queueMicrotask 派发且忽略 undefined 置空', async () => {
+    const fb = fakeBackend([target(42)]);
+    const bridge = new BuiltinCdpBridge(fb.backend);
+    expect(bridge.listeningPort).toBe(0);
+
+    const transport = bridge.createInProcessTransport();
+    const logEvents: string[] = [];
+    transport.onmessage = (msg) => {
+      const m = msg as { id?: number; method?: string; error?: { message?: string } };
+      logEvents.push(m.id !== undefined ? `resp:${m.id}:${m.error?.message ?? 'ok'}` : `evt:${m.method}`);
+    };
+    transport.onclose = (reason) => {
+      logEvents.push(`close:${reason ?? ''}`);
+    };
+
+    // 发送同步命令：响应必须经 queueMicrotask 异步到达，绝不可在 send() 返回前同步触发 onmessage
+    transport.send({ id: 1, method: 'Browser.getVersion', params: {} });
+    expect(logEvents).toEqual([]);
+    await Promise.resolve();
+    expect(logEvents).toEqual(['resp:1:ok']);
+
+    // Playwright _onClose 置空 undefined 不得抹掉已绑定的监听器
+    transport.onmessage = undefined;
+    transport.onclose = undefined;
+    expect(typeof transport.onmessage).toBe('function');
+    expect(typeof transport.onclose).toBe('function');
+
+    // 在途命令挂起时执行 bridge.stop()：flushPending 终态帧必须先于单次 onclose 到达
+    transport.send({ id: 2, method: 'Target.setAutoAttach', params: { autoAttach: true, flatten: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+    fb.state.hang.add('Runtime.evaluate');
+    const ses = (await (async () => {
+      // 从 bridge 的新连接验证挂起命令在 stop 时的 FIFO 顺序
+      const t2 = bridge.createInProcessTransport();
+      const seq: string[] = [];
+      let autoSes = '';
+      t2.onmessage = (msg) => {
+        const m = msg as { id?: number; method?: string; params?: { sessionId?: string }; error?: { message?: string } };
+        if (m.method === 'Target.attachedToTarget' && m.params?.sessionId) autoSes = m.params.sessionId;
+        if (m.id === 99) seq.push(`resp:99:${m.error?.message ?? 'ok'}`);
+      };
+      t2.onclose = (reason) => seq.push(`close:${reason ?? ''}`);
+      t2.send({ id: 1, method: 'Target.setAutoAttach', params: { autoAttach: true, flatten: true } });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(autoSes).toBeTruthy();
+
+      t2.send({ id: 99, method: 'Runtime.evaluate', params: { expression: '1' }, sessionId: autoSes });
+      await sentTo(fb, 'Runtime.evaluate');
+      await bridge.stop();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(seq).toEqual(['resp:99:Bridge disposed', 'close:Bridge disposed']);
+      expect(t2.isClosed()).toBe(true);
+      expect(() => t2.send({ id: 100, method: 'Browser.getVersion', params: {} })).toThrow();
+      return autoSes;
+    })());
+    expect(ses).toBeTruthy();
+    expect(bridge.listeningPort).toBe(0);
+  });
+
+  it('诊断 TCP 强制鉴权：拒无 token / 错 token / ?token= query / 任意 Origin / 冲突头 / 非精确路径，并对 tainted 目标 fail-closed', async () => {
+    const registry = new SecretContextRegistry();
+    const taintedTarget: BuiltinBridgeTarget = {
+      ...target(42, 's1', 'https://secret.example/'),
+      secretContextId: 'builtin:iso-agent-e:s1:9',
+    };
+    const cleanTarget = target(43, 's1', 'https://public.example/');
+    const fb = fakeBackend([taintedTarget, cleanTarget]);
+    const bridge = new BuiltinCdpBridge(fb.backend, { secretRegistry: registry });
+    const port = await bridge.start();
+    try {
+      // 1) 无 token → 401
+      const noAuth = await fetch(`http://127.0.0.1:${port}/json/version`);
+      expect(noAuth.status).toBe(401);
+
+      // 2) 错误 token（含不等长）→ 401
+      const badAuth = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        headers: { Authorization: 'Bearer wrong' },
+      });
+      expect(badAuth.status).toBe(401);
+
+      // 3) ?token= query 参数即使带正确 header 也必须 401
+      const queryAuth = await fetch(`http://127.0.0.1:${port}/json/version?token=${bridge.authToken}`, {
+        headers: { Authorization: `Bearer ${bridge.authToken}` },
+      });
+      expect(queryAuth.status).toBe(401);
+
+      // 4) 任意 Origin 头即使带正确 Bearer token 也必须 403
+      const originAuth = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        headers: {
+          Authorization: `Bearer ${bridge.authToken}`,
+          Origin: 'https://evil.example',
+        },
+      });
+      expect(originAuth.status).toBe(403);
+
+      // 5) 冲突双鉴权头 → 401
+      const conflictAuth = await fetch(`http://127.0.0.1:${port}/json/version`, {
+        headers: {
+          Authorization: `Bearer ${bridge.authToken}`,
+          'x-devtools-auth-token': 'mismatch',
+        },
+      });
+      expect(conflictAuth.status).toBe(401);
+
+      // 6) WS upgrade 拒无 token / 带 Origin / 非精确路径 /cdp/extra
+      const expectWsReject = (url: string, headers?: Record<string, string>) =>
+        new Promise<number>((resolve, reject) => {
+          const ws = new WebSocket(url, headers ? { headers } : undefined);
+          ws.once('unexpected-response', (_req, res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          });
+          ws.once('open', () => {
+            ws.close();
+            reject(new Error('expected WS rejection'));
+          });
+          ws.once('error', () => undefined);
+        });
+      expect(await expectWsReject(`ws://127.0.0.1:${port}/cdp`)).toBe(401);
+      expect(
+        await expectWsReject(`ws://127.0.0.1:${port}/cdp`, {
+          Authorization: `Bearer ${bridge.authToken}`,
+          Origin: 'http://127.0.0.1:3000',
+        }),
+      ).toBe(403);
+      expect(
+        await expectWsReject(`ws://127.0.0.1:${port}/cdp/extra`, {
+          Authorization: `Bearer ${bridge.authToken}`,
+        }),
+      ).toBe(401);
+
+      // 7) 合法诊断客户端先连接并附着；随后目标标污 → 即刻 detach + /json/list 隐身 + 无法再次 attach
+      const client = await CdpClient.connect(`ws://127.0.0.1:${port}/cdp`, bridge.authToken);
+      try {
+        await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+        await client.waitEvent(
+          (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(42),
+        );
+        const ses42 = client.events.find(
+          (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(42),
+        )!.params.sessionId as string;
+
+        registry.markTainted('builtin:iso-agent-e:s1:9', { sessionId: 's1', origin: 'https://secret.example', reason: 'secret-fill' });
+        await client.waitEvent(
+          (e) => e.method === 'Target.detachedFromTarget' && e.params.sessionId === ses42,
+        );
+
+        const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, {
+          headers: { Authorization: `Bearer ${bridge.authToken}` },
+        });
+        expect(listRes.status).toBe(200);
+        const list = (await listRes.json()) as Array<{ targetId: string }>;
+        expect(list.map((x) => x.targetId)).toEqual([tid(43)]);
+
+        await expect(
+          client.send('Target.attachToTarget', { targetId: tid(42), flatten: true }),
+        ).rejects.toThrow(ERR_TAINTED_BLOCKED);
+      } finally {
+        await client.close().catch(() => undefined);
+      }
+    } finally {
       await bridge.stop();
     }
   });
