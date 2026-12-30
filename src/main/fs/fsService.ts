@@ -806,8 +806,39 @@ async function gitStatusInRepo(
 
   const ignoredPromise = (async (): Promise<string[]> => {
     const { checkoutKey } = snapshot.identity;
-    if (!opts?.fresh && snapshot.ignoreSig) {
-      const cached = checkoutGitSnapshotService.getCachedFsIgnored(checkoutKey, snapshot.ignoreSig);
+    const ignoreEpoch = checkoutGitSnapshotService.epochOf(checkoutKey);
+    // 将快照已见的嵌套 .gitignore（及未跟踪目录直下 .gitignore）stat 戳并入忽略缓存键，
+    // 零全仓遍历、零额外 git spawn，避免新建/修改子目录 .gitignore 后继续命中旧 5s 缓存。
+    let effectiveIgnoreSig = opts?.fresh ? null : snapshot.ignoreSig;
+    if (effectiveIgnoreSig) {
+      const nestedIgnorePaths = new Set<string>();
+      for (const rec of snapshot.records) {
+        if (rec.path !== '.gitignore' && rec.path.endsWith('/.gitignore')) {
+          nestedIgnorePaths.add(join(top, rec.path));
+        }
+      }
+      for (const dirEntry of untrackedDirs) {
+        nestedIgnorePaths.add(join(dirEntry.absDir, '.gitignore'));
+      }
+      if (nestedIgnorePaths.size > 0) {
+        const sortedPaths = [...nestedIgnorePaths].sort();
+        const capped = sortedPaths.slice(0, 32);
+        const tokens = await Promise.all(
+          capped.map(async (p) => {
+            try {
+              const s = await stat(p, { bigint: true });
+              return `${p}@${s.size}:${s.ino}:${s.mtimeNs}`;
+            } catch {
+              return `${p}@missing`;
+            }
+          }),
+        );
+        const overflow = sortedPaths.length > capped.length ? `|ov:${sortedPaths.length}` : '';
+        effectiveIgnoreSig = `${effectiveIgnoreSig}|N:${tokens.join(',')}${overflow}`;
+      }
+    }
+    if (effectiveIgnoreSig) {
+      const cached = checkoutGitSnapshotService.getCachedFsIgnored(checkoutKey, effectiveIgnoreSig);
       if (cached !== undefined) {
         return mapIgnoredList(cached);
       }
@@ -824,8 +855,8 @@ async function gitStatusInRepo(
       for (const rec of parsePorcelainV1Z(stdout)) {
         if (rec.xy === '!!') relIgnored.push(rec.path);
       }
-      if (snapshot.ignoreSig) {
-        checkoutGitSnapshotService.setCachedFsIgnored(checkoutKey, snapshot.ignoreSig, relIgnored);
+      if (effectiveIgnoreSig && checkoutGitSnapshotService.epochOf(checkoutKey) === ignoreEpoch) {
+        checkoutGitSnapshotService.setCachedFsIgnored(checkoutKey, effectiveIgnoreSig, relIgnored);
       }
       return mapIgnoredList(relIgnored);
     } catch {

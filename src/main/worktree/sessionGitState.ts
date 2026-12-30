@@ -1056,7 +1056,8 @@ export async function classifySessionChangeGitStatesDetailed(
       .join('\u0000'),
   ].join('\u0002');
 
-  let retries = 0;
+  let slotRetries = 0;
+  let epochRetries = 0;
   let forceSnapshotFresh = opts?.snapshotFresh === true;
   for (;;) {
     const callStartedSeq = checkoutGitSnapshotService.nextSnapshotSeq();
@@ -1071,8 +1072,8 @@ export async function classifySessionChangeGitStatesDetailed(
         }
         if (classifyResultCache.get(key) !== cached) {
           // 并发刷新已更新或淘汰旧缓存槽位：重查最新槽位，严禁返回已被替换的旧缓存。
-          if (retries < 2) {
-            retries += 1;
+          if (slotRetries < 2) {
+            slotRetries += 1;
             continue;
           }
           forceSnapshotFresh = true;
@@ -1089,8 +1090,8 @@ export async function classifySessionChangeGitStatesDetailed(
         const existing = classifyInflight.get(key);
         if (existing && existing.epoch === startEpoch) {
           const shared = await existing.promise;
-          if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
-            retries += 1;
+          if (compositeEpochForRoots(roots) !== startEpoch && epochRetries < 1) {
+            epochRetries += 1;
             continue;
           }
           return { states: new Map(shared.resolved.states), checkFailed: shared.resolved.checkFailed };
@@ -1125,8 +1126,8 @@ export async function classifySessionChangeGitStatesDetailed(
     });
     classifyInflight.set(key, { epoch: startEpoch, promise: runPromise });
     const { resolved, preFp, preFpDoneSeq } = await runPromise;
-    if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
-      retries += 1;
+    if (compositeEpochForRoots(roots) !== startEpoch && epochRetries < 1) {
+      epochRetries += 1;
       continue;
     }
     if (!resolved.checkFailed && preFp !== null && compositeEpochForRoots(roots) === startEpoch) {

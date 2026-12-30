@@ -180,6 +180,10 @@ function branchFromHeadText(headText: string | undefined): string | null {
 
 export class CheckoutGitSnapshotService {
   private globalEpoch = 0;
+  /** 仓级失效单调计数与有界环形事件表：仅在当前解析仓（或环形溢出）受影响时才 bump，避免无关仓写操作误伤缓存（Round-8 P1）。 */
+  private repoInvalidateSeq = 0;
+  private readonly repoInvalidateEvents: Array<{ key: string; seq: number }> = [];
+  private static readonly MAX_REPO_INVALIDATE_EVENTS = 32;
   /** 严格单调递增的快照采样序列号（抗完成时间回写竞态与 Windows 15.6ms Date.now 粗粒度时钟）。 */
   private snapshotSeq = 0;
   private readonly checkoutEpochs = new Map<string, number>();
@@ -319,6 +323,11 @@ export class CheckoutGitSnapshotService {
     }
     const norm = normalizeDirKey(targetKey);
     if (scope === 'repo') {
+      this.repoInvalidateSeq += 1;
+      this.repoInvalidateEvents.push({ key: norm, seq: this.repoInvalidateSeq });
+      if (this.repoInvalidateEvents.length > CheckoutGitSnapshotService.MAX_REPO_INVALIDATE_EVENTS) {
+        this.repoInvalidateEvents.shift();
+      }
       const mapped = this.dirToCheckoutKey.get(norm);
       const repoKey = this.repoToCheckouts.has(norm)
         ? norm
@@ -364,6 +373,7 @@ export class CheckoutGitSnapshotService {
     }
 
     const startGlobal = this.globalEpoch;
+    const startRepoInv = this.repoInvalidateSeq;
     const p = (async (): Promise<ResolveCheckoutIdentityResult> => {
       const res = await gitReadRaw(dir, ['rev-parse', '--show-toplevel', '--git-dir', '--git-common-dir'], 8000);
       if (res.code !== 0) {
@@ -409,6 +419,19 @@ export class CheckoutGitSnapshotService {
           this.repoToCheckouts.set(repoLockKey, set);
         }
         set.add(checkoutKey);
+        if (this.repoInvalidateSeq !== startRepoInv) {
+          const ringOverflowed =
+            this.repoInvalidateEvents.length >= CheckoutGitSnapshotService.MAX_REPO_INVALIDATE_EVENTS &&
+            this.repoInvalidateEvents[0]!.seq > startRepoInv + 1;
+          const touchedThisRepo =
+            ringOverflowed ||
+            this.repoInvalidateEvents.some(
+              (ev) => ev.seq > startRepoInv && (ev.key === repoLockKey || ev.key === checkoutKey || ev.key === dirKey),
+            );
+          if (touchedThisRepo) {
+            this.bumpCheckoutEpoch(checkoutKey);
+          }
+        }
         return result;
       }
       return { kind: 'git', identity };
