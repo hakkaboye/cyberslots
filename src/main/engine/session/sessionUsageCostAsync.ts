@@ -117,6 +117,7 @@ export interface UsageAsyncHost {
 
 export class SessionUsageAsyncCoordinator {
   private readonly usageStatsInFlight = new Map<string, Promise<UsageStatsResult>>();
+  private usageInFlightGen = 0;
   private readonly pricingTableIds = new WeakMap<PricingEntry[], number>();
   private nextPricingTableId = 1;
   private readonly timingCache = new BoundedLruCache<string, TimingCacheEntry>({
@@ -135,11 +136,15 @@ export class SessionUsageAsyncCoordinator {
   forgetSession(sessionId: string): void {
     this.timingCache.delete(sessionId);
     this.ownCostCache.delete(sessionId);
+    this.usageInFlightGen += 1;
+    this.usageStatsInFlight.clear();
   }
 
   clearAll(): void {
     this.timingCache.clear();
     this.ownCostCache.clear();
+    this.usageInFlightGen += 1;
+    this.usageStatsInFlight.clear();
   }
 
   private async readColdTimingSummary(
@@ -178,7 +183,7 @@ export class SessionUsageAsyncCoordinator {
       summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
     }
     const postStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
-    if (ok && expectedStamp && postStamp && postStamp === expectedStamp) {
+    if (ok && expectedStamp && postStamp && postStamp === expectedStamp && this.host.sessions.has(sessionId)) {
       this.timingCache.set(sessionId, { stamp: postStamp, createdAt, summary });
     }
     return { summary, ok, postStamp };
@@ -216,11 +221,14 @@ export class SessionUsageAsyncCoordinator {
         }
         if (cold.degraded && !cold.resident && cold.stamp === '0') {
           if (prefetchedMessagesOrMemo.get(sessionId) === p) prefetchedMessagesOrMemo.delete(sessionId);
-          return rows as UsageRow[];
+          // 即使磁盘冷读 4 次重试耗尽，仍对台账自身 cumulativeRowView 链做差值，防 Claude 累计行双计通胀（Round-8 P1）。
+          msgs = [];
+        } else {
+          msgs = cold.messages;
         }
-        msgs = cold.messages;
       } else {
-        msgs = (await this.host.messageStore.readMessagesColdAsync(sessionId)).messages;
+        const cold = await this.host.messageStore.readMessagesColdAsync(sessionId);
+        msgs = cold.degraded && !cold.resident && cold.stamp === '0' ? [] : cold.messages;
       }
       const chain = [
         ...baselineSnapshots(msgs, this.host.sessions.get(sessionId)?.meta.createdAt),
@@ -294,6 +302,7 @@ export class SessionUsageAsyncCoordinator {
     const usageGroupingEnabled = settings.usageGrouping?.enabled === true;
     const pricingTbl = pricingTable();
     const preStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
+    if (!this.host.sessions.has(sessionId)) return null;
     let rawLiveRows: UsageRow[];
     let rowsOk = true;
     try {
@@ -402,7 +411,8 @@ export class SessionUsageAsyncCoordinator {
       !prefetched?.degraded &&
       preStamp &&
       timing.postStamp === preStamp &&
-      !hasCheckpoint
+      !hasCheckpoint &&
+      this.host.sessions.has(sessionId)
     ) {
       this.ownCostCache.set(sessionId, {
         stamp: preStamp,
@@ -511,6 +521,8 @@ export class SessionUsageAsyncCoordinator {
       settings.cnyRate,
       settings.usageGrouping?.enabled === true ? 1 : 0,
       ptId,
+      this.usageInFlightGen,
+      claudeAliasFingerprint(),
     ].join('\0');
     const existing = this.usageStatsInFlight.get(inflightKey);
     if (existing) return existing;
@@ -561,6 +573,7 @@ export class SessionUsageAsyncCoordinator {
         while (cursor < liveSessions.length) {
           const s = liveSessions[cursor++]!;
           const sid = s.meta.id;
+          if (!this.host.sessions.has(sid)) continue;
           if (acc.startTs > 0) {
             const cached = rowCache.get(sid);
             let mtimeMs =
@@ -590,6 +603,7 @@ export class SessionUsageAsyncCoordinator {
               if (mtimeMs < acc.startTs) continue;
             }
           }
+          if (!this.host.sessions.has(sid)) continue;
           let rows: UsageRow[];
           try {
             rows = await this.host.usageLedgerCoordinator.usageRowsAsync(
@@ -602,6 +616,7 @@ export class SessionUsageAsyncCoordinator {
           } catch {
             rows = rowCache.get(sid)?.rows ?? [];
           }
+          if (!this.host.sessions.has(sid)) continue;
           loadedBySession.set(sid, {
             meta: s.meta,
             rows,

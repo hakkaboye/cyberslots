@@ -258,6 +258,10 @@ export class SessionUsageLedgerCoordinator {
   dropCacheEntry(sessionId: string): void {
     this.dropGen.set(sessionId, (this.dropGen.get(sessionId) ?? 0) + 1);
     this.usageRowCache.delete(sessionId);
+    const prefix = `${sessionId}\0`;
+    for (const k of this.usageRowsInFlight.keys()) {
+      if (k.startsWith(prefix)) this.usageRowsInFlight.delete(k);
+    }
     this.schedulePersistUsageRowCache();
   }
 
@@ -439,6 +443,7 @@ export class SessionUsageLedgerCoordinator {
   clearAll(): void {
     this.clearGen += 1;
     this.dropGen.clear();
+    this.usageRowsInFlight.clear();
     this.disposeTimers();
     this.usageRowCache.clear();
   }
@@ -539,6 +544,8 @@ export class SessionUsageLedgerCoordinator {
     if (!readCold) {
       return this.usageRows(sessionId, fallbackModel, fallbackEngine, sessionCreatedAt, resolvedDerivedKind);
     }
+    const clearGenAtStart = this.clearGen;
+    const dropGenAtStart = this.dropGen.get(sessionId) ?? 0;
     const readStamp = this.host.messageStore.readMessagesStampAsync?.bind(this.host.messageStore);
     const hit = this.usageRowCache.get(sessionId);
     if (
@@ -551,8 +558,14 @@ export class SessionUsageLedgerCoordinator {
       }
       if (!resident) {
         const fullStamp = readStamp ? await readStamp(sessionId) : this.host.messageStore.diskStamp(sessionId);
-        // await 后必须复核驻留态：期间会话若刚加载并写入，绝不返回旧冷缓存。
-        if (!this.host.messageStore.isResident(sessionId) && fullStamp !== undefined && this.isColdUsageHitFresh(hit, fullStamp)) {
+        // await 后必须复核驻留态与代次：期间会话若刚加载、写入、drop 或 clearAll，绝不返回旧冷缓存。
+        if (
+          !this.host.messageStore.isResident(sessionId) &&
+          this.clearGen === clearGenAtStart &&
+          (this.dropGen.get(sessionId) ?? 0) === dropGenAtStart &&
+          fullStamp !== undefined &&
+          this.isColdUsageHitFresh(hit, fullStamp)
+        ) {
           return hit.rows;
         }
       }
@@ -560,8 +573,6 @@ export class SessionUsageLedgerCoordinator {
     const inflightKey = `${sessionId}\0${fallbackModel ?? ''}\0${fallbackEngine ?? ''}\0${sessionCreatedAt ?? ''}\0${suppressQuestions ? 1 : 0}`;
     const existing = this.usageRowsInFlight.get(inflightKey);
     if (existing) return existing;
-    const clearGenAtStart = this.clearGen;
-    const dropGenAtStart = this.dropGen.get(sessionId) ?? 0;
     const p = Promise.resolve().then(async (): Promise<UsageRow[]> => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const cold = await readCold(sessionId);
@@ -597,13 +608,17 @@ export class SessionUsageLedgerCoordinator {
         const stillMatches = nowResident
           ? cold.resident && postStamp === cold.stamp
           : postStamp !== undefined && (cold.stamp === `c:${postStamp}|0` || cold.stamp === `c:${postStamp}`);
+        if (!nowResident && postStamp === '0' && cold.stamp === '0' && !this.host.sessions.has(sessionId)) {
+          return [];
+        }
         if ((postDegraded || extractFailed || !stillMatches) && attempt < 2) continue;
         if (postDegraded || extractFailed || !stillMatches) {
           throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
         }
         const invalidated =
           this.clearGen !== clearGenAtStart ||
-          (this.dropGen.get(sessionId) ?? 0) !== dropGenAtStart;
+          (this.dropGen.get(sessionId) ?? 0) !== dropGenAtStart ||
+          !this.host.sessions.has(sessionId);
         if (!invalidated) {
           const hasJournal = Boolean(postStamp && postStamp.includes('|'));
           this.usageRowCache.set(sessionId, {
