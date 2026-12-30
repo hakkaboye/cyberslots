@@ -33,7 +33,8 @@ import { useConversationSurfaceState } from './stream/ConversationColumnShell';
 import { SURFACE_PROFILES, type PermissionSheetHostMode } from './stream/conversationSurface';
 
 import type { ScriptExplanation, UnifiedMessage } from '@shared/types';
-import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { ASK_BACK_OPTION_ID, isSidecarBlobRef } from '@shared/types';
+import type { MessageBodyPayload } from '@shared/messagePage';
 import { Tip } from './Tip';
 import PopoverSurface from './PopoverSurface';
 import { BrandSpinner } from './brand';
@@ -219,6 +220,76 @@ function PermissionSheet({
   }, [hidden, hasRenderedSheet]);
 
   const [index, setIndex] = useState(0);
+  const clamped = pending.length > 0 ? Math.min(index, pending.length - 1) : 0;
+  const rawCurrent = pending.length > 0 ? pending[clamped]! : null;
+
+  // 若分页传输因超预算把待答 ask_user/permission 转为 bodyRef 延迟占位，先经 sessionMessageBodyGet 自动无损水合；
+  // 水合到位前严禁开放选项点击/关闭/跳过/自由文本提交，防止用户未见完整选项就误答引擎请求。
+  const deferredBodyRef = rawCurrent && isSidecarBlobRef(rawCurrent.bodyRef) ? rawCurrent.bodyRef : undefined;
+  const hydrateKey =
+    rawCurrent && deferredBodyRef ? `${sessionId}\0${rawCurrent.id}\0${deferredBodyRef.ref}` : '';
+  const [hydratedDecision, setHydratedDecision] = useState<{ key: string; body: MessageBodyPayload } | null>(null);
+  const [hydrateError, setHydrateError] = useState<string | null>(null);
+  const [hydrateAttempt, setHydrateAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!rawCurrent || !deferredBodyRef) {
+      setHydrateError(null);
+      return;
+    }
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    if (typeof fetchFn !== 'function') {
+      setHydrateError(hydrateKey);
+      return;
+    }
+    let alive = true;
+    const targetKey = hydrateKey;
+    setHydrateError(null);
+    void fetchFn(sessionId, rawCurrent.id)
+      .then((res) => {
+        if (!alive) return;
+        if (!res?.body || typeof res.body !== 'object') {
+          setHydrateError(targetKey);
+          return;
+        }
+        setHydratedDecision({ key: targetKey, body: res.body });
+      })
+      .catch(() => {
+        if (!alive) return;
+        setHydrateError(targetKey);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [deferredBodyRef, hydrateAttempt, hydrateKey, rawCurrent, sessionId]);
+
+  const currentNeedsHydration = Boolean(rawCurrent && deferredBodyRef && hydratedDecision?.key !== hydrateKey);
+  const current: Decision | null = useMemo(() => {
+    if (!rawCurrent) return null;
+    if (!deferredBodyRef || hydratedDecision?.key !== hydrateKey) return rawCurrent;
+    const body = hydratedDecision.body;
+    if (rawCurrent.kind === 'ask_user') {
+      return {
+        ...rawCurrent,
+        ...(body.text !== undefined ? { body: body.text } : {}),
+        ...(body.question !== undefined ? { question: body.question } : {}),
+        ...(body.options ? { options: body.options } : {}),
+        bodyRef: undefined,
+      };
+    }
+    return {
+      ...rawCurrent,
+      ...(body.text !== undefined ? { body: body.text } : {}),
+      ...(body.previewImage && rawCurrent.browserAction
+        ? { browserAction: { ...rawCurrent.browserAction, previewImage: body.previewImage } }
+        : {}),
+      ...(body.previewImage && rawCurrent.computerAction
+        ? { computerAction: { ...rawCurrent.computerAction, previewImage: body.previewImage } }
+        : {}),
+      bodyRef: undefined,
+    };
+  }, [deferredBodyRef, hydratedDecision, hydrateKey, rawCurrent]);
+
   // 待批复条：只要有被收起的待处理卡就常驻显示（即使上方还有展开卡），
   // 点击恢复展开作答。
   // length>0 时才访问，故此处可安全断言非空。
@@ -257,9 +328,6 @@ function PermissionSheet({
       </div>
     ) : null;
   if (pending.length === 0 && !pendingBar) return null;
-
-  const clamped = pending.length > 0 ? Math.min(index, pending.length - 1) : 0;
-  const current = pending.length > 0 ? pending[clamped]! : null;
 
   // 多条待处理时的分页器（嵌在两类卡片的标题行右侧）。
   const pager =
@@ -307,7 +375,48 @@ function PermissionSheet({
           mission-card 模式走与 ComposerEmbeddedShell 同源的 px-1.5 + rounded-[10px] 紧凑同心几何 */}
       <div className={innerColumnClass}>
         {pendingBar}
-        {current &&
+        {current && currentNeedsHydration ? (
+          <div
+            data-permission-hydrating=""
+            className={`sheet-in flex items-center justify-between gap-3 border ${
+              isCard
+                ? 'rounded-[10px] border-line/80 bg-bg-input px-3 py-2.5 shadow-sm'
+                : 'rounded-2xl border-line bg-bg-panel px-4 py-3 shadow-lg'
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink-soft">
+              {hydrateError === hydrateKey ? (
+                <span className="text-err">{t('readFailed')}</span>
+              ) : (
+                <>
+                  <BrandSpinner size={13} className="shrink-0 text-accent" />
+                  <span className="truncate">{t('loading')}</span>
+                </>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {pager}
+              {hydrateError === hydrateKey && (
+                <button
+                  type="button"
+                  onClick={() => setHydrateAttempt((n) => n + 1)}
+                  className="rounded-full border border-line px-2.5 py-0.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('retry')}
+                </button>
+              )}
+              <IconButton
+                onClick={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
+                bare
+                label={t('decideLaterHint')}
+                className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ChevronDown size={15} />
+              </IconButton>
+            </div>
+          </div>
+        ) : (
+          current &&
           (current.kind === 'ask_user' ? (
             <QuestionCard
               key={current.requestId}
@@ -384,7 +493,8 @@ function PermissionSheet({
               onAnswer={(optionId) => answer(current.requestId, optionId)}
               onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
             />
-          ))}
+          ))
+        )}
       </div>
     </div>
   );

@@ -74,6 +74,11 @@ describe('splitMarkdownAtSafeBlockBoundary', () => {
     const indentedPseudoClose = `Intro\n\n\`\`\`md\nline 1\n    \`\`\`\n\n${'still inside fence\n\n'.repeat(120)}\`\`\`\n\nAfter real close.`;
     const pseudoCut = splitMarkdownAtSafeBlockBoundary(indentedPseudoClose, 400);
     expect(pseudoCut).toBeGreaterThanOrEqual(indentedPseudoClose.indexOf('After real close.'));
+
+    // CommonMark §5.2：有序列表续行缩进（如 `10.\n    ```ts`）内嵌合法代码围栏绝不能在围栏内空行处腰斩
+    const orderedListContinuationFence = `10.\n    \`\`\`ts\n    const a = 1;\n\n${'    const b = 2;\n\n'.repeat(120)}    \`\`\`\n\nAfter list fence.`;
+    const listFenceCut = splitMarkdownAtSafeBlockBoundary(orderedListContinuationFence, 400);
+    expect(listFenceCut).toBeGreaterThanOrEqual(orderedListContinuationFence.indexOf('After list fence.'));
   });
 
   it('巨型表格支持 [0.4x, 1.0x] 回落与 minCutoff 严格推进（点击展开不原地踏步），文末引用/脚注定义整篇保护', () => {

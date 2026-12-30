@@ -381,7 +381,7 @@ export async function offloadTerminalTranscripts(
     out[i] = slim;
     replacements.set(msg, slim);
     offloadedCards += 1;
-    offloadedBytes += payload.length;
+    offloadedBytes += Buffer.byteLength(payload, 'utf8');
   }
 
   return {
@@ -594,14 +594,15 @@ export async function offloadTerminalToolBlobs(
         if (ref) {
           const stats =
             content.additions == null && content.deletions == null ? editChangeCounts(content) : null;
-          const diffRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const payloadBytes = Buffer.byteLength(payload, 'utf8');
+          const diffRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payloadBytes };
           nextContent = {
             ...(nextContent ?? content),
             diff: { path: content.diff.path },
             diffRef,
             ...(stats ? { additions: stats.adds, deletions: stats.dels } : {}),
           };
-          cardBytes += payload.length;
+          cardBytes += payloadBytes;
         }
       }
     }
@@ -616,10 +617,11 @@ export async function offloadTerminalToolBlobs(
       if (payload !== undefined) {
         const ref = await writeBlob(payload, msg.id, 'text');
         if (ref) {
-          const textRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const payloadBytes = Buffer.byteLength(payload, 'utf8');
+          const textRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payloadBytes };
           const { text: _omitted, ...rest } = nextContent ?? content;
           nextContent = { ...rest, textRef };
-          cardBytes += payload.length;
+          cardBytes += payloadBytes;
         }
       }
     }
@@ -827,7 +829,7 @@ export function projectMessagesForDesktop(
         textRef: {
           kind: 'sidecar-blob',
           ref: INLINE_DEFERRED_TRANSCRIPT_REF,
-          bytes: msg.content.text.length,
+          bytes: Buffer.byteLength(msg.content.text, 'utf8'),
         },
       };
     }

@@ -369,7 +369,7 @@ export function projectExtendedBlobsForDesktop(
           patchRef: {
             kind: 'sidecar-blob',
             ref: INLINE_DEFERRED_BODY_REF,
-            bytes: msg.content.patch.length,
+            bytes: Buffer.byteLength(msg.content.patch, 'utf8'),
           },
           ...(stats ? { additions: stats.adds, deletions: stats.dels } : {}),
         };
@@ -381,7 +381,7 @@ export function projectExtendedBlobsForDesktop(
           inputRef: {
             kind: 'sidecar-blob',
             ref: INLINE_DEFERRED_BODY_REF,
-            bytes: msg.content.input.length,
+            bytes: Buffer.byteLength(msg.content.input, 'utf8'),
           },
         };
       }
@@ -392,7 +392,7 @@ export function projectExtendedBlobsForDesktop(
           taskPromptRef: {
             kind: 'sidecar-blob',
             ref: INLINE_DEFERRED_BODY_REF,
-            bytes: msg.content.taskPrompt.length,
+            bytes: Buffer.byteLength(msg.content.taskPrompt, 'utf8'),
           },
         };
       }
@@ -570,6 +570,8 @@ export async function resolveMessageBodyAsync(
         body.skillProposals = c.skillProposals;
       }
       if (c.findings) body.findings = c.findings;
+      if (c.workflow) body.workflow = c.workflow;
+      if (c.monitor) body.monitor = c.monitor;
     }
     if (msg.locations && msg.locations.length > 0) body.locations = msg.locations;
     return { sessionId, storeRev, messageId, kind: msg.kind, body };
@@ -589,6 +591,7 @@ export async function resolveMessageBodyAsync(
       body: {
         text,
         ...(selections ? { selections } : {}),
+        ...(msg.raceResult ? { raceResult: msg.raceResult } : {}),
       },
     };
   }
@@ -623,7 +626,16 @@ export async function resolveMessageBodyAsync(
       const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
       if (typeof raw === 'string') text = raw;
     }
-    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
+    return {
+      sessionId,
+      storeRev,
+      messageId,
+      kind: msg.kind,
+      body: {
+        text,
+        ...(msg.detail ? { errorDetail: msg.detail } : {}),
+      },
+    };
   }
   if (msg.kind === 'system') {
     let text = msg.text;
@@ -631,7 +643,16 @@ export async function resolveMessageBodyAsync(
       const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
       if (typeof raw === 'string') text = raw;
     }
-    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
+    return {
+      sessionId,
+      storeRev,
+      messageId,
+      kind: msg.kind,
+      body: {
+        text,
+        ...(msg.detail !== undefined ? { systemDetail: msg.detail } : {}),
+      },
+    };
   }
   if (msg.kind === 'permission') {
     let text = msg.body;

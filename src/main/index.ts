@@ -148,7 +148,7 @@ import {
   createSessionLinkSettingsPort,
 } from './sessionLink/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import { flushLogsAsync, flushLogsSync, initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { flushLogsAsync, flushLogsSync, initLogger, log, logDir, logMainWithCounts, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
   decideLockFailureAction,
@@ -1086,7 +1086,10 @@ function startApp(): void {
     void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
     // Electron 默认行为继续；崩溃类异常交给系统 crash reporter）。
-    process.on('uncaughtException', (err) => log.error('app.error', 'uncaught exception', undefined, err));
+    process.on('uncaughtException', (err) => {
+      logMainWithCounts('error', 'app.error', 'uncaught exception', undefined, err);
+      flushLogsSync({ emergencyExit: true });
+    });
     process.on('unhandledRejection', (reason) => log.error('app.error', 'unhandled rejection', undefined, reason));
     // Windows toast 通知按 AUMID 归属应用；须与 electron-builder appId 一致，
     // 打包安装后通知才会显示「CyberSlots」名称与图标（否则是 electron.app.Electron）。

@@ -228,10 +228,13 @@ function trailingActivityGroup<T extends StreamMsg>(items: Array<StreamItemOf<T>
 
 /**
  * 透明 plan 快照判定（不落对话流，也不构成在途或活动组封口信号）：
- * 空条目、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
+ * 空条目（且非分页 `bodyRef` 延迟占位）、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
  */
 export function isTransparentPlanMsg(m: StreamMsg): boolean {
-  return m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId <= 0);
+  if (m.kind !== 'plan') return false;
+  if (m.sessionLevel === true || m.turnId <= 0) return true;
+  const hasDeferredBody = (m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob';
+  return (m.entries ?? []).length === 0 && !hasDeferredBody;
 }
 
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {

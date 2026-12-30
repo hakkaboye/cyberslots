@@ -39,6 +39,50 @@ import { projectMessagesForDesktop } from './transcriptSidecar';
 const MIN_PAGE_MAX_BYTES = 4 * 1024;
 const MAX_PAGE_LIMIT = 200;
 
+export interface ColdReadToken {
+  readonly abortedByDelete: boolean;
+  done(): void;
+}
+
+/** 活跃冷读令牌注册表：跟踪在途冷分页/冷索引/存在性读并在会话删除时原子标废，零分支侵入 MessageStore。 */
+export class ColdReadTokenRegistry {
+  private readonly active = new Map<string, Set<{ abortedByDelete: boolean }>>();
+
+  begin(sessionId: string, initiallyDeleting: boolean, onEmpty?: () => void): ColdReadToken {
+    const token = { abortedByDelete: initiallyDeleting };
+    let set = this.active.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.active.set(sessionId, set);
+    }
+    set.add(token);
+    return {
+      get abortedByDelete(): boolean {
+        return token.abortedByDelete;
+      },
+      done: () => {
+        const cur = this.active.get(sessionId);
+        if (!cur) return;
+        cur.delete(token);
+        if (cur.size === 0) {
+          this.active.delete(sessionId);
+          onEmpty?.();
+        }
+      },
+    };
+  }
+
+  abort(sessionId: string): void {
+    const set = this.active.get(sessionId);
+    if (!set) return;
+    for (const token of set) token.abortedByDelete = true;
+  }
+
+  has(sessionId: string): boolean {
+    return (this.active.get(sessionId)?.size ?? 0) > 0;
+  }
+}
+
 export interface MessagePageHost {
   readonly messagesDir: () => string;
   readonly snapshotFile: (sessionId: string) => string;
@@ -49,6 +93,7 @@ export interface MessagePageHost {
   readonly hasPendingEvict?: (sessionId: string) => boolean;
   readonly revFloorOf?: (sessionId: string) => number;
   readonly awaitPendingEvict?: (sessionId: string) => Promise<void>;
+  readonly beginColdRead?: (sessionId: string) => { readonly abortedByDelete: boolean; done: () => void };
   readonly peekResident: (sessionId: string) => { messages: readonly UnifiedMessage[]; rev: number } | undefined;
   readonly readMessagesColdAsync: (
     sessionId: string,
@@ -226,6 +271,25 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
       };
       changed = true;
     }
+    const legacyRr = next.raceResult;
+    if (
+      legacyRr &&
+      ((typeof legacyRr.finalPlan === 'string' && legacyRr.finalPlan.length > 0) ||
+        (typeof legacyRr.auditSummary === 'string' && legacyRr.auditSummary.length > 0) ||
+        (typeof legacyRr.prompt === 'string' && legacyRr.prompt.length > 512))
+    ) {
+      const rrBytes = Buffer.byteLength(JSON.stringify(legacyRr), 'utf8');
+      const { finalPlan: _dropFp, auditSummary: _dropAs, ...restRr } = legacyRr;
+      next = {
+        ...next,
+        raceResult: {
+          ...restRr,
+          prompt: typeof legacyRr.prompt === 'string' ? cutText(legacyRr.prompt, 512) : legacyRr.prompt,
+        },
+        bodyRef: makeInlineRef((next.bodyRef?.bytes ?? 0) + rrBytes),
+      };
+      changed = true;
+    }
     return { next, changed };
   }
   if (msg.kind === 'text' || msg.kind === 'thinking') {
@@ -364,6 +428,18 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
         nextContent = rest;
         changed = true;
       }
+      if (nextContent.workflow) {
+        bodyRefBytes += Buffer.byteLength(JSON.stringify(nextContent.workflow), 'utf8');
+        const { workflow: _dropWorkflow, ...rest } = nextContent;
+        nextContent = rest;
+        changed = true;
+      }
+      if (nextContent.monitor) {
+        bodyRefBytes += Buffer.byteLength(JSON.stringify(nextContent.monitor), 'utf8');
+        const { monitor: _dropMonitor, ...rest } = nextContent;
+        nextContent = rest;
+        changed = true;
+      }
       if (typeof nextContent.command === 'string' && nextContent.command.length > 1024) {
         const bytes = Buffer.byteLength(nextContent.command, 'utf8');
         nextContent = {
@@ -421,20 +497,45 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
   if (msg.kind === 'ask_user') {
     let changed = false;
     let next = msg;
-    let deferredBytes = 0;
+    let deferredBytes = next.bodyRef?.bytes ?? 0;
+    const isUnanswered = next.answeredOptionId === undefined;
     if (typeof next.body === 'string' && next.body.length > 0) {
       deferredBytes += Buffer.byteLength(next.body, 'utf8');
       next = { ...next, body: '' };
       changed = true;
     }
-    if (typeof next.question === 'string' && next.question.length > 512) {
-      deferredBytes += Buffer.byteLength(next.question, 'utf8');
-      next = { ...next, question: cutText(next.question, 512) };
+    // 未作答提问优先仅延迟 body（保留选项内联）；若去完 body 后单条仍超页预算，下一轮再延迟 question/options，
+    // 消费端 PermissionSheet 会按 bodyRef 自动水合并阻断未水合作答。
+    if (!isUnanswered || !changed) {
+      if (typeof next.question === 'string' && next.question.length > 512) {
+        deferredBytes += Buffer.byteLength(next.question, 'utf8');
+        next = { ...next, question: cutText(next.question, 512) };
+        changed = true;
+      }
+      if (Array.isArray(next.options) && next.options.length > 0 && Buffer.byteLength(JSON.stringify(next.options), 'utf8') > 2048) {
+        deferredBytes += Buffer.byteLength(JSON.stringify(next.options), 'utf8');
+        next = { ...next, options: [] };
+        changed = true;
+      }
+    }
+    if (changed) {
+      return { next: { ...next, bodyRef: makeInlineRef(deferredBytes) }, changed: true };
+    }
+    return { next: msg, changed: false };
+  }
+  if (msg.kind === 'error') {
+    let changed = false;
+    let next = msg;
+    let deferredBytes = next.bodyRef?.bytes ?? 0;
+    if (typeof next.message === 'string' && next.message.length > 2048) {
+      deferredBytes += Buffer.byteLength(next.message, 'utf8');
+      next = { ...next, message: cutText(next.message, 2048) };
       changed = true;
     }
-    if (Array.isArray(next.options) && next.options.length > 0 && Buffer.byteLength(JSON.stringify(next.options), 'utf8') > 2048) {
-      deferredBytes += Buffer.byteLength(JSON.stringify(next.options), 'utf8');
-      next = { ...next, options: [] };
+    if (next.detail) {
+      deferredBytes += Buffer.byteLength(JSON.stringify(next.detail), 'utf8');
+      const { detail: _dropDetail, ...rest } = next;
+      next = rest;
       changed = true;
     }
     if (changed) {
@@ -442,25 +543,25 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
     }
     return { next: msg, changed: false };
   }
-  if (msg.kind === 'error' && typeof msg.message === 'string' && msg.message.length > 2048) {
-    return {
-      next: {
-        ...msg,
-        message: cutText(msg.message, 2048),
-        bodyRef: makeInlineRef(Buffer.byteLength(msg.message, 'utf8')),
-      },
-      changed: true,
-    };
-  }
-  if (msg.kind === 'system' && typeof msg.text === 'string' && msg.text.length > 2048) {
-    return {
-      next: {
-        ...msg,
-        text: cutText(msg.text, 2048),
-        bodyRef: makeInlineRef(Buffer.byteLength(msg.text, 'utf8')),
-      },
-      changed: true,
-    };
+  if (msg.kind === 'system') {
+    let changed = false;
+    let next = msg;
+    let deferredBytes = next.bodyRef?.bytes ?? 0;
+    if (typeof next.text === 'string' && next.text.length > 2048) {
+      deferredBytes += Buffer.byteLength(next.text, 'utf8');
+      next = { ...next, text: cutText(next.text, 2048) };
+      changed = true;
+    }
+    if (typeof next.detail === 'string' && next.detail.length > 0) {
+      deferredBytes += Buffer.byteLength(next.detail, 'utf8');
+      const { detail: _dropDetail, ...rest } = next;
+      next = rest;
+      changed = true;
+    }
+    if (changed) {
+      return { next: { ...next, bodyRef: makeInlineRef(deferredBytes) }, changed: true };
+    }
+    return { next: msg, changed: false };
   }
   return { next: msg, changed: false };
 }
@@ -537,8 +638,9 @@ function buildBudgetedPageResult(opts: {
   }
 
   // Step 2: 若单条消息（或收窄后余下消息）仍超页预算，将其正文转为 `bodyRef` 按需延迟占位（绝不丢消息）。
+  // 允许每条消息最多 2 轮渐进降级（如未作答 ask_user 先降 body 再降 options）。
   if (exceeds()) {
-    for (let guard = 0; guard < messages.length && exceeds(); guard += 1) {
+    for (let guard = 0; guard < messages.length * 2 && exceeds(); guard += 1) {
       let largestIdx = -1;
       let largestLen = 0;
       for (let i = 0; i < messages.length; i += 1) {
@@ -596,8 +698,17 @@ export function sliceMessagesForPage(
   });
 }
 
-function isDeletedSince(host: MessagePageHost, sessionId: string, delGenAtStart: number): boolean {
-  return host.isDeleting(sessionId) || (host.deleteGenOf?.(sessionId) ?? 0) !== delGenAtStart;
+function isDeletedSince(
+  host: MessagePageHost,
+  sessionId: string,
+  delGenAtStart: number,
+  coldToken?: { readonly abortedByDelete: boolean },
+): boolean {
+  return (
+    coldToken?.abortedByDelete === true ||
+    host.isDeleting(sessionId) ||
+    (host.deleteGenOf?.(sessionId) ?? 0) !== delGenAtStart
+  );
 }
 
 function coldRevOf(host: MessagePageHost, sessionId: string): number {
@@ -612,7 +723,9 @@ function coldReadRaced(host: MessagePageHost, sessionId: string, stateGenAtStart
   );
 }
 
-/** 热冷统一消息分页入口（热态零 IO，冷态等在途淘汰落盘后优先 `.idx.json` 局部字节读，并带 stateGen/pendingEvict 防陈旧重试，绝不污染常驻缓存）。 */
+const COLD_READ_MAX_ATTEMPTS = 6;
+
+/** 热冷统一消息分页入口（热态零 IO，冷态等在途淘汰落盘后优先 `.idx.json` 局部字节读，并带 stateGen/pendingEvict/deleteToken 防陈旧重试，退化/耗尽显式抛错绝不静默清空对话）。 */
 export async function readMessagePageAsync(
   host: MessagePageHost,
   sessionId: string,
@@ -622,77 +735,93 @@ export async function readMessagePageAsync(
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const idxFile = coldIndexFileForSnapshot(snapFile);
+  const coldToken = host.beginColdRead?.(sessionId);
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
-    const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
-    if (host.isDeleting(sessionId)) {
-      return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
-    }
-    const resident = host.peekResident(sessionId);
-    if (resident) {
-      return sliceMessagesForPage(resident.messages, req, sessionId, resident.rev);
-    }
-
-    if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (isDeletedSince(host, sessionId, delGen)) {
+  try {
+    for (let attempt = 0; attempt < COLD_READ_MAX_ATTEMPTS; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) {
         return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
       }
-      continue;
-    }
+      const resident = host.peekResident(sessionId);
+      if (resident) {
+        return sliceMessagesForPage(resident.messages, req, sessionId, resident.rev);
+      }
 
-    const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
-    if (isDeletedSince(host, sessionId, delGen)) {
-      return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
-    }
-    if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) {
+          return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+        }
+        continue;
+      }
 
-    if (coldIdx) {
-      const { startIndex, endIndex, focusIndex } = resolveRangeFromMeta(coldIdx.items, norm);
-      const slice = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, startIndex, endIndex, {
-        snapSize: coldIdx.snapSize,
-        snapMtimeMs: coldIdx.snapMtimeMs,
-      });
-      if (isDeletedSince(host, sessionId, delGen)) {
+      const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) {
         return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
       }
       if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-      if (slice !== null) {
-        return buildBudgetedPageResult({
-          sessionId,
-          storeRev: coldRevOf(host, sessionId),
-          totalCount: coldIdx.totalCount,
-          startIndex,
-          endIndex,
-          focusIndex,
-          direction: norm.direction,
-          maxBytes: norm.maxBytes,
-          slice,
+
+      if (coldIdx) {
+        const { startIndex, endIndex, focusIndex } = resolveRangeFromMeta(coldIdx.items, norm);
+        const slice = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, startIndex, endIndex, {
+          snapSize: coldIdx.snapSize,
+          snapMtimeMs: coldIdx.snapMtimeMs,
         });
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) {
+          return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+        }
+        if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+        if (slice !== null) {
+          return buildBudgetedPageResult({
+            sessionId,
+            storeRev: coldRevOf(host, sessionId),
+            totalCount: coldIdx.totalCount,
+            startIndex,
+            endIndex,
+            focusIndex,
+            direction: norm.direction,
+            maxBytes: norm.maxBytes,
+            slice,
+          });
+        }
       }
+
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) {
+        return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
+      }
+      const postResident = host.peekResident(sessionId);
+      if (postResident) {
+        return sliceMessagesForPage(postResident.messages, req, sessionId, postResident.rev);
+      }
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      if (cold.degraded) {
+        throw new MessagePageError(
+          'COLD_READ_DEGRADED',
+          `Cold message page read degraded for session ${sessionId}`,
+        );
+      }
+      return sliceMessagesForPage(cold.messages, req, sessionId, coldRevOf(host, sessionId));
     }
 
-    const cold = await host.readMessagesColdAsync(sessionId);
-    if (isDeletedSince(host, sessionId, delGen)) {
+    if (coldToken?.abortedByDelete === true || host.isDeleting(sessionId)) {
       return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
     }
-    const postResident = host.peekResident(sessionId);
-    if (postResident) {
-      return sliceMessagesForPage(postResident.messages, req, sessionId, postResident.rev);
+    const finalResident = host.peekResident(sessionId);
+    if (finalResident) {
+      return sliceMessagesForPage(finalResident.messages, req, sessionId, finalResident.rev);
     }
-    if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
-      continue;
-    }
-    return sliceMessagesForPage(cold.messages, req, sessionId, coldRevOf(host, sessionId));
+    throw new MessagePageError(
+      'COLD_READ_DEGRADED',
+      `Cold message page read conflicted after retries for session ${sessionId}`,
+    );
+  } finally {
+    coldToken?.done();
   }
-
-  const finalResident = host.peekResident(sessionId);
-  if (finalResident) {
-    return sliceMessagesForPage(finalResident.messages, req, sessionId, finalResident.rev);
-  }
-  const cold = await host.readMessagesColdAsync(sessionId);
-  return sliceMessagesForPage(cold.messages, req, sessionId, coldRevOf(host, sessionId));
 }
 
 /** 热冷统一单条原始消息读取（冷态走 `.idx.json` 单条字节切片并带并发重试，零常驻污染；供冷 `session.messageBody` 保留元数据）。 */
@@ -704,63 +833,76 @@ export async function readSingleMessageColdAwareAsync(
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const idxFile = coldIndexFileForSnapshot(snapFile);
+  const coldToken = host.beginColdRead?.(sessionId);
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
-    const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
-    if (host.isDeleting(sessionId)) return undefined;
-    const resident = host.peekResident(sessionId);
-    if (resident) {
-      const hit = resident.messages.find((m) => m.id === messageId);
-      return hit ? { message: hit, storeRev: resident.rev } : undefined;
-    }
-
-    if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (isDeletedSince(host, sessionId, delGen)) return undefined;
-      continue;
-    }
-
-    const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
-    if (isDeletedSince(host, sessionId, delGen)) return undefined;
-    if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-
-    if (coldIdx) {
-      const targetIdx = coldIdx.items.findIndex((item: ColdMessageIndexItem) => item.id === messageId);
-      if (targetIdx < 0) return undefined;
-      const single = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, targetIdx, targetIdx + 1, {
-        snapSize: coldIdx.snapSize,
-        snapMtimeMs: coldIdx.snapMtimeMs,
-      });
-      if (isDeletedSince(host, sessionId, delGen)) return undefined;
-      if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-      if (single && single.length === 1) {
-        return { message: single[0]!, storeRev: coldRevOf(host, sessionId) };
+  try {
+    for (let attempt = 0; attempt < COLD_READ_MAX_ATTEMPTS; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+      const resident = host.peekResident(sessionId);
+      if (resident) {
+        const hit = resident.messages.find((m) => m.id === messageId);
+        return hit ? { message: hit, storeRev: resident.rev } : undefined;
       }
+
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+        continue;
+      }
+
+      const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+      if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+
+      if (coldIdx) {
+        const targetIdx = coldIdx.items.findIndex((item: ColdMessageIndexItem) => item.id === messageId);
+        if (targetIdx < 0) return undefined;
+        const single = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, targetIdx, targetIdx + 1, {
+          snapSize: coldIdx.snapSize,
+          snapMtimeMs: coldIdx.snapMtimeMs,
+        });
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+        if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+        if (single && single.length === 1) {
+          return { message: single[0]!, storeRev: coldRevOf(host, sessionId) };
+        }
+      }
+
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+      const postResident = host.peekResident(sessionId);
+      if (postResident) {
+        const hit = postResident.messages.find((m) => m.id === messageId);
+        return hit ? { message: hit, storeRev: postResident.rev } : undefined;
+      }
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      if (cold.degraded) {
+        throw new MessagePageError(
+          'COLD_READ_DEGRADED',
+          `Cold message read degraded for session ${sessionId}`,
+        );
+      }
+      const hit = cold.messages.find((m) => m.id === messageId);
+      return hit ? { message: hit, storeRev: coldRevOf(host, sessionId) } : undefined;
     }
 
-    const cold = await host.readMessagesColdAsync(sessionId);
-    if (isDeletedSince(host, sessionId, delGen)) return undefined;
-    const postResident = host.peekResident(sessionId);
-    if (postResident) {
-      const hit = postResident.messages.find((m) => m.id === messageId);
-      return hit ? { message: hit, storeRev: postResident.rev } : undefined;
+    if (coldToken?.abortedByDelete === true || host.isDeleting(sessionId)) return undefined;
+    const finalResident = host.peekResident(sessionId);
+    if (finalResident) {
+      const hit = finalResident.messages.find((m) => m.id === messageId);
+      return hit ? { message: hit, storeRev: finalResident.rev } : undefined;
     }
-    if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
-      continue;
-    }
-    const hit = cold.messages.find((m) => m.id === messageId);
-    return hit ? { message: hit, storeRev: coldRevOf(host, sessionId) } : undefined;
+    throw new MessagePageError(
+      'COLD_READ_DEGRADED',
+      `Cold message read conflicted after retries for session ${sessionId}`,
+    );
+  } finally {
+    coldToken?.done();
   }
-
-  const finalResident = host.peekResident(sessionId);
-  if (finalResident) {
-    const hit = finalResident.messages.find((m) => m.id === messageId);
-    return hit ? { message: hit, storeRev: finalResident.rev } : undefined;
-  }
-  const cold = await host.readMessagesColdAsync(sessionId);
-  const hit = cold.messages.find((m) => m.id === messageId);
-  return hit ? { message: hit, storeRev: coldRevOf(host, sessionId) } : undefined;
 }
 
 /** 热冷统一单条消息正文按需回读（冷态等在途淘汰后优先 `.idx.json` 单条字节读取，零常驻污染、零同步 FS）。 */
@@ -789,37 +931,53 @@ export async function messageExistsColdAwareAsync(
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const idxFile = coldIndexFileForSnapshot(snapFile);
+  const coldToken = host.beginColdRead?.(sessionId);
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
-    const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
-    if (host.isDeleting(sessionId)) return false;
-    const resident = host.peekResident(sessionId);
-    if (resident) {
-      return resident.messages.some((m) => m.kind === 'user' && m.id === messageId);
+  try {
+    for (let attempt = 0; attempt < COLD_READ_MAX_ATTEMPTS; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      const resident = host.peekResident(sessionId);
+      if (resident) {
+        return resident.messages.some((m) => m.kind === 'user' && m.id === messageId);
+      }
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+        continue;
+      }
+      const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+      if (coldIdx) {
+        return coldIdx.items.some((item) => item.kind === 'user' && item.id === messageId);
+      }
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      const postResident = host.peekResident(sessionId);
+      if (postResident) return postResident.messages.some((m) => m.kind === 'user' && m.id === messageId);
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      if (cold.degraded) {
+        throw new MessagePageError(
+          'COLD_READ_DEGRADED',
+          `Cold message existence check degraded for session ${sessionId}`,
+        );
+      }
+      return cold.messages.some((m) => m.kind === 'user' && m.id === messageId);
     }
-    if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (isDeletedSince(host, sessionId, delGen)) return false;
-      continue;
-    }
-    const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
-    if (isDeletedSince(host, sessionId, delGen)) return false;
-    if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-    if (coldIdx) {
-      return coldIdx.items.some((item) => item.kind === 'user' && item.id === messageId);
-    }
-    const cold = await host.readMessagesColdAsync(sessionId);
-    if (isDeletedSince(host, sessionId, delGen)) return false;
-    const postResident = host.peekResident(sessionId);
-    if (postResident) return postResident.messages.some((m) => m.kind === 'user' && m.id === messageId);
-    if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
-      continue;
-    }
-    return cold.messages.some((m) => m.kind === 'user' && m.id === messageId);
+    if (coldToken?.abortedByDelete === true || host.isDeleting(sessionId)) return false;
+    const finalResident = host.peekResident(sessionId);
+    if (finalResident) return finalResident.messages.some((m) => m.kind === 'user' && m.id === messageId);
+    throw new MessagePageError(
+      'COLD_READ_DEGRADED',
+      `Cold message existence check conflicted after retries for session ${sessionId}`,
+    );
+  } finally {
+    coldToken?.done();
   }
-  const cold = await host.readMessagesColdAsync(sessionId);
-  return cold.messages.some((m) => m.kind === 'user' && m.id === messageId);
 }
 
 /** 非驻留异步检查会话是否存在消息（不触发同步读盘）。 */
@@ -830,33 +988,49 @@ export async function hasMessagesColdAwareAsync(
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const idxFile = coldIndexFileForSnapshot(snapFile);
+  const coldToken = host.beginColdRead?.(sessionId);
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
-    const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
-    if (host.isDeleting(sessionId)) return false;
-    const resident = host.peekResident(sessionId);
-    if (resident) return resident.messages.length > 0;
-    if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (isDeletedSince(host, sessionId, delGen)) return false;
-      continue;
+  try {
+    for (let attempt = 0; attempt < COLD_READ_MAX_ATTEMPTS; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      const resident = host.peekResident(sessionId);
+      if (resident) return resident.messages.length > 0;
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+        continue;
+      }
+      const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+      if (coldIdx) return coldIdx.totalCount > 0;
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return false;
+      const postResident = host.peekResident(sessionId);
+      if (postResident) return postResident.messages.length > 0;
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      if (cold.degraded) {
+        throw new MessagePageError(
+          'COLD_READ_DEGRADED',
+          `Cold hasMessages check degraded for session ${sessionId}`,
+        );
+      }
+      return cold.messages.length > 0;
     }
-    const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
-    if (isDeletedSince(host, sessionId, delGen)) return false;
-    if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-    if (coldIdx) return coldIdx.totalCount > 0;
-    const cold = await host.readMessagesColdAsync(sessionId);
-    if (isDeletedSince(host, sessionId, delGen)) return false;
-    const postResident = host.peekResident(sessionId);
-    if (postResident) return postResident.messages.length > 0;
-    if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
-      continue;
-    }
-    return cold.messages.length > 0;
+    if (coldToken?.abortedByDelete === true || host.isDeleting(sessionId)) return false;
+    const finalResident = host.peekResident(sessionId);
+    if (finalResident) return finalResident.messages.length > 0;
+    throw new MessagePageError(
+      'COLD_READ_DEGRADED',
+      `Cold hasMessages check conflicted after retries for session ${sessionId}`,
+    );
+  } finally {
+    coldToken?.done();
   }
-  const cold = await host.readMessagesColdAsync(sessionId);
-  return cold.messages.length > 0;
 }
 
 /** 非驻留异步读取会话最后一条消息（冷态仅按 `.idx.json` 读末条字节区间）。 */
@@ -867,45 +1041,61 @@ export async function lastMessageColdAwareAsync(
   const snapFile = host.snapshotFile(sessionId);
   const jrnFile = host.journalFile(sessionId);
   const idxFile = coldIndexFileForSnapshot(snapFile);
+  const coldToken = host.beginColdRead?.(sessionId);
 
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
-    const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
-    if (host.isDeleting(sessionId)) return undefined;
-    const resident = host.peekResident(sessionId);
-    if (resident) return resident.messages[resident.messages.length - 1];
-    if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (isDeletedSince(host, sessionId, delGen)) return undefined;
-      continue;
-    }
-    const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
-    if (isDeletedSince(host, sessionId, delGen)) return undefined;
-    if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-    if (coldIdx) {
-      if (coldIdx.totalCount === 0) return undefined;
-      const last = await readColdSliceByOffsetsAsync(
-        snapFile,
-        coldIdx.items,
-        coldIdx.totalCount - 1,
-        coldIdx.totalCount,
-        { snapSize: coldIdx.snapSize, snapMtimeMs: coldIdx.snapMtimeMs },
-      );
-      if (isDeletedSince(host, sessionId, delGen)) return undefined;
+  try {
+    for (let attempt = 0; attempt < COLD_READ_MAX_ATTEMPTS; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+      const resident = host.peekResident(sessionId);
+      if (resident) return resident.messages[resident.messages.length - 1];
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+        continue;
+      }
+      const coldIdx = await readValidColdIndexAsync(snapFile, jrnFile, idxFile);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
       if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
-      if (last && last.length === 1) return last[0];
+      if (coldIdx) {
+        if (coldIdx.totalCount === 0) return undefined;
+        const last = await readColdSliceByOffsetsAsync(
+          snapFile,
+          coldIdx.items,
+          coldIdx.totalCount - 1,
+          coldIdx.totalCount,
+          { snapSize: coldIdx.snapSize, snapMtimeMs: coldIdx.snapMtimeMs },
+        );
+        if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+        if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
+        if (last && last.length === 1) return last[0];
+      }
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
+      const postResident = host.peekResident(sessionId);
+      if (postResident) return postResident.messages[postResident.messages.length - 1];
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      if (cold.degraded) {
+        throw new MessagePageError(
+          'COLD_READ_DEGRADED',
+          `Cold lastMessage read degraded for session ${sessionId}`,
+        );
+      }
+      return cold.messages[cold.messages.length - 1];
     }
-    const cold = await host.readMessagesColdAsync(sessionId);
-    if (isDeletedSince(host, sessionId, delGen)) return undefined;
-    const postResident = host.peekResident(sessionId);
-    if (postResident) return postResident.messages[postResident.messages.length - 1];
-    if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
-      continue;
-    }
-    return cold.messages[cold.messages.length - 1];
+    if (coldToken?.abortedByDelete === true || host.isDeleting(sessionId)) return undefined;
+    const finalResident = host.peekResident(sessionId);
+    if (finalResident) return finalResident.messages[finalResident.messages.length - 1];
+    throw new MessagePageError(
+      'COLD_READ_DEGRADED',
+      `Cold lastMessage read conflicted after retries for session ${sessionId}`,
+    );
+  } finally {
+    coldToken?.done();
   }
-  const cold = await host.readMessagesColdAsync(sessionId);
-  return cold.messages[cold.messages.length - 1];
 }
 
 /** 从驻留态提取轻量摘要（零分支供 MessageStore 直接转发，附着到 EngineEventEnvelope）。 */

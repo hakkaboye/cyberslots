@@ -295,6 +295,28 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     execFileSync('git', ['add', 'c.ts'], { cwd: repoA.repo, stdio: 'ignore' });
     execFileSync('git', ['commit', '-m', 'commit c.ts edit'], { cwd: repoA.repo, stdio: 'ignore' });
 
+    // Round-2 P0 回归：先于编辑启动的 getCheckoutSnapshot 若晚于编辑完成回写 snapshotCache，
+    // 严格单调序列号 minSnapshotSeq 必须阻止冷 classify 复用该陈旧干净快照
+    const fileD = join(repoA.repo, 'd.ts');
+    writeFileSync(fileD, 'export const d = 1;\n');
+    execFileSync('git', ['add', 'd.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add d.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    const preEditSeq = checkoutGitSnapshotService.nextSnapshotSeq();
+    const cleanSnap = await checkoutGitSnapshotService.getCheckoutSnapshot(repoA.repo, { bypassSnapshotCache: true });
+    expect(cleanSnap.kind).toBe('ok');
+    const postWarmSeq = checkoutGitSnapshotService.nextSnapshotSeq();
+    expect(postWarmSeq).toBeGreaterThan(preEditSeq);
+    // 同毫秒内立刻改盘 + 冷分类：minSnapshotSeq > cleanSnap.startedSeq，必须穿透采样看到脏状态
+    writeFileSync(fileD, 'export const d = 2;\n');
+    const coldAfterSameTickEdit = await classifySessionChangeGitStates(
+      [{ path: fileD, status: 'modified' as const, tracked: true }],
+      [repoA.repo],
+      { baselineGitHead: repoA.baselineHead, baselineGitRoot: repoA.repo },
+    );
+    expect(coldAfterSameTickEdit.get(fileD)).toBe('partial');
+    execFileSync('git', ['add', 'd.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'commit d.ts edit'], { cwd: repoA.repo, stdio: 'ignore' });
+
     // fresh:true 在不调用 invalidate() 的情况下必须击穿热缓存实时探测工作树
     await probeCheckoutGitStatus(repoA.repo, repoA.repo);
     resetGitTelemetry();

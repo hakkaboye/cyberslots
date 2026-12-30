@@ -82,9 +82,15 @@ export function resolveVisiblePlanFromSnapshot<M extends TurnMessageLike>(
   running: boolean,
   dismissed: string | undefined,
 ): Extract<M, { kind: 'plan' }> | null {
-  const plan = snapshot.latestPlan as unknown as PlanMessageLike | null;
+  const plan = snapshot.latestPlan as unknown as (PlanMessageLike & { bodyRef?: { kind?: unknown } }) | null;
   const currentTurnId = snapshot.currentTurnId;
-  if (!plan || plan.entries.length === 0) return null;
+  if (!plan) return null;
+  const isDeferred = plan.bodyRef?.kind === 'sidecar-blob';
+  if (plan.entries.length === 0) {
+    if (!isDeferred) return null;
+    if (dismissed === planDismissKey(plan, currentTurnId)) return null;
+    return plan as unknown as Extract<M, { kind: 'plan' }>;
+  }
   const done = plan.entries.filter((e) => e.status === 'completed').length;
   if (done === plan.entries.length && (!running || plan.turnId < currentTurnId)) return null;
   if (dismissed === planDismissKey(plan, currentTurnId)) return null;

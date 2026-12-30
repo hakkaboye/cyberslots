@@ -142,7 +142,7 @@ export class SessionUsageAsyncCoordinator {
     sessionId: string,
     createdAt: number | undefined,
     preStamp: string | undefined,
-    prefetched?: { messages: readonly UnifiedMessage[]; degraded: boolean },
+    prefetched?: { messages: readonly UnifiedMessage[]; degraded: boolean; preStamp?: string },
   ): Promise<{ summary: MessageTimingSummary; ok: boolean; postStamp: string | undefined }> {
     if (preStamp) {
       const hit = this.timingCache.get(sessionId);
@@ -152,6 +152,8 @@ export class SessionUsageAsyncCoordinator {
     }
     let summary: MessageTimingSummary = { genMs: 0, rateMs: 0, rateOutput: 0 };
     let ok = true;
+    // 严格记录真正读冷消息之前的 stamp：绝不允许用 `!preStamp` 无条件覆盖 timingCache，防跨代次污染。
+    let expectedStamp = prefetched ? prefetched.preStamp : preStamp;
     try {
       let msgs: readonly UnifiedMessage[];
       let degraded = false;
@@ -159,6 +161,7 @@ export class SessionUsageAsyncCoordinator {
         msgs = prefetched.messages;
         degraded = prefetched.degraded;
       } else {
+        expectedStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
         const cold = await this.host.messageStore.readMessagesColdAsync(sessionId);
         msgs = cold.messages;
         degraded = cold.degraded === true;
@@ -171,7 +174,7 @@ export class SessionUsageAsyncCoordinator {
       summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
     }
     const postStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
-    if (ok && postStamp && (!preStamp || postStamp === preStamp)) {
+    if (ok && expectedStamp && postStamp && postStamp === expectedStamp) {
       this.timingCache.set(sessionId, { stamp: postStamp, createdAt, summary });
     }
     return { summary, ok, postStamp };
@@ -315,11 +318,12 @@ export class SessionUsageAsyncCoordinator {
         this.host.tagsUsageRepairedOnWrite(e.engine) &&
         e.rows.some((r) => r.byModel?.length && !r.usageRepaired),
     );
-    let prefetched: { messages: readonly UnifiedMessage[]; degraded: boolean } | undefined;
+    let prefetched: { messages: readonly UnifiedMessage[]; degraded: boolean; preStamp?: string } | undefined;
     if (needsTimingCold || needsRepairCold) {
       try {
+        const coldPreStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
         const cold = await this.host.messageStore.readMessagesColdAsync(sessionId);
-        prefetched = { messages: cold.messages, degraded: cold.degraded === true };
+        prefetched = { messages: cold.messages, degraded: cold.degraded === true, preStamp: coldPreStamp };
       } catch {
         prefetched = undefined;
       }
@@ -443,12 +447,21 @@ export class SessionUsageAsyncCoordinator {
   private async diskLatestMtimeMsAsync(sessionId: string): Promise<number | undefined> {
     const base = this.host.messagesFile(sessionId);
     const jrn = base.replace(/\.json$/, '.journal.jsonl');
-    const [sBase, sJrn] = await Promise.all([
-      stat(base).catch(() => null),
-      stat(jrn).catch(() => null),
-    ]);
-    if (!sBase && !sJrn) return undefined;
-    return Math.max(sBase?.mtimeMs ?? 0, sJrn?.mtimeMs ?? 0);
+    const statMtimeOrFailOpen = async (p: string): Promise<{ mtimeMs?: number; failOpen: boolean }> => {
+      try {
+        const st = await stat(p);
+        return { mtimeMs: st.mtimeMs, failOpen: false };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') return { failOpen: false };
+        // 非 ENOENT（EBUSY/EACCES/EMFILE 等瞬时错误）对齐同步 latestMtimeFromStats 语义：fail-open 纳入统计。
+        return { failOpen: true };
+      }
+    };
+    const [sBase, sJrn] = await Promise.all([statMtimeOrFailOpen(base), statMtimeOrFailOpen(jrn)]);
+    if (sBase.failOpen || sJrn.failOpen) return Date.now();
+    if (sBase.mtimeMs === undefined && sJrn.mtimeMs === undefined) return undefined;
+    return Math.max(sBase.mtimeMs ?? 0, sJrn.mtimeMs ?? 0);
   }
 
   /** 异步全量用量统计：冷会话一律走 async stat + `usageRowsAsync`，有界并发 + 8ms 时间片让出事件循环。 */

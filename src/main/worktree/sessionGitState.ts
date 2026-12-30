@@ -59,8 +59,8 @@ export interface ClassifySessionChangesOptions {
   fresh?: boolean;
   /** 跳过 2s 工作树快照短缓存（不触发双 HEAD 探测），用于 revalidate 或文件 mtime 变动后防止读到旧 porcelain。 */
   snapshotFresh?: boolean;
-  /** 仅跳过早于该时间戳的既有工作树快照缓存（内部用于冷分类未命中时防预热干净快照误判脏文件，同时保留同批并发共享）。 */
-  bypassCachedSnapshotBeforeMs?: number;
+  /** 仅跳过起始序列号 `<= minSnapshotSeq` 的既有工作树快照缓存（冷分类未命中防旧干净快照误判脏文件，同时保留同批并发共享）。 */
+  minSnapshotSeq?: number;
 }
 
 export interface ClassifySessionChangesDetailedResult {
@@ -849,14 +849,49 @@ async function resolveGitDirs(repoTop: string): Promise<{ gitDir: string; common
   }
 }
 
+/** 收集从条目父目录向上直至所属仓库顶层（含中间全部祖先目录）的目录集合，防嵌套 `.gitignore` 改动命中陈旧缓存。 */
+function collectAncestorDirsUpToTops(
+  entries: readonly { path: string }[],
+  stopRoots: readonly string[],
+): string[] {
+  const stopKeys = new Set(stopRoots.map((r) => workspacePathKey(r)));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const e of entries) {
+    let cur = dirname(e.path);
+    for (let depth = 0; depth < 64; depth += 1) {
+      if (!seen.has(cur)) {
+        seen.add(cur);
+        out.push(cur);
+      }
+      if (stopKeys.has(workspacePathKey(cur))) break;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return out;
+}
+
+/** 轻量异步条目文件 + 祖先 `.gitignore` 指纹（供分类飞行前后比对，杜绝飞行中并发编辑污染 `classifyResultCache`）。 */
+async function computeEntriesStatFingerprint(
+  entries: readonly SessionChangeGitInput[],
+): Promise<string | null> {
+  if (entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
+  const parts = await Promise.all(
+    entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`),
+  );
+  return parts.join('\n');
+}
+
 /**
  * 轻量异步文件系统与 Git 元数据指纹（零子进程、不阻塞事件循环）：
- * 复用 `computeCheckoutMetaFingerprint`（单一真源）并叠加父目录 `.gitignore` 与条目文件 stat 指纹。
+ * 复用 `computeCheckoutMetaFingerprint`（单一真源）并叠加全祖先目录 `.gitignore` 与条目文件 stat 指纹。
  */
 async function computeClassifyFsFingerprint(
   repoTops: readonly string[],
   entries: readonly SessionChangeGitInput[],
-): Promise<string | null> {
+): Promise<{ fullFp: string; entryFp: string } | null> {
   if (repoTops.length === 0 || entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
   const repoParts = await Promise.all(
     repoTops.map(async (top): Promise<string | null> => {
@@ -873,20 +908,16 @@ async function computeClassifyFsFingerprint(
   );
   if (repoParts.some((p) => p === null)) return null;
 
-  const seenDirs = new Set<string>();
-  const parentDirs: string[] = [];
-  for (const e of entries) {
-    const parent = dirname(e.path);
-    if (!seenDirs.has(parent)) {
-      seenDirs.add(parent);
-      parentDirs.push(parent);
-    }
-  }
+  const ancestorDirs = collectAncestorDirsUpToTops(entries, repoTops);
   const [entryParts, ignoreParts] = await Promise.all([
     Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
-    Promise.all(parentDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+    Promise.all(ancestorDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
   ]);
-  return [...(repoParts as string[]), ...entryParts, ...ignoreParts].join('\n');
+  const entryFp = entryParts.join('\n');
+  return {
+    fullFp: [...(repoParts as string[]), ...entryParts, ...ignoreParts].join('\n'),
+    entryFp,
+  };
 }
 
 export function invalidateGitClassifyInflight(
@@ -983,13 +1014,13 @@ export async function classifySessionChangeGitStatesDetailed(
   let retries = 0;
   let forceSnapshotFresh = opts?.snapshotFresh === true;
   for (;;) {
-    const callStartedAt = Date.now();
+    const callStartedSeq = checkoutGitSnapshotService.nextSnapshotSeq();
     const startEpoch = compositeEpochForRoots(roots);
     if (!forceSnapshotFresh) {
       const cached = classifyResultCache.get(key);
       if (cached && cached.epoch === startEpoch && Date.now() - cached.at < CLASSIFY_RESULT_TTL_MS) {
         const currentFp = await computeClassifyFsFingerprint(cached.repoTops, trackable);
-        if (currentFp !== null && currentFp === cached.fsFingerprint) {
+        if (currentFp !== null && currentFp.fullFp === cached.fsFingerprint) {
           return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
         }
         classifyResultCache.delete(key);
@@ -1009,32 +1040,36 @@ export async function classifySessionChangeGitStatesDetailed(
       classifyResultCache.delete(key);
     }
 
-    // classifyResultCache 未命中时（首次分类 / 超 200 条 / 基线变更），绝不信任调用前已缓存的干净工作树快照，
-    // 但仍通过 bypassCachedSnapshotBeforeMs 与同批并发的 fsService/gitShipProbe 共享新物化（O(1) 子进程）。
+    // 飞行前先拍条目文件 stat 指纹：若 git status 采样期间磁盘文件发生编辑，
+    // 飞行后 postFp.entryFp !== preEntryFp，跳过回写缓存，杜绝把 `DIRTY_STAT -> committed` 锁进 2s 缓存。
+    const preEntryFpPromise = computeEntriesStatFingerprint(trackable);
+
+    // classifyResultCache 未命中时（首次分类 / 超 200 条 / 基线变更），绝不信任调用前已启动的干净工作树快照，
+    // 通过严格单调序列号 minSnapshotSeq 与同批并发的 fsService/gitShipProbe 共享新物化（O(1) 子进程）。
     const effectiveOpts: ClassifySessionChangesOptions = {
       ...opts,
       ...(forceSnapshotFresh ? { snapshotFresh: true } : {}),
-      ...(!forceSnapshotFresh && opts?.bypassCachedSnapshotBeforeMs === undefined
-        ? { bypassCachedSnapshotBeforeMs: callStartedAt }
+      ...(!forceSnapshotFresh && opts?.minSnapshotSeq === undefined
+        ? { minSnapshotSeq: callStartedSeq }
         : {}),
     };
     const run = runClassifySessionChangeGitStates(trackable, roots, effectiveOpts).finally(() => {
       if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
     });
     classifyInflight.set(key, { epoch: startEpoch, promise: run });
-    const resolved = await run;
+    const [resolved, preEntryFp] = await Promise.all([run, preEntryFpPromise]);
     if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
       retries += 1;
       continue;
     }
-    if (!resolved.checkFailed && compositeEpochForRoots(roots) === startEpoch) {
-      const fp = await computeClassifyFsFingerprint(resolved.repoTops, trackable);
-      if (fp !== null) {
+    if (!resolved.checkFailed && preEntryFp !== null && compositeEpochForRoots(roots) === startEpoch) {
+      const postFp = await computeClassifyFsFingerprint(resolved.repoTops, trackable);
+      if (postFp !== null && postFp.entryFp === preEntryFp) {
         classifyResultCache.set(key, {
           epoch: startEpoch,
           at: Date.now(),
           repoTops: resolved.repoTops,
-          fsFingerprint: fp,
+          fsFingerprint: postFp.fullFp,
           result: { states: new Map(resolved.states), checkFailed: false },
         });
       }
@@ -1201,11 +1236,11 @@ async function runClassifySessionChangeGitStates(
           : resolvedEntries.find((item) => item.entry.baselineGitHead && GIT_SHA_RE.test(item.entry.baselineGitHead))
               ?.entry.baselineGitHead;
 
-      // 复用按 checkoutKey 单源物化的 Tier-1 快照（fresh 强制原子双检；snapshotFresh / bypassCachedSnapshotBeforeMs 防旧干净快照误判脏文件）。
+      // 复用按 checkoutKey 单源物化的 Tier-1 快照（fresh 强制原子双检；snapshotFresh / minSnapshotSeq 防旧干净快照误判脏文件）。
       const snapRes = await checkoutGitSnapshotService.getCheckoutSnapshot(canonicalTop, {
         fresh: opts?.fresh,
         bypassSnapshotCache: opts?.snapshotFresh,
-        bypassCachedSnapshotBeforeMs: opts?.bypassCachedSnapshotBeforeMs,
+        minSnapshotSeq: opts?.minSnapshotSeq,
         knownHeadForProbe,
       });
       if (snapRes.kind !== 'ok') {
@@ -1336,18 +1371,25 @@ async function runClassifySessionChangeGitStates(
         if (ignoredCheckRels.length > 0) {
           let ignoreCacheCtx: { checkoutKey: string; ignoreSig: string } | undefined;
           if (!opts?.fresh && snapshot.ignoreSig) {
-            // 叠加待检文件所在子目录 .gitignore 指纹，防止子目录 .gitignore 改动命中旧 pathIgnoreCache。
-            const parentDirs = new Set<string>();
+            // 叠加待检文件全祖先子目录 .gitignore 指纹（含中间祖先目录），防止嵌套 .gitignore 改动命中旧 pathIgnoreCache。
+            const topKey = workspacePathKey(canonicalTop);
+            const ancestorDirs = new Set<string>();
             for (const rel of ignoredCheckRels) {
-              const parent = dirname(join(canonicalTop, rel));
-              if (parent !== canonicalTop) parentDirs.add(parent);
+              let cur = dirname(join(canonicalTop, rel));
+              for (let depth = 0; depth < 64; depth += 1) {
+                if (workspacePathKey(cur) === topKey) break;
+                ancestorDirs.add(cur);
+                const parent = dirname(cur);
+                if (parent === cur) break;
+                cur = parent;
+              }
             }
             const subIgnoreSig =
-              parentDirs.size === 0
+              ancestorDirs.size === 0
                 ? snapshot.ignoreSig
                 : `${snapshot.ignoreSig}|S:${(
                     await Promise.all(
-                      [...parentDirs]
+                      [...ancestorDirs]
                         .sort()
                         .map(async (d) => `${d}=${await statToken(join(d, '.gitignore'), false)}`),
                     )

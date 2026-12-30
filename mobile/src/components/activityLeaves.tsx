@@ -394,7 +394,9 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   }, [rawDetail, rawInput]);
   const { verb, object } = toolLabel({ ...msg, detail: rawDetail }, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
-  const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
+  // 与桌面 ToolLine.tsx 对齐：未回结果前转录暂将 input 存入 content.text 时不重复渲染两遍。
+  const detailIsInputEcho = Boolean(rawInput && rawDetail && rawDetail.trim() === rawInput.trim());
+  const effDetail = detailIsInputEcho ? undefined : (agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail);
   const combinedDetail =
     effDetail && rawInput
       ? `${rawInput}\n\n${effDetail}`

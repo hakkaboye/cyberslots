@@ -138,6 +138,7 @@ import {
 } from './messageColdIndex';
 import { MessageHistoryIndexService, type MessageHistoryIndexHost } from './messageHistoryIndex';
 import {
+  ColdReadTokenRegistry,
   hasMessagesColdAwareAsync,
   lastMessageColdAwareAsync,
   messageExistsColdAwareAsync,
@@ -274,6 +275,8 @@ export class MessageStore {
     stateGenOf: (sessionId) => this.stateGen.get(sessionId) ?? 0,
     hasPendingEvict: (sessionId) => this.pendingEvict.has(sessionId),
     revFloorOf: (sessionId) => this.revFloor.get(sessionId) ?? 0,
+    beginColdRead: (sessionId) =>
+      this.coldReadTokens.begin(sessionId, this.deleting.has(sessionId), () => this.pruneDeletedGenIfIdle(sessionId)),
     awaitPendingEvict: async (sessionId) => {
       const p = this.pendingEvict.get(sessionId);
       if (p) await p.chain.catch(() => undefined);
@@ -296,6 +299,9 @@ export class MessageStore {
   private static readonly MAX_RESIDENT_BYTES = 160 * 1024 * 1024;
   /** 磁盘 → 堆的放大系数（预算入账用）。 */
   private static readonly HEAP_BYTES_PER_DISK_BYTE = 1.6;
+
+  /** 在途冷分页/冷索引/存在性读令牌：delete() 入口/出口显式标 abortedByDelete 并保留代数，防 unlinked fd / 缓存复活。 */
+  private readonly coldReadTokens = new ColdReadTokenRegistry();
 
   /** 已淘汰但写链仍在飞的会话：`state()` 命中即**复活**原对象（同一写链，
    *  天然串行）—— 杜绝「淘汰后立刻重载出第二个 state，两条链并发写同一
@@ -1298,6 +1304,7 @@ export class MessageStore {
     if (activeReadsOnEntry) {
       for (const token of activeReadsOnEntry) token.abortedByDelete = true;
     }
+    this.coldReadTokens.abort(sessionId);
     this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
     this.bumpStateGen(sessionId);
     try {
@@ -1344,15 +1351,30 @@ export class MessageStore {
       if (activeReadsOnExit) {
         for (const token of activeReadsOnExit) token.abortedByDelete = true;
       }
+      this.coldReadTokens.abort(sessionId);
       this.deleteGen.set(sessionId, (this.deleteGen.get(sessionId) ?? 0) + 1);
       this.bumpStateGen(sessionId);
       this.deleting.delete(sessionId);
       if (!this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId)) {
         this.revFloor.delete(sessionId);
-        this.stateGen.delete(sessionId);
-        this.deleteGen.delete(sessionId);
+        this.pruneDeletedGenIfIdle(sessionId);
       }
     }
+  }
+
+  private pruneDeletedGenIfIdle(sessionId: string): void {
+    if (
+      this.coldReadTokens.has(sessionId) ||
+      this.deleting.has(sessionId) ||
+      this.states.has(sessionId) ||
+      this.pendingEvict.has(sessionId) ||
+      this.loadingStates.has(sessionId) ||
+      this.revFloor.has(sessionId)
+    ) {
+      return;
+    }
+    this.stateGen.delete(sessionId);
+    this.deleteGen.delete(sessionId);
   }
 
   // ------------------------------------------------------------ 内部实现

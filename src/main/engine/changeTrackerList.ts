@@ -106,9 +106,9 @@ export function sharedDiffStat(
     .then((value) => {
       if (readEpoch() === epoch) {
         host.diffStatCache.set(key, { at: Date.now(), epoch, value });
-      }
-      if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
-        host.lastGoodDiffs?.recordPlain(root, hash, scoped ? paths : undefined, value);
+        if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
+          host.lastGoodDiffs?.recordPlain(root, hash, scoped ? paths : undefined, value);
+        }
       }
       return value;
     })
@@ -158,9 +158,9 @@ export async function sharedDiffStatDetailed(
     .then((value) => {
       if (readEpoch() === epoch) {
         host.diffStatDetailedCache.set(key, { at: Date.now(), epoch, value });
-      }
-      if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
-        host.lastGoodDiffs?.recordDetailed(root, hash, scoped ? paths : undefined, value);
+        if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
+          host.lastGoodDiffs?.recordDetailed(root, hash, scoped ? paths : undefined, value);
+        }
       }
       return value;
     })

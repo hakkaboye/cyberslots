@@ -116,7 +116,30 @@ function MessageItem({
   switch (msg.kind) {
     case 'user': {
       // 赛马结果汇报：渲染为轻量里程碑分割线，而非普通用户气泡或厚重大卡片。
-      if (msg.raceResult) return <RaceResultDivider msg={msg} />;
+      if (msg.raceResult) {
+        if (isSidecarBlobRef(msg.bodyRef)) {
+          return (
+            <DeferredMessageBodySlot
+              sessionId={sessionId}
+              messageId={msg.id}
+              bodyRef={msg.bodyRef}
+              preview={<RaceResultDivider msg={msg} />}
+            >
+              {(body) => (
+                <RaceResultDivider
+                  msg={{
+                    ...msg,
+                    text: body.text ?? msg.text,
+                    ...(body.raceResult ? { raceResult: body.raceResult } : {}),
+                    bodyRef: undefined,
+                  }}
+                />
+              )}
+            </DeferredMessageBodySlot>
+          );
+        }
+        return <RaceResultDivider msg={msg} />;
+      }
       const strictReturn = parseSessionLinkReturnEnvelope(msg.text);
       const parsedReturn = strictReturn ?? extractFallbackSessionLinkReturn(msg.text);
       if (parsedReturn) {
@@ -244,6 +267,8 @@ function MessageItem({
                   body.taskPrompt !== undefined ||
                   body.skillProposals ||
                   body.findings ||
+                  body.workflow ||
+                  body.monitor ||
                   body.transcript ||
                   body.events ||
                   body.tail,
@@ -260,6 +285,8 @@ function MessageItem({
                       ...(body.taskPrompt !== undefined ? { taskPrompt: body.taskPrompt } : {}),
                       ...(body.skillProposals ? { skillProposals: body.skillProposals } : {}),
                       ...(body.findings ? { findings: body.findings } : {}),
+                      ...(body.workflow ? { workflow: body.workflow } : {}),
+                      ...(body.monitor ? { monitor: body.monitor } : {}),
                       ...(body.transcript || body.events || body.tail
                         ? {
                             progress: {
@@ -371,7 +398,12 @@ function MessageItem({
           >
             {(body) => (
               <ErrorCard
-                msg={{ ...msg, message: body.text ?? msg.message, bodyRef: undefined }}
+                msg={{
+                  ...msg,
+                  message: body.text ?? msg.message,
+                  ...(body.errorDetail ? { detail: body.errorDetail } : {}),
+                  bodyRef: undefined,
+                }}
                 sessionId={sessionId}
                 historicalPreSwitch={historicalPreSwitch}
               />
@@ -426,7 +458,17 @@ function MessageItem({
             bodyRef={msg.bodyRef}
             preview={<SystemMessageItem msg={msg} sessionId={sessionId} />}
           >
-            {(body) => <SystemMessageItem msg={{ ...msg, text: body.text ?? msg.text, bodyRef: undefined }} sessionId={sessionId} />}
+            {(body) => (
+              <SystemMessageItem
+                msg={{
+                  ...msg,
+                  text: body.text ?? msg.text,
+                  ...(body.systemDetail !== undefined ? { detail: body.systemDetail } : {}),
+                  bodyRef: undefined,
+                }}
+                sessionId={sessionId}
+              />
+            )}
           </DeferredMessageBodySlot>
         );
       }

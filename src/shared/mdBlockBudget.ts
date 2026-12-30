@@ -11,7 +11,7 @@ export const MD_GIANT_BUDGET_CHARS = 48_000;
 export const MD_GIANT_CHUNK_STEP_CHARS = 48_000;
 
 /** 匹配顶层或列表/引用内嵌围栏开栏（CommonMark §4.5 缩进规则 + 反引号 info string 严禁含反引号）。 */
-const LIST_MARKER_PREFIX_RE = /^([ ]*)((?:[-+*]|\d{1,9}[.)])[ ]+)/;
+const LIST_MARKER_PREFIX_RE = /^([ ]{0,3})((?:[-+*]|\d{1,9}[.)])(?:[ ]+|$))/;
 const FENCE_OPEN_BODY_RE = /^([ ]{0,3})(`{3,}|~{3,})(.*)$/;
 const FENCE_CLOSE_BODY_RE = /^([ ]{0,3})(`{3,}|~{3,})[ \t]*$/;
 const DISPLAY_MATH_DELIM_RE = /^[ ]{0,3}(?:>[ ]?)*\$\$[ \t]*$/;
@@ -24,32 +24,96 @@ interface OpenFenceState {
   readonly containerIndent: number;
 }
 
+/** 按 CommonMark §2.2 4 列制表符对齐规则展开行首与容器前缀区域的 `\t`。 */
+function expandLeadingTabs(line: string): string {
+  if (!line.includes('\t')) return line;
+  let out = '';
+  let col = 0;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (ch === '\t') {
+      const spaces = 4 - (col % 4);
+      out += ' '.repeat(spaces);
+      col += spaces;
+    } else {
+      out += ch;
+      col += 1;
+    }
+  }
+  return out;
+}
+
+function leadingSpacesCount(s: string): number {
+  let n = 0;
+  while (n < s.length && s[n] === ' ') n += 1;
+  return n;
+}
+
 function stripContainerQuotes(line: string): { quoteDepth: number; rest: string } {
+  const expanded = expandLeadingTabs(line);
   let quoteDepth = 0;
   let i = 0;
-  while (i < line.length) {
+  while (i < expanded.length) {
     let spaces = 0;
-    while (i + spaces < line.length && line[i + spaces] === ' ' && spaces < 3) spaces += 1;
-    if (line[i + spaces] === '>') {
+    while (i + spaces < expanded.length && expanded[i + spaces] === ' ' && spaces < 3) spaces += 1;
+    if (expanded[i + spaces] === '>') {
       quoteDepth += 1;
       i += spaces + 1;
-      if (line[i] === ' ') i += 1;
+      if (expanded[i] === ' ') i += 1;
     } else {
       break;
     }
   }
-  return { quoteDepth, rest: line.slice(i) };
+  return { quoteDepth, rest: expanded.slice(i) };
 }
 
-function matchFenceOpen(line: string): OpenFenceState | null {
+/**
+ * 追踪列表/引用容器缩进上下文（含嵌套列表标记、多行列表续行与制表符），
+ * 正确识别如 `10.\n    ```ts` 这类合法列表续行内嵌围栏，同时拒绝 4 空格代码正文伪闭栏。
+ */
+function parseContainerContext(
+  line: string,
+  prevQuoteDepth: number,
+  prevListIndents: readonly number[],
+): { quoteDepth: number; listIndents: number[]; effectiveIndent: number; body: string } {
   const { quoteDepth, rest } = stripContainerQuotes(line);
-  let containerIndent = 0;
-  let body = rest;
-  const listMatch = LIST_MARKER_PREFIX_RE.exec(body);
-  if (listMatch) {
-    containerIndent = listMatch[1]!.length + listMatch[2]!.length;
-    body = body.slice(containerIndent);
+  let listIndents = quoteDepth === prevQuoteDepth ? [...prevListIndents] : [];
+
+  if (rest.trim().length === 0) {
+    const effectiveIndent = listIndents.length > 0 ? listIndents[listIndents.length - 1]! : 0;
+    return { quoteDepth, listIndents, effectiveIndent, body: '' };
   }
+
+  const rawLeading = leadingSpacesCount(rest);
+  // 退出缩进不足以延续的嵌套列表层级
+  while (listIndents.length > 0 && rawLeading < listIndents[listIndents.length - 1]!) {
+    listIndents.pop();
+  }
+
+  let consumed = listIndents.length > 0 ? listIndents[listIndents.length - 1]! : 0;
+  let body = rest.slice(consumed);
+
+  // 逐层消费当前行新开启的嵌套列表标记（如 `- 10. ```ts` 或 `10.` 后续行）
+  for (let depth = 0; depth < 8; depth += 1) {
+    const lm = LIST_MARKER_PREFIX_RE.exec(body);
+    if (!lm) break;
+    const markerWidth = lm[1]!.length + lm[2]!.length;
+    // 若标记后紧跟行尾（如 `10.` 独占一行），CommonMark 列表内容缩进基准为 marker + 1 空格
+    const nextIndent = consumed + (lm[2]!.endsWith(' ') ? markerWidth : markerWidth + 1);
+    listIndents.push(nextIndent);
+    consumed += markerWidth;
+    body = body.slice(markerWidth);
+  }
+
+  const effectiveIndent = listIndents.length > 0 ? listIndents[listIndents.length - 1]! : 0;
+  return { quoteDepth, listIndents, effectiveIndent, body };
+}
+
+function matchFenceOpenFromBody(
+  body: string,
+  quoteDepth: number,
+  containerIndent: number,
+): OpenFenceState | null {
   const m = FENCE_OPEN_BODY_RE.exec(body);
   if (!m) return null;
   const run = m[2]!;
@@ -86,7 +150,7 @@ function isTopLevelBlank(line: string): boolean {
 
 /**
  * 寻找最接近 `targetChars` 且严格大于 `minCutoff` 的安全块级切分位置（UTF-16 字符下标）：
- *  - 绝不在开放代码围栏（含列表/引用缩进的 ` ``` ` / `~~~`）或 `$$` 数学公式块内部切分；
+ *  - 绝不在开放代码围栏（含列表/引用续行缩进的 ` ``` ` / `~~~`）或 `$$` 数学公式块内部切分；
  *  - 绝不在 Markdown 表格行内部切分；
  *  - 若剩余尾部含文末引用链接定义或 GFM 脚注定义，整篇返回 `source.length` 防止引用失效；
  *  - 优先在 `[Math.max(targetChars, minCutoff + 1), maxScan]` 内的首个安全空行边界切分；
@@ -108,6 +172,8 @@ export function splitMarkdownAtSafeBlockBoundary(
   let inMathBlock = false;
   let lastSafeBefore = -1;
   let prevLineWasTable = false;
+  let activeQuoteDepth = 0;
+  let activeListIndents: number[] = [];
 
   const finalizeCutoff = (candidate: number): number => {
     if (candidate <= minCutoff || candidate >= source.length) return source.length;
@@ -134,7 +200,10 @@ export function splitMarkdownAtSafeBlockBoundary(
       }
       prevLineWasTable = false;
     } else {
-      const opened = matchFenceOpen(line);
+      const ctx = parseContainerContext(line, activeQuoteDepth, activeListIndents);
+      activeQuoteDepth = ctx.quoteDepth;
+      activeListIndents = ctx.listIndents;
+      const opened = matchFenceOpenFromBody(ctx.body, ctx.quoteDepth, ctx.effectiveIndent);
       if (opened) {
         openFence = opened;
         prevLineWasTable = false;

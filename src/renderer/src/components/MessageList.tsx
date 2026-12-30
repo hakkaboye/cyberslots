@@ -41,9 +41,11 @@ import {
   type MessageListDerivedCache,
 } from './messageListDerivedCache';
 import {
+  canEvictTailPinnedWindow,
   computeAnchorWindow,
   createInitialMountWindow,
   isPlaceholderOutsideRoot,
+  nextMountStateAfterTailEvict,
   PROGRESSIVE_BATCH_SIZE,
   PROGRESSIVE_FAST_BATCH_SIZE,
   PROGRESSIVE_IDLE_TIMEOUT_MS,
@@ -55,6 +57,7 @@ import {
   type MountWindowState,
 } from './messageListMountWindow';
 import {
+  computeTailEvictProtectedMin,
   getSelectionProtectedItemRange,
   MeasuredHeightIndex,
   renderItemHeightKey,
@@ -984,6 +987,58 @@ function MessageList({
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
     };
   }, [progressiveMount, sessionId, hydrated, effectiveStart, effectiveEnd, items.length, highlightIndex, shouldLoadSuffix, bottomDirect]);
+
+  // 尾挂态实时追加有界顶部回收：当常规直播/多轮流式输出使尾挂区间超过 PROGRESSIVE_EVICT_TRIGGER (112) 时，
+  // 推进 start 向 items.length - PROGRESSIVE_MAX_MOUNTED (96) 回收，受选区/高亮与非贴底视口首项保护，
+  // 并由同帧 WindowAnchorGuard 补偿 scrollTop。
+  useEffect(() => {
+    if (
+      !canEvictTailPinnedWindow({
+        progressiveMount,
+        hydrated,
+        jumpSettling,
+        shouldLoadPrefix,
+        endPinned: effectiveWindow.endPinned,
+        itemsLength: items.length,
+        effectiveStart,
+      })
+    ) {
+      return;
+    }
+    const protectedMin = computeTailEvictProtectedMin({
+      scroller: scrollRef?.current ?? null,
+      content: contentRef?.current ?? null,
+      effectiveStart,
+      effectiveEnd,
+      atBottom,
+      highlightIndex,
+    });
+    startTransition(() => {
+      setMountState((prev) =>
+        nextMountStateAfterTailEvict(prev, {
+          sessionId,
+          hydrated,
+          effectiveStart,
+          itemsLength: items.length,
+          protectedMin,
+        }),
+      );
+    });
+  }, [
+    progressiveMount,
+    hydrated,
+    jumpSettling,
+    shouldLoadPrefix,
+    effectiveWindow.endPinned,
+    effectiveStart,
+    effectiveEnd,
+    items.length,
+    atBottom,
+    highlightIndex,
+    sessionId,
+    scrollRef,
+    contentRef,
+  ]);
 
   const visibleItems =
     effectiveStart > 0 || effectiveEnd < items.length ? items.slice(effectiveStart, effectiveEnd) : items;

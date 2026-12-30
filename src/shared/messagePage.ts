@@ -11,12 +11,15 @@
 import type { SubagentProgressEvent, SubagentTranscriptEntry } from './domain/engine';
 import type {
   ChatSelection,
+  MonitorTaskView,
   PermissionOptionView,
   PlanEntry,
   RaceResultPayload,
   ReviewFindings,
   UnifiedMessage,
+  WorkflowRunView,
 } from './domain/session';
+import type { ErrorDetail } from './errorDetail';
 import type { SkillProposalsView } from './skillProposal';
 
 /** 单页 IPC 传输体量硬上限（512 KiB，与 `CHANNEL_RESPONSE_WARN_BYTES` 严格同源）。 */
@@ -58,7 +61,7 @@ export interface MessagePageResult {
   approxBytes: number;
 }
 
-export type MessagePageErrorCode = 'ANCHOR_NOT_FOUND' | 'CURSOR_NOT_FOUND';
+export type MessagePageErrorCode = 'ANCHOR_NOT_FOUND' | 'CURSOR_NOT_FOUND' | 'COLD_READ_DEGRADED';
 
 export class MessagePageError extends Error {
   override readonly name = 'MessagePageError';
@@ -83,12 +86,16 @@ export interface MessageBodyPayload {
   tail?: string[];
   skillProposals?: SkillProposalsView;
   findings?: ReviewFindings;
+  workflow?: WorkflowRunView;
+  monitor?: MonitorTaskView;
   locations?: string[];
   previewImage?: string;
   raceResult?: RaceResultPayload;
   planEntries?: PlanEntry[];
   question?: string;
   options?: PermissionOptionView[];
+  errorDetail?: ErrorDetail;
+  systemDetail?: string;
   selections?: ChatSelection[];
 }
 

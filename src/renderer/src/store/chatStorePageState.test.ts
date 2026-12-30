@@ -752,4 +752,61 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
     });
     expect(planHost.textContent).toContain('HYDRATED_PLAN_ITEM');
   });
+
+  it('Round-2 P1 回归：尾页合并落后于本地新实时消息时保留实时消息，纠偏重拉失败或被 before 抢占绝不永久丢消息', async () => {
+    const sid = 's-tail-drop-resilient';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sid,
+          engine: 'claude',
+          title: sid,
+          cwd: '/tmp/ws',
+          chatMode: 'work',
+          modelId: 'claude-sonnet-4-5',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'idle',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+      ui: {
+        [sid]: {
+          messages: [msg('m100', 10), msg('m101', 11)],
+          hydrated: true,
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      },
+    } as never);
+    const pageFn = vi
+      .fn()
+      // 首次 tail 回包落后，只含 m100（缺少 m101）
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        storeRev: 10,
+        totalCount: 100,
+        startIndex: 99,
+        endIndex: 100,
+        hasBefore: true,
+        hasAfter: false,
+        messages: [msg('m100', 10)],
+        approxBytes: 128,
+      })
+      // 纠偏重拉瞬时失败（reject）→ 绝不产生 unhandledRejection 且 m101 依然保留
+      .mockRejectedValueOnce(new Error('transient cold read error'));
+
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessagesPage: pageFn,
+    };
+
+    await useChatStore.getState().hydrateSessionPage(sid, { direction: 'tail' });
+    await Promise.resolve();
+    await Promise.resolve();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(pageFn).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().ui[sid]?.messages.map((m) => m.id)).toEqual(['m100', 'm101']);
+  });
 });

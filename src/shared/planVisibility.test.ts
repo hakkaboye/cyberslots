@@ -200,4 +200,12 @@ describe('resolveVisiblePlan 边界（迁移补充）', () => {
     msgs.push(planMsg(2, todo2));
     expect(resolveVisiblePlan(msgs, true, undefined)?.turnId).toBe(2);
   });
+
+  it('分页延迟占位的 plan（entries=[] 但携带 sidecar-blob bodyRef）不被误判为空计划隐藏', () => {
+    const deferredPlan = {
+      ...planMsg(2, []),
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 16_000, count: 50 },
+    } as unknown as Msg;
+    expect(resolveVisiblePlan([userMsg(2), deferredPlan], false, undefined)).toBe(deferredPlan);
+  });
 });

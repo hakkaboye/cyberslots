@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeAnchorWindow,
   createInitialMountWindow,
+  evictTailPinnedTop,
   placeholderHeightPx,
   PROGRESSIVE_EVICT_TRIGGER,
   PROGRESSIVE_INITIAL_TAIL,
@@ -252,5 +253,23 @@ describe('messageListMountWindow', () => {
     }));
     expect(heights.estimateRangePx(items, 0, 200)).toBeGreaterThan(4800);
     expect(PROGRESSIVE_MAX_MOUNTED).toBeLessThan(PROGRESSIVE_EVICT_TRIGGER);
+  });
+
+  it('recycles top items when tail-pinned window grows past trigger (40 -> 112+) while honoring protectedMin', () => {
+    let start = 60;
+    let itemsLength = 100; // 初始尾挂 40 项（end === null）
+    for (let k = 0; k < 200; k += 1) {
+      itemsLength += 1;
+      const next = evictTailPinnedTop(start, null, itemsLength);
+      start = next.start;
+      expect(itemsLength - start).toBeLessThanOrEqual(PROGRESSIVE_EVICT_TRIGGER);
+    }
+    expect(start).toBeGreaterThanOrEqual(itemsLength - PROGRESSIVE_EVICT_TRIGGER);
+    expect(itemsLength - start).toBeLessThanOrEqual(PROGRESSIVE_EVICT_TRIGGER);
+
+    // 选区/视口保护：protectedMin 靠前时绝不回收受保护项
+    const guarded = evictTailPinnedTop(60, null, 200, { protectedMin: 80 });
+    expect(guarded.evictedTop).toBe(true);
+    expect(guarded.start).toBe(80);
   });
 });

@@ -633,4 +633,71 @@ describe('PermissionSheet defaultSelected 预选与提交失败反馈', () => {
     // 卡片仍可再次交互（未被本地错误定格）
     expect(findButton(el, 'Yes')).toBeDefined();
   });
+
+  it('Round-2 P0 回归：分页延迟占位的 ask_user（options=[] 且含 bodyRef）水合完成前禁止提交/关闭，到位后还原权威选项', async () => {
+    let resolveBody!: (v: unknown) => void;
+    const bodyPromise = new Promise((res) => {
+      resolveBody = res;
+    });
+    const answerSpy = vi.fn(async () => undefined);
+    const bodyGetSpy = vi.fn(() => bodyPromise);
+    window.cyberslots = {
+      ...window.cyberslots,
+      sessionAnswerPermission: answerSpy,
+      sessionMessageBodyGet: bodyGetSpy as never,
+    };
+
+    const deferredAsk: UnifiedMessage = {
+      id: 'ask-deferred-1',
+      kind: 'ask_user',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-deferred-1',
+      question: 'Truncated question...',
+      options: [],
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 12_000 },
+    };
+    seedSheet('s-ask-deferred', deferredAsk, { engine: 'opencode' });
+    const el = await mountSheet('s-ask-deferred');
+
+    // 水合完成前：显示非提交加载壳，既不渲染输入框也不渲染关闭/提交按钮，绝不误答引擎请求
+    expect(el.querySelector('[data-permission-hydrating]')).not.toBeNull();
+    expect(el.querySelector('input, textarea')).toBeNull();
+    expect(findButton(el, 'Authoritative Choice A')).toBeUndefined();
+    expect(bodyGetSpy).toHaveBeenCalledWith('s-ask-deferred', 'ask-deferred-1');
+
+    // 水合完成后：恢复完整问题与权威选项并正常可答
+    await act(async () => {
+      resolveBody({
+        sessionId: 's-ask-deferred',
+        storeRev: 1,
+        messageId: 'ask-deferred-1',
+        kind: 'ask_user',
+        body: {
+          question: 'Full authoritative question?',
+          options: [
+            { optionId: 'opt-a', name: 'Authoritative Choice A', kind: 'allow_once' },
+            { optionId: 'opt-b', name: 'Authoritative Choice B', kind: 'allow_once' },
+          ],
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(el.querySelector('[data-permission-hydrating]')).toBeNull();
+    expect(el.textContent).toContain('Full authoritative question?');
+    const optABtn = findButton(el, 'Authoritative Choice A');
+    expect(optABtn).toBeDefined();
+    await act(async () => {
+      optABtn!.click();
+      await Promise.resolve();
+    });
+    expect(answerSpy).toHaveBeenCalledWith({
+      sessionId: 's-ask-deferred',
+      requestId: 'req-deferred-1',
+      optionId: 'opt-a',
+      note: undefined,
+    });
+  });
 });

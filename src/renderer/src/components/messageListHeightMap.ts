@@ -144,3 +144,44 @@ export function getSelectionProtectedItemRange(
   }
   return max >= min ? { min, max } : null;
 }
+
+/** 计算尾挂态顶部有界回收的最小保护下标（合并文字选区、搜索高亮与非贴底视口首项）。 */
+export function computeTailEvictProtectedMin(input: {
+  scroller: HTMLElement | null;
+  content: HTMLElement | null;
+  effectiveStart: number;
+  effectiveEnd: number;
+  atBottom: boolean;
+  highlightIndex: number;
+}): number | undefined {
+  const { scroller, content, effectiveStart, effectiveEnd, atBottom, highlightIndex } = input;
+  const selRange = getSelectionProtectedItemRange(scroller, effectiveStart, effectiveEnd - effectiveStart);
+  let viewportFirstIdx: number | undefined;
+  if (!atBottom && scroller && content) {
+    const rootTop = scroller.getBoundingClientRect().top;
+    const children = content.children;
+    let itemCursor = 0;
+    for (let i = 0; i < children.length; i += 1) {
+      const child = children[i] as HTMLElement;
+      if (
+        !child.hasAttribute('data-msg-id') &&
+        !child.hasAttribute('data-worked-group') &&
+        !child.hasAttribute('data-tool-group')
+      ) {
+        continue;
+      }
+      if (child.getBoundingClientRect().bottom > rootTop) {
+        // 留 4 项视口上方缓冲，避免非贴底浏览时把刚滚过顶缘的项回收走。
+        viewportFirstIdx = Math.max(0, effectiveStart + itemCursor - 4);
+        break;
+      }
+      itemCursor += 1;
+    }
+  }
+  const mins = [
+    selRange?.min,
+    highlightIndex >= 0 ? highlightIndex : undefined,
+    viewportFirstIdx,
+  ].filter((v): v is number => v !== undefined && v >= 0);
+  return mins.length > 0 ? Math.min(...mins) : undefined;
+}

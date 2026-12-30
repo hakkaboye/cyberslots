@@ -617,14 +617,15 @@ function record(
       counts.written = 1;
       return counts;
     }
-    if (stream === 'main' && !opts?.forceSync) {
-      // 若此时有 libuv 异步批正在写盘，按 FIFO 尾随入队避免与在途 info/debug 乱序交错（退出仍由 emergencyExit 同步兜底）。
-      if (mainAsyncBuffer.isDraining()) {
+    if (stream === 'main') {
+      if (!opts?.forceSync && mainAsyncBuffer.isDraining()) {
+        // 若此时有 libuv 异步批正在写盘，按 FIFO 尾随入队避免与在途 info/debug 乱序交错（退出仍由 emergencyExit 同步兜底）。
         mainAsyncBuffer.enqueue(file, built.line, { allowSyncHighWater: false });
         counts.written = 1;
         return counts;
       }
-      if (mainAsyncBuffer.hasPending()) {
+      if (!mainAsyncBuffer.isDraining() && mainAsyncBuffer.hasPending()) {
+        // 含 forceSync 在内，只要当前没有异步批在途，先刷出早先排队的 pending 行保持磁盘时间序。
         mainAsyncBuffer.flushSync();
       }
     }

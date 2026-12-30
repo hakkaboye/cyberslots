@@ -793,4 +793,99 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
     await reconciledStore.snapshot(sidRace, { awaitFresh: true });
     expect(existsSync(coldIndexFileForSnapshot(join(dir, `${sidRace}.json`)))).toBe(false);
   }, 60_000);
+
+  it('Round-2 P0/P1 回归：cold.degraded 绝不静默返回空页/空索引（必抛 COLD_READ_DEGRADED），且 legacy user.raceResult/error.detail/system.detail 严格 ≤maxBytes 并无损回读', async () => {
+    const dir = makePerfTempDir('cs-page-r2-degraded-');
+    tempDirs.push(dir);
+    const sid = 'sess-r2-degraded';
+    const bigRaw = `ERR_RAW_HEAD_${'x'.repeat(20_000)}_ERR_RAW_TAIL`;
+    const bigSysDetail = `SYS_DETAIL_HEAD_${'s'.repeat(20_000)}_SYS_DETAIL_TAIL`;
+    const bigLegacyPlan = `LEGACY_PLAN_HEAD_${'p'.repeat(20_000)}_LEGACY_PLAN_TAIL`;
+
+    const msgs: UnifiedMessage[] = [
+      {
+        id: 'r2-legacy-user-race',
+        kind: 'user',
+        turnId: 1,
+        createdAt: 1,
+        text: 'Legacy race user bubble',
+        raceResult: {
+          raceId: 'r-legacy',
+          prompt: `PROMPT_${'r'.repeat(1500)}`,
+          version: 1,
+          delivered: true,
+          auditPassed: true,
+          repairRound: 0,
+          finalPlan: bigLegacyPlan,
+        },
+      },
+      {
+        id: 'r2-err-detail',
+        kind: 'error',
+        turnId: 2,
+        createdAt: 2,
+        message: 'Short error headline',
+        detail: {
+          source: 'engine',
+          raw: bigRaw,
+          recoverable: false,
+        },
+      },
+      {
+        id: 'r2-sys-detail',
+        kind: 'system',
+        turnId: 3,
+        createdAt: 3,
+        text: 'Engine switched',
+        detail: bigSysDetail,
+      },
+    ];
+
+    const store = new MessageStore(() => dir);
+    activeStores.push(store);
+    store.replaceAll(sid, msgs);
+    await store.whenIdle(sid);
+    await store.snapshot(sid, { awaitFresh: true });
+    await store.evict(sid);
+
+    const tightCap = 8 * 1024;
+    for (const m of msgs) {
+      const page = await store.getMessagePageAsync(sid, {
+        direction: 'anchor',
+        anchorId: m.id,
+        limit: 1,
+        maxBytes: tightCap,
+      });
+      const serializedBytes = Buffer.byteLength(JSON.stringify(page), 'utf8');
+      expect(serializedBytes).toBeLessThanOrEqual(tightCap);
+      expect(page.approxBytes).toBe(serializedBytes);
+      const full = await store.readMessageBodyAsync(sid, m.id);
+      if (m.id === 'r2-legacy-user-race') {
+        expect(full?.body.raceResult?.finalPlan).toBe(bigLegacyPlan);
+      } else if (m.id === 'r2-err-detail') {
+        expect(full?.body.errorDetail?.raw).toBe(bigRaw);
+      } else if (m.id === 'r2-sys-detail') {
+        expect(full?.body.systemDetail).toBe(bigSysDetail);
+      }
+    }
+
+    // 模拟冷读退化（degraded: true）：冷分页与全史索引必须显式抛 COLD_READ_DEGRADED，绝不返回空 0 消息页静默清空对话
+    const degradedStore = new MessageStore(() => dir);
+    activeStores.push(degradedStore);
+    // 删掉 .idx.json 强制走 readMessagesColdAsync 回退，并注入 degraded=true 响应
+    rmSync(coldIndexFileForSnapshot(join(dir, `${sid}.json`)), { force: true });
+    vi.spyOn(degradedStore, 'readMessagesColdAsync').mockResolvedValue({
+      messages: [],
+      stamp: '0',
+      resident: false,
+      degraded: true,
+    });
+    await expect(
+      degradedStore.getMessagePageAsync(sid, { direction: 'tail', limit: 20 }),
+    ).rejects.toMatchObject({ name: 'MessagePageError', code: 'COLD_READ_DEGRADED' });
+    await expect(degradedStore.getHistoryIndexAsync(sid)).rejects.toMatchObject({
+      name: 'MessagePageError',
+      code: 'COLD_READ_DEGRADED',
+    });
+  }, 60_000);
 });

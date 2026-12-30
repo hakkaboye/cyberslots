@@ -74,7 +74,9 @@ export interface GetCheckoutSnapshotOptions {
   readonly fresh?: boolean;
   /** 跳过 2s 工作树快照缓存与既有在飞（保留 identity 缓存与单次 HEAD 指纹验证），用于文件 mtime 变化/revalidate 刷新并回写热缓存。 */
   readonly bypassSnapshotCache?: boolean;
-  /** 仅跳过早于该时间戳（ms）的既有工作树缓存/在飞快照，同时仍允许与同批并发请求共享新物化（防预热干净快照误判新改脏文件）。 */
+  /** 仅跳过起始序列号 `<= minSnapshotSeq` 的既有缓存与在飞快照（严格单调整数，抗完成时间竞态与粗粒度时钟）。 */
+  readonly minSnapshotSeq?: number;
+  /** 仅跳过早于该时间戳（ms）的既有工作树缓存/在飞快照（兼容别名；与 `minSnapshotSeq` 并存时两者皆须满足）。 */
   readonly bypassCachedSnapshotBeforeMs?: number;
   /** 已知基线 HEAD sha（传递给 `probeRepoHead` 区分空仓与坏库）。 */
   readonly knownHeadForProbe?: string;
@@ -92,6 +94,8 @@ interface IdentityCacheEntry {
 
 interface SnapshotCacheEntry {
   readonly at: number;
+  readonly startedAt: number;
+  readonly startedSeq: number;
   readonly epoch: number;
   readonly snapshot: CheckoutTier1Snapshot;
 }
@@ -99,6 +103,7 @@ interface SnapshotCacheEntry {
 interface SnapshotInflightEntry {
   readonly epoch: number;
   readonly startedAt: number;
+  readonly startedSeq: number;
   readonly promise: Promise<GetCheckoutSnapshotResult>;
 }
 
@@ -175,7 +180,15 @@ function branchFromHeadText(headText: string | undefined): string | null {
 
 export class CheckoutGitSnapshotService {
   private globalEpoch = 0;
+  /** 严格单调递增的快照采样序列号（抗完成时间回写竞态与 Windows 15.6ms Date.now 粗粒度时钟）。 */
+  private snapshotSeq = 0;
   private readonly checkoutEpochs = new Map<string, number>();
+
+  /** 分配一个新的快照屏障序列号（冷分类调用前捕获，保证仅可复用晚于本调用启动的快照物化）。 */
+  nextSnapshotSeq(): number {
+    this.snapshotSeq += 1;
+    return this.snapshotSeq;
+  }
   private readonly repoToCheckouts = new Map<string, Set<string>>();
   private readonly checkoutToRepoLock = new Map<string, string>();
   private readonly dirToCheckoutKey = new Map<string, string>();
@@ -448,6 +461,7 @@ export class CheckoutGitSnapshotService {
 
     const startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
     const startGlobal = this.globalEpoch;
+    const minSeq = opts?.minSnapshotSeq;
     const minValidAt = opts?.bypassCachedSnapshotBeforeMs;
     if (!opts?.bypassSnapshotCache) {
       const cached = this.snapshotCache.get(checkoutKey);
@@ -456,7 +470,8 @@ export class CheckoutGitSnapshotService {
         cached.epoch === startEpoch &&
         this.globalEpoch === startGlobal &&
         Date.now() - cached.at < SNAPSHOT_TTL_MS &&
-        (minValidAt === undefined || cached.at >= minValidAt) &&
+        (minSeq === undefined || cached.startedSeq > minSeq) &&
+        (minValidAt === undefined || cached.startedAt > minValidAt) &&
         cached.snapshot.metaSig !== null
       ) {
         const currentFp = await computeCheckoutMetaFingerprint(identity);
@@ -476,7 +491,8 @@ export class CheckoutGitSnapshotService {
         existing &&
         existing.epoch === startEpoch &&
         this.globalEpoch === startGlobal &&
-        (minValidAt === undefined || existing.startedAt >= minValidAt)
+        (minSeq === undefined || existing.startedSeq > minSeq) &&
+        (minValidAt === undefined || existing.startedAt > minValidAt)
       ) {
         return existing.promise;
       }
@@ -485,6 +501,7 @@ export class CheckoutGitSnapshotService {
     }
 
     const flightStartedAt = Date.now();
+    const flightStartedSeq = this.nextSnapshotSeq();
     const run = this.materializeSnapshot(identity, opts?.knownHeadForProbe, false)
       .then((res) => {
         if (
@@ -495,6 +512,8 @@ export class CheckoutGitSnapshotService {
         ) {
           this.snapshotCache.set(checkoutKey, {
             at: Date.now(),
+            startedAt: flightStartedAt,
+            startedSeq: flightStartedSeq,
             epoch: startEpoch,
             snapshot: res.snapshot,
           });
@@ -506,7 +525,12 @@ export class CheckoutGitSnapshotService {
           this.snapshotInflight.delete(checkoutKey);
         }
       });
-    this.snapshotInflight.set(checkoutKey, { epoch: startEpoch, startedAt: flightStartedAt, promise: run });
+    this.snapshotInflight.set(checkoutKey, {
+      epoch: startEpoch,
+      startedAt: flightStartedAt,
+      startedSeq: flightStartedSeq,
+      promise: run,
+    });
     return run;
   }
 

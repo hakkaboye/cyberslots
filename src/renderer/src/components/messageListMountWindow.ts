@@ -325,6 +325,73 @@ export function stepSuffixWindow(
   };
 }
 
+/**
+ * 尾挂态（`end === null`）实时追加有界顶部回收：
+ * 当流式输出持续追加使已挂区间 `itemsLength - curStart` 超过滞回触发上限 `PROGRESSIVE_EVICT_TRIGGER` (112) 时，
+ * 将 `start` 向 `itemsLength - PROGRESSIVE_MAX_MOUNTED` (96) 推进（受选区/高亮/视口首项 `protectedMin` 保护），
+ * 防止常规直播流式输出把 DOM 撑到 `40 + K` 无界增长。
+ */
+export function evictTailPinnedTop(
+  curStart: number,
+  curEndState: number | null,
+  itemsLength: number,
+  opts?: { protectedMin?: number },
+): { start: number; end: null; evictedTop: boolean } {
+  if (curEndState !== null || itemsLength - curStart <= PROGRESSIVE_EVICT_TRIGGER) {
+    return { start: curStart, end: null, evictedTop: false };
+  }
+  let candidateStart = Math.max(0, itemsLength - PROGRESSIVE_MAX_MOUNTED);
+  if (opts?.protectedMin != null && opts.protectedMin >= 0) {
+    candidateStart = Math.min(candidateStart, opts.protectedMin);
+  }
+  if (candidateStart > curStart && candidateStart > PROGRESSIVE_EDGE_SNAP) {
+    return { start: candidateStart, end: null, evictedTop: true };
+  }
+  return { start: curStart, end: null, evictedTop: false };
+}
+
+/** 尾挂态有界回收状态迁移器（收拢全部条件判断，保持 MessageList 分支零增长）。 */
+export function nextMountStateAfterTailEvict(
+  prev: MountWindowState,
+  params: {
+    sessionId: string;
+    hydrated: boolean;
+    effectiveStart: number;
+    itemsLength: number;
+    protectedMin?: number;
+  },
+): MountWindowState {
+  if (prev.sessionId !== params.sessionId || prev.hydrated !== params.hydrated || prev.end !== null) {
+    return prev;
+  }
+  const nextWin = evictTailPinnedTop(Math.max(prev.start, params.effectiveStart), prev.end, params.itemsLength, {
+    protectedMin: params.protectedMin,
+  });
+  return nextWin.evictedTop && nextWin.start !== prev.start
+    ? { ...prev, start: nextWin.start, end: null }
+    : prev;
+}
+
+/** 判定当前渲染态是否满足尾挂态有界顶部回收触发前提。 */
+export function canEvictTailPinnedWindow(params: {
+  progressiveMount: boolean;
+  hydrated: boolean;
+  jumpSettling: boolean;
+  shouldLoadPrefix: boolean;
+  endPinned: boolean;
+  itemsLength: number;
+  effectiveStart: number;
+}): boolean {
+  return (
+    params.progressiveMount &&
+    params.hydrated &&
+    !params.jumpSettling &&
+    !params.shouldLoadPrefix &&
+    params.endPinned &&
+    params.itemsLength - params.effectiveStart > PROGRESSIVE_EVICT_TRIGGER
+  );
+}
+
 /** 严格分离 + 1px 亚像素余量：判断占位元素是否已远离滚动容器视口外，供直露态 rAF 及时让出。 */
 export function isPlaceholderOutsideRoot(el: HTMLElement | null, root: HTMLElement | null): boolean {
   if (!el) return false;
