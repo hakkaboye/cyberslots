@@ -10,7 +10,7 @@ describe('@shared/customAcpGlyphs 内置品牌图标表', () => {
       CUSTOM_ACP_CATALOG_PRESETS.filter((preset) => preset.tier === 'popular').map((preset) => preset.id),
     );
     const glyphKeys = Object.keys(CUSTOM_ACP_PRESET_GLYPHS);
-    expect(glyphKeys.length).toBeGreaterThanOrEqual(18);
+    expect(glyphKeys.length).toBeGreaterThanOrEqual(19);
     for (const key of glyphKeys) {
       expect(popularIds.has(key), `未知或非 popular 预设键: ${key}`).toBe(true);
       const glyph = getCustomAcpPresetGlyph(key);
@@ -44,6 +44,14 @@ describe('@shared/customAcpGlyphs 内置品牌图标表', () => {
   });
 
   it('defaultCustomAcpIconForProfile 与 normalizeCustomAcpIcon 保持降级兼容与显式覆盖', () => {
+    expect(hasCustomAcpPresetGlyph('muse')).toBe(true);
+    expect(hasCustomAcpPresetGlyph('mimo')).toBe(false);
+    expect(defaultCustomAcpIconForProfile('muse', 'Muse Code', 'blue')).toEqual({
+      kind: 'preset',
+      presetId: 'muse',
+      text: 'MC',
+      colorToken: 'blue',
+    });
     expect(defaultCustomAcpIconForProfile('codebuddy', 'CodeBuddy Code', 'blue')).toEqual({
       kind: 'preset',
       presetId: 'codebuddy',

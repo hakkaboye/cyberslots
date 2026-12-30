@@ -255,6 +255,17 @@ export const CUSTOM_ACP_CATALOG_PRESETS: readonly CustomAcpCatalogPreset[] = [
     colorToken: 'rose',
     homepageUrl: 'https://agent.minimax.io',
   },
+  {
+    id: 'muse',
+    label: 'Muse Code',
+    tier: 'popular',
+    commands: ['muse-acp', 'muse-code-acp'],
+    args: [],
+    expectedNpmPackages: ['@brokkai/muse-acp', '@bex-co/muse-code-acp'],
+    colorToken: 'blue',
+    homepageUrl: 'https://github.com/1broseidon/muse-acp',
+    note: 'Requires Meta Muse Code CLI (muse >= 1.4.25, signed in via muse login) plus an ACP adapter (muse-acp / @brokkai/muse-acp or @bex-co/muse-code-acp). Muse itself speaks MSP (muse serve) rather than ACP.',
+  },
 
   // ── 第二梯队：官方 ACP Registry / paseo 其余原生与专用包装器 ────────────────
   {

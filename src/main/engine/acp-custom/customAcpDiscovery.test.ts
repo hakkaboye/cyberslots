@@ -252,4 +252,98 @@ describe('discoverLocalCustomAcp 本机只读自动发现', () => {
     expect(mcode!.runnable).toBe(true);
     expect(mcode!.detectedNodeRuntime).toBe(bundledNode);
   });
+
+  it('Muse Code 通过真实 ACP 适配器发现（含 ~/.cargo/bin 回退），忽略裸 muse 与无关同名 npm 包', async () => {
+    const { mkdirSync } = await import('node:fs');
+
+    // 1) 裸 muse 只说 MSP（muse serve），绝不得被误识别为 ACP；.cargo/bin 下的原生 muse-acp 应自动命中
+    const fakeHome = join(rootDir, 'home');
+    const cargoBin = join(fakeHome, '.cargo', 'bin');
+    const localBin = join(fakeHome, '.local', 'bin');
+    mkdirSync(cargoBin, { recursive: true });
+    mkdirSync(localBin, { recursive: true });
+    makeExe(localBin, 'muse');
+    const onlyBareMuse = await discoverLocalCustomAcp({
+      env: { PATH: localBin },
+      homeDir: fakeHome,
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: process.platform === 'win32' ? 'win32' : 'linux',
+    });
+    expect(onlyBareMuse.items.find((item) => item.id === 'muse')).toBeUndefined();
+
+    const cargoMuseAcp = makeExe(cargoBin, 'muse-acp');
+    const fromCargoFallback = await discoverLocalCustomAcp({
+      env: { PATH: '' },
+      homeDir: fakeHome,
+      skipFallbackDirs: false,
+      existingProfiles: [],
+      platform: process.platform === 'win32' ? 'win32' : 'linux',
+    });
+    const nativeMuse = fromCargoFallback.items.find((item) => item.id === 'muse');
+    expect(nativeMuse).toBeDefined();
+    expect(nativeMuse!.kind).toBe('popular');
+    expect(nativeMuse!.commandName).toBe('muse-acp');
+    expect(nativeMuse!.commandPath).toBe(cargoMuseAcp);
+    expect(nativeMuse!.args).toEqual([]);
+    expect(nativeMuse!.runnable).toBe(true);
+
+    // 2) 不相关同名 npm 包 muse-acp 必须跳过
+    const badNpmDir = join(rootDir, 'bad-muse-npm');
+    const badPkgDir = join(badNpmDir, 'node_modules', 'muse-acp');
+    mkdirSync(join(badPkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(badPkgDir, 'package.json'), JSON.stringify({ name: 'muse-acp', version: '0.0.1' }), 'utf8');
+    writeFileSync(join(badPkgDir, 'bin', 'cli.js'), '// unrelated\n', 'utf8');
+    writeFileSync(
+      join(badNpmDir, 'muse-acp.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\muse-acp\\bin\\cli.js" %*\r\n',
+      'utf8',
+    );
+    const withBadNpm = await discoverLocalCustomAcp({
+      env: { PATH: badNpmDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(withBadNpm.items.find((item) => item.id === 'muse')).toBeUndefined();
+
+    // 3) 官方 npm 适配器 @brokkai/muse-acp 与 @bex-co/muse-code-acp 均应正常匹配
+    const brokkaiDir = join(rootDir, 'brokkai-npm');
+    const brokkaiPkgDir = join(brokkaiDir, 'node_modules', '@brokkai', 'muse-acp');
+    mkdirSync(join(brokkaiPkgDir, 'bin'), { recursive: true });
+    writeFileSync(join(brokkaiPkgDir, 'package.json'), JSON.stringify({ name: '@brokkai/muse-acp', version: '0.29.0' }), 'utf8');
+    writeFileSync(join(brokkaiPkgDir, 'bin', 'muse-acp.cjs'), '// acp\n', 'utf8');
+    writeFileSync(
+      join(brokkaiDir, 'muse-acp.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@brokkai\\muse-acp\\bin\\muse-acp.cjs" %*\r\n',
+      'utf8',
+    );
+    const withBrokkai = await discoverLocalCustomAcp({
+      env: { PATH: brokkaiDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(withBrokkai.items.find((item) => item.id === 'muse')?.runnable).toBe(true);
+    expect(withBrokkai.items.find((item) => item.id === 'muse')?.commandName).toBe('muse-acp');
+
+    const bexDir = join(rootDir, 'bex-npm');
+    const bexPkgDir = join(bexDir, 'node_modules', '@bex-co', 'muse-code-acp');
+    mkdirSync(join(bexPkgDir, 'dist'), { recursive: true });
+    writeFileSync(join(bexPkgDir, 'package.json'), JSON.stringify({ name: '@bex-co/muse-code-acp', version: '0.11.0' }), 'utf8');
+    writeFileSync(join(bexPkgDir, 'dist', 'index.js'), '// acp\n', 'utf8');
+    writeFileSync(
+      join(bexDir, 'muse-code-acp.cmd'),
+      '@ECHO off\r\n"%~dp0\\node_modules\\@bex-co\\muse-code-acp\\dist\\index.js" %*\r\n',
+      'utf8',
+    );
+    const withBex = await discoverLocalCustomAcp({
+      env: { PATH: bexDir, PATHEXT: '.EXE;.CMD' },
+      skipFallbackDirs: true,
+      existingProfiles: [],
+      platform: 'win32',
+    });
+    expect(withBex.items.find((item) => item.id === 'muse')?.runnable).toBe(true);
+    expect(withBex.items.find((item) => item.id === 'muse')?.commandName).toBe('muse-code-acp');
+  });
 });
