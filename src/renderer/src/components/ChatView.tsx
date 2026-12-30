@@ -310,13 +310,26 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 防止会话中途上滚写回 wasAtBottom=false 后翻转触发全量同步挂载风暴与 QuestionPin 落点偏移。
   // 若携带搜索高亮进入目标会话，搜索锚点窗口优先于旧比例恢复。
   const searchHighlight = useChatStore((s) => s.searchHighlight);
-  const hasRestoreRatio = useMemo(
+  const initialRestoreAnchor = useMemo(
     () =>
-      !(useChatStore.getState().searchHighlight?.sessionId === sessionId && useChatStore.getState().searchHighlight?.messageId) &&
-      chatViewScrollCache.restoreRatio(sessionId) != null,
+      useChatStore.getState().searchHighlight?.sessionId === sessionId && useChatStore.getState().searchHighlight?.messageId
+        ? null
+        : chatViewScrollCache.restoreAnchor(sessionId),
     [sessionId],
   );
+  const hasRestoreRatio = useMemo(
+    () =>
+      initialRestoreAnchor == null &&
+      !(useChatStore.getState().searchHighlight?.sessionId === sessionId && useChatStore.getState().searchHighlight?.messageId) &&
+      chatViewScrollCache.restoreRatio(sessionId) != null,
+    [sessionId, initialRestoreAnchor],
+  );
   const stick = useStickToBottom(messages, sessionId, {
+    restoreAnchor: () => {
+      const sh = useChatStore.getState().searchHighlight;
+      if (sh?.sessionId === sessionId && sh.messageId) return null;
+      return chatViewScrollCache.restoreAnchor(sessionId);
+    },
     restoreRatio: () => {
       const sh = useChatStore.getState().searchHighlight;
       if (sh?.sessionId === sessionId && sh.messageId) return null;
@@ -1116,6 +1129,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               sessionId={sessionId}
               messages={messages}
               hasRestoreRatio={hasRestoreRatio}
+              restoreAnchorId={initialRestoreAnchor?.anchorId}
               stick={stick}
               showList={hydrated || messages.length > 0}
               allowTurnChanges={meta?.chatMode === 'work' && Boolean(meta?.cwd) && !meta?.sidechat && !meta?.raceId}

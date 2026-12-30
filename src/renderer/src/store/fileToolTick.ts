@@ -10,7 +10,7 @@
 
 import { create } from 'zustand';
 import { isEditTool } from '@shared/changesVisibility';
-import { applyOpsTolerant, type MessageOp } from '@shared/messageOps';
+import { applyOpsTolerant, consumeAppliedOpsReport, type MessageOp } from '@shared/messageOps';
 import type { UnifiedMessage } from '@shared/types';
 
 /** 独立细粒度 Store：记录各会话文件工具（编辑类/终态文件类）集合变更代次，避免向 `SessionUiState` 新增顶层字段。 */
@@ -114,63 +114,23 @@ export function applyOpsWithFileToolTick(
   ops: readonly MessageOp[],
   onMissingAnchor?: (op: Extract<MessageOp, { op: 'put' }>) => void,
 ): { messages: UnifiedMessage[]; fileToolChanged: boolean } {
+  const next = applyOpsTolerant(messages, ops as MessageOp[], onMissingAnchor);
+  const report = consumeAppliedOpsReport(next);
   let fileToolChanged = false;
-  const candidateIds = new Set<string>();
-  const truncateAfterIds: Array<string | null> = [];
-  let sawRemove = false;
-  for (const op of ops) {
-    if (op.op === 'put' || op.op === 'patchTool') {
-      candidateIds.add(op.id);
-    } else if (op.op === 'remove') {
-      sawRemove = true;
-      candidateIds.add(op.id);
-    } else if (op.op === 'truncate') {
-      truncateAfterIds.push(op.afterId);
-    }
-  }
-
-  let prevById: Map<string, UnifiedMessage> | undefined;
-  if (candidateIds.size > 0 || truncateAfterIds.length > 0 || sawRemove) {
-    prevById = new Map();
-    for (let i = 0; i < messages.length; i += 1) {
-      const m = messages[i]!;
-      if (candidateIds.has(m.id)) prevById.set(m.id, m);
-    }
-    for (const afterId of truncateAfterIds) {
-      if (fileToolChanged) break;
-      let cutIdx = -1;
-      if (afterId === null || afterId === '') {
-        cutIdx = -1;
-      } else {
-        for (let i = messages.length - 1; i >= 0; i -= 1) {
-          if (messages[i]!.id === afterId) {
-            cutIdx = i;
-            break;
-          }
-        }
-        if (cutIdx < 0) continue;
+  if (report) {
+    for (let i = 0; i < report.removedMessages.length; i += 1) {
+      if (messageMatchesFileTool(report.removedMessages[i])) {
+        fileToolChanged = true;
+        break;
       }
-      for (let i = cutIdx + 1; i < messages.length; i += 1) {
-        if (messageMatchesFileTool(messages[i])) {
+    }
+    if (!fileToolChanged) {
+      for (let i = 0; i < report.changedPairs.length; i += 1) {
+        const pair = report.changedPairs[i]!;
+        if (didFileToolMembershipChange(pair.prev, pair.next)) {
           fileToolChanged = true;
           break;
         }
-      }
-    }
-  }
-
-  const next = applyOpsTolerant(messages, ops as MessageOp[], onMissingAnchor);
-
-  if (!fileToolChanged && prevById && candidateIds.size > 0) {
-    const nextById = new Map<string, UnifiedMessage>();
-    for (let i = 0; i < next.length; i += 1) {
-      const m = next[i]!;
-      if (candidateIds.has(m.id)) nextById.set(m.id, m);
-    }
-    for (const id of candidateIds) {
-      if (didFileToolMembershipChange(prevById.get(id), nextById.get(id))) {
-        fileToolChanged = true;
-        break;
       }
     }
   }

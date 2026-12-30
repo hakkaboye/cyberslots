@@ -11,6 +11,8 @@
  */
 
 import { collectPreSwitchErrorIds } from '@shared/engineSwitch';
+import { getMessageArrayTransition } from '@shared/messageArrayTransition';
+import { buildTurnPromptIds } from '@shared/turnChanges';
 import { buildTurnConclusions } from '@shared/turnFold';
 import type { TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
@@ -28,24 +30,30 @@ const EMPTY_ERROR_IDS: ReadonlySet<string> = new Set();
 export interface MessageListDerivedCache {
   readonly prevMessages: UnifiedMessage[];
   readonly fetchTurnCosts: boolean;
+  readonly allowTurnChanges: boolean;
+  readonly sessionCreatedAt: number | undefined;
   readonly lastTurnEndIndex: number;
   readonly lastTurnEndTurnId: number | undefined;
   readonly turnCostState: TurnCostDerivedState;
   readonly turnConclusions: Map<string, string>;
   readonly turnMetrics: Map<string, TurnMetrics>;
   readonly preSwitchErrorIds: ReadonlySet<string>;
+  readonly rawTurnPromptIds: Map<string, string> | undefined;
 }
 
 export function createEmptyMessageListDerivedCache(): MessageListDerivedCache {
   return {
     prevMessages: [],
     fetchTurnCosts: false,
+    allowTurnChanges: false,
+    sessionCreatedAt: undefined,
     lastTurnEndIndex: -1,
     lastTurnEndTurnId: undefined,
     turnCostState: EMPTY_TURN_COST_DERIVED,
     turnConclusions: EMPTY_CONCLUSIONS,
     turnMetrics: EMPTY_METRICS,
     preSwitchErrorIds: EMPTY_ERROR_IDS,
+    rawTurnPromptIds: undefined,
   };
 }
 
@@ -61,15 +69,23 @@ function turnMetricsEqual(a: TurnMetrics, b: TurnMetrics): boolean {
 }
 
 function isBoundarySensitiveKind(kind: UnifiedMessage['kind']): boolean {
-  return kind === 'turn_end' || kind === 'error' || kind === 'system';
+  return kind === 'turn_end' || kind === 'error' || kind === 'system' || kind === 'user';
 }
 
 function canReuseClosedTurnDerived(
   prev: MessageListDerivedCache,
   messages: UnifiedMessage[],
   fetchTurnCosts: boolean,
+  allowTurnChanges: boolean,
+  sessionCreatedAt: number | undefined,
 ): boolean {
-  if (prev.fetchTurnCosts !== fetchTurnCosts) return false;
+  if (
+    prev.fetchTurnCosts !== fetchTurnCosts ||
+    prev.allowTurnChanges !== allowTurnChanges ||
+    prev.sessionCreatedAt !== sessionCreatedAt
+  ) {
+    return false;
+  }
   if (prev.prevMessages === messages) return true;
   const prevMsgs = prev.prevMessages;
   const prevLen = prevMsgs.length;
@@ -86,7 +102,12 @@ function canReuseClosedTurnDerived(
     if (isBoundarySensitiveKind(m.kind)) return false;
     if (prev.lastTurnEndTurnId !== undefined && m.turnId === prev.lastTurnEndTurnId) return false;
   }
-  // 精确核验前缀引用全部一致（仅做指针等值比对，零对象分配，10k 条耗时 ~0.015ms）。
+  // O(1) 快路径：若数组由 `applyOpsTolerant` 增量派生且 `dirtyFromIndex >= prefixEnd`，零前缀遍历。
+  const transition = getMessageArrayTransition(prevMsgs, messages);
+  if (transition && transition.kind === 'tail' && transition.dirtyFromIndex >= prefixEnd) {
+    return true;
+  }
+  // 回退路径（非 ops 构造数组）：精确核验前缀引用全部一致。
   for (let i = prefixEnd - 1; i >= 0; i -= 1) {
     if (prevMsgs[i] !== messages[i]) return false;
   }
@@ -97,8 +118,10 @@ export function deriveMessageListClosedTurnState(
   messages: UnifiedMessage[],
   fetchTurnCosts: boolean,
   prev: MessageListDerivedCache,
+  allowTurnChanges = false,
+  sessionCreatedAt?: number,
 ): MessageListDerivedCache {
-  if (canReuseClosedTurnDerived(prev, messages, fetchTurnCosts)) {
+  if (canReuseClosedTurnDerived(prev, messages, fetchTurnCosts, allowTurnChanges, sessionCreatedAt)) {
     if (prev.prevMessages === messages) return prev;
     return { ...prev, prevMessages: messages };
   }
@@ -157,15 +180,20 @@ export function deriveMessageListClosedTurnState(
   }
   const turnMetrics = allSame ? prevMetrics : stabilized;
 
+  const rawTurnPromptIds = allowTurnChanges ? buildTurnPromptIds(messages, sessionCreatedAt) : undefined;
+
   return {
     prevMessages: messages,
     fetchTurnCosts,
+    allowTurnChanges,
+    sessionCreatedAt,
     lastTurnEndIndex,
     lastTurnEndTurnId,
     turnCostState,
     turnConclusions,
     turnMetrics,
     preSwitchErrorIds,
+    rawTurnPromptIds,
   };
 }
 

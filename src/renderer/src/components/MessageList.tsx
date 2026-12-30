@@ -14,7 +14,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { Telescope, TerminalSquare } from 'lucide-react';
 import { isPinnableQuestion } from '@shared/questionPin';
@@ -22,7 +22,7 @@ import { isPinnableQuestion } from '@shared/questionPin';
 import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { toolGroupSummary } from '@shared/turnFold';
-import { buildTurnPromptIds, filterTurnPromptIds } from '@shared/turnChanges';
+import { filterTurnPromptIds } from '@shared/turnChanges';
 import {
   resolveWorkedExpansionId,
   useStreamExpansion,
@@ -41,17 +41,24 @@ import {
   type MessageListDerivedCache,
 } from './messageListDerivedCache';
 import {
+  computeAnchorWindow,
   createInitialMountWindow,
   isPlaceholderOutsideRoot,
-  placeholderHeightPx,
   PROGRESSIVE_BATCH_SIZE,
   PROGRESSIVE_FAST_BATCH_SIZE,
   PROGRESSIVE_IDLE_TIMEOUT_MS,
   PROGRESSIVE_INITIAL_TAIL,
   PROGRESSIVE_PRELOAD_MARGIN,
   resolveEffectiveWindow,
+  stepPrefixWindow,
+  stepSuffixWindow,
   type MountWindowState,
 } from './messageListMountWindow';
+import {
+  getSelectionProtectedItemRange,
+  MeasuredHeightIndex,
+  renderItemHeightKey,
+} from './messageListHeightMap';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ACTIVITY_RAIL_AXIS_CLASS } from './RowIconSlot';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
@@ -68,6 +75,7 @@ import {
   UserBubbleStatusContext,
 } from './stream/MessageContexts';
 import { WorkedRow } from './stream/WorkedRow';
+import { WindowAnchorGuard } from './stream/WindowAnchorGuard';
 import { BrandSpinner } from './brand';
 import {
   collapseSnapshotRuns,
@@ -142,10 +150,14 @@ function MessageList({
   perfSurface,
   atBottom = false,
   hasRestoreRatio = false,
+  restoreAnchorId,
   ensureMountedRef,
   jumpToTailRef,
   onMountedBatch,
   onHiddenSuffixChange,
+  scrollRef,
+  contentRef,
+  onAfterWindowShift,
   allowTurnChanges = false,
 }: {
   sessionId: string;
@@ -159,12 +171,18 @@ function MessageList({
    *  仅当占位直接露出视口内或用户离底上滑时才启动前插。 */
   atBottom?: boolean;
   hasRestoreRatio?: boolean;
-  ensureMountedRef?: MutableRefObject<(() => void) | null>;
+  /** 锚点滚动恢复目标消息 id：首帧仅挂该锚点前后 41 项窗口，替代旧比例恢复的全量首屏挂载。 */
+  restoreAnchorId?: string;
+  ensureMountedRef?: MutableRefObject<((targetMessageId?: string) => void) | null>;
   /** 处于搜索锚点局部窗口（尾部未挂全）时，点击「回到底部」一键切回尾部 40 项，避免逐批挂载数千条。返回是否发生瞬移。 */
   jumpToTailRef?: MutableRefObject<(() => boolean) | null>;
   onMountedBatch?: (meta?: { done: boolean; kind?: 'prefix' | 'suffix' | 'recenter' | 'tail' }) => void;
   /** 通知宿主当前是否存在未挂载的尾部历史（锚点局部窗口态），用于保活「回到底部」按钮并抑制底部占位误触发贴底。 */
   onHiddenSuffixChange?: (hidden: boolean) => void;
+  /** 宿主滚动容器与内容容器引用：供内嵌 WindowAnchorGuard 在同帧 DOM 提交前抓拍锚点并同步补偿顶部前插/回收位移。 */
+  scrollRef?: RefObject<HTMLDivElement>;
+  contentRef?: RefObject<HTMLDivElement>;
+  onAfterWindowShift?: (wasNotScrollable: boolean) => void;
   allowTurnChanges?: boolean;
 }): JSX.Element {
   // 订阅原始值字段而非 sessionMeta 整对象：sessions 列表克隆刷新时不击穿 MessageList / TurnStats memo。
@@ -220,8 +238,15 @@ function MessageList({
   // 进行中回合 60Hz 尾部 delta 更新时零全表重扫、零对象分配，且 ref 回写放在提交后 useLayoutEffect（契约 856）。
   const closedTurnCacheRef = useRef<MessageListDerivedCache>(createEmptyMessageListDerivedCache());
   const closedTurnDerived = useMemo(
-    () => deriveMessageListClosedTurnState(messages, fetchTurnCosts, closedTurnCacheRef.current),
-    [messages, fetchTurnCosts],
+    () =>
+      deriveMessageListClosedTurnState(
+        messages,
+        fetchTurnCosts,
+        closedTurnCacheRef.current,
+        allowTurnChanges,
+        sessionCreatedAt,
+      ),
+    [messages, fetchTurnCosts, allowTurnChanges, sessionCreatedAt],
   );
   useLayoutEffect(() => {
     closedTurnCacheRef.current = closedTurnDerived;
@@ -344,10 +369,7 @@ function MessageList({
   }, [streamResult]);
   const items = streamResult.items;
   const turnConclusions = closedTurnDerived.turnConclusions;
-  const rawTurnPromptIds = useMemo(
-    () => (allowTurnChanges ? buildTurnPromptIds(messages, sessionCreatedAt) : undefined),
-    [allowTurnChanges, messages, sessionCreatedAt],
-  );
+  const rawTurnPromptIds = closedTurnDerived.rawTurnPromptIds;
   const changedPromptIds = useTurnChangedPromptIds(sessionId, allowTurnChanges);
   const turnPromptIds = useMemo(() => {
     if (!rawTurnPromptIds || changedPromptIds.size === 0) return undefined;
@@ -425,6 +447,13 @@ function MessageList({
         : items.findIndex((it) => renderItemIds(it).includes(highlightId)),
     [highlightId, items],
   );
+  const restoreAnchorIndex = useMemo(
+    () =>
+      restoreAnchorId == null
+        ? -1
+        : items.findIndex((it) => renderItemIds(it).includes(restoreAnchorId)),
+    [restoreAnchorId, items],
+  );
   const lastPinnable = useMemo(
     () => (progressiveMount ? findLastPinnableIndex(items) : -1),
     [progressiveMount, items],
@@ -441,6 +470,7 @@ function MessageList({
       itemsLength: items.length,
       targetStart,
       hasRestoreRatio,
+      restoreAnchorIndex,
       highlightIndex,
     }),
   );
@@ -453,6 +483,7 @@ function MessageList({
     targetStart,
     lastPinnable,
     hasRestoreRatio,
+    restoreAnchorIndex,
     highlightIndex,
     mountState,
   });
@@ -461,6 +492,13 @@ function MessageList({
   const effectiveEndState: number | null = effectiveWindow.endPinned ? null : effectiveEnd;
 
   const [windowEpoch, setWindowEpoch] = useState(0);
+  const heightIndexRef = useRef<{ sessionId: string; index: MeasuredHeightIndex }>({
+    sessionId,
+    index: new MeasuredHeightIndex(),
+  });
+  if (heightIndexRef.current.sessionId !== sessionId) {
+    heightIndexRef.current = { sessionId, index: new MeasuredHeightIndex() };
+  }
 
   useLayoutEffect(() => {
     setMountState((prev) => {
@@ -474,19 +512,16 @@ function MessageList({
           ? prev
           : { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart, end: effectiveEndState };
       }
-      const nextStart = Math.min(prev.start, effectiveStart);
-      const nextEnd =
-        prev.end === null || effectiveEndState === null ? null : Math.max(prev.end, effectiveEndState);
       if (
         prev.sessionId === sessionId &&
         prev.hydrated === hydrated &&
         prev.seeded === nextSeeded &&
-        prev.start === nextStart &&
-        prev.end === nextEnd
+        prev.start === effectiveStart &&
+        prev.end === effectiveEndState
       ) {
         return prev;
       }
-      return { sessionId, hydrated, seeded: nextSeeded, start: nextStart, end: nextEnd };
+      return { sessionId, hydrated, seeded: nextSeeded, start: effectiveStart, end: effectiveEndState };
     });
     if (effectiveWindow.recentered) {
       setWindowEpoch((e) => e + 1);
@@ -528,8 +563,14 @@ function MessageList({
             ? 'suffix'
             : undefined;
       if (kind) {
+        const done =
+          kind === 'prefix'
+            ? effectiveStart === 0
+            : kind === 'suffix'
+              ? effectiveEnd >= items.length
+              : true;
         onMountedBatchRef.current?.({
-          done: effectiveStart === 0 && effectiveEnd >= items.length,
+          done,
           kind,
         });
       }
@@ -565,10 +606,28 @@ function MessageList({
     });
   }, [trackQuickZoomPerf, sessionId, messages, items.length, effectiveStart, effectiveEnd, progressiveMount, hydrated]);
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   useEffect(() => {
     if (!ensureMountedRef) return;
-    const ensure = (): void => {
+    const ensure = (targetMessageId?: string): void => {
       flushSync(() => {
+        if (targetMessageId) {
+          const curItems = itemsRef.current;
+          const idx = curItems.findIndex((it) => renderItemIds(it).includes(targetMessageId));
+          if (idx >= 0) {
+            const win = computeAnchorWindow(curItems.length, idx, targetStartRef.current);
+            setMountState((prev) => {
+              const curEnd = prev.end === null ? curItems.length : prev.end;
+              if (prev.sessionId === sessionId && prev.hydrated === hydrated && idx >= prev.start && idx < curEnd) {
+                return prev;
+              }
+              return { sessionId, hydrated, seeded: true, start: win.start, end: win.end };
+            });
+            setWindowEpoch((e) => e + 1);
+            return;
+          }
+        }
         setMountState((prev) =>
           prev.start === 0 &&
           prev.end === null &&
@@ -778,15 +837,23 @@ function MessageList({
     const batchSize = placeholderDirect ? PROGRESSIVE_FAST_BATCH_SIZE : PROGRESSIVE_BATCH_SIZE;
 
     const step = (): void => {
-      if (placeholderDirect) {
-        const el = placeholderRef.current;
-        if (el && isPlaceholderOutsideRoot(el, scrollParentOf(el))) return;
-      }
+      const el = placeholderRef.current;
+      const scroller = el ? scrollParentOf(el) : null;
+      if (placeholderDirect && el && isPlaceholderOutsideRoot(el, scroller)) return;
+      const selRange = getSelectionProtectedItemRange(scroller, effectiveStart, effectiveEnd - effectiveStart);
+      const protectedMax = Math.max(selRange?.max ?? -1, highlightIndex);
       startTransition(() => {
         setMountState((prev) => {
           if (prev.sessionId !== sessionId || prev.hydrated !== hydrated) return prev;
-          const nextStart = Math.max(0, Math.min(prev.start, effectiveStart) - batchSize);
-          return nextStart === prev.start ? prev : { ...prev, start: nextStart };
+          const nextWin = stepPrefixWindow(
+            Math.min(prev.start, effectiveStart),
+            prev.end,
+            items.length,
+            batchSize,
+            { protectedMax, keepTail: atBottom },
+          );
+          if (nextWin.start === prev.start && nextWin.end === prev.end) return prev;
+          return { ...prev, start: nextWin.start, end: nextWin.end };
         });
       });
     };
@@ -808,7 +875,7 @@ function MessageList({
       }
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
     };
-  }, [progressiveMount, sessionId, hydrated, effectiveStart, shouldLoadPrefix, placeholderDirect]);
+  }, [progressiveMount, sessionId, hydrated, effectiveStart, effectiveEnd, items.length, atBottom, highlightIndex, shouldLoadPrefix, placeholderDirect]);
 
   useEffect(() => {
     if (!progressiveMount || !shouldLoadSuffix || effectiveEnd >= items.length) return;
@@ -820,16 +887,30 @@ function MessageList({
     const batchSize = bottomDirect ? PROGRESSIVE_FAST_BATCH_SIZE : PROGRESSIVE_BATCH_SIZE;
 
     const step = (): void => {
-      if (bottomDirect) {
-        const el = bottomPlaceholderRef.current;
-        if (el && isPlaceholderOutsideRoot(el, scrollParentOf(el))) return;
-      }
+      const el = bottomPlaceholderRef.current;
+      const scroller = el ? scrollParentOf(el) : null;
+      if (bottomDirect && el && isPlaceholderOutsideRoot(el, scroller)) return;
+      const selRange = getSelectionProtectedItemRange(scroller, effectiveStart, effectiveEnd - effectiveStart);
+      const protectedMin =
+        selRange && highlightIndex >= 0
+          ? Math.min(selRange.min, highlightIndex)
+          : selRange
+            ? selRange.min
+            : highlightIndex >= 0
+              ? highlightIndex
+              : undefined;
       startTransition(() => {
         setMountState((prev) => {
           if (prev.sessionId !== sessionId || prev.hydrated !== hydrated || prev.end === null) return prev;
-          const rawNext = Math.max(prev.end, effectiveEnd) + batchSize;
-          const nextEnd = rawNext >= items.length ? null : rawNext;
-          return nextEnd === prev.end ? prev : { ...prev, end: nextEnd };
+          const nextWin = stepSuffixWindow(
+            prev.start,
+            Math.max(prev.end, effectiveEnd),
+            items.length,
+            batchSize,
+            { protectedMin },
+          );
+          if (nextWin.start === prev.start && nextWin.end === prev.end) return prev;
+          return { ...prev, start: nextWin.start, end: nextWin.end };
         });
       });
     };
@@ -851,29 +932,50 @@ function MessageList({
       }
       if (fallbackTimer !== undefined) clearTimeout(fallbackTimer);
     };
-  }, [progressiveMount, sessionId, hydrated, effectiveEnd, items.length, shouldLoadSuffix, bottomDirect]);
+  }, [progressiveMount, sessionId, hydrated, effectiveStart, effectiveEnd, items.length, highlightIndex, shouldLoadSuffix, bottomDirect]);
 
   const visibleItems =
     effectiveStart > 0 || effectiveEnd < items.length ? items.slice(effectiveStart, effectiveEnd) : items;
 
-  // 零新增 DOM 包裹层（保护 prependScrollAnchor 直接子项、RaceLane/StreamViewport gap 与 offsetTop 基准）。
-  return (
-    <SessionMetaContext.Provider value={metaCtxValue}>
-      <EngineLabelsContext.Provider value={labelsCtxValue}>
-        <SessionEffortContext.Provider value={effortCtxValue}>
-          <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
-            <StreamSessionIdContext.Provider value={sessionId}>
-            <SessionCwdContext.Provider value={sessionCwd}>
-            <StreamFoldContext.Provider value={fold}>
-              {effectiveStart > 0 && (
-                <div
-                  ref={placeholderRef}
-                  data-progressive-placeholder="top"
-                  aria-hidden="true"
-                  style={{ height: placeholderHeightPx(effectiveStart), overflowAnchor: 'none' }}
-                />
-              )}
-              {visibleItems.map((it) =>
+  // 每次可见窗口提交后记录顶层已挂项真实高度（零额外 DOM 节点，带滞回避免震荡）。
+  useLayoutEffect(() => {
+    if (!progressiveMount || visibleItems.length === 0) return;
+    const anchor = placeholderRef.current ?? bottomPlaceholderRef.current;
+    const parent = anchor?.parentElement;
+    if (!parent) return;
+    const heightIndex = heightIndexRef.current.index;
+    let itemCursor = 0;
+    const children = parent.children;
+    for (let i = 0; i < children.length && itemCursor < visibleItems.length; i += 1) {
+      const child = children[i] as HTMLElement;
+      if (!child.hasAttribute('data-msg-id') && !child.hasAttribute('data-worked-group') && !child.hasAttribute('data-tool-group')) {
+        continue;
+      }
+      const h = child.offsetHeight;
+      if (h > 0) {
+        heightIndex.record(renderItemHeightKey(visibleItems[itemCursor]!), h);
+      }
+      itemCursor += 1;
+    }
+  }, [progressiveMount, sessionId, effectiveStart, effectiveEnd, visibleItems]);
+
+  const topPlaceholderHeight =
+    effectiveStart > 0 ? heightIndexRef.current.index.estimateRangePx(items, 0, effectiveStart) : 0;
+  const bottomPlaceholderHeight =
+    hasHiddenSuffix ? heightIndexRef.current.index.estimateRangePx(items, effectiveEnd, items.length) : 0;
+
+  // 零新增 DOM 包裹层（WindowAnchorGuard 直接返回 children，保护 prependScrollAnchor 直接子项与 offsetTop 基准）。
+  const listContent = (
+    <>
+      {effectiveStart > 0 && (
+        <div
+          ref={placeholderRef}
+          data-progressive-placeholder="top"
+          aria-hidden="true"
+          style={{ height: topPlaceholderHeight, overflowAnchor: 'none' }}
+        />
+      )}
+      {visibleItems.map((it) =>
                 it.type === 'msg' ? (
                   <div key={it.msg.id} data-msg-id={it.msg.id}>
                     <MessageItem
@@ -933,11 +1035,38 @@ function MessageList({
                   ref={bottomPlaceholderRef}
                   data-progressive-placeholder="bottom"
                   aria-hidden="true"
-                  style={{ height: placeholderHeightPx(items.length - effectiveEnd), overflowAnchor: 'none' }}
+                  style={{ height: bottomPlaceholderHeight, overflowAnchor: 'none' }}
                 />
               )}
               {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages, { turnActive }) && <ActivityIndicator />}
               {!disableTranscriptHost && <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />}
+    </>
+  );
+
+  return (
+    <SessionMetaContext.Provider value={metaCtxValue}>
+      <EngineLabelsContext.Provider value={labelsCtxValue}>
+        <SessionEffortContext.Provider value={effortCtxValue}>
+          <UserBubbleStatusContext.Provider value={bubbleStatusCtxValue}>
+            <StreamSessionIdContext.Provider value={sessionId}>
+            <SessionCwdContext.Provider value={sessionCwd}>
+            <StreamFoldContext.Provider value={fold}>
+              {progressiveMount && scrollRef && contentRef ? (
+                <WindowAnchorGuard
+                  enabled={progressiveMount}
+                  sessionId={sessionId}
+                  windowStart={effectiveStart}
+                  skipCompensation={effectiveWindow.isMountReset || effectiveWindow.recentered}
+                  atBottom={atBottom}
+                  scrollRef={scrollRef}
+                  contentRef={contentRef}
+                  onAfterShift={onAfterWindowShift}
+                >
+                  {listContent}
+                </WindowAnchorGuard>
+              ) : (
+                listContent
+              )}
             </StreamFoldContext.Provider>
             </SessionCwdContext.Provider>
             </StreamSessionIdContext.Provider>

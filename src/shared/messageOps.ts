@@ -21,8 +21,15 @@
  */
 
 import type { UnifiedMessage } from './types';
+import {
+  getMessageArrayTransition,
+  recordMessageArrayTransition,
+  type MessageArrayTransition,
+} from './messageArrayTransition';
 import { applyToolCallPatch, diffToolCall, type ToolCallPatch } from './messageToolPatch';
 
+export type { MessageArrayTransition };
+export { getMessageArrayTransition };
 export type { ToolCallPatch, ToolProgressPatch, ToolTranscriptAppend } from './messageToolPatch';
 
 /**
@@ -43,6 +50,38 @@ export type MessageOp =
   | { op: 'patchTool'; id: string; patch: ToolCallPatch }
   | { op: 'truncate'; afterId: string }
   | { op: 'remove'; id: string };
+
+const pendingAppliedOpsReports = new WeakMap<
+  readonly UnifiedMessage[],
+  Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages'>
+>();
+
+/** 一次性消费 `applyOpsTolerant` 产出的单次变更对与移除列表，消费后即释放引用。 */
+export function consumeAppliedOpsReport(
+  next: readonly UnifiedMessage[],
+): Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages'> | undefined {
+  const report = pendingAppliedOpsReports.get(next);
+  if (report) pendingAppliedOpsReports.delete(next);
+  return report;
+}
+
+export interface AppliedOpsReport {
+  readonly messages: UnifiedMessage[];
+  readonly dirtyFromIndex: number;
+  readonly changedPairs: ReadonlyArray<{
+    readonly id: string;
+    readonly prev: UnifiedMessage | undefined;
+    readonly next: UnifiedMessage | undefined;
+  }>;
+  readonly removedMessages: readonly UnifiedMessage[];
+}
+
+function isSessionLinkReturnNotice(m: UnifiedMessage): boolean {
+  return (
+    m.kind === 'system' &&
+    Boolean(m.notice && m.notice.type === 'sessionLink' && m.notice.action === 'returned' && m.notice.linkId)
+  );
+}
 
 const FAST_DIFF_MAX_MUTATIONS = 8;
 
@@ -309,6 +348,196 @@ export function applyOps(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedM
 }
 
 /**
+ * 带变更报告的容错重放（单次遍历 / 尾快路径 + 惰性 id→index 索引）：
+ *  - 返回精确 `dirtyFromIndex`、`changedPairs`、`removedMessages`，供 `fileToolTick`、
+ *    `streamItemsIncremental` 与 `messageListDerivedCache` 实现 O(ops) 增量更新（免二次 O(N) 全扫）；
+ *  - 自动写入 `messageArrayTransitions` WeakMap，下游 O(1) 获知前序数组零变更边界。
+ */
+export function applyOpsTolerantWithReport(
+  messages: UnifiedMessage[],
+  ops: readonly MessageOp[],
+  onMissingAnchor?: (op: Extract<MessageOp, { op: 'put' }>) => 'append' | void,
+): AppliedOpsReport {
+  let arr = messages.slice();
+  if (ops.length === 0) {
+    return { messages: arr, dirtyFromIndex: arr.length, changedPairs: [], removedMessages: [] };
+  }
+
+  // 惰性按 id→末次下标 建表：99% 热路径命中数组尾部 4 项（O(1) 零建表），仅中段命中或批量查找时按需建表。
+  let indexById: Map<string, number> | null = null;
+  const ensureIndex = (): Map<string, number> => {
+    if (!indexById) {
+      indexById = new Map<string, number>();
+      for (let i = 0; i < arr.length; i += 1) indexById.set(arr[i]!.id, i);
+    }
+    return indexById;
+  };
+  const setIndexEntry = (id: string, idx: number): void => {
+    if (indexById) indexById.set(id, idx);
+  };
+  const findIdx = (id: string): number => {
+    if (indexById) return indexById.get(id) ?? -1;
+    const len = arr.length;
+    const floor = Math.max(0, len - 8);
+    for (let i = len - 1; i >= floor; i -= 1) {
+      if (arr[i]!.id === id) return i;
+    }
+    if (len <= 8) return -1;
+    if (ops.length > 1) return ensureIndex().get(id) ?? -1;
+    return findLastIndexById(arr, id);
+  };
+
+  let dirtyFromIndex = arr.length;
+  let kind: 'tail' | 'mid' | 'reset' = 'tail';
+  const touchedKinds = new Set<UnifiedMessage['kind']>();
+  let hasSessionLinkReturnNotice = false;
+  const markDirty = (idx: number, isStructuralReset = false): void => {
+    if (idx < dirtyFromIndex) dirtyFromIndex = idx;
+    if (isStructuralReset) kind = 'reset';
+    else if (kind !== 'reset' && idx < Math.max(0, messages.length - 1)) kind = 'mid';
+  };
+  const changedById = new Map<string, { prev: UnifiedMessage | undefined; next: UnifiedMessage | undefined }>();
+  const noteChange = (id: string, prev: UnifiedMessage | undefined, next: UnifiedMessage | undefined): void => {
+    const existing = changedById.get(id);
+    if (existing) {
+      existing.next = next;
+    } else {
+      changedById.set(id, { prev, next });
+    }
+  };
+  const removedMessages: UnifiedMessage[] = [];
+
+  for (const op of ops) {
+    switch (op.op) {
+      case 'put': {
+        touchedKinds.add(op.msg.kind);
+        if (isSessionLinkReturnNotice(op.msg)) hasSessionLinkReturnNotice = true;
+        const idx = findIdx(op.id);
+        if (idx >= 0) {
+          const prev = arr[idx]!;
+          touchedKinds.add(prev.kind);
+          arr[idx] = op.msg;
+          markDirty(idx);
+          noteChange(op.id, prev, op.msg);
+          continue;
+        }
+        if (op.afterId === null) {
+          // 空视图才能确认是头部；非空视图缺 id 可能是本地缺消息，先回权威源对齐。
+          if (arr.length === 0 || onMissingAnchor?.(op) === 'append') {
+            const insertIdx = arr.length;
+            arr.push(op.msg);
+            setIndexEntry(op.id, insertIdx);
+            markDirty(insertIdx);
+            noteChange(op.id, undefined, op.msg);
+          }
+          continue;
+        }
+        const anchor = findIdx(op.afterId);
+        if (anchor < 0) {
+          if (onMissingAnchor?.(op) === 'append') {
+            const insertIdx = arr.length;
+            arr.push(op.msg);
+            setIndexEntry(op.id, insertIdx);
+            markDirty(insertIdx);
+            noteChange(op.id, undefined, op.msg);
+          }
+          continue;
+        }
+        const insertIdx = anchor + 1;
+        if (insertIdx === arr.length) {
+          arr.push(op.msg);
+          setIndexEntry(op.id, insertIdx);
+        } else {
+          arr.splice(insertIdx, 0, op.msg);
+          indexById = null;
+        }
+        markDirty(insertIdx);
+        noteChange(op.id, undefined, op.msg);
+        continue;
+      }
+      case 'appendText': {
+        const idx = findIdx(op.id);
+        if (idx < 0) continue;
+        const m = arr[idx]!;
+        if (m.kind !== 'text' && m.kind !== 'thinking') continue;
+        touchedKinds.add(m.kind);
+        const updated = { ...m, text: m.text + op.text };
+        arr[idx] = updated;
+        markDirty(idx);
+        noteChange(op.id, m, updated);
+        continue;
+      }
+      case 'patchTool': {
+        const idx = findIdx(op.id);
+        if (idx < 0) continue;
+        const m = arr[idx]!;
+        if (m.kind !== 'tool_call') continue;
+        touchedKinds.add(m.kind);
+        const updated = applyToolCallPatch(m, op.patch, false);
+        arr[idx] = updated;
+        markDirty(idx);
+        noteChange(op.id, m, updated);
+        continue;
+      }
+      case 'truncate': {
+        if (op.afterId === '') {
+          for (let i = 0; i < arr.length; i += 1) {
+            const m = arr[i]!;
+            touchedKinds.add(m.kind);
+            removedMessages.push(m);
+            noteChange(m.id, m, undefined);
+          }
+          arr = [];
+          indexById = null;
+          markDirty(0, true);
+          continue;
+        }
+        const idx = findIdx(op.afterId);
+        if (idx >= 0) {
+          for (let i = idx + 1; i < arr.length; i += 1) {
+            const m = arr[i]!;
+            touchedKinds.add(m.kind);
+            removedMessages.push(m);
+            noteChange(m.id, m, undefined);
+          }
+          arr.length = idx + 1;
+          indexById = null;
+          markDirty(idx + 1, true);
+        }
+        continue;
+      }
+      case 'remove': {
+        const idx = findIdx(op.id);
+        if (idx >= 0) {
+          const prev = arr[idx]!;
+          touchedKinds.add(prev.kind);
+          removedMessages.push(prev);
+          arr.splice(idx, 1);
+          indexById = null;
+          markDirty(idx, true);
+          noteChange(op.id, prev, undefined);
+        }
+        continue;
+      }
+    }
+  }
+
+  recordMessageArrayTransition(messages, arr, {
+    dirtyFromIndex,
+    kind,
+    touchedKinds,
+    hasSessionLinkReturnNotice,
+  });
+
+  const changedPairs: Array<{ id: string; prev: UnifiedMessage | undefined; next: UnifiedMessage | undefined }> = [];
+  for (const [id, pair] of changedById) {
+    changedPairs.push({ id, prev: pair.prev, next: pair.next });
+  }
+  pendingAppliedOpsReports.set(arr, { changedPairs, removedMessages });
+  return { messages: arr, dirtyFromIndex, changedPairs, removedMessages };
+}
+
+/**
  * 容错重放：永不抛错。正常 journal 仍必须走 applyOps 严格重放。
  *
  * 视图缺锚时不盲插尾部，而是报告调用方触发权威重水合；truncate/remove
@@ -320,61 +549,7 @@ export function applyOpsTolerant(
   ops: MessageOp[],
   onMissingAnchor?: (op: Extract<MessageOp, { op: 'put' }>) => 'append' | void,
 ): UnifiedMessage[] {
-  let arr = messages.slice();
-  for (const op of ops) {
-    switch (op.op) {
-      case 'put': {
-        const idx = findLastIndexById(arr, op.id);
-        if (idx >= 0) {
-          arr[idx] = op.msg;
-          continue;
-        }
-        if (op.afterId === null) {
-          // 空视图才能确认是头部；非空视图缺 id 可能是本地缺消息，先回权威源对齐。
-          if (arr.length === 0 || onMissingAnchor?.(op) === 'append') arr.push(op.msg);
-          continue;
-        }
-        const anchor = findLastIndexById(arr, op.afterId);
-        if (anchor < 0) {
-          if (onMissingAnchor?.(op) === 'append') arr.push(op.msg);
-          continue;
-        }
-        arr.splice(anchor + 1, 0, op.msg);
-        continue;
-      }
-      case 'appendText': {
-        const idx = findLastIndexById(arr, op.id);
-        if (idx < 0) continue;
-        const m = arr[idx]!;
-        if (m.kind !== 'text' && m.kind !== 'thinking') continue;
-        arr[idx] = { ...m, text: m.text + op.text };
-        continue;
-      }
-      case 'patchTool': {
-        const idx = findLastIndexById(arr, op.id);
-        if (idx < 0) continue;
-        const m = arr[idx]!;
-        if (m.kind !== 'tool_call') continue;
-        arr[idx] = applyToolCallPatch(m, op.patch, false);
-        continue;
-      }
-      case 'truncate': {
-        if (op.afterId === '') {
-          arr = [];
-          continue;
-        }
-        const idx = findLastIndexById(arr, op.afterId);
-        if (idx >= 0) arr.length = idx + 1;
-        continue;
-      }
-      case 'remove': {
-        const idx = findLastIndexById(arr, op.id);
-        if (idx >= 0) arr.splice(idx, 1);
-        continue;
-      }
-    }
-  }
-  return arr;
+  return applyOpsTolerantWithReport(messages, ops, onMissingAnchor).messages;
 }
 
 /** 单条消息对摘要的精确增量贡献（与 `messagesDigest` 唯一同源）。 */

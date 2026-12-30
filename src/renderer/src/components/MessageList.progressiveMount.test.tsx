@@ -1088,7 +1088,8 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     const msgs1 = makeTurnMessages(61, 's1');
     const msgs2 = makeTurnMessages(61, 's2');
     const msgs3 = makeTurnMessages(61, 's3');
-    const perTick = 61; // QuestionPin(61); TurnRail 改为单次 querySelectorAll('[data-msg-id]')（1 次/tick）
+    // QuestionPin 与 TurnRail 均已收敛为单次 querySelectorAll('[data-msg-id]')，每批重测共 2 次 qsa + 0 次 qs。
+    const perTickQsa = 2;
     seedSession(sid1, msgs1, true);
     const acknowledgePrependScroll = vi.fn();
     const baseStick = {
@@ -1149,9 +1150,9 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterB1 = qsSpy.mock.calls.length;
-    expect(callsAfterB1).toBe(perTick);
-    expect(qsaSpy).toHaveBeenCalledTimes(1);
+    const callsAfterB1 = qsaSpy.mock.calls.length;
+    expect(qsSpy).toHaveBeenCalledTimes(0);
+    expect(callsAfterB1).toBe(perTickQsa);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(1);
     expect(acknowledgePrependScroll).toHaveBeenLastCalledWith({ snapToBottomIfFollowing: true });
 
@@ -1162,7 +1163,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterB1);
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterB1);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(2);
     expect(acknowledgePrependScroll).toHaveBeenLastCalledWith({ snapToBottomIfFollowing: true });
 
@@ -1174,9 +1175,8 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterTrailingB2 = qsSpy.mock.calls.length;
-    expect(callsAfterTrailingB2).toBe(perTick * 2);
-    expect(qsaSpy).toHaveBeenCalledTimes(2);
+    const callsAfterTrailingB2 = qsaSpy.mock.calls.length;
+    expect(callsAfterTrailingB2).toBe(perTickQsa * 2);
 
     // t=290 推 Batch 3 (58 -> 46)：距首沿 270ms>=250，但距尾沿仅 20ms<250，
     // 必须重新被节流（在假时钟下严格证明尾沿刷新了 lastBatchVersionAtRef），且仍调用 acknowledgePrependScroll！
@@ -1185,7 +1185,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterTrailingB2);
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterTrailingB2);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(3);
 
     // 推进 210ms（t=310 -> 520）让 Batch 3 尾沿触发（并单独推进 20ms 冲完 TurnRail rAF -> t=540）
@@ -1195,8 +1195,8 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterTrailingB3 = qsSpy.mock.calls.length;
-    expect(callsAfterTrailingB3).toBe(perTick * 3);
+    const callsAfterTrailingB3 = qsaSpy.mock.calls.length;
+    expect(callsAfterTrailingB3).toBe(perTickQsa * 3);
 
     // 再推进 240ms（t=540 -> 780，elapsed=260>=250）窗口重开后跑 Batch 4 (46 -> 34) 首沿
     await act(async () => {
@@ -1206,8 +1206,8 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterB4 = qsSpy.mock.calls.length;
-    expect(callsAfterB4).toBe(perTick * 4);
+    const callsAfterB4 = qsaSpy.mock.calls.length;
+    expect(callsAfterB4).toBe(perTickQsa * 4);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(4);
 
     // 同一 250ms 节流窗口内连续触发两批（B5a: 34->22、B5b: 22->10）：
@@ -1216,7 +1216,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterB4);
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterB4);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(5);
     const timersAfterB5a = vi.getTimerCount();
     expect(timersAfterB5a).toBe(1);
@@ -1225,7 +1225,7 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterB4);
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterB4);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(6);
     expect(vi.getTimerCount()).toBe(timersAfterB5a);
 
@@ -1234,15 +1234,18 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterDone = qsSpy.mock.calls.length;
-    expect(callsAfterDone).toBe(perTick * 5);
+    const callsAfterDone = qsaSpy.mock.calls.length;
+    expect(callsAfterDone).toBe(perTickQsa * 5);
     expect(acknowledgePrependScroll).toHaveBeenCalledTimes(7);
     expect(vi.getTimerCount()).toBe(0);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterDone);
-    expect(host.querySelector('[data-progressive-placeholder]')).toBeNull();
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterDone);
+    expect(qsSpy).toHaveBeenCalledTimes(0);
+    expect(host.querySelector('[data-progressive-placeholder="top"]')).toBeNull();
+    // Phase 1A 双向回收：122 项触及前缀 0 时超过滞回阈值 112，底部自动回收为 96 项有界窗口并挂出底部占位。
+    expect(host.querySelector('[data-progressive-placeholder="bottom"]')).not.toBeNull();
 
     // 2. 切 sessionId 清理挂起尾沿定时器 + 复位 lastBatchVersionAtRef：
     //    先在 sid2 跑两批（B1 首沿 + B2 挂尾沿），立即切回 sid1（2 条短消息），推进 300ms 确认旧尾沿已取消。
@@ -1284,11 +1287,11 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsAfterSwitchShort = qsSpy.mock.calls.length;
+    const callsAfterSwitchShort = qsaSpy.mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(300);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsAfterSwitchShort);
+    expect(qsaSpy.mock.calls.length).toBe(callsAfterSwitchShort);
 
     // 再验证 250ms 窗口内切 sessionId 立刻复位 lastBatchVersionAtRef：
     // sid2 B1 首沿触发后仅过 20ms 立即切到 sid3，sid3 的 B1 必须当场首沿放行而不被 sid2 残余窗口节流！
@@ -1330,13 +1333,14 @@ describe('ChatView entry stability & MessageList on-demand progressive mount', (
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    const callsBeforeSid3B1 = qsSpy.mock.calls.length;
+    const callsBeforeSid3B1 = qsaSpy.mock.calls.length;
     await io.emitNear(true);
     await idle.flushOneIdle(); // 距 sid2 B1 仅 40ms<250，但 sessionId 已切换，必须首沿立即放行！
     await act(async () => {
       await vi.advanceTimersByTimeAsync(20);
     });
-    expect(qsSpy.mock.calls.length).toBe(callsBeforeSid3B1 + perTick);
+    expect(qsaSpy.mock.calls.length).toBe(callsBeforeSid3B1 + perTickQsa);
+    expect(qsSpy).toHaveBeenCalledTimes(0);
 
     // 3. 卸载时必须清理仍在挂起的尾沿定时器（精准覆盖 StreamViewport effect cleanup）：
     await idle.flushOneIdle(); // sid3 B2 挂起尾沿定时器

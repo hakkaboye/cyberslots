@@ -53,8 +53,8 @@ function TurnRail({
   onBeforeJump?: () => void;
   /** 可选统一滚动端口（收口到 useStickToBottom.jumpToTop，遵守契约 856）。 */
   onJumpToTop?: (top: number, behavior?: ScrollBehavior) => void;
-  /** 渐进挂载宿主：跳转前同步挂载全部前缀消息，保证 offsetTop 落点稳定。 */
-  onEnsureMessageMounted?: () => void;
+  /** 渐进挂载宿主：按目标消息 id 打开有界锚点窗口（不触发全量挂载）。 */
+  onEnsureMessageMounted?: (targetMessageId?: string) => void;
   /** 渐进挂载分批推进版本号：独立触发一次 rAF 重测偏移。 */
   mountedBatchVersion?: number;
 }): JSX.Element | null {
@@ -302,9 +302,9 @@ function TurnRail({
     leaveTimer.current = setTimeout(() => setHoveredTurnId(null), 220);
   };
   const jump = (id: string) => (): void => {
-    // 先打断跟随再触发 ensureMounted（flushSync）：避免跟随态跳转时先写底再跳顶闪烁。
+    // 先打断跟随再按目标 id 挂有界锚点窗口（flushSync）：不触发全挂且避免跟随态跳顶闪烁。
     onBeforeJump?.();
-    onEnsureMessageMounted?.();
+    onEnsureMessageMounted?.(id);
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${escapeCssAttrValue(id)}"]`);
     if (scroller && node instanceof HTMLElement) {

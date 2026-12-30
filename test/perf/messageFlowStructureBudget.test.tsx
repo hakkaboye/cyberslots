@@ -10,7 +10,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { applyOpsTolerant } from '@shared/messageOps';
 import * as planVisibilityShared from '@shared/planVisibility';
+import {
+  buildRenderItemsIncremental,
+  createStreamItemsIncrementalCache,
+} from '@shared/streamItemsIncremental';
 import {
   collectTurnOutline,
   extractTurnPreviewSummary,
@@ -733,6 +738,71 @@ describe('Phase 0 · 确定性结构计数与 N→2N 硬门禁', () => {
     expect(streamBodyRenderSpy.mock.calls.length).toBeGreaterThanOrEqual(1);
     const liveMsgs = useChatStore.getState().ui[sid]!.messages;
     expect(liveMsgs[1]!.kind === 'text' ? liveMsgs[1]!.text : '').toBe(`hello${'!'.repeat(50)}`);
+  });
+
+  it('Phase 1A：10k vs 20k 增量构树恒只处理末段切片（O(tailSegment) 与 N 无关），ensureMounted(targetId) 走有界锚点窗口绝不退化全挂', () => {
+    const measureIncrementalSlice = (count: number): number => {
+      const base = buildRealisticHistoryFixture(count, { includeGiantMarkdown: false });
+      const liveUser: UnifiedMessage = { id: `u-tail-${count}`, kind: 'user', turnId: 999_999, createdAt: 9_000_000, text: 'tail q' };
+      const liveText: UnifiedMessage = { id: `txt-tail-${count}`, kind: 'text', turnId: 999_999, createdAt: 9_000_001, text: '', streaming: true };
+      let msgs = [...base, liveUser, liveText];
+      let res = buildRenderItemsIncremental(msgs, { turnActive: true }, createStreamItemsIncrementalCache<UnifiedMessage>());
+      let maxSlice = 0;
+      for (let f = 0; f < 100; f += 1) {
+        msgs = applyOpsTolerant(msgs, [{ op: 'appendText', id: liveText.id, text: 'x' }]);
+        res = buildRenderItemsIncremental(msgs, { turnActive: true }, res.nextCache);
+        expect(res.nextCache.lastBuildMode).toBe('suffix');
+        if (res.nextCache.lastBuiltSliceLength > maxSlice) maxSlice = res.nextCache.lastBuiltSliceLength;
+      }
+      return maxSlice;
+    };
+    const slice10k = measureIncrementalSlice(10_000);
+    const slice20k = measureIncrementalSlice(20_000);
+    assertWorkWithinBudget('buildRenderItemsIncremental slice @10k', slice10k, 4);
+    assertWorkWithinBudget('buildRenderItemsIncremental slice @20k', slice20k, 4);
+    expect(slice20k).toBe(slice10k);
+
+    // ensureMounted(targetMessageId) 跳转到早期轮次仍严格保持有界锚点窗，绝不退化为全挂
+    const sid = 'ml-anchor-jump-s';
+    const bigMsgs = buildRealisticHistoryFixture(600, { includeGiantMarkdown: false });
+    const earlyTargetId = bigMsgs[0]!.id;
+    useChatStore.setState({
+      sessions: [makeMeta(sid, 'idle')],
+      settings: { language: 'zh', cnyRate: 7.2 } as never,
+      ui: {
+        [sid]: {
+          hydrated: true,
+          messages: bigMsgs,
+          models: { current: 'claude-sonnet-4-5', available: ['claude-sonnet-4-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        },
+      },
+      goals: {},
+      turnRetry: {},
+      sending: {},
+      dispatching: {},
+      undoing: {},
+      foldProfileOverride: {},
+      searchHighlight: null,
+    } as never);
+    const ensureRef: { current: ((targetMessageId?: string) => void) | null } = { current: null };
+    const { host } = mountJsx(
+      <MessageList
+        sessionId={sid}
+        messages={bigMsgs}
+        progressiveMount={true}
+        fetchTurnCosts={false}
+        ensureMountedRef={ensureRef}
+      />,
+    );
+    expect(ensureRef.current).toBeTypeOf('function');
+    act(() => {
+      ensureRef.current?.(earlyTargetId);
+    });
+    expect(host.querySelector(`[data-msg-id="${earlyTargetId}"]`)).not.toBeNull();
+    const mountedAfterJump = host.querySelectorAll('[data-msg-id]').length;
+    assertWorkWithinBudget('ensureMounted(targetId) bounded DOM nodes', mountedAfterJump, PROGRESSIVE_INITIAL_TAIL + 24);
   });
 
   it('反例自检（契约 203）：结构计数越界断言在超预算时必然判红', () => {

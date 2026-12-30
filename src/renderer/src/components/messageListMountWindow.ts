@@ -12,6 +12,9 @@ export const PROGRESSIVE_INITIAL_TAIL = 40;
 export const PROGRESSIVE_BATCH_SIZE = 12;
 /** 占位已直接露出在可视区内（如拖滚动条到顶 / 按 Home / 超短尾批不够一屏）时的加速批大小。 */
 export const PROGRESSIVE_FAST_BATCH_SIZE = 32;
+/** 双向有界 DOM 窗口回收目标容量与滞回触发上限（防来回滚动在边界抖动震荡，同时保证 10k 历史往返滚动 DOM 恒有界）。 */
+export const PROGRESSIVE_MAX_MOUNTED = 96;
+export const PROGRESSIVE_EVICT_TRIGGER = 112;
 /** 搜索/跳转锚点窗口：目标前后各预留的项数（总窗约 41 项，与常规尾挂体量一致）。 */
 export const PROGRESSIVE_ANCHOR_BEFORE = 20;
 export const PROGRESSIVE_ANCHOR_AFTER = 20;
@@ -43,6 +46,8 @@ export interface EffectiveWindowInput {
   targetStart: number;
   lastPinnable: number;
   hasRestoreRatio: boolean;
+  /** 锚点滚动恢复目标项下标（优先级低于搜索高亮，高于旧比例全挂回落），打开局部 41 项锚点窗而非全挂。 */
+  restoreAnchorIndex?: number;
   highlightIndex: number;
   mountState: MountWindowState;
 }
@@ -102,15 +107,29 @@ export function createInitialMountWindow(opts: {
   itemsLength: number;
   targetStart: number;
   hasRestoreRatio: boolean;
+  restoreAnchorIndex?: number;
   highlightIndex: number;
 }): MountWindowState {
-  const { progressiveMount, sessionId, hydrated, itemsLength, targetStart, hasRestoreRatio, highlightIndex } = opts;
+  const {
+    progressiveMount,
+    sessionId,
+    hydrated,
+    itemsLength,
+    targetStart,
+    hasRestoreRatio,
+    restoreAnchorIndex = -1,
+    highlightIndex,
+  } = opts;
   const seeded = itemsLength > 0;
   if (!progressiveMount || itemsLength <= PROGRESSIVE_INITIAL_TAIL) {
     return { sessionId, hydrated, seeded, start: 0, end: null };
   }
   if (highlightIndex >= 0) {
     const win = computeAnchorWindow(itemsLength, highlightIndex, targetStart);
+    return { sessionId, hydrated, seeded, start: win.start, end: win.end };
+  }
+  if (restoreAnchorIndex >= 0) {
+    const win = computeAnchorWindow(itemsLength, restoreAnchorIndex, targetStart);
     return { sessionId, hydrated, seeded, start: win.start, end: win.end };
   }
   if (hasRestoreRatio) {
@@ -129,6 +148,7 @@ export function resolveEffectiveWindow(input: EffectiveWindowInput): EffectiveWi
     targetStart,
     lastPinnable,
     hasRestoreRatio,
+    restoreAnchorIndex = -1,
     highlightIndex,
     mountState,
   } = input;
@@ -149,6 +169,17 @@ export function resolveEffectiveWindow(input: EffectiveWindowInput): EffectiveWi
   if (isMountReset) {
     if (highlightIndex >= 0) {
       const win = computeAnchorWindow(itemsLength, highlightIndex, targetStart);
+      return {
+        start: win.start,
+        end: win.end ?? itemsLength,
+        endPinned: win.end === null,
+        isMountReset: true,
+        anchored: true,
+        recentered: false,
+      };
+    }
+    if (restoreAnchorIndex >= 0) {
+      const win = computeAnchorWindow(itemsLength, restoreAnchorIndex, targetStart);
       return {
         start: win.start,
         end: win.end ?? itemsLength,
@@ -230,6 +261,68 @@ export function resolveEffectiveWindow(input: EffectiveWindowInput): EffectiveWi
 export function placeholderHeightPx(hiddenCount: number): number {
   if (hiddenCount <= 0) return 0;
   return Math.min(hiddenCount * PROGRESSIVE_PLACEHOLDER_ITEM_PX, PROGRESSIVE_PLACEHOLDER_MAX_PX);
+}
+
+/** 向上扩展前缀批次并执行有界底部回收（受滞回阈值、选区保护与高亮保护约束）。 */
+export function stepPrefixWindow(
+  curStart: number,
+  curEndState: number | null,
+  itemsLength: number,
+  batchSize: number,
+  opts?: { protectedMax?: number; keepTail?: boolean },
+): { start: number; end: number | null; evictedBottom: boolean } {
+  const nextStart = Math.max(0, curStart - batchSize);
+  const curEnd = curEndState === null ? itemsLength : Math.min(itemsLength, curEndState);
+  let nextEnd = curEnd;
+  let evictedBottom = false;
+  if (!opts?.keepTail && nextEnd - nextStart > PROGRESSIVE_EVICT_TRIGGER) {
+    const floorEnd = Math.max(
+      nextStart + PROGRESSIVE_MAX_MOUNTED,
+      opts?.protectedMax != null && opts.protectedMax >= 0 ? opts.protectedMax + 1 : 0,
+    );
+    const trimmed = Math.min(itemsLength, floorEnd);
+    if (trimmed < nextEnd && itemsLength - trimmed > PROGRESSIVE_EDGE_SNAP) {
+      nextEnd = trimmed;
+      evictedBottom = true;
+    }
+  }
+  return {
+    start: nextStart,
+    end: nextEnd >= itemsLength ? null : nextEnd,
+    evictedBottom,
+  };
+}
+
+/** 向下扩展后缀批次并执行有界顶部回收（受滞回阈值、选区保护与高亮保护约束）。 */
+export function stepSuffixWindow(
+  curStart: number,
+  curEndState: number | null,
+  itemsLength: number,
+  batchSize: number,
+  opts?: { protectedMin?: number },
+): { start: number; end: number | null; evictedTop: boolean } {
+  if (curEndState === null) {
+    return { start: curStart, end: null, evictedTop: false };
+  }
+  const rawNextEnd = curEndState + batchSize;
+  const nextEnd = rawNextEnd >= itemsLength - PROGRESSIVE_EDGE_SNAP ? itemsLength : Math.min(itemsLength, rawNextEnd);
+  let nextStart = curStart;
+  let evictedTop = false;
+  if (nextEnd - nextStart > PROGRESSIVE_EVICT_TRIGGER) {
+    let candidateStart = Math.max(0, nextEnd - PROGRESSIVE_MAX_MOUNTED);
+    if (opts?.protectedMin != null && opts.protectedMin >= 0) {
+      candidateStart = Math.min(candidateStart, opts.protectedMin);
+    }
+    if (candidateStart > nextStart && candidateStart > PROGRESSIVE_EDGE_SNAP) {
+      nextStart = candidateStart;
+      evictedTop = true;
+    }
+  }
+  return {
+    start: nextStart,
+    end: nextEnd >= itemsLength ? null : nextEnd,
+    evictedTop,
+  };
 }
 
 /** 严格分离 + 1px 亚像素余量：判断占位元素是否已远离滚动容器视口外，供直露态 rAF 及时让出。 */

@@ -36,6 +36,8 @@ export interface StreamViewportProps {
   stick: Pick<StickToBottomApi, 'scrollRef' | 'contentRef' | 'atBottom' | 'onScroll' | 'scrollToBottom' | 'interrupt'> &
     Partial<Pick<StickToBottomApi, 'jumpToTop' | 'acknowledgePrependScroll'>>;
   hasRestoreRatio?: boolean;
+  /** 锚点滚动恢复目标消息 id（优先于 hasRestoreRatio，首帧仅挂局部锚点窗口）。 */
+  restoreAnchorId?: string;
   onScroll?: UIEventHandler<HTMLDivElement>;
   onBeforeJump?: () => void;
   scrollerStyle?: CSSProperties;
@@ -61,6 +63,7 @@ export function StreamViewport({
   messages,
   stick,
   hasRestoreRatio = false,
+  restoreAnchorId,
   onScroll,
   onBeforeJump,
   scrollerStyle,
@@ -82,7 +85,7 @@ export function StreamViewport({
   stickInterruptRef.current = stick.interrupt;
   const stickJumpRef = useRef(stick.jumpToTop);
   stickJumpRef.current = stick.jumpToTop;
-  const ensureMountedRef = useRef<(() => void) | null>(null);
+  const ensureMountedRef = useRef<((targetMessageId?: string) => void) | null>(null);
   const jumpToTailRef = useRef<(() => boolean) | null>(null);
   const [mountedBatchVersion, setMountedBatchVersion] = useState(0);
   const [hasHiddenSuffix, setHasHiddenSuffix] = useState(false);
@@ -92,8 +95,11 @@ export function StreamViewport({
   stickAckRef.current = stick.acknowledgePrependScroll;
   const stickScrollToBottomRef = useRef(stick.scrollToBottom);
   stickScrollToBottomRef.current = stick.scrollToBottom;
-  const handleEnsureMessageMounted = useCallback(() => {
-    ensureMountedRef.current?.();
+  const handleEnsureMessageMounted = useCallback((targetMessageId?: string) => {
+    ensureMountedRef.current?.(targetMessageId);
+  }, []);
+  const handleAfterWindowShift = useCallback((wasNotScrollable: boolean) => {
+    stickAckRef.current?.({ wasNotScrollable });
   }, []);
   const handleHiddenSuffixChange = useCallback((hidden: boolean) => {
     hasHiddenSuffixRef.current = hidden;
@@ -211,10 +217,14 @@ export function StreamViewport({
       perfSurface={surface === 'mission-zoom' ? 'mission-zoom' : undefined}
       atBottom={stick.atBottom}
       hasRestoreRatio={hasRestoreRatio}
+      restoreAnchorId={restoreAnchorId}
       ensureMountedRef={ensureMountedRef}
       jumpToTailRef={jumpToTailRef}
       onMountedBatch={handleMountedBatch}
       onHiddenSuffixChange={handleHiddenSuffixChange}
+      scrollRef={profile.progressiveMount.enabled && surface !== 'mission-card' ? stick.scrollRef : undefined}
+      contentRef={profile.progressiveMount.enabled && surface !== 'mission-card' ? stick.contentRef : undefined}
+      onAfterWindowShift={profile.progressiveMount.enabled && surface !== 'mission-card' ? handleAfterWindowShift : undefined}
       allowTurnChanges={allowTurnChanges}
     />
   ) : null;

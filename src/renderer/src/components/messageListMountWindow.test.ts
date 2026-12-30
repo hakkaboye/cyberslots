@@ -4,9 +4,14 @@ import {
   computeAnchorWindow,
   createInitialMountWindow,
   placeholderHeightPx,
+  PROGRESSIVE_EVICT_TRIGGER,
   PROGRESSIVE_INITIAL_TAIL,
+  PROGRESSIVE_MAX_MOUNTED,
   resolveEffectiveWindow,
+  stepPrefixWindow,
+  stepSuffixWindow,
 } from './messageListMountWindow';
+import { MeasuredHeightIndex } from './messageListHeightMap';
 
 describe('messageListMountWindow', () => {
   it('mounts only a centered window around an early search hit in a large history', () => {
@@ -178,5 +183,74 @@ describe('messageListMountWindow', () => {
     const win = computeAnchorWindow(4000, 3960, 3960);
     expect(win.start).toBe(3940);
     expect(win.end).toBeNull();
+  });
+
+  it('opens a bounded anchor window for restoreAnchorIndex instead of full mount, while searchHighlight still wins', () => {
+    const state = createInitialMountWindow({
+      progressiveMount: true,
+      sessionId: 's-anchor-restore',
+      hydrated: true,
+      itemsLength: 4000,
+      targetStart: 3960,
+      hasRestoreRatio: true,
+      restoreAnchorIndex: 1200,
+      highlightIndex: -1,
+    });
+    expect(state.start).toBe(1180);
+    expect(state.end).toBe(1221);
+
+    const searchWins = createInitialMountWindow({
+      progressiveMount: true,
+      sessionId: 's-anchor-restore',
+      hydrated: true,
+      itemsLength: 4000,
+      targetStart: 3960,
+      hasRestoreRatio: true,
+      restoreAnchorIndex: 1200,
+      highlightIndex: 400,
+    });
+    expect(searchWins.start).toBe(380);
+    expect(searchWins.end).toBe(421);
+  });
+
+  it('enforces bounded bidirectional recycling with hysteresis and selection protection', () => {
+    // 向上连续扩展：超过 PROGRESSIVE_EVICT_TRIGGER 后从底部回收至 PROGRESSIVE_MAX_MOUNTED
+    let start = 2000;
+    let end: number | null = 2040;
+    for (let i = 0; i < 20; i += 1) {
+      const next = stepPrefixWindow(start, end, 4000, 12);
+      start = next.start;
+      end = next.end;
+      const mounted = (end ?? 4000) - start;
+      expect(mounted).toBeLessThanOrEqual(PROGRESSIVE_EVICT_TRIGGER);
+    }
+    expect(end).not.toBeNull();
+    expect(end! - start).toBeLessThanOrEqual(PROGRESSIVE_EVICT_TRIGGER);
+
+    // 向下连续扩展：超过 PROGRESSIVE_EVICT_TRIGGER 后从顶部回收至 PROGRESSIVE_MAX_MOUNTED
+    for (let i = 0; i < 20; i += 1) {
+      const next = stepSuffixWindow(start, end, 4000, 12);
+      start = next.start;
+      end = next.end;
+      const mounted = (end ?? 4000) - start;
+      expect(mounted).toBeLessThanOrEqual(PROGRESSIVE_EVICT_TRIGGER);
+    }
+    expect(start).toBeGreaterThan(1760);
+
+    // 选区保护：protectedMax 在底部时不得把受保护项回收掉
+    const kept = stepPrefixWindow(1000, 1110, 4000, 20, { protectedMax: 1105 });
+    expect(kept.end!).toBeGreaterThanOrEqual(1106);
+
+    // 实测高度表解除 4800px 封顶并带 2px 滞回
+    const heights = new MeasuredHeightIndex();
+    expect(heights.record('m:0', 120)).toBe(true);
+    expect(heights.record('m:0', 121)).toBe(false); // 1px < 2px hysteresis
+    expect(heights.record('m:0', 140)).toBe(true);
+    const items = Array.from({ length: 200 }, (_, i) => ({
+      type: 'msg' as const,
+      msg: { id: `${i}`, kind: 'text', turnId: i + 1 },
+    }));
+    expect(heights.estimateRangePx(items, 0, 200)).toBeGreaterThan(4800);
+    expect(PROGRESSIVE_MAX_MOUNTED).toBeLessThan(PROGRESSIVE_EVICT_TRIGGER);
   });
 });

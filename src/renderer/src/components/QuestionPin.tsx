@@ -9,6 +9,7 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { getMessageArrayTransition } from '@shared/messageArrayTransition';
 import { formatPinnedQuestionDocuments, formatPinnedQuestionSelections, isPinnableQuestion } from '@shared/questionPin';
 import { escapeCssAttrValue } from '@shared/turnOutline';
 import { formatSessionLinkPlainText } from '@shared/sessionLinkChips';
@@ -160,8 +161,8 @@ function QuestionPin({
   onBeforeJump?: () => void;
   /** 可选统一滚动端口（收口到 useStickToBottom.jumpToTop，遵守契约 856）。 */
   onJumpToTop?: (top: number, behavior?: ScrollBehavior) => void;
-  /** 渐进挂载宿主：点击跳转前同步挂载全部前缀，保证 measureQuestionBounds 稳定。 */
-  onEnsureMessageMounted?: () => void;
+  /** 渐进挂载宿主：按目标消息 id 打开有界锚点窗口（不触发全量挂载）。 */
+  onEnsureMessageMounted?: (targetMessageId?: string) => void;
   /** 渐进挂载分批推进版本号：推进时重建偏移表。 */
   mountedBatchVersion?: number;
 }): JSX.Element | null {
@@ -199,12 +200,21 @@ function QuestionPin({
   const lastResizeEventAtRef = useRef(-Infinity);
   const lastResizeRebuildAtRef = useRef(-Infinity);
   const resizeBurstUntilRef = useRef(-Infinity);
+  const prevMessagesRef = useRef<readonly UnifiedMessage[] | undefined>(undefined);
   const prevUserMsgsRef = useRef<Array<Extract<UnifiedMessage, { kind: 'user' }>>>([]);
   const userMsgs = useMemo(() => {
+    const prevMsgs = prevMessagesRef.current;
+    const prev = prevUserMsgsRef.current;
+    // O(1) 快路径：仅非 user 尾部消息经 ops 更新（60Hz 助手流式 delta）时跳过全数组 filter。
+    if (prevMsgs && messages) {
+      const transition = getMessageArrayTransition(prevMsgs, messages);
+      if (transition && transition.kind === 'tail' && !transition.touchedKinds.has('user')) {
+        return prev;
+      }
+    }
     const next = (messages ?? []).filter(
       (m): m is Extract<UnifiedMessage, { kind: 'user' }> => isPinnableQuestion(m),
     );
-    const prev = prevUserMsgsRef.current;
     if (
       prev.length === next.length &&
       prev.every(
@@ -222,10 +232,11 @@ function QuestionPin({
   }, [messages]);
   // 契约 856：跨渲染快照仅在提交后的 useLayoutEffect 同步（严禁 render/useMemo 期写 ref）。
   useLayoutEffect(() => {
+    prevMessagesRef.current = messages;
     prevUserMsgsRef.current = userMsgs;
-  }, [userMsgs]);
+  }, [messages, userMsgs]);
 
-  // 200ms 节流重建偏移表 + 缓存 pinH/sbw（消除 rAF 滚动帧内的 querySelector 与布局回流）。
+  // 200ms 节流重建偏移表 + 缓存 pinH/sbw（单次 querySelectorAll first-write-wins 建表，替代 O(T) 逐轮 querySelector）。
   // 未排版（0×0）节点不入有序二分表，保证单调性且不污染上推位移，仅计入 unmeasuredCountRef 供惰性补建。
   const rebuildTable = useCallback(() => {
     const scroller = scrollRef.current;
@@ -234,12 +245,20 @@ function QuestionPin({
       unmeasuredCountRef.current = 0;
       return;
     }
+    const firstNodeById = new Map<string, HTMLElement>();
+    const nodes = scroller.querySelectorAll('[data-msg-id]');
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      if (!(node instanceof HTMLElement)) continue;
+      const id = node.getAttribute('data-msg-id');
+      if (id && !firstNodeById.has(id)) firstNodeById.set(id, node);
+    }
     const snap = snapshotScroller(scroller);
     const table: QuestionOffsetEntry[] = [];
     let unmeasuredCount = 0;
     for (const m of userMsgs) {
-      const node = scroller.querySelector(`[data-msg-id="${escapeCssAttrValue(m.id)}"]`);
-      if (!(node instanceof HTMLElement)) continue;
+      const node = firstNodeById.get(m.id);
+      if (!node) continue;
       const bubbleEl = node.querySelector<HTMLElement>('[data-user-bubble]');
       const { top, height } = measureQuestionBounds(scroller, node, bubbleEl, snap);
       if (top === 0 && height === 0) {
@@ -484,9 +503,9 @@ function QuestionPin({
   if (!pinned || pinned.sessionId !== sessionId) return null;
 
   const jump = (): void => {
-    // 先打断跟随再触发 ensureMounted（flushSync）：避免跟随态点击提问时先写底再跳顶闪烁。
+    // 先打断跟随再按目标 id 挂有界锚点窗口（flushSync）：不触发全挂且避免跟随态跳顶闪烁。
     onBeforeJump?.();
-    onEnsureMessageMounted?.();
+    onEnsureMessageMounted?.(pinned.id);
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${escapeCssAttrValue(pinned.id)}"]`);
     if (scroller && node instanceof HTMLElement) {
