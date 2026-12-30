@@ -359,4 +359,35 @@ describe('onPendingChange 与 pendingSnapshot（异常隔离）', () => {
     expect(broker.pendingSnapshot()).toEqual([]);
     expect(onPendingChange).toHaveBeenCalledTimes(4);
   });
+
+  it('rejectContext 同步撤销指定 secretContextId 的挂起审批并广播 permission.resolved，不影响其他上下文', async () => {
+    const { broker, sent } = harness();
+    const pTainted = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'browser:sec-1'),
+      summary: 'secret ctx click',
+      secretContextId: 'builtin:iso-agent-n:s1:auth',
+    });
+    const pOther = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'browser:plain-1'),
+      summary: 'plain ctx click',
+    });
+
+    expect(broker.pendingSnapshot().map((s) => s.secretContextId)).toEqual([
+      'builtin:iso-agent-n:s1:auth',
+      undefined,
+    ]);
+    expect(broker.rejectContext('builtin:iso-agent-n:s1:auth')).toBe(1);
+    await expect(pTainted).resolves.toBe(false);
+    expect(
+      sent.some(
+        (e) => e.event.type === 'permission.resolved' && e.event.requestId === 'browser:sec-1',
+      ),
+    ).toBe(true);
+    expect(broker.pendingCount).toBe(1);
+
+    expect(broker.answer('browser:plain-1', 'allow')).toBe(true);
+    await expect(pOther).resolves.toBe(true);
+  });
 });

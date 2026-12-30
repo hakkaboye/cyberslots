@@ -48,6 +48,8 @@ export interface ApprovalRequest {
   allKey?: string;
   /** devtoolsReadPolicy='session'：首次「本次允许」也自动写入域记忆（仅 browser 用）。 */
   grantOnAllow?: boolean;
+  /** 可选隔离秘密上下文 ID：taint 切换时由 `rejectContext(secretContextId)` 同步撤销在途审批卡（Wave 4 Step 4.1）。 */
+  secretContextId?: string;
 }
 
 /** 「本会话允许全部」的选项 id：一次应答写入域级键（覆盖该域全部工具）。 */
@@ -58,6 +60,7 @@ export interface PendingApprovalSnapshot {
   sessionId: string;
   summary: string;
   requestedAt: number;
+  secretContextId?: string;
 }
 
 interface PendingApproval {
@@ -69,6 +72,7 @@ interface PendingApproval {
   memKey?: string;
   allKey?: string;
   grantOnAllow?: boolean;
+  secretContextId?: string;
 }
 
 export class ApprovalBroker {
@@ -117,6 +121,7 @@ export class ApprovalBroker {
         memKey: o.memKey,
         allKey: o.allKey,
         grantOnAllow: o.grantOnAllow,
+        ...(o.secretContextId ? { secretContextId: o.secretContextId } : {}),
       });
     });
     this.notifyPendingChange();
@@ -178,6 +183,25 @@ export class ApprovalBroker {
     return rejected;
   }
 
+  /** 上下文污点撤销（Wave 4 Step 4.1）：同步拒掉关联该 `secretContextId` 的全部挂起审批并广播 `permission.resolved`。 */
+  rejectContext(secretContextId: string): number {
+    if (!secretContextId) return 0;
+    let rejected = 0;
+    for (const [requestId, p] of this.pending) {
+      if (p.secretContextId !== secretContextId) continue;
+      this.pending.delete(requestId);
+      clearTimeout(p.timer);
+      this.emitResolved(p.sessionId, requestId, undefined);
+      p.resolve(false);
+      rejected++;
+    }
+    if (rejected > 0) {
+      log.info(this.cfg.scope, 'approval rejected: secret context tainted', { rejected });
+      this.notifyPendingChange();
+    }
+    return rejected;
+  }
+
   /** 服务关停：拒掉全部挂起审批（卡片不再悬置；对应执行段走拒绝路径退出）。 */
   rejectAll(): void {
     const count = this.pending.size;
@@ -206,6 +230,7 @@ export class ApprovalBroker {
         sessionId: p.sessionId,
         summary: p.summary,
         requestedAt: p.requestedAt,
+        ...(p.secretContextId ? { secretContextId: p.secretContextId } : {}),
       });
     }
     return out;

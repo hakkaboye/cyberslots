@@ -150,6 +150,8 @@ export default defineConfig(({ command }) => {
           index: resolve('src/preload/index.ts'),
           // 内置浏览器 view 的密码管理器 preload（捕获 + 自动填充）
           webview: resolve('src/preload/webview.ts'),
+          // 隔离页签与隔离客窗（含全部子帧）出生期零 IPC 剪贴板守卫 preload（Wave 4 Step 4.1）
+          isolatedGuard: resolve('src/preload/isolatedGuard.ts'),
         },
         output: {
           // 沙箱渲染进程不支持 ESM preload——统一产 CJS（.cjs；主窗/popup 引用同步改）。

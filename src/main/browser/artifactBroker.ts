@@ -1556,3 +1556,49 @@ export async function spillBinary(
     format: opts.ext,
   };
 }
+
+/**
+ * 私有密文存储原子写（Wave 4 Step 4.1）：
+ * 仅限 `userData` 下的独立凭据侧车文件，强制 `0o700` 父目录 + `0o600` 独占临时文件（`O_CREAT|O_EXCL|O_NOFOLLOW`）
+ * + 拒绝既有目标为 symlink 或非普通文件 + 原子 `rename` 替换。
+ */
+export async function writePrivateSecretFileAtomic(
+  filePath: string,
+  content: string,
+): Promise<void> {
+  const dir = dirname(filePath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const existing = await lstat(filePath).catch(() => undefined);
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    throw new Error(
+      L(
+        "拒绝写入私密凭据存储：目标路径为符号链接或非普通文件",
+        "Refusing to write private secret store: target path is a symlink or non-regular file",
+      ),
+    );
+  }
+  const tmpPath = join(dir, `.${basename(filePath)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  const flags =
+    constants.O_CREAT |
+    constants.O_EXCL |
+    constants.O_WRONLY |
+    (constants.O_NOFOLLOW ?? 0);
+  const fh = await open(tmpPath, flags, 0o600);
+  try {
+    await fh.writeFile(content, "utf8");
+    await fh.sync().catch(() => undefined);
+  } catch (err) {
+    await fh.close().catch(() => undefined);
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  await fh.close();
+  await chmod(tmpPath, 0o600).catch(() => undefined);
+  try {
+    await rename(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  await chmod(filePath, 0o600).catch(() => undefined);
+}
