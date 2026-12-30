@@ -35,6 +35,7 @@ import {
   type RaceSteeringDelivery,
 } from '@shared/race';
 import { isSidecarBlobRef, type SteerCancelResult } from '@shared/types';
+import { stripIpcError } from '@shared/ipcError';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 import RaceInterventionDock from './RaceInterventionDock';
@@ -42,6 +43,231 @@ import RaceSteerRail, { type SendingSteerItem } from './RaceSteerRail';
 
 /** 无消息时的稳定空数组：选择器每次返回新 [] 会让 hook 的 items 依赖抖动。 */
 const EMPTY_MESSAGES: never[] = [];
+
+function RaceAskFreeTextRow({
+  sessionId,
+  requestId,
+  allowFreeText,
+}: {
+  sessionId: string;
+  requestId: string;
+  allowFreeText: boolean;
+}): JSX.Element {
+  const t = useT();
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const sendAnswer = (optionId?: string, text?: string): void => {
+    if (busy) return;
+    setBusy(true);
+    void useChatStore
+      .getState()
+      .answerPermissionTo(sessionId, requestId, optionId, text)
+      .catch((err) => {
+        showToast({ message: stripIpcError(err) || t('askAnswerFailed'), kind: 'warn' });
+      })
+      .finally(() => setBusy(false));
+  };
+  const submit = (): void => {
+    if (!note.trim()) return;
+    sendAnswer(undefined, note);
+  };
+  if (!allowFreeText) {
+    return (
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => sendAnswer()}
+        className="rounded-md border border-line bg-bg px-2 py-0.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
+      >
+        {t('skip')}
+      </button>
+    );
+  }
+  return (
+    <div className="flex w-full items-center gap-1.5">
+      <input
+        type="text"
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            submit();
+          }
+        }}
+        placeholder={t('askNotePlaceholder')}
+        className="min-w-0 flex-1 rounded-md border border-line bg-bg px-2 py-0.5 text-[11.5px] text-ink outline-none focus:border-accent"
+      />
+      <button
+        type="button"
+        disabled={busy || !note.trim()}
+        onClick={submit}
+        className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-[11.5px] text-white transition hover:opacity-85 disabled:opacity-40"
+      >
+        {t('send')}
+      </button>
+    </div>
+  );
+}
+
+function DeferredRacePendingCard({
+  sessionId,
+  pending,
+}: {
+  sessionId: string;
+  pending: NonNullable<ReturnType<typeof findPendingRequest>>;
+}): JSX.Element {
+  const t = useT();
+  const [retryNonce, setRetryNonce] = useState(0);
+  const [state, setState] = useState<{
+    key: string;
+    status: 'loading' | 'error';
+  }>({ key: '', status: 'loading' });
+  const targetKey = `${sessionId}|${pending.id}|${pending.requestId}|${retryNonce}`;
+  // 同步记录最新 pending 引用：拦截旧响应在被动 effect 清理前覆写同 id/requestId 的新修订（Round-11 P1）。
+  const latestPendingRef = useRef({ targetKey, pending });
+  latestPendingRef.current = { targetKey, pending };
+
+  useEffect(() => {
+    const capturedPending = pending;
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    if (typeof fetchFn !== 'function') {
+      setState({ key: targetKey, status: 'error' });
+      return;
+    }
+    let cancelled = false;
+    setState({ key: targetKey, status: 'loading' });
+    void fetchFn(sessionId, capturedPending.id)
+      .then((res) => {
+        if (cancelled) return;
+        if (
+          latestPendingRef.current.targetKey !== targetKey ||
+          latestPendingRef.current.pending !== capturedPending
+        ) {
+          return;
+        }
+        if (!res) {
+          setState({ key: targetKey, status: 'error' });
+          return;
+        }
+        const resolvedOptions =
+          Array.isArray(res.body.options) && res.body.options.length > 0
+            ? res.body.options
+            : capturedPending.options;
+        // 仅 permission 缺选项视为异常；ask_user 允许 0 选项纯文本作答（Round-8 P1）。
+        if (capturedPending.kind === 'permission' && resolvedOptions.length === 0) {
+          setState({ key: targetKey, status: 'error' });
+          return;
+        }
+        // 必须按身份、requestId 与消息修订护栏同时写回 ui.messages 与 ui.pendingRequest 并清除 bodyRef，
+        // 否则 answerPermissionTo 会命中旧 ui.pendingRequest.bodyRef 被 fail-closed 拦截（Round-8/9/11 P0/P1）。
+        useChatStore.setState((s) => {
+          const ui = s.ui[sessionId];
+          if (!ui) return s;
+          let changed = false;
+          let targetMsg: (typeof ui.messages)[number] | undefined;
+          let hydratedMsg: (typeof ui.messages)[number] | undefined;
+          const hydrateDecision = (
+            m: (typeof ui.messages)[number],
+          ): (typeof ui.messages)[number] => {
+            if (m.kind === 'ask_user') {
+              return {
+                ...m,
+                ...(res.body.text !== undefined ? { body: res.body.text } : {}),
+                ...(res.body.question !== undefined ? { question: res.body.question } : {}),
+                ...(Array.isArray(res.body.options) ? { options: res.body.options } : {}),
+                bodyRef: undefined,
+              };
+            }
+            if (m.kind === 'permission') {
+              return {
+                ...m,
+                ...(res.body.text !== undefined ? { body: res.body.text } : {}),
+                ...(Array.isArray(res.body.options) && res.body.options.length > 0 ? { options: res.body.options } : {}),
+                ...(res.body.previewImage && m.browserAction
+                  ? { browserAction: { ...m.browserAction, previewImage: res.body.previewImage } }
+                  : {}),
+                ...(res.body.previewImage && m.computerAction
+                  ? { computerAction: { ...m.computerAction, previewImage: res.body.previewImage } }
+                  : {}),
+                bodyRef: undefined,
+              };
+            }
+            return m;
+          };
+          const messages = ui.messages.map((m) => {
+            if (
+              m !== capturedPending ||
+              (m.kind !== 'permission' && m.kind !== 'ask_user') ||
+              m.id !== capturedPending.id ||
+              m.requestId !== capturedPending.requestId ||
+              m.answeredOptionId !== undefined ||
+              !isSidecarBlobRef(m.bodyRef)
+            ) {
+              return m;
+            }
+            changed = true;
+            targetMsg = m;
+            hydratedMsg = hydrateDecision(m);
+            return hydratedMsg;
+          });
+          const pendingReq = ui.pendingRequest;
+          const matchPendingReq =
+            pendingReq &&
+            (pendingReq === targetMsg ||
+              (pendingReq === capturedPending &&
+                pendingReq.answeredOptionId === undefined &&
+                isSidecarBlobRef(pendingReq.bodyRef)));
+          if (!changed && !matchPendingReq) return s;
+          const nextPendingReq = matchPendingReq
+            ? (hydratedMsg && (hydratedMsg.kind === 'permission' || hydratedMsg.kind === 'ask_user')
+                ? hydratedMsg
+                : (hydrateDecision(pendingReq) as typeof pendingReq))
+            : ui.pendingRequest;
+          return {
+            ui: {
+              ...s.ui,
+              [sessionId]: {
+                ...ui,
+                messages: changed ? messages : ui.messages,
+                ...(matchPendingReq ? { pendingRequest: nextPendingReq } : {}),
+              },
+            },
+          };
+        });
+      })
+      .catch(() => {
+        if (
+          cancelled ||
+          latestPendingRef.current.targetKey !== targetKey ||
+          latestPendingRef.current.pending !== capturedPending
+        ) {
+          return;
+        }
+        setState({ key: targetKey, status: 'error' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionId, pending, targetKey]);
+
+  const active = state.key === targetKey;
+  if (!active || state.status === 'loading') {
+    return <span className="text-[11px] text-ink-soft">{t('loading')}</span>;
+  }
+  return (
+    <div className="flex items-center gap-2 text-[11px] text-ink-soft">
+      <span>{t('readFailed')}</span>
+      <button
+        type="button"
+        onClick={() => setRetryNonce((n) => n + 1)}
+        className="rounded-md border border-line bg-bg px-2 py-0.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
+      >
+        {t('retry')}
+      </button>
+    </div>
+  );
+}
 
 function HandoverHint({ handover, className = '' }: { handover: RaceHandoverReceipt; className?: string }): JSX.Element {
   const t = useT();
@@ -519,6 +745,11 @@ export default function RaceLane({
           <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink">
             {pending.kind === 'permission' ? pending.title : pending.question}
           </div>
+          {!isSidecarBlobRef(pending.bodyRef) && pending.body && (
+            <div className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11.5px] leading-relaxed text-ink-soft">
+              {pending.body}
+            </div>
+          )}
           {isSidecarBlobRef(pending.bodyRef) ? (
             <div className="mt-1.5 flex items-center gap-2" data-deferred-pending-guard="">
               {onZoom ? (
@@ -530,8 +761,16 @@ export default function RaceLane({
                   {t('expand')}
                 </button>
               ) : (
-                <span className="text-[11px] text-ink-soft">{t('loading')}</span>
+                <DeferredRacePendingCard sessionId={sessionId} pending={pending} />
               )}
+            </div>
+          ) : pending.kind === 'ask_user' && pending.options.length === 0 ? (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              <RaceAskFreeTextRow
+                sessionId={sessionId}
+                requestId={pending.requestId}
+                allowFreeText={pending.allowFreeText !== false}
+              />
             </div>
           ) : (
             <div className="mt-1.5 flex flex-wrap gap-1.5">

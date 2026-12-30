@@ -815,4 +815,144 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     expect(submitBtn?.getAttribute('aria-label')).toBe('打断发送');
     expect(submitBtn?.querySelector('svg.lucide-zap')).not.toBeNull();
   });
+
+  it('Round-7 P0：无 onZoom 时（LaneZoom 场景）延迟审批自动水合并可点击作答', async () => {
+    const prevBridge = (window as unknown as { cyberslots?: unknown }).cyberslots;
+    const bodyGet = vi.fn().mockResolvedValue({
+      sessionId: 'sess-builder',
+      storeRev: 1,
+      messageId: 'perm-deferred',
+      kind: 'permission',
+      body: {
+        text: 'Allow running deploy script?',
+        options: [
+          { optionId: 'allow-1', name: '允许一次', kind: 'allow_once' },
+          { optionId: 'deny-1', name: '拒绝', kind: 'reject_once' },
+        ],
+      },
+    });
+    const answerSpy = vi.fn().mockResolvedValue(undefined);
+    const prevAnswer = useChatStore.getState().answerPermissionTo;
+    (window as unknown as { cyberslots?: unknown }).cyberslots = {
+      ...(typeof prevBridge === 'object' && prevBridge ? prevBridge : {}),
+      sessionMessageBodyGet: bodyGet,
+    };
+    const deferredPerm = {
+      kind: 'permission' as const,
+      id: 'perm-deferred',
+      turnId: 1,
+      requestId: 'req-deferred',
+      title: '延迟审批',
+      options: [],
+      bodyRef: { kind: 'sidecar-blob' as const, ref: '__inline__', bytes: 4096 },
+      createdAt: 1,
+    };
+    useChatStore.setState((state) => ({
+      answerPermissionTo: answerSpy,
+      ui: {
+        ...state.ui,
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          pendingRequest: deferredPerm,
+          messages: [deferredPerm],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    try {
+      await act(async () => {
+        root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running fill />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(bodyGet).toHaveBeenCalledWith('sess-builder', 'perm-deferred');
+      expect(container.textContent).toContain('Allow running deploy script?');
+      // Round-8/9 P0：水合必须同步写回 ui.messages 与 ui.pendingRequest 并清除 bodyRef，
+      // 否则真实 answerPermissionTo 会命中旧 ui.pendingRequest.bodyRef 被 fail-closed 拦截
+      const nextUi = useChatStore.getState().ui['sess-builder'];
+      const hydratedMsg = nextUi?.messages.find((m) => m.id === 'perm-deferred');
+      expect(hydratedMsg && hydratedMsg.kind === 'permission' ? hydratedMsg.bodyRef : 'missing').toBeUndefined();
+      expect(nextUi?.pendingRequest?.bodyRef).toBeUndefined();
+      const allowBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '允许一次');
+      expect(allowBtn).toBeDefined();
+      await act(async () => {
+        allowBtn!.click();
+      });
+      expect(answerSpy).toHaveBeenCalledWith('sess-builder', 'req-deferred', 'allow-1');
+    } finally {
+      (window as unknown as { cyberslots?: unknown }).cyberslots = prevBridge;
+      useChatStore.setState({ answerPermissionTo: prevAnswer });
+    }
+  });
+
+  it('Round-8 P1：零选项 ask_user 延迟水合不误报错误且支持自由文本提交', async () => {
+    const prevBridge = (window as unknown as { cyberslots?: unknown }).cyberslots;
+    const bodyGet = vi.fn().mockResolvedValue({
+      sessionId: 'sess-builder',
+      storeRev: 1,
+      messageId: 'ask-deferred',
+      kind: 'ask_user',
+      body: {
+        question: '请输入目标环境名',
+        options: [],
+      },
+    });
+    const answerSpy = vi.fn().mockResolvedValue(undefined);
+    const prevAnswer = useChatStore.getState().answerPermissionTo;
+    (window as unknown as { cyberslots?: unknown }).cyberslots = {
+      ...(typeof prevBridge === 'object' && prevBridge ? prevBridge : {}),
+      sessionMessageBodyGet: bodyGet,
+    };
+    useChatStore.setState((state) => ({
+      answerPermissionTo: answerSpy,
+      ui: {
+        ...state.ui,
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            {
+              kind: 'ask_user',
+              id: 'ask-deferred',
+              turnId: 1,
+              requestId: 'req-ask-deferred',
+              question: '延迟提问',
+              options: [],
+              bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 4096 },
+              createdAt: 1,
+            },
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    try {
+      await act(async () => {
+        root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running fill />);
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain('请输入目标环境名');
+      expect(container.textContent).not.toContain('读取失败');
+      const input = container.querySelector('input[type="text"]') as HTMLInputElement | null;
+      expect(input).not.toBeNull();
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        setter.call(input, 'staging');
+        input!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const sendBtn = [...container.querySelectorAll('button')].find((b) => b.textContent === '发送');
+      expect(sendBtn).toBeDefined();
+      await act(async () => {
+        sendBtn!.click();
+      });
+      expect(answerSpy).toHaveBeenCalledWith('sess-builder', 'req-ask-deferred', undefined, 'staging');
+    } finally {
+      (window as unknown as { cyberslots?: unknown }).cyberslots = prevBridge;
+      useChatStore.setState({ answerPermissionTo: prevAnswer });
+    }
+  });
 });
