@@ -404,6 +404,7 @@ function stripStaleSidecarRefs(
   clearPrevOutcome: boolean,
   epochChanged: boolean,
 ): void {
+  const hadOffloadedDiff = out.diffRef !== undefined || out.patchRef !== undefined;
   if (clearPrevOutcome) {
     delete out.text;
     delete out.textRef;
@@ -412,10 +413,29 @@ function stripStaleSidecarRefs(
     if (incoming.textRef === undefined) delete out.textRef;
     if (incoming.diffRef === undefined) delete out.diffRef;
     if (incoming.patchRef === undefined) delete out.patchRef;
+    if (incoming.diff === undefined && out.diff && out.diff.oldText === undefined && out.diff.newText === undefined) {
+      delete out.diff;
+    }
+    if (incoming.diff === undefined && incoming.patch === undefined) {
+      if (incoming.additions === undefined) delete out.additions;
+      if (incoming.deletions === undefined) delete out.deletions;
+    }
   }
   if (incoming.text !== undefined && incoming.textRef === undefined) delete out.textRef;
-  if (incoming.diff !== undefined && incoming.diffRef === undefined) delete out.diffRef;
-  if (incoming.patch !== undefined && incoming.patchRef === undefined) delete out.patchRef;
+  if (incoming.diff !== undefined && incoming.diffRef === undefined) {
+    delete out.diffRef;
+    if (hadOffloadedDiff) {
+      if (incoming.additions === undefined) delete out.additions;
+      if (incoming.deletions === undefined) delete out.deletions;
+    }
+  }
+  if (incoming.patch !== undefined && incoming.patchRef === undefined) {
+    delete out.patchRef;
+    if (hadOffloadedDiff) {
+      if (incoming.additions === undefined) delete out.additions;
+      if (incoming.deletions === undefined) delete out.deletions;
+    }
+  }
   if (incoming.input !== undefined && incoming.inputRef === undefined) delete out.inputRef;
   if (incoming.taskPrompt !== undefined && incoming.taskPromptRef === undefined) delete out.taskPromptRef;
   if (incoming.command !== undefined && incoming.commandRef === undefined) delete out.commandRef;

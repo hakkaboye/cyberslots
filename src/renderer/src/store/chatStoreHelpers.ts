@@ -2,7 +2,7 @@ import { ABS_PATH_RE, filePathFromFileUrl, isPathInsideAnyRoot } from '@shared/l
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
-import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type DiffComment, type SessionMeta, type TurnRetryViewState, type UnifiedMessage } from '@shared/types';
 import type { WebErrorReport } from '@shared/webBrowser';
 
 import {
@@ -477,6 +477,33 @@ export function touchActivity(ui: SessionUiState, now: number): SessionUiState {
     return ui;
   }
   return { ...ui, lastActivityAt: now };
+}
+
+/** 检查指定待审批/提问请求当前是否仍处于 bodyRef 延迟占位态（未水合全文与选项前严禁任何面直接应答引擎）。 */
+export function isDeferredPendingDecision(
+  ui: SessionUiState | undefined,
+  requestId: string,
+): boolean {
+  if (!ui) return false;
+  if (
+    ui.pendingRequest &&
+    ui.pendingRequest.requestId === requestId &&
+    ui.pendingRequest.answeredOptionId === undefined &&
+    isSidecarBlobRef(ui.pendingRequest.bodyRef)
+  ) {
+    return true;
+  }
+  for (let i = ui.messages.length - 1; i >= 0; i -= 1) {
+    const m = ui.messages[i]!;
+    if (
+      (m.kind === 'permission' || m.kind === 'ask_user') &&
+      m.requestId === requestId &&
+      m.answeredOptionId === undefined
+    ) {
+      return isSidecarBlobRef(m.bodyRef);
+    }
+  }
+  return false;
 }
 
 export function mutateUi(

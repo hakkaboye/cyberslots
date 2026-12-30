@@ -76,7 +76,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
     void fetchFn(sessionId, deferredPlan.id)
       .then((res) => {
         if (!alive) return;
-        if (res?.body.planEntries && res.body.planEntries.length > 0) {
+        if (Array.isArray(res?.body.planEntries)) {
           commitEntries(res.body.planEntries);
         }
       })

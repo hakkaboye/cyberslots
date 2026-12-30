@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { MessageHistoryIndex, MessagePageResult } from '@shared/messagePage';
+import { applyOpsTolerantWithReport } from '@shared/messageOps';
 import type { UnifiedMessage } from '@shared/types';
 import {
   isPagedSessionWindow,
@@ -895,5 +896,207 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
     });
     expect(bodyGet).toHaveBeenCalledWith(sid, 'tc-img-def');
     expect(imgHost.querySelector('button[data-deferred-body-expand]')).toBeNull();
+  });
+
+  it('Round-4 P0/P1 回归：answerPermissionTo 拦截 deferred bodyRef / UserBubble 同 id 换代失效 / appendText 命中 bodyRef 仍可展开 / DeferredMessageBodySlot 请求中换代不卡死禁用', async () => {
+    const sid = 's-r4-deferred-guards';
+    const answerSpy = vi.fn(async () => undefined);
+    let resolveRev1!: (v: unknown) => void;
+    const rev1Promise = new Promise((r) => {
+      resolveRev1 = r;
+    });
+    const bodyGet = vi
+      .fn()
+      .mockReturnValueOnce(rev1Promise)
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'txt-mid-fetch',
+        storeRev: 2,
+        body: { text: 'REV2_AFTER_MID_FETCH' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'txt-delta-def',
+        storeRev: 3,
+        body: { text: 'FULL_AUTHORITATIVE_BODY_PLUS_DELTA' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'u-echo-rev',
+        storeRev: 4,
+        body: { text: 'USER_REV_ONE' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'u-echo-rev',
+        storeRev: 5,
+        body: { text: 'USER_REV_TWO' },
+      });
+
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionAnswerPermission: answerSpy,
+      sessionMessageBodyGet: bodyGet,
+    };
+
+    // 1) answerPermissionTo 对带 deferred bodyRef 的待批请求 fail-closed（绝不盲批）
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sid,
+          engine: 'claude',
+          title: sid,
+          cwd: '/tmp/ws',
+          chatMode: 'work',
+          modelId: 'claude-sonnet-4-5',
+          permissionMode: 'default',
+          planMode: false,
+          status: 'awaiting',
+          createdAt: 1,
+          updatedAt: 1,
+          pinned: false,
+        },
+      ],
+      ui: {
+        [sid]: {
+          messages: [
+            {
+              id: 'perm-def-r4',
+              kind: 'permission',
+              turnId: 1,
+              createdAt: 10,
+              requestId: 'req-def-r4',
+              title: 'Run shell',
+              body: '',
+              options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+              bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
+            },
+          ],
+          hydrated: true,
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      },
+    } as never);
+    await useChatStore.getState().answerPermissionTo(sid, 'req-def-r4', 'allow_once');
+    expect(answerSpy).not.toHaveBeenCalled();
+
+    // 清除 bodyRef（水合完成）后应答恢复放行
+    useChatStore.setState({
+      ui: {
+        [sid]: {
+          messages: [
+            {
+              id: 'perm-def-r4',
+              kind: 'permission',
+              turnId: 1,
+              createdAt: 10,
+              requestId: 'req-def-r4',
+              title: 'Run shell',
+              body: 'echo safe',
+              options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+            },
+          ],
+          hydrated: true,
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      },
+    } as never);
+    await useChatStore.getState().answerPermissionTo(sid, 'req-def-r4', 'allow_once');
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+
+    // 2) DeferredMessageBodySlot 请求在途时消息换代 → 新修订按钮立刻恢复可点，不被旧 loading 锁死（Kimi P1 #1）
+    const midRev1: UnifiedMessage = {
+      id: 'txt-mid-fetch',
+      kind: 'text',
+      turnId: 1,
+      createdAt: 20,
+      streaming: false,
+      text: '',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 20_000 },
+    };
+    const { root: midRoot, host: midHost } = mountNode(createElement(MessageItem, { msg: midRev1, sessionId: sid }));
+    const btn1 = midHost.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement;
+    act(() => {
+      btn1.click();
+    });
+    expect(btn1.disabled).toBe(true);
+
+    const midRev2: UnifiedMessage = {
+      ...midRev1,
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 22_000 },
+    };
+    act(() => {
+      midRoot.render(createElement(MessageItem, { msg: midRev2, sessionId: sid }));
+    });
+    const btn2 = midHost.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement;
+    expect(btn2.disabled).toBe(false);
+    await act(async () => {
+      btn2.click();
+      resolveRev1({ sessionId: sid, messageId: 'txt-mid-fetch', storeRev: 1, body: { text: 'STALE_REV1' } });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(midHost.textContent).toContain('REV2_AFTER_MID_FETCH');
+    expect(midHost.textContent).not.toContain('STALE_REV1');
+
+    // 3) Live appendText 命中带 bodyRef 文本消息 → 报告 deferredAppendTextIds 且 MessageItem 保持展开入口可恢复全文（Kimi P0 #4）
+    const baseDeferredText: UnifiedMessage = {
+      id: 'txt-delta-def',
+      kind: 'text',
+      turnId: 2,
+      createdAt: 30,
+      streaming: true,
+      text: '',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 600_000 },
+    };
+    const report = applyOpsTolerantWithReport([baseDeferredText], [
+      { op: 'appendText', id: 'txt-delta-def', text: 'LIVE_TAIL_DELTA' },
+    ]);
+    expect(report.deferredAppendTextIds).toEqual(['txt-delta-def']);
+    const afterDeltaMsg = report.messages[0]!;
+    const { host: deltaHost } = mountNode(createElement(MessageItem, { msg: afterDeltaMsg, sessionId: sid }));
+    const deltaExpand = deltaHost.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement | null;
+    expect(deltaExpand).not.toBeNull();
+    await act(async () => {
+      deltaExpand!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(deltaHost.textContent).toContain('FULL_AUTHORITATIVE_BODY_PLUS_DELTA');
+
+    // 4) UserBubble 同 id 换代（user.echo）→ 必须失效旧 rev1 水合正文并重新呈现展开入口（Kimi P0 #3）
+    const userRev1: UnifiedMessage = {
+      id: 'u-echo-rev',
+      kind: 'user',
+      turnId: 3,
+      createdAt: 40,
+      text: '',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 30_000 },
+    };
+    const { root: userRoot, host: userHost } = mountNode(createElement(MessageItem, { msg: userRev1, sessionId: sid }));
+    const userBtn1 = userHost.querySelector('button[data-deferred-user-expand]') as HTMLButtonElement | null;
+    expect(userBtn1).not.toBeNull();
+    await act(async () => {
+      userBtn1!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(userHost.textContent).toContain('USER_REV_ONE');
+
+    const userRev2: UnifiedMessage = {
+      ...userRev1,
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 35_000 },
+    };
+    act(() => {
+      userRoot.render(createElement(MessageItem, { msg: userRev2, sessionId: sid }));
+    });
+    expect(userHost.textContent).not.toContain('USER_REV_ONE');
+    const userBtn2 = userHost.querySelector('button[data-deferred-user-expand]') as HTMLButtonElement | null;
+    expect(userBtn2).not.toBeNull();
+    await act(async () => {
+      userBtn2!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(userHost.textContent).toContain('USER_REV_TWO');
   });
 });

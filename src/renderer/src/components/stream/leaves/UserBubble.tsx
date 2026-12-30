@@ -442,27 +442,43 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // 新的 maxScroll，被钳到会话末尾（手机端实拍复现，见探针 probes/_mobile-scroll）。
   const [viewing, setViewing] = useState<{ list: ChatSelection[]; index: number } | null>(null);
   const bodyScopeKey = `${sessionId}\0${msg.id}`;
+  // 绑定到具体 msg 对象引用（与 DeferredMessageBodySlot 同口径）：同 id 新修订（如 user.echo 覆写）到达时自动失效旧水合体与在途响应。
   const [hydratedBody, setHydratedBody] = useState<{
     scopeKey: string;
+    msgRef: UnifiedMessage;
     text?: string;
     selections?: ChatSelection[];
   } | null>(null);
-  const [loadingBody, setLoadingBody] = useState(false);
-  const [bodyLoadError, setBodyLoadError] = useState(false);
-  const activeBodyScopeRef = useRef(bodyScopeKey);
-  activeBodyScopeRef.current = bodyScopeKey;
+  const [bodyStatus, setBodyStatus] = useState<{
+    scopeKey: string;
+    msgRef: UnifiedMessage;
+    state: 'loading' | 'error';
+  } | null>(null);
+  const activeBodyRef = useRef<{ scopeKey: string; msgRef: UnifiedMessage } | null>({
+    scopeKey: bodyScopeKey,
+    msgRef: msg,
+  });
+  activeBodyRef.current = { scopeKey: bodyScopeKey, msgRef: msg };
   useEffect(() => {
-    setBodyLoadError(false);
     return () => {
-      activeBodyScopeRef.current = '';
+      activeBodyRef.current = null;
     };
-  }, [bodyScopeKey]);
+  }, []);
+  const loadingBody = Boolean(
+    bodyStatus && bodyStatus.scopeKey === bodyScopeKey && bodyStatus.msgRef === msg && bodyStatus.state === 'loading',
+  );
+  const bodyLoadError = Boolean(
+    bodyStatus && bodyStatus.scopeKey === bodyScopeKey && bodyStatus.msgRef === msg && bodyStatus.state === 'error',
+  );
   const hasDeferredSelections = Boolean(
     !msg.selections?.length && isSidecarBlobRef(msg.selectionsRef),
   );
-  const hasDeferredText = Boolean(!msg.text && isSidecarBlobRef(msg.bodyRef));
-  const matchedBody = hydratedBody?.scopeKey === bodyScopeKey ? hydratedBody : undefined;
-  const effectiveText = msg.text || matchedBody?.text || '';
+  const hasDeferredText = Boolean(isSidecarBlobRef(msg.bodyRef));
+  const matchedBody =
+    hydratedBody && hydratedBody.scopeKey === bodyScopeKey && hydratedBody.msgRef === msg
+      ? hydratedBody
+      : undefined;
+  const effectiveText = matchedBody?.text ?? msg.text;
   const effectiveSelections = msg.selections?.length ? msg.selections : matchedBody?.selections;
   // 若 selections 已外置但带有轻量 selectionSummaries，构造切分用轻量桩以即时原位渲染行内魔法贴胶囊；
   // 点击时经 loadDeferredBody 按需无损水合完整 ChatSelection 快照再打开详情弹窗。
@@ -513,32 +529,36 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   }, [effectiveSelections, msg.selectionSummaries]);
   const loadDeferredBody = async (): Promise<{ text?: string; selections?: ChatSelection[] } | null> => {
     const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    const targetScope = bodyScopeKey;
+    const targetMsg = msg;
     if (typeof fetchFn !== 'function') {
-      setBodyLoadError(true);
+      setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
       return null;
     }
-    const targetScope = bodyScopeKey;
-    setLoadingBody(true);
-    setBodyLoadError(false);
+    setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'loading' });
     try {
       const res = await fetchFn(sessionId, msg.id);
-      if (activeBodyScopeRef.current !== targetScope) return null;
+      if (activeBodyRef.current?.scopeKey !== targetScope || activeBodyRef.current?.msgRef !== targetMsg) return null;
       if (!res) {
-        setBodyLoadError(true);
+        setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
         return null;
       }
       const next = {
         scopeKey: targetScope,
+        msgRef: targetMsg,
         ...(res.body.text !== undefined ? { text: res.body.text } : {}),
         ...(res.body.selections ? { selections: res.body.selections } : {}),
       };
       setHydratedBody(next);
+      setBodyStatus((prev) =>
+        prev && prev.scopeKey === targetScope && prev.msgRef === targetMsg ? null : prev,
+      );
       return next;
     } catch {
-      if (activeBodyScopeRef.current === targetScope) setBodyLoadError(true);
+      if (activeBodyRef.current?.scopeKey === targetScope && activeBodyRef.current?.msgRef === targetMsg) {
+        setBodyStatus({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      }
       return null;
-    } finally {
-      if (activeBodyScopeRef.current === targetScope) setLoadingBody(false);
     }
   };
   const openInlineSelection = (sel: ChatSelection): void => {
@@ -623,7 +643,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     void (async () => {
       let copyTextValue = effectiveText;
       let copySelectionsValue = effectiveSelections;
-      if ((hasDeferredSelections && !copySelectionsValue?.length) || (hasDeferredText && !copyTextValue)) {
+      if ((hasDeferredSelections && !copySelectionsValue?.length) || (hasDeferredText && matchedBody?.text === undefined)) {
         const fetched = await loadDeferredBody();
         if (fetched?.text !== undefined) copyTextValue = fetched.text;
         if (fetched?.selections) copySelectionsValue = fetched.selections;
@@ -724,9 +744,10 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
             </div>
           )}
           {/* 单条超大用户正文在分页传输中被 bodyRef 延迟占位时的按需加载入口 */}
-          {!msg.webDebugCard && hasDeferredText && !effectiveText && (
+          {!msg.webDebugCard && hasDeferredText && matchedBody?.text === undefined && (
             <button
               type="button"
+              data-deferred-user-expand=""
               disabled={loadingBody}
               onClick={() => void loadDeferredBody()}
               className="flex items-center gap-1.5 text-[12px] text-ink-soft transition hover:text-ink"

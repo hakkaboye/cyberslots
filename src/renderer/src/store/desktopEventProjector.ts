@@ -65,6 +65,7 @@ import { isMainOwnedQueueEvent } from './outboxBridge';
 import {
   applySessionDispatchAborted,
   coalesceEngineEventEnvelopes,
+  scheduleDeferredTailRefresh,
   scheduleMissingAnchorHydration,
   triggerFoldResyncIfNeeded,
 } from './pendingMessages';
@@ -958,6 +959,9 @@ function processDesktopEnvelope(
           scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
         }
       });
+      if (applied.hitDeferredAppendText && next.hydrated && !isHistoricalPagedSessionWindow(sessionId)) {
+        scheduleDeferredTailRefresh(get, sessionId);
+      }
       fileToolChanged = applied.fileToolChanged;
       next = {
         ...next,

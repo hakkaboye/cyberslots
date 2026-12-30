@@ -113,11 +113,13 @@ export function applyOpsWithFileToolTick(
   messages: UnifiedMessage[],
   ops: readonly MessageOp[],
   onMissingAnchor?: (op: Extract<MessageOp, { op: 'put' }>) => void,
-): { messages: UnifiedMessage[]; fileToolChanged: boolean } {
+): { messages: UnifiedMessage[]; fileToolChanged: boolean; hitDeferredAppendText: boolean } {
   const next = applyOpsTolerant(messages, ops as MessageOp[], onMissingAnchor);
   const report = consumeAppliedOpsReport(next);
   let fileToolChanged = false;
+  let hitDeferredAppendText = false;
   if (report) {
+    hitDeferredAppendText = report.deferredAppendTextIds.length > 0;
     for (let i = 0; i < report.removedMessages.length; i += 1) {
       if (messageMatchesFileTool(report.removedMessages[i])) {
         fileToolChanged = true;
@@ -134,5 +136,5 @@ export function applyOpsWithFileToolTick(
       }
     }
   }
-  return { messages: next, fileToolChanged };
+  return { messages: next, fileToolChanged, hitDeferredAppendText };
 }

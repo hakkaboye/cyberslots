@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Check, Copy, Download, GitBranch, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { isSidecarBlobRef } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import {
   computeContentSignature,
@@ -92,6 +93,66 @@ export default function PlanDocPanel({
   });
   const isRaceRole = useRaceStore((s) => s.raceRoleSessionIds.has(sessionId));
   const isSidechat = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.sidechat === true);
+  // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记与延迟水合状态。
+  const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
+  const previewMsg = useChatStore((s) =>
+    previewMsgId ? s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId) : undefined,
+  );
+  const deferredPreviewMsg =
+    previewMsg?.kind === 'text' && isSidecarBlobRef(previewMsg.bodyRef) ? previewMsg : undefined;
+  const [hydratedPlan, setHydratedPlan] = useState<{ msgRef: typeof deferredPreviewMsg; text: string } | null>(null);
+  const [hydrateErrorRef, setHydrateErrorRef] = useState<typeof deferredPreviewMsg>(undefined);
+  const [hydrateAttempt, setHydrateAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!deferredPreviewMsg) return;
+    const fetchFn = window.cyberslots?.sessionMessageBodyGet;
+    if (typeof fetchFn !== 'function') {
+      setHydrateErrorRef(deferredPreviewMsg);
+      return;
+    }
+    let alive = true;
+    const targetMsg = deferredPreviewMsg;
+    setHydrateErrorRef(undefined);
+    void fetchFn(sessionId, targetMsg.id)
+      .then((res) => {
+        if (!alive) return;
+        if (typeof res?.body?.text !== 'string') {
+          setHydrateErrorRef(targetMsg);
+          return;
+        }
+        const fullText = res.body.text;
+        useChatStore.setState((s) => {
+          const ui = s.ui[sessionId];
+          if (!ui) return s;
+          const idx = ui.messages.indexOf(targetMsg);
+          if (idx < 0) return s;
+          const merged = { ...targetMsg, text: fullText, bodyRef: undefined };
+          return {
+            ui: {
+              ...s.ui,
+              [sessionId]: { ...ui, messages: ui.messages.map((m, i) => (i === idx ? merged : m)) },
+            },
+          };
+        });
+        setHydratedPlan({ msgRef: targetMsg, text: fullText });
+      })
+      .catch(() => {
+        if (!alive) return;
+        setHydrateErrorRef(targetMsg);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [deferredPreviewMsg, hydrateAttempt, sessionId]);
+
+  const hydratedText =
+    deferredPreviewMsg && hydratedPlan?.msgRef === deferredPreviewMsg ? hydratedPlan.text : undefined;
+  const isPlanDeferred = Boolean(deferredPreviewMsg && hydratedText === undefined);
+  const effectiveText =
+    hydratedText ?? (previewMsg?.kind === 'text' && previewMsg.text ? previewMsg.text : text);
+  const hydrateFailed = Boolean(isPlanDeferred && hydrateErrorRef === deferredPreviewMsg);
+
   // 单个原始值 selector（避免 3 次全量消息扫描与对象引用 React #185）。
   const implementStateKey = useChatStore((s) =>
     serializePlanImplementState(
@@ -100,7 +161,8 @@ export default function PlanDocPanel({
         sending: !!s.sending[sessionId],
         dispatching: !!s.dispatching[sessionId],
         messages: s.ui[sessionId]?.messages,
-        planText: text,
+        planText: effectiveText,
+        planDeferred: isPlanDeferred,
       }),
     ),
   );
@@ -113,22 +175,11 @@ export default function PlanDocPanel({
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'starting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
-  // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记。
-  const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
-  // 拆成两个原始值选择器：zustand 默认用 Object.is 比较 selector 结果，
-  // 返回对象字面量会在每次 getSnapshot 时都拿到新引用，React 18 的
-  // useSyncExternalStore 会判定 snapshot 一直变化并触发 Maximum update depth。
-  const implemented = useChatStore((s) => {
-    const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
-    return m?.kind === 'text' && m.planImplemented === true;
-  });
-  const planExitRequestId = useChatStore((s) => {
-    const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
-    return m?.kind === 'text' ? m.planExitRequestId : undefined;
-  });
+  const implemented = previewMsg?.kind === 'text' && previewMsg.planImplemented === true;
+  const planExitRequestId = previewMsg?.kind === 'text' ? previewMsg.planExitRequestId : undefined;
   const planWt = usePlanWorktreeIsolate({
     sessionId,
-    enabled: allowWriteOps && !archived && !implemented && !hasWorktree && !isRaceRole,
+    enabled: allowWriteOps && !archived && !implemented && !hasWorktree && !isRaceRole && !isPlanDeferred,
     messageId: previewMsgId,
     planRequestId: planExitRequestId,
   });
@@ -147,21 +198,21 @@ export default function PlanDocPanel({
       mountedRef.current = false;
     };
   }, []);
-  const implementBusy = blockReason !== 'none' || planWt.busy || implementing;
+  const implementBusy = isPlanDeferred || blockReason !== 'none' || planWt.busy || implementing;
   const implementTipKey = resolvePlanImplementTipKey({
     worktreeBusy: planWt.busy,
     blockReason,
     implementing,
   });
-  const isolateBusy = isolateActionBusy || planWt.busy || implementing;
+  const isolateBusy = isPlanDeferred || isolateActionBusy || planWt.busy || implementing;
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
-  const title = extractPlanTitle(text) ?? t('planDocTitle');
+  const title = extractPlanTitle(effectiveText) ?? t('planDocTitle');
 
   // ── Annotations (稳定按 sessionId\0msgKeyId 为键，禁止用正文 text 做 key) ──
   const msgKeyId = previewMsgId || 'plan';
   const cacheKey = `${sessionId}\0${msgKeyId}`;
-  const textSig = computeContentSignature(text) ?? '';
+  const textSig = computeContentSignature(effectiveText) ?? '';
 
   const parsePlanCacheKey = (key: string): { sid: string; msgId: string } => {
     const sep = key.indexOf('\0');
@@ -222,11 +273,11 @@ export default function PlanDocPanel({
 
   const buildNewAnnotationMeta = useCallback(
     (selectedText: string) => ({
-      ...extractAnnotationContext(text, selectedText),
+      ...extractAnnotationContext(effectiveText, selectedText),
       planContentSig: textSig,
       status: 'anchored' as const,
     }),
-    [text, textSig],
+    [effectiveText, textSig],
   );
 
   const {
@@ -249,7 +300,7 @@ export default function PlanDocPanel({
     openEditPopup,
   } = useDesktopPlanAnnotation({
     cacheKey,
-    body: text,
+    body: effectiveText,
     panelWidth: width,
     useOuterContainer: true,
     popupRightInset: 280,
@@ -268,15 +319,15 @@ export default function PlanDocPanel({
   // 同 previewMsgId 正文变更：基于上下文窗口重锚定，失配批注转 'stale' 保存在列表中而不丢失。
   // 切换 previewMsgId 那一帧 isKeySynced 为 false，严禁拿旧消息批注对新消息正文重锚。
   useEffect(() => {
-    if (!isKeySynced) return;
-    const { changed, next } = reanchorPlanAnnotations(annotations, text, textSig);
+    if (!isKeySynced || isPlanDeferred) return;
+    const { changed, next } = reanchorPlanAnnotations(annotations, effectiveText, textSig);
     if (changed) setAnnotations(next);
-  }, [isKeySynced, text, textSig, annotations, setAnnotations]);
+  }, [isKeySynced, isPlanDeferred, effectiveText, textSig, annotations, setAnnotations]);
 
   // 正文滚动位置恢复（契约 220，纯内存 Tier A planDocByMsgId）。
   const savedPlanScroll = peekPlanDocMemory(sessionId, msgKeyId)?.scrollTop ?? null;
   const docScroll = useScrollPositionRestore({
-    enabled: Boolean(text),
+    enabled: Boolean(effectiveText),
     restoreKey: cacheKey,
     scrollRef,
     savedPosition: savedPlanScroll !== null ? { top: savedPlanScroll } : null,
@@ -289,11 +340,12 @@ export default function PlanDocPanel({
 
   // ── Actions ──────────────────────────────────────────────────
   const copy = (): void => {
-    void copyText(text);
+    if (isPlanDeferred) return;
+    void copyText(effectiveText);
   };
 
   const implement = (): void => {
-    if (!allowWriteOps) return;
+    if (!allowWriteOps || isPlanDeferred) return;
     if (isPlanWorktreeIsolateBusy(sessionId) || isPlanImplementing(sessionId)) return;
     const startedSession = sessionId;
     const startedMsgId = previewMsgId;
@@ -338,7 +390,7 @@ export default function PlanDocPanel({
   };
 
   const reviewWithAnnotations = async (): Promise<void> => {
-    if (!allowWriteOps) return;
+    if (!allowWriteOps || isPlanDeferred) return;
     if (planWt.busy || isPlanWorktreeIsolateBusy(sessionId) || reviewingRef.current) return;
     const pending = footInput.trim();
     const submittedById = new Map(
@@ -362,7 +414,12 @@ export default function PlanDocPanel({
     const engine = store.sessions.find((m) => m.id === startedSession)?.engine;
     const noteCarrier = planReviewCarriesNote(engine);
     const pendingCard = (store.ui[startedSession]?.messages ?? []).find(
-      (m) => m.kind === 'permission' && m.answeredOptionId === undefined && m.body === text,
+      (m) =>
+        m.kind === 'permission' &&
+        m.answeredOptionId === undefined &&
+        !isSidecarBlobRef(m.bodyRef) &&
+        Boolean(effectiveText) &&
+        m.body === effectiveText,
     );
     const fail = (busyish: boolean): void => {
       // 发起重审时未清空状态，失败后保留原批注与在途期间新增的输入/批注，不回滚覆盖用户后续编辑。
@@ -482,12 +539,12 @@ export default function PlanDocPanel({
           </span>
         )}
         <Tip content={t('planCopy')}>
-        <button onClick={copy} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        <button onClick={copy} disabled={isPlanDeferred} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40">
           {isCopied() ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
         </button>
         </Tip>
         <Tip content={t('planDownload')}>
-        <button onClick={() => downloadMarkdown(title, text)} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        <button onClick={() => !isPlanDeferred && downloadMarkdown(title, effectiveText)} disabled={isPlanDeferred} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40">
           <Download size={13} />
         </button>
         </Tip>
@@ -524,8 +581,30 @@ export default function PlanDocPanel({
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
         <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
-          {/* 计划正文走唯一渲染壳 MdRender（归一同源 @shared/mdFence）。 */}
-          <MdRender text={text} className="md-body" a={MdLink} />
+          {isPlanDeferred ? (
+            <div className="flex items-center gap-2 py-6 text-[12px] text-ink-soft" data-plan-doc-hydrating="">
+              {hydrateFailed ? (
+                <>
+                  <span className="text-err">{t('readFailed')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setHydrateAttempt((n) => n + 1)}
+                    className="rounded-md border border-line px-2 py-0.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    {t('mcRetry')}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <BrandSpinner size={13} className="shrink-0 text-accent" />
+                  <span>{t('loading')}</span>
+                </>
+              )}
+            </div>
+          ) : (
+            /* 计划正文走唯一渲染壳 MdRender（归一同源 @shared/mdFence）。 */
+            <MdRender text={effectiveText} className="md-body" a={MdLink} />
+          )}
         </div>
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}
@@ -632,7 +711,7 @@ export default function PlanDocPanel({
         />)}
         {!archived && allowWriteOps && (annotations.length > 0 || footInput.trim()) && (
           <button
-            disabled={planWt.busy || reviewing}
+            disabled={isPlanDeferred || planWt.busy || reviewing}
             onClick={() => void reviewWithAnnotations()}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
@@ -671,14 +750,16 @@ export default function PlanDocPanel({
               <button
                 type="button"
                 data-plan-critique-race=""
+                disabled={isPlanDeferred}
                 onClick={() =>
+                  !isPlanDeferred &&
                   useRaceStore.getState().openSetupWithPrefill({
                     mode: 'plan_only',
-                    sourcePlan: text,
+                    sourcePlan: effectiveText,
                     ...(previewMsgId ? { critiqueSourceMessageId: previewMsgId } : {}),
                   })
                 }
-                className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1 text-[12px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                className="flex w-full items-center justify-center gap-1.5 rounded-lg py-1 text-[12px] font-medium text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
               >
                 <RaceHorse size={13} className="shrink-0" />
                 {t('planCritiqueRace')}

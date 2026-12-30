@@ -2,6 +2,7 @@ import type { EngineEvent, EngineEventEnvelope, PromptOrigin, UnifiedMessage } f
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import type { ChatState } from './chatStoreTypes';
 import { syncPlanVisibilityMap } from './chatStorePlanVisibility';
+import { isHistoricalPagedSessionWindow, isPagedSessionWindow } from './chatStorePageState';
 import { rlog } from '../log/logger';
 
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
@@ -47,6 +48,23 @@ export function scheduleMissingAnchorHydration(get: GetFn, sessionId: string, af
     get().hydrateSession(sessionId, { force: true });
   }, 50);
   missingAnchorHydrationTimers.set(sessionId, timer);
+}
+
+const deferredTailRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** `appendText` 命中带 `bodyRef` 延迟占位消息时防抖触发权威尾重拉（50ms 合并高频流式 delta，避免 IPC 风暴）。 */
+export function scheduleDeferredTailRefresh(get: GetFn, sessionId: string): void {
+  if (deferredTailRefreshTimers.has(sessionId)) return;
+  const timer = setTimeout(() => {
+    deferredTailRefreshTimers.delete(sessionId);
+    if (!get().ui[sessionId]?.hydrated || isHistoricalPagedSessionWindow(sessionId)) return;
+    if (isPagedSessionWindow(sessionId)) {
+      void get().hydrateSessionPage(sessionId, { direction: 'tail' }).catch(() => undefined);
+    } else {
+      get().hydrateSession(sessionId, { force: true });
+    }
+  }, 250);
+  deferredTailRefreshTimers.set(sessionId, timer);
 }
 
 export function triggerFoldResyncIfNeeded(get: GetFn, sessionId: string, eventType: EngineEvent['type'], resync?: true): void {

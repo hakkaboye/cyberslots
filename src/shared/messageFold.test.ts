@@ -1862,8 +1862,11 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
       status: 'completed',
       content: {
         textRef: mkBlob('tb-old-text.txt'),
+        diff: { path: 'old.ts' },
         diffRef: diffBlob,
         patchRef: mkBlob('tb-old-patch.txt'),
+        additions: 12,
+        deletions: 3,
         inputRef: mkBlob('tb-old-input.txt'),
         taskPromptRef: mkBlob('tb-old-prompt.txt'),
         commandRef: mkBlob('tb-old-cmd.txt'),
@@ -1887,7 +1890,7 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(wave2Content.textRef).toBeUndefined();
     expect(wave2Content.diffRef).toEqual(diffBlob);
 
-    // 2) runEpoch 推进 → 清除 textRef/diffRef/patchRef
+    // 2) runEpoch 推进 → 清除 textRef/diffRef/patchRef 及外置桩 diff 与旧行计数
     const epoch2 = fold(
       [offloadedCard],
       {
@@ -1903,8 +1906,11 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(epoch2Content.textRef).toBeUndefined();
     expect(epoch2Content.diffRef).toBeUndefined();
     expect(epoch2Content.patchRef).toBeUndefined();
+    expect(epoch2Content.diff).toBeUndefined();
+    expect(epoch2Content.additions).toBeUndefined();
+    expect(epoch2Content.deletions).toBeUndefined();
 
-    // 3) 新内联字段覆盖 → 全部对应 *Ref 被剥离
+    // 3) 新内联字段覆盖 → 全部对应 *Ref 及旧外置行计数被剥离
     const overwritten = fold(
       [offloadedCard],
       {
@@ -1928,17 +1934,22 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(ovContent.textRef).toBeUndefined();
     expect(ovContent.diffRef).toBeUndefined();
     expect(ovContent.patchRef).toBeUndefined();
+    expect(ovContent.additions).toBeUndefined();
+    expect(ovContent.deletions).toBeUndefined();
     expect(ovContent.inputRef).toBeUndefined();
     expect(ovContent.taskPromptRef).toBeUndefined();
     expect(ovContent.commandRef).toBeUndefined();
 
-    // 4) user.echo 覆写 selections 与 text → 剥离陈旧 selectionsRef 与 bodyRef
+    // 4) user.echo 覆写 selections 与 text → 剥离陈旧 selectionsRef/selectionSummaries/selectionCount/pinLabel/bodyRef
     const offloadedUser: UnifiedMessage = {
       id: 'u-stale-sel',
       kind: 'user',
       turnId: 1,
       createdAt: 10,
       text: '',
+      pinLabel: '旧提问摘要',
+      selectionCount: 9,
+      selectionSummaries: [{ id: 's0', kind: 'code', path: 'old.ts', fileName: 'old.ts', startLine: 1, endLine: 2 }],
       selectionsRef: mkBlob('sel-old.json'),
       bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
     };
@@ -1966,6 +1977,9 @@ describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时�
     expect(echoedUser.text).toBe('更新后的问题');
     expect(echoedUser.selections).toEqual([freshSel]);
     expect(echoedUser.selectionsRef).toBeUndefined();
+    expect(echoedUser.selectionSummaries).toBeUndefined();
+    expect(echoedUser.selectionCount).toBeUndefined();
+    expect(echoedUser.pinLabel).toBeUndefined();
     expect(echoedUser.bodyRef).toBeUndefined();
   });
 });

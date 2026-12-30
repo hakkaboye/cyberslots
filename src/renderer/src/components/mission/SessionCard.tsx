@@ -23,7 +23,7 @@ import {
   Unplug,
 } from 'lucide-react';
 
-import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type SessionMeta, type UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { findPendingRequest, hasUnansweredUserTurn } from '../../store/sessionCardSummary';
 import { useT } from '../../i18n';
@@ -529,29 +529,38 @@ function SessionCard({
         </div>
       )}
 
-      {/* 待办直批：permission / ask_user 选项按钮直接放卡面 */}
+      {/* 待办直批：permission / ask_user 选项按钮直接放卡面；延迟 bodyRef 未水合前 fail-closed 严禁盲批 */}
       {pending && (
-        <div className="mt-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="mt-2 rounded-lg border border-warn/30 bg-warn/10 px-2.5 py-2"
+          onClick={isSidecarBlobRef(pending.bodyRef) ? undefined : (e) => e.stopPropagation()}
+        >
           <div className="line-clamp-2 pb-0.5 text-[12px] leading-normal text-ink">
             {pending.kind === 'permission' ? pending.title : pending.question}
           </div>
-          <div className="mt-1.5 flex flex-wrap gap-1.5">
-            {pending.options.slice(0, 4).map((o) => {
-              const allow = o.kind.startsWith('allow');
-              return (
-                <button
-                  key={o.optionId}
-                  onClick={() => void useChatStore.getState().answerPermissionTo(meta.id, pending.requestId, o.optionId)}
-                  className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
-                      ? 'bg-accent text-white hover:opacity-85'
-                      : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
-                    }`}
-                >
-                  {o.name}
-                </button>
-              );
-            })}
-          </div>
+          {isSidecarBlobRef(pending.bodyRef) ? (
+            <div className="mt-1 text-[11px] text-ink-soft" data-deferred-pending-guard="">
+              {t('expand')}
+            </div>
+          ) : (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {pending.options.slice(0, 4).map((o) => {
+                const allow = o.kind.startsWith('allow');
+                return (
+                  <button
+                    key={o.optionId}
+                    onClick={() => void useChatStore.getState().answerPermissionTo(meta.id, pending.requestId, o.optionId)}
+                    className={`rounded-md px-2 py-0.5 text-[11.5px] transition ${allow
+                        ? 'bg-accent text-white hover:opacity-85'
+                        : 'border border-line bg-bg text-ink-soft hover:bg-bg-hover'
+                      }`}
+                  >
+                    {o.name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 

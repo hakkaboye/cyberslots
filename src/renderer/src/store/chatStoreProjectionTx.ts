@@ -36,7 +36,10 @@ import {
   useSessionPageStore,
 } from './chatStorePageState';
 import { applyOpsWithFileToolTick, bumpFileToolTick } from './fileToolTick';
-import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
+import {
+  removePendingMessage as removePendingMessageFromState,
+  scheduleDeferredTailRefresh,
+} from './pendingMessages';
 import { useWebAcceptStore } from './webAcceptStore';
 
 export { applyOpsWithFileToolTick };
@@ -254,6 +257,9 @@ export function processProjectionTxBatch(
           });
         }
       });
+      if (applied.hitDeferredAppendText && nextUi.hydrated && !isHistoricalPagedSessionWindow(sid)) {
+        tx.postCommitEffects.push(() => scheduleDeferredTailRefresh(get, sid));
+      }
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sid);
       syncTxPlanVisibility(sid, prevMsgs, applied.messages, run.ops);
       nextUi = { ...nextUi, messages: applied.messages };
@@ -379,6 +385,9 @@ export function processProjectionTxBatch(
           }
         });
       });
+      if (applied.hitDeferredAppendText && nextUi.hydrated && !isHistoricalPagedSessionWindow(sessionId)) {
+        tx.postCommitEffects.push(() => scheduleDeferredTailRefresh(get, sessionId));
+      }
       if (applied.fileToolChanged) bumpedFileToolSessions.add(sessionId);
       syncTxPlanVisibility(sessionId, prevMsgs, applied.messages, ops!);
       nextUi = { ...nextUi, messages: applied.messages };

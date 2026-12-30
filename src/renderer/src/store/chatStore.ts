@@ -69,6 +69,7 @@ import {
   currentSwarmRefreshSeq,
   isActiveDockFocusTakingSidebar,
   isDefaultTitle,
+  isDeferredPendingDecision,
   mergeHydratedMessages,
   mutateUi,
   nextSwarmRefreshSeq,
@@ -1507,6 +1508,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   async answerPermission(requestId, optionId) {
     const { activeSessionId } = get();
     if (activeSessionId) {
+      if (isDeferredPendingDecision(get().ui[activeSessionId], requestId)) return;
       await window.cyberslots.sessionAnswerPermission({
         sessionId: activeSessionId,
         requestId,
@@ -1517,6 +1519,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
 
   async answerPermissionTo(sessionId, requestId, optionId, note) {
     if (planWorktreeBusyIds.has(sessionId)) return;
+    if (isDeferredPendingDecision(get().ui[sessionId], requestId)) return;
     await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
     // 原文回显：`cleanNote` 只做空值判定/哨兵，answeredNote 保原文（不裁首尾空白/

@@ -422,5 +422,15 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
       baselineGitRoot: repoR3.repo,
     });
     expect(clsIgnored.get(nestedFile)).toBe('ignored');
+
+    // Round-4 P1 回归：pathIgnoreCache 仅缓存纯 `!!` 忽略结果，绝不把瞬态工作树脏码缓存进 ignoreSig
+    rmSync(nestedIgnore, { force: true });
+    execFileSync('git', ['add', 'nested/deep/target.txt'], { cwd: repoR3.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'recommit nested target'], { cwd: repoR3.repo, stdio: 'ignore' });
+    const clsCleanAgain = await classifySessionChangeGitStates(entries, [repoR3.repo], {
+      baselineGitHead: repoR3.baselineHead,
+      baselineGitRoot: repoR3.repo,
+    });
+    expect(clsCleanAgain.get(nestedFile)).toBe('committed');
   }, 60_000);
 });

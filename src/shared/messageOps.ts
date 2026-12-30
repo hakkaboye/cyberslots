@@ -53,13 +53,13 @@ export type MessageOp =
 
 const pendingAppliedOpsReports = new WeakMap<
   readonly UnifiedMessage[],
-  Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages'>
+  Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages' | 'deferredAppendTextIds'>
 >();
 
 /** 一次性消费 `applyOpsTolerant` 产出的单次变更对与移除列表，消费后即释放引用。 */
 export function consumeAppliedOpsReport(
   next: readonly UnifiedMessage[],
-): Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages'> | undefined {
+): Pick<AppliedOpsReport, 'changedPairs' | 'removedMessages' | 'deferredAppendTextIds'> | undefined {
   const report = pendingAppliedOpsReports.get(next);
   if (report) pendingAppliedOpsReports.delete(next);
   return report;
@@ -74,6 +74,8 @@ export interface AppliedOpsReport {
     readonly next: UnifiedMessage | undefined;
   }>;
   readonly removedMessages: readonly UnifiedMessage[];
+  /** 本批 `appendText` 命中带 `bodyRef` 延迟占位消息的 ID 列表（提示调用方触发权威重拉，绝不把单条 delta 当全文）。 */
+  readonly deferredAppendTextIds: readonly string[];
 }
 
 function isSessionLinkReturnNotice(m: UnifiedMessage): boolean {
@@ -360,7 +362,13 @@ export function applyOpsTolerantWithReport(
 ): AppliedOpsReport {
   let arr = messages.slice();
   if (ops.length === 0) {
-    return { messages: arr, dirtyFromIndex: arr.length, changedPairs: [], removedMessages: [] };
+    return {
+      messages: arr,
+      dirtyFromIndex: arr.length,
+      changedPairs: [],
+      removedMessages: [],
+      deferredAppendTextIds: [],
+    };
   }
 
   // 惰性按 id→末次下标 建表：99% 热路径命中数组尾部 4 项（O(1) 零建表），仅中段命中或批量查找时按需建表。
@@ -406,6 +414,7 @@ export function applyOpsTolerantWithReport(
     }
   };
   const removedMessages: UnifiedMessage[] = [];
+  const deferredAppendTextIds: string[] = [];
 
   for (const op of ops) {
     switch (op.op) {
@@ -461,6 +470,9 @@ export function applyOpsTolerantWithReport(
         if (idx < 0) continue;
         const m = arr[idx]!;
         if (m.kind !== 'text' && m.kind !== 'thinking') continue;
+        if (m.bodyRef?.kind === 'sidecar-blob') {
+          deferredAppendTextIds.push(op.id);
+        }
         touchedKinds.add(m.kind);
         const updated = { ...m, text: m.text + op.text };
         arr[idx] = updated;
@@ -537,8 +549,8 @@ export function applyOpsTolerantWithReport(
   for (const [id, pair] of changedById) {
     changedPairs.push({ id, prev: pair.prev, next: pair.next });
   }
-  pendingAppliedOpsReports.set(arr, { changedPairs, removedMessages });
-  return { messages: arr, dirtyFromIndex, changedPairs, removedMessages };
+  pendingAppliedOpsReports.set(arr, { changedPairs, removedMessages, deferredAppendTextIds });
+  return { messages: arr, dirtyFromIndex, changedPairs, removedMessages, deferredAppendTextIds };
 }
 
 /**

@@ -548,10 +548,14 @@ async function scanIgnoredDirty(
     } catch {
       return null;
     }
-    if (cacheCtx) {
+    const fallbackDirty = out ? indexPorcelainDirty(out, caseInsensitive) : { exact, dirs, exactEntries };
+    const pureIgnoredFallback =
+      fallbackDirty.dirs.every((d) => d.xy === '!!') &&
+      fallbackDirty.exactEntries.every((e) => e.xy === '!!');
+    if (cacheCtx && pureIgnoredFallback) {
       checkoutGitSnapshotService.setCachedPathIgnore(cacheCtx.checkoutKey, cacheCtx.ignoreSig, relsCacheKey, out);
     }
-    return out ? indexPorcelainDirty(out, caseInsensitive) : { exact, dirs, exactEntries };
+    return fallbackDirty;
   }
   const rawParts: string[] = [];
   for (const chunk of chunks) {
@@ -572,7 +576,10 @@ async function scanIgnoredDirty(
     dirs.push(...chunkDirty.dirs);
     exactEntries.push(...chunkDirty.exactEntries);
   }
-  if (cacheCtx) {
+  const pureIgnored =
+    dirs.every((d) => d.xy === '!!') &&
+    exactEntries.every((e) => e.xy === '!!');
+  if (cacheCtx && pureIgnored) {
     checkoutGitSnapshotService.setCachedPathIgnore(
       cacheCtx.checkoutKey,
       cacheCtx.ignoreSig,

@@ -6,7 +6,7 @@
 import { useMemo, useState, useSyncExternalStore } from 'react';
 import { Check, Copy, Download, GitBranch, Lightbulb, Maximize2, Minimize2, Play, X } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type UnifiedMessage } from '@shared/types';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../../../hooks/usePlanWorktreeIsolate';
@@ -51,6 +51,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   // 卡时放行；running / 在途投递 / 仍有别的待答卡时保持禁用。
   // 与 PlanDocPanel 同源：awaiting 且唯一未答卡正是本计划的 planReview 单方案审批卡时直接代理批准，
   // 其余禁用场景按真实原因展示准确 Tip（不再把待授权误写为「执行中」）。
+  const isDeferredPlan = isSidecarBlobRef(msg.bodyRef);
   const implementStateKey = useChatStore((s) =>
     serializePlanImplementState(
       resolvePlanImplementState({
@@ -59,6 +60,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
         dispatching: !!s.dispatching[sessionId],
         messages: s.ui[sessionId]?.messages,
         planText: msg.text,
+        planDeferred: isDeferredPlan,
       }),
     ),
   );
@@ -93,7 +95,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   const { isCopied, copy: copyText } = useCopyFeedback();
   const planWt = usePlanWorktreeIsolate({
     sessionId,
-    enabled: allowWriteOps && !msg.streaming && !noRightPlanDock && !archived && !hasWorktree && !msg.planImplemented && !previewing,
+    enabled: allowWriteOps && !isDeferredPlan && !msg.streaming && !noRightPlanDock && !archived && !hasWorktree && !msg.planImplemented && !previewing,
     messageId: msg.id,
     planRequestId: msg.planExitRequestId,
   });
@@ -103,12 +105,13 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   // 调用方不再自行 repair —— 判据唯一真源是 @shared/mdFence。
 
   const copy = (): void => {
+    if (isDeferredPlan) return;
     // 复制**必须是模型原话**：归一只作用于渲染输入，绝不进复制通道。
     void copyText(msg.text);
   };
 
   const implement = (): void => {
-    if (!allowWriteOps) return;
+    if (!allowWriteOps || isDeferredPlan) return;
     if (isPlanWorktreeIsolateBusy(sessionId) || isPlanImplementing(sessionId)) return;
     void runPlanImplementSingleFlight(sessionId, async () => {
       try {
@@ -141,15 +144,15 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
 
   // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
   // 描边胶囊低调样式（对齐 PermissionSheet 次级按钮），不用明黄 accent 实心；planImplemented 后永久隐藏。
-  const implementBusy = blockReason !== 'none' || planWt.busy || implementing;
+  const implementBusy = isDeferredPlan || blockReason !== 'none' || planWt.busy || implementing;
   const implementTipKey = resolvePlanImplementTipKey({
     worktreeBusy: planWt.busy,
     blockReason,
     implementing,
   });
-  const isolateBusy = isolateActionBusy || planWt.busy || implementing;
+  const isolateBusy = isDeferredPlan || isolateActionBusy || planWt.busy || implementing;
   const critiqueButton =
-    allowWriteOps && !msg.streaming && !isRaceRole && !isSidechat && !archived && !msg.planImplemented && (
+    allowWriteOps && !isDeferredPlan && !msg.streaming && !isRaceRole && !isSidechat && !archived && !msg.planImplemented && (
       <Tip content={t('planCritiqueRaceTip')}>
         <button
           type="button"

@@ -214,7 +214,6 @@ export function TurnStats({
         m.kind === 'text' &&
         m.turnId === msg.turnId &&
         !m.planDoc &&
-        !m.text.trim() &&
         m.bodyRef?.kind === 'sidecar-blob',
     );
   }, [conclusionText, msg.turnId, msgCountWhenNoConclusion, omittedIds, sessionId]);
@@ -388,7 +387,7 @@ export function TurnStats({
     if (targetTexts.length === 0) return '';
     const resolved = await Promise.all(
       targetTexts.map(async (m) => {
-        if (m.text || m.bodyRef?.kind !== 'sidecar-blob' || typeof fetchBody !== 'function') {
+        if (m.bodyRef?.kind !== 'sidecar-blob' || typeof fetchBody !== 'function') {
           return m.text;
         }
         try {
@@ -405,7 +404,7 @@ export function TurnStats({
   const copyAnswer = (): void => {
     const msgs = useChatStore.getState().ui[sessionId]?.messages ?? [];
     const hasDeferred = msgs.some(
-      (m) => m.kind === 'text' && m.turnId === msg.turnId && !m.text && m.bodyRef?.kind === 'sidecar-blob',
+      (m) => m.kind === 'text' && m.turnId === msg.turnId && m.bodyRef?.kind === 'sidecar-blob',
     );
     if (!hasDeferred) {
       const text = msgs
@@ -428,7 +427,6 @@ export function TurnStats({
         m.kind === 'text' &&
         m.turnId === msg.turnId &&
         !m.planDoc &&
-        !m.text.trim() &&
         m.bodyRef?.kind === 'sidecar-blob',
     );
     if (conclusionText && !hasDeferredInTurn) {
@@ -447,7 +445,6 @@ export function TurnStats({
             m.kind === 'text' &&
             m.turnId === msg.turnId &&
             !m.planDoc &&
-            !m.text.trim() &&
             m.bodyRef?.kind === 'sidecar-blob'
           ) {
             try {

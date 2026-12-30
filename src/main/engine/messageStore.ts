@@ -579,6 +579,7 @@ export class MessageStore {
       tokenSet.delete(tailToken);
       if (tokenSet.size === 0 && this.activeTailReads.get(sessionId) === tokenSet) {
         this.activeTailReads.delete(sessionId);
+        this.pruneDeletedGenIfIdle(sessionId);
       }
     }
   }

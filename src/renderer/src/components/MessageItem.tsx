@@ -176,9 +176,26 @@ function MessageItem({
     }
 
     case 'text': {
-      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        const livePreview = msg.text ? (
+          <MdRender
+            text={msg.text}
+            streaming={msg.streaming === true}
+            className="md-body max-w-none"
+            sessionId={sessionId}
+            messageId={msg.id}
+            code={getSessionMdOverrides(sessionId).code}
+            a={getSessionMdOverrides(sessionId).a}
+          />
+        ) : undefined;
         return (
-          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} msgRef={msg} bodyRef={msg.bodyRef}>
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={livePreview}
+          >
             {(body) => {
               const fullText = body.text ?? msg.text;
               const hydratedMsg = { ...msg, text: fullText, bodyRef: undefined };
@@ -222,9 +239,25 @@ function MessageItem({
     }
 
     case 'thinking':
-      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        const liveThinkingPreview = msg.text ? (
+          <ThinkingBlock
+            scopeKey={sessionId}
+            msgId={msg.id}
+            text={msg.text}
+            streaming={msg.streaming}
+            createdAt={msg.createdAt}
+            durationMs={msg.durationMs}
+          />
+        ) : undefined;
         return (
-          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} msgRef={msg} bodyRef={msg.bodyRef}>
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            msgRef={msg}
+            bodyRef={msg.bodyRef}
+            preview={liveThinkingPreview}
+          >
             {(body) => (
               <ThinkingBlock
                 scopeKey={sessionId}
@@ -537,9 +570,17 @@ function DeferredMessageBodySlot({
 }): JSX.Element {
   const t = useT();
   const scopeKey = `${sessionId}\0${messageId}\0${bodyRef.ref}`;
-  // 绑定具体消息对象引用（msgRef）：同 id 的新修订页即使复用哨兵 `__inline__` 也会产生新引用，自动失效旧水合缓存。
+  // 绑定具体消息对象引用（msgRef）：同 id 的新修订页即使复用哨兵 `__inline__` 也会产生新引用，自动失效旧水合缓存与在途状态。
   const [loaded, setLoaded] = useState<{ scopeKey: string; msgRef: UnifiedMessage; body: MessageBodyPayload } | null>(null);
-  const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
+  const [statusState, setStatusState] = useState<{
+    scopeKey: string;
+    msgRef: UnifiedMessage;
+    state: 'loading' | 'error';
+  } | null>(null);
+  const status: 'idle' | 'loading' | 'error' =
+    statusState && statusState.scopeKey === scopeKey && statusState.msgRef === msgRef
+      ? statusState.state
+      : 'idle';
   const activeRef = useRef<{ scopeKey: string; msgRef: UnifiedMessage } | null>({ scopeKey, msgRef });
   activeRef.current = { scopeKey, msgRef };
   useEffect(() => {
@@ -555,26 +596,28 @@ function DeferredMessageBodySlot({
   const kb = Math.max(1, Math.ceil(bodyRef.bytes / 1024));
   const load = (): void => {
     const fetchFn = window.cyberslots?.sessionMessageBodyGet;
-    if (typeof fetchFn !== 'function') {
-      setStatus('error');
-      return;
-    }
     const targetScope = scopeKey;
     const targetMsg = msgRef;
-    setStatus('loading');
+    if (typeof fetchFn !== 'function') {
+      setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
+      return;
+    }
+    setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'loading' });
     void fetchFn(sessionId, messageId)
       .then((res) => {
         if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
         if (!res?.body || typeof res.body !== 'object') {
-          setStatus('error');
+          setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
           return;
         }
         setLoaded({ scopeKey: targetScope, msgRef: targetMsg, body: res.body });
-        setStatus('idle');
+        setStatusState((prev) =>
+          prev && prev.scopeKey === targetScope && prev.msgRef === targetMsg ? null : prev,
+        );
       })
       .catch(() => {
         if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
-        setStatus('error');
+        setStatusState({ scopeKey: targetScope, msgRef: targetMsg, state: 'error' });
       });
   };
 

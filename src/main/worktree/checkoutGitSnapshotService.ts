@@ -474,50 +474,60 @@ export class CheckoutGitSnapshotService {
       return this.materializeSnapshot(identity, opts?.knownHeadForProbe, true, freshSeq);
     }
 
-    const startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
-    const startGlobal = this.globalEpoch;
     const minSeq = opts?.minSnapshotSeq;
     const minValidAt = opts?.bypassCachedSnapshotBeforeMs;
-    if (!opts?.bypassSnapshotCache) {
-      const cached = this.snapshotCache.get(checkoutKey);
-      if (
-        cached &&
-        cached.epoch === startEpoch &&
-        this.globalEpoch === startGlobal &&
-        Date.now() - cached.at < SNAPSHOT_TTL_MS &&
-        (minSeq === undefined || cached.startedSeq > minSeq) &&
-        (minValidAt === undefined || cached.startedAt > minValidAt) &&
-        cached.snapshot.metaSig !== null
-      ) {
-        const currentFp = await computeCheckoutMetaFingerprint(identity);
+    let startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
+    let startGlobal = this.globalEpoch;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
+      startGlobal = this.globalEpoch;
+      let skipInflight = false;
+      if (!opts?.bypassSnapshotCache) {
+        const cached = this.snapshotCache.get(checkoutKey);
         if (
-          currentFp !== null &&
-          currentFp.metaSig === cached.snapshot.metaSig &&
-          (this.checkoutEpochs.get(checkoutKey) ?? 0) === startEpoch &&
-          this.globalEpoch === startGlobal
+          cached &&
+          cached.epoch === startEpoch &&
+          this.globalEpoch === startGlobal &&
+          Date.now() - cached.at < SNAPSHOT_TTL_MS &&
+          (minSeq === undefined || cached.startedSeq > minSeq) &&
+          (minValidAt === undefined || cached.startedAt > minValidAt) &&
+          cached.snapshot.metaSig !== null
         ) {
-          return { kind: 'ok', snapshot: cached.snapshot, fromCache: true, startedSeq: cached.startedSeq };
+          const currentFp = await computeCheckoutMetaFingerprint(identity);
+          if ((this.checkoutEpochs.get(checkoutKey) ?? 0) !== startEpoch || this.globalEpoch !== startGlobal) {
+            // 指纹采样期间发生 invalidate：刷新最新代次重查，严禁拿旧 startEpoch 覆写新代次的 checkoutLatestSeq/snapshotInflight。
+            continue;
+          }
+          if (currentFp !== null && currentFp.metaSig === cached.snapshot.metaSig) {
+            return { kind: 'ok', snapshot: cached.snapshot, fromCache: true, startedSeq: cached.startedSeq };
+          }
+          if (this.snapshotCache.get(checkoutKey) === cached) {
+            this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
+            this.snapshotCache.delete(checkoutKey);
+          }
+          skipInflight = true;
         }
-        if (this.snapshotCache.get(checkoutKey) === cached) {
-          this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
-          this.snapshotCache.delete(checkoutKey);
-        }
-      }
 
-      const existing = this.snapshotInflight.get(checkoutKey);
-      if (
-        existing &&
-        existing.epoch === startEpoch &&
-        this.globalEpoch === startGlobal &&
-        (minSeq === undefined || existing.startedSeq > minSeq) &&
-        (minValidAt === undefined || existing.startedAt > minValidAt)
-      ) {
-        return existing.promise;
+        const latestSeq = this.checkoutLatestSeq.get(checkoutKey) ?? 0;
+        const existing = skipInflight ? undefined : this.snapshotInflight.get(checkoutKey);
+        if (
+          existing &&
+          existing.epoch === startEpoch &&
+          this.globalEpoch === startGlobal &&
+          existing.startedSeq >= latestSeq &&
+          (minSeq === undefined || existing.startedSeq > minSeq) &&
+          (minValidAt === undefined || existing.startedAt > minValidAt)
+        ) {
+          return existing.promise;
+        }
+      } else {
+        this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
+        this.snapshotCache.delete(checkoutKey);
       }
-    } else {
-      this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
-      this.snapshotCache.delete(checkoutKey);
+      break;
     }
+    startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
+    startGlobal = this.globalEpoch;
 
     const flightStartedAt = Date.now();
     const flightStartedSeq = this.nextSnapshotSeq();

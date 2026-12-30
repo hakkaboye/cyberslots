@@ -948,4 +948,98 @@ describe('PlanDocCard 1A 并排按钮', () => {
     expect(state.proxyRequestId).toBeUndefined();
     expect(state.proxyOptionId).toBeUndefined();
   });
+
+  it('Round-4 P0 回归：延迟 bodyRef 计划文档或延迟审批卡严禁空串碰撞 proxy 批准，PlanDocPanel 自动水合前禁用实施按钮', async () => {
+    const deferredPerm: UnifiedMessage = {
+      id: 'perm-def-plan',
+      kind: 'permission',
+      createdAt: 1,
+      turnId: 1,
+      requestId: 'req-def-plan',
+      title: 'Plan Review',
+      body: '',
+      planReview: true,
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
+      options: [{ optionId: 'approve', name: 'Approve', kind: 'allow_once' }],
+    };
+
+    // 1) 空 planText 与延迟审批卡空 body 绝不可靠 '' === '' 匹配代理批准
+    const emptyMatch = resolvePlanImplementState({
+      status: 'awaiting',
+      sending: false,
+      dispatching: false,
+      planText: '',
+      messages: [deferredPerm],
+    });
+    expect(emptyMatch.blockReason).toBe('pending-approval');
+    expect(emptyMatch.proxyRequestId).toBeUndefined();
+
+    // 2) planDeferred=true 即使 openCount=0（opencode plan_exit 路径）也必须阻塞实施
+    const deferredExit = resolvePlanImplementState({
+      status: 'awaiting',
+      sending: false,
+      dispatching: false,
+      planText: '',
+      planDeferred: true,
+      messages: [],
+    });
+    expect(deferredExit.blockReason).toBe('loading-plan');
+
+    // 3) PlanDocPanel 打开延迟 planDoc：水合前禁用实施按钮，自动拉取后渲染全文并解锁
+    const sid = 's-r4-deferred-plan-panel';
+    let resolveBody!: (v: unknown) => void;
+    const bodyPromise = new Promise((r) => {
+      resolveBody = r;
+    });
+    const prevCs = window.cyberslots;
+    const prevState = useChatStore.getState();
+    const deferredDoc: Extract<UnifiedMessage, { kind: 'text' }> = {
+      id: 'plan-doc-def-1',
+      kind: 'text',
+      turnId: 1,
+      createdAt: 10,
+      text: '',
+      planDoc: true,
+      planExitRequestId: 'req-exit-1',
+      streaming: false,
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 50_000 },
+    };
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      ...(prevCs ?? {}),
+      sessionMessageBodyGet: vi.fn(() => bodyPromise),
+    };
+    useChatStore.setState({
+      sessions: [{ id: sid, engine: 'opencode', title: 't', cwd: '/tmp', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'awaiting', createdAt: 1, updatedAt: 1, pinned: false }],
+      planPreview: { [sid]: deferredDoc.id },
+      ui: {
+        [sid]: {
+          messages: [deferredDoc],
+          hydrated: true,
+          modes: { current: 'default', available: ['default'], planMode: true },
+        },
+      } as never,
+    });
+    try {
+      const panelHost = await mountNode(<PlanDocPanel sessionId={sid} text="" width={360} onClose={vi.fn()} />);
+      expect(panelHost.querySelector('[data-plan-doc-hydrating]')).not.toBeNull();
+      const implBtnBefore = Array.from(panelHost.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('按此计划实施') || b.textContent?.includes('Implement'),
+      ) as HTMLButtonElement | undefined;
+      expect(implBtnBefore?.disabled).toBe(true);
+
+      await act(async () => {
+        resolveBody({ sessionId: sid, messageId: deferredDoc.id, storeRev: 2, body: { text: '# Hydrated Plan\n\nStep 1' } });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(panelHost.textContent).toContain('Hydrated Plan');
+      const implBtnAfter = Array.from(panelHost.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('按此计划实施') || b.textContent?.includes('Implement'),
+      ) as HTMLButtonElement | undefined;
+      expect(implBtnAfter?.disabled).toBe(false);
+    } finally {
+      window.cyberslots = prevCs;
+      useChatStore.setState(prevState);
+    }
+  });
 });
