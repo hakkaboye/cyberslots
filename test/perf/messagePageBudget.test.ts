@@ -631,7 +631,8 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
       kind: 'tool_call' as const,
       title: `event-step-${i}-${'e'.repeat(120)}`,
     }));
-    const bigTail = Array.from({ length: 120 }, (_, i) => `tail-line-${i}-${'t'.repeat(120)}`);
+    // 40 行 × ~262B ≈ 10.5 KiB：低于终态尾行瘦身门槛（40 行 × 300 字符），但高于 8 KiB 页预算以验证无损侧车水合。
+    const bigTail = Array.from({ length: 40 }, (_, i) => `tail-line-${i}-${'t'.repeat(250)}`);
     const bigPlanEntries = Array.from({ length: 120 }, (_, i) => ({
       content: `plan-entry-${i}-${'p'.repeat(120)}`,
       status: (i % 2 === 0 ? 'completed' : 'in_progress') as 'completed' | 'in_progress',

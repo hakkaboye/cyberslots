@@ -24,6 +24,7 @@ import { join } from 'node:path';
 import { PerfBudgetViolationError, perfStrictEnabled, samplePayloadBytes, type PayloadSizeSample } from '@shared/channelPerfPolicy';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { editChangeCounts } from '@shared/editChangeCounts';
+import { cutTail, detachDisplayText } from '@shared/text';
 import { isSidecarBlobRef, UNIFIED_MESSAGE_KNOWN_FIELDS } from '@shared/types';
 import type { SidecarBlobRef, SubagentTranscriptEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
@@ -54,6 +55,10 @@ import {
  *  小转录（几条短过程）留内联零额外文件开销；大转录（数十 KB ~ 数 MB）全部外置。 */
 export const OFFLOAD_TRANSCRIPT_MIN_BYTES = 16 * 1024;
 export { OFFLOAD_TOOL_BLOB_MIN_BYTES, isSafeSessionId, isSafeSidecarRef, transcriptSidecarDir };
+/** 终态任务卡 `progress.tail` 预览单行安全上限（字符）与保留条数上限（与 claudeWire.SUBAGENT_TAIL_MAX=40 对齐）。
+ *  仅作用于进度预览窗 `tail`，绝不碰零截断的 `progress.transcript` 与 `content.text`（契约 154）。 */
+export const MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS = 300;
+export const MAX_TERMINAL_PROGRESS_TAIL_LINES = 40;
 export const UNOFFLOADED_LARGE_FIELD_MIN_BYTES = 64 * 1024;
 
 export interface ToolBlobPayload {
@@ -749,6 +754,7 @@ function mergeOffloadResults(
   prior: OffloadTranscriptResult,
   next: OffloadTranscriptResult,
 ): OffloadTranscriptResult {
+  if (next.replacements.size === 0) return prior;
   const replacements = new Map(prior.replacements);
   for (const [origMsg, nextSlim] of next.replacements) {
     let matchedOrig = origMsg;
@@ -768,7 +774,98 @@ function mergeOffloadResults(
   };
 }
 
-/** 串联执行终态大 `diff`/`text`/`patch`/`input`/`taskPrompt` 与用户大 `selections` 外置，并合并进前置映射。 */
+function slimTerminalTailLines(
+  tail: readonly string[],
+  computeSavedBytes = true,
+): { tail: string[]; savedBytes: number } {
+  const windowed =
+    tail.length > MAX_TERMINAL_PROGRESS_TAIL_LINES
+      ? tail.slice(tail.length - MAX_TERMINAL_PROGRESS_TAIL_LINES)
+      : tail;
+  const out: string[] = [];
+  let beforeBytes = 0;
+  if (computeSavedBytes) {
+    for (const line of tail) beforeBytes += typeof line === 'string' ? Buffer.byteLength(line, 'utf8') : 0;
+  }
+  let afterBytes = 0;
+  for (const raw of windowed) {
+    if (typeof raw !== 'string') continue;
+    const capped =
+      raw.length > MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS
+        ? detachDisplayText(cutTail(raw, MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS))
+        : raw;
+    if (out[out.length - 1] !== capped) {
+      out.push(capped);
+      if (computeSavedBytes) afterBytes += Buffer.byteLength(capped, 'utf8');
+    }
+  }
+  return { tail: out, savedBytes: computeSavedBytes ? Math.max(0, beforeBytes - afterBytes) : 0 };
+}
+
+/** 判定单条终态任务卡是否残留超体量（UTF-8 ≥ minBytes）且超长/超量的 `progress.tail` 预览行（历史 1.5MB/卡膨胀自愈）。 */
+export function isSlimmableTerminalProgressTail(
+  msg: UnifiedMessage,
+  minBytes: number = OFFLOAD_TOOL_BLOB_MIN_BYTES,
+): msg is ToolCallMsg {
+  if (msg.kind !== 'tool_call' || !isTerminalToolStatus(msg.status)) return false;
+  const tail = msg.content?.progress?.tail;
+  if (!Array.isArray(tail) || tail.length === 0) return false;
+  let totalBytes = 0;
+  let hasOversizeLine = false;
+  for (const line of tail) {
+    if (typeof line !== 'string') continue;
+    if (line.length > MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS) hasOversizeLine = true;
+    totalBytes += Buffer.byteLength(line, 'utf8');
+  }
+  if (totalBytes < minBytes) return false;
+  return hasOversizeLine || tail.length > MAX_TERMINAL_PROGRESS_TAIL_LINES;
+}
+
+/** 消息数组是否包含可瘦身的终态超长 `progress.tail`（供历史快照一次性后台压缩调度）。 */
+export function hasSlimmableTerminalProgressTail(messages: readonly UnifiedMessage[]): boolean {
+  for (const msg of messages) {
+    if (isSlimmableTerminalProgressTail(msg)) return true;
+  }
+  return false;
+}
+
+/**
+ * 瘦身终态任务卡中膨胀的 `progress.tail`：
+ * 过滤非字符串元素、至多保留最近 40 行、每行尾保 ≤300 字符并 `detachDisplayText` 断开 V8 SlicedString 父串引用、
+ * 合并相邻重复行；原数组与原消息对象均不就地修改。
+ */
+export function slimTerminalProgressTails(messages: UnifiedMessage[]): OffloadTranscriptResult {
+  if (!hasSlimmableTerminalProgressTail(messages)) {
+    return { messages, replacements: new Map(), offloadedCards: 0, offloadedBytes: 0 };
+  }
+  const replacements = new Map<UnifiedMessage, UnifiedMessage>();
+  let offloadedCards = 0;
+  let offloadedBytes = 0;
+  let out: UnifiedMessage[] | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (!isSlimmableTerminalProgressTail(msg)) continue;
+    const progress = msg.content?.progress;
+    const rawTail = progress?.tail;
+    if (!progress || !rawTail?.length) continue;
+    const { tail, savedBytes } = slimTerminalTailLines(rawTail);
+    const slim: ToolCallMsg = {
+      ...msg,
+      content: {
+        ...msg.content,
+        progress: { ...progress, tail },
+      },
+    };
+    out ??= messages.slice();
+    out[i] = slim;
+    replacements.set(msg, slim);
+    offloadedCards += 1;
+    offloadedBytes += savedBytes;
+  }
+  return { messages: out ?? messages, replacements, offloadedCards, offloadedBytes };
+}
+
+/** 串联执行终态大 `diff`/`text`/`patch`/`input`/`taskPrompt`、用户大 `selections` 外置与膨胀 `progress.tail` 瘦身，并合并进前置映射。 */
 export async function offloadTerminalToolBlobsAndMerge(
   messagesDir: string,
   sessionId: string,
@@ -777,7 +874,9 @@ export async function offloadTerminalToolBlobsAndMerge(
   const blobsOffloaded = await offloadTerminalToolBlobs(messagesDir, sessionId, prior.messages);
   const merged = mergeOffloadResults(prior, blobsOffloaded);
   const extOffloaded = await offloadExtendedMessageBlobs(messagesDir, sessionId, merged.messages);
-  return mergeOffloadResults(merged, extOffloaded);
+  const afterExt = mergeOffloadResults(merged, extOffloaded);
+  const tailSlimmed = slimTerminalProgressTails(afterExt.messages);
+  return mergeOffloadResults(afterExt, tailSlimmed);
 }
 
 /**
@@ -795,7 +894,8 @@ export function projectMessagesForDesktop(
     const offloadTx = isOffloadableToolCall(msg, minBytes);
     const offloadDiff = isOffloadableToolDiff(msg, blobMinBytes);
     const offloadText = isOffloadableToolText(msg, blobMinBytes);
-    if (!offloadTx && !offloadDiff && !offloadText) continue;
+    const slimTail = isSlimmableTerminalProgressTail(msg, blobMinBytes);
+    if (!offloadTx && !offloadDiff && !offloadText && !slimTail) continue;
 
     let nextContent: ToolCallContent = msg.content ?? {};
     if (offloadTx) {
@@ -807,6 +907,13 @@ export function projectMessagesForDesktop(
           progress: slimProgressWithRef(progress, INLINE_DEFERRED_TRANSCRIPT_REF, transcript.length),
         };
       }
+    }
+    if (slimTail && nextContent.progress?.tail?.length) {
+      const { tail } = slimTerminalTailLines(nextContent.progress.tail, false);
+      nextContent = {
+        ...nextContent,
+        progress: { ...nextContent.progress, tail },
+      };
     }
     if (offloadDiff && msg.content?.diff) {
       const stats =

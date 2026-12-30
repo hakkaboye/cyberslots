@@ -566,4 +566,26 @@ describe('ClaudeSubagents output polling & fallback isolation', () => {
       expect(closed?.content?.text).toContain('FINAL_EOF_RECOVERED');
     });
   });
+
+  it('无换行超长流式 delta 不会把 card.tail 单行撑到 8KB（按 SUBAGENT_TAIL_LINE_MAX=300 保尾截断，fallbackChunks 零截断）', () => {
+    const { subagents } = setup({ supportsForwardSubagentText: true });
+    const card = subagents.subagentCard('tu-long-tail');
+    const longSingleLine = `${'A'.repeat(10_000)}中文尾段🚀END`;
+    subagents.pushSubagentLine('tu-long-tail', longSingleLine, false, 'text');
+    expect(card.tail).toHaveLength(1);
+    expect(card.tail[0]!.length).toBeLessThanOrEqual(300);
+    expect(card.tail[0]!.endsWith('中文尾段🚀END')).toBe(true);
+    expect(card.tail[0]).not.toContain('\uFFFD');
+    // 数据层完整回退正文严禁截断（契约 154）
+    expect(card.fallbackChunks.join('')).toBe(longSingleLine);
+
+    // tool 分支同样保尾截断：两条前 300 字相同、尾部不同的长行不得被去重吞并
+    const prefix = 'T'.repeat(400);
+    subagents.pushSubagentLine('tu-long-tail', `${prefix}-step-1`, false, 'tool');
+    subagents.pushSubagentLine('tu-long-tail', `${prefix}-step-2`, false, 'tool');
+    expect(card.tail).toHaveLength(3);
+    expect(card.tail[1]!.length).toBeLessThanOrEqual(300);
+    expect(card.tail[1]!.endsWith('-step-1')).toBe(true);
+    expect(card.tail[2]!.endsWith('-step-2')).toBe(true);
+  });
 });

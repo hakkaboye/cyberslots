@@ -41,6 +41,8 @@ import type { WebPushService } from './webPushService';
 import { planRemoteAttachments, saveRemoteAttachments, type AttachmentIngestLimits } from './attachmentStore';
 import { resolveSessionReadFs } from './remoteFs';
 import { toRemoteMessageBody } from './settingsProjection';
+import { defaultColdReadScheduler } from './coldReadScheduler';
+import { readMessageStampForRemote } from './sessionRuntimeMirror';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
 import { REMOTE_TERMINAL_PREFIX } from '../terminal/terminalAgentTypes';
@@ -293,6 +295,32 @@ export interface RpcDeps {
 /** 消息投影语言：选区/批注标记按桌面设置语言复原字面量（发送时即以此语言烘焙）。 */
 export function msgLang(deps: RpcDeps): 'zh' | 'en' {
   return deps.settings.get().language === 'en' ? 'en' : 'zh';
+}
+
+/** 异步非驻留冷读会话完整消息（受 `defaultColdReadScheduler` 双优先级并发调度保护）。 */
+export async function readMessagesForRemote(
+  sessions: RpcDeps['sessions'],
+  sessionId: string,
+  priority: 'foreground' | 'background' = 'foreground',
+  signal?: AbortSignal,
+): Promise<{ messages: UnifiedMessage[]; degraded: boolean }> {
+  if (typeof sessions.readMessagesColdAsync === 'function') {
+    const res = await defaultColdReadScheduler.schedule(
+      priority,
+      () => sessions.readMessagesColdAsync!(sessionId),
+      { signal },
+    );
+    return { messages: res.messages, degraded: Boolean(res.degraded) };
+  }
+  return { messages: sessions.getMessages(sessionId), degraded: false };
+}
+
+/** 异步读取会话消息版本戳（用于冷读前后防跨拍错位对账）。 */
+export async function readStampAsyncForRemote(sessions: RpcDeps['sessions'], meta: SessionMeta): Promise<string> {
+  if (typeof sessions.readMessagesStampAsync === 'function') {
+    return (await sessions.readMessagesStampAsync(meta.id)) ?? `${meta.updatedAt}`;
+  }
+  return readMessageStampForRemote(sessions, meta.id) ?? `${meta.updatedAt}`;
 }
 
 /** 按 id 取单条 tool_call / user 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。

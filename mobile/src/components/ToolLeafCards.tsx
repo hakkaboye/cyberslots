@@ -6,7 +6,7 @@ import { fmtDurationShort } from '@shared/format';
 import { deriveMonitorCardViewModel } from '@shared/monitorCardViewModel';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { EDIT_VERB_PREFIX_RE } from '@shared/subagentEditExtract';
-import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
+import { assertNever, toolPresentationOf, unwrapReadTitle } from '@shared/toolPresentation';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { useT } from '../i18n';
 import { copyText } from '../services/clipboard';
@@ -319,7 +319,7 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const open = userOpen ?? fold.cardOpen;
   const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
-  const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(EDIT_VERB_PREFIX_RE, '')).trim();
+  const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? unwrapReadTitle(msg.title.replace(EDIT_VERB_PREFIX_RE, ''))).trim();
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
   const { body, loading, ensure } = useMessageBody(msg);
   const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail: bodyHasDetail } = resolveEditCardBody(msg, body, active);

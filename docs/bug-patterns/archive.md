@@ -1,6 +1,6 @@
 # Bug Pattern Registry（历史归档）
 
-> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 142 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
+> 本文件存放已由门禁/单测稳定覆盖或 90 天未复发的历史避坑模式（共 148 条）；默认不加载，需要历史追溯时按关键词 grep 检索。
 > 活跃模式见 [index.md](index.md)；维护规则见 [README.md](README.md)。
 > 单文件预算 ≤ 256 KB（超限后按年切分 `archive-YYYY.md`）。
 
@@ -152,3 +152,10 @@
 | BP-PROC-020 | 测试夹具用公网风格 IP/示例密钥/真实路径，命中 repo-pii-guard 即 CI 红 | 3 | process | 夹具一律用保留占位：TEST-NET 203.0.113.x / example.com / [redacted-placeholder] / <user> | 2026-12-28 | 原状态：✅ repo-pii-guard 零新增基线；最后出现 2026-12-16；为守活跃表 ≤30 迁入归档 |
 | BP-SESSION-002 | evict 写失败仍在 finally 清空消息数组，退出即丢未落盘消息 | 1 | session | 仅持久化全成功后清内存，失败保留并归还 states；flushAll 按 rev 排空所有写链换代再抛错 | 2026-12-28 | 原状态：✅ 契约 862 + 单测锚点（`messageStore.test.ts`）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |
 | BP-ENG-049 | 流式重连迟到快照按内容指纹去重：误吞新 step 回答又放行旧基线二次重放 | 1 | engine | 迟到帧只按身份水位判新旧（revision 单调不减 → seq 全序 → turn/step → 同 attempt 文本兜底）；正文后思考暂存待正文后置冲刷 | 2026-12-28 | 原状态：✅ 单测锚点（`DshAdapter.liveText.test.ts` / `dshSubagentRuntime.test.ts` / `protocol.wire.test.ts`）；最后出现 2026-12-21；为守活跃表 ≤30 迁入归档 |
+| BP-UI-030 | Markdown 选区行号失败回退 L1，且去重漏比正文静默吞选区 | 1 | ui | AST source position 映射真实行号，缺失不伪造；代码选区去重纳入正文快照 | 2026-12-29 | 原状态：✅ 单测锚点（`FilePreviewPanels.selection.test.tsx` / `mdPlugins.test.ts`）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-SESSION-004 | 并发淘汰间复活再淘汰，旧收尾按引用清态致快照覆写 [] | 1 | session | SessionState 单调 evictGen 传入收尾，不符只返状态不清表/数组；净淘汰核 activeWrites=0 | 2026-12-29 | 原状态：✅ 单测锚点（`messageStoreColdRead.test.ts` evictGen 门控用例）；最后出现 2026-12-28；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-050 | shell 拼接截断含空格路径/参数 | 2 | engine | 最终 spawn 边界转义清 args；%* shim 二次展开 | 2026-12-29 | 原状态：✅ 契约 408/652 + 单测；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-051 | 终端增量投影按静态字符串处理，丢字/吞输出/跨代串数据 | 2 | engine | 独立 ANSI 状态机 + incarnation/entrySeq 游标 + 当前 proc/owner 原子收口 | 2026-12-29 | 原状态：✅ 契约 865 + 单测/真实 PTY（`terminalText.test.ts` 等）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-BROWSER-018 | 白帧/冻结旧帧/截断签名被当正常截图证据 | 1 | browser | 二次仍 blank/stale 必 fail-closed，重拍走真实 invalidate；视觉签名只取视口可见直接文本节点，截断标 skipped | 2026-12-29 | 原状态：✅ 契约 867 + 单测锚点（screenshotTool / screenshotProvenance / pageEnvironment.visualSignature）；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-052 | 后台账本 pending 永久卡死与未登记任务假计数、无标题公告 | 1 | engine | TTL 早醒重排最近 deadline；keyed 结算必传 key 禁匿名补偿，清 alive 迁墓碑 | 2026-12-29 | 原状态：✅ 单测锚点（`backgroundLedger.test.ts` 等）+ 契约 654；最后出现 2026-12-22；为守活跃表 ≤30 迁入归档 |
+| BP-ENG-055 | 异步链路嵌同步探测，配置页冻结主进程 | 1 | engine | 命令解析与版本门一并异步化；用禁 spawnSync 回归守住计划与快照 | 2026-12-29 | 原状态：✅ 契约 860 + 单测回归；最后出现 2026-12-23；为守活跃表 ≤30 迁入归档 |

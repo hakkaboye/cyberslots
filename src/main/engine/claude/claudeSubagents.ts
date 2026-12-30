@@ -4,7 +4,7 @@
  */
 
 import type { SubagentProgressEvent, ToolCallContent, UsageInfo } from '@shared/types';
-import { appendBoundedTailWindow, cutDetachedText, detachDisplayText } from '@shared/text';
+import { appendBoundedTailWindow, cutDetachedText, cutTail, detachDisplayText } from '@shared/text';
 
 import { log } from '../../log/logger';
 import { BackgroundLedger, type BackgroundStatusSnapshot } from '../backgroundLedger';
@@ -26,6 +26,7 @@ import {
   SUBAGENT_EVENTS_MAX,
   SUBAGENT_PROGRESS_LINE_TAIL,
   SUBAGENT_TAIL_EMIT,
+  SUBAGENT_TAIL_LINE_MAX,
   SUBAGENT_TAIL_MAX,
   toSubagentMeta,
 } from './claudeWire';
@@ -559,7 +560,7 @@ export class ClaudeSubagents {
     }
     let line: string;
     if (source === 'tool') {
-      line = cutDetachedText(text, SUBAGENT_PROGRESS_LINE_TAIL);
+      line = detachDisplayText(cutTail(text, SUBAGENT_TAIL_LINE_MAX));
       if (!line) return;
     } else {
       if (source === 'text') {
@@ -575,7 +576,7 @@ export class ClaudeSubagents {
         line = lastLine(card.thinkBuf);
       }
       if (!line) return;
-      line = detachDisplayText(line);
+      line = detachDisplayText(cutTail(line, SUBAGENT_TAIL_LINE_MAX));
     }
     if (card.tail[card.tail.length - 1] !== line) {
       card.tail.push(line);

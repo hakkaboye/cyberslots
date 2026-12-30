@@ -38,7 +38,6 @@ import { sliceRecentTurns } from '@shared/turnSlice';
 import type { ChatSelection, EngineEvent, SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import { PerfBudgetViolationError } from '@shared/channelPerfPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
-import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { perfNow } from '@shared/perfWindow';
 
 import { log } from '../log/logger';
@@ -69,7 +68,8 @@ import {
 import {
   buildSnapshotLogPayload,
   maybeFlushResidentStatsLog,
-  recordColdLoadAndWarn,
+  noteStoreColdLoad,
+  readLatestMtimeMsAsync,
   selectDirtyReclaimCandidates,
   type ResidentStatsWindow,
 } from './messageStoreStats';
@@ -109,6 +109,7 @@ import {
   copyTranscriptSidecars,
   hasOffloadableToolBlobs,
   hasOffloadableTranscript,
+  hasSlimmableTerminalProgressTail,
   hydrateMessagesTranscriptsAsync,
   guardUnoffloadedLargeFields,
   hydrateMessagesTranscriptsSync,
@@ -376,19 +377,13 @@ export class MessageStore {
 
   /** 会话消息（异步冷加载，避免主进程主线程在首次读大快照时同步阻塞磁盘 IO）。 */
   async getAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const cold = this.isColdLoad(sessionId);
-    const startedAt = perfNow();
     const state = await this.stateAsync(sessionId);
-    if (cold) this.noteColdLoad(sessionId, startedAt, state);
     return state.messages.slice();
   }
 
   /** 桌面渲染层水合专用读取：异步冷加载 + 终态大转录按需剥离（首次打开未瘦身旧会话同样秒传）。 */
   async getForDesktopAsync(sessionId: string): Promise<UnifiedMessage[]> {
-    const cold = this.isColdLoad(sessionId);
-    const startedAt = perfNow();
     const st = await this.stateAsync(sessionId);
-    if (cold) this.noteColdLoad(sessionId, startedAt, st);
     return projectMessagesForDesktop(st.messages);
   }
 
@@ -584,6 +579,15 @@ export class MessageStore {
     }
   }
 
+  private toResidentColdRead(st: SessionState): ColdReadMessagesResult {
+    return {
+      messages: st.messages.slice(),
+      stamp: `r${st.rev}`,
+      resident: true,
+      ...(st.degraded ? { degraded: true } : {}),
+    };
+  }
+
   /**
    * 共享只读非驻留冷读核：绝不写入 `this.states`！
    * 四态分派（resident / pendingEvict / loadingStates / cold），并发期间复核 deleteGen / stateGen / pendingEvictRev / 磁盘戳。
@@ -597,9 +601,7 @@ export class MessageStore {
       const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
 
       const resident = this.states.get(sessionId);
-      if (resident) {
-        return { messages: resident.messages.slice(), stamp: `r${resident.rev}`, resident: true };
-      }
+      if (resident) return this.toResidentColdRead(resident);
       const pending = this.pendingEvict.get(sessionId);
       if (pending) {
         await pending.chain.catch(() => undefined);
@@ -612,7 +614,7 @@ export class MessageStore {
           return { messages: [], stamp: '0', resident: false };
         }
         if (this.states.get(sessionId) !== st) continue;
-        return { messages: st.messages.slice(), stamp: `r${st.rev}`, resident: true };
+        return this.toResidentColdRead(st);
       }
 
       const cold = await recoverSnapshotAndJournalAsync({
@@ -626,9 +628,7 @@ export class MessageStore {
         return { messages: [], stamp: '0', resident: false };
       }
       const lateResident = this.states.get(sessionId);
-      if (lateResident) {
-        return { messages: lateResident.messages.slice(), stamp: `r${lateResident.rev}`, resident: true };
-      }
+      if (lateResident) return this.toResidentColdRead(lateResident);
       if (
         this.pendingEvict.has(sessionId) ||
         this.loadingStates.has(sessionId) ||
@@ -661,9 +661,7 @@ export class MessageStore {
     }
 
     const fallbackResident = this.states.get(sessionId);
-    if (fallbackResident) {
-      return { messages: fallbackResident.messages.slice(), stamp: `r${fallbackResident.rev}`, resident: true };
-    }
+    if (fallbackResident) return this.toResidentColdRead(fallbackResident);
     return { messages: [], stamp: '0', resident: false, degraded: true };
   }
 
@@ -836,9 +834,9 @@ export class MessageStore {
     return this.state(sessionId).lastMutatedAt;
   }
 
-  /** **不触发加载**的墙钟读取（未驻留返回 undefined；调用方改用磁盘 mtime）。 */
+  /** **不触发加载**的墙钟读取（含在途 pendingEvict 防淘汰窗口误跳过；未驻留返回 undefined，调用方改用磁盘 mtime）。 */
   mutatedAtOfIfResident(sessionId: string): number | undefined {
-    return this.states.get(sessionId)?.lastMutatedAt;
+    return (this.states.get(sessionId) ?? this.pendingEvict.get(sessionId))?.lastMutatedAt;
   }
 
   /** 内容戳 —— **跨驻留态统一**的缓存/对账键：
@@ -885,6 +883,11 @@ export class MessageStore {
       this.statSnapshotSync(this.snapshotFile(sessionId)),
       this.statSnapshotSync(this.journalFile(sessionId)),
     );
+  }
+
+  /** 异步返回快照与非空 journal 的最新磁盘 mtime（与 `diskLatestMtimeMs` 同口径，零同步 fs、零驻留加载）。 */
+  diskLatestMtimeMsAsync(sessionId: string): Promise<number | undefined> {
+    return readLatestMtimeMsAsync(this.snapshotFile(sessionId), this.journalFile(sessionId));
   }
 
   /** 轻量对账摘要（count:lastId:totalChars[:mN]）：驻留期走 O(1) 累加器，与 @shared/messageOps 唯一同源。 */
@@ -1537,21 +1540,21 @@ export class MessageStore {
     }
   }
 
-  private isColdLoad(sessionId: string): boolean {
-    return !this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId);
-  }
-
-  private noteColdLoad(sessionId: string, startedAt: number, state: SessionState): void {
-    if (!perfLoggingEnabled()) return;
-    const now = perfNow();
-    recordColdLoadAndWarn(this.statsWin, {
+  private noteColdLoad(
+    sessionId: string,
+    startedAt: number,
+    state: SessionState,
+    opts?: { sync?: boolean },
+  ): void {
+    noteStoreColdLoad(this.statsWin, {
       sessionId,
-      ms: Math.max(0, now - startedAt),
-      bytes: Math.max(0, state.bytes),
-      now,
-      sidecarOffloaded: state.messages.some(
-        (message) => message.kind === 'tool_call' && isSafeSidecarRef(message.content?.progress?.transcriptRef),
-      ),
+      startedAt,
+      bytes: state.bytes,
+      degraded: state.degraded,
+      messages: state.messages,
+      isSidecarOffloaded: (message) =>
+        message.kind === 'tool_call' && isSafeSidecarRef(message.content?.progress?.transcriptRef),
+      sync: opts?.sync,
     });
   }
 
@@ -1574,7 +1577,9 @@ export class MessageStore {
       this.bumpStateGen(sessionId);
       return reviving;
     }
+    const startedAt = perfNow();
     const st = this.load(sessionId);
+    this.noteColdLoad(sessionId, startedAt, st, { sync: true });
     st.lastUsedAt = Date.now();
     this.pendingGenPrune.delete(sessionId);
     this.states.set(sessionId, st);
@@ -1618,6 +1623,7 @@ export class MessageStore {
     }
     const existingLoad = this.loadingStates.get(sessionId);
     if (existingLoad) return existingLoad;
+    const startedAt = perfNow();
     const delGenAtStart = this.deleteGen.get(sessionId) ?? 0;
     const stateGenAtStart = this.stateGen.get(sessionId) ?? 0;
     const p = this.readRawFilesAsync(sessionId)
@@ -1646,6 +1652,7 @@ export class MessageStore {
           return attempt < 4 ? this.stateAsync(sessionId, attempt + 1) : this.state(sessionId);
         }
         const loaded = this.stateFromRecovery(sessionId, rec, rec.snapMtimeMs);
+        this.noteColdLoad(sessionId, startedAt, loaded);
         loaded.lastUsedAt = Date.now();
         this.pendingGenPrune.delete(sessionId);
         this.states.set(sessionId, loaded);
@@ -2037,7 +2044,11 @@ export class MessageStore {
   }
 
   private hasPendingSidecarOffload(messages: readonly UnifiedMessage[]): boolean {
-    return hasOffloadableTranscript(messages) || hasOffloadableToolBlobs(messages);
+    return (
+      hasOffloadableTranscript(messages) ||
+      hasOffloadableToolBlobs(messages) ||
+      hasSlimmableTerminalProgressTail(messages)
+    );
   }
 
   /** 存量旧快照含终态大转录或大 diff/text 时，延迟 100ms 经串行队列触发一次性后台外置压缩，避免下次再整包读数十 MB。 */

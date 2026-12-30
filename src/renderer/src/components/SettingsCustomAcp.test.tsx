@@ -873,4 +873,109 @@ describe('SettingsCustomAcp 自动发现、一键添加与文件浏览', () => {
     expect(quickAddBtn.className).toContain('disabled:cursor-not-allowed');
     expect(quickAddBtn.className).toContain('disabled:opacity-45');
   });
+
+  it('常用预设在自动发现与一键添加中使用内置品牌图标，且已有字母徽章预设可一键切回内置图标', async () => {
+    const grokProfile = {
+      id: 'grok',
+      label: 'Grok Build',
+      enabled: true,
+      command: '/usr/local/bin/grok',
+      args: ['agent', 'stdio'],
+      envMeta: [],
+      icon: { kind: 'monogram' as const, text: 'GB', colorToken: 'slate' as const },
+      configRevision: 1,
+      status: 'unverified' as const,
+    };
+    const customAcpUpsert = vi.fn().mockResolvedValue({ ...emptySnap, profiles: [grokProfile] });
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: {
+        customAcpList: vi.fn().mockResolvedValue({ ...emptySnap, profiles: [grokProfile] }),
+        customAcpDiscover: vi.fn().mockResolvedValue({
+          scannedAt: Date.now(),
+          items: [{
+            id: 'codebuddy',
+            label: 'CodeBuddy Code',
+            kind: 'popular',
+            commandName: 'codebuddy',
+            commandPath: '/usr/local/bin/codebuddy',
+            args: ['--acp'],
+            colorToken: 'blue',
+            runnable: true,
+            alreadyAdded: false,
+          }],
+        }),
+        customAcpUpsert,
+        customAcpProbe: vi.fn().mockResolvedValue({
+          profileId: 'codebuddy',
+          mode: 'handshake',
+          status: 'initialized',
+          checkedAt: Date.now(),
+        }),
+      },
+    });
+    useCustomAcpStore.setState({
+      snapshot: {
+        ...emptySnap,
+        profiles: [grokProfile],
+      },
+      loaded: true,
+      discoverScannedAt: null,
+      discovered: [],
+    });
+
+    await act(async () => {
+      root.render(<SettingsCustomAcp />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 发现列表的 CodeBuddy Code 渲染 SVG 品牌图标而非字母徽章 span
+    const codebuddyRow = [...container.querySelectorAll('div')].find(
+      (d) => d.textContent?.includes('CodeBuddy Code') && d.textContent?.includes('/usr/local/bin/codebuddy'),
+    );
+    expect(codebuddyRow?.querySelector('svg[viewBox="0 0 21 21"]')).toBeTruthy();
+
+    // 一键添加写入 kind: 'preset'（同时保留 text 兼容旧版降级）
+    const quickAdd = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '一键添加')!;
+    await act(async () => {
+      quickAdd.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(customAcpUpsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'codebuddy',
+        icon: { kind: 'preset', presetId: 'codebuddy', text: 'CC', colorToken: 'blue' },
+      }),
+    );
+
+    // 已有 monogram 的 Grok Build 打开编辑后可一键切回「内置品牌图标」
+    const editBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '编辑')!;
+    await act(async () => {
+      editBtn.click();
+    });
+    const presetModeBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '内置品牌图标')!;
+    expect(presetModeBtn).toBeDefined();
+    await act(async () => {
+      presetModeBtn.click();
+    });
+    const saveBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存')!;
+    await act(async () => {
+      saveBtn.click();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(customAcpUpsert).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: 'grok',
+        icon: { kind: 'preset', presetId: 'grok', text: 'GB', colorToken: 'slate' },
+      }),
+    );
+  });
 });

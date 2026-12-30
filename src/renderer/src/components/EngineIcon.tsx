@@ -14,6 +14,7 @@ import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
 import type { CustomAcpProfileIcon, CustomAcpColorToken } from '@shared/customAcp';
+import { getCustomAcpPresetGlyph, type CustomAcpPresetGlyph } from '@shared/customAcpGlyphs';
 import { isCustomAcpEngine } from '@shared/engines';
 import {
   ACP_FALLBACK_GLYPH_PATH,
@@ -87,6 +88,56 @@ const CUSTOM_ACP_TOKEN_CLASSES: Record<CustomAcpColorToken, string> = {
   orange: 'bg-orange-500/15 text-orange-700 dark:text-orange-300',
 };
 
+function renderCustomAcpPresetGlyph(glyph: CustomAcpPresetGlyph, size: number, className?: string): JSX.Element {
+  const parts = glyph.viewBox.trim().split(/\s+/).map(Number);
+  const cx = parts.length === 4 ? parts[0]! + parts[2]! / 2 : 0;
+  const cy = parts.length === 4 ? parts[1]! + parts[3]! / 2 : 0;
+  const transform =
+    glyph.scale !== 1 && Number.isFinite(cx) && Number.isFinite(cy)
+      ? `translate(${cx} ${cy}) scale(${glyph.scale}) translate(${-cx} ${-cy})`
+      : undefined;
+  const content = glyph.shapes.map((shape, index) => {
+    if (shape.kind === 'path') {
+      return (
+        <path
+          key={index}
+          d={shape.d}
+          fillRule={shape.fillRule}
+          clipRule={shape.clipRule}
+          fillOpacity={shape.fillOpacity}
+        />
+      );
+    }
+    if (shape.kind === 'rect') {
+      return (
+        <rect
+          key={index}
+          x={shape.x}
+          y={shape.y}
+          width={shape.width}
+          height={shape.height}
+          rx={shape.rx}
+          stroke={shape.stroke}
+          strokeWidth={shape.strokeWidth}
+        />
+      );
+    }
+    return <circle key={index} cx={shape.cx} cy={shape.cy} r={shape.r} />;
+  });
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={glyph.viewBox}
+      fill="currentColor"
+      aria-hidden="true"
+      className={className}
+    >
+      {transform ? <g transform={transform}>{content}</g> : content}
+    </svg>
+  );
+}
+
 export function EngineIcon({
   engine,
   size = 14,
@@ -101,6 +152,12 @@ export function EngineIcon({
   const gradId = useId();
   // 退役 id 展示层归一：滚动升级时可能收到旧宿主发来的 `omp-rpc`，不归一会画不出字形。
   const id = coerceEngineId(engine);
+  if (isCustomAcpEngine(id) && customIcon?.kind === 'preset') {
+    const presetGlyph = getCustomAcpPresetGlyph(customIcon.presetId);
+    if (presetGlyph) {
+      return renderCustomAcpPresetGlyph(presetGlyph, size, className);
+    }
+  }
   if (isCustomAcpEngine(id) && customIcon?.kind === 'monogram' && customIcon.text) {
     const token = customIcon.colorToken ?? 'slate';
     const fontSize = Math.max(8, Math.round(size * (customIcon.text.length > 1 ? 0.56 : 0.68)));

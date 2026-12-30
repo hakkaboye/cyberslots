@@ -924,4 +924,99 @@ describe('rpcHandler race M3 endpoints', () => {
       process.off('unhandledRejection', onRejection);
     }
   });
+
+  it('race.create 按工作流模式校验 maxRepairRounds：plan_only 放行 0 并归一为 0，有修复回环模式仍拒 0', async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const createDeps = {
+      sessions: {
+        list: () => [{ id: 'host-1', cwd: '/repo/p', engine: 'codex', title: 'host', createdAt: 1, updatedAt: 1 }],
+        metaOf: (id: string) =>
+          id === 'host-1' ? { id: 'host-1', cwd: '/repo/p', engine: 'codex', title: 'host', createdAt: 1, updatedAt: 1 } : undefined,
+        hasSession: (id: string) => id === 'host-1',
+        isArchived: () => false,
+        getMessages: () => [],
+      },
+      settings: {
+        get: () => ({
+          language: 'zh',
+          race: { enableRacerC: false, defaultPreJudgeMode: 'off', defaultMaxRepairRounds: 5, roles: ROLES },
+        }),
+      },
+      race: {
+        create: (req: Record<string, unknown>) => {
+          created.push(req);
+          return {
+            id: `race-${created.length}`,
+            mode: req.mode,
+            prompt: req.prompt,
+            cwd: '/repo/p',
+            roles: ROLES,
+            stage: 'planning',
+            sessions: {},
+            finalPlanVersion: 1,
+            annotations: [],
+            repairRound: 0,
+            maxRepairRounds: req.maxRepairRounds,
+            createdAt: 1,
+            updatedAt: 1,
+          };
+        },
+        list: () => [],
+      },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const handler = new RpcHandler(createDeps);
+
+    // plan_only：手机端 RaceFireSheet 发 maxRepairRounds: 0，以及缺省 / 正整数均归一为 0
+    await handler.handle(
+      'race.create',
+      { parentSessionId: 'host-1', prompt: '审核方案', mode: 'plan_only', maxRepairRounds: 0, roles: ROLES },
+      RPC_CTX,
+    );
+    expect(created.at(-1)?.mode).toBe('plan_only');
+    expect(created.at(-1)?.maxRepairRounds).toBe(0);
+
+    await handler.handle(
+      'race.create',
+      { parentSessionId: 'host-1', prompt: '审核方案', mode: 'plan_only', roles: ROLES },
+      RPC_CTX,
+    );
+    expect(created.at(-1)?.maxRepairRounds).toBe(0);
+
+    await handler.handle(
+      'race.create',
+      { parentSessionId: 'host-1', prompt: '审核方案', mode: 'plan_only', maxRepairRounds: 5, roles: ROLES },
+      RPC_CTX,
+    );
+    expect(created.at(-1)?.maxRepairRounds).toBe(0);
+
+    // plan_only 非法值仍拒绝
+    for (const bad of [-1, 1.5, 21, '0', null]) {
+      await expect(
+        handler.handle(
+          'race.create',
+          { parentSessionId: 'host-1', prompt: '审核方案', mode: 'plan_only', maxRepairRounds: bad, roles: ROLES },
+          RPC_CTX,
+        ),
+      ).rejects.toMatchObject({ code: -32602, message: 'invalid_params: maxRepairRounds' });
+    }
+
+    // 有修复回环的 3 档模式：0 仍被拒绝，合法值透传
+    for (const mode of ['full', 'build_audit', 'audit_repair'] as const) {
+      await expect(
+        handler.handle(
+          'race.create',
+          { parentSessionId: 'host-1', prompt: '执行任务', mode, maxRepairRounds: 0, roles: ROLES },
+          RPC_CTX,
+        ),
+      ).rejects.toMatchObject({ code: -32602, message: 'invalid_params: maxRepairRounds' });
+
+      await handler.handle(
+        'race.create',
+        { parentSessionId: 'host-1', prompt: '执行任务', mode, maxRepairRounds: 4, roles: ROLES },
+        RPC_CTX,
+      );
+      expect(created.at(-1)?.mode).toBe(mode);
+      expect(created.at(-1)?.maxRepairRounds).toBe(4);
+    }
+  });
 });

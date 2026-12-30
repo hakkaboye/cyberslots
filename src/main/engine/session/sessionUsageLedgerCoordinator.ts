@@ -70,6 +70,7 @@ export interface UsageLedgerHost {
     readMessagesColdAsync?: MessageStore['readMessagesColdAsync'];
     readMessagesStampAsync?: MessageStore['readMessagesStampAsync'];
     diskLatestMtimeMs?: MessageStore['diskLatestMtimeMs'];
+    diskLatestMtimeMsAsync?: MessageStore['diskLatestMtimeMsAsync'];
     diskFullStamp?: MessageStore['diskFullStamp'];
     degradedOf?: MessageStore['degradedOf'];
   };
@@ -222,6 +223,8 @@ export class SessionUsageLedgerCoordinator {
   private readonly usageRowsInFlight = new Map<string, Promise<UsageRow[]>>();
   private readonly usageRowCacheGen = randomUUID();
   private readonly usageRowCache = new Map<string, UsageRowCacheEntry>();
+  private readonly dropGen = new Map<string, number>();
+  private clearGen = 0;
   private persistUsageCacheTimer: NodeJS.Timeout | null = null;
   private persistUsageCacheChain: Promise<void> = Promise.resolve();
   private warmupUsageRowCacheTimer: NodeJS.Timeout | null = null;
@@ -253,6 +256,7 @@ export class SessionUsageLedgerCoordinator {
   }
 
   dropCacheEntry(sessionId: string): void {
+    this.dropGen.set(sessionId, (this.dropGen.get(sessionId) ?? 0) + 1);
     this.usageRowCache.delete(sessionId);
     this.schedulePersistUsageRowCache();
   }
@@ -341,6 +345,21 @@ export class SessionUsageLedgerCoordinator {
     this.warmupUsageRowCacheTimer.unref?.();
   }
 
+  private matchesCacheKey(
+    hit: UsageRowCacheEntry,
+    fallbackModel: string | undefined,
+    fallbackEngine: LedgerEngineId | undefined,
+    sessionCreatedAt: number | undefined,
+    suppressQuestions: boolean,
+  ): boolean {
+    return (
+      hit.fallbackModel === fallbackModel &&
+      hit.fallbackEngine === fallbackEngine &&
+      hit.sessionCreatedAt === sessionCreatedAt &&
+      Boolean(hit.suppressQuestions) === suppressQuestions
+    );
+  }
+
   private isColdUsageHitFresh(
     hit: Pick<UsageRowCacheEntry, 'coldStamp' | 'diskStamp'>,
     fullStamp: string,
@@ -359,18 +378,25 @@ export class SessionUsageLedgerCoordinator {
     let loaded = 0;
     for (const s of targets) {
       const id = s.meta.id;
+      if (!this.host.sessions.has(id)) continue;
       const hit = this.usageRowCache.get(id);
+      const keyMatch =
+        hit !== undefined &&
+        this.matchesCacheKey(hit, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind === 'xagent');
       let stale = true;
       if (readStamp) {
         const fullStamp = await readStamp(id);
         if (fullStamp === undefined || fullStamp === '0') continue;
+        // await 期间会话若已被删除，严禁再调 usageRowsAsync 复活已清除的缓存条目。
+        if (!this.host.sessions.has(id)) continue;
+        const freshHit = this.usageRowCache.get(id);
+        const freshKeyMatch =
+          freshHit !== undefined &&
+          this.matchesCacheKey(freshHit, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind === 'xagent');
         const resident = this.host.messageStore.isResident(id);
         stale =
-          !hit ||
-          hit.fallbackModel !== s.meta.modelId ||
-          hit.fallbackEngine !== s.meta.engine ||
-          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
-          (resident ? !this.usageRowCacheFresh(id, hit) : !this.isColdUsageHitFresh(hit, fullStamp));
+          !freshKeyMatch ||
+          (resident ? !this.usageRowCacheFresh(id, freshHit) : !this.isColdUsageHitFresh(freshHit, fullStamp));
       } else {
         const f = this.host.messagesFile(id);
         let mtimeMs = 0;
@@ -380,10 +406,7 @@ export class SessionUsageLedgerCoordinator {
           continue;
         }
         stale =
-          !hit ||
-          hit.fallbackModel !== s.meta.modelId ||
-          hit.fallbackEngine !== s.meta.engine ||
-          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
+          !keyMatch ||
           (hit.resident === false ? hit.mtimeMs !== mtimeMs : hit.gen !== this.usageRowCacheGen);
       }
       if (stale) {
@@ -414,6 +437,8 @@ export class SessionUsageLedgerCoordinator {
 
   /** 应用退出（disposeAll，契约 448）：先销毁定时器再清空行级缓存。 */
   clearAll(): void {
+    this.clearGen += 1;
+    this.dropGen.clear();
     this.disposeTimers();
     this.usageRowCache.clear();
   }
@@ -452,10 +477,7 @@ export class SessionUsageLedgerCoordinator {
     if (
       hit &&
       this.usageRowCacheFresh(sessionId, hit) &&
-      hit.fallbackModel === fallbackModel &&
-      hit.fallbackEngine === fallbackEngine &&
-      hit.sessionCreatedAt === sessionCreatedAt &&
-      Boolean(hit.suppressQuestions) === suppressQuestions
+      this.matchesCacheKey(hit, fallbackModel, fallbackEngine, sessionCreatedAt, suppressQuestions)
     ) {
       return hit.rows;
     }
@@ -521,10 +543,7 @@ export class SessionUsageLedgerCoordinator {
     const hit = this.usageRowCache.get(sessionId);
     if (
       hit &&
-      hit.fallbackModel === fallbackModel &&
-      hit.fallbackEngine === fallbackEngine &&
-      hit.sessionCreatedAt === sessionCreatedAt &&
-      Boolean(hit.suppressQuestions) === suppressQuestions
+      this.matchesCacheKey(hit, fallbackModel, fallbackEngine, sessionCreatedAt, suppressQuestions)
     ) {
       const resident = this.host.messageStore.isResident(sessionId);
       if (resident && this.usageRowCacheFresh(sessionId, hit)) {
@@ -541,37 +560,51 @@ export class SessionUsageLedgerCoordinator {
     const inflightKey = `${sessionId}\0${fallbackModel ?? ''}\0${fallbackEngine ?? ''}\0${sessionCreatedAt ?? ''}\0${suppressQuestions ? 1 : 0}`;
     const existing = this.usageRowsInFlight.get(inflightKey);
     if (existing) return existing;
-    const holder: { p?: Promise<UsageRow[]> } = {};
-    const p = (async (): Promise<UsageRow[]> => {
-      try {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const cold = await readCold(sessionId);
-          let rows: UsageRow[] = [];
-          let unreportedTurns: UnreportedTurnMarker[] = [];
-          let extractFailed = false;
-          try {
-            const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
-            rows = extractUsageRows(
-              cold.messages,
-              fallbackModel,
-              0,
-              fallbackEngine,
-              createdAt,
-              suppressQuestions,
-            );
-            unreportedTurns = extractUnreportedTurns(cold.messages, fallbackEngine, createdAt);
-          } catch {
-            extractFailed = true;
-          }
-          const postStamp = readStamp ? await readStamp(sessionId) : this.host.messageStore.diskStamp(sessionId);
-          const nowResident = this.host.messageStore.isResident(sessionId);
-          const stillMatches = nowResident
-            ? cold.resident && postStamp === cold.stamp
-            : postStamp !== undefined && (cold.stamp === `c:${postStamp}|0` || cold.stamp === `c:${postStamp}`);
-          if ((cold.degraded || extractFailed || !stillMatches) && attempt < 2) continue;
-          if (cold.degraded || extractFailed || !stillMatches) {
+    const clearGenAtStart = this.clearGen;
+    const dropGenAtStart = this.dropGen.get(sessionId) ?? 0;
+    const p = Promise.resolve().then(async (): Promise<UsageRow[]> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const cold = await readCold(sessionId);
+        const coldDegraded =
+          cold.degraded === true ||
+          (cold.resident && this.host.messageStore.degradedOf?.(sessionId) === true);
+        if (coldDegraded) {
+          if (cold.resident || attempt >= 2) {
             throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
           }
+          continue;
+        }
+        let rows: UsageRow[] = [];
+        let unreportedTurns: UnreportedTurnMarker[] = [];
+        let extractFailed = false;
+        try {
+          const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
+          rows = extractUsageRows(
+            cold.messages,
+            fallbackModel,
+            0,
+            fallbackEngine,
+            createdAt,
+            suppressQuestions,
+          );
+          unreportedTurns = extractUnreportedTurns(cold.messages, fallbackEngine, createdAt);
+        } catch {
+          extractFailed = true;
+        }
+        const postStamp = readStamp ? await readStamp(sessionId) : this.host.messageStore.diskStamp(sessionId);
+        const nowResident = this.host.messageStore.isResident(sessionId);
+        const postDegraded = nowResident && this.host.messageStore.degradedOf?.(sessionId) === true;
+        const stillMatches = nowResident
+          ? cold.resident && postStamp === cold.stamp
+          : postStamp !== undefined && (cold.stamp === `c:${postStamp}|0` || cold.stamp === `c:${postStamp}`);
+        if ((postDegraded || extractFailed || !stillMatches) && attempt < 2) continue;
+        if (postDegraded || extractFailed || !stillMatches) {
+          throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
+        }
+        const invalidated =
+          this.clearGen !== clearGenAtStart ||
+          (this.dropGen.get(sessionId) ?? 0) !== dropGenAtStart;
+        if (!invalidated) {
           const hasJournal = Boolean(postStamp && postStamp.includes('|'));
           this.usageRowCache.set(sessionId, {
             mtimeMs: nowResident
@@ -593,17 +626,18 @@ export class SessionUsageLedgerCoordinator {
             ...(unreportedTurns.length > 0 ? { unreportedTurns } : {}),
           });
           this.schedulePersistUsageRowCache();
-          return rows;
         }
-        throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
-      } finally {
-        if (this.usageRowsInFlight.get(inflightKey) === holder.p) {
-          this.usageRowsInFlight.delete(inflightKey);
-        }
+        return rows;
       }
-    })();
-    holder.p = p;
+      throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
+    });
     this.usageRowsInFlight.set(inflightKey, p);
+    const cleanup = (): void => {
+      if (this.usageRowsInFlight.get(inflightKey) === p) {
+        this.usageRowsInFlight.delete(inflightKey);
+      }
+    };
+    void p.then(cleanup, cleanup);
     return p;
   }
 
@@ -636,61 +670,74 @@ export class SessionUsageLedgerCoordinator {
     }
   }
 
-  authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
-    const out: AuthoritativeRow[] = [];
-    const push = (r: {
+  private pushAuthoritativeRow(
+    out: AuthoritativeRow[],
+    r: {
       turnId?: number;
       input?: number;
       output?: number;
       cached?: number;
       calls?: number;
       contextUsed?: number;
-    }): void => {
-      out.push({
-        turnId: r.turnId,
-        input: r.input ?? 0,
-        output: r.output ?? 0,
-        cached: r.cached ?? 0,
-        calls: r.calls ?? 0,
-        contextUsed: r.contextUsed,
-      });
-    };
+    },
+  ): void {
+    out.push({
+      turnId: r.turnId,
+      input: r.input ?? 0,
+      output: r.output ?? 0,
+      cached: r.cached ?? 0,
+      calls: r.calls ?? 0,
+      contextUsed: r.contextUsed,
+    });
+  }
+
+  private needsLedgerRepair(engine: LedgerEngineId, rows: readonly UsageRow[]): boolean {
+    return (
+      Boolean(engine) &&
+      this.host.tagsUsageRepairedOnWrite(engine) &&
+      rows.some((r) => r.byModel?.length && !r.usageRepaired)
+    );
+  }
+
+  private applyLedgerRepairWithMessages(
+    sessionId: string,
+    messages: readonly UnifiedMessage[],
+    rows: readonly UsageRow[],
+  ): UsageRow[] {
+    const chain = [
+      ...baselineSnapshots(messages, this.host.sessions.get(sessionId)?.meta.createdAt),
+    ];
+    for (const r of rows) {
+      if (r.byModel?.length && !r.usageRepaired && r.turnId !== undefined) {
+        chain.push(cumulativeRowView(r.turnId, r.input, r.output, r.byModel));
+      }
+    }
+    if (!chain.length) return rows as UsageRow[];
+    return diffLedgerRows(rows, chain) as UsageRow[];
+  }
+
+  authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
+    const out: AuthoritativeRow[] = [];
     try {
       const meta = this.host.sessions.get(sessionId)?.meta;
-      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine, meta?.createdAt, meta?.derivedKind)) push(r);
+      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine, meta?.createdAt, meta?.derivedKind)) {
+        this.pushAuthoritativeRow(out, r);
+      }
     } catch {
       /* ignore */
     }
     for (const ledger of [this.host.usageRollbackLedger, this.host.usageLedger]) {
       for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
-        for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) push(r);
+        for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) this.pushAuthoritativeRow(out, r);
       }
     }
     return out;
   }
 
   repairLedgerRows(sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]): UsageRow[] {
-    if (
-      !engine ||
-      !this.host.tagsUsageRepairedOnWrite(engine) ||
-      !rows.some((r) => r.byModel?.length && !r.usageRepaired)
-    ) {
-      return rows as UsageRow[];
-    }
+    if (!this.needsLedgerRepair(engine, rows)) return rows as UsageRow[];
     try {
-      const chain = [
-        ...baselineSnapshots(
-          this.host.messageStore.get(sessionId),
-          this.host.sessions.get(sessionId)?.meta.createdAt,
-        ),
-      ];
-      for (const r of rows) {
-        if (r.byModel?.length && !r.usageRepaired && r.turnId !== undefined) {
-          chain.push(cumulativeRowView(r.turnId, r.input, r.output, r.byModel));
-        }
-      }
-      if (!chain.length) return rows as UsageRow[];
-      return diffLedgerRows(rows, chain) as UsageRow[];
+      return this.applyLedgerRepairWithMessages(sessionId, this.host.messageStore.get(sessionId), rows);
     } catch {
       return rows as UsageRow[];
     }
@@ -705,7 +752,6 @@ export class SessionUsageLedgerCoordinator {
       pricingTbl: pricingTable(),
     });
     const { startTs } = acc;
-
     for (const s of this.host.sessions.values()) {
       if (startTs > 0) {
         const cached = this.usageRowCache.get(s.meta.id);

@@ -14,6 +14,7 @@
 import { stat } from 'node:fs/promises';
 
 import { BoundedLruCache } from '@shared/boundedCache';
+import { isCustomAcpEngine } from '@shared/engines';
 import { perfNow } from '@shared/perfWindow';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import {
@@ -42,7 +43,7 @@ import {
   type UsageRow,
 } from '../../usage/usageLedger';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows } from '../engineHostBridges';
-import type { MessageStore } from '../messageStore';
+import type { ColdReadMessagesResult, MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 import {
   priceRowSegments,
@@ -115,6 +116,9 @@ export interface UsageAsyncHost {
 }
 
 export class SessionUsageAsyncCoordinator {
+  private readonly usageStatsInFlight = new Map<string, Promise<UsageStatsResult>>();
+  private readonly pricingTableIds = new WeakMap<PricingEntry[], number>();
+  private nextPricingTableId = 1;
   private readonly timingCache = new BoundedLruCache<string, TimingCacheEntry>({
     maxEntries: ASYNC_USAGE_CACHE_MAX,
     maxBytes: 1 * 1024 * 1024,
@@ -180,11 +184,11 @@ export class SessionUsageAsyncCoordinator {
     return { summary, ok, postStamp };
   }
 
-  private async repairLedgerRowsAsync(
+  async repairLedgerRowsAsync(
     sessionId: string,
     engine: LedgerEngineId,
     rows: readonly UsageRow[],
-    prefetchedMessages?: readonly UnifiedMessage[],
+    prefetchedMessagesOrMemo?: readonly UnifiedMessage[] | Map<string, Promise<ColdReadMessagesResult>>,
   ): Promise<UsageRow[]> {
     if (
       !engine ||
@@ -194,7 +198,30 @@ export class SessionUsageAsyncCoordinator {
       return rows as UsageRow[];
     }
     try {
-      const msgs = prefetchedMessages ?? (await this.host.messageStore.readMessagesColdAsync(sessionId)).messages;
+      let msgs: readonly UnifiedMessage[];
+      if (Array.isArray(prefetchedMessagesOrMemo)) {
+        msgs = prefetchedMessagesOrMemo;
+      } else if (prefetchedMessagesOrMemo instanceof Map) {
+        let p = prefetchedMessagesOrMemo.get(sessionId);
+        if (!p) {
+          p = this.host.messageStore.readMessagesColdAsync(sessionId);
+          prefetchedMessagesOrMemo.set(sessionId, p);
+        }
+        let cold: ColdReadMessagesResult;
+        try {
+          cold = await p;
+        } catch (err) {
+          if (prefetchedMessagesOrMemo.get(sessionId) === p) prefetchedMessagesOrMemo.delete(sessionId);
+          throw err;
+        }
+        if (cold.degraded && !cold.resident && cold.stamp === '0') {
+          if (prefetchedMessagesOrMemo.get(sessionId) === p) prefetchedMessagesOrMemo.delete(sessionId);
+          return rows as UsageRow[];
+        }
+        msgs = cold.messages;
+      } else {
+        msgs = (await this.host.messageStore.readMessagesColdAsync(sessionId)).messages;
+      }
       const chain = [
         ...baselineSnapshots(msgs, this.host.sessions.get(sessionId)?.meta.createdAt),
       ];
@@ -213,7 +240,7 @@ export class SessionUsageAsyncCoordinator {
   private async authoritativeRowsForAsync(
     sessionId: string,
     prefetchedLiveRows?: readonly UsageRow[],
-    prefetchedMessages?: readonly UnifiedMessage[],
+    prefetchedMessagesOrMemo?: readonly UnifiedMessage[] | Map<string, Promise<ColdReadMessagesResult>>,
   ): Promise<AuthoritativeRow[]> {
     const out: AuthoritativeRow[] = [];
     const push = (r: {
@@ -233,25 +260,26 @@ export class SessionUsageAsyncCoordinator {
         contextUsed: r.contextUsed,
       });
     };
-    try {
-      let liveRows = prefetchedLiveRows;
-      if (!liveRows) {
-        const meta = this.host.sessions.get(sessionId)?.meta;
-        liveRows = await this.host.usageLedgerCoordinator.usageRowsAsync(
+    const meta = this.host.sessions.get(sessionId)?.meta;
+    if (prefetchedLiveRows) {
+      for (const r of prefetchedLiveRows) push(r);
+    } else if (meta) {
+      try {
+        const liveRows = await this.host.usageLedgerCoordinator.usageRowsAsync(
           sessionId,
-          meta?.modelId,
-          meta?.engine,
-          meta?.createdAt,
-          meta?.derivedKind,
+          meta.modelId,
+          meta.engine,
+          meta.createdAt,
+          meta.derivedKind,
         );
+        for (const r of liveRows) push(r);
+      } catch {
+        /* ignore */
       }
-      for (const r of liveRows) push(r);
-    } catch {
-      /* ignore */
     }
     for (const ledger of [this.host.usageRollbackLedger, this.host.usageLedger]) {
       for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
-        const repaired = await this.repairLedgerRowsAsync(sessionId, e.engine, e.rows, prefetchedMessages);
+        const repaired = await this.repairLedgerRowsAsync(sessionId, e.engine, e.rows, prefetchedMessagesOrMemo);
         for (const r of repaired) push(r);
       }
     }
@@ -464,130 +492,187 @@ export class SessionUsageAsyncCoordinator {
     return Math.max(sBase.mtimeMs ?? 0, sJrn.mtimeMs ?? 0);
   }
 
-  /** 异步全量用量统计：冷会话一律走 async stat + `usageRowsAsync`，有界并发 + 8ms 时间片让出事件循环。 */
-  async usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+  /** 异步全量用量统计：单飞去重 + `coldMemo` + 窗口外台账跳过 + 有界并发 + 8ms 时间片让出事件循环。 */
+  usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+    const endTs = query.endTs;
+    const startTs = Math.min(query.startTs, endTs);
     const settings = this.host.settings.get();
-    const acc = createUsageStatsAccumulator({
-      query,
-      cnyRate: settings.cnyRate,
-      usageGroupingEnabled: settings.usageGrouping?.enabled === true,
-      pricingTbl: pricingTable(),
-    });
-    const { startTs } = acc;
+    const pricingTbl = pricingTable();
+    let ptId = this.pricingTableIds.get(pricingTbl);
+    if (ptId === undefined) {
+      ptId = this.nextPricingTableId++;
+      this.pricingTableIds.set(pricingTbl, ptId);
+    }
+    const inflightKey = [
+      startTs,
+      endTs,
+      query.engine ?? '',
+      query.customAcpEngineId ?? '',
+      settings.cnyRate,
+      settings.usageGrouping?.enabled === true ? 1 : 0,
+      ptId,
+    ].join('\0');
+    const existing = this.usageStatsInFlight.get(inflightKey);
+    if (existing) return existing;
 
-    const rowCache = this.host.usageLedgerCoordinator.getUsageRowCache();
-    const liveSessions = [...this.host.sessions.values()];
-    const loadedBySession = new Map<
-      string,
-      { meta: SessionMeta; rows: UsageRow[]; unreported?: readonly UnreportedTurnMarker[] }
-    >();
+    const p = Promise.resolve().then(async (): Promise<UsageStatsResult> => {
+      const acc = createUsageStatsAccumulator({
+        query,
+        cnyRate: settings.cnyRate,
+        usageGroupingEnabled: settings.usageGrouping?.enabled === true,
+        pricingTbl,
+      });
+      const hasCandidateRows = (
+        engine: LedgerEngineId,
+        rows: readonly UsageRow[],
+        liveMeta: SessionMeta | undefined,
+        useLiveProfileFallback: boolean,
+      ): boolean => {
+        const liveProfileId = useLiveProfileFallback ? liveMeta?.customAcpEngineId : undefined;
+        const suppressQ = useLiveProfileFallback && liveMeta?.derivedKind === 'xagent';
+        for (const r of rows) {
+          const rowInRange = r.ts >= acc.startTs && r.ts <= acc.endTs;
+          const qCount = suppressQ ? 0 : (r.questions ?? 1);
+          const qTs = r.questionTs ?? r.ts;
+          const questionInRange = qCount > 0 && qTs >= acc.startTs && qTs <= acc.endTs;
+          if (!rowInRange && !questionInRange) continue;
+          const rowEngine = r.engine || engine;
+          if (query.engine && rowEngine !== query.engine) continue;
+          const rowProfileId =
+            r.customAcpEngineId ??
+            (useLiveProfileFallback && isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+          if (query.customAcpEngineId && rowProfileId !== query.customAcpEngineId) continue;
+          return true;
+        }
+        return false;
+      };
 
-    // 有界并发拉取每个会话的异步用量行（时间窗口外直接异步跳过，零 sync statSync / readFileSync）
-    let cursor = 0;
-    const worker = async (): Promise<void> => {
-      while (cursor < liveSessions.length) {
-        const s = liveSessions[cursor++]!;
-        const sid = s.meta.id;
-        if (startTs > 0) {
-          const cached = rowCache.get(sid);
-          let mtimeMs =
-            cached && this.host.messageStore.isResident(sid) && this.host.usageLedgerCoordinator.usageRowCacheFresh(sid, cached)
-              ? cached.mtimeMs
-              : undefined;
-          if (mtimeMs === undefined) mtimeMs = this.host.messageStore.mutatedAtOfIfResident(sid);
-          let isPendingEvictOrResident = false;
-          if (mtimeMs === undefined) {
-            const fullStamp = await this.host.messageStore.readMessagesStampAsync(sid);
-            if (fullStamp?.startsWith('r')) {
-              // 正在 pendingEvict 或刚恢复常驻：盘上快照可能尚未落盘或仍是旧 mtime，绝不可按磁盘 mtime 短路丢统计。
-              isPendingEvictOrResident = true;
-            } else if (
-              cached &&
-              fullStamp !== undefined &&
-              ((cached.coldStamp !== undefined && cached.coldStamp === fullStamp) ||
-                (!fullStamp.includes('|') && cached.diskStamp !== undefined && cached.diskStamp === fullStamp))
-            ) {
-              mtimeMs = cached.mtimeMs;
-            }
-          }
-          if (!isPendingEvictOrResident) {
+      const coldMemo = new Map<string, Promise<ColdReadMessagesResult>>();
+      const rowCache = this.host.usageLedgerCoordinator.getUsageRowCache();
+      const liveSessions = [...this.host.sessions.values()];
+      const loadedBySession = new Map<
+        string,
+        { meta: SessionMeta; rows: UsageRow[]; unreported?: readonly UnreportedTurnMarker[] }
+      >();
+
+      // 有界并发拉取每个会话的异步用量行（时间窗口外直接异步跳过，零 sync statSync / readFileSync）
+      let cursor = 0;
+      const worker = async (): Promise<void> => {
+        while (cursor < liveSessions.length) {
+          const s = liveSessions[cursor++]!;
+          const sid = s.meta.id;
+          if (acc.startTs > 0) {
+            const cached = rowCache.get(sid);
+            let mtimeMs =
+              cached && this.host.messageStore.isResident(sid) && this.host.usageLedgerCoordinator.usageRowCacheFresh(sid, cached)
+                ? cached.mtimeMs
+                : undefined;
+            if (mtimeMs === undefined) mtimeMs = this.host.messageStore.mutatedAtOfIfResident(sid);
+            let isPendingEvictOrResident = false;
             if (mtimeMs === undefined) {
-              mtimeMs = await this.diskLatestMtimeMsAsync(sid);
-              if (mtimeMs === undefined) continue;
+              const fullStamp = await this.host.messageStore.readMessagesStampAsync(sid);
+              if (fullStamp?.startsWith('r')) {
+                isPendingEvictOrResident = true;
+              } else if (
+                cached &&
+                fullStamp !== undefined &&
+                ((cached.coldStamp !== undefined && cached.coldStamp === fullStamp) ||
+                  (!fullStamp.includes('|') && cached.diskStamp !== undefined && cached.diskStamp === fullStamp))
+              ) {
+                mtimeMs = cached.mtimeMs;
+              }
             }
-            if (mtimeMs < startTs) continue;
+            if (!isPendingEvictOrResident) {
+              if (mtimeMs === undefined) {
+                mtimeMs = await this.diskLatestMtimeMsAsync(sid);
+                if (mtimeMs === undefined) continue;
+              }
+              if (mtimeMs < acc.startTs) continue;
+            }
           }
+          let rows: UsageRow[];
+          try {
+            rows = await this.host.usageLedgerCoordinator.usageRowsAsync(
+              sid,
+              s.meta.modelId,
+              s.meta.engine,
+              s.meta.createdAt,
+              s.meta.derivedKind,
+            );
+          } catch {
+            rows = rowCache.get(sid)?.rows ?? [];
+          }
+          loadedBySession.set(sid, {
+            meta: s.meta,
+            rows,
+            unreported: rowCache.get(sid)?.unreportedTurns,
+          });
         }
-        let rows: UsageRow[];
-        try {
-          rows = await this.host.usageLedgerCoordinator.usageRowsAsync(
-            sid,
-            s.meta.modelId,
-            s.meta.engine,
-            s.meta.createdAt,
-            s.meta.derivedKind,
-          );
-        } catch {
-          rows = rowCache.get(sid)?.rows ?? [];
+      };
+      const concurrency = Math.min(USAGE_STATS_CONCURRENCY, Math.max(1, liveSessions.length));
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+      let sliceStartedAt = perfNow();
+      const yieldIfNeeded = async (): Promise<void> => {
+        if (perfNow() - sliceStartedAt >= USAGE_STATS_SLICE_BUDGET_MS) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          sliceStartedAt = perfNow();
         }
-        loadedBySession.set(sid, {
-          meta: s.meta,
-          rows,
-          unreported: rowCache.get(sid)?.unreportedTurns,
+      };
+
+      for (const s of liveSessions) {
+        const loaded = loadedBySession.get(s.meta.id);
+        if (!loaded) continue;
+        await yieldIfNeeded();
+        acc.addLiveSession(loaded.meta.id, loaded.meta, loaded.rows, loaded.unreported);
+      }
+
+      for (const e of this.host.usageRollbackLedger.entries()) {
+        const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+        if (!hasCandidateRows(e.engine, e.rows, liveMeta, true)) continue;
+        await yieldIfNeeded();
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        acc.addRollbackOrCheckpointRows(e.sessionId, e.engine, repaired, {
+          liveProfileId: liveMeta?.customAcpEngineId,
+          suppressQuestions: liveMeta?.derivedKind === 'xagent',
         });
       }
-    };
-    const concurrency = Math.min(USAGE_STATS_CONCURRENCY, Math.max(1, liveSessions.length));
-    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      for (const e of this.host.usageLedger.entries()) {
+        if (this.host.sessions.has(e.sessionId)) continue;
+        if (!hasCandidateRows(e.engine, e.rows, undefined, false)) continue;
+        await yieldIfNeeded();
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        acc.addDeletedLedgerRows(e.sessionId, e.engine, repaired);
+      }
+      for (const e of this.host.directUsage.entries()) {
+        acc.addDirectRows(e.sessionId, e.engine, e.rows);
+      }
+      for (const e of this.host.usageCheckpointLedger.entries()) {
+        const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+        if (!hasCandidateRows(e.engine, e.rows, liveMeta, true)) continue;
+        await yieldIfNeeded();
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        const authRows = await this.authoritativeRowsForAsync(
+          e.sessionId,
+          loadedBySession.get(e.sessionId)?.rows,
+          coldMemo,
+        );
+        const ckRows = dropPhantomCheckpointRows(repaired, authRows);
+        acc.addRollbackOrCheckpointRows(e.sessionId, e.engine, ckRows, {
+          liveProfileId: liveMeta?.customAcpEngineId,
+          suppressQuestions: liveMeta?.derivedKind === 'xagent',
+        });
+      }
 
-    let sliceStartedAt = perfNow();
-    const yieldIfNeeded = async (): Promise<void> => {
-      if (perfNow() - sliceStartedAt >= USAGE_STATS_SLICE_BUDGET_MS) {
-        await new Promise<void>((resolve) => setImmediate(resolve));
-        sliceStartedAt = perfNow();
+      return acc.finalize();
+    });
+    this.usageStatsInFlight.set(inflightKey, p);
+    const cleanup = (): void => {
+      if (this.usageStatsInFlight.get(inflightKey) === p) {
+        this.usageStatsInFlight.delete(inflightKey);
       }
     };
-
-    // 按原始 sessions 迭代顺序归并，确保去重顺序与同步 usageStats 完全一致
-    for (const s of liveSessions) {
-      const loaded = loadedBySession.get(s.meta.id);
-      if (!loaded) continue;
-      await yieldIfNeeded();
-      acc.addLiveSession(loaded.meta.id, loaded.meta, loaded.rows, loaded.unreported);
-    }
-
-    for (const e of this.host.usageRollbackLedger.entries()) {
-      await yieldIfNeeded();
-      const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows);
-      acc.addRollbackOrCheckpointRows(e.sessionId, e.engine, repaired, {
-        liveProfileId: liveMeta?.customAcpEngineId,
-        suppressQuestions: liveMeta?.derivedKind === 'xagent',
-      });
-    }
-    for (const e of this.host.usageLedger.entries()) {
-      if (this.host.sessions.has(e.sessionId)) continue;
-      await yieldIfNeeded();
-      const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows);
-      acc.addDeletedLedgerRows(e.sessionId, e.engine, repaired);
-    }
-    for (const e of this.host.directUsage.entries()) {
-      acc.addDirectRows(e.sessionId, e.engine, e.rows);
-    }
-    for (const e of this.host.usageCheckpointLedger.entries()) {
-      await yieldIfNeeded();
-      const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const [repaired, authRows] = await Promise.all([
-        this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows),
-        this.authoritativeRowsForAsync(e.sessionId, loadedBySession.get(e.sessionId)?.rows),
-      ]);
-      const ckRows = dropPhantomCheckpointRows(repaired, authRows);
-      acc.addRollbackOrCheckpointRows(e.sessionId, e.engine, ckRows, {
-        liveProfileId: liveMeta?.customAcpEngineId,
-        suppressQuestions: liveMeta?.derivedKind === 'xagent',
-      });
-    }
-
-    return acc.finalize();
+    void p.then(cleanup, cleanup);
+    return p;
   }
 }
