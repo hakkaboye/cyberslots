@@ -28,6 +28,7 @@ import {
   CYBERSLOTS_REPO_URL,
   type BattleReportCurrency,
   type BattleReportLang,
+  type BattleReportStyleId,
   type BattleReportThemeId,
 } from '@shared/raceBattleReport';
 import { renderRaceBattleReportSvg } from '@shared/raceBattleReportSvg';
@@ -177,11 +178,12 @@ export default function RaceBattleReportModal({
   const renderedSvg = useMemo(() => {
     if (!open || isMarkdown || !ctrl.model) return null;
     return renderRaceBattleReportSvg(ctrl.model, {
+      style: ctrl.style,
       theme: ctrl.theme,
       measure: textMeasurer,
       qrMatrix,
     });
-  }, [open, isMarkdown, ctrl.model, ctrl.theme, textMeasurer, qrMatrix]);
+  }, [open, isMarkdown, ctrl.model, ctrl.style, ctrl.theme, textMeasurer, qrMatrix]);
 
   // 关闭弹窗、切换赛马、切换导出格式或 SVG 内容本身变化时递增代际号（按字符串内容而非对象引用，防止后台流式刷新误杀在途导出）
   const renderedSvgMarkup = renderedSvg?.svg ?? null;
@@ -289,6 +291,14 @@ export default function RaceBattleReportModal({
     [t],
   );
 
+  const styleOptions = useMemo(
+    () => [
+      { id: 'broadcast', label: t('raceBattleStyleBroadcast') },
+      { id: 'editorial', label: t('raceBattleStyleEditorial') },
+    ],
+    [t],
+  );
+
   const langOptions = useMemo(
     () => [
       { id: 'zh', label: t('raceBattleLangZh') },
@@ -382,9 +392,20 @@ export default function RaceBattleReportModal({
 
         {/* 右侧：克制精简参数栏（紧凑间距适配 1024×728 桌面窗） */}
         <aside className="flex w-[288px] shrink-0 flex-col gap-3 overflow-y-auto border-l border-line/60 bg-bg px-4 py-3 scroll-quiet xl:w-[316px]">
-          {/* 1. 外观风格（仅分享图片模式，色板同样无顶金条） */}
+          {/* 1. 海报版式与配色（仅分享图片模式） */}
           {!isMarkdown && (
-            <section className="space-y-2">
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="shrink-0 whitespace-nowrap text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
+                  {t('raceBattleStyleLabel')}
+                </span>
+                <SlideTabs
+                  small
+                  value={ctrl.style}
+                  options={styleOptions}
+                  onChange={(id) => ctrl.setStyle(id as BattleReportStyleId)}
+                />
+              </div>
               <div className="px-0.5 text-[11px] font-semibold uppercase tracking-wide text-ink-faint">
                 {t('raceBattleThemeLabel')}
               </div>

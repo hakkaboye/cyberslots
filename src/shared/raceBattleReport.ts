@@ -53,6 +53,7 @@ import { coerceEngineId, engineLabel, type EngineId } from './types';
 export const CYBERSLOTS_REPO_LABEL = 'github.com/seeyaSisyphus/cyberslots';
 export const CYBERSLOTS_REPO_URL = 'https://github.com/seeyaSisyphus/cyberslots';
 
+export type BattleReportStyleId = 'broadcast' | 'editorial';
 export type BattleReportThemeId = 'editorial-light' | 'pure-studio' | 'onyx-gold';
 export type BattleReportLang = 'zh' | 'en';
 export type BattleReportCurrency = 'usd' | 'cny';
@@ -116,8 +117,6 @@ export interface BattleRacerItem {
   /** 相对胜出选手的真实用时差（如 `+23s`）与费用差（如 `+¥1.22`）。 */
   deltaDurationText?: string;
   deltaCostText?: string;
-  /** 胜出选手相对其余对手的真实优势微标（仅 ≥5% 且数据完整时生成，零编造）。 */
-  advantageBadges?: string[];
 }
 
 export interface BattleSupportRoleItem {
@@ -356,9 +355,40 @@ export interface BattleReportStrings {
   posterLabelAuditCatch: (n: string | number) => string;
   posterAuditFixedSub: (rounds: number) => string;
   posterCleanPassNote: string;
-  posterFasterBadge: (pct: number) => string;
-  posterCheaperBadge: (pct: number) => string;
   posterConsensus: string;
+  broadcastTaskPrefix: string;
+  broadcastPlanDuration: string;
+  broadcastPlanCost: string;
+  broadcastBlueprintShare: (pct: number) => string;
+  broadcastFusionTitle: string;
+  broadcastStandingsTitle: string;
+  broadcastStandingsCols: string;
+  broadcastStatusMain: string;
+  broadcastStatusFusion: (pct: number) => string;
+  broadcastStatusOut: string;
+  broadcastOutRank: string;
+  broadcastClashTitle: string;
+  broadcastClashVerb: string;
+  broadcastAuditTitle: (n: string | number) => string;
+  broadcastAuditClean: string;
+  broadcastBugTag: (idx: number) => string;
+  broadcastLoopPass: (rounds: number) => string;
+  broadcastPipelineTitle: string;
+  broadcastPipelineRoles: (n: number) => string;
+  broadcastTagline: string;
+  broadcastTotalTime: string;
+  broadcastFilesUnit: (n: number) => string;
+  broadcastVerdictDeliveredCaught: (n: string | number) => string;
+  broadcastRolePreJudge: string;
+  broadcastRoleJudge: string;
+  broadcastRoleBuilder: string;
+  broadcastRoleAuditor: (n: number) => string;
+  broadcastModelRaceMeta: (n: number) => string;
+  broadcastTrackTitle: string;
+  broadcastTrackCols: string;
+  broadcastTrackColsNoWin: string;
+  broadcastMainBlueprint: (pct: number) => string;
+  broadcastFusionInline: string;
 }
 
 export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleReportStrings>> = {
@@ -376,7 +406,7 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     verdictUndelivered: '修复耗尽 · 未交付',
     verdictAborted: '赛中中止快照',
     verdictInProgress: '赛程进行中',
-    tagWinner: 'P1 · 胜出',
+    tagWinner: '方案胜出',
     tagPeer: '同场对照',
     tagEliminated: '已淘汰',
     rolePreJudge: '初审',
@@ -467,9 +497,40 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     posterLabelAuditCatch: (n) => `拦截 ${n} 项`,
     posterAuditFixedSub: (rounds) => (rounds > 0 ? `${rounds} 轮修复清零` : '审计已过审'),
     posterCleanPassNote: '首轮零阻塞过审，直通交付',
-    posterFasterBadge: (pct) => `快 ${pct}%`,
-    posterCheaperBadge: (pct) => `省 ${pct}%`,
     posterConsensus: '多方共识',
+    broadcastTaskPrefix: '本局任务 //',
+    broadcastPlanDuration: '规划耗时',
+    broadcastPlanCost: '规划成本',
+    broadcastBlueprintShare: (pct) => `核心蓝图占比 ${pct}%`,
+    broadcastFusionTitle: '最终架构融合占比',
+    broadcastStandingsTitle: '赛马成绩单',
+    broadcastStandingsCols: '耗时差 · 成本 · 结果',
+    broadcastStatusMain: '主方案',
+    broadcastStatusFusion: (pct) => `融合 ${pct}%`,
+    broadcastStatusOut: '直接淘汰',
+    broadcastOutRank: '出局',
+    broadcastClashTitle: '交叉反驳名场面',
+    broadcastClashVerb: '反驳',
+    broadcastAuditTitle: (n) => `独立审计拦截 ×${n}`,
+    broadcastAuditClean: '独立审计全票通过',
+    broadcastBugTag: (idx) => `问题 ${idx}`,
+    broadcastLoopPass: (rounds) => (rounds > 0 ? `${rounds} 轮修复通过` : '零修复直通'),
+    broadcastPipelineTitle: '赛马交付流水线',
+    broadcastPipelineRoles: (n) => `${n} 个模型接力`,
+    broadcastTagline: '开源 · 本地多引擎 AI 编程赛马台',
+    broadcastTotalTime: '总耗时',
+    broadcastFilesUnit: (n) => `${n} 个变更文件`,
+    broadcastVerdictDeliveredCaught: (n) => `审计拦截 ${n} 项 · 已交付`,
+    broadcastRolePreJudge: '预审',
+    broadcastRoleJudge: '裁判融合',
+    broadcastRoleBuilder: '代码执行',
+    broadcastRoleAuditor: (n) => (n > 1 ? '多重审计' : '独立审计'),
+    broadcastModelRaceMeta: (n) => `${n} 个模型同台竞技`,
+    broadcastTrackTitle: '赛马冲线对比',
+    broadcastTrackCols: '相对耗时 · 成本 · 裁决',
+    broadcastTrackColsNoWin: '耗时 · 成本 · 裁决',
+    broadcastMainBlueprint: (pct) => `主蓝图 ${pct}%`,
+    broadcastFusionInline: '融合构成',
   },
   en: {
     mode: {
@@ -485,7 +546,7 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     verdictUndelivered: 'Repair Limit · Undelivered',
     verdictAborted: 'Aborted Snapshot',
     verdictInProgress: 'Race In Progress',
-    tagWinner: 'P1 · Winner',
+    tagWinner: 'Winning Plan',
     tagPeer: 'Finalist',
     tagEliminated: 'Eliminated',
     rolePreJudge: 'Pre-Judge',
@@ -584,9 +645,40 @@ export const BATTLE_REPORT_STRINGS: Readonly<Record<BattleReportLang, BattleRepo
     posterLabelAuditCatch: (n) => `CAUGHT ${n}`,
     posterAuditFixedSub: (rounds) => (rounds > 0 ? `Resolved in ${pluralEn(rounds, 'repair')}` : 'Cleared'),
     posterCleanPassNote: 'Zero blockers on first audit pass',
-    posterFasterBadge: (pct) => `${pct}% faster`,
-    posterCheaperBadge: (pct) => `${pct}% cheaper`,
     posterConsensus: 'Consensus',
+    broadcastTaskPrefix: 'TASK //',
+    broadcastPlanDuration: 'PLAN TIME',
+    broadcastPlanCost: 'PLAN COST',
+    broadcastBlueprintShare: (pct) => `Blueprint share ${pct}%`,
+    broadcastFusionTitle: 'FINAL ARCHITECTURE SPLIT',
+    broadcastStandingsTitle: 'RACE STANDINGS',
+    broadcastStandingsCols: 'DELTA · COST · STATUS',
+    broadcastStatusMain: 'PRIMARY',
+    broadcastStatusFusion: (pct) => `FUSED ${pct}%`,
+    broadcastStatusOut: 'OUT',
+    broadcastOutRank: 'OUT',
+    broadcastClashTitle: 'CROSS-CRITIQUE CLASH',
+    broadcastClashVerb: 'vs',
+    broadcastAuditTitle: (n) => `AUDIT CAUGHT ×${n}`,
+    broadcastAuditClean: 'AUDIT PASSED CLEAN',
+    broadcastBugTag: (idx) => `ISSUE ${idx}`,
+    broadcastLoopPass: (rounds) => (rounds > 0 ? `${pluralEn(rounds, 'repair')} passed` : 'Clean pass'),
+    broadcastPipelineTitle: 'DELIVERY PIPELINE',
+    broadcastPipelineRoles: (n) => `${n} models in relay`,
+    broadcastTagline: 'Open-Source · Local Multi-Agent AI Race Workbench',
+    broadcastTotalTime: 'TOTAL',
+    broadcastFilesUnit: (n) => `${pluralEn(n, 'file')} changed`,
+    broadcastVerdictDeliveredCaught: (n) => `Audit caught ${n} · Delivered`,
+    broadcastRolePreJudge: 'Pre-Judge',
+    broadcastRoleJudge: 'Judge Fusion',
+    broadcastRoleBuilder: 'Builder',
+    broadcastRoleAuditor: (n) => (n > 1 ? 'Multi-Audit' : 'Audit'),
+    broadcastModelRaceMeta: (n) => `${n} models racing`,
+    broadcastTrackTitle: 'FINISH TRACK',
+    broadcastTrackCols: 'DELTA · COST · VERDICT',
+    broadcastTrackColsNoWin: 'TIME · COST · VERDICT',
+    broadcastMainBlueprint: (pct) => `Blueprint ${pct}%`,
+    broadcastFusionInline: 'SPLIT',
   },
 };
 
@@ -1044,31 +1136,10 @@ export function buildRaceBattleReportModel(
       racers.push(item);
     }
     applyRacerDisambiguation(racers);
-    // 严格基于真实数据计算胜出优势标与挑战者差值（绝不编造；对比最近对手避免虚高夸大）
+    // 严格基于真实数据计算挑战者用时/费用差值（不生成「快 X% / 省 X%」标签，保持克制客观）
     const winItem = racers.find((r) => r.isWinner);
     const peers = racers.filter((r) => !r.isWinner);
     if (winItem && peers.length > 0) {
-      const peerDurs = peers
-        .map((p) => p.durationMs)
-        .filter((d): d is number => typeof d === 'number' && Number.isFinite(d) && d > 0);
-      const winBadges: string[] = [];
-      if (winItem.durationMs && peerDurs.length > 0) {
-        const bestPeerDur = Math.min(...peerDurs);
-        const pct = Math.round(((bestPeerDur - winItem.durationMs) / bestPeerDur) * 100);
-        if (pct >= 5) winBadges.push(S.posterFasterBadge(pct));
-      }
-      if (!privacy.hideCost && winItem.costUsd) {
-        const peerCosts = peers
-          .map((p) => p.costUsd)
-          .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
-        if (peerCosts.length > 0) {
-          const bestPeerCost = Math.min(...peerCosts);
-          const pct = Math.round(((bestPeerCost - winItem.costUsd) / bestPeerCost) * 100);
-          if (pct >= 5) winBadges.push(S.posterCheaperBadge(pct));
-        }
-      }
-      if (winBadges.length > 0) winItem.advantageBadges = winBadges;
-
       for (const p of peers) {
         if (winItem.durationMs && p.durationMs) {
           const diffMs = p.durationMs - winItem.durationMs;

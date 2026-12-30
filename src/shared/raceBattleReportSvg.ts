@@ -14,10 +14,12 @@ import {
   CYBERSLOTS_REPO_LABEL,
   type BattleAuditVoteView,
   type BattleRepairLoopView,
+  type BattleReportStyleId,
   type BattleReportThemeId,
   type BattleSupportRoleItem,
   type RaceBattleReportModel,
 } from './raceBattleReport';
+import { renderBroadcastBattleReportSvg } from './raceBattleReportBroadcastSvg';
 import {
   BATTLE_REPORT_THEMES,
   renderBrandMarkSvg,
@@ -40,6 +42,8 @@ import {
 } from './svgTextLayout';
 
 export interface RenderBattleReportSvgOptions {
+  /** 海报版式：默认 `'broadcast'`（竞速转播风），可选 `'editorial'`（典藏奖杯杂志风）。 */
+  style?: BattleReportStyleId;
   theme: BattleReportThemeId;
   measure?: SvgTextMeasureFn;
   qrMatrix?: BattleQrMatrix;
@@ -168,7 +172,8 @@ function renderRepairLoopCompact(
     `<text x="${x + 18}" y="${y + 11.5}" font-family="${SVG_FONT_SANS}" font-size="11.5" font-weight="600" fill="${tone.fg}">${escapeXmlSafe(labelFit)}</text>`,
   );
 
-  if (dotCount > 0) {
+  const showDots = totalSlots > 1 || loop.kind === 'undelivered';
+  if (showDots && dotCount > 0) {
     const dotStartX = x + 21.2;
     const dotY = y + 25;
     for (let i = 0; i < dotCount; i++) {
@@ -345,11 +350,14 @@ function renderCrewColumnRows(
   return { svg: parts.join(''), height: Math.max(0, cy - y) };
 }
 
-/** 生成赛马结果战报的完整自包含纯矢量 SVG（竖版 4:5 典藏海报骨架）。 */
+/** 生成赛马结果战报的完整自包含纯矢量 SVG（支持 `broadcast` 竞速转播风 与 `editorial` 典藏奖杯风双版式）。 */
 export function renderRaceBattleReportSvg(
   model: RaceBattleReportModel,
   options: RenderBattleReportSvgOptions,
 ): RenderedBattleReportSvg {
+  if ((options.style ?? 'broadcast') === 'broadcast') {
+    return renderBroadcastBattleReportSvg(model, options);
+  }
   const theme = Object.prototype.hasOwnProperty.call(BATTLE_REPORT_THEMES, options.theme)
     ? BATTLE_REPORT_THEMES[options.theme]
     : BATTLE_REPORT_THEMES['editorial-light'];
@@ -530,26 +538,6 @@ export function renderRaceBattleReportSvg(
       measureFn: m,
     });
     body.push(p1Pill.svg);
-
-    let bx = CONTENT_X + p1Pill.width + 8;
-    const okTone = theme.tones.ok;
-    for (const adv of (winner.advantageBadges ?? []).slice(0, 2)) {
-      const advPill = pillSvg({
-        x: bx,
-        y: wy,
-        text: adv,
-        fg: okTone.fg,
-        bg: okTone.bg,
-        border: okTone.border,
-        fontSize: 10.5,
-        fontWeight: 600,
-        height: 22,
-        padX: 8,
-        measureFn: m,
-      });
-      body.push(advPill.svg);
-      bx += advPill.width + 6;
-    }
 
     // Agent Icon + Agent Name + Effort/Disambiguator
     const agentY = wy + 46;

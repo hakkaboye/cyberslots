@@ -15,6 +15,7 @@ import {
   type BattleReportCurrency,
   type BattleReportLang,
   type BattleReportPrivacy,
+  type BattleReportStyleId,
   type BattleReportThemeId,
   type RaceBattleReportModel,
 } from '@shared/raceBattleReport';
@@ -32,13 +33,17 @@ export interface UseRaceBattleReportControllerOptions {
   enabled?: boolean;
   /** 可选正文覆盖（移动端按需拉取产物后透传；桌面端默认直读 `race.bodies`）。 */
   bodies?: RaceViewBodies;
-  /** 可选初始主题（默认 `'editorial-light'`，浅色暖白传播最耐看）。 */
+  /** 可选初始版式（默认 `'broadcast'` 竞速转播风，另支持 `'editorial'` 典藏奖杯风）。 */
+  initialStyle?: BattleReportStyleId;
+  /** 可选初始主题（默认 `'onyx-gold'`，匹配暗黑竞速转播卡）。 */
   initialTheme?: BattleReportThemeId;
 }
 
 export interface RaceBattleReportController {
   format: BattleReportExportFormat;
   setFormat: (format: BattleReportExportFormat) => void;
+  style: BattleReportStyleId;
+  setStyle: (style: BattleReportStyleId) => void;
   theme: BattleReportThemeId;
   setTheme: (theme: BattleReportThemeId) => void;
   reportLang: BattleReportLang;
@@ -88,9 +93,11 @@ export function useRaceBattleReportController({
   cnyRate,
   enabled = true,
   bodies,
-  initialTheme = 'editorial-light',
+  initialStyle = 'broadcast',
+  initialTheme = 'onyx-gold',
 }: UseRaceBattleReportControllerOptions): RaceBattleReportController {
   const [format, setFormat] = useState<BattleReportExportFormat>('image');
+  const [style, setStyle] = useState<BattleReportStyleId>(initialStyle);
   const [theme, setTheme] = useState<BattleReportThemeId>(initialTheme);
   const [langOverride, setLangOverride] = useState<BattleReportLang | null>(null);
   const [currencyOverride, setCurrencyOverride] = useState<BattleReportCurrency | null>(null);
@@ -184,6 +191,8 @@ export function useRaceBattleReportController({
   return {
     format,
     setFormat,
+    style,
+    setStyle,
     theme,
     setTheme,
     reportLang,

@@ -267,6 +267,45 @@ export function renderEngineGlyphSvg(
   }
 }
 
+/** 生成内联单色着色引擎 SVG 片段（复用 ENGINE_GLYPH_SPECS 与光学缩放真源，供主角光影图标框使用）。 */
+export function renderTintedEngineGlyphSvg(
+  rawEngine: EngineId | string,
+  x: number,
+  y: number,
+  size: number,
+  color: string,
+): string {
+  const rawCoerced = coerceEngineId(rawEngine);
+  const engine: EngineId = Object.prototype.hasOwnProperty.call(ENGINE_GLYPH_SPECS, rawCoerced)
+    ? rawCoerced
+    : 'acp';
+  const spec = ENGINE_GLYPH_SPECS[engine];
+  const inkTransform = engineGlyphInkTransform(engine);
+  const wrap = (inner: string): string =>
+    inkTransform ? `<g transform="${inkTransform}">${inner}</g>` : inner;
+
+  switch (spec.kind) {
+    case 'antigravity':
+      return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none">${wrap(
+        `<path d="${AGY_ARCH_PATH}" fill="none" stroke="${color}" stroke-width="2.8" stroke-linecap="round"/>`,
+      )}</svg>`;
+    case 'pi':
+      return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="${PI_MARK_VIEWBOX}">${wrap(
+        PI_MARK_PATHS.map((p) => `<path d="${p.d}" fill="${color}"/>`).join(''),
+      )}</svg>`;
+    case 'acp':
+      return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="${ACP_FALLBACK_GLYPH_VIEWBOX}">${wrap(
+        `<path d="${ACP_FALLBACK_GLYPH_PATH}" fill="${color}"/>`,
+      )}</svg>`;
+    case 'mono':
+    case 'metal':
+    case 'omp':
+      return `<svg x="${x}" y="${y}" width="${size}" height="${size}" viewBox="${spec.viewBox}">${wrap(
+        `<path d="${ENGINE_GLYPH_PATHS[spec.glyphId]}" fill="${color}"/>`,
+      )}</svg>`;
+  }
+}
+
 /** CyberSlots 品牌老虎机矢量图标（与 `brand.tsx` + `starGlyphs.ts` 几何逐像素同源）。 */
 export function renderBrandMarkSvg(x: number, y: number, size: number, color: string): string {
   const stars = [8.6, 10.6, 12.6]

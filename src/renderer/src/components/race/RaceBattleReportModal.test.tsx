@@ -115,8 +115,8 @@ describe('RaceBattleReportModal & entry points', () => {
       root!.render(<RaceBattleReportModal open onClose={() => undefined} race={race} />);
     });
 
-    // 默认选中暖白宣纸 + 分享图片（无备注框、无长图 Tab）
-    expect(document.querySelector('[data-testid="battle-theme-editorial-light"]')?.getAttribute('aria-pressed')).toBe('true');
+    // 默认选中深空钛黑（暗黑竞速转播）+ 竞速转播版式 + 分享图片（无备注框、无长图 Tab）
+    expect(document.querySelector('[data-testid="battle-theme-onyx-gold"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(document.querySelector('[data-testid="battle-report-note-input"]')).toBeNull();
 
     const img = document.querySelector<HTMLImageElement>('[data-testid="battle-report-svg-preview"]');
@@ -124,7 +124,27 @@ describe('RaceBattleReportModal & entry points', () => {
     const decodedSvg = decodeURIComponent(img!.src);
     expect(decodedSvg).not.toContain('/home/user/repo');
     expect(decodedSvg).not.toContain('anthropic/');
-    expect(decodedSvg).toContain('P1 · 胜出');
+    expect(decodedSvg).toContain('方案胜出');
+    expect(decodedSvg).not.toContain('P1 · 胜出');
+    expect(decodedSvg).not.toMatch(/>(快|省) \d+%</);
+
+    // 切换至典藏奖杯版式，验证两套海报共存且可即时切换
+    const editorialBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('典藏奖杯'),
+    );
+    expect(editorialBtn).toBeDefined();
+    act(() => editorialBtn!.click());
+    const editorialSvg = decodeURIComponent(
+      document.querySelector<HTMLImageElement>('[data-testid="battle-report-svg-preview"]')!.src,
+    );
+    expect(editorialSvg).toContain('viewBox="0 0 160 152"');
+    expect(editorialSvg).toContain('方案胜出');
+
+    const broadcastBtn = Array.from(document.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('竞速转播'),
+    );
+    expect(broadcastBtn).toBeDefined();
+    act(() => broadcastBtn!.click());
 
     // 开启一句话备注
     act(() => {
@@ -243,7 +263,7 @@ describe('RaceBattleReportModal & entry points', () => {
       document.querySelector<HTMLButtonElement>('[data-testid="battle-report-save-btn"]')?.click();
     });
     act(() => {
-      document.querySelector<HTMLButtonElement>('[data-testid="battle-theme-onyx-gold"]')?.click();
+      document.querySelector<HTMLButtonElement>('[data-testid="battle-theme-editorial-light"]')?.click();
     });
     await act(async () => {
       resolveThemePending(new Blob(['old-theme'], { type: 'image/png' }));

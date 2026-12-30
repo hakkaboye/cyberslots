@@ -211,7 +211,7 @@ describe('buildRaceBattleReportModel & Markdown', () => {
     expect(model.racers[0]!.modelName).toBe('deepseek-r1');
     expect(model.racers[1]!.modelName).toBe('MiniMax-M4');
     expect(model.racers[1]!.isWinner).toBe(true);
-    expect(model.racers[1]!.statusTag).toBe('P1 · 胜出');
+    expect(model.racers[1]!.statusTag).toBe('方案胜出');
     expect(model.winner?.displayIdentity).toBe('Oh My Pi · MiniMax-M4');
     expect(model.audit.loop?.kind).toBe('fixed_pass');
     expect(model.audit.loop?.label).toBe('进站修复 ×1 · 已过审');

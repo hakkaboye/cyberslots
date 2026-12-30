@@ -109,13 +109,15 @@ describe('useRaceBattleReportController', () => {
       root!.render(<Harness race={race1} enabled={true} defaultLang="en" defaultCurrency="cny" />),
     );
     expect(latest.format).toBe('image');
-    expect(latest.theme).toBe('editorial-light');
+    expect(latest.style).toBe('broadcast');
+    expect(latest.theme).toBe('onyx-gold');
     expect(latest.reportLang).toBe('en');
     expect(latest.currency).toBe('cny');
     expect(latest.showNote).toBe(false);
     expect(latest.includeFinalPlan).toBe(false);
 
     act(() => {
+      latest.setStyle('editorial');
       latest.setTheme('pure-studio');
       latest.setFormat('markdown');
       latest.setCurrency('usd');
@@ -146,6 +148,7 @@ describe('useRaceBattleReportController', () => {
     const race2 = stubRace('r2', '另一场赛马任务');
     act(() => root!.render(<Harness race={race2} enabled={true} defaultLang="zh" defaultCurrency="cny" />));
 
+    expect(latest.style).toBe('editorial');
     expect(latest.theme).toBe('pure-studio');
     expect(latest.currency).toBe('usd'); // 用户显式覆盖后不被晚到达默认冲掉
     expect(latest.privacy.hideCost).toBe(true);

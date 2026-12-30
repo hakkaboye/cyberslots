@@ -116,8 +116,8 @@ function extractTextY(svg: string, needle: string): number {
   return Number(m[1]);
 }
 
-describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
-  it('renders clean XML-safe SVGs with NO top gold bar, NO dot bg, NO VS badge, NO jargon, and dark-on-light QR', () => {
+describe('renderRaceBattleReportSvg (dual-style: broadcast default + editorial trophy)', () => {
+  it('renders broadcast style by default with clean XML, NO faster/cheaper badges, Agent icons, gradient stripe, and dark-on-light QR', () => {
     const model = buildRaceBattleReportModel(sampleRace(['dsh', 'omp', 'opencode']), {
       lang: 'zh',
       currency: 'cny',
@@ -139,15 +139,22 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
       expect(rendered.svg).not.toContain('\u0000');
       expect(rendered.svg).not.toContain('\u001b');
       expect(rendered.svg).toContain('&lt;State&gt; &amp; &quot;Projection&quot;');
-      expect(rendered.svg).toContain('P1 · 胜出');
+      expect(rendered.svg).toContain('方案胜出');
+      expect(rendered.svg).toContain('CYBERSLOTS');
+      expect(rendered.svg).toContain('linearGradient');
+      expect(rendered.svg).toContain('feTurbulence');
+      expect(rendered.svg).toContain('赛马冲线对比');
+      expect(rendered.svg).toContain('stroke-dasharray="2.5 2.5"');
       expect(rendered.svg).toContain('deepseek-r1');
       expect(rendered.svg).toContain('MiniMax-M4');
       expect(rendered.svg).toContain('gateway-agent-x');
-      expect(rendered.svg).toContain('进站修复 ×1 · 已过审');
-      expect(rendered.svg).toContain('audit-pi-3');
       expect(rendered.svg).toContain('这是一句简洁点评');
 
-      // 反例守卫：确保已砍掉的噪声与禁忌词绝不回流
+      // 反例守卫：确保旧文案、浮夸提速/降本签、争宠荧光黄绿与噪声绝不回流
+      expect(rendered.svg).not.toContain('#D4FF00');
+      expect(rendered.svg).not.toContain('P1 · 胜出');
+      expect(rendered.svg).not.toContain('头马胜出');
+      expect(rendered.svg).not.toMatch(/>(快|省) \d+%</);
       expect(rendered.svg).not.toContain('bg-dots');
       expect(rendered.svg).not.toContain('height="3.5"');
       expect(rendered.svg).not.toContain('>VS<');
@@ -160,7 +167,6 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
       expect(rendered.svg).not.toContain('2×');
 
       if (theme === 'onyx-gold') {
-        // 非同义反复：精确校验 QR 亮底静区矩形后紧跟深色码点矩形
         expect(rendered.svg).toMatch(
           /<rect [^>]*fill="#E8E8EC" stroke="#3A3A40"[^>]*\/><rect [^>]*fill="#161618"\/>/,
         );
@@ -168,7 +174,114 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     }
   });
 
-  it('centers whichever racer wins in 3-racer mode and supports plan_only, build_audit, and every EngineId', () => {
+  it('supports broadcast build_audit (untruncated Repair Loop), undelivered (no #1 watermark), plan_only, unknown engines, and proto keys', () => {
+    const buildAuditModel = buildRaceBattleReportModel(
+      sampleRace(['claude', 'codex'], {
+        mode: 'build_audit',
+        repairRound: 2,
+        roles: {
+          racerA: { engine: 'claude', modelId: 'claude-opus-4-6' },
+          racerB: { engine: 'codex', modelId: 'gpt-5.4' },
+          judge: { engine: 'claude', modelId: 'claude-opus-4-6' },
+          builder: { engine: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+          auditor: { engine: 'claude', modelId: 'claude-sonnet-4-6' },
+          auditor2: { engine: 'antigravity', modelId: 'gemini-2.5-pro' },
+          auditor3: { engine: 'kimi', modelId: 'kimi-k2' },
+        },
+      }),
+      {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      },
+    );
+    const buildAuditSvg = renderRaceBattleReportSvg(buildAuditModel, { theme: 'pure-studio' }).svg;
+    expect(buildAuditSvg).toContain('>High</text>');
+    expect(buildAuditSvg).toContain('2 Repair Loops · Passed');
+    expect(buildAuditSvg).toContain('agy-');
+    expect(buildAuditSvg).not.toContain('Winning Plan');
+
+    // 胜出者动态皮肤切换：antigravity 极光蓝 / claude 熔岩橙 / codex 翡翠绿
+    const agyWinSvg = renderRaceBattleReportSvg(
+      buildRaceBattleReportModel(sampleRace(['antigravity', 'claude'], { adoptStrategy: 'preferA' }), {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      }),
+      { theme: 'onyx-gold' },
+    ).svg;
+    expect(agyWinSvg).toContain('#7DD3FC');
+    expect(agyWinSvg).toContain('feGaussianBlur');
+
+    const codexWinSvg = renderRaceBattleReportSvg(
+      buildRaceBattleReportModel(sampleRace(['codex', 'claude'], { adoptStrategy: 'preferA' }), {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      }),
+      { theme: 'onyx-gold' },
+    ).svg;
+    expect(codexWinSvg).toContain('#6EE7B7');
+
+    const undelivModel = buildRaceBattleReportModel(
+      sampleRace(['dsh', 'omp', 'opencode'], {
+        eliminated: ['racerC'],
+        adoptStrategy: 'adoptSource',
+        repairRound: 8,
+        maxRepairRounds: 10,
+        outcomeKind: 'undelivered',
+        delivered: false,
+        audit: { passed: false, issues: ['Still failing'], hasBody: true },
+      }),
+      {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      },
+    );
+    const undelivSvg = renderRaceBattleReportSvg(undelivModel, { theme: 'onyx-gold' }).svg;
+    expect(undelivSvg).toContain('stroke-dasharray="2.5 2.5"');
+    expect(undelivSvg).toContain('text-decoration="line-through"');
+    expect(undelivSvg).toContain('8/10 Rounds · Undelivered');
+    expect(undelivSvg).not.toContain('feGaussianBlur');
+    expect(undelivSvg).not.toContain('#7DD3FC');
+
+    const unknownEngineModel = buildRaceBattleReportModel(
+      sampleRace(['unknown-engine' as EngineId, 'acp:custom' as EngineId], {
+        stats: { planning: { durationMs: Number.POSITIVE_INFINITY, inputTokens: 1000, outputTokens: 200 } },
+        repairRound: Number.NaN,
+      }),
+      {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      },
+    );
+    const unknownSvg = renderRaceBattleReportSvg(unknownEngineModel, { theme: 'editorial-light' }).svg;
+    expect(unknownSvg).toContain('<svg ');
+    expect(unknownSvg).not.toContain('Infinity');
+    expect(unknownSvg).not.toContain('NaN');
+
+    const protoModel = buildRaceBattleReportModel(
+      sampleRace(['toString' as EngineId, '__proto__' as EngineId]),
+      {
+        lang: 'en',
+        currency: 'usd',
+        cnyRate: 7.2,
+        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
+      },
+    );
+    const protoSvg = renderRaceBattleReportSvg(protoModel, { theme: 'toString' as never }).svg;
+    expect(protoSvg).toContain('<svg ');
+    expect(protoSvg).not.toContain('function toString');
+  });
+
+  it('coexists with editorial trophy style: zero-text gold trophy, NO faster/cheaper badges, Winning Plan copy, and hidden trophy on undelivered', () => {
     const winA = buildRaceBattleReportModel(
       sampleRace(['antigravity', 'kimi', 'acp'], { adoptStrategy: 'adoptA', mode: 'plan_only', finalPlanVersion: 2 }),
       {
@@ -178,9 +291,11 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: true },
       },
     );
-    const svgA = renderRaceBattleReportSvg(winA, { theme: 'pure-studio' });
+    const svgA = renderRaceBattleReportSvg(winA, { style: 'editorial', theme: 'pure-studio' });
     expect(svgA.svg).toContain('agy-');
-    expect(svgA.svg).toContain('P1 · Winner');
+    expect(svgA.svg).toContain('Winning Plan');
+    expect(svgA.svg).not.toContain('P1 · Winner');
+    expect(svgA.svg).not.toMatch(/\b(Faster|Cheaper) \d+%/);
     expect(svgA.svg).toContain('Plan Finalized');
     const textContentA = svgA.svg.replace(/<[^>]+>/g, ' ');
     expect(textContentA).not.toMatch(/\bv2\b/);
@@ -203,13 +318,13 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const baSvg = renderRaceBattleReportSvg(buildAuditModel, { theme: 'editorial-light' });
+    const baSvg = renderRaceBattleReportSvg(buildAuditModel, { style: 'editorial', theme: 'editorial-light' });
     expect(baSvg.svg).toContain('gpt-5.4');
     expect(baSvg.svg).toContain('audit-pi-3');
-    expect(baSvg.svg).not.toContain('P1 · Winner');
+    expect(baSvg.svg).not.toContain('Winning Plan');
   });
 
-  it('prevents eliminated podium collision, keeps full opacity, renders >6 round overflow +N, and fits EN long loop labels without truncation', () => {
+  it('keeps editorial trophy safeguards: no opacity dimming, >6 round overflow +N, proto-key guard, sheen gradient, and split CJK file unit', () => {
     const eliminatedRace = buildRaceBattleReportModel(
       sampleRace(['dsh', 'omp', 'opencode'], {
         eliminated: ['racerC'],
@@ -245,19 +360,14 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const out = renderRaceBattleReportSvg(eliminatedRace, { theme: 'editorial-light' });
-    // 淘汰选手不得整组降透明度破坏 WCAG AA，且采用虚线边框
+    const out = renderRaceBattleReportSvg(eliminatedRace, { style: 'editorial', theme: 'editorial-light' });
     expect(out.svg).not.toContain('opacity="0.6"');
     expect(out.svg).toContain('stroke-dasharray="4 3"');
-    // 同模型双审计员应显式展示预设角色区分
     expect(out.svg).toContain('Security &amp; Auth');
     expect(out.svg).toContain('Edge &amp; Regression');
-    // 超过 6 轮应补 +5 尾标且英文长标签不截断
     expect(out.svg).toContain('>8/10 Rounds · Undelivered<');
     expect(out.svg).toContain('>+5<');
-    // full 模式应保留初审归属
     expect(out.svg).toContain('Pre-Judge');
-    // 无胜出（未交付）时不画奖杯，且淘汰选手单行截断不与右侧 `—` 遥测碰撞
     expect(out.svg).not.toContain('viewBox="0 0 160 152"');
     const elimLine = /<text x="([0-9.]+)" y="([0-9.]+)"[^>]*>very-long-model[^<]*<\/text>/.exec(out.svg);
     const statsLine = /<text x="([0-9.]+)" y="[0-9.]+" text-anchor="end"[^>]*>—<\/text>/.exec(out.svg);
@@ -265,7 +375,6 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
     expect(statsLine).not.toBeNull();
     expect(Number(elimLine![1])).toBeLessThan(Number(statsLine![1]));
 
-    // 2 选手胜出在右侧时仍居主角位（在对手列表上方），且展示雕塑奖杯
     const twoRacer = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], { adoptStrategy: 'adoptB' }),
       {
@@ -275,12 +384,11 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const svg2 = renderRaceBattleReportSvg(twoRacer, { theme: 'pure-studio' });
-    expect(svg2.svg).toContain('P1 · Winner');
+    const svg2 = renderRaceBattleReportSvg(twoRacer, { style: 'editorial', theme: 'pure-studio' });
+    expect(svg2.svg).toContain('Winning Plan');
     expect(svg2.svg).toContain('viewBox="0 0 160 152"');
     expect(extractTextY(svg2.svg, 'MiniMax-M4')).toBeLessThan(extractTextY(svg2.svg, 'deepseek-r1'));
 
-    // plan_only 双角色长身份对称预算不越界（right edge ≤ 808）
     const dualJudge = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], {
         mode: 'plan_only',
@@ -299,10 +407,10 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const djSvg = renderRaceBattleReportSvg(dualJudge, { theme: 'editorial-light' });
+    const djSvg = renderRaceBattleReportSvg(dualJudge, { style: 'editorial', theme: 'editorial-light' });
     expect(djSvg.svg).toContain('Pre-Judge');
     expect(djSvg.svg).toContain('Judge');
-    // 未填充轮次圆点改为描边空心圆（避免在错误浅底上 1.1:1 不可见）
+
     const partialUndeliv = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], {
         repairRound: 2,
@@ -317,29 +425,10 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    expect(renderRaceBattleReportSvg(partialUndeliv, { theme: 'editorial-light' }).svg).toContain(
+    expect(renderRaceBattleReportSvg(partialUndeliv, { style: 'editorial', theme: 'editorial-light' }).svg).toContain(
       'fill="none" stroke="#B4322B"',
     );
 
-    // 未知/自定义引擎 ID 不得抛 TypeError，非有限持续时间/轮次不得泄漏 NaN/Infinity
-    const unknownEngineModel = buildRaceBattleReportModel(
-      sampleRace(['unknown-engine' as EngineId, 'acp:custom' as EngineId], {
-        stats: { planning: { durationMs: Number.POSITIVE_INFINITY, inputTokens: 1000, outputTokens: 200 } },
-        repairRound: Number.NaN,
-      }),
-      {
-        lang: 'en',
-        currency: 'usd',
-        cnyRate: 7.2,
-        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
-      },
-    );
-    const unknownSvg = renderRaceBattleReportSvg(unknownEngineModel, { theme: 'editorial-light' });
-    expect(unknownSvg.svg).toContain('<svg ');
-    expect(unknownSvg.svg).not.toContain('Infinity');
-    expect(unknownSvg.svg).not.toContain('NaN');
-
-    // Round 14 回归：原型键 theme='toString' 与 engine='toString'/'__proto__' 不得抛 TypeError
     const protoModel = buildRaceBattleReportModel(
       sampleRace(['toString' as EngineId, '__proto__' as EngineId]),
       {
@@ -349,11 +438,10 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const protoSvg = renderRaceBattleReportSvg(protoModel, { theme: 'toString' as never }).svg;
+    const protoSvg = renderRaceBattleReportSvg(protoModel, { style: 'editorial', theme: 'toString' as never }).svg;
     expect(protoSvg).toContain('<svg ');
     expect(protoSvg).not.toContain('function toString');
 
-    // Share-image polish regressions: P1 sheen gradient, split CJK file unit tspan, hero Builder effort, inline audit mark near model name
     const polishModel = buildRaceBattleReportModel(
       sampleRace(['claude', 'codex'], {
         adoptStrategy: 'preferB',
@@ -380,34 +468,14 @@ describe('renderRaceBattleReportSvg (Apple-modern F1 podium)', () => {
         privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
       },
     );
-    const polishSvg = renderRaceBattleReportSvg(polishModel, { theme: 'editorial-light' }).svg;
+    const polishSvg = renderRaceBattleReportSvg(polishModel, { style: 'editorial', theme: 'editorial-light' }).svg;
+    expect(polishSvg).toContain('方案胜出');
+    expect(polishSvg).not.toContain('P1 · 胜出');
     expect(polishSvg).toContain('p1-sheen-');
     expect(polishSvg).toContain('>7<tspan dx="4"');
     expect(polishSvg).toContain('>个</tspan>');
-    // Inline delivery crew status dot stays inside right column next to model name
     const auditDotMatch = polishSvg.match(/<circle cx="([\d.]+)" cy="[\d.]+" r="3\.2" fill="#1A6B40"\/>/);
     expect(auditDotMatch).toBeTruthy();
     expect(Number(auditDotMatch![1])).toBeLessThan(690);
-
-    const buildAuditModel = buildRaceBattleReportModel(
-      sampleRace(['claude', 'codex'], {
-        mode: 'build_audit',
-        roles: {
-          racerA: { engine: 'claude', modelId: 'claude-opus-4-6' },
-          racerB: { engine: 'codex', modelId: 'gpt-5.4' },
-          judge: { engine: 'claude', modelId: 'claude-opus-4-6' },
-          builder: { engine: 'codex', modelId: 'gpt-5.4', effort: 'high' },
-          auditor: { engine: 'claude', modelId: 'claude-sonnet-4-6' },
-        },
-      }),
-      {
-        lang: 'en',
-        currency: 'usd',
-        cnyRate: 7.2,
-        privacy: { redactPaths: true, hideAuditDetails: false, hideCost: false },
-      },
-    );
-    const buildAuditSvg = renderRaceBattleReportSvg(buildAuditModel, { theme: 'pure-studio' }).svg;
-    expect(buildAuditSvg).toContain('>High</text>');
   });
 });
