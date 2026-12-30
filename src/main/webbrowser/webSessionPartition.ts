@@ -317,13 +317,14 @@ export function executeWindowOpen(params: {
   d: WindowOpenDecision;
   tab?: WebTab;
   guestWin?: BrowserWindow;
+  rawUrl?: string;
   loadTabUrl: (g: WebGroup, tab: WebTab, target: string) => void;
   newTab: (g: WebGroup, target: string, isolatedOpts?: IsolatedNewTabOptions) => WebTab | null;
   focusOpenedTab?: (g: WebGroup, tab: WebTab) => void;
   sessionFor: (partition: string) => Electron.Session;
   secretRegistry?: SecretContextRegistry;
 }): Electron.WindowOpenHandlerResponse {
-  const { g, d, tab, guestWin } = params;
+  const { g, d, tab, guestWin, rawUrl } = params;
   const openerIso = resolveOpenerIsolatedMeta(g, tab, guestWin);
   if (openerIso && params.secretRegistry?.isContextTainted(openerIso.secretContextId)) {
     return { action: 'deny' };
@@ -338,18 +339,36 @@ export function executeWindowOpen(params: {
   };
   switch (d.kind) {
     case 'allow-popup': {
+      if (openerIso) {
+        // 出生期安全红线：禁止向隔离页签返回可同步窃取未守卫 about:blank WindowProxy 的 popup 句柄；
+        // 对合法 http(s) 目标降级为无 WindowProxy 关联的后台隔离新页签（window.open 返回 null），普通 SSO 客窗零回归。
+        log.info('web.pop', 'window.open → isolated tab (no WindowProxy)', {
+          sessionId: g.sessionId,
+          isolated: true,
+        });
+        const safeTarget = typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : '';
+        if (safeTarget) {
+          params.newTab(g, safeTarget, {
+            owner: 'agent',
+            partitionOverride: openerIso.partitionOverride,
+            ephemeralPartition: openerIso.ephemeralPartition,
+            secretContextId: openerIso.secretContextId,
+            callerSessionId: openerIso.callerSessionId,
+            activate: false,
+          });
+        }
+        return { action: 'deny' };
+      }
       const backgroundPopup = !openerActive;
-      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height, background: backgroundPopup, ...(openerIso ? { isolated: true } : {}) });
+      log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height, background: backgroundPopup });
       return {
         action: 'allow',
         outlivesOpener: true,
         overrideBrowserWindowOptions: popupWindowOptions(
           g,
           d,
-          params.sessionFor(openerIso ? openerIso.partitionOverride : g.partition),
-          backgroundPopup || openerIso
-            ? { ...(backgroundPopup ? { show: false } : {}), ...(openerIso ? { isolated: true } : {}) }
-            : undefined,
+          params.sessionFor(g.partition),
+          backgroundPopup ? { show: false } : undefined,
         ),
       };
     }
@@ -383,6 +402,10 @@ export function executeWindowOpen(params: {
       navCurrent(d.target);
       return { action: 'deny' };
     case 'open-external': {
+      if (openerIso) {
+        log.info('web.pop', 'window.open external denied on isolated context', { sessionId: g.sessionId, isolated: true });
+        return { action: 'deny' };
+      }
       if (harnessEnabled() && harnessOffline()) {
         log.warn('harness', 'window.open external denied by isolation policy', {
           sessionId: g.sessionId,
@@ -417,7 +440,13 @@ export function dispatchWindowOpen(params: {
   rules: WebOwnershipRule[];
   tabLimit: number;
   blockFileNavigation: (g: WebGroup, url: string, tab?: WebTab) => boolean;
-  executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow) => Electron.WindowOpenHandlerResponse;
+  executeWindowOpen: (
+    g: WebGroup,
+    d: WindowOpenDecision,
+    tab?: WebTab,
+    guestWin?: BrowserWindow,
+    rawUrl?: string,
+  ) => Electron.WindowOpenHandlerResponse;
 }): Electron.WindowOpenHandlerResponse {
   if (params.blockFileNavigation(params.g, params.details.url, params.tab)) return { action: 'deny' };
   const decision = decideWindowOpen({
@@ -431,7 +460,7 @@ export function dispatchWindowOpen(params: {
     tabFull: params.g.tabs.length >= params.tabLimit,
     popupFull: params.g.popupGuests.size >= POPUP_LIMIT,
   });
-  return params.executeWindowOpen(params.g, decision, params.tab, params.guestWin);
+  return params.executeWindowOpen(params.g, decision, params.tab, params.guestWin, params.details.url);
 }
 
 /**
@@ -494,7 +523,7 @@ export function trackGuestPopup(params: {
   cfg: () => WebBrowserSettings;
   tabLimit: () => number;
   blockFileNavigation: (g: WebGroup, url: string) => boolean;
-  executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, guestWin: BrowserWindow) => Electron.WindowOpenHandlerResponse;
+  executeWindowOpen: (g: WebGroup, d: WindowOpenDecision, guestWin: BrowserWindow, rawUrl?: string) => Electron.WindowOpenHandlerResponse;
   openerIso?: IsolatedGuestMeta;
   secretRegistry?: SecretContextRegistry;
   onIsolatedGuestClosed?: (partitionOverride: string) => void;
@@ -545,7 +574,7 @@ export function trackGuestPopup(params: {
       rules: params.cfg().ownershipRules,
       tabLimit: params.tabLimit(),
       blockFileNavigation: (grp, url) => params.blockFileNavigation(grp, url),
-      executeWindowOpen: (grp, d, _tab, gw) => params.executeWindowOpen(grp, d, gw!),
+      executeWindowOpen: (grp, d, _tab, gw, rawUrl) => params.executeWindowOpen(grp, d, gw!, rawUrl),
     }));
   gwc.on('will-navigate', (details) => {
     if (params.blockFileNavigation(g, details.url)) details.preventDefault();

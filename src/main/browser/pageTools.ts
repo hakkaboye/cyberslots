@@ -54,6 +54,7 @@ import {
   allBrowserCandidatePages,
   runListPages,
   safePageTitleOrUrl,
+  tryCloseDormantBuiltinAgentTab,
 } from "./pageListTool";
 import { clearSnapshotCaches, setPinnedPageViewport } from "./pageRuntime";
 import { replayPageRuntimeOnRebuild } from "./pageReplay";
@@ -1125,6 +1126,10 @@ export async function runClosePage(
         ),
       }),
     );
+  }
+  if (!knownRec) {
+    const dormantClosed = await tryCloseDormantBuiltinAgentTab(host, sessionId, ref, pageId);
+    if (dormantClosed) return dormantClosed;
   }
   const resolved = await resolvePage(host, sessionId, ref, pageId, "close");
   if (!guard.alive(ref)) return staleResult();

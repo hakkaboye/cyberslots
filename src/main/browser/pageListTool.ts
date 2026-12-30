@@ -121,8 +121,17 @@ async function runBuiltinSinglePage(
     tab?.secretContextId ??
     (bound ? ref?.sessionFor(bound)?.secretContextId ?? ref?.builtinPageMeta.get(bound)?.secretContextId : undefined);
   if (singleSecretCtx && host.secretRegistry?.isContextTainted(singleSecretCtx)) {
+    const taintedSingleId =
+      singlePageId ??
+      (tab
+        ? host.ledger.ensureDormantBuiltin(
+            sessionId,
+            { epoch: tab.epoch, tabId: tab.tabId },
+            owner === "agent",
+          )
+        : undefined);
     return textResult(
-      JSON.stringify([{ ...(singlePageId ? { pageId: singlePageId } : {}), tainted: true }], null, 2),
+      JSON.stringify([{ ...(taintedSingleId ? { pageId: taintedSingleId } : {}), tainted: true }], null, 2),
     );
   }
   const alias = pageShortAlias(singlePageId);
@@ -301,8 +310,15 @@ async function runBuiltinListPages(
         t.secretContextId ??
         (live ? ref?.sessionFor(live)?.secretContextId ?? ref?.builtinPageMeta.get(live)?.secretContextId : undefined);
       if (tabSecretCtx && host.secretRegistry?.isContextTainted(tabSecretCtx)) {
+        const taintedPageId =
+          pageId ??
+          host.ledger.ensureDormantBuiltin(
+            sessionId,
+            { epoch: t.epoch, tabId: t.tabId },
+            t.owner === "agent",
+          );
         return {
-          ...(pageId ? { pageId } : {}),
+          pageId: taintedPageId,
           tainted: true,
         };
       }
@@ -360,4 +376,52 @@ async function runBuiltinListPages(
     }),
   );
   return textResult(JSON.stringify(list, null, 2));
+}
+
+/**
+ * 关闭尚未绑定到 Playwright `Page` 的内置休眠/后台 agent 页签（如 `window.open` 派生的隔离页签或已冻结页签）：
+ * 无需先经 `syncBuiltinPage` 重连 CDP 即可直接由宿主 `driver.closeTab` 关闭并释放污点分区，
+ * 避免不可达 URL 或未绑定后台隔离页签把上下文永久锁死在 tainted 态。
+ */
+export async function tryCloseDormantBuiltinAgentTab(
+  host: PageToolHost,
+  sessionId: string,
+  ref: SessionBucket,
+  pageId: string,
+): Promise<PageToolResult | undefined> {
+  const driver = resolvePageDriver(host.host);
+  if (!driver.isBuiltin) return undefined;
+  const dormantKey = host.ledger.builtinKeyOf(pageId);
+  if (!dormantKey) return undefined;
+  const owner = host.ledger.ownerOfId(pageId);
+  if (owner !== undefined && owner !== sessionId) return undefined;
+  const target = driver
+    .listTabs(sessionId, { includeFrozen: true })
+    .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
+  if (!target) return undefined;
+  if (target.owner !== "agent") {
+    return textResult(
+      L(
+        "close_page 仅允许关闭 agent 标签页；用户手动打开的标签页不能由 agent 关闭",
+        "close_page can only close agent tabs; user-opened tabs cannot be closed by the agent",
+      ),
+      true,
+    );
+  }
+  const ok = await driver.closeTab(sessionId, target.tabId);
+  if (!ok) {
+    return textResult(
+      L(`关闭 agent 标签页失败：${target.tabId}`, `Failed to close agent tab: ${target.tabId}`),
+      true,
+    );
+  }
+  ref.builtinTabViewports?.delete(`${dormantKey.epoch}:${dormantKey.tabId}`);
+  host.ledger.markStale(pageId, L("标签页已关闭", "Tab closed"));
+  const isTainted = Boolean(target.secretContextId && host.secretRegistry?.isContextTainted(target.secretContextId));
+  if (isTainted) {
+    return textResult(JSON.stringify({ ok: true, pageId }));
+  }
+  return textResult(
+    L(`已关闭 agent 标签页 pageId=${pageId}`, `Closed agent tab pageId=${pageId}`),
+  );
 }

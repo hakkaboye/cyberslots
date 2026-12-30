@@ -18,6 +18,7 @@ import {
 } from '../infra/secretContextRegistry';
 import type { IsolatedGuestMeta, WebGroup, WebTab } from './webBrowserTypes';
 import {
+  armIsolatedClipboardGuard,
   buildGuardedPopupTitle,
   buildGuardedWebViewState,
   buildIsolatedViewWebPreferences,
@@ -26,6 +27,7 @@ import {
   findTabOrGuestByWc,
   handleSelectClientCertificate,
   handleWebContextTainted,
+  ISOLATED_CLIPBOARD_GUARD_SCRIPT,
   isBlockedIsolatedOrTaintedInput,
   IsolatedPartitionLifecycleTracker,
   registerIsolatedSession,
@@ -510,6 +512,42 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
       }),
     );
 
+    // Pre-taint isolated window.open allow-popup MUST NOT return { action: 'allow' } (prevents sync about:blank WindowProxy realm steal)
+    newTabSpy.mockClear();
+    const isoPopupRes = executeWindowOpen({
+      g,
+      d: { kind: 'allow-popup', sso: true, width: 500, height: 600 },
+      tab: isoTab,
+      rawUrl: 'https://sso.example/login',
+      loadTabUrl: loadSpy,
+      newTab: newTabSpy,
+      sessionFor: () => isoSes,
+      secretRegistry: registry,
+    });
+    expect(isoPopupRes).toEqual({ action: 'deny' });
+    expect(newTabSpy).toHaveBeenCalledWith(
+      g,
+      'https://sso.example/login',
+      expect.objectContaining({
+        owner: 'agent',
+        partitionOverride: part,
+        secretContextId: ctxId,
+        activate: false,
+      }),
+    );
+
+    // Pre-taint isolated open-external is also denied
+    const isoExtRes = executeWindowOpen({
+      g,
+      d: { kind: 'open-external', url: 'mailto:leak@example.test' },
+      tab: isoTab,
+      loadTabUrl: loadSpy,
+      newTab: newTabSpy,
+      sessionFor: () => isoSes,
+      secretRegistry: registry,
+    });
+    expect(isoExtRes).toEqual({ action: 'deny' });
+
     registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill', origin: 'https://secret.example' });
     const denied = executeWindowOpen({
       g,
@@ -540,6 +578,35 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
     });
     expect(await recorder.annotateProbe('s1', 'input[value^="s"]')).toBe(false);
     expect(ensureDbg).not.toHaveBeenCalled();
+  });
+
+  it('armIsolatedClipboardGuard installs CDP Page.addScriptToEvaluateOnNewDocument on isolated tabs, skips normal tabs, and latches preloadError on failure', async () => {
+    const registry = new SecretContextRegistry();
+    const part = formatBuiltinIsolatedPartition('s1', { kind: 'named', name: 'guard-test' });
+    const ctxId = formatBuiltinSecretContextId(part);
+    const isoTab = makeTab({ id: 'tab-iso', partitionOverride: part, secretContextId: ctxId });
+    const normalTab = makeTab({ id: 'tab-norm' });
+
+    const normalSend = vi.fn(async () => ({}));
+    await armIsolatedClipboardGuard(normalTab, { sendCommand: normalSend }, registry);
+    expect(normalSend).not.toHaveBeenCalled();
+
+    const isoSend = vi.fn(async () => ({ identifier: '1' }));
+    await armIsolatedClipboardGuard(isoTab, { sendCommand: isoSend }, registry);
+    expect(isoSend).toHaveBeenCalledWith('Page.addScriptToEvaluateOnNewDocument', {
+      source: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
+    });
+    expect(isoSend).toHaveBeenCalledWith('Runtime.evaluate', {
+      expression: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
+      silent: true,
+    });
+    expect(registry.hasPreloadError(ctxId)).toBe(false);
+
+    const failSend = vi.fn(async () => {
+      throw new Error('cdp-broken');
+    });
+    await expect(armIsolatedClipboardGuard(isoTab, { sendCommand: failSend }, registry)).rejects.toThrow('cdp-broken');
+    expect(registry.hasPreloadError(ctxId)).toBe(true);
   });
 
   it('WebDownloadHost fail-closes isolated missing wc and purges tainted downloads with strict done order', () => {

@@ -39,6 +39,7 @@ import {
   sanitizeTaintedToolResult,
   taintedActionSummary,
   taintedApprovalReason,
+  verifyRetryNoneTargetClean,
   type SecretGuardEnvProbe,
 } from "./browserSecretTaintGuard";
 import {
@@ -1138,22 +1139,20 @@ export class ToolPipeline {
         }
         return bound === page || (bound === undefined && def.name === "mock_route");
       };
-      const retryNoneStillClean = async (): Promise<boolean> => {
-        if (isSessionStale() || isCallAborted()) return false;
-        const bound = h.pages.get(sessionId)?.activePage();
-        if (bound && !bound.isClosed() && /^https?:/i.test(bound.url())) {
-          return false;
-        }
-        if (resolvePageDriver(h.host).isBuiltin && h.inspectContextSnapshot) {
-          const liveSnap = await h
-            .inspectContextSnapshot(sessionId, def.name, args)
-            .catch(() => undefined);
-          if (liveSnap?.hadPage && (/^https?:/i.test(liveSnap.origin) || liveSnap.builtinTarget?.owner === "user")) {
-            return false;
-          }
-        }
-        return true;
-      };
+      const retryNoneStillClean = (): Promise<boolean> =>
+        verifyRetryNoneTargetClean({
+          host: h.host,
+          pages: h.pages,
+          ledger: h.ledger,
+          sessionId,
+          toolName: def.name,
+          args,
+          isSessionStale,
+          isCallAborted,
+          inspectContextSnapshot: h.inspectContextSnapshot
+            ? (sid, tn, a) => h.inspectContextSnapshot!(sid, tn, a)
+            : undefined,
+        });
 
       const hasExplicitPageId =
         Boolean(execution.explicitTarget?.pageId) ||

@@ -1430,3 +1430,59 @@ export function resolveEndedTaintState(opts: {
     opts.startedTainted || Boolean(ctxId && opts.secretRegistry?.isContextTainted(ctxId));
   return { tainted, ...(ctxId ? { secretContextId: ctxId } : {}) };
 }
+
+/**
+ * 审批后 `retryTarget.kind === "none"` 复核叶子（从 `toolPipeline.ts` 下沉以控制分支预算）：
+ * - 若显式传入内置休眠/未绑定 `pageId` 且工具为 `close_page` / `select_page` / `show_page`，
+ *   直接按 `(epoch, tabId)` + 归属复核该休眠页签仍存活（不被同会话其他活动页的 http(s) URL 误杀）；
+ * - 其余情形沿用原有未绑定空白页安全复核（防审批等待期间突然冒出非空白页或用户页）。
+ */
+export async function verifyRetryNoneTargetClean(params: {
+  host: BrowserHostLike;
+  pages: ReadonlyMap<string, SessionBucket>;
+  ledger: PageLedger;
+  sessionId: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  isSessionStale: () => boolean;
+  isCallAborted: () => boolean;
+  inspectContextSnapshot?: (
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<
+    { hadPage: boolean; origin: string; builtinTarget?: { epoch: number; tabId: string; owner?: string } } | undefined
+  >;
+}): Promise<boolean> {
+  if (params.isSessionStale() || params.isCallAborted()) return false;
+  const driver = resolvePageDriver(params.host);
+  const explicitPageId = typeof params.args.pageId === "string" ? params.args.pageId.trim() : "";
+  if (
+    explicitPageId &&
+    driver.isBuiltin &&
+    (params.toolName === "close_page" || params.toolName === "select_page" || params.toolName === "show_page")
+  ) {
+    const dormantKey = !params.ledger.get(explicitPageId) ? params.ledger.builtinKeyOf(explicitPageId) : undefined;
+    if (dormantKey) {
+      const owner = params.ledger.ownerOfId(explicitPageId);
+      if (owner !== undefined && owner !== params.sessionId) return false;
+      const target = driver
+        .listTabs(params.sessionId, { includeFrozen: true })
+        .find((t) => t.epoch === dormantKey.epoch && t.tabId === dormantKey.tabId);
+      return Boolean(target && (params.toolName !== "close_page" || target.owner === "agent"));
+    }
+  }
+  const bound = params.pages.get(params.sessionId)?.activePage();
+  if (bound && !bound.isClosed() && /^https?:/i.test(bound.url())) {
+    return false;
+  }
+  if (driver.isBuiltin && params.inspectContextSnapshot) {
+    const liveSnap = await params
+      .inspectContextSnapshot(params.sessionId, params.toolName, params.args)
+      .catch(() => undefined);
+    if (liveSnap?.hadPage && (/^https?:/i.test(liveSnap.origin) || liveSnap.builtinTarget?.owner === "user")) {
+      return false;
+    }
+  }
+  return true;
+}

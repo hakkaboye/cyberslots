@@ -29,6 +29,7 @@ import {
   type SecretContextRegistry,
 } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
+import { withTimeout } from '../util/async';
 import { redactUrlForTool } from '../util/urlRedact';
 import { clearNetBuffers } from './netCapture';
 import { resetRecordState } from './recordArtifacts';
@@ -355,6 +356,128 @@ export function buildPopupGuestWebPreferences(
     focusOnNavigation: false,
     preload: join(preloadDir, isolated ? '../preload/isolatedGuard.cjs' : '../preload/webview.cjs'),
   };
+}
+
+/**
+ * 隔离页签出生期主世界不可旁路剪贴板引擎守卫脚本（经 `Page.addScriptToEvaluateOnNewDocument`
+ * 在主帧、同源/跨源 OOPIF、`about:blank`、`srcdoc`、`blob:`、`javascript:`、`sandbox`、`<object>`
+ * 全帧首条页面脚本之前同步注入）：
+ *
+ * 根治 Electron 44.5.1 / Blink `Document::open()` 擦除 `window` 事件监听（含隔离世界 preload 监听）
+ * 的实测绕过漏洞：
+ * 1. 预捕获全部原生内建方法（抗 `String.prototype` / `Function.prototype` 篡改），单次原始字符串强转
+ *    （抗有状态 `{ toString }` TOCTOU），以 `writable:false, configurable:false` 锁死
+ *    `Document.prototype.execCommand` 拦截 `copy`/`cut`（其余编辑命令零回归）；
+ * 2. 以 `writable:false, configurable:false` 包装 `Document.prototype.open`/`write`/`writeln`，
+ *    每次调用后立即在目标文档 `defaultView` 补挂 `{ capture: true }` `copy`/`cut` 监听；
+ * 3. 全程 `'use strict'` 且通过 `configurable !== false` 判定保持幂等，不向全局暴露任何可探测标志。
+ */
+export const ISOLATED_CLIPBOARD_GUARD_SCRIPT = `(() => {
+  'use strict';
+  try {
+    const docProto = Document.prototype;
+    const callFn = Function.prototype.call;
+    const applyFn = Function.prototype.apply;
+    const defineProp = Object.defineProperty;
+    const getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    const strToLower = String.prototype.toLowerCase;
+    const strTrim = String.prototype.trim;
+    const strCtor = String;
+    const addEvt = EventTarget.prototype.addEventListener;
+    const preventDef = Event.prototype.preventDefault;
+    const stopImm = Event.prototype.stopImmediatePropagation;
+    const defaultViewDesc = getOwnPropDesc(docProto, 'defaultView');
+    const getDefaultView = defaultViewDesc && typeof defaultViewDesc.get === 'function' ? defaultViewDesc.get : null;
+    const winRef = window;
+    const blockCopy = function (e) {
+      try { callFn.call(preventDef, e); } catch {}
+      try { callFn.call(stopImm, e); } catch {}
+    };
+    const armTargetWindow = function (doc) {
+      let targetWin = winRef;
+      if (doc && getDefaultView) {
+        try {
+          const dv = callFn.call(getDefaultView, doc);
+          if (dv) targetWin = dv;
+        } catch {}
+      }
+      try { callFn.call(addEvt, targetWin, 'copy', blockCopy, { capture: true }); } catch {}
+      try { callFn.call(addEvt, targetWin, 'cut', blockCopy, { capture: true }); } catch {}
+    };
+    armTargetWindow(null);
+    const execDesc = getOwnPropDesc(docProto, 'execCommand');
+    if (execDesc && execDesc.configurable !== false && typeof execDesc.value === 'function') {
+      const origExec = execDesc.value;
+      defineProp(docProto, 'execCommand', {
+        value: function execCommand(commandId, showUI, value) {
+          if (typeof commandId === 'symbol') return false;
+          const cmd = strCtor(commandId);
+          const norm = callFn.call(strTrim, callFn.call(strToLower, cmd));
+          if (norm === 'copy' || norm === 'cut') return false;
+          return callFn.call(origExec, this, cmd, showUI, value);
+        },
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    }
+    const wrapDocReset = function (methodName) {
+      const desc = getOwnPropDesc(docProto, methodName);
+      if (!desc || desc.configurable === false || typeof desc.value !== 'function') return;
+      const orig = desc.value;
+      defineProp(docProto, methodName, {
+        value: function () {
+          const res = applyFn.call(orig, this, arguments);
+          armTargetWindow(this);
+          return res;
+        },
+        writable: false,
+        configurable: false,
+        enumerable: true,
+      });
+    };
+    wrapDocReset('open');
+    wrapDocReset('write');
+    wrapDocReset('writeln');
+  } catch {}
+})();`;
+
+const ISOLATED_GUARD_CDP_TIMEOUT_MS = 3_000;
+
+/**
+ * 为隔离页签安装 CDP `Page.addScriptToEvaluateOnNewDocument` 剪贴板守卫（普通页签零开销跳过）。
+ * 若安装失败，fail-closed 标记 `secretRegistry.markPreloadError(ctxId)` 并抛出，阻断任何凭据解密。
+ */
+export async function armIsolatedClipboardGuard(
+  tab: Pick<WebTab, 'id' | 'secretContextId' | 'partitionOverride'>,
+  dbg: Pick<Electron.Debugger, 'sendCommand'>,
+  registry?: SecretContextRegistry,
+  isCurrent?: () => boolean,
+): Promise<void> {
+  if (!isTabIsolated(tab)) return;
+  if (isCurrent && !isCurrent()) return;
+  try {
+    await withTimeout(
+      dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+        source: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
+      }),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_CLIPBOARD_GUARD_TIMEOUT',
+    );
+    await withTimeout(
+      dbg.sendCommand('Runtime.evaluate', {
+        expression: ISOLATED_CLIPBOARD_GUARD_SCRIPT,
+        silent: true,
+      }),
+      ISOLATED_GUARD_CDP_TIMEOUT_MS,
+      'ISOLATED_CLIPBOARD_GUARD_EVAL_TIMEOUT',
+    ).catch(() => undefined);
+  } catch (err) {
+    const ctxId = secretContextIdOfTab(tab);
+    if (ctxId) registry?.markPreloadError(ctxId);
+    log.error('web.preload', 'isolated tab CDP clipboard guard install failed', { tabId: tab.id }, err);
+    throw err;
+  }
 }
 
 /**

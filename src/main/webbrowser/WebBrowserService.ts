@@ -110,6 +110,7 @@ import {
   type IsolatedNewTabOptions,
 } from './webSessionPartition';
 import {
+  armIsolatedClipboardGuard,
   buildGuardedPopupTitle,
   buildGuardedWebViewState,
   buildIsolatedViewWebPreferences,
@@ -1096,7 +1097,7 @@ export class WebBrowserService {
         rules: this.cfg().ownershipRules,
         tabLimit: this.tabLimit(),
         blockFileNavigation: (grp, url, t) => this.blockNavigation(grp, url, t),
-        executeWindowOpen: (grp, d, t, gw) => this.executeWindowOpen(grp, d, t, gw),
+        executeWindowOpen: (grp, d, t, gw, rawUrl) => this.executeWindowOpen(grp, d, t, gw, rawUrl),
       }));
     wc.on('did-create-window', (win) => this.trackGuestPopup(g, win, resolveOpenerIsolatedMeta(g, tab)));
 
@@ -1166,9 +1167,15 @@ export class WebBrowserService {
     });
   }
 
-  private executeWindowOpen(g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow): Electron.WindowOpenHandlerResponse {
+  private executeWindowOpen(
+    g: WebGroup,
+    d: WindowOpenDecision,
+    tab?: WebTab,
+    guestWin?: BrowserWindow,
+    rawUrl?: string,
+  ): Electron.WindowOpenHandlerResponse {
     return executeWindowOpen({
-      g, d, tab, guestWin,
+      g, d, tab, guestWin, rawUrl,
       loadTabUrl: (grp, t, target) => this.loadTabUrl(grp, t, target),
       newTab: (grp, target, isolatedOpts) => this.newTab(grp, target, false, isolatedOpts),
       focusOpenedTab: (grp, t) => this.focusNewTabWhenCommitted(grp, t),
@@ -1184,7 +1191,7 @@ export class WebBrowserService {
       cfg: () => this.cfg(),
       tabLimit: () => this.tabLimit(),
       blockFileNavigation: (grp, url) => this.blockNavigation(grp, url),
-      executeWindowOpen: (grp, d, gw) => this.executeWindowOpen(grp, d, undefined, gw),
+      executeWindowOpen: (grp, d, gw, rawUrl) => this.executeWindowOpen(grp, d, undefined, gw, rawUrl),
       openerIso,
       secretRegistry: this.secretRegistry,
       onIsolatedGuestClosed: (part) => { void this.tryClearAndReleasePartition(part); },
@@ -2365,6 +2372,7 @@ export class WebBrowserService {
     }, (flags) => {
       if (flags.captureReady) tab.debuggerDeferred = false;
     }, () => tab.captureEpoch === epoch);
+    await armIsolatedClipboardGuard(tab, dbg, this.secretRegistry, () => tab.captureEpoch === epoch);
   }
 
   /** message / detach 监听绑定（同一 debugger 只绑一次）。 */
