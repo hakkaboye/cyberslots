@@ -63,10 +63,34 @@ const TAIL_SCAN_MAX_MESSAGES = 256;
 const MAX_TAIL_JOURNAL_REPLAY_BYTES = 1 * 1024 * 1024;
 const JOURNAL_FACTS_TAIL_BYTES = 1 * 1024 * 1024;
 export const STREAMING_COLD_READ_THRESHOLD_BYTES = 2 * 1024 * 1024;
-export const STREAMING_CHUNK_BYTES = 32 * 1024;
+export const STREAMING_CHUNK_BYTES = 128 * 1024;
 
 function isJsonWsByte(b: number): boolean {
   return b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d;
+}
+
+/**
+ * 在 raw Buffer 中沿 JSON 字符串内部高速前跳（底层 C++ `Buffer.indexOf(0x22)`）：
+ * - 若 `escaped` 为真，仅消费当前被转义字节并返回下一步位置；
+ * - 否则直接跳至下一个 `"`，通过向前计数连续 `\\`（下界钳到 `i`，保证已消费的转义不重复计入）
+ *   判断该 `"` 是否未转义；
+ * - 若当前块余段无 `"`，检查块尾连续 `\\` 奇偶性以维护跨块转义状态。
+ */
+function scanJsonStringChunk(
+  buf: Buffer,
+  i: number,
+  escaped: boolean,
+): { nextI: number; inString: boolean; escaped: boolean } {
+  if (escaped) return { nextI: i, inString: true, escaped: false };
+  const q = buf.indexOf(0x22, i);
+  if (q === -1) {
+    let bs = 0;
+    for (let k = buf.length - 1; k >= i && buf[k] === 0x5c; k -= 1) bs += 1;
+    return { nextI: buf.length - 1, inString: true, escaped: (bs & 1) === 1 };
+  }
+  let bs = 0;
+  for (let k = q - 1; k >= i && buf[k] === 0x5c; k -= 1) bs += 1;
+  return { nextI: q, inString: (bs & 1) === 1, escaped: false };
 }
 
 /** 合并快照与非空 journal 的最新磁盘 mtime（任一文件发生非 ENOENT stat 异常时返 Date.now() 防错误跳过）。 */
@@ -158,8 +182,8 @@ export function isAnyStateBusyForFlush<T extends FlushableSessionLike>(
 }
 
 /**
- * 面向大快照（>2 MiB）的 raw `Buffer` 32 KiB 流式对象扫描内核：
- * 逐块扫描顶层 JSON 对象字节区间，严禁拼 >32 KiB 的无界 JS 整包字符串。
+ * 面向大快照（>2 MiB）的 raw `Buffer` 128 KiB（`STREAMING_CHUNK_BYTES`）流式对象扫描内核：
+ * 逐块扫描顶层 JSON 对象字节区间，严禁拼无界 JS 整包字符串。
  * 语法异常或非数组时严格返回 `snapshotCorrupt: true`，与 `JSON.parse` 语义一致。
  */
 export async function streamSnapshotMessagesAsync(
@@ -209,14 +233,15 @@ export async function streamSnapshotMessagesAsync(
       }
       let objSliceStart = state === 'in-obj' ? 0 : -1;
       for (let i = 0; i < buf.length; i += 1) {
-        const b = buf[i]!;
         if (state === 'in-obj') {
           if (inString) {
-            if (escaped) escaped = false;
-            else if (b === 0x5c) escaped = true; // '\\'
-            else if (b === 0x22) inString = false; // '"'
+            const scanned = scanJsonStringChunk(buf, i, escaped);
+            i = scanned.nextI;
+            inString = scanned.inString;
+            escaped = scanned.escaped;
             continue;
           }
+          const b = buf[i]!;
           if (b === 0x22) {
             inString = true;
           } else if (b === 0x7b) {
@@ -224,15 +249,20 @@ export async function streamSnapshotMessagesAsync(
           } else if (b === 0x7d) {
             depth -= 1;
             if (depth === 0) {
-              const part = Buffer.from(buf.subarray(objSliceStart, i + 1));
-              objChunks.push(part);
-              objChunkLen += part.length;
-              const rawBuf = objChunks.length === 1 ? objChunks[0]! : Buffer.concat(objChunks, objChunkLen);
-              objChunks = [];
-              objChunkLen = 0;
+              let jsonStr: string;
+              if (objChunks.length === 0) {
+                jsonStr = buf.toString('utf8', objSliceStart, i + 1);
+              } else {
+                const part = buf.subarray(objSliceStart, i + 1);
+                objChunks.push(part);
+                objChunkLen += part.length;
+                jsonStr = Buffer.concat(objChunks, objChunkLen).toString('utf8');
+                objChunks = [];
+                objChunkLen = 0;
+              }
               objSliceStart = -1;
               try {
-                onMessage(JSON.parse(rawBuf.toString('utf8')) as UnifiedMessage);
+                onMessage(JSON.parse(jsonStr) as UnifiedMessage);
               } catch {
                 return { snapshotBytes, snapshotCorrupt: true };
               }
@@ -241,6 +271,7 @@ export async function streamSnapshotMessagesAsync(
           }
           continue;
         }
+        const b = buf[i]!;
 
         if (isJsonWsByte(b)) continue;
         if (state === 'start') {
@@ -307,7 +338,7 @@ export async function streamSnapshotMessagesAsync(
   return { snapshotBytes, snapshotCorrupt: false };
 }
 
-/** 面向超大快照（>2 MiB）的流式数组解析器（复用 raw Buffer 32 KiB 扫描内核）。 */
+/** 面向超大快照（>2 MiB）的流式数组解析器（复用 raw Buffer 128 KiB `STREAMING_CHUNK_BYTES` 扫描内核）。 */
 export async function readSnapshotMessagesStreamingAsync(snapFile: string): Promise<{
   messages: UnifiedMessage[];
   snapshotBytes: number;
@@ -329,7 +360,7 @@ export interface SnapshotWindowIndexEntry {
 
 /**
  * 4 门控通过后的轻量窗口索引 + 定向字节切片读取器（51 MB 快照堆峰 < 4 MiB）：
- * 单遍 raw `Buffer` 32 KiB 扫描顶层 `{start, end, id}`（严格 `depth === 1` 的顶层 `"id"` 键），
+ * 单遍 raw `Buffer` 128 KiB（`STREAMING_CHUNK_BYTES`）扫描顶层 `{start, end, id}`（严格 `depth === 1` 的顶层 `"id"` 键），
  * 仅对目标窗口 `[startIdx, startIdx + limit)` 与 `refreshIds` 定向 `fh.read + JSON.parse`。
  */
 export async function sliceSnapshotWindowAsync(
@@ -384,6 +415,13 @@ export async function sliceSnapshotWindowAsync(
         }
       }
       for (let i = 0; i < buf.length; i += 1) {
+        if (state === 'in-obj' && inString && !expectingKey && !capturingId) {
+          const scanned = scanJsonStringChunk(buf, i, escaped);
+          i = scanned.nextI;
+          inString = scanned.inString;
+          escaped = scanned.escaped;
+          continue;
+        }
         const b = buf[i]!;
         if (state === 'in-obj') {
           if (inString) {
@@ -582,7 +620,7 @@ export async function sliceSnapshotWindowAsync(
 /**
  * 唯一共享异步恢复核（供 `MessageStore.stateAsync(retainEvidence: true)` 与 `readColdRecoveryAsync(retainEvidence: false)` 同源消费）：
  * ≤2 MiB 走 `readRawSnapshotAndJournalAsync` + `replaySnapshotAndJournal`，
- * >2 MiB 自动切 raw `Buffer` 32 KiB 流式对象解析并共用同一套 journal 重放 + reconcile 逻辑。
+ * >2 MiB 自动切 raw `Buffer` 128 KiB（`STREAMING_CHUNK_BYTES`）流式对象解析并共用同一套 journal 重放 + reconcile 逻辑。
  */
 export async function recoverSnapshotAndJournalAsync(opts: {
   sessionId: string;
@@ -983,7 +1021,7 @@ export async function scanSnapshotFacts(
     log.warn('messageStore', 'startup snapshot stat failed', { file }, err);
     return { hasHistory: true, maxTurnId: 0, degraded: true };
   }
-  // 单遍 raw Buffer 32 KiB 扫描（StringDecoder 防止跨块多字节 UTF-8 拆分）。
+  // 单遍 raw Buffer 128 KiB（STREAMING_CHUNK_BYTES）扫描（StringDecoder 防止跨块多字节 UTF-8 拆分）。
   let seen = 0;
   const decoder = new StringDecoder('utf8');
   try {

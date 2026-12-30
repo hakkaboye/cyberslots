@@ -10,11 +10,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import {
   INLINE_DEFERRED_TRANSCRIPT_REF,
+  MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS,
+  MAX_TERMINAL_PROGRESS_TAIL_LINES,
   OFFLOAD_TRANSCRIPT_MIN_BYTES,
   copyTranscriptSidecars,
   guardUnoffloadedLargeFields,
   hasOffloadableToolBlobs,
   hasOffloadableTranscript,
+  hasSlimmableTerminalProgressTail,
   inspectLargeKnownSubfields,
   inspectUnoffloadedLargeFields,
   logLargeKnownSubfieldsIfNeeded,
@@ -23,6 +26,7 @@ import {
   isSafeSessionId,
   isSafeSidecarRef,
   offloadTerminalToolBlobs,
+  offloadTerminalToolBlobsAndMerge,
   offloadTerminalTranscripts,
   projectMessagesForDesktop,
   readToolBlobSidecarAsync,
@@ -30,6 +34,7 @@ import {
   readTranscriptSidecarAsync,
   readTranscriptSidecarSync,
   rehydrateToolCardForFoldSync,
+  slimTerminalProgressTails,
   transcriptSidecarDir,
 } from './transcriptSidecar';
 import { reconcilePersistedMessages } from './session/sessionPersistenceHelpers';
@@ -392,5 +397,96 @@ describe('reconcilePersistedMessages · healLegacyCommandEcho 幂等性', () => 
     expect((second[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.text).toBe(
       `${cmd}\n${cmd}\nreal output`,
     );
+  });
+});
+
+describe('transcriptSidecar · 历史终态膨胀 progress.tail 瘦身', () => {
+  it('将终态卡 200×8KB 的 progress.tail 瘦身至 ≤40 行 × ≤300 字符，且不触碰进行中卡、transcript 与 content.text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-tail-slim-'));
+    try {
+      const bloatedTail = Array.from({ length: 200 }, (_, i) => `${'x'.repeat(8100)}-line-${i}`);
+      const fullResult = 'R'.repeat(4096);
+      const terminalCard: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        kind: 'tool_call',
+        id: 'task-bloated',
+        turnId: 1,
+        toolCallId: 'tc-bloated',
+        title: 'Agent',
+        toolKind: 'task',
+        status: 'failed',
+        content: {
+          text: fullResult,
+          progress: {
+            line: 'done',
+            tail: bloatedTail,
+            transcript: [{ seq: 1, kind: 'text', text: 'lossless-transcript-body', ts: 1 }],
+          },
+        },
+        createdAt: 1,
+      };
+      const liveCard: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        ...terminalCard,
+        id: 'task-live',
+        toolCallId: 'tc-live',
+        status: 'in_progress',
+      };
+      const smallOversizeCard: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        ...terminalCard,
+        id: 'task-small-oversize',
+        toolCallId: 'tc-small-oversize',
+        content: {
+          progress: {
+            line: 'done',
+            // 单行略超 300 字符但总计 < 8 KiB：不得触发历史快照全量重写
+            tail: ['y'.repeat(350)],
+          },
+        },
+      };
+
+      const cjkOver8kCard: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+        ...terminalCard,
+        id: 'task-cjk-over-8k',
+        toolCallId: 'tc-cjk-over-8k',
+        content: {
+          progress: {
+            line: 'done',
+            // 3000 汉字 = 9000 UTF-8 字节（>= 8192），即使 UTF-16 长度 < 8192 也必须命中瘦身
+            tail: ['中'.repeat(3000)],
+          },
+        },
+      };
+
+      expect(hasSlimmableTerminalProgressTail([liveCard])).toBe(false);
+      expect(hasSlimmableTerminalProgressTail([smallOversizeCard])).toBe(false);
+      expect(hasSlimmableTerminalProgressTail([cjkOver8kCard])).toBe(true);
+      const slimCjk = slimTerminalProgressTails([cjkOver8kCard]);
+      expect(slimCjk.offloadedCards).toBe(1);
+      expect(hasSlimmableTerminalProgressTail(slimCjk.messages)).toBe(false);
+      expect(hasSlimmableTerminalProgressTail([terminalCard])).toBe(true);
+
+      const projected = projectMessagesForDesktop([liveCard, terminalCard]);
+      expect((projected[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.tail).toHaveLength(200);
+      const projTermTail = (projected[1] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.tail ?? [];
+      expect(projTermTail.length).toBeLessThanOrEqual(MAX_TERMINAL_PROGRESS_TAIL_LINES);
+      expect(projTermTail.every((l) => l.length <= MAX_TERMINAL_PROGRESS_TAIL_LINE_CHARS)).toBe(true);
+      expect(projTermTail.at(-1)?.endsWith('-line-199')).toBe(true);
+
+      const merged = await offloadTerminalToolBlobsAndMerge(dir, 's-tail', {
+        messages: [liveCard, terminalCard],
+        replacements: new Map(),
+        offloadedCards: 0,
+        offloadedBytes: 0,
+      });
+      expect(merged.offloadedCards).toBe(1);
+      expect(merged.offloadedBytes).toBeGreaterThan(1_500_000);
+      const slimCard = merged.messages[1] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+      expect(slimCard.content?.text).toBe(fullResult);
+      expect(slimCard.content?.progress?.transcript).toEqual([{ seq: 1, kind: 'text', text: 'lossless-transcript-body', ts: 1 }]);
+      expect(hasSlimmableTerminalProgressTail(merged.messages)).toBe(false);
+      // 二次运行幂等
+      expect(slimTerminalProgressTails(merged.messages).offloadedCards).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
