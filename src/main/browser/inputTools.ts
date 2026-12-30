@@ -22,7 +22,13 @@ import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import type { SessionBucket } from "./sessionBucket";
 import type { ExecutionContext } from "./sessionGate";
-import { textResult, type PageToolResult } from "./toolResult";
+import {
+  completeOutcome,
+  deferredOutcome,
+  textResult,
+  type PageToolResult,
+  type ToolRunOutcome,
+} from "./toolResult";
 import { isDialogBlockedToolSpec } from "./toolSpec";
 import {
   summarizeDragArgs,
@@ -109,7 +115,10 @@ export interface InputToolsHost {
   ) => Promise<string | undefined>;
   cdpSession: (ref: PageRuntimeSession, page: Page) => Promise<CDPSession>;
   uploadExecErrors: WeakSet<object>;
-  awaitDialogSettle?: (sessionId: string) => Promise<void>;
+  awaitDialogSettle?: (
+    sessionId: string,
+    opts?: { page?: Page; pageId?: string; owningBarrierId?: string },
+  ) => Promise<void>;
   refreshPageInfo?: (ref: PageRuntimeSession, page: Page) => Promise<void>;
   pageIdOf?: (page: Page) => string | undefined;
   getPageTitle?: (ref: PageRuntimeSession, page: Page) => string | undefined;
@@ -288,22 +297,40 @@ export async function runDragTool(
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
 }
 
-export async function runHandleDialogTool(
+export interface HandleDialogOutcomeOptions {
+  isCurrent?: () => boolean;
+  dialogEpoch?: number;
+  owningBarrierId?: string;
+}
+
+/**
+ * `handle_dialog` 两段延续协议（供 ToolPipeline / browserToolRunner 调用，绝不提前展平）：
+ * - Phase 1（救援读锁内）：摘除 pendingDialog 并执行 accept/dismiss，随后立即返回 `deferred` 释放救援锁；
+ * - Phase 2（锁外 `resume()`）：有界等待 `owningBarrierId` + 目标页屏障收敛，复核 `dialogEpoch` /
+ *   `!page.isClosed()` / `isCurrent()` 后刷新页面信息并（在二次复核通过后）追加快照。
+ */
+export async function runHandleDialogToolOutcome(
   h: InputToolsHost,
   sessionId: string,
   ref: PageRuntimeSession | undefined,
   args: Record<string, unknown>,
-): Promise<PageToolResult> {
+  opts?: HandleDialogOutcomeOptions,
+): Promise<ToolRunOutcome> {
   const pending = ref?.pendingDialog;
   if (!ref || !pending) {
-    return textResult(
-      L(
-        "当前页面没有待处理的 JavaScript 对话框（alert/confirm/prompt/beforeunload）",
-        "No pending JavaScript dialog (alert/confirm/prompt/beforeunload) on current page",
+    return completeOutcome(
+      textResult(
+        L(
+          "当前页面没有待处理的 JavaScript 对话框（alert/confirm/prompt/beforeunload）",
+          "No pending JavaScript dialog (alert/confirm/prompt/beforeunload) on current page",
+        ),
+        true,
       ),
-      true,
     );
   }
+  const regEntry = ref.bucket.pendingDialogForPage(pending.page);
+  const expectedEpoch = opts?.dialogEpoch ?? regEntry?.dialogEpoch;
+  const owningBarrierId = opts?.owningBarrierId ?? regEntry?.owningBarrierId;
   const action = args.action as "accept" | "dismiss";
   const promptText = typeof args.promptText === "string" ? args.promptText : undefined;
   ref.pendingDialog = undefined;
@@ -315,42 +342,81 @@ export async function runHandleDialogTool(
       await pending.dialog.dismiss();
     }
   } catch (err) {
-    return textResult(
-      L(
-        `处理对话框失败（dialog:${pending.type}）：${err instanceof Error ? err.message : String(err)}`,
-        `Failed to handle dialog (dialog:${pending.type}): ${err instanceof Error ? err.message : String(err)}`,
+    return completeOutcome(
+      textResult(
+        L(
+          `处理对话框失败（dialog:${pending.type}）：${err instanceof Error ? err.message : String(err)}`,
+          `Failed to handle dialog (dialog:${pending.type}): ${err instanceof Error ? err.message : String(err)}`,
+        ),
+        true,
       ),
-      true,
     );
   }
-  await h.awaitDialogSettle?.(sessionId);
-  const targetPage = !pending.page.isClosed() ? pending.page : ref.page;
-  if (targetPage && !targetPage.isClosed()) {
-    await h.refreshPageInfo?.(ref, targetPage);
-  }
-  const actionLabel = action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
-  const promptNote =
-    action === "accept" && promptText !== undefined
-      ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
-      : "";
-  const targetTag =
-    targetPage && !targetPage.isClosed()
-      ? formatTargetTag(
-          buildTargetIdentity(
-            targetPage,
-            h.pageIdOf?.(targetPage),
-            h.getPageTitle?.(ref, targetPage) ?? ref.pageTitle,
-          ),
-        )
-      : "";
-  const base = L(
-    `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
-    `${actionLabel} dialog:${pending.type}${promptNote}`,
-  ) + targetTag;
-  if (targetPage && !targetPage.isClosed()) {
-    return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
-  }
-  return textResult(base);
+
+  return deferredOutcome(async () => {
+    const targetPage = !pending.page.isClosed() ? pending.page : ref.page;
+    const targetPageId = targetPage ? h.pageIdOf?.(targetPage) : undefined;
+    if (opts !== undefined) {
+      await h.awaitDialogSettle?.(sessionId, {
+        ...(targetPage ? { page: targetPage } : {}),
+        ...(targetPageId ? { pageId: targetPageId } : {}),
+        ...(owningBarrierId ? { owningBarrierId } : {}),
+      });
+    } else {
+      await h.awaitDialogSettle?.(sessionId);
+    }
+
+    const stillSafeToRefresh = (): boolean => {
+      if (opts?.isCurrent && !opts.isCurrent()) return false;
+      if (!targetPage || targetPage.isClosed()) return false;
+      if (expectedEpoch !== undefined) {
+        const latest = ref.bucket.pendingDialogForPage(targetPage);
+        if (latest && latest.dialogEpoch !== expectedEpoch) return false;
+      }
+      return true;
+    };
+
+    if (stillSafeToRefresh()) {
+      await h.refreshPageInfo?.(ref, targetPage);
+    }
+    const actionLabel =
+      action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
+    const promptNote =
+      action === "accept" && promptText !== undefined
+        ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
+        : "";
+    const targetTag =
+      targetPage && !targetPage.isClosed()
+        ? formatTargetTag(
+            buildTargetIdentity(
+              targetPage,
+              h.pageIdOf?.(targetPage),
+              h.getPageTitle?.(ref, targetPage) ?? ref.pageTitle,
+            ),
+          )
+        : "";
+    const base =
+      L(
+        `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
+        `${actionLabel} dialog:${pending.type}${promptNote}`,
+      ) + targetTag;
+    // 写入 uidRegistry / lastSnapshotText 前再次复核 dialogEpoch、!page.isClosed() 与 isCurrent()
+    if (stillSafeToRefresh()) {
+      return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
+    }
+    return textResult(base);
+  });
+}
+
+/** 兼容直调单测的扁平包装（管线严禁调用本包装，必须调用 `runHandleDialogToolOutcome`）。 */
+export async function runHandleDialogTool(
+  h: InputToolsHost,
+  sessionId: string,
+  ref: PageRuntimeSession | undefined,
+  args: Record<string, unknown>,
+): Promise<PageToolResult> {
+  const outcome = await runHandleDialogToolOutcome(h, sessionId, ref, args);
+  return outcome.kind === "complete" ? outcome.result : outcome.resume();
 }
 
 function isNonFileInputError(err: unknown): boolean {

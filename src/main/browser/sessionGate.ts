@@ -13,6 +13,7 @@ import type { ActionScope, ActionScopeOutcome } from "./actionScope";
 import type { SavePathDeps } from "./artifactBroker";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
 import type { ExplicitPageTarget } from "./pageTargetRouter";
+import { TaskRunner } from "./taskRunner";
 import type { BrowserToolDef } from "./toolDefs";
 import { actionAbortedError } from "./toolResult";
 import {
@@ -73,7 +74,8 @@ export function isNonScopeWriteTool(
 }
 
 export interface WriteBarrierHandle {
-  addPage(page: Page): void;
+  readonly id: string;
+  addPage(page: Page, pageId?: string): void;
   markDispatched(): void;
   setDialogHeld(held: boolean): void;
   abort(): void;
@@ -86,8 +88,10 @@ export interface WriteBarrierHandle {
 }
 
 interface WriteBarrier {
+  readonly id: string;
   readonly sessionId: string;
   readonly pages: Set<Page>;
+  readonly pageIds: Set<string>;
   aborted: boolean;
   settled: boolean;
   dialogHeld: boolean;
@@ -96,12 +100,14 @@ interface WriteBarrier {
 }
 
 export class SessionGate {
-  readonly locks = new Map<string, Promise<void>>();
+  private readonly runner = new TaskRunner();
+  private barrierSeq = 0;
   /** 代次有意保留到进程结束：防止 sessionId 复用时旧动作撞回 epoch 0（单条仅数字）。 */
   private readonly epochs = new Map<string, number>();
   private readonly aborts = new Map<string, Set<AbortController>>();
   private readonly phases = new Set<ActionPhase>();
   private readonly writes = new Set<WriteBarrier>();
+  private readonly writeById = new Map<string, WriteBarrier>();
   private readonly writeByScope = new WeakMap<ActionScope, WriteBarrierHandle>();
 
   epochOf(sessionId: string): number {
@@ -178,55 +184,108 @@ export class SessionGate {
     if (set.size === 0) this.aborts.delete(sessionId);
   }
 
-  /** 调用方可随 abort 早退；队列与锁尾只跟随真实 fn，绝不跟随 caller race。
-   *  真实 action 已 settle 后，afterAction 的 abort 不再覆盖既有动作结果。 */
+  private runnerHook(execution?: ExecutionContext) {
+    if (!execution) return undefined;
+    return {
+      get actionSettled(): boolean | undefined {
+        return execution.actionSettled;
+      },
+      onRunningAbort: () => {
+        if (execution.barrier) this.markCallAborted(execution);
+      },
+    };
+  }
+
+  /** 会话级排他锁（兼容旧 `withLock` 调用，委托至 `TaskRunner.runSessionExclusive`）。 */
   withLock<T>(
     sessionId: string,
     fn: () => Promise<T>,
     signal?: AbortSignal,
     execution?: ExecutionContext,
   ): Promise<T> {
-    const prev = this.locks.get(sessionId) ?? Promise.resolve();
-    let started = false;
-    const work = prev.then(() => {
-      if (signal?.aborted) throw this.abortError();
-      started = true;
-      return fn();
-    });
-    let workFinished = false;
-    void work.then(
-      () => {
-        workFinished = true;
-      },
-      () => {
-        workFinished = true;
-      },
-    );
-    const tail = work.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.locks.set(sessionId, tail);
-    void tail.then(() => {
-      if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
-    });
-    if (!signal) return work;
+    return this.runSessionExclusive(sessionId, fn, signal, execution);
+  }
 
-    let rejectOnAbort!: (err: Error) => void;
-    const aborted = new Promise<never>((_, reject) => {
-      rejectOnAbort = reject;
-    });
-    const onAbort = (): void => {
-      if (!workFinished && !execution?.actionSettled) {
-        if (started && execution?.barrier) this.markCallAborted(execution);
-        rejectOnAbort(this.abortError());
-      }
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-    return Promise.race([work, aborted]).finally(() => {
-      signal.removeEventListener("abort", onAbort);
-    });
+  /** 会话级写排他锁（写者优先）。 */
+  runSessionExclusive<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    return this.runner.runSessionExclusive(sessionId, fn, signal, this.runnerHook(execution));
+  }
+
+  /** 会话级只读锁（与同会话读/页级任务并发，与会话排他写互斥）。 */
+  runSessionRead<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    return this.runner.runSessionRead(sessionId, fn, signal, this.runnerHook(execution));
+  }
+
+  /** 页级并发通道：先取会话读锁，再解析最新 `pageKey` 入该页 FIFO 队列。 */
+  runOnPage<T>(
+    sessionId: string,
+    resolvePageKey: () => string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    return this.runner.runOnPage(sessionId, resolvePageKey, fn, signal, this.runnerHook(execution));
+  }
+
+  /** `handle_dialog` 救援通道：绕过排队写者与页队列立即执行 Phase 1，返回后即释锁。 */
+  runDialogRescue<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    return this.runner.runDialogRescue(sessionId, fn, signal, this.runnerHook(execution));
+  }
+
+  /** 显式 `pageId` 预解析通道：`handle_dialog` 走救援通道防死锁，其余走页级通道。 */
+  runPrepareTarget<T>(
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): Promise<T> {
+    if (toolName === "handle_dialog") {
+      return this.runDialogRescue(sessionId, fn, signal, execution);
+    }
+    return this.runOnPage(
+      sessionId,
+      () => (typeof args.pageId === "string" && args.pageId.trim()) || "__default__",
+      fn,
+      signal,
+      execution,
+    );
+  }
+
+  /** 公开只读查询：当前存在活跃/排队锁的会话 ID 列表。 */
+  activeSessionIds(): string[] {
+    return this.runner.activeSessionIds();
+  }
+
+  /** 公开只读查询：指定会话当前是否持锁或排队。 */
+  hasSessionLock(sessionId: string): boolean {
+    return this.runner.hasSessionLock(sessionId);
+  }
+
+  /** 公开只读查询：当前持锁或排队的会话数。 */
+  sessionLockCount(): number {
+    return this.runner.sessionLockCount();
+  }
+
+  /** 等待指定会话全部锁排空归零。 */
+  waitForSessionIdle(sessionId: string): Promise<void> {
+    return this.runner.waitForSessionIdle(sessionId);
   }
 
   abortError(): Error {
@@ -236,10 +295,15 @@ export class SessionGate {
   private readonly handleOfBarrier = new WeakMap<WriteBarrier, WriteBarrierHandle>();
 
   /** 统一写屏障入口（`trackWrite` 与 `trackPageBarrier` 共用单一表）。 */
-  beginBarrier(sessionId: string, page: Page): WriteBarrierHandle {
+  beginBarrier(sessionId: string, page: Page, pageId?: string): WriteBarrierHandle {
+    const id = `barrier-${++this.barrierSeq}`;
+    const pageIds = new Set<string>();
+    if (pageId) pageIds.add(pageId);
     const barrier: WriteBarrier = {
+      id,
       sessionId,
       pages: new Set([page]),
+      pageIds,
       aborted: false,
       settled: false,
       dialogHeld: false,
@@ -247,9 +311,14 @@ export class SessionGate {
       onSettledCbs: [],
     };
     this.writes.add(barrier);
+    this.writeById.set(id, barrier);
     const handle: WriteBarrierHandle = {
-      addPage: (p) => {
-        if (!barrier.settled) barrier.pages.add(p);
+      id,
+      addPage: (p, pid) => {
+        if (!barrier.settled) {
+          barrier.pages.add(p);
+          if (pid) barrier.pageIds.add(pid);
+        }
       },
       markDispatched: () => {
         barrier.dispatched = true;
@@ -271,6 +340,7 @@ export class SessionGate {
         if (barrier.settled) return;
         barrier.settled = true;
         this.writes.delete(barrier);
+        this.writeById.delete(id);
         for (const cb of barrier.onSettledCbs.splice(0)) {
           try {
             cb();
@@ -296,14 +366,21 @@ export class SessionGate {
     return handle;
   }
 
-  /** 托管无 ActionScope 的页面级写操作，确保 finally 必然 settle 屏障。 */
-  async withManagedBarrier<T>(sessionId: string, page: Page, fn: (barrier: WriteBarrierHandle) => Promise<T>): Promise<T> {
-    const barrier = this.beginBarrier(sessionId, page);
+  /** 托管无 ActionScope 的页面级写操作，确保 finally 必然置 `execution.actionSettled = true` 并 settle 屏障。 */
+  async withManagedBarrier<T>(
+    sessionId: string,
+    page: Page,
+    fn: (barrier: WriteBarrierHandle) => Promise<T>,
+    execution?: ExecutionContext,
+    pageId?: string,
+  ): Promise<T> {
+    const barrier = this.beginBarrier(sessionId, page, pageId);
     this.setBarrierManagedActive(barrier, true);
     try {
       return await fn(barrier);
     } finally {
       this.setBarrierManagedActive(barrier, false);
+      if (execution) execution.actionSettled = true;
       barrier.settle();
     }
   }
@@ -316,10 +393,15 @@ export class SessionGate {
   }
 
   /** 登记一个真实动作；abort 只标记屏障，actionSettled 才摘除它。 */
-  trackWrite(sessionId: string, scope: ActionScope, execution?: ExecutionContext): WriteBarrierHandle {
+  trackWrite(
+    sessionId: string,
+    scope: ActionScope,
+    execution?: ExecutionContext,
+    pageId?: string,
+  ): WriteBarrierHandle {
     const existing = this.writeByScope.get(scope);
     if (existing) return existing;
-    const handle = this.beginBarrier(sessionId, scope.activePage);
+    const handle = this.beginBarrier(sessionId, scope.activePage, pageId);
     if (scope.outcome.dispatched) handle.markDispatched();
     const isDialogHeldNow = (): boolean =>
       Boolean(scope.outcome.dialogOpen && scope.outcome.abortSource === undefined);
@@ -347,29 +429,55 @@ export class SessionGate {
     return handle;
   }
 
-  /** popup 在动作内才被创建，加入同会话当前屏障，避免 release 后被抢先认领。 */
-  trackPage(sessionId: string, page: Page): void {
+  /** popup 同步归属（契约 879）：已知 barrierId 精准挂载，歧义时同步挂入该会话全部未 settle 写屏障。 */
+  trackPage(sessionId: string, page: Page, pageId?: string, barrierId?: string): void {
+    if (barrierId) {
+      const target = this.writeById.get(barrierId);
+      if (target && target.sessionId === sessionId && !target.settled) {
+        target.pages.add(page);
+        if (pageId) target.pageIds.add(pageId);
+        return;
+      }
+    }
     for (const barrier of this.writes) {
-      if (barrier.sessionId === sessionId && !barrier.settled)
+      if (barrier.sessionId === sessionId && !barrier.settled) {
         barrier.pages.add(page);
+        if (pageId) barrier.pageIds.add(pageId);
+      }
     }
   }
 
+  /** 查询指定页面当前归属的未 settle 写屏障 ID（同步，供 dialog 登记 owningBarrierId）。 */
+  barrierIdForPage(sessionId: string, page: Page): string | undefined {
+    for (const barrier of this.writes) {
+      if (barrier.sessionId === sessionId && !barrier.settled && barrier.pages.has(page)) {
+        return barrier.id;
+      }
+    }
+    return undefined;
+  }
+
   /** 无 ActionScope 的页面级写屏障（new_page 无旧页时）：finish 在真实页面操作收尾后调用。 */
-  trackPageBarrier(sessionId: string, page: Page, execution?: ExecutionContext): () => void {
-    const handle = this.beginBarrier(sessionId, page);
+  trackPageBarrier(
+    sessionId: string,
+    page: Page,
+    execution?: ExecutionContext,
+    pageId?: string,
+  ): () => void {
+    const handle = this.beginBarrier(sessionId, page, pageId);
     handle.markDispatched();
     if (execution && !execution.barrier) execution.barrier = handle;
     return () => handle.settle();
   }
 
-  /** 已 abort 但底层未终态时，同会话写调用必须明确失败；纯元信息只读工具与 handle_dialog 放行以免死锁。
+  /** 已 abort 但底层未终态时，同页/同会话写调用必须明确失败；纯元信息只读工具与 handle_dialog 放行以免死锁。
+   *  传入 canonical `pageId` 时，他页的已 abort 屏障不阻断本页并行执行（aborted A 页与并发 B 页）。
    *  向后兼容签名：支持旧 1/2 参调用，新参 args / pageId 后置。 */
   assertWriteAllowed(
     sessionId: string,
     toolName?: string,
     args?: Record<string, unknown>,
-    _pageId?: string,
+    pageId?: string,
   ): void {
     const isDownloadsRead = toolName === "downloads" && args?.action === "read";
     if (toolName && ((isMetadataReadExemptTool(toolName) && !isDownloadsRead) || toolName === "handle_dialog")) return;
@@ -379,6 +487,9 @@ export class SessionGate {
         barrier.aborted &&
         !barrier.settled
       ) {
+        if (pageId && barrier.pageIds.size > 0 && !barrier.pageIds.has(pageId)) {
+          continue;
+        }
         throw new WriteBarrierBlockedError(
           L(
             "上一浏览器动作仍在收口，请待其真实终态后重试",
@@ -392,6 +503,42 @@ export class SessionGate {
   private isActiveManagedBarrier(barrier: WriteBarrier): boolean {
     const handle = this.handleOfBarrier.get(barrier);
     return handle !== undefined && this.managedActiveBarriers.has(handle);
+  }
+
+  /** 等待指定写屏障真实 settle（有上限，默认 400ms；供 handle_dialog Phase 2 等 owningBarrierId）。 */
+  async awaitBarrierSettled(barrierId: string | undefined, capMs = 400): Promise<void> {
+    if (!barrierId) return;
+    const barrier = this.writeById.get(barrierId);
+    if (!barrier || barrier.settled) return;
+    const handle = this.handleOfBarrier.get(barrier);
+    if (!handle) return;
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(finish, capMs);
+      handle.onSettled(finish);
+    });
+  }
+
+  /** 仅等待指定页面关联的未 settle 写屏障收敛（替代全会话等待，避免被他页慢动作拖慢）。 */
+  async awaitPageSettled(sessionId: string, page: Page, capMs = 400): Promise<void> {
+    const deadline = Date.now() + capMs;
+    while (Date.now() < deadline) {
+      let hasUnsettled = false;
+      for (const barrier of this.writes) {
+        if (barrier.sessionId !== sessionId || barrier.settled || !barrier.pages.has(page)) continue;
+        if (!barrier.aborted && this.isActiveManagedBarrier(barrier)) continue;
+        hasUnsettled = true;
+        break;
+      }
+      if (!hasUnsettled) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
   }
 
   /** handle_dialog 解除弹窗后短等先前被弹窗阻塞的底层动作完成收口（有上限，不死等；跳过当前未 abort 的自身托管屏障）。 */
@@ -431,7 +578,7 @@ export class SessionGate {
 
   /** 清理锁、phase 与 abort 登记；未终态写屏障有意保留到 actionSettled。 */
   clearSession(sessionId: string): void {
-    this.locks.delete(sessionId);
+    this.runner.clearSession(sessionId);
     this.aborts.delete(sessionId);
     for (const phase of this.phases) {
       if (phase.sessionId === sessionId) this.finishPhase(phase);
@@ -440,7 +587,7 @@ export class SessionGate {
 
   /** stop 清场同理：不能把仍在执行的底层动作伪装成已取消。 */
   clearAll(): void {
-    this.locks.clear();
+    this.runner.clearAll();
     this.aborts.clear();
     for (const phase of this.phases) this.finishPhase(phase);
   }

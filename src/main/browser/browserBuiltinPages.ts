@@ -47,6 +47,26 @@ const APP_ATTACH_WAIT_MS = 5_000;
 const APP_ATTACH_POLL_MS = 250;
 const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
 
+/** 内置连接级单飞协调器：按 targetCache 维度串行化 syncBuiltinPage / findBuiltinPage 与 targetCache 读写。 */
+const builtinConnLocks = new WeakMap<PageTargetCache, Promise<void>>();
+
+async function withBuiltinConnCoord<T>(
+  cache: PageTargetCache,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev = builtinConnLocks.get(cache) ?? Promise.resolve();
+  const task = prev.then(fn);
+  const tail = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  builtinConnLocks.set(cache, tail);
+  void tail.then(() => {
+    if (builtinConnLocks.get(cache) === tail) builtinConnLocks.delete(cache);
+  });
+  return task;
+}
+
 /** 内置模式页面解析策略：create = 工具动作可静默建后台页；reuse = 观测旁路只复用已有页。 */
 export type BuiltinBackgroundMode = "create" | "reuse";
 
@@ -511,6 +531,18 @@ export async function replayPersistedInitScriptForPage(
 
 /** 同步桥目标到 builtin 多页桶，并返回目标 Page（找不到时可 mount zero-bounds 降级后重试一次）。 */
 export async function syncBuiltinPageImpl(
+  h: BrowserBuiltinPagesHost,
+  sessionId: string,
+  ref: SessionBucket,
+  targetId: string,
+  opts?: { bindActiveIfEmpty?: boolean },
+): Promise<Page | undefined> {
+  return withBuiltinConnCoord(h.targetCache, () =>
+    syncBuiltinPageUnlocked(h, sessionId, ref, targetId, opts),
+  );
+}
+
+async function syncBuiltinPageUnlocked(
   h: BrowserBuiltinPagesHost,
   sessionId: string,
   ref: SessionBucket,

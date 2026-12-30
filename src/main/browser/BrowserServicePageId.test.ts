@@ -545,12 +545,12 @@ describe("页面归属 TOCTOU（I6）", () => {
     expect(created.closed).toBe(false);
 
     const gate = (svc as unknown as {
-      sessionGate: { locks: Map<string, Promise<void>> };
+      sessionGate: { waitForSessionIdle: (sid: string) => Promise<void> };
     }).sessionGate;
-    const lockTail = gate.locks.get("s1");
+    const idlePromise = gate.waitForSessionIdle("s1");
     releaseViewport();
     expect((await first).isError).toBe(true);
-    await lockTail;
+    await idlePromise;
     const after = await svc.execute("s1", "snapshot", {});
     expect(after.isError).toBeUndefined();
     expect(created.closed).toBe(false);

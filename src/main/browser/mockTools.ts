@@ -8,7 +8,13 @@ import { sleep, withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
 import { buildPageMismatchError, buildTargetIdentity } from "./actionTargetEcho";
 import { hostOf } from "./snapshotWire";
-import { textResult, type PageToolResult } from "./toolResult";
+import {
+  completeOutcome,
+  deferredOutcome,
+  textResult,
+  type PageToolResult,
+  type ToolRunOutcome,
+} from "./toolResult";
 import {
   detectShadowedMockRules,
   filterActiveMethodMismatches,
@@ -990,7 +996,13 @@ export function createMockBodyPathReader(
   };
 }
 
-export async function runMockTool(
+/**
+ * Mock 工具两段延续入口（供 ToolPipeline / browserToolRunner 调用，绝不提前展平）：
+ * - 当 `mock_route` 带 `waitForHit: true` 时，Phase 1 在锁与写屏障内完成 `reserve/installRuntime/commit`
+ *   并同步挂载 `hitWaiters`（防止两段微任务间隙丢唤醒/丢禁用），随后返回 `{ kind: "deferred", phase1Settled: true, resume }`；
+ * - 锁与写屏障释放后由管线调用 `resume()` 等待命中/取消/超时并在 `finally` 彻底清理回调与定时器。
+ */
+export async function runMockToolOutcome(
   sessionId: string,
   bucket: SessionBucket,
   page: Page | undefined,
@@ -998,31 +1010,34 @@ export async function runMockTool(
   args: Record<string, unknown>,
   isCurrent: () => boolean,
   readBodyPath?: MockBodyPathReader,
-  opts?: { targetPageId?: string; explicitPageTarget?: boolean },
-): Promise<PageToolResult> {
-  if (!isMockToolName(tool)) return textResult(L(`未实现的工具：${tool}`, `Unimplemented tool: ${tool}`), true);
+  opts?: { targetPageId?: string; explicitPageTarget?: boolean; signal?: AbortSignal },
+): Promise<ToolRunOutcome> {
+  if (!isMockToolName(tool)) {
+    return completeOutcome(textResult(L(`未实现的工具：${tool}`, `Unimplemented tool: ${tool}`), true));
+  }
   if (tool === "mock_route" && args.batch !== undefined) {
-    return runMockBatchTool(sessionId, bucket, page, args, isCurrent, readBodyPath, opts);
+    return completeOutcome(await runMockBatchTool(sessionId, bucket, page, args, isCurrent, readBodyPath, opts));
   }
   if (tool === "list_mocks") {
-    return listMockRoutes(bucket, opts?.explicitPageTarget ? page : undefined);
+    return completeOutcome(listMockRoutes(bucket, opts?.explicitPageTarget ? page : undefined));
   }
   if (tool === "set_mock_enabled") {
     const ruleId = String(args.ruleId ?? "");
     const hit = bucket.findMockEntry(ruleId);
     if (!hit || (hit.ownerScope === "page" && hit.entry.page.isClosed())) {
-      return textResult(
-        L(`未找到 Mock 规则：${ruleId}`, `Mock rule not found: ${ruleId}`),
-        true,
+      return completeOutcome(
+        textResult(L(`未找到 Mock 规则：${ruleId}`, `Mock rule not found: ${ruleId}`), true),
       );
     }
     if (opts?.explicitPageTarget && page && hit.ownerScope === "page" && hit.entry.page !== page) {
-      return textResult(
-        buildPageMismatchError(
-          opts.targetPageId ?? String(args.pageId ?? ""),
-          buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+      return completeOutcome(
+        textResult(
+          buildPageMismatchError(
+            opts.targetPageId ?? String(args.pageId ?? ""),
+            buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+          ),
+          true,
         ),
-        true,
       );
     }
     const { entry } = hit;
@@ -1035,26 +1050,30 @@ export async function runMockTool(
       entry.remainingTimes = entry.config.times;
       entry.sequenceIndex = 0;
     }
-    return textResult(
-      JSON.stringify({
-        ruleId: entry.id,
-        enabled: entry.enabled,
-        remainingTimes: entry.remainingTimes,
-        releasedPending,
-        ...(releasedPending > 0 ? { releasedPendingTo: args.enabled === false ? "network" : "mock" } : {}),
-      }),
+    return completeOutcome(
+      textResult(
+        JSON.stringify({
+          ruleId: entry.id,
+          enabled: entry.enabled,
+          remainingTimes: entry.remainingTimes,
+          releasedPending,
+          ...(releasedPending > 0 ? { releasedPendingTo: args.enabled === false ? "network" : "mock" } : {}),
+        }),
+      ),
     );
   }
   if (tool === "clear_mocks") {
     if (typeof args.ruleId === "string" && opts?.explicitPageTarget && page) {
       const hit = bucket.findMockEntry(args.ruleId);
       if (hit && hit.ownerScope === "page" && hit.entry.page !== page) {
-        return textResult(
-          buildPageMismatchError(
-            opts.targetPageId ?? String(args.pageId ?? ""),
-            buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+        return completeOutcome(
+          textResult(
+            buildPageMismatchError(
+              opts.targetPageId ?? String(args.pageId ?? ""),
+              buildTargetIdentity(hit.entry.page, hit.entry.pageId, hit.ps.pageTitle),
+            ),
+            true,
           ),
-          true,
         );
       }
     }
@@ -1087,22 +1106,26 @@ export async function runMockTool(
     log.info("browser", "mock routes cleared", { sessionId, ...result });
     if (result.cleared === 0) {
       if (!args.ruleId && hadPolicy) {
-        return textResult(
-          JSON.stringify({
-            cleared: 0,
-            unmatchedPolicy: clearPage
-              ? resolveEffectiveUnmatchedPolicy(bucket, bucket.sessionFor(clearPage))
-              : "passthrough",
-            message: L("已重置 Mock 未命中防护策略（0 条规则）", "Reset mock unmatched guard (0 rules)"),
-          }),
+        return completeOutcome(
+          textResult(
+            JSON.stringify({
+              cleared: 0,
+              unmatchedPolicy: clearPage
+                ? resolveEffectiveUnmatchedPolicy(bucket, bucket.sessionFor(clearPage))
+                : "passthrough",
+              message: L("已重置 Mock 未命中防护策略（0 条规则）", "Reset mock unmatched guard (0 rules)"),
+            }),
+          ),
         );
       }
       if (!args.ruleId && hadDiagnostics) {
-        return textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules"));
+        return completeOutcome(textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules")));
       }
-      return textResult(
-        L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
-        true,
+      return completeOutcome(
+        textResult(
+          L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
+          true,
+        ),
       );
     }
     const skipped =
@@ -1117,25 +1140,31 @@ export async function runMockTool(
           )
         : "";
     if (result.failed > 0) {
-      return textResult(
-        L(
-          `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}${released}`,
-          `Cleared ${result.cleared} mock rule(s); ${result.failed} page route unregistrations failed (rules disabled, retryable)${skipped}${released}`,
+      return completeOutcome(
+        textResult(
+          L(
+            `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}${released}`,
+            `Cleared ${result.cleared} mock rule(s); ${result.failed} page route unregistrations failed (rules disabled, retryable)${skipped}${released}`,
+          ),
+          true,
         ),
-        true,
       );
     }
-    return textResult(
-      L(
-        `已清除 ${result.cleared} 个 Mock 规则${skipped}${released}`,
-        `Cleared ${result.cleared} mock rule(s)${skipped}${released}`,
+    return completeOutcome(
+      textResult(
+        L(
+          `已清除 ${result.cleared} 个 Mock 规则${skipped}${released}`,
+          `Cleared ${result.cleared} mock rule(s)${skipped}${released}`,
+        ),
       ),
     );
   }
 
   const parsed = parseMockRouteArgs(args);
-  if (!parsed.ok) return textResult(parsed.error, true);
-  if (!page) return textResult(L("mock_route 需要活动页面", "mock_route requires an active page"), true);
+  if (!parsed.ok) return completeOutcome(textResult(parsed.error, true));
+  if (!page) {
+    return completeOutcome(textResult(L("mock_route 需要活动页面", "mock_route requires an active page"), true));
+  }
   const ps = bucket.ensurePageSession(page, opts?.targetPageId);
 
   if (parsed.value.policyOnly && parsed.value.unmatchedPolicy !== undefined) {
@@ -1153,12 +1182,14 @@ export async function runMockTool(
         !isCurrent()
       ) {
         await dropRuntimeIfUnusedForPage(bucket, ps);
-        return textResult(
-          L(
-            "设置 Mock 未命中防护失败：页面已关闭、已切换或路由注册被拒绝",
-            "Failed to enable unmatched mock guard: page closed, switched, or route install rejected",
+        return completeOutcome(
+          textResult(
+            L(
+              "设置 Mock 未命中防护失败：页面已关闭、已切换或路由注册被拒绝",
+              "Failed to enable unmatched mock guard: page closed, switched, or route install rejected",
+            ),
+            true,
           ),
-          true,
         );
       }
       if (isPagePolicy) {
@@ -1179,17 +1210,19 @@ export async function runMockTool(
         await dropRuntimeIfUnusedForPage(bucket, s);
       }
     }
-    return textResult(
-      JSON.stringify({
-        ok: true,
-        scope: isPagePolicy ? "page" : "session",
-        ...(isPagePolicy && ps.pageId ? { pageId: ps.pageId } : {}),
-        unmatchedPolicy: nextPolicy,
-        message: L(
-          `已更新 Mock 未命中防护策略：${nextPolicy}`,
-          `Updated mock unmatched guard: ${nextPolicy}`,
-        ),
-      }),
+    return completeOutcome(
+      textResult(
+        JSON.stringify({
+          ok: true,
+          scope: isPagePolicy ? "page" : "session",
+          ...(isPagePolicy && ps.pageId ? { pageId: ps.pageId } : {}),
+          unmatchedPolicy: nextPolicy,
+          message: L(
+            `已更新 Mock 未命中防护策略：${nextPolicy}`,
+            `Updated mock unmatched guard: ${nextPolicy}`,
+          ),
+        }),
+      ),
     );
   }
 
@@ -1197,23 +1230,27 @@ export async function runMockTool(
   for (const step of config.steps) {
     if (!step.bodyPath) continue;
     if (!readBodyPath) {
-      return textResult(
-        L(
-          "当前宿主未配置本地 Mock 文件读取准入，无法使用 bodyPath",
-          "Local mock file admission is not configured on this host; bodyPath is unavailable",
+      return completeOutcome(
+        textResult(
+          L(
+            "当前宿主未配置本地 Mock 文件读取准入，无法使用 bodyPath",
+            "Local mock file admission is not configured on this host; bodyPath is unavailable",
+          ),
+          true,
         ),
-        true,
       );
     }
     const loaded = readBodyPath(step.bodyPath);
-    if (!loaded.ok) return textResult(loaded.error, true);
+    if (!loaded.ok) return completeOutcome(textResult(loaded.error, true));
     if (loaded.buffer.byteLength > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
-      return textResult(
-        L(
-          `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
-          `bodyPath file size (${loaded.buffer.byteLength} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+      return completeOutcome(
+        textResult(
+          L(
+            `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+            `bodyPath file size (${loaded.buffer.byteLength} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+          ),
+          true,
         ),
-        true,
       );
     }
     step.bodyBase64 = loaded.buffer.toString("base64");
@@ -1237,7 +1274,7 @@ export async function runMockTool(
     },
   ]);
   if (!reserved.ok) {
-    return textResult(reserved.error, true);
+    return completeOutcome(textResult(reserved.error, true));
   }
   const { reservation } = reserved;
   const reservedItem = reservation.items[0]!;
@@ -1246,12 +1283,14 @@ export async function runMockTool(
   const runtime = await installRuntimeForPage(bucket, ps);
   if (!runtime) {
     reservation.rollback();
-    return textResult(
-      L(
-        "注册 Mock 路由失败：页面已关闭或路由注册被拒绝；原规则未改动",
-        "Failed to register mock route: page closed or registration rejected; existing rules unchanged",
+    return completeOutcome(
+      textResult(
+        L(
+          "注册 Mock 路由失败：页面已关闭或路由注册被拒绝；原规则未改动",
+          "Failed to register mock route: page closed or registration rejected; existing rules unchanged",
+        ),
+        true,
       ),
-      true,
     );
   }
   if (
@@ -1263,9 +1302,11 @@ export async function runMockTool(
   ) {
     reservation.rollback();
     await dropRuntimeIfUnusedForPage(bucket, ps);
-    return textResult(
-      L("会话或页面已变化，新 Mock 路由未保留", "Session or page changed; new mock route not kept"),
-      true,
+    return completeOutcome(
+      textResult(
+        L("会话或页面已变化，新 Mock 路由未保留", "Session or page changed; new mock route not kept"),
+        true,
+      ),
     );
   }
 
@@ -1336,66 +1377,129 @@ export async function runMockTool(
     times: config.times,
   });
 
-  let timedOut = false;
-  let cancelledReason: string | undefined;
-  if (waitForHit) {
-    const budget = timeoutMs ?? 10_000;
-    if (entry.hitCount === 0 && entry.active && entry.enabled) {
-      await new Promise<void>((resolve) => {
-        const waiters = (entry.hitWaiters ??= new Set());
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const done = (reason: "hit" | "disabled" | "closed" | "replaced"): void => {
-          waiters.delete(done);
-          if (timer !== undefined) clearTimeout(timer);
-          if (reason !== "hit" && entry.hitCount === 0) cancelledReason = reason;
-          resolve();
-        };
-        timer = setTimeout(() => {
-          waiters.delete(done);
-          timedOut = entry.hitCount === 0;
-          resolve();
-        }, budget);
-        waiters.add(done);
-      });
-    }
+  const buildRegisterResult = (timedOut: boolean, cancelledReason?: string): PageToolResult => {
+    const liveEntries = bucket.allMockEntries(page);
+    const shadows = detectShadowedMockRules(liveEntries, mockRuleSpecificity, bucket, page);
+    const selfShadow = shadows.get(entry.id);
+    const shadowedOthers = [...shadows.values()].filter((w) => w.shadowedBy === entry.id);
+    const warnings = [...(selfShadow ? [selfShadow] : []), ...shadowedOthers];
+    return textResult(
+      JSON.stringify({
+        ruleId: entry.id,
+        urlPattern: formatMockPattern(urlPattern),
+        scope,
+        ...(scope === "page" && ps.pageId ? { pageId: ps.pageId } : {}),
+        scopeExpiresOn: scope === "session" ? "session" : "page-close-or-cross-origin-or-reset",
+        priority: config.priority ?? 0,
+        unmatchedPolicy: policyReceipt.policy,
+        unmatchedPolicySource: policyReceipt.source,
+        steps: config.steps.length,
+        specificity: mockRuleSpecificity(entry),
+        ...(config.times !== undefined ? { times: config.times, remainingTimes: entry.remainingTimes } : {}),
+        hitCount: entry.hitCount,
+        ...(waitForHit ? { matched: entry.hitCount > 0, timedOut } : {}),
+        ...(cancelledReason ? { cancelledReason } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
+        ...(scope === "page"
+          ? {
+              scopeNote: L(
+                "默认 scope='page' 绑定当前标签页（关页、跨源导航或重置时失效，同源跨进程重建自动保留）；跨标签页拦截请传 scope:'session'",
+                "Default scope='page' is bound to the current tab (expires on page close, cross-origin navigation, or reset; preserved across same-origin process swaps); pass scope:'session' for cross-tab mocking",
+              ),
+            }
+          : {}),
+        message: L(
+          `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}，scope: ${scope}）；${policyReceipt.message}`,
+          `Registered mock rule ${entry.id}: ${formatMockPattern(urlPattern)} (steps: ${config.steps.length}, scope: ${scope}); ${policyReceipt.message}`,
+        ),
+      }),
+    );
+  };
+
+  if (!waitForHit) {
+    return completeOutcome(buildRegisterResult(false));
   }
 
-  const liveEntries = bucket.allMockEntries(page);
-  const shadows = detectShadowedMockRules(liveEntries, mockRuleSpecificity, bucket, page);
-  const selfShadow = shadows.get(entry.id);
-  const shadowedOthers = [...shadows.values()].filter((w) => w.shadowedBy === entry.id);
-  const warnings = [...(selfShadow ? [selfShadow] : []), ...shadowedOthers];
-  return textResult(
-    JSON.stringify({
-      ruleId: entry.id,
-      urlPattern: formatMockPattern(urlPattern),
-      scope,
-      ...(scope === "page" && ps.pageId ? { pageId: ps.pageId } : {}),
-      scopeExpiresOn: scope === "session" ? "session" : "page-close-or-cross-origin-or-reset",
-      priority: config.priority ?? 0,
-      unmatchedPolicy: policyReceipt.policy,
-      unmatchedPolicySource: policyReceipt.source,
-      steps: config.steps.length,
-      specificity: mockRuleSpecificity(entry),
-      ...(config.times !== undefined ? { times: config.times, remainingTimes: entry.remainingTimes } : {}),
-      hitCount: entry.hitCount,
-      ...(waitForHit ? { matched: entry.hitCount > 0, timedOut } : {}),
-      ...(cancelledReason ? { cancelledReason } : {}),
-      ...(warnings.length > 0 ? { warnings } : {}),
-      ...(scope === "page"
-        ? {
-            scopeNote: L(
-              "默认 scope='page' 绑定当前标签页（关页、跨源导航或重置时失效，同源跨进程重建自动保留）；跨标签页拦截请传 scope:'session'",
-              "Default scope='page' is bound to the current tab (expires on page close, cross-origin navigation, or reset; preserved across same-origin process swaps); pass scope:'session' for cross-tab mocking",
-            ),
+  // Phase 1 锁内同步登记 waiter，捕获 Phase 1 → Phase 2 间隙内可能发生的命中/禁用/替换/关闭，绝不丢唤醒。
+  const budget = timeoutMs ?? 10_000;
+  const signal = opts?.signal;
+  let earlyReason: "hit" | "disabled" | "closed" | "replaced" | undefined;
+  let wakeResume: ((reason: "hit" | "disabled" | "closed" | "replaced") => void) | undefined;
+  const waiters = (entry.hitWaiters ??= new Set());
+  const onWaitEvent = (reason: "hit" | "disabled" | "closed" | "replaced"): void => {
+    if (wakeResume) {
+      wakeResume(reason);
+    } else if (earlyReason === undefined) {
+      earlyReason = reason;
+    }
+  };
+  waiters.add(onWaitEvent);
+
+  return deferredOutcome(async () => {
+    let timedOut = false;
+    let cancelledReason: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAbort: (() => void) | undefined;
+    try {
+      if (earlyReason !== undefined) {
+        if (earlyReason !== "hit" && entry.hitCount === 0) cancelledReason = earlyReason;
+      } else if (signal?.aborted) {
+        if (entry.hitCount === 0) cancelledReason = "aborted";
+      } else if (!isCurrent()) {
+        if (entry.hitCount === 0) cancelledReason = "closed";
+      } else if (entry.hitCount === 0 && entry.active && entry.enabled) {
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = (
+            reason: "hit" | "disabled" | "closed" | "replaced" | "aborted" | "timeout",
+          ): void => {
+            if (settled) return;
+            settled = true;
+            if (reason === "timeout") timedOut = entry.hitCount === 0;
+            else if (reason !== "hit" && entry.hitCount === 0) cancelledReason = reason;
+            resolve();
+          };
+          wakeResume = finish;
+          timer = setTimeout(() => finish("timeout"), budget);
+          if (signal) {
+            onAbort = () => finish("aborted");
+            signal.addEventListener("abort", onAbort, { once: true });
+            if (signal.aborted) onAbort();
           }
-        : {}),
-      message: L(
-        `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}，scope: ${scope}）；${policyReceipt.message}`,
-        `Registered mock rule ${entry.id}: ${formatMockPattern(urlPattern)} (steps: ${config.steps.length}, scope: ${scope}); ${policyReceipt.message}`,
-      ),
-    }),
+        });
+      }
+    } finally {
+      wakeResume = undefined;
+      waiters.delete(onWaitEvent);
+      if (timer !== undefined) clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+    }
+    return buildRegisterResult(timedOut, cancelledReason);
+  });
+}
+
+/** 兼容直调单测的扁平包装（管线严禁调用本包装，必须调用 `runMockToolOutcome`）。 */
+export async function runMockTool(
+  sessionId: string,
+  bucket: SessionBucket,
+  page: Page | undefined,
+  tool: string,
+  args: Record<string, unknown>,
+  isCurrent: () => boolean,
+  readBodyPath?: MockBodyPathReader,
+  opts?: { targetPageId?: string; explicitPageTarget?: boolean; signal?: AbortSignal },
+): Promise<PageToolResult> {
+  const outcome = await runMockToolOutcome(
+    sessionId,
+    bucket,
+    page,
+    tool,
+    args,
+    isCurrent,
+    readBodyPath,
+    opts,
   );
+  return outcome.kind === "complete" ? outcome.result : outcome.resume();
 }
 
 async function runMockBatchTool(

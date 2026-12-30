@@ -53,10 +53,13 @@ interface PermRequest {
   requestId: string;
 }
 
-/** 服务内部态（测试探针：桶表/锁表/授权记忆）。 */
+/** 服务内部态（测试探针：桶表/会话闸门/授权记忆）。 */
 function internals(svc: BrowserService): {
   pages: Map<string, { activePage: () => unknown; setActivePage: (p: unknown) => void }>;
-  locks: Map<string, Promise<void>>;
+  sessionGate: {
+    hasSessionLock: (sid: string) => boolean;
+    sessionLockCount: () => number;
+  };
   grants: GrantMemory;
 } {
   return svc as unknown as ReturnType<typeof internals>;
@@ -290,7 +293,7 @@ describe('会话串行锁（执行段持锁，审批等待不持锁）', () => {
     await p2;
     expect(order).toEqual(['start:s1:snapshot', 'end:s1:snapshot', 'start:s1:snapshot', 'end:s1:snapshot']);
     // 链尾自愈：无排队会话不留锁残留
-    await vi.waitFor(() => expect(internals(svc).locks.size).toBe(0));
+    await vi.waitFor(() => expect(internals(svc).sessionGate.sessionLockCount()).toBe(0));
   });
 
   it('跨会话并发放行：两会话执行段互不等待', async () => {
@@ -397,7 +400,7 @@ describe('releaseSession 会话回收', () => {
     gates[0]!();
     await p2;
     await rel;
-    await vi.waitFor(() => expect(internals(svc).locks.has('s1')).toBe(false));
+    await vi.waitFor(() => expect(internals(svc).sessionGate.hasSessionLock('s1')).toBe(false));
   });
 
   it('在途 newPage 期间 releaseSession：收尾页被关闭，不留无人认领页（await 前取 ownsPage 即红）', async () => {
@@ -532,7 +535,7 @@ describe('stop 全部清理', () => {
 
     await svc.stop();
     expect(internals(svc).pages.size).toBe(0);
-    expect(internals(svc).locks.size).toBe(0);
+    expect(internals(svc).sessionGate.sessionLockCount()).toBe(0);
     expect(internals(svc).grants.size).toBe(0);
     expect(svc.getState().focusSessionId).toBeUndefined();
     expect(svc.getState().status).toBe('off');

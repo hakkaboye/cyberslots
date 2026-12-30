@@ -83,7 +83,7 @@ import {
 } from "./toolPipeline";
 import {
   TOOL_TIMEOUT_MS,
-  runBrowserToolBody,
+  runBrowserToolOutcome,
   type BrowserToolRunHost,
   type InlineDialogOptions,
 } from "./browserToolRunner";
@@ -169,7 +169,12 @@ import {
   type PageExecutionGuard,
   type PageToolHost,
 } from "./pageTools";
-import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
+import {
+  staleSessionText,
+  textResult,
+  type PageToolResult,
+  type ToolRunOutcome,
+} from "./toolResult";
 import {
   clearMockRoutes,
   listMockRoutes,
@@ -303,12 +308,8 @@ export class BrowserService {
   private appAttachWaitMs = APP_ATTACH_WAIT_MS;
   /** 最近一次有工具活动的会话（getState 的页面信息/截图取自它的桶）。 */
   private focusSessionId: string | undefined;
-  /** 会话串行锁 / 代次 / 在途 abort / 动作阶段（叶子模块，BrowserService 只接线）。 */
+  /** 会话树形并发锁 / 代次 / 在途 abort / 动作阶段（叶子模块，BrowserService 只接线）。 */
   private readonly sessionGate = new SessionGate();
-  /** 测试探针：锁表归 SessionGate（internals 只读断言用）。 */
-  private get locks(): Map<string, Promise<void>> {
-    return this.sessionGate.locks;
-  }
   /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
   private readonly acting = new ActingLedger(
     () => this.pushState(),
@@ -688,7 +689,7 @@ export class BrowserService {
 
   /** 宿主换血（spec §5.4）：清场复用 scheduleTeardown，换实现后重装 exitHook。 */
   private async syncHost(): Promise<void> {
-    return this.sessionGate.withLock("$host", async () => {
+    return this.sessionGate.runSessionExclusive("$host", async () => {
       const mode = this.settings.get().browserUse.mode ?? "managed";
       if ((this.host.mode ?? "managed") === mode) return;
       await this.scheduleTeardown(L("宿主模式已切换", "Host mode switched"));
@@ -1261,7 +1262,7 @@ export class BrowserService {
     this.ensurePageLifecycleWatch(sessionId, ref, page);
     const onDialog = (dialog: Dialog) => {
       if (this.handledDialogs.has(dialog)) return;
-      this.capturePendingDialog(ref, page, dialog);
+      this.capturePendingDialog(ref, page, dialog, sessionId);
     };
     page.on("dialog", onDialog);
     ps.offPage = () => {
@@ -1828,7 +1829,7 @@ export class BrowserService {
     const all = [
       ...this.pages.keys(),
       ...this.acting.activeByKey.keys(),
-      ...this.locks.keys(),
+      ...this.sessionGate.activeSessionIds(),
       ...this.screencasts.keys(),
       ...this.actionScopes.sessions(),
     ];
@@ -2088,7 +2089,14 @@ export class BrowserService {
         pageActionPending: (page, exceptSid) => this.pageActionPending(page, exceptSid),
         getPageCdp: (ps, page) => this.getPageCdp(ps, page),
         withSessionLock: (sid, fn, sig, ex) =>
-          this.sessionGate.withLock(sid, fn, sig, ex as ExecutionContext),
+          this.sessionGate.runPrepareTarget(
+            sid,
+            def.name,
+            args,
+            fn,
+            sig,
+            ex as ExecutionContext,
+          ),
         pageGuard: (sid, sig, ex) =>
           this.pageGuard(sid, this.sessionGate.epochOf(sid), sig, ex as ExecutionContext),
       },
@@ -2239,7 +2247,7 @@ export class BrowserService {
         this.builtinWebBrowser()?.agentTrustCertificate(sessionId, origin, fingerprint, identity) ?? { ok: false, reason: "not-found" },
       isCurrentPage: (ps, page) =>
         [...this.pages.values()].includes(ps.bucket) && ps.bucket.activePage() === page,
-      awaitDialogSettle: (sessionId) => this.sessionGate.awaitSessionSettled(sessionId),
+      awaitDialogSettle: (sessionId, opts) => this.awaitDialogSettle(sessionId, opts),
       runConsoleErrors: (sessionId, ref, page, args) =>
         runConsoleErrorsTool(
           this as unknown as ConsoleToolHost,
@@ -2347,8 +2355,8 @@ export class BrowserService {
     execution: ExecutionContext = { write: true },
     expectedPage?: Page,
     saveTarget?: SaveTargetLike,
-  ): Promise<ToolResult> {
-    return runBrowserToolBody(
+  ): Promise<ToolRunOutcome | ToolResult> {
+    return runBrowserToolOutcome(
       this.toolRunHost(),
       sessionId,
       def,
@@ -2691,12 +2699,19 @@ export class BrowserService {
     ref: SessionBucket,
     page: Page,
     dialog: Dialog,
+    sessionId?: string,
   ): "held" {
     const existing = ref.pendingDialogForPage(page);
     if (existing && existing.dialog !== dialog) {
       void existing.dialog.dismiss().catch(() => undefined);
     }
-    ref.registerPendingDialog(page, dialog, { pageId: this.ledger.idOf(page) });
+    const owningBarrierId = sessionId
+      ? this.sessionGate.barrierIdForPage(sessionId, page)
+      : undefined;
+    ref.registerPendingDialog(page, dialog, {
+      pageId: this.ledger.idOf(page),
+      ...(owningBarrierId ? { owningBarrierId } : {}),
+    });
     return "held";
   }
 
@@ -2704,11 +2719,22 @@ export class BrowserService {
     this.handledDialogs.add(dialog);
   }
 
-  private awaitDialogSettle(sessionId: string): Promise<void> {
-    return this.sessionGate.awaitSessionSettled(sessionId);
+  private async awaitDialogSettle(
+    sessionId: string,
+    opts?: { page?: Page; pageId?: string; owningBarrierId?: string },
+  ): Promise<void> {
+    if (opts?.owningBarrierId) {
+      await this.sessionGate.awaitBarrierSettled(opts.owningBarrierId, 400);
+    }
+    if (opts?.page) {
+      await this.sessionGate.awaitPageSettled(sessionId, opts.page, 400);
+      return;
+    }
+    await this.sessionGate.awaitSessionSettled(sessionId, 400);
   }
 
   private handleActionDialog(
+    sessionId: string,
     ref: SessionBucket,
     targetPage: Page,
     dialog: Dialog,
@@ -2724,7 +2750,7 @@ export class BrowserService {
       }
       return "handled";
     }
-    return this.capturePendingDialog(ref, targetPage, dialog);
+    return this.capturePendingDialog(ref, targetPage, dialog, sessionId);
   }
 
   /** 创建动作作用域（spec §5.1）：监听先于动作装好，动作后由 afterAction 有界收敛。
@@ -2754,9 +2780,9 @@ export class BrowserService {
       waitNavigated: (p, signal) =>
         this.waitActionNavigated(p, startedAt, timings.navLoadCapMs, signal),
       settle: (p, capMs, signal) => settleDomQuiet(p, capMs, signal),
-      claimPopup: (popup, activate) => this.claimActionPopup(sessionId, bucket, popup, activate),
+      claimPopup: (popup, activate) => this.claimActionPopup(sessionId, bucket, page, popup, activate),
       onDialog: (dialog, targetPage) =>
-        this.handleActionDialog(bucket, targetPage, dialog, dialogOpts),
+        this.handleActionDialog(sessionId, bucket, targetPage, dialog, dialogOpts),
       // builtin 桥无 openerId（静态不可能有 Playwright popup）；app 页由 context 纳管；
       // 导航/新建页档按 spec §5.2 不装 popup（只负责 dialog）。
       popups: shouldWatchPopups(allowPopups, bucket.origin, isBuiltinHost(this.host)),
@@ -2782,7 +2808,9 @@ export class BrowserService {
     void scope.actionSettled.then(() => {
       if (execution.actionScope === scope) execution.actionSettled = true;
     });
-    if (execution.write) this.sessionGate.trackWrite(sessionId, scope, execution);
+    if (execution.write) {
+      this.sessionGate.trackWrite(sessionId, scope, execution, this.ledger.idOf(scope.activePage));
+    }
     const evHandle = this.actionEvidence.begin(sessionId, scope.activePage, bucket, this.host, this.pwDebug);
     try {
       return await runTrackedAction(scope, action, this.failedScopes);
@@ -2806,16 +2834,18 @@ export class BrowserService {
     }
   }
 
-  /** popup 事件回调内的同步认领（spec §5.1）：绑账本/桶 + 挂 close/crash；无 await 窗口。 */
+  /** popup 事件回调内的同步认领（spec §5.1 / 契约 879）：绑账本/桶 + 挂 close/crash + 同步挂入写屏障；无 await 窗口。 */
   private claimActionPopup(
     sessionId: string,
     ref: SessionBucket,
+    sourcePage: Page,
     popup: Page,
     activate: boolean,
   ): void {
     // 会话桶已被回收/换代：迟到 popup 绝不入账（更不得写回已释放会话）。
     if (this.pages.get(sessionId) !== ref) return;
-    const openerId = this.ledger.idOf(ref.activePage());
+    const openerId = this.ledger.idOf(sourcePage);
+    const openerBarrierId = this.sessionGate.barrierIdForPage(sessionId, sourcePage);
     if (activate) {
       this.bindRefPage(
         sessionId,
@@ -2838,7 +2868,7 @@ export class BrowserService {
       this.ensurePageLifecycleWatch(sessionId, ref, popup);
       this.pwDebug.ensureAttached(popup);
     }
-    this.sessionGate.trackPage(sessionId, popup);
+    this.sessionGate.trackPage(sessionId, popup, this.ledger.idOf(popup), openerBarrierId);
     void syncSessionMockRoutesToPage(ref, popup);
     void this.refreshPageInfo(ref.ensurePageSession(popup, this.ledger.idOf(popup)), popup);
     log.info("browser", "popup claimed during action", {

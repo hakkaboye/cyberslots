@@ -50,7 +50,7 @@ import { runHoverAction } from "./hoverAction";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import {
   runDragTool,
-  runHandleDialogTool,
+  runHandleDialogToolOutcome,
   runPressKeyTool,
   runUploadFileTool,
   type InputToolsHost,
@@ -61,7 +61,7 @@ import {
   extractInlineDialogOpts,
   resolvePreexistingPendingDialog,
 } from "./toolResponse";
-import { createMockBodyPathReader, runMockTool } from "./mockTools";
+import { createMockBodyPathReader, runMockToolOutcome } from "./mockTools";
 import {
   degradedNavErrorResult,
   historyNavResolvingLostLifecycle,
@@ -119,7 +119,14 @@ import {
   stringifyEvalResult,
   unwrapUnserializableEvalResult,
 } from "./pageEval";
-import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
+import {
+  normalizeToolRunOutcome,
+  staleSessionResult,
+  staleSessionText,
+  textResult,
+  type PageToolResult,
+  type ToolRunOutcome,
+} from "./toolResult";
 
 export const TOOL_TIMEOUT_MS = 30_000;
 
@@ -315,7 +322,10 @@ export interface BrowserToolRunHost {
     identity: AgentTabIdentity,
   ) => AgentCertificateTrustResult | Promise<AgentCertificateTrustResult>;
   isCurrentPage: (ref: PageRuntimeSession, page: Page) => boolean;
-  awaitDialogSettle?: (sessionId: string) => Promise<void>;
+  awaitDialogSettle?: (
+    sessionId: string,
+    opts?: { page?: Page; pageId?: string; owningBarrierId?: string },
+  ) => Promise<void>;
   runConsoleErrors: (
     sessionId: string,
     ref: PageRuntimeSession,
@@ -443,7 +453,7 @@ async function hideRecordingAndRemoteOverlays(
   ]);
 }
 
-/** 在会话串行锁内分发并执行单个 browser 工具动作，保证代次/桶/敏感复核不旁路。 */
+/** 在会话/页级调度锁内分发并执行单个 browser 工具动作，保证代次/桶/敏感复核不旁路。 */
 async function runBrowserToolBodyDispatch(
   h: BrowserToolRunHost,
   sessionId: string,
@@ -456,7 +466,7 @@ async function runBrowserToolBodyDispatch(
   execution: ExecutionContext = { write: true },
   expectedPage?: Page,
   saveTarget?: SaveTargetLike,
-): Promise<PageToolResult> {
+): Promise<ToolRunOutcome | PageToolResult> {
   execution.actionScope = undefined;
   execution.actionSettled = false;
   execution.outcome = undefined;
@@ -464,7 +474,8 @@ async function runBrowserToolBodyDispatch(
     signal?.aborted === true ||
     (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
   if (stale()) return staleSessionResult();
-  h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
+  const canonicalPageId = execution.explicitTarget?.pageId ?? h.pages.get(sessionId)?.selectedPageId;
+  h.sessionGate.assertWriteAllowed(sessionId, def.name, args, canonicalPageId);
 
   const guard = h.pageGuard(sessionId, sessionEpoch, signal, execution);
   if (def.name === "list_pages") return h.runListPages(sessionId, args);
@@ -513,14 +524,16 @@ async function runBrowserToolBodyDispatch(
     clickByUid: (r, p, uid, opts) => h.clickByUid(r, p, uid, opts),
     cdpSession: (r, p) => h.cdpSession(r, p),
     uploadExecErrors: h.uploadExecErrors,
-    awaitDialogSettle: (sid) => h.awaitDialogSettle?.(sid) ?? Promise.resolve(),
+    awaitDialogSettle: (sid, opts) => h.awaitDialogSettle?.(sid, opts) ?? Promise.resolve(),
     refreshPageInfo: (r, p) => h.refreshPageInfo(r, p),
     pageIdOf: (p) => h.ledger.idOf(p),
     getPageTitle: (r) => r.pageTitle,
   };
 
   if (def.name === "handle_dialog") {
-    const { page: dialogTargetPage, ps: dialogPs } = resolveRunnerDialogTarget(ref, h.ledger, execution);
+    const resolved = resolveRunnerDialogTarget(ref, h.ledger, execution);
+    if (resolved.kind === "ambiguous") return resolved.result;
+    const { page: dialogTargetPage, ps: dialogPs, entry: dialogRegEntry } = resolved;
     const dialogMismatch = await checkPageIdGuard(
       args.pageId,
       dialogTargetPage,
@@ -528,11 +541,15 @@ async function runBrowserToolBodyDispatch(
       dialogPs?.pageTitle,
     );
     if (dialogMismatch) return textResult(dialogMismatch, true);
-    return runHandleDialogTool(inputHost, sessionId, dialogPs, args);
+    return runHandleDialogToolOutcome(inputHost, sessionId, dialogPs, args, {
+      isCurrent: () => !stale() && h.pages.get(sessionId) === ref,
+      dialogEpoch: dialogRegEntry?.dialogEpoch,
+      owningBarrierId: dialogRegEntry?.owningBarrierId,
+    });
   }
   if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {
     const mockTargetPage = execution.explicitTarget?.page ?? ref.activePage();
-    return runMockTool(
+    return runMockToolOutcome(
       sessionId,
       ref,
       mockTargetPage,
@@ -540,7 +557,7 @@ async function runBrowserToolBodyDispatch(
       args,
       () => !stale() && h.pages.get(sessionId) === ref,
       undefined,
-      buildMockToolTargetOpts(execution, h.ledger, mockTargetPage),
+      { ...buildMockToolTargetOpts(execution, h.ledger, mockTargetPage), signal },
     );
   }
   if (def.name === "performance_analyze_insight") {
@@ -1773,7 +1790,7 @@ async function runBrowserToolBodyDispatch(
     case "list_mocks":
     case "clear_mocks":
     case "set_mock_enabled":
-      return runMockTool(
+      return runMockToolOutcome(
         sessionId,
         ref,
         page,
@@ -1781,7 +1798,7 @@ async function runBrowserToolBodyDispatch(
         args,
         () => !stale() && h.pages.get(sessionId) === ref,
         createMockBodyPathReader(h.admitSavePath ? (p) => h.admitSavePath!(sessionId, p) : undefined),
-        buildMockToolTargetOpts(execution, h.ledger, page),
+        { ...buildMockToolTargetOpts(execution, h.ledger, page), signal },
       );
     case "screencast_start":
       return runScreencastStart(
@@ -1873,6 +1890,37 @@ async function runBrowserToolBodyDispatch(
 }
 
 
+/** 两段延续协议入口（供 BrowserService / ToolPipeline 消费，绝不提前展平 deferred）。 */
+export async function runBrowserToolOutcome(
+  h: BrowserToolRunHost,
+  sessionId: string,
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  uploadRealPath?: string,
+  sensitiveApproved = false,
+  sessionEpoch?: number,
+  signal?: AbortSignal,
+  execution: ExecutionContext = { write: true },
+  expectedPage?: Page,
+  saveTarget?: SaveTargetLike,
+): Promise<ToolRunOutcome> {
+  const raw = await runBrowserToolBodyDispatch(
+    h,
+    sessionId,
+    def,
+    args,
+    uploadRealPath,
+    sensitiveApproved,
+    sessionEpoch,
+    signal,
+    execution,
+    expectedPage,
+    saveTarget,
+  );
+  return normalizeToolRunOutcome(raw);
+}
+
+/** 兼容直调单测的扁平包装。 */
 export async function runBrowserToolBody(
   h: BrowserToolRunHost,
   sessionId: string,
@@ -1886,7 +1934,7 @@ export async function runBrowserToolBody(
   expectedPage?: Page,
   saveTarget?: SaveTargetLike,
 ): Promise<PageToolResult> {
-  return runBrowserToolBodyDispatch(
+  const outcome = await runBrowserToolOutcome(
     h,
     sessionId,
     def,
@@ -1899,4 +1947,5 @@ export async function runBrowserToolBody(
     expectedPage,
     saveTarget,
   );
+  return outcome.kind === "complete" ? outcome.result : outcome.resume();
 }

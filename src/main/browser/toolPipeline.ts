@@ -85,12 +85,15 @@ import {
 } from "./toolResponse";
 import {
   hasSkipErrorEnvProbe,
+  isDeferredOutcome,
+  normalizeToolRunOutcome,
   SensitiveWriteApprovalRequired,
   staleSessionResult,
   staleSessionText,
   type PageToolResult,
+  type ToolRunOutcome,
 } from "./toolResult";
-import { SAVE_PATH_TOOL_NAMES } from "./toolSpec";
+import { SAVE_PATH_TOOL_NAMES, toolSpec, type ToolConcurrencyClass } from "./toolSpec";
 import {
   admitAuthorizedScriptFile,
   admitUploadPath,
@@ -205,7 +208,7 @@ export interface BrowserExecuteHost {
     execution?: ExecutionContext,
     expectedPage?: Page,
     saveTarget?: SaveTargetLike,
-  ) => Promise<PageToolResult>;
+  ) => Promise<PageToolResult | ToolRunOutcome>;
 }
 
 export interface ToolHandlerCall {
@@ -222,7 +225,7 @@ export interface ToolHandlerCall {
 }
 
 export interface ToolHandlerRegistry {
-  dispatch: (call: ToolHandlerCall) => Promise<PageToolResult>;
+  dispatch: (call: ToolHandlerCall) => Promise<ToolRunOutcome | PageToolResult>;
 }
 
 /** 供错误信封附着只读脱敏诊断摘要（由组合根注入，零页面求值）。 */
@@ -571,13 +574,46 @@ export class ToolPipeline {
     let error: string | undefined;
     let actingGeneration: number | undefined;
     let inFlightToken: number | undefined;
+    const concurrencyClass: ToolConcurrencyClass =
+      toolSpec(def.name)?.concurrencyPlan(args) ?? "page-scoped";
+    const runScheduled = <T>(
+      mode: ToolConcurrencyClass,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      if (mode === "session-exclusive") {
+        return h.sessionGate.runSessionExclusive(sessionId, fn, abortCtl.signal, execution);
+      }
+      if (mode === "dialog-rescue") {
+        return h.sessionGate.runDialogRescue(sessionId, fn, abortCtl.signal, execution);
+      }
+      if (mode === "session-read") {
+        return h.sessionGate.runSessionRead(sessionId, fn, abortCtl.signal, execution);
+      }
+      return h.sessionGate.runOnPage(
+        sessionId,
+        () =>
+          execution.explicitTarget?.pageId ??
+          (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined) ??
+          h.pages.get(sessionId)?.selectedPageId ??
+          "__default__",
+        fn,
+        abortCtl.signal,
+        execution,
+      );
+    };
+    const assertWriteForPlan = (): void => {
+      const pageScopedId =
+        concurrencyClass === "page-scoped"
+          ? (execution.explicitTarget?.pageId ??
+            (typeof args.pageId === "string" && args.pageId.trim() ? args.pageId.trim() : undefined) ??
+            h.pages.get(sessionId)?.selectedPageId)
+          : undefined;
+      h.sessionGate.assertWriteAllowed(sessionId, def.name, args, pageScopedId);
+    };
     try {
       if (isMockToolName(def.name) && def.name !== "mock_route" && this.opts?.earlyMockResult) {
-        const earlyMock = await h.sessionGate.withLock(
-          sessionId,
-          async () => this.opts!.earlyMockResult!(sessionId, def.name, h.pages.get(sessionId), args),
-          abortCtl.signal,
-          execution,
+        const earlyMock = await runScheduled(concurrencyClass, async () =>
+          this.opts!.earlyMockResult!(sessionId, def.name, h.pages.get(sessionId), args),
         );
         if (earlyMock) {
           ok = !earlyMock.isError;
@@ -809,19 +845,21 @@ export class ToolPipeline {
       };
 
       while (true) {
-        h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
+        assertWriteForPlan();
         try {
-          const result = await h.sessionGate.withLock(
-            sessionId,
-            async () => {
-              if (isSessionStale()) return staleSessionResult();
+          const outcome = await runScheduled(concurrencyClass, async (): Promise<ToolRunOutcome> => {
+              if (isSessionStale()) return normalizeToolRunOutcome(staleSessionResult());
               if (isCallAborted()) {
-                return BrowserToolResponse.text(callCancelledText(), true).skipEnvProbe().finalize();
+                return normalizeToolRunOutcome(
+                  BrowserToolResponse.text(callCancelledText(), true).skipEnvProbe().finalize(),
+                );
               }
               if (retryTarget && !(await retryPageCurrent(retryTarget.page))) {
-                return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                  .skipEnvProbe()
-                  .finalize();
+                return normalizeToolRunOutcome(
+                  BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                    .skipEnvProbe()
+                    .finalize(),
+                );
               }
               let liveSaveTarget: SaveTargetLike | undefined;
               if (saveTarget) {
@@ -831,14 +869,18 @@ export class ToolPipeline {
                     pendingSaveAdmit.deps,
                   );
                   if (!reVerdict.ok) {
-                    return BrowserToolResponse.text(saveDeniedText(reVerdict.reason), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(saveDeniedText(reVerdict.reason), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                   if (reVerdict.realPath !== saveTarget.canonicalRealPath) {
-                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                   liveSaveTarget = await refreshSaveTarget(saveTarget);
                   if (pendingSaveAdmit.isolatedRoot) {
@@ -869,9 +911,11 @@ export class ToolPipeline {
                   parentDrifted ||
                   ancestorDrifted
                 ) {
-                  return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                    .skipEnvProbe()
-                    .finalize();
+                  return normalizeToolRunOutcome(
+                    BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize(),
+                  );
                 }
               }
               if (tier === "inspect" && inspectSnap) {
@@ -898,9 +942,11 @@ export class ToolPipeline {
                     builtinMismatch ||
                     originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
                   ) {
-                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                 } else if (inspectSnap.hadPage && liveSnap) {
                   const targetMismatch = inspectSnap.builtinTarget
@@ -911,18 +957,22 @@ export class ToolPipeline {
                         liveSnap.builtinTargetId &&
                         liveSnap.builtinTargetId !== inspectSnap.builtinTargetId);
                   if (targetMismatch) {
-                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                 } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
                   if (
                     /^https?:/.test(liveSnap.origin) ||
                     (inspectSnap.expectCreateAgent && liveSnap.builtinTarget?.owner === "user")
                   ) {
-                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                   execution.expectedInspectOrigin = liveSnap.origin;
                   if (liveSnap.builtinTarget) {
@@ -948,9 +998,11 @@ export class ToolPipeline {
                       liveSaveTarget,
                     )
                   ) {
-                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
-                      .skipEnvProbe()
-                      .finalize();
+                    return normalizeToolRunOutcome(
+                      BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                        .skipEnvProbe()
+                        .finalize(),
+                    );
                   }
                   if (execution.networkOriginFilter) {
                     execution.networkOriginFilter = {
@@ -960,17 +1012,21 @@ export class ToolPipeline {
                   }
                 }
               }
-              h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
+              assertWriteForPlan();
               if (sessionId) h.setFocusSessionId(sessionId);
 
               const sessionBucket = h.pages.get(sessionId);
               const activePage = sessionBucket?.activePage();
               const activePs = sessionBucket?.activePageSession();
-              const firstPending = sessionBucket?.livePendingDialogs()[0];
+              const liveDialogs = sessionBucket?.livePendingDialogs() ?? [];
               const targetPage = execution.explicitTarget
                 ? execution.explicitTarget.page
                 : def.name === "handle_dialog"
-                  ? (firstPending?.page ?? activePage)
+                  ? liveDialogs.length === 1
+                    ? liveDialogs[0]!.page
+                    : liveDialogs.length > 1
+                      ? undefined
+                      : activePage
                   : def.name === "code_coverage" && args.action === "stop"
                     ? (activePs?.coverage?.page ?? activePage)
                     : (retryTarget?.page ?? inspectSnap?.page ?? activePage);
@@ -982,7 +1038,7 @@ export class ToolPipeline {
 
               // 统一 pendingDialog 守卫（豁免 dialogSafe、非 DOM 停采/新建与内联 dialogAction）
               const dialogBlocked = evaluatePendingDialogGuard(targetPs, targetPage, def.name, args);
-              if (dialogBlocked) return dialogBlocked;
+              if (dialogBlocked) return normalizeToolRunOutcome(dialogBlocked);
 
               if (pendingInlineUpload && !uploadRealPath) {
                 const staged = await stageUploadFile(
@@ -995,7 +1051,9 @@ export class ToolPipeline {
                     sessionId,
                     base64Chars: pendingInlineUpload.contentBase64.length,
                   });
-                  return BrowserToolResponse.text(staged.error, true).skipEnvProbe().finalize();
+                  return normalizeToolRunOutcome(
+                    BrowserToolResponse.text(staged.error, true).skipEnvProbe().finalize(),
+                  );
                 }
                 uploadRealPath = staged.realPath;
                 stagedUploadDir = staged.stagingDir;
@@ -1010,7 +1068,9 @@ export class ToolPipeline {
                   label,
                 });
                 if (!loaded.ok) {
-                  return BrowserToolResponse.text(loaded.error, true).skipEnvProbe().finalize();
+                  return normalizeToolRunOutcome(
+                    BrowserToolResponse.text(loaded.error, true).skipEnvProbe().finalize(),
+                  );
                 }
                 scriptOverride =
                   pendingScriptRead.kind === "init"
@@ -1031,19 +1091,28 @@ export class ToolPipeline {
                 // 严禁传 liveSaveTarget 覆写审批期不可变快照，否则下游 ArtifactBroker 的漂移/非覆写防线将被洗白。
                 saveTarget,
               };
-              const invokeRun = (): Promise<PageToolResult> => this.handlers.dispatch(call);
+              const invokeRun = async (): Promise<ToolRunOutcome> =>
+                normalizeToolRunOutcome(await this.handlers.dispatch(call));
               if (targetPage && isNonScopeWriteTool(def, args)) {
-                return h.sessionGate.withManagedBarrier(sessionId, targetPage, (barrier) => {
-                  execution.barrier = barrier;
-                  barrier.markDispatched();
-                  return invokeRun();
-                });
+                const targetPageId = execution.explicitTarget?.pageId ?? h.ledger.idOf(targetPage);
+                return h.sessionGate.withManagedBarrier(
+                  sessionId,
+                  targetPage,
+                  (barrier) => {
+                    execution.barrier = barrier;
+                    barrier.markDispatched();
+                    return invokeRun();
+                  },
+                  execution,
+                  targetPageId,
+                );
               }
               return invokeRun();
-            },
-            abortCtl.signal,
-            execution,
-          );
+            });
+          // 两段延续：锁与 Phase 1 写屏障已释放后，若返回 deferred 再在锁外执行 Phase 2 `resume()`
+          const result: PageToolResult = isDeferredOutcome(outcome)
+            ? await outcome.resume()
+            : outcome.result;
           const actionOutcome = execution.outcome;
           const resultPage =
             execution.explicitTarget?.page ??

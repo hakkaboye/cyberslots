@@ -14,13 +14,14 @@
 import type { CDPSession, Page } from "playwright-core";
 
 import { L } from "../i18n";
-import { buildPageMismatchError, buildTargetIdentity } from "./actionTargetEcho";
+import { buildPageMismatchError, buildTargetIdentity, sanitizeTargetUrl } from "./actionTargetEcho";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
+import { errorEnvelopeResult } from "./errorEnvelope";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import type { PageLedger, PageRecord, StaleTombstone } from "./pageIdentity";
 import { replayPageRuntimeOnRebuild } from "./pageReplay";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
-import type { SessionBucket } from "./sessionBucket";
+import type { PendingDialogRegistryEntry, SessionBucket } from "./sessionBucket";
 import { originKeyOfUrl } from "./snapshotWire";
 import type { BrowserToolDef } from "./toolDefs";
 import { staleSessionResult, textResult, type PageToolResult } from "./toolResult";
@@ -609,20 +610,86 @@ export function resolveRunnerPageSessionOrMismatch(
   return { ps: explicit.ps };
 }
 
-/** 为 `handle_dialog` 与内联预弹窗处理解析目标页与 `PageRuntimeSession`。 */
+export type RunnerDialogResolution =
+  | {
+      readonly kind: "target";
+      readonly page: Page | undefined;
+      readonly ps: PageRuntimeSession | undefined;
+      readonly entry?: PendingDialogRegistryEntry;
+    }
+  | {
+      readonly kind: "ambiguous";
+      readonly result: PageToolResult;
+    };
+
+/**
+ * 为 `handle_dialog` 仲裁目标页：
+ * - 传显式 `pageId`（`execution.explicitTarget`）→ 直达该页；
+ * - 省略 `pageId` → 先查 `SessionBucket.pendingDialogRegistry`：
+ *   - 唯一活弹窗 → 直达该页；
+ *   - 多个页同时持挂起弹窗 → 返回结构化 `DIALOG_AMBIGUOUS` 与候选 `pageId` 列表（绝不盲猜）；
+ *   - 无挂起弹窗 → 落至当前活动页交由 `runHandleDialogToolOutcome` 报无弹窗。
+ */
 export function resolveRunnerDialogTarget(
   ref: SessionBucket,
   ledger: PageLedger,
   execution: PageTargetExecutionSink,
-): { page: Page | undefined; ps: PageRuntimeSession | undefined } {
+): RunnerDialogResolution {
   const explicit = execution.explicitTarget;
   if (explicit) {
-    return { page: explicit.page, ps: explicit.ps };
+    return {
+      kind: "target",
+      page: explicit.page,
+      ps: explicit.ps,
+      entry: ref.pendingDialogForPage(explicit.page),
+    };
   }
-  const entry = ref.pendingDialogForPage(ref.activePage()) ?? ref.livePendingDialogs()[0];
-  const page = entry?.page ?? ref.activePage();
+  const live = ref.livePendingDialogs();
+  if (live.length > 1) {
+    const candidates = live.map((entry) => {
+      let url = "";
+      try {
+        url = sanitizeTargetUrl(entry.page.url());
+      } catch {
+        /* closed */
+      }
+      return {
+        pageId: entry.pageId ?? ledger.idOf(entry.page) ?? null,
+        dialogType: entry.type,
+        url,
+      };
+    });
+    const ids = candidates.map((c) => c.pageId ?? "unknown").join(", ");
+    return {
+      kind: "ambiguous",
+      result: errorEnvelopeResult({
+        errorCode: "DIALOG_AMBIGUOUS",
+        category: "runtime",
+        recoverable: true,
+        error: L(
+          `当前会话有 ${live.length} 个标签页同时存在未处理的 JavaScript 对话框（pageId: ${ids}）；请显式传入 pageId 指定要处理的页面`,
+          `${live.length} tabs have pending JavaScript dialogs (${ids}); pass explicit pageId to handle_dialog`,
+        ),
+        hint: L(
+          "请调用 handle_dialog({ pageId, action }) 显式指定目标页。",
+          "Call handle_dialog({ pageId, action }) with the intended pageId.",
+        ),
+        extra: { candidates },
+      }),
+    };
+  }
+  if (live.length === 1) {
+    const only = live[0]!;
+    return {
+      kind: "target",
+      page: only.page,
+      ps: ref.ensurePageSession(only.page, only.pageId ?? ledger.idOf(only.page)),
+      entry: only,
+    };
+  }
+  const page = ref.activePage();
   const ps = page ? ref.ensurePageSession(page, ledger.idOf(page)) : undefined;
-  return { page, ps };
+  return { kind: "target", page, ps };
 }
 
 /** 判断审批期锚定的 `expectedPage` 是否已发生跨页漂移（显式 `pageId` 不要求等于 `activePage()`）。 */

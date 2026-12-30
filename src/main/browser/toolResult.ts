@@ -33,6 +33,46 @@ export function textResult(text: string, isError = false): PageToolResult {
   };
 }
 
+/**
+ * 非 Promise 两段延续协议（Step 2.3）：
+ * - `complete`：动作在锁内已完成；
+ * - `deferred`：Phase 1 已在锁与写屏障内真实 settle，锁释放后再由管线调用 `resume()` 执行 Phase 2
+ *   （覆盖 `mock_route(waitForHit: true)` 与 `handle_dialog`；`resume` 为函数属性 thunk，绝不被 async 自动展平）。
+ */
+export type ToolRunOutcome =
+  | { readonly kind: "complete"; readonly result: PageToolResult }
+  | {
+      readonly kind: "deferred";
+      readonly phase1Settled: true;
+      readonly resume: () => Promise<PageToolResult>;
+    };
+
+export function completeOutcome(result: PageToolResult): ToolRunOutcome {
+  return { kind: "complete", result };
+}
+
+export function deferredOutcome(resume: () => Promise<PageToolResult>): ToolRunOutcome {
+  return { kind: "deferred", phase1Settled: true, resume };
+}
+
+export function isToolRunOutcome(value: unknown): value is ToolRunOutcome {
+  if (!value || typeof value !== "object") return false;
+  const kind = (value as { kind?: unknown }).kind;
+  return kind === "complete" || kind === "deferred";
+}
+
+export function isDeferredOutcome(
+  value: ToolRunOutcome | PageToolResult,
+): value is Extract<ToolRunOutcome, { kind: "deferred" }> {
+  return isToolRunOutcome(value) && value.kind === "deferred";
+}
+
+export function normalizeToolRunOutcome(
+  value: ToolRunOutcome | PageToolResult,
+): ToolRunOutcome {
+  return isToolRunOutcome(value) ? value : completeOutcome(value);
+}
+
 /** 会话已回收或回合已结束时的统一提示文案（唯一真源）。 */
 export function staleSessionText(): string {
   return L(

@@ -217,7 +217,7 @@ function internals(svc: BrowserService): {
   };
   broker: { pendingCount: number };
   cdpApps: Map<number, unknown>;
-  locks: Map<string, Promise<void>>;
+  sessionGate: { hasSessionLock: (sid: string) => boolean };
 } {
   return svc as unknown as ReturnType<typeof internals>;
 }
@@ -580,7 +580,7 @@ describe('动作作用域 abort（spec Δ7）', () => {
     const r1 = await p1;
     expect(r1.isError).toBe(true);
     expect(textOf(r1)).toContain('动作已被中断');
-    await vi.waitFor(() => expect(internals(svc).locks.has('s1')).toBe(false));
+    await vi.waitFor(() => expect(internals(svc).sessionGate.hasSessionLock('s1')).toBe(false));
 
     releases.get(1)!();
     releases.get(2)!();

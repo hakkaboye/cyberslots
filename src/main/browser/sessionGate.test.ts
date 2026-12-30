@@ -52,7 +52,7 @@ describe('SessionGate 真实工作锁尾', () => {
     expect(queuedWork).not.toHaveBeenCalled();
 
     await gate.withLock('s1', async () => undefined);
-    await vi.waitFor(() => expect(gate.locks.size).toBe(0));
+    await vi.waitFor(() => expect(gate.sessionLockCount()).toBe(0));
   });
 
   it('work 已 settle 后 abort 不把既有结果改写成失败', async () => {
@@ -106,10 +106,10 @@ describe('SessionGate ExecutionContext 与清理', () => {
     void second.then(() => { settled++; });
 
     gate.clearSession('s1');
-    expect(gate.locks.has('s1')).toBe(false);
-    expect(gate.locks.has('s2')).toBe(true);
+    expect(gate.hasSessionLock('s1')).toBe(false);
+    expect(gate.hasSessionLock('s2')).toBe(true);
     gate.clearAll();
-    expect(gate.locks.size).toBe(0);
+    expect(gate.sessionLockCount()).toBe(0);
     expect(settled).toBe(0);
 
     releases.get('s1')!();
