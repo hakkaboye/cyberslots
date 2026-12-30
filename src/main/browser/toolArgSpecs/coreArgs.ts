@@ -218,6 +218,23 @@ export function summarizeCoreToolArgs(
       const pid = typeof args.pageId === "string" ? args.pageId : L("(无效)", "(invalid)");
       return L(`切换标签页 pageId=${pid}`, `Select tab pageId=${pid}`);
     }
+    case "downloads": {
+      const action = typeof args.action === "string" ? args.action : "list";
+      const id = typeof args.id === "string" && args.id.trim() ? args.id.trim() : "";
+      if (action === "read") {
+        return L(
+          `读取下载文件内容（id=${id || "?"}，≤8KB 脱敏文本）`,
+          `Read downloaded file contents (id=${id || "?"}, <=8KB redacted text)`,
+        );
+      }
+      if (action === "verify") {
+        return L(`校验下载文件（id=${id || "?"}）`, `Verify downloaded file (id=${id || "?"})`);
+      }
+      if (action === "wait") {
+        return L(`等待下载完成（id=${id || "?"}）`, `Wait for download (id=${id || "?"})`);
+      }
+      return L("列出下载记录", "List downloads");
+    }
     default:
       return undefined;
   }

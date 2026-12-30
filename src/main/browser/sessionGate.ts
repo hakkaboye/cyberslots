@@ -513,8 +513,7 @@ export class SessionGate {
     args?: Record<string, unknown>,
     pageId?: string,
   ): void {
-    const isDownloadsRead = toolName === "downloads" && args?.action === "read";
-    if (toolName && ((isMetadataReadExemptTool(toolName) && !isDownloadsRead) || toolName === "handle_dialog")) return;
+    if (toolName && (isMetadataReadExemptTool(toolName, args) || toolName === "handle_dialog")) return;
     for (const barrier of this.writes) {
       if (
         barrier.sessionId === sessionId &&

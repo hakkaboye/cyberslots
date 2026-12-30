@@ -96,7 +96,7 @@ import {
 } from './webContextMenu';
 import { DEBUGGER_BOUND, OFF, POPUP_CHROME_TOTAL_H, type WebGroup, type WebTab } from './webBrowserTypes';
 import { WebDownloadHost } from './webDownloadHost';
-import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from './downloadAgent';
+import type { AgentDownloadReadResult, AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from './downloadAgent';
 import { AgentCertificateTrust, type AgentCertificateError, type AgentTabIdentity } from './agentCertificateTrust';
 import { invalidateAgentTab } from './agentCompositor';
 import { WebAgentBridgeHost, type AgentCaptureOptions, type AgentSessionGroupResolver, type AgentViewportOptions } from './webAgentBridgeHost';
@@ -2380,6 +2380,9 @@ export class WebBrowserService {
   }
   agentDownloadVerify(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult> {
     return this.downloadHost.agentDownloadVerify(sessionId, id, originTabKey);
+  }
+  agentDownloadRead(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadReadResult> {
+    return this.downloadHost.agentDownloadRead(sessionId, id, originTabKey);
   }
   downloadMarkRead(sessionId: string): void { this.downloadHost.downloadMarkRead(sessionId); }
   downloadClear(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadClear(sessionId); }

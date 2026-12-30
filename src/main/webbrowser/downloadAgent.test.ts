@@ -357,3 +357,99 @@ describe('WebAgentDownloadReader 会话隔离', () => {
     }
   });
 });
+
+describe('Step 3.3：WebAgentDownloadReader.read 有界脱敏文本读取与二进制拒读', () => {
+  it('读取 <=8KB 文本并脱敏敏感凭据与 URL query，绝不回传绝对路径', async () => {
+    const { host, item, wc } = downloadHostFixture();
+    host.trackDownload(item as unknown as Electron.DownloadItem, wc);
+    const body = 'hello\nAuthorization: Bearer sk-proj-ABCDEF1234567890SECRET\nlink=https://a.example/cb?token=MY_SECRET_TOKEN&ok=1\n';
+    await writeFile(item.savePath, body, 'utf8');
+    item.receivedBytes = Buffer.byteLength(body, 'utf8');
+    item.emit('updated');
+    item.emit('done', {}, 'completed');
+
+    const [snap] = await host.agentDownloadSnapshot('child-a');
+    const res = await host.agentDownloadRead('child-a', snap!.id, '7:tab-child-a');
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.truncated).toBe(false);
+      expect(res.name).toBe('report.txt');
+      expect(res.content).toContain('hello');
+      expect(res.content).not.toContain('sk-proj-ABCDEF1234567890SECRET');
+      expect(res.content).not.toContain('MY_SECRET_TOKEN');
+      expect(res.content).toContain('ok=1');
+      expect(res.redactedUrl).not.toContain('supersecret');
+      expect(JSON.stringify(res)).not.toContain(downloadRoot);
+      expect(res).not.toHaveProperty('savePath');
+      expect(res).not.toHaveProperty('originTabKey');
+    }
+
+    // originTabKey 不匹配与跨会话均 fail-closed 返回 not-found
+    await expect(host.agentDownloadRead('child-a', snap!.id, '7:tab-other')).resolves.toEqual({
+      ok: false,
+      id: snap!.id,
+      reason: 'not-found',
+    });
+    await expect(host.agentDownloadRead('child-b', snap!.id)).resolves.toEqual({
+      ok: false,
+      id: snap!.id,
+      reason: 'not-found',
+    });
+    host.clearAll();
+  });
+
+  it('超过 8KB 的 UTF-8 多字节中文文本在 8KB 边界安全截断且不误判为二进制', async () => {
+    const store = new WebDownloadStore();
+    const file = join(downloadRoot, 'large-zh.txt');
+    // 每个汉字 3 字节，3000 字 = 9000 字节 > 8192，且 8192 % 3 === 2 会腰斩边界多字节字符
+    const bigText = '测'.repeat(3000);
+    await writeFile(file, bigText, 'utf8');
+    const rec = seed(store, {
+      name: 'large-zh.txt',
+      savePath: file,
+      receivedBytes: Buffer.byteLength(bigText, 'utf8'),
+      agentOwnerSessionId: 'child-a',
+    });
+    const reader = readerFor(store);
+    const res = await reader.read('child-a', rec.id);
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.truncated).toBe(true);
+      expect(res.readBytes).toBeLessThanOrEqual(8192);
+      expect(res.readBytes).toBeGreaterThan(8188);
+      expect(res.content).not.toContain('\uFFFD');
+    }
+  });
+
+  it('拒绝 PNG/PDF/ZIP/ELF/NUL/非法 UTF-8 二进制文件与 symlink/根外路径', async () => {
+    const store = new WebDownloadStore();
+    const samples: Array<[string, Buffer, string]> = [
+      ['img.png', Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]), 'png'],
+      ['doc.pdf', Buffer.from('%PDF-1.7\n1 0 obj\n'), 'pdf'],
+      ['arc.zip', Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]), 'zip'],
+      ['bin.elf', Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01]), 'elf'],
+      ['nul.dat', Buffer.from([0x61, 0x62, 0x00, 0x63]), 'binary-nul'],
+      ['badutf8.dat', Buffer.from([0xff, 0xfe, 0xfd, 0xfc]), 'invalid-utf8'],
+    ];
+    const reader = readerFor(store);
+    for (const [name, buf, expectedType] of samples) {
+      const f = join(downloadRoot, name);
+      await writeFile(f, buf);
+      const rec = seed(store, { name, savePath: f, receivedBytes: buf.length, agentOwnerSessionId: 'child-a' });
+      const res = await reader.read('child-a', rec.id);
+      expect(res).toMatchObject({ ok: false, id: rec.id, reason: 'binary-file', detectedType: expectedType });
+    }
+
+    // 根内 symlink 仍走 O_NOFOLLOW + inspectRegularFile 拒绝
+    const target = join(downloadRoot, 'plain.txt');
+    await writeFile(target, 'plain');
+    const link = join(downloadRoot, 'link.txt');
+    await symlink(target, link, 'file');
+    const linkRec = seed(store, { name: 'link.txt', savePath: link, receivedBytes: 5, agentOwnerSessionId: 'child-a' });
+    await expect(reader.read('child-a', linkRec.id)).resolves.toMatchObject({
+      ok: false,
+      id: linkRec.id,
+      reason: 'not-regular-file',
+    });
+  });
+});

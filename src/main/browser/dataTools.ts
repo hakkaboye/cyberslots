@@ -675,6 +675,9 @@ export function formatNetworkResult(
       meta?.mocksLost?.length ||
       e.status === 499
     ) {
+      if (meta?.hasActiveMocks || meta?.mockUnmatchedPolicy || meta?.mockBlockedCount || e.status === 499) {
+        entry.mocked = false;
+      }
       entry.unmatched = true;
       const blockedByPolicy =
         e.status === 499 ||

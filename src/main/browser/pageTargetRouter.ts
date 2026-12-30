@@ -349,7 +349,7 @@ export async function prepareExplicitPageTargetImpl(
   const pageId = args.pageId.trim();
   if (!pageId) return undefined;
 
-  if (def.name === "downloads") {
+  if (def.name === "downloads" && args.action !== "read") {
     return resolveDownloadsPageTarget(host, sessionId, pageId, execution);
   }
 
@@ -577,6 +577,10 @@ export async function prepareExplicitPageTargetImpl(
           : builtinTarget
             ? `${builtinTarget.epoch}:${builtinTarget.tabId}`
             : undefined;
+        if (def.name === "downloads" && args.action === "read" && driver.isBuiltin && !originTabKey) {
+          const reason = L("内置浏览器页签缺少归属键", "Built-in browser tab is missing its tab identity key");
+          return textResult(pageStaleText(pageId, reason, host.ledger.staleMeta(pageId)), true);
+        }
 
         execution.explicitTarget = {
           pageId,
@@ -588,6 +592,7 @@ export async function prepareExplicitPageTargetImpl(
           ...(builtinTarget ? { builtinTarget } : {}),
           ...(originTabKey ? { originTabKey } : {}),
         };
+        if (originTabKey) execution.explicitDownloadOriginTabKey = originTabKey;
         execution.explicitPageId = pageId;
         return undefined;
       } finally {

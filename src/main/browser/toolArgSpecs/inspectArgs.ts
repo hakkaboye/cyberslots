@@ -197,11 +197,23 @@ export function summarizeAuditArgs(args: Record<string, unknown>): string {
 
 export function validateDownloadsArgs(args: Record<string, unknown>): string | undefined {
   const action = args.action;
-  if (action !== "list" && action !== "wait" && action !== "verify") {
-    return L("downloads 的 action 需为 list/wait/verify", "downloads action must be list, wait, or verify");
+  if (action !== "list" && action !== "wait" && action !== "verify" && action !== "read") {
+    return L(
+      "downloads 的 action 需为 list/wait/verify/read",
+      "downloads action must be list, wait, verify, or read",
+    );
   }
   if (action !== "list" && (typeof args.id !== "string" || !args.id.trim())) {
     return L(`downloads ${action} 需要非空 id`, `downloads ${action} requires a non-empty id`);
+  }
+  if (action === "read") {
+    const id = String(args.id).trim();
+    if (/[/\\\0:]|\.\./.test(id)) {
+      return L(
+        "downloads read 仅接受下载记录 id，禁止传入文件路径",
+        "downloads read only accepts a download record id; file paths are forbidden",
+      );
+    }
   }
   if (
     args.timeoutMs !== undefined &&

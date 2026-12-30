@@ -449,12 +449,12 @@ export const GET_CAPABILITIES_TOOL_DEF: BrowserToolDef = {
 export const DOWNLOADS_TOOL_DEF: BrowserToolDef = {
   name: "downloads",
   tier: "read",
-  description: "List/wait/verify owned downloads (size + SHA-256, no paths).",
+  description: "List/wait/verify/read owned downloads (<=8KB redacted text, no paths).",
   inputSchema: {
     type: "object",
     properties: {
       pageId: PAGE_ID_GUARD_PROP,
-      action: { type: "string", enum: ["list", "wait", "verify"] },
+      action: { type: "string", enum: ["list", "wait", "verify", "read"] },
       id: { type: "string" },
       timeoutMs: { type: "integer", minimum: 1000, maximum: 120000 },
     },

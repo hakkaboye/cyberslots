@@ -15,6 +15,15 @@ import {
   MOCK_UNMATCHED_POLICIES,
   type MockUnmatchedPolicy,
 } from "./mockSafety";
+import {
+  extractContinueHeaderNames,
+  formatContinueHeadersDisclosure,
+  hasContinueHeadersArg,
+  MOCK_CONFLICT_POLICIES,
+  parseContinueHeaders,
+  validateJsonBodyIfApplicable,
+  type MockConflictPolicy,
+} from "./mockContinueHeaders";
 
 export const MOCK_ROUTE_LIMITS = {
   bodyMaxBytes: 1024 * 1024,
@@ -93,6 +102,7 @@ export interface MockRouteConfig {
   times?: number;
   fetchReal: boolean;
   priority?: number;
+  continueHeaders?: Record<string, string>;
 }
 
 export interface MockRouteEntry {
@@ -141,6 +151,7 @@ export interface ParsedMockRoute {
   waitForHit: boolean;
   timeoutMs?: number;
   unmatchedPolicy?: MockUnmatchedPolicy;
+  conflictPolicy?: MockConflictPolicy;
   policyOnly?: boolean;
   urlPattern: string;
   matcher: (url: URL) => boolean;
@@ -247,7 +258,7 @@ export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolea
  */
 export function mockRouteRequiresApprovalAnyTier(args: Record<string, unknown>): boolean {
   const batchFetchReal = Array.isArray(args.batch) && args.batch.some((entry) => !!entry && typeof entry === "object" && !Array.isArray(entry) && (entry as Record<string, unknown>).fetchReal === true);
-  return args.fetchReal === true || batchFetchReal || mockRouteSetsCookieHeader(args);
+  return args.fetchReal === true || batchFetchReal || mockRouteSetsCookieHeader(args) || hasContinueHeadersArg(args);
 }
 
 type MatchTarget = "pathname" | "pathQuery" | "href" | "originPath";
@@ -406,7 +417,7 @@ const MOCK_ROUTE_ARG_KEYS = new Set([
   "pageId",
   "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
   "statusCode", "headers", "body", "bodyBase64", "bodyPath", "delayMs", "hold", "fail", "fetchReal", "times", "sequence",
-  "scope", "waitForHit", "timeoutMs", "batch", "priority", "unmatchedPolicy",
+  "scope", "waitForHit", "timeoutMs", "batch", "priority", "unmatchedPolicy", "conflictPolicy", "continueHeaders",
 ]);
 
 function unknownKey(args: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
@@ -469,6 +480,8 @@ function parseResponseStep(raw: unknown): StepResult {
   }
   const parsedHeaders = parseHeaders(args.headers, "headers");
   if (!parsedHeaders.ok) return parsedHeaders;
+  const jsonBodyErr = validateJsonBodyIfApplicable(parsedHeaders.value, typeof body === "string" ? body : undefined);
+  if (jsonBodyErr) return { ok: false, error: jsonBodyErr };
   let fail: MockAbortReason | undefined;
   if (args.fail !== undefined) {
     if (typeof args.fail !== "string" || !(MOCK_ABORT_REASONS as readonly string[]).includes(args.fail)) {
@@ -540,6 +553,40 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
       };
     }
     unmatchedPolicy = args.unmatchedPolicy as MockUnmatchedPolicy;
+  }
+  let conflictPolicy: MockConflictPolicy | undefined;
+  if (args.conflictPolicy !== undefined) {
+    if (
+      typeof args.conflictPolicy !== "string" ||
+      !(MOCK_CONFLICT_POLICIES as readonly string[]).includes(args.conflictPolicy)
+    ) {
+      return {
+        ok: false,
+        error: L(
+          `conflictPolicy 必须是 ${MOCK_CONFLICT_POLICIES.join("/")} 之一`,
+          `conflictPolicy must be one of: ${MOCK_CONFLICT_POLICIES.join("/")}`,
+        ),
+      };
+    }
+    conflictPolicy = args.conflictPolicy as MockConflictPolicy;
+  }
+  let continueHeaders: Record<string, string> | undefined;
+  if (args.continueHeaders !== undefined) {
+    const parsedContinue = parseContinueHeaders(args.continueHeaders);
+    if (!parsedContinue.ok) return parsedContinue;
+    const conflictFields = ["statusCode", "headers", "body", "bodyBase64", "bodyPath", "hold", "fail", "sequence"]
+      .filter((key) => Object.hasOwn(args, key) && args[key] !== undefined);
+    if (args.fetchReal === true) conflictFields.push("fetchReal");
+    if (conflictFields.length > 0) {
+      return {
+        ok: false,
+        error: L(
+          `continueHeaders 不能与响应改写字段同时提供：${conflictFields.join(", ")}`,
+          `continueHeaders cannot be combined with response fields: ${conflictFields.join(", ")}`,
+        ),
+      };
+    }
+    continueHeaders = parsedContinue.value;
   }
   const urlPattern = typeof args.urlPattern === "string" ? args.urlPattern.trim() : "";
   if (!urlPattern) {
@@ -651,6 +698,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
       waitForHit: args.waitForHit === true,
       ...(typeof args.timeoutMs === "number" ? { timeoutMs: Math.round(args.timeoutMs) } : {}),
       ...(unmatchedPolicy ? { unmatchedPolicy } : {}),
+      ...(conflictPolicy ? { conflictPolicy } : {}),
       urlPattern,
       matcher: patternMatcher(compiled),
       config: {
@@ -664,6 +712,7 @@ export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<P
         steps,
         ...(typeof args.times === "number" ? { times: args.times } : {}),
         ...(typeof args.priority === "number" ? { priority: args.priority } : {}),
+        ...(continueHeaders ? { continueHeaders } : {}),
         fetchReal,
       },
     },
@@ -862,9 +911,11 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
       const method = typeof entry.method === "string" ? `${entry.method.toUpperCase()} ` : "";
       const pattern = formatMockPattern(typeof entry.urlPattern === "string" ? entry.urlPattern : L("(无效规则)", "(invalid rule)"), perPatternMax);
       const hasSeqHold = Array.isArray(entry.sequence) && entry.sequence.some((s) => !!s && typeof s === "object" && (s as Record<string, unknown>).hold === true);
+      const continueNames = extractContinueHeaderNames(entry.continueHeaders);
       const flags = [
         entry.scope === "session" ? "session" : targetPageId ? `page:${targetPageId}` : "",
         entry.fetchReal === true ? "fetchReal" : "",
+        continueNames.length > 0 ? `continueHeaders(${continueNames.join(",")})` : "",
         mockRouteSetsCookieHeader(entry) ? "Set-Cookie" : "",
         entry.hold === true || hasSeqHold ? "hold" : "",
       ].filter(Boolean).join("/");
@@ -899,6 +950,13 @@ export function summarizeMockRouteArgs(args: Record<string, unknown>): string {
   const real = args.fetchReal === true
     ? L("，真实响应改写（每次命中重发一次真实请求）", ", fetchReal rewrite (replays real request per hit)")
     : "";
+  if (args.continueHeaders !== undefined && args.continueHeaders !== null) {
+    const names = extractContinueHeaderNames(args.continueHeaders);
+    return L(
+      `拦截 ${method}${pattern}${singleScope} → ${formatContinueHeadersDisclosure(names)}${implicitMockGuardSummary(args)}`,
+      `Mock ${method}${pattern}${singleScope} -> ${formatContinueHeadersDisclosure(names)}${implicitMockGuardSummary(args)}`,
+    );
+  }
   if (Array.isArray(args.sequence)) {
     const fails = args.sequence.filter((step) => !!step && typeof step === "object" && "fail" in step).length;
     const failText = fails > 0 ? L(`，其中 ${fails} 步为失败`, `, ${fails} fail step(s)`) : "";
@@ -953,6 +1011,7 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
     const entries = args.batch.filter((entry): entry is Record<string, unknown> => !!entry && typeof entry === "object" && !Array.isArray(entry));
     const realItems: string[] = [];
     const cookieNums: string[] = [];
+    const continueItems: string[] = [];
     entries.forEach((entry, idx) => {
       if (entry.fetchReal === true) {
         const method = typeof entry.method === "string" ? entry.method.toUpperCase() : L("(任意方法)", "(any method)");
@@ -961,6 +1020,15 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
       }
       if (mockRouteSetsCookieHeader(entry)) {
         cookieNums.push(L(`第 ${idx + 1} 条`, `#${idx + 1}`));
+      }
+      if (entry.continueHeaders !== undefined && entry.continueHeaders !== null) {
+        const names = extractContinueHeaderNames(entry.continueHeaders);
+        continueItems.push(
+          L(
+            `第 ${idx + 1} 条([${names.join(", ")}])`,
+            `#${idx + 1}([${names.join(", ")}])`,
+          ),
+        );
       }
     });
     const clauses: string[] = [];
@@ -980,6 +1048,14 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
         ),
       );
     }
+    if (continueItems.length > 0) {
+      clauses.push(
+        L(
+          `${continueItems.join("、")} 使用 continueHeaders 向真实后端转发请求并注入请求头（仅显示头名，不回显值）`,
+          `${continueItems.join(", ")} use continueHeaders to forward requests to real backend with injected headers (header names only, values hidden)`,
+        ),
+      );
+    }
     if (clauses.length > 0) {
       return L(
         `批量 Mock 中 ${clauses.join("；")}；必须逐次审批${implicitMockGuardSummary(args)}`,
@@ -989,6 +1065,13 @@ export function mockRouteGateReason(args: Record<string, unknown>): string {
     return L(
       `批量拦截并改写网络响应必须经用户逐次审批${implicitMockGuardSummary(args)}`,
       `Batch intercepting and modifying network responses requires per-call approval${implicitMockGuardSummary(args)}`,
+    );
+  }
+  if (args.continueHeaders !== undefined && args.continueHeaders !== null) {
+    const names = extractContinueHeaderNames(args.continueHeaders);
+    return L(
+      `拦截网络请求并注入请求头必须经用户逐次审批；${formatContinueHeadersDisclosure(names)}${implicitMockGuardSummary(args)}`,
+      `Intercepting requests to inject headers requires per-call approval; ${formatContinueHeadersDisclosure(names)}${implicitMockGuardSummary(args)}`,
     );
   }
   if (args.fetchReal === true) {

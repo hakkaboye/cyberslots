@@ -55,6 +55,7 @@ export interface PageDriver {
   readonly supportsSessionCertTrust: boolean;
 
   hasDownloadsCapability(): boolean;
+  hasDownloadReadCapability(): boolean;
   tracingOps(): BuiltinTracingDriverOps | undefined;
 
   listTabs(sessionId: string, opts?: { includeFrozen?: boolean }): BuiltinAgentTabTarget[];

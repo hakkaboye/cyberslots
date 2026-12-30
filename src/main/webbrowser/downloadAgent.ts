@@ -8,8 +8,9 @@ import { createHash } from 'node:crypto';
 import { constants, type Stats } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, sep } from 'node:path';
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import type { WebDownloadState } from '@shared/webBrowser';
-import { redactUrlForTool } from '../util/urlRedact';
+import { redactTextUrls, redactUrlForTool } from '../util/urlRedact';
 import type { DownloadRecord, WebDownloadStore } from './downloadStore';
 
 export interface AgentDownloadSnapshotItem {
@@ -52,6 +53,102 @@ export type AgentDownloadVerifyResult =
       reason: AgentDownloadVerifyFailureReason;
       state?: WebDownloadState;
     };
+
+export const AGENT_DOWNLOAD_READ_MAX_BYTES = 8 * 1024;
+
+export type AgentDownloadReadFailureReason =
+  | AgentDownloadVerifyFailureReason
+  | 'binary-file';
+
+export type AgentDownloadReadResult =
+  | {
+      ok: true;
+      id: string;
+      name: string;
+      sizeBytes: number;
+      readBytes: number;
+      truncated: boolean;
+      content: string;
+      redactedUrl: string;
+      host: string;
+    }
+  | {
+      ok: false;
+      id: string;
+      reason: AgentDownloadReadFailureReason;
+      state?: WebDownloadState;
+      detectedType?: string;
+    };
+
+function hasPrefix(buf: Buffer, bytes: readonly number[]): boolean {
+  if (buf.length < bytes.length) return false;
+  for (let i = 0; i < bytes.length; i++) {
+    if (buf[i] !== bytes[i]) return false;
+  }
+  return true;
+}
+
+/** 识别常见二进制魔数及 NUL/高比例控制字符（非文本一律拒绝读取）。 */
+export function detectBinaryDownloadBuffer(buf: Buffer): string | undefined {
+  if (buf.length === 0) return undefined;
+  if (hasPrefix(buf, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return 'png';
+  if (hasPrefix(buf, [0xff, 0xd8, 0xff])) return 'jpeg';
+  if (hasPrefix(buf, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || hasPrefix(buf, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) return 'gif';
+  if (hasPrefix(buf, [0x25, 0x50, 0x44, 0x46, 0x2d])) return 'pdf';
+  if (hasPrefix(buf, [0x50, 0x4b, 0x03, 0x04]) || hasPrefix(buf, [0x50, 0x4b, 0x05, 0x06]) || hasPrefix(buf, [0x50, 0x4b, 0x07, 0x08])) return 'zip';
+  if (hasPrefix(buf, [0x1f, 0x8b])) return 'gzip';
+  if (hasPrefix(buf, [0x42, 0x5a, 0x68])) return 'bzip2';
+  if (hasPrefix(buf, [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00])) return 'xz';
+  if (hasPrefix(buf, [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c])) return '7z';
+  if (hasPrefix(buf, [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07])) return 'rar';
+  if (hasPrefix(buf, [0x7f, 0x45, 0x4c, 0x46])) return 'elf';
+  if (
+    hasPrefix(buf, [0xfe, 0xed, 0xfa, 0xce]) ||
+    hasPrefix(buf, [0xfe, 0xed, 0xfa, 0xcf]) ||
+    hasPrefix(buf, [0xce, 0xfa, 0xed, 0xfe]) ||
+    hasPrefix(buf, [0xcf, 0xfa, 0xed, 0xfe]) ||
+    hasPrefix(buf, [0xca, 0xfe, 0xba, 0xbe])
+  ) return 'mach-o';
+  if (hasPrefix(buf, [0x00, 0x61, 0x73, 0x6d])) return 'wasm';
+  if (buf.length >= 12 && hasPrefix(buf, [0x52, 0x49, 0x46, 0x46]) && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+  if (hasPrefix(buf, [0x53, 0x51, 0x4c, 0x69, 0x74, 0x65, 0x20, 0x66, 0x6f, 0x72, 0x6d, 0x61, 0x74, 0x20, 0x33, 0x00])) return 'sqlite';
+
+  let controlCount = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const b = buf[i]!;
+    if (b === 0x00) return 'binary-nul';
+    if ((b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d && b !== 0x0c && b !== 0x08) || b === 0x7f) {
+      controlCount++;
+    }
+  }
+  if (controlCount / buf.length > 0.1) return 'binary-control';
+  return undefined;
+}
+
+/** 仅在硬截断到上限字节边界时，裁掉尾部被腰斩的不完整 UTF-8 多字节序列（最多 3 字节）。 */
+function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let cut = buf.length;
+  // 回溯连续 continuation byte (10xxxxxx)
+  let cont = 0;
+  while (cut > 0 && cont < 3 && (buf[cut - 1]! & 0xc0) === 0x80) {
+    cut--;
+    cont++;
+  }
+  if (cut === 0) return buf;
+  const lead = buf[cut - 1]!;
+  let expected = 1;
+  if ((lead & 0x80) === 0x00) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else return buf;
+  const actual = 1 + cont;
+  if (actual < expected) {
+    return buf.subarray(0, cut - 1);
+  }
+  return buf;
+}
 
 interface AgentDownloadReaderEnv {
   store: WebDownloadStore;
@@ -194,6 +291,78 @@ export class WebAgentDownloadReader {
         sizeBytes,
         sha256: hash.digest('hex'),
         sizeMatch: sizeBytes === rec.receivedBytes,
+      };
+    } catch {
+      return { ok: false, id, reason: 'read-failed' };
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  async read(
+    ownerSessionId: string,
+    id: string,
+    originTabKey?: string,
+  ): Promise<AgentDownloadReadResult> {
+    const rec = this.ownedRecord(ownerSessionId, id, originTabKey);
+    if (!rec) return { ok: false, id, reason: 'not-found' };
+    if (rec.state !== 'completed') {
+      return { ok: false, id, reason: 'not-completed', state: rec.state };
+    }
+    const inspected = await inspectRegularFile(rec.savePath, this.env.downloadDir());
+    if (!inspected.ok) return { ok: false, id, reason: inspected.reason };
+
+    let handle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      handle = await open(inspected.realPath, READ_ONLY_NOFOLLOW);
+      const before = await handle.stat();
+      if (!before.isFile()) return { ok: false, id, reason: 'not-regular-file' };
+      if (!sameIdentity(before, inspected.stat)) return { ok: false, id, reason: 'file-changed' };
+
+      const probeCap = AGENT_DOWNLOAD_READ_MAX_BYTES + 1;
+      const buf = Buffer.alloc(probeCap);
+      let totalRead = 0;
+      while (totalRead < probeCap) {
+        const { bytesRead } = await handle.read(buf, totalRead, probeCap - totalRead, totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+      const after = await handle.stat();
+      if (
+        after.size !== before.size ||
+        after.mtimeMs !== before.mtimeMs ||
+        after.ctimeMs !== before.ctimeMs ||
+        !sameIdentity(after, before)
+      ) {
+        return { ok: false, id, reason: 'file-changed' };
+      }
+
+      const truncated = totalRead > AGENT_DOWNLOAD_READ_MAX_BYTES || before.size > AGENT_DOWNLOAD_READ_MAX_BYTES;
+      let slice: Buffer = buf.subarray(0, Math.min(totalRead, AGENT_DOWNLOAD_READ_MAX_BYTES));
+      if (truncated) {
+        slice = trimTrailingIncompleteUtf8(slice);
+      }
+      const binaryType = detectBinaryDownloadBuffer(slice);
+      if (binaryType) {
+        return { ok: false, id, reason: 'binary-file', detectedType: binaryType };
+      }
+      let decoded: string;
+      try {
+        decoded = new TextDecoder('utf-8', { fatal: true }).decode(slice);
+      } catch {
+        return { ok: false, id, reason: 'binary-file', detectedType: 'invalid-utf8' };
+      }
+      const content = redactTextUrls(maskSensitiveInlineText(decoded), 'full');
+      return {
+        ok: true,
+        id,
+        name: rec.filename,
+        sizeBytes: before.size,
+        readBytes: slice.length,
+        truncated,
+        content,
+        redactedUrl: redactUrlForTool(rec.url),
+        host: rec.host,
       };
     } catch {
       return { ok: false, id, reason: 'read-failed' };

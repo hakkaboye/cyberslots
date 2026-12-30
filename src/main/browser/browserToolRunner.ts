@@ -494,7 +494,7 @@ async function runBrowserToolBodyDispatch(
   if (def.name === "new_page")
     return h.runNewPageScoped(sessionId, args, execution, guard);
   if (def.name === "get_capabilities") return h.runGetCapabilities(sessionId);
-  if (def.name === "downloads")
+  if (def.name === "downloads" && args.action !== "read")
     return h.runDownloads(sessionId, args, signal, execution.explicitDownloadOriginTabKey);
 
   const tier = effectiveTier(def, args);
@@ -1889,6 +1889,18 @@ async function runBrowserToolBodyDispatch(
           isolatedRoot: execution.saveIsolatedRoot,
         },
       );
+    case "downloads": {
+      const builtinMeta = ref.builtinPageMeta.get(page);
+      const originTabKey =
+        execution.explicitDownloadOriginTabKey ??
+        execution.explicitTarget?.originTabKey ??
+        (execution.expectedBuiltinTarget
+          ? `${execution.expectedBuiltinTarget.epoch}:${execution.expectedBuiltinTarget.tabId}`
+          : builtinMeta
+            ? `${builtinMeta.epoch}:${builtinMeta.tabId}`
+            : undefined);
+      return h.runDownloads(sessionId, args, signal, originTabKey);
+    }
     case "code_coverage":
       return runCodeCoverageTool(
         {

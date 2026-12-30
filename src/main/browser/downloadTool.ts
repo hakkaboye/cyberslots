@@ -4,7 +4,11 @@
  */
 import { L } from "../i18n";
 import { sleep } from "../util/async";
-import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from "../webbrowser/downloadAgent";
+import type {
+  AgentDownloadReadResult,
+  AgentDownloadSnapshotItem,
+  AgentDownloadVerifyResult,
+} from "../webbrowser/downloadAgent";
 import { errorEnvelopeResult } from "./errorEnvelope";
 import { textResult, type PageToolResult } from "./toolResult";
 export { DOWNLOADS_TOOL_DEF } from "./toolDefs";
@@ -20,13 +24,18 @@ export interface DownloadsToolHost {
     id: string,
     originTabKey?: string,
   ) => Promise<AgentDownloadVerifyResult>;
+  agentDownloadRead?: (
+    sessionId: string,
+    id: string,
+    originTabKey?: string,
+  ) => Promise<AgentDownloadReadResult>;
 }
 
 function json(value: unknown, isError = false): PageToolResult {
   return textResult(JSON.stringify(value), isError);
 }
 
-function unsupported(): PageToolResult {
+function unsupported(capability = "downloads"): PageToolResult {
   const hint = L(
     "当前宿主没有内置下载记录；请在 builtin 模式的 agent 页签中触发下载",
     "The current host has no built-in download ledger; trigger downloads from an agent tab in builtin mode",
@@ -37,7 +46,7 @@ function unsupported(): PageToolResult {
     recoverable: false,
     error: hint,
     hint,
-    extra: { capability: "downloads" },
+    extra: { capability },
   });
 }
 
@@ -53,6 +62,40 @@ export async function runDownloadsTool(
   originTabKey?: string,
 ): Promise<PageToolResult> {
   const action = args.action;
+  if (action === "read") {
+    if (!host.agentDownloadRead) return unsupported("downloadRead");
+    const id = String(args.id ?? "").trim();
+    const read =
+      originTabKey !== undefined
+        ? await host.agentDownloadRead(sessionId, id, originTabKey)
+        : await host.agentDownloadRead(sessionId, id);
+    if (!read.ok) {
+      const isBinary = read.reason === "binary-file";
+      return errorEnvelopeResult({
+        errorCode: isBinary ? "DOWNLOAD_BINARY_UNSUPPORTED" : "DOWNLOAD_READ_FAILED",
+        category: "runtime",
+        recoverable: false,
+        error: isBinary
+          ? L(
+              `下载文件为二进制格式（${read.detectedType ?? "binary"}），不支持文本读取`,
+              `Downloaded file is binary (${read.detectedType ?? "binary"}) and cannot be read as text`,
+            )
+          : L(`读取下载文件失败：${read.reason}`, `Failed to read downloaded file: ${read.reason}`),
+        extra: { ...read },
+      });
+    }
+    return json({
+      ok: true,
+      id: read.id,
+      name: read.name,
+      sizeBytes: read.sizeBytes,
+      readBytes: read.readBytes,
+      truncated: read.truncated,
+      content: read.content,
+      redactedUrl: read.redactedUrl,
+      host: read.host,
+    });
+  }
   if (action === "verify") {
     if (!host.agentDownloadVerify) return unsupported();
     const id = String(args.id ?? "").trim();

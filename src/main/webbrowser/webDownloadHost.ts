@@ -12,7 +12,12 @@ import type { WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebDownloadStat
 import { log } from '../log/logger';
 import { noteRecordSignal } from './recordEvidence';
 import { WebDownloadStore, isTerminal, uniqueTargetPath, type DownloadRecord } from './downloadStore';
-import { WebAgentDownloadReader, type AgentDownloadSnapshotItem, type AgentDownloadVerifyResult } from './downloadAgent';
+import {
+  WebAgentDownloadReader,
+  type AgentDownloadReadResult,
+  type AgentDownloadSnapshotItem,
+  type AgentDownloadVerifyResult,
+} from './downloadAgent';
 import { tabOwnerSessionId } from './webAgentGroupScope';
 import { DOWNLOAD_PUSH_MS, type WebGroup, type WebTab } from './webBrowserTypes';
 
@@ -191,6 +196,11 @@ export class WebDownloadHost {
   /** Agent 专用：仅 completed 且安全落盘时流式计算 SHA-256。 */
   agentDownloadVerify(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult> {
     return this.agentDownloads.verify(sessionId, id, originTabKey);
+  }
+
+  /** Agent 专用：仅 completed、普通文本文件且 <= 8 KB 脱敏读取，严禁回传路径。 */
+  agentDownloadRead(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadReadResult> {
+    return this.agentDownloads.read(sessionId, id, originTabKey);
   }
 
   /** 打开下载抽屉 = 已读（清零工具条徽标未读计数）。 */

@@ -126,4 +126,69 @@ describe("downloads MCP 只读工具", () => {
     expect(missVerify.isError).toBe(true);
     expect(JSON.parse(textOf(missVerify))).toMatchObject({ errorCode: "DOWNLOAD_VERIFY_FAILED", reason: "not-found" });
   });
+
+  it("Step 3.3：downloads read 校验拒绝路径样式 id，正常执行透传 originTabKey 与 this 绑定并结构化拒绝二进制", async () => {
+    expect(validateDownloadsArgs({ action: "read", id: "dl-123" })).toBeUndefined();
+    expect(validateDownloadsArgs({ action: "read" })).toContain("id");
+    for (const badId of ["/etc/passwd", "../secret.txt", "sub\\file.txt", "C:file.txt", "dl\0bad"]) {
+      expect(validateDownloadsArgs({ action: "read", id: badId }), `reject ${badId}`).toBeTruthy();
+    }
+
+    const readSpy = vi.fn(async (_sid: string, id: string, originTabKey?: string) => {
+      if (id === "dl-bin") {
+        return { ok: false as const, id, reason: "binary-file" as const, detectedType: "png" };
+      }
+      if (originTabKey !== "3:tab-a") {
+        return { ok: false as const, id, reason: "not-found" as const };
+      }
+      return {
+        ok: true as const,
+        id,
+        name: "export.csv",
+        sizeBytes: 12,
+        readBytes: 12,
+        truncated: false,
+        content: "a,b\n1,2\n",
+        redactedUrl: "https://a.example/export.csv",
+        host: "a.example",
+      };
+    });
+    const host: DownloadsToolHost = { agentDownloadRead: readSpy };
+
+    const okRes = await runDownloadsTool(host, "s1", { action: "read", id: "dl-1" }, undefined, "3:tab-a");
+    expect(okRes.isError).toBeUndefined();
+    expect(readSpy).toHaveBeenCalledWith("s1", "dl-1", "3:tab-a");
+    expect(JSON.parse(textOf(okRes))).toMatchObject({
+      ok: true,
+      id: "dl-1",
+      name: "export.csv",
+      truncated: false,
+      content: "a,b\n1,2\n",
+    });
+    expect(textOf(okRes)).not.toContain("savePath");
+
+    const binRes = await runDownloadsTool(host, "s1", { action: "read", id: "dl-bin" }, undefined, "3:tab-a");
+    expect(binRes.isError).toBe(true);
+    expect(JSON.parse(textOf(binRes))).toMatchObject({
+      ok: false,
+      errorCode: "DOWNLOAD_BINARY_UNSUPPORTED",
+      reason: "binary-file",
+      detectedType: "png",
+    });
+
+    const wrongTab = await runDownloadsTool(host, "s1", { action: "read", id: "dl-1" }, undefined, "3:tab-b");
+    expect(wrongTab.isError).toBe(true);
+    expect(JSON.parse(textOf(wrongTab))).toMatchObject({
+      ok: false,
+      errorCode: "DOWNLOAD_READ_FAILED",
+      reason: "not-found",
+    });
+
+    const unsupported = await runDownloadsTool({}, "s1", { action: "read", id: "dl-1" });
+    expect(unsupported.isError).toBe(true);
+    expect(JSON.parse(textOf(unsupported))).toMatchObject({
+      errorCode: "CAPABILITY_UNSUPPORTED",
+      capability: "downloadRead",
+    });
+  });
 });

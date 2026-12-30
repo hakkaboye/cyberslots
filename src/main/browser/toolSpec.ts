@@ -215,7 +215,11 @@ export const SAVE_PATH_TOOL_NAMES: ReadonlySet<string> = new Set(
   [...SPEC_MAP.values()].filter((s) => s.savePathFields.includes("filePath")).map((s) => s.name),
 );
 
-export function isMetadataReadExemptTool(toolName: string): boolean {
+export function isMetadataReadExemptTool(
+  toolName: string,
+  args?: Record<string, unknown>,
+): boolean {
+  if (toolName === "downloads" && args?.action === "read") return false;
   return SPEC_MAP.get(toolName)?.metadataReadExempt === true;
 }
 
@@ -401,8 +405,8 @@ export function perCallApprovalReasonSpec(
   }
   if (def.name === "downloads" && args.action === "read") {
     return L(
-      "读取已下载文件内容（downloads read）必须经用户逐次审批",
-      "Reading downloaded file contents (downloads read) requires per-call user approval",
+      "读取已完成下载文件内容（downloads read，上限 8 KB，敏感文本与 URL 自动脱敏，不回传绝对路径，发往当前引擎模型端点）必须经用户逐次审批",
+      "Reading completed downloaded file contents (downloads read, <= 8 KB cap, sensitive text and URLs redacted, no absolute path returned, sent to current engine model endpoint) requires per-call user approval",
     );
   }
   if (def.name === "get_storage" && args.values === true) {

@@ -48,6 +48,10 @@ export class BuiltinPageDriver implements PageDriver {
     );
   }
 
+  hasDownloadReadCapability(): boolean {
+    return typeof this.host.agentDownloadRead === 'function';
+  }
+
   tracingOps(): BuiltinTracingDriverOps | undefined {
     const { startBuiltinTrace, stopBuiltinTrace, cancelBuiltinTrace } = this.host;
     if (!startBuiltinTrace || !stopBuiltinTrace || !cancelBuiltinTrace) return undefined;

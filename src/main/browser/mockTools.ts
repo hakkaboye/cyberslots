@@ -23,6 +23,13 @@ import {
   recordBoundedRing,
   shouldBlockUnmatchedRequest,
 } from "./mockSafety";
+import {
+  checkMockConflictPolicy,
+  deliverContinueHeadersRoute,
+  mergeHeaders,
+  realResponseRejection,
+  stripLengthHeaders,
+} from "./mockContinueHeaders";
 import { earlyMockToolResult as earlyMockToolResultImpl, mockPolicyReceipt } from "./mockEarly";
 import {
   formatMockPattern,
@@ -652,6 +659,7 @@ export function listMockRoutes(
       remainingTimes: entry.remainingTimes,
       specificity: mockRuleSpecificity(entry),
       fetchReal: entry.config.fetchReal,
+      ...(entry.config.continueHeaders ? { continueHeaderNames: Object.keys(entry.config.continueHeaders) } : {}),
       enabled: entry.enabled,
       active,
       runtimeAttached,
@@ -689,30 +697,6 @@ export function listMockRoutes(
 function responseBody(step: MockResponseStep): string | Buffer | undefined {
   if (step.bodyBase64 !== undefined) return Buffer.from(step.bodyBase64, "base64");
   return step.body;
-}
-
-function realResponseRejection(headers: Record<string, string>): string | undefined {
-  const type = (headers["content-type"] ?? "").toLowerCase();
-  if (type.includes("text/event-stream")) return "event-stream";
-  const length = Number(headers["content-length"]);
-  if (Number.isFinite(length) && length > MOCK_ROUTE_LIMITS.fetchRealMaxBytes) return "too-large";
-  return undefined;
-}
-
-function mergeHeaders(
-  real: Record<string, string>,
-  override: Record<string, string>,
-): Record<string, string> {
-  const headers: Record<string, string> = {};
-  for (const [key, value] of Object.entries(real)) headers[key.toLowerCase()] = value;
-  for (const [key, value] of Object.entries(override)) headers[key.toLowerCase()] = value;
-  return headers;
-}
-
-function stripLengthHeaders(headers: Record<string, string>): void {
-  delete headers["content-length"];
-  delete headers["content-encoding"];
-  delete headers["transfer-encoding"];
 }
 
 async function abortQuietly(route: Route, reason: MockAbortReason): Promise<void> {
@@ -763,6 +747,10 @@ async function deliverMockStep(
     await route.fallback();
     return "skipped";
   }
+  if (entry.config.continueHeaders) {
+    await deliverContinueHeadersRoute(route, entry.config.continueHeaders);
+    return "delivered";
+  }
   const body = responseBody(step);
   const patched = body !== undefined || step.statusCode !== undefined || Object.keys(step.headers).length > 0;
   if (entry.config.fetchReal && !patched) {
@@ -775,7 +763,7 @@ async function deliverMockStep(
   }
   const response = await route.fetch({ maxRedirects: 0, timeout: FETCH_REAL_TIMEOUT_MS });
   try {
-    const rejection = realResponseRejection(response.headers());
+    const rejection = realResponseRejection(response.headers(), MOCK_ROUTE_LIMITS.fetchRealMaxBytes);
     if (rejection) {
       log.warn("browser", "mock fetchReal rejected real response", { ruleId: entry.id, reason: rejection });
       await abortQuietly(route, "blockedbyresponse");
@@ -1287,6 +1275,22 @@ export async function runMockToolOutcome(
   }
 
   pruneClosedPageMocks(bucket);
+  const conflictCheck = checkMockConflictPolicy(
+    parsed.value.conflictPolicy,
+    bucket.allMockEntries(scope === "session" ? undefined : page),
+    {
+      ruleId: parsed.value.ruleId,
+      urlPattern,
+      matcher,
+      method: config.match.method,
+      resourceType: config.match.resourceType,
+      scope,
+      page,
+    },
+  );
+  if (!conflictCheck.ok) {
+    return completeOutcome(textResult(conflictCheck.error, true));
+  }
   const bodyBytes = mockConfigBodyBytes(config);
   const owner: MockRuleOwner =
     scope === "session"
@@ -1443,6 +1447,7 @@ export async function runMockToolOutcome(
         ...(waitForHit ? { matched: entry.hitCount > 0, timedOut } : {}),
         ...(cancelledReason ? { cancelledReason } : {}),
         ...(warnings.length > 0 ? { warnings } : {}),
+        ...(conflictCheck.warnings.length > 0 ? { conflictWarnings: conflictCheck.warnings } : {}),
         ...(scope === "page"
           ? {
               scopeNote: L(

@@ -41,6 +41,10 @@ export class PlaywrightPageDriver implements PageDriver {
     return false;
   }
 
+  hasDownloadReadCapability(): boolean {
+    return false;
+  }
+
   tracingOps(): BuiltinTracingDriverOps | undefined {
     return undefined;
   }

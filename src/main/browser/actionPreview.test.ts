@@ -215,4 +215,31 @@ describe("buildActionPreview", () => {
     const netPreview = await buildActionPreview(host, netDef, { includeBody: true }, "net", "s1");
     expect(netPreview.dataAccess?.crossOriginHosts).toEqual(["tracker.evil"]);
   });
+
+  it("Step 3.3：downloads(action='read') 预览展示 inspect 分级、8 KB 上限、脱敏、不回传路径与目标引擎端点", async () => {
+    const page = new FakePage("dl-preview", { url: "https://app.example/exports" }) as unknown as Page;
+    const host: ActionPreviewHost = {
+      pages: new Map([["s1", makePair(page).bucket]]),
+      screencasts: new Map(),
+      sessionInfo: () => ({ engine: "codex" }),
+      resolveProbePage: async () => page,
+      probeActionSensitive: async () => false,
+      captureJpeg: vi.fn(async () => undefined),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => undefined,
+    };
+    const dlDef = BROWSER_TOOLS.find((tool) => tool.name === "downloads")!;
+    const preview = await buildActionPreview(
+      host,
+      dlDef,
+      { action: "read", id: "dl-9" },
+      "读取下载文件内容（id=dl-9）",
+      "s1",
+    );
+    expect(preview.tier).toBe("inspect");
+    expect(preview.outbound?.captures).toContain("8 KB");
+    expect(preview.outbound?.captures).toContain("脱敏");
+    expect(preview.outbound?.captures).toContain("不回传绝对路径");
+    expect(preview.outbound?.endpoint).toContain("codex");
+  });
 });

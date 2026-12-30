@@ -741,6 +741,8 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
           enum: ["passthrough", "block-writes", "block-api"],
           description: "Default 'block-writes'.",
         },
+        conflictPolicy: { type: "string", enum: ["error", "warn"] },
+        continueHeaders: HEADER_MAP_SCHEMA,
         waitForHit: { type: "boolean" },
         timeoutMs: { type: "integer", minimum: 1, maximum: 60000 },
       },

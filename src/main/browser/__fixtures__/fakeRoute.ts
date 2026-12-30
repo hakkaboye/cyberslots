@@ -23,6 +23,7 @@ export interface FakeRouteCalls {
   abort: string[];
   fallback: number;
   continue: number;
+  continueOptions: Array<Record<string, unknown> | undefined>;
   fetch: number;
 }
 
@@ -69,7 +70,7 @@ export interface FakeRoute {
 const ALREADY_HANDLED = "route.fulfill: Route is already handled!";
 
 export function fakeRoute(options: FakeRouteOptions = {}): FakeRoute {
-  const calls: FakeRouteCalls = { fulfill: [], abort: [], fallback: 0, continue: 0, fetch: 0 };
+  const calls: FakeRouteCalls = { fulfill: [], abort: [], fallback: 0, continue: 0, continueOptions: [], fetch: 0 };
   let handled = false;
   const headers = { ...(options.headers ?? {}) };
   const allHeaders = { ...(options.allHeaders ?? options.headers ?? {}) };
@@ -111,10 +112,11 @@ export function fakeRoute(options: FakeRouteOptions = {}): FakeRoute {
       calls.fallback++;
       return {} as never;
     },
-    continue: async () => {
+    continue: async (continueOptions?: Record<string, unknown>) => {
       assertLive();
       handled = true;
       calls.continue++;
+      calls.continueOptions.push(continueOptions);
       return {} as never;
     },
     abort: async (reason: string) => {

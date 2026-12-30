@@ -1404,3 +1404,208 @@ describe("可视化测试增强：大响应、挂起放行与批量注册", () =
     }
   });
 });
+
+describe("Step 3.3：conflictPolicy / JSON 校验 / continueHeaders 逐次审批与脱敏", () => {
+  it("conflictPolicy='error' 拒绝重叠活跃规则且不改写既有规则；同 ruleId 替换与不同 method 放行", async () => {
+    const { page, ref } = harness("conflict-err");
+    const r1 = await register(page, ref, {
+      ruleId: "r-users",
+      urlPattern: "/api/users",
+      method: "GET",
+      body: "v1",
+    });
+    expect(r1.isError).toBeUndefined();
+
+    // 同 URL + 同 method + 不同 ruleId + conflictPolicy='error' → 拒绝
+    const conflict = await register(page, ref, {
+      ruleId: "r-users-dup",
+      urlPattern: "/api/users",
+      method: "GET",
+      conflictPolicy: "error",
+      body: "v2",
+    });
+    expect(conflict.isError).toBe(true);
+    expect(textOf(conflict)).toContain("MOCK_RULE_CONFLICT");
+    expect(textOf(conflict)).toContain("r-users");
+    expect(ref.findMockEntry("r-users-dup")).toBeUndefined();
+
+    // 不同 method（POST）不冲突
+    const diffMethod = await register(page, ref, {
+      ruleId: "r-users-post",
+      urlPattern: "/api/users",
+      method: "POST",
+      conflictPolicy: "error",
+      body: "created",
+    });
+    expect(diffMethod.isError).toBeUndefined();
+
+    // 同 ruleId 替换自身不冲突
+    const selfReplace = await register(page, ref, {
+      ruleId: "r-users",
+      urlPattern: "/api/users",
+      method: "GET",
+      conflictPolicy: "error",
+      body: "v1-updated",
+    });
+    expect(selfReplace.isError).toBeUndefined();
+  });
+
+  it("conflictPolicy='warn' 注册成功、返回确定性 conflictWarnings 且保持 LIFO 调度顺序", async () => {
+    const { fake, page, ref } = harness("conflict-warn");
+    await register(page, ref, { ruleId: "w-1", urlPattern: "/api/items", body: "first" });
+    const second = await register(page, ref, {
+      ruleId: "w-2",
+      urlPattern: "/api/items",
+      conflictPolicy: "warn",
+      body: "second",
+    });
+    expect(second.isError).toBeUndefined();
+    const payload = JSON.parse(textOf(second)) as {
+      ruleId: string;
+      conflictWarnings?: Array<{ existingRuleId: string; existingUrlPattern: string }>;
+    };
+    expect(payload.ruleId).toBe("w-2");
+    expect(payload.conflictWarnings).toHaveLength(1);
+    expect(payload.conflictWarnings?.[0]).toMatchObject({
+      existingRuleId: "w-1",
+      existingUrlPattern: "/api/items",
+    });
+
+    // 契约 767：同 priority/specificity 后注册 w-2 仍确定性优先
+    const hit = await dispatch(fake, { url: "https://example.com/api/items" });
+    expect(hit.calls.fulfill[0]?.body).toBe("second");
+  });
+
+  it("application/json（及 +json）响应头校验非法 JSON 正文，合法 JSON 与空 body 放行", async () => {
+    const { page, ref } = harness("json-validate");
+    const bad = await register(page, ref, {
+      urlPattern: "/api/bad-json",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: "{bad json",
+    });
+    expect(bad.isError).toBe(true);
+    expect(textOf(bad)).toMatch(/JSON/);
+
+    const badPlusJson = await register(page, ref, {
+      urlPattern: "/api/bad-vnd",
+      headers: { "content-type": "application/vnd.api+json" },
+      body: "[1, 2,",
+    });
+    expect(badPlusJson.isError).toBe(true);
+
+    const okJson = await register(page, ref, {
+      urlPattern: "/api/ok-json",
+      headers: { "content-type": "application/json" },
+      body: '{"ok":true}',
+    });
+    expect(okJson.isError).toBeUndefined();
+
+    const okEmpty204 = await register(page, ref, {
+      urlPattern: "/api/empty",
+      statusCode: 204,
+      headers: { "content-type": "application/json" },
+    });
+    expect(okEmpty204.isError).toBeUndefined();
+  });
+
+  it("continueHeaders：白名单合并转发、拒绝敏感/传输头、单条与 batch 均强制逐次审批且绝不回显头值", async () => {
+    const { mockRouteGateReason, mockRouteRequiresApprovalAnyTier, summarizeMockRouteArgs, validateMockRouteArgs } =
+      await import("./mockRouteSpec");
+    const { grantKey, requiresPerCallApproval } = await import("./policyGate");
+    const { BROWSER_TOOLS } = await import("./policy");
+    const mockDef = BROWSER_TOOLS.find((t) => t.name === "mock_route")!;
+
+    // 1) 敏感与传输层头一律拒绝
+    for (const forbidden of [
+      "Cookie",
+      "Authorization",
+      "Proxy-Authorization",
+      "Host",
+      "Origin",
+      "Referer",
+      "Content-Length",
+      "Transfer-Encoding",
+      "X-Forwarded-For",
+      "Sec-Fetch-Site",
+    ]) {
+      const err = validateMockRouteArgs({
+        urlPattern: "/api/pass",
+        continueHeaders: { [forbidden]: "injected" },
+      });
+      expect(err, `expected ${forbidden} to be rejected`).toBeTruthy();
+    }
+
+    // 2) 空对象、互斥响应字段均拒绝
+    expect(validateMockRouteArgs({ urlPattern: "/api/pass", continueHeaders: {} })).toBeTruthy();
+    expect(
+      validateMockRouteArgs({
+        urlPattern: "/api/pass",
+        continueHeaders: { "X-Debug": "1" },
+        body: "conflict",
+      }),
+    ).toBeTruthy();
+    expect(
+      validateMockRouteArgs({
+        urlPattern: "/api/pass",
+        continueHeaders: { "X-Debug": "1" },
+        fetchReal: true,
+      }),
+    ).toBeTruthy();
+
+    // 3) 单条与 batch 均强制逐次审批（含 auto/yolo），grantKey === undefined，摘要/审批理由绝不回显头值
+    const secretVal = "TOP_SECRET_HEADER_VALUE_999";
+    const singleArgs = {
+      urlPattern: "/api/pass",
+      continueHeaders: { "X-Debug-Mode": secretVal, "X-Tenant": "acme" },
+    };
+    const batchArgs = {
+      batch: [
+        { urlPattern: "/api/a", body: "ok" },
+        { urlPattern: "/api/b", continueHeaders: { "X-Trace-Id": secretVal } },
+      ],
+    };
+    expect(mockRouteRequiresApprovalAnyTier(singleArgs)).toBe(true);
+    expect(mockRouteRequiresApprovalAnyTier(batchArgs)).toBe(true);
+    expect(requiresPerCallApproval(mockDef, singleArgs, "yolo", false)).toBe(true);
+    expect(requiresPerCallApproval(mockDef, batchArgs, "auto", false)).toBe(true);
+    expect(grantKey("s1", mockDef, singleArgs)).toBeUndefined();
+    expect(grantKey("s1", mockDef, batchArgs)).toBeUndefined();
+
+    const singleSummary = summarizeMockRouteArgs(singleArgs);
+    const singleReason = mockRouteGateReason(singleArgs);
+    expect(singleSummary).toContain("X-Debug-Mode");
+    expect(singleSummary).toContain("X-Tenant");
+    expect(singleSummary).not.toContain(secretVal);
+    expect(singleReason).toContain("X-Debug-Mode");
+    expect(singleReason).not.toContain(secretVal);
+
+    const batchSummary = summarizeMockRouteArgs(batchArgs);
+    const batchReason = mockRouteGateReason(batchArgs);
+    expect(batchSummary).toContain("X-Trace-Id");
+    expect(batchSummary).not.toContain(secretVal);
+    expect(batchReason).toContain("X-Trace-Id");
+    expect(batchReason).not.toContain(secretVal);
+
+    // 4) 运行期调用 route.continue({ headers }) 合并原请求头且 list_mocks 仅露头名不露值
+    const { fake, page, ref, ps } = harness("continue-headers");
+    const reg = await register(page, ref, singleArgs);
+    expect(reg.isError).toBeUndefined();
+    const hit = await dispatch(fake, {
+      url: "https://example.com/api/pass",
+      headers: { accept: "application/json", "x-tenant": "old" },
+    });
+    expect(hit.calls.continue).toBe(1);
+    expect(hit.calls.continueOptions[0]).toMatchObject({
+      headers: {
+        accept: "application/json",
+        "x-tenant": "acme",
+        "x-debug-mode": secretVal,
+      },
+    });
+    expect(ps.mockHits).toHaveLength(1);
+
+    const listed = listMockRoutes(ref);
+    expect(textOf(listed)).toContain("X-Debug-Mode");
+    expect(textOf(listed)).not.toContain(secretVal);
+  });
+});

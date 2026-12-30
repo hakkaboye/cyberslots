@@ -211,4 +211,17 @@ describe('SessionGate ExecutionContext 与清理', () => {
     });
     await scope.dispose();
   });
+
+  it('Step 3.3：未 settle 写屏障阻断 downloads(action="read")，同时放行 downloads(list/wait/verify)', () => {
+    const gate = new SessionGate();
+    const page = {} as never;
+    const finish = gate.trackPageBarrier('s-dl-barrier', page, undefined, 'p-1');
+    gate.abort('s-dl-barrier');
+
+    expect(() => gate.assertWriteAllowed('s-dl-barrier', 'downloads', { action: 'list' }, 'p-1')).not.toThrow();
+    expect(() => gate.assertWriteAllowed('s-dl-barrier', 'downloads', { action: 'wait', id: 'd1' }, 'p-1')).not.toThrow();
+    expect(() => gate.assertWriteAllowed('s-dl-barrier', 'downloads', { action: 'verify', id: 'd1' }, 'p-1')).not.toThrow();
+    expect(() => gate.assertWriteAllowed('s-dl-barrier', 'downloads', { action: 'read', id: 'd1' }, 'p-1')).toThrow();
+    finish();
+  });
 });

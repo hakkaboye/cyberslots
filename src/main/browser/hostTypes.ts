@@ -7,7 +7,11 @@ import type { BrowserUseMode } from '@shared/types';
 
 import { withTimeout } from '../util/async';
 import type { BuiltinCaptureDiagnostics } from '../util/captureSurfacePolicy';
-import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from '../webbrowser/downloadAgent';
+import type {
+  AgentDownloadReadResult,
+  AgentDownloadSnapshotItem,
+  AgentDownloadVerifyResult,
+} from '../webbrowser/downloadAgent';
 import type { WebEvidenceProjection } from '../util/evidenceProjection';
 
 import type { BuiltinTraceOutput, ContentTracingDriver } from './builtinTracing';
@@ -119,6 +123,7 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 当前调用方 agent 页签的下载只读投影与完整性校验；非 builtin 或无可查记录时不提供。 */
   agentDownloadSnapshot?(sessionId: string, originTabKey?: string): Promise<AgentDownloadSnapshotItem[]>;
   agentDownloadVerify?(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadVerifyResult>;
+  agentDownloadRead?(sessionId: string, id: string, originTabKey?: string): Promise<AgentDownloadReadResult>;
   /** 该会话活动 tab 的物理 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  宿主 surface 可能不可用：会话页解析据此选可见页或带虚拟视口的后台 agent 页。 */
   agentViewReady(sessionId: string): boolean;

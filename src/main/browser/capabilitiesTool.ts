@@ -28,6 +28,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
   const builtin = driver.isBuiltin;
   const devtoolsEnabled = browserUse.devtoolsReadPolicy !== "off";
   const downloadsAvailable = driver.hasDownloadsCapability();
+  const downloadReadAvailable = driver.hasDownloadReadCapability() && devtoolsEnabled;
   return textResult(JSON.stringify({
     ok: true,
     hostMode: driver.mode,
@@ -44,6 +45,7 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
       networkResponseShape: devtoolsEnabled,
       networkResponseBody: devtoolsEnabled,
       downloads: downloadsAvailable,
+      downloadRead: downloadReadAvailable,
       historyInitScript: true,
       pageIdDirectTarget: true,
       sessionCertificateTrust: driver.supportsSessionCertTrust,
@@ -67,6 +69,12 @@ export function runGetCapabilitiesTool(input: CapabilitiesToolInput): PageToolRe
         available: downloadsAvailable,
         policy: "read-only, current agent tabs only; no absolute path",
         unattendedResult: downloadsAvailable ? "allowed" : "CAPABILITY_UNSUPPORTED",
+      },
+      {
+        action: "downloadRead",
+        available: downloadReadAvailable,
+        policy: "per-call approval; no session grant; no absolute path",
+        unattendedResult: downloadReadAvailable ? "POLICY_DENIED" : "CAPABILITY_UNSUPPORTED",
       },
       {
         action: "trustCertificate",

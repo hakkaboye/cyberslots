@@ -53,6 +53,7 @@ const L0_FILES = new Set([
   'src/main/browser/inputClickOptions.ts',
   'src/main/browser/mockRouteSpec.ts',
   'src/main/browser/mockSafety.ts',
+  'src/main/browser/mockContinueHeaders.ts',
   'src/main/browser/snapshotWire.ts',
 ]);
 

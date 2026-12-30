@@ -667,4 +667,51 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     expect(wbRes.isError).toBe(true);
     expect(wbClear).not.toHaveBeenCalled();
   });
+
+  it("Step 3.3：活跃 Mock 存在时，命中条目标 mocked:true、未命中条目标 mocked:false 与 unmatched:true", async () => {
+    const { page, ref } = pageAndRef();
+    ref.mockRuntime = { target: () => true, handler: async () => undefined, inFlight: 0 };
+    ref.pageMocks.push({
+      id: "r1",
+      page,
+      scope: "page",
+      urlPattern: "/api/hit",
+      matcher: (u) => u.pathname === "/api/hit",
+      config: { match: { headers: {} }, steps: [{ headers: {}, delayMs: 0 }], fetchReal: false },
+      active: true,
+      enabled: true,
+      hitCount: 1,
+      sequenceIndex: 0,
+    });
+    ref.mockHits = [
+      {
+        ruleId: "r1",
+        method: "GET",
+        url: "https://a.example/api/hit",
+        ts: 1000,
+        hitCount: 1,
+        stepIndex: 0,
+      },
+    ];
+    const { host } = makeHost({
+      snapshot: async () => ({
+        url: "https://a.example/",
+        title: "t",
+        network: [
+          { id: "n-hit", method: "GET", url: "https://a.example/api/hit", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 1005 },
+          { id: "n-miss", method: "GET", url: "https://a.example/api/real", type: "XHR", status: 200, reqHeaders: {}, resHeaders: {}, ts: 1010 },
+        ],
+        netErrors: [],
+      }),
+    });
+    const res = await runNetworkTool(host, "s1", ref, page, { limit: 10 });
+    expect(res.isError).toBeUndefined();
+    const parsed = JSON.parse((res.content[0] as { text: string }).text) as {
+      entries: Array<{ id: string; mocked?: boolean; unmatched?: boolean; mockRuleId?: string }>;
+    };
+    const hitEntry = parsed.entries.find((e) => e.id === "n-hit");
+    const missEntry = parsed.entries.find((e) => e.id === "n-miss");
+    expect(hitEntry).toMatchObject({ mocked: true, mockRuleId: "r1" });
+    expect(missEntry).toMatchObject({ mocked: false, unmatched: true });
+  });
 });

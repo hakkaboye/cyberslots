@@ -233,8 +233,8 @@ export async function buildActionPreview(
       tier === "inspect"
         ? def.name === "downloads"
           ? L(
-              "读取已下载文件内容（downloads read；逐次审批）",
-              "Read downloaded file contents (downloads read; per-call approval)",
+              "读取已完成下载文件内容（downloads read，上限 8 KB，敏感文本与 URL 自动脱敏，不回传绝对路径；恒逐次审批）",
+              "Read completed downloaded file contents (downloads read, <= 8 KB cap, sensitive text and URLs redacted, no absolute path returned; per-call approval)",
             )
           : def.name === "memory_snapshot"
           ? args.mode === "heap"

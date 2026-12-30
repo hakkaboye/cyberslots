@@ -189,6 +189,10 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return this.webBrowser?.agentDownloadVerify(sessionId, id, originTabKey) ?? Promise.resolve({ ok: false as const, id, reason: 'not-found' as const });
   }
 
+  agentDownloadRead(sessionId: string, id: string, originTabKey?: string) {
+    return this.webBrowser?.agentDownloadRead(sessionId, id, originTabKey) ?? Promise.resolve({ ok: false as const, id, reason: 'not-found' as const });
+  }
+
   /** 后台 agent tab 保活降级：未挂载 WCV 挂到零 bounds 视口区。 */
   agentMountZeroBounds(sessionId: string, tabId: string): void {
     this.webBrowser?.agentMountZeroBounds(sessionId, tabId);
