@@ -211,6 +211,7 @@ export type {
   PairingOffer,
   RemoteTurnOutlineItem,
   RemoteTurnOutlineResult,
+  RemoteRaceSeedCandidatesResult,
 } from '@shared/remote';
 export type {
   PermissionMode,

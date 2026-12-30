@@ -6,6 +6,7 @@
  * 落在 ./types（AppSettings 所在文件），此处只做类型再导出，避免循环依赖。
  */
 
+import type { RaceSeedItem } from './raceSeed';
 import type { SessionReadOnlyPolicyView } from './engines/readOnlySpec';
 import type {
   AntigravityWarmupAccountStatus,
@@ -2666,6 +2667,12 @@ export interface RemoteTurnOutlineItem {
 export interface RemoteTurnOutlineResult {
   totalMessages: number;
   items: RemoteTurnOutlineItem[];
+}
+
+/** race.seedCandidates 返回体：主进程基于宿主完整消息库提取的全会话赛马上下文候选轮次。 */
+export interface RemoteRaceSeedCandidatesResult {
+  totalMessages: number;
+  items: RaceSeedItem[];
 }
 
 // ── Wire 投影与跨端共享 RPC 载荷（mobile/src/rpc/protocol.ts 统一从此再导出）──

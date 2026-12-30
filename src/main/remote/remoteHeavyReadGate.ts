@@ -16,6 +16,7 @@ export const HEAVY_READ_METHODS: ReadonlySet<string> = new Set([
   'session.getRuntime',
   'session.digests',
   'race.messages',
+  'race.seedCandidates',
 ]);
 
 export const CONN_HEAVY_READ_MAX_CONCURRENCY = 3;

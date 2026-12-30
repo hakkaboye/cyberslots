@@ -26,9 +26,8 @@ import { USER_IMAGE_RETURN_MAX_BYTES } from './attachmentStore';
 import { inlineImageDataUrlAsync, inlineImageMime } from '../engine/attachments';
 import { toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { resolveRemoteCatalogScope } from './remoteCatalogFallbacks';
-import { readMessageStampForRemote } from './sessionRuntimeMirror';
 import { ColdReadAbortedError, defaultColdReadScheduler } from './coldReadScheduler';
-import { SCOPE, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, str, throwAsRemoteError, type RpcCtx, type RpcDeps, msgLang, messageBodyOf } from './rpcShared';
+import { SCOPE, requireRemoteSessionOrSidechat, requireRemoteSessionOrSidechatAllowArchived, str, throwAsRemoteError, type RpcCtx, type RpcDeps, msgLang, messageBodyOf, readMessagesForRemote, readStampAsyncForRemote } from './rpcShared';
 
 /** 运行时目录/思考档位补水合判定已统一收口到 EngineManifest（hydratesRemoteCatalog / hydratesThinkingFallback）。 */
 
@@ -150,30 +149,6 @@ function isTailSatisfiedForDigest(
   }
   // idle / closed（done）：必须命中非空 text 或遇到 user 边界，绝不被尾部的 tool_call 提前截断。
   return sawUser || reversed.some((m) => m.kind === 'text' && m.text.trim().length > 0);
-}
-
-async function readMessagesForRemote(
-  sessions: RpcDeps['sessions'],
-  sessionId: string,
-  priority: 'foreground' | 'background' = 'foreground',
-  signal?: AbortSignal,
-): Promise<{ messages: UnifiedMessage[]; degraded: boolean }> {
-  if (typeof sessions.readMessagesColdAsync === 'function') {
-    const res = await defaultColdReadScheduler.schedule(
-      priority,
-      () => sessions.readMessagesColdAsync!(sessionId),
-      { signal },
-    );
-    return { messages: res.messages, degraded: Boolean(res.degraded) };
-  }
-  return { messages: sessions.getMessages(sessionId), degraded: false };
-}
-
-async function readStampAsyncForRemote(sessions: RpcDeps['sessions'], meta: SessionMeta): Promise<string> {
-  if (typeof sessions.readMessagesStampAsync === 'function') {
-    return (await sessions.readMessagesStampAsync(meta.id)) ?? `${meta.updatedAt}`;
-  }
-  return readMessageStampForRemote(sessions, meta.id) ?? `${meta.updatedAt}`;
 }
 
 function usageFromTokens(usedTokens: number | null, contextWindow?: number): { used: number; size: number } | null {
