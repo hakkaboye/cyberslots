@@ -47,7 +47,6 @@ import { runClickAtTool } from "./hitTestProbe";
 import { runHoverAction } from "./hoverAction";
 import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import {
-  isDialogBlockedTool,
   runDragTool,
   runHandleDialogTool,
   runPressKeyTool,
@@ -55,6 +54,7 @@ import {
   type InputToolsHost,
 } from "./inputTools";
 import { errorEnvelopeResult } from "./errorEnvelope";
+import { evaluatePendingDialogGuard } from "./toolResponse";
 import { createMockBodyPathReader, runMockTool } from "./mockTools";
 import {
   degradedNavErrorResult,
@@ -658,15 +658,8 @@ async function runBrowserToolBodyDispatch(
     await h.awaitBuiltinFocusEmulation?.(sessionId, ref, page);
   }
 
-  if (ref.pendingDialog && ref.pendingDialog.page === page && isDialogBlockedTool(def.name)) {
-    return textResult(
-      L(
-        `当前页面有未处理的 JavaScript 对话框（dialog:${ref.pendingDialog.type}），页面已暂停；请先调用 handle_dialog({ action: "accept" | "dismiss" }) 处理`,
-        `Page is paused by an unhandled JavaScript dialog (dialog:${ref.pendingDialog.type}); call handle_dialog({ action: "accept" | "dismiss" }) first`,
-      ),
-      true,
-    );
-  }
+  const dialogBlocked = evaluatePendingDialogGuard(ref, page, def.name, args);
+  if (dialogBlocked) return dialogBlocked;
 
   await annotateRecordingAndRemote(h, sessionId, ref, page, def.name, args);
   const timeout = TOOL_TIMEOUT_MS;

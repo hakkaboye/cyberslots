@@ -74,7 +74,13 @@ import {
   type ClickUidOptions,
 } from "./browserDomTools";
 import type { FillOptions } from "./fillTrusted";
-import { executeBrowserToolImpl, type ApprovalDenialDetails, type BrowserApprovalResult, type BrowserExecuteHost, type SessionInfoResolver } from "./browserExecuteGate";
+import {
+  ToolPipeline,
+  type ApprovalDenialDetails,
+  type BrowserApprovalResult,
+  type BrowserExecuteHost,
+  type SessionInfoResolver,
+} from "./toolPipeline";
 import {
   TOOL_TIMEOUT_MS,
   runBrowserToolBody,
@@ -171,6 +177,7 @@ import {
   runClearConsoleTool,
   runConsoleErrorsTool,
   runConsoleTool,
+  sampleBrowserDiagnostics,
   type ConsoleToolHost,
 } from "./consoleTool";
 import { runStorageTool, type StorageToolHost } from "./storageTool";
@@ -1962,10 +1969,40 @@ export class BrowserService {
     };
   }
 
+  private toolPipeline(): ToolPipeline {
+    return new ToolPipeline(
+      this.executeHost(),
+      {
+        dispatch: (call) =>
+          this.run(
+            call.sessionId,
+            call.def,
+            call.args,
+            call.uploadRealPath,
+            call.sensitiveApproved,
+            call.sessionEpoch,
+            call.signal,
+            call.execution,
+            call.expectedPage,
+            call.saveTarget,
+          ),
+      },
+      {
+        sampleDiagnostics: (sessionId, page) =>
+          sampleBrowserDiagnostics(
+            this as unknown as ConsoleToolHost,
+            sessionId,
+            this.pages.get(sessionId),
+            page,
+          ),
+      },
+    );
+  }
+
   /**
    * 所有动作执行的必经路径（MCP 转发 / 未来面板直调都走这里）：
-   * 分级闸口 → 审批（如需要，不持锁）→ 执行段（会话串行锁内 playwright 执行）
-   * → 摘要审计 + 历史 + 状态推送。
+   * 经组合根 `ToolPipeline` 统一执行：分级闸口 → 审批（无锁）→ 会话串行锁 + pendingDialog 守卫
+   * → 注入 HandlerRegistry 分派 → `BrowserToolResponse` 收口审计。
    */
   execute(
     sessionId: string,
@@ -1973,7 +2010,7 @@ export class BrowserService {
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<ToolResult> {
-    return executeBrowserToolImpl(this.executeHost(), sessionId, name, args, signal);
+    return this.toolPipeline().execute(sessionId, name, args, signal);
   }
 
   /**

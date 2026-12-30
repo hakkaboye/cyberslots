@@ -5,6 +5,7 @@
 import { L } from "../i18n";
 import { sleep } from "../util/async";
 import type { AgentDownloadSnapshotItem, AgentDownloadVerifyResult } from "../webbrowser/downloadAgent";
+import { errorEnvelopeResult } from "./errorEnvelope";
 import { textResult, type PageToolResult } from "./toolResult";
 export { DOWNLOADS_TOOL_DEF } from "./toolDefs";
 export { validateDownloadsArgs } from "./toolArgSpecs/inspectArgs";
@@ -19,12 +20,18 @@ function json(value: unknown, isError = false): PageToolResult {
 }
 
 function unsupported(): PageToolResult {
-  return json({
-    ok: false,
+  const hint = L(
+    "当前宿主没有内置下载记录；请在 builtin 模式的 agent 页签中触发下载",
+    "The current host has no built-in download ledger; trigger downloads from an agent tab in builtin mode",
+  );
+  return errorEnvelopeResult({
     errorCode: "CAPABILITY_UNSUPPORTED",
-    capability: "downloads",
-    hint: L("当前宿主没有内置下载记录；请在 builtin 模式的 agent 页签中触发下载", "The current host has no built-in download ledger; trigger downloads from an agent tab in builtin mode"),
-  }, true);
+    category: "policy",
+    recoverable: false,
+    error: hint,
+    hint,
+    extra: { capability: "downloads" },
+  });
 }
 
 function terminal(item: AgentDownloadSnapshotItem): boolean {
@@ -38,22 +45,34 @@ export async function runDownloadsTool(
   signal?: AbortSignal,
 ): Promise<PageToolResult> {
   const action = args.action;
-  const snapshot = host.agentDownloadSnapshot;
   if (action === "verify") {
     if (!host.agentDownloadVerify) return unsupported();
     const id = String(args.id ?? "").trim();
     const verification = await host.agentDownloadVerify(sessionId, id);
-    if (!verification.ok) return json({ ...verification, errorCode: "DOWNLOAD_VERIFY_FAILED" }, true);
-    return json({
-      ok: verification.sizeMatch,
-      id,
-      verification,
-      ...(verification.sizeMatch ? {} : { errorCode: "DOWNLOAD_SIZE_MISMATCH" }),
-    }, verification.sizeMatch === false);
+    if (!verification.ok) {
+      return errorEnvelopeResult({
+        errorCode: "DOWNLOAD_VERIFY_FAILED",
+        category: "runtime",
+        recoverable: false,
+        error: L(`下载校验失败：${verification.reason}`, `Download verification failed: ${verification.reason}`),
+        extra: { ...verification },
+      });
+    }
+    if (!verification.sizeMatch) {
+      return errorEnvelopeResult({
+        errorCode: "DOWNLOAD_SIZE_MISMATCH",
+        category: "runtime",
+        recoverable: false,
+        error: L("下载落盘字节数与记录不符", "Downloaded file size does not match recorded receivedBytes"),
+        extra: { id, verification },
+      });
+    }
+    return json({ ok: true, id, verification });
   }
-  if (!snapshot) return unsupported();
+  if (!host.agentDownloadSnapshot) return unsupported();
   if (action === "list") {
-    const downloads = await snapshot(sessionId);
+    // 必须保留 host 作为接收者（BuiltinBrowserHost 为 class 实例，拆方法会丢 this）
+    const downloads = await host.agentDownloadSnapshot(sessionId);
     return json({ ok: true, count: downloads.length, downloads });
   }
   const id = String(args.id ?? "").trim();
@@ -62,25 +81,55 @@ export async function runDownloadsTool(
   const startedAt = Date.now();
   for (;;) {
     if (signal?.aborted) {
-      return json({ ok: false, errorCode: "DOWNLOAD_WAIT_CANCELLED", id }, true);
+      return errorEnvelopeResult({
+        errorCode: "DOWNLOAD_WAIT_CANCELLED",
+        category: "runtime",
+        recoverable: true,
+        error: L("等待下载已取消", "Download wait cancelled"),
+        extra: { id },
+      });
     }
-    const downloads = await snapshot(sessionId);
+    const downloads = await host.agentDownloadSnapshot(sessionId);
     const item = downloads.find((entry) => entry.id === id);
     if (!item) {
-      return json({ ok: false, errorCode: "DOWNLOAD_NOT_FOUND", id }, true);
+      return errorEnvelopeResult({
+        errorCode: "DOWNLOAD_NOT_FOUND",
+        category: "runtime",
+        recoverable: false,
+        error: L(`未找到下载记录：${id}`, `Download not found: ${id}`),
+        extra: { id },
+      });
     }
     if (terminal(item)) {
       if (item.state !== "completed") {
-        return json({ ok: false, errorCode: "DOWNLOAD_NOT_COMPLETED", download: item }, true);
+        return errorEnvelopeResult({
+          errorCode: "DOWNLOAD_NOT_COMPLETED",
+          category: "runtime",
+          recoverable: false,
+          error: L(`下载未完成（${item.state}）`, `Download did not complete (${item.state})`),
+          extra: { download: item },
+        });
       }
       if (item.sizeMatch === false) {
-        return json({ ok: false, errorCode: "DOWNLOAD_SIZE_MISMATCH", download: item }, true);
+        return errorEnvelopeResult({
+          errorCode: "DOWNLOAD_SIZE_MISMATCH",
+          category: "runtime",
+          recoverable: false,
+          error: L("下载落盘字节数与记录不符", "Downloaded file size does not match recorded receivedBytes"),
+          extra: { download: item },
+        });
       }
       return json({ ok: true, download: item });
     }
     const elapsed = Date.now() - startedAt;
     if (elapsed >= timeoutMs) {
-      return json({ ok: false, errorCode: "DOWNLOAD_WAIT_TIMEOUT", id, timeoutMs, lastKnown: item }, true);
+      return errorEnvelopeResult({
+        errorCode: "DOWNLOAD_WAIT_TIMEOUT",
+        category: "timeout",
+        recoverable: true,
+        error: L(`等待下载超时（${timeoutMs}ms）`, `Download wait timed out (${timeoutMs}ms)`),
+        extra: { id, timeoutMs, lastKnown: item },
+      });
     }
     await sleep(Math.min(200, Math.max(1, timeoutMs - elapsed)));
   }

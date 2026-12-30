@@ -1,0 +1,1148 @@
+/**
+ * toolPipeline —— 浏览器 MCP 唯一执行管线（L1 洋葱组合根）。
+ *
+ * 阶段顺序（Wave 1 边界：保留单会话串行锁与既有页绑定语义）：
+ * 1. 参数 / 策略 / 开关预检（错误默认跳过 15 字段 `[env]`）
+ * 2. 上传 / 脚本 / 落盘路径准入与 `saveTarget` 构造
+ * 3. 早分发（仅非 `mock_route` 只读/控制 mock 工具）→ 宿主就绪 → 能力预检 → `preparePageTarget`
+ * 4. 分级审批闸门（无锁：含 `devtoolsWhitelist`、`grantKey`、敏感探测与 XAgent 审批）
+ * 5. 会话串行锁内复核（会话代次 / 调用取消 / 目标页漂移 / `saveTarget` 覆写漂移 /
+ *    `inspect` 源站漂移 / 写屏障 / 统一 `pendingDialog` 守卫（豁免内联 `dialogAction`））
+ *    → 经注入的 `ToolHandlerRegistry.dispatch` 执行
+ * 6. 终态收口：经 `BrowserToolResponse` 统一处理 `OUTCOME_UNKNOWN`、只读诊断摘要（`sampleDiagnostics`）、
+ *    `[delta]` 差量头、`[env]` 探针以及暂存上传清理与动作审计。
+ */
+
+import type { Page } from "playwright-core";
+
+import type {
+  BrowserPanelState,
+  BrowserServiceStatus,
+  EngineId,
+  PermissionMode,
+} from "@shared/types";
+
+import type { SettingsStore } from "../config/settings";
+import { L } from "../i18n";
+import { log } from "../log/logger";
+import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
+import {
+  buildOutcomeUnknownResult,
+  isOutcomeUnknownResult,
+  resolveActionReceiptDecision,
+} from "./actionReceipt";
+import { approvalPageChangedText } from "./browserToolRunner";
+import {
+  formatBuiltinNewPageError,
+  sameBuiltinTargetIdentity,
+  type BuiltinTargetIdentity,
+} from "./builtinTargetPlan";
+import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
+import { INIT_SCRIPT_MAX_BYTES } from "./frameTools";
+import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import {
+  cleanupSessionUploads,
+  cleanupStagedUpload,
+  prevalidateInlineUpload,
+  stageInlineUpload,
+} from "./inlineUpload";
+import { isMockToolName } from "./mockRouteSpec";
+import { earlyMockToolResult, mockToolErrorText } from "./mockTools";
+import { appendEnvironmentToErrorResult, hasSkipErrorEnvProbe } from "./pageEnvironment";
+import type { PageLedger } from "./pageIdentity";
+import type { PageRef } from "./pageRef";
+import {
+  GrantMemory,
+  decideGate,
+  effectiveTier,
+  grantKey,
+  isAutoApproveMode,
+  isDevtoolsWhitelisted,
+  requiresPerCallApproval,
+  summarizeArgs,
+  toolDef,
+  validateArgs,
+  type BrowserToolDef,
+  type SaveTargetLike,
+} from "./policy";
+import {
+  SensitiveWriteApprovalRequired,
+  type InspectContextSnapshot,
+} from "./probePage";
+import { buildSaveTarget, refreshSaveTarget } from "./saveTarget";
+import { inferRecordingFormat } from "./screencastTool";
+import { admitSavePath, saveDeniedText } from "./screenshotTool";
+import {
+  isNonScopeWriteTool,
+  isWriteBarrierBlockedError,
+  isWriteLikeBrowserTool,
+  type ExecutionContext,
+  type SessionGate,
+} from "./sessionGate";
+import { originKeyOfUrl } from "./snapshotWire";
+import {
+  BrowserToolResponse,
+  canAttachDiagnosticsToErrorResult,
+  evaluatePendingDialogGuard,
+} from "./toolResponse";
+import { staleSessionResult, staleSessionText, type PageToolResult } from "./toolResult";
+import { SAVE_PATH_TOOL_NAMES } from "./toolSpec";
+import {
+  admitAuthorizedScriptFile,
+  admitUploadPath,
+  readAuthorizedScriptFile,
+  uploadDeniedText,
+} from "./uploadPath";
+
+export type SessionInfoResolver = (
+  sessionId: string,
+) =>
+  | {
+      engine: EngineId;
+      permissionMode?: PermissionMode;
+      planMode?: boolean;
+      root?: string;
+      hostSessionId?: string;
+      hostLabel?: string;
+      hostRoot?: string;
+    }
+  | undefined;
+
+export type ApprovalDenialReason = "denied" | "timeout" | "cancelled" | "unavailable";
+export interface BrowserApprovalResult {
+  approved: boolean;
+  denialReason?: ApprovalDenialReason;
+}
+export interface ApprovalDenialDetails {
+  action: string;
+  denialReason?: ApprovalDenialReason;
+  policyReason?: string;
+}
+
+export interface BrowserExecuteHost {
+  readonly settings: SettingsStore;
+  readonly sessionGate: SessionGate;
+  readonly pages: Map<string, PageRef>;
+  readonly uploadExecErrors: WeakSet<object>;
+  readonly failedScopes: WeakMap<object, ActionScope>;
+  readonly host: BrowserHostLike;
+  readonly ledger: PageLedger;
+  readonly grants: GrantMemory;
+  getStatus: () => BrowserServiceStatus;
+  getError: () => string | undefined;
+  isConnected: () => boolean;
+  getSessionInfo: (sessionId: string) => ReturnType<SessionInfoResolver>;
+  setFocusSessionId: (sessionId: string) => void;
+  uploadRoots: (sessionId: string) => string[];
+  payloadDir: (sessionId: string) => string;
+  onChromeGone: () => void;
+  ensure: () => Promise<BrowserPanelState>;
+  beginActing: (sessionId: string) => number;
+  endActing: (sessionId: string, generation: number) => void;
+  beginInFlightAction?: (sessionId: string, tool: string, summary: string) => number;
+  endInFlightAction?: (sessionId: string, token: number) => void;
+  inspectContextHost: (sessionId: string) => Promise<string>;
+  inspectContextSnapshot?: (
+    sessionId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ) => Promise<InspectContextSnapshot>;
+  probeActionSensitive: (
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+  ) => Promise<boolean>;
+  resolveProbePage: (
+    sessionId: string,
+    toolName?: string,
+    args?: Record<string, unknown>,
+  ) => Promise<Page | undefined>;
+  requestApproval: (
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+    reason: string,
+    memKey?: string,
+    saveTarget?: SaveTargetLike,
+  ) => Promise<BrowserApprovalResult>;
+  deniedByApproval: (
+    summary: string,
+    hint: string | undefined,
+    details: ApprovalDenialDetails,
+  ) => { error: string; result: PageToolResult };
+  /** 显式 pageId 在审批探测前绑定真实目标；成功继续原动作，失败返回结构化页错误。 */
+  preparePageTarget?: (
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+    execution: ExecutionContext,
+    signal: AbortSignal,
+  ) => Promise<PageToolResult | undefined>;
+  recordAction: (
+    def: BrowserToolDef,
+    summary: string,
+    ms: number,
+    ok: boolean,
+    error: string | undefined,
+    sessionId: string,
+    turnStale?: boolean,
+    args?: Record<string, unknown>,
+  ) => void;
+  trackStagedUpload?: (sessionId: string, stagingDir: string) => void;
+  clearStagedUploads?: (sessionId: string) => void | Promise<void>;
+  run: (
+    sessionId: string,
+    def: BrowserToolDef,
+    args: Record<string, unknown>,
+    uploadRealPath?: string,
+    sensitiveApproved?: boolean,
+    sessionEpoch?: number,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+    expectedPage?: Page,
+    saveTarget?: SaveTargetLike,
+  ) => Promise<PageToolResult>;
+}
+
+export interface ToolHandlerCall {
+  readonly sessionId: string;
+  readonly def: BrowserToolDef;
+  readonly args: Record<string, unknown>;
+  readonly uploadRealPath?: string;
+  readonly sensitiveApproved: boolean;
+  readonly sessionEpoch: number;
+  readonly signal: AbortSignal;
+  readonly execution: ExecutionContext;
+  readonly expectedPage?: Page;
+  readonly saveTarget?: SaveTargetLike;
+}
+
+export interface ToolHandlerRegistry {
+  dispatch: (call: ToolHandlerCall) => Promise<PageToolResult>;
+}
+
+/** 供错误信封附着只读脱敏诊断摘要（由组合根注入，零页面求值）。 */
+export type DiagnosticSampler = (
+  sessionId: string,
+  page: Page | undefined,
+) => Promise<ErrorEnvelopeDiagnostics | undefined>;
+
+export interface ToolPipelineOptions {
+  readonly sampleDiagnostics?: DiagnosticSampler;
+}
+
+function precheckCapability(
+  h: BrowserExecuteHost,
+  sessionId: string,
+  def: BrowserToolDef,
+): PageToolResult | undefined {
+  if (def.name !== "new_page") return undefined;
+  const ref = h.pages.get(sessionId);
+  if (ref?.origin === "app") {
+    const reason = L(
+      "桌面应用接管会话不支持 new_page",
+      "new_page is not supported in desktop app takeover sessions",
+    );
+    return BrowserToolResponse.error({
+      errorCode: "CAPABILITY_UNSUPPORTED",
+      category: "policy",
+      recoverable: false,
+      error: reason,
+      extra: { action: def.name, reason },
+    })
+      .skipEnvProbe()
+      .finalize();
+  }
+  if (!isBuiltinHost(h.host)) return undefined;
+  if (!h.settings.get().browserUse.agentTabs) {
+    const reason = L(
+      "内置浏览器单页模式不支持 new_page",
+      "new_page is not supported in built-in single-tab mode",
+    );
+    return BrowserToolResponse.error({
+      errorCode: "CAPABILITY_UNSUPPORTED",
+      category: "policy",
+      recoverable: false,
+      error: reason,
+      extra: { action: def.name, reason },
+    })
+      .skipEnvProbe()
+      .finalize();
+  }
+  const quota = h.host.agentTabQuota?.(sessionId);
+  if (quota && quota.remaining <= 0) {
+    const message = formatBuiltinNewPageError({
+      ...quota,
+      lastFailure: {
+        reason: "tab-limit",
+        current: quota.current,
+        limit: quota.limit,
+        agentCount: quota.agentCount,
+        userCount: quota.userCount,
+      },
+    });
+    return BrowserToolResponse.error({
+      errorCode: "TAB_LIMIT_REACHED",
+      category: "policy",
+      recoverable: true,
+      error: message,
+      extra: { action: def.name, quota },
+    })
+      .skipEnvProbe()
+      .finalize();
+  }
+  return undefined;
+}
+
+export class ToolPipeline {
+  constructor(
+    private readonly host: BrowserExecuteHost,
+    private readonly handlers: ToolHandlerRegistry,
+    private readonly opts?: ToolPipelineOptions,
+  ) {}
+
+  async execute(
+    sessionId: string,
+    name: string,
+    args: Record<string, unknown>,
+    externalSignal?: AbortSignal,
+  ): Promise<PageToolResult> {
+    const h = this.host;
+    const def = toolDef(name);
+    if (!def) {
+      return BrowserToolResponse.text(L(`未知工具：${name}`, `Unknown tool: ${name}`), true)
+        .skipEnvProbe()
+        .finalize();
+    }
+    if (!h.settings.get().browserUse.enabled) {
+      return BrowserToolResponse.text(L("browser use 未开启", "browser use is disabled"), true)
+        .skipEnvProbe()
+        .finalize();
+    }
+    const browserUse = h.settings.get().browserUse;
+    const tier = effectiveTier(def, args);
+    if (tier === "inspect" && browserUse.devtoolsReadPolicy === "off") {
+      return BrowserToolResponse.text(L(`未知工具：${name}`, `Unknown tool: ${name}`), true)
+        .skipEnvProbe()
+        .finalize();
+    }
+
+    const argError = validateArgs(def, args);
+    if (argError) {
+      return BrowserToolResponse.text(argError, true).skipEnvProbe().finalize();
+    }
+
+    let uploadRealPath: string | undefined;
+    let saveTarget: SaveTargetLike | undefined;
+    let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
+    let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
+    let stagedUploadDir: string | undefined;
+    const cleanupPendingStagedUpload = async (): Promise<void> => {
+      if (!stagedUploadDir) return;
+      if (execution.barrier && !execution.barrier.isSettled) {
+        const deferredDir = stagedUploadDir;
+        stagedUploadDir = undefined;
+        uploadRealPath = undefined;
+        execution.barrier.onSettled(() => {
+          void cleanupStagedUpload(sessionId, deferredDir);
+        });
+        return;
+      }
+      const dir = stagedUploadDir;
+      stagedUploadDir = undefined;
+      uploadRealPath = undefined;
+      await cleanupStagedUpload(sessionId, dir);
+    };
+    let scriptOverride: Record<string, unknown> | undefined;
+    if (def.name === "upload_file" && args.clear !== true) {
+      if (typeof args.path === "string" && args.path) {
+        const verdict = admitUploadPath(String(args.path), {
+          roots: h.uploadRoots(sessionId),
+          guardRules: h.settings.get().fsGuard,
+        });
+        if (!verdict.ok) {
+          log.warn("browser", "upload path denied", {
+            sessionId,
+            reason: verdict.reason,
+            pathChars: String(args.path).length,
+          });
+          h.recordAction(
+            def,
+            L(`上传被拒绝（${verdict.reason}）`, `Upload denied (${verdict.reason})`),
+            0,
+            false,
+            undefined,
+            sessionId,
+          );
+          return BrowserToolResponse.text(uploadDeniedText(verdict.reason), true)
+            .skipEnvProbe()
+            .finalize();
+        }
+        uploadRealPath = verdict.realPath;
+      } else if (typeof args.contentBase64 === "string" && typeof args.fileName === "string") {
+        const pre = prevalidateInlineUpload(args.contentBase64, args.fileName);
+        if (!pre.ok) {
+          log.warn("browser", "inline upload staging denied", {
+            sessionId,
+            base64Chars: args.contentBase64.length,
+          });
+          h.recordAction(def, L("内联上传被拒绝", "Inline upload denied"), 0, false, undefined, sessionId);
+          return BrowserToolResponse.text(pre.error, true).skipEnvProbe().finalize();
+        }
+        pendingInlineUpload = { contentBase64: args.contentBase64, fileName: args.fileName };
+      }
+    }
+    if (
+      (def.name === "navigate_page" ||
+        def.name === "reload" ||
+        def.name === "new_page" ||
+        def.name === "go_back" ||
+        def.name === "go_forward") &&
+      typeof args.initScriptPath === "string" &&
+      args.initScriptPath.trim()
+    ) {
+      const pre = admitAuthorizedScriptFile(args.initScriptPath, {
+        roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+        guardRules: h.settings.get().fsGuard,
+        maxBytes: INIT_SCRIPT_MAX_BYTES,
+        label: "initScriptPath",
+      });
+      if (!pre.ok) {
+        return BrowserToolResponse.text(pre.error, true).skipEnvProbe().finalize();
+      }
+      pendingScriptRead = { kind: "init", rawPath: args.initScriptPath };
+    }
+    if (def.name === "evaluate_script" && typeof args.scriptPath === "string" && args.scriptPath.trim()) {
+      const pre = admitAuthorizedScriptFile(args.scriptPath, {
+        roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+        guardRules: h.settings.get().fsGuard,
+        maxBytes: 256 * 1024,
+        label: "scriptPath",
+      });
+      if (!pre.ok) {
+        return BrowserToolResponse.text(pre.error, true).skipEnvProbe().finalize();
+      }
+      pendingScriptRead = { kind: "eval", rawPath: args.scriptPath };
+    }
+    if (SAVE_PATH_TOOL_NAMES.has(def.name) && typeof args.filePath === "string") {
+      const isFramesDir =
+        (def.name === "screencast_start" || def.name === "screencast_stop") &&
+        inferRecordingFormat(args.filePath, args.format) === "frames";
+      const sessionPayloadDir = h.payloadDir(sessionId);
+      const verdict = admitSavePath(args.filePath, {
+        roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
+        guardRules: h.settings.get().fsGuard,
+        allowDirectory: isFramesDir,
+        requireDirectory: isFramesDir,
+      });
+      if (!verdict.ok) {
+        log.warn("browser", "save path denied", {
+          tool: def.name,
+          sessionId,
+          reason: verdict.reason,
+          pathChars: args.filePath.length,
+        });
+        h.recordAction(
+          def,
+          L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`),
+          0,
+          false,
+          undefined,
+          sessionId,
+          false,
+          args,
+        );
+        return BrowserToolResponse.text(saveDeniedText(verdict.reason), true)
+          .skipEnvProbe()
+          .finalize();
+      }
+      uploadRealPath = verdict.realPath;
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+    } else if (
+      def.name === "get_network" &&
+      typeof args.responseFilePath === "string" &&
+      args.responseFilePath.trim()
+    ) {
+      const sessionPayloadDir = h.payloadDir(sessionId);
+      const verdict = admitSavePath(args.responseFilePath, {
+        roots: [...h.uploadRoots(sessionId), sessionPayloadDir],
+        guardRules: h.settings.get().fsGuard,
+      });
+      if (!verdict.ok) {
+        log.warn("browser", "save path denied", {
+          tool: def.name,
+          sessionId,
+          reason: verdict.reason,
+          pathChars: args.responseFilePath.length,
+        });
+        h.recordAction(
+          def,
+          L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`),
+          0,
+          false,
+          undefined,
+          sessionId,
+          false,
+          args,
+        );
+        return BrowserToolResponse.text(saveDeniedText(verdict.reason), true)
+          .skipEnvProbe()
+          .finalize();
+      }
+      uploadRealPath = verdict.realPath;
+      saveTarget = await buildSaveTarget(verdict.realPath, sessionPayloadDir);
+    }
+
+    const startedAt = Date.now();
+    const summary = summarizeArgs(name, args);
+    const sessionEpoch = h.sessionGate.epochOf(sessionId);
+    const sessionAbortCtl = new AbortController();
+    const abortCtl = new AbortController();
+    const onSessionAbort = (): void => abortCtl.abort();
+    const onCallAbort = (): void => {
+      h.sessionGate.markCallAborted(execution);
+      abortCtl.abort();
+    };
+    sessionAbortCtl.signal.addEventListener("abort", onSessionAbort, { once: true });
+    externalSignal?.addEventListener("abort", onCallAbort, { once: true });
+    h.sessionGate.trackAbort(sessionId, sessionAbortCtl);
+    const execution = h.sessionGate.beginPhase(
+      sessionId,
+      isWriteLikeBrowserTool(def, args),
+    );
+    if (externalSignal?.aborted) abortCtl.abort();
+    const isSessionStale = (): boolean =>
+      sessionAbortCtl.signal.aborted || h.sessionGate.epochOf(sessionId) !== sessionEpoch;
+    const isCallAborted = (): boolean => externalSignal?.aborted === true;
+    const callCancelledText = (): string =>
+      L("调用已取消，请先核对页面状态后再试", "Call was cancelled; re-check page state before retrying");
+    let ok = false;
+    let error: string | undefined;
+    let actingGeneration: number | undefined;
+    let inFlightToken: number | undefined;
+    try {
+      if (isMockToolName(def.name) && def.name !== "mock_route") {
+        const earlyMock = await h.sessionGate.withLock(
+          sessionId,
+          async () => earlyMockToolResult(def.name, h.pages.get(sessionId), args),
+          abortCtl.signal,
+          execution,
+        );
+        if (earlyMock) {
+          ok = !earlyMock.isError;
+          error = mockToolErrorText(earlyMock);
+          return BrowserToolResponse.fromResult(earlyMock).finalize();
+        }
+      }
+      if (h.getStatus() === "running" && !h.isConnected()) h.onChromeGone();
+      if (
+        h.getStatus() !== "running" &&
+        def.name !== "set_mock_enabled" &&
+        def.name !== "clear_mocks"
+      ) {
+        await h.ensure();
+      }
+      if (
+        h.getStatus() !== "running" &&
+        def.name !== "set_mock_enabled" &&
+        def.name !== "clear_mocks"
+      ) {
+        error = L(
+          `受管浏览器未就绪：${h.getError() ?? h.getStatus()}`,
+          `Managed browser is not ready: ${h.getError() ?? h.getStatus()}`,
+        );
+        return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+      }
+      const capabilityError = precheckCapability(h, sessionId, def);
+      if (capabilityError) {
+        error =
+          capabilityError.content[0]?.type === "text"
+            ? capabilityError.content[0].text
+            : "capability unsupported";
+        return capabilityError;
+      }
+      inFlightToken = h.beginInFlightAction?.(sessionId, def.name, summary);
+      actingGeneration = h.beginActing(sessionId);
+      if (h.preparePageTarget) {
+        const targetError = await h.preparePageTarget(
+          sessionId,
+          def,
+          args,
+          execution,
+          abortCtl.signal,
+        );
+        if (targetError) {
+          error =
+            targetError.content[0]?.type === "text"
+              ? targetError.content[0].text
+              : "target page unavailable";
+          return BrowserToolResponse.fromResult(targetError).finalize();
+        }
+      }
+      let sensitiveApproved = false;
+
+      const sessInfo = h.getSessionInfo(sessionId);
+      const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
+      const isYoloMode = sessInfo?.permissionMode === "yolo" && !sessInfo?.planMode;
+      let retryTarget:
+        | { page: Page; url: string; builtinTarget?: BuiltinTargetIdentity }
+        | undefined;
+      let inspectSnap: InspectContextSnapshot | undefined;
+      let usedDevtoolsBypass = false;
+      const captureRetryTarget = async (page: Page) => {
+        const url = page.url();
+        if (!isBuiltinHost(h.host) || !h.inspectContextSnapshot) return { page, url };
+        const snap = await h.inspectContextSnapshot(sessionId, def.name, args).catch(() => undefined);
+        return {
+          page,
+          url,
+          ...(snap?.builtinTarget ? { builtinTarget: snap.builtinTarget } : {}),
+        };
+      };
+      const gate = decideGate(
+        def,
+        args,
+        browserUse.navWhitelist,
+        sessInfo?.permissionMode,
+        sessInfo?.planMode,
+        saveTarget,
+      );
+      if (gate.decision === "approve") {
+        if (tier === "inspect") {
+          inspectSnap = h.inspectContextSnapshot
+            ? await h.inspectContextSnapshot(sessionId, def.name, args)
+            : { host: await h.inspectContextHost(sessionId), origin: "", hadPage: false };
+          if (inspectSnap.hadPage) execution.expectedInspectOrigin = inspectSnap.origin;
+          if (inspectSnap.builtinTarget) execution.expectedBuiltinTarget = inspectSnap.builtinTarget;
+        }
+        const contextHost = inspectSnap?.host;
+        const devtoolsBypass = isDevtoolsWhitelisted(
+          def,
+          contextHost ?? "",
+          browserUse.devtoolsWhitelist ?? [],
+          args,
+          saveTarget,
+        );
+        const memKey = grantKey(sessionId, def, args, contextHost, saveTarget);
+        const remembered = !!memKey && h.grants.has(memKey);
+        const forcedApproval = requiresPerCallApproval(
+          def,
+          args,
+          sessInfo?.permissionMode,
+          sessInfo?.planMode,
+          saveTarget,
+        );
+        const networkBody =
+          def.name === "get_network" &&
+          (args.includeBody === true || typeof args.responseFilePath === "string");
+        const sensitive = await h.probeActionSensitive(sessionId, def, args);
+        if (
+          (devtoolsBypass ||
+            (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
+          !sensitive
+        ) {
+          usedDevtoolsBypass = devtoolsBypass;
+          const usedHostScopedBypass =
+            devtoolsBypass || ((!autoMode || networkBody) && remembered);
+          if (def.name === "get_network" && usedHostScopedBypass && !isYoloMode) {
+            execution.networkOriginFilter = {
+              expectedOrigin: inspectSnap?.origin ?? "",
+              ...(devtoolsBypass ? { whitelist: browserUse.devtoolsWhitelist ?? [] } : {}),
+            };
+          }
+          if (autoMode || devtoolsBypass) {
+            log.info("browser", "免审批直通：跳过审批直接执行", {
+              tool: def.name,
+              tier,
+              mode: sessInfo?.permissionMode,
+              devtoolsBypass,
+              sessionId,
+            });
+          } else {
+            log.debug("browser", "session 记忆命中：跳过审批直接执行", {
+              tool: def.name,
+              memKey,
+            });
+          }
+        } else {
+          if (
+            def.name === "mock_route" ||
+            (sensitive && (def.name === "fill" || def.name === "fill_form"))
+          ) {
+            const probe = await h.resolveProbePage(sessionId, def.name, args);
+            retryTarget = probe ? await captureRetryTarget(probe) : undefined;
+          }
+          const approval = await h.requestApproval(
+            sessionId,
+            def,
+            args,
+            gate.reason,
+            sensitive ? undefined : memKey,
+            saveTarget,
+          );
+          if (!approval.approved) {
+            const denied = h.deniedByApproval(
+              summary,
+              networkBody
+                ? L(
+                    "读取网络响应体受权限闸保护；可改用 includeBody=false 读取请求头/状态码，或在内置浏览器设置中将该域名加入 devtoolsWhitelist / 手动批准审批卡",
+                    "Reading network response bodies is guarded by permission policy; use includeBody=false for headers/status codes, add the domain to devtoolsWhitelist in Built-in Browser settings, or approve the prompt",
+                  )
+                : undefined,
+              {
+                action: networkBody ? "readResponseBody" : def.name,
+                denialReason: approval.denialReason,
+                policyReason: gate.reason,
+              },
+            );
+            error = denied.error;
+            return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
+          }
+          sensitiveApproved = sensitive;
+        }
+      } else if (tier === "write" && autoMode) {
+        if (await h.probeActionSensitive(sessionId, def, args)) {
+          const probe = await h.resolveProbePage(sessionId, def.name, args);
+          retryTarget = probe ? await captureRetryTarget(probe) : undefined;
+          const approval = await h.requestApproval(
+            sessionId,
+            def,
+            args,
+            L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
+            undefined,
+            saveTarget,
+          );
+          if (!approval.approved) {
+            const denied = h.deniedByApproval(summary, undefined, {
+              action: "fillSensitiveField",
+              denialReason: approval.denialReason,
+              policyReason: L(
+                "敏感字段（password/支付）必须逐次审批",
+                "Sensitive fields (password/payment) require per-call approval",
+              ),
+            });
+            error = denied.error;
+            return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
+          }
+          sensitiveApproved = true;
+        }
+      }
+
+      let sensitiveRetried = false;
+      const retryPageCurrent = async (page: Page): Promise<boolean> => {
+        const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+        if (
+          isSessionStale() ||
+          isCallAborted() ||
+          page.isClosed() ||
+          expectedUrl === undefined ||
+          page.url() !== expectedUrl
+        ) {
+          return false;
+        }
+        const targetIdentity = retryTarget?.builtinTarget;
+        if (targetIdentity && h.inspectContextSnapshot) {
+          const liveSnap = await h
+            .inspectContextSnapshot(sessionId, def.name, args)
+            .catch(() => undefined);
+          return sameBuiltinTargetIdentity(liveSnap?.builtinTarget, targetIdentity);
+        }
+        const bound = h.pages.get(sessionId)?.page;
+        return bound === page || (bound === undefined && def.name === "mock_route");
+      };
+
+      while (true) {
+        h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
+        try {
+          const result = await h.sessionGate.withLock(
+            sessionId,
+            async () => {
+              if (isSessionStale()) return staleSessionResult();
+              if (isCallAborted()) {
+                return BrowserToolResponse.text(callCancelledText(), true).skipEnvProbe().finalize();
+              }
+              if (retryTarget && !(await retryPageCurrent(retryTarget.page))) {
+                return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                  .skipEnvProbe()
+                  .finalize();
+              }
+              const liveSaveTarget = saveTarget ? await refreshSaveTarget(saveTarget) : undefined;
+              if (
+                saveTarget &&
+                liveSaveTarget &&
+                !saveTarget.exists &&
+                liveSaveTarget.exists &&
+                saveTarget.isolated
+              ) {
+                return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                  .skipEnvProbe()
+                  .finalize();
+              }
+              if (tier === "inspect" && inspectSnap) {
+                const liveSnap = h.inspectContextSnapshot
+                  ? await h.inspectContextSnapshot(sessionId, def.name, args)
+                  : undefined;
+                if (inspectSnap.page) {
+                  const bound =
+                    def.name === "code_coverage" && args.action === "stop"
+                      ? (h.pages.get(sessionId)?.coverage?.page ?? h.pages.get(sessionId)?.page)
+                      : h.pages.get(sessionId)?.page;
+                  const builtinMismatch =
+                    inspectSnap.builtinTarget !== undefined &&
+                    !sameBuiltinTargetIdentity(liveSnap?.builtinTarget, inspectSnap.builtinTarget);
+                  const nonBuiltinBoundChanged =
+                    inspectSnap.builtinTarget === undefined &&
+                    bound !== undefined &&
+                    bound !== inspectSnap.page;
+                  if (
+                    inspectSnap.page.isClosed() ||
+                    nonBuiltinBoundChanged ||
+                    builtinMismatch ||
+                    originKeyOfUrl(inspectSnap.page.url()) !== inspectSnap.origin
+                  ) {
+                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                } else if (inspectSnap.hadPage && liveSnap) {
+                  const targetMismatch = inspectSnap.builtinTarget
+                    ? !sameBuiltinTargetIdentity(liveSnap.builtinTarget, inspectSnap.builtinTarget)
+                    : !liveSnap.hadPage ||
+                      liveSnap.origin !== inspectSnap.origin ||
+                      (inspectSnap.builtinTargetId &&
+                        liveSnap.builtinTargetId &&
+                        liveSnap.builtinTargetId !== inspectSnap.builtinTargetId);
+                  if (targetMismatch) {
+                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                } else if (!inspectSnap.hadPage && liveSnap?.hadPage) {
+                  if (
+                    /^https?:/.test(liveSnap.origin) ||
+                    (inspectSnap.expectCreateAgent && liveSnap.builtinTarget?.owner === "user")
+                  ) {
+                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                  execution.expectedInspectOrigin = liveSnap.origin;
+                  if (liveSnap.builtinTarget) {
+                    execution.expectedBuiltinTarget = liveSnap.builtinTarget;
+                  }
+                }
+                if (usedDevtoolsBypass) {
+                  let currentHost = liveSnap?.host ?? "";
+                  if (!currentHost && inspectSnap.page) {
+                    try {
+                      currentHost = new URL(inspectSnap.page.url()).hostname.toLowerCase();
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                  const currentWhitelist = h.settings.get().browserUse.devtoolsWhitelist ?? [];
+                  if (
+                    !isDevtoolsWhitelisted(
+                      def,
+                      currentHost,
+                      currentWhitelist,
+                      args,
+                      liveSaveTarget,
+                    )
+                  ) {
+                    return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
+                      .skipEnvProbe()
+                      .finalize();
+                  }
+                  if (execution.networkOriginFilter) {
+                    execution.networkOriginFilter = {
+                      ...execution.networkOriginFilter,
+                      whitelist: currentWhitelist,
+                    };
+                  }
+                }
+              }
+              h.sessionGate.assertWriteAllowed(sessionId, def.name, args);
+              if (sessionId) h.setFocusSessionId(sessionId);
+
+              const sessionRef = h.pages.get(sessionId);
+              const targetPage =
+                def.name === "handle_dialog"
+                  ? (sessionRef?.pendingDialog?.page ?? sessionRef?.page)
+                  : def.name === "code_coverage" && args.action === "stop"
+                    ? (sessionRef?.coverage?.page ?? sessionRef?.page)
+                    : (retryTarget?.page ?? inspectSnap?.page ?? sessionRef?.page);
+
+              // 统一 pendingDialog 守卫（豁免 dialogSafe、非 DOM 停采/新建与内联 dialogAction）
+              const dialogBlocked = evaluatePendingDialogGuard(sessionRef, targetPage, def.name, args);
+              if (dialogBlocked) return dialogBlocked;
+
+              if (pendingInlineUpload && !uploadRealPath) {
+                const staged = await stageInlineUpload(
+                  sessionId,
+                  pendingInlineUpload.contentBase64,
+                  pendingInlineUpload.fileName,
+                );
+                if (!staged.ok) {
+                  log.warn("browser", "inline upload staging denied", {
+                    sessionId,
+                    base64Chars: pendingInlineUpload.contentBase64.length,
+                  });
+                  return BrowserToolResponse.text(staged.error, true).skipEnvProbe().finalize();
+                }
+                uploadRealPath = staged.realPath;
+                stagedUploadDir = staged.stagingDir;
+              }
+              if (pendingScriptRead && !scriptOverride) {
+                const maxBytes = pendingScriptRead.kind === "init" ? INIT_SCRIPT_MAX_BYTES : 256 * 1024;
+                const label = pendingScriptRead.kind === "init" ? "initScriptPath" : "scriptPath";
+                const loaded = readAuthorizedScriptFile(pendingScriptRead.rawPath, {
+                  roots: [...h.uploadRoots(sessionId), h.payloadDir(sessionId)],
+                  guardRules: h.settings.get().fsGuard,
+                  maxBytes,
+                  label,
+                });
+                if (!loaded.ok) {
+                  return BrowserToolResponse.text(loaded.error, true).skipEnvProbe().finalize();
+                }
+                scriptOverride =
+                  pendingScriptRead.kind === "init"
+                    ? { initScript: loaded.text }
+                    : { script: loaded.text };
+              }
+              const runArgs = scriptOverride ? { ...args, ...scriptOverride } : args;
+              const call: ToolHandlerCall = {
+                sessionId,
+                def,
+                args: runArgs,
+                uploadRealPath,
+                sensitiveApproved,
+                sessionEpoch,
+                signal: abortCtl.signal,
+                execution,
+                expectedPage: retryTarget?.page ?? inspectSnap?.page,
+                saveTarget: liveSaveTarget ?? saveTarget,
+              };
+              const invokeRun = (): Promise<PageToolResult> => this.handlers.dispatch(call);
+              if (targetPage && isNonScopeWriteTool(def, args)) {
+                return h.sessionGate.withManagedBarrier(sessionId, targetPage, (barrier) => {
+                  execution.barrier = barrier;
+                  barrier.markDispatched();
+                  return invokeRun();
+                });
+              }
+              return invokeRun();
+            },
+            abortCtl.signal,
+            execution,
+          );
+          const actionOutcome = execution.outcome;
+          const resultPage = h.pages.get(sessionId)?.page ?? retryTarget?.page ?? inspectSnap?.page;
+          const receiptDecision = resolveActionReceiptDecision({
+            result,
+            pageClosed: Boolean(actionOutcome?.pageClosed),
+            dialogOpen: Boolean(actionOutcome?.dialogOpen),
+            abortSource: actionOutcome?.abortSource,
+            writeDispatched: Boolean(actionOutcome?.dispatched || execution.barrier?.isDispatched),
+            settled: execution.actionSettled !== false && (!execution.barrier || execution.barrier.isSettled),
+            succeeded: !result.isError,
+            timedOut: Boolean(actionOutcome?.timedOut),
+            builtinHost: isBuiltinHost(h.host),
+            pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+            action: def.name,
+          });
+          if (receiptDecision.kind === "outcome-unknown") {
+            await cleanupPendingStagedUpload();
+            error = receiptDecision.error;
+            return BrowserToolResponse.fromResult(receiptDecision.result).skipEnvProbe().finalize();
+          }
+          ok = receiptDecision.ok;
+          if (!ok) {
+            await cleanupPendingStagedUpload();
+            const skipEnv =
+              isSessionStale() ||
+              isCallAborted() ||
+              isOutcomeUnknownResult(result) ||
+              hasSkipErrorEnvProbe(result) ||
+              Boolean(actionOutcome?.pageClosed) ||
+              Boolean(actionOutcome?.dialogOpen) ||
+              Boolean(actionOutcome?.abortSource);
+            let diagnostics: ErrorEnvelopeDiagnostics | undefined;
+            if (
+              !skipEnv &&
+              this.opts?.sampleDiagnostics &&
+              resultPage &&
+              !resultPage.isClosed() &&
+              canAttachDiagnosticsToErrorResult(result)
+            ) {
+              diagnostics = await this.opts
+                .sampleDiagnostics(sessionId, resultPage)
+                .catch(() => undefined);
+            }
+            const finalized = BrowserToolResponse.fromResult(result)
+              .withDiagnostics(diagnostics)
+              .finalize();
+            error =
+              finalized.content[0]?.type === "text"
+                ? finalized.content[0].text
+                : L("执行失败", "Execution failed");
+            return appendEnvironmentToErrorResult(finalized, resultPage, {
+              skip: skipEnv,
+              pageId: resultPage ? h.ledger.idOf(resultPage) : undefined,
+            });
+          } else {
+            // 成功路径：DOM.setFileInputFiles 仅登记路径，页面通常在后续 submit 才真正读盘；
+            // 统一交 trackStagedUpload 保留至会话清理/clear，绝不在 actionSettled 瞬间早删。
+            if (stagedUploadDir) {
+              if (h.trackStagedUpload) {
+                h.trackStagedUpload(sessionId, stagedUploadDir);
+                stagedUploadDir = undefined;
+              } else {
+                stagedUploadDir = undefined;
+              }
+            }
+            if (def.name === "upload_file" && args.clear === true) {
+              if (h.clearStagedUploads) await h.clearStagedUploads(sessionId);
+              else await cleanupSessionUploads(sessionId);
+            }
+          }
+          return BrowserToolResponse.fromResult(receiptDecision.result)
+            .withEvidenceDelta(execution.evidenceDiff, execution.write)
+            .finalize();
+        } catch (err) {
+          await cleanupPendingStagedUpload();
+          if (
+            !(err instanceof SensitiveWriteApprovalRequired) ||
+            sensitiveApproved ||
+            sensitiveRetried
+          ) {
+            throw err;
+          }
+          sensitiveRetried = true;
+          if (isSessionStale()) {
+            error = staleSessionText();
+            return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+          }
+          if (isCallAborted()) {
+            error = callCancelledText();
+            return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+          }
+          if (!(await retryPageCurrent(err.page))) {
+            error = L(
+              "敏感审批前页面已变化，未执行写入；请重新核对后再试",
+              "Page changed before sensitive approval; write skipped. Please re-verify and retry",
+            );
+            return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+          }
+          const approval = await h.requestApproval(
+            sessionId,
+            def,
+            args,
+            L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
+            undefined,
+            saveTarget,
+          );
+          if (!approval.approved) {
+            const denied = h.deniedByApproval(summary, undefined, {
+              action: "fillSensitiveField",
+              denialReason: approval.denialReason,
+              policyReason: L(
+                "敏感字段（password/支付）必须逐次审批",
+                "Sensitive fields (password/payment) require per-call approval",
+              ),
+            });
+            error = denied.error;
+            return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
+          }
+          if (!(await retryPageCurrent(err.page))) {
+            error = isSessionStale()
+              ? staleSessionText()
+              : isCallAborted()
+                ? callCancelledText()
+                : L(
+                    "敏感审批后页面已变化，未执行写入；请重新核对后再试",
+                    "Page changed after sensitive approval; write skipped. Please re-verify and retry",
+                  );
+            return BrowserToolResponse.text(error, true).skipEnvProbe().finalize();
+          }
+          sensitiveApproved = true;
+          retryTarget = await captureRetryTarget(err.page);
+        }
+      }
+    } catch (err) {
+      const rawError = err instanceof Error ? err.message : String(err);
+      const uploadExecFailed =
+        def.name === "upload_file" &&
+        err !== null &&
+        typeof err === "object" &&
+        h.uploadExecErrors.has(err);
+      const receipt = actionFailureReceipt({
+        err,
+        failed: h.failedScopes,
+        error: rawError,
+        uploadPathChars: uploadExecFailed ? String(args.path).length : undefined,
+        suffix: (scope) =>
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(h.host), (p) => h.ledger.idOf(p)),
+        builtinHost: isBuiltinHost(h.host),
+      });
+      error = receipt.error;
+      if (receipt.ok) ok = true;
+      const failedScope = err && typeof err === "object" ? h.failedScopes.get(err as object) : undefined;
+      const errPage = failedScope?.activePage ?? h.pages.get(sessionId)?.page;
+      const errPageId = errPage ? h.ledger.idOf(errPage) : undefined;
+      const dispatchedUnsettled = Boolean(
+        execution.barrier &&
+          !execution.barrier.isSettled &&
+          (execution.barrier.isDispatched ||
+            execution.actionScope?.outcome.dispatched ||
+            failedScope?.outcome.dispatched),
+      );
+      const abortedCatch =
+        isSessionStale() || isCallAborted() || Boolean(failedScope?.outcome.abortSource);
+      const skipEnvProbe =
+        isWriteBarrierBlockedError(err) ||
+        isSessionStale() ||
+        isCallAborted() ||
+        Boolean(failedScope?.outcome.pageClosed) ||
+        Boolean(failedScope?.outcome.dialogOpen) ||
+        Boolean(failedScope?.outcome.abortSource);
+      const result =
+        failedScope?.outcome.pageClosed || (dispatchedUnsettled && abortedCatch)
+          ? BrowserToolResponse.fromResult(
+              buildOutcomeUnknownResult({
+                reason: receipt.text,
+                action: def.name,
+                pageId: errPageId,
+              }),
+            )
+              .skipEnvProbe()
+              .finalize()
+          : BrowserToolResponse.text(receipt.text, receipt.isError).finalize();
+      return appendEnvironmentToErrorResult(result, errPage, {
+        skip: skipEnvProbe,
+        pageId: errPageId,
+      });
+    } finally {
+      await cleanupPendingStagedUpload();
+      sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);
+      externalSignal?.removeEventListener("abort", onCallAbort);
+      h.sessionGate.finishPhase(execution);
+      h.sessionGate.untrackAbort(sessionId, sessionAbortCtl);
+
+      if (inFlightToken !== undefined) h.endInFlightAction?.(sessionId, inFlightToken);
+      if (actingGeneration !== undefined) h.endActing(sessionId, actingGeneration);
+      // turnStale 仅认会话级过期/回合结束，绝不被单调用取消污染
+      const turnStale = isSessionStale();
+      h.recordAction(
+        def,
+        summary,
+        Date.now() - startedAt,
+        ok,
+        error,
+        sessionId,
+        turnStale,
+        args,
+      );
+    }
+  }
+}

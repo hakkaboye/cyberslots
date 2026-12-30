@@ -195,6 +195,7 @@ const SKIP_ERROR_CODE_SET = new Set([
   "POLICY_DENIED",
   "INVALID_ARGS",
   "UNSUPPORTED_KEY_NAME",
+  "PENDING_DIALOG",
   "CERTIFICATE_FINGERPRINT_MISMATCH",
   "CERTIFICATE_ERROR_NOT_FOUND",
 ]);
@@ -203,6 +204,11 @@ const SKIP_ERROR_CODE_SET = new Set([
 export function markSkipErrorEnvProbe(result: PageToolResult): PageToolResult {
   SKIP_ERROR_ENV_PROBE.add(result);
   return result;
+}
+
+/** 查询该回执是否已被标记跳过 `[env]` 实时探针（供 BrowserToolResponse 保真透传）。 */
+export function hasSkipErrorEnvProbe(result: PageToolResult): boolean {
+  return SKIP_ERROR_ENV_PROBE.has(result);
 }
 
 export interface AppendErrorEnvOptions {

@@ -71,4 +71,35 @@ describe("downloads MCP 只读工具", () => {
     expect(missing.isError).toBe(true);
     expect(JSON.parse(textOf(missing))).toMatchObject({ errorCode: "DOWNLOAD_NOT_FOUND" });
   });
+
+  it("class 实例宿主在 list/wait/verify 均保留 this 绑定（变异点：解构 host.agentDownloadSnapshot → TypeError 红）", async () => {
+    class BuiltinLikeDownloadHost implements DownloadsToolHost {
+      private readonly ledger = new Map<string, AgentDownloadSnapshotItem[]>([
+        ["s1", [item({ id: "d-class", name: "bundle.bin" })]],
+      ]);
+
+      async agentDownloadSnapshot(sessionId: string): Promise<AgentDownloadSnapshotItem[]> {
+        return this.ledger.get(sessionId) ?? [];
+      }
+
+      async agentDownloadVerify(sessionId: string, id: string) {
+        const hit = (this.ledger.get(sessionId) ?? []).find((entry) => entry.id === id);
+        if (!hit) return { ok: false as const, id, reason: "not-found" as const };
+        return { ok: true as const, id, sizeBytes: hit.receivedBytes, sha256: "deadbeef", sizeMatch: true };
+      }
+    }
+
+    const host = new BuiltinLikeDownloadHost();
+    const listed = await runDownloadsTool(host, "s1", { action: "list" });
+    expect(listed.isError).toBeUndefined();
+    expect(JSON.parse(textOf(listed))).toMatchObject({ ok: true, count: 1, downloads: [{ id: "d-class" }] });
+
+    const waited = await runDownloadsTool(host, "s1", { action: "wait", id: "d-class" });
+    expect(waited.isError).toBeUndefined();
+    expect(JSON.parse(textOf(waited))).toMatchObject({ ok: true, download: { id: "d-class" } });
+
+    const verified = await runDownloadsTool(host, "s1", { action: "verify", id: "d-class" });
+    expect(verified.isError).toBeUndefined();
+    expect(JSON.parse(textOf(verified))).toMatchObject({ ok: true, id: "d-class", verification: { sha256: "deadbeef" } });
+  });
 });

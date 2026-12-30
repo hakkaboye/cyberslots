@@ -1,0 +1,238 @@
+/**
+ * toolResponse —— 浏览器 MCP 响应累加器、统一 pendingDialog 守卫与终态收口（L1）。
+ *
+ * 职责边界：
+ * - 单一收口点：将文本/图片结果、只读错误诊断摘要（diagnostics）、写操作证据差量头（[delta]）
+ *   以及 `[env]` 跳过标记统一收敛到 `BrowserToolResponse.finalize()`；
+ * - 零 `./policy*` / `./toolPipeline` 依赖（守 `browser-arch-guard` B4，可由 `toolPipeline.ts`
+ *   与 `browserToolRunner.ts` 共同消费，消除双份 `pendingDialog` 拦截实现，契约 202）；
+ * - 保留 `OUTCOME_UNKNOWN`（契约 879）、`evaluate_script` 业务错误与纯文本错误边界。
+ */
+
+import type { Page } from "playwright-core";
+
+import { L } from "../i18n";
+import { appendEvidenceDeltaToResult, type ActionEvidenceDiff } from "./actionEvidence";
+import { isOutcomeUnknownResult } from "./actionReceipt";
+import {
+  buildErrorEnvelope,
+  isArgOrPolicyErrorEnvelope,
+  type BrowserErrorEnvelopeInput,
+  type ErrorEnvelopeDiagnostics,
+} from "./errorEnvelope";
+import { hasSkipErrorEnvProbe, markSkipErrorEnvProbe } from "./pageEnvironment";
+import type { PageRef } from "./pageRef";
+import type { PageToolResult } from "./toolResult";
+import { isDialogBlockedToolSpec } from "./toolSpec";
+
+const DIALOG_GUARD_EARLY_BYPASS_TOOLS = new Set([
+  "new_page",
+  "screencast_stop",
+  "performance_stop_trace",
+]);
+
+function parseStructuredErrorEnvelope(
+  result: PageToolResult,
+): Record<string, unknown> | undefined {
+  if (!result.isError || isOutcomeUnknownResult(result)) return undefined;
+  const firstText = result.content.find((item) => item.type === "text");
+  if (!firstText || firstText.type !== "text") return undefined;
+  const trimmed = firstText.text.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, unknown>;
+    if (rec.ok !== false || typeof rec.errorCode !== "string") return undefined;
+    return rec;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 判断错误回执是否适合由 `ToolPipeline` 附着只读诊断摘要：
+ * 仅对结构化 `ErrorEnvelope`（非 `OUTCOME_UNKNOWN`、非参数/策略拒、且尚无 `diagnostics`）生效，
+ * 绝不侵入纯文本错误或 `evaluate_script` 业务错误。
+ */
+export function canAttachDiagnosticsToErrorResult(result: PageToolResult): boolean {
+  const rec = parseStructuredErrorEnvelope(result);
+  if (!rec) return false;
+  if ("diagnostics" in rec && rec.diagnostics !== undefined) return false;
+  if (isArgOrPolicyErrorEnvelope(rec)) return false;
+  return true;
+}
+
+function attachDiagnosticsToErrorEnvelope(
+  result: PageToolResult,
+  diagnostics: ErrorEnvelopeDiagnostics,
+): PageToolResult {
+  if (!canAttachDiagnosticsToErrorResult(result)) return result;
+  let attached = false;
+  const content = result.content.map((item) => {
+    if (attached || item.type !== "text") return item;
+    attached = true;
+    const trimmed = item.text.trim();
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    return {
+      ...item,
+      text: JSON.stringify({ ...parsed, diagnostics }),
+    };
+  });
+  return { ...result, content };
+}
+
+/** 判断调用是否显式传入了内联 `dialogAction: "accept" | "dismiss"`。 */
+export function hasInlineDialogAction(args: Record<string, unknown>): boolean {
+  return args.dialogAction === "accept" || args.dialogAction === "dismiss";
+}
+
+/**
+ * 浏览器工具统一响应累加器：
+ * - `appendText` / `setImage` 组装内容段；
+ * - `withDiagnostics` 为结构化错误信封附着预采的只读诊断摘要；
+ * - `withEvidenceDelta` 为写操作非错误回执附着 `[delta]` 差量头；
+ * - `skipEnvProbe` 保持 `SKIP_ERROR_ENV_PROBE` 标记在封装后不丢失。
+ */
+export class BrowserToolResponse {
+  private content: PageToolResult["content"];
+  private isError: boolean;
+  private evidenceDiff?: ActionEvidenceDiff;
+  private isWrite = false;
+  private diagnostics?: ErrorEnvelopeDiagnostics;
+  private skipEnvProbeFlag = false;
+
+  private constructor(
+    content: PageToolResult["content"],
+    isError: boolean,
+    skipEnvProbe = false,
+  ) {
+    this.content = content.map((item) => ({ ...item }));
+    this.isError = isError;
+    this.skipEnvProbeFlag = skipEnvProbe;
+  }
+
+  static fromResult(result: PageToolResult): BrowserToolResponse {
+    return new BrowserToolResponse(
+      result.content,
+      Boolean(result.isError),
+      hasSkipErrorEnvProbe(result),
+    );
+  }
+
+  static text(text: string, isError = false): BrowserToolResponse {
+    return new BrowserToolResponse([{ type: "text", text }], isError);
+  }
+
+  static error(input: BrowserErrorEnvelopeInput): BrowserToolResponse {
+    return new BrowserToolResponse(
+      [{ type: "text", text: JSON.stringify(buildErrorEnvelope(input)) }],
+      true,
+    );
+  }
+
+  appendText(line: string): this {
+    if (!line) return this;
+    const firstTextIdx = this.content.findIndex((item) => item.type === "text");
+    if (firstTextIdx >= 0) {
+      const cur = this.content[firstTextIdx]!;
+      if (cur.type === "text") {
+        this.content[firstTextIdx] = {
+          ...cur,
+          text: cur.text ? `${cur.text}\n${line}` : line,
+        };
+      }
+    } else {
+      this.content.unshift({ type: "text", text: line });
+    }
+    return this;
+  }
+
+  setImage(data: string, mimeType = "image/jpeg"): this {
+    const idx = this.content.findIndex((item) => item.type === "image");
+    const entry = { type: "image" as const, data, mimeType };
+    if (idx >= 0) this.content[idx] = entry;
+    else this.content.push(entry);
+    return this;
+  }
+
+  withEvidenceDelta(
+    diff: ActionEvidenceDiff | undefined,
+    isWrite: boolean,
+  ): this {
+    this.evidenceDiff = diff;
+    this.isWrite = isWrite;
+    return this;
+  }
+
+  withDiagnostics(diagnostics: ErrorEnvelopeDiagnostics | undefined): this {
+    if (
+      diagnostics &&
+      (diagnostics.recentConsoleErrors?.length ||
+        diagnostics.recentNetworkErrors?.length)
+    ) {
+      this.diagnostics = diagnostics;
+    }
+    return this;
+  }
+
+  skipEnvProbe(skip = true): this {
+    this.skipEnvProbeFlag = skip;
+    return this;
+  }
+
+  finalize(): PageToolResult {
+    let result: PageToolResult = this.isError
+      ? { content: this.content, isError: true }
+      : { content: this.content };
+
+    if (this.isError && this.diagnostics) {
+      result = attachDiagnosticsToErrorEnvelope(result, this.diagnostics);
+    }
+    if (!this.isError) {
+      result = appendEvidenceDeltaToResult(result, this.evidenceDiff, this.isWrite);
+    }
+    if (this.skipEnvProbeFlag) {
+      markSkipErrorEnvProbe(result);
+    }
+    return result;
+  }
+}
+
+/**
+ * 统一 pendingDialog 阻断守卫（ToolPipeline 与 browserToolRunner 共享唯一真源）：
+ * - 放行 dialogSafe 工具（handle_dialog / list_pages / get_console / ...）；
+ * - 放行无 DOM 阻塞的新建/停采动作（new_page / screencast_stop / performance_stop_trace / code_coverage(stop)）；
+ * - 豁免显式声明内联 `dialogAction: "accept" | "dismiss"` 的导航/动作调用；
+ * - 命中时返回结构化 `PENDING_DIALOG` ErrorEnvelope 且标记跳过 `[env]`（防暂停页挂起）。
+ */
+export function evaluatePendingDialogGuard(
+  ref: Pick<PageRef, "pendingDialog"> | undefined,
+  page: Page | undefined,
+  toolName: string,
+  args: Record<string, unknown>,
+): PageToolResult | undefined {
+  const pending = ref?.pendingDialog;
+  if (!pending) return undefined;
+  if (page && pending.page !== page) return undefined;
+  if (!isDialogBlockedToolSpec(toolName)) return undefined;
+  if (
+    DIALOG_GUARD_EARLY_BYPASS_TOOLS.has(toolName) ||
+    (toolName === "code_coverage" && args.action === "stop")
+  ) {
+    return undefined;
+  }
+  if (hasInlineDialogAction(args)) return undefined;
+  return BrowserToolResponse.error({
+    errorCode: "PENDING_DIALOG",
+    category: "runtime",
+    recoverable: true,
+    error: L(
+      `当前页面有未处理的 JavaScript 对话框（dialog:${pending.type}），页面已暂停；请先调用 handle_dialog({ action: "accept" | "dismiss" }) 处理`,
+      `Page is paused by an unhandled JavaScript dialog (dialog:${pending.type}); call handle_dialog({ action: "accept" | "dismiss" }) first`,
+    ),
+    extra: { dialogType: pending.type },
+  })
+    .skipEnvProbe()
+    .finalize();
+}

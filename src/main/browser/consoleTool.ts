@@ -12,6 +12,7 @@ import {
 } from "./consoleSourceKind";
 import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
+import type { ErrorEnvelopeDiagnostics } from "./errorEnvelope";
 import { markSkipErrorEnvProbe } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
@@ -251,4 +252,19 @@ export async function readRecentConsoleSummary(
   } catch {
     return undefined;
   }
+}
+
+/** 供 ToolPipeline 结构化错误信封附着只读脱敏 console 错误摘要（零页面求值、不抛错）。 */
+export async function sampleBrowserDiagnostics(
+  host: Pick<ConsoleToolHost, "builtinWebBrowser" | "builtinTabIdForPage" | "pwDebug">,
+  sessionId: string,
+  ref: PageRef | undefined,
+  page: Page | undefined,
+  limit = 5,
+): Promise<ErrorEnvelopeDiagnostics | undefined> {
+  if (!ref || !page) return undefined;
+  const entries = await readRecentConsoleSummary(host, sessionId, ref, page, limit);
+  const recentConsoleErrors = entries?.filter((entry) => entry.level === "error");
+  if (!recentConsoleErrors?.length) return undefined;
+  return { recentConsoleErrors };
 }
