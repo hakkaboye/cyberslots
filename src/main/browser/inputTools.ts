@@ -4,11 +4,13 @@
 
 import type { CDPSession, Dialog, Page } from "playwright-core";
 
-import { L } from "../i18n";
+import { L, mainLang } from "../i18n";
+import { truncate } from "@shared/text";
 import type { ActionKind, ActionScope } from "./actionScope";
 import { buildTargetIdentity, formatTargetTag } from "./actionTargetEcho";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import { resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
+import { BUDGET } from "./budget";
 import {
   diffDragSnapshots,
   probeDragEndpoints,
@@ -16,6 +18,7 @@ import {
   type DragDiffSummary,
 } from "./dragHtml5";
 import { resolveSelectorPointInFrames, uploadInFrames } from "./frameTools";
+import { parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
 import type { PageRef } from "./pageRef";
 import type { ExecutionContext } from "./sessionGate";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -110,7 +113,13 @@ async function resolveDragAnchor(
   roleLabel: string,
 ): Promise<{ ok: true; x: number; y: number } | { ok: false; error: string }> {
   if (typeof opts.uid === "number") {
-    const rect = await h.rectByUid(ref, page, opts.uid);
+    let rect: { x: number; y: number; width: number; height: number } | undefined;
+    try {
+      rect = await h.rectByUid(ref, page, opts.uid);
+    } catch (err) {
+      if (err instanceof SnapshotTargetStaleError) return { ok: false, error: err.message };
+      throw err;
+    }
     if (!rect)
       return {
         ok: false,
@@ -422,4 +431,58 @@ export async function runUploadFileTool(
       : L(`已上传内联文件到 ${targetDesc}`, `Uploaded inline file to ${targetDesc}`);
   const base = summary + h.outcomeSuffix(scope) + targetTag;
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
+}
+
+/** `press_key` 执行入口：前置 `keyAlias` 校验（非法键报 UNSUPPORTED_KEY_NAME），支持别名与多键序列。 */
+export async function runPressKeyTool(
+  h: InputToolsHost,
+  sessionId: string,
+  ref: PageRef,
+  page: Page,
+  args: Record<string, unknown>,
+  execution: ExecutionContext,
+): Promise<PageToolResult> {
+  const rawKeys = String(args.keys ?? "");
+  if (!rawKeys) {
+    return unsupportedKeyEnvelope(
+      {
+        ok: false,
+        errorCode: "UNSUPPORTED_KEY_NAME",
+        invalidToken: "",
+        error: L("press_key 需要 keys 参数", "press_key requires keys parameter"),
+      },
+      h.pageIdOf?.(page),
+    );
+  }
+  const parsed = parseKeySequence(rawKeys);
+  if (!parsed.ok) {
+    return unsupportedKeyEnvelope(parsed, h.pageIdOf?.(page));
+  }
+  const scope = h.beginActionScope(
+    sessionId,
+    ref,
+    page,
+    "pressKey",
+    isIncludeSnapshotRequested(args.includeSnapshot),
+  );
+  await h.scoped(sessionId, ref, scope, execution, async () => {
+    for (const key of parsed.keys) {
+      await page.keyboard.press(key);
+    }
+  });
+  const targetTag = formatTargetTag(
+    buildTargetIdentity(
+      scope.activePage,
+      h.pageIdOf?.(scope.activePage),
+      h.getPageTitle?.(ref, scope.activePage) ?? ref.pageTitle,
+    ),
+  );
+  const pressedDesc = parsed.keys.join(" ");
+  return textResult(
+    truncate(
+      L(`已按键 ${pressedDesc}`, `Pressed key ${pressedDesc}`) + h.outcomeSuffix(scope),
+      BUDGET.confirmMaxChars,
+      mainLang(),
+    ) + targetTag,
+  );
 }

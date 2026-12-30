@@ -164,7 +164,7 @@ export interface BrowserExecuteHost {
     args?: Record<string, unknown>,
   ) => void;
   trackStagedUpload?: (sessionId: string, stagingDir: string) => void;
-  clearStagedUploads?: (sessionId: string) => void;
+  clearStagedUploads?: (sessionId: string) => void | Promise<void>;
   run: (
     sessionId: string,
     def: BrowserToolDef,
@@ -234,23 +234,23 @@ export async function executeBrowserToolImpl(
   externalSignal?: AbortSignal,
 ): Promise<PageToolResult> {
   const def = toolDef(name);
-  if (!def) return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
+  if (!def) return markSkipErrorEnvProbe(textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true));
   if (!h.settings.get().browserUse.enabled)
-    return textResult(L("browser use 未开启", "browser use is disabled"), true);
+    return markSkipErrorEnvProbe(textResult(L("browser use 未开启", "browser use is disabled"), true));
   const browserUse = h.settings.get().browserUse;
   const tier = effectiveTier(def, args);
   if (tier === "inspect" && browserUse.devtoolsReadPolicy === "off")
-    return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
+    return markSkipErrorEnvProbe(textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true));
 
   const argError = validateArgs(def, args);
-  if (argError) return textResult(argError, true);
+  if (argError) return markSkipErrorEnvProbe(textResult(argError, true));
 
   let uploadRealPath: string | undefined;
   let saveTarget: SaveTargetLike | undefined;
   let pendingInlineUpload: { contentBase64: string; fileName: string } | undefined;
   let pendingScriptRead: { kind: "init" | "eval"; rawPath: string } | undefined;
   let stagedUploadDir: string | undefined;
-  const cleanupPendingStagedUpload = (): void => {
+  const cleanupPendingStagedUpload = async (): Promise<void> => {
     if (!stagedUploadDir) return;
     if (execution.barrier && !execution.barrier.isSettled) {
       const deferredDir = stagedUploadDir;
@@ -261,9 +261,10 @@ export async function executeBrowserToolImpl(
       });
       return;
     }
-    void cleanupStagedUpload(sessionId, stagedUploadDir);
+    const dir = stagedUploadDir;
     stagedUploadDir = undefined;
     uploadRealPath = undefined;
+    await cleanupStagedUpload(sessionId, dir);
   };
   let scriptOverride: Record<string, unknown> | undefined;
   if (def.name === "upload_file" && args.clear !== true) {
@@ -769,13 +770,13 @@ export async function executeBrowserToolImpl(
           action: def.name,
         });
         if (receiptDecision.kind === "outcome-unknown") {
-          cleanupPendingStagedUpload();
+          await cleanupPendingStagedUpload();
           error = receiptDecision.error;
           return receiptDecision.result;
         }
         ok = receiptDecision.ok;
         if (!ok) {
-          cleanupPendingStagedUpload();
+          await cleanupPendingStagedUpload();
           error =
             result.content[0]?.type === "text"
               ? result.content[0].text
@@ -802,8 +803,8 @@ export async function executeBrowserToolImpl(
             }
           }
           if (def.name === "upload_file" && args.clear === true) {
-            if (h.clearStagedUploads) h.clearStagedUploads(sessionId);
-            else void cleanupSessionUploads(sessionId);
+            if (h.clearStagedUploads) await h.clearStagedUploads(sessionId);
+            else await cleanupSessionUploads(sessionId);
           }
         }
         return receiptDecision.result.isError
@@ -814,7 +815,7 @@ export async function executeBrowserToolImpl(
               execution.write,
             );
       } catch (err) {
-        cleanupPendingStagedUpload();
+        await cleanupPendingStagedUpload();
         if (
           !(err instanceof SensitiveWriteApprovalRequired) ||
           sensitiveApproved ||
@@ -915,7 +916,7 @@ export async function executeBrowserToolImpl(
       { skip: skipEnvProbe, pageId: errPageId },
     );
   } finally {
-    cleanupPendingStagedUpload();
+    await cleanupPendingStagedUpload();
     sessionAbortCtl.signal.removeEventListener("abort", onSessionAbort);
     externalSignal?.removeEventListener("abort", onCallAbort);
     h.sessionGate.finishPhase(execution);

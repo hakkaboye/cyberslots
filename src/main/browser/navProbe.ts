@@ -16,6 +16,7 @@ import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
 import { invokePageFn } from "./pageEval";
 import { BUDGET } from "./budget";
+import { errorEnvelopeResult } from "./errorEnvelope";
 import { textResult, type PageToolResult } from "./toolResult";
 
 export type NavWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";
@@ -402,6 +403,7 @@ function hasSameOriginPathDifferentHash(currentUrl: string, targetUrl: string): 
 export interface NavigateVerificationResult {
   readonly initScriptExecuted?: boolean;
   readonly degradedPage?: boolean;
+  readonly netError?: string;
   readonly currentUrl: string;
   readonly redactedUrl: string;
 }
@@ -446,12 +448,38 @@ export async function verifyPostNavigationState(
   }
   const currentUrl = typeof page.url === "function" ? page.url() : "";
   const degradedPage = currentUrl.toLowerCase().startsWith("chrome-error://");
+  let netError: string | undefined;
+  if (degradedPage) {
+    try {
+      const rawErrText = await withTimeout(
+        invokePageFn<unknown>(page, `() => (document.body?.innerText || "").slice(0, 600)`),
+        200,
+        "",
+      );
+      netError = extractNetErrorCode(rawErrText);
+    } catch {
+      /* ignore */
+    }
+  }
   return {
     ...(initScriptExecuted !== undefined ? { initScriptExecuted } : {}),
     ...(degradedPage ? { degradedPage: true } : {}),
+    ...(netError ? { netError } : {}),
     currentUrl,
     redactedUrl: sanitizeTargetUrl(currentUrl),
   };
+}
+
+/** 从 Playwright/Chromium 导航报错或错误页文本中提取标准 `ERR_*` 网络错误码（零敏感正文）。 */
+export function extractNetErrorCode(errOrText: unknown): string | undefined {
+  const msg =
+    typeof errOrText === "string"
+      ? errOrText
+      : errOrText instanceof Error
+        ? errOrText.message
+        : String(errOrText ?? "");
+  const m = /\b(ERR_[A-Z0-9_]{2,64})\b/.exec(msg);
+  return m?.[1];
 }
 
 export interface NavOrReloadHost {
@@ -486,27 +514,34 @@ export function degradedNavErrorResult(
   pageId: string | undefined,
   redactedUrl: string,
   requestedUrl?: string,
+  netError?: string,
 ): PageToolResult {
-  return textResult(
-    JSON.stringify({
-      errorCode: "DEGRADED_PAGE",
+  return errorEnvelopeResult({
+    errorCode: "DEGRADED_PAGE",
+    category: "navigation",
+    recoverable: true,
+    pageId,
+    url: redactedUrl,
+    error: netError
+      ? L(
+          `导航落入浏览器错误页（chrome-error://，netError=${netError}），目标页面不可用`,
+          `Navigation landed on a browser error page (chrome-error://, netError=${netError}); target page is unavailable`,
+        )
+      : L(
+          "导航落入浏览器错误页（chrome-error://），目标页面不可用",
+          "Navigation landed on a browser error page (chrome-error://); target page is unavailable",
+        ),
+    hint: L(
+      "该标签页可恢复：用 navigate_page 导航到有效 URL；reload 会在记录了原目标时重试原目标，无需关闭并重建标签页。",
+      "This tab is recoverable: call navigate_page with a valid URL; reload retries the recorded target when available. You do not need to close and recreate the tab.",
+    ),
+    extra: {
       degraded: true,
-      recoverable: true,
       statePreserved: false,
-      ...(pageId ? { pageId } : {}),
-      url: redactedUrl,
+      ...(netError ? { netError } : {}),
       ...(requestedUrl ? { requestedUrl: sanitizeTargetUrl(requestedUrl) } : {}),
-      error: L(
-        "导航落入浏览器错误页（chrome-error://），目标页面不可用",
-        "Navigation landed on a browser error page (chrome-error://); target page is unavailable",
-      ),
-      hint: L(
-        "该标签页可恢复：用 navigate_page 导航到有效 URL；reload 会在记录了原目标时重试原目标，无需关闭并重建标签页。",
-        "This tab is recoverable: call navigate_page with a valid URL; reload retries the recorded target when available. You do not need to close and recreate the tab.",
-      ),
-    }),
-    true,
-  );
+    },
+  });
 }
 
 async function readMainFrameLoaderId(
@@ -635,6 +670,7 @@ export async function runNavOrReloadAction(
         h.pageId,
         sanitizeTargetUrl(curUrl),
         params.kind === "navigate" ? url : h.recoveryUrl,
+        extractNetErrorCode(navErr),
       );
     }
     throw navErr;
@@ -675,6 +711,7 @@ export async function runNavOrReloadAction(
       h.pageId,
       postNav.redactedUrl,
       params.kind === "navigate" ? url : h.recoveryUrl,
+      postNav.netError,
     );
   }
   const pageIdNote = h.pageId ? ` pageId=${h.pageId}` : "";

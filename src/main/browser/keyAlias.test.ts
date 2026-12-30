@@ -1,0 +1,74 @@
+/**
+ * keyAlias 单测（契约 203 变异验证）：
+ * - 验证常用键别名映射、修饰组合键、空格分隔多键序列与单空格字面量；
+ * - 验证非法键名前置拒绝并返回 UNSUPPORTED_KEY_NAME + "Unsupported keyboard input"；
+ * - 验证 wait_for.timeoutMs 越界参数校验。
+ */
+
+import { describe, expect, it } from "vitest";
+
+import { normalizeKeyChord, parseKeySequence, unsupportedKeyEnvelope } from "./keyAlias";
+import { toolDef, validateArgs } from "./policy";
+
+describe("keyAlias — press_key 键别名、多键序列与前置校验", () => {
+  it("支持常用别名与组合键规范化", () => {
+    expect(normalizeKeyChord("esc")).toBe("Escape");
+    expect(normalizeKeyChord("return")).toBe("Enter");
+    expect(normalizeKeyChord("del")).toBe("Delete");
+    expect(normalizeKeyChord("bs")).toBe("Backspace");
+    expect(normalizeKeyChord("spacebar")).toBe("Space");
+    expect(normalizeKeyChord("up")).toBe("ArrowUp");
+    expect(normalizeKeyChord("down")).toBe("ArrowDown");
+    expect(normalizeKeyChord("left")).toBe("ArrowLeft");
+    expect(normalizeKeyChord("right")).toBe("ArrowRight");
+    expect(normalizeKeyChord("pgup")).toBe("PageUp");
+    expect(normalizeKeyChord("pgdn")).toBe("PageDown");
+    expect(normalizeKeyChord("ctrl+a")).toBe("Control+a");
+    expect(normalizeKeyChord("cmd+shift+k")).toBe("Meta+Shift+k");
+    expect(normalizeKeyChord("opt+Tab")).toBe("Alt+Tab");
+    expect(normalizeKeyChord("mod+KeyA")).toBe("ControlOrMeta+KeyA");
+    expect(normalizeKeyChord("Control++")).toBe("Control++");
+    expect(normalizeKeyChord("f12")).toBe("F12");
+  });
+
+  it("支持多键序列与字面空格，前置拒绝非法键名并产出 UNSUPPORTED_KEY_NAME", () => {
+    expect(parseKeySequence(" ")).toEqual({ ok: true, keys: ["Space"] });
+    expect(parseKeySequence("down down return")).toEqual({
+      ok: true,
+      keys: ["ArrowDown", "ArrowDown", "Enter"],
+    });
+    expect(parseKeySequence("ctrl+a bs")).toEqual({
+      ok: true,
+      keys: ["Control+a", "Backspace"],
+    });
+
+    for (const bad of ["", "   ", "NotARealKey", "Ctrl+BogusKey", "Control+", "Foo+a", "Enter BadKey"]) {
+      const res = parseKeySequence(bad);
+      expect(res.ok, `expected "${bad}" to be rejected`).toBe(false);
+      if (!res.ok) {
+        expect(res.errorCode).toBe("UNSUPPORTED_KEY_NAME");
+        expect(res.error).toContain("Unsupported keyboard input");
+        const env = unsupportedKeyEnvelope(res, "p-1");
+        expect(env.isError).toBe(true);
+        const parsed = JSON.parse((env.content[0] as { text: string }).text) as Record<string, unknown>;
+        expect(parsed).toMatchObject({
+          ok: false,
+          errorCode: "UNSUPPORTED_KEY_NAME",
+          category: "arg",
+          pageId: "p-1",
+        });
+      }
+    }
+  });
+
+  it("wait_for.timeoutMs 越界参数前置报错（允许 1..120000）", () => {
+    const def = toolDef("wait_for")!;
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 1 })).toBeUndefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 120_000 })).toBeUndefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 0 })).toBeDefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: -5 })).toBeDefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: 120_001 })).toBeDefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: Number.NaN })).toBeDefined();
+    expect(validateArgs(def, { selector: "#ok", timeoutMs: "500" })).toBeDefined();
+  });
+});

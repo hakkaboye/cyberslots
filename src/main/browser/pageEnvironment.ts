@@ -5,6 +5,7 @@ import type { Page } from "playwright-core";
 import { withTimeout } from "../util/async";
 import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
+import { isArgOrPolicyErrorEnvelope } from "./errorEnvelope";
 import { invokePageFn } from "./pageEval";
 import { isDegradedScreenshotUrl } from "./screenshotProvenance";
 import type { PageToolResult } from "./toolResult";
@@ -184,12 +185,16 @@ const SKIP_ERROR_CODE_SET = new Set([
   "HOST_LOCKED",
   "TARGET_MISMATCH",
   "SCREENSHOT_DOCUMENT_CHANGED",
+  "BLANK_FRAME",
+  "STALE_FRAME",
   "OUTCOME_UNKNOWN",
   "PAGE_TARGET_MISMATCH",
   "PAGE_UNAVAILABLE",
   "PAGE_STALE",
   "PAGE_RESET",
   "POLICY_DENIED",
+  "INVALID_ARGS",
+  "UNSUPPORTED_KEY_NAME",
   "CERTIFICATE_FINGERPRINT_MISMATCH",
   "CERTIFICATE_ERROR_NOT_FOUND",
 ]);
@@ -222,6 +227,7 @@ export async function appendEnvironmentToErrorResult(
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
           const rec = parsed as Record<string, unknown>;
           if ("env" in rec && rec.env !== undefined) return result;
+          if (isArgOrPolicyErrorEnvelope(rec)) return result;
           if (typeof rec.errorCode === "string" && SKIP_ERROR_CODE_SET.has(rec.errorCode)) {
             return result;
           }

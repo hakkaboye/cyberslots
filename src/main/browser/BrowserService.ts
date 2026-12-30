@@ -603,7 +603,7 @@ export class BrowserService {
           origin: ref.origin,
           overlay: {
             origin: ref.origin,
-            uidBox: (page, uid) => this.rectByUid(ref, page, uid),
+            uidBox: (page, uid) => this.rectByUid(ref, page, uid).catch(() => undefined),
             point: (args) => this.pointerCoords(ref, args),
           },
         },
@@ -886,7 +886,7 @@ export class BrowserService {
       for (const off of [...(ref.appPageOff?.values() ?? [])]) off();
       disposeIssuesCollector(ref);
       ref.lastPerfReport = undefined;
-      this.clearRefStagedUploads(sid, ref);
+      void this.clearRefStagedUploads(sid, ref);
       void cleanupSessionUploads(sid);
     }
     clearAllInlineUploadTimers();
@@ -1088,12 +1088,12 @@ export class BrowserService {
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。
    *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听；
    *  preserveSessionMocks=true（builtin 单页关闭/跨进程换页时）保留 scope:'session' 的 Mock 规则。 */
-  private clearRefStagedUploads(sessionId: string | undefined, ref: PageRef): void {
-    if (!ref.stagedUploadDirs?.size) return;
+  private clearRefStagedUploads(sessionId: string | undefined, ref: PageRef): Promise<void> {
+    if (!ref.stagedUploadDirs?.size) return Promise.resolve();
     const dirs = [...ref.stagedUploadDirs];
     ref.stagedUploadDirs.clear();
-    if (!sessionId) return;
-    for (const dir of dirs) void cleanupStagedUpload(sessionId, dir);
+    if (!sessionId) return Promise.resolve();
+    return Promise.all(dirs.map((dir) => cleanupStagedUpload(sessionId, dir))).then(() => undefined);
   }
 
   private resetRef(
@@ -1106,7 +1106,7 @@ export class BrowserService {
   ): void {
     const ownerSid =
       sessionId ?? [...this.pages.entries()].find(([, r]) => r === ref)?.[0];
-    this.clearRefStagedUploads(ownerSid, ref);
+    void this.clearRefStagedUploads(ownerSid, ref);
     if (preserveSessionMocks) {
       void rebindMockStateOnPageChange(ref, undefined);
     } else {
@@ -1930,10 +1930,10 @@ export class BrowserService {
         if (!ref.stagedUploadDirs) ref.stagedUploadDirs = new Set();
         ref.stagedUploadDirs.add(stagingDir);
       },
-      clearStagedUploads: (sessionId) => {
+      clearStagedUploads: async (sessionId) => {
         const ref = this.pages.get(sessionId);
-        if (ref) this.clearRefStagedUploads(sessionId, ref);
-        void cleanupSessionUploads(sessionId);
+        if (ref) await this.clearRefStagedUploads(sessionId, ref);
+        await cleanupSessionUploads(sessionId);
       },
       run: (
         sessionId,

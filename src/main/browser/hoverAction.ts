@@ -5,6 +5,7 @@ import type { Page } from "playwright-core";
 
 import { L } from "../i18n";
 import { sleep } from "../util/async";
+import { SnapshotTargetStaleError } from "./browserDomTools";
 import { hoverInFrames, resolveSelectorPointInFrames } from "./frameTools";
 import { formatClickHitEcho, probePointHit, probeTopLevelCssViewport } from "./hitTestProbe";
 import type { PageRef } from "./pageRef";
@@ -60,7 +61,13 @@ export async function runHoverAction(
   };
 
   if (uid !== undefined) {
-    const rect = await h.rectByUid(ref, page, uid);
+    let rect: { x: number; y: number; width: number; height: number } | undefined;
+    try {
+      rect = await h.rectByUid(ref, page, uid);
+    } catch (err) {
+      if (err instanceof SnapshotTargetStaleError) return { error: err.message };
+      throw err;
+    }
     if (!rect) {
       return {
         error: L(

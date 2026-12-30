@@ -17,7 +17,7 @@ import {
   type ActionKind,
   type ActionScope,
 } from "./actionScope";
-import { checkPageIdGuard, formatPageTargetTag } from "./actionTargetEcho";
+import { checkPageIdGuard, formatPageTargetTag, sanitizeTargetUrl } from "./actionTargetEcho";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import type { BrowserScreencast } from "./browserScreencast";
 import { SnapshotTargetStaleError, type ClickUidOptions } from "./browserDomTools";
@@ -50,9 +50,11 @@ import {
   isDialogBlockedTool,
   runDragTool,
   runHandleDialogTool,
+  runPressKeyTool,
   runUploadFileTool,
   type InputToolsHost,
 } from "./inputTools";
+import { errorEnvelopeResult } from "./errorEnvelope";
 import { createMockBodyPathReader, runMockTool } from "./mockTools";
 import {
   degradedNavErrorResult,
@@ -1246,6 +1248,7 @@ async function runBrowserToolBodyDispatch(
         rawState === "stable"
           ? rawState
           : "visible";
+      const startUrl = sanitizeTargetUrl(typeof page.url === "function" ? page.url() : "");
       try {
         if (typeof args.selector === "string" && args.selector) {
           const waited = await waitForSelectorInFrames(
@@ -1319,13 +1322,27 @@ async function runBrowserToolBodyDispatch(
             targetTagOf(page),
         );
       } catch (err) {
-        return textResult(
-          L(
-            `等待超时/失败：${safeErrMsg(err)}`,
-            `Wait timed out or failed: ${safeErrMsg(err)}`,
+        const currentUrl = sanitizeTargetUrl(typeof page.url === "function" ? page.url() : "");
+        return errorEnvelopeResult({
+          errorCode: "WAIT_TIMEOUT",
+          category: "timeout",
+          recoverable: true,
+          pageId: h.ledger.idOf(page),
+          url: currentUrl,
+          error: L(
+            `等待超时/失败（${startUrl} -> ${currentUrl}）：${safeErrMsg(err)}`,
+            `Wait timed out or failed (${startUrl} -> ${currentUrl}): ${safeErrMsg(err)}`,
           ),
-          true,
-        );
+          extra: {
+            startUrl,
+            currentUrl,
+            timeoutMs,
+            state,
+            ...(typeof args.selector === "string" && args.selector
+              ? { selector: truncate(args.selector, BUDGET.confirmMaxChars, mainLang()) }
+              : {}),
+          },
+        });
       }
     }
     case "click_at":
@@ -1399,16 +1416,8 @@ async function runBrowserToolBodyDispatch(
         page,
         args,
       );
-    case "press_key": {
-      const keys = String(args.keys ?? "");
-      if (!keys) return textResult(L("press_key 需要 keys 参数", "press_key requires keys parameter"), true);
-      const scope = h.beginActionScope(sessionId, ref, page, "pressKey", isIncludeSnapshotRequested(args.includeSnapshot));
-      await h.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
-      return textResult(
-        truncate(L(`已按键 ${keys}`, `Pressed key ${keys}`) + outcomeSuffix(scope), BUDGET.confirmMaxChars, mainLang()) +
-          targetTagOf(scope.activePage),
-      );
-    }
+    case "press_key":
+      return runPressKeyTool(inputHost, sessionId, ref, page, args, execution);
     case "scroll_to_text": {
       const text = String(args.text ?? "");
       const scope = h.beginActionScope(sessionId, ref, page, "scroll", isIncludeSnapshotRequested(args.includeSnapshot));

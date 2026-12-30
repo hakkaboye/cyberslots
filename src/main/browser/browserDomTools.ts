@@ -1059,7 +1059,8 @@ export async function rectBrowserByUid(
       return { x: adj.x, y: adj.y, width: v.width ?? 0, height: v.height ?? 0 };
     }
     return undefined;
-  } catch {
+  } catch (err) {
+    if (err instanceof SnapshotTargetStaleError) throw err;
     return undefined;
   } finally {
     if (objectId)

@@ -10,6 +10,7 @@ import {
   fillBrowserSelector,
   maybeAppendBrowserSnapshot,
   parseUidKey,
+  rectBrowserByUid,
   resolveUidObjectId,
   SnapshotTargetStaleError,
   type BrowserDomHost,
@@ -444,5 +445,40 @@ describe("snapshotStateEnrich & resolveUidObjectId fail-closed (Major #1 / Minor
     expect(node2.attrs.checked).toBeUndefined();
     expect(released).toContain("late-obj-10");
     expect(released).toContain("late-obj-11");
+  });
+
+  it("rectBrowserByUid 向上抛出 SnapshotTargetStaleError 而不再静默吞成 undefined", async () => {
+    const ref: PageRef = {
+      page: undefined,
+      creating: undefined,
+      pageUrl: "https://a.example/",
+      pageTitle: "A",
+      screenshot: undefined,
+      screenshotAt: 0,
+      origin: "browser",
+      ownsPage: true,
+      appLabel: undefined,
+      appConnId: undefined,
+      appPages: new Set(),
+      builtinPageMeta: new Map(),
+      uidRegistry: new UidRegistry(),
+      snapPage: undefined,
+      lastSnapshotText: undefined,
+      sensitiveUids: new Set(),
+    };
+    const uid = ref.uidRegistry.getOrAssign("L-old_77");
+    const cdp = {
+      send: vi.fn(async (method: string) => {
+        if (method === "Page.getFrameTree") {
+          return { frameTree: { frame: { id: "F1", loaderId: "L-new" }, childFrames: [] } };
+        }
+        return {};
+      }),
+    } as unknown as CDPSession;
+    const page = { url: () => "https://a.example/" } as unknown as Page;
+
+    await expect(
+      rectBrowserByUid({ getPageCdp: async () => cdp }, ref, page, uid),
+    ).rejects.toThrow(SnapshotTargetStaleError);
   });
 });

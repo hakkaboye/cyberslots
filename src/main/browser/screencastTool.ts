@@ -451,7 +451,7 @@ export async function runScreencastStart(
         : {
             overlay: {
               origin: ref.origin,
-              uidBox: (p, uid) => host.rectByUid(ref, p, uid),
+              uidBox: (p, uid) => host.rectByUid(ref, p, uid).catch(() => undefined),
               point: (a) => host.pointerCoords(ref, a),
             },
           }),

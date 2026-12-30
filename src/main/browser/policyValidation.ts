@@ -176,14 +176,17 @@ export function validateArgs(
         typeof args.selector === "string" && args.selector.trim().length > 0;
       if (!hasText && !hasSelector)
         return L("wait_for 需要 text 或 selector 参数", "wait_for requires text or selector");
-      const stateErr = optionalEnumArg("wait_for", "state", args.state, [
-        "attached",
-        "visible",
-        "hidden",
-        "detached",
-        "stable",
-      ]);
-      if (stateErr) return stateErr;
+      const optErr = firstValidationError(
+        optionalEnumArg("wait_for", "state", args.state, [
+          "attached",
+          "visible",
+          "hidden",
+          "detached",
+          "stable",
+        ]),
+        optionalFiniteRangeArg("wait_for", "timeoutMs", args.timeoutMs, 1, 120_000),
+      );
+      if (optErr) return optErr;
       if (hasText && !hasSelector && args.state === "stable") {
         return L(
           "wait_for 的 state=\"stable\" 仅支持 selector 模式，text 模式请使用 visible 或 hidden",

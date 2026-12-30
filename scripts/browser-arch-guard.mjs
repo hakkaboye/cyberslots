@@ -36,6 +36,8 @@ const L0_FILES = new Set([
   'src/main/browser/emulateArgs.ts',
   'src/main/browser/argValidation.ts',
   'src/main/browser/toolResult.ts',
+  'src/main/browser/errorEnvelope.ts',
+  'src/main/browser/keyAlias.ts',
   'src/main/browser/budget.ts',
   'src/main/browser/policyRedaction.ts',
 ]);

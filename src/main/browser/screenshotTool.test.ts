@@ -848,6 +848,10 @@ describe("screenshotTool — execution", () => {
     expect(inlineText).not.toContain(`md5=${rawMd5}`);
     expect(ref.lastScreenshotProvenanceRecord?.md5).toBe(rawMd5);
     expect(ref.lastScreenshotProvenanceRecord?.format).toBe("jpeg");
+    const inlineEv = structuredEvidence(inlineRes) as Record<string, unknown>;
+    expect(inlineEv).toHaveProperty("title");
+    expect(inlineEv.inlineScale).toBeCloseTo(1568 / 2400, 3);
+    expect(inlineEv).toHaveProperty("dpr");
 
     const ref2 = makeRef();
     const saveRes = await runTakeScreenshotTool(

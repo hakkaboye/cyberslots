@@ -11,6 +11,7 @@ import type { BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 export { fullPageCaptureGeometry } from "../util/captureSurfacePolicy";
 export type { FullPageCaptureGeometry } from "../util/captureSurfacePolicy";
 import { redactUrlForTool } from "../util/urlRedact";
+import { buildErrorEnvelope } from "./errorEnvelope";
 import type { PageEnvironment } from "./pageEnvironment";
 import { textResult, type PageToolResult } from "./toolResult";
 import type { ScreenshotErrorCode } from "./screenshot";
@@ -327,31 +328,35 @@ export function buildScreenshotErrorPayload(params: {
     code === "NO_SURFACE" &&
     (fromSurface === false || /fromSurface=false|HIDDEN_TAB_FROM_SURFACE_FALSE/i.test(message));
   const hint = buildScreenshotErrorHint(code, { fromSurfaceFalse, message });
-  return {
+  return buildErrorEnvelope({
     errorCode: code,
-    ...(fromSurfaceFalse ? { reason: "HIDDEN_TAB_FROM_SURFACE_FALSE" } : {}),
+    category: "capture",
+    recoverable: code !== "HOST_LOCKED",
     error: message,
-    ...(captureFailed ? { captureFailed: true } : {}),
-    ...(md5 ? { md5 } : {}),
-    ...(format ? { format } : {}),
-    ...(size !== undefined ? { size } : {}),
-    ...(dimensions ? { dimensions } : {}),
-    ...(cssSize ? { cssSize } : {}),
-    ...(imageSize ? { imageSize } : {}),
-    ...(scale ? { scale } : {}),
-    ...(checks ? { checks } : {}),
-    ...(retryAttempted !== undefined ? { retryAttempted } : {}),
-    ...(code === "BLANK_FRAME" ? { blankFrame: true } : {}),
-    ...(code === "STALE_FRAME" ? { stale: true } : {}),
-    screenshotMode,
-    ...(pageId ? { pageId } : {}),
-    ...(targetId ? { targetId } : {}),
+    pageId,
     ...(url !== undefined ? { url: redactUrlForTool(url) } : {}),
-    ...(hostLocked ? { hostLocked: true } : {}),
-    ...(fullPageCompositeFailed ? { fullPageCompositeFailed: true } : {}),
-    ...(surfaceSize ? { surfaceSize } : {}),
-    ...(env ? { env } : {}),
-    ...(diag ? { diagnostics: diag } : {}),
-    ...(hint ? { hint } : {}),
-  };
+    hint,
+    extra: {
+      ...(fromSurfaceFalse ? { reason: "HIDDEN_TAB_FROM_SURFACE_FALSE" } : {}),
+      ...(captureFailed ? { captureFailed: true } : {}),
+      ...(md5 ? { md5 } : {}),
+      ...(format ? { format } : {}),
+      ...(size !== undefined ? { size } : {}),
+      ...(dimensions ? { dimensions } : {}),
+      ...(cssSize ? { cssSize } : {}),
+      ...(imageSize ? { imageSize } : {}),
+      ...(scale ? { scale } : {}),
+      ...(checks ? { checks } : {}),
+      ...(retryAttempted !== undefined ? { retryAttempted } : {}),
+      ...(code === "BLANK_FRAME" ? { blankFrame: true } : {}),
+      ...(code === "STALE_FRAME" ? { stale: true } : {}),
+      screenshotMode,
+      ...(targetId ? { targetId } : {}),
+      ...(hostLocked ? { hostLocked: true } : {}),
+      ...(fullPageCompositeFailed ? { fullPageCompositeFailed: true } : {}),
+      ...(surfaceSize ? { surfaceSize } : {}),
+      ...(env ? { env } : {}),
+      ...(diag ? { diagnostics: diag } : {}),
+    },
+  });
 }

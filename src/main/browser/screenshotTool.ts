@@ -12,7 +12,7 @@ import type { SaveTargetLike } from "../infra/approvalGate";
 import { withTimeout } from "../util/async";
 import { freshCaptureDiag, type BuiltinCaptureDiagnostics } from "../util/captureSurfacePolicy";
 import { isPathWithin } from "../util/pathFlavor";
-import { sanitizeTargetUrl } from "./actionTargetEcho";
+import { sanitizeTargetTitle, sanitizeTargetUrl } from "./actionTargetEcho";
 import {
   saveDeniedText,
   type SaveDenyReason,
@@ -999,6 +999,10 @@ export async function runTakeScreenshotTool(
   const checkSkipped = Object.entries(trustChecks)
     .filter(([, check]) => check.status === "skipped")
     .map(([name, check]) => `${name}:${check.reason ?? "unspecified"}`);
+  const evidenceTitle = sanitizeTargetTitle(env?.title ?? ref.pageTitle) ?? null;
+  const evidenceInlineScale =
+    inlineResized && nativeWidth && finalWidth ? Number((finalWidth / nativeWidth).toFixed(4)) : 1;
+  const evidenceDpr = env?.devicePixelRatio ?? null;
   const buildStructuredEvidence = (params: {
     md5: string;
     delivery: "inline" | "file" | "spill";
@@ -1020,11 +1024,14 @@ export async function runTakeScreenshotTool(
     clipCssSize: deliveredClipCssSize ?? null,
     imageSize: deliveredDimensions ?? null,
     scale: deliveredScale ?? null,
+    inlineScale: evidenceInlineScale,
+    dpr: evidenceDpr,
     md5: params.md5,
     ...(nativeWidth && nativeHeight ? { nativeDimensions: { width: nativeWidth, height: nativeHeight } } : {}),
     pageId: beforePageId ?? null,
     targetId: builtinTargetId ?? null,
     url: sanitizeTargetUrl(capturedUrl),
+    title: evidenceTitle,
     capturedAt,
     screenshotMode,
     surface,
