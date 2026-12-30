@@ -14,7 +14,7 @@
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, extname, join } from "node:path";
 
 import type { Page } from "playwright-core";
 
@@ -397,7 +397,20 @@ async function encodeWithFfmpeg(
             published = true;
             resolve();
           },
-          reject,
+          (pubErr) => {
+            if (pubErr instanceof ArtifactDriftError || pubErr instanceof ArtifactSecurityError) {
+              reject(pubErr);
+            } else {
+              reject(
+                new ArtifactSecurityError(
+                  L(
+                    `录制视频发布失败：${pubErr instanceof Error ? pubErr.message : String(pubErr)}`,
+                    `Failed to publish encoded screencast: ${pubErr instanceof Error ? pubErr.message : String(pubErr)}`,
+                  ),
+                ),
+              );
+            }
+          },
         );
       } else {
         cleanupTmp();
@@ -574,6 +587,21 @@ export async function runScreencastStop(
           : chosenPath
             ? inferRecordingFormat(chosenPath, undefined)
             : session.defaultFormat;
+    if (
+      !approvedSavePath &&
+      chosenPath &&
+      format === "frames" &&
+      session.defaultSaveAdmitDeps?.requireDirectory !== true &&
+      session.defaultFormat !== "frames"
+    ) {
+      return textResult(
+        L(
+          "screencast_start 仅审批了单个文件路径，不能在 screencast_stop 复用该路径导出 frames 目录；请显式传入 filePath 与 format='frames' 重新审批",
+          "screencast_start approved a single file path and cannot be reused to export a frames directory; pass explicit filePath with format='frames' for approval",
+        ),
+        true,
+      );
+    }
 
     if (session.frames.length === 0 && !session.page.isClosed()) {
       try {
@@ -640,7 +668,7 @@ export async function runScreencastStop(
     let outputSaveTarget: SaveTargetLike | undefined = chosenPath ? effectiveSaveTarget : undefined;
     let outputAdmitDeps: SavePathDeps | undefined = chosenPath ? effectiveAdmitDeps : undefined;
     let outputIsolatedRoot: string | undefined = chosenPath ? effectiveIsolatedRoot : defaultSaveDir;
-    let forceNonOverwriteOutput = !chosenPath || !effectiveSaveTarget || effectiveSaveTarget.isolated === true;
+    let forceNonOverwriteOutput = !chosenPath || !effectiveSaveTarget || !effectiveSaveTarget.exists;
 
     let outPath = chosenPath ?? (await defaultOutputPath(sessionId, format, defaultSaveDir));
     if (chosenPath) {
@@ -806,7 +834,6 @@ export async function runScreencastStop(
         ...(outputAdmitDeps ? { admitDeps: outputAdmitDeps } : {}),
         ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
       });
-      const allowFrameOverwrite = !forceNonOverwriteOutput && outputSaveTarget?.exists === true;
       const frameFileAdmitDeps = outputAdmitDeps
         ? { ...outputAdmitDeps, allowDirectory: false, requireDirectory: false }
         : undefined;
@@ -835,7 +862,7 @@ export async function runScreencastStop(
         }
         await writeAtomic(framePath, f.data, {
           isolated: usingIsolatedOutput,
-          allowOverwrite: allowFrameOverwrite,
+          allowOverwrite: false,
           ...(frameFileAdmitDeps ? { admitDeps: frameFileAdmitDeps } : {}),
           ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
           tmpPrefix: ".cs-frame",
@@ -880,7 +907,7 @@ export async function runScreencastStop(
         ),
         {
           isolated: usingIsolatedOutput,
-          allowOverwrite: allowFrameOverwrite,
+          allowOverwrite: false,
           ...(frameFileAdmitDeps ? { admitDeps: frameFileAdmitDeps } : {}),
           ...(outputIsolatedRoot ? { isolatedRoot: outputIsolatedRoot } : {}),
           tmpPrefix: ".cs-manifest",
@@ -901,7 +928,10 @@ export async function runScreencastStop(
       firstFramePath = outPath;
       lastFramePath = outPath;
     } else {
-      const base = join(dirname(outPath), basename(outPath).replace(/\.[^.]+$/, ""));
+      const outName = basename(outPath);
+      const outExt = extname(outName);
+      const stem = outExt && outExt.length < outName.length ? outName.slice(0, -outExt.length) : outName;
+      const base = join(dirname(outPath), stem);
       firstFramePath = `${base}.first.jpg`;
       lastFramePath = `${base}.last.jpg`;
       const sidecarFailure = (message: string): PageToolResult =>

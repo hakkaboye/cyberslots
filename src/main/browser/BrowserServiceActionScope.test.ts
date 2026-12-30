@@ -936,4 +936,77 @@ describe('BrowserService 动作作用域接线', () => {
     expect(resultText(res)).toBe('Execution failed: Action was aborted (turn ended, session recycled, or connection closed)');
     expect(click).not.toHaveBeenCalled();
   });
+
+  it('Round-2 P1-2/P1-7: click 触发 confirm 挂起后 navigate_page(dialogAction=accept) 先解挂屏障再导航；close_page(dialogAction=dismiss) 取消 beforeunload 保留账本', async () => {
+    const { svc, anySvc } = harness();
+    const page1 = new FakePage('p1', { url: 'https://a.example/start', title: 'Start', goto: 'navigate' });
+    const page2 = new FakePage('p2', { url: 'https://a.example/other', title: 'Other' });
+    const fakeCtx = { pages: () => [page1, page2], newPage: vi.fn(async () => page2) };
+    anySvc.pwBrowser = { isConnected: () => true, contexts: () => [fakeCtx] };
+    const ledger = anySvc.ledger as {
+      bind: (p: unknown, opts: unknown) => { id: string };
+      get: (id: string) => unknown;
+      idOf: (p: unknown) => string | undefined;
+    };
+    const rec1 = ledger.bind(page1, { origin: 'browser', ownsPage: true, owner: 's1' });
+    ledger.bind(page2, { origin: 'browser', ownsPage: true, owner: 's1' });
+    const ref = (anySvc.refFor as (sid: string) => Record<string, unknown>)('s1');
+    ref.page = page1;
+    ref.origin = 'browser';
+    ref.ownsPage = true;
+    (anySvc.watchPage as (sid: string, r: unknown, p: unknown) => void)('s1', ref, page1);
+
+    // 1) click 触发 confirm() 对话框，使旧写入屏障处于 dialogHeld=true 且 ref.pendingDialog 挂起
+    let confirmDlg: ReturnType<FakePage['emitDialog']> | undefined;
+    page1.click = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        confirmDlg = page1.emitDialog('confirm', 'Proceed?');
+        const origAccept = confirmDlg.accept.bind(confirmDlg);
+        confirmDlg.accept = async (txt?: string) => {
+          await origAccept(txt);
+          resolve();
+        };
+      });
+    }) as unknown as typeof page1.click;
+
+    const clickRes = await svc.execute('s1', 'click', { selector: '#trigger-confirm' });
+    expect(clickRes.isError).toBeUndefined();
+    expect(ref.pendingDialog).toBeDefined();
+
+    // 紧接着调用 navigate_page({ dialogAction: 'accept' })：必须在 sessionPage isPageBlocked 之前先解挂 dialog 并 settle 屏障
+    const navRes = await svc.execute('s1', 'navigate_page', {
+      url: 'https://a.example/next',
+      dialogAction: 'accept',
+    });
+    expect(navRes.isError).toBeUndefined();
+    expect(confirmDlg?.acceptCalls).toBe(1);
+    expect(ref.pendingDialog).toBeUndefined();
+    expect(page1.url()).toBe('https://a.example/next');
+
+    // 2) close_page({ dialogAction: 'dismiss' }) 遇到 beforeunload 取消时页面未关闭：账本与 ref 必须保留，不 markStale
+    let unloadDlg: ReturnType<FakePage['emitDialog']> | undefined;
+    page1.close = vi.fn(async (opts?: { runBeforeUnload?: boolean }) => {
+      if (opts?.runBeforeUnload) {
+        unloadDlg = page1.emitDialog('beforeunload', 'Leave?');
+        return; // beforeunload dismissed -> page stays open!
+      }
+      page1.closed = true;
+    }) as unknown as typeof page1.close;
+
+    const closeRes = await svc.execute('s1', 'close_page', {
+      pageId: rec1.id,
+      dialogAction: 'dismiss',
+    });
+    expect(closeRes.isError).toBeUndefined();
+    expect(unloadDlg?.dismissCalls).toBe(1);
+    expect(JSON.parse(resultText(closeRes))).toMatchObject({
+      pageId: rec1.id,
+      closed: false,
+      reason: 'beforeunload-dismissed',
+    });
+    expect(page1.isClosed()).toBe(false);
+    expect(ledger.idOf(page1)).toBe(rec1.id);
+    expect(ref.page).toBe(page1);
+    expect(ref.pendingDialog).toBeUndefined();
+  });
 });

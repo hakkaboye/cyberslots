@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -550,6 +550,38 @@ describe("SourceMap v3 Base64-VLQ 解码与 Console 堆栈还原", () => {
       }
     } finally {
       setMainLang("zh");
+    }
+  });
+
+  it("HeapProfiler.enable 期间 signal 中止时安全 abort 并清理临时 .cs-heap-*.tmp 文件", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-heap-enable-fail-"));
+    try {
+      const target = join(dir, "failed.heapsnapshot");
+      const ctl = new AbortController();
+      const failCdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn> };
+      failCdp.send = vi.fn(async (m: string) => {
+        if (m === "HeapProfiler.enable") {
+          ctl.abort();
+          return new Promise(() => undefined);
+        }
+        return {};
+      });
+      const res = await runMemorySnapshotTool(
+        async () => failCdp as unknown as CDPSession,
+        "s1",
+        makeRef(),
+        { url: () => "https://diag.example/" } as unknown as Page,
+        { mode: "heap" },
+        target,
+        undefined,
+        { signal: ctl.signal },
+      );
+      expect(res.isError).toBe(true);
+      expect(existsSync(target)).toBe(false);
+      const leftovers = readdirSync(dir).filter((f) => f.includes(".cs-heap-"));
+      expect(leftovers).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

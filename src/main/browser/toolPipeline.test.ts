@@ -541,5 +541,69 @@ describe("ToolPipeline", () => {
       expect(throwingSampler).toHaveBeenCalledTimes(1);
       expect(JSON.parse(firstText(tRes)).errorCode).toBe("WAIT_TIMEOUT");
     });
+
+    it("Round-2 P0 安全闭环：不支持 dialogAction 的只读工具在参数校验即拒，既有文件 A→B 替换与祖先替换在锁内即拒", async () => {
+      const ws = mkdtempSync(join(tmpdir(), "cs-pipe-r2-ws-"));
+      const iso = mkdtempSync(join(tmpdir(), "cs-pipe-r2-iso-"));
+      tmpDirs.push(ws, iso);
+
+      // 1) find 传 dialogAction='accept' 必须在参数校验阶段即被拦截，绝不触碰审批或 dispatch
+      const acceptSpy = vi.fn(async () => undefined);
+      const dispatchSpy = vi.fn(async () => textResult("should-not-run"));
+      const { host: hFind, pages, page } = makeHost();
+      pages.get("s1")!.pendingDialog = {
+        page,
+        dialog: { accept: acceptSpy, dismiss: vi.fn(async () => undefined), type: () => "confirm" } as unknown as Dialog,
+        type: "confirm",
+        openedAt: Date.now(),
+      };
+      const findRes = await new ToolPipeline(hFind, { dispatch: dispatchSpy }).execute("s1", "find", {
+        query: "x",
+        dialogAction: "accept",
+      });
+      expect(findRes.isError).toBe(true);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(acceptSpy).not.toHaveBeenCalled();
+
+      // 2) 既有文件 A 审批期间被替换为新文件 B（targetDevIno 变化）：锁内必须拦截且不调用 dispatch
+      const existingA = join(ws, "a.png");
+      writeFileSync(existingA, "FILE_A", "utf8");
+      const dispatchSwap = vi.fn(async () => textResult("wrote"));
+      const { host: hSwap } = makeHost({
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: vi.fn(async () => {
+          const replacement = join(ws, "b.png");
+          writeFileSync(replacement, "FILE_B", "utf8");
+          renameSync(replacement, existingA);
+          return { approved: true };
+        }),
+      });
+      const swapRes = await new ToolPipeline(hSwap, { dispatch: dispatchSwap }).execute("s1", "take_screenshot", {
+        filePath: existingA,
+      });
+      expect(swapRes.isError).toBe(true);
+      expect(dispatchSwap).not.toHaveBeenCalled();
+
+      // 3) 不存在子目录的最近现存祖先在审批期间被替换：锁内必须拦截
+      const anc = join(ws, "anc");
+      mkdirSync(anc);
+      const deepTarget = join(anc, "x", "y", "shot.png");
+      const dispatchAnc = vi.fn(async () => textResult("wrote"));
+      const { host: hAnc } = makeHost({
+        uploadRoots: () => [ws],
+        payloadDir: () => iso,
+        requestApproval: vi.fn(async () => {
+          renameSync(anc, join(ws, "anc-old"));
+          mkdirSync(anc);
+          return { approved: true };
+        }),
+      });
+      const ancRes = await new ToolPipeline(hAnc, { dispatch: dispatchAnc }).execute("s1", "take_screenshot", {
+        filePath: deepTarget,
+      });
+      expect(ancRes.isError).toBe(true);
+      expect(dispatchAnc).not.toHaveBeenCalled();
+    });
   });
 });

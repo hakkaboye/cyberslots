@@ -22,7 +22,10 @@ export interface ToolSaveTargetLike {
   canonicalRealPath: string;
   isolated: boolean;
   exists: boolean;
+  targetDevIno?: string;
   parentDevIno?: string;
+  ancestorPath?: string;
+  ancestorDevIno?: string;
 }
 
 export interface BrowserToolSpec {

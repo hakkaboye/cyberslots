@@ -16,6 +16,7 @@ import {
 } from "./argValidation";
 import { BUDGET } from "./budget";
 import { SOURCE_FILTER_VALUES } from "./consoleSourceKind";
+import { supportsInlineDialogActionSpec } from "./toolSpec";
 import { validateClickButtonArg } from "./inputClickOptions";
 import { validateMockClearArgs, validateMockEnabledArgs, validateMockListArgs, validateMockRouteArgs } from "./mockRouteSpec";
 import { validateHistoryNavArgs, validateNavigatePageArgs, validateNewPageArgs, validateReloadArgs } from "./navArgs";
@@ -79,15 +80,29 @@ export function validateArgs(
   def: { name: string; inputSchema?: Record<string, unknown> },
   args: Record<string, unknown>,
 ): string | undefined {
-  if (
-    args.dialogAction !== undefined &&
-    args.dialogAction !== "accept" &&
-    args.dialogAction !== "dismiss"
-  ) {
-    return L(
-      `${def.name} 的 dialogAction 需为 accept 或 dismiss`,
-      `${def.name} dialogAction must be 'accept' or 'dismiss'`,
-    );
+  if (args.dialogAction !== undefined || args.dialogPromptText !== undefined) {
+    if (!supportsInlineDialogActionSpec(def.name)) {
+      return L(
+        `${def.name} 不支持 dialogAction / dialogPromptText 参数`,
+        `${def.name} does not support dialogAction / dialogPromptText`,
+      );
+    }
+    if (
+      args.dialogAction !== undefined &&
+      args.dialogAction !== "accept" &&
+      args.dialogAction !== "dismiss"
+    ) {
+      return L(
+        `${def.name} 的 dialogAction 需为 accept 或 dismiss`,
+        `${def.name} dialogAction must be 'accept' or 'dismiss'`,
+      );
+    }
+    if (args.dialogPromptText !== undefined && typeof args.dialogPromptText !== "string") {
+      return L(
+        `${def.name} 的 dialogPromptText 需为字符串`,
+        `${def.name} dialogPromptText must be a string`,
+      );
+    }
   }
   if (
     args.pageId !== undefined &&

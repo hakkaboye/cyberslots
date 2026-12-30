@@ -233,22 +233,77 @@ export function evaluatePendingDialogGuard(
     .finalize();
 }
 
+/** 仅对 `ToolSpec` 声明支持内联 `dialogAction` 的工具提取 `dialogOpts`（零旁路防伪造）。 */
+export function extractInlineDialogOpts(
+  toolName: string,
+  args: Record<string, unknown>,
+): { action: "accept" | "dismiss"; promptText?: string } | undefined {
+  if (!supportsInlineDialogActionSpec(toolName)) return undefined;
+  if (args.dialogAction !== "accept" && args.dialogAction !== "dismiss") return undefined;
+  return {
+    action: args.dialogAction,
+    ...(typeof args.dialogPromptText === "string"
+      ? { promptText: args.dialogPromptText }
+      : {}),
+  };
+}
+
 /**
- * 若调用方携带内联 `dialogOpts`（且已通过守卫豁免），在进入动作前先同步摘除并处理已挂起的旧对话框，
- * 避免动作直接打到处于 JS 暂停态的 Chromium 渲染进程上挂死至 30s 超时。
+ * 若调用方携带内联 `dialogOpts`（且已通过守卫豁免），在进入 `sessionPage` / 动作前先摘除并处理已挂起的旧对话框，
+ * 随后等待上一轮 `dialogHeld` 屏障真实收口，并检测是否连续触发第二个未处理对话框。
  */
 export async function resolvePreexistingPendingDialog(
   ref: Pick<PageRef, "pendingDialog">,
-  page: Page,
+  page: Page | undefined,
   dialogOpts: { action: "accept" | "dismiss"; promptText?: string } | undefined,
-): Promise<void> {
-  if (!dialogOpts) return;
+  awaitSettle?: () => Promise<void> | undefined,
+): Promise<PageToolResult | undefined> {
+  if (!dialogOpts) return undefined;
   const pending = ref.pendingDialog;
-  if (!pending || pending.page !== page) return;
+  if (!pending) return undefined;
+  if (page && pending.page !== page) return undefined;
+  const targetPage = pending.page;
   ref.pendingDialog = undefined;
-  if (dialogOpts.action === "accept") {
-    await pending.dialog.accept(dialogOpts.promptText).catch(() => undefined);
-  } else {
-    await pending.dialog.dismiss().catch(() => undefined);
+  try {
+    if (dialogOpts.action === "accept") {
+      await pending.dialog.accept(dialogOpts.promptText);
+    } else {
+      await pending.dialog.dismiss();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const alreadyGone = /already handled|no dialog is showing/i.test(msg);
+    if (!alreadyGone && !targetPage.isClosed() && !ref.pendingDialog) {
+      ref.pendingDialog = pending;
+    }
+    return BrowserToolResponse.error({
+      errorCode: "PENDING_DIALOG",
+      category: "runtime",
+      recoverable: true,
+      error: L(
+        `处理已挂起对话框失败（dialog:${pending.type}）：${msg}`,
+        `Failed to resolve preexisting dialog (dialog:${pending.type}): ${msg}`,
+      ),
+      extra: { dialogType: pending.type },
+    })
+      .skipEnvProbe()
+      .finalize();
   }
+  await awaitSettle?.();
+  const chained = (ref as { pendingDialog?: PageRef["pendingDialog"] }).pendingDialog;
+  if (chained && chained.page === targetPage) {
+    return BrowserToolResponse.error({
+      errorCode: "PENDING_DIALOG",
+      category: "runtime",
+      recoverable: true,
+      error: L(
+        `处理上一个对话框后立即弹出了新的连续对话框（dialog:${chained.type}），页面仍处于暂停态；请先调用 handle_dialog 处理`,
+        `A chained JavaScript dialog (dialog:${chained.type}) appeared immediately after resolving the previous dialog; call handle_dialog first`,
+      ),
+      extra: { dialogType: chained.type, chained: true },
+    })
+      .skipEnvProbe()
+      .finalize();
+  }
+  return undefined;
 }

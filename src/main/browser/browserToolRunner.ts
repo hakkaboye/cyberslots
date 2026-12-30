@@ -58,6 +58,7 @@ import {
 import { errorEnvelopeResult } from "./errorEnvelope";
 import {
   evaluatePendingDialogGuard,
+  extractInlineDialogOpts,
   resolvePreexistingPendingDialog,
 } from "./toolResponse";
 import { createMockBodyPathReader, runMockTool } from "./mockTools";
@@ -563,6 +564,7 @@ async function runBrowserToolBodyDispatch(
       saveTarget,
       execution.saveAdmitDeps,
       execution.saveIsolatedRoot,
+      signal,
     );
   }
   if (def.name === "code_coverage" && args.action === "stop") {
@@ -606,6 +608,20 @@ async function runBrowserToolBodyDispatch(
         pageId: covPage ? h.ledger.idOf(covPage) : undefined,
       },
     );
+  }
+  const dialogOpts: InlineDialogOptions | undefined = extractInlineDialogOpts(def.name, args);
+  if (dialogOpts && ref.pendingDialog) {
+    const pendingPageId = h.ledger.idOf(ref.pendingDialog.page);
+    const reqPageId = typeof args.pageId === "string" ? args.pageId.trim() : "";
+    if (!reqPageId || !pendingPageId || pendingPageId === reqPageId) {
+      const preDialogErr = await resolvePreexistingPendingDialog(
+        ref,
+        ref.pendingDialog.page,
+        dialogOpts,
+        () => h.awaitDialogSettle?.(sessionId),
+      );
+      if (preDialogErr) return preDialogErr;
+    }
   }
   const page = await h.sessionPage(sessionId, ref, { toolName: def.name, args });
   if (stale()) return staleSessionResult();
@@ -655,16 +671,13 @@ async function runBrowserToolBodyDispatch(
 
   await annotateRecordingAndRemote(h, sessionId, ref, page, def.name, args);
   const timeout = TOOL_TIMEOUT_MS;
-  const dialogOpts: InlineDialogOptions | undefined =
-    args.dialogAction === "accept" || args.dialogAction === "dismiss"
-      ? {
-          action: args.dialogAction,
-          ...(typeof args.dialogPromptText === "string"
-            ? { promptText: args.dialogPromptText }
-            : {}),
-        }
-      : undefined;
-  await resolvePreexistingPendingDialog(ref, page, dialogOpts);
+  const postDialogErr = await resolvePreexistingPendingDialog(
+    ref,
+    page,
+    dialogOpts,
+    () => h.awaitDialogSettle?.(sessionId),
+  );
+  if (postDialogErr) return postDialogErr;
 
   switch (def.name) {
     case "navigate_page":

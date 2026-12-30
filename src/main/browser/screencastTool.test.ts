@@ -553,5 +553,52 @@ describe("screencast_start / screencast_stop 生命周期与导出", () => {
     ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
     await expect(runScreencastStop("s1", ref, { format: "frames" }, framesDir)).rejects.toThrow();
     expect(readFileSync(existingFrame, "utf8")).toBe("KEEP_ORIGINAL_FRAME");
+
+    // 3) screencast_start 单文件审批不可在 screencast_stop 提权为 frames 目录导出
+    const singleFile = join(dir, "clip.html");
+    await runScreencastStart(
+      makeHost(),
+      "s1",
+      ref,
+      page,
+      { format: "html" },
+      singleFile,
+      { canonicalRealPath: singleFile, isolated: false, exists: false },
+      { roots: [dir], allowDirectory: false, requireDirectory: false },
+    );
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    const escalatedRes = await runScreencastStop("s1", ref, { format: "frames" });
+    expect(escalatedRes.isError).toBe(true);
+    expect((escalatedRes.content[0] as { text: string }).text).toContain("frames");
+
+    // 4) 隔离目录下既有文件经逐次审批（exists:true）可正常覆写；既有 frames 目录仍绝不覆写既有帧文件
+    const isoExisting = join(dir, "existing-iso.html");
+    writeFileSync(isoExisting, "OLD_ISO_HTML", "utf8");
+    await runScreencastStart(makeHost(), "s1", ref, page, { format: "html" });
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    const isoOverwriteSnap = {
+      canonicalRealPath: isoExisting,
+      isolated: true,
+      exists: true,
+    };
+    const isoOk = await runScreencastStop("s1", ref, { format: "html" }, isoExisting, dir, undefined, isoOverwriteSnap);
+    expect(isoOk.isError).toBeUndefined();
+    expect(readFileSync(isoExisting, "utf8")).not.toBe("OLD_ISO_HTML");
+
+    // 5) 即使 frames 目录本身经审批（exists:true），单帧 frame-0001.jpg 仍强制 allowOverwrite:false 拒覆写
+    await runScreencastStart(makeHost(), "s1", ref, page, { format: "frames" });
+    ref.recording!.frames.push({ data: ONE_BY_ONE_JPEG, ts: Date.now(), width: 100, height: 100 });
+    await expect(
+      runScreencastStop(
+        "s1",
+        ref,
+        { format: "frames" },
+        framesDir,
+        dir,
+        undefined,
+        { canonicalRealPath: framesDir, isolated: false, exists: true },
+      ),
+    ).rejects.toThrow();
+    expect(readFileSync(existingFrame, "utf8")).toBe("KEEP_ORIGINAL_FRAME");
   });
 });

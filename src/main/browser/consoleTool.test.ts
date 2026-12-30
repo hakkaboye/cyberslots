@@ -16,7 +16,7 @@ vi.mock("../log/logger", () => ({
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { FakePage } from "./__fixtures__/fakePage";
 import type { PageRef } from "./pageRef";
-import { readRecentConsoleSummary, runClearConsoleTool, runConsoleErrorsTool, runConsoleTool, type ConsoleToolHost } from "./consoleTool";
+import { readRecentConsoleSummary, runClearConsoleTool, runConsoleErrorsTool, runConsoleTool, sampleBrowserDiagnostics, type ConsoleToolHost } from "./consoleTool";
 
 function baseSnapshot(): Record<string, unknown> {
   return {
@@ -392,5 +392,30 @@ describe("console 默认窗口与文档隔离", () => {
     });
     const summary = await readRecentConsoleSummary(host, "s1", ref, page);
     expect(summary?.map((entry) => entry.text)).toEqual(["current document"]);
+  });
+
+  it("sampleBrowserDiagnostics 先过滤 level=error 再按 limit 切片，不被尾部 info 日志冲掉", async () => {
+    const { page, ref } = pageAndRef();
+    const { host } = makeHost({
+      snapshot: async () => ({
+        url: "https://a.example/",
+        title: "t",
+        navigationId: 1,
+        console: [
+          { id: 1, level: "error", text: "real error 1", ts: 1, navigationId: 1 },
+          { id: 2, level: "error", text: "real error 2", ts: 2, navigationId: 1 },
+          ...Array.from({ length: 10 }, (_, idx) => ({
+            id: 3 + idx,
+            level: "info" as const,
+            text: `noise-${idx}`,
+            ts: 3 + idx,
+            navigationId: 1,
+          })),
+        ],
+        consoleErrors: [],
+      }),
+    });
+    const diag = await sampleBrowserDiagnostics(host, "s1", ref, page, 3);
+    expect(diag?.recentConsoleErrors?.map((entry) => entry.text)).toEqual(["real error 1", "real error 2"]);
   });
 });

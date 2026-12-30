@@ -13,6 +13,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -253,5 +254,54 @@ describe("ArtifactBroker — 唯一写盘网关安全不变式", () => {
     writeFileSync(noExt, "v0", "utf8");
     const nextPath = await uniqueNonCollidingPath(noExt);
     expect(nextPath).toBe(join(ws, "output-1"));
+  });
+
+  it("Round-2 安全回归：既有文件 A→B 替换漂移、不存在子目录的祖先目录替换、流 commit 异常清理与 EEXIST 归类", async () => {
+    const ws = mkdtempSync(join(tmpdir(), "cs-broker-r2-ws-"));
+    const iso = mkdtempSync(join(tmpdir(), "cs-broker-r2-iso-"));
+    tempDirs.push(ws, iso);
+
+    // 1) 审批覆写既有文件 A，落盘前 A 被 unlink 并创建新文件 B（不同 ino）→ 必须抛出 ArtifactDriftError 拒写
+    const targetA = join(ws, "report.txt");
+    writeFileSync(targetA, "ORIGINAL_A", "utf8");
+    const snapA = await buildSaveTarget(targetA, iso);
+    expect(snapA.exists).toBe(true);
+    expect(snapA.targetDevIno).toBeTruthy();
+
+    const swappedSource = join(ws, "report-b.txt");
+    writeFileSync(swappedSource, "SWAPPED_B", "utf8");
+    renameSync(swappedSource, targetA);
+    await expect(
+      writeAtomic(targetA, Buffer.from("OVERWRITE", "utf8"), { saveTarget: snapA }),
+    ).rejects.toThrow(ArtifactDriftError);
+    expect(readFileSync(targetA, "utf8")).toBe("SWAPPED_B");
+
+    // 2) 不存在的多级子目录，记录最近现存祖先目录（ws/nested）的 ancestorDevIno；若祖先被替换 → ArtifactDriftError
+    const nested = join(ws, "nested");
+    mkdirSync(nested);
+    const deepFile = join(nested, "a", "b", "out.txt");
+    const snapDeep = await buildSaveTarget(deepFile, iso);
+    expect(snapDeep.parentDevIno).toBeUndefined();
+    expect(snapDeep.ancestorPath).toBe(nested);
+    expect(snapDeep.ancestorDevIno).toBeTruthy();
+
+    renameSync(nested, join(ws, "nested-old"));
+    mkdirSync(nested);
+    await expect(
+      writeAtomic(deepFile, Buffer.from("DATA", "utf8"), { saveTarget: snapDeep }),
+    ).rejects.toThrow(ArtifactDriftError);
+    expect(existsSync(deepFile)).toBe(false);
+
+    // 3) 非覆写发布撞到并发创建的既有文件 → EEXIST 归类为 ArtifactSecurityError / ArtifactDriftError
+    const raceOut = join(ws, "race-eexist.txt");
+    const h = await createSafeWriteStream(raceOut, { allowOverwrite: false });
+    h.stream.write("hello");
+    await new Promise<void>((res) => h.stream.end(res));
+    writeFileSync(raceOut, "CONCURRENT_WINNER", "utf8");
+    await expect(h.commit()).rejects.toThrow(ArtifactSecurityError);
+    expect(readFileSync(raceOut, "utf8")).toBe("CONCURRENT_WINNER");
+    expect(existsSync(h.tmpPath)).toBe(false);
+    // 失败后的句柄再次 commit 必须抛出，不可静默成功
+    await expect(h.commit()).rejects.toThrow();
   });
 });

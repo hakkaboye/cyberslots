@@ -9,22 +9,59 @@ import type { SaveTargetLike } from "../infra/approvalGate";
 import { realpathResolved } from "../fs/guard";
 import { isPathWithin } from "../util/pathFlavor";
 
-async function pathExistsAsync(targetPath: string): Promise<boolean> {
+async function targetIdentityAsync(
+  targetPath: string,
+): Promise<{ exists: boolean; targetDevIno?: string }> {
   try {
-    await lstat(targetPath);
-    return true;
+    const st = await lstat(targetPath);
+    return { exists: true, targetDevIno: `${st.dev}:${st.ino}:${st.ctimeMs}:${st.size}` };
   } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code !== "ENOENT";
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return { exists: false };
+    }
+    return { exists: true };
   }
 }
 
-async function parentDevInoOf(targetPath: string): Promise<string | undefined> {
+async function dirDevInoAsync(dirPath: string): Promise<string | undefined> {
   try {
-    const st = await lstat(dirname(targetPath));
+    const st = await lstat(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return undefined;
     return `${st.dev}:${st.ino}`;
   } catch {
     return undefined;
   }
+}
+
+async function nearestExistingAncestorAsync(targetPath: string): Promise<{
+  parentDevIno?: string;
+  ancestorPath?: string;
+  ancestorDevIno?: string;
+}> {
+  const immediateParent = dirname(targetPath);
+  const immediateDevIno = await dirDevInoAsync(immediateParent);
+  if (immediateDevIno) {
+    return {
+      parentDevIno: immediateDevIno,
+      ancestorPath: immediateParent,
+      ancestorDevIno: immediateDevIno,
+    };
+  }
+  let cur = dirname(immediateParent);
+  while (cur) {
+    const devIno = await dirDevInoAsync(cur);
+    if (devIno) {
+      return {
+        parentDevIno: undefined,
+        ancestorPath: cur,
+        ancestorDevIno: devIno,
+      };
+    }
+    const next = dirname(cur);
+    if (next === cur) break;
+    cur = next;
+  }
+  return {};
 }
 
 /** 基于已准入的规范化路径与会话隔离载荷目录构造 `SaveTargetLike` 快照。 */
@@ -41,27 +78,33 @@ export async function buildSaveTarget(
       isolated = false;
     }
   }
-  const [exists, parentDevIno] = await Promise.all([
-    pathExistsAsync(canonicalRealPath),
-    parentDevInoOf(canonicalRealPath),
+  const [target, ancestor] = await Promise.all([
+    targetIdentityAsync(canonicalRealPath),
+    nearestExistingAncestorAsync(canonicalRealPath),
   ]);
   return {
     canonicalRealPath,
     isolated,
-    exists,
-    parentDevIno,
+    exists: target.exists,
+    ...(target.targetDevIno ? { targetDevIno: target.targetDevIno } : {}),
+    ...(ancestor.parentDevIno ? { parentDevIno: ancestor.parentDevIno } : {}),
+    ...(ancestor.ancestorPath ? { ancestorPath: ancestor.ancestorPath } : {}),
+    ...(ancestor.ancestorDevIno ? { ancestorDevIno: ancestor.ancestorDevIno } : {}),
   };
 }
 
-/** 锁内二次复核：重验目标文件当前是否存在与父目录身份，防止审批至执行间隙出现覆写漂移。 */
+/** 锁内二次复核：重验目标文件存在性与身份、父目录及最近现存祖先目录身份，防止审批至执行间隙漂移或 A→B 替换。 */
 export async function refreshSaveTarget(prev: SaveTargetLike): Promise<SaveTargetLike> {
-  const [exists, parentDevIno] = await Promise.all([
-    pathExistsAsync(prev.canonicalRealPath),
-    parentDevInoOf(prev.canonicalRealPath),
+  const [target, parentDevIno, ancestorDevIno] = await Promise.all([
+    targetIdentityAsync(prev.canonicalRealPath),
+    dirDevInoAsync(dirname(prev.canonicalRealPath)),
+    prev.ancestorPath ? dirDevInoAsync(prev.ancestorPath) : Promise.resolve(undefined),
   ]);
   return {
     ...prev,
-    exists,
+    exists: target.exists,
+    targetDevIno: target.targetDevIno,
     parentDevIno,
+    ...(prev.ancestorPath ? { ancestorPath: prev.ancestorPath, ancestorDevIno } : {}),
   };
 }

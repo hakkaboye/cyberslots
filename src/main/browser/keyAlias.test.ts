@@ -31,6 +31,10 @@ describe("keyAlias — press_key 键别名、多键序列与前置校验", () =>
     expect(normalizeKeyChord("ctrl+numpad0")).toBe("Control+Numpad0");
     expect(normalizeKeyChord("Control++")).toBe("Control++");
     expect(normalizeKeyChord("f12")).toBe("F12");
+    expect(normalizeKeyChord("ControlLeft+a")).toBe("ControlLeft+a");
+    expect(normalizeKeyChord("ShiftRight+Tab")).toBe("ShiftRight+Tab");
+    expect(normalizeKeyChord("AltLeft+Enter")).toBe("AltLeft+Enter");
+    expect(normalizeKeyChord("MetaRight+k")).toBe("MetaRight+k");
   });
 
   it("支持多键序列与字面空格，前置拒绝非法键名并产出 UNSUPPORTED_KEY_NAME", () => {

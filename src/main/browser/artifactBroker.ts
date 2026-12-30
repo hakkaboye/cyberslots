@@ -355,9 +355,29 @@ async function verifySaveTargetDrift(
   targetPath: string,
   saveTarget: SaveTargetLike | undefined,
 ): Promise<boolean> {
-  const existsNow = await assertTargetRegularOrAbsent(targetPath);
-  if (!saveTarget) return existsNow;
-  if (!saveTarget.exists && existsNow) {
+  const isRegularFile = await assertTargetRegularOrAbsent(targetPath);
+  if (!saveTarget) return isRegularFile;
+  if (saveTarget.exists) {
+    if (!isRegularFile) {
+      throw new ArtifactDriftError(
+        L(
+          "已审批覆写的目标文件在审批后被删除，拒绝继续写入；请重新核对并审批",
+          "Approved target file was deleted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
+    if (saveTarget.targetDevIno) {
+      const targetSt = await lstat(targetPath);
+      if (`${targetSt.dev}:${targetSt.ino}:${targetSt.ctimeMs}:${targetSt.size}` !== saveTarget.targetDevIno) {
+        throw new ArtifactDriftError(
+          L(
+            "目标文件在审批后被替换为其他文件，拒绝覆写；请重新核对并审批",
+            "Target file was replaced after approval; refusing overwrite — please re-verify and approve",
+          ),
+        );
+      }
+    }
+  } else if (isRegularFile) {
     throw new ArtifactDriftError(
       L(
         "目标文件在审批后已存在，拒绝静默覆写；请重新核对并审批",
@@ -365,31 +385,36 @@ async function verifySaveTargetDrift(
       ),
     );
   }
-  if (saveTarget.parentDevIno) {
+  const verifyDirIdentity = async (dirPath: string, expectedDevIno: string, labelZh: string, labelEn: string): Promise<void> => {
     try {
-      const parentSt = await lstat(dirname(targetPath));
-      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+      const st = await lstat(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
         throw new ArtifactDriftError(
-          L("目标父目录已变为符号链接或非目录，拒绝写入", "Target parent directory became a symlink or non-directory"),
+          L(`${labelZh}已变为符号链接或非目录，拒绝写入`, `${labelEn} became a symlink or non-directory`),
         );
       }
-      const liveDevIno = `${parentSt.dev}:${parentSt.ino}`;
-      if (liveDevIno !== saveTarget.parentDevIno) {
+      if (`${st.dev}:${st.ino}` !== expectedDevIno) {
         throw new ArtifactDriftError(
-          L("目标父目录在审批后发生变化，拒绝写入；请重新核对并审批", "Target parent directory changed after approval; refusing write"),
+          L(`${labelZh}在审批后发生变化，拒绝写入；请重新核对并审批`, `${labelEn} changed after approval; refusing write`),
         );
       }
     } catch (err) {
       if (err instanceof ArtifactDriftError) throw err;
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new ArtifactDriftError(
-          L("目标父目录在审批后已被删除，拒绝写入；请重新核对并审批", "Target parent directory was deleted after approval; refusing write"),
+          L(`${labelZh}在审批后已被删除，拒绝写入；请重新核对并审批`, `${labelEn} was deleted after approval; refusing write`),
         );
       }
       throw err;
     }
+  };
+  if (saveTarget.parentDevIno) {
+    await verifyDirIdentity(dirname(targetPath), saveTarget.parentDevIno, "目标父目录", "Target parent directory");
   }
-  return existsNow;
+  if (saveTarget.ancestorPath && saveTarget.ancestorDevIno) {
+    await verifyDirIdentity(saveTarget.ancestorPath, saveTarget.ancestorDevIno, "目标祖先目录", "Target ancestor directory");
+  }
+  return isRegularFile;
 }
 
 /** 确保会话隔离目录存在且为非 symlink 的 0o700 目录（纯异步）。 */
@@ -470,61 +495,98 @@ export async function ensureOutputDirectory(
   targetDir: string,
   opts?: { isolated?: boolean; admitDeps?: SavePathDeps; saveTarget?: SaveTargetLike; isolatedRoot?: string },
 ): Promise<string> {
+  let effectiveDir = targetDir;
   if (opts?.admitDeps) {
     const v = await admitSavePathAsync(targetDir, { ...opts.admitDeps, allowDirectory: true, requireDirectory: true });
     if (!v.ok) throw new ArtifactSecurityError(saveDeniedText(v.reason));
+    if (opts.saveTarget && v.realPath !== opts.saveTarget.canonicalRealPath) {
+      throw new ArtifactDriftError(
+        L(
+          "目标目录真实路径在审批后发生漂移，拒绝写入；请重新核对并审批",
+          "Target directory real path drifted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
+    effectiveDir = v.realPath;
   }
-  if (opts?.saveTarget?.parentDevIno) {
+  const checkDirDrift = async (dirPath: string, expectedDevIno: string, labelZh: string, labelEn: string): Promise<void> => {
     try {
-      const parentSt = await lstat(dirname(targetDir));
-      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) {
+      const dirSt = await lstat(dirPath);
+      if (dirSt.isSymbolicLink() || !dirSt.isDirectory()) {
         throw new ArtifactDriftError(
-          L("目标父目录已变为符号链接或非目录，拒绝写入", "Target parent directory became a symlink or non-directory"),
+          L(`${labelZh}已变为符号链接或非目录，拒绝写入`, `${labelEn} became a symlink or non-directory`),
         );
       }
-      if (`${parentSt.dev}:${parentSt.ino}` !== opts.saveTarget.parentDevIno) {
+      if (`${dirSt.dev}:${dirSt.ino}` !== expectedDevIno) {
         throw new ArtifactDriftError(
-          L("目标父目录在审批后发生变化，拒绝写入；请重新核对并审批", "Target parent directory changed after approval; refusing write"),
+          L(`${labelZh}在审批后发生变化，拒绝写入；请重新核对并审批`, `${labelEn} changed after approval; refusing write`),
         );
       }
     } catch (err) {
       if (err instanceof ArtifactDriftError) throw err;
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
         throw new ArtifactDriftError(
-          L("目标父目录在审批后已被删除，拒绝写入；请重新核对并审批", "Target parent directory was deleted after approval; refusing write"),
+          L(`${labelZh}在审批后已被删除，拒绝写入；请重新核对并审批`, `${labelEn} was deleted after approval; refusing write`),
         );
       }
       throw err;
     }
+  };
+  if (opts?.saveTarget?.parentDevIno) {
+    await checkDirDrift(dirname(effectiveDir), opts.saveTarget.parentDevIno, "目标父目录", "Target parent directory");
+  }
+  if (opts?.saveTarget?.ancestorPath && opts?.saveTarget?.ancestorDevIno) {
+    await checkDirDrift(opts.saveTarget.ancestorPath, opts.saveTarget.ancestorDevIno, "目标祖先目录", "Target ancestor directory");
   }
   try {
-    const st = await lstat(targetDir);
+    const st = await lstat(effectiveDir);
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw new ArtifactSecurityError(
         L("目标目录存在符号链接或非目录，拒绝写入", "Target directory is a symlink or non-directory"),
       );
     }
-    if (opts?.saveTarget && !opts.saveTarget.exists) {
-      throw new ArtifactDriftError(
-        L(
-          "目标目录在审批后已存在，拒绝静默写入；请重新核对并审批",
-          "Target directory appeared after approval; refusing silent write — please re-verify and approve",
-        ),
-      );
+    if (opts?.saveTarget) {
+      if (!opts.saveTarget.exists) {
+        throw new ArtifactDriftError(
+          L(
+            "目标目录在审批后已存在，拒绝静默写入；请重新核对并审批",
+            "Target directory appeared after approval; refusing silent write — please re-verify and approve",
+          ),
+        );
+      }
+      if (
+        opts.saveTarget.targetDevIno &&
+        `${st.dev}:${st.ino}:${st.ctimeMs}:${st.size}` !== opts.saveTarget.targetDevIno
+      ) {
+        throw new ArtifactDriftError(
+          L(
+            "目标目录在审批后被替换为其他目录，拒绝写入；请重新核对并审批",
+            "Target directory was replaced after approval; refusing write — please re-verify and approve",
+          ),
+        );
+      }
     }
   } catch (err) {
     if (err instanceof ArtifactDriftError || err instanceof ArtifactSecurityError) throw err;
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-    await mkdir(targetDir, { recursive: true, ...(opts?.isolated ? { mode: 0o700 } : {}) });
+    if (opts?.saveTarget?.exists) {
+      throw new ArtifactDriftError(
+        L(
+          "已审批的目标目录在审批后被删除，拒绝继续写入；请重新核对并审批",
+          "Approved target directory was deleted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
+    await mkdir(effectiveDir, { recursive: true, ...(opts?.isolated ? { mode: 0o700 } : {}) });
   }
   if (opts?.isolated) {
     try {
-      await chmod(targetDir, 0o700);
+      await chmod(effectiveDir, 0o700);
     } catch {
       /* ignore */
     }
   }
-  const realDir = await realpath(targetDir);
+  const realDir = await realpath(effectiveDir);
   if (opts?.isolated && opts?.isolatedRoot) {
     const realIso = realpathResolved(opts.isolatedRoot);
     if (!isPathWithin(realDir, realIso)) {
@@ -568,22 +630,23 @@ async function ensureParentDirForTarget(
   return realDir;
 }
 
-async function waitStreamClosed(stream: WriteStream, timeoutMs = 1_000): Promise<void> {
-  if (stream.closed) return;
-  await Promise.race([
-    new Promise<void>((resolveWait) => {
-      const done = (): void => {
-        stream.off("close", done);
-        resolveWait();
-      };
-      stream.once("close", done);
-      if (stream.closed) {
-        stream.off("close", done);
-        resolveWait();
-      }
-    }),
-    sleep(timeoutMs),
-  ]);
+async function waitStreamClosed(stream: WriteStream, timeoutMs = 1_000): Promise<boolean> {
+  if (stream.closed) return true;
+  return await new Promise<boolean>((resolveWait) => {
+    let settled = false;
+    const finish = (closed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.off("close", onClose);
+      resolveWait(closed);
+    };
+    const onClose = (): void => finish(true);
+    const timer = setTimeout(() => finish(stream.closed), timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    stream.once("close", onClose);
+    if (stream.closed) finish(true);
+  });
 }
 
 async function publishTempFile(
@@ -623,7 +686,18 @@ async function publishTempFile(
   await verifySaveTargetDrift(targetPath, opts.saveTarget);
   if (!opts.allowOverwrite) {
     // 非覆写模式严格用 hard-link 原子发布：并发创建或 symlink 必抛 EEXIST，绝不静默覆盖。
-    await retryFsOp(() => link(tmpPath, targetPath));
+    try {
+      await retryFsOp(() => link(tmpPath, targetPath));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        const msg = L(
+          "目标文件在原子发布瞬间已存在，拒绝静默覆写",
+          "Target file already existed at atomic publish time; refusing silent overwrite",
+        );
+        throw opts.saveTarget ? new ArtifactDriftError(msg) : new ArtifactSecurityError(msg);
+      }
+      throw err;
+    }
     await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
     return;
   }
@@ -643,6 +717,14 @@ export async function writeAtomic(
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
     if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
+    if (opts.saveTarget && verdict.realPath !== opts.saveTarget.canonicalRealPath) {
+      throw new ArtifactDriftError(
+        L(
+          "目标路径真实位置在审批后发生漂移，拒绝写入；请重新核对并审批",
+          "Target real path drifted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
     effectivePath = verdict.realPath;
   }
 
@@ -723,6 +805,14 @@ export async function createSafeWriteStream(
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
     if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
+    if (opts.saveTarget && verdict.realPath !== opts.saveTarget.canonicalRealPath) {
+      throw new ArtifactDriftError(
+        L(
+          "目标路径真实位置在审批后发生漂移，拒绝写入；请重新核对并审批",
+          "Target real path drifted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
     effectivePath = verdict.realPath;
   }
 
@@ -745,6 +835,8 @@ export async function createSafeWriteStream(
 
   let fh: Awaited<ReturnType<typeof open>> | undefined;
   let stream: WriteStream;
+  let createdDev: number;
+  let createdIno: number;
   try {
     fh = await open(tmpPath, openFlags, 0o600);
     const [tmpLst, tmpFst, tmpReal] = await Promise.all([
@@ -764,6 +856,8 @@ export async function createSafeWriteStream(
         L("临时流文件安全校验失败，拒绝写入", "Temp stream file safety check failed; write rejected"),
       );
     }
+    createdDev = tmpFst.dev;
+    createdIno = tmpFst.ino;
     try {
       await fh.chmod(0o600);
     } catch {
@@ -783,16 +877,31 @@ export async function createSafeWriteStream(
     throw err;
   }
 
-  let finished = false;
+  let state: "open" | "committing" | "committed" | "aborted" | "failed" = "open";
   return {
     stream,
     tmpPath,
     targetPath: effectivePath,
     async commit(): Promise<void> {
-      if (finished) return;
-      finished = true;
+      if (state === "committed") return;
+      if (state !== "open") {
+        throw new Error(L("写入流句柄已中止或失败，不可提交", "Write stream handle already aborted or failed"));
+      }
+      state = "committing";
       try {
-        await waitStreamClosed(stream, 2_000);
+        const closed = await waitStreamClosed(stream, 2_000);
+        if (!closed || stream.errored) {
+          try {
+            if (!stream.destroyed && !stream.closed) stream.destroy();
+          } catch {
+            /* ignore */
+          }
+          await waitStreamClosed(stream, 500);
+          throw (
+            stream.errored ??
+            new Error(L("写入流未能在时限内关闭，取消原子发布", "Write stream did not close in time; publish aborted"))
+          );
+        }
         if (opts?.admitDeps) {
           const verdict = await admitSavePathAsync(effectivePath, opts.admitDeps);
           if (!verdict.ok) {
@@ -807,15 +916,16 @@ export async function createSafeWriteStream(
             );
           }
         }
-        try {
-          await chmod(tmpPath, 0o600);
-        } catch {
-          /* best-effort POSIX 0600 */
-        }
         const [tmpLst, tmpReal] = await Promise.all([lstat(tmpPath), realpath(tmpPath)]);
-        if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || !isPathWithin(tmpReal, realDir)) {
+        if (
+          tmpLst.isSymbolicLink() ||
+          !tmpLst.isFile() ||
+          tmpLst.dev !== createdDev ||
+          tmpLst.ino !== createdIno ||
+          !isPathWithin(tmpReal, realDir)
+        ) {
           throw new ArtifactSecurityError(
-            L("临时流文件安全校验失败", "Temp stream file safety check failed"),
+            L("临时流文件身份校验失败，拒绝发布", "Temp stream file identity check failed"),
           );
         }
         await publishTempFile(tmpPath, effectivePath, {
@@ -825,14 +935,16 @@ export async function createSafeWriteStream(
           admitDeps: opts?.admitDeps,
           isolatedRoot: opts?.isolatedRoot,
         });
+        state = "committed";
       } catch (err) {
+        state = "failed";
         await retryFsOp(() => rm(tmpPath, { force: true })).catch(() => undefined);
         throw err;
       }
     },
     async abort(): Promise<void> {
-      if (finished) return;
-      finished = true;
+      if (state === "committed" || state === "aborted") return;
+      state = "aborted";
       try {
         if (!stream.destroyed && !stream.closed) stream.destroy();
       } catch {
@@ -1111,6 +1223,14 @@ export async function allocateSameDirTempFile(
   if (opts?.admitDeps) {
     const verdict = await admitSavePathAsync(targetPath, opts.admitDeps);
     if (!verdict.ok) throw new ArtifactSecurityError(saveDeniedText(verdict.reason));
+    if (opts.saveTarget && verdict.realPath !== opts.saveTarget.canonicalRealPath) {
+      throw new ArtifactDriftError(
+        L(
+          "目标路径真实位置在审批后发生漂移，拒绝写入；请重新核对并审批",
+          "Target real path drifted after approval; refusing write — please re-verify and approve",
+        ),
+      );
+    }
     effectivePath = verdict.realPath;
   }
   await verifySaveTargetDrift(effectivePath, opts?.saveTarget);

@@ -2661,6 +2661,14 @@ export class BrowserService {
     return "held";
   }
 
+  private markHandledDialog(dialog: Dialog): void {
+    this.handledDialogs.add(dialog);
+  }
+
+  private awaitDialogSettle(sessionId: string): Promise<void> {
+    return this.sessionGate.awaitSessionSettled(sessionId);
+  }
+
   private handleActionDialog(
     ref: PageRef,
     targetPage: Page,

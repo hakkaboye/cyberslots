@@ -7,7 +7,7 @@
  * 只 import policy 常量、pageIdentity 账本、pageRef 页面桶类型与 hostTypes 接口。
  */
 
-import type { BrowserContext, CDPSession, Page } from "playwright-core";
+import type { BrowserContext, CDPSession, Dialog, Page } from "playwright-core";
 
 import { truncate } from "@shared/text";
 import { redactUrlForTool } from "../util/urlRedact";
@@ -45,6 +45,7 @@ import {
 } from "./hostTypes";
 import { withNavEnhancements } from "./frameTools";
 import { dismissPendingDialog } from "./inputTools";
+import { extractInlineDialogOpts, resolvePreexistingPendingDialog } from "./toolResponse";
 import { isMockRuleActiveOnCurrentPage } from "./mockSafety";
 import { clearSnapshotCaches, setPinnedPageViewport } from "./pageRuntime";
 import type { PageRef } from "./pageRef";
@@ -116,6 +117,8 @@ export interface PageToolHost {
   pageActionPending(page: Page, exceptSessionId?: string): boolean;
   refreshPageInfo(ref: PageRef, page: Page): Promise<void>;
   dropPageCdp(ref: PageRef): void;
+  markHandledDialog?(dialog: Dialog): void;
+  awaitDialogSettle?(sessionId: string): Promise<void>;
   applyBuiltinBackgroundViewport(
     sessionId: string,
     ref: PageRef,
@@ -1167,7 +1170,7 @@ export async function runClosePage(
   if ("error" in resolved) return textResult(resolved.error, true);
   const { rec, page } = resolved;
   if (rec.origin === "builtin")
-    return closeBuiltinPage(host, sessionId, ref, rec, page, guard);
+    return closeBuiltinPage(host, sessionId, ref, rec, page, args, guard);
   if (sessionBrowserPages(host, sessionId).length <= 1) {
     return textResult(
       L("本会话最后一页不能关闭（可先 new_page 再关闭）", "Cannot close the last page of this session (call new_page first)"),
@@ -1195,20 +1198,33 @@ export async function runClosePage(
     );
   }
   if (!guard.alive(ref)) return staleResult();
-  try {
+  const closeDialogOpts = extractInlineDialogOpts("close_page", args);
+  if (closeDialogOpts) {
+    const preErr = await resolvePreexistingPendingDialog(ref, page, closeDialogOpts, () =>
+      host.awaitDialogSettle?.(sessionId),
+    );
+    if (preErr) return preErr;
+  } else {
     await dismissPendingDialog(ref, page);
-    if (args.dialogAction === "accept" || args.dialogAction === "dismiss") {
-      const dialogAction = args.dialogAction;
-      const promptText =
-        typeof args.dialogPromptText === "string" ? args.dialogPromptText : undefined;
+  }
+  try {
+    if (closeDialogOpts) {
       let handled = false;
-      const onUnload = (d: import("playwright-core").Dialog): void => {
+      const onUnload = (d: Dialog): void => {
         if (handled) return;
         handled = true;
-        if (dialogAction === "accept") void d.accept(promptText).catch(() => undefined);
-        else void d.dismiss().catch(() => undefined);
+        host.markHandledDialog?.(d);
+        if (ref.pendingDialog?.dialog === d) ref.pendingDialog = undefined;
+        if (closeDialogOpts.action === "accept") {
+          void d.accept(closeDialogOpts.promptText).catch(() => undefined);
+        } else {
+          void d.dismiss().catch(() => undefined);
+        }
       };
-      page.once("dialog", onUnload);
+      const prependOnce = (page as { prependOnceListener?: (ev: "dialog", fn: (d: Dialog) => void) => void })
+        .prependOnceListener;
+      if (typeof prependOnce === "function") prependOnce.call(page, "dialog", onUnload);
+      else page.once("dialog", onUnload);
       try {
         await page.close({ runBeforeUnload: true } as Parameters<Page["close"]>[0]);
       } finally {
@@ -1224,6 +1240,20 @@ export async function runClosePage(
         `Failed to close tab: ${err instanceof Error ? err.message : String(err)}`,
       ),
       true,
+    );
+  }
+  if (!page.isClosed()) {
+    return textResult(
+      JSON.stringify({
+        pageId: rec.id,
+        closed: false,
+        reason: "beforeunload-dismissed",
+        title,
+        message: L(
+          `标签页 pageId=${rec.id}（${title}）因 beforeunload 对话框取消而保持打开`,
+          `Tab pageId=${rec.id} (${title}) remained open because beforeunload dialog was dismissed`,
+        ),
+      }),
     );
   }
   host.ledger.markStale(rec.id, L("页面已关闭", "Page closed"));
@@ -1257,6 +1287,7 @@ async function closeBuiltinPage(
   ref: PageRef,
   rec: PageRecord,
   page: Page,
+  args: Record<string, unknown>,
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host) || !rec.builtin)
@@ -1282,7 +1313,15 @@ async function closeBuiltinPage(
     );
   }
   if (!guard.alive(ref)) return staleResult();
-  await dismissPendingDialog(ref, page);
+  const builtinDialogOpts = extractInlineDialogOpts("close_page", args);
+  if (builtinDialogOpts) {
+    const preErr = await resolvePreexistingPendingDialog(ref, page, builtinDialogOpts, () =>
+      host.awaitDialogSettle?.(sessionId),
+    );
+    if (preErr) return preErr;
+  } else {
+    await dismissPendingDialog(ref, page);
+  }
   const ok = await host.host.agentCloseTab(sessionId, target.tabId);
   if (!ok) {
     return textResult(

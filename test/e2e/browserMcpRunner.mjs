@@ -304,10 +304,31 @@ async function main() {
   if (shotImg?.data) {
     writeFileSync(join(WORKDIR, 'tab-a-baseline.jpg'), Buffer.from(shotImg.data, 'base64'));
   }
+  const shotText = textOf(shotA);
+  const evMatch = shotText.match(/\[screenshotEvidence\]\s*(\{[^\n]+\})/);
+  let evParsed = null;
+  if (evMatch) {
+    try {
+      evParsed = JSON.parse(evMatch[1]);
+    } catch {
+      evParsed = null;
+    }
+  }
+  const evOk = Boolean(
+    evParsed &&
+    typeof evParsed.title === 'string' &&
+    evParsed.title.length > 0 &&
+    typeof evParsed.inlineScale === 'number' &&
+    evParsed.inlineScale > 0 &&
+    typeof evParsed.dpr === 'number' &&
+    evParsed.dpr > 0 &&
+    typeof evParsed.md5 === 'string' &&
+    /^[0-9a-f]{32}$/.test(evParsed.md5),
+  );
   check(
-    'C5 take_screenshot on real WCV produces non-empty image + provenance',
-    !isErr(selA) && !isErr(shotA) && Boolean(shotImg?.data && shotImg.data.length > 500),
-    `b64Len=${shotImg?.data?.length ?? 0} text=${textOf(shotA).slice(0, 100).replace(/\n/g, ' ')}`,
+    'C5 take_screenshot on real WCV produces non-empty image + [screenshotEvidence] metadata',
+    !isErr(selA) && !isErr(shotA) && Boolean(shotImg?.data && shotImg.data.length > 500) && evOk,
+    `b64Len=${shotImg?.data?.length ?? 0} ev=${evMatch?.[1] ?? 'MISSING'}`,
   );
 
   // C6: mock_route + evaluate_script fetch verification + clear_mocks

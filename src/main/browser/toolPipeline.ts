@@ -833,19 +833,35 @@ export class ToolPipeline {
                       .skipEnvProbe()
                       .finalize();
                   }
-                  liveSaveTarget = await buildSaveTarget(
-                    reVerdict.realPath,
-                    pendingSaveAdmit.isolatedRoot,
-                  );
+                  liveSaveTarget = await refreshSaveTarget(saveTarget);
+                  if (pendingSaveAdmit.isolatedRoot) {
+                    const checked = await buildSaveTarget(
+                      reVerdict.realPath,
+                      pendingSaveAdmit.isolatedRoot,
+                    );
+                    liveSaveTarget = { ...liveSaveTarget, isolated: checked.isolated };
+                  }
                 } else {
                   liveSaveTarget = await refreshSaveTarget(saveTarget);
                 }
                 const isolatedDrifted = liveSaveTarget.isolated !== saveTarget.isolated;
-                const appearedAfterApproval = !saveTarget.exists && liveSaveTarget.exists;
+                const targetIdentityDrifted = saveTarget.exists
+                  ? !liveSaveTarget.exists ||
+                    (saveTarget.targetDevIno !== undefined &&
+                      liveSaveTarget.targetDevIno !== saveTarget.targetDevIno)
+                  : liveSaveTarget.exists;
                 const parentDrifted =
                   saveTarget.parentDevIno !== undefined &&
                   liveSaveTarget.parentDevIno !== saveTarget.parentDevIno;
-                if (isolatedDrifted || appearedAfterApproval || parentDrifted) {
+                const ancestorDrifted =
+                  saveTarget.ancestorDevIno !== undefined &&
+                  liveSaveTarget.ancestorDevIno !== saveTarget.ancestorDevIno;
+                if (
+                  isolatedDrifted ||
+                  targetIdentityDrifted ||
+                  parentDrifted ||
+                  ancestorDrifted
+                ) {
                   return BrowserToolResponse.text(approvalPageChangedText(def.name, args), true)
                     .skipEnvProbe()
                     .finalize();

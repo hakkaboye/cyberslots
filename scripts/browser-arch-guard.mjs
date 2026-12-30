@@ -135,8 +135,22 @@ const FORBIDDEN_WRITE_FS_SYMBOLS = new Set([
 
 const OPEN_FS_SYMBOLS = new Set(['open', 'openSync']);
 const READONLY_OPEN_FLAGS = new Set(['O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC']);
+const FS_SYNC_READONLY_ALLOWLIST = new Set([
+  'existsSync',
+  'statSync',
+  'lstatSync',
+  'fstatSync',
+  'readFileSync',
+  'readSync',
+  'closeSync',
+  'constants',
+]);
+const FS_PROMISES_READONLY_ALLOWLIST = new Set(['lstat', 'stat', 'realpath', 'readFile']);
+const OS_SAFE_ALLOWLIST = new Set(['platform', 'arch', 'homedir', 'EOL']);
 
-const FS_MODULE_SPECS = new Set(['fs', 'node:fs', 'fs/promises', 'node:fs/promises']);
+const FS_SYNC_SPECS = new Set(['fs', 'node:fs']);
+const FS_PROMISES_SPECS = new Set(['fs/promises', 'node:fs/promises']);
+const FS_MODULE_SPECS = new Set([...FS_SYNC_SPECS, ...FS_PROMISES_SPECS]);
 const OS_MODULE_SPECS = new Set(['os', 'node:os']);
 const MODULE_PKG_SPECS = new Set(['module', 'node:module']);
 
@@ -250,8 +264,8 @@ function unwrapParens(node) {
   return cur;
 }
 
-/** 严格验证 uploadPath.ts openSync(path, flags) 的 flags 仅由已知只读常量构成且必含 O_RDONLY。 */
-function validateReadonlyOpenFlags(expr) {
+/** 严格验证 uploadPath.ts openSync(path, flags) 的 flags 仅由从 node:fs 导入的 constants.O_* 只读常量构成且必含 O_RDONLY。 */
+function validateReadonlyOpenFlags(expr, constantsLocals) {
   let sawRdonly = false;
   function check(node) {
     const n = unwrapParens(node);
@@ -267,12 +281,7 @@ function validateReadonlyOpenFlags(expr) {
       }
       return false;
     }
-    if (ts.isIdentifier(n)) {
-      if (!READONLY_OPEN_FLAGS.has(n.text)) return false;
-      if (n.text === 'O_RDONLY') sawRdonly = true;
-      return true;
-    }
-    if (ts.isPropertyAccessExpression(n)) {
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && constantsLocals.has(n.expression.text)) {
       const prop = n.name.text;
       if (!READONLY_OPEN_FLAGS.has(prop)) return false;
       if (prop === 'O_RDONLY') sawRdonly = true;
@@ -293,9 +302,11 @@ function analyzeFile(root, rel) {
   const fsNamespaces = new Set();
   const osNamespaces = new Set();
   const fsOpenLocals = new Set();
+  const fsConstantsLocals = new Set();
   const tmpdirLocals = new Set();
   const createRequireLocals = new Set();
   const customRequireFns = new Set();
+  const dynamicEdgeViolations = [];
 
   function lineOf(node) {
     return sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
@@ -397,30 +408,55 @@ function analyzeFile(root, rel) {
           });
         }
 
-        // Track node:fs / node:fs/promises / node:os / node:module bindings for B5
-        if (clause && FS_MODULE_SPECS.has(spec)) {
-          if (clause.name) fsNamespaces.add(clause.name.text);
-          if (clause.namedBindings) {
-            if (ts.isNamespaceImport(clause.namedBindings)) {
-              fsNamespaces.add(clause.namedBindings.name.text);
-            } else if (ts.isNamedImports(clause.namedBindings)) {
-              for (const el of clause.namedBindings.elements) {
-                if (el.isTypeOnly) continue;
-                const orig = el.propertyName ? el.propertyName.text : el.name.text;
-                const local = el.name.text;
-                if (orig === 'default' || orig === 'promises') {
-                  fsNamespaces.add(local);
-                } else if (FORBIDDEN_WRITE_FS_SYMBOLS.has(orig)) {
-                  writeViolations.push({
-                    line: lineOf(el),
-                    detail: `禁止在 artifactBroker.ts 之外导入写盘原语 ${spec}.${orig}`,
-                  });
-                } else if (OPEN_FS_SYMBOLS.has(orig)) {
-                  fsOpenLocals.add(local);
-                  if (rel !== READONLY_OPEN_ONLY_FILE) {
+        // Track node:fs / node:fs/promises / node:os / node:module bindings for B5 (default-deny allowlist)
+        if (FS_MODULE_SPECS.has(spec)) {
+          if (!clause) {
+            writeViolations.push({
+              line: lineOf(node),
+              detail: `禁止副作用导入 ${spec}`,
+            });
+          } else {
+            if (clause.name) {
+              fsNamespaces.add(clause.name.text);
+              writeViolations.push({
+                line: lineOf(clause.name),
+                detail: `禁止在 artifactBroker.ts 之外默认导入 ${spec}（请改用显式只读具名导入）`,
+              });
+            }
+            if (clause.namedBindings) {
+              if (ts.isNamespaceImport(clause.namedBindings)) {
+                fsNamespaces.add(clause.namedBindings.name.text);
+                writeViolations.push({
+                  line: lineOf(clause.namedBindings),
+                  detail: `禁止在 artifactBroker.ts 之外命名空间导入 ${spec}（请改用显式只读具名导入）`,
+                });
+              } else if (ts.isNamedImports(clause.namedBindings)) {
+                const allowlist = FS_PROMISES_SPECS.has(spec)
+                  ? FS_PROMISES_READONLY_ALLOWLIST
+                  : FS_SYNC_READONLY_ALLOWLIST;
+                for (const el of clause.namedBindings.elements) {
+                  if (el.isTypeOnly) continue;
+                  const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                  const local = el.name.text;
+                  if (orig === 'default' || orig === 'promises') {
+                    fsNamespaces.add(local);
                     writeViolations.push({
                       line: lineOf(el),
-                      detail: `禁止在 artifactBroker.ts 之外导入 ${spec}.${orig}（防绕过写盘门禁）`,
+                      detail: `禁止在 artifactBroker.ts 之外导入 ${spec}.${orig}`,
+                    });
+                  } else if (orig === 'constants' && FS_SYNC_SPECS.has(spec)) {
+                    fsConstantsLocals.add(local);
+                  } else if (orig === 'openSync' && FS_SYNC_SPECS.has(spec) && rel === READONLY_OPEN_ONLY_FILE) {
+                    fsOpenLocals.add(local);
+                  } else if (FORBIDDEN_WRITE_FS_SYMBOLS.has(orig) || OPEN_FS_SYMBOLS.has(orig)) {
+                    writeViolations.push({
+                      line: lineOf(el),
+                      detail: `禁止在 artifactBroker.ts 之外导入写盘/打开原语 ${spec}.${orig}`,
+                    });
+                  } else if (!allowlist.has(orig)) {
+                    writeViolations.push({
+                      line: lineOf(el),
+                      detail: `禁止在 artifactBroker.ts 之外导入非只读白名单符号 ${spec}.${orig}`,
                     });
                   }
                 }
@@ -428,34 +464,66 @@ function analyzeFile(root, rel) {
             }
           }
         }
-        if (clause && OS_MODULE_SPECS.has(spec)) {
-          if (clause.name) osNamespaces.add(clause.name.text);
-          if (clause.namedBindings) {
-            if (ts.isNamespaceImport(clause.namedBindings)) {
-              osNamespaces.add(clause.namedBindings.name.text);
-            } else if (ts.isNamedImports(clause.namedBindings)) {
-              for (const el of clause.namedBindings.elements) {
-                if (el.isTypeOnly) continue;
-                const orig = el.propertyName ? el.propertyName.text : el.name.text;
-                const local = el.name.text;
-                if (orig === 'default') {
-                  osNamespaces.add(local);
-                } else if (orig === 'tmpdir') {
-                  tmpdirLocals.add(local);
-                  writeViolations.push({
-                    line: lineOf(el),
-                    detail: `禁止在 src/main/browser/** 使用 ${spec}.tmpdir()（须统一走 ArtifactBroker 隔离目录）`,
-                  });
+        if (OS_MODULE_SPECS.has(spec)) {
+          if (!clause) {
+            writeViolations.push({
+              line: lineOf(node),
+              detail: `禁止副作用导入 ${spec}`,
+            });
+          } else {
+            if (clause.name) {
+              osNamespaces.add(clause.name.text);
+              writeViolations.push({
+                line: lineOf(clause.name),
+                detail: `禁止在 src/main/browser/** 默认导入 ${spec}（防绕过 tmpdir 门禁）`,
+              });
+            }
+            if (clause.namedBindings) {
+              if (ts.isNamespaceImport(clause.namedBindings)) {
+                osNamespaces.add(clause.namedBindings.name.text);
+                writeViolations.push({
+                  line: lineOf(clause.namedBindings),
+                  detail: `禁止在 src/main/browser/** 命名空间导入 ${spec}（防绕过 tmpdir 门禁）`,
+                });
+              } else if (ts.isNamedImports(clause.namedBindings)) {
+                for (const el of clause.namedBindings.elements) {
+                  if (el.isTypeOnly) continue;
+                  const orig = el.propertyName ? el.propertyName.text : el.name.text;
+                  const local = el.name.text;
+                  if (orig === 'default') {
+                    osNamespaces.add(local);
+                    writeViolations.push({
+                      line: lineOf(el),
+                      detail: `禁止在 src/main/browser/** 导入 ${spec}.default`,
+                    });
+                  } else if (orig === 'tmpdir') {
+                    tmpdirLocals.add(local);
+                    writeViolations.push({
+                      line: lineOf(el),
+                      detail: `禁止在 src/main/browser/** 使用 ${spec}.tmpdir()（须统一走 ArtifactBroker 隔离目录）`,
+                    });
+                  } else if (!OS_SAFE_ALLOWLIST.has(orig)) {
+                    writeViolations.push({
+                      line: lineOf(el),
+                      detail: `禁止在 src/main/browser/** 导入非白名单符号 ${spec}.${orig}`,
+                    });
+                  }
                 }
               }
             }
           }
         }
-        if (clause && MODULE_PKG_SPECS.has(spec) && clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-          for (const el of clause.namedBindings.elements) {
-            if (el.isTypeOnly) continue;
-            const orig = el.propertyName ? el.propertyName.text : el.name.text;
-            if (orig === 'createRequire') createRequireLocals.add(el.name.text);
+        if (MODULE_PKG_SPECS.has(spec)) {
+          writeViolations.push({
+            line: lineOf(node),
+            detail: `禁止在 artifactBroker.ts 之外导入 ${spec}（防 createRequire 等绕过写盘门禁）`,
+          });
+          if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              if (el.isTypeOnly) continue;
+              const orig = el.propertyName ? el.propertyName.text : el.name.text;
+              if (orig === 'createRequire') createRequireLocals.add(el.name.text);
+            }
           }
         }
         if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) {
@@ -511,8 +579,25 @@ function analyzeFile(root, rel) {
 
     // 3. Variable declarations: destructuring / aliasing of fs/os/openSync/createRequire & B1 *_TOOL_DEF
     if (ts.isVariableDeclaration(node)) {
-      if (ts.isIdentifier(node.name) && /_TOOL_DEF$/.test(node.name.text) && node.initializer) {
+      if (ts.isIdentifier(node.name) && /_TOOL_DEF$/.test(node.name.text)) {
         toolDefDecls.push({ name: node.name.text, line: lineOf(node) });
+      }
+      if (ts.isObjectBindingPattern(node.name)) {
+        for (const el of node.name.elements) {
+          const propName = el.propertyName
+            ? ts.isIdentifier(el.propertyName)
+              ? el.propertyName.text
+              : staticStringValue(el.propertyName)
+            : ts.isIdentifier(el.name)
+              ? el.name.text
+              : undefined;
+          if (propName === 'getBuiltinModule') {
+            writeViolations.push({
+              line: lineOf(el),
+              detail: '禁止解构 getBuiltinModule（防绕过写盘门禁）',
+            });
+          }
+        }
       }
       if (ts.isIdentifier(node.name) && node.name.text === 'writeAtomicBinary') {
         writeViolations.push({
@@ -580,8 +665,41 @@ function analyzeFile(root, rel) {
       }
     }
 
-    // 4. Property/element access on fs/fs.promises/os (covers aliasing `const w = fs.writeFileSync`, bracket `fs['writeFileSync']`, and calls)
+    // 3b. Assignment to *_TOOL_DEF (closes `let X_TOOL_DEF; X_TOOL_DEF = ...`)
+    if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left) &&
+      /_TOOL_DEF$/.test(node.left.text)
+    ) {
+      toolDefDecls.push({ name: node.left.text, line: lineOf(node) });
+    }
+
+    // 3c. Strict direct-call-only enforcement for openSync in uploadPath.ts (blocks `(0, openSync)`, `openSync['call']`, callback escape)
+    if (
+      rel === READONLY_OPEN_ONLY_FILE &&
+      ts.isIdentifier(node) &&
+      fsOpenLocals.has(node.text)
+    ) {
+      const parent = node.parent;
+      const isImportDecl = ts.isImportSpecifier(parent);
+      const isDirectCallCallee = ts.isCallExpression(parent) && parent.expression === node;
+      if (!isImportDecl && !isDirectCallCallee) {
+        writeViolations.push({
+          line: lineOf(node),
+          detail: `${rel} 中 ${node.text} 仅允许直接函数调用（禁止间接引用/别名/元素访问）`,
+        });
+      }
+    }
+
+    // 4. Property/element access on fs/fs.promises/os & global getBuiltinModule block
     if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === 'getBuiltinModule') {
+        writeViolations.push({
+          line: lineOf(node),
+          detail: `禁止在 artifactBroker.ts 之外访问 ${node.getText(sf)}（防绕过写盘门禁）`,
+        });
+      }
       checkForbiddenMember(node.expression, node.name.text, node, node.getText(sf));
       if (
         rel === READONLY_OPEN_ONLY_FILE &&
@@ -597,6 +715,12 @@ function analyzeFile(root, rel) {
     }
     if (ts.isElementAccessExpression(node)) {
       const prop = staticStringValue(node.argumentExpression);
+      if (prop === 'getBuiltinModule') {
+        writeViolations.push({
+          line: lineOf(node),
+          detail: `禁止在 artifactBroker.ts 之外访问 ${node.getText(sf)}（防绕过写盘门禁）`,
+        });
+      }
       if (prop) {
         checkForbiddenMember(node.expression, prop, node, node.getText(sf));
       } else if (isFsReceiver(node.expression) || isOsReceiver(node.expression)) {
@@ -623,7 +747,12 @@ function analyzeFile(root, rel) {
 
       if (isDynImport || isRequire || isInlineCreateRequire || isGetBuiltinModule) {
         const spec = staticStringValue(node.arguments[0]);
-        if (spec) {
+        if (!spec && (isDynImport || isRequire || isInlineCreateRequire || isGetBuiltinModule)) {
+          dynamicEdgeViolations.push({
+            line: lineOf(node),
+            detail: `禁止使用非常量路径的动态加载 ${node.getText(sf)}（无法静态验证层级与写盘边界）`,
+          });
+        } else if (spec) {
           const resolved = resolveImportTarget(root, rel, spec);
           if (isDynImport || isRequire) {
             valueEdges.push({
@@ -667,10 +796,10 @@ function analyzeFile(root, rel) {
           });
         } else if (fsOpenLocals.has(id) && rel === READONLY_OPEN_ONLY_FILE) {
           const flagArg = node.arguments[1];
-          if (!flagArg || !validateReadonlyOpenFlags(flagArg)) {
+          if (!flagArg || !validateReadonlyOpenFlags(flagArg, fsConstantsLocals)) {
             writeViolations.push({
               line: lineOf(node),
-              detail: `${rel} 中 ${id}() 仅允许显式只读常量 O_RDONLY（可按位或 O_NOFOLLOW/O_NONBLOCK/O_CLOEXEC）`,
+              detail: `${rel} 中 ${id}() 仅允许显式导入的 constants.O_RDONLY（可按位或 constants.O_NOFOLLOW/O_NONBLOCK/O_CLOEXEC）`,
             });
           }
         }
@@ -688,7 +817,7 @@ function analyzeFile(root, rel) {
   }
 
   visit(sf);
-  return { rel, valueEdges, toolDefDecls, writeViolations };
+  return { rel, valueEdges, toolDefDecls, writeViolations, dynamicEdgeViolations };
 }
 
 export function scanBrowserArch(root = ROOT) {
@@ -836,6 +965,16 @@ export function scanBrowserArch(root = ROOT) {
         });
       }
     }
+
+    // Dynamic non-literal import()/require() forbidden across all browser prod files (fail-closed for B2/B3/B4/B5)
+    for (const dv of info.dynamicEdgeViolations) {
+      violations.push({
+        rule: isL0File(rel) ? 'B2' : L1_CORE_FILES.has(rel) ? 'B2b' : POLICY_GATE_FILES.has(rel) ? 'B3' : 'B5',
+        file: rel,
+        line: dv.line,
+        detail: dv.detail,
+      });
+    }
   }
 
   return { scanned: product.length, skippedTests, violations };
@@ -873,9 +1012,11 @@ function runSelftest() {
       throw new Error(`selftest positive case failed: ${JSON.stringify(clean)}`);
     }
 
-    // 2. B1: scattered *_TOOL_DEF literal outside toolDefs/
+    // 2. B1: scattered *_TOOL_DEF literal & uninitialized let declaration outside toolDefs/
     write('src/main/browser/consoleTool.ts', 'export const BAD_TOOL_DEF = { name: "bad" };\n');
     assertCaught('B1', 'B1');
+    write('src/main/browser/consoleTool.ts', 'export let LAZY_TOOL_DEF: unknown;\nLAZY_TOOL_DEF = { name: "lazy" };\n');
+    assertCaught('B1-uninit-let', 'B1');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
     // 3. B2a: L0 re-exporting L1 (D7 cycle trap) + unlisted L3 (scrollPageTool.ts)
@@ -968,6 +1109,26 @@ function runSelftest() {
     assertCaught('B5-uploadPath-alias', 'B5', 'openSync');
     write('src/main/browser/uploadPath.ts', 'import { openSync } from "node:fs";\nexport const r = (p: string) => openSync.call(null, p, "wx");\n');
     assertCaught('B5-uploadPath-call', 'B5', 'openSync');
+    write('src/main/browser/uploadPath.ts', 'import { openSync } from "node:fs";\nexport const r = (p: string) => (0, openSync)(p, "wx");\n');
+    assertCaught('B5-uploadPath-indirect-comma', 'B5', 'openSync');
+    write('src/main/browser/uploadPath.ts', 'import { openSync } from "node:fs";\nexport const r = (p: string) => openSync["call"](null, p, "wx");\n');
+    assertCaught('B5-uploadPath-bracket-call', 'B5', 'openSync');
+    write('src/main/browser/uploadPath.ts', 'import { openSync } from "node:fs";\nconst O_RDONLY = 0x241;\nexport const r = (p: string) => openSync(p, O_RDONLY);\n');
+    assertCaught('B5-uploadPath-shadowed-ordonly', 'B5', 'constants.O_RDONLY');
+    write('src/main/browser/uploadPath.ts', 'import { constants, openSync } from "node:fs";\nexport const r = (p: string) => openSync(p, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));\n');
+
+    // 8g. WriteStream, dynamic non-literal import(), destructured/bracket getBuiltinModule, module namespace import
+    write('src/main/browser/consoleTool.ts', 'import { WriteStream } from "node:fs";\nexport const w = WriteStream;\n');
+    assertCaught('B5-WriteStream', 'B5', 'WriteStream');
+    write('src/main/browser/consoleTool.ts', 'export const load = (m: string) => import(m);\n');
+    assertCaught('B5-nonliteral-import', 'B5', '非常量');
+    write('src/main/browser/consoleTool.ts', 'const { getBuiltinModule } = process;\nexport const g = getBuiltinModule;\n');
+    assertCaught('B5-destructure-getBuiltinModule', 'B5', 'getBuiltinModule');
+    write('src/main/browser/consoleTool.ts', 'export const g = process["getBuiltinModule"];\n');
+    assertCaught('B5-bracket-getBuiltinModule', 'B5', 'getBuiltinModule');
+    write('src/main/browser/consoleTool.ts', 'import * as mod from "node:module";\nexport const m = mod;\n');
+    assertCaught('B5-module-namespace', 'B5', 'node:module');
+    write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
     console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors verified)');
   } finally {

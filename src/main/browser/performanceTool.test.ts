@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -631,6 +631,77 @@ describe("performance_start_trace / stop_trace / analyze_insight", () => {
       expect(ref.perfTrace).toBeUndefined();
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("Round-2 安全回归：builtin Trace 落盘同样经 admitDeps 拦住符号链接逃逸，且 AbortSignal 中止写入流", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cs-perf-r2-"));
+    const outside = mkdtempSync(join(tmpdir(), "cs-perf-r2-out-"));
+    try {
+      const page = {
+        url: () => "https://perf.example/",
+        evaluate: vi.fn(async () => ({})),
+        isClosed: () => false,
+      } as unknown as Page;
+
+      // 1) builtin 分支传入 admitDeps：若落盘目标被换为指向 outside 的 symlink，必须拒绝写入
+      if (process.platform !== "win32") {
+        const ref = makeRef();
+        const escapeLink = join(dir, "escape-trace.json");
+        const realOutside = join(outside, "pwned.json");
+        symlinkSync(realOutside, escapeLink);
+        ref.perfTrace = {
+          cdp: { send: vi.fn(async () => ({})) } as unknown as CDPSession,
+          page,
+          startedAt: Date.now() - 50,
+          categories: [],
+          events: [],
+          offCollected: () => undefined,
+          builtinStop: async () => ({
+            events: [{ name: "RunTask", ph: "X", ts: 1000, dur: 5000 }],
+            truncated: false,
+          }),
+        };
+        await expect(
+          runPerformanceStopTrace(
+            "s1",
+            ref,
+            { saveRawTrace: true },
+            escapeLink,
+            dir,
+            undefined,
+            undefined,
+            { roots: [dir] },
+            dir,
+          ),
+        ).rejects.toThrow();
+        expect(existsSync(realOutside)).toBe(false);
+      }
+
+      // 2) AbortSignal 已中止时，builtin 原始 Trace 落盘立即中止并清理 .tmp
+      const ref2 = makeRef();
+      const abortTarget = join(dir, "aborted-trace.json");
+      const ctl = new AbortController();
+      ctl.abort();
+      ref2.perfTrace = {
+        cdp: { send: vi.fn(async () => ({})) } as unknown as CDPSession,
+        page,
+        startedAt: Date.now() - 50,
+        categories: [],
+        events: [],
+        offCollected: () => undefined,
+        builtinStop: async () => ({
+          events: [{ name: "RunTask", ph: "X", ts: 1000, dur: 5000 }],
+          truncated: false,
+        }),
+      };
+      await expect(
+        runPerformanceStopTrace("s1", ref2, { saveRawTrace: true }, abortTarget, dir, undefined, undefined, undefined, undefined, ctl.signal),
+      ).rejects.toThrow();
+      expect(existsSync(abortTarget)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

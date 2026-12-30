@@ -257,10 +257,22 @@ const LIVE_VITALS_PROBE_EXPR = `(() => {
   return out;
 })()`;
 
-async function writeChunkWithDrain(stream: WriteStream, chunk: string): Promise<void> {
+const RAW_TRACE_WRITE_TIMEOUT_MS = 30_000;
+
+async function writeChunkWithDrain(
+  stream: WriteStream,
+  chunk: string,
+  deadlineAt: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) throw new Error(L("写入原始 Trace 已中止", "Raw trace write aborted"));
   if (stream.errored) throw stream.errored;
   if (stream.destroyed || stream.closed) {
     throw new Error(L("写入流已提前关闭", "Write stream closed prematurely"));
+  }
+  const remainingMs = deadlineAt - Date.now();
+  if (remainingMs <= 0) {
+    throw new Error(L("写入原始 Trace 超时", "Raw trace write timed out"));
   }
   if (stream.write(chunk, "utf8")) return;
   await new Promise<void>((resolve, reject) => {
@@ -276,22 +288,42 @@ async function writeChunkWithDrain(stream: WriteStream, chunk: string): Promise<
       cleanup();
       reject(stream.errored ?? new Error(L("写入流已提前关闭", "Write stream closed prematurely")));
     };
+    const onAbort = (): void => {
+      cleanup();
+      reject(new Error(L("写入原始 Trace 已中止", "Raw trace write aborted")));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(L("写入原始 Trace 背压超时", "Raw trace write backpressure timed out")));
+    }, Math.max(1, remainingMs));
+    (timer as { unref?: () => void }).unref?.();
     const cleanup = (): void => {
+      clearTimeout(timer);
       stream.off("drain", onDrain);
       stream.off("error", onErr);
       stream.off("close", onClose);
+      signal?.removeEventListener("abort", onAbort);
     };
     stream.once("drain", onDrain);
     stream.once("error", onErr);
     stream.once("close", onClose);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
 async function writeRawTraceAtomic(
   targetPath: string,
   events: readonly TraceEventRaw[],
-  opts?: { isolated?: boolean; saveTarget?: SaveTargetLike; admitDeps?: SavePathDeps; isolatedRoot?: string },
+  opts?: {
+    isolated?: boolean;
+    saveTarget?: SaveTargetLike;
+    admitDeps?: SavePathDeps;
+    isolatedRoot?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<void> {
+  const deadlineAt = Date.now() + Math.max(100, opts?.timeoutMs ?? RAW_TRACE_WRITE_TIMEOUT_MS);
   const handle = await createSafeWriteStream(targetPath, {
     encoding: "utf8",
     isolated: opts?.isolated,
@@ -308,29 +340,56 @@ async function writeRawTraceAtomic(
 
   try {
     if (streamErr) throw streamErr;
-    await writeChunkWithDrain(stream, '{"traceEvents":[\n');
+    await writeChunkWithDrain(stream, '{"traceEvents":[\n', deadlineAt, opts?.signal);
     const batch: string[] = [];
     for (let i = 0; i < events.length; i++) {
       batch.push((i > 0 ? ",\n" : "") + JSON.stringify(events[i]));
       if (batch.length >= 250) {
         if (streamErr) throw streamErr;
-        await writeChunkWithDrain(stream, batch.join(""));
+        await writeChunkWithDrain(stream, batch.join(""), deadlineAt, opts?.signal);
         batch.length = 0;
       }
     }
     if (batch.length > 0) {
       if (streamErr) throw streamErr;
-      await writeChunkWithDrain(stream, batch.join(""));
+      await writeChunkWithDrain(stream, batch.join(""), deadlineAt, opts?.signal);
     }
     if (streamErr) throw streamErr;
-    await writeChunkWithDrain(stream, "\n]}\n");
+    await writeChunkWithDrain(stream, "\n]}\n", deadlineAt, opts?.signal);
     await new Promise<void>((resolve, reject) => {
+      if (opts?.signal?.aborted) {
+        reject(new Error(L("写入原始 Trace 已中止", "Raw trace write aborted")));
+        return;
+      }
       if (streamErr) {
         reject(streamErr);
         return;
       }
-      stream.once("error", reject);
-      stream.end(resolve);
+      const remaining = Math.max(1, deadlineAt - Date.now());
+      const onErr = (err: Error): void => {
+        cleanup();
+        reject(err);
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(new Error(L("写入原始 Trace 已中止", "Raw trace write aborted")));
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error(L("写入原始 Trace 结束刷新超时", "Raw trace stream finalization timed out")));
+      }, remaining);
+      (timer as { unref?: () => void }).unref?.();
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        stream.off("error", onErr);
+        opts?.signal?.removeEventListener("abort", onAbort);
+      };
+      stream.once("error", onErr);
+      opts?.signal?.addEventListener("abort", onAbort, { once: true });
+      stream.end(() => {
+        cleanup();
+        resolve();
+      });
     });
     await handle.commit();
   } catch (err) {
@@ -350,6 +409,7 @@ async function stopActiveTraceAndAnalyze(
     saveTarget?: SaveTargetLike;
     admitDeps?: SavePathDeps;
     isolatedRoot?: string;
+    signal?: AbortSignal;
   },
 ): Promise<PerfTraceReport | null> {
   const { cdp, page } = active;
@@ -381,6 +441,9 @@ async function stopActiveTraceAndAnalyze(
       await writeRawTraceAtomic(targetPath, out.events, {
         isolated: usingIsolated,
         saveTarget: opts.saveTarget,
+        admitDeps: opts.admitDeps,
+        isolatedRoot: opts.isolatedRoot,
+        signal: opts.signal,
       });
       report.rawTracePath = targetPath;
     }
@@ -501,6 +564,7 @@ async function stopActiveTraceAndAnalyze(
       saveTarget: opts.saveTarget,
       admitDeps: opts.admitDeps,
       isolatedRoot: opts.isolatedRoot,
+      signal: opts.signal,
     });
     report.rawTracePath = targetPath;
   }
@@ -738,6 +802,7 @@ export async function runPerformanceStopTrace(
   saveTarget?: SaveTargetLike,
   saveAdmitDeps?: SavePathDeps,
   saveIsolatedRoot?: string,
+  signal?: AbortSignal,
 ): Promise<PageToolResult> {
   const active = ref.perfTrace;
   if (!active) {
@@ -768,6 +833,7 @@ export async function runPerformanceStopTrace(
       saveTarget,
       admitDeps: saveAdmitDeps,
       isolatedRoot: saveIsolatedRoot,
+      signal,
     });
     if (!report) {
       return textResult(
