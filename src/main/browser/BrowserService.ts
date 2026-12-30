@@ -234,8 +234,10 @@ import {
   executeSecretFill,
   getSecretCredentialsCapability,
   handleBrowserContextTainted,
+  isSessionActiveTargetTainted,
   ManagedIsolatedContextTracker,
   resolvePageSecretContextId,
+  resolveSessionActiveSecretContextId,
   resolveToolSecretContextId,
   taintedActionSummary,
   wrapScreencastCallbacksForTaint,
@@ -809,6 +811,16 @@ export class BrowserService {
   private isPageTainted(sessionId: string, ref: SessionBucket, page?: Page): boolean {
     const ctxId = resolvePageSecretContextId(ref, page, resolvePageDriver(this.host), sessionId);
     return Boolean(ctxId && this.secretRegistry?.isContextTainted(ctxId));
+  }
+
+  /** 供 ScreencastHub 查询目标会话当前活动页的跨层秘密上下文 ID（仅主进程内部消费，永不出主机）。 */
+  activeSecretContextId(sessionId: string): string | undefined {
+    return resolveSessionActiveSecretContextId(this.pages, this.host, sessionId);
+  }
+
+  /** 供 ScreencastHub 判定目标会话当前活动页是否处于受保护 tainted 态。 */
+  isTargetTainted(sessionId: string): boolean {
+    return isSessionActiveTargetTainted(this.pages, this.host, this.secretRegistry, sessionId);
   }
 
   /** 触控输入或前台恢复时提示观测流立即补帧。 */

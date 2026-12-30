@@ -64,7 +64,22 @@ import { ActingLedger, InFlightSummaryTracker } from '../actingLedger';
 import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, ApprovalEnvelopeRouter } from '../infra/approvalBroker';
 import { MCP_CALL_BODY_MAX, McpLoopback, type BuiltinMcpGatewayServer } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER, MCP_SCRIPT_TIMEOUT_MS } from '../infra/mcpServerScript';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { ComputerHost } from './ComputerHost';
+import {
+  captureComputerTaintGen,
+  captureNowWithComputerTaintGuard,
+  commitCapturedScreenJpegIfClean,
+  computerTaintBlockedMessage,
+  guardComputerObserveCall,
+  guardedComputerStateScreenshot,
+  handleComputerSecretTainted,
+  isComputerStreamLockedOrTainted,
+  isComputerTainted,
+  resolvePreviewImageWithComputerTaintGuard,
+  runVerifyScreenChangeWithTaintGuard,
+  shouldDropComputerStreamFrame,
+} from './computerSecretTaintGuard';
 import { assertSupportedComputerPlatform } from './platform';
 import { diffPercent, hasVisualChange, isBlankSample, sampleBitmap } from './screenDiff';
 import {
@@ -293,10 +308,45 @@ export class ComputerService {
     sessionId: string;
   }) => Promise<{ ok: true } | { ok: false; error: string }>;
 
-  constructor(private readonly settings: SettingsStore) {
+  constructor(
+    private readonly settings: SettingsStore,
+    private readonly secretRegistry?: SecretContextRegistry,
+  ) {
     // 侧车意外退出（非 stop() 主动关停）→ 状态归 error、释放桌面占用；
     // 下一次 execute() 会走 ensure() 自动重拉。
     this.host.setExitHook?.(() => this.onHostGone());
+    this.secretRegistry?.onTainted(() => this.onSecretContextTainted());
+  }
+
+  /** 通道 E 全局黑屏同步清场：递增 streamGen、暂停推流、清全部截图/树/验证/去重缓存、撤全量 computer:* 待审卡并刷新状态。 */
+  private onSecretContextTainted(): void {
+    handleComputerSecretTainted({
+      bumpStreamGen: () => {
+        this.streamGen += 1;
+      },
+      pauseActiveStreamForTaint: () => {
+        this.streamPaused = true;
+        for (const s of this.streamSubs) s.onState({ paused: true, reason: 'locked' });
+      },
+      clearAllCaptureAndUiCaches: () => {
+        this.screenshot = undefined;
+        this.screenshotAt = 0;
+        this.screenshotSessionId = undefined;
+        this.screenshotTarget = { kind: 'screen' };
+        this.lastWinShot = undefined;
+        this.invalidateTreeCache();
+        this.lastVerifySample = undefined;
+        this.lastVerifyTarget = undefined;
+        this.shotDedup.clear();
+        this.lastShotScaleBySession.clear();
+        this.lastManualShotScale = undefined;
+        this.streamSample = undefined;
+      },
+      rejectAllPendingApprovals: () => {
+        this.broker.rejectAll();
+      },
+      pushState: () => this.pushState(),
+    });
   }
 
   /** 侧车意外退出钩子：与 BrowserService.onChromeGone 同语义。 */
@@ -366,7 +416,7 @@ export class ComputerService {
       ownerExpiresAt,
       status: this.status,
       locked: this.isLocked(),
-      screenshot: this.screenshot,
+      screenshot: guardedComputerStateScreenshot(this.screenshot, this.secretRegistry),
       actions: [...this.actions].reverse(),
       acting: this.acting.active,
       ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
@@ -654,8 +704,9 @@ export class ComputerService {
     if (this.streamInFlight || this.streamSubs.size === 0) return;
     this.streamInFlight = true;
     const myGen = this.streamGen;
+    const taintGen = captureComputerTaintGen(this.secretRegistry);
     try {
-      if (this.isLocked()) {
+      if (isComputerStreamLockedOrTainted(this.isLocked(), this.secretRegistry)) {
         if (!this.streamPaused) {
           this.streamPaused = true;
           for (const s of this.streamSubs) s.onState({ paused: true, reason: 'locked' });
@@ -663,7 +714,7 @@ export class ComputerService {
         return;
       }
       const thumbnail = await this.capturePrimaryThumbnail(this.streamProfile.maxDim);
-      if (myGen !== this.streamGen || this.streamSubs.size === 0) return;
+      if (shouldDropComputerStreamFrame(myGen, this.streamGen, this.streamSubs.size, taintGen, this.secretRegistry)) return;
       this.streamFailCount = 0;
       if (this.streamFailing) {
         this.streamFailing = false;
@@ -733,13 +784,14 @@ export class ComputerService {
     }
   }
 
-  /** 手动高质量单帧（手机端下拉刷新兜底）：保留锁屏隐私红线，复用审批截图同一取帧路径。 */
+  /** 手动高质量单帧（手机端下拉刷新兜底）：保留锁屏隐私红线与全局黑屏跨 release 双检。 */
   async captureNow(): Promise<{ data: string; width: number; height: number } | undefined> {
-    if (this.isLocked()) return undefined;
-    const data = await this.captureScreenJpeg({ recordManual: true });
-    if (!data) return undefined;
-    const sc = this.lastManualShotScale;
-    return { data, width: sc?.shotW ?? 0, height: sc?.shotH ?? 0 };
+    return captureNowWithComputerTaintGuard({
+      isLocked: () => this.isLocked(),
+      registry: this.secretRegistry,
+      captureJpeg: () => this.captureScreenJpeg({ recordManual: true }),
+      getManualScale: () => this.lastManualShotScale,
+    });
   }
 
   /**
@@ -752,7 +804,7 @@ export class ComputerService {
     assertSupportedComputerPlatform();
     this.assertDarwinAccessibility();
     if (!this.settings.get().computerUse) throw new Error(L('computer use 未开启', 'computer use is disabled'));
-    if (this.isLocked()) throw new Error('locked');
+    if (isComputerStreamLockedOrTainted(this.isLocked(), this.secretRegistry)) throw new Error('locked');
     await this.ensure();
     const ownership = decideRemoteInputOwner(this.effectiveOwner(), sessionId, this.sessionInfo, Date.now());
     if (ownership.decision === 'deny') {
@@ -764,7 +816,7 @@ export class ComputerService {
       if (this.lifecycleGen !== enqueuedGen || !this.settings.get().computerUse || this.status !== 'running' || !this.host.running) {
         throw new Error(L('桌面控制已停止或重新启动，请重试', 'Desktop control has stopped or restarted; please retry'));
       }
-      if (this.isLocked()) throw new Error('locked');
+      if (isComputerStreamLockedOrTainted(this.isLocked(), this.secretRegistry)) throw new Error('locked');
       const recheck = decideRemoteInputOwner(this.effectiveOwner(), sessionId, this.sessionInfo, Date.now());
       if (recheck.decision === 'deny') {
         throw new Error(recheck.reason);
@@ -1063,147 +1115,169 @@ export class ComputerService {
   private async run(def: ComputerToolDef, args: Record<string, unknown>, sessionId: string): Promise<ToolResult> {
     switch (def.name) {
       case 'screenshot': {
-        // 后台模式 + handle：PrintWindow 单窗口截图（被遮挡可截），并存
-        // 坐标映射供后续 handle 坐标动作换算。无 handle = 主屏全屏（现状）。
-        const handle = typeof args.handle === 'number' ? args.handle : undefined;
-        if (handle !== undefined) {
-          if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
-            return textResult(
-              L(
-                'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
-                'macOS Screen Recording permission is missing: enable CyberSlots in "System Settings -> Privacy & Security -> Screen Recording", restart the app, and try again.',
-              ),
-              true,
-            );
-          }
-          const win = (await this.host.call('capture_window', { handle }, WINDOW_CAPTURE_TIMEOUT_MS)) as
-            | { image?: string; handle?: number; w?: number; h?: number; imgW?: number; imgH?: number; blank?: boolean }
-            | undefined;
-          if (!win?.image || !win.w || !win.h || !win.imgW || !win.imgH) {
-            return textResult(
-              L(
-                '窗口截图失败（handle 无效 / 窗口已最小化 / 目标不支持）',
-                'Window screenshot failed (invalid handle, window minimized, or unsupported target)',
-              ),
-              true,
-            );
-          }
-          if (win.image.length > BUDGET.screenshotDataUrlMaxChars) {
-            log.warn('computer', 'window screenshot exceeds budget, dropped', { handle, chars: win.image.length });
-            return textResult(L('窗口截图超出预算上限，已丢弃', 'Window screenshot exceeded the size budget and was discarded'), true);
-          }
-          this.screenshot = `data:image/jpeg;base64,${win.image}`;
-          this.screenshotAt = Date.now();
-          this.screenshotSessionId = sessionId;
-          this.screenshotTarget = { kind: 'window', handle };
-          this.lastWinShot = { handle, winW: win.w, winH: win.h, imgW: win.imgW, imgH: win.imgH };
-          // 字节去重（blank 灰图不判不存：纯色图压缩后本就极小，省不出字节）：
-          // 与该会话该窗口上一帧逐字节相同 → 只回文本省图，连省封顶后强制回图。
-          if (!win.blank) {
-            const dup = this.dedupShot(sessionId, `win:${handle}:${win.imgW}x${win.imgH}`, win.image);
+        return guardComputerObserveCall({
+          registry: this.secretRegistry,
+          onBlocked: () => textResult(computerTaintBlockedMessage(), true),
+          run: async (isStillClean) => {
+            // 后台模式 + handle：PrintWindow 单窗口截图（被遮挡可截），并存
+            // 坐标映射供后续 handle 坐标动作换算。无 handle = 主屏全屏（现状）。
+            const handle = typeof args.handle === 'number' ? args.handle : undefined;
+            if (handle !== undefined) {
+              if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
+                return textResult(
+                  L(
+                    'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+                    'macOS Screen Recording permission is missing: enable CyberSlots in "System Settings -> Privacy & Security -> Screen Recording", restart the app, and try again.',
+                  ),
+                  true,
+                );
+              }
+              const win = (await this.host.call('capture_window', { handle }, WINDOW_CAPTURE_TIMEOUT_MS)) as
+                | { image?: string; handle?: number; w?: number; h?: number; imgW?: number; imgH?: number; blank?: boolean }
+                | undefined;
+              if (!isStillClean()) return textResult(computerTaintBlockedMessage(), true);
+              if (!win?.image || !win.w || !win.h || !win.imgW || !win.imgH) {
+                return textResult(
+                  L(
+                    '窗口截图失败（handle 无效 / 窗口已最小化 / 目标不支持）',
+                    'Window screenshot failed (invalid handle, window minimized, or unsupported target)',
+                  ),
+                  true,
+                );
+              }
+              if (win.image.length > BUDGET.screenshotDataUrlMaxChars) {
+                log.warn('computer', 'window screenshot exceeds budget, dropped', { handle, chars: win.image.length });
+                return textResult(L('窗口截图超出预算上限，已丢弃', 'Window screenshot exceeded the size budget and was discarded'), true);
+              }
+              this.screenshot = `data:image/jpeg;base64,${win.image}`;
+              this.screenshotAt = Date.now();
+              this.screenshotSessionId = sessionId;
+              this.screenshotTarget = { kind: 'window', handle };
+              this.lastWinShot = { handle, winW: win.w, winH: win.h, imgW: win.imgW, imgH: win.imgH };
+              // 字节去重（blank 灰图不判不存：纯色图压缩后本就极小，省不出字节）：
+              // 与该会话该窗口上一帧逐字节相同 → 只回文本省图，连省封顶后强制回图。
+              if (!win.blank) {
+                const dup = this.dedupShot(sessionId, `win:${handle}:${win.imgW}x${win.imgH}`, win.image);
+                if (dup !== undefined) {
+                  return textResult(
+                    L(
+                      `[screenshot] 窗口截图（handle=${handle}）与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+                        `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+                      `[screenshot] Window screenshot (handle=${handle}) is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
+                        `image will be re-sent after ${SHOT_DEDUP_MAX_STREAK}); minor visual changes may not reflect under lossy JPEG compression.`,
+                    ),
+                  );
+                }
+              }
+              // blank = 侧车判定近纯色空图（GPU 直出/被遮挡时 PrintWindow「成功」返回灰图，
+              // 实测 Firefox 被遮挡即如此）——必须明示模型不要据废图操作。
+              const blankWarn = win.blank
+                ? L(
+                    '⚠ 本图近乎纯色：目标窗口内容未真实绘制（被遮挡/GPU 直出时抓不到），不要据本图判断页面内容或坐标；可 activate 恢复后用主屏截图（不带 handle）。',
+                    ' WARNING: This image is nearly a solid color because the target window did not render into PrintWindow (occluded/GPU surface); do not rely on it for content or coordinates. Consider activate followed by a primary-display screenshot() without handle.',
+                  )
+                : L('（遮挡不影响，最小化不可）。', ' (occlusion does not affect capture, minimized windows cannot be captured).');
+              const note = L(
+                `[screenshot] 已捕获窗口 handle=${handle}${blankWarn}` +
+                  `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}，坐标有效 0–${win.imgW - 1}，0–${win.imgH - 1}，越界报错）。` +
+                  '后台坐标动作：传 handle=' +
+                  handle +
+                  ' + 本图像素坐标 x/y。',
+                `[screenshot] Captured window handle=${handle}${blankWarn} ` +
+                  `Image ${win.imgW}x${win.imgH} (window ${win.w}x${win.h}; valid coordinates 0–${win.imgW - 1}, 0–${win.imgH - 1}; out-of-range throws an error). ` +
+                  `For background coordinate actions: pass handle=${handle} with image pixel coordinates x/y.`,
+              );
+              return {
+                content: [
+                  { type: 'image', data: win.image, mimeType: 'image/jpeg' },
+                  { type: 'text', text: note },
+                ],
+              };
+            }
+            // 锁屏下 desktopCapturer 抓的是 Winlogon 安全桌面 → 必返空帧报错；read 闸口
+            // 放行后在此收口（handle 窗口截图走侧车 PrintWindow，不经 desktopCapturer 不受影响）。
+            if (this.isLocked())
+              return textResult(
+                L(
+                  '当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）',
+                  'Current Windows session is locked; cannot capture the screen (unlock and try again)',
+                ),
+                true,
+              );
+            const data = await this.captureScreenJpeg({ sessionId });
+            if (!isStillClean()) return textResult(computerTaintBlockedMessage(), true);
+            if (!data) return textResult(L('截图超出预算上限，已丢弃', 'Screenshot exceeded the size budget and was discarded'), true);
+            const dup = this.dedupShot(sessionId, 'screen', data);
             if (dup !== undefined) {
               return textResult(
                 L(
-                  `[screenshot] 窗口截图（handle=${handle}）与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+                  `[screenshot] 主屏截图与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
                     `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
-                  `[screenshot] Window screenshot (handle=${handle}) is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
+                  `[screenshot] Primary screen screenshot is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
                     `image will be re-sent after ${SHOT_DEDUP_MAX_STREAK}); minor visual changes may not reflect under lossy JPEG compression.`,
                 ),
               );
             }
-          }
-          // blank = 侧车判定近纯色空图（GPU 直出/被遮挡时 PrintWindow「成功」返回灰图，
-          // 实测 Firefox 被遮挡即如此）——必须明示模型不要据废图操作。
-          const blankWarn = win.blank
-            ? L(
-                '⚠ 本图近乎纯色：目标窗口内容未真实绘制（被遮挡/GPU 直出时抓不到），不要据本图判断页面内容或坐标；可 activate 恢复后用主屏截图（不带 handle）。',
-                ' WARNING: This image is nearly a solid color because the target window did not render into PrintWindow (occluded/GPU surface); do not rely on it for content or coordinates. Consider activate followed by a primary-display screenshot() without handle.',
-              )
-            : L('（遮挡不影响，最小化不可）。', ' (occlusion does not affect capture, minimized windows cannot be captured).');
-          const note = L(
-            `[screenshot] 已捕获窗口 handle=${handle}${blankWarn}` +
-              `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}，坐标有效 0–${win.imgW - 1}，0–${win.imgH - 1}，越界报错）。` +
-              '后台坐标动作：传 handle=' +
-              handle +
-              ' + 本图像素坐标 x/y。',
-            `[screenshot] Captured window handle=${handle}${blankWarn} ` +
-              `Image ${win.imgW}x${win.imgH} (window ${win.w}x${win.h}; valid coordinates 0–${win.imgW - 1}, 0–${win.imgH - 1}; out-of-range throws an error). ` +
-              `For background coordinate actions: pass handle=${handle} with image pixel coordinates x/y.`,
-          );
-          return {
-            content: [
-              { type: 'image', data: win.image, mimeType: 'image/jpeg' },
-              { type: 'text', text: note },
-            ],
-          };
-        }
-        // 锁屏下 desktopCapturer 抓的是 Winlogon 安全桌面 → 必返空帧报错；read 闸口
-        // 放行后在此收口（handle 窗口截图走侧车 PrintWindow，不经 desktopCapturer 不受影响）。
-        if (this.isLocked())
-          return textResult(
-            L(
-              '当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）',
-              'Current Windows session is locked; cannot capture the screen (unlock and try again)',
-            ),
-            true,
-          );
-        const data = await this.captureScreenJpeg({ sessionId });
-        if (!data) return textResult(L('截图超出预算上限，已丢弃', 'Screenshot exceeded the size budget and was discarded'), true);
-        const dup = this.dedupShot(sessionId, 'screen', data);
-        if (dup !== undefined) {
-          return textResult(
-            L(
-              `[screenshot] 主屏截图与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
-                `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
-              `[screenshot] Primary screen screenshot is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
-                `image will be re-sent after ${SHOT_DEDUP_MAX_STREAK}); minor visual changes may not reflect under lossy JPEG compression.`,
-            ),
-          );
-        }
-        const note = formatPrimaryScreenshotNote(this.lastShotScaleBySession.get(sessionId));
-        return {
-          content: [
-            { type: 'image', data, mimeType: 'image/jpeg' },
-            { type: 'text', text: note },
-          ],
-        };
+            const note = formatPrimaryScreenshotNote(this.lastShotScaleBySession.get(sessionId));
+            return {
+              content: [
+                { type: 'image', data, mimeType: 'image/jpeg' },
+                { type: 'text', text: note },
+              ],
+            };
+          },
+        });
       }
       case 'tree': {
-        const includeShell = args.includeShell === true;
-        const now = Date.now();
-        // 150ms TTL 仅省「同状态连续 tree」；任何 write 都会先失效（见 execute）。
-        if (
-          this.lastTreeText !== undefined &&
-          this.lastTreeIncludeShell === includeShell &&
-          now - this.lastTreeAt < TREE_CACHE_TTL_MS
-        ) {
-          return textResult(this.lastTreeText);
-        }
-        const tree = (await this.host.call('get_tree', includeShell ? { includeShell: true } : {})) as string;
-        this.lastTreeText = truncateMain(tree ?? '', BUDGET.treeMaxChars);
-        this.lastTreeIncludeShell = includeShell;
-        this.lastTreeAt = now;
-        return textResult(this.lastTreeText);
+        return guardComputerObserveCall({
+          registry: this.secretRegistry,
+          onBlocked: () => textResult(computerTaintBlockedMessage(), true),
+          run: async (isStillClean) => {
+            const includeShell = args.includeShell === true;
+            const now = Date.now();
+            // 150ms TTL 仅省「同状态连续 tree」；任何 write 都会先失效（见 execute）。
+            if (
+              this.lastTreeText !== undefined &&
+              this.lastTreeIncludeShell === includeShell &&
+              now - this.lastTreeAt < TREE_CACHE_TTL_MS
+            ) {
+              return textResult(this.lastTreeText);
+            }
+            const tree = (await this.host.call('get_tree', includeShell ? { includeShell: true } : {})) as string;
+            if (!isStillClean()) return textResult(computerTaintBlockedMessage(), true);
+            this.lastTreeText = truncateMain(tree ?? '', BUDGET.treeMaxChars);
+            this.lastTreeIncludeShell = includeShell;
+            this.lastTreeAt = now;
+            return textResult(this.lastTreeText);
+          },
+        });
       }
       case 'list_windows': {
-        const result = (await this.host.call('list_windows', {})) as {
-          windows?: Array<{
-            handle?: number;
-            pid?: number;
-            title?: string;
-            x?: number;
-            y?: number;
-            w?: number;
-            h?: number;
-            minimized?: boolean;
-          }>;
-        } | undefined;
-        const lines = (result?.windows ?? []).map(
-          (w) =>
-            `${w.handle ?? '?'}|${w.pid ?? '?'}|${w.title ?? ''}|${w.x ?? '?'},${w.y ?? '?'},${w.w ?? '?'},${w.h ?? '?'}|${w.minimized === true ? 'minimized' : ''}`,
-        );
-        const header = 'handle|pid|title|x,y,w,h|minimized';
-        return textResult(truncateMain([header, ...lines].join('\n'), BUDGET.treeMaxChars));
+        return guardComputerObserveCall({
+          registry: this.secretRegistry,
+          onBlocked: () => textResult(computerTaintBlockedMessage(), true),
+          run: async (isStillClean) => {
+            const result = (await this.host.call('list_windows', {})) as {
+              windows?: Array<{
+                handle?: number;
+                pid?: number;
+                title?: string;
+                x?: number;
+                y?: number;
+                w?: number;
+                h?: number;
+                minimized?: boolean;
+              }>;
+            } | undefined;
+            if (!isStillClean()) return textResult(computerTaintBlockedMessage(), true);
+            const lines = (result?.windows ?? []).map(
+              (w) =>
+                `${w.handle ?? '?'}|${w.pid ?? '?'}|${w.title ?? ''}|${w.x ?? '?'},${w.y ?? '?'},${w.w ?? '?'},${w.h ?? '?'}|${w.minimized === true ? 'minimized' : ''}`,
+            );
+            const header = 'handle|pid|title|x,y,w,h|minimized';
+            return textResult(truncateMain([header, ...lines].join('\n'), BUDGET.treeMaxChars));
+          },
+        });
       }
       case 'activate': {
         const params: Record<string, unknown> = {};
@@ -1302,27 +1376,34 @@ export class ComputerService {
         return textResult(L(`已等待 ${seconds}s`, `Waited ${seconds}s`));
       }
       case 'wait_for_window': {
-        const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().toLowerCase() : '';
-        const pid = typeof args.pid === 'number' ? args.pid : undefined;
-        if (!title && pid === undefined) return textResult(L('wait_for_window 需要 title 或 pid 参数', 'wait_for_window requires title or pid parameter'), true);
-        const timeoutMs = clampTimeoutMs(args.timeoutMs);
-        const deadline = Date.now() + timeoutMs;
-        for (;;) {
-          const result = (await this.host.call('list_windows', {})) as {
-            windows?: Array<{ title?: string; pid?: number }>;
-          } | undefined;
-          const matched = (result?.windows ?? []).find(
-            (w) => (pid !== undefined && w.pid === pid) || (title !== '' && (w.title ?? '').toLowerCase().includes(title)),
-          );
-          if (matched)
-            return textResult(
-              L(`已等到窗口：${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`, `Window appeared: ${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`),
-            );
-          if (Date.now() >= deadline) {
-            return textResult(L(`等待窗口超时（${timeoutMs}ms）`, `Timed out waiting for window (${timeoutMs}ms)`), true);
-          }
-          await cdpSleep(250);
-        }
+        return guardComputerObserveCall({
+          registry: this.secretRegistry,
+          onBlocked: () => textResult(computerTaintBlockedMessage(), true),
+          run: async (isStillClean) => {
+            const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().toLowerCase() : '';
+            const pid = typeof args.pid === 'number' ? args.pid : undefined;
+            if (!title && pid === undefined) return textResult(L('wait_for_window 需要 title 或 pid 参数', 'wait_for_window requires title or pid parameter'), true);
+            const timeoutMs = clampTimeoutMs(args.timeoutMs);
+            const deadline = Date.now() + timeoutMs;
+            for (;;) {
+              const result = (await this.host.call('list_windows', {})) as {
+                windows?: Array<{ title?: string; pid?: number }>;
+              } | undefined;
+              if (!isStillClean()) return textResult(computerTaintBlockedMessage(), true);
+              const matched = (result?.windows ?? []).find(
+                (w) => (pid !== undefined && w.pid === pid) || (title !== '' && (w.title ?? '').toLowerCase().includes(title)),
+              );
+              if (matched)
+                return textResult(
+                  L(`已等到窗口：${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`, `Window appeared: ${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`),
+                );
+              if (Date.now() >= deadline) {
+                return textResult(L(`等待窗口超时（${timeoutMs}ms）`, `Timed out waiting for window (${timeoutMs}ms)`), true);
+              }
+              await cdpSleep(250);
+            }
+          },
+        });
       }
       case 'launch':
         return this.runLaunch(args, sessionId);
@@ -1506,7 +1587,7 @@ export class ComputerService {
     return this.broker.answer(requestId, optionId);
   }
 
-  /** 审批卡动作回放素材：优先 desktopCapturer 抓取，无源时经侧车兜底 + 外发知悉。 */
+  /** 审批卡动作回放素材：优先 desktopCapturer 抓取，无源时经侧车兜底 + 外发知悉（tainted 态绝不复用截图缓存或抓屏）。 */
   private async buildPreview(
     def: ComputerToolDef,
     args: Record<string, unknown>,
@@ -1517,29 +1598,18 @@ export class ComputerService {
     if (typeof args.x === 'number') preview.x = args.x;
     if (typeof args.y === 'number') preview.y = args.y;
 
-    try {
-      const reqHandle = typeof args.handle === 'number' ? args.handle : undefined;
-      const reuseMatches =
-        reqHandle !== undefined
-          ? this.screenshotTarget.kind === 'window' && this.screenshotTarget.handle === reqHandle
-          : this.screenshotTarget.kind === 'screen';
-      const reuseWindowMs = reqHandle !== undefined ? 15_000 : PREVIEW_SCREENSHOT_REUSE_MS;
-      // 连续 write 的审批卡复用最近截屏（后台 handle 动作优先复用匹配的窗口图，避免回退抓用户前台遮挡画面）。
-      if (
-        this.screenshot &&
-        this.screenshotSessionId === sessionId &&
-        reuseMatches &&
-        this.screenshotAt > 0 &&
-        Date.now() - this.screenshotAt < reuseWindowMs
-      ) {
-        preview.previewImage = this.screenshot;
-      } else {
-        const data = await this.captureScreenJpeg();
-        if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
-      }
-    } catch {
-      /* 截图失败不阻塞审批 */
-    }
+    const previewImage = await resolvePreviewImageWithComputerTaintGuard({
+      registry: this.secretRegistry,
+      args,
+      sessionId,
+      screenshot: this.screenshot,
+      screenshotAt: this.screenshotAt,
+      screenshotSessionId: this.screenshotSessionId,
+      screenshotTarget: this.screenshotTarget,
+      previewReuseWindowMs: PREVIEW_SCREENSHOT_REUSE_MS,
+      captureScreenJpeg: () => this.captureScreenJpeg(),
+    });
+    if (previewImage) preview.previewImage = previewImage;
 
     const engine = this.sessionInfo?.(sessionId)?.engine;
     preview.outbound = {
@@ -1691,8 +1761,11 @@ export class ComputerService {
   }
 
   /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75；超预算先降质量重编、仍超再缩尺寸
-   *  重抓，全档仍超才丢弃（返回 undefined）。按 sessionId 独立记账 shot 映射，禁止跨会话串用。 */
+   *  重抓，全档仍超才丢弃（返回 undefined）。按 sessionId 独立记账 shot 映射，禁止跨会话串用；
+   *  全程受 `taintedGeneration()` 跨 release 双检保护，污染窗口零缓存写入。 */
   private async captureScreenJpeg(opts: { sessionId?: string; recordManual?: boolean } = {}): Promise<string | undefined> {
+    if (isComputerTainted(this.secretRegistry)) return undefined;
+    const genBefore = captureComputerTaintGen(this.secretRegistry);
     let thumbnail = await this.capturePrimaryThumbnail();
     let b64 = thumbnail.toJPEG(BUDGET.screenshotQuality).toString('base64');
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
@@ -1706,12 +1779,6 @@ export class ComputerService {
       log.warn('computer', 'screenshot exceeds budget after downgrade, dropped', { chars: b64.length });
       return undefined;
     }
-    if (opts.sessionId) {
-      this.screenshot = `data:image/jpeg;base64,${b64}`;
-      this.screenshotAt = Date.now();
-      this.screenshotSessionId = opts.sessionId;
-      this.screenshotTarget = { kind: 'screen' };
-    }
     const primary = screen.getPrimaryDisplay();
     const pointerSize = pointerSpaceSize(primary);
     const shot = thumbnail.getSize();
@@ -1722,12 +1789,24 @@ export class ComputerService {
       shotH: shot.height,
       displayKey: primaryDisplayKey(primary),
     };
-    if (opts.sessionId) {
-      this.lastShotScaleBySession.set(opts.sessionId, scale);
-    } else if (opts.recordManual) {
-      this.lastManualShotScale = scale;
-    }
-    return b64;
+    return commitCapturedScreenJpegIfClean({
+      genBefore,
+      registry: this.secretRegistry,
+      b64,
+      scale,
+      sessionId: opts.sessionId,
+      recordManual: opts.recordManual,
+      writeSessionCache: (sid, dataUrl, sc) => {
+        this.screenshot = dataUrl;
+        this.screenshotAt = Date.now();
+        this.screenshotSessionId = sid;
+        this.screenshotTarget = { kind: 'screen' };
+        this.lastShotScaleBySession.set(sid, sc);
+      },
+      writeManualScale: (sc) => {
+        this.lastManualShotScale = sc;
+      },
+    });
   }
 
   private activeShotScale(sessionId: string): ShotScale | undefined {
@@ -1800,46 +1879,26 @@ export class ComputerService {
 
   /**
    * 写后自动验证：取最新帧采样并与上一帧比对，产出 `[verify] 屏幕像素变化 N%`
-   * 摘要（<2% 追加「几乎无变化」提示）。首帧/分辨率变化/取帧失败 → 不产生摘要
-   * （不阻塞动作结果）；采样只保留内存最后一帧。
+   * 摘要（<2% 追加「几乎无变化」提示）。受保护上下文 tainted 时直接跳过（防视觉 oracle）。
    */
   private async verifyScreenChange(): Promise<string> {
-    try {
-      // 后台模式且存在最近窗口截图 → 用窗口 diff（被遮挡目标的主屏 diff 会
-      // 误报「无变化」）；窗口取帧失败回退主屏路径。跨窗口/屏窗切换时不互比。
-      if (this.isBg() && this.lastWinShot) {
-        const handle = this.lastWinShot.handle;
-        const sample = await this.captureWindowSample(handle);
-        if (!sample) {
-          // 窗口大概率已关闭：丢弃映射，后续动作自然要求重新 screenshot(handle)。
-          this.lastWinShot = undefined;
-        } else {
-          const targetKey = `win:${handle}`;
-          const prev = this.lastVerifyTarget === targetKey ? this.lastVerifySample : undefined;
-          this.lastVerifyTarget = targetKey;
-          this.lastVerifySample = sample;
-          if (!prev || prev.length !== sample.length) return '';
-          const pct = diffPercent(prev, sample);
-          const line = L(`[verify] 窗口像素变化 ${pct.toFixed(1)}%`, `[verify] Window pixel change ${pct.toFixed(1)}%`);
-          return pct < 2
-            ? L(`${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）`, `${line} (nearly unchanged; action may not have taken effect, consider screenshot to confirm)`)
-            : line;
-        }
-      }
-      const sample = await this.captureScreenSample();
-      if (!sample) return '';
-      const prev = this.lastVerifyTarget === 'screen' ? this.lastVerifySample : undefined;
-      this.lastVerifyTarget = 'screen';
-      this.lastVerifySample = sample;
-      if (!prev || prev.length !== sample.length) return '';
-      const pct = diffPercent(prev, sample);
-      const line = L(`[verify] 屏幕像素变化 ${pct.toFixed(1)}%`, `[verify] Screen pixel change ${pct.toFixed(1)}%`);
-      return pct < 2
-        ? L(`${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）`, `${line} (nearly unchanged; action may not have taken effect, consider screenshot to confirm)`)
-        : line;
-    } catch {
-      return '';
-    }
+    return runVerifyScreenChangeWithTaintGuard({
+      registry: this.secretRegistry,
+      isBg: this.isBg(),
+      lastWinShot: this.lastWinShot,
+      clearLastWinShot: () => {
+        this.lastWinShot = undefined;
+      },
+      captureWindowSample: (handle) => this.captureWindowSample(handle),
+      captureScreenSample: () => this.captureScreenSample(),
+      getPrevSample: (targetKey) =>
+        this.lastVerifyTarget === targetKey ? this.lastVerifySample : undefined,
+      setLastSample: (targetKey, sample) => {
+        this.lastVerifyTarget = targetKey;
+        this.lastVerifySample = sample;
+      },
+      diffPercent,
+    });
   }
 
   // ------------------------------------------------------------ 审计

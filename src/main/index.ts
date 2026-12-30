@@ -81,6 +81,9 @@ import { diffAntigravityPoolRemoteInvalidations, warmAntigravityAccountCatalog }
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
+import { setExternalCaptureSecretRegistry } from './webbrowser/externalCapture';
+import { handleSelectClientCertificate } from './webbrowser/webSecretTaintGuard';
+import { SecretContextRegistry } from './infra/secretContextRegistry';
 import { loadOutbox } from './outbox';
 import {
   QuitConfirmation,
@@ -1528,7 +1531,10 @@ function startApp(): void {
       getPool: () => agyPool,
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     });
-    webBrowser = new WebBrowserService(settings);
+    // 组合根唯一受保护上下文污点注册表（D17 叶子，零 browser⇄webbrowser 双向依赖，守 D8）。
+    const secretRegistry = new SecretContextRegistry();
+    setExternalCaptureSecretRegistry(secretRegistry);
+    webBrowser = new WebBrowserService(settings, undefined, secretRegistry);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
     // 故必须由缩放写入方主动通知重算。挂在这里（而非各调用点）是因为写入路径有三条：
@@ -1537,29 +1543,24 @@ function startApp(): void {
       syncMainZoomCss(mainWindow, settings);
       webBrowser?.refitPopups();
     });
-    // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
-    // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
+    // mTLS 客户端证书（§7.3 + Wave 4.1 出生期硬隔离）：只处理内置浏览器 partition 的请求；
+    // 隔离页签/客窗自出生起即禁止自动选择用户真实客户端证书并省略 url/subject 日志；
+    // 普通页签保留唯一匹配证书自动选择并对 url 日志脱敏。
     app.on('select-client-certificate', (event, wc, url, list, callback) => {
-      // Electron 44 起该事件也会为 net 模块请求与 utility process 请求派发，
-      // 此时 webContents 为 null（早期版本恒非 null）。无宿主视图即非内置浏览器
-      // partition 的请求，直接 callback() 放行。
-      //
-      // 注意 callback() 的语义是「**不提供**客户端证书继续请求」，不是「走 Chromium
-      // 默认证书选择」—— 本事件没有第二级默认选择，不选就是不选。对 net 请求而言这
-      // 正是升级前（事件不派发时）的行为，故语义与升级前一致。
-      if (!wc || !webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
-      if (list.length === 1 && list[0]) {
-        event.preventDefault();
-        log.info('web.cert', 'mTLS client certificate auto-selected', { url, subject: list[0].subjectName });
-        callback(list[0]);
-      } else {
-        log.warn('web.cert', 'mTLS client certificate selection skipped', { url, count: list.length });
-        callback();
-      }
+      handleSelectClientCertificate({
+        event,
+        wc,
+        url,
+        list,
+        callback: (cert) => (cert ? callback(cert as Electron.Certificate) : callback()),
+        webBrowser,
+        secretRegistry,
+        logger: log,
+      });
     });
     // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
-    browser = new BrowserService(settings, webBrowser);
-    computer = new ComputerService(settings);
+    browser = new BrowserService(settings, webBrowser, secretRegistry);
+    computer = new ComputerService(settings, secretRegistry);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
     if (!isHarness) {
       pet = new PetWindow(() => mainWindow, settings, sessions);
@@ -1846,6 +1847,7 @@ function startApp(): void {
       terminal,
       browser,
       computer,
+      secretRegistry,
       // 技能提案保存（skill.proposalSave）与桌面 IPC 共用同一个 SkillService 单例：
       // 两端的「回读权威消息 → 校验 → 落盘 → 投影 → 广播」必须只有一条链路，
       // 否则注册表单例/投影状态会出现两份视图。rpcHandler 在缺省时虽能按同一

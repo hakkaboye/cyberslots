@@ -24,6 +24,7 @@ import {
   buildPopupGuestWebPreferences,
   canTrustCertOnTab,
   findTabOrGuestByWc,
+  handleSelectClientCertificate,
   handleWebContextTainted,
   isBlockedIsolatedOrTaintedInput,
   IsolatedPartitionLifecycleTracker,
@@ -626,5 +627,72 @@ describe('webSecretTaintGuard (Wave 4 Step 4.1d)', () => {
     send.mockClear();
     doneHandler?.({}, 'cancelled');
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('handleSelectClientCertificate blocks mTLS auto-selection from birth on isolated tabs/guests with zero url/subject logging, and redacts normal user tab url', () => {
+    const registry = new SecretContextRegistry();
+    const part = formatBuiltinIsolatedPartition('s1', { kind: 'named', name: 'mtls' });
+    const ctxId = formatBuiltinSecretContextId(part);
+    const cert = { subjectName: 'CN=RealUserClientCert' };
+
+    const isoTab = makeTab({ id: 't-iso', partitionOverride: part, secretContextId: ctxId });
+    const userTab = makeTab({ id: 't-user', owner: 'user', partitionOverride: undefined, secretContextId: undefined });
+    const g = makeGroup([userTab, isoTab]);
+
+    const webBrowserStub = {
+      ownsWebContents: (id: number) => id === 10 || id === 11,
+      findTabOrGuestByWc: (id: number) => {
+        if (id === 10) return { g, tab: userTab, guest: false, isolated: false };
+        if (id === 11) return { g, tab: isoTab, guest: false, isolated: true, secretContextId: ctxId };
+        return null;
+      },
+    };
+
+    // 1. Isolated tab with single cert -> MUST preventDefault + callback() (no cert) and omit url & subject from logs
+    const preventIso = vi.fn();
+    const cbIso = vi.fn();
+    const infoIso = vi.fn();
+    const warnIso = vi.fn();
+    handleSelectClientCertificate({
+      event: { preventDefault: preventIso },
+      wc: { id: 11 },
+      url: 'https://corp.secret/login?token=topsecret#frag',
+      list: [cert],
+      callback: cbIso,
+      webBrowser: webBrowserStub,
+      secretRegistry: registry,
+      logger: { info: infoIso, warn: warnIso },
+    });
+    expect(preventIso).toHaveBeenCalledTimes(1);
+    expect(cbIso).toHaveBeenCalledWith();
+    expect(cbIso).not.toHaveBeenCalledWith(cert);
+    const isoLogPayload = JSON.stringify(infoIso.mock.calls);
+    expect(isoLogPayload).not.toContain('corp.secret');
+    expect(isoLogPayload).not.toContain('RealUserClientCert');
+
+    // 2. Normal user tab with single cert -> preserves auto-selection and redacts url query/hash
+    const preventUser = vi.fn();
+    const cbUser = vi.fn();
+    const infoUser = vi.fn();
+    handleSelectClientCertificate({
+      event: { preventDefault: preventUser },
+      wc: { id: 10 },
+      url: 'https://corp.example/login?token=topsecret&ok=1#frag',
+      list: [cert],
+      callback: cbUser,
+      webBrowser: webBrowserStub,
+      secretRegistry: registry,
+      logger: { info: infoUser, warn: vi.fn() },
+    });
+    expect(preventUser).toHaveBeenCalledTimes(1);
+    expect(cbUser).toHaveBeenCalledWith(cert);
+    expect(infoUser).toHaveBeenCalledWith(
+      'web.cert',
+      'mTLS client certificate auto-selected',
+      expect.objectContaining({
+        url: 'https://corp.example/login?token=***&ok=1',
+        subject: 'CN=RealUserClientCert',
+      }),
+    );
   });
 });

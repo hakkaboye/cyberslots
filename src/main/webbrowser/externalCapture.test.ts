@@ -5,30 +5,44 @@
  * electron / fsService / logger 全部 mock，不触发真实枚举与落盘。
  */
 
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
-const ipcHandlers = new Map<string, (e: { sender?: unknown }, arg?: unknown) => Promise<unknown>>();
+const extMocks = vi.hoisted(() => ({
+  ipcHandlers: new Map<string, (e: { sender?: unknown }, arg?: unknown) => Promise<unknown>>(),
+  getSources: vi.fn(async () => [] as Array<{ id: string; name: string; thumbnail: unknown }>),
+  saveTempAttachment: vi.fn((_bytes: Uint8Array, _ext: string): string => '/tmp/unused.png'),
+}));
+const ipcHandlers = extMocks.ipcHandlers;
+const getSourcesMock = extMocks.getSources;
+const saveTempAttachmentMock = extMocks.saveTempAttachment;
 vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] },
-  desktopCapturer: { getSources: vi.fn(async () => []) },
-  ipcMain: { handle: vi.fn((ch: string, fn: (e: { sender?: unknown }, arg?: unknown) => Promise<unknown>) => ipcHandlers.set(ch, fn)) },
+  desktopCapturer: { getSources: extMocks.getSources },
+  ipcMain: { handle: vi.fn((ch: string, fn: (e: { sender?: unknown }, arg?: unknown) => Promise<unknown>) => extMocks.ipcHandlers.set(ch, fn)) },
   nativeImage: { createFromBuffer: vi.fn() },
   screen: { getAllDisplays: () => [] },
 }));
 
-vi.mock('../fs/fsService', () => ({ saveTempAttachment: vi.fn() }));
+vi.mock('../fs/fsService', () => ({ saveTempAttachment: extMocks.saveTempAttachment }));
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
 import { IPC } from '@shared/ipc';
+import { SecretContextRegistry } from '../infra/secretContextRegistry';
 import {
+  captureExternalWindow,
   fullResThumbSize,
   handleToId,
   isAnnotatableWindow,
+  listExternalWindows,
   mergeWindowLists,
   registerExternalCaptureIpc,
   setExternalCaptureMainGuard,
+  setExternalCaptureSecretRegistry,
 } from './externalCapture';
 
 describe('isAnnotatableWindow', () => {
@@ -129,5 +143,74 @@ describe('registerExternalCaptureIpc 主窗发送方守卫', () => {
     expect(await capHandler({ sender: { id: 1 } }, undefined)).toBeNull();
     expect(await capHandler({ sender: { id: 1 } }, null)).toBeNull();
     setExternalCaptureMainGuard(null);
+  });
+
+  it('通道 E 污点守卫：入口 tainted 直接短路，抓取/枚举挂起期间发生 taint -> releaseContext 丢弃旧结果并删除已落盘临时附件', async () => {
+    const registry = new SecretContextRegistry();
+    const ctxId = 'builtin:iso-agent-n:s1:secret';
+    setExternalCaptureSecretRegistry(registry);
+    try {
+      // 1. 入口已 tainted 直接返回 [] / null，不调 desktopCapturer
+      registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
+      getSourcesMock.mockClear();
+      expect(await listExternalWindows()).toEqual([]);
+      expect(await captureExternalWindow('100')).toBeNull();
+      expect(getSourcesMock).not.toHaveBeenCalled();
+
+      // 2. 释放后发起枚举，挂起期间 taint -> releaseContext -> 丢弃旧窗口列表
+      registry.releaseContext(ctxId);
+      let resolveList!: (v: Array<{ id: string; name: string; thumbnail: unknown }>) => void;
+      getSourcesMock.mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveList = r;
+          }),
+      );
+      const listPromise = listExternalWindows();
+      registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
+      registry.releaseContext(ctxId);
+      resolveList([
+        {
+          id: '555',
+          name: 'Secret Window',
+          thumbnail: { isEmpty: () => false, toDataURL: () => 'data:image/png;base64,AAA' },
+        },
+      ]);
+      expect(await listPromise).toEqual([]);
+
+      // 3. 发起截图，挂起期间 taint -> releaseContext -> 删除已建临时附件并返回 null
+      const tmpDir = mkdtempSync(join(tmpdir(), 'cyberslots-extcap-taint-'));
+      const tempAttachment = join(tmpDir, 'leaked.png');
+      saveTempAttachmentMock.mockImplementationOnce(() => {
+        writeFileSync(tempAttachment, Buffer.from('FAKE_PNG'));
+        return tempAttachment;
+      });
+      let resolveCap!: (v: Array<{ id: string; name: string; thumbnail: unknown }>) => void;
+      getSourcesMock.mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveCap = r;
+          }),
+      );
+      const capPromise = captureExternalWindow('555');
+      registry.markTainted(ctxId, { sessionId: 's1', reason: 'secret-fill' });
+      registry.releaseContext(ctxId);
+      resolveCap([
+        {
+          id: '555',
+          name: 'Secret Window',
+          thumbnail: {
+            isEmpty: () => false,
+            getSize: () => ({ width: 800, height: 600 }),
+            toPNG: () => Buffer.from('FAKE_PNG'),
+            toDataURL: () => 'data:image/png;base64,AAA',
+          },
+        },
+      ]);
+      expect(await capPromise).toBeNull();
+      expect(existsSync(tempAttachment)).toBe(false);
+    } finally {
+      setExternalCaptureSecretRegistry(null);
+    }
   });
 });

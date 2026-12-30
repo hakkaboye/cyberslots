@@ -42,11 +42,23 @@ import type { BrowserService } from '../browser/BrowserService';
 import type { ScreencastFrameOut, ScreencastStateOut } from '../browser/browserScreencast';
 import type { ComputerService, ComputerStreamFrame, ComputerStreamState } from '../computer/ComputerService';
 import { computerUseSessionSupported } from '../computer/platform';
+import type { SecretContextId, SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
 import { wireClearField } from './RemoteProjectionSubscriber';
 import { SCREENCAST_ERR, type InputUnlockManager } from './inputUnlock';
 import { ScreencastHostRouter, type ScreencastHostMapping } from './screencastHostRouting';
+import {
+  canDispatchScreencastFrame,
+  handleScreencastHubReleased,
+  handleScreencastHubTainted,
+  isBrowserTargetTainted,
+  isComputerSourceTaintBlocked,
+  isTaintedScreencastError,
+  runScreencastSnapshotWithTaintGuard,
+  stripInternalScreencastFrame,
+  type ScreencastHubTaintHost,
+} from './screencastTaintGuard';
 
 export type { ScreencastHostMapping };
 
@@ -109,6 +121,8 @@ const KEY_MAP: Record<string, { browser: string; computer: string }> = {
 interface DeferredFrame {
   frame: RemoteScreencastFrame;
   jpeg?: Buffer;
+  /** 仅主进程内部追踪所属秘密上下文，绝不序列化外发。 */
+  secretContextId?: SecretContextId;
 }
 
 interface Subscription {
@@ -154,6 +168,8 @@ interface SessionStream {
   frameSeq: number;
   lastFrame?: RemoteScreencastFrame;
   lastJpeg?: Buffer;
+  /** `lastFrame` 所属秘密上下文 ID（仅主进程内部使用，绝不出主机）。 */
+  lastFrameContextId?: SecretContextId;
   profileIdx: number;
   retryTimer?: NodeJS.Timeout;
   lastDegradeAt: number;
@@ -174,6 +190,8 @@ export interface ScreencastHubDeps {
   unlock: InputUnlockManager;
   browser?: BrowserService;
   computer?: ComputerService;
+  /** 跨层受保护上下文污点注册表（通道 E 守卫，由组合根单实例注入）。 */
+  secretRegistry?: SecretContextRegistry;
   pushTo: RemotePushToFn;
   pushAll: RemotePushFn;
   /** 二进制帧单播（JPEG 原始字节；RemoteService 经腿 sendBinary → relay 原样转发；返回 false 表示背压丢弃）。 */
@@ -225,7 +243,45 @@ export class ScreencastHub {
         ),
       );
     }
+    if (deps.secretRegistry) {
+      const taintHost = this.createTaintHost();
+      this.unsubscribeServices.push(
+        deps.secretRegistry.onTainted((ctxId) => {
+          if (!this.disposed) handleScreencastHubTainted(taintHost, ctxId);
+        }),
+        deps.secretRegistry.onReleased(() => {
+          if (!this.disposed) handleScreencastHubReleased(taintHost);
+        }),
+      );
+    }
     this.upgradeTimer = setInterval(() => this.scanUpgrades(), UPGRADE_SCAN_MS);
+  }
+
+  private createTaintHost(): ScreencastHubTaintHost {
+    return {
+      streams: this.streams,
+      secretRegistry: this.deps.secretRegistry,
+      browser: this.deps.browser,
+      resolveBrowserTargetSessionId: (sid) => this.router.resolveBrowserTargetSessionId(sid),
+      stopGlobalComputerSource: () => {
+        if (this.computerHandle) {
+          this.computerHandle.stop();
+          this.computerHandle = undefined;
+        }
+        this.computerRefs = 0;
+        this.computerLastRaw = undefined;
+        this.computerLastRawAt = 0;
+        this.computerState = { paused: true, reason: 'locked' };
+      },
+      resetGlobalComputerPausedState: () => {
+        if (this.computerState.paused && this.computerState.reason === 'locked' && !this.computerHandle) {
+          this.computerState = { paused: false };
+        }
+      },
+      pushStreamState: (stream, partial) => this.pushState(stream as SessionStream, partial),
+      reevaluateStream: (stream) => this.reevaluate(stream as SessionStream),
+      updateObservers: () => this.updateObservers(),
+    };
   }
 
   /** 口令放行管理器（rpcHandler 的 unlockInput 委托）。 */
@@ -291,9 +347,13 @@ export class ScreencastHub {
     }
     log.info(SCOPE, 'subscribed', { sessionId, desired, conns: stream.subs.size, binary, ack });
     this.reevaluate(stream);
-    // 新订阅者立即补最新帧（秒显，仅当帧新鲜且非跨源旧帧）+ 状态快照。
-    if (stream.lastFrame && Date.now() - stream.lastFrame.timestamp <= FRESH_REPLAY_MS) {
-      this.sendFrame(stream, sub, stream.lastFrame, stream.lastJpeg);
+    // 新订阅者立即补最新帧（秒显，仅当帧新鲜且非跨源旧帧、且通过污点复核）+ 状态快照。
+    if (
+      stream.lastFrame &&
+      Date.now() - stream.lastFrame.timestamp <= FRESH_REPLAY_MS &&
+      this.canDispatchFrame(stream, stream.lastFrame.kind, stream.lastFrameContextId)
+    ) {
+      this.sendFrame(stream, sub, stream.lastFrame, stream.lastJpeg, stream.lastFrameContextId);
     }
     this.pushStateTo(sub, stream, {}, true);
     this.updateObservers();
@@ -343,8 +403,12 @@ export class ScreencastHub {
           stream.suspended = false;
           if (this.resumeSuspendedSource(stream)) this.updateObservers();
         } else {
-          if (stream.lastFrame && Date.now() - stream.lastFrame.timestamp <= FRESH_REPLAY_MS) {
-            this.sendFrame(stream, sub, stream.lastFrame, stream.lastJpeg);
+          if (
+            stream.lastFrame &&
+            Date.now() - stream.lastFrame.timestamp <= FRESH_REPLAY_MS &&
+            this.canDispatchFrame(stream, stream.lastFrame.kind, stream.lastFrameContextId)
+          ) {
+            this.sendFrame(stream, sub, stream.lastFrame, stream.lastJpeg, stream.lastFrameContextId);
           }
           this.nudgeActiveSource(stream);
         }
@@ -400,6 +464,7 @@ export class ScreencastHub {
     stream.browserTargetSessionId = undefined;
     stream.lastFrame = undefined;
     stream.lastJpeg = undefined;
+    stream.lastFrameContextId = undefined;
     if (stream.computerAttached) {
       stream.computerAttached = false;
       this.releaseComputerStream();
@@ -447,7 +512,24 @@ export class ScreencastHub {
   private kindAvailable(kind: RemoteScreencastKind): boolean {
     const s = this.deps.settings.get();
     if (kind === 'browser') return !!this.deps.browser && s.browserUse?.enabled === true;
+    if (isComputerSourceTaintBlocked(this.deps.secretRegistry)) return false;
     return !!this.deps.computer && s.computerUse === true && computerUseSessionSupported();
+  }
+
+  private canDispatchFrame(
+    stream: SessionStream,
+    kind: RemoteScreencastKind,
+    frameContextId?: SecretContextId,
+  ): boolean {
+    const targetSid =
+      stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId);
+    return canDispatchScreencastFrame({
+      kind,
+      frameContextId,
+      targetSessionId: targetSid,
+      browser: this.deps.browser,
+      secretRegistry: this.deps.secretRegistry,
+    });
   }
 
   private chooseKind(stream: SessionStream): RemoteScreencastKind | null {
@@ -525,6 +607,7 @@ export class ScreencastHub {
       kind === 'browser' ? (browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId)) : undefined;
     stream.lastFrame = undefined;
     stream.lastJpeg = undefined;
+    stream.lastFrameContextId = undefined;
     for (const sub of stream.subs.values()) sub.deferred = undefined;
     this.pushState(stream, { activeKind: kind, paused: kind === null, reason: kind === null ? 'unavailable' : undefined, degraded: undefined, message: undefined });
     if (kind === 'browser') this.startBrowserSource(stream);
@@ -533,6 +616,21 @@ export class ScreencastHub {
 
   private scheduleRetry(stream: SessionStream): void {
     if (stream.retryTimer || stream.suspended) return;
+    if (stream.activeKind === 'computer' && isComputerSourceTaintBlocked(this.deps.secretRegistry)) return;
+    if (stream.activeKind === 'browser') {
+      const targetSid =
+        stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId);
+      if (
+        isBrowserTargetTainted({
+          targetSessionId: targetSid,
+          browser: this.deps.browser,
+          secretRegistry: this.deps.secretRegistry,
+          knownContextId: stream.lastFrameContextId,
+        })
+      ) {
+        return;
+      }
+    }
     stream.retryTimer = setTimeout(() => {
       stream.retryTimer = undefined;
       if (this.disposed || stream.subs.size === 0 || stream.suspended) return;
@@ -545,57 +643,73 @@ export class ScreencastHub {
 
   // ------------------------------------------------------------ 帧分发与端到端流控
 
-  /** 按订阅能力分流：跳过后台连接、执行 ack 滑动窗口与宿主背压门控、按需复用 JPEG Buffer。 */
-  private sendFrame(stream: SessionStream, sub: Subscription, frame: RemoteScreencastFrame, sharedJpeg?: Buffer): void {
+  /** 按订阅能力分流：跳过后台连接、执行污点二次复核、ack 滑动窗口与宿主背压门控、按需复用 JPEG Buffer。 */
+  private sendFrame(
+    stream: SessionStream,
+    sub: Subscription,
+    frame: RemoteScreencastFrame,
+    sharedJpeg?: Buffer,
+    frameContextId?: SecretContextId,
+  ): void {
     if (sub.hidden) return;
+    if (!this.canDispatchFrame(stream, frame.kind, frameContextId)) {
+      sub.deferred = undefined;
+      return;
+    }
+    const cleanFrame = stripInternalScreencastFrame(frame);
     const now = Date.now();
     if (sub.ack) {
       const inFlight = sub.lastSentFrameId - sub.lastAckedFrameId;
       if (inFlight >= MAX_IN_FLIGHT_FRAMES && now - sub.lastSentAt < ACK_STALL_TIMEOUT_MS) {
-        sub.deferred = { frame, jpeg: sharedJpeg };
+        sub.deferred = { frame: cleanFrame, jpeg: sharedJpeg, secretContextId: frameContextId };
         return;
       }
     }
     if (sub.binary) {
-      const jpeg = sharedJpeg ?? (frame.data ? Buffer.from(frame.data, 'base64') : undefined);
+      const jpeg = sharedJpeg ?? (cleanFrame.data ? Buffer.from(cleanFrame.data, 'base64') : undefined);
       if (!jpeg) return;
-      const ok = this.deps.pushBinaryTo(sub.connId, frame, jpeg);
+      const ok = this.deps.pushBinaryTo(sub.connId, cleanFrame, jpeg);
       if (ok === false) {
         stream.lastBackpressureAt = now;
-        sub.deferred = { frame, jpeg };
+        sub.deferred = { frame: cleanFrame, jpeg, secretContextId: frameContextId };
         return;
       }
-      sub.lastSentFrameId = frame.frameId;
+      sub.lastSentFrameId = cleanFrame.frameId;
       sub.lastSentAt = now;
       sub.deferred = undefined;
       return;
     }
     // 兼容老客户端 JSON base64 通道：仅在存在老客户端时惰性编码。
-    const wireFrame = frame.data
-      ? frame
+    const wireFrame = cleanFrame.data
+      ? cleanFrame
       : sharedJpeg
-        ? { ...frame, data: sharedJpeg.toString('base64') }
-        : frame;
+        ? { ...cleanFrame, data: sharedJpeg.toString('base64') }
+        : cleanFrame;
     if (!wireFrame.data) return;
     this.deps.pushTo(sub.connId, 'screencast.frame', wireFrame);
-    sub.lastSentFrameId = frame.frameId;
+    sub.lastSentFrameId = cleanFrame.frameId;
     sub.lastSentAt = now;
     sub.deferred = undefined;
   }
 
-  private fanoutFrame(stream: SessionStream, frame: RemoteScreencastFrame, rawJpeg?: Buffer): void {
+  private fanoutFrame(
+    stream: SessionStream,
+    frame: RemoteScreencastFrame,
+    rawJpeg?: Buffer,
+    frameContextId?: SecretContextId,
+  ): void {
     let jpeg = rawJpeg;
     let jsonFrame: RemoteScreencastFrame | undefined;
     for (const sub of stream.subs.values()) {
       if (sub.hidden) continue;
       if (sub.binary) {
         if (!jpeg && frame.data) jpeg = Buffer.from(frame.data, 'base64');
-        this.sendFrame(stream, sub, frame, jpeg);
+        this.sendFrame(stream, sub, frame, jpeg, frameContextId);
       } else {
         if (!jsonFrame) {
           jsonFrame = frame.data ? frame : jpeg ? { ...frame, data: jpeg.toString('base64') } : frame;
         }
-        this.sendFrame(stream, sub, jsonFrame, jpeg);
+        this.sendFrame(stream, sub, jsonFrame, jpeg, frameContextId);
       }
     }
   }
@@ -607,6 +721,17 @@ export class ScreencastHub {
     if (!browser || stream.browserStarting || this.disposed || stream.suspended) return;
     const targetSessionId = stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(stream.sessionId);
     stream.browserTargetSessionId = targetSessionId;
+    if (
+      isBrowserTargetTainted({
+        targetSessionId,
+        browser,
+        secretRegistry: this.deps.secretRegistry,
+        knownContextId: stream.lastFrameContextId,
+      })
+    ) {
+      this.pushState(stream, { paused: true, reason: 'locked', degraded: undefined, message: undefined });
+      return;
+    }
     const startSeq = ++stream.browserStartSeq;
     stream.browserStarting = true;
     stream.browserRestartPending = false;
@@ -630,8 +755,19 @@ export class ScreencastHub {
           return;
         }
         stream.browserStarting = false;
-        // 等待期间订阅已空/已切源/已暂停 → 立即停掉新流。
-        if (this.disposed || stream.subs.size === 0 || stream.activeKind !== 'browser' || stream.suspended) {
+        // 等待期间订阅已空/已切源/已暂停/已 tainted → 立即停掉新流。
+        if (
+          this.disposed ||
+          stream.subs.size === 0 ||
+          stream.activeKind !== 'browser' ||
+          stream.suspended ||
+          isBrowserTargetTainted({
+            targetSessionId,
+            browser,
+            secretRegistry: this.deps.secretRegistry,
+            knownContextId: stream.lastFrameContextId,
+          })
+        ) {
           void handle.stop();
           return;
         }
@@ -646,6 +782,11 @@ export class ScreencastHub {
         if (stream.browserStartSeq !== startSeq) return;
         stream.browserStarting = false;
         stream.browserRestartPending = false;
+        if (isTaintedScreencastError(err)) {
+          if (stream.subs.size === 0 || stream.suspended) return;
+          this.pushState(stream, { paused: true, reason: 'locked', degraded: undefined, message: undefined });
+          return;
+        }
         if (err instanceof Error && err.name === 'ReuseNoPageError') {
           log.info(SCOPE, 'browser source awaiting live page', { sessionId: stream.sessionId, targetSessionId });
           if (stream.subs.size === 0 || stream.suspended) return;
@@ -668,6 +809,14 @@ export class ScreencastHub {
 
   private onBrowserFrame(stream: SessionStream, f: ScreencastFrameOut): void {
     if (stream.subs.size === 0 || stream.suspended) return;
+    if (!this.canDispatchFrame(stream, 'browser', f.secretContextId)) {
+      if (stream.browserCast) {
+        void stream.browserCast.stop().catch(() => undefined);
+        stream.browserCast = undefined;
+      }
+      this.pushState(stream, { paused: true, reason: 'locked', degraded: undefined, message: undefined });
+      return;
+    }
     const now = Date.now();
     stream.lastSourceFrameAt = now;
     const frame: RemoteScreencastFrame = {
@@ -687,7 +836,8 @@ export class ScreencastHub {
     };
     stream.lastFrame = frame;
     stream.lastJpeg = f.jpeg;
-    this.fanoutFrame(stream, frame, f.jpeg);
+    stream.lastFrameContextId = f.secretContextId;
+    this.fanoutFrame(stream, frame, f.jpeg, f.secretContextId);
   }
 
   private onBrowserState(stream: SessionStream, s: ScreencastStateOut): void {
@@ -705,6 +855,10 @@ export class ScreencastHub {
   private attachComputerStream(stream: SessionStream): void {
     const computer = this.deps.computer;
     if (!computer || this.disposed || stream.suspended) return;
+    if (isComputerSourceTaintBlocked(this.deps.secretRegistry)) {
+      this.pushState(stream, { paused: true, reason: 'locked', degraded: undefined, message: undefined });
+      return;
+    }
     stream.computerAttached = true;
     this.computerRefs++;
     if (!this.computerHandle) {
@@ -738,6 +892,7 @@ export class ScreencastHub {
   }
 
   private onComputerFrame(raw: ComputerStreamFrame): void {
+    if (isComputerSourceTaintBlocked(this.deps.secretRegistry)) return;
     const capturedAt = Date.now();
     this.computerLastRaw = raw;
     this.computerLastRawAt = capturedAt;
@@ -763,6 +918,7 @@ export class ScreencastHub {
     };
     stream.lastFrame = frame;
     stream.lastJpeg = raw.jpeg;
+    stream.lastFrameContextId = undefined;
     this.fanoutFrame(stream, frame, raw.jpeg);
   }
 
@@ -899,24 +1055,16 @@ export class ScreencastHub {
   // ------------------------------------------------------------ 手动单帧
 
   async snapshot(sessionId: string): Promise<RemoteScreencastSnapshotResult> {
-    const stream = this.streams.get(sessionId);
-    const kind =
-      stream?.activeKind ??
-      (this.kindAvailable('browser') && this.router.hasKnownBrowserTarget(sessionId)
-        ? 'browser'
-        : this.kindAvailable('computer')
-          ? 'computer'
-          : null);
-    if (kind === 'browser' && this.deps.browser) {
-      const targetSid = stream?.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(sessionId);
-      const r = await this.deps.browser.captureNow(targetSid).catch(() => undefined);
-      return { frame: r ? { kind: 'browser', data: r.data, width: r.width, height: r.height, timestamp: Date.now() } : null };
-    }
-    if (kind === 'computer' && this.deps.computer) {
-      const r = await this.deps.computer.captureNow().catch(() => undefined);
-      return { frame: r ? { kind: 'computer', data: r.data, width: r.width, height: r.height, timestamp: Date.now() } : null };
-    }
-    return { frame: null };
+    return runScreencastSnapshotWithTaintGuard({
+      sessionId,
+      stream: this.streams.get(sessionId),
+      secretRegistry: this.deps.secretRegistry,
+      browser: this.deps.browser,
+      computer: this.deps.computer,
+      kindAvailable: (k) => this.kindAvailable(k),
+      hasKnownBrowserTarget: (sid) => this.router.hasKnownBrowserTarget(sid),
+      resolveBrowserTargetSessionId: (sid) => this.router.resolveBrowserTargetSessionId(sid),
+    });
   }
 
   // ------------------------------------------------------------ 触控接管
@@ -945,6 +1093,9 @@ export class ScreencastHub {
       kind === 'browser'
         ? (stream.browserTargetSessionId ?? this.router.resolveBrowserTargetSessionId(sessionId))
         : this.router.resolveComputerInputSessionId(sessionId);
+    if (!this.canDispatchFrame(stream, kind, stream.lastFrameContextId)) {
+      throw new RemoteError(SCREENCAST_ERR.unavailable, kind === 'computer' ? 'desktop_locked' : 'input_failed');
+    }
     try {
       await svc.remoteInput(targetSid, action);
     } catch (err) {
@@ -1043,7 +1194,9 @@ export class ScreencastHub {
       if (sub.deferred && !sub.hidden) {
         const pending = sub.deferred;
         sub.deferred = undefined;
-        this.sendFrame(stream, sub, pending.frame, pending.jpeg);
+        if (this.canDispatchFrame(stream, pending.frame.kind, pending.secretContextId)) {
+          this.sendFrame(stream, sub, pending.frame, pending.jpeg, pending.secretContextId);
+        }
       }
     }
     // 2. 滞后降档 / 健康回执

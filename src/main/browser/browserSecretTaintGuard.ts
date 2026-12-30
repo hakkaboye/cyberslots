@@ -1296,6 +1296,28 @@ export async function buildApprovalPayloadWithTaintGuard(opts: {
   };
 }
 
+/** 通道 E（BrowserService 活动上下文查询）：供 ScreencastHub 无分支判定目标会话活动页是否已 tainted。 */
+export function resolveSessionActiveSecretContextId(
+  pages: ReadonlyMap<string, SessionBucket>,
+  host: BrowserHostLike,
+  sessionId: string,
+): SecretContextId | undefined {
+  const bucket = pages.get(sessionId);
+  if (!bucket) return undefined;
+  return resolvePageSecretContextId(bucket, bucket.activePage(), resolvePageDriver(host), sessionId);
+}
+
+export function isSessionActiveTargetTainted(
+  pages: ReadonlyMap<string, SessionBucket>,
+  host: BrowserHostLike,
+  secretRegistry: SecretContextRegistry | undefined,
+  sessionId: string,
+): boolean {
+  if (!secretRegistry) return false;
+  const ctxId = resolveSessionActiveSecretContextId(pages, host, sessionId);
+  return Boolean(ctxId && secretRegistry.isContextTainted(ctxId));
+}
+
 /** 通道 E（BrowserService.captureNow 侧）：入口、sessionPage 后、captureJpeg 后三重复核 taint 与 `taintedGeneration()`。 */
 export async function captureNowWithTaintGuard(opts: {
   sessionId: string;

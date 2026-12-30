@@ -665,6 +665,70 @@ export function redactFailLoadDescForTab(
   return desc;
 }
 
+/**
+ * mTLS 客户端证书出生期隔离处理器（供 `src/main/index.ts` `app.on('select-client-certificate')` 无分支委托）：
+ * - 在检查 `list.length` 之前先按 `findTabOrGuestByWc(wc.id)` 解析归属；
+ * - 非本内置浏览器所属 `wc` 直接 `callback()` 放行；
+ * - 任何隔离分区（自出生起）或 tainted 上下文（含 `ownsWebContents` 为真但未命中非隔离页签/客窗的 fail-closed 兜底）
+ *   一律 `event.preventDefault(); callback();`，且日志同时省略 `url` 与 `subject`；
+ * - 普通用户页签 / 普通 SSO 客窗保留唯一证书自动选择行为并将 `url` 经 `redactUrlForTool` 脱敏。
+ */
+export function handleSelectClientCertificate(opts: {
+  event: { preventDefault(): void };
+  wc: { id: number } | null | undefined;
+  url: string;
+  list: ReadonlyArray<{ subjectName?: string }>;
+  callback: (cert?: unknown) => void;
+  webBrowser?: {
+    ownsWebContents(webContentsId: number): boolean;
+    findTabOrGuestByWc(webContentsId: number): WebContentsOwnerHit | null;
+  };
+  secretRegistry?: SecretContextRegistry;
+  logger: {
+    info(scope: string, msg: string, data?: Record<string, unknown>): void;
+    warn(scope: string, msg: string, data?: Record<string, unknown>): void;
+  };
+}): void {
+  const { event, wc, url, list, callback, webBrowser, secretRegistry, logger } = opts;
+  if (!wc || !webBrowser) {
+    callback();
+    return;
+  }
+  const hit = webBrowser.findTabOrGuestByWc(wc.id);
+  const owned = Boolean(hit) || webBrowser.ownsWebContents(wc.id);
+  if (!owned) {
+    callback();
+    return;
+  }
+  const isBlocked =
+    !hit ||
+    hit.isolated ||
+    Boolean(hit.secretContextId && secretRegistry?.isContextTainted(hit.secretContextId));
+  if (isBlocked) {
+    event.preventDefault();
+    logger.info('web.cert', 'mTLS client certificate auto-selection blocked for isolated/tainted context', {
+      count: list.length,
+    });
+    callback();
+    return;
+  }
+  const safeUrl = redactUrlForTool(url);
+  if (list.length === 1 && list[0]) {
+    event.preventDefault();
+    logger.info('web.cert', 'mTLS client certificate auto-selected', {
+      url: safeUrl,
+      subject: list[0].subjectName,
+    });
+    callback(list[0]);
+  } else {
+    logger.warn('web.cert', 'mTLS client certificate selection skipped', {
+      url: safeUrl,
+      count: list.length,
+    });
+    callback();
+  }
+}
+
 export function markTabPreloadError(
   tab: Pick<WebTab, 'partitionOverride' | 'secretContextId'> | undefined | null,
   registry?: SecretContextRegistry,

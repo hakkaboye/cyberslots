@@ -142,6 +142,7 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
 import type { BrowserService } from '../browser/BrowserService';
 import type { ComputerService } from '../computer/ComputerService';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 import { TaskProgressCoalescer } from './taskProgressCoalescer';
@@ -242,6 +243,8 @@ export interface RemoteServiceDeps {
     browser?: BrowserService;
     /** 可选：画面观测 computer 源（缺省 = computer 源不可用降级）。 */
     computer?: ComputerService;
+    /** 可选：跨层受保护上下文污点注册表（组合根单实例注入，通道 E 守卫）。 */
+    secretRegistry?: SecretContextRegistry;
     /** 可选：手机端修改公开设置后的通知（桌面渲染层 settings 跟手，防旧快照整表写回）。 */
     onSettingsChanged?: (settings: AppSettings) => void;
     /** 可选：技能管理器单例（skill.proposalSave/status 与桌面 IPC 共用同一入口；
@@ -385,6 +388,7 @@ export class RemoteService {
       unlock: this.inputUnlock,
       ...(deps.browser ? { browser: deps.browser } : {}),
       ...(deps.computer ? { computer: deps.computer } : {}),
+      secretRegistry: deps.secretRegistry,
       pushTo: (connId, method, params) => this.pushTo(connId, method, params),
       pushAll: (method, params) => this.push(method, params),
       pushBinaryTo: (connId, frame, jpeg) => this.pushScreencastBinary(connId, frame, jpeg),

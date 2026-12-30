@@ -31,6 +31,7 @@ import { IPC } from '@shared/ipc';
 import type { WebExternalCapture, WebExternalWindow } from '@shared/webBrowser';
 import { saveTempAttachment } from '../fs/fsService';
 import { assertHarnessIpcAllowed } from '../devHarness/isolationPolicy';
+import type { SecretContextRegistry } from '../infra/secretContextRegistry';
 import { log } from '../log/logger';
 
 /** 选择浮层缩略图上限（desktopCapturer 枚举阶段只取小图，省内存/IPC 流量）。 */
@@ -265,8 +266,14 @@ async function captureViaPrintWindow(id: string): Promise<WebExternalCapture | n
   }
 }
 
-/** 枚举可批注外部窗口：PS EnumWindows 权威（修 webrtc 漏 Chrome），desktopCapturer 供缩略图。 */
-export async function listExternalWindows(): Promise<WebExternalWindow[]> {
+/** 枚举可批注外部窗口：PS EnumWindows 权威（修 webrtc 漏 Chrome），desktopCapturer 供缩略图。
+ *  通道 E 污点守卫：入口与异步返回后双检 `hasAnyTaintedContext()` 与 `taintedGeneration()`（封死跨 release 重放）。 */
+export async function listExternalWindows(
+  secretRegistry?: SecretContextRegistry | null,
+): Promise<WebExternalWindow[]> {
+  const reg = secretRegistry === undefined ? defaultSecretRegistry : secretRegistry;
+  if (reg?.hasAnyTaintedContext()) return [];
+  const genBefore = reg ? reg.taintedGeneration() : 0;
   const [psWins, dcSources] = await Promise.all([
     listViaPowerShell().catch((err: unknown) => {
       log.warn('web.ext', 'ps enum failed, fallback desktopCapturer-only', {}, err);
@@ -274,6 +281,9 @@ export async function listExternalWindows(): Promise<WebExternalWindow[]> {
     }),
     desktopCapturer.getSources({ types: ['window'], thumbnailSize: PICK_THUMB_SIZE }).catch(() => []),
   ]);
+  if (reg && (reg.hasAnyTaintedContext() || reg.taintedGeneration() !== genBefore)) {
+    return [];
+  }
   if (psWins) return mergeWindowLists(psWins, dcSources);
   // PS 整体不可用（极罕见）：回退旧行为——desktopCapturer 枚举 + 自身过滤
   const own = ownWindowIds();
@@ -286,12 +296,30 @@ export async function listExternalWindows(): Promise<WebExternalWindow[]> {
     });
 }
 
-/** 选定窗口整窗原分辨率截图；窗口已关闭/最小化（截不到）返回 null。 */
-export async function captureExternalWindow(id: string): Promise<WebExternalCapture | null> {
+/** 选定窗口整窗原分辨率截图；窗口已关闭/最小化（截不到）或受保护上下文 tainted（含跨 release 竞态）返回 null 并清理已建临时附件。 */
+export async function captureExternalWindow(
+  id: string,
+  secretRegistry?: SecretContextRegistry | null,
+): Promise<WebExternalCapture | null> {
+  const reg = secretRegistry === undefined ? defaultSecretRegistry : secretRegistry;
+  if (reg?.hasAnyTaintedContext()) return null;
+  const genBefore = reg ? reg.taintedGeneration() : 0;
+  const isTaintedOrChanged = (): boolean =>
+    Boolean(reg && (reg.hasAnyTaintedContext() || reg.taintedGeneration() !== genBefore));
+  const discardIfTainted = async (res: WebExternalCapture | null): Promise<WebExternalCapture | null> => {
+    if (!isTaintedOrChanged()) return res;
+    if (res?.attachmentPath) {
+      await rm(res.attachmentPath, { force: true }).catch(() => undefined);
+    }
+    return null;
+  };
+
   const viaDc = await captureViaDesktopCapturer(id).catch(() => null);
+  if (isTaintedOrChanged()) return discardIfTainted(viaDc);
   if (viaDc) return viaDc;
   // desktopCapturer 漏枚举的窗口（P14：Chrome 不进源列表）→ PrintWindow 兜底
-  return captureViaPrintWindow(id);
+  const viaPw = await captureViaPrintWindow(id);
+  return discardIfTainted(viaPw);
 }
 
 /**
@@ -301,6 +329,7 @@ export async function captureExternalWindow(id: string): Promise<WebExternalCapt
  * 已满足「失败可定位」的契约，套上 handleIpc 只是多一层永不触发的 catch。
  */
 let defaultMainSenderGuard: ((sender: Electron.WebContents) => boolean) | null = null;
+let defaultSecretRegistry: SecretContextRegistry | null = null;
 
 /** 注入默认主窗 sender 校验（由 registerWebBrowserIpc 绑定，免 main/ipc 额外传参）。 */
 export function setExternalCaptureMainGuard(
@@ -309,13 +338,23 @@ export function setExternalCaptureMainGuard(
   defaultMainSenderGuard = guard;
 }
 
+/** 注入跨层受保护上下文污点注册表（由组合根 `src/main/index.ts` 注入，免 main/ipc 额外传参）。 */
+export function setExternalCaptureSecretRegistry(
+  registry: SecretContextRegistry | null,
+): void {
+  defaultSecretRegistry = registry;
+}
+
 export function registerExternalCaptureIpc(
   isMainSender?: (sender: Electron.WebContents) => boolean,
+  secretRegistry?: SecretContextRegistry | null,
 ): void {
   const allowed = (sender: Electron.WebContents | undefined): boolean => {
     const guard = isMainSender ?? defaultMainSenderGuard;
     return Boolean(guard && sender && guard(sender));
   };
+  const activeRegistry = (): SecretContextRegistry | null =>
+    secretRegistry === undefined ? defaultSecretRegistry : secretRegistry;
   ipcMain.handle(IPC.webExternalList, async (e) => {
     try {
       assertHarnessIpcAllowed(IPC.webExternalList, []);
@@ -327,7 +366,7 @@ export function registerExternalCaptureIpc(
       return [];
     }
     try {
-      return await listExternalWindows();
+      return await listExternalWindows(activeRegistry());
     } catch (err) {
       log.error('web.ext', 'list external windows failed', {}, err);
       return [];
@@ -345,7 +384,7 @@ export function registerExternalCaptureIpc(
     }
     if (!a || typeof a.id !== 'string' || !a.id) return null;
     try {
-      return await captureExternalWindow(a.id);
+      return await captureExternalWindow(a.id, activeRegistry());
     } catch (err) {
       log.error('web.ext', 'capture external window failed', { id: a?.id }, err);
       return null;
