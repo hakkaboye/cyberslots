@@ -716,11 +716,42 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
     expect(bucket.pendingDialogForPage(pA as unknown as Page)).toBeUndefined();
   });
 
-  it("Wave 2 回归：$host 换宿主 runHostExclusive 与在途会话动作严格互斥，且换宿主后工具通过晚绑定 host 使用新宿主", async () => {
+  it("Wave 2 回归：$host 换宿主经真实 syncHost() 与在途会话动作互斥，且同一 executeHost() 实例晚绑定读到新宿主", async () => {
     const pA = new FakeManagedPage("https://a.example/", "A");
-    const { svc, gate } = makeHarness([pA]);
-    const [rA] = await listIds(svc, "s1");
+    let currentMode: "managed" | "everyday" = "managed";
+    const settings = {
+      get: () => ({
+        browserUse: {
+          enabled: true,
+          mode: currentMode,
+          agentTabs: true,
+          navWhitelist: ["a.example", "b.example", "same.example"],
+          devtoolsReadPolicy: "allow",
+          devtoolsWhitelist: ["a.example", "b.example", "same.example"],
+        },
+        fsGuard: [],
+      }),
+      onChange: () => () => undefined,
+    } as unknown as SettingsStore;
+    const svc = new BrowserService(settings);
+    svc.bindSessionResolver((() => ({ engine: "kimi", permissionMode: "yolo" })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.host = {
+      mode: "managed",
+      running: true,
+      ensure: async () => 9222,
+      stop: () => undefined,
+      setExitHook: () => undefined,
+    };
+    anySvc.ensure = async () => undefined;
+    anySvc.status = "running";
+    anySvc.pwBrowser = { isConnected: () => true, contexts: () => [{ pages: () => [pA], newPage: async () => new FakeManagedPage() }] };
+    anySvc.connectedPort = 9222;
+    anySvc.scheduleTeardown = async () => undefined;
+    const execHostSnapshot = (svc as unknown as { executeHost(): { host: { mode?: string } } }).executeHost();
+    expect(execHostSnapshot.host.mode).toBe("managed");
 
+    const [rA] = await listIds(svc, "s1");
     const order: string[] = [];
     let releaseClick!: () => void;
     pA.clickImpl = async () => {
@@ -732,30 +763,24 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
     const clickP = svc.execute("s1", "click", { pageId: rA!.pageId, selector: "#btn" });
     await vi.waitFor(() => expect(order).toEqual(["click:start"]));
 
-    // 换宿主走 runHostExclusive，必须等待在途 click 结束
-    let swapped = false;
-    const hostSwapP = gate.runHostExclusive(async () => {
-      order.push("host:swap");
-      (svc as unknown as { host: { mode: string; running: boolean; ensure: () => Promise<number>; stop: () => void; setExitHook: () => void } }).host = {
-        mode: "everyday",
-        running: true,
-        ensure: async () => 9333,
-        stop: () => undefined,
-        setExitHook: () => undefined,
-      };
-      swapped = true;
+    // 真实设置模式切换触发生产路径 BrowserService.syncHost()（走 runHostExclusive）
+    currentMode = "everyday";
+    let syncDone = false;
+    const syncP = (svc as unknown as { syncHost(): Promise<void> }).syncHost().then(() => {
+      order.push("syncHost:done");
+      syncDone = true;
     });
     await Promise.resolve();
     await Promise.resolve();
-    expect(swapped).toBe(false);
+    expect(syncDone).toBe(false);
     expect(order).toEqual(["click:start"]);
 
     releaseClick();
-    await Promise.all([clickP, hostSwapP]);
-    expect(order).toEqual(["click:start", "click:end", "host:swap"]);
-    expect(swapped).toBe(true);
-
-    // 换宿主后 executeHost().host 晚绑定读取新宿主
+    await Promise.all([clickP, syncP]);
+    expect(order).toEqual(["click:start", "click:end", "syncHost:done"]);
+    expect(syncDone).toBe(true);
+    // 同一个 executeHost 实例经 getter 晚绑定观察到新宿主
+    expect(execHostSnapshot.host.mode).toBe("everyday");
     const caps = await svc.execute("s1", "get_capabilities", {});
     expect(caps.isError).toBeUndefined();
     expect(JSON.parse(textOf(caps))).toMatchObject({ hostMode: "everyday" });
@@ -837,8 +862,7 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
       order.push("showB:done");
       return res;
     });
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(gate.hasPendingSessionWriter("s1")).toBe(true));
     expect(order).toEqual(["clickA:start"]);
     releaseClick();
     const [cRes, sRes] = await Promise.all([clickA, showB]);
@@ -871,8 +895,8 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
     expect(rescueRes.isError).toBeUndefined();
     expect(resetRan).toBe(true);
 
-    // 3) 含 session 项的混合 batch 必须走 session-exclusive 完整管线
-    const [rA2] = await listIds(svc, "s1");
+    // 3) 含 session 项的混合 batch 在另一页动作阻塞时真正排队等待排他写锁
+    const [rA2, rB2] = await listIds(svc, "s1");
     expect(
       toolSpec("mock_route")!.concurrencyPlan({
         pageId: rA2!.pageId,
@@ -882,14 +906,34 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
         ],
       }),
     ).toBe("session-exclusive");
-    const batchRes = await svc.execute("s1", "mock_route", {
-      pageId: rA2!.pageId,
-      batch: [
-        { ruleId: "b-page", urlPattern: "/api/p", body: "1" },
-        { ruleId: "b-sess", scope: "session", urlPattern: "/api/s", body: "2" },
-      ],
-    });
+    const batchOrder: string[] = [];
+    let releaseNavB!: () => void;
+    pB.gotoImpl = async () => {
+      batchOrder.push("navB:start");
+      await new Promise<void>((r) => { releaseNavB = r; });
+      batchOrder.push("navB:end");
+    };
+    const navB = svc.execute("s1", "navigate_page", { pageId: rB2!.pageId, url: "https://b.example/block" });
+    await vi.waitFor(() => expect(batchOrder).toEqual(["navB:start"]));
+    const batchP = svc
+      .execute("s1", "mock_route", {
+        pageId: rA2!.pageId,
+        batch: [
+          { ruleId: "b-page", urlPattern: "/api/p", body: "1" },
+          { ruleId: "b-sess", scope: "session", urlPattern: "/api/s", body: "2" },
+        ],
+      })
+      .then((res) => {
+        batchOrder.push("batch:done");
+        return res;
+      });
+    await vi.waitFor(() => expect(gate.hasPendingSessionWriter("s1")).toBe(true));
+    expect(batchOrder).toEqual(["navB:start"]);
+    releaseNavB();
+    const [navBRes, batchRes] = await Promise.all([navB, batchP]);
+    expect(navBRes.isError).toBeUndefined();
     expect(batchRes.isError).toBeUndefined();
+    expect(batchOrder).toEqual(["navB:start", "navB:end", "batch:done"]);
     expect(JSON.parse(textOf(batchRes))).toMatchObject({ batchCount: 2, completed: 2 });
   });
 
@@ -929,14 +973,26 @@ describe("Step 2.3: TaskRunner 并发规划、*Outcome 两段延续、多页弹�
     relB();
     await Promise.all([actA, actB]);
 
-    // 2) clear_mocks({ pageId: A }) 与 B 页 mock_route 可并发互不干扰，且 A 清空后 B 规则完好
+    // 2) clear_mocks({ pageId: A }) 阻塞在 A 的 unroute 时，B 页 mock_route 必须在 A 释放前并行完成（证明真实并发而非串行）
     await svc.execute("s1", "mock_route", { pageId: rA!.pageId, ruleId: "clr-a", urlPattern: "/api/a", body: "a" });
-    const [clrA, regB] = await Promise.all([
-      svc.execute("s1", "clear_mocks", { pageId: rA!.pageId }),
-      svc.execute("s1", "mock_route", { pageId: rB!.pageId, ruleId: "keep-b", urlPattern: "/api/b", body: "b" }),
-    ]);
-    expect(clrA.isError).toBeUndefined();
+    let releaseUnrouteA!: () => void;
+    let unrouteAEntered!: () => void;
+    const unrouteStarted = new Promise<void>((r) => { unrouteAEntered = r; });
+    const origUnroute = pA.unroute.bind(pA);
+    pA.unroute = async () => {
+      unrouteAEntered();
+      await new Promise<void>((r) => { releaseUnrouteA = r; });
+      await origUnroute();
+    };
+    const clrAP = svc.execute("s1", "clear_mocks", { pageId: rA!.pageId });
+    await unrouteStarted;
+    // A 仍卡在 unroute 时启动 B 注册，并要求 B 在释放 A 前先完成
+    const regB = await svc.execute("s1", "mock_route", { pageId: rB!.pageId, ruleId: "keep-b", urlPattern: "/api/b", body: "b" });
     expect(regB.isError).toBeUndefined();
+    expect(pB.routeHandler).toBeDefined();
+    releaseUnrouteA();
+    const clrA = await clrAP;
+    expect(clrA.isError).toBeUndefined();
     expect(bucketOf("s1")?.findMockEntry("clr-a")).toBeUndefined();
     expect(bucketOf("s1")?.findMockEntry("keep-b")?.entry.scope).toBe("page");
   });

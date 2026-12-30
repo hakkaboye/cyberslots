@@ -282,6 +282,11 @@ export class SessionGate {
     return this.runner.activeSessionIds();
   }
 
+  /** 清场用只读查询：包含已 clearSession 但仍有在途槽位的全部会话 ID。 */
+  inFlightSessionIds(): string[] {
+    return this.runner.inFlightSessionIds();
+  }
+
   /** 公开只读查询：指定会话当前是否持锁或排队。 */
   hasSessionLock(sessionId: string): boolean {
     return this.runner.hasSessionLock(sessionId);

@@ -78,6 +78,31 @@ function parseSourceFilterArg(raw: unknown): SourceFilter | undefined {
     : undefined;
 }
 
+function isNavGenerationStillMatching(
+  snapNavId: number | undefined,
+  sessionId: string,
+  ref: PageRuntimeSession,
+  page: Page,
+  wb: WebBrowserService | undefined,
+  tabId: string | undefined,
+  pwDebug: PwDebugCollectorLike | undefined,
+): boolean {
+  if (snapNavId === undefined) return true;
+  if (wb && tabId) {
+    if (typeof wb.agentEvidenceProjection !== "function") return true;
+    const meta = ref.bucket.builtinPageMeta.get(page);
+    if (!meta) return false;
+    const proj = wb.agentEvidenceProjection(sessionId, meta.epoch, tabId);
+    if (!proj) return false;
+    return proj.documentSeq === snapNavId;
+  }
+  if (pwDebug && typeof pwDebug.currentNavigationId === "function") {
+    const curNavId = pwDebug.currentNavigationId(page);
+    return curNavId !== undefined && curNavId === snapNavId;
+  }
+  return true;
+}
+
 export async function runNetworkTool(
   host: NetworkToolHost,
   sessionId: string,
@@ -197,27 +222,19 @@ export async function runNetworkTool(
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
     return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
   }
-  if (fetchBodies && snap.navigationId !== undefined) {
-    let curNavId: number | undefined;
-    if (wb && tabId) {
-      const meta = ref.bucket.builtinPageMeta.get(page);
-      if (meta && typeof wb.agentEvidenceProjection === "function") {
-        curNavId = wb.agentEvidenceProjection(sessionId, meta.epoch, tabId)?.documentSeq;
-      }
-    } else if (pwDebug?.currentNavigationId) {
-      curNavId = pwDebug.currentNavigationId(page);
-    }
-    if (curNavId !== undefined && curNavId !== snap.navigationId) {
-      return markSkipErrorEnvProbe(
-        textResult(
-          L(
-            "网络正文读取期间页面已发生新文档导航，请重新调用 get_network 获取最新文档快照",
-            "Page navigated to a new document while fetching network bodies; re-call get_network for the current document",
-          ),
-          true,
+  if (
+    fetchBodies &&
+    !isNavGenerationStillMatching(snap.navigationId, sessionId, ref, page, wb, tabId, pwDebug)
+  ) {
+    return markSkipErrorEnvProbe(
+      textResult(
+        L(
+          "网络正文读取期间页面已发生新文档导航或页签失配，请重新调用 get_network 获取最新文档快照",
+          "Page navigated to a new document or tab identity changed while fetching network bodies; re-call get_network for the current document",
         ),
-      );
-    }
+        true,
+      ),
+    );
   }
   if (opts?.approvedResponseFilePath) {
     if (targetEntries.length === 0) {
@@ -266,6 +283,22 @@ export async function runNetworkTool(
       ...(opts.isolatedRoot ? { isolatedRoot: opts.isolatedRoot } : {}),
       tmpPrefix: ".cs-netbody",
     });
+    const postWriteErr = ctxErr();
+    if (postWriteErr) return markSkipErrorEnvProbe(textResult(postWriteErr, true));
+    if (
+      inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin) ||
+      !isNavGenerationStillMatching(snap.navigationId, sessionId, ref, page, wb, tabId, pwDebug)
+    ) {
+      return markSkipErrorEnvProbe(
+        textResult(
+          L(
+            "网络正文落盘期间页面已发生导航或文档换代，已跳过清理，请重新调用 get_network",
+            "Page navigated or document changed while writing network body; skipped clear, re-call get_network",
+          ),
+          true,
+        ),
+      );
+    }
     const contentTypeKey = Object.keys(targetEntry.resHeaders ?? {}).find((k) => k.toLowerCase() === "content-type");
     const contentType = contentTypeKey ? targetEntry.resHeaders?.[contentTypeKey] : undefined;
     const textPreviewShape = !outcome.base64Encoded ? shapeOf(outcome.body) : undefined;

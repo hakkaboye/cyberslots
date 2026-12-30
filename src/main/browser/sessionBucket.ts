@@ -598,20 +598,21 @@ export class SessionBucket {
     return cleared;
   }
 
-  /** 失败回滚：按原 dialogEpoch 与 owningBarrierId 恢复挂起弹窗登记（不覆盖更新代次弹窗）。 */
-  restorePendingDialog(entry: PendingDialogRegistryEntry | undefined): void {
-    if (!entry || entry.page.isClosed()) return;
+  /** 失败回滚：按原 dialogEpoch 与 owningBarrierId 原子恢复双表（任一守卫未过则返回 false，绝不留下分裂态）。 */
+  restorePendingDialog(entry: PendingDialogRegistryEntry | undefined): boolean {
+    if (!entry || entry.page.isClosed()) return false;
     const existing = this.pendingDialogRegistry.get(entry.page);
-    if (existing && existing.dialogEpoch > entry.dialogEpoch) return;
+    if (existing && existing.dialogEpoch > entry.dialogEpoch) return false;
     const ps = this.pageSessions.get(entry.page);
-    if (!ps) return;
+    if (!ps) return false;
+    this.pendingDialogRegistry.set(entry.page, entry);
     ps.pendingDialog = {
       page: entry.page,
       dialog: entry.dialog,
       type: entry.type,
       openedAt: entry.openedAt,
     };
-    this.pendingDialogRegistry.set(entry.page, entry);
+    return true;
   }
 
   pendingDialogForPage(page: Page | undefined): PendingDialogRegistryEntry | undefined {

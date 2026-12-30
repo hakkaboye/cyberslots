@@ -5,6 +5,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { BrowserHostLike, BuiltinBrowserHostLike } from './hostTypes';
+import { planBuiltinWcvCapture } from '../util/captureSurfacePolicy';
+import { planBuiltinTarget, type BuiltinTargetPlanInput } from './builtinTargetPlan';
 import { resolvePageDriver } from './pageDriver';
 
 function makeManagedHost(): BrowserHostLike {
@@ -91,29 +93,35 @@ describe('PageDriver 端口分派（Step 2.5b）', () => {
     expect(denied.ok).toBe(false);
     if (!denied.ok) expect(denied.code).toBe('NO_SURFACE');
 
-    const allowed = driver.planCaptureSurface({ tabVisible: false });
-    expect(allowed.ok).toBe(true);
+    // 精确比对 BuiltinPageDriver 与唯一策略真源（planBuiltinWcvCapture / planBuiltinTarget）结果完全一致
+    for (const capInput of [
+      { tabVisible: false, requestedFromSurface: false },
+      { tabVisible: false },
+      { tabVisible: true, requestedFromSurface: false },
+    ]) {
+      expect(driver.planCaptureSurface(capInput)).toEqual(planBuiltinWcvCapture(capInput));
+    }
+    const planCases: BuiltinTargetPlanInput[] = [
+      { agentTabs: true, toolName: 'snapshot', args: {}, viewReady: false, targets: [] },
+      { agentTabs: true, toolName: 'go_back', args: {}, viewReady: false, targets: [] },
+      {
+        agentTabs: true,
+        toolName: 'click',
+        args: {},
+        viewReady: true,
+        boundMeta: { epoch: 1, tabId: 't1', targetId: 'tg1', url: 'https://a.example/', title: 'A', active: true, owner: 'agent' },
+        targets: [{ epoch: 1, tabId: 't1', targetId: 'tg1', sessionId: 's1', webContentsId: 1, url: 'https://a.example/', title: 'A', owner: 'agent', active: true, visible: true }],
+      },
+    ];
+    for (const input of planCases) {
+      expect(driver.planTarget(input)).toEqual(planBuiltinTarget(input));
+    }
 
-    // planTarget 直接委托 planBuiltinTarget（内置与受管均保留单一真源委托）
-    const builtPlan = driver.planTarget({
-      agentTabs: true,
-      toolName: 'snapshot',
-      args: {},
-      viewReady: false,
-      targets: [],
-    });
-    expect(builtPlan).toBeDefined();
-
+    // PlaywrightPageDriver.planCaptureSurface 固定按 tabVisible:true 委托唯一策略真源
     const pwDriver = resolvePageDriver(makeManagedHost());
-    const pwCapture = pwDriver.planCaptureSurface({ tabVisible: false });
-    expect(pwCapture.ok).toBe(true);
-    const pwPlan = pwDriver.planTarget({
-      agentTabs: true,
-      toolName: 'snapshot',
-      args: {},
-      viewReady: false,
-      targets: [],
-    });
-    expect(pwPlan.kind).toBe('createAgent');
+    expect(pwDriver.planCaptureSurface({ tabVisible: false, requestedFromSurface: false })).toEqual(
+      planBuiltinWcvCapture({ tabVisible: true, requestedFromSurface: false }),
+    );
+    expect(pwDriver.planTarget(planCases[0]!)).toEqual(planBuiltinTarget(planCases[0]!));
   });
 });

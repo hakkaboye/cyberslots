@@ -348,8 +348,11 @@ export async function runHandleDialogToolOutcome(
     const msg = err instanceof Error ? err.message : String(err);
     const alreadyGone = /already handled|no dialog is showing/i.test(msg);
     if (!alreadyGone && !pending.page.isClosed() && !ref.pendingDialog) {
-      ref.pendingDialog = pending;
-      if (regEntry) ref.bucket.restorePendingDialog(regEntry);
+      if (regEntry) {
+        ref.bucket.restorePendingDialog(regEntry);
+      } else {
+        ref.pendingDialog = pending;
+      }
     }
     return completeOutcome(
       textResult(
@@ -386,10 +389,7 @@ export async function runHandleDialogToolOutcome(
       return true;
     };
 
-    const finishRefreshAndSnapshot = async (): Promise<PageToolResult> => {
-      if (stillSafeToRefresh()) {
-        await h.refreshPageInfo?.(ref, targetPage);
-      }
+    const makeBaseText = (): string => {
       const actionLabel =
         action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
       const promptNote =
@@ -406,11 +406,21 @@ export async function runHandleDialogToolOutcome(
               ),
             )
           : "";
-      const base =
+      return (
         L(
           `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
           `${actionLabel} dialog:${pending.type}${promptNote}`,
-        ) + targetTag;
+        ) + targetTag
+      );
+    };
+
+    let startedInLock = false;
+    const finishRefreshAndSnapshot = async (): Promise<PageToolResult> => {
+      startedInLock = true;
+      if (stillSafeToRefresh()) {
+        await h.refreshPageInfo?.(ref, targetPage);
+      }
+      const base = makeBaseText();
       // 写入 uidRegistry / lastSnapshotText 前再次复核 sessionFor / dialogEpoch / !page.isClosed() 与 isCurrent()
       if (stillSafeToRefresh()) {
         return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
@@ -418,11 +428,14 @@ export async function runHandleDialogToolOutcome(
       return textResult(base);
     };
 
-    if (opts?.runOnPage && targetPageId && stillSafeToRefresh()) {
+    if (opts?.runOnPage && targetPageId) {
+      if (!stillSafeToRefresh()) return textResult(makeBaseText());
       try {
         return await opts.runOnPage(targetPageId, finishRefreshAndSnapshot);
       } catch {
-        // 锁竞争期间会话/调用取消或页已失效：降级返回无副作用基础回执
+        // 取锁失败/被取消或锁内刷新异常：绝不回退锁外重复执行有副作用写入，直接降级返回无副作用基础回执
+        void startedInLock;
+        return textResult(makeBaseText());
       }
     }
     return finishRefreshAndSnapshot();

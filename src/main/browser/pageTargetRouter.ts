@@ -60,6 +60,12 @@ export interface PageTargetRouterHost {
   settleDomQuiet(page: Page): Promise<void>;
   pageActionPending(page: Page, exceptSessionId?: string): boolean;
   getPageCdp?(ps: PageRuntimeSession, page: Page): Promise<CDPSession>;
+  setPageViewport?(
+    sessionId: string,
+    ref: SessionBucket,
+    page: Page,
+    vp: { width: number; height: number; deviceScaleFactor?: number; mobile?: boolean },
+  ): Promise<void>;
   withSessionLock<T>(
     sessionId: string,
     fn: () => Promise<T>,
@@ -550,7 +556,11 @@ export async function prepareExplicitPageTargetImpl(
             isCurrent: () => guard.alive(ref) && !page.isClosed(),
             getPageCdp: host.getPageCdp ? (s, p) => host.getPageCdp!(s, p) : undefined,
             applyViewport: async (p, vp) => {
-              await p.setViewportSize({ width: vp.width, height: vp.height });
+              if (host.setPageViewport) {
+                await host.setPageViewport(sessionId, ref, p, vp);
+              } else {
+                await p.setViewportSize({ width: vp.width, height: vp.height });
+              }
             },
           });
           initScriptReplayed = replayRes.initScriptReplayed;

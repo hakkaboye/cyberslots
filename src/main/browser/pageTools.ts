@@ -246,7 +246,11 @@ export async function runSelectPage(
         isCurrent: () => guard.alive(ref) && !page.isClosed(),
         getPageCdp: host.getPageCdp ? (ps, p) => host.getPageCdp!(ps, p) : undefined,
         applyViewport: async (p, vp) => {
-          await p.setViewportSize({ width: vp.width, height: vp.height });
+          if (host.setPageViewport) {
+            await host.setPageViewport(sessionId, ref, p, vp);
+          } else {
+            await p.setViewportSize({ width: vp.width, height: vp.height });
+          }
         },
       });
       initScriptReplayed = replayRes.initScriptReplayed;

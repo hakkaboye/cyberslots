@@ -526,5 +526,29 @@ describe("console 默认窗口与文档隔离", () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as { text: string }).text).toMatch(/新文档导航|new document/i);
     expect(clearSpy).not.toHaveBeenCalled();
+
+    // 内置投影缺失时（epoch 失配返回 null）必须 fail-closed 拒输出且不 clear
+    const wbClear = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://a.example/p1",
+        title: "P1",
+        navigationId: 1,
+        console: [{ id: 1, level: "error", text: "boom", source: "https://a.example/app.js:1:1", ts: 1, navigationId: 1 }],
+        consoleErrors: ["boom"],
+        consoleErrorEntries: [{ text: "boom", ts: 1, navigationId: 1 }],
+      }),
+      agentEvidenceProjection: () => null,
+      agentClearDebug: wbClear,
+    } as unknown as WebBrowserService;
+    ref.bucket.builtinPageMeta.set(page, { epoch: 1, tabId: "tab-1", targetId: "tg-1", url: "https://a.example/p1", title: "P1", active: true, owner: "agent" });
+    const wbHost: ConsoleToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as ConsoleToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const wbRes = await runConsoleTool(wbHost, "s1", ref, page, { resolveSourceMaps: true, clear: true });
+    expect(wbRes.isError).toBe(true);
+    expect(wbClear).not.toHaveBeenCalled();
   });
 });

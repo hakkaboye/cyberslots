@@ -133,21 +133,23 @@ export async function runConsoleTool(
       return markSkipErrorEnvProbe(textResult(inspectOriginChangedText(), true));
     }
     if (snap.navigationId !== undefined) {
-      let curNavId: number | undefined;
+      let navStillMatches = true;
       if (wb && tabId) {
-        const meta = ref.bucket.builtinPageMeta.get(page);
-        if (meta && typeof wb.agentEvidenceProjection === "function") {
-          curNavId = wb.agentEvidenceProjection(sessionId, meta.epoch, tabId)?.documentSeq;
+        if (typeof wb.agentEvidenceProjection === "function") {
+          const meta = ref.bucket.builtinPageMeta.get(page);
+          const proj = meta ? wb.agentEvidenceProjection(sessionId, meta.epoch, tabId) : undefined;
+          navStillMatches = Boolean(proj && proj.documentSeq === snap.navigationId);
         }
       } else if (pwDebug?.currentNavigationId) {
-        curNavId = pwDebug.currentNavigationId(page);
+        const curNavId = pwDebug.currentNavigationId(page);
+        navStillMatches = curNavId !== undefined && curNavId === snap.navigationId;
       }
-      if (curNavId !== undefined && curNavId !== snap.navigationId) {
+      if (!navStillMatches) {
         return markSkipErrorEnvProbe(
           textResult(
             L(
-              "SourceMap 解析期间页面已发生新文档导航，请重新调用 get_console 获取最新文档快照",
-              "Page navigated to a new document while resolving source maps; re-call get_console for the current document",
+              "SourceMap 解析期间页面已发生新文档导航或页签失配，请重新调用 get_console 获取最新文档快照",
+              "Page navigated to a new document or tab identity changed while resolving source maps; re-call get_console for the current document",
             ),
             true,
           ),

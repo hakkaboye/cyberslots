@@ -219,12 +219,47 @@ describe('BuiltinBridgeModel 纯状态机（Step 2.5a）', () => {
     await h.model.dispatchCommand(1, 'Target.setAutoAttach', { autoAttach: true });
     const oldSes = h.model.autoAttachedSessionId(tOld.targetId)!;
 
-    // 1) target swap：旧目标移除 + 新目标加入，必须先结算旧会话在途命令再发 detached/attached
+    // 1) target swap：构造真实在途 pending 命令，断言统一事件严格顺序 [settle → detachedFromTarget → attachedToTarget]，且迟到 resolve 绝不补发成功响应
+    const timeline: string[] = [];
+    let resolveInFlight!: (val: unknown) => void;
+    const origForward = h.model['host'].forward.bind(h.model['host']);
+    h.model['host'].forward = async (wcId, method, params, childSessionId) => {
+      if (wcId === 50 && method === 'Runtime.evaluate') {
+        return new Promise((r) => { resolveInFlight = r; });
+      }
+      return origForward(wcId, method, params, childSessionId);
+    };
+    const origSettle = h.model['transport'].settleSession.bind(h.model['transport']);
+    h.model['transport'].settleSession = (sid, msg) => {
+      timeline.push(`settle:${sid}`);
+      origSettle(sid, msg);
+    };
+    const origSend = h.model['transport'].send.bind(h.model['transport']);
+    h.model['transport'].send = (frame) => {
+      if (frame.method === 'Target.detachedFromTarget' || frame.method === 'Target.attachedToTarget') {
+        timeline.push(`${frame.method}:${String((frame.params as { targetId?: string; targetInfo?: { targetId?: string } })?.targetId ?? (frame.params as { targetInfo?: { targetId?: string } })?.targetInfo?.targetId ?? '')}`);
+      }
+      origSend(frame);
+    };
+
+    const inFlightCmd = h.model.dispatchCommand(99, 'Runtime.evaluate', { expression: '1+1' }, oldSes);
+    await vi.waitFor(() => expect(resolveInFlight).toBeDefined());
+
     const tNew = makeTarget(51);
     h.setTargets([tNew]);
     const diff = h.shared.diffTargets([tNew]);
     h.model.onTargets(diff.added, diff.removed, diff.infoChanged);
-    expect(h.settled.some((s) => s.sessionId === oldSes && s.message === ERR_TARGET_CLOSED)).toBe(true);
+
+    expect(timeline).toEqual([
+      `settle:${oldSes}`,
+      `Target.detachedFromTarget:${tOld.targetId}`,
+      `Target.attachedToTarget:${tNew.targetId}`,
+    ]);
+    // 迟到 resolve 不得在旧会话已 detach 后再补发成功响应
+    const respBefore = h.responses.filter((r) => r.id === 99).length;
+    resolveInFlight({ result: { value: 2 } });
+    await inFlightCmd;
+    expect(h.responses.filter((r) => r.id === 99 && r.result !== undefined)).toHaveLength(respBefore);
     const newSes = h.model.autoAttachedSessionId(tNew.targetId);
     expect(newSes).toBeTruthy();
 

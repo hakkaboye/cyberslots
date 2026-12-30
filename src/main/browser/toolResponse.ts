@@ -328,8 +328,11 @@ export async function resolvePreexistingPendingDialog(
     const msg = err instanceof Error ? err.message : String(err);
     const alreadyGone = /already handled|no dialog is showing/i.test(msg);
     if (!alreadyGone && !targetPage.isClosed() && !ref.pendingDialog) {
-      ref.pendingDialog = pending;
-      if (regEntry) ref.bucket?.restorePendingDialog?.(regEntry);
+      if (regEntry && ref.bucket?.restorePendingDialog) {
+        ref.bucket.restorePendingDialog(regEntry);
+      } else {
+        ref.pendingDialog = pending;
+      }
     }
     return BrowserToolResponse.error({
       errorCode: "PENDING_DIALOG",

@@ -1127,7 +1127,19 @@ export class ToolPipeline {
                   targetPageId,
                 );
               }
-              return invokeRun();
+              const runOutcome = await invokeRun();
+              // 上传暂存登记与 clear 销毁严格落在锁内完成（upload_file(clear:true) 持 session-exclusive 锁，防锁释放后与并发页级上传撞车）
+              if (runOutcome.kind === "complete" && !runOutcome.result.isError) {
+                if (stagedUploadDir) {
+                  h.trackStagedUpload?.(sessionId, stagedUploadDir);
+                  stagedUploadDir = undefined;
+                }
+                if (def.name === "upload_file" && args.clear === true) {
+                  if (h.clearStagedUploads) await h.clearStagedUploads(sessionId);
+                  else await cleanupSessionUploads(sessionId);
+                }
+              }
+              return runOutcome;
             });
           // 两段延续：锁与 Phase 1 写屏障已释放后，若返回 deferred 再在锁外执行 Phase 2 `resume()`
           const result: PageToolResult = isDeferredOutcome(outcome)
@@ -1195,19 +1207,10 @@ export class ToolPipeline {
                 })
               : finalized;
           } else {
-            // 成功路径：DOM.setFileInputFiles 仅登记路径，页面通常在后续 submit 才真正读盘；
-            // 统一交 trackStagedUpload 保留至会话清理/clear，绝不在 actionSettled 瞬间早删。
+            // 兜底：若 deferred 分支成功归位且尚有未移交的 stagedUploadDir，仍登记保存
             if (stagedUploadDir) {
-              if (h.trackStagedUpload) {
-                h.trackStagedUpload(sessionId, stagedUploadDir);
-                stagedUploadDir = undefined;
-              } else {
-                stagedUploadDir = undefined;
-              }
-            }
-            if (def.name === "upload_file" && args.clear === true) {
-              if (h.clearStagedUploads) await h.clearStagedUploads(sessionId);
-              else await cleanupSessionUploads(sessionId);
+              h.trackStagedUpload?.(sessionId, stagedUploadDir);
+              stagedUploadDir = undefined;
             }
           }
           return BrowserToolResponse.fromResult(receiptDecision.result)

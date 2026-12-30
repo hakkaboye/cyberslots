@@ -641,5 +641,30 @@ describe("network 默认窗口 / headers / legacy 文档边界", () => {
     expect(res.isError).toBe(true);
     expect((res.content[0] as { text: string }).text).toMatch(/新文档导航|new document/i);
     expect(clearSpy).not.toHaveBeenCalled();
+
+    // 内置宿主 epoch 失配（agentEvidenceProjection 返回 null）必须 fail-closed 拒输出且不 clear
+    const wbClear = vi.fn(() => true);
+    const wb = {
+      agentDebugSnapshot: async () => ({
+        url: "https://a.example/page1",
+        title: "P1",
+        navigationId: 1,
+        network: [{ id: "n1", method: "GET", url: "https://a.example/api", type: "XHR", status: 200, reqHeaders: {}, ts: 1, navigationId: 1 }],
+        netErrors: [],
+        netErrorEntries: [],
+      }),
+      agentNetworkBodies: async () => new Map([["n1", { body: '{"old":true}', base64Encoded: false }]]),
+      agentEvidenceProjection: () => null,
+      agentClearDebug: wbClear,
+    } as unknown as WebBrowserService;
+    ref.bucket.builtinPageMeta.set(page, { epoch: 1, tabId: "tab-1", targetId: "tg-1", url: "https://a.example/page1", title: "P1", active: true, owner: "agent" });
+    const wbHost: NetworkToolHost = {
+      payloadSpill: { spillPayloadResult: () => undefined } as unknown as NetworkToolHost["payloadSpill"],
+      builtinWebBrowser: () => wb,
+      builtinTabIdForPage: async () => "tab-1",
+    };
+    const wbRes = await runNetworkTool(wbHost, "s1", ref, page, { includeBody: true, clear: true });
+    expect(wbRes.isError).toBe(true);
+    expect(wbClear).not.toHaveBeenCalled();
   });
 });

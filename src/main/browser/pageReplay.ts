@@ -113,7 +113,9 @@ export async function replayPageRuntimeOnRebuild(
         return partialFail("casCommit", L("initScript 准备阶段页面失效", "Page invalidated during initScript prepare"));
       }
       await cdp.send("Page.enable");
-      const oldIds = sameRenderer && ps.initScriptCdpIds?.size ? [...ps.initScriptCdpIds.values()] : [];
+      // 无论 sameRenderer 真假均收集既有 initScriptCdpIds：避免前置 syncBuiltinPage 已装旧 id 时产生双份执行
+      const oldIds = ps.initScriptCdpIds?.size ? [...ps.initScriptCdpIds.values()] : [];
+      void sameRenderer;
       const added = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
         source: `${persistedScript}\n//# sourceURL=cyberslots-init.js`,
       })) as { identifier?: string } | undefined;

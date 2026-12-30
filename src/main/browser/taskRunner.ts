@@ -541,6 +541,15 @@ export class TaskRunner {
     return ids;
   }
 
+  /** 清场用查询：所有仍有在途任务槽位的会话 ID（含已 clearSession 仍在收尾的槽位，供 teardownMain 彻底中止）。 */
+  inFlightSessionIds(): string[] {
+    const ids: string[] = [];
+    for (const [sid, s] of this.sessions) {
+      if (!isSchedulerIdle(s)) ids.push(sid);
+    }
+    return ids;
+  }
+
   /** 公开只读查询：指定会话是否存在活跃或排队锁（替代 `.locks.has(sid)`）。 */
   hasSessionLock(sessionId: string): boolean {
     const s = this.sessions.get(sessionId);

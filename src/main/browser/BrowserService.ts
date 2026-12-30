@@ -1183,6 +1183,7 @@ export class BrowserService {
     ref.tabInitScripts?.clear();
     ref.keepAliveTabs?.clear();
     ref.userTabExplicit = undefined;
+    ref.lastReconnectNotice = undefined;
   }
 
   /** 页面级 CDP 缓存与 freshness：实现在 pageRuntime.ts 叶子。 */
@@ -1427,8 +1428,11 @@ export class BrowserService {
   }
 
   private builtinPagesHost(): BrowserBuiltinPagesHost {
+    const svc = this;
     return {
-      host: this.host,
+      get host() {
+        return svc.host;
+      },
       pages: this.pages,
       ledger: this.ledger,
       targetCache: this.targetCache,
@@ -1830,7 +1834,7 @@ export class BrowserService {
     const all = [
       ...this.pages.keys(),
       ...this.acting.activeByKey.keys(),
-      ...this.sessionGate.activeSessionIds(),
+      ...this.sessionGate.inFlightSessionIds(),
       ...this.screencasts.keys(),
       ...this.actionScopes.sessions(),
     ];
@@ -2039,15 +2043,23 @@ export class BrowserService {
             page,
           );
         },
-        earlyMockResult: (sid, tool, ref, args) =>
-          routeEarlyMockTool(
-            { host: this.host, ledger: this.ledger, pages: this.pages },
+        earlyMockResult: (sid, tool, ref, args) => {
+          const svc = this;
+          return routeEarlyMockTool(
+            {
+              get host() {
+                return svc.host;
+              },
+              ledger: this.ledger,
+              pages: this.pages,
+            },
             sid,
             tool,
             ref,
             args,
             listMockRoutes,
-          ),
+          );
+        },
         attachErrorEnvironment: appendEnvironmentToErrorResult,
       },
     );
@@ -2079,9 +2091,12 @@ export class BrowserService {
     execution: ExecutionContext,
     signal: AbortSignal,
   ): Promise<ToolResult | undefined> {
+    const svc = this;
     return prepareExplicitPageTargetImpl(
       {
-        host: this.host,
+        get host() {
+          return svc.host;
+        },
         ledger: this.ledger,
         pages: this.pages,
         refFor: (sid) => this.refFor(sid),
@@ -2092,6 +2107,7 @@ export class BrowserService {
         settleDomQuiet: (page) => this.settleDomQuiet(page),
         pageActionPending: (page, exceptSid) => this.pageActionPending(page, exceptSid),
         getPageCdp: (ps, page) => this.getPageCdp(ps, page),
+        setPageViewport: (sid, ref, page, vp) => this.setPageViewport(sid, ref, page, vp),
         withSessionLock: (sid, fn, sig, ex) =>
           this.sessionGate.runPrepareTarget(
             sid,
@@ -2141,7 +2157,7 @@ export class BrowserService {
       runListPages: (sessionId, args) => this.runListPages(sessionId, args),
       runGetCapabilities: (sessionId) => runGetCapabilitiesTool({
         sessionId,
-        host: this.host,
+        host: svc.host,
         browserUse: this.settings.get().browserUse,
         permissionMode: this.sessionInfo?.(sessionId)?.permissionMode,
         planMode: this.sessionInfo?.(sessionId)?.planMode,
@@ -2149,7 +2165,7 @@ export class BrowserService {
         approvalChannelAvailable: Boolean(this.target && !this.target.isDestroyed()),
       }),
       runDownloads: (sessionId, args, signal, originTabKey) =>
-        runDownloadsTool(this.host as DownloadsToolHost, sessionId, args, signal, originTabKey),
+        runDownloadsTool(svc.host as DownloadsToolHost, sessionId, args, signal, originTabKey),
       runSelectPage: (sessionId, args, guard) =>
         this.runSelectPage(sessionId, args, guard),
       runShowPage: (sessionId, args, guard) =>
@@ -2861,7 +2877,9 @@ export class BrowserService {
     // 会话桶已被回收/换代：迟到 popup 绝不入账（更不得写回已释放会话）。
     if (this.pages.get(sessionId) !== ref) return;
     const openerId = this.ledger.idOf(sourcePage);
-    const openerBarrierId = this.sessionGate.barrierIdForPage(sessionId, sourcePage);
+    const openerBarrierId =
+      this.sessionGate.barrierIdForPage(sessionId, sourcePage) ??
+      this.sessionGate.barrierIdForPage(sessionId, ref.activePage() ?? sourcePage);
     // 显式非活动 pageId 动作触发的 popup 绝不抢占 selectedPageId 或清掉活动页 pageMocks
     const effectiveActivate = activate && sourcePage === ref.activePage();
     if (effectiveActivate) {

@@ -613,6 +613,20 @@ function analyzeFile(root, rel) {
           line: lineOf(node),
           kind: 'reexport',
         });
+        // B1: 跨模块重导出 *_TOOL_DEF 仅允许来源为 toolDefs/（或 toolSpec.ts 的既定转口），禁止从外部文件别名导出第二声明源
+        if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+          const fromToolDefs =
+            resolved.kind === 'file' &&
+            (resolved.target.startsWith('src/main/browser/toolDefs/') ||
+              resolved.target === 'src/main/browser/toolSpec.ts');
+          if (!fromToolDefs) {
+            for (const el of node.exportClause.elements) {
+              if (!el.isTypeOnly && /_TOOL_DEF$/.test(el.name.text)) {
+                toolDefDecls.push({ name: el.name.text, line: lineOf(el) });
+              }
+            }
+          }
+        }
         if (FS_MODULE_SPECS.has(spec) || OS_MODULE_SPECS.has(spec)) {
           writeViolations.push({
             line: lineOf(node),
@@ -901,6 +915,13 @@ function analyzeFile(root, rel) {
         });
       }
     }
+    const isModeAccess = (expr) => {
+      const e = unwrapParens(expr);
+      if (!e) return false;
+      if (ts.isPropertyAccessExpression(e) && e.name.text === 'mode') return true;
+      if (ts.isElementAccessExpression(e) && staticStringValue(e.argumentExpression) === 'mode') return true;
+      return false;
+    };
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
       const isEqCmp =
@@ -909,13 +930,9 @@ function analyzeFile(root, rel) {
         op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
         op === ts.SyntaxKind.ExclamationEqualsToken;
       if (isEqCmp) {
-        const isModeProp = (expr) => {
-          const e = unwrapParens(expr);
-          return Boolean(e && ts.isPropertyAccessExpression(e) && e.name.text === 'mode');
-        };
         const leftIsBuiltin = staticStringValue(node.left) === 'builtin';
         const rightIsBuiltin = staticStringValue(node.right) === 'builtin';
-        if ((isModeProp(node.left) && rightIsBuiltin) || (isModeProp(node.right) && leftIsBuiltin)) {
+        if ((isModeAccess(node.left) && rightIsBuiltin) || (isModeAccess(node.right) && leftIsBuiltin)) {
           builtinModeViolations.push({
             line: lineOf(node),
             detail: `业务层禁止直接比对 ${node.getText(sf)}（请通过 resolvePageDriver(host).isBuiltin 分流）`,
@@ -924,8 +941,7 @@ function analyzeFile(root, rel) {
       }
     }
     if (ts.isSwitchStatement(node)) {
-      const sw = unwrapParens(node.expression);
-      if (sw && ts.isPropertyAccessExpression(sw) && sw.name.text === 'mode') {
+      if (isModeAccess(node.expression)) {
         for (const cl of node.caseBlock.clauses) {
           if (ts.isCaseClause(cl) && staticStringValue(cl.expression) === 'builtin') {
             builtinModeViolations.push({
@@ -1033,6 +1049,48 @@ export function scanBrowserArch(root = ROOT) {
     }
 
     // B2b: L1-Core purity (artifactBroker / toolResponse / saveTarget may only depend on L0 or L1-Core within browser/)
+    // & BuiltinBridgeModel purity: transitive zero-dependency on electron/playwright-core/ws/http/net/logger
+    if (rel === 'src/main/browser/builtinBridgeModel.ts') {
+      const FORBIDDEN_BRIDGE_PKGS = new Set([
+        'electron',
+        'playwright-core',
+        'ws',
+        'http',
+        'node:http',
+        'net',
+        'node:net',
+      ]);
+      const visited = new Set([rel]);
+      const queue = [{ node: rel, trail: [rel], firstLine: 0 }];
+      while (queue.length > 0) {
+        const { node, trail, firstLine } = queue.shift();
+        for (const edge of getEdges(node)) {
+          const line = firstLine || edge.line;
+          if (edge.resolved.kind === 'pkg' && FORBIDDEN_BRIDGE_PKGS.has(edge.resolved.target)) {
+            violations.push({
+              rule: 'B2',
+              file: rel,
+              line,
+              detail: `BuiltinBridgeModel 存在禁止的传递依赖 ${edge.resolved.target}：${[...trail, edge.resolved.target].join(' -> ')}`,
+            });
+            continue;
+          }
+          if (edge.resolved.kind === 'file' && edge.resolved.target === 'src/main/log/logger.ts') {
+            violations.push({
+              rule: 'B2',
+              file: rel,
+              line,
+              detail: `BuiltinBridgeModel 禁止传递导入 logger（含 electron 依赖）：${[...trail, edge.resolved.target].join(' -> ')}`,
+            });
+            continue;
+          }
+          if (edge.resolved.kind === 'file' && !visited.has(edge.resolved.target)) {
+            visited.add(edge.resolved.target);
+            queue.push({ node: edge.resolved.target, trail: [...trail, edge.resolved.target], firstLine: line });
+          }
+        }
+      }
+    }
     if (L1_CORE_FILES.has(rel)) {
       for (const edge of info.valueEdges) {
         if (
@@ -1173,6 +1231,10 @@ function runSelftest() {
     assertCaught('B1-uninit-let', 'B1');
     write('src/main/browser/consoleTool.ts', 'const def = { name: "aliased" };\nexport { def as ALIASED_TOOL_DEF };\n');
     assertCaught('B1-export-alias', 'B1');
+    write('src/main/browser/sneakyDef.ts', 'export const def = { name: "sneaky" };\n');
+    write('src/main/browser/consoleTool.ts', 'export { def as REEXPORTED_TOOL_DEF } from "./sneakyDef";\n');
+    assertCaught('B1-cross-module-reexport-alias', 'B1');
+    rmSync(path.join(tmp, 'src/main/browser/sneakyDef.ts'), { force: true });
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
     // 3. B2a: L0 re-exporting L1 (D7 cycle trap) + unlisted L3 (scrollPageTool.ts)
@@ -1305,9 +1367,20 @@ function runSelftest() {
     assertCaught('B6-mode-eq-builtin', 'B6', 'builtin');
     write('src/main/browser/consoleTool.ts', 'export const f = (h: { mode: string }) => { switch (h.mode) { case "builtin": return true; default: return false; } };\n');
     assertCaught('B6-switch-mode-builtin', 'B6', 'builtin');
+    write('src/main/browser/consoleTool.ts', 'export const f = (h: { mode: string }) => h["mode"] === "builtin";\n');
+    assertCaught('B6-bracket-mode-eq-builtin', 'B6', 'builtin');
+    write('src/main/browser/consoleTool.ts', 'export const f = (h: { mode: string }) => { switch (h["mo" + "de"]) { case "builtin": return true; default: return false; } };\n');
+    assertCaught('B6-bracket-switch-mode-builtin', 'B6', 'builtin');
     write('src/main/browser/consoleTool.ts', 'export const ok = 1;\n');
 
-    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6 verified)');
+    // 10. BuiltinBridgeModel transitive purity check (catches indirect electron/ws/logger import)
+    write('src/main/browser/bridgeIndirect.ts', 'import { WebSocket } from "ws";\nexport const w = WebSocket;\n');
+    write('src/main/browser/builtinBridgeModel.ts', 'import { w } from "./bridgeIndirect";\nexport const m = w;\n');
+    assertCaught('B2-bridgeModel-transitive-ws', 'B2', 'BuiltinBridgeModel');
+    rmSync(path.join(tmp, 'src/main/browser/bridgeIndirect.ts'), { force: true });
+    rmSync(path.join(tmp, 'src/main/browser/builtinBridgeModel.ts'), { force: true });
+
+    console.log('[browser-arch-guard] selftest OK (positive + B1/B2/B2b/B3-default-deny/B4/B5-all-bypass-vectors/B6/BridgeModel-purity verified)');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
