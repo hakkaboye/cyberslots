@@ -91,6 +91,35 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     host.remove();
   });
 
+  it('OMP 方括号绝对路径标题缺少结构化路径时，卡头与文件图标使用干净文件名', async () => {
+    const editMsg = {
+      kind: 'tool_call',
+      id: 'tc-edit-bracketed-path',
+      turnId: 1,
+      title: '[D:/projects/demo-app/tmp/demoapp/config.js]',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'in_progress',
+      createdAt: 1000,
+      content: { text: '[D:/projects/demo-app/tmp/demoapp/config.js]\n1:export {};' },
+    } as unknown as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolCallItem msg={editMsg} sessionId="test-session-edit-bracketed-path" />);
+    });
+
+    const nameSpan = Array.from(host.querySelectorAll('span')).find((s) => s.textContent === 'config.js');
+    expect(nameSpan).toBeDefined();
+    expect(host.textContent).not.toContain('config.js]');
+    expect(host.querySelector('button svg')?.getAttribute('fill')).toBe('#F7DF1E');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('引擎未上报 changeKind 时，统计簇仍保留 1ch 字母槽位（invisible + aria-hidden）保三槽列位对齐', async () => {
     const sessionId = 'test-session-edit-letter-slot';
     const editMsg = {

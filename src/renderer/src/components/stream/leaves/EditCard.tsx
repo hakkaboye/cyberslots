@@ -11,6 +11,7 @@ import { editChangeCounts } from '@shared/editChangeCounts';
 import type { UnifiedMessage } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { isToolCallActive } from '@shared/toolCallActivity';
+import { unwrapReadTitle } from '@shared/toolPresentation';
 import { useT } from '../../../i18n';
 import { useChatStore } from '../../../store/chatStore';
 import { BrandSpinner } from '../../brand';
@@ -41,7 +42,7 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
   const c = msg.content;
-  const fullPath = msg.locations?.[0] ?? msg.title;
+  const fullPath = msg.locations?.[0] ?? c?.diff?.path ?? unwrapReadTitle(msg.title);
   const file = fullPath.split(/[\\/]/).pop() ?? fullPath;
   const hasDetail = !active && !!(c?.patch || c?.diff || c?.diffRef || c?.text || c?.textRef || c?.bgFallbackSettled);
   const blobs = useDeferredToolBlobs(sessionId, msg, open);
