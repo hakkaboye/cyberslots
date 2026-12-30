@@ -495,4 +495,138 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     act(() => menuCollapseBtn!.click());
     expect(isExpanded(h.container)).toBe(false);
   });
+
+  it('空串与满 4 行硬换行短路不读 scrollHeight，4→3 软折行不闪隐且恢复草稿写入 DOM 后显按钮，过渡期 contain/willChange 真实置位并落定/卸载清空', async () => {
+    let scrollHeightReads = 0;
+    let mockPopulatedScrollHeight = 40;
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        const el = this as HTMLElement;
+        if (el.hasAttribute('data-composer-input')) {
+          scrollHeightReads += 1;
+          // 真实模拟 DOM 内容为空时 scrollHeight 为单行 40px，仅在 ChipInput 写入 textContent 后才达折行高度
+          return (el.textContent ?? '').length > 0 ? mockPopulatedScrollHeight : 40;
+        }
+        return 40;
+      },
+    });
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = (cb: FrameRequestCallback): number => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    };
+    window.cancelAnimationFrame = () => undefined;
+    const flushDoubleRaf = (): void => {
+      for (let pass = 0; pass < 3; pass++) {
+        const batch = rafQueue.splice(0);
+        for (const cb of batch) act(() => cb(performance.now()));
+      }
+    };
+    try {
+      // 1. 首次挂载恢复长软折行草稿：子组件 ChipInput 在 useEffect 写入 DOM 后，父级 useEffect 实测并显示快捷放大钮
+      mockPopulatedScrollHeight = 140;
+      useChatStore.setState({ drafts: { [SID]: 'wrapped soft draft' }, draftSegments: {} } as never);
+      const hDraft = mountComposer();
+      expect(hDraft.container.querySelector(`button[aria-label="${EXPAND_LABEL}"]`)).not.toBeNull();
+      act(() => hDraft.root.unmount());
+
+      // 2. 空串短路：零 scrollHeight 读取
+      scrollHeightReads = 0;
+      mockPopulatedScrollHeight = 40;
+      useChatStore.setState({ drafts: { [SID]: '' }, draftSegments: {} } as never);
+      const h = mountComposer();
+      const editor = inputEl(h.container);
+      expect(scrollHeightReads).toBe(0);
+
+      // 输入 4 行以上硬换行：已触发 showCornerToggle，继续敲字不再触发 scrollHeight 同步布局测量
+      await act(async () => {
+        editor.textContent = 'line1\nline2\nline3\nline4';
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(scrollHeightReads).toBe(0);
+      await act(async () => {
+        editor.textContent = 'line1\nline2\nline3\nline4 more typing';
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(scrollHeightReads).toBe(0);
+
+      // 3. 4 行硬换行删回 3 行但仍软折行超阈值：中间帧不闪隐（按钮持续可见）
+      mockPopulatedScrollHeight = 140;
+      act(() => {
+        editor.textContent = 'line1\nline2\nline3 soft wrapped long content';
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(
+        h.container.querySelector(`button[aria-label="${EXPAND_LABEL}"]`),
+        '4 行硬换行删到 3 行软折行时按钮不得经历闪隐',
+      ).not.toBeNull();
+
+      // 回到 1 行短文本时才会测量软折行溢出
+      mockPopulatedScrollHeight = 40;
+      await act(async () => {
+        editor.textContent = 'single line';
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(scrollHeightReads).toBeGreaterThanOrEqual(1);
+      const readsAfterSingle = scrollHeightReads;
+
+      // 清空回空串：再次短路归零
+      await act(async () => {
+        editor.textContent = '';
+        editor.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(scrollHeightReads).toBe(readsAfterSingle);
+
+      // 4. 真实动画路径验证：过渡期 contain='style' 与遮罩 willChange='opacity' 确有置位，落定与半途卸载均清空
+      Object.defineProperty(h.container, 'clientHeight', { get: () => 620, configurable: true });
+      const slot = h.container.querySelector<HTMLElement>('[data-composer-phase]')!;
+      slot.getBoundingClientRect = () =>
+        ({
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 760,
+          bottom: 132,
+          width: 760,
+          height: 132,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      openExpandFromMenu(h.container);
+      expect(slot.dataset.composerPhase).toBe('expanding');
+      const backdrop = h.container.querySelector<HTMLElement>('[data-composer-backdrop]')!;
+      expect(slot.style.contain).toBe('style');
+      expect(slot.style.willChange).toBe('');
+      expect(backdrop.style.willChange).toBe('opacity');
+
+      flushDoubleRaf();
+      act(() => {
+        slot.dispatchEvent(Object.assign(new Event('transitionend', { bubbles: true }), { propertyName: 'height' }));
+      });
+      expect(slot.dataset.composerPhase).toBe('expanded');
+      expect(slot.style.contain).toBe('');
+      expect(backdrop.style.willChange).toBe('');
+
+      // 展开态半途收起时直接卸载：cleanup 必须清理临时样式
+      act(() => h.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!.click());
+      expect(slot.dataset.composerPhase).toBe('collapsing');
+      expect(slot.style.contain).toBe('style');
+      expect(backdrop.style.willChange).toBe('opacity');
+      act(() => h.root.unmount());
+      expect(slot.style.contain).toBe('');
+      expect(backdrop.style.willChange).toBe('');
+    } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
+      if (origScrollHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeight);
+      } else {
+        Reflect.deleteProperty(HTMLElement.prototype, 'scrollHeight');
+      }
+    }
+  });
 });

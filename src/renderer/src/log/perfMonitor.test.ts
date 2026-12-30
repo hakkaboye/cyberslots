@@ -149,6 +149,120 @@ describe('RendererPerfMonitor', () => {
     expect(log.warn).not.toHaveBeenCalled();
     window.history.replaceState({}, '', '/');
   });
+
+  it('records zero-body input latency, throttles alerts at 100ms, and flushes window stats', () => {
+    let now = 0;
+    const log = logger();
+    const monitor = new RendererPerfMonitor(log, () => now);
+    monitor.recordInputLatency(39, 'keydown', 'session');
+    expect(log.warn).not.toHaveBeenCalled();
+    monitor.recordInputLatency(65, 'input', 'session');
+    expect(log.warn).not.toHaveBeenCalled();
+    monitor.recordInputLatency(142.4, 'keydown', 'session');
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    expect(log.warn).toHaveBeenCalledWith('perf.renderer', 'input latency slow', {
+      latencyMs: 142.4,
+      eventType: 'keydown',
+      activeView: 'session',
+    });
+    // Throttled within 15s
+    now = 5_000;
+    monitor.recordInputLatency(180, 'keydown', 'session');
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    // Allowed after 15s
+    now = 16_000;
+    monitor.recordInputLatency(120, 'input', 'session');
+    expect(log.warn).toHaveBeenCalledTimes(2);
+    // Included in 5-min window summary
+    now = 300_000;
+    monitor.flushWindow();
+    expect(log.info).toHaveBeenCalledWith(
+      'perf.renderer',
+      'window',
+      expect.objectContaining({
+        inputLatency: expect.objectContaining({ count: 4, slowCount: 3, max: 180 }),
+      }),
+    );
+  });
+
+  it('traces composer.expand duration, dropped frames, and in-animation long tasks without text payloads', () => {
+    let now = 1_000;
+    const log = logger();
+    const monitor = new RendererPerfMonitor(log, () => now);
+    const span = monitor.beginComposerExpandTrace('expand', 300);
+    now = 1_060;
+    monitor.recordFrame(66); // ~3 dropped frames
+    monitor.recordLongTask(85, 'session');
+    now = 1_320;
+    span.finish('settled');
+
+    expect(log.info).toHaveBeenCalledWith('perf.renderer', 'composer.expand', {
+      direction: 'expand',
+      outcome: 'settled',
+      plannedMs: 300,
+      elapsedMs: 320,
+      frames: 1,
+      droppedFrames: 3,
+      longTasks: 1,
+      maxLongTaskMs: 85,
+      activeView: 'home',
+    });
+    expect(log.warn).toHaveBeenCalledWith(
+      'perf.renderer',
+      'composer.expand slow',
+      expect.objectContaining({ direction: 'expand', droppedFrames: 3, longTasks: 1, maxLongTaskMs: 85 }),
+    );
+    // Idempotent finish
+    span.finish('interrupted');
+    expect(log.info).toHaveBeenCalledTimes(1);
+
+    // Pre-trace frame (frameEndAt <= span.startedAt) & pre-trace longtask (entryStartAt < span.startedAt)
+    // must NOT pollute animation span; straddling frame clips to post-start portion only.
+    log.info.mockClear();
+    log.warn.mockClear();
+    now = 2_000;
+    const span2 = monitor.beginComposerExpandTrace('collapse', 240);
+    // Ended right at 2000 (<= startedAt) -> completely ignored by span2
+    monitor.recordFrame(80, 1_920);
+    // Pre-trace longtask started before 2000 -> ignored by span2
+    monitor.recordLongTask(85, 'session', 1_950);
+    // Straddling frame: started at 1988, ended at 2012 (post-start 12ms -> 0 dropped, 1 frame)
+    monitor.recordFrame(24, 1_988);
+    // Healthy in-span frame
+    monitor.recordFrame(16, 2_012);
+    now = 2_240;
+    span2.finish('settled');
+    expect(log.info).toHaveBeenCalledWith(
+      'perf.renderer',
+      'composer.expand',
+      expect.objectContaining({
+        direction: 'collapse',
+        outcome: 'settled',
+        frames: 2,
+        droppedFrames: 0,
+        longTasks: 0,
+        maxLongTaskMs: 0,
+      }),
+    );
+    expect(log.warn).not.toHaveBeenCalled();
+
+    // Instant outcome & snapshotWindow exposes inputLatency & stop() silences dangling finish
+    log.info.mockClear();
+    monitor.recordInputLatency(55, 'input', 'session');
+    expect(monitor.snapshotWindow().inputLatency?.count).toBe(1);
+    const instantSpan = monitor.beginComposerExpandTrace('expand', 0);
+    instantSpan.finish('instant');
+    expect(log.info).toHaveBeenCalledWith(
+      'perf.renderer',
+      'composer.expand',
+      expect.objectContaining({ outcome: 'instant', plannedMs: 0 }),
+    );
+    log.info.mockClear();
+    const dangling = monitor.beginComposerExpandTrace('expand', 200);
+    monitor.stop();
+    dangling.finish('interrupted');
+    expect(log.info).not.toHaveBeenCalled();
+  });
 });
 
 describe('ProjectorPerfTracker', () => {

@@ -12,10 +12,26 @@ import { rlog } from './logger';
 
 type PerfLogger = Pick<typeof rlog, 'info' | 'warn'>;
 type RehydrateReason = 'gap' | 'digestMismatch' | 'missingAnchor';
+export type ComposerExpandDirection = 'expand' | 'collapse';
+export type ComposerExpandOutcome = 'settled' | 'interrupted' | 'instant';
+
+interface ActiveAnimationSpan {
+  readonly direction: ComposerExpandDirection;
+  readonly plannedMs: number;
+  readonly startedAt: number;
+  frames: number;
+  droppedFrames: number;
+  longTasks: number;
+  maxLongTaskMs: number;
+  finished: boolean;
+}
+
+const INPUT_EVENT_NAMES = new Set(['keydown', 'keypress', 'keyup', 'input', 'beforeinput', 'compositionend']);
 
 export class RendererPerfMonitor {
   private longTasks = new PerfWindow(PERF_BUDGETS['renderer.longtask'].warnMs);
   private sessionSwitches = new PerfWindow(PERF_BUDGETS['renderer.sessionSwitch'].warnMs);
+  private inputLatencies = new PerfWindow(PERF_BUDGETS['renderer.inputLatency'].warnMs);
   private windowStartedAt = 0;
   private frames = 0;
   private droppedFrames = 0;
@@ -27,8 +43,14 @@ export class RendererPerfMonitor {
   private switchWarnWindowAt = 0;
   private switchWarnCount = 0;
   private lastSwitchWarnAt = Number.NEGATIVE_INFINITY;
+  private inputWarnWindowAt = 0;
+  private inputWarnCount = 0;
+  private lastInputWarnAt = Number.NEGATIVE_INFINITY;
+  private lastExpandWarnAt = Number.NEGATIVE_INFINITY;
+  private activeSpans = new Set<ActiveAnimationSpan>();
   private activeFrameUntil = 0;
   private observer?: PerformanceObserver;
+  private eventObserver?: PerformanceObserver;
   private flushTimer?: ReturnType<typeof setInterval>;
   private frameHandle?: number;
   private previousFrameAt?: number;
@@ -45,9 +67,26 @@ export class RendererPerfMonitor {
     this.windowStartedAt = this.now();
     if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
       this.observer = new PerformanceObserver((list) => {
-        for (const entry of list.getEntries()) this.recordLongTask(entry.duration);
+        for (const entry of list.getEntries()) this.recordLongTask(entry.duration, currentActiveView(), entry.startTime);
       });
       this.observer.observe({ type: 'longtask', buffered: true });
+    }
+    if (typeof PerformanceObserver !== 'undefined' && PerformanceObserver.supportedEntryTypes?.includes('event')) {
+      try {
+        this.eventObserver = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (!INPUT_EVENT_NAMES.has(entry.name)) continue;
+            this.recordInputLatency(entry.duration, entry.name);
+          }
+        });
+        this.eventObserver.observe({
+          type: 'event',
+          buffered: false,
+          durationThreshold: PERF_BUDGETS['renderer.inputLatency'].collectMs,
+        } as PerformanceObserverInit);
+      } catch {
+        this.eventObserver = undefined;
+      }
     }
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     document.addEventListener('pointerdown', this.onActivity, { passive: true });
@@ -59,6 +98,10 @@ export class RendererPerfMonitor {
     this.started = false;
     this.observer?.disconnect();
     this.observer = undefined;
+    this.eventObserver?.disconnect();
+    this.eventObserver = undefined;
+    for (const span of this.activeSpans) span.finished = true;
+    this.activeSpans.clear();
     if (this.flushTimer) clearInterval(this.flushTimer);
     this.flushTimer = undefined;
     if (this.frameHandle !== undefined) cancelAnimationFrame(this.frameHandle);
@@ -69,7 +112,7 @@ export class RendererPerfMonitor {
     document.removeEventListener('keydown', this.onActivity);
   }
 
-  recordLongTask(ms: number, activeView = currentActiveView()): void {
+  recordLongTask(ms: number, activeView = currentActiveView(), entryStartAt?: number): void {
     if (!perfLoggingEnabled() || document.visibilityState !== 'visible') return;
     const now = this.now();
     this.armFrameSampling();
@@ -77,21 +120,117 @@ export class RendererPerfMonitor {
       this.longTasks.observe(ms, now);
       this.recentLongTasks += 1;
       this.recentMaxTaskMs = Math.max(this.recentMaxTaskMs, ms);
+      for (const span of this.activeSpans) {
+        // 仅归因于动画起点之后启动的长任务，避免 pointerdown 等前置任务污染展开动画指标。
+        if (entryStartAt !== undefined && entryStartAt < span.startedAt) continue;
+        span.longTasks += 1;
+        if (ms > span.maxLongTaskMs) span.maxLongTaskMs = ms;
+      }
     }
     if (ms >= PERF_BUDGETS['renderer.longtask'].warnMs) this.warnJank(now, activeView);
   }
 
-  recordFrame(deltaMs: number): void {
+  recordFrame(deltaMs: number, frameStartAt?: number): void {
     if (!perfLoggingEnabled()) return;
     const dropped = Math.max(0, Math.round(deltaMs / (1000 / 60)) - 1);
     this.frames += 1;
     this.droppedFrames += dropped;
     this.jankFrames += 1;
     this.jankDroppedFrames += dropped;
+    for (const span of this.activeSpans) {
+      if (frameStartAt !== undefined) {
+        const frameEndAt = frameStartAt + deltaMs;
+        if (frameEndAt <= span.startedAt) continue;
+        const spanDelta = frameStartAt < span.startedAt ? frameEndAt - span.startedAt : deltaMs;
+        span.frames += 1;
+        span.droppedFrames += Math.max(0, Math.round(spanDelta / (1000 / 60)) - 1);
+        continue;
+      }
+      span.frames += 1;
+      span.droppedFrames += dropped;
+    }
     const now = this.now();
     if (this.jankFrames >= 30 && this.jankDroppedFrames / this.jankFrames >= PERF_BUDGETS['renderer.droppedFrameRatio'].warnRatio) {
       this.warnJank(now, currentActiveView());
     }
+  }
+
+  /** 记录输入按键/编辑事件响应延迟（INP 维度；仅记毫秒与事件名，绝不记按键字符或正文）。 */
+  recordInputLatency(ms: number, eventType: string, activeView = currentActiveView()): void {
+    if (!perfLoggingEnabled() || document.visibilityState !== 'visible') return;
+    if (!Number.isFinite(ms) || ms < PERF_BUDGETS['renderer.inputLatency'].collectMs) return;
+    const now = this.now();
+    this.inputLatencies.observe(ms, now);
+    if (ms >= PERF_BUDGETS['renderer.inputLatency'].warnMs) {
+      if (now - this.inputWarnWindowAt >= PERF_WINDOW_MS) {
+        this.inputWarnWindowAt = now;
+        this.inputWarnCount = 0;
+      }
+      if (
+        this.inputWarnCount < PERF_SLOW_OPS_PER_WINDOW &&
+        now - this.lastInputWarnAt >= PERF_THROTTLE_MS.rendererInput
+      ) {
+        this.inputWarnCount += 1;
+        this.lastInputWarnAt = now;
+        this.logger.warn('perf.renderer', 'input latency slow', {
+          latencyMs: Math.round(ms * 10) / 10,
+          eventType,
+          activeView,
+        });
+      }
+    }
+  }
+
+  /** 启动 `composer.expand` 专项动效追踪（零正文：仅记起止耗时、掉帧与动画期间长任务）。 */
+  beginComposerExpandTrace(
+    direction: ComposerExpandDirection,
+    plannedMs: number,
+  ): { finish: (outcome: ComposerExpandOutcome) => void } {
+    if (!perfLoggingEnabled()) return { finish: () => undefined };
+    const span: ActiveAnimationSpan = {
+      direction,
+      plannedMs: Math.max(0, Math.round(plannedMs)),
+      startedAt: this.now(),
+      frames: 0,
+      droppedFrames: 0,
+      longTasks: 0,
+      maxLongTaskMs: 0,
+      finished: false,
+    };
+    this.activeSpans.add(span);
+    this.armFrameSampling();
+    return {
+      finish: (outcome) => {
+        if (span.finished) return;
+        span.finished = true;
+        this.activeSpans.delete(span);
+        if (!perfLoggingEnabled()) return;
+        const now = this.now();
+        const elapsedMs = Math.round(Math.max(0, now - span.startedAt) * 10) / 10;
+        const maxLongTaskMs = Math.round(span.maxLongTaskMs * 10) / 10;
+        const data = {
+          direction: span.direction,
+          outcome,
+          plannedMs: span.plannedMs,
+          elapsedMs,
+          frames: span.frames,
+          droppedFrames: span.droppedFrames,
+          longTasks: span.longTasks,
+          maxLongTaskMs,
+          activeView: currentActiveView(),
+        };
+        this.logger.info('perf.renderer', 'composer.expand', data);
+        const budget = PERF_BUDGETS['renderer.composerExpand'];
+        const slow =
+          span.droppedFrames >= budget.warnDroppedFrames ||
+          maxLongTaskMs >= budget.warnMaxTaskMs ||
+          (outcome === 'settled' && elapsedMs > span.plannedMs + budget.warnOverrunMs);
+        if (slow && now - this.lastExpandWarnAt >= PERF_THROTTLE_MS.rendererComposerExpand) {
+          this.lastExpandWarnAt = now;
+          this.logger.warn('perf.renderer', 'composer.expand slow', data);
+        }
+      },
+    };
   }
 
   recordSessionSwitch(sessionId: string, ms: number): void {
@@ -116,6 +255,7 @@ export class RendererPerfMonitor {
     blind: boolean;
     longtask: ReturnType<PerfWindow['snapshot']>;
     sessionSwitch: ReturnType<PerfWindow['snapshot']>;
+    inputLatency: ReturnType<PerfWindow['snapshot']>;
     frames: number;
     droppedFrames: number;
     windowStartedAt: number;
@@ -126,6 +266,7 @@ export class RendererPerfMonitor {
       blind: document.visibilityState !== 'visible',
       longtask: this.longTasks.snapshot(now),
       sessionSwitch: this.sessionSwitches.snapshot(now),
+      inputLatency: this.inputLatencies.snapshot(now),
       frames: this.frames,
       droppedFrames: this.droppedFrames,
       windowStartedAt: this.windowStartedAt,
@@ -142,11 +283,13 @@ export class RendererPerfMonitor {
     if (!force && now - this.windowStartedAt < PERF_WINDOW_MS) return;
     const longTasks = this.longTasks.flush(now);
     const switches = this.sessionSwitches.flush(now);
-    if ((longTasks?.count ?? 0) > 0 || (switches?.count ?? 0) > 0 || this.frames > 0) {
+    const inputLatency = this.inputLatencies.flush(now);
+    if ((longTasks?.count ?? 0) > 0 || (switches?.count ?? 0) > 0 || (inputLatency?.count ?? 0) > 0 || this.frames > 0) {
       this.logger.info('perf.renderer', 'window', {
         elapsedMs: now - this.windowStartedAt,
         longtask: longTasks,
         sessionSwitch: switches,
+        ...(inputLatency && inputLatency.count > 0 ? { inputLatency } : {}),
         frames: this.frames,
         droppedFrames: this.droppedFrames,
       });
@@ -154,6 +297,7 @@ export class RendererPerfMonitor {
     this.windowStartedAt = now;
     this.longTasks = new PerfWindow(PERF_BUDGETS['renderer.longtask'].warnMs, PERF_WINDOW_MS, now);
     this.sessionSwitches = new PerfWindow(PERF_BUDGETS['renderer.sessionSwitch'].warnMs, PERF_WINDOW_MS, now);
+    this.inputLatencies = new PerfWindow(PERF_BUDGETS['renderer.inputLatency'].warnMs, PERF_WINDOW_MS, now);
     this.frames = 0;
     this.droppedFrames = 0;
   }
@@ -200,7 +344,10 @@ export class RendererPerfMonitor {
     }
     this.frameHandle = requestAnimationFrame((at) => {
       this.frameHandle = undefined;
-      if (this.previousFrameAt !== undefined) this.recordFrame(Math.max(0, at - this.previousFrameAt));
+      if (this.previousFrameAt !== undefined) {
+        const delta = Math.max(0, at - this.previousFrameAt);
+        this.recordFrame(delta, this.now() - delta);
+      }
       this.previousFrameAt = at;
       this.requestFrame();
     });
@@ -415,6 +562,13 @@ export function markSessionSwitchIpcSettled(sessionId: string): void {
   const report = (): void => rendererPerfMonitor.recordSessionSwitch(sessionId, Math.max(0, perfNow() - pending.startedAt));
   if (document.visibilityState === 'visible') requestAnimationFrame(report);
   else setTimeout(report, 0);
+}
+
+export function beginComposerExpandTrace(
+  direction: ComposerExpandDirection,
+  plannedMs: number,
+): { finish: (outcome: ComposerExpandOutcome) => void } {
+  return rendererPerfMonitor.beginComposerExpandTrace(direction, plannedMs);
 }
 
 export function startRendererPerfMonitoring(): void {

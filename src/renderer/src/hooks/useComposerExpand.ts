@@ -5,12 +5,15 @@ import {
   computeComposerExpandDurationMs,
   deriveComposerExpandPhase,
   DESKTOP_INPUT_OVERFLOW_HEIGHT,
+  EXPAND_LINE_THRESHOLD,
+  hasMinLines,
   isOverExpandLineThreshold,
   type ComposerExpandPhase,
 } from '@shared/composerExpand';
 import { latestLegacyEscapeOrder } from '../layers/escapeOrder';
 import { useLayerEscape } from '../layers/useLayerEscape';
 import { ESCAPE_PRIORITY } from '../layers/zIndex';
+import { beginComposerExpandTrace } from '../log/perfMonitor';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 
 export interface UseComposerExpandOptions {
@@ -65,6 +68,9 @@ export function useComposerExpand({
   focusEditorRef.current = onFocusEditor;
   const readOverflowRef = useRef(readScrollOverflow);
   readOverflowRef.current = readScrollOverflow;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const layoutMeasuredTextRef = useRef<string | undefined>(undefined);
 
   // 切会话或进入已归档只读态时复位上浮态。
   const prevSessionIdRef = useRef(sessionId);
@@ -73,6 +79,24 @@ export function useComposerExpand({
     prevSessionIdRef.current = sessionId;
     if (slotRef.current) slotRef.current.dataset.composerInstant = '1';
     setExpanded(false);
+  }, [sessionId]);
+
+  // 首次挂载及切会话时仅对纯文本可直接判定的分支（空串 / ≥4 行硬换行）在 layout 阶段同步状态；
+  // 1–3 行软折行需等子组件 ChipInput 在 passive useEffect 写入 DOM 后再由下方 useEffect 实测，
+  // 绝不提前在空 DOM 或上浮态登记 layoutMeasuredTextRef，避免恢复软折行草稿或展开态切会话后永久跳过测量。
+  useLayoutEffect(() => {
+    const currentText = textRef.current;
+    if (!currentText) {
+      layoutMeasuredTextRef.current = currentText;
+      setScrollOverflow(false);
+      return;
+    }
+    if (hasMinLines(currentText, EXPAND_LINE_THRESHOLD)) {
+      layoutMeasuredTextRef.current = currentText;
+      setScrollOverflow(true);
+      return;
+    }
+    layoutMeasuredTextRef.current = undefined;
   }, [sessionId]);
 
   const prevDisabledRef = useRef(disabled);
@@ -93,9 +117,25 @@ export function useComposerExpand({
     prevAwaitingRef.current = awaitingApproval;
   }, [awaitingApproval]);
 
-  // 收缩态下实时更新软折行超阈值信号；上浮/收起动画期与展开态冻结测量，避免打断高度插值。
-  useLayoutEffect(() => {
+  // 收缩态下在绘制后（useEffect）更新软折行超阈值信号：空串直接归零、已达 ≥4 行硬换行直接置 true 并短路，
+  // 杜绝每次击键在 useLayoutEffect 内同步读 scrollHeight 引发 Forced Synchronous Layout，
+  // 且避免 4 行硬换行删回 3 行软折行时因 scrollOverflow 残留 false 造成放大钮闪隐一帧；
+  // 上浮/收起动画期与展开态冻结测量，避免打断高度插值。
+  useEffect(() => {
     if (expanded) return;
+    if (layoutMeasuredTextRef.current === text) {
+      layoutMeasuredTextRef.current = undefined;
+      return;
+    }
+    layoutMeasuredTextRef.current = undefined;
+    if (!text) {
+      setScrollOverflow(false);
+      return;
+    }
+    if (hasMinLines(text, EXPAND_LINE_THRESHOLD)) {
+      setScrollOverflow(true);
+      return;
+    }
     const slotEl = slotRef.current;
     if (slotEl?.dataset.composerFloating === '1') {
       const syncOnCollapsed = (): void => {
@@ -106,7 +146,7 @@ export function useComposerExpand({
     }
     const over = readOverflowRef.current?.() ?? false;
     setScrollOverflow(over);
-  }, [text, expanded]);
+  }, [sessionId, text, expanded]);
 
   // 从菜单展开后在同一提交布局阶段恢复 ChipInput 焦点与落点（契约 172）。
   useLayoutEffect(() => {
@@ -145,7 +185,7 @@ export function useComposerExpand({
     return true;
   }, [expanded]);
 
-  const showCornerToggle = expanded || isOverExpandLineThreshold(text, scrollOverflow);
+  const showCornerToggle = expanded || (text.length > 0 && isOverExpandLineThreshold(text, scrollOverflow));
 
   return {
     expanded,
@@ -199,8 +239,10 @@ export function useComposerFloatMotion(
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
       slotEl.style.height = '';
+      slotEl.style.contain = '';
       if (backdropEl) {
         backdropEl.style.transition = '';
+        backdropEl.style.willChange = '';
         backdropEl.style.opacity = '0';
       }
       if (prevPhase !== 'collapsed') {
@@ -212,8 +254,10 @@ export function useComposerFloatMotion(
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
       slotEl.style.height = DESKTOP_EXPANDED_CSS_HEIGHT;
+      slotEl.style.contain = '';
       if (backdropEl) {
         backdropEl.style.transition = '';
+        backdropEl.style.willChange = '';
         backdropEl.style.opacity = '1';
       }
       return;
@@ -224,6 +268,9 @@ export function useComposerFloatMotion(
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
       slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : '';
+      slotEl.style.contain = '';
+      if (backdropEl) backdropEl.style.willChange = '';
+      beginComposerExpandTrace(isExpanding ? 'expand' : 'collapse', 0).finish('instant');
       setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
       return;
     }
@@ -241,7 +288,9 @@ export function useComposerFloatMotion(
     const rawHostHeight = hostEl ? hostEl.clientHeight : 0;
     const expandedTargetH =
       rawHostHeight > DESKTOP_FLOAT_INSET_Y ? rawHostHeight - DESKTOP_FLOAT_INSET_Y : 0;
-    const currentRectH = slotEl.getBoundingClientRect().height;
+    // 仅在半途反向打断时才读取当前过渡高度，常规展开/收起省去一次同步 getBoundingClientRect 重排。
+    const needsCurrentRect = isExpanding ? prevPhase === 'collapsing' : prevPhase !== 'expanded';
+    const currentRectH = needsCurrentRect ? slotEl.getBoundingClientRect().height : 0;
     const naturalH = measureNaturalHeight();
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
@@ -269,21 +318,27 @@ export function useComposerFloatMotion(
     if (durationMs <= 0 || expandedTargetH <= 0) {
       slotEl.style.transition = '';
       slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : '';
+      slotEl.style.contain = '';
       if (backdropEl) {
         backdropEl.style.transition = '';
+        backdropEl.style.willChange = '';
         backdropEl.style.opacity = toOpacity;
       }
+      beginComposerExpandTrace(isExpanding ? 'expand' : 'collapse', 0).finish('instant');
       setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
       return;
     }
 
     setVisualPhase(phase);
+    const trace = beginComposerExpandTrace(isExpanding ? 'expand' : 'collapse', durationMs);
     const ease = `var(--ease-spring, ${COMPOSER_EXPAND_EASE})`;
-    // 1. 锁定起始像素高度，强制浏览器同步重排（Force Layout Flush）将首帧固化进渲染管线，
-    // 彻底根除 Windows DWM 硬件加速合成器将高度初值与终值批量合并导致跳过动画的缺陷。
+    // 1. 锁定起始像素高度并仅在过渡期临时开启卡片样式隔离与遮罩 opacity 合成层提示（落定即清，遵守契约 507，不劫持 fixed 定位）；
+    //    经 void slotEl.offsetHeight 强制重排固化首帧，防 Windows DWM 合并首尾帧跳过动画。
+    slotEl.style.contain = 'style';
     slotEl.style.transition = 'none';
     slotEl.style.height = `${fromHeight}px`;
     if (backdropEl) {
+      backdropEl.style.willChange = 'opacity';
       backdropEl.style.transition = 'none';
       backdropEl.style.opacity = fromOpacity;
     }
@@ -297,11 +352,13 @@ export function useComposerFloatMotion(
     const settle = (): void => {
       if (settled) return;
       settled = true;
+      trace.finish('settled');
       if (rafId !== undefined) cancelAnimationFrame(rafId);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
+      slotEl.style.contain = '';
       // 展开落定切换为 calc(100% - 20px)（顶缘贴内容区上缘、底部留 20px）随窗口纵向缩放 0ms 瞬时自适应，且收起点击瞬间不会坍塌；
       // 收起落定瞬间维持目标像素高度（settledTargetH），严禁在 React 异步提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''：
       // 否则在 transitionend/setTimeout 与 React MessageChannel 提交之间的渲染帧内，
@@ -311,6 +368,7 @@ export function useComposerFloatMotion(
       slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : `${settledTargetH}px`;
       if (backdropEl) {
         backdropEl.style.transition = '';
+        backdropEl.style.willChange = '';
         backdropEl.style.opacity = toOpacity;
       }
       setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
@@ -352,11 +410,14 @@ export function useComposerFloatMotion(
         : null;
     ro?.observe(hostEl!);
     return () => {
+      if (!settled) trace.finish('interrupted');
       settled = true;
       if (rafId !== undefined) cancelAnimationFrame(rafId);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
+      slotEl.style.contain = '';
+      if (backdropEl) backdropEl.style.willChange = '';
     };
   }, [phase, slotRef, outerRef]);
 

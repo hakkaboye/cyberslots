@@ -11,6 +11,8 @@ export const PERF_THROTTLE_MS = Object.freeze({
   rendererJank: 30_000,
   rendererResident: 60_000,
   rendererSwitch: 30_000,
+  rendererInput: 15_000,
+  rendererComposerExpand: 10_000,
   rendererFlush: 30_000,
   storeColdLoad: 30_000,
   storePrice: 30_000,
@@ -27,6 +29,8 @@ export const PERF_BUDGETS = Object.freeze({
   'main.managedChildCount': { warnCount: 12, criticalCount: 20 },
   'renderer.longtask': { collectMs: 50, warnMs: 200 },
   'renderer.sessionSwitch': { collectMs: 0, warnMs: 300 },
+  'renderer.inputLatency': { collectMs: 40, warnMs: 100 },
+  'renderer.composerExpand': { warnDroppedFrames: 3, warnMaxTaskMs: 50, warnOverrunMs: 120 },
   'renderer.droppedFrameRatio': { collectMs: 0, warnRatio: 0.2 },
   // 30s 窗口投影器异常判定（契约 686 / 757；窗口因休眠/后台节流拉长时计数阈值按 windowMs/30s 等比缩放，强制重水合不缩放）：
   //  1) 任何强制重水合 >= warnRehydrateCount (1)；
