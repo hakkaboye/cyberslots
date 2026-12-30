@@ -28,6 +28,8 @@ export function summarizeCoreToolArgs(
       if (typeof args.depth === "number") bits.push(`depth=${args.depth}`);
       if (typeof args.target === "number")
         bits.push(`target=uid${args.target}`);
+      if (typeof args.selector === "string" && args.selector.trim())
+        bits.push(`selector=${truncate(args.selector.trim(), 60, mainLang())}`);
       if (typeof args.offset === "number" && args.offset > 0)
         bits.push(`offset=${args.offset}`);
       if (typeof args.maxChars === "number")

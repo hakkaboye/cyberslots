@@ -797,6 +797,7 @@ export class ToolPipeline {
             return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
           }
           sensitiveApproved = sensitive;
+          execution.explicitlyApproved = true;
         }
       } else if (tier === "write" && autoMode) {
         if (await h.probeActionSensitive(sessionId, def, args)) {
@@ -823,6 +824,7 @@ export class ToolPipeline {
             return BrowserToolResponse.fromResult(denied.result).skipEnvProbe().finalize();
           }
           sensitiveApproved = true;
+          execution.explicitlyApproved = true;
         }
       }
 

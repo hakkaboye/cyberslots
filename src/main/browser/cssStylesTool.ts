@@ -12,6 +12,7 @@ import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
 import { parseUidKey, resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { resolveSelectorToBackendNodeId } from "./snapshotSelector";
 import { textResult, type PageToolResult } from "./toolResult";
 import {
   MAX_CSS_PAGE_SIZE,
@@ -643,15 +644,30 @@ export async function runGetCssStylesTool(
   page: Page,
   args: Record<string, unknown>,
 ): Promise<PageToolResult> {
-  const uid = args.uid as number;
-  const key = ref.uidRegistry.resolve(uid);
-  const backendNodeId = key ? parseUidKey(key).backendNodeId : 0;
-  if (key && (!Number.isInteger(backendNodeId) || backendNodeId <= 0)) {
+  const uid = typeof args.uid === "number" ? args.uid : undefined;
+  const selector =
+    typeof args.selector === "string" && args.selector.trim()
+      ? args.selector.trim()
+      : undefined;
+  const targetLabel = uid !== undefined ? `uid=${uid}` : `selector=${JSON.stringify(selector ?? "")}`;
+
+  let backendNodeId = 0;
+  let initialNodeId: number | undefined;
+  if (uid !== undefined) {
+    const key = ref.uidRegistry.resolve(uid);
+    backendNodeId = key ? parseUidKey(key).backendNodeId : 0;
+    if (key && (!Number.isInteger(backendNodeId) || backendNodeId <= 0)) {
+      return textResult(
+        L(
+          `SNAPSHOT_STALE: uid=${uid} 对应的 backendNodeId 无效，请重新 snapshot`,
+          `SNAPSHOT_STALE: invalid backendNodeId for uid=${uid}; call snapshot again`,
+        ),
+        true,
+      );
+    }
+  } else if (!selector) {
     return textResult(
-      L(
-        `SNAPSHOT_STALE: uid=${uid} 对应的 backendNodeId 无效，请重新 snapshot`,
-        `SNAPSHOT_STALE: invalid backendNodeId for uid=${uid}; call snapshot again`,
-      ),
+      L("get_css_styles 需提供 uid 或 selector", "get_css_styles requires uid or selector"),
       true,
     );
   }
@@ -661,16 +677,31 @@ export async function runGetCssStylesTool(
   const pageIdx = typeof args.pageIdx === "number" ? args.pageIdx : 0;
 
   const cdp = await deps.cdpSession(ref, page);
-  let resolvedObjectId: string | undefined;
-  try {
-    resolvedObjectId = await resolveUidObjectId(ref, cdp, uid);
-  } catch (err) {
-    if (err instanceof SnapshotTargetStaleError) return textResult(err.message, true);
-    throw err;
-  } finally {
-    if (resolvedObjectId) {
-      await cdp.send("Runtime.releaseObject", { objectId: resolvedObjectId }).catch(() => undefined);
+  if (uid !== undefined) {
+    let resolvedObjectId: string | undefined;
+    try {
+      resolvedObjectId = await resolveUidObjectId(ref, cdp, uid);
+    } catch (err) {
+      if (err instanceof SnapshotTargetStaleError) return textResult(err.message, true);
+      throw err;
+    } finally {
+      if (resolvedObjectId) {
+        await cdp.send("Runtime.releaseObject", { objectId: resolvedObjectId }).catch(() => undefined);
+      }
     }
+  } else if (selector) {
+    const resolved = await resolveSelectorToBackendNodeId(cdp, selector);
+    if (!resolved.backendNodeId) {
+      return textResult(
+        L(
+          `未找到匹配选择器「${selector}」的元素${resolved.error ? `：${resolved.error}` : ""}`,
+          `No element matched selector "${selector}"${resolved.error ? `: ${resolved.error}` : ""}`,
+        ),
+        true,
+      );
+    }
+    backendNodeId = resolved.backendNodeId;
+    initialNodeId = resolved.nodeId;
   }
   const headers = new Map<string, StyleSheetHeader>();
   const onSheetAdded = (ev: unknown): void => {
@@ -682,23 +713,31 @@ export async function runGetCssStylesTool(
     await cdp.send("DOM.enable");
     await cdp.send("CSS.enable");
 
-    let pushRes = (await cdp
-      .send("DOM.pushNodesByBackendIdsToFrontend", { backendNodeIds: [backendNodeId] })
-      .catch(() => undefined)) as { nodeIds?: number[] } | undefined;
-    let nodeId = pushRes?.nodeIds?.[0];
+    let nodeId = initialNodeId;
     if (!nodeId || nodeId <= 0) {
-      await cdp.send("DOM.getDocument", { depth: 0 }).catch(() => undefined);
-      pushRes = (await cdp
+      let pushRes = (await cdp
         .send("DOM.pushNodesByBackendIdsToFrontend", { backendNodeIds: [backendNodeId] })
         .catch(() => undefined)) as { nodeIds?: number[] } | undefined;
       nodeId = pushRes?.nodeIds?.[0];
+      if (!nodeId || nodeId <= 0) {
+        await cdp.send("DOM.getDocument", { depth: 0 }).catch(() => undefined);
+        pushRes = (await cdp
+          .send("DOM.pushNodesByBackendIdsToFrontend", { backendNodeIds: [backendNodeId] })
+          .catch(() => undefined)) as { nodeIds?: number[] } | undefined;
+        nodeId = pushRes?.nodeIds?.[0];
+      }
     }
     if (!nodeId || nodeId <= 0) {
       return textResult(
-        L(
-          `uid=${uid} 对应的 DOM 节点已从当前文档移除，请重新 snapshot`,
-          `DOM node for uid=${uid} was removed from the document; call snapshot again`,
-        ),
+        uid !== undefined
+          ? L(
+              `uid=${uid} 对应的 DOM 节点已从当前文档移除，请重新 snapshot`,
+              `DOM node for uid=${uid} was removed from the document; call snapshot again`,
+            )
+          : L(
+              `选择器「${selector}」对应的 DOM 节点无法推送到前端，请检查元素是否仍在文档中`,
+              `DOM node for selector "${selector}" could not be pushed to frontend; verify the element is connected`,
+            ),
         true,
       );
     }
@@ -727,7 +766,9 @@ export async function runGetCssStylesTool(
     });
 
     if (lines.length === 0) {
-      return textResult(L(`uid=${uid} 未返回任何匹配或计算样式`, `No matched or computed styles returned for uid=${uid}`));
+      return textResult(
+        L(`${targetLabel} 未返回任何匹配或计算样式`, `No matched or computed styles returned for ${targetLabel}`),
+      );
     }
 
     const totalPages = Math.max(1, Math.ceil(lines.length / pageSize));
@@ -735,15 +776,15 @@ export async function runGetCssStylesTool(
     if (start >= lines.length) {
       return textResult(
         L(
-          `get_css_styles(uid=${uid}) pageIdx=${pageIdx} 超出范围（共 ${totalPages} 页，${lines.length} 行）`,
-          `get_css_styles(uid=${uid}) pageIdx=${pageIdx} is out of range (${totalPages} pages total, ${lines.length} lines)`,
+          `get_css_styles(${targetLabel}) pageIdx=${pageIdx} 超出范围（共 ${totalPages} 页，${lines.length} 行）`,
+          `get_css_styles(${targetLabel}) pageIdx=${pageIdx} is out of range (${totalPages} pages total, ${lines.length} lines)`,
         ),
       );
     }
     const end = Math.min(lines.length, start + pageSize);
     const slice = lines.slice(start, end);
     const header =
-      `CSS Styles for uid=${uid} [page ${pageIdx + 1}/${totalPages}, lines ${start + 1}-${end}/${lines.length}]` +
+      `CSS Styles for ${targetLabel} [page ${pageIdx + 1}/${totalPages}, lines ${start + 1}-${end}/${lines.length}]` +
       (end < lines.length ? ` (next: pageIdx=${pageIdx + 1})` : "");
     const raw = `${header}\n${slice.join("\n")}`;
     return textResult(deps.spillText ? await deps.spillText(raw) : raw);

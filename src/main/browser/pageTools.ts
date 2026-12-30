@@ -18,8 +18,15 @@ import {
   degradedNavErrorResult,
   isAllowedNavUrl,
   parseNavWaitUntil,
+  toPlaywrightWaitUntil,
+  type NavLifecycleOptions,
   type NavWaitUntil,
 } from "./navProbe";
+import {
+  beginNetworkQuietTracker,
+  formatNetworkQuietNotice,
+  type NetworkQuietResult,
+} from "./networkQuietWait";
 import {
   type PageLedger,
   type PageRecord,
@@ -141,6 +148,7 @@ export interface PageToolHost {
     url: string,
     timeout: number,
     waitUntil?: NavWaitUntil,
+    opts?: NavLifecycleOptions,
   ): Promise<void>;
 }
 
@@ -353,7 +361,10 @@ export async function runNewPage(
     typeof args.html === "string" && args.html.trim() ? args.html : undefined;
   const explicitWaitUntil = parseNavWaitUntil(args.waitUntil);
   const waitUntil: NavWaitUntil = explicitWaitUntil ?? "domcontentloaded";
-  const skipSettle = explicitWaitUntil === "commit" || explicitWaitUntil === "domcontentloaded";
+  const skipSettle =
+    explicitWaitUntil === "commit" ||
+    explicitWaitUntil === "domcontentloaded" ||
+    explicitWaitUntil === "network-quiet";
   if (url && html)
     return textResult(L("new_page 的 url 与 html 参数不能同时提供", "new_page url and html cannot both be provided"), true);
   if (url && !isAllowedNavUrl(url))
@@ -480,13 +491,21 @@ export async function runNewPage(
     typeof args.initScript === "string" && args.initScript.trim() ? args.initScript : undefined;
   const persistInitScript = args.persistInitScript === true;
   const npPs = ref.ensurePageSession(np, rec.id);
+  let networkQuietResult: NetworkQuietResult | undefined;
   const runNewNav = async (): Promise<PageToolResult | undefined> => {
     if (html && host.getPageCdp) {
       if (!guard.alive(ref)) {
         await guard.discard(np);
         return staleResult();
       }
-      await applyStaticHtmlHarness((p) => host.getPageCdp!(npPs, p), np, html, timeout);
+      const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(np) : undefined;
+      try {
+        await applyStaticHtmlHarness((p) => host.getPageCdp!(npPs, p), np, html, timeout);
+      } catch (err) {
+        htmlQuiet?.dispose();
+        throw err;
+      }
+      if (htmlQuiet) networkQuietResult = await htmlQuiet.waitQuiet();
       if (!skipSettle) await host.settleDomQuiet(np);
       if (!guard.alive(ref)) return staleResult();
     } else if (url) {
@@ -495,9 +514,11 @@ export async function runNewPage(
         await guard.discard(np);
         return staleResult();
       }
+      const quietTracker = waitUntil === "network-quiet" ? beginNetworkQuietTracker(np) : undefined;
       try {
-        await np.goto(url, { waitUntil, timeout });
+        await np.goto(url, { waitUntil: toPlaywrightWaitUntil(waitUntil), timeout });
       } catch (navErr) {
+        quietTracker?.dispose();
         const curUrl = typeof np.url === "function" ? np.url() : "";
         if (
           !(navErr instanceof Error && navErr.name === "AbortError") &&
@@ -508,6 +529,7 @@ export async function runNewPage(
         }
         throw navErr;
       }
+      if (quietTracker) networkQuietResult = await quietTracker.waitQuiet();
       if (!skipSettle) await host.settleDomQuiet(np);
       if (!guard.alive(ref)) return staleResult();
       if (np.url().toLowerCase().startsWith("chrome-error://")) {
@@ -538,7 +560,9 @@ export async function runNewPage(
       ),
       BUDGET.confirmMaxChars,
       mainLang(),
-    ) + mockNote,
+    ) +
+      formatNetworkQuietNotice(networkQuietResult) +
+      mockNote,
   );
 }
 
@@ -659,13 +683,21 @@ async function runBuiltinNewPage(
     typeof args.initScript === "string" && args.initScript.trim() ? args.initScript : undefined;
   const persistInitScript = args.persistInitScript === true;
   const pagePs = ref.ensurePageSession(page, host.ledger.idOf(page));
+  let networkQuietResult: NetworkQuietResult | undefined;
   const runBuiltinInitNav = async (): Promise<PageToolResult | undefined> => {
     if (html && host.getPageCdp) {
       if (!guard.alive(ref)) {
         await closeCreated();
         return staleResult();
       }
-      await applyStaticHtmlHarness((p) => host.getPageCdp!(pagePs, p), page, html, timeout);
+      const htmlQuiet = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
+      try {
+        await applyStaticHtmlHarness((p) => host.getPageCdp!(pagePs, p), page, html, timeout);
+      } catch (err) {
+        htmlQuiet?.dispose();
+        throw err;
+      }
+      if (htmlQuiet) networkQuietResult = await htmlQuiet.waitQuiet();
       if (!skipSettle) await host.settleDomQuiet(page);
       if (!guard.alive(ref)) {
         await closeCreated();
@@ -681,7 +713,15 @@ async function runBuiltinNewPage(
       // 与 navigate_page 同用「导航就绪探针」：内置桥在跨域重定向链上会丢
       // Page.lifecycleEvent，raw page.goto 的 domcontentloaded 档位可能永远不满足。
       try {
-        await host.gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
+        await host.gotoResolvingLostLifecycle(
+          page,
+          url,
+          timeout,
+          waitUntil,
+          waitUntil === "network-quiet"
+            ? { onNetworkQuiet: (r) => { networkQuietResult = r; } }
+            : undefined,
+        );
       } catch (navErr) {
         const curUrl = typeof page.url === "function" ? page.url() : "";
         if (
@@ -746,6 +786,7 @@ async function runBuiltinNewPage(
       BUDGET.confirmMaxChars,
       mainLang(),
     ) +
+      formatNetworkQuietNotice(networkQuietResult) +
       keepNote +
       fgNote +
       mockNote,

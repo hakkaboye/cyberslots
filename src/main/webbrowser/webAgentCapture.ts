@@ -34,6 +34,7 @@ export interface AgentCaptureOptions {
   captureBeyondViewport?: boolean;
   fromSurface?: boolean;
   fullPage?: boolean;
+  scaleMode?: 'css' | 'device';
 }
 
 export interface AgentCaptureHost {
@@ -541,6 +542,10 @@ export async function captureAgentTabImpl(
           enabledTempFocus = true;
         }
       }
+      const deviceScale =
+        opts.scaleMode === 'device'
+          ? Math.max(1, Math.min(4, effectiveVp?.deviceScaleFactor ?? 1))
+          : 1;
       if (opts.fullPage && !clip) {
         const metrics = (await withTimeout(
           dbg.sendCommand('Page.getLayoutMetrics', {}) as Promise<{
@@ -549,7 +554,7 @@ export async function captureAgentTabImpl(
           1_000,
           'getLayoutMetrics timed out',
         )) as { cssContentSize?: { width: number; height: number } };
-        const geometry = fullPageCaptureGeometry(metrics?.cssContentSize, 1);
+        const geometry = fullPageCaptureGeometry(metrics?.cssContentSize, deviceScale);
         if (!geometry) {
           throw new Error(
             L(
@@ -559,6 +564,9 @@ export async function captureAgentTabImpl(
           );
         }
         clip = geometry.clip;
+        validateCaptureClip(clip);
+      } else if (clip && deviceScale > 1) {
+        clip = { ...clip, scale: (clip.scale ?? 1) * deviceScale };
         validateCaptureClip(clip);
       }
       const cdpParams: Record<string, unknown> = {

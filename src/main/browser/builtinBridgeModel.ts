@@ -58,6 +58,7 @@ export type BuiltinCaptureQualityOrOpts =
       captureBeyondViewport?: boolean;
       fullPage?: boolean;
       fromSurface?: boolean;
+      scaleMode?: 'css' | 'device';
     };
 
 /** 桥的后端能力（生产实现 = WebBrowserService 的 agent* 方法组；测试 = fake）。 */
@@ -732,16 +733,18 @@ export class BuiltinBridgeModel {
         const clip = params.clip !== undefined ? parseCaptureClip(params.clip) : undefined;
         const captureBeyondViewport = params.captureBeyondViewport === true;
         const fullPage = params.__csFullPage === true;
+        const scaleMode = params.__csScaleMode === 'device' ? 'device' : undefined;
         const fromSurface =
           typeof params.fromSurface === 'boolean' ? params.fromSurface : undefined;
         const data =
-          format || clip || captureBeyondViewport || fullPage || fromSurface !== undefined
+          format || clip || captureBeyondViewport || fullPage || scaleMode || fromSurface !== undefined
             ? await this.host.capture(target.webContentsId, {
                 ...(format !== 'png' ? { quality } : {}),
                 ...(format ? { format } : {}),
                 ...(clip ? { clip } : {}),
                 ...(captureBeyondViewport ? { captureBeyondViewport: true } : {}),
                 ...(fullPage ? { fullPage: true } : {}),
+                ...(scaleMode ? { scaleMode } : {}),
                 ...(fromSurface !== undefined ? { fromSurface } : {}),
               })
             : await this.host.capture(target.webContentsId, quality);

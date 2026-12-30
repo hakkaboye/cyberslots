@@ -219,6 +219,9 @@ export function validateArgs(
       return undefined;
     }
     case "snapshot": {
+      if (args.target !== undefined && args.selector !== undefined) {
+        return L("snapshot 的 target 与 selector 不能同时使用", "snapshot target and selector cannot be used together");
+      }
       return firstValidationError(
         optionalBooleanArg("snapshot", "boxes", args.boxes),
         optionalBooleanArg("snapshot", "interestingOnly", args.interestingOnly),
@@ -232,6 +235,7 @@ export function validateArgs(
           BUDGET.snapshotMaxCharsMin,
           BUDGET.snapshotMaxCharsCeiling,
         ),
+        optionalNonEmptyStringArg("snapshot", "selector", args.selector),
         args.target !== undefined && (typeof args.target !== "number" || !Number.isInteger(args.target) || args.target < 1)
           ? L("snapshot 的 target 需要正整数 uid", "snapshot target must be a positive integer uid")
           : undefined,

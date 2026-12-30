@@ -88,6 +88,7 @@ export function isDefaultFullSnapshotShape(
     effectiveOffset === 0 &&
     args.depth === undefined &&
     args.target === undefined &&
+    args.selector === undefined &&
     args.boxes !== true &&
     args.interestingOnly !== false &&
     args.includeValues !== true &&

@@ -53,6 +53,7 @@ export interface ActionPhase {
   explicitTarget?: ExplicitPageTarget;
   explicitDownloadOriginTabKey?: string;
   explicitPageId?: string;
+  explicitlyApproved?: boolean;
 }
 
 export type ExecutionContext = ActionPhase;

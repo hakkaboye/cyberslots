@@ -136,6 +136,8 @@ export interface SnapNode {
   /** 内置浏览器点选 / 批注高亮标记。 */
   picked?: boolean;
   annotated?: boolean;
+  /** 非主帧节点的 frame 路径（如 `iframe[0]` / `iframe[name="checkout"]`），主帧省略。 */
+  framePath?: string;
   /** AX 属性（渲染时再经 ATTR_WHITELIST 过滤）。 */
   attrs: Record<string, string | number | boolean>;
   children: SnapNode[];
@@ -189,6 +191,8 @@ export interface RenderOptions {
   depth?: number;
   /** 只渲染该 uid 的子树（元素失效时返回提示文本）。 */
   targetUid?: number;
+  /** 直接指定局部子树根节点（供 `snapshot({ selector })` 使用）。 */
+  targetNode?: SnapNode;
   /** 只渲染 interesting 节点（默认 true）。 */
   interestingOnly?: boolean;
   /** 在每行附带视口 CSS px 包围盒 [box=x,y,w,h]（及 [offscreen]）。 */
@@ -290,6 +294,8 @@ export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: R
       };
     }
     renderRoots = [sub];
+  } else if (opts.targetNode !== undefined) {
+    renderRoots = [opts.targetNode];
   }
 
   const allLines: string[] = [];
@@ -411,6 +417,7 @@ function formatLine(
   }
   if (node.picked) parts.push('[picked]');
   if (node.annotated) parts.push('[annotated]');
+  if (node.framePath) parts.push(`[frame=${node.framePath}]`);
   if (showBoxes && node.box) {
     parts.push(
       `[box=${Math.round(node.box.x)},${Math.round(node.box.y)},${Math.round(node.box.width)},${Math.round(node.box.height)}]`,

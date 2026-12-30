@@ -56,9 +56,16 @@ describe("screenshotTool — 参数校验与 filePath 安全准入", () => {
     expect(validateTakeScreenshotArgs({ fullPage: true, clip: { x: 0, y: 0, width: 10, height: 10 } })).toContain("同时使用");
 
     expect(validateTakeScreenshotArgs({ format: "webp", quality: 85, fullPage: true })).toBeUndefined();
+    expect(validateTakeScreenshotArgs({ selector: ".hero", scaleMode: "device", dismissOverlays: true })).toBeUndefined();
+    expect(validateTakeScreenshotArgs({ uid: 1, selector: ".hero" })).toContain("不能同时使用");
+    expect(validateTakeScreenshotArgs({ selector: ".hero", fullPage: true })).toContain("不能同时使用");
+    expect(validateTakeScreenshotArgs({ selector: ".hero", clip: { x: 0, y: 0, width: 10, height: 10 } })).toContain("不能同时使用");
+    expect(validateTakeScreenshotArgs({ scaleMode: "retina" })).toContain("scaleMode");
+    expect(validateTakeScreenshotArgs({ dismissOverlays: "yes" })).toContain("dismissOverlays");
     expect(resolveScreenshotFormat({ filePath: "/tmp/a.WEBP" })).toBe("webp");
     expect(resolveScreenshotFormat({ filePath: "/tmp/a.png" })).toBe("png");
     expect(summarizeTakeScreenshotArgs({ uid: 5, format: "webp", filePath: "/a/b/shot.webp" })).toBe("uid=5 webp file=shot.webp");
+    expect(summarizeTakeScreenshotArgs({ selector: "#hero", scaleMode: "device", dismissOverlays: true })).toBe("selector=#hero scaleMode=device dismissOverlays");
   });
 
   it("admitSavePath：限定根目录、解析相对路径到工作区、拦 symlink 与 fsGuard", () => {
@@ -848,5 +855,103 @@ describe("screenshotTool — execution", () => {
     expect(diskMd5).toBe(resizedScaleMd5);
     expect(saveText).toContain(`md5=${diskMd5}`);
     expect(saveText).not.toContain(`md5=${rawMd5}`);
+  });
+
+  it("Step 3.1：支持 selector 元素截图、scaleMode='device' 透传与 dismissOverlays 守卫及 finally 还原", async () => {
+    const rawPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const evalScripts: string[] = [];
+    const page = {
+      url: () => "https://example.com/card",
+      isClosed: () => false,
+      evaluate: vi.fn(async (expr: string) => {
+        evalScripts.push(expr);
+        if (expr.includes("findDeep")) {
+          return { ok: true, beyondViewport: false, clip: { x: 10, y: 20, width: 120, height: 60 } };
+        }
+        if (expr.includes("__csOverlayDismissStash") && expr.includes("tryHide")) {
+          return { dismissedCount: 1 };
+        }
+        if (expr.includes("__csOverlayDismissStash")) {
+          return 1;
+        }
+        return {
+          pageVisible: true,
+          innerWidth: 1280,
+          innerHeight: 800,
+          devicePixelRatio: 2,
+          readyState: "complete",
+          url: "https://example.com/card",
+          domNodeCount: 5,
+          bodyTextLength: 20,
+          domSignature: "sig-card",
+        };
+      }),
+    } as unknown as Page;
+
+    const ref = makeRef();
+    // 1. 非隔离 user tab 未显式审批时 dismissOverlays 直接拒绝，零 DOM 修改
+    ref.bucket.builtinPageMeta.set(page, {
+      tabId: "t-user",
+      targetId: "tgt-user",
+      epoch: 1,
+      owner: "user",
+      active: true,
+      visible: true,
+      url: "https://example.com/card",
+      title: "Card",
+    });
+    const captureImage = vi.fn(async () => ({
+      buffer: rawPng,
+      base64: rawPng.toString("base64"),
+      format: "png" as const,
+      mimeType: "image/png",
+      surface: "page" as const,
+      provenance: "cdp-surface" as const,
+    }));
+    const host: TakeScreenshotHost = {
+      cdpSession: async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession),
+      captureJpeg: vi.fn(async () => rawPng.toString("base64")),
+      captureImage,
+      isCurrent: () => true,
+      maxInlineChars: 100_000,
+    };
+
+    const denied = await runTakeScreenshotTool(host, ref, page, { dismissOverlays: true });
+    expect(denied.isError).toBe(true);
+    expect(JSON.parse(resultText(denied)).errorCode).toBe("FORBIDDEN_USER_TAB_DISMISS_OVERLAYS");
+    expect(captureImage).not.toHaveBeenCalled();
+
+    // 2. agent tab + selector + scaleMode="device" + dismissOverlays=true 成功并在 finally 还原浮层
+    ref.bucket.builtinPageMeta.set(page, {
+      tabId: "t-agent",
+      targetId: "tgt-agent",
+      epoch: 1,
+      owner: "agent",
+      active: false,
+      visible: false,
+      url: "https://example.com/card",
+      title: "Card",
+    });
+    const okRes = await runTakeScreenshotTool(host, ref, page, {
+      selector: ".card",
+      scaleMode: "device",
+      dismissOverlays: true,
+      format: "png",
+    });
+    expect(okRes.isError).toBeUndefined();
+    expect(captureImage).toHaveBeenCalledWith(
+      ref,
+      page,
+      expect.objectContaining({
+        format: "png",
+        scaleMode: "device",
+        clip: { x: 10, y: 20, width: 120, height: 60 },
+      }),
+    );
+    const ev = structuredEvidence(okRes);
+    expect(ev.scaleMode).toBe("device");
+    expect(ev.dismissedOverlays).toBe(1);
+    const dismissCalls = evalScripts.filter((s) => s.includes("__csOverlayDismissStash"));
+    expect(dismissCalls).toHaveLength(2); // 1 apply + 1 finally restore
   });
 });

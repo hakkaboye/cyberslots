@@ -82,16 +82,28 @@ export function validateTakeScreenshotArgs(args: Record<string, unknown>): strin
   if (args.uid !== undefined && (typeof args.uid !== "number" || !Number.isInteger(args.uid) || args.uid < 1)) {
     return L("uid 需为正整数", "uid must be a positive integer");
   }
+  if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
+    return L("selector 需为非空字符串", "selector must be a non-empty string");
+  }
   if (args.filePath !== undefined) {
     if (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0")) {
       return L("filePath 需为非空合法路径字符串", "filePath must be a valid non-empty string");
     }
   }
+  if (args.uid !== undefined && args.selector !== undefined) {
+    return L("uid 与 selector 不能同时使用", "uid and selector cannot be used together");
+  }
   if (args.uid !== undefined && args.fullPage === true) {
     return L("uid 与 fullPage 不能同时使用", "uid and fullPage cannot be used together");
   }
+  if (args.selector !== undefined && args.fullPage === true) {
+    return L("selector 与 fullPage 不能同时使用", "selector and fullPage cannot be used together");
+  }
   if (args.uid !== undefined && args.clip !== undefined) {
     return L("uid 与 clip 不能同时使用", "uid and clip cannot be used together");
+  }
+  if (args.selector !== undefined && args.clip !== undefined) {
+    return L("selector 与 clip 不能同时使用", "selector and clip cannot be used together");
   }
   if (args.fullPage === true && args.clip !== undefined) {
     return L("fullPage 与 clip 不能同时使用", "fullPage and clip cannot be used together");
@@ -110,6 +122,12 @@ export function validateTakeScreenshotArgs(args: Record<string, unknown>): strin
     if (typeof args.scale !== "number" || !Number.isFinite(args.scale) || args.scale <= 0 || args.scale > 1) {
       return L("scale 需为 (0, 1] 之间的数字", "scale must be a number in (0, 1]");
     }
+  }
+  if (args.scaleMode !== undefined && args.scaleMode !== "css" && args.scaleMode !== "device") {
+    return L("scaleMode 需为 css 或 device", "scaleMode must be 'css' or 'device'");
+  }
+  if (args.dismissOverlays !== undefined && typeof args.dismissOverlays !== "boolean") {
+    return L("dismissOverlays 需为布尔值", "dismissOverlays must be a boolean");
   }
   if (args.waitForAnimations !== undefined && typeof args.waitForAnimations !== "boolean") {
     return L("waitForAnimations 需为布尔值", "waitForAnimations must be a boolean");
@@ -143,9 +161,12 @@ export function validateTakeScreenshotArgs(args: Record<string, unknown>): strin
 export function summarizeTakeScreenshotArgs(args: Record<string, unknown>): string {
   const parts: string[] = [];
   if (typeof args.uid === "number") parts.push(`uid=${args.uid}`);
+  if (typeof args.selector === "string" && args.selector.trim()) parts.push(`selector=${args.selector.trim()}`);
   if (args.fullPage === true) parts.push("fullPage");
   if (typeof args.format === "string") parts.push(args.format);
   if (typeof args.scale === "number") parts.push(`scale=${args.scale}`);
+  if (args.scaleMode === "device" || args.scaleMode === "css") parts.push(`scaleMode=${args.scaleMode}`);
+  if (args.dismissOverlays === true) parts.push("dismissOverlays");
   if (Array.isArray(args.samplePoints) && args.samplePoints.length > 0) {
     parts.push(`sample=${args.samplePoints.length}`);
   }

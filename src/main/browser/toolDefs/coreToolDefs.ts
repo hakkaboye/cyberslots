@@ -53,6 +53,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         pageId: PAGE_ID_GUARD_PROP,
         depth: { type: "number" },
         target: { type: "number" },
+        selector: { type: "string" },
         offset: { type: "integer", minimum: 0 },
         maxChars: { type: "integer", minimum: 1000, maximum: 120000 },
         interestingOnly: { type: "boolean" },
@@ -403,6 +404,7 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         quality: { type: "number" },
         fullPage: { type: "boolean" },
         uid: UID_PROP,
+        selector: { type: "string" },
         filePath: { type: "string" },
         clip: {
           type: "object",
@@ -418,6 +420,8 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
         captureBeyondViewport: { type: "boolean" },
         fromSurface: { type: "boolean" },
         scale: { type: "number" },
+        scaleMode: { type: "string", enum: ["css", "device"] },
+        dismissOverlays: { type: "boolean" },
         waitForAnimations: { type: "boolean" },
         stabilize: { type: "boolean" },
         samplePoints: {

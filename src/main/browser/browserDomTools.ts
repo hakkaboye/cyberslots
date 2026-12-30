@@ -57,12 +57,18 @@ import {
   type DomNodeWire,
   type FrameTreeWire,
 } from "./snapshotWire";
+import {
+  annotateSnapNodesFramePath,
+  buildFramePathMap,
+  resolveSnapshotSelectorSubtree,
+} from "./snapshotSelector";
 import { enrichLiveFormStates, verifyResolvedNodeFingerprint } from "./snapshotStateEnrich";
 
 export class SnapshotTargetStaleError extends Error {
   constructor(
     readonly requestedUid: number,
     message: string,
+    readonly requestedSelector?: string,
   ) {
     super(message);
     this.name = "SnapshotTargetStaleError";
@@ -349,10 +355,15 @@ export async function buildBrowserSnapshot(
   const roots = axRes.nodes
     .filter((n) => !isChild.has(n.nodeId))
     .flatMap((n) => axToSnapNodes(n, byId, domInfo, mainFrameId, markers));
+  annotateSnapNodesFramePath(roots, buildFramePathMap(frameRes.frameTree), mainFrameId);
 
   // 全流程使用克隆的 staged UidRegistry，避免 await 失败或 targetUid 过期污染共享 ref
   const stagedUidRegistry = cloneUidRegistryForStage(ref.uidRegistry, sameSnapPage);
   const targetUid = typeof args.target === "number" ? args.target : undefined;
+  const selectorSub = await resolveSnapshotSelectorSubtree(cdp, roots, args.selector);
+  if (selectorSub.error) {
+    throw new SnapshotTargetStaleError(0, selectorSub.error, selectorSub.selector);
+  }
   if (targetUid !== undefined && !findSubtreeByUid(roots, stagedUidRegistry, targetUid)) {
     throw new SnapshotTargetStaleError(
       targetUid,
@@ -384,16 +395,17 @@ export async function buildBrowserSnapshot(
   stagedUidRegistry.prune(seen);
 
   let targetSubtreeUids: Set<number> | undefined;
-  if (targetUid !== undefined) {
-    const sub = findSubtreeByUid(roots, stagedUidRegistry, targetUid);
-    if (sub) {
-      targetSubtreeUids = new Set<number>();
-      const collectSubtree = (node: SnapNode): void => {
-        if (node.key) targetSubtreeUids!.add(stagedUidRegistry.getOrAssign(node.key));
-        for (const child of node.children) collectSubtree(child);
-      };
-      collectSubtree(sub);
-    }
+  const scopedRoot =
+    targetUid !== undefined
+      ? findSubtreeByUid(roots, stagedUidRegistry, targetUid)
+      : selectorSub.targetNode;
+  if (scopedRoot) {
+    targetSubtreeUids = new Set<number>();
+    const collectSubtree = (node: SnapNode): void => {
+      if (node.key) targetSubtreeUids!.add(stagedUidRegistry.getOrAssign(node.key));
+      for (const child of node.children) collectSubtree(child);
+    };
+    collectSubtree(scopedRoot);
   }
 
   const showBoxes = args.boxes === true;
@@ -491,6 +503,7 @@ export async function buildBrowserSnapshot(
   const rendered = renderSnapshot(roots, stagedUidRegistry, {
     depth: typeof args.depth === "number" ? args.depth : undefined,
     targetUid: typeof args.target === "number" ? args.target : undefined,
+    targetNode: selectorSub.targetNode,
     interestingOnly: args.interestingOnly !== false,
     showBoxes,
     maxChars,

@@ -127,6 +127,7 @@ import {
   NAV_READY_POLL_MS,
   gotoResolvingLostLifecycle,
   probeNavigatedDocument,
+  type NavLifecycleOptions,
   type NavWaitUntil,
 } from "./navProbe";
 import { newPageLedger, PageTargetCache, type PageRecord } from "./pageIdentity";
@@ -2559,8 +2560,9 @@ export class BrowserService {
     url: string,
     timeout: number,
     waitUntil?: NavWaitUntil,
+    opts?: NavLifecycleOptions,
   ): Promise<void> {
-    return gotoResolvingLostLifecycle(page, url, timeout, waitUntil);
+    return gotoResolvingLostLifecycle(page, url, timeout, waitUntil, opts);
   }
 
   // ------------------------------------------------------------ 数据采集工具（只读出口接入既有采集缓冲）

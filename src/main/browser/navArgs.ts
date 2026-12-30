@@ -12,11 +12,11 @@ import {
 import { L } from "../i18n";
 
 const MAX_STATIC_HTML_CHARS = 512 * 1024;
-const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
+const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle", "network-quiet"]);
 
 export const NAV_WAIT_UNTIL_PROP = {
   type: "string",
-  enum: ["commit", "domcontentloaded", "load", "networkidle"],
+  enum: ["commit", "domcontentloaded", "load", "networkidle", "network-quiet"],
 } as const;
 
 export const STATIC_HTML_PROP = {

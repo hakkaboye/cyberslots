@@ -47,7 +47,7 @@ export interface DomNodeWire {
 
 /** CDP Page.FrameTree 的最小线型。 */
 export interface FrameTreeWire {
-  frame: { id: string; loaderId: string };
+  frame: { id: string; loaderId: string; name?: string };
   childFrames?: FrameTreeWire[];
 }
 

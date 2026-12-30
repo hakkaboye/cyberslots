@@ -22,10 +22,17 @@ import {
 } from "./artifactBroker";
 export { saveDeniedText, type SaveDenyReason, type SavePathDeps, type SaveVerdict };
 import { resolveUidObjectId, SnapshotTargetStaleError } from "./browserDomTools";
+import { settleDomQuiet } from "./domQuiet";
 import { markSkipErrorEnvProbe, pageEnvironmentNote, probePageEnvironment } from "./pageEnvironment";
 import { invokePageFn } from "./pageEval";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
 import { createPayloadSpiller, type BinaryPayloadWriter } from "./payloadSpill";
+import {
+  applyDismissOverlays,
+  checkDismissOverlaysAllowed,
+  restoreDismissedOverlays,
+  type OverlayDismissHandle,
+} from "./screenshotOverlayDismiss";
 import {
   applyStabilizeStyle,
   computeInlinePreviewSize,
@@ -137,6 +144,8 @@ export interface TakeScreenshotHost {
   writeBinaryPayload?: BinaryPayloadWriter;
   /** 非侵入合成器刷新（内置宿主接 webContents.invalidate）；不可用时仍保留既有捕获内 nudge。 */
   refreshCompositor?: (ref: PageRuntimeSession, page: Page) => void | Promise<void>;
+  /** 当前调用是否经过用户显式审批（供 `dismissOverlays` 在非隔离用户页签放行）。 */
+  explicitlyApproved?: boolean;
 }
 
 export interface ElementClipProbe {
@@ -578,6 +587,11 @@ export async function runTakeScreenshotTool(
     typeof args.scale === "number" && Number.isFinite(args.scale) && args.scale > 0 && args.scale <= 1
       ? args.scale
       : undefined;
+  const scaleMode =
+    args.scaleMode === "device" ? "device" : args.scaleMode === "css" ? "css" : undefined;
+  const selector =
+    typeof args.selector === "string" && args.selector.trim() ? args.selector.trim() : undefined;
+  const dismissOverlays = args.dismissOverlays === true;
   const waitAnimations = args.waitForAnimations === true;
   const stabilize = args.stabilize === true;
   const samplePoints = Array.isArray(args.samplePoints)
@@ -586,6 +600,22 @@ export async function runTakeScreenshotTool(
   const beforePageId = h.pageIdOf?.(page);
   const beforeUrl = typeof page.url === "function" ? page.url() : "";
   const builtinTargetId = ref.bucket.builtinPageMeta?.get(page)?.targetId;
+
+  if (dismissOverlays) {
+    const dismissDeny = checkDismissOverlaysAllowed(ref, page, {
+      explicitlyApproved: h.explicitlyApproved,
+    });
+    if (dismissDeny) {
+      return textResult(
+        JSON.stringify({
+          errorCode: "FORBIDDEN_USER_TAB_DISMISS_OVERLAYS",
+          ...(beforePageId ? { pageId: beforePageId } : {}),
+          error: dismissDeny,
+        }),
+        true,
+      );
+    }
+  }
 
   if (typeof args.uid === "number") {
     const cdp = await h.cdpSession(ref, page);
@@ -598,6 +628,25 @@ export async function runTakeScreenshotTool(
           error: L(
             `元素截图失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
             `Element screenshot failed (uid=${args.uid}): ${probe.reason ?? "element not visible or detached"}`,
+          ),
+        }),
+        true,
+      );
+    }
+    clip = probe.clip;
+    if (probe.beyondViewport && captureBeyondViewport === undefined) {
+      captureBeyondViewport = true;
+    }
+  } else if (selector) {
+    const probe = await resolveSelectorElementClip(page, selector);
+    if (!probe.ok || !probe.clip) {
+      return textResult(
+        JSON.stringify({
+          errorCode: "INVALID_CLIP",
+          ...(beforePageId ? { pageId: beforePageId } : {}),
+          error: L(
+            `元素截图失败（selector=${selector}）：${probe.reason ?? "元素不可见或已卸载"}`,
+            `Element screenshot failed (selector=${selector}): ${probe.reason ?? "element not visible or detached"}`,
           ),
         }),
         true,
@@ -623,9 +672,15 @@ export async function runTakeScreenshotTool(
     ...(clip ? { clip } : {}),
     ...(captureBeyondViewport !== undefined ? { captureBeyondViewport } : {}),
     ...(fromSurface !== undefined ? { fromSurface } : {}),
+    ...(scaleMode ? { scaleMode } : {}),
   };
   const useLegacyJpegPath =
-    format === "jpeg" && !approvedSavePath && !fullPage && quality === undefined;
+    format === "jpeg" &&
+    !approvedSavePath &&
+    !fullPage &&
+    quality === undefined &&
+    scaleMode !== "device" &&
+    !selector;
   const onceOpts = {
     useLegacyJpegPath,
     captureOpts,
@@ -673,6 +728,7 @@ export async function runTakeScreenshotTool(
     animWaitResult = await waitForFiniteAnimations(page).catch(() => undefined);
   }
   let stabilizedApplied = false;
+  let overlayHandle: OverlayDismissHandle | undefined;
   let diag: BuiltinCaptureDiagnostics | undefined;
   let screenshotMode!: ReturnType<typeof classifyScreenshotMode>;
   let env: Awaited<ReturnType<typeof probePageEnvironment>>;
@@ -683,12 +739,16 @@ export async function runTakeScreenshotTool(
   let blankFrameCheck: ScreenshotFrameCheck = { status: "skipped", reason: "not-evaluated" };
   let staleFrameCheck: ScreenshotFrameCheck = { status: "skipped", reason: "not-evaluated" };
   let retryAttempted = false;
-  const shouldCheckBlank = !clip && typeof args.uid !== "number";
+  const shouldCheckBlank = !clip && typeof args.uid !== "number" && !selector;
   const targetKey = builtinTargetId ?? beforePageId ?? "page";
 
   try {
+    if (dismissOverlays) {
+      overlayHandle = await applyDismissOverlays(page);
+    }
     if (stabilize) {
       stabilizedApplied = await applyStabilizeStyle(page);
+      await settleDomQuiet(page, 400);
     }
     try {
       captured = await captureOnceForTool(h, ref, page, onceOpts);
@@ -755,6 +815,9 @@ export async function runTakeScreenshotTool(
   } finally {
     if (stabilizedApplied) {
       await removeStabilizeStyle(page);
+    }
+    if (overlayHandle) {
+      await restoreDismissedOverlays(page, overlayHandle);
     }
   }
 
@@ -980,6 +1043,8 @@ export async function runTakeScreenshotTool(
     clipCssSize: deliveredClipCssSize ?? null,
     imageSize: deliveredDimensions ?? null,
     scale: deliveredScale ?? null,
+    scaleMode: scaleMode ?? "css",
+    ...(dismissOverlays ? { dismissedOverlays: overlayHandle?.dismissedCount ?? 0 } : {}),
     inlineScale: evidenceInlineScale,
     dpr: evidenceDpr,
     md5: params.md5,
@@ -1024,6 +1089,8 @@ export async function runTakeScreenshotTool(
       ...(deliveredCssSize ? [`cssSize=${deliveredCssSize.width}x${deliveredCssSize.height}`] : []),
       ...(deliveredDimensions ? [`imageSize=${deliveredDimensions.width}x${deliveredDimensions.height}`] : []),
       ...(deliveredScale ? [`scale=${deliveredScale.x},${deliveredScale.y}`] : []),
+      ...(scaleMode ? [`scaleMode=${scaleMode}`] : []),
+      ...(dismissOverlays ? [`dismissedOverlays=${overlayHandle?.dismissedCount ?? 0}`] : []),
       ...(checkSkipped.length ? [`checkSkipped=${checkSkipped.join("|")}`] : []),
       ...(inlineResized && nativeWidth && nativeHeight
         ? [`nativeDimensions=${nativeWidth}x${nativeHeight}`, `inlineScale=${(finalWidth! / nativeWidth).toFixed(4)}`]
@@ -1189,22 +1256,26 @@ export async function runTakeScreenshotTool(
     ? "当前视口降级画面"
     : typeof args.uid === "number"
       ? `元素 uid=${args.uid}`
-      : fullPage
-        ? "整页"
-        : clip
-          ? `裁剪区域 (${clip.x},${clip.y} ${clip.width}x${clip.height})`
-          : "超视口页面";
+      : selector
+        ? `元素 selector=${selector}`
+        : fullPage
+          ? "整页"
+          : clip
+            ? `裁剪区域 (${clip.x},${clip.y} ${clip.width}x${clip.height})`
+            : "超视口页面";
   const capEn = downgradedToViewport
     ? "viewport fallback"
     : typeof args.uid === "number"
       ? `element uid=${args.uid}`
-      : fullPage
-        ? "full page"
-        : clip
-          ? `clipped region (${clip.x},${clip.y} ${clip.width}x${clip.height})`
-          : "beyond-viewport page";
+      : selector
+        ? `element selector=${selector}`
+        : fullPage
+          ? "full page"
+          : clip
+            ? `clipped region (${clip.x},${clip.y} ${clip.width}x${clip.height})`
+            : "beyond-viewport page";
   const note =
-    typeof args.uid === "number" || fullPage || clip || captureBeyondViewport
+    typeof args.uid === "number" || selector || fullPage || clip || captureBeyondViewport
       ? L(
           `[screenshot] 已捕获${capZh}（${captured.format}；${clipCoordHint}）。`,
           `[screenshot] Captured ${capEn} (${captured.format}; ${clipCoordHint}).`,

@@ -15,8 +15,25 @@ import {
 export const MAX_CSS_PAGE_SIZE = 500;
 
 export function validateCssStylesArgs(args: Record<string, unknown>): string | undefined {
-  if (typeof args.uid !== "number" || !Number.isInteger(args.uid) || args.uid < 1) {
+  const hasUid = args.uid !== undefined;
+  const hasSelector = args.selector !== undefined;
+  if (!hasUid && !hasSelector) {
+    return L(
+      "get_css_styles 需要 uid 或 selector 参数",
+      "get_css_styles requires uid or selector",
+    );
+  }
+  if (hasUid && hasSelector) {
+    return L(
+      "get_css_styles 的 uid 与 selector 不能同时提供",
+      "get_css_styles uid and selector cannot both be provided",
+    );
+  }
+  if (hasUid && (typeof args.uid !== "number" || !Number.isInteger(args.uid) || args.uid < 1)) {
     return L("get_css_styles 需要有效的正整数 uid 参数", "get_css_styles requires a valid positive integer uid");
+  }
+  if (hasSelector && (typeof args.selector !== "string" || !args.selector.trim())) {
+    return L("get_css_styles 的 selector 需要非空字符串", "get_css_styles selector must be a non-empty string");
   }
   if (
     args.pageSize !== undefined &&
@@ -37,9 +54,14 @@ export function validateCssStylesArgs(args: Record<string, unknown>): string | u
 }
 
 export function summarizeCssStylesArgs(args: Record<string, unknown>): string {
-  const uid = typeof args.uid === "number" ? `uid=${args.uid}` : "";
+  const target =
+    typeof args.uid === "number"
+      ? `uid=${args.uid}`
+      : typeof args.selector === "string" && args.selector.trim()
+        ? `selector=${args.selector.trim()}`
+        : "";
   const pageIdx = typeof args.pageIdx === "number" && args.pageIdx > 0 ? ` page=${args.pageIdx}` : "";
-  return `${uid}${pageIdx}`.trim();
+  return `${target}${pageIdx}`.trim();
 }
 
 export function validateCoverageArgs(args: Record<string, unknown>): string | undefined {

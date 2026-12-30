@@ -15,17 +15,24 @@ import { maskSensitiveInlineText, redactTextUrls } from "../util/urlRedact";
 import { sanitizeTargetUrl } from "./actionTargetEcho";
 import { actionConfirmationText } from "./actionScope";
 import { invokePageFn } from "./pageEval";
+import {
+  beginNetworkQuietTracker,
+  formatNetworkQuietNotice,
+  type NetworkQuietResult,
+} from "./networkQuietWait";
 import { BUDGET } from "./budget";
 import { errorEnvelopeResult } from "./errorEnvelope";
 import { textResult, type PageToolResult } from "./toolResult";
 
-export type NavWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";
+export type PlaywrightWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";
+export type NavWaitUntil = PlaywrightWaitUntil | "network-quiet";
 
 export const NAV_WAIT_UNTIL_VALUES: readonly NavWaitUntil[] = [
   "commit",
   "domcontentloaded",
   "load",
   "networkidle",
+  "network-quiet",
 ];
 
 const MAX_DATA_HTML_CHARS = 512 * 1024;
@@ -35,11 +42,28 @@ export function parseNavWaitUntil(raw: unknown): NavWaitUntil | undefined {
     raw === "commit" ||
     raw === "domcontentloaded" ||
     raw === "load" ||
-    raw === "networkidle"
+    raw === "networkidle" ||
+    raw === "network-quiet"
   ) {
     return raw;
   }
   return undefined;
+}
+
+/**
+ * 将扩展导航档位映射为 Playwright/Driver 原生基础档：
+ * `"network-quiet"` 映射为 `"domcontentloaded"`，绝不把 `"network-quiet"` 直接透传给 Playwright。
+ */
+export function toPlaywrightWaitUntil(waitUntil: NavWaitUntil | undefined): PlaywrightWaitUntil {
+  if (!waitUntil || waitUntil === "network-quiet") return "domcontentloaded";
+  return waitUntil;
+}
+
+export interface NavLifecycleOptions {
+  onNetworkQuiet?: (res: NetworkQuietResult) => void;
+  signal?: AbortSignal;
+  networkQuietMs?: number;
+  networkQuietTimeoutMs?: number;
 }
 
 /** 允许 http(s)、about:blank 与不透明源 data:text/html（拒绝 file:/javascript: 等高危协议）。 */
@@ -119,16 +143,17 @@ async function probeSpecialNavReady(
     "special url probe",
   ).catch(() => undefined)) as { href?: unknown; rs?: unknown; ageMs?: unknown } | undefined;
   if (!st || typeof st !== "object" || typeof st.rs !== "string") return false;
+  const pwWait = toPlaywrightWaitUntil(waitUntil);
   const rsOk =
-    waitUntil === "commit"
+    pwWait === "commit"
       ? st.rs === "loading" || st.rs === "interactive" || st.rs === "complete"
-      : waitUntil === "load" || waitUntil === "networkidle"
+      : pwWait === "load" || pwWait === "networkidle"
         ? st.rs === "complete"
         : st.rs === "interactive" || st.rs === "complete";
   if (!rsOk || typeof st.href !== "string") return false;
   const hrefLower = st.href.toLowerCase();
   const targetLower = targetUrl.toLowerCase();
-  const freshSlack = waitUntil === "commit" ? 20 : NAV_READY_FRESH_MS;
+  const freshSlack = pwWait === "commit" ? 20 : NAV_READY_FRESH_MS;
   if (typeof st.ageMs !== "number" || st.ageMs > elapsedMs - freshSlack) return false;
   if (targetLower.startsWith("data:text/html")) {
     if (!hrefLower.startsWith("data:text/html")) return false;
@@ -145,7 +170,10 @@ export async function gotoResolvingLostLifecycle(
   url: string,
   timeoutMs: number,
   waitUntil: NavWaitUntil = "domcontentloaded",
+  opts?: NavLifecycleOptions,
 ): Promise<void> {
+  const pwWait = toPlaywrightWaitUntil(waitUntil);
+  const quietTracker = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
   const isSpecial = isSpecialNavUrl(url);
   let targetHost = "";
   if (!isSpecial) {
@@ -156,38 +184,54 @@ export async function gotoResolvingLostLifecycle(
     }
   }
   const startedAt = Date.now();
-  const gotoPromise = page.goto(url, {
-    waitUntil,
-    timeout: timeoutMs,
-  });
-  const gotoSettled = gotoPromise.then(
-    () => true as const,
-    () => true as const,
-  );
-  const pollMs = waitUntil === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
-  for (;;) {
-    const settled = await Promise.race([
-      gotoSettled,
-      sleep(pollMs).then(() => false as const),
-    ]);
-    if (settled) break;
-    const elapsed = Date.now() - startedAt;
-    if (waitUntil === "networkidle") {
-      continue;
-    }
-    if (isSpecial) {
-      if (await probeSpecialNavReady(page, url, elapsed, waitUntil)) {
-        gotoPromise.catch(() => undefined);
-        return;
+  try {
+    const gotoPromise = page.goto(url, {
+      waitUntil: pwWait,
+      timeout: timeoutMs,
+    });
+    const gotoSettled = gotoPromise.then(
+      () => true as const,
+      () => true as const,
+    );
+    const pollMs = pwWait === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
+    let earlyArrived = false;
+    for (;;) {
+      const settled = await Promise.race([
+        gotoSettled,
+        sleep(pollMs).then(() => false as const),
+      ]);
+      if (settled) break;
+      const elapsed = Date.now() - startedAt;
+      if (pwWait === "networkidle") {
+        continue;
       }
-      continue;
+      if (isSpecial) {
+        if (await probeSpecialNavReady(page, url, elapsed, pwWait)) {
+          gotoPromise.catch(() => undefined);
+          earlyArrived = true;
+          break;
+        }
+        continue;
+      }
+      if (await probeNavigatedDocument(page, targetHost, elapsed, true, pwWait)) {
+        gotoPromise.catch(() => undefined); // 早退后其超时错误无人接 —— 显式吞掉防 unhandled rejection
+        earlyArrived = true;
+        break;
+      }
     }
-    if (await probeNavigatedDocument(page, targetHost, elapsed, true, waitUntil)) {
-      gotoPromise.catch(() => undefined); // 早退后其超时错误无人接 —— 显式吞掉防 unhandled rejection
-      return;
-    }
+    if (!earlyArrived) await gotoPromise;
+  } catch (err) {
+    quietTracker?.dispose();
+    throw err;
   }
-  await gotoPromise;
+  if (quietTracker) {
+    const res = await quietTracker.waitQuiet({
+      signal: opts?.signal,
+      quietMs: opts?.networkQuietMs,
+      timeoutMs: opts?.networkQuietTimeoutMs,
+    });
+    opts?.onNetworkQuiet?.(res);
+  }
 }
 
 /** reload 同享 waitUntil 分档与内置宿主生命周期丢失探针兜底。 */
@@ -195,7 +239,10 @@ export async function reloadResolvingLostLifecycle(
   page: Page,
   timeoutMs: number,
   waitUntil: NavWaitUntil = "domcontentloaded",
+  opts?: NavLifecycleOptions,
 ): Promise<void> {
+  const pwWait = toPlaywrightWaitUntil(waitUntil);
+  const quietTracker = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
   const curUrl = typeof page.url === "function" ? page.url() : "";
   const isErrorPage = /^chrome-error:\/\//i.test(curUrl);
   const isSpecial = !isErrorPage && isSpecialNavUrl(curUrl);
@@ -208,38 +255,54 @@ export async function reloadResolvingLostLifecycle(
     }
   }
   const startedAt = Date.now();
-  const reloadPromise = page.reload({
-    waitUntil,
-    timeout: timeoutMs,
-  });
-  const reloadSettled = reloadPromise.then(
-    () => true as const,
-    () => true as const,
-  );
-  const pollMs = waitUntil === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
-  for (;;) {
-    const settled = await Promise.race([
-      reloadSettled,
-      sleep(pollMs).then(() => false as const),
-    ]);
-    if (settled) break;
-    const elapsed = Date.now() - startedAt;
-    if (waitUntil === "networkidle") {
-      continue;
-    }
-    if (isSpecial) {
-      if (await probeSpecialNavReady(page, curUrl, elapsed, waitUntil)) {
-        reloadPromise.catch(() => undefined);
-        return;
+  try {
+    const reloadPromise = page.reload({
+      waitUntil: pwWait,
+      timeout: timeoutMs,
+    });
+    const reloadSettled = reloadPromise.then(
+      () => true as const,
+      () => true as const,
+    );
+    const pollMs = pwWait === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
+    let earlyArrived = false;
+    for (;;) {
+      const settled = await Promise.race([
+        reloadSettled,
+        sleep(pollMs).then(() => false as const),
+      ]);
+      if (settled) break;
+      const elapsed = Date.now() - startedAt;
+      if (pwWait === "networkidle") {
+        continue;
       }
-      continue;
+      if (isSpecial) {
+        if (await probeSpecialNavReady(page, curUrl, elapsed, pwWait)) {
+          reloadPromise.catch(() => undefined);
+          earlyArrived = true;
+          break;
+        }
+        continue;
+      }
+      if (await probeNavigatedDocument(page, targetHost, elapsed, true, pwWait)) {
+        reloadPromise.catch(() => undefined);
+        earlyArrived = true;
+        break;
+      }
     }
-    if (await probeNavigatedDocument(page, targetHost, elapsed, true, waitUntil)) {
-      reloadPromise.catch(() => undefined);
-      return;
-    }
+    if (!earlyArrived) await reloadPromise;
+  } catch (err) {
+    quietTracker?.dispose();
+    throw err;
   }
-  await reloadPromise;
+  if (quietTracker) {
+    const res = await quietTracker.waitQuiet({
+      signal: opts?.signal,
+      quietMs: opts?.networkQuietMs,
+      timeoutMs: opts?.networkQuietTimeoutMs,
+    });
+    opts?.onNetworkQuiet?.(res);
+  }
 }
 
 async function probeHistoryNavReady(
@@ -259,14 +322,15 @@ async function probeHistoryNavReady(
       L("历史导航探针超时", "History navigation probe timed out"),
     )) as { href?: unknown; rs?: unknown; ageMs?: unknown } | undefined;
     if (!st || typeof st.href !== "string" || typeof st.rs !== "string") return false;
+    const pwWait = toPlaywrightWaitUntil(waitUntil);
     const rsOk =
-      waitUntil === "commit"
+      pwWait === "commit"
         ? st.rs === "loading" || st.rs === "interactive" || st.rs === "complete"
-        : waitUntil === "load" || waitUntil === "networkidle"
+        : pwWait === "load" || pwWait === "networkidle"
           ? st.rs === "complete"
           : st.rs === "interactive" || st.rs === "complete";
     if (!rsOk) return false;
-    const freshSlack = waitUntil === "commit" ? 20 : NAV_READY_FRESH_MS;
+    const freshSlack = pwWait === "commit" ? 20 : NAV_READY_FRESH_MS;
     if (typeof st.ageMs === "number" && st.ageMs <= elapsedMs - freshSlack) return true;
     return st.href !== beforeUrl && st.rs !== "loading";
   } catch {
@@ -280,32 +344,50 @@ export async function historyNavResolvingLostLifecycle(
   direction: "back" | "forward",
   timeoutMs: number,
   waitUntil: NavWaitUntil = "domcontentloaded",
+  opts?: NavLifecycleOptions,
 ): Promise<void> {
+  const pwWait = toPlaywrightWaitUntil(waitUntil);
+  const quietTracker = waitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
   const beforeUrl = typeof page.url === "function" ? page.url() : "";
   const startedAt = Date.now();
-  const navPromise =
-    direction === "back"
-      ? page.goBack({ waitUntil, timeout: timeoutMs })
-      : page.goForward({ waitUntil, timeout: timeoutMs });
-  const navSettled = navPromise.then(
-    () => true as const,
-    () => true as const,
-  );
-  const pollMs = waitUntil === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
-  for (;;) {
-    const settled = await Promise.race([
-      navSettled,
-      sleep(pollMs).then(() => false as const),
-    ]);
-    if (settled) break;
-    const elapsed = Date.now() - startedAt;
-    if (waitUntil === "networkidle") continue;
-    if (await probeHistoryNavReady(page, beforeUrl, elapsed, waitUntil)) {
-      navPromise.catch(() => undefined);
-      return;
+  try {
+    const navPromise =
+      direction === "back"
+        ? page.goBack({ waitUntil: pwWait, timeout: timeoutMs })
+        : page.goForward({ waitUntil: pwWait, timeout: timeoutMs });
+    const navSettled = navPromise.then(
+      () => true as const,
+      () => true as const,
+    );
+    const pollMs = pwWait === "commit" ? NAV_COMMIT_POLL_MS : NAV_READY_POLL_MS;
+    let earlyArrived = false;
+    for (;;) {
+      const settled = await Promise.race([
+        navSettled,
+        sleep(pollMs).then(() => false as const),
+      ]);
+      if (settled) break;
+      const elapsed = Date.now() - startedAt;
+      if (pwWait === "networkidle") continue;
+      if (await probeHistoryNavReady(page, beforeUrl, elapsed, pwWait)) {
+        navPromise.catch(() => undefined);
+        earlyArrived = true;
+        break;
+      }
     }
+    if (!earlyArrived) await navPromise;
+  } catch (err) {
+    quietTracker?.dispose();
+    throw err;
   }
-  await navPromise;
+  if (quietTracker) {
+    const res = await quietTracker.waitQuiet({
+      signal: opts?.signal,
+      quietMs: opts?.networkQuietMs,
+      timeoutMs: opts?.networkQuietTimeoutMs,
+    });
+    opts?.onNetworkQuiet?.(res);
+  }
 }
 
 /** 文档就绪探针：evaluate 挂了/超时/条件不齐一律视为「未就绪」（false）。
@@ -339,14 +421,15 @@ export async function probeNavigatedDocument(
       return false;
     }
     if (host !== targetHost) return false;
+    const pwWait = toPlaywrightWaitUntil(waitUntil);
     const rsOk =
-      waitUntil === "commit"
+      pwWait === "commit"
         ? st.rs === "loading" || st.rs === "interactive" || st.rs === "complete"
-        : waitUntil === "load" || waitUntil === "networkidle"
+        : pwWait === "load" || pwWait === "networkidle"
           ? st.rs === "complete"
           : st.rs === "interactive" || st.rs === "complete";
     if (!rsOk) return false;
-    const freshSlack = waitUntil === "commit" ? 20 : NAV_READY_FRESH_MS;
+    const freshSlack = pwWait === "commit" ? 20 : NAV_READY_FRESH_MS;
     if (
       requireFresh &&
       (typeof st.ageMs !== "number" ||
@@ -606,6 +689,11 @@ export async function runNavOrReloadAction(
   }
   const marker = params.initScript ? nextNavInitMarker() : undefined;
   let recoveredFromErrorPage = false;
+  let networkQuietResult: NetworkQuietResult | undefined;
+  const lifecycleOpts: NavLifecycleOptions | undefined =
+    effectiveWaitUntil === "network-quiet"
+      ? { onNetworkQuiet: (r) => { networkQuietResult = r; } }
+      : undefined;
   try {
     await h.scopedRun(() =>
       h.withEnhancements(marker, async () => {
@@ -613,20 +701,29 @@ export async function runNavOrReloadAction(
           const currentUrl = typeof page.url === "function" ? page.url() : "";
           if (/^chrome-error:\/\//i.test(currentUrl) && h.recoveryUrl && isAllowedNavUrl(h.recoveryUrl)) {
             recoveredFromErrorPage = true;
-            await gotoResolvingLostLifecycle(page, h.recoveryUrl, params.timeoutMs, effectiveWaitUntil);
+            await gotoResolvingLostLifecycle(page, h.recoveryUrl, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
           } else {
-            await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil);
+            await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
           }
           return;
         }
         if (html) {
           const hasExplicitUrl = Boolean(url && !/^about:blank$/i.test(url));
           if (hasExplicitUrl) {
-            await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil);
+            await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
           }
-          await applyStaticHtmlHarness(h.getCdp, page, html, params.timeoutMs, {
-            preserveCurrentUrl: hasExplicitUrl,
-          });
+          const htmlQuiet = effectiveWaitUntil === "network-quiet" ? beginNetworkQuietTracker(page) : undefined;
+          try {
+            await applyStaticHtmlHarness(h.getCdp, page, html, params.timeoutMs, {
+              preserveCurrentUrl: hasExplicitUrl,
+            });
+          } catch (err) {
+            htmlQuiet?.dispose();
+            throw err;
+          }
+          if (htmlQuiet) {
+            networkQuietResult = await htmlQuiet.waitQuiet();
+          }
           return;
         }
         const curBefore = typeof page.url === "function" ? page.url() : "";
@@ -644,16 +741,16 @@ export async function runNavOrReloadAction(
               .then(() => true)
               .catch(() => false);
             if (replaced) {
-              await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil);
+              await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
             } else {
-              await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil);
+              await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
             }
             return;
           }
-          await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil);
+          await reloadResolvingLostLifecycle(page, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
           return;
         }
-        await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil);
+        await gotoResolvingLostLifecycle(page, url, params.timeoutMs, effectiveWaitUntil, lifecycleOpts);
       }),
     );
   } catch (navErr) {
@@ -676,7 +773,7 @@ export async function runNavOrReloadAction(
     throw navErr;
   }
 
-  if (waitUntil !== "commit" && waitUntil !== "domcontentloaded") {
+  if (waitUntil !== "commit" && waitUntil !== "domcontentloaded" && waitUntil !== "network-quiet") {
     await h.settleDomQuiet(page);
   }
   h.applyBuiltinBackgroundViewport();
@@ -734,15 +831,16 @@ export async function runNavOrReloadAction(
     params.kind === "navigate" && previousUrl && previousUrl !== postNav.redactedUrl
       ? L(` [replacedPrevious=${cutText(previousUrl, 80)}]`, ` [replacedPrevious=${cutText(previousUrl, 80)}]`)
       : "";
+  const quietNote = formatNetworkQuietNotice(networkQuietResult);
   const confirmBody =
     params.kind === "reload"
       ? L(
-          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}`,
-          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}`,
+          `已刷新 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${quietNote}`,
+          `Reloaded ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${recoveredFromErrorPage ? " [recoveredFromErrorPage=true]" : ""}${quietNote}`,
         )
       : L(
-          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}`,
-          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}`,
+          `已导航到 ${postNav.redactedUrl}（${title}）${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${quietNote}`,
+          `Navigated to ${postNav.redactedUrl} (${title})${pageIdNote}${markerNote}${mocksLostNote}${replacedNote}${quietNote}`,
         );
   return textResult(
     actionConfirmationText(confirmBody, h.outcomeSuffix(), BUDGET.confirmMaxChars),

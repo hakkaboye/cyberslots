@@ -72,6 +72,8 @@ import {
   runNavOrReloadAction,
   verifyPostNavigationState,
 } from "./navProbe";
+import { formatNetworkQuietNotice, type NetworkQuietResult } from "./networkQuietWait";
+import { formatSnapshotTargetErrorJson } from "./snapshotSelector";
 import { withNavCoverageMigration } from "./coverageMigration";
 import { maskSensitiveInlineText, redactTextUrls, redactUrlForTool } from "../util/urlRedact";
 import type { PageLedger } from "./pageIdentity";
@@ -831,12 +833,11 @@ async function runBrowserToolBodyDispatch(
         return textResult(await h.snapshotResilient(sessionId, ps, page, args));
       } catch (err) {
         if (err instanceof SnapshotTargetStaleError) {
-          const pageId = h.ledger.idOf(page);
           return textResult(
-            JSON.stringify({
-              stale: true,
+            formatSnapshotTargetErrorJson({
               requestedUid: err.requestedUid,
-              ...(pageId ? { pageId } : {}),
+              requestedSelector: err.requestedSelector,
+              pageId: h.ledger.idOf(page),
               url: redactUrlForTool(typeof page.url === "function" ? page.url() : ""),
               message: err.message,
             }),
@@ -1101,6 +1102,7 @@ async function runBrowserToolBodyDispatch(
         true,
         dialogOpts,
       );
+      let historyQuietResult: NetworkQuietResult | undefined;
       return withNavCoverageMigration(
         { cdpSession: (r, p) => h.cdpSession(r, p), refreshPageInfo: (r, p) => h.refreshPageInfo(r, p) },
         ps,
@@ -1124,7 +1126,12 @@ async function runBrowserToolBodyDispatch(
                     tagSourceUrl: true,
                     ...(initMarker ? { initMarkerKey: initMarker.key, initMarkerValue: initMarker.value } : {}),
                   },
-                  () => historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout, waitUntil),
+                  () =>
+                    historyNavResolvingLostLifecycle(page, isBack ? "back" : "forward", timeout, waitUntil, {
+                      onNetworkQuiet: (r) => {
+                        historyQuietResult = r;
+                      },
+                    }),
                 ),
               { skipWait: () => true },
             );
@@ -1161,11 +1168,12 @@ async function runBrowserToolBodyDispatch(
             : "";
           const safeUrl = redactUrlForTool(curUrl);
           const safeTitle = maskSensitiveInlineText(redactTextUrls(ps.pageTitle ?? "", "full"));
+          const quietNote = formatNetworkQuietNotice(historyQuietResult);
           return textResult(
             actionConfirmationText(
               L(
-                `已${label}到 ${safeUrl}（${safeTitle}）${pageIdNote}${markerNote}`,
-                `Navigated ${isBack ? "back" : "forward"} to ${safeUrl} (${safeTitle})${pageIdNote}${markerNote}`,
+                `已${label}到 ${safeUrl}（${safeTitle}）${pageIdNote}${markerNote}${quietNote}`,
+                `Navigated ${isBack ? "back" : "forward"} to ${safeUrl} (${safeTitle})${pageIdNote}${markerNote}${quietNote}`,
               ),
               outcomeSuffix(scope, { skipNav: true }),
               BUDGET.confirmMaxChars,
@@ -1542,6 +1550,7 @@ async function runBrowserToolBodyDispatch(
             const tabId = r.bucket.builtinPageMeta.get(p)?.tabId;
             if (tabId) h.invalidateBuiltinTab?.(sessionId, tabId);
           },
+          explicitlyApproved: execution.explicitlyApproved,
         },
         ps,
         page,

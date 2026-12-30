@@ -19,8 +19,12 @@ describe("cssStylesTool — validate & summarize", () => {
     expect(validateCssStylesArgs({ uid: 1, pageSize: 501 })).toContain("pageSize");
     expect(validateCssStylesArgs({ uid: 1, pageIdx: -1 })).toContain("pageIdx");
     expect(validateCssStylesArgs({ uid: 2, pageSize: 50, pageIdx: 1 })).toBeUndefined();
+    expect(validateCssStylesArgs({ selector: ".card > button" })).toBeUndefined();
+    expect(validateCssStylesArgs({ uid: 2, selector: ".card" })).toContain("不能同时提供");
+    expect(validateCssStylesArgs({ selector: "   " })).toContain("selector");
     expect(summarizeCssStylesArgs({ uid: 3, pageIdx: 2 })).toBe("uid=3 page=2");
     expect(summarizeCssStylesArgs({ uid: 3 })).toBe("uid=3");
+    expect(summarizeCssStylesArgs({ selector: "#hero" })).toBe("selector=#hero");
   });
 });
 
@@ -260,5 +264,49 @@ describe("cssStylesTool — cascade formatting & redaction", () => {
       { uid: 999 },
     );
     expect(missing.isError).toBe(true);
+  });
+
+  it("Step 3.1：支持按 CSS selector 直接查询样式，未命中时返回可读错误", async () => {
+    const ref = makeRef();
+    const cdp = {
+      on: vi.fn(),
+      off: vi.fn(),
+      send: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+        if (method === "DOM.querySelector") {
+          return params?.selector === "#cta" ? { nodeId: 42 } : { nodeId: 0 };
+        }
+        if (method === "DOM.describeNode") {
+          return { node: { backendNodeId: 700, localName: "button", attributes: ["id", "cta"] } };
+        }
+        if (method === "Runtime.evaluate") return { result: {} };
+        if (method === "CSS.getMatchedStylesForNode") {
+          return { inlineStyle: { cssProperties: [{ name: "color", value: "blue" }] } };
+        }
+        if (method === "CSS.getComputedStyleForNode") {
+          return { computedStyle: [{ name: "color", value: "rgb(0, 0, 255)" }] };
+        }
+        return {};
+      }),
+    } as unknown as CDPSession;
+
+    const okRes = await runGetCssStylesTool(
+      { cdpSession: async () => cdp },
+      ref,
+      {} as Page,
+      { selector: "#cta" },
+    );
+    expect(okRes.isError).toBeUndefined();
+    const text = okRes.content[0]?.type === "text" ? okRes.content[0].text : "";
+    expect(text).toContain('CSS Styles for selector="#cta"');
+    expect(text).toContain("color: blue;");
+
+    const missRes = await runGetCssStylesTool(
+      { cdpSession: async () => cdp },
+      ref,
+      {} as Page,
+      { selector: "#missing" },
+    );
+    expect(missRes.isError).toBe(true);
   });
 });

@@ -48,16 +48,16 @@ export const VERIFY_MAX_POLL_MS = 1_000;
 export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
   name: "get_css_styles",
   tier: "read",
-  description: "Inspect CSS cascade rules and computed summary for uid.",
+  description: "Inspect CSS cascade rules and computed summary for uid or selector.",
   inputSchema: {
     type: "object",
     properties: {
       pageId: PAGE_ID_GUARD_PROP,
       uid: { type: "number" },
+      selector: { type: "string" },
       pageSize: { type: "number" },
       pageIdx: { type: "number" },
     },
-    required: ["uid"],
     additionalProperties: false,
   },
 };

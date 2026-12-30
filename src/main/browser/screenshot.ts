@@ -16,6 +16,7 @@ import {
   type CaptureSurfaceLabel,
 } from "../util/captureSurfacePolicy";
 import type { PageRuntimeSession } from "./pageRuntimeSession";
+import { getPinnedPageViewport } from "./pageRuntime";
 import { fullPageCaptureGeometry } from "./screenshotProvenance";
 import { BUDGET } from "./budget";
 import { L } from "../i18n";
@@ -26,6 +27,7 @@ interface ImageSize {
 }
 
 export type ScreenshotFormat = "png" | "jpeg" | "webp";
+export type ScreenshotScaleMode = "css" | "device";
 
 export interface ScreenshotCaptureOptions {
   format?: ScreenshotFormat;
@@ -34,6 +36,7 @@ export interface ScreenshotCaptureOptions {
   clip?: { x: number; y: number; width: number; height: number; scale?: number };
   captureBeyondViewport?: boolean;
   fromSurface?: boolean;
+  scaleMode?: ScreenshotScaleMode;
 }
 
 export type ScreenshotSurface = CaptureSurfaceLabel;
@@ -284,6 +287,7 @@ export class BrowserScreenshot {
           type: format,
           ...(format !== "png" ? { quality } : {}),
           ...(opts?.fullPage ? { fullPage: true } : {}),
+          ...(opts?.scaleMode ? { scale: opts.scaleMode } : {}),
           timeout: 8_000,
           animations: "disabled",
           ...(opts?.clip ? { clip: opts.clip } : {}),
@@ -470,13 +474,35 @@ export class BrowserScreenshot {
       let clip = opts?.clip ? { ...opts.clip, scale: opts.clip.scale ?? 1 } : undefined;
       let beyond = opts?.captureBeyondViewport === true;
       let fullPageCssSize: ImageSize | undefined;
+      let deviceDpr = 1;
+      if (opts?.scaleMode === "device" && ref.bucket.origin !== "builtin") {
+        const pinnedDsf = getPinnedPageViewport(ref, page)?.deviceScaleFactor;
+        if (typeof pinnedDsf === "number" && Number.isFinite(pinnedDsf) && pinnedDsf > 0) {
+          deviceDpr = Math.max(1, Math.min(4, pinnedDsf));
+        } else {
+          const rawDpr = (await withTimeout(
+            page.evaluate("window.devicePixelRatio || 1"),
+            this.viewportProbeTimeoutMs,
+            "dpr probe timed out",
+          ).catch(() => 1)) as number;
+          if (typeof rawDpr === "number" && Number.isFinite(rawDpr) && rawDpr > 0) {
+            deviceDpr = Math.max(1, Math.min(4, rawDpr));
+          }
+        }
+        if (clip && deviceDpr > 1) {
+          clip = { ...clip, scale: (clip.scale ?? 1) * deviceDpr };
+        }
+      }
       if (opts?.fullPage && !clip) {
         const metrics = (await withTimeout(
           session.send("Page.getLayoutMetrics"),
           2_000,
           "getLayoutMetrics timed out",
         )) as { cssContentSize?: { width: number; height: number } };
-        const geometry = fullPageCaptureGeometry(metrics?.cssContentSize, 1);
+        const geometry = fullPageCaptureGeometry(
+          metrics?.cssContentSize,
+          opts?.scaleMode === "device" && ref.bucket.origin !== "builtin" ? deviceDpr : 1,
+        );
         if (!geometry) {
           throw new Error(
             L(
@@ -498,6 +524,9 @@ export class BrowserScreenshot {
           ...(clip ? { clip } : {}),
           ...(beyond ? { captureBeyondViewport: true } : {}),
           ...(opts?.fullPage && ref.bucket.origin === "builtin" ? { __csFullPage: true } : {}),
+          ...(opts?.scaleMode === "device" && ref.bucket.origin === "builtin"
+            ? { __csScaleMode: "device" }
+            : {}),
         }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(

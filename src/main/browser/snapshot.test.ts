@@ -20,6 +20,11 @@ import {
   searchSnapshot,
   type SnapNode,
 } from './snapshot';
+import {
+  annotateSnapNodesFramePath,
+  buildFramePathMap,
+  findSnapNodeByBackendNodeId,
+} from './snapshotSelector';
 
 function node(partial: Partial<SnapNode> & { role: string }): SnapNode {
   return { name: '', attrs: {}, children: [], ...partial };
@@ -428,5 +433,42 @@ describe('Snapshot v2 — 冗余 StaticText 剪枝 / boxes / picked / annotated'
     expect(page2.startLine).toBe(1);
     expect(page2.text).toContain('next-line');
     expect(page2.nextOffset).toBeUndefined();
+  });
+
+  it('Step 3.1：支持 framePath 渲染与 targetNode 局部子树渲染', () => {
+    const r = new UidRegistry();
+    const childBtn = node({ role: 'button', name: 'Pay', key: 'F_CHILD@L2_200' });
+    const panel = node({
+      role: 'region',
+      name: 'Checkout',
+      key: 'L1_100',
+      children: [childBtn],
+    });
+    const roots: SnapNode[] = [
+      node({
+        role: 'RootWebArea',
+        name: 'Shop',
+        key: 'L1_1',
+        children: [node({ role: 'button', name: 'Other', key: 'L1_50' }), panel],
+      }),
+    ];
+    const framePaths = buildFramePathMap({
+      frame: { id: 'F_MAIN', loaderId: 'L1' },
+      childFrames: [{ frame: { id: 'F_CHILD', loaderId: 'L2', name: 'pay-frame' } }],
+    });
+    annotateSnapNodesFramePath(roots, framePaths, 'F_MAIN');
+
+    const hit = findSnapNodeByBackendNodeId(roots, 100);
+    expect(hit).toBe(panel);
+    const out = renderSnapshot(roots, r, {
+      targetNode: hit,
+      maxChars: 4_000,
+      valueMaxChars: 100,
+    });
+    expect(out.text).toContain('Checkout');
+    expect(out.text).toContain('Pay');
+    expect(out.text).toContain('[frame=iframe[name="pay-frame"]]');
+    expect(out.text).not.toContain('Other');
+    expect(out.text).not.toContain('Shop');
   });
 });
