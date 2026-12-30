@@ -63,7 +63,15 @@ export async function pushTest(host: RpcDeviceHost, ctx: RpcCtx): Promise<{ ok: 
   return result.status === 'sent' ? { ok: true } : { ok: false, reason: 'send_failed' };
 }
 
-export function usageStats(host: RpcDeviceHost, params: Record<string, unknown>): UsageStatsResult {
+export interface RpcUsageStatsHost {
+  readonly deps: {
+    readonly sessions: Pick<RpcDeps['sessions'], 'usageStats'> & {
+      readonly usageStatsAsync?: RpcDeps['sessions']['usageStatsAsync'];
+    };
+  };
+}
+
+export async function usageStats(host: RpcUsageStatsHost, params: Record<string, unknown>): Promise<UsageStatsResult> {
   const startTs = Number(params.startTs);
   const endTs = Number(params.endTs);
   if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs > endTs) {
@@ -72,7 +80,9 @@ export function usageStats(host: RpcDeviceHost, params: Record<string, unknown>)
   const engine = params.engine == null || params.engine === '' ? undefined : coerceEngineId(str(params.engine, 'engine', 64));
   if (engine && isCustomAcpEngine(engine)) throw new RemoteError(-32602, 'engine_unavailable');
   const query: UsageStatsQuery = { startTs, endTs, engine };
-  return host.deps.sessions.usageStats(query);
+  return typeof host.deps.sessions.usageStatsAsync === 'function'
+    ? await host.deps.sessions.usageStatsAsync(query)
+    : host.deps.sessions.usageStats(query);
 }
 
 export function sessionUsageCost(host: RpcDeviceHost, params: Record<string, unknown>): SessionUsageCost {

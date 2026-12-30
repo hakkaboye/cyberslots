@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isCustomAcpEngine } from '@shared/engines';
@@ -45,7 +46,7 @@ import {
   diffLedgerRows,
   resolveClaudeActualModelId,
 } from '../engineHostBridges';
-import type { MessageStore } from '../messageStore';
+import type { ColdReadMessagesResult, MessageStore } from '../messageStore';
 import type { LiveSession } from './sessionTypes';
 
 export const USAGE_ROW_CACHE_VERSION = 9;
@@ -84,6 +85,7 @@ export interface UsageLedgerHost {
     readMessagesColdAsync?: MessageStore['readMessagesColdAsync'];
     readMessagesStampAsync?: MessageStore['readMessagesStampAsync'];
     diskLatestMtimeMs?: MessageStore['diskLatestMtimeMs'];
+    diskLatestMtimeMsAsync?: MessageStore['diskLatestMtimeMsAsync'];
     diskFullStamp?: MessageStore['diskFullStamp'];
     degradedOf?: MessageStore['degradedOf'];
   };
@@ -253,8 +255,13 @@ export function extractUnreportedTurns(
 /** 用量行缓存、台账读写对账与全量 usageStats 聚合协调器。 */
 export class SessionUsageLedgerCoordinator {
   private readonly usageRowsInFlight = new Map<string, Promise<UsageRow[]>>();
+  private readonly usageStatsInFlight = new Map<string, Promise<UsageStatsResult>>();
+  private readonly pricingTableIds = new WeakMap<PricingEntry[], number>();
+  private nextPricingTableId = 1;
   private readonly usageRowCacheGen = randomUUID();
   private readonly usageRowCache = new Map<string, UsageRowCacheEntry>();
+  private readonly dropGen = new Map<string, number>();
+  private clearGen = 0;
   private persistUsageCacheTimer: NodeJS.Timeout | null = null;
   private persistUsageCacheChain: Promise<void> = Promise.resolve();
   private warmupUsageRowCacheTimer: NodeJS.Timeout | null = null;
@@ -286,6 +293,7 @@ export class SessionUsageLedgerCoordinator {
   }
 
   dropCacheEntry(sessionId: string): void {
+    this.dropGen.set(sessionId, (this.dropGen.get(sessionId) ?? 0) + 1);
     this.usageRowCache.delete(sessionId);
     this.schedulePersistUsageRowCache();
   }
@@ -374,6 +382,21 @@ export class SessionUsageLedgerCoordinator {
     this.warmupUsageRowCacheTimer.unref?.();
   }
 
+  private matchesCacheKey(
+    hit: UsageRowCacheEntry,
+    fallbackModel: string | undefined,
+    fallbackEngine: LedgerEngineId | undefined,
+    sessionCreatedAt: number | undefined,
+    suppressQuestions: boolean,
+  ): boolean {
+    return (
+      hit.fallbackModel === fallbackModel &&
+      hit.fallbackEngine === fallbackEngine &&
+      hit.sessionCreatedAt === sessionCreatedAt &&
+      Boolean(hit.suppressQuestions) === suppressQuestions
+    );
+  }
+
   private isColdUsageHitFresh(
     hit: Pick<UsageRowCacheEntry, 'coldStamp' | 'diskStamp'>,
     fullStamp: string,
@@ -392,18 +415,25 @@ export class SessionUsageLedgerCoordinator {
     let loaded = 0;
     for (const s of targets) {
       const id = s.meta.id;
+      if (!this.host.sessions.has(id)) continue;
       const hit = this.usageRowCache.get(id);
+      const keyMatch =
+        hit !== undefined &&
+        this.matchesCacheKey(hit, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind === 'xagent');
       let stale = true;
       if (readStamp) {
         const fullStamp = await readStamp(id);
         if (fullStamp === undefined || fullStamp === '0') continue;
+        // await 期间会话若已被删除，严禁再调 usageRowsAsync 复活已清除的缓存条目。
+        if (!this.host.sessions.has(id)) continue;
+        const freshHit = this.usageRowCache.get(id);
+        const freshKeyMatch =
+          freshHit !== undefined &&
+          this.matchesCacheKey(freshHit, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind === 'xagent');
         const resident = this.host.messageStore.isResident(id);
         stale =
-          !hit ||
-          hit.fallbackModel !== s.meta.modelId ||
-          hit.fallbackEngine !== s.meta.engine ||
-          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
-          (resident ? !this.usageRowCacheFresh(id, hit) : !this.isColdUsageHitFresh(hit, fullStamp));
+          !freshKeyMatch ||
+          (resident ? !this.usageRowCacheFresh(id, freshHit) : !this.isColdUsageHitFresh(freshHit, fullStamp));
       } else {
         const f = this.host.messagesFile(id);
         let mtimeMs = 0;
@@ -413,15 +443,12 @@ export class SessionUsageLedgerCoordinator {
           continue;
         }
         stale =
-          !hit ||
-          hit.fallbackModel !== s.meta.modelId ||
-          hit.fallbackEngine !== s.meta.engine ||
-          Boolean(hit.suppressQuestions) !== (s.meta.derivedKind === 'xagent') ||
+          !keyMatch ||
           (hit.resident === false ? hit.mtimeMs !== mtimeMs : hit.gen !== this.usageRowCacheGen);
       }
       if (stale) {
         try {
-          await this.usageRowsAsync(id, s.meta.modelId, s.meta.engine);
+          await this.usageRowsAsync(id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind);
           loaded++;
         } catch (err) {
           log.warn('session', 'warmup usage row cache skipped degraded session', { sessionId: id }, err);
@@ -447,6 +474,8 @@ export class SessionUsageLedgerCoordinator {
 
   /** 应用退出（disposeAll，契约 448）：先销毁定时器再清空行级缓存。 */
   clearAll(): void {
+    this.clearGen += 1;
+    this.dropGen.clear();
     this.disposeTimers();
     this.usageRowCache.clear();
   }
@@ -485,10 +514,7 @@ export class SessionUsageLedgerCoordinator {
     if (
       hit &&
       this.usageRowCacheFresh(sessionId, hit) &&
-      hit.fallbackModel === fallbackModel &&
-      hit.fallbackEngine === fallbackEngine &&
-      hit.sessionCreatedAt === sessionCreatedAt &&
-      Boolean(hit.suppressQuestions) === suppressQuestions
+      this.matchesCacheKey(hit, fallbackModel, fallbackEngine, sessionCreatedAt, suppressQuestions)
     ) {
       return hit.rows;
     }
@@ -554,10 +580,7 @@ export class SessionUsageLedgerCoordinator {
     const hit = this.usageRowCache.get(sessionId);
     if (
       hit &&
-      hit.fallbackModel === fallbackModel &&
-      hit.fallbackEngine === fallbackEngine &&
-      hit.sessionCreatedAt === sessionCreatedAt &&
-      Boolean(hit.suppressQuestions) === suppressQuestions
+      this.matchesCacheKey(hit, fallbackModel, fallbackEngine, sessionCreatedAt, suppressQuestions)
     ) {
       const resident = this.host.messageStore.isResident(sessionId);
       if (resident && this.usageRowCacheFresh(sessionId, hit)) {
@@ -574,37 +597,51 @@ export class SessionUsageLedgerCoordinator {
     const inflightKey = `${sessionId}\0${fallbackModel ?? ''}\0${fallbackEngine ?? ''}\0${sessionCreatedAt ?? ''}\0${suppressQuestions ? 1 : 0}`;
     const existing = this.usageRowsInFlight.get(inflightKey);
     if (existing) return existing;
-    const holder: { p?: Promise<UsageRow[]> } = {};
-    const p = (async (): Promise<UsageRow[]> => {
-      try {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          const cold = await readCold(sessionId);
-          let rows: UsageRow[] = [];
-          let unreportedTurns: UnreportedTurnMarker[] = [];
-          let extractFailed = false;
-          try {
-            const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
-            rows = extractUsageRows(
-              cold.messages,
-              fallbackModel,
-              0,
-              fallbackEngine,
-              createdAt,
-              suppressQuestions,
-            );
-            unreportedTurns = extractUnreportedTurns(cold.messages, fallbackEngine, createdAt);
-          } catch {
-            extractFailed = true;
-          }
-          const postStamp = readStamp ? await readStamp(sessionId) : this.host.messageStore.diskStamp(sessionId);
-          const nowResident = this.host.messageStore.isResident(sessionId);
-          const stillMatches = nowResident
-            ? cold.resident && postStamp === cold.stamp
-            : postStamp !== undefined && (cold.stamp === `c:${postStamp}|0` || cold.stamp === `c:${postStamp}`);
-          if ((cold.degraded || extractFailed || !stillMatches) && attempt < 2) continue;
-          if (cold.degraded || extractFailed || !stillMatches) {
+    const clearGenAtStart = this.clearGen;
+    const dropGenAtStart = this.dropGen.get(sessionId) ?? 0;
+    const p = Promise.resolve().then(async (): Promise<UsageRow[]> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const cold = await readCold(sessionId);
+        const coldDegraded =
+          cold.degraded === true ||
+          (cold.resident && this.host.messageStore.degradedOf?.(sessionId) === true);
+        if (coldDegraded) {
+          if (cold.resident || attempt >= 2) {
             throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
           }
+          continue;
+        }
+        let rows: UsageRow[] = [];
+        let unreportedTurns: UnreportedTurnMarker[] = [];
+        let extractFailed = false;
+        try {
+          const createdAt = sessionCreatedAt ?? this.host.sessions.get(sessionId)?.meta.createdAt;
+          rows = extractUsageRows(
+            cold.messages,
+            fallbackModel,
+            0,
+            fallbackEngine,
+            createdAt,
+            suppressQuestions,
+          );
+          unreportedTurns = extractUnreportedTurns(cold.messages, fallbackEngine, createdAt);
+        } catch {
+          extractFailed = true;
+        }
+        const postStamp = readStamp ? await readStamp(sessionId) : this.host.messageStore.diskStamp(sessionId);
+        const nowResident = this.host.messageStore.isResident(sessionId);
+        const postDegraded = nowResident && this.host.messageStore.degradedOf?.(sessionId) === true;
+        const stillMatches = nowResident
+          ? cold.resident && postStamp === cold.stamp
+          : postStamp !== undefined && (cold.stamp === `c:${postStamp}|0` || cold.stamp === `c:${postStamp}`);
+        if ((postDegraded || extractFailed || !stillMatches) && attempt < 2) continue;
+        if (postDegraded || extractFailed || !stillMatches) {
+          throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
+        }
+        const invalidated =
+          this.clearGen !== clearGenAtStart ||
+          (this.dropGen.get(sessionId) ?? 0) !== dropGenAtStart;
+        if (!invalidated) {
           const hasJournal = Boolean(postStamp && postStamp.includes('|'));
           this.usageRowCache.set(sessionId, {
             mtimeMs: nowResident
@@ -626,17 +663,18 @@ export class SessionUsageLedgerCoordinator {
             ...(unreportedTurns.length > 0 ? { unreportedTurns } : {}),
           });
           this.schedulePersistUsageRowCache();
-          return rows;
         }
-        throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
-      } finally {
-        if (this.usageRowsInFlight.get(inflightKey) === holder.p) {
-          this.usageRowsInFlight.delete(inflightKey);
-        }
+        return rows;
       }
-    })();
-    holder.p = p;
+      throw new Error(`usage_rows_cold_read_degraded:${sessionId}`);
+    });
     this.usageRowsInFlight.set(inflightKey, p);
+    const cleanup = (): void => {
+      if (this.usageRowsInFlight.get(inflightKey) === p) {
+        this.usageRowsInFlight.delete(inflightKey);
+      }
+    };
+    void p.then(cleanup, cleanup);
     return p;
   }
 
@@ -669,67 +707,175 @@ export class SessionUsageLedgerCoordinator {
     }
   }
 
-  authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
-    const out: AuthoritativeRow[] = [];
-    const push = (r: {
+  private pushAuthoritativeRow(
+    out: AuthoritativeRow[],
+    r: {
       turnId?: number;
       input?: number;
       output?: number;
       cached?: number;
       calls?: number;
       contextUsed?: number;
-    }): void => {
-      out.push({
-        turnId: r.turnId,
-        input: r.input ?? 0,
-        output: r.output ?? 0,
-        cached: r.cached ?? 0,
-        calls: r.calls ?? 0,
-        contextUsed: r.contextUsed,
-      });
-    };
+    },
+  ): void {
+    out.push({
+      turnId: r.turnId,
+      input: r.input ?? 0,
+      output: r.output ?? 0,
+      cached: r.cached ?? 0,
+      calls: r.calls ?? 0,
+      contextUsed: r.contextUsed,
+    });
+  }
+
+  private needsLedgerRepair(engine: LedgerEngineId, rows: readonly UsageRow[]): boolean {
+    return (
+      Boolean(engine) &&
+      this.host.tagsUsageRepairedOnWrite(engine) &&
+      rows.some((r) => r.byModel?.length && !r.usageRepaired)
+    );
+  }
+
+  private applyLedgerRepairWithMessages(
+    sessionId: string,
+    messages: readonly UnifiedMessage[],
+    rows: readonly UsageRow[],
+  ): UsageRow[] {
+    const chain = [
+      ...baselineSnapshots(messages, this.host.sessions.get(sessionId)?.meta.createdAt),
+    ];
+    for (const r of rows) {
+      if (r.byModel?.length && !r.usageRepaired && r.turnId !== undefined) {
+        chain.push(cumulativeRowView(r.turnId, r.input, r.output, r.byModel));
+      }
+    }
+    if (!chain.length) return rows as UsageRow[];
+    return diffLedgerRows(rows, chain) as UsageRow[];
+  }
+
+  authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
+    const out: AuthoritativeRow[] = [];
     try {
       const meta = this.host.sessions.get(sessionId)?.meta;
-      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine, meta?.createdAt, meta?.derivedKind)) push(r);
+      for (const r of this.host.usageRows(sessionId, meta?.modelId, meta?.engine, meta?.createdAt, meta?.derivedKind)) {
+        this.pushAuthoritativeRow(out, r);
+      }
     } catch {
       /* ignore */
     }
     for (const ledger of [this.host.usageRollbackLedger, this.host.usageLedger]) {
       for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
-        for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) push(r);
+        for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) this.pushAuthoritativeRow(out, r);
       }
     }
     return out;
   }
 
   repairLedgerRows(sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]): UsageRow[] {
-    if (
-      !engine ||
-      !this.host.tagsUsageRepairedOnWrite(engine) ||
-      !rows.some((r) => r.byModel?.length && !r.usageRepaired)
-    ) {
-      return rows as UsageRow[];
-    }
+    if (!this.needsLedgerRepair(engine, rows)) return rows as UsageRow[];
     try {
-      const chain = [
-        ...baselineSnapshots(
-          this.host.messageStore.get(sessionId),
-          this.host.sessions.get(sessionId)?.meta.createdAt,
-        ),
-      ];
-      for (const r of rows) {
-        if (r.byModel?.length && !r.usageRepaired && r.turnId !== undefined) {
-          chain.push(cumulativeRowView(r.turnId, r.input, r.output, r.byModel));
-        }
-      }
-      if (!chain.length) return rows as UsageRow[];
-      return diffLedgerRows(rows, chain) as UsageRow[];
+      return this.applyLedgerRepairWithMessages(sessionId, this.host.messageStore.get(sessionId), rows);
     } catch {
       return rows as UsageRow[];
     }
   }
 
-  usageStats(query: UsageStatsQuery): UsageStatsResult {
+  private async usageRowCacheFreshAsync(
+    sessionId: string,
+    hit: { resident?: boolean; gen?: string; stamp?: string; diskStamp?: string; coldStamp?: string },
+  ): Promise<boolean> {
+    if (this.host.messageStore.isResident(sessionId)) {
+      return this.usageRowCacheFresh(sessionId, hit);
+    }
+    const readStamp = this.host.messageStore.readMessagesStampAsync?.bind(this.host.messageStore);
+    if (!readStamp) return this.usageRowCacheFresh(sessionId, hit);
+    const fullStamp = await readStamp(sessionId);
+    if (this.host.messageStore.isResident(sessionId)) {
+      return this.usageRowCacheFresh(sessionId, hit);
+    }
+    if (fullStamp === undefined) return false;
+    return this.isColdUsageHitFresh(hit, fullStamp);
+  }
+
+  private async diskLatestMtimeMsAsync(sessionId: string): Promise<number | undefined> {
+    if (this.host.messageStore.diskLatestMtimeMsAsync) {
+      return this.host.messageStore.diskLatestMtimeMsAsync(sessionId);
+    }
+    try {
+      return (await statAsync(this.host.messagesFile(sessionId))).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async authoritativeRowsForAsync(
+    sessionId: string,
+    coldMemo?: Map<string, Promise<ColdReadMessagesResult>>,
+  ): Promise<AuthoritativeRow[]> {
+    const out: AuthoritativeRow[] = [];
+    // 已删除会话的权威行已落账于 usageRollbackLedger ∪ usageLedger，跳过 usageRowsAsync 避免复活空僵尸缓存条目。
+    const meta = this.host.sessions.get(sessionId)?.meta;
+    if (meta) {
+      try {
+        for (const r of await this.usageRowsAsync(
+          sessionId,
+          meta.modelId,
+          meta.engine,
+          meta.createdAt,
+          meta.derivedKind,
+        )) {
+          this.pushAuthoritativeRow(out, r);
+        }
+      } catch {
+        const fallback = this.usageRowCache.get(sessionId)?.rows;
+        if (fallback) for (const r of fallback) this.pushAuthoritativeRow(out, r);
+      }
+    }
+    for (const ledger of [this.host.usageRollbackLedger, this.host.usageLedger]) {
+      for (const e of getLedgerEntriesForSession(ledger, sessionId)) {
+        for (const r of await this.repairLedgerRowsAsync(sessionId, e.engine, e.rows, coldMemo)) {
+          this.pushAuthoritativeRow(out, r);
+        }
+      }
+    }
+    return out;
+  }
+
+  async repairLedgerRowsAsync(
+    sessionId: string,
+    engine: LedgerEngineId,
+    rows: readonly UsageRow[],
+    coldMemo?: Map<string, Promise<ColdReadMessagesResult>>,
+  ): Promise<UsageRow[]> {
+    if (!this.needsLedgerRepair(engine, rows)) return rows as UsageRow[];
+    const readCold = this.host.messageStore.readMessagesColdAsync?.bind(this.host.messageStore);
+    if (!readCold) return this.repairLedgerRows(sessionId, engine, rows);
+    try {
+      let coldPromise = coldMemo?.get(sessionId);
+      if (!coldPromise) {
+        coldPromise = readCold(sessionId);
+        coldMemo?.set(sessionId, coldPromise);
+      }
+      let cold: ColdReadMessagesResult;
+      try {
+        cold = await coldPromise;
+      } catch (err) {
+        if (coldMemo?.get(sessionId) === coldPromise) coldMemo.delete(sessionId);
+        throw err;
+      }
+      // 仅当 4 次竞态耗尽（stamp === '0'）且非驻留时摘除瞬态 memo 并回退同步路径；
+      // 其余情况（含部分恢复的 degraded 消息）直接沿用 cold.messages 走基线差分，避免 Claude 累计行被当增量翻倍入账。
+      if (cold.degraded && !cold.resident && cold.stamp === '0') {
+        if (coldMemo?.get(sessionId) === coldPromise) coldMemo.delete(sessionId);
+        return this.repairLedgerRows(sessionId, engine, rows);
+      }
+      return this.applyLedgerRepairWithMessages(sessionId, cold.messages, rows);
+    } catch {
+      return rows as UsageRow[];
+    }
+  }
+
+  private createUsageStatsCollector(query: UsageStatsQuery) {
     const HOUR = 3_600_000;
     const DAY = 24 * HOUR;
     const endTs = query.endTs;
@@ -874,8 +1020,161 @@ export class SessionUsageLedgerCoordinator {
       unreportedTurnsCount += 1;
     };
 
+    const addLiveSessionRows = (meta: SessionMeta, rows: readonly UsageRow[]): void => {
+      for (const r of rows) {
+        const rowEngine = r.engine || meta.engine;
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? meta.customAcpEngineId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        for (const k of rowFpVariants(r)) liveRowFp.add(k);
+        for (const k of rowFpVariants(r)) seenContent.add(k);
+        accumUnique(r, rowEngine, meta.id);
+      }
+      const unreported = this.usageRowCache.get(meta.id)?.unreportedTurns;
+      if (unreported?.length) {
+        for (const u of unreported) {
+          if (u.ts < startTs || u.ts > endTs) continue;
+          const uEngine = u.engine || meta.engine;
+          const uProfileId = isCustomAcpEngine(uEngine) ? meta.customAcpEngineId : undefined;
+          if (!matchesFilter(uEngine, uProfileId)) continue;
+          const key = `${meta.id}:${u.id ?? u.turnId ?? u.ts}`;
+          if (seenUnreported.has(key)) continue;
+          seenUnreported.add(key);
+          unreportedTurnsCount += 1;
+        }
+      }
+    };
+
+    const addRollbackRows = (
+      sessionId: string,
+      engine: LedgerEngineId,
+      rows: readonly UsageRow[],
+      liveMeta: SessionMeta | undefined,
+    ): void => {
+      const liveProfileId = liveMeta?.customAcpEngineId;
+      const suppressQ = liveMeta?.derivedKind === 'xagent';
+      for (const r of rows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        const rowEngine = r.engine || engine;
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (isDuplicate(r)) continue;
+        accumUnique(
+          suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r,
+          rowEngine,
+          sessionId,
+        );
+        accumUnreported(r, rowEngine, sessionId, liveProfileId);
+      }
+    };
+
+    const addDeletedLedgerRows = (sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]): void => {
+      for (const r of rows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        const rowEngine = r.engine || engine;
+        const rowProfileId = r.customAcpEngineId;
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
+        accumUnique(r, rowEngine, sessionId);
+        accumUnreported(r, rowEngine, sessionId);
+      }
+    };
+
+    const addDirectUsage = (): void => {
+      if (query.engine || query.customAcpEngineId) return;
+      for (const e of this.host.directUsage.entries()) {
+        for (const r of e.rows) {
+          if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+          accumUnique(r, e.engine, e.sessionId);
+        }
+      }
+    };
+
+    const addCheckpointRows = (
+      sessionId: string,
+      engine: LedgerEngineId,
+      ckRows: readonly UsageRow[],
+      liveMeta: SessionMeta | undefined,
+    ): void => {
+      const liveProfileId = liveMeta?.customAcpEngineId;
+      const suppressQ = liveMeta?.derivedKind === 'xagent';
+      for (const r of ckRows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        const rowEngine = r.engine || engine;
+        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        if (isDuplicate(r)) continue;
+        accumUnique(
+          suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r,
+          rowEngine,
+          sessionId,
+        );
+        accumUnreported(r, rowEngine, sessionId, liveProfileId);
+      }
+    };
+
+    const hasCandidateRows = (
+      engine: LedgerEngineId,
+      rows: readonly UsageRow[],
+      liveMeta: SessionMeta | undefined,
+      useLiveProfileFallback: boolean,
+    ): boolean => {
+      const liveProfileId = useLiveProfileFallback ? liveMeta?.customAcpEngineId : undefined;
+      const suppressQ = useLiveProfileFallback && liveMeta?.derivedKind === 'xagent';
+      for (const r of rows) {
+        const rowInRange = r.ts >= startTs && r.ts <= endTs;
+        const qCount = suppressQ ? 0 : (r.questions ?? 1);
+        const qTs = r.questionTs ?? r.ts;
+        const questionInRange = qCount > 0 && qTs >= startTs && qTs <= endTs;
+        if (!rowInRange && !questionInRange) continue;
+        const rowEngine = r.engine || engine;
+        const rowProfileId =
+          r.customAcpEngineId ??
+          (useLiveProfileFallback && isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
+        if (!matchesFilter(rowEngine, rowProfileId)) continue;
+        return true;
+      }
+      return false;
+    };
+
+    const finish = (): UsageStatsResult => {
+      totals.totalTokens = totals.inputTokens + totals.outputTokens;
+      if (unreportedTurnsCount > 0) totals.unreportedTurns = unreportedTurnsCount;
+      const byModel: ModelUsageRow[] = bucketsForModel
+        .rows()
+        .map((r) => ({
+          model: r.model,
+          requests: r.requests,
+          inputTokens: r.inputTokens,
+          outputTokens: r.outputTokens,
+          cachedTokens: r.cachedTokens,
+          costUsd: r.costUsd,
+          ...(r.pricing ? { pricing: r.pricing } : {}),
+          ...(r.unpriced !== undefined ? { unpriced: r.unpriced } : {}),
+          ...(r.costPartial !== undefined ? { costPartial: r.costPartial } : {}),
+        }))
+        .sort((a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens));
+      const byEngine = [...byEngineMap.values()].sort(
+        (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
+      );
+      return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel, byEngine };
+    };
+
+    return {
+      startTs,
+      hasCandidateRows,
+      addLiveSessionRows,
+      addRollbackRows,
+      addDeletedLedgerRows,
+      addDirectUsage,
+      addCheckpointRows,
+      finish,
+    };
+  }
+
+  usageStats(query: UsageStatsQuery): UsageStatsResult {
+    const col = this.createUsageStatsCollector(query);
     for (const s of this.host.sessions.values()) {
-      if (startTs > 0) {
+      if (col.startTs > 0) {
         const cached = this.usageRowCache.get(s.meta.id);
         let mtimeMs =
           cached && this.usageRowCacheFresh(s.meta.id, cached) ? cached.mtimeMs : undefined;
@@ -892,102 +1191,156 @@ export class SessionUsageLedgerCoordinator {
             }
           }
         }
-        if (mtimeMs < startTs) continue;
+        if (mtimeMs < col.startTs) continue;
       }
-
-      for (const r of this.host.usageRows(s.meta.id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind)) {
-        const rowEngine = r.engine || s.meta.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? s.meta.customAcpEngineId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        for (const k of rowFpVariants(r)) liveRowFp.add(k);
-        for (const k of rowFpVariants(r)) seenContent.add(k);
-        accumUnique(r, rowEngine, s.meta.id);
-      }
-      const unreported = this.usageRowCache.get(s.meta.id)?.unreportedTurns;
-      if (unreported?.length) {
-        for (const u of unreported) {
-          if (u.ts < startTs || u.ts > endTs) continue;
-          const uEngine = u.engine || s.meta.engine;
-          const uProfileId = isCustomAcpEngine(uEngine) ? s.meta.customAcpEngineId : undefined;
-          if (!matchesFilter(uEngine, uProfileId)) continue;
-          const key = `${s.meta.id}:${u.id ?? u.turnId ?? u.ts}`;
-          if (seenUnreported.has(key)) continue;
-          seenUnreported.add(key);
-          unreportedTurnsCount += 1;
-        }
-      }
+      const rows = this.host.usageRows(
+        s.meta.id,
+        s.meta.modelId,
+        s.meta.engine,
+        s.meta.createdAt,
+        s.meta.derivedKind,
+      );
+      col.addLiveSessionRows(s.meta, rows);
     }
     for (const e of this.host.usageRollbackLedger.entries()) {
       const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const liveProfileId = liveMeta?.customAcpEngineId;
-      const suppressQ = liveMeta?.derivedKind === 'xagent';
-      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (isDuplicate(r)) continue;
-        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
-      }
+      col.addRollbackRows(e.sessionId, e.engine, this.repairLedgerRows(e.sessionId, e.engine, e.rows), liveMeta);
     }
     for (const e of this.host.usageLedger.entries()) {
       if (this.host.sessions.has(e.sessionId)) continue;
-      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId;
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
-        accumUnique(r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId);
-      }
+      col.addDeletedLedgerRows(e.sessionId, e.engine, this.repairLedgerRows(e.sessionId, e.engine, e.rows));
     }
-    if (!query.engine && !query.customAcpEngineId) {
-      for (const e of this.host.directUsage.entries()) {
-        for (const r of e.rows) {
-          if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-          accumUnique(r, e.engine, e.sessionId);
-        }
-      }
-    }
+    col.addDirectUsage();
     for (const e of this.host.usageCheckpointLedger.entries()) {
       const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
-      const liveProfileId = liveMeta?.customAcpEngineId;
-      const suppressQ = liveMeta?.derivedKind === 'xagent';
       const ckRows = dropPhantomCheckpointRows(
         this.repairLedgerRows(e.sessionId, e.engine, e.rows),
         this.authoritativeRowsFor(e.sessionId),
       );
-      for (const r of ckRows) {
-        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-        const rowEngine = r.engine || e.engine;
-        const rowProfileId = r.customAcpEngineId ?? (isCustomAcpEngine(rowEngine) ? liveProfileId : undefined);
-        if (!matchesFilter(rowEngine, rowProfileId)) continue;
-        if (isDuplicate(r)) continue;
-        accumUnique(suppressQ ? { ...r, questions: 0, questionTs: undefined, questionId: undefined } : r, rowEngine, e.sessionId);
-        accumUnreported(r, rowEngine, e.sessionId, liveProfileId);
-      }
+      col.addCheckpointRows(e.sessionId, e.engine, ckRows, liveMeta);
     }
-    totals.totalTokens = totals.inputTokens + totals.outputTokens;
-    if (unreportedTurnsCount > 0) totals.unreportedTurns = unreportedTurnsCount;
-    const byModel: ModelUsageRow[] = bucketsForModel
-      .rows()
-      .map((r) => ({
-        model: r.model,
-        requests: r.requests,
-        inputTokens: r.inputTokens,
-        outputTokens: r.outputTokens,
-        cachedTokens: r.cachedTokens,
-        costUsd: r.costUsd,
-        ...(r.pricing ? { pricing: r.pricing } : {}),
-        ...(r.unpriced !== undefined ? { unpriced: r.unpriced } : {}),
-        ...(r.costPartial !== undefined ? { costPartial: r.costPartial } : {}),
-      }))
-      .sort((a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens));
-    const byEngine = [...byEngineMap.values()].sort(
-      (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
-    );
-    return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel, byEngine };
+    return col.finish();
+  }
+
+  /**
+   * 异步非驻留 `usageStatsAsync`：冷态会话全程走 `usageRowsAsync` / `repairLedgerRowsAsync`
+   * （绝不写入 `MessageStore.states`，避免堆与 large_object_space 突增和连环脏淘汰），
+   * 带按查询 single-flight、单次请求内 `coldMemo` 去重冷读、窄时间窗/引擎候选短路，
+   * 并按批 `setImmediate` 让出事件循环，杜绝主进程长停顿。
+   */
+  usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+    const endTs = query.endTs;
+    const startTs = Math.min(query.startTs, endTs);
+    const settingsSnap = this.host.settings.get();
+    const pt = pricingTable();
+    let ptId = this.pricingTableIds.get(pt);
+    if (ptId === undefined) {
+      ptId = this.nextPricingTableId++;
+      this.pricingTableIds.set(pt, ptId);
+    }
+    const inflightKey = [
+      startTs,
+      endTs,
+      query.engine ?? '',
+      query.customAcpEngineId ?? '',
+      settingsSnap.cnyRate,
+      settingsSnap.usageGrouping?.enabled === true ? 1 : 0,
+      ptId,
+    ].join('\0');
+    const existing = this.usageStatsInFlight.get(inflightKey);
+    if (existing) return existing;
+
+    // 通过 Promise.resolve().then(...) 确保 set(inflightKey, p) 严先于任务体与 cleanup 执行，
+    // 杜绝零 await 快路径或同步抛错把已结算 Promise 永久滞留在 usageStatsInFlight。
+    const p = Promise.resolve().then(async (): Promise<UsageStatsResult> => {
+      const col = this.createUsageStatsCollector(query);
+      const coldMemo = new Map<string, Promise<ColdReadMessagesResult>>();
+      const yieldLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+      const sessionsSnapshot = [...this.host.sessions.values()];
+      let step = 0;
+      for (const s of sessionsSnapshot) {
+        if (!this.host.sessions.has(s.meta.id)) continue;
+        let rows: UsageRow[] | undefined;
+        if (col.startTs > 0) {
+          const cached = this.usageRowCache.get(s.meta.id);
+          let mtimeMs: number | undefined;
+          if (cached && (await this.usageRowCacheFreshAsync(s.meta.id, cached))) {
+            mtimeMs = cached.mtimeMs;
+            if (
+              this.usageRowCache.get(s.meta.id) === cached &&
+              this.matchesCacheKey(
+                cached,
+                s.meta.modelId,
+                s.meta.engine,
+                s.meta.createdAt,
+                s.meta.derivedKind === 'xagent',
+              )
+            ) {
+              rows = cached.rows;
+            }
+          }
+          if (mtimeMs === undefined) mtimeMs = this.host.messageStore.mutatedAtOfIfResident(s.meta.id);
+          if (mtimeMs === undefined) {
+            mtimeMs = await this.diskLatestMtimeMsAsync(s.meta.id);
+            if (mtimeMs === undefined) continue;
+          }
+          if (mtimeMs < col.startTs) continue;
+        }
+        if (!this.host.sessions.has(s.meta.id)) continue;
+        if (rows === undefined) {
+          try {
+            rows = await this.usageRowsAsync(
+              s.meta.id,
+              s.meta.modelId,
+              s.meta.engine,
+              s.meta.createdAt,
+              s.meta.derivedKind,
+            );
+          } catch {
+            rows = this.usageRowCache.get(s.meta.id)?.rows ?? [];
+          }
+        }
+        col.addLiveSessionRows(s.meta, rows);
+        step += 1;
+        if (step % 8 === 0) await yieldLoop();
+      }
+      let ledgerStep = 0;
+      for (const e of this.host.usageRollbackLedger.entries()) {
+        const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+        if (!col.hasCandidateRows(e.engine, e.rows, liveMeta, true)) continue;
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        col.addRollbackRows(e.sessionId, e.engine, repaired, liveMeta);
+        ledgerStep += 1;
+        if (ledgerStep % 16 === 0) await yieldLoop();
+      }
+      for (const e of this.host.usageLedger.entries()) {
+        if (this.host.sessions.has(e.sessionId)) continue;
+        if (!col.hasCandidateRows(e.engine, e.rows, undefined, false)) continue;
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        col.addDeletedLedgerRows(e.sessionId, e.engine, repaired);
+        ledgerStep += 1;
+        if (ledgerStep % 16 === 0) await yieldLoop();
+      }
+      col.addDirectUsage();
+      for (const e of this.host.usageCheckpointLedger.entries()) {
+        const liveMeta = this.host.sessions.get(e.sessionId)?.meta;
+        if (!col.hasCandidateRows(e.engine, e.rows, liveMeta, true)) continue;
+        const repaired = await this.repairLedgerRowsAsync(e.sessionId, e.engine, e.rows, coldMemo);
+        const authRows = await this.authoritativeRowsForAsync(e.sessionId, coldMemo);
+        const ckRows = dropPhantomCheckpointRows(repaired, authRows);
+        col.addCheckpointRows(e.sessionId, e.engine, ckRows, liveMeta);
+        ledgerStep += 1;
+        if (ledgerStep % 16 === 0) await yieldLoop();
+      }
+      return col.finish();
+    });
+    this.usageStatsInFlight.set(inflightKey, p);
+    const cleanup = (): void => {
+      if (this.usageStatsInFlight.get(inflightKey) === p) {
+        this.usageStatsInFlight.delete(inflightKey);
+      }
+    };
+    void p.then(cleanup, cleanup);
+    return p;
   }
 }

@@ -3557,6 +3557,11 @@ export class SessionManager implements SessionPort {
     return this.usageLedgerCoordinator.usageStats(query);
   }
 
+  /** 非驻留异步聚合用量统计（IPC/远端 RPC 入口：零同步读盘、零常驻堆污染、分批让出事件循环）。 */
+  usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+    return this.usageLedgerCoordinator.usageStatsAsync(query);
+  }
+
   /** 会话的**权威来源行**（幻影检查点行判据的比对基）：消息文件 `turn_end` ∪ 回退台账 ∪ 删除台账。 */
   private authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
     return this.usageLedgerCoordinator.authoritativeRowsFor(sessionId);
