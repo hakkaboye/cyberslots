@@ -26,6 +26,8 @@ import {
   TAIL_READ_WINDOWS,
 } from './messageTailReader';
 import { projectMessagesForDesktop } from './transcriptSidecar';
+import { formatFileStamp, type FileStatStamp } from './sidecarCommon';
+export { formatFileStamp, type FileStatStamp };
 
 export interface MessageStartupFacts {
   hasHistory: boolean;
@@ -107,12 +109,12 @@ export function latestMtimeFromStats(
 
 /** 合并快照与非空 journal 的冷态完整磁盘内容戳（与 `readMessagesStampAsync` 严格同口径）。 */
 export function diskFullStampFromStats(
-  snap: { mtimeMs: number; size: number } | null | undefined,
-  jrn: { mtimeMs: number; size: number } | null | undefined,
+  snap: FileStatStamp | null | undefined,
+  jrn: FileStatStamp | null | undefined,
 ): string | undefined {
   if (snap === undefined || jrn === undefined) return undefined;
-  const snapStamp = snap === null ? '0' : `m${Math.floor(snap.mtimeMs)}:${snap.size}`;
-  const jrnStamp = jrn === null || jrn.size === 0 ? '0' : `m${Math.floor(jrn.mtimeMs)}:${jrn.size}`;
+  const snapStamp = snap === null ? '0' : formatFileStamp(snap);
+  const jrnStamp = jrn === null || jrn.size === 0 ? '0' : formatFileStamp(jrn);
   return jrnStamp === '0' ? snapStamp : `${snapStamp}|${jrnStamp}`;
 }
 
@@ -770,8 +772,14 @@ export async function computeFileStampAsync(
 ): Promise<{ stamp: string | undefined; mtimeMs: number; size: number }> {
   try {
     const s = await stat(file);
-    if (opts?.emptyAsZero && s.size === 0) return { stamp: '0', mtimeMs: s.mtimeMs, size: 0 };
-    return { stamp: `m${Math.floor(s.mtimeMs)}:${s.size}`, mtimeMs: s.mtimeMs, size: s.size };
+    const mtimeMs = Number(s.mtimeMs);
+    const size = Number(s.size);
+    if (opts?.emptyAsZero && size === 0) return { stamp: '0', mtimeMs, size: 0 };
+    return {
+      stamp: formatFileStamp({ mtimeMs, size, ino: String(s.ino) }),
+      mtimeMs,
+      size,
+    };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { stamp: '0', mtimeMs: 0, size: 0 };
     return { stamp: undefined, mtimeMs: 0, size: 0 };

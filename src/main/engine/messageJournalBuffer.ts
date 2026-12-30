@@ -17,6 +17,7 @@ import {
 } from './messageMetaIndex';
 import type { SnapshotWriteReason } from './messageSnapshotPolicy';
 import { appendJournalFileWithRetry, type MessageLoadReconcile } from './messageStoreRecovery';
+import { formatFileStamp, type FileStatStamp } from './sidecarCommon';
 
 export const RESET_JOURNAL_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000] as const;
 export const RESET_JOURNAL_UNLINK_RETRY_DELAYS_MS = [60, 180, 450, 1000] as const;
@@ -208,7 +209,7 @@ export function updateMetaIndexAfterSnapshotExact(opts: {
   sessionId: string;
   messages: UnifiedMessage[];
   reason: SnapshotWriteReason;
-  snapStat: { mtimeMs: number; size: number } | null | undefined;
+  snapStat: FileStatStamp | null | undefined;
   reconcile?: MessageLoadReconcile;
 }): void {
   if (!opts.metaIndex) return;
@@ -216,7 +217,7 @@ export function updateMetaIndexAfterSnapshotExact(opts: {
     opts.metaIndex.invalidate(opts.sessionId);
     return;
   }
-  const newSnapStamp = `m${Math.floor(opts.snapStat.mtimeMs)}:${opts.snapStat.size}`;
+  const newSnapStamp = formatFileStamp(opts.snapStat);
   const hasRaceResultCard = opts.messages.some((m) => m.kind === 'user' && Boolean(m.raceResult));
   let reconciledClean = false;
   if (CLEAN_INDEX_REASONS.has(opts.reason) && !hasRaceResultCard) {

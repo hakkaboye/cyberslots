@@ -14,7 +14,6 @@ import { sliceInheritedHistory } from '@shared/raceContext';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import {
   computeFileStampAsync,
-  diskFullStampFromStats,
   readColdRecoveryAsync,
   streamSnapshotMessagesAsync,
 } from '../messageStoreRecovery';
@@ -81,12 +80,8 @@ export async function resolveColdSearchStamp(
     computeFileStampAsync(file),
     computeFileStampAsync(jrnFile, { emptyAsZero: true }),
   ]);
-  if (snapMeta.stamp === undefined || snapMeta.stamp === '0') return null;
-  const full = diskFullStampFromStats(
-    { mtimeMs: snapMeta.mtimeMs, size: snapMeta.size },
-    jrnMeta.stamp === undefined ? undefined : jrnMeta.stamp === '0' ? null : { mtimeMs: jrnMeta.mtimeMs, size: jrnMeta.size },
-  );
-  if (!full) return null;
+  if (snapMeta.stamp === undefined || snapMeta.stamp === '0' || jrnMeta.stamp === undefined) return null;
+  const full = jrnMeta.stamp === '0' ? snapMeta.stamp : `${snapMeta.stamp}|${jrnMeta.stamp}`;
   return { key: full, mtimeMs: snapMeta.mtimeMs, hasJournal: jrnMeta.size > 0 };
 }
 

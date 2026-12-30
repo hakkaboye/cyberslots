@@ -495,7 +495,7 @@ describe('messageStore', () => {
     await settle(store);
     expect(store.stamp('s1')).toMatch(/^r\d+$/);
     await store.evict('s1');
-    expect(store.stamp('s1')).toMatch(/^m\d+:\d+$/);
+    expect(store.stamp('s1')).toMatch(/^m\d+:\d+:i\d+$/);
     // 不存在的会话 → '0'（按空处理），不抛
     expect(store.stamp('nope')).toBe('0');
   });

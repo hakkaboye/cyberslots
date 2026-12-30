@@ -774,6 +774,8 @@ export async function readMessagePageAsync(
         const slice = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, startIndex, endIndex, {
           snapSize: coldIdx.snapSize,
           snapMtimeMs: coldIdx.snapMtimeMs,
+          snapIno: coldIdx.snapIno,
+          snapMtimeNs: coldIdx.snapMtimeNs,
         });
         if (isDeletedSince(host, sessionId, delGen, coldToken)) {
           return sliceMessagesForPage([], req, sessionId, coldRevOf(host, sessionId));
@@ -868,6 +870,8 @@ export async function readSingleMessageColdAwareAsync(
         const single = await readColdSliceByOffsetsAsync(snapFile, coldIdx.items, targetIdx, targetIdx + 1, {
           snapSize: coldIdx.snapSize,
           snapMtimeMs: coldIdx.snapMtimeMs,
+          snapIno: coldIdx.snapIno,
+          snapMtimeNs: coldIdx.snapMtimeNs,
         });
         if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
         if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;
@@ -1071,7 +1075,12 @@ export async function lastMessageColdAwareAsync(
           coldIdx.items,
           coldIdx.totalCount - 1,
           coldIdx.totalCount,
-          { snapSize: coldIdx.snapSize, snapMtimeMs: coldIdx.snapMtimeMs },
+          {
+            snapSize: coldIdx.snapSize,
+            snapMtimeMs: coldIdx.snapMtimeMs,
+            snapIno: coldIdx.snapIno,
+            snapMtimeNs: coldIdx.snapMtimeNs,
+          },
         );
         if (isDeletedSince(host, sessionId, delGen, coldToken)) return undefined;
         if (coldReadRaced(host, sessionId, stateGenAtStart)) continue;

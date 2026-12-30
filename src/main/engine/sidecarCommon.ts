@@ -56,6 +56,18 @@ export function asValidToolDiff(raw: unknown): ToolCallContent['diff'] | undefin
   return undefined;
 }
 
+export interface FileStatStamp {
+  mtimeMs: number;
+  size: number;
+  ino?: string;
+}
+
+/** 统一磁盘内容戳：保持 `statSync(f)` 签名不变，原子 rename 后仍可凭 `ino` 区分同毫秒同字节重写。 */
+export function formatFileStamp(s: FileStatStamp): string {
+  const base = `m${Math.floor(s.mtimeMs)}:${s.size}`;
+  return s.ino !== undefined ? `${base}:i${s.ino}` : base;
+}
+
 export async function readSidecarJsonAsync(
   messagesDir: string,
   sessionId: string,
