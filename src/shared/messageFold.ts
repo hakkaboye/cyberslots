@@ -132,19 +132,26 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const sessionLink = event.sessionLink ?? (prev?.kind === 'user' ? prev.sessionLink : undefined);
       const webDebugCard = event.webDebugCard ?? (prev?.kind === 'user' ? prev.webDebugCard : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
-        ? {
-            ...prev,
-            turnId: event.turnId,
-            text: event.text,
-            attachments: event.attachments,
-            ...(event.selections?.length ? { selections: event.selections } : {}),
-            ...(webDebugCard ? { webDebugCard } : {}),
-            ...(raceResult ? { raceResult } : {}),
-            ...(xagentDispatch ? { xagentDispatch } : {}),
-            ...(sessionLinks?.length ? { sessionLinks } : {}),
-            ...(sessionLink ? { sessionLink } : {}),
-            sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
-          }
+        ? (() => {
+            const { selectionsRef: _dropSelRef, bodyRef: _dropBodyRef, ...prevRest } = prev;
+            const keepSelRef = !event.selections?.length && _dropSelRef ? { selectionsRef: _dropSelRef } : {};
+            const keepBodyRef = !event.text && _dropBodyRef ? { bodyRef: _dropBodyRef } : {};
+            return {
+              ...prevRest,
+              ...keepSelRef,
+              ...keepBodyRef,
+              turnId: event.turnId,
+              text: event.text,
+              attachments: event.attachments,
+              ...(event.selections?.length ? { selections: event.selections } : {}),
+              ...(webDebugCard ? { webDebugCard } : {}),
+              ...(raceResult ? { raceResult } : {}),
+              ...(xagentDispatch ? { xagentDispatch } : {}),
+              ...(sessionLinks?.length ? { sessionLinks } : {}),
+              ...(sessionLink ? { sessionLink } : {}),
+              sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
+            };
+          })()
         : {
             kind: 'user',
             id: echoId,

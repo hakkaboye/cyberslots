@@ -440,6 +440,12 @@ function deferMessagePayloadForPage(msg: UnifiedMessage): { next: UnifiedMessage
         nextContent = rest;
         changed = true;
       }
+      if (Array.isArray(nextContent.images) && nextContent.images.length > 0) {
+        bodyRefBytes += Buffer.byteLength(JSON.stringify(nextContent.images), 'utf8');
+        const { images: _dropImages, ...rest } = nextContent;
+        nextContent = rest;
+        changed = true;
+      }
       if (typeof nextContent.command === 'string' && nextContent.command.length > 1024) {
         const bytes = Buffer.byteLength(nextContent.command, 'utf8');
         nextContent = {

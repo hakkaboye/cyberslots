@@ -88,6 +88,7 @@ export interface MessageBodyPayload {
   findings?: ReviewFindings;
   workflow?: WorkflowRunView;
   monitor?: MonitorTaskView;
+  images?: string[];
   locations?: string[];
   previewImage?: string;
   raceResult?: RaceResultPayload;

@@ -65,7 +65,7 @@ export interface CheckoutTier1Snapshot {
 }
 
 export type GetCheckoutSnapshotResult =
-  | { kind: 'ok'; snapshot: CheckoutTier1Snapshot; fromCache: boolean }
+  | { kind: 'ok'; snapshot: CheckoutTier1Snapshot; fromCache: boolean; startedSeq: number }
   | { kind: 'non-git' }
   | { kind: 'error'; reason: string };
 
@@ -183,11 +183,23 @@ export class CheckoutGitSnapshotService {
   /** 严格单调递增的快照采样序列号（抗完成时间回写竞态与 Windows 15.6ms Date.now 粗粒度时钟）。 */
   private snapshotSeq = 0;
   private readonly checkoutEpochs = new Map<string, number>();
+  /** 每检出已下发/已失效的最高快照序列号（阻止旧在飞快照乱序覆盖更新的缓存或重填已被指纹判定作废的槽位）。 */
+  private readonly checkoutLatestSeq = new Map<string, number>();
 
   /** 分配一个新的快照屏障序列号（冷分类调用前捕获，保证仅可复用晚于本调用启动的快照物化）。 */
   nextSnapshotSeq(): number {
     this.snapshotSeq += 1;
     return this.snapshotSeq;
+  }
+
+  /** 零 spawn 同步窥探已缓存的检出 canonicalTop（供分类器在飞行前确定祖先 `.gitignore` 截停根）。 */
+  peekCanonicalTop(dir: string): string | undefined {
+    const dirKey = normalizeDirKey(dir);
+    const cached = this.identityCache.get(dirKey);
+    if (cached && cached.epoch === this.globalEpoch && Date.now() - cached.at < IDENTITY_TTL_MS) {
+      return cached.result.kind === 'git' ? cached.result.identity.canonicalTop : undefined;
+    }
+    return undefined;
   }
   private readonly repoToCheckouts = new Map<string, Set<string>>();
   private readonly checkoutToRepoLock = new Map<string, string>();
@@ -258,6 +270,7 @@ export class CheckoutGitSnapshotService {
 
   private bumpCheckoutEpoch(checkoutKey: string): void {
     this.checkoutEpochs.set(checkoutKey, (this.checkoutEpochs.get(checkoutKey) ?? 0) + 1);
+    this.checkoutLatestSeq.delete(checkoutKey);
     this.snapshotCache.delete(checkoutKey);
     this.snapshotInflight.delete(checkoutKey);
     this.fsIgnoredCache.delete(checkoutKey);
@@ -288,6 +301,7 @@ export class CheckoutGitSnapshotService {
     if (!targetKey) {
       this.globalEpoch += 1;
       this.checkoutEpochs.clear();
+      this.checkoutLatestSeq.clear();
       this.repoToCheckouts.clear();
       this.checkoutToRepoLock.clear();
       this.dirToCheckoutKey.clear();
@@ -456,7 +470,8 @@ export class CheckoutGitSnapshotService {
     const { checkoutKey } = identity;
 
     if (fresh) {
-      return this.materializeSnapshot(identity, opts?.knownHeadForProbe, true);
+      const freshSeq = this.nextSnapshotSeq();
+      return this.materializeSnapshot(identity, opts?.knownHeadForProbe, true, freshSeq);
     }
 
     const startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
@@ -481,9 +496,12 @@ export class CheckoutGitSnapshotService {
           (this.checkoutEpochs.get(checkoutKey) ?? 0) === startEpoch &&
           this.globalEpoch === startGlobal
         ) {
-          return { kind: 'ok', snapshot: cached.snapshot, fromCache: true };
+          return { kind: 'ok', snapshot: cached.snapshot, fromCache: true, startedSeq: cached.startedSeq };
         }
-        this.snapshotCache.delete(checkoutKey);
+        if (this.snapshotCache.get(checkoutKey) === cached) {
+          this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
+          this.snapshotCache.delete(checkoutKey);
+        }
       }
 
       const existing = this.snapshotInflight.get(checkoutKey);
@@ -497,12 +515,14 @@ export class CheckoutGitSnapshotService {
         return existing.promise;
       }
     } else {
+      this.checkoutLatestSeq.set(checkoutKey, this.nextSnapshotSeq());
       this.snapshotCache.delete(checkoutKey);
     }
 
     const flightStartedAt = Date.now();
     const flightStartedSeq = this.nextSnapshotSeq();
-    const run = this.materializeSnapshot(identity, opts?.knownHeadForProbe, false)
+    this.checkoutLatestSeq.set(checkoutKey, flightStartedSeq);
+    const run = this.materializeSnapshot(identity, opts?.knownHeadForProbe, false, flightStartedSeq)
       .then((res) => {
         if (
           res.kind === 'ok' &&
@@ -510,13 +530,20 @@ export class CheckoutGitSnapshotService {
           (this.checkoutEpochs.get(checkoutKey) ?? 0) === startEpoch &&
           this.globalEpoch === startGlobal
         ) {
-          this.snapshotCache.set(checkoutKey, {
-            at: Date.now(),
-            startedAt: flightStartedAt,
-            startedSeq: flightStartedSeq,
-            epoch: startEpoch,
-            snapshot: res.snapshot,
-          });
+          const latestSeq = this.checkoutLatestSeq.get(checkoutKey) ?? 0;
+          const prev = this.snapshotCache.get(checkoutKey);
+          if (
+            flightStartedSeq >= latestSeq &&
+            (!prev || prev.epoch !== startEpoch || flightStartedSeq >= prev.startedSeq)
+          ) {
+            this.snapshotCache.set(checkoutKey, {
+              at: Date.now(),
+              startedAt: flightStartedAt,
+              startedSeq: flightStartedSeq,
+              epoch: startEpoch,
+              snapshot: res.snapshot,
+            });
+          }
         }
         return res;
       })
@@ -538,6 +565,7 @@ export class CheckoutGitSnapshotService {
     identity: CheckoutIdentity,
     knownHeadForProbe: string | undefined,
     strictDoubleHeadProbe: boolean,
+    startedSeq: number,
   ): Promise<GetCheckoutSnapshotResult> {
     const { canonicalTop, checkoutKey } = identity;
     const caseInsensitivePromise = this.detectCaseInsensitive(canonicalTop, checkoutKey);
@@ -610,6 +638,7 @@ export class CheckoutGitSnapshotService {
     return {
       kind: 'ok',
       fromCache: false,
+      startedSeq,
       snapshot: {
         identity,
         head: stableHead,

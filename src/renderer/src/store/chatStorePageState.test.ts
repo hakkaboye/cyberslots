@@ -809,4 +809,91 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
     expect(pageFn).toHaveBeenCalledTimes(2);
     expect(useChatStore.getState().ui[sid]?.messages.map((m) => m.id)).toEqual(['m100', 'm101']);
   });
+
+  it('Round-3 P1 回归：DeferredMessageBodySlot 随新消息引用自动失效 __inline__ 缓存，且 tool_call 无损水合 body.images', async () => {
+    const sid = 's-r3-deferred-invalidation';
+    const bodyGet = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'txt-rev',
+        storeRev: 1,
+        body: { text: 'REVISION_ONE_TEXT' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'txt-rev',
+        storeRev: 2,
+        body: { text: 'REVISION_TWO_TEXT' },
+      })
+      .mockResolvedValueOnce({
+        sessionId: sid,
+        messageId: 'tc-img-def',
+        storeRev: 3,
+        body: { images: ['data:image/png;base64,AAAA'] },
+      });
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      sessionMessageBodyGet: bodyGet,
+    };
+
+    const rev1Msg: UnifiedMessage = {
+      id: 'txt-rev',
+      kind: 'text',
+      turnId: 1,
+      createdAt: 100,
+      streaming: false,
+      text: '',
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 40_000 },
+    };
+    const { root, host } = mountNode(createElement(MessageItem, { msg: rev1Msg, sessionId: sid }));
+    await act(async () => {
+      (host.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('REVISION_ONE_TEXT');
+
+    // 同 id、同 __inline__ 哨兵但新对象引用到达 → 必须失效旧缓存，重新展现展开入口并拉取 rev2 全文
+    const rev2Msg: UnifiedMessage = {
+      ...rev1Msg,
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 42_000 },
+    };
+    act(() => {
+      root.render(createElement(MessageItem, { msg: rev2Msg, sessionId: sid }));
+    });
+    expect(host.textContent).not.toContain('REVISION_ONE_TEXT');
+    const expandRev2 = host.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement | null;
+    expect(expandRev2).not.toBeNull();
+    await act(async () => {
+      expandRev2!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain('REVISION_TWO_TEXT');
+
+    // tool_call 延迟 body.images 水合
+    const deferredImgTool: UnifiedMessage = {
+      id: 'tc-img-def',
+      kind: 'tool_call',
+      turnId: 2,
+      createdAt: 200,
+      toolCallId: 'call-img-def',
+      toolName: 'screenshot',
+      toolKind: 'other',
+      title: 'Screenshot',
+      status: 'completed',
+      content: { text: 'shot ok' },
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 50_000 },
+    };
+    const { host: imgHost } = mountNode(createElement(MessageItem, { msg: deferredImgTool, sessionId: sid }));
+    const expandImg = imgHost.querySelector('button[data-deferred-body-expand]') as HTMLButtonElement | null;
+    expect(expandImg).not.toBeNull();
+    await act(async () => {
+      expandImg!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(bodyGet).toHaveBeenCalledWith(sid, 'tc-img-def');
+    expect(imgHost.querySelector('button[data-deferred-body-expand]')).toBeNull();
+  });
 });

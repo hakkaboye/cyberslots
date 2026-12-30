@@ -333,7 +333,7 @@ export function mergeToolContent(
         ? { ...prev, ...incoming, progress: prevProgressBase }
         : { ...prev, ...incoming },
     )!;
-    if (clearPrevOutcome) delete out.text;
+    stripStaleSidecarRefs(out, incoming, clearPrevOutcome, epochChanged);
     return prev && sameToolContent(prev, out) ? prev : out;
   }
   const prevProgress = prevProgressBase;
@@ -393,8 +393,32 @@ export function mergeToolContent(
     progress = progressSame ? prevProgress : candidate;
   }
   const out: ToolCallContent = { ...prev, ...incoming, progress };
-  if (clearPrevOutcome) delete out.text;
+  stripStaleSidecarRefs(out, incoming, clearPrevOutcome, epochChanged);
   return prev && sameToolContent(prev, out) ? prev : out;
+}
+
+/** 清理被新波次/拆卡重试或新内联字段覆盖后的陈旧外置侧车引用（防跨波次串台与跳过二次外置）。 */
+function stripStaleSidecarRefs(
+  out: ToolCallContent,
+  incoming: ToolCallContent,
+  clearPrevOutcome: boolean,
+  epochChanged: boolean,
+): void {
+  if (clearPrevOutcome) {
+    delete out.text;
+    delete out.textRef;
+  }
+  if (epochChanged) {
+    if (incoming.textRef === undefined) delete out.textRef;
+    if (incoming.diffRef === undefined) delete out.diffRef;
+    if (incoming.patchRef === undefined) delete out.patchRef;
+  }
+  if (incoming.text !== undefined && incoming.textRef === undefined) delete out.textRef;
+  if (incoming.diff !== undefined && incoming.diffRef === undefined) delete out.diffRef;
+  if (incoming.patch !== undefined && incoming.patchRef === undefined) delete out.patchRef;
+  if (incoming.input !== undefined && incoming.inputRef === undefined) delete out.inputRef;
+  if (incoming.taskPrompt !== undefined && incoming.taskPromptRef === undefined) delete out.taskPromptRef;
+  if (incoming.command !== undefined && incoming.commandRef === undefined) delete out.commandRef;
 }
 
 /** BYOK 排队状态行：文本前缀是适配器与折叠层共用的唯一标记（两种语言都覆盖）。 */

@@ -887,5 +887,49 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
       name: 'MessagePageError',
       code: 'COLD_READ_DEGRADED',
     });
+
+    // Round-3 P1 回归：tool_call.content.images 超大内联 base64 图在紧预算分页时自动降级为 bodyRef，≤maxBytes 且无损回读
+    const sidImg = 'sess-r3-tool-images';
+    const bigImg1 = `data:image/png;base64,${'I'.repeat(18_000)}`;
+    const bigImg2 = `data:image/png;base64,${'J'.repeat(18_000)}`;
+    const imgStore = new MessageStore(() => dir);
+    activeStores.push(imgStore);
+    imgStore.replaceAll(sidImg, [
+      {
+        id: 'tc-huge-imgs',
+        kind: 'tool_call',
+        turnId: 1,
+        createdAt: 10,
+        toolCallId: 'call-shot-1',
+        toolName: 'screenshot',
+        toolKind: 'other',
+        title: 'Screenshot',
+        status: 'completed',
+        content: {
+          text: 'captured',
+          images: [bigImg1, bigImg2],
+        },
+      },
+    ]);
+    await imgStore.whenIdle(sidImg);
+    await imgStore.snapshot(sidImg, { awaitFresh: true });
+    await imgStore.evict(sidImg);
+
+    const imgPage = await imgStore.getMessagePageAsync(sidImg, {
+      direction: 'anchor',
+      anchorId: 'tc-huge-imgs',
+      limit: 1,
+      maxBytes: tightCap,
+    });
+    const imgSerializedBytes = Buffer.byteLength(JSON.stringify(imgPage), 'utf8');
+    expect(imgSerializedBytes).toBeLessThanOrEqual(tightCap);
+    expect(imgPage.approxBytes).toBe(imgSerializedBytes);
+    expect(imgPage.omittedMessageIds).toContain('tc-huge-imgs');
+    const deferredTool = imgPage.messages[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(deferredTool.bodyRef?.kind).toBe('sidecar-blob');
+    expect(deferredTool.content?.images).toBeUndefined();
+
+    const fullImg = await imgStore.readMessageBodyAsync(sidImg, 'tc-huge-imgs');
+    expect(fullImg?.body.images).toEqual([bigImg1, bigImg2]);
   }, 60_000);
 });

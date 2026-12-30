@@ -369,4 +369,58 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     tempRepos.push(plainDir);
     expect(await checkoutGitSnapshotService.getCheckoutSnapshot(plainDir)).toEqual({ kind: 'non-git' });
   }, 60_000);
+
+  it('Round-3 P0/P1 回归：snapshotCache 单调 startedSeq + peekCanonicalTop 零 spawn + 嵌套 .gitignore/外部 git reset 不得污染 classifyResultCache', async () => {
+    const repoR3 = createTempGitRepo('cs-git-r3-');
+    const nestedDir = join(repoR3.repo, 'nested', 'deep');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedFile = join(nestedDir, 'target.txt');
+    const nestedIgnore = join(repoR3.repo, 'nested', '.gitignore');
+    writeFileSync(nestedFile, 'v1\n');
+    execFileSync('git', ['add', 'a.ts', 'nested/deep/target.txt'], { cwd: repoR3.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add nested target'], { cwd: repoR3.repo, stdio: 'ignore' });
+
+    checkoutGitSnapshotService.invalidate();
+    resetGitStatusCacheForTest();
+
+    // 1) startedSeq 严格单调递增，且热态 peekCanonicalTop 零 spawn 返回真实 canonicalTop
+    const snap1 = await checkoutGitSnapshotService.getCheckoutSnapshot(nestedDir);
+    expect(snap1.kind).toBe('ok');
+    resetGitTelemetry();
+    const peekedTop = checkoutGitSnapshotService.peekCanonicalTop(nestedDir);
+    expect(peekedTop).toBe(snap1.kind === 'ok' ? snap1.snapshot.identity.canonicalTop : '');
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBe(0);
+
+    const snap2 = await checkoutGitSnapshotService.getCheckoutSnapshot(repoR3.repo, { bypassSnapshotCache: true });
+    expect(snap2.kind).toBe('ok');
+    if (snap1.kind === 'ok' && snap2.kind === 'ok') {
+      expect(snap2.startedSeq).toBeGreaterThan(snap1.startedSeq);
+    }
+
+    // 2) 先将 nested/deep/target.txt 分类为 committed 并预热 classifyResultCache，
+    // 紧接着（不调 invalidate）在中间祖先目录写嵌套 .gitignore + 移除跟踪，下一次分类必须立即穿透缓存反映 ignored
+    const entries = [{ path: nestedFile, status: 'modified' as const, tracked: true }];
+    const clsCommitted = await classifySessionChangeGitStates(entries, [repoR3.repo], {
+      baselineGitHead: repoR3.baselineHead,
+      baselineGitRoot: repoR3.repo,
+    });
+    expect(clsCommitted.get(nestedFile)).toBe('committed');
+
+    // 未经 invalidate 的外部 git reset --hard HEAD~1（恢复文件为未跟踪），分类绝不可继续命中陈旧 committed
+    execFileSync('git', ['reset', '--soft', 'HEAD~1'], { cwd: repoR3.repo, stdio: 'ignore' });
+    const clsAfterReset = await classifySessionChangeGitStates(entries, [repoR3.repo], {
+      baselineGitHead: repoR3.baselineHead,
+      baselineGitRoot: repoR3.repo,
+    });
+    expect(clsAfterReset.get(nestedFile)).toBe('staged');
+
+    // 再切回未跟踪并写嵌套 .gitignore → 分类必须立即翻转为 ignored（祖先 .gitignore 指纹生效）
+    execFileSync('git', ['reset', 'HEAD', 'nested/deep/target.txt'], { cwd: repoR3.repo, stdio: 'ignore' });
+    writeFileSync(nestedIgnore, 'target.txt\n');
+    const clsIgnored = await classifySessionChangeGitStates(entries, [repoR3.repo], {
+      baselineGitHead: repoR3.baselineHead,
+      baselineGitRoot: repoR3.repo,
+    });
+    expect(clsIgnored.get(nestedFile)).toBe('ignored');
+  }, 60_000);
 });

@@ -302,6 +302,8 @@ export class MessageStore {
 
   /** 在途冷分页/冷索引/存在性读令牌：delete() 入口/出口显式标 abortedByDelete 并保留代数，防 unlinked fd / 缓存复活。 */
   private readonly coldReadTokens = new ColdReadTokenRegistry();
+  /** 仅标记已执行过 `delete()` 的待回收代数集合（活跃 rev===0 会话绝不因冷读结束而被抹回 stateGen=0）。 */
+  private readonly pendingGenPrune = new Set<string>();
 
   /** 已淘汰但写链仍在飞的会话：`state()` 命中即**复活**原对象（同一写链，
    *  天然串行）—— 杜绝「淘汰后立刻重载出第二个 state，两条链并发写同一
@@ -1357,6 +1359,7 @@ export class MessageStore {
       this.deleting.delete(sessionId);
       if (!this.states.has(sessionId) && !this.pendingEvict.has(sessionId) && !this.loadingStates.has(sessionId)) {
         this.revFloor.delete(sessionId);
+        this.pendingGenPrune.add(sessionId);
         this.pruneDeletedGenIfIdle(sessionId);
       }
     }
@@ -1364,7 +1367,9 @@ export class MessageStore {
 
   private pruneDeletedGenIfIdle(sessionId: string): void {
     if (
+      !this.pendingGenPrune.has(sessionId) ||
       this.coldReadTokens.has(sessionId) ||
+      this.activeTailReads.has(sessionId) ||
       this.deleting.has(sessionId) ||
       this.states.has(sessionId) ||
       this.pendingEvict.has(sessionId) ||
@@ -1373,6 +1378,7 @@ export class MessageStore {
     ) {
       return;
     }
+    this.pendingGenPrune.delete(sessionId);
     this.stateGen.delete(sessionId);
     this.deleteGen.delete(sessionId);
   }
@@ -1559,6 +1565,7 @@ export class MessageStore {
     const reviving = this.pendingEvict.get(sessionId);
     if (reviving) {
       this.pendingEvict.delete(sessionId);
+      this.pendingGenPrune.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
       this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1568,6 +1575,7 @@ export class MessageStore {
     }
     const st = this.load(sessionId);
     st.lastUsedAt = Date.now();
+    this.pendingGenPrune.delete(sessionId);
     this.states.set(sessionId, st);
     this.bumpStateGen(sessionId);
     this.evictCleanForBudget(sessionId);
@@ -1599,6 +1607,7 @@ export class MessageStore {
     const reviving = this.pendingEvict.get(sessionId);
     if (reviving) {
       this.pendingEvict.delete(sessionId);
+      this.pendingGenPrune.delete(sessionId);
       reviving.lastUsedAt = Date.now();
       this.states.set(sessionId, reviving);
       this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1623,6 +1632,7 @@ export class MessageStore {
         const racedPending = this.pendingEvict.get(sessionId);
         if (racedPending) {
           this.pendingEvict.delete(sessionId);
+          this.pendingGenPrune.delete(sessionId);
           racedPending.lastUsedAt = Date.now();
           this.states.set(sessionId, racedPending);
           this.statsWin.evictionRevivalsSinceStats += 1;
@@ -1636,6 +1646,7 @@ export class MessageStore {
         }
         const loaded = this.stateFromRecovery(sessionId, rec, rec.snapMtimeMs);
         loaded.lastUsedAt = Date.now();
+        this.pendingGenPrune.delete(sessionId);
         this.states.set(sessionId, loaded);
         this.bumpStateGen(sessionId);
         this.evictCleanForBudget(sessionId);

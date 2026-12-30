@@ -10,7 +10,7 @@ import { Circle, CircleCheck, ListTodo } from 'lucide-react';
 import { isSidecarBlobRef, type PlanEntry } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useSessionPageStore } from '../store/chatStorePageState';
-import { selectPlanCurrentTurnId, selectVisiblePlan } from '../store/chatStorePlanVisibility';
+import { selectPlanCurrentTurnId, selectVisiblePlan, syncPlanVisibilityMap } from '../store/chatStorePlanVisibility';
 import { useRailExpanded } from '../hooks/useRailExpanded';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
@@ -30,40 +30,68 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   const historyLatestPlan = useSessionPageStore((s) => s.historyIndexes[sessionId]?.latestPlan);
   const { open, toggle } = useRailExpanded({ sessionId, railId: 'plan' });
 
-  const deferredPlanId =
-    plan && plan.entries.length === 0 && isSidecarBlobRef(plan.bodyRef) ? plan.id : undefined;
+  const deferredPlan =
+    plan && plan.entries.length === 0 && isSidecarBlobRef(plan.bodyRef) ? plan : undefined;
   const indexEntries =
-    deferredPlanId && historyLatestPlan?.id === deferredPlanId && historyLatestPlan.entries.length > 0
+    deferredPlan && historyLatestPlan?.id === deferredPlan.id && historyLatestPlan.entries.length > 0
       ? historyLatestPlan.entries
       : undefined;
-  const [hydrated, setHydrated] = useState<{ key: string; entries: PlanEntry[] } | null>(null);
-  const hydrateKey = deferredPlanId ? `${sessionId}\0${deferredPlanId}` : '';
+  const [hydrated, setHydrated] = useState<{ planRef: typeof plan; entries: PlanEntry[] } | null>(null);
 
   useEffect(() => {
-    if (!deferredPlanId || indexEntries) return;
+    if (!deferredPlan) return;
+    const commitEntries = (entries: PlanEntry[]): void => {
+      // 将权威 plan 条目写回 chatStore 并同步 planVisibilityBySession，
+      // 保证 FullTopRails (`selectHasVisiblePlan`) 与 PlanWidget 对已完成空态严格同源，且同 id 新版本自动重水合。
+      useChatStore.setState((s) => {
+        const ui = s.ui[sessionId];
+        if (!ui) return s;
+        const idx = ui.messages.indexOf(deferredPlan);
+        if (idx < 0) return s;
+        const merged = { ...deferredPlan, entries, bodyRef: undefined };
+        const nextMessages = ui.messages.map((m, i) => (i === idx ? merged : m));
+        const nextPlanVisibility = syncPlanVisibilityMap(
+          s.planVisibilityBySession,
+          sessionId,
+          ui.messages,
+          nextMessages,
+        );
+        return {
+          ui: { ...s.ui, [sessionId]: { ...ui, messages: nextMessages } },
+          ...(nextPlanVisibility !== s.planVisibilityBySession
+            ? { planVisibilityBySession: nextPlanVisibility }
+            : {}),
+        };
+      });
+      setHydrated({ planRef: deferredPlan, entries });
+    };
+
+    if (indexEntries) {
+      commitEntries(indexEntries);
+      return;
+    }
     const fetchFn = window.cyberslots?.sessionMessageBodyGet;
     if (typeof fetchFn !== 'function') return;
     let alive = true;
-    const targetKey = hydrateKey;
-    void fetchFn(sessionId, deferredPlanId)
+    void fetchFn(sessionId, deferredPlan.id)
       .then((res) => {
         if (!alive) return;
         if (res?.body.planEntries && res.body.planEntries.length > 0) {
-          setHydrated({ key: targetKey, entries: res.body.planEntries });
+          commitEntries(res.body.planEntries);
         }
       })
       .catch(() => undefined);
     return () => {
       alive = false;
     };
-  }, [deferredPlanId, hydrateKey, indexEntries, sessionId]);
+  }, [deferredPlan, indexEntries, sessionId]);
 
   if (!plan) return null;
   const effectiveEntries =
     plan.entries.length > 0
       ? plan.entries
-      : indexEntries ?? (hydrated?.key === hydrateKey ? hydrated.entries : []);
-  if (effectiveEntries.length === 0 && !deferredPlanId) return null;
+      : indexEntries ?? (hydrated?.planRef === plan ? hydrated.entries : []);
+  if (effectiveEntries.length === 0 && !deferredPlan) return null;
   const effectivePlan = effectiveEntries === plan.entries ? plan : { ...plan, entries: effectiveEntries };
   const done = effectiveEntries.filter((e) => e.status === 'completed').length;
   if (effectiveEntries.length > 0 && done === effectiveEntries.length && (!running || effectivePlan.turnId < currentTurnId)) {

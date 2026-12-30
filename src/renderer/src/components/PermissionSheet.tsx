@@ -228,7 +228,11 @@ function PermissionSheet({
   const deferredBodyRef = rawCurrent && isSidecarBlobRef(rawCurrent.bodyRef) ? rawCurrent.bodyRef : undefined;
   const hydrateKey =
     rawCurrent && deferredBodyRef ? `${sessionId}\0${rawCurrent.id}\0${deferredBodyRef.ref}` : '';
-  const [hydratedDecision, setHydratedDecision] = useState<{ key: string; body: MessageBodyPayload } | null>(null);
+  const [hydratedDecision, setHydratedDecision] = useState<{
+    key: string;
+    msgRef: Decision;
+    body: MessageBodyPayload;
+  } | null>(null);
   const [hydrateError, setHydrateError] = useState<string | null>(null);
   const [hydrateAttempt, setHydrateAttempt] = useState(0);
 
@@ -244,15 +248,56 @@ function PermissionSheet({
     }
     let alive = true;
     const targetKey = hydrateKey;
+    const targetMsg = rawCurrent;
     setHydrateError(null);
-    void fetchFn(sessionId, rawCurrent.id)
+    void fetchFn(sessionId, targetMsg.id)
       .then((res) => {
         if (!alive) return;
         if (!res?.body || typeof res.body !== 'object') {
           setHydrateError(targetKey);
           return;
         }
-        setHydratedDecision({ key: targetKey, body: res.body });
+        const body = res.body;
+        const merged: Decision =
+          targetMsg.kind === 'ask_user'
+            ? {
+                ...targetMsg,
+                ...(body.text !== undefined ? { body: body.text } : {}),
+                ...(body.question !== undefined ? { question: body.question } : {}),
+                ...(body.options ? { options: body.options } : {}),
+                bodyRef: undefined,
+              }
+            : {
+                ...targetMsg,
+                ...(body.text !== undefined ? { body: body.text } : {}),
+                ...(body.previewImage && targetMsg.browserAction
+                  ? { browserAction: { ...targetMsg.browserAction, previewImage: body.previewImage } }
+                  : {}),
+                ...(body.previewImage && targetMsg.computerAction
+                  ? { computerAction: { ...targetMsg.computerAction, previewImage: body.previewImage } }
+                  : {}),
+                bodyRef: undefined,
+              };
+        // 将权威水合后的待答消息写回 chatStore（仅当槽位仍为同一旧引用时替换，绝不覆盖后续更新），
+        // 保证快捷键数字审批（shortcuts.ts）与卡片按钮读取同一份就绪态。
+        useChatStore.setState((s) => {
+          const ui = s.ui[sessionId];
+          if (!ui) return s;
+          const idx = ui.messages.indexOf(targetMsg);
+          if (idx < 0 && ui.pendingRequest !== targetMsg) return s;
+          const nextMsgs = idx >= 0 ? ui.messages.map((m, i) => (i === idx ? merged : m)) : ui.messages;
+          return {
+            ui: {
+              ...s.ui,
+              [sessionId]: {
+                ...ui,
+                messages: nextMsgs,
+                ...(ui.pendingRequest === targetMsg ? { pendingRequest: merged } : {}),
+              },
+            },
+          };
+        });
+        setHydratedDecision({ key: targetKey, msgRef: targetMsg, body });
       })
       .catch(() => {
         if (!alive) return;
@@ -263,10 +308,16 @@ function PermissionSheet({
     };
   }, [deferredBodyRef, hydrateAttempt, hydrateKey, rawCurrent, sessionId]);
 
-  const currentNeedsHydration = Boolean(rawCurrent && deferredBodyRef && hydratedDecision?.key !== hydrateKey);
+  const currentNeedsHydration = Boolean(
+    rawCurrent &&
+      deferredBodyRef &&
+      (hydratedDecision?.key !== hydrateKey || hydratedDecision.msgRef !== rawCurrent),
+  );
   const current: Decision | null = useMemo(() => {
     if (!rawCurrent) return null;
-    if (!deferredBodyRef || hydratedDecision?.key !== hydrateKey) return rawCurrent;
+    if (!deferredBodyRef || hydratedDecision?.key !== hydrateKey || hydratedDecision.msgRef !== rawCurrent) {
+      return rawCurrent;
+    }
     const body = hydratedDecision.body;
     if (rawCurrent.kind === 'ask_user') {
       return {

@@ -806,10 +806,23 @@ const CLASSIFY_RESULT_MAX_ENTRIES = 32;
 const CLASSIFY_RESULT_MAX_BYTES = 2 * 1024 * 1024;
 const CLASSIFY_CACHE_MAX_FILES = 200;
 const MAX_SMALL_GIT_META_BYTES = 4096;
-const classifyInflight = new Map<string, { epoch: string; promise: Promise<ClassifyRunOutput> }>();
+interface PreFlightFsFingerprints {
+  readonly entryFp: string;
+  readonly ignoreFp: string;
+  readonly ignoreDirs: readonly string[];
+}
+
+interface ClassifyFlightOutput {
+  readonly resolved: ClassifyRunOutput;
+  readonly preFp: PreFlightFsFingerprints | null;
+  readonly preFpDoneSeq: number;
+}
+
+const classifyInflight = new Map<string, { epoch: string; promise: Promise<ClassifyFlightOutput> }>();
 interface ClassifyCachedEntry {
   epoch: string;
   at: number;
+  startedSeq: number;
   repoTops: readonly string[];
   fsFingerprint: string;
   result: ClassifySessionChangesDetailedResult;
@@ -825,8 +838,14 @@ function compositeEpochForRoots(roots: readonly string[]): string {
   return keys.map((k) => `${k}=${checkoutGitSnapshotService.epochOf(k)}`).join('|');
 }
 
+interface RepoSnapshotAuditMeta {
+  readonly metaSig: string | null;
+  readonly startedSeq: number;
+}
+
 interface ClassifyRunOutput extends ClassifySessionChangesDetailedResult {
   readonly repoTops: readonly string[];
+  readonly repoSnapMeta: ReadonlyMap<string, RepoSnapshotAuditMeta>;
 }
 
 async function resolveGitDirs(repoTop: string): Promise<{ gitDir: string; commonDir: string } | null> {
@@ -870,18 +889,25 @@ function collectAncestorDirsUpToTops(
       cur = parent;
     }
   }
-  return out;
+  return out.sort();
 }
 
-/** 轻量异步条目文件 + 祖先 `.gitignore` 指纹（供分类飞行前后比对，杜绝飞行中并发编辑污染 `classifyResultCache`）。 */
-async function computeEntriesStatFingerprint(
+/** 轻量异步条目文件 + 祖先 `.gitignore` 指纹（须在启动 git 采样之前完成，封闭并发编辑污染 `classifyResultCache` 窗口）。 */
+async function computePreFlightFsFingerprints(
   entries: readonly SessionChangeGitInput[],
-): Promise<string | null> {
+  stopRoots: readonly string[],
+): Promise<PreFlightFsFingerprints | null> {
   if (entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
-  const parts = await Promise.all(
-    entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`),
-  );
-  return parts.join('\n');
+  const ignoreDirs = collectAncestorDirsUpToTops(entries, stopRoots);
+  const [entryParts, ignoreParts] = await Promise.all([
+    Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
+    Promise.all(ignoreDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+  ]);
+  return {
+    entryFp: entryParts.join('\n'),
+    ignoreFp: ignoreParts.join('\n'),
+    ignoreDirs,
+  };
 }
 
 /**
@@ -891,8 +917,15 @@ async function computeEntriesStatFingerprint(
 async function computeClassifyFsFingerprint(
   repoTops: readonly string[],
   entries: readonly SessionChangeGitInput[],
-): Promise<{ fullFp: string; entryFp: string } | null> {
+): Promise<{
+  fullFp: string;
+  entryFp: string;
+  ignoreFp: string;
+  ignoreDirs: readonly string[];
+  repoMetaSigs: ReadonlyMap<string, string>;
+} | null> {
   if (repoTops.length === 0 || entries.length > CLASSIFY_CACHE_MAX_FILES) return null;
+  const repoMetaSigs = new Map<string, string>();
   const repoParts = await Promise.all(
     repoTops.map(async (top): Promise<string | null> => {
       const dirs = await resolveGitDirs(top);
@@ -903,20 +936,25 @@ async function computeClassifyFsFingerprint(
         commonDir: dirs.commonDir,
       });
       if (!fp) return null;
+      repoMetaSigs.set(top, fp.metaSig);
       return `R:${top}|${fp.metaSig}`;
     }),
   );
   if (repoParts.some((p) => p === null)) return null;
 
-  const ancestorDirs = collectAncestorDirsUpToTops(entries, repoTops);
+  const ignoreDirs = collectAncestorDirsUpToTops(entries, repoTops);
   const [entryParts, ignoreParts] = await Promise.all([
     Promise.all(entries.map(async (e) => `E:${e.path}|${await statToken(e.path, false)}`)),
-    Promise.all(ancestorDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
+    Promise.all(ignoreDirs.map(async (d) => `IG:${d}|${await statToken(join(d, '.gitignore'), false)}`)),
   ]);
   const entryFp = entryParts.join('\n');
+  const ignoreFp = ignoreParts.join('\n');
   return {
     fullFp: [...(repoParts as string[]), ...entryParts, ...ignoreParts].join('\n'),
     entryFp,
+    ignoreFp,
+    ignoreDirs,
+    repoMetaSigs,
   };
 }
 
@@ -1023,55 +1061,89 @@ export async function classifySessionChangeGitStatesDetailed(
         if (currentFp !== null && currentFp.fullFp === cached.fsFingerprint) {
           return { states: new Map(cached.result.states), checkFailed: cached.result.checkFailed };
         }
-        classifyResultCache.delete(key);
+        if (classifyResultCache.get(key) === cached) classifyResultCache.delete(key);
         // 工作树文件 mtime 或 .gitignore 已变：必须穿透 2s snapshotCache 重新采样 porcelain，严禁拿旧干净快照把脏文件误标 committed。
         forceSnapshotFresh = true;
       }
-      const existing = classifyInflight.get(key);
-      if (existing && existing.epoch === startEpoch) {
-        const shared = await existing.promise;
-        if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
-          retries += 1;
-          continue;
+      if (!forceSnapshotFresh) {
+        const existing = classifyInflight.get(key);
+        if (existing && existing.epoch === startEpoch) {
+          const shared = await existing.promise;
+          if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
+            retries += 1;
+            continue;
+          }
+          return { states: new Map(shared.resolved.states), checkFailed: shared.resolved.checkFailed };
         }
-        return { states: new Map(shared.states), checkFailed: shared.checkFailed };
       }
     } else {
       classifyResultCache.delete(key);
     }
 
-    // 飞行前先拍条目文件 stat 指纹：若 git status 采样期间磁盘文件发生编辑，
-    // 飞行后 postFp.entryFp !== preEntryFp，跳过回写缓存，杜绝把 `DIRTY_STAT -> committed` 锁进 2s 缓存。
-    const preEntryFpPromise = computeEntriesStatFingerprint(trackable);
-
-    // classifyResultCache 未命中时（首次分类 / 超 200 条 / 基线变更），绝不信任调用前已启动的干净工作树快照，
-    // 通过严格单调序列号 minSnapshotSeq 与同批并发的 fsService/gitShipProbe 共享新物化（O(1) 子进程）。
-    const effectiveOpts: ClassifySessionChangesOptions = {
-      ...opts,
-      ...(forceSnapshotFresh ? { snapshotFresh: true } : {}),
-      ...(!forceSnapshotFresh && opts?.minSnapshotSeq === undefined
-        ? { minSnapshotSeq: callStartedSeq }
-        : {}),
-    };
-    const run = runClassifySessionChangeGitStates(trackable, roots, effectiveOpts).finally(() => {
-      if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
+    // 同步挂入 classifyInflight 保持同 key 并发 N=4 严格单飞，但在内部**先完成** preFp（条目 stat + 祖先 .gitignore）
+    // 并拍下严格单调序列号 preFpDoneSeq，再启动 git 采样；写回缓存前双向校验：
+    //  1) 每个检出快照启动序号 snapMeta.startedSeq > preFpDoneSeq（保证 preFp 严格先于 git status）；
+    //  2) postFp 与 preFp 的 entryFp、ignoreDirs、ignoreFp 及每个检出 snapMeta.metaSig 全部一致（封闭写盘 / .gitignore / 外部 git reset 竞态）。
+    const effectiveForceSnapshotFresh = forceSnapshotFresh;
+    const runPromise = (async (): Promise<ClassifyFlightOutput> => {
+      const preStopRoots = roots.map(
+        (r) => checkoutGitSnapshotService.peekCanonicalTop(r) ?? canonicalWorkspaceRoot(r),
+      );
+      const preFp = await computePreFlightFsFingerprints(trackable, preStopRoots);
+      const preFpDoneSeq = checkoutGitSnapshotService.nextSnapshotSeq();
+      const effectiveOpts: ClassifySessionChangesOptions = {
+        ...opts,
+        ...(effectiveForceSnapshotFresh ? { snapshotFresh: true } : {}),
+        ...(!effectiveForceSnapshotFresh && opts?.minSnapshotSeq === undefined
+          ? { minSnapshotSeq: callStartedSeq }
+          : {}),
+      };
+      const resolved = await runClassifySessionChangeGitStates(trackable, roots, effectiveOpts);
+      return { resolved, preFp, preFpDoneSeq };
+    })().finally(() => {
+      if (classifyInflight.get(key)?.promise === runPromise) classifyInflight.delete(key);
     });
-    classifyInflight.set(key, { epoch: startEpoch, promise: run });
-    const [resolved, preEntryFp] = await Promise.all([run, preEntryFpPromise]);
+    classifyInflight.set(key, { epoch: startEpoch, promise: runPromise });
+    const { resolved, preFp, preFpDoneSeq } = await runPromise;
     if (compositeEpochForRoots(roots) !== startEpoch && retries < 1) {
       retries += 1;
       continue;
     }
-    if (!resolved.checkFailed && preEntryFp !== null && compositeEpochForRoots(roots) === startEpoch) {
+    if (!resolved.checkFailed && preFp !== null && compositeEpochForRoots(roots) === startEpoch) {
       const postFp = await computeClassifyFsFingerprint(resolved.repoTops, trackable);
-      if (postFp !== null && postFp.entryFp === preEntryFp) {
-        classifyResultCache.set(key, {
-          epoch: startEpoch,
-          at: Date.now(),
-          repoTops: resolved.repoTops,
-          fsFingerprint: postFp.fullFp,
-          result: { states: new Map(resolved.states), checkFailed: false },
+      const ignoreDirsMatch =
+        postFp !== null &&
+        preFp.ignoreDirs.length === postFp.ignoreDirs.length &&
+        preFp.ignoreDirs.every((d, idx) => d === postFp.ignoreDirs[idx]);
+      const snapsConsistent =
+        postFp !== null &&
+        resolved.repoTops.every((top) => {
+          const snapMeta = resolved.repoSnapMeta.get(top);
+          return (
+            snapMeta !== undefined &&
+            snapMeta.startedSeq > preFpDoneSeq &&
+            snapMeta.metaSig !== null &&
+            postFp.repoMetaSigs.get(top) === snapMeta.metaSig
+          );
         });
+      if (
+        postFp !== null &&
+        postFp.entryFp === preFp.entryFp &&
+        ignoreDirsMatch &&
+        postFp.ignoreFp === preFp.ignoreFp &&
+        snapsConsistent
+      ) {
+        const prevCached = classifyResultCache.get(key);
+        if (!prevCached || prevCached.epoch !== startEpoch || preFpDoneSeq >= prevCached.startedSeq) {
+          classifyResultCache.set(key, {
+            epoch: startEpoch,
+            at: Date.now(),
+            startedSeq: preFpDoneSeq,
+            repoTops: resolved.repoTops,
+            fsFingerprint: postFp.fullFp,
+            result: { states: new Map(resolved.states), checkFailed: false },
+          });
+        }
       }
     }
     return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
@@ -1214,6 +1286,7 @@ async function runClassifySessionChangeGitStates(
   }
 
   // 3. 逐仓库分类。
+  const repoSnapMeta = new Map<string, RepoSnapshotAuditMeta>();
   await Promise.all(
     [...byRepo.entries()].map(async ([repoKey, bucket]) => {
       const { rawTop, canonicalTop, repoLockKey, checkoutKey, folderPairs } = bucket;
@@ -1248,6 +1321,7 @@ async function runClassifySessionChangeGitStates(
         return;
       }
       const { snapshot } = snapRes;
+      repoSnapMeta.set(canonicalTop, { metaSig: snapshot.metaSig, startedSeq: snapRes.startedSeq });
       const caseInsensitive = snapshot.caseInsensitive;
       const headSha = snapshot.head.kind === 'sha' ? snapshot.head.sha : null;
       const repoStatusOut = snapshot.porcelainUnormal;
@@ -1470,5 +1544,5 @@ async function runClassifySessionChangeGitStates(
   );
 
   const repoTops = [...byRepo.values()].map((b) => b.canonicalTop).sort();
-  return { states: result, checkFailed, repoTops };
+  return { states: result, checkFailed, repoTops, repoSnapMeta };
 }

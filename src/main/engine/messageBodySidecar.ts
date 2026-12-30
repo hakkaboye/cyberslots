@@ -572,6 +572,7 @@ export async function resolveMessageBodyAsync(
       if (c.findings) body.findings = c.findings;
       if (c.workflow) body.workflow = c.workflow;
       if (c.monitor) body.monitor = c.monitor;
+      if (Array.isArray(c.images) && c.images.length > 0) body.images = c.images;
     }
     if (msg.locations && msg.locations.length > 0) body.locations = msg.locations;
     return { sessionId, storeRev, messageId, kind: msg.kind, body };

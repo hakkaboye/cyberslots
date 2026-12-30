@@ -122,6 +122,7 @@ function MessageItem({
             <DeferredMessageBodySlot
               sessionId={sessionId}
               messageId={msg.id}
+              msgRef={msg}
               bodyRef={msg.bodyRef}
               preview={<RaceResultDivider msg={msg} />}
             >
@@ -177,7 +178,7 @@ function MessageItem({
     case 'text': {
       if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
         return (
-          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
+          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} msgRef={msg} bodyRef={msg.bodyRef}>
             {(body) => {
               const fullText = body.text ?? msg.text;
               const hydratedMsg = { ...msg, text: fullText, bodyRef: undefined };
@@ -223,7 +224,7 @@ function MessageItem({
     case 'thinking':
       if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
         return (
-          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
+          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} msgRef={msg} bodyRef={msg.bodyRef}>
             {(body) => (
               <ThinkingBlock
                 scopeKey={sessionId}
@@ -254,6 +255,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={<ToolCallItem msg={msg} sessionId={sessionId} />}
           >
@@ -269,6 +271,7 @@ function MessageItem({
                   body.findings ||
                   body.workflow ||
                   body.monitor ||
+                  body.images?.length ||
                   body.transcript ||
                   body.events ||
                   body.tail,
@@ -287,6 +290,7 @@ function MessageItem({
                       ...(body.findings ? { findings: body.findings } : {}),
                       ...(body.workflow ? { workflow: body.workflow } : {}),
                       ...(body.monitor ? { monitor: body.monitor } : {}),
+                      ...(body.images?.length ? { images: body.images } : {}),
                       ...(body.transcript || body.events || body.tail
                         ? {
                             progress: {
@@ -324,6 +328,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={msg.entries.length > 0 ? <TodoCard entries={msg.entries} /> : undefined}
           >
@@ -339,6 +344,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={<DecisionRecord msg={msg} />}
           >
@@ -368,6 +374,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={<QuestionRecord msg={msg} />}
           >
@@ -393,6 +400,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={<ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />}
           >
@@ -431,6 +439,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={msg.text ? <RaceResultDivider msg={msg} /> : undefined}
           >
@@ -455,6 +464,7 @@ function MessageItem({
           <DeferredMessageBodySlot
             sessionId={sessionId}
             messageId={msg.id}
+            msgRef={msg}
             bodyRef={msg.bodyRef}
             preview={<SystemMessageItem msg={msg} sessionId={sessionId} />}
           >
@@ -513,29 +523,32 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
 function DeferredMessageBodySlot({
   sessionId,
   messageId,
+  msgRef,
   bodyRef,
   preview,
   children,
 }: {
   sessionId: string;
   messageId: string;
+  msgRef: UnifiedMessage;
   bodyRef: SidecarBlobRef;
   preview?: ReactNode;
   children: (body: MessageBodyPayload) => ReactNode;
 }): JSX.Element {
   const t = useT();
   const scopeKey = `${sessionId}\0${messageId}\0${bodyRef.ref}`;
-  const [loaded, setLoaded] = useState<{ scopeKey: string; body: MessageBodyPayload } | null>(null);
+  // 绑定具体消息对象引用（msgRef）：同 id 的新修订页即使复用哨兵 `__inline__` 也会产生新引用，自动失效旧水合缓存。
+  const [loaded, setLoaded] = useState<{ scopeKey: string; msgRef: UnifiedMessage; body: MessageBodyPayload } | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
-  const activeScopeRef = useRef(scopeKey);
-  activeScopeRef.current = scopeKey;
+  const activeRef = useRef<{ scopeKey: string; msgRef: UnifiedMessage } | null>({ scopeKey, msgRef });
+  activeRef.current = { scopeKey, msgRef };
   useEffect(() => {
     return () => {
-      activeScopeRef.current = '';
+      activeRef.current = null;
     };
   }, []);
 
-  if (loaded && loaded.scopeKey === scopeKey) {
+  if (loaded && loaded.scopeKey === scopeKey && loaded.msgRef === msgRef) {
     return <>{children(loaded.body)}</>;
   }
 
@@ -547,19 +560,20 @@ function DeferredMessageBodySlot({
       return;
     }
     const targetScope = scopeKey;
+    const targetMsg = msgRef;
     setStatus('loading');
     void fetchFn(sessionId, messageId)
       .then((res) => {
-        if (activeScopeRef.current !== targetScope) return;
+        if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
         if (!res?.body || typeof res.body !== 'object') {
           setStatus('error');
           return;
         }
-        setLoaded({ scopeKey: targetScope, body: res.body });
+        setLoaded({ scopeKey: targetScope, msgRef: targetMsg, body: res.body });
         setStatus('idle');
       })
       .catch(() => {
-        if (activeScopeRef.current !== targetScope) return;
+        if (activeRef.current?.scopeKey !== targetScope || activeRef.current?.msgRef !== targetMsg) return;
         setStatus('error');
       });
   };
