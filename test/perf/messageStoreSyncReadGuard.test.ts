@@ -29,8 +29,12 @@ vi.mock('../../src/main/log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import type { UnifiedMessage } from '@shared/types';
+import { join } from 'node:path';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { MessageStore } from '../../src/main/engine/messageStore';
+import { SessionUsageLedgerCoordinator } from '../../src/main/engine/session/sessionUsageLedgerCoordinator';
+import { SessionUsageRuntimeCoordinator } from '../../src/main/engine/session/sessionUsageRuntimeCoordinator';
+import { SessionUsageAsyncCoordinator } from '../../src/main/engine/session/sessionUsageCostAsync';
 import { makePerfTempDir } from './helpers';
 
 const tempDirs: string[] = [];
@@ -133,5 +137,130 @@ describe('messageStoreSyncReadGuard · 热路径零同步冷读门禁', () => {
     expect(desktopMsgs.length).toBe(120);
     expect(getSpy2).not.toHaveBeenCalled();
     expect(fsTelemetry.readFileSyncCalls).toBe(0);
+  }, 60_000);
+
+  it('Phase 1B: sessionUsageCostAsync / sessionTurnUsageCostsAsync / usageStatsAsync 全程零同步 readFileSync 且不污染常驻集', async () => {
+    const coldId = 'cold-usage-async';
+    const dir = await seedColdSession(coldId, 40);
+    const reader = new MessageStore(() => dir);
+    activeStores.push(reader);
+    expect(reader.isResident(coldId)).toBe(false);
+
+    const meta: SessionMeta = {
+      id: coldId,
+      title: 'Cold Usage Session',
+      engine: 'claude',
+      modelId: 'claude-sonnet-4-5',
+      cwd: dir,
+      status: 'closed',
+      permissionMode: 'default',
+      createdAt: 100,
+      updatedAt: 50_000,
+    };
+    const sessions = new Map([[coldId, { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 }]]);
+    const emptyLedger = { entries: () => [], append: () => undefined, removeTurns: () => undefined };
+    const settings = { get: () => ({ cnyRate: 7.2, usageGrouping: { enabled: false }, notifications: { enabled: false, onTaskComplete: false, onApproval: false, onError: false } }) };
+
+    const ledgerCoord = new SessionUsageLedgerCoordinator({
+      sessions,
+      messageStore: reader,
+      settings,
+      userDataDir: dir,
+      usageLedger: emptyLedger,
+      usageRollbackLedger: emptyLedger,
+      usageCheckpointLedger: emptyLedger,
+      directUsage: { entries: () => [] },
+      messagesFile: (sid) => join(dir, `${sid}.json`),
+      diskMtimeMs: () => 0,
+      tagsUsageRepairedOnWrite: () => false,
+      usageRows: (...args) => ledgerCoord.usageRows(...args),
+    });
+
+    const runtimeCoord = new SessionUsageRuntimeCoordinator({
+      sessions,
+      settings,
+      usageRollbackLedger: emptyLedger,
+      usageCheckpointLedger: emptyLedger,
+      usageLedger: emptyLedger,
+      resolveModelContextWindow: async () => undefined,
+      turnOpen: new Set(),
+      turnOutputDuration: new Map(),
+      turnIdBase: new Map(),
+      maxSessionTurnId: new Map(),
+      bgFlushTs: new Map(),
+      deferredCompletion: new Set(),
+      deferredRealizeTimers: new Map(),
+      lastUsageSnapshot: new Map(),
+      usageSeedCache: new Map(),
+      inFlightTurn: new Map(),
+      policyOf: () => ({
+        ephemeral: false,
+        remoteVisible: true,
+        usageRollupExcluded: false,
+        suppressSidebar: false,
+        suppressUnread: false,
+      }),
+      messageRevisionStamp: () => undefined,
+      getMessages: (sid) => reader.get(sid),
+      knownContextWindowFor: () => undefined,
+      persistMetas: () => undefined,
+      forward: () => undefined,
+      raceRoleSessionsOf: () => [],
+      usageRows: (...args) => ledgerCoord.usageRows(...args),
+      repairLedgerRows: (_sid, _eng, rows) => rows as never,
+      authoritativeRowsFor: () => [],
+      notifyTaskComplete: () => undefined,
+      flushBackgroundUsage: () => undefined,
+      tagsUsageRepairedOnWrite: () => false,
+      ownUsageCost: (sid) => runtimeCoord.ownUsageCost(sid),
+    });
+
+    const asyncCoord = new SessionUsageAsyncCoordinator({
+      sessions,
+      settings,
+      messageStore: reader,
+      usageLedgerCoordinator: ledgerCoord,
+      usageLedger: emptyLedger,
+      usageRollbackLedger: emptyLedger,
+      usageCheckpointLedger: emptyLedger,
+      directUsage: { entries: () => [] },
+      messagesFile: (sid) => join(dir, `${sid}.json`),
+      policyOf: () => ({
+        ephemeral: false,
+        remoteVisible: true,
+        usageRollupExcluded: false,
+        suppressSidebar: false,
+        suppressUnread: false,
+      }),
+      raceRoleSessionsOf: () => [],
+      tagsUsageRepairedOnWrite: () => false,
+      turnUsageCosts: (sid, turns) => runtimeCoord.turnUsageCosts(sid, turns),
+    });
+
+    const getSpy = vi.spyOn(reader, 'get');
+    fsTelemetry.readFileSyncCalls = 0;
+
+    const cost = await asyncCoord.sessionUsageCostAsync(coldId);
+    expect(cost.costUsd).toBeGreaterThan(0);
+    expect(cost.byModel.length).toBeGreaterThan(0);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(fsTelemetry.readFileSyncCalls).toBe(0);
+    expect(reader.isResident(coldId)).toBe(false);
+
+    const turnCosts = await asyncCoord.sessionTurnUsageCostsAsync(coldId, new Set(['te-1', 'te-40']));
+    expect(turnCosts).toHaveLength(2);
+    expect(turnCosts.every((t) => t.cost > 0)).toBe(true);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(fsTelemetry.readFileSyncCalls).toBe(0);
+    expect(reader.isResident(coldId)).toBe(false);
+
+    const stats = await asyncCoord.usageStatsAsync({ startTs: 0, endTs: 100_000 });
+    expect(stats.totals.requests).toBe(40);
+    expect(stats.totals.inputTokens).toBe(40_000);
+    expect(getSpy).not.toHaveBeenCalled();
+    expect(fsTelemetry.readFileSyncCalls).toBe(0);
+    expect(reader.isResident(coldId)).toBe(false);
+
+    ledgerCoord.disposeTimers();
   }, 60_000);
 });

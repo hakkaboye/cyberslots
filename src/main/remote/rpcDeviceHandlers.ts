@@ -63,7 +63,7 @@ export async function pushTest(host: RpcDeviceHost, ctx: RpcCtx): Promise<{ ok: 
   return result.status === 'sent' ? { ok: true } : { ok: false, reason: 'send_failed' };
 }
 
-export function usageStats(host: RpcDeviceHost, params: Record<string, unknown>): UsageStatsResult {
+export async function usageStats(host: RpcDeviceHost, params: Record<string, unknown>): Promise<UsageStatsResult> {
   const startTs = Number(params.startTs);
   const endTs = Number(params.endTs);
   if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs > endTs) {
@@ -72,18 +72,24 @@ export function usageStats(host: RpcDeviceHost, params: Record<string, unknown>)
   const engine = params.engine == null || params.engine === '' ? undefined : coerceEngineId(str(params.engine, 'engine', 64));
   if (engine && isCustomAcpEngine(engine)) throw new RemoteError(-32602, 'engine_unavailable');
   const query: UsageStatsQuery = { startTs, endTs, engine };
+  if (typeof host.deps.sessions.usageStatsAsync === 'function') {
+    return host.deps.sessions.usageStatsAsync(query);
+  }
   return host.deps.sessions.usageStats(query);
 }
 
-export function sessionUsageCost(host: RpcDeviceHost, params: Record<string, unknown>): SessionUsageCost {
+export async function sessionUsageCost(host: RpcDeviceHost, params: Record<string, unknown>): Promise<SessionUsageCost> {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
+  if (typeof host.deps.sessions.sessionUsageCostAsync === 'function') {
+    return host.deps.sessions.sessionUsageCostAsync(meta.id);
+  }
   return host.deps.sessions.sessionUsageCost(meta.id);
 }
 
 /** session.turnUsageCosts — 手机端回合信息 tip 的单回合预估费用。
- *  **只收 messageId**：用量快照由主进程按权威消息库现读（客户端不可信、
- *  也避免把 byModel 等计费细节投影上线）；费率表恒留在主进程。 */
-export function sessionTurnUsageCosts(host: RpcDeviceHost, params: Record<string, unknown>): RemoteTurnUsageCost[] {
+ *  **只收 messageId**：用量快照由主进程按权威消息库现读（冷会话走非驻留异步读，
+ *  零同步 `MessageStore.get()`）；费率表恒留在主进程。 */
+export async function sessionTurnUsageCosts(host: RpcDeviceHost, params: Record<string, unknown>): Promise<RemoteTurnUsageCost[]> {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
   const raw = params.messageIds;
   if (!Array.isArray(raw) || raw.length === 0) return [];
@@ -92,6 +98,9 @@ export function sessionTurnUsageCosts(host: RpcDeviceHost, params: Record<string
   for (const id of raw) {
     if (typeof id !== 'string' || !id) throw new RemoteError(-32602, 'invalid_params: messageIds');
     ids.add(id);
+  }
+  if (typeof host.deps.sessions.sessionTurnUsageCostsAsync === 'function') {
+    return host.deps.sessions.sessionTurnUsageCostsAsync(meta.id, ids);
   }
   const all = host.deps.sessions.getMessages(meta.id);
   const requests: TurnUsageCostRequest[] = [];

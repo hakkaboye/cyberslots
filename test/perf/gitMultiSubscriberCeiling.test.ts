@@ -37,6 +37,7 @@ import {
   invalidateGitClassifyInflight,
   readBaselineGitHead,
 } from '../../src/main/worktree/sessionGitState';
+import { checkoutGitSnapshotService } from '../../src/main/worktree/checkoutGitSnapshotService';
 
 const tempRepos: string[] = [];
 
@@ -127,10 +128,25 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
       probeCheckoutGitStatus(repoA.repo, repoA.repo),
       sg.diffStat(repoA.repo, shadowTree!, ['a.ts']),
     ]);
-    const burstCalls = drainGitTelemetryWindow()?.calls ?? 0;
+    const burst = drainGitTelemetryWindow();
+    const burstCalls = burst?.calls ?? 0;
+    const burstGitRunnerCalls = burst?.bySource?.gitRunner.calls ?? 0;
     expect(burstCalls).toBeGreaterThan(0);
-    // Phase 0 现态棘轮上限（Phase 1 CheckoutGitSnapshotService 落地同 PR 收紧）
-    expect(burstCalls).toBeLessThanOrEqual(30);
+    // Phase 1B 收紧：CheckoutGitSnapshotService 单源物化将三订阅共享热探压到 O(1)/checkout
+    expect(burstCalls).toBeLessThanOrEqual(14);
+    expect(burstGitRunnerCalls).toBeLessThanOrEqual(10);
+
+    // Phase 1B 热重访：三订阅复用同一快照，二次并发全命中 0 spawn
+    resetGitTelemetry();
+    await Promise.all([
+      classifySessionChangeGitStates(entriesA, [repoA.repo], {
+        baselineGitHead: repoA.baselineHead,
+        baselineGitRoot: repoA.repo,
+      }),
+      gitStatusWithIgnored(repoA.repo),
+      probeCheckoutGitStatus(repoA.repo, repoA.repo),
+    ]);
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBe(0);
 
     // 对照 2（反假绿）：两个独立仓库并发必须各自真实 spawn，总量严格大于单仓 N=1
     invalidateGitClassifyInflight();
@@ -170,5 +186,53 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     const rawPorcelain = execFileSync('git', ['status', '--porcelain'], { cwd: repoA.repo, encoding: 'utf8' }).trim();
     expect(rawPorcelain).toBe('');
     expect(Object.keys(fsAfter.status)).toHaveLength(0);
+  }, 60_000);
+
+  it('linked worktree 按 checkoutKey 隔离状态与分支，scope=checkout 局部失效，scope=repo 扇出双向失效', async () => {
+    const repoA = createTempGitRepo('cs-git-wt-main-');
+    const wtDir = mkdtempSync(join(tmpdir(), 'cs-git-wt-linked-'));
+    rmSync(wtDir, { recursive: true, force: true });
+    tempRepos.push(wtDir);
+    execFileSync('git', ['worktree', 'add', '-b', 'wt-isolated', wtDir, 'HEAD'], { cwd: repoA.repo, stdio: 'ignore' });
+
+    const mainEntries = [{ path: repoA.fileA, status: 'modified' as const, tracked: true }];
+    const wtFileA = join(wtDir, 'a.ts');
+    const wtEntries = [{ path: wtFileA, status: 'modified' as const, tracked: true }];
+
+    checkoutGitSnapshotService.invalidate();
+    resetGitStatusCacheForTest();
+    resetGitTelemetry();
+
+    const [mainCls, wtCls, mainProbe, wtProbe] = await Promise.all([
+      classifySessionChangeGitStates(mainEntries, [repoA.repo], {
+        baselineGitHead: repoA.baselineHead,
+        baselineGitRoot: repoA.repo,
+      }),
+      classifySessionChangeGitStates(wtEntries, [wtDir], {
+        baselineGitHead: repoA.baselineHead,
+        baselineGitRoot: wtDir,
+      }),
+      probeCheckoutGitStatus(repoA.repo, repoA.repo),
+      probeCheckoutGitStatus(wtDir, wtDir),
+    ]);
+    // main worktree 有改动且在 main 分支；linked worktree 干净且在 wt-isolated 分支，绝不串态
+    expect(mainCls.get(repoA.fileA)).toBe('uncommitted');
+    expect(wtCls.get(wtFileA)).not.toBe('uncommitted');
+    expect(mainProbe.status.branch).toBe('main');
+    expect(wtProbe.status.branch).toBe('wt-isolated');
+
+    // scope='checkout' 仅作废 repoA：重探 wtDir 仍命中热缓存（0 spawn）
+    checkoutGitSnapshotService.invalidate(repoA.repo, 'checkout');
+    resetGitTelemetry();
+    const wtWarmProbe = await probeCheckoutGitStatus(wtDir, wtDir);
+    expect(wtWarmProbe.status.branch).toBe('wt-isolated');
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBe(0);
+
+    // scope='repo' 扇出到同仓全部 worktree：重探 wtDir 必须真实重新 spawn
+    checkoutGitSnapshotService.invalidate(repoA.repo, 'repo');
+    resetGitTelemetry();
+    const wtColdProbe = await probeCheckoutGitStatus(wtDir, wtDir);
+    expect(wtColdProbe.status.branch).toBe('wt-isolated');
+    expect(drainGitTelemetryWindow()?.calls ?? 0).toBeGreaterThan(0);
   }, 60_000);
 });

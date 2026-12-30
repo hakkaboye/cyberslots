@@ -66,16 +66,18 @@
  * （hash 同时见日志 scope=changes 的「undo safety snapshot」行。）
  */
 
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { app } from 'electron';
 
+import { resolveChangesListMode, type ChangesListOptions } from '@shared/changesVisibility';
 import type { GitShipClaimant } from '@shared/gitShip';
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
 import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from '@shared/turnChanges';
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import * as fallback from './changeTrackerFallback';
+import { LastGoodDiffCache } from './changeTrackerBusyFallback';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { isAbsolutePath, pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
@@ -137,9 +139,9 @@ import {
 import {
   ensureSessionCanonicalPaths,
   loadSessionLedger,
-  persistSessionLedger,
   type LedgerCodecHost,
 } from './changeTrackerLedgerCodec';
+import { ChangeTrackerLedgerQueue } from './changeTrackerLedgerQueue';
 import {
   computeDiffScopeFor,
   runAcceptChanges,
@@ -196,6 +198,8 @@ const REL_MEMO_MAX = 50_000;
 
 export class ChangeTracker {
   private readonly shadow = new ShadowGit();
+  private readonly lastGoodDiffs = new LastGoodDiffCache();
+  private readonly ledgerQueue = new ChangeTrackerLedgerQueue();
   private readonly sessions = new Map<string, SessionState>();
   private readonly loaded = new Set<string>();
   /** 磁盘台账 JSON 解析损坏的会话（fail-closed：隔离前先拒绝，clear/rebind/delete 时清）。 */
@@ -544,6 +548,7 @@ export class ChangeTracker {
           this.inFlightTurnStarts.delete(sessionId);
         }
         this.removeClosedInFlight(sessionId, inFlight);
+        await this.ledgerQueue.flush(sessionId);
       }
     })();
     inFlight.promise = run;
@@ -881,13 +886,17 @@ export class ChangeTracker {
   }
 
   /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。 */
-  async list(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
-    return runListChanges(this.listHost(), sessionId, root);
+  async list(sessionId: string, root: string, opts?: { allowStaleOnBusy?: boolean }): Promise<SessionChangeEntry[]> {
+    return runListChanges(this.listHost(), sessionId, root, opts);
   }
 
   /** **赛马审计口径**的变更摘要（list() 的宽召回超集）。 */
-  async auditList(sessionId: string, root: string): Promise<{ entries: SessionChangeEntry[]; widened: number }> {
-    return runAuditListChanges(this.listHost(), sessionId, root);
+  async auditList(
+    sessionId: string,
+    root: string,
+    opts?: { allowStaleOnBusy?: boolean },
+  ): Promise<{ entries: SessionChangeEntry[]; widened: number }> {
+    return runAuditListChanges(this.listHost(), sessionId, root, opts);
   }
 
   private ledgerHostOps() {
@@ -999,16 +1008,17 @@ export class ChangeTracker {
   async listMerged(
     sessionId: string,
     root: string,
-    opts?: { includeSuspects?: boolean; fresh?: boolean },
+    opts?: { includeSuspects?: boolean } & ChangesListOptions,
   ): Promise<SessionChangeEntry[]> {
     if (opts?.fresh) {
       this.clearDiffCachesForSession(sessionId, root);
     }
+    const listOpts = { allowStaleOnBusy: resolveChangesListMode(opts) !== 'safetyGate' };
     // auditList 已内部执行 runListChanges；复用其前缀作为 own，消除 includeSuspects 时的双跑。
-    const auditResult = opts?.includeSuspects ? await this.auditList(sessionId, root) : undefined;
+    const auditResult = opts?.includeSuspects ? await this.auditList(sessionId, root, listOpts) : undefined;
     const own = auditResult
       ? auditResult.entries.slice(0, Math.max(0, auditResult.entries.length - auditResult.widened))
-      : await this.list(sessionId, root);
+      : await this.list(sessionId, root, listOpts);
     return mergeChanges({
       own,
       audited: auditResult?.entries,
@@ -1017,7 +1027,7 @@ export class ChangeTracker {
         return this.sessions.get(id)?.linked;
       },
       hostSessionId: sessionId,
-      list: (sourceId, sourceRoot) => this.list(sourceId, sourceRoot),
+      list: (sourceId, sourceRoot) => this.list(sourceId, sourceRoot, listOpts),
     });
   }
 
@@ -1328,6 +1338,7 @@ export class ChangeTracker {
     } finally {
       releaseMarkPin?.();
       releaseActiveOp();
+      await this.ledgerQueue.flush(sessionId);
     }
   }
 
@@ -1341,6 +1352,7 @@ export class ChangeTracker {
     const before = s.marks.length;
     s.marks = s.marks.filter((m) => m.messageId !== messageId);
     if (s.marks.length !== before) this.persist(sessionId);
+    await this.ledgerQueue.flush(sessionId);
   }
 
   /** 回退到该提问将撤销的文件清单（仅本会话改动 ∩ 快照后差异）+ 未归属变更
@@ -1472,7 +1484,8 @@ export class ChangeTracker {
     this.bumpLifecycleGen(sessionId);
     this.bumpPendingTurnGen(sessionId);
     this.sessions.delete(sessionId);
-    this.loaded.delete(sessionId);
+    // 置位 loaded 而非删除：异步 enqueueDelete 尚未 unlink 完之前，禁止同进程 ensureLoaded 把旧盘台账复活。
+    this.loaded.add(sessionId);
     this.corruptLedgers.delete(sessionId);
     this.pendingTurns.delete(sessionId);
     this.closedPendings.delete(sessionId);
@@ -1492,11 +1505,12 @@ export class ChangeTracker {
     this.canonicalRoots.delete(sessionId);
     this.markLedgerDirty();
     this.clearDiffCaches();
-    try {
-      rmSync(this.file(sessionId), { force: true });
-    } catch {
-      /* ignore */
-    }
+    this.ledgerQueue.enqueueDelete(
+      this.ledgerHost(),
+      sessionId,
+      this.lifecycleGeneration(sessionId),
+      (id) => this.lifecycleGeneration(id),
+    );
   }
 
   /** 会话挂起/关闭（close）时丢弃内存态未闭环在途回合；若有未扫描写信号则持久化 fail-closed 标记（保留 baselineHash 与 closedPendings/closedInFlightStarts）。 */
@@ -1706,6 +1720,7 @@ export class ChangeTracker {
           this.removeClosedInFlight(sessionId, rebindInFlight);
         }
         this.clearDiffCaches();
+        await this.ledgerQueue.flush(sessionId);
       }
     };
 
@@ -1714,16 +1729,20 @@ export class ChangeTracker {
       // 无前置在途 rebind 时同步清旧账并立即安装新根 inFlightTurnStart，消除首微任务空窗。
       const prep = this.prepareRebind(sessionId, root, running, opts);
       if (prep.aborted) {
-        return Promise.resolve();
+        next = this.ledgerQueue.flush(sessionId);
+      } else {
+        next = finishSnapshot(prep.rebindInFlight, prep.startDiscardGen);
+        if (prep.rebindInFlight) prep.rebindInFlight.promise = next;
       }
-      next = finishSnapshot(prep.rebindInFlight, prep.startDiscardGen);
-      if (prep.rebindInFlight) prep.rebindInFlight.promise = next;
     } else {
       next = prev
         .catch(() => undefined)
         .then(async () => {
           const prep = this.prepareRebind(sessionId, root, running, opts);
-          if (prep.aborted) return;
+          if (prep.aborted) {
+            await this.ledgerQueue.flush(sessionId);
+            return;
+          }
           if (prep.rebindInFlight) prep.rebindInFlight.promise = next;
           await finishSnapshot(prep.rebindInFlight, prep.startDiscardGen);
         });
@@ -1768,7 +1787,8 @@ export class ChangeTracker {
   /** 最后一个同 root 会话删除后整仓销毁（引用计数判定在调用方）。 */
   async destroyRoot(root: string): Promise<void> {
     await this.shadow.destroy(root);
-    this.clearDiffCaches();
+    this.lastGoodDiffs.clearForRoots([root]);
+    this.clearDiffCaches([root]);
     log.info('changes', 'shadow repo destroyed (last session of root deleted)', { root });
   }
 
@@ -2259,6 +2279,7 @@ export class ChangeTracker {
       sessions: this.sessions,
       canonicalAbs: (root, rawPath) => this.canonicalAbs(root, rawPath),
       markLedgerDirty: () => this.markLedgerDirty(),
+      persist: (sessionId) => this.persist(sessionId),
     };
   }
 
@@ -2291,6 +2312,8 @@ export class ChangeTracker {
       turnsFor: (root, rel) => this.turnsFor(root, rel),
       isGitInvisible: (root, abs) => this.isGitInvisible(root, abs),
       pinSnapshotHash: (root, hash) => this.pinEphemeralHash(root, hash),
+      ensureSiblingsLoadedForRoot: (root) => this.ensureSiblingsLoadedForRoot(root),
+      flushLedger: (sessionId) => this.flushLedgers(sessionId),
     };
   }
 
@@ -2323,6 +2346,8 @@ export class ChangeTracker {
       changeFamilyRootFor: (id) => this.changeFamilyRootFor?.(id),
       pinSnapshotHash: (root, hash) => this.pinEphemeralHash(root, hash),
       beginActiveOp: (root) => this.ephemeralPins.beginActiveOp(root),
+      ensureSiblingsLoadedForRoot: (root) => this.ensureSiblingsLoadedForRoot(root),
+      flushLedger: (sessionId) => this.flushLedgers(sessionId),
     };
   }
 
@@ -2389,7 +2414,25 @@ export class ChangeTracker {
       persist: (sessionId) => this.persist(sessionId),
       activeConfirmedNewFiles: (sessionId) => this.activeConfirmedNewFiles(sessionId),
       pruneForeignHistoricalE3: (sessionId, root) => this.pruneForeignHistoricalE3(sessionId, root),
+      lastGoodDiffs: this.lastGoodDiffs,
+      notifyChangesVisible: (sessionId) => this.notifyChangesVisible(sessionId),
+      ensureSiblingsLoadedForRoot: (root) => this.ensureSiblingsLoadedForRoot(root),
+      flushLedger: (sessionId) => this.flushLedgers(sessionId),
     };
+  }
+
+  /** 等待指定会话（省略时全部会话）在途异步台账写/删完全落盘。 */
+  flushLedgers(sessionId?: string): Promise<void> {
+    return this.ledgerQueue.flush(sessionId);
+  }
+
+  /** 按根单飞异步预加载同根兄弟会话台账，确保后续 `pathIndexFor(root)` 零同步读盘。 */
+  ensureSiblingsLoadedForRoot(root: string): Promise<void> {
+    return this.ledgerQueue.ensureSiblingsLoadedForRoot(
+      this.ledgerHost(),
+      root,
+      this.siblingSessionsForRoot,
+    );
   }
 
   private ensureCanonicalPaths(sessionId: string, root: string): void {
@@ -2405,7 +2448,12 @@ export class ChangeTracker {
       const s = this.sessions.get(sessionId);
       if (s && s.historicalRecoveryWatermark) s.historicalRecoveryWatermark = undefined;
     }
-    persistSessionLedger(this.ledgerHost(), sessionId);
+    this.ledgerQueue.enqueuePersist(
+      this.ledgerHost(),
+      sessionId,
+      this.lifecycleGeneration(sessionId),
+      (id) => this.lifecycleGeneration(id),
+    );
   }
 }
 

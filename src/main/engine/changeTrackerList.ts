@@ -13,6 +13,7 @@ import type { SessionChangeEntry, SessionRevertResult } from '@shared/ipc';
 import { chunkPathspecs, PathspecTooLongError } from '../util/gitPathspec';
 import { pathKeyOf } from '../util/pathFlavor';
 import { reclaimAbsentConfirmedCreated } from './changeTrackerAttribution';
+import type { LastGoodDiffCache } from './changeTrackerBusyFallback';
 import * as fallback from './changeTrackerFallback';
 import {
   countActiveSessionIds,
@@ -78,6 +79,10 @@ export interface ChangeListHost {
   persist?(sessionId: string): void;
   activeConfirmedNewFiles?(sessionId: string): ReadonlySet<string> | undefined;
   pruneForeignHistoricalE3?(sessionId: string, root: string): string[];
+  lastGoodDiffs?: LastGoodDiffCache;
+  notifyChangesVisible?(sessionId: string): void;
+  ensureSiblingsLoadedForRoot?(root: string): Promise<void>;
+  flushLedger?(sessionId?: string): Promise<void>;
 }
 
 /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。 */
@@ -101,6 +106,9 @@ export function sharedDiffStat(
     .then((value) => {
       if (readEpoch() === epoch) {
         host.diffStatCache.set(key, { at: Date.now(), epoch, value });
+      }
+      if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
+        host.lastGoodDiffs?.recordPlain(root, hash, scoped ? paths : undefined, value);
       }
       return value;
     })
@@ -150,6 +158,9 @@ export async function sharedDiffStatDetailed(
     .then((value) => {
       if (readEpoch() === epoch) {
         host.diffStatDetailedCache.set(key, { at: Date.now(), epoch, value });
+      }
+      if (!host.shadow.hadRecentDiffFailure?.(root) && host.shadow.getRefusalReason(root) === null) {
+        host.lastGoodDiffs?.recordDetailed(root, hash, scoped ? paths : undefined, value);
       }
       return value;
     })
@@ -223,8 +234,10 @@ export async function runListChanges(
   host: ChangeListHost,
   sessionId: string,
   root: string,
+  opts?: { allowStaleOnBusy?: boolean },
 ): Promise<SessionChangeEntry[]> {
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
   const s = host.state(sessionId);
@@ -236,6 +249,7 @@ export async function runListChanges(
   // 基线缺失（影子 git 整体失败/尚未拍到）= diffStat 恒为空，git 不可见条目照常输出。
   // 只有 touched 路径会查 stat（accepted 用落盘时的存储值）→ 无 touched 时连 diff 都不必跑。
   const scope = s.touched.size > 0 ? computeDiffScopeFor((r, p) => host.relOf(r, p), root, s.touched.keys()) : undefined;
+  const allowStaleOnBusy = opts?.allowStaleOnBusy === true;
   // 只有「回合 stats 需要用 afterHash 判 externalModified」时才走 detailed
   // （多取两侧 blob hash）；纯 touched（无回合）沿用 diffStat 的 5s 单飞缓存，
   // 也保住 changeTracker.emptyScope 对 diffStat 调用的既有契约。
@@ -246,6 +260,21 @@ export async function runListChanges(
     scope,
     touchedSize: s.touched.size,
     needsDetailed: s.touched.size > 0 && hasSessionTurnStats(host, root, sessionId, s.touched.keys()),
+    tryBusyFallback: allowStaleOnBusy && host.lastGoodDiffs
+      ? (hash, needsDetailed) => {
+          const cache = host.lastGoodDiffs!;
+          if (needsDetailed) {
+            const hit = cache.getDetailedIfBusy(host.shadow, root, hash, scope);
+            if (!hit) return undefined;
+            cache.scheduleUnlockConvergence(host.shadow, root, sessionId, host.notifyChangesVisible);
+            return hit;
+          }
+          const hit = cache.getPlainIfBusy(host.shadow, root, hash, scope);
+          if (!hit) return undefined;
+          cache.scheduleUnlockConvergence(host.shadow, root, sessionId, host.notifyChangesVisible);
+          return new Map([...hit].map(([rel, e]) => [rel, { ...e, oldHash: null, newHash: null }]));
+        }
+      : undefined,
     loadDetailed: (hash) => sharedDiffStatDetailed(host, root, hash, scope, { sessionId, caller: 'list' }),
     loadPlain: (hash) => scopedDiffStat(host, root, hash, scope, { sessionId, caller: 'list' }),
   });
@@ -459,10 +488,12 @@ export async function runAuditListChanges(
   host: ChangeListHost,
   sessionId: string,
   root: string,
+  opts?: { allowStaleOnBusy?: boolean },
 ): Promise<{ entries: SessionChangeEntry[]; widened: number }> {
+  await host.ensureSiblingsLoadedForRoot?.(root);
   host.ensureLoaded(sessionId);
   const s = host.state(sessionId);
-  const entries = await runListChanges(host, sessionId, root);
+  const entries = await runListChanges(host, sessionId, root, opts);
   if (s.auditTurns.length === 0 && s.suspectTurns.length === 0) return { entries, widened: 0 };
   const covered = new Set<string>();
   for (const abs of s.touched.keys()) {
@@ -519,6 +550,7 @@ export async function runAcceptChanges(
   excludePaths?: ReadonlySet<string>,
 ): Promise<void> {
   await host.awaitRebind(sessionId);
+  await host.ensureSiblingsLoadedForRoot?.(root);
   try {
   host.clearDiffCaches?.(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
   host.ensureLoaded(sessionId);
@@ -617,6 +649,7 @@ export async function runAcceptChanges(
   host.persist?.(sessionId);
   } finally {
     host.clearDiffCaches?.();
+    await host.flushLedger?.(sessionId);
   }
 }
 

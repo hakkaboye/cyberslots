@@ -46,6 +46,8 @@ export interface ListDiffLoadOptions<
   needsDetailed: boolean;
   loadDetailed: (baselineHash: string) => Promise<Map<string, TDetailed>>;
   loadPlain: (baselineHash: string) => Promise<Map<string, TDiff>>;
+  /** ShadowGit 锁忙快返路径：已命中上次好快照时跳过 `shadow.hasSnapshot` 二次排队加锁。 */
+  tryBusyFallback?: (baselineHash: string, needsDetailed: boolean) => Map<string, TDetailed> | undefined;
 }
 
 /** Load scoped list diff stats (detailed when turn stats exist, plain otherwise) and whether diff data is unavailable. */
@@ -54,26 +56,35 @@ export async function loadListDiffState<
   TDetailed extends TDiff & { oldHash: string | null; newHash: string | null },
 >(opts: ListDiffLoadOptions<TDiff, TDetailed>): Promise<{ stat: Map<string, TDetailed>; diffUnavailable: boolean }> {
   let stat: Map<string, TDetailed>;
+  let usedBusyFallback = false;
   if (opts.baselineHash && opts.touchedSize > 0) {
     if (opts.scope !== undefined && opts.scope.length === 0) {
       stat = new Map<string, TDetailed>();
-    } else if (opts.needsDetailed) {
-      stat = await opts.loadDetailed(opts.baselineHash);
     } else {
-      const plain = await opts.loadPlain(opts.baselineHash);
-      stat = new Map([...plain].map(([rel, e]) => [rel, { ...e, oldHash: null, newHash: null } as TDetailed]));
+      const busyHit = opts.tryBusyFallback?.(opts.baselineHash, opts.needsDetailed);
+      if (busyHit !== undefined) {
+        stat = busyHit;
+        usedBusyFallback = true;
+      } else if (opts.needsDetailed) {
+        stat = await opts.loadDetailed(opts.baselineHash);
+      } else {
+        const plain = await opts.loadPlain(opts.baselineHash);
+        stat = new Map([...plain].map(([rel, e]) => [rel, { ...e, oldHash: null, newHash: null } as TDetailed]));
+      }
     }
   } else {
     stat = new Map<string, TDetailed>();
   }
-  const diffUnavailable = await resolveListDiffUnavailable(
-    opts.shadow,
-    opts.root,
-    opts.baselineHash,
-    opts.scope,
-    stat.size,
-    opts.touchedSize,
-  );
+  const diffUnavailable = usedBusyFallback
+    ? false
+    : await resolveListDiffUnavailable(
+        opts.shadow,
+        opts.root,
+        opts.baselineHash,
+        opts.scope,
+        stat.size,
+        opts.touchedSize,
+      );
   return { stat, diffUnavailable };
 }
 

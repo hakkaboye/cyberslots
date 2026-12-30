@@ -17,7 +17,7 @@ import {
 } from '@shared/types';
 import { isInheritedTurnEnd, normalizeTurnUsage, resolveTurnTiming, summarizeTurnMetrics } from '@shared/usageSummary';
 import { log } from '../../log/logger';
-import { writeJsonAtomic } from '../../util/atomicFile';
+import { writeFileAtomic } from '../../util/atomicFile';
 import {
   computePricedRowSegments,
   computeRowSegments,
@@ -357,7 +357,7 @@ export class SessionUsageLedgerCoordinator {
     const obj = { version: USAGE_ROW_CACHE_VERSION, entries };
     const run = async (): Promise<void> => {
       try {
-        await writeJsonAtomic(file, obj);
+        await writeFileAtomic(file, JSON.stringify(obj));
       } catch (err) {
         log.warn('session', 'failed to persist usage row cache', undefined, err);
       }

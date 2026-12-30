@@ -803,6 +803,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
       { before: '5'.repeat(40), after: '6'.repeat(40), files: ['c-legacy.ts'], ts: 12 },
     );
     changeTrackerSeam(absTracker).persist('host-multi');
+    await absTracker.flushLedgers('host-multi');
 
     const reloadedAbs = new ChangeTracker();
     reloadedAbs.sessionCwdFor = (id) => (id === 'host-multi' ? rootC : id === 'active-on-c' ? rootC : undefined);
@@ -1364,6 +1365,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     sA.touched.set(pendingForeignE3, 100);
     sA.evidence.set(pendingForeignE3, 'E3');
     changeTrackerSeam(tracker).persist('sess-a');
+    await tracker.flushLedgers('sess-a');
 
     // 对 accForeignE3 单文件 revert(force=true/false) 均阻断且将其从 A.accepted 自愈剔除。
     const revAccForce = await tracker.revert('sess-a', root, accForeignE3, true);
@@ -1543,6 +1545,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     await tracker.scanTurnEnd('owner-p2', rootC);
     changeTrackerSeam(tracker).sessions.get('owner-p2')!.turns = [];
     changeTrackerSeam(tracker).persist('owner-p2');
+    await tracker.flushLedgers('owner-p2');
 
     writeFileDeep(deletedE3, 'recreated-by-other\n');
     const victimState = changeTrackerSeam(tracker).sessions.get('victim-p2') ?? {
@@ -1567,6 +1570,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     victimState.touched.set(deletedE3, 1);
     victimState.evidence.set(deletedE3, 'E3');
     changeTrackerSeam(tracker).persist('victim-p2');
+    await tracker.flushLedgers('victim-p2');
 
     const reloadedP2 = new ChangeTracker();
     reloadedP2.siblingSessionsForRoot = () => ['owner-p2', 'victim-p2'];
@@ -1594,6 +1598,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     absAudit.noteFileCapable('sub-p2', 'sd-e4', 'completed', 'shell');
     await absAudit.scanTurnEnd('sub-p2', rootD);
     await absAudit.absorb('host-p2', 'sub-p2', rootD);
+    await absAudit.flushLedgers('host-p2');
 
     const ledgerAuditHost = readLedgerJson('host-p2');
     expect(ledgerAuditHost.auditTurns?.some((t) => t.root === rootD && t.files.includes('shared-name.ts'))).toBe(true);
@@ -1619,6 +1624,7 @@ describe('ChangeTracker 历史 shell 补账跨会话避让与存量自愈', () =
     auditTrackerD.noteFileCapable('sub-d2', 'sd2-e4', 'completed', 'shell');
     await auditTrackerD.scanTurnEnd('sub-d2', rootD);
     await auditTrackerD.absorb('host-d2', 'sub-d2', rootD);
+    await auditTrackerD.flushLedgers('host-d2');
     const auditD = await new ChangeTracker().auditList('host-d2', rootD);
     expect(auditD.widened).toBe(2);
     expect(auditD.entries.map((e) => e.path).sort()).toEqual([suspectD, sameNameD].sort());

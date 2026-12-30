@@ -13,7 +13,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
-import { CHANGES_SETTLE_DELAYS_MS } from '@shared/changesVisibility';
+import { CHANGES_SETTLE_DELAYS_MS, type ChangesListMode } from '@shared/changesVisibility';
 import { externalRefreshBus } from '../../lib/externalRefreshBus';
 import { useChatStore } from '../../store/chatStore';
 import { changesFlights, fetchChangesDeduped } from '../../store/changesFlightCoordinator';
@@ -64,12 +64,15 @@ const EXTERNAL_REFRESH_COOLDOWN_MS = 400;
 function fetchChangesShared(
   sessionId: string,
   inflightKey = sessionId,
-  fresh = false,
+  mode: ChangesListMode = 'cached',
 ): Promise<SessionChangeEntry[]> {
   return fetchChangesDeduped(sessionId, inflightKey, () =>
-    fresh
-      ? window.cyberslots.sessionChangesList(sessionId, { fresh: true })
-      : window.cyberslots.sessionChangesList(sessionId),
+    mode === 'cached'
+      ? window.cyberslots.sessionChangesList(sessionId)
+      : window.cyberslots.sessionChangesList(sessionId, {
+          mode,
+          ...(mode === 'safetyGate' ? { fresh: true } : {}),
+        }),
   );
 }
 
@@ -216,7 +219,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     let alive = true;
     const seq = ++reqSeqRef.current;
     const inflightKey = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
-    void fetchChangesShared(sessionId, inflightKey, true)
+    void fetchChangesShared(sessionId, inflightKey, 'revalidate')
       .then((e) => {
         if (
           alive &&

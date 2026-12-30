@@ -42,7 +42,6 @@ import {
   type UsageRow,
 } from '../../usage/usageLedger';
 import type { AuthoritativeRow } from '../../usage/phantomCheckpointRows';
-import { UsageGroupBuckets } from '../../usage/usageGrouping';
 import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
 import type { FacetedEngineAdapter, InFlightUsageSnapshot } from '../EngineAdapter';
 import { asContextWindowAware, asTelemetryReadable } from '../EngineAdapter';
@@ -65,6 +64,7 @@ import {
 import { maxTurnIdWithFallback } from './usageSeedStart';
 import type { LiveSession } from './sessionTypes';
 import { normalizeModelName, priceRowSegments, rowSegments } from './sessionUsageLedgerCoordinator';
+import { computeOwnUsageCostFromInputs } from './sessionUsageCostAsync';
 import {
   deleteTurnSlot,
   getTurnSlot,
@@ -646,75 +646,20 @@ export class SessionUsageRuntimeCoordinator {
         return cloneOwnUsageCostResult(hit.result);
       }
     }
-    const out: SessionUsageCost = {
-      costUsd: 0,
-      costPartial: false,
-      byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0, wallMs: 0 },
-      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
-    };
-    const rows = { calls: 0, input: 0, output: 0, cached: 0 };
-    const bucketsForModel = new UsageGroupBuckets(usageGroupingEnabled);
     const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, meta, undefined, {
       liveRows: rawLiveRows,
       rollbackEntries: sessionRollbackEntries,
       checkpointEntries: sessionCheckpointEntries,
     });
-    const accumRow = (r: UsageRow): void => {
-      for (const s of priceRowSegments(r, cnyRate, pricingTbl)) {
-        out.costUsd += s.costUsd;
-        if (s.input + s.output + s.cached > 0 && !s.pricing) out.costPartial = true;
-        bucketsForModel.add(s);
-      }
-    };
-    for (const r of liveRows) {
-      rows.calls += r.calls;
-      rows.input += r.input;
-      rows.output += r.output;
-      rows.cached += r.cached;
-      accumRow(r);
-    }
-    for (const r0 of ledgerRows) {
-      out.ledger.calls += r0.calls;
-      out.ledger.input += r0.input;
-      out.ledger.output += r0.output;
-      out.ledger.cached += r0.cached;
-      const rowGenMs = Math.max(0, r0.genMs ?? 0);
-      out.ledger.genMs += rowGenMs;
-      out.ledger.wallMs = (out.ledger.wallMs ?? 0) + Math.max(0, r0.wallMs ?? 0);
-      const rowUntimed = Math.max(0, r0.untimedOutput ?? 0);
-      const timedOut = rowGenMs > 0 ? Math.max(0, r0.output - rowUntimed) : 0;
-      if (rowGenMs > 0 && timedOut > 0) {
-        out.ledger.rateMs! += rowGenMs;
-        out.ledger.rateOutput! += timedOut;
-      }
-      out.ledger.toolCalls += r0.toolCalls ?? 0;
-      rows.calls += r0.calls;
-      rows.input += r0.input;
-      rows.output += r0.output;
-      rows.cached += r0.cached;
-      accumRow(r0);
-    }
-    for (const v of bucketsForModel.rows()) {
-      out.byModel.push({
-        model: v.model,
-        costUsd: v.costUsd,
-        input: v.inputTokens,
-        output: v.outputTokens,
-        cached: v.cachedTokens,
-        ...(v.priced ? {} : { unpriced: true }),
-        ...(v.costPartial ? { costPartial: true } : {}),
-      });
-    }
-    out.byModel.sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
     const timing = this.cachedMessageTimingSummary(sessionId, meta.createdAt, preStamp);
-    const result: OwnUsageCostResult = {
-      cost: out,
-      rows,
-      genMs: timing.summary.genMs + out.ledger.genMs,
-      rateMs: timing.summary.rateMs + out.ledger.rateMs!,
-      rateOutput: timing.summary.rateOutput + out.ledger.rateOutput!,
-    };
+    const result = computeOwnUsageCostFromInputs({
+      liveRows,
+      ledgerRows,
+      timingSummary: timing.summary,
+      cnyRate,
+      usageGroupingEnabled,
+      pricingTbl,
+    });
     if (timing.ok && preStamp && timing.postStamp && !hasCheckpoint) {
       touchLru(
         this.ownUsageCostCache,

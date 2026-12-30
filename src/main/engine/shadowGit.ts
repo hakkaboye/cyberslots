@@ -343,6 +343,11 @@ export class ShadowGit {
     return this.locks.isLocked(repoKey.toLowerCase());
   }
 
+  /** 等待指定仓库键当前串行锁队列排空（供锁忙快返后异步收敛通知使用）。 */
+  whenRepoUnlocked(repoKey: string): Promise<void> {
+    return this.locks.waitIdle(repoKey.toLowerCase());
+  }
+
   private lock<T>(root: string, fn: () => Promise<T>): Promise<T> {
     return this.lockRepo(ShadowGit.repoNameFor(root), fn);
   }

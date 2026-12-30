@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
 import { log } from '../log/logger';
-import { retainCorruptCopy, reportPersistError, writeFileAtomicSync } from '../util/atomicFile';
+import { retainCorruptCopy } from '../util/atomicFile';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { normalizeCreatedFileIdentity, normalizeTurnStats } from './changeTrackerSemantic';
@@ -29,6 +29,7 @@ export interface LedgerCodecHost {
   sessions: Map<string, SessionState>;
   canonicalAbs(root: string, rawPath: string): string;
   markLedgerDirty(): void;
+  persist?(sessionId: string): void;
 }
 
 /** 台账路径键的一次性规范化迁移（legacy → canonical）。 */
@@ -141,18 +142,17 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
   }
   if (dirty) {
     host.markLedgerDirty();
-    persistSessionLedger(host, sessionId);
+    host.persist?.(sessionId);
   }
 }
 
-export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): void {
-  if (host.deleted?.has(sessionId) || host.loaded.has(sessionId)) return;
-  host.loaded.add(sessionId);
-  host.corruptLedgers.delete(sessionId);
+export function applyParsedSessionLedger(
+  host: LedgerCodecHost,
+  sessionId: string,
+  rawText: string,
+): void {
   try {
-    const f = host.file(sessionId);
-    if (!existsSync(f)) return;
-    const raw = JSON.parse(readFileSync(f, 'utf8')) as {
+    const raw = JSON.parse(rawText) as {
       baselineHash?: unknown;
       baselineGitHead?: unknown;
       baselineGitHeads?: unknown;
@@ -421,96 +421,99 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       });
     }
   } catch (err) {
-    host.corruptLedgers.add(sessionId);
-    const file = host.file(sessionId);
-    const backup = existsSync(file) ? retainCorruptCopy(file) : undefined;
-    const error = err instanceof Error ? err.message : String(err);
-    log.warn('changes', 'change ledger corrupted, retained copy and treating as empty', { sessionId, backup }, err);
-    shadowEventBus.emitEvent({
-      timestamp: Date.now(),
-      traceId: generateTraceId(),
-      root: '',
-      scope: 'ledger',
-      phase: 'load',
-      status: 'error',
-      sessionId,
-      backup: backup ? basename(backup) : undefined,
-      error,
-    });
+    handleCorruptLedgerError(host, sessionId, err);
   }
 }
 
-export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): void {
-  host.markLedgerDirty();
-  if (host.deleted?.has(sessionId)) return;
+function handleCorruptLedgerError(host: LedgerCodecHost, sessionId: string, err: unknown): void {
+  host.corruptLedgers.add(sessionId);
+  const file = host.file(sessionId);
+  const backup = existsSync(file) ? retainCorruptCopy(file) : undefined;
+  const error = err instanceof Error ? err.message : String(err);
+  log.warn('changes', 'change ledger corrupted, retained copy and treating as empty', { sessionId, backup }, err);
+  shadowEventBus.emitEvent({
+    timestamp: Date.now(),
+    traceId: generateTraceId(),
+    root: '',
+    scope: 'ledger',
+    phase: 'load',
+    status: 'error',
+    sessionId,
+    backup: backup ? basename(backup) : undefined,
+    error,
+  });
+}
+
+export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): void {
+  if (host.deleted?.has(sessionId) || host.loaded.has(sessionId)) return;
+  host.loaded.add(sessionId);
+  host.corruptLedgers.delete(sessionId);
   try {
-    const s = host.sessions.get(sessionId);
-    if (
-      !s ||
-      (!s.baselineHash &&
-        (!s.baselineGitHeads || s.baselineGitHeads.size === 0) &&
-        s.nextTurnSeq <= 1 &&
-        s.touched.size === 0 &&
-        s.accepted.size === 0 &&
-        s.marks.length === 0 &&
-        s.turns.length === 0 &&
-        s.auditTurns.length === 0 &&
-        s.suspectTurns.length === 0 &&
-        (s.settledPaths?.size ?? 0) === 0 &&
-        s.protectedUntracked.size === 0 &&
-        s.confirmedCreated.size === 0 &&
-        s.linked.size === 0 &&
-        s.fallbackEligible !== true &&
-        s.unverifiedClosedTurn !== true &&
-        s.priorRootChangeRecorded !== true)
-    ) {
-      rmSync(host.file(sessionId), { force: true });
-      return;
-    }
-    mkdirSync(host.dir, { recursive: true });
-    writeFileAtomicSync(
-      host.file(sessionId),
-      JSON.stringify({
-        baselineHash: s.baselineHash,
-        ...(s.baselineGitHead !== undefined ? { baselineGitHead: s.baselineGitHead } : {}),
-        ...(s.baselineGitHeads && s.baselineGitHeads.size > 0
-          ? { baselineGitHeads: Object.fromEntries(s.baselineGitHeads) }
-          : {}),
-        touched: Object.fromEntries(s.touched),
-        accepted: Object.fromEntries(s.accepted),
-        marks: s.marks,
-        turns: s.turns,
-        auditTurns: s.auditTurns,
-        suspectTurns: s.suspectTurns,
-        evidence: Object.fromEntries(s.evidence),
-        lastWriteHash: Object.fromEntries(s.lastWriteHash),
-        ...(s.settledPaths && s.settledPaths.size > 0 ? { settledPaths: Object.fromEntries(s.settledPaths) } : {}),
-        ...(s.protectedUntracked.size > 0 ? { protectedUntracked: [...s.protectedUntracked] } : {}),
-        ...(s.confirmedCreated.size > 0 ? { confirmedCreated: [...s.confirmedCreated] } : {}),
-        ...(s.confirmedCreatedMeta.size > 0
-          ? { confirmedCreatedMeta: Object.fromEntries(s.confirmedCreatedMeta) }
-          : {}),
-        lastUndoSafety: s.lastUndoSafety,
-        fallbackEligible: s.fallbackEligible,
-        ...(s.unverifiedClosedTurn ? { unverifiedClosedTurn: true } : {}),
-        ...(s.priorRootChangeRecorded ? { priorRootChangeRecorded: true } : {}),
-        linked: Object.fromEntries(s.linked),
-        nextTurnSeq: s.nextTurnSeq,
-        ...(s.historicalRecoveryWatermark ? { historicalRecoveryWatermark: s.historicalRecoveryWatermark } : {}),
-      }),
-    );
+    const f = host.file(sessionId);
+    if (!existsSync(f)) return;
+    applyParsedSessionLedger(host, sessionId, readFileSync(f, 'utf8'));
   } catch (err) {
-    const file = host.file(sessionId);
-    reportPersistError('changes', file, err);
-    shadowEventBus.emitEvent({
-      timestamp: Date.now(),
-      traceId: generateTraceId(),
-      root: '',
-      scope: 'ledger',
-      phase: 'persist',
-      status: 'error',
-      sessionId,
-      error: err instanceof Error ? err.message : String(err),
-    });
+    handleCorruptLedgerError(host, sessionId, err);
   }
+}
+
+export type SerializedLedgerSnapshot =
+  | { kind: 'delete'; file: string }
+  | { kind: 'write'; file: string; dir: string; payload: string };
+
+/** 同步序列化当前会话台账快照（供同步/异步落盘共用同一数据形状，入队即定格防后续并发改写撕裂）。 */
+export function serializeSessionLedger(host: LedgerCodecHost, sessionId: string): SerializedLedgerSnapshot | null {
+  if (host.deleted?.has(sessionId)) return null;
+  const s = host.sessions.get(sessionId);
+  const file = host.file(sessionId);
+  if (
+    !s ||
+    (!s.baselineHash &&
+      (!s.baselineGitHeads || s.baselineGitHeads.size === 0) &&
+      s.nextTurnSeq <= 1 &&
+      s.touched.size === 0 &&
+      s.accepted.size === 0 &&
+      s.marks.length === 0 &&
+      s.turns.length === 0 &&
+      s.auditTurns.length === 0 &&
+      s.suspectTurns.length === 0 &&
+      (s.settledPaths?.size ?? 0) === 0 &&
+      s.protectedUntracked.size === 0 &&
+      s.confirmedCreated.size === 0 &&
+      s.linked.size === 0 &&
+      s.fallbackEligible !== true &&
+      s.unverifiedClosedTurn !== true &&
+      s.priorRootChangeRecorded !== true)
+  ) {
+    return { kind: 'delete', file };
+  }
+  const payload = JSON.stringify({
+    baselineHash: s.baselineHash,
+    ...(s.baselineGitHead !== undefined ? { baselineGitHead: s.baselineGitHead } : {}),
+    ...(s.baselineGitHeads && s.baselineGitHeads.size > 0
+      ? { baselineGitHeads: Object.fromEntries(s.baselineGitHeads) }
+      : {}),
+    touched: Object.fromEntries(s.touched),
+    accepted: Object.fromEntries(s.accepted),
+    marks: s.marks,
+    turns: s.turns,
+    auditTurns: s.auditTurns,
+    suspectTurns: s.suspectTurns,
+    evidence: Object.fromEntries(s.evidence),
+    lastWriteHash: Object.fromEntries(s.lastWriteHash),
+    ...(s.settledPaths && s.settledPaths.size > 0 ? { settledPaths: Object.fromEntries(s.settledPaths) } : {}),
+    ...(s.protectedUntracked.size > 0 ? { protectedUntracked: [...s.protectedUntracked] } : {}),
+    ...(s.confirmedCreated.size > 0 ? { confirmedCreated: [...s.confirmedCreated] } : {}),
+    ...(s.confirmedCreatedMeta.size > 0
+      ? { confirmedCreatedMeta: Object.fromEntries(s.confirmedCreatedMeta) }
+      : {}),
+    lastUndoSafety: s.lastUndoSafety,
+    fallbackEligible: s.fallbackEligible,
+    ...(s.unverifiedClosedTurn ? { unverifiedClosedTurn: true } : {}),
+    ...(s.priorRootChangeRecorded ? { priorRootChangeRecorded: true } : {}),
+    linked: Object.fromEntries(s.linked),
+    nextTurnSeq: s.nextTurnSeq,
+    ...(s.historicalRecoveryWatermark ? { historicalRecoveryWatermark: s.historicalRecoveryWatermark } : {}),
+  });
+  return { kind: 'write', file, dir: host.dir, payload };
 }

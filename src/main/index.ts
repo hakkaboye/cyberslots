@@ -148,7 +148,7 @@ import {
   createSessionLinkSettingsPort,
 } from './sessionLink/sessionPortImpl';
 import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
-import { initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { flushLogsSync, initLogger, log, logDir, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
   decideLockFailureAction,
@@ -2300,7 +2300,9 @@ function startApp(): void {
       return {
         detached: () =>
           Promise.allSettled([markInterrupted, sessions!.disposeAll(), ...flushTasks]).then(() =>
-            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]),
+            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]).finally(() => {
+              flushLogsSync();
+            }),
           ),
         awaited: async () => {
           terminalRead?.dispose();
@@ -2329,6 +2331,7 @@ function startApp(): void {
               failures.push(error);
             }
           }
+          flushLogsSync();
           if (failures.length > 0) throw new AggregateError(failures, 'Harness cleanup failed');
         },
       };
@@ -2353,7 +2356,10 @@ function startApp(): void {
   });
   quitFlow = flow;
   app.on('before-quit', (event) => flow.beforeQuit(event));
-  app.on('will-quit', () => stopDarwinRegistryWatchdog());
+  app.on('will-quit', () => {
+    stopDarwinRegistryWatchdog();
+    flushLogsSync();
+  });
   // POSIX 外部 SIGTERM/SIGINT（systemd scope stop / 桌面注销 / Ctrl+C / 系统管理终止）：
   // 跳过交互退出确认弹窗，直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。
   // 启动前先挂一次覆盖早期信号，并在 app.whenReady() 后由 rebindAfterReady() 夺回被 Chromium 覆盖的 sigaction。

@@ -296,6 +296,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     st.baselineHash = null;
     st.nextTurnSeq = 2;
     internal.persist(missingBaseSid);
+    await t1.flushLedgers(missingBaseSid);
 
     expect(existsSync(join(changesDir, `${missingBaseSid}.json`))).toBe(true);
     const t2 = new ChangeTracker();
@@ -488,6 +489,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     await t1.onTurnStart(sidDirty, root);
     t1.noteFileCapable(sidDirty, 'sh-1', 'in_progress', 'shell');
     t1.discardOpenPendingTurn(sidDirty);
+    await t1.flushLedgers(sidDirty);
 
     const dirtyCheck = await t1.inspectForIsolate(sidDirty, root);
     expect(dirtyCheck.openTurnPending).toBe(false);
@@ -655,6 +657,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     tracker.noteFileCapable(childA, 'child-sh', 'in_progress', 'shell');
     tracker.discardOpenPendingTurn(childA);
     tracker.absorb(hostA, childA, root);
+    await tracker.flushLedgers(hostA);
 
     const hostACheck = await tracker.inspectForIsolate(hostA, root);
     expect(hostACheck.unverifiedClosedTurn).toBe(true);
@@ -857,6 +860,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     await tracker.scanTurnEnd(absorbChild, root);
     await tracker.rebindRoot(absorbChild, repoB, false, { preserveIsolateHistory: true });
     tracker.absorb(absorbHost, absorbChild, repoB);
+    await tracker.flushLedgers(absorbHost);
 
     const absorbReloaded = await new ChangeTracker().inspectForIsolate(absorbHost, root, [repoB]);
     expect(absorbReloaded.priorRootChangeRecorded).toBe(true);
@@ -910,6 +914,7 @@ describe('ChangeTracker.inspectForIsolate', () => {
     await tCorrupt.onTurnStart(m1CorruptHost, root);
     await tCorrupt.scanTurnEnd(m1CorruptHost, root);
     tCorrupt.absorb(m1CorruptHost, m1CorruptChild, root);
+    await tCorrupt.flushLedgers(m1CorruptHost);
     expect((await new ChangeTracker().inspectForIsolate(m1CorruptHost, repoB, [root])).priorRootChangeRecorded).toBe(
       true,
     );

@@ -8,7 +8,7 @@ import { isActiveBackgroundTask } from '@shared/backgroundTask';
 import { perfLoggingEnabled } from '@shared/perfBudgets';
 import { cutText } from '@shared/text';
 
-import { log, setLogRunContext, subscribeLogWriteAck, type LogWriteAck } from '../log/logger';
+import { flushLogsAsync, log, setLogRunContext, subscribeLogWriteAck, type LogWriteAck } from '../log/logger';
 import { identity as currentProcessIdentity } from '../platform/processIdentity';
 import { registerManagedInterval, type ManagedIntervalHandle } from '../system/managedRuntime';
 import { writeJsonAtomic } from '../util/atomicFile';
@@ -358,6 +358,7 @@ export class DevHarnessServer {
   }
 
   private async flushLogs(): Promise<Record<string, unknown>> {
+    await flushLogsAsync();
     const win = this.ports.mainWindow();
     const mainPerf = this.ports.mainPerfMonitor?.latest();
     const result: Record<string, unknown> = {

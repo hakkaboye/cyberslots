@@ -76,7 +76,11 @@ import {
   assertSharedWorktreeIdle,
   runWithWorktreeBusySet,
 } from './sessionAccessGuard';
-import { createChangesListFlightGate } from './changesListFlightGate';
+import {
+  createChangesListFlightGate,
+  resolveChangesListFlightSpec,
+  type ChangesListFlightSpec,
+} from './changesListFlightGate';
 import { awaitIdleHostHistoricalRecovery, runGuardedHistoricalRecovery } from './historicalRecoveryGate';
 import { applyMarkReadMetaPatch, type MarkReadOptions, type MarkReadPatch } from './markReadPatch';
 import { prepareRaceHandover, raceHandoverMetaFields } from './raceHandover';
@@ -783,27 +787,31 @@ export class SessionLifecycleOpsCoordinator {
     }
   }
 
-  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
+  async changesList(
+    sessionId: string,
+    opts?: import('@shared/changesVisibility').ChangesListOptions,
+  ): Promise<SessionChangeEntry[]> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return [];
     const flightKey = `${sessionId}\0${pathKeyOf(s.meta.cwd)}`;
-    if (opts?.fresh) {
+    const spec = resolveChangesListFlightSpec(opts);
+    if (spec.gateFresh) {
       const clearScoped = this.host.changes.clearDiffCachesForSession;
       return this.changesListGate.run(
         flightKey,
-        () => this.computeChangesList(s, true, Boolean(clearScoped)),
+        () => this.computeChangesList(s, spec, Boolean(clearScoped)),
         {
           fresh: true,
           prepareFresh: clearScoped ? () => clearScoped.call(this.host.changes, sessionId, s.meta.cwd) : undefined,
         },
       );
     }
-    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, false, false));
+    return this.changesListGate.run(flightKey, () => this.computeChangesList(s, spec, false));
   }
 
   private async computeChangesList(
     s: LiveSession,
-    fresh = false,
+    spec: ChangesListFlightSpec,
     skipListFreshClear = false,
   ): Promise<SessionChangeEntry[]> {
     const sessionId = s.meta.id;
@@ -816,7 +824,8 @@ export class SessionLifecycleOpsCoordinator {
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
     const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, {
       includeSuspects,
-      ...(fresh && !skipListFreshClear ? { fresh: true } : {}),
+      mode: spec.mode,
+      ...(spec.gateFresh && !skipListFreshClear ? { fresh: true } : {}),
     });
     if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
@@ -831,7 +840,7 @@ export class SessionLifecycleOpsCoordinator {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
-        ...(fresh ? { fresh: true } : {}),
+        ...(spec.classifyFresh ? { fresh: true } : {}),
       });
       if (states.size === 0) return entries;
       return entries.map((entry) => {

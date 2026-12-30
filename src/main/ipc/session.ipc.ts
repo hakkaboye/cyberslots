@@ -184,8 +184,8 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
   handle(IPC.sessionContinue, (_e, sessionId: string) => sessions.continueTurn(sessionId));
   handle(IPC.sessionShadowRefusal, (_e, sessionId: string) => sessions.shadowRefusalFor(sessionId));
-  handle(IPC.sessionChangesList, (_e, sessionId: string, opts?: { fresh?: boolean }) =>
-    sessions.changesList(sessionId, opts?.fresh ? { fresh: true } : undefined),
+  handle(IPC.sessionChangesList, (_e, sessionId: string, opts?: { fresh?: boolean; mode?: 'cached' | 'revalidate' | 'safetyGate' }) =>
+    sessions.changesList(sessionId, opts),
   );
   handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>
     sessions.changesDiff(sessionId, path),

@@ -7,7 +7,7 @@
 import type { DerivedSessionKind } from './sessionPolicy';
 import type { EffortSwitchEffect } from './effortSwitchEffect';
 import type { ModelSwitchEffect } from './modelSwitchEffect';
-import type { ChangeGitState } from './changesVisibility';
+import type { ChangeGitState, ChangesListOptions } from './changesVisibility';
 import type { TurnChangesResult, TurnChangesSummaryResult, TurnFileDiffResult } from './turnChanges';
 import type { AppUpdateState } from './appUpdate';
 import type { StarPromptState } from './starPrompt';
@@ -2306,7 +2306,7 @@ export interface CyberSlotsApi {
    *  切会话/重连后补拉（事件只在状态变化时下发）。 */
   sessionShadowRefusal(sessionId: string): Promise<ShadowRefusal | null>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
-  sessionChangesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]>;
+  sessionChangesList(sessionId: string, opts?: ChangesListOptions): Promise<SessionChangeEntry[]>;
   /** 单文件编辑前/后内容（diff 视图）。 */
   sessionChangesDiff(sessionId: string, path: string): Promise<SessionChangeDiff>;
   /** 回退（默认只撤销本会话的改动，保留其他会话/手改）；path 省略 = 全部回退；

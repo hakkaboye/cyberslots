@@ -48,7 +48,12 @@ import { DRAFT_DOCUMENT_ACCEPT, draftDocumentsToPayload } from '../services/atta
 import { haptics } from '../services/haptics';
 import { addImageFiles } from '../services/images';
 import { invalidateMobilePendingSummaryCache } from '../services/mobileHostCaches';
-import { CHANGES_SETTLE_DELAYS_MS, resolveVisibleChanges } from '@shared/changesVisibility';
+import {
+  CHANGES_SETTLE_DELAYS_MS,
+  mergeChangesListMode,
+  resolveVisibleChanges,
+  type ChangesListMode,
+} from '@shared/changesVisibility';
 import type { RaceArtifactSelection } from '@shared/types';
 import { selectionChipLabeler, selectionChipMarker } from '@shared/selectionChips';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -1182,7 +1187,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     mountGen: number;
     promise: Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }>;
     pendingRefresh: boolean;
-    pendingFresh: boolean;
+    pendingMode: ChangesListMode | null;
     pendingWaiters: Array<{
       throwOnError: boolean;
       resolve: (v: { entries: RemoteSessionChangeEntry[]; applied: boolean }) => void;
@@ -1190,13 +1195,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }>;
   } | null>(null);
   const fetchSessionChangesNow = useCallback(
-    async (throwOnError = false, fresh = false): Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }> => {
+    async (
+      throwOnError = false,
+      mode: ChangesListMode = 'cached',
+    ): Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }> => {
       const sid = sessionId;
       const mountGen = changesMountGenRef.current;
       const inFlight = changesFlightRef.current;
       if (inFlight && inFlight.sessionId === sid && inFlight.mountGen === mountGen) {
         inFlight.pendingRefresh = true;
-        if (fresh) inFlight.pendingFresh = true;
+        inFlight.pendingMode = mergeChangesListMode(inFlight.pendingMode, mode);
         if (!throwOnError) return inFlight.promise;
         return new Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }>((resolve, reject) => {
           inFlight.pendingWaiters.push({ throwOnError: true, resolve, reject });
@@ -1207,7 +1215,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         sessionId: sid,
         mountGen,
         pendingRefresh: false,
-        pendingFresh: false,
+        pendingMode: null as ChangesListMode | null,
         pendingWaiters: [] as Array<{
           throwOnError: boolean;
           resolve: (v: { entries: RemoteSessionChangeEntry[]; applied: boolean }) => void;
@@ -1219,7 +1227,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         try {
           const entries = await client.call<RemoteSessionChangeEntry[]>(
             'session.changesList',
-            { sessionId: sid, ...(fresh ? { fresh: true } : {}) },
+            {
+              sessionId: sid,
+              ...(mode !== 'cached' ? { mode } : {}),
+              ...(mode === 'safetyGate' ? { fresh: true } : {}),
+            },
             30_000,
           );
           if (mountGen !== changesMountGenRef.current || req !== changesReqSeqRef.current) {
@@ -1246,8 +1258,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               changesMountGenRef.current === mountGen;
             if (rerun && stillValid) {
               const needThrow = waiters.some((w) => w.throwOnError);
-              const nextFresh = flight.pendingFresh;
-              const nextP = fetchSessionChangesNow(needThrow, nextFresh);
+              const nextMode = flight.pendingMode ?? 'cached';
+              const nextP = fetchSessionChangesNow(needThrow, nextMode);
               nextP.then(
                 (res) => {
                   for (const w of waiters) w.resolve(res);
@@ -1270,7 +1282,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionId],
   );
-  const requestChangesRefresh = useCallback(() => fetchSessionChangesNow(true, true), [fetchSessionChangesNow]);
+  const requestChangesRefresh = useCallback(() => fetchSessionChangesNow(true, 'safetyGate'), [fetchSessionChangesNow]);
   useEffect(() => {
     changesMountGenRef.current += 1;
     changesFlightRef.current = null;
@@ -1282,22 +1294,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useEffect(() => {
     if (effectiveArchivedView) return;
     const timers: ReturnType<typeof setTimeout>[] = [];
-    // 自动挂载 / status / messagesInvalidated 刷新走普通单飞缓存口径，不再强制 fresh:true 打穿后端根缓存；
-    // 手动下拉刷新与 session.changesInvalidated / 终端关闭 / 回前台仍传 fresh:true。
-    void fetchSessionChangesNow(false, false);
-    CHANGES_SETTLE_DELAYS_MS.forEach((delay) => timers.push(setTimeout(() => void fetchSessionChangesNow(false), delay)));
+    // 自动挂载 / status / messagesInvalidated 刷新走 cached 单飞缓存；
+    // 被动外部刷新走 revalidate；手动下拉刷新走 safetyGate（fresh:true）。
+    void fetchSessionChangesNow(false, 'cached');
+    CHANGES_SETTLE_DELAYS_MS.forEach((delay) =>
+      timers.push(setTimeout(() => void fetchSessionChangesNow(false, 'cached'), delay)),
+    );
     return () => {
       // 同会话 workspaceRefreshKey 变更只清理 settle timers，绝不递增失效代次（否则会杀死在途 trailing 补拉）。
       timers.forEach(clearTimeout);
     };
   }, [sessionId, workspaceRefreshKey, effectiveArchivedView, fetchSessionChangesNow]);
-  // 外部提交/重置信号（终端关闭、回前台、Worktree 快捷提交/合流）：单拍即查，不再叠 900/1800ms 补拉。
+  // 外部提交/重置信号（终端关闭、回前台、Worktree 快捷提交/合流、changesInvalidated）：单拍 revalidate。
   const prevChangesExtRef = useRef({ sessionId, tick: changesExternalTick });
   useEffect(() => {
     const prev = prevChangesExtRef.current;
     prevChangesExtRef.current = { sessionId, tick: changesExternalTick };
     if (effectiveArchivedView || prev.sessionId !== sessionId || prev.tick === changesExternalTick) return;
-    void fetchSessionChangesNow(false, true);
+    void fetchSessionChangesNow(false, 'revalidate');
   }, [sessionId, changesExternalTick, effectiveArchivedView, fetchSessionChangesNow]);
 
   const shadowRefusalDismissed = useRemoteStore((s) => s.shadowRefusalDismissed[sessionId]);

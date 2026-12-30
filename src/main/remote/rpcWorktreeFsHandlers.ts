@@ -394,9 +394,13 @@ export async function fsGitBase(host: RpcWorktreeFsHost, params: Record<string, 
 export async function sessionChangesList(host: RpcWorktreeFsHost, params: Record<string, unknown>, ctx: RpcCtx): Promise<RemoteSessionChangeEntry[]> {
     const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
     const t0 = Date.now();
+    const rawMode =
+      params.mode === 'cached' || params.mode === 'revalidate' || params.mode === 'safetyGate'
+        ? params.mode
+        : undefined;
     const entries = await host.deps.sessions.changesList(
       meta.id,
-      params.fresh === true ? { fresh: true } : undefined,
+      rawMode ? { mode: rawMode, ...(params.fresh === true ? { fresh: true } : {}) } : params.fresh === true ? { fresh: true } : undefined,
     );
     const listMs = Date.now() - t0;
     // 成因：本次查到几条变更、其中多少条来自其它会话的合并账（多会话共享检出时

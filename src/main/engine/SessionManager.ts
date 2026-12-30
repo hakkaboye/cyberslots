@@ -205,6 +205,7 @@ import { projectMetasForBroadcast } from './session/sessionTypes';
 import { SessionPersistenceCoordinator, reconcileLoadedMessages } from './session/sessionPersistenceHelpers';
 import { SessionUsageLedgerCoordinator, normalizeModelName, rowSegments } from './session/sessionUsageLedgerCoordinator';
 import type { SessionUsageRuntimeCoordinator } from './session/sessionUsageRuntimeCoordinator';
+import { SessionUsageAsyncCoordinator } from './session/sessionUsageCostAsync';
 import type { SessionDomainEventPort } from './session/domainEventPort';
 import type { SessionEventRouter } from './session/sessionEventRouter';
 import type { SessionSwitchCoordinator } from './session/sessionSwitchCoordinator';
@@ -267,6 +268,7 @@ export class SessionManager implements SessionPort {
   private readonly persistenceCoordinator: SessionPersistenceCoordinator;
   private readonly usageLedgerCoordinator: SessionUsageLedgerCoordinator;
   private readonly usageRuntimeCoordinator: SessionUsageRuntimeCoordinator;
+  private readonly usageAsyncCoordinator: SessionUsageAsyncCoordinator;
   private readonly eventRouter: SessionEventRouter;
   private readonly switchCoordinator: SessionSwitchCoordinator;
   private readonly promptCoordinator: SessionPromptCoordinator;
@@ -952,6 +954,23 @@ export class SessionManager implements SessionPort {
     this.persistenceCoordinator = assembled.persistenceCoordinator;
     this.usageLedgerCoordinator = assembled.usageLedgerCoordinator;
     this.usageRuntimeCoordinator = assembled.usageRuntimeCoordinator;
+    this.usageAsyncCoordinator = new SessionUsageAsyncCoordinator({
+      sessions: this.sessions,
+      settings: this.settings,
+      messageStore: this.messageStore,
+      usageLedgerCoordinator: this.usageLedgerCoordinator,
+      usageLedger: this.usageLedger,
+      usageRollbackLedger: this.usageRollbackLedger,
+      usageCheckpointLedger: this.usageCheckpointLedger,
+      directUsage: this.directUsage,
+      messagesFile: (sessionId) => this.messagesFile(sessionId),
+      policyOf: (meta) => this.policyOf(meta),
+      raceRoleSessionsOf: (sessionId) => this.raceRoleSessionsOf(sessionId),
+      derivedSessionSources: (sessionId) => this.derivedRegistry.derivedSessionSources(sessionId),
+      derivedClosedSnapshots: (sessionId) => this.derivedRegistry.derivedClosedSnapshots(sessionId),
+      tagsUsageRepairedOnWrite: (engine) => registry.tagsUsageRepairedOnWrite(engine),
+      turnUsageCosts: (sessionId, turns) => this.turnUsageCosts(sessionId, turns),
+    });
     this.eventRouter = assembled.eventRouter;
     this.switchCoordinator = assembled.switchCoordinator;
     this.promptCoordinator = assembled.promptCoordinator;
@@ -2009,7 +2028,10 @@ export class SessionManager implements SessionPort {
   }
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。 */
-  async changesList(sessionId: string, opts?: { fresh?: boolean }): Promise<SessionChangeEntry[]> {
+  async changesList(
+    sessionId: string,
+    opts?: import('@shared/changesVisibility').ChangesListOptions,
+  ): Promise<SessionChangeEntry[]> {
     return this.lifecycleOpsCoordinator.changesList(sessionId, opts);
   }
 
@@ -2061,8 +2083,12 @@ export class SessionManager implements SessionPort {
       }
     }
     this.lifecycleOpsCoordinator.invalidateChangesSession(sessionId);
-    this.changes.clearDiffCaches?.();
-    return this.lifecycleOpsCoordinator.changesList(sessionId);
+    if (s) {
+      this.changes.clearDiffCachesForSession?.(sessionId, s.meta.cwd);
+    } else {
+      this.changes.clearDiffCaches?.();
+    }
+    return this.lifecycleOpsCoordinator.changesList(sessionId, { mode: 'safetyGate' });
   }
 
   async pathClaimants(
@@ -2163,8 +2189,7 @@ export class SessionManager implements SessionPort {
   }
 
   async invalidateChangesForTarget(targetKey: string, scope: 'checkout' | 'repo'): Promise<void> {
-    this.changes.clearDiffCaches?.();
-    invalidateGitClassifyInflight(scope === 'checkout' ? targetKey : undefined);
+    invalidateGitClassifyInflight(targetKey, scope);
     const norm = (p: string): string => {
       try {
         return workspacePathKey(canonicalWorkspaceRoot(p));
@@ -2174,6 +2199,7 @@ export class SessionManager implements SessionPort {
     };
     const needle = scope === 'checkout' ? norm(targetKey) : targetKey;
     const needlePrefix = needle.endsWith('/') ? needle : `${needle}/`;
+    const affectedRoots = new Set<string>(scope === 'checkout' ? [targetKey] : []);
     const lockCache = new Map<string, string>();
     const topCache = new Map<string, string>();
     const getLockKey = async (r: string): Promise<string> => {
@@ -2193,6 +2219,7 @@ export class SessionManager implements SessionPort {
       topCache.set(k, top);
       return top;
     };
+    const matchedSessionIds: string[] = [];
     for (const s of this.sessions.values()) {
       if (s.meta.chatMode !== 'work') continue;
       const roots = new Set<string>(this.effectiveWorkspaceRoots(s.meta));
@@ -2204,19 +2231,25 @@ export class SessionManager implements SessionPort {
           const rk = norm(r);
           if (rk === needle || (rk.startsWith(needlePrefix) && (await getTopKey(r)) === needle)) {
             matched = true;
-            break;
+            affectedRoots.add(r);
           }
         } else {
           if ((await getLockKey(r)) === needle) {
             matched = true;
-            break;
+            affectedRoots.add(r);
           }
         }
       }
       if (matched) {
-        this.lifecycleOpsCoordinator.invalidateChangesSession(s.meta.id);
-        this.eventRouter.domainEvents.emitSessionChangesInvalidated(s.meta.id);
+        matchedSessionIds.push(s.meta.id);
       }
+    }
+    if (affectedRoots.size > 0) {
+      this.changes.clearDiffCaches?.([...affectedRoots]);
+    }
+    for (const sid of matchedSessionIds) {
+      this.lifecycleOpsCoordinator.invalidateChangesSession(sid);
+      this.eventRouter.domainEvents.emitSessionChangesInvalidated(sid);
     }
   }
 
@@ -2957,10 +2990,11 @@ export class SessionManager implements SessionPort {
   }
 
   async delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void> {
-    return this.persistenceCoordinator.contextSeedStore.withReady(
+    await this.persistenceCoordinator.contextSeedStore.withReady(
       () => this.lifecycleOpsCoordinator.delete(sessionId, opts),
       { sessionId },
     );
+    await this.changes.flushLedgers(sessionId);
   }
 
   /** worktree 删除预检（渲染层确认框数据源）；非 worktree 会话 = null。 */
@@ -3520,6 +3554,19 @@ export class SessionManager implements SessionPort {
     return this.usageRuntimeCoordinator.sessionUsageCost(sessionId);
   }
 
+  /** 非驻留异步版单会话累计费用：冷会话全程走 `readMessagesColdAsync`，零同步读盘、不污染常驻集。 */
+  sessionUsageCostAsync(sessionId: string): Promise<SessionUsageCost> {
+    return this.usageAsyncCoordinator.sessionUsageCostAsync(sessionId);
+  }
+
+  /** 手机端单回合预估费用异步入口：冷读定位目标 `turn_end`，零 `MessageStore.get()`。 */
+  sessionTurnUsageCostsAsync(
+    sessionId: string,
+    messageIds: ReadonlySet<string>,
+  ): Promise<import('@shared/remote').RemoteTurnUsageCost[]> {
+    return this.usageAsyncCoordinator.sessionTurnUsageCostsAsync(sessionId, messageIds);
+  }
+
   /** 读取单会话当前累计用量与费用快照（不含赛马归并；用于派生会话终止回收前留档）。 */
   snapshotSessionUsage(sessionId: string): {
     usage: UsageInfo;
@@ -3555,6 +3602,11 @@ export class SessionManager implements SessionPort {
   /** 聚合各会话消息文件里的 turn_end 用量（含统一折算 USD 的费用估算）：requests 口径为 */
   usageStats(query: UsageStatsQuery): UsageStatsResult {
     return this.usageLedgerCoordinator.usageStats(query);
+  }
+
+  /** 异步全量用量统计：冷会话零 `statSync`/`readFileSync`，有界并发 + 8ms 时间片让出事件循环。 */
+  usageStatsAsync(query: UsageStatsQuery): Promise<UsageStatsResult> {
+    return this.usageAsyncCoordinator.usageStatsAsync(query);
   }
 
   /** 会话的**权威来源行**（幻影检查点行判据的比对基）：消息文件 `turn_end` ∪ 回退台账 ∪ 删除台账。 */
@@ -3602,9 +3654,11 @@ export class SessionManager implements SessionPort {
     this.eventRouter.disposeAllSessionResources();
     await this.runtimeLifecycle.disposeAll();
     this.sharedMcpRouter?.retireAllDirectSessions();
+    await this.changes.flushLedgers();
     await this.messageMetaIndex.dispose();
     this.turnInvariants.dispose();
     this.towerOps.clearAll();
+    this.usageAsyncCoordinator.clearAll();
     disposeAllManagerState(this.lifecycleResetHost);
     this.runtimeWireRecorders.clear();
   }

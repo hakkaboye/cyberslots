@@ -44,8 +44,8 @@ import { isSafeShortBranchInput, isUrlLikeRemote } from '@shared/gitShip';
 import type { SessionWorktree } from '@shared/types';
 import { parsePorcelainV1Z, type PorcelainV1ZRecord } from '../util/gitPathspec';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { checkoutGitSnapshotService } from './checkoutGitSnapshotService';
 import { gitReadRaw, LIT, probeRepoHead } from './gitRunner';
-import { resolveRepoLockKey } from './repoWriteGate';
 import { isSharedDepLinkCandidate, isUnderSharedDepLinks, listSharedDepLinks } from './sharedDeps';
 import { probeRepoInfo } from './worktreeIsolateProbe';
 
@@ -88,8 +88,11 @@ export async function listGitRemotes(checkoutTop: string): Promise<string[]> {
   return res.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
-/** 探测仓库正在进行的 git 状态操作（单进程 7 参 `rev-parse --git-path`，兼容 linked worktree 与 sequencer/todo，契约 365；仅以 rebase-merge / rebase-apply 判定进行中 rebase，避免将完成后残留的 REBASE_HEAD 误报为进行中）。 */
-export async function detectRepoOpInProgress(checkoutTop: string): Promise<GitRepoOpKind | undefined> {
+/** 探测仓库正在进行的 git 状态操作（已知 gitDir 时直接异步 stat 零子进程，否则单进程 7 参 `rev-parse --git-path`，兼容 linked worktree 与 sequencer/todo，契约 365）。 */
+export async function detectRepoOpInProgress(
+  checkoutTop: string,
+  knownGitDir?: string,
+): Promise<GitRepoOpKind | undefined> {
   const checks: ReadonlyArray<{ marker: string; kind: GitRepoOpKind | 'sequencer' }> = [
     { marker: 'MERGE_HEAD', kind: 'merge' },
     { marker: 'rebase-merge', kind: 'rebase' },
@@ -99,20 +102,25 @@ export async function detectRepoOpInProgress(checkoutTop: string): Promise<GitRe
     { marker: 'BISECT_LOG', kind: 'bisect' },
     { marker: 'sequencer/todo', kind: 'sequencer' },
   ];
-  const args = ['rev-parse', ...checks.flatMap((c) => ['--git-path', c.marker])];
-  const res = await gitReadRaw(checkoutTop, args, 5000);
-  if (res.code !== 0) {
-    throw new Error(res.stderr || `git rev-parse --git-path exited ${res.code}`);
-  }
-  const lines = res.stdout.split(/\r?\n/);
-  if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  if (lines.length !== checks.length) {
-    throw new Error(`git rev-parse --git-path line count mismatch (expected ${checks.length}, got ${lines.length})`);
+  let resolvedPaths: string[];
+  if (knownGitDir) {
+    resolvedPaths = checks.map((c) => join(knownGitDir, c.marker));
+  } else {
+    const args = ['rev-parse', ...checks.flatMap((c) => ['--git-path', c.marker])];
+    const res = await gitReadRaw(checkoutTop, args, 5000);
+    if (res.code !== 0) {
+      throw new Error(res.stderr || `git rev-parse --git-path exited ${res.code}`);
+    }
+    const lines = res.stdout.split(/\r?\n/);
+    if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    if (lines.length !== checks.length) {
+      throw new Error(`git rev-parse --git-path line count mismatch (expected ${checks.length}, got ${lines.length})`);
+    }
+    resolvedPaths = lines.map((rawPath) => (rawPath ? (isAbsolute(rawPath) ? rawPath : join(checkoutTop, rawPath)) : ''));
   }
   for (let i = 0; i < checks.length; i += 1) {
-    const rawPath = lines[i]!;
-    if (!rawPath) continue;
-    const abs = isAbsolute(rawPath) ? rawPath : join(checkoutTop, rawPath);
+    const abs = resolvedPaths[i]!;
+    if (!abs) continue;
     const state = await probePathExists(abs);
     if (state === 'error') throw new Error(`cannot inspect git op marker ${checks[i]!.marker}`);
     if (state !== 'exists') continue;
@@ -588,12 +596,20 @@ export interface ExpandedPorcelainResult {
  * 只读轻量 dirtyCount 探测：单次 `-unormal` porcelain + 按需 `isSharedDepLinkCandidate` O(depth) 判定，
  * 避免全树 `findPackageRoots` 扫描与 `-uall` 巨目录展开。
  */
-export async function probePorcelainSummary(checkoutTop: string): Promise<{ dirtyCount: number }> {
-  const rawRes = await gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT);
-  if (rawRes.code !== 0) {
-    throw new Error(rawRes.stderr || `git status failed with code ${rawRes.code}`);
+export async function probePorcelainSummary(
+  checkoutTop: string,
+  preRecords?: readonly PorcelainV1ZRecord[],
+): Promise<{ dirtyCount: number }> {
+  let rawRecords: readonly PorcelainV1ZRecord[];
+  if (preRecords !== undefined) {
+    rawRecords = preRecords;
+  } else {
+    const rawRes = await gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT);
+    if (rawRes.code !== 0) {
+      throw new Error(rawRes.stderr || `git status failed with code ${rawRes.code}`);
+    }
+    rawRecords = parsePorcelainV1Z(rawRes.stdout);
   }
-  const rawRecords = parsePorcelainV1Z(rawRes.stdout);
   const paths = new Set<string>();
   const linkChecks = new Map<string, Promise<boolean>>();
   for (const rec of rawRecords) {
@@ -617,16 +633,27 @@ export async function probePorcelainSummary(checkoutTop: string): Promise<{ dirt
  * - 遇到折叠的未跟踪目录 `?? dir/`（尾斜杠且非 symlink）时局部调 `-uall` 展开叶子；
  * - 跳过 sharedDeps 软链与嵌套 `.git` 目录（防止巨型未跟踪目录扫爆或误把 node_modules 软链带入）。
  */
-export async function expandPorcelainEntries(checkoutTop: string): Promise<ExpandedPorcelainResult> {
-  const [rawRes, depLinks] = await Promise.all([
-    gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT),
-    listSharedDepLinks(checkoutTop),
-  ]);
-  if (rawRes.code !== 0) {
-    throw new Error(rawRes.stderr || `git status failed with code ${rawRes.code}`);
+export async function expandPorcelainEntries(
+  checkoutTop: string,
+  preRecords?: readonly PorcelainV1ZRecord[],
+): Promise<ExpandedPorcelainResult> {
+  let rawRecords: readonly PorcelainV1ZRecord[];
+  let depLinks: string[];
+  if (preRecords !== undefined) {
+    rawRecords = preRecords;
+    depLinks = await listSharedDepLinks(checkoutTop);
+  } else {
+    const [rawRes, links] = await Promise.all([
+      gitReadRaw(checkoutTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30_000, LIT),
+      listSharedDepLinks(checkoutTop),
+    ]);
+    if (rawRes.code !== 0) {
+      throw new Error(rawRes.stderr || `git status failed with code ${rawRes.code}`);
+    }
+    rawRecords = parsePorcelainV1Z(rawRes.stdout);
+    depLinks = links;
   }
   const linkSet = new Set(depLinks.map((l) => (l.endsWith('/') ? l.slice(0, -1) : l)));
-  const rawRecords = parsePorcelainV1Z(rawRes.stdout);
   const records: PorcelainV1ZRecord[] = [];
   const byPath = new Map<string, string[]>();
 
@@ -766,75 +793,130 @@ export interface ProbeRepoResult {
   porcelain?: ExpandedPorcelainResult;
 }
 
+interface CachedGitShipExtra {
+  remotes: string[];
+  lastCommit?: { hash: string; subject: string };
+  pushResolution: PushTargetResolution;
+  pushAhead?: number;
+  pushBehind?: number;
+  mergeAhead?: number;
+}
+
 export async function probeCheckoutGitStatus(
   checkoutTop: string,
   repoRoot: string,
-  opts?: { worktreeEntry?: { branch: string; baseCommit: string }; includePorcelain?: boolean },
+  opts?: { worktreeEntry?: { branch: string; baseCommit: string }; includePorcelain?: boolean; fresh?: boolean },
 ): Promise<ProbeRepoResult> {
-  const checkoutKey = workspacePathKey(canonicalWorkspaceRoot(checkoutTop));
-  const repoLockKey = await resolveRepoLockKey(checkoutTop, { strict: true });
+  const snapRes = await checkoutGitSnapshotService.getCheckoutSnapshot(checkoutTop, { fresh: opts?.fresh });
+  if (snapRes.kind !== 'ok') {
+    throw new Error(snapRes.kind === 'error' ? snapRes.reason : 'not a git repository');
+  }
+  const { snapshot } = snapRes;
+  const checkoutKey = snapshot.identity.checkoutKey;
+  const repoLockKey = snapshot.identity.repoLockKey;
   const isLinkedWorktree = workspacePathKey(canonicalWorkspaceRoot(repoRoot)) !== checkoutKey;
+  const hasLocalCommit = snapshot.head.kind === 'sha';
+  const headSha = snapshot.head.kind === 'sha' ? snapshot.head.sha : undefined;
+  const branch = snapshot.branch;
+  const detached = snapshot.detached;
+  const unborn = snapshot.unborn;
+  if (unborn && !branch) {
+    throw new Error('failed to resolve unborn branch name');
+  }
 
-  const [headInfo, remotes, opInProgress, porcelainResult] = await Promise.all([
-    readHeadAndBranch(checkoutTop),
-    listGitRemotes(checkoutTop),
-    detectRepoOpInProgress(checkoutTop),
-    opts?.includePorcelain ? expandPorcelainEntries(checkoutTop) : probePorcelainSummary(checkoutTop),
+  const [opInProgress, porcelainResult] = await Promise.all([
+    detectRepoOpInProgress(checkoutTop, snapshot.identity.gitDir),
+    opts?.includePorcelain
+      ? expandPorcelainEntries(checkoutTop, snapshot.records)
+      : probePorcelainSummary(checkoutTop, snapshot.records),
   ]);
   const fullPorcelain = opts?.includePorcelain ? (porcelainResult as ExpandedPorcelainResult) : undefined;
 
-  let pushResolution: PushTargetResolution = {
-    kind: 'no-remote',
-    hasUpstream: false,
-    pushMismatch: false,
-  };
-  if (!headInfo.unborn && !headInfo.detached && headInfo.branch) {
-    pushResolution = await resolvePushTarget(checkoutTop, headInfo.branch, remotes);
-    if (pushResolution.kind === 'probe-failed') {
-      throw new Error(pushResolution.reason ?? 'resolvePushTarget probe failed');
+  const extraKey = snapshot.refsSig
+    ? `${headSha ?? 'unborn'}\0${branch}\0${opts?.worktreeEntry?.baseCommit ?? ''}\0${snapshot.refsSig}`
+    : null;
+  const cachedExtra =
+    !opts?.fresh && extraKey
+      ? checkoutGitSnapshotService.getCachedGitShipExtra<CachedGitShipExtra>(checkoutKey, extraKey)
+      : undefined;
+
+  let extra: CachedGitShipExtra;
+  if (cachedExtra) {
+    extra = cachedExtra;
+  } else {
+    const [remotes, lastCommit] = await Promise.all([
+      listGitRemotes(checkoutTop),
+      hasLocalCommit
+        ? gitReadRaw(checkoutTop, ['log', '-1', '--format=%h%x00%s'], 5000).then((logRes) => {
+            if (logRes.code === 0 && logRes.stdout.trim()) {
+              const [hash, subject] = logRes.stdout.trim().split('\0');
+              if (hash) return { hash, subject: subject ?? '' };
+            }
+            return undefined;
+          })
+        : Promise.resolve(undefined),
+    ]);
+
+    let pushResolution: PushTargetResolution = {
+      kind: 'no-remote',
+      hasUpstream: false,
+      pushMismatch: false,
+    };
+    if (!unborn && !detached && branch) {
+      pushResolution = await resolvePushTarget(checkoutTop, branch, remotes);
+      if (pushResolution.kind === 'probe-failed') {
+        throw new Error(pushResolution.reason ?? 'resolvePushTarget probe failed');
+      }
+    }
+
+    let pushAhead: number | undefined;
+    let pushBehind: number | undefined;
+    if (
+      hasLocalCommit &&
+      pushResolution.kind === 'resolved' &&
+      pushResolution.remote &&
+      pushResolution.remoteBranch
+    ) {
+      const counts = await revListLeftRight(
+        checkoutTop,
+        `refs/remotes/${pushResolution.remote}/${pushResolution.remoteBranch}`,
+        'HEAD',
+      );
+      if (counts) {
+        pushAhead = counts.ahead;
+        pushBehind = counts.behind;
+      }
+    } else if (
+      hasLocalCommit &&
+      pushResolution.upstreamRemote &&
+      pushResolution.upstreamBranch
+    ) {
+      const counts = await revListLeftRight(
+        checkoutTop,
+        `refs/remotes/${pushResolution.upstreamRemote}/${pushResolution.upstreamBranch}`,
+        'HEAD',
+      );
+      if (counts) {
+        pushAhead = counts.ahead;
+        pushBehind = counts.behind;
+      }
+    }
+
+    let mergeAhead: number | undefined;
+    if (opts?.worktreeEntry && hasLocalCommit) {
+      const range = opts.worktreeEntry.baseCommit ? `${opts.worktreeEntry.baseCommit}..HEAD` : 'HEAD';
+      const countRes = await gitReadRaw(checkoutTop, ['rev-list', '--count', range], 5000);
+      const n = Number(countRes.stdout.trim());
+      if (countRes.code === 0 && Number.isFinite(n)) mergeAhead = n;
+    }
+
+    extra = { remotes, lastCommit, pushResolution, pushAhead, pushBehind, mergeAhead };
+    if (extraKey) {
+      checkoutGitSnapshotService.setCachedGitShipExtra(checkoutKey, extraKey, extra);
     }
   }
 
-  let pushAhead: number | undefined;
-  let pushBehind: number | undefined;
-  if (
-    headInfo.hasLocalCommit &&
-    pushResolution.kind === 'resolved' &&
-    pushResolution.remote &&
-    pushResolution.remoteBranch
-  ) {
-    const counts = await revListLeftRight(
-      checkoutTop,
-      `refs/remotes/${pushResolution.remote}/${pushResolution.remoteBranch}`,
-      'HEAD',
-    );
-    if (counts) {
-      pushAhead = counts.ahead;
-      pushBehind = counts.behind;
-    }
-  } else if (
-    headInfo.hasLocalCommit &&
-    pushResolution.upstreamRemote &&
-    pushResolution.upstreamBranch
-  ) {
-    const counts = await revListLeftRight(
-      checkoutTop,
-      `refs/remotes/${pushResolution.upstreamRemote}/${pushResolution.upstreamBranch}`,
-      'HEAD',
-    );
-    if (counts) {
-      pushAhead = counts.ahead;
-      pushBehind = counts.behind;
-    }
-  }
-
-  let mergeAhead: number | undefined;
-  if (opts?.worktreeEntry && headInfo.hasLocalCommit) {
-    const range = opts.worktreeEntry.baseCommit ? `${opts.worktreeEntry.baseCommit}..HEAD` : 'HEAD';
-    const countRes = await gitReadRaw(checkoutTop, ['rev-list', '--count', range], 5000);
-    const n = Number(countRes.stdout.trim());
-    if (countRes.code === 0 && Number.isFinite(n)) mergeAhead = n;
-  }
+  const { remotes, lastCommit, pushResolution, pushAhead, pushBehind, mergeAhead } = extra;
 
   const status: GitRepoStatus = {
     checkoutKey,
@@ -842,11 +924,11 @@ export async function probeCheckoutGitStatus(
     checkoutTop,
     repoRoot,
     isLinkedWorktree,
-    branch: headInfo.branch,
-    detached: headInfo.detached,
-    unborn: headInfo.unborn,
-    hasLocalCommit: headInfo.hasLocalCommit,
-    ...(headInfo.headSha ? { headSha: headInfo.headSha } : {}),
+    branch,
+    detached,
+    unborn,
+    hasLocalCommit,
+    ...(headSha ? { headSha } : {}),
     ...(opInProgress ? { opInProgress } : {}),
     hasUpstream: pushResolution.hasUpstream,
     ...(pushResolution.upstreamRemote ? { upstreamRemote: pushResolution.upstreamRemote } : {}),
@@ -859,7 +941,7 @@ export async function probeCheckoutGitStatus(
     ...(pushBehind !== undefined ? { pushBehind } : {}),
     ...(mergeAhead !== undefined ? { mergeAhead } : {}),
     remotes,
-    ...(headInfo.lastCommit ? { lastCommit: headInfo.lastCommit } : {}),
+    ...(lastCommit ? { lastCommit } : {}),
     dirtyCount: porcelainResult.dirtyCount,
   };
 
@@ -961,6 +1043,7 @@ export async function probeSessionGitStatus(
   roots: readonly string[],
   activeCwd: string,
   worktree?: SessionWorktree,
+  opts?: { fresh?: boolean },
 ): Promise<SessionGitStatus> {
   const seenCheckouts = new Map<string, { checkoutTop: string; repoRoot: string; folder: string }>();
   const nonGitRoots: string[] = [];
@@ -1002,6 +1085,7 @@ export async function probeSessionGitStatus(
     try {
       const probed = await probeCheckoutGitStatus(entry.checkoutTop, entry.repoRoot, {
         ...(wtEntry ? { worktreeEntry: { branch: wtEntry.branch, baseCommit: wtEntry.baseCommit } } : {}),
+        ...(opts?.fresh ? { fresh: true } : {}),
       });
       repos.push(probed.status);
     } catch (err) {

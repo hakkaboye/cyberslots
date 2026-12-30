@@ -103,7 +103,7 @@ export class GitShipAppService {
     const roots = this.deps.sessions.effectiveWorkspaceRoots(meta);
     const entry: StatusFlightEntry = {
       gen,
-      promise: probeSessionGitStatus(roots, meta.cwd, meta.worktree)
+      promise: probeSessionGitStatus(roots, meta.cwd, meta.worktree, { fresh })
         .then((data) => {
           if ((this.statusGen.get(sessionId) ?? 0) === gen) {
             this.statusCache.set(sessionId, { at: Date.now(), data });

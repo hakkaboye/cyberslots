@@ -1182,6 +1182,7 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
       tracker.noteEdit(noTurnSid, noTurnAbs, repo, { toolCallId: 'tc-nt', status: 'in_progress' });
       writeFileSync(noTurnAbs, 'AI_NT=1\n');
       tracker.noteEdit(noTurnSid, noTurnAbs, repo, { toolCallId: 'tc-nt', status: 'completed' });
+      await tracker.flushLedgers(noTurnSid);
       // 取消忽略但故意不跑 scanTurnEnd（模拟进程崩溃，无 turns）
       writeFileSync(rootIgnore, ['pruned-new.env', 'b2-new.env'].join('\n') + '\n');
       const reloadedTracker = new ChangeTracker();

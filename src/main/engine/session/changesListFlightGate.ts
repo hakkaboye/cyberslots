@@ -8,7 +8,33 @@
  *  - 写操作（revert / accept / undoRevert / undoToMessage / link / absorb / revertBuilderSessions）
  *    通过 `invalidateSession(sessionId)` 精确失效该会话全部 cwd 键，不影响其他会话并发复用。
  */
+import {
+  resolveChangesListMode,
+  type ChangesListMode,
+  type ChangesListOptions,
+} from '@shared/changesVisibility';
 import type { SessionChangeEntry } from '@shared/ipc';
+
+export interface ChangesListFlightSpec {
+  readonly mode: ChangesListMode;
+  /** 是否需要在单飞闸层清除旧飞行与会话根缓存（revalidate / safetyGate）。 */
+  readonly gateFresh: boolean;
+  /** 是否向真实 Git 分类器要求原子双检安全闸（仅 safetyGate）。 */
+  readonly classifyFresh: boolean;
+  /** ShadowGit 写锁忙时是否允许快返上次好快照并异步收敛（cached / revalidate）。 */
+  readonly allowStaleOnBusy: boolean;
+}
+
+/** 将外部 `ChangesListOptions` 解析为统一的三态执行规格（保持调用方零新增分支）。 */
+export function resolveChangesListFlightSpec(opts?: ChangesListOptions): ChangesListFlightSpec {
+  const mode = resolveChangesListMode(opts);
+  return {
+    mode,
+    gateFresh: mode !== 'cached',
+    classifyFresh: mode === 'safetyGate',
+    allowStaleOnBusy: mode !== 'safetyGate',
+  };
+}
 
 export interface ChangesListFlightRunOptions {
   /** 强制取代普通在飞计算并启动新一轮 fresh 计算；同代次并发 fresh 自动合并防踩踏。 */
