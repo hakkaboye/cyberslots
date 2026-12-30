@@ -413,8 +413,11 @@ export class RaceManager implements RaceSessionHost {
     let snapshot: ReturnType<typeof buildRaceContextSnapshot> = null;
     if (snapshotWanted) {
       if (!req.parentSessionId) throw new Error(L('缺少宿主会话，无法构建历史快照。', 'Host session is required to build the race context snapshot.'));
-      // 勾选 id 来自原始消息库；有效历史只负责内容。压缩后的合成 id 不得参与存在性校验。
-      const rawMessages = this.sessions.getMessages(req.parentSessionId);
+      // 勾选 id 来自原始消息库；构建持久化赛马快照前先水合外置侧车，确保脱离原会话后仍自包含。
+      const rawMessages =
+        typeof this.sessions.getHydratedMessagesSync === 'function'
+          ? this.sessions.getHydratedMessagesSync(req.parentSessionId)
+          : this.sessions.getMessages(req.parentSessionId);
       if (!hasManifest) {
         const selected = new Set(recipe.includedIds);
         const inheritedCount = rawMessages.filter((m) => m.kind === 'user' && selected.has(m.id)).reduce((n, m) => n + (m.kind === 'user' ? (m.attachments?.length ?? 0) : 0), 0);

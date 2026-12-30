@@ -15,7 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 
-import type { EngineEventEnvelope, EngineId, PermissionMode, SessionStatus, SteerCancelResult, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, PermissionMode, SessionStatus, SteerCancelResult, UnifiedMessage, UsageInfo } from '@shared/types';
 import type {
   AuditorRole,
   PreparedRaceCreateRequest,
@@ -179,6 +179,8 @@ export interface RaceSessionHost {
   steerCapabilities?(sessionId: string): { confirmable: boolean; cancellable: boolean } | undefined;
   /** 查询消息库中是否已落入指定 id 的用户回显气泡。 */
   hasMessageEcho?(sessionId: string, messageId: string): boolean;
+  /** 可选同步水合消息读口（确保赛马冻结快照含全部外置 patch/input/taskPrompt/selections 侧车正文）。 */
+  getHydratedMessagesSync?(sessionId: string): UnifiedMessage[];
   /** 会话是否仍存活（未被删除/归档）。ensureRole 用它避免复用死 id：
    *  角色会话被外部删除后（桌面归档页/未来入口），缓存的 g.sessions[role]
    *  会指向一个不存在的会话，prompt 抛 unknown session → 阶段永久报错循环。 */

@@ -59,6 +59,8 @@ export interface ClassifySessionChangesOptions {
   fresh?: boolean;
   /** 跳过 2s 工作树快照短缓存（不触发双 HEAD 探测），用于 revalidate 或文件 mtime 变动后防止读到旧 porcelain。 */
   snapshotFresh?: boolean;
+  /** 仅跳过早于该时间戳的既有工作树快照缓存（内部用于冷分类未命中时防预热干净快照误判脏文件，同时保留同批并发共享）。 */
+  bypassCachedSnapshotBeforeMs?: number;
 }
 
 export interface ClassifySessionChangesDetailedResult {
@@ -981,6 +983,7 @@ export async function classifySessionChangeGitStatesDetailed(
   let retries = 0;
   let forceSnapshotFresh = opts?.snapshotFresh === true;
   for (;;) {
+    const callStartedAt = Date.now();
     const startEpoch = compositeEpochForRoots(roots);
     if (!forceSnapshotFresh) {
       const cached = classifyResultCache.get(key);
@@ -1006,9 +1009,15 @@ export async function classifySessionChangeGitStatesDetailed(
       classifyResultCache.delete(key);
     }
 
-    const effectiveOpts = forceSnapshotFresh && !opts?.snapshotFresh
-      ? { ...opts, snapshotFresh: true }
-      : opts;
+    // classifyResultCache 未命中时（首次分类 / 超 200 条 / 基线变更），绝不信任调用前已缓存的干净工作树快照，
+    // 但仍通过 bypassCachedSnapshotBeforeMs 与同批并发的 fsService/gitShipProbe 共享新物化（O(1) 子进程）。
+    const effectiveOpts: ClassifySessionChangesOptions = {
+      ...opts,
+      ...(forceSnapshotFresh ? { snapshotFresh: true } : {}),
+      ...(!forceSnapshotFresh && opts?.bypassCachedSnapshotBeforeMs === undefined
+        ? { bypassCachedSnapshotBeforeMs: callStartedAt }
+        : {}),
+    };
     const run = runClassifySessionChangeGitStates(trackable, roots, effectiveOpts).finally(() => {
       if (classifyInflight.get(key)?.promise === run) classifyInflight.delete(key);
     });
@@ -1192,10 +1201,11 @@ async function runClassifySessionChangeGitStates(
           : resolvedEntries.find((item) => item.entry.baselineGitHead && GIT_SHA_RE.test(item.entry.baselineGitHead))
               ?.entry.baselineGitHead;
 
-      // 复用按 checkoutKey 单源物化的 Tier-1 快照（fresh 强制原子双检；snapshotFresh 跳过 2s 工作树短缓存）。
+      // 复用按 checkoutKey 单源物化的 Tier-1 快照（fresh 强制原子双检；snapshotFresh / bypassCachedSnapshotBeforeMs 防旧干净快照误判脏文件）。
       const snapRes = await checkoutGitSnapshotService.getCheckoutSnapshot(canonicalTop, {
         fresh: opts?.fresh,
         bypassSnapshotCache: opts?.snapshotFresh,
+        bypassCachedSnapshotBeforeMs: opts?.bypassCachedSnapshotBeforeMs,
         knownHeadForProbe,
       });
       if (snapRes.kind !== 'ok') {

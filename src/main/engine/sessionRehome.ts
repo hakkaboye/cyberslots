@@ -489,6 +489,8 @@ export interface CwdRehomeSessionRef {
 export interface CwdRehomeHost {
   readonly userDataDir?: string;
   getMessages(sessionId: string): UnifiedMessage[];
+  /** 可选异步水合消息读口（还原扩展侧车 patch/input/taskPrompt/selections 与子代理转录，防原生/文本交接丢上下文）。 */
+  getHydratedMessagesAsync?(sessionId: string): Promise<UnifiedMessage[]>;
   lookupSessionMeta(sessionId: string): SessionMeta | undefined;
   effectiveModelId(sessionId: string, meta: SessionMeta): string;
   settings(): AppSettings;
@@ -527,7 +529,9 @@ export async function runPrepareCwdRehome(
   trailingNote: string | undefined,
   mergeNote?: { id: string; text: string },
 ): Promise<void> {
-  const messages = host.getMessages(s.meta.id);
+  const messages = host.getHydratedMessagesAsync
+    ? await host.getHydratedMessagesAsync(s.meta.id)
+    : host.getMessages(s.meta.id);
   if (!cwdBoundResumeBlocked(s.meta, s.meta.engineSessionId) || !hasConversationalHistory(messages)) {
     s.meta.contextSeed = joinSeed(s.meta.contextSeed, trailingNote);
     host.persistMetas();
@@ -677,7 +681,9 @@ export async function runPendingNativeHandover(host: PendingInjectHost, s: CwdRe
     await fallbackEarly();
     return;
   }
-  const history = host.getMessages(sessionId);
+  const history = host.getHydratedMessagesAsync
+    ? await host.getHydratedMessagesAsync(sessionId)
+    : host.getMessages(sessionId);
   if (!history.length) {
     log.info('session', 'native injection skipped: no history to inject', { sessionId, engine });
     host.dropPendingHandoverReceipt(sessionId);

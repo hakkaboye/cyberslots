@@ -718,12 +718,16 @@ async function gitStatusInRepo(
       ? relPrefixRaw.replace(/\/+$/, '')
       : '';
   const relPrefixSlash = relPrefix ? `${relPrefix}/` : '';
+  const ci = snapshot.caseInsensitive;
+  const relPrefixCmp = ci ? relPrefix.toLowerCase() : relPrefix;
+  const relPrefixSlashCmp = ci ? relPrefixSlash.toLowerCase() : relPrefixSlash;
 
   const mapRepoRelToAbs = (repoRel: string): string | null => {
     const clean = repoRel.replace(/\/+$/, '');
     if (!relPrefix) return resolve(baseRoot, clean);
-    if (clean === relPrefix) return baseRoot;
-    if (clean.startsWith(relPrefixSlash)) {
+    const cleanCmp = ci ? clean.toLowerCase() : clean;
+    if (cleanCmp === relPrefixCmp) return baseRoot;
+    if (cleanCmp.startsWith(relPrefixSlashCmp)) {
       return resolve(baseRoot, clean.slice(relPrefixSlash.length));
     }
     return null;
@@ -736,7 +740,8 @@ async function gitStatusInRepo(
     if (!code) continue;
     if (rec.xy === '??' && rec.path.endsWith('/')) {
       const dirRel = rec.path.slice(0, -1);
-      if (relPrefix && (relPrefix === dirRel || relPrefix.startsWith(`${dirRel}/`))) {
+      const dirRelCmp = ci ? dirRel.toLowerCase() : dirRel;
+      if (relPrefix && (relPrefixCmp === dirRelCmp || relPrefixCmp.startsWith(`${dirRelCmp}/`))) {
         untrackedDirs.push({ gitPathspec: relPrefix, absDir: baseRoot, isRootAncestor: true });
         continue;
       }
@@ -788,7 +793,8 @@ async function gitStatusInRepo(
     const out: string[] = [];
     for (const rel of relIgnored) {
       const clean = rel.replace(/\/+$/, '');
-      if (relPrefix && (relPrefix === clean || relPrefix.startsWith(`${clean}/`))) {
+      const cleanCmp = ci ? clean.toLowerCase() : clean;
+      if (relPrefix && (relPrefixCmp === cleanCmp || relPrefixCmp.startsWith(`${cleanCmp}/`))) {
         out.push(baseRoot);
         continue;
       }

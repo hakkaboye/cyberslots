@@ -22,6 +22,8 @@ import { deriveUserPinLabel } from './messageBodySidecar';
 export interface MessageHistoryIndexHost {
   readonly isDeleting: (sessionId: string) => boolean;
   readonly deleteGenOf?: (sessionId: string) => number;
+  readonly stateGenOf?: (sessionId: string) => number;
+  readonly hasPendingEvict?: (sessionId: string) => boolean;
   readonly revFloorOf?: (sessionId: string) => number;
   readonly awaitPendingEvict?: (sessionId: string) => Promise<void>;
   readonly peekResident: (sessionId: string) => { messages: readonly UnifiedMessage[]; rev: number } | undefined;
@@ -186,58 +188,77 @@ export class MessageHistoryIndexService {
   }
 
   async readAsync(host: MessageHistoryIndexHost, sessionId: string): Promise<MessageHistoryIndex> {
-    const delGen = host.deleteGenOf?.(sessionId) ?? 0;
     const coldRev = (): number => host.revFloorOf?.(sessionId) ?? 0;
-    const deletedSince = (): boolean =>
-      host.isDeleting(sessionId) || (host.deleteGenOf?.(sessionId) ?? 0) !== delGen;
 
-    if (host.isDeleting(sessionId)) {
-      return buildMessageHistoryIndex(sessionId, [], coldRev());
-    }
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const delGen = host.deleteGenOf?.(sessionId) ?? 0;
+      const stateGenAtStart = host.stateGenOf?.(sessionId) ?? 0;
+      const deletedSince = (): boolean =>
+        host.isDeleting(sessionId) || (host.deleteGenOf?.(sessionId) ?? 0) !== delGen;
 
-    const resident = host.peekResident(sessionId);
-    if (resident) {
-      const stamp = `r${resident.rev}`;
-      const hit = this.cache.get(sessionId);
-      if (hit && hit.stamp === stamp) return hit.index;
-      const index = buildMessageHistoryIndex(sessionId, resident.messages, resident.rev);
-      this.cache.set(sessionId, { stamp, index });
-      return index;
-    }
+      if (host.isDeleting(sessionId)) {
+        return buildMessageHistoryIndex(sessionId, [], coldRev());
+      }
 
-    if (host.awaitPendingEvict) {
-      await host.awaitPendingEvict(sessionId);
-      if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
-      const postEvictResident = host.peekResident(sessionId);
-      if (postEvictResident) {
-        const stamp = `r${postEvictResident.rev}`;
+      const resident = host.peekResident(sessionId);
+      if (resident) {
+        const stamp = `r${resident.rev}`;
         const hit = this.cache.get(sessionId);
         if (hit && hit.stamp === stamp) return hit.index;
-        const index = buildMessageHistoryIndex(sessionId, postEvictResident.messages, postEvictResident.rev);
+        const index = buildMessageHistoryIndex(sessionId, resident.messages, resident.rev);
         this.cache.set(sessionId, { stamp, index });
         return index;
       }
+
+      if (host.hasPendingEvict?.(sessionId) && host.awaitPendingEvict) {
+        await host.awaitPendingEvict(sessionId);
+        if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
+        continue;
+      }
+
+      const diskStamp = await host.readMessagesStampAsync(sessionId);
+      if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
+      if (
+        host.peekResident(sessionId) ||
+        host.hasPendingEvict?.(sessionId) ||
+        (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart
+      ) {
+        continue;
+      }
+      if (diskStamp && !diskStamp.startsWith('r')) {
+        const coldStamp = normalizeColdStamp(diskStamp.startsWith('c:') ? diskStamp : `c:${diskStamp}`);
+        const hit = this.cache.get(sessionId);
+        if (hit && hit.stamp === coldStamp && hit.index.storeRev >= coldRev()) return hit.index;
+      }
+
+      const cold = await host.readMessagesColdAsync(sessionId);
+      if (deletedSince()) {
+        return buildMessageHistoryIndex(sessionId, [], coldRev());
+      }
+      const postResident = host.peekResident(sessionId);
+      if (postResident) {
+        const stamp = `r${postResident.rev}`;
+        const index = buildMessageHistoryIndex(sessionId, postResident.messages, postResident.rev);
+        this.cache.set(sessionId, { stamp, index });
+        return index;
+      }
+      if (host.hasPendingEvict?.(sessionId) || (host.stateGenOf?.(sessionId) ?? 0) !== stateGenAtStart) {
+        continue;
+      }
+      const storeRev = coldRev();
+      const stamp = normalizeColdStamp(cold.stamp.startsWith('c:') ? cold.stamp : `c:${cold.stamp}`);
+      const index = buildMessageHistoryIndex(sessionId, cold.messages, storeRev);
+      if (!cold.degraded) {
+        this.cache.set(sessionId, { stamp, index });
+      }
+      return index;
     }
 
-    const diskStamp = await host.readMessagesStampAsync(sessionId);
-    if (deletedSince()) return buildMessageHistoryIndex(sessionId, [], coldRev());
-    if (diskStamp) {
-      const coldStamp = normalizeColdStamp(`c:${diskStamp}`);
-      const hit = this.cache.get(sessionId);
-      if (hit && hit.stamp === coldStamp && hit.index.storeRev >= coldRev()) return hit.index;
+    const fallbackResident = host.peekResident(sessionId);
+    if (fallbackResident) {
+      return buildMessageHistoryIndex(sessionId, fallbackResident.messages, fallbackResident.rev);
     }
-
     const cold = await host.readMessagesColdAsync(sessionId);
-    if (deletedSince()) {
-      return buildMessageHistoryIndex(sessionId, [], coldRev());
-    }
-    const postResident = host.peekResident(sessionId);
-    const storeRev = postResident ? postResident.rev : coldRev();
-    const stamp = postResident ? `r${postResident.rev}` : normalizeColdStamp(cold.stamp);
-    const index = buildMessageHistoryIndex(sessionId, postResident ? postResident.messages : cold.messages, storeRev);
-    if (!cold.degraded) {
-      this.cache.set(sessionId, { stamp, index });
-    }
-    return index;
+    return buildMessageHistoryIndex(sessionId, cold.messages, coldRev());
   }
 }

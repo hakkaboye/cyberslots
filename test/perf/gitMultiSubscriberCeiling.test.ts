@@ -277,6 +277,24 @@ describe('gitMultiSubscriberCeiling · 真实临时仓多订阅 Git 子进程门
     // 基线后先提交又继续手改工作树：立即从 committed 翻转为 partial（严禁沿用陈旧 committed 缓存）
     expect(dirtyCls.get(subFile)).toBe('partial');
 
+    // P0 回归：冷 classifyResultCache + 预热干净 snapshotCache（由 fsService/probe 先行写入）后 200ms 内手改文件，
+    // classifySessionChangeGitStates 首次未命中缓存时绝不可复用调用前的干净快照把脏文件误标 committed！
+    const fileC = join(repoA.repo, 'c.ts');
+    writeFileSync(fileC, 'export const c = 1;\n');
+    execFileSync('git', ['add', 'c.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'add c.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    await gitStatusWithIgnored(repoA.repo, { fresh: true }); // 预热干净 snapshotCache
+    writeFileSync(fileC, 'export const c = 2;\n'); // 2s 内直接编辑工作树（.git/* 不变）
+    const coldClassifyAfterWarmClean = await classifySessionChangeGitStates(
+      [{ path: fileC, status: 'modified' as const, tracked: true }],
+      [repoA.repo],
+      { baselineGitHead: repoA.baselineHead, baselineGitRoot: repoA.repo },
+    );
+    expect(coldClassifyAfterWarmClean.get(fileC)).toBe('partial');
+    // 提交 c.ts 恢复干净基线，避免污染后续外部提交测试的 dirtyCount 断言
+    execFileSync('git', ['add', 'c.ts'], { cwd: repoA.repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'commit c.ts edit'], { cwd: repoA.repo, stdio: 'ignore' });
+
     // fresh:true 在不调用 invalidate() 的情况下必须击穿热缓存实时探测工作树
     await probeCheckoutGitStatus(repoA.repo, repoA.repo);
     resetGitTelemetry();

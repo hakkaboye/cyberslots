@@ -15,11 +15,13 @@ type DeferredDiff = { path: string; oldText?: string; newText?: string };
 export interface DeferredToolBlobsResult {
   readonly hasDeferredDiff: boolean;
   readonly hasDeferredText: boolean;
+  readonly hasDeferredCommand: boolean;
   readonly hasDeferredPatch: boolean;
   readonly hasDeferredInput: boolean;
   readonly hasDeferredTaskPrompt: boolean;
   readonly diff: DeferredDiff | undefined;
   readonly text: string | undefined;
+  readonly command: string | undefined;
   readonly patch: string | undefined;
   readonly input: string | undefined;
   readonly taskPrompt: string | undefined;
@@ -32,6 +34,7 @@ interface HydratedBlobState {
   status: 'idle' | 'loading' | 'loaded' | 'error';
   diff?: DeferredDiff;
   text?: string;
+  command?: string;
   patch?: string;
   input?: string;
   taskPrompt?: string;
@@ -47,6 +50,7 @@ export function useDeferredToolBlobs(
   const c = msg.content;
   const diffRef = isSidecarBlobRef(c?.diffRef) ? c.diffRef.ref : undefined;
   const textRef = isSidecarBlobRef(c?.textRef) ? c.textRef.ref : undefined;
+  const commandRef = isSidecarBlobRef(c?.commandRef) ? c.commandRef.ref : undefined;
   const patchRef = isSidecarBlobRef(c?.patchRef) ? c.patchRef.ref : undefined;
   const inputRef = isSidecarBlobRef(c?.inputRef) ? c.inputRef.ref : undefined;
   const taskPromptRef = isSidecarBlobRef(c?.taskPromptRef) ? c.taskPromptRef.ref : undefined;
@@ -55,14 +59,15 @@ export function useDeferredToolBlobs(
     diffRef && c?.diff?.oldText === undefined && c?.diff?.newText === undefined,
   );
   const hasDeferredText = Boolean(textRef && c?.text === undefined);
+  const hasDeferredCommand = Boolean(commandRef);
   const hasDeferredPatch = Boolean(patchRef && c?.patch === undefined);
   const hasDeferredInput = Boolean(inputRef && c?.input === undefined);
   const hasDeferredTaskPrompt = Boolean(taskPromptRef && c?.taskPrompt === undefined);
   const needsFetch = Boolean(
     resolvedSessionId &&
-      (hasDeferredDiff || hasDeferredText || hasDeferredPatch || hasDeferredInput || hasDeferredTaskPrompt),
+      (hasDeferredDiff || hasDeferredText || hasDeferredCommand || hasDeferredPatch || hasDeferredInput || hasDeferredTaskPrompt),
   );
-  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${diffRef ?? ''}\0${textRef ?? ''}\0${patchRef ?? ''}\0${inputRef ?? ''}\0${taskPromptRef ?? ''}`;
+  const identity = `${resolvedSessionId ?? ''}\0${msg.id}\0${diffRef ?? ''}\0${textRef ?? ''}\0${commandRef ?? ''}\0${patchRef ?? ''}\0${inputRef ?? ''}\0${taskPromptRef ?? ''}`;
 
   const [state, setState] = useState<HydratedBlobState>({ identity: '', status: 'idle' });
   const loadedIdentityRef = useRef('');
@@ -85,13 +90,14 @@ export function useDeferredToolBlobs(
               ? {
                   diff: res.body.diff,
                   text: res.body.text,
+                  command: res.body.command,
                   patch: res.body.patch,
                   input: res.body.input,
                   taskPrompt: res.body.taskPrompt,
                 }
               : null,
           )
-        : toolBlobsFn!(resolvedSessionId, msg.id);
+        : toolBlobsFn!(resolvedSessionId, msg.id).then((res) => (res ? { ...res, command: undefined } : null));
     void req
       .then((res) => {
         if (!alive) return;
@@ -105,6 +111,7 @@ export function useDeferredToolBlobs(
           status: 'loaded',
           diff: res.diff,
           text: res.text,
+          command: res.command,
           patch: res.patch,
           input: res.input,
           taskPrompt: res.taskPrompt,
@@ -125,6 +132,7 @@ export function useDeferredToolBlobs(
       ? c.diff
       : (matched?.diff ?? c?.diff);
   const resolvedText = c?.text !== undefined ? c.text : matched?.text;
+  const resolvedCommand = matched?.command ?? c?.command;
   const resolvedPatch = c?.patch !== undefined ? c.patch : matched?.patch;
   const resolvedInput = c?.input !== undefined ? c.input : matched?.input;
   const resolvedTaskPrompt = c?.taskPrompt !== undefined ? c.taskPrompt : matched?.taskPrompt;
@@ -132,11 +140,13 @@ export function useDeferredToolBlobs(
   return {
     hasDeferredDiff,
     hasDeferredText,
+    hasDeferredCommand,
     hasDeferredPatch,
     hasDeferredInput,
     hasDeferredTaskPrompt,
     diff: resolvedDiff,
     text: resolvedText,
+    command: resolvedCommand,
     patch: resolvedPatch,
     input: resolvedInput,
     taskPrompt: resolvedTaskPrompt,

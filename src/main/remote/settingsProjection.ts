@@ -609,10 +609,13 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         const commandDeferred = shouldDeferBody(raw.content?.command, raw.status);
         const rawPatch = raw.content?.patch;
         const rawDiff = raw.content?.diff;
+        const rawInput = raw.content?.input;
         const patchDeferred =
           isSidecarBlobRef(raw.content?.patchRef) ||
           (!!rawPatch && shouldDeferEditPayload(rawPatch.length, raw.status));
-        const inputDeferred = isSidecarBlobRef(raw.content?.inputRef);
+        const inputDeferred =
+          isSidecarBlobRef(raw.content?.inputRef) ||
+          shouldDeferBody(rawInput, raw.status);
         const diffBodyLen = (rawDiff?.oldText?.length ?? 0) + (rawDiff?.newText?.length ?? 0);
         const diffDeferred =
           isSidecarBlobRef(raw.content?.diffRef) ||
@@ -657,6 +660,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           deletions,
           patch: patchDeferred ? undefined : rawPatch,
           patchDeferred: patchDeferred || undefined,
+          input: inputDeferred ? undefined : rawInput,
           ...(inputDeferred ? { inputDeferred: true } : {}),
           diff: diffDeferred && rawDiff ? { path: rawDiff.path } : rawDiff,
           diffDeferred: diffDeferred || undefined,

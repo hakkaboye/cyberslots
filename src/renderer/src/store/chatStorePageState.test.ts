@@ -724,5 +724,32 @@ describe('chatStorePageState · 分页窗口与 storeRev/tailId 对账', () => {
       await Promise.resolve();
     });
     expect(host.textContent).toContain('HYDRATED_GIANT_REPLY_BODY');
+
+    // MessageItem：含 bodyRef 的 plan 延迟消息点击展开后无损恢复 planEntries（无需 body.text 为字符串）
+    bodyGet.mockResolvedValueOnce({
+      sessionId: sid,
+      messageId: 'plan-deferred-1',
+      storeRev: 2,
+      body: {
+        planEntries: [{ content: 'HYDRATED_PLAN_ITEM', status: 'in_progress' }],
+      },
+    });
+    const deferredPlanMsg: UnifiedMessage = {
+      id: 'plan-deferred-1',
+      kind: 'plan',
+      turnId: 3,
+      createdAt: 300,
+      entries: [],
+      bodyRef: { kind: 'sidecar-blob', ref: '__inline__', bytes: 12_000, count: 1 },
+    };
+    const { host: planHost } = mountNode(createElement(MessageItem, { msg: deferredPlanMsg, sessionId: sid }));
+    const planBtn = planHost.querySelector('button[data-deferred-body-expand]');
+    expect(planBtn).not.toBeNull();
+    await act(async () => {
+      (planBtn as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(planHost.textContent).toContain('HYDRATED_PLAN_ITEM');
   });
 });

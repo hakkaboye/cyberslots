@@ -873,6 +873,7 @@ export class ChangeTracker {
       prune(this.diffStatInflight);
       prune(this.diffStatDetailedCache);
       prune(this.diffStatDetailedInflight);
+      this.lastGoodDiffs.clearForRoots(roots);
       return;
     }
     this.diffEpochs.bumpGlobal();
@@ -880,6 +881,7 @@ export class ChangeTracker {
     this.diffStatInflight.clear();
     this.diffStatDetailedCache.clear();
     this.diffStatDetailedInflight.clear();
+    this.lastGoodDiffs.clearForRoots();
   }
 
   /** list() 的 diffStat 路径域：只要本会话碰过的文件。 */

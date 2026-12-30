@@ -1115,6 +1115,8 @@ export type UnifiedMessage =
       status: ToolCallStatus;
       content?: ToolCallContent;
       locations?: string[];
+      /** 单条超大工具载荷在分页传输中临时延迟外置时的按需引用（覆盖 skillProposals/findings/locations/progress.events/tail 等）。 */
+      bodyRef?: SidecarBlobRef;
       /** 工具执行耗时（首个 upsert → 终态 status；由渲染层定格）。
        *  并发工具按各卡分别计时，会话聚合相加（与 Claude Code 展示口径一致）。 */
       durationMs?: number;
@@ -1127,6 +1129,8 @@ export type UnifiedMessage =
       id: string;
       turnId: number;
       entries: PlanEntry[];
+      /** 超大计划条目列表在分页传输中临时延迟外置时的按需引用。 */
+      bodyRef?: SidecarBlobRef;
       createdAt: number;
       /** 会话级待办卡（sessionLevel plan.update 落地，turnId=0）：不属于任何
        *  对话回合，不进消息流渲染，只作输入框上方 PlanWidget 的数据源。 */

@@ -483,9 +483,7 @@ export default function ExecTranscriptModalHost({
       const deferredFailed = Boolean(
         shouldFetchDeferred && deferredMatches && deferredLive?.status === 'error',
       );
-      const awaitingPrimary = Boolean(
-        transcriptAgentId !== undefined && dataFor === undefined && taskDeferredRef,
-      );
+      const awaitingPrimary = Boolean(transcriptAgentId !== undefined && dataFor === undefined);
       // legacy 批量卡的 live transcript 是**多成员合并流**，不能当成某个成员的实时窗口；
       // 只认按 agentId 拉到的完整历史（未到前显示空/加载态，绝不串台）。
       const liveEntries = legacyBatch

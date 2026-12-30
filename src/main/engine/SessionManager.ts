@@ -3354,6 +3354,15 @@ export class SessionManager implements SessionPort {
     return (await this.messageStore.readMessageBodyAsync(sessionId, messageId)) ?? null;
   }
 
+  /** 冷态感知单条原始消息读取（供远端 `session.messageBody` 在冷会话上保留结构化字段，零常驻污染）。 */
+  async readMessageColdAwareAsync(
+    sessionId: string,
+    messageId: string,
+  ): Promise<UnifiedMessage | undefined> {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.messageStore.readMessageColdAwareAsync(sessionId, messageId);
+  }
+
   /** 按需同步读取单条用户消息的外置选区（供手机端 `session.messageBody` 复用）。 */
   readUserSelectionsSync(
     sessionId: string,

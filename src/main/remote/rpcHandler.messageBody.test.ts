@@ -206,6 +206,75 @@ describe('session.messageBody · 按需正文全文', () => {
     expect(body.detail?.endsWith('BODY-TAIL')).toBe(true);
   });
 
+  it('冷会话（peekCachedMessages 返回 undefined）：经 readMessageColdAwareAsync 保留 skillProposals / events / tail / subagent 元数据', async () => {
+    const coldCard = toolMsg({
+      id: 'm-cold',
+      toolKind: 'task',
+      toolName: 'task',
+      content: {
+        skillProposals: {
+          items: [{ name: 'cold-skill', kind: 'new', description: 'desc', skillMd: LONG }],
+        },
+        progress: {
+          line: 'done',
+          events: [{ ts: 100, kind: 'tool_call', title: 'cold-evt', detail: 'cold-detail' }],
+          tail: ['cold-tail-1', 'cold-tail-2'],
+        },
+        subagent: {
+          model: 'gemini-4-neon',
+          name: 'auditor-1',
+          runEpoch: 2,
+          wave: 2,
+          resultSource: 'output',
+        },
+      },
+    });
+    const deps = {
+      sessions: {
+        list: () => [{ id: 's-1', archived: false }],
+        peekCachedMessages: () => undefined,
+        readMessageColdAwareAsync: async (sid: string, mid: string) =>
+          sid === 's-1' && mid === 'm-cold' ? coldCard : undefined,
+        readMessageBody: async (sid: string, mid: string) =>
+          sid === 's-1' && mid === 'm-cold'
+            ? {
+                sessionId: sid,
+                storeRev: 3,
+                messageId: mid,
+                kind: 'tool_call' as const,
+                body: {
+                  text: 'cold-summary',
+                  skillProposals: coldCard.content?.skillProposals,
+                  events: coldCard.content?.progress?.events,
+                  tail: coldCard.content?.progress?.tail,
+                },
+              }
+            : null,
+        getMessages: () => {
+          throw new Error('cold path must not call sync getMessages');
+        },
+      },
+      settings: { get: () => ({}) },
+    } as unknown as ConstructorParameters<typeof RpcHandler>[0];
+    const handler = new RpcHandler(deps) as unknown as {
+      sessionMessageBody(p: Record<string, unknown>): Promise<Record<string, unknown>>;
+    };
+    const body = await handler.sessionMessageBody({ sessionId: 's-1', messageId: 'm-cold' }) as {
+      detail?: string;
+      skillProposals?: { items: Array<{ name: string; skillMd: string }> };
+      progress?: { events?: Array<{ title?: string; detail?: string }>; tail?: string[] };
+      subagent?: { runEpoch?: number; wave?: number; resultSource?: string };
+    };
+    expect(body.detail).toBe('cold-summary');
+    expect(body.skillProposals?.items[0]?.skillMd).toBe(LONG);
+    expect(body.progress?.events?.[0]?.title).toBe('cold-evt');
+    expect(body.progress?.events?.[0]?.detail).toBe('cold-detail');
+    expect(body.progress?.tail).toEqual(['cold-tail-1', 'cold-tail-2']);
+    expect(body.subagent?.runEpoch).toBe(2);
+    expect(body.subagent?.wave).toBe(2);
+    expect(body.subagent?.resultSource).toBe('output');
+  });
+
   it('race 面：角色无会话 / 非法 role / race 不存在 → 拒绝', () => {
     expect(() =>
       callRaceBody({ id: 'race-1', sessions: {} }, [toolMsg({})], { raceId: 'race-1', role: 'racerA', messageId: 'm-1' }),

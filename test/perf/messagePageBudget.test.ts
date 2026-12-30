@@ -617,4 +617,180 @@ describe('messagePageBudget · Phase 2 分页硬上限与侧车扩容门禁', ()
     const userSel = await store.readMessageBodyAsync(dstId, 'u-4');
     expect(userSel?.body.selections).toEqual(fixture.bigSelections);
   }, 60_000);
+
+  it('P0 回归：超大 previewImage / raceResult.finalPlan / skillProposals / progress.events+tail / plan.entries / ask_user.options 严格 ≤maxBytes 且无损回读', async () => {
+    const dir = makePerfTempDir('cs-page-defer-extended-');
+    tempDirs.push(dir);
+    const sid = 'sess-defer-extended';
+
+    const bigPreview = `data:image/png;base64,${'A'.repeat(24_000)}`;
+    const bigFinalPlan = `FINAL_PLAN_HEAD\n${'Step details\n'.repeat(1800)}FINAL_PLAN_TAIL`;
+    const bigSkillMd = `---\nname: big-skill\n---\n${'Skill body line\n'.repeat(1600)}`;
+    const bigEvents = Array.from({ length: 120 }, (_, i) => ({
+      ts: 1000 + i,
+      kind: 'tool_call' as const,
+      title: `event-step-${i}-${'e'.repeat(120)}`,
+    }));
+    const bigTail = Array.from({ length: 120 }, (_, i) => `tail-line-${i}-${'t'.repeat(120)}`);
+    const bigPlanEntries = Array.from({ length: 120 }, (_, i) => ({
+      content: `plan-entry-${i}-${'p'.repeat(120)}`,
+      status: (i % 2 === 0 ? 'completed' : 'in_progress') as 'completed' | 'in_progress',
+    }));
+    const bigOptions = Array.from({ length: 60 }, (_, i) => ({
+      optionId: `opt-${i}`,
+      name: `Option ${i} ${'o'.repeat(180)}`,
+      kind: 'allow_once' as const,
+    }));
+
+    const msgs: UnifiedMessage[] = [
+      {
+        id: 'ext-perm-img',
+        kind: 'permission',
+        turnId: 1,
+        createdAt: 1,
+        requestId: 'req-img',
+        title: 'Click button',
+        options: [],
+        origin: 'browser',
+        browserAction: { tool: 'click', tier: 'write', summary: 'Click button', previewImage: bigPreview },
+      },
+      {
+        id: 'ext-race-plan',
+        kind: 'race_result',
+        turnId: 2,
+        createdAt: 2,
+        text: 'Race done',
+        raceResult: {
+          raceId: 'race-big',
+          prompt: `PROMPT_${'r'.repeat(2000)}`,
+          version: 1,
+          delivered: true,
+          auditPassed: true,
+          repairRound: 0,
+          finalPlan: bigFinalPlan,
+        },
+      },
+      {
+        id: 'ext-skill-progress',
+        kind: 'tool_call',
+        turnId: 3,
+        createdAt: 3,
+        toolCallId: 'tc-skill',
+        title: 'Propose skills & run subagent',
+        toolKind: 'task',
+        status: 'completed',
+        content: {
+          skillProposals: {
+            items: [{ name: 'big-skill', kind: 'new', description: 'desc', skillMd: bigSkillMd }],
+          },
+          progress: {
+            line: 'done',
+            events: bigEvents,
+            tail: bigTail,
+          },
+        },
+      },
+      {
+        id: 'ext-plan-entries',
+        kind: 'plan',
+        turnId: 4,
+        createdAt: 4,
+        entries: bigPlanEntries,
+      },
+      {
+        id: 'ext-ask-opts',
+        kind: 'ask_user',
+        turnId: 5,
+        createdAt: 5,
+        requestId: 'req-ask',
+        question: `Q_${'q'.repeat(2000)}`,
+        options: bigOptions,
+      },
+    ];
+
+    const store = new MessageStore(() => dir);
+    activeStores.push(store);
+    store.replaceAll(sid, msgs);
+    await store.whenIdle(sid);
+    await store.snapshot(sid, { awaitFresh: true });
+    await store.evict(sid);
+
+    const tightCap = 8 * 1024;
+    for (const m of msgs) {
+      const page = await store.getMessagePageAsync(sid, {
+        direction: 'anchor',
+        anchorId: m.id,
+        limit: 1,
+        maxBytes: tightCap,
+      });
+      const serializedBytes = Buffer.byteLength(JSON.stringify(page), 'utf8');
+      expect(serializedBytes).toBeLessThanOrEqual(tightCap);
+      // approxBytes 必须如实反映真实序列化字节数（禁止伪造 Math.min clamp）
+      expect(page.approxBytes).toBe(serializedBytes);
+      expect(page.omittedMessageIds).toContain(m.id);
+
+      const full = await store.readMessageBodyAsync(sid, m.id);
+      if (m.id === 'ext-perm-img') {
+        expect(full?.body.previewImage).toBe(bigPreview);
+      } else if (m.id === 'ext-race-plan') {
+        expect(full?.body.raceResult?.finalPlan).toBe(bigFinalPlan);
+      } else if (m.id === 'ext-skill-progress') {
+        expect(full?.body.skillProposals?.items[0]?.skillMd).toBe(bigSkillMd);
+        expect(full?.body.events).toEqual(bigEvents);
+        expect(full?.body.tail).toEqual(bigTail);
+      } else if (m.id === 'ext-plan-entries') {
+        expect(full?.body.planEntries).toEqual(bigPlanEntries);
+      } else if (m.id === 'ext-ask-opts') {
+        expect(full?.body.options).toEqual(bigOptions);
+        expect(full?.body.question).toBe(m.kind === 'ask_user' ? m.question : '');
+      }
+    }
+  }, 60_000);
+
+  it('P0 回归：冷分页/全史索引并发遭遇 load -> mutate -> evict(pendingEvict) 绝不返回带新 rev 的旧快照，且带 reconcile 的 race_result 跳过冷索引', async () => {
+    const dir = makePerfTempDir('cs-page-race-evict-');
+    tempDirs.push(dir);
+    const sid = 'sess-race-evict';
+    const v1: UnifiedMessage[] = [
+      { id: 'u-1', kind: 'user', turnId: 1, createdAt: 1, text: 'v1 question' },
+      { id: 't-1', kind: 'text', turnId: 1, createdAt: 2, streaming: false, text: 'v1 answer' },
+    ];
+    const store = new MessageStore(() => dir);
+    activeStores.push(store);
+    store.replaceAll(sid, v1);
+    await store.snapshot(sid, { awaitFresh: true });
+    await store.evict(sid);
+
+    // 并发触发冷分页与 load -> mutate -> evict：最终返回的 page 若带新 rev，必含新消息 m2
+    const pagePromise = store.getMessagePageAsync(sid, { direction: 'tail', limit: 10 });
+    const historyPromise = store.getHistoryIndexAsync(sid);
+    await store.getAsync(sid);
+    store.append(sid, { id: 't-2', kind: 'text', turnId: 2, createdAt: 3, streaming: false, text: 'v2 answer' });
+    const evictPromise = store.evict(sid);
+    const [page, history] = await Promise.all([pagePromise, historyPromise, evictPromise]);
+    const latestRev = store.revOf(sid);
+    if (page.storeRev >= latestRev) {
+      expect(page.messages.map((m) => m.id)).toContain('t-2');
+    }
+    if (history.storeRev >= latestRev) {
+      expect(history.tailId).toBe('t-2');
+    }
+
+    // 生产态带 reconcile 时，含 race_result 卡片的会话绝不写 .idx.json，确保冷读始终经 reconcile 对齐权威状态
+    const sidRace = 'sess-race-reconcile';
+    const reconciledStore = new MessageStore(() => dir, (msgs) => msgs);
+    activeStores.push(reconciledStore);
+    reconciledStore.replaceAll(sidRace, [
+      {
+        id: 'race_result:r1',
+        kind: 'race_result',
+        turnId: 1,
+        createdAt: 10,
+        text: 'race summary',
+        raceResult: { raceId: 'r1', prompt: 'p', version: 1, delivered: true, auditPassed: true, repairRound: 0 },
+      },
+    ]);
+    await reconciledStore.snapshot(sidRace, { awaitFresh: true });
+    expect(existsSync(coldIndexFileForSnapshot(join(dir, `${sidRace}.json`)))).toBe(false);
+  }, 60_000);
 });

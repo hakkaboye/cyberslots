@@ -13,7 +13,7 @@ vi.mock('electron', () => ({
   app: { getPath: () => tempDir },
 }));
 
-import { flushLogsAsync, flushLogsSync, log, logDir } from './logger';
+import { flushLogsAsync, flushLogsSync, log, logDir, logMainWithCounts } from './logger';
 
 function readMainLogLines(): Array<{ level: string; scope: string; msg: string }> {
   const dir = logDir();
@@ -103,5 +103,30 @@ describe('logger 主进程选择性异步微批与顺序保障', () => {
       'closing-step-1',
       'closing-step-2',
     ]);
+  });
+
+  it('logMainWithCounts 即使在异步 drainAsync 在途时也必须同步落盘后才返回 written=1，且目录被删后 ENOENT 可单条自愈不丢后续批', async () => {
+    log.info('app.bg', 'bg-1');
+    const draining = flushLogsAsync();
+    const counts = logMainWithCounts('warn', 'remote.rpc', 'mobile boot verdict', { bootId: 'b-1' });
+    expect(counts.written).toBe(1);
+    // 返回 written=1 的瞬间，磁盘上必已落盘（崩溃前绝不假 ACK）
+    expect(readMainLogLines().some((l) => l.msg === 'mobile boot verdict')).toBe(true);
+    await draining;
+
+    // 模拟日志目录在异步写前被外部清理：drainAsync 遇 ENOENT 自动 mkdir 重试，后续消息零丢失
+    rmSync(logDir(), { recursive: true, force: true });
+    log.info('app.enoent', 'after-dir-removed-1');
+    log.info('app.enoent', 'after-dir-removed-2');
+    await flushLogsAsync();
+    expect(readMainLogLines().filter((l) => l.scope === 'app.enoent').map((l) => l.msg)).toEqual([
+      'after-dir-removed-1',
+      'after-dir-removed-2',
+    ]);
+
+    // emergencyExit 同步刷盘在退出路径不丢任何待写缓冲
+    log.info('app.exit', 'last-gasp');
+    flushLogsSync({ emergencyExit: true });
+    expect(readMainLogLines().some((l) => l.msg === 'last-gasp')).toBe(true);
   });
 });

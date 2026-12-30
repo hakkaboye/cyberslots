@@ -13,6 +13,7 @@ import { resolve as resolvePath } from 'node:path';
 
 import { createKeyedMutex } from '../util/concurrency';
 import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { checkoutGitSnapshotService } from './checkoutGitSnapshotService';
 import { gitReadRaw, NOT_GIT_REPO_RE } from './gitRunner';
 
 const repoLocks = createKeyedMutex<string>();
@@ -75,9 +76,16 @@ export async function withWorktreeWrite<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/** 持规范化仓库级互斥锁并推进写世代（唯一写入口，消除死锁与世代脱钩）。 */
+/** 持规范化仓库级互斥锁并推进写世代（唯一写入口，消除死锁与世代脱钩；写完即失效该仓库全部检出快照缓存）。 */
 export function withRepoWrite<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
-  return repoLocks.run(normalizeRepoLockKey(lockKey), () => withWorktreeWrite(fn));
+  const normKey = normalizeRepoLockKey(lockKey);
+  return repoLocks.run(normKey, async () => {
+    try {
+      return await withWorktreeWrite(fn);
+    } finally {
+      checkoutGitSnapshotService.invalidate(lockKey, 'repo');
+    }
+  });
 }
 
 /** 观测锁是否正被持有（仅单测与诊断使用）。 */

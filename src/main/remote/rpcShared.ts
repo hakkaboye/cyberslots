@@ -314,11 +314,15 @@ export function messageBodyOf(
         return bodyRes.body.selections?.length ? { selections: bodyRes.body.selections } : {};
       }
       // 读取结构化元数据（events/tail/skillProposals/subagent）并叠加已无损水合的侧车正文；
-      // 仅对当前已驻留或冷读回来的原始消息做轻量合并，绝不触发同步侧车 IO。
+      // 驻留态零 IO，冷会话走单条字节切片冷读（零常驻污染、绝不丢 skillProposals/events/tail/subagent）。
       const resident = deps.sessions.peekCachedMessages?.(sessionId);
-      const rawMsg = resident?.find(
+      let rawMsg = resident?.find(
         (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId,
       );
+      if (!rawMsg && typeof deps.sessions.readMessageColdAwareAsync === 'function') {
+        const coldSingle = await deps.sessions.readMessageColdAwareAsync(sessionId, messageId);
+        if (coldSingle?.kind === 'tool_call') rawMsg = coldSingle;
+      }
       if (rawMsg) {
         const merged: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
           ...rawMsg,
@@ -330,11 +334,14 @@ export function messageBodyOf(
             ...(bodyRes.body.patch !== undefined ? { patch: bodyRes.body.patch } : {}),
             ...(bodyRes.body.input !== undefined ? { input: bodyRes.body.input } : {}),
             ...(bodyRes.body.taskPrompt !== undefined ? { taskPrompt: bodyRes.body.taskPrompt } : {}),
-            ...(bodyRes.body.transcript?.length
+            ...(bodyRes.body.skillProposals?.items?.length ? { skillProposals: bodyRes.body.skillProposals } : {}),
+            ...(bodyRes.body.transcript?.length || bodyRes.body.events?.length || bodyRes.body.tail?.length
               ? {
                   progress: {
                     ...rawMsg.content?.progress,
-                    transcript: bodyRes.body.transcript,
+                    ...(bodyRes.body.transcript?.length ? { transcript: bodyRes.body.transcript } : {}),
+                    ...(bodyRes.body.events?.length ? { events: bodyRes.body.events } : {}),
+                    ...(bodyRes.body.tail?.length ? { tail: bodyRes.body.tail } : {}),
                   },
                 }
               : {}),
@@ -358,7 +365,16 @@ export function messageBodyOf(
           ...(bodyRes.body.patch !== undefined ? { patch: bodyRes.body.patch } : {}),
           ...(bodyRes.body.input !== undefined ? { input: bodyRes.body.input } : {}),
           ...(bodyRes.body.taskPrompt !== undefined ? { taskPrompt: bodyRes.body.taskPrompt } : {}),
-          ...(bodyRes.body.transcript?.length ? { progress: { transcript: bodyRes.body.transcript } } : {}),
+          ...(bodyRes.body.skillProposals?.items?.length ? { skillProposals: bodyRes.body.skillProposals } : {}),
+          ...(bodyRes.body.transcript?.length || bodyRes.body.events?.length || bodyRes.body.tail?.length
+            ? {
+                progress: {
+                  ...(bodyRes.body.transcript?.length ? { transcript: bodyRes.body.transcript } : {}),
+                  ...(bodyRes.body.events?.length ? { events: bodyRes.body.events } : {}),
+                  ...(bodyRes.body.tail?.length ? { tail: bodyRes.body.tail } : {}),
+                },
+              }
+            : {}),
         },
       };
       return toRemoteMessageBody(synthetic);

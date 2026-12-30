@@ -46,7 +46,7 @@ export function ShellCard({
   const blobs = useDeferredToolBlobs(sessionId, msg, open);
   const out = blobs.text;
   const exit = msg.content?.exitCode;
-  const rawCmd = msg.content?.command;
+  const rawCmd = blobs.command ?? msg.content?.command;
   const bgState = resolveShellBackgroundState({
     active: statusActive,
     background: msg.content?.background,
@@ -63,7 +63,7 @@ export function ShellCard({
   );
   const realOut = bgReceipt.isReceipt ? bgReceipt.outputText : out;
   const showBgNotice = (bgState.isBgCard || bgReceipt.isReceipt) && (bgReceipt.isReceipt || !realOut || !!bgReceipt.logPath);
-  const expandable = !!(cmd || realOut || blobs.hasDeferredText || showBgNotice || fallbackSettled);
+  const expandable = !!(cmd || realOut || blobs.hasDeferredText || blobs.hasDeferredCommand || showBgNotice || fallbackSettled);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;

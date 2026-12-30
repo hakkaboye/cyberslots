@@ -31,6 +31,8 @@ export interface PinnableQuestionShape {
   selectionSummaries?: readonly unknown[];
   selectionCount?: number;
   selectionsRef?: unknown;
+  /** 单条超大纯文本提问在分页传输中临时延迟外置时的按需引用。 */
+  bodyRef?: unknown;
   pinLabel?: string;
   /** 赛马结果汇报是系统投递的 user 形态消息，不是用户提问。 */
   raceResult?: unknown;
@@ -52,7 +54,9 @@ export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
     (m.selections?.length ?? 0) > 0 ||
     (m.selectionSummaries?.length ?? 0) > 0 ||
     (m.selectionCount ?? 0) > 0 ||
-    Boolean(m.selectionsRef)
+    Boolean(m.selectionsRef) ||
+    Boolean(m.bodyRef) ||
+    (typeof m.pinLabel === 'string' && m.pinLabel.trim().length > 0)
   );
 }
 

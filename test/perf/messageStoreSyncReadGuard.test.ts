@@ -181,8 +181,9 @@ describe('messageStoreSyncReadGuard · 热路径零同步冷读门禁', () => {
     expect(tail.messages.length).toBeLessThan(120);
     expect(readerNonResident.isResident(coldId)).toBe(false);
 
-    const startup = await readerNonResident.readStartupFactsAsync(coldId);
+    const startup = await readerNonResident.readStartupFactsAsync(coldId, (m) => m.kind === 'user');
     expect(startup).not.toBeNull();
+    expect(startup?.message?.id).toBe('u-40');
     expect(readerNonResident.isResident(coldId)).toBe(false);
 
     expect(getSpy1).not.toHaveBeenCalled();

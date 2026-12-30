@@ -479,7 +479,26 @@ class MainAsyncLogBuffer {
             for (let i = 0; i < batch.length; i += 1) {
               this.inFlightIndex = i;
               const [file, chunk] = batch[i]!;
-              await appendFile(file, chunk + '\n', 'utf8');
+              try {
+                await appendFile(file, chunk + '\n', 'utf8');
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+                  dirReady = false;
+                  try {
+                    await mkdir(logDir(), { recursive: true });
+                    dirReady = true;
+                    await appendFile(file, chunk + '\n', 'utf8');
+                  } catch (retryErr) {
+                    if (!writeFailureReported) {
+                      writeFailureReported = true;
+                      safeConsole('error', '[log] async write failed (further failures muted):', retryErr);
+                    }
+                  }
+                } else if (!writeFailureReported) {
+                  writeFailureReported = true;
+                  safeConsole('error', '[log] async write failed (further failures muted):', err);
+                }
+              }
               this.inFlightIndex = i + 1;
             }
           } catch (err) {
@@ -506,6 +525,10 @@ class MainAsyncLogBuffer {
     if (this.scheduled) {
       clearImmediate(this.scheduled);
       this.scheduled = null;
+    }
+    if (this.draining && !opts?.emergencyExit) {
+      // 非紧急退出路径在异步批尚未结束时不得跳过 inFlightBatch 抢先同步写 pending（防乱序与同文件并发追加）。
+      return;
     }
     if (opts?.emergencyExit && this.inFlightBatch) {
       const remaining = this.inFlightBatch.slice(this.inFlightIndex);
@@ -555,8 +578,8 @@ function watchProcessExitFlush(): void {
 watchProcessExitFlush();
 
 /** 同步刷盘全部待写主进程异步缓冲日志（供退出链路/崩溃路径调用）。 */
-export function flushLogsSync(): void {
-  mainAsyncBuffer.flushSync();
+export function flushLogsSync(opts?: { emergencyExit?: boolean }): void {
+  mainAsyncBuffer.flushSync(opts);
 }
 
 /** 异步刷盘全部待写主进程异步缓冲日志（供 Dev Harness `POST /logs/flush` 与测试等待落盘）。 */
@@ -572,7 +595,7 @@ function record(
   msg: string,
   data?: LogData,
   err?: unknown,
-  opts?: { asyncMain?: boolean },
+  opts?: { asyncMain?: boolean; forceSync?: boolean },
 ): LogWriteCounts {
   const counts = emptyWriteCounts();
   // mirror 必须先于 perf/level 文件门控，确保 console 诊断不会静默消失。
@@ -594,7 +617,7 @@ function record(
       counts.written = 1;
       return counts;
     }
-    if (stream === 'main') {
+    if (stream === 'main' && !opts?.forceSync) {
       // 若此时有 libuv 异步批正在写盘，按 FIFO 尾随入队避免与在途 info/debug 乱序交错（退出仍由 emergencyExit 同步兜底）。
       if (mainAsyncBuffer.isDraining()) {
         mainAsyncBuffer.enqueue(file, built.line, { allowSyncHighWater: false });
@@ -631,7 +654,8 @@ export const log = {
 };
 
 export function logMainWithCounts(level: LogLevel, scope: string, msg: string, data?: LogData, err?: unknown): LogWriteCounts {
-  return record('main', new Date(), level, scope, msg, data, err);
+  // 需要精确 written ACK 的调用方（如手机端启动/崩溃面包屑）必须同步落盘后才返回 written > 0。
+  return record('main', new Date(), level, scope, msg, data, err, { forceSync: true });
 }
 
 /** 远端批量日志落盘的共享实现（渲染层 IPC / 手机端 RPC 同一套校验与落盘）。

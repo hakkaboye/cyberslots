@@ -117,6 +117,12 @@ export async function writeColdIndexAfterSnapshotAsync(opts: {
     await rm(idxFile, { force: true }).catch(() => undefined);
     return;
   }
+  // 带 reconcile（生产 SessionManager 注入 healRaceResultCards）且含 race_result 卡片的会话，
+  // 冷读时需实时对齐权威交付态，不写冷索引。
+  if (opts.reconcile && opts.messages.some((m) => isRaceResultMessage(m))) {
+    await rm(idxFile, { force: true }).catch(() => undefined);
+    return;
+  }
   let reconciledClean = true;
   if (opts.reconcile) {
     try {

@@ -76,6 +76,7 @@ export interface SessionQueryPort {
   liveRaceWriteLockKey?(sessionId: string): string | undefined;
   getMessages(sessionId: string): UnifiedMessage[];
   getMessagesAsync?(sessionId: string): Promise<UnifiedMessage[]>;
+  getHydratedMessagesSync?(sessionId: string): UnifiedMessage[];
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
   changesDigestMany?(sessionIds: readonly string[]): Promise<string>;

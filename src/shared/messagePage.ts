@@ -8,8 +8,16 @@
  *  - `MessageHistoryIndex` 提供轻量的回合目录、未完成计划、跨引擎切换前错误定位与赛马锚点，冷会话零同步读盘、不污染常驻缓存。
  */
 
-import type { SubagentTranscriptEntry } from './domain/engine';
-import type { ChatSelection, PlanEntry, UnifiedMessage } from './domain/session';
+import type { SubagentProgressEvent, SubagentTranscriptEntry } from './domain/engine';
+import type {
+  ChatSelection,
+  PermissionOptionView,
+  PlanEntry,
+  RaceResultPayload,
+  ReviewFindings,
+  UnifiedMessage,
+} from './domain/session';
+import type { SkillProposalsView } from './skillProposal';
 
 /** 单页 IPC 传输体量硬上限（512 KiB，与 `CHANNEL_RESPONSE_WARN_BYTES` 严格同源）。 */
 export const MESSAGE_PAGE_MAX_BYTES = 512 * 1024;
@@ -71,6 +79,16 @@ export interface MessageBodyPayload {
   input?: string;
   taskPrompt?: string;
   transcript?: SubagentTranscriptEntry[];
+  events?: SubagentProgressEvent[];
+  tail?: string[];
+  skillProposals?: SkillProposalsView;
+  findings?: ReviewFindings;
+  locations?: string[];
+  previewImage?: string;
+  raceResult?: RaceResultPayload;
+  planEntries?: PlanEntry[];
+  question?: string;
+  options?: PermissionOptionView[];
   selections?: ChatSelection[];
 }
 

@@ -256,40 +256,43 @@ export async function offloadExtendedMessageBlobs(
 
       if (doPatch && typeof content.patch === 'string') {
         const payload = JSON.stringify(content.patch);
+        const payloadBytes = Buffer.byteLength(payload, 'utf8');
         const ref = await writeBlob(payload, msg.id, 'patch');
         if (ref) {
           const stats =
             content.additions == null && content.deletions == null ? editChangeCounts(content) : null;
           const { patch: _omitted, ...rest } = nextContent ?? content;
-          const patchRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const patchRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payloadBytes };
           nextContent = {
             ...rest,
             patchRef,
             ...(stats ? { additions: stats.adds, deletions: stats.dels } : {}),
           };
-          cardBytes += payload.length;
+          cardBytes += payloadBytes;
         }
       }
 
       if (doInput && typeof content.input === 'string') {
         const payload = JSON.stringify(content.input);
+        const payloadBytes = Buffer.byteLength(payload, 'utf8');
         const ref = await writeBlob(payload, msg.id, 'input');
         if (ref) {
           const { input: _omitted, ...rest } = nextContent ?? content;
-          const inputRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const inputRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payloadBytes };
           nextContent = { ...rest, inputRef };
-          cardBytes += payload.length;
+          cardBytes += payloadBytes;
         }
       }
 
       if (doPrompt && typeof content.taskPrompt === 'string') {
         const payload = JSON.stringify(content.taskPrompt);
+        const payloadBytes = Buffer.byteLength(payload, 'utf8');
         const ref = await writeBlob(payload, msg.id, 'taskPrompt');
         if (ref) {
           const { taskPrompt: _omitted, ...rest } = nextContent ?? content;
-          const taskPromptRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payload.length };
+          const taskPromptRef: SidecarBlobRef = { kind: 'sidecar-blob', ref, bytes: payloadBytes };
           nextContent = { ...rest, taskPromptRef };
-          cardBytes += payload.length;
+          cardBytes += payloadBytes;
         }
       }
 
@@ -308,6 +311,7 @@ export async function offloadExtendedMessageBlobs(
         log.warn('messageStore', 'user selections sidecar stringify failed; keeping inline', { sessionId, messageId: msg.id }, err);
       }
       if (!payload) continue;
+      const payloadBytes = Buffer.byteLength(payload, 'utf8');
       const ref = await writeBlob(payload, msg.id, 'selections');
       if (!ref) continue;
       const { selections: _omitted, ...rest } = msg;
@@ -316,7 +320,7 @@ export async function offloadExtendedMessageBlobs(
       const selectionsRef: SidecarBlobRef = {
         kind: 'sidecar-blob',
         ref,
-        bytes: payload.length,
+        bytes: payloadBytes,
         count: msg.selections.length,
       };
       const slim: UserMsg = {
@@ -330,7 +334,7 @@ export async function offloadExtendedMessageBlobs(
       out[i] = slim;
       replacements.set(msg, slim);
       offloadedCards += 1;
-      offloadedBytes += payload.length;
+      offloadedBytes += payloadBytes;
     }
   }
 
@@ -542,7 +546,12 @@ export async function resolveMessageBodyAsync(
       }
       if (text !== undefined) body.text = text;
 
-      if (c.command !== undefined) body.command = c.command;
+      let command = c.command;
+      if (isSidecarBlobRef(c.commandRef) && isSafeSidecarRef(c.commandRef.ref)) {
+        const raw = await readSidecarJsonAsync(messagesDir, sessionId, c.commandRef.ref, 'extended body sidecar read failed');
+        if (typeof raw === 'string') command = raw;
+      }
+      if (command !== undefined) body.command = command;
 
       const ext = await resolveExtendedToolBlobsAsync(messagesDir, sessionId, c);
       if (ext.patch !== undefined) body.patch = ext.patch;
@@ -555,7 +564,14 @@ export async function resolveMessageBodyAsync(
         if (Array.isArray(raw)) transcript = raw as SubagentTranscriptEntry[];
       }
       if (transcript && transcript.length > 0) body.transcript = transcript;
+      if (c.progress?.events && c.progress.events.length > 0) body.events = c.progress.events;
+      if (Array.isArray(c.progress?.tail) && c.progress.tail.length > 0) body.tail = c.progress.tail;
+      if (c.skillProposals && Array.isArray(c.skillProposals.items) && c.skillProposals.items.length > 0) {
+        body.skillProposals = c.skillProposals;
+      }
+      if (c.findings) body.findings = c.findings;
     }
+    if (msg.locations && msg.locations.length > 0) body.locations = msg.locations;
     return { sessionId, storeRev, messageId, kind: msg.kind, body };
   }
   if (msg.kind === 'user') {
@@ -576,7 +592,7 @@ export async function resolveMessageBodyAsync(
       },
     };
   }
-  if (msg.kind === 'text' || msg.kind === 'thinking' || msg.kind === 'race_result') {
+  if (msg.kind === 'text' || msg.kind === 'thinking') {
     let text = msg.text;
     if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
       const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
@@ -584,19 +600,73 @@ export async function resolveMessageBodyAsync(
     }
     return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
   }
-  if (msg.kind === 'error') {
-    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text: msg.message } };
-  }
-  if (msg.kind === 'system') {
-    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text: msg.text } };
-  }
-  if (msg.kind === 'permission' || msg.kind === 'ask_user') {
+  if (msg.kind === 'race_result') {
+    let text = msg.text;
+    if (!text && isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
+      if (typeof raw === 'string') text = raw;
+    }
     return {
       sessionId,
       storeRev,
       messageId,
       kind: msg.kind,
-      body: msg.body !== undefined ? { text: msg.body } : {},
+      body: { text, raceResult: msg.raceResult },
+    };
+  }
+  if (msg.kind === 'plan') {
+    return { sessionId, storeRev, messageId, kind: msg.kind, body: { planEntries: msg.entries } };
+  }
+  if (msg.kind === 'error') {
+    let text = msg.message;
+    if (isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
+      if (typeof raw === 'string') text = raw;
+    }
+    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
+  }
+  if (msg.kind === 'system') {
+    let text = msg.text;
+    if (isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
+      if (typeof raw === 'string') text = raw;
+    }
+    return { sessionId, storeRev, messageId, kind: msg.kind, body: { text } };
+  }
+  if (msg.kind === 'permission') {
+    let text = msg.body;
+    if (isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
+      if (typeof raw === 'string') text = raw;
+    }
+    const previewImage = msg.browserAction?.previewImage ?? msg.computerAction?.previewImage;
+    return {
+      sessionId,
+      storeRev,
+      messageId,
+      kind: msg.kind,
+      body: {
+        ...(text !== undefined ? { text } : {}),
+        ...(previewImage ? { previewImage } : {}),
+      },
+    };
+  }
+  if (msg.kind === 'ask_user') {
+    let text = msg.body;
+    if (isSidecarBlobRef(msg.bodyRef) && isSafeSidecarRef(msg.bodyRef.ref)) {
+      const raw = await readSidecarJsonAsync(messagesDir, sessionId, msg.bodyRef.ref, 'extended body sidecar read failed');
+      if (typeof raw === 'string') text = raw;
+    }
+    return {
+      sessionId,
+      storeRev,
+      messageId,
+      kind: msg.kind,
+      body: {
+        ...(text !== undefined ? { text } : {}),
+        question: msg.question,
+        ...(Array.isArray(msg.options) && msg.options.length > 0 ? { options: msg.options } : {}),
+      },
     };
   }
   return { sessionId, storeRev, messageId, kind: msg.kind, body: {} };

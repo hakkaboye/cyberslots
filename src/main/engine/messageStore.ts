@@ -143,6 +143,7 @@ import {
   messageExistsColdAwareAsync,
   readMessageBodyColdAwareAsync,
   readMessagePageAsync,
+  readSingleMessageColdAwareAsync,
   residentSummaryFrom,
   type MessagePageHost,
 } from './messagePageReader';
@@ -270,6 +271,8 @@ export class MessageStore {
     journalFile: (sessionId) => this.journalFile(sessionId),
     isDeleting: (sessionId) => this.deleting.has(sessionId),
     deleteGenOf: (sessionId) => this.deleteGen.get(sessionId) ?? 0,
+    stateGenOf: (sessionId) => this.stateGen.get(sessionId) ?? 0,
+    hasPendingEvict: (sessionId) => this.pendingEvict.has(sessionId),
     revFloorOf: (sessionId) => this.revFloor.get(sessionId) ?? 0,
     awaitPendingEvict: async (sessionId) => {
       const p = this.pendingEvict.get(sessionId);
@@ -394,6 +397,12 @@ export class MessageStore {
   /** 按需异步读取单条消息的完整外置正文（工具卡/用户选区/超大文本统一通道）。 */
   readMessageBodyAsync(sessionId: string, messageId: string): Promise<MessageBodyResult | undefined> {
     return readMessageBodyColdAwareAsync(this.pageHost, sessionId, messageId);
+  }
+
+  /** 冷态感知单条原始消息读取（供远端 `session.messageBody` 在冷会话上保留结构化元数据，零常驻污染）。 */
+  async readMessageColdAwareAsync(sessionId: string, messageId: string): Promise<UnifiedMessage | undefined> {
+    const single = await readSingleMessageColdAwareAsync(this.pageHost, sessionId, messageId);
+    return single?.message;
   }
 
   /** 冷态感知的消息存在性查询（零同步读盘、零常驻污染）。 */

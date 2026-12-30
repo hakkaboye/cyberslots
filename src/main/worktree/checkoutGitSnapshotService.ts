@@ -74,6 +74,8 @@ export interface GetCheckoutSnapshotOptions {
   readonly fresh?: boolean;
   /** 跳过 2s 工作树快照缓存与既有在飞（保留 identity 缓存与单次 HEAD 指纹验证），用于文件 mtime 变化/revalidate 刷新并回写热缓存。 */
   readonly bypassSnapshotCache?: boolean;
+  /** 仅跳过早于该时间戳（ms）的既有工作树缓存/在飞快照，同时仍允许与同批并发请求共享新物化（防预热干净快照误判新改脏文件）。 */
+  readonly bypassCachedSnapshotBeforeMs?: number;
   /** 已知基线 HEAD sha（传递给 `probeRepoHead` 区分空仓与坏库）。 */
   readonly knownHeadForProbe?: string;
 }
@@ -96,6 +98,7 @@ interface SnapshotCacheEntry {
 
 interface SnapshotInflightEntry {
   readonly epoch: number;
+  readonly startedAt: number;
   readonly promise: Promise<GetCheckoutSnapshotResult>;
 }
 
@@ -445,6 +448,7 @@ export class CheckoutGitSnapshotService {
 
     const startEpoch = this.checkoutEpochs.get(checkoutKey) ?? 0;
     const startGlobal = this.globalEpoch;
+    const minValidAt = opts?.bypassCachedSnapshotBeforeMs;
     if (!opts?.bypassSnapshotCache) {
       const cached = this.snapshotCache.get(checkoutKey);
       if (
@@ -452,6 +456,7 @@ export class CheckoutGitSnapshotService {
         cached.epoch === startEpoch &&
         this.globalEpoch === startGlobal &&
         Date.now() - cached.at < SNAPSHOT_TTL_MS &&
+        (minValidAt === undefined || cached.at >= minValidAt) &&
         cached.snapshot.metaSig !== null
       ) {
         const currentFp = await computeCheckoutMetaFingerprint(identity);
@@ -467,13 +472,19 @@ export class CheckoutGitSnapshotService {
       }
 
       const existing = this.snapshotInflight.get(checkoutKey);
-      if (existing && existing.epoch === startEpoch && this.globalEpoch === startGlobal) {
+      if (
+        existing &&
+        existing.epoch === startEpoch &&
+        this.globalEpoch === startGlobal &&
+        (minValidAt === undefined || existing.startedAt >= minValidAt)
+      ) {
         return existing.promise;
       }
     } else {
       this.snapshotCache.delete(checkoutKey);
     }
 
+    const flightStartedAt = Date.now();
     const run = this.materializeSnapshot(identity, opts?.knownHeadForProbe, false)
       .then((res) => {
         if (
@@ -495,7 +506,7 @@ export class CheckoutGitSnapshotService {
           this.snapshotInflight.delete(checkoutKey);
         }
       });
-    this.snapshotInflight.set(checkoutKey, { epoch: startEpoch, promise: run });
+    this.snapshotInflight.set(checkoutKey, { epoch: startEpoch, startedAt: flightStartedAt, promise: run });
     return run;
   }
 

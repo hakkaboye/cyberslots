@@ -387,14 +387,26 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
   // 标签也必须用「已取回的正文」重算 —— 否则 deferred 时 ListAgents 的计数永远出不来。
   // 末位 `?? raw` 保留既有「解析不出时原文照常进展开区（不吞原文）」语义。
   const rawDetail = msg.detail ?? body?.detail;
+  const rawInput = msg.input ?? body?.input;
   // 正文已到位（内联，或别的卡取回了同一 messageBody）时清掉失败占位，避免过期报错常驻。
   useEffect(() => {
-    if (rawDetail) setBodyError(false);
-  }, [rawDetail]);
+    if (rawDetail || rawInput) setBodyError(false);
+  }, [rawDetail, rawInput]);
   const { verb, object } = toolLabel({ ...msg, detail: rawDetail }, cwd ? { cwd } : undefined);
   const hasObject = !!object && object !== verb;
   const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
-  const canExpand = hasCustomBody || hasBody(effDetail, msg.detailDeferred) || msg.bgFallbackSettled === true;
+  const combinedDetail =
+    effDetail && rawInput
+      ? `${rawInput}\n\n${effDetail}`
+      : (effDetail ?? rawInput);
+  const hasPendingDeferred = Boolean(
+    (msg.detailDeferred && !effDetail) || (msg.inputDeferred && !rawInput),
+  );
+  const canExpand =
+    hasCustomBody ||
+    hasBody(effDetail, msg.detailDeferred) ||
+    hasBody(rawInput, msg.inputDeferred) ||
+    msg.bgFallbackSettled === true;
   const matches = msg.matches;
   return (
     <div className="text-[13px]">
@@ -406,14 +418,14 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
             setOpen(!open);
             return;
           }
-          // 已内联（或已取回）→ 直接开合；未取回 → 先取数、到位再开（避免展开区二次长高）。
-          if (open || effDetail || (msg.bgFallbackSettled && !msg.detailDeferred)) {
+          // 已内联（或已取回）→ 直接开合；仍有未取回字段 → 先取数、到位再开（避免展开区二次长高）。
+          if (open || (combinedDetail && !hasPendingDeferred) || (msg.bgFallbackSettled && !hasPendingDeferred)) {
             setOpen(!open);
             return;
           }
           setBodyError(false);
           void ensure().then((ok) => {
-            if (ok || msg.bgFallbackSettled) setOpen(true);
+            if (ok || combinedDetail || msg.bgFallbackSettled) setOpen(true);
             if (!ok) setBodyError(true);
           });
         }}
@@ -487,7 +499,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
           </span>
         )}
       </button>
-      <Collapsible open={open && (hasCustomBody || !!effDetail || msg.bgFallbackSettled === true)}>
+      <Collapsible open={open && (hasCustomBody || !!combinedDetail || msg.bgFallbackSettled === true)}>
         {msg.bgFallbackSettled && (
           <p
             className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 text-[11px] leading-5`}
@@ -503,7 +515,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
             className={`${ACTIVITY_RAIL_AXIS_CLASS} mt-1 max-h-56 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5`}
             style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
           >
-            {effDetail}
+            {combinedDetail}
           </pre>
         )}
       </Collapsible>

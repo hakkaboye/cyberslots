@@ -98,12 +98,12 @@ export function createChangesListFlightGate<T = SessionChangeEntry[]>(
       const preExternalEpoch = readExternalEpoch(key);
       const existing = flights.get(key);
       if (
+        !wantSafetyGate &&
         existing &&
         !existing.invalidated &&
         existing.localEpoch >= globalInvalidationEpoch &&
         existing.externalEpoch === preExternalEpoch &&
-        (!wantFresh || existing.fresh) &&
-        (!wantSafetyGate || existing.safetyGate)
+        (!wantFresh || existing.fresh)
       ) {
         return existing.promise;
       }

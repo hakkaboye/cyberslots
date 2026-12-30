@@ -10,27 +10,69 @@
 export const MD_GIANT_BUDGET_CHARS = 48_000;
 export const MD_GIANT_CHUNK_STEP_CHARS = 48_000;
 
-/** 匹配顶层或列表/引用内嵌围栏开栏；反引号围栏的 info string 按 CommonMark 规范严禁含反引号。 */
-const FENCE_OPEN_RE = /^[ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^[ \t]*(?:>[ \t]*)*(`{3,}|~{3,})[ \t]*$/;
-const DISPLAY_MATH_DELIM_RE = /^[ \t]*(?:>[ \t]*)*\$\$[ \t]*$/;
-const REF_OR_FOOTNOTE_DEF_RE = /(?:^|\n)[ \t]{0,3}\[(?:\^)?[^\]\n]+\]:[ \t]*\S/;
+/** 匹配顶层或列表/引用内嵌围栏开栏（CommonMark §4.5 缩进规则 + 反引号 info string 严禁含反引号）。 */
+const LIST_MARKER_PREFIX_RE = /^([ ]*)((?:[-+*]|\d{1,9}[.)])[ ]+)/;
+const FENCE_OPEN_BODY_RE = /^([ ]{0,3})(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_BODY_RE = /^([ ]{0,3})(`{3,}|~{3,})[ \t]*$/;
+const DISPLAY_MATH_DELIM_RE = /^[ ]{0,3}(?:>[ ]?)*\$\$[ \t]*$/;
+const REF_OR_FOOTNOTE_DEF_RE = /(?:^|\n)[ ]{0,3}\[(?:\^)?[^\]\n]+\]:[ \t]*\S/;
 
-function matchFenceOpen(line: string): { char: string; len: number } | null {
-  const m = FENCE_OPEN_RE.exec(line);
-  if (!m) return null;
-  const run = m[1]!;
-  const trailing = m[2] ?? '';
-  // CommonMark §4.5：反引号围栏的 info string 不能包含反引号（否则如 ```js``` 是单行行内代码跨度而非开栏）。
-  if (run[0] === '`' && trailing.includes('`')) return null;
-  return { char: run[0]!, len: run.length };
+interface OpenFenceState {
+  readonly char: string;
+  readonly len: number;
+  readonly quoteDepth: number;
+  readonly containerIndent: number;
 }
 
-function isFenceClose(line: string, char: string, minLen: number): boolean {
-  const m = FENCE_CLOSE_RE.exec(line);
+function stripContainerQuotes(line: string): { quoteDepth: number; rest: string } {
+  let quoteDepth = 0;
+  let i = 0;
+  while (i < line.length) {
+    let spaces = 0;
+    while (i + spaces < line.length && line[i + spaces] === ' ' && spaces < 3) spaces += 1;
+    if (line[i + spaces] === '>') {
+      quoteDepth += 1;
+      i += spaces + 1;
+      if (line[i] === ' ') i += 1;
+    } else {
+      break;
+    }
+  }
+  return { quoteDepth, rest: line.slice(i) };
+}
+
+function matchFenceOpen(line: string): OpenFenceState | null {
+  const { quoteDepth, rest } = stripContainerQuotes(line);
+  let containerIndent = 0;
+  let body = rest;
+  const listMatch = LIST_MARKER_PREFIX_RE.exec(body);
+  if (listMatch) {
+    containerIndent = listMatch[1]!.length + listMatch[2]!.length;
+    body = body.slice(containerIndent);
+  }
+  const m = FENCE_OPEN_BODY_RE.exec(body);
+  if (!m) return null;
+  const run = m[2]!;
+  const trailing = m[3] ?? '';
+  // CommonMark §4.5：反引号围栏的 info string 不能包含反引号（否则如 ```js``` 是单行行内代码跨度而非开栏）。
+  if (run[0] === '`' && trailing.includes('`')) return null;
+  return { char: run[0]!, len: run.length, quoteDepth, containerIndent };
+}
+
+function isFenceClose(line: string, fence: OpenFenceState): boolean {
+  const { quoteDepth, rest } = stripContainerQuotes(line);
+  if (quoteDepth !== fence.quoteDepth) return false;
+  let body = rest;
+  if (fence.containerIndent > 0) {
+    let consumed = 0;
+    while (consumed < fence.containerIndent && body[consumed] === ' ') consumed += 1;
+    body = body.slice(consumed);
+  }
+  // CommonMark §4.5：闭合围栏最多允许容器基准后再缩进 0–3 个空格；4 空格缩进的 ``` 属于代码正文而非闭栏。
+  const m = FENCE_CLOSE_BODY_RE.exec(body);
   if (!m) return false;
-  const run = m[1]!;
-  return run[0] === char && run.length >= minLen;
+  const run = m[2]!;
+  return run[0] === fence.char && run.length >= fence.len;
 }
 
 function isTableLine(line: string): boolean {
@@ -62,8 +104,7 @@ export function splitMarkdownAtSafeBlockBoundary(
   const maxScan = Math.min(source.length, Math.floor(effectiveTarget * 1.5));
   const minFallback = Math.max(minCutoff + 1, Math.floor(targetChars * 0.4));
 
-  let inFenceChar: string | null = null;
-  let inFenceLen = 0;
+  let openFence: OpenFenceState | null = null;
   let inMathBlock = false;
   let lastSafeBefore = -1;
   let prevLineWasTable = false;
@@ -82,10 +123,9 @@ export function splitMarkdownAtSafeBlockBoundary(
     const nextOffset = nl === -1 ? totalLen : nl + 1;
     const line = source.slice(offset, lineEnd);
 
-    if (inFenceChar !== null) {
-      if (isFenceClose(line, inFenceChar, inFenceLen)) {
-        inFenceChar = null;
-        inFenceLen = 0;
+    if (openFence !== null) {
+      if (isFenceClose(line, openFence)) {
+        openFence = null;
       }
       prevLineWasTable = false;
     } else if (inMathBlock) {
@@ -96,8 +136,7 @@ export function splitMarkdownAtSafeBlockBoundary(
     } else {
       const opened = matchFenceOpen(line);
       if (opened) {
-        inFenceChar = opened.char;
-        inFenceLen = opened.len;
+        openFence = opened;
         prevLineWasTable = false;
       } else if (DISPLAY_MATH_DELIM_RE.test(line)) {
         inMathBlock = true;
@@ -116,7 +155,7 @@ export function splitMarkdownAtSafeBlockBoundary(
       }
     }
 
-    if (nextOffset > maxScan && inFenceChar === null && !inMathBlock) {
+    if (nextOffset > maxScan && openFence === null && !inMathBlock) {
       break;
     }
     offset = nextOffset;

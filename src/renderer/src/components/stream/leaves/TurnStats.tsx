@@ -9,7 +9,7 @@ import { Check, ClipboardCheck, Copy } from 'lucide-react';
 
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { effortLabel, fmtElapsed } from '@shared/format';
-import { isUserStoppedTurn } from '@shared/turnFold';
+import { getTurnConclusion, isUserStoppedTurn } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import type { TurnUsageCost, UnifiedMessage } from '@shared/types';
 import { resolveCodexCatalogForSession } from '@shared/codexProvider';
@@ -19,6 +19,7 @@ import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT } from '../../../i18n';
 import { antigravityModelsForSession } from '../../../store/antigravityCatalogLoader';
 import { useChatStore } from '../../../store/chatStore';
+import { useSessionPageStore } from '../../../store/chatStorePageState';
 import { useEngineConfigsSnapshot } from '../../../store/engineConfigsSnapshot';
 import { useBootstrapDisplayLabel } from '../../../store/bootstrapDisplayClient';
 import {
@@ -199,7 +200,26 @@ export function TurnStats({
   const statsParts = stoppedText ? parts.slice(1) : parts;
   const statsKey = `${stoppedText ?? ''}\0${statsParts.join('\0')}`;
   const hasStats = statsParts.length > 0;
-  const hasConclusion = Boolean(conclusionText);
+  // 顶层无条件 Hook（契约 hooks-guard）：仅在存在分页延迟占位或缺失内联结论且消息条数变化时检查，60Hz 流式零扫描。
+  const omittedIds = useSessionPageStore((s) => s.pages[sessionId]?.omittedMessageIds);
+  const msgCountWhenNoConclusion = useChatStore((s) =>
+    conclusionText ? 0 : (s.ui[sessionId]?.messages.length ?? 0),
+  );
+  const hasDeferredDeliveryText = useMemo(() => {
+    if (!(omittedIds && omittedIds.length > 0) && (Boolean(conclusionText) || msgCountWhenNoConclusion === 0)) {
+      return false;
+    }
+    return (useChatStore.getState().ui[sessionId]?.messages ?? []).some(
+      (m) =>
+        m.kind === 'text' &&
+        m.turnId === msg.turnId &&
+        !m.planDoc &&
+        !m.text.trim() &&
+        m.bodyRef?.kind === 'sidecar-blob',
+    );
+  }, [conclusionText, msg.turnId, msgCountWhenNoConclusion, omittedIds, sessionId]);
+  const canCopyConclusion = Boolean(conclusionText) || hasDeferredDeliveryText;
+  const hasConclusion = canCopyConclusion;
   const hasTurnChanges = Boolean(promptMessageId);
   const rendered = parts.length > 0 || Boolean(turnMetrics) || hasTurnChanges;
   const infoEngine = msg.engine ?? engine;
@@ -356,19 +376,95 @@ export function TurnStats({
   // explicit=false（opencode 未显选且目录无默认档）→ 不展示具体档，与发送侧一致。
   const infoEffort = msg.effort ?? (currentEffort?.explicit ? currentEffort.value : undefined);
 
+  const hydrateTurnTexts = async (
+    msgs: readonly UnifiedMessage[],
+    onlyDelivery: boolean,
+  ): Promise<string> => {
+    const fetchBody = window.cyberslots?.sessionMessageBodyGet;
+    const targetTexts = msgs.filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'text' }> =>
+        m.kind === 'text' && m.turnId === msg.turnId && (!onlyDelivery || !m.planDoc),
+    );
+    if (targetTexts.length === 0) return '';
+    const resolved = await Promise.all(
+      targetTexts.map(async (m) => {
+        if (m.text || m.bodyRef?.kind !== 'sidecar-blob' || typeof fetchBody !== 'function') {
+          return m.text;
+        }
+        try {
+          const res = await fetchBody(sessionId, m.id);
+          return typeof res?.body.text === 'string' ? res.body.text : m.text;
+        } catch {
+          return m.text;
+        }
+      }),
+    );
+    return resolved.filter((t) => t.trim().length > 0).join('\n\n');
+  };
+
   const copyAnswer = (): void => {
     const msgs = useChatStore.getState().ui[sessionId]?.messages ?? [];
-    const text = msgs
-      .filter((m) => m.kind === 'text' && m.turnId === msg.turnId)
-      .map((m) => (m as Extract<UnifiedMessage, { kind: 'text' }>).text)
-      .join('\n\n');
-    if (!text) return;
-    void copyText(text, 'answer');
+    const hasDeferred = msgs.some(
+      (m) => m.kind === 'text' && m.turnId === msg.turnId && !m.text && m.bodyRef?.kind === 'sidecar-blob',
+    );
+    if (!hasDeferred) {
+      const text = msgs
+        .filter((m) => m.kind === 'text' && m.turnId === msg.turnId)
+        .map((m) => (m as Extract<UnifiedMessage, { kind: 'text' }>).text)
+        .join('\n\n');
+      if (!text) return;
+      void copyText(text, 'answer');
+      return;
+    }
+    void hydrateTurnTexts(msgs, false).then((text) => {
+      if (text) void copyText(text, 'answer');
+    });
   };
 
   const copyConclusion = (): void => {
-    if (!conclusionText) return;
-    void copyText(conclusionText, 'conclusion');
+    const msgs = useChatStore.getState().ui[sessionId]?.messages ?? [];
+    const hasDeferredInTurn = msgs.some(
+      (m) =>
+        m.kind === 'text' &&
+        m.turnId === msg.turnId &&
+        !m.planDoc &&
+        !m.text.trim() &&
+        m.bodyRef?.kind === 'sidecar-blob',
+    );
+    if (conclusionText && !hasDeferredInTurn) {
+      void copyText(conclusionText, 'conclusion');
+      return;
+    }
+    const fetchBody = window.cyberslots?.sessionMessageBodyGet;
+    if (typeof fetchBody !== 'function') {
+      if (conclusionText) void copyText(conclusionText, 'conclusion');
+      return;
+    }
+    void (async () => {
+      const hydrated = await Promise.all(
+        msgs.map(async (m) => {
+          if (
+            m.kind === 'text' &&
+            m.turnId === msg.turnId &&
+            !m.planDoc &&
+            !m.text.trim() &&
+            m.bodyRef?.kind === 'sidecar-blob'
+          ) {
+            try {
+              const res = await fetchBody(sessionId, m.id);
+              if (typeof res?.body.text === 'string' && res.body.text.trim()) {
+                return { ...m, text: res.body.text };
+              }
+            } catch {
+              /* ignore */
+            }
+          }
+          return m;
+        }),
+      );
+      const text = getTurnConclusion(hydrated, msg) || conclusionText;
+      if (text) void copyText(text, 'conclusion');
+    })();
   };
 
   const isLayoutSynced = layout.key === statsKey;
@@ -388,8 +484,8 @@ export function TurnStats({
     >
       {/* 前缀操作区（复制结论/回答 + ⓘ 信息卡 + 可选已停止）：宽度不足时固定留在首行，统计从上行 token 起换到下一行 */}
       <div ref={prefixRef} className="flex shrink-0 items-center gap-1.5">
-        {/* 只复制最终结论 — 行首常驻图标（有结论时显示），与统计文字同一中线 */}
-        {conclusionText && (
+        {/* 只复制最终结论 — 行首常驻图标（有结论或有延迟外置交付正文时显示），与统计文字同一中线 */}
+        {canCopyConclusion && (
           <Tip content={isCopied('conclusion') ? t('copied') : t('copyConclusion')}>
             <button
               onClick={copyConclusion}

@@ -927,6 +927,12 @@ export async function probeCheckoutGitStatus(
     ) {
       remoteRefPath = join(snapshot.identity.commonDir, 'refs', 'remotes', targetRemote, targetRemoteBranch);
       remoteRefTok = await statToken(remoteRefPath, true);
+    } else if (!unborn && !detached && branch && !branch.includes('..') && remotes.length > 0) {
+      const candidateRemote = remotes.includes('origin') ? 'origin' : remotes[0]!;
+      if (candidateRemote && !candidateRemote.includes('..')) {
+        remoteRefPath = join(snapshot.identity.commonDir, 'refs', 'remotes', candidateRemote, branch);
+        remoteRefTok = await statToken(remoteRefPath, true);
+      }
     }
 
     let mergeAhead: number | undefined;

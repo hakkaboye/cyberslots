@@ -2300,8 +2300,8 @@ function startApp(): void {
       return {
         detached: () =>
           Promise.allSettled([markInterrupted, sessions!.disposeAll(), ...flushTasks]).then(() =>
-            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync()]).finally(() => {
-              flushLogsSync();
+            Promise.allSettled([flushManagedChildRegistry(), stopDarwinRegistryWatchdogAsync(), flushLogsAsync()]).finally(() => {
+              flushLogsSync({ emergencyExit: true });
             }),
           ),
         awaited: async () => {
@@ -2332,7 +2332,7 @@ function startApp(): void {
             }
           }
           await flushLogsAsync();
-          flushLogsSync();
+          flushLogsSync({ emergencyExit: true });
           if (failures.length > 0) throw new AggregateError(failures, 'Harness cleanup failed');
         },
       };
@@ -2359,7 +2359,7 @@ function startApp(): void {
   app.on('before-quit', (event) => flow.beforeQuit(event));
   app.on('will-quit', () => {
     stopDarwinRegistryWatchdog();
-    flushLogsSync();
+    flushLogsSync({ emergencyExit: true });
   });
   // POSIX 外部 SIGTERM/SIGINT（systemd scope stop / 桌面注销 / Ctrl+C / 系统管理终止）：
   // 跳过交互退出确认弹窗，直接进入优雅清理并落盘 interrupted 标记，避免弹窗卡死直至 systemd 90s SIGKILL。

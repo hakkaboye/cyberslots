@@ -17,7 +17,7 @@
  * 单测按引擎各断一次，分叉会当场红。
  */
 
-import type { UnifiedMessage } from '@shared/types';
+import { isSidecarBlobRef, type UnifiedMessage } from '@shared/types';
 
 import { L } from '../../i18n';
 import { toolResultBody } from './nativeShared';
@@ -73,6 +73,7 @@ export function isSubagentCard(m: SubagentCardMsg): boolean {
   return (
     m.toolKind === 'task' ||
     m.content?.taskPrompt !== undefined ||
+    isSidecarBlobRef(m.content?.taskPromptRef) ||
     m.content?.taskPromptMissing === true ||
     m.content?.taskPromptTruncated === true ||
     m.content?.subagent !== undefined

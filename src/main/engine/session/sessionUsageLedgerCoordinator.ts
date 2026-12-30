@@ -388,7 +388,7 @@ export class SessionUsageLedgerCoordinator {
       }
       if (stale) {
         try {
-          await this.usageRowsAsync(id, s.meta.modelId, s.meta.engine);
+          await this.usageRowsAsync(id, s.meta.modelId, s.meta.engine, s.meta.createdAt, s.meta.derivedKind);
           loaded++;
         } catch (err) {
           log.warn('session', 'warmup usage row cache skipped degraded session', { sessionId: id }, err);

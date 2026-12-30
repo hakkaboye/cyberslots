@@ -824,39 +824,51 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
       const snapFile = join(msgsDir, name);
       const sessionId = name.slice(0, -'.json'.length);
       const sidecarDir = join(msgsDir, `${sessionId}.transcripts`);
+      const rebaseSelectionsSidecars = <T extends { kind?: string; selectionsRef?: { ref?: string; bytes?: number } }>(
+        list: T[],
+      ): { changed: boolean; msgs: T[] } => {
+        if (!existsSync(sidecarDir)) return { changed: false, msgs: list };
+        let sidecarUpdated: T[] | undefined;
+        let sidecarChanged = false;
+        for (let i = 0; i < list.length; i += 1) {
+          const m = list[i];
+          if (!m || m.kind !== 'user' || !m.selectionsRef?.ref) continue;
+          const ref = m.selectionsRef.ref;
+          if (!/^[0-9a-f]{32}\.json$/.test(ref)) continue;
+          const sidecarFile = join(sidecarDir, ref);
+          if (!existsSync(sidecarFile)) continue;
+          try {
+            const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
+            if (!Array.isArray(parsedSel)) continue;
+            const rebasedSel = rebaseSelectionItems(parsedSel, oldRoot, target, rebaseOptions);
+            if (!rebasedSel.changed) continue;
+            const payload = JSON.stringify(rebasedSel.items);
+            const payloadBytes = Buffer.byteLength(payload, 'utf8');
+            const nextRef = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
+            writeFileAtomicSync(join(sidecarDir, nextRef), payload);
+            sidecarUpdated ??= list.slice();
+            sidecarUpdated[i] = {
+              ...m,
+              selectionsRef: { ...m.selectionsRef, ref: nextRef, bytes: payloadBytes },
+            };
+            sidecarChanged = true;
+          } catch (err) {
+            log.warn('settings', 'path rebase selections sidecar skipped', { sidecarFile }, err);
+          }
+        }
+        return { changed: sidecarChanged, msgs: sidecarUpdated ?? list };
+      };
       let rewroteSnapshot = false;
       rewrite(snapFile, (p) => {
         const r = rebaseMessages(p, oldRoot, target, rebaseOptions);
         let changed = r.changed;
         let outMsgs = r.msgs;
-        if (Array.isArray(outMsgs) && existsSync(sidecarDir)) {
-          let sidecarUpdated: typeof outMsgs | undefined;
-          for (let i = 0; i < outMsgs.length; i += 1) {
-            const m = outMsgs[i];
-            if (!m || m.kind !== 'user' || !m.selectionsRef?.ref) continue;
-            const ref = m.selectionsRef.ref;
-            if (!/^[0-9a-f]{32}\.json$/.test(ref)) continue;
-            const sidecarFile = join(sidecarDir, ref);
-            if (!existsSync(sidecarFile)) continue;
-            try {
-              const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
-              if (!Array.isArray(parsedSel)) continue;
-              const rebasedSel = rebaseSelectionItems(parsedSel, oldRoot, target, rebaseOptions);
-              if (!rebasedSel.changed) continue;
-              const payload = JSON.stringify(rebasedSel.items);
-              const nextRef = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
-              writeFileAtomicSync(join(sidecarDir, nextRef), payload);
-              sidecarUpdated ??= outMsgs.slice();
-              sidecarUpdated[i] = {
-                ...m,
-                selectionsRef: { ...m.selectionsRef, ref: nextRef, bytes: payload.length },
-              };
-              changed = true;
-            } catch (err) {
-              log.warn('settings', 'path rebase selections sidecar skipped', { sidecarFile }, err);
-            }
+        if (Array.isArray(outMsgs)) {
+          const sc = rebaseSelectionsSidecars(outMsgs);
+          if (sc.changed) {
+            outMsgs = sc.msgs;
+            changed = true;
           }
-          if (sidecarUpdated) outMsgs = sidecarUpdated;
         }
         if (changed) rewroteSnapshot = true;
         return { changed, value: outMsgs };
@@ -871,9 +883,11 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
       }
     }
     // 增量 journal（*.journal.jsonl）：一行一个 op，op.msg 与快照同构 ——
-    // 逐行改写，坏行原样保留（重放侧本就容忍残行）。
+    // 逐行改写（含 op.msg.selectionsRef 侧车路径重绑），坏行原样保留（重放侧本就容忍残行）。
     for (const name of readdirSync(msgsDir)) {
       if (!name.endsWith('.journal.jsonl')) continue;
+      const sessionId = name.slice(0, -'.journal.jsonl'.length);
+      const sidecarDir = join(msgsDir, `${sessionId}.transcripts`);
       const file = join(msgsDir, name);
       try {
         const lines = readFileSync(file, 'utf8').split('\n');
@@ -885,15 +899,53 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
             const op = JSON.parse(t) as { op?: string; msg?: unknown };
             if (op.op !== 'put' || !op.msg) return line;
             const r = rebaseMessages([op.msg], oldRoot, target, rebaseOptions);
-            if (!r.changed) return line;
+            let nextMsg = r.msgs[0] as { kind?: string; selectionsRef?: { ref?: string; bytes?: number } } | undefined;
+            let opChanged = r.changed;
+            if (
+              nextMsg &&
+              nextMsg.kind === 'user' &&
+              nextMsg.selectionsRef?.ref &&
+              /^[0-9a-f]{32}\.json$/.test(nextMsg.selectionsRef.ref) &&
+              existsSync(sidecarDir)
+            ) {
+              const sidecarFile = join(sidecarDir, nextMsg.selectionsRef.ref);
+              if (existsSync(sidecarFile)) {
+                try {
+                  const parsedSel = JSON.parse(readFileSync(sidecarFile, 'utf8')) as unknown;
+                  if (Array.isArray(parsedSel)) {
+                    const rebasedSel = rebaseSelectionItems(parsedSel, oldRoot, target, rebaseOptions);
+                    if (rebasedSel.changed) {
+                      const payload = JSON.stringify(rebasedSel.items);
+                      const payloadBytes = Buffer.byteLength(payload, 'utf8');
+                      const nextRef = `${createHash('sha256').update(payload).digest('hex').slice(0, 32)}.json`;
+                      writeFileAtomicSync(join(sidecarDir, nextRef), payload);
+                      nextMsg = {
+                        ...nextMsg,
+                        selectionsRef: { ...nextMsg.selectionsRef, ref: nextRef, bytes: payloadBytes },
+                      };
+                      opChanged = true;
+                    }
+                  }
+                } catch (err) {
+                  log.warn('settings', 'path rebase journal selections sidecar skipped', { sidecarFile }, err);
+                }
+              }
+            }
+            if (!opChanged) return line;
             changed = true;
-            return JSON.stringify({ ...op, msg: r.msgs[0] });
+            return JSON.stringify({ ...op, msg: nextMsg });
           } catch {
             return line;
           }
         });
         if (changed) {
           writeFileAtomicSync(file, out.join('\n'));
+          const idxFile = join(msgsDir, `${sessionId}.idx.json`);
+          try {
+            if (existsSync(idxFile)) unlinkSync(idxFile);
+          } catch {
+            /* ignore */
+          }
           count += 1;
         }
       } catch (err) {

@@ -69,6 +69,11 @@ describe('splitMarkdownAtSafeBlockBoundary', () => {
     const inlineTicks = `\`\`\`js\`\`\` is inline.\n\n${'Normal paragraph text here.\n\n'.repeat(120)}`;
     const inlineCut = splitMarkdownAtSafeBlockBoundary(inlineTicks, 600);
     expect(inlineCut).toBeLessThan(inlineTicks.length);
+
+    // CommonMark §4.5：代码块内 4 空格缩进的 ``` 伪闭栏绝不能提前关闭开放代码围栏
+    const indentedPseudoClose = `Intro\n\n\`\`\`md\nline 1\n    \`\`\`\n\n${'still inside fence\n\n'.repeat(120)}\`\`\`\n\nAfter real close.`;
+    const pseudoCut = splitMarkdownAtSafeBlockBoundary(indentedPseudoClose, 400);
+    expect(pseudoCut).toBeGreaterThanOrEqual(indentedPseudoClose.indexOf('After real close.'));
   });
 
   it('巨型表格支持 [0.4x, 1.0x] 回落与 minCutoff 严格推进（点击展开不原地踏步），文末引用/脚注定义整篇保护', () => {

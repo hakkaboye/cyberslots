@@ -510,6 +510,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
           omittedMessageIds?: readonly string[];
         };
         let preserveTailMetadata = false;
+        let tailMergeDropped = 0;
 
         if (direction === 'before' && prevPage && prevMsgs.length > 0) {
           const existingIds = new Set(prevMsgs.map((m) => m.id));
@@ -551,6 +552,28 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
           };
         } else if (direction === 'tail' && prevMsgs.length > 0 && !page.hasAfter) {
           const { messages: merged } = mergeHydratedMessages(page.messages, prevMsgs);
+          // 仅把落在页尾之后的非 -1 实时消息计为丢弃（早于 page.startIndex 的旧翻页历史不算丢弃）。
+          const pageIds = new Set(page.messages.map((m) => m.id));
+          let lastOverlapIdx = -1;
+          for (let i = prevMsgs.length - 1; i >= 0; i -= 1) {
+            if (pageIds.has(prevMsgs[i]!.id)) {
+              lastOverlapIdx = i;
+              break;
+            }
+          }
+          const pageTail = page.messages[page.messages.length - 1];
+          const postCandidates =
+            lastOverlapIdx >= 0
+              ? prevMsgs.slice(lastOverlapIdx + 1)
+              : page.startIndex === 0
+                ? prevMsgs
+                : prevMsgs.filter(
+                    (m) =>
+                      !pageTail ||
+                      m.createdAt >= pageTail.createdAt ||
+                      m.turnId > pageTail.turnId,
+                  );
+          tailMergeDropped = postCandidates.filter((m) => m.turnId !== -1 && !pageIds.has(m.id)).length;
           nextMessages = merged;
           const tailMsg = nextMessages[nextMessages.length - 1];
           nextPageWindow = {
@@ -614,6 +637,13 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
         bumpFileToolTick(id);
         touchHistory(id);
         scheduleEvictSessionHistories(set, get);
+        if (direction === 'tail' && tailMergeDropped > 0 && isLatestHydrateRequest(id, seq)) {
+          queueMicrotask(() => {
+            if (isLatestHydrateRequest(id, seq) && get().sessions.some((m) => m.id === id)) {
+              void get().hydrateSessionPage(id, { direction: 'tail', limit: req?.limit, maxBytes: req?.maxBytes });
+            }
+          });
+        }
         return page;
       } catch (err) {
         finishHydrateRequest(id, seq);

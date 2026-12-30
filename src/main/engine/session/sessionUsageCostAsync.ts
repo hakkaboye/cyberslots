@@ -277,13 +277,15 @@ export class SessionUsageAsyncCoordinator {
       rowsOk = false;
       rawLiveRows = this.host.usageLedgerCoordinator.getUsageRowCache().get(sessionId)?.rows ?? [];
     }
+    const afterRowsStamp = await this.host.messageStore.readMessagesStampAsync(sessionId);
+    const stampStable = Boolean(preStamp && afterRowsStamp === preStamp);
     const sessionRollbackEntries = getLedgerEntriesForSession(this.host.usageRollbackLedger, sessionId);
     const sessionCheckpointEntries = getLedgerEntriesForSession(this.host.usageCheckpointLedger, sessionId);
     const hasCheckpoint = sessionCheckpointEntries.length > 0;
     const claudeAliasSig = mayUseClaudeAlias(meta.engine, rawLiveRows, sessionRollbackEntries)
       ? claudeAliasFingerprint()
       : '';
-    if (rowsOk && preStamp && !hasCheckpoint) {
+    if (rowsOk && stampStable && !hasCheckpoint) {
       const hit = this.ownCostCache.get(sessionId);
       if (
         hit &&
@@ -303,9 +305,10 @@ export class SessionUsageAsyncCoordinator {
     }
 
     // 仅在确实需要修复 claude 累计行或缺失耗时缓存时做一次非驻留异步冷读，复用同一份消息快照。
-    const needsTimingCold = !(preStamp && (() => {
+    const effectiveTimingStamp = stampStable ? preStamp : undefined;
+    const needsTimingCold = !(effectiveTimingStamp && (() => {
       const tHit = this.timingCache.get(sessionId);
-      return Boolean(tHit && tHit.stamp === preStamp && tHit.createdAt === meta.createdAt);
+      return Boolean(tHit && tHit.stamp === effectiveTimingStamp && tHit.createdAt === meta.createdAt);
     })());
     const needsRepairCold = [...sessionRollbackEntries, ...sessionCheckpointEntries].some(
       (e) =>
@@ -349,7 +352,7 @@ export class SessionUsageAsyncCoordinator {
     });
     const liveRows = effectiveRows.filter((item) => item.provenance === 'live').map((item) => item.row);
     const ledgerRows = effectiveRows.filter((item) => item.provenance !== 'live').map((item) => item.row);
-    const timing = await this.readColdTimingSummary(sessionId, meta.createdAt, preStamp, prefetched);
+    const timing = await this.readColdTimingSummary(sessionId, meta.createdAt, effectiveTimingStamp, prefetched);
 
     const result = computeOwnUsageCostFromInputs({
       liveRows,
@@ -360,7 +363,15 @@ export class SessionUsageAsyncCoordinator {
       pricingTbl,
     });
 
-    if (rowsOk && timing.ok && !prefetched?.degraded && preStamp && timing.postStamp === preStamp && !hasCheckpoint) {
+    if (
+      rowsOk &&
+      stampStable &&
+      timing.ok &&
+      !prefetched?.degraded &&
+      preStamp &&
+      timing.postStamp === preStamp &&
+      !hasCheckpoint
+    ) {
       this.ownCostCache.set(sessionId, {
         stamp: preStamp,
         createdAt: meta.createdAt,
@@ -471,9 +482,13 @@ export class SessionUsageAsyncCoordinator {
               ? cached.mtimeMs
               : undefined;
           if (mtimeMs === undefined) mtimeMs = this.host.messageStore.mutatedAtOfIfResident(sid);
+          let isPendingEvictOrResident = false;
           if (mtimeMs === undefined) {
             const fullStamp = await this.host.messageStore.readMessagesStampAsync(sid);
-            if (
+            if (fullStamp?.startsWith('r')) {
+              // 正在 pendingEvict 或刚恢复常驻：盘上快照可能尚未落盘或仍是旧 mtime，绝不可按磁盘 mtime 短路丢统计。
+              isPendingEvictOrResident = true;
+            } else if (
               cached &&
               fullStamp !== undefined &&
               ((cached.coldStamp !== undefined && cached.coldStamp === fullStamp) ||
@@ -482,11 +497,13 @@ export class SessionUsageAsyncCoordinator {
               mtimeMs = cached.mtimeMs;
             }
           }
-          if (mtimeMs === undefined) {
-            mtimeMs = await this.diskLatestMtimeMsAsync(sid);
-            if (mtimeMs === undefined) continue;
+          if (!isPendingEvictOrResident) {
+            if (mtimeMs === undefined) {
+              mtimeMs = await this.diskLatestMtimeMsAsync(sid);
+              if (mtimeMs === undefined) continue;
+            }
+            if (mtimeMs < startTs) continue;
           }
-          if (mtimeMs < startTs) continue;
         }
         let rows: UsageRow[];
         try {

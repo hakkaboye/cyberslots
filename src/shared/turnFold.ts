@@ -1007,6 +1007,7 @@ export function hasTailOpenActivityGroup<T extends StreamMsg>(messages: T[]): bo
     if (m.kind === 'thinking') continue;
     if (m.kind === 'text') {
       if (m.planDoc) return false;
+      if ((m as { bodyRef?: { kind?: unknown } }).bodyRef?.kind === 'sidecar-blob') return false;
       const text = m.text ?? '';
       if (!text.trim() || isFenceOnlyText(text) || isEngineBookkeepingText(text)) continue;
       return false;

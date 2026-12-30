@@ -1409,6 +1409,8 @@ export type RemoteMessage =
       diff?: { path: string; oldText?: string; newText?: string };
       /** Unified patch 未随帧下发（终态且超 `REMOTE_BODY_INLINE_MAX`；展开时经 `messageBody` 取回全文）。 */
       patchDeferred?: true;
+      /** 工具调用入参原文（非超阈值时随帧下发；超阈值/外置时设 `inputDeferred: true` 展开按需取回）。 */
+      input?: string;
       /** 工具调用入参未随帧下发（终态且外置或超 `REMOTE_BODY_INLINE_MAX`；展开时经 `messageBody` 取回全文）。 */
       inputDeferred?: true;
       /** 结构化 diff 正文未随帧下发（保留 `diff.path` 与预计算的 `additions`/`deletions`，展开时经 `messageBody` 取回全文）。 */

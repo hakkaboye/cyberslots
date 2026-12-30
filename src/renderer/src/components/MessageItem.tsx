@@ -14,6 +14,7 @@ import {
 } from '@shared/sessionLinkReturn';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { isSidecarBlobRef, type SidecarBlobRef, type TurnUsageCost, type UnifiedMessage } from '@shared/types';
+import type { MessageBodyPayload } from '@shared/messagePage';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { useT } from '../i18n';
 import { CompactionCard } from './CompactionCard';
@@ -154,7 +155,8 @@ function MessageItem({
       if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
         return (
           <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
-            {(fullText) => {
+            {(body) => {
+              const fullText = body.text ?? msg.text;
               const hydratedMsg = { ...msg, text: fullText, bodyRef: undefined };
               if (hydratedMsg.planDoc) return <PlanDocCard msg={hydratedMsg} sessionId={sessionId} />;
               if (isCompactionNotice(fullText)) return <CompactionCard text={fullText} />;
@@ -199,11 +201,11 @@ function MessageItem({
       if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
         return (
           <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
-            {(fullText) => (
+            {(body) => (
               <ThinkingBlock
                 scopeKey={sessionId}
                 msgId={msg.id}
-                text={fullText}
+                text={body.text ?? msg.text}
                 streaming={msg.streaming}
                 createdAt={msg.createdAt}
                 durationMs={msg.durationMs}
@@ -224,11 +226,84 @@ function MessageItem({
       );
 
     case 'tool_call':
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={<ToolCallItem msg={msg} sessionId={sessionId} />}
+          >
+            {(body) => {
+              const hasContentPatch = Boolean(
+                body.diff ||
+                  body.text !== undefined ||
+                  body.command !== undefined ||
+                  body.patch !== undefined ||
+                  body.input !== undefined ||
+                  body.taskPrompt !== undefined ||
+                  body.skillProposals ||
+                  body.findings ||
+                  body.transcript ||
+                  body.events ||
+                  body.tail,
+              );
+              const mergedContent =
+                msg.content || hasContentPatch
+                  ? {
+                      ...msg.content,
+                      ...(body.diff ? { diff: body.diff } : {}),
+                      ...(body.text !== undefined ? { text: body.text } : {}),
+                      ...(body.command !== undefined ? { command: body.command } : {}),
+                      ...(body.patch !== undefined ? { patch: body.patch } : {}),
+                      ...(body.input !== undefined ? { input: body.input } : {}),
+                      ...(body.taskPrompt !== undefined ? { taskPrompt: body.taskPrompt } : {}),
+                      ...(body.skillProposals ? { skillProposals: body.skillProposals } : {}),
+                      ...(body.findings ? { findings: body.findings } : {}),
+                      ...(body.transcript || body.events || body.tail
+                        ? {
+                            progress: {
+                              ...msg.content?.progress,
+                              ...(body.transcript ? { transcript: body.transcript } : {}),
+                              ...(body.events ? { events: body.events } : {}),
+                              ...(body.tail ? { tail: body.tail } : {}),
+                            },
+                          }
+                        : {}),
+                    }
+                  : msg.content;
+              return (
+                <ToolCallItem
+                  msg={{
+                    ...msg,
+                    content: mergedContent,
+                    ...(body.locations ? { locations: body.locations } : {}),
+                    bodyRef: undefined,
+                  }}
+                  sessionId={sessionId}
+                />
+              );
+            }}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <ToolCallItem msg={msg} sessionId={sessionId} />;
 
     case 'plan':
       // 内联 To-dos 卡片（同一条消息随 plan.update 就地刷新状态）；
       // Composer 上方的 PlanWidget 仍作为常驻进度条。
+      if (isSidecarBlobRef(msg.bodyRef)) {
+        return (
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={msg.entries.length > 0 ? <TodoCard entries={msg.entries} /> : undefined}
+          >
+            {(body) => <TodoCard entries={body.planEntries ?? msg.entries} />}
+          </DeferredMessageBodySlot>
+        );
+      }
       return <TodoCard entries={msg.entries} />;
 
     case 'permission':
@@ -240,7 +315,21 @@ function MessageItem({
             bodyRef={msg.bodyRef}
             preview={<DecisionRecord msg={msg} />}
           >
-            {(fullBody) => <DecisionRecord msg={{ ...msg, body: fullBody, bodyRef: undefined }} />}
+            {(body) => (
+              <DecisionRecord
+                msg={{
+                  ...msg,
+                  ...(body.text !== undefined ? { body: body.text } : {}),
+                  ...(body.previewImage && msg.browserAction
+                    ? { browserAction: { ...msg.browserAction, previewImage: body.previewImage } }
+                    : {}),
+                  ...(body.previewImage && msg.computerAction
+                    ? { computerAction: { ...msg.computerAction, previewImage: body.previewImage } }
+                    : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
           </DeferredMessageBodySlot>
         );
       }
@@ -255,7 +344,17 @@ function MessageItem({
             bodyRef={msg.bodyRef}
             preview={<QuestionRecord msg={msg} />}
           >
-            {(fullBody) => <QuestionRecord msg={{ ...msg, body: fullBody, bodyRef: undefined }} />}
+            {(body) => (
+              <QuestionRecord
+                msg={{
+                  ...msg,
+                  ...(body.text !== undefined ? { body: body.text } : {}),
+                  ...(body.question !== undefined ? { question: body.question } : {}),
+                  ...(body.options ? { options: body.options } : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
           </DeferredMessageBodySlot>
         );
       }
@@ -270,9 +369,9 @@ function MessageItem({
             bodyRef={msg.bodyRef}
             preview={<ErrorCard msg={msg} sessionId={sessionId} historicalPreSwitch={historicalPreSwitch} />}
           >
-            {(fullMessage) => (
+            {(body) => (
               <ErrorCard
-                msg={{ ...msg, message: fullMessage, bodyRef: undefined }}
+                msg={{ ...msg, message: body.text ?? msg.message, bodyRef: undefined }}
                 sessionId={sessionId}
                 historicalPreSwitch={historicalPreSwitch}
               />
@@ -295,10 +394,24 @@ function MessageItem({
       );
 
     case 'race_result':
-      if (!msg.text && isSidecarBlobRef(msg.bodyRef)) {
+      if (isSidecarBlobRef(msg.bodyRef)) {
         return (
-          <DeferredMessageBodySlot sessionId={sessionId} messageId={msg.id} bodyRef={msg.bodyRef}>
-            {(fullText) => <RaceResultDivider msg={{ ...msg, text: fullText, bodyRef: undefined }} />}
+          <DeferredMessageBodySlot
+            sessionId={sessionId}
+            messageId={msg.id}
+            bodyRef={msg.bodyRef}
+            preview={msg.text ? <RaceResultDivider msg={msg} /> : undefined}
+          >
+            {(body) => (
+              <RaceResultDivider
+                msg={{
+                  ...msg,
+                  text: body.text ?? msg.text,
+                  ...(body.raceResult ? { raceResult: body.raceResult } : {}),
+                  bodyRef: undefined,
+                }}
+              />
+            )}
           </DeferredMessageBodySlot>
         );
       }
@@ -313,7 +426,7 @@ function MessageItem({
             bodyRef={msg.bodyRef}
             preview={<SystemMessageItem msg={msg} sessionId={sessionId} />}
           >
-            {(fullText) => <SystemMessageItem msg={{ ...msg, text: fullText, bodyRef: undefined }} sessionId={sessionId} />}
+            {(body) => <SystemMessageItem msg={{ ...msg, text: body.text ?? msg.text, bodyRef: undefined }} sessionId={sessionId} />}
           </DeferredMessageBodySlot>
         );
       }
@@ -366,11 +479,11 @@ function DeferredMessageBodySlot({
   messageId: string;
   bodyRef: SidecarBlobRef;
   preview?: ReactNode;
-  children: (fullText: string) => ReactNode;
+  children: (body: MessageBodyPayload) => ReactNode;
 }): JSX.Element {
   const t = useT();
   const scopeKey = `${sessionId}\0${messageId}\0${bodyRef.ref}`;
-  const [loaded, setLoaded] = useState<{ scopeKey: string; text: string } | null>(null);
+  const [loaded, setLoaded] = useState<{ scopeKey: string; body: MessageBodyPayload } | null>(null);
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
   const activeScopeRef = useRef(scopeKey);
   activeScopeRef.current = scopeKey;
@@ -381,7 +494,7 @@ function DeferredMessageBodySlot({
   }, []);
 
   if (loaded && loaded.scopeKey === scopeKey) {
-    return <>{children(loaded.text)}</>;
+    return <>{children(loaded.body)}</>;
   }
 
   const kb = Math.max(1, Math.ceil(bodyRef.bytes / 1024));
@@ -396,12 +509,11 @@ function DeferredMessageBodySlot({
     void fetchFn(sessionId, messageId)
       .then((res) => {
         if (activeScopeRef.current !== targetScope) return;
-        const fullText = res?.body.text;
-        if (typeof fullText !== 'string') {
+        if (!res?.body || typeof res.body !== 'object') {
           setStatus('error');
           return;
         }
-        setLoaded({ scopeKey: targetScope, text: fullText });
+        setLoaded({ scopeKey: targetScope, body: res.body });
         setStatus('idle');
       })
       .catch(() => {
